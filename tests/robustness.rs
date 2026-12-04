@@ -3035,9 +3035,5 @@ fn client13_reports_complete_after_a_failed_key_change() {
 fn dtls_engine_survives_corruption() {}
 
 #[test]
-#[ignore = "not implemented: servers survive corruption (tls12 and tls13 server engines are not on main yet)"]
-fn servers_survive_corruption() {}
-
-#[test]
 #[ignore = "not implemented: secret dependent branches reviewed"]
 fn secret_dependent_branches_reviewed() {}
