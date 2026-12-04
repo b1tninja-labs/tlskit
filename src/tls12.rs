@@ -832,6 +832,13 @@ impl Handshake {
         self.ems
     }
 
+    /// The 48-octet main (master) secret, once the key exchange has derived it and until the connection is
+    /// forgotten; `None` before and after. It is a key: for a key-log file the caller asked for and nothing else.
+    #[must_use]
+    pub fn main_secret(&self) -> Option<&[u8]> {
+        (!self.master.0.is_empty()).then_some(self.master.0.as_slice())
+    }
+
     /// Fails the connection from outside the engine (a record-layer error): the keys are forgotten, nothing
     /// further is accepted, and the caller sends `alert` itself.
     pub fn fail_with(&mut self, alert: Alert) {

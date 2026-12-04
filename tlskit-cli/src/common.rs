@@ -1,0 +1,464 @@
+//! Helpers the network commands share: host and port parsing, the version, suite, group and trust flags, the facade
+//! configuration, and the classification of a failure into an exit code.
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use tlskit::record::RecordVersionPolicy;
+use tlskit::tls::{Config, ConfigError, ExtendedMainSecret, ProtocolVersion};
+use tlskit_io::DriveError;
+
+use crate::args::{Args, Flag};
+use crate::json::Json;
+use crate::names;
+use crate::out::exit;
+use crate::trust::{AuthRecord, Trust, parse_pin};
+
+/// The flags every client command shares.
+#[must_use]
+pub fn client_flags() -> Vec<Flag> {
+    vec![
+        Flag { name: "sni", value: Some("NAME"), help: "server name to send and to show (default: HOST, not sent for an IP literal)" },
+        Flag { name: "alpn", value: Some("a,b"), help: "ALPN protocols to offer, in order" },
+        Flag { name: "min-version", value: Some("1.2|1.3"), help: "lowest protocol version (default 1.2)" },
+        Flag { name: "max-version", value: Some("1.2|1.3"), help: "highest protocol version (default 1.3)" },
+        Flag { name: "suites", value: Some("a,b"), help: "cipher suites by name or 0xNNNN (default: the AEAD suites)" },
+        Flag { name: "groups", value: Some("a,b"), help: "key exchange groups: x25519, secp256r1, secp384r1 (default: all three)" },
+        Flag { name: "sigalgs", value: Some("a,b"), help: "signature schemes to offer, by name (default: the crate's list)" },
+        Flag { name: "ems", value: Some("required|offered|off"), help: "TLS 1.2 extended main secret policy (default required)" },
+        Flag { name: "record-versions", value: Some("strict|lenient"), help: "how strictly record version fields are checked (default strict)" },
+        Flag { name: "timeout", value: Some("SECONDS"), help: "limit for connecting, the handshake and waiting for data (default 10)" },
+        Flag { name: "json", value: None, help: "write JSON lines (events and a final result) on stdout instead of the report" },
+        Flag { name: "quiet", value: None, help: "no handshake report (warnings and errors are still printed)" },
+    ]
+}
+
+/// The trust flags of `connect` and `dtls connect`.
+#[must_use]
+pub fn trust_flags() -> Vec<Flag> {
+    vec![
+        Flag { name: "pin", value: Some("PIN[,PIN]"), help: "accept a leaf matching `sha256:<hex>` (certificate) or `spki-sha256:<hex>` (public key)" },
+        Flag { name: "insecure", value: None, help: "accept ANY chain (lab use only; warns loudly and shows the fingerprints)" },
+    ]
+}
+
+/// `HOST:PORT`, `[v6]:PORT` or `v4:PORT` split into host and port.
+///
+/// # Errors
+///
+/// No port, a port that is not 1 to 65535, or an empty host.
+pub fn split_host_port(s: &str) -> Result<(String, u16), String> {
+    let (host, port) = s
+        .rsplit_once(':')
+        .ok_or_else(|| format!("`{s}` is not HOST:PORT"))?;
+    let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+    if host.is_empty() {
+        return Err(format!("`{s}` has an empty host"));
+    }
+    let port: u16 = port
+        .parse()
+        .map_err(|_| format!("`{port}` is not a port number"))?;
+    if port == 0 {
+        return Err("port 0 is not connectable".to_owned());
+    }
+    Ok((host.to_owned(), port))
+}
+
+/// Whether `name` is an IPv4 dotted quad or contains a colon (an IPv6 literal).
+#[must_use]
+pub fn is_ip_literal(name: &str) -> bool {
+    name.parse::<std::net::IpAddr>().is_ok() || name.contains(':')
+}
+
+/// A comma-separated list, empty items refused.
+///
+/// # Errors
+///
+/// An empty item.
+pub fn csv(text: &str) -> Result<Vec<String>, String> {
+    let v: Vec<String> = text.split(',').map(|s| s.trim().to_owned()).collect();
+    if v.iter().any(String::is_empty) {
+        return Err(format!("`{text}` has an empty list item"));
+    }
+    Ok(v)
+}
+
+fn version(text: &str, flag: &str) -> Result<ProtocolVersion, String> {
+    match text {
+        "1.2" => Ok(ProtocolVersion::Tls12),
+        "1.3" => Ok(ProtocolVersion::Tls13),
+        _ => Err(format!("--{flag}: `{text}` is not 1.2 or 1.3")),
+    }
+}
+
+/// The version range of `--min-version` and `--max-version`.
+///
+/// # Errors
+///
+/// A bad version, or a floor above the ceiling.
+pub fn version_range(args: &Args) -> Result<(ProtocolVersion, ProtocolVersion), String> {
+    let floor = args
+        .value("min-version")
+        .map(|v| version(v, "min-version"))
+        .transpose()?;
+    let ceiling = args
+        .value("max-version")
+        .map(|v| version(v, "max-version"))
+        .transpose()?;
+    let (f, c) = (
+        floor.unwrap_or(ProtocolVersion::Tls12),
+        ceiling.unwrap_or(ProtocolVersion::Tls13),
+    );
+    if f > c {
+        return Err("--min-version is above --max-version".to_owned());
+    }
+    Ok((f, c))
+}
+
+/// The trust mode of `--pin` and `--insecure`.
+///
+/// # Errors
+///
+/// Both flags given, or a bad pin.
+pub fn trust_mode(args: &Args) -> Result<Trust, String> {
+    match (args.value("pin"), args.flag("insecure")) {
+        (Some(_), true) => Err("--pin and --insecure exclude each other".to_owned()),
+        (None, true) => Ok(Trust::Insecure),
+        (Some(p), false) => Ok(Trust::Pins(
+            csv(p)?.iter().map(|x| parse_pin(x)).collect::<Result<_, _>>()?,
+        )),
+        (None, false) => Ok(Trust::Refuse),
+    }
+}
+
+/// The group list of `--groups`, or the default.
+///
+/// # Errors
+///
+/// An unknown group name.
+pub fn groups(args: &Args) -> Result<Option<Vec<u16>>, String> {
+    args.value("groups")
+        .map(|t| {
+            csv(t)?
+                .iter()
+                .map(|n| {
+                    names::group_from_name(n)
+                        .ok_or_else(|| format!("--groups: unknown group `{n}` (x25519, secp256r1, secp384r1)"))
+                })
+                .collect()
+        })
+        .transpose()
+}
+
+/// The suite list of `--suites`.
+///
+/// # Errors
+///
+/// An unknown suite.
+pub fn suites(args: &Args) -> Result<Option<Vec<u16>>, String> {
+    args.value("suites")
+        .map(|t| {
+            csv(t)?
+                .iter()
+                .map(|n| {
+                    names::suite_from_text(n).ok_or_else(|| {
+                        format!("--suites: unknown suite `{n}` (see `tlskit connect --help`; names like TLS_AES_128_GCM_SHA256 or 0x1301)")
+                    })
+                })
+                .collect()
+        })
+        .transpose()
+}
+
+/// The scheme list of `--sigalgs`.
+///
+/// # Errors
+///
+/// An unknown scheme.
+pub fn sigalgs(args: &Args) -> Result<Option<Vec<u16>>, String> {
+    args.value("sigalgs")
+        .map(|t| {
+            csv(t)?
+                .iter()
+                .map(|n| {
+                    names::scheme_from_name(n)
+                        .ok_or_else(|| format!("--sigalgs: unknown scheme `{n}`"))
+                })
+                .collect()
+        })
+        .transpose()
+}
+
+/// The EMS policy.
+///
+/// # Errors
+///
+/// An unknown policy.
+pub fn ems(args: &Args) -> Result<ExtendedMainSecret, String> {
+    match args.value("ems") {
+        None | Some("required") => Ok(ExtendedMainSecret::Required),
+        Some("offered") => Ok(ExtendedMainSecret::OfferedAndTolerated),
+        Some("off") => Ok(ExtendedMainSecret::Off),
+        Some(o) => Err(format!("--ems: `{o}` is not required, offered or off")),
+    }
+}
+
+/// The record version policy.
+///
+/// # Errors
+///
+/// An unknown policy.
+pub fn record_versions(args: &Args) -> Result<RecordVersionPolicy, String> {
+    match args.value("record-versions") {
+        None | Some("strict") => Ok(RecordVersionPolicy::Strict),
+        Some("lenient") => Ok(RecordVersionPolicy::Lenient),
+        Some(o) => Err(format!("--record-versions: `{o}` is not strict or lenient")),
+    }
+}
+
+/// `--timeout` in seconds, default 10, at most a day.
+///
+/// # Errors
+///
+/// Not a number, or zero.
+pub fn timeout_secs(args: &Args) -> Result<u64, String> {
+    match args.number("timeout").map_err(|e| e.0)? {
+        None => Ok(10),
+        Some(0) => Err("--timeout must be at least 1".to_owned()),
+        Some(n) if n > 86_400 => Err("--timeout is longer than a day".to_owned()),
+        Some(n) => Ok(n),
+    }
+}
+
+/// The settings every client command builds a facade [`Config`] from.
+#[derive(Clone, Debug)]
+pub struct ClientSettings {
+    /// The name for SNI and display.
+    pub server_name: String,
+    /// ALPN protocols.
+    pub alpn: Vec<Vec<u8>>,
+    /// Lowest version.
+    pub floor: ProtocolVersion,
+    /// Highest version.
+    pub ceiling: ProtocolVersion,
+    /// Cipher suites (empty: the default for the range).
+    pub suites: Vec<u16>,
+    /// Groups (empty: the default).
+    pub groups: Vec<u16>,
+    /// Signature schemes (empty: the default).
+    pub sigalgs: Vec<u16>,
+    /// EMS policy.
+    pub ems: ExtendedMainSecret,
+    /// Record version policy.
+    pub record_versions: RecordVersionPolicy,
+}
+
+impl ClientSettings {
+    /// Reads the shared flags; `host` is the default server name.
+    ///
+    /// # Errors
+    ///
+    /// Any flag value that does not parse.
+    pub fn from_args(args: &Args, host: &str) -> Result<Self, String> {
+        let (mut floor, mut ceiling) = version_range(args)?;
+        let suites = suites(args)?.unwrap_or_default();
+        // A suite list that only fits one version narrows the range unless the user chose one.
+        if !suites.is_empty() && args.value("min-version").is_none() && args.value("max-version").is_none() {
+            let has13 = suites.iter().any(|s| (0x1301..=0x1305).contains(s));
+            let has12 = suites.iter().any(|s| !(0x1301..=0x1305).contains(s));
+            if has13 && !has12 {
+                floor = ProtocolVersion::Tls13;
+            } else if has12 && !has13 {
+                ceiling = ProtocolVersion::Tls12;
+            }
+        }
+        Ok(Self {
+            server_name: args.value("sni").unwrap_or(host).to_owned(),
+            alpn: args
+                .value("alpn")
+                .map(|t| csv(t).map(|v| v.into_iter().map(String::into_bytes).collect()))
+                .transpose()?
+                .unwrap_or_default(),
+            floor,
+            ceiling,
+            suites,
+            groups: groups(args)?.unwrap_or_default(),
+            sigalgs: sigalgs(args)?.unwrap_or_default(),
+            ems: ems(args)?,
+            record_versions: record_versions(args)?,
+        })
+    }
+
+    /// Builds the facade configuration.
+    ///
+    /// # Errors
+    ///
+    /// The configuration the crate refuses, with its reason in words.
+    pub fn config(&self) -> Result<Config, String> {
+        let mut b = Config::builder();
+        b.floor = self.floor;
+        b.ceiling = self.ceiling;
+        if self.suites.is_empty() {
+            b.cipher_suites.retain(|s| {
+                let is13 = (0x1301..=0x1305).contains(s);
+                (is13 && self.ceiling >= ProtocolVersion::Tls13)
+                    || (!is13 && self.floor <= ProtocolVersion::Tls12)
+            });
+        } else {
+            b.cipher_suites.clone_from(&self.suites);
+        }
+        if !self.groups.is_empty() {
+            b.groups.clone_from(&self.groups);
+        }
+        if !self.sigalgs.is_empty() {
+            b.signature_schemes = self.sigalgs.iter().map(|s| tlskit::auth::SignatureScheme(*s)).collect();
+        }
+        b.server_name = Some(self.server_name.clone());
+        b.alpn.clone_from(&self.alpn);
+        b.extended_main_secret = self.ems;
+        b.record_version_policy = self.record_versions;
+        b.build().map_err(|e: ConfigError| match e {
+            ConfigError::NoSuiteForVersion(v) => format!(
+                "no cipher suite for {v:?} in --suites: add one, or narrow --min-version/--max-version"
+            ),
+            other => format!("the offer is not valid: {other}"),
+        })
+    }
+}
+
+/// Unix time in milliseconds.
+#[must_use]
+pub fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// A failure of a run, ready to print and to exit with.
+#[derive(Clone, Debug)]
+pub struct Failure {
+    /// The exit code.
+    pub code: i32,
+    /// A stable machine word: `trust_failure`, `alert_received`, `protocol_error`, `closed_during_handshake`,
+    /// `io_error`, `timeout`, `truncated_close`, `usage`.
+    pub kind: &'static str,
+    /// The message.
+    pub message: String,
+    /// The alert involved (received, or the one the engine sent), `name(number)`.
+    pub alert: Option<String>,
+}
+
+impl Failure {
+    /// A usage error.
+    #[must_use]
+    pub fn usage(message: impl Into<String>) -> Self {
+        Self { code: exit::USAGE, kind: "usage", message: message.into(), alert: None }
+    }
+
+    /// An I/O error.
+    #[must_use]
+    pub fn io(message: impl Into<String>) -> Self {
+        Self { code: exit::IO, kind: "io_error", message: message.into(), alert: None }
+    }
+}
+
+/// Classifies a driver error. `handshake` is true while the handshake had not completed.
+#[must_use]
+pub fn classify(e: &DriveError, rec: &AuthRecord, handshake: bool) -> Failure {
+    if handshake {
+        if let Some(why) = &rec.trust_failure {
+            return Failure {
+                code: exit::TRUST,
+                kind: "trust_failure",
+                message: why.clone(),
+                alert: None,
+            };
+        }
+    }
+    match e {
+        DriveError::Io(err) => Failure::io(format!("I/O error: {err}")),
+        DriveError::Timeout => Failure {
+            code: exit::IO,
+            kind: "timeout",
+            message: if handshake { "timed out during the handshake" } else { "timed out" }.to_owned(),
+            alert: None,
+        },
+        DriveError::AlertReceived(a) => Failure {
+            code: exit::FAILURE,
+            kind: "alert_received",
+            message: format!("the peer sent a fatal alert: {}", names::alert_name(*a)),
+            alert: Some(names::alert_name(*a)),
+        },
+        DriveError::Tls(err) => Failure {
+            code: exit::FAILURE,
+            kind: "protocol_error",
+            message: format!("handshake or protocol failure: {err:?}"),
+            alert: match err {
+                tlskit::Error::Alert(a) => Some(names::alert_name(*a)),
+                _ => None,
+            },
+        },
+        DriveError::Truncated if handshake => Failure {
+            code: exit::FAILURE,
+            kind: "closed_during_handshake",
+            message: "the peer closed the connection during the handshake".to_owned(),
+            alert: None,
+        },
+        DriveError::Truncated => Failure {
+            code: exit::TRUNCATED,
+            kind: "truncated_close",
+            message: "the peer closed the transport without close_notify: the data may be incomplete".to_owned(),
+            alert: None,
+        },
+        DriveError::Closed => Failure {
+            code: exit::FAILURE,
+            kind: "closed_during_handshake",
+            message: "the peer closed the connection (close_notify) during the handshake".to_owned(),
+            alert: None,
+        },
+        DriveError::AuthenticationNeeded => Failure {
+            code: exit::FAILURE,
+            kind: "protocol_error",
+            message: "the verdict was deferred, which this tool never does".to_owned(),
+            alert: None,
+        },
+    }
+}
+
+/// The JSON of a certificate chain, display only.
+#[must_use]
+pub fn chain_json(chain: &[Vec<u8>]) -> Json {
+    Json::Arr(
+        chain
+            .iter()
+            .enumerate()
+            .map(|(i, der)| {
+                let d = crate::certs::describe(der);
+                let s = d.summary.as_ref();
+                Json::obj(vec![
+                    ("index", Json::UInt(i as u64)),
+                    ("sha256", Json::str(names::hex(&d.sha256))),
+                    ("spki_sha256", Json::opt_str(d.spki_sha256.map(|p| names::hex(&p)))),
+                    ("subject", Json::opt_str(s.map(|s| s.subject.clone()))),
+                    ("issuer", Json::opt_str(s.map(|s| s.issuer.clone()))),
+                    ("not_before", Json::opt_str(s.map(|s| s.not_before.to_string()))),
+                    ("not_after", Json::opt_str(s.map(|s| s.not_after.to_string()))),
+                    ("display_only", Json::Bool(true)),
+                ])
+            })
+            .collect(),
+    )
+}
+
+/// The failure as the final JSON result.
+#[must_use]
+pub fn result_json(f: Option<&Failure>, extra: Vec<(&str, Json)>) -> Json {
+    let mut v = vec![
+        ("event", Json::str("result")),
+        ("outcome", Json::str(f.map_or("ok", |f| f.kind))),
+        ("exit_code", Json::UInt(f.map_or(0, |f| f.code as u64))),
+        ("error", Json::opt_str(f.map(|f| f.message.clone()))),
+        ("alert", Json::opt_str(f.and_then(|f| f.alert.clone()))),
+    ];
+    v.extend(extra);
+    Json::obj(v)
+}

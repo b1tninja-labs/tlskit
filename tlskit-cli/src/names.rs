@@ -1,0 +1,235 @@
+//! Names for code points and small text helpers. The code points are those of RFC 9846 Appendix B (read through
+//! `primarysource` for this crate, see `docs/notes/cli.md`) and of the constants `tlskit` itself defines; a value not
+//! in a table is shown as hex, never guessed.
+
+use std::fmt::Write as _;
+
+use tlskit::Alert;
+
+/// Lower-case hex.
+#[must_use]
+pub fn hex(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(s, "{b:02x}");
+    }
+    s
+}
+
+/// Decodes hex (either case); `None` for an odd length or a non-hex character.
+#[must_use]
+pub fn unhex(text: &str) -> Option<Vec<u8>> {
+    let b = text.as_bytes();
+    if b.len() % 2 != 0 {
+        return None;
+    }
+    b.chunks(2)
+        .map(|p| {
+            let hi = char::from(p[0]).to_digit(16)?;
+            let lo = char::from(p[1]).to_digit(16)?;
+            u8::try_from(hi * 16 + lo).ok()
+        })
+        .collect()
+}
+
+/// The alert's `snake_case` name and number, `handshake_failure(40)`.
+#[must_use]
+pub fn alert_name(a: Alert) -> String {
+    let dbg = format!("{a:?}");
+    let name = dbg.split('(').next().unwrap_or("");
+    let mut s = String::new();
+    for (i, c) in name.chars().enumerate() {
+        if c.is_ascii_uppercase() {
+            if i > 0 {
+                s.push('_');
+            }
+            s.push(c.to_ascii_lowercase());
+        } else {
+            s.push(c);
+        }
+    }
+    if matches!(a, Alert::Unknown(_)) {
+        s = "unknown_alert".to_owned();
+    }
+    format!("{s}({})", a.to_u8())
+}
+
+/// `HandshakeType` (RFC 9846 B.3; the TLS 1.2 messages carry the names that appendix gives their code points).
+#[must_use]
+pub fn handshake_type(t: u8) -> String {
+    let n = match t {
+        0 => "hello_request",
+        1 => "client_hello",
+        2 => "server_hello",
+        3 => "hello_verify_request",
+        4 => "new_session_ticket",
+        5 => "end_of_early_data",
+        8 => "encrypted_extensions",
+        11 => "certificate",
+        12 => "server_key_exchange",
+        13 => "certificate_request",
+        14 => "server_hello_done",
+        15 => "certificate_verify",
+        16 => "client_key_exchange",
+        20 => "finished",
+        24 => "key_update",
+        254 => "message_hash",
+        _ => return format!("unknown_handshake_type({t})"),
+    };
+    format!("{n}({t})")
+}
+
+/// `ExtensionType` (RFC 9846 B.3.1, plus the TLS 1.2 code points `tlskit::tls12_msg::extension_type` defines).
+#[must_use]
+pub fn extension(t: u16) -> String {
+    let n = match t {
+        0 => "server_name",
+        5 => "status_request",
+        10 => "supported_groups",
+        11 => "ec_point_formats",
+        13 => "signature_algorithms",
+        14 => "use_srtp",
+        15 => "heartbeat",
+        16 => "application_layer_protocol_negotiation",
+        19 => "client_certificate_type",
+        20 => "server_certificate_type",
+        21 => "padding",
+        23 => "extended_master_secret",
+        27 => "compress_certificate",
+        28 => "record_size_limit",
+        34 => "delegated_credential",
+        39 => "supported_ekt_ciphers",
+        41 => "pre_shared_key",
+        42 => "early_data",
+        43 => "supported_versions",
+        44 => "cookie",
+        45 => "psk_key_exchange_modes",
+        47 => "certificate_authorities",
+        48 => "oid_filters",
+        49 => "post_handshake_auth",
+        50 => "signature_algorithms_cert",
+        51 => "key_share",
+        52 => "transparency_info",
+        55 => "external_id_hash",
+        56 => "external_session_id",
+        57 => "quic_transport_parameters",
+        58 => "ticket_request",
+        0xff01 => "renegotiation_info",
+        64768 => "ech_outer_extensions",
+        65037 => "encrypted_client_hello",
+        _ => return format!("unknown_extension({t})"),
+    };
+    format!("{n}({t})")
+}
+
+/// `NamedGroup` (RFC 9846 B.3.1.4).
+#[must_use]
+pub fn group(g: u16) -> String {
+    let n = match g {
+        0x0017 => "secp256r1",
+        0x0018 => "secp384r1",
+        0x0019 => "secp521r1",
+        0x001d => "x25519",
+        0x001e => "x448",
+        0x0100 => "ffdhe2048",
+        0x0101 => "ffdhe3072",
+        0x0102 => "ffdhe4096",
+        0x0103 => "ffdhe6144",
+        0x0104 => "ffdhe8192",
+        _ => return format!("unknown_group(0x{g:04x})"),
+    };
+    n.to_owned()
+}
+
+/// The group named on the command line, or `None`.
+#[must_use]
+pub fn group_from_name(n: &str) -> Option<u16> {
+    [0x0017, 0x0018, 0x0019, 0x001d, 0x001e]
+        .into_iter()
+        .find(|g| group(*g) == n)
+}
+
+/// `SignatureScheme` (RFC 9846 B.3.1.3).
+#[must_use]
+pub fn scheme(s: u16) -> String {
+    let n = match s {
+        0x0401 => "rsa_pkcs1_sha256",
+        0x0501 => "rsa_pkcs1_sha384",
+        0x0601 => "rsa_pkcs1_sha512",
+        0x0403 => "ecdsa_secp256r1_sha256",
+        0x0503 => "ecdsa_secp384r1_sha384",
+        0x0603 => "ecdsa_secp521r1_sha512",
+        0x0804 => "rsa_pss_rsae_sha256",
+        0x0805 => "rsa_pss_rsae_sha384",
+        0x0806 => "rsa_pss_rsae_sha512",
+        0x0807 => "ed25519",
+        0x0808 => "ed448",
+        0x0809 => "rsa_pss_pss_sha256",
+        0x080a => "rsa_pss_pss_sha384",
+        0x080b => "rsa_pss_pss_sha512",
+        0x0201 => "rsa_pkcs1_sha1",
+        0x0203 => "ecdsa_sha1",
+        _ => return format!("unknown_scheme(0x{s:04x})"),
+    };
+    n.to_owned()
+}
+
+/// The scheme named on the command line, or `None`.
+#[must_use]
+pub fn scheme_from_name(n: &str) -> Option<u16> {
+    [
+        0x0401, 0x0501, 0x0601, 0x0403, 0x0503, 0x0804, 0x0805, 0x0806, 0x0809, 0x080a, 0x080b,
+    ]
+    .into_iter()
+    .find(|s| scheme(*s) == n)
+}
+
+/// The cipher suites `tlskit` implements, by code point and standard name.
+pub const SUITES: &[(u16, &str)] = &[
+    (0x1301, "TLS_AES_128_GCM_SHA256"),
+    (0x1302, "TLS_AES_256_GCM_SHA384"),
+    (0x1303, "TLS_CHACHA20_POLY1305_SHA256"),
+    (0xc02b, "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256"),
+    (0xc02c, "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384"),
+    (0xc02f, "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"),
+    (0xc030, "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384"),
+    (0xcca8, "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256"),
+    (0xcca9, "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256"),
+];
+
+/// A cipher suite as `NAME (0xXXXX)`.
+#[must_use]
+pub fn suite(c: u16) -> String {
+    SUITES.iter().find(|(v, _)| *v == c).map_or_else(
+        || format!("unknown_suite(0x{c:04x})"),
+        |(_, n)| format!("{n} (0x{c:04x})"),
+    )
+}
+
+/// A suite given as a name (`TLS_AES_128_GCM_SHA256`, with or without `TLS_`) or as `0x1301`.
+#[must_use]
+pub fn suite_from_text(t: &str) -> Option<u16> {
+    if let Some(h) = t.strip_prefix("0x") {
+        return u16::from_str_radix(h, 16).ok();
+    }
+    SUITES
+        .iter()
+        .find(|(_, n)| n.eq_ignore_ascii_case(t) || n[4..].eq_ignore_ascii_case(t))
+        .map(|(v, _)| *v)
+}
+
+/// A protocol version field as text (`0x0303` is `TLS 1.2`; `0xfefd` is `DTLS 1.2`).
+#[must_use]
+pub fn version_field(v: u16) -> String {
+    match v {
+        0x0300 => "SSL 3.0".to_owned(),
+        0x0301 => "TLS 1.0".to_owned(),
+        0x0302 => "TLS 1.1".to_owned(),
+        0x0303 => "TLS 1.2".to_owned(),
+        0x0304 => "TLS 1.3".to_owned(),
+        0xfeff => "DTLS 1.0".to_owned(),
+        0xfefd => "DTLS 1.2".to_owned(),
+        0xfefc => "DTLS 1.3".to_owned(),
+        _ => format!("0x{v:04x}"),
+    }
+}

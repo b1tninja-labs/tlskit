@@ -1326,6 +1326,28 @@ impl<A: Authenticator> Client<A> {
         }
     }
 
+    /// The TLS 1.3 secrets derived so far (a view whose `Debug` redacts), `None` for a TLS 1.2 connection or before
+    /// the `ServerHello` chose a version. They are keys: for a key-log file the caller asked for and nothing else.
+    #[must_use]
+    pub fn tls13_secrets(&self) -> Option<&tls13::Secrets> {
+        if self.undecided.is_some() {
+            return None;
+        }
+        match &self.inner {
+            Inner::Tls13(c) => Some(c.handshake().secrets()),
+            _ => None,
+        }
+    }
+
+    /// The TLS 1.2 main secret, once derived (see [`tls12::Handshake::main_secret`]); `None` for TLS 1.3.
+    #[must_use]
+    pub fn tls12_main_secret(&self) -> Option<&[u8]> {
+        match &self.inner {
+            Inner::Tls12(c) if self.undecided.is_none() => c.handshake().main_secret(),
+            _ => None,
+        }
+    }
+
     /// The caller's Authenticator.
     #[must_use]
     pub fn authenticator(&self) -> Option<&A> {

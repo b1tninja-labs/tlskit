@@ -1,0 +1,331 @@
+//! `tlskit listen PORT --cert chain.pem --key key.pem`: the crate's TLS test-peer servers over `tlskit-io`, for lab use
+//! only. They are NOT hardened for exposure to an untrusted network (decision D3): they exist to test clients.
+
+use std::io::Read;
+use std::net::{TcpListener, TcpStream};
+use std::time::Duration;
+
+use tlskit::Result as TlsResult;
+use tlskit::auth::SignatureScheme;
+use tlskit::signer::{EcdsaSigner, RsaPkcs1Signer, RsaPssSigner};
+use tlskit::tls12_msg::{CipherSuite as Suite12, NamedGroup as Group12};
+use tlskit::tls12_server::{
+    Credential, Server as Server12, ServerConfig as Config12, Signer as Signer12,
+};
+use tlskit::tls13::{CipherSuite as Suite13, NamedGroup as Group13};
+use tlskit::tls13_server::{Server as Server13, ServerConfig as Config13, Signer as Signer13};
+use tlskit::tls12_server_resume::{Resumption12, SessionCache12};
+use tlskit::tls13_server_resume::{Resumption13, TicketKey, TicketLedger};
+use tlskit_der::key::PrivateKey;
+use tlskit_io::clock::MonotonicClock;
+use tlskit_io::engine::StreamEngine;
+use tlskit_io::tcp::TcpDriver;
+use tlskit_io::random;
+
+use crate::args::{Args, Flag, Spec};
+use crate::certs;
+use crate::common::{csv, groups, suites, timeout_secs, version_range};
+use crate::hello::{Peek, peek_client_hello};
+use crate::json::Json;
+use crate::names;
+use crate::out::{Out, exit};
+
+/// The `--help` of `listen`.
+#[must_use]
+pub fn spec() -> Spec {
+    Spec {
+        name: "listen",
+        summary: "Serve TLS 1.3 and TLS 1.2 with the crate's test-peer server (LAB USE ONLY: not hardened for an untrusted network).\nEach connection echoes what it receives, or sends --reply TEXT once and closes.\nThe listener prints `listening on ADDR:PORT` on stderr (use PORT 0 for a free port).",
+        positionals: &["PORT"],
+        flags: vec![
+            Flag { name: "cert", value: Some("PEM"), help: "certificate chain, leaf first (PEM) - required" },
+            Flag { name: "key", value: Some("PEM"), help: "private key of the leaf (PKCS#8, PKCS#1 or SEC1 PEM, unencrypted) - required" },
+            Flag { name: "bind", value: Some("ADDR"), help: "address to bind (default 127.0.0.1)" },
+            Flag { name: "alpn", value: Some("a,b"), help: "ALPN protocols to accept (TLS 1.3 only)" },
+            Flag { name: "min-version", value: Some("1.2|1.3"), help: "lowest version served (default 1.2)" },
+            Flag { name: "max-version", value: Some("1.2|1.3"), help: "highest version served (default 1.3)" },
+            Flag { name: "suites", value: Some("a,b"), help: "cipher suites accepted (default: all the crate implements)" },
+            Flag { name: "groups", value: Some("a,b"), help: "key exchange groups accepted (default: x25519, secp256r1, secp384r1)" },
+            Flag { name: "reply", value: Some("TEXT"), help: "answer the first data with TEXT and close (default: echo)" },
+            Flag { name: "no-resume", value: None, help: "do not issue or accept session tickets (default: tickets on, a fresh key per run)" },
+            Flag { name: "once", value: None, help: "serve one connection, then exit (exit 0 if it succeeded)" },
+            Flag { name: "timeout", value: Some("SECONDS"), help: "per-connection limit for the handshake and idle reads (default 10)" },
+            Flag { name: "json", value: None, help: "events as JSON lines on stdout" },
+            Flag { name: "quiet", value: None, help: "no per-connection report" },
+        ],
+    }
+}
+
+enum Signer13Any {
+    Pss(RsaPssSigner),
+    Ec(EcdsaSigner),
+}
+
+impl Signer13 for Signer13Any {
+    fn scheme(&self) -> SignatureScheme {
+        match self {
+            Self::Pss(s) => Signer13::scheme(s),
+            Self::Ec(s) => Signer13::scheme(s),
+        }
+    }
+    fn sign(&mut self, content: &[u8]) -> TlsResult<Vec<u8>> {
+        match self {
+            Self::Pss(s) => Signer13::sign(s, content),
+            Self::Ec(s) => Signer13::sign(s, content),
+        }
+    }
+}
+
+fn signer13(key: PrivateKey) -> Signer13Any {
+    match key {
+        PrivateKey::Rsa(k) => Signer13Any::Pss(RsaPssSigner::new(k, random::boxed())),
+        PrivateKey::P256(k) => Signer13Any::Ec(EcdsaSigner::p256(k)),
+        PrivateKey::P384(k) => Signer13Any::Ec(EcdsaSigner::p384(k)),
+    }
+}
+
+fn signer12(key: PrivateKey) -> Box<dyn Signer12> {
+    match key {
+        PrivateKey::Rsa(k) => Box::new(RsaPkcs1Signer::new(k)),
+        PrivateKey::P256(k) => Box::new(EcdsaSigner::p256(k)),
+        PrivateKey::P384(k) => Box::new(EcdsaSigner::p384(k)),
+    }
+}
+
+struct Setup {
+    chain: Vec<Vec<u8>>,
+    cert_text: String,
+    key_text: String,
+    min12: bool,
+    max13: bool,
+    suites: Vec<u16>,
+    groups: Vec<u16>,
+    alpn: Vec<Vec<u8>>,
+    resume: bool,
+    ticket_key: [u8; 32],
+    cache: SessionCache12,
+    ledger: TicketLedger,
+}
+
+fn build13(s: &Setup) -> Result<Server13<Signer13Any>, String> {
+    let key = certs::load_private_key(&s.key_text)?;
+    let mut cfg = Config13 {
+        certificate_chain: s.chain.clone(),
+        alpn: s.alpn.clone(),
+        ..Config13::default()
+    };
+    let su: Vec<Suite13> = s.suites.iter().filter(|c| (0x1301..=0x1305).contains(*c)).map(|c| Suite13(*c)).collect();
+    if !s.suites.is_empty() {
+        cfg.cipher_suites = su;
+    }
+    if !s.groups.is_empty() {
+        cfg.groups = s.groups.iter().map(|g| Group13(*g)).collect();
+    }
+    let inputs = random::server_inputs(&cfg.groups).map_err(|e| format!("cannot draw secrets: {e:?}"))?;
+    let mut server = Server13::new(cfg, inputs, signer13(key)).map_err(|e| format!("TLS 1.3 server: {e:?}"))?;
+    if s.resume {
+        let mut r = Resumption13::new(TicketKey::new(s.ticket_key), Box::new(random::fail_closed().0));
+        r.ledger = Some(s.ledger.clone());
+        let now = crate::common::now_unix_ms();
+        r.now_ms = now;
+        server = server.with_resumption(r).map_err(|e| format!("TLS 1.3 resumption: {e:?}"))?;
+        server.set_time(now);
+    }
+    Ok(server)
+}
+
+fn build12(s: &Setup) -> Result<Server12, String> {
+    let key = certs::load_private_key(&s.key_text)?;
+    let mut cfg = Config12::new(vec![Credential::ecdhe(s.chain.clone(), signer12(key))]);
+    if !s.suites.is_empty() {
+        cfg.cipher_suites = s.suites.iter().filter(|c| !(0x1301..=0x1305).contains(*c)).map(|c| Suite12(*c)).collect();
+    }
+    if !s.groups.is_empty() {
+        cfg.groups = s.groups.iter().map(|g| Group12(*g)).collect();
+    }
+    cfg.tls13_capable = s.max13;
+    let mut server = Server12::new(cfg, Box::new(random::fail_closed().0)).map_err(|e| format!("TLS 1.2 server: {e:?}"))?;
+    if s.resume {
+        let now = crate::common::now_unix_ms();
+        server = server.with_resumption(Resumption12 {
+            cache: Some(s.cache.clone()),
+            ticket_key: Some(TicketKey::new(s.ticket_key)),
+            now_ms: now,
+            ..Resumption12::default()
+        });
+        server.set_time(now);
+    }
+    Ok(server)
+}
+
+/// Runs `listen`; the return value is the exit code.
+#[must_use]
+pub fn run(args: &Args) -> i32 {
+    let out = Out { json: args.flag("json"), quiet: args.flag("quiet") };
+    match run_inner(args, &out) {
+        Ok(code) => code,
+        Err((code, msg)) => {
+            out.error(&msg);
+            out.event(&Json::obj(vec![
+                ("event", Json::str("result")),
+                ("outcome", Json::str(if code == exit::USAGE { "usage" } else { "error" })),
+                ("exit_code", Json::UInt(code as u64)),
+                ("error", Json::str(msg)),
+            ]));
+            code
+        }
+    }
+}
+
+fn run_inner(args: &Args, out: &Out) -> Result<i32, (i32, String)> {
+    let usage = |m: String| (exit::USAGE, m);
+    let port: u16 = args.positionals[0]
+        .parse()
+        .map_err(|_| usage(format!("`{}` is not a port number (0 picks a free one)", args.positionals[0])))?;
+    let cert_path = args.value("cert").ok_or_else(|| usage("--cert is required".into()))?;
+    let key_path = args.value("key").ok_or_else(|| usage("--key is required".into()))?;
+    let cert_text = std::fs::read_to_string(cert_path).map_err(|e| usage(format!("--cert {cert_path}: {e}")))?;
+    let key_text = std::fs::read_to_string(key_path).map_err(|e| usage(format!("--key {key_path}: {e}")))?;
+    let chain = certs::load_chain(&cert_text).map_err(|e| usage(format!("--cert {cert_path}: {e}")))?;
+    certs::load_private_key(&key_text).map_err(|e| usage(format!("--key {key_path}: {e}")))?;
+    let (floor, ceiling) = version_range(args).map_err(usage)?;
+    let setup = Setup {
+        chain,
+        cert_text,
+        key_text,
+        min12: floor <= tlskit::tls::ProtocolVersion::Tls12,
+        max13: ceiling >= tlskit::tls::ProtocolVersion::Tls13,
+        suites: suites(args).map_err(usage)?.unwrap_or_default(),
+        groups: groups(args).map_err(usage)?.unwrap_or_default(),
+        alpn: args
+            .value("alpn")
+            .map(|t| csv(t).map(|v| v.into_iter().map(String::into_bytes).collect::<Vec<_>>()))
+            .transpose()
+            .map_err(usage)?
+            .unwrap_or_default(),
+        resume: !args.flag("no-resume"),
+        ticket_key: {
+            let mut k = [0u8; 32];
+            tlskit_io::os::fill_random(&mut k).map_err(|e| (exit::IO, format!("{e}")))?;
+            k
+        },
+        cache: SessionCache12::new(64),
+        ledger: TicketLedger::new(256),
+    };
+    let _ = &setup.cert_text;
+    let timeout = Duration::from_secs(timeout_secs(args).map_err(usage)?);
+    let bind = args.value("bind").unwrap_or("127.0.0.1");
+    let listener = TcpListener::bind((bind, port)).map_err(|e| (exit::IO, format!("cannot bind {bind}:{port}: {e}")))?;
+    let local = listener.local_addr().map_err(|e| (exit::IO, e.to_string()))?;
+    out.always(&format!("listening on {local}  (test peer, not hardened: lab use only)"));
+    out.event(&Json::obj(vec![
+        ("event", Json::str("listening")),
+        ("address", Json::str(local.to_string())),
+    ]));
+    let reply = args.value("reply").map(|r| r.as_bytes().to_vec());
+    let once = args.flag("once");
+    loop {
+        let (stream, peer) = match listener.accept() {
+            Ok(x) => x,
+            Err(e) => {
+                out.error(&format!("accept: {e}"));
+                continue;
+            }
+        };
+        let r = serve(stream, &setup, reply.as_deref(), timeout, out, &peer.to_string());
+        if let Err(m) = &r {
+            out.info(&format!("  {peer}: {m}"));
+            out.event(&Json::obj(vec![
+                ("event", Json::str("connection_failed")),
+                ("peer", Json::str(peer.to_string())),
+                ("error", Json::str(m.clone())),
+            ]));
+        }
+        if once {
+            return Ok(if r.is_ok() { exit::OK } else { exit::FAILURE });
+        }
+    }
+}
+
+fn serve(
+    mut stream: TcpStream,
+    setup: &Setup,
+    reply: Option<&[u8]>,
+    timeout: Duration,
+    out: &Out,
+    peer: &str,
+) -> Result<(), String> {
+    stream.set_read_timeout(Some(timeout)).map_err(|e| e.to_string())?;
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let which = loop {
+        match peek_client_hello(&buf) {
+            Peek::NeedMore => {}
+            p => break p,
+        }
+        let n = stream.read(&mut chunk).map_err(|e| format!("reading the ClientHello: {e}"))?;
+        if n == 0 {
+            return Err("closed before a ClientHello".into());
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if buf.len() > 70_000 {
+            return Err("ClientHello too large".into());
+        }
+    };
+    let use13 = match which {
+        Peek::Tls13 if setup.max13 => true,
+        Peek::Tls13 | Peek::Tls12 if setup.min12 => false,
+        Peek::NotHello => return Err("the first message is not a ClientHello".into()),
+        _ => return Err("the client offers no version this listener serves".into()),
+    };
+    if use13 {
+        let engine = build13(setup)?;
+        talk(engine, stream, &buf, reply, timeout, out, peer)
+    } else {
+        let engine = build12(setup)?;
+        talk(engine, stream, &buf, reply, timeout, out, peer)
+    }
+}
+
+fn talk<E: StreamEngine>(
+    mut engine: E,
+    stream: TcpStream,
+    first: &[u8],
+    reply: Option<&[u8]>,
+    timeout: Duration,
+    out: &Out,
+    peer: &str,
+) -> Result<(), String> {
+    let clock = MonotonicClock::new();
+    let early = engine.handle_input(first, clock.now_ms());
+    let mut d = TcpDriver::new(engine, stream, clock).map_err(|e| e.to_string())?;
+    if let Err(e) = early {
+        // The alert the engine queued goes out with the next driver call.
+        let _ = d.next_event(Duration::from_millis(1));
+        return Err(format!("handshake refused: {e:?}"));
+    }
+    d.handshake(timeout).map_err(|e| format!("handshake failed: {e}"))?;
+    out.info(&format!("  {peer}: handshake complete"));
+    out.event(&Json::obj(vec![
+        ("event", Json::str("handshake")),
+        ("peer", Json::str(peer)),
+    ]));
+    let _ = names::hex;
+    loop {
+        match d.recv(timeout) {
+            Ok(Some(data)) => {
+                let answer = reply.map_or_else(|| data.clone(), <[u8]>::to_vec);
+                d.send(&answer).map_err(|e| e.to_string())?;
+                if reply.is_some() {
+                    let _ = d.close();
+                    return Ok(());
+                }
+            }
+            Ok(None) => {
+                let _ = d.close();
+                return Ok(());
+            }
+            Err(e) => return Err(format!("{e}")),
+        }
+    }
+}
