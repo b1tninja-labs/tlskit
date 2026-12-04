@@ -1630,3 +1630,15 @@ fn client_over_record_layer() {}
 #[test]
 #[ignore = "not implemented: cbc hmac suites"]
 fn cbc_hmac_suites() {}
+
+#[test]
+fn ec_point_must_not_be_empty() {
+    // ECPoint is point<1..2^8-1> (RFC 8422 section 5.4): a zero-length point is malformed, not merely invalid.
+    for group in [X25519, P256, P384] {
+        ske_fails(
+            group,
+            |s| s.ske_for(&ecdh_params(3, group, &[]), ECDSA_P256_SHA256),
+            Alert::DecodeError,
+        );
+    }
+}
