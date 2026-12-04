@@ -3,13 +3,24 @@ name = "tlskit-cli"
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
-description = "The tlskit command line (placeholder: built by the CLI work)."
+description = "The tlskit command line: connect, listen, dtls, probe, inspect, cert. std only, no argument-parsing crate."
 license.workspace = true
 publish.workspace = true
+
+# First-party path dependencies only (tests/smoke.rs enforces it): the core, the I/O drivers and the DER tools.
+[dependencies]
+tlskit = { path = ".." }
+tlskit-io = { path = "../tlskit-io" }
+tlskit-der = { path = "../tlskit-der" }
 
 [lints]
 workspace = true
 
+[lib]
+name = "tlskit_cli"
+path = "src/lib.rs"
+
 [[bin]]
 name = "tlskit"
 path = "src/main.rs"
+doc = false

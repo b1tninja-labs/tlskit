@@ -395,6 +395,55 @@ impl Ticket13 {
         }))
     }
 
+    /// Rebuilds a ticket from its stored parts (a ticket a tool wrote to a file and reads back): the inverse of
+    /// the accessors [`Ticket13::identity`], [`Ticket13::psk`], [`Ticket13::lifetime_secs`],
+    /// [`Ticket13::age_add`], [`Ticket13::received_at_ms`], [`Ticket13::suite`], [`Ticket13::hash`] and
+    /// [`Ticket13::server_name`]. The lifetime is clamped to [`MAX_TICKET_LIFETIME_SECS`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] when the identity is empty or the PSK is not `hash.len()` octets.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_parts(
+        identity: &[u8],
+        psk: &[u8],
+        lifetime_secs: u32,
+        age_add: u32,
+        received_at_ms: u64,
+        suite: u16,
+        hash: KdfHash,
+        server_name: &str,
+    ) -> Result<Self> {
+        if identity.is_empty() {
+            return Err(Error::Invalid("empty ticket identity"));
+        }
+        if psk.len() != hash.len() {
+            return Err(Error::Invalid("PSK length does not match the hash"));
+        }
+        Ok(Self {
+            ticket: identity.to_vec(),
+            psk: Secret::new(psk.to_vec()),
+            lifetime_secs: lifetime_secs.min(MAX_TICKET_LIFETIME_SECS),
+            age_add,
+            received_at_ms,
+            suite,
+            hash,
+            server_name: String::from(server_name),
+        })
+    }
+
+    /// The `ticket_age_add` the server sent with the ticket.
+    #[must_use]
+    pub const fn age_add(&self) -> u32 {
+        self.age_add
+    }
+
+    /// The time the ticket was received, on the caller's clock.
+    #[must_use]
+    pub const fn received_at_ms(&self) -> u64 {
+        self.received_at_ms
+    }
+
     /// The PSK identity to put in `PskIdentity.identity`.
     #[must_use]
     pub fn identity(&self) -> &[u8] {

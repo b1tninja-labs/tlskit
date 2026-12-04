@@ -50,3 +50,34 @@ independent published source for the UNVERIFIED SOURCE McGrew-Viega cases above.
 crate on loopback by a harness kept outside the repository. No captured flight, key or certificate was committed and no value from
 those tools is used by any test: there was no defect to reproduce, so no replay vector exists. If one is ever added from a real-implementation
 capture, it belongs in this file with its provenance.
+
+## `tlskit-der` fixtures (OpenSSL, oracle; `docs/notes/tlskit-der.md`)
+
+Produced once with Git's `C:\Program Files\Git\usr\bin\openssl.exe` (OpenSSL 3.5.6, 7 Apr 2026), outside the repository, and pasted in as
+data under `tlskit-der/tests/data/` and `tlskit-der/tests/support/mod.rs`. Nothing runs OpenSSL at test time. The keys and
+certificates are throwaway and exist only for these tests.
+
+| File or constant | What | Command (abridged) |
+|---|---|---|
+| `rsa.pk8.pem`, `p256.pk8.pem`, `p384.pk8.pem` | PKCS #8 keys: RSA 2048, P-256, P-384 | `openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048`, `-algorithm EC -pkeyopt ec_paramgen_curve:P-256` and `P-384` |
+| `rsa.pk1.pem`, `p256.sec1.pem`, `p384.sec1.pem` | the same keys as `RSA PRIVATE KEY` and `EC PRIVATE KEY` | `openssl rsa -traditional`, `openssl ec` |
+| `p256.enc.pem` | the P-256 key as `ENCRYPTED PRIVATE KEY` (PBES2, AES-256-CBC, a throwaway password) | `openssl pkcs8 -topk8 -v2 aes-256-cbc` |
+| `rsa.crt.pem` | self-signed CA certificate, subject `C=US, O=Acme\, Inc., OU=Test\+Dev, CN=rsa.example.test`, SAN DNS x2, IP v4 and v6, one e-mail, basicConstraints critical CA:TRUE pathlen:2 | `openssl req -x509 -addext ...` |
+| `p256.crt.pem` | self-signed, a multi-valued RDN `OU=Unit+CN=p256.example.test`, SAN DNS | `openssl req -x509` |
+| `p384.crt.pem` | self-signed, `C=DE, ST=Berlin, L=Mitte, CN=p384.example.test` | `openssl req -x509` |
+| `leaf.crt.pem` | P-256 leaf signed by the RSA certificate (issuer differs from subject), CA:FALSE | `openssl x509 -req -CA rsa.crt.pem -CAkey rsa.pk8.pem` |
+| `*_FP` | certificate SHA-256 fingerprints | `openssl x509 -noout -fingerprint -sha256` |
+| `*_PIN` | base64 of SHA-256 over the SPKI DER | `openssl x509 -noout -pubkey`, then `openssl pkey -pubin -outform DER`, `openssl dgst -sha256 -binary`, `openssl base64` |
+| `RSA_N`, `P256_PUB`, `P384_PUB`, `P256_PRIV`, `P384_PRIV` | modulus, public points, scalars | `openssl rsa -noout -modulus`, `openssl ec -noout -text` |
+| serials, dates, RFC 2253 subject strings in `tests/summary.rs` | expected summary values | `openssl x509 -noout -serial -startdate -enddate -subject -issuer -nameopt RFC2253` |
+
+Published vectors used in the same tests (not oracles): RFC 4648 §10 base64 vectors, RFC 7468 Figures 12, 13, 15 and 16, the
+`pkcs-1` DER printed in RFC 8017 Appendix C, and the OID arcs of RFC 5280, RFC 5480, RFC 8017 and RFC 4514 against berkit's encoder.
+
+## The command line (`tlskit-cli`, 2026-12-04)
+
+`tlskit-cli/tests/data/*.pem` are copies of the `tlskit-der` fixtures (self-signed P-256, P-384 and RSA-2048 leaves and
+their PKCS#8, PKCS#1 and SEC1 keys, made with OpenSSL once, outside the repository; see the `tlskit-der` notes). The
+manual interop runs of `docs/notes/cli.md` (Git for Windows OpenSSL 3.5.6 `s_server`/`s_client`, Python 3.14 `ssl`) are one-off
+checks of agreement with another implementation; none is run by `cargo test` and no value from them is a vector.
+

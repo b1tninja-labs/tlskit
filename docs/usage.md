@@ -528,3 +528,30 @@ fn main() -> tlskit::Result<()> {
 * **Interoperability is a one-off check, not a test.** The suite agrees with the specifications and with itself; no OpenSSL,
   rustls or Schannel runs in `cargo test`. A loopback run against OpenSSL, Python ssl, Schannel and curl is recorded in
   `docs/notes/interop.md`.
+
+## 10. The command line
+
+The `tlskit` binary (workspace member `tlskit-cli`, `docs/notes/cli.md`) drives the engines over real sockets, for
+labs and for testing. Commands take long flags only (`--flag value` or `--flag=value`), `--help` per command, and never
+prompt. The report goes to stderr, data to stdout, `--json` makes stdout one JSON object per line ending with a
+`result` line. Exit codes: 0 ok, 1 handshake or peer failure, 2 usage, 3 trust failure, 4 I/O or timeout, 5 closed without
+`close_notify`.
+
+```text
+tlskit connect lab:4433                           # refused (exit 3): no trust store yet; the chain and the pins are shown
+tlskit connect lab:4433 --pin spki-sha256:9f2c... # accepted only when the leaf's public key matches; signature verified
+tlskit connect lab:4433 --insecure --send hi      # any chain; warns loudly and prints the fingerprints
+tlskit connect lab:4433 --pin sha256:... --alpn h2 --keylog keys.log --session-file lab.session --json
+tlskit listen 4433 --cert chain.pem --key key.pem --alpn h2 --reply hello    # test peer, lab use only
+tlskit dtls listen 4444 --cert chain.pem --key key.pem --mtu 600
+tlskit dtls connect lab:4444 --pin sha256:... --mtu 600 --send ping
+tlskit probe lab:4433 --json                      # versions, suites, groups, signature schemes accepted
+tlskit inspect capture.hex                        # decode a TLS record stream (--dtls for datagrams)
+tlskit cert chain.pem                             # display-only summary, fingerprints and --pin texts
+```
+
+Trust is a pin (`sha256:` of the leaf certificate, or `spki-sha256:` of its public key) or `--insecure`: real chain
+validation is not implemented (the first-party certificate-path crate is planned). The handshake signature is always
+verified under the leaf's key through `sigverify`. A key log (`--keylog`) is the only place a secret is written; a session
+file (`--session-file`) holds a secret too and is created with mode 0600 where the platform has modes.
+
