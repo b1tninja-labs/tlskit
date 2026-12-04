@@ -1,0 +1,90 @@
+# tlskit: TLS and DTLS, built from the specifications
+
+Status: **created 2026-12-04; spine only.** The crate compiles, holds `Error` and `Alert`, and has an obligation matrix
+of stubs. No cryptography and no protocol is built. `ROADMAP.md` is the authority on what is built.
+
+## The idea
+
+A native, sans-I/O TLS and DTLS library for the portfolio. It exists because `rdpkit` needs a secure channel for RDP
+over TLS (TLS 1.2 and 1.3) and for a DTLS datagram transport, and the nearest project, `tlswire`, is Python, QUIC-only
+(no record layer, no TLS 1.2, no server role) and leans on a third-party package, so a Rust crate cannot use it.
+`tlswire` informs the design and its RFC 8448 vectors carry over; no code is shared.
+
+**Owner rules (2026-12-04):** first-party code only, no third-party dependency of any kind, not even a dev-dependency;
+everything is built in the portfolio from the authoritative specifications (`PORTFOLIO.md`, the self-sufficiency
+principle). `unsafe` is forbidden. Keys and credentials never appear in logs, `Debug` or errors.
+
+## Design
+
+**Sans-I/O.** An engine is a state machine. The caller feeds it received octets (`read_*`), takes the octets to send
+(`write_*`), tells it the time, and gives it randomness. Nothing in the core opens a socket, reads a clock or draws
+entropy; a test supplies fixed randomness and gets byte-identical output, which is how the RFC 8448 traces are
+reproduced.
+
+**Layers.** Primitives (hashes, MACs, KDFs, ciphers, big integers, curves, verify-only RSA and ECDSA) sit under the
+record layer (TLS 1.2, TLS 1.3 and DTLS 1.2 records, with epochs and a replay window for DTLS), which sits under the
+handshake engines (`tls12`, `tls13`, `dtls`), with `resume`, `exporter` and `auth` beside them. The module map is in
+`docs/layout.md`.
+
+**Trust is the caller's.** The engine hands an `Authenticator` the certificate chain as opaque octets together with the
+signature scheme, the signed content and the signature, and gets accept or reject (with the alert to send). The crate
+parses no X.509 and does not verify a certificate's signature; the caller does, with whatever X.509 library it has
+(`rdpkit` has one), and may use this crate's `rsa` and `ecdsa` verify primitives for the check. This is the model
+`tlswire` and `rdpkit`'s `X509Trust` already use. An engine never proceeds to application data after a reject.
+
+**Scope of the first ladder.**
+
+- TLS 1.3 client (RFC 9846, which obsoletes RFC 8446 on 2026-07; both are read through `primarysource`).
+- TLS 1.2 client with ECDHE and AEAD suites. RFC 9846 states it obsoletes RFC 5246 but defines no TLS 1.2 handshake
+  text of its own, so the TLS 1.2 wire layouts remain those of RFC 5246 (marked obsolete by the tool), with RFC 9846
+  appendix D for the renaming and the extended main secret.
+- DTLS 1.2 client (RFC 6347) first; DTLS 1.0 (RFC 4347) only if a live peer needs it; DTLS 1.3 (RFC 9147) later (`ROADMAP.md` D4).
+- Session resumption, the keying material exporter, and the typed `Alert`.
+- Server roles after the clients, first as the test peer for the loopback rows.
+- **Not built by default:** finite-field Diffie-Hellman for TLS 1.2 (never; RFC 10015 deprecates it) and RSA key transport (refused unless the caller sets an explicit flag; D9),
+  renegotiation, compression, 0-RTT (D5), TLS 1.0 and 1.1 (RFC 8996), client certificates until the Authenticator
+  shape is settled, any X.509 parsing, any I/O.
+
+**RSA encryption.** RSAES-OAEP does not belong here. RSAES-PKCS1-v1_5 *encryption* of the pre-master secret exists only
+for the flagged TLS 1.2 RSA key exchange (D9, refused by default; RFC 10015 deprecates it); there is no RSA decryption
+(client only). TLS 1.3 has no RSA key transport, and RDP Standard Security's RSA is a different mechanism that
+`rdpkit::security` already carries. Otherwise the `rsa` module is verify-only (PKCS#1 v1.5 and PSS).
+
+**Suites and groups, first ladder.** TLS 1.3: TLS_AES_128_GCM_SHA256 first, then TLS_AES_256_GCM_SHA384 and
+TLS_CHACHA20_POLY1305_SHA256; groups x25519, secp256r1, secp384r1. TLS 1.2: ECDHE with ECDSA or RSA authentication and
+AES-GCM or ChaCha20-Poly1305 (RFC 5288, 5289, 7905); CBC-HMAC only if `ROADMAP.md` D2 says so.
+
+## Ladder
+
+The ladder is the milestone order of `ROADMAP.md`; each rung is a group of issue-ready rows with written dependencies.
+
+1. **M0 Spine** (done): matrix, sources, layout, `Error`, `Alert`, CI.
+2. **M1 Primitives:** hashes, HMAC, HKDF, PRF, AES, GCM, ChaCha20-Poly1305, constant-time helpers, bignum, RSA verify,
+   X25519, P-256, P-384, ECDSA verify; each against the published vectors, with a second reading of derived constants.
+3. **M2 Record layer and Authenticator:** TLS 1.2 and 1.3 records, KeyUpdate, DTLS 1.2 epochs and replay window, the
+   `Authenticator` trait.
+4. **M3 TLS 1.2 client**, then **M4 TLS 1.3 client** (reproducing the RFC 8448 simple 1-RTT trace byte for byte).
+5. **M5 DTLS 1.2 client** with a caller-driven retransmission timer.
+6. **M6 Exporter and resumption.**
+7. **M7 Server roles** and the loopback suite.
+8. **M8 Hardening:** mutation sweeps, redaction, the side-channel review, second readers.
+
+## Test strategy
+
+- **Specification vectors:** FIPS and NIST examples, the RFC 4231, 2202, 5869, 7748 and 8439 vectors, each cited by
+  section in `docs/sources.md`.
+- **RFC 8448 traces:** the TLS 1.3 handshake traces with their private inputs reproduce every octet and intermediate
+  secret (rows in `tests/traces.rs`).
+- **Loopback:** the crate's own client and server roles complete handshakes over in-memory queues, DTLS across a
+  simulated lossy, reordering channel (`tests/loopback.rs`).
+- **Mutation sweeps:** every decoder and engine, fed truncated and bit-flipped transcripts, fails closed without a
+  panic or an unbounded allocation, in the manner of `rdpkit`'s `tests/robustness.rs`.
+- **No third-party peer.** There is no OpenSSL, rustls or Schannel in the dev set, and none can be added. The crate
+  proves agreement with the specifications and with itself, not interoperability with a deployed server; a capture
+  from a real peer is an owner-run lab step and would be recorded as a vector with its provenance.
+- **Break it once:** per `AGENTS.md`, each test is shown to fail when the behaviour is broken.
+
+## Non-goals
+
+I/O, sockets, a certificate parser or path validator, OCSP and CRL processing, a certificate store, a CLI, QUIC
+(`tlswire` explores it), TLS before 1.2, and any dependency.
