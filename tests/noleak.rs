@@ -376,6 +376,45 @@ enum Class {
 /// `the_inventory_covers_every_public_type_that_holds_octets` until it is added here with a class.
 const INVENTORY: &[(&str, &str, Class, &str)] = &[
     (
+        "tls.rs",
+        "Client",
+        Class::Secret,
+        "the combined client over the TLS 1.2 and TLS 1.3 engines",
+    ),
+    (
+        "tls.rs",
+        "Config",
+        Class::Public,
+        "caller configuration: versions, suites, names, ALPN",
+    ),
+    (
+        "tls.rs",
+        "ConfigBuilder",
+        Class::Public,
+        "caller configuration before validation",
+    ),
+    ("tls.rs", "ConfigError", Class::Public, "a fixed reason"),
+    ("tls.rs", "Event", Class::Plaintext, "ApplicationData"),
+    (
+        "tls.rs",
+        "ExtendedMainSecret",
+        Class::Public,
+        "a policy name",
+    ),
+    ("tls.rs", "RandomError", Class::Public, "a unit error"),
+    (
+        "tls12.rs",
+        "Offered",
+        Class::Public,
+        "what a ClientHello offered: extension types",
+    ),
+    (
+        "tls13.rs",
+        "LegacyOffer",
+        Class::Public,
+        "TLS 1.2 suite code points",
+    ),
+    (
         "tls13_resume.rs",
         "ResumeConfig",
         Class::Secret,
@@ -1942,6 +1981,7 @@ fn no_secret_in_debug_or_error() {
     tls12_client(&mut cov);
     tls12_server(&mut cov);
     tls13_server_and_resumption(&mut cov);
+    tls_facade(&mut cov);
 
     // Every entry that holds a secret or plaintext was built and looked at.
     let mut unexercised = Vec::new();
@@ -1976,6 +2016,12 @@ enum Wipe {
 use Wipe::{Drop as Own, No, Via, ViaGeneric};
 
 const WIPES: &[(&str, &str, Wipe)] = &[
+    ("tls.rs", "Client", ViaGeneric("tls13_keys.rs", "Secret")),
+    (
+        "tls.rs",
+        "Event",
+        No("plaintext handed to the caller, who owns it"),
+    ),
     (
         "tls13_resume.rs",
         "ResumeConfig",
@@ -2701,4 +2747,137 @@ fn tls13_server_and_resumption(cov: &mut Coverage) {
     let mut fresh = Server13::new(cfg(), inputs(), FakeSigner).unwrap();
     let e = fresh.handle_input(&marked(67, 40)).unwrap_err();
     assert_error_clean("server garbage input", &e, &all);
+}
+
+// ------------------------------------------------------------------ the combined client (`tls`)
+
+/// The facade's randomness seam, recording every draw: each is a secret or a public value, and none may be printed.
+struct TlsRng {
+    state: Vec<u8>,
+    log: std::rc::Rc<std::cell::RefCell<Vec<Vec<u8>>>>,
+}
+
+impl tlskit::tls::Random for TlsRng {
+    fn fill(&mut self, out: &mut [u8]) -> Result<(), tlskit::tls::RandomError> {
+        let v = marked(self.state.len() as u8 ^ 0x5a, out.len());
+        self.state.push(0);
+        out.copy_from_slice(&v);
+        self.log.borrow_mut().push(v);
+        Ok(())
+    }
+}
+
+struct FailingRng;
+
+impl tlskit::tls::Random for FailingRng {
+    fn fill(&mut self, _: &mut [u8]) -> Result<(), tlskit::tls::RandomError> {
+        Err(tlskit::tls::RandomError)
+    }
+}
+
+fn tls_facade(cov: &mut Coverage) {
+    use tlskit::tls::{Client, Config, ConfigBuilder, Event};
+    let plain = PLAIN.to_vec();
+    let mk_config = || {
+        let mut b = Config::builder();
+        b.server_name = Some("example.test".into());
+        b.build().unwrap()
+    };
+    assert_debug_clean("tls::Config", &mk_config(), &[]);
+    assert_debug_clean("tls::ConfigBuilder", &ConfigBuilder::default(), &[]);
+    // A failing random source: a fixed-string error, nothing queued.
+    let e = Client::new(mk_config(), Box::new(FailingRng), Accept)
+        .err()
+        .unwrap();
+    assert_error_clean("tls::Client failing rng", &e, &[("plaintext", &plain)]);
+    assert_eq!(
+        tlskit::tls::RandomError.to_string(),
+        "the random source failed"
+    );
+
+    // Against the TLS 1.3 server and the TLS 1.2 server.
+    for tls13 in [true, false] {
+        let log = std::rc::Rc::default();
+        let rng = TlsRng {
+            state: Vec::new(),
+            log: std::rc::Rc::clone(&log),
+        };
+        let mut client = Client::new(mk_config(), Box::new(rng), Accept).unwrap();
+        assert_debug_clean("tls::Client at start", &client, &[("plaintext", &plain)]);
+        let mut s13 = tls13.then(|| {
+            Server13::new(
+                ServerConfig13 {
+                    certificate_chain: fake_chain(),
+                    ..ServerConfig13::default()
+                },
+                ServerInputs {
+                    random: arr(70),
+                    x25519_secret: Some(arr(71)),
+                    p256_secret: Some(arr(72)),
+                    p384_secret: Some(arr(73)),
+                },
+                FakeSigner,
+            )
+            .unwrap()
+        });
+        let mut s12 = (!tls13).then(|| {
+            let mut cfg = server12_config();
+            cfg.tls13_capable = false;
+            Server12::new(cfg, tls12_support::random(74)).unwrap()
+        });
+        for _ in 0..20 {
+            let c = client.take_output();
+            let (s, d) = if let Some(s) = s13.as_mut() {
+                (s.handle_input(&c), s.take_output())
+            } else {
+                let s = s12.as_mut().unwrap();
+                (s.handle_input(&c), s.take_output())
+            };
+            s.unwrap();
+            if c.is_empty() && d.is_empty() {
+                break;
+            }
+            client.handle_input(&d).unwrap();
+        }
+        assert!(client.is_established());
+        let draws: Vec<Vec<u8>> = log.borrow().clone();
+        let mut owned: Vec<(&'static str, Vec<u8>)> =
+            draws.iter().map(|d| ("rng draw", d.clone())).collect();
+        owned.push(("plaintext", plain.clone()));
+        let m = as_marks(&owned);
+        assert_debug_clean("tls::Client", &client, &m);
+        cov.hit("tls.rs", "Client");
+        if let Some(s) = s13.as_mut() {
+            s.send_application_data(&plain).unwrap();
+            client.handle_input(&s.take_output()).unwrap();
+        } else if let Some(s) = s12.as_mut() {
+            s.send_application_data(&plain).unwrap();
+            client.handle_input(&s.take_output()).unwrap();
+        }
+        let mut got = false;
+        while let Some(ev) = client.poll_event() {
+            assert_debug_clean("tls::Event", &ev, &m);
+            got |= matches!(&ev, Event::ApplicationData(d) if *d == plain);
+        }
+        assert!(got);
+        cov.hit("tls.rs", "Event");
+        // A forged record from the server: fail closed, the error and the client say nothing.
+        let mut bad = Vec::new();
+        if let Some(s) = s13.as_mut() {
+            s.send_application_data(&plain).unwrap();
+            bad = s.take_output();
+        } else if let Some(s) = s12.as_mut() {
+            s.send_application_data(&plain).unwrap();
+            bad = s.take_output();
+        }
+        *bad.last_mut().unwrap() ^= 1;
+        let e = client.handle_input(&bad).unwrap_err();
+        assert_error_clean("tls::Client forged record", &e, &m);
+        assert_debug_clean("tls::Client after failure", &client, &m);
+        assert_error_clean(
+            "tls::Client send after failure",
+            &client.send_application_data(&plain).unwrap_err(),
+            &m,
+        );
+    }
 }

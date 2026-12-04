@@ -82,6 +82,16 @@ The branch was merged with `main` three times; each merge brought engines (`tls1
 inventory test failed at once for each new public type, which is its purpose: the owner must add every later engine type to
 `INVENTORY` (and `WIPES`) with a class, and give a secret-holding one a case in `tests/noleak.rs`.
 
+## To classify on merge
+
+`src/tls12_resume.rs` (resume12) had not landed when this was written. Its public types (a `Resume12` configuration or state, and
+anything holding a session, ticket or main secret) will fail the inventory test until each is added to `INVENTORY` and `WIPES`; one
+that holds a `Session12`, `Ticket12` or main secret needs a case in `tests/noleak.rs` (a TLS 1.2 client offering a session to the
+scripted server, and a wrong-session refusal checked for the main secret).
+
+The combined client `tls::Client` is covered against the TLS 1.3 and TLS 1.2 servers with every draw of its `Random` seam as a mark
+(a failing source gives a fixed-string error).
+
 ## Limits of the scan
 
 The scan is a heuristic on declarations: a secret-holding type whose name and fields carry none of the listed words and own no byte
@@ -93,6 +103,15 @@ re-exported from a private module is scanned in its defining file. An enum is sc
 
 | File | Type | Class | Holds |
 |---|---|---|---|
+| `tls.rs` | `Client` | Secret | the combined client over the TLS 1.2 and TLS 1.3 engines |
+| `tls.rs` | `Config` | Public | caller configuration: versions, suites, names, ALPN |
+| `tls.rs` | `ConfigBuilder` | Public | caller configuration before validation |
+| `tls.rs` | `ConfigError` | Public | a fixed reason |
+| `tls.rs` | `Event` | Plaintext | ApplicationData |
+| `tls.rs` | `ExtendedMainSecret` | Public | a policy name |
+| `tls.rs` | `RandomError` | Public | a unit error |
+| `tls12.rs` | `Offered` | Public | what a ClientHello offered: extension types |
+| `tls13.rs` | `LegacyOffer` | Public | TLS 1.2 suite code points |
 | `tls13_resume.rs` | `ResumeConfig` | Secret | a Ticket13 and the clock |
 | `tls13_server.rs` | `Server` | Secret | the engine over the record layer |
 | `tls13_server.rs` | `ServerConfig` | Public | caller configuration: names, ALPN, the retry cookie as sent |
@@ -207,3 +226,4 @@ Each was applied to the library, the test run, and the change reverted. Every on
 | `tls13_server::ServerInputs` Debug prints the X25519 secret | `ServerInputs leaks server x25519` |
 | `tls13_server::ServerHandshake` Debug prints the master secret | `ServerHandshake leaks master` |
 | `ResumeConfig` Debug prints the PSK of its ticket | `ResumeConfig leaks psk` |
+| `tls::Event` Debug prints the data | `tls::Event leaks plaintext` |

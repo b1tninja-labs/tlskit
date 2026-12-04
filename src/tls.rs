@@ -534,7 +534,7 @@ impl Config {
 // ---- events -----------------------------------------------------------------------------------------------------
 
 /// What a [`Client`] reports, whatever version was negotiated.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Event {
     /// The handshake is complete; application data may flow both ways.
     HandshakeComplete,
@@ -552,6 +552,21 @@ pub enum Event {
     TruncatedClose,
     /// A fatal alert, or the refusal of a HelloRequest, was queued for the server.
     AlertSent(Alert),
+}
+
+impl fmt::Debug for Event {
+    /// Application data is plaintext: only its length is shown.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::HandshakeComplete => f.write_str("HandshakeComplete"),
+            Self::ApplicationData(d) => write!(f, "ApplicationData({} octets)", d.len()),
+            Self::PeerClosed => f.write_str("PeerClosed"),
+            Self::AlertReceived(a) => f.debug_tuple("AlertReceived").field(a).finish(),
+            Self::AuthenticationNeeded => f.write_str("AuthenticationNeeded"),
+            Self::TruncatedClose => f.write_str("TruncatedClose"),
+            Self::AlertSent(a) => f.debug_tuple("AlertSent").field(a).finish(),
+        }
+    }
 }
 
 // ---- the client -------------------------------------------------------------------------------------------------
