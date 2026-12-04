@@ -531,14 +531,8 @@ pub fn chain_json(chain: &[Vec<u8>]) -> Json {
                     ),
                     ("subject", Json::opt_str(s.map(|s| s.subject.clone()))),
                     ("issuer", Json::opt_str(s.map(|s| s.issuer.clone()))),
-                    (
-                        "not_before",
-                        Json::opt_str(s.map(|s| s.not_before.clone())),
-                    ),
-                    (
-                        "not_after",
-                        Json::opt_str(s.map(|s| s.not_after.clone())),
-                    ),
+                    ("not_before", Json::opt_str(s.map(|s| s.not_before.clone()))),
+                    ("not_after", Json::opt_str(s.map(|s| s.not_after.clone()))),
                     ("display_only", Json::Bool(true)),
                 ])
             })
