@@ -1671,7 +1671,6 @@ mod over_records {
         pub server: Server,
         pub tx: Tls12Sender,
         pub rx: Tls12Receiver,
-        pub suite: u16,
     }
 
     /// Runs a whole handshake over records, feeding the client one octet at a time; returns both ends.
@@ -1683,7 +1682,6 @@ mod over_records {
             server: Server::new(suite, group),
             tx: Tls12Sender::new(),
             rx: Tls12Receiver::new(),
-            suite,
         };
         // ClientHello.
         let mut bytes = client.take_output();
@@ -1813,7 +1811,6 @@ fn client_over_record_layer() {
 fn client_over_records_failures() {
     use over_records::*;
     use tlskit::record::ContentType;
-    use tlskit::tls12::Event;
     // A corrupted record after the handshake: bad_record_mac, a fatal alert out, nothing more accepted.
     let (mut client, mut peer) = connect(0xc02b, X25519, 100_000);
     let mut wire = Vec::new();

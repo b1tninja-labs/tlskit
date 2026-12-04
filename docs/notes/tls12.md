@@ -3,22 +3,23 @@
 Branch `tls12`. Modules: `src/tls12.rs` (the engine: `Config`, `Random`, `Handshake`, `Output`, `TrafficKeys`,
 `derive_master_secret`, `derive_key_block`, `finished_verify_data`) and `src/tls12_msg.rs` (message framing and codecs:
 `encode_client_hello`, `decode_server_hello`, `decode_ecdhe_server_key_exchange`, `decode_certificate`,
-`HandshakeBuffer`, the suite, group and extension code points). Tests: `tests/tls12.rs`, `tests/tls12_support/mod.rs`
+the suite, group and extension code points). Tests: `tests/tls12.rs`, `tests/tls12_support/mod.rs`
 (the scripted server and test Authenticator), one test in `tests/auth.rs`. No third-party code, no `unsafe`.
 
-## Shape and the decision about records
+## Shape
 
-The record layer (`record`) had not landed on `main` when this was built (`git log main` showed only `wire`, the
-`Authenticator` and the placeholders). Following the wave brief the engine works on handshake **messages**, not octets:
-`Handshake::handle_handshake(message, &mut dyn Authenticator)` takes one complete message (header included),
-`handle_change_cipher_spec(body)` and `handle_alert(body)` take the other two record types, and every call returns an
-ordered `Vec<Output>`: `Handshake(msg)`, `ChangeCipherSpec`, `WriteKeys(TrafficKeys)`, `ReadKeys(TrafficKeys)`,
-`Alert{fatal, alert}`, `Established`, `Closed`. `HandshakeBuffer` cuts a handshake byte stream into messages (the
-record layer's reassembly row owns the real thing; this is the minimal framing). The sans-I/O `Client`
-(`handle_input`, `take_output`, events, `send_application_data`, `close`) that joins the engine to `record` is **not
-built**: ROADMAP row `tls12::client_over_record_layer` is `[open]` with a stub. The owner session resumes this agent
-once `record` is on `main`; the adapter is thin (frame `Output::Handshake` into handshake records, install the keys,
-feed records back in; reassembly and the "buffer empty at ChangeCipherSpec" check are the adapter's).
+The engine works on handshake **messages**: `Handshake::handle_handshake(message, &mut dyn Authenticator)` takes one
+complete message (header included), `handle_change_cipher_spec(body)` and `handle_alert(body)` take the other two
+record types, and every call returns an ordered `Vec<Output>`: `Handshake(msg)`, `ChangeCipherSpec`,
+`WriteKeys(TrafficKeys)`, `ReadKeys(TrafficKeys)`, `Alert{fatal, alert}`, `Established`, `Closed`. `Client<A>` (in
+`src/tls12.rs`) joins it to `record` (merged from `main` after the first report): `Tls12Sender`/`Tls12Receiver` frame and
+protect, `record::HandshakeBuffer` reassembles (this branch first had its own buffer; it was dropped when `record`
+landed), `Tls12WriteKeys::new(protection, &[], key, iv)` turns `TrafficKeys` into record keys. API: `Client::new(config,
+rng, auth)` (queues the ClientHello), `handle_input(&[u8])`, `take_output() -> Vec<u8>`, `poll_event() -> Option<Event>`
+(`HandshakeComplete`, `ApplicationData(Vec<u8>)`, `Closed`), `send_application_data`, `close`. Any error is fatal: the
+alert (the engine's, the record layer's such as `bad_record_mac`, or `unexpected_message` for interleaving) is queued
+in the output, the engine forgets its keys (`Handshake::fail_with`), and a fatal alert received from the server is
+not answered. After a closure alert further input is ignored.
 
 ## Decisions
 
@@ -160,8 +161,9 @@ change reverted with `git checkout`. "Survived" lines name what was added or acc
 | explicit curve types accepted (codec) | `server_key_exchange_refusals` |
 | ClientHello: extended_master_secret code point changed; renegotiation_info code point changed; supported_versions order swapped; ec_point_formats value changed; server name type changed | `client_hello_and_extensions` |
 | empty certificate entry accepted (codec) | `certificate_message_rules` |
-| handshake buffer bound removed | `handshake_buffer_splits_messages` |
 | empty ECPoint accepted (codec) | first run survived (the later length check hid it behind another alert); `ec_point_must_not_be_empty` added and kills it |
+| `Client`: read keys not installed; write keys not installed; GCM-128 mapped to GCM-256 keys; interleaved record types not rejected; application data accepted before completion; record-layer error leaves the engine established; a fatal alert from the server echoed back | `client_handshake_ecdhe_gcm`, `client_over_record_layer`, `client_over_records_failures` |
+| `Client`: `require_aligned` before installing read keys removed | survives, as an equivalent mutation: `reject_interleaving` already refuses the ChangeCipherSpec record that would find a partial message, so the check is defence in depth |
 
 Not observable through the public API, so not mutation-checked: the wiping of the master secret, the expected server
 Finished, the pending key sets and the ephemeral scalar buffers (`forget()`, `ct::zeroize` calls), and that
@@ -172,7 +174,6 @@ corrected and re-run, and all are in the table above.
 
 ## Open points and owner decisions
 
-* `Client` over the record layer: row `tls12::client_over_record_layer` (waits for `record`).
 * CBC-HMAC suites: row `tls12::cbc_hmac_suites`, depends on D2 and `record::tls12_cbc_hmac_record`.
 * Whether the RSA key transport hook belongs on `Authenticator` (as built) or on a separate trait.
 * Whether an unsolicited NewSessionTicket should be tolerated (brief) or refused (as built, unverified against RFC 5077).
