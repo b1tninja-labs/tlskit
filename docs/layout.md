@@ -81,6 +81,7 @@ kept in step with the directory:
 - `record-version.md`: the record header version policy (`RecordVersionPolicy`): RFC lines read, the accepted sets per state, the alert choice, the tension with "MUST be ignored" and the mutation table (`record`).
 - `review13.md`: the independent review of the TLS 1.3 engines against RFC 9846: MUST matrix, independent key schedule, findings and mutation table (`tests/review13.rs`).
 - `resume.md`: resumption building blocks: tickets, PSK binders, sessions and the store (`resume`).
+- `review-dtls.md`: the independent review of the DTLS 1.2 client and the record layers: sources read, the RFC 6347 errata, the MUST/SHOULD matrix, the Lucky13 assessment and the mutation table (`tests/review_dtls.rs`).
 - `roadmap-rows.md`: the matrix check `tests/roadmap_rows.rs` and the rules it enforces.
 - `robustness.md`: panic freedom and fail-closed sweeps over decoders and engines (`tests/robustness.rs`).
 - `rsa.md`: big integers and RSA (`bignum`, `rsa`).

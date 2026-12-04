@@ -290,6 +290,15 @@ RFC 6347 by RFC 9147 which is DTLS 1.3 only); RFC 6347 sections 1, 4.1 (to 4.1.2
 RFC 9846 appendix D beyond a grep hit list, RFC 9147, RFC 6347 section 4.1.2.7 and the rest of section 4.2.1. The web
 material on other libraries' behaviour was gathered by the coordinator and is unverified here.
 
+## Independent review of DTLS 1.2 and the record layers (branch `reviewdtls`; `docs/notes/review-dtls.md`)
+
+Read through `rfc_read`, `rfc_grep`, `rfc_info` and `rfc_errata` on 2026-12-04: RFC 6347 sections 3 to 3.3, 4.1 to 4.1.2.7, 4.2 to
+4.2.8 (Figures 1 to 3 included) and 4.3, and all nine errata on file (none verified); RFC 5246 sections 6.2.3 to 6.2.3.3; RFC 5288
+section 3; RFC 7905 section 2 and its erratum 5251; RFC 9846 sections 4.7.3, 5.1 to 5.5, 7.1 to 7.3 and appendix F.2, F.3, F.4 (first
+two items). Status lines only: RFC 9147 (DTLS 1.3 only; obsoletes RFC 6347, so no current text restates DTLS 1.2), RFC 7507
+(obsolete by RFC 8996), RFC 8996, RFC 9146 and RFC 10015. Not read: RFC 6347 sections 1, 2, 5 to 8, RFC 9846 appendix D, F.1, the
+rest of F.4 and F.5, section 8, the text of RFC 9147, RFC 9146 and RFC 10015.
+
 ## `dtls_server` (DTLS 1.2 server test peer; `docs/notes/dtls-server.md`)
 
 RFC 6347 §4.2.1 read in full through `rfc_read` on 2026-12-04 (RFC 6347 is obsolete by RFC 9147, which is DTLS 1.3 only, so no
