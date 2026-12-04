@@ -100,4 +100,13 @@ behaviour is broken.
 
 ## Mutations (each reverted)
 
-See the end of this file for the list filled in after the run.
+Each mutation was made in `src`, `cargo test --test review12` run, and the change reverted. All were caught:
+
+- key block MAC key order swapped (`cbc_suites_full_handshake_and_records`)
+- `"client finished"` label changed (abbreviated, CertificateRequest, HelloRequest and server tests)
+- ServerKeyExchange scheme-offered check removed (`ske_signed_with_an_algorithm_the_client_did_not_offer_is_refused`)
+- EMS label changed to `"master secret"` (many)
+- trailing-dot strip removed, IP-literal check removed (`sni_never_carries_an_ip_literal_or_a_trailing_dot`)
+- configured-scheme refusal removed (`signature_algorithms_lists_only_pairs_the_client_accepts`)
+- server CCS body check removed (`server_finished_rules`); server null-compression check removed
+- downgrade sentinel check removed (`downgrade_sentinels_for_a_tls13_capable_client`)
