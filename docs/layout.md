@@ -45,6 +45,7 @@ kept in step with the directory:
 - `exporter.md`: keying material exporters and channel bindings (`exporter`).
 - `dtls-timer.md`: the DTLS 1.2 retransmission state machine (`dtls_timer`).
 - `roadmap-rows.md`: the matrix check `tests/roadmap_rows.rs` and the rules it enforces.
+- `record.md`: the record layer (TLS 1.2, TLS 1.3, DTLS 1.2): sources read, vectors, the CBC side-channel statement and the API for the handshake engines (`record`).
 
 ## Adding a module
 
