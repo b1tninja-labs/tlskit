@@ -28,10 +28,10 @@ use tlskit::hash::Hash;
 use tlskit::hkdf::expand_label;
 use tlskit::hmac::Hmac;
 use tlskit::record::{
-    ContentType, DTLS_HEADER_LEN, DiscardReason, DtlsReceiver, DtlsSender, Entropy,
-    HandshakeBuffer, MAX_PLAINTEXT_LEN, MacAlg, ReplayCheck, ReplayWindow, TLS_HEADER_LEN,
-    TLS12_MAX_CIPHERTEXT_LEN, TLS13_MAX_CIPHERTEXT_LEN, Tls12Protection, Tls12Receiver,
-    Tls12Sender, Tls12Suite, Tls12WriteKeys, Tls13Receiver, Tls13Sender, Tls13Suite,
+    ContentType, DTLS_HEADER_LEN, DiscardReason, DtlsReceiver, DtlsSender, Endpoint, Entropy,
+    HandshakeBuffer, MAX_PLAINTEXT_LEN, MacAlg, RecordVersionPolicy, ReplayCheck, ReplayWindow,
+    TLS_HEADER_LEN, TLS12_MAX_CIPHERTEXT_LEN, TLS13_MAX_CIPHERTEXT_LEN, Tls12Protection,
+    Tls12Receiver, Tls12Sender, Tls12Suite, Tls12WriteKeys, Tls13Receiver, Tls13Sender, Tls13Suite,
     parse_dtls_header, parse_tls_header, split_datagram,
 };
 use tlskit::sha1::Sha1;
@@ -338,15 +338,25 @@ fn record_limits_and_fragmentation() {
     ] {
         let data: Vec<u8> = (0..len).map(|i| u8::try_from(i % 251).unwrap()).collect();
         // TLS 1.2 plaintext.
-        let mut wire = Vec::new();
-        Tls12Sender::new()
-            .write(ContentType::ApplicationData, &data, &mut wire)
-            .unwrap();
-        let got = read_all(&mut Tls12Receiver::new(), &wire);
-        assert_eq!(got.len(), records, "TLS 1.2 plaintext, {len} octets");
-        let joined: Vec<u8> = got.iter().flat_map(|(_, d)| d.clone()).collect();
-        assert_eq!(joined, data);
-        assert!(got.iter().all(|(_, d)| d.len() <= MAX_PLAINTEXT_LEN));
+        // Handshake records, because the receiver refuses plaintext application data and a zero-length handshake
+        // fragment (RFC 5246 section 6.2.1; see tests/record_version.rs).
+        if len == 0 {
+            assert_eq!(
+                Tls12Receiver::new().read(&[22, 3, 3, 0, 0]),
+                Err(Error::Alert(Alert::UnexpectedMessage)),
+                "a zero-length handshake fragment is refused"
+            );
+        } else {
+            let mut wire = Vec::new();
+            Tls12Sender::new()
+                .write(ContentType::Handshake, &data, &mut wire)
+                .unwrap();
+            let got = read_all(&mut Tls12Receiver::new(), &wire);
+            assert_eq!(got.len(), records, "TLS 1.2 plaintext, {len} octets");
+            let joined: Vec<u8> = got.iter().flat_map(|(_, d)| d.clone()).collect();
+            assert_eq!(joined, data);
+            assert!(got.iter().all(|(_, d)| d.len() <= MAX_PLAINTEXT_LEN));
+        }
         // TLS 1.2 protected (AES-128-GCM).
         let (mut tx, mut rx, _) = tls12_pair(Tls12Protection::AesGcm128);
         let mut wire = Vec::new();
@@ -1324,10 +1334,19 @@ fn tls13_record_protection() {
     tx.set_plaintext_version(0x0301);
     let ch = t13_write(&mut tx, ContentType::Handshake, b"\x01\x00\x00\x00");
     assert_eq!(&ch[..3], &[22, 3, 1]);
+    let mut server_rx = Tls13Receiver::new();
+    server_rx.set_endpoint(Endpoint::Server);
     assert_eq!(
-        Tls13Receiver::new().read(&ch).unwrap().0.unwrap().version,
+        server_rx.read(&ch).unwrap().0.unwrap().version,
         0x0301,
-        "version is ignored"
+        "a server-side receiver accepts the initial ClientHello version"
+    );
+    let mut lenient = Tls13Receiver::new();
+    lenient.set_version_policy(RecordVersionPolicy::Lenient);
+    assert_eq!(
+        lenient.read(&ch).unwrap().0.unwrap().version,
+        0x0301,
+        "Lenient ignores the version"
     );
 
     // The dummy change_cipher_spec of the compatibility mode (RFC 9846 section 5, appendix E.4).

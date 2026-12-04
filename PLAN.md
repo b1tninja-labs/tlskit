@@ -1,7 +1,10 @@
 # tlskit: TLS and DTLS, built from the specifications
 
-Status: **created 2026-12-04; spine only.** The crate compiles, holds `Error` and `Alert`, and has an obligation matrix
-of stubs. No cryptography and no protocol is built. `ROADMAP.md` is the authority on what is built.
+Status (2026-12-04): **the clients are built, including the DTLS 1.2 client; the servers are TLS test peers only.** The TLS 1.3 and TLS 1.2 clients, their front end
+(`tls`), the record layer, resumption, the exporter, the signature helper and the TLS 1.3 and TLS 1.2 server test peers
+are built and tested. The DTLS 1.2 client engine is built on its parts; the DTLS server is not. `ROADMAP.md` is the authority
+on what is built; the Ladder section below says where each rung stands, and `README.md` and `docs/layout.md` list the
+modules.
 
 ## The idea
 
@@ -45,29 +48,52 @@ parses no X.509 and does not verify a certificate's signature; the caller does, 
   renegotiation, compression, 0-RTT (D5), TLS 1.0 and 1.1 (RFC 8996), client certificates until the Authenticator
   shape is settled, any X.509 parsing, any I/O.
 
-**RSA encryption.** RSAES-OAEP does not belong here. RSAES-PKCS1-v1_5 *encryption* of the pre-master secret exists only
-for the flagged TLS 1.2 RSA key exchange (D9, refused by default; RFC 10015 deprecates it); there is no RSA decryption
-(client only). TLS 1.3 has no RSA key transport, and RDP Standard Security's RSA is a different mechanism that
+**RSA encryption.** RSAES-OAEP does not belong here. RSAES-PKCS1-v1_5 exists only for the flagged TLS 1.2 RSA key
+exchange (D9, refused by default; RFC 10015 deprecates it): the client *encrypts* the pre-master secret, and the TLS 1.2
+test-peer server decrypts it with the fixed-length form that substitutes a fallback on every defect, behind the same
+flag. TLS 1.3 has no RSA key transport, and RDP Standard Security's RSA is a different mechanism that
 `rdpkit::security` already carries. Otherwise the `rsa` module is verify-only (PKCS#1 v1.5 and PSS).
 
 **Suites and groups, first ladder.** TLS 1.3: TLS_AES_128_GCM_SHA256 first, then TLS_AES_256_GCM_SHA384 and
 TLS_CHACHA20_POLY1305_SHA256; groups x25519, secp256r1, secp384r1. TLS 1.2: ECDHE with ECDSA or RSA authentication and
-AES-GCM or ChaCha20-Poly1305 (RFC 5288, 5289, 7905); CBC-HMAC only if `ROADMAP.md` D2 says so.
+AES-GCM or ChaCha20-Poly1305 (RFC 5288, 5289, 7905); the CBC-HMAC suites are built and opt-in (`Config::with_cbc_suites`, D2).
 
 ## Ladder
 
 The ladder is the milestone order of `ROADMAP.md`; each rung is a group of issue-ready rows with written dependencies.
+The state below is as of this revision; the rows are the authority.
 
 1. **M0 Spine** (done): matrix, sources, layout, `Error`, `Alert`, CI.
-2. **M1 Primitives:** hashes, HMAC, HKDF, PRF, AES, GCM, ChaCha20-Poly1305, constant-time helpers, bignum, RSA verify,
-   X25519, P-256, P-384, ECDSA verify; each against the published vectors, with a second reading of derived constants.
-3. **M2 Record layer and Authenticator:** TLS 1.2 and 1.3 records, KeyUpdate, DTLS 1.2 epochs and replay window, the
-   `Authenticator` trait.
-4. **M3 TLS 1.2 client**, then **M4 TLS 1.3 client** (reproducing the RFC 8448 simple 1-RTT trace byte for byte).
-5. **M5 DTLS 1.2 client** with a caller-driven retransmission timer.
-6. **M6 Exporter and resumption.**
-7. **M7 Server roles** and the loopback suite.
-8. **M8 Hardening:** mutation sweeps, redaction, the side-channel review, second readers.
+2. **M1 Primitives** (done): hashes, HMAC, HKDF, PRF, AES, GCM, ChaCha20-Poly1305, constant-time helpers, bignum, RSA
+   verify, X25519, P-256, P-384, ECDSA verify; each against the published vectors, with a second reading of derived
+   constants and the Wycheproof vectors. One row is open: the constant-time evidence for secret bignum operations
+   (`bignum::secret_operations_are_constant_time`).
+3. **M2 Record layer and Authenticator** (merged, one row open): TLS 1.2 and 1.3 records, KeyUpdate, DTLS 1.2 epochs
+   and replay window, the `Authenticator` trait, and (M2b) the `sigverify` helper. Open: skipping rejected early data at
+   a TLS 1.3 server, and `auth::rejection_aborts_with_the_right_alert` (its TLS 1.2 and TLS 1.3 halves are `[ok]` in M3
+   and M4).
+4. **M3 TLS 1.2 client** and **M4 TLS 1.3 client** (merged): both over the record layer, the RFC 8448 traces reproduced
+   byte for byte, HelloRetryRequest, KeyUpdate, CBC-HMAC opt-in.
+5. **M5 DTLS 1.2 client** (merged): the handshake framing and reassembly (`dtls_frag`), the cookie exchange
+   (`dtls_cookie`), the retransmission timer (`dtls_timer`) and the client engine `dtls` (datagram limit, retransmission
+   by deadline, DTLS alerts; DTLS 1.0 and 1.3 are not offered). AEAD ECDHE suites only; no DTLS resumption.
+6. **M6 Exporter and resumption** (merged): the exporter and channel bindings, TLS 1.3 PSK resumption and TLS 1.2
+   abbreviated handshakes, the session store.
+7. **M7 Server roles and the loopback suite** (TLS servers merged as test peers; DTLS server and loopback open): `tls13_server` and
+   `tls12_server` exist. Open: the DTLS 1.2 server, and the loopback rows that run the crate's own client against its own
+   server (`tests/loopback.rs`) for TLS 1.3, TLS 1.2 and DTLS across a lossy channel.
+8. **M8 Hardening** (partly done): the decoder and engine mutation sweeps for the clients, the redaction check
+   (`tests/noleak.rs`) and the second readers are done. Open: sweeps of the DTLS client and the server engines, and the
+   written side-channel review (decision D6).
+9. **M9 Consumer needs (`rdpkit`)** (mostly done, `docs/integration.md`): the front end `tls`, the policy value, the
+   extended main secret setting, deferred verdicts, one record per write, the final flight as one buffer, truncation
+   and alert events, the failing random source. Open: per-connection resumption switch-off in the front end, and the
+   three DTLS rows (a 1132-octet datagram limit, caller timer settings, datagram-shaped output), which the DTLS client
+   now has to be shown to meet.
+
+What remains, in order: the DTLS 1.2 server, then the loopback rows, then the M8 and M9 leftovers that depend on them. The two decisions still
+owner-held are D6 (how much side-channel assurance beyond review) and D3 (whether the server roles become supported
+API or stay test peers).
 
 ## Test strategy
 

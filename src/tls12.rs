@@ -41,7 +41,46 @@
 //! [`Resume12`] and [`Client::new_resuming`]; without it a non-empty `session_id` that the server echoes is refused,
 //! and a `NewSessionTicket` is refused as `unexpected_message` because the engine never offers the `session_ticket`
 //! extension.
-
+//!
+//! # Example
+//!
+//! The record-level [`Client`] with a [`Random`] that is a counter (**not** a random source). A whole handshake
+//! against the crate's TLS 1.2 test peer is in `docs/usage.md`.
+//!
+//! ```
+//! use tlskit::Alert;
+//! use tlskit::auth::{Authenticator, ServerAuth, Verdict};
+//! use tlskit::tls12::{Client, Config, Event, Random};
+//!
+//! struct Counter(u8);
+//! impl Random for Counter {
+//!     fn fill(&mut self, out: &mut [u8]) {
+//!         for b in out {
+//!             self.0 = self.0.wrapping_add(1);
+//!             *b = self.0;
+//!         }
+//!     }
+//! }
+//!
+//! struct Refuse;
+//! impl Authenticator for Refuse {
+//!     fn authenticate_server(&mut self, _: &ServerAuth<'_>) -> Verdict {
+//!         Verdict::Reject(Alert::BadCertificate)
+//!     }
+//! }
+//!
+//! let mut client = Client::new(Config::default(), Box::new(Counter(0)), Refuse).unwrap();
+//! let hello = client.take_output();
+//! assert_eq!(hello[0], 22, "the ClientHello is queued by `new`");
+//! assert!(!client.is_established());
+//! assert!(client.send_application_data(b"early").is_err());
+//! assert!(client.take_output().is_empty(), "and nothing was queued");
+//!
+//! // The transport ended with no close_notify: a distinct event, never a clean close.
+//! client.transport_closed();
+//! assert_eq!(client.poll_event(), Some(Event::TruncatedClose));
+//! assert!(client.is_closed());
+//! ```
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::string::String;
@@ -54,7 +93,7 @@ use crate::error::{Alert, Error, Result};
 use crate::hash::{Digest, Hash};
 use crate::record::{
     ContentType, DTLS12_VERSION, HandshakeBuffer as RecordHandshakeBuffer, MacAlg, Received,
-    Tls12Protection, Tls12Receiver, Tls12Sender, Tls12WriteKeys,
+    RecordVersionPolicy, Tls12Protection, Tls12Receiver, Tls12Sender, Tls12WriteKeys,
 };
 use crate::rsa::RsaPublicKey;
 use crate::sha2::{Sha256, Sha384};
@@ -1644,6 +1683,12 @@ impl<A: Authenticator> Client<A> {
         })
     }
 
+    /// Chooses how the record version field of what the server sends is checked (default
+    /// [`RecordVersionPolicy::Strict`]; see `docs/notes/record-version.md`). Call it before feeding input.
+    pub fn set_record_version_policy(&mut self, policy: RecordVersionPolicy) {
+        self.rx.set_version_policy(policy);
+    }
+
     /// The Authenticator the caller supplied.
     #[must_use]
     pub const fn authenticator(&self) -> &A {
@@ -1897,6 +1942,10 @@ impl<A: Authenticator> Client<A> {
                 break;
             };
             let outs = self.engine(|hs, auth| hs.handle_handshake(&m.encoded, auth))?;
+            if m.msg_type == handshake_type::SERVER_HELLO {
+                // The version is known: Strict now wants exactly 0x0303 on every record (RFC 5246 section 6.2.1).
+                self.rx.set_version_negotiated();
+            }
             self.apply(outs)?;
             if self.hs.awaiting_authentication() {
                 self.events.push_back(Event::AuthenticationNeeded);

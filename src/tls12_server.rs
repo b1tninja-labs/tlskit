@@ -53,8 +53,8 @@ use crate::auth::SignatureScheme;
 use crate::error::{Alert, Error, Result};
 use crate::hash::{Digest, Hash};
 use crate::record::{
-    ContentType, HandshakeBuffer as RecordHandshakeBuffer, Received, Tls12Protection,
-    Tls12Receiver, Tls12Sender, Tls12WriteKeys,
+    ContentType, Endpoint, HandshakeBuffer as RecordHandshakeBuffer, Received, RecordVersionPolicy,
+    Tls12Protection, Tls12Receiver, Tls12Sender, Tls12WriteKeys,
 };
 use crate::rsa::RsaPrivateKey;
 use crate::sha2::{Sha256, Sha384};
@@ -1231,16 +1231,24 @@ impl Server {
     ///
     /// As [`ServerHandshake::new`].
     pub fn new(config: ServerConfig, rng: Box<dyn Random>) -> Result<Self> {
+        let mut rx = Tls12Receiver::new();
+        rx.set_endpoint(Endpoint::Server);
         Ok(Self {
             hs: ServerHandshake::new(config, rng)?,
             tx: Tls12Sender::new(),
-            rx: Tls12Receiver::new(),
+            rx,
             reassembly: RecordHandshakeBuffer::new(),
             input: Vec::new(),
             output: Vec::new(),
             events: VecDeque::new(),
             dead: false,
         })
+    }
+
+    /// Chooses how the record version field of what the client sends is checked (default
+    /// [`RecordVersionPolicy::Strict`]; see `docs/notes/record-version.md`). Call it before feeding input.
+    pub fn set_record_version_policy(&mut self, policy: RecordVersionPolicy) {
+        self.rx.set_version_policy(policy);
     }
 
     /// The engine, for inspection (negotiated suite, group, extended master secret).
@@ -1357,6 +1365,10 @@ impl Server {
                 self.reassembly.push(&rec.data)?;
                 while let Some(m) = self.reassembly.next_message()? {
                     let outs = self.engine(|hs| hs.handle_handshake(&m.encoded))?;
+                    if m.msg_type == handshake_type::CLIENT_HELLO {
+                        // The ClientHello record may carry any {3,XX} (RFC 5246 appendix E.1); the rest 0x0303.
+                        self.rx.set_version_negotiated();
+                    }
                     self.apply(outs)?;
                 }
                 Ok(())

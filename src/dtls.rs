@@ -15,7 +15,9 @@
 //!   header, bad authentication, a replay, an epoch that is gone) is not an error: those records are discarded
 //!   silently (RFC 6347 section 4.1.2.7). An `Err` means the handshake or the association failed, and the fatal
 //!   alert, if one is due, is already queued.
-//! - [`Client::poll_transmit`] returns one datagram at a time, each at most [`Config::pmtu`] octets, until `None`.
+//! - [`Client::poll_transmit`] returns one datagram at a time, each at most [`Config::pmtu`] octets, until `None`;
+//!   [`Client::take_datagrams`] returns all of them as a list. Each item is whole: it holds whole records and is
+//!   one transport payload. Input is the same shape: one call, one datagram, whose records are processed in order.
 //! - [`Client::next_deadline`] says when [`Client::handle_timeout`] must be called; it retransmits the last flight
 //!   with the back-off of [`dtls_timer`] and fails the handshake when the budget is spent.
 //! - [`Client::poll_event`] yields [`Event`]s; [`Client::send_application_data`] sends one record per call.
@@ -78,7 +80,11 @@ pub struct Config {
     /// The largest datagram payload the caller can send: the path MTU less the IP and UDP headers (RFC 6347
     /// section 4.1.1.1). Handshake messages are fragmented and records packed to fit it. At least [`MIN_PMTU`].
     pub pmtu: usize,
-    /// Retransmission timer values and budget (RFC 6347 section 4.2.4.1; the budget is this crate's policy).
+    /// Retransmission timer values and budget (RFC 6347 section 4.2.4.1; the budget is this crate's policy): the
+    /// initial timeout (`initial_ms`), the back-off ceiling (`max_ms`) and the number of retransmissions after which
+    /// the handshake fails (`max_retransmits`) are the caller's to choose, to sit beside the timers of the transport
+    /// that carries the datagrams. [`Client::new`] refuses a zero `initial_ms`, a `max_ms` below `initial_ms` and a
+    /// zero `max_retransmits`.
     pub timer: dtls_timer::Config,
     /// How many `HelloVerifyRequest`s with different cookies one handshake accepts.
     pub max_hello_verify_requests: u8,
@@ -96,6 +102,22 @@ impl Default for Config {
             reassembly: Limits::default(),
         }
     }
+}
+
+/// The timer settings the caller may choose: all three must make a schedule that can run.
+fn validate_timer(t: &dtls_timer::Config) -> Result<()> {
+    if t.initial_ms == 0 {
+        return Err(Error::Invalid("retransmission timeout of zero"));
+    }
+    if t.max_ms < t.initial_ms {
+        return Err(Error::Invalid(
+            "retransmission ceiling below the initial timeout",
+        ));
+    }
+    if t.max_retransmits == 0 {
+        return Err(Error::Invalid("retransmission count of zero"));
+    }
+    Ok(())
 }
 
 /// What a [`Client`] reports to the caller.
@@ -189,11 +211,13 @@ impl<A: Authenticator> Client<A> {
     /// # Errors
     ///
     /// [`Error::Invalid`] for a configuration the TLS engine refuses (see [`tls12::Handshake::new_dtls`]), a
-    /// `pmtu` below [`MIN_PMTU`], or unusable reassembly limits.
+    /// `pmtu` below [`MIN_PMTU`], timer settings that are zero or inverted (see [`Config::timer`]), or unusable
+    /// reassembly limits.
     pub fn new(config: Config, rng: Box<dyn Random>, auth: A, now_ms: u64) -> Result<Self> {
         if config.pmtu < MIN_PMTU {
             return Err(Error::Invalid("path MTU below the DTLS minimum"));
         }
+        validate_timer(&config.timer)?;
         let engine = Handshake::new_dtls(config.tls, rng)?;
         let mut tx = DtlsSender::new();
         tx.set_pmtu(Some(config.pmtu));
@@ -260,6 +284,14 @@ impl<A: Authenticator> Client<A> {
     /// The next datagram to send, if any. Each is at most [`Config::pmtu`] octets.
     pub fn poll_transmit(&mut self) -> Option<Vec<u8>> {
         self.out.pop_front()
+    }
+
+    /// Every datagram queued so far, oldest first, as a list of whole datagrams: each item is one UDP payload (or
+    /// one RDP-UDP source payload), holds whole records only (a record never spans two items, RFC 6347 section
+    /// 4.1.1) and is at most [`Config::pmtu`] octets. Equivalent to calling [`Client::poll_transmit`] until it
+    /// returns `None`.
+    pub fn take_datagrams(&mut self) -> Vec<Vec<u8>> {
+        self.out.drain(..).collect()
     }
 
     /// The next event, if any.
