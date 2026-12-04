@@ -9,6 +9,7 @@
 use alloc::vec::Vec;
 
 use crate::error::Alert;
+use crate::rsa::RsaPublicKey;
 
 /// A TLS `SignatureScheme` code point (RFC 9846 section 4.2.3), carried as the wire value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -64,4 +65,23 @@ pub trait Authenticator {
     /// Judges the server's certificate chain and its signature. Called once per handshake, after the engine has
     /// decoded the messages and before any application data is accepted.
     fn authenticate_server(&mut self, auth: &ServerAuth<'_>) -> Verdict;
+
+    /// TLS 1.2 RSA key transport only (refused by default, RFC 10015 section 4; the caller must opt in). No
+    /// signature accompanies the server's certificate in that key exchange, so there is nothing for
+    /// [`Authenticator::authenticate_server`] to check: the caller judges the chain and the name here and returns
+    /// the leaf's RSA public key, which the engine encrypts the premaster secret to. The server proves possession
+    /// of the matching private key by a correct Finished. The default rejects with `unsupported_certificate`, so an
+    /// Authenticator that never expects this key exchange needs no code for it.
+    ///
+    /// # Errors
+    ///
+    /// The alert to send when the chain is not acceptable or the leaf key is not an RSA key.
+    fn authenticate_rsa_key_transport(
+        &mut self,
+        server_name: Option<&str>,
+        certificates: &[&[u8]],
+    ) -> Result<RsaPublicKey, Alert> {
+        let _ = (server_name, certificates);
+        Err(Alert::UnsupportedCertificate)
+    }
 }
