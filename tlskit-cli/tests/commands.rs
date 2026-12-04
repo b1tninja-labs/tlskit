@@ -265,13 +265,26 @@ fn dtls_command() {
         r.stderr
     );
     // The MTU is honoured on the wire: a relay between client and server records the size of every datagram.
-    let l3 = Listener::start(&["dtls", "listen", "0", "--cert", &cert, "--key", &key, "--mtu", "300", "--timeout", "10"]);
+    let l3 = Listener::start(&[
+        "dtls",
+        "listen",
+        "0",
+        "--cert",
+        &cert,
+        "--key",
+        &key,
+        "--mtu",
+        "300",
+        "--timeout",
+        "10",
+    ]);
     let relay = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     let relay_addr = relay.local_addr().unwrap().to_string();
     let upstream = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     upstream.connect(l3.addr).unwrap();
     for sock in [&relay, &upstream] {
-        sock.set_read_timeout(Some(std::time::Duration::from_millis(20))).unwrap();
+        sock.set_read_timeout(Some(std::time::Duration::from_millis(20)))
+            .unwrap();
     }
     let sizes = std::thread::spawn(move || {
         let mut client = None;
@@ -291,11 +304,38 @@ fn dtls_command() {
         }
         from_server
     });
-    let r = run(&["dtls", "connect", &relay_addr, INSECURE, "--mtu", "300", "--send", "via relay", "--idle", "200", "--timeout", "5"], None);
-    assert_eq!((r.code, r.stdout.as_str()), (0, "via relay"), "{}", r.stderr);
+    let r = run(
+        &[
+            "dtls",
+            "connect",
+            &relay_addr,
+            INSECURE,
+            "--mtu",
+            "300",
+            "--send",
+            "via relay",
+            "--idle",
+            "200",
+            "--timeout",
+            "5",
+        ],
+        None,
+    );
+    assert_eq!(
+        (r.code, r.stdout.as_str()),
+        (0, "via relay"),
+        "{}",
+        r.stderr
+    );
     let sizes = sizes.join().unwrap();
-    assert!(sizes.len() >= 5, "an RSA chain needs several datagrams at this MTU: {sizes:?}");
-    assert!(sizes.iter().all(|n| *n <= 300), "no datagram above the MTU: {sizes:?}");
+    assert!(
+        sizes.len() >= 5,
+        "an RSA chain needs several datagrams at this MTU: {sizes:?}"
+    );
+    assert!(
+        sizes.iter().all(|n| *n <= 300),
+        "no datagram above the MTU: {sizes:?}"
+    );
     // Default trust refuses (exit 3) over DTLS too.
     let l2 = Listener::start(&[
         "dtls",
@@ -515,8 +555,15 @@ fn inspect_command() {
         "{}",
         r.stdout
     );
-    let r = run(&["inspect", "-", "--format", "hex"], Some(b"150303000201 00"));
-    assert!(r.stdout.contains("alert warning close_notify(0)"), "{}", r.stdout);
+    let r = run(
+        &["inspect", "-", "--format", "hex"],
+        Some(b"150303000201 00"),
+    );
+    assert!(
+        r.stdout.contains("alert warning close_notify(0)"),
+        "{}",
+        r.stdout
+    );
     // Garbage and a bad flag.
     let r = run(
         &["inspect", "-", "--format", "raw"],
@@ -683,19 +730,46 @@ fn cert_command() {
     let j = parse_json(r.stdout.trim()).unwrap();
     assert_eq!(j.get("event").and_then(|e| e.str()), Some("cert"));
     // Every certificate of a chain file is shown; a file that is no certificate is an error, a missing one an I/O error.
-    let chain = format!("{}{}", std::fs::read_to_string(data("p256.crt.pem")).unwrap(), std::fs::read_to_string(data("p384.crt.pem")).unwrap());
+    let chain = format!(
+        "{}{}",
+        std::fs::read_to_string(data("p256.crt.pem")).unwrap(),
+        std::fs::read_to_string(data("p384.crt.pem")).unwrap()
+    );
     let r = run(&["cert", "-"], Some(chain.as_bytes()));
     assert_eq!(r.code, 0, "{}", r.stderr);
-    assert!(r.stdout.contains("[0]") && r.stdout.contains("[1]") && r.stdout.contains("p384.example.test"), "{}", r.stdout);
-    let r = run(&["cert", "-"], Some(b"-----BEGIN PRIVATE KEY-----
+    assert!(
+        r.stdout.contains("[0]")
+            && r.stdout.contains("[1]")
+            && r.stdout.contains("p384.example.test"),
+        "{}",
+        r.stdout
+    );
+    let r = run(
+        &["cert", "-"],
+        Some(
+            b"-----BEGIN PRIVATE KEY-----
 AAAA
 -----END PRIVATE KEY-----
-"));
+",
+        ),
+    );
     assert_eq!(r.code, 1, "{}", r.stderr);
     assert_eq!(run(&["cert", "/no/such/file"], None).code, 4);
     // The pin it prints is the pin `connect` accepts.
     let l = Listener::p256(&[]);
     let pin = support::pin_of("p256.crt.pem", false);
-    let r = run(&["connect", &l.target(), "--pin", &pin, "--send", "x", "--idle", "100"], None);
+    let r = run(
+        &[
+            "connect",
+            &l.target(),
+            "--pin",
+            &pin,
+            "--send",
+            "x",
+            "--idle",
+            "100",
+        ],
+        None,
+    );
     assert_eq!(r.code, 0, "{}", r.stderr);
 }

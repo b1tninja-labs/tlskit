@@ -524,12 +524,27 @@ fn no_secret_reaches_stdout_or_stderr() {
     let t = target(&l);
     let mut outputs = String::new();
     let mut secrets: Vec<String> = Vec::new();
-    for (i, extra) in [&[][..], &["--max-version", "1.2"][..]].into_iter().enumerate() {
+    for (i, extra) in [&[][..], &["--max-version", "1.2"][..]]
+        .into_iter()
+        .enumerate()
+    {
         let kl = dir.join(format!("k{i}.log"));
         let sf = dir.join(format!("s{i}.txt"));
         for round in 0..2 {
             for json in [false, true] {
-                let mut a = vec!["connect", &t, "--insecure", "--send", "x", "--idle", "100", "--keylog", kl.to_str().unwrap(), "--session-file", sf.to_str().unwrap()];
+                let mut a = vec![
+                    "connect",
+                    &t,
+                    "--insecure",
+                    "--send",
+                    "x",
+                    "--idle",
+                    "100",
+                    "--keylog",
+                    kl.to_str().unwrap(),
+                    "--session-file",
+                    sf.to_str().unwrap(),
+                ];
                 if json {
                     a.push("--json");
                 }
@@ -545,21 +560,32 @@ fn no_secret_reaches_stdout_or_stderr() {
         }
         for line in std::fs::read_to_string(&sf).unwrap().lines() {
             if let Some((k, v)) = line.split_once(' ') {
-                if ["psk", "main_secret", "identity", "ticket", "session_id"].contains(&k) && v.len() >= 8 {
+                if ["psk", "main_secret", "identity", "ticket", "session_id"].contains(&k)
+                    && v.len() >= 8
+                {
                     secrets.push(v.to_owned());
                 }
             }
         }
     }
     // Failure paths too: refused trust, a bad pin, a rejected signature.
-    for a in [&["connect", &t][..], &["connect", &t, "--pin", &pin_of("p384.crt.pem", false)], &["connect", &t, "--json"]] {
+    for a in [
+        &["connect", &t][..],
+        &["connect", &t, "--pin", &pin_of("p384.crt.pem", false)],
+        &["connect", &t, "--json"],
+    ] {
         let r = run(a, None);
         outputs.push_str(&r.stdout);
         outputs.push_str(&r.stderr);
     }
     assert!(secrets.len() >= 10);
     for s in &secrets {
-        assert!(s.len() >= 8 && !outputs.contains(s.as_str()), "a secret reached the output: len {} start {}", s.len(), &s[..s.len().min(6)]);
+        assert!(
+            s.len() >= 8 && !outputs.contains(s.as_str()),
+            "a secret reached the output: len {} start {}",
+            s.len(),
+            &s[..s.len().min(6)]
+        );
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

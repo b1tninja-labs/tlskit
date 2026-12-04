@@ -1399,9 +1399,16 @@ fn ticket13_from_parts_rebuilds_the_ticket_the_accessors_describe() {
     .unwrap();
     assert_eq!(back.identity(), &[0xa1; 40][..]);
     assert_eq!(back.psk(), &psk[..]);
-    assert_eq!((back.suite(), back.hash(), back.server_name()), (0x1301, KdfHash::Sha256, "example.test"));
+    assert_eq!(
+        (back.suite(), back.hash(), back.server_name()),
+        (0x1301, KdfHash::Sha256, "example.test")
+    );
     for now in [1_000, 61_000, 3_600_000, 3_601_000, 3_602_000] {
-        assert_eq!(back.obfuscated_age(now).ok(), t.obfuscated_age(now).ok(), "age at {now}");
+        assert_eq!(
+            back.obfuscated_age(now).ok(),
+            t.obfuscated_age(now).ok(),
+            "age at {now}"
+        );
         assert_eq!(back.is_expired(now), t.is_expired(now), "expiry at {now}");
     }
     assert_eq!(
@@ -1410,7 +1417,8 @@ fn ticket13_from_parts_rebuilds_the_ticket_the_accessors_describe() {
         "the age is measured from the stored receipt time and obfuscated with the stored age_add"
     );
     // A lifetime beyond seven days is clamped; an empty identity or a PSK of the wrong length is refused.
-    let long = Ticket13::from_parts(&[1], &[0; 32], u32::MAX, 0, 0, 0x1301, KdfHash::Sha256, "x").unwrap();
+    let long =
+        Ticket13::from_parts(&[1], &[0; 32], u32::MAX, 0, 0, 0x1301, KdfHash::Sha256, "x").unwrap();
     assert_eq!(long.lifetime_secs(), 604_800);
     assert!(Ticket13::from_parts(&[], &[0; 32], 1, 0, 0, 0x1301, KdfHash::Sha256, "x").is_err());
     assert!(Ticket13::from_parts(&[1], &[0; 31], 1, 0, 0, 0x1301, KdfHash::Sha256, "x").is_err());
