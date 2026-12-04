@@ -102,3 +102,14 @@ otherwise. Calls issued in parallel errored where the same call alone worked; `r
   `primarysource itu index X.690#2021-02`), RFC 3279 and RFC 5480 ECDSA sections, SEC 1. The strict-DER row says so.
 - From memory, validated only by tests: Renes-Costello-Batina formulas, X25519 low-order points. See `docs/notes/oracles.md`.
 - Not built: compressed points, P-521, X448, SPKI parsing, blinding, A.2.1 key generation with extra bits.
+
+## TLS 1.3 client engine (merge of `tls13`, 2026-12-04)
+
+- Read through `primarysource` (`rfc_read`), details and `cite:` lines in `docs/notes/tls13.md`: RFC 9846 §4 to §4.5.3
+  (extensions §4.3.4 to §4.3.6, §4.3.10 and §4.3.11 not read), §4.7 to §4.7.3, §5 and §5.1 (as an interface only), §6 to §6.2,
+  §7.1 to §7.5, §9.1, §9.2, Appendix A.1, B.4, E.4; RFC 6066 §3; RFC 8448 §3, §5, §7 (by script, see below) and its two errata
+  (`rfc_errata RFC8448 status=all`: eid 5645 on private-key trimming, eid 5720 on the DSA signature schemes the traces offer).
+- RFC 8448 octets were extracted by a Python script run once outside the repository from the RFC text, every
+  `(N octets)` length asserted: `tests/common/rfc8448_trace.rs`. See `docs/notes/oracles.md`.
+- Not read: RFC 9846 §5.2 to §5.5 (the record layer's), §8, Appendix B.3, C, D, E.1 to E.3 and E.5; RFC 7685 (padding extension: its
+  wire form is the extension_data of zero octets, as seen in the RFC 8448 trace; the RFC itself was not read), RFC 8448 §4 and §6.

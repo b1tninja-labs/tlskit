@@ -16,7 +16,7 @@
 //! | Public key | `bignum`, `rsa` (verify), `x25519`, `p256`, `p384`, `ecdsa` (verify) |
 //! | Support | `ct` (constant-time helpers) |
 //! | Record layer | `record` (TLS 1.2, TLS 1.3, DTLS 1.2) |
-//! | Handshake engines | `tls12`, `tls13`, `dtls` |
+//! | Handshake engines | `tls12`, `tls13` (client, over handshake messages), `dtls` |
 //! | Policy and extras | `auth` (the `Authenticator` trait), `resume`, `exporter` |
 //!
 //! `Error`, `Alert` and `Result` are re-exported at the root.

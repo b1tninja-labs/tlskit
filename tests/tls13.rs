@@ -481,6 +481,13 @@ fn server_hello_checks() {
         |p| set_ext(p, 51, kx(0x0017, &[4; 65])),
         Alert::IllegalParameter,
     );
+    // A perfectly valid secp256r1 share for a group the client sent no share for (it holds the secret, but the
+    // server may only answer a share that was offered).
+    let valid_p256 = common::tls13_peer::KeyPair::new(0x0017, 9).public();
+    sh_rejected(
+        |p| set_ext(p, 51, kx(0x0017, &valid_p256)),
+        Alert::IllegalParameter,
+    );
     sh_rejected(
         |p| set_ext(p, 51, kx(0x001d, &[9; 31])),
         Alert::IllegalParameter,

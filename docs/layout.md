@@ -40,6 +40,7 @@ sweeps), `tests/roadmap_rows.rs` (`docs/notes/roadmap-rows.md`).
 kept in step with the directory:
 
 - `error.md`: the alert code points and the error type (`error`).
+- `tls13.md`: the TLS 1.3 client engine (`tls13`): sources read, decisions, mutation checks.
 - `roadmap-rows.md`: the matrix check `tests/roadmap_rows.rs` and the rules it enforces.
 
 ## Adding a module
