@@ -394,7 +394,7 @@ jobs:
             echo '```'
           } >>"$summary_file"
           published=1
-          echo "mode=$mode reason=$reason rust=$rust src=$src test_run=$test_run test_args='$test_args' release_vectors=$release"
+          echo "mode=$mode reason=$reason rust=$rust src=$src test_run=$test_run test_args='$test_args' members='$members' release_vectors=$release"
           # --- selector end
 
   # The four gates in AGENTS.md, plus a plain build; each step runs only when the diff can affect it.
