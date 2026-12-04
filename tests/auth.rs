@@ -53,14 +53,198 @@ fn authenticator_receives_chain_and_signed_data() {
     assert_eq!(name.as_deref(), Some("example.test"));
 }
 
-#[test]
-#[ignore = "not implemented: rejection aborts with the right alert"]
-fn rejection_aborts_with_the_right_alert() {
-    let _ = Verdict::Reject(Alert::BadCertificate);
+/// A server signer whose signature is never looked at: the client's Authenticator rejects before it matters.
+struct JunkSigner13;
+
+impl tlskit::tls13::Signer for JunkSigner13 {
+    fn scheme(&self) -> SignatureScheme {
+        SignatureScheme::ECDSA_SECP256R1_SHA256
+    }
+    fn sign(&mut self, _content: &[u8]) -> tlskit::Result<Vec<u8>> {
+        Ok(vec![0x30, 0x00])
+    }
 }
 
-// The TLS 1.2 path: a rejecting Authenticator ends the handshake with the alert it names. The TLS 1.3 engine has
-// its own test under `tls13::`; the `[open]` row above stays open until both exist.
+/// Both engines' clients (TLS 1.3 and TLS 1.2), against the crate's own servers: a rejecting Authenticator ends the
+/// handshake with the alert it names, the alert reaches the server on the wire (the server reports exactly that
+/// alert), the client accepts no application data afterwards and neither side completes. The per-engine rows
+/// (`tls12_rejection_aborts_with_the_right_alert` here and the TLS 1.3 test in `tests/tls13.rs`) stay as they are.
+#[test]
+fn rejection_aborts_with_the_right_alert() {
+    use tls12_support::{TestAuth, TestSigner, chain, random as random12, rsa_private};
+    use tlskit::Error;
+    use tlskit::tls12::{Client as Client12, Config as Config12, Event as Event12};
+    use tlskit::tls12_server::{Credential, Server as Server12, ServerConfig as ServerConfig12};
+    use tlskit::tls13::{
+        Client as Client13, ClientInputs, Config as Config13, Event as Event13, Server as Server13,
+        ServerConfig as ServerConfig13, ServerInputs,
+    };
+
+    let alerts = [
+        Alert::BadCertificate,
+        Alert::UnknownCa,
+        Alert::CertificateExpired,
+        Alert::CertificateRevoked,
+        Alert::CertificateUnknown,
+        Alert::UnsupportedCertificate,
+        Alert::AccessDenied,
+        Alert::DecryptError,
+        Alert::InternalError,
+    ];
+    for alert in alerts {
+        // ---- TLS 1.3: the rejection comes with the server's CertificateVerify; the alert is protected under the
+        // handshake keys, so the server decrypting it and reporting the same alert shows it was on the wire.
+        let mut c = Client13::new(
+            Config13 {
+                server_name: Some("example.test".into()),
+                ..Config13::default()
+            },
+            ClientInputs {
+                random: [0x31; 32],
+                legacy_session_id: Vec::new(),
+                x25519_secret: Some([0x32; 32]),
+                p256_secret: Some([0x33; 32]),
+                p384_secret: Some([0x34; 48]),
+            },
+            TestAuth {
+                reject: Some(alert),
+                ..TestAuth::default()
+            },
+        )
+        .unwrap();
+        let mut s = Server13::new(
+            ServerConfig13 {
+                certificate_chain: vec![vec![0x30, 0x03, 0x02, 0x01, 0x05]],
+                ..ServerConfig13::default()
+            },
+            ServerInputs {
+                random: [0x5a; 32],
+                x25519_secret: Some([0x21; 32]),
+                p256_secret: Some([0x22; 32]),
+                p384_secret: Some([0x23; 48]),
+            },
+            JunkSigner13,
+        )
+        .unwrap();
+        let mut client_err = None;
+        let mut server_err = None;
+        for _ in 0..10 {
+            let (co, so) = (c.take_output(), s.take_output());
+            if co.is_empty() && so.is_empty() {
+                break;
+            }
+            if !co.is_empty() {
+                if let Err(e) = s.handle_input(&co) {
+                    server_err.get_or_insert(e);
+                }
+            }
+            if !so.is_empty() {
+                if let Err(e) = c.handle_input(&so) {
+                    client_err.get_or_insert(e);
+                }
+            }
+        }
+        assert_eq!(
+            client_err,
+            Some(Error::Alert(alert)),
+            "TLS 1.3 client, {alert:?}"
+        );
+        assert_eq!(
+            server_err,
+            Some(Error::Alert(alert)),
+            "the alert on the wire, {alert:?}"
+        );
+        let mut got = Vec::new();
+        while let Some(e) = s.poll_event() {
+            got.push(e);
+        }
+        assert!(got.contains(&Event13::AlertReceived(alert)));
+        assert!(
+            !got.iter()
+                .any(|e| matches!(e, Event13::HandshakeComplete | Event13::ApplicationData(_)))
+        );
+        assert_eq!(c.handshake().authenticator().calls.len(), 1);
+        assert!(!c.is_connected() && !s.is_connected());
+        assert!(c.send_application_data(b"data").is_err());
+        assert!(s.send_application_data(b"data").is_err());
+        assert!(
+            c.handle_input(b"\x17\x03\x03\x00\x05hello").is_err(),
+            "nothing is accepted afterwards"
+        );
+        while let Some(e) = c.poll_event() {
+            assert!(!matches!(
+                e,
+                Event13::HandshakeComplete | Event13::ApplicationData(_)
+            ));
+        }
+
+        // ---- TLS 1.2: the rejection happens at the ServerKeyExchange; the alert is a plaintext record.
+        let mut c = Client12::new(
+            Config12 {
+                server_name: Some("example.test".into()),
+                ..Config12::default()
+            },
+            random12(3),
+            TestAuth {
+                reject: Some(alert),
+                ..TestAuth::default()
+            },
+        )
+        .unwrap();
+        let mut s = Server12::new(
+            ServerConfig12::new(vec![
+                Credential::ecdhe(chain(), Box::new(TestSigner::ecdsa_p256()))
+                    .with_rsa_decryption_key(rsa_private()),
+            ]),
+            random12(9),
+        )
+        .unwrap();
+        let mut client_err = None;
+        let mut server_err = None;
+        for _ in 0..10 {
+            let (co, so) = (c.take_output(), s.take_output());
+            if co.is_empty() && so.is_empty() {
+                break;
+            }
+            if !co.is_empty() {
+                if let Err(e) = s.handle_input(&co) {
+                    server_err.get_or_insert(e);
+                }
+            }
+            if !so.is_empty() {
+                if let Err(e) = c.handle_input(&so) {
+                    client_err.get_or_insert(e);
+                }
+            }
+        }
+        assert_eq!(
+            client_err,
+            Some(Error::Alert(alert)),
+            "TLS 1.2 client, {alert:?}"
+        );
+        assert_eq!(
+            server_err,
+            Some(Error::Alert(alert)),
+            "the alert on the wire, {alert:?}"
+        );
+        let mut got = Vec::new();
+        while let Some(e) = s.poll_event() {
+            got.push(e);
+        }
+        assert!(
+            !got.iter()
+                .any(|e| matches!(e, Event12::HandshakeComplete | Event12::ApplicationData(_)))
+        );
+        assert_eq!(c.authenticator().calls.len(), 1);
+        assert!(!c.is_established() && !s.is_established());
+        assert!(c.send_application_data(b"data").is_err());
+        assert!(s.send_application_data(b"data").is_err());
+        assert!(c.handle_input(b"\x17\x03\x03\x00\x05hello").is_err());
+    }
+}
+
+// The TLS 1.2 path alone, over the scripted server: a rejecting Authenticator ends the handshake with the alert it
+// names. The combined row above (`rejection_aborts_with_the_right_alert`) drives both real engines.
 #[test]
 fn tls12_rejection_aborts_with_the_right_alert() {
     use tls12_support::{P256, SERVER_HELLO_DONE, Server, TestAuth, X25519, deliver, hs, random};

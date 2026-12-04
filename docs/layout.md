@@ -27,7 +27,7 @@ Every `pub mod` of `src/lib.rs` is in the table (`tests/docs_sync.rs` fails when
 | Record layer | `record` (TLS 1.2, TLS 1.3, DTLS 1.2) |
 | Client front end | `tls` (one client for TLS 1.3 and TLS 1.2) |
 | Handshake engines | `tls13` (client over messages and over records), `tls12` (client), `tls12_msg` (TLS 1.2 message codecs) |
-| Server test peers | `tls13_server`, `tls12_server` (not hardened for internet exposure, decision D3) |
+| Server test peers | `tls13_server`, `tls12_server`, `tls13_server_resume`, `tls12_server_resume` (not hardened for internet exposure, decision D3) |
 | DTLS 1.2 | `dtls` (client engine over datagrams), `dtls_frag`, `dtls_cookie`, `dtls_timer` |
 | Policy and extras | `auth`, `resume`, `exporter` |
 
@@ -89,6 +89,7 @@ kept in step with the directory:
 - `tls12_resume.md`: TLS 1.2 resumption and the exporter in the client engine (`tls12`, a child module).
 - `tls13.md`: the TLS 1.3 client engine (`tls13`): sources read, decisions, mutation checks.
 - `tls13-server.md`: the TLS 1.3 server role as a test peer (`tls13_server`): sources read, decisions, mutation checks.
+- `loopback.md`: server-side resumption of the test-peer servers and the loopback rows: sources read, decisions, mutation table.
 - `wycheproof.md`: Project Wycheproof vectors against the primitives (`tests/wycheproof.rs`).
 
 ## Adding a module

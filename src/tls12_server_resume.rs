@@ -1,0 +1,385 @@
+//! Server-side TLS 1.2 session resumption for the test-peer server of [`crate::tls12_server`]: a session id cache
+//! (RFC 5246 section 7.3) and stateless session tickets (RFC 5077), both with the extended main secret rules of
+//! RFC 7627 section 5.3.
+//!
+//! Like the server it serves, this is a **test peer** (decision D3). RFC 5077 and RFC 7627 are obsolete by status
+//! (RFC 9846 restates no TLS 1.2 resumption text; see `docs/sources.md`), so the wire facts are the ones read from them.
+//!
+//! # Design (see `docs/notes/loopback.md`)
+//!
+//! * By session id: a full handshake picks a fresh 32-octet id from the caller's randomness and, when the client's
+//!   `Finished` verifies, stores `(id, main secret, suite, extended main secret flag, creation time)` in the
+//!   [`SessionCache12`] the caller shares between connections. An abbreviated handshake looks the client's non-empty
+//!   id up (not when the client presented a non-empty ticket: RFC 5077 section 3.4). A connection that ends with a
+//!   fatal alert makes the server forget the id (RFC 5246 section 7.2.2 says the identifiers of failed connections are
+//!   forgotten; section not read in full, one search hit).
+//! * By ticket: when the client sent a `session_ticket` extension (empty, or holding a ticket the server could not or
+//!   would not use) and a [`TicketKey`] is configured, the full handshake's `ServerHello` carries an empty
+//!   `session_ticket` extension and an empty session id (RFC 5077 section 3.4, SHOULD), and a `NewSessionTicket` follows
+//!   the client's `Finished` (it is part of the hash of the server's `Finished`, RFC 5077 section 3.3). The ticket is the
+//!   [`TicketKey`] ChaCha20-Poly1305 seal of `(suite, extended main secret flag, main secret, issue time)`; RFC 5077
+//!   section 4 allows other constructions ("the ticket is opaque to the client"), and this one uses the crate's AEAD
+//!   instead of its AES-CBC and HMAC-SHA-256 recommendation. A valid ticket resumes; the `ServerHello` echoes the
+//!   client's session id as sent (RFC 5077 section 3.4) and may renew the ticket ([`Resumption12::renew_tickets`]).
+//! * Extended main secret (RFC 7627 section 5.3): a session that had the extension is never resumed by a hello without
+//!   it (handshake_failure, the RFC says "abort"); a session that did not have it is not resumed by a hello with it (a
+//!   full handshake is done instead); a session without it and a hello without it are an abbreviated handshake only
+//!   when [`Resumption12::allow_legacy_without_ems`] is set (otherwise handshake_failure: the RFC says SHOULD abort).
+//!   An accepted hello with the extension gets it echoed.
+//! * Anything else the server does not like about a ticket or an id (unknown, expired, cipher suite no longer offered)
+//!   is a full handshake, never an alert.
+#![allow(clippy::doc_markdown)]
+
+use alloc::collections::VecDeque;
+use alloc::rc::Rc;
+use alloc::vec::Vec;
+use core::cell::RefCell;
+use core::fmt;
+
+use crate::ct;
+use crate::error::{Error, Result};
+use crate::tls12::Random;
+use crate::tls13_server_resume::{NONCE_LEN, TicketKey};
+use crate::wire::{Reader, Writer};
+
+/// The additional data bound into a TLS 1.2 ticket, distinct from the TLS 1.3 one.
+const CONTEXT12: &[u8] = b"tlskit tls12 ticket v1";
+const RECORD_VERSION: u8 = 1;
+
+/// The session id cache shared by the connections of one server (a cheap-to-clone handle).
+#[derive(Clone)]
+pub struct SessionCache12 {
+    entries: Rc<RefCell<VecDeque<Entry>>>,
+    capacity: usize,
+}
+
+struct Entry {
+    id: Vec<u8>,
+    master: [u8; 48],
+    suite: u16,
+    ems: bool,
+    created_ms: u64,
+}
+
+impl Drop for Entry {
+    fn drop(&mut self) {
+        ct::zeroize(&mut self.master);
+    }
+}
+
+impl SessionCache12 {
+    /// An empty cache holding up to `capacity` sessions (at least one); the oldest is evicted first.
+    #[must_use]
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            entries: Rc::default(),
+            capacity: capacity.max(1),
+        }
+    }
+
+    /// How many sessions are cached.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.borrow().len()
+    }
+
+    /// True when nothing is cached.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.borrow().is_empty()
+    }
+
+    /// True when a session with this id is cached.
+    #[must_use]
+    pub fn contains(&self, id: &[u8]) -> bool {
+        self.entries.borrow().iter().any(|e| e.id == id)
+    }
+
+    /// Adds a session, replacing one with the same id and evicting the oldest when full. The engine calls this
+    /// when a full handshake completes; a caller may also use it to restore sessions it persisted.
+    pub fn insert(&self, id: &[u8], master: &[u8; 48], suite: u16, ems: bool, now_ms: u64) {
+        let mut v = self.entries.borrow_mut();
+        v.retain(|e| e.id != id);
+        if v.len() >= self.capacity {
+            v.pop_front();
+        }
+        v.push_back(Entry {
+            id: id.to_vec(),
+            master: *master,
+            suite,
+            ems,
+            created_ms: now_ms,
+        });
+    }
+
+    pub(crate) fn get(&self, id: &[u8]) -> Option<Found> {
+        let v = self.entries.borrow();
+        let e = v.iter().find(|e| e.id == id)?;
+        Some(Found {
+            master: e.master,
+            suite: e.suite,
+            ems: e.ems,
+            created_ms: e.created_ms,
+            by_ticket: false,
+        })
+    }
+
+    pub(crate) fn remove(&self, id: &[u8]) {
+        self.entries.borrow_mut().retain(|e| e.id != id);
+    }
+}
+
+impl fmt::Debug for SessionCache12 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "SessionCache12({} sessions, secrets redacted)",
+            self.len()
+        )
+    }
+}
+
+/// A session found by id or by ticket. The main secret is wiped on drop.
+pub(crate) struct Found {
+    pub(crate) master: [u8; 48],
+    pub(crate) suite: u16,
+    pub(crate) ems: bool,
+    pub(crate) created_ms: u64,
+    pub(crate) by_ticket: bool,
+}
+
+impl Drop for Found {
+    fn drop(&mut self) {
+        ct::zeroize(&mut self.master);
+    }
+}
+
+/// What the caller decides about resumption on the server side; pass it to
+/// [`ServerHandshake::with_resumption`](crate::tls12_server::ServerHandshake::with_resumption) or
+/// [`Server::with_resumption`](crate::tls12_server::Server::with_resumption). Without it the server assigns no
+/// session id, sends no ticket and refuses nothing: a client's offer is simply a full handshake.
+#[derive(Debug)]
+pub struct Resumption12 {
+    /// The session id cache; `None` switches resumption by id off.
+    pub cache: Option<SessionCache12>,
+    /// The key tickets are sealed under; `None` switches resumption by ticket off.
+    pub ticket_key: Option<TicketKey>,
+    /// The `ticket_lifetime_hint` in seconds (0 means unspecified, RFC 5077 section 3.3).
+    pub ticket_lifetime_hint_secs: u32,
+    /// How long a session or ticket may be resumed, in seconds.
+    pub max_age_secs: u32,
+    /// Send a fresh ticket in an abbreviated handshake that resumed by ticket (RFC 5077 section 3.3, MAY).
+    pub renew_tickets: bool,
+    /// Resume a session that did not use the extended main secret for a hello that does not offer it either
+    /// (RFC 7627 section 5.3: SHOULD abort; the connection is then not protected by that RFC). Off by default.
+    pub allow_legacy_without_ems: bool,
+    /// The caller's clock in milliseconds.
+    pub now_ms: u64,
+}
+
+impl Default for Resumption12 {
+    /// Everything off: no cache, no ticket key, a one-hour age limit, no renewal.
+    fn default() -> Self {
+        Self {
+            cache: None,
+            ticket_key: None,
+            ticket_lifetime_hint_secs: 3600,
+            max_age_secs: 3600,
+            renew_tickets: false,
+            allow_legacy_without_ems: false,
+            now_ms: 0,
+        }
+    }
+}
+
+impl Resumption12 {
+    fn fresh(&self, created_ms: u64) -> bool {
+        self.now_ms
+            .checked_sub(created_ms)
+            .is_some_and(|age| age < u64::from(self.max_age_secs) * 1000)
+    }
+
+    /// The session the hello's ticket or session id refers to, if the server knows it and it is fresh.
+    ///
+    /// A non-empty ticket decides: the session id is then not used for stateful resumption (RFC 5077 section 3.4).
+    pub(crate) fn find(&self, ticket: Option<&[u8]>, session_id: &[u8]) -> Option<Found> {
+        let found = match ticket {
+            Some(t) if !t.is_empty() => {
+                let mut plain = self.ticket_key.as_ref()?.open(CONTEXT12, t)?;
+                let f = Found::decode(&plain);
+                // `plain` holds the main secret.
+                ct::zeroize(&mut plain);
+                let mut f = f?;
+                f.by_ticket = true;
+                f
+            }
+            _ if !session_id.is_empty() => self.cache.as_ref()?.get(session_id)?,
+            _ => return None,
+        };
+        self.fresh(found.created_ms).then_some(found)
+    }
+
+    /// The `NewSessionTicket` body for a session: `ticket_lifetime_hint` and the sealed ticket.
+    pub(crate) fn issue(
+        &self,
+        rng: &mut dyn Random,
+        master: &[u8; 48],
+        suite: u16,
+        ems: bool,
+    ) -> Result<Vec<u8>> {
+        let key = self
+            .ticket_key
+            .as_ref()
+            .ok_or(Error::Invalid("no ticket key"))?;
+        let mut nonce = [0u8; NONCE_LEN];
+        rng.fill(&mut nonce);
+        let mut w = Writer::new();
+        w.u8(RECORD_VERSION);
+        w.u16(suite);
+        w.u8(u8::from(ems));
+        w.bytes(master);
+        w.bytes(&self.now_ms.to_be_bytes());
+        let ticket = key.seal(CONTEXT12, nonce, w.as_slice());
+        let mut plain = w.into_vec();
+        ct::zeroize(&mut plain);
+        let ticket = ticket?;
+        let mut body = Writer::new();
+        body.u32(self.ticket_lifetime_hint_secs);
+        body.vec16(|b| {
+            b.bytes(&ticket);
+            Ok(())
+        })?;
+        Ok(body.into_vec())
+    }
+}
+
+impl Found {
+    fn decode(b: &[u8]) -> Option<Self> {
+        let mut r = Reader::new(b);
+        if r.u8().ok()? != RECORD_VERSION {
+            return None;
+        }
+        let suite = r.u16().ok()?;
+        let ems = match r.u8().ok()? {
+            0 => false,
+            1 => true,
+            _ => return None,
+        };
+        let master: [u8; 48] = r.take(48).ok()?.try_into().ok()?;
+        let hi = r.u32().ok()?;
+        let lo = r.u32().ok()?;
+        r.finish().ok()?;
+        Some(Self {
+            master,
+            suite,
+            ems,
+            created_ms: (u64::from(hi) << 32) | u64::from(lo),
+            by_ticket: false,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Counter(u8);
+
+    impl Random for Counter {
+        fn fill(&mut self, out: &mut [u8]) {
+            for b in out {
+                self.0 = self.0.wrapping_add(1);
+                *b = self.0;
+            }
+        }
+    }
+
+    #[test]
+    fn the_cache_replaces_by_id_and_evicts_the_oldest() {
+        let c = SessionCache12::new(3);
+        c.insert(b"a", &[1; 48], 0xc02b, true, 10);
+        c.insert(b"b", &[2; 48], 0xc02b, false, 20);
+        c.insert(b"a", &[3; 48], 0xc02c, true, 30);
+        assert_eq!(c.len(), 2, "the same id replaces");
+        assert_eq!(c.get(b"a").unwrap().master, [3; 48]);
+        c.insert(b"c", &[4; 48], 0xc02b, true, 40);
+        c.insert(b"d", &[5; 48], 0xc02b, true, 50);
+        assert!(!c.contains(b"b"), "the oldest went");
+        assert!(c.contains(b"a") && c.contains(b"c"));
+        let f = c.get(b"c").unwrap();
+        assert_eq!(
+            (f.suite, f.ems, f.created_ms, f.by_ticket),
+            (0xc02b, true, 40, false)
+        );
+        c.remove(b"a");
+        assert!(c.get(b"a").is_none());
+        // Handles share the state.
+        let d = c.clone();
+        d.remove(b"c");
+        d.remove(b"d");
+        assert!(c.is_empty());
+    }
+
+    fn settings(now_ms: u64) -> Resumption12 {
+        Resumption12 {
+            ticket_key: Some(TicketKey::new([5; 32])),
+            now_ms,
+            max_age_secs: 100,
+            ..Resumption12::default()
+        }
+    }
+
+    #[test]
+    fn a_ticket_round_trips_and_expires() {
+        let r = settings(1_000);
+        let body = r.issue(&mut Counter(0), &[7; 48], 0xcca9, true).unwrap();
+        // lifetime_hint, then the ticket as a vector.
+        let ticket = &body[6..];
+        assert_eq!(&body[..4], &3600u32.to_be_bytes());
+        assert_eq!(
+            usize::from(u16::from_be_bytes([body[4], body[5]])),
+            ticket.len()
+        );
+        let f = r.find(Some(ticket), b"").unwrap();
+        assert_eq!(
+            (f.master, f.suite, f.ems, f.created_ms, f.by_ticket),
+            ([7; 48], 0xcca9, true, 1_000, true)
+        );
+        // Fresh strictly inside the age limit, in the caller's clock, and never from the future.
+        assert!(settings(1_000 + 99_999).find(Some(ticket), b"").is_some());
+        assert!(settings(1_000 + 100_000).find(Some(ticket), b"").is_none());
+        assert!(settings(999).find(Some(ticket), b"").is_none());
+        // Another key, a TLS 1.3 sealed record under the same key, a flipped bit and no ticket key at all.
+        let other = Resumption12 {
+            ticket_key: Some(TicketKey::new([6; 32])),
+            ..settings(1_000)
+        };
+        assert!(other.find(Some(ticket), b"").is_none());
+        // A well-formed TLS 1.2 record, sealed with the TLS 1.3 context: only the context says it is not ours.
+        let mut sealed_record = alloc::vec![1, 0xc0, 0x2b, 1];
+        sealed_record.extend_from_slice(&[1; 48]);
+        sealed_record.extend_from_slice(&1_000u64.to_be_bytes());
+        let sealed13 = TicketKey::new([5; 32])
+            .seal(b"tlskit tls13 ticket v1", [1; NONCE_LEN], &sealed_record)
+            .unwrap();
+        assert!(r.find(Some(&sealed13), b"").is_none());
+        let mut bad = ticket.to_vec();
+        bad[NONCE_LEN + 3] ^= 1;
+        assert!(r.find(Some(&bad), b"").is_none());
+        assert!(Resumption12::default().find(Some(ticket), b"").is_none());
+        // A presented ticket decides: a valid id in the cache is not used behind a ticket that does not open.
+        let cache = SessionCache12::new(2);
+        cache.insert(b"id", &[9; 48], 0xc02b, true, 1_000);
+        let with_cache = Resumption12 {
+            cache: Some(cache),
+            ..settings(1_000)
+        };
+        assert!(with_cache.find(Some(&bad), b"id").is_none());
+        assert!(
+            with_cache.find(Some(&[]), b"id").is_some(),
+            "an empty ticket asks for one and does not block the id"
+        );
+        assert!(with_cache.find(None, b"id").is_some());
+        assert!(with_cache.find(None, b"").is_none());
+    }
+}
