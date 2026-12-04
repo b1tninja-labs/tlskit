@@ -1,0 +1,327 @@
+//! ECDSA over P-256 and P-384 (FIPS 186-5 6.4): verification, signing with a caller-supplied nonce, and
+//! deterministic signing per RFC 6979.
+//!
+//! The crate has no hash function here: callers pass the already-computed digest `H(M)`. Digests longer than the
+//! group order are truncated to the leftmost bits and shorter ones are zero-extended on the left (FIPS 186-5
+//! 6.4.1 step 2, RFC 6979 2.3.2). Signatures are the raw fixed-width `r || s` or the DER `ECDSA-Sig-Value`
+//! (RFC 3279 2.2.3, RFC 5480), parsed here by hand under strict DER rules.
+
+use alloc::vec::Vec;
+
+/// A keyed MAC supplied by the caller for RFC 6979 deterministic signing. It must be HMAC over the same hash
+/// that produced the digest being signed (RFC 6979 3.2 uses one hash for everything).
+pub trait Hmac {
+    /// Output length in octets, the hash length.
+    fn output_len(&self) -> usize;
+    /// HMAC of the concatenation of `parts` under `key`.
+    fn mac(&self, key: &[u8], parts: &[&[u8]]) -> Vec<u8>;
+}
+
+/// Generates the ECDSA API of one curve as a module of this one.
+macro_rules! ecdsa_curve {
+    ($modname:ident, $curve:ident, $n:literal, $len:literal) => {
+        /// ECDSA over the curve of the same name.
+        pub mod $modname {
+            use super::Hmac;
+            use crate::$curve::{CURVE, PublicKey, SecretKey};
+            use crate::error::Error;
+            use crate::mont::{is_zero_bit, limbs_from_be, limbs_to_be, lt_vartime, wipe};
+            use alloc::vec::Vec;
+
+            /// Octets in `r`, in `s`, and in a digest-sized integer on this curve.
+            pub const SCALAR_LEN: usize = $len;
+            /// Octets in a raw `r || s` signature.
+            pub const SIGNATURE_LEN: usize = 2 * $len;
+            /// Largest DER `ECDSA-Sig-Value` for this curve (both integers full width with a pad octet).
+            pub const MAX_DER_LEN: usize = 2 + 2 * (2 + $len + 1);
+
+            /// `bits2int` of RFC 6979 2.3.2 followed by one conditional subtraction of `n`.
+            fn digest_to_scalar(digest: &[u8]) -> [u64; $n] {
+                let d = if digest.len() > $len { &digest[..$len] } else { digest };
+                let e = limbs_from_be::<$n>(d);
+                CURVE.fnn.reduce_once(&e)
+            }
+
+            fn x_mod_n(x_mont: &[u64; $n]) -> [u64; $n] {
+                CURVE.fnn.reduce_once(&CURVE.fp.from_mont(x_mont))
+            }
+
+            /// Core of FIPS 186-5 6.4.1 steps 4 to 9 for a given `k`; `None` when `r` or `s` is zero.
+            fn sign_scalar(d: &SecretKey, e: &[u64; $n], k: &[u64; $n]) -> Option<([u64; $n], [u64; $n])> {
+                let rp = CURVE.mul(k, &CURVE.generator());
+                let (x, _) = CURVE.to_affine(&rp)?;
+                let r = x_mod_n(&x);
+                if is_zero_bit(&r) == 1 {
+                    return None;
+                }
+                let f = &CURVE.fnn;
+                let km = f.to_mont(k);
+                let kinv = f.inv(&km);
+                let rm = f.to_mont(&r);
+                let dm = f.to_mont(&d.limbs());
+                let em = f.to_mont(e);
+                let sm = f.mul(&kinv, &f.add(&em, &f.mul(&rm, &dm)));
+                let s = f.from_mont(&sm);
+                if is_zero_bit(&s) == 1 {
+                    return None;
+                }
+                Some((r, s))
+            }
+
+            fn pack(r: &[u64; $n], s: &[u64; $n]) -> [u8; SIGNATURE_LEN] {
+                let mut out = [0u8; SIGNATURE_LEN];
+                let (rb, sb) = out.split_at_mut($len);
+                limbs_to_be(r, rb);
+                limbs_to_be(s, sb);
+                out
+            }
+
+            fn in_range(v: &[u64; $n]) -> bool {
+                is_zero_bit(v) == 0 && lt_vartime(v, CURVE.order())
+            }
+
+            /// Signs `digest` with the caller-chosen nonce `k` (big-endian, [`SCALAR_LEN`] octets).
+            ///
+            /// The nonce must be uniformly random and secret, or derived by RFC 6979; reusing or biasing it
+            /// reveals the private key. Prefer [`sign_deterministic`].
+            ///
+            /// # Errors
+            ///
+            /// [`Error::Truncated`]/[`Error::TooLong`] for the wrong nonce width, [`Error::Invalid`] when `k`
+            /// is outside `[1, n-1]` or yields `r = 0` or `s = 0` (choose another nonce).
+            pub fn sign_with_nonce(
+                key: &SecretKey,
+                digest: &[u8],
+                k: &[u8],
+            ) -> Result<[u8; SIGNATURE_LEN], Error> {
+                if k.len() < $len {
+                    return Err(Error::Truncated);
+                }
+                if k.len() > $len {
+                    return Err(Error::TooLong("nonce"));
+                }
+                let kl = limbs_from_be::<$n>(k);
+                if !in_range(&kl) {
+                    return Err(Error::Invalid("nonce outside [1, n-1]"));
+                }
+                let e = digest_to_scalar(digest);
+                match sign_scalar(key, &e, &kl) {
+                    Some((r, s)) => Ok(pack(&r, &s)),
+                    None => Err(Error::Invalid("nonce gives r or s equal to zero")),
+                }
+            }
+
+            /// Deterministic ECDSA (RFC 6979 3.2) using the caller's HMAC. `digest` is `H(M)` and `hmac` must
+            /// be HMAC with the same `H`.
+            ///
+            /// # Errors
+            ///
+            /// [`Error::Unsupported`] when the HMAC output length is zero.
+            pub fn sign_deterministic<H: Hmac>(
+                key: &SecretKey,
+                digest: &[u8],
+                hmac: &H,
+            ) -> Result<[u8; SIGNATURE_LEN], Error> {
+                let hlen = hmac.output_len();
+                if hlen == 0 {
+                    return Err(Error::Unsupported("zero-length HMAC"));
+                }
+                let x = key.expose_bytes();
+                let e = digest_to_scalar(digest);
+                let mut h_oct = [0u8; $len];
+                limbs_to_be(&e, &mut h_oct);
+
+                let mut v = alloc::vec![1u8; hlen];
+                let mut kk = alloc::vec![0u8; hlen];
+                for tag in [0u8, 1u8] {
+                    let nk = hmac.mac(&kk, &[&v, &[tag], &x, &h_oct]);
+                    wipe(&mut kk);
+                    kk = nk;
+                    let nv = hmac.mac(&kk, &[&v]);
+                    wipe(&mut v);
+                    v = nv;
+                }
+                let result = loop {
+                    let mut t: Vec<u8> = Vec::with_capacity($len + hlen);
+                    while t.len() < $len {
+                        let nv = hmac.mac(&kk, &[&v]);
+                        wipe(&mut v);
+                        v = nv;
+                        t.extend_from_slice(&v);
+                    }
+                    let k = limbs_from_be::<$n>(&t[..$len]);
+                    wipe(&mut t);
+                    if in_range(&k) {
+                        if let Some((r, s)) = sign_scalar(key, &e, &k) {
+                            break pack(&r, &s);
+                        }
+                    }
+                    let nk = hmac.mac(&kk, &[&v, &[0u8]]);
+                    wipe(&mut kk);
+                    kk = nk;
+                    let nv = hmac.mac(&kk, &[&v]);
+                    wipe(&mut v);
+                    v = nv;
+                };
+                wipe(&mut kk);
+                wipe(&mut v);
+                Ok(result)
+            }
+
+            /// Verifies a raw `r || s` signature over `digest` (FIPS 186-5 6.4.2).
+            ///
+            /// # Errors
+            ///
+            /// [`Error::Truncated`]/[`Error::TooLong`] for a wrong signature width and [`Error::Invalid`]
+            /// when `r` or `s` is outside `[1, n-1]` or the signature does not verify.
+            pub fn verify(key: &PublicKey, digest: &[u8], signature: &[u8]) -> Result<(), Error> {
+                if signature.len() < SIGNATURE_LEN {
+                    return Err(Error::Truncated);
+                }
+                if signature.len() > SIGNATURE_LEN {
+                    return Err(Error::TooLong("signature"));
+                }
+                let r = limbs_from_be::<$n>(&signature[..$len]);
+                let s = limbs_from_be::<$n>(&signature[$len..]);
+                if !in_range(&r) || !in_range(&s) {
+                    return Err(Error::Invalid("r or s outside [1, n-1]"));
+                }
+                let f = &CURVE.fnn;
+                let e = digest_to_scalar(digest);
+                let sinv = f.inv(&f.to_mont(&s));
+                let u = f.from_mont(&f.mul(&f.to_mont(&e), &sinv));
+                let v = f.from_mont(&f.mul(&f.to_mont(&r), &sinv));
+                let (qx, qy) = key.affine_mont();
+                let sum = CURVE.add(
+                    &CURVE.mul(&u, &CURVE.generator()),
+                    &CURVE.mul(&v, &CURVE.from_affine(&qx, &qy)),
+                );
+                let Some((x, _)) = CURVE.to_affine(&sum) else {
+                    return Err(Error::Invalid("signature rejected"));
+                };
+                if x_mod_n(&x) == r {
+                    Ok(())
+                } else {
+                    Err(Error::Invalid("signature rejected"))
+                }
+            }
+
+            /// Verifies a DER `ECDSA-Sig-Value` signature; see [`parse_der`] for the strictness applied.
+            ///
+            /// # Errors
+            ///
+            /// Everything [`parse_der`] and [`verify`] return.
+            pub fn verify_der(key: &PublicKey, digest: &[u8], der: &[u8]) -> Result<(), Error> {
+                verify(key, digest, &parse_der(der)?)
+            }
+
+            /// Decodes `SEQUENCE { INTEGER r, INTEGER s }` to raw `r || s` under strict DER.
+            ///
+            /// Refused: any tag other than `30`/`02`; long-form or non-minimal lengths (a valid value is at most
+            /// [`MAX_DER_LEN`] octets, so the short form always suffices); length mismatches and trailing
+            /// octets; empty integers; negative integers; redundant leading zero octets; integers wider than
+            /// the group order. Range (`1..n-1`) is checked by [`verify`].
+            ///
+            /// # Errors
+            ///
+            /// [`Error::Truncated`] or [`Error::Invalid`].
+            pub fn parse_der(der: &[u8]) -> Result<[u8; SIGNATURE_LEN], Error> {
+                if der.len() < 2 {
+                    return Err(Error::Truncated);
+                }
+                if der[0] != 0x30 {
+                    return Err(Error::Invalid("signature is not a SEQUENCE"));
+                }
+                if der[1] & 0x80 != 0 {
+                    return Err(Error::Invalid("non-minimal or oversized DER length"));
+                }
+                let body = &der[2..];
+                if body.len() < usize::from(der[1]) {
+                    return Err(Error::Truncated);
+                }
+                if body.len() > usize::from(der[1]) {
+                    return Err(Error::Invalid("trailing octets after signature"));
+                }
+                let (r, rest) = take_integer(body)?;
+                let (s, rest) = take_integer(rest)?;
+                if !rest.is_empty() {
+                    return Err(Error::Invalid("trailing octets inside signature"));
+                }
+                let mut out = [0u8; SIGNATURE_LEN];
+                out[$len - r.len()..$len].copy_from_slice(r);
+                out[SIGNATURE_LEN - s.len()..].copy_from_slice(s);
+                Ok(out)
+            }
+
+            /// One DER INTEGER; returns its magnitude without the pad octet, and the remainder.
+            fn take_integer(input: &[u8]) -> Result<(&[u8], &[u8]), Error> {
+                if input.len() < 2 {
+                    return Err(Error::Truncated);
+                }
+                if input[0] != 0x02 {
+                    return Err(Error::Invalid("expected INTEGER"));
+                }
+                if input[1] & 0x80 != 0 {
+                    return Err(Error::Invalid("non-minimal or oversized DER length"));
+                }
+                let len = usize::from(input[1]);
+                if input.len() < 2 + len {
+                    return Err(Error::Truncated);
+                }
+                if len == 0 {
+                    return Err(Error::Invalid("empty INTEGER"));
+                }
+                let (content, rest) = input[2..].split_at(len);
+                if content[0] & 0x80 != 0 {
+                    return Err(Error::Invalid("negative INTEGER"));
+                }
+                let mag = if content[0] == 0 && len > 1 {
+                    if content[1] & 0x80 == 0 {
+                        return Err(Error::Invalid("non-minimal INTEGER"));
+                    }
+                    &content[1..]
+                } else {
+                    content
+                };
+                if mag.len() > $len {
+                    return Err(Error::Invalid("INTEGER wider than the group order"));
+                }
+                Ok((mag, rest))
+            }
+
+            /// Encodes a raw `r || s` signature as DER `ECDSA-Sig-Value`.
+            ///
+            /// # Errors
+            ///
+            /// [`Error::Truncated`]/[`Error::TooLong`] for the wrong width.
+            pub fn encode_der(signature: &[u8]) -> Result<Vec<u8>, Error> {
+                if signature.len() < SIGNATURE_LEN {
+                    return Err(Error::Truncated);
+                }
+                if signature.len() > SIGNATURE_LEN {
+                    return Err(Error::TooLong("signature"));
+                }
+                let mut body = Vec::with_capacity(MAX_DER_LEN);
+                for part in signature.chunks($len) {
+                    let first = part.iter().position(|b| *b != 0).unwrap_or($len - 1);
+                    let mag = &part[first..];
+                    body.push(0x02);
+                    let pad = mag[0] & 0x80 != 0;
+                    body.push(u8::try_from(mag.len() + usize::from(pad)).expect("short length"));
+                    if pad {
+                        body.push(0);
+                    }
+                    body.extend_from_slice(mag);
+                }
+                let mut out = Vec::with_capacity(body.len() + 2);
+                out.push(0x30);
+                out.push(u8::try_from(body.len()).expect("short length"));
+                out.extend_from_slice(&body);
+                Ok(out)
+            }
+        }
+    };
+}
+
+ecdsa_curve!(p256, p256, 4, 32);
+ecdsa_curve!(p384, p384, 6, 48);

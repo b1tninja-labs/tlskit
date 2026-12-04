@@ -7,7 +7,7 @@
 //!
 //! # Planned modules
 //!
-//! Declared so far: `aead`, `aes`, `bignum`, `cbc`, `chacha`, `ct`, `error`, `gcm`, `hash`, `hkdf`, `hmac`, `prf`, `rsa`, `sha1`, `sha2`. Each further module lands with its own `pub mod` line (see `docs/layout.md`, "Adding a module").
+//! Declared so far: `aead`, `aes`, `bignum`, `cbc`, `chacha`, `ct`, `ecdsa`, `error`, `gcm`, `hash`, `hkdf`, `hmac`, `p256`, `p384`, `prf`, `rsa`, `sha1`, `sha2`, `x25519`. Each further module lands with its own `pub mod` line (see `docs/layout.md`, "Adding a module").
 //!
 //! | Layer | Modules |
 //! |---|---|
@@ -31,15 +31,21 @@ pub mod bignum;
 pub mod cbc;
 pub mod chacha;
 pub mod ct;
+pub mod ecdsa;
 pub mod error;
 pub mod gcm;
 pub mod hash;
 pub mod hkdf;
 pub mod hmac;
+mod mont;
+pub mod p256;
+pub mod p384;
 pub mod prf;
 pub mod rsa;
 pub mod sha1;
 pub mod sha2;
+mod weier;
+pub mod x25519;
 
 pub use error::{Alert, Error, Result};
 
