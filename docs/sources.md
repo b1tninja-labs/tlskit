@@ -102,3 +102,11 @@ otherwise. Calls issued in parallel errored where the same call alone worked; `r
   `primarysource itu index X.690#2021-02`), RFC 3279 and RFC 5480 ECDSA sections, SEC 1. The strict-DER row says so.
 - From memory, validated only by tests: Renes-Costello-Batina formulas, X25519 low-order points. See `docs/notes/oracles.md`.
 - Not built: compressed points, P-521, X448, SPKI parsing, blinding, A.2.1 key generation with extra bits.
+
+## DTLS retransmission timer (`dtls_timer`, 2026-12-04)
+
+- RFC 6347 §4.2.4 and §4.2.4.1 read through `rfc_read`; cite lines in `docs/notes/dtls-timer.md`. RFC 6347 is
+  OBSOLETE by RFC 9147, which specifies DTLS 1.3 only, so no current document restates DTLS 1.2: this section stays
+  the authority for the machine and the obsolescence is a known, accepted state.
+- RFC 9293 §3.4.2¶2 (MSL of 2 minutes) located by `rfc_grep`, not read in full. The retransmission budget and the
+  duplicate rate limit are this crate's policy and cite nothing.
