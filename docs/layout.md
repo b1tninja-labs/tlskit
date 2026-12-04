@@ -41,6 +41,7 @@ kept in step with the directory:
 
 - `error.md`: the alert code points and the error type (`error`).
 - `roadmap-rows.md`: the matrix check `tests/roadmap_rows.rs` and the rules it enforces.
+- `record.md`: the record layer (TLS 1.2, TLS 1.3, DTLS 1.2): sources read, vectors, the CBC side-channel statement and the API for the handshake engines (`record`).
 
 ## Adding a module
 

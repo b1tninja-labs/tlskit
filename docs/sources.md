@@ -102,3 +102,13 @@ otherwise. Calls issued in parallel errored where the same call alone worked; `r
   `primarysource itu index X.690#2021-02`), RFC 3279 and RFC 5480 ECDSA sections, SEC 1. The strict-DER row says so.
 - From memory, validated only by tests: Renes-Costello-Batina formulas, X25519 low-order points. See `docs/notes/oracles.md`.
 - Not built: compressed points, P-521, X448, SPKI parsing, blinding, A.2.1 key generation with extra bits.
+
+## Record layer (`record`, branch `record`; reading record in `docs/notes/record.md`)
+
+DTLS 1.2 is RFC 6347, obsolete by RFC 9147, which specifies **DTLS 1.3 only**: no current document restates DTLS 1.2, so the
+DTLS 1.2 record layer is built from the obsolete text (read: §3.3, §4.1 with §4.1.1 to §4.1.2.7, §4.3.1). TLS 1.2 records are
+likewise only in RFC 5246 (obsolete by RFC 9846; read: §6.2.1, §6.2.3 with §6.2.3.1 to §6.2.3.3, §6.3). Read for TLS 1.3:
+RFC 9846 §5, §5.1 to §5.5, §7.2, §7.3, §4.7.3, appendix B.4, appendix E.4, and §4.3.10 paragraphs 15 to 17. Cipher suite and
+nonce rules: RFC 5288 §3, RFC 7905 §2, RFC 5289 §3 (read), RFC 8422 §6 (the table lines only, through `rfc_grep`). Vectors: RFC 8448
+§3 (lines 154 to 871, read; both errata on file read and irrelevant to records). Not read: RFC 5246 appendices A.6 and E and
+§7.2.2, RFC 9147, RFC 8449. `cite:` lines are in `docs/notes/record.md`.
