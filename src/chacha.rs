@@ -95,15 +95,15 @@ pub fn chacha20_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64
 struct W4([u32; 4]);
 
 impl W4 {
-    #[inline(always)]
+    #[inline]
     const fn splat(x: u32) -> Self {
         Self([x; 4])
     }
-    #[inline(always)]
+    #[inline]
     fn add(self, o: Self) -> Self {
         Self(core::array::from_fn(|i| self.0[i].wrapping_add(o.0[i])))
     }
-    #[inline(always)]
+    #[inline]
     fn xor_rotl(self, o: Self, n: u32) -> Self {
         Self(core::array::from_fn(|i| {
             (self.0[i] ^ o.0[i]).rotate_left(n)
@@ -111,7 +111,7 @@ impl W4 {
     }
 }
 
-#[inline(always)]
+#[inline]
 #[allow(clippy::many_single_char_names)] // a, b, c, d are the names RFC 8439 section 2.1 uses
 fn quarter_round4(s: &mut [W4; 16], a: usize, b: usize, c: usize, d: usize) {
     s[a] = s[a].add(s[b]);

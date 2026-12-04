@@ -92,8 +92,8 @@ fn clmul(x: u64, y: &Operand) -> u128 {
         }
         out |= z & CLASS[k];
     }
-    for t in 0..4 {
-        out ^= (u128::from(x) << (60 + t)) & y.top[t];
+    for (t, mask) in (0u32..).zip(&y.top) {
+        out ^= (u128::from(x) << (60 + t)) & mask;
     }
     out
 }

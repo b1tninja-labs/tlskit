@@ -77,6 +77,7 @@ kept in step with the directory:
 - `noleak.md`: the check that no key, secret, ticket or plaintext octet reaches `Debug`, `Display` or an `Error` (`tests/noleak.rs`).
 - `oracles.md`: every vector that is not a published vector, with how it was produced.
 - `rdp-needs.md`: what RDP needs from the TLS and DTLS layer, from the Microsoft Open Specifications (M9).
+- `perf.md`: throughput and handshake measurements and the speed-ups of `aes`, `gcm`, `chacha` and the TLS 1.3 record writer (`tests/perf_diff.rs`).
 - `record.md`: the record layer (TLS 1.2, TLS 1.3, DTLS 1.2): sources read, vectors, the CBC side-channel statement and the API for the handshake engines (`record`).
 - `record-version.md`: the record header version policy (`RecordVersionPolicy`): RFC lines read, the accepted sets per state, the alert choice, the tension with "MUST be ignored" and the mutation table (`record`).
 - `resume.md`: resumption building blocks: tickets, PSK binders, sessions and the store (`resume`).

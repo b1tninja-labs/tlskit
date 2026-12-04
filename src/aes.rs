@@ -51,14 +51,14 @@ impl V {
 
 impl core::ops::BitXor for V {
     type Output = Self;
-    #[inline(always)]
+    #[inline]
     fn bitxor(self, o: Self) -> Self {
         Self([self.0[0] ^ o.0[0], self.0[1] ^ o.0[1]])
     }
 }
 
 impl core::ops::BitXorAssign for V {
-    #[inline(always)]
+    #[inline]
     fn bitxor_assign(&mut self, o: Self) {
         *self = *self ^ o;
     }
@@ -66,7 +66,7 @@ impl core::ops::BitXorAssign for V {
 
 impl core::ops::BitAnd for V {
     type Output = Self;
-    #[inline(always)]
+    #[inline]
     fn bitand(self, o: Self) -> Self {
         Self([self.0[0] & o.0[0], self.0[1] & o.0[1]])
     }
@@ -74,7 +74,7 @@ impl core::ops::BitAnd for V {
 
 impl core::ops::BitAnd<u64> for V {
     type Output = Self;
-    #[inline(always)]
+    #[inline]
     fn bitand(self, m: u64) -> Self {
         Self([self.0[0] & m, self.0[1] & m])
     }
@@ -82,7 +82,7 @@ impl core::ops::BitAnd<u64> for V {
 
 impl core::ops::BitOr for V {
     type Output = Self;
-    #[inline(always)]
+    #[inline]
     fn bitor(self, o: Self) -> Self {
         Self([self.0[0] | o.0[0], self.0[1] | o.0[1]])
     }
@@ -90,7 +90,7 @@ impl core::ops::BitOr for V {
 
 impl core::ops::Not for V {
     type Output = Self;
-    #[inline(always)]
+    #[inline]
     fn not(self) -> Self {
         Self([!self.0[0], !self.0[1]])
     }
@@ -98,7 +98,7 @@ impl core::ops::Not for V {
 
 impl core::ops::Shl<u32> for V {
     type Output = Self;
-    #[inline(always)]
+    #[inline]
     fn shl(self, n: u32) -> Self {
         Self([self.0[0] << n, self.0[1] << n])
     }
@@ -106,7 +106,7 @@ impl core::ops::Shl<u32> for V {
 
 impl core::ops::Shr<u32> for V {
     type Output = Self;
-    #[inline(always)]
+    #[inline]
     fn shr(self, n: u32) -> Self {
         Self([self.0[0] >> n, self.0[1] >> n])
     }
@@ -213,7 +213,11 @@ fn unpack(q: &Planes, out: &mut [u8; 128]) {
 /// bit planes. Plane `b` is bit `b`, so the circuit's `x0` (its most significant input bit) is plane 7. It is
 /// straight-line code on the planes: no table, no branch. Correctness is the exhaustive 256-value check in the
 /// tests against FIPS 197 table 4 and the differential test against the arithmetic `x^254` implementation.
-#[allow(clippy::many_single_char_names, clippy::similar_names)] // the circuit's own gate names
+#[allow(
+    clippy::many_single_char_names,
+    clippy::similar_names,
+    clippy::too_many_lines
+)] // the circuit's own gate names
 fn sub_bytes(q: &mut Planes) {
     let [x7, x6, x5, x4, x3, x2, x1, x0] = *q;
     // Top linear layer.
@@ -396,9 +400,9 @@ fn inv_shift_rows(q: &mut Planes) {
     for plane in q.iter_mut() {
         let x = *plane;
         let mut out = V::ZERO;
-        for (r, (lo, hi)) in KEEP.iter().enumerate() {
-            let row = x & pos_mask(r, 0, 4);
-            out = out | ((row << (4 * r as u32)) & *lo) | ((row >> (16 - 4 * r as u32)) & *hi);
+        for (r, (lo, hi)) in (0u32..).zip(KEEP.iter()) {
+            let row = x & pos_mask(r as usize, 0, 4);
+            out = out | ((row << (4 * r)) & *lo) | ((row >> (16 - 4 * r)) & *hi);
         }
         *plane = out;
     }
