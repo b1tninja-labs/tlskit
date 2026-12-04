@@ -371,16 +371,18 @@ impl Tls13Sender {
                 "application data and padding need protection",
             ));
         }
-        let mut staged = Vec::with_capacity(data.len() + 64);
-        if data.is_empty() {
-            self.write_one(ct, &[], padding, &mut staged)?;
+        // Records go straight into `out`; a failure part-way cuts `out` back to where it was.
+        let start = out.len();
+        let r = if data.is_empty() {
+            self.write_one(ct, &[], padding, out)
         } else {
-            for chunk in data.chunks(self.max_fragment) {
-                self.write_one(ct, chunk, padding, &mut staged)?;
-            }
+            data.chunks(self.max_fragment)
+                .try_for_each(|chunk| self.write_one(ct, chunk, padding, out))
+        };
+        if r.is_err() {
+            out.truncate(start);
         }
-        out.extend_from_slice(&staged);
-        Ok(())
+        r
     }
 
     fn write_one(
@@ -408,20 +410,19 @@ impl Tls13Sender {
         let aead = k.aead.get();
         let total = inner_len + aead.tag_len();
         let len = u16::try_from(total).map_err(|_| Error::TooLong("record"))?;
-        let mut header = Vec::with_capacity(TLS_HEADER_LEN);
-        put_tls_header(
-            &mut header,
-            ContentType::ApplicationData,
-            TLS12_VERSION,
-            len,
-        );
-        let mut buf = Vec::with_capacity(total);
-        buf.extend_from_slice(chunk);
-        buf.push(ct.to_u8());
-        buf.resize(total, 0);
-        aead.seal(&k.nonce(), &header, &mut buf)?;
-        out.extend_from_slice(&header);
-        out.extend_from_slice(&buf);
+        let start = out.len();
+        put_tls_header(out, ContentType::ApplicationData, TLS12_VERSION, len);
+        let mut header = [0u8; TLS_HEADER_LEN];
+        header.copy_from_slice(&out[start..]);
+        out.extend_from_slice(chunk);
+        out.push(ct.to_u8());
+        out.resize(start + TLS_HEADER_LEN + total, 0);
+        let (body, tag) = out[start + TLS_HEADER_LEN..].split_at_mut(inner_len);
+        let sealed = aead.seal_detached(&k.nonce(), &header, body, tag);
+        if sealed.is_err() {
+            out.truncate(start);
+            return sealed;
+        }
         k.seq += 1;
         Ok(())
     }

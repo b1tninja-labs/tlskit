@@ -255,6 +255,37 @@ pub struct ClientHelloParams<'a> {
     pub offer_tls13: bool,
 }
 
+/// Whether `name` is an IPv4 dotted quad or contains a colon (an IPv6 literal, bracketed or not).
+fn is_ip_literal(name: &str) -> bool {
+    if name.contains(':') {
+        return true;
+    }
+    let mut parts = 0;
+    for p in name.split('.') {
+        parts += 1;
+        if p.is_empty() || p.len() > 3 || !p.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+    }
+    parts == 4
+}
+
+/// The `HostName` to send for a configured server name: ASCII "without a trailing dot", and `None` for a literal IP
+/// address, which "is not permitted in `HostName`" (RFC 6066 section 3). The name stays the one the Authenticator sees.
+fn sni_host_name(name: &str) -> Result<Option<&str>> {
+    if name.is_empty() || !name.is_ascii() || name.len() > 255 {
+        return Err(Error::Invalid("server name"));
+    }
+    if is_ip_literal(name) {
+        return Ok(None);
+    }
+    let host = name.strip_suffix('.').unwrap_or(name);
+    if host.is_empty() {
+        return Err(Error::Invalid("server name"));
+    }
+    Ok(Some(host))
+}
+
 /// Encodes a `ClientHello` handshake message (header included).
 ///
 /// The extensions sent are `server_name` (when a name is given), `extended_master_secret` (empty),
@@ -300,11 +331,12 @@ pub fn encode_client_hello(p: &ClientHelloParams<'_>) -> Result<Vec<u8>> {
         w.u8(0); // CompressionMethod.null, the only method (RFC 5246 section 7.4.1.2)
         Ok(())
     })?;
+    let sni = match p.server_name {
+        Some(name) => sni_host_name(name)?,
+        None => None,
+    };
     w.vec16(|w| {
-        if let Some(name) = p.server_name {
-            if name.is_empty() || !name.is_ascii() || name.len() > 255 {
-                return Err(Error::Invalid("server name"));
-            }
+        if let Some(name) = sni {
             w.u16(extension_type::SERVER_NAME);
             w.vec16(|w| {
                 // ServerNameList: one ServerName of name_type host_name(0) (RFC 6066 section 3).

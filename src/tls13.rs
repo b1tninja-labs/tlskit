@@ -1205,6 +1205,22 @@ impl<A: Authenticator> Handshake<A> {
         if cookie.is_none() && group.is_none() {
             return Err(alert(Alert::IllegalParameter));
         }
+        // RFC 9846 4.3.2: the client MUST copy the cookie into the new ClientHello, whatever the caller's extension list
+        // says: a list without a `Cookie` entry gets one, before a trailing `padding` entry (which must stay last).
+        if cookie.is_some()
+            && !self
+                .cfg
+                .extensions
+                .iter()
+                .any(|e| matches!(e, ClientExtension::Cookie))
+        {
+            let at = self.cfg.extensions.len()
+                - usize::from(matches!(
+                    self.cfg.extensions.last(),
+                    Some(ClientExtension::PaddingAfterRetry(_))
+                ));
+            self.cfg.extensions.insert(at, ClientExtension::Cookie);
+        }
         // Transcript-Hash(ClientHello1, HelloRetryRequest, ...) with ClientHello1 replaced (section 4.1).
         let mut th = Transcript::new(alg);
         let h1 = alg.digest(&self.ch1);

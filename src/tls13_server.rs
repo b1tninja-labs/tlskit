@@ -472,6 +472,17 @@ fn parse_hello(body: &[u8]) -> Result<Hello> {
             shares.push((g, kx.to_vec()));
         }
     }
+    // RFC 9846 4.3.11: pre_shared_key MUST be the last extension, otherwise illegal_parameter; 4.3.9: a
+    // pre_shared_key without psk_key_exchange_modes aborts the handshake (9.2 names missing_extension). Checked
+    // whether or not this server resumes, and on both ClientHellos of a retry.
+    if find(&exts, ext::PRE_SHARED_KEY).is_some() {
+        if exts.last().map(|e| e.typ) != Some(ext::PRE_SHARED_KEY) {
+            return Err(alert(Alert::IllegalParameter));
+        }
+        if find(&exts, ext::PSK_KEY_EXCHANGE_MODES).is_none() {
+            return Err(alert(Alert::MissingExtension));
+        }
+    }
     let server_name = match find(&exts, ext::SERVER_NAME) {
         None => None,
         Some(d) => parse_server_name(d)?,
