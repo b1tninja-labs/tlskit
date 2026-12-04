@@ -1,9 +1,36 @@
 # Contributing to tlskit
 
-1. Install Rust with `rustup`; `rust-toolchain.toml` selects the stable channel and the components.
-2. Make a change with a test that fails without it.
-3. Run the four commands in `AGENTS.md`. CI runs the same ones.
-4. Keep commits small, with a message that says why. Open a pull request against `main`.
+`AGENTS.md` holds the commands and invariants; read it first. `docs/layout.md` says where code goes.
 
-Compatibility: the crate builds on Rust 1.85 and newer. A change that needs a newer compiler is a
-breaking decision recorded in `docs/msrv.md`, not a drive-by.
+## Rules
+
+- No dependency of any kind: not a dependency, not a dev-dependency, not a build-dependency. `tests/smoke.rs` fails if
+  `Cargo.toml` gains one. Tests use the crate's own primitives.
+- No `unsafe`, and no `std` in `src` (the crate is `no_std` plus `alloc`). Do not relax the `[lints]` table.
+- Protocol facts (RFC numbers, sections, code points, wire layouts, test vectors) come only from the `primarysource`
+  tools, never from memory. Record what you read in `docs/notes/<module>.md` and `docs/sources.md`, and mark whatever
+  you did not read as unverified.
+- Every input length from a peer is checked (use `wire::Reader` and `wire::Writer`); no panic on peer-controlled
+  input; no secret in an `Error` or a `Debug` output; compare secrets with `ct::eq`.
+- A test that cannot fail is not a test: break the code once, watch the test fail, revert. A `ROADMAP.md` row is
+  `[ok]` only when its named test exists, passes and would fail on regression; otherwise it stays `[open]` with an
+  `#[ignore = "not implemented: ..."]` stub that is the first test of the row.
+- Commit messages say why and carry no AI attribution trailer. Write scratch output outside the repository.
+- Say why in the commit message when you add anything to `Cargo.toml`.
+
+## Gates
+
+Run these in the crate directory before a change is done; CI runs them too.
+
+    cargo fmt --check
+    cargo clippy --all-targets -- -D warnings
+    cargo test
+    RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
+    cargo +1.85 build
+
+CI also builds the library for `thumbv7em-none-eabi` and runs the one-million-iteration X25519 vector in a release
+build (`cargo test --release --test ec_x25519 rfc7748_5_2_iterated_1000000`); that test is ignored in debug builds.
+The `--ignored` tests are `not implemented` stubs and are not part of CI.
+
+Compatibility: the crate builds on Rust 1.85 and newer, so no let-chains. A change that needs a newer compiler is a
+breaking decision recorded in `docs/msrv.md`.

@@ -103,8 +103,9 @@ impl<'a> Reader<'a> {
     ///
     /// `Error::Truncated` when the prefix or the contents are cut short.
     pub fn vec8(&mut self) -> Result<Reader<'a>> {
+        let saved = *self;
         let n = usize::from(self.u8()?);
-        Ok(Reader::new(self.take(n)?))
+        self.take(n).map(Reader::new).inspect_err(|_| *self = saved)
     }
 
     /// Reads a vector with a two-octet length prefix.
@@ -113,8 +114,9 @@ impl<'a> Reader<'a> {
     ///
     /// `Error::Truncated` when the prefix or the contents are cut short.
     pub fn vec16(&mut self) -> Result<Reader<'a>> {
+        let saved = *self;
         let n = usize::from(self.u16()?);
-        Ok(Reader::new(self.take(n)?))
+        self.take(n).map(Reader::new).inspect_err(|_| *self = saved)
     }
 
     /// Reads a vector with a three-octet length prefix.
@@ -124,8 +126,9 @@ impl<'a> Reader<'a> {
     /// `Error::Truncated` when the prefix or the contents are cut short; `Error::TooLong` when the length does not
     /// fit `usize` (not possible on supported targets).
     pub fn vec24(&mut self) -> Result<Reader<'a>> {
+        let saved = *self;
         let n = usize::try_from(self.u24()?).map_err(|_| Error::TooLong("length"))?;
-        Ok(Reader::new(self.take(n)?))
+        self.take(n).map(Reader::new).inspect_err(|_| *self = saved)
     }
 
     /// Requires that the input is exhausted.

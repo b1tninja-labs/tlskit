@@ -1,5 +1,5 @@
 //! X25519 (RFC 7748 section 5): the Montgomery ladder over GF(2^255 - 19), with the all-zero shared-secret
-//! rejection that TLS 1.3 requires (RFC 8446 7.4.2, RFC 7748 6.1).
+//! rejection that TLS 1.3 requires (RFC 9846 7.4.2, same number in the obsolete RFC 8446; RFC 7748 6.1).
 //!
 //! Field arithmetic is the crate's generic Montgomery code instantiated at four limbs for `p = 2^255 - 19`; it
 //! is not specialised for that prime, so it is slower than a dedicated 51-bit-limb implementation and is
@@ -142,7 +142,7 @@ impl Drop for SharedSecret {
 }
 
 /// X25519 key agreement. Aborts with an error when the result is all zero, which happens exactly when `peer`
-/// has small order (RFC 7748 6.1; mandatory in TLS 1.3 by RFC 8446 7.4.2). The test ORs every octet together
+/// has small order (RFC 7748 6.1, a MAY there; a MUST in TLS 1.3 by RFC 9846 7.4.2). The test ORs every octet together
 /// so the check itself does not branch per octet.
 ///
 /// # Errors

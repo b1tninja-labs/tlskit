@@ -39,16 +39,21 @@ NIST: the `nist_*` tools (`nist_info`, `nist_search`, `nist_cite`) all returned 
 **no `cite:` line exists for them**. Per `AGENTS.md` item 2 the pinned text was read directly from
 `D:\reference\nist\corpus\`:
 
-- `fips197.txt`: FIPS 197, "Published November 26, 2001; Updated May 9, 2023". Read: §4.2 (GF multiplication example
-  {57}•{83}, {57}•{13}), §5.1.1 Table 4 (the S-box; embedded in `aes::tests::sbox_matches_fips_197_table_4`), Appendix B
+- `fips197.txt`: FIPS 197, "Published November 26, 2001; Updated May 9, 2023". Read: §4.1 ({57} xor {83} = {d4}), §4.2
+  (GF multiplication example {57}•{13} = {fe}; **{57}•{83} = {c1} is not in this edition**, it is from the 2001 text and
+  only cross-checked by the unit test), §5.1.1 Table 4 (the S-box; embedded in `aes::tests::sbox_matches_fips_197_table_4`), Appendix B
+- `fips197.txt`: FIPS 197, "Published November 26, 2001; Updated May 9, 2023". Read: §3.4 (state layout, Eq. 3.6-3.7), §4.2 (GF
+  multiplication example {57}•{13} = {fe}, Eq. 4.7; **the {57}•{83} = {c1} example is not in this edition's text**, see
+  `docs/notes/nist-b.md`), §5.1.1 Table 4 (the S-box; embedded in `aes::tests::sbox_matches_fips_197_table_4`), Appendix B
   (cipher example). **Appendix C of this edition holds no vectors** (it points to a NIST website; the 2001 vectors were
   removed), so the 2001 Appendix C vectors used in `aes_fips197_appendix_c_2001_edition_unverified_source` are not read
   from the pinned text. They are cross-checked against OpenSSL through Python (key 00..0f/00..17/00..1f, plaintext
   0011..ff). Unverified source.
 - `sp800-38a.txt`: SP 800-38A, 2001 Edition. Read F.1.1-F.1.6 (ECB) and F.2.1-F.2.6 (CBC), all key sizes.
 - `sp800-38d.txt`: SP 800-38D, November 2007. Read §5.2.1.1 (input limits: len(P) <= 2^39-256 bits, len(A) <= 2^64-1,
-  1 <= len(IV) <= 2^64-1; recommendation to restrict IVs to 96 bits), §5.2.1.2 (tag lengths), §5.2.2 steps 1-8
-  (decryption, FAIL on tag mismatch, tag may be verified before decryption). SP 800-38D contains **no test vectors**.
+  1 <= len(IV) <= 2^64-1; recommendation to restrict IVs to 96 bits), §5.2.1.2 (tag lengths), §5.2.2 (decryption outputs P or FAIL; the
+  steps are in §7.2, steps 1-8, with the tag verified before decryption permitted). Re-read through `nist_read` with
+  cite lines on 2026-12-04, see `docs/notes/nist-b.md`. SP 800-38D contains **no test vectors**.
   The spec has no "all-zero" rejection rule for this profile (the coordinator's wording suggested one): the only
   failure is FAIL on tag mismatch.
 - GCM test cases 1-4 and 13-16 (McGrew and Viega, "The Galois/Counter Mode of Operation", appendix B): that document is
@@ -66,9 +71,9 @@ NIST: the `nist_*` tools (`nist_info`, `nist_search`, `nist_cite`) all returned 
 
 | Primitive | Stance |
 |---|---|
-| AES (`aes.rs`) | `Backend::ComputedConstantTime`: the S-box is computed as x^254 in GF(2^8) plus the FIPS 197 affine map, with branch-free `xtime`/`gmul`; no table, no secret-indexed address, no secret branch. Cost: roughly a thousand operations per byte (slow). The key schedule also uses the computed S-box. Compiler preservation of the shape is not guaranteed from safe Rust and is not measured. |
+| AES (`aes.rs`) | `Backend::BitslicedConstantTime`: four blocks as eight `u64` bit planes; the S-box is computed as x^254 in GF(2^8) (four bitsliced multiplications, constant-matrix squarings) plus the FIPS 197 affine map; ShiftRows and MixColumns are masks, shifts and XORs. No table, no secret-indexed address, no secret branch (branches are on public loop counters, the round count and constant matrices only). The key schedule uses the same S-box. A single block uses one of four lanes (4x cost); `encrypt_blocks`/`decrypt_blocks` fill the lanes. Compiler preservation of the shape is not guaranteed from safe Rust and is not measured. Measured: AES-128-GCM seal of 16 KiB, release build, 2.2 MB/s before, 53.5 MB/s after (std-only micro benchmark kept outside the repository). |
 | CBC (`cbc.rs`) | Chaining is data-independent. `check_tls12_padding` scans a fixed 255 positions with masks (no branch on a padding byte or the claimed length; only the public record length bounds the scan). It does **not** fix Lucky13 (the HMAC length depends on the padding): the caller must compute the MAC over data-independent input and fold padding validity into the MAC verdict before one `bad_record_mac`. Documented in the module header. |
-| GCM (`gcm.rs`) | AES as above; GHASH is the bit-serial GF(2^128) multiply with masks (no H-indexed table, no branch). Slow. Tag compare via `ct::eq`. Tag is verified before any decryption; on failure the buffer is untouched. Nonce uniqueness is the caller's. |
+| GCM (`gcm.rs`) | AES as above, four counter blocks per pass; GHASH is a constant-time GF(2^128) multiply from 64-bit carry-less products (integer multiplications over operands masked to every fourth bit, Karatsuba, bit reversal for the high half, fixed shift-and-xor reduction; the `BearSSL` `ghash_ctmul64` technique). No H-indexed table, no branch. It assumes the CPU's 64-bit multiplier is operand-independent in time (true of current x86-64 and AArch64 cores; not guaranteed by Rust). Tag compare via `ct::eq`. Tag is verified before any decryption; on failure the buffer is untouched. Nonce uniqueness is the caller's. |
 | ChaCha20/Poly1305 (`chacha.rs`) | ChaCha20: 32-bit add/rotate/xor only. Poly1305: 26-bit limbs, u64 products, masked final reduction; no branch or index on secrets. Tag compare constant-time; tag verified before decryption. |
 | Wiping | `ct::zeroize` is best effort (`fill(0)` plus `black_box`); without `unsafe` there is no volatile write. Keys, round keys and the Poly1305 state are wiped on drop. |
 | Debug and errors | Types holding keys print `<redacted>`; `Error` holds only static strings. Authentication failure and bad tag length use the same `Invalid` error class. |
@@ -78,6 +83,12 @@ NIST: the `nist_*` tools (`nist_info`, `nist_search`, `nist_cite`) all returned 
 All caught: AES S-box affine constant; `InvMixColumns` coefficient; CBC chaining; padding-byte check removed; GHASH
 reduction polynomial; GCM tag verification skipped; ChaCha rotation 7 to 8; Poly1305 `c*5` reduction; ChaCha-AEAD AAD
 dropped from the MAC; `ct_eq` ignoring the last byte.
+
+Backend change (bitsliced AES, carry-less GHASH), each caught by `tests/aes_speed.rs`, `tests/aes.rs`, `tests/gcm.rs`
+or the unit tests: S-box affine constant; plane `xtime` term; `InvMixColumns` pre-step removed; ShiftRows row-2 mask;
+inversion chain exponent; bit-matrix transpose mask; GHASH reduction shift; Karatsuba middle term; carry-less high
+half shift; CTR counter increment; carry-less operand mask. Differential reference: `tests/aes_speed.rs` holds the
+previous per-byte S-box and bit-serial GHASH as a slow reference (random keys, all three key sizes, lengths 0..=300).
 
 ## Not tested
 
@@ -104,9 +115,9 @@ from the pinned corpus.
 | CB-04 | [ ] | TLS 1.2 padding check rejects every single-byte corruption, out-of-range length and short records, treats invalid padding as zero length, and is branch-free over the padding bytes | RFC 5246 §6.2.3.2 | `tls12_padding_rejects_every_single_corruption`, `cbc::tests::lt_mask_basics` | CB-03 |
 | CB-05 | [ ] | Lucky13 limitation documented; the record layer must compute a data-independent MAC and merge verdicts | RFC 5246 §6.2.3.2 (implementation note) | none (documentation obligation); record-layer item must test it | CB-04 |
 | GC-01 | [unverified-source] | AES-GCM seal and open match the GCM specification cases 1-4, 13-16 (96-bit IV, 16-byte tag, with and without AAD, empty and block-multiple and partial lengths) | SP 800-38D §7.1, §7.2 (algorithms); vectors from the GCM specification, not in the corpus | `gcm_spec_cases_seal_and_open` | AE-02 |
-| GC-02 | [ ] | GCM accepts only a 12-byte nonce and a 16-byte tag, 16/32-byte keys; the plaintext bound is 2^36-32 and AAD bound 2^61-1 | SP 800-38D §5.2.1.1, §5.2.1.2; RFC 5116 §5.1, §5.2 | `gcm_rejects_non_96_bit_ivs_and_bad_lengths`; bound itself untested (see Not tested) | GC-01 |
-| GC-03 | [ ] | GCM verifies the tag in constant time before decrypting; failure leaves the buffer as ciphertext | SP 800-38D §5.2.2 step 8 | `aead_every_bit_flip_in_ciphertext_tag_aad_and_nonce_is_rejected` | GC-01, TR-01 |
-| GC-04 | [ ] | GHASH multiply is the GF(2^128) product in GCM bit order, identity block 0x80..00 | SP 800-38D §6.3 | `gcm::tests::gf_mul_identity_and_zero` and every GC-01 vector | none |
+| GC-02 | [ ] | GCM accepts only a 12-byte nonce and a 16-byte tag, 16/32-byte keys; the plaintext bound is 2^36-32 and AAD bound 2^61-1 | SP 800-38D §5.2.1.1 (limits, 96-bit IV recommendation), §5.2.1.2 (tag lengths); RFC 5116 §5.1, §5.2 | `gcm_rejects_non_96_bit_ivs_and_bad_lengths`; bound itself untested (see Not tested) | GC-01 |
+| GC-03 | [ ] | GCM verifies the tag in constant time before decrypting; failure leaves the buffer as ciphertext | SP 800-38D §7.2 step 8 (§5.2.2 has no steps) | `aead_every_bit_flip_in_ciphertext_tag_aad_and_nonce_is_rejected` | GC-01, TR-01 |
+| GC-04 | [ ] | GHASH multiply is the GF(2^128) product in GCM bit order, identity block 0x80..00 | SP 800-38D §6.3 (product), §6.4 (GHASH) | `gcm::tests::gf_mul_identity_and_zero` and every GC-01 vector | none |
 | CC-01 | [ ] | ChaCha quarter round | RFC 8439 §2.1.1, §2.2.1 | `chacha_quarter_round_vectors` | none |
 | CC-02 | [ ] | ChaCha20 block function, five appendix vectors | RFC 8439 §2.3.2, A.1 | `chacha20_block_2_3_2`, `chacha20_block_a1` | CC-01 |
 | CC-03 | [ ] | ChaCha20 stream encryption over multiple blocks; counter wrap beyond 2^32-1 blocks refused | RFC 8439 §2.4.2 | `chacha20_encrypt_2_4_2`, `chacha20_counter_wrap_is_refused` | CC-02 |

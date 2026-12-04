@@ -120,3 +120,95 @@ Details and `cite:` lines are in `docs/notes/tls12.md`. Summary:
   refused (the engine never offers `session_ticket`), unverified against RFC 5077.
 - RFC 10015 §4 says clients MUST NOT offer RSA cipher suites in (D)TLS 1.2; the engine offers them only behind
   `Config::allow_rsa_key_transport` (decision D9), a deliberate opt-in deviation. Finite-field DH is never offered.
+
+## NIST FIPS 180-4 and FIPS 197 (read as corpus text, 2026-12-04)
+
+- The `nist_*` tools fail (`sections.sqlite` is index schema 1, the tool reads 2: a human must run `primarysource nist index`),
+  so there is no `cite:` line. The pinned text files under `D:\reference\nist\corpus` were read directly; file hashes and
+  the sections read are in `docs/notes/nist-a.md`. FIPS 180-4 is the August 2015 edition; FIPS 197 is the 2001 standard as
+  updated 2023-05-09 (FIPS 197-upd1). Re-run `nist_cite` for these sections when the index is rebuilt.
+## Published AES-GCM vectors (vector-hunt, 2026-12-04)
+
+- Searched: `D:/reference` (nist/corpus holds the FIPS 197 2023 update and SP 800-38A to G; no CAVP or SHAVS response files, no `.rsp`; 
+c2sp holds only XAES-256-GCM.md), `rfc_search`, RFC 4106 §9, RFC 4543 §6 and RFC 5116 (all defer to the GCM specification's Appendix B, which is in no corpus). 
+FIPS 197 (sha256 `2e94fd7b8805c45b353ff45841c6f9cd931e6cf7a76be20e787e6463ba999b75`) has Appendix A key expansion and Appendix B; its Appendix C is only a pointer; SP 800-38D has no vectors.
+- Used: RFC 7714 (PROPOSED STANDARD, current), §16 and §17, from `rfc7714.txt`; see `docs/notes/oracles.md`.
+- Owner: to replace the McGrew-Viega and FIPS 197 (2001) Appendix C unverified tests, place the GCM specification (Appendix B) or NIST CAVP `gcmEncryptExtIV128.rsp`, `gcmEncryptExtIV256.rsp` and the AES KAT files (`ECBVarKey192.rsp` etc.) under `D:/reference/nist/cavp/`.
+
+## ECDSA-Sig-Value DER audit (branch `der-verify`, 2026-12-04)
+
+- Read from files (the `itu` tools were not used): X.690 (02/2021) clauses 8.1.2.4 to 8.1.5, 8.3, 8.9, 9.1, 10.1 and 11, and X.680 (02/2021) Table 1, from `D:\reference\itu\corpus\X.690-2021-02.pdf` and `X.680-2021-02.pdf` (PDF pages in `docs/notes/ec.md`). No cite lines: the tools were bypassed.
+- Read through `rfc_grep`/`rfc_read`: RFC 3279 §2.2.2¶15-16 (the ECDSA signature section is 2.2.2, not 2.2.3), RFC 5480 Appendix A¶75, RFC 9846 §4.3.3¶7 and ¶10.
+- Not read: RFC 4492 (named by RFC 9846 for the structure, obsolete), X9.62, any published malformed-ECDSA vector set. Whether deployed TLS peers send non-DER signatures is unverified.
+
+## NIST re-read (merge of `nist-b`, 2026-12-04)
+
+- `nist_read`, `nist_cite` and `nist_info` answered for SP 800-38A, SP 800-38D and FIPS 186-5 (`nist_search` still fails on
+  the index schema). SP 800-186 §3.2.1.3 and §3.2.1.4 and FIPS 197 §3.4, §4.2, §5.1.1, §5.2 were read with the file reader at the
+  pinned paths. File sizes, SHA-256, line ranges, cite lines and the digit-by-digit P-256/P-384 table are in
+  `docs/notes/nist-b.md`.
+- Corrected: SP 800-38D decryption steps are §7.2 (not §5.2.2); FIPS 197 §4.2 has no {57}.{83} example in the 2023 text;
+  the A.2.2 key generation maps differently from FIPS (d = x + 1); the rejection probability for P-384 is about 2^-194.
+- SP 800-38A F.1/F.2 vectors in `tests/aes.rs` are confirmed against the text. Still unread: McGrew-Viega GCM cases,
+  FIPS 197 Appendix C (2001), SP 800-186 D.1, FIPS 186-5 A.3.3.
+## DTLS handshake framing (`dtls_frag`, 2026-12-04)
+
+- Read through `rfc_read`: RFC 6347 §4.2.2, §4.2.3, §4.2.6 (details in `docs/notes/dtls-frag.md`). RFC 6347 is OBSOLETE by
+  status, obsoleted by RFC 9147, which is DTLS 1.3 only; no current document restates DTLS 1.2, so RFC 6347 is the
+  source for this module. `rfc_errata` was read for RFC 6347: nine reported, none verified; eid 8089 (case order in the
+  §4.2.2 struct) changes no wire layout. Unread: §4.1.1 (datagram size), §4.2.4 retransmission, RFC 9147.
+## Exporters and channel bindings (branch `exporter`, 2026-12-04)
+
+- Read through `rfc_read`: RFC 5705 §4, §5, §6 (and erratum 4395); RFC 9846 §7.5; RFC 7627 §5.4 (obsolete, superseded by
+  RFC 9846); RFC 5929 §3, §4 (updated by RFC 9266; erratum 9041 reported, not adopted); RFC 9266 §2; RFC 8448 §3 (the
+  `exporter_secret` only: RFC 8448 has no exporter output).
+- Not read: RFC 9846 Appendix D and §F.1.4, RFC 5929 §1, §2, §5. Details in `docs/notes/exporter.md`.
+## RDP consumer needs (`rdp-needs`, 2026-12-04)
+
+- Microsoft Open Specifications read through `openspecs_read` (the search tool's index was at the wrong schema
+  version): [MS-RDPBCGR], [MS-CSSP], [MS-RDPEMT], [MS-RDPEUDP], [MS-TLSP]; sections and `cite:` lines are in
+  `docs/notes/rdp-needs.md`. No RFC section is stated there from memory.
+- Unread: the MSDOCS Windows suite tables, [MS-RDPEUDP2], [MS-NLMP]. [MS-RDPEMT] names only RFC 4347 for DTLS.
+## DTLS retransmission timer (`dtls_timer`, 2026-12-04)
+
+- RFC 6347 §4.2.4 and §4.2.4.1 read through `rfc_read`; cite lines in `docs/notes/dtls-timer.md`. RFC 6347 is
+  OBSOLETE by RFC 9147, which specifies DTLS 1.3 only, so no current document restates DTLS 1.2: this section stays
+  the authority for the machine and the obsolescence is a known, accepted state.
+- RFC 9293 §3.4.2¶2 (MSL of 2 minutes) located by `rfc_grep`, not read in full. The retransmission budget and the
+  duplicate rate limit are this crate's policy and cite nothing.
+## Signature helper (`sigverify`, 2026-12-04)
+
+- Read through `rfc_read`: RFC 9846 §4.3.3 (Signature Algorithms) and §4.5.2 (Certificate Verify); RFC 5246 §7.4.1.4.1
+  and §7.2.2¶21. The briefing's "section 4.2.3 and 4.4.3" are RFC 8446 numbers; RFC 9846 numbers them 4.3.3 and 4.5.2.
+  RFC 5246 is obsolete by status; it gives no curve/hash pair table in §7.4.1.4.1, so the TLS 1.2 ECDSA rule comes from
+  RFC 9846 §4.3.3 (any advertised curve). See `docs/notes/sigverify.md`.
+## DTLS cookie exchange (`dtls-cookie`, 2026-12-04)
+
+- RFC 6347 §4.2.1 and §4.2.6 read through `rfc_read` (cites in `docs/notes/dtls-cookie.md`). RFC 6347 is obsolete by
+  status (RFC 9147); RFC 9147 is DTLS 1.3 only, so no current text restates DTLS 1.2 and this module follows the
+  obsolete RFC 6347 text. RFC 5246 §7.4.1.2 (obsolete by RFC 9846) for the ClientHello extensions tail.
+- RFC 6347 has 9 reported errata and none verified; the ClientHello grammar omits extensions (eid 3917) and the
+  HelloVerifyRequest version rule contradicts itself (eid 4103). Not read: §4.2.2, §4.2.4, §4.1.
+## Resumption (`resume`, 2026-12-04)
+
+- Read through `rfc_read` and cited with `rfc_cite`: RFC 9846 §4.3.9, §4.3.11 (with §4.3.11.1 and §4.3.11.2), §4.5.3,
+  §4.7.1, §7.1, §8 (to 8.2¶3), §1.4 and Appendix D; RFC 8448 §3 (the NewSessionTicket and the resumption secret) and
+  §4 (the resumed trace); RFC 7627 §5.3; RFC 5077 §3 to §3.4; RFC 5246 §7 (items), §7.3¶19 to ¶20 and §7.4.1.3.
+- Status: RFC 9846 current; RFC 7627, RFC 5077 and RFC 5246 are obsolete by status and RFC 9846 restates no
+  abbreviated-handshake or ticket text for TLS 1.2 (it only renames the extension to `extended_main_secret`,
+  Appendix D), so the older RFCs remain the only text for the TLS 1.2 rules.
+- Not read: RFC 5077 §4 to §5 (ticket construction and security), RFC 5246 §7.2.2 beyond the one-line search hit
+  ("MUST NOT be resumed"), RFC 7627 §5.4, RFC 9846 §8.2¶4 onward and §8.3 (server-side anti-replay).
+- The `Anchor` cells use the numbering of RFC 9846 as read (§4.3.9, §4.3.11, §4.7.1), which differs from the
+  numbering of the older outline the matrix rows were first written against for some sections.
+
+## TLS 1.3 client engine (merge of `tls13`, 2026-12-04)
+
+- Read through `primarysource` (`rfc_read`), details and `cite:` lines in `docs/notes/tls13.md`: RFC 9846 §4 to §4.5.3
+  (extensions §4.3.4 to §4.3.6, §4.3.10 and §4.3.11 not read), §4.7 to §4.7.3, §5 and §5.1 (as an interface only), §6 to §6.2,
+  §7.1 to §7.5, §9.1, §9.2, Appendix A.1, B.4, E.4; RFC 6066 §3; RFC 8448 §3, §5, §7 (by script, see below) and its two errata
+  (`rfc_errata RFC8448 status=all`: eid 5645 on private-key trimming, eid 5720 on the DSA signature schemes the traces offer).
+- RFC 8448 octets were extracted by a Python script run once outside the repository from the RFC text, every
+  `(N octets)` length asserted: `tests/common/rfc8448_trace.rs`. See `docs/notes/oracles.md`.
+- Not read: RFC 9846 §5.2 to §5.5 (the record layer's), §8, Appendix B.3, C, D, E.1 to E.3 and E.5; RFC 7685 (padding extension: its
+  wire form is the extension_data of zero octets, as seen in the RFC 8448 trace; the RFC itself was not read), RFC 8448 §4 and §6.

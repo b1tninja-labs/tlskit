@@ -120,7 +120,55 @@ The certificate chain is opaque octets (`30 05 "leaf!"`), no X.509 is built.
 Each mutation was applied to the source, `cargo test --test tls12 --test auth` run, the failing test noted, and the
 change reverted with `git checkout`. "Survived" lines name what was added or accepted as not observable.
 
-MUTATIONS_PLACEHOLDER
+| Mutation | Killed by |
+|---|---|
+| extended master secret label replaced by "master secret" | `finished_and_key_derivation` |
+| session hash not used with the extended master secret | `client_handshake_ecdhe_all_suites` |
+| server Finished not compared | `finished_is_checked_and_ordered` |
+| client Finished labelled "server finished" | `finished_and_key_derivation` |
+| key expansion seed order swapped | `finished_and_key_derivation` |
+| server write key taken from the client's slice | `finished_and_key_derivation` |
+| downgrade sentinel not checked | `downgrade_sentinel_and_version_checks` |
+| server version not checked | `server_hello_extension_rules` |
+| compression method not checked | `server_hello_extension_rules` |
+| suite not required to be on the offered list | `rsa_key_exchange_refused_unless_flag` |
+| duplicate extension accepted | `server_hello_extension_rules` |
+| unsolicited extension accepted | `server_hello_extension_rules` |
+| missing extended master secret accepted by default | `server_hello_extension_rules` |
+| renegotiation_info contents not checked | `server_hello_extension_rules` |
+| server's group not required to be offered | `server_key_exchange_refusals` |
+| signature scheme not required to be offered | first run survived (the family check masked it); `signature_scheme_must_have_been_offered` added and kills it |
+| signature scheme family not checked; RSA suite accepting any scheme | `server_key_exchange_refusals` |
+| signed content with the randoms swapped | `certificate_message_rules` and the other full handshakes |
+| Authenticator's verdict ignored | `tls12_rejection_aborts_with_the_right_alert` |
+| Authenticator's alert replaced by another | `tls12_rejection_aborts_with_the_right_alert` |
+| RSA premaster version 3.2 instead of 3.3 | `rsa_key_exchange_refused_unless_flag` |
+| RSA padding string may contain a zero octet | first run survived (random octets rarely hit zero); `rsa_padding_string_has_no_zero_octets` (zero-heavy source) added and kills it |
+| RSA suites accepted without the flag | `config_is_validated` |
+| HelloRequest hashed into the transcript | `transcript_covers_the_right_messages` |
+| CertificateRequest left out of the transcript | `client_authentication_is_answered_with_an_empty_certificate` |
+| no empty Certificate after a CertificateRequest | same |
+| server ChangeCipherSpec accepted in any state; body not checked | `finished_is_checked_and_ordered` |
+| Finished length not checked | `finished_is_checked_and_ordered` |
+| no_renegotiation warning not ignored | `alerts_and_fatal_closure` |
+| close_notify always answered, even after ours | `alerts_and_fatal_closure` |
+| the alert to send dropped on failure | `tls12_rejection_aborts_with_the_right_alert` |
+| echoed session id (resumption) accepted | `server_hello_extension_rules` |
+| ec_point_formats without the uncompressed format accepted | `server_hello_extension_rules` |
+| ECDHE suites not recorded (any_ecdhe false) | `tls12_rejection_aborts_with_the_right_alert` and the handshake tests |
+| supported_versions in the ServerHello of a 1.3-capable client treated as unsolicited | `downgrade_sentinel_and_version_checks` |
+| explicit curve types accepted (codec) | `server_key_exchange_refusals` |
+| ClientHello: extended_master_secret code point changed; renegotiation_info code point changed; supported_versions order swapped; ec_point_formats value changed; server name type changed | `client_hello_and_extensions` |
+| empty certificate entry accepted (codec) | `certificate_message_rules` |
+| handshake buffer bound removed | `handshake_buffer_splits_messages` |
+| empty ECPoint accepted (codec) | first run survived (the later length check hid it behind another alert); `ec_point_must_not_be_empty` added and kills it |
+
+Not observable through the public API, so not mutation-checked: the wiping of the master secret, the expected server
+Finished, the pending key sets and the ephemeral scalar buffers (`forget()`, `ct::zeroize` calls), and that
+verify_data is compared with `ct::eq` rather than `==` (constant time is by construction, not measured). A first run of
+some mutations reported "no change" because the files carry CRLF line endings in this working tree; the patterns were
+corrected and re-run, and all are in the table above.
+
 
 ## Open points and owner decisions
 
