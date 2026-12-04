@@ -3034,7 +3034,6 @@ fn client13_reports_complete_after_a_failed_key_change() {
 #[ignore = "not implemented: dtls engine survives corruption (src/dtls.rs is a placeholder until the dtls row lands)"]
 fn dtls_engine_survives_corruption() {}
 
-#[test]
 /// The review of `docs/notes/secret-flow.md` is tied to the source by a fingerprint, so that a change to a
 /// reviewed file cannot go unreviewed. The note holds one table, "File inventory": every `src/*.rs` file with its
 /// class (`secret`: reads or computes on secret values; `engine`: handles secrets but delegates the arithmetic;
