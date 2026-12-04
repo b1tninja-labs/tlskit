@@ -326,6 +326,36 @@ fn client_handshake_with_cookie() {
     assert!(p.client_error.is_some());
     let out = p.client_out();
     assert_eq!(alert_of_client(&mut p.server, &out), vec![(2, 10)]);
+
+    // The same HelloVerifyRequest again (a repeat of our first ClientHello, answered twice) is not a new request:
+    // the cookie is the same, so no new ClientHello goes out and the count stays at one.
+    let mut p = Pair::new(0xc02b, P256, 1200, 1);
+    let first = p.client_says();
+    p.to_client(&first);
+    assert_eq!(p.client_out().len(), 1);
+    let hvr = dtls_hvr(0xfeff, &[1u8; 8]);
+    let frag = fragment_message(3, 0, &hvr, 1000).unwrap().remove(0);
+    let again = p.server.seal(0, ContentType::Handshake, &frag);
+    p.to_client(&[again]);
+    assert!(p.client_error.is_none());
+    assert_eq!(p.client.hello_verify_requests(), 1);
+    assert!(p.client_out().is_empty());
+    // A different cookie is a new request and replaces the old one.
+    let frag = fragment_message(3, 0, &dtls_hvr(0xfeff, &[9u8; 4]), 1000)
+        .unwrap()
+        .remove(0);
+    let newer = p.server.seal(0, ContentType::Handshake, &frag);
+    p.to_client(&[newer]);
+    assert_eq!(p.client.hello_verify_requests(), 2);
+    let out = p.client_out();
+    let rs = records_of(&out[0]);
+    let frags = Fragment::parse_all(&rs[0].1).unwrap();
+    assert_eq!(frags.len(), 1);
+    assert_eq!((frags[0].msg_type, frags[0].message_seq), (1, 2));
+    assert_eq!(
+        ClientHelloFields::parse(frags[0].body).unwrap().cookie,
+        [9u8; 4]
+    );
 }
 
 #[test]
@@ -922,6 +952,10 @@ fn epoch_and_replay_discipline() {
     p.now = 2_000;
     p.to_client(&ccs_only); // the epoch changes now
     assert!(p.client_error.is_none());
+    // A second ChangeCipherSpec (a repeat of the flight) is dropped, not an error.
+    let ccs_twice = p.server.pack(&[p.server.flight6[0].clone()]);
+    p.to_client(&ccs_twice);
+    assert!(p.client_error.is_none(), "{:?}", p.client_error);
     let items = p.server.flight4.clone();
     let old_epoch = p.server.pack(&items);
     p.to_client(&old_epoch);
@@ -940,6 +974,23 @@ fn epoch_and_replay_discipline() {
     let ccs_again = p.server.pack(&[p.server.flight6[0].clone()]);
     p.to_client(&ccs_again);
     assert!(p.client.is_established() && p.client_error.is_none());
+
+    // After the ChangeCipherSpec the only handshake message of the new epoch is the Finished: another is fatal
+    // (the record is authenticated, so it is the server's doing).
+    let mut p = Pair::new(0xc02b, P256, 1200, 0);
+    let flight4 = p.to_flight4();
+    p.to_client(&flight4);
+    let f5 = p.client_out();
+    p.to_server(&f5);
+    let _ = p.server.take_output();
+    let ccs = p.server.pack(&[p.server.flight6[0].clone()]);
+    p.to_client(&ccs);
+    let frag = fragment_message(14, 9, &[], 100).unwrap().remove(0);
+    let d = p.server.seal(1, ContentType::Handshake, &frag);
+    p.to_client(&[d]);
+    assert!(p.client_error.is_some());
+    let out = p.client_out();
+    assert_eq!(alert_of_client(&mut p.server, &out), vec![(2, 10)]);
 
     // Records of the new epoch ahead of the ChangeCipherSpec are held, not lost, and not misread.
     let mut p = Pair::new(0xc02b, P256, 1200, 0);
@@ -979,9 +1030,14 @@ fn epoch_and_replay_discipline() {
     let fin = p.server.pack(&[p.server.flight6[1].clone()]);
     let early = p.server.app_datagram(b"ahead");
     p.to_client(&ccs);
+    p.now = 5_000;
     p.to_client(&[early]);
     assert!(p.events.is_empty(), "held, not delivered: {:?}", p.events);
     assert!(!p.client.is_established());
+    assert!(
+        !p.client_out().is_empty(),
+        "data ahead of the Finished suggests our flight was lost in part: it is sent again"
+    );
     p.to_client(&fin);
     assert_eq!(
         p.events,
@@ -999,7 +1055,8 @@ fn epoch_and_replay_discipline() {
         let frag = fragment_message(20, 4, &[0u8; 12], 100).unwrap().remove(0);
         p.server.seal(0, ContentType::Handshake, &frag)
     };
-    p.to_client(&[fake_fin.clone()]);
+    p.to_client(&[fake_ccs.clone(), fake_fin.clone()]);
+    assert!(p.client_error.is_none(), "{:?}", p.client_error);
     p.to_client(&flight4);
     assert!(p.client_error.is_none(), "{:?}", p.client_error);
     p.to_client(&[fake_fin]);
