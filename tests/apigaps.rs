@@ -7,7 +7,8 @@
     clippy::pedantic,
     clippy::type_complexity,
     clippy::too_many_lines,
-    clippy::items_after_statements
+    clippy::items_after_statements,
+    clippy::field_reassign_with_default
 )]
 
 mod common;
