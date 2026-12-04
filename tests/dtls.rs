@@ -1,6 +1,6 @@
 //! The DTLS 1.2 client handshake engine against a scripted server over a simulated lossy network (see
-//! `tests/dtls_support`). Sources and mutation checks are in `docs/notes/dtls.md`. The server role (M7) is not
-//! built; its stub stays ignored.
+//! `tests/dtls_support`). Sources and mutation checks are in `docs/notes/dtls.md`. The server role (M7) is the crate's
+//! `dtls_server`, tested in `tests/dtls_server.rs`; its row's own test is here.
 
 // Test code: pedantic style lints add noise without catching defects here; the library is held to the full table.
 #![allow(
@@ -761,10 +761,62 @@ fn dtls13_is_a_later_decision() {
     );
 }
 
-// The server role is M7.
+// The server role (M7, `dtls_server`): the full suite is `tests/dtls_server.rs`; this is the row's own test, the
+// cookie exchange and the handshake against the crate's client in lockstep.
 #[test]
-#[ignore = "not implemented: server handshake with cookie"]
-fn server_handshake_with_cookie() {}
+fn server_handshake_with_cookie() {
+    use tlskit::dtls_server::{Config as ServerCfg, Server};
+    use tlskit::tls12_server::{Credential, ServerConfig};
+
+    let mut tls = ServerConfig::new(vec![Credential::ecdhe(
+        big_chain(),
+        Box::new(tls12_support::TestSigner::ecdsa_p256()),
+    )]);
+    tls.cipher_suites = vec![CipherSuite(0xc02b)];
+    tls.groups = vec![tlskit::tls12_msg::NamedGroup(P256)];
+    let mut cfg = ServerCfg::new(tls, b"192.0.2.1:4433".to_vec(), [7; 32]);
+    cfg.pmtu = 400;
+    let mut server = Server::new(cfg, tls12_support::random(9)).unwrap();
+    let mut client = client_with(dtls_config(0xc02b, P256, 400), 3);
+
+    // The ClientHello without a cookie gets one HelloVerifyRequest and leaves the server without state.
+    let hello = client.poll_transmit().unwrap();
+    server.handle_datagram(0, &hello).unwrap();
+    assert!(server.is_stateless() && server.next_deadline().is_none());
+    let hvr = server.poll_transmit().unwrap();
+    assert!(server.poll_transmit().is_none() && hvr.len() <= hello.len());
+    client.handle_datagram(0, &hvr).unwrap();
+    assert_eq!(client.hello_verify_requests(), 1);
+
+    for now in 1..40 {
+        while let Some(d) = client.poll_transmit() {
+            server.handle_datagram(now, &d).unwrap();
+        }
+        while let Some(d) = server.poll_transmit() {
+            client.handle_datagram(now, &d).unwrap();
+        }
+        if client.is_established() && server.is_established() {
+            break;
+        }
+    }
+    assert!(client.is_established() && server.is_established());
+    assert!(!server.is_stateless());
+    assert_eq!(server.cipher_suite(), Some(CipherSuite(0xc02b)));
+    assert_eq!(client.poll_event(), Some(Event::HandshakeComplete));
+    client.send_application_data(b"hello server").unwrap();
+    server.handle_datagram(50, &client.poll_transmit().unwrap()).unwrap();
+    server.poll_event(); // HandshakeComplete
+    assert_eq!(
+        server.poll_event(),
+        Some(Event::ApplicationData(b"hello server".to_vec()))
+    );
+    server.send_application_data(b"hello client").unwrap();
+    client.handle_datagram(50, &server.poll_transmit().unwrap()).unwrap();
+    assert_eq!(
+        client.poll_event(),
+        Some(Event::ApplicationData(b"hello client".to_vec()))
+    );
+}
 
 // ---- more rows ------------------------------------------------------------------------------------------------
 

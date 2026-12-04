@@ -17,7 +17,7 @@
 //! | Public key | `bignum`, `rsa` (verify), `x25519`, `p256`, `p384`, `ecdsa`, `sigverify` |
 //! | Support | `ct`, `error`, `wire` |
 //! | Record layer | `record` (TLS 1.2, TLS 1.3, DTLS 1.2) |
-//! | Handshake engines | `tls12`, `tls12_server` (test peer), `tls13` (client, over handshake messages), `tls13_server` (test-peer server), `dtls`, `dtls_frag`, `dtls_timer`, `dtls_cookie` |
+//! | Handshake engines | `tls12`, `tls12_server` (test peer), `tls13` (client, over handshake messages), `tls13_server` (test-peer server), `dtls`, `dtls_server` (test peer), `dtls_frag`, `dtls_timer`, `dtls_cookie` |
 //! | Client front end | `tls` (one client for TLS 1.3 and TLS 1.2, one validated `Config`, one fallible `Random`) |
 //! | Symmetric ciphers | `aes`, `gcm`, `chacha` |
 //! | Public key | `bignum`, `rsa` (verify), `x25519`, `p256`, `p384`, `ecdsa` (verify) |
@@ -42,6 +42,7 @@ pub mod ct;
 pub mod dtls;
 pub mod dtls_cookie;
 pub mod dtls_frag;
+pub mod dtls_server;
 pub mod dtls_timer;
 pub mod ecdsa;
 pub mod error;
