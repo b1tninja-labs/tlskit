@@ -83,6 +83,20 @@ fn ec_points_match_openssl() {
 }
 
 #[test]
+fn the_material_has_the_shape_sigverify_takes() {
+    let der = cert(RSA_CRT);
+    let k = spki::public_key(spki::spki_of_certificate(&der).unwrap()).unwrap();
+    let n = unhex(RSA_N);
+    assert_eq!(
+        k.material(),
+        PublicKeyMaterial::Rsa {
+            modulus: &n,
+            exponent: &[1, 0, 1]
+        }
+    );
+}
+
+#[test]
 fn algorithm_and_key_bits_split() {
     let der = cert(P256_CRT);
     let s = spki::spki_of_certificate(&der).unwrap();
@@ -207,14 +221,14 @@ fn refusals() {
     );
     let mut bad_prefix = good.clone();
     bad_prefix[0] = 6; // the hybrid form RFC 5480 §2.2 forbids
-    assert!(matches!(
+    assert_eq!(
         spki::public_key(&spki_of(oids::EC_PUBLIC_KEY, Some(&p256_oid), &bad_prefix)),
-        Err(Error::Invalid(_))
-    ));
-    assert!(matches!(
+        Err(Error::Invalid("EC point must start with 04"))
+    );
+    assert_eq!(
         spki::public_key(&spki_of(oids::EC_PUBLIC_KEY, Some(&p256_oid), &good[..64])),
-        Err(Error::Invalid(_))
-    ));
+        Err(Error::Invalid("EC point has the wrong length"))
+    );
     let mut off = good.clone();
     off[64] ^= 1;
     assert_eq!(
@@ -246,13 +260,13 @@ fn refusals() {
     ));
     // RSAPublicKey: negative modulus, zero exponent, trailing octet.
     let negative = [0x30, 0x06, 0x02, 0x01, 0xc1, 0x02, 0x01, 0x03];
-    assert!(
+    assert_eq!(
         spki::public_key(&spki_of(
             oids::RSA_ENCRYPTION,
             Some(&[0x05, 0x00]),
             &negative
-        ))
-        .is_err()
+        )),
+        Err(Error::Invalid("RSA modulus is not a positive INTEGER"))
     );
     let zero_e = [0x30, 0x06, 0x02, 0x01, 0x23, 0x02, 0x01, 0x00];
     assert!(
