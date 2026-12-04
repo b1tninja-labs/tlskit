@@ -81,10 +81,14 @@ pub fn x25519(k: &[u8; KEY_LEN], u: &[u8; KEY_LEN]) -> [u8; KEY_LEN] {
     let m = mask(swap);
     cswap(m, &mut x2, &mut x3);
     cswap(m, &mut z2, &mut z3);
-    let out = f.from_mont(&f.mul(&x2, &f.inv(&z2)));
+    let mut out = f.from_mont(&f.mul(&x2, &f.inv(&z2)));
     let mut bytes = [0u8; KEY_LEN];
     limbs_to_le(&out, &mut bytes);
     wipe(&mut kc);
+    // Ladder state and the unreduced result are functions of the scalar.
+    for limbs in [&mut x2, &mut z2, &mut x3, &mut z3, &mut out] {
+        crate::ct::zeroize_u64(limbs);
+    }
     bytes
 }
 
@@ -149,10 +153,13 @@ impl Drop for SharedSecret {
 ///
 /// [`Error::Invalid`] for an all-zero result.
 pub fn diffie_hellman(secret: &SecretKey, peer: &[u8; KEY_LEN]) -> Result<SharedSecret, Error> {
-    let out = x25519(&secret.0, peer);
+    let mut out = x25519(&secret.0, peer);
     let acc = out.iter().fold(0u8, |a, b| a | b);
     if acc == 0 {
+        wipe(&mut out);
         return Err(Error::Invalid("all-zero X25519 shared secret"));
     }
-    Ok(SharedSecret(out))
+    let shared = SharedSecret(out);
+    wipe(&mut out); // `out` is `Copy`: the guard holds its own copy, this one is cleared here
+    Ok(shared)
 }
