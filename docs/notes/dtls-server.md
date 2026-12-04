@@ -58,8 +58,9 @@ the tests reuses `tls12::Handshake`, so it is not an independent oracle; it is u
 
 ## Open
 
-- ROADMAP row "DTLS 1.2 client and server complete a handshake across a simulated channel" stays `[open]`: its first test is
-  the stub `loopback::dtls12_loopback_with_loss_and_reorder` in `tests/loopback.rs` (owned by the loopback agent). The live
-  test `dtls_server::dtls12_loopback_with_loss_and_reorder` is named second in the row. To flip it: delete the stub and make
-  the row `[ok]`.
+- The loopback row is [ok] on `dtls_server::dtls12_loopback_with_loss_and_reorder`; the stub in `tests/loopback.rs` was deleted.
 - RFC 6347 §3.2.1 and §3.2.2 (cited by that row) are unread.
+
+## Record version rule
+
+The server calls `DtlsReceiver::set_version_negotiated()` once the ClientHello that carries the cookie has been processed by the engine; before that (no state) epoch-0 ClientHello records are read with `dtls_version_accepted(Strict, 0, false, v)`: `{254,255}` and `{254,253}` only. Afterwards epoch 0 and protected epochs accept `{254,253}` only. Tests: `record_version_*` (all 65536 values before state; every `{254,XX}` plus edges in each later state). Mutants: no `set_version_negotiated` and a Lenient check in the stateless path are both killed. Judgment, unverified: see `record-version.md`.
