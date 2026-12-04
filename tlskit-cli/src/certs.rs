@@ -60,7 +60,10 @@ impl CertDisplay {
             Some(s) => {
                 v.push(format!("subject:  {}", s.subject));
                 v.push(format!("issuer:   {}", s.issuer));
-                v.push(format!("validity: {} to {} (display only; not checked)", s.not_before, s.not_after));
+                v.push(format!(
+                    "validity: {} to {} (display only; not checked)",
+                    s.not_before, s.not_after
+                ));
                 v.push(format!("key:      {}", s.public_key));
                 v.push(format!("sig alg:  {}", s.signature_algorithm));
                 v.push(format!("serial:   {}", s.serial_hex));
@@ -122,7 +125,20 @@ pub fn verify_leaf(
         Ok(p) => p,
         Err(e) => return LeafCheck::KeyUnavailable(e.to_string()),
     };
-    match sigverify::verify(scheme, &public.material(), content, signature, version) {
+    // The strict policy refuses a hash weaker than the curve in TLS 1.2 (SHA-256 on a P-384 key), which OpenSSL
+    // servers choose with a P-384 certificate. The CLI admits that pairing (the key and the signature still have to
+    // verify) but never a SHA-1 scheme, which `Policy::allow_legacy` would also admit.
+    let policy = sigverify::Policy {
+        allow_legacy: version == ProtocolVersion::Tls12 && !matches!(scheme.0, 0x0201 | 0x0203),
+    };
+    match sigverify::verify_with_policy(
+        scheme,
+        &public.material(),
+        content,
+        signature,
+        version,
+        policy,
+    ) {
         Ok(()) => LeafCheck::Verified,
         Err(tlskit::Error::Alert(a)) => LeafCheck::Failed(a),
         Err(_) => LeafCheck::Failed(tlskit::Alert::IllegalParameter),
@@ -135,10 +151,7 @@ pub fn verify_leaf(
 ///
 /// The text is PEM but malformed or holds no certificate.
 pub fn certificates_from_bytes(data: &[u8]) -> Result<Vec<Vec<u8>>, String> {
-    let looks_pem = data
-        .windows(11)
-        .take(4096)
-        .any(|w| w == b"-----BEGIN ");
+    let looks_pem = data.windows(11).take(4096).any(|w| w == b"-----BEGIN ");
     if !looks_pem {
         return Ok(vec![data.to_vec()]);
     }

@@ -150,7 +150,8 @@ impl Authenticator for CliAuth {
             }
             Trust::Pins(pins) => {
                 if !Self::pinned(pins, leaf) {
-                    rec.trust_failure = Some("the leaf certificate matches none of the pins".to_owned());
+                    rec.trust_failure =
+                        Some("the leaf certificate matches none of the pins".to_owned());
                     return Verdict::Reject(Alert::BadCertificate);
                 }
             }

@@ -71,10 +71,16 @@ impl fmt::Debug for Stored {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Tls13 { server, suite, .. } => {
-                write!(f, "Stored::Tls13({server}, 0x{suite:04x}, secrets redacted)")
+                write!(
+                    f,
+                    "Stored::Tls13({server}, 0x{suite:04x}, secrets redacted)"
+                )
             }
             Self::Tls12 { server, suite, .. } => {
-                write!(f, "Stored::Tls12({server}, 0x{suite:04x}, secrets redacted)")
+                write!(
+                    f,
+                    "Stored::Tls12({server}, 0x{suite:04x}, secrets redacted)"
+                )
             }
         }
     }
@@ -107,7 +113,10 @@ impl Stored {
                 s.push_str("version 1.3\n");
                 s.push_str(&format!("server {server}\n"));
                 s.push_str(&format!("suite 0x{suite:04x}\n"));
-                s.push_str(&format!("hash {}\n", if *sha384 { "sha384" } else { "sha256" }));
+                s.push_str(&format!(
+                    "hash {}\n",
+                    if *sha384 { "sha384" } else { "sha256" }
+                ));
                 s.push_str(&format!("identity {}\n", hex(identity)));
                 s.push_str(&format!("psk {}\n", hex(psk)));
                 s.push_str(&format!("lifetime {lifetime_secs}\n"));
@@ -154,7 +163,9 @@ impl Stored {
             if l.is_empty() {
                 continue;
             }
-            let (k, v) = l.split_once(' ').ok_or_else(|| format!("malformed line `{l}`"))?;
+            let (k, v) = l
+                .split_once(' ')
+                .ok_or_else(|| format!("malformed line `{l}`"))?;
             if kv.iter().any(|(k2, _)| *k2 == k) {
                 return Err(format!("`{k}` given twice"));
             }
@@ -163,7 +174,9 @@ impl Stored {
         let get = |k: &str| kv.iter().find(|(k2, _)| *k2 == k).map(|(_, v)| *v);
         let need = |k: &str| get(k).ok_or_else(|| format!("missing `{k}`"));
         let num = |k: &str| -> Result<u64, String> {
-            need(k)?.parse::<u64>().map_err(|_| format!("`{k}` is not a number"))
+            need(k)?
+                .parse::<u64>()
+                .map_err(|_| format!("`{k}` is not a number"))
         };
         let bytes = |k: &str| -> Result<Vec<u8>, String> {
             unhex(need(k)?).ok_or_else(|| format!("`{k}` is not hex"))
@@ -179,8 +192,15 @@ impl Stored {
         let out = match need("version")? {
             "1.3" => {
                 allowed = &[
-                    "version", "server", "suite", "hash", "identity", "psk", "lifetime",
-                    "age_add", "received_unix_ms",
+                    "version",
+                    "server",
+                    "suite",
+                    "hash",
+                    "identity",
+                    "psk",
+                    "lifetime",
+                    "age_add",
+                    "received_unix_ms",
                 ];
                 let sha384 = match need("hash")? {
                     "sha256" => false,
@@ -201,15 +221,22 @@ impl Stored {
                     sha384,
                     identity,
                     psk,
-                    lifetime_secs: u32::try_from(num("lifetime")?).map_err(|_| "`lifetime` too large")?,
+                    lifetime_secs: u32::try_from(num("lifetime")?)
+                        .map_err(|_| "`lifetime` too large")?,
                     age_add: u32::try_from(num("age_add")?).map_err(|_| "`age_add` too large")?,
                     received_unix_ms: num("received_unix_ms")?,
                 }
             }
             "1.2" => {
                 allowed = &[
-                    "version", "server", "suite", "session_id", "main_secret", "ems",
-                    "created_unix_ms", "ticket",
+                    "version",
+                    "server",
+                    "suite",
+                    "session_id",
+                    "main_secret",
+                    "ems",
+                    "created_unix_ms",
+                    "ticket",
                 ];
                 let session_id = bytes("session_id")?;
                 if session_id.len() > 32 {
@@ -268,7 +295,9 @@ pub fn read(path: &Path) -> Result<Option<Stored>, String> {
         return Err(format!("{}: larger than {MAX_FILE} octets", path.display()));
     }
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    Stored::parse(&text).map(Some).map_err(|e| format!("{}: {e}", path.display()))
+    Stored::parse(&text)
+        .map(Some)
+        .map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// Writes the session file (replacing it), mode 0600 where the platform has modes.

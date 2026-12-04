@@ -12,15 +12,15 @@ use tlskit::tls12_msg::{CipherSuite as Suite12, NamedGroup as Group12};
 use tlskit::tls12_server::{
     Credential, Server as Server12, ServerConfig as Config12, Signer as Signer12,
 };
+use tlskit::tls12_server_resume::{Resumption12, SessionCache12};
 use tlskit::tls13::{CipherSuite as Suite13, NamedGroup as Group13};
 use tlskit::tls13_server::{Server as Server13, ServerConfig as Config13, Signer as Signer13};
-use tlskit::tls12_server_resume::{Resumption12, SessionCache12};
 use tlskit::tls13_server_resume::{Resumption13, TicketKey, TicketLedger};
 use tlskit_der::key::PrivateKey;
 use tlskit_io::clock::MonotonicClock;
 use tlskit_io::engine::StreamEngine;
-use tlskit_io::tcp::TcpDriver;
 use tlskit_io::random;
+use tlskit_io::tcp::TcpDriver;
 
 use crate::args::{Args, Flag, Spec};
 use crate::certs;
@@ -38,20 +38,76 @@ pub fn spec() -> Spec {
         summary: "Serve TLS 1.3 and TLS 1.2 with the crate's test-peer server (LAB USE ONLY: not hardened for an untrusted network).\nEach connection echoes what it receives, or sends --reply TEXT once and closes.\nThe listener prints `listening on ADDR:PORT` on stderr (use PORT 0 for a free port).",
         positionals: &["PORT"],
         flags: vec![
-            Flag { name: "cert", value: Some("PEM"), help: "certificate chain, leaf first (PEM) - required" },
-            Flag { name: "key", value: Some("PEM"), help: "private key of the leaf (PKCS#8, PKCS#1 or SEC1 PEM, unencrypted) - required" },
-            Flag { name: "bind", value: Some("ADDR"), help: "address to bind (default 127.0.0.1)" },
-            Flag { name: "alpn", value: Some("a,b"), help: "ALPN protocols to accept (TLS 1.3 only)" },
-            Flag { name: "min-version", value: Some("1.2|1.3"), help: "lowest version served (default 1.2)" },
-            Flag { name: "max-version", value: Some("1.2|1.3"), help: "highest version served (default 1.3)" },
-            Flag { name: "suites", value: Some("a,b"), help: "cipher suites accepted (default: all the crate implements)" },
-            Flag { name: "groups", value: Some("a,b"), help: "key exchange groups accepted (default: x25519, secp256r1, secp384r1)" },
-            Flag { name: "reply", value: Some("TEXT"), help: "answer the first data with TEXT and close (default: echo)" },
-            Flag { name: "no-resume", value: None, help: "do not issue or accept session tickets (default: tickets on, a fresh key per run)" },
-            Flag { name: "once", value: None, help: "serve one connection, then exit (exit 0 if it succeeded)" },
-            Flag { name: "timeout", value: Some("SECONDS"), help: "per-connection limit for the handshake and idle reads (default 10)" },
-            Flag { name: "json", value: None, help: "events as JSON lines on stdout" },
-            Flag { name: "quiet", value: None, help: "no per-connection report" },
+            Flag {
+                name: "cert",
+                value: Some("PEM"),
+                help: "certificate chain, leaf first (PEM) - required",
+            },
+            Flag {
+                name: "key",
+                value: Some("PEM"),
+                help: "private key of the leaf (PKCS#8, PKCS#1 or SEC1 PEM, unencrypted) - required",
+            },
+            Flag {
+                name: "bind",
+                value: Some("ADDR"),
+                help: "address to bind (default 127.0.0.1)",
+            },
+            Flag {
+                name: "alpn",
+                value: Some("a,b"),
+                help: "ALPN protocols to accept (TLS 1.3 only)",
+            },
+            Flag {
+                name: "min-version",
+                value: Some("1.2|1.3"),
+                help: "lowest version served (default 1.2)",
+            },
+            Flag {
+                name: "max-version",
+                value: Some("1.2|1.3"),
+                help: "highest version served (default 1.3)",
+            },
+            Flag {
+                name: "suites",
+                value: Some("a,b"),
+                help: "cipher suites accepted (default: all the crate implements)",
+            },
+            Flag {
+                name: "groups",
+                value: Some("a,b"),
+                help: "key exchange groups accepted (default: x25519, secp256r1, secp384r1)",
+            },
+            Flag {
+                name: "reply",
+                value: Some("TEXT"),
+                help: "answer the first data with TEXT and close (default: echo)",
+            },
+            Flag {
+                name: "no-resume",
+                value: None,
+                help: "do not issue or accept session tickets (default: tickets on, a fresh key per run)",
+            },
+            Flag {
+                name: "once",
+                value: None,
+                help: "serve one connection, then exit (exit 0 if it succeeded)",
+            },
+            Flag {
+                name: "timeout",
+                value: Some("SECONDS"),
+                help: "per-connection limit for the handshake and idle reads (default 10)",
+            },
+            Flag {
+                name: "json",
+                value: None,
+                help: "events as JSON lines on stdout",
+            },
+            Flag {
+                name: "quiet",
+                value: None,
+                help: "no per-connection report",
+            },
         ],
     }
 }
@@ -114,21 +170,33 @@ fn build13(s: &Setup) -> Result<Server13<Signer13Any>, String> {
         alpn: s.alpn.clone(),
         ..Config13::default()
     };
-    let su: Vec<Suite13> = s.suites.iter().filter(|c| (0x1301..=0x1305).contains(*c)).map(|c| Suite13(*c)).collect();
+    let su: Vec<Suite13> = s
+        .suites
+        .iter()
+        .filter(|c| (0x1301..=0x1305).contains(*c))
+        .map(|c| Suite13(*c))
+        .collect();
     if !s.suites.is_empty() {
         cfg.cipher_suites = su;
     }
     if !s.groups.is_empty() {
         cfg.groups = s.groups.iter().map(|g| Group13(*g)).collect();
     }
-    let inputs = random::server_inputs(&cfg.groups).map_err(|e| format!("cannot draw secrets: {e:?}"))?;
-    let mut server = Server13::new(cfg, inputs, signer13(key)).map_err(|e| format!("TLS 1.3 server: {e:?}"))?;
+    let inputs =
+        random::server_inputs(&cfg.groups).map_err(|e| format!("cannot draw secrets: {e:?}"))?;
+    let mut server =
+        Server13::new(cfg, inputs, signer13(key)).map_err(|e| format!("TLS 1.3 server: {e:?}"))?;
     if s.resume {
-        let mut r = Resumption13::new(TicketKey::new(s.ticket_key), Box::new(random::fail_closed().0));
+        let mut r = Resumption13::new(
+            TicketKey::new(s.ticket_key),
+            Box::new(random::fail_closed().0),
+        );
         r.ledger = Some(s.ledger.clone());
         let now = crate::common::now_unix_ms();
         r.now_ms = now;
-        server = server.with_resumption(r).map_err(|e| format!("TLS 1.3 resumption: {e:?}"))?;
+        server = server
+            .with_resumption(r)
+            .map_err(|e| format!("TLS 1.3 resumption: {e:?}"))?;
         server.set_time(now);
     }
     Ok(server)
@@ -138,13 +206,19 @@ fn build12(s: &Setup) -> Result<Server12, String> {
     let key = certs::load_private_key(&s.key_text)?;
     let mut cfg = Config12::new(vec![Credential::ecdhe(s.chain.clone(), signer12(key))]);
     if !s.suites.is_empty() {
-        cfg.cipher_suites = s.suites.iter().filter(|c| !(0x1301..=0x1305).contains(*c)).map(|c| Suite12(*c)).collect();
+        cfg.cipher_suites = s
+            .suites
+            .iter()
+            .filter(|c| !(0x1301..=0x1305).contains(*c))
+            .map(|c| Suite12(*c))
+            .collect();
     }
     if !s.groups.is_empty() {
         cfg.groups = s.groups.iter().map(|g| Group12(*g)).collect();
     }
     cfg.tls13_capable = s.max13;
-    let mut server = Server12::new(cfg, Box::new(random::fail_closed().0)).map_err(|e| format!("TLS 1.2 server: {e:?}"))?;
+    let mut server = Server12::new(cfg, Box::new(random::fail_closed().0))
+        .map_err(|e| format!("TLS 1.2 server: {e:?}"))?;
     if s.resume {
         let now = crate::common::now_unix_ms();
         server = server.with_resumption(Resumption12 {
@@ -161,14 +235,24 @@ fn build12(s: &Setup) -> Result<Server12, String> {
 /// Runs `listen`; the return value is the exit code.
 #[must_use]
 pub fn run(args: &Args) -> i32 {
-    let out = Out { json: args.flag("json"), quiet: args.flag("quiet") };
+    let out = Out {
+        json: args.flag("json"),
+        quiet: args.flag("quiet"),
+    };
     match run_inner(args, &out) {
         Ok(code) => code,
         Err((code, msg)) => {
             out.error(&msg);
             out.event(&Json::obj(vec![
                 ("event", Json::str("result")),
-                ("outcome", Json::str(if code == exit::USAGE { "usage" } else { "error" })),
+                (
+                    "outcome",
+                    Json::str(if code == exit::USAGE {
+                        "usage"
+                    } else {
+                        "error"
+                    }),
+                ),
                 ("exit_code", Json::UInt(code as u64)),
                 ("error", Json::str(msg)),
             ]));
@@ -179,14 +263,24 @@ pub fn run(args: &Args) -> i32 {
 
 fn run_inner(args: &Args, out: &Out) -> Result<i32, (i32, String)> {
     let usage = |m: String| (exit::USAGE, m);
-    let port: u16 = args.positionals[0]
-        .parse()
-        .map_err(|_| usage(format!("`{}` is not a port number (0 picks a free one)", args.positionals[0])))?;
-    let cert_path = args.value("cert").ok_or_else(|| usage("--cert is required".into()))?;
-    let key_path = args.value("key").ok_or_else(|| usage("--key is required".into()))?;
-    let cert_text = std::fs::read_to_string(cert_path).map_err(|e| usage(format!("--cert {cert_path}: {e}")))?;
-    let key_text = std::fs::read_to_string(key_path).map_err(|e| usage(format!("--key {key_path}: {e}")))?;
-    let chain = certs::load_chain(&cert_text).map_err(|e| usage(format!("--cert {cert_path}: {e}")))?;
+    let port: u16 = args.positionals[0].parse().map_err(|_| {
+        usage(format!(
+            "`{}` is not a port number (0 picks a free one)",
+            args.positionals[0]
+        ))
+    })?;
+    let cert_path = args
+        .value("cert")
+        .ok_or_else(|| usage("--cert is required".into()))?;
+    let key_path = args
+        .value("key")
+        .ok_or_else(|| usage("--key is required".into()))?;
+    let cert_text = std::fs::read_to_string(cert_path)
+        .map_err(|e| usage(format!("--cert {cert_path}: {e}")))?;
+    let key_text =
+        std::fs::read_to_string(key_path).map_err(|e| usage(format!("--key {key_path}: {e}")))?;
+    let chain =
+        certs::load_chain(&cert_text).map_err(|e| usage(format!("--cert {cert_path}: {e}")))?;
     certs::load_private_key(&key_text).map_err(|e| usage(format!("--key {key_path}: {e}")))?;
     let (floor, ceiling) = version_range(args).map_err(usage)?;
     let setup = Setup {
@@ -215,9 +309,14 @@ fn run_inner(args: &Args, out: &Out) -> Result<i32, (i32, String)> {
     let _ = &setup.cert_text;
     let timeout = Duration::from_secs(timeout_secs(args).map_err(usage)?);
     let bind = args.value("bind").unwrap_or("127.0.0.1");
-    let listener = TcpListener::bind((bind, port)).map_err(|e| (exit::IO, format!("cannot bind {bind}:{port}: {e}")))?;
-    let local = listener.local_addr().map_err(|e| (exit::IO, e.to_string()))?;
-    out.always(&format!("listening on {local}  (test peer, not hardened: lab use only)"));
+    let listener = TcpListener::bind((bind, port))
+        .map_err(|e| (exit::IO, format!("cannot bind {bind}:{port}: {e}")))?;
+    let local = listener
+        .local_addr()
+        .map_err(|e| (exit::IO, e.to_string()))?;
+    out.always(&format!(
+        "listening on {local}  (test peer, not hardened: lab use only)"
+    ));
     out.event(&Json::obj(vec![
         ("event", Json::str("listening")),
         ("address", Json::str(local.to_string())),
@@ -232,7 +331,14 @@ fn run_inner(args: &Args, out: &Out) -> Result<i32, (i32, String)> {
                 continue;
             }
         };
-        let r = serve(stream, &setup, reply.as_deref(), timeout, out, &peer.to_string());
+        let r = serve(
+            stream,
+            &setup,
+            reply.as_deref(),
+            timeout,
+            out,
+            &peer.to_string(),
+        );
         if let Err(m) = &r {
             out.info(&format!("  {peer}: {m}"));
             out.event(&Json::obj(vec![
@@ -255,7 +361,9 @@ fn serve(
     out: &Out,
     peer: &str,
 ) -> Result<(), String> {
-    stream.set_read_timeout(Some(timeout)).map_err(|e| e.to_string())?;
+    stream
+        .set_read_timeout(Some(timeout))
+        .map_err(|e| e.to_string())?;
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     let which = loop {
@@ -263,7 +371,9 @@ fn serve(
             Peek::NeedMore => {}
             p => break p,
         }
-        let n = stream.read(&mut chunk).map_err(|e| format!("reading the ClientHello: {e}"))?;
+        let n = stream
+            .read(&mut chunk)
+            .map_err(|e| format!("reading the ClientHello: {e}"))?;
         if n == 0 {
             return Err("closed before a ClientHello".into());
         }
@@ -276,7 +386,14 @@ fn serve(
         Peek::Tls13 if setup.max13 => true,
         Peek::Tls13 | Peek::Tls12 if setup.min12 => false,
         Peek::NotHello => return Err("the first message is not a ClientHello".into()),
-        _ => return Err("the client offers no version this listener serves".into()),
+        _ => {
+            // protocol_version, fatal, in a plaintext record (RFC 9846 describes it for a version mismatch).
+            use std::io::Write;
+            let _ = stream.write_all(&[21, 3, 3, 0, 2, 2, tlskit::Alert::ProtocolVersion.to_u8()]);
+            return Err(
+                "the client offers no version this listener serves (protocol_version sent)".into(),
+            );
+        }
     };
     if use13 {
         let engine = build13(setup)?;
@@ -304,7 +421,8 @@ fn talk<E: StreamEngine>(
         let _ = d.next_event(Duration::from_millis(1));
         return Err(format!("handshake refused: {e:?}"));
     }
-    d.handshake(timeout).map_err(|e| format!("handshake failed: {e}"))?;
+    d.handshake(timeout)
+        .map_err(|e| format!("handshake failed: {e}"))?;
     out.info(&format!("  {peer}: handshake complete"));
     out.event(&Json::obj(vec![
         ("event", Json::str("handshake")),

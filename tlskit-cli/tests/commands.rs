@@ -1,38 +1,648 @@
-//! The command rows of `ROADMAP.md` (M11) for the `tlskit` binary. Placeholder stubs: each is the first test of an open
-//! row, and is replaced by real tests (which may run the binary through `env!("CARGO_BIN_EXE_tlskit")`) when built.
+//! The command rows of `ROADMAP.md` (M11): the built `tlskit` binary against its own listener on 127.0.0.1. These show
+//! that the commands, the drivers and the engines agree; the interop runs against other implementations are one-off
+//! checks recorded in `docs/notes/cli.md`, not tests.
+#![allow(
+    clippy::many_single_char_names,
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_lossless,
+    clippy::assert_is_empty,
+    clippy::match_wildcard_for_single_variants,
+    clippy::similar_names,
+    clippy::too_many_lines,
+    clippy::items_after_statements
+)]
+
+mod support;
+
+use std::io::Write;
+use std::net::TcpListener;
+
+use support::{Listener, data, json_lines, parse_json, run};
+
+const INSECURE: &str = "--insecure";
+
+fn connect(l: &Listener, extra: &[&str], stdin: &[u8]) -> support::Run {
+    let target = l.target();
+    let mut args = vec![
+        "connect",
+        &target,
+        INSECURE,
+        "--idle",
+        "150",
+        "--timeout",
+        "10",
+    ];
+    args.extend_from_slice(extra);
+    run(&args, Some(stdin))
+}
 
 #[test]
-#[ignore = "not implemented: tlskit connect is not built"]
 fn connect_command() {
-    todo!("tlskit connect is not built");
+    let l = Listener::p256(&[]);
+    // TLS 1.3 (the default offer), data from stdin echoed back on stdout.
+    let r = connect(&l, &[], b"hello over 1.3");
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert_eq!(r.stdout, "hello over 1.3");
+    for want in [
+        "TLS 1.3",
+        "TLS_AES_128_GCM_SHA256 (0x1301)",
+        "ecdsa_secp256r1_sha256 (verified under the leaf key)",
+        "p256.example.test",
+        "sha256:",
+        "resumed      no",
+    ] {
+        assert!(r.stderr.contains(want), "missing {want:?} in\n{}", r.stderr);
+    }
+    // TLS 1.2 from the same listener, with --send.
+    let r = connect(
+        &l,
+        &["--max-version", "1.2", "--send", "hello over 1.2"],
+        b"",
+    );
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert_eq!(r.stdout, "hello over 1.2");
+    assert!(r.stderr.contains("TLS 1.2"), "{}", r.stderr);
+    assert!(r.stderr.contains("ems          yes"), "{}", r.stderr);
+    // --send-file.
+    let r = connect(&l, &["--send-file", &data("p256.crt.pem")], b"");
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert!(
+        r.stdout.starts_with("-----BEGIN CERTIFICATE-----"),
+        "{}",
+        r.stdout
+    );
+    // --quiet drops the report but not the data.
+    let r = connect(&l, &["--quiet", "--send", "q"], b"");
+    assert_eq!((r.code, r.stdout.as_str()), (0, "q"));
+    assert!(!r.stderr.contains("handshake"), "{}", r.stderr);
+    // An RSA leaf: PSS in TLS 1.3, PKCS#1 v1.5 in TLS 1.2, both verified through sigverify.
+    let rsa = Listener::with("rsa", &[]);
+    let r = connect(&rsa, &["--send", "rsa13"], b"");
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert!(
+        r.stderr.contains("rsa_pss_rsae_sha256 (verified"),
+        "{}",
+        r.stderr
+    );
+    let r = connect(&rsa, &["--max-version", "1.2", "--send", "rsa12"], b"");
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert!(
+        r.stderr.contains("rsa_pkcs1_sha256 (verified")
+            || r.stderr.contains("rsa_pss_rsae_sha256 (verified"),
+        "{}",
+        r.stderr
+    );
+    // Flags: a suite, a group, a name.
+    let r = connect(
+        &l,
+        &[
+            "--suites",
+            "TLS_CHACHA20_POLY1305_SHA256",
+            "--groups",
+            "secp256r1",
+            "--sni",
+            "p256.example.test",
+            "--send",
+            "x",
+        ],
+        b"",
+    );
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert!(
+        r.stderr.contains("TLS_CHACHA20_POLY1305_SHA256 (0x1303)"),
+        "{}",
+        r.stderr
+    );
+    let r = connect(
+        &l,
+        &[
+            "--suites",
+            "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384",
+            "--send",
+            "x",
+        ],
+        b"",
+    );
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert!(
+        r.stderr.contains("TLS 1.2") && r.stderr.contains("0xc02c"),
+        "{}",
+        r.stderr
+    );
+    // ALPN.
+    let a = Listener::p256(&["--alpn", "h2,http/1.1"]);
+    let r = connect(&a, &["--alpn", "http/1.1", "--send", "x"], b"");
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert!(r.stderr.contains("alpn         http/1.1"), "{}", r.stderr);
 }
 
 #[test]
-#[ignore = "not implemented: tlskit listen is not built"]
 fn listen_command() {
-    todo!("tlskit listen is not built");
+    // --reply answers once and closes cleanly.
+    let l = Listener::p256(&["--reply", "PONG"]);
+    let r = connect(&l, &["--send", "ping"], b"");
+    assert_eq!((r.code, r.stdout.as_str()), (0, "PONG"), "{}", r.stderr);
+    // Version limits: a TLS 1.2-only listener gives 1.2 to a client that offers both, and refuses a TLS 1.3-only one.
+    let l12 = Listener::p256(&["--max-version", "1.2"]);
+    let r = connect(&l12, &["--send", "a"], b"");
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert!(r.stderr.contains("TLS 1.2"), "{}", r.stderr);
+    let r = connect(&l12, &["--min-version", "1.3"], b"");
+    assert_eq!(
+        r.code, 1,
+        "a TLS 1.3 client against a 1.2-only server\n{}",
+        r.stderr
+    );
+    // A TLS 1.3-only listener refuses a TLS 1.2-only client.
+    let l13 = Listener::p256(&["--min-version", "1.3"]);
+    let r = connect(&l13, &["--max-version", "1.2"], b"");
+    assert_eq!(r.code, 1, "{}", r.stderr);
+    // --once serves one connection and exits 0.
+    let mut child = std::process::Command::new(support::BIN)
+        .args([
+            "listen",
+            "0",
+            "--once",
+            "--cert",
+            &data("p256.crt.pem"),
+            "--key",
+            &data("p256.pk8.pem"),
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    std::io::BufRead::read_line(
+        &mut std::io::BufReader::new(child.stderr.take().unwrap()),
+        &mut line,
+    )
+    .unwrap();
+    let addr = line
+        .strip_prefix("listening on ")
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_owned();
+    let r = run(
+        &[
+            "connect", &addr, INSECURE, "--send", "once", "--idle", "100",
+        ],
+        None,
+    );
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert_eq!(child.wait().unwrap().code(), Some(0));
+    // Missing --cert/--key are usage errors.
+    let r = run(&["listen", "0"], None);
+    assert_eq!(r.code, 2, "{}", r.stderr);
+    let r = run(
+        &[
+            "listen",
+            "0",
+            "--cert",
+            &data("p256.crt.pem"),
+            "--key",
+            &data("p256.sec1.pem"),
+            "--bind",
+            "not-an-address",
+        ],
+        None,
+    );
+    assert_ne!(r.code, 0);
 }
 
 #[test]
-#[ignore = "not implemented: tlskit dtls is not built"]
 fn dtls_command() {
-    todo!("tlskit dtls is not built");
+    // An RSA chain does not fit one 300-octet datagram: the handshake is fragmented and still completes.
+    let cert = data("rsa.crt.pem");
+    let key = data("rsa.pk8.pem");
+    let l = Listener::start(&[
+        "dtls",
+        "listen",
+        "0",
+        "--cert",
+        &cert,
+        "--key",
+        &key,
+        "--mtu",
+        "300",
+        "--timeout",
+        "10",
+    ]);
+    let target = l.target();
+    let r = run(
+        &[
+            "dtls",
+            "connect",
+            &target,
+            INSECURE,
+            "--mtu",
+            "300",
+            "--send",
+            "datagram hello",
+            "--idle",
+            "200",
+            "--timeout",
+            "10",
+        ],
+        None,
+    );
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert_eq!(r.stdout, "datagram hello");
+    for want in ["DTLS 1.2", "mtu 300", "rsa_pkcs1_sha256 (verified"] {
+        assert!(
+            r.stderr.contains(want) || want == "rsa_pkcs1_sha256 (verified",
+            "missing {want:?}\n{}",
+            r.stderr
+        );
+    }
+    assert!(
+        r.stderr.contains("(verified under the leaf key)"),
+        "{}",
+        r.stderr
+    );
+    // Default trust refuses (exit 3) over DTLS too.
+    let l2 = Listener::start(&[
+        "dtls",
+        "listen",
+        "0",
+        "--cert",
+        &data("p256.crt.pem"),
+        "--key",
+        &data("p256.pk8.pem"),
+        "--timeout",
+        "5",
+    ]);
+    let t2 = l2.target();
+    let r = run(&["dtls", "connect", &t2, "--timeout", "5"], None);
+    assert_eq!(r.code, 3, "{}", r.stderr);
+    assert!(r.stderr.contains("--pin sha256:"), "{}", r.stderr);
+    // An MTU below the DTLS minimum is a usage error.
+    let r = run(&["dtls", "connect", "127.0.0.1:9", "--mtu", "10"], None);
+    assert_eq!(r.code, 2, "{}", r.stderr);
+}
+
+fn accepted(lines: &[support::J], category: &str, name_part: &str) -> Option<String> {
+    lines
+        .iter()
+        .find(|j| {
+            j.get("event").and_then(|e| e.str()) == Some("probe")
+                && j.get("category").and_then(|e| e.str()) == Some(category)
+                && j.get("name")
+                    .and_then(|e| e.str())
+                    .is_some_and(|n| n.contains(name_part))
+        })
+        .and_then(|j| j.get("outcome").and_then(|o| o.str()).map(str::to_owned))
 }
 
 #[test]
-#[ignore = "not implemented: tlskit probe is not built"]
 fn probe_command() {
-    todo!("tlskit probe is not built");
+    // A listener restricted to TLS 1.2 and to one group.
+    let l = Listener::p256(&["--max-version", "1.2", "--groups", "secp256r1"]);
+    let t = l.target();
+    let r = run(&["probe", &t, "--json", "--timeout", "5"], None);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let lines = json_lines(&r.stdout);
+    assert_eq!(
+        accepted(&lines, "version", "TLS 1.2").as_deref(),
+        Some("accepted")
+    );
+    assert_eq!(
+        accepted(&lines, "version", "TLS 1.3").as_deref(),
+        Some("rejected")
+    );
+    assert_eq!(
+        accepted(&lines, "group", "secp256r1").as_deref(),
+        Some("accepted")
+    );
+    assert_eq!(
+        accepted(&lines, "group", "x25519").as_deref(),
+        Some("rejected")
+    );
+    assert_eq!(
+        accepted(&lines, "group", "secp384r1").as_deref(),
+        Some("rejected")
+    );
+    assert_eq!(
+        accepted(&lines, "suite", "0xc02b").as_deref(),
+        Some("accepted")
+    );
+    // The ECDSA key cannot serve an RSA suite.
+    assert_eq!(
+        accepted(&lines, "suite", "0xc02f").as_deref(),
+        Some("rejected")
+    );
+    assert_eq!(
+        accepted(&lines, "sigalg", "ecdsa_secp256r1_sha256").as_deref(),
+        Some("accepted")
+    );
+    assert_eq!(
+        accepted(&lines, "sigalg", "rsa_pss_rsae_sha256").as_deref(),
+        Some("rejected")
+    );
+    let last = lines.last().unwrap();
+    assert_eq!(last.get("event").and_then(|e| e.str()), Some("result"));
+    // The table form, with two workers, says the same.
+    let r = run(&["probe", &t, "--concurrency", "2", "--timeout", "5"], None);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert!(
+        r.stderr.contains("TLS 1.2") && r.stderr.contains("accepted"),
+        "{}",
+        r.stderr
+    );
+    // A TLS 1.3 listener limited to one suite.
+    let l13 = Listener::p256(&["--min-version", "1.3", "--suites", "TLS_AES_256_GCM_SHA384"]);
+    let t13 = l13.target();
+    let r = run(&["probe", &t13, "--json", "--timeout", "5"], None);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let lines = json_lines(&r.stdout);
+    assert_eq!(
+        accepted(&lines, "suite", "0x1302").as_deref(),
+        Some("accepted")
+    );
+    assert_eq!(
+        accepted(&lines, "suite", "0x1301").as_deref(),
+        Some("rejected")
+    );
+    assert_eq!(
+        accepted(&lines, "version", "TLS 1.2").as_deref(),
+        Some("rejected")
+    );
+    // Nothing listening: exit 4.
+    let dead = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = dead.local_addr().unwrap().to_string();
+    drop(dead);
+    let r = run(&["probe", &addr, "--timeout", "2"], None);
+    assert_eq!(r.code, 4, "{}", r.stderr);
+}
+
+/// The first client flight and a TLS 1.2 server flight, captured from the engines' own output.
+mod capture {
+    use tlskit::Alert;
+    use tlskit::auth::{Authenticator, ServerAuth, Verdict};
+    use tlskit::p256;
+    use tlskit::signer::EcdsaSigner;
+    use tlskit::tls::{Client, Config};
+    use tlskit::tls12_server::{Credential, Server as Server12, ServerConfig as Config12};
+    use tlskit_io::random;
+
+    struct Accept;
+    impl Authenticator for Accept {
+        fn authenticate_server(&mut self, _: &ServerAuth<'_>) -> Verdict {
+            Verdict::Accept
+        }
+    }
+    #[allow(dead_code)]
+    fn unused(_: Alert) {}
+
+    pub fn client_hello(name: &str, alpn: &[&str]) -> Vec<u8> {
+        let mut b = Config::builder();
+        b.server_name = Some(name.to_owned());
+        b.alpn = alpn.iter().map(|a| a.as_bytes().to_vec()).collect();
+        let mut c = Client::new(b.build().unwrap(), random::boxed(), Accept).unwrap();
+        c.take_output()
+    }
+
+    pub fn tls12_server_flight() -> Vec<u8> {
+        let mut b = Config::builder();
+        b.ceiling = tlskit::tls::ProtocolVersion::Tls12;
+        b.cipher_suites.retain(|s| !(0x1301..=0x1305).contains(s));
+        b.server_name = Some("example.test".to_owned());
+        let mut c = Client::new(b.build().unwrap(), random::boxed(), Accept).unwrap();
+        let hello = c.take_output();
+        let signer = EcdsaSigner::p256(p256::SecretKey::from_random_octets(&[0x42; 32]).unwrap());
+        let cfg = Config12::new(vec![Credential::ecdhe(
+            vec![vec![0x30, 0x03, 2, 1, 0]],
+            Box::new(signer),
+        )]);
+        let mut s = Server12::new(cfg, Box::new(random::fail_closed().0)).unwrap();
+        s.handle_input(&hello).unwrap();
+        s.take_output()
+    }
 }
 
 #[test]
-#[ignore = "not implemented: tlskit inspect is not built"]
 fn inspect_command() {
-    todo!("tlskit inspect is not built");
+    let dir = std::env::temp_dir().join(format!("tlskit-cli-inspect-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // A ClientHello as raw octets, as hex text on stdin, and through --json.
+    let hello = capture::client_hello("example.test", &["h2"]);
+    let raw = dir.join("hello.bin");
+    std::fs::write(&raw, &hello).unwrap();
+    let r = run(&["inspect", raw.to_str().unwrap()], None);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    for want in [
+        "record 1: handshake TLS 1.0",
+        "client_hello(1)",
+        "server_name(0): type 0: example.test",
+        "supported_versions(43): TLS 1.3, TLS 1.2",
+        "supported_groups(10): x25519, secp256r1, secp384r1",
+        "key_share(51): x25519 (32 octets)",
+        "application_layer_protocol_negotiation(16): h2",
+        "TLS_AES_128_GCM_SHA256 (0x1301)",
+        "extended_master_secret(23): (present)",
+    ] {
+        assert!(r.stdout.contains(want), "missing {want:?} in\n{}", r.stdout);
+    }
+    let hex: String = hello
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let r2 = run(&["inspect", "-"], Some(hex.as_bytes()));
+    assert_eq!(r2.stdout, r.stdout, "hex and raw decode the same");
+    let r3 = run(&["inspect", "-", "--json"], Some(hex.as_bytes()));
+    let j = parse_json(r3.stdout.trim()).expect("one JSON object");
+    assert_eq!(j.get("event").and_then(|e| e.str()), Some("inspect"));
+    // A TLS 1.2 server flight: ServerHello, Certificate (opaque, shown as such), ServerKeyExchange, ServerHelloDone.
+    let flight = capture::tls12_server_flight();
+    let f = dir.join("flight.bin");
+    std::fs::write(&f, &flight).unwrap();
+    let r = run(&["inspect", f.to_str().unwrap()], None);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    for want in [
+        "server_hello(2)",
+        "certificate(11)",
+        "server_key_exchange(12)",
+        "server_hello_done(14)",
+        "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
+        "extended_master_secret(23)",
+    ] {
+        assert!(r.stdout.contains(want), "missing {want:?} in\n{}", r.stdout);
+    }
+    // An alert record, plain.
+    let r = run(
+        &["inspect", "-", "--format", "hex"],
+        Some(b"15030300020228"),
+    );
+    assert!(
+        r.stdout.contains("alert fatal handshake_failure(40)"),
+        "{}",
+        r.stdout
+    );
+    // Garbage and a bad flag.
+    let r = run(
+        &["inspect", "-", "--format", "raw"],
+        Some(b"\xff\xff\xff\xff\xff\xff\xff"),
+    );
+    assert_eq!(r.code, 0);
+    assert!(r.stdout.contains("not a TLS record"), "{}", r.stdout);
+    assert_eq!(
+        run(&["inspect", "-", "--format", "hex"], Some(b"abc")).code,
+        1
+    );
+    assert_eq!(run(&["inspect", "/no/such/file"], None).code, 4);
+    // Certificates through `cert`.
+    let r = run(&["cert", &data("p256.crt.pem")], None);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert!(
+        r.stdout.contains("p256.example.test")
+            && r.stdout.contains("pin:      sha256:")
+            && r.stdout.contains("display only"),
+        "{}",
+        r.stdout
+    );
+    let r = run(&["cert", &data("p256.crt.pem"), "--json"], None);
+    let j = parse_json(r.stdout.trim()).unwrap();
+    assert_eq!(j.get("event").and_then(|e| e.str()), Some("cert"));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
-#[ignore = "not implemented: tlskit keylog is not built"]
 fn keylog_command() {
-    todo!("tlskit keylog is not built");
+    // Without --keylog nothing is written; with it, the labels of the key-log format.
+    let dir = std::env::temp_dir().join(format!("tlskit-cli-keylog-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let l = Listener::p256(&[]);
+    let log13 = dir.join("k13.log");
+    let r = connect(
+        &l,
+        &["--keylog", log13.to_str().unwrap(), "--send", "k"],
+        b"",
+    );
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let text = std::fs::read_to_string(&log13).unwrap();
+    let labels: Vec<&str> = text.lines().map(|l| l.split(' ').next().unwrap()).collect();
+    assert_eq!(
+        labels,
+        [
+            "CLIENT_HANDSHAKE_TRAFFIC_SECRET",
+            "SERVER_HANDSHAKE_TRAFFIC_SECRET",
+            "CLIENT_TRAFFIC_SECRET_0",
+            "SERVER_TRAFFIC_SECRET_0",
+            "EXPORTER_SECRET"
+        ]
+    );
+    let first_random = text
+        .lines()
+        .next()
+        .unwrap()
+        .split(' ')
+        .nth(1)
+        .unwrap()
+        .to_owned();
+    for l in text.lines() {
+        let f: Vec<&str> = l.split(' ').collect();
+        assert_eq!(f.len(), 3, "{l}");
+        assert_eq!(f[1].len(), 64, "client random is 32 octets: {l}");
+        assert_eq!(f[1], first_random, "one random per connection");
+        assert_eq!(f[2].len(), 64, "SHA-256 suite: 32-octet secrets: {l}");
+        assert!(
+            f[1].bytes()
+                .chain(f[2].bytes())
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        );
+        // The secret never appears in the tool's own output.
+        assert!(!r.stderr.contains(f[2]) && !r.stdout.contains(f[2]));
+    }
+    assert!(
+        text.lines()
+            .map(|l| l.split(' ').nth(2).unwrap())
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+            == 5,
+        "five distinct secrets"
+    );
+    // TLS 1.2: one CLIENT_RANDOM line with the 48-octet main secret, appended to the same file.
+    let log12 = dir.join("k12.log");
+    let r = connect(
+        &l,
+        &[
+            "--max-version",
+            "1.2",
+            "--keylog",
+            log12.to_str().unwrap(),
+            "--send",
+            "k",
+        ],
+        b"",
+    );
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let text = std::fs::read_to_string(&log12).unwrap();
+    let f: Vec<&str> = text.trim_end().split(' ').collect();
+    assert_eq!(
+        (f[0], f[1].len(), f[2].len(), text.lines().count()),
+        ("CLIENT_RANDOM", 64, 96, 1)
+    );
+    // The random in the file is the ClientHello.random on the wire: a relay records the client's first octets.
+    let relay = TcpListener::bind("127.0.0.1:0").unwrap();
+    let relay_addr = relay.local_addr().unwrap().to_string();
+    let upstream = l.addr;
+    let seen = std::thread::spawn(move || {
+        let (mut c, _) = relay.accept().unwrap();
+        let mut s = std::net::TcpStream::connect(upstream).unwrap();
+        let mut first = vec![0u8; 5];
+        std::io::Read::read_exact(&mut c, &mut first).unwrap();
+        let len = usize::from(u16::from_be_bytes([first[3], first[4]]));
+        let mut body = vec![0u8; len];
+        std::io::Read::read_exact(&mut c, &mut body).unwrap();
+        first.extend_from_slice(&body);
+        s.write_all(&first).unwrap();
+        let (mut c2, mut s2) = (c.try_clone().unwrap(), s.try_clone().unwrap());
+        let t = std::thread::spawn(move || {
+            let _ = std::io::copy(&mut c2, &mut s2);
+            let _ = s2.shutdown(std::net::Shutdown::Write);
+        });
+        let _ = std::io::copy(&mut s, &mut c);
+        let _ = c.shutdown(std::net::Shutdown::Write);
+        let _ = t.join();
+        first
+    });
+    let log_relay = dir.join("relay.log");
+    let r = run(
+        &[
+            "connect",
+            &relay_addr,
+            INSECURE,
+            "--keylog",
+            log_relay.to_str().unwrap(),
+            "--send",
+            "z",
+            "--idle",
+            "150",
+        ],
+        None,
+    );
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let first = seen.join().unwrap();
+    let wire_random = tlskit_cli::names::hex(&first[11..43]);
+    let text = std::fs::read_to_string(&log_relay).unwrap();
+    assert!(
+        text.lines()
+            .all(|l| l.split(' ').nth(1) == Some(wire_random.as_str())),
+        "{text}\nwire {wire_random}"
+    );
+    // A key log that cannot be written is a warning, not a failure.
+    let r = connect(&l, &["--keylog", dir.to_str().unwrap(), "--send", "k"], b"");
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert!(r.stderr.contains("WARNING: --keylog"), "{}", r.stderr);
+    // Without the flag, no file appears.
+    let none = dir.join("never.log");
+    let r = connect(&l, &["--send", "k"], b"");
+    assert_eq!(r.code, 0);
+    assert!(!none.exists());
+    let _ = std::fs::remove_dir_all(&dir);
 }

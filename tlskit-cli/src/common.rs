@@ -17,18 +17,66 @@ use crate::trust::{AuthRecord, Trust, parse_pin};
 #[must_use]
 pub fn client_flags() -> Vec<Flag> {
     vec![
-        Flag { name: "sni", value: Some("NAME"), help: "server name to send and to show (default: HOST, not sent for an IP literal)" },
-        Flag { name: "alpn", value: Some("a,b"), help: "ALPN protocols to offer, in order" },
-        Flag { name: "min-version", value: Some("1.2|1.3"), help: "lowest protocol version (default 1.2)" },
-        Flag { name: "max-version", value: Some("1.2|1.3"), help: "highest protocol version (default 1.3)" },
-        Flag { name: "suites", value: Some("a,b"), help: "cipher suites by name or 0xNNNN (default: the AEAD suites)" },
-        Flag { name: "groups", value: Some("a,b"), help: "key exchange groups: x25519, secp256r1, secp384r1 (default: all three)" },
-        Flag { name: "sigalgs", value: Some("a,b"), help: "signature schemes to offer, by name (default: the crate's list)" },
-        Flag { name: "ems", value: Some("required|offered|off"), help: "TLS 1.2 extended main secret policy (default required)" },
-        Flag { name: "record-versions", value: Some("strict|lenient"), help: "how strictly record version fields are checked (default strict)" },
-        Flag { name: "timeout", value: Some("SECONDS"), help: "limit for connecting, the handshake and waiting for data (default 10)" },
-        Flag { name: "json", value: None, help: "write JSON lines (events and a final result) on stdout instead of the report" },
-        Flag { name: "quiet", value: None, help: "no handshake report (warnings and errors are still printed)" },
+        Flag {
+            name: "sni",
+            value: Some("NAME"),
+            help: "server name to send and to show (default: HOST, not sent for an IP literal)",
+        },
+        Flag {
+            name: "alpn",
+            value: Some("a,b"),
+            help: "ALPN protocols to offer, in order",
+        },
+        Flag {
+            name: "min-version",
+            value: Some("1.2|1.3"),
+            help: "lowest protocol version (default 1.2)",
+        },
+        Flag {
+            name: "max-version",
+            value: Some("1.2|1.3"),
+            help: "highest protocol version (default 1.3)",
+        },
+        Flag {
+            name: "suites",
+            value: Some("a,b"),
+            help: "cipher suites by name or 0xNNNN (default: the AEAD suites)",
+        },
+        Flag {
+            name: "groups",
+            value: Some("a,b"),
+            help: "key exchange groups: x25519, secp256r1, secp384r1 (default: all three)",
+        },
+        Flag {
+            name: "sigalgs",
+            value: Some("a,b"),
+            help: "signature schemes to offer, by name (default: the crate's list)",
+        },
+        Flag {
+            name: "ems",
+            value: Some("required|offered|off"),
+            help: "TLS 1.2 extended main secret policy (default required)",
+        },
+        Flag {
+            name: "record-versions",
+            value: Some("strict|lenient"),
+            help: "how strictly record version fields are checked (default strict)",
+        },
+        Flag {
+            name: "timeout",
+            value: Some("SECONDS"),
+            help: "limit for connecting, the handshake and waiting for data (default 10)",
+        },
+        Flag {
+            name: "json",
+            value: None,
+            help: "write JSON lines (events and a final result) on stdout instead of the report",
+        },
+        Flag {
+            name: "quiet",
+            value: None,
+            help: "no handshake report (warnings and errors are still printed)",
+        },
     ]
 }
 
@@ -36,8 +84,16 @@ pub fn client_flags() -> Vec<Flag> {
 #[must_use]
 pub fn trust_flags() -> Vec<Flag> {
     vec![
-        Flag { name: "pin", value: Some("PIN[,PIN]"), help: "accept a leaf matching `sha256:<hex>` (certificate) or `spki-sha256:<hex>` (public key)" },
-        Flag { name: "insecure", value: None, help: "accept ANY chain (lab use only; warns loudly and shows the fingerprints)" },
+        Flag {
+            name: "pin",
+            value: Some("PIN[,PIN]"),
+            help: "accept a leaf matching `sha256:<hex>` (certificate) or `spki-sha256:<hex>` (public key)",
+        },
+        Flag {
+            name: "insecure",
+            value: None,
+            help: "accept ANY chain (lab use only; warns loudly and shows the fingerprints)",
+        },
     ]
 }
 
@@ -50,7 +106,10 @@ pub fn split_host_port(s: &str) -> Result<(String, u16), String> {
     let (host, port) = s
         .rsplit_once(':')
         .ok_or_else(|| format!("`{s}` is not HOST:PORT"))?;
-    let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
     if host.is_empty() {
         return Err(format!("`{s}` has an empty host"));
     }
@@ -124,7 +183,10 @@ pub fn trust_mode(args: &Args) -> Result<Trust, String> {
         (Some(_), true) => Err("--pin and --insecure exclude each other".to_owned()),
         (None, true) => Ok(Trust::Insecure),
         (Some(p), false) => Ok(Trust::Pins(
-            csv(p)?.iter().map(|x| parse_pin(x)).collect::<Result<_, _>>()?,
+            csv(p)?
+                .iter()
+                .map(|x| parse_pin(x))
+                .collect::<Result<_, _>>()?,
         )),
         (None, false) => Ok(Trust::Refuse),
     }
@@ -141,8 +203,9 @@ pub fn groups(args: &Args) -> Result<Option<Vec<u16>>, String> {
             csv(t)?
                 .iter()
                 .map(|n| {
-                    names::group_from_name(n)
-                        .ok_or_else(|| format!("--groups: unknown group `{n}` (x25519, secp256r1, secp384r1)"))
+                    names::group_from_name(n).ok_or_else(|| {
+                        format!("--groups: unknown group `{n}` (x25519, secp256r1, secp384r1)")
+                    })
                 })
                 .collect()
         })
@@ -262,7 +325,10 @@ impl ClientSettings {
         let (mut floor, mut ceiling) = version_range(args)?;
         let suites = suites(args)?.unwrap_or_default();
         // A suite list that only fits one version narrows the range unless the user chose one.
-        if !suites.is_empty() && args.value("min-version").is_none() && args.value("max-version").is_none() {
+        if !suites.is_empty()
+            && args.value("min-version").is_none()
+            && args.value("max-version").is_none()
+        {
             let has13 = suites.iter().any(|s| (0x1301..=0x1305).contains(s));
             let has12 = suites.iter().any(|s| !(0x1301..=0x1305).contains(s));
             if has13 && !has12 {
@@ -310,7 +376,11 @@ impl ClientSettings {
             b.groups.clone_from(&self.groups);
         }
         if !self.sigalgs.is_empty() {
-            b.signature_schemes = self.sigalgs.iter().map(|s| tlskit::auth::SignatureScheme(*s)).collect();
+            b.signature_schemes = self
+                .sigalgs
+                .iter()
+                .map(|s| tlskit::auth::SignatureScheme(*s))
+                .collect();
         }
         b.server_name = Some(self.server_name.clone());
         b.alpn.clone_from(&self.alpn);
@@ -351,13 +421,23 @@ impl Failure {
     /// A usage error.
     #[must_use]
     pub fn usage(message: impl Into<String>) -> Self {
-        Self { code: exit::USAGE, kind: "usage", message: message.into(), alert: None }
+        Self {
+            code: exit::USAGE,
+            kind: "usage",
+            message: message.into(),
+            alert: None,
+        }
     }
 
     /// An I/O error.
     #[must_use]
     pub fn io(message: impl Into<String>) -> Self {
-        Self { code: exit::IO, kind: "io_error", message: message.into(), alert: None }
+        Self {
+            code: exit::IO,
+            kind: "io_error",
+            message: message.into(),
+            alert: None,
+        }
     }
 }
 
@@ -379,7 +459,12 @@ pub fn classify(e: &DriveError, rec: &AuthRecord, handshake: bool) -> Failure {
         DriveError::Timeout => Failure {
             code: exit::IO,
             kind: "timeout",
-            message: if handshake { "timed out during the handshake" } else { "timed out" }.to_owned(),
+            message: if handshake {
+                "timed out during the handshake"
+            } else {
+                "timed out"
+            }
+            .to_owned(),
             alert: None,
         },
         DriveError::AlertReceived(a) => Failure {
@@ -406,13 +491,16 @@ pub fn classify(e: &DriveError, rec: &AuthRecord, handshake: bool) -> Failure {
         DriveError::Truncated => Failure {
             code: exit::TRUNCATED,
             kind: "truncated_close",
-            message: "the peer closed the transport without close_notify: the data may be incomplete".to_owned(),
+            message:
+                "the peer closed the transport without close_notify: the data may be incomplete"
+                    .to_owned(),
             alert: None,
         },
         DriveError::Closed => Failure {
             code: exit::FAILURE,
             kind: "closed_during_handshake",
-            message: "the peer closed the connection (close_notify) during the handshake".to_owned(),
+            message: "the peer closed the connection (close_notify) during the handshake"
+                .to_owned(),
             alert: None,
         },
         DriveError::AuthenticationNeeded => Failure {
@@ -437,11 +525,20 @@ pub fn chain_json(chain: &[Vec<u8>]) -> Json {
                 Json::obj(vec![
                     ("index", Json::UInt(i as u64)),
                     ("sha256", Json::str(names::hex(&d.sha256))),
-                    ("spki_sha256", Json::opt_str(d.spki_sha256.map(|p| names::hex(&p)))),
+                    (
+                        "spki_sha256",
+                        Json::opt_str(d.spki_sha256.map(|p| names::hex(&p))),
+                    ),
                     ("subject", Json::opt_str(s.map(|s| s.subject.clone()))),
                     ("issuer", Json::opt_str(s.map(|s| s.issuer.clone()))),
-                    ("not_before", Json::opt_str(s.map(|s| s.not_before.to_string()))),
-                    ("not_after", Json::opt_str(s.map(|s| s.not_after.to_string()))),
+                    (
+                        "not_before",
+                        Json::opt_str(s.map(|s| s.not_before.to_string())),
+                    ),
+                    (
+                        "not_after",
+                        Json::opt_str(s.map(|s| s.not_after.to_string())),
+                    ),
                     ("display_only", Json::Bool(true)),
                 ])
             })

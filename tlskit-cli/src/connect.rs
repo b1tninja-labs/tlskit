@@ -6,15 +6,17 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use tlskit::auth::{Authenticator, ProtocolVersion};
-use tlskit::resume::{KdfHash, MemorySessionStore, Policy12, Secret, Session12, SessionStore, Ticket12, Ticket13};
-use tlskit::tls::{self, Config as FacadeConfig};
+use tlskit::resume::{
+    KdfHash, MemorySessionStore, Policy12, Secret, Session12, SessionStore, Ticket12, Ticket13,
+};
+use tlskit::tls;
 use tlskit::tls12::{self, Resume12};
-use tlskit::tls13::{self, ClientExtension, NamedGroup, ResumeConfig};
 use tlskit::tls12_msg;
+use tlskit::tls13::{self, ClientExtension, NamedGroup, ResumeConfig};
 use tlskit_io::clock::MonotonicClock;
 use tlskit_io::engine::StreamEngine;
-use tlskit_io::tcp::TcpDriver;
 use tlskit_io::random;
+use tlskit_io::tcp::TcpDriver;
 
 use crate::args::{Args, Flag, Spec};
 use crate::common::{
@@ -27,7 +29,6 @@ use crate::names;
 use crate::out::{Out, exit};
 use crate::session::{self, Stored};
 use crate::trust::{CliAuth, SharedRecord, Signature, Trust};
-use tlskit::tls13::Event;
 
 /// The `--help` of `connect`.
 #[must_use]
@@ -290,11 +291,18 @@ fn read_payload(args: &Args) -> Result<Vec<u8>, Failure> {
 }
 
 /// Runs the handshake and the data exchange over `stream`; gives the engine back for ticket collection.
-fn drive<E: View>(mut engine: E, mut stream: TcpStream, ctx: &mut Ctx<'_>) -> (Result<(), Failure>, Option<E>) {
+fn drive<E: View>(
+    mut engine: E,
+    mut stream: TcpStream,
+    ctx: &mut Ctx<'_>,
+) -> (Result<(), Failure>, Option<E>) {
     let flight = engine.take_output();
     ctx.client_random = keylog::client_random_of_first_flight(&flight);
     if let Err(e) = stream.write_all(&flight).and_then(|()| stream.flush()) {
-        return (Err(Failure::io(format!("sending the ClientHello: {e}"))), Some(engine));
+        return (
+            Err(Failure::io(format!("sending the ClientHello: {e}"))),
+            Some(engine),
+        );
     }
     let mut driver = match TcpDriver::new(engine, stream, ctx.clock) {
         Ok(d) => d,
@@ -321,7 +329,8 @@ fn print_chain_after_failure(ctx: &Ctx<'_>) {
     if rec.chain.is_empty() {
         return;
     }
-    ctx.out.info("certificate chain the server sent (display only, not validated):");
+    ctx.out
+        .info("certificate chain the server sent (display only, not validated):");
     for (i, der) in rec.chain.iter().enumerate() {
         ctx.out.info(&format!("  [{i}]"));
         for l in crate::certs::describe(der).lines() {
@@ -333,7 +342,10 @@ fn print_chain_after_failure(ctx: &Ctx<'_>) {
         ctx.out.info("to trust this server, pin it:");
         ctx.out.info(&format!("  --pin {}", leaf.pin()));
         if let Some(k) = leaf.spki_sha256 {
-            ctx.out.info(&format!("  --pin spki-sha256:{}   (its public key; survives re-issued certificates)", names::hex(&k)));
+            ctx.out.info(&format!(
+                "  --pin spki-sha256:{}   (its public key; survives re-issued certificates)",
+                names::hex(&k)
+            ));
         }
     }
     ctx.out.event(&Json::obj(vec![
@@ -351,8 +363,12 @@ fn report<E: View>(ctx: &mut Ctx<'_>, e: &E, hs_ms: f64) {
     let suite = e.suite();
     let alpn = e.alpn().map(|a| String::from_utf8_lossy(&a).into_owned());
     let sig_text = match (&rec.scheme, &rec.signature) {
-        (Some(s), Signature::Verified) => format!("{} (verified under the leaf key)", names::scheme(*s)),
-        (Some(s), Signature::Unchecked(why)) => format!("{} (NOT verified: {why})", names::scheme(*s)),
+        (Some(s), Signature::Verified) => {
+            format!("{} (verified under the leaf key)", names::scheme(*s))
+        }
+        (Some(s), Signature::Unchecked(why)) => {
+            format!("{} (NOT verified: {why})", names::scheme(*s))
+        }
         (Some(s), _) => names::scheme(*s),
         (None, _) => "none (no certificate was used)".to_owned(),
     };
@@ -362,20 +378,36 @@ fn report<E: View>(ctx: &mut Ctx<'_>, e: &E, hs_ms: f64) {
         (Trust::Insecure, _) => "INSECURE: chain not validated",
         (Trust::Refuse, _) => "refused",
     };
-    ctx.out.info(&format!("  connected    {:.1} ms", ctx.connect_ms));
+    ctx.out
+        .info(&format!("  connected    {:.1} ms", ctx.connect_ms));
     ctx.out.info(&format!("  handshake    {hs_ms:.1} ms"));
-    ctx.out.info(&format!("  version      {}", version.unwrap_or("?")));
-    ctx.out.info(&format!("  suite        {}", suite.map_or_else(|| "?".to_owned(), names::suite)));
-    ctx.out.info("  group        (the engine does not report the negotiated group)");
+    ctx.out
+        .info(&format!("  version      {}", version.unwrap_or("?")));
+    ctx.out.info(&format!(
+        "  suite        {}",
+        suite.map_or_else(|| "?".to_owned(), names::suite)
+    ));
+    ctx.out
+        .info("  group        (the engine does not report the negotiated group)");
     ctx.out.info(&format!("  signature    {sig_text}"));
-    ctx.out.info(&format!("  ems          {}", e.ems().map_or("?", |b| if b { "yes" } else { "no" })));
-    ctx.out.info(&format!("  resumed      {}", if e.resumed() { "yes" } else { "no" }));
-    ctx.out.info(&format!("  alpn         {}", alpn.as_deref().unwrap_or("none")));
+    ctx.out.info(&format!(
+        "  ems          {}",
+        e.ems().map_or("?", |b| if b { "yes" } else { "no" })
+    ));
+    ctx.out.info(&format!(
+        "  resumed      {}",
+        if e.resumed() { "yes" } else { "no" }
+    ));
+    ctx.out.info(&format!(
+        "  alpn         {}",
+        alpn.as_deref().unwrap_or("none")
+    ));
     ctx.out.info(&format!("  trust        {trust_text}"));
     if rec.chain.is_empty() {
         ctx.out.info("  certificates none");
     } else {
-        ctx.out.info("  certificate chain (display only, never a trust decision):");
+        ctx.out
+            .info("  certificate chain (display only, never a trust decision):");
         for (i, der) in rec.chain.iter().enumerate() {
             ctx.out.info(&format!("    [{i}]"));
             for l in crate::certs::describe(der).lines() {
@@ -407,9 +439,15 @@ fn report<E: View>(ctx: &mut Ctx<'_>, e: &E, hs_ms: f64) {
         ("event", Json::str("handshake")),
         ("version", Json::opt_str(version)),
         ("suite", Json::opt_str(suite.map(names::suite))),
-        ("suite_id", suite.map_or(Json::Null, |s| Json::UInt(u64::from(s)))),
+        (
+            "suite_id",
+            suite.map_or(Json::Null, |s| Json::UInt(u64::from(s))),
+        ),
         ("group", Json::Null),
-        ("signature_scheme", Json::opt_str(rec.scheme.map(names::scheme))),
+        (
+            "signature_scheme",
+            Json::opt_str(rec.scheme.map(names::scheme)),
+        ),
         ("signature", Json::str(sig_json)),
         ("ems", e.ems().map_or(Json::Null, Json::Bool)),
         ("resumed", Json::Bool(e.resumed())),
@@ -420,7 +458,8 @@ fn report<E: View>(ctx: &mut Ctx<'_>, e: &E, hs_ms: f64) {
         ("chain", chain_json(&rec.chain)),
     ]));
     ctx.extra.push(("version", Json::opt_str(version)));
-    ctx.extra.push(("suite", Json::opt_str(suite.map(names::suite))));
+    ctx.extra
+        .push(("suite", Json::opt_str(suite.map(names::suite))));
     ctx.extra.push(("resumed", Json::Bool(e.resumed())));
     ctx.extra.push(("trust", Json::str(trust_json)));
     ctx.extra.push(("certificates", chain_json(&rec.chain)));
@@ -429,19 +468,25 @@ fn report<E: View>(ctx: &mut Ctx<'_>, e: &E, hs_ms: f64) {
 fn write_keylog<E: View>(ctx: &Ctx<'_>, e: &E) {
     let Some(path) = &ctx.keylog else { return };
     let Some(random) = ctx.client_random else {
-        ctx.out.warn("--keylog: the ClientHello random could not be read; nothing written");
+        ctx.out
+            .warn("--keylog: the ClientHello random could not be read; nothing written");
         return;
     };
     let lines = e.key_log(&random);
     match keylog::append(Path::new(path), &lines) {
         Ok(()) => {
-            ctx.out.info(&format!("  keylog       {} line(s) appended to {path}", lines.len()));
+            ctx.out.info(&format!(
+                "  keylog       {} line(s) appended to {path}",
+                lines.len()
+            ));
             ctx.out.event(&Json::obj(vec![
                 ("event", Json::str("keylog")),
                 ("lines", Json::UInt(lines.len() as u64)),
             ]));
         }
-        Err(err) => ctx.out.warn(&format!("--keylog: cannot write {path}: {err}")),
+        Err(err) => ctx
+            .out
+            .warn(&format!("--keylog: cannot write {path}: {err}")),
     }
 }
 
@@ -487,7 +532,11 @@ fn exchange<E: View>(d: &mut TcpDriver<E>, ctx: &mut Ctx<'_>) -> Result<(), Fail
     }
     if ctx.wait && !peer_closed {
         loop {
-            let t = if received == 0 && sent > 0 { ctx.timeout } else { ctx.idle };
+            let t = if received == 0 && sent > 0 {
+                ctx.timeout
+            } else {
+                ctx.idle
+            };
             match d.recv(t) {
                 Ok(Some(b)) => {
                     received += b.len() as u64;
@@ -561,21 +610,44 @@ fn run_resumable(
         _ => t13_ok,
     };
     let had_stored = stored.is_some();
-    let mut resumed_any = false;
     let (result, saved): (Result<(), Failure>, Option<Stored>) = if plan13 {
         let ticket = match stored {
-            Some(Stored::Tls13 { server, suite, sha384, identity, psk, lifetime_secs, age_add, received_unix_ms }) => {
+            Some(Stored::Tls13 {
+                server,
+                suite,
+                sha384,
+                identity,
+                psk,
+                lifetime_secs,
+                age_add,
+                received_unix_ms,
+            }) => {
                 let age = unix_now.saturating_sub(received_unix_ms);
                 if age > u64::from(lifetime_secs) * 1000 {
-                    ctx.out.info("  session-file the stored ticket has expired; doing a full handshake");
+                    ctx.out.info(
+                        "  session-file the stored ticket has expired; doing a full handshake",
+                    );
                     None
                 } else {
-                    Ticket13::from_parts(&identity, &psk, lifetime_secs, age_add, cfg_now.saturating_sub(age), suite, if sha384 { KdfHash::Sha384 } else { KdfHash::Sha256 }, &server).ok()
+                    Ticket13::from_parts(
+                        &identity,
+                        &psk,
+                        lifetime_secs,
+                        age_add,
+                        cfg_now.saturating_sub(age),
+                        suite,
+                        if sha384 {
+                            KdfHash::Sha384
+                        } else {
+                            KdfHash::Sha256
+                        },
+                        &server,
+                    )
+                    .ok()
                 }
             }
             _ => None,
         };
-        resumed_any = ticket.is_some();
         let client = build13(s, auth, ticket, cfg_now)?;
         let (r, engine) = drive(client, stream, ctx);
         let saved = engine.and_then(|mut e| {
@@ -598,7 +670,15 @@ fn run_resumable(
         (r, saved)
     } else {
         let session = match stored {
-            Some(Stored::Tls12 { server, suite, session_id, main_secret, ems, created_unix_ms, ticket }) => {
+            Some(Stored::Tls12 {
+                server,
+                suite,
+                session_id,
+                main_secret,
+                ems,
+                created_unix_ms,
+                ticket,
+            }) => {
                 let age = unix_now.saturating_sub(created_unix_ms);
                 let created = cfg_now.saturating_sub(age);
                 let ticket = ticket.and_then(|t| {
@@ -619,7 +699,6 @@ fn run_resumable(
             }
             _ => None,
         };
-        resumed_any = session.is_some();
         let (client, failure) = build12(s, auth, session, cfg_now)?;
         let (r, engine) = drive(client, stream, ctx);
         let r = match (r, failure.has_failed()) {
@@ -640,12 +719,17 @@ fn run_resumable(
         });
         (r, saved)
     };
-    let _ = resumed_any;
     // Persist: the new session replaces the old one; a spent TLS 1.3 ticket with no successor is removed.
     match saved {
         Some(st) if result.is_ok() => match session::write(path, &st) {
-            Ok(()) => ctx.out.info(&format!("  session-file new session stored in {}", path.display())),
-            Err(e) => ctx.out.warn(&format!("--session-file: cannot write {}: {e}", path.display())),
+            Ok(()) => ctx.out.info(&format!(
+                "  session-file new session stored in {}",
+                path.display()
+            )),
+            Err(e) => ctx.out.warn(&format!(
+                "--session-file: cannot write {}: {e}",
+                path.display()
+            )),
         },
         _ if had_stored && plan13 => {
             let _ = std::fs::remove_file(path);
@@ -670,7 +754,10 @@ fn alpn_ext(s: &ClientSettings) -> Option<ClientExtension> {
         Ok(())
     })
     .ok()?;
-    Some(ClientExtension::Raw { typ: 16, data: w.into_vec() })
+    Some(ClientExtension::Raw {
+        typ: 16,
+        data: w.into_vec(),
+    })
 }
 
 fn build13(
@@ -714,7 +801,11 @@ fn build13(
     let all: Vec<NamedGroup> = groups.iter().map(|g| NamedGroup(*g)).collect();
     let inputs = random::client_inputs(&all, false)
         .map_err(|e| Failure::io(format!("cannot draw the handshake secrets: {e:?}")))?;
-    let resume = ResumeConfig { ticket, now_ms: cfg_now, store_tickets: true };
+    let resume = ResumeConfig {
+        ticket,
+        now_ms: cfg_now,
+        store_tickets: true,
+    };
     let mut c = tls13::Client::new_with_resumption(cfg, inputs, auth, resume)
         .map_err(|e| Failure::usage(format!("the TLS 1.3 offer is refused: {e:?}")))?;
     c.set_record_version_policy(s.record_versions);
@@ -728,7 +819,9 @@ fn build12(
     cfg_now: u64,
 ) -> Result<(tls12::Client<CliAuth>, tlskit::tls::RandomFailure), Failure> {
     if !s.alpn.is_empty() {
-        return Err(Failure::usage("--alpn is not supported together with --session-file on TLS 1.2 (the resuming TLS 1.2 engine builds its own ClientHello)"));
+        return Err(Failure::usage(
+            "--alpn is not supported together with --session-file on TLS 1.2 (the resuming TLS 1.2 engine builds its own ClientHello)",
+        ));
     }
     let mut cfg = tls12::Config {
         server_name: Some(s.server_name.clone()),
@@ -749,7 +842,11 @@ fn build12(
         cfg.groups = s.groups.iter().map(|g| tls12_msg::NamedGroup(*g)).collect();
     }
     if !s.sigalgs.is_empty() {
-        cfg.signature_schemes = s.sigalgs.iter().map(|x| tlskit::auth::SignatureScheme(*x)).collect();
+        cfg.signature_schemes = s
+            .sigalgs
+            .iter()
+            .map(|x| tlskit::auth::SignatureScheme(*x))
+            .collect();
     }
     let (rng, failure) = random::fail_closed();
     let mut resume = Resume12::new(Policy12::default(), cfg_now);

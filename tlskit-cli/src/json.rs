@@ -35,7 +35,12 @@ impl Json {
     /// An object from members.
     #[must_use]
     pub fn obj(members: Vec<(&str, Json)>) -> Self {
-        Self::Obj(members.into_iter().map(|(k, v)| (k.to_owned(), v)).collect())
+        Self::Obj(
+            members
+                .into_iter()
+                .map(|(k, v)| (k.to_owned(), v))
+                .collect(),
+        )
     }
 
     /// The compact text (no whitespace, one line).

@@ -27,11 +27,31 @@ pub fn spec() -> Spec {
         summary: "Report which protocol versions, cipher suites, groups and signature schemes a server accepts, by one handshake attempt per candidate.\nNo certificate is validated (probing asks what the server negotiates, not whether to trust it).\nExit codes: 0 if some handshake succeeded, 1 if none did, 4 if the server cannot be reached, 2 usage.",
         positionals: &["HOST:PORT"],
         flags: vec![
-            Flag { name: "sni", value: Some("NAME"), help: "server name to send (default: HOST, not sent for an IP literal)" },
-            Flag { name: "timeout", value: Some("SECONDS"), help: "limit for each attempt (default 5)" },
-            Flag { name: "concurrency", value: Some("N"), help: "attempts in flight at once (default 1, at most 16)" },
-            Flag { name: "json", value: None, help: "one JSON line per candidate and a final summary on stdout" },
-            Flag { name: "quiet", value: None, help: "no table (with --json the lines are still printed)" },
+            Flag {
+                name: "sni",
+                value: Some("NAME"),
+                help: "server name to send (default: HOST, not sent for an IP literal)",
+            },
+            Flag {
+                name: "timeout",
+                value: Some("SECONDS"),
+                help: "limit for each attempt (default 5)",
+            },
+            Flag {
+                name: "concurrency",
+                value: Some("N"),
+                help: "attempts in flight at once (default 1, at most 16)",
+            },
+            Flag {
+                name: "json",
+                value: None,
+                help: "one JSON line per candidate and a final summary on stdout",
+            },
+            Flag {
+                name: "quiet",
+                value: None,
+                help: "no table (with --json the lines are still printed)",
+            },
         ],
     }
 }
@@ -82,7 +102,9 @@ fn vname(v: ProtocolVersion) -> &'static str {
 
 const GROUPS: [u16; 3] = [0x001d, 0x0017, 0x0018];
 const SIGS_13: [u16; 5] = [0x0403, 0x0503, 0x0804, 0x0805, 0x0806];
-const SIGS_12: [u16; 8] = [0x0403, 0x0503, 0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601];
+const SIGS_12: [u16; 8] = [
+    0x0403, 0x0503, 0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601,
+];
 const SUITES_13: [u16; 3] = [0x1301, 0x1302, 0x1303];
 const SUITES_12: [u16; 6] = [0xc02b, 0xc02c, 0xc02f, 0xc030, 0xcca8, 0xcca9];
 
@@ -130,14 +152,23 @@ fn attempt(addr: std::net::SocketAddr, sni: &str, c: &Candidate, timeout: Durati
         }
         Err(DriveError::AlertReceived(a)) => Outcome::Rejected(names::alert_name(a)),
         Err(DriveError::Timeout) => Outcome::Timeout,
-        Err(DriveError::Truncated | DriveError::Closed) => Outcome::Rejected("connection closed".to_owned()),
+        Err(DriveError::Truncated | DriveError::Closed) => {
+            Outcome::Rejected("connection closed".to_owned())
+        }
         Err(DriveError::Tls(e)) => Outcome::Failed(format!("{e:?}")),
         Err(e) => Outcome::Failed(e.to_string()),
     }
 }
 
-fn run_all(addr: std::net::SocketAddr, sni: &str, cands: Vec<Candidate>, timeout: Duration, workers: usize) -> Vec<(Candidate, Outcome)> {
-    let queue: Mutex<VecDeque<(usize, Candidate)>> = Mutex::new(cands.into_iter().enumerate().collect());
+fn run_all(
+    addr: std::net::SocketAddr,
+    sni: &str,
+    cands: Vec<Candidate>,
+    timeout: Duration,
+    workers: usize,
+) -> Vec<(Candidate, Outcome)> {
+    let queue: Mutex<VecDeque<(usize, Candidate)>> =
+        Mutex::new(cands.into_iter().enumerate().collect());
     let results: Mutex<Vec<(usize, Candidate, Outcome)>> = Mutex::new(Vec::new());
     std::thread::scope(|s| {
         for _ in 0..workers {
@@ -159,13 +190,23 @@ fn run_all(addr: std::net::SocketAddr, sni: &str, cands: Vec<Candidate>, timeout
 }
 
 fn cand(category: &'static str, name: String, version: ProtocolVersion) -> Candidate {
-    Candidate { category, name, version, suites: Vec::new(), groups: Vec::new(), sigalgs: Vec::new() }
+    Candidate {
+        category,
+        name,
+        version,
+        suites: Vec::new(),
+        groups: Vec::new(),
+        sigalgs: Vec::new(),
+    }
 }
 
 /// Runs `probe`.
 #[must_use]
 pub fn run(args: &Args) -> i32 {
-    let out = Out { json: args.flag("json"), quiet: args.flag("quiet") };
+    let out = Out {
+        json: args.flag("json"),
+        quiet: args.flag("quiet"),
+    };
     let usage = |m: String| {
         out.error(&m);
         out.event(&Json::obj(vec![
@@ -196,14 +237,18 @@ pub fn run(args: &Args) -> i32 {
     }
     let timeout = Duration::from_secs(secs);
     let sni = args.value("sni").unwrap_or(&host).to_owned();
-    let addr = match (host.as_str(), port).to_socket_addrs().ok().and_then(|mut a| a.next()) {
-        Some(a) => a,
-        None => {
-            out.error(&format!("cannot resolve {host}"));
-            return exit::IO;
-        }
+    let Some(addr) = (host.as_str(), port)
+        .to_socket_addrs()
+        .ok()
+        .and_then(|mut a| a.next())
+    else {
+        out.error(&format!("cannot resolve {host}"));
+        return exit::IO;
     };
-    out.info(&format!("tlskit probe {}  (peer {addr}; no certificate is validated)", args.positionals[0]));
+    out.info(&format!(
+        "tlskit probe {}  (peer {addr}; no certificate is validated)",
+        args.positionals[0]
+    ));
     let workers = usize::try_from(conc).unwrap_or(1);
 
     // Stage 1: versions. The first attempt also tells whether the server is reachable at all.
@@ -222,7 +267,11 @@ pub fn run(args: &Args) -> i32 {
         return exit::IO;
     }
     let mut all: Vec<(Candidate, Outcome)> = run_all(addr, &sni, versions, timeout, workers);
-    let ok_versions: Vec<ProtocolVersion> = all.iter().filter(|(_, o)| *o == Outcome::Accepted).map(|(c, _)| c.version).collect();
+    let ok_versions: Vec<ProtocolVersion> = all
+        .iter()
+        .filter(|(_, o)| *o == Outcome::Accepted)
+        .map(|(c, _)| c.version)
+        .collect();
     // Stage 2: for each accepted version, suites, groups and signature schemes, each offered alone.
     let mut stage2 = Vec::new();
     for v in &ok_versions {
@@ -271,12 +320,30 @@ pub fn run(args: &Args) -> i32 {
         ]));
     }
     let accepted = all.iter().filter(|(_, o)| *o == Outcome::Accepted).count();
-    let code = if ok_versions.is_empty() { exit::FAILURE } else { exit::OK };
+    let code = if ok_versions.is_empty() {
+        exit::FAILURE
+    } else {
+        exit::OK
+    };
     out.event(&Json::obj(vec![
         ("event", Json::str("result")),
-        ("outcome", Json::str(if code == 0 { "ok" } else { "no_handshake_succeeded" })),
+        (
+            "outcome",
+            Json::str(if code == 0 {
+                "ok"
+            } else {
+                "no_handshake_succeeded"
+            }),
+        ),
         ("exit_code", Json::UInt(code as u64)),
-        ("error", if code == 0 { Json::Null } else { Json::str("no handshake succeeded") }),
+        (
+            "error",
+            if code == 0 {
+                Json::Null
+            } else {
+                Json::str("no handshake succeeded")
+            },
+        ),
         ("alert", Json::Null),
         ("attempts", Json::UInt(all.len() as u64)),
         ("accepted", Json::UInt(accepted as u64)),

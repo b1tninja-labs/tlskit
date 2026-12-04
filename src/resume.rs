@@ -403,6 +403,7 @@ impl Ticket13 {
     /// # Errors
     ///
     /// [`Error::Invalid`] when the identity is empty or the PSK is not `hash.len()` octets.
+    #[allow(clippy::too_many_arguments)]
     pub fn from_parts(
         identity: &[u8],
         psk: &[u8],

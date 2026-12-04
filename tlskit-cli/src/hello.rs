@@ -68,7 +68,11 @@ pub fn parse_client_hello(body: &[u8], dtls: bool) -> Result<ClientHello<'_>> {
     let version = r.u16()?;
     let random = r.take(32)?;
     let session_id = r.vec8()?.peek_rest();
-    let cookie = if dtls { Some(r.vec8()?.peek_rest()) } else { None };
+    let cookie = if dtls {
+        Some(r.vec8()?.peek_rest())
+    } else {
+        None
+    };
     let mut s = r.vec16()?;
     let mut suites = Vec::new();
     while !s.is_empty() {
@@ -166,7 +170,8 @@ pub fn peek_client_hello(stream: &[u8]) -> Peek {
             if hs[0] != 1 {
                 return Peek::NotHello;
             }
-            let need = 4 + ((usize::from(hs[1]) << 16) | (usize::from(hs[2]) << 8) | usize::from(hs[3]));
+            let need =
+                4 + ((usize::from(hs[1]) << 16) | (usize::from(hs[2]) << 8) | usize::from(hs[3]));
             if need > 1 << 16 {
                 return Peek::NotHello;
             }
