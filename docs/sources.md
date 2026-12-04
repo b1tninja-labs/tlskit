@@ -222,6 +222,13 @@ nonce rules: RFC 5288 §3, RFC 7905 §2, RFC 5289 §3 (read), RFC 8422 §6 (the 
 §3 (lines 154 to 871, read; both errata on file read and irrelevant to records). Not read: RFC 5246 appendices A.6 and E and
 §7.2.2, RFC 9147, RFC 8449. `cite:` lines are in `docs/notes/record.md`.
 
+## Project Wycheproof (branch `wycheproof`)
+
+Not an RFC: third-party test vectors, Apache-2.0, <https://github.com/C2SP/wycheproof>, commit
+`c0cfeee0654850a5f407628a00381e6e685227cd` (2026-11-29), fetched 2026-12-04. Read: the `testvectors_v1/*.json` files listed in
+`tests/data/wycheproof/MANIFEST.tsv` (cases, flags, comments). Not read: the repository's `doc/`, `schemas/` and README, and the
+RFC text behind each decision (see `docs/notes/wycheproof.md`, which states what is unverified). No `rfc_*` tool was needed.
+
 ## TLS 1.2 CBC-HMAC suites (`tls12_cbc`, branch `cbc12`; reading in `docs/notes/cbc12.md`)
 
 Read: RFC 5289 §3.1 (code points and PRF/MAC of the `_SHA256`/`_SHA384` suites; RFC 5289 is updated by RFC 10015), RFC 8422 §6 (the
