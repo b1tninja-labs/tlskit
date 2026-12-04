@@ -264,6 +264,38 @@ fn dtls_command() {
         "{}",
         r.stderr
     );
+    // The MTU is honoured on the wire: a relay between client and server records the size of every datagram.
+    let l3 = Listener::start(&["dtls", "listen", "0", "--cert", &cert, "--key", &key, "--mtu", "300", "--timeout", "10"]);
+    let relay = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let relay_addr = relay.local_addr().unwrap().to_string();
+    let upstream = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    upstream.connect(l3.addr).unwrap();
+    for sock in [&relay, &upstream] {
+        sock.set_read_timeout(Some(std::time::Duration::from_millis(20))).unwrap();
+    }
+    let sizes = std::thread::spawn(move || {
+        let mut client = None;
+        let (mut from_server, mut buf) = (Vec::new(), vec![0u8; 65_536]);
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(6);
+        while std::time::Instant::now() < end {
+            if let Ok((n, a)) = relay.recv_from(&mut buf) {
+                client = Some(a);
+                let _ = upstream.send(&buf[..n]);
+            }
+            if let Ok(n) = upstream.recv(&mut buf) {
+                from_server.push(n);
+                if let Some(c) = client {
+                    let _ = relay.send_to(&buf[..n], c);
+                }
+            }
+        }
+        from_server
+    });
+    let r = run(&["dtls", "connect", &relay_addr, INSECURE, "--mtu", "300", "--send", "via relay", "--idle", "200", "--timeout", "5"], None);
+    assert_eq!((r.code, r.stdout.as_str()), (0, "via relay"), "{}", r.stderr);
+    let sizes = sizes.join().unwrap();
+    assert!(sizes.len() >= 5, "an RSA chain needs several datagrams at this MTU: {sizes:?}");
+    assert!(sizes.iter().all(|n| *n <= 300), "no datagram above the MTU: {sizes:?}");
     // Default trust refuses (exit 3) over DTLS too.
     let l2 = Listener::start(&[
         "dtls",
