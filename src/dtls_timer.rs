@@ -13,7 +13,7 @@
 //! minimum interval between duplicate-triggered retransmissions, which bounds the amplification a peer can cause.
 //! Time that goes backwards never panics: differences saturate at zero and a timer does not fire early.
 //!
-//! Rehandshake (HelloRequest, the `Finished` to `Preparing` edge of Figure 3) is not modelled.
+//! Rehandshake (`HelloRequest`, the `Finished` to `Preparing` edge of Figure 3) is not modelled.
 
 /// Which side of the handshake this machine serves; it only decides the starting state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
