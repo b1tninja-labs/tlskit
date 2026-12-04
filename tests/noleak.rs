@@ -233,9 +233,41 @@ fn declaration_body(src: &str, start: usize) -> &str {
     ""
 }
 
+/// `src` without its `#[cfg(test)]` items; an item that follows a test module is still scanned.
+fn drop_test_items(src: &str) -> String {
+    let mut out = String::new();
+    let mut rest = src;
+    while let Some(i) = rest.find("#[cfg(test)]") {
+        out.push_str(&rest[..i]);
+        let after = &rest[i..];
+        let Some(open) = after.find('{') else {
+            return out;
+        };
+        let mut depth = 0usize;
+        let mut end = after.len();
+        for (k, c) in after.char_indices().skip_while(|(k, _)| *k < open) {
+            match c {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = k + 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 fn scan_source(file: &str, src: &str) -> Vec<Found> {
     let src = strip_comments(src);
-    let src = src.split("#[cfg(test)]").next().unwrap_or("");
+    let src = drop_test_items(&src);
+    let src = src.as_str();
     let mut out = Vec::new();
     for kw in ["pub struct ", "pub enum "] {
         let mut from = 0;
@@ -433,11 +465,12 @@ fn the_scanner_flags_each_declaration_shape() {
         macro_rules! m { ($name:ident) => { pub struct $name(Gcm); } }
         #[cfg(test)]
         mod tests { pub struct InTests { data: Vec<u8> } }
+        pub struct AfterTests { data: Vec<u8> }
     ";
     let names: Vec<String> = scan_source("x.rs", src).into_iter().map(|f| f.name).collect();
     assert_eq!(
         names,
-        ["Holder", "Tuple", "Named", "$name", "Msg", "Keyed"],
+        ["Holder", "Tuple", "Named", "$name", "AfterTests", "Msg", "Keyed"],
         "Plain, Hidden and InTests must not be flagged"
     );
 }
