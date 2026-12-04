@@ -5,7 +5,10 @@ on:
   pull_request:
 permissions:
   contents: read
+env:
+  CARGO_TERM_COLOR: always
 jobs:
+  # The four gates in AGENTS.md, plus a plain build.
   check:
     runs-on: ubuntu-latest
     steps:
@@ -20,14 +23,28 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
       - run: cargo build
+  # The RFC 7748 section 5.2 one-million-iteration X25519 vector is skipped in debug builds
+  # (#[cfg_attr(debug_assertions, ignore)]), so only a release build runs it. The ignored
+  # timing smoke test is deliberately not run in CI.
+  release_vectors:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --release --test ec_x25519 rfc7748_5_2_iterated_1000000 -- --exact --nocapture
+  # The library must build for a target with no operating system, so an accidental `std` use fails here.
   no_std:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: thumbv7em-none-eabi
+          targets: thumbv7em-none-eabi, x86_64-unknown-none
+      - name: no std path in src
+        run: "! grep -rnE '(^|[^a-z_])std::|extern crate std|use std' src"
       - run: cargo build --lib --target thumbv7em-none-eabi
+      - run: cargo build --lib --target x86_64-unknown-none
+  # The declared minimum supported Rust version (no let-chains and nothing newer than 1.85).
   msrv:
     runs-on: ubuntu-latest
     steps:

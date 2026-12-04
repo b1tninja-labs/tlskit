@@ -3,8 +3,10 @@
 //! Every row of the `Status | Obligation | Anchor | Test` table must have a status of `[ok]` or `[open]`, and
 //! name tests as `module::test_name`, where `tests/<module>.rs` holds a `#[test] fn test_name`. An `[ok]` row's
 //! tests are live; an `[open]` row's first test is an `#[ignore = "not implemented..."]` stub. Row ids derived from the
-//! Obligation text (see `docs/notes/roadmap-rows.md`) are unique, a test is named by one row, and every path an
-//! Anchor cell names exists.
+//! Obligation text by the `projecthub` rule (see `docs/notes/roadmap-rows.md`) are unique, a test is named by one row,
+//! and every path an Anchor cell names exists. Anything `projecthub sync --check` would refuse (an unknown status, a
+//! row whose cells do not split into four, an empty Obligation, an `[ok]` row naming no test, a second table with a
+//! `Status | Obligation` header) is reported here first.
 //!
 //! Known mismatches are listed in [`KNOWN`], one entry each. A new mismatch fails the test, and so does an entry
 //! that no longer matches anything, so the table cannot go stale. Rows named here are the parent's to fix;
@@ -12,6 +14,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+
+use tlskit::sha1::sha1;
 
 const ROADMAP: &str = include_str!("../ROADMAP.md");
 
@@ -25,6 +29,8 @@ const SHARED_TESTS: &[&str] = &[];
 const KNOWN: &[&str] = &[];
 
 struct Row {
+    /// 1-based line in `ROADMAP.md`.
+    line: usize,
     status: String,
     obligation: String,
     anchor: String,
@@ -32,63 +38,135 @@ struct Row {
     test_cell: String,
 }
 
+/// Cells between pipes, as `projecthub` splits them: a backslash-escaped pipe does not split a cell.
 fn cells(line: &str) -> Vec<String> {
-    let inner = line.trim().trim_start_matches('|').trim_end_matches('|');
-    inner.split('|').map(|c| c.trim().to_owned()).collect()
+    let b = line.as_bytes();
+    let bars: Vec<usize> = (0..b.len())
+        .filter(|&i| b[i] == b'|' && (i == 0 || b[i - 1] != b'\\'))
+        .collect();
+    bars.windows(2)
+        .map(|w| line[w[0] + 1..w[1]].trim().to_owned())
+        .collect()
+}
+
+fn is_separator(line: &str) -> bool {
+    let c = cells(line);
+    !c.is_empty()
+        && c.iter()
+            .all(|x| x.contains('-') && x.chars().all(|ch| "-: ".contains(ch)))
+}
+
+const HEADER: [&str; 4] = ["status", "obligation", "anchor", "test"];
+
+/// Rows of every table `projecthub` would read as an obligation matrix (a table of consecutive lines starting
+/// with a pipe, whose header begins `Status` and has an `Obligation` column), plus the problems with the table
+/// shape itself. `projecthub` locates columns by header name; here the header must be exactly the four columns.
+fn rows_and_shape(text: &str) -> (Vec<Row>, Vec<String>) {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut runs: Vec<Vec<usize>> = Vec::new();
+    let mut cur: Vec<usize> = Vec::new();
+    for (i, l) in lines.iter().enumerate() {
+        if l.trim_start().starts_with('|') {
+            cur.push(i);
+        } else if !cur.is_empty() {
+            runs.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        runs.push(cur);
+    }
+    let (mut out, mut shape) = (Vec::new(), Vec::new());
+    for run in runs {
+        if run.len() < 2 || !is_separator(lines[run[1]]) {
+            continue;
+        }
+        let header: Vec<String> = cells(lines[run[0]])
+            .iter()
+            .map(|h| h.to_ascii_lowercase())
+            .collect();
+        if header.first().map(String::as_str) != Some("status")
+            || !header.iter().any(|h| h == "obligation")
+        {
+            continue;
+        }
+        let at = run[0] + 1;
+        if header != HEADER {
+            shape.push(format!(
+                "table header: line {at} is {header:?}, projecthub reads it as a matrix but this crate's rows are Status | Obligation | Anchor | Test"
+            ));
+            continue;
+        }
+        for &i in &run[2..] {
+            let c = cells(lines[i]);
+            if c.len() != 4 {
+                shape.push(format!(
+                    "cell count: line {} has {} cells, a row has four (an unescaped `|` inside a cell shifts the columns projecthub reads)",
+                    i + 1,
+                    c.len()
+                ));
+                continue;
+            }
+            let tests = c[3]
+                .split(';')
+                .map(|t| t.trim().trim_matches('`').trim().to_owned())
+                .filter(|t| !t.is_empty())
+                .collect();
+            out.push(Row {
+                line: i + 1,
+                status: c[0].clone(),
+                obligation: c[1].clone(),
+                anchor: c[2].clone(),
+                tests,
+                test_cell: c[3].clone(),
+            });
+        }
+    }
+    (out, shape)
 }
 
 fn rows() -> Vec<Row> {
-    let mut out = Vec::new();
-    let mut in_table = false;
-    for (i, line) in ROADMAP.lines().enumerate() {
-        if line.starts_with("| Status | Obligation | Anchor | Test |") {
-            in_table = true;
-            continue;
-        }
-        if !in_table {
-            continue;
-        }
-        if !line.starts_with('|') {
-            in_table = false;
-            continue;
-        }
-        if line.starts_with("|---") {
-            continue;
-        }
-        let c = cells(line);
-        assert_eq!(
-            c.len(),
-            4,
-            "ROADMAP.md line {}: a row has four cells",
-            i + 1
-        );
-        let tests = c[3]
-            .split(';')
-            .map(|t| t.trim().trim_matches('`').trim().to_owned())
-            .filter(|t| !t.is_empty())
-            .collect();
-        out.push(Row {
-            status: c[0].clone(),
-            obligation: c[1].clone(),
-            anchor: c[2].clone(),
-            tests,
-            test_cell: c[3].clone(),
-        });
-    }
-    out
+    rows_and_shape(ROADMAP).0
 }
 
-/// The identity of a row here: its Obligation cell lower-cased, runs of non-alphanumerics collapsed to one space,
-/// cut at 80 characters. `projecthub` appends six hex digits of the SHA-1 of the same text; this crate has no
-/// SHA-1 until its `hash` module lands, and the prefix is enough to catch a duplicate row.
-fn derived_id(obligation: &str) -> String {
-    let lower = obligation.to_ascii_lowercase();
-    let words: Vec<&str> = lower
+/// The words of an Obligation as `projecthub` takes them: lower-cased, maximal runs of `[a-z0-9]`.
+fn words(obligation: &str) -> Vec<String> {
+    obligation
+        .to_ascii_lowercase()
         .split(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit()))
         .filter(|w| !w.is_empty())
-        .collect();
-    let joined = words.join(" ");
-    joined.chars().take(80).collect()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The `projecthub` id of a row, without the scope (`roadmap.` for the top-level ROADMAP.md) and without the
+/// `-2` collision suffix: the first six words joined by `-` and cut at 40 characters (then stripped of `-`; `row`
+/// when empty), then six hex digits of the SHA-1 of the first 80 characters of the words joined by one space.
+fn derived_id(obligation: &str) -> String {
+    let w = words(obligation);
+    let mut slug = w.iter().take(6).cloned().collect::<Vec<_>>().join("-");
+    slug.truncate(40);
+    let slug = slug.trim_matches('-');
+    let slug = if slug.is_empty() { "row" } else { slug };
+    let joined = w.join(" ");
+    let head = &joined.as_bytes()[..joined.len().min(80)];
+    let d = sha1(head);
+    format!("{slug}-{:02x}{:02x}{:02x}", d[0], d[1], d[2])
+}
+
+/// `projecthub`'s `names_a_test`: an empty Test cell, `none` and `none: why` name nothing.
+fn names_a_test(cell: &str) -> bool {
+    let t = cell
+        .trim()
+        .trim_matches(|c| c == '`' || c == '*')
+        .trim()
+        .to_ascii_lowercase();
+    let none = t.strip_prefix("none").is_some_and(|rest| {
+        !rest
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+    });
+    !t.is_empty() && !none
 }
 
 struct TestFn {
@@ -181,6 +259,10 @@ fn orphan_stubs(root: &Path, all: &[Row], out: &mut Vec<String>) {
             if !l.trim_start().starts_with("#[ignore") {
                 continue;
             }
+            // Timing smoke tests are slow and noise-prone by nature; they are run by hand and no row names them.
+            if l.contains("#[ignore = \"timing smoke test") {
+                continue;
+            }
             let name = lines[i + 1..]
                 .iter()
                 .find_map(|l| l.trim_start().strip_prefix("fn "))
@@ -199,8 +281,7 @@ fn orphan_stubs(root: &Path, all: &[Row], out: &mut Vec<String>) {
 fn problems() -> Vec<String> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut cache = BTreeMap::new();
-    let mut out = Vec::new();
-    let all = rows();
+    let (all, mut out) = rows_and_shape(ROADMAP);
     assert!(all.len() > 20, "the matrix was not found in ROADMAP.md");
 
     let mut ids: BTreeMap<String, String> = BTreeMap::new();
@@ -208,12 +289,22 @@ fn problems() -> Vec<String> {
 
     for row in &all {
         let id = derived_id(&row.obligation);
-        let who = format!("row {id}");
+        let who = format!("row {id} (line {})", row.line);
+        if row.obligation.is_empty() {
+            out.push(format!("empty obligation: {who}"));
+        }
+        if row.status == "[ok]" && !names_a_test(&row.test_cell) {
+            out.push(format!(
+                "ok without test: {who} names no test, projecthub refuses it"
+            ));
+        }
         if row.status != "[ok]" && row.status != "[open]" {
             out.push(format!("status: {who} has status {:?}", row.status));
         }
-        if let Some(first) = ids.insert(id.clone(), id.clone()) {
-            out.push(format!("duplicate id: {who} repeats {first}"));
+        if let Some(first) = ids.insert(id.clone(), row.line.to_string()) {
+            out.push(format!(
+                "duplicate id: {who} repeats line {first} (projecthub would suffix it -2 and the issue would follow file order)"
+            ));
         }
         for p in anchor_paths(&row.anchor) {
             if !root.join(&p).exists() {
@@ -288,13 +379,18 @@ fn problems() -> Vec<String> {
 fn roadmap_rows_match_the_test_suite() {
     let found = problems();
     let known: BTreeSet<&str> = KNOWN.iter().copied().collect();
+    // KNOWN entries omit the ` (line N)` a problem carries, so that inserting a row does not stale them.
+    let bare = |p: &str| match (p.find(" (line "), p.find(')')) {
+        (Some(a), Some(b)) if a < b => format!("{}{}", &p[..a], &p[b + 1..]),
+        _ => p.to_owned(),
+    };
     let unexpected: Vec<&String> = found
         .iter()
-        .filter(|p| !known.contains(p.as_str()))
+        .filter(|p| !known.contains(bare(p).as_str()))
         .collect();
     let stale: Vec<&&str> = known
         .iter()
-        .filter(|k| !found.iter().any(|p| p == **k))
+        .filter(|k| !found.iter().any(|p| bare(p) == **k))
         .collect();
     assert!(
         unexpected.is_empty() && stale.is_empty(),
@@ -313,7 +409,22 @@ fn roadmap_rows_match_the_test_suite() {
 }
 
 #[test]
-fn derived_id_ignores_case_punctuation_and_text_after_80_characters() {
+fn derived_id_matches_the_projecthub_rule() {
+    // Values computed with `projecthub.db.parser.derived_id` (hashlib.sha1) on 2026-12-04, scope removed.
+    assert_eq!(
+        derived_id("Class 0 X.224 Connection Request: TPKT header, fixed part (rung 1)"),
+        "class-0-x-224-connection-request-934f3e"
+    );
+    // Seven-plus long words: the slug is cut at 40 characters.
+    assert_eq!(
+        derived_id(
+            "Supercalifragilisticexpialidocious extraordinarily antidisestablishmentarianism word"
+        ),
+        "supercalifragilisticexpialidocious-extra-0a370b"
+    );
+    // No word at all: slug `row`, hash of the empty string.
+    assert_eq!(derived_id("!!!"), "row-da39a3");
+    // Case and punctuation do not matter; an edit after the first 80 normalised characters does not rename.
     assert_eq!(derived_id("A, B; C!"), derived_id("a b c"));
     let base = "word ".repeat(20);
     assert_eq!(
@@ -324,6 +435,33 @@ fn derived_id_ignores_case_punctuation_and_text_after_80_characters() {
         derived_id("alpha beta gamma"),
         derived_id("alpha beta delta")
     );
+}
+
+#[test]
+fn names_a_test_follows_projecthub() {
+    assert!(names_a_test("`hash::x`"));
+    assert!(names_a_test("review, no test"));
+    assert!(!names_a_test(""));
+    assert!(!names_a_test("none"));
+    assert!(!names_a_test("`None: reason`"));
+    assert!(names_a_test("nonexistent::t"));
+}
+
+#[test]
+fn table_shape_problems_are_reported() {
+    let ok =
+        "| Status | Obligation | Anchor | Test |\n|---|---|---|---|\n| [ok] | a | b | `m::t` |\n";
+    let (r, s) = rows_and_shape(ok);
+    assert_eq!((r.len(), s.len()), (1, 0));
+    // An unescaped pipe inside a cell, and an escaped one.
+    let bad = format!("{ok}| [ok] | a | b | c | `m::t` |\n");
+    assert_eq!(rows_and_shape(&bad).1.len(), 1);
+    let esc = format!("{ok}| [ok] | a \\| b | b | `m::t` |\n");
+    assert_eq!(rows_and_shape(&esc).1.len(), 0);
+    // A second table projecthub would read as a matrix, with other columns.
+    let other =
+        format!("{ok}\ntext\n\n| Status | Obligation | Test |\n|---|---|---|\n| [ok] | a | t |\n");
+    assert_eq!(rows_and_shape(&other).1.len(), 1);
 }
 
 #[test]

@@ -111,7 +111,8 @@ macro_rules! ecdsa_curve {
                 }
             }
 
-            /// Deterministic ECDSA (RFC 6979 3.2) using the caller's HMAC. `digest` is `H(M)` and `hmac` must
+            /// Deterministic ECDSA (RFC 6979 3.2) using the caller's HMAC. Like RFC 6979 3.4 it loops on `r = 0`, and
+            /// it also loops on `s = 0`, where FIPS 186-5 6.4.1 step 11 says to output failure (both about 2^-256). `digest` is `H(M)` and `hmac` must
             /// be HMAC with the same `H`.
             ///
             /// # Errors

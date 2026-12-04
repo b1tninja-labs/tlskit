@@ -22,7 +22,7 @@ owner adds the `pub mod` line with the module.
 | Public key | `bignum`, `rsa` (verify), `x25519`, `p256`, `p384`, `ecdsa` (verify) |
 | Support | `ct`, `error` |
 | Record layer | `record` (TLS 1.2, TLS 1.3, DTLS 1.2) |
-| Handshake engines | `tls12`, `tls13`, `dtls` |
+| Handshake engines | `tls12`, `tls13`, `dtls`, `dtls_timer` |
 | Policy and extras | `auth`, `resume`, `exporter` |
 
 Dependencies point down the table: an engine may use the record layer and the primitives; a primitive never uses an
@@ -41,6 +41,9 @@ kept in step with the directory:
 
 - `error.md`: the alert code points and the error type (`error`).
 - `tls13.md`: the TLS 1.3 client engine (`tls13`): sources read, decisions, mutation checks.
+- `dtls-frag.md`: DTLS 1.2 handshake framing, fragmentation and reassembly (`dtls_frag`).
+- `exporter.md`: keying material exporters and channel bindings (`exporter`).
+- `dtls-timer.md`: the DTLS 1.2 retransmission state machine (`dtls_timer`).
 - `roadmap-rows.md`: the matrix check `tests/roadmap_rows.rs` and the rules it enforces.
 
 ## Adding a module
