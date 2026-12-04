@@ -158,14 +158,12 @@ FIPS 197 (sha256 `2e94fd7b8805c45b353ff45841c6f9cd931e6cf7a76be20e787e6463ba999b
   the authority for the machine and the obsolescence is a known, accepted state.
 - RFC 9293 §3.4.2¶2 (MSL of 2 minutes) located by `rfc_grep`, not read in full. The retransmission budget and the
   duplicate rate limit are this crate's policy and cite nothing.
-=======
 ## Signature helper (`sigverify`, 2026-12-04)
 
 - Read through `rfc_read`: RFC 9846 §4.3.3 (Signature Algorithms) and §4.5.2 (Certificate Verify); RFC 5246 §7.4.1.4.1
   and §7.2.2¶21. The briefing's "section 4.2.3 and 4.4.3" are RFC 8446 numbers; RFC 9846 numbers them 4.3.3 and 4.5.2.
   RFC 5246 is obsolete by status; it gives no curve/hash pair table in §7.4.1.4.1, so the TLS 1.2 ECDSA rule comes from
   RFC 9846 §4.3.3 (any advertised curve). See `docs/notes/sigverify.md`.
-=======
 ## DTLS cookie exchange (`dtls-cookie`, 2026-12-04)
 
 - RFC 6347 §4.2.1 and §4.2.6 read through `rfc_read` (cites in `docs/notes/dtls-cookie.md`). RFC 6347 is obsolete by
