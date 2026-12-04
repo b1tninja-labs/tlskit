@@ -25,6 +25,7 @@
 //! [`Uint`] zeroes its limbs on drop on a best-effort basis (`Vec` growth and moves may leave
 //! copies behind); its `Debug` shows only the bit length.
 
+use crate::ct::{self, Secret};
 use crate::error::{Error, Result};
 use alloc::vec;
 use alloc::vec::Vec;
@@ -478,6 +479,16 @@ impl Uint {
     /// base or an over-long exponent.
     pub fn mod_exp_secret(&self, exp: &Self, m: &Self) -> Result<Self> {
         let mont = Mont::new(m)?;
+        let limbs = self.secret_pow(&mont, exp, m)?;
+        Self::from_limbs(limbs.to_vec())
+    }
+
+    /// The core of [`Uint::mod_exp_secret`]: the result as exactly `k` limbs (no trimming, so no length
+    /// depends on the value), in a guard that wipes it. Every intermediate that holds the exponent, the
+    /// window table, the running product or the scratch space is also in a guard, so an early `?` return
+    /// and a panic wipe them too. The exponent copy is allocated at its final width, so no earlier,
+    /// shorter copy of it is left behind by a reallocation.
+    fn secret_pow(&self, mont: &Mont, exp: &Self, m: &Self) -> Result<Secret<Vec<u64>>> {
         if self >= m {
             return Err(Error::Invalid("base is not reduced"));
         }
@@ -486,16 +497,16 @@ impl Uint {
             return Err(Error::Invalid("exponent longer than the modulus"));
         }
         let k = mont.k;
-        let mut e = exp.limbs.clone();
-        e.resize(k, 0);
-        let mut scratch = vec![0u64; 3 * k + 2];
-        let base = mont.to_mont(self, &mut scratch);
-        let mut table = mont.window_table(&base, &mut scratch);
+        let mut e = Secret::new(vec![0u64; k]);
+        e[..exp.limbs.len()].copy_from_slice(&exp.limbs);
+        let mut scratch = Secret::new(vec![0u64; 3 * k + 2]);
+        let base = Secret::new(mont.to_mont(self, &mut scratch));
+        let table = Secret::new(mont.window_table(&base, &mut scratch));
         let digit = |w: usize| (e[(w * WINDOW) / LIMB_BITS] >> ((w * WINDOW) % LIMB_BITS)) & 0xf;
         let top = nbits.div_ceil(WINDOW) - 1;
-        let mut sel = vec![0u64; k];
-        let mut acc = vec![0u64; k];
-        let mut tmp = vec![0u64; k];
+        let mut sel = Secret::new(vec![0u64; k]);
+        let mut acc = Secret::new(vec![0u64; k]);
+        let mut tmp = Secret::new(vec![0u64; k]);
         ct_select(&table, digit(top), &mut acc);
         for w in (0..top).rev() {
             for _ in 0..WINDOW {
@@ -506,20 +517,69 @@ impl Uint {
             mont.mul(&acc, &sel, &mut tmp, &mut scratch);
             core::mem::swap(&mut acc, &mut tmp);
         }
-        let out = mont.finish(&acc, &mut scratch);
-        for v in [
-            &mut e,
-            &mut table,
-            &mut sel,
-            &mut acc,
-            &mut tmp,
-            &mut scratch,
-        ] {
-            v.fill(0);
-        }
-        core::hint::black_box((&e, &table, &sel, &acc, &tmp, &scratch));
-        out
+        Ok(Secret::new(mont.finish_fixed(&acc, &mut scratch)))
     }
+
+    /// The RSA private operation `self ^ d mod n` followed by the public re-check `x ^ e == self`, with the
+    /// result as exactly `ceil(bits(n) / 8)` big-endian octets in a guard that wipes it.
+    ///
+    /// For a decryption the result is the padded plaintext, a secret, so nothing here treats it as a
+    /// [`Uint`]: no compare against `n`, no `rem`, no trim, no `bits()`. The value stays a fixed-width limb
+    /// vector from the ladder through the re-check (a public-exponent Montgomery exponentiation of the
+    /// limbs, branching on the bits of `e` only) to the encoding, and the re-check compares fixed-width
+    /// encodings with [`ct::eq`]. `self` is the (public) ciphertext or encoded message, `e` and `n` are
+    /// public. The one branch that depends on the secret is the outcome of the re-check, which only
+    /// reports a fault.
+    ///
+    /// # Errors
+    ///
+    /// As [`Uint::mod_exp_secret`]; [`Error::Invalid`] when the re-check fails.
+    #[allow(clippy::many_single_char_names)] // RSA notation: `d`, `e`, `n`, `m`
+    pub(crate) fn rsa_private_block(
+        &self,
+        d: &Self,
+        e: &Self,
+        n: &Self,
+    ) -> Result<Secret<Vec<u8>>> {
+        let mont = Mont::new(n)?;
+        let k = mont.k;
+        let m = self.secret_pow(&mont, d, n)?;
+        let mut scratch = Secret::new(vec![0u64; 3 * k + 2]);
+        let mut padded = Secret::new(vec![0u64; k]);
+        padded.copy_from_slice(&m);
+        let base = Secret::new(mont.to_mont_limbs(&padded, &mut scratch));
+        let mut acc = Secret::new(mont.one.clone());
+        let mut tmp = Secret::new(vec![0u64; k]);
+        for i in (0..e.bits()).rev() {
+            mont.sqr(&acc, &mut tmp, &mut scratch);
+            core::mem::swap(&mut acc, &mut tmp);
+            if e.bit(i) {
+                mont.mul(&acc, &base, &mut tmp, &mut scratch);
+                core::mem::swap(&mut acc, &mut tmp);
+            }
+        }
+        let back = Secret::new(mont.finish_fixed(&acc, &mut scratch));
+        let len = n.bits().div_ceil(8);
+        let mut c_limbs = vec![0u64; k];
+        c_limbs[..self.limbs.len()].copy_from_slice(&self.limbs);
+        let back_bytes = Secret::new(encode_limbs_be(&back, len));
+        let ok = ct::eq(&back_bytes, &encode_limbs_be(&c_limbs, len));
+        if !ok {
+            return Err(Error::Invalid(
+                "rsa private operation failed its self-check",
+            ));
+        }
+        Ok(Secret::new(encode_limbs_be(&m, len)))
+    }
+}
+
+/// Big-endian encoding of fixed-width limbs into exactly `len` octets (`len` at most `8 * limbs.len()`).
+fn encode_limbs_be(limbs: &[u64], len: usize) -> Vec<u8> {
+    let mut out = vec![0u8; len];
+    for (i, byte) in out.iter_mut().rev().enumerate() {
+        *byte = limbs[i / 8].to_le_bytes()[i % 8];
+    }
+    out
 }
 
 /// Window width in bits of the exponentiation routines.
@@ -764,20 +824,118 @@ impl Mont {
 
     /// Into the Montgomery domain; `x` must be reduced.
     fn to_mont(&self, x: &Uint, scratch: &mut [u64]) -> Vec<u64> {
-        let mut padded = x.limbs.clone();
-        padded.resize(self.k, 0);
+        let mut padded = Secret::new(vec![0u64; self.k]);
+        padded[..x.limbs.len()].copy_from_slice(&x.limbs);
+        self.to_mont_limbs(&padded, scratch)
+    }
+
+    /// Into the Montgomery domain from exactly `k` limbs (no `Uint`, so no trimming of the value).
+    fn to_mont_limbs(&self, x: &[u64], scratch: &mut [u64]) -> Vec<u64> {
         let mut out = vec![0u64; self.k];
-        self.mul(&padded, &self.rr, &mut out, scratch);
-        padded.fill(0);
+        self.mul(x, &self.rr, &mut out, scratch);
+        out
+    }
+
+    /// Out of the Montgomery domain, as exactly `k` limbs (leading zero limbs kept).
+    fn finish_fixed(&self, x: &[u64], scratch: &mut [u64]) -> Vec<u64> {
+        let mut one = vec![0u64; self.k];
+        one[0] = 1;
+        let mut out = vec![0u64; self.k];
+        self.mul(x, &one, &mut out, scratch);
         out
     }
 
     /// Out of the Montgomery domain.
     fn finish(&self, x: &[u64], scratch: &mut [u64]) -> Result<Uint> {
-        let mut one = vec![0u64; self.k];
-        one[0] = 1;
-        let mut out = vec![0u64; self.k];
-        self.mul(x, &one, &mut out, scratch);
-        Uint::from_limbs(out)
+        Uint::from_limbs(self.finish_fixed(x, scratch))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::many_single_char_names)] // RSA notation
+    use super::*;
+
+    /// `2^61 - 1` and `2^89 - 1` are prime: a 150-bit modulus of three limbs whose RSA exponent pair is
+    /// computed here with the (variable-time, public-value) `mod_inverse`, so no outside tool is involved.
+    fn key() -> (Uint, Uint, Uint) {
+        let one = Uint::one();
+        let p = Uint::one().shl(61).unwrap().sub(&one).unwrap();
+        let q = Uint::one().shl(89).unwrap().sub(&one).unwrap();
+        let n = p.mul(&q).unwrap();
+        let phi = p.sub(&one).unwrap().mul(&q.sub(&one).unwrap()).unwrap();
+        let e = Uint::from_u64(65537);
+        let d = e.mod_inverse(&phi).unwrap();
+        (n, e, d)
+    }
+
+    #[test]
+    fn the_private_block_has_fixed_width_and_keeps_leading_zeros() {
+        let (n, e, d) = key();
+        let len = n.bits().div_ceil(8);
+        assert_eq!(len, 19);
+        // A small message: the result has two zero limbs on top and several zero octets in front.
+        let m = Uint::from_u64(0x0102_0304_0506);
+        let c = m.mod_exp(&e, &n).unwrap();
+        let block = c.rsa_private_block(&d, &e, &n).unwrap();
+        let mut want = vec![0u8; len - 6];
+        want.extend_from_slice(&[1, 2, 3, 4, 5, 6]);
+        assert_eq!(&**block, &want);
+        // Agrees with the variable-time public path on a full-width message too.
+        let m2 = n.sub(&Uint::from_u64(12345)).unwrap();
+        let c2 = m2.mod_exp(&e, &n).unwrap();
+        let block2 = c2.rsa_private_block(&d, &e, &n).unwrap();
+        assert_eq!(&**block2, &m2.to_be_bytes_padded(len).unwrap());
+    }
+
+    #[test]
+    fn the_private_block_reports_a_failed_self_check_and_bad_inputs() {
+        let (n, e, d) = key();
+        let c = Uint::from_u64(0xdead_beef);
+        // A wrong public exponent: the re-check cannot reproduce `c`.
+        assert!(c.rsa_private_block(&d, &Uint::from_u64(65539), &n).is_err());
+        // Not reduced.
+        assert!(n.rsa_private_block(&d, &e, &n).is_err());
+        // An exponent wider than the modulus.
+        let wide = n.shl(1).unwrap();
+        assert!(c.rsa_private_block(&wide, &e, &n).is_err());
+    }
+
+    #[test]
+    fn a_short_exponent_works_without_a_reallocation_copy() {
+        // `d` has one limb, the modulus three: the exponent copy is allocated at its final width.
+        let (n, _, _) = key();
+        let base = Uint::from_u64(0x1234_5678_9abc);
+        let exp = Uint::from_u64(0xffff_fff1);
+        assert_eq!(
+            base.mod_exp_secret(&exp, &n).unwrap(),
+            base.mod_exp(&exp, &n).unwrap()
+        );
+    }
+
+    /// The ladder's exponent copy, window table, base, selected entry, accumulator, spare accumulator and
+    /// scratch space, and the result, are all in guards (`secret_pow`), plus the padded base in `to_mont`.
+    /// `rsa_private_block` adds the re-check's scratch, padded input, base, accumulators, the re-encrypted
+    /// block, and the result bytes. A guard removed from either lowers the count.
+    #[test]
+    fn the_secret_exponentiation_wipes_every_intermediate() {
+        let (n, e, d) = key();
+        let c = Uint::from_u64(0xdead_beef);
+        let before = ct::observe::nonzero_drops();
+        let _ = c.mod_exp_secret(&d, &n).unwrap();
+        let ladder = ct::observe::nonzero_drops() - before;
+        // e, scratch, base, table, sel, acc, tmp, result, and `to_mont`'s padded base.
+        assert_eq!(ladder, 9);
+        let before = ct::observe::nonzero_drops();
+        let block = c.rsa_private_block(&d, &e, &n).unwrap();
+        let all = ct::observe::nonzero_drops() - before;
+        // the ladder's 9 (its result is the `m` limbs, dropped inside), then scratch, padded, base, acc, tmp,
+        // back, back_bytes; the output block is still alive.
+        assert_eq!(all, 9 + 7);
+        let live = block.iter().any(|&b| b != 0);
+        assert!(live);
+        let before = ct::observe::nonzero_drops();
+        drop(block);
+        assert_eq!(ct::observe::nonzero_drops() - before, 1, "the result block");
     }
 }

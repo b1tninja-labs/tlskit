@@ -74,3 +74,21 @@ Mutation checks (break, watch `rdp_needs::<test>` fail, revert):
 | caller_can_send_fatal_alert | `abort_with_alert` does nothing (tls12, tls13) |
 | eof_without_close_notify_is_reported | tls13 `transport_closed` raises no event; tls12 forgets that the peer's close_notify arrived |
 | hello_request_is_refused_not_ignored | default policy `Ignore`; refusal only after the handshake |
+
+## Records and flights (rows N3, N4, N14), built 2026-12-04
+
+Sources: RFC 5246 section 6.2.1 paragraph 9 and RFC 9846 section 5.1 paragraph 6, seen as `rfc_search` snippets (zero-length
+application data MAY be sent); the sections were not read in full. Nothing else new was read.
+
+- `tls12::Client` and `tls13::Client`: `send_application_data` writes at most one record per 2^14 octets and nothing for an
+  empty slice; `take_flight()` returns one flight per call that queued output (`new`, `handle_input`,
+  `send_application_data`, `close`); `take_output()` is the concatenation. A TLS 1.3 write near the key limit queues a
+  KeyUpdate record first, in the same flight.
+- Tests: `tests/rdp_needs.rs` (`one_write_is_one_record`, `client_final_flight_is_one_buffer`, `input_split_at_every_octet`).
+- Audit result for N14: neither `handle_input` dropped data after the Finished record in the same buffer (both loop until
+  the buffer holds less than one record); the tests pin it.
+- Mutations, each watched failing and reverted: (1) no flight boundary at the end of `handle_input` (all three fail);
+  (2) a 1-octet first record in the TLS 1.2 write (`one_write_is_one_record`); (3) an empty write queues an empty record
+  (`one_write_is_one_record`); (4) a flight boundary after the TLS 1.3 compatibility ChangeCipherSpec (all three);
+  (5) TLS 1.2 `handle_input` discards the rest of the buffer once established (`input_split_at_every_octet`);
+  (6) TLS 1.3 `Action::Complete` clears the input buffer (`input_split_at_every_octet`).

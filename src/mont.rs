@@ -191,8 +191,10 @@ pub(crate) fn limbs_to_le<const N: usize>(x: &[u64; N], out: &mut [u8]) {
     }
 }
 
-/// `true` when `a < b` as integers. Variable-time: public inputs only.
-pub(crate) fn lt_vartime<const N: usize>(a: &[u64; N], b: &[u64; N]) -> bool {
+/// `true` when `a < b` as integers. The body is one fixed-length subtraction with no data-dependent branch
+/// (it used to be named `lt_vartime`, which overstated the leak); callers branch on the result, so they
+/// may only do so to reject.
+pub(crate) fn lt<const N: usize>(a: &[u64; N], b: &[u64; N]) -> bool {
     sub_n(a, b).1 == 1
 }
 
@@ -201,6 +203,11 @@ pub(crate) fn lt_vartime<const N: usize>(a: &[u64; N], b: &[u64; N]) -> bool {
 pub(crate) fn wipe(buf: &mut [u8]) {
     crate::ct::zeroize(buf);
 }
+
+/// Secret limbs (a private scalar, a nonce, an inverse of a nonce, a shared coordinate), overwritten when the
+/// guard drops, on every exit path. Best effort, see [`crate::ct`]: copies made into registers or temporaries
+/// by the arithmetic are not reached.
+pub(crate) type SecretLimbs<const N: usize> = crate::ct::Secret<[u64; N]>;
 
 /// An odd prime modulus with its Montgomery constants.
 #[derive(Clone, Copy)]
