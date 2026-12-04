@@ -39,7 +39,7 @@ engine. `ct` and `error` are used by everything. The front end `tls` sits over `
 `tests/<module>.rs` for each module (same name), with support code in `tests/common`, `tests/ec_support`,
 `tests/facade_support`, `tests/tls12_support` and `tests/tls12_resume_support`. Cross-cutting files:
 `tests/traces.rs` (RFC 8448 byte for byte), `tests/loopback.rs` (the crate's own client and server roles over
-in-memory queues; stubs until its rows land), `tests/robustness.rs` (mutation sweeps), `tests/noleak.rs` (no secret in
+in-memory queues; stubs until its rows land), `tests/robustness.rs` (mutation sweeps), `tests/fuzz_sweep.rs` (randomised fuzz-style sweeps), `tests/noleak.rs` (no secret in
 `Debug`, `Display` or an `Error`), `tests/rdp_needs.rs` (the M9 rows), `tests/roadmap_rows.rs`
 (`docs/notes/roadmap-rows.md`), `tests/docs_sync.rs` (this file's lists against the code). The examples in
 `docs/usage.md` and in the module documentation are doctests: `cargo test` runs them.
@@ -68,6 +68,7 @@ kept in step with the directory:
 - `ec.md`: X25519, P-256, P-384 and ECDSA (`x25519`, `p256`, `p384`, `ecdsa`).
 - `error.md`: the alert code points and the error type (`error`).
 - `exporter.md`: keying material exporters and channel bindings (`exporter`).
+- `fuzz-sweep.md`: the randomised fuzz-style sweeps over every peer-facing parser and the mutation checks that prove they fail when a length check goes (`tests/fuzz_sweep.rs`).
 - `hash.md`: hashes, HMAC, HKDF, the TLS 1.2 PRF and constant-time helpers (`hash`, `sha1`, `sha2`, `hmac`, `hkdf`, `prf`, `ct`).
 - `nist-a.md`: the NIST reading note for FIPS 180-4 and FIPS 197 (corpus text, no `cite:` lines).
 - `nist-b.md`: the NIST reading record for SP 800-38A and D, FIPS 186-5 and SP 800-186, with RFC 7748 and RFC 6979 sections.
