@@ -71,9 +71,9 @@ NIST: the `nist_*` tools (`nist_info`, `nist_search`, `nist_cite`) all returned 
 
 | Primitive | Stance |
 |---|---|
-| AES (`aes.rs`) | `Backend::ComputedConstantTime`: the S-box is computed as x^254 in GF(2^8) plus the FIPS 197 affine map, with branch-free `xtime`/`gmul`; no table, no secret-indexed address, no secret branch. Cost: roughly a thousand operations per byte (slow). The key schedule also uses the computed S-box. Compiler preservation of the shape is not guaranteed from safe Rust and is not measured. |
+| AES (`aes.rs`) | `Backend::BitslicedConstantTime`: four blocks as eight `u64` bit planes; the S-box is computed as x^254 in GF(2^8) (four bitsliced multiplications, constant-matrix squarings) plus the FIPS 197 affine map; ShiftRows and MixColumns are masks, shifts and XORs. No table, no secret-indexed address, no secret branch (branches are on public loop counters, the round count and constant matrices only). The key schedule uses the same S-box. A single block uses one of four lanes (4x cost); `encrypt_blocks`/`decrypt_blocks` fill the lanes. Compiler preservation of the shape is not guaranteed from safe Rust and is not measured. Measured: AES-128-GCM seal of 16 KiB, release build, 2.2 MB/s before, 53.5 MB/s after (std-only micro benchmark kept outside the repository). |
 | CBC (`cbc.rs`) | Chaining is data-independent. `check_tls12_padding` scans a fixed 255 positions with masks (no branch on a padding byte or the claimed length; only the public record length bounds the scan). It does **not** fix Lucky13 (the HMAC length depends on the padding): the caller must compute the MAC over data-independent input and fold padding validity into the MAC verdict before one `bad_record_mac`. Documented in the module header. |
-| GCM (`gcm.rs`) | AES as above; GHASH is the bit-serial GF(2^128) multiply with masks (no H-indexed table, no branch). Slow. Tag compare via `ct::eq`. Tag is verified before any decryption; on failure the buffer is untouched. Nonce uniqueness is the caller's. |
+| GCM (`gcm.rs`) | AES as above, four counter blocks per pass; GHASH is a constant-time GF(2^128) multiply from 64-bit carry-less products (integer multiplications over operands masked to every fourth bit, Karatsuba, bit reversal for the high half, fixed shift-and-xor reduction; the `BearSSL` `ghash_ctmul64` technique). No H-indexed table, no branch. It assumes the CPU's 64-bit multiplier is operand-independent in time (true of current x86-64 and AArch64 cores; not guaranteed by Rust). Tag compare via `ct::eq`. Tag is verified before any decryption; on failure the buffer is untouched. Nonce uniqueness is the caller's. |
 | ChaCha20/Poly1305 (`chacha.rs`) | ChaCha20: 32-bit add/rotate/xor only. Poly1305: 26-bit limbs, u64 products, masked final reduction; no branch or index on secrets. Tag compare constant-time; tag verified before decryption. |
 | Wiping | `ct::zeroize` is best effort (`fill(0)` plus `black_box`); without `unsafe` there is no volatile write. Keys, round keys and the Poly1305 state are wiped on drop. |
 | Debug and errors | Types holding keys print `<redacted>`; `Error` holds only static strings. Authentication failure and bad tag length use the same `Invalid` error class. |
@@ -83,6 +83,12 @@ NIST: the `nist_*` tools (`nist_info`, `nist_search`, `nist_cite`) all returned 
 All caught: AES S-box affine constant; `InvMixColumns` coefficient; CBC chaining; padding-byte check removed; GHASH
 reduction polynomial; GCM tag verification skipped; ChaCha rotation 7 to 8; Poly1305 `c*5` reduction; ChaCha-AEAD AAD
 dropped from the MAC; `ct_eq` ignoring the last byte.
+
+Backend change (bitsliced AES, carry-less GHASH), each caught by `tests/aes_speed.rs`, `tests/aes.rs`, `tests/gcm.rs`
+or the unit tests: S-box affine constant; plane `xtime` term; `InvMixColumns` pre-step removed; ShiftRows row-2 mask;
+inversion chain exponent; bit-matrix transpose mask; GHASH reduction shift; Karatsuba middle term; carry-less high
+half shift; CTR counter increment; carry-less operand mask. Differential reference: `tests/aes_speed.rs` holds the
+previous per-byte S-box and bit-serial GHASH as a slow reference (random keys, all three key sizes, lengths 0..=300).
 
 ## Not tested
 
