@@ -7,7 +7,7 @@ in as data. None is a specification vector.
 
 | Where | What | How it was produced | Status |
 |---|---|---|---|
-| `tests/hash.rs` `oracle` tables | boundary-length digests, SHA-512/224 and SHA-512/256 | Python 3 `hashlib` | oracle; FIPS 180-4 itself unread |
+| `tests/hash.rs` `oracle` tables | boundary-length digests, SHA-512/224 and SHA-512/256 | Python 3 `hashlib` | oracle; FIPS 180-4 read from the corpus file (see nist-a.md), operator glyphs unreadable |
 | `tests/prf.rs` `PRF` table | TLS 1.2 PRF outputs (no RFC vector exists) | independent `P_hash` in Python `hmac` | oracle |
 | `tests/aes.rs` appendix C test | FIPS 197 (2001) Appendix C | OpenSSL (Python `cryptography`) cross-check | unverified source; row says so |
 | `tests/gcm.rs` `GCM_CASES` | McGrew-Viega cases 1 to 4 and 13 to 16 | inputs typed from memory, outputs by OpenSSL | unverified source; open row `gcm::gcm_published_vectors` replaces |
