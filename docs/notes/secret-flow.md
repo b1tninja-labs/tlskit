@@ -414,6 +414,10 @@ Table lookups: none. `Backend::BitslicedConstantTime` matches the code. Early re
 | `resume::Secret`, `Ticket13`, `Session12`, `MemorySessionStore` | PSK, main secret, ticket | wiped on drop; the store matches on server name and session id with `eq_ignore_ascii_case` and `==` | yes | the keys of the store are public (server name, session id); the store is client side |
 | `tls12_resume` | main secret | `master_array`, `derive_key_block`, `finished_verify_data`; every `master` copy zeroised | no | R4 for the replaced `expected_server_finished` |
 | `dtls_cookie::CookieGenerator` | the cookie secret | `Hmac::mac(secret, ..)` over a canonical encoding; `verify` computes up to four candidates (two buckets, current and previous secret) and ORs the `ct::eq` results with `\|=` (no short circuit) | `if let Ok(..)` on an address length (public) | all candidates are always computed; the secrets are wiped on drop and on `rotate` |
+| `dtls_server::Server` | the cookie secret (inside `CookieGenerator`), the master secret and keys (inside `ServerHandshake`) | no comparison of its own: the cookie goes through `CookieGenerator::verify` and the client Finished through the `tls12_server` `ct::eq`; every branch is on public header fields (record version, epoch, content type, message type, `message_seq`, phase), the client address and the clock; the epoch-0 sequence number is public | no | reviewed against the questions below with no finding; the cookie `respond` path is stateless and its answer (HelloVerifyRequest or proceed) is the verdict, as for `dtls_cookie` |
+| `tls12_server_resume::SessionCache12` lookups | the session id (a public identifier sent in the clear) and the cached main secret | `iter().find(\|e\| e.id == id)`, `any`, `retain` on the id | early exit on the id, which is public; the main secret is only copied out | not a finding: the id alone resumes nothing, since the abbreviated handshake needs the main secret for both Finished values (`tls12_server` `ct::eq`); the cached `master` is zeroised on drop |
+| `tls12_server_resume` ticket sealing and opening | the ticket key, the main secret in the ticket plaintext | `TicketKey::seal`/`open` (AEAD, `ct::zeroize` of the plaintext copies); `Found::decode` branches on the version and `ems` octets only after the AEAD authenticated them | `open` returns `Option`, a public verdict | reviewed, no finding |
+| `tls13_server_resume` ticket and binder | the ticket key, the resumption PSK | `open` (AEAD) then `decode`; the binder is checked by `resume::verify_psk_binder` (`ct::eq`) for the one chosen identity; the PSK and plaintext copies are zeroised | the binder verdict | reviewed, no finding; the identity index and the age window are public values |
 | `sigverify` | none (public key, content, signature) | scheme classification, hashing, `rsa`/`ecdsa` verify | yes | public values only |
 | `tls12_server::premaster` (RSA key transport) | the decrypted premaster | `fallback = version \|\| random`, `decrypt_pkcs1_v15_fixed`, then the two version octets overwritten | no branch on the plaintext | the 1.2 construction of RFC 5246 section 7.4.7.1 (first form); RSA key exchange is itself off by default (decision D9) |
 | `tls12_server::premaster` (ECDHE) | the ephemeral secret | `x25519::diffie_hellman`, `p256::ecdh`, `p384::ecdh` | the all-zero and identity checks reject only | |
@@ -476,6 +480,7 @@ see a new `==` on a secret in an `engine` file.
 | `src/ct.rs` | secret | 10 | 0 |
 | `src/dtls.rs` | engine | - | 0 |
 | `src/dtls_cookie.rs` | engine | - | 1 |
+| `src/dtls_server.rs` | engine | - | 0 |
 | `src/dtls_frag.rs` | public | - | 0 |
 | `src/dtls_timer.rs` | public | - | 0 |
 | `src/ecdsa.rs` | secret | 35 | 0 |
@@ -506,12 +511,14 @@ see a new `==` on a secret in an `engine` file.
 | `src/tls12_msg.rs` | public | - | 0 |
 | `src/tls12_resume.rs` | engine | - | 0 |
 | `src/tls12_server.rs` | engine | - | 1 |
+| `src/tls12_server_resume.rs` | engine | - | 0 |
 | `src/tls13.rs` | engine | - | 1 |
 | `src/tls13_client.rs` | engine | - | 0 |
 | `src/tls13_keys.rs` | engine | - | 0 |
 | `src/tls13_msg.rs` | public | - | 0 |
 | `src/tls13_resume.rs` | engine | - | 0 |
 | `src/tls13_server.rs` | engine | - | 2 |
+| `src/tls13_server_resume.rs` | engine | - | 0 |
 | `src/weier.rs` | secret | 27 | 0 |
 | `src/wire.rs` | public | - | 0 |
 | `src/x25519.rs` | secret | 2 | 0 |
