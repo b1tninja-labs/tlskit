@@ -239,7 +239,7 @@ workspace=true"
             let p = e.path();
             let name = e.file_name().to_string_lossy().into_owned();
             if p.is_dir() {
-                if name != "target" && name != ".git" && name != "data" {
+                if name != "target" && !name.starts_with('.') && name != "data" {
                     stack.push(p);
                 }
             } else if p.extension().is_some_and(|x| x == "rs") {
