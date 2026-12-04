@@ -1,8 +1,8 @@
 # tlskit: TLS and DTLS, built from the specifications
 
-Status (2026-12-04): **the clients are built; DTLS is in parts.** The TLS 1.3 and TLS 1.2 clients, their front end
+Status (2026-12-04): **the clients are built, including the DTLS 1.2 client; the servers are TLS test peers only.** The TLS 1.3 and TLS 1.2 clients, their front end
 (`tls`), the record layer, resumption, the exporter, the signature helper and the TLS 1.3 and TLS 1.2 server test peers
-are built and tested. The DTLS 1.2 client handshake engine and the DTLS server are not. `ROADMAP.md` is the authority
+are built and tested. The DTLS 1.2 client engine is built on its parts; the DTLS server is not. `ROADMAP.md` is the authority
 on what is built; the Ladder section below says where each rung stands, and `README.md` and `docs/layout.md` list the
 modules.
 
@@ -74,13 +74,12 @@ The state below is as of this revision; the rows are the authority.
    and M4).
 4. **M3 TLS 1.2 client** and **M4 TLS 1.3 client** (merged): both over the record layer, the RFC 8448 traces reproduced
    byte for byte, HelloRetryRequest, KeyUpdate, CBC-HMAC opt-in.
-5. **M5 DTLS 1.2 client** (parts merged, engine open): the handshake framing and reassembly (`dtls_frag`), the cookie
-   exchange (`dtls_cookie`) and the retransmission timer (`dtls_timer`) are done. Open: the client handshake engine
-   itself, retransmission driven by its deadline, the datagram limit, DTLS alerts, and the explicit
-   "DTLS 1.0 and 1.3 are not offered" rows.
+5. **M5 DTLS 1.2 client** (merged): the handshake framing and reassembly (`dtls_frag`), the cookie exchange
+   (`dtls_cookie`), the retransmission timer (`dtls_timer`) and the client engine `dtls` (datagram limit, retransmission
+   by deadline, DTLS alerts; DTLS 1.0 and 1.3 are not offered). AEAD ECDHE suites only; no DTLS resumption.
 6. **M6 Exporter and resumption** (merged): the exporter and channel bindings, TLS 1.3 PSK resumption and TLS 1.2
    abbreviated handshakes, the session store.
-7. **M7 Server roles and the loopback suite** (TLS servers merged as test peers, loopback open): `tls13_server` and
+7. **M7 Server roles and the loopback suite** (TLS servers merged as test peers; DTLS server and loopback open): `tls13_server` and
    `tls12_server` exist. Open: the DTLS 1.2 server, and the loopback rows that run the crate's own client against its own
    server (`tests/loopback.rs`) for TLS 1.3, TLS 1.2 and DTLS across a lossy channel.
 8. **M8 Hardening** (partly done): the decoder and engine mutation sweeps for the clients, the redaction check
@@ -89,12 +88,12 @@ The state below is as of this revision; the rows are the authority.
 9. **M9 Consumer needs (`rdpkit`)** (mostly done, `docs/integration.md`): the front end `tls`, the policy value, the
    extended main secret setting, deferred verdicts, one record per write, the final flight as one buffer, truncation
    and alert events, the failing random source. Open: per-connection resumption switch-off in the front end, and the
-   three DTLS rows (a 1132-octet datagram limit, caller timer settings, datagram-shaped output) that wait for the DTLS
-   engine.
+   three DTLS rows (a 1132-octet datagram limit, caller timer settings, datagram-shaped output), which the DTLS client
+   now has to be shown to meet.
 
-What remains, in order: the DTLS 1.2 client engine, then the DTLS server, then the loopback rows, then the M8 and M9
-leftovers that depend on them. The two decisions still owner-held are D6 (how much side-channel assurance beyond review)
-and D3 (whether the server roles become supported API or stay test peers).
+What remains, in order: the DTLS 1.2 server, then the loopback rows, then the M8 and M9 leftovers that depend on them. The two decisions still
+owner-held are D6 (how much side-channel assurance beyond review) and D3 (whether the server roles become supported
+API or stay test peers).
 
 ## Test strategy
 

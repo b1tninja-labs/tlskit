@@ -4,13 +4,14 @@ How a caller uses the client engines. Every code block below is compiled and run
 (`src/lib.rs` includes this file under `cfg(doctest)`), so an example that stops matching the API fails the build.
 What is built and what is not is decided by `ROADMAP.md`; this file only describes the call pattern.
 
-There are three client types and they share one shape:
+There are four client types. The three stream clients share one shape; the DTLS client has its own (section 8):
 
 | Type | Use it for |
 |---|---|
 | `tlskit::tls::Client` | The front end: offers TLS 1.3 and TLS 1.2 in one `ClientHello` and continues as whichever the server picks. One validated `tls::Config`, one fallible `tls::Random`. |
 | `tlskit::tls13::Client` | TLS 1.3 only, with the engine's own `tls13::Config` and `ClientInputs` (the randomness you draw yourself). Also has resumption and the exporter. |
 | `tlskit::tls12::Client` | TLS 1.2 only, with `tls12::Config` and an infallible `tls12::Random`. Also has resumption and the exporter. |
+| `tlskit::dtls::Client` | DTLS 1.2 over datagrams (section 8): a different call pattern, with the time passed on every call. |
 
 Each is **sans-I/O**: it owns no socket, no clock and no entropy source. Your code moves octets.
 
@@ -160,8 +161,8 @@ There is no entropy source in the crate and no clock; the caller supplies both.
   (client random, legacy session id, one secret per key-share group), which you draw once per connection. Use a
   cryptographically secure source, and never reuse a `ClientInputs`.
 * **Time.** The TLS engines need no clock to handshake: certificate validity is the Authenticator's business. Time
-  enters only for resumption, as `now_ms` on one monotonic scale of your choosing (section 7), and for the DTLS
-  retransmission timer (`dtls_timer`), which is built as a clock-free component but not yet wired into a DTLS engine.
+  enters for resumption, as `now_ms` on one monotonic scale of your choosing (section 7), and for the DTLS client,
+  which takes `now_ms` on every call (section 8).
 
 ## 3. The Authenticator contract
 
@@ -389,7 +390,74 @@ fn main() {
 }
 ```
 
-## 8. What is not provided
+## 8. DTLS 1.2: datagrams, time and deadlines
+
+`tlskit::dtls::Client` is sans-I/O in the same way but works on whole datagrams and needs the time. There is no clock in
+the crate: pass `now_ms`, a monotonic count of milliseconds, to `new` and to every `handle_datagram` and
+`handle_timeout`.
+
+* `poll_transmit()` returns one datagram at a time, each at most `Config::pmtu` octets (default 1200; at least
+  `dtls::MIN_PMTU`), until `None`. Send each as one UDP datagram. Handshake messages are fragmented to fit.
+* `handle_datagram(now_ms, datagram)` takes **exactly one** received datagram. Records that do not authenticate, are
+  replays, or belong to an epoch that is gone are discarded silently (they are not errors, so an attacker cannot end
+  the handshake with junk); an `Err` means the association failed, with its fatal alert already queued.
+* `next_deadline()` says when `handle_timeout(now_ms)` must be called. Calling it earlier does nothing; calling it at
+  the deadline retransmits the last flight (sealed afresh) and backs off; when the retransmission budget is spent it
+  returns an `Error` and the handshake has failed. The timer values are `Config::timer`.
+* Events are `HandshakeComplete`, `ApplicationData` (one record per datagram), `Alert(Alert)` and `Closed`.
+  `send_application_data` is one record in one datagram.
+
+```rust
+use tlskit::Alert;
+use tlskit::auth::{Authenticator, ServerAuth, Verdict};
+use tlskit::dtls::{Client, Config};
+use tlskit::tls12::Random;
+
+struct DemoRandom(u8);
+impl Random for DemoRandom {
+    fn fill(&mut self, out: &mut [u8]) {
+        for b in out {
+            self.0 = self.0.wrapping_mul(37).wrapping_add(11);
+            *b = self.0;
+        }
+    }
+}
+
+struct Refuse;
+impl Authenticator for Refuse {
+    fn authenticate_server(&mut self, _: &ServerAuth<'_>) -> Verdict {
+        Verdict::Reject(Alert::BadCertificate)
+    }
+}
+
+fn main() -> tlskit::Result<()> {
+    let now = 10_000; // the caller's clock, milliseconds
+    let mut client = Client::new(Config::default(), Box::new(DemoRandom(1)), Refuse, now)?;
+
+    // Flight 1, the ClientHello, is one datagram no larger than the path MTU setting.
+    let hello = client.poll_transmit().expect("flight 1");
+    assert!(hello.len() <= 1200);
+    assert!(client.poll_transmit().is_none());
+
+    // The engine reports when it wants to be called again; the caller arms its own timer.
+    let deadline = client.next_deadline().expect("the retransmission timer runs");
+    assert!(deadline > now);
+
+    client.handle_timeout(deadline - 1)?; // too early: nothing happens
+    assert!(client.poll_transmit().is_none());
+
+    client.handle_timeout(deadline)?; // the flight is sent again, and the timer backs off
+    assert!(client.poll_transmit().is_some());
+    assert!(client.next_deadline().expect("still running") > deadline);
+
+    // A datagram of junk is discarded silently: not an error, and nothing is sent in answer.
+    client.handle_datagram(deadline + 1, &[0xff; 40])?;
+    assert!(client.poll_transmit().is_none());
+    Ok(())
+}
+```
+
+## 9. What is not provided
 
 * **No X.509.** No certificate parser, path validation, name matching, revocation or trust store. That is your
   Authenticator.
@@ -400,9 +468,9 @@ fn main() {
   `tls13::Config::certificate_request`); post-handshake authentication is not offered.
 * **No renegotiation**, no compression, no TLS 1.0 or 1.1, no finite-field Diffie-Hellman, and RSA key transport only
   behind an explicit flag.
-* **DTLS is not yet a handshake engine.** The DTLS 1.2 record layer, the handshake framing and reassembly
-  (`dtls_frag`), the cookie logic (`dtls_cookie`) and the retransmission timer state machine (`dtls_timer`) exist as
-  parts; the client handshake engine and the DTLS server are open rows in `ROADMAP.md` (M5, M7, M9).
+* **No DTLS server, no DTLS resumption.** The DTLS 1.2 client exists (section 8); the DTLS server, and the loopback of
+  the crate's own DTLS client against it over a lossy channel, are open rows in `ROADMAP.md` (M7, M8). The DTLS client
+  offers AEAD ECDHE suites only (no CBC), and no DTLS 1.0 or 1.3.
 * **The server roles are test peers**, not hardened for internet exposure (decision D3): `tls13::Server` and
   `tls12_server::Server`.
 * **No interoperability claim.** The crate agrees with the specifications and with itself; no OpenSSL, rustls or

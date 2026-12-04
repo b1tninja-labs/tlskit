@@ -10,9 +10,9 @@
 //! Clients for TLS 1.3 and TLS 1.2 (`tls` is the one front end for both, `tls13::Client` and `tls12::Client` are the
 //! engines) over the record layer, with session resumption, the keying material exporter, and a signature helper for
 //! an `Authenticator`. `tls13_server` and `tls12_server` are **test peers**, not hardened for internet exposure.
-//! DTLS 1.2 exists as parts only (records with epochs and a replay window, handshake framing and reassembly, the
-//! cookie logic, the retransmission timer state machine): the DTLS client handshake engine and the DTLS server are not
-//! built, and `dtls` is a placeholder. `ROADMAP.md` is the authority on every row; `docs/usage.md` shows how to drive
+//! DTLS 1.2: the client engine `dtls` (datagrams in and out, the caller's clock on every call, retransmission by
+//! deadline) over the DTLS record layer, handshake framing and reassembly, the cookie logic and the retransmission
+//! timer state machine; the DTLS server is not built. `ROADMAP.md` is the authority on every row; `docs/usage.md` shows how to drive
 //! a client, with examples that `cargo test` compiles and runs.
 //!
 //! Not provided: X.509, I/O, randomness, a clock, 0-RTT, client certificates, renegotiation.
@@ -32,7 +32,7 @@
 //! | Client front end | `tls` (one client for TLS 1.3 and TLS 1.2, one validated `Config`, one fallible `Random`) |
 //! | Handshake engines | `tls13` (client, over handshake messages and over records), `tls12` (client), `tls12_msg` (TLS 1.2 message codecs) |
 //! | Server test peers | `tls13_server`, `tls12_server` |
-//! | DTLS 1.2 parts | `dtls` (placeholder: the client engine is not built), `dtls_frag`, `dtls_cookie`, `dtls_timer` |
+//! | DTLS 1.2 | `dtls` (client engine over datagrams), `dtls_frag`, `dtls_cookie`, `dtls_timer` |
 //! | Policy and extras | `auth` (the `Authenticator` trait), `resume` (tickets, sessions, the store), `exporter` |
 //!
 //! `Error`, `Alert` and `Result` are re-exported at the root.

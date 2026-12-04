@@ -20,16 +20,17 @@ summarises it; if they disagree, the matrix is right.
   `rsa` (verify; PKCS#1 v1.5 encryption and decryption only for the flagged RSA key exchange), `x25519`, `p256`, `p384`,
   `ecdsa`, and `sigverify` (the signature check an `Authenticator` calls). Support: `wire`, `error`, `auth`.
 - Server roles, as **test peers** and not hardened for internet exposure: `tls13_server`, `tls12_server`.
-- DTLS 1.2 parts: `dtls_frag` (handshake framing and reassembly), `dtls_cookie` (the stateless cookie), `dtls_timer`
-  (the retransmission state machine, clock-free).
+- DTLS 1.2 client (`dtls`): one datagram in, datagrams out, the caller's clock on every call, retransmission by
+  deadline, over its parts `dtls_frag` (handshake framing and reassembly), `dtls_cookie` (the cookie exchange) and
+  `dtls_timer` (the retransmission state machine, clock-free). AEAD ECDHE suites only; no resumption.
 
 **Not built yet** (open rows)
 
-- The DTLS 1.2 client handshake engine and the DTLS server (`dtls` is a placeholder), with the datagram limit, alert
-  handling and retransmission wiring that depend on them; the DTLS loopback.
+- The DTLS 1.2 server, and the DTLS loopback of the crate's own client against it over a lossy channel.
 - The loopback rows of the crate's own client against its own server, which are stubs in `tests/loopback.rs`.
 - M8 and M9 leftovers: the written side-channel review, the secret-operation timing evidence, mutation sweeps of the
-  DTLS and server engines, per-connection resumption switch-off in the `tls` front end, and the rejection row of
+  DTLS client and the server engines, the three M9 DTLS rows (a 1132-octet datagram limit, caller timer settings,
+  datagram-shaped output), per-connection resumption switch-off in the `tls` front end, and the rejection row of
   `auth`.
 
 **Not provided, by design:** X.509 (certificate parsing and validation belong to the caller's `Authenticator`), I/O,
@@ -54,7 +55,7 @@ The crate is not published (`publish = false`).
 | Client front end | `tls` |
 | Handshake engines | `tls13`, `tls12`, `tls12_msg` |
 | Server test peers | `tls13_server`, `tls12_server` |
-| DTLS 1.2 parts | `dtls` (placeholder), `dtls_frag`, `dtls_cookie`, `dtls_timer` |
+| DTLS 1.2 | `dtls` (client), `dtls_frag`, `dtls_cookie`, `dtls_timer` |
 | Policy and extras | `auth`, `resume`, `exporter` |
 
 ## Develop

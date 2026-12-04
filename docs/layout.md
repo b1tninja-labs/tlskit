@@ -28,7 +28,7 @@ Every `pub mod` of `src/lib.rs` is in the table (`tests/docs_sync.rs` fails when
 | Client front end | `tls` (one client for TLS 1.3 and TLS 1.2) |
 | Handshake engines | `tls13` (client over messages and over records), `tls12` (client), `tls12_msg` (TLS 1.2 message codecs) |
 | Server test peers | `tls13_server`, `tls12_server` (not hardened for internet exposure, decision D3) |
-| DTLS 1.2 parts | `dtls` (placeholder: the client engine is not built), `dtls_frag`, `dtls_cookie`, `dtls_timer` |
+| DTLS 1.2 | `dtls` (client engine over datagrams), `dtls_frag`, `dtls_cookie`, `dtls_timer` |
 | Policy and extras | `auth`, `resume`, `exporter` |
 
 Dependencies point down the table: an engine may use the record layer and the primitives; a primitive never uses an
