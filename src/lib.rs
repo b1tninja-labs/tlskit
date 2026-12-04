@@ -7,7 +7,7 @@
 //!
 //! # Planned modules
 //!
-//! Declared so far: `ct`, `hash`, `hkdf`, `hmac`, `prf`, `sha1`, `sha2`. Each further module lands with its own `pub mod` line (see `docs/layout.md`, "Adding a module").
+//! Declared so far: `aead`, `aes`, `cbc`, `chacha`, `ct`, `error`, `gcm`, `hash`, `hkdf`, `hmac`, `prf`, `sha1`, `sha2`. Each further module lands with its own `pub mod` line (see `docs/layout.md`, "Adding a module").
 //!
 //! | Layer | Modules |
 //! |---|---|
@@ -25,8 +25,13 @@
 
 extern crate alloc;
 
+pub mod aead;
+pub mod aes;
+pub mod cbc;
+pub mod chacha;
 pub mod ct;
 pub mod error;
+pub mod gcm;
 pub mod hash;
 pub mod hkdf;
 pub mod hmac;

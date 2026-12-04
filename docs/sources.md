@@ -70,3 +70,14 @@ otherwise. Calls issued in parallel errored where the same call alone worked; `r
 - RFC 6347 (DTLS 1.2) is OBSOLETE, obsoleted by RFC 9147, which specifies DTLS 1.3 only. No current document
   defines DTLS 1.2; the crate reads RFC 6347 for it and says so. Owner-visible, because RDP uses DTLS 1.2.
 - RFC 5746 (renegotiation_info) is current.
+
+## Symmetric-cipher sources (merge of `aead`, 2026-12-04)
+
+- The `nist_*` tools errored in the agent's session, so FIPS 197, SP 800-38A and SP 800-38D were read as text files
+  under `D:/reference/nist/corpus` (paths in `docs/notes/aead.md`). There is **no `cite:` line** for them.
+- RFC 8439 vectors (§2.1.1 to §2.8.2, Appendix A.1, A.3 to A.5) were read through `rfc_read` with cite lines in
+  `docs/notes/aead.md`. Appendix A.2 was not read.
+- **Unverified source:** the FIPS 197 Appendix C vectors (2001 edition) and the AES-GCM test cases (McGrew-Viega
+  cases 1 to 4, 13 to 16) were typed from memory; their expected outputs were produced once with OpenSSL (Python
+  `cryptography`) as an oracle, outside the repository. No test depends on Python or OpenSSL at run time and the
+  crate has no such dependency. The ROADMAP row for `gcm::gcm_published_vectors` replaces them with a citable source.
