@@ -24,8 +24,8 @@ Everything below was read through the `primarysource` tools unless marked otherw
 | NIST SP 800-186 (Feb 2023) | pinned local text `D:\reference\nist\corpus\sp800-186.txt` | **no `cite:` line: `nist_search`, `nist_read`, `nist_info` and `nist_cite` returned "Error executing tool" with no message on 2026-12-04**, so section 3.2.1.3 (P-256, lines 756-815) and 3.2.1.4 (P-384, lines 817-880) were read from the pinned text with `sed` | p, n, a = -3, b, Gx, Gy, h = 1 |
 | NIST FIPS 186-5 (published 2023-02-03) | pinned local text `D:\reference\nist\corpus\fips186-5.txt`, same tool failure | none, as above; sections 6.4.1 (lines 1311-1367), 6.4.2 (1369-1411), A.2.2 (2435-2484) read from the file | ECDSA sign and verify steps, key generation by rejection sampling |
 
-When the `nist_*` server answers again, re-run `nist_cite` for SP 800-186 §3.2.1.3 and §3.2.1.4 and FIPS 186-5 §6.4.1,
-§6.4.2, §A.2.2 and paste the `cite:` lines here. The curve constants are also exercised by every vector (a wrong digit
+The `nist_read` and `nist_cite` tools answered on 2026-12-04 (later in the day); `nist_search` still fails (index schema).
+The cite lines and the digit-by-digit comparison are in `docs/notes/nist-b.md`. The curve constants are also exercised by every vector (a wrong digit
 makes all public keys differ), so a transcription error would be caught by tests, not only by reading.
 
 Not read, so **unverified**:

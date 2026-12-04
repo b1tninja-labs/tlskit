@@ -275,13 +275,15 @@ macro_rules! nist_curve_api {
                 Ok(Self(out))
             }
 
-            /// Key generation by rejection sampling (FIPS 186-5 A.2.2): the caller supplies
+            /// Key generation by rejection sampling (FIPS 186-5 A.2.2, which converts by the discard method of A.4.2 so
+            /// that `d = x + 1` for `x` in `[0, n-2]`; this code instead takes the octets as `d` and accepts `[1, n-1]`,
+            /// an equivalent-distribution process with a different mapping): the caller supplies
             /// [`SCALAR_LEN`] octets from a cryptographically secure source, and this crate has no source of
             /// its own. The octets are used as the key when they fall in `[1, n - 1]`.
             ///
             /// # Errors
             ///
-            /// [`Error::Invalid`] when the octets are out of range (probability about 2^-32); the caller
+            /// [`Error::Invalid`] when the octets are out of range (about 2^-32 for P-256, about 2^-194 for P-384); the caller
             /// draws fresh octets and calls again. Never reuse rejected octets.
             pub fn from_random_octets(octets: &[u8]) -> Result<Self, Error> {
                 Self::from_bytes(octets)
