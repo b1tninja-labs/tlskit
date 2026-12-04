@@ -78,7 +78,9 @@ strict provenance forbids). A failure here is a failure of the job: it means a d
 Job `release-tests`: `cargo test --release`, then the same with `RUSTFLAGS="-C overflow-checks=on"`. The first runs the
 tests that are skipped or too slow in debug (including the X25519 million-iteration vector that `ci.yml` also runs) and
 checks the optimised build behaves like the debug one; the second keeps arithmetic overflow detection in an optimised
-build. Both fail the job when a test fails.
+build. Both fail the job when a test fails. Cost: on the development machine the plain release run took roughly
+ten minutes and the overflow-checked run over an hour (the million-iteration X25519 vector is the slow part), so the
+job limit is 240 minutes; if it is still hit, split the second run into its own job or skip that one vector there.
 
 Job `timing`: builds `tests/timing.rs` (a compile error fails the job), runs its three ignored tests with
 `--ignored --nocapture --test-threads=1`, keeps the output as the artifact `timing`, and writes the ratio lines to the

@@ -13,7 +13,9 @@ env:
 jobs:
   release-tests:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    # The two runs together took well over an hour on a loaded development machine; the overflow-checked
+    # million-iteration X25519 vector is the slow part.
+    timeout-minutes: 240
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
