@@ -55,7 +55,7 @@ The crate is not published (`publish = false`).
 | Client front end | `tls` |
 | Handshake engines | `tls13`, `tls12`, `tls12_msg` |
 | Server test peers | `tls13_server`, `tls12_server` |
-| DTLS 1.2 | `dtls` (client), `dtls_frag`, `dtls_cookie`, `dtls_timer` |
+| DTLS 1.2 | `dtls` (client), `dtls_server` (test peer), `dtls_frag`, `dtls_cookie`, `dtls_timer` |
 | Policy and extras | `auth`, `resume`, `exporter` |
 
 ## Develop
