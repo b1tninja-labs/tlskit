@@ -3,7 +3,8 @@
 Branch `facade`. New: `src/tls.rs`, `tests/tls_facade.rs`, `tests/facade_support/mod.rs`, this note. Filled in
 `tests/rdp_needs.rs`: `client_negotiates_tls12_or_tls13`, `offer_policy_is_caller_supplied`,
 `extended_main_secret_policy_and_report`, `sni_absent_for_ip_literal_and_alpn_optional`,
-`random_source_failure_is_an_error`, `input_split_at_every_octet` (rows `[ok]`). `resumption_disabled_per_connection`
+`random_source_failure_is_an_error` (rows `[ok]`). The input slicing row was filled on `main` at engine level; the front end's own
+check is `tls_facade::the_front_end_is_indifferent_to_input_slicing`. `resumption_disabled_per_connection`
 stays an ignored stub and its row `[open]`: the flag exists, but the resumption itself is `resume12` and `resume13`.
 
 ## Design
