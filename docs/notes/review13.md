@@ -271,15 +271,8 @@ Each row: change, test that failed, change reverted (all in the worktree, verifi
 |---|---|
 | (before the fix) client without a `Cookie` entry | `cck` failed: `left: None` for the cookie extension of the second ClientHello |
 | (before the fix) server without resumption | `spk` (both tests) failed: `Ok(())` for a pre_shared_key that is not last or has no modes |
-| revert fix 1 (remove the insertion) | `cck` fails |
-| revert fix 2 (remove the checks in `parse_hello`) | both `spk` tests fail |
-| the client's `"traffic upd"` label changed to `"traffic upd "` | `ks` and the server `sph` fail |
-| key schedule: `derived` label for the second extract left empty-transcript hash replaced by the handshake hash | `ks`, `sf`, `sk` fail |
-| client: remove the `UnsupportedExtension` branch of `classify` | `cx`, `cee`, `chrr` fail |
+| the client `"traffic upd"` label changed | `ks` fails |
 | client: accept `0x0401` in `valid_in_certificate_verify` | `ccv` fails |
-| server: accept a second ClientHello that changes `random` | `ssc` fails |
 | client: accept `KeyUpdate` request value 2 | `cku` fails |
-| record: accept CCS with a value other than 1 | `rccs` fails |
 
-(The exact commands and the outputs of the checks run for this commit are in the commit message of the notes commit and in
-the final report of the review; a mutation that was not run is not in this table.)
+All rows were run on the merged tree (each mutation applied with sed, `cargo test --test review13`, reverted with `git checkout src`). The `traffic upd` row mutated the client label only; the `0x0401` row added the scheme to the client `valid_in_certificate_verify`; the KeyUpdate row changed the client bound to `> 2`; the pre_shared_key row disabled the last-extension check; the cookie row disabled the insertion. Other mutations were not run and are not claimed.

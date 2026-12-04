@@ -1767,8 +1767,7 @@ fn second_client_hello_checks() {
     // refused (RFC 9846 4.3.9, found by docs/notes/review13.md).
     let (mut s, _, mut ch2, _) = after_retry(None);
     ch2.exts.push((21, vec![0; 100]));
-    s.handle_message(&ch2.encode())
-        .expect("padding may change");
+    s.handle_message(&ch2.encode()).expect("padding may change");
     let (mut s, _, mut ch2, _) = after_retry(None);
     ch2.exts.push((41, vec![1, 2, 3]));
     assert_eq!(
