@@ -3182,7 +3182,7 @@ fn server_resumes_by_id_and_the_abbreviated_flight_matches_the_rfc() {
 }
 
 #[test]
-#[ignore = "known defect: a session cached for one server_name is resumed for another (RFC 6066 section 3, MUST NOT)"]
+#[ignore = "not implemented: known defect: a session cached for one server_name is resumed for another (RFC 6066 section 3, MUST NOT)"]
 fn server_does_not_resume_a_session_for_a_different_server_name() {
     let cache = SessionCache12::new(4);
     let ch1 = ch_msg(

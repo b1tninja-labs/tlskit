@@ -91,6 +91,7 @@ kept in step with the directory:
 - `tls12.md`: the TLS 1.2 client engine and message codecs (`tls12`, `tls12_msg`).
 - `tls12-server.md`: the TLS 1.2 server as a test peer (`tls12_server`).
 - `tls12_resume.md`: TLS 1.2 resumption and the exporter in the client engine (`tls12`, a child module).
+- `review12.md`: independent review of the TLS 1.2 engines against the RFC text (`tests/review12.rs`).
 - `tls13.md`: the TLS 1.3 client engine (`tls13`): sources read, decisions, mutation checks.
 - `tls13-server.md`: the TLS 1.3 server role as a test peer (`tls13_server`): sources read, decisions, mutation checks.
 - `loopback.md`: server-side resumption of the test-peer servers and the loopback rows: sources read, decisions, mutation table.
