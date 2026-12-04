@@ -221,3 +221,9 @@ RFC 9846 §5, §5.1 to §5.5, §7.2, §7.3, §4.7.3, appendix B.4, appendix E.4,
 nonce rules: RFC 5288 §3, RFC 7905 §2, RFC 5289 §3 (read), RFC 8422 §6 (the table lines only, through `rfc_grep`). Vectors: RFC 8448
 §3 (lines 154 to 871, read; both errata on file read and irrelevant to records). Not read: RFC 5246 appendices A.6 and E and
 §7.2.2, RFC 9147, RFC 8449. `cite:` lines are in `docs/notes/record.md`.
+
+## TLS 1.3 server role (branch `server13`, `docs/notes/tls13-server.md`)
+
+- Read through `rfc_read` (RFC 9846 is current, PROPOSED STANDARD): §4.2.1 to §4.2.4, §4.3 (the extension table), §4.3.1, §4.3.2, §4.3.3, §4.3.7, §4.3.8, §4.3.9, §4.3.10, §4.4.1, §4.5.1, §4.5.2, §4.5.3, §4.7.3, §9.2, Appendix A.2 and E.4; RFC 7301 §3; RFC 6066 §3; RFC 8448 §2 (the RSA private key).
+- Not read: RFC 9846 §4.3.11 (so a `pre_shared_key` offer is ignored without parsing it and its position is not enforced), §4.3.4 to §4.3.6, §4.4.2 (no CertificateRequest is sent), §4.6, §8.
+- Cite lines are in `docs/notes/tls13-server.md`.

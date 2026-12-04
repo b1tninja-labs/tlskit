@@ -1639,15 +1639,11 @@ fn key_update_is_answered_and_the_secrets_ratchet() {
     assert!(c.h.key_update(false).is_err());
 }
 
-// ------------------------------------------------------------------ not yet: the record adapter and the server
+// ------------------------------------------------------------------ not yet: finished and completion
 
 #[test]
 #[ignore = "not implemented: finished and completion"]
 fn finished_and_completion() {}
-
-#[test]
-#[ignore = "not implemented: server handshake"]
-fn server_handshake() {}
 
 // ------------------------------------------------------------------ the Client over the record layer
 
