@@ -27,7 +27,7 @@ summarises it; if they disagree, the matrix is right.
 **Not built yet** (open rows)
 
 - The DTLS 1.2 server, and the DTLS loopback of the crate's own client against it over a lossy channel.
-- The loopback rows of the crate's own client against its own server, which are stubs in `tests/loopback.rs`.
+- The DTLS loopback row in `tests/loopback.rs` (a stub); the TLS 1.3 and TLS 1.2 loopback rows, with server-side resumption, are built.
 - M8 and M9 leftovers: the written side-channel review, the secret-operation timing evidence, mutation sweeps of the
   DTLS client and the server engines, the three M9 DTLS rows (a 1132-octet datagram limit, caller timer settings,
   datagram-shaped output), per-connection resumption switch-off in the `tls` front end, and the rejection row of
