@@ -451,7 +451,7 @@ sha2!(
     64
 );
 sha2!(
-    /// A streaming SHA-512/224 state (FIPS 180-4, section 6.7).
+    /// A streaming SHA-512/224 state (FIPS 180-4, section 6.6).
     Sha512_224,
     Core512,
     IV512_224,

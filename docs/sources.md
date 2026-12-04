@@ -102,3 +102,10 @@ otherwise. Calls issued in parallel errored where the same call alone worked; `r
   `primarysource itu index X.690#2021-02`), RFC 3279 and RFC 5480 ECDSA sections, SEC 1. The strict-DER row says so.
 - From memory, validated only by tests: Renes-Costello-Batina formulas, X25519 low-order points. See `docs/notes/oracles.md`.
 - Not built: compressed points, P-521, X448, SPKI parsing, blinding, A.2.1 key generation with extra bits.
+
+## NIST FIPS 180-4 and FIPS 197 (read as corpus text, 2026-12-04)
+
+- The `nist_*` tools fail (`sections.sqlite` is index schema 1, the tool reads 2: a human must run `primarysource nist index`),
+  so there is no `cite:` line. The pinned text files under `D:\reference\nist\corpus` were read directly; file hashes and
+  the sections read are in `docs/notes/nist-a.md`. FIPS 180-4 is the August 2015 edition; FIPS 197 is the 2001 standard as
+  updated 2023-05-09 (FIPS 197-upd1). Re-run `nist_cite` for these sections when the index is rebuilt.

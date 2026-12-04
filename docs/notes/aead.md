@@ -39,8 +39,9 @@ NIST: the `nist_*` tools (`nist_info`, `nist_search`, `nist_cite`) all returned 
 **no `cite:` line exists for them**. Per `AGENTS.md` item 2 the pinned text was read directly from
 `D:\reference\nist\corpus\`:
 
-- `fips197.txt`: FIPS 197, "Published November 26, 2001; Updated May 9, 2023". Read: §4.2 (GF multiplication example
-  {57}•{83}, {57}•{13}), §5.1.1 Table 4 (the S-box; embedded in `aes::tests::sbox_matches_fips_197_table_4`), Appendix B
+- `fips197.txt`: FIPS 197, "Published November 26, 2001; Updated May 9, 2023". Read: §4.1 ({57} xor {83} = {d4}), §4.2
+  (GF multiplication example {57}•{13} = {fe}; **{57}•{83} = {c1} is not in this edition**, it is from the 2001 text and
+  only cross-checked by the unit test), §5.1.1 Table 4 (the S-box; embedded in `aes::tests::sbox_matches_fips_197_table_4`), Appendix B
   (cipher example). **Appendix C of this edition holds no vectors** (it points to a NIST website; the 2001 vectors were
   removed), so the 2001 Appendix C vectors used in `aes_fips197_appendix_c_2001_edition_unverified_source` are not read
   from the pinned text. They are cross-checked against OpenSSL through Python (key 00..0f/00..17/00..1f, plaintext
