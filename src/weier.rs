@@ -29,6 +29,20 @@ pub(crate) struct Proj<const N: usize> {
     pub(crate) z: [u64; N],
 }
 
+impl<const N: usize> crate::ct::Wipe for Proj<N> {
+    fn wipe(&mut self) {
+        crate::ct::zeroize_u64(&mut self.x);
+        crate::ct::zeroize_u64(&mut self.y);
+        crate::ct::zeroize_u64(&mut self.z);
+    }
+    #[cfg(test)]
+    fn is_zero(&self) -> bool {
+        [&self.x, &self.y, &self.z]
+            .iter()
+            .all(|l| l.iter().all(|&w| w == 0))
+    }
+}
+
 /// Curve constants. `fp` is the base field, `fnn` the field of scalars modulo the group order `n`.
 pub(crate) struct Curve<const N: usize> {
     pub(crate) fp: Field<N>,
@@ -300,8 +314,9 @@ impl<const N: usize> Curve<N> {
 /// `CURVE: Curve<$n>` and use the lengths given here.
 macro_rules! nist_curve_api {
     ($n:literal, $scalar_len:literal, $point_len:literal, $name:literal) => {
+        use crate::ct::Secret;
         use crate::error::Error;
-        use crate::mont::{limbs_from_be, limbs_to_be, lt_vartime, wipe};
+        use crate::mont::{SecretLimbs, limbs_from_be, limbs_to_be, lt, wipe};
 
         /// Length in octets of a private scalar, a coordinate and the ECDH shared secret.
         pub const SCALAR_LEN: usize = $scalar_len;
@@ -341,7 +356,7 @@ macro_rules! nist_curve_api {
                     return Err(Error::TooLong("private scalar"));
                 }
                 let d = limbs_from_be::<$n>(bytes);
-                if is_zero_bit(&d) == 1 || !lt_vartime(&d, CURVE.order()) {
+                if is_zero_bit(&d) == 1 || !lt(&d, CURVE.order()) {
                     return Err(Error::Invalid("private scalar outside [1, n-1]"));
                 }
                 let mut out = [0u8; SCALAR_LEN];
@@ -369,8 +384,9 @@ macro_rules! nist_curve_api {
                 self.0
             }
 
-            pub(crate) fn limbs(&self) -> [u64; $n] {
-                limbs_from_be::<$n>(&self.0)
+            /// The scalar as limbs, wiped when the returned guard drops.
+            pub(crate) fn limbs(&self) -> SecretLimbs<$n> {
+                Secret::new(limbs_from_be::<$n>(&self.0))
             }
 
             /// The matching public key `d * G`.
@@ -421,7 +437,7 @@ macro_rules! nist_curve_api {
                 }
                 let x = limbs_from_be::<$n>(&bytes[1..=SCALAR_LEN]);
                 let y = limbs_from_be::<$n>(&bytes[1 + SCALAR_LEN..]);
-                if !lt_vartime(&x, &CURVE.fp.m) || !lt_vartime(&y, &CURVE.fp.m) {
+                if !lt(&x, &CURVE.fp.m) || !lt(&y, &CURVE.fp.m) {
                     return Err(Error::Invalid("coordinate not below p"));
                 }
                 if !CURVE.on_curve(&CURVE.fp.to_mont(&x), &CURVE.fp.to_mont(&y)) {
@@ -480,13 +496,17 @@ macro_rules! nist_curve_api {
         /// [`Error::Invalid`] if the product is the identity (unreachable for validated inputs).
         pub fn ecdh(secret: &SecretKey, peer: &PublicKey) -> Result<SharedSecret, Error> {
             let (x, y) = peer.affine_mont();
-            let shared = CURVE.mul(&secret.limbs(), &CURVE.from_affine(&x, &y));
-            let Some((sx, _)) = CURVE.to_affine(&shared) else {
+            let shared = Secret::new(CURVE.mul(&secret.limbs(), &CURVE.from_affine(&x, &y)));
+            let Some((sx, sy)) = CURVE.to_affine(&shared) else {
                 return Err(Error::Invalid("shared point is the identity"));
             };
+            let (sx, _sy) = (SecretLimbs::<$n>::new(sx), SecretLimbs::<$n>::new(sy));
+            let plain = SecretLimbs::<$n>::new(CURVE.fp.from_mont(&sx));
             let mut out = [0u8; SCALAR_LEN];
-            limbs_to_be(&CURVE.fp.from_mont(&sx), &mut out);
-            Ok(SharedSecret(out))
+            limbs_to_be(&plain, &mut out);
+            let shared_secret = SharedSecret(out);
+            wipe(&mut out);
+            Ok(shared_secret)
         }
     };
 }

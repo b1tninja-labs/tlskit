@@ -283,7 +283,7 @@ impl Poly1305 {
         c = g3 >> 26;
         g3 &= m26;
         let g4 = h4.wrapping_add(c).wrapping_sub(1 << 26);
-        let keep_g = (g4 >> 31).wrapping_sub(1); // all ones when no borrow
+        let keep_g = core::hint::black_box((g4 >> 31).wrapping_sub(1)); // all ones when no borrow
         let keep_h = !keep_g;
         h0 = (h0 & keep_h) | (g0 & keep_g);
         h1 = (h1 & keep_h) | (g1 & keep_g);
@@ -418,10 +418,36 @@ impl Aead for ChaCha20Poly1305 {
         tag: &[u8],
     ) -> Result<(), Error> {
         let nonce = Self::check(nonce, data, tag.len())?;
-        let expected = self.tag(nonce, aad, data);
-        if !ct::eq(&expected, tag) {
+        let expected = ct::Secret::new(self.tag(nonce, aad, data));
+        if !ct::eq(&*expected, tag) {
             return Err(Error::Invalid("authentication failed"));
         }
+        drop(expected);
         chacha20_xor(&self.key, 1, nonce, data)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The recomputed tag (valid for the supplied data) is wiped after the comparison, on both outcomes.
+    #[test]
+    fn open_wipes_the_expected_tag() {
+        let c = ChaCha20Poly1305::new(&[9u8; 32]).unwrap();
+        let (nonce, mut data, mut tag) = ([2u8; 12], *b"some plaintext!!", [0u8; 16]);
+        c.seal_detached(&nonce, b"aad", &mut data, &mut tag)
+            .unwrap();
+        let mut bad = tag;
+        bad[15] ^= 0x80;
+        let before = ct::observe::nonzero_drops();
+        assert!(
+            c.open_detached(&nonce, b"aad", &mut data.clone(), &bad)
+                .is_err()
+        );
+        assert_eq!(ct::observe::nonzero_drops() - before, 1);
+        c.open_detached(&nonce, b"aad", &mut data, &tag).unwrap();
+        assert_eq!(ct::observe::nonzero_drops() - before, 2);
+        assert_eq!(&data, b"some plaintext!!");
     }
 }

@@ -513,3 +513,77 @@ fn garbage_before_the_server_hello_is_the_tls13_engines_error() {
         Some(Event::AlertReceived(Alert::ProtocolVersion))
     );
 }
+
+// ---- slicing ---------------------------------------------------------------------------------------------------------
+
+#[test]
+fn the_front_end_is_indifferent_to_input_slicing() {
+    // Whatever the slicing, the client does the same: identical output octets, events and result.
+    let cfg = named("rdp.test").build().unwrap();
+    let run13 = |chunk: usize| {
+        let mut c = client(cfg.clone(), 31);
+        let mut p = Peer13::new(&c.take_output(), 0x1303, 0x001d);
+        let mut flight = p.flight(&[]);
+        let mut wire = Vec::new();
+        p.tx.write(
+            tlskit::record::ContentType::ApplicationData,
+            b"hello",
+            &mut wire,
+        )
+        .unwrap();
+        flight.extend_from_slice(&wire);
+        feed(&mut c, &flight, chunk).unwrap();
+        let mut ev = vec![];
+        while let Some(e) = c.poll_event() {
+            ev.push(e);
+        }
+        (c.take_output(), ev)
+    };
+    let run12 = |chunk: usize| {
+        let mut c = client(cfg.clone(), 31);
+        let mut p = Peer12::new(server12());
+        let flight = p.hello_flight(&c.take_output());
+        feed(&mut c, &flight, chunk).unwrap();
+        let out = c.take_output();
+        let (mut wire, _) = p.second_flight(out.clone());
+        p.tx.write(
+            tlskit::record::ContentType::ApplicationData,
+            b"hello",
+            &mut wire,
+        )
+        .unwrap();
+        feed(&mut c, &wire, chunk).unwrap();
+        let mut ev = vec![];
+        while let Some(e) = c.poll_event() {
+            ev.push(e);
+        }
+        (out, ev)
+    };
+    let whole13 = run13(usize::MAX);
+    assert_eq!(
+        whole13.1,
+        [
+            Event::HandshakeComplete,
+            Event::ApplicationData(b"hello".to_vec())
+        ]
+    );
+    let whole12 = run12(usize::MAX);
+    assert_eq!(
+        whole12.1,
+        [
+            Event::HandshakeComplete,
+            Event::ApplicationData(b"hello".to_vec())
+        ]
+    );
+    for chunk in (1..=9).chain([64, 1000]) {
+        assert_eq!(run13(chunk), whole13, "TLS 1.3, chunk {chunk}");
+        assert_eq!(run12(chunk), whole12, "TLS 1.2, chunk {chunk}");
+    }
+    // The first octets of the ServerHello alone decide nothing: no error, no output, no version yet.
+    let mut c = client(cfg, 31);
+    let mut p = Peer12::new(server12());
+    let flight = p.hello_flight(&c.take_output());
+    c.take_output();
+    feed(&mut c, &flight[..9], 1).unwrap();
+    assert!(c.version().is_none() && c.take_output().is_empty());
+}
