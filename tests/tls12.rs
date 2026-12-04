@@ -1833,6 +1833,11 @@ fn client_over_records_failures() {
     );
     assert!(client.send_application_data(b"x").is_err());
     assert!(client.handle_input(&[0]).is_err());
+    // The fatal alert we sent is an event too (M9, caller-visible alerts).
+    assert_eq!(
+        client.poll_event(),
+        Some(tlskit::tls12::Event::AlertSent(Alert::BadRecordMac))
+    );
     assert!(client.poll_event().is_none());
 
     // A fatal alert from the server: an error, nothing sent back.
