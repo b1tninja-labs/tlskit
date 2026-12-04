@@ -1419,3 +1419,29 @@ fn flight_5_keeps_the_epochs_when_it_is_retransmitted() {
         .collect();
     assert_eq!(hs_before, hs_again, "same messages, same message_seq");
 }
+
+// ---- known gaps: the first test of each [open] row in ROADMAP.md ----------------------------------------------------
+
+/// RFC 6347 section 4.1.2.6 moves the window only after authentication; epoch 0 has no authentication, so today a
+/// forged plaintext record far to the right makes the genuine ones `TooOld`.
+#[test]
+#[ignore = "not implemented: known defect: a forged epoch-0 record with a huge sequence number moves the replay window and every genuine epoch-0 record after it is TooOld"]
+fn known_defect_epoch0_window_is_poisoned_by_one_unauthenticated_record() {
+    let mut rx = DtlsReceiver::new();
+    let _ = rx.open_datagram(&record(22, 0xfefd, 0, 1u64 << 40, b"forged"));
+    let r = rx.open_datagram(&record(22, 0xfefd, 0, 1, b"genuine"));
+    assert_eq!(
+        r.records.len(),
+        1,
+        "genuine record refused: {:?}",
+        r.discarded
+    );
+}
+
+#[test]
+#[ignore = "not implemented: record size back-off after repeated retransmissions (RFC 6347 section 4.1.1.1, SHOULD)"]
+fn known_gap_retransmissions_back_off_to_smaller_records() {}
+
+#[test]
+#[ignore = "not implemented: equal-work counting for the CBC success path, SHA-1, SHA-384, oversized claimed padding and the farthest padding octet"]
+fn known_gap_cbc_equal_work_covers_success_sha1_sha384_and_oversized_claims() {}
