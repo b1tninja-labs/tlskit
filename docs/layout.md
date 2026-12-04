@@ -41,6 +41,7 @@ kept in step with the directory:
 
 - `error.md`: the alert code points and the error type (`error`).
 - `roadmap-rows.md`: the matrix check `tests/roadmap_rows.rs` and the rules it enforces.
+- `audit-aead.md`: the mutation audit of `aes`, `cbc`, `gcm`, `chacha` and `aead`, mutant to test (`tests/audit_aead.rs`).
 
 ## Adding a module
 
