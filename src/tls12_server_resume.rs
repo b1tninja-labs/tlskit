@@ -355,8 +355,12 @@ mod tests {
             ..settings(1_000)
         };
         assert!(other.find(Some(ticket), b"").is_none());
+        // A well-formed TLS 1.2 record, sealed with the TLS 1.3 context: only the context says it is not ours.
+        let mut sealed_record = alloc::vec![1, 0xc0, 0x2b, 1];
+        sealed_record.extend_from_slice(&[1; 48]);
+        sealed_record.extend_from_slice(&1_000u64.to_be_bytes());
         let sealed13 = TicketKey::new([5; 32])
-            .seal(b"tlskit tls13 ticket v1", [1; NONCE_LEN], &[1; 60])
+            .seal(b"tlskit tls13 ticket v1", [1; NONCE_LEN], &sealed_record)
             .unwrap();
         assert!(r.find(Some(&sealed13), b"").is_none());
         let mut bad = ticket.to_vec();

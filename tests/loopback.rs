@@ -950,7 +950,7 @@ fn first12(
 ) -> (W<Client12<TestAuth>>, W<Server12>) {
     let r = Resume12::new(policy(), T0).with_tickets(by_ticket);
     let mut c = client12(cfg12(suite, group), 1, Some(r));
-    let mut s = server12(creds12(), Some(res12(Some(cache), by_ticket, T0)));
+    let mut s = server12(creds12(), Some(res12(Some(cache), true, T0)));
     run(&mut c, &mut s, 211).unwrap();
     hs12_done(&mut c, &mut s);
     assert!(!c.t.resumed() && !s.t.handshake().resumed());
