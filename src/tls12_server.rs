@@ -73,8 +73,8 @@ use crate::{ct, p256, p384, x25519};
 const VERIFY_DATA_LEN: usize = 12;
 /// `TLS_EMPTY_RENEGOTIATION_INFO_SCSV` (RFC 5746 section 3.3).
 const SCSV_EMPTY_RENEGOTIATION_INFO: u16 = 0x00ff;
-/// `no_renegotiation(100)`, a TLS 1.2 alert the shared `Alert` type carries as `Unknown`.
-const NO_RENEGOTIATION: Alert = Alert::Unknown(100);
+/// `no_renegotiation(100)` (RFC 5246 section 7.2), TLS 1.2 only.
+const NO_RENEGOTIATION: Alert = Alert::NoRenegotiation;
 /// The scheme a client that sends no `signature_algorithms` is taken to offer for RSA (RFC 5246 section 7.4.1.4.1).
 const RSA_PKCS1_SHA1: SignatureScheme = SignatureScheme(0x0201);
 /// The same for ECDSA.
@@ -711,7 +711,7 @@ impl ServerHandshake {
                     out.push(Output::Closed);
                     Ok(out)
                 }
-                Alert::UserCanceled | Alert::UnrecognizedName | Alert::Unknown(100) => {
+                Alert::UserCanceled | Alert::UnrecognizedName | Alert::NoRenegotiation => {
                     Ok(Vec::new())
                 }
                 other => {

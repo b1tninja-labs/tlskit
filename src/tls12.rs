@@ -817,7 +817,7 @@ impl Handshake {
                     Ok(out)
                 }
                 // user_canceled, unrecognized_name and no_renegotiation (RFC 5246 section 7.2.2) are ignored.
-                Alert::UserCanceled | Alert::UnrecognizedName | Alert::Unknown(100) => {
+                Alert::UserCanceled | Alert::UnrecognizedName | Alert::NoRenegotiation => {
                     Ok(Vec::new())
                 }
                 other => {
@@ -867,7 +867,7 @@ impl Handshake {
             if live && self.hello_request == HelloRequestPolicy::RefuseWithNoRenegotiation {
                 return Ok(vec![Output::Alert {
                     fatal: false,
-                    alert: Alert::Unknown(100),
+                    alert: Alert::NoRenegotiation,
                 }]);
             }
             return Ok(Vec::new());

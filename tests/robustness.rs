@@ -3009,7 +3009,6 @@ fn harness_catches_a_planted_panic() {
 /// end the connection (RFC 9846 section 5.1, paragraph 3); the client does end it (fatal alert, error) but the call has already queued
 /// `Event::HandshakeComplete`, so a caller that polls events after the error is told the handshake succeeded.
 #[test]
-#[ignore = "not implemented: known defect: tls13::Client queues HandshakeComplete in the call that fails on a partial message at the final key change"]
 fn client13_reports_complete_after_a_failed_key_change() {
     let sc = script13(0x1301, 0x001d, false, true);
     let mut msgs = sc.msgs[..=sc.fin].to_vec();

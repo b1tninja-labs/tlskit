@@ -1642,8 +1642,33 @@ fn key_update_is_answered_and_the_secrets_ratchet() {
 // ------------------------------------------------------------------ not yet: finished and completion
 
 #[test]
-#[ignore = "not implemented: finished and completion"]
-fn finished_and_completion() {}
+fn finished_and_completion() {
+    // The whole engine over records: the server Finished is verified, the client Finished is sent, application keys
+    // are installed only afterwards, and data flows both ways (for every suite, whole and one octet at a time).
+    for suite in ALL_SUITES {
+        for chunk in [usize::MAX, 1] {
+            let (mut c, _s, mut w) = record_handshake(suite, 0x001d, chunk);
+            assert!(c.is_connected() && !c.is_dead());
+            c.send_application_data(b"ping").unwrap();
+            let got: Vec<u8> = read_all(&mut w.rx, &c.take_output())
+                .into_iter()
+                .filter(|(t, _)| *t == ContentType::ApplicationData)
+                .flat_map(|(_, d)| d)
+                .collect();
+            assert_eq!(got, b"ping");
+            let mut out = Vec::new();
+            w.tx.write(ContentType::ApplicationData, b"pong", &mut out)
+                .unwrap();
+            for part in out.chunks(chunk) {
+                c.handle_input(part).unwrap();
+            }
+            assert_eq!(
+                c.poll_event(),
+                Some(Event::ApplicationData(b"pong".to_vec()))
+            );
+        }
+    }
+}
 
 // ------------------------------------------------------------------ the Client over the record layer
 

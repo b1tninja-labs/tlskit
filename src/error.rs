@@ -68,6 +68,8 @@ pub enum Alert {
     CertificateRequired,
     /// `general_error` (117).
     GeneralError,
+    /// `no_renegotiation` (100), defined by RFC 5246 section 7.2 (TLS 1.2 only; RFC 9846 does not list it).
+    NoRenegotiation,
     /// `no_application_protocol` (120).
     NoApplicationProtocol,
     /// A code point this crate does not name; the value is the octet as received.
@@ -106,6 +108,7 @@ impl Alert {
             115 => Self::UnknownPskIdentity,
             116 => Self::CertificateRequired,
             117 => Self::GeneralError,
+            100 => Self::NoRenegotiation,
             120 => Self::NoApplicationProtocol,
             other => Self::Unknown(other),
         }
@@ -142,6 +145,7 @@ impl Alert {
             Self::UnknownPskIdentity => 115,
             Self::CertificateRequired => 116,
             Self::GeneralError => 117,
+            Self::NoRenegotiation => 100,
             Self::NoApplicationProtocol => 120,
             Self::Unknown(code) => code,
         }

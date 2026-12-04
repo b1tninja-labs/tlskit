@@ -1466,7 +1466,7 @@ fn alerts_and_fatal_closure() {
         out.as_slice(),
         [Output::Alert {
             fatal: false,
-            alert: Alert::Unknown(100)
+            alert: Alert::NoRenegotiation
         }]
     ));
     assert!(hs.accepts_application_data());

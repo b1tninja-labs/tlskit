@@ -31,6 +31,7 @@ const TABLE: &[(u8, &str)] = &[
     (115, "UnknownPskIdentity"),
     (116, "CertificateRequired"),
     (117, "GeneralError"),
+    (100, "NoRenegotiation"),
     (120, "NoApplicationProtocol"),
 ];
 

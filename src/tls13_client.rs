@@ -457,8 +457,11 @@ impl<A: Authenticator> Client<A> {
                     }
                 }
                 Action::Complete => {
-                    self.complete = true;
-                    self.events.push_back(Event::HandshakeComplete);
+                    // A failure earlier in this call (for example a partial message at the final key change) wins.
+                    if !self.dead {
+                        self.complete = true;
+                        self.events.push_back(Event::HandshakeComplete);
+                    }
                 }
                 Action::Alert(a) => {
                     let level = u8::from(!a.is_closure()) + 1;

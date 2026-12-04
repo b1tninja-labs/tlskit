@@ -540,7 +540,7 @@ fn hello_request_is_refused_not_ignored() {
     assert!(c.is_established() && !c.is_closed());
     assert_eq!(
         drain12(&mut c),
-        [tls12::Event::AlertSent(Alert::Unknown(100))]
+        [tls12::Event::AlertSent(Alert::NoRenegotiation)]
     );
     let mut w = Vec::new();
     p.tx.write(ContentType::ApplicationData, b"still here", &mut w)
