@@ -298,3 +298,10 @@ section 3; RFC 7905 section 2 and its erratum 5251; RFC 9846 sections 4.7.3, 5.1
 two items). Status lines only: RFC 9147 (DTLS 1.3 only; obsoletes RFC 6347, so no current text restates DTLS 1.2), RFC 7507
 (obsolete by RFC 8996), RFC 8996, RFC 9146 and RFC 10015. Not read: RFC 6347 sections 1, 2, 5 to 8, RFC 9846 appendix D, F.1, the
 rest of F.4 and F.5, section 8, the text of RFC 9147, RFC 9146 and RFC 10015.
+
+## `dtls_server` (DTLS 1.2 server test peer; `docs/notes/dtls-server.md`)
+
+RFC 6347 §4.2.1 read in full through `rfc_read` on 2026-12-04 (RFC 6347 is obsolete by RFC 9147, which is DTLS 1.3 only, so no
+current text restates DTLS 1.2); `rfc_errata` for RFC 6347 read: nine reported, none verified (5186 and 4103 bear on this
+module and are described in the notes). Other facts come from the notes of `dtls`, `dtls_cookie`, `dtls_timer`. Not read:
+RFC 6347 §3.2.1, §3.2.2 and §4.2.2 here.
