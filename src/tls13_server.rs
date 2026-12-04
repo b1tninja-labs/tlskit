@@ -181,6 +181,33 @@ pub struct ServerInputs {
     pub p384_secret: Option<[u8; 48]>,
 }
 
+impl ServerInputs {
+    /// Draws every value from a [`crate::tls::Random`]: `ServerHello.random` and a secret for each group in `groups`
+    /// (pass [`ServerConfig::groups`]; X25519 and the two NIST curves, a private scalar the curve refuses is drawn
+    /// again).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] when the source fails (nothing is kept) or a group is not implemented.
+    pub fn from_random(rng: &mut dyn crate::tls::Random, groups: &[NamedGroup]) -> Result<Self> {
+        use crate::tls::{GroupSecret, draw, draw_group_secret};
+        let mut inputs = Self {
+            random: draw(rng)?,
+            x25519_secret: None,
+            p256_secret: None,
+            p384_secret: None,
+        };
+        for g in groups {
+            match draw_group_secret(rng, g.0)? {
+                GroupSecret::X25519(k) => inputs.x25519_secret = Some(k),
+                GroupSecret::P256(k) => inputs.p256_secret = Some(k),
+                GroupSecret::P384(k) => inputs.p384_secret = Some(k),
+            }
+        }
+        Ok(inputs)
+    }
+}
+
 impl fmt::Debug for ServerInputs {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("ServerInputs { <redacted> }")

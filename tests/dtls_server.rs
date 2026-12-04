@@ -1092,7 +1092,10 @@ fn an_alert_from_the_client_ends_the_association_without_an_answer() {
     }
     assert!(c.finish(&drain(&mut s)));
     let alert = c.seal(1, ContentType::Alert, &[2, 40]);
-    s.handle_datagram(11, &alert).unwrap();
+    assert_eq!(
+        s.handle_datagram(11, &alert),
+        Err(Error::Alert(Alert::HandshakeFailure))
+    );
     assert!(s.is_closed());
     assert_eq!(s.poll_event(), Some(Event::HandshakeComplete));
     assert_eq!(s.poll_event(), Some(Event::Alert(Alert::HandshakeFailure)));
@@ -1101,7 +1104,10 @@ fn an_alert_from_the_client_ends_the_association_without_an_answer() {
     // trusts it exactly as the client engine does).
     let (mut c, mut s, _, _) = scripted_to_flight3(0xc02b, false);
     let alert = c.seal(0, ContentType::Alert, &[2, 40]);
-    s.handle_datagram(11, &alert).unwrap();
+    assert_eq!(
+        s.handle_datagram(11, &alert),
+        Err(Error::Alert(Alert::HandshakeFailure))
+    );
     assert!(s.is_closed());
     assert_eq!(s.poll_event(), Some(Event::Alert(Alert::HandshakeFailure)));
 }

@@ -91,7 +91,7 @@ signed content and the signature; the crate parses no X.509 (D8). What RDP needs
    requirement (note 14).
 3. **The leaf's SubjectPublicKey for CredSSP.** v5 and v6 hash the ASN.1 `SubjectPublicKey` of the certificate that was
    used in the handshake with a 32-octet nonce and a magic string; v2 to v4 compare and echo the key
-   ([MS-CSSP] 3.1.5). `tlskit` exposes the chain it authenticated (`Client::peer_certificates() -> &[Vec<u8>]`, both versions, `peer_certificate_chain_after_handshake`); `rdpkit`
+   ([MS-CSSP] 3.1.5). `tlskit` exposes the chain it authenticated (`Client::peer_certificates() -> &[Vec<u8>]` on the front end and on both engines, `peer_certificate_chain_after_handshake`); `rdpkit`
    already has DER reading in `x509.rs` and `credssp.rs` and extracts the key and computes `client_binding_hash` itself.
    `tlskit` returns octets, not a parsed key, so no X.509 enters the crate.
 4. **RDSTLS**: the Authenticator compares the leaf octets with the redirection packet's TargetCertificate, and the
@@ -105,6 +105,36 @@ signed content and the signature; the crate parses no X.509 (D8). What RDP needs
 tls-unique or tls-server-end-point value. `rdpkit`'s `NtlmParams.channel_bindings` is a caller decision and [MS-NLMP]
 was not read. `tlskit` therefore exposes the leaf (enough for tls-server-end-point, which `rdpkit` would hash itself) and
 the exporter of M6; a tls-unique accessor is not planned (O5).
+
+### What the first consumer found, and what changed (`apigaps`)
+
+`rdpkit`'s `tools/rdpconnect` ran TCP + TLS 1.3 and TLS 1.2 + CredSSP + RDP against an in-process server built from
+tlskit's own servers and listed the API gaps in its `docs/tlskit-gaps.md`. Each is closed or decided; `docs/notes/apigaps.md`
+has the mutation table.
+
+- **The version is told, not guessed.** `ServerAuth::version` (`auth::ProtocolVersion`, one type shared with
+  `sigverify::ProtocolVersion` and `tls::ProtocolVersion`) is `Tls13` for a `CertificateVerify` and `Tls12` for a
+  `ServerKeyExchange` (DTLS 1.2 included). Pass it to `sigverify::verify`; the tool's workaround (a signed content
+  that starts with 64 spaces means TLS 1.3) can go. This is an additive field, but a struct literal of `ServerAuth`
+  (only an engine builds one outside tests) needs it.
+- **`tls::Client::peer_certificates()`** exists, with the engines' meaning: empty until the `Certificate` is accepted,
+  available while a verdict is deferred. A failed TLS 1.3 handshake discards the chain, so an Authenticator that wants
+  the chain of a handshake that failed records it itself.
+- **A received alert is typed in the error and in an event, in every engine** (TLS 1.2 too: the error text was never
+  the only signal, but the TLS 1.2 server and both DTLS engines did not agree with the clients). See `docs/usage.md`
+  section 5 for the contract and the level rules.
+- **An RSA test peer needs no hand-rolled signer.** `tlskit::signer::{RsaPssSigner, RsaPkcs1Signer, EcdsaSigner}`
+  implement the signer traits of `tls12_server` and `tls13_server`. TLS 1.3 needs PSS for an RSA key; TLS 1.2 takes
+  PSS or PKCS#1 v1.5 as the client's `signature_algorithms` allow. The PSS salt comes from the caller's `tls::Random`.
+  Windows RDP certificates are almost always RSA, so the RSA verification path of the tool can now be exercised by a
+  full handshake against an RSA server instead of only by a key-extraction unit test.
+- **Randomness.** The whole crate is driven by `tls::Random` or an adapter of it (`docs/usage.md` section 2), including
+  how a Windows caller without an OS generator in `std` supplies one. The crate calls no operating-system API; an
+  entropy crate shared by the portfolio would be a decision for the owner, not a library change.
+- **TLS 1.0 and 1.1 (PROTOCOL_SSL)** stay unbuilt: an owner decision (O1), now a `ROADMAP.md` row with an ignored stub.
+  RFC 8996 section 4 and 5 say TLS 1.0 and 1.1 MUST NOT be used and their negotiation MUST NOT be permitted, and a
+  hello carrying those versions gets a `protocol_version` alert. The lab guests that speak only TLS 1.0 (unpatched
+  Windows 7, Server 2008 R2) are therefore unreachable until the owner decides whether a flag-gated opt-in is wanted.
 
 ## 5. DTLS over RDP-UDP-L
 
@@ -134,7 +164,9 @@ certificate parser, a trust store, channel-binding accessors beyond the leaf.
 
 - **O1, the oldest Windows to reach.** TLS 1.2 floor excludes Windows Vista, Server 2008 and XP-era servers, which
   speak at most TLS 1.0 by default ([MS-RDPBCGR] 6 note 54). Reaching them means TLS 1.0 and CBC suites in a crate that
-  today decided against both (D2). Which servers must `rdpkit` reach? Not derivable from the specifications.
+  today decided against both (D2). Which servers must `rdpkit` reach? Not derivable from the specifications. RFC 8996 says
+  TLS 1.0 and 1.1 MUST NOT be negotiated; the `ROADMAP.md` row `Legacy TLS 1.0 and 1.1` holds the question and the
+  shape of a flag-gated opt-in.
 - **O2, extended main secret default.** Windows through Server 2012 R2 lacks it ([MS-TLSP] note 5). `required` refuses
   those servers; `offered and tolerated` connects and accepts the weaker binding. Default for RDP?
 - **O3, DTLS version evidence.** Who captures a live Windows lossy multitransport handshake to settle DTLS 1.0 versus 1.2

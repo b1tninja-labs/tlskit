@@ -54,7 +54,7 @@ The crate is not published (`publish = false`).
 | Record layer | `record` |
 | Client front end | `tls` |
 | Handshake engines | `tls13`, `tls12`, `tls12_msg` |
-| Server test peers | `tls13_server`, `tls12_server`, `tls13_server_resume`, `tls12_server_resume`, `dtls_server` |
+| Server test peers | `tls13_server`, `tls12_server`, `tls13_server_resume`, `tls12_server_resume`, `dtls_server`, `signer` |
 | DTLS 1.2 | `dtls` (client), `dtls_server` (test peer), `dtls_frag`, `dtls_cookie`, `dtls_timer` |
 | Policy and extras | `auth`, `resume`, `exporter` |
 

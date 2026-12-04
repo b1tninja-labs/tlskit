@@ -87,7 +87,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::auth::{Authenticator, ServerAuth, SignatureScheme, Verdict};
+use crate::auth::{Authenticator, ProtocolVersion, ServerAuth, SignatureScheme, Verdict};
 use crate::dtls_frag;
 use crate::error::{Alert, Error, Result};
 use crate::hash::{Digest, Hash};
@@ -1307,6 +1307,7 @@ impl Handshake {
         signed.extend_from_slice(&self.server_random);
         signed.extend_from_slice(ske.params);
         let verdict = auth.authenticate_server(&ServerAuth {
+            version: ProtocolVersion::Tls12,
             server_name: self.server_name.as_deref(),
             certificates: self.certificates.iter().map(Vec::as_slice).collect(),
             scheme: ske.scheme,

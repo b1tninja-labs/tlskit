@@ -153,13 +153,40 @@ Things the example shows that hold for every client:
 
 There is no entropy source in the crate and no clock; the caller supplies both.
 
-* **Randomness.** `tls::Client::new` takes a `Box<dyn tls::Random>`. `fill` may fail (`RandomError`) and every use is
-  checked: a failing source makes `new` return an `Error` and queue nothing, or, if it fails later (the TLS 1.2
-  engine draws its ECDHE secret after the `ServerHello`), makes `handle_input` return an error with one fatal
+* **Randomness.** The one contract is `tls::Random`: `fill(&mut self, out: &mut [u8]) -> Result<(), RandomError>`,
+  cryptographically secure octets, which may fail. `tls::Client::new` takes a `Box<dyn tls::Random>` and checks every
+  use: a failing source makes `new` return an `Error` and queue nothing, or, if it fails later (the TLS 1.2 engine
+  draws its ECDHE secret after the `ServerHello`), makes `handle_input` return an error with one fatal
   `internal_error` alert queued and the connection gone. A failed draw never reaches the wire as a zero or repeated
-  value. `tls12::Client` takes an infallible `tls12::Random`; `tls13::Client` takes the octets in `ClientInputs`
-  (client random, legacy session id, one secret per key-share group), which you draw once per connection. Use a
-  cryptographically secure source, and never reuse a `ClientInputs`.
+  value. The engines below it take the same source in these forms:
+
+  | Engine | How a `tls::Random` drives it |
+  |---|---|
+  | `tls13::Client` | `ClientInputs::from_random(&mut rng, &groups, compatibility_mode)?` draws the client random, the 32-octet session id when `compatibility_mode` is set and one secret per key-share group (a scalar the curve refuses is drawn again); it returns the error. Never reuse a `ClientInputs`. |
+  | `tls13_server::Server` | `ServerInputs::from_random(&mut rng, &config.groups)?`, the same for the server random and the group secrets. |
+  | `tls12::Client`, `tls12_server::Server`, `dtls::Client`, `dtls_server::Server` | These take a `Box<dyn tls12::Random>` whose `fill` cannot fail. Wrap yours with `tls::FailClosedRandom::new(Box::new(rng))`, which returns the adapter and a `RandomFailure` handle. After a failed draw the adapter hands out zeroes and never asks the source again. **Check `failure.has_failed()` after every call into the engine** (construction, each input, send or timer call) and, once true, drop the engine and everything it queued. `tls::Client` does this for you. |
+
+  The signers of `tlskit::signer` take a `Box<dyn tls::Random>` too (the RSASSA-PSS salt); a failing source is an
+  error and no signature.
+
+  **A caller with no operating-system generator in `std`** (Windows has none in `std`: the standard library only seeds
+  its hash maps privately) implements `tls::Random` over whatever its platform offers, and the crate never calls an
+  operating-system API itself. On Windows that is `BCryptGenRandom` with `BCRYPT_USE_SYSTEM_PREFERRED_RNG` (through
+  your own FFI declaration or a platform crate of your choosing), or `RtlGenRandom` (`SystemFunction036`); on Unix
+  `getrandom(2)` or `/dev/urandom`; on a microcontroller the hardware TRNG, conditioned. Whatever the source, it must
+  be cryptographically secure and must not be a deterministic generator with a fixed seed outside tests: a repeated
+  ECDHE secret or client random breaks the handshake's security. Fill `out` completely or return `RandomError`;
+  never return a partial fill as success.
+
+```text
+struct SystemRandom;                       // yours: wraps BCryptGenRandom, getrandom, a TRNG, ...
+impl tlskit::tls::Random for SystemRandom {
+    fn fill(&mut self, out: &mut [u8]) -> Result<(), tlskit::tls::RandomError> {
+        os_fill(out).map_err(|_| tlskit::tls::RandomError)
+    }
+}
+let client = tlskit::tls::Client::new(config, Box::new(SystemRandom), authenticator)?;
+```
 * **Time.** The TLS engines need no clock to handshake: certificate validity is the Authenticator's business. Time
   enters for resumption, as `now_ms` on one monotonic scale of your choosing (section 7), and for the DTLS client,
   which takes `now_ms` on every call (section 8).
@@ -169,6 +196,8 @@ There is no entropy source in the crate and no clock; the caller supplies both.
 The crate parses no X.509 and never decides trust. When the server's authentication arrives, the engine calls
 `Authenticator::authenticate_server(&mut self, &ServerAuth) -> Verdict` once:
 
+* `ServerAuth::version` is the protocol version the handshake negotiated (`auth::ProtocolVersion`: `Tls12`, which
+  also covers DTLS 1.2, or `Tls13`; the same type as `sigverify::ProtocolVersion` and `tls::ProtocolVersion`).
 * `ServerAuth::server_name` is the name you configured, if any.
 * `ServerAuth::certificates` is the chain exactly as sent, leaf first, one opaque DER string per certificate. The chain
   can be the leaf alone.
@@ -180,8 +209,8 @@ The crate parses no X.509 and never decides trust. When the server's authenticat
   it has authenticated nothing.
 * The verdict is `Accept`, `Reject(Alert)` (the engine sends exactly that alert, once, and accepts no application
   data) or `Defer`.
-* The Authenticator is not told which protocol version is in use. `sigverify::verify` takes it as a parameter: pass
-  `ProtocolVersion::Tls13` if the client's floor is TLS 1.3, and decide deliberately if you offer both.
+* Pass `ServerAuth::version` to `sigverify::verify` unchanged: it decides which schemes are valid (an
+  `rsa_pkcs1_*` signature is never valid in a TLS 1.3 `CertificateVerify`). Do not infer the version from the content.
 
 `tlskit::sigverify::verify` does the signature half for you once you have parsed the leaf's public key out of the
 certificate with your own X.509 code: `PublicKeyMaterial::Rsa { modulus, exponent }` or `PublicKeyMaterial::Ec(sec1)`.
@@ -190,8 +219,11 @@ It applies the scheme's hash, refuses schemes not allowed for the version or not
 there, which map straight onto `Verdict::Reject` as the example above does. SHA-1 schemes and an ECDSA pair with a hash
 weaker than the curve are refused in TLS 1.2 unless `verify_with_policy` is given `Policy { allow_legacy: true }`.
 
-After the handshake `peer_certificates()` (on `tls13::Client` and `tls12::Client`) returns the chain the Authenticator
-saw, so you can take the leaf's public key from it without keeping your own copy.
+`peer_certificates()` (on `tls::Client`, `tls13::Client` and `tls12::Client`) returns the chain the Authenticator saw:
+empty until the server's `Certificate` has been accepted, and available while a deferred verdict is pending as well as
+after the handshake, so you can take the leaf's public key from it without keeping your own copy. A failed handshake
+may discard it (TLS 1.3 does), so an Authenticator that needs the chain of a failed handshake records it in its own
+`authenticate_server`.
 
 `authenticate_rsa_key_transport` exists for TLS 1.2 RSA key transport only. That key exchange is refused unless the
 caller sets `allow_rsa_key_transport` (RFC 10015 deprecates it), and the default implementation rejects it.
@@ -317,7 +349,26 @@ returns `Error::Alert(alert)`) or call `abort_with_alert(alert)` instead.
 * `Error` is `Truncated`, `Invalid`, `Unsupported`, `TooLong` or `Alert(Alert)`. Its text names a rule and never
   carries input data, a key or a secret.
 * `handle_input` returning `Err` means the connection is over. If the engine detected the fault, the fatal alert record
-  is already in `take_output`; if the peer sent a fatal alert (`Event::AlertReceived`), nothing is sent back.
+  is already in `take_output`; if the peer sent a fatal alert, nothing is sent back.
+* **A received alert is reported the same way by every engine.** When it ends the connection, `handle_input` (or
+  `handle_datagram` for DTLS) returns `Error::Alert(alert)` carrying the peer's description and the engine queues an
+  alert event with the same `Alert`: `Event::AlertReceived(alert)` on `tls::Client`, `tls13::Client`, `tls12::Client`
+  and the servers, `dtls::Event::Alert(alert)` for both DTLS engines. The description is typed, with `Alert::Unknown(u8)`
+  for codes the crate has no name for (RDP's `Unknown(21)`, `decryption_failed`). A closure is a different thing and
+  is never an `Error` or an alert event: `close_notify` is `Event::PeerClosed` (`Event::Closed` on `tls12::Client`,
+  `tls12_server::Server` and the DTLS engines), answered with our own `close_notify` where the protocol says so. The
+  level decides in TLS 1.2 and DTLS 1.2, the description alone in TLS 1.3:
+
+  | Alert received | TLS 1.2 and DTLS 1.2 | TLS 1.3 |
+  |---|---|---|
+  | Fatal level (2), any code (including `close_notify` and `user_canceled`) | `Error::Alert` and the alert event | `close_notify` after the handshake is a closure; `user_canceled` is ignored; every other code, and `close_notify` before the handshake is done, is `Error::Alert` and the alert event |
+  | Warning level (1) `close_notify` | closure | closure after the handshake, fatal before it |
+  | Warning level `user_canceled`, `unrecognized_name`, `no_renegotiation` | ignored | `user_canceled` ignored; the others are fatal |
+  | Warning level, any other code | fatal: `Error::Alert` and the alert event | fatal: `Error::Alert` and the alert event |
+  | Level other than 1 or 2 | TLS 1.2: `illegal_parameter` sent; DTLS: the record is discarded | ignored (no levels) |
+
+  A DTLS engine used to report a received fatal alert only as the event; it now returns the error as well, so that
+  `?` on `handle_datagram` ends the association the way `?` on `handle_input` does.
 * `Event::AlertSent` reports every alert the engine queued, including the `no_renegotiation` refusal of a TLS 1.2
   `HelloRequest` (the default; `set_hello_request_policy` changes it).
 * `abort_with_alert(alert)` ends the connection with a fatal alert of your choosing (a closure alert is refused: use
@@ -466,7 +517,8 @@ fn main() -> tlskit::Result<()> {
 * **No 0-RTT.** `early_data` is neither offered nor accepted.
 * **No client certificates.** A `CertificateRequest` is answered with an empty `Certificate` (or an abort, by policy in
   `tls13::Config::certificate_request`); post-handshake authentication is not offered.
-* **No renegotiation**, no compression, no TLS 1.0 or 1.1, no finite-field Diffie-Hellman, and RSA key transport only
+* **No renegotiation**, no compression, no TLS 1.0 or 1.1 (an owner decision, not an oversight: RFC 8996 forbids
+  negotiating them; the `ROADMAP.md` row `Legacy TLS 1.0 and 1.1` records the question), no finite-field Diffie-Hellman, and RSA key transport only
   behind an explicit flag.
 * **No DTLS server, no DTLS resumption.** The DTLS 1.2 client exists (section 8); the DTLS server, and the loopback of
   the crate's own DTLS client against it over a lossy channel, are open rows in `ROADMAP.md` (M7, M8). The DTLS client

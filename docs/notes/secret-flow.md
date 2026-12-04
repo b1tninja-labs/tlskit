@@ -419,6 +419,7 @@ Table lookups: none. `Backend::BitslicedConstantTime` matches the code. Early re
 | `tls12_server_resume` ticket sealing and opening | the ticket key, the main secret in the ticket plaintext | `TicketKey::seal`/`open` (AEAD, `ct::zeroize` of the plaintext copies); `Found::decode` branches on the version and `ems` octets only after the AEAD authenticated them | `open` returns `Option`, a public verdict | reviewed, no finding |
 | `tls13_server_resume` ticket and binder | the ticket key, the resumption PSK | `open` (AEAD) then `decode`; the binder is checked by `resume::verify_psk_binder` (`ct::eq`) for the one chosen identity; the PSK and plaintext copies are zeroised | the binder verdict | reviewed, no finding; the identity index and the age window are public values |
 | `sigverify` | none (public key, content, signature) | scheme classification, hashing, `rsa`/`ecdsa` verify | yes | public values only |
+| `signer` (`RsaPssSigner`, `RsaPkcs1Signer`, `EcdsaSigner`) | the RSA private key, the P-256 or P-384 secret scalar, the PSS salt | `RsaPrivateKey::sign_pss` and `sign_pkcs1_v15`, `ecdsa::{p256,p384}::sign_deterministic` (RFC 6979 through `hmac`); the salt is drawn from the caller's `Random` and zeroised after the call | branches only on the scheme code point (public) and on the random source's verdict | reviewed, no finding; the file adds no comparison of a secret and keeps no copy of the key beyond the one the caller handed over |
 | `tls12_server::premaster` (RSA key transport) | the decrypted premaster | `fallback = version \|\| random`, `decrypt_pkcs1_v15_fixed`, then the two version octets overwritten | no branch on the plaintext | the 1.2 construction of RFC 5246 section 7.4.7.1 (first form); RSA key exchange is itself off by default (decision D9) |
 | `tls12_server::premaster` (ECDHE) | the ephemeral secret | `x25519::diffie_hellman`, `p256::ecdh`, `p384::ecdh` | the all-zero and identity checks reject only | |
 | `record_tls13` open | the inner plaintext | `rposition(\|&b\| b != 0)` after the AEAD open | yes, on the padding length | R1 |
@@ -504,6 +505,7 @@ see a new `==` on a secret in an `engine` file.
 | `src/sha1.rs` | secret | 1 | 0 |
 | `src/sha2.rs` | secret | 0 | 0 |
 | `src/sigverify.rs` | public | - | 0 |
+| `src/signer.rs` | engine | - | 0 |
 | `src/tls.rs` | engine | - | 0 |
 | `src/tls12.rs` | engine | - | 1 |
 | `src/tls12_cbc.rs` | public | - | 0 |

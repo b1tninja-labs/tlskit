@@ -151,23 +151,125 @@ pub trait Random {
     fn fill(&mut self, out: &mut [u8]) -> core::result::Result<(), RandomError>;
 }
 
-fn draw<const N: usize>(rng: &mut dyn Random) -> Result<[u8; N]> {
+pub(crate) fn draw<const N: usize>(rng: &mut dyn Random) -> Result<[u8; N]> {
     let mut b = [0u8; N];
     rng.fill(&mut b)
         .map_err(|RandomError| Error::Invalid("random source failed"))?;
     Ok(b)
 }
 
-/// Hands a [`Random`] to the TLS 1.2 engine, whose trait cannot fail, and remembers a failure for the front end.
-struct EngineRandom {
+/// Rejection sampling of a private scalar: a draw the curve refuses is wiped and drawn again.
+pub(crate) fn draw_scalar<const N: usize>(
+    rng: &mut dyn Random,
+    valid: impl Fn(&[u8; N]) -> bool,
+) -> Result<[u8; N]> {
+    for _ in 0..8 {
+        let mut b: [u8; N] = draw(rng)?;
+        if valid(&b) {
+            return Ok(b);
+        }
+        ct::zeroize(&mut b);
+    }
+    Err(Error::Invalid("random source gave no valid scalar"))
+}
+
+/// One drawn group secret.
+pub(crate) enum GroupSecret {
+    X25519([u8; 32]),
+    P256([u8; 32]),
+    P384([u8; 48]),
+}
+
+/// The private scalar or secret of the group with this code point, drawn from `rng`.
+pub(crate) fn draw_group_secret(rng: &mut dyn Random, group: u16) -> Result<GroupSecret> {
+    match group {
+        X25519 => Ok(GroupSecret::X25519(draw(rng)?)),
+        SECP256R1 => Ok(GroupSecret::P256(draw_scalar::<32>(rng, |b| {
+            p256::SecretKey::from_random_octets(b).is_ok()
+        })?)),
+        SECP384R1 => Ok(GroupSecret::P384(draw_scalar::<48>(rng, |b| {
+            p384::SecretKey::from_random_octets(b).is_ok()
+        })?)),
+        _ => Err(Error::Invalid("unsupported group")),
+    }
+}
+
+/// A [`Random`] that the TLS 1.2 and DTLS 1.2 engines, whose own trait cannot fail, can be driven with.
+///
+/// Those engines (`tls12::Client`, `tls12_server::Server`, `dtls::Client`, `dtls_server::Server`) take a
+/// `Box<dyn tls12::Random>` whose `fill` returns nothing. This adapter wraps a fallible [`Random`] for them and
+/// fails closed: when the source fails, the octets it was asked to fill are zeroed, the failure is remembered for
+/// good, and every later fill is zeroed too, so the source is never asked again and a half-good value is never used.
+/// The engine cannot see the failure, so **the caller must check [`RandomFailure::has_failed`] after every call into
+/// the engine (construction and each input, send or timer call) and, once it is true, discard the engine and
+/// everything it queued**: what it computed from the zeroed octets (a client random, an ECDHE secret) must never
+/// reach the peer. [`Client`] does exactly this for you; the TLS 1.3 engines take their random values as
+/// [`crate::tls13::ClientInputs::from_random`] and [`crate::tls13_server::ServerInputs::from_random`], which return
+/// the error directly.
+///
+/// ```
+/// use tlskit::tls::{FailClosedRandom, Random, RandomError};
+///
+/// struct Counter(u8);
+/// impl Random for Counter {
+///     fn fill(&mut self, out: &mut [u8]) -> Result<(), RandomError> {
+///         if self.0 == 0 {
+///             return Err(RandomError);
+///         }
+///         self.0 -= 1;
+///         out.fill(0x5a);
+///         Ok(())
+///     }
+/// }
+///
+/// let (adapter, failure) = FailClosedRandom::new(Box::new(Counter(1)));
+/// let mut engine_side: Box<dyn tlskit::tls12::Random> = Box::new(adapter);
+/// let mut buf = [0u8; 4];
+/// engine_side.fill(&mut buf);
+/// assert_eq!((buf, failure.has_failed()), ([0x5a; 4], false));
+/// engine_side.fill(&mut buf); // the source fails here
+/// assert_eq!((buf, failure.has_failed()), ([0; 4], true));
+/// ```
+pub struct FailClosedRandom {
     rng: Box<dyn Random>,
     failed: Rc<Cell<bool>>,
 }
 
-impl tls12::Random for EngineRandom {
+impl fmt::Debug for FailClosedRandom {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("FailClosedRandom(source redacted)")
+    }
+}
+
+/// Tells whether the source behind a [`FailClosedRandom`] has failed. Clones share the verdict.
+#[derive(Clone, Debug)]
+pub struct RandomFailure(Rc<Cell<bool>>);
+
+impl RandomFailure {
+    /// True once the source failed to fill a request, for good.
+    #[must_use]
+    pub fn has_failed(&self) -> bool {
+        self.0.get()
+    }
+}
+
+impl FailClosedRandom {
+    /// Wraps `rng` and returns the handle that reports its failure.
+    #[must_use]
+    pub fn new(rng: Box<dyn Random>) -> (Self, RandomFailure) {
+        let failed = Rc::new(Cell::new(false));
+        (Self::with_flag(rng, failed.clone()), RandomFailure(failed))
+    }
+
+    fn with_flag(rng: Box<dyn Random>, failed: Rc<Cell<bool>>) -> Self {
+        Self { rng, failed }
+    }
+}
+
+impl tls12::Random for FailClosedRandom {
     fn fill(&mut self, out: &mut [u8]) {
         if self.failed.get() || self.rng.fill(out).is_err() {
-            // The front end discards everything the engine does after this call; no caller sees these octets.
+            // Nobody who checks `RandomFailure` uses these octets; the front end discards them.
             ct::zeroize(out);
             self.failed.set(true);
         }
@@ -176,14 +278,8 @@ impl tls12::Random for EngineRandom {
 
 // ---- configuration ----------------------------------------------------------------------------------------------
 
-/// A protocol version the client can speak. Ordered: `Tls12 < Tls13`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum ProtocolVersion {
-    /// TLS 1.2 (RFC 5246 wire text, with the deltas of RFC 9846 Appendix D).
-    Tls12,
-    /// TLS 1.3 (RFC 9846).
-    Tls13,
-}
+/// A protocol version the client can speak (the same type as [`crate::auth::ProtocolVersion`]).
+pub use crate::auth::ProtocolVersion;
 
 /// The extended main secret policy (RFC 7627, renamed by RFC 9846 Appendix D); it concerns TLS 1.2 only, TLS 1.3's key
 /// schedule always covers the transcript.
@@ -803,39 +899,13 @@ impl<A: Authenticator> Client<A> {
             p384_secret: None,
         };
         for &g in &config.groups {
-            match g {
-                X25519 => inputs.x25519_secret = Some(draw(rng)?),
-                SECP256R1 => {
-                    let k = Self::draw_scalar::<32>(rng, |b| {
-                        p256::SecretKey::from_random_octets(b).is_ok()
-                    })?;
-                    inputs.p256_secret = Some(k);
-                }
-                SECP384R1 => {
-                    let k = Self::draw_scalar::<48>(rng, |b| {
-                        p384::SecretKey::from_random_octets(b).is_ok()
-                    })?;
-                    inputs.p384_secret = Some(k);
-                }
-                _ => return Err(Error::Invalid("unsupported group")),
+            match draw_group_secret(rng, g)? {
+                GroupSecret::X25519(k) => inputs.x25519_secret = Some(k),
+                GroupSecret::P256(k) => inputs.p256_secret = Some(k),
+                GroupSecret::P384(k) => inputs.p384_secret = Some(k),
             }
         }
         Ok(inputs)
-    }
-
-    /// Rejection sampling of a private scalar: a draw the curve refuses is wiped and drawn again.
-    fn draw_scalar<const N: usize>(
-        rng: &mut dyn Random,
-        valid: impl Fn(&[u8; N]) -> bool,
-    ) -> Result<[u8; N]> {
-        for _ in 0..8 {
-            let mut b: [u8; N] = draw(rng)?;
-            if valid(&b) {
-                return Ok(b);
-            }
-            ct::zeroize(&mut b);
-        }
-        Err(Error::Invalid("random source gave no valid scalar"))
     }
 
     fn new_tls12_only(
@@ -846,10 +916,7 @@ impl<A: Authenticator> Client<A> {
     ) -> Result<Self> {
         let random: [u8; 32] = draw(&mut *rng)?;
         let hello = Self::encode_tls12_hello(config, &random)?;
-        let engine_rng = Box::new(EngineRandom {
-            rng,
-            failed: rng_failed.clone(),
-        });
+        let engine_rng = Box::new(FailClosedRandom::with_flag(rng, rng_failed.clone()));
         let mut c12 = tls12::Client::continue_after_client_hello(
             config.tls12_config(&[]),
             config.tls12_offered(),
@@ -1085,10 +1152,8 @@ impl<A: Authenticator> Client<A> {
                     return Err(Error::Invalid("connection is closed"));
                 };
                 let auth = (*c13).into_authenticator();
-                let engine_rng = Box::new(EngineRandom {
-                    rng,
-                    failed: self.rng_failed.clone(),
-                });
+                let engine_rng =
+                    Box::new(FailClosedRandom::with_flag(rng, self.rng_failed.clone()));
                 let mut c12 = tls12::Client::continue_after_client_hello(
                     config.tls12_config(&session_id),
                     config.tls12_offered(),
@@ -1243,6 +1308,22 @@ impl<A: Authenticator> Client<A> {
         let mut names = names;
         let name = names.vec8().ok()?;
         (names.remaining() == 0).then(|| name.peek_rest().to_vec())
+    }
+
+    /// The server's certificate chain exactly as the Authenticator saw it (opaque DER, leaf first; the crate parses
+    /// none of it), the same value the engine under this client reports. Empty until the server's `Certificate`
+    /// message has been accepted, so it is also available while a deferred verdict is pending
+    /// ([`Event::AuthenticationNeeded`], answered by [`Client::resolve_authentication`]). A resumed TLS 1.3
+    /// handshake has no `Certificate`, so the chain stays empty. What the engines keep after a failed handshake
+    /// differs (TLS 1.3 clears it), so an Authenticator that wants the chain of a handshake that failed records it
+    /// itself.
+    #[must_use]
+    pub fn peer_certificates(&self) -> &[Vec<u8>] {
+        match &self.inner {
+            Inner::Tls13(c) => c.peer_certificates(),
+            Inner::Tls12(c) => c.peer_certificates(),
+            Inner::Failed => &[],
+        }
     }
 
     /// The caller's Authenticator.

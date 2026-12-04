@@ -569,10 +569,10 @@ fn nothing_is_read_after_a_held_datagram_ends_the_association() {
     let stray = p.server.seal(1, ContentType::Handshake, &frag);
     p.to_client(&[fatal, stray]);
     p.to_client(&ccs);
-    assert!(
-        p.client_error.is_none(),
-        "the stray record was read after the alert: {:?}",
-        p.client_error
+    assert_eq!(
+        p.client_error,
+        Some(Error::Alert(Alert::HandshakeFailure)),
+        "the alert is the error; a stray record after it was read"
     );
     assert_eq!(p.events, vec![Event::Alert(Alert::HandshakeFailure)]);
     assert!(p.client.is_closed());
@@ -647,7 +647,11 @@ fn records_after_an_ending_record_are_not_read() {
     let frag = fragment_message(14, 9, &[], 100).unwrap().remove(0);
     both.extend(p.server.seal(1, ContentType::Handshake, &frag));
     p.to_client(&[both]);
-    assert!(p.client_error.is_none(), "{:?}", p.client_error);
+    assert_eq!(
+        p.client_error,
+        Some(Error::Alert(Alert::HandshakeFailure)),
+        "the alert ends it; the record after it is not read"
+    );
     assert_eq!(p.events, vec![Event::Alert(Alert::HandshakeFailure)]);
 }
 

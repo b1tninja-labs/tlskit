@@ -605,7 +605,8 @@ fn alerts_over_datagrams() {
     assert_eq!(p.events, vec![Event::Alert(Alert::HandshakeFailure)]);
     assert!(p.client.is_closed());
     assert!(p.client_out().is_empty());
-    assert!(p.client_error.is_none());
+    // The alert is the error as well as the event (as in the TLS engines).
+    assert_eq!(p.client_error, Some(Error::Alert(Alert::HandshakeFailure)));
     p.to_client(&a);
     assert!(p.client_out().is_empty(), "ignored once over");
 

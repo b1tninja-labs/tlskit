@@ -36,7 +36,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
-use crate::auth::{Authenticator, ServerAuth, SignatureScheme, Verdict};
+use crate::auth::{Authenticator, ProtocolVersion, ServerAuth, SignatureScheme, Verdict};
 use crate::ct;
 use crate::error::{Alert, Error, Result};
 pub use crate::tls13_keys::Secret;
@@ -259,6 +259,43 @@ pub struct ClientInputs {
     pub p256_secret: Option<[u8; 32]>,
     /// The secp384r1 private scalar, when the group is offered.
     pub p384_secret: Option<[u8; 48]>,
+}
+
+impl ClientInputs {
+    /// Draws every value from a [`crate::tls::Random`]: `ClientHello.random`, a 32-octet `legacy_session_id` when
+    /// `compatibility_mode` is set (else empty), and a secret for each group in `groups` (X25519 and the two NIST
+    /// curves; a private scalar the curve refuses is drawn again). This is the constructor for a caller that has a
+    /// `Random` and no wish to build the raw struct; pass `groups` as the groups the client sends key shares for.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] when the source fails (nothing is kept) or a group is not implemented.
+    pub fn from_random(
+        rng: &mut dyn crate::tls::Random,
+        groups: &[NamedGroup],
+        compatibility_mode: bool,
+    ) -> Result<Self> {
+        use crate::tls::{GroupSecret, draw, draw_group_secret};
+        let mut inputs = Self {
+            random: draw(rng)?,
+            legacy_session_id: if compatibility_mode {
+                draw::<32>(rng)?.to_vec()
+            } else {
+                Vec::new()
+            },
+            x25519_secret: None,
+            p256_secret: None,
+            p384_secret: None,
+        };
+        for g in groups {
+            match draw_group_secret(rng, g.0)? {
+                GroupSecret::X25519(k) => inputs.x25519_secret = Some(k),
+                GroupSecret::P256(k) => inputs.p256_secret = Some(k),
+                GroupSecret::P384(k) => inputs.p384_secret = Some(k),
+            }
+        }
+        Ok(inputs)
+    }
 }
 
 impl fmt::Debug for ClientInputs {
@@ -1433,6 +1470,7 @@ impl<A: Authenticator> Handshake<A> {
         let verdict = {
             let chain: Vec<&[u8]> = self.chain.iter().map(Vec::as_slice).collect();
             let a = ServerAuth {
+                version: ProtocolVersion::Tls13,
                 server_name: self.cfg.server_name.as_deref(),
                 certificates: chain,
                 scheme: SignatureScheme(scheme),

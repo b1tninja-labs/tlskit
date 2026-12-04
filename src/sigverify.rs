@@ -110,14 +110,7 @@ pub const RSA_PKCS1_SHA1: SignatureScheme = SignatureScheme(0x0201);
 /// `ecdsa_sha1` (legacy, as above).
 pub const ECDSA_SHA1: SignatureScheme = SignatureScheme(0x0203);
 
-/// The protocol whose rules apply. DTLS 1.2 uses [`ProtocolVersion::Tls12`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ProtocolVersion {
-    /// TLS 1.2 or DTLS 1.2 (RFC 5246 with the changes of RFC 9846 Appendix D).
-    Tls12,
-    /// TLS 1.3 (RFC 9846).
-    Tls13,
-}
+pub use crate::auth::ProtocolVersion;
 
 /// The signer's public key, extracted by the caller.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -183,7 +176,7 @@ fn classify(scheme: SignatureScheme) -> Result<Spec, Error> {
 }
 
 /// An [`RsaHasher`] over the crate's own SHA-1 and SHA-2.
-struct Hasher;
+pub(crate) struct Hasher;
 
 impl RsaHasher for Hasher {
     fn digest(&self, alg: HashAlg, parts: &[&[u8]]) -> Vec<u8> {

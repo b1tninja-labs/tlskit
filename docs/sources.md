@@ -296,3 +296,9 @@ RFC 6347 §4.2.1 read in full through `rfc_read` on 2026-12-04 (RFC 6347 is obso
 current text restates DTLS 1.2); `rfc_errata` for RFC 6347 read: nine reported, none verified (5186 and 4103 bear on this
 module and are described in the notes). Other facts come from the notes of `dtls`, `dtls_cookie`, `dtls_timer`. Not read:
 RFC 6347 §3.2.1, §3.2.2 and §4.2.2 here.
+
+## API gaps from the first consumer (branch `apigaps`; `docs/notes/apigaps.md`)
+
+Read through `rfc_read` on 2026-12-04: RFC 8996 section 4 and 5 (BCP, current; TLS 1.0 and 1.1 MUST NOT be used or negotiated); RFC 9846
+appendix E, E.1, E.2 (negotiation with older peers; it does not itself forbid TLS 1.0 and 1.1). Not read: RFC 8017, RFC 5246
+section 7.2, RFC 9846 section 6 (the alert behaviour recorded is the engines' existing one), [MS-RDPBCGR] 2.2.1.1.1.

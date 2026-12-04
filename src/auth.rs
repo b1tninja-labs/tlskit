@@ -15,7 +15,7 @@
 //!
 //! ```
 //! use tlskit::Alert;
-//! use tlskit::auth::{Authenticator, ServerAuth, SignatureScheme, Verdict};
+//! use tlskit::auth::{Authenticator, ProtocolVersion, ServerAuth, SignatureScheme, Verdict};
 //!
 //! struct PinLeaf {
 //!     leaf: Vec<u8>,
@@ -37,6 +37,7 @@
 //! let mut auth = PinLeaf { leaf: vec![1, 2, 3] };
 //! let chain = vec![&[1u8, 2, 3][..], &[9, 9][..]];
 //! let mut server_auth = ServerAuth {
+//!     version: ProtocolVersion::Tls13,
 //!     server_name: Some("example.test"),
 //!     certificates: chain,
 //!     scheme: SignatureScheme::ECDSA_SECP256R1_SHA256,
@@ -83,9 +84,25 @@ impl SignatureScheme {
     pub const RSA_PSS_RSAE_SHA512: Self = Self(0x0806);
 }
 
+/// The protocol whose rules apply to a handshake. Ordered: `Tls12 < Tls13`. DTLS 1.2 is [`ProtocolVersion::Tls12`]
+/// (the signature rules are the same). It is defined here so that [`ServerAuth::version`] and
+/// [`crate::sigverify::verify`] share one type; it is re-exported as `sigverify::ProtocolVersion` and
+/// `tls::ProtocolVersion`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ProtocolVersion {
+    /// TLS 1.2 or DTLS 1.2 (RFC 5246 wire text, with the deltas of RFC 9846 Appendix D).
+    Tls12,
+    /// TLS 1.3 (RFC 9846).
+    Tls13,
+}
+
 /// What the server presented, as opaque octets.
 #[derive(Clone, Debug)]
 pub struct ServerAuth<'a> {
+    /// The protocol version the handshake negotiated: the rules [`crate::sigverify::verify`] applies to `scheme`
+    /// and `signed_content` (TLS 1.3 `CertificateVerify` versus TLS 1.2 `ServerKeyExchange`, DTLS 1.2 counting as
+    /// TLS 1.2). Pass it on unchanged; do not infer it from the content.
+    pub version: ProtocolVersion,
     /// The name the caller asked to connect to, when it gave one.
     pub server_name: Option<&'a str>,
     /// The certificate chain exactly as sent, leaf first, one DER octet string per entry. Never parsed here.

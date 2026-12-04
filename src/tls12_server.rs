@@ -1738,6 +1738,9 @@ impl Server {
                     // A fatal alert from the peer: nothing to send back.
                     self.dead = true;
                     self.input.clear();
+                    if let Error::Alert(a) = e {
+                        self.events.push_back(Event::AlertReceived(a));
+                    }
                     return Err(e);
                 }
                 Err(self.fail(e, alert))

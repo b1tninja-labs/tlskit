@@ -6,7 +6,7 @@ mod common;
 mod tls12_support;
 
 use tlskit::Alert;
-use tlskit::auth::{Authenticator, ServerAuth, SignatureScheme, Verdict};
+use tlskit::auth::{Authenticator, ProtocolVersion, ServerAuth, SignatureScheme, Verdict};
 
 type Seen = (Vec<Vec<u8>>, u16, Vec<u8>, Vec<u8>, Option<String>);
 
@@ -36,6 +36,7 @@ fn authenticator_receives_chain_and_signed_data() {
     };
     let (leaf, ca) = ([0x30u8, 0x01, 0xaa], [0x30u8, 0x01, 0xbb]);
     let auth = ServerAuth {
+        version: ProtocolVersion::Tls13,
         server_name: Some("example.test"),
         certificates: vec![&leaf[..], &ca[..]],
         scheme: SignatureScheme::ECDSA_SECP256R1_SHA256,

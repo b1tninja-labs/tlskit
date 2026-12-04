@@ -441,6 +441,36 @@ const INVENTORY: &[(&str, &str, Class, &str)] = &[
     ),
     ("tls.rs", "RandomError", Class::Public, "a unit error"),
     (
+        "tls.rs",
+        "FailClosedRandom",
+        Class::Secret,
+        "wraps the caller's random source, whose draws are secrets; Debug names the type only",
+    ),
+    (
+        "tls.rs",
+        "RandomFailure",
+        Class::Public,
+        "a shared flag: has the source failed",
+    ),
+    (
+        "signer.rs",
+        "RsaPssSigner",
+        Class::Secret,
+        "an RSA private key and a random source",
+    ),
+    (
+        "signer.rs",
+        "RsaPkcs1Signer",
+        Class::Secret,
+        "an RSA private key",
+    ),
+    (
+        "signer.rs",
+        "EcdsaSigner",
+        Class::Secret,
+        "a P-256 or P-384 secret scalar",
+    ),
+    (
         "tls12.rs",
         "Offered",
         Class::Public,
@@ -2045,6 +2075,7 @@ fn no_secret_in_debug_or_error() {
     server_side_resumption(&mut cov);
     dtls_client(&mut cov);
     dtls_server_peer(&mut cov);
+    signers(&mut cov);
 
     // Every entry that holds a secret or plaintext was built and looked at.
     let mut unexercised = Vec::new();
@@ -2101,6 +2132,26 @@ const WIPES: &[(&str, &str, Wipe)] = &[
         ViaGeneric("resume.rs", "Secret"),
     ),
     ("tls.rs", "Client", ViaGeneric("tls13_keys.rs", "Secret")),
+    (
+        "tls.rs",
+        "FailClosedRandom",
+        No("holds the caller's random source, no key material of its own"),
+    ),
+    (
+        "signer.rs",
+        "RsaPssSigner",
+        No("holds the caller's RsaPrivateKey, which wipes itself (rsa.rs RsaPrivateKey row)"),
+    ),
+    (
+        "signer.rs",
+        "RsaPkcs1Signer",
+        No("holds the caller's RsaPrivateKey, which wipes itself (rsa.rs RsaPrivateKey row)"),
+    ),
+    (
+        "signer.rs",
+        "EcdsaSigner",
+        No("holds the caller's SecretKey, which wipes itself (weier.rs SecretKey row)"),
+    ),
     (
         "tls.rs",
         "Event",
@@ -2849,6 +2900,45 @@ fn tls13_server_and_resumption(cov: &mut Coverage) {
     let mut fresh = Server13::new(cfg(), inputs(), FakeSigner).unwrap();
     let e = fresh.handle_input(&marked(67, 40)).unwrap_err();
     assert_error_clean("server garbage input", &e, &all);
+}
+
+// ------------------------------------------------------------------ the ready-made signers
+
+/// The signers print no key, and a signing error is a fixed string.
+fn signers(cov: &mut Coverage) {
+    use tlskit::signer::{EcdsaSigner, RsaPkcs1Signer, RsaPssSigner};
+    let key = tls12_support::rsa_key();
+    let rsa = tlskit::rsa::RsaPrivateKey::from_be_bytes(&key.n, &key.e, &key.d).unwrap();
+    let log = std::rc::Rc::default();
+    let rng = TlsRng {
+        state: Vec::new(),
+        log: std::rc::Rc::clone(&log),
+    };
+    let ec: [u8; 32] = arr(91);
+    let marks: Marks = vec![("d", &key.d), ("n", &key.n), ("ec scalar", &ec)];
+    let pss = RsaPssSigner::new(rsa.clone(), Box::new(rng));
+    let pkcs1 = RsaPkcs1Signer::new(rsa.clone());
+    let p256_key = tlskit::p256::SecretKey::from_random_octets(&ec);
+    let ecdsa = EcdsaSigner::p256(p256_key.unwrap());
+    assert_debug_clean("RsaPssSigner", &pss, &marks);
+    assert_debug_clean("RsaPkcs1Signer", &pkcs1, &marks);
+    assert_debug_clean("EcdsaSigner", &ecdsa, &marks);
+    cov.hit("signer.rs", "RsaPssSigner");
+    cov.hit("signer.rs", "RsaPkcs1Signer");
+    cov.hit("signer.rs", "EcdsaSigner");
+    // A failing source: a fixed-string error and no signature.
+    let mut failing = RsaPssSigner::new(rsa, Box::new(FailingRng));
+    let e = failing
+        .sign_with(
+            tlskit::auth::SignatureScheme::RSA_PSS_RSAE_SHA256,
+            b"content",
+        )
+        .unwrap_err();
+    assert_error_clean("RsaPssSigner failing rng", &e, &marks);
+    let (adapter, failure) = tlskit::tls::FailClosedRandom::new(Box::new(FailingRng));
+    assert_debug_clean("FailClosedRandom", &adapter, &marks);
+    assert_debug_clean("RandomFailure", &failure, &marks);
+    cov.hit("tls.rs", "FailClosedRandom");
 }
 
 // ------------------------------------------------------------------ the combined client (`tls`)

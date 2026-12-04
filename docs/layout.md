@@ -27,7 +27,7 @@ Every `pub mod` of `src/lib.rs` is in the table (`tests/docs_sync.rs` fails when
 | Record layer | `record` (TLS 1.2, TLS 1.3, DTLS 1.2) |
 | Client front end | `tls` (one client for TLS 1.3 and TLS 1.2) |
 | Handshake engines | `tls13` (client over messages and over records), `tls12` (client), `tls12_msg` (TLS 1.2 message codecs) |
-| Server test peers | `tls13_server`, `tls12_server`, `tls13_server_resume`, `tls12_server_resume`, `dtls_server` (not hardened for internet exposure, decision D3) |
+| Server test peers | `tls13_server`, `tls12_server`, `tls13_server_resume`, `tls12_server_resume`, `dtls_server` (not hardened for internet exposure, decision D3), `signer` (ready-made RSA and ECDSA signers for them) |
 | DTLS 1.2 | `dtls` (client engine over datagrams), `dtls_server` (server test peer), `dtls_frag`, `dtls_cookie`, `dtls_timer` |
 | Policy and extras | `auth`, `resume`, `exporter` |
 
@@ -38,7 +38,7 @@ engine. `ct` and `error` are used by everything. The front end `tls` sits over `
 
 `tests/<module>.rs` for each module (same name), with support code in `tests/common`, `tests/ec_support`,
 `tests/facade_support`, `tests/tls12_support` and `tests/tls12_resume_support`. Cross-cutting files:
-`tests/traces.rs` (RFC 8448 byte for byte), `tests/loopback.rs` (the crate's own client and server roles over
+`tests/traces.rs` (RFC 8448 byte for byte), `tests/apigaps.rs` (the consumer-gap rows), `tests/loopback.rs` (the crate's own client and server roles over
 in-memory queues; stubs until its rows land), `tests/robustness.rs` (mutation sweeps), `tests/noleak.rs` (no secret in
 `Debug`, `Display` or an `Error`), `tests/rdp_needs.rs` (the M9 rows), `tests/roadmap_rows.rs`
 (`docs/notes/roadmap-rows.md`), `tests/docs_sync.rs` (this file's lists against the code). The examples in
@@ -57,6 +57,7 @@ kept in step with the directory:
 
 - `aead.md`: AES, CBC, GCM, ChaCha20-Poly1305 and the `Aead` trait (`aes`, `cbc`, `gcm`, `chacha`, `aead`).
 - `audit-aead.md`: the mutation audit of `aes`, `cbc`, `gcm`, `chacha` and `aead`, mutant to test (`tests/audit_aead.rs`).
+- `apigaps.md`: the API gaps the first consumer (`rdpkit` `rdpconnect`) found: version in `ServerAuth`, facade `peer_certificates`, the alert contract, ready-made signers, the randomness contract, the legacy TLS owner decision (`signer`, `tests/apigaps.rs`).
 - `audit-dtls.md`: the mutation audit of the DTLS 1.2 client engine (`dtls`, with spot checks of `dtls_frag`, `dtls_timer`, `dtls_cookie`, `record_dtls`) and its corruption sweep (`tests/audit_dtls.rs`).
 - `audit-ec.md`: the mutation audit of the EC modules (`x25519`, `p256`, `p384`, `ecdsa`; `tests/audit_ec.rs`).
 - `audit-hash.md`: the mutation audit of `hash`, `sha1`, `sha2`, `hmac`, `hkdf`, `prf` and `ct` (`tests/audit_hash.rs`).

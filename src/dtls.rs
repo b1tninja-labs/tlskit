@@ -194,6 +194,8 @@ pub struct Client<A: Authenticator> {
     early: VecDeque<Vec<u8>>,
     /// Set while a datagram is processed: a record repeated the peer's previous flight.
     peer_duplicate: bool,
+    /// A fatal alert the peer sent, to be returned by the `handle_datagram` that read it.
+    peer_alert: Option<Alert>,
     /// Set when the receive side moved to a new epoch.
     epoch_advanced: bool,
 }
@@ -239,6 +241,7 @@ impl<A: Authenticator> Client<A> {
             future: VecDeque::new(),
             early: VecDeque::new(),
             peer_duplicate: false,
+            peer_alert: None,
             epoch_advanced: false,
         };
         client.send_hello(now_ms)?;
@@ -333,7 +336,9 @@ impl<A: Authenticator> Client<A> {
     ///
     /// A protocol violation by the peer or a refused parameter: an out-of-order or malformed handshake message, a
     /// Finished that does not verify, an [`Authenticator`] rejection, too many `HelloVerifyRequest`s. It is fatal;
-    /// the alert to send is already in [`Client::poll_transmit`]. Invalid records are not errors.
+    /// the alert to send is already in [`Client::poll_transmit`]. Invalid records are not errors. A fatal alert from
+    /// the server is `Error::Alert(alert)` carrying its description, with [`Event::Alert`] queued and nothing sent back
+    /// (a `close_notify` is not an error: it is [`Event::Closed`]).
     pub fn handle_datagram(&mut self, now_ms: u64, datagram: &[u8]) -> Result<()> {
         if self.is_closed() {
             return Ok(());
@@ -346,7 +351,11 @@ impl<A: Authenticator> Client<A> {
                 return Err(self.fail(e));
             }
             if self.is_closed() {
-                return Ok(());
+                // A fatal alert from the peer is an error as well as an event (as in the TLS engines).
+                return self
+                    .peer_alert
+                    .take()
+                    .map_or(Ok(()), |a| Err(Error::Alert(a)));
             }
             if core::mem::take(&mut self.epoch_advanced) {
                 // Records that were ahead of the key change can be read now.
@@ -662,6 +671,7 @@ impl<A: Authenticator> Client<A> {
             Err(Error::Alert(alert)) => {
                 // The peer ended it: nothing is sent back.
                 self.events.push_back(Event::Alert(alert));
+                self.peer_alert = Some(alert);
                 self.end(Phase::Dead);
                 Ok(())
             }

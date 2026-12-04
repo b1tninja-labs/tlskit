@@ -205,6 +205,8 @@ pub struct Server {
     ccs_pending: bool,
     /// Set while a datagram is processed: a record repeated the peer's previous flight.
     peer_duplicate: bool,
+    /// A fatal alert the peer sent, to be returned by the `handle_datagram` that read it.
+    peer_alert: Option<Alert>,
     /// Set when the receive side moved to a new epoch.
     epoch_advanced: bool,
 }
@@ -259,6 +261,7 @@ impl Server {
             future: VecDeque::new(),
             ccs_pending: false,
             peer_duplicate: false,
+            peer_alert: None,
             epoch_advanced: false,
         })
     }
@@ -346,7 +349,8 @@ impl Server {
     /// A protocol violation by the peer or a refused parameter: an out-of-order or malformed handshake message, a
     /// `Finished` that does not verify, no acceptable suite. It is fatal; the alert to send is already in
     /// [`Server::poll_transmit`]. Invalid records, and a `ClientHello` that does not parse before the cookie is
-    /// valid, are not errors.
+    /// valid, are not errors. A fatal alert from the client is `Error::Alert(alert)` carrying its description, with
+    /// [`Event::Alert`] queued and nothing sent back (a `close_notify` is not an error: it is [`Event::Closed`]).
     pub fn handle_datagram(&mut self, now_ms: u64, datagram: &[u8]) -> Result<()> {
         if self.is_closed() {
             return Ok(());
@@ -362,7 +366,11 @@ impl Server {
                 return Err(self.fail(e));
             }
             if self.is_closed() {
-                return Ok(());
+                // A fatal alert from the peer is an error as well as an event (as in the TLS engines).
+                return self
+                    .peer_alert
+                    .take()
+                    .map_or(Ok(()), |a| Err(Error::Alert(a)));
             }
             if core::mem::take(&mut self.epoch_advanced) {
                 // Records that were ahead of the key change can be read now.
@@ -822,6 +830,7 @@ impl Server {
             Err(Error::Alert(alert)) => {
                 // The peer ended it: nothing is sent back.
                 self.events.push_back(Event::Alert(alert));
+                self.peer_alert = Some(alert);
                 self.end(Phase::Dead);
                 Ok(())
             }
