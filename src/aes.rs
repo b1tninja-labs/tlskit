@@ -308,7 +308,8 @@ mod tests {
 
     #[test]
     fn gf_multiplication_worked_example() {
-        // FIPS 197 section 4.2: {57} . {13} = {fe}. {57} . {83} = {c1} is not in the 2023 text (section 4.1 has {57} xor {83} = {d4}).
+        // FIPS 197 (2023) section 4.2, Eq. 4.7: {57} . {13} = {fe}. {57} . {83} = {c1} is not in that text (section 4.1 has {57} xor {83} = {d4}); the {c1} product is unverified.
+
         assert_eq!(gmul(0x57, 0x83), 0xc1);
         assert_eq!(gmul(0x57, 0x13), 0xfe);
     }

@@ -125,3 +125,14 @@ FIPS 197 (sha256 `2e94fd7b8805c45b353ff45841c6f9cd931e6cf7a76be20e787e6463ba999b
 - Read through `rfc_grep`/`rfc_read`: RFC 3279 §2.2.2¶15-16 (the ECDSA signature section is 2.2.2, not 2.2.3), RFC 5480 Appendix A¶75, RFC 9846 §4.3.3¶7 and ¶10.
 - Not read: RFC 4492 (named by RFC 9846 for the structure, obsolete), X9.62, any published malformed-ECDSA vector set. Whether deployed TLS peers send non-DER signatures is unverified.
 
+=======
+## NIST re-read (merge of `nist-b`, 2026-12-04)
+
+- `nist_read`, `nist_cite` and `nist_info` answered for SP 800-38A, SP 800-38D and FIPS 186-5 (`nist_search` still fails on
+  the index schema). SP 800-186 §3.2.1.3 and §3.2.1.4 and FIPS 197 §3.4, §4.2, §5.1.1, §5.2 were read with the file reader at the
+  pinned paths. File sizes, SHA-256, line ranges, cite lines and the digit-by-digit P-256/P-384 table are in
+  `docs/notes/nist-b.md`.
+- Corrected: SP 800-38D decryption steps are §7.2 (not §5.2.2); FIPS 197 §4.2 has no {57}.{83} example in the 2023 text;
+  the A.2.2 key generation maps differently from FIPS (d = x + 1); the rejection probability for P-384 is about 2^-194.
+- SP 800-38A F.1/F.2 vectors in `tests/aes.rs` are confirmed against the text. Still unread: McGrew-Viega GCM cases,
+  FIPS 197 Appendix C (2001), SP 800-186 D.1, FIPS 186-5 A.3.3.
