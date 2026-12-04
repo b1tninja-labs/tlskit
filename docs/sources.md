@@ -102,3 +102,10 @@ otherwise. Calls issued in parallel errored where the same call alone worked; `r
   `primarysource itu index X.690#2021-02`), RFC 3279 and RFC 5480 ECDSA sections, SEC 1. The strict-DER row says so.
 - From memory, validated only by tests: Renes-Costello-Batina formulas, X25519 low-order points. See `docs/notes/oracles.md`.
 - Not built: compressed points, P-521, X448, SPKI parsing, blinding, A.2.1 key generation with extra bits.
+
+## Signature helper (`sigverify`, 2026-12-04)
+
+- Read through `rfc_read`: RFC 9846 §4.3.3 (Signature Algorithms) and §4.5.2 (Certificate Verify); RFC 5246 §7.4.1.4.1
+  and §7.2.2¶21. The briefing's "section 4.2.3 and 4.4.3" are RFC 8446 numbers; RFC 9846 numbers them 4.3.3 and 4.5.2.
+  RFC 5246 is obsolete by status; it gives no curve/hash pair table in §7.4.1.4.1, so the TLS 1.2 ECDSA rule comes from
+  RFC 9846 §4.3.3 (any advertised curve). See `docs/notes/sigverify.md`.
