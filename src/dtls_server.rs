@@ -231,6 +231,7 @@ impl Server {
         if config.cookie_period_ms == 0 {
             return Err(Error::Invalid("cookie period is zero"));
         }
+        let mut config = config;
         let engine = ServerHandshake::new_dtls(config.tls, rng)?;
         let mut tx = DtlsSender::new();
         tx.set_pmtu(Some(config.pmtu));
@@ -239,7 +240,7 @@ impl Server {
             tx,
             rx: DtlsReceiver::new(),
             seq0: 0,
-            cookies: CookieGenerator::new(config.cookie_secret),
+            cookies: CookieGenerator::new(core::mem::take(&mut config.cookie_secret)),
             require_cookie: config.require_cookie,
             cookie_period_ms: config.cookie_period_ms,
             address: config.client_address,
@@ -924,7 +925,11 @@ impl Server {
 /// A datagram holding one `HelloVerifyRequest` in an epoch-0 record whose sequence number is the one of the
 /// `ClientHello`'s record (RFC 6347 section 4.2.1) and whose `message_seq` is the `ClientHello`'s. It is built from
 /// the arguments alone, so building it changes nothing in the server.
-fn hello_verify_datagram(message_seq: u16, record_sequence: u64, hvr_body: &[u8]) -> Result<Vec<u8>> {
+fn hello_verify_datagram(
+    message_seq: u16,
+    record_sequence: u64,
+    hvr_body: &[u8],
+) -> Result<Vec<u8>> {
     let message = dtls_frag::transcript_form(
         crate::dtls_cookie::HELLO_VERIFY_REQUEST,
         message_seq,

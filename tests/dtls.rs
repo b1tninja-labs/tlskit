@@ -804,14 +804,18 @@ fn server_handshake_with_cookie() {
     assert_eq!(server.cipher_suite(), Some(CipherSuite(0xc02b)));
     assert_eq!(client.poll_event(), Some(Event::HandshakeComplete));
     client.send_application_data(b"hello server").unwrap();
-    server.handle_datagram(50, &client.poll_transmit().unwrap()).unwrap();
+    server
+        .handle_datagram(50, &client.poll_transmit().unwrap())
+        .unwrap();
     server.poll_event(); // HandshakeComplete
     assert_eq!(
         server.poll_event(),
         Some(Event::ApplicationData(b"hello server".to_vec()))
     );
     server.send_application_data(b"hello client").unwrap();
-    client.handle_datagram(50, &server.poll_transmit().unwrap()).unwrap();
+    client
+        .handle_datagram(50, &server.poll_transmit().unwrap())
+        .unwrap();
     assert_eq!(
         client.poll_event(),
         Some(Event::ApplicationData(b"hello client".to_vec()))

@@ -54,8 +54,8 @@ use crate::dtls_frag;
 use crate::error::{Alert, Error, Result};
 use crate::hash::{Digest, Hash};
 use crate::record::{
-    ContentType, DTLS12_VERSION, HandshakeBuffer as RecordHandshakeBuffer, Received, Tls12Protection,
-    Tls12Receiver, Tls12Sender, Tls12WriteKeys,
+    ContentType, DTLS12_VERSION, HandshakeBuffer as RecordHandshakeBuffer, Received,
+    Tls12Protection, Tls12Receiver, Tls12Sender, Tls12WriteKeys,
 };
 use crate::rsa::RsaPrivateKey;
 use crate::sha2::{Sha256, Sha384};
@@ -585,7 +585,9 @@ impl ServerHandshake {
     /// a different protocol) or a suite is not AEAD (the DTLS record layer here protects with AEAD only).
     pub fn new_dtls(config: ServerConfig, rng: Box<dyn Random>) -> Result<Self> {
         if config.tls13_capable {
-            return Err(Error::Invalid("a DTLS 1.2 server cannot be TLS 1.3 capable"));
+            return Err(Error::Invalid(
+                "a DTLS 1.2 server cannot be TLS 1.3 capable",
+            ));
         }
         for suite in &config.cipher_suites {
             if suite.params().is_some_and(|p| {

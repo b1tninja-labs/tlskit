@@ -717,6 +717,18 @@ const INVENTORY: &[(&str, &str, Class, &str)] = &[
     ),
     ("dtls.rs", "Event", Class::Plaintext, "ApplicationData"),
     (
+        "dtls_server.rs",
+        "Config",
+        Class::Secret,
+        "the cookie HMAC secret and the credentials",
+    ),
+    (
+        "dtls_server.rs",
+        "Server",
+        Class::Secret,
+        "the DTLS server test peer: master secret, keys, cookie secret, plaintext queued for the caller",
+    ),
+    (
         "tls12.rs",
         "Client",
         Class::Secret,
@@ -1999,6 +2011,7 @@ fn no_secret_in_debug_or_error() {
     tls_facade(&mut cov);
     tls12_resumption(&mut cov);
     dtls_client(&mut cov);
+    dtls_server_peer(&mut cov);
 
     // Every entry that holds a secret or plaintext was built and looked at.
     let mut unexercised = Vec::new();
@@ -2157,6 +2170,18 @@ const WIPES: &[(&str, &str, Wipe)] = &[
         "dtls.rs",
         "Event",
         No("plaintext handed to the caller, who owns it"),
+    ),
+    (
+        "dtls_server.rs",
+        "Config",
+        No(
+            "the caller's configuration value: Server::new wipes the caller's copy of the cookie secret it takes, the credentials are the caller's own keys",
+        ),
+    ),
+    (
+        "dtls_server.rs",
+        "Server",
+        ViaGeneric("tls12_server.rs", "Secret"),
     ),
     ("tls12.rs", "Client", ViaGeneric("tls12.rs", "Secret")),
     ("tls12.rs", "Handshake", Via("tls12.rs", "Secret")),
@@ -2961,6 +2986,71 @@ fn dtls_client(cov: &mut Coverage) {
         }
         assert_debug_clean("dtls::Client after a forged record", &p.client, &marks);
     }
+}
+
+/// The DTLS server test peer after a full handshake with the crate's client, with application data from the client
+/// and after a forged record: its `Debug`, the `Config`, the `Event` and every error show none of the secrets.
+fn dtls_server_peer(cov: &mut Coverage) {
+    use tlskit::dtls::Event;
+    use tlskit::dtls_server::{Config, Server};
+    let key = tls12_support::rsa_key();
+    let cookie_secret = [0x5au8; 32];
+    let plain = PLAIN.to_vec();
+    let marks: Marks = vec![
+        ("rsa private exponent", &key.d),
+        ("ecdsa private key", &tls12_support::ECDSA256_SECRET),
+        ("cookie secret", &cookie_secret),
+        ("plaintext", &plain),
+    ];
+    let cfg = Config::new(server12_config(), b"192.0.2.1:4433".to_vec(), cookie_secret);
+    assert_debug_clean("dtls_server::Config", &cfg, &marks);
+    cov.hit("dtls_server.rs", "Config");
+    let mut bad = Config::new(server12_config(), Vec::new(), cookie_secret);
+    bad.pmtu = 10;
+    assert_error_clean(
+        "dtls_server::Server::new with a tiny MTU",
+        &Server::new(bad, tls12_support::random(1))
+            .map(|_| ())
+            .unwrap_err(),
+        &marks,
+    );
+    let mut server = Server::new(cfg, tls12_support::random(2)).unwrap();
+    let mut client = dtls_support::client_with(
+        dtls_support::dtls_config(0xc02b, tls12_support::P256, 1200),
+        5,
+    );
+    for now in 0..40 {
+        while let Some(d) = client.poll_transmit() {
+            server.handle_datagram(now, &d).unwrap();
+        }
+        while let Some(d) = server.poll_transmit() {
+            client.handle_datagram(now, &d).unwrap();
+        }
+        if client.is_established() && server.is_established() {
+            break;
+        }
+    }
+    assert!(server.is_established() && client.is_established());
+    assert_debug_clean("dtls_server::Server", &server, &marks);
+    cov.hit("dtls_server.rs", "Server");
+    client.send_application_data(&plain).unwrap();
+    let d = client.poll_transmit().unwrap();
+    server.handle_datagram(50, &d).unwrap();
+    let mut ev = None;
+    while let Some(e) = server.poll_event() {
+        if matches!(e, Event::ApplicationData(_)) {
+            ev = Some(e);
+        }
+    }
+    let ev = ev.expect("the application data arrives");
+    assert_eq!(ev, Event::ApplicationData(plain.clone()));
+    assert_debug_clean("dtls_server event", &ev, &marks);
+    let mut forged = d.clone();
+    *forged.last_mut().unwrap() ^= 1;
+    if let Err(e) = server.handle_datagram(51, &forged) {
+        assert_error_clean("dtls_server forged record", &e, &marks);
+    }
+    assert_debug_clean("dtls_server::Server after a forged record", &server, &marks);
 }
 
 fn tls12_resumption(cov: &mut Coverage) {

@@ -29,9 +29,7 @@ use tlskit::dtls_frag::{Fragment, transcript_form};
 use tlskit::dtls_server::{Config as ServerCfg, MIN_PMTU as SERVER_MIN_PMTU, Server};
 use tlskit::dtls_timer;
 use tlskit::error::{Alert, Error};
-use tlskit::record::{
-    ContentType, DtlsReceiver, DtlsSender, Tls12Protection, Tls12WriteKeys,
-};
+use tlskit::record::{ContentType, DtlsReceiver, DtlsSender, Tls12Protection, Tls12WriteKeys};
 use tlskit::tls12::{Config as TlsConfig, Handshake, Output};
 use tlskit::tls12_msg::{CipherSuite, NamedGroup};
 use tlskit::tls12_server::{Credential, ServerConfig};
@@ -245,8 +243,12 @@ impl Link {
 }
 
 fn app_roundtrip(l: &mut Link) {
-    l.client.send_application_data(b"ping from the client").unwrap();
-    l.server.send_application_data(b"pong from the server").unwrap();
+    l.client
+        .send_application_data(b"ping from the client")
+        .unwrap();
+    l.server
+        .send_application_data(b"pong from the server")
+        .unwrap();
     l.settle(2_000);
     assert!(
         l.server_events
@@ -427,7 +429,10 @@ fn cookie_of(hvr_datagram: &[u8]) -> Vec<u8> {
     let msgs = plain_messages(&[hvr_datagram.to_vec()]);
     assert_eq!(msgs.len(), 1);
     assert_eq!(msgs[0].0, HVR);
-    HelloVerifyRequest::parse(&msgs[0].2).unwrap().cookie.to_vec()
+    HelloVerifyRequest::parse(&msgs[0].2)
+        .unwrap()
+        .cookie
+        .to_vec()
 }
 
 /// The ClientHello message of a client datagram (first record), body and message_seq.
@@ -496,7 +501,10 @@ fn hello_verify_request_is_stateless_and_numbered_after_the_client_hello() {
     let flight2 = drain(&mut s);
     // The initial ServerHello takes the record sequence number and the message_seq of the ClientHello (RFC 6347
     // section 4.2.1), so the client's replay window keeps it although the HelloVerifyRequest used 0 before.
-    assert_eq!(records_of(&flight2[0])[0].0.sequence, record_sequence_of(&hello2[0]));
+    assert_eq!(
+        records_of(&flight2[0])[0].0.sequence,
+        record_sequence_of(&hello2[0])
+    );
     let msgs = plain_messages(&flight2);
     assert_eq!(
         msgs.iter().map(|m| (m.0, m.1)).collect::<Vec<_>>(),
@@ -560,8 +568,14 @@ fn wrong_cookies_are_treated_as_none_and_a_valid_one_is_not_transferable() {
     let (_, body) = hello_of(&hello2);
     let fields = ClientHelloFields::parse(&body).unwrap();
     assert_eq!(fields.cookie, &cookie[..]);
-    let at = body.len() - fields.extensions.len() - 2 - fields.compression_methods.len() - 1
-        - fields.cipher_suites.len() - 2 - fields.cookie.len();
+    let at = body.len()
+        - fields.extensions.len()
+        - 2
+        - fields.compression_methods.len()
+        - 1
+        - fields.cipher_suites.len()
+        - 2
+        - fields.cookie.len();
 
     // Every bit of the cookie matters: a bad cookie is answered like no cookie (a fresh HelloVerifyRequest), and the
     // server keeps no state.
@@ -572,12 +586,21 @@ fn wrong_cookies_are_treated_as_none_and_a_valid_one_is_not_transferable() {
         assert!(fresh.is_stateless(), "byte {i}");
         let out = drain(&mut fresh);
         assert_eq!(out.len(), 1, "byte {i}");
-        assert_eq!(cookie_of(&out[0]), cookie, "the answer carries the right cookie, byte {i}");
+        assert_eq!(
+            cookie_of(&out[0]),
+            cookie,
+            "the answer carries the right cookie, byte {i}"
+        );
+        assert_eq!(
+            plain_messages(&out)[0].1,
+            1,
+            "numbered like the ClientHello it answers, byte {i}"
+        );
     }
     // Each parameter the cookie covers: version, random, session_id (none here), cipher suites, compression.
     let covered = [
-        0,  // version
-        2,  // random
+        0,                             // version
+        2,                             // random
         33 + 1 + 1 + cookie.len() + 3, // a cipher suite octet (after its length)
     ];
     for off in covered {
@@ -626,7 +649,10 @@ fn a_replayed_client_hello_after_the_handshake_changes_nothing() {
         .unwrap();
     let before = l.log.len();
     l.server.handle_datagram(l.now + 5_000, &hello2).unwrap();
-    assert!(l.server.poll_transmit().is_none(), "a replayed record is dropped silently");
+    assert!(
+        l.server.poll_transmit().is_none(),
+        "a replayed record is dropped silently"
+    );
     assert!(l.server.is_established());
     assert_eq!(l.log.len(), before);
     // The same ClientHello in a fresh record (as a retransmitting client would send it) is a repeat of the client's
@@ -645,7 +671,11 @@ fn fragmented_client_hello_across_datagrams_in_any_order() {
         let mut c = client_with(dtls_config(0xc02b, P256, 64), 31);
         let mut s = server(0xc02b, P256, 1200);
         let mut hello1 = drain_client(&mut c);
-        assert!(hello1.len() > 2, "the ClientHello is fragmented: {}", hello1.len());
+        assert!(
+            hello1.len() > 2,
+            "the ClientHello is fragmented: {}",
+            hello1.len()
+        );
         if reverse {
             hello1.reverse();
         }
@@ -653,7 +683,10 @@ fn fragmented_client_hello_across_datagrams_in_any_order() {
         for (i, d) in hello1.iter().enumerate() {
             s.handle_datagram(0, d).unwrap();
             if i + 1 < n {
-                assert!(s.poll_transmit().is_none(), "nothing until the ClientHello is whole");
+                assert!(
+                    s.poll_transmit().is_none(),
+                    "nothing until the ClientHello is whole"
+                );
             }
         }
         assert!(s.is_stateless());
@@ -693,7 +726,12 @@ fn an_oversized_or_garbled_client_hello_is_ignored_without_state() {
     assert!(s.is_stateless());
     assert!(s.poll_transmit().is_none());
     // Datagrams that are no DTLS at all, and epoch-1 or application records before any state, are ignored.
-    for d in [&[][..], &[0x17][..], &[0x16, 0xfe, 0xfd][..], &[0xff; 40][..]] {
+    for d in [
+        &[][..],
+        &[0x17][..],
+        &[0x16, 0xfe, 0xfd][..],
+        &[0xff; 40][..],
+    ] {
         s.handle_datagram(0, d).unwrap();
     }
     let mut app = vec![23, 0xfe, 0xfd, 0, 1, 0, 0, 0, 0, 0, 0, 0, 3, 1, 2, 3];
@@ -817,8 +855,63 @@ fn duplicated_and_reordered_datagrams() {
                 l.client_error,
                 l.server_error
             );
-            assert!(l.client_error.is_none() && l.server_error.is_none(), "seed {seed}");
+            assert!(
+                l.client_error.is_none() && l.server_error.is_none(),
+                "seed {seed}"
+            );
             app_roundtrip(&mut l);
+        }
+    }
+}
+
+#[test]
+fn dtls12_loopback_with_loss_and_reorder() {
+    // The crate's DTLS client and DTLS server over a channel that drops, duplicates and reorders: every suite and
+    // group, several seeds, both PMTUs; the handshake completes, data flows both ways, close_notify ends both.
+    for (n, (suite, group)) in MATRIX.into_iter().enumerate() {
+        for seed in 1..=4u64 {
+            let pmtu = if seed % 2 == 0 { 1200 } else { 320 };
+            let mut l = Link::new(
+                client_with(dtls_config(suite, group, pmtu), seed + 100 * n as u64),
+                server(suite, group, pmtu),
+                NetConfig {
+                    latency_ms: 15,
+                    jitter_ms: 60,
+                    loss_permille: 120,
+                    dup_permille: 200,
+                    ..NetConfig::default()
+                },
+                seed * 31 + n as u64,
+            );
+            l.handshake();
+            assert!(
+                l.client.is_established() && l.server.is_established(),
+                "{suite:#x} seed {seed}: {:?} {:?}",
+                l.client_error,
+                l.server_error
+            );
+            // Retransmissions may follow for a while; the channel stays lossy for the data too, so send until it
+            // arrives (the datagrams are unreliable by design).
+            for attempt in 0..40 {
+                if l.server_events
+                    .iter()
+                    .any(|e| matches!(e, Event::ApplicationData(_)))
+                    && l.client_events
+                        .iter()
+                        .any(|e| matches!(e, Event::ApplicationData(_)))
+                {
+                    break;
+                }
+                assert!(attempt < 39, "{suite:#x} seed {seed}: data never arrived");
+                l.client.send_application_data(b"ping").unwrap();
+                l.server.send_application_data(b"pong").unwrap();
+                l.settle(500);
+            }
+            // close_notify is not retransmitted (RFC 6347 section 4.2.7), so on this channel it may be lost: only an
+            // error would be wrong.
+            l.client.close().unwrap();
+            l.settle(5_000);
+            assert!(l.server_error.is_none() && l.client_error.is_none());
         }
     }
 }
@@ -859,7 +952,11 @@ fn small_pmtu_fragments_the_certificate_chain() {
         l.assert_established();
         let mut cert_fragments = 0;
         for (dir, d, _) in &l.log {
-            assert!(d.len() <= pmtu, "{dir:?} datagram of {} over {pmtu}", d.len());
+            assert!(
+                d.len() <= pmtu,
+                "{dir:?} datagram of {} over {pmtu}",
+                d.len()
+            );
             if *dir == Dir::ServerToClient {
                 for f in handshake_fragments(d) {
                     if f.0 == 11 {
@@ -870,7 +967,10 @@ fn small_pmtu_fragments_the_certificate_chain() {
             }
         }
         if pmtu <= 300 {
-            assert!(cert_fragments > 5, "pmtu {pmtu}: {cert_fragments} fragments");
+            assert!(
+                cert_fragments > 5,
+                "pmtu {pmtu}: {cert_fragments} fragments"
+            );
         }
         // The client was shown exactly the chain, whatever the fragmentation.
         assert_eq!(l.client.authenticator().calls[0].chain, big_chain());
@@ -901,8 +1001,14 @@ fn flight_retransmission_by_timer_with_back_off_then_failure() {
     let second = drain(&mut s);
     assert_eq!(second.len(), first.len());
     assert_eq!(
-        plain_messages(&second).iter().map(|m| (m.0, m.1)).collect::<Vec<_>>(),
-        plain_messages(&first).iter().map(|m| (m.0, m.1)).collect::<Vec<_>>()
+        plain_messages(&second)
+            .iter()
+            .map(|m| (m.0, m.1))
+            .collect::<Vec<_>>(),
+        plain_messages(&first)
+            .iter()
+            .map(|m| (m.0, m.1))
+            .collect::<Vec<_>>()
     );
     assert_eq!(plain_messages(&second), plain_messages(&first));
     assert!(record_sequence_of(&second[0]) > record_sequence_of(&first[0]));
@@ -954,7 +1060,10 @@ fn application_data_replay_and_tampering_are_dropped_silently() {
         events.push(e);
     }
     assert_eq!(events, vec![Event::ApplicationData(b"one".to_vec())]);
-    assert!(l.server.is_established(), "invalid records never end the association");
+    assert!(
+        l.server.is_established(),
+        "invalid records never end the association"
+    );
     assert!(l.server.poll_transmit().is_none(), "and are never answered");
     // The other way round.
     l.server.send_application_data(b"two").unwrap();
@@ -1017,10 +1126,15 @@ fn run_to_alert(suite_client: u16, suite_server: u16, group: u16) -> Link {
 fn unsupported_suites_end_in_handshake_failure() {
     // The client offers only ECDHE-RSA-AES128, the server only ECDHE-ECDSA-AES256: nothing in common.
     let l = run_to_alert(0xc02f, 0xc02c, P256);
-    assert!(matches!(l.server_error, Some(Error::Invalid(_))), "{:?}", l.server_error);
+    assert!(
+        matches!(l.server_error, Some(Error::Invalid(_))),
+        "{:?}",
+        l.server_error
+    );
     assert!(l.server.is_closed());
     assert!(
-        l.client_events.contains(&Event::Alert(Alert::HandshakeFailure)),
+        l.client_events
+            .contains(&Event::Alert(Alert::HandshakeFailure)),
         "{:?} {:?}",
         l.client_events,
         l.client_error
@@ -1116,7 +1230,10 @@ fn configuration_errors() {
 fn debug_output_hides_secrets() {
     let cfg = server_cfg(0xc02b, P256, 1200);
     let text = format!("{cfg:?}");
-    assert!(!text.contains("5a, 5a") && !text.contains("90, 90"), "{text}");
+    assert!(
+        !text.contains("5a, 5a") && !text.contains("90, 90"),
+        "{text}"
+    );
     let mut l = Link::standard(0xc02b, P256, 1200, NetConfig::default(), 91);
     l.handshake();
     let s = format!("{:?}", l.server);
@@ -1192,11 +1309,13 @@ impl Scripted {
                         let n = m.len();
                         m[n - 1] ^= 1;
                     }
-                    self.flight3.push((epoch, ContentType::Handshake, m.clone()));
+                    self.flight3
+                        .push((epoch, ContentType::Handshake, m.clone()));
                     datagrams.push(self.seal(epoch, ContentType::Handshake, &m));
                 }
                 Output::ChangeCipherSpec => {
-                    self.flight3.push((0, ContentType::ChangeCipherSpec, vec![1]));
+                    self.flight3
+                        .push((0, ContentType::ChangeCipherSpec, vec![1]));
                     datagrams.push(self.seal(0, ContentType::ChangeCipherSpec, &[1]));
                 }
                 Output::WriteKeys(k) => {
@@ -1218,7 +1337,10 @@ impl Scripted {
     /// Seals the held flight 3 again, afresh (new record sequence numbers), one datagram per record.
     fn resend_flight3(&mut self) -> Vec<Vec<u8>> {
         let items = self.flight3.clone();
-        items.iter().map(|(e, ct, m)| self.seal(*e, *ct, m)).collect()
+        items
+            .iter()
+            .map(|(e, ct, m)| self.seal(*e, *ct, m))
+            .collect()
     }
 
     /// Takes the server's flight 4; returns whether the handshake completed. A datagram is read a second time when
@@ -1341,7 +1463,11 @@ fn a_finished_before_the_key_exchange_is_unexpected() {
     assert!(matches!(err, Error::Invalid(_)));
     assert!(s.is_closed());
     let out = drain(&mut s);
-    assert_eq!(&records_of(&out[0])[0].1[..], &[2, 10], "unexpected_message(10)");
+    assert_eq!(
+        &records_of(&out[0])[0].1[..],
+        &[2, 10],
+        "unexpected_message(10)"
+    );
 }
 
 #[test]
@@ -1421,7 +1547,10 @@ fn every_bit_flip_of_every_client_datagram_never_panics_or_establishes_wrongly()
                 assert!(s.is_closed());
             }
             if s.is_established() {
-                assert!((1..=2).contains(&pos) || (5..11).contains(&pos), "datagram {i} octet {pos}");
+                assert!(
+                    (1..=2).contains(&pos) || (5..11).contains(&pos),
+                    "datagram {i} octet {pos}"
+                );
             }
         }
     }
@@ -1455,7 +1584,10 @@ fn flight_four_is_held_and_answers_a_repeat_of_flight_three_until_the_hold_ends(
         .collect();
     assert_eq!(
         kinds,
-        vec![(ContentType::ChangeCipherSpec, 0), (ContentType::Handshake, 1)]
+        vec![
+            (ContentType::ChangeCipherSpec, 0),
+            (ContentType::Handshake, 1)
+        ]
     );
     let seq0 = |ds: &[Vec<u8>]| records_of(&ds[0])[0].0.sequence;
     assert!(seq0(&f4b) > seq0(&f4));
@@ -1503,5 +1635,9 @@ fn a_protected_client_hello_after_the_handshake_is_refused_politely() {
     let r = c.rx.open_datagram(&out[0]);
     assert_eq!(r.records.len(), 1);
     assert_eq!(r.records[0].content_type, ContentType::Alert);
-    assert_eq!(&r.records[0].data[..], &[1, 100], "warning no_renegotiation(100)");
+    assert_eq!(
+        &r.records[0].data[..],
+        &[1, 100],
+        "warning no_renegotiation(100)"
+    );
 }
