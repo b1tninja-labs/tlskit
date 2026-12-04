@@ -143,3 +143,10 @@ FIPS 197 (sha256 `2e94fd7b8805c45b353ff45841c6f9cd931e6cf7a76be20e787e6463ba999b
   status, obsoleted by RFC 9147, which is DTLS 1.3 only; no current document restates DTLS 1.2, so RFC 6347 is the
   source for this module. `rfc_errata` was read for RFC 6347: nine reported, none verified; eid 8089 (case order in the
   §4.2.2 struct) changes no wire layout. Unread: §4.1.1 (datagram size), §4.2.4 retransmission, RFC 9147.
+=======
+## Exporters and channel bindings (branch `exporter`, 2026-12-04)
+
+- Read through `rfc_read`: RFC 5705 §4, §5, §6 (and erratum 4395); RFC 9846 §7.5; RFC 7627 §5.4 (obsolete, superseded by
+  RFC 9846); RFC 5929 §3, §4 (updated by RFC 9266; erratum 9041 reported, not adopted); RFC 9266 §2; RFC 8448 §3 (the
+  `exporter_secret` only: RFC 8448 has no exporter output).
+- Not read: RFC 9846 Appendix D and §F.1.4, RFC 5929 §1, §2, §5. Details in `docs/notes/exporter.md`.
