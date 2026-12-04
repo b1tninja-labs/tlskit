@@ -2,7 +2,8 @@
 //! ECC messages of RFC 8422), sans I/O, as a **test peer**.
 //!
 //! This is a test peer, not hardened for internet exposure (decision D3): it exists so the crate's own clients can be
-//! driven against a real implementation of the other role. It has no session cache, no resumption, no
+//! driven against a real implementation of the other role. Resumption (session id cache and tickets, see
+//! [`crate::tls12_server_resume`]) is off unless the caller passes a [`Resumption12`]; there is no
 //! renegotiation, no client authentication and no CBC suites; a `ClientHello` after the handshake is answered with
 //! a `no_renegotiation` warning. Timing of the ECDHE and RSA operations is as constant as the underlying key types
 //! are; nothing here has been measured.
@@ -67,9 +68,13 @@ use crate::tls12_msg::{
     self as msg, Bulk, CipherSuite, KeyExchange, NamedGroup, PrfHash, SuiteParams, extension_type,
     handshake_type,
 };
+use crate::tls12_server_resume::{Found, Resumption12};
 use crate::wire::{Reader, Writer};
 use crate::{ct, p256, p384, x25519};
 
+/// `session_ticket` extension type and `NewSessionTicket` message type (RFC 5077 sections 3.2 and 3.3).
+const SESSION_TICKET_EXT: u16 = 35;
+const NEW_SESSION_TICKET: u8 = 4;
 /// `verify_data_length`: 12 for every suite implemented (RFC 5246 section 7.4.9).
 const VERIFY_DATA_LEN: usize = 12;
 /// `TLS_EMPTY_RENEGOTIATION_INFO_SCSV` (RFC 5746 section 3.3).
@@ -267,6 +272,8 @@ struct Hello<'a> {
     versions: Option<Vec<u16>>,
     ems: bool,
     renegotiation_info: bool,
+    session_id: &'a [u8],
+    ticket: Option<&'a [u8]>,
 }
 
 /// What selection chose.
@@ -329,6 +336,8 @@ fn parse_client_hello(body: &[u8], dtls: bool) -> Step<Hello<'_>> {
         versions: None,
         ems: false,
         renegotiation_info: false,
+        session_id: sid.peek_rest(),
+        ticket: None,
     };
     // Extensions are present exactly when octets follow the compression methods (RFC 5246 section 7.4.1.2).
     if !r.is_empty() {
@@ -431,6 +440,8 @@ fn parse_extension<'a>(h: &mut Hello<'a>, t: u16, mut data: Reader<'a>) -> Step<
             }
             h.renegotiation_info = true;
         }
+        // The ticket (empty: the client asks for one), RFC 5077 section 3.2.
+        SESSION_TICKET_EXT => h.ticket = Some(data.peek_rest()),
         // Unknown extensions are ignored (RFC 5746 section 3.6).
         _ => {}
     }
@@ -474,6 +485,11 @@ pub struct ServerHandshake {
     expected_client_finished: Vec<u8>,
     pending_alert: Option<Alert>,
     dtls: Option<DtlsMode>,
+    resumption: Option<Box<Resumption12>>,
+    resumed: bool,
+    issue_ticket: bool,
+    new_session_id: Vec<u8>,
+    used_session_id: Vec<u8>,
 }
 
 /// What the engine needs to speak DTLS 1.2 instead of TLS 1.2 (see [`ServerHandshake::new_dtls`]).
@@ -565,6 +581,11 @@ impl ServerHandshake {
             expected_client_finished: Vec::new(),
             pending_alert: None,
             dtls: None,
+            resumption: None,
+            resumed: false,
+            issue_ticket: false,
+            new_session_id: Vec::new(),
+            used_session_id: Vec::new(),
         })
     }
 
@@ -577,7 +598,7 @@ impl ServerHandshake {
     /// sends is numbered like the `ClientHello` it answers (RFC 6347 section 4.2.1, with the erratum on that
     /// paragraph read as `message_seq`); the next ones count up from there. The caller handles the cookie exchange
     /// before the `ClientHello` reaches the engine, so the transcript starts with the `ClientHello` that carried
-    /// the cookie (section 4.2.1).
+    /// the cookie (section 4.2.1). Resumption is not offered in this mode.
     ///
     /// # Errors
     ///
@@ -636,6 +657,153 @@ impl ServerHandshake {
         } else {
             msg::TLS12_VERSION
         }
+    }
+
+    /// Switches on session resumption by id and by ticket as `resumption` says (see
+    /// [`crate::tls12_server_resume`]); without it every handshake is a full one.
+    #[must_use]
+    pub fn with_resumption(mut self, resumption: Resumption12) -> Self {
+        self.resumption = Some(Box::new(resumption));
+        self
+    }
+
+    /// Sets the caller's clock for sessions and tickets; no effect without resumption.
+    pub fn set_time(&mut self, now_ms: u64) {
+        if let Some(r) = self.resumption.as_mut() {
+            r.now_ms = now_ms;
+        }
+    }
+
+    /// True when the handshake was an abbreviated one: a session id or a ticket resumed.
+    #[must_use]
+    pub const fn resumed(&self) -> bool {
+        self.resumed
+    }
+
+    /// The session found for the `ClientHello`, when the server resumes it (RFC 5246 section 7.3, RFC 7627 section
+    /// 5.3, RFC 5077 section 3.4).
+    fn find_session(&self, h: &Hello<'_>) -> Step<Option<Found>> {
+        let Some(r) = self.resumption.as_deref() else {
+            return Ok(None);
+        };
+        let Some(found) = r.find(h.ticket, h.session_id) else {
+            return Ok(None);
+        };
+        let suite = CipherSuite(found.suite);
+        if !h.suites.contains(&found.suite)
+            || !self.suites.contains(&suite)
+            || suite.params().is_none()
+        {
+            return Ok(None);
+        }
+        match (found.ems, h.ems) {
+            // The original session lacked the extension but the hello has it: a full handshake (RFC 7627 5.3).
+            (false, true) => Ok(None),
+            (true, false) => fail(
+                Alert::HandshakeFailure,
+                "abbreviated handshake of an extended main secret session without the extension",
+            ),
+            (false, false) if !r.allow_legacy_without_ems => fail(
+                Alert::HandshakeFailure,
+                "abbreviated handshake without the extended main secret",
+            ),
+            _ => Ok(Some(found)),
+        }
+    }
+
+    /// The server's side of an abbreviated handshake (RFC 5246 section 7.3, figure 2): `ServerHello`, an optional
+    /// renewed ticket, `ChangeCipherSpec` and `Finished`; the client's follow.
+    fn resume_flight(&mut self, h: &Hello<'_>, found: &Found) -> Step<Vec<Output>> {
+        let suite = CipherSuite(found.suite);
+        let Some(params) = suite.params() else {
+            return fail(Alert::InternalError, "unknown suite");
+        };
+        let ems = found.ems;
+        self.client_random = h.random;
+        self.client_version = h.version;
+        self.client_server_name.clone_from(&h.server_name);
+        self.secure_renegotiation =
+            h.renegotiation_info || h.suites.contains(&SCSV_EMPTY_RENEGOTIATION_INFO);
+        let mut random = [0u8; 32];
+        self.rng.fill(&mut random);
+        if self.policy.tls13 {
+            random[24..].copy_from_slice(&DOWNGRADE_TLS12);
+        }
+        self.server_random = random;
+        let renew = found.by_ticket
+            && self
+                .resumption
+                .as_deref()
+                .is_some_and(|r| r.renew_tickets && r.ticket_key.is_some());
+        // The session id is echoed as sent: that is how the client tells resumption from a full handshake
+        // (RFC 5246 section 7.3; with a ticket, RFC 5077 section 3.4).
+        let mut w = Writer::new();
+        w.u16(self.wire_version());
+        w.bytes(&random);
+        dec(w.vec8(|w| {
+            w.bytes(h.session_id);
+            Ok(())
+        }))?;
+        w.u16(suite.0);
+        w.u8(0);
+        dec(w.vec16(|w| {
+            if self.secure_renegotiation {
+                w.u16(extension_type::RENEGOTIATION_INFO);
+                w.vec16(|w| w.vec8(|_| Ok(())))?;
+            }
+            if ems {
+                w.u16(extension_type::EXTENDED_MASTER_SECRET);
+                w.u16(0);
+            }
+            if renew {
+                w.u16(SESSION_TICKET_EXT);
+                w.u16(0);
+            }
+            Ok(())
+        }))?;
+        let mut out = vec![self.record_msg(handshake_type::SERVER_HELLO, w.as_slice())?];
+        if renew {
+            let Some(r) = self.resumption.as_deref() else {
+                return fail(Alert::InternalError, "no resumption state");
+            };
+            let body = dec(r.issue(&mut *self.rng, &found.master, found.suite, ems))?;
+            out.push(self.record_msg(NEW_SESSION_TICKET, &body)?);
+        }
+        let prf = params.prf;
+        let (client_keys, server_keys) = derive_key_block(
+            suite,
+            params.bulk,
+            prf,
+            &found.master,
+            &self.client_random,
+            &self.server_random,
+        );
+        self.master = Secret(found.master.to_vec());
+        let verify = finished_verify_data(prf, &found.master, false, &self.transcript);
+        let finished = dec(self.frame_message(handshake_type::FINISHED, &verify))?;
+        self.transcript.extend_from_slice(&finished);
+        self.expected_client_finished =
+            finished_verify_data(prf, &found.master, true, &self.transcript).to_vec();
+        if !found.by_ticket {
+            self.used_session_id = h.session_id.to_vec();
+        }
+        self.read_keys = Some(client_keys);
+        out.push(Output::ChangeCipherSpec);
+        out.push(Output::WriteKeys(server_keys));
+        out.push(Output::Handshake(finished));
+        self.choice = Some((
+            Choice {
+                suite,
+                params,
+                credential: 0,
+                group: None,
+                scheme: None,
+            },
+            ems,
+        ));
+        self.resumed = true;
+        self.state = State::WaitChangeCipherSpec;
+        Ok(out)
     }
 
     /// True once the handshake is complete and until the connection closes or fails.
@@ -709,6 +877,12 @@ impl ServerHandshake {
 
     /// Forgets keys and secrets (RFC 5246 section 7.2.2).
     fn forget(&mut self) {
+        // The identifier of a failed connection is forgotten (RFC 5246 section 7.2.2).
+        if self.state == State::Failed && !self.used_session_id.is_empty() {
+            if let Some(c) = self.resumption.as_deref().and_then(|r| r.cache.as_ref()) {
+                c.remove(&self.used_session_id);
+            }
+        }
         self.master = Secret(Vec::new());
         self.read_keys = None;
         self.write_keys = None;
@@ -970,6 +1144,7 @@ impl ServerHandshake {
         )
     }
 
+    #[allow(clippy::too_many_lines)]
     fn on_client_hello(&mut self, body: &[u8]) -> Step<Vec<Output>> {
         let h = parse_client_hello(body, self.dtls.is_some())?;
         // A client_version below 1.2 cannot be served; one above it is served at 1.2 (RFC 5246 section 7.4.1.3, RFC
@@ -1001,7 +1176,25 @@ impl ServerHandshake {
                 "client did not offer extended_master_secret",
             );
         }
+        if let Some(found) = self.find_session(&h)? {
+            return self.resume_flight(&h, &found);
+        }
         let choice = self.select(&h)?;
+        // A ticket is issued to a client that sent the extension; otherwise a session id is assigned when a cache
+        // is configured (RFC 5077 section 3.4: with a ticket the server SHOULD send an empty id).
+        let (issue_ticket, cached) = self.resumption.as_deref().map_or((false, false), |r| {
+            (
+                r.ticket_key.is_some() && h.ticket.is_some(),
+                r.cache.is_some(),
+            )
+        });
+        let mut session_id = Vec::new();
+        if cached && !issue_ticket {
+            session_id = vec![0u8; 32];
+            self.rng.fill(&mut session_id);
+        }
+        self.issue_ticket = issue_ticket;
+        self.new_session_id.clone_from(&session_id);
         self.client_random = h.random;
         self.client_version = h.version;
         self.client_server_name.clone_from(&h.server_name);
@@ -1017,11 +1210,14 @@ impl ServerHandshake {
 
         let ecc = choice.params.kx != KeyExchange::Rsa;
         let mut out = Vec::new();
-        // ServerHello (RFC 5246 section 7.4.1.3): no session id, since no session is cached.
+        // ServerHello (RFC 5246 section 7.4.1.3): a session id only when a cache is configured and no ticket is issued.
         let mut w = Writer::new();
         w.u16(self.wire_version());
         w.bytes(&random);
-        dec(w.vec8(|_| Ok(())))?;
+        dec(w.vec8(|w| {
+            w.bytes(&session_id);
+            Ok(())
+        }))?;
         w.u16(choice.suite.0);
         w.u8(0);
         dec(w.vec16(|w| {
@@ -1031,6 +1227,10 @@ impl ServerHandshake {
             }
             if ems {
                 w.u16(extension_type::EXTENDED_MASTER_SECRET);
+                w.u16(0);
+            }
+            if issue_ticket {
+                w.u16(SESSION_TICKET_EXT);
                 w.u16(0);
             }
             if ecc && h.point_formats.is_some() {
@@ -1244,13 +1444,44 @@ impl ServerHandshake {
     }
 
     fn on_client_finished(&mut self) -> Step<Vec<Output>> {
-        let Some((choice, _)) = &self.choice else {
+        // An abbreviated handshake: the server's flight went out with the ServerHello.
+        if self.resumed {
+            self.state = State::Established;
+            return Ok(vec![Output::Established]);
+        }
+        let Some((choice, ems)) = &self.choice else {
             return fail(Alert::InternalError, "no suite");
         };
-        let prf = choice.params.prf;
+        let (prf, suite, ems) = (choice.params.prf, choice.suite, *ems);
         let Ok(mut master) = <[u8; 48]>::try_from(self.master.0.as_slice()) else {
             return fail(Alert::InternalError, "no master secret");
         };
+        let mut out = Vec::new();
+        // The ticket follows the client's Finished and is part of the hash the server's Finished covers (RFC 5077
+        // section 3.3); the session id is cached now that the client's Finished verified.
+        if self.issue_ticket {
+            if let Some(r) = self.resumption.as_deref() {
+                let body = r.issue(&mut *self.rng, &master, suite.0, ems);
+                match body {
+                    Ok(body) => out.push(self.record_msg(NEW_SESSION_TICKET, &body)?),
+                    Err(e) => {
+                        ct::zeroize(&mut master);
+                        return Err(Fail {
+                            alert: Alert::InternalError,
+                            error: e,
+                        });
+                    }
+                }
+            }
+        }
+        if !self.new_session_id.is_empty() {
+            if let Some(r) = self.resumption.as_deref() {
+                if let Some(c) = &r.cache {
+                    c.insert(&self.new_session_id, &master, suite.0, ems, r.now_ms);
+                }
+            }
+            self.used_session_id.clone_from(&self.new_session_id);
+        }
         let verify = finished_verify_data(prf, &master, false, &self.transcript);
         ct::zeroize(&mut master);
         let finished = dec(self.frame_message(handshake_type::FINISHED, &verify))?;
@@ -1259,12 +1490,11 @@ impl ServerHandshake {
             return fail(Alert::InternalError, "no write keys");
         };
         self.state = State::Established;
-        Ok(vec![
-            Output::ChangeCipherSpec,
-            Output::WriteKeys(write_keys),
-            Output::Handshake(finished),
-            Output::Established,
-        ])
+        out.push(Output::ChangeCipherSpec);
+        out.push(Output::WriteKeys(write_keys));
+        out.push(Output::Handshake(finished));
+        out.push(Output::Established);
+        Ok(out)
     }
 }
 
@@ -1347,6 +1577,18 @@ impl Server {
     #[must_use]
     pub const fn handshake(&self) -> &ServerHandshake {
         &self.hs
+    }
+
+    /// Switches on session resumption; see [`ServerHandshake::with_resumption`].
+    #[must_use]
+    pub fn with_resumption(mut self, resumption: Resumption12) -> Self {
+        self.hs = self.hs.with_resumption(resumption);
+        self
+    }
+
+    /// Sets the caller's clock for sessions and tickets; see [`ServerHandshake::set_time`].
+    pub fn set_time(&mut self, now_ms: u64) {
+        self.hs.set_time(now_ms);
     }
 
     /// True once the handshake is complete and until the connection ends.
