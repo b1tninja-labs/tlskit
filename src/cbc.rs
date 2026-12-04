@@ -117,10 +117,12 @@ impl Tls12Padding {
     }
 }
 
-/// Mask of all ones when `a < b`, else zero, for values below `2^63`.
-const fn lt_mask(a: usize, b: usize) -> usize {
+/// Mask of all ones when `a < b`, else zero, for values below `2^63`. The mask goes through
+/// [`core::hint::black_box`] (best effort, as in [`crate::ct`]) so the optimiser does not turn it back into a
+/// branch on the padding length. Not `const`: `black_box` is not `const` on the MSRV.
+fn lt_mask(a: usize, b: usize) -> usize {
     // The borrow of `a - b` lands in the top bit.
-    0usize.wrapping_sub(a.wrapping_sub(b) >> (usize::BITS - 1))
+    core::hint::black_box(0usize.wrapping_sub(a.wrapping_sub(b) >> (usize::BITS - 1)))
 }
 
 /// Checks the TLS 1.2 CBC padding of a decrypted record `plain` (content, MAC, padding, length byte).
