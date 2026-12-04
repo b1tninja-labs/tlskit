@@ -23,7 +23,7 @@ type GcmCase = (
     &'static str,
 );
 
-/// (name, key, iv, aad, plaintext, ciphertext, tag). The McGrew-Viega GCM specification test cases 1-4 (128-bit
+/// UNVERIFIED SOURCE, kept as extra cases next to the published vectors below. (name, key, iv, aad, plaintext, ciphertext, tag). The McGrew-Viega GCM specification test cases 1-4 (128-bit
 /// key) and 13-16 (256-bit key), which have 96-bit IVs. The GCM specification is not in the pinned corpus
 /// (SP 800-38D holds no vectors), so the inputs are transcribed from memory and the outputs were produced and
 /// cross-checked with an independent implementation (OpenSSL via Python); see docs/notes/aead.md, unverified source.
@@ -163,6 +163,43 @@ fn gcm_rejects_non_96_bit_ivs_and_bad_lengths() {
     }
 }
 
+/// RFC 7714 section 16 (RTP) and section 17 (RTCP) `AEAD_AES_128_GCM` and `AEAD_AES_256_GCM` known answers, read from
+/// `tests/data/rfc7714_gcm.txt`, which `docs/notes/oracles.md` records as a byte-for-byte transcription of the RFC
+/// text (source file, line ranges and SHA-256 there). Rows: name|key|iv|aad|plaintext|ciphertext|tag|H.
+const RFC7714: &str = include_str!("data/rfc7714_gcm.txt");
+
+fn rfc7714_rows() -> Vec<Vec<&'static str>> {
+    let rows: Vec<Vec<&str>> = RFC7714
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.is_empty())
+        .map(|l| l.split('|').collect())
+        .collect();
+    assert_eq!(rows.len(), 6, "the data file must carry all six cases");
+    for r in &rows {
+        assert_eq!(r.len(), 8, "{}", r[0]);
+    }
+    rows
+}
+
 #[test]
-#[ignore = "not implemented: published GCM vectors (NIST CAVP or the GCM specification text) are not in a citable source yet"]
-fn gcm_published_vectors() {}
+fn gcm_published_vectors() {
+    for r in rfc7714_rows() {
+        let (name, key, iv, aad, pt, ct, tag, hh) =
+            (r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
+        let g = gcm_for(&h(key));
+        let (iv, aad) = (h(iv), h(aad));
+        let mut buf = h(pt);
+        let mut t = [0u8; 16];
+        g.seal_detached(&iv, &aad, &mut buf, &mut t).unwrap();
+        assert_eq!(buf, h(ct), "{name} ciphertext");
+        assert_eq!(t.to_vec(), h(tag), "{name} tag");
+        g.open_detached(&iv, &aad, &mut buf, &t).unwrap();
+        assert_eq!(buf, h(pt), "{name} plaintext");
+        // The RFC prints the hash subkey H = AES_K(0^128): an AES-128 and AES-256 block answer.
+        let mut zero = [0u8; 16];
+        tlskit::aes::Aes::new(&h(key))
+            .unwrap()
+            .encrypt_block(&mut zero);
+        assert_eq!(zero.to_vec(), h(hh), "{name} H");
+    }
+}
