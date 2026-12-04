@@ -685,6 +685,30 @@ const INVENTORY: &[(&str, &str, Class, &str)] = &[
         "a suite description",
     ),
     (
+        "tls12_server.rs",
+        "Credential",
+        Class::Secret,
+        "the RSA decryption key and the caller's signer",
+    ),
+    (
+        "tls12_server.rs",
+        "Server",
+        Class::Secret,
+        "the engine over the record layer",
+    ),
+    (
+        "tls12_server.rs",
+        "ServerConfig",
+        Class::Secret,
+        "credentials",
+    ),
+    (
+        "tls12_server.rs",
+        "ServerHandshake",
+        Class::Secret,
+        "master secret, pre-master, keys",
+    ),
+    (
         "tls13.rs",
         "Action",
         Class::Secret,
@@ -1874,6 +1898,7 @@ fn no_secret_in_debug_or_error() {
     tls13_engines(&mut cov);
     tls12_engines(&mut cov);
     tls12_client(&mut cov);
+    tls12_server(&mut cov);
 
     // Every entry that holds a secret or plaintext was built and looked at.
     let mut unexercised = Vec::new();
@@ -1999,6 +2024,26 @@ const WIPES: &[(&str, &str, Wipe)] = &[
     ("tls12.rs", "Handshake", Via("tls12.rs", "Secret")),
     ("tls12.rs", "Output", Via("tls12.rs", "TrafficKeys")),
     ("tls12.rs", "TrafficKeys", Own),
+    (
+        "tls12_server.rs",
+        "Credential",
+        ViaGeneric("bignum.rs", "Uint"),
+    ),
+    (
+        "tls12_server.rs",
+        "Server",
+        ViaGeneric("tls12_server.rs", "Secret"),
+    ),
+    (
+        "tls12_server.rs",
+        "ServerConfig",
+        ViaGeneric("bignum.rs", "Uint"),
+    ),
+    (
+        "tls12_server.rs",
+        "ServerHandshake",
+        Via("tls12_server.rs", "Secret"),
+    ),
     ("tls13.rs", "Action", ViaGeneric("tls13_keys.rs", "Secret")),
     ("tls13.rs", "ClientInputs", Own),
     ("tls13.rs", "Handshake", Via("tls13_keys.rs", "Secret")),
@@ -2139,5 +2184,255 @@ fn the_drop_check_rejects_a_drop_that_does_not_wipe() {
     assert!(
         !has_wiping_drop("hmac.rs", "Hmac"),
         "Hmac has no Drop of its own"
+    );
+}
+
+// ------------------------------------------------------------------ the TLS 1.2 server
+
+use tlskit::auth::SignatureScheme;
+use tlskit::tls12_server::{
+    Credential, Server as Server12, ServerConfig, ServerHandshake, Signer, SignerKind,
+};
+
+/// HMAC for the deterministic ECDSA nonce, as the library's `ecdsa::Hmac` asks.
+struct HmacP256;
+
+impl tlskit::ecdsa::Hmac for HmacP256 {
+    fn output_len(&self) -> usize {
+        32
+    }
+    fn mac(&self, key: &[u8], parts: &[&[u8]]) -> Vec<u8> {
+        let mut m = tlskit::hmac::Hmac::<Sha256>::new(key);
+        for p in parts {
+            m.update(p);
+        }
+        m.finalize().as_bytes().to_vec()
+    }
+}
+
+/// The caller's signer: ECDSA P-256 over the fixed test key.
+struct P256Signer([SignatureScheme; 1]);
+
+impl Signer for P256Signer {
+    fn kind(&self) -> SignerKind {
+        SignerKind::Ecdsa
+    }
+    fn schemes(&self) -> &[SignatureScheme] {
+        &self.0
+    }
+    fn sign(&mut self, _: SignatureScheme, content: &[u8]) -> tlskit::Result<Vec<u8>> {
+        let sk = tlskit::p256::SecretKey::from_bytes(&tls12_support::ECDSA256_SECRET)?;
+        let digest = Sha256::digest(content);
+        let raw = tlskit::ecdsa::p256::sign_deterministic(&sk, digest.as_bytes(), &HmacP256)?;
+        tlskit::ecdsa::p256::encode_der(&raw)
+    }
+}
+
+/// A random source that keeps everything it hands out, so the secrets the engines draw can be searched for.
+struct Recorder(
+    Box<dyn tlskit::tls12::Random>,
+    std::rc::Rc<std::cell::RefCell<Vec<Vec<u8>>>>,
+);
+
+impl tlskit::tls12::Random for Recorder {
+    fn fill(&mut self, out: &mut [u8]) {
+        self.0.fill(out);
+        self.1.borrow_mut().push(out.to_vec());
+    }
+}
+
+fn recorded(
+    seed: u64,
+) -> (
+    Box<dyn tlskit::tls12::Random>,
+    std::rc::Rc<std::cell::RefCell<Vec<Vec<u8>>>>,
+) {
+    let log = std::rc::Rc::default();
+    (
+        Box::new(Recorder(
+            tls12_support::random(seed),
+            std::rc::Rc::clone(&log),
+        )),
+        log,
+    )
+}
+
+fn server12_config() -> ServerConfig {
+    let key = tls12_support::rsa_key();
+    let rsa = tlskit::rsa::RsaPrivateKey::from_be_bytes(&key.n, &key.e, &key.d).unwrap();
+    let cred = Credential::ecdhe(
+        tls12_support::chain(),
+        Box::new(P256Signer([SignatureScheme(
+            tls12_support::ECDSA_P256_SHA256,
+        )])),
+    )
+    .with_rsa_decryption_key(rsa);
+    ServerConfig::new(vec![cred])
+}
+
+fn tls12_server(cov: &mut Coverage) {
+    use tls12_support::random;
+    use tlskit::tls12::{Event, Handshake, Output};
+
+    let key = tls12_support::rsa_key();
+    let base: Vec<(&'static str, Vec<u8>)> = vec![
+        ("rsa private exponent", key.d.clone()),
+        ("ecdsa private key", tls12_support::ECDSA256_SECRET.to_vec()),
+    ];
+    let cfg = server12_config();
+    assert_debug_clean("ServerConfig", &cfg, &as_marks(&base));
+    assert_debug_clean("Credential", &cfg.credentials[0], &as_marks(&base));
+    cov.hit("tls12_server.rs", "ServerConfig");
+    cov.hit("tls12_server.rs", "Credential");
+    let e = ServerHandshake::new(ServerConfig::new(Vec::new()), random(1)).unwrap_err();
+    assert_error_clean(
+        "ServerHandshake::new without credentials",
+        &e,
+        &as_marks(&base),
+    );
+
+    // Message level: the real client against the real server; both engines' outputs and keys are looked at.
+    for corrupt in [false, true] {
+        let mut auth = tls12_support::TestAuth::default();
+        let (crng, clog) = recorded(3);
+        let (srng, slog) = recorded(9);
+        let (mut client, ch) = Handshake::new(t12_config(), crng).unwrap();
+        let mut server = ServerHandshake::new(server12_config(), srng).unwrap();
+        let mut marks = base.clone();
+        let mut texts: Vec<String> = Vec::new();
+        let mut note =
+            |outs: &[Output], marks: &mut Vec<(&'static str, Vec<u8>)>, texts: &mut Vec<String>| {
+                for o in outs {
+                    texts.extend(renderings(o));
+                    if let Output::WriteKeys(k) | Output::ReadKeys(k) = o {
+                        marks.push(("traffic key", k.key().to_vec()));
+                        marks.push(("traffic iv", k.fixed_iv().to_vec()));
+                    }
+                }
+            };
+        let server_out = server.handle_handshake(&ch).unwrap();
+        note(&server_out, &mut marks, &mut texts);
+        let mut client_out = Vec::new();
+        for o in &server_out {
+            if let Output::Handshake(m) = o {
+                client_out.extend(client.handle_handshake(m, &mut auth).unwrap());
+            }
+        }
+        note(&client_out, &mut marks, &mut texts);
+        let mut finished_msg = Vec::new();
+        for o in &client_out {
+            match o {
+                Output::Handshake(m) if m[0] == 20 => finished_msg = m.clone(),
+                Output::Handshake(m) => {
+                    server.handle_handshake(m).unwrap();
+                }
+                Output::ChangeCipherSpec => {
+                    let r = server.handle_change_cipher_spec(&[1]).unwrap();
+                    note(&r, &mut marks, &mut texts);
+                }
+                _ => {}
+            }
+        }
+        let good = finished_msg[4..].to_vec();
+        if corrupt {
+            finished_msg[4] ^= 1;
+        }
+        let bad = finished_msg[4..].to_vec();
+        let mut verify = marks.clone();
+        verify.push(("client verify_data", good));
+        verify.push(("received verify_data", bad));
+        let r = server.handle_handshake(&finished_msg);
+        if corrupt {
+            let e = r.unwrap_err();
+            assert_error_clean("tls12 server Finished mismatch", &e, &as_marks(&verify));
+            assert_debug_clean(
+                "ServerHandshake after mismatch",
+                &server,
+                &as_marks(&verify),
+            );
+            let alert = server.take_alert();
+            assert_debug_clean("server alert", &alert, &as_marks(&verify));
+            continue;
+        }
+        let server_final = r.unwrap();
+        note(&server_final, &mut marks, &mut texts);
+        let mut done = Vec::new();
+        for o in &server_final {
+            match o {
+                Output::Handshake(m) => done.extend(client.handle_handshake(m, &mut auth).unwrap()),
+                Output::ChangeCipherSpec => {
+                    done.extend(client.handle_change_cipher_spec(&[1]).unwrap())
+                }
+                _ => {}
+            }
+        }
+        note(&done, &mut marks, &mut texts);
+        assert!(server.accepts_application_data() && client.accepts_application_data());
+        let (cdraws, sdraws) = (clog.borrow().clone(), slog.borrow().clone());
+        assert!(
+            cdraws.len() >= 2 && sdraws.len() >= 2,
+            "each side drew its ephemeral secret"
+        );
+        marks.push(("client ephemeral secret", cdraws[1].clone()));
+        marks.push(("server ephemeral secret", sdraws[1].clone()));
+        let csk: [u8; 32] = cdraws[1][..].try_into().unwrap();
+        let ssk: [u8; 32] = sdraws[1][..].try_into().unwrap();
+        let spub = tlskit::x25519::SecretKey::from_random_octets(ssk).public_key();
+        let pms = tlskit::x25519::diffie_hellman(
+            &tlskit::x25519::SecretKey::from_random_octets(csk),
+            &spub,
+        )
+        .unwrap();
+        marks.push(("pre-master secret", pms.as_bytes().to_vec()));
+        let m = as_marks(&marks);
+        assert_debug_clean("ServerHandshake", &server, &m);
+        assert_debug_clean("tls12::Handshake (client of a server)", &client, &m);
+        for t in &texts {
+            assert_no_leak("tls12 server Output", t, &m);
+        }
+        cov.hit("tls12_server.rs", "ServerHandshake");
+    }
+
+    // Over records, with application data in both directions.
+    let plain = PLAIN.to_vec();
+    let mut client =
+        tlskit::tls12::Client::new(t12_config(), random(3), tls12_support::TestAuth::default())
+            .unwrap();
+    let mut server = Server12::new(server12_config(), random(9)).unwrap();
+    for _ in 0..20 {
+        let (c, s) = (client.take_output(), server.take_output());
+        if c.is_empty() && s.is_empty() {
+            break;
+        }
+        server.handle_input(&c).unwrap();
+        client.handle_input(&s).unwrap();
+    }
+    assert!(server.is_established() && client.is_established());
+    let mut marks = base.clone();
+    marks.push(("plaintext", plain.clone()));
+    let m = as_marks(&marks);
+    assert_debug_clean("tls12_server::Server", &server, &m);
+    cov.hit("tls12_server.rs", "Server");
+    client.send_application_data(&plain).unwrap();
+    server.handle_input(&client.take_output()).unwrap();
+    let mut got = Vec::new();
+    while let Some(ev) = server.poll_event() {
+        assert_debug_clean("server Event", &ev, &m);
+        if let Event::ApplicationData(d) = ev {
+            got.extend(d);
+        }
+    }
+    assert_eq!(got, plain);
+    let mut wire = Vec::new();
+    client.send_application_data(&plain).unwrap();
+    wire.extend(client.take_output());
+    *wire.last_mut().unwrap() ^= 1;
+    let e = server.handle_input(&wire).unwrap_err();
+    assert_error_clean("server forged record", &e, &m);
+    assert_debug_clean("Server after failure", &server, &m);
+    assert_error_clean(
+        "server after failure",
+        &server.send_application_data(&plain).unwrap_err(),
+        &m,
     );
 }
