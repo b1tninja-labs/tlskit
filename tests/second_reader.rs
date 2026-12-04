@@ -1208,20 +1208,8 @@ macro_rules! curve_vs_crate {
     };
 }
 
-curve_vs_crate!(
-    p256_parameters_second_computation_match_crate,
-    p256_params,
-    p256,
-    p256,
-    0x256_0000_0000_0001
-);
-curve_vs_crate!(
-    p384_parameters_second_computation_match_crate,
-    p384_params,
-    p384,
-    p384,
-    0x384_0000_0000_0001
-);
+curve_vs_crate!(p256_check, p256_params, p256, p256, 0x256_0000_0000_0001);
+curve_vs_crate!(p384_check, p384_params, p384, p384, 0x384_0000_0000_0001);
 
 // ------------------------------------------------------------------------------------ curve25519
 
@@ -1327,4 +1315,14 @@ fn hello_retry_request_random_second_computation() {
         .map(|b| format!("{b:02x}"))
         .collect();
     assert_eq!(got, published);
+}
+
+#[test]
+fn p256_parameters_second_computation_match_crate() {
+    p256_check();
+}
+
+#[test]
+fn p384_parameters_second_computation_match_crate() {
+    p384_check();
 }
