@@ -24,6 +24,7 @@ jobs:
       src: ${{ steps.select.outputs.src }}
       test_run: ${{ steps.select.outputs.test_run }}
       test_args: ${{ steps.select.outputs.test_args }}
+      members: ${{ steps.select.outputs.members }}
       release_vectors: ${{ steps.select.outputs.release_vectors }}
     steps:
       # The whole history (about 150 commits, a few MB): `git diff base...head` needs both ends and their merge base.
@@ -240,7 +241,8 @@ jobs:
           done
 
           # ---- 4. Classify the changed files.
-          all=0 core=0 rust=0 src=0 docs=0 usage=0 data=0
+          all=0 core=0 rust=0 src=0 docs=0 usage=0 data=0 corechg=0
+          declare -A changed_members=()
           declare -A pick=() changed_nodes=()
           changed_support=""
           changed_data=""
@@ -249,11 +251,11 @@ jobs:
               Cargo.toml | Cargo.lock | rust-toolchain.toml | clippy.toml | rustfmt.toml | build.rs | .cargo/* | .github/workflows/ci.yml)
                 core=1 ;;
               LICENSE | .gitignore | .github/*) : ;;
-              src/lib.rs | src/error.rs | src/ct.rs | src/wire.rs) core=1; rust=1; src=1 ;;
+              src/lib.rs | src/error.rs | src/ct.rs | src/wire.rs) core=1; rust=1; src=1; corechg=1 ;;
               src/*.rs)
                 b=${p#src/}; b=${b%.rs}
                 if [[ "$b" != */* && -n "${owner[$b]:-}" ]]; then
-                  changed_nodes[${owner[$b]}]=1; rust=1; src=1
+                  changed_nodes[${owner[$b]}]=1; rust=1; src=1; corechg=1
                 else
                   all=1
                 fi ;;
@@ -266,11 +268,41 @@ jobs:
                 b=${p#tests/}
                 if [ -f "$p" ]; then pick[${b%.rs}]=1; rust=1; else all=1; fi ;;
               *.md | docs/*) docs=1 ;;
+              # a workspace member (a directory with its own Cargo.toml): its own tests, and its dependents'
+              */*)
+                if [ -f "${p%%/*}/Cargo.toml" ] && [ "${p%%/*}" != tests ] && [ "${p%%/*}" != src ]; then
+                  changed_members[${p%%/*}]=1; rust=1; src=1
+                else all=1; fi ;;
               *) all=1 ;;
             esac
             [ "$p" != docs/usage.md ] || usage=1   # the doctests of src/lib.rs include it
           done <<<"$files"
           [ "$core" = 0 ] || all=1
+
+          # ---- 4b. The members to test: a change in the core crate reaches every member (they depend on it);
+          # a change in a member reaches that member and the members that depend on it by `path`.
+          members=""
+          if [ "$corechg" = 1 ] || [ "$core" = 1 ]; then
+            members=all
+          elif [ "${#changed_members[@]}" -gt 0 ]; then
+            declare -A mdeps=()
+            for c in tlskit-*/Cargo.toml; do
+              d=${c%%/*}
+              mdeps[$d]=$(sed -n 's/^[A-Za-z0-9_-]* *= *{ *path *= *"\.\.\/\([A-Za-z0-9_-]*\)".*/\1/p' "$c" | tr '\n' ' ')
+            done
+            declare -A mhit=()
+            for d in "${!changed_members[@]}"; do mhit[$d]=1; done
+            grew=1
+            while [ "$grew" = 1 ]; do
+              grew=0
+              for d in "${!mdeps[@]}"; do
+                [ -z "${mhit[$d]:-}" ] || continue
+                for x in ${mdeps[$d]}; do [ -z "${mhit[$x]:-}" ] || { mhit[$d]=1; grew=1; break; }; done
+              done
+            done
+            for d in $(printf '%s
+' "${!mhit[@]}" | sort); do members="$members -p $d"; done
+          fi
 
           # ---- 5. The tests to run.
           test_args=""
@@ -339,7 +371,7 @@ jobs:
             fi
           fi
           if [ "$mode" = all ]; then
-            rust=true; src=true; test_run=true; test_args=""; release=true
+            rust=true; src=true; test_run=true; test_args=""; release=true; members=all
           fi
 
           # ---- 6. Publish.
@@ -350,12 +382,13 @@ jobs:
             echo "src=$src"
             echo "test_run=$test_run"
             echo "test_args=$test_args"
+            echo "members=$members"
             echo "release_vectors=$release"
           } >>"$out_file"
           {
             echo "### ci-affected"
             echo "mode: $mode ($reason); rust=$rust src=$src test_run=$test_run release_vectors=$release"
-            echo "cargo test args: ${test_args:-(all)}"
+            echo "cargo test args: ${test_args:-(all)}; members: ${members:-(none)}"
             echo '```'
             echo "$files"
             echo '```'
@@ -371,6 +404,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       TEST_ARGS: ${{ needs.changes.outputs.test_args }}
+      MEMBERS: ${{ needs.changes.outputs.members }}
     steps:
       - uses: actions/checkout@v4
       - name: toolchain (stable)
@@ -381,10 +415,14 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - if: needs.changes.outputs.test_run == 'true'
         run: |
-          # The selected test files belong to the core package; the other members are small and always run.
+          # The selected test files belong to the core package; the members run when the diff reaches them.
           if [ -n "$TEST_ARGS" ]; then
             cargo test -p tlskit $TEST_ARGS
-            cargo test --workspace --exclude tlskit
+            case "$MEMBERS" in
+              all) cargo test --workspace --exclude tlskit ;;
+              "") ;;
+              *) cargo test $MEMBERS ;;
+            esac
           else
             cargo test --workspace
           fi
@@ -442,6 +480,7 @@ jobs:
     env:
       RUSTUP_TOOLCHAIN: "1.85"
       TEST_ARGS: ${{ needs.changes.outputs.test_args }}
+      MEMBERS: ${{ needs.changes.outputs.members }}
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install 1.85 --profile minimal --no-self-update
@@ -450,10 +489,14 @@ jobs:
         run: cargo build --workspace
       - if: needs.changes.outputs.test_run == 'true'
         run: |
-          # The selected test files belong to the core package; the other members are small and always run.
+          # The selected test files belong to the core package; the members run when the diff reaches them.
           if [ -n "$TEST_ARGS" ]; then
             cargo test -p tlskit $TEST_ARGS
-            cargo test --workspace --exclude tlskit
+            case "$MEMBERS" in
+              all) cargo test --workspace --exclude tlskit ;;
+              "") ;;
+              *) cargo test $MEMBERS ;;
+            esac
           else
             cargo test --workspace
           fi
