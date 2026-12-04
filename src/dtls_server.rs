@@ -171,6 +171,8 @@ struct Item {
 }
 
 /// The sans-I/O DTLS 1.2 server (a test peer). See the module documentation.
+// Three independent per-datagram flags and the mode switch; an enum for each would only rename them.
+#[allow(clippy::struct_excessive_bools)]
 pub struct Server {
     engine: ServerHandshake,
     /// Epochs 1 and up; epoch 0 is written by [`Server::seal`] because its first sequence number is set by the

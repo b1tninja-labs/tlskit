@@ -270,3 +270,10 @@ record version). The sweeps otherwise assert the crate's own documented bounds. 
 RFC 6066 section 3 (server_name; no literal addresses), RFC 7301 section 3.1 (ALPN ProtocolNameList), RFC 9846 section
 4.2.3, Appendix D and Appendix E.1 (downgrade sentinel, renamed extended main secret, negotiating with an older server),
 all read through `rfc_read` on 2026-12-04; cite lines in `docs/notes/tls-facade.md`.
+
+## `dtls_server` (DTLS 1.2 server test peer; `docs/notes/dtls-server.md`)
+
+RFC 6347 §4.2.1 read in full through `rfc_read` on 2026-12-04 (RFC 6347 is obsolete by RFC 9147, which is DTLS 1.3 only, so no
+current text restates DTLS 1.2); `rfc_errata` for RFC 6347 read: nine reported, none verified (5186 and 4103 bear on this
+module and are described in the notes). Other facts come from the notes of `dtls`, `dtls_cookie`, `dtls_timer`. Not read:
+RFC 6347 §3.2.1, §3.2.2 and §4.2.2 here.

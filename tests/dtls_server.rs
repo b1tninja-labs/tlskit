@@ -795,7 +795,7 @@ fn losing_the_servers_last_flight_is_repaired_by_its_repeat_not_its_timer() {
         .enumerate()
         .filter(|(_, (d, _, _))| *d == Dir::ServerToClient)
         .map(|(i, _)| i)
-        .last()
+        .next_back()
         .unwrap();
     let mut l = Link::standard(
         0xc02b,
