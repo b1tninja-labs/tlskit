@@ -102,3 +102,16 @@ otherwise. Calls issued in parallel errored where the same call alone worked; `r
   `primarysource itu index X.690#2021-02`), RFC 3279 and RFC 5480 ECDSA sections, SEC 1. The strict-DER row says so.
 - From memory, validated only by tests: Renes-Costello-Batina formulas, X25519 low-order points. See `docs/notes/oracles.md`.
 - Not built: compressed points, P-521, X448, SPKI parsing, blinding, A.2.1 key generation with extra bits.
+
+## Resumption (`resume`, 2026-12-04)
+
+- Read through `rfc_read` and cited with `rfc_cite`: RFC 9846 §4.3.9, §4.3.11 (with §4.3.11.1 and §4.3.11.2), §4.5.3,
+  §4.7.1, §7.1, §8 (to 8.2¶3), §1.4 and Appendix D; RFC 8448 §3 (the NewSessionTicket and the resumption secret) and
+  §4 (the resumed trace); RFC 7627 §5.3; RFC 5077 §3 to §3.4; RFC 5246 §7 (items), §7.3¶19 to ¶20 and §7.4.1.3.
+- Status: RFC 9846 current; RFC 7627, RFC 5077 and RFC 5246 are obsolete by status and RFC 9846 restates no
+  abbreviated-handshake or ticket text for TLS 1.2 (it only renames the extension to `extended_main_secret`,
+  Appendix D), so the older RFCs remain the only text for the TLS 1.2 rules.
+- Not read: RFC 5077 §4 to §5 (ticket construction and security), RFC 5246 §7.2.2 beyond the one-line search hit
+  ("MUST NOT be resumed"), RFC 7627 §5.4, RFC 9846 §8.2¶4 onward and §8.3 (server-side anti-replay).
+- The `Anchor` cells use the numbering of RFC 9846 as read (§4.3.9, §4.3.11, §4.7.1), which differs from the
+  numbering of the older outline the matrix rows were first written against for some sections.
