@@ -150,3 +150,10 @@ FIPS 197 (sha256 `2e94fd7b8805c45b353ff45841c6f9cd931e6cf7a76be20e787e6463ba999b
   RFC 9846); RFC 5929 §3, §4 (updated by RFC 9266; erratum 9041 reported, not adopted); RFC 9266 §2; RFC 8448 §3 (the
   `exporter_secret` only: RFC 8448 has no exporter output).
 - Not read: RFC 9846 Appendix D and §F.1.4, RFC 5929 §1, §2, §5. Details in `docs/notes/exporter.md`.
+=======
+## RDP consumer needs (`rdp-needs`, 2026-12-04)
+
+- Microsoft Open Specifications read through `openspecs_read` (the search tool's index was at the wrong schema
+  version): [MS-RDPBCGR], [MS-CSSP], [MS-RDPEMT], [MS-RDPEUDP], [MS-TLSP]; sections and `cite:` lines are in
+  `docs/notes/rdp-needs.md`. No RFC section is stated there from memory.
+- Unread: the MSDOCS Windows suite tables, [MS-RDPEUDP2], [MS-NLMP]. [MS-RDPEMT] names only RFC 4347 for DTLS.
