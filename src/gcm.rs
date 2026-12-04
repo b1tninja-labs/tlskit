@@ -198,10 +198,11 @@ impl Gcm {
 
     fn open(&self, nonce: &[u8], aad: &[u8], data: &mut [u8], tag: &[u8]) -> Result<(), Error> {
         Self::check(nonce, aad, data, tag.len())?;
-        let expected = self.tag(nonce, aad, data);
-        if !ct::eq(&expected, tag) {
+        let expected = ct::Secret::new(self.tag(nonce, aad, data));
+        if !ct::eq(&*expected, tag) {
             return Err(Error::Invalid("authentication failed"));
         }
+        drop(expected);
         self.ctr_xor(nonce, data);
         Ok(())
     }
@@ -288,6 +289,26 @@ gcm_type!(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The recomputed tag (valid for the supplied data) is wiped after the comparison, on both outcomes.
+    #[test]
+    fn open_wipes_the_expected_tag() {
+        let g = Aes128Gcm::new(&[3u8; 16]).unwrap();
+        let (nonce, mut data, mut tag) = ([1u8; 12], *b"some plaintext!!", [0u8; 16]);
+        g.seal_detached(&nonce, b"aad", &mut data, &mut tag)
+            .unwrap();
+        let mut bad = tag;
+        bad[0] ^= 1;
+        let before = ct::observe::nonzero_drops();
+        assert!(
+            g.open_detached(&nonce, b"aad", &mut data.clone(), &bad)
+                .is_err()
+        );
+        assert_eq!(ct::observe::nonzero_drops() - before, 1);
+        g.open_detached(&nonce, b"aad", &mut data, &tag).unwrap();
+        assert_eq!(ct::observe::nonzero_drops() - before, 2);
+        assert_eq!(&data, b"some plaintext!!");
+    }
 
     #[test]
     fn gf_mul_identity_and_zero() {
