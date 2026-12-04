@@ -1,0 +1,33 @@
+name: assurance-miri
+# Scheduled, never on push or pull request. Miri interprets the tests about 100 times slower than native
+# code, so only the library unit tests and a fast subset of the integration tests run (see
+# docs/notes/assurance.md for the list and the reason). A Miri diagnostic or a test failure fails the job.
+on:
+  schedule:
+    - cron: "29 4 * * 3"
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: always
+  MIRIFLAGS: -Zmiri-strict-provenance
+jobs:
+  miri:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      # The crate forbids unsafe, so Miri is not expected to find a memory error here. It still checks the
+      # tests' own code, core and alloc as used, and arithmetic and indexing in the primitives.
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+      - run: rustc +nightly --version
+      - run: cargo +nightly miri setup
+      - name: library unit tests
+        run: cargo +nightly miri test --lib
+      - name: fast integration tests (small primitives and codecs; no big-number, curve, RSA or handshake tests)
+        run: >
+          cargo +nightly miri test
+          --test ct --test wire --test error --test hkdf --test hmac --test hash --test prf
+          --test aes --test aead --test gcm --test chacha

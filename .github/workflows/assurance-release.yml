@@ -1,0 +1,57 @@
+name: assurance-release
+# Scheduled, never on push or pull request. Two parts: release-mode correctness (optimised code, and
+# arithmetic overflow checks; both fail the job) and the ignored timing smoke tests (report only).
+# See docs/notes/assurance.md for what the timing output can and cannot show.
+on:
+  schedule:
+    - cron: "53 4 * * 5"
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: always
+jobs:
+  release-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: cargo test --release
+        run: cargo test --release
+      # Release builds drop overflow checks by default; turning them back on finds arithmetic that silently
+      # relies on wrapping, on the larger inputs a release build can afford.
+      - name: cargo test --release with overflow checks
+        env:
+          RUSTFLAGS: -C overflow-checks=on
+        run: cargo test --release
+  timing:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: build the timing tests (a compile error fails the job)
+        run: cargo test --release --test timing --no-run
+      - name: run the ignored timing smoke tests (report only)
+        shell: bash
+        run: |
+          set +e
+          cargo test --release --test timing -- --ignored --nocapture --test-threads=1 2>&1 | tee timing.txt
+          status=${PIPESTATUS[0]}
+          {
+            echo "### timing smoke tests (exit status $status)"
+            echo
+            echo "Shared CI runners are noisy: this is evidence, not proof. A ratio near 1.0 does not show constant time,"
+            echo "and a failed loose bound is a prompt to rerun on a quiet machine, not a verdict."
+            echo
+            echo '```'
+            grep -E ': A |^test |panicked' timing.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit 0
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: timing
+          path: timing.txt
