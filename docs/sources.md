@@ -136,3 +136,10 @@ FIPS 197 (sha256 `2e94fd7b8805c45b353ff45841c6f9cd931e6cf7a76be20e787e6463ba999b
   the A.2.2 key generation maps differently from FIPS (d = x + 1); the rejection probability for P-384 is about 2^-194.
 - SP 800-38A F.1/F.2 vectors in `tests/aes.rs` are confirmed against the text. Still unread: McGrew-Viega GCM cases,
   FIPS 197 Appendix C (2001), SP 800-186 D.1, FIPS 186-5 A.3.3.
+=======
+## DTLS handshake framing (`dtls_frag`, 2026-12-04)
+
+- Read through `rfc_read`: RFC 6347 §4.2.2, §4.2.3, §4.2.6 (details in `docs/notes/dtls-frag.md`). RFC 6347 is OBSOLETE by
+  status, obsoleted by RFC 9147, which is DTLS 1.3 only; no current document restates DTLS 1.2, so RFC 6347 is the
+  source for this module. `rfc_errata` was read for RFC 6347: nine reported, none verified; eid 8089 (case order in the
+  §4.2.2 struct) changes no wire layout. Unread: §4.1.1 (datagram size), §4.2.4 retransmission, RFC 9147.
