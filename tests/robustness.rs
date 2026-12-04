@@ -3030,9 +3030,7 @@ fn client13_reports_complete_after_a_failed_key_change() {
     }
 }
 
-#[test]
-#[ignore = "not implemented: dtls engine survives corruption (src/dtls.rs is a placeholder until the dtls row lands)"]
-fn dtls_engine_survives_corruption() {}
+// The DTLS client engine sweep (`dtls_engine_survives_corruption`) lives in `tests/audit_dtls.rs`; see ROADMAP.md.
 
 #[test]
 #[ignore = "not implemented: servers survive corruption (tls12 and tls13 server engines are not on main yet)"]
