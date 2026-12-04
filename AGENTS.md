@@ -2,8 +2,8 @@
 
 `tlskit` is a Cargo workspace (edition 2024, MSRV 1.85). Its core, the root package `tlskit`, is a native, sans-I/O TLS and
 DTLS library built from the published specifications; the first-party member crates around it (`tlskit-io`,
-`tlskit-der`, `tlskit-cli`) carry the I/O, the DER codecs and the command line. **No crate in the workspace has a
-third-party dependency of any kind, dev-dependencies included**; members depend on one another by `path` only. `PLAN.md` is the
+`tlskit-pki`, `tlskit-cli`) carry the I/O, the adapter over `pemkit` and `x509kit` and the command line. **No crate in the workspace has a
+third-party dependency of any kind, dev-dependencies included**; members depend on one another by `path` only, and the non-core member `tlskit-pki` also on the first-party sibling repositories `pemkit`, `x509kit` and `berkit` by relative `path` (checked out beside this repository; `docs/notes/workspace.md`, enforced by `tests/smoke.rs`). `PLAN.md` is the
 design and the ladder, `ROADMAP.md` the obligation matrix and the open owner decisions, `docs/sources.md` the
 specification spine. This file takes precedence over `D:\code\AGENTS.md` for work in this project. Read
 `docs/layout.md` before adding modules.

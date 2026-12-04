@@ -1,0 +1,21 @@
+[package]
+name = "tlskit-pki"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "The tlskit adapter over the first-party pemkit and x509kit: private keys into tlskit's key types, certificate keys into sigverify material, SHA-256 pins, a display-only certificate summary. Not a validator."
+license.workspace = true
+publish.workspace = true
+
+# First-party sibling path dependencies only, no crates.io dependency of any kind: `tlskit` is the core of this
+# workspace; `pemkit` (PEM and private-key containers), `x509kit` (X.509 reader) and `berkit` (BER and DER reader,
+# used here only to read the `RSAPublicKey` inside a key BIT STRING) are the portfolio's own repositories, sibling
+# checkouts beside this one (the portfolio convention; see docs/notes/tlskit-pki.md and docs/notes/workspace.md).
+[dependencies]
+tlskit = { path = ".." }
+pemkit = { path = "../../pemkit" }
+x509kit = { path = "../../x509kit" }
+berkit = { path = "../../berkit/crates/berkit" }
+
+[lints]
+workspace = true

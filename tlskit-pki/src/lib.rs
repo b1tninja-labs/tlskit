@@ -1,0 +1,28 @@
+//! The tlskit adapter over `pemkit` and `x509kit`. First-party only, no crates.io dependency, `unsafe`
+//! forbidden.
+//!
+//! This crate is **not a certificate validator** and holds no parser of its own. PEM text, base64 and the
+//! PKCS#8, PKCS#1 and SEC1 containers are read by `pemkit` into neutral structs; the certificate is read by
+//! `x509kit`; the primitives are tlskit's. What is built here is the join:
+//!
+//! | Module | What |
+//! |---|---|
+//! | [`pem`] | pemkit's RFC 7468 reader, re-exported so a tool needs no second dependency |
+//! | [`key`] | pemkit's neutral private keys into tlskit's key types, with the arithmetic checks pemkit leaves out; encrypted keys refused |
+//! | [`spki`] | an x509kit `SubjectPublicKeyInfo` into [`tlskit::sigverify::PublicKeyMaterial`], SHA-256 fingerprints and pins |
+//! | [`summary`] | a certificate summary for display from x509kit's typed accessors, **never a trust decision** |
+//!
+//! ```
+//! let text = tlskit_pki::pem::encode("CERTIFICATE", &[0x30, 0x00]).unwrap();
+//! let block = tlskit_pki::pem::parse_one(&text).unwrap();
+//! assert_eq!(block.label, "CERTIFICATE");
+//! assert_eq!(block.data, [0x30, 0x00]);
+//! ```
+
+pub mod error;
+pub mod key;
+pub use pemkit::pem;
+pub mod spki;
+pub mod summary;
+
+pub use error::{Error, Result};

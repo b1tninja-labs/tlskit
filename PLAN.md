@@ -92,7 +92,7 @@ The state below is as of this revision; the rows are the authority.
    now has to be shown to meet.
 
 10. **M11 CLI and tools** (started 2026-12-04, owner decision): the repository is a Cargo workspace. `tlskit-io` (OS
-    entropy in the one `unsafe` module, a monotonic clock, blocking TCP and UDP drivers) is built; `tlskit-der` and
+    entropy in the one `unsafe` module, a monotonic clock, blocking TCP and UDP drivers) is built; `tlskit-pki` (an adapter over pemkit and x509kit, see `docs/notes/tlskit-pki.md`) and
     `tlskit-cli` (connect, listen, dtls, probe, inspect, keylog, pin trust, `--insecure`, exit codes, JSON output) are
     placeholders with open rows. See `docs/notes/workspace.md`.
 

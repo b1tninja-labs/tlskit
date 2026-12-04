@@ -40,9 +40,10 @@ fn member_names(root_manifest: &str) -> Vec<String> {
 /// First-party crates of the portfolio that live outside this repository, as `(package, path from a member directory)`.
 /// A non-core member may depend on them by `path` (the portfolio convention for sibling projects: a checkout next to
 /// this one); nothing else outside the workspace is allowed, and the core `tlskit` never may.
-const SIBLINGS: [(&str, &str); 2] = [
+const SIBLINGS: [(&str, &str); 3] = [
     ("berkit", "../../berkit/crates/berkit"),
-    ("x509read", "../../berkit/crates/x509read"),
+    ("pemkit", "../../pemkit"),
+    ("x509kit", "../../x509kit"),
 ];
 
 /// The workspace members are first-party only: a member's dependency entry must be a one-line inline table with a
@@ -348,4 +349,51 @@ fn dependency_scan_sees_every_spelling() {
     ] {
         assert!(!dependency_lines(bad).is_empty(), "missed: {bad}");
     }
+}
+
+/// The non-core members reach the sibling repositories at `../../<name>` from their own directory, that is, in a
+/// directory beside this repository's. `actions/checkout` refuses a `path` outside `$GITHUB_WORKSPACE`, so CI checks
+/// this repository out into `tlskit/` and every sibling into a directory of its own beside it, and cargo runs in
+/// `tlskit/`. Every job needs all four checkouts (cargo loads every member's path dependencies even for `-p tlskit`);
+/// the siblings are private, so their checkouts carry the secret `SIBLINGS_TOKEN` (docs/notes/workspace.md).
+#[test]
+fn ci_checks_out_the_siblings_beside_the_repository() {
+    let ci = std::fs::read_to_string(root().join(".github/workflows/ci.yml"))
+        .unwrap()
+        .replace("\r\n", "\n");
+    let jobs = ci.matches("    runs-on:").count();
+    assert!(jobs >= 4, "{jobs} jobs");
+    assert!(
+        ci.contains("defaults:\n  run:\n    working-directory: tlskit\n"),
+        "cargo runs in the directory the repository is checked out into"
+    );
+    assert_eq!(
+        ci.matches("uses: actions/checkout@").count(),
+        jobs * (1 + SIBLINGS.len()),
+        "every job checks out this repository and each sibling"
+    );
+    assert_eq!(
+        ci.matches("          path: tlskit\n").count(),
+        jobs,
+        "this repository goes to tlskit/"
+    );
+    for (name, declared) in SIBLINGS {
+        assert!(
+            declared.starts_with("../../"),
+            "{name}: a sibling is a directory beside this repository"
+        );
+        let checkout =
+            format!("          repository: b1tninja-labs/{name}\n          path: {name}\n");
+        assert_eq!(
+            ci.matches(&checkout).count(),
+            jobs,
+            "{name}: one checkout per job"
+        );
+    }
+    assert_eq!(
+        ci.matches("          token: ${{ secrets.SIBLINGS_TOKEN }}\n")
+            .count(),
+        jobs * SIBLINGS.len(),
+        "the private siblings are checked out with the secret"
+    );
 }

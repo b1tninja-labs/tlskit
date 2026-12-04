@@ -16,11 +16,11 @@ use tlskit::tls12_server_resume::{Resumption12, SessionCache12};
 use tlskit::tls13::{CipherSuite as Suite13, NamedGroup as Group13};
 use tlskit::tls13_server::{Server as Server13, ServerConfig as Config13, Signer as Signer13};
 use tlskit::tls13_server_resume::{Resumption13, TicketKey, TicketLedger};
-use tlskit_der::key::PrivateKey;
 use tlskit_io::clock::MonotonicClock;
 use tlskit_io::engine::StreamEngine;
 use tlskit_io::random;
 use tlskit_io::tcp::TcpDriver;
+use tlskit_pki::key::PrivateKey;
 
 use crate::args::{Args, Flag, Spec};
 use crate::certs;

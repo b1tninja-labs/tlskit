@@ -2,7 +2,7 @@
 
 Crate `tlskit-cli/` (binary `tlskit`, library `tlskit_cli` so the parser, the encoders and the file formats are tested
 directly). std only, no third-party dependency, `unsafe` forbidden. Built on `tlskit` (engines), `tlskit-io` (drivers,
-entropy, clock) and `tlskit-der` (PEM, key loading, certificate display, fingerprints). Rows: `ROADMAP.md` M11.
+entropy, clock) and `tlskit-pki` (PEM, key loading, certificate display, fingerprints). Rows: `ROADMAP.md` M11.
 
 ## Design
 
@@ -66,7 +66,7 @@ not added). On a trust failure the chain and the `--pin` lines that would admit 
   `WARNING: [i] sha256:...` line per certificate. It never changes the exit code of a failed handshake.
 
 Whatever the mode, the handshake signature (CertificateVerify, or ServerKeyExchange in TLS 1.2) is verified through
-`tlskit::sigverify` under the key `tlskit-der` reads from the leaf; a mismatch is the alert from `sigverify` (exit 1), also
+`tlskit::sigverify` under the key `tlskit-pki` reads from the leaf; a mismatch is the alert from `sigverify` (exit 1), also
 under `--insecure`. Only `--insecure` accepts a leaf whose key cannot be read (an opaque or unsupported certificate) and
 says "NOT verified". `sigverify`'s strict policy refuses SHA-256 on a P-384 key in TLS 1.2, which an OpenSSL server
 chooses for a P-384 certificate when the client lists `ecdsa_secp256r1_sha256` first; the CLI uses
@@ -140,7 +140,7 @@ reached. "rejected" is a fatal alert or a close; "failed" a local or protocol er
 header (TLS) or `dtls_frag::Fragment` (DTLS), decodes `ClientHello` and `ServerHello` through `tlskit::wire::Reader` with
 every extension by name where its layout is known (`server_name`, `supported_groups`, `signature_algorithms`, ALPN,
 `supported_versions`, `key_share`, `psk_key_exchange_modes`, `ec_point_formats`, `renegotiation_info`, EMS), certificates
-through `tlskit-der` (display only), alerts, and shows protected records as encrypted (after a `ChangeCipherSpec`, application
+through `tlskit-pki` (display only), alerts, and shows protected records as encrypted (after a `ChangeCipherSpec`, application
 data, DTLS epoch above 0). Nothing is decrypted. Input hex or raw (auto: only hex digits and whitespace means hex), at most
 16 MiB, never a panic. `cert` accepts PEM (every `CERTIFICATE` block) or one DER certificate.
 
@@ -185,7 +185,7 @@ fixtures `tlskit-cli/tests/data` (P-256, P-384, RSA-2048 self-signed leaves), `t
 | `openssl s_client -dtls1_2` to `tlskit dtls listen` | handshake (through the cookie exchange) and echo |
 
 These show agreement with one other implementation each, not conformance; a test peer is not hardened and `--insecure`
-runs checked nothing about trust. The fixtures were produced by the `tlskit-der` work (see its notes).
+runs checked nothing about trust. The fixtures were produced by the `tlskit-pki` work (see its notes).
 
 ## Tests (`tlskit-cli/tests/`)
 

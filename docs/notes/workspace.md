@@ -15,17 +15,17 @@ No protocol fact was needed; no `primarysource` document was read for this chang
 
 The root package `tlskit` stays where it is (`src/`, `tests/`, `docs/`, `ROADMAP.md` unchanged), so every path in the
 roadmap, the notes and the tests is still valid. The root `Cargo.toml` gains `[workspace]` with
-`members = ["tlskit-io", "tlskit-cli", "tlskit-der"]`, `resolver = "2"`, `[workspace.package]` (edition 2024,
+`members = ["tlskit-io", "tlskit-cli", "tlskit-pki"]`, `resolver = "2"`, `[workspace.package]` (edition 2024,
 rust-version 1.85, license, `publish = false`) and `[workspace.lints]` (the `unsafe_code = "forbid"`, `missing_docs` and
-clippy pedantic table). `tlskit-cli` and `tlskit-der` are placeholder crates (a `main.rs` that exits 2, a `lib.rs` with a
+clippy pedantic table). `tlskit-cli` and `tlskit-pki` began as placeholder crates (a `main.rs` that exits 2, a `lib.rs` with a
 doc line) so the agents that build them add code without touching the workspace file.
 
 | Member | Role | Lints |
 |---|---|---|
 | `tlskit` (root) | the sans-I/O core | `[lints] workspace = true`, `unsafe` forbidden |
 | `tlskit-io` | entropy, clock, TCP and UDP drivers (`docs/notes/tlskit-io.md`) | its own copy of the table with `unsafe_code = "deny"`; `os.rs` carries `#![allow(unsafe_code)]` |
-| `tlskit-der` | DER and PKCS codecs (placeholder) | inherits |
-| `tlskit-cli` | the `tlskit` binary (placeholder) | inherits |
+| `tlskit-pki` | the adapter over pemkit and x509kit (`docs/notes/tlskit-pki.md`) | inherits |
+| `tlskit-cli` | the `tlskit` binary (`docs/notes/cli.md`) | inherits |
 
 A package cannot both inherit the workspace lints and override one of them, so `tlskit-io` lists the tables itself;
 `tests/smoke.rs::lints_are_shared_and_unsafe_stays_in_one_file` keeps the copy in step with the shared table and fails if
@@ -73,3 +73,43 @@ missing test.
 - `cargo fmt --check` without `--all` formats the root package only; the gates say `cargo fmt --all --check`.
 - Stable 1.100 prints a `cargo::unused_dependencies` manifest warning for a member that lists a dependency it does not
   use; the placeholders list none.
+
+## First-party sibling repositories and CI (branch `derslim`, 2026-12-04)
+
+Owner decision: every distinct library is its own first-party repository and keeps the `kit` suffix. The member `tlskit-pki`
+depends on three of them by relative path (the portfolio convention; `tests/smoke.rs::SIBLINGS` lists them and the test
+refuses any other path outside the workspace, and any sibling dependency for the core, which `manifest_declares_no_dependencies`
+keeps at none):
+
+| Package | Path from `tlskit-pki/` | Repository |
+|---|---|---|
+| `pemkit` | `../../pemkit` | `b1tninja-labs/pemkit` |
+| `x509kit` | `../../x509kit` | `b1tninja-labs/x509kit` |
+| `berkit` | `../../berkit/crates/berkit` | `b1tninja-labs/berkit` (pemkit's and x509kit's own manifests also name `../berkit/crates/berkit`) |
+
+The untracked `D:\code\berkit\crates\x509read` is no longer used by anything here; the previous `x509read` entry of `SIBLINGS` is gone.
+Layout on disk: `tlskit`, `berkit`, `pemkit` and `x509kit` are sibling directories (locally `D:\code`). A git worktree of tlskit
+outside that directory resolves the same paths only if the siblings sit beside it (the wave worktrees under `D:/temp/claude/wt/`
+have `berkit`, `pemkit` and `x509kit` clones next to them).
+
+### CI
+
+`actions/checkout` refuses a `path` outside `$GITHUB_WORKSPACE`, so every job of `.github/workflows/ci.yml` checks this repository out
+into `$GITHUB_WORKSPACE/tlskit` and the three siblings into `$GITHUB_WORKSPACE/berkit`, `/pemkit` and `/x509kit` (the layout above, one level
+down), and `defaults.run.working-directory: tlskit` makes every cargo and grep step run in the repository. All four jobs need all four
+checkouts, including `release_vectors` and `no_std`, because cargo loads the manifest of every member and path dependency even for
+`-p tlskit`. This is the approach pemkit and x509kit use for berkit. `tests/smoke.rs::ci_checks_out_the_siblings_beside_the_repository`
+reads the workflow and fails if a job lacks a checkout, the directory names, the token line or the working directory.
+
+**What CI needs from the owner (not created):** the three sibling repositories are private, and a workflow's own `GITHUB_TOKEN` is scoped to
+the repository it runs in, so `permissions:` cannot grant access to them. Each sibling checkout passes `token: ${{ secrets.SIBLINGS_TOKEN }}`.
+Create the repository (or organisation) secret `SIBLINGS_TOKEN` in `b1tninja-labs/tlskit`: a fine-grained personal access token (or a
+GitHub App installation token) whose resource owner is `b1tninja-labs`, repository access limited to `berkit`, `pemkit` and `x509kit`, with
+the single permission "Contents: Read-only". Without the secret every job fails at the first sibling checkout (an empty `token` falls back to
+`GITHUB_TOKEN`, which cannot read them). Runs started from a fork's pull request do not receive repository secrets and will fail the same way.
+`berkit` is recorded as public in `tlskit-pki.md`'s first build; if that is still true its checkout would work without the token, and the token
+line can be dropped for it (then the smoke test's count of 3 per job changes).
+
+Verified locally on 2026-12-04 by simulating the layout in a directory outside the repository (a fresh clone of the branch as `tlskit/`
+with clones of the three siblings beside it): `cargo metadata`, `cargo build --workspace` and the smoke tests from `tlskit/` (see the report in
+`tlskit-pki.md`). The workflow itself was **not run** on GitHub.

@@ -7,12 +7,41 @@ permissions:
   contents: read
 env:
   CARGO_TERM_COLOR: always
+# The member `tlskit-pki` depends on the first-party sibling repositories berkit, pemkit and x509kit by relative path
+# (../../berkit/crates/berkit, ../../pemkit, ../../x509kit from the member directory), and cargo loads every member's
+# manifest and path dependency even for `-p tlskit`, so EVERY job checks the four repositories out side by side:
+# actions/checkout refuses a `path` outside $GITHUB_WORKSPACE, so tlskit goes into $GITHUB_WORKSPACE/tlskit and the
+# three siblings into $GITHUB_WORKSPACE/berkit, /pemkit and /x509kit, and cargo runs with working-directory tlskit.
+# The three siblings are private: the workflow's own GITHUB_TOKEN is scoped to this repository, so their checkouts use
+# the repository secret SIBLINGS_TOKEN (a fine-grained personal access token or a GitHub App installation token with
+# read-only "Contents" access to b1tninja-labs/berkit, b1tninja-labs/pemkit and b1tninja-labs/x509kit). See
+# docs/notes/workspace.md. tests/smoke.rs reads this file and fails if a job lacks one of the checkouts.
+defaults:
+  run:
+    working-directory: tlskit
 jobs:
   # The gates in AGENTS.md for the whole workspace, plus a plain build.
   check:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          path: tlskit
+      - uses: actions/checkout@v4
+        with:
+          repository: b1tninja-labs/berkit
+          path: berkit
+          token: ${{ secrets.SIBLINGS_TOKEN }}
+      - uses: actions/checkout@v4
+        with:
+          repository: b1tninja-labs/pemkit
+          path: pemkit
+          token: ${{ secrets.SIBLINGS_TOKEN }}
+      - uses: actions/checkout@v4
+        with:
+          repository: b1tninja-labs/x509kit
+          path: x509kit
+          token: ${{ secrets.SIBLINGS_TOKEN }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -30,6 +59,23 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          path: tlskit
+      - uses: actions/checkout@v4
+        with:
+          repository: b1tninja-labs/berkit
+          path: berkit
+          token: ${{ secrets.SIBLINGS_TOKEN }}
+      - uses: actions/checkout@v4
+        with:
+          repository: b1tninja-labs/pemkit
+          path: pemkit
+          token: ${{ secrets.SIBLINGS_TOKEN }}
+      - uses: actions/checkout@v4
+        with:
+          repository: b1tninja-labs/x509kit
+          path: x509kit
+          token: ${{ secrets.SIBLINGS_TOKEN }}
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --release --test ec_x25519 rfc7748_5_2_iterated_1000000 -- --exact --nocapture
   # The core package (and only it: the other members use `std`) must build for a target with no operating system, so
@@ -38,6 +84,23 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          path: tlskit
+      - uses: actions/checkout@v4
+        with:
+          repository: b1tninja-labs/berkit
+          path: berkit
+          token: ${{ secrets.SIBLINGS_TOKEN }}
+      - uses: actions/checkout@v4
+        with:
+          repository: b1tninja-labs/pemkit
+          path: pemkit
+          token: ${{ secrets.SIBLINGS_TOKEN }}
+      - uses: actions/checkout@v4
+        with:
+          repository: b1tninja-labs/x509kit
+          path: x509kit
+          token: ${{ secrets.SIBLINGS_TOKEN }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: thumbv7em-none-eabi, x86_64-unknown-none
@@ -50,6 +113,23 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          path: tlskit
+      - uses: actions/checkout@v4
+        with:
+          repository: b1tninja-labs/berkit
+          path: berkit
+          token: ${{ secrets.SIBLINGS_TOKEN }}
+      - uses: actions/checkout@v4
+        with:
+          repository: b1tninja-labs/pemkit
+          path: pemkit
+          token: ${{ secrets.SIBLINGS_TOKEN }}
+      - uses: actions/checkout@v4
+        with:
+          repository: b1tninja-labs/x509kit
+          path: x509kit
+          token: ${{ secrets.SIBLINGS_TOKEN }}
       - uses: dtolnay/rust-toolchain@1.85
       - run: cargo build --workspace
       - run: cargo test --workspace

@@ -14,7 +14,7 @@ workspace = true
 # The first-party members. `tlskit` (this package) is the core: no_std + alloc, no dependency of any kind. The others
 # may depend on each other and on the core by `path` only; tests/smoke.rs enforces that. See docs/notes/workspace.md.
 [workspace]
-members = ["tlskit-io", "tlskit-cli", "tlskit-der"]
+members = ["tlskit-io", "tlskit-cli", "tlskit-pki"]
 resolver = "2"
 
 [workspace.package]

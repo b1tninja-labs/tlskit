@@ -51,10 +51,10 @@ crate on loopback by a harness kept outside the repository. No captured flight, 
 those tools is used by any test: there was no defect to reproduce, so no replay vector exists. If one is ever added from a real-implementation
 capture, it belongs in this file with its provenance.
 
-## `tlskit-der` fixtures (OpenSSL, oracle; `docs/notes/tlskit-der.md`)
+## `tlskit-pki` fixtures (OpenSSL, oracle; `docs/notes/tlskit-pki.md`)
 
 Produced once with Git's `C:\Program Files\Git\usr\bin\openssl.exe` (OpenSSL 3.5.6, 7 Apr 2026), outside the repository, and pasted in as
-data under `tlskit-der/tests/data/` and `tlskit-der/tests/support/mod.rs`. Nothing runs OpenSSL at test time. The keys and
+data under `tlskit-pki/tests/data/` and `tlskit-pki/tests/support/mod.rs`. Nothing runs OpenSSL at test time. The keys and
 certificates are throwaway and exist only for these tests.
 
 | File or constant | What | Command (abridged) |
@@ -71,13 +71,14 @@ certificates are throwaway and exist only for these tests.
 | `RSA_N`, `P256_PUB`, `P384_PUB`, `P256_PRIV`, `P384_PRIV` | modulus, public points, scalars | `openssl rsa -noout -modulus`, `openssl ec -noout -text` |
 | serials, dates, RFC 2253 subject strings in `tests/summary.rs` | expected summary values | `openssl x509 -noout -serial -startdate -enddate -subject -issuer -nameopt RFC2253` |
 
-Published vectors used in the same tests (not oracles): RFC 4648 §10 base64 vectors, RFC 7468 Figures 12, 13, 15 and 16, the
-`pkcs-1` DER printed in RFC 8017 Appendix C, and the OID arcs of RFC 5280, RFC 5480, RFC 8017 and RFC 4514 against berkit's encoder.
+Published vectors used in the same tests (not oracles): RFC 7468 Figures 12, 13, 15 and 16 (through the adapter). The RFC 4648 and RFC 7468 PEM
+vectors, the OID arcs checked against berkit's encoder and the calendar values are tested in `pemkit` and `x509kit` since the rewrite as an adapter
+(`docs/notes/tlskit-pki.md`); the OpenSSL values above are still pasted into `tlskit-pki/tests/`, and `pemkit`/`x509kit` list their own oracles.
 
 ## The command line (`tlskit-cli`, 2026-12-04)
 
-`tlskit-cli/tests/data/*.pem` are copies of the `tlskit-der` fixtures (self-signed P-256, P-384 and RSA-2048 leaves and
-their PKCS#8, PKCS#1 and SEC1 keys, made with OpenSSL once, outside the repository; see the `tlskit-der` notes). The
+`tlskit-cli/tests/data/*.pem` are copies of the `tlskit-pki` fixtures (self-signed P-256, P-384 and RSA-2048 leaves and
+their PKCS#8, PKCS#1 and SEC1 keys, made with OpenSSL once, outside the repository; see the `tlskit-pki` notes). The
 manual interop runs of `docs/notes/cli.md` (Git for Windows OpenSSL 3.5.6 `s_server`/`s_client`, Python 3.14 `ssl`) are one-off
 checks of agreement with another implementation; none is run by `cargo test` and no value from them is a vector.
 

@@ -10,11 +10,11 @@ use tlskit::signer::{EcdsaSigner, RsaPkcs1Signer};
 use tlskit::tls12::Config as Config12;
 use tlskit::tls12_msg::{CipherSuite as Suite12, NamedGroup as Group12};
 use tlskit::tls12_server::{Credential, ServerConfig as ServerConfig12, Signer as Signer12};
-use tlskit_der::key::PrivateKey;
 use tlskit_io::clock::MonotonicClock;
 use tlskit_io::engine::DatagramEngine;
 use tlskit_io::udp::UdpDriver;
 use tlskit_io::{DriveError, random};
+use tlskit_pki::key::PrivateKey;
 
 use crate::args::{Args, Flag, Spec};
 use crate::certs;

@@ -7,9 +7,9 @@ mod support;
 
 use support::*;
 use tlskit::rsa::{HashAlg, RsaPublicKey};
-use tlskit_der::key::{self, PrivateKey};
-use tlskit_der::spki::Curve;
-use tlskit_der::{Error, pem};
+use tlskit_pki::key::Curve;
+use tlskit_pki::key::{self, PrivateKey};
+use tlskit_pki::{Error, pem};
 
 fn p256_scalar(k: &PrivateKey) -> Vec<u8> {
     match k {
@@ -139,38 +139,31 @@ const P256_NAMED: [u8; 10] = [0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x
 const P384_NAMED: [u8; 7] = [0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x22];
 
 #[test]
-fn sec1_refusals() {
+fn ec_conversion_refusals() {
+    // What the adapter adds to pemkit's structure walk: the curve mapping, the scalar length, the range check and
+    // the public-key comparison. (A missing curve, a bad version and trailing octets are pemkit's.)
     let secret = unhex(P256_PRIV);
     let public = unhex(P256_PUB);
     let good = ec_private(1, &secret, Some(&P256_NAMED), Some(&public));
     assert!(key::from_ec_sec1_der(&good, None).is_ok());
-    // No curve anywhere.
-    assert!(matches!(
-        key::from_ec_sec1_der(&ec_private(1, &secret, None, None), None),
-        Err(Error::Invalid(_))
-    ));
-    // The hint supplies it (the PKCS#8 case); a conflicting hint is refused.
+    // The hint supplies the curve (the PKCS#8 case); a conflicting hint is refused.
     assert!(key::from_ec_sec1_der(&ec_private(1, &secret, None, None), Some(Curve::P256)).is_ok());
     assert!(matches!(
         key::from_ec_sec1_der(&good, Some(Curve::P384)),
         Err(Error::Invalid(_))
     ));
-    // Version must be 1.
-    assert!(matches!(
-        key::from_ec_sec1_der(&ec_private(2, &secret, Some(&P256_NAMED), None), None),
-        Err(Error::Invalid(_))
-    ));
     // The scalar must have the order's length: one octet short, one too long.
-    assert!(matches!(
-        key::from_ec_sec1_der(&ec_private(1, &secret[1..], Some(&P256_NAMED), None), None),
-        Err(Error::Invalid(_))
-    ));
+    assert_eq!(
+        key::from_ec_sec1_der(&ec_private(1, &secret[1..], Some(&P256_NAMED), None), None)
+            .unwrap_err(),
+        Error::Invalid("EC private key has the wrong length")
+    );
     let mut long = vec![0u8];
     long.extend(&secret);
-    assert!(matches!(
-        key::from_ec_sec1_der(&ec_private(1, &long, Some(&P256_NAMED), None), None),
-        Err(Error::Invalid(_))
-    ));
+    assert_eq!(
+        key::from_ec_sec1_der(&ec_private(1, &long, Some(&P256_NAMED), None), None).unwrap_err(),
+        Error::Invalid("EC private key has the wrong length")
+    );
     // Zero scalar and a scalar equal to the group order are refused by tlskit.
     assert_eq!(
         key::from_ec_sec1_der(&ec_private(1, &[0u8; 32], Some(&P256_NAMED), None), None)
@@ -185,25 +178,28 @@ fn sec1_refusals() {
     // An embedded public key that is not the key's.
     let mut wrong = public.clone();
     wrong[64] ^= 1;
-    assert!(matches!(
+    assert_eq!(
         key::from_ec_sec1_der(
             &ec_private(1, &secret, Some(&P256_NAMED), Some(&wrong)),
             None
-        ),
-        Err(Error::Invalid(_))
-    ));
+        )
+        .unwrap_err(),
+        Error::Invalid("ECPrivateKey publicKey does not match the private key")
+    );
     // P-384 with a P-256-sized scalar.
-    assert!(matches!(
-        key::from_ec_sec1_der(&ec_private(1, &secret, Some(&P384_NAMED), None), None),
-        Err(Error::Invalid(_))
-    ));
-    // Trailing octets.
-    let mut trailing = good.clone();
-    trailing.push(0);
-    assert!(matches!(
-        key::from_ec_sec1_der(&trailing, None),
-        Err(Error::Der(_))
-    ));
+    assert_eq!(
+        key::from_ec_sec1_der(&ec_private(1, &secret, Some(&P384_NAMED), None), None).unwrap_err(),
+        Error::Invalid("EC private key has the wrong length")
+    );
+    // A curve pemkit knows and tlskit has no arithmetic for (secp521r1), and one pemkit does not know.
+    let p521 = [0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x23];
+    let unknown = [0x06, 0x03, 0x2a, 0x03, 0x04];
+    for oid in [&p521[..], &unknown[..]] {
+        assert_eq!(
+            key::from_ec_sec1_der(&ec_private(1, &secret, Some(oid), None), None).unwrap_err(),
+            Error::Unsupported("elliptic curve other than secp256r1 and secp384r1")
+        );
+    }
 }
 
 fn set_len(mut der: Vec<u8>) -> Vec<u8> {
@@ -214,10 +210,12 @@ fn set_len(mut der: Vec<u8>) -> Vec<u8> {
 }
 
 #[test]
-fn pkcs8_refusals() {
+fn pkcs8_algorithm_mapping() {
+    // The PKCS#8 walk is pemkit's; what is tested is the mapping of its answers: an EC key converts, another
+    // algorithm is `Unsupported`, and an unsupported version keeps its meaning.
     let secret = unhex(P256_PRIV);
     let inner = ec_private(1, &secret, None, None);
-    let build = |version: u8, alg_oid: &[u8], params: Option<&[u8]>, tail: &[u8]| {
+    let build = |version: u8, alg_oid: &[u8], params: Option<&[u8]>| {
         let mut alg = vec![0x06, alg_oid.len() as u8];
         alg.extend(alg_oid);
         if let Some(p) = params {
@@ -227,42 +225,33 @@ fn pkcs8_refusals() {
         body.extend(alg);
         body.extend([0x04, inner.len() as u8]);
         body.extend(&inner);
-        body.extend(tail);
         set_len([vec![0x30, 0], body].concat())
     };
-    let ec = tlskit_der::oids::EC_PUBLIC_KEY;
-    assert!(key::from_pkcs8_der(&build(0, ec, Some(&P256_NAMED), &[])).is_ok());
-    // Version 1 with a publicKey [1] is fine; version 0 with one is not; version 2 is unsupported.
-    let public_field = [0x81, 0x02, 0x00, 0x04];
-    assert!(key::from_pkcs8_der(&build(1, ec, Some(&P256_NAMED), &public_field)).is_ok());
+    let ec = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
     assert!(matches!(
-        key::from_pkcs8_der(&build(0, ec, Some(&P256_NAMED), &public_field)),
-        Err(Error::Invalid(_))
+        key::from_pkcs8_der(&build(0, ec, Some(&P256_NAMED))),
+        Ok(PrivateKey::P256(_))
     ));
-    assert_eq!(
-        key::from_pkcs8_der(&build(2, ec, Some(&P256_NAMED), &[])).unwrap_err(),
-        Error::Unsupported("PrivateKeyInfo version")
-    );
-    // Attributes [0] are skipped; an unknown trailing field is not.
-    assert!(key::from_pkcs8_der(&build(0, ec, Some(&P256_NAMED), &[0xa0, 0x00])).is_ok());
     assert!(matches!(
-        key::from_pkcs8_der(&build(0, ec, Some(&P256_NAMED), &[0x05, 0x00])),
-        Err(Error::Invalid(_))
-    ));
-    // Ed25519 (1.3.101.112) is another algorithm.
-    assert!(matches!(
-        key::from_pkcs8_der(&build(0, &[0x2b, 0x65, 0x70], None, &[])),
+        key::from_pkcs8_der(&build(2, ec, Some(&P256_NAMED))),
         Err(Error::Unsupported(_))
     ));
-    // RSA with absent parameters.
-    assert!(matches!(
-        key::from_pkcs8_der(&build(0, tlskit_der::oids::RSA_ENCRYPTION, None, &[])),
-        Err(Error::Invalid(_))
-    ));
+    // Ed25519 (1.3.101.112) is another algorithm.
+    assert_eq!(
+        key::from_pkcs8_der(&build(0, &[0x2b, 0x65, 0x70], None)).unwrap_err(),
+        Error::Unsupported("private key algorithm other than RSA and EC")
+    );
+    // The algorithm's curve decides the scalar length: a P-256 scalar under a P-384 algorithm is refused.
+    assert_eq!(
+        key::from_pkcs8_der(&build(0, ec, Some(&P384_NAMED))).unwrap_err(),
+        Error::Invalid("EC private key has the wrong length")
+    );
 }
 
 #[test]
-fn rsa_refusals() {
+fn rsa_conversion_refusals() {
+    // What the adapter adds to pemkit's structure walk: `p * q = n`, `(n, e, d)` consistency and the mapping of
+    // multi-prime keys. (Field counts, zero or negative integers and truncation are pemkit's.)
     let good = der_of(RSA_PK1);
     assert!(key::from_rsa_pkcs1_der(&good).is_ok());
     // Locate the version INTEGER: 30 82 xx xx 02 01 00.
@@ -277,11 +266,6 @@ fn rsa_refusals() {
         key::from_rsa_pkcs1_der(&multi).unwrap_err(),
         Error::Unsupported("multi-prime RSA")
     );
-    multi[at + 2] = 2;
-    assert!(matches!(
-        key::from_rsa_pkcs1_der(&multi),
-        Err(Error::Invalid(_))
-    ));
     // Flip one bit of the private exponent: p*q = n still holds, the (n, e, d) check fails.
     let d_header = at + 3 + 4 + 256 + 1 + 1 + 3; // n: 02 82 01 01 00 <256>; e: 02 03 010001; then d
     let mut bad_d = good.clone();
@@ -311,9 +295,6 @@ fn rsa_refusals() {
         key::from_rsa_pkcs1_der(&bad_p).unwrap_err(),
         Error::KeyRejected
     );
-    // Truncated: one field short.
-    let cut = &good[..good.len() - 4];
-    assert!(key::from_rsa_pkcs1_der(cut).is_err());
 }
 
 #[test]
@@ -336,6 +317,6 @@ fn debug_and_errors_show_nothing_secret() {
         assert!(!shown.contains("c90c7f"), "{shown}");
     }
     // A PEM block holding a key shows only its length.
-    let b = pem::decode_one(P256_PK8).unwrap();
+    let b = pem::parse_one(P256_PK8).unwrap();
     assert!(!format!("{b:?}").contains("MIG"));
 }

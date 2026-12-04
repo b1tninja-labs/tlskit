@@ -312,11 +312,16 @@ Read through `rfc_read` on 2026-12-04: RFC 8996 section 4 and 5 (BCP, current; T
 appendix E, E.1, E.2 (negotiation with older peers; it does not itself forbid TLS 1.0 and 1.1). Not read: RFC 8017, RFC 5246
 section 7.2, RFC 9846 section 6 (the alert behaviour recorded is the engines' existing one), [MS-RDPBCGR] 2.2.1.1.1.
 
-## `tlskit-der` (branch `der`; `docs/notes/tlskit-der.md`)
+## `tlskit-pki` (branches `der`, then `derslim`; `docs/notes/tlskit-pki.md`)
 
-Read through `rfc_read`, `rfc_grep`, `rfc_info`, `rfc_errata` and `rfc_cite` on 2026-12-04: RFC 7468 (PROPOSED STANDARD, current) §2 to §4, §10, §11, §13,
+First build (`der`, 2026-12-04), through `rfc_read`, `rfc_grep`, `rfc_info`, `rfc_errata` and `rfc_cite`: RFC 7468 (PROPOSED STANDARD, current) §2 to §4, §10, §11, §13,
 §14, Appendix A and B and erratum 4508; RFC 4648 §10 (and §3.5 as a search hit); RFC 5280 §4.1 to §4.1.2.9, §4.2.1.6, §4.2.1.9, A.1; RFC 5958 §2
 (obsoletes RFC 5208, whose text was therefore not read) and errata; RFC 8017 A.1, A.1.1, A.1.2 and Appendix C; RFC 5480 §2.1 to §2.2; RFC 5915 §3,
 §4 and errata; RFC 4514 §2 to §2.4 and the §3 short names. X.690 and X.680 (02/2021) clauses from `D:\reference\itu\corpus` with `pdftotext`
 (the `itu` index was not used). Not read: RFC 4519, RFC 5208, the RFC 5280 extension sections other than 4.2.1.6 and 4.2.1.9; the
 `RSA PRIVATE KEY` label has no RFC source here (OpenSSL convention).
+
+Rewrite as an adapter (`derslim`, 2026-12-04): the PEM, base64, key-structure, certificate, name and time rules moved to the sibling repositories
+`pemkit` and `x509kit`, which record their own sources (`pemkit/docs/sources.md`, `x509kit/docs/sources.md`); they were not re-read here. Re-read
+for the adapter's own checks: RFC 5915 §3 (scalar length, `publicKey` a convenience) and its verified erratum 3962 (no effect), RFC 5480 §2.2
+(compressed form optional, hybrid forbidden, any other first octet rejected), RFC 8017 A.1.1 (`RSAPublicKey`).

@@ -438,7 +438,7 @@ fn leaf_signature_check_admits_sha256_on_a_p384_key_in_tls12_only() {
     use tlskit::hash::Hash;
     use tlskit::sha2::Sha256;
     use tlskit_cli::certs::{LeafCheck, certificates_from_bytes, load_private_key, verify_leaf};
-    use tlskit_der::key::PrivateKey;
+    use tlskit_pki::key::PrivateKey;
     let dir = format!("{}/tests/data", env!("CARGO_MANIFEST_DIR"));
     let cert = certificates_from_bytes(&std::fs::read(format!("{dir}/p384.crt.pem")).unwrap())
         .unwrap()

@@ -42,7 +42,7 @@ pub fn unhex(s: &str) -> Vec<u8> {
 }
 
 pub fn der_of(pem: &str) -> Vec<u8> {
-    tlskit_der::pem::decode_one(pem).unwrap().der.clone()
+    tlskit_pki::pem::parse_one(pem).unwrap().data.clone()
 }
 
 /// RFC 7468 Figure 12 (§10¶2), PKCS #8 `PrivateKeyInfo` for a secp256k1 key.
@@ -85,3 +85,59 @@ NnY/OKgBex6MIEAv2AIhAI2GdvfL+mGvhyPZE+JxRxWChmggb5/9eHdUcmW/jkOH
 /// `openssl x509 -fingerprint -sha256 -serial` for the leaf certificate, signed by the RSA certificate.
 pub const LEAF_FP: &str = "D1:B3:A2:B5:FE:02:D3:8B:13:5B:25:4E:94:D7:97:74:F9:F5:1B:CC:5D:13:7B:4C:7B:B1:EA:61:D2:EA:F8:58";
 pub const LEAF_SERIAL: &str = "5214A1DAC9858D455261F4862479FB891B14BEC4";
+
+/// One DER element: `tag`, a definite length, `content`.
+pub fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+    let mut out = vec![tag];
+    match content.len() {
+        n if n < 0x80 => out.push(n as u8),
+        n if n < 0x100 => out.extend([0x81, n as u8]),
+        n => out.extend([0x82, (n >> 8) as u8, n as u8]),
+    }
+    out.extend(content);
+    out
+}
+
+/// A minimal strict-DER v1 certificate around `spki` (a whole `SubjectPublicKeyInfo` encoding): serial 1, issuer and
+/// subject `CN=x`, a one-year validity, `sha256WithRSAEncryption` twice and a one-octet signature. It is a
+/// carrier for the key and checks nothing; x509kit reads it, the adapter takes the key out.
+pub fn cert_around(spki: &[u8]) -> Vec<u8> {
+    let alg = tlv(
+        0x30,
+        &[
+            tlv(
+                0x06,
+                &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b],
+            ),
+            vec![0x05, 0x00],
+        ]
+        .concat(),
+    );
+    let name = tlv(
+        0x30,
+        &tlv(
+            0x31,
+            &tlv(
+                0x30,
+                &[tlv(0x06, &[0x55, 0x04, 0x03]), tlv(0x0c, b"x")].concat(),
+            ),
+        ),
+    );
+    let validity = tlv(
+        0x30,
+        &[tlv(0x17, b"250101000000Z"), tlv(0x17, b"260101000000Z")].concat(),
+    );
+    let tbs = tlv(
+        0x30,
+        &[
+            tlv(0x02, &[1]),
+            alg.clone(),
+            name.clone(),
+            validity,
+            name,
+            spki.to_vec(),
+        ]
+        .concat(),
+    );
+    tlv(0x30, &[tbs, alg, tlv(0x03, &[0x00, 0x00])].concat())
+}

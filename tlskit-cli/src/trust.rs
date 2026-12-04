@@ -3,7 +3,7 @@
 //! (`D:\code\certpath` is a plan), so the default refuses every server and shows how to pin.
 //!
 //! Whatever the mode, a server that is accepted must also have signed the handshake with the leaf certificate's key,
-//! checked through `tlskit::sigverify` against the key `tlskit-der` reads from the leaf. Only `--insecure`
+//! checked through `tlskit::sigverify` against the key `tlskit-pki` reads from the leaf. Only `--insecure`
 //! accepts a leaf whose key cannot be read (an opaque or unsupported certificate), and says so.
 
 use std::cell::RefCell;
@@ -12,7 +12,7 @@ use std::rc::Rc;
 use tlskit::Alert;
 use tlskit::auth::{Authenticator, ProtocolVersion, ServerAuth, SignatureScheme, Verdict};
 use tlskit::ct;
-use tlskit_der::spki;
+use tlskit_pki::spki;
 
 use crate::certs::{LeafCheck, verify_leaf};
 use crate::names::unhex;

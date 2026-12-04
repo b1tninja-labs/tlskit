@@ -1,10 +1,10 @@
-//! The CLI's one interface to certificate and key handling, over `tlskit-der`: DISPLAY ONLY summaries and
+//! The CLI's one interface to certificate and key handling, over `tlskit-pki`: DISPLAY ONLY summaries and
 //! fingerprints, the leaf key for the handshake-signature check, and PEM loading for `listen`. Nothing here decides
 //! whether a certificate is trustworthy.
 
 use tlskit::auth::{ProtocolVersion, SignatureScheme};
 use tlskit::sigverify;
-use tlskit_der::{key, pem, spki, summary};
+use tlskit_pki::{key, pem, spki, summary};
 
 use crate::names::hex;
 
@@ -121,7 +121,7 @@ pub fn verify_leaf(
     signature: &[u8],
     version: ProtocolVersion,
 ) -> LeafCheck {
-    let public = match spki::spki_of_certificate(leaf).and_then(spki::public_key) {
+    let public = match spki::public_key_of_certificate(leaf) {
         Ok(p) => p,
         Err(e) => return LeafCheck::KeyUnavailable(e.to_string()),
     };
@@ -156,11 +156,11 @@ pub fn certificates_from_bytes(data: &[u8]) -> Result<Vec<Vec<u8>>, String> {
         return Ok(vec![data.to_vec()]);
     }
     let text = std::str::from_utf8(data).map_err(|_| "the PEM text is not UTF-8".to_owned())?;
-    let blocks = pem::decode_all(text).map_err(|e| e.to_string())?;
+    let blocks = pem::parse_all(text).map_err(|e| e.to_string())?;
     let certs: Vec<Vec<u8>> = blocks
         .into_iter()
         .filter(|b| b.label == "CERTIFICATE")
-        .map(|b| b.der.clone())
+        .map(|b| b.data.clone())
         .collect();
     if certs.is_empty() {
         return Err("no CERTIFICATE block in the PEM text".to_owned());

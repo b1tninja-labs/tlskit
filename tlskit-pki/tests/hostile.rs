@@ -1,5 +1,7 @@
-//! Hostile input: truncation at every length, bit flips, depth bombs, huge lengths, damaged PEM. Every entry
-//! point must return (an error or a value) without a panic, and without work or memory beyond a bound.
+//! Hostile input through the adapter's entry points: truncation at every length, bit flips, depth bombs, huge
+//! lengths, damaged key PEM. Every entry point must return (an error or a value) without a panic, and without
+//! work or memory beyond a bound. (The readers underneath have their own sweeps in pemkit and x509kit; this
+//! file covers the adapter's code and the join.)
 
 // Test code: narrowing casts on small test values and short names from the specifications.
 #![allow(clippy::pedantic)]
@@ -9,9 +11,9 @@ mod support;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::{Duration, Instant};
 use support::*;
-use tlskit_der::{key, pem, spki, summary};
+use tlskit_pki::{key, spki, summary};
 
-/// Run `f`; a panic fails the test with `what`. Returns whether it finished within 2 s.
+/// Run `f`; a panic fails the test with `what`, and so does taking two seconds.
 fn quiet(what: &str, f: impl FnOnce()) {
     let t = Instant::now();
     if catch_unwind(AssertUnwindSafe(f)).is_err() {
@@ -20,30 +22,25 @@ fn quiet(what: &str, f: impl FnOnce()) {
     assert!(t.elapsed() < Duration::from_secs(2), "slow on {what}");
 }
 
-/// Every reader that takes a certificate or an SPKI.
+/// Every adapter entry point that takes a certificate.
 fn certificate_readers(der: &[u8]) {
     let _ = summary::summarize(der);
     let _ = spki::spki_of_certificate(der);
     let _ = spki::spki_fingerprint_of_certificate(der);
-    let _ = spki::parse(der);
-    let _ = spki::public_key(der);
-    let _ = spki::subject_public_key(der);
-    let _ = spki::rsa_public_key(der);
-    if let Ok(s) = spki::spki_of_certificate(der) {
-        let _ = spki::public_key(s);
-    }
+    let _ = spki::public_key_of_certificate(der);
 }
 
-/// Every reader that takes a private key encoding (EC and cheap RSA failures only: see `rsa_bit_flips`).
+/// Every adapter entry point that takes a private key encoding (EC and cheap RSA failures only: see
+/// `rsa_bit_flips_sampled`).
 fn key_readers(der: &[u8]) {
     let _ = key::from_pkcs8_der(der);
     let _ = key::from_ec_sec1_der(der, None);
-    let _ = key::from_ec_sec1_der(der, Some(tlskit_der::spki::Curve::P256));
+    let _ = key::from_ec_sec1_der(der, Some(tlskit_pki::key::Curve::P256));
 }
 
 #[test]
 fn every_truncation_of_every_fixture_is_an_error_not_a_panic() {
-    for pem_text in [RSA_CRT, P256_CRT, P384_CRT, RFC7468_FIG16, RFC7468_FIG15] {
+    for pem_text in [RSA_CRT, P256_CRT, P384_CRT, RFC7468_FIG16] {
         let der = der_of(pem_text);
         for n in 0..der.len() {
             quiet(&format!("cert truncated to {n}"), || {
@@ -161,17 +158,15 @@ fn depth_bombs_are_refused_quickly_and_in_bounded_memory() {
             let _ = key::from_rsa_pkcs1_der(&der);
         });
     }
-    // Wrapped in the places a reader descends: an SPKI whose BIT STRING is replaced by a deep tree, and a
-    // certificate-shaped outer SEQUENCE around one.
+    // A certificate-shaped outer SEQUENCE around a deep tree.
     let bomb = nested(5000);
-    let mut spki_like = vec![0x30, 0x82];
+    let mut cert_like = vec![0x30, 0x82];
     let inner_len = 2 + bomb.len();
-    spki_like.extend((inner_len as u16).to_be_bytes());
-    spki_like.extend([0x30, 0x00]);
-    spki_like.extend(&bomb);
+    cert_like.extend((inner_len as u16).to_be_bytes());
+    cert_like.extend([0x30, 0x00]);
+    cert_like.extend(&bomb);
     quiet("deep field", || {
-        let _ = spki::parse(&spki_like);
-        let _ = summary::summarize(&spki_like);
+        let _ = summary::summarize(&cert_like);
     });
     // Indefinite-length nesting (berkit's DER mode refuses the form outright).
     let indefinite: Vec<u8> = std::iter::repeat_n([0x30, 0x80], 5000).flatten().collect();
@@ -216,20 +211,13 @@ fn huge_and_malformed_lengths_are_refused() {
 }
 
 #[test]
-fn damaged_pem_text_never_panics() {
-    for text in [
-        RSA_CRT,
-        P256_PK8,
-        RFC7468_FIG12,
-        RFC7468_FIG13,
-        RFC7468_FIG16,
-        P256_ENC,
-    ] {
+fn damaged_key_pem_never_panics() {
+    // The PEM and structure walks are pemkit's; this is the join `from_pem` makes (cheap EC keys only).
+    for text in [P256_PK8, RFC7468_FIG12, RFC7468_FIG13, P256_ENC] {
         let bytes = text.as_bytes();
         for n in 0..bytes.len() {
             let t = String::from_utf8_lossy(&bytes[..n]).into_owned();
             quiet(&format!("pem truncated {n}"), || {
-                let _ = pem::decode_all(&t);
                 let _ = key::from_pem(&t);
             });
         }
@@ -239,35 +227,10 @@ fn damaged_pem_text_never_panics() {
                 m[i] ^= flip;
                 let t = String::from_utf8_lossy(&m).into_owned();
                 quiet(&format!("pem byte {i} ^ {flip:#x}"), || {
-                    let _ = pem::decode_all(&t);
                     let _ = key::from_pem(&t);
                 });
             }
         }
-    }
-    // Pathological shapes.
-    let shapes = [
-        "\n".repeat(1 << 20),
-        "\r".repeat(1 << 20),
-        "-----BEGIN X-----\n".repeat(10_000),
-        format!("-----BEGIN X-----\n{}", "A".repeat(1 << 20)),
-        format!(
-            "-----BEGIN X-----\n{}\n-----END X-----",
-            "A\n".repeat(100_000)
-        ),
-        format!(
-            "-----BEGIN {}-----\nQUJD\n-----END {}-----\n",
-            "A".repeat(100_000),
-            "A".repeat(100_000)
-        ),
-        "-----BEGIN ".repeat(1000),
-        "\u{0}".repeat(1000),
-    ];
-    for s in &shapes {
-        quiet("pem shape", || {
-            let _ = pem::decode_all(s);
-            let _ = key::from_pem(s);
-        });
     }
 }
 
@@ -276,101 +239,33 @@ fn a_clean_certificate_survives_the_same_paths() {
     // Guards against the sweeps passing only because every input failed early.
     let der = der_of(P256_CRT);
     assert!(summary::summarize(&der).is_ok());
-    assert!(spki::public_key(spki::spki_of_certificate(&der).unwrap()).is_ok());
+    assert!(spki::public_key_of_certificate(&der).is_ok());
     assert!(key::from_pkcs8_der(&der_of(P256_PK8)).is_ok());
     assert!(key::from_ec_sec1_der(&der_of(P256_SEC1), None).is_ok());
 }
 
 #[test]
-fn the_nesting_bound_is_thirty_two_levels() {
-    use berkit::ErrorClass;
-    use tlskit_der::Error;
-    // `nested(n)` has n + 1 levels. 32 levels pass the reader and fail on shape; 33 hit the bound.
-    assert!(matches!(spki::parse(&nested(31)), Err(Error::Invalid(_))));
-    match spki::parse(&nested(32)) {
-        Err(Error::Der(e)) => assert_eq!(e.class, ErrorClass::LimitExceeded),
-        other => panic!("{other:?}"),
-    }
-}
-
-/// DER elements of every kind the readers look at, for building well-framed but wrongly shaped inputs.
-fn pool() -> Vec<Vec<u8>> {
-    vec![
-        vec![0x02, 0x01, 0x00],
-        vec![0x02, 0x01, 0x01],
-        vec![0x02, 0x01, 0xff],
-        vec![0x04, 0x01, 0x00],
-        vec![0x04, 0x00],
-        vec![0x06, 0x03, 0x2a, 0x03, 0x04],
-        vec![0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07],
-        vec![0x05, 0x00],
-        vec![0x30, 0x00],
-        vec![0x03, 0x01, 0x00],
-        vec![0x03, 0x02, 0x00, 0x04],
-        vec![0xa0, 0x00],
-        vec![0xa1, 0x00],
-        vec![0x81, 0x01, 0x00],
-        vec![0x82, 0x01, 0x41],
-        vec![0x01, 0x01, 0xff],
-    ]
-}
-
-fn seq_of(items: &[&Vec<u8>]) -> Vec<u8> {
-    let body: Vec<u8> = items.iter().flat_map(|i| i.iter().copied()).collect();
-    let mut out = vec![0x30, body.len() as u8];
-    out.extend(body);
-    out
-}
-
-#[test]
-fn well_framed_inputs_of_every_shape_are_refused_without_a_panic() {
-    // Every SEQUENCE of 0 to 3 pool elements, and every SEQUENCE of those wrapped once more: the child-count
-    // and child-type paths of every reader. A panic would be an unchecked index or an `unwrap`.
-    let pool = pool();
-    let mut singles: Vec<Vec<u8>> = vec![seq_of(&[])];
-    for a in &pool {
-        singles.push(seq_of(&[a]));
-        for b in &pool {
-            singles.push(seq_of(&[a, b]));
-            for c in &pool {
-                singles.push(seq_of(&[a, b, c]));
-            }
-        }
-    }
-    let mut all = singles.clone();
-    for s in singles.iter().step_by(7) {
-        all.push(seq_of(&[s]));
-        all.push(seq_of(&[&pool[0], s]));
-        all.push(seq_of(&[&pool[8], s, &pool[3]]));
-    }
-    assert!(all.len() > 4000);
-    for d in &all {
-        quiet("shaped input", || {
-            certificate_readers(d);
-            key_readers(d);
-        });
-    }
-}
-
-#[test]
-fn spki_and_rsa_public_key_encodings_survive_truncation_and_flips() {
-    for pem_text in [RSA_CRT, P256_CRT, P384_CRT, RFC7468_FIG15] {
+fn spki_encodings_survive_truncation_and_flips() {
+    // The SPKI is carried in a freshly framed certificate, so every damaged SPKI reaches the key code.
+    for pem_text in [RSA_CRT, P256_CRT, P384_CRT] {
         let der = der_of(pem_text);
-        let spki_der = if pem_text == RFC7468_FIG15 {
-            der
-        } else {
-            spki::spki_of_certificate(&der).unwrap().to_vec()
-        };
+        let spki_der = spki::spki_of_certificate(&der).unwrap().to_vec();
         for n in 0..spki_der.len() {
-            quiet("spki prefix", || certificate_readers(&spki_der[..n]));
-            assert!(spki::public_key(&spki_der[..n]).is_err());
+            let carrier = cert_around(&spki_der[..n]);
+            quiet("spki prefix", || certificate_readers(&carrier));
+            assert!(spki::public_key_of_certificate(&carrier).is_err());
         }
         for i in 0..spki_der.len() {
             for bit in 0..8 {
                 let mut m = spki_der.clone();
                 m[i] ^= 1 << bit;
-                quiet("spki flip", || certificate_readers(&m));
+                let carrier = cert_around(&m);
+                quiet("spki flip", || certificate_readers(&carrier));
             }
         }
     }
+    // The undamaged carrier is accepted, so the sweep above is not all early failures.
+    let der = der_of(RSA_CRT);
+    let carrier = cert_around(spki::spki_of_certificate(&der).unwrap());
+    assert!(spki::public_key_of_certificate(&carrier).is_ok());
 }
