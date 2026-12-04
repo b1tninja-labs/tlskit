@@ -4,8 +4,10 @@ name: assurance-miri
 # docs/notes/assurance.md for the list and the reason). A Miri diagnostic or a test failure fails the job.
 on:
   schedule:
+    # weekly, Wednesdays 04:29 UTC; also by hand (workflow_dispatch)
     - cron: "29 4 * * 3"
   workflow_dispatch:
+# Read-only token, no secrets, nothing uploaded or sent anywhere: results stay in the job log and summary.
 permissions:
   contents: read
 env:

@@ -5,8 +5,10 @@ name: wycheproof-drift
 # defect in the crate.
 on:
   schedule:
+    # weekly, Mondays 05:17 UTC; also by hand (workflow_dispatch)
     - cron: "17 5 * * 1"
   workflow_dispatch:
+# Read-only token, no secrets, nothing uploaded or sent anywhere: results stay in the job log and summary.
 permissions:
   contents: read
 jobs:

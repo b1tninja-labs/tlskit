@@ -126,3 +126,14 @@ would otherwise look green). Mark only `ci-ok` as required in the branch protect
 ## The `vectors` job
 
 A separate status for the Project Wycheproof suites in release mode (`wycheproof`, `wycheproof_extra`) and a check that every transcribed file names the same upstream commit. It runs whenever the selector runs any test, and is one of the jobs `ci-ok` waits on. The weekly `wycheproof-drift` workflow is separate and not part of selection.
+
+## Workspace members
+
+A path in a member directory (a directory with its own `Cargo.toml`, `tlskit-io`, `tlskit-cli`, `tlskit-der`) no longer
+means "run everything". The selector's `members` output is `all` when the diff touches the core crate (`src/`, `Cargo.toml`
+and other core files: every member depends on it), and otherwise `-p <member>` for each changed member plus the members
+that depend on it by a `path` entry in their `Cargo.toml` (so `tlskit-io` also runs `tlskit-cli`). The `cargo test` step
+runs the core's selected tests, then those members; a diff that touches no member runs none (before, every member always
+ran). A member change also marks `rust` and `src` (fmt, clippy, doc, build, `no_std` and MSRV run), and selects the meta
+tests. A directory with no `Cargo.toml` that is not known (`tlskit-zzz/src/a.rs`) is still the run-everything case.
+`tests/path_map.tsv` carries the member rows (`<member>/src/x.rs` to `<member>:test`), checked by `tests/path_map_sync.rs`.

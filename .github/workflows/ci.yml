@@ -300,8 +300,7 @@ jobs:
                 for x in ${mdeps[$d]}; do [ -z "${mhit[$x]:-}" ] || { mhit[$d]=1; grew=1; break; }; done
               done
             done
-            for d in $(printf '%s
-' "${!mhit[@]}" | sort); do members="$members -p $d"; done
+            for d in $(printf '%s\n' "${!mhit[@]}" | sort); do members="$members -p $d"; done
           fi
 
           # ---- 5. The tests to run.

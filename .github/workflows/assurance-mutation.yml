@@ -4,8 +4,10 @@ name: assurance-mutation
 # error does. See docs/notes/assurance.md (owner approval for cargo-mutants is recorded there).
 on:
   schedule:
+    # weekly, Sundays 03:17 UTC; also by hand (workflow_dispatch)
     - cron: "17 3 * * 0"
   workflow_dispatch:
+# Read-only token, no secrets, nothing uploaded or sent anywhere: results stay in the job log and summary.
 permissions:
   contents: read
 env:
@@ -65,9 +67,3 @@ jobs:
               echo '```'
             fi
           } >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: mutants-${{ matrix.module }}
-          path: mutants.out
-          if-no-files-found: warn

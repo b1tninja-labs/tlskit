@@ -21,8 +21,10 @@ Installing a third-party tool in CI is a decision the owner takes per tool. Noth
 | `llvm-tools-preview` | `assurance-coverage.yml` | rustup component of the stable toolchain | open |
 | Miri and the nightly toolchain | `assurance-miri.yml` | `nightly` channel, not pinned to a date | open |
 
-The GitHub actions used (`actions/checkout@v4`, `actions/upload-artifact@v4`, `dtolnay/rust-toolchain`) are the ones
-`ci.yml` already uses, plus `upload-artifact`. They are pinned by tag as `ci.yml` is, not by commit SHA; pinning by SHA
+The GitHub actions used (`actions/checkout@v4`, `dtolnay/rust-toolchain`) are the ones
+`ci.yml` already uses. Every scheduled workflow (these four and `wycheproof-drift.yml`) has `permissions: contents: read`, uses no
+secret, uploads nothing (no `upload-artifact`) and sends nothing anywhere: results stay in the job log and the job
+summary. The drift job only reads the public Wycheproof repository with `git clone`. The workflows are pinned by tag as `ci.yml` is, not by commit SHA; pinning by SHA
 is a decision for `ci.yml` and these files together. The nightly channel moves, so a Miri failure after a nightly bump
 may be the toolchain, not the crate: rerun with an earlier nightly before concluding anything.
 
@@ -33,8 +35,7 @@ may be the toolchain, not the crate: rerun with an earlier nightly before conclu
 `cargo mutants --file src/<module>.rs --timeout 300 --no-shuffle -j 2`, one matrix job per module: `gcm`, `chacha`,
 `hmac`, `hkdf`, `x25519`, `p256`, `p384`, `weier`, `ecdsa`, `rsa`, `bignum`, `ct`. Each mutant is a small change to the
 code (an operator flipped, a body replaced); the whole test suite runs against it, and a mutant that the suite does not
-fail is a "survivor". Survivors are listed in the job summary and the whole `mutants.out` directory is uploaded as the
-artifact `mutants-<module>`.
+fail is a "survivor". Survivors are listed in the job summary (nothing is uploaded).
 
 - Exit status 0, 2 (missed mutants) and 3 (timeouts) do not fail the job. Status 1 (usage), 4 (the unmutated baseline
   failed) and anything else do.
@@ -45,13 +46,12 @@ artifact `mutants-<module>`.
 - The module list is the primitives only. Handshake and record modules are not mutated: the suite is too slow per mutant
   and most of its mutants would be equivalent or time out.
 - The job runs the full `cargo test` per mutant, so a module with many mutants takes hours; the job limit is 350
-  minutes. A timed-out job leaves partial results in the artifact. Narrow the cargo-mutants run (`--re`, `--file`)
+  minutes. A timed-out job leaves partial results only in the log. Narrow the cargo-mutants run (`--re`, `--file`)
   rather than raising the limit.
 
 ### `assurance-coverage.yml` (weekly, Monday)
 
-`cargo llvm-cov` over the whole test suite (debug build, ignored tests not run). It uploads `coverage.txt` (the text
-summary), `coverage.json` and `lcov.info`, and writes a table of line coverage per `src/` file, lowest first, with the
+`cargo llvm-cov` over the whole test suite (debug build, ignored tests not run). It writes a table of line coverage per `src/` file, lowest first, with the
 total, to the job summary. There is no threshold. Use it to find files the tests barely reach, then ask whether a
 survivor list or a `ROADMAP.md` row already covers them.
 
@@ -83,7 +83,7 @@ ten minutes and the overflow-checked run over an hour (the million-iteration X25
 job limit is 240 minutes; if it is still hit, split the second run into its own job or skip that one vector there.
 
 Job `timing`: builds `tests/timing.rs` (a compile error fails the job), runs its three ignored tests with
-`--ignored --nocapture --test-threads=1`, keeps the output as the artifact `timing`, and writes the ratio lines to the
+`--ignored --nocapture --test-threads=1`, and writes the ratio lines to the
 job summary. The step never fails the job on a test result: the tests assert only very loose bounds (0.5 to 2.0), and
 a CI runner is a shared virtual machine whose clock and neighbours change from run to run.
 

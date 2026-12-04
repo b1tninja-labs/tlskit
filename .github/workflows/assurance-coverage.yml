@@ -3,8 +3,10 @@ name: assurance-coverage
 # does not fail the job. A failing test or a tool error does. See docs/notes/assurance.md.
 on:
   schedule:
+    # weekly, Mondays 03:41 UTC; also by hand (workflow_dispatch)
     - cron: "41 3 * * 1"
   workflow_dispatch:
+# Read-only token, no secrets, nothing uploaded or sent anywhere: results stay in the job log and summary.
 permissions:
   contents: read
 env:
@@ -57,10 +59,3 @@ jobs:
               print()
               print(f"Total over src/: {cov}/{cnt} = {100.0 * cov / cnt:.1f} percent. A line that ran is not a line a test would notice changing.")
           PY
-      - uses: actions/upload-artifact@v4
-        with:
-          name: coverage
-          path: |
-            coverage.txt
-            coverage.json
-            lcov.info

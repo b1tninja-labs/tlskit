@@ -4,6 +4,9 @@
 # test file or in the support directories it declares with `mod`); the root re-exports Alert, Error and Result count
 # as `error`. A private module row is `=` and the public modules whose source uses it (their tests apply). The row `*` holds the tests
 # that name no module (they read the tree, or are generic). Every src/*.rs and every tests/*.rs appears.
+# Workspace members: PATH is `<member>/src/x.rs`, a test is `<member>:name` (cargo test -p <member> --test name), and the
+# member's own `<member>/*` row holds the tests that name no module. A change inside a member runs that member and the
+# members that depend on it by `path`, never the core's tests (ci.yml, `members` output).
 # A change to PATH should re-run its TESTS and the TESTS of every module that uses PATH (docs/notes/ci-affected.md).
 src/aead.rs	aead,aes_speed,audit_aead,chacha,constant_time,gcm,perf_diff,record,review12,review13,review_dtls,robustness,second_reader,timing,traces,wycheproof
 src/aes.rs	aes,aes_speed,audit_aead,constant_time,gcm,hash_speed,noleak,perf_diff,record,review12,review_dtls,robustness,second_reader
@@ -58,3 +61,41 @@ src/x25519.rs	apigaps,audit_dtls,audit_ec,audit_hash,audit_rsa,auth,bignum,const
 src/tls12_resume.rs	=tls12
 src/lib.rs	-
 *	docs_sync,path_map_sync,smoke
+tlskit-cli/src/args.rs	tlskit-cli:formats
+tlskit-cli/src/certs.rs	tlskit-cli:formats
+tlskit-cli/src/common.rs	-
+tlskit-cli/src/connect.rs	-
+tlskit-cli/src/dtls_cmd.rs	-
+tlskit-cli/src/hello.rs	-
+tlskit-cli/src/inspect.rs	tlskit-cli:formats
+tlskit-cli/src/json.rs	tlskit-cli:formats
+tlskit-cli/src/keylog.rs	tlskit-cli:formats
+tlskit-cli/src/lib.rs	-
+tlskit-cli/src/listen.rs	-
+tlskit-cli/src/main.rs	-
+tlskit-cli/src/names.rs	tlskit-cli:commands,tlskit-cli:formats
+tlskit-cli/src/out.rs	-
+tlskit-cli/src/probe.rs	-
+tlskit-cli/src/session.rs	tlskit-cli:formats
+tlskit-cli/src/trust.rs	tlskit-cli:formats
+tlskit-cli/*	tlskit-cli:policy,tlskit-cli:session
+tlskit-der/src/base64.rs	tlskit-der:pem
+tlskit-der/src/der.rs	=key,name,spki,summary
+tlskit-der/src/error.rs	tlskit-der:hostile,tlskit-der:key,tlskit-der:pem,tlskit-der:spki,tlskit-der:summary
+tlskit-der/src/key.rs	tlskit-der:der,tlskit-der:hostile,tlskit-der:key,tlskit-der:spki
+tlskit-der/src/lib.rs	-
+tlskit-der/src/name.rs	tlskit-der:summary
+tlskit-der/src/oids.rs	tlskit-der:key,tlskit-der:oids,tlskit-der:spki
+tlskit-der/src/pem.rs	tlskit-der:der,tlskit-der:hostile,tlskit-der:key,tlskit-der:pem,tlskit-der:spki,tlskit-der:summary
+tlskit-der/src/spki.rs	tlskit-der:der,tlskit-der:hostile,tlskit-der:key,tlskit-der:spki,tlskit-der:summary
+tlskit-der/src/summary.rs	tlskit-der:der,tlskit-der:hostile,tlskit-der:summary
+tlskit-der/src/time.rs	tlskit-der:summary
+tlskit-der/*	-
+tlskit-io/src/clock.rs	tlskit-io:clock,tlskit-io:tcp,tlskit-io:udp
+tlskit-io/src/engine.rs	tlskit-io:tcp
+tlskit-io/src/lib.rs	-
+tlskit-io/src/os.rs	tlskit-io:entropy
+tlskit-io/src/random.rs	tlskit-io:entropy,tlskit-io:tcp,tlskit-io:udp
+tlskit-io/src/tcp.rs	tlskit-io:tcp
+tlskit-io/src/udp.rs	tlskit-io:udp
+tlskit-io/*	-
