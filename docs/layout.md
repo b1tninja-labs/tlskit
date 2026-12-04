@@ -40,6 +40,7 @@ sweeps), `tests/roadmap_rows.rs` (`docs/notes/roadmap-rows.md`).
 kept in step with the directory:
 
 - `error.md`: the alert code points and the error type (`error`).
+- `dtls-frag.md`: DTLS 1.2 handshake framing, fragmentation and reassembly (`dtls_frag`).
 - `roadmap-rows.md`: the matrix check `tests/roadmap_rows.rs` and the rules it enforces.
 
 ## Adding a module
