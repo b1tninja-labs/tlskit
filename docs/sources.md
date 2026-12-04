@@ -228,7 +228,6 @@ Read: RFC 5289 §3.1 (code points and PRF/MAC of the `_SHA256`/`_SHA384` suites;
 `_SHA` code points; RFC 4492 is obsolete by RFC 8422, itself obsolete by RFC 9846, with no later text restating the table), RFC 5246 §5
 paragraph 3 (SHA-256 PRF default) and §6.3 (key block, no IV for CBC), RFC 7366 §3 (encrypt-then-MAC, read only to record that it is not
 implemented). Not read: RFC 10015 beyond its status line, RFC 7366 §4 onward, the erratum on RFC 7366 §3.
-=======
 ## TLS 1.2 server (`tls12_server`, branch `server12`; details and `cite:` lines in `docs/notes/tls12-server.md`)
 
 - Read through `primarysource` (`rfc_read`): RFC 5246 §7.4.1.2, §7.4.1.3, §7.4.1.4 (with §7.4.1.4.1), §7.4.2, §7.4.3, §7.4.5, §7.4.7.1;
