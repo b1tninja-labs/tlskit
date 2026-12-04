@@ -519,6 +519,154 @@ fn rfc8448_compatibility_mode_byte_for_byte() {
     run_server_flight(t, &mut h, 0, &ch, true);
 }
 
+/// Drives the `Client` (engine plus the `record` module) with the records of a trace, split into `chunk` octets,
+/// and compares every octet it writes with the RFC: ClientHello records, the compatibility ChangeCipherSpec, the
+/// encrypted Finished record, a 50-octet application data record, the closing alert record; and what it delivers.
+#[allow(clippy::too_many_lines)]
+fn run_records(t: &[Block], cfg: Config, hrr: bool, compat: bool, p256: bool, chunk: usize) {
+    use tlskit::tls13::{Client, Event};
+    let ch = val(t, "client", "construct a ClientHello", 0, "ClientHello");
+    let mut c = Client::new(cfg, inputs(t, &ch, compat, p256), auth()).expect("new");
+    let recs = |role: &str, prefix: &str, name: &str| -> Vec<Vec<u8>> {
+        t.iter()
+            .filter(|b| b.role == role && b.desc.starts_with(prefix))
+            .map(|b| field(b, name))
+            .collect()
+    };
+    let client_hs = recs("client", "send handshake record", "complete record");
+    let server_hs = recs("server", "send handshake record", "complete record");
+    let feed = |c: &mut Client<TraceAuth>, bytes: &[u8]| {
+        for part in bytes.chunks(chunk) {
+            c.handle_input(part).expect("input");
+        }
+    };
+    assert_eq!(c.take_output(), client_hs[0], "first ClientHello record");
+    let mut next_server = 0;
+    let mut next_client = 1;
+    if hrr {
+        feed(&mut c, &server_hs[0]);
+        next_server = 1;
+        assert_eq!(c.take_output(), client_hs[1], "second ClientHello record");
+        next_client = 2;
+    }
+    feed(&mut c, &server_hs[next_server]);
+    assert_eq!(c.take_output(), Vec::<u8>::new());
+    if compat {
+        feed(
+            &mut c,
+            &recs(
+                "server",
+                "send change_cipher_spec record",
+                "complete record",
+            )[0],
+        );
+        assert_eq!(c.take_output(), Vec::<u8>::new());
+    }
+    assert!(c.poll_event().is_none());
+    feed(&mut c, &server_hs[next_server + 1]);
+    let mut expect = Vec::new();
+    if compat {
+        expect.extend(
+            recs(
+                "client",
+                "send change_cipher_spec record",
+                "complete record",
+            )[0]
+            .clone(),
+        );
+    }
+    expect.extend_from_slice(&client_hs[next_client]);
+    assert_eq!(c.take_output(), expect, "client flight");
+    assert_eq!(c.poll_event(), Some(Event::HandshakeComplete));
+    assert!(c.is_connected());
+    // A NewSessionTicket record, when the trace has one, is accepted silently.
+    if server_hs.len() > next_server + 2 {
+        feed(&mut c, &server_hs[next_server + 2]);
+        assert!(c.poll_event().is_none());
+        assert_eq!(c.take_output(), Vec::<u8>::new());
+    }
+    // Application data both ways: the 50-octet records of the trace.
+    let has_data = t
+        .iter()
+        .any(|b| b.desc.starts_with("send application_data record"));
+    if has_data {
+        let cdata = val(t, "client", "send application_data record", 0, "payload");
+        c.send_application_data(&cdata).unwrap();
+        assert_eq!(
+            c.take_output(),
+            val(
+                t,
+                "client",
+                "send application_data record",
+                0,
+                "complete record"
+            )
+        );
+        feed(
+            &mut c,
+            &val(
+                t,
+                "server",
+                "send application_data record",
+                0,
+                "complete record",
+            ),
+        );
+        assert_eq!(
+            c.poll_event(),
+            Some(Event::ApplicationData(val(
+                t,
+                "server",
+                "send application_data record",
+                0,
+                "payload"
+            )))
+        );
+    }
+    // Closure: our close_notify record, the peer's.
+    c.close();
+    assert_eq!(
+        c.take_output(),
+        val(t, "client", "send alert record", 0, "complete record")
+    );
+    feed(
+        &mut c,
+        &val(t, "server", "send alert record", 0, "complete record"),
+    );
+    assert_eq!(c.poll_event(), Some(Event::PeerClosed));
+    assert!(c.send_application_data(b"x").is_err());
+}
+
+#[test]
+fn rfc8448_records_through_the_client_byte_for_byte() {
+    for chunk in [usize::MAX, 7, 1] {
+        run_records(
+            SIMPLE,
+            trace_config(true, false, false),
+            false,
+            false,
+            false,
+            chunk,
+        );
+        run_records(
+            HRR,
+            trace_config(false, true, false),
+            true,
+            false,
+            true,
+            chunk,
+        );
+        run_records(
+            COMPAT,
+            trace_config(false, false, true),
+            false,
+            true,
+            false,
+            chunk,
+        );
+    }
+}
+
 #[test]
 #[ignore = "not implemented: rfc8448 resumption byte for byte"]
 fn rfc8448_resumption_byte_for_byte() {}
