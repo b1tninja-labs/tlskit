@@ -73,14 +73,18 @@ kept in step with the directory:
 - `error.md`: the alert code points and the error type (`error`).
 - `exporter.md`: keying material exporters and channel bindings (`exporter`).
 - `hash.md`: hashes, HMAC, HKDF, the TLS 1.2 PRF and constant-time helpers (`hash`, `sha1`, `sha2`, `hmac`, `hkdf`, `prf`, `ct`).
+- `interop.md`: the one-off loopback interop run against OpenSSL, Python ssl, .NET SChannel and curl: peers, matrix, quirks, what was not run.
 - `nist-a.md`: the NIST reading note for FIPS 180-4 and FIPS 197 (corpus text, no `cite:` lines).
 - `nist-b.md`: the NIST reading record for SP 800-38A and D, FIPS 186-5 and SP 800-186, with RFC 7748 and RFC 6979 sections.
 - `noleak.md`: the check that no key, secret, ticket or plaintext octet reaches `Debug`, `Display` or an `Error` (`tests/noleak.rs`).
 - `oracles.md`: every vector that is not a published vector, with how it was produced.
 - `rdp-needs.md`: what RDP needs from the TLS and DTLS layer, from the Microsoft Open Specifications (M9).
+- `perf.md`: throughput and handshake measurements and the speed-ups of `aes`, `gcm`, `chacha` and the TLS 1.3 record writer (`tests/perf_diff.rs`).
 - `record.md`: the record layer (TLS 1.2, TLS 1.3, DTLS 1.2): sources read, vectors, the CBC side-channel statement and the API for the handshake engines (`record`).
 - `record-version.md`: the record header version policy (`RecordVersionPolicy`): RFC lines read, the accepted sets per state, the alert choice, the tension with "MUST be ignored" and the mutation table (`record`).
+- `review13.md`: the independent review of the TLS 1.3 engines against RFC 9846: MUST matrix, independent key schedule, findings and mutation table (`tests/review13.rs`).
 - `resume.md`: resumption building blocks: tickets, PSK binders, sessions and the store (`resume`).
+- `review-dtls.md`: the independent review of the DTLS 1.2 client and the record layers: sources read, the RFC 6347 errata, the MUST/SHOULD matrix, the Lucky13 assessment and the mutation table (`tests/review_dtls.rs`).
 - `roadmap-rows.md`: the matrix check `tests/roadmap_rows.rs` and the rules it enforces.
 - `robustness.md`: panic freedom and fail-closed sweeps over decoders and engines (`tests/robustness.rs`).
 - `rsa.md`: big integers and RSA (`bignum`, `rsa`).
@@ -92,6 +96,7 @@ kept in step with the directory:
 - `tls12.md`: the TLS 1.2 client engine and message codecs (`tls12`, `tls12_msg`).
 - `tls12-server.md`: the TLS 1.2 server as a test peer (`tls12_server`).
 - `tls12_resume.md`: TLS 1.2 resumption and the exporter in the client engine (`tls12`, a child module).
+- `review12.md`: independent review of the TLS 1.2 engines against the RFC text (`tests/review12.rs`).
 - `tls13.md`: the TLS 1.3 client engine (`tls13`): sources read, decisions, mutation checks.
 - `tls13-server.md`: the TLS 1.3 server role as a test peer (`tls13_server`): sources read, decisions, mutation checks.
 - `loopback.md`: server-side resumption of the test-peer servers and the loopback rows: sources read, decisions, mutation table.

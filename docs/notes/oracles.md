@@ -43,3 +43,10 @@ once on 2026-12-04 with git into `D:/reference/c2sp/wycheproof`; the SHA-256 of 
 tool of ours; no Python or OpenSSL runs at test time. The corpus is third-party data: its verdicts are taken as published. How it was
 run, what was left out and the decisions for `acceptable` cases: `docs/notes/wycheproof.md`. Its AES-GCM cases are an
 independent published source for the UNVERIFIED SOURCE McGrew-Viega cases above.
+
+## Real-implementation interop run (no vectors taken)
+
+`docs/notes/interop.md`: OpenSSL 3.5.6, Python 3.14.3 ssl, Windows SChannel (.NET Framework 4.8 `SslStream`) and curl 8.19.0 were run against the
+crate on loopback by a harness kept outside the repository. No captured flight, key or certificate was committed and no value from
+those tools is used by any test: there was no defect to reproduce, so no replay vector exists. If one is ever added from a real-implementation
+capture, it belongs in this file with its provenance.

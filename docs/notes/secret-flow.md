@@ -473,11 +473,11 @@ see a new `==` on a secret in an `engine` file.
 |---|---|---|---|
 
 | `src/aead.rs` | public | - | 0 |
-| `src/aes.rs` | secret | 15 | 0 |
+| `src/aes.rs` | secret | 11 | 0 |
 | `src/auth.rs` | public | - | 0 |
 | `src/bignum.rs` | secret | 77 | 1 |
 | `src/cbc.rs` | secret | 16 | 0 |
-| `src/chacha.rs` | secret | 21 | 1 |
+| `src/chacha.rs` | secret | 23 | 1 |
 | `src/ct.rs` | secret | 10 | 0 |
 | `src/dtls.rs` | engine | - | 0 |
 | `src/dtls_cookie.rs` | engine | - | 1 |
@@ -487,7 +487,7 @@ see a new `==` on a secret in an `engine` file.
 | `src/ecdsa.rs` | secret | 35 | 0 |
 | `src/error.rs` | public | - | 0 |
 | `src/exporter.rs` | engine | - | 0 |
-| `src/gcm.rs` | secret | 18 | 1 |
+| `src/gcm.rs` | secret | 23 | 1 |
 | `src/hash.rs` | secret | 6 | 1 |
 | `src/hkdf.rs` | secret | 8 | 0 |
 | `src/hmac.rs` | secret | 1 | 1 |
