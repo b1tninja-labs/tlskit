@@ -36,9 +36,10 @@
 //!
 //! # Not built here
 //!
-//! Resumption (a non-empty `session_id` that the server echoes is refused), renegotiation, client certificates
-//! (a `CertificateRequest` is answered with an empty Certificate), the CBC-HMAC suites and DTLS. A `NewSessionTicket`
-//! is refused as `unexpected_message` because the engine never offers the `session_ticket` extension.
+//! Renegotiation, client certificates (a `CertificateRequest` is answered with an empty Certificate), the
+//! CBC-HMAC suites and DTLS. Resumption is opt in, see [`Resume12`] and [`Client::new_resuming`]; without it a
+//! non-empty `session_id` that the server echoes is refused, and a `NewSessionTicket` is refused as
+//! `unexpected_message` because the engine never offers the `session_ticket` extension.
 
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
@@ -60,6 +61,12 @@ use crate::tls12_msg::{
     SuiteParams, extension_type, handshake_type,
 };
 use crate::{ct, p256, p384, prf, x25519};
+
+// Session resumption and the exporter (RFC 5246 section 7.3, RFC 5077, RFC 7627 section 5.3, RFC 5705): a child
+// module, so that it sees the engine's private state while the logic lives in its own file.
+#[path = "tls12_resume.rs"]
+mod resume12;
+pub use resume12::Resume12;
 
 /// The last eight octets of `ServerHello.random` when a TLS 1.3 capable server negotiates TLS 1.2
 /// (RFC 9846 section 4.2.3).
@@ -87,7 +94,7 @@ pub struct Config {
     pub groups: Vec<NamedGroup>,
     /// Signature schemes accepted in the `ServerKeyExchange`, in preference order.
     pub signature_schemes: Vec<SignatureScheme>,
-    /// A session id to send; usually empty. Resumption is not implemented, so a server that echoes it is refused.
+    /// A session id to send; usually empty. Not a resumption: without a [`Resume12`] a server that echoes it is refused.
     pub session_id: Vec<u8>,
     /// Permit RSA key transport suites in [`Config::cipher_suites`] (decision D9: off by default; RFC 10015 section
     /// 4 says clients MUST NOT offer them). Without this flag such a suite makes [`Handshake::new`] fail.
@@ -300,6 +307,8 @@ pub struct Handshake {
     read_keys: Option<TrafficKeys>,
     expected_server_finished: Vec<u8>,
     pending_alert: Option<Alert>,
+    /// Resumption state; `None` unless the caller asked for resumption (off by default).
+    resume: Option<Box<resume12::ResumeState>>,
 }
 
 impl core::fmt::Debug for Handshake {
@@ -424,7 +433,15 @@ impl Handshake {
     /// [`Error::Invalid`] for an empty or unknown suite list, an RSA key transport suite without
     /// [`Config::allow_rsa_key_transport`], an unsupported group, an empty scheme list, a session id over 32
     /// octets or an unusable host name.
-    pub fn new(config: Config, mut rng: Box<dyn Random>) -> Result<(Self, Vec<u8>)> {
+    pub fn new(config: Config, rng: Box<dyn Random>) -> Result<(Self, Vec<u8>)> {
+        Self::new_with(config, rng, None)
+    }
+
+    fn new_with(
+        config: Config,
+        mut rng: Box<dyn Random>,
+        resume: Option<Resume12>,
+    ) -> Result<(Self, Vec<u8>)> {
         let mut any_ecdhe = false;
         for s in &config.cipher_suites {
             let p = s.params().ok_or(Error::Invalid("unknown cipher suite"))?;
@@ -460,13 +477,21 @@ impl Handshake {
             signature_schemes: &config.signature_schemes,
             offer_tls13: config.tls13_capable,
         })?;
+        let (hello, session_id, resume) = resume12::start(
+            resume,
+            &mut *rng,
+            hello,
+            &config.session_id,
+            config.server_name.as_deref(),
+            &config.cipher_suites,
+        )?;
         let engine = Self {
             state: State::WaitServerHello,
             suites: config.cipher_suites,
             groups: config.groups,
             schemes: config.signature_schemes,
             server_name: config.server_name,
-            session_id: config.session_id,
+            session_id,
             policy: Policy {
                 require_ems: config.require_extended_master_secret,
                 tls13: config.tls13_capable,
@@ -486,6 +511,7 @@ impl Handshake {
             read_keys: None,
             expected_server_finished: Vec::new(),
             pending_alert: None,
+            resume,
         };
         Ok((engine, hello))
     }
@@ -543,6 +569,7 @@ impl Handshake {
         self.expected_server_finished.clear();
         self.share = None;
         self.rsa_key = None;
+        self.forget_resume();
     }
 
     fn guarded<T>(&mut self, f: impl FnOnce(&mut Self) -> Step<T>) -> Result<T> {
@@ -586,6 +613,7 @@ impl Handshake {
             if body != [1] {
                 return fail(Alert::IllegalParameter, "ChangeCipherSpec body is not 1");
             }
+            e.check_ticket_arrived()?;
             let Some(keys) = e.read_keys.take() else {
                 return fail(Alert::InternalError, "no read keys");
             };
@@ -717,6 +745,11 @@ impl Handshake {
                 self.transcript.extend_from_slice(message);
                 self.on_server_hello_done()
             }
+            (State::WaitChangeCipherSpec, resume12::NEW_SESSION_TICKET) => {
+                self.transcript.extend_from_slice(message);
+                self.on_new_session_ticket(body)?;
+                Ok(Vec::new())
+            }
             (State::WaitFinished, handshake_type::FINISHED) => {
                 if body.len() != VERIFY_DATA_LEN {
                     return fail(Alert::DecodeError, "Finished length");
@@ -725,8 +758,7 @@ impl Handshake {
                     return fail(Alert::DecryptError, "server Finished does not verify");
                 }
                 self.transcript.extend_from_slice(message);
-                self.state = State::Established;
-                Ok(vec![Output::Established])
+                self.complete_handshake()
             }
             _ => fail(Alert::UnexpectedMessage, "handshake message out of order"),
         }
@@ -747,6 +779,10 @@ impl Handshake {
         }
         if sh.version != msg::TLS12_VERSION {
             return fail(Alert::ProtocolVersion, "server version is not TLS 1.2");
+        }
+        let mut sh = sh;
+        if self.on_server_hello_resume(&mut sh)? {
+            return Ok(());
         }
         if !self.session_id.is_empty() && sh.session_id == self.session_id {
             return fail(
@@ -1189,7 +1225,16 @@ impl<A: Authenticator> Client<A> {
     ///
     /// As [`Handshake::new`].
     pub fn new(config: Config, rng: Box<dyn Random>, auth: A) -> Result<Self> {
-        let (hs, hello) = Handshake::new(config, rng)?;
+        Self::new_with(config, rng, auth, None)
+    }
+
+    fn new_with(
+        config: Config,
+        rng: Box<dyn Random>,
+        auth: A,
+        resume: Option<Resume12>,
+    ) -> Result<Self> {
+        let (hs, hello) = Handshake::new_with(config, rng, resume)?;
         let mut c = Self {
             hs,
             auth,

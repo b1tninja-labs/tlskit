@@ -221,3 +221,13 @@ RFC 9846 §5, §5.1 to §5.5, §7.2, §7.3, §4.7.3, appendix B.4, appendix E.4,
 nonce rules: RFC 5288 §3, RFC 7905 §2, RFC 5289 §3 (read), RFC 8422 §6 (the table lines only, through `rfc_grep`). Vectors: RFC 8448
 §3 (lines 154 to 871, read; both errata on file read and irrelevant to records). Not read: RFC 5246 appendices A.6 and E and
 §7.2.2, RFC 9147, RFC 8449. `cite:` lines are in `docs/notes/record.md`.
+
+## TLS 1.2 resumption and exporter in the client engine (branch `resume12`, 2026-12-04)
+
+- Read through `primarysource` (`rfc_read`), `cite:` lines in `docs/notes/tls12_resume.md`: RFC 5246 §7.3 (whole; the abbreviated
+  flow is figure 2 and ¶19 to ¶22), RFC 5077 §3 to §3.4 (whole), RFC 7627 §5.3 (whole). Status through `rfc_info`: RFC 5077 and
+  RFC 5246 and RFC 7627 are obsolete, RFC 9846 (current) lists all three as obsoleted and "specifies new requirements for TLS 1.2
+  implementations" in its abstract; RFC 9846 Appendix D was **not** read in this branch, so whether it adds a TLS 1.2 resumption or
+  ticket rule is unverified here (the `resume` branch read it and found renames only).
+- Not read: RFC 5077 §4 and §5, RFC 5246 §7.2.2 beyond the one-line hit, §7.4.1.3 beyond what `resume` read, RFC 7627 §5.4
+  (taken from the `exporter` notes), RFC 9846 Appendix D.
