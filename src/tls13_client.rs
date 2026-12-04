@@ -14,7 +14,7 @@ use alloc::vec::Vec;
 use crate::auth::Authenticator;
 use crate::error::{Alert, Error, Result};
 use crate::record::{ContentType, HandshakeBuffer, Tls13Receiver, Tls13Sender, Tls13Suite};
-use crate::tls13::{Action, ClientInputs, Config, Handshake, Level};
+use crate::tls13::{Action, ClientInputs, Config, Handshake, LegacyOffer, Level};
 
 /// What the caller learns from the connection.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -66,7 +66,21 @@ impl<A: Authenticator> Client<A> {
     ///
     /// As [`Handshake::new`].
     pub fn new(cfg: Config, inputs: ClientInputs, auth: A) -> Result<Self> {
-        let hs = Handshake::new(cfg, inputs, auth)?;
+        Self::new_combined(cfg, inputs, auth, LegacyOffer::default())
+    }
+
+    /// As [`Client::new`] for a client that also offers TLS 1.2; see [`LegacyOffer`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Handshake::new_combined`].
+    pub fn new_combined(
+        cfg: Config,
+        inputs: ClientInputs,
+        auth: A,
+        legacy: LegacyOffer,
+    ) -> Result<Self> {
+        let hs = Handshake::new_combined(cfg, inputs, auth, legacy)?;
         let mut tx = Tls13Sender::new();
         tx.set_plaintext_version(0x0301);
         let mut c = Self {
@@ -89,6 +103,12 @@ impl<A: Authenticator> Client<A> {
     #[must_use]
     pub fn handshake(&self) -> &Handshake<A> {
         &self.hs
+    }
+
+    /// Gives the authenticator back, dropping the connection (see [`Handshake::into_authenticator`]).
+    #[must_use]
+    pub fn into_authenticator(self) -> A {
+        self.hs.into_authenticator()
     }
 
     /// True when the handshake is complete and this side has not closed.
