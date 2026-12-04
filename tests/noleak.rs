@@ -375,6 +375,48 @@ enum Class {
 /// `(file, name, class, reason)`. A new public type that holds octets or names a secret fails
 /// `the_inventory_covers_every_public_type_that_holds_octets` until it is added here with a class.
 const INVENTORY: &[(&str, &str, Class, &str)] = &[
+    (
+        "tls13_resume.rs",
+        "ResumeConfig",
+        Class::Secret,
+        "a Ticket13 and the clock",
+    ),
+    (
+        "tls13_server.rs",
+        "Server",
+        Class::Secret,
+        "the engine over the record layer",
+    ),
+    (
+        "tls13_server.rs",
+        "ServerConfig",
+        Class::Public,
+        "caller configuration: names, ALPN, the retry cookie as sent",
+    ),
+    (
+        "tls13_server.rs",
+        "ServerExtension",
+        Class::Public,
+        "EncryptedExtensions choices, as sent",
+    ),
+    (
+        "tls13_server.rs",
+        "ServerHandshake",
+        Class::Secret,
+        "the key schedule",
+    ),
+    (
+        "tls13_server.rs",
+        "ServerInputs",
+        Class::Secret,
+        "the ephemeral private keys",
+    ),
+    (
+        "tls13_server.rs",
+        "ServerSecrets",
+        Class::Secret,
+        "every traffic secret",
+    ),
     ("aes.rs", "Aes", Class::Secret, "expanded round keys"),
     (
         "bignum.rs",
@@ -1899,6 +1941,7 @@ fn no_secret_in_debug_or_error() {
     tls12_engines(&mut cov);
     tls12_client(&mut cov);
     tls12_server(&mut cov);
+    tls13_server_and_resumption(&mut cov);
 
     // Every entry that holds a secret or plaintext was built and looked at.
     let mut unexercised = Vec::new();
@@ -1933,6 +1976,27 @@ enum Wipe {
 use Wipe::{Drop as Own, No, Via, ViaGeneric};
 
 const WIPES: &[(&str, &str, Wipe)] = &[
+    (
+        "tls13_resume.rs",
+        "ResumeConfig",
+        ViaGeneric("resume.rs", "Ticket13"),
+    ),
+    (
+        "tls13_server.rs",
+        "Server",
+        ViaGeneric("tls13_keys.rs", "Secret"),
+    ),
+    (
+        "tls13_server.rs",
+        "ServerHandshake",
+        ViaGeneric("tls13_keys.rs", "Secret"),
+    ),
+    ("tls13_server.rs", "ServerInputs", Own),
+    (
+        "tls13_server.rs",
+        "ServerSecrets",
+        Via("tls13_keys.rs", "Secret"),
+    ),
     ("aes.rs", "Aes", Own),
     ("bignum.rs", "Uint", Own),
     ("chacha.rs", "ChaCha20Poly1305", Own),
@@ -2435,4 +2499,206 @@ fn tls12_server(cov: &mut Coverage) {
         &server.send_application_data(&plain).unwrap_err(),
         &m,
     );
+}
+
+// ------------------------------------------------------------------ the TLS 1.3 server and resumption
+
+use tlskit::tls13_server::{
+    Server as Server13, ServerConfig as ServerConfig13, ServerInputs, Signer as Signer13,
+};
+
+/// The caller's signer; the client's `Accept` does not check the signature.
+struct FakeSigner;
+
+impl Signer13 for FakeSigner {
+    fn scheme(&self) -> SignatureScheme {
+        SignatureScheme::ECDSA_SECP256R1_SHA256
+    }
+    fn sign(&mut self, _: &[u8]) -> tlskit::Result<Vec<u8>> {
+        Ok(vec![0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01])
+    }
+}
+
+fn tls13_server_and_resumption(cov: &mut Coverage) {
+    use tlskit::resume::{KdfHash, NewSessionTicket, Ticket13};
+    use tlskit::tls13::{Client, Event, ResumeConfig};
+
+    let sx: [u8; 32] = arr(60);
+    let sp: [u8; 32] = arr(61);
+    let sq: [u8; 48] = arr(62);
+    let srandom: [u8; 32] = arr(63);
+    let inputs = || ServerInputs {
+        random: srandom,
+        x25519_secret: Some(sx),
+        p256_secret: Some(sp),
+        p384_secret: Some(sq),
+    };
+    let server_inputs_marks: Marks = vec![
+        ("server x25519", &sx),
+        ("server p256", &sp),
+        ("server p384", &sq),
+    ];
+    assert_debug_clean("ServerInputs", &inputs(), &server_inputs_marks);
+    cov.hit("tls13_server.rs", "ServerInputs");
+    let cfg = || ServerConfig13 {
+        certificate_chain: fake_chain(),
+        ..ServerConfig13::default()
+    };
+    let e = Server13::new(ServerConfig13::default(), inputs(), FakeSigner)
+        .err()
+        .unwrap();
+    assert_error_clean(
+        "server without a certificate chain",
+        &e,
+        &server_inputs_marks,
+    );
+
+    // A ticket from an earlier connection, offered by the client; the real server does no PSK and ignores it.
+    let res_secret = marked(64, 32);
+    let nonce = marked(65, 8);
+    let ticket_octets = marked(66, 24);
+    let nst = NewSessionTicket {
+        lifetime: 600,
+        age_add: 5,
+        nonce: nonce.clone(),
+        ticket: ticket_octets.clone(),
+    };
+    let ticket = Ticket13::new(
+        &nst,
+        &res_secret,
+        KdfHash::Sha256,
+        0x1301,
+        "example.test",
+        1000,
+    )
+    .unwrap()
+    .unwrap();
+    let psk = ticket.psk().to_vec();
+    let rmarks: Marks = vec![
+        ("resumption secret", &res_secret),
+        ("ticket nonce", &nonce),
+        ("ticket", &ticket_octets),
+        ("psk", &psk),
+    ];
+    let resume = ResumeConfig {
+        ticket: Some(ticket),
+        now_ms: 2000,
+        store_tickets: true,
+    };
+    assert_debug_clean("ResumeConfig", &resume, &rmarks);
+    cov.hit("tls13_resume.rs", "ResumeConfig");
+
+    // A ticket for another server name is refused with a fixed string and never printed.
+    let other = Ticket13::new(
+        &nst,
+        &res_secret,
+        KdfHash::Sha256,
+        0x1301,
+        "other.test",
+        1000,
+    )
+    .unwrap()
+    .unwrap();
+    let m = t13_marks();
+    let e = Client::new_with_resumption(
+        t13_config(),
+        t13_inputs(&m),
+        Accept,
+        ResumeConfig {
+            ticket: Some(other),
+            now_ms: 2000,
+            store_tickets: false,
+        },
+    )
+    .err()
+    .unwrap();
+    assert_error_clean("ticket for another name", &e, &rmarks);
+
+    let mut client =
+        Client::new_with_resumption(t13_config(), t13_inputs(&m), Accept, resume).unwrap();
+    let mut server = Server13::new(cfg(), inputs(), FakeSigner).unwrap();
+    for _ in 0..20 {
+        let (c, s) = (client.take_output(), server.take_output());
+        if c.is_empty() && s.is_empty() {
+            break;
+        }
+        server.handle_input(&c).unwrap();
+        client.handle_input(&s).unwrap();
+    }
+    assert!(client.is_connected() && server.is_connected());
+    let mut owned: Vec<(&'static str, Vec<u8>)> = Vec::new();
+    owned.extend(engine_marks(client.handshake()));
+    let ss = server.handshake().secrets();
+    for (n, b) in [
+        ("server early", ss.early_secret()),
+        ("server handshake", ss.handshake_secret()),
+        ("server master", ss.master_secret()),
+        ("server c hs", ss.client_handshake_traffic_secret()),
+        ("server s hs", ss.server_handshake_traffic_secret()),
+        ("server c ap", ss.client_application_traffic_secret()),
+        ("server s ap", ss.server_application_traffic_secret()),
+        ("server exporter", ss.exporter_secret()),
+        ("server resumption", ss.resumption_secret()),
+    ] {
+        if let Some(b) = b {
+            owned.push((n, b.to_vec()));
+        }
+    }
+    assert!(
+        owned.len() >= 12,
+        "both engines hold their secrets: {}",
+        owned.len()
+    );
+    // The two sides agree, so the client's marks cover the server's secrets as well.
+    assert_eq!(
+        client.handshake().secrets().master_secret(),
+        server.handshake().secrets().master_secret()
+    );
+    let plain = PLAIN.to_vec();
+    let mut all: Marks = as_marks(&owned);
+    all.extend(rmarks.iter().copied());
+    all.extend(server_inputs_marks.iter().copied());
+    all.push(("client x25519", &m.x));
+    all.push(("plaintext", &plain));
+    assert_debug_clean("ServerSecrets", server.handshake().secrets(), &all);
+    assert_debug_clean("tls13_server::ServerHandshake", server.handshake(), &all);
+    assert_debug_clean("tls13_server::Server", &server, &all);
+    assert_debug_clean("tls13::Client (with a ticket)", &client, &all);
+    assert_debug_clean("ServerConfig", &cfg(), &all);
+    cov.hit("tls13_server.rs", "ServerSecrets");
+    cov.hit("tls13_server.rs", "ServerHandshake");
+    cov.hit("tls13_server.rs", "Server");
+    cov.hit("tls13_server.rs", "ServerConfig");
+    cov.hit("tls13_server.rs", "ServerExtension");
+    assert_debug_clean("ServerExtension", &cfg().extensions, &all);
+
+    // Application data both ways; a forged record; garbage first.
+    client.send_application_data(&plain).unwrap();
+    server.handle_input(&client.take_output()).unwrap();
+    let mut got = None;
+    while let Some(ev) = server.poll_event() {
+        assert_debug_clean("server Event", &ev, &all);
+        if let Event::ApplicationData(d) = ev {
+            got = Some(d);
+        }
+    }
+    assert_eq!(got, Some(plain.clone()));
+    server.send_application_data(&plain).unwrap();
+    client.handle_input(&server.take_output()).unwrap();
+    while let Some(ev) = client.poll_event() {
+        assert_debug_clean("client Event", &ev, &all);
+    }
+    client.send_application_data(&plain).unwrap();
+    let mut wire = client.take_output();
+    *wire.last_mut().unwrap() ^= 1;
+    let e = server.handle_input(&wire).unwrap_err();
+    assert_error_clean("server forged record", &e, &all);
+    assert_debug_clean("Server after failure", &server, &all);
+    assert_debug_clean("ServerHandshake after failure", server.handshake(), &all);
+    let e = server.send_application_data(&plain).unwrap_err();
+    assert_error_clean("server send after failure", &e, &all);
+
+    let mut fresh = Server13::new(cfg(), inputs(), FakeSigner).unwrap();
+    let e = fresh.handle_input(&marked(67, 40)).unwrap_err();
+    assert_error_clean("server garbage input", &e, &all);
 }

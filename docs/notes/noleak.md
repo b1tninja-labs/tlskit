@@ -37,7 +37,9 @@ No protocol fact is used by the test; the wire values are the crate's own and th
 5. **Errors.** `Error` is `Copy`, so a payload cannot own text (`error_payloads_are_static_by_type`; a `String` variant would not
    compile); `Alert` and `DiscardReason` likewise. Display and Debug of every `Error` shape and all 256 alert codes are checked for
    fixed text. Error paths are driven with a secret-bearing context and every Display and Debug of the error, of the engine and of
-   the queued actions is searched: a TLS 1.3 Finished mismatch (three octet positions), a TLS 1.2 Finished mismatch at message level
+   the queued actions is searched (engines covered: TLS 1.3 client and server, TLS 1.2 client and server, each at message level and over records;
+   the server's own draws are recorded so its ephemeral secrets and the pre-master are marks too; a client that offers a TLS 1.3 ticket to a server
+   that ignores it, a ticket for another server name): a TLS 1.3 Finished mismatch (three octet positions), a TLS 1.2 Finished mismatch at message level
    and over records, a forged TLS 1.2, TLS 1.3 and DTLS record (the receiver fails closed and repeats the same error), a wrong PSK
    binder (`verify_psk_binder`: the resumption with a wrong ticket), a wrong-length resumption secret, key and scalar errors.
 6. **Zeroise on drop.** Wiping is not observable from outside the crate, so `every_type_that_owns_key_material_is_wiped_on_drop`
@@ -74,6 +76,12 @@ error paths).
 * **Handshake messages in `Action::SendHandshake` and `Output::Handshake`** print (the client's own Finished and key shares are
   protocol output). They carry no secret.
 
+## Types that landed while this was written
+
+The branch was merged with `main` three times; each merge brought engines (`tls12_server`, `tls13_server`, `tls13_resume`). The
+inventory test failed at once for each new public type, which is its purpose: the owner must add every later engine type to
+`INVENTORY` (and `WIPES`) with a class, and give a secret-holding one a case in `tests/noleak.rs`.
+
 ## Limits of the scan
 
 The scan is a heuristic on declarations: a secret-holding type whose name and fields carry none of the listed words and own no byte
@@ -85,6 +93,13 @@ re-exported from a private module is scanned in its defining file. An enum is sc
 
 | File | Type | Class | Holds |
 |---|---|---|---|
+| `tls13_resume.rs` | `ResumeConfig` | Secret | a Ticket13 and the clock |
+| `tls13_server.rs` | `Server` | Secret | the engine over the record layer |
+| `tls13_server.rs` | `ServerConfig` | Public | caller configuration: names, ALPN, the retry cookie as sent |
+| `tls13_server.rs` | `ServerExtension` | Public | EncryptedExtensions choices, as sent |
+| `tls13_server.rs` | `ServerHandshake` | Secret | the key schedule |
+| `tls13_server.rs` | `ServerInputs` | Secret | the ephemeral private keys |
+| `tls13_server.rs` | `ServerSecrets` | Secret | every traffic secret |
 | `aes.rs` | `Aes` | Secret | expanded round keys |
 | `bignum.rs` | `Uint` | Secret | RSA private exponent, ECDSA scalars |
 | `chacha.rs` | `ChaCha20Poly1305` | Secret | key |
@@ -149,6 +164,10 @@ re-exported from a private module is scanned in its defining file. An enum is sc
 | `tls12_msg.rs` | `KeyExchange` | Public | a name |
 | `tls12_msg.rs` | `ServerHello` | Public | ServerHello fields as received |
 | `tls12_msg.rs` | `SuiteParams` | Public | a suite description |
+| `tls12_server.rs` | `Credential` | Secret | the RSA decryption key and the caller's signer |
+| `tls12_server.rs` | `Server` | Secret | the engine over the record layer |
+| `tls12_server.rs` | `ServerConfig` | Secret | credentials |
+| `tls12_server.rs` | `ServerHandshake` | Secret | master secret, pre-master, keys |
 | `tls13.rs` | `Action` | Secret | handshake messages and TrafficKeys |
 | `tls13.rs` | `CipherSuite` | Public | a code point |
 | `tls13.rs` | `ClientExtension` | Public | ClientHello extension choices, as sent |
@@ -185,3 +204,6 @@ Each was applied to the library, the test run, and the change reverted. Every on
 | a new `pub struct Leaky { pub secret_key: Vec<u8> }` after a `#[cfg(test)]` module in `ct.rs` | `ct.rs::Leaky ... not in INVENTORY` (the first version of the scan stopped at the test module and missed it; fixed) |
 | `Offer12` with its original derived Debug (before the fix) | `Offer12 leaks ticket12` |
 | `Ticket13`'s `Drop` stops wiping | `not wiped on drop as claimed` |
+| `tls13_server::ServerInputs` Debug prints the X25519 secret | `ServerInputs leaks server x25519` |
+| `tls13_server::ServerHandshake` Debug prints the master secret | `ServerHandshake leaks master` |
+| `ResumeConfig` Debug prints the PSK of its ticket | `ResumeConfig leaks psk` |
