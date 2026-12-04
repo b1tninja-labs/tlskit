@@ -1,13 +1,26 @@
 # Crate layout
 
-A single crate: `Cargo.toml`, `src/lib.rs`, `tests/`, `docs/`. There is no helper crate and no dependency.
+A Cargo workspace whose root package is the core crate `tlskit`: `Cargo.toml`, `src/lib.rs`, `tests/`, `docs/` stay at the
+root, so every path in `ROADMAP.md`, the notes and the tests is unchanged. The `[workspace]` section of the root manifest
+lists the first-party member crates; there is no third-party dependency anywhere (`docs/notes/workspace.md`).
+
+| Member | Directory | What it is | `std`? | `unsafe`? |
+|---|---|---|---|---|
+| `tlskit` | `.` (root: `src/`, `tests/`) | the sans-I/O core described below | no (`no_std` + `alloc`) | forbidden |
+| `tlskit-io` | `tlskit-io/` | operating-system entropy (`os`), `clock`, blocking TCP and UDP drivers; depends on `tlskit` by path (`docs/notes/tlskit-io.md`) | yes | only in `src/os.rs` |
+| `tlskit-der` | `tlskit-der/` | PEM (RFC 7468), SPKI and private-key loading into tlskit's key types, SHA-256 fingerprints and a display-only certificate summary, on top of the first-party `berkit` and `x509read` by sibling path (`docs/notes/tlskit-der.md`); not a validator | yes | forbidden |
+| `tlskit-cli` | `tlskit-cli/` | the `tlskit` command line (placeholder until its rows land) | yes | forbidden |
+
+Members keep their own `src/` and `tests/`; their tests are named in `ROADMAP.md` as `tlskit-io/tests/<module>::name`
+(`tests/roadmap_rows.rs`). The rest of this file describes the core.
 
 - Library code lives under `src/`, one flat module per file. `lib.rs` holds the crate documentation (the layering and
   the module map), the module declarations and the re-exports; no code beyond `name()` (and a `cfg(doctest)` item that compiles the
   examples of `docs/usage.md`).
 - Integration tests live in `tests/`, one file per module with the same name, and use only the public API. Unit tests
   sit beside the code in `#[cfg(test)]` modules.
-- Lints are configured in the manifest (`[lints]`), not with `#![...]` attributes scattered in files.
+- Lints are configured in the manifest (`[workspace.lints]`, inherited by `[lints] workspace = true`; `tlskit-io` repeats
+  the table with `unsafe_code = "deny"`), not with `#![...]` attributes scattered in files.
 - `ROADMAP.md` is the obligation matrix, `docs/sources.md` the specification spine, `docs/notes/<module>.md` the
   per-module reading record.
 
@@ -100,6 +113,9 @@ kept in step with the directory:
 - `tls13.md`: the TLS 1.3 client engine (`tls13`): sources read, decisions, mutation checks.
 - `tls13-server.md`: the TLS 1.3 server role as a test peer (`tls13_server`): sources read, decisions, mutation checks.
 - `loopback.md`: server-side resumption of the test-peer servers and the loopback rows: sources read, decisions, mutation table.
+- `tlskit-der.md`: the member crate `tlskit-der`: PEM, key loading, SPKI and fingerprints and the display-only certificate summary on top of `berkit` and `x509read`; sources read, decisions, requests for the berkit owner, mutation record, sweeps.
+- `tlskit-io.md`: the member crate `tlskit-io`: operating-system entropy (`os`, the one `unsafe` module), the clock and the blocking TCP and UDP drivers; sources read, decisions, mutation checks.
+- `workspace.md`: the Cargo workspace: members, shared lints, the dependency and `unsafe` guards in `tests/smoke.rs`, CI, packaging.
 - `wycheproof.md`: Project Wycheproof vectors against the primitives (`tests/wycheproof.rs`).
 
 ## Adding a module

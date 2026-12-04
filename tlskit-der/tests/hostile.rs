@@ -292,3 +292,85 @@ fn the_nesting_bound_is_thirty_two_levels() {
         other => panic!("{other:?}"),
     }
 }
+
+/// DER elements of every kind the readers look at, for building well-framed but wrongly shaped inputs.
+fn pool() -> Vec<Vec<u8>> {
+    vec![
+        vec![0x02, 0x01, 0x00],
+        vec![0x02, 0x01, 0x01],
+        vec![0x02, 0x01, 0xff],
+        vec![0x04, 0x01, 0x00],
+        vec![0x04, 0x00],
+        vec![0x06, 0x03, 0x2a, 0x03, 0x04],
+        vec![0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07],
+        vec![0x05, 0x00],
+        vec![0x30, 0x00],
+        vec![0x03, 0x01, 0x00],
+        vec![0x03, 0x02, 0x00, 0x04],
+        vec![0xa0, 0x00],
+        vec![0xa1, 0x00],
+        vec![0x81, 0x01, 0x00],
+        vec![0x82, 0x01, 0x41],
+        vec![0x01, 0x01, 0xff],
+    ]
+}
+
+fn seq_of(items: &[&Vec<u8>]) -> Vec<u8> {
+    let body: Vec<u8> = items.iter().flat_map(|i| i.iter().copied()).collect();
+    let mut out = vec![0x30, body.len() as u8];
+    out.extend(body);
+    out
+}
+
+#[test]
+fn well_framed_inputs_of_every_shape_are_refused_without_a_panic() {
+    // Every SEQUENCE of 0 to 3 pool elements, and every SEQUENCE of those wrapped once more: the child-count
+    // and child-type paths of every reader. A panic would be an unchecked index or an `unwrap`.
+    let pool = pool();
+    let mut singles: Vec<Vec<u8>> = vec![seq_of(&[])];
+    for a in &pool {
+        singles.push(seq_of(&[a]));
+        for b in &pool {
+            singles.push(seq_of(&[a, b]));
+            for c in &pool {
+                singles.push(seq_of(&[a, b, c]));
+            }
+        }
+    }
+    let mut all = singles.clone();
+    for s in singles.iter().step_by(7) {
+        all.push(seq_of(&[s]));
+        all.push(seq_of(&[&pool[0], s]));
+        all.push(seq_of(&[&pool[8], s, &pool[3]]));
+    }
+    assert!(all.len() > 4000);
+    for d in &all {
+        quiet("shaped input", || {
+            certificate_readers(d);
+            key_readers(d);
+        });
+    }
+}
+
+#[test]
+fn spki_and_rsa_public_key_encodings_survive_truncation_and_flips() {
+    for pem_text in [RSA_CRT, P256_CRT, P384_CRT, RFC7468_FIG15] {
+        let der = der_of(pem_text);
+        let spki_der = if pem_text == RFC7468_FIG15 {
+            der
+        } else {
+            spki::spki_of_certificate(&der).unwrap().to_vec()
+        };
+        for n in 0..spki_der.len() {
+            quiet("spki prefix", || certificate_readers(&spki_der[..n]));
+            assert!(spki::public_key(&spki_der[..n]).is_err());
+        }
+        for i in 0..spki_der.len() {
+            for bit in 0..8 {
+                let mut m = spki_der.clone();
+                m[i] ^= 1 << bit;
+                quiet("spki flip", || certificate_readers(&m));
+            }
+        }
+    }
+}

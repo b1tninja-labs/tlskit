@@ -3,5 +3,36 @@
 version = 4
 
 [[package]]
+name = "berkit"
+version = "0.1.0"
+
+[[package]]
 name = "tlskit"
 version = "0.1.0"
+
+[[package]]
+name = "tlskit-cli"
+version = "0.1.0"
+
+[[package]]
+name = "tlskit-der"
+version = "0.1.0"
+dependencies = [
+ "berkit",
+ "tlskit",
+ "x509read",
+]
+
+[[package]]
+name = "tlskit-io"
+version = "0.1.0"
+dependencies = [
+ "tlskit",
+]
+
+[[package]]
+name = "x509read"
+version = "0.1.0"
+dependencies = [
+ "berkit",
+]
