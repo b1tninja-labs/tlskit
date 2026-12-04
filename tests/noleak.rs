@@ -377,6 +377,36 @@ enum Class {
 /// `the_inventory_covers_every_public_type_that_holds_octets` until it is added here with a class.
 const INVENTORY: &[(&str, &str, Class, &str)] = &[
     (
+        "tls13_server_resume.rs",
+        "TicketKey",
+        Class::Secret,
+        "the key tickets are sealed under",
+    ),
+    (
+        "tls13_server_resume.rs",
+        "Resumption13",
+        Class::Secret,
+        "the TLS 1.3 server's resumption settings: the ticket key, a random source, the clock",
+    ),
+    (
+        "tls13_server_resume.rs",
+        "TicketLedger",
+        Class::Public,
+        "spent ticket nonces, which are the first octets of a ticket on the wire; Debug shows a count",
+    ),
+    (
+        "tls12_server_resume.rs",
+        "SessionCache12",
+        Class::Secret,
+        "cached sessions: session id and main secret",
+    ),
+    (
+        "tls12_server_resume.rs",
+        "Resumption12",
+        Class::Secret,
+        "the TLS 1.2 server's resumption settings: the session cache and the ticket key",
+    ),
+    (
         "tls12_resume.rs",
         "Resume12",
         Class::Secret,
@@ -1990,6 +2020,7 @@ fn no_secret_in_debug_or_error() {
     tls13_server_and_resumption(&mut cov);
     tls_facade(&mut cov);
     tls12_resumption(&mut cov);
+    server_side_resumption(&mut cov);
 
     // Every entry that holds a secret or plaintext was built and looked at.
     let mut unexercised = Vec::new();
@@ -2024,6 +2055,22 @@ enum Wipe {
 use Wipe::{Drop as Own, No, Via, ViaGeneric};
 
 const WIPES: &[(&str, &str, Wipe)] = &[
+    ("tls13_server_resume.rs", "TicketKey", Own),
+    (
+        "tls13_server_resume.rs",
+        "Resumption13",
+        Via("tls13_server_resume.rs", "TicketKey"),
+    ),
+    (
+        "tls12_server_resume.rs",
+        "SessionCache12",
+        Via("tls12_server_resume.rs", "Entry"),
+    ),
+    (
+        "tls12_server_resume.rs",
+        "Resumption12",
+        Via("tls13_server_resume.rs", "TicketKey"),
+    ),
     (
         "tls12_resume.rs",
         "Resume12",
@@ -2991,4 +3038,79 @@ fn tls12_resumption(cov: &mut Coverage) {
     ];
     assert_debug_clean("Resume12", &r, &as_marks(&marks));
     cov.hit("tls12_resume.rs", "Resume12");
+}
+
+// ------------------------------------------------------------------ server-side resumption (the test-peer servers)
+
+fn server_side_resumption(cov: &mut Coverage) {
+    use tlskit::tls12_server::Server as Server12;
+    use tlskit::tls12_server_resume::{Resumption12, SessionCache12};
+    use tlskit::tls13_server_resume::{Resumption13, TicketKey, TicketLedger};
+
+    // The ticket key, alone and inside the resumption settings of both servers.
+    let key_bytes: [u8; 32] = arr(90);
+    let master: [u8; 48] = arr(91);
+    let marks: Marks = vec![("ticket key", &key_bytes), ("cached main secret", &master)];
+    let key = TicketKey::new(key_bytes);
+    assert_debug_clean("TicketKey", &key, &marks);
+    cov.hit("tls13_server_resume.rs", "TicketKey");
+    let r13 = Resumption13::new(TicketKey::new(key_bytes), tls12_support::random(1));
+    assert_debug_clean("Resumption13", &r13, &marks);
+    cov.hit("tls13_server_resume.rs", "Resumption13");
+    let ledger = TicketLedger::new(4);
+    assert_debug_clean("TicketLedger", &ledger, &marks);
+    cov.hit("tls13_server_resume.rs", "TicketLedger");
+
+    let cache = SessionCache12::new(4);
+    cache.insert(&[7u8; 32], &master, 0xc02b, true, 1);
+    assert_debug_clean("SessionCache12", &cache, &marks);
+    cov.hit("tls12_server_resume.rs", "SessionCache12");
+    let r12 = Resumption12 {
+        cache: Some(cache.clone()),
+        ticket_key: Some(TicketKey::new(key_bytes)),
+        ..Resumption12::default()
+    };
+    assert_debug_clean("Resumption12", &r12, &marks);
+    cov.hit("tls12_server_resume.rs", "Resumption12");
+
+    // The servers that hold them, and the errors a bad setting gives.
+    let s12 = Server12::new(server12_config(), tls12_support::random(2))
+        .unwrap()
+        .with_resumption(r12);
+    assert_debug_clean("tls12_server::Server with resumption", &s12, &marks);
+    let mut bad = Resumption13::new(TicketKey::new(key_bytes), tls12_support::random(3));
+    bad.lifetime_secs = 0;
+    let s13 = Server13::new(
+        ServerConfig13 {
+            certificate_chain: vec![vec![1, 2, 3]],
+            ..ServerConfig13::default()
+        },
+        ServerInputs {
+            random: [9; 32],
+            x25519_secret: Some([1; 32]),
+            p256_secret: Some([2; 32]),
+            p384_secret: Some([3; 48]),
+        },
+        FakeSigner,
+    )
+    .unwrap();
+    let e = s13.with_resumption(bad).unwrap_err();
+    assert_error_clean("with_resumption refused", &e, &marks);
+    let s13 = Server13::new(
+        ServerConfig13 {
+            certificate_chain: vec![vec![1, 2, 3]],
+            ..ServerConfig13::default()
+        },
+        ServerInputs {
+            random: [9; 32],
+            x25519_secret: Some([1; 32]),
+            p256_secret: Some([2; 32]),
+            p384_secret: Some([3; 48]),
+        },
+        FakeSigner,
+    )
+    .unwrap()
+    .with_resumption(r13)
+    .unwrap();
+    assert_debug_clean("tls13_server::Server with resumption", &s13, &marks);
 }

@@ -2,8 +2,9 @@
 //!
 //! Decision D3 (`ROADMAP.md`): the server roles exist to give the loopback tests of the crate's own clients a real
 //! peer. The types are `pub` so that the tests (and the owner, who decides later whether this becomes supported API)
-//! can use them, but nothing here has been reviewed for hostile networks: there is no ticket, no anti-replay state, no
-//! rate limiting, and the caller supplies every random octet. Do not put it on the internet.
+//! can use them, but nothing here has been reviewed for hostile networks: there is no anti-replay state beyond the
+//! optional single-use ledger of the tickets, no rate limiting, and the caller supplies every random octet. Do not put
+//! it on the internet.
 //!
 //! Two layers, as for the client:
 //!
@@ -33,14 +34,17 @@
 //!
 //! # What it refuses or does not do
 //!
-//! No PSK and no 0-RTT in this slice: a `pre_shared_key` offer is ignored and a full handshake is done, and
-//! `early_data` is never accepted (decision D5): [`Server`] discards the early data records the client may already have
+//! Resumption is off unless the caller passes a [`Resumption13`] ([`ServerHandshake::with_resumption`]); then a valid
+//! ticket in a `pre_shared_key` offer is accepted with `psk_dhe_ke` and `NewSessionTicket`s are sent (see
+//! [`crate::tls13_server_resume`]); without it a `pre_shared_key` offer is ignored and a full handshake is done.
+//! 0-RTT is never accepted (decision D5): [`Server`] discards the early data records the client may already have
 //! sent, by trial decryption with the handshake key (4.3.10, first bullet), up to
-//! [`ServerConfig::max_skipped_early_data`] octets. No client certificate is requested, no NewSessionTicket is sent,
+//! [`ServerConfig::max_skipped_early_data`] octets. No client certificate is requested,
 //! post-handshake authentication is not offered, a ClientHello after the handshake is `unexpected_message` (4.2.2).
 //! The server sends no application data before the handshake is complete.
 #![allow(clippy::doc_markdown)] // protocol message names such as ClientHello are not code
 
+use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -53,6 +57,7 @@ use crate::record::{
     ContentType, HandshakeBuffer, TLS_HEADER_LEN, Tls13Receiver, Tls13Sender, Tls13Suite,
     parse_tls_header,
 };
+use crate::resume::KdfHash;
 use crate::tls13::{Action, CipherSuite, Event, Level, NamedGroup, TrafficKeys};
 use crate::tls13_keys::{
     HashAlg, Secret, Transcript, certificate_verify_content, finished_verify_data,
@@ -62,6 +67,7 @@ use crate::tls13_msg::{
     DOWNGRADE_TLS11, DOWNGRADE_TLS12, HELLO_RETRY_REQUEST_RANDOM, ext, find, frame, ht,
     parse_extensions, split,
 };
+use crate::tls13_server_resume::{Accepted, Resumption13, modes_include_dhe};
 use crate::wire::{Reader, Writer};
 use crate::{p256, p384, x25519};
 
@@ -223,7 +229,7 @@ macro_rules! accessor {
 
 impl ServerSecrets {
     accessor!(
-        /// The Early Secret (`HKDF-Extract(0, 0)`: no PSK is used).
+        /// The Early Secret (`HKDF-Extract(0, PSK)`, with a zero PSK in a full handshake).
         early_secret,
         early
     );
@@ -263,7 +269,7 @@ impl ServerSecrets {
         exporter
     );
     accessor!(
-        /// `resumption_secret` (no ticket is issued from it).
+        /// `resumption_secret` (the source of the PSKs of the tickets a resuming server issues).
         resumption_secret,
         resumption
     );
@@ -554,6 +560,7 @@ fn parse_server_name(data: &[u8]) -> Result<Option<String>> {
 }
 
 /// The server side of the TLS 1.3 handshake over handshake messages. See the module documentation.
+#[allow(clippy::struct_excessive_bools)] // independent protocol facts, each read separately
 pub struct ServerHandshake<S: Signer> {
     cfg: ServerConfig,
     signer: S,
@@ -576,6 +583,9 @@ pub struct ServerHandshake<S: Signer> {
     update_requested_outstanding: bool,
     write_generation: u64,
     closure: Closure,
+    resume: Option<Box<Resumption13>>,
+    resumed: bool,
+    retry_prefix: Vec<u8>,
 }
 
 impl<S: Signer> fmt::Debug for ServerHandshake<S> {
@@ -637,7 +647,68 @@ impl<S: Signer> ServerHandshake<S> {
             update_requested_outstanding: false,
             write_generation: 0,
             closure: Closure::default(),
+            resume: None,
+            resumed: false,
+            retry_prefix: Vec::new(),
         })
+    }
+
+    /// Switches on session resumption (see [`crate::tls13_server_resume`]): a valid ticket in a `pre_shared_key`
+    /// offer is accepted with `psk_dhe_ke` and `NewSessionTicket` messages follow the client's Finished.
+    ///
+    /// # Errors
+    ///
+    /// `Error::Invalid` for a ticket lifetime outside 1 to 604800 seconds.
+    pub fn with_resumption(mut self, resumption: Resumption13) -> Result<Self> {
+        resumption.validate()?;
+        self.resume = Some(Box::new(resumption));
+        Ok(self)
+    }
+
+    /// Sets the caller's clock for tickets (milliseconds on the scale of [`Resumption13::now_ms`]). No effect
+    /// without resumption.
+    pub fn set_time(&mut self, now_ms: u64) {
+        if let Some(r) = self.resume.as_mut() {
+            r.now_ms = now_ms;
+        }
+    }
+
+    /// True when the handshake resumed a ticket (a PSK was accepted: no Certificate was sent).
+    #[must_use]
+    pub const fn is_resumed(&self) -> bool {
+        self.resumed
+    }
+
+    /// Looks at the `pre_shared_key` of the ClientHello being answered and returns the PSK to resume with.
+    fn accept_psk(
+        &mut self,
+        raw: &[u8],
+        h: &Hello,
+        alg: HashAlg,
+        after_retry: bool,
+    ) -> Result<Option<Accepted>> {
+        let Some(offer) = h.ext(ext::PRE_SHARED_KEY) else {
+            return Ok(None);
+        };
+        // RFC 9846 4.3.11: it must be the last extension, and psk_key_exchange_modes must accompany it (4.3.9).
+        if h.extensions.last().map(|(t, _)| *t) != Some(ext::PRE_SHARED_KEY) {
+            return Err(alert(Alert::IllegalParameter));
+        }
+        let Some(modes) = h.ext(ext::PSK_KEY_EXCHANGE_MODES) else {
+            return Err(alert(Alert::MissingExtension));
+        };
+        if !modes_include_dhe(modes)? {
+            return Ok(None);
+        }
+        let Some(r) = self.resume.as_mut() else {
+            return Ok(None);
+        };
+        let hash = match alg {
+            HashAlg::Sha256 => KdfHash::Sha256,
+            HashAlg::Sha384 => KdfHash::Sha384,
+        };
+        let prefix: &[u8] = if after_retry { &self.retry_prefix } else { &[] };
+        r.accept(offer, raw, prefix, hash)
     }
 
     fn validate(cfg: &ServerConfig, inputs: &ServerInputs, signer: &S) -> Result<()> {
@@ -943,7 +1014,8 @@ impl<S: Signer> ServerHandshake<S> {
         };
         let mut th = Transcript::new(alg);
         th.update(raw);
-        self.send_server_hello(th, &h, suite, alg, group)?;
+        let psk = self.accept_psk(raw, &h, alg, false)?;
+        self.send_server_hello(th, &h, suite, alg, group, psk)?;
         self.client = Some(h);
         Ok(())
     }
@@ -987,6 +1059,12 @@ impl<S: Signer> ServerHandshake<S> {
         th.update(&[ht::MESSAGE_HASH, 0, 0, h1_len]);
         th.update(&h1);
         th.update(&hrr);
+        // The binder of a resuming ClientHello2 covers the same prefix (RFC 9846 4.3.11.2).
+        self.retry_prefix.clear();
+        self.retry_prefix
+            .extend_from_slice(&[ht::MESSAGE_HASH, 0, 0, h1_len]);
+        self.retry_prefix.extend_from_slice(&h1);
+        self.retry_prefix.extend_from_slice(&hrr);
         self.out.push_back(Action::SendHandshake {
             level: Level::Initial,
             message: hrr,
@@ -1091,7 +1169,8 @@ impl<S: Signer> ServerHandshake<S> {
         let mut th = self.transcript.take().ok_or(alert(Alert::InternalError))?;
         th.update(raw);
         self.retry = Some(r);
-        self.send_server_hello(th, &h, suite, alg, group)?;
+        let psk = self.accept_psk(raw, &h, alg, true)?;
+        self.send_server_hello(th, &h, suite, alg, group, psk)?;
         self.client = Some(h);
         Ok(())
     }
@@ -1117,6 +1196,7 @@ impl<S: Signer> ServerHandshake<S> {
         suite: CipherSuite,
         alg: HashAlg,
         group: NamedGroup,
+        psk: Option<Accepted>,
     ) -> Result<()> {
         let (_, eph) = self
             .ephemerals
@@ -1138,6 +1218,14 @@ impl<S: Signer> ServerHandshake<S> {
                 Ok(())
             })
         })?;
+        if let Some(p) = &psk {
+            // The accepted identity (RFC 9846, 4.3.11); the key_share above makes it psk_dhe_ke.
+            exts.u16(ext::PRE_SHARED_KEY);
+            exts.vec16(|w| {
+                w.u16(p.index);
+                Ok(())
+            })?;
+        }
         exts.u16(ext::SUPPORTED_VERSIONS);
         exts.vec16(|w| {
             w.u16(0x0304);
@@ -1145,9 +1233,14 @@ impl<S: Signer> ServerHandshake<S> {
         })?;
         let sh = Self::hello_message(&self.random, &h.session_id, suite, &exts)?;
         th.update(&sh);
-        // Key schedule (RFC 9846, 7.1).
+        // Key schedule (RFC 9846, 7.1): the Early Secret is HKDF-Extract(0, PSK), the PSK being zeros without one.
         let zeros = Secret::zeros(alg.len());
-        let early = alg.extract(&[], zeros.as_bytes());
+        let early = alg.extract(
+            &[],
+            psk.as_ref().map_or(zeros.as_bytes(), |p| p.psk.as_bytes()),
+        );
+        self.resumed = psk.is_some();
+        drop(psk);
         let empty_hash = alg.digest(b"");
         let derived = alg.derive(early.as_bytes(), b"derived", &empty_hash)?;
         let handshake = alg.extract(derived.as_bytes(), shared.as_bytes());
@@ -1190,6 +1283,20 @@ impl<S: Signer> ServerHandshake<S> {
         let ee = self.encrypted_extensions(h)?;
         th.update(&ee);
         self.queue_handshake(ee);
+        // A resumed handshake has no Certificate and no CertificateVerify (RFC 9846, 2.2).
+        if !self.resumed {
+            th = self.certificate_flight(th)?;
+        }
+        // Finished (4.5.3).
+        let verify = finished_verify_data(alg, s_hs.as_bytes(), &th.current())?;
+        let fin = frame(ht::FINISHED, &verify)?;
+        th.update(&fin);
+        self.queue_handshake(fin);
+        self.finish_flight(th, alg, suite, &master)
+    }
+
+    /// Certificate (4.5.1) and CertificateVerify (4.5.2), queued and added to the transcript.
+    fn certificate_flight(&mut self, mut th: Transcript) -> Result<Transcript> {
         // Certificate (4.5.1): an empty context and a chain of entries with no extensions.
         let mut cert = Writer::new();
         cert.vec8(|_| Ok(()))?;
@@ -1222,11 +1329,17 @@ impl<S: Signer> ServerHandshake<S> {
         let cv = frame(ht::CERTIFICATE_VERIFY, cv.as_slice())?;
         th.update(&cv);
         self.queue_handshake(cv);
-        // Finished (4.5.3).
-        let verify = finished_verify_data(alg, s_hs.as_bytes(), &th.current())?;
-        let fin = frame(ht::FINISHED, &verify)?;
-        th.update(&fin);
-        self.queue_handshake(fin);
+        Ok(th)
+    }
+
+    /// The application secrets and keys after the server's Finished.
+    fn finish_flight(
+        &mut self,
+        th: Transcript,
+        alg: HashAlg,
+        suite: CipherSuite,
+        master: &Secret,
+    ) -> Result<()> {
         // Application secrets over ClientHello...server Finished (7.1).
         let hash = th.current();
         let c_ap = alg.derive(master.as_bytes(), b"c ap traffic", &hash)?;
@@ -1332,9 +1445,28 @@ impl<S: Signer> ServerHandshake<S> {
             level: Level::Application,
             keys: read_app,
         });
-        self.secrets.resumption = Some(resumption);
         self.client_finished_hash.clear();
         self.out.push_back(Action::Complete);
+        // NewSessionTicket messages, only to a client whose modes allow psk_dhe_ke (RFC 9846, 4.7.1, 4.3.9).
+        let wants = match self
+            .client
+            .as_ref()
+            .and_then(|c| c.ext(ext::PSK_KEY_EXCHANGE_MODES))
+        {
+            Some(m) => modes_include_dhe(m).unwrap_or(false),
+            None => false,
+        };
+        if wants {
+            if let Some(r) = self.resume.as_mut() {
+                for message in r.issue(resumption.as_bytes(), alg, suite)? {
+                    self.out.push_back(Action::SendHandshake {
+                        level: Level::Application,
+                        message,
+                    });
+                }
+            }
+        }
+        self.secrets.resumption = Some(resumption);
         self.state = State::Connected;
         Ok(())
     }
@@ -1546,6 +1678,21 @@ impl<S: Signer> Server<S> {
     #[must_use]
     pub fn handshake(&self) -> &ServerHandshake<S> {
         &self.hs
+    }
+
+    /// Switches on session resumption; see [`ServerHandshake::with_resumption`].
+    ///
+    /// # Errors
+    ///
+    /// As [`ServerHandshake::with_resumption`].
+    pub fn with_resumption(mut self, resumption: Resumption13) -> Result<Self> {
+        self.hs = self.hs.with_resumption(resumption)?;
+        Ok(self)
+    }
+
+    /// Sets the caller's clock for tickets; see [`ServerHandshake::set_time`].
+    pub fn set_time(&mut self, now_ms: u64) {
+        self.hs.set_time(now_ms);
     }
 
     /// True when the handshake is complete and this side has not closed.
