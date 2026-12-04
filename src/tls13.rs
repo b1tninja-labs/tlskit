@@ -23,8 +23,8 @@
 //!
 //! # What it refuses
 //!
-//! 0-RTT is never offered (decision D5) and an `early_data` extension from the server is an error; no pre-shared key
-//! is offered (milestone M6); client certificates are never sent: a CertificateRequest is answered with an empty
+//! 0-RTT is never offered (decision D5) and an `early_data` extension from the server is an error; a pre-shared key
+//! is offered only when the caller opts in with [`ResumeConfig`] (a resumption ticket, `psk_dhe_ke` only); client certificates are never sent: a CertificateRequest is answered with an empty
 //! Certificate or the alert the caller's policy names; post-handshake authentication is not offered.
 //!
 //! The engine has no randomness source: [`ClientInputs`] carries the client random, the legacy session id and the

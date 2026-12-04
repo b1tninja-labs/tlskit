@@ -236,6 +236,23 @@ fn tls13_psk_resumption() {
     assert_eq!(tickets[1].suite(), 0x1301);
     assert_eq!(tickets[1].server_name(), "example.test");
     assert!(h.take_tickets().is_empty());
+    // At most eight tickets are kept per connection: the newest ones.
+    let (mut hb, _, _) = full_connection(
+        0x1301,
+        ResumeConfig {
+            ticket: None,
+            now_ms: 1_000,
+            store_tickets: true,
+        },
+    );
+    for i in 0..10u8 {
+        hb.handle_message(&new_session_ticket(60, 1, &[i], &[0x40 + i; 16], None))
+            .unwrap();
+    }
+    let kept = hb.take_tickets();
+    assert_eq!(kept.len(), 8);
+    assert_eq!(kept[0].identity(), [0x42; 16]);
+    assert_eq!(kept[7].identity(), [0x49; 16]);
     // A malformed NewSessionTicket is a decode_error even though tickets are kept.
     assert_eq!(
         alert_of(h.handle_message(&[4, 0, 0, 3, 0, 0, 0])),
@@ -533,6 +550,23 @@ fn engines_use_resume_building_blocks() {
     let chb2 = sb.take_client_hello(&hello(&mut bad));
     assert_eq!(
         alert_of(bad.handle_message(&psk_params(&sb, &chb2, 0).encode())),
+        Alert::IllegalParameter
+    );
+
+    // ---- a ticket that expires between the two ClientHellos is dropped from ClientHello2, and selecting it is refused.
+    let (t60, _) = mk_ticket(KdfHash::Sha256, 0x1301, &[1], &[0xf1; 16], 60, 1, 1_000);
+    let mut h = new_resumed_at(t60, 30_000);
+    let m1 = hello(&mut h);
+    let mut s = Server::new(0x1301, 0x0017);
+    let ch1 = s.take_client_hello(&m1);
+    assert!(ch1.ext(41).is_some());
+    let hrr = s.hello_retry_request(&ch1, Some(0x0017), None);
+    h.set_time_ms(62_000);
+    h.handle_message(&hrr).unwrap();
+    let ch2 = s.take_client_hello(&hello(&mut h));
+    assert!(ch2.ext(41).is_none());
+    assert_eq!(
+        alert_of(h.handle_message(&psk_params(&s, &ch2, 0).encode())),
         Alert::IllegalParameter
     );
 
