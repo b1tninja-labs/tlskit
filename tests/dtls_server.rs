@@ -1666,3 +1666,101 @@ fn a_hello_verify_request_takes_the_record_sequence_number_of_the_client_hello()
         assert_eq!(records_of(&out[0])[0].0.sequence, rseq);
     }
 }
+
+// ---- the record version rule (docs/notes/record-version.md) -----------------------------------------------------
+
+fn with_version(d: &[u8], v: u16) -> Vec<u8> {
+    let mut d = d.to_vec();
+    d[1..3].copy_from_slice(&v.to_be_bytes());
+    d
+}
+
+/// The version values tried: every one with major octet 254, and the edges elsewhere.
+fn versions() -> Vec<u16> {
+    let mut v: Vec<u16> = (0xfe00..=0xfeff).collect();
+    v.extend([
+        0x0000, 0x0100, 0x0301, 0x0302, 0x0303, 0xfdfd, 0xfdff, 0xff00, 0xfffd, 0xffff,
+    ]);
+    v
+}
+
+#[test]
+fn record_version_before_any_state_epoch_zero_takes_dtls_10_and_12_only() {
+    // No state yet: the ClientHello's record version may be {254,255} or {254,253} and nothing else, for every
+    // 16-bit value; a refused record gets no answer at all.
+    let (mut c, mut s) = manual(0xc02b, 1200);
+    let hello = drain_client(&mut c).remove(0);
+    for v in 0..=u16::MAX {
+        s.handle_datagram(0, &with_version(&hello, v)).unwrap();
+        let out = drain(&mut s);
+        let ok = v == 0xfefd || v == 0xfeff;
+        assert_eq!(out.len(), usize::from(ok), "version {v:#06x}");
+        assert!(s.is_stateless());
+    }
+}
+
+#[test]
+fn record_version_after_the_client_hello_epoch_zero_takes_dtls_12_only() {
+    for v in versions() {
+        let (_, mut s, _, flight3) = scripted_to_flight3(0xc02b, false);
+        // The ClientKeyExchange record at version v, then the rest at the right one.
+        s.handle_datagram(10, &with_version(&flight3[0], v))
+            .unwrap();
+        s.handle_datagram(10, &flight3[1]).unwrap();
+        s.handle_datagram(10, &flight3[2]).unwrap();
+        assert_eq!(
+            s.is_established(),
+            v == 0xfefd,
+            "epoch 0 record at {v:#06x}"
+        );
+        assert!(!s.is_closed(), "{v:#06x}");
+    }
+}
+
+#[test]
+fn record_version_protected_epoch_takes_dtls_12_only() {
+    for v in versions() {
+        let (_, mut s, _, flight3) = scripted_to_flight3(0xc02b, false);
+        s.handle_datagram(10, &flight3[0]).unwrap();
+        s.handle_datagram(10, &flight3[1]).unwrap();
+        s.handle_datagram(10, &with_version(&flight3[2], v))
+            .unwrap();
+        assert_eq!(
+            s.is_established(),
+            v == 0xfefd,
+            "epoch 1 record at {v:#06x}"
+        );
+        assert!(!s.is_closed(), "{v:#06x}");
+    }
+}
+
+#[test]
+fn record_version_when_established_epoch_zero_repeats_and_data_need_dtls_12() {
+    for v in versions() {
+        let (mut c, mut s, _, flight3) = scripted_to_flight3(0xc02b, false);
+        for d in &flight3 {
+            s.handle_datagram(10, d).unwrap();
+        }
+        assert!(c.finish(&drain(&mut s)));
+        // A repeat of the epoch-0 ClientKeyExchange answers with the held last flight only at {254,253}.
+        let again = c.resend_flight3();
+        s.handle_datagram(2_000, &with_version(&again[0], v))
+            .unwrap();
+        assert_eq!(
+            drain(&mut s).is_empty(),
+            v != 0xfefd,
+            "epoch 0 repeat at {v:#06x}"
+        );
+        // Application data in the protected epoch likewise.
+        let data = c.seal(1, ContentType::ApplicationData, b"x");
+        s.handle_datagram(3_000, &with_version(&data, v)).unwrap();
+        let got = s.poll_event();
+        let got = if got == Some(Event::HandshakeComplete) {
+            s.poll_event()
+        } else {
+            got
+        };
+        assert_eq!(got.is_some(), v == 0xfefd, "data at {v:#06x}");
+        assert!(s.is_established());
+    }
+}

@@ -1701,6 +1701,7 @@ fn record_client(
     // The first record is plaintext; its version is the legacy 0x0301 (RFC 9846 section 5.1).
     assert_eq!(out[..3], [0x16, 0x03, 0x01]);
     let mut rx0 = Tls13Receiver::new();
+    rx0.set_endpoint(tlskit::record::Endpoint::Server);
     let recs = read_all(&mut rx0, &out);
     assert_eq!(recs.len(), 1);
     let mut s = Server::new(suite, group);
@@ -1961,6 +1962,7 @@ fn client_record_level_errors_are_fatal_alerts() {
     )
     .unwrap();
     let mut rx0 = Tls13Receiver::new();
+    rx0.set_endpoint(tlskit::record::Endpoint::Server);
     let ch = {
         let recs = read_all(&mut rx0, &c.take_output());
         recs[0].1.clone()

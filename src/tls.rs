@@ -112,6 +112,7 @@ use core::fmt;
 
 use crate::auth::{Authenticator, SignatureScheme};
 use crate::error::{Alert, Error, Result};
+use crate::record::RecordVersionPolicy;
 use crate::tls12::{self, Offered};
 use crate::tls12_msg::{self as msg, KeyExchange, extension_type, handshake_type};
 use crate::tls13::{self, ClientExtension, ClientInputs, LegacyOffer};
@@ -306,6 +307,7 @@ pub struct Config {
     allow_rsa_key_transport: bool,
     resumption: bool,
     middlebox_compatibility: bool,
+    record_version_policy: RecordVersionPolicy,
 }
 
 /// The settings of a [`Config`] before validation. [`ConfigBuilder::default`] is the safe default: TLS 1.2 to TLS 1.3,
@@ -337,6 +339,10 @@ pub struct ConfigBuilder {
     /// Middlebox compatibility mode (RFC 9846 Appendix E.4): a random 32-octet legacy session id and the dummy
     /// `ChangeCipherSpec`. Off by default.
     pub middlebox_compatibility: bool,
+    /// How strictly the version field of every record the server sends is checked (default
+    /// [`RecordVersionPolicy::Strict`]; `docs/notes/record-version.md` has the accepted values per state and the
+    /// interoperability risk of `Strict`; `Lenient` ignores the minor octet).
+    pub record_version_policy: RecordVersionPolicy,
 }
 
 impl Default for ConfigBuilder {
@@ -360,6 +366,7 @@ impl Default for ConfigBuilder {
             allow_rsa_key_transport: false,
             resumption: false,
             middlebox_compatibility: false,
+            record_version_policy: RecordVersionPolicy::Strict,
         }
     }
 }
@@ -469,6 +476,7 @@ impl ConfigBuilder {
             allow_rsa_key_transport: self.allow_rsa_key_transport,
             resumption: self.resumption,
             middlebox_compatibility: self.middlebox_compatibility,
+            record_version_policy: self.record_version_policy,
         })
     }
 }
@@ -514,6 +522,12 @@ impl Config {
     #[must_use]
     pub fn sni_name(&self) -> Option<&str> {
         self.server_name.as_deref().filter(|n| !is_ip_literal(n))
+    }
+
+    /// The record version policy.
+    #[must_use]
+    pub const fn record_version_policy(&self) -> RecordVersionPolicy {
+        self.record_version_policy
     }
 
     fn suites_13(&self) -> Vec<tls13::CipherSuite> {
@@ -754,6 +768,7 @@ impl<A: Authenticator> Client<A> {
             certificate_request: tls13::CertificateRequestPolicy::SendEmptyCertificate,
         };
         let mut c13 = tls13::Client::new_combined(cfg13, inputs, auth, legacy)?;
+        c13.set_record_version_policy(config.record_version_policy);
         let out = c13.take_output();
         let undecided = if config.floor <= ProtocolVersion::Tls12 {
             Some(Box::new(Undecided {
@@ -835,13 +850,14 @@ impl<A: Authenticator> Client<A> {
             rng,
             failed: rng_failed.clone(),
         });
-        let c12 = tls12::Client::continue_after_client_hello(
+        let mut c12 = tls12::Client::continue_after_client_hello(
             config.tls12_config(&[]),
             config.tls12_offered(),
             engine_rng,
             auth,
             &hello,
         )?;
+        c12.set_record_version_policy(config.record_version_policy);
         let mut out = Vec::new();
         crate::record::Tls12Sender::new().write(
             crate::record::ContentType::Handshake,
@@ -1073,13 +1089,14 @@ impl<A: Authenticator> Client<A> {
                     rng,
                     failed: self.rng_failed.clone(),
                 });
-                let c12 = tls12::Client::continue_after_client_hello(
+                let mut c12 = tls12::Client::continue_after_client_hello(
                     config.tls12_config(&session_id),
                     config.tls12_offered(),
                     engine_rng,
                     auth,
                     &hello,
                 )?;
+                c12.set_record_version_policy(config.record_version_policy);
                 self.inner = Inner::Tls12(Box::new(c12));
                 self.forward(&buf)
             }

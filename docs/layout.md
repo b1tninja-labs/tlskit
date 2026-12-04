@@ -76,6 +76,7 @@ kept in step with the directory:
 - `oracles.md`: every vector that is not a published vector, with how it was produced.
 - `rdp-needs.md`: what RDP needs from the TLS and DTLS layer, from the Microsoft Open Specifications (M9).
 - `record.md`: the record layer (TLS 1.2, TLS 1.3, DTLS 1.2): sources read, vectors, the CBC side-channel statement and the API for the handshake engines (`record`).
+- `record-version.md`: the record header version policy (`RecordVersionPolicy`): RFC lines read, the accepted sets per state, the alert choice, the tension with "MUST be ignored" and the mutation table (`record`).
 - `resume.md`: resumption building blocks: tickets, PSK binders, sessions and the store (`resume`).
 - `roadmap-rows.md`: the matrix check `tests/roadmap_rows.rs` and the rules it enforces.
 - `robustness.md`: panic freedom and fail-closed sweeps over decoders and engines (`tests/robustness.rs`).

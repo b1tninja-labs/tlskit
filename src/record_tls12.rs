@@ -31,8 +31,9 @@ use crate::gcm::{Aes128Gcm, Aes256Gcm};
 use crate::hash::{Hash, MAX_OUTPUT_LEN};
 use crate::hmac::Hmac;
 use crate::record::{
-    ContentType, Entropy, MAX_PLAINTEXT_LEN, Received, TLS_HEADER_LEN, TLS12_MAX_CIPHERTEXT_LEN,
-    TLS12_VERSION, parse_tls_header, put_tls_header,
+    ContentType, Endpoint, Entropy, MAX_PLAINTEXT_LEN, Received, RecordVersionPolicy,
+    TLS_HEADER_LEN, TLS12_MAX_CIPHERTEXT_LEN, TLS12_VERSION, parse_tls_header, put_tls_header,
+    tls12_version_accepted,
 };
 use crate::sha1::Sha1;
 use crate::sha2::{Sha256, Sha384};
@@ -721,6 +722,9 @@ pub struct Tls12Receiver {
     cipher: Option<Tls12Cipher>,
     seq: u64,
     failed: Option<Error>,
+    policy: RecordVersionPolicy,
+    endpoint: Endpoint,
+    negotiated: bool,
 }
 
 impl core::fmt::Debug for Tls12Receiver {
@@ -746,7 +750,32 @@ impl Tls12Receiver {
             cipher: None,
             seq: 0,
             failed: None,
+            policy: RecordVersionPolicy::Strict,
+            endpoint: Endpoint::Client,
+            negotiated: false,
         }
+    }
+
+    /// Chooses how the record version field is checked (default [`RecordVersionPolicy::Strict`]).
+    pub fn set_version_policy(&mut self, policy: RecordVersionPolicy) {
+        self.policy = policy;
+    }
+
+    /// The version policy in force.
+    #[must_use]
+    pub const fn version_policy(&self) -> RecordVersionPolicy {
+        self.policy
+    }
+
+    /// Says which side this receiver reads for (default [`Endpoint::Client`]: it reads a server's records).
+    pub fn set_endpoint(&mut self, endpoint: Endpoint) {
+        self.endpoint = endpoint;
+    }
+
+    /// The engine calls this once it has processed the `ServerHello` (client) or the `ClientHello` (server): from
+    /// then on [`RecordVersionPolicy::Strict`] accepts exactly `0x0303`. It never goes back.
+    pub fn set_version_negotiated(&mut self) {
+        self.negotiated = true;
     }
 
     /// Switches to protected records with `keys` and restarts the sequence number at zero.
@@ -797,6 +826,9 @@ impl Tls12Receiver {
 
     fn read_inner(&mut self, input: &[u8]) -> Result<(Received, usize)> {
         let h = parse_tls_header(input)?;
+        if !tls12_version_accepted(self.policy, self.endpoint, self.negotiated, h.version) {
+            return Err(Error::Alert(Alert::ProtocolVersion));
+        }
         let len = usize::from(h.length);
         let limit = if self.cipher.is_some() {
             TLS12_MAX_CIPHERTEXT_LEN
@@ -805,6 +837,11 @@ impl Tls12Receiver {
         };
         if len > limit {
             return Err(Error::Alert(Alert::RecordOverflow));
+        }
+        // Plaintext application data is refused as soon as the header is in: the receiver never takes data that is
+        // not under record protection (a client that did lets a network attacker inject it before the handshake ends).
+        if self.cipher.is_none() && h.content_type == ContentType::ApplicationData {
+            return Err(Error::Alert(Alert::UnexpectedMessage));
         }
         let end = TLS_HEADER_LEN + len;
         let fragment = input.get(TLS_HEADER_LEN..end).ok_or(Error::Truncated)?;
@@ -818,6 +855,10 @@ impl Tls12Receiver {
         } else {
             fragment.to_vec()
         };
+        // RFC 5246 section 6.2.1: zero-length Handshake, Alert and ChangeCipherSpec fragments MUST NOT be sent.
+        if data.is_empty() && h.content_type != ContentType::ApplicationData {
+            return Err(Error::Alert(Alert::UnexpectedMessage));
+        }
         Ok((
             Received {
                 content_type: h.content_type,

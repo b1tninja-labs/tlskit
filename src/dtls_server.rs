@@ -64,7 +64,7 @@ use crate::dtls_timer::{self, Action, Retransmitter, Role};
 use crate::error::{Alert, Error, Result};
 use crate::record::{
     ContentType, DTLS_HEADER_LEN, DTLS12_VERSION, DiscardReason, DtlsReceived, DtlsReceiver,
-    DtlsSender, split_datagram,
+    DtlsSender, RecordVersionPolicy, dtls_version_accepted, split_datagram,
 };
 use crate::sha2::Sha256;
 use crate::tls12::{self, Output, Random, alert_body};
@@ -550,7 +550,7 @@ impl Server {
             };
             if header.epoch != 0
                 || header.content_type != ContentType::Handshake
-                || header.version >> 8 != 0xfe
+                || !dtls_version_accepted(RecordVersionPolicy::Strict, 0, false, header.version)
             {
                 continue;
             }
@@ -645,6 +645,8 @@ impl Server {
         let _ = self.rx.open_datagram(datagram);
         let message = dtls_frag::transcript_form(handshake_type::CLIENT_HELLO, seq, body)?;
         let outs = self.engine.handle_handshake(&message)?;
+        // The client's hello is processed: epoch 0 records need {254,253} from here on (docs/notes/record-version.md).
+        self.rx.set_version_negotiated();
         let action = self.timer.handle_event(
             now_ms,
             dtls_timer::Event::PeerFlightReceived {

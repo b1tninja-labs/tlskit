@@ -105,6 +105,132 @@ impl ContentType {
     }
 }
 
+/// How strictly a receiving half checks the version field of a record header.
+///
+/// Two layers. The **always-checked** layer does not depend on the policy: the major version octet must be 3 (TLS) or
+/// 254 (DTLS), the content type must be defined, the length must be within the limit, and the semantic rules
+/// (no zero-length handshake fragment, an alert record holds exactly one two-octet alert in TLS 1.3, no application
+/// data before keys). The **version** layer is the policy: [`RecordVersionPolicy::Strict`] (the default) accepts
+/// exactly the minor values the RFCs allow in the connection state the engine reported; [`RecordVersionPolicy::Lenient`]
+/// ignores the minor octet, the behaviour before this policy existed and the literal reading of RFC 9846 section 5.1
+/// ("MUST be ignored for all purposes"). `docs/notes/record-version.md` has the accepted sets and the reasoning.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RecordVersionPolicy {
+    /// Accept only the version values the specifications allow in the current state.
+    #[default]
+    Strict,
+    /// Accept any minor version (TLS) or either DTLS version, as long as the major octet is right.
+    Lenient,
+}
+
+/// Which side of the connection a receiving half belongs to. The first records a client reads (the server's flight)
+/// and the first records a server reads (the `ClientHello`) are allowed different version values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Endpoint {
+    /// The receiver reads what a server sent.
+    Client,
+    /// The receiver reads what a client sent.
+    Server,
+}
+
+/// The record version values a TLS 1.2 receiver accepts under `policy`, as a predicate (major 3 is checked first and
+/// always). `negotiated` is false until the engine has processed the `ServerHello` (client) or the `ClientHello`
+/// (server).
+///
+/// Strict: a client before the `ServerHello` accepts `0x0301` to `0x0303` (a server echoes or lowers the version,
+/// RFC 9846 appendix E: SHOULD use the negotiated version from the `ServerHello` on; RFC 5246 section 6.2.1 says
+/// `{3,3}`); a server before the `ClientHello` is complete accepts any `{3,XX}` (RFC 5246 appendix E.1: MUST);
+/// afterwards exactly `0x0303`.
+#[must_use]
+pub const fn tls12_version_accepted(
+    policy: RecordVersionPolicy,
+    endpoint: Endpoint,
+    negotiated: bool,
+    version: u16,
+) -> bool {
+    if version >> 8 != 3 {
+        return false;
+    }
+    match policy {
+        RecordVersionPolicy::Lenient => true,
+        RecordVersionPolicy::Strict => {
+            if negotiated {
+                version == TLS12_VERSION
+            } else {
+                match endpoint {
+                    Endpoint::Server => true,
+                    Endpoint::Client => version >= 0x0301 && version <= TLS12_VERSION,
+                }
+            }
+        }
+    }
+}
+
+/// The record version values a TLS 1.3 receiver accepts under `policy`, as a predicate (major 3 is checked first and
+/// always). `first_flight` is true until the first `ClientHello` has been processed (server) or the first handshake
+/// record was read (client). `legacy_peer` says the client also offered TLS 1.2, so a plaintext alert before the
+/// `ServerHello` may come from a TLS 1.2 server and carry `0x0301` to `0x0303`.
+///
+/// Strict: a server in its first flight accepts `0x0301` and `0x0303` (RFC 9846 section 5.1: an initial
+/// `ClientHello` MAY use `0x0301`); every other record must be exactly `0x0303` (section 5.1: MUST be `0x0303` for
+/// everything but the initial `ClientHello`; section 5.2: always `0x0303` on a protected record).
+#[must_use]
+pub const fn tls13_version_accepted(
+    policy: RecordVersionPolicy,
+    endpoint: Endpoint,
+    first_flight: bool,
+    legacy_peer: bool,
+    content_type: ContentType,
+    version: u16,
+) -> bool {
+    if version >> 8 != 3 {
+        return false;
+    }
+    match policy {
+        RecordVersionPolicy::Lenient => true,
+        RecordVersionPolicy::Strict => {
+            if version == TLS12_VERSION {
+                return true;
+            }
+            if !first_flight {
+                return false;
+            }
+            match endpoint {
+                Endpoint::Server => version == 0x0301,
+                Endpoint::Client => {
+                    legacy_peer
+                        && matches!(content_type, ContentType::Alert)
+                        && version >= 0x0301
+                        && version <= 0x0302
+                }
+            }
+        }
+    }
+}
+
+/// The record version values a DTLS 1.2 receiver accepts under `policy` (the major octet 254 is checked first and
+/// always). Strict: epoch 0 accepts `{254,255}` (DTLS 1.0, which RFC 6347 section 4.2.1 has servers use in the
+/// `HelloVerifyRequest` and a DTLS 1.0 client use in its `ClientHello`) and `{254,253}` until the engine calls
+/// [`DtlsReceiver::set_version_negotiated`]; a protected epoch (and epoch 0 after that call) accepts exactly
+/// `{254,253}`.
+#[must_use]
+pub const fn dtls_version_accepted(
+    policy: RecordVersionPolicy,
+    epoch: u16,
+    negotiated: bool,
+    version: u16,
+) -> bool {
+    if version >> 8 != 0xFE {
+        return false;
+    }
+    match policy {
+        RecordVersionPolicy::Lenient => true,
+        RecordVersionPolicy::Strict => {
+            version == DTLS12_VERSION || (epoch == 0 && !negotiated && version == 0xFEFF)
+        }
+    }
+}
+
 /// A source of random octets, supplied by the caller. Only the TLS 1.2 CBC record needs one (the explicit IV must
 /// be unpredictable, RFC 5246 section 6.2.3.2); a closure `FnMut(&mut [u8])` implements it.
 pub trait Entropy {

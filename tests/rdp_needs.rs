@@ -216,6 +216,7 @@ fn client13<A: Authenticator>(auth: A) -> (tls13::Client<A>, p13::Server, W13, V
     let mut c = tls13::Client::new(cfg13(), inputs13(), auth).unwrap();
     let out = c.take_output();
     let mut rx0 = Tls13Receiver::new();
+    rx0.set_endpoint(tlskit::record::Endpoint::Server);
     let recs = read13(&mut rx0, &out);
     let mut s = p13::Server::new(0x1301, 0x001d);
     let ch = s.take_client_hello(&recs[0].1);
@@ -1201,7 +1202,9 @@ mod t13 {
         let mut c = Client::new(cfg(), inputs(), auth()).unwrap();
         let hello = c.take_flight().expect("the ClientHello is a flight");
         assert!(c.take_flight().is_none());
-        let recs = read_all(&mut Tls13Receiver::new(), &hello);
+        let mut hello_rx = Tls13Receiver::new();
+        hello_rx.set_endpoint(tlskit::record::Endpoint::Server);
+        let recs = read_all(&mut hello_rx, &hello);
         let mut s = Server::new(suite, 0x001d);
         let ch = s.take_client_hello(&recs[0].1);
         let st = Tls13Suite::from_code(suite).unwrap();
