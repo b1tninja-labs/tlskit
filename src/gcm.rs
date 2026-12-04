@@ -11,9 +11,13 @@
 //!
 //! # Side channels
 //!
-//! The AES layer is the computed-S-box implementation of [`crate::aes`]. GHASH is the bit-serial multiplication of
-//! SP 800-38D section 6.3 evaluated with masks: no table indexed by the hash subkey `H`, no branch on key,
-//! data or tag bits. It is slow (128 iterations per block). The tag comparison is constant time.
+//! The AES layer is the bitsliced constant-time implementation of [`crate::aes`], run four counter blocks at a
+//! time. GHASH multiplies in GF(2^128) with 64-bit carry-less products built from integer multiplications over
+//! operands masked to every fourth bit (so the partial sums cannot carry into each other), as in `BearSSL`'s
+//! `ghash_ctmul64`: Karatsuba over 64-bit halves, bit reversal for the high half, a fixed shift-and-xor reduction.
+//! Multiplication instructions are assumed to take operand-independent time (true of the 64-bit multipliers of
+//! current x86-64 and `AArch64` cores; not guaranteed by Rust). There is no table indexed by the hash subkey `H`,
+//! no branch on key, data or tag bits. The tag comparison is constant time.
 //! The nonce must never repeat under one key; this type cannot enforce it (SP 800-38D section 8).
 
 use crate::{aead::Aead, aes::Aes, ct, error::Error};
@@ -27,19 +31,67 @@ pub const MAX_PLAINTEXT_LEN: u64 = (1 << 36) - 32;
 /// Maximum AAD length in bytes (`2^64 - 1` bits, rounded down to whole bytes, never reachable by a slice).
 pub const MAX_AAD_LEN: u64 = (1 << 61) - 1;
 
-const R: u128 = 0xe1 << 120;
-
-/// Multiplication in GF(2^128) with the GCM bit order (SP 800-38D section 6.3), branch free.
-fn gf_mul(x: u128, y: u128) -> u128 {
-    let mut z = 0u128;
-    let mut v = y;
-    for i in 0..128 {
-        let bit = (x >> (127 - i)) & 1;
-        z ^= v & 0u128.wrapping_sub(bit);
-        let lsb = v & 1;
-        v = (v >> 1) ^ (R & 0u128.wrapping_sub(lsb));
+/// The low 64 bits of the carry-less product of `x` and `y`, by integer multiplication over operands split into
+/// four interleaved sets of bits (each set has 16 bits spaced 4 apart, so a column sum never carries into the
+/// next kept bit).
+fn clmul_low(x: u64, y: u64) -> u64 {
+    const M: [u64; 4] = [
+        0x1111_1111_1111_1111,
+        0x2222_2222_2222_2222,
+        0x4444_4444_4444_4444,
+        0x8888_8888_8888_8888,
+    ];
+    let xs = [x & M[0], x & M[1], x & M[2], x & M[3]];
+    let ys = [y & M[0], y & M[1], y & M[2], y & M[3]];
+    let mut out = 0u64;
+    for k in 0..4 {
+        let mut z = 0u64;
+        for i in 0..4 {
+            z ^= xs[i].wrapping_mul(ys[(k + 4 - i) % 4]);
+        }
+        out |= z & M[k];
     }
-    z
+    out
+}
+
+/// The full 128-bit carry-less product of two 64-bit values. The high half is the bit-reversed low half of the
+/// product of the bit-reversed operands.
+fn clmul(x: u64, y: u64) -> u128 {
+    let lo = clmul_low(x, y);
+    let hi = clmul_low(x.reverse_bits(), y.reverse_bits()).reverse_bits() >> 1;
+    (u128::from(hi) << 64) | u128::from(lo)
+}
+
+/// Low and high 64-bit halves.
+fn halves(x: u128) -> (u64, u64) {
+    let b = x.to_le_bytes();
+    let (lo, hi) = b.split_at(8);
+    (
+        u64::from_le_bytes(lo.try_into().unwrap_or([0; 8])),
+        u64::from_le_bytes(hi.try_into().unwrap_or([0; 8])),
+    )
+}
+
+/// Multiplication in GF(2^128) of two blocks in the *reflected* representation (`u128::from_be_bytes` of the block,
+/// then `reverse_bits`, so that the coefficient of `x^i` is bit `i`): a carry-less product, Karatsuba over 64-bit
+/// halves, and reduction modulo `x^128 + x^7 + x^2 + x + 1` (SP 800-38D section 6.3).
+fn gf_mul(a: u128, b: u128) -> u128 {
+    let (a0, a1) = halves(a);
+    let (b0, b1) = halves(b);
+    let lo = clmul(a0, b0);
+    let hi = clmul(a1, b1);
+    let mid = clmul(a0 ^ a1, b0 ^ b1) ^ lo ^ hi;
+    let p_lo = lo ^ (mid << 64);
+    let p_hi = hi ^ (mid >> 64);
+    // x^128 = x^7 + x^2 + x + 1: fold the high half in, then the few bits that overflowed.
+    let fold = p_hi ^ (p_hi << 1) ^ (p_hi << 2) ^ (p_hi << 7);
+    let over = (p_hi >> 127) ^ (p_hi >> 126) ^ (p_hi >> 121);
+    p_lo ^ fold ^ over ^ (over << 1) ^ (over << 2) ^ (over << 7)
+}
+
+/// A block as the reflected field element.
+fn to_field(block: u128) -> u128 {
+    block.reverse_bits()
 }
 
 struct Ghash {
@@ -57,14 +109,14 @@ impl Ghash {
         for chunk in data.chunks(16) {
             let mut block = [0u8; 16];
             block[..chunk.len()].copy_from_slice(chunk);
-            self.y = gf_mul(self.y ^ u128::from_be_bytes(block), self.h);
+            self.y = gf_mul(self.y ^ to_field(u128::from_be_bytes(block)), self.h);
         }
     }
 
     fn finish(mut self, aad_len: u64, ct_len: u64) -> u128 {
         let lens = (u128::from(aad_len) * 8) << 64 | (u128::from(ct_len) * 8);
-        self.y = gf_mul(self.y ^ lens, self.h);
-        self.y
+        self.y = gf_mul(self.y ^ to_field(lens), self.h);
+        to_field(self.y)
     }
 }
 
@@ -83,7 +135,7 @@ impl Gcm {
         let aes = Aes::new(key)?;
         let mut zero = [0u8; 16];
         aes.encrypt_block(&mut zero);
-        let h = u128::from_be_bytes(zero);
+        let h = to_field(u128::from_be_bytes(zero));
         ct::zeroize(&mut zero);
         Ok(Self { aes, h })
     }
@@ -104,19 +156,24 @@ impl Gcm {
         Ok(())
     }
 
-    /// `GCTR` from the counter block after J0, i.e. starting at inc32(J0).
+    /// `GCTR` from the counter block after J0, i.e. starting at inc32(J0); four blocks per AES pass.
     fn ctr_xor(&self, nonce: &[u8], data: &mut [u8]) {
         let mut ctr = 2u32;
-        for chunk in data.chunks_mut(16) {
-            let mut block = [0u8; 16];
-            block[..12].copy_from_slice(nonce);
-            block[12..].copy_from_slice(&ctr.to_be_bytes());
-            self.aes.encrypt_block(&mut block);
-            for (d, k) in chunk.iter_mut().zip(&block) {
+        for group in data.chunks_mut(64) {
+            let mut blocks = [[0u8; 16]; 4];
+            let n = group.len().div_ceil(16);
+            for block in &mut blocks[..n] {
+                block[..12].copy_from_slice(nonce);
+                block[12..].copy_from_slice(&ctr.to_be_bytes());
+                ctr = ctr.wrapping_add(1);
+            }
+            self.aes.encrypt_blocks(&mut blocks[..n]);
+            for (d, k) in group.iter_mut().zip(blocks.iter().flatten()) {
                 *d ^= k;
             }
-            ct::zeroize(&mut block);
-            ctr = ctr.wrapping_add(1);
+            for block in &mut blocks {
+                ct::zeroize(block);
+            }
         }
     }
 
@@ -234,11 +291,34 @@ mod tests {
 
     #[test]
     fn gf_mul_identity_and_zero() {
-        // The multiplicative identity of the GCM bit order is the block 0x80 00..00.
-        let one = 1u128 << 127;
+        // The multiplicative identity (the polynomial 1) is the lowest bit of the reflected representation.
+        let one = 1u128;
         let x = 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210u128;
         assert_eq!(gf_mul(x, one), x);
         assert_eq!(gf_mul(one, x), x);
         assert_eq!(gf_mul(x, 0), 0);
+    }
+
+    #[test]
+    fn clmul_matches_shift_and_xor() {
+        let vals = [
+            0u64,
+            1,
+            u64::MAX,
+            0x8000_0000_0000_0001,
+            0x0123_4567_89ab_cdef,
+            0xdead_beef_f00d_cafe,
+        ];
+        for &x in &vals {
+            for &y in &vals {
+                let mut want = 0u128;
+                for i in 0..64 {
+                    if (y >> i) & 1 == 1 {
+                        want ^= u128::from(x) << i;
+                    }
+                }
+                assert_eq!(clmul(x, y), want, "{x:#x} * {y:#x}");
+            }
+        }
     }
 }
