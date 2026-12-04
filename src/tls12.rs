@@ -93,7 +93,7 @@ use crate::error::{Alert, Error, Result};
 use crate::hash::{Digest, Hash};
 use crate::record::{
     ContentType, DTLS12_VERSION, HandshakeBuffer as RecordHandshakeBuffer, MacAlg, Received,
-    Tls12Protection, Tls12Receiver, Tls12Sender, Tls12WriteKeys,
+    RecordVersionPolicy, Tls12Protection, Tls12Receiver, Tls12Sender, Tls12WriteKeys,
 };
 use crate::rsa::RsaPublicKey;
 use crate::sha2::{Sha256, Sha384};
@@ -1683,6 +1683,12 @@ impl<A: Authenticator> Client<A> {
         })
     }
 
+    /// Chooses how the record version field of what the server sends is checked (default
+    /// [`RecordVersionPolicy::Strict`]; see `docs/notes/record-version.md`). Call it before feeding input.
+    pub fn set_record_version_policy(&mut self, policy: RecordVersionPolicy) {
+        self.rx.set_version_policy(policy);
+    }
+
     /// The Authenticator the caller supplied.
     #[must_use]
     pub const fn authenticator(&self) -> &A {
@@ -1936,6 +1942,10 @@ impl<A: Authenticator> Client<A> {
                 break;
             };
             let outs = self.engine(|hs, auth| hs.handle_handshake(&m.encoded, auth))?;
+            if m.msg_type == handshake_type::SERVER_HELLO {
+                // The version is known: Strict now wants exactly 0x0303 on every record (RFC 5246 section 6.2.1).
+                self.rx.set_version_negotiated();
+            }
             self.apply(outs)?;
             if self.hs.awaiting_authentication() {
                 self.events.push_back(Event::AuthenticationNeeded);

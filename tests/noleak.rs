@@ -1708,7 +1708,9 @@ fn tls13_engines(cov: &mut Coverage) {
     let m = t13_marks();
     let mut c = Client::new(t13_config(), t13_inputs(&m), Accept).unwrap();
     let out = c.take_output();
-    let (r, _) = Tls13Receiver::new().read(&out).unwrap();
+    let mut hello_rx = Tls13Receiver::new();
+    hello_rx.set_endpoint(tlskit::record::Endpoint::Server);
+    let (r, _) = hello_rx.read(&out).unwrap();
     let mut s = Peer13::new(0x1301, 0x001d);
     let ch = s.take_client_hello(&r.unwrap().data);
     let suite = Tls13Suite::Aes128GcmSha256;

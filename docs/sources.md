@@ -280,3 +280,12 @@ recommendation the server does not follow, it seals with the crate's ChaCha20-Po
 the abbreviated handshake rules for a server); RFC 5246 §7.3 (obsolete; the abbreviated handshake flow, figure 2). Not read: RFC 9846 §8
 (0-RTT anti-replay; 0-RTT is never accepted, decision D5), §4.3.10, Appendix C.4 (when to send tickets), RFC 5077 §5 and the appendices,
 RFC 7627 §5.2 and §5.4 beyond what `docs/notes/tls12-server.md` records, RFC 5246 §7.2.2 beyond one search hit.
+
+## Record header version policy (`record`, branch `recver`; `docs/notes/record-version.md`)
+
+Read through `rfc_read` and `rfc_grep` on 2026-12-04: RFC 5246 section 6.2.1, appendix E.1, section 7.2.2 (the
+`record_overflow`, `illegal_parameter`, `decode_error` and `protocol_version` entries); RFC 9846 sections 5, 5.1, 5.2, 6,
+6.2 (the entries named in the note) and appendix E, E.2, E.4, E.5 (status: current; RFC 5246 and RFC 6347 are obsolete,
+RFC 6347 by RFC 9147 which is DTLS 1.3 only); RFC 6347 sections 1, 4.1 (to 4.1.2.1) and 4.2.1 paragraphs 14 to 19. Not read:
+RFC 9846 appendix D beyond a grep hit list, RFC 9147, RFC 6347 section 4.1.2.7 and the rest of section 4.2.1. The web
+material on other libraries' behaviour was gathered by the coordinator and is unverified here.

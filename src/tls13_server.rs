@@ -54,8 +54,8 @@ use crate::auth::SignatureScheme;
 use crate::ct;
 use crate::error::{Alert, Error, Result};
 use crate::record::{
-    ContentType, HandshakeBuffer, TLS_HEADER_LEN, Tls13Receiver, Tls13Sender, Tls13Suite,
-    parse_tls_header,
+    ContentType, Endpoint, HandshakeBuffer, RecordVersionPolicy, TLS_HEADER_LEN, Tls13Receiver,
+    Tls13Sender, Tls13Suite, parse_tls_header,
 };
 use crate::resume::KdfHash;
 use crate::tls13::{Action, CipherSuite, Event, Level, NamedGroup, TrafficKeys};
@@ -687,6 +687,10 @@ impl<S: Signer> ServerHandshake<S> {
         alg: HashAlg,
         after_retry: bool,
     ) -> Result<Option<Accepted>> {
+        // Without resumption settings the offer is ignored, unparsed (a full handshake follows).
+        if self.resume.is_none() {
+            return Ok(None);
+        }
         let Some(offer) = h.ext(ext::PRE_SHARED_KEY) else {
             return Ok(None);
         };
@@ -1657,10 +1661,12 @@ impl<S: Signer> Server<S> {
     ///
     /// As [`ServerHandshake::new`].
     pub fn new(cfg: ServerConfig, inputs: ServerInputs, signer: S) -> Result<Self> {
+        let mut rx = Tls13Receiver::new();
+        rx.set_endpoint(Endpoint::Server);
         Ok(Self {
             hs: ServerHandshake::new(cfg, inputs, signer)?,
             tx: Tls13Sender::new(),
-            rx: Tls13Receiver::new(),
+            rx,
             hb: HandshakeBuffer::new(),
             input: Vec::new(),
             output: Vec::new(),
@@ -1672,6 +1678,13 @@ impl<S: Signer> Server<S> {
             skip: None,
             probe: None,
         })
+    }
+
+    /// Chooses how the record version field of what the client sends is checked (default
+    /// [`RecordVersionPolicy::Strict`]: `0x0301` or `0x0303` on the initial `ClientHello`, `0x0303` on every other
+    /// record, RFC 9846 sections 5.1 and 5.2; see `docs/notes/record-version.md`). Call it before feeding input.
+    pub fn set_record_version_policy(&mut self, policy: RecordVersionPolicy) {
+        self.rx.set_version_policy(policy);
     }
 
     /// The engine, for its secrets, the negotiated parameters, the signer and what the client offered.
@@ -1822,6 +1835,7 @@ impl<S: Signer> Server<S> {
                 return Ok(Skip::Proceed);
             };
             let mut probe = Tls13Receiver::new();
+            probe.set_version_policy(self.rx.version_policy());
             probe.install(*suite, secret)?;
             match probe.read(&self.input[..total]) {
                 Err(Error::Alert(Alert::BadRecordMac)) => true,
@@ -1872,6 +1886,11 @@ impl<S: Signer> Server<S> {
                 }
             };
             let r = self.hs.handle_message(&m.encoded);
+            if m.msg_type == ht::CLIENT_HELLO {
+                // The initial ClientHello record may say 0x0301; everything after it, a second ClientHello
+                // included, must say 0x0303 (RFC 9846 section 5.1).
+                self.rx.set_version_negotiated();
+            }
             if !self.early_checked && r.is_ok() && self.hs.early_data_offered() {
                 self.early_checked = true;
                 self.skip = Some(self.hs.cfg.max_skipped_early_data);

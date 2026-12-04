@@ -19,7 +19,7 @@ summarises it; if they disagree, the matrix is right.
 - Primitives: `hash`, `sha1`, `sha2`, `hmac`, `hkdf`, `prf`, `ct`, `aes`, `cbc`, `gcm`, `chacha`, `aead`, `bignum`,
   `rsa` (verify; PKCS#1 v1.5 encryption and decryption only for the flagged RSA key exchange), `x25519`, `p256`, `p384`,
   `ecdsa`, and `sigverify` (the signature check an `Authenticator` calls). Support: `wire`, `error`, `auth`.
-- Server roles, as **test peers** and not hardened for internet exposure: `tls13_server`, `tls12_server`.
+- Server roles, as **test peers** and not hardened for internet exposure: `tls13_server`, `tls12_server`, with resumption (`tls13_server_resume`, `tls12_server_resume`).
 - DTLS 1.2 client (`dtls`): one datagram in, datagrams out, the caller's clock on every call, retransmission by
   deadline, over its parts `dtls_frag` (handshake framing and reassembly), `dtls_cookie` (the cookie exchange) and
   `dtls_timer` (the retransmission state machine, clock-free). AEAD ECDHE suites only; no resumption.
@@ -54,7 +54,7 @@ The crate is not published (`publish = false`).
 | Record layer | `record` |
 | Client front end | `tls` |
 | Handshake engines | `tls13`, `tls12`, `tls12_msg` |
-| Server test peers | `tls13_server`, `tls12_server` |
+| Server test peers | `tls13_server`, `tls12_server`, `tls13_server_resume`, `tls12_server_resume` |
 | DTLS 1.2 | `dtls` (client), `dtls_frag`, `dtls_cookie`, `dtls_timer` |
 | Policy and extras | `auth`, `resume`, `exporter` |
 
