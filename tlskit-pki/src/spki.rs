@@ -75,7 +75,7 @@ pub fn spki_of_certificate(cert_der: &[u8]) -> Result<&[u8]> {
 }
 
 /// A positive INTEGER's magnitude (no pad octet).
-fn magnitude<'a>(t: core::result::Result<Tlv<'a>, berkit::Error>) -> Result<&'a [u8]> {
+fn magnitude(t: core::result::Result<Tlv<'_>, berkit::Error>) -> Result<&[u8]> {
     const BAD: &str = "RSAPublicKey needs two positive INTEGERs";
     let t = t?;
     if t.tag() != Tag::new(Class::Universal, false, 2) {
