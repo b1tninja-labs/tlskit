@@ -545,6 +545,13 @@ pub enum Event {
     /// The server sent a fatal alert (reported by the TLS 1.3 engine; the TLS 1.2 engine reports it only as the error
     /// of [`Client::handle_input`]).
     AlertReceived(Alert),
+    /// The Authenticator answered `Verdict::Defer`: the engine waits, sending nothing, until
+    /// [`Client::resolve_authentication`] or [`Client::abort_with_alert`].
+    AuthenticationNeeded,
+    /// The transport ended ([`Client::transport_closed`]) without the server's `close_notify`: never a clean close.
+    TruncatedClose,
+    /// A fatal alert, or the refusal of a HelloRequest, was queued for the server.
+    AlertSent(Alert),
 }
 
 // ---- the client -------------------------------------------------------------------------------------------------
@@ -942,11 +949,18 @@ impl<A: Authenticator> Client<A> {
                 tls13::Event::ApplicationData(d) => Event::ApplicationData(d),
                 tls13::Event::PeerClosed => Event::PeerClosed,
                 tls13::Event::AlertReceived(a) => Event::AlertReceived(a),
+                tls13::Event::AuthenticationNeeded => Event::AuthenticationNeeded,
+                tls13::Event::TruncatedClose => Event::TruncatedClose,
+                tls13::Event::AlertSent(a) => Event::AlertSent(a),
             }),
             Inner::Tls12(c) => c.poll_event().map(|e| match e {
                 tls12::Event::HandshakeComplete => Event::HandshakeComplete,
                 tls12::Event::ApplicationData(d) => Event::ApplicationData(d),
                 tls12::Event::Closed => Event::PeerClosed,
+                tls12::Event::AuthenticationNeeded => Event::AuthenticationNeeded,
+                tls12::Event::TruncatedClose => Event::TruncatedClose,
+                tls12::Event::AlertReceived(a) => Event::AlertReceived(a),
+                tls12::Event::AlertSent(a) => Event::AlertSent(a),
             }),
             Inner::Failed => None,
         }
@@ -1016,6 +1030,41 @@ impl<A: Authenticator> Client<A> {
             return Err(Error::Invalid("random source failed"));
         }
         r
+    }
+
+    /// Supplies the verdict of a deferred authentication ([`Event::AuthenticationNeeded`]).
+    ///
+    /// # Errors
+    ///
+    /// As the engine's `resolve_authentication`: no verdict pending, or the connection is over.
+    pub fn resolve_authentication(&mut self, verdict: crate::auth::Verdict) -> Result<()> {
+        match &mut self.inner {
+            Inner::Tls13(c) => c.resolve_authentication(verdict),
+            Inner::Tls12(c) => c.resolve_authentication(verdict),
+            Inner::Failed => Err(Error::Invalid("connection is closed")),
+        }
+    }
+
+    /// Ends the connection with a fatal alert of the caller's choosing.
+    ///
+    /// # Errors
+    ///
+    /// When the connection is already over.
+    pub fn abort_with_alert(&mut self, alert: Alert) -> Result<()> {
+        match &mut self.inner {
+            Inner::Tls13(c) => c.abort_with_alert(alert),
+            Inner::Tls12(c) => c.abort_with_alert(alert),
+            Inner::Failed => Err(Error::Invalid("connection is closed")),
+        }
+    }
+
+    /// Tells the client the transport ended; without a `close_notify` that is [`Event::TruncatedClose`].
+    pub fn transport_closed(&mut self) {
+        match &mut self.inner {
+            Inner::Tls13(c) => c.transport_closed(),
+            Inner::Tls12(c) => c.transport_closed(),
+            Inner::Failed => {}
+        }
     }
 
     /// Sends application data, fragmented as the record layer needs; a write that fits one record is one record.

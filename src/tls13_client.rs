@@ -11,10 +11,11 @@
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
-use crate::auth::Authenticator;
+use crate::auth::{Authenticator, Verdict};
 use crate::error::{Alert, Error, Result};
 use crate::record::{ContentType, HandshakeBuffer, Tls13Receiver, Tls13Sender, Tls13Suite};
-use crate::tls13::{Action, ClientInputs, Config, Handshake, LegacyOffer, Level};
+use crate::resume::SessionStore;
+use crate::tls13::{Action, ClientInputs, Config, Handshake, LegacyOffer, Level, ResumeConfig};
 
 /// What the caller learns from the connection.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -27,6 +28,14 @@ pub enum Event {
     PeerClosed,
     /// The peer sent a fatal alert; the connection is over and nothing was sent in answer.
     AlertReceived(Alert),
+    /// The Authenticator answered `Verdict::Defer`: the engine waits, sending nothing, until the caller calls
+    /// `Client::resolve_authentication` or `Client::abort_with_alert`.
+    AuthenticationNeeded,
+    /// The transport ended (see `Client::transport_closed`) without the peer's `close_notify`: never a clean
+    /// close, because the stream may have been cut short.
+    TruncatedClose,
+    /// A fatal alert was queued for the peer, by a local failure or by `Client::abort_with_alert`.
+    AlertSent(Alert),
 }
 
 /// How far the sending side has got (monotonic).
@@ -51,6 +60,7 @@ pub struct Client<A: Authenticator> {
     stage: Stage,
     complete: bool,
     dead: bool,
+    transport_ended: bool,
 }
 
 impl<A: Authenticator> core::fmt::Debug for Client<A> {
@@ -68,7 +78,22 @@ impl<A: Authenticator> Client<A> {
     ///
     /// As [`Handshake::new`].
     pub fn new(cfg: Config, inputs: ClientInputs, auth: A) -> Result<Self> {
-        Self::new_combined(cfg, inputs, auth, LegacyOffer::default())
+        Self::new_with_resumption(cfg, inputs, auth, ResumeConfig::off())
+    }
+
+    /// As [`Client::new`], with resumption on as `resume` says (off in [`Client::new`]); see
+    /// [`Handshake::new_with_resumption`] and [`ResumeConfig::from_store`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Handshake::new_with_resumption`].
+    pub fn new_with_resumption(
+        cfg: Config,
+        inputs: ClientInputs,
+        auth: A,
+        resume: ResumeConfig,
+    ) -> Result<Self> {
+        Self::build(cfg, inputs, auth, resume, LegacyOffer::default())
     }
 
     /// As [`Client::new`] for a client that also offers TLS 1.2; see [`LegacyOffer`].
@@ -82,7 +107,17 @@ impl<A: Authenticator> Client<A> {
         auth: A,
         legacy: LegacyOffer,
     ) -> Result<Self> {
-        let hs = Handshake::new_combined(cfg, inputs, auth, legacy)?;
+        Self::build(cfg, inputs, auth, ResumeConfig::off(), legacy)
+    }
+
+    fn build(
+        cfg: Config,
+        inputs: ClientInputs,
+        auth: A,
+        resume: ResumeConfig,
+        legacy: LegacyOffer,
+    ) -> Result<Self> {
+        let hs = Handshake::new_full(cfg, inputs, auth, resume, legacy)?;
         let mut tx = Tls13Sender::new();
         tx.set_plaintext_version(0x0301);
         let mut c = Self {
@@ -97,6 +132,7 @@ impl<A: Authenticator> Client<A> {
             stage: Stage::Start,
             complete: false,
             dead: false,
+            transport_ended: false,
         };
         c.pump()?;
         c.end_flight();
@@ -107,6 +143,50 @@ impl<A: Authenticator> Client<A> {
     #[must_use]
     pub fn handshake(&self) -> &Handshake<A> {
         &self.hs
+    }
+
+    /// True when the server accepted the offered ticket (a resumed handshake).
+    #[must_use]
+    pub fn is_resumed(&self) -> bool {
+        self.hs.is_resumed()
+    }
+
+    /// Moves the tickets received so far into `store`, stamped with the clock the caller last supplied
+    /// ([`Client::handle_input_at`]); returns how many were stored. The engine keeps them only when resumption was
+    /// switched on ([`ResumeConfig::store_tickets`]).
+    pub fn store_tickets(&mut self, store: &mut dyn SessionStore, now_ms: u64) -> usize {
+        let tickets = self.hs.take_tickets();
+        let n = tickets.len();
+        for t in tickets {
+            store.insert(t, now_ms);
+        }
+        n
+    }
+
+    /// The TLS 1.3 exporter (RFC 9846 section 7.5) after the handshake is complete; see
+    /// [`Handshake::export_keying_material`].
+    ///
+    /// # Errors
+    ///
+    /// `Error::Invalid` before completion or after a failure; the exporter's own limits otherwise.
+    pub fn export_keying_material(
+        &self,
+        label: &[u8],
+        context: &[u8],
+        length: usize,
+    ) -> Result<Vec<u8>> {
+        self.hs.export_keying_material(label, context, length)
+    }
+
+    /// As [`Client::handle_input`], telling the engine the time first: a `NewSessionTicket` in `data` is stamped with
+    /// `now_ms`, which is when its age starts.
+    ///
+    /// # Errors
+    ///
+    /// As [`Client::handle_input`].
+    pub fn handle_input_at(&mut self, data: &[u8], now_ms: u64) -> Result<()> {
+        self.hs.set_time_ms(now_ms);
+        self.handle_input(data)
     }
 
     /// Gives the authenticator back, dropping the connection (see [`Handshake::into_authenticator`]).
@@ -195,6 +275,10 @@ impl<A: Authenticator> Client<A> {
                 self.input.clear();
                 return Ok(());
             }
+            if self.hs.awaiting_authentication() {
+                // Records wait in `input` until the verdict arrives; nothing more is parsed or sent.
+                return Ok(());
+            }
             let (rec, used) = match self.rx.read(&self.input) {
                 Ok(x) => x,
                 Err(Error::Truncated) => return Ok(()),
@@ -248,7 +332,15 @@ impl<A: Authenticator> Client<A> {
             self.abort(a)?;
             return Err(Error::Alert(a));
         }
+        self.drain_messages()
+    }
+
+    /// Feeds the buffered handshake messages to the engine, stopping when a verdict is pending.
+    fn drain_messages(&mut self) -> Result<()> {
         loop {
+            if self.hs.awaiting_authentication() {
+                return Ok(());
+            }
             let m = match self.hb.next_message() {
                 Ok(Some(m)) => m,
                 Ok(None) => return Ok(()),
@@ -259,6 +351,9 @@ impl<A: Authenticator> Client<A> {
             };
             let r = self.hs.handle_message(&m.encoded);
             self.pump()?;
+            if r.is_ok() && self.hs.awaiting_authentication() {
+                self.events.push_back(Event::AuthenticationNeeded);
+            }
             if let Err(e) = r {
                 self.dead = true;
                 return Err(e);
@@ -356,6 +451,7 @@ impl<A: Authenticator> Client<A> {
                         .write(ContentType::Alert, &[level, a.to_u8()], &mut self.output)?;
                     if !a.is_closure() {
                         self.dead = true;
+                        self.events.push_back(Event::AlertSent(a));
                     }
                 }
             }
@@ -394,6 +490,68 @@ impl<A: Authenticator> Client<A> {
             .write(ContentType::ApplicationData, data, &mut self.output);
         self.end_flight();
         r
+    }
+
+    /// The server's certificate chain exactly as the Authenticator saw it (opaque DER, leaf first), for the
+    /// caller to pin, or to take the leaf's `SubjectPublicKey` from. Empty before the Certificate message.
+    #[must_use]
+    pub fn peer_certificates(&self) -> &[Vec<u8>] {
+        self.hs.peer_certificates()
+    }
+
+    /// Answers [`Event::AuthenticationNeeded`]: `Accept` resumes the handshake with the records held back,
+    /// `Reject(alert)` sends that fatal alert and ends the connection.
+    ///
+    /// # Errors
+    ///
+    /// `Error::Invalid` when no verdict is pending or `verdict` is `Defer`; `Error::Alert(alert)` for a rejection
+    /// (the alert record is in [`Client::take_output`]); otherwise whatever the held-back records cause.
+    pub fn resolve_authentication(&mut self, verdict: Verdict) -> Result<()> {
+        if self.dead {
+            return Err(Error::Invalid("connection is closed"));
+        }
+        match self.hs.resolve_authentication(verdict) {
+            Ok(()) => {}
+            Err(Error::Alert(a)) => {
+                self.pump()?;
+                self.dead = true;
+                return Err(Error::Alert(a));
+            }
+            Err(e) => return Err(e),
+        }
+        self.drain_messages()?;
+        self.handle_input(&[])
+    }
+
+    /// Ends the connection with a fatal `alert` of the caller's choosing (CredSSP reports `access_denied` and the
+    /// certificate alerts this way): the alert record is queued in [`Client::take_output`], [`Event::AlertSent`] is
+    /// raised, the secrets are forgotten and every further call fails.
+    ///
+    /// # Errors
+    ///
+    /// `Error::Invalid` when the connection is already over or `alert` is a closure alert (use [`Client::close`]).
+    pub fn abort_with_alert(&mut self, alert: Alert) -> Result<()> {
+        if self.dead {
+            return Err(Error::Invalid("connection is closed"));
+        }
+        if alert.is_closure() {
+            return Err(Error::Invalid("a closure alert is not a fatal alert"));
+        }
+        self.abort(alert)
+    }
+
+    /// Tells the engine the transport ended (end of stream, reset, timeout). Unless the peer's `close_notify` was
+    /// already received this raises [`Event::TruncatedClose`], once; it is never reported as a clean close. The
+    /// connection is over afterwards and nothing is sent.
+    pub fn transport_closed(&mut self) {
+        if self.transport_ended || self.hs.peer_closed() {
+            return;
+        }
+        self.transport_ended = true;
+        self.hs.transport_lost();
+        self.dead = true;
+        self.input.clear();
+        self.events.push_back(Event::TruncatedClose);
     }
 
     /// Closes the write side with `close_notify`.

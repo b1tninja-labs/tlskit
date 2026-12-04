@@ -926,7 +926,8 @@ fn finished_is_checked_and_ordered() {
 
 #[test]
 fn transcript_covers_the_right_messages() {
-    // A HelloRequest in the middle of the handshake is ignored and not hashed (RFC 5246 section 7.4.1.1):
+    // A HelloRequest in the middle of the handshake is refused by the default policy and never hashed (RFC 5246
+    // section 7.4.1.1); the outputs here are filtered to handshake messages:
     // the server's transcript has none, and the Finished messages still agree.
     let mut server = Server::new(0xc02b, X25519);
     let mut auth = TestAuth::default();
@@ -1930,6 +1931,11 @@ fn client_over_records_failures() {
     );
     assert!(client.send_application_data(b"x").is_err());
     assert!(client.handle_input(&[0]).is_err());
+    // The fatal alert we sent is an event too (M9, caller-visible alerts).
+    assert_eq!(
+        client.poll_event(),
+        Some(tlskit::tls12::Event::AlertSent(Alert::BadRecordMac))
+    );
     assert!(client.poll_event().is_none());
 
     // A fatal alert from the server: an error, nothing sent back.
