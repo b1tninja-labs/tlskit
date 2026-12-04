@@ -221,3 +221,12 @@ RFC 9846 §5, §5.1 to §5.5, §7.2, §7.3, §4.7.3, appendix B.4, appendix E.4,
 nonce rules: RFC 5288 §3, RFC 7905 §2, RFC 5289 §3 (read), RFC 8422 §6 (the table lines only, through `rfc_grep`). Vectors: RFC 8448
 §3 (lines 154 to 871, read; both errata on file read and irrelevant to records). Not read: RFC 5246 appendices A.6 and E and
 §7.2.2, RFC 9147, RFC 8449. `cite:` lines are in `docs/notes/record.md`.
+
+## TLS 1.2 server (`tls12_server`, branch `server12`; details and `cite:` lines in `docs/notes/tls12-server.md`)
+
+- Read through `primarysource` (`rfc_read`): RFC 5246 §7.4.1.2, §7.4.1.3, §7.4.1.4 (with §7.4.1.4.1), §7.4.2, §7.4.3, §7.4.5, §7.4.7.1;
+  RFC 7627 §5.2; RFC 5746 §3.6; RFC 8422 §5.1, §5.2, §5.4, §5.11; RFC 6066 §3; RFC 9846 §4.2.3 (the sentinel, lines 1395-1430) and
+  Appendix E.2.
+- Status: RFC 5246, RFC 7627 and RFC 8422 are obsolete by RFC 9846 by status and RFC 9846 restates no TLS 1.2 server rule apart
+  from the downgrade sentinel and the version negotiation of Appendix E.2; RFC 5746 and RFC 6066 are current.
+- Not read: RFC 5246 §7.4.4, §7.4.6, §7.4.8, RFC 8422 §5.3, §5.5, §5.6, RFC 5077, RFC 9846 §4.3.1 for the server side.

@@ -742,3 +742,91 @@ pub fn vec16(body: &[u8]) -> Vec<u8> {
     .unwrap();
     w.into_vec()
 }
+
+// ---- a signer for the real TLS 1.2 server (`tlskit::tls12_server`) ---------------------------------------------------
+
+/// HMAC for RFC 6979 deterministic signing, over the crate's own `Hmac`.
+pub struct SignerHmac(pub u32);
+
+impl ecdsa::Hmac for SignerHmac {
+    fn output_len(&self) -> usize {
+        (self.0 / 8) as usize
+    }
+    fn mac(&self, key: &[u8], parts: &[&[u8]]) -> Vec<u8> {
+        if self.0 == 256 {
+            let mut m = Hmac::<Sha256>::new(key);
+            parts.iter().for_each(|p| m.update(p));
+            m.finalize().as_bytes().to_vec()
+        } else {
+            let mut m = Hmac::<Sha384>::new(key);
+            parts.iter().for_each(|p| m.update(p));
+            m.finalize().as_bytes().to_vec()
+        }
+    }
+}
+
+/// A `tlskit::tls12_server::Signer` over the fixed test keys: ECDSA P-256, ECDSA P-384 or RSA PKCS#1 v1.5.
+pub struct TestSigner {
+    pub kind: tlskit::tls12_server::SignerKind,
+    pub schemes: Vec<tlskit::auth::SignatureScheme>,
+}
+
+impl TestSigner {
+    pub fn ecdsa_p256() -> Self {
+        Self::of(
+            tlskit::tls12_server::SignerKind::Ecdsa,
+            &[ECDSA_P256_SHA256],
+        )
+    }
+    pub fn ecdsa_p384() -> Self {
+        Self::of(
+            tlskit::tls12_server::SignerKind::Ecdsa,
+            &[ECDSA_P384_SHA384],
+        )
+    }
+    pub fn rsa() -> Self {
+        Self::of(
+            tlskit::tls12_server::SignerKind::Rsa,
+            &[RSA_PKCS1_SHA256, RSA_PKCS1_SHA384],
+        )
+    }
+    fn of(kind: tlskit::tls12_server::SignerKind, schemes: &[u16]) -> Self {
+        Self {
+            kind,
+            schemes: schemes
+                .iter()
+                .map(|s| tlskit::auth::SignatureScheme(*s))
+                .collect(),
+        }
+    }
+}
+
+impl tlskit::tls12_server::Signer for TestSigner {
+    fn kind(&self) -> tlskit::tls12_server::SignerKind {
+        self.kind
+    }
+    fn schemes(&self) -> &[tlskit::auth::SignatureScheme] {
+        &self.schemes
+    }
+    fn sign(
+        &mut self,
+        scheme: tlskit::auth::SignatureScheme,
+        content: &[u8],
+    ) -> tlskit::Result<Vec<u8>> {
+        match scheme.0 {
+            ECDSA_P256_SHA256 => {
+                let sk = p256::SecretKey::from_bytes(&ECDSA256_SECRET).unwrap();
+                let raw = ecdsa::p256::sign_deterministic(&sk, &sha256(content), &SignerHmac(256))?;
+                ecdsa::p256::encode_der(&raw)
+            }
+            ECDSA_P384_SHA384 => {
+                let sk = p384::SecretKey::from_bytes(&ECDSA384_SECRET).unwrap();
+                let raw = ecdsa::p384::sign_deterministic(&sk, &sha384(content), &SignerHmac(384))?;
+                ecdsa::p384::encode_der(&raw)
+            }
+            RSA_PKCS1_SHA256 => rsa_private().sign_pkcs1_v15(HashAlg::Sha256, &sha256(content)),
+            RSA_PKCS1_SHA384 => rsa_private().sign_pkcs1_v15(HashAlg::Sha384, &sha384(content)),
+            _ => Err(Error::Unsupported("scheme")),
+        }
+    }
+}
