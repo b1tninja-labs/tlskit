@@ -2,8 +2,14 @@
 
 Branch `hash`. Modules: `src/hash.rs` (trait, `Digest`, block buffering), `src/sha1.rs`, `src/sha2.rs`
 (SHA-224/256/384/512, SHA-512/224, SHA-512/256), `src/hmac.rs`, `src/hkdf.rs`, `src/prf.rs`, `src/ct.rs`,
-`src/error.rs` (minimal; the spine's error type replaces it on merge). Tests: unit tests in `src/ct.rs` and
-`src/sha2.rs`; `tests/sha.rs`, `tests/mac_kdf.rs`; helpers in `tests/common/mod.rs`.
+`src/error.rs` (replaced on merge by the spine's `Error` and `Alert`). Tests: unit tests in `src/ct.rs` and
+`src/sha2.rs`; `tests/hash.rs`, `tests/hmac.rs`, `tests/hkdf.rs`, `tests/prf.rs`, `tests/ct.rs`; helpers in
+`tests/common/mod.rs`. The ROADMAP rows supersede the Items list at the end of this note; test names in the rows
+are the merged ones.
+
+Oracle statement: some expected values (boundary-length digests, SHA-512/t, the TLS 1.2 PRF table) were produced
+once by the Python 3 standard library (`hashlib`, `hmac`) outside the repository and pasted in as hex. That is not
+a dependency of the crate, its tests or its build; where a published vector exists it is used instead.
 
 No specification text is held here. Section numbers and values below were read through the `primarysource`
 tools on 2026-12-04 unless marked unverified. Each `cite:` line is the one the tool returned.
@@ -52,7 +58,7 @@ tools on 2026-12-04 unless marked unverified. Each `cite:` line is the one the t
 
 | Vector set | Source | Test |
 | --- | --- | --- |
-| SHA-1/224/256/384/512: "abc", two-block text, 640-octet repeat, one-octet, 16-octet messages | RFC 6234 §8.5 tests 1, 2, 4, 6, 8 | `rfc6234_byte_aligned_vectors` (tests/sha.rs) |
+| SHA-1/224/256/384/512: "abc", two-block text, 640-octet repeat, one-octet, 16-octet messages | RFC 6234 §8.5 tests 1, 2, 4, 6, 8 | `rfc6234_byte_aligned_vectors` (tests/hash.rs) |
 | Million 'a' for all five | RFC 6234 §8.5 test 3 | `rfc6234_million_a` |
 | SHA-256("") | RFC 8448 §3 (the `hash` of the empty transcript) | `sha256_empty_is_the_rfc8448_value` |
 | Lengths 0,1,55,56,57,63,64,65,111,112,119,120,127,128,129,300 for all seven hashes | Python 3 `hashlib` oracle, message byte i = (7i+3) mod 256 | `boundary_lengths_match_the_oracle` |

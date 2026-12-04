@@ -2,7 +2,7 @@
 
 A native, sans-I/O TLS and DTLS library: record layer and handshake engines with no I/O in the core, no third-party dependency.
 
-Status: scaffold. Nothing here is implemented beyond `name()`.
+Status: spine only. `Error` and `Alert` exist; no cryptography or protocol is built. See `PLAN.md` and `ROADMAP.md`.
 
 ## Use
 

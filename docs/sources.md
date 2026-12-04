@@ -1,0 +1,72 @@
+# tlskit sources: the specification spine
+
+Started 2026-12-04. Every entry came through the `primarysource` tools. States:
+
+- **Read**: the text was read (`rfc_read`), and the `cite:` line the tool returned is given.
+- **Outline**: `rfc_outline` listed the section numbers the matrix uses; the text is not read. The row's implementer
+  reads it first.
+- **Status**: `rfc_info` confirmed title, status and the obsoletes/updates graph, nothing more.
+- **Unverified**: the tool could not answer; the document is named as the intended source only.
+
+Nothing here quotes a specification. Status was confirmed with `rfc_info` before any RFC was cited.
+
+## Protocol
+
+| Document | Used for | State |
+|---|---|---|
+| RFC 9846, The Transport Layer Security (TLS) Protocol Version 1.3 (2026-07, PROPOSED STANDARD, current) | TLS 1.3; alerts; exporters; the TLS 1.2 renaming and downgrade rules | **Status:** obsoletes RFC 8446, 5246, 5077, 6961, 7627, 8422; updates RFC 5705 and 6066. **Read:** §1 (cite: `RFC 9846 §1 "Introduction"`, span sha256:8fa0e416594d182d), §1.4 (cite: `RFC 9846 §1.4 "Updates Affecting TLS 1.2"`, span sha256:fbb19fb757d4f31f), §6 (cite: `RFC 9846 §6 "Alert Protocol"`, span sha256:5a8c6f1b8ef56819), §6.1 (cite: `RFC 9846 §6.1 "Closure Alerts"`, span sha256:bfc7e2a73e725b33), §6.2 (cite: `RFC 9846 §6.2 "Error Alerts"`, span sha256:5f09ded8b286789e), §7.5 (cite: `RFC 9846 §7.5 "Exporters"`, span sha256:79d9a9cb04fdae56), Appendix D (cite: `RFC 9846 lines 6238-6262`, span sha256:76c5330001970f8e). **Outline (depth 3):** §2.1 to §2.3, §4.1, §4.2.2 to §4.2.4, §4.3.1 to §4.3.11, §4.4 to §4.7.3, §5.1 to §5.5, §7.1 to §7.4.2, §8, §9.1, Appendices A.1, A.2, B.1 to B.4, C.1, E.1, E.4, F.4. The numbering differs from RFC 8446's: key exchange messages are §4.2 here |
+| RFC 8446 (2018-08, OBSOLETE) | TLS 1.3 as first published | **Status:** obsoleted by RFC 9846. Not read. Cite RFC 9846; RFC 8446 matters only because RFC 8448 was written against it |
+| RFC 5246, TLS Version 1.2 (2008-08, OBSOLETE) | The TLS 1.2 handshake and record layouts | **Status:** obsoleted by RFC 8446 and 9846; updated by RFC 5746, 5878, 6176, 7465, 7507, 7568, 7627, 7685, 7905, 7919, 8447, 9155, 10015. **Outline (depth 3):** §5, §6.2.1, §6.2.3, §6.3, §7.1, §7.2 to §7.2.2, §7.3, §7.4.1 to §7.4.9, §8.1, Appendix D.4, F.4. **Not read.** RFC 9846 states it obsoletes RFC 5246 but its Appendix D only renames terms, so RFC 5246 remains the only text of the TLS 1.2 layouts |
+| RFC 10015, Deprecating Obsolete Key Exchange Methods in TLS 1.2 and DTLS 1.2 (2026-07, PROPOSED STANDARD, current) | The refusal of RSA key transport and finite-field DH (ROADMAP D9) | **Status confirmed.** **Read:** the abstract only (through `rfc_read`; no `cite:` line, `rfc_cite` errored on 2026-12-04). **Outline:** §2 (non-ephemeral DH), §3 (ephemeral FFDH), §4 (RSA), §5.1 to §5.5. The section text did not return (`rfc_read` errors); not read |
+| RFC 7627, Session Hash and Extended Master Secret (2015-09, OBSOLETE, superseded by RFC 9846) | The extended (main) secret for TLS 1.2 | **Status:** obsolete. **Outline:** §3, §4, §5.1 to §5.4. Not read. RFC 9846 §1.4 and Appendix D (read) say it is renamed `extended_main_secret` |
+| RFC 8422 (2018-08, OBSOLETE) | ECDHE wire layouts for TLS 1.2 | **Status:** obsoleted by RFC 9846; updated by RFC 8996 and 10015. **Outline:** §5.1, §5.2, §5.4, §5.7, §5.8, §5.10, §5.11. Not read |
+| RFC 6347, DTLS 1.2 (2012-01, OBSOLETE) | DTLS 1.2 record and handshake | **Status:** obsoleted by RFC 9147 in the RFC Editor graph although RFC 9147 specifies DTLS 1.3, so no current document restates DTLS 1.2; updated by RFC 7507, 7905, 8996, 9146, 10015. **Outline:** §3.1 to §3.3, §4.1 to §4.1.2.7 (§4.1.2.6 Anti-Replay, §4.1.2.7 Handling Invalid Records), §4.2 to §4.2.8, §4.3.1, §4.3.2, §8. Not read |
+| RFC 4347, DTLS 1.0 (2006-04, HISTORIC, OBSOLETE) | DTLS 1.0, only if a live peer needs it (ROADMAP D4) | **Status:** obsoleted by RFC 6347. Not read |
+| RFC 9147, DTLS 1.3 (2022-04, current) | Later decision (D4) | **Status:** obsoletes RFC 6347; updated by RFC 9853. Not read |
+| RFC 8448, Example Handshake Traces for TLS 1.3 (2019-01, informational, current) | The byte-for-byte traces | **Status confirmed.** **Outline:** §2 (private keys), §3 (simple 1-RTT), §4 (resumed 0-RTT), §5 (HelloRetryRequest), §6 (client authentication), §7 (compatibility mode). Not read |
+| RFC 5705, Keying Material Exporters (2010-03, current) | The TLS 1.2 exporter | **Status:** updated by RFC 8446, 8447, 9846. **Outline:** §3, §4. Not read; RFC 9846 §7.5 (read) is the TLS 1.3 form |
+| RFC 5077 (2008-01, OBSOLETE) | TLS 1.2 session tickets | **Status:** obsoleted by RFC 8446 and 9846. Not read |
+| RFC 8996, Deprecating TLS 1.0 and 1.1 (2021-03, BCP 195, current) | Scope: nothing before TLS 1.2 | **Status confirmed.** Not read |
+| RFC 6066 (2011-01, current) | server_name and other extensions | **Status:** updated by RFC 8446, 8449, 9325, 9846. Not read |
+| RFC 5746 (renegotiation indication), RFC 9325 (TLS recommendations) | TLS 1.2 hardening | **Unverified:** `rfc_info` errored for each on 2026-12-04 |
+
+## Suites
+
+| Document | Used for | State |
+|---|---|---|
+| RFC 5288, AES-GCM suites (2008-08, current) | TLS 1.2 AES-GCM record nonce and suite definitions | **Status:** updated by RFC 9325 and 10015. **Outline:** §3, §4, §6.1. Not read |
+| RFC 5289, ECC suites with SHA-256/384 and GCM (2008-08, current) | The ECDHE AES-GCM suites | **Read:** the abstract (through `rfc_read`; no `cite:`). **Outline:** §3, §4. `rfc_info` errored for it. Not read beyond that |
+| RFC 7905, ChaCha20-Poly1305 suites (2016-06, current) | The TLS 1.2 ChaCha20 suites | **Status:** updates RFC 5246 and 6347; updated by RFC 10015. **Outline:** §2. Not read |
+| RFC 5116, AEAD interface (2008-01, current) | The AEAD interface shape | **Status confirmed.** Not read |
+
+## Primitives
+
+| Document | Used for | State |
+|---|---|---|
+| RFC 6234, SHA and SHA-based HMAC and HKDF (2011-05, informational, current) | SHA-1, SHA-2, vectors | **Status confirmed.** **Outline:** §4 to §6 (§4.1, §4.2, §5.1, §5.2, §6.1 to §6.4), §7.1, §8.5 (test driver). Not read |
+| RFC 4231, HMAC-SHA-2 test vectors (2005-12, current) | HMAC vectors | **Status confirmed.** **Outline:** §4.2 to §4.8 (test cases 1 to 7). Not read |
+| RFC 2202, HMAC-MD5 and HMAC-SHA-1 vectors (1997-09) | HMAC-SHA-1 vectors | **Status confirmed.** Section numbers not listed. Not read |
+| RFC 5869, HKDF (2010-05, informational) | HKDF | **Status confirmed.** **Outline:** §2.2, §2.3, Appendix A.1 to A.7. Not read |
+| RFC 8439, ChaCha20 and Poly1305 (2018-06, informational, current) | The ChaCha20-Poly1305 AEAD and vectors | **Status:** obsoletes RFC 7539. **Outline:** §2.1.1, §2.2.1, §2.3.2, §2.4.2, §2.5.2, §2.6.2, §2.8.2, Appendix A.1 to A.5. Not read |
+| RFC 7748, Elliptic Curves for Security (2016-01, informational) | X25519 | **Status confirmed.** **Outline:** §5, §5.1 (side channels), §5.2 (vectors), §6.1. Not read |
+| RFC 8017, PKCS #1 v2.2 (2016-11, informational, current) | RSA verification, and the flagged PKCS#1 v1.5 encryption | **Status:** obsoletes RFC 3447. **Outline:** §5.1.1, §5.2.2, §7.2.1, §8.1.2, §8.2.2, §9.1, §9.1.2, §9.2, Appendix B.2.1. Not read |
+| RFC 8032, EdDSA (2017-01, informational) | Only if ROADMAP D7 says yes | **Status confirmed.** Not read |
+| FIPS 180-4, FIPS 197, FIPS 186-5, NIST SP 800-38A, SP 800-38D, SP 800-186 | The defining standards and vectors for SHA, AES, ECDSA and curves, CBC, GCM | **Unverified:** `nist_info` and `nist_search` errored on 2026-12-04, and the server describes its nist corpus as the PIV family. When a row needs one, read the pinned PDF under `D:\reference` with `pdftotext` and record it here |
+| ITU-T X.690 (DER) | The DER ECDSA signature form | **Unverified:** the `itu_*` tool was not consulted |
+
+## Tool notes (2026-12-04)
+
+`rfc_info`, `rfc_read`, `rfc_cite` and `rfc_outline` answered for the documents above except where an entry says
+otherwise. Calls issued in parallel errored where the same call alone worked; `rfc_read` of RFC 10015 sections and
+`rfc_read` of RFC 5289 §3 errored even alone. A repeat issued alone is the remedy.
+
+## Status checks made at merge time (2026-12-04, `rfc_info`)
+
+- RFC 9846 (TLS 1.3, 2026-07) is current; it obsoletes RFC 8446, 5246, 7627, 8422, 5077 and 6961. It defines TLS 1.3
+  and, in Appendix D, changes to TLS 1.2; the TLS 1.2 handshake and PRF text is still only in RFC 5246 (OBSOLETE).
+- RFC 8448 (example traces) is INFORMATIONAL and current; 0 verified errata, 2 on file and unread.
+- RFC 10015 (2026-07) is current: it deprecates RSA and finite-field DH key exchange in (D)TLS 1.2 and discourages
+  static ECDH. RSA key exchange stays refused unless the caller sets an explicit flag.
+- RFC 6347 (DTLS 1.2) is OBSOLETE, obsoleted by RFC 9147, which specifies DTLS 1.3 only. No current document
+  defines DTLS 1.2; the crate reads RFC 6347 for it and says so. Owner-visible, because RDP uses DTLS 1.2.
+- RFC 5746 (renegotiation_info) is current.
