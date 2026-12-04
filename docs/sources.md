@@ -102,3 +102,10 @@ otherwise. Calls issued in parallel errored where the same call alone worked; `r
   `primarysource itu index X.690#2021-02`), RFC 3279 and RFC 5480 ECDSA sections, SEC 1. The strict-DER row says so.
 - From memory, validated only by tests: Renes-Costello-Batina formulas, X25519 low-order points. See `docs/notes/oracles.md`.
 - Not built: compressed points, P-521, X448, SPKI parsing, blinding, A.2.1 key generation with extra bits.
+
+## RDP consumer needs (`rdp-needs`, 2026-12-04)
+
+- Microsoft Open Specifications read through `openspecs_read` (the search tool's index was at the wrong schema
+  version): [MS-RDPBCGR], [MS-CSSP], [MS-RDPEMT], [MS-RDPEUDP], [MS-TLSP]; sections and `cite:` lines are in
+  `docs/notes/rdp-needs.md`. No RFC section is stated there from memory.
+- Unread: the MSDOCS Windows suite tables, [MS-RDPEUDP2], [MS-NLMP]. [MS-RDPEMT] names only RFC 4347 for DTLS.
