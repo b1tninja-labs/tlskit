@@ -14,7 +14,8 @@ use alloc::vec::Vec;
 use crate::auth::Authenticator;
 use crate::error::{Alert, Error, Result};
 use crate::record::{ContentType, HandshakeBuffer, Tls13Receiver, Tls13Sender, Tls13Suite};
-use crate::tls13::{Action, ClientInputs, Config, Handshake, Level};
+use crate::resume::SessionStore;
+use crate::tls13::{Action, ClientInputs, Config, Handshake, Level, ResumeConfig};
 
 /// What the caller learns from the connection.
 #[derive(Clone, PartialEq, Eq)]
@@ -80,7 +81,22 @@ impl<A: Authenticator> Client<A> {
     ///
     /// As [`Handshake::new`].
     pub fn new(cfg: Config, inputs: ClientInputs, auth: A) -> Result<Self> {
-        let hs = Handshake::new(cfg, inputs, auth)?;
+        Self::new_with_resumption(cfg, inputs, auth, ResumeConfig::off())
+    }
+
+    /// As [`Client::new`], with resumption on as `resume` says (off in [`Client::new`]); see
+    /// [`Handshake::new_with_resumption`] and [`ResumeConfig::from_store`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Handshake::new_with_resumption`].
+    pub fn new_with_resumption(
+        cfg: Config,
+        inputs: ClientInputs,
+        auth: A,
+        resume: ResumeConfig,
+    ) -> Result<Self> {
+        let hs = Handshake::new_with_resumption(cfg, inputs, auth, resume)?;
         let mut tx = Tls13Sender::new();
         tx.set_plaintext_version(0x0301);
         let mut c = Self {
@@ -105,6 +121,50 @@ impl<A: Authenticator> Client<A> {
     #[must_use]
     pub fn handshake(&self) -> &Handshake<A> {
         &self.hs
+    }
+
+    /// True when the server accepted the offered ticket (a resumed handshake).
+    #[must_use]
+    pub fn is_resumed(&self) -> bool {
+        self.hs.is_resumed()
+    }
+
+    /// Moves the tickets received so far into `store`, stamped with the clock the caller last supplied
+    /// ([`Client::handle_input_at`]); returns how many were stored. The engine keeps them only when resumption was
+    /// switched on ([`ResumeConfig::store_tickets`]).
+    pub fn store_tickets(&mut self, store: &mut dyn SessionStore, now_ms: u64) -> usize {
+        let tickets = self.hs.take_tickets();
+        let n = tickets.len();
+        for t in tickets {
+            store.insert(t, now_ms);
+        }
+        n
+    }
+
+    /// The TLS 1.3 exporter (RFC 9846 section 7.5) after the handshake is complete; see
+    /// [`Handshake::export_keying_material`].
+    ///
+    /// # Errors
+    ///
+    /// `Error::Invalid` before completion or after a failure; the exporter's own limits otherwise.
+    pub fn export_keying_material(
+        &self,
+        label: &[u8],
+        context: &[u8],
+        length: usize,
+    ) -> Result<Vec<u8>> {
+        self.hs.export_keying_material(label, context, length)
+    }
+
+    /// As [`Client::handle_input`], telling the engine the time first: a `NewSessionTicket` in `data` is stamped with
+    /// `now_ms`, which is when its age starts.
+    ///
+    /// # Errors
+    ///
+    /// As [`Client::handle_input`].
+    pub fn handle_input_at(&mut self, data: &[u8], now_ms: u64) -> Result<()> {
+        self.hs.set_time_ms(now_ms);
+        self.handle_input(data)
     }
 
     /// True when the handshake is complete and this side has not closed.

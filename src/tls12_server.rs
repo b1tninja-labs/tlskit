@@ -1178,11 +1178,13 @@ impl ServerHandshake {
 
 // ---- the server over the record layer ---------------------------------------------------------------------------
 
-const fn protection_of(bulk: Bulk) -> Tls12Protection {
+const fn protection_of(bulk: Bulk) -> Result<Tls12Protection> {
     match bulk {
-        Bulk::Aes128Gcm => Tls12Protection::AesGcm128,
-        Bulk::Aes256Gcm => Tls12Protection::AesGcm256,
-        Bulk::ChaCha20Poly1305 => Tls12Protection::ChaCha20Poly1305,
+        Bulk::Aes128Gcm => Ok(Tls12Protection::AesGcm128),
+        Bulk::Aes256Gcm => Ok(Tls12Protection::AesGcm256),
+        Bulk::ChaCha20Poly1305 => Ok(Tls12Protection::ChaCha20Poly1305),
+        // The test-peer server never selects a CBC suite (decision D2: the client side offers them).
+        _ => Err(Error::Unsupported("cbc suites in the tls 1.2 server")),
     }
 }
 
@@ -1191,7 +1193,12 @@ fn write_keys_of(keys: &TrafficKeys) -> Result<Tls12WriteKeys> {
         .suite()
         .params()
         .ok_or(Error::Invalid("unknown suite"))?;
-    Tls12WriteKeys::new(protection_of(params.bulk), &[], keys.key(), keys.fixed_iv())
+    Tls12WriteKeys::new(
+        protection_of(params.bulk)?,
+        &[],
+        keys.key(),
+        keys.fixed_iv(),
+    )
 }
 
 /// The sans-I/O TLS 1.2 server: the [`ServerHandshake`] engine joined to the record layer. A test peer; see the

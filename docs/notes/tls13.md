@@ -93,8 +93,8 @@ ChangeCipherSpec in both directions). Observations that shaped the API:
   client is conventional.
 * Handshake messages larger than 256 KiB are refused by `MessageBuffer` (`TooLong`; the RFC allows 2^24 - 1). A bound
   of this crate's own, stated in the code.
-* The exporter and resumption secrets are derived and kept (`Secrets`); no API for them here (rows in M6).
-* `NewSessionTicket` is syntax-checked (`decode_error` on a malformed one) and then ignored.
+* The exporter and resumption secrets are derived and kept (`Secrets`); the exporter and resumption APIs are in the section "Resumption and the exporter in the client" below.
+* `NewSessionTicket` is syntax-checked (`decode_error` on a malformed one) and, unless resumption is switched on, ignored.
 
 ## Mutation checks
 
@@ -182,3 +182,78 @@ Adapter mutations (`src/tls13_client.rs`, same method), all killed:
   ephemeral keys are dropped after the ServerHello (the primitives' own `Drop` wipes them).
 * Literal-IP `server_name` values are not rejected (RFC 6066 section 3 forbids them in `HostName`); that is the caller's
   name policy.
+
+## Resumption and the exporter in the client (branch `resume13`)
+
+Code: `src/tls13_resume.rs` (all new logic), a few lines in `src/tls13.rs` (`Handshake::new_with_resumption`, the
+`resume` field, the PSK extension at the end of `build_client_hello`, the HelloRetryRequest prefix, the ServerHello
+PSK step, the post-EncryptedExtensions state, `set_time_ms`, `is_resumed`, `take_tickets`, `export_keying_material`) and
+`src/tls13_client.rs` (`Client::new_with_resumption`, `handle_input_at`, `store_tickets`, `export_keying_material`,
+`is_resumed`). Tests: `tests/resume.rs` (`tls13_psk_resumption`, `engines_use_resume_building_blocks`), `tests/traces.rs`
+(`rfc8448_resumption_byte_for_byte`), `tests/exporter.rs` (`tls13_engine_exposes_the_exporter`), the scripted PSK server
+and drivers `tests/common/psk_server.rs`, the RFC 8448 section 4 data `tests/common/rfc8448_resumption.rs`.
+
+### Sources read for this part (through `primarysource`, 2026-12-04)
+
+* cite: RFC 9846 §4.3.11 "Pre-Shared Key Extension" (lines 2459-2642): OfferedPsks, the client's three checks of
+  `selected_identity` (range, hash of the suite, `key_share` when the modes need it; `illegal_parameter`), `pre_shared_key`
+  last. §4.3.11.1 "Ticket Age" and §4.3.11.2 "PSK Binder" (the truncated ClientHello, the prefix after a
+  HelloRetryRequest, "message_hash will be hashed with the negotiated function"). §4.2.2 lines 1195-1215 and 1270-1285:
+  the second ClientHello recomputes `obfuscated_ticket_age` and the binders and may remove PSKs incompatible with the
+  server's suite; no `early_data` after a HelloRetryRequest. §4.7.1 "New Session Ticket Message": lifetime 0 means
+  discard, clients ignore tickets silently when they do not resume, PSK derivation, the SNI rule (resume only for the
+  same name: the engine requires the equal name), single-use is not stated for clients but the ticket is spent anyway.
+* cite: RFC 8448 §4 "Resumed 0-RTT Handshake" (lines 872-1616), all of it, and `rfc_errata RFC8448 status=all`: both
+  errata (5645, 5720) are "Held for Document Update" and touch the private-key trimming (the crate's X25519 clamps) and
+  the DSA scheme list (the trace's `signature_algorithms` are reproduced as published); neither alters a value used.
+* Not read again: §8 (0-RTT anti-replay, D5), Appendix C.4 (ticket reuse guidance): "a ticket is used once" is this
+  crate's rule, justified by linkability (§4.3.11.1 rationale), not by a MUST read.
+
+### Decisions
+
+* Off by default: `Handshake::new` and `Client::new` never offer a PSK and drop NewSessionTicket after checking it.
+  Resumption is `new_with_resumption(.., ResumeConfig)`. A connection that must not resume (CredSSP, rdp-needs N8) uses
+  `new`.
+* The caller owns storage and the clock: `ResumeConfig::from_store(&mut dyn SessionStore, name, now_ms)` takes the ticket
+  out of the store (it is gone whether or not the server accepts), and received tickets are stamped with the time last
+  given by `set_time_ms` / `handle_input_at` and moved out with `take_tickets` / `Client::store_tickets`. At most 8 tickets
+  per connection are kept (a hostile server must not grow memory), the oldest dropped first.
+* Only `psk_dhe_ke` is offered. If the caller's list has `psk_ke` (or no `psk_dhe_ke`) together with a ticket,
+  construction fails (`Invalid`); if the caller listed no `psk_key_exchange_modes`, `[psk_dhe_ke]` is added before a
+  trailing padding extension. The ticket's server name must equal `Config::server_name` (case-insensitive).
+* A ticket whose KDF hash no offered suite has, or that is expired at the time of the ClientHello, is not offered (full
+  handshake). `PaddingAfterRetry` is computed before the PSK extension is appended, so padding does not account for it.
+* After a HelloRetryRequest the retry suite's hash is compared with the ticket's: a different hash drops the PSK from
+  ClientHello2 (the modes stay), and the age is recomputed with the latest clock. The binder transcript prefix is
+  `message_hash(ClientHello1 as sent, with its binders) || HelloRetryRequest`, hashed with the retry suite's hash for the
+  message_hash and with the PSK's hash for the binder (they differ only in the case that drops the PSK anyway).
+* A ServerHello `pre_shared_key` is accepted only if the latest ClientHello carried the PSK; otherwise `illegal_parameter`
+  (or `unsupported_extension` when the first ClientHello never carried one). On acceptance the Early Secret is
+  `HKDF-Extract(0, PSK)`, the state after EncryptedExtensions is WaitFinished, and the Authenticator is not consulted
+  (the identity was authenticated by the connection that issued the ticket; the caller keeps that policy).
+* `early_data` is never offered; an `early_data` extension in EncryptedExtensions is `unsupported_extension` (D5).
+* `export_keying_material` needs a complete handshake (the exporter secret exists only then and is wiped on failure).
+
+### RFC 8448 section 4 and D5
+
+The trace's ClientHello has `early_data`, so its binder and every later transcript value cannot be ours. The test follows
+it as far as possible: ClientHello up to the binders (ours is the trace's minus the 4-octet extension and with two length
+fields reduced by 4), identity and obfuscated age, and, from the trace's own ServerHello, the Early, Handshake and Main
+secrets, which depend on the PSK and the ECDHE secret only. The binder is checked against a separately written chain.
+This is the strongest comparison available without sending 0-RTT; it is not a full byte-for-byte reproduction.
+
+### Mutations (each applied, `cargo test --test resume --test traces --test exporter --test tls13` run, reverted)
+
+All killed: retry prefix dropped; binder left zero; Early Secret ignores the PSK; resumed EncryptedExtensions still
+waits for Certificate; incompatible PSK kept after a HelloRetryRequest; `key_share` not required; suite hash not compared
+in `selected_identity`; `psk_ke` offered; obfuscated age not sent; exporter uses SHA-256 for SHA-384; modes extension not
+added; server name not matched; tickets kept when not asked; selection accepted when the latest ClientHello had no PSK
+(first run SURVIVED: only the hash check caught the HelloRetryRequest case; the expiry-between-hellos test was added);
+ticket cap evicting the newest (first run SURVIVED: the 10-ticket test was added); ticket cap raised.
+
+### Not done
+
+TLS 1.2 resumption (`resume::tls12_session_resumption`), the TLS 1.2 exporter exposure, server-side tickets, 0-RTT,
+tickets with a different SNI. Resuming against a server that requests client authentication after the handshake is
+unaffected (post-handshake authentication is not offered).
+
