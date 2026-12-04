@@ -10,6 +10,8 @@
 //! Built: `aead`, `aes`, `auth`, `bignum`, `cbc`, `chacha`, `ct`, `dtls`, `dtls_frag`, `dtls_timer`, `ecdsa`, `error`, `exporter`, `gcm`, `hash`, `hkdf`, `hmac`, `p256`, `p384`, `prf`, `record`, `rsa`, `sha1`, `sha2`, `tls12`, `tls13`, `wire`, `x25519`. `record`, `tls12`, `tls13` and `dtls` are being built (see `ROADMAP.md`); each module lands with its own `pub mod` line (see `docs/layout.md`, "Adding a module").
 =======
 //! Declared so far: `auth`, `dtls`, `record`, `tls12`, `tls13`, `wire` (placeholders until their rows land), `aead`, `aes`, `bignum`, `cbc`, `chacha`, `ct`, `ecdsa`, `error`, `gcm`, `hash`, `hkdf`, `hmac`, `p256`, `p384`, `prf`, `rsa`, `sha1`, `sha2`, `sigverify`, `x25519`. Each further module lands with its own `pub mod` line (see `docs/layout.md`, "Adding a module").
+=======
+//! Declared so far: `auth`, `dtls`, `dtls_cookie`, `record`, `tls12`, `tls13`, `wire` (placeholders until their rows land), `aead`, `aes`, `bignum`, `cbc`, `chacha`, `ct`, `ecdsa`, `error`, `gcm`, `hash`, `hkdf`, `hmac`, `p256`, `p384`, `prf`, `rsa`, `sha1`, `sha2`, `x25519`. Each further module lands with its own `pub mod` line (see `docs/layout.md`, "Adding a module").
 //!
 //! | Layer | Modules |
 //! |---|---|
@@ -19,6 +21,8 @@
 //! | Support | `ct`, `error`, `wire` |
 //! | Record layer | `record` (TLS 1.2, TLS 1.3, DTLS 1.2) |
 //! | Handshake engines | `tls12`, `tls13`, `dtls`, `dtls_frag`, `dtls_timer`, `dtls_cookie` |
+=======
+//! | Handshake engines | `tls12`, `tls13`, `dtls`, `dtls_cookie` |
 //! | Policy and extras | `auth` (the `Authenticator` trait), `resume`, `exporter` |
 //!
 //! `Error`, `Alert` and `Result` are re-exported at the root.
@@ -37,6 +41,8 @@ pub mod ct;
 pub mod dtls;
 pub mod dtls_frag;
 pub mod dtls_timer;
+=======
+pub mod dtls_cookie;
 pub mod ecdsa;
 pub mod error;
 pub mod exporter;
