@@ -232,6 +232,18 @@ nonce rules: RFC 5288 §3, RFC 7905 §2, RFC 5289 §3 (read), RFC 8422 §6 (the 
 - Not read: RFC 5077 §4 and §5, RFC 5246 §7.2.2 beyond the one-line hit, §7.4.1.3 beyond what `resume` read, RFC 7627 §5.4
   (taken from the `exporter` notes), RFC 9846 Appendix D.
 
+## Project Wycheproof (branch `wycheproof`)
+
+Not an RFC: third-party test vectors, Apache-2.0, <https://github.com/C2SP/wycheproof>, commit
+`c0cfeee0654850a5f407628a00381e6e685227cd` (2026-11-29), fetched 2026-12-04. Read: the `testvectors_v1/*.json` files listed in
+`tests/data/wycheproof/MANIFEST.tsv` (cases, flags, comments). Not read: the repository's `doc/`, `schemas/` and README, and the
+RFC text behind each decision (see `docs/notes/wycheproof.md`, which states what is unverified). No `rfc_*` tool was needed.
+## TLS 1.3 server role (branch `server13`, `docs/notes/tls13-server.md`)
+
+- Read through `rfc_read` (RFC 9846 is current, PROPOSED STANDARD): §4.2.1 to §4.2.4, §4.3 (the extension table), §4.3.1, §4.3.2, §4.3.3, §4.3.7, §4.3.8, §4.3.9, §4.3.10, §4.4.1, §4.5.1, §4.5.2, §4.5.3, §4.7.3, §9.2, Appendix A.2 and E.4; RFC 7301 §3; RFC 6066 §3; RFC 8448 §2 (the RSA private key).
+- Not read: RFC 9846 §4.3.11 (so a `pre_shared_key` offer is ignored without parsing it and its position is not enforced), §4.3.4 to §4.3.6, §4.4.2 (no CertificateRequest is sent), §4.6, §8.
+- Sections read and not read are in `docs/notes/tls13-server.md`.
+
 ## TLS 1.2 CBC-HMAC suites (`tls12_cbc`, branch `cbc12`; reading in `docs/notes/cbc12.md`)
 
 Read: RFC 5289 §3.1 (code points and PRF/MAC of the `_SHA256`/`_SHA384` suites; RFC 5289 is updated by RFC 10015), RFC 8422 §6 (the
@@ -247,3 +259,14 @@ implemented). Not read: RFC 10015 beyond its status line, RFC 7366 §4 onward, t
 - Status: RFC 5246, RFC 7627 and RFC 8422 are obsolete by RFC 9846 by status and RFC 9846 restates no TLS 1.2 server rule apart
   from the downgrade sentinel and the version negotiation of Appendix E.2; RFC 5746 and RFC 6066 are current.
 - Not read: RFC 5246 §7.4.4, §7.4.6, §7.4.8, RFC 8422 §5.3, §5.5, §5.6, RFC 5077, RFC 9846 §4.3.1 for the server side.
+## Robustness sweeps (`robustness`, branch `robustness`; `docs/notes/robustness.md`)
+
+Protocol text used only for two statements, from search hits (sections not read in full): RFC 9846 §5.1 paragraph 3 (key change
+alignment), RFC 9846 Appendix E paragraph 3 (`legacy_record_version` ignored), RFC 5246 §E.1 paragraph 9 (obsolete; ClientHello
+record version). The sweeps otherwise assert the crate's own documented bounds. Not read: everything else.
+
+## `tls` (combined client front end)
+
+RFC 6066 section 3 (server_name; no literal addresses), RFC 7301 section 3.1 (ALPN ProtocolNameList), RFC 9846 section
+4.2.3, Appendix D and Appendix E.1 (downgrade sentinel, renamed extended main secret, negotiating with an older server),
+all read through `rfc_read` on 2026-12-04; cite lines in `docs/notes/tls-facade.md`.

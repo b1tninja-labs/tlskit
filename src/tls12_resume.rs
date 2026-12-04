@@ -146,6 +146,8 @@ pub(super) struct ResumeState {
     offered: Option<Session12>,
     /// The `ClientHello` carried a `session_ticket` extension.
     ticket_offered: bool,
+    /// The `ClientHello` carried `extended_master_secret`.
+    sent_ems: bool,
     /// The `ServerHello` echoed the `session_ticket` extension: a `NewSessionTicket` must follow.
     ticket_expected: bool,
     ticket_seen: bool,
@@ -215,6 +217,7 @@ pub(super) fn start(
         now_ms,
         offered: if offer.is_some() { session } else { None },
         ticket_offered: send_ticket_ext,
+        sent_ems: send_ems,
         ticket_expected: false,
         ticket_seen: false,
         resumed: None,
@@ -689,5 +692,12 @@ impl Handshake {
         if let Some((name, id)) = r.remove.take() {
             store.remove12(&name, &id);
         }
+    }
+}
+
+impl ResumeState {
+    /// Whether the `ClientHello` carried `extended_master_secret` (a legacy resumption offer omits it).
+    pub(super) const fn sent_ems(&self) -> bool {
+        self.sent_ems
     }
 }

@@ -41,6 +41,7 @@ kept in step with the directory:
 
 - `error.md`: the alert code points and the error type (`error`).
 - `tls13.md`: the TLS 1.3 client engine (`tls13`): sources read, decisions, mutation checks.
+- `tls13-server.md`: the TLS 1.3 server role as a test peer (`tls13_server`): sources read, decisions, mutation checks.
 - `dtls-frag.md`: DTLS 1.2 handshake framing, fragmentation and reassembly (`dtls_frag`).
 - `exporter.md`: keying material exporters and channel bindings (`exporter`).
 - `dtls-timer.md`: the DTLS 1.2 retransmission state machine (`dtls_timer`).

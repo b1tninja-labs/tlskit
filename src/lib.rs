@@ -7,7 +7,7 @@
 //!
 //! # Modules
 //!
-//! Built: `aead`, `aes`, `auth`, `bignum`, `cbc`, `chacha`, `ct`, `dtls`, `dtls_cookie`, `dtls_frag`, `dtls_timer`, `ecdsa`, `error`, `exporter`, `gcm`, `hash`, `hkdf`, `hmac`, `p256`, `p384`, `prf`, `record`, `resume`, `rsa`, `sha1`, `sha2`, `sigverify`, `tls12`, `tls12_msg`, `tls13`, `wire`, `x25519`. `record`, `tls12`, `tls13` and `dtls` are being built (see `ROADMAP.md`); each module lands with its own `pub mod` line (see `docs/layout.md`, "Adding a module").
+//! Built: `aead`, `aes`, `auth`, `bignum`, `cbc`, `chacha`, `ct`, `dtls`, `dtls_cookie`, `dtls_frag`, `dtls_timer`, `ecdsa`, `error`, `exporter`, `gcm`, `hash`, `hkdf`, `hmac`, `p256`, `p384`, `prf`, `record`, `resume`, `rsa`, `sha1`, `sha2`, `sigverify`, `tls`, `tls12`, `tls12_msg`, `tls12_server`, `tls13`, `tls13_server`, `wire`, `x25519`. `record`, `tls12`, `tls13` and `dtls` are being built (see `ROADMAP.md`); each module lands with its own `pub mod` line (see `docs/layout.md`, "Adding a module").
 //! Declared so far: `auth`, `dtls`, `record`, `tls12`, `tls13`, `wire` (placeholders until their rows land), `resume`, `aead`, `aes`, `bignum`, `cbc`, `chacha`, `ct`, `ecdsa`, `error`, `gcm`, `hash`, `hkdf`, `hmac`, `p256`, `p384`, `prf`, `rsa`, `sha1`, `sha2`, `x25519`. Each further module lands with its own `pub mod` line (see `docs/layout.md`, "Adding a module").
 //!
 //! | Layer | Modules |
@@ -17,7 +17,8 @@
 //! | Public key | `bignum`, `rsa` (verify), `x25519`, `p256`, `p384`, `ecdsa`, `sigverify` |
 //! | Support | `ct`, `error`, `wire` |
 //! | Record layer | `record` (TLS 1.2, TLS 1.3, DTLS 1.2) |
-//! | Handshake engines | `tls12`, `tls12_server` (test peer), `tls13` (client, over handshake messages), `dtls`, `dtls_frag`, `dtls_timer`, `dtls_cookie` |
+//! | Handshake engines | `tls12`, `tls12_server` (test peer), `tls13` (client, over handshake messages), `tls13_server` (test-peer server), `dtls`, `dtls_frag`, `dtls_timer`, `dtls_cookie` |
+//! | Client front end | `tls` (one client for TLS 1.3 and TLS 1.2, one validated `Config`, one fallible `Random`) |
 //! | Symmetric ciphers | `aes`, `gcm`, `chacha` |
 //! | Public key | `bignum`, `rsa` (verify), `x25519`, `p256`, `p384`, `ecdsa` (verify) |
 //! | Support | `ct` (constant-time helpers) |
@@ -62,14 +63,18 @@ pub mod rsa;
 pub mod sha1;
 pub mod sha2;
 pub mod sigverify;
+pub mod tls;
 pub mod tls12;
 mod tls12_cbc;
+mod tls12_events;
 pub mod tls12_msg;
 pub mod tls12_server;
 pub mod tls13;
 mod tls13_client;
 mod tls13_keys;
 mod tls13_msg;
+mod tls13_resume;
+pub mod tls13_server;
 mod weier;
 pub mod wire;
 pub mod x25519;

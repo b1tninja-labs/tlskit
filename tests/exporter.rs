@@ -3,8 +3,15 @@
 //! `docs/notes/oracles.md`); the reference shares no code with `src/exporter.rs`, `prf` or `hkdf`.
 //! The only published input is the RFC 8448 section 3 `exporter_secret`.
 
+#![allow(clippy::many_single_char_names)]
 mod common;
+#[path = "common/psk_server.rs"]
+mod psk_server;
+mod tls12_resume_support;
+mod tls12_support;
+use common::tls13_peer::Alg;
 use common::{hex, pattern, unhex};
+use psk_server::{CountAuth, config, full_connection, hello, inputs, record_full};
 use tlskit::error::Error;
 use tlskit::exporter::{
     CertSignatureHash, MAX_CONTEXT_LEN, Tls12Exporter, Tls13Exporter, tls_server_end_point,
@@ -13,6 +20,7 @@ use tlskit::exporter::{
 use tlskit::hash::Hash;
 use tlskit::hmac::Hmac;
 use tlskit::sha2::{Sha256, Sha384};
+use tlskit::tls13::{Handshake, ResumeConfig};
 
 fn hmac<H: Hash>(k: &[u8], d: &[u8]) -> Vec<u8> {
     Hmac::<H>::mac(k, d).as_bytes().to_vec()
@@ -352,5 +360,111 @@ fn export_into_checks_the_buffer_length() {
 }
 
 #[test]
-#[ignore = "not implemented: the engines expose the exporter once tls12 and tls13 complete handshakes"]
-fn engines_expose_the_exporter() {}
+fn engines_expose_the_exporter() {
+    // The TLS 1.2 engine: the full live coverage is in `tests/tls12_resume.rs`; this is the by-hand reference check.
+    use tls12_resume_support::{FullOpts, full, reference_export};
+    use tlskit::tls12::Resume12;
+    let c = full(
+        0xc02b,
+        tls12_support::X25519,
+        Resume12::new(tlskit::resume::Policy12::default(), 1),
+        3,
+        FullOpts::default(),
+    );
+    let got =
+        c.hs.export_keying_material(b"EXPERIMENTAL e", Some(b"c"), 24)
+            .unwrap();
+    let want = reference_export(
+        false,
+        &c.server.master,
+        &c.server.client_random,
+        &c.server.random,
+        b"EXPERIMENTAL e",
+        Some(b"c"),
+        24,
+    );
+    assert_eq!(got, want);
+}
+
+/// RFC 9846 section 7.5 written from the scripted server's own exporter secret (`tls13_peer::Alg`, no code of
+/// `src/exporter.rs` or the engine).
+fn server_export(a: Alg, exporter_secret: &[u8], label: &[u8], ctx: &[u8], n: usize) -> Vec<u8> {
+    let label = std::str::from_utf8(label).unwrap();
+    let per_label = a.derive(exporter_secret, label, &a.digest(b""));
+    a.label(&per_label, "exporter", &a.digest(ctx), n)
+}
+
+#[test]
+fn tls13_engine_exposes_the_exporter() {
+    for (suite, alg) in [(0x1301u16, Alg::S256), (0x1302, Alg::S384)] {
+        let (h, s, _) = full_connection(suite, ResumeConfig::off());
+        for (label, ctx, n) in [
+            (&b"EXPERIMENTAL tls13 engine"[..], &b""[..], 32usize),
+            (b"EXPERIMENTAL tls13 engine", b"context", 40),
+            (b"EXPERIMENTAL other", b"context", 100),
+        ] {
+            let got = h.export_keying_material(label, ctx, n).unwrap();
+            assert_eq!(got, server_export(alg, &s.exporter, label, ctx, n));
+        }
+        // The label and the context both matter.
+        let a = h
+            .export_keying_material(b"EXPERIMENTAL a", b"", 32)
+            .unwrap();
+        assert_ne!(
+            a,
+            h.export_keying_material(b"EXPERIMENTAL b", b"", 32)
+                .unwrap()
+        );
+        assert_ne!(
+            a,
+            h.export_keying_material(b"EXPERIMENTAL a", b"x", 32)
+                .unwrap()
+        );
+        // The exporter limits of src/exporter.rs apply through the engine.
+        assert!(
+            h.export_keying_material(b"client finished", b"", 32)
+                .is_err()
+        );
+        assert!(h.export_keying_material(b"EXPERIMENTAL a", b"", 0).is_err());
+        // The exporter secret is reachable only through the redacting secrets view.
+        let dbg = format!("{:?}", h.secrets());
+        assert!(!dbg.contains(&hex(&s.exporter)) && !dbg.contains(&format!("{:?}", s.exporter)));
+        assert_eq!(h.secrets().exporter_secret().unwrap(), s.exporter);
+    }
+
+    // Not before the handshake is complete, and not after it failed.
+    let mut h = Handshake::new(config(), inputs(), CountAuth::default()).unwrap();
+    assert!(
+        h.export_keying_material(b"EXPERIMENTAL a", b"", 32)
+            .is_err()
+    );
+    let _ = hello(&mut h);
+    h.abort(tlskit::Alert::InternalError);
+    assert!(
+        h.export_keying_material(b"EXPERIMENTAL a", b"", 32)
+            .is_err()
+    );
+    let (mut h, _, _) = full_connection(0x1301, ResumeConfig::off());
+    h.abort(tlskit::Alert::InternalError);
+    assert!(
+        h.export_keying_material(b"EXPERIMENTAL a", b"", 32)
+            .is_err()
+    );
+
+    // The Client over records exposes it too.
+    let rc = record_full(0x1301, ResumeConfig::off());
+    assert_eq!(
+        rc.c.export_keying_material(b"EXPERIMENTAL c", b"ctx", 24)
+            .unwrap(),
+        server_export(Alg::S256, &rc.s.exporter, b"EXPERIMENTAL c", b"ctx", 24)
+    );
+    // tls-exporter channel binding (RFC 9266) from the same secret.
+    assert_eq!(
+        rc.c.export_keying_material(b"EXPORTER-Channel-Binding", b"", 32)
+            .unwrap(),
+        Tls13Exporter::<Sha256>::new(&rc.s.exporter)
+            .unwrap()
+            .channel_binding()
+            .unwrap()
+    );
+}

@@ -53,7 +53,7 @@ use crate::auth::SignatureScheme;
 use crate::error::{Alert, Error, Result};
 use crate::hash::{Digest, Hash};
 use crate::record::{
-    ContentType, HandshakeBuffer as RecordHandshakeBuffer, MacAlg, Received, Tls12Protection,
+    ContentType, HandshakeBuffer as RecordHandshakeBuffer, Received, Tls12Protection,
     Tls12Receiver, Tls12Sender, Tls12WriteKeys,
 };
 use crate::rsa::RsaPrivateKey;
@@ -1178,27 +1178,13 @@ impl ServerHandshake {
 
 // ---- the server over the record layer ---------------------------------------------------------------------------
 
-const fn protection_of(bulk: Bulk) -> Tls12Protection {
+const fn protection_of(bulk: Bulk) -> Result<Tls12Protection> {
     match bulk {
-        Bulk::Aes128Gcm => Tls12Protection::AesGcm128,
-        Bulk::Aes256Gcm => Tls12Protection::AesGcm256,
-        Bulk::ChaCha20Poly1305 => Tls12Protection::ChaCha20Poly1305,
-        Bulk::Aes128CbcSha1 => Tls12Protection::AesCbcHmac {
-            aes_key_len: 16,
-            mac: MacAlg::Sha1,
-        },
-        Bulk::Aes256CbcSha1 => Tls12Protection::AesCbcHmac {
-            aes_key_len: 32,
-            mac: MacAlg::Sha1,
-        },
-        Bulk::Aes128CbcSha256 => Tls12Protection::AesCbcHmac {
-            aes_key_len: 16,
-            mac: MacAlg::Sha256,
-        },
-        Bulk::Aes256CbcSha384 => Tls12Protection::AesCbcHmac {
-            aes_key_len: 32,
-            mac: MacAlg::Sha384,
-        },
+        Bulk::Aes128Gcm => Ok(Tls12Protection::AesGcm128),
+        Bulk::Aes256Gcm => Ok(Tls12Protection::AesGcm256),
+        Bulk::ChaCha20Poly1305 => Ok(Tls12Protection::ChaCha20Poly1305),
+        // The test-peer server never selects a CBC suite (decision D2: the client side offers them).
+        _ => Err(Error::Unsupported("cbc suites in the tls 1.2 server")),
     }
 }
 
@@ -1208,8 +1194,8 @@ fn write_keys_of(keys: &TrafficKeys) -> Result<Tls12WriteKeys> {
         .params()
         .ok_or(Error::Invalid("unknown suite"))?;
     Tls12WriteKeys::new(
-        protection_of(params.bulk),
-        keys.mac_key(),
+        protection_of(params.bulk)?,
+        &[],
         keys.key(),
         keys.fixed_iv(),
     )

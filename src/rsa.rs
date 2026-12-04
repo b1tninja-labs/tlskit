@@ -264,7 +264,7 @@ impl RsaPublicKey {
         let em_len = em_bits.div_ceil(8);
         let em = m.to_be_bytes_padded(em_len).map_err(|_| BAD_SIGNATURE)?;
         // Steps 3 to 14 of EMSA-PSS-VERIFY.
-        if em_len < hlen + salt_len + 2 || em[em_len - 1] != 0xbc {
+        if em_len < hlen.saturating_add(salt_len).saturating_add(2) || em[em_len - 1] != 0xbc {
             return Err(BAD_SIGNATURE);
         }
         let (masked_db, rest) = em.split_at(em_len - hlen - 1);
