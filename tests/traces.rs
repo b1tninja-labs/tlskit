@@ -6,6 +6,8 @@
 #![allow(clippy::doc_markdown)]
 
 mod common;
+#[path = "common/rfc8448_resumption.rs"]
+mod rfc8448_resumption;
 
 use common::rfc8448_trace::{Block, COMPAT, HRR, SIMPLE};
 use common::{TestHasher, sha256, unhex};
@@ -667,6 +669,122 @@ fn rfc8448_records_through_the_client_byte_for_byte() {
     }
 }
 
+/// `HKDF`/`HMAC` chain of the PSK binder written out from RFC 9846 sections 4.3.11.2, 4.5.3 and 7.1 (not `resume`).
+fn ref_binder(psk: &[u8], truncated: &[u8]) -> Vec<u8> {
+    use tlskit::sha2::Sha256;
+    let early = tlskit::hkdf::extract::<Sha256>(&[0u8; 32], psk);
+    let mut bk = [0u8; 32];
+    tlskit::hkdf::expand_label::<Sha256>(early.as_bytes(), b"res binder", &sha256(b""), &mut bk)
+        .unwrap();
+    let mut fk = [0u8; 32];
+    tlskit::hkdf::expand_label::<Sha256>(&bk, b"finished", b"", &mut fk).unwrap();
+    tlskit::hmac::Hmac::<Sha256>::mac(&fk, &sha256(truncated))
+        .as_bytes()
+        .to_vec()
+}
+
+/// RFC 8448 section 4, as far as a client that never sends `early_data` (decision D5) can follow it. The published
+/// ClientHello carries an empty `early_data` extension, so every transcript hash from the binder on differs from ours;
+/// what does not depend on that extension is compared: our ClientHello up to the binders equals the trace's with the
+/// four octets of `early_data` and the two length fields adjusted, the identity and the obfuscated age are the trace's,
+/// the ServerHello of the trace is accepted, and the Early, Handshake and Main secrets (which come from the PSK and the
+/// ECDHE secret, not from the transcript) equal the trace's. The server's EncryptedExtensions, which carries
+/// `early_data`, is refused.
 #[test]
-#[ignore = "not implemented: rfc8448 resumption byte for byte"]
-fn rfc8448_resumption_byte_for_byte() {}
+fn rfc8448_resumption_byte_for_byte() {
+    use rfc8448_resumption as r;
+    use tlskit::resume::{KdfHash, NewSessionTicket, Ticket13};
+    use tlskit::tls13::ResumeConfig;
+
+    let trace_ch = unhex(r::RFC8448_RESUMPTION_CLIENT_HELLO);
+    assert_eq!(trace_ch.len(), 512);
+    // The ticket of section 3 (205-octet message), received 6 ms before the resumption.
+    let nst_msg = unhex(r::RFC8448_NST);
+    let nst = NewSessionTicket::decode(&nst_msg[4..]).unwrap();
+    let ticket = Ticket13::new(
+        &nst,
+        &unhex(r::RFC8448_RESUMPTION_SECRET),
+        KdfHash::Sha256,
+        0x1301,
+        "server",
+        1_000_000,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(ticket.psk(), unhex(r::RFC8448_PSK));
+    let mut cfg = trace_config(false, false, false);
+    cfg.extensions.push(ClientExtension::Raw {
+        typ: 21,
+        data: vec![0; 87],
+    });
+    let inp = ClientInputs {
+        random: arr32(&trace_ch[6..38]),
+        legacy_session_id: Vec::new(),
+        x25519_secret: Some(arr32(&unhex(r::CLIENT_X25519_PRIVATE))),
+        p256_secret: None,
+        p384_secret: None,
+    };
+    let mut h = Handshake::new_with_resumption(
+        cfg,
+        inp,
+        auth(),
+        ResumeConfig {
+            ticket: Some(ticket),
+            now_ms: 1_000_006,
+            store_tickets: true,
+        },
+    )
+    .expect("new");
+    let (level, ours) = sent(&mut h);
+    assert_eq!(level, Level::Initial);
+
+    // The trace's ClientHello without `early_data`: find the extension, drop its four octets, fix both lengths.
+    let mut expected = trace_ch[..477].to_vec();
+    let at = expected
+        .windows(4)
+        .position(|w| w == [0x00, 0x2a, 0x00, 0x00])
+        .expect("early_data");
+    assert_eq!(at, 137, "after the key_share extension");
+    expected.drain(at..at + 4);
+    // ClientHello: header (4), version (2), random (32), session id (1), suites (2 + 6), compression (2), then the
+    // two-octet extensions length at offset 49.
+    let hs_len = u32::from_be_bytes([0, expected[1], expected[2], expected[3]]) - 4;
+    expected[1..4].copy_from_slice(&hs_len.to_be_bytes()[1..]);
+    let ext_len = u16::from_be_bytes([expected[49], expected[50]]) - 4;
+    expected[49..51].copy_from_slice(&ext_len.to_be_bytes());
+    assert_eq!(ours.len(), 512 - 4);
+    assert_eq!(ours[..expected.len()], expected[..], "up to the binders");
+    // The tail is the binders list: 00 21 20 <binder>, ours over our own truncated message (a different transcript).
+    let tail = &ours[expected.len()..];
+    assert_eq!(tail[..3], [0x00, 0x21, 0x20]);
+    assert_eq!(tail[3..], ref_binder(&unhex(r::RFC8448_PSK), &expected)[..]);
+    assert_ne!(
+        tail[3..],
+        unhex(r::RFC8448_BINDER)[..],
+        "the trace's binder covers early_data"
+    );
+    // Identity and obfuscated age (6 ms + ticket_age_add) are the trace's.
+    assert_eq!(trace_ch[473..477], [0xfa, 0xd6, 0xaa, 0xcb]);
+    assert_eq!(expected[expected.len() - 4..], [0xfa, 0xd6, 0xaa, 0xcb]);
+    assert!(h.poll().is_none());
+
+    // The trace's ServerHello selects identity 0 with an x25519 share: accepted, resumed, and the secrets that do not
+    // depend on the transcript are the trace's.
+    h.handle_message(&unhex(r::SERVER_HELLO))
+        .expect("ServerHello");
+    assert!(h.is_resumed());
+    let s = h.secrets();
+    assert_eq!(s.early_secret().unwrap(), unhex(r::EARLY_SECRET));
+    assert_eq!(s.handshake_secret().unwrap(), unhex(r::HANDSHAKE_SECRET));
+    assert_eq!(s.master_secret().unwrap(), unhex(r::MASTER_SECRET));
+    assert_ne!(
+        s.client_handshake_traffic_secret().unwrap(),
+        unhex(r::CLIENT_HANDSHAKE_TRAFFIC_SECRET),
+        "the transcript differs by the early_data extension"
+    );
+    // The server's EncryptedExtensions of the trace carries early_data, which was not offered.
+    assert_eq!(
+        h.handle_message(&unhex(r::ENCRYPTED_EXTENSIONS)),
+        Err(tlskit::Error::Alert(tlskit::Alert::UnsupportedExtension))
+    );
+}

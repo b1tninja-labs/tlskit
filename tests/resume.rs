@@ -4,17 +4,34 @@
 //! `rfc_read` on 2026-12-04; the two errata on file for RFC 8448 concern the X25519 private keys and the DSA
 //! signature schemes, neither of which this file uses).
 //!
-//! `tls13_psk_resumption` and `tls12_session_resumption` stay ignored stubs: the rows need the handshake engines
-//! (fallback to a full handshake, the abbreviated flights). The pure pieces they will call are tested below under
-//! rows of their own.
+//! `tls13_psk_resumption` and `engines_use_resume_building_blocks` drive the TLS 1.3 client engine against the
+//! scripted server of `tests/common/psk_server.rs` (an independent reference for the binder, the resumed key schedule
+//! and the ticket PSK). `tls12_session_resumption` stays an ignored stub: it needs the TLS 1.2 abbreviated handshake.
+//! The pure pieces are tested below under rows of their own.
 
+#![allow(
+    clippy::doc_markdown,
+    clippy::too_many_lines,
+    clippy::many_single_char_names,
+    clippy::similar_names,
+    clippy::type_complexity
+)]
 mod common;
+#[path = "common/psk_server.rs"]
+mod psk_server;
 
+use common::tls13_peer::{Alg, ParsedClientHello, Server, fake_chain};
 use common::{hex, unhex};
+use psk_server::{
+    CountAuth, accept_psk, binder_ref, config, drain, early_secret, full_connection, hello, inputs,
+    new_session_ticket, parse, psk_params, read_all, record_full, resumed_flight, split_offer,
+    ticket_psk,
+};
 use tlskit::error::{Alert, Error};
 use tlskit::hash::Hash;
 use tlskit::hkdf;
 use tlskit::hmac::Hmac;
+use tlskit::record::ContentType;
 use tlskit::resume::{
     DecodedOfferedPsks, KdfHash, MAX_TICKET_LIFETIME_SECS, MemorySessionStore, NewSessionTicket,
     OfferedPsks, Policy12, PskIdentity, PskKeyExchangeMode, Secret, Session12, SessionStore,
@@ -23,6 +40,7 @@ use tlskit::resume::{
     resumption_binder_key, resumption_psk, verify_psk_binder,
 };
 use tlskit::sha2::{Sha256, Sha384};
+use tlskit::tls13::{Action, Client, ClientExtension, Handshake, ResumeConfig};
 
 /// RFC 8448 section 3, `NewSessionTicket` (205 octets).
 const RFC8448_NST: &str = "04 00 00 c9 00 00 00 1e fa d6 aa
@@ -112,18 +130,458 @@ fn psk_extension(ch: &[u8]) -> (usize, &[u8]) {
     found.expect("pre_shared_key present")
 }
 
-#[test]
-#[ignore = "not implemented: tls13 psk resumption"]
-fn tls13_psk_resumption() {}
+fn mk_ticket(
+    hash: KdfHash,
+    suite: u16,
+    nonce: &[u8],
+    ticket: &[u8],
+    lifetime: u32,
+    age_add: u32,
+    at: u64,
+) -> (Ticket13, Vec<u8>) {
+    let a = if hash == KdfHash::Sha256 {
+        Alg::S256
+    } else {
+        Alg::S384
+    };
+    let secret = vec![0x5a; a.len()];
+    let nst = NewSessionTicket {
+        lifetime,
+        age_add,
+        nonce: nonce.to_vec(),
+        ticket: ticket.to_vec(),
+    };
+    let t = Ticket13::new(&nst, &secret, hash, suite, "example.test", at)
+        .unwrap()
+        .unwrap();
+    let psk = a.label(&secret, "resumption", nonce, a.len());
+    assert_eq!(t.psk(), &psk[..]);
+    (t, psk)
+}
 
+fn rc(ticket: Ticket13, now_ms: u64) -> ResumeConfig {
+    ResumeConfig {
+        ticket: Some(ticket),
+        now_ms,
+        store_tickets: true,
+    }
+}
+
+/// A SHA-256 ticket received at 1 s, valid for an hour, and the PSK the server derives for it.
+fn ticket_a() -> (Ticket13, Vec<u8>) {
+    mk_ticket(
+        KdfHash::Sha256,
+        0x1301,
+        &[7, 7],
+        &[0xa1; 40],
+        3600,
+        0x0102_0304,
+        1_000,
+    )
+}
+
+/// A resumption ClientHello at `now_ms` against a scripted server of `suite` that has taken it.
+fn resumed(
+    t: Ticket13,
+    now_ms: u64,
+    suite: u16,
+) -> (Handshake<CountAuth>, Server, ParsedClientHello, Vec<u8>) {
+    let mut h =
+        Handshake::new_with_resumption(config(), inputs(), CountAuth::default(), rc(t, now_ms))
+            .unwrap();
+    let msg = hello(&mut h);
+    let mut s = Server::new(suite, 0x001d);
+    let ch = s.take_client_hello(&msg);
+    (h, s, ch, msg)
+}
+
+fn alert_of<T: std::fmt::Debug>(r: Result<T, Error>) -> Alert {
+    match r {
+        Err(Error::Alert(a)) => a,
+        other => panic!("expected an alert, got {other:?}"),
+    }
+}
+
+fn new_resumed(cfg: tlskit::tls13::Config, t: Ticket13) -> Result<Handshake<CountAuth>, Error> {
+    Handshake::new_with_resumption(cfg, inputs(), CountAuth::default(), rc(t, 2_000))
+}
+
+#[test]
+fn tls13_psk_resumption() {
+    // ---- NewSessionTicket in, tickets out.
+    let (mut h, mut s, cfin) = full_connection(
+        0x1301,
+        ResumeConfig {
+            ticket: None,
+            now_ms: 1_000,
+            store_tickets: true,
+        },
+    );
+    let psk_a = ticket_psk(&mut s, &cfin, &[7, 7]);
+    let psk_c = ticket_psk(&mut s, &cfin, &[]);
+    for m in [
+        new_session_ticket(3600, 0x0102_0304, &[7, 7], &[0xa1; 40], None),
+        new_session_ticket(0, 5, &[8], &[0xb1; 30], None),
+        new_session_ticket(7200, 0xffff_ff00, &[], &[0xc1; 33], Some(0x4000)),
+    ] {
+        h.handle_message(&m).unwrap();
+    }
+    assert!(drain(&mut h).is_empty());
+    let tickets = h.take_tickets();
+    assert_eq!(tickets.len(), 2, "the lifetime 0 ticket is discarded");
+    assert_eq!(tickets[0].identity(), [0xa1; 40]);
+    assert_eq!(tickets[0].psk(), &psk_a[..]);
+    assert_eq!(tickets[1].identity(), [0xc1; 33]);
+    assert_eq!(tickets[1].psk(), &psk_c[..]);
+    assert_eq!(tickets[1].suite(), 0x1301);
+    assert_eq!(tickets[1].server_name(), "example.test");
+    assert!(h.take_tickets().is_empty());
+    // A malformed NewSessionTicket is a decode_error even though tickets are kept.
+    assert_eq!(
+        alert_of(h.handle_message(&[4, 0, 0, 3, 0, 0, 0])),
+        Alert::DecodeError
+    );
+
+    // ---- off by default: no PSK offered, a NewSessionTicket is accepted and dropped.
+    let mut plain = Handshake::new(config(), inputs(), CountAuth::default()).unwrap();
+    let chm = hello(&mut plain);
+    assert!(parse(&chm).ext(41).is_none() && parse(&chm).ext(45).is_none());
+    let mut s0 = Server::new(0x1301, 0x001d);
+    let ch0 = s0.take_client_hello(&chm);
+    plain.handle_message(&s0.server_hello(&ch0)).unwrap();
+    for m in s0.flight(&fake_chain()) {
+        plain.handle_message(&m).unwrap();
+    }
+    plain
+        .handle_message(&new_session_ticket(3600, 1, &[1], &[9; 20], None))
+        .unwrap();
+    assert!(plain.take_tickets().is_empty());
+
+    // ---- the store: single use, keyed by server name, case-insensitive.
+    let mut store = MemorySessionStore::new(4, Policy12::default());
+    for t in tickets {
+        store.insert(t, 1_000);
+    }
+    let rc_c = ResumeConfig::from_store(&mut store, "EXAMPLE.test", 6_000);
+    assert_eq!(store.ticket_count(), 1, "the ticket left the store");
+    let t_c = rc_c.ticket.expect("a ticket");
+    assert_eq!(t_c.identity(), [0xc1; 33]);
+
+    // ---- resumption: the ClientHello.
+    let (mut h2, mut s2, ch, msg) = resumed(t_c, 6_000, 0x1301);
+    let (trunc, ids, binders) = split_offer(&msg, &ch);
+    assert_eq!(ids, [(vec![0xc1; 33], 5_000u32.wrapping_add(0xffff_ff00))]);
+    assert_eq!(binders, [binder_ref(Alg::S256, &psk_c, &[], &trunc)]);
+    assert_eq!(ch.ext(45), Some(&[1u8, 1][..]), "psk_dhe_ke only");
+    assert!(ch.ext(42).is_none(), "no early_data (decision D5)");
+    assert_eq!(ch.extensions.iter().filter(|(t, _)| *t == 41).count(), 1);
+    assert_ne!(binders[0], binder_ref(Alg::S256, &[0; 32], &[], &trunc));
+
+    // ---- resumption: the server accepts.
+    let sh = accept_psk(&mut s2, &ch, &psk_c);
+    h2.handle_message(&sh).unwrap();
+    assert!(h2.is_resumed());
+    assert_eq!(drain(&mut h2).len(), 2, "handshake read and write keys");
+    let sec = h2.secrets();
+    assert_eq!(sec.early_secret().unwrap(), early_secret(Alg::S256, &psk_c));
+    assert_eq!(sec.handshake_secret().unwrap(), s2.handshake_secret);
+    assert_eq!(sec.master_secret().unwrap(), s2.master_secret);
+    assert_eq!(sec.client_handshake_traffic_secret().unwrap(), s2.c_hs);
+    for m in resumed_flight(&mut s2) {
+        h2.handle_message(&m).unwrap();
+    }
+    let cfin2 = s2.expected_client_finished();
+    let acts = drain(&mut h2);
+    assert!(
+        acts.iter()
+            .any(|a| matches!(a, Action::SendHandshake { message, .. } if *message == cfin2))
+    );
+    assert!(acts.iter().any(|a| matches!(a, Action::Complete)));
+    assert!(h2.is_connected());
+    assert_eq!(h2.authenticator().calls, 0, "no certificate on resumption");
+    assert_eq!(h2.secrets().exporter_secret().unwrap(), s2.exporter);
+    // The resumed connection yields tickets of its own.
+    let psk_d = ticket_psk(&mut s2, &cfin2, &[3]);
+    h2.set_time_ms(9_000);
+    h2.handle_message(&new_session_ticket(600, 9, &[3], &[0xd1; 20], None))
+        .unwrap();
+    let d = h2.take_tickets();
+    assert_eq!((d.len(), d[0].psk()), (1, &psk_d[..]));
+
+    // ---- fallback: the server ignores the PSK and runs a full handshake.
+    let rc_a = ResumeConfig::from_store(&mut store, "example.test", 7_000);
+    assert_eq!(store.ticket_count(), 0);
+    let (mut h3, mut s3, ch3, msg3) = resumed(rc_a.ticket.unwrap(), 7_000, 0x1301);
+    let (trunc3, _, b3) = split_offer(&msg3, &ch3);
+    assert_eq!(b3, [binder_ref(Alg::S256, &psk_a, &[], &trunc3)]);
+    h3.handle_message(&s3.server_hello(&ch3)).unwrap();
+    assert!(!h3.is_resumed());
+    assert_eq!(
+        h3.secrets().early_secret().unwrap(),
+        Alg::S256.extract(&[], &[0; 32]),
+        "no PSK in the key schedule"
+    );
+    assert_eq!(
+        h3.secrets().handshake_secret().unwrap(),
+        s3.handshake_secret
+    );
+    for m in s3.flight(&fake_chain()) {
+        h3.handle_message(&m).unwrap();
+    }
+    assert!(h3.is_connected());
+    assert_eq!(
+        h3.authenticator().calls,
+        1,
+        "a full handshake authenticates"
+    );
+    // The store is empty now: the next connection offers nothing.
+    let rc_none = ResumeConfig::from_store(&mut store, "example.test", 8_000);
+    assert!(rc_none.ticket.is_none());
+    let mut h4 =
+        Handshake::new_with_resumption(config(), inputs(), CountAuth::default(), rc_none).unwrap();
+    let m4 = hello(&mut h4);
+    assert!(parse(&m4).ext(41).is_none() && parse(&m4).ext(45).is_none());
+
+    // ---- the server's answer is checked (RFC 9846 section 4.3.11).
+    let hs = |t: u64| resumed(ticket_a().0, t, 0x1301);
+    let psk_a = ticket_a().1;
+    let (mut h, s, ch, _) = hs(2_000);
+    let p = psk_params(&s, &ch, 1);
+    assert_eq!(
+        alert_of(h.handle_message(&p.encode())),
+        Alert::IllegalParameter,
+        "selected_identity out of range"
+    );
+    let (mut h, s, ch, _) = hs(2_000);
+    let mut p = psk_params(&s, &ch, 0);
+    p.extensions.retain(|(t, _)| *t != 51);
+    assert_eq!(
+        alert_of(h.handle_message(&p.encode())),
+        Alert::IllegalParameter,
+        "no key_share although only psk_dhe_ke was offered"
+    );
+    let (mut h, s, ch, _) = resumed(ticket_a().0, 2_000, 0x1302);
+    let p = psk_params(&s, &ch, 0);
+    assert_eq!(
+        alert_of(h.handle_message(&p.encode())),
+        Alert::IllegalParameter,
+        "a suite whose hash is not the PSK's"
+    );
+    let mut h = Handshake::new(config(), inputs(), CountAuth::default()).unwrap();
+    let m = hello(&mut h);
+    let mut s = Server::new(0x1301, 0x001d);
+    let ch = s.take_client_hello(&m);
+    assert_eq!(
+        alert_of(h.handle_message(&psk_params(&s, &ch, 0).encode())),
+        Alert::UnsupportedExtension,
+        "a selection when nothing was offered"
+    );
+    let accepted = || {
+        let (mut h, mut s, ch, _) = hs(2_000);
+        let sh = accept_psk(&mut s, &ch, &psk_a);
+        h.handle_message(&sh).unwrap();
+        (h, s)
+    };
+    let (mut h, mut s) = accepted();
+    let cert = s.certificate(&fake_chain());
+    assert_eq!(alert_of(h.handle_message(&cert)), Alert::UnexpectedMessage);
+    let (mut h, mut s) = accepted();
+    let ee = s.encrypted_extensions(&[(42, vec![])]);
+    assert_eq!(alert_of(h.handle_message(&ee)), Alert::UnsupportedExtension);
+    let (mut h, mut s) = accepted();
+    h.handle_message(&s.encrypted_extensions(&[])).unwrap();
+    let mut fin = s.finished();
+    fin[10] ^= 1;
+    assert_eq!(alert_of(h.handle_message(&fin)), Alert::DecryptError);
+    assert!(h.secrets().exporter_secret().is_none());
+    // A server that derived another PSK is caught at its Finished.
+    let (mut h, mut s, ch, _) = hs(2_000);
+    let sh = accept_psk(&mut s, &ch, &[9; 32]);
+    h.handle_message(&sh).unwrap();
+    h.handle_message(&s.encrypted_extensions(&[])).unwrap();
+    assert_eq!(
+        alert_of(h.handle_message(&s.finished())),
+        Alert::DecryptError
+    );
+
+    // ---- configuration: psk_ke is never offered, the name must match, an unusable ticket is not offered.
+    let mut c = config();
+    c.extensions
+        .push(ClientExtension::PskKeyExchangeModes(vec![0, 1]));
+    assert!(matches!(
+        new_resumed(c, ticket_a().0),
+        Err(Error::Invalid(_))
+    ));
+    let mut c = config();
+    c.extensions
+        .push(ClientExtension::PskKeyExchangeModes(vec![0]));
+    assert!(new_resumed(c, ticket_a().0).is_err());
+    let mut c = config();
+    c.server_name = Some("other.test".into());
+    assert!(new_resumed(c, ticket_a().0).is_err());
+    let mut c = config();
+    c.server_name = None;
+    assert!(new_resumed(c, ticket_a().0).is_err());
+    let mut c = config();
+    c.extensions
+        .insert(0, ClientExtension::PskKeyExchangeModes(vec![1]));
+    let mut hh = new_resumed(c, ticket_a().0).unwrap();
+    let chm = parse(&hello(&mut hh));
+    assert_eq!(chm.extensions[0].0, 45, "the caller's own entry is kept");
+    assert_eq!(chm.extensions.last().unwrap().0, 41);
+    assert_eq!(chm.extensions.iter().filter(|(t, _)| *t == 45).count(), 1);
+    // A ticket past its lifetime (3600 s after 1 s) is not offered, and a server that selects it is refused.
+    let (mut h, s, ch, _) = resumed(ticket_a().0, 1_000 + 3_600_001, 0x1301);
+    assert!(ch.ext(41).is_none());
+    assert_eq!(
+        alert_of(h.handle_message(&psk_params(&s, &ch, 0).encode())),
+        Alert::UnsupportedExtension
+    );
+    // A ticket whose hash no offered suite has is not offered either.
+    let (t384, _) = mk_ticket(KdfHash::Sha384, 0x1302, &[1], &[1; 16], 60, 1, 1_000);
+    let mut c = config();
+    c.cipher_suites = vec![tlskit::tls13::CipherSuite::AES_128_GCM_SHA256];
+    let mut hh = new_resumed(c, t384).unwrap();
+    assert!(parse(&hello(&mut hh)).ext(41).is_none());
+}
 #[test]
 #[ignore = "not implemented: tls12 session resumption"]
 fn tls12_session_resumption() {}
 
+/// ClientHello2 after a HelloRetryRequest: the binder transcript is message_hash(ClientHello1), the
+/// HelloRetryRequest and the truncated ClientHello2 (RFC 9846 section 4.3.11.2); the ticket age is recomputed, a PSK
+/// of another hash is dropped, and the client uses the SessionStore for received and offered tickets.
 #[test]
-#[ignore = "not implemented: engines use the resume building blocks"]
-fn engines_use_resume_building_blocks() {}
+fn engines_use_resume_building_blocks() {
+    // ---- HelloRetryRequest for secp256r1 with the PSK kept.
+    let (t, psk) = ticket_a();
+    let mut h = new_resumed_at(t, 6_000);
+    let m1 = hello(&mut h);
+    let mut s = Server::new(0x1301, 0x0017);
+    let ch1 = s.take_client_hello(&m1);
+    let (trunc1, ids1, b1) = split_offer(&m1, &ch1);
+    assert_eq!(ids1[0].1, 5_000 + 0x0102_0304);
+    assert_eq!(b1, [binder_ref(Alg::S256, &psk, &[], &trunc1)]);
+    let hrr = s.hello_retry_request(&ch1, Some(0x0017), None);
+    // The prefix the server hashes: message_hash(ClientHello1) then the HelloRetryRequest.
+    let prefix = s.transcript.clone();
+    assert_eq!(prefix[..4], [254, 0, 0, 32]);
+    assert_eq!(prefix.len(), 4 + 32 + hrr.len());
+    h.set_time_ms(6_250);
+    h.handle_message(&hrr).unwrap();
+    let m2 = hello(&mut h);
+    let ch2 = s.take_client_hello(&m2);
+    let (trunc2, ids2, b2) = split_offer(&m2, &ch2);
+    assert_eq!(ids2[0].0, vec![0xa1; 40]);
+    assert_eq!(ids2[0].1, 5_250 + 0x0102_0304, "the age is recomputed");
+    assert_eq!(b2, [binder_ref(Alg::S256, &psk, &prefix, &trunc2)]);
+    // Every other transcript choice gives another binder.
+    assert_ne!(b2, [binder_ref(Alg::S256, &psk, &[], &trunc2)]);
+    let naive = [m1.clone(), hrr.clone()].concat();
+    assert_ne!(b2, [binder_ref(Alg::S256, &psk, &naive, &trunc2)]);
+    assert_ne!(b2, b1);
+    assert!(ch2.ext(42).is_none() && ch2.ext(45) == Some(&[1u8, 1][..]));
+    assert_eq!(ch2.shares().len(), 1);
+    // The server accepts; its transcript (message_hash, HRR, ClientHello2, ServerHello) gives the client's keys.
+    let sh = accept_psk(&mut s, &ch2, &psk);
+    h.handle_message(&sh).unwrap();
+    assert!(h.is_resumed());
+    assert_eq!(
+        h.secrets().client_handshake_traffic_secret().unwrap(),
+        s.c_hs
+    );
+    for m in resumed_flight(&mut s) {
+        h.handle_message(&m).unwrap();
+    }
+    assert!(h.is_connected());
+    assert_eq!(h.authenticator().calls, 0);
+    assert_eq!(h.secrets().master_secret().unwrap(), s.master_secret);
+    assert_eq!(h.secrets().exporter_secret().unwrap(), s.exporter);
+    let cfin = s.expected_client_finished();
+    assert!(
+        drain(&mut h)
+            .iter()
+            .any(|a| matches!(a, Action::SendHandshake { message, .. } if *message == cfin))
+    );
 
+    // ---- a HelloRetryRequest that chooses a SHA-384 suite: the SHA-256 PSK is dropped, then a full handshake.
+    let mut h = new_resumed_at(ticket_a().0, 6_000);
+    let m1 = hello(&mut h);
+    let mut s = Server::new(0x1302, 0x0017);
+    let ch1 = s.take_client_hello(&m1);
+    assert!(ch1.ext(41).is_some());
+    h.handle_message(&s.hello_retry_request(&ch1, Some(0x0017), None))
+        .unwrap();
+    let ch2 = s.take_client_hello(&hello(&mut h));
+    assert!(ch2.ext(41).is_none(), "the SHA-256 PSK is removed");
+    assert_eq!(ch2.ext(45), Some(&[1u8, 1][..]), "the modes stay");
+    h.handle_message(&s.server_hello(&ch2)).unwrap();
+    assert!(!h.is_resumed());
+    for m in s.flight(&fake_chain()) {
+        h.handle_message(&m).unwrap();
+    }
+    assert!(h.is_connected());
+    assert_eq!(h.authenticator().calls, 1);
+    assert_eq!(h.secrets().exporter_secret().unwrap(), s.exporter);
+    // A server that selects the dropped PSK anyway is refused.
+    let mut bad = new_resumed_at(ticket_a().0, 6_000);
+    let mb = hello(&mut bad);
+    let mut sb = Server::new(0x1302, 0x0017);
+    let chb = sb.take_client_hello(&mb);
+    bad.handle_message(&sb.hello_retry_request(&chb, Some(0x0017), None))
+        .unwrap();
+    let chb2 = sb.take_client_hello(&hello(&mut bad));
+    assert_eq!(
+        alert_of(bad.handle_message(&psk_params(&sb, &chb2, 0).encode())),
+        Alert::IllegalParameter
+    );
+
+    // ---- the Client over records stores the NewSessionTicket and offers it again from the store.
+    let mut rcn = record_full(
+        0x1301,
+        ResumeConfig {
+            ticket: None,
+            now_ms: 0,
+            store_tickets: true,
+        },
+    );
+    let psk = ticket_psk(&mut rcn.s, &rcn.cfin, &[4, 2]);
+    let mut out = Vec::new();
+    rcn.tx
+        .write(
+            ContentType::Handshake,
+            &new_session_ticket(3600, 77, &[4, 2], &[0xee; 24], None),
+            &mut out,
+        )
+        .unwrap();
+    rcn.c.handle_input_at(&out, 2_000).unwrap();
+    let mut store = MemorySessionStore::new(2, Policy12::default());
+    assert_eq!(rcn.c.store_tickets(&mut store, 2_000), 1);
+    assert_eq!(rcn.c.store_tickets(&mut store, 2_000), 0);
+    assert_eq!(store.ticket_count(), 1);
+    let mut c2 = Client::new_with_resumption(
+        config(),
+        inputs(),
+        CountAuth::default(),
+        ResumeConfig::from_store(&mut store, "example.test", 3_500),
+    )
+    .unwrap();
+    assert_eq!(store.ticket_count(), 0, "single use");
+    let recs = read_all(&mut tlskit::record::Tls13Receiver::new(), &c2.take_output());
+    let ch = parse(&recs[0].1);
+    let (trunc, ids, b) = split_offer(&recs[0].1, &ch);
+    assert_eq!(ids, [(vec![0xee; 24], 1_500 + 77)]);
+    assert_eq!(b, [binder_ref(Alg::S256, &psk, &[], &trunc)]);
+    assert!(
+        ResumeConfig::from_store(&mut store, "example.test", 3_600)
+            .ticket
+            .is_none()
+    );
+}
+
+fn new_resumed_at(t: Ticket13, now_ms: u64) -> Handshake<CountAuth> {
+    Handshake::new_with_resumption(config(), inputs(), CountAuth::default(), rc(t, now_ms)).unwrap()
+}
 #[test]
 fn tls13_new_session_ticket_storage() {
     let n = nst();

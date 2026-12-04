@@ -68,6 +68,7 @@ pub mod tls13;
 mod tls13_client;
 mod tls13_keys;
 mod tls13_msg;
+mod tls13_resume;
 mod weier;
 pub mod wire;
 pub mod x25519;
