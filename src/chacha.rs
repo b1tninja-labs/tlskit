@@ -88,6 +88,72 @@ pub fn chacha20_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64
     out
 }
 
+/// Four independent 32-bit words, operated on together: each operation is four independent word operations, which
+/// the compiler can issue as one 128-bit vector instruction. Plain safe integer code, constant time like the scalar
+/// form.
+#[derive(Clone, Copy)]
+struct W4([u32; 4]);
+
+impl W4 {
+    #[inline]
+    const fn splat(x: u32) -> Self {
+        Self([x; 4])
+    }
+    #[inline]
+    fn add(self, o: Self) -> Self {
+        Self(core::array::from_fn(|i| self.0[i].wrapping_add(o.0[i])))
+    }
+    #[inline]
+    fn xor_rotl(self, o: Self, n: u32) -> Self {
+        Self(core::array::from_fn(|i| {
+            (self.0[i] ^ o.0[i]).rotate_left(n)
+        }))
+    }
+}
+
+#[inline]
+#[allow(clippy::many_single_char_names)] // a, b, c, d are the names RFC 8439 section 2.1 uses
+fn quarter_round4(s: &mut [W4; 16], a: usize, b: usize, c: usize, d: usize) {
+    s[a] = s[a].add(s[b]);
+    s[d] = s[d].xor_rotl(s[a], 16);
+    s[c] = s[c].add(s[d]);
+    s[b] = s[b].xor_rotl(s[c], 12);
+    s[a] = s[a].add(s[b]);
+    s[d] = s[d].xor_rotl(s[a], 8);
+    s[c] = s[c].add(s[d]);
+    s[b] = s[b].xor_rotl(s[c], 7);
+}
+
+/// Four consecutive keystream blocks (counters `counter` to `counter + 3`, wrapping) in 256 bytes: the block
+/// function of [`chacha20_block`] with each state word held for the four blocks at once.
+fn keystream4(init: &[u32; 16], counter: u32, out: &mut [u8; 256]) {
+    let lanes = W4([
+        counter,
+        counter.wrapping_add(1),
+        counter.wrapping_add(2),
+        counter.wrapping_add(3),
+    ]);
+    let mut start: [W4; 16] = core::array::from_fn(|i| W4::splat(init[i]));
+    start[12] = lanes;
+    let mut s = start;
+    for _ in 0..10 {
+        quarter_round4(&mut s, 0, 4, 8, 12);
+        quarter_round4(&mut s, 1, 5, 9, 13);
+        quarter_round4(&mut s, 2, 6, 10, 14);
+        quarter_round4(&mut s, 3, 7, 11, 15);
+        quarter_round4(&mut s, 0, 5, 10, 15);
+        quarter_round4(&mut s, 1, 6, 11, 12);
+        quarter_round4(&mut s, 2, 7, 8, 13);
+        quarter_round4(&mut s, 3, 4, 9, 14);
+    }
+    for (i, (word, first)) in s.iter().zip(&start).enumerate() {
+        let sum = word.add(*first);
+        for (j, v) in sum.0.iter().enumerate() {
+            out[64 * j + 4 * i..64 * j + 4 * i + 4].copy_from_slice(&v.to_le_bytes());
+        }
+    }
+}
+
 /// XORs the `ChaCha20` keystream starting at block `counter` into `buf` (RFC 8439 section 2.4): encryption and
 /// decryption are the same operation.
 ///
@@ -104,8 +170,23 @@ pub fn chacha20_xor(
     if blocks > u64::from(u32::MAX) - u64::from(counter) + 1 {
         return Err(Error::TooLong("ChaCha20 block counter would wrap"));
     }
+    let init = initial_state(key, counter, nonce);
     let mut ctr = counter;
-    for chunk in buf.chunks_mut(64) {
+    let mut rest = buf;
+    // Four blocks per call while more than two blocks remain, then single blocks.
+    while rest.len() > 128 {
+        let take = rest.len().min(256);
+        let (chunk, tail) = rest.split_at_mut(take);
+        let mut ks = [0u8; 256];
+        keystream4(&init, ctr, &mut ks);
+        for (b, k) in chunk.iter_mut().zip(&ks) {
+            *b ^= k;
+        }
+        ct::zeroize(&mut ks);
+        ctr = ctr.wrapping_add(4);
+        rest = tail;
+    }
+    for chunk in rest.chunks_mut(64) {
         let mut ks = chacha20_block(key, ctr, nonce);
         for (b, k) in chunk.iter_mut().zip(&ks) {
             *b ^= k;
