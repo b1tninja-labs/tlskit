@@ -194,7 +194,6 @@ FIPS 197 (sha256 `2e94fd7b8805c45b353ff45841c6f9cd931e6cf7a76be20e787e6463ba999b
   `(N octets)` length asserted: `tests/common/rfc8448_trace.rs`. See `docs/notes/oracles.md`.
 - Not read: RFC 9846 §5.2 to §5.5 (the record layer's), §8, Appendix B.3, C, D, E.1 to E.3 and E.5; RFC 7685 (padding extension: its
   wire form is the extension_data of zero octets, as seen in the RFC 8448 trace; the RFC itself was not read), RFC 8448 §4 and §6.
-=======
 ## Record layer (`record`, branch `record`; reading record in `docs/notes/record.md`)
 
 DTLS 1.2 is RFC 6347, obsolete by RFC 9147, which specifies **DTLS 1.3 only**: no current document restates DTLS 1.2, so the
