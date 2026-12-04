@@ -46,6 +46,8 @@ pub struct Client<A: Authenticator> {
     hb: HandshakeBuffer,
     input: Vec<u8>,
     output: Vec<u8>,
+    /// Lengths of the flights already delimited at the front of `output` (see [`Client::take_flight`]).
+    flights: VecDeque<usize>,
     events: VecDeque<Event>,
     stage: Stage,
     complete: bool,
@@ -92,12 +94,14 @@ impl<A: Authenticator> Client<A> {
             hb: HandshakeBuffer::new(),
             input: Vec::new(),
             output: Vec::new(),
+            flights: VecDeque::new(),
             events: VecDeque::new(),
             stage: Stage::Start,
             complete: false,
             dead: false,
         };
         c.pump()?;
+        c.end_flight();
         Ok(c)
     }
 
@@ -163,9 +167,28 @@ impl<A: Authenticator> Client<A> {
         self.dead
     }
 
-    /// The octets to send to the peer since the last call.
+    /// The octets to send to the peer since the last call: every flight queued so far, concatenated.
     pub fn take_output(&mut self) -> Vec<u8> {
+        self.flights.clear();
         core::mem::take(&mut self.output)
+    }
+
+    /// The oldest queued flight as one contiguous buffer, or `None` when nothing is queued.
+    ///
+    /// A flight is what one call ([`Client::new`], [`Client::handle_input`], [`Client::send_application_data`] or
+    /// [`Client::close`]) queued. The client's last handshake flight (the compatibility `ChangeCipherSpec` when
+    /// enabled, then `Finished`) is one buffer. [`Client::take_output`] still returns everything queued.
+    pub fn take_flight(&mut self) -> Option<Vec<u8>> {
+        let n = self.flights.pop_front()?;
+        Some(self.output.drain(..n).collect())
+    }
+
+    /// Delimits the octets queued since the last flight as one flight.
+    fn end_flight(&mut self) {
+        let sealed: usize = self.flights.iter().sum();
+        if self.output.len() > sealed {
+            self.flights.push_back(self.output.len() - sealed);
+        }
     }
 
     /// The next event, or `None`.
@@ -180,6 +203,12 @@ impl<A: Authenticator> Client<A> {
     /// `Error::Alert(a)`: the connection is over. For a locally detected error the alert record is already in
     /// [`Client::take_output`]; for an alert received from the peer ([`Event::AlertReceived`]) nothing is sent.
     pub fn handle_input(&mut self, data: &[u8]) -> Result<()> {
+        let r = self.handle_input_inner(data);
+        self.end_flight();
+        r
+    }
+
+    fn handle_input_inner(&mut self, data: &[u8]) -> Result<()> {
         if self.dead {
             return Err(Error::Alert(Alert::UnexpectedMessage));
         }
@@ -379,8 +408,12 @@ impl<A: Authenticator> Client<A> {
         self.complete
     }
 
-    /// Sends application data (fragmented into records as needed). A key update is sent first when the record
-    /// layer asks for one.
+    /// Sends application data. A write of at most [`crate::record::MAX_PLAINTEXT_LEN`] (2^14) octets is exactly
+    /// one record: no padding, no splitting, no coalescing with an earlier write. A longer write is cut into
+    /// records of that size, the last one shorter. An empty write queues nothing (RFC 9846 section 5.1 only
+    /// permits zero-length application data records). The one exception to "one record" is the `KeyUpdate`
+    /// record sent first when the record layer asks for one (near the key usage limit). Each call is one flight
+    /// for [`Client::take_flight`].
     ///
     /// # Errors
     ///
@@ -389,17 +422,24 @@ impl<A: Authenticator> Client<A> {
         if !self.is_connected() {
             return Err(Error::Invalid("connection not open"));
         }
+        if data.is_empty() {
+            return Ok(());
+        }
         if self.tx.needs_key_update() {
             self.hs.key_update(false)?;
             self.pump()?;
         }
-        self.tx
-            .write(ContentType::ApplicationData, data, &mut self.output)
+        let r = self
+            .tx
+            .write(ContentType::ApplicationData, data, &mut self.output);
+        self.end_flight();
+        r
     }
 
     /// Closes the write side with `close_notify`.
     pub fn close(&mut self) {
         self.hs.close();
         let _ = self.pump();
+        self.end_flight();
     }
 }
