@@ -92,3 +92,13 @@ otherwise. Calls issued in parallel errored where the same call alone worked; `r
   RFC 8448 §3, §6 and §7 signatures and self-signed round trips. Bignum known answers were generated with Python
   integers once, outside the repository; they are not published vectors.
 - Constant-time behaviour of the secret ladder is by construction, not measured; there is no blinding and no CRT.
+
+## Elliptic curves (merge of `ec`, 2026-12-04)
+
+- Read through `primarysource`: RFC 7748 §5.2, §6.1; RFC 6979 A.2.5, A.2.6; RFC 5903 §8; RFC 8448 §3, §5 key shares.
+  SP 800-186 §3.2.1.3 and §3.2.1.4 and FIPS 186-5 were read as text files under `D:/reference/nist/corpus` because
+  the `nist_*` tools errored: no `cite:` line; re-run `nist_cite` later and paste it.
+- Unread: X.690 §8.3 and §10.1 (the `itu` index is at schema version 1 and the tool wants 2: a human must run
+  `primarysource itu index X.690#2021-02`), RFC 3279 and RFC 5480 ECDSA sections, SEC 1. The strict-DER row says so.
+- From memory, validated only by tests: Renes-Costello-Batina formulas, X25519 low-order points. See `docs/notes/oracles.md`.
+- Not built: compressed points, P-521, X448, SPKI parsing, blinding, A.2.1 key generation with extra bits.
