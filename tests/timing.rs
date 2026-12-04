@@ -2,6 +2,8 @@
 //! a few constant-time claims of the crate are not grossly violated on this machine and compiler. They do NOT
 //! prove constant time: a ratio near 1.0 on a noisy machine is weak evidence, and a few microseconds of leak
 //! per call would not show up here. No ROADMAP row names these tests (see `docs/notes/secret-flow.md`).
+//! The statistical harness (Welch t-test, cropping, noise baseline, positive control, mutation-checked) is
+//! `tests/constant_time.rs`; its results are in `docs/notes/constant-time.md`.
 //!
 //! Run on a quiet machine, in release mode, one thread: `cargo test --release --test timing -- --ignored --nocapture --test-threads=1`.
 //!
@@ -14,8 +16,11 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use tlskit::aead::Aead;
+use tlskit::chacha::ChaCha20Poly1305;
 use tlskit::gcm::Aes128Gcm;
-use tlskit::{ct, x25519};
+use tlskit::hmac::Hmac;
+use tlskit::sha2::Sha256;
+use tlskit::{ct, p256, x25519};
 
 /// Nanoseconds per call of `f`, over `batch` calls.
 fn per_call_ns(batch: u32, f: &mut dyn FnMut()) -> f64 {
@@ -158,4 +163,86 @@ fn timing_gcm_tag_mismatch_position() {
         &mut || open(black_box(&late)),
     );
     assert!(LOOSE.contains(&q), "GCM tag position ratio {q:.3}");
+}
+
+#[test]
+#[ignore = "timing smoke test, run on a quiet machine: cargo test --release -- --ignored"]
+fn timing_chacha_tag_mismatch_position() {
+    let aead = ChaCha20Poly1305::new(&[9u8; 32]).expect("key length");
+    let nonce = [1u8; 12];
+    let aad = [2u8; 13];
+    let mut sealed = [9u8; 64];
+    let mut tag = [0u8; 16];
+    aead.seal_detached(&nonce, &aad, &mut sealed, &mut tag)
+        .expect("seal");
+    let mut early = tag;
+    early[0] ^= 1;
+    let mut late = tag;
+    late[15] ^= 1;
+    let open = |t: &[u8; 16]| {
+        let mut buf = sealed;
+        let r = aead.open_detached(&nonce, &aad, &mut buf, t);
+        assert!(r.is_err(), "a flipped tag must be refused");
+    };
+    let q = ratio(
+        "ChaCha20-Poly1305 open, tag mismatch in first/last octet",
+        41,
+        200,
+        &mut || open(black_box(&early)),
+        &mut || open(black_box(&late)),
+    );
+    assert!(LOOSE.contains(&q), "ChaCha tag position ratio {q:.3}");
+}
+
+#[test]
+#[ignore = "timing smoke test, run on a quiet machine: cargo test --release -- --ignored"]
+fn timing_hmac_verify_mismatch_position() {
+    let key = [3u8; 32];
+    let msg = [4u8; 100];
+    let tag = Hmac::<Sha256>::mac(&key, &msg);
+    let mut early = tag.as_bytes().to_vec();
+    early[0] ^= 1;
+    let mut late = tag.as_bytes().to_vec();
+    late[31] ^= 1;
+    let verify = |t: &[u8]| {
+        let mut m = Hmac::<Sha256>::new(&key);
+        m.update(&msg);
+        assert!(!m.verify(t), "a flipped tag must be refused");
+    };
+    let q = ratio(
+        "HMAC-SHA-256 verify, expected wrong in first/last octet",
+        41,
+        200,
+        &mut || verify(black_box(&early)),
+        &mut || verify(black_box(&late)),
+    );
+    assert!(LOOSE.contains(&q), "HMAC verify position ratio {q:.3}");
+}
+
+#[test]
+#[ignore = "timing smoke test, run on a quiet machine: cargo test --release -- --ignored"]
+fn timing_p256_ecdh_scalar_size() {
+    // A scalar of 32 bits against a full-width one: a multiplier that skipped leading zero windows or zero
+    // digits would be much faster on the first.
+    let mut small = [0u8; 32];
+    small[28..].copy_from_slice(&[0x01, 0x23, 0x45, 0x67]);
+    let mut big = [0x5au8; 32];
+    big[0] = 0x4f;
+    let small = p256::SecretKey::from_bytes(&small).expect("scalar");
+    let big = p256::SecretKey::from_bytes(&big).expect("scalar");
+    let peer = p256::SecretKey::from_bytes(&[0x11u8; 32])
+        .expect("scalar")
+        .public_key();
+    let q = ratio(
+        "P-256 ecdh, 32-bit against full-width scalar",
+        21,
+        8,
+        &mut || {
+            black_box(p256::ecdh(black_box(&small), black_box(&peer)).expect("ecdh"));
+        },
+        &mut || {
+            black_box(p256::ecdh(black_box(&big), black_box(&peer)).expect("ecdh"));
+        },
+    );
+    assert!(LOOSE.contains(&q), "P-256 scalar size ratio {q:.3}");
 }
