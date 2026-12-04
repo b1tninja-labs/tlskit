@@ -47,6 +47,8 @@ kept in step with the directory:
 - `roadmap-rows.md`: the matrix check `tests/roadmap_rows.rs` and the rules it enforces.
 - `record.md`: the record layer (TLS 1.2, TLS 1.3, DTLS 1.2): sources read, vectors, the CBC side-channel statement and the API for the handshake engines (`record`).
 - `audit-aead.md`: the mutation audit of `aes`, `cbc`, `gcm`, `chacha` and `aead`, mutant to test (`tests/audit_aead.rs`).
+- `wycheproof.md`: the Project Wycheproof vectors (`tests/wycheproof.rs`, `tests/data/wycheproof/`): provenance, what was subset, the decision for each `acceptable` case, mutation checks.
+- `c2sp-survey.md`: what C2SP publishes (specifications, Wycheproof, CCTV, x509-limbo) and which of it suits a `primarysource` corpus.
 
 ## Adding a module
 

@@ -31,3 +31,12 @@ and H is 16 octets. No Python output is used as a value. Mutations tried: AAD bi
 one tag octet changed in the data file (fails 17.3). RFC 7714 errata 4938 and 7858 do not touch these vectors (7858 corrects
 the packet in the §17 introduction; every §17 example already uses the corrected packet).
 | `tests/exporter.rs` `ref_prf`, `ref_expand_label` | TLS 1.2 and 1.3 exporter outputs (no RFC publishes one; RFC 8448 has none) | reference computed in the test from the RFC formulas over `Hmac` only, independent of `exporter`, `prf` and `hkdf`; input secret from RFC 8448 §3 | self-computed oracle; row says so |
+
+## Project Wycheproof (added 2026-12-04)
+
+`tests/data/wycheproof/*.txt` (27 files, 5,586 cases): published vectors from a third-party corpus
+(<https://github.com/C2SP/wycheproof>, Apache-2.0, commit `c0cfeee0654850a5f407628a00381e6e685227cd`), transcribed by script, provenance
+recorded. The script (`D:\reference\c2sp\wycheproof\convert.py`, SHA-256 `97e4169bf502fdde3d02f7f3984005dfcccaa7475d02f6066ad1dbf23da1332d`) is
+standard-library Python run once outside the repository; no value is computed by it, every hex string is copied from the JSON.
+The first line of each data file names its source file and that file's SHA-256, every case keeps its upstream `tcId`, and the
+tests read the files with `std` only. Not a specification vector and not an interoperability claim: see `docs/notes/wycheproof.md`.
