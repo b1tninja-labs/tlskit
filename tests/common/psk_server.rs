@@ -206,6 +206,14 @@ pub fn full_connection(suite: u16, rc: ResumeConfig) -> (Handshake<CountAuth>, S
     (h, s, cfin)
 }
 
+/// A receiver for what a client sends: its first record may carry the `0x0301` an initial `ClientHello` is allowed
+/// (RFC 9846 section 5.1), which only a server-side reader accepts under the strict record version policy.
+pub fn client_rx() -> Tls13Receiver {
+    let mut rx = Tls13Receiver::new();
+    rx.set_endpoint(tlskit::record::Endpoint::Server);
+    rx
+}
+
 pub fn read_all(rx: &mut Tls13Receiver, mut input: &[u8]) -> Vec<(ContentType, Vec<u8>)> {
     let mut out = Vec::new();
     while !input.is_empty() {
@@ -229,7 +237,7 @@ pub struct RecConn {
 pub fn record_full(suite: u16, rc: ResumeConfig) -> RecConn {
     let mut c = Client::new_with_resumption(config(), inputs(), CountAuth::default(), rc).unwrap();
     let out = c.take_output();
-    let recs = read_all(&mut Tls13Receiver::new(), &out);
+    let recs = read_all(&mut client_rx(), &out);
     let mut s = Server::new(suite, 0x001d);
     let ch = s.take_client_hello(&recs[0].1);
     let st = Tls13Suite::from_code(suite).unwrap();

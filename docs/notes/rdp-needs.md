@@ -92,3 +92,32 @@ application data MAY be sent); the sections were not read in full. Nothing else 
   (`one_write_is_one_record`); (4) a flight boundary after the TLS 1.3 compatibility ChangeCipherSpec (all three);
   (5) TLS 1.2 `handle_input` discards the rest of the buffer once established (`input_split_at_every_octet`);
   (6) TLS 1.3 `Action::Complete` clears the input buffer (`input_split_at_every_octet`).
+
+## DTLS rows (N15, N16, N17), built 2026-12-04
+
+Sources read through `rfc_read`: RFC 6347 section 4.1.1 (records fit one datagram, several records may share one, the
+first octet of a datagram starts a record, records may not span datagrams; `cite: RFC 6347 section 4.1.1`) and section
+4.1.2.7 (invalid records SHOULD be silently discarded; `cite: RFC 6347 section 4.1.2.7`), RFC 6347 obsolete by RFC
+9147 (DTLS 1.3 only). Not read again: section 4.2.4.1 (see `dtls-timer.md`). The 1132 to 1232 range is from
+[MS-RDPEUDP] 3.1.1.3 as recorded above.
+
+- Engine: `dtls::Config::timer` is validated in `Client::new` (new `validate_timer`); `Client::take_datagrams()` added.
+  The pmtu setting, packing and handshake fragmentation already existed (`dtls::path_mtu_and_record_size`); the new test
+  adds a 6 kB chain, the RDP limits and the lossy simulator.
+- Decision: a datagram that holds one cut record yields no error even if earlier records in it were fine; the earlier
+  ones are processed, the cut one is discarded (RFC 6347 section 4.1.2.7 "SHOULD"). Merged datagrams are
+  indistinguishable from a datagram of several records and are processed record by record.
+- Mutations (each applied alone, only the `rdp_needs` binary unless noted, watched failing, reverted):
+
+| Mutation | Failed |
+|---|---|
+| pmtu not passed to the record layer | fits_1132 |
+| packing ignores the pmtu | fits_1132 (at pmtu 150) |
+| handshake fragments 200 octets longer than the room | not caught by `rdp_needs` (the client's own messages are small); caught by `dtls::path_mtu_and_record_size` |
+| no zero `initial_ms` check; no ceiling-below-initial check; no zero-count check | retransmit_timeouts_are_settings (each) |
+| `Config::timer` ignored (defaults used) | retransmit_timeouts_are_settings |
+| `take_datagrams` returns one item | output_is_one_datagram_per_item |
+| only the first record of a datagram processed | fits_1132, output_is_one_datagram_per_item |
+| cut datagram is an error | output_is_one_datagram_per_item |
+
+Unverified: what a Windows peer does with a merged or cut RDP-UDP payload; the DTLS version Windows speaks (O3).

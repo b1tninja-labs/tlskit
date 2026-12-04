@@ -14,8 +14,8 @@ use alloc::vec::Vec;
 
 use crate::error::{Error, Result};
 use crate::record::{
-    ContentType, DTLS_HEADER_LEN, DTLS12_VERSION, Entropy, MAX_PLAINTEXT_LEN,
-    TLS12_MAX_CIPHERTEXT_LEN,
+    ContentType, DTLS_HEADER_LEN, DTLS12_VERSION, Entropy, MAX_PLAINTEXT_LEN, RecordVersionPolicy,
+    TLS12_MAX_CIPHERTEXT_LEN, dtls_version_accepted,
 };
 use crate::record_tls12::{Tls12Cipher, Tls12WriteKeys, entropy_ref};
 
@@ -483,6 +483,8 @@ pub enum DiscardReason {
     StaleEpoch,
     /// A fragment longer than the limit.
     Overflow,
+    /// The version field is not one the [`RecordVersionPolicy`] allows in this epoch.
+    BadVersion,
     /// A duplicate sequence number.
     Replay,
     /// A sequence number left of the replay window.
@@ -509,6 +511,8 @@ pub struct DatagramOutput {
 pub struct DtlsReceiver {
     epochs: Vec<RxEpoch>,
     window_size: usize,
+    policy: RecordVersionPolicy,
+    negotiated: bool,
 }
 
 impl core::fmt::Debug for DtlsReceiver {
@@ -536,7 +540,30 @@ impl DtlsReceiver {
                 window: ReplayWindow::new(),
             }],
             window_size: 64,
+            policy: RecordVersionPolicy::Strict,
+            negotiated: false,
         }
+    }
+
+    /// Chooses how the record version field is checked (default [`RecordVersionPolicy::Strict`]; additive: an
+    /// engine that never calls this gets the default). A record with a refused version is discarded with
+    /// [`DiscardReason::BadVersion`], silently, as RFC 6347 section 4.1.2.7 has it for any invalid record.
+    pub fn set_version_policy(&mut self, policy: RecordVersionPolicy) {
+        self.policy = policy;
+    }
+
+    /// The version policy in force.
+    #[must_use]
+    pub const fn version_policy(&self) -> RecordVersionPolicy {
+        self.policy
+    }
+
+    /// The engine calls this once the peer's hello (`ServerHello` for a client, `ClientHello` for a server) was
+    /// processed: epoch 0 records then need `{254,253}` too under [`RecordVersionPolicy::Strict`]. An engine that
+    /// never calls it keeps accepting `{254,255}` in epoch 0, which is the safe choice for retransmitted first
+    /// flights.
+    pub fn set_version_negotiated(&mut self) {
+        self.negotiated = true;
     }
 
     /// A receiver whose replay windows hold `size` records.
@@ -553,6 +580,8 @@ impl DtlsReceiver {
                 window,
             }],
             window_size: size,
+            policy: RecordVersionPolicy::Strict,
+            negotiated: false,
         })
     }
 
@@ -620,6 +649,9 @@ impl DtlsReceiver {
         fragment: &[u8],
     ) -> core::result::Result<DtlsReceived, DiscardReason> {
         let newest = self.current_epoch();
+        if !dtls_version_accepted(self.policy, h.epoch, self.negotiated, h.version) {
+            return Err(DiscardReason::BadVersion);
+        }
         let Some(e) = self.epochs.iter_mut().find(|e| e.epoch == h.epoch) else {
             return Err(if h.epoch > newest {
                 DiscardReason::FutureEpoch
@@ -635,11 +667,15 @@ impl DtlsReceiver {
         if fragment.len() > limit {
             return Err(DiscardReason::Overflow);
         }
+        if e.cipher.is_none() && h.content_type == ContentType::ApplicationData {
+            return Err(DiscardReason::Malformed);
+        }
         match e.window.check(h.sequence) {
             ReplayCheck::Fresh => {}
             ReplayCheck::Duplicate => return Err(DiscardReason::Replay),
             ReplayCheck::TooOld => return Err(DiscardReason::TooOld),
         }
+        // RFC 5246 section 6.2.1 (inherited by DTLS 1.2): no zero-length Handshake, Alert or ChangeCipherSpec fragment.
         let data = match &e.cipher {
             None => fragment.to_vec(),
             Some(c) => {
@@ -648,6 +684,9 @@ impl DtlsReceiver {
                     .map_err(|_| DiscardReason::AuthenticationFailed)?
             }
         };
+        if data.is_empty() && h.content_type != ContentType::ApplicationData {
+            return Err(DiscardReason::Malformed);
+        }
         e.window.mark(h.sequence);
         Ok(DtlsReceived {
             epoch: h.epoch,
