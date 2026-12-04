@@ -34,7 +34,7 @@ note records a design decision and how it fails safe. The selection logic is a s
   `ec_ecdsa`, the TLS engine tests that reach `sigverify` and `ecdsa`, and so on, but not `chacha`, `dtls_frag` or the
   hash tests. A change in a module that others depend on (the layer rule in `docs/layout.md`) runs everything above it.
 - **Meta tests** are the integration tests that read the tree (`read_to_string`, `read_dir`, `CARGO_MANIFEST_DIR`,
-  `include_str!("../...")`): today `smoke`, `docs_sync`, `roadmap_rows`, `noleak`. They run on any change to a source
+  `include_str!("../...")`): today `smoke`, `docs_sync`, `roadmap_rows`, `noleak`, `path_map_sync`. They run on any change to a source
   file, a test file, a markdown file or anything under `docs/`.
 - **Changed test files** run themselves. A changed support directory runs every test that declares it. A changed file
   under `tests/data/` runs every test whose text names `data/<first path component>` (for `wycheproof`, the

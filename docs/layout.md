@@ -54,7 +54,8 @@ engine. `ct` and `error` are used by everything. The front end `tls` sits over `
 `tests/traces.rs` (RFC 8448 byte for byte), `tests/apigaps.rs` (the consumer-gap rows), `tests/loopback.rs` (the crate's own client and server roles over
 in-memory queues; stubs until its rows land), `tests/robustness.rs` (mutation sweeps), `tests/fuzz_sweep.rs` (randomised fuzz-style sweeps), `tests/noleak.rs` (no secret in
 `Debug`, `Display` or an `Error`), `tests/rdp_needs.rs` (the M9 rows), `tests/roadmap_rows.rs`
-(`docs/notes/roadmap-rows.md`), `tests/docs_sync.rs` (this file's lists against the code). The examples in
+(`docs/notes/roadmap-rows.md`), `tests/docs_sync.rs` (this file's lists against the code), `tests/path_map_sync.rs`
+(`tests/path_map.tsv`, which test files belong to which source file; see below). The examples in
 `docs/usage.md` and in the module documentation are doctests: `cargo test` runs them.
 
 ## Documents
@@ -135,7 +136,14 @@ kept in step with the directory:
 5. **Sources entry.** Add the documents and sections to `docs/sources.md` in the same change.
 6. **Crate docs.** Add the module to the table in `src/lib.rs`, to the table above and to `README.md`;
    `tests/docs_sync.rs` fails if one is missing. Say in `ROADMAP.md` which rows it closes.
-7. **Gates.** Run the commands in `AGENTS.md`; `cargo doc` with `-D warnings` and the no_std build must pass.
+7. **Path map.** Add the module's row to `tests/path_map.tsv` (`src/<name>.rs<TAB>` the tests that name it, or `=` and the
+   public modules that use it for a private module). `tests/path_map_sync.rs` fails on a missing row.
+8. **Gates.** Run the commands in `AGENTS.md`; `cargo doc` with `-D warnings` and the no_std build must pass.
+
+`tests/path_map.tsv` is the reviewable answer to "which tests belong to this file": one row per `src/*.rs`, the row of a
+`pub mod` being exactly the tests that name it through the crate path (in the test or its support directories), checked by
+`tests/path_map_sync.rs`. A changed path re-runs its row and the rows of the modules that use it; the CI selector
+(`docs/notes/ci-affected.md`) computes that closure from the source, the map states and checks the direct part.
 
 A `//!` comment at the top of the module names what it implements by section, what it refuses and where its vectors
 come from. A module takes no dependency, and no `std`.
