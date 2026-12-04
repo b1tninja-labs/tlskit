@@ -52,3 +52,16 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.85
       - run: cargo build
       - run: cargo test
+  # Third-party vectors (Project Wycheproof), run as their own status check in release mode. They are also run by
+  # `check` and `msrv` through `cargo test`; this job fails fast and names the family. The data is committed, so
+  # there is no network use. The weekly `wycheproof-drift` workflow looks for upstream changes.
+  vectors:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: every transcribed file names one and the same upstream commit
+        run: |
+          n=$(grep -h -m1 -o 'commit [0-9a-f]\{40\}' tests/data/wycheproof_extra/*.txt | sort -u | wc -l)
+          test "$n" -eq 1 || { echo "data files disagree on the Wycheproof commit"; exit 1; }
+      - run: cargo test --release --test wycheproof --test wycheproof_extra
