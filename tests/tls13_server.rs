@@ -1763,12 +1763,18 @@ fn second_client_hello_checks() {
         &|c| c.set(44, vec16(b"c")),
         ill,
     );
-    // The things that may change: padding, a pre_shared_key and the key share.
+    // The things that may change: padding and the key share; a pre_shared_key without psk_key_exchange_modes is
+    // refused (RFC 9846 4.3.9, found by docs/notes/review13.md).
     let (mut s, _, mut ch2, _) = after_retry(None);
     ch2.exts.push((21, vec![0; 100]));
-    ch2.exts.push((41, vec![1, 2, 3]));
     s.handle_message(&ch2.encode())
-        .expect("padding and psk may change");
+        .expect("padding may change");
+    let (mut s, _, mut ch2, _) = after_retry(None);
+    ch2.exts.push((41, vec![1, 2, 3]));
+    assert_eq!(
+        s.handle_message(&ch2.encode()),
+        Err(Error::Alert(Alert::MissingExtension))
+    );
     // A third ClientHello after the second.
     let (mut s, _, ch2, _) = after_retry(None);
     s.handle_message(&ch2.encode()).unwrap();
