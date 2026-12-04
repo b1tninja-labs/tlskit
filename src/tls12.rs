@@ -36,9 +36,11 @@
 //!
 //! # Not built here
 //!
-//! Resumption (a non-empty `session_id` that the server echoes is refused), renegotiation, client certificates
-//! (a `CertificateRequest` is answered with an empty Certificate), the CBC-HMAC suites and DTLS. A `NewSessionTicket`
-//! is refused as `unexpected_message` because the engine never offers the `session_ticket` extension.
+//! Renegotiation, client certificates (a `CertificateRequest` is answered with an empty Certificate) and DTLS. The
+//! CBC-HMAC suites are built (opt-in through [`Config::with_cbc_suites`], see `tls12_cbc`). Resumption is opt in, see
+//! [`Resume12`] and [`Client::new_resuming`]; without it a non-empty `session_id` that the server echoes is refused,
+//! and a `NewSessionTicket` is refused as `unexpected_message` because the engine never offers the `session_ticket`
+//! extension.
 
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
@@ -51,16 +53,23 @@ use crate::dtls_frag;
 use crate::error::{Alert, Error, Result};
 use crate::hash::{Digest, Hash};
 use crate::record::{
-    ContentType, DTLS12_VERSION, HandshakeBuffer as RecordHandshakeBuffer, Received,
+    ContentType, DTLS12_VERSION, HandshakeBuffer as RecordHandshakeBuffer, MacAlg, Received,
     Tls12Protection, Tls12Receiver, Tls12Sender, Tls12WriteKeys,
 };
 use crate::rsa::RsaPublicKey;
 use crate::sha2::{Sha256, Sha384};
+pub use crate::tls12_events::HelloRequestPolicy;
 use crate::tls12_msg::{
     self as msg, Bulk, CipherSuite, ClientHelloParams, KeyExchange, NamedGroup, PrfHash,
     SuiteParams, extension_type, handshake_type,
 };
 use crate::{ct, p256, p384, prf, x25519};
+
+// Session resumption and the exporter (RFC 5246 section 7.3, RFC 5077, RFC 7627 section 5.3, RFC 5705): a child
+// module, so that it sees the engine's private state while the logic lives in its own file.
+#[path = "tls12_resume.rs"]
+mod resume12;
+pub use resume12::Resume12;
 
 /// The last eight octets of `ServerHello.random` when a TLS 1.3 capable server negotiates TLS 1.2
 /// (RFC 9846 section 4.2.3).
@@ -77,6 +86,17 @@ pub trait Random {
     fn fill(&mut self, out: &mut [u8]);
 }
 
+/// What a `ClientHello` built outside this engine offered beyond the suites, groups and schemes of its [`Config`]
+/// (the combined client of the `tls` module builds it): see [`Handshake::continue_after_client_hello`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Offered {
+    /// Whether `extended_master_secret` was in the `ClientHello`; the server may answer it only then.
+    pub extended_master_secret: bool,
+    /// Further extension types the `ClientHello` carried (ALPN, say). A server's answer to one of them is kept for
+    /// [`Handshake::server_extensions`] and not interpreted.
+    pub extensions: Vec<u16>,
+}
+
 /// What the client offers and requires.
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -88,7 +108,7 @@ pub struct Config {
     pub groups: Vec<NamedGroup>,
     /// Signature schemes accepted in the `ServerKeyExchange`, in preference order.
     pub signature_schemes: Vec<SignatureScheme>,
-    /// A session id to send; usually empty. Resumption is not implemented, so a server that echoes it is refused.
+    /// A session id to send; usually empty. Not a resumption: without a [`Resume12`] a server that echoes it is refused.
     pub session_id: Vec<u8>,
     /// Permit RSA key transport suites in [`Config::cipher_suites`] (decision D9: off by default; RFC 10015 section
     /// 4 says clients MUST NOT offer them). Without this flag such a suite makes [`Handshake::new`] fail.
@@ -149,6 +169,7 @@ impl Config {
 /// when dropped.
 pub struct TrafficKeys {
     suite: CipherSuite,
+    mac_key: Vec<u8>,
     key: Vec<u8>,
     fixed_iv: Vec<u8>,
 }
@@ -158,6 +179,12 @@ impl TrafficKeys {
     #[must_use]
     pub const fn suite(&self) -> CipherSuite {
         self.suite
+    }
+
+    /// `client_write_MAC_key` or `server_write_MAC_key`: empty for an AEAD suite.
+    #[must_use]
+    pub fn mac_key(&self) -> &[u8] {
+        &self.mac_key
     }
 
     /// `client_write_key` or `server_write_key`.
@@ -181,6 +208,7 @@ impl core::fmt::Debug for TrafficKeys {
 
 impl Drop for TrafficKeys {
     fn drop(&mut self) {
+        ct::zeroize(&mut self.mac_key);
         ct::zeroize(&mut self.key);
         ct::zeroize(&mut self.fixed_iv);
     }
@@ -272,8 +300,10 @@ enum ServerShare {
 
 /// What the configuration fixed for the whole handshake.
 #[derive(Clone, Copy)]
+#[allow(clippy::struct_excessive_bools)]
 struct Policy {
     require_ems: bool,
+    offered_ems: bool,
     tls13: bool,
     any_ecdhe: bool,
 }
@@ -287,6 +317,8 @@ pub struct Handshake {
     server_name: Option<String>,
     session_id: Vec<u8>,
     policy: Policy,
+    extra_offered: Vec<u16>,
+    server_extensions: Vec<(u16, Vec<u8>)>,
     rng: Box<dyn Random>,
     client_random: [u8; 32],
     server_random: [u8; 32],
@@ -301,6 +333,10 @@ pub struct Handshake {
     read_keys: Option<TrafficKeys>,
     expected_server_finished: Vec<u8>,
     pending_alert: Option<Alert>,
+    hello_request: HelloRequestPolicy,
+    auth_pending: bool,
+    /// Resumption state; `None` unless the caller asked for resumption (off by default).
+    resume: Option<Box<resume12::ResumeState>>,
     dtls: Option<DtlsMode>,
 }
 
@@ -375,8 +411,8 @@ pub fn derive_key_block(
     client_random: &[u8; 32],
     server_random: &[u8; 32],
 ) -> (TrafficKeys, TrafficKeys) {
-    let (k, v) = (bulk.key_len(), bulk.fixed_iv_len());
-    let mut block = Secret(vec![0u8; 2 * k + 2 * v]);
+    let (m, k, v) = (bulk.mac_key_len(), bulk.key_len(), bulk.fixed_iv_len());
+    let mut block = Secret(vec![0u8; 2 * (m + k + v)]);
     prf_fill(
         prf_hash,
         master_secret,
@@ -384,16 +420,21 @@ pub fn derive_key_block(
         &[server_random, client_random],
         &mut block.0,
     );
+    // client MAC, server MAC, client key, server key, client IV, server IV (RFC 5246 section 6.3).
     let b = &block.0;
+    let (c_mac, s_mac, c_key, s_key) = (0, m, 2 * m, 2 * m + k);
+    let (c_iv, s_iv) = (2 * (m + k), 2 * (m + k) + v);
     let client = TrafficKeys {
         suite,
-        key: b[..k].to_vec(),
-        fixed_iv: b[2 * k..2 * k + v].to_vec(),
+        mac_key: b[c_mac..c_mac + m].to_vec(),
+        key: b[c_key..c_key + k].to_vec(),
+        fixed_iv: b[c_iv..c_iv + v].to_vec(),
     };
     let server = TrafficKeys {
         suite,
-        key: b[k..2 * k].to_vec(),
-        fixed_iv: b[2 * k + v..].to_vec(),
+        mac_key: b[s_mac..s_mac + m].to_vec(),
+        key: b[s_key..s_key + k].to_vec(),
+        fixed_iv: b[s_iv..s_iv + v].to_vec(),
     };
     (client, server)
 }
@@ -434,7 +475,97 @@ impl Handshake {
     /// [`Error::Invalid`] for an empty or unknown suite list, an RSA key transport suite without
     /// [`Config::allow_rsa_key_transport`], an unsupported group, an empty scheme list, a session id over 32
     /// octets or an unusable host name.
-    pub fn new(config: Config, mut rng: Box<dyn Random>) -> Result<(Self, Vec<u8>)> {
+    pub fn new(config: Config, rng: Box<dyn Random>) -> Result<(Self, Vec<u8>)> {
+        Self::new_with(config, rng, None)
+    }
+
+    fn new_with(
+        config: Config,
+        mut rng: Box<dyn Random>,
+        resume: Option<Resume12>,
+    ) -> Result<(Self, Vec<u8>)> {
+        let any_ecdhe = Self::validate(&config)?;
+        let mut client_random = [0u8; 32];
+        rng.fill(&mut client_random);
+        let hello = msg::encode_client_hello(&ClientHelloParams {
+            random: &client_random,
+            session_id: &config.session_id,
+            suites: &config.cipher_suites,
+            server_name: config.server_name.as_deref(),
+            groups: &config.groups,
+            signature_schemes: &config.signature_schemes,
+            offer_tls13: config.tls13_capable,
+        })?;
+        let (hello, session_id, resume) = resume12::start(
+            resume,
+            &mut *rng,
+            hello,
+            &config.session_id,
+            config.server_name.as_deref(),
+            &config.cipher_suites,
+        )?;
+        let offered = Offered {
+            extended_master_secret: resume.as_ref().is_none_or(|r| r.sent_ems()),
+            extensions: Vec::new(),
+        };
+        let mut engine = Self::start(
+            config,
+            offered,
+            rng,
+            client_random,
+            hello.clone(),
+            any_ecdhe,
+        );
+        engine.session_id = session_id;
+        engine.resume = resume;
+        Ok((engine, hello))
+    }
+
+    /// Continues a handshake whose `ClientHello` was built and sent outside this engine (the combined TLS 1.3 and
+    /// TLS 1.2 client of the `tls` module offers both versions in one message, then hands the connection to the
+    /// engine the `ServerHello` selects). `client_hello` is the handshake message exactly as sent, header included; it
+    /// seeds the transcript, and its `random` and `session_id` are read back from it. `config` must describe what
+    /// the message offered (suites, groups, schemes, server name) and `offered` what else it carried. Nothing is
+    /// drawn from `rng` here.
+    ///
+    /// # Errors
+    ///
+    /// As [`Handshake::new`] for `config`, and [`Error::Invalid`] when `client_hello` is not a well formed
+    /// `ClientHello` message.
+    pub fn continue_after_client_hello(
+        config: Config,
+        offered: Offered,
+        rng: Box<dyn Random>,
+        client_hello: &[u8],
+    ) -> Result<Self> {
+        let any_ecdhe = Self::validate(&config)?;
+        let (t, body) = msg::split_handshake(client_hello)?;
+        if t != handshake_type::CLIENT_HELLO {
+            return Err(Error::Invalid("not a ClientHello"));
+        }
+        let mut r = crate::wire::Reader::new(body);
+        r.u16()?;
+        let random: [u8; 32] = r
+            .take(32)?
+            .try_into()
+            .map_err(|_| Error::Invalid("ClientHello.random"))?;
+        let sid = r.vec8()?;
+        let session_id = sid.peek_rest();
+        if session_id != config.session_id.as_slice() {
+            return Err(Error::Invalid("session id differs from the ClientHello"));
+        }
+        Ok(Self::start(
+            config,
+            offered,
+            rng,
+            random,
+            client_hello.to_vec(),
+            any_ecdhe,
+        ))
+    }
+
+    /// Checks `config`; returns whether an ECDHE suite is offered.
+    fn validate(config: &Config) -> Result<bool> {
         let mut any_ecdhe = false;
         for s in &config.cipher_suites {
             let p = s.params().ok_or(Error::Invalid("unknown cipher suite"))?;
@@ -459,18 +590,18 @@ impl Handshake {
                 return Err(Error::Invalid("unsupported group"));
             }
         }
-        let mut client_random = [0u8; 32];
-        rng.fill(&mut client_random);
-        let hello = msg::encode_client_hello(&ClientHelloParams {
-            random: &client_random,
-            session_id: &config.session_id,
-            suites: &config.cipher_suites,
-            server_name: config.server_name.as_deref(),
-            groups: &config.groups,
-            signature_schemes: &config.signature_schemes,
-            offer_tls13: config.tls13_capable,
-        })?;
-        let engine = Self {
+        Ok(any_ecdhe)
+    }
+
+    fn start(
+        config: Config,
+        offered: Offered,
+        rng: Box<dyn Random>,
+        client_random: [u8; 32],
+        hello: Vec<u8>,
+        any_ecdhe: bool,
+    ) -> Self {
+        Self {
             state: State::WaitServerHello,
             suites: config.cipher_suites,
             groups: config.groups,
@@ -479,13 +610,16 @@ impl Handshake {
             session_id: config.session_id,
             policy: Policy {
                 require_ems: config.require_extended_master_secret,
+                offered_ems: offered.extended_master_secret,
                 tls13: config.tls13_capable,
                 any_ecdhe,
             },
+            extra_offered: offered.extensions,
+            server_extensions: Vec::new(),
             rng,
             client_random,
             server_random: [0; 32],
-            transcript: hello.clone(),
+            transcript: hello,
             suite: None,
             ems: false,
             certificates: Vec::new(),
@@ -496,9 +630,17 @@ impl Handshake {
             read_keys: None,
             expected_server_finished: Vec::new(),
             pending_alert: None,
+            hello_request: HelloRequestPolicy::default(),
+            auth_pending: false,
+            resume: None,
             dtls: None,
-        };
-        Ok((engine, hello))
+        }
+    }
+
+    /// The extensions of the `ServerHello` that answered [`Offered::extensions`], as `(type, extension_data)`.
+    #[must_use]
+    pub fn server_extensions(&self) -> &[(u16, Vec<u8>)] {
+        &self.server_extensions
     }
 
     /// Starts a DTLS 1.2 handshake (RFC 6347): validates `config` and draws `ClientHello.random` like
@@ -513,10 +655,21 @@ impl Handshake {
     /// # Errors
     ///
     /// As [`Handshake::new`], and [`Error::Invalid`] when [`Config::tls13_capable`] is set (DTLS 1.3 is a different
-    /// protocol).
+    /// protocol) or a CBC-HMAC suite is configured (the DTLS record layer is AEAD only).
     pub fn new_dtls(config: Config, rng: Box<dyn Random>) -> Result<Self> {
         if config.tls13_capable {
             return Err(Error::Invalid("a DTLS 1.2 client cannot offer TLS 1.3"));
+        }
+        for suite in &config.cipher_suites {
+            // The DTLS record layer protects with AEAD only; a CBC suite (opt in for TLS) is not built for it.
+            if suite.params().is_some_and(|p| {
+                !matches!(
+                    p.bulk,
+                    Bulk::Aes128Gcm | Bulk::Aes256Gcm | Bulk::ChaCha20Poly1305
+                )
+            }) {
+                return Err(Error::Invalid("a DTLS 1.2 client offers AEAD suites only"));
+            }
         }
         let (mut engine, hello) = Self::new(config, rng)?;
         let (_, body) = msg::split_handshake(&hello)?;
@@ -645,7 +798,50 @@ impl Handshake {
         self.pending_alert.take()
     }
 
+    /// The server's certificate chain as the Authenticator saw it (opaque DER, leaf first); empty until the
+    /// `Certificate` message was accepted. The crate parses none of it.
+    #[must_use]
+    pub fn peer_certificates(&self) -> &[Vec<u8>] {
+        &self.certificates
+    }
+
+    /// True while an [`Authenticator`] verdict of [`Verdict::Defer`] is unanswered.
+    #[must_use]
+    pub const fn awaiting_authentication(&self) -> bool {
+        self.auth_pending
+    }
+
+    /// Sets how a server `HelloRequest` is answered (default [`HelloRequestPolicy::RefuseWithNoRenegotiation`]).
+    pub fn set_hello_request_policy(&mut self, policy: HelloRequestPolicy) {
+        self.hello_request = policy;
+    }
+
+    /// Supplies the verdict an Authenticator deferred. Until it is supplied the engine takes no handshake message.
+    ///
+    /// # Errors
+    ///
+    /// `Error::Invalid` when no verdict is pending or `verdict` is [`Verdict::Defer`] again; `Error::Alert` when
+    /// the verdict is a rejection (the engine is failed and the alert is available from [`Handshake::take_alert`]).
+    pub fn resolve_authentication(&mut self, verdict: Verdict) -> Result<()> {
+        if !self.auth_pending {
+            return Err(Error::Invalid("no authentication verdict is pending"));
+        }
+        match verdict {
+            Verdict::Accept => {
+                self.auth_pending = false;
+                Ok(())
+            }
+            Verdict::Reject(alert) => {
+                self.auth_pending = false;
+                self.abort(alert);
+                Err(Error::Alert(alert))
+            }
+            Verdict::Defer => Err(Error::Invalid("the verdict is still deferred")),
+        }
+    }
+
     fn abort(&mut self, alert: Alert) {
+        self.auth_pending = false;
         self.state = State::Failed;
         self.pending_alert = Some(alert);
         self.forget();
@@ -659,6 +855,7 @@ impl Handshake {
         self.expected_server_finished.clear();
         self.share = None;
         self.rsa_key = None;
+        self.forget_resume();
     }
 
     fn guarded<T>(&mut self, f: impl FnOnce(&mut Self) -> Step<T>) -> Result<T> {
@@ -702,6 +899,7 @@ impl Handshake {
             if body != [1] {
                 return fail(Alert::IllegalParameter, "ChangeCipherSpec body is not 1");
             }
+            e.check_ticket_arrived()?;
             let Some(keys) = e.read_keys.take() else {
                 return fail(Alert::InternalError, "no read keys");
             };
@@ -746,7 +944,7 @@ impl Handshake {
                     Ok(out)
                 }
                 // user_canceled, unrecognized_name and no_renegotiation (RFC 5246 section 7.2.2) are ignored.
-                Alert::UserCanceled | Alert::UnrecognizedName | Alert::Unknown(100) => {
+                Alert::UserCanceled | Alert::UnrecognizedName | Alert::NoRenegotiation => {
                     Ok(Vec::new())
                 }
                 other => {
@@ -788,17 +986,24 @@ impl Handshake {
     fn on_handshake(&mut self, message: &[u8], auth: &mut dyn Authenticator) -> Step<Vec<Output>> {
         let (t, body) = dec(self.split_message(message))?;
         if t == handshake_type::HELLO_REQUEST {
-            // Not hashed, ignored during a handshake, refused politely afterwards (RFC 5246 section 7.4.1.1).
+            // Never hashed, never renegotiated; answered by policy in every state (RFC 5246 section 7.4.1.1).
             if !body.is_empty() {
                 return fail(Alert::DecodeError, "HelloRequest has a body");
             }
-            if self.state == State::Established {
+            let live = !matches!(self.state, State::Closing | State::Closed | State::Failed);
+            if live && self.hello_request == HelloRequestPolicy::RefuseWithNoRenegotiation {
                 return Ok(vec![Output::Alert {
                     fatal: false,
-                    alert: Alert::Unknown(100),
+                    alert: Alert::NoRenegotiation,
                 }]);
             }
             return Ok(Vec::new());
+        }
+        if self.auth_pending {
+            return fail(
+                Alert::UnexpectedMessage,
+                "handshake message while the authentication verdict is pending",
+            );
         }
         match (self.state, t) {
             (State::WaitServerHello, handshake_type::SERVER_HELLO) => {
@@ -833,6 +1038,11 @@ impl Handshake {
                 self.transcript.extend_from_slice(message);
                 self.on_server_hello_done()
             }
+            (State::WaitChangeCipherSpec, resume12::NEW_SESSION_TICKET) => {
+                self.transcript.extend_from_slice(message);
+                self.on_new_session_ticket(body)?;
+                Ok(Vec::new())
+            }
             (State::WaitFinished, handshake_type::FINISHED) => {
                 if body.len() != VERIFY_DATA_LEN {
                     return fail(Alert::DecodeError, "Finished length");
@@ -841,8 +1051,7 @@ impl Handshake {
                     return fail(Alert::DecryptError, "server Finished does not verify");
                 }
                 self.transcript.extend_from_slice(message);
-                self.state = State::Established;
-                Ok(vec![Output::Established])
+                self.complete_handshake()
             }
             _ => fail(Alert::UnexpectedMessage, "handshake message out of order"),
         }
@@ -863,6 +1072,10 @@ impl Handshake {
         }
         if sh.version != self.wire_version() {
             return fail(Alert::ProtocolVersion, "server version is not TLS 1.2");
+        }
+        let mut sh = sh;
+        if self.on_server_hello_resume(&mut sh)? {
+            return Ok(());
         }
         if !self.session_id.is_empty() && sh.session_id == self.session_id {
             return fail(
@@ -896,7 +1109,7 @@ impl Handshake {
 
     /// Checks the `ServerHello` extensions against what was offered; returns whether the extended master secret
     /// was agreed.
-    fn check_server_extensions(&self, extensions: &[(u16, &[u8])]) -> Step<bool> {
+    fn check_server_extensions(&mut self, extensions: &[(u16, &[u8])]) -> Step<bool> {
         let mut seen: Vec<u16> = Vec::new();
         let mut ems = false;
         for (t, data) in extensions {
@@ -914,6 +1127,12 @@ impl Handshake {
                     }
                 }
                 extension_type::EXTENDED_MASTER_SECRET => {
+                    if !self.policy.offered_ems {
+                        return fail(
+                            Alert::UnsupportedExtension,
+                            "unsolicited extended_master_secret",
+                        );
+                    }
                     if !data.is_empty() {
                         return fail(
                             Alert::IllegalParameter,
@@ -952,6 +1171,9 @@ impl Handshake {
                         ),
                     });
                 }
+                other if self.extra_offered.contains(&other) => {
+                    self.server_extensions.push((other, data.to_vec()));
+                }
                 _ => {
                     return fail(
                         Alert::UnsupportedExtension,
@@ -971,6 +1193,7 @@ impl Handshake {
         let Some((_, params)) = self.suite else {
             return fail(Alert::InternalError, "no suite");
         };
+        self.certificates = certs.iter().map(|c| c.to_vec()).collect();
         if params.kx == KeyExchange::Rsa {
             match auth.authenticate_rsa_key_transport(self.server_name.as_deref(), &certs) {
                 Ok(key) => self.rsa_key = Some(key),
@@ -983,7 +1206,6 @@ impl Handshake {
             }
             self.state = State::WaitCertificateRequestOrDone;
         } else {
-            self.certificates = certs.iter().map(|c| c.to_vec()).collect();
             self.state = State::WaitServerKeyExchange;
         }
         Ok(())
@@ -1052,11 +1274,16 @@ impl Handshake {
             signed_content: &signed,
             signature: ske.signature,
         });
-        if let Verdict::Reject(alert) = verdict {
-            return Err(Fail {
-                alert,
-                error: Error::Alert(alert),
-            });
+        match verdict {
+            Verdict::Accept => {}
+            Verdict::Reject(alert) => {
+                return Err(Fail {
+                    alert,
+                    error: Error::Alert(alert),
+                });
+            }
+            // Decided later: the Client stops feeding messages until `resolve_authentication`.
+            Verdict::Defer => self.auth_pending = true,
         }
         self.share = Some(share);
         self.state = State::WaitCertificateRequestOrDone;
@@ -1242,7 +1469,7 @@ impl Handshake {
 // ---- the client over the record layer -------------------------------------------------------------------------------
 
 /// What a [`Client`] reports to the caller.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub enum Event {
     /// The handshake is complete; application data may flow both ways.
     HandshakeComplete,
@@ -1250,13 +1477,54 @@ pub enum Event {
     ApplicationData(Vec<u8>),
     /// The server's `close_notify` arrived (answered if we had not closed first): the connection is over.
     Closed,
+    /// The Authenticator answered [`Verdict::Defer`]: the engine waits, sending nothing, until the caller calls
+    /// [`Client::resolve_authentication`] or [`Client::abort_with_alert`].
+    AuthenticationNeeded,
+    /// The transport ended (see [`Client::transport_closed`]) without a `close_notify` from the server: the stream
+    /// may have been cut short, so this is never a clean close.
+    TruncatedClose,
+    /// The server sent a fatal (or otherwise connection-ending) alert; nothing is sent in answer.
+    AlertReceived(Alert),
+    /// A fatal alert, or the `no_renegotiation` refusal of a `HelloRequest`, was queued for the server.
+    AlertSent(Alert),
 }
 
-const fn protection_of(bulk: Bulk) -> Tls12Protection {
+impl core::fmt::Debug for Event {
+    /// Application data is plaintext: only its length is shown.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::HandshakeComplete => f.write_str("HandshakeComplete"),
+            Self::ApplicationData(d) => write!(f, "ApplicationData({} octets)", d.len()),
+            Self::Closed => f.write_str("Closed"),
+            Self::AuthenticationNeeded => f.write_str("AuthenticationNeeded"),
+            Self::TruncatedClose => f.write_str("TruncatedClose"),
+            Self::AlertReceived(a) => f.debug_tuple("AlertReceived").field(a).finish(),
+            Self::AlertSent(a) => f.debug_tuple("AlertSent").field(a).finish(),
+        }
+    }
+}
+
+pub(crate) const fn protection_of(bulk: Bulk) -> Tls12Protection {
     match bulk {
         Bulk::Aes128Gcm => Tls12Protection::AesGcm128,
         Bulk::Aes256Gcm => Tls12Protection::AesGcm256,
         Bulk::ChaCha20Poly1305 => Tls12Protection::ChaCha20Poly1305,
+        Bulk::Aes128CbcSha1 => Tls12Protection::AesCbcHmac {
+            aes_key_len: 16,
+            mac: MacAlg::Sha1,
+        },
+        Bulk::Aes256CbcSha1 => Tls12Protection::AesCbcHmac {
+            aes_key_len: 32,
+            mac: MacAlg::Sha1,
+        },
+        Bulk::Aes128CbcSha256 => Tls12Protection::AesCbcHmac {
+            aes_key_len: 16,
+            mac: MacAlg::Sha256,
+        },
+        Bulk::Aes256CbcSha384 => Tls12Protection::AesCbcHmac {
+            aes_key_len: 32,
+            mac: MacAlg::Sha384,
+        },
     }
 }
 
@@ -1265,7 +1533,12 @@ pub(crate) fn write_keys_of(keys: &TrafficKeys) -> Result<Tls12WriteKeys> {
         .suite()
         .params()
         .ok_or(Error::Invalid("unknown suite"))?;
-    Tls12WriteKeys::new(protection_of(params.bulk), &[], keys.key(), keys.fixed_iv())
+    Tls12WriteKeys::new(
+        protection_of(params.bulk),
+        keys.mac_key(),
+        keys.key(),
+        keys.fixed_iv(),
+    )
 }
 
 /// The sans-I/O TLS 1.2 client: the [`Handshake`] engine joined to the record layer.
@@ -1282,8 +1555,12 @@ pub struct Client<A: Authenticator> {
     reassembly: RecordHandshakeBuffer,
     input: Vec<u8>,
     output: Vec<u8>,
+    /// Lengths of the flights already delimited at the front of `output` (see [`Client::take_flight`]).
+    flights: VecDeque<usize>,
     events: VecDeque<Event>,
     dead: bool,
+    peer_closed: bool,
+    transport_ended: bool,
 }
 
 impl<A: Authenticator> core::fmt::Debug for Client<A> {
@@ -1299,20 +1576,72 @@ impl<A: Authenticator> Client<A> {
     ///
     /// As [`Handshake::new`].
     pub fn new(config: Config, rng: Box<dyn Random>, auth: A) -> Result<Self> {
-        let (hs, hello) = Handshake::new(config, rng)?;
+        Self::new_with(config, rng, auth, None)
+    }
+
+    fn new_with(
+        config: Config,
+        rng: Box<dyn Random>,
+        auth: A,
+        resume: Option<Resume12>,
+    ) -> Result<Self> {
+        // One source for the engine and for the CBC explicit IVs (RFC 5246 section 6.2.3.2).
+        let (rng, entropy) = crate::tls12_cbc::share(rng);
+        let (hs, hello) = Handshake::new_with(config, rng, resume)?;
+        let mut tx = Tls12Sender::new();
+        tx.set_entropy(entropy);
         let mut c = Self {
             hs,
             auth,
-            tx: Tls12Sender::new(),
+            tx,
             rx: Tls12Receiver::new(),
             reassembly: RecordHandshakeBuffer::new(),
             input: Vec::new(),
             output: Vec::new(),
+            flights: VecDeque::new(),
             events: VecDeque::new(),
             dead: false,
+            peer_closed: false,
+            transport_ended: false,
         };
         c.tx.write(ContentType::Handshake, &hello, &mut c.output)?;
+        c.end_flight();
         Ok(c)
+    }
+
+    /// Starts a connection whose `ClientHello` was built and sent elsewhere; nothing is queued. See
+    /// [`Handshake::continue_after_client_hello`]. The record sender starts fresh, which is right because the
+    /// `ClientHello` went out unprotected and a TLS 1.2 sequence number counts from the first protected record.
+    ///
+    /// # Errors
+    ///
+    /// As [`Handshake::continue_after_client_hello`].
+    pub fn continue_after_client_hello(
+        config: Config,
+        offered: Offered,
+        rng: Box<dyn Random>,
+        auth: A,
+        client_hello: &[u8],
+    ) -> Result<Self> {
+        // One source for the engine and for the CBC explicit IVs, as in `Client::new`.
+        let (rng, entropy) = crate::tls12_cbc::share(rng);
+        let hs = Handshake::continue_after_client_hello(config, offered, rng, client_hello)?;
+        let mut tx = Tls12Sender::new();
+        tx.set_entropy(entropy);
+        Ok(Self {
+            hs,
+            auth,
+            tx,
+            rx: Tls12Receiver::new(),
+            reassembly: RecordHandshakeBuffer::new(),
+            input: Vec::new(),
+            output: Vec::new(),
+            flights: VecDeque::new(),
+            events: VecDeque::new(),
+            dead: false,
+            peer_closed: false,
+            transport_ended: false,
+        })
     }
 
     /// The Authenticator the caller supplied.
@@ -1339,9 +1668,29 @@ impl<A: Authenticator> Client<A> {
         self.dead || self.hs.is_closed()
     }
 
-    /// The octets to send to the server, emptied by the call.
+    /// The octets to send to the server, emptied by the call: every flight queued so far, concatenated.
     pub fn take_output(&mut self) -> Vec<u8> {
+        self.flights.clear();
         core::mem::take(&mut self.output)
+    }
+
+    /// The oldest queued flight as one contiguous buffer, or `None` when nothing is queued.
+    ///
+    /// A flight is what one call ([`Client::new`], [`Client::handle_input`], [`Client::send_application_data`] or
+    /// [`Client::close`]) queued. The client's last handshake flight (`ClientKeyExchange`, `ChangeCipherSpec` and
+    /// `Finished`, three records) is therefore one buffer that can go out in a single transport write, which
+    /// Windows RDP servers expect. [`Client::take_output`] still returns everything queued, flights concatenated.
+    pub fn take_flight(&mut self) -> Option<Vec<u8>> {
+        let n = self.flights.pop_front()?;
+        Some(self.output.drain(..n).collect())
+    }
+
+    /// Delimits the octets queued since the last flight as one flight.
+    fn end_flight(&mut self) {
+        let sealed: usize = self.flights.iter().sum();
+        if self.output.len() > sealed {
+            self.flights.push_back(self.output.len() - sealed);
+        }
     }
 
     /// The next event, if any.
@@ -1355,6 +1704,12 @@ impl<A: Authenticator> Client<A> {
     ///
     /// Any protocol or record error. It is fatal; the alert to send is already in [`Client::take_output`].
     pub fn handle_input(&mut self, data: &[u8]) -> Result<()> {
+        let r = self.handle_input_inner(data);
+        self.end_flight();
+        r
+    }
+
+    fn handle_input_inner(&mut self, data: &[u8]) -> Result<()> {
         if self.dead {
             return Err(Error::Invalid("connection is closed"));
         }
@@ -1363,6 +1718,10 @@ impl<A: Authenticator> Client<A> {
             if self.hs.is_closed() {
                 // Anything after a closure alert is ignored (RFC 5246 section 7.2.1).
                 self.input.clear();
+                return Ok(());
+            }
+            if self.hs.awaiting_authentication() {
+                // Octets wait in `input` until the verdict arrives; nothing more is parsed or sent.
                 return Ok(());
             }
             match self.rx.read(&self.input) {
@@ -1378,7 +1737,10 @@ impl<A: Authenticator> Client<A> {
         }
     }
 
-    /// Sends application data, fragmented as the record layer needs.
+    /// Sends application data. A write of at most [`crate::record::MAX_PLAINTEXT_LEN`] (2^14) octets is exactly
+    /// one record: no 1/n-1 split, no padding, no coalescing with an earlier write. A longer write is cut into
+    /// records of that size, the last one shorter. An empty write queues nothing (RFC 5246 section 6.2.1 only
+    /// permits zero-length application data records). Each call is one flight for [`Client::take_flight`].
     ///
     /// # Errors
     ///
@@ -1389,8 +1751,14 @@ impl<A: Authenticator> Client<A> {
                 "application data before the handshake is complete",
             ));
         }
-        self.tx
-            .write(ContentType::ApplicationData, data, &mut self.output)
+        if data.is_empty() {
+            return Ok(());
+        }
+        let r = self
+            .tx
+            .write(ContentType::ApplicationData, data, &mut self.output);
+        self.end_flight();
+        r
     }
 
     /// Closes: queues a `close_notify` and forgets the keys; the server's `close_notify` then yields
@@ -1404,7 +1772,75 @@ impl<A: Authenticator> Client<A> {
             return Err(Error::Invalid("connection is closed"));
         }
         let outs = self.hs.close()?;
-        self.apply(outs)
+        let r = self.apply(outs);
+        self.end_flight();
+        r
+    }
+
+    /// The server's certificate chain exactly as the Authenticator saw it (opaque DER, leaf first), for the
+    /// caller to pin, or to take the leaf's `SubjectPublicKey` from. Empty before the `Certificate` message.
+    #[must_use]
+    pub fn peer_certificates(&self) -> &[Vec<u8>] {
+        self.hs.peer_certificates()
+    }
+
+    /// Sets how a server `HelloRequest` is answered (default: refuse with `no_renegotiation`).
+    pub fn set_hello_request_policy(&mut self, policy: HelloRequestPolicy) {
+        self.hs.set_hello_request_policy(policy);
+    }
+
+    /// Answers [`Event::AuthenticationNeeded`]: `Accept` resumes the handshake with the octets that were held back,
+    /// `Reject(alert)` queues that fatal alert and ends the connection.
+    ///
+    /// # Errors
+    ///
+    /// `Error::Invalid` when no verdict is pending or `verdict` is `Defer`; for a rejection `Error::Alert(alert)`
+    /// (the alert is in [`Client::take_output`]); otherwise whatever the held-back octets cause.
+    pub fn resolve_authentication(&mut self, verdict: Verdict) -> Result<()> {
+        if self.dead {
+            return Err(Error::Invalid("connection is closed"));
+        }
+        match self.hs.resolve_authentication(verdict) {
+            Ok(()) => {}
+            Err(e @ Error::Alert(a)) => return Err(self.fail(e, Some(a))),
+            Err(e) => return Err(e),
+        }
+        if let Err(e) = self.drain_messages() {
+            return Err(self.fail(e, None));
+        }
+        self.handle_input(&[])
+    }
+
+    /// Ends the connection with a fatal `alert` of the caller's choosing (`CredSSP` reports `access_denied`,
+    /// `bad_certificate`, `certificate_expired` and `unknown_ca` this way): the alert is queued in
+    /// [`Client::take_output`], [`Event::AlertSent`] is raised, the keys are forgotten and every further call fails.
+    ///
+    /// # Errors
+    ///
+    /// `Error::Invalid` when the connection is already over or `alert` is a closure alert (use [`Client::close`]).
+    pub fn abort_with_alert(&mut self, alert: Alert) -> Result<()> {
+        if self.is_closed() {
+            return Err(Error::Invalid("connection is closed"));
+        }
+        if alert.is_closure() {
+            return Err(Error::Invalid("a closure alert is not a fatal alert"));
+        }
+        self.fail(Error::Alert(alert), Some(alert));
+        Ok(())
+    }
+
+    /// Tells the engine the transport ended (end of stream, reset, timeout). Unless the server's `close_notify`
+    /// was already received this raises [`Event::TruncatedClose`], once: an end without `close_notify` can be a
+    /// truncation attack and is never reported as a clean close. The connection is over afterwards.
+    pub fn transport_closed(&mut self) {
+        if self.transport_ended || self.peer_closed {
+            return;
+        }
+        self.transport_ended = true;
+        self.hs.fail_with(Alert::InternalError);
+        self.dead = true;
+        self.input.clear();
+        self.events.push_back(Event::TruncatedClose);
     }
 
     fn fail(&mut self, e: Error, engine_alert: Option<Alert>) -> Error {
@@ -1422,6 +1858,7 @@ impl<A: Authenticator> Client<A> {
                 &alert_body(true, alert),
                 &mut self.output,
             );
+            self.events.push_back(Event::AlertSent(alert));
         }
         self.dead = true;
         self.input.clear();
@@ -1433,11 +1870,7 @@ impl<A: Authenticator> Client<A> {
         match rec.content_type {
             ContentType::Handshake => {
                 self.reassembly.push(&rec.data)?;
-                while let Some(m) = self.reassembly.next_message()? {
-                    let outs = self.engine(|hs, auth| hs.handle_handshake(&m.encoded, auth))?;
-                    self.apply(outs)?;
-                }
-                Ok(())
+                self.drain_messages()
             }
             ContentType::ChangeCipherSpec => {
                 let outs = self.engine(|hs, _| hs.handle_change_cipher_spec(&rec.data))?;
@@ -1457,6 +1890,21 @@ impl<A: Authenticator> Client<A> {
         }
     }
 
+    /// Feeds the buffered handshake messages to the engine, stopping when a verdict is pending.
+    fn drain_messages(&mut self) -> Result<()> {
+        while !self.hs.awaiting_authentication() {
+            let Some(m) = self.reassembly.next_message()? else {
+                break;
+            };
+            let outs = self.engine(|hs, auth| hs.handle_handshake(&m.encoded, auth))?;
+            self.apply(outs)?;
+            if self.hs.awaiting_authentication() {
+                self.events.push_back(Event::AuthenticationNeeded);
+            }
+        }
+        Ok(())
+    }
+
     /// Runs an engine call; on failure the engine's alert is queued here and the error is passed up as is.
     fn engine(
         &mut self,
@@ -1470,6 +1918,9 @@ impl<A: Authenticator> Client<A> {
                     // A fatal alert from the peer: nothing to send back.
                     self.dead = true;
                     self.input.clear();
+                    if let Error::Alert(a) = e {
+                        self.events.push_back(Event::AlertReceived(a));
+                    }
                     return Err(e);
                 }
                 Err(self.fail(e, alert))
@@ -1499,9 +1950,15 @@ impl<A: Authenticator> Client<A> {
                         &alert_body(fatal, alert),
                         &mut self.output,
                     )?;
+                    if alert != Alert::CloseNotify {
+                        self.events.push_back(Event::AlertSent(alert));
+                    }
                 }
                 Output::Established => self.events.push_back(Event::HandshakeComplete),
-                Output::Closed => self.events.push_back(Event::Closed),
+                Output::Closed => {
+                    self.peer_closed = true;
+                    self.events.push_back(Event::Closed);
+                }
             }
         }
         Ok(())

@@ -34,8 +34,17 @@
 //! is released. No blinding. See [`crate::bignum`] for the honest limits of the constant-time
 //! claim; padding checks in [`RsaPrivateKey::decrypt_pkcs1_v15_fixed`] are mask based, the generic
 //! [`RsaPrivateKey::decrypt_pkcs1_v15`] is not and is an oracle if misused.
+//!
+//! The private operation keeps the decrypted block on fixed-width limbs from the exponentiation through
+//! the public-exponent re-check to its encoding: no comparison against `n`, no `rem`, no trimming and no
+//! `bits()` is applied to it, so none of those variable-time `Uint` operations sees a plaintext. The block,
+//! the exponent copy and every intermediate of the ladder live in guards that overwrite them when they drop
+//! (`fill(0)` plus [`core::hint::black_box`]; safe Rust has no volatile store, so this is best effort and does
+//! not reach copies in registers or earlier stack slots). The one branch that depends on the secret is
+//! the outcome of the re-check, which reports a fault and nothing about the plaintext.
 
 use crate::bignum::{MAX_BITS, Uint};
+use crate::ct::Secret;
 use crate::error::{Error, Result};
 use alloc::vec;
 use alloc::vec::Vec;
@@ -255,7 +264,7 @@ impl RsaPublicKey {
         let em_len = em_bits.div_ceil(8);
         let em = m.to_be_bytes_padded(em_len).map_err(|_| BAD_SIGNATURE)?;
         // Steps 3 to 14 of EMSA-PSS-VERIFY.
-        if em_len < hlen + salt_len + 2 || em[em_len - 1] != 0xbc {
+        if em_len < hlen.saturating_add(salt_len).saturating_add(2) || em[em_len - 1] != 0xbc {
             return Err(BAD_SIGNATURE);
         }
         let (masked_db, rest) = em.split_at(em_len - hlen - 1);
@@ -410,14 +419,18 @@ impl RsaPrivateKey {
     }
 
     /// RSADP / RSASP1: `c ^ d mod n` for `0 <= c < n`, re-checked with the public exponent.
+    ///
+    /// The result is the fixed-width encoding of the representative, in a guard that wipes it. For a
+    /// decryption it is the padded plaintext, so it is never handed to a variable-time [`Uint`] operation:
+    /// the ladder, the re-check and the encoding stay on fixed-width limbs (`Uint::rsa_private_block`).
+    fn private_block(&self, c: &Uint) -> Result<Secret<Vec<u8>>> {
+        c.rsa_private_block(&self.d, &self.public.e, &self.public.n)
+    }
+
+    /// [`RsaPrivateKey::private_block`] as a [`Uint`], for callers whose result is public (a signature, the
+    /// key-pair probe). Never use it on a decrypted block: `Uint` trims and compares in variable time.
     fn private_op(&self, c: &Uint) -> Result<Uint> {
-        let m = c.mod_exp_secret(&self.d, &self.public.n)?;
-        if self.public.public_op(&m)? != *c {
-            return Err(Error::Invalid(
-                "rsa private operation failed its self-check",
-            ));
-        }
-        Ok(m)
+        Uint::from_be_bytes(&self.private_block(c)?)
     }
 
     /// RSASSA-PKCS1-v1_5-SIGN over a digest.
@@ -429,8 +442,8 @@ impl RsaPrivateKey {
     pub fn sign_pkcs1_v15(&self, alg: HashAlg, digest: &[u8]) -> Result<Vec<u8>> {
         let k = self.public.k;
         let em = emsa_pkcs1_v15(alg, digest, k)?;
-        let s = self.private_op(&Uint::from_be_bytes(&em)?)?;
-        s.to_be_bytes_padded(k)
+        let s = self.private_block(&Uint::from_be_bytes(&em)?)?;
+        Ok(s.to_vec()) // a signature: public
     }
 
     /// RSASSA-PSS-SIGN over a digest, with the salt supplied by the caller.
@@ -469,14 +482,18 @@ impl RsaPrivateKey {
         let mut em = db;
         em.extend_from_slice(&h);
         em.push(0xbc);
-        let s = self.private_op(&Uint::from_be_bytes(&em)?)?;
-        s.to_be_bytes_padded(self.public.k)
+        let s = self.private_block(&Uint::from_be_bytes(&em)?)?;
+        Ok(s.to_vec()) // a signature: public
     }
 
     /// RSAES-PKCS1-V1_5-DECRYPT (RFC 8017 section 7.2.2) with a variable-time padding parse.
     ///
-    /// Do not expose the distinction between success and failure to a peer: that is the
-    /// Bleichenbacher oracle. For TLS use [`RsaPrivateKey::decrypt_pkcs1_v15_fixed`].
+    /// **Oracle-shaped: do not use this on ciphertext from a peer.** It branches on the decrypted bytes
+    /// (`position`, early returns) and its single error says only that the padding was bad, which is exactly
+    /// the success-or-failure bit a Bleichenbacher attacker needs, in the time taken as well as in the return
+    /// value. It exists for local use on ciphertext the caller produced itself (tests, tools). For TLS, where
+    /// the peer chooses the ciphertext, use [`RsaPrivateKey::decrypt_pkcs1_v15_fixed`], the only form that
+    /// is meant to be exposed. RSA key exchange is itself refused by default (decision D9, RFC 10015).
     ///
     /// # Errors
     ///
@@ -488,8 +505,7 @@ impl RsaPrivateKey {
             return Err(BAD);
         }
         let c = Uint::from_be_bytes(ct)?;
-        let m = self.private_op(&c).map_err(|_| BAD)?;
-        let em = m.to_be_bytes_padded(k).map_err(|_| BAD)?;
+        let em = self.private_block(&c).map_err(|_| BAD)?;
         if em[0] != 0 || em[1] != 2 {
             return Err(BAD);
         }
@@ -507,6 +523,10 @@ impl RsaPrivateKey {
     /// public.
     ///
     /// The caller must make `fallback` fresh random per connection.
+    ///
+    /// This is the documented safe form: the one to use for ciphertext chosen by a peer. The decrypted
+    /// block is wiped before this returns; only the returned copy of the message (or the fallback) outlives
+    /// the call, and it is the caller's to wipe.
     #[must_use]
     pub fn decrypt_pkcs1_v15_fixed(&self, ct: &[u8], fallback: &[u8]) -> Vec<u8> {
         let k = self.public.k;
@@ -514,9 +534,7 @@ impl RsaPrivateKey {
         if ct.len() != k || l + 11 > k {
             return fallback.to_vec();
         }
-        let em = Uint::from_be_bytes(ct)
-            .and_then(|c| self.private_op(&c))
-            .and_then(|m| m.to_be_bytes_padded(k));
+        let em = Uint::from_be_bytes(ct).and_then(|c| self.private_block(&c));
         let Ok(em) = em else {
             return fallback.to_vec();
         };
@@ -526,11 +544,72 @@ impl RsaPrivateKey {
             bad |= (u32::from(b).wrapping_sub(1) >> 8) & 1;
         }
         // 0xff if anything was wrong, else 0x00, without branching.
-        let mask = lo8(((bad | bad.wrapping_neg()) >> 31).wrapping_neg());
+        let mask = lo8(core::hint::black_box(
+            ((bad | bad.wrapping_neg()) >> 31).wrapping_neg(),
+        ));
         fallback
             .iter()
             .zip(&em[k - l..])
             .map(|(&f, &m)| (f & mask) | (m & !mask))
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A 1128-bit modulus from two Mersenne primes (`2^521 - 1`, `2^607 - 1`), 141 octets, with the exponent
+    /// pair from the variable-time `mod_inverse` on public values (no outside tool).
+    fn key() -> RsaPrivateKey {
+        let one = Uint::one();
+        let p = Uint::one().shl(521).unwrap().sub(&one).unwrap();
+        let q = Uint::one().shl(607).unwrap().sub(&one).unwrap();
+        let phi = p.sub(&one).unwrap().mul(&q.sub(&one).unwrap()).unwrap();
+        let e = Uint::from_u64(65537);
+        let d = e.mod_inverse(&phi).unwrap();
+        RsaPrivateKey::from_be_bytes(
+            &p.mul(&q).unwrap().to_be_bytes(),
+            &e.to_be_bytes(),
+            &d.to_be_bytes(),
+        )
+        .unwrap()
+    }
+
+    fn encrypt_block(key: &RsaPrivateKey, em: &[u8]) -> Vec<u8> {
+        let public = key.public_key();
+        let c = Uint::from_be_bytes(em)
+            .unwrap()
+            .mod_exp(&public.e, &public.n)
+            .unwrap();
+        c.to_be_bytes_padded(public.k).unwrap()
+    }
+
+    /// The decrypted block (the whole padded plaintext, premaster secret included) is held in a guard that
+    /// wipes it, on the success path and on the substitution path, and the decryption is correct.
+    #[test]
+    fn decryption_wipes_the_decrypted_block() {
+        let key = key();
+        assert_eq!(key.public.k, 141);
+        let mut em = vec![0u8, 2];
+        em.extend_from_slice(&[0x11; 130]);
+        em.push(0);
+        em.extend_from_slice(b"secret!!");
+        let c = encrypt_block(&key, &em);
+        let fallback = [0xeeu8; 8];
+        let before = crate::ct::observe::nonzero_drops();
+        assert_eq!(key.decrypt_pkcs1_v15_fixed(&c, &fallback), b"secret!!");
+        let blocks = crate::ct::observe::nonzero_drops() - before;
+        // The ladder and re-check guards (16) plus the decrypted block itself.
+        assert_eq!(blocks, 17);
+        let mut bad = em.clone();
+        bad[1] = 1;
+        let c = encrypt_block(&key, &bad);
+        let before = crate::ct::observe::nonzero_drops(); // after the public-key encryption, which has guards too
+        assert_eq!(key.decrypt_pkcs1_v15_fixed(&c, &fallback), fallback);
+        assert_eq!(crate::ct::observe::nonzero_drops() - before, 17);
+        // The generic form decrypts the same block and also wipes it.
+        let c = encrypt_block(&key, &em);
+        assert_eq!(key.decrypt_pkcs1_v15(&c).unwrap(), b"secret!!");
     }
 }

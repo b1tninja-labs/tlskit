@@ -98,6 +98,126 @@ pub fn zeroize_u64(buf: &mut [u64]) {
     compiler_fence(Ordering::SeqCst);
 }
 
+/// A buffer that holds secret material and is overwritten when it goes out of scope, on every exit path
+/// including `?` returns and panics.
+///
+/// This is `fill(0)` plus [`core::hint::black_box`], like [`zeroize`]: safe Rust has no volatile store, so
+/// the wipe is best effort. It reaches this value only, not copies the compiler made in registers or on the
+/// stack, and not a `Vec`'s earlier allocation after growth (allocate at the final size instead).
+pub(crate) struct Secret<T: Wipe>(T);
+
+/// A value that can overwrite itself with zeros.
+pub(crate) trait Wipe {
+    /// Overwrites the value with zeros, best effort.
+    fn wipe(&mut self);
+    /// Whether every octet or limb is zero (used by the wipe-observing tests only).
+    #[cfg(test)]
+    fn is_zero(&self) -> bool;
+}
+
+impl<T: Wipe> Secret<T> {
+    /// Takes ownership of `value`; it is wiped when the guard drops.
+    pub(crate) const fn new(value: T) -> Self {
+        Self(value)
+    }
+}
+
+impl<T: Wipe> core::ops::Deref for Secret<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T: Wipe> core::ops::DerefMut for Secret<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.0
+    }
+}
+
+impl<T: Wipe> Drop for Secret<T> {
+    fn drop(&mut self) {
+        #[cfg(test)]
+        let was_nonzero = !self.0.is_zero();
+        self.0.wipe();
+        #[cfg(test)]
+        {
+            assert!(self.0.is_zero(), "wipe left a non-zero value");
+            observe::record(was_nonzero);
+        }
+    }
+}
+
+impl<const N: usize> Wipe for [u8; N] {
+    fn wipe(&mut self) {
+        zeroize(self);
+    }
+    #[cfg(test)]
+    fn is_zero(&self) -> bool {
+        self.iter().all(|&b| b == 0)
+    }
+}
+
+impl<const N: usize> Wipe for [u64; N] {
+    fn wipe(&mut self) {
+        zeroize_u64(self);
+    }
+    #[cfg(test)]
+    fn is_zero(&self) -> bool {
+        self.iter().all(|&b| b == 0)
+    }
+}
+
+impl Wipe for alloc::vec::Vec<u8> {
+    fn wipe(&mut self) {
+        zeroize(self);
+    }
+    #[cfg(test)]
+    fn is_zero(&self) -> bool {
+        self.iter().all(|&b| b == 0)
+    }
+}
+
+impl Wipe for alloc::vec::Vec<u64> {
+    fn wipe(&mut self) {
+        zeroize_u64(self);
+    }
+    #[cfg(test)]
+    fn is_zero(&self) -> bool {
+        self.iter().all(|&b| b == 0)
+    }
+}
+
+/// Counts, per thread, how many [`Secret`] guards were dropped and how many of those held a non-zero value
+/// when they dropped (an all-zero guard proves nothing about the wipe). Unit tests read the deltas.
+#[cfg(test)]
+pub(crate) mod observe {
+    extern crate std;
+    use core::cell::Cell;
+
+    std::thread_local! {
+        static DROPS: Cell<usize> = const { Cell::new(0) };
+        static NONZERO: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn record(was_nonzero: bool) {
+        DROPS.with(|c| c.set(c.get() + 1));
+        if was_nonzero {
+            NONZERO.with(|c| c.set(c.get() + 1));
+        }
+    }
+
+    /// Guards dropped on this thread so far.
+    pub(crate) fn drops() -> usize {
+        DROPS.with(Cell::get)
+    }
+
+    /// Guards that held a non-zero value when dropped, on this thread so far.
+    pub(crate) fn nonzero_drops() -> usize {
+        NONZERO.with(Cell::get)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -133,6 +253,29 @@ mod tests {
         assert_eq!(out, [1, 2, 3]);
         select_bytes(false, &[1, 2, 3], &[4, 5, 6], &mut out);
         assert_eq!(out, [4, 5, 6]);
+    }
+
+    #[test]
+    fn a_secret_guard_wipes_on_drop_and_on_early_return() {
+        fn early(fail: bool) -> Result<u8, ()> {
+            let g = Secret::new([0xa5u8; 16]);
+            if fail {
+                return Err(());
+            }
+            Ok(g[0])
+        }
+        let (d0, n0) = (observe::drops(), observe::nonzero_drops());
+        let g = Secret::new(alloc::vec![7u64; 3]);
+        assert_eq!(g.len(), 3, "derefs to the value");
+        drop(g);
+        assert_eq!(early(true), Err(()));
+        assert_eq!(early(false), Ok(0xa5));
+        assert_eq!(observe::drops() - d0, 3);
+        assert_eq!(observe::nonzero_drops() - n0, 3);
+        // An all-zero guard is counted as a drop but not as a wipe of anything.
+        drop(Secret::new([0u8; 4]));
+        assert_eq!(observe::drops() - d0, 4);
+        assert_eq!(observe::nonzero_drops() - n0, 3);
     }
 
     #[test]

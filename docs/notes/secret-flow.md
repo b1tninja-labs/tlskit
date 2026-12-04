@@ -15,6 +15,50 @@ Read: `ct`, `aes`, `cbc`, `gcm`, `chacha`, `hash` (Digest, Block), `sha2` (the 2
 compress (same shape as the 256-bit one, assumed alike: unverified), `wire`, `error`, `auth`. `record`, `tls12`,
 `tls13` and `dtls` are placeholders at this commit and are not reviewed; their obligations are listed at the end.
 
+## Status after the `wipe` branch (read against `main` at `f42ce7d`, after aes-speed and pk-speed)
+
+The defect list below is the original review. This section records what changed and what did not. The merged
+`aes`, `gcm`, `bignum`, `mont` and `weier` were re-read first: AES is bitsliced (no S-box table, no run-time
+mask: `xtime`/`gmul` are `const fn`s for constants and the round constant), GHASH is a masked-operand
+integer-multiply carry-less product (no per-bit mask at all), and `bignum` has no `ct_swap` any more (a
+4-bit window with `ct_select`, whose mask is behind `black_box`). The `Curve::mul` window table is read
+through a masked scan of all 16 entries, as question 1 at the end requires.
+
+| Item | Status | What was done |
+|---|---|---|
+| D1 nonce, key copy, `Proj` | fixed, best effort | `ct::Secret<T>` (a `Deref` guard that `fill(0)`s and `black_box`es on drop, on every exit including `?`), `mont::SecretLimbs<N>` for limbs. `SecretKey::limbs()` returns a guard; `sign_scalar` guards `kl`/`k`, `km`, `kinv`, `dm`, `sm`, the point `k*G` and its y; `sign_deterministic` guards the `expose_bytes` copy and the nonce; `ecdh` guards the scalar limbs, the shared point, its affine x and y and the plain x, and clears its local `out` after copying it into the `SharedSecret` (`[u8; N]` is `Copy`). X25519 wipes ladder state and the unreduced result. The `Hmac` trait docs say the caller's MAC keeps what it keeps. |
+| D2 `mod_exp_secret` | fixed | the exponent copy is allocated at width `k` (no freed shorter copy); `e`, table, base, `sel`, `acc`, `tmp`, `scratch` and the result are all guards, so the `r0`/`tmp` residue is covered on every path. |
+| D3 masks behind `black_box` | done where a mask still existed | `cbc::lt_mask` (now not `const`), Poly1305 `keep_g`, the `rsa` fixed-decrypt mask. `ct_swap` and `Mont::mul` already were (pk-speed). `aes` and `gcm::gf_mul` have no run-time mask any more. Cost measured below. Generated code was still not inspected. |
+| D4 `private_op` | restructured | `Uint::rsa_private_block`: the ladder, the public-exponent re-check (square-and-multiply over the public bits of `e`, on the limbs) and the encoding all stay fixed-width; the re-check compares two fixed-width encodings with `ct::eq`; no `>= n`, `rem`, `trim` or `bits()` touches the plaintext. The decrypted block is a guard. The one secret-dependent branch left is the re-check outcome (a fault). |
+| D5 `decrypt_pkcs1_v15` | not removed (owner) | documented as oracle-shaped and local-use only; `decrypt_pkcs1_v15_fixed` is the documented safe form. `tests/tls12_support/mod.rs` (a test server) and `tests/rsa.rs` call the generic one, so making it `pub(crate)` would first need the test server moved to the fixed form. |
+| D6 `expected` tags | fixed | GCM and ChaCha20-Poly1305 `open` hold the recomputed tag in a guard. `lt_vartime` is renamed `lt` with an honest doc. Hash working variables and CBC temporaries are untouched. |
+
+**What wiping means here.** `unsafe` is forbidden, so there is no volatile store: a wipe is `fill(0)`, then
+`black_box`, then a compiler fence, the same as `ct::zeroize`. It reaches the guarded value and nothing else:
+not a register or stack slot the compiler copied it to, not the products inside `Field::mul`, not a `Vec`'s
+earlier allocation after growth, not what a caller's `Hmac` keeps. A compiler that can prove the buffer dead
+may still elide it; nothing here proves otherwise.
+
+**Observability.** Wiping cannot be read back from safe Rust. Under `cfg(test)` every guard that drops records
+whether it held a non-zero value and asserts that it is all zero after the wipe (`ct::observe`). Unit tests
+assert exact counts: nine guards for `sign_deterministic`, eight for `sign_with_nonce`, five for `ecdh`, nine
+for the ladder, sixteen for `rsa_private_block` plus its result block, one for the `expected` tag of each AEAD,
+seventeen for a fixed RSA decrypt. Mutations done, each failing before it was reverted: the `kinv` guard removed
+(8 instead of 9 in the ECDSA tests), the exponent guard `e` removed (8 instead of 9 in the ladder test), the
+re-check disabled (the wrong-`e` test fails). Not mutation-checked, because nothing observes them: the
+`black_box` on the masks. The post-condition assertion in `Drop` catches a wipe that does nothing.
+`tests/wipe.rs` pins from outside that the fixed-width RSA path still answers correctly for blocks with leading
+zero limbs and for signatures with a leading zero octet.
+
+**Cost of the `black_box` masks** (std-only benchmark outside the repository, release, median of nine batches,
+three alternating runs, baseline `main`): `cbc::check_tls12_padding` on a 512-octet record 0.110 to 0.132
+microseconds (+20 percent of that helper, 22 ns, which is 0.09 percent of the 25.4 microsecond CBC decrypt of the
+same record); ChaCha20-Poly1305 seal 64 B 0.238 to 0.240 and 1 KiB 1.39 to 1.39; AES-128-GCM seal 1 KiB 15.0 to
+15.2 (noise); P-256 ECDH 90.5 to 87.7 and `sign_deterministic` 95.5 to 93.4 (noise, slightly faster); RSA-1128
+`decrypt_pkcs1_v15_fixed` 526.8 to 523.3 (the fixed-width re-check replaces a `Uint` one and is no slower). The
+one measurable slowdown is the padding helper, where `black_box` inside the 255-iteration loop stops the compiler
+vectorising it.
+
 ## Findings that are real defects, ranked
 
 None of these is a demonstrated timing leak. The code as written has no secret-indexed table, no per-bit branch on a

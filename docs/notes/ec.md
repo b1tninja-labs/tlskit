@@ -47,20 +47,34 @@ Not read, so **unverified**:
 Rust gives no constant-time guarantee: the optimiser may turn a mask into a branch, and `u64` multiplication is
 variable-time on some embedded cores. What is done, and what is not:
 
-* **Field (`mont.rs`).** Montgomery CIOS multiplication, add, sub: fixed loop counts, no secret-dependent index or
+* **Field (`mont.rs`).** Montgomery CIOS multiplication (squaring is the same routine), add, sub: fixed loop counts, no secret-dependent index or
   branch, final subtraction by mask. Masks pass through `core::hint::black_box` (best-effort barrier, not a proof).
-  `pow` and `inv` branch on bits of the public exponent `m - 2` only.
+  `pow` and `inv` branch and index a table on 4-bit digits of the public exponent `m - 2` only.
 * **X25519.** The RFC 7748 ladder, 255 iterations of the same operations for every scalar, swaps by mask. Result and
-  low-order check use OR-folding of all octets, no early exit. Inversion by Fermat. Slower than a dedicated
-  51-bit-limb field (one generic multiplier is used); 1,000,000 iterations take 78 s in a release build.
-* **P-256 and P-384.** Complete projective formulas (no exceptional cases, so no input steers control flow), fixed-length
-  bitwise double-and-add-always over all `64 N` bits with a masked select. No windowing and no table, so no
-  cache-indexed secret lookup. Coordinate conversion branches on `Z == 0` (the result is public by then). Public-key
-  validation is variable-time: it runs on public data.
-* **ECDSA.** Signing: `k * G` as above, `k^-1` by Fermat over the order field (fixed sequence), scalar arithmetic in the
-  Montgomery field. The `r == 0` / `s == 0` retry decisions are on public-ish outcomes (probability 2^-256). RFC 6979's
+  low-order check use OR-folding of all octets, no early exit. Inversion by Fermat (public exponent, fixed 4-bit
+  windows: the table index and the skipped multiplications depend on the bits of `p - 2` only). Slower than a
+  dedicated 51-bit-limb field (one generic multiplier is used).
+* **P-256 and P-384, secret scalars (`Curve::mul`: ECDH, `d*G`, the ECDSA nonce multiplication).** Complete projective
+  formulas (no exceptional cases, so no input steers control flow); fixed 4-bit windows over all `64 N` bits, most
+  significant first. Every window is four doublings, one table select and one complete addition, so the sequence of
+  field operations and branches depends only on `N`. The table (`0..15 * P`) is built with the same operations for
+  any point; the select **reads every one of the 16 entries and combines them with masks**, so no memory address is a
+  function of a secret digit (digit zero selects the identity, which the complete formula absorbs). This replaces the
+  earlier bitwise double-and-add-always; the claim is the same (no secret-dependent branch or address) but the whole
+  16-entry table is now touched on every window, which is the usual full-scan select and not scatter-gather. Not
+  measured for timing (no dudect-style run), and the compiler may still reintroduce a branch; masks go through
+  `black_box` as before. Coordinate conversion branches on `Z == 0` (public by then). Public-key validation is
+  variable-time on public data.
+* **P-256 and P-384, public scalars (`Curve::mul_add_vartime`: ECDSA verification only).** Shamir's trick with
+  interleaved 4-bit windows: one shared chain of doublings for `u*G + v*Q`, two 16-entry tables built per call.
+  **Variable time on purpose**: it skips zero windows, starts at the first non-zero one and indexes the tables by
+  the digits. `u`, `v`, `Q` and the digest are all public in verification, so nothing secret reaches it; never call it
+  with a secret scalar. The final `x(R) mod n == r` test is also done without inverting `Z`
+  (`X == r*Z` or `X == (r+n)*Z` when `r + n < p`), again public data only.
+* **ECDSA.** Signing: `k * G` by the constant-time windowed path above, `k^-1` by Fermat over the order field (public
+  exponent, fixed sequence), scalar arithmetic in the Montgomery field. The `r == 0` / `s == 0` retry decisions are on public-ish outcomes (probability 2^-256). RFC 6979's
   loop is data-dependent by definition (rejection) but leaks only the (negligible) rejection event. Verification handles
-  public data only and is variable-time where convenient.
+  public data only and uses the variable-time double-scalar path above.
 * **Secrets in memory.** `SecretKey` and `SharedSecret` print as `(..)` in `Debug`, errors carry fixed text only, and
   buffers are overwritten on drop with `black_box` as the elision barrier. Safe Rust has no volatile write, so this is
   best effort; copies the compiler makes on the stack, and `SecretKey::expose_bytes`, are outside its reach.
@@ -177,3 +191,35 @@ at least one `audit_der` test fail. Two mutants survive: removing the `& 0x80` l
 or on the INTEGER length. They are equivalent mutants: the long-form first octet read as a short length (`0x81` = 129
 and above) never equals the real body length (at most 102) so the length comparison still refuses. The explicit
 refusal is a second guard, kept because it names the rule.
+## Speed work (`pk-speed`)
+
+Std-only micro benchmark kept outside the repository (release build, best of six 0.4 s batches, one machine, noisy;
+`P-256 public_key` is `d*G`). Before is `main` at 6c5e5c5.
+
+| Operation | before ops/s | after ops/s |
+|---|---|---|
+| X25519 DH | 19 000 | 21 000 |
+| P-256 ECDH | 7 100 | 11 250 |
+| P-256 `d*G` | 7 200 | 11 200 |
+| P-256 ECDSA sign (given nonce) | 6 700 | 10 600 |
+| P-256 ECDSA verify | 3 600 | 9 300 |
+| P-384 ECDH | 2 100 | 3 400 |
+
+Debug-build test time (`cargo test --test ...`): `ec_nist` 7.2 s and `ec_ecdsa` 13 s, unchanged; `rsa` 4.7 s to 2.7 s; `pk_speed` (new) 34 s, mostly the slow reference.
+
+What was tried and did not pay: a dedicated Montgomery squaring over the fixed-size `[u64; N]` field (off-diagonal
+products doubled, separate reduction) was written and measured about 20 to 25 percent slower than `mul(a, a)` on
+x86-64 at four limbs, and was removed. The same idea over the 32-limb RSA modulus does win and is kept
+(`bignum.rs`). Remaining cost is the complete addition and doubling formulas (about 12 and 8 field multiplications
+plus many additions); mixed addition with an affine table, signed windows and a precomputed comb for `G` are not done.
+Differential tests: `tests/pk_speed.rs` (curves against the slow affine reference, including all-zero windows,
+`d = 1`, `d = n - 1`, `e = 0`, `Q = +-G`); the `r + n` branch of the verify check is driven by a unit test in
+`src/ecdsa.rs` because a real signature reaches it with probability about 2^-128.
+
+Mutation checks (each applied once, `tests/pk_speed.rs` plus the unit tests run, then reverted): `select_entry` off by
+one; the verify chain using the `Q` table for `G`'s scalar slot; the verify chain dropping digit 1; the `r + n` branch
+removed (unit test); `ct_select` missing entry 15; Montgomery squaring without its final subtraction, and without
+carry propagation in its reduction; `R^2` exponent short by one step; `R mod n` one doubling short; public window digit
+bit order reversed; secret window count one short; `Field::pow` digit masked to three bits. All twelve fail; the
+first and the last of the integer mutations that break Montgomery arithmetic itself are caught by the test crate
+hanging (the test-key prime search never terminates), not by an assertion.

@@ -120,7 +120,7 @@ impl<F: FnMut(&mut [u8])> Entropy for F {
 
 /// A record handed up by a TLS receiving half: the real content type (for TLS 1.3 the inner one), the version
 /// field as received (TLS 1.3: `legacy_record_version`, to be ignored) and the plaintext fragment.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Received {
     /// The content type of the record.
     pub content_type: ContentType,
@@ -129,6 +129,17 @@ pub struct Received {
     /// The plaintext fragment. Zero-length only for application data (TLS 1.3) or when the peer sent such a
     /// record (TLS 1.2 plaintext, which the engine may reject).
     pub data: Vec<u8>,
+}
+
+impl core::fmt::Debug for Received {
+    /// The plaintext is application data or a decrypted handshake message: only its length is shown.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Received")
+            .field("content_type", &self.content_type)
+            .field("version", &self.version)
+            .field("data_len", &self.data.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// A parsed TLS record header.
@@ -175,12 +186,22 @@ pub(crate) fn put_tls_header(out: &mut Vec<u8>, ct: ContentType, version: u16, l
 pub const DEFAULT_HANDSHAKE_LIMIT: usize = 1 << 18;
 
 /// One handshake message cut out of the record stream.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct HandshakeMessage {
     /// The `HandshakeType` octet.
     pub msg_type: u8,
     /// The whole encoding: type, 24-bit length and body. This is what the transcript hash covers.
     pub encoded: Vec<u8>,
+}
+
+impl core::fmt::Debug for HandshakeMessage {
+    /// A decrypted message may be a TLS 1.3 `NewSessionTicket`: only the type and the length are shown.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("HandshakeMessage")
+            .field("msg_type", &self.msg_type)
+            .field("encoded_len", &self.encoded.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl HandshakeMessage {
@@ -197,10 +218,20 @@ impl HandshakeMessage {
 /// Push the plaintext of every `Handshake` record, then call [`HandshakeBuffer::next_message`] until it returns
 /// `None`. The buffer is capped (see [`HandshakeBuffer::with_limit`]) so a peer cannot make it grow without bound.
 /// TLS only: DTLS handshake messages carry their own fragment offsets and are reassembled by the DTLS engine.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct HandshakeBuffer {
     buf: Vec<u8>,
     limit: usize,
+}
+
+impl core::fmt::Debug for HandshakeBuffer {
+    /// The buffer holds decrypted handshake records: only the lengths are shown.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("HandshakeBuffer")
+            .field("buffered", &self.buf.len())
+            .field("limit", &self.limit)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for HandshakeBuffer {

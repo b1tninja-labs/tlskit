@@ -17,7 +17,7 @@
 //!   alert, if one is due, is already queued.
 //! - [`Client::poll_transmit`] returns one datagram at a time, each at most [`Config::pmtu`] octets, until `None`.
 //! - [`Client::next_deadline`] says when [`Client::handle_timeout`] must be called; it retransmits the last flight
-//!   with the back-off of [`dtls_timer`](crate::dtls_timer) and fails the handshake when the budget is spent.
+//!   with the back-off of [`dtls_timer`] and fails the handshake when the budget is spent.
 //! - [`Client::poll_event`] yields [`Event`]s; [`Client::send_application_data`] sends one record per call.
 //!
 //! The `ClientHello` offers the AEAD ECDHE suites of [`crate::tls12`] only (never a stream cipher, never a CBC
@@ -99,7 +99,7 @@ impl Default for Config {
 }
 
 /// What a [`Client`] reports to the caller.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub enum Event {
     /// The handshake is complete; application data may flow both ways.
     HandshakeComplete,
@@ -110,6 +110,18 @@ pub enum Event {
     Alert(Alert),
     /// The server's `close_notify` arrived (answered if we had not closed first): the association is over.
     Closed,
+}
+
+impl core::fmt::Debug for Event {
+    /// Application data is plaintext: only its length is shown.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::HandshakeComplete => f.write_str("HandshakeComplete"),
+            Self::ApplicationData(d) => write!(f, "ApplicationData({} octets)", d.len()),
+            Self::Alert(a) => f.debug_tuple("Alert").field(a).finish(),
+            Self::Closed => f.write_str("Closed"),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

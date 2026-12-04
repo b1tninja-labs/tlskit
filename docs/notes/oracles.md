@@ -15,6 +15,7 @@ in as data. None is a specification vector.
 | `tests/rsa.rs`, `tests/common/rfc8448.rs` | RFC 8448 signatures and certificate data | extracted by script from the RFC text | published (RFC 8448), checked against the text |
 | `tests/ec_x25519.rs` `small_order_points_are_refused` | low-order point octets | from memory, checked by the in-test slow reference | unverified source; row says so |
 | `tests/common/rfc8448_trace.rs` | the three RFC 8448 traces (sections 3, 5, 7) as named octet strings | parsed by a Python script from the RFC text, outside the repository; lengths asserted | published (RFC 8448), checked against the text; the script is not in the repository |
+| `tests/audit_ec.rs` `SMALL_Y_256`, `SMALL_Y_384` | P-256 point with y = 5, P-384 point with y = 1 (x-coordinates) | one-off Python polynomial gcd for roots of `x^3 - 3x + b - y^2` | oracle; every test re-checks the curve equation with `ec_support` |
 | `tests/ec_support` | affine reference for P-256, P-384, X25519 | written in the tests | cross-check, not a vector |
 | `src/ec` formulas (`weier.rs`) | Renes-Costello-Batina complete formulas | from memory | validated only by agreement with the affine reference |
 | `src/sha2.rs`, `src/aes.rs` constants | SHA constants and AES S-box | computed (roots of primes, GF(2^8)) | checked by the published digests and FIPS 197 Appendix B |
@@ -30,3 +31,15 @@ and H is 16 octets. No Python output is used as a value. Mutations tried: AAD bi
 one tag octet changed in the data file (fails 17.3). RFC 7714 errata 4938 and 7858 do not touch these vectors (7858 corrects
 the packet in the §17 introduction; every §17 example already uses the corrected packet).
 | `tests/exporter.rs` `ref_prf`, `ref_expand_label` | TLS 1.2 and 1.3 exporter outputs (no RFC publishes one; RFC 8448 has none) | reference computed in the test from the RFC formulas over `Hmac` only, independent of `exporter`, `prf` and `hkdf`; input secret from RFC 8448 §3 | self-computed oracle; row says so |
+
+## Published vectors from a third-party corpus (not oracles)
+
+`tests/data/wycheproof/` holds Project Wycheproof (C2SP, Apache-2.0) vectors for AES-GCM, ChaCha20-Poly1305, HMAC, HKDF, X25519,
+ECDH (raw point), ECDSA verify, RSASSA-PKCS1-v1_5 and RSASSA-PSS verify and RSAES-PKCS1-v1_5 decrypt: published vectors from a
+third-party corpus, transcribed by script, provenance recorded. Commit `c0cfeee0654850a5f407628a00381e6e685227cd` (2026-11-29), fetched
+once on 2026-12-04 with git into `D:/reference/c2sp/wycheproof`; the SHA-256 of every source file used is in
+`tests/data/wycheproof/MANIFEST.tsv`; the converter `D:/reference/c2sp/tools/convert_wycheproof.py` (SHA-256
+`2dc8951440686fad3243286fb091dd68ae8d85ba7eb288dc9ef86b3f5e94d9d6`) is kept outside the repository. No value was produced by any
+tool of ours; no Python or OpenSSL runs at test time. The corpus is third-party data: its verdicts are taken as published. How it was
+run, what was left out and the decisions for `acceptable` cases: `docs/notes/wycheproof.md`. Its AES-GCM cases are an
+independent published source for the UNVERIFIED SOURCE McGrew-Viega cases above.

@@ -442,7 +442,7 @@ struct RxEpoch {
 }
 
 /// A record accepted by [`DtlsReceiver`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct DtlsReceived {
     /// The epoch it arrived in.
     pub epoch: u16,
@@ -454,6 +454,19 @@ pub struct DtlsReceived {
     pub version: u16,
     /// The plaintext fragment.
     pub data: Vec<u8>,
+}
+
+impl core::fmt::Debug for DtlsReceived {
+    /// The plaintext is application data or a decrypted handshake fragment: only its length is shown.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("DtlsReceived")
+            .field("epoch", &self.epoch)
+            .field("sequence", &self.sequence)
+            .field("content_type", &self.content_type)
+            .field("version", &self.version)
+            .field("data_len", &self.data.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// Why a record was discarded (RFC 6347 section 4.1.2.7: silently, preserving the association). For logging and

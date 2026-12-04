@@ -485,7 +485,7 @@ pub fn encode_psk_key_exchange_modes(modes: &[PskKeyExchangeMode]) -> Result<Vec
 }
 
 /// One `PskIdentity` to offer.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct PskIdentity<'a> {
     /// `identity`, 1 to 65535 octets (a ticket, see [`Ticket13::identity`]).
     pub identity: &'a [u8],
@@ -493,15 +493,35 @@ pub struct PskIdentity<'a> {
     pub obfuscated_age: u32,
 }
 
+impl fmt::Debug for PskIdentity<'_> {
+    /// The identity is a ticket, a linkable identifier: only its length is shown.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PskIdentity")
+            .field("identity_len", &self.identity.len())
+            .field("obfuscated_age", &self.obfuscated_age)
+            .finish()
+    }
+}
+
 /// The `extension_data` of a `ClientHello` `pre_shared_key` (`OfferedPsks`, RFC 9846 section 4.3.11), built with
 /// zeroed binders so the truncated `ClientHello` can be hashed, then completed with [`set_binders`](Self::set_binders).
 ///
 /// The extension must be the last one in the `ClientHello` (section 4.3.11); the engine appends it there.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct OfferedPsks {
     bytes: Vec<u8>,
     binders_at: usize,
     binder_lens: Vec<usize>,
+}
+
+impl fmt::Debug for OfferedPsks {
+    /// The extension carries ticket identities and binders: only lengths are shown.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OfferedPsks")
+            .field("len", &self.bytes.len())
+            .field("binders", &self.binder_lens.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl OfferedPsks {
@@ -595,7 +615,7 @@ impl OfferedPsks {
 }
 
 /// A decoded `ClientHello` `OfferedPsks` (the server side, and tests).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct DecodedOfferedPsks {
     /// `(identity, obfuscated_ticket_age)` in order.
     pub identities: Vec<(Vec<u8>, u32)>,
@@ -603,6 +623,17 @@ pub struct DecodedOfferedPsks {
     pub binders: Vec<Vec<u8>>,
     /// Offset of the `binders` list in the input: the truncated `ClientHello` ends there.
     pub binders_offset: usize,
+}
+
+impl fmt::Debug for DecodedOfferedPsks {
+    /// Identities are tickets and binders are MACs under the PSK: only counts are shown.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DecodedOfferedPsks")
+            .field("identities", &self.identities.len())
+            .field("binders", &self.binders.len())
+            .field("binders_offset", &self.binders_offset)
+            .finish()
+    }
 }
 
 /// Decode a `ClientHello` `pre_shared_key` `extension_data`.
@@ -763,7 +794,7 @@ impl Ticket12 {
 }
 
 /// What a `ClientHello` of a TLS 1.2 resumption attempt carries.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Offer12 {
     /// The `session_id` to send: the cached session's id (empty when resuming by ticket alone).
     pub session_id: Vec<u8>,
@@ -771,6 +802,17 @@ pub struct Offer12 {
     pub ticket: Option<Vec<u8>>,
     /// The `ClientHello` must carry the `extended_master_secret` extension (RFC 7627 section 5.3).
     pub send_extended_main_secret: bool,
+}
+
+impl fmt::Debug for Offer12 {
+    /// The session id and the ticket are linkable identifiers: only their lengths are shown.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Offer12")
+            .field("session_id_len", &self.session_id.len())
+            .field("ticket_len", &self.ticket.as_ref().map(Vec::len))
+            .field("send_extended_main_secret", &self.send_extended_main_secret)
+            .finish()
+    }
 }
 
 /// A cached TLS 1.2 session: what an abbreviated handshake resumes. The main secret is overwritten on drop and
