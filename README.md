@@ -19,7 +19,7 @@ summarises it; if they disagree, the matrix is right.
 - Primitives: `hash`, `sha1`, `sha2`, `hmac`, `hkdf`, `prf`, `ct`, `aes`, `cbc`, `gcm`, `chacha`, `aead`, `bignum`,
   `rsa` (verify; PKCS#1 v1.5 encryption and decryption only for the flagged RSA key exchange), `x25519`, `p256`, `p384`,
   `ecdsa`, and `sigverify` (the signature check an `Authenticator` calls). Support: `wire`, `error`, `auth`.
-- Server roles, as **test peers** and not hardened for internet exposure: `tls13_server`, `tls12_server`.
+- Server roles, as **test peers** and not hardened for internet exposure: `tls13_server`, `tls12_server`, with resumption (`tls13_server_resume`, `tls12_server_resume`).
 - DTLS 1.2 client (`dtls`): one datagram in, datagrams out, the caller's clock on every call, retransmission by
   deadline, over its parts `dtls_frag` (handshake framing and reassembly), `dtls_cookie` (the cookie exchange) and
   `dtls_timer` (the retransmission state machine, clock-free). AEAD ECDHE suites only; no resumption.
@@ -27,7 +27,7 @@ summarises it; if they disagree, the matrix is right.
 **Not built yet** (open rows)
 
 - The DTLS 1.2 server, and the DTLS loopback of the crate's own client against it over a lossy channel.
-- The loopback rows of the crate's own client against its own server, which are stubs in `tests/loopback.rs`.
+- The DTLS loopback row in `tests/loopback.rs` (a stub); the TLS 1.3 and TLS 1.2 loopback rows, with server-side resumption, are built.
 - M8 and M9 leftovers: the written side-channel review, the secret-operation timing evidence, mutation sweeps of the
   DTLS client and the server engines, the three M9 DTLS rows (a 1132-octet datagram limit, caller timer settings,
   datagram-shaped output), per-connection resumption switch-off in the `tls` front end, and the rejection row of
@@ -54,7 +54,7 @@ The crate is not published (`publish = false`).
 | Record layer | `record` |
 | Client front end | `tls` |
 | Handshake engines | `tls13`, `tls12`, `tls12_msg` |
-| Server test peers | `tls13_server`, `tls12_server` |
+| Server test peers | `tls13_server`, `tls12_server`, `tls13_server_resume`, `tls12_server_resume` |
 | DTLS 1.2 | `dtls` (client), `dtls_frag`, `dtls_cookie`, `dtls_timer` |
 | Policy and extras | `auth`, `resume`, `exporter` |
 
