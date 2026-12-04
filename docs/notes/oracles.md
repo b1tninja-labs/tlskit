@@ -34,9 +34,9 @@ the packet in the §17 introduction; every §17 example already uses the correct
 
 ## Project Wycheproof (added 2026-12-04)
 
-`tests/data/wycheproof/*.txt` (27 files, 5,586 cases): published vectors from a third-party corpus
+`tests/data/wycheproof/*.txt` (37 files): published vectors from a third-party corpus
 (<https://github.com/C2SP/wycheproof>, Apache-2.0, commit `c0cfeee0654850a5f407628a00381e6e685227cd`), transcribed by script, provenance
-recorded. The script (`D:\reference\c2sp\wycheproof\convert.py`, SHA-256 `97e4169bf502fdde3d02f7f3984005dfcccaa7475d02f6066ad1dbf23da1332d`) is
+recorded. The script (`D:\reference\c2sp\wycheproof\convert.py`, SHA-256 `12375f3384cf24da82cfe66ebe301bfae2b52b49a1fdacdafff29224885bc43b`) is
 standard-library Python run once outside the repository; no value is computed by it, every hex string is copied from the JSON.
 The first line of each data file names its source file and that file's SHA-256, every case keeps its upstream `tcId`, and the
 tests read the files with `std` only. Not a specification vector and not an interoperability claim: see `docs/notes/wycheproof.md`.

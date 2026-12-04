@@ -385,6 +385,14 @@ fn hkdf_sha256() {
 fn hkdf_sha384() {
     hkdf_run::<Sha384>(data!("hkdf_sha384_test"), 83);
 }
+#[test]
+fn hkdf_sha1() {
+    hkdf_run::<Sha1>(data!("hkdf_sha1_test"), 87);
+}
+#[test]
+fn hkdf_sha512() {
+    hkdf_run::<Sha512>(data!("hkdf_sha512_test"), 83);
+}
 
 // ----------------------------------------------------------------------------------------------- X25519
 
@@ -518,6 +526,10 @@ fn ecdsa_p384_sha384_p1363() {
     ecdsa_run(data!("ecdsa_secp384r1_sha384_p1363_test"), 137, true);
 }
 #[test]
+fn ecdsa_p384_sha256_der() {
+    ecdsa_run(data!("ecdsa_secp384r1_sha256_test"), 363, false);
+}
+#[test]
 fn ecdsa_p384_sha512_der() {
     ecdsa_run(data!("ecdsa_secp384r1_sha512_test"), 364, false);
 }
@@ -564,6 +576,18 @@ fn rsa_pkcs1_v15_2048_sha256() {
 fn rsa_pkcs1_v15_3072_sha256() {
     rsa_pkcs1_run(data!("rsa_signature_3072_sha256_test"), 259);
 }
+#[test]
+fn rsa_pkcs1_v15_2048_sha384() {
+    rsa_pkcs1_run(data!("rsa_signature_2048_sha384_test"), 258);
+}
+#[test]
+fn rsa_pkcs1_v15_2048_sha512() {
+    rsa_pkcs1_run(data!("rsa_signature_2048_sha512_test"), 259);
+}
+#[test]
+fn rsa_pkcs1_v15_4096_sha256() {
+    rsa_pkcs1_run(data!("rsa_signature_4096_sha256_test"), 258);
+}
 
 fn rsa_pss_run(src: (&str, &str), expect: usize) {
     each(src, expect, |g, c| {
@@ -600,6 +624,18 @@ fn rsa_pss_2048_sha384_mgf1_48() {
     rsa_pss_run(data!("rsa_pss_2048_sha384_mgf1_48_test"), 141);
 }
 #[test]
+fn rsa_pss_3072_sha256_mgf1_32() {
+    rsa_pss_run(data!("rsa_pss_3072_sha256_mgf1_32_test"), 108);
+}
+#[test]
+fn rsa_pss_4096_sha256_mgf1_32() {
+    rsa_pss_run(data!("rsa_pss_4096_sha256_mgf1_32_test"), 108);
+}
+#[test]
+fn rsa_pss_4096_sha512_mgf1_64() {
+    rsa_pss_run(data!("rsa_pss_4096_sha512_mgf1_64_test"), 179);
+}
+#[test]
 fn rsa_pss_misc() {
     rsa_pss_run(data!("rsa_pss_misc_test"), 96);
 }
@@ -608,7 +644,16 @@ fn rsa_pss_misc() {
 
 #[test]
 fn rsa_pkcs1_v15_decrypt_2048() {
-    each(data!("rsa_pkcs1_2048_test"), 67, |g, c| {
+    rsa_decrypt_run(data!("rsa_pkcs1_2048_test"), 67);
+}
+
+#[test]
+fn rsa_pkcs1_v15_decrypt_3072() {
+    rsa_decrypt_run(data!("rsa_pkcs1_3072_test"), 67);
+}
+
+fn rsa_decrypt_run(src: (&str, &str), expect: usize) {
+    each(src, expect, |g, c| {
         let key = RsaPrivateKey::from_be_bytes(&g.h("n"), &g.h("e"), &g.h("d"))
             .map_err(|e| format!("key: {e:?}"))?;
         let (msg, ct) = (c.h("msg"), c.h("ct"));

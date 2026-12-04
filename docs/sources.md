@@ -225,7 +225,7 @@ nonce rules: RFC 5288 §3, RFC 7905 §2, RFC 5289 §3 (read), RFC 8422 §6 (the 
 ## Project Wycheproof (`tests/wycheproof.rs`, 2026-12-04)
 
 Third-party test vectors, not a specification: <https://github.com/C2SP/wycheproof> at commit
-`c0cfeee0654850a5f407628a00381e6e685227cd`, Apache-2.0, `testvectors_v1/`. 27 files subset by script into
+`c0cfeee0654850a5f407628a00381e6e685227cd`, Apache-2.0, `testvectors_v1/`. 37 files subset by script into
 `tests/data/wycheproof/`; provenance, size decisions and every `acceptable` decision are in `docs/notes/wycheproof.md`.
 No RFC, NIST or ITU text was read for this task: the policies the vectors check are the ones already cited in
 `docs/notes/audit-rsa.md`, `docs/notes/ec.md` and `docs/notes/aead.md`.
