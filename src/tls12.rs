@@ -1172,6 +1172,8 @@ pub struct Client<A: Authenticator> {
     reassembly: RecordHandshakeBuffer,
     input: Vec<u8>,
     output: Vec<u8>,
+    /// Lengths of the flights already delimited at the front of `output` (see [`Client::take_flight`]).
+    flights: VecDeque<usize>,
     events: VecDeque<Event>,
     dead: bool,
 }
@@ -1198,10 +1200,12 @@ impl<A: Authenticator> Client<A> {
             reassembly: RecordHandshakeBuffer::new(),
             input: Vec::new(),
             output: Vec::new(),
+            flights: VecDeque::new(),
             events: VecDeque::new(),
             dead: false,
         };
         c.tx.write(ContentType::Handshake, &hello, &mut c.output)?;
+        c.end_flight();
         Ok(c)
     }
 
@@ -1229,9 +1233,29 @@ impl<A: Authenticator> Client<A> {
         self.dead || self.hs.is_closed()
     }
 
-    /// The octets to send to the server, emptied by the call.
+    /// The octets to send to the server, emptied by the call: every flight queued so far, concatenated.
     pub fn take_output(&mut self) -> Vec<u8> {
+        self.flights.clear();
         core::mem::take(&mut self.output)
+    }
+
+    /// The oldest queued flight as one contiguous buffer, or `None` when nothing is queued.
+    ///
+    /// A flight is what one call ([`Client::new`], [`Client::handle_input`], [`Client::send_application_data`] or
+    /// [`Client::close`]) queued. The client's last handshake flight (`ClientKeyExchange`, `ChangeCipherSpec` and
+    /// `Finished`, three records) is therefore one buffer that can go out in a single transport write, which
+    /// Windows RDP servers expect. [`Client::take_output`] still returns everything queued, flights concatenated.
+    pub fn take_flight(&mut self) -> Option<Vec<u8>> {
+        let n = self.flights.pop_front()?;
+        Some(self.output.drain(..n).collect())
+    }
+
+    /// Delimits the octets queued since the last flight as one flight.
+    fn end_flight(&mut self) {
+        let sealed: usize = self.flights.iter().sum();
+        if self.output.len() > sealed {
+            self.flights.push_back(self.output.len() - sealed);
+        }
     }
 
     /// The next event, if any.
@@ -1245,6 +1269,12 @@ impl<A: Authenticator> Client<A> {
     ///
     /// Any protocol or record error. It is fatal; the alert to send is already in [`Client::take_output`].
     pub fn handle_input(&mut self, data: &[u8]) -> Result<()> {
+        let r = self.handle_input_inner(data);
+        self.end_flight();
+        r
+    }
+
+    fn handle_input_inner(&mut self, data: &[u8]) -> Result<()> {
         if self.dead {
             return Err(Error::Invalid("connection is closed"));
         }
@@ -1268,7 +1298,10 @@ impl<A: Authenticator> Client<A> {
         }
     }
 
-    /// Sends application data, fragmented as the record layer needs.
+    /// Sends application data. A write of at most [`crate::record::MAX_PLAINTEXT_LEN`] (2^14) octets is exactly
+    /// one record: no 1/n-1 split, no padding, no coalescing with an earlier write. A longer write is cut into
+    /// records of that size, the last one shorter. An empty write queues nothing (RFC 5246 section 6.2.1 only
+    /// permits zero-length application data records). Each call is one flight for [`Client::take_flight`].
     ///
     /// # Errors
     ///
@@ -1279,8 +1312,14 @@ impl<A: Authenticator> Client<A> {
                 "application data before the handshake is complete",
             ));
         }
-        self.tx
-            .write(ContentType::ApplicationData, data, &mut self.output)
+        if data.is_empty() {
+            return Ok(());
+        }
+        let r = self
+            .tx
+            .write(ContentType::ApplicationData, data, &mut self.output);
+        self.end_flight();
+        r
     }
 
     /// Closes: queues a `close_notify` and forgets the keys; the server's `close_notify` then yields
@@ -1294,7 +1333,9 @@ impl<A: Authenticator> Client<A> {
             return Err(Error::Invalid("connection is closed"));
         }
         let outs = self.hs.close()?;
-        self.apply(outs)
+        let r = self.apply(outs);
+        self.end_flight();
+        r
     }
 
     fn fail(&mut self, e: Error, engine_alert: Option<Alert>) -> Error {
