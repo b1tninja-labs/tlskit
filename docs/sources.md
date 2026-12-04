@@ -102,3 +102,11 @@ otherwise. Calls issued in parallel errored where the same call alone worked; `r
   `primarysource itu index X.690#2021-02`), RFC 3279 and RFC 5480 ECDSA sections, SEC 1. The strict-DER row says so.
 - From memory, validated only by tests: Renes-Costello-Batina formulas, X25519 low-order points. See `docs/notes/oracles.md`.
 - Not built: compressed points, P-521, X448, SPKI parsing, blinding, A.2.1 key generation with extra bits.
+
+## DTLS cookie exchange (`dtls-cookie`, 2026-12-04)
+
+- RFC 6347 §4.2.1 and §4.2.6 read through `rfc_read` (cites in `docs/notes/dtls-cookie.md`). RFC 6347 is obsolete by
+  status (RFC 9147); RFC 9147 is DTLS 1.3 only, so no current text restates DTLS 1.2 and this module follows the
+  obsolete RFC 6347 text. RFC 5246 §7.4.1.2 (obsolete by RFC 9846) for the ClientHello extensions tail.
+- RFC 6347 has 9 reported errata and none verified; the ClientHello grammar omits extensions (eid 3917) and the
+  HelloVerifyRequest version rule contradicts itself (eid 4103). Not read: §4.2.2, §4.2.4, §4.1.
