@@ -7,6 +7,8 @@
 mod common;
 #[path = "common/psk_server.rs"]
 mod psk_server;
+mod tls12_resume_support;
+mod tls12_support;
 use common::tls13_peer::Alg;
 use common::{hex, pattern, unhex};
 use psk_server::{CountAuth, config, full_connection, hello, inputs, record_full};
@@ -358,8 +360,31 @@ fn export_into_checks_the_buffer_length() {
 }
 
 #[test]
-#[ignore = "not implemented: the TLS 1.2 engine does not exist yet; the TLS 1.3 half is tls13_engine_exposes_the_exporter"]
-fn engines_expose_the_exporter() {}
+fn engines_expose_the_exporter() {
+    // The TLS 1.2 engine: the full live coverage is in `tests/tls12_resume.rs`; this is the by-hand reference check.
+    use tls12_resume_support::{FullOpts, full, reference_export};
+    use tlskit::tls12::Resume12;
+    let c = full(
+        0xc02b,
+        tls12_support::X25519,
+        Resume12::new(tlskit::resume::Policy12::default(), 1),
+        3,
+        FullOpts::default(),
+    );
+    let got =
+        c.hs.export_keying_material(b"EXPERIMENTAL e", Some(b"c"), 24)
+            .unwrap();
+    let want = reference_export(
+        false,
+        &c.server.master,
+        &c.server.client_random,
+        &c.server.random,
+        b"EXPERIMENTAL e",
+        Some(b"c"),
+        24,
+    );
+    assert_eq!(got, want);
+}
 
 /// RFC 9846 section 7.5 written from the scripted server's own exporter secret (`tls13_peer::Alg`, no code of
 /// `src/exporter.rs` or the engine).

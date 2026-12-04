@@ -6,7 +6,7 @@
 //!
 //! `tls13_psk_resumption` and `engines_use_resume_building_blocks` drive the TLS 1.3 client engine against the
 //! scripted server of `tests/common/psk_server.rs` (an independent reference for the binder, the resumed key schedule
-//! and the ticket PSK). `tls12_session_resumption` stays an ignored stub: it needs the TLS 1.2 abbreviated handshake.
+//! and the ticket PSK). `tls12_session_resumption` runs the TLS 1.2 abbreviated handshake through the engine.
 //! The pure pieces are tested below under rows of their own.
 
 #![allow(
@@ -19,6 +19,8 @@
 mod common;
 #[path = "common/psk_server.rs"]
 mod psk_server;
+mod tls12_resume_support;
+mod tls12_support;
 
 use common::tls13_peer::{Alg, ParsedClientHello, Server, fake_chain};
 use common::{hex, unhex};
@@ -461,9 +463,132 @@ fn tls13_psk_resumption() {
     let mut hh = new_resumed(c, t384).unwrap();
     assert!(parse(&hello(&mut hh)).ext(41).is_none());
 }
+/// TLS 1.2 abbreviated handshakes through the engine: by session id and by ticket, the reversed order of the
+/// `ChangeCipherSpec` and Finished messages, fresh randoms with the stored main secret, the key block and the
+/// Finished messages checked against the scripted server's independent PRF. The fallback, the extended main
+/// secret aborts, ticket expiry and the store are in `tests/tls12_resume.rs`.
 #[test]
-#[ignore = "not implemented: tls12 session resumption"]
-fn tls12_session_resumption() {}
+#[allow(clippy::too_many_lines)] // one scenario table, by id and by ticket, over three suites
+fn tls12_session_resumption() {
+    use tls12_resume_support::*;
+    use tls12_support::{P256, P384, X25519, random, suite_sha384};
+    use tlskit::tls12::{Handshake, Resume12};
+    let policy = Policy12::default();
+    for (suite, group) in [(0xc02b_u16, X25519), (0xc030, P256), (0xcca9, P384)] {
+        let sha384 = suite_sha384(suite);
+        for by_ticket in [false, true] {
+            let mut store = MemorySessionStore::new(4, policy);
+            let first = if by_ticket {
+                FullOpts {
+                    sid: vec![],
+                    ticket: Some((b"ticket-one".to_vec(), 3600)),
+                    ..FullOpts::default()
+                }
+            } else {
+                FullOpts::default()
+            };
+            let mut c1 = full(
+                suite,
+                group,
+                Resume12::new(policy, 1_000).with_tickets(by_ticket),
+                1,
+                first,
+            );
+            assert!(!c1.hs.resumed());
+            let h1 = parse_hello(&c1.ch);
+            assert_eq!(h1.ext(SESSION_TICKET).is_some(), by_ticket);
+            c1.hs.update_store(&mut store, 1_000);
+            assert_eq!(store.session_count(), 1);
+            let s = store.get12(NAME, 1_001).unwrap();
+            assert_eq!(s.session_id.is_empty(), by_ticket);
+            let saved = c1.saved.clone();
+
+            let r = Resume12::from_store(&mut store, NAME, policy, 2_000).with_tickets(by_ticket);
+            let (mut hs2, ch2) =
+                Handshake::new_resuming(cfg_ems(suite, true), random(2), r).unwrap();
+            let h2 = parse_hello(&ch2);
+            assert!(
+                h2.ext(0x0017).is_some(),
+                "the extension is repeated (RFC 7627 section 5.3)"
+            );
+            if by_ticket {
+                assert_eq!(h2.ext(SESSION_TICKET), Some(&b"ticket-one".to_vec()));
+                assert_eq!(
+                    h2.sid.len(),
+                    32,
+                    "a client-chosen id lets the echo tell resumption"
+                );
+            } else {
+                assert_eq!(h2.sid, vec![0xaa; 32]);
+                assert!(h2.ext(SESSION_TICKET).is_none());
+            }
+            assert_ne!(
+                h2.random, c1.server.client_random,
+                "a fresh ClientHello.random"
+            );
+            let mut o = ResumeOpts::new(&saved);
+            if by_ticket {
+                o.renew = Some((b"ticket-two".to_vec(), 3600));
+            }
+            assert_ne!(
+                o.server_random, c1.server.random,
+                "a fresh ServerHello.random"
+            );
+            let done = drive_resume(&mut hs2, &ch2, &saved, &o).unwrap();
+            // The server sent ChangeCipherSpec and Finished first; the client answers: its CCS, the write keys,
+            // its Finished, then the handshake is established.
+            assert_eq!(
+                done.shape,
+                ["ccs", "write_keys", "handshake", "established"]
+            );
+            assert_eq!(
+                done.client_finished,
+                tls12_support::hs(20, &done.expected_finished)
+            );
+            assert_eq!(done.read_keys.key(), done.kb.server.0.as_slice());
+            assert_eq!(done.read_keys.fixed_iv(), done.kb.server.1.as_slice());
+            assert_eq!(done.write_keys.key(), done.kb.client.0.as_slice());
+            assert_eq!(done.write_keys.fixed_iv(), done.kb.client.1.as_slice());
+            let old = key_block(
+                suite,
+                &saved.master,
+                &c1.server.client_random,
+                &c1.server.random,
+            );
+            assert_ne!(
+                old.client.0, done.kb.client.0,
+                "the key block uses the fresh randoms"
+            );
+            assert!(hs2.resumed() && hs2.accepts_application_data());
+            assert!(hs2.extended_master_secret());
+            // The exporter of the resumed connection: the stored main secret, this connection's randoms.
+            let got = hs2
+                .export_keying_material(b"EXPERIMENTAL resumed", Some(b"x"), 48)
+                .unwrap();
+            assert_eq!(
+                got,
+                reference_export(
+                    sha384,
+                    &saved.master,
+                    &done.client_random,
+                    &done.server_random,
+                    b"EXPERIMENTAL resumed",
+                    Some(b"x"),
+                    48
+                )
+            );
+            // The session to keep: the same main secret and id, with the renewed ticket when one came.
+            let s2 = hs2.session().unwrap();
+            assert_eq!(s2.main_secret.as_bytes(), saved.master.as_slice());
+            assert_eq!(s2.session_id, s.session_id);
+            if by_ticket {
+                assert_eq!(s2.ticket.as_ref().unwrap().as_bytes(), b"ticket-two");
+            }
+            hs2.update_store(&mut store, 2_000);
+            assert_eq!(store.session_count(), 1);
+        }
+    }
+}
 
 /// ClientHello2 after a HelloRetryRequest: the binder transcript is message_hash(ClientHello1), the
 /// HelloRetryRequest and the truncated ClientHello2 (RFC 9846 section 4.3.11.2); the ticket age is recomputed, a PSK

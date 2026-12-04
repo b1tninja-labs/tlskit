@@ -222,6 +222,16 @@ nonce rules: RFC 5288 §3, RFC 7905 §2, RFC 5289 §3 (read), RFC 8422 §6 (the 
 §3 (lines 154 to 871, read; both errata on file read and irrelevant to records). Not read: RFC 5246 appendices A.6 and E and
 §7.2.2, RFC 9147, RFC 8449. `cite:` lines are in `docs/notes/record.md`.
 
+## TLS 1.2 resumption and exporter in the client engine (branch `resume12`, 2026-12-04)
+
+- Read through `primarysource` (`rfc_read`), `cite:` lines in `docs/notes/tls12_resume.md`: RFC 5246 §7.3 (whole; the abbreviated
+  flow is figure 2 and ¶19 to ¶22), RFC 5077 §3 to §3.4 (whole), RFC 7627 §5.3 (whole). Status through `rfc_info`: RFC 5077 and
+  RFC 5246 and RFC 7627 are obsolete, RFC 9846 (current) lists all three as obsoleted and "specifies new requirements for TLS 1.2
+  implementations" in its abstract; RFC 9846 Appendix D was **not** read in this branch, so whether it adds a TLS 1.2 resumption or
+  ticket rule is unverified here (the `resume` branch read it and found renames only).
+- Not read: RFC 5077 §4 and §5, RFC 5246 §7.2.2 beyond the one-line hit, §7.4.1.3 beyond what `resume` read, RFC 7627 §5.4
+  (taken from the `exporter` notes), RFC 9846 Appendix D.
+
 ## Project Wycheproof (branch `wycheproof`)
 
 Not an RFC: third-party test vectors, Apache-2.0, <https://github.com/C2SP/wycheproof>, commit
@@ -240,6 +250,7 @@ Read: RFC 5289 §3.1 (code points and PRF/MAC of the `_SHA256`/`_SHA384` suites;
 `_SHA` code points; RFC 4492 is obsolete by RFC 8422, itself obsolete by RFC 9846, with no later text restating the table), RFC 5246 §5
 paragraph 3 (SHA-256 PRF default) and §6.3 (key block, no IV for CBC), RFC 7366 §3 (encrypt-then-MAC, read only to record that it is not
 implemented). Not read: RFC 10015 beyond its status line, RFC 7366 §4 onward, the erratum on RFC 7366 §3.
+
 ## TLS 1.2 server (`tls12_server`, branch `server12`; details and `cite:` lines in `docs/notes/tls12-server.md`)
 
 - Read through `primarysource` (`rfc_read`): RFC 5246 §7.4.1.2, §7.4.1.3, §7.4.1.4 (with §7.4.1.4.1), §7.4.2, §7.4.3, §7.4.5, §7.4.7.1;
