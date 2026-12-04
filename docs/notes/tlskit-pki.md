@@ -177,3 +177,13 @@ every single-bit flip of the three OpenSSL certificates, the RFC 7468 Figure 16 
 surviving flip costs a modular exponentiation); depth bombs from 1 to 5000 nested SEQUENCEs, 5000 levels of indefinite length and a deep field inside a
 certificate-shaped input; eleven crafted length fields; truncations and flips of the three SPKI encodings, each carried in a freshly framed certificate;
 damaged key PEM (every truncation, byte flips). Each call runs under `catch_unwind` and a 2 s bound.
+
+## Verification of the sibling layout (2026-12-04)
+
+The CI layout was simulated outside the repository, in `D:/temp/ci-sim/`: a fresh clone of branch `derslim` as `tlskit/` and fresh clones of the
+three committed siblings (`berkit` 377f1be, `pemkit` 28ac01f, `x509kit` a29b27f; the untracked `x509read` is therefore absent, as in CI) beside it.
+From `tlskit/`, `cargo build --workspace --locked` succeeded (so `Cargo.lock` is current and every path resolves), and the `smoke`,
+`roadmap_rows`, `docs_sync` and `noleak` tests and the CLI's `commands` and `formats` tests passed. The GitHub workflow itself was **not run**.
+Found on the way, not caused by this change: the CI job `no_std` runs `! grep -rnE '(^|[^a-z_])std::|extern crate std|use std' src`, which matches the
+`extern crate std` and `std::thread_local!` lines of the test modules in `src/ct.rs` and `src/record_tls12.rs` on `main` too, so that step would fail
+as written (owner: restrict the grep to non-test code, or exclude those two blocks).
