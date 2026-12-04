@@ -1,0 +1,548 @@
+//! RSA for TLS: signature verification, encryption to a public key and, for a later server role,
+//! the private-key operations.
+//!
+//! Schemes (RFC 8017): RSASSA-PKCS1-v1_5 (section 8.2), RSASSA-PSS (section 8.1, EMSA-PSS in
+//! section 9.1, MGF1 in appendix B.2.1) and RSAES-PKCS1-v1_5 (section 7.2). The caller extracts the
+//! modulus and exponent from the certificate; this crate parses no X.509.
+//!
+//! # Design
+//!
+//! * Verification is **re-encode and compare**: the expected encoded message is built from the
+//!   claimed hash and compared whole with the one recovered from the signature. Nothing is ever
+//!   parsed out of the recovered block, which is what defeats Bleichenbacher-style forgeries with
+//!   a small public exponent. All verification failures return one error value, so the caller
+//!   cannot tell padding failures from digest failures.
+//! * Verification functions take the **message digest** the caller computed, plus the [`HashAlg`]
+//!   that names it. RSASSA-PSS must hash internally (MGF1 and the salted hash), so those functions
+//!   also take an [`RsaHasher`], a one-method trait the caller implements over its hash module.
+//! * There is no randomness here. Encryption and PSS signing take the random bytes (`PS`, the
+//!   salt) from the caller.
+//! * Keys are checked on construction: odd modulus of 1024 to 16384 bits, odd public exponent of
+//!   at least 3 and at most 256 bits, below the modulus. Exponent 3 is accepted (certificates
+//!   with it exist and must verify); [`RsaPublicKey::has_conventional_exponent`] lets a policy
+//!   layer refuse it.
+//!
+//! RSA key exchange in TLS 1.2 is deprecated (RFC 10015, section 4: clients MUST NOT offer and
+//! servers MUST NOT select RSA cipher suites). [`RsaPublicKey::encrypt_pkcs1_v15`] and the matching
+//! decrypt are kept as primitives only; a handshake engine should refuse that key exchange unless
+//! the caller sets an explicit flag.
+//!
+//! # Private keys and timing
+//!
+//! [`RsaPrivateKey`] holds `(n, e, d)` and exponentiates with [`Uint::mod_exp_secret`]. No CRT,
+//! so a fault cannot reveal a factor; the result is re-checked with the public exponent before it
+//! is released. No blinding. See [`crate::bignum`] for the honest limits of the constant-time
+//! claim; padding checks in [`RsaPrivateKey::decrypt_pkcs1_v15_fixed`] are mask based, the generic
+//! [`RsaPrivateKey::decrypt_pkcs1_v15`] is not and is an oracle if misused.
+
+use crate::bignum::{MAX_BITS, Uint};
+use crate::error::{Error, Result};
+use alloc::vec;
+use alloc::vec::Vec;
+use core::fmt;
+
+/// The smallest modulus accepted, in bits.
+pub const MIN_MODULUS_BITS: usize = 1024;
+
+/// The longest public exponent accepted, in bits.
+pub const MAX_EXPONENT_BITS: usize = 256;
+
+const BAD_SIGNATURE: Error = Error::Invalid("rsa signature invalid");
+
+/// A hash function named in a `DigestInfo` or used inside RSASSA-PSS.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HashAlg {
+    /// SHA-1 (legacy; certificates only).
+    Sha1,
+    /// SHA-256.
+    Sha256,
+    /// SHA-384.
+    Sha384,
+    /// SHA-512.
+    Sha512,
+}
+
+impl HashAlg {
+    /// The digest length in octets.
+    #[must_use]
+    pub const fn digest_len(self) -> usize {
+        match self {
+            Self::Sha1 => 20,
+            Self::Sha256 => 32,
+            Self::Sha384 => 48,
+            Self::Sha512 => 64,
+        }
+    }
+
+    /// The DER `DigestInfo` up to, but excluding, the digest (RFC 8017 section 9.2, note 1).
+    #[must_use]
+    pub const fn digest_info_prefix(self) -> &'static [u8] {
+        match self {
+            Self::Sha1 => &[
+                0x30, 0x21, 0x30, 0x09, 0x06, 0x05, 0x2b, 0x0e, 0x03, 0x02, 0x1a, 0x05, 0x00, 0x04,
+                0x14,
+            ],
+            Self::Sha256 => &[
+                0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02,
+                0x01, 0x05, 0x00, 0x04, 0x20,
+            ],
+            Self::Sha384 => &[
+                0x30, 0x41, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02,
+                0x02, 0x05, 0x00, 0x04, 0x30,
+            ],
+            Self::Sha512 => &[
+                0x30, 0x51, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02,
+                0x03, 0x05, 0x00, 0x04, 0x40,
+            ],
+        }
+    }
+}
+
+/// The hashing RSASSA-PSS needs, supplied by the caller from its hash implementations.
+pub trait RsaHasher {
+    /// The digest of the concatenation of `parts` under `alg`. It must return exactly
+    /// [`HashAlg::digest_len`] octets; the RSA code refuses anything else.
+    fn digest(&self, alg: HashAlg, parts: &[&[u8]]) -> Vec<u8>;
+}
+
+/// An RSA public key.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RsaPublicKey {
+    n: Uint,
+    e: Uint,
+    k: usize,
+}
+
+impl fmt::Debug for RsaPublicKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "RsaPublicKey {{ modulus_bits: {}, exponent: {:?} }}",
+            self.n.bits(),
+            self.e
+        )
+    }
+}
+
+impl RsaPublicKey {
+    /// Build a key from the big-endian modulus and exponent as they appear in a certificate (a
+    /// leading zero octet is fine).
+    ///
+    /// # Errors
+    ///
+    /// As [`RsaPublicKey::new`], plus [`Error::TooLong`] for oversized integers.
+    pub fn from_be_bytes(n: &[u8], e: &[u8]) -> Result<Self> {
+        Self::new(Uint::from_be_bytes(n)?, Uint::from_be_bytes(e)?)
+    }
+
+    /// Build a key, applying the size and exponent rules in the module documentation.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unsupported`] for a modulus under [`MIN_MODULUS_BITS`]; [`Error::Invalid`] for an
+    /// even modulus, an even or tiny exponent, or an exponent not below the modulus;
+    /// [`Error::TooLong`] for a modulus over [`MAX_BITS`] or an exponent over
+    /// [`MAX_EXPONENT_BITS`].
+    pub fn new(n: Uint, e: Uint) -> Result<Self> {
+        let bits = n.bits();
+        if bits > MAX_BITS {
+            return Err(Error::TooLong("rsa modulus"));
+        }
+        if bits < MIN_MODULUS_BITS {
+            return Err(Error::Unsupported("rsa modulus under 1024 bits"));
+        }
+        if !n.is_odd() {
+            return Err(Error::Invalid("rsa modulus is even"));
+        }
+        if e.bits() > MAX_EXPONENT_BITS {
+            return Err(Error::TooLong("rsa public exponent"));
+        }
+        if !e.is_odd() || e.bits() < 2 {
+            return Err(Error::Invalid(
+                "rsa public exponent must be odd and at least 3",
+            ));
+        }
+        if e >= n {
+            return Err(Error::Invalid("rsa public exponent not below the modulus"));
+        }
+        Ok(Self {
+            k: bits.div_ceil(8),
+            n,
+            e,
+        })
+    }
+
+    /// The modulus length in bits.
+    #[must_use]
+    pub fn modulus_bits(&self) -> usize {
+        self.n.bits()
+    }
+
+    /// The modulus length in octets (`k` in RFC 8017).
+    #[must_use]
+    pub const fn modulus_len(&self) -> usize {
+        self.k
+    }
+
+    /// Is the exponent 65537 or larger, as every current certificate authority issues?
+    #[must_use]
+    pub fn has_conventional_exponent(&self) -> bool {
+        self.e >= Uint::from_u64(65537)
+    }
+
+    /// RSAEP / RSAVP1: `x ^ e mod n` for `0 <= x < n`.
+    fn public_op(&self, x: &Uint) -> Result<Uint> {
+        if *x >= self.n {
+            return Err(Error::Invalid("rsa representative out of range"));
+        }
+        x.mod_exp(&self.e, &self.n)
+    }
+
+    /// Steps 1 and 2 of the verification operations: length check, OS2IP, RSAVP1.
+    fn recover(&self, sig: &[u8]) -> Result<Uint> {
+        if sig.len() != self.k {
+            return Err(BAD_SIGNATURE);
+        }
+        let s = Uint::from_be_bytes(sig)?;
+        if s.is_zero() {
+            return Err(BAD_SIGNATURE);
+        }
+        self.public_op(&s).map_err(|_| BAD_SIGNATURE)
+    }
+
+    /// RSASSA-PKCS1-v1_5-VERIFY (RFC 8017 section 8.2.2) over a digest the caller computed.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] if the signature does not verify or the digest length does not match
+    /// `alg`; [`Error::Unsupported`] if the modulus is too short for the encoding.
+    pub fn verify_pkcs1_v15(&self, alg: HashAlg, digest: &[u8], sig: &[u8]) -> Result<()> {
+        let expected = emsa_pkcs1_v15(alg, digest, self.k)?;
+        let m = self.recover(sig)?;
+        let em = m.to_be_bytes_padded(self.k).map_err(|_| BAD_SIGNATURE)?;
+        if ct_eq(&em, &expected) {
+            Ok(())
+        } else {
+            Err(BAD_SIGNATURE)
+        }
+    }
+
+    /// RSASSA-PSS-VERIFY (RFC 8017 section 8.1.2) over a digest the caller computed.
+    ///
+    /// `alg` hashes the message and the salted block, `mgf_alg` is the hash inside MGF1 and
+    /// `salt_len` the salt length. TLS 1.3 (RFC 9846 section 4.3.3) uses the same hash for both
+    /// and a salt as long as the digest.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] if the signature does not verify or the digest or hasher output has the
+    /// wrong length.
+    pub fn verify_pss<H: RsaHasher>(
+        &self,
+        hasher: &H,
+        alg: HashAlg,
+        mgf_alg: HashAlg,
+        salt_len: usize,
+        digest: &[u8],
+        sig: &[u8],
+    ) -> Result<()> {
+        let hlen = alg.digest_len();
+        if digest.len() != hlen {
+            return Err(Error::Invalid("digest length does not match the hash"));
+        }
+        let m = self.recover(sig)?;
+        let em_bits = self.n.bits() - 1;
+        let em_len = em_bits.div_ceil(8);
+        let em = m.to_be_bytes_padded(em_len).map_err(|_| BAD_SIGNATURE)?;
+        // Steps 3 to 14 of EMSA-PSS-VERIFY.
+        if em_len < hlen + salt_len + 2 || em[em_len - 1] != 0xbc {
+            return Err(BAD_SIGNATURE);
+        }
+        let (masked_db, rest) = em.split_at(em_len - hlen - 1);
+        let h = &rest[..hlen];
+        let top_mask = 0xffu8 >> (8 * em_len - em_bits);
+        if masked_db[0] & !top_mask != 0 {
+            return Err(BAD_SIGNATURE);
+        }
+        let mut db = mgf1(hasher, mgf_alg, h, masked_db.len())?;
+        for (d, m) in db.iter_mut().zip(masked_db) {
+            *d ^= m;
+        }
+        db[0] &= top_mask;
+        let sep = em_len - hlen - salt_len - 2;
+        if db[..sep].iter().any(|&b| b != 0) || db[sep] != 1 {
+            return Err(BAD_SIGNATURE);
+        }
+        let salt = &db[sep + 1..];
+        let h2 = hash_checked(hasher, alg, &[&[0u8; 8], digest, salt])?;
+        if ct_eq(h, &h2) {
+            Ok(())
+        } else {
+            Err(BAD_SIGNATURE)
+        }
+    }
+
+    /// RSAES-PKCS1-V1_5-ENCRYPT (RFC 8017 section 7.2.1). Kept as a primitive; see the module
+    /// documentation on the deprecation of RSA key exchange.
+    ///
+    /// `ps` is the padding string: exactly `k - msg.len() - 3` octets, all nonzero and, by the
+    /// caller's duty, random. It is a parameter because this crate has no randomness source.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::TooLong`] if `msg` is longer than `k - 11`; [`Error::Invalid`] if `ps` has the
+    /// wrong length or contains a zero octet.
+    pub fn encrypt_pkcs1_v15(&self, msg: &[u8], ps: &[u8]) -> Result<Vec<u8>> {
+        if msg.len() + 11 > self.k {
+            return Err(Error::TooLong("message for rsa encryption"));
+        }
+        if ps.len() != self.k - msg.len() - 3 || ps.contains(&0) {
+            return Err(Error::Invalid("rsa padding string"));
+        }
+        let mut em = Vec::with_capacity(self.k);
+        em.extend_from_slice(&[0, 2]);
+        em.extend_from_slice(ps);
+        em.push(0);
+        em.extend_from_slice(msg);
+        let c = self.public_op(&Uint::from_be_bytes(&em)?)?;
+        c.to_be_bytes_padded(self.k)
+    }
+}
+
+/// EMSA-PKCS1-v1_5-ENCODE (RFC 8017 section 9.2) over a digest.
+fn emsa_pkcs1_v15(alg: HashAlg, digest: &[u8], em_len: usize) -> Result<Vec<u8>> {
+    if digest.len() != alg.digest_len() {
+        return Err(Error::Invalid("digest length does not match the hash"));
+    }
+    let prefix = alg.digest_info_prefix();
+    let t_len = prefix.len() + digest.len();
+    if em_len < t_len + 11 {
+        return Err(Error::Unsupported("rsa modulus too short for the encoding"));
+    }
+    let mut em = Vec::with_capacity(em_len);
+    em.extend_from_slice(&[0, 1]);
+    em.resize(em_len - t_len - 1, 0xff);
+    em.push(0);
+    em.extend_from_slice(prefix);
+    em.extend_from_slice(digest);
+    Ok(em)
+}
+
+fn hash_checked<H: RsaHasher>(hasher: &H, alg: HashAlg, parts: &[&[u8]]) -> Result<Vec<u8>> {
+    let out = hasher.digest(alg, parts);
+    if out.len() == alg.digest_len() {
+        Ok(out)
+    } else {
+        Err(Error::Invalid("hasher returned the wrong digest length"))
+    }
+}
+
+/// MGF1 (RFC 8017 appendix B.2.1).
+fn mgf1<H: RsaHasher>(hasher: &H, alg: HashAlg, seed: &[u8], len: usize) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(len + alg.digest_len());
+    let mut counter = 0u32;
+    while out.len() < len {
+        out.extend_from_slice(&hash_checked(hasher, alg, &[seed, &counter.to_be_bytes()])?);
+        counter = counter.checked_add(1).ok_or(Error::TooLong("mgf1 mask"))?;
+    }
+    out.truncate(len);
+    Ok(out)
+}
+
+/// Compare two octet strings without an early exit on content (length is public).
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b) {
+        diff |= x ^ y;
+    }
+    core::hint::black_box(diff) == 0
+}
+
+/// The low octet of a word; the callers have masked it already.
+#[allow(clippy::cast_possible_truncation)]
+const fn lo8(x: u32) -> u8 {
+    x as u8
+}
+
+/// An RSA private key `(n, e, d)`. `Debug` prints nothing secret.
+#[derive(Clone)]
+pub struct RsaPrivateKey {
+    public: RsaPublicKey,
+    d: Uint,
+}
+
+impl fmt::Debug for RsaPrivateKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "RsaPrivateKey {{ modulus_bits: {}, d: <redacted> }}",
+            self.public.modulus_bits()
+        )
+    }
+}
+
+impl RsaPrivateKey {
+    /// Build from big-endian `n`, `e` and `d`.
+    ///
+    /// # Errors
+    ///
+    /// As [`RsaPublicKey::new`]; [`Error::Invalid`] if `d` is even (it is coprime to an even
+    /// group order, so it must be odd) or not below `n`. Consistency of `d` with the unknown
+    /// factorisation cannot be checked here; use [`RsaPrivateKey::check_pair`].
+    pub fn from_be_bytes(n: &[u8], e: &[u8], d: &[u8]) -> Result<Self> {
+        let public = RsaPublicKey::from_be_bytes(n, e)?;
+        let d = Uint::from_be_bytes(d)?;
+        if !d.is_odd() || d >= public.n {
+            return Err(Error::Invalid("rsa private exponent"));
+        }
+        Ok(Self { public, d })
+    }
+
+    /// The matching public key.
+    #[must_use]
+    pub const fn public_key(&self) -> &RsaPublicKey {
+        &self.public
+    }
+
+    /// Run a private operation on a fixed sample and the public operation back, returning
+    /// whether `(n, e, d)` are mutually consistent for that sample.
+    ///
+    /// # Errors
+    ///
+    /// Only for internal size failures.
+    pub fn check_pair(&self) -> Result<bool> {
+        let probe = Uint::from_u64(0x0123_4567_89ab_cdef);
+        match self.private_op(&probe) {
+            Ok(back) => Ok(self.public.public_op(&back)? == probe),
+            Err(_) => Ok(false),
+        }
+    }
+
+    /// RSADP / RSASP1: `c ^ d mod n` for `0 <= c < n`, re-checked with the public exponent.
+    fn private_op(&self, c: &Uint) -> Result<Uint> {
+        let m = c.mod_exp_secret(&self.d, &self.public.n)?;
+        if self.public.public_op(&m)? != *c {
+            return Err(Error::Invalid(
+                "rsa private operation failed its self-check",
+            ));
+        }
+        Ok(m)
+    }
+
+    /// RSASSA-PKCS1-v1_5-SIGN over a digest.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for a digest of the wrong length or a failed self-check;
+    /// [`Error::Unsupported`] if the modulus is too short.
+    pub fn sign_pkcs1_v15(&self, alg: HashAlg, digest: &[u8]) -> Result<Vec<u8>> {
+        let k = self.public.k;
+        let em = emsa_pkcs1_v15(alg, digest, k)?;
+        let s = self.private_op(&Uint::from_be_bytes(&em)?)?;
+        s.to_be_bytes_padded(k)
+    }
+
+    /// RSASSA-PSS-SIGN over a digest, with the salt supplied by the caller.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for a wrong digest length, a modulus too short for the salt, or a
+    /// failed self-check.
+    pub fn sign_pss<H: RsaHasher>(
+        &self,
+        hasher: &H,
+        alg: HashAlg,
+        mgf_alg: HashAlg,
+        digest: &[u8],
+        salt: &[u8],
+    ) -> Result<Vec<u8>> {
+        let hlen = alg.digest_len();
+        if digest.len() != hlen {
+            return Err(Error::Invalid("digest length does not match the hash"));
+        }
+        let em_bits = self.public.n.bits() - 1;
+        let em_len = em_bits.div_ceil(8);
+        if em_len < hlen + salt.len() + 2 {
+            return Err(Error::Invalid("rsa modulus too short for the salt"));
+        }
+        let h = hash_checked(hasher, alg, &[&[0u8; 8], digest, salt])?;
+        let sep = em_len - hlen - salt.len() - 2;
+        let mut db = vec![0u8; sep];
+        db.push(1);
+        db.extend_from_slice(salt);
+        let mask = mgf1(hasher, mgf_alg, &h, db.len())?;
+        for (d, m) in db.iter_mut().zip(&mask) {
+            *d ^= m;
+        }
+        db[0] &= 0xffu8 >> (8 * em_len - em_bits);
+        let mut em = db;
+        em.extend_from_slice(&h);
+        em.push(0xbc);
+        let s = self.private_op(&Uint::from_be_bytes(&em)?)?;
+        s.to_be_bytes_padded(self.public.k)
+    }
+
+    /// RSAES-PKCS1-V1_5-DECRYPT (RFC 8017 section 7.2.2) with a variable-time padding parse.
+    ///
+    /// Do not expose the distinction between success and failure to a peer: that is the
+    /// Bleichenbacher oracle. For TLS use [`RsaPrivateKey::decrypt_pkcs1_v15_fixed`].
+    ///
+    /// # Errors
+    ///
+    /// One [`Error::Invalid`] for every malformed ciphertext or padding.
+    pub fn decrypt_pkcs1_v15(&self, ct: &[u8]) -> Result<Vec<u8>> {
+        const BAD: Error = Error::Invalid("rsa decryption error");
+        let k = self.public.k;
+        if ct.len() != k || k < 11 {
+            return Err(BAD);
+        }
+        let c = Uint::from_be_bytes(ct)?;
+        let m = self.private_op(&c).map_err(|_| BAD)?;
+        let em = m.to_be_bytes_padded(k).map_err(|_| BAD)?;
+        if em[0] != 0 || em[1] != 2 {
+            return Err(BAD);
+        }
+        let sep = em[2..].iter().position(|&b| b == 0).ok_or(BAD)? + 2;
+        if sep < 10 {
+            return Err(BAD);
+        }
+        Ok(em[sep + 1..].to_vec())
+    }
+
+    /// Decrypt a message of known length, returning `fallback` (same length) instead of any
+    /// error, as TLS 1.2 requires for the premaster secret (RFC 5246 section 7.4.7.1, unverified
+    /// in detail; that RFC is obsoleted by RFC 9846). The padding is checked with masks, with no
+    /// branch on the decrypted bytes; whether the ciphertext length and range are acceptable is
+    /// public.
+    ///
+    /// The caller must make `fallback` fresh random per connection.
+    #[must_use]
+    pub fn decrypt_pkcs1_v15_fixed(&self, ct: &[u8], fallback: &[u8]) -> Vec<u8> {
+        let k = self.public.k;
+        let l = fallback.len();
+        if ct.len() != k || l + 11 > k {
+            return fallback.to_vec();
+        }
+        let em = Uint::from_be_bytes(ct)
+            .and_then(|c| self.private_op(&c))
+            .and_then(|m| m.to_be_bytes_padded(k));
+        let Ok(em) = em else {
+            return fallback.to_vec();
+        };
+        let sep = k - l - 1;
+        let mut bad = u32::from(em[0]) | u32::from(em[1] ^ 2) | u32::from(em[sep]);
+        for &b in &em[2..sep] {
+            bad |= (u32::from(b).wrapping_sub(1) >> 8) & 1;
+        }
+        // 0xff if anything was wrong, else 0x00, without branching.
+        let mask = lo8(((bad | bad.wrapping_neg()) >> 31).wrapping_neg());
+        fallback
+            .iter()
+            .zip(&em[k - l..])
+            .map(|(&f, &m)| (f & mask) | (m & !mask))
+            .collect()
+    }
+}
