@@ -220,3 +220,4 @@ pub fn gen_key(seed: u64, bits: usize, e: u64) -> TestKey {
 }
 
 pub mod rfc8448;
+pub mod rfc8448_trace;
