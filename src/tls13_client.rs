@@ -13,7 +13,9 @@ use alloc::vec::Vec;
 
 use crate::auth::{Authenticator, Verdict};
 use crate::error::{Alert, Error, Result};
-use crate::record::{ContentType, HandshakeBuffer, Tls13Receiver, Tls13Sender, Tls13Suite};
+use crate::record::{
+    ContentType, HandshakeBuffer, RecordVersionPolicy, Tls13Receiver, Tls13Sender, Tls13Suite,
+};
 use crate::resume::SessionStore;
 use crate::tls13::{Action, ClientInputs, Config, Handshake, LegacyOffer, Level, ResumeConfig};
 
@@ -132,13 +134,16 @@ impl<A: Authenticator> Client<A> {
         resume: ResumeConfig,
         legacy: LegacyOffer,
     ) -> Result<Self> {
+        let legacy_peer = !legacy.cipher_suites.is_empty();
         let hs = Handshake::new_full(cfg, inputs, auth, resume, legacy)?;
         let mut tx = Tls13Sender::new();
         tx.set_plaintext_version(0x0301);
+        let mut rx = Tls13Receiver::new();
+        rx.set_legacy_peer_possible(legacy_peer);
         let mut c = Self {
             hs,
             tx,
-            rx: Tls13Receiver::new(),
+            rx,
             hb: HandshakeBuffer::new(),
             input: Vec::new(),
             output: Vec::new(),
@@ -152,6 +157,13 @@ impl<A: Authenticator> Client<A> {
         c.pump()?;
         c.end_flight();
         Ok(c)
+    }
+
+    /// Chooses how the record version field of what the server sends is checked (default
+    /// [`RecordVersionPolicy::Strict`]: exactly `0x0303` on every record, RFC 9846 sections 5.1 and 5.2; see
+    /// `docs/notes/record-version.md`). Call it before feeding input.
+    pub fn set_record_version_policy(&mut self, policy: RecordVersionPolicy) {
+        self.rx.set_version_policy(policy);
     }
 
     /// The engine, for its secrets, the negotiated suite, the authenticator and the server's extensions.
