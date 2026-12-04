@@ -122,7 +122,9 @@ impl<const N: usize> Block<N> {
         }
     }
 
-    pub(crate) fn update(&mut self, mut data: &[u8], mut compress: impl FnMut(&[u8; N])) {
+    /// Absorb `data`. `compress` receives a run of whole blocks (a multiple of `N` octets): either the
+    /// internal buffer, or the longest block-aligned prefix of `data`, straight from the caller's slice.
+    pub(crate) fn update(&mut self, mut data: &[u8], mut compress: impl FnMut(&[u8])) {
         self.total = self.total.wrapping_add(data.len() as u128);
         if self.used > 0 {
             let take = (N - self.used).min(data.len());
@@ -134,9 +136,10 @@ impl<const N: usize> Block<N> {
                 self.used = 0;
             }
         }
-        while let Some((block, rest)) = data.split_first_chunk::<N>() {
-            compress(block);
-            data = rest;
+        let whole = data.len() - data.len() % N;
+        if whole > 0 {
+            compress(&data[..whole]);
+            data = &data[whole..];
         }
         if !data.is_empty() {
             self.buf[..data.len()].copy_from_slice(data);
@@ -145,7 +148,7 @@ impl<const N: usize> Block<N> {
     }
 
     /// Pad (0x80, zeros, big-endian bit length in the last `len_bytes` octets) and compress.
-    pub(crate) fn finish(&mut self, len_bytes: usize, mut compress: impl FnMut(&[u8; N])) {
+    pub(crate) fn finish(&mut self, len_bytes: usize, mut compress: impl FnMut(&[u8])) {
         let bits = self.total.wrapping_mul(8).to_be_bytes();
         self.buf[self.used] = 0x80;
         self.used += 1;
