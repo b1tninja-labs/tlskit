@@ -15,6 +15,7 @@
 )]
 
 mod common;
+mod tls12_resume_support;
 mod tls12_support;
 
 use std::collections::BTreeSet;
@@ -375,6 +376,12 @@ enum Class {
 /// `(file, name, class, reason)`. A new public type that holds octets or names a secret fails
 /// `the_inventory_covers_every_public_type_that_holds_octets` until it is added here with a class.
 const INVENTORY: &[(&str, &str, Class, &str)] = &[
+    (
+        "tls12_resume.rs",
+        "Resume12",
+        Class::Secret,
+        "a cached Session12: main secret, ticket",
+    ),
     (
         "tls.rs",
         "Client",
@@ -1982,6 +1989,7 @@ fn no_secret_in_debug_or_error() {
     tls12_server(&mut cov);
     tls13_server_and_resumption(&mut cov);
     tls_facade(&mut cov);
+    tls12_resumption(&mut cov);
 
     // Every entry that holds a secret or plaintext was built and looked at.
     let mut unexercised = Vec::new();
@@ -2016,6 +2024,11 @@ enum Wipe {
 use Wipe::{Drop as Own, No, Via, ViaGeneric};
 
 const WIPES: &[(&str, &str, Wipe)] = &[
+    (
+        "tls12_resume.rs",
+        "Resume12",
+        ViaGeneric("resume.rs", "Secret"),
+    ),
     ("tls.rs", "Client", ViaGeneric("tls13_keys.rs", "Secret")),
     (
         "tls.rs",
@@ -2880,4 +2893,102 @@ fn tls_facade(cov: &mut Coverage) {
             &m,
         );
     }
+}
+
+// ------------------------------------------------------------------ TLS 1.2 resumption
+
+fn tls12_resumption(cov: &mut Coverage) {
+    use tls12_resume_support::{FullOpts, NAME, ResumeOpts, cfg_ems, drive_resume, full};
+    use tlskit::resume::{MemorySessionStore, Policy12};
+    use tlskit::tls12::{Handshake, Resume12};
+    let policy = Policy12::default();
+    let t0 = 1_000u64;
+    let (suite, group) = (0xc02b, tls12_support::X25519);
+
+    // A first connection that is issued a ticket; its session is stored.
+    let ticket = marked(80, 24);
+    let mut store = MemorySessionStore::new(4, policy);
+    let mut c1 = full(
+        suite,
+        group,
+        Resume12::new(policy, t0),
+        1,
+        FullOpts {
+            sid: vec![],
+            ticket: Some((ticket.clone(), 3600)),
+            ..FullOpts::default()
+        },
+    );
+    c1.hs.update_store(&mut store, t0);
+    let saved = c1.saved.clone();
+    assert_eq!(store.session_count(), 1);
+    let session = c1.hs.session();
+    assert!(session.is_none(), "update_store takes the session");
+
+    for bad_finished in [false, true] {
+        let r = Resume12::from_store(&mut store, NAME, policy, t0 + 5);
+        let (mut hs, ch) =
+            Handshake::new_resuming(cfg_ems(suite, true), tls12_support::random(2), r).unwrap();
+        let mut owned: Vec<(&'static str, Vec<u8>)> = vec![
+            ("main secret", saved.master.clone()),
+            ("ticket", ticket.clone()),
+        ];
+        let mut o = ResumeOpts::new(&saved);
+        o.bad_finished = bad_finished;
+        let done = drive_resume(&mut hs, &ch, &saved, &o);
+        match done {
+            Ok(d) => {
+                for (n, k) in [("client", &d.kb.client), ("server", &d.kb.server)] {
+                    owned.push((
+                        if n == "client" {
+                            "client write key"
+                        } else {
+                            "server write key"
+                        },
+                        k.0.clone(),
+                    ));
+                    owned.push((
+                        if n == "client" {
+                            "client write iv"
+                        } else {
+                            "server write iv"
+                        },
+                        k.1.clone(),
+                    ));
+                }
+                let m = as_marks(&owned);
+                assert!(hs.resumed());
+                assert_debug_clean("resumed tls12::Handshake", &hs, &m);
+                assert_debug_clean("resumed read keys", &d.read_keys, &m);
+                assert_debug_clean("resumed write keys", &d.write_keys, &m);
+                let s = hs.session().unwrap();
+                assert_debug_clean("resumed Session12", &s, &m);
+                let exported = hs
+                    .export_keying_material(b"EXPERIMENTAL x", None, 32)
+                    .unwrap();
+                owned.push(("exported", exported));
+                let m = as_marks(&owned);
+                assert_debug_clean("resumed handshake after export", &hs, &m);
+                assert_debug_clean("store", &store, &m);
+                let e = hs.export_keying_material(b"", None, 8).unwrap_err();
+                assert_error_clean("export refused", &e, &m);
+            }
+            Err(e) => {
+                assert!(bad_finished);
+                let m = as_marks(&owned);
+                assert_error_clean("resumed Finished mismatch", &e, &m);
+                assert_debug_clean("failed resumed handshake", &hs, &m);
+                assert_debug_clean("alert", &hs.take_alert(), &m);
+            }
+        }
+    }
+
+    // The Resume12 value itself, with a session inside.
+    let r = Resume12::from_store(&mut store, NAME, policy, t0 + 5);
+    let marks: Vec<(&'static str, Vec<u8>)> = vec![
+        ("main secret", saved.master.clone()),
+        ("ticket", ticket.clone()),
+    ];
+    assert_debug_clean("Resume12", &r, &as_marks(&marks));
+    cov.hit("tls12_resume.rs", "Resume12");
 }

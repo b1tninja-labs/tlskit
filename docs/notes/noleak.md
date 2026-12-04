@@ -82,12 +82,11 @@ The branch was merged with `main` three times; each merge brought engines (`tls1
 inventory test failed at once for each new public type, which is its purpose: the owner must add every later engine type to
 `INVENTORY` (and `WIPES`) with a class, and give a secret-holding one a case in `tests/noleak.rs`.
 
-## To classify on merge
+## Classified after merge
 
-`src/tls12_resume.rs` (resume12) had not landed when this was written. Its public types (a `Resume12` configuration or state, and
-anything holding a session, ticket or main secret) will fail the inventory test until each is added to `INVENTORY` and `WIPES`; one
-that holds a `Session12`, `Ticket12` or main secret needs a case in `tests/noleak.rs` (a TLS 1.2 client offering a session to the
-scripted server, and a wrong-session refusal checked for the main secret).
+`tls12_resume::Resume12` (resume12) is Secret and covered by `tls12_resumption`: a full handshake issued a ticket, then a resumed
+handshake against the scripted abbreviated flight (and one with a corrupted server Finished), with the main secret, ticket, write keys
+and exported value as marks. Later types of that module need the same treatment.
 
 The combined client `tls::Client` is covered against the TLS 1.3 and TLS 1.2 servers with every draw of its `Random` seam as a mark
 (a failing source gives a fixed-string error).
@@ -103,6 +102,7 @@ re-exported from a private module is scanned in its defining file. An enum is sc
 
 | File | Type | Class | Holds |
 |---|---|---|---|
+| `tls12_resume.rs` | `Resume12` | Secret | a cached Session12: main secret, ticket |
 | `tls.rs` | `Client` | Secret | the combined client over the TLS 1.2 and TLS 1.3 engines |
 | `tls.rs` | `Config` | Public | caller configuration: versions, suites, names, ALPN |
 | `tls.rs` | `ConfigBuilder` | Public | caller configuration before validation |
