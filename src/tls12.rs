@@ -78,6 +78,17 @@ pub trait Random {
     fn fill(&mut self, out: &mut [u8]);
 }
 
+/// What a `ClientHello` built outside this engine offered beyond the suites, groups and schemes of its [`Config`]
+/// (the combined client of the `tls` module builds it): see [`Handshake::continue_after_client_hello`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Offered {
+    /// Whether `extended_master_secret` was in the `ClientHello`; the server may answer it only then.
+    pub extended_master_secret: bool,
+    /// Further extension types the `ClientHello` carried (ALPN, say). A server's answer to one of them is kept for
+    /// [`Handshake::server_extensions`] and not interpreted.
+    pub extensions: Vec<u16>,
+}
+
 /// What the client offers and requires.
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -281,8 +292,10 @@ enum ServerShare {
 
 /// What the configuration fixed for the whole handshake.
 #[derive(Clone, Copy)]
+#[allow(clippy::struct_excessive_bools)]
 struct Policy {
     require_ems: bool,
+    offered_ems: bool,
     tls13: bool,
     any_ecdhe: bool,
 }
@@ -296,6 +309,8 @@ pub struct Handshake {
     server_name: Option<String>,
     session_id: Vec<u8>,
     policy: Policy,
+    extra_offered: Vec<u16>,
+    server_extensions: Vec<(u16, Vec<u8>)>,
     rng: Box<dyn Random>,
     client_random: [u8; 32],
     server_random: [u8; 32],
@@ -442,6 +457,78 @@ impl Handshake {
     /// [`Config::allow_rsa_key_transport`], an unsupported group, an empty scheme list, a session id over 32
     /// octets or an unusable host name.
     pub fn new(config: Config, mut rng: Box<dyn Random>) -> Result<(Self, Vec<u8>)> {
+        let any_ecdhe = Self::validate(&config)?;
+        let mut client_random = [0u8; 32];
+        rng.fill(&mut client_random);
+        let hello = msg::encode_client_hello(&ClientHelloParams {
+            random: &client_random,
+            session_id: &config.session_id,
+            suites: &config.cipher_suites,
+            server_name: config.server_name.as_deref(),
+            groups: &config.groups,
+            signature_schemes: &config.signature_schemes,
+            offer_tls13: config.tls13_capable,
+        })?;
+        let offered = Offered {
+            extended_master_secret: true,
+            extensions: Vec::new(),
+        };
+        let engine = Self::start(
+            config,
+            offered,
+            rng,
+            client_random,
+            hello.clone(),
+            any_ecdhe,
+        );
+        Ok((engine, hello))
+    }
+
+    /// Continues a handshake whose `ClientHello` was built and sent outside this engine (the combined TLS 1.3 and
+    /// TLS 1.2 client of the `tls` module offers both versions in one message, then hands the connection to the
+    /// engine the `ServerHello` selects). `client_hello` is the handshake message exactly as sent, header included; it
+    /// seeds the transcript, and its `random` and `session_id` are read back from it. `config` must describe what
+    /// the message offered (suites, groups, schemes, server name) and `offered` what else it carried. Nothing is
+    /// drawn from `rng` here.
+    ///
+    /// # Errors
+    ///
+    /// As [`Handshake::new`] for `config`, and [`Error::Invalid`] when `client_hello` is not a well formed
+    /// `ClientHello` message.
+    pub fn continue_after_client_hello(
+        config: Config,
+        offered: Offered,
+        rng: Box<dyn Random>,
+        client_hello: &[u8],
+    ) -> Result<Self> {
+        let any_ecdhe = Self::validate(&config)?;
+        let (t, body) = msg::split_handshake(client_hello)?;
+        if t != handshake_type::CLIENT_HELLO {
+            return Err(Error::Invalid("not a ClientHello"));
+        }
+        let mut r = crate::wire::Reader::new(body);
+        r.u16()?;
+        let random: [u8; 32] = r
+            .take(32)?
+            .try_into()
+            .map_err(|_| Error::Invalid("ClientHello.random"))?;
+        let sid = r.vec8()?;
+        let session_id = sid.peek_rest();
+        if session_id != config.session_id.as_slice() {
+            return Err(Error::Invalid("session id differs from the ClientHello"));
+        }
+        Ok(Self::start(
+            config,
+            offered,
+            rng,
+            random,
+            client_hello.to_vec(),
+            any_ecdhe,
+        ))
+    }
+
+    /// Checks `config`; returns whether an ECDHE suite is offered.
+    fn validate(config: &Config) -> Result<bool> {
         let mut any_ecdhe = false;
         for s in &config.cipher_suites {
             let p = s.params().ok_or(Error::Invalid("unknown cipher suite"))?;
@@ -466,18 +553,18 @@ impl Handshake {
                 return Err(Error::Invalid("unsupported group"));
             }
         }
-        let mut client_random = [0u8; 32];
-        rng.fill(&mut client_random);
-        let hello = msg::encode_client_hello(&ClientHelloParams {
-            random: &client_random,
-            session_id: &config.session_id,
-            suites: &config.cipher_suites,
-            server_name: config.server_name.as_deref(),
-            groups: &config.groups,
-            signature_schemes: &config.signature_schemes,
-            offer_tls13: config.tls13_capable,
-        })?;
-        let engine = Self {
+        Ok(any_ecdhe)
+    }
+
+    fn start(
+        config: Config,
+        offered: Offered,
+        rng: Box<dyn Random>,
+        client_random: [u8; 32],
+        hello: Vec<u8>,
+        any_ecdhe: bool,
+    ) -> Self {
+        Self {
             state: State::WaitServerHello,
             suites: config.cipher_suites,
             groups: config.groups,
@@ -486,13 +573,16 @@ impl Handshake {
             session_id: config.session_id,
             policy: Policy {
                 require_ems: config.require_extended_master_secret,
+                offered_ems: offered.extended_master_secret,
                 tls13: config.tls13_capable,
                 any_ecdhe,
             },
+            extra_offered: offered.extensions,
+            server_extensions: Vec::new(),
             rng,
             client_random,
             server_random: [0; 32],
-            transcript: hello.clone(),
+            transcript: hello,
             suite: None,
             ems: false,
             certificates: Vec::new(),
@@ -505,8 +595,13 @@ impl Handshake {
             pending_alert: None,
             hello_request: HelloRequestPolicy::default(),
             auth_pending: false,
-        };
-        Ok((engine, hello))
+        }
+    }
+
+    /// The extensions of the `ServerHello` that answered [`Offered::extensions`], as `(type, extension_data)`.
+    #[must_use]
+    pub fn server_extensions(&self) -> &[(u16, Vec<u8>)] {
+        &self.server_extensions
     }
 
     /// True once the handshake is complete and until the connection closes or fails. Application data is accepted
@@ -849,7 +944,7 @@ impl Handshake {
 
     /// Checks the `ServerHello` extensions against what was offered; returns whether the extended master secret
     /// was agreed.
-    fn check_server_extensions(&self, extensions: &[(u16, &[u8])]) -> Step<bool> {
+    fn check_server_extensions(&mut self, extensions: &[(u16, &[u8])]) -> Step<bool> {
         let mut seen: Vec<u16> = Vec::new();
         let mut ems = false;
         for (t, data) in extensions {
@@ -867,6 +962,12 @@ impl Handshake {
                     }
                 }
                 extension_type::EXTENDED_MASTER_SECRET => {
+                    if !self.policy.offered_ems {
+                        return fail(
+                            Alert::UnsupportedExtension,
+                            "unsolicited extended_master_secret",
+                        );
+                    }
                     if !data.is_empty() {
                         return fail(
                             Alert::IllegalParameter,
@@ -904,6 +1005,9 @@ impl Handshake {
                             "the server selected TLS 1.3; use the TLS 1.3 engine",
                         ),
                     });
+                }
+                other if self.extra_offered.contains(&other) => {
+                    self.server_extensions.push((other, data.to_vec()));
                 }
                 _ => {
                     return fail(
@@ -1226,7 +1330,7 @@ pub enum Event {
     AlertSent(Alert),
 }
 
-const fn protection_of(bulk: Bulk) -> Tls12Protection {
+pub(crate) const fn protection_of(bulk: Bulk) -> Tls12Protection {
     match bulk {
         Bulk::Aes128Gcm => Tls12Protection::AesGcm128,
         Bulk::Aes256Gcm => Tls12Protection::AesGcm256,
@@ -1320,6 +1424,41 @@ impl<A: Authenticator> Client<A> {
         c.tx.write(ContentType::Handshake, &hello, &mut c.output)?;
         c.end_flight();
         Ok(c)
+    }
+
+    /// Starts a connection whose `ClientHello` was built and sent elsewhere; nothing is queued. See
+    /// [`Handshake::continue_after_client_hello`]. The record sender starts fresh, which is right because the
+    /// `ClientHello` went out unprotected and a TLS 1.2 sequence number counts from the first protected record.
+    ///
+    /// # Errors
+    ///
+    /// As [`Handshake::continue_after_client_hello`].
+    pub fn continue_after_client_hello(
+        config: Config,
+        offered: Offered,
+        rng: Box<dyn Random>,
+        auth: A,
+        client_hello: &[u8],
+    ) -> Result<Self> {
+        // One source for the engine and for the CBC explicit IVs, as in `Client::new`.
+        let (rng, entropy) = crate::tls12_cbc::share(rng);
+        let hs = Handshake::continue_after_client_hello(config, offered, rng, client_hello)?;
+        let mut tx = Tls12Sender::new();
+        tx.set_entropy(entropy);
+        Ok(Self {
+            hs,
+            auth,
+            tx,
+            rx: Tls12Receiver::new(),
+            reassembly: RecordHandshakeBuffer::new(),
+            input: Vec::new(),
+            output: Vec::new(),
+            flights: VecDeque::new(),
+            events: VecDeque::new(),
+            dead: false,
+            peer_closed: false,
+            transport_ended: false,
+        })
     }
 
     /// The Authenticator the caller supplied.
