@@ -191,7 +191,6 @@ at least one `audit_der` test fail. Two mutants survive: removing the `& 0x80` l
 or on the INTEGER length. They are equivalent mutants: the long-form first octet read as a short length (`0x81` = 129
 and above) never equals the real body length (at most 102) so the length comparison still refuses. The explicit
 refusal is a second guard, kept because it names the rule.
-=======
 ## Speed work (`pk-speed`)
 
 Std-only micro benchmark kept outside the repository (release build, best of six 0.4 s batches, one machine, noisy;
