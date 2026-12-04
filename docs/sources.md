@@ -81,3 +81,14 @@ otherwise. Calls issued in parallel errored where the same call alone worked; `r
   cases 1 to 4, 13 to 16) were typed from memory; their expected outputs were produced once with OpenSSL (Python
   `cryptography`) as an oracle, outside the repository. No test depends on Python or OpenSSL at run time and the
   crate has no such dependency. The ROADMAP row for `gcm::gcm_published_vectors` replaces them with a citable source.
+
+## RSA and bignum (merge of `rsa`, 2026-12-04)
+
+- Read through `rfc_read` at merge: RFC 8017 §7.2.1, §8.1.2, §9.1.2 and Appendix B.2.1; the PSS and MGF1 code was
+  compared with them step by step. Still unread: RFC 8017 §3.1, §5.1.1, §5.1.2, §8.1.1, §8.2.1.
+- RFC 10015 §4¶1 (L223): "Clients MUST NOT offer and servers MUST NOT select RSA cipher suites"; read by `rfc_grep`
+  (paragraph located, not the whole section).
+- No NIST SigVer vectors were available (the nist corpus did not answer): RSA verification is checked against the
+  RFC 8448 §3, §6 and §7 signatures and self-signed round trips. Bignum known answers were generated with Python
+  integers once, outside the repository; they are not published vectors.
+- Constant-time behaviour of the secret ladder is by construction, not measured; there is no blinding and no CRT.
