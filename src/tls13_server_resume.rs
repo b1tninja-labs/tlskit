@@ -448,6 +448,7 @@ mod tests {
         // Another key, another context, a flipped bit anywhere and every truncation are the same refusal.
         assert!(TicketKey::new([8; 32]).open(CONTEXT13, &ticket).is_none());
         assert!(key.open(b"tlskit tls12 ticket v1", &ticket).is_none());
+        assert!(key.open(b"", &ticket).is_none());
         for i in 0..ticket.len() {
             let mut t = ticket.clone();
             t[i] ^= 1;

@@ -296,13 +296,14 @@ mod tests {
 
     #[test]
     fn the_cache_replaces_by_id_and_evicts_the_oldest() {
-        let c = SessionCache12::new(2);
+        let c = SessionCache12::new(3);
         c.insert(b"a", &[1; 48], 0xc02b, true, 10);
         c.insert(b"b", &[2; 48], 0xc02b, false, 20);
         c.insert(b"a", &[3; 48], 0xc02c, true, 30);
         assert_eq!(c.len(), 2, "the same id replaces");
         assert_eq!(c.get(b"a").unwrap().master, [3; 48]);
         c.insert(b"c", &[4; 48], 0xc02b, true, 40);
+        c.insert(b"d", &[5; 48], 0xc02b, true, 50);
         assert!(!c.contains(b"b"), "the oldest went");
         assert!(c.contains(b"a") && c.contains(b"c"));
         let f = c.get(b"c").unwrap();
@@ -315,6 +316,7 @@ mod tests {
         // Handles share the state.
         let d = c.clone();
         d.remove(b"c");
+        d.remove(b"d");
         assert!(c.is_empty());
     }
 
@@ -354,7 +356,7 @@ mod tests {
         };
         assert!(other.find(Some(ticket), b"").is_none());
         let sealed13 = TicketKey::new([5; 32])
-            .seal(b"tlskit tls13 ticket v1", [1; NONCE_LEN], &[1; 61])
+            .seal(b"tlskit tls13 ticket v1", [1; NONCE_LEN], &[1; 60])
             .unwrap();
         assert!(r.find(Some(&sealed13), b"").is_none());
         let mut bad = ticket.to_vec();

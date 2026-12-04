@@ -972,7 +972,7 @@ fn tls12_resumption_by_session_id() {
         let r = Resume12::from_store(&mut store, NAME, policy(), later).with_tickets(false);
         let mut c2 = client12(cfg12(suite, group), 2, Some(r));
         c2.now = later;
-        let mut s2 = server12(creds12(), Some(res12(Some(&cache), false, later)));
+        let mut s2 = server12(creds12(), Some(res12(Some(&cache), true, later)));
         run(&mut c2, &mut s2, 1).unwrap();
         hs12_done(&mut c2, &mut s2);
         assert!(c2.t.resumed() && s2.t.handshake().resumed(), "{suite:#x}");
@@ -988,7 +988,7 @@ fn tls12_resumption_by_session_id() {
         assert_eq!(cache.len(), 1);
         let r = Resume12::from_store(&mut store, NAME, policy(), later).with_tickets(false);
         let mut c3 = client12(cfg12(suite, group), 3, Some(r));
-        let mut s3 = server12(creds12(), Some(res12(Some(&cache), false, later)));
+        let mut s3 = server12(creds12(), Some(res12(Some(&cache), true, later)));
         run(&mut c3, &mut s3, usize::MAX).unwrap();
         assert!(c3.t.resumed() && s3.t.handshake().resumed());
         exchange(&mut c3, &mut s3, usize::MAX);
@@ -1347,6 +1347,22 @@ fn tls13_tickets_only_for_clients_that_allow_psk_dhe_ke_and_one_per_nonce() {
         exchange(&mut c, &mut s, 1000);
     }
     // Two tickets of one connection carry different PSKs (the nonce differs): each resumes, one after the other.
+    let mut store = MemorySessionStore::new(8, Policy12::default());
+    let mut c = client13(0x1303, &g, ResumeConfig::from_store(&mut store, NAME, T0));
+    let mut s = server13(0x1303, &g, Some(resumption13(T0, 2, None)));
+    run(&mut c, &mut s, usize::MAX).unwrap();
+    assert_eq!(c.t.store_tickets(&mut store, T0), 2);
+    {
+        let a = store.take(NAME, T0).unwrap();
+        let b = store.take(NAME, T0).unwrap();
+        assert_ne!(a.psk(), b.psk(), "one PSK per ticket nonce");
+        assert_eq!(
+            a.lifetime_secs(),
+            3600,
+            "the lifetime sent is the one sealed"
+        );
+        let (_, _) = (a, b);
+    }
     let mut store = MemorySessionStore::new(8, Policy12::default());
     let mut c = client13(0x1303, &g, ResumeConfig::from_store(&mut store, NAME, T0));
     let mut s = server13(0x1303, &g, Some(resumption13(T0, 2, None)));

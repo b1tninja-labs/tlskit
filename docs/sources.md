@@ -270,3 +270,13 @@ record version). The sweeps otherwise assert the crate's own documented bounds. 
 RFC 6066 section 3 (server_name; no literal addresses), RFC 7301 section 3.1 (ALPN ProtocolNameList), RFC 9846 section
 4.2.3, Appendix D and Appendix E.1 (downgrade sentinel, renamed extended main secret, negotiating with an older server),
 all read through `rfc_read` on 2026-12-04; cite lines in `docs/notes/tls-facade.md`.
+
+## Server-side resumption and the loopback rows (branch `loopback`, `docs/notes/loopback.md`)
+
+Read through `rfc_read` on 2026-12-04: RFC 9846 §4.3.11 (with §4.3.11.1 to §4.3.11.3), §4.3.9, §4.7.1, §7.1 and §2.2 (current, PROPOSED
+STANDARD); RFC 5077 §3 (§3.1 to §3.4) and §4 (obsolete by RFC 8446 and RFC 9846, which restate no TLS 1.2 ticket text: the
+extension, the `NewSessionTicket` message and the session id interaction are read from RFC 5077 itself; its §4 ticket format is a
+recommendation the server does not follow, it seals with the crate's ChaCha20-Poly1305 instead); RFC 7627 §5.3 (obsolete by RFC 9846;
+the abbreviated handshake rules for a server); RFC 5246 §7.3 (obsolete; the abbreviated handshake flow, figure 2). Not read: RFC 9846 §8
+(0-RTT anti-replay; 0-RTT is never accepted, decision D5), §4.3.10, Appendix C.4 (when to send tickets), RFC 5077 §5 and the appendices,
+RFC 7627 §5.2 and §5.4 beyond what `docs/notes/tls12-server.md` records, RFC 5246 §7.2.2 beyond one search hit.
