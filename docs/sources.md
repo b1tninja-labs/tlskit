@@ -157,3 +157,11 @@ FIPS 197 (sha256 `2e94fd7b8805c45b353ff45841c6f9cd931e6cf7a76be20e787e6463ba999b
   version): [MS-RDPBCGR], [MS-CSSP], [MS-RDPEMT], [MS-RDPEUDP], [MS-TLSP]; sections and `cite:` lines are in
   `docs/notes/rdp-needs.md`. No RFC section is stated there from memory.
 - Unread: the MSDOCS Windows suite tables, [MS-RDPEUDP2], [MS-NLMP]. [MS-RDPEMT] names only RFC 4347 for DTLS.
+=======
+## DTLS retransmission timer (`dtls_timer`, 2026-12-04)
+
+- RFC 6347 §4.2.4 and §4.2.4.1 read through `rfc_read`; cite lines in `docs/notes/dtls-timer.md`. RFC 6347 is
+  OBSOLETE by RFC 9147, which specifies DTLS 1.3 only, so no current document restates DTLS 1.2: this section stays
+  the authority for the machine and the obsolescence is a known, accepted state.
+- RFC 9293 §3.4.2¶2 (MSL of 2 minutes) located by `rfc_grep`, not read in full. The retransmission budget and the
+  duplicate rate limit are this crate's policy and cite nothing.

@@ -10,6 +10,8 @@
 //! Declared so far: `auth`, `dtls`, `dtls_frag`, `record`, `tls12`, `tls13`, `wire` (placeholders until their rows land), `aead`, `aes`, `bignum`, `cbc`, `chacha`, `ct`, `ecdsa`, `error`, `gcm`, `hash`, `hkdf`, `hmac`, `p256`, `p384`, `prf`, `rsa`, `sha1`, `sha2`, `x25519`. Each further module lands with its own `pub mod` line (see `docs/layout.md`, "Adding a module").
 =======
 //! Declared so far: `auth`, `dtls`, `record`, `tls12`, `tls13`, `wire` (placeholders until their rows land), `aead`, `aes`, `bignum`, `cbc`, `chacha`, `ct`, `ecdsa`, `error`, `exporter`, `gcm`, `hash`, `hkdf`, `hmac`, `p256`, `p384`, `prf`, `rsa`, `sha1`, `sha2`, `x25519`. Each further module lands with its own `pub mod` line (see `docs/layout.md`, "Adding a module").
+=======
+//! Declared so far: `auth`, `dtls`, `dtls_timer`, `record`, `tls12`, `tls13`, `wire` (placeholders until their rows land), `aead`, `aes`, `bignum`, `cbc`, `chacha`, `ct`, `ecdsa`, `error`, `gcm`, `hash`, `hkdf`, `hmac`, `p256`, `p384`, `prf`, `rsa`, `sha1`, `sha2`, `x25519`. Each further module lands with its own `pub mod` line (see `docs/layout.md`, "Adding a module").
 //!
 //! | Layer | Modules |
 //! |---|---|
@@ -19,6 +21,8 @@
 //! | Support | `ct` (constant-time helpers) |
 //! | Record layer | `record` (TLS 1.2, TLS 1.3, DTLS 1.2) |
 //! | Handshake engines | `tls12`, `tls13`, `dtls`, `dtls_frag` (DTLS handshake framing) |
+=======
+//! | Handshake engines | `tls12`, `tls13`, `dtls`, `dtls_timer` |
 //! | Policy and extras | `auth` (the `Authenticator` trait), `resume`, `exporter` |
 //!
 //! `Error`, `Alert` and `Result` are re-exported at the root.
@@ -36,6 +40,8 @@ pub mod chacha;
 pub mod ct;
 pub mod dtls;
 pub mod dtls_frag;
+=======
+pub mod dtls_timer;
 pub mod ecdsa;
 pub mod error;
 pub mod exporter;
