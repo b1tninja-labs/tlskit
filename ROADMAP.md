@@ -13,9 +13,13 @@ Status:
 
 ## Row identity
 
-A row's id is the first 80 normalised characters of its Obligation cell. Do not reword the start of a row that has an
-issue; edit after the first 80 characters. When a row is partly built, leave the open row's start alone and put the
-finished slice in a new `[ok]` row.
+`projecthub` derives a row's id from its Obligation cell: the words are the lower-cased runs of `[a-z0-9]`; the id is
+the first six words (cut at 40 characters) followed by six hex digits of the SHA-1 of the first 80 characters of the
+words joined by single spaces. `tests/roadmap_rows.rs` computes the same id with the crate's own `sha1` and requires it
+to be unique. The start of an Obligation is therefore its name: do not reword the first 80 normalised characters of a
+row that has an issue; edit after them. When a row is partly built, leave the open row's start alone and put the
+finished slice in a new `[ok]` row. A cell must not contain an unescaped `|` (write `\|`), and an `[ok]` row must name
+a test. `docs/notes/roadmap-rows.md` records what `projecthub` reads and what it does not.
 
 ## Obligations
 
