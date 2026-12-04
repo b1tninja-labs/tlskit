@@ -8,7 +8,7 @@
 //! with an ordered list of [`Output`]s: messages to send, the `ChangeCipherSpec` to send, the traffic keys to
 //! install for each direction, alerts to send, and the completion event. It knows nothing about records; the
 //! record adapter (`record` module, a later row) frames [`Output::Handshake`] octets into handshake records,
-//! protects records with the [`TrafficKeys`], reassembles handshake messages (see [`HandshakeBuffer`]) and feeds
+//! protects records with the [`TrafficKeys`], reassembles handshake messages (`record::HandshakeBuffer`) and feeds
 //! the engine. Keeping the protection layer out of here means the handshake logic is tested without it.
 //!
 //! The order of outputs is the order of effects: a [`Output::ChangeCipherSpec`] is sent under the old write state,
@@ -41,6 +41,7 @@
 //! is refused as `unexpected_message` because the engine never offers the `session_ticket` extension.
 
 use alloc::boxed::Box;
+use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -48,6 +49,10 @@ use alloc::vec::Vec;
 use crate::auth::{Authenticator, ServerAuth, SignatureScheme, Verdict};
 use crate::error::{Alert, Error, Result};
 use crate::hash::{Digest, Hash};
+use crate::record::{
+    ContentType, HandshakeBuffer as RecordHandshakeBuffer, Received, Tls12Protection,
+    Tls12Receiver, Tls12Sender, Tls12WriteKeys,
+};
 use crate::rsa::RsaPublicKey;
 use crate::sha2::{Sha256, Sha384};
 use crate::tls12_msg::{
@@ -55,8 +60,6 @@ use crate::tls12_msg::{
     SuiteParams, extension_type, handshake_type,
 };
 use crate::{ct, p256, p384, prf, x25519};
-
-pub use crate::tls12_msg::HandshakeBuffer;
 
 /// The last eight octets of `ServerHello.random` when a TLS 1.3 capable server negotiates TLS 1.2
 /// (RFC 9846 section 4.2.3).
@@ -512,6 +515,15 @@ impl Handshake {
         self.ems
     }
 
+    /// Fails the connection from outside the engine (a record-layer error): the keys are forgotten, nothing
+    /// further is accepted, and the caller sends `alert` itself.
+    pub fn fail_with(&mut self, alert: Alert) {
+        if !self.is_closed() {
+            self.abort(alert);
+            self.pending_alert = None;
+        }
+    }
+
     /// The fatal alert to send after a failure, once.
     pub fn take_alert(&mut self) -> Option<Alert> {
         self.pending_alert.take()
@@ -561,7 +573,7 @@ impl Handshake {
     }
 
     /// Feeds a `ChangeCipherSpec` record body. The adapter must also have checked that no partial handshake message
-    /// was buffered ([`HandshakeBuffer::is_empty`]); this method takes the key switch for reading.
+    /// was buffered (`record::HandshakeBuffer::require_aligned`); this method takes the key switch for reading.
     ///
     /// # Errors
     ///
@@ -1114,5 +1126,274 @@ impl Handshake {
         out.push(Output::Handshake(finished));
         self.state = State::WaitChangeCipherSpec;
         Ok(out)
+    }
+}
+
+// ---- the client over the record layer -------------------------------------------------------------------------------
+
+/// What a [`Client`] reports to the caller.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Event {
+    /// The handshake is complete; application data may flow both ways.
+    HandshakeComplete,
+    /// Application data from the server.
+    ApplicationData(Vec<u8>),
+    /// The server's `close_notify` arrived (answered if we had not closed first): the connection is over.
+    Closed,
+}
+
+const fn protection_of(bulk: Bulk) -> Tls12Protection {
+    match bulk {
+        Bulk::Aes128Gcm => Tls12Protection::AesGcm128,
+        Bulk::Aes256Gcm => Tls12Protection::AesGcm256,
+        Bulk::ChaCha20Poly1305 => Tls12Protection::ChaCha20Poly1305,
+    }
+}
+
+fn write_keys_of(keys: &TrafficKeys) -> Result<Tls12WriteKeys> {
+    let params = keys
+        .suite()
+        .params()
+        .ok_or(Error::Invalid("unknown suite"))?;
+    Tls12WriteKeys::new(protection_of(params.bulk), &[], keys.key(), keys.fixed_iv())
+}
+
+/// The sans-I/O TLS 1.2 client: the [`Handshake`] engine joined to the record layer.
+///
+/// Feed octets from the transport to [`Client::handle_input`], send whatever [`Client::take_output`] returns, and
+/// read [`Client::poll_event`]. A construction already queues the `ClientHello`. Any error is fatal: the fatal alert
+/// (ours, or the one the record layer or the engine chose) is queued in the output, the keys are forgotten and every
+/// further call is an error.
+pub struct Client<A: Authenticator> {
+    hs: Handshake,
+    auth: A,
+    tx: Tls12Sender,
+    rx: Tls12Receiver,
+    reassembly: RecordHandshakeBuffer,
+    input: Vec<u8>,
+    output: Vec<u8>,
+    events: VecDeque<Event>,
+    dead: bool,
+}
+
+impl<A: Authenticator> core::fmt::Debug for Client<A> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "tls12::Client({:?})", self.hs)
+    }
+}
+
+impl<A: Authenticator> Client<A> {
+    /// Starts a connection and queues the `ClientHello`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Handshake::new`].
+    pub fn new(config: Config, rng: Box<dyn Random>, auth: A) -> Result<Self> {
+        let (hs, hello) = Handshake::new(config, rng)?;
+        let mut c = Self {
+            hs,
+            auth,
+            tx: Tls12Sender::new(),
+            rx: Tls12Receiver::new(),
+            reassembly: RecordHandshakeBuffer::new(),
+            input: Vec::new(),
+            output: Vec::new(),
+            events: VecDeque::new(),
+            dead: false,
+        };
+        c.tx.write(ContentType::Handshake, &hello, &mut c.output)?;
+        Ok(c)
+    }
+
+    /// The Authenticator the caller supplied.
+    #[must_use]
+    pub const fn authenticator(&self) -> &A {
+        &self.auth
+    }
+
+    /// The engine, for inspection (negotiated suite, extended master secret).
+    #[must_use]
+    pub const fn handshake(&self) -> &Handshake {
+        &self.hs
+    }
+
+    /// True once the handshake is complete and until the connection ends.
+    #[must_use]
+    pub fn is_established(&self) -> bool {
+        self.hs.accepts_application_data()
+    }
+
+    /// True once the connection is over, by closure or failure.
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.dead || self.hs.is_closed()
+    }
+
+    /// The octets to send to the server, emptied by the call.
+    pub fn take_output(&mut self) -> Vec<u8> {
+        core::mem::take(&mut self.output)
+    }
+
+    /// The next event, if any.
+    pub fn poll_event(&mut self) -> Option<Event> {
+        self.events.pop_front()
+    }
+
+    /// Consumes octets received from the server: any number, split anywhere.
+    ///
+    /// # Errors
+    ///
+    /// Any protocol or record error. It is fatal; the alert to send is already in [`Client::take_output`].
+    pub fn handle_input(&mut self, data: &[u8]) -> Result<()> {
+        if self.dead {
+            return Err(Error::Invalid("connection is closed"));
+        }
+        self.input.extend_from_slice(data);
+        loop {
+            if self.hs.is_closed() {
+                // Anything after a closure alert is ignored (RFC 5246 section 7.2.1).
+                self.input.clear();
+                return Ok(());
+            }
+            match self.rx.read(&self.input) {
+                Err(Error::Truncated) => return Ok(()),
+                Err(e) => return Err(self.fail(e, None)),
+                Ok((rec, used)) => {
+                    self.input.drain(..used);
+                    if let Err(e) = self.on_record(rec) {
+                        return Err(self.fail(e, None));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Sends application data, fragmented as the record layer needs.
+    ///
+    /// # Errors
+    ///
+    /// When the handshake is not complete or the connection is over.
+    pub fn send_application_data(&mut self, data: &[u8]) -> Result<()> {
+        if self.dead || !self.hs.accepts_application_data() {
+            return Err(Error::Invalid(
+                "application data before the handshake is complete",
+            ));
+        }
+        self.tx
+            .write(ContentType::ApplicationData, data, &mut self.output)
+    }
+
+    /// Closes: queues a `close_notify` and forgets the keys; the server's `close_notify` then yields
+    /// [`Event::Closed`].
+    ///
+    /// # Errors
+    ///
+    /// When the connection is already over.
+    pub fn close(&mut self) -> Result<()> {
+        if self.dead {
+            return Err(Error::Invalid("connection is closed"));
+        }
+        let outs = self.hs.close()?;
+        self.apply(outs)
+    }
+
+    fn fail(&mut self, e: Error, engine_alert: Option<Alert>) -> Error {
+        if !self.dead {
+            let alert = engine_alert
+                .or_else(|| self.hs.take_alert())
+                .unwrap_or(match e {
+                    Error::Alert(a) => a,
+                    Error::TooLong(_) => Alert::RecordOverflow,
+                    _ => Alert::DecodeError,
+                });
+            self.hs.fail_with(alert);
+            let _ = self.tx.write(
+                ContentType::Alert,
+                &alert_body(true, alert),
+                &mut self.output,
+            );
+        }
+        self.dead = true;
+        self.input.clear();
+        e
+    }
+
+    fn on_record(&mut self, rec: Received) -> Result<()> {
+        self.reassembly.reject_interleaving(rec.content_type)?;
+        match rec.content_type {
+            ContentType::Handshake => {
+                self.reassembly.push(&rec.data)?;
+                while let Some(m) = self.reassembly.next_message()? {
+                    let outs = self.engine(|hs, auth| hs.handle_handshake(&m.encoded, auth))?;
+                    self.apply(outs)?;
+                }
+                Ok(())
+            }
+            ContentType::ChangeCipherSpec => {
+                let outs = self.engine(|hs, _| hs.handle_change_cipher_spec(&rec.data))?;
+                self.apply(outs)
+            }
+            ContentType::Alert => {
+                let outs = self.engine(|hs, _| hs.handle_alert(&rec.data))?;
+                self.apply(outs)
+            }
+            ContentType::ApplicationData => {
+                if !self.hs.accepts_application_data() {
+                    return Err(Error::Alert(Alert::UnexpectedMessage));
+                }
+                self.events.push_back(Event::ApplicationData(rec.data));
+                Ok(())
+            }
+        }
+    }
+
+    /// Runs an engine call; on failure the engine's alert is queued here and the error is passed up as is.
+    fn engine(
+        &mut self,
+        f: impl FnOnce(&mut Handshake, &mut A) -> Result<Vec<Output>>,
+    ) -> Result<Vec<Output>> {
+        match f(&mut self.hs, &mut self.auth) {
+            Ok(o) => Ok(o),
+            Err(e) => {
+                let alert = self.hs.take_alert();
+                if alert.is_none() {
+                    // A fatal alert from the peer: nothing to send back.
+                    self.dead = true;
+                    self.input.clear();
+                    return Err(e);
+                }
+                Err(self.fail(e, alert))
+            }
+        }
+    }
+
+    fn apply(&mut self, outs: Vec<Output>) -> Result<()> {
+        for o in outs {
+            match o {
+                Output::Handshake(m) => {
+                    self.tx
+                        .write(ContentType::Handshake, &m, &mut self.output)?;
+                }
+                Output::ChangeCipherSpec => {
+                    self.tx
+                        .write(ContentType::ChangeCipherSpec, &[1], &mut self.output)?;
+                }
+                Output::WriteKeys(k) => self.tx.install(&write_keys_of(&k)?)?,
+                Output::ReadKeys(k) => {
+                    self.reassembly.require_aligned()?;
+                    self.rx.install(&write_keys_of(&k)?)?;
+                }
+                Output::Alert { fatal, alert } => {
+                    self.tx.write(
+                        ContentType::Alert,
+                        &alert_body(fatal, alert),
+                        &mut self.output,
+                    )?;
+                }
+                Output::Established => self.events.push_back(Event::HandshakeComplete),
+                Output::Closed => self.events.push_back(Event::Closed),
+            }
+        }
+        Ok(())
     }
 }

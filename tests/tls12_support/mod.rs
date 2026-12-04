@@ -481,6 +481,38 @@ impl Server {
         Ok(hs(FINISHED, &verify))
     }
 
+    /// The part of `client_flight` before Finished: takes the optional Certificate and the ClientKeyExchange.
+    pub fn client_keys(&mut self, msgs: &[Vec<u8>]) -> Result<(), String> {
+        self.client_flight(msgs).map(|_| ())
+    }
+
+    /// Checks the client Finished (after `client_keys`) and returns the server Finished message.
+    pub fn client_finished(&mut self, fin: &[u8]) -> Result<Vec<u8>, String> {
+        let sha384 = self.sha384();
+        let (t, body) = split(fin);
+        assert_eq!(t, FINISHED);
+        let want = tls_prf(
+            sha384,
+            &self.master,
+            b"client finished",
+            &hash_by(sha384, &self.transcript),
+            12,
+        );
+        if body != want {
+            return Err("client Finished does not verify".into());
+        }
+        self.client_finished = body.to_vec();
+        self.record(fin);
+        let verify = tls_prf(
+            sha384,
+            &self.master,
+            b"server finished",
+            &hash_by(sha384, &self.transcript),
+            12,
+        );
+        Ok(hs(FINISHED, &verify))
+    }
+
     fn server_premaster(&self, cke_body: &[u8]) -> Result<Vec<u8>, String> {
         let mut r = Reader::new(cke_body);
         if suite_is_rsa_transport(self.suite) {

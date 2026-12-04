@@ -15,8 +15,8 @@ mod tls12_support;
 use common::{hex, unhex};
 use tls12_support::*;
 use tlskit::tls12::{
-    Config, DOWNGRADE_TLS11, DOWNGRADE_TLS12, Handshake, HandshakeBuffer, Output, alert_body,
-    derive_key_block, derive_master_secret, finished_verify_data,
+    Config, DOWNGRADE_TLS11, DOWNGRADE_TLS12, Handshake, Output, alert_body, derive_key_block,
+    derive_master_secret, finished_verify_data,
 };
 use tlskit::tls12_msg::{Bulk, CipherSuite, NamedGroup, PrfHash};
 use tlskit::{Alert, Error};
@@ -1124,32 +1124,6 @@ fn truncated_and_malformed_messages() {
     }
 }
 
-#[test]
-fn handshake_buffer_splits_messages() {
-    let m1 = hs_msg(SERVER_HELLO_DONE, &[]);
-    let m2 = hs_msg(FINISHED, &[7; 12]);
-    let stream = [m1.clone(), m2.clone()].concat();
-    // Fed one octet at a time, the messages come out whole and in order.
-    let mut b = HandshakeBuffer::new();
-    let mut got = Vec::new();
-    for byte in &stream {
-        b.push(&[*byte]);
-        while let Some(m) = b.next_message().unwrap() {
-            got.push(m);
-        }
-    }
-    assert_eq!(got, [m1, m2]);
-    assert!(b.is_empty());
-    // A partial message is held, and a ChangeCipherSpec must find the buffer empty.
-    b.push(&[20, 0, 0]);
-    assert!(!b.is_empty());
-    assert_eq!(b.next_message().unwrap(), None);
-    // An announced body beyond the bound is refused before it is buffered.
-    let mut b = HandshakeBuffer::new();
-    b.push(&[11, 0xff, 0xff, 0xff]);
-    assert!(matches!(b.next_message(), Err(Error::TooLong(_))));
-}
-
 // ---- extended master secret, downgrade, RSA key transport ---------------------------------------------------------------
 
 #[test]
@@ -1519,8 +1493,30 @@ fn no_application_data_before_completion() {
 }
 
 #[test]
-#[ignore = "not implemented: client handshake ecdhe gcm"]
-fn client_handshake_ecdhe_gcm() {}
+fn client_handshake_ecdhe_gcm() {
+    // The TLS 1.2 client over records with AES-GCM, ECDSA and RSA authentication: handshake, data both ways,
+    // close_notify. (Every suite and the failure cases are in `client_over_record_layer` and
+    // `client_over_records_failures`.)
+    use over_records::connect;
+    use tlskit::record::ContentType;
+    for suite in [0xc02bu16, 0xc02c, 0xc02f, 0xc030] {
+        let (mut client, mut peer) = connect(suite, P256, 3);
+        client.send_application_data(b"GET /").unwrap();
+        let mut bytes = client.take_output();
+        let recs = over_records::read_all(&mut peer.rx, &mut bytes);
+        assert_eq!(recs[0].content_type, ContentType::ApplicationData);
+        assert_eq!(recs[0].data, b"GET /");
+        let mut wire = Vec::new();
+        peer.tx
+            .write(ContentType::ApplicationData, b"200", &mut wire)
+            .unwrap();
+        client.handle_input(&wire).unwrap();
+        assert_eq!(
+            client.poll_event(),
+            Some(tlskit::tls12::Event::ApplicationData(b"200".to_vec()))
+        );
+    }
+}
 
 #[test]
 #[ignore = "not implemented: server handshake"]
@@ -1624,10 +1620,6 @@ fn signature_scheme_must_have_been_offered() {
 }
 
 #[test]
-#[ignore = "not implemented: client over record layer"]
-fn client_over_record_layer() {}
-
-#[test]
 #[ignore = "not implemented: cbc hmac suites"]
 fn cbc_hmac_suites() {}
 
@@ -1641,4 +1633,280 @@ fn ec_point_must_not_be_empty() {
             Alert::DecodeError,
         );
     }
+}
+
+// ---- the client over the record layer ---------------------------------------------------------------------------------
+
+mod over_records {
+    use super::*;
+    use tlskit::record::{
+        ContentType, HandshakeBuffer as Reassembly, Received, Tls12Protection, Tls12Receiver,
+        Tls12Sender, Tls12WriteKeys,
+    };
+    use tlskit::tls12::{Client, Event};
+
+    pub fn protection(suite: u16) -> Tls12Protection {
+        match suite {
+            0xc02b | 0xc02f => Tls12Protection::AesGcm128,
+            0xc02c | 0xc030 => Tls12Protection::AesGcm256,
+            _ => Tls12Protection::ChaCha20Poly1305,
+        }
+    }
+
+    pub fn keys(suite: u16, k: &(Vec<u8>, Vec<u8>)) -> Tls12WriteKeys {
+        Tls12WriteKeys::new(protection(suite), &[], &k.0, &k.1).unwrap()
+    }
+
+    /// Reads every complete record in `bytes` with `rx`; returns them.
+    pub fn read_all(rx: &mut Tls12Receiver, bytes: &mut Vec<u8>) -> Vec<Received> {
+        let mut out = Vec::new();
+        while let Ok((r, n)) = rx.read(bytes) {
+            bytes.drain(..n);
+            out.push(r);
+        }
+        out
+    }
+
+    pub struct Peer {
+        pub server: Server,
+        pub tx: Tls12Sender,
+        pub rx: Tls12Receiver,
+        pub suite: u16,
+    }
+
+    /// Runs a whole handshake over records, feeding the client one octet at a time; returns both ends.
+    pub fn connect(suite: u16, group: u16, chunk: usize) -> (Client<TestAuth>, Peer) {
+        let mut cfg = cfg_named();
+        cfg.cipher_suites = vec![CipherSuite(suite)];
+        let mut client = Client::new(cfg, random(7), TestAuth::default()).unwrap();
+        let mut peer = Peer {
+            server: Server::new(suite, group),
+            tx: Tls12Sender::new(),
+            rx: Tls12Receiver::new(),
+            suite,
+        };
+        // ClientHello.
+        let mut bytes = client.take_output();
+        let recs = read_all(&mut peer.rx, &mut bytes);
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].content_type, ContentType::Handshake);
+        let ch = recs[0].data.clone();
+        // The server's flight, as records, delivered in small pieces.
+        let flight = peer.server.hello_flight(&ch);
+        let mut wire = Vec::new();
+        for m in &flight {
+            peer.tx.write(ContentType::Handshake, m, &mut wire).unwrap();
+        }
+        for piece in wire.chunks(chunk) {
+            client.handle_input(piece).unwrap();
+        }
+        assert!(client.poll_event().is_none());
+        // The client's flight: ClientKeyExchange, ChangeCipherSpec, then Finished under the new keys.
+        let mut bytes = client.take_output();
+        let mut re = Reassembly::new();
+        let mut cke = Vec::new();
+        let mut finished = None;
+        let mut saw_ccs = false;
+        while let Ok((r, n)) = peer.rx.read(&bytes) {
+            bytes.drain(..n);
+            match r.content_type {
+                ContentType::Handshake => {
+                    re.push(&r.data).unwrap();
+                    while let Some(m) = re.next_message().unwrap() {
+                        if saw_ccs {
+                            finished = Some(m.encoded);
+                        } else {
+                            cke.push(m.encoded);
+                        }
+                    }
+                }
+                ContentType::ChangeCipherSpec => {
+                    assert_eq!(r.data, [1]);
+                    peer.server.client_keys(&cke).unwrap();
+                    peer.rx
+                        .install(&keys(suite, &peer.server.client_write))
+                        .unwrap();
+                    saw_ccs = true;
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert!(bytes.is_empty() && saw_ccs);
+        let server_finished = peer.server.client_finished(&finished.unwrap()).unwrap();
+        // The server's ChangeCipherSpec and Finished.
+        let mut wire = Vec::new();
+        peer.tx
+            .write(ContentType::ChangeCipherSpec, &[1], &mut wire)
+            .unwrap();
+        peer.tx
+            .install(&keys(suite, &peer.server.server_write))
+            .unwrap();
+        peer.tx
+            .write(ContentType::Handshake, &server_finished, &mut wire)
+            .unwrap();
+        for piece in wire.chunks(chunk) {
+            client.handle_input(piece).unwrap();
+        }
+        assert_eq!(client.poll_event(), Some(Event::HandshakeComplete));
+        assert!(client.is_established());
+        (client, peer)
+    }
+}
+
+#[test]
+fn client_over_record_layer() {
+    use over_records::*;
+    use tlskit::record::ContentType;
+    use tlskit::tls12::Event;
+    for (suite, _) in SUITES {
+        for chunk in [1usize, 7, 100_000] {
+            let (mut client, mut peer) =
+                connect(suite, if suite % 2 == 0 { P256 } else { X25519 }, chunk);
+            // Application data both ways, including a message over the record limit.
+            client.send_application_data(b"ping").unwrap();
+            let big = vec![0x42u8; 40_000];
+            client.send_application_data(&big).unwrap();
+            let mut bytes = client.take_output();
+            let recs = read_all(&mut peer.rx, &mut bytes);
+            let got: Vec<u8> = recs.iter().flat_map(|r| r.data.clone()).collect();
+            assert!(
+                recs.iter()
+                    .all(|r| r.content_type == ContentType::ApplicationData)
+            );
+            assert_eq!(got, [b"ping".to_vec(), big.clone()].concat());
+            assert!(recs.len() >= 4, "40000 octets need at least three records");
+            let mut wire = Vec::new();
+            peer.tx
+                .write(ContentType::ApplicationData, b"pong", &mut wire)
+                .unwrap();
+            peer.tx
+                .write(ContentType::ApplicationData, &big, &mut wire)
+                .unwrap();
+            client.handle_input(&wire).unwrap();
+            let mut data = Vec::new();
+            while let Some(Event::ApplicationData(d)) = client.poll_event() {
+                data.extend(d);
+            }
+            assert_eq!(data, [b"pong".to_vec(), big].concat());
+            // close_notify on the wire both ways.
+            client.close().unwrap();
+            assert!(client.send_application_data(b"x").is_err());
+            let mut bytes = client.take_output();
+            let recs = read_all(&mut peer.rx, &mut bytes);
+            assert_eq!(recs.len(), 1);
+            assert_eq!(
+                (recs[0].content_type, recs[0].data.as_slice()),
+                (ContentType::Alert, &[1u8, 0][..])
+            );
+            let mut wire = Vec::new();
+            peer.tx
+                .write(ContentType::Alert, &[1, 0], &mut wire)
+                .unwrap();
+            client.handle_input(&wire).unwrap();
+            assert_eq!(client.poll_event(), Some(Event::Closed));
+            assert!(client.is_closed());
+        }
+    }
+}
+
+#[test]
+fn client_over_records_failures() {
+    use over_records::*;
+    use tlskit::record::ContentType;
+    use tlskit::tls12::Event;
+    // A corrupted record after the handshake: bad_record_mac, a fatal alert out, nothing more accepted.
+    let (mut client, mut peer) = connect(0xc02b, X25519, 100_000);
+    let mut wire = Vec::new();
+    peer.tx
+        .write(ContentType::ApplicationData, b"hello", &mut wire)
+        .unwrap();
+    let last = wire.len() - 1;
+    wire[last] ^= 1;
+    assert_eq!(
+        client.handle_input(&wire).unwrap_err(),
+        Error::Alert(Alert::BadRecordMac)
+    );
+    assert!(client.is_closed() && !client.is_established());
+    let mut bytes = client.take_output();
+    let recs = read_all(&mut peer.rx, &mut bytes);
+    assert_eq!(
+        (recs[0].content_type, recs[0].data.as_slice()),
+        (ContentType::Alert, &[2u8, 20][..])
+    );
+    assert!(client.send_application_data(b"x").is_err());
+    assert!(client.handle_input(&[0]).is_err());
+    assert!(client.poll_event().is_none());
+
+    // A fatal alert from the server: an error, nothing sent back.
+    let (mut client, mut peer) = connect(0xc02b, X25519, 100_000);
+    let mut wire = Vec::new();
+    peer.tx
+        .write(ContentType::Alert, &[2, 40], &mut wire)
+        .unwrap();
+    assert_eq!(
+        client.handle_input(&wire).unwrap_err(),
+        Error::Alert(Alert::HandshakeFailure)
+    );
+    assert!(client.take_output().is_empty());
+    assert!(client.is_closed());
+
+    // Application data before the handshake is complete.
+    let mut client =
+        tlskit::tls12::Client::new(cfg_named(), random(3), TestAuth::default()).unwrap();
+    client.take_output();
+    assert!(client.send_application_data(b"x").is_err());
+    let mut tx = tlskit::record::Tls12Sender::new();
+    let mut wire = Vec::new();
+    tx.write(ContentType::ApplicationData, b"early", &mut wire)
+        .unwrap();
+    assert!(client.handle_input(&wire).is_err());
+    let mut rx = tlskit::record::Tls12Receiver::new();
+    let mut out = client.take_output();
+    let recs = read_all(&mut rx, &mut out);
+    assert_eq!(recs[0].data, [2, 10], "unexpected_message");
+
+    // A rejecting Authenticator ends the connection with its alert on the wire.
+    let mut server = Server::new(0xc02b, X25519);
+    let mut client = tlskit::tls12::Client::new(
+        cfg_named(),
+        random(1),
+        TestAuth {
+            reject: Some(Alert::UnknownCa),
+            ..TestAuth::default()
+        },
+    )
+    .unwrap();
+    let mut rx = tlskit::record::Tls12Receiver::new();
+    let mut out = client.take_output();
+    let ch = read_all(&mut rx, &mut out)[0].data.clone();
+    let mut tx = tlskit::record::Tls12Sender::new();
+    let mut wire = Vec::new();
+    for m in server.hello_flight(&ch) {
+        tx.write(ContentType::Handshake, &m, &mut wire).unwrap();
+    }
+    assert_eq!(
+        client.handle_input(&wire).unwrap_err(),
+        Error::Alert(Alert::UnknownCa)
+    );
+    let mut out = client.take_output();
+    let recs = read_all(&mut rx, &mut out);
+    assert_eq!(recs[0].data, [2, 48]);
+
+    // A handshake message split by a record of another type is refused.
+    let mut server = Server::new(0xc02b, X25519);
+    let mut client =
+        tlskit::tls12::Client::new(cfg_named(), random(1), TestAuth::default()).unwrap();
+    let mut rx = tlskit::record::Tls12Receiver::new();
+    let mut out = client.take_output();
+    let ch = read_all(&mut rx, &mut out)[0].data.clone();
+    let flight = server.hello_flight(&ch);
+    let mut tx = tlskit::record::Tls12Sender::new();
+    let mut wire = Vec::new();
+    tx.write(ContentType::Handshake, &flight[0][..10], &mut wire)
+        .unwrap();
+    tx.write(ContentType::Alert, &[1, 100], &mut wire).unwrap();
+    assert_eq!(
+        client.handle_input(&wire).unwrap_err(),
+        Error::Alert(Alert::UnexpectedMessage)
+    );
 }

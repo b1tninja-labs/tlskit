@@ -17,10 +17,6 @@ pub const TLS12_VERSION: u16 = 0x0303;
 /// `ProtocolVersion` of TLS 1.3, as it appears in `supported_versions`.
 pub const TLS13_VERSION: u16 = 0x0304;
 
-/// Largest handshake message body this crate will buffer (a bound on peer-controlled allocation; RFC 5246 allows
-/// 2^24 - 1, but no message of a real handshake approaches this).
-pub const MAX_HANDSHAKE_BODY: usize = 1 << 18;
-
 /// `HandshakeType` code points (RFC 5246 section 7.4).
 pub mod handshake_type {
     /// `hello_request`.
@@ -208,55 +204,6 @@ pub fn split_handshake(msg: &[u8]) -> Result<(u8, &[u8])> {
     let body = r.vec24()?;
     r.finish()?;
     Ok((t, body.peek_rest()))
-}
-
-/// Reassembles handshake messages from the octets of handshake-type records. The record layer's reassembly
-/// belongs to `record`; this is the minimal framing the engine needs to cut a byte stream into messages.
-#[derive(Clone, Debug, Default)]
-pub struct HandshakeBuffer {
-    buf: Vec<u8>,
-}
-
-impl HandshakeBuffer {
-    /// An empty buffer.
-    #[must_use]
-    pub const fn new() -> Self {
-        Self { buf: Vec::new() }
-    }
-
-    /// Appends octets from a handshake record.
-    pub fn push(&mut self, octets: &[u8]) {
-        self.buf.extend_from_slice(octets);
-    }
-
-    /// True when no partial message is held. A `ChangeCipherSpec` must find the buffer empty
-    /// (RFC 5246 section 7.4.9: Finished follows the change at a message boundary).
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.buf.is_empty()
-    }
-
-    /// Removes and returns the next complete message (header included), or `None` when more octets are needed.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::TooLong`] when the announced body exceeds [`MAX_HANDSHAKE_BODY`].
-    pub fn next_message(&mut self) -> Result<Option<Vec<u8>>> {
-        if self.buf.len() < 4 {
-            return Ok(None);
-        }
-        let n = (usize::from(self.buf[1]) << 16)
-            | (usize::from(self.buf[2]) << 8)
-            | usize::from(self.buf[3]);
-        if n > MAX_HANDSHAKE_BODY {
-            return Err(Error::TooLong("handshake message"));
-        }
-        if self.buf.len() < 4 + n {
-            return Ok(None);
-        }
-        let rest = self.buf.split_off(4 + n);
-        Ok(Some(core::mem::replace(&mut self.buf, rest)))
-    }
 }
 
 /// What the `ClientHello` offers.
