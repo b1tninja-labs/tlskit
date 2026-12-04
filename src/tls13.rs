@@ -51,6 +51,7 @@ use crate::tls13_msg::{
 use crate::wire::{Reader, Writer};
 use crate::{p256, p384, x25519};
 
+pub use crate::tls13_client::{Client, Event};
 pub use crate::tls13_msg::MessageBuffer;
 
 /// A TLS 1.3 cipher suite code point (RFC 9846, appendix B.4).
@@ -1430,6 +1431,12 @@ impl<A: Authenticator> Handshake<A> {
             self.update_requested_outstanding = true;
         }
         Ok(())
+    }
+
+    /// Ends the connection for a reason outside the engine (the record layer found an error): queues `a` as the
+    /// alert to send and forgets the secrets.
+    pub fn abort(&mut self, a: Alert) {
+        self.fail(a);
     }
 
     /// Records an alert received from the peer (RFC 9846, section 6).

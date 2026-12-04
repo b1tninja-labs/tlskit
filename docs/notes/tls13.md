@@ -126,6 +126,51 @@ traces`, and reverting with `git checkout`. Result in the last column.
 | KeyUpdate request flag ignored | killed by `key_update_is_answered_and_the_secrets_ratchet` |
 | all-zero X25519 shared secret accepted | killed by `server_hello_checks` |
 
+## The `Client` over `record` (added after `record` merged)
+
+`src/tls13_client.rs`: `Client<A>` = `Handshake` + `record::{Tls13Sender, Tls13Receiver, HandshakeBuffer}`. API: `new`,
+`handle_input` (any split), `take_output`, `poll_event` (`Event::{HandshakeComplete, ApplicationData, PeerClosed,
+AlertReceived}`), `send_application_data`, `close`, `is_connected`, `is_dead`, `handshake()`. Read from `docs/notes/record.md`
+("API for the handshake engines"); that note's text, not the record source, was the basis (the source was read only for
+signatures).
+
+* The adapter executes the engine's `Action`s in order: `SendHandshake` is written with the sender in its current state
+  (plaintext until keys are installed), `SetWriteKeys` is `install` the first time at a level and `key_update()` for an
+  application-level update (the engine emits the KeyUpdate message first, as the record note requires), `SetReadKeys` first
+  calls `require_aligned()` (a message spanning a key change is `unexpected_message`), then `install` or `key_update()`;
+  `SendChangeCipherSpec` is `write_compat_change_cipher_spec`.
+* First record version `0x0301` (RFC 9846 section 5.1 SHOULD), the second ClientHello `0x0303`; `set_compat_ccs_allowed(true)`
+  after the first ClientHello and `false` when the application read keys are installed (the server Finished was processed).
+* Record-level errors (`BadRecordMac`, `RecordOverflow`, `UnexpectedMessage`, interleaving, a malformed alert record, an alert
+  that is not exactly two octets, application data before completion) go through `Handshake::abort`, which is the one
+  place the secrets are dropped and the alert queued; the alert record is written under the current sending keys. A received
+  fatal alert yields `Event::AlertReceived`, no output. After `close_notify` from the peer all further input is ignored
+  (section 6.1).
+* Not done: padding of outgoing records (`write_padded` is the record layer's), `record_size_limit` (the server's extension is
+  surfaced by `Handshake::server_extensions`, not applied), early-data skipping (client never sends it), client-initiated
+  KeyUpdate by the application (the engine's `key_update` is called by `send_application_data` only when the record layer
+  asks).
+* The trace test `rfc8448_records_through_the_client_byte_for_byte` feeds the RFC's server records (whole, 7 octets at a
+  time, one octet at a time) and requires the client's output to equal the RFC's records: ClientHello (both, 0x0301 and
+  0x0303), compatibility ChangeCipherSpec, the encrypted Finished record, the 50-octet application data record, the closing
+  alert; and that the server's records produce the events.
+* `Depends on:` of the ClientHello row no longer names `record::tls13_record_protection`: encoding a plaintext ClientHello
+  does not need protection. (The ServerHello row depended only on the ClientHello row.)
+
+Adapter mutations (`src/tls13_client.rs`, same method), all killed:
+
+| Mutation | Killed by |
+|---|---|
+| key-change alignment unchecked | `client_record_level_errors_are_fatal_alerts`, `client_key_update_over_records` |
+| KeyUpdate does not ratchet the sender | `client_key_update_over_records` |
+| second ClientHello keeps record version 0x0301 | `client_over_records` |
+| compatibility CCS never allowed on receive | `client_over_records` |
+| application data accepted before completion | `client_record_level_errors_are_fatal_alerts` |
+| data after the peer's `close_notify` processed | `client_over_records` |
+| alerts always written at warning level | `client_record_level_errors_are_fatal_alerts` |
+| compatibility CCS never written | `traces::rfc8448_records_through_the_client_byte_for_byte` |
+| received alert ignored | `client_record_level_errors_are_fatal_alerts`, `client_over_records` |
+
 ## Not done, unverified or deferred
 
 * The `Client` adapter over `record`, application data, alert and ChangeCipherSpec records (row `tls13::client_over_records`,

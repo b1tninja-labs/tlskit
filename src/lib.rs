@@ -65,6 +65,7 @@ pub mod sigverify;
 pub mod tls12;
 pub mod tls12_msg;
 pub mod tls13;
+mod tls13_client;
 mod tls13_keys;
 mod tls13_msg;
 mod weier;

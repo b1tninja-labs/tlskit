@@ -1,0 +1,345 @@
+//! The TLS 1.3 client over the record layer: [`Client`] wraps [`Handshake`] with `record`'s sender, receiver and
+//! handshake reassembly, so that octets from the network go in with [`Client::handle_input`] and octets for the network
+//! come out of [`Client::take_output`].
+//!
+//! The adapter is deliberately thin: it frames and deframes records (RFC 9846 section 5), reassembles handshake messages
+//! and checks that none spans a key change (5.1), drops the compatibility `change_cipher_spec` (5 and appendix E.4),
+//! installs the keys the engine derives, ratchets them for a KeyUpdate (4.7.3), and turns alert records into engine calls.
+//! Every handshake decision is the engine's.
+#![allow(clippy::doc_markdown)]
+
+use alloc::collections::VecDeque;
+use alloc::vec::Vec;
+
+use crate::auth::Authenticator;
+use crate::error::{Alert, Error, Result};
+use crate::record::{ContentType, HandshakeBuffer, Tls13Receiver, Tls13Sender, Tls13Suite};
+use crate::tls13::{Action, ClientInputs, Config, Handshake, Level};
+
+/// What the caller learns from the connection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Event {
+    /// The handshake is complete; application data may be sent.
+    HandshakeComplete,
+    /// Decrypted application data (never empty).
+    ApplicationData(Vec<u8>),
+    /// The peer sent `close_notify`: no more data will arrive (data after it is ignored).
+    PeerClosed,
+    /// The peer sent a fatal alert; the connection is over and nothing was sent in answer.
+    AlertReceived(Alert),
+}
+
+/// How far the sending side has got (monotonic).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Stage {
+    Start,
+    HelloSent,
+    ApplicationKeys,
+}
+
+/// A TLS 1.3 client connection, sans-I/O.
+pub struct Client<A: Authenticator> {
+    hs: Handshake<A>,
+    tx: Tls13Sender,
+    rx: Tls13Receiver,
+    hb: HandshakeBuffer,
+    input: Vec<u8>,
+    output: Vec<u8>,
+    events: VecDeque<Event>,
+    stage: Stage,
+    complete: bool,
+    dead: bool,
+}
+
+impl<A: Authenticator> core::fmt::Debug for Client<A> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Client")
+            .field("hs", &self.hs)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<A: Authenticator> Client<A> {
+    /// Starts a connection; the ClientHello record is ready in [`Client::take_output`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Handshake::new`].
+    pub fn new(cfg: Config, inputs: ClientInputs, auth: A) -> Result<Self> {
+        let hs = Handshake::new(cfg, inputs, auth)?;
+        let mut tx = Tls13Sender::new();
+        tx.set_plaintext_version(0x0301);
+        let mut c = Self {
+            hs,
+            tx,
+            rx: Tls13Receiver::new(),
+            hb: HandshakeBuffer::new(),
+            input: Vec::new(),
+            output: Vec::new(),
+            events: VecDeque::new(),
+            stage: Stage::Start,
+            complete: false,
+            dead: false,
+        };
+        c.pump()?;
+        Ok(c)
+    }
+
+    /// The engine, for its secrets, the negotiated suite, the authenticator and the server's extensions.
+    #[must_use]
+    pub fn handshake(&self) -> &Handshake<A> {
+        &self.hs
+    }
+
+    /// True when the handshake is complete and this side has not closed.
+    #[must_use]
+    pub fn is_connected(&self) -> bool {
+        self.complete && !self.dead && self.hs.is_connected()
+    }
+
+    /// True after a fatal error or a received fatal alert.
+    #[must_use]
+    pub fn is_dead(&self) -> bool {
+        self.dead
+    }
+
+    /// The octets to send to the peer since the last call.
+    pub fn take_output(&mut self) -> Vec<u8> {
+        core::mem::take(&mut self.output)
+    }
+
+    /// The next event, or `None`.
+    pub fn poll_event(&mut self) -> Option<Event> {
+        self.events.pop_front()
+    }
+
+    /// Consumes octets from the network (any amount, any split).
+    ///
+    /// # Errors
+    ///
+    /// `Error::Alert(a)`: the connection is over. For a locally detected error the alert record is already in
+    /// [`Client::take_output`]; for an alert received from the peer ([`Event::AlertReceived`]) nothing is sent.
+    pub fn handle_input(&mut self, data: &[u8]) -> Result<()> {
+        if self.dead {
+            return Err(Error::Alert(Alert::UnexpectedMessage));
+        }
+        self.input.extend_from_slice(data);
+        let r = self.process();
+        match r {
+            Ok(()) | Err(Error::Truncated) => Ok(()),
+            Err(Error::Alert(a)) => {
+                self.input.clear();
+                Err(Error::Alert(a))
+            }
+            Err(e) => {
+                // Anything else the record layer or a codec reports is a protocol failure of ours to signal.
+                self.abort(Alert::InternalError)?;
+                Err(e)
+            }
+        }
+    }
+
+    fn process(&mut self) -> Result<()> {
+        loop {
+            if self.dead || self.hs.peer_closed() {
+                // Data after a closure alert is ignored (RFC 9846, section 6.1).
+                self.input.clear();
+                return Ok(());
+            }
+            let (rec, used) = match self.rx.read(&self.input) {
+                Ok(x) => x,
+                Err(Error::Truncated) => return Ok(()),
+                Err(Error::Alert(a)) => {
+                    self.abort(a)?;
+                    return Err(Error::Alert(a));
+                }
+                Err(e) => {
+                    self.abort(Alert::InternalError)?;
+                    return Err(e);
+                }
+            };
+            self.input.drain(..used);
+            let Some(rec) = rec else {
+                continue;
+            };
+            match rec.content_type {
+                ContentType::Handshake => self.on_handshake(&rec.data)?,
+                other => {
+                    if let Err(Error::Alert(a)) = self.hb.reject_interleaving(other) {
+                        self.abort(a)?;
+                        return Err(Error::Alert(a));
+                    }
+                    match other {
+                        ContentType::Alert => self.on_alert(&rec.data)?,
+                        ContentType::ApplicationData => {
+                            if !self.complete {
+                                self.abort(Alert::UnexpectedMessage)?;
+                                return Err(Error::Alert(Alert::UnexpectedMessage));
+                            }
+                            if !rec.data.is_empty() {
+                                self.events.push_back(Event::ApplicationData(rec.data));
+                            }
+                        }
+                        _ => {
+                            self.abort(Alert::UnexpectedMessage)?;
+                            return Err(Error::Alert(Alert::UnexpectedMessage));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn on_handshake(&mut self, fragment: &[u8]) -> Result<()> {
+        if let Err(e) = self.hb.push(fragment) {
+            let a = match e {
+                Error::Alert(a) => a,
+                _ => Alert::DecodeError,
+            };
+            self.abort(a)?;
+            return Err(Error::Alert(a));
+        }
+        loop {
+            let m = match self.hb.next_message() {
+                Ok(Some(m)) => m,
+                Ok(None) => return Ok(()),
+                Err(_) => {
+                    self.abort(Alert::DecodeError)?;
+                    return Err(Error::Alert(Alert::DecodeError));
+                }
+            };
+            let r = self.hs.handle_message(&m.encoded);
+            self.pump()?;
+            if let Err(e) = r {
+                self.dead = true;
+                return Err(e);
+            }
+            if self.dead {
+                return Err(Error::Alert(Alert::UnexpectedMessage));
+            }
+        }
+    }
+
+    fn on_alert(&mut self, data: &[u8]) -> Result<()> {
+        // level, description: exactly one alert per record (RFC 9846, section 5.1).
+        let &[_level, desc] = data else {
+            self.abort(Alert::DecodeError)?;
+            return Err(Error::Alert(Alert::DecodeError));
+        };
+        let a = Alert::from_u8(desc);
+        match self.hs.receive_alert(a) {
+            Ok(()) => {
+                if a == Alert::CloseNotify {
+                    self.events.push_back(Event::PeerClosed);
+                }
+                Ok(())
+            }
+            Err(e) => {
+                self.dead = true;
+                self.events.push_back(Event::AlertReceived(a));
+                Err(e)
+            }
+        }
+    }
+
+    /// Ends the connection for a reason found here: queues the alert through the engine and writes it.
+    fn abort(&mut self, a: Alert) -> Result<()> {
+        self.hs.abort(a);
+        self.pump()?;
+        self.dead = true;
+        Ok(())
+    }
+
+    /// Carries out the engine's actions in order.
+    fn pump(&mut self) -> Result<()> {
+        while let Some(action) = self.hs.poll() {
+            match action {
+                Action::SendHandshake { message, .. } => {
+                    self.tx
+                        .write(ContentType::Handshake, &message, &mut self.output)?;
+                    if self.stage == Stage::Start {
+                        self.stage = Stage::HelloSent;
+                        // Only the very first record may carry 0x0301; the second ClientHello says 0x0303.
+                        self.tx.set_plaintext_version(0x0303);
+                        self.rx.set_compat_ccs_allowed(true);
+                    }
+                }
+                Action::SendChangeCipherSpec => {
+                    self.tx.write_compat_change_cipher_spec(&mut self.output);
+                }
+                Action::SetWriteKeys { level, keys } => {
+                    let suite =
+                        Tls13Suite::from_code(keys.suite.0).ok_or(Error::Unsupported("suite"))?;
+                    if level == Level::Application && self.stage == Stage::ApplicationKeys {
+                        self.tx.key_update()?;
+                    } else {
+                        self.tx.install(suite, keys.secret.as_bytes())?;
+                    }
+                    if level == Level::Application {
+                        self.stage = Stage::ApplicationKeys;
+                    }
+                }
+                Action::SetReadKeys { level, keys } => {
+                    // Handshake messages may not span a key change (RFC 9846, section 5.1).
+                    if self.hb.require_aligned().is_err() {
+                        self.hs.abort(Alert::UnexpectedMessage);
+                        self.dead = true;
+                        continue;
+                    }
+                    let suite =
+                        Tls13Suite::from_code(keys.suite.0).ok_or(Error::Unsupported("suite"))?;
+                    if level == Level::Application && self.complete_read_app() {
+                        self.rx.key_update()?;
+                    } else {
+                        self.rx.install(suite, keys.secret.as_bytes())?;
+                    }
+                    if level == Level::Application {
+                        self.rx.set_compat_ccs_allowed(false);
+                    }
+                }
+                Action::Complete => {
+                    self.complete = true;
+                    self.events.push_back(Event::HandshakeComplete);
+                }
+                Action::Alert(a) => {
+                    let level = u8::from(!a.is_closure()) + 1;
+                    self.tx
+                        .write(ContentType::Alert, &[level, a.to_u8()], &mut self.output)?;
+                    if !a.is_closure() {
+                        self.dead = true;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn complete_read_app(&mut self) -> bool {
+        // The first Application read install happens before Complete; later ones are KeyUpdates.
+        self.complete
+    }
+
+    /// Sends application data (fragmented into records as needed). A key update is sent first when the record
+    /// layer asks for one.
+    ///
+    /// # Errors
+    ///
+    /// `Error::Invalid` before the handshake is complete or after the connection ended or was closed.
+    pub fn send_application_data(&mut self, data: &[u8]) -> Result<()> {
+        if !self.is_connected() {
+            return Err(Error::Invalid("connection not open"));
+        }
+        if self.tx.needs_key_update() {
+            self.hs.key_update(false)?;
+            self.pump()?;
+        }
+        self.tx
+            .write(ContentType::ApplicationData, data, &mut self.output)
+    }
+
+    /// Closes the write side with `close_notify`.
+    pub fn close(&mut self) {
+        self.hs.close();
+        let _ = self.pump();
+    }
+}
