@@ -102,3 +102,9 @@ otherwise. Calls issued in parallel errored where the same call alone worked; `r
   `primarysource itu index X.690#2021-02`), RFC 3279 and RFC 5480 ECDSA sections, SEC 1. The strict-DER row says so.
 - From memory, validated only by tests: Renes-Costello-Batina formulas, X25519 low-order points. See `docs/notes/oracles.md`.
 - Not built: compressed points, P-521, X448, SPKI parsing, blinding, A.2.1 key generation with extra bits.
+
+## ECDSA-Sig-Value DER audit (branch `der-verify`, 2026-12-04)
+
+- Read from files (the `itu` tools were not used): X.690 (02/2021) clauses 8.1.2.4 to 8.1.5, 8.3, 8.9, 9.1, 10.1 and 11, and X.680 (02/2021) Table 1, from `D:\reference\itu\corpus\X.690-2021-02.pdf` and `X.680-2021-02.pdf` (PDF pages in `docs/notes/ec.md`). No cite lines: the tools were bypassed.
+- Read through `rfc_grep`/`rfc_read`: RFC 3279 §2.2.2¶15-16 (the ECDSA signature section is 2.2.2, not 2.2.3), RFC 5480 Appendix A¶75, RFC 9846 §4.3.3¶7 and ¶10.
+- Not read: RFC 4492 (named by RFC 9846 for the structure, obsolete), X9.62, any published malformed-ECDSA vector set. Whether deployed TLS peers send non-DER signatures is unverified.
