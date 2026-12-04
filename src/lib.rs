@@ -7,7 +7,7 @@
 //!
 //! # Planned modules
 //!
-//! Declared so far: `aead`, `aes`, `bignum`, `cbc`, `chacha`, `ct`, `ecdsa`, `error`, `gcm`, `hash`, `hkdf`, `hmac`, `p256`, `p384`, `prf`, `rsa`, `sha1`, `sha2`, `x25519`. Each further module lands with its own `pub mod` line (see `docs/layout.md`, "Adding a module").
+//! Declared so far: `auth`, `dtls`, `record`, `tls12`, `tls13`, `wire` (placeholders until their rows land), `aead`, `aes`, `bignum`, `cbc`, `chacha`, `ct`, `ecdsa`, `error`, `gcm`, `hash`, `hkdf`, `hmac`, `p256`, `p384`, `prf`, `rsa`, `sha1`, `sha2`, `x25519`. Each further module lands with its own `pub mod` line (see `docs/layout.md`, "Adding a module").
 //!
 //! | Layer | Modules |
 //! |---|---|
@@ -27,10 +27,12 @@ extern crate alloc;
 
 pub mod aead;
 pub mod aes;
+pub mod auth;
 pub mod bignum;
 pub mod cbc;
 pub mod chacha;
 pub mod ct;
+pub mod dtls;
 pub mod ecdsa;
 pub mod error;
 pub mod gcm;
@@ -41,10 +43,14 @@ mod mont;
 pub mod p256;
 pub mod p384;
 pub mod prf;
+pub mod record;
 pub mod rsa;
 pub mod sha1;
 pub mod sha2;
+pub mod tls12;
+pub mod tls13;
 mod weier;
+pub mod wire;
 pub mod x25519;
 
 pub use error::{Alert, Error, Result};
