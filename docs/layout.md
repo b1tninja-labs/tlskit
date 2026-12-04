@@ -41,9 +41,7 @@ kept in step with the directory:
 
 - `error.md`: the alert code points and the error type (`error`).
 - `dtls-frag.md`: DTLS 1.2 handshake framing, fragmentation and reassembly (`dtls_frag`).
-=======
 - `exporter.md`: keying material exporters and channel bindings (`exporter`).
-=======
 - `dtls-timer.md`: the DTLS 1.2 retransmission state machine (`dtls_timer`).
 - `roadmap-rows.md`: the matrix check `tests/roadmap_rows.rs` and the rules it enforces.
 

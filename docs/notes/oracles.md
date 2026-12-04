@@ -28,5 +28,4 @@ section lines 1353-1462, 1575-1637, 1698-1811, 1911-1973, 2135-2246, 2359-2424) 
 and H is 16 octets. No Python output is used as a value. Mutations tried: AAD bit-length halved in GHASH (fails 16.1.1 tag),
 one tag octet changed in the data file (fails 17.3). RFC 7714 errata 4938 and 7858 do not touch these vectors (7858 corrects
 the packet in the §17 introduction; every §17 example already uses the corrected packet).
-=======
 | `tests/exporter.rs` `ref_prf`, `ref_expand_label` | TLS 1.2 and 1.3 exporter outputs (no RFC publishes one; RFC 8448 has none) | reference computed in the test from the RFC formulas over `Hmac` only, independent of `exporter`, `prf` and `hkdf`; input secret from RFC 8448 §3 | self-computed oracle; row says so |

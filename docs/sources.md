@@ -109,7 +109,6 @@ otherwise. Calls issued in parallel errored where the same call alone worked; `r
   so there is no `cite:` line. The pinned text files under `D:\reference\nist\corpus` were read directly; file hashes and
   the sections read are in `docs/notes/nist-a.md`. FIPS 180-4 is the August 2015 edition; FIPS 197 is the 2001 standard as
   updated 2023-05-09 (FIPS 197-upd1). Re-run `nist_cite` for these sections when the index is rebuilt.
-=======
 ## Published AES-GCM vectors (vector-hunt, 2026-12-04)
 
 - Searched: `D:/reference` (nist/corpus holds the FIPS 197 2023 update and SP 800-38A to G; no CAVP or SHAVS response files, no `.rsp`; 
@@ -118,14 +117,12 @@ FIPS 197 (sha256 `2e94fd7b8805c45b353ff45841c6f9cd931e6cf7a76be20e787e6463ba999b
 - Used: RFC 7714 (PROPOSED STANDARD, current), §16 and §17, from `rfc7714.txt`; see `docs/notes/oracles.md`.
 - Owner: to replace the McGrew-Viega and FIPS 197 (2001) Appendix C unverified tests, place the GCM specification (Appendix B) or NIST CAVP `gcmEncryptExtIV128.rsp`, `gcmEncryptExtIV256.rsp` and the AES KAT files (`ECBVarKey192.rsp` etc.) under `D:/reference/nist/cavp/`.
 
-=======
 ## ECDSA-Sig-Value DER audit (branch `der-verify`, 2026-12-04)
 
 - Read from files (the `itu` tools were not used): X.690 (02/2021) clauses 8.1.2.4 to 8.1.5, 8.3, 8.9, 9.1, 10.1 and 11, and X.680 (02/2021) Table 1, from `D:\reference\itu\corpus\X.690-2021-02.pdf` and `X.680-2021-02.pdf` (PDF pages in `docs/notes/ec.md`). No cite lines: the tools were bypassed.
 - Read through `rfc_grep`/`rfc_read`: RFC 3279 §2.2.2¶15-16 (the ECDSA signature section is 2.2.2, not 2.2.3), RFC 5480 Appendix A¶75, RFC 9846 §4.3.3¶7 and ¶10.
 - Not read: RFC 4492 (named by RFC 9846 for the structure, obsolete), X9.62, any published malformed-ECDSA vector set. Whether deployed TLS peers send non-DER signatures is unverified.
 
-=======
 ## NIST re-read (merge of `nist-b`, 2026-12-04)
 
 - `nist_read`, `nist_cite` and `nist_info` answered for SP 800-38A, SP 800-38D and FIPS 186-5 (`nist_search` still fails on
@@ -136,28 +133,24 @@ FIPS 197 (sha256 `2e94fd7b8805c45b353ff45841c6f9cd931e6cf7a76be20e787e6463ba999b
   the A.2.2 key generation maps differently from FIPS (d = x + 1); the rejection probability for P-384 is about 2^-194.
 - SP 800-38A F.1/F.2 vectors in `tests/aes.rs` are confirmed against the text. Still unread: McGrew-Viega GCM cases,
   FIPS 197 Appendix C (2001), SP 800-186 D.1, FIPS 186-5 A.3.3.
-=======
 ## DTLS handshake framing (`dtls_frag`, 2026-12-04)
 
 - Read through `rfc_read`: RFC 6347 §4.2.2, §4.2.3, §4.2.6 (details in `docs/notes/dtls-frag.md`). RFC 6347 is OBSOLETE by
   status, obsoleted by RFC 9147, which is DTLS 1.3 only; no current document restates DTLS 1.2, so RFC 6347 is the
   source for this module. `rfc_errata` was read for RFC 6347: nine reported, none verified; eid 8089 (case order in the
   §4.2.2 struct) changes no wire layout. Unread: §4.1.1 (datagram size), §4.2.4 retransmission, RFC 9147.
-=======
 ## Exporters and channel bindings (branch `exporter`, 2026-12-04)
 
 - Read through `rfc_read`: RFC 5705 §4, §5, §6 (and erratum 4395); RFC 9846 §7.5; RFC 7627 §5.4 (obsolete, superseded by
   RFC 9846); RFC 5929 §3, §4 (updated by RFC 9266; erratum 9041 reported, not adopted); RFC 9266 §2; RFC 8448 §3 (the
   `exporter_secret` only: RFC 8448 has no exporter output).
 - Not read: RFC 9846 Appendix D and §F.1.4, RFC 5929 §1, §2, §5. Details in `docs/notes/exporter.md`.
-=======
 ## RDP consumer needs (`rdp-needs`, 2026-12-04)
 
 - Microsoft Open Specifications read through `openspecs_read` (the search tool's index was at the wrong schema
   version): [MS-RDPBCGR], [MS-CSSP], [MS-RDPEMT], [MS-RDPEUDP], [MS-TLSP]; sections and `cite:` lines are in
   `docs/notes/rdp-needs.md`. No RFC section is stated there from memory.
 - Unread: the MSDOCS Windows suite tables, [MS-RDPEUDP2], [MS-NLMP]. [MS-RDPEMT] names only RFC 4347 for DTLS.
-=======
 ## DTLS retransmission timer (`dtls_timer`, 2026-12-04)
 
 - RFC 6347 §4.2.4 and §4.2.4.1 read through `rfc_read`; cite lines in `docs/notes/dtls-timer.md`. RFC 6347 is

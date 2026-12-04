@@ -42,7 +42,6 @@ NIST: the `nist_*` tools (`nist_info`, `nist_search`, `nist_cite`) all returned 
 - `fips197.txt`: FIPS 197, "Published November 26, 2001; Updated May 9, 2023". Read: §4.1 ({57} xor {83} = {d4}), §4.2
   (GF multiplication example {57}•{13} = {fe}; **{57}•{83} = {c1} is not in this edition**, it is from the 2001 text and
   only cross-checked by the unit test), §5.1.1 Table 4 (the S-box; embedded in `aes::tests::sbox_matches_fips_197_table_4`), Appendix B
-=======
 - `fips197.txt`: FIPS 197, "Published November 26, 2001; Updated May 9, 2023". Read: §3.4 (state layout, Eq. 3.6-3.7), §4.2 (GF
   multiplication example {57}•{13} = {fe}, Eq. 4.7; **the {57}•{83} = {c1} example is not in this edition's text**, see
   `docs/notes/nist-b.md`), §5.1.1 Table 4 (the S-box; embedded in `aes::tests::sbox_matches_fips_197_table_4`), Appendix B
