@@ -102,3 +102,10 @@ otherwise. Calls issued in parallel errored where the same call alone worked; `r
   `primarysource itu index X.690#2021-02`), RFC 3279 and RFC 5480 ECDSA sections, SEC 1. The strict-DER row says so.
 - From memory, validated only by tests: Renes-Costello-Batina formulas, X25519 low-order points. See `docs/notes/oracles.md`.
 - Not built: compressed points, P-521, X448, SPKI parsing, blinding, A.2.1 key generation with extra bits.
+
+## Exporters and channel bindings (branch `exporter`, 2026-12-04)
+
+- Read through `rfc_read`: RFC 5705 §4, §5, §6 (and erratum 4395); RFC 9846 §7.5; RFC 7627 §5.4 (obsolete, superseded by
+  RFC 9846); RFC 5929 §3, §4 (updated by RFC 9266; erratum 9041 reported, not adopted); RFC 9266 §2; RFC 8448 §3 (the
+  `exporter_secret` only: RFC 8448 has no exporter output).
+- Not read: RFC 9846 Appendix D and §F.1.4, RFC 5929 §1, §2, §5. Details in `docs/notes/exporter.md`.

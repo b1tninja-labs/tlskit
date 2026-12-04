@@ -17,3 +17,4 @@ in as data. None is a specification vector.
 | `tests/ec_support` | affine reference for P-256, P-384, X25519 | written in the tests | cross-check, not a vector |
 | `src/ec` formulas (`weier.rs`) | Renes-Costello-Batina complete formulas | from memory | validated only by agreement with the affine reference |
 | `src/sha2.rs`, `src/aes.rs` constants | SHA constants and AES S-box | computed (roots of primes, GF(2^8)) | checked by the published digests and FIPS 197 Appendix B |
+| `tests/exporter.rs` `ref_prf`, `ref_expand_label` | TLS 1.2 and 1.3 exporter outputs (no RFC publishes one; RFC 8448 has none) | reference computed in the test from the RFC formulas over `Hmac` only, independent of `exporter`, `prf` and `hkdf`; input secret from RFC 8448 §3 | self-computed oracle; row says so |
