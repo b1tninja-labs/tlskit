@@ -213,6 +213,12 @@ fn refusals() {
         spki::public_key_of_certificate(&spki_of(EC_PUBLIC_KEY, Some(&p256_oid), &good[..64])),
         Err(Error::Invalid("EC point has the wrong length"))
     );
+    let mut long = good.clone();
+    long.push(0);
+    assert_eq!(
+        spki::public_key_of_certificate(&spki_of(EC_PUBLIC_KEY, Some(&p256_oid), &long)),
+        Err(Error::Invalid("EC point has the wrong length"))
+    );
     let mut off = good.clone();
     off[64] ^= 1;
     assert_eq!(
@@ -256,6 +262,10 @@ fn refusals() {
         rsa(&[
             0x30, 0x09, 0x02, 0x01, 0x23, 0x02, 0x01, 0x03, 0x02, 0x01, 0x03
         ]),
+        Err(Error::Invalid("RSAPublicKey needs two positive INTEGERs"))
+    );
+    assert_eq!(
+        rsa(&[0x30, 0x06, 0x04, 0x01, 0x23, 0x02, 0x01, 0x03]),
         Err(Error::Invalid("RSAPublicKey needs two positive INTEGERs"))
     );
     assert_eq!(

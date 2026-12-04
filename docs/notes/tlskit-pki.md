@@ -125,7 +125,7 @@ and `openssl rsa -modulus` printed. No test runs OpenSSL.
 |---|---|---|
 | `tests/adapter.rs` | 1 | PEM text to pin, fingerprint, summary, a PKCS#8 key signing and the certificate's key verifying through `sigverify`, PEM re-encode |
 | `tests/key.rs` | 9 | scalars and RSA signing equal to OpenSSL's, labels, encrypted keys, secp256k1 refused, EC and RSA conversion refusals, PKCS#8 algorithm mapping, no secret in `Debug` or errors |
-| `tests/spki.rs` | 10 | fingerprints and pins, subslice, RSA and EC keys equal to OpenSSL's, `sigverify` shape, RFC 7468 Figures 15 and 16, refusals, unused bits |
+| `tests/spki.rs` | 10 and one ignored stub (the open row) | fingerprints and pins, subslice, RSA and EC keys equal to OpenSSL's, `sigverify` shape, RFC 7468 Figures 15 and 16, refusals, unused bits |
 | `tests/summary.rs` | 11 | summary fields equal to OpenSSL's, Figure 16, display text, terminal safety (C0, C1, SAN), non-IA5 SAN warning, x509kit refusal |
 | `tests/hostile.rs` | 8 | truncation, bit flips, depth bombs, huge lengths, damaged key PEM, SPKI truncations and flips, through the adapter's entry points |
 
@@ -133,4 +133,47 @@ Moved with their subject (no longer here): the RFC 4648 and RFC 7468 PEM vectors
 name renderer, the calendar arithmetic and the DER nesting bound (`x509kit`, berkit), the PKCS#8 / PKCS#1 / SEC1 structural refusals
 (`pemkit`).
 
-MUTATION_RECORD_PLACEHOLDER
+## Mutation record (2026-12-04; one mutant at a time, each applied once to the source and reverted, `CARGO_TARGET_DIR=D:/temp/tlskit-derslim-mut`, 120 s cap per run)
+
+Harness `D:/temp/derslim-mut.sh` (outside the repository; `perl` replaces one string, runs `cargo test -p tlskit-pki --no-fail-fast`, restores the
+file). 39 mutants of the adapter code; the first run left three alive, each a missing assertion, now killed after the test was added (second run,
+`D:/temp/derslim-mut2.sh`). `git status` was checked clean of source changes after each run.
+
+| Mutant | Killed by |
+|---|---|
+| K1 `p * q = n` check disabled, K2 `check_pair` disabled | `key::rsa_conversion_refusals` |
+| K3 scalar length `==` to `>=` | `key::ec_conversion_refusals` |
+| K4 embedded public key comparison inverted | `adapter::...end_to_end`, `key::ec_keys_load_from_pkcs8_and_sec1...`, `ec_conversion_refusals`, `hostile::a_clean_certificate_survives_the_same_paths` and others |
+| K5 curve hint P-256 mapped to secp384r1, K10 hint dropped | `key::ec_conversion_refusals` |
+| K6 P-384 scalar length taken from P-256 | `key::pkcs8_algorithm_mapping`, `ec_keys_load_from_pkcs8_and_sec1...`, `ec_conversion_refusals` |
+| K7 `KeyError::Encrypted` mapped to `Invalid` | `key::encrypted_keys_are_refused_by_name` |
+| K8 `KeyError::NoKey` mapped to `Unsupported` | `key::the_labels_select_the_loader_and_other_blocks_are_skipped` |
+| K9 `e` and `d` swapped in `RsaPrivateKey::from_be_bytes` | `key::rsa_loads_from_pkcs8_and_pkcs1...`, `rsa_conversion_refusals`, `debug_and_errors_show_nothing_secret` |
+| S1 unused bits accepted | `spki::a_key_bit_string_with_unused_bits_is_refused_by_name` |
+| S2 RSA NULL parameter not required, S4 on-curve check disabled, S5 compressed point accepted, S7 zero modulus accepted, S8 third integer accepted, S9 SEQUENCE tag unchecked | `spki::refusals` |
+| S3 / S15 curve table swapped | `adapter::...end_to_end`, `spki::ec_points_match_openssl`, Figure 16 and verification tests |
+| S6 point length `!=` to `<` | **survived the first run**; `spki::refusals` after adding a 66-octet point |
+| S10 INTEGER tag unchecked in `RSAPublicKey` | **survived the first run**; `spki::refusals` after adding an OCTET STRING child |
+| S11 pin over the certificate, S12 `:` separator | `adapter::...end_to_end`, `spki::fingerprints_match_openssl` |
+| S13 modulus and exponent swapped in `material()` | `spki::the_material_has_the_shape_sigverify_takes` |
+| S14 bit count off by the leading bits | `spki::rsa_modulus_and_exponent_match_openssl` |
+| M1 C1 controls not escaped | `summary::c1_controls_are_hidden_too` |
+| M2 subject taken from issuer, M13 notBefore from notAfter, M14 serial dropped | `summary::a_leaf_has_its_own_subject_and_its_issuers_name`, `ec_certificates_summarise`, Figure 16 |
+| M3 IPv4 octets reversed, M11 other SAN entries not counted | `summary::the_rsa_certificate_summary_matches_openssl`, `display_text_...` |
+| M4 critical flag dropped, M5 pathLen dropped, M6 whole-certificate fingerprint taken over the SPKI, M8 notAfter from notBefore | `summary::*` (named in the log) |
+| M7 `spki_sha256` taken over the certificate | **survived the first run**; `summary::the_rsa_certificate_summary_matches_openssl` after adding the pin check |
+| M9 `dNSName` not made terminal-safe | `summary::a_dns_name_with_a_control_character_is_shown_escaped` |
+| M10 non-IA5 SAN warning dropped | `summary::a_dns_name_that_is_not_ia5_is_a_warning_not_a_name` |
+| M12 unsupported key shown as `unreadable` | `summary::a_key_tlskit_cannot_use_is_named_by_its_algorithm_not_an_error` (added for this mutant; it was a gap before the run) |
+
+Not mutation-tested: the `From` impls of `Error` other than the two mapped arms above, `Display` wording outside the substrings tested, the zeroization
+in pemkit (best effort, not observable by a safe test), the sweeps' two-second bound, `pin_text` (pemkit's base64, tested there; the pin equals OpenSSL's
+in `spki::fingerprints_match_openssl`), and `hex_upper` (x509kit's `Hex`).
+
+## Sweeps (`hostile.rs`, no panic, no hang)
+
+Every prefix of the four certificates and seven key files through the adapter's entry points (a strict prefix is never accepted as a certificate or key);
+every single-bit flip of the three OpenSSL certificates, the RFC 7468 Figure 16 certificate and the four EC keys; a sample of RSA key flips (each
+surviving flip costs a modular exponentiation); depth bombs from 1 to 5000 nested SEQUENCEs, 5000 levels of indefinite length and a deep field inside a
+certificate-shaped input; eleven crafted length fields; truncations and flips of the three SPKI encodings, each carried in a freshly framed certificate;
+damaged key PEM (every truncation, byte flips). Each call runs under `catch_unwind` and a 2 s bound.

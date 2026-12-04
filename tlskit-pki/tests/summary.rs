@@ -40,6 +40,7 @@ fn the_rsa_certificate_summary_matches_openssl() {
     assert_eq!(s.signature_algorithm, "1.2.840.113549.1.1.11"); // sha256WithRSAEncryption
     assert_eq!(s.public_key, "RSA 2048 bits");
     assert_eq!(spki_hex(&s.fingerprint_sha256), RSA_FP);
+    assert_eq!(tlskit_pki::spki::pin_text(&s.spki_sha256), RSA_PIN);
     assert_eq!(
         s.san,
         vec![

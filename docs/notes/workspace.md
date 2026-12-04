@@ -107,7 +107,7 @@ Create the repository (or organisation) secret `SIBLINGS_TOKEN` in `b1tninja-lab
 GitHub App installation token) whose resource owner is `b1tninja-labs`, repository access limited to `berkit`, `pemkit` and `x509kit`, with
 the single permission "Contents: Read-only". Without the secret every job fails at the first sibling checkout (an empty `token` falls back to
 `GITHUB_TOKEN`, which cannot read them). Runs started from a fork's pull request do not receive repository secrets and will fail the same way.
-`berkit` is recorded as public in `tlskit-pki.md`'s first build; if that is still true its checkout would work without the token, and the token
+`berkit` was recorded as a public repository by the first build of this crate and pemkit's and x509kit's own CI check it out without a token; not re-checked here. If it is public its checkout would work without the token, and the token
 line can be dropped for it (then the smoke test's count of 3 per job changes).
 
 Verified locally on 2026-12-04 by simulating the layout in a directory outside the repository (a fresh clone of the branch as `tlskit/`
