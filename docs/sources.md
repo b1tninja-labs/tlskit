@@ -271,6 +271,16 @@ RFC 6066 section 3 (server_name; no literal addresses), RFC 7301 section 3.1 (AL
 4.2.3, Appendix D and Appendix E.1 (downgrade sentinel, renamed extended main secret, negotiating with an older server),
 all read through `rfc_read` on 2026-12-04; cite lines in `docs/notes/tls-facade.md`.
 
+## Server-side resumption and the loopback rows (branch `loopback`, `docs/notes/loopback.md`)
+
+Read through `rfc_read` on 2026-12-04: RFC 9846 §4.3.11 (with §4.3.11.1 to §4.3.11.3), §4.3.9, §4.7.1, §7.1 and §2.2 (current, PROPOSED
+STANDARD); RFC 5077 §3 (§3.1 to §3.4) and §4 (obsolete by RFC 8446 and RFC 9846, which restate no TLS 1.2 ticket text: the
+extension, the `NewSessionTicket` message and the session id interaction are read from RFC 5077 itself; its §4 ticket format is a
+recommendation the server does not follow, it seals with the crate's ChaCha20-Poly1305 instead); RFC 7627 §5.3 (obsolete by RFC 9846;
+the abbreviated handshake rules for a server); RFC 5246 §7.3 (obsolete; the abbreviated handshake flow, figure 2). Not read: RFC 9846 §8
+(0-RTT anti-replay; 0-RTT is never accepted, decision D5), §4.3.10, Appendix C.4 (when to send tickets), RFC 5077 §5 and the appendices,
+RFC 7627 §5.2 and §5.4 beyond what `docs/notes/tls12-server.md` records, RFC 5246 §7.2.2 beyond one search hit.
+
 ## Record header version policy (`record`, branch `recver`; `docs/notes/record-version.md`)
 
 Read through `rfc_read` and `rfc_grep` on 2026-12-04: RFC 5246 section 6.2.1, appendix E.1, section 7.2.2 (the
@@ -279,3 +289,25 @@ Read through `rfc_read` and `rfc_grep` on 2026-12-04: RFC 5246 section 6.2.1, ap
 RFC 6347 by RFC 9147 which is DTLS 1.3 only); RFC 6347 sections 1, 4.1 (to 4.1.2.1) and 4.2.1 paragraphs 14 to 19. Not read:
 RFC 9846 appendix D beyond a grep hit list, RFC 9147, RFC 6347 section 4.1.2.7 and the rest of section 4.2.1. The web
 material on other libraries' behaviour was gathered by the coordinator and is unverified here.
+
+## Independent review of DTLS 1.2 and the record layers (branch `reviewdtls`; `docs/notes/review-dtls.md`)
+
+Read through `rfc_read`, `rfc_grep`, `rfc_info` and `rfc_errata` on 2026-12-04: RFC 6347 sections 3 to 3.3, 4.1 to 4.1.2.7, 4.2 to
+4.2.8 (Figures 1 to 3 included) and 4.3, and all nine errata on file (none verified); RFC 5246 sections 6.2.3 to 6.2.3.3; RFC 5288
+section 3; RFC 7905 section 2 and its erratum 5251; RFC 9846 sections 4.7.3, 5.1 to 5.5, 7.1 to 7.3 and appendix F.2, F.3, F.4 (first
+two items). Status lines only: RFC 9147 (DTLS 1.3 only; obsoletes RFC 6347, so no current text restates DTLS 1.2), RFC 7507
+(obsolete by RFC 8996), RFC 8996, RFC 9146 and RFC 10015. Not read: RFC 6347 sections 1, 2, 5 to 8, RFC 9846 appendix D, F.1, the
+rest of F.4 and F.5, section 8, the text of RFC 9147, RFC 9146 and RFC 10015.
+
+## `dtls_server` (DTLS 1.2 server test peer; `docs/notes/dtls-server.md`)
+
+RFC 6347 §4.2.1 read in full through `rfc_read` on 2026-12-04 (RFC 6347 is obsolete by RFC 9147, which is DTLS 1.3 only, so no
+current text restates DTLS 1.2); `rfc_errata` for RFC 6347 read: nine reported, none verified (5186 and 4103 bear on this
+module and are described in the notes). Other facts come from the notes of `dtls`, `dtls_cookie`, `dtls_timer`. Not read:
+RFC 6347 §3.2.1, §3.2.2 and §4.2.2 here.
+
+## API gaps from the first consumer (branch `apigaps`; `docs/notes/apigaps.md`)
+
+Read through `rfc_read` on 2026-12-04: RFC 8996 section 4 and 5 (BCP, current; TLS 1.0 and 1.1 MUST NOT be used or negotiated); RFC 9846
+appendix E, E.1, E.2 (negotiation with older peers; it does not itself forbid TLS 1.0 and 1.1). Not read: RFC 8017, RFC 5246
+section 7.2, RFC 9846 section 6 (the alert behaviour recorded is the engines' existing one), [MS-RDPBCGR] 2.2.1.1.1.

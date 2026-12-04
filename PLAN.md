@@ -79,9 +79,9 @@ The state below is as of this revision; the rows are the authority.
    by deadline, DTLS alerts; DTLS 1.0 and 1.3 are not offered). AEAD ECDHE suites only; no DTLS resumption.
 6. **M6 Exporter and resumption** (merged): the exporter and channel bindings, TLS 1.3 PSK resumption and TLS 1.2
    abbreviated handshakes, the session store.
-7. **M7 Server roles and the loopback suite** (TLS servers merged as test peers; DTLS server and loopback open): `tls13_server` and
-   `tls12_server` exist. Open: the DTLS 1.2 server, and the loopback rows that run the crate's own client against its own
-   server (`tests/loopback.rs`) for TLS 1.3, TLS 1.2 and DTLS across a lossy channel.
+7. **M7 Server roles and the loopback suite** (TLS servers and TLS loopback merged; DTLS server and loopback open): `tls13_server` and
+   `tls12_server` exist with server-side resumption (`tls13_server_resume`, `tls12_server_resume`) and the TLS 1.3 and
+   TLS 1.2 loopback rows are built (`tests/loopback.rs`). Open: the DTLS 1.2 server and its loopback across a lossy channel.
 8. **M8 Hardening** (partly done): the decoder and engine mutation sweeps for the clients, the redaction check
    (`tests/noleak.rs`) and the second readers are done. Open: sweeps of the DTLS client and the server engines, and the
    written side-channel review (decision D6).
@@ -90,6 +90,11 @@ The state below is as of this revision; the rows are the authority.
    and alert events, the failing random source. Open: per-connection resumption switch-off in the front end, and the
    three DTLS rows (a 1132-octet datagram limit, caller timer settings, datagram-shaped output), which the DTLS client
    now has to be shown to meet.
+
+10. **M11 CLI and tools** (started 2026-12-04, owner decision): the repository is a Cargo workspace. `tlskit-io` (OS
+    entropy in the one `unsafe` module, a monotonic clock, blocking TCP and UDP drivers) is built; `tlskit-der` and
+    `tlskit-cli` (connect, listen, dtls, probe, inspect, keylog, pin trust, `--insecure`, exit codes, JSON output) are
+    placeholders with open rows. See `docs/notes/workspace.md`.
 
 What remains, in order: the DTLS 1.2 server, then the loopback rows, then the M8 and M9 leftovers that depend on them. The two decisions still
 owner-held are D6 (how much side-channel assurance beyond review) and D3 (whether the server roles become supported
@@ -112,5 +117,6 @@ API or stay test peers).
 
 ## Non-goals
 
-I/O, sockets, a certificate parser or path validator, OCSP and CRL processing, a certificate store, a CLI, QUIC
-(`tlswire` explores it), TLS before 1.2, and any dependency.
+In the core crate: I/O, sockets, a certificate parser or path validator, OCSP and CRL processing, a certificate store, a
+CLI, QUIC (`tlswire` explores it), TLS before 1.2, and any dependency. Since 2026-12-04 the I/O, the clock, the operating-system entropy, the DER
+codecs and the command line exist as first-party member crates of the workspace (M11), never in the core.

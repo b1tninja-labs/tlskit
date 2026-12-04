@@ -5,3 +5,18 @@ version = 4
 [[package]]
 name = "tlskit"
 version = "0.1.0"
+
+[[package]]
+name = "tlskit-cli"
+version = "0.1.0"
+
+[[package]]
+name = "tlskit-der"
+version = "0.1.0"
+
+[[package]]
+name = "tlskit-io"
+version = "0.1.0"
+dependencies = [
+ "tlskit",
+]

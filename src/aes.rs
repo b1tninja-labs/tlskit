@@ -39,11 +39,85 @@ pub enum Backend {
 /// The backend this crate uses for AES.
 pub const BACKEND: Backend = Backend::BitslicedConstantTime;
 
-/// Eight bit planes: plane `b` holds bit `b` of 64 state bytes, byte `p` at bit position `p`.
-type Planes = [u64; 8];
+/// Two 64-bit words processed together: every operation below is one pair of independent word operations, which
+/// the compiler can issue as a single 128-bit vector instruction (SSE2 is in the x86-64 baseline) and otherwise
+/// as two scalar ones. Written as plain safe integer code, so it is as constant time as the scalar form.
+#[derive(Clone, Copy)]
+struct V([u64; 2]);
+
+impl V {
+    const ZERO: Self = Self([0; 2]);
+}
+
+impl core::ops::BitXor for V {
+    type Output = Self;
+    #[inline]
+    fn bitxor(self, o: Self) -> Self {
+        Self([self.0[0] ^ o.0[0], self.0[1] ^ o.0[1]])
+    }
+}
+
+impl core::ops::BitXorAssign for V {
+    #[inline]
+    fn bitxor_assign(&mut self, o: Self) {
+        *self = *self ^ o;
+    }
+}
+
+impl core::ops::BitAnd for V {
+    type Output = Self;
+    #[inline]
+    fn bitand(self, o: Self) -> Self {
+        Self([self.0[0] & o.0[0], self.0[1] & o.0[1]])
+    }
+}
+
+impl core::ops::BitAnd<u64> for V {
+    type Output = Self;
+    #[inline]
+    fn bitand(self, m: u64) -> Self {
+        Self([self.0[0] & m, self.0[1] & m])
+    }
+}
+
+impl core::ops::BitOr for V {
+    type Output = Self;
+    #[inline]
+    fn bitor(self, o: Self) -> Self {
+        Self([self.0[0] | o.0[0], self.0[1] | o.0[1]])
+    }
+}
+
+impl core::ops::Not for V {
+    type Output = Self;
+    #[inline]
+    fn not(self) -> Self {
+        Self([!self.0[0], !self.0[1]])
+    }
+}
+
+impl core::ops::Shl<u32> for V {
+    type Output = Self;
+    #[inline]
+    fn shl(self, n: u32) -> Self {
+        Self([self.0[0] << n, self.0[1] << n])
+    }
+}
+
+impl core::ops::Shr<u32> for V {
+    type Output = Self;
+    #[inline]
+    fn shr(self, n: u32) -> Self {
+        Self([self.0[0] >> n, self.0[1] >> n])
+    }
+}
+
+/// Eight bit planes: plane `b` holds bit `b` of 128 state bytes, byte `p` of the first 64 at bit `p` of the first
+/// word and byte `p` of the last 64 at bit `p` of the second.
+type Planes = [V; 8];
 
 /// Blocks processed per bitsliced pass.
-const LANES: usize = 4;
+const LANES: usize = 8;
 
 // ------------------------------------------------------------------------------------------ constants
 
@@ -52,7 +126,8 @@ const fn xtime(x: u8) -> u8 {
     (x << 1) ^ (0x1b & 0u8.wrapping_sub(x >> 7))
 }
 
-/// Multiplication in GF(2^8), branch free (constants only).
+/// Multiplication in GF(2^8), branch free (the tests' worked example of FIPS 197 section 4.2 only).
+#[cfg(test)]
 const fn gmul(mut a: u8, mut b: u8) -> u8 {
     let mut r = 0u8;
     let mut i = 0;
@@ -64,27 +139,6 @@ const fn gmul(mut a: u8, mut b: u8) -> u8 {
     }
     r
 }
-
-/// Matrix of `x -> x^(2^k)`, which is GF(2)-linear: entry `b` is the image of the basis element `1 << b`.
-const fn square_matrix(k: u32) -> [u8; 8] {
-    let mut mat = [0u8; 8];
-    let mut bit = 0;
-    while bit < 8 {
-        let mut val = 1u8 << bit;
-        let mut n = 0;
-        while n < k {
-            val = gmul(val, val);
-            n += 1;
-        }
-        mat[bit] = val;
-        bit += 1;
-    }
-    mat
-}
-
-const SQ1: [u8; 8] = square_matrix(1);
-const SQ2: [u8; 8] = square_matrix(2);
-const SQ4: [u8; 8] = square_matrix(4);
 
 const REP: u64 = 0x0101_0101_0101_0101 * 0x11;
 
@@ -114,8 +168,8 @@ const fn transpose8(mut x: u64) -> u64 {
     x ^ t ^ (t << 28)
 }
 
-/// 64 bytes to eight planes.
-fn pack(bytes: &[u8; 64]) -> Planes {
+/// 64 bytes to eight 64-bit planes.
+fn pack4(bytes: &[u8]) -> [u64; 8] {
     let mut q = [0u64; 8];
     for (j, chunk) in bytes.chunks_exact(8).enumerate() {
         let mut w = [0u8; 8];
@@ -128,8 +182,8 @@ fn pack(bytes: &[u8; 64]) -> Planes {
     q
 }
 
-/// Eight planes to 64 bytes.
-fn unpack(q: &Planes, out: &mut [u8; 64]) {
+/// Eight 64-bit planes to 64 bytes.
+fn unpack4(q: &[u64; 8], out: &mut [u8]) {
     for (j, chunk) in out.chunks_exact_mut(8).enumerate() {
         let mut t = 0u64;
         for (b, plane) in q.iter().enumerate() {
@@ -139,96 +193,200 @@ fn unpack(q: &Planes, out: &mut [u8; 64]) {
     }
 }
 
-/// Applies the GF(2)-linear map with the given matrix to the planes.
-fn linear(m: [u8; 8], x: &Planes) -> Planes {
-    let mut out = [0u64; 8];
-    for (b, plane) in x.iter().enumerate() {
-        for (j, o) in out.iter_mut().enumerate() {
-            // `m` is a compile-time constant, so this branch is on public data and is unrolled away.
-            if (m[b] >> j) & 1 == 1 {
-                *o ^= plane;
-            }
-        }
-    }
-    out
+/// 128 bytes (eight blocks) to eight planes.
+fn pack(bytes: &[u8; 128]) -> Planes {
+    let lo = pack4(&bytes[..64]);
+    let hi = pack4(&bytes[64..]);
+    core::array::from_fn(|b| V([lo[b], hi[b]]))
 }
 
-/// Bitsliced multiplication in GF(2^8) modulo `x^8 + x^4 + x^3 + x + 1`.
-fn mul(a: &Planes, b: &Planes) -> Planes {
-    let mut c = [0u64; 15];
-    for (i, ai) in a.iter().enumerate() {
-        for (j, bj) in b.iter().enumerate() {
-            c[i + j] ^= ai & bj;
-        }
-    }
-    for k in (8..15).rev() {
-        let t = c[k];
-        c[k - 8] ^= t;
-        c[k - 7] ^= t;
-        c[k - 5] ^= t;
-        c[k - 4] ^= t;
-    }
-    let mut out = [0u64; 8];
-    out.copy_from_slice(&c[..8]);
-    out
+/// Eight planes to 128 bytes.
+fn unpack(q: &Planes, out: &mut [u8; 128]) {
+    let lo: [u64; 8] = core::array::from_fn(|b| q[b].0[0]);
+    let hi: [u64; 8] = core::array::from_fn(|b| q[b].0[1]);
+    unpack4(&lo, &mut out[..64]);
+    unpack4(&hi, &mut out[64..]);
 }
 
-/// `x^254` on the planes, which is the inverse for non-zero `x` and `0` for zero.
-fn invert(x: &Planes) -> Planes {
-    let x2 = linear(SQ1, x);
-    let x3 = mul(&x2, x);
-    let x12 = linear(SQ2, &x3);
-    let x15 = mul(&x12, &x3);
-    let x14 = mul(&x12, &x2);
-    let x240 = linear(SQ4, &x15);
-    mul(&x240, &x14)
-}
-
-/// The forward S-box on every byte of the planes.
+/// The forward S-box on every byte of the planes: the 113-gate Boyar-Peralta circuit (32 AND, the rest XOR and
+/// XNOR) for the multiplicative inverse in GF(2^8) followed by the FIPS 197 affine map with constant `0x63`, on
+/// bit planes. Plane `b` is bit `b`, so the circuit's `x0` (its most significant input bit) is plane 7. It is
+/// straight-line code on the planes: no table, no branch. Correctness is the exhaustive 256-value check in the
+/// tests against FIPS 197 table 4 and the differential test against the arithmetic `x^254` implementation.
+#[allow(
+    clippy::many_single_char_names,
+    clippy::similar_names,
+    clippy::too_many_lines
+)] // the circuit's own gate names
 fn sub_bytes(q: &mut Planes) {
-    let i = invert(q);
-    for (j, o) in q.iter_mut().enumerate() {
-        // Affine map: bit j is i_j ^ i_(j-1) ^ i_(j-2) ^ i_(j-3) ^ i_(j-4) ^ c_j, with c = 0x63.
-        let mut v = i[j] ^ i[(j + 7) % 8] ^ i[(j + 6) % 8] ^ i[(j + 5) % 8] ^ i[(j + 4) % 8];
-        if (0x63u8 >> j) & 1 == 1 {
-            v = !v;
-        }
-        *o = v;
-    }
+    let [x7, x6, x5, x4, x3, x2, x1, x0] = *q;
+    // Top linear layer.
+    let y14 = x3 ^ x5;
+    let y13 = x0 ^ x6;
+    let y9 = x0 ^ x3;
+    let y8 = x0 ^ x5;
+    let t0 = x1 ^ x2;
+    let y1 = t0 ^ x7;
+    let y4 = y1 ^ x3;
+    let y12 = y13 ^ y14;
+    let y2 = y1 ^ x0;
+    let y5 = y1 ^ x6;
+    let y3 = y5 ^ y8;
+    let t1 = x4 ^ y12;
+    let y15 = t1 ^ x5;
+    let y20 = t1 ^ x1;
+    let y6 = y15 ^ x7;
+    let y10 = y15 ^ t0;
+    let y11 = y20 ^ y9;
+    let y7 = x7 ^ y11;
+    let y17 = y10 ^ y11;
+    let y19 = y10 ^ y8;
+    let y16 = t0 ^ y11;
+    let y21 = y13 ^ y16;
+    let y18 = x0 ^ y16;
+    // Shared non-linear middle (inversion in the tower field).
+    let t2 = y12 & y15;
+    let t3 = y3 & y6;
+    let t4 = t3 ^ t2;
+    let t5 = y4 & x7;
+    let t6 = t5 ^ t2;
+    let t7 = y13 & y16;
+    let t8 = y5 & y1;
+    let t9 = t8 ^ t7;
+    let t10 = y2 & y7;
+    let t11 = t10 ^ t7;
+    let t12 = y9 & y11;
+    let t13 = y14 & y17;
+    let t14 = t13 ^ t12;
+    let t15 = y8 & y10;
+    let t16 = t15 ^ t12;
+    let t17 = t4 ^ t14;
+    let t18 = t6 ^ t16;
+    let t19 = t9 ^ t14;
+    let t20 = t11 ^ t16;
+    let t21 = t17 ^ y20;
+    let t22 = t18 ^ y19;
+    let t23 = t19 ^ y21;
+    let t24 = t20 ^ y18;
+    let t25 = t21 ^ t22;
+    let t26 = t21 & t23;
+    let t27 = t24 ^ t26;
+    let t28 = t25 & t27;
+    let t29 = t28 ^ t22;
+    let t30 = t23 ^ t24;
+    let t31 = t22 ^ t26;
+    let t32 = t31 & t30;
+    let t33 = t32 ^ t24;
+    let t34 = t23 ^ t33;
+    let t35 = t27 ^ t33;
+    let t36 = t24 & t35;
+    let t37 = t36 ^ t34;
+    let t38 = t27 ^ t36;
+    let t39 = t29 & t38;
+    let t40 = t25 ^ t39;
+    let t41 = t40 ^ t37;
+    let t42 = t29 ^ t33;
+    let t43 = t29 ^ t40;
+    let t44 = t33 ^ t37;
+    let t45 = t42 ^ t41;
+    let z0 = t44 & y15;
+    let z1 = t37 & y6;
+    let z2 = t33 & x7;
+    let z3 = t43 & y16;
+    let z4 = t40 & y1;
+    let z5 = t29 & y7;
+    let z6 = t42 & y11;
+    let z7 = t45 & y17;
+    let z8 = t41 & y10;
+    let z9 = t44 & y12;
+    let z10 = t37 & y3;
+    let z11 = t33 & y4;
+    let z12 = t43 & y13;
+    let z13 = t40 & y5;
+    let z14 = t29 & y2;
+    let z15 = t42 & y9;
+    let z16 = t45 & y14;
+    let z17 = t41 & y8;
+    // Bottom linear layer, with the affine constant folded in as complements.
+    let t46 = z15 ^ z16;
+    let t47 = z10 ^ z11;
+    let t48 = z5 ^ z13;
+    let t49 = z9 ^ z10;
+    let t50 = z2 ^ z12;
+    let t51 = z2 ^ z5;
+    let t52 = z7 ^ z8;
+    let t53 = z0 ^ z3;
+    let t54 = z6 ^ z7;
+    let t55 = z16 ^ z17;
+    let t56 = z12 ^ t48;
+    let t57 = t50 ^ t53;
+    let t58 = z4 ^ t46;
+    let t59 = z3 ^ t54;
+    let t60 = t46 ^ t57;
+    let t61 = z14 ^ t57;
+    let t62 = t52 ^ t58;
+    let t63 = t49 ^ t58;
+    let t64 = z4 ^ t59;
+    let t65 = t61 ^ t62;
+    let t66 = z1 ^ t63;
+    let s0 = t59 ^ t63;
+    let s6 = t56 ^ !t62;
+    let s7 = t48 ^ !t60;
+    let t67 = t64 ^ t65;
+    let s3 = t53 ^ t66;
+    let s4 = t51 ^ t66;
+    let s5 = t47 ^ t65;
+    let s1 = t64 ^ !s3;
+    let s2 = t55 ^ !t67;
+    *q = [s7, s6, s5, s4, s3, s2, s1, s0];
 }
 
-/// The inverse S-box on every byte of the planes.
-fn inv_sub_bytes(q: &mut Planes) {
-    let mut t = [0u64; 8];
+/// The inverse affine map of FIPS 197 section 5.3.2 on the planes: bit `j` is `s_(j-1) ^ s_(j-3) ^ s_(j-6) ^ d_j`
+/// with `d = 0x05`.
+fn inv_affine(q: &Planes) -> Planes {
+    let mut t = [V::ZERO; 8];
     for (j, o) in t.iter_mut().enumerate() {
-        // Inverse affine map: bit j is s_(j-1) ^ s_(j-3) ^ s_(j-6) ^ d_j, with d = 0x05.
         let mut v = q[(j + 7) % 8] ^ q[(j + 5) % 8] ^ q[(j + 2) % 8];
         if (0x05u8 >> j) & 1 == 1 {
             v = !v;
         }
         *o = v;
     }
-    *q = invert(&t);
+    t
+}
+
+/// The inverse S-box on every byte of the planes. `S(z) = A(z^-1) ^ 0x63`, so `z^-1 = A^-1(S(z) ^ 0x63)`, which is
+/// the inverse affine map above applied to the forward circuit's output; the inverse S-box of `x` is `z^-1` for
+/// `z = A^-1(x ^ 0x63)`, again that map.
+fn inv_sub_bytes(q: &mut Planes) {
+    let mut t = inv_affine(q);
+    sub_bytes(&mut t);
+    *q = inv_affine(&t);
 }
 
 // State layout: byte `r + 4*c` is row `r`, column `c`, which is the input byte order of FIPS 197 section 3.4.
 // Block `n` of the four occupies bit positions `16n .. 16n + 15` of every plane.
 
 fn shift_rows(q: &mut Planes) {
-    const KEEP: [(u64, u64); 4] = [
-        (pos_mask(0, 0, 4), 0),
-        (pos_mask(1, 0, 3), pos_mask(1, 3, 4)),
-        (pos_mask(2, 0, 2), pos_mask(2, 2, 4)),
-        (pos_mask(3, 0, 1), pos_mask(3, 1, 4)),
-    ];
+    // Row r of a block moves left by r columns: the bits of columns r..4 move down by 4r positions and the bits of
+    // columns 0..r move up by 16 - 4r. The destination masks select the row and the columns, so the source needs
+    // no mask of its own.
+    const DOWN1: u64 = pos_mask(1, 0, 3);
+    const UP1: u64 = pos_mask(1, 3, 4);
+    const DOWN2: u64 = pos_mask(2, 0, 2);
+    const UP2: u64 = pos_mask(2, 2, 4);
+    const DOWN3: u64 = pos_mask(3, 0, 1);
+    const UP3: u64 = pos_mask(3, 1, 4);
+    const ROW0: u64 = pos_mask(0, 0, 4);
     for plane in q.iter_mut() {
         let x = *plane;
-        let mut out = 0u64;
-        for (r, (lo, hi)) in KEEP.iter().enumerate() {
-            let row = x & pos_mask(r, 0, 4);
-            out |= ((row >> (4 * r)) & lo) | ((row << (16 - 4 * r)) & hi);
-        }
-        *plane = out;
+        *plane = (x & ROW0)
+            | ((x >> 4) & DOWN1)
+            | ((x << 12) & UP1)
+            | ((x >> 8) & DOWN2)
+            | ((x << 8) & UP2)
+            | ((x >> 12) & DOWN3)
+            | ((x << 4) & UP3);
     }
 }
 
@@ -241,17 +399,17 @@ fn inv_shift_rows(q: &mut Planes) {
     ];
     for plane in q.iter_mut() {
         let x = *plane;
-        let mut out = 0u64;
-        for (r, (lo, hi)) in KEEP.iter().enumerate() {
-            let row = x & pos_mask(r, 0, 4);
-            out |= ((row << (4 * r)) & lo) | ((row >> (16 - 4 * r)) & hi);
+        let mut out = V::ZERO;
+        for (r, (lo, hi)) in (0u32..).zip(KEEP.iter()) {
+            let row = x & pos_mask(r as usize, 0, 4);
+            out = out | ((row << (4 * r)) & *lo) | ((row >> (16 - 4 * r)) & *hi);
         }
         *plane = out;
     }
 }
 
 /// Rotates the four rows of every column so that row `r` receives row `(r + k) % 4` (`k` in 1..=3).
-fn rows_up(x: u64, k: u32) -> u64 {
+fn rows_up(x: V, k: u32) -> V {
     let low_rows = ((1u64 << (4 - k)) - 1) * REP;
     let high_rows = (0xf * REP) ^ low_rows;
     ((x >> k) & low_rows) | ((x << (4 - k)) & high_rows)
@@ -272,25 +430,21 @@ fn xtime_planes(t: &Planes) -> Planes {
 }
 
 fn mix_columns(q: &mut Planes) {
-    let mut a1 = [0u64; 8];
-    let mut a2 = [0u64; 8];
-    let mut a3 = [0u64; 8];
-    let mut t = [0u64; 8];
+    // With a_k the column rotated up by k rows, MixColumns is 2 * (a_0 ^ a_1) ^ a_1 ^ a_2 ^ a_3. Put t = a_0 ^ a_1;
+    // then a_1 = t ^ a_0 and a_2 ^ a_3 is t rotated up by two rows, so one rotation by 1 and one by 2 suffice.
+    let mut t = [V::ZERO; 8];
     for b in 0..8 {
-        a1[b] = rows_up(q[b], 1);
-        a2[b] = rows_up(q[b], 2);
-        a3[b] = rows_up(q[b], 3);
-        t[b] = q[b] ^ a1[b];
+        t[b] = q[b] ^ rows_up(q[b], 1);
     }
     let xt = xtime_planes(&t);
     for b in 0..8 {
-        q[b] = xt[b] ^ a1[b] ^ a2[b] ^ a3[b];
+        q[b] ^= xt[b] ^ t[b] ^ rows_up(t[b], 2);
     }
 }
 
 fn inv_mix_columns(q: &mut Planes) {
     // InvMixColumns = MixColumns after a[r] ^= 4 * (a[r] ^ a[r + 2]) in GF(2^8), the standard factorisation.
-    let mut t = [0u64; 8];
+    let mut t = [V::ZERO; 8];
     for b in 0..8 {
         t[b] = q[b] ^ rows_up(q[b], 2);
     }
@@ -303,13 +457,20 @@ fn inv_mix_columns(q: &mut Planes) {
 
 fn add_round_key(q: &mut Planes, rk: &Planes) {
     for (a, b) in q.iter_mut().zip(rk) {
-        *a ^= b;
+        *a ^= *b;
+    }
+}
+
+/// Overwrites the planes, best effort (see `ct::zeroize`).
+fn wipe_planes(q: &mut Planes) {
+    for plane in q.iter_mut() {
+        ct::zeroize_u64(&mut plane.0);
     }
 }
 
 /// Substitutes four bytes through the S-box (key schedule).
 fn sub_word(w: [u8; 4]) -> [u8; 4] {
-    let mut buf = [0u8; 64];
+    let mut buf = [0u8; 128];
     buf[..4].copy_from_slice(&w);
     let mut q = pack(&buf);
     sub_bytes(&mut q);
@@ -317,13 +478,13 @@ fn sub_word(w: [u8; 4]) -> [u8; 4] {
     let mut out = [0u8; 4];
     out.copy_from_slice(&buf[..4]);
     ct::zeroize(&mut buf);
-    ct::zeroize_u64(&mut q);
+    wipe_planes(&mut q);
     out
 }
 
 /// An expanded AES key. The key schedule is wiped on drop (best effort, see `ct::zeroize`).
 pub struct Aes {
-    /// Round keys as bit planes, the 16-byte key repeated in all four lanes.
+    /// Round keys as bit planes, the 16-byte key repeated in all eight lanes.
     round_keys: [Planes; 15],
     rounds: usize,
 }
@@ -337,7 +498,7 @@ impl core::fmt::Debug for Aes {
 impl Drop for Aes {
     fn drop(&mut self) {
         for rk in &mut self.round_keys {
-            ct::zeroize_u64(rk);
+            wipe_planes(rk);
         }
     }
 }
@@ -377,9 +538,9 @@ impl Aes {
                 w[i][j] = prev[j] ^ t[j];
             }
         }
-        let mut round_keys = [[0u64; 8]; 15];
+        let mut round_keys = [[V::ZERO; 8]; 15];
         for (r, planes) in round_keys.iter_mut().enumerate().take(rounds + 1) {
-            let mut rk = [0u8; 64];
+            let mut rk = [0u8; 128];
             for c in 0..4 {
                 for lane in 0..LANES {
                     rk[16 * lane + 4 * c..16 * lane + 4 * c + 4].copy_from_slice(&w[4 * r + c]);
@@ -426,10 +587,10 @@ impl Aes {
         add_round_key(q, &self.round_keys[0]);
     }
 
-    /// Runs `f` over `blocks` four at a time; a short final group is padded with zero blocks.
+    /// Runs `f` over `blocks` eight at a time; a short final group is padded with zero blocks.
     fn run(&self, blocks: &mut [[u8; 16]], f: fn(&Self, &mut Planes)) {
         for group in blocks.chunks_mut(LANES) {
-            let mut buf = [0u8; 64];
+            let mut buf = [0u8; 128];
             for (slot, block) in buf.chunks_exact_mut(16).zip(group.iter()) {
                 slot.copy_from_slice(block);
             }
@@ -440,16 +601,16 @@ impl Aes {
                 block.copy_from_slice(slot);
             }
             ct::zeroize(&mut buf);
-            ct::zeroize_u64(&mut q);
+            wipe_planes(&mut q);
         }
     }
 
-    /// Encrypts every block of `blocks` in place, four per bitsliced pass (the fast path for many blocks).
+    /// Encrypts every block of `blocks` in place, eight per bitsliced pass (the fast path for many blocks).
     pub fn encrypt_blocks(&self, blocks: &mut [[u8; 16]]) {
         self.run(blocks, Self::encrypt_planes);
     }
 
-    /// Decrypts every block of `blocks` in place, four per bitsliced pass (the fast path for many blocks).
+    /// Decrypts every block of `blocks` in place, eight per bitsliced pass (the fast path for many blocks).
     pub fn decrypt_blocks(&self, blocks: &mut [[u8; 16]]) {
         self.run(blocks, Self::decrypt_planes);
     }
@@ -472,10 +633,10 @@ mod tests {
     /// The S-box (or its inverse) of every byte value, through the bitsliced code.
     fn sbox_table(inverse: bool) -> [u8; 256] {
         let mut out = [0u8; 256];
-        for (n, chunk) in out.chunks_exact_mut(64).enumerate() {
-            let mut buf = [0u8; 64];
+        for (n, chunk) in out.chunks_exact_mut(128).enumerate() {
+            let mut buf = [0u8; 128];
             for (i, b) in buf.iter_mut().enumerate() {
-                *b = u8::try_from(64 * n + i).unwrap();
+                *b = u8::try_from(128 * n + i).unwrap();
             }
             let mut q = pack(&buf);
             if inverse {
@@ -499,17 +660,20 @@ mod tests {
 
     #[test]
     fn pack_unpack_round_trip_and_plane_layout() {
-        let mut buf = [0u8; 64];
+        let mut buf = [0u8; 128];
         for (i, b) in buf.iter_mut().enumerate() {
             *b = u8::try_from(i * 37 % 251).unwrap();
         }
         let q = pack(&buf);
         for (p, byte) in buf.iter().enumerate() {
             for (b, plane) in q.iter().enumerate() {
-                assert_eq!((plane >> p) & 1, u64::from((byte >> b) & 1));
+                assert_eq!(
+                    (plane.0[p / 64] >> (p % 64)) & 1,
+                    u64::from((byte >> b) & 1)
+                );
             }
         }
-        let mut back = [0u8; 64];
+        let mut back = [0u8; 128];
         unpack(&q, &mut back);
         assert_eq!(back, buf);
     }

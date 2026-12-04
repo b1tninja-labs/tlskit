@@ -1,25 +1,75 @@
 # Where a secret reaches a branch, an index or a variable-time operation
 
-Review of `src/` at commit `6c5e5c5` (main), for the M8 row "A reviewed list of every place a secret value reaches a
-branch, an index or a comparison" and the M2 row `bignum::secret_operations_are_constant_time`. Method: every line of
-the files named below was read; there was no disassembly, no `cargo asm`, and no measurement beyond the smoke test in
-`tests/timing.rs`. A "no" in a table means "no such construct in the source". It does not mean "the compiler emitted
-none": that is item D3 below, and nothing here measures it.
+Review of `src/` at `c6091dd` (main, after `aes-speed`, `pk-speed`, `wipe`, `hash-speed`, the record layer including its
+CBC path, the three engines, `resume`/`exporter`, `sigverify` and the fixed-width RSA path), for the M8 row "A reviewed
+list of every place a secret value reaches a branch, an index or a comparison" and, with `docs/notes/constant-time.md`,
+the M2 row `bignum::secret_operations_are_constant_time`. The earlier version of this note was written at `6c5e5c5`,
+before most of that code existed; every table below was redone against the current source.
 
-**Staleness.** The `aes-speed` and `pk-speed` branches rewrite `aes`, `gcm`, `bignum`, `mont` and `weier` internals.
-Every finding about those files must be re-read against the merged code; a table lookup is exactly what a speed rewrite
-introduces. The checklist is "Questions to ask of any rewrite" at the end.
+Method. Read in full, line by line: `ct`, `aes`, `gcm`, `chacha`, `cbc`, `hash`, `hmac`, `hkdf`, `prf`, `sha1`,
+`sha2` (both compress functions), `mont`, `weier` (the multiplier, the window table, the key and ECDH API), `x25519`,
+`ecdsa`, `rsa` (private paths, decrypt, verify entry points), `bignum` (`secret_pow`, `rsa_private_block`, `ct_select`,
+`Mont`), `record_tls12` (the CBC `open_cbc`, `seal_inner`, the padding scan), `tls12_cbc`, `dtls_cookie` (the MAC and
+`verify`), `sigverify`'s entry points, `resume` (binder, `Secret`, ticket types and the session store). Read at the
+sites where a secret is compared, derived, wiped or branched on, found by searching `src/` for `ct::eq`, `==`/`!=` on
+named secrets, `position`, `any`, `all`, `contains`, `zeroize` and `Secret`, and then reading the surrounding code: the
+Finished checks of `tls12`, `tls12_server`, `tls13`, `tls13_server` (and so of `dtls`, which drives the `tls12`
+engine), the premaster handling of `tls12_server` (RSA key transport), `tls12_resume`, `tls13_resume`,
+`record_tls13` (the inner-plaintext scan), `exporter`. Not read line by line: message codecs (`tls12_msg`,
+`tls13_msg`, `wire`, `error`, `auth`, `dtls_frag`, `dtls_timer`, `record_dtls`, `tls`), which see public data, and the
+bodies of the engines outside the sites above. There was no disassembly and no `cargo asm`. A "no" in a table means
+"no such construct in the source"; it does not mean "the compiler emitted none". The only evidence about compiled
+code is the timing measurement of `docs/notes/constant-time.md`, which is one machine, one compiler, a few input
+classes, and cannot see cache-line effects of a table that fits in L1 (the harness was shown not to see one).
 
-Read: `ct`, `aes`, `cbc`, `gcm`, `chacha`, `hash` (Digest, Block), `sha2` (the 256-bit compress), `hmac`, `hkdf`, `prf`,
-`aead`, `mont`, `x25519`, `weier`, `p256`, `p384`, `ecdsa`, `bignum`, `rsa`. Not read: `sha1` and the 512-bit SHA-2
-compress (same shape as the 256-bit one, assumed alike: unverified), `wire`, `error`, `auth`. `record`, `tls12`,
-`tls13` and `dtls` are placeholders at this commit and are not reviewed; their obligations are listed at the end.
+Main moved while this was written (`046673b`, record-version policy, `docs/usage.md`). The diff of `src/` since `c6091dd` was
+read for secret handling: it adds the record version policy and content-type and length checks on header fields and on
+the (authenticated) inner-plaintext length, in `record.rs`, `record_dtls.rs`, `record_tls12.rs`, `record_tls13.rs`, `tls.rs`,
+the engines and `dtls.rs`, and a `sigverify`/`resume` addition with no new comparison of a secret. `open_cbc`, the padding check
+and every `ct::eq` site are unchanged. The inventory counts below are those of the merged tree.
+
+## Findings at `c6091dd`
+
+Real ones first. None is a demonstrated key-recovery timing leak; each is reported, none is changed (the brief was a
+review and a measurement, and each of these is an owner decision).
+
+* **R1. `Tls13Receiver` scans the inner plaintext from the end (`rposition(|&b| b != 0)`), so the time depends on the
+  padding length** (`src/record_tls13.rs`, after the AEAD open). RFC 9846 section 5.4, paragraph 4 requires the scan
+  from the end, and it runs on authenticated plaintext that the key holder wrote, so it is not an oracle for an
+  attacker who does not hold the key. What it gives away is the padding length (and so the content length within the
+  ciphertext length that is on the wire) to a local observer who can time the receiver, which defeats the purpose of
+  record padding against that observer. A masked scan over the whole inner plaintext would cost up to 16 KiB of work per
+  record. Decision for the owner; the note records the position rather than a fix.
+* **R2. `Uint::mod_exp_secret` is `pub` and returns a trimmed `Uint`** (`Self::from_limbs(limbs.to_vec())`), so its
+  result leaks the number of leading zero limbs of a secret result in time. Nothing in `src/` calls it on a secret
+  (the RSA path uses `rsa_private_block`, which keeps fixed width), but its documentation does not say that the
+  result is variable-time. A doc sentence or `pub(crate)` closes it.
+* **R3. `RsaPrivateKey::decrypt_pkcs1_v15` is still `pub`** (the old D5): a variable-time padding parse
+  (`position`, early `return`), documented as oracle-shaped. `src/` does not call it (the TLS 1.2 server calls
+  `decrypt_pkcs1_v15_fixed`); `tests/audit_rsa.rs`, `tests/rsa.rs`, `tests/wipe.rs`, `tests/wycheproof.rs` and `tests/robustness.rs` do. Still an owner decision.
+* **R4. Residue, not timing** (hygiene, each low): `Handshake::refresh_expected_finished` and the line that sets
+  `expected_server_finished` replace a `Vec` holding a valid `verify_data` without wiping the old allocation;
+  `CookieGenerator::verify` drops each recomputed cookie unwiped; the TLS 1.3 engines `clone()` traffic secrets out of
+  `self.secrets` (every clone is a `Secret`/`Digest` that wipes on its own drop, so this is only a longer
+  lifetime); `Ticket13` and `Session12` carry a `resume::Secret`, which is `Clone` (each copy wipes itself).
+* **R5. The old note was stale in four places**, now corrected: the EC multiplier is a 4-bit window with a masked scan of
+  all 16 entries (`weier::Curve::mul`, `select_entry`), not double-and-add-always; verification uses the new variable-time
+  `Curve::mul_add_vartime` on public values only (it skips zero windows and indexes its table by the digit, by
+  design); AES is bitsliced, with no S-box computation per byte and no mask; GHASH is a carry-less product by integer
+  multiplication, with no per-bit mask.
+
+Checked and found as claimed (not findings): the CBC record path does the same work for every padding length (a
+counting hash proves the hash work in a unit test, and the harness found no timing difference over 512-octet records
+with padding 0 against 255, or valid against invalid); `ct::eq` is the only comparison of a MAC, tag, Finished value,
+binder or cookie, and every one of them calls it after a length check on public lengths; the RSA key-transport
+decrypt (`decrypt_pkcs1_v15_fixed`) takes no branch on the decrypted block (masks only) and the version octets are
+overwritten unconditionally; no `Vec` is grown, `resize`d or `clone`d from a secret length.
 
 ## Status after the `wipe` branch (read against `main` at `f42ce7d`, after aes-speed and pk-speed)
 
-The defect list below is the original review. This section records what changed and what did not. The merged
-`aes`, `gcm`, `bignum`, `mont` and `weier` were re-read first: AES is bitsliced (no S-box table, no run-time
-mask: `xtime`/`gmul` are `const fn`s for constants and the round constant), GHASH is a masked-operand
+The defect list below is the original review. This section records what changed and what did not, re-verified at
+`c6091dd`. The merged `aes`, `gcm`, `bignum`, `mont` and `weier` were re-read first: AES is bitsliced (no S-box table, no
+run-time mask: `xtime`/`gmul` are `const fn`s for constants and the round constant), GHASH is a masked-operand
 integer-multiply carry-less product (no per-bit mask at all), and `bignum` has no `ct_swap` any more (a
 4-bit window with `ct_select`, whose mask is behind `black_box`). The `Curve::mul` window table is read
 through a masked scan of all 16 entries, as question 1 at the end requires.
@@ -60,6 +110,9 @@ one measurable slowdown is the padding helper, where `black_box` inside the 255-
 vectorising it.
 
 ## Findings that are real defects, ranked
+
+The original review, kept for the history. D1, D2, D3, D4 and D6 are fixed or accepted as the status table above says; D5 is R3 above. The source references are to the code as it was at `6c5e5c5`, and several functions named below no longer exist in that form.
+
 
 None of these is a demonstrated timing leak. The code as written has no secret-indexed table, no per-bit branch on a
 key, and no early-exit comparison of a secret. What the review found is residue (secrets left in memory), an
@@ -159,81 +212,99 @@ delete `decrypt_pkcs1_v15` (nothing in `src/` calls it; tests do), or make it `p
 
 ## Marks
 
-CT = no secret-dependent branch, index or variable-latency instruction in the source (compiler output not inspected, D3).
-VT = variable time: public inputs only. Platform: `u64`/`u128` multiplication assumed constant latency (false on some
-embedded cores, as `mont.rs` says; true on x86-64 and AArch64 application cores).
+CT = no secret-dependent branch, index or variable-latency instruction in the source (compiler output not inspected, D3;
+the timing run of `constant-time.md` is the only evidence about it). VT = variable time: public inputs only. Platform:
+`u64`/`u128` multiplication assumed constant latency (false on some embedded cores, as `mont.rs` says; true on x86-64 and
+AArch64 application cores).
 
 | Primitive | Mark | Caveat |
 |---|---|---|
 | `ct::eq`, `is_zero_u8`, `mask_u64`, `select_*`, `zeroize*` | CT | length compare returns early (public); barrier is `black_box` |
-| `aes` (computed S-box) | CT | no table; masks not behind `black_box` (D3); `Aes::new` branches on key length (public) |
-| `cbc` encrypt, decrypt | CT | chaining is xor only; Lucky13 is the caller's duty |
-| `cbc::check_tls12_padding` | CT | `valid` and `padding_len` are secret-derived; the caller must not branch before the MAC compare |
-| `gcm` | CT | bit-serial GHASH with masks; tag compare is `ct::eq`; plaintext released only after the tag check |
-| `chacha`, `poly1305` | CT | add, rotate, xor, 32x32 to 64 multiplies (platform); final reduction by mask |
-| `sha2`, `sha1`, `Block` | CT (sha1 unverified) | indices are round numbers and lengths |
+| `aes` (bitsliced, no table, no mask) | CT | `Aes::new` branches on key length (public); a bitsliced multiply-and-reduce on `u64` planes |
+| `cbc` encrypt, decrypt | CT | chaining is xor only; decrypt batches 32 blocks through the 4-lane bitsliced core |
+| `cbc::check_tls12_padding` | CT | fixed 255-position scan, masks behind `black_box`; `valid` and `padding_len` are secret-derived and the caller must not branch before the MAC compare |
+| `record_tls12` CBC `open_cbc` | CT in structure | MAC computed at every one of up to 256 candidate lengths, the real one selected by mask; the hash work is counted by a unit test; failure and success differ only in a wipe versus a `truncate` (measured: no difference seen) |
+| `gcm` | CT | carry-less product by `u64` multiplies over bit-masked operands (no table, no per-bit mask); tag compare is `ct::eq`; plaintext released only after the tag check |
+| `chacha`, `poly1305` | CT | add, rotate, xor, 32x32 to 64 multiplies (platform); final reduction by a mask behind `black_box` |
+| `sha1`, `sha2`, `Block` | CT | indices are round numbers and lengths; the only tables are `K256`/`K512`, indexed by round number |
 | `hmac`, `hkdf`, `prf` | CT | key and output lengths public; `Hmac::verify` uses `ct::eq` |
-| `mont::Field` | CT | fixed loops, masks behind `black_box`; `pow` branches on its exponent, always a public modulus-derived constant |
+| `mont::Field` | CT | fixed loops, masks behind `black_box`; `pow` branches and indexes on its exponent, always a public modulus-derived constant |
 | `x25519` | CT | fixed 255-step ladder, `cswap` by mask |
-| `weier::Curve::{mul, add, double}` | CT | double-and-add-always over `64 N` bits, complete formulas, masked select; `to_affine` branches only when the result is the identity |
+| `weier::Curve::{mul, add, double, window_table, select_entry}` | CT | fixed 4-bit windows over all `64 N` bits, complete formulas, a masked scan of all 16 table entries |
+| `weier::Curve::mul_add_vartime` | VT, public only | skips zero windows, indexes its tables by the digit; called only from `ecdsa::verify` |
 | `p256`, `p384` `ecdh`, `public_key` | CT | the range check in `from_bytes` branches on its outcome only to reject |
 | `ecdsa` sign | CT | `r == 0`, `s == 0` and the retry on an out-of-range candidate are reject-only branches |
-| `ecdsa` verify, `verify_der`, `parse_der`, `encode_der` | VT allowed | public inputs; the code in fact uses the CT `Curve::mul` |
-| `bignum::mod_exp_secret` | CT (D2, D3) | ladder over `m.bits()` iterations; no blinding, no CRT |
+| `ecdsa` verify, `verify_der`, `parse_der`, `encode_der` | VT allowed | public inputs |
+| `bignum::secret_pow`, `rsa_private_block` | CT | fixed 4-bit windows, trip count by the modulus width, `ct_select` over all 16 entries; no blinding, no CRT; result kept at fixed width |
+| `bignum::mod_exp_secret` (the `Uint` wrapper) | CT core, VT result | R2: the result is trimmed |
 | `bignum` all other operations | VT | public values only |
 | `rsa` verify, encrypt | VT allowed | public key, signature, ciphertext; compares go through `ct::eq` anyway |
-| `rsa` sign, `decrypt_pkcs1_v15_fixed` | CT core, VT edges (D4) | |
-| `rsa::decrypt_pkcs1_v15` | VT, oracle (D5) | |
+| `rsa` sign, `decrypt_pkcs1_v15_fixed` | CT | the self-check outcome is the one branch left (a fault) |
+| `rsa::decrypt_pkcs1_v15` | VT, oracle | R3 |
+| `resume::verify_psk_binder`, `dtls_cookie::CookieGenerator::verify`, the Finished checks | CT compare | `ct::eq` after a length check on public lengths; no engine calls `verify_psk_binder` (neither server resumes) |
 
 ## Function by function
 
-Columns: secret input, operation, branch / index / variable-time, why acceptable or the fix.
+Columns: secret input, operation, branch / index / variable-time, why acceptable or the fix. Every table was redone at
+`c6091dd`.
 
 ### `ct`
 
 | Function | Secret input | Operation | Branch, index, VT? | Why acceptable |
 |---|---|---|---|---|
-| `eq` | both strings | `a.len() != b.len()` early return; xor accumulate; `is_zero_u8(black_box(acc))` | yes, on length only | Lengths are public: GCM and ChaCha compare a 16-octet tag after checking `tag_len`; `Hmac::verify` and `Digest::eq` compare digests of the hash's fixed length. |
+| `eq` | both strings | `a.len() != b.len()` early return; xor accumulate; `is_zero_u8(black_box(acc))` | yes, on length only | Lengths are public: AEAD tags are checked for `tag_len` first, `Hmac::verify` and `Digest::eq` compare digests of the hash's fixed length, Finished values have fixed length. |
 | `is_zero_u8` | byte | `(x as u16 - 1) >> 8 & 1` | no | arithmetic |
-| `mask_u64`, `select_u64`, `select_u32`, `select_bytes` | `cond` | `0 - cond`, and/or | no | mask behind `black_box`. `u32::try_from(mask & MAX).unwrap_or(0)`: the `Err` arm is unreachable and provably so, so no branch is expected (not checked). `select_bytes` asserts equal lengths (public). |
-| `zeroize*` | the buffer | `fill(0)`, `black_box`, `compiler_fence` | no | best effort, documented |
+| `mask_u64`, `select_u64`, `select_u32`, `select_bytes` | `cond` | `0 - cond`, and/or | no | mask behind `black_box`. `u32::try_from(mask & MAX).unwrap_or(0)`: the `Err` arm is unreachable, so no branch is expected (not checked). `select_bytes` asserts equal lengths (public). |
+| `zeroize*`, `Secret<T>` | the buffer | `fill(0)`, `black_box`, `compiler_fence`; the guard does it on drop | no | best effort, documented |
 
 ### `aes`
 
 | Function | Secret input | Operation | Branch, index, VT? | Why acceptable |
 |---|---|---|---|---|
-| `sub_byte`, `inv_sub_byte`, `ginv`, `gmul`, `xtime` | key and state bytes | `x^254` by fixed square-and-multiply, masked doubling, `rotate_left`, xor | no branch, no index | loop bounds 8 and 6 are constants. Masks are `0u8.wrapping_sub(b & 1)`, not behind `black_box` (D3). About a thousand operations per byte: slow by design. |
-| `shift_rows`, `inv_shift_rows` | state | permutation `r + 4 * ((c + r) % 4)` | index depends on `c`, `r` only | public loop indices |
-| `mix_columns`, `inv_mix_columns`, `inv_coeffs` | state | `xtime`, xor | no | |
+| `pack`, `unpack`, `transpose8` | state, key bytes | shifts by constant amounts, masks, or | no | indices are loop counters |
+| `linear` | planes | `if (m[b] >> j) & 1` on a compile-time matrix | yes, on a constant | `m` is `SQ1`/`SQ2`/`SQ4`, unrolled at compile time |
+| `mul`, `invert`, `sub_bytes`, `inv_sub_bytes` | state | bitsliced GF(2^8) multiply (and, xor), `x^254` by a fixed chain, affine map; `if (0x63 >> j) & 1` flips a plane | yes, on a constant | the branch is on the constant `0x63` or `0x05`, not on data; no table; all 64 bytes advance at once |
+| `shift_rows`, `inv_shift_rows`, `rows_up`, `mix_columns`, `inv_mix_columns`, `xtime_planes` | state | masks (`pos_mask`, `REP`), shifts, xor | no | compile-time masks |
 | `add_round_key` | state, round key | xor | no | |
-| `Aes::new` | key | length `match` (16, 24, 32); schedule loop with `i % nk == 0` and `nk > 6 && i % nk == 4`; `rcon = xtime(rcon)` | yes, on key length and loop index | both public; `sub_byte` on key words is the CT path above; words wiped |
-| `encrypt_block`, `decrypt_block` | block, round keys | fixed `rounds` loop | no | `rounds` follows from the key length (public) |
-| `Drop` | round keys | `zeroize` | no | |
+| `Aes::new` | key | length `match` (16, 24, 32); schedule loop with `i % nk == 0` and `nk > 6 && i % nk == 4`; `rcon = xtime(rcon)`; `sub_word` through the same planes | yes, on key length and loop index | both public; words and round keys wiped |
+| `run`, `encrypt_blocks`, `decrypt_blocks`, `encrypt_block`, `decrypt_block` | blocks | `chunks_mut(4)`, pack, rounds, unpack | the group size depends on the block count (public) | a fixed `rounds` loop; buffers wiped per group |
+| `Drop` | round keys | `zeroize_u64` | no | |
 
-Table lookups: none. The `Backend::ComputedConstantTime` statement matches the code. Early return on length:
-`Aes::new`. Loop bound depending on a secret: none. `Vec` growth: none (arrays).
+Table lookups: none. `Backend::BitslicedConstantTime` matches the code. Early return on length: `Aes::new`.
 
 ### `cbc`
 
 | Function | Secret input | Operation | Branch, index, VT? | Why acceptable |
 |---|---|---|---|---|
-| `encrypt_in_place`, `decrypt_in_place` | plaintext, key | xor, `Aes` block call; `len % 16` check | branch on length only | public; stack copies not wiped (hygiene) |
+| `encrypt_in_place`, `decrypt_in_place` | plaintext, key | xor, `Aes` block calls, 32-block batches; `len % 16` check | branch on length only | public; the stack batch holding plaintext is wiped, the `prev`/`block` temporaries are not (hygiene) |
 | `write_tls12_padding` | none (padding is determined by the length) | `fill` | branch on length range | |
 | `tls12_min_padding_len` | none | `%` on lengths | division by a public block length | |
-| `check_tls12_padding` | decrypted record, in particular its last byte | early return `n < mac_len + 1`; reads `plain[n - 1]` and `plain[n - 2 - i]` for `i` in `0..255` with `if i + 2 > n { break }`; `lt_mask`; masked accumulate | no branch on a byte value; loop bound and indices depend on `n` (public) | Returns `valid` and `padding_len` (secret-derived; zero when invalid). `valid: bool` invites a branch before the MAC compare; the doc says not to. **Open for `record`:** `Tls12Padding::content_len` returns `None` when too short (a branch on a secret-derived length), and the MAC input length it implies is the Lucky13 channel, documented in the module and owned by the `record` row. |
-| `lt_mask` | values below 2^63 | subtract, shift, negate | no | not behind `black_box` (D3) |
+| `check_tls12_padding` | decrypted record, in particular its last byte | early return `n < mac_len + 1`; reads `plain[n - 1]` and `plain[n - 2 - i]` for `i` in `0..255` with `if i + 2 > n { break }`; `lt_mask`; masked accumulate | no branch on a byte value; loop bound and indices depend on `n` (public) | Returns `valid` and `padding_len` (secret-derived; zero when invalid). The mask is behind `black_box`. `Tls12Padding::content_len` returns `None` for a record too short (a branch on a secret-derived length) but `src/` does not call it: `open_cbc` does its own arithmetic. |
+| `lt_mask` | values below 2^63 | subtract, shift, negate, `black_box` | no | |
+
+### `record_tls12` CBC path (`open_cbc`, `seal_inner`, `hmac_dispatch`)
+
+| Function | Secret input | Operation | Branch, index, VT? | Why acceptable |
+|---|---|---|---|---|
+| `open_cbc` length checks | none | `split_first_chunk`, `body.len() % 16`, `< mac_len + 1` | yes, on the record length | public, visible on the wire |
+| `open_cbc` decrypt and scan | record plaintext | `cbc::decrypt_in_place`, `check_tls12_padding` | as `cbc` | |
+| `open_cbc` candidate arithmetic | `pad.padding_len` | `cmax`, `pmax = min(cmax, 255)`, `want = pmax - padding_len`, `content_len = base + want`; `u16::try_from(content_len).map_err(..)?` | the `?` is on `content_len`, which is below 2^14 for every record that passes the length check | the header's length field is HMAC input, not control flow |
+| `open_cbc` MAC loop | secret-derived `want` | one running `Hmac`, `running.clone().finalize()` for every `i` in `0..=pmax`, `hit = mask_u64(i == want)`, masked accumulate into `expected` and `got` | no branch on `want`; indices `base + i + k` are public | the Lucky13 remedy: the hash work, memory pattern and control flow depend on the record length only. Unit test `cbc_work_does_not_depend_on_the_padding` counts octets absorbed and finalisations for nine padding lengths, each valid and damaged, at four record sizes. |
+| `open_cbc` verdict | MAC and padding verdicts | `ct::eq(expected, got)`, `mac_ok & pad.valid` (non-short-circuit), then one `BAD_MAC` | yes, on the combined verdict | public accept or reject; the failure path wipes `plain`, the success path `truncate`s |
+| `seal_inner` CBC | plaintext, MAC key | MAC, `write_tls12_padding`, `encrypt_in_place` | branch on lengths | the padding is the minimum, determined by the length |
 
 ### `gcm`
 
 | Function | Secret input | Operation | Branch, index, VT? | Why acceptable |
 |---|---|---|---|---|
-| `gf_mul` | `H` and the running value | 128 iterations; `z ^= v & (0 - bit)`; `v = (v >> 1) ^ (R & (0 - lsb))` | no; shift amount `127 - i` is the public loop index | masks not behind `black_box` (D3). No table indexed by `H`. |
-| `Ghash::update_padded`, `finish` | ciphertext, AAD (public), `H` | `chunks(16)`, `gf_mul` | loop count and zero-pad copy depend on data length (public) | |
+| `clmul_low`, `clmul` | `H`, the running value | `x & M[k]`, `u64` `wrapping_mul` of masked operands, `reverse_bits` | no; index `(k + 4 - i) % 4` is a public loop counter | integer multiply latency (platform). No table indexed by `H`, no per-bit mask. |
+| `halves`, `gf_mul`, `to_field` | field elements | Karatsuba over halves, shifts by constants, xor | no | `try_into().unwrap_or` on a fixed-size array: the `Err` arm is unreachable |
+| `Ghash::update_padded`, `finish` | ciphertext, AAD (public), `H` | `chunks(16)`, zero-padded copy, `gf_mul` | loop count and the copy depend on data length (public) | |
 | `Gcm::new` | key | `Aes::new`, encrypt the zero block; `zero` wiped | no | |
 | `Gcm::check` | none | length checks | yes, public | |
-| `ctr_xor` | key, plaintext | counter blocks (counter is public), xor | no | block wiped per iteration; the final short chunk depends on length |
+| `ctr_xor` | key, plaintext | counter blocks (the counter is public), `encrypt_blocks` four at a time, xor | the group size depends on the data length | blocks wiped per group |
 | `tag` | key, `H` | `Ghash`, `encrypt_block(J0)` | no | |
-| `open` | expected tag | `ct::eq(&expected, tag)`; error returned before any decrypt | yes, on the compare's outcome | The outcome is the public accept or reject. A bad record costs less than a good one (no `ctr_xor`), which the peer learns from the alert anyway. `expected` not wiped (D6). |
+| `open` | expected tag | `ct::Secret::new(tag)`, `ct::eq`; error returned before any decrypt | yes, on the compare's outcome | The outcome is the public accept or reject. A bad record costs less than a good one (no `ctr_xor`), which the peer learns from the alert anyway. `expected` is a guard (D6, fixed). |
 | `Drop` | `h` | `h = 0`, `black_box` | no | `aes` wipes itself |
 
 ### `chacha` (`ChaCha20Poly1305`, `chacha20_block`, `Poly1305`)
@@ -243,41 +314,37 @@ Table lookups: none. The `Backend::ComputedConstantTime` statement matches the c
 | `quarter_round`, `chacha20_block`, `initial_state` | key, counter, nonce | add, xor, rotate; indices are constants and `i` | no | |
 | `chacha20_xor` | key, data | counter overflow check; block loop; keystream wiped | branch on length | public |
 | `Poly1305::new` | key halves `r`, `s` | masks and shifts of key words | no | clamping by constant masks |
-| `Poly1305::block` | `r`, `h`, message | 26-bit limbs, 25 `u64` multiplies, carry chain; `u32::try_from(v).unwrap_or(0)` | no | the `Err` arm is unreachable (value is masked to 26 bits plus a carry) and should lower to no branch (not checked). Multiplies are 32x32 to 64 (platform). |
-| `update`, `update_padded`, `finalize` | message (ciphertext, public), `h` | buffering by `fill` (public length); final reduction with `keep_g = (g4 >> 31) - 1` | no branch on `h` | mask not behind `black_box` (D3) |
+| `Poly1305::block` | `r`, `h`, message | 26-bit limbs, 25 `u64` multiplies, carry chain; `u32::try_from(v).unwrap_or(0)` | no | the `Err` arm is unreachable (each limb is below 2^27) and should lower to no branch (not checked). Multiplies are 32x32 to 64 (platform). |
+| `update`, `update_padded`, `finalize` | message (ciphertext, public), `h` | buffering by `fill` (public length); final reduction with `keep_g = black_box((g4 >> 31) - 1)` | no branch on `h` | mask behind `black_box` (D3, done) |
 | `tag` | key | one-time key from block 0, wiped | no | |
-| `open_detached` | expected tag | `ct::eq`; error before decrypt | yes, outcome only | as GCM; `expected` not wiped (D6) |
+| `open_detached` | expected tag | `ct::Secret`, `ct::eq`; error before decrypt | yes, outcome only | as GCM; `expected` is a guard |
 | `Drop` | `r`, `h`, `pad`, `buf` | zero | no | |
 
-### `hash` (`Digest`, `Block`), `sha2`, `hmac`, `hkdf`, `prf`
+### `hash` (`Digest`, `Block`), `sha1`, `sha2`, `hmac`, `hkdf`, `prf`
 
 | Function | Secret input | Operation | Branch, index, VT? | Why acceptable |
 |---|---|---|---|---|
 | `Digest::eq` | digest | `ct::eq` | no | |
 | `Block::update`, `finish` | data (a key block, a PRF seed) | buffer by `used` and `total` | branches and indices on data length | public; `buf` wiped in `finish` and on drop |
-| `compress256` (and the 512-bit twin, unverified) | message words, state | rotates, xor, add, `Ch` and `Maj` as boolean expressions; `K256` indexed by round number | no secret index | `w` wiped; `a..h` not (hygiene) |
-| `Hmac::new` | key | `key.len() > block_len` chooses hash-then-pad; xor pads; pads wiped | branch on key length | public length |
-| `Hmac::finalize`, `verify`, `mac` | key | `ct::eq` for `verify` | no | |
-| `hkdf::extract`, `expand` | PRK, IKM | `prk.len() < OUTPUT_LEN` check; counter loop `1..=255` zipped with `okm.chunks_mut`; `prev: Option<Digest>` | branches on lengths and the (public) loop count; `if let Some(t)` is the first-block case | `Digest` wipes on drop. `info` for `expand_label` holds label and transcript hash only. |
+| `sha1::compress`, `compress256`, `compress512` | message words, state | rotates, xor, add, `Ch` and `Maj` as boolean expressions; `if $t >= 16` is a macro-expanded constant; `K256`/`K512` indexed by round number | no secret index | `w` wiped; `a..h` not (hygiene). `sha1` and the 512-bit function were read this time (the old note could only assume them alike). |
+| `Hmac::new` | key | `key.len() > block_len` chooses hash-then-pad; xor pads; pad buffer wiped | branch on key length | public length |
+| `Hmac::finalize`, `verify`, `mac` | key | `ct::eq` for `verify` | no | `inner` and `outer` hash states wipe on drop |
+| `hkdf::extract`, `expand` | PRK, IKM | `prk.len() < OUTPUT_LEN` check; counter loop `1..=255` zipped with `okm.chunks_mut`; `prev: Option<Digest>` | branches on lengths and the (public) loop count | `Digest` wipes on drop. |
 | `expand_label_with_prefix`, `derive_secret*` | secret | `info` built in a fixed array; `ct::zeroize(out)` after copying to a `Digest` | branch on label lengths (public) | |
 | `prf_parts`, `prf` | secret | `out.is_empty()` early return; `A(i)` chain of `Digest` temporaries | branches on lengths | |
-
-Early returns on length in these modules: all on public lengths. `Vec` growth that depends on a secret: none (arrays
-and `Digest`). `ecdsa::sign_deterministic` uses `Vec::with_capacity($len + hlen)` and extends by `hlen` while the length
-is below `$len`, so it never exceeds the capacity and never reallocates.
 
 ### `mont` (`Field<N>`)
 
 | Function | Secret input | Operation | Branch, index, VT? | Why acceptable |
 |---|---|---|---|---|
 | `adc`, `sbb`, `mac` | limbs | `u128` arithmetic | no | `u128` multiply latency (platform) |
-| `Field::mul` | both operands | CIOS loops over `N` limbs; final conditional subtraction `select(mask(hi or (borrow ^ 1)), d, t)` | no | **Montgomery conditional subtraction** is masked, mask behind `black_box` |
+| `Field::mul`, `sqr` | both operands | CIOS loops over `N` limbs; final conditional subtraction `select(mask(hi \| (borrow ^ 1)), d, t)`; `sqr` is `mul(a, a)` | no | the conditional subtraction is masked, mask behind `black_box` |
 | `Field::add`, `sub`, `reduce_once` | operands | trial subtract or add, `select` | no | same |
-| `select`, `cswap`, `mask`, `is_zero_bit` | mask, limbs | and, or, xor; `is_zero_bit` is `((acc or -acc) >> 63) ^ 1` | no | |
-| `Field::pow` | base (secret); exponent (public) | `if (e[i / 64] >> (i % 64)) & 1 == 1 { r = mul(r, a) }` | yes, on exponent bits | the only caller is `inv`, with the exponent `m - 2`, a compile-time constant of the prime; the base is never branched on. A future caller with a secret exponent would be a bug. |
+| `select`, `cswap`, `mask`, `is_zero_bit` | mask, limbs | and, or, xor; `is_zero_bit` is `((acc \| -acc) >> 63) ^ 1` | no | |
+| `Field::pow` | base (secret); exponent (public) | 4-bit windows: `table[digit]` with `digit` from the exponent, `if digit != 0 { mul }` | yes, on exponent digits | the only caller is `inv`, with the exponent `m - 2`, a compile-time constant of the prime; the base is never branched or indexed on. A future caller with a secret exponent would be a bug. |
 | `Field::inv` | `a` | Fermat, `pow(a, m - 2)` | no on `a` | `inv(0) = 0`, no special case |
 | `to_mont`, `from_mont` | value | `mul` by `r2` or by 1 | no | |
-| `lt_vartime` | either | `sub_n(a, b).1 == 1` | no, despite the name | D6 |
+| `lt` (formerly `lt_vartime`) | either | `sub_n(a, b).1 == 1` | no | callers branch on the result only to reject |
 | `limbs_from_be/le`, `limbs_to_be/le` | scalar, key | byte loops with `i / 8`, `i % 8` | indices are loop counters | `assert!` on length (public) |
 | `hex_limbs`, `to_mont_const`, `dbl_mod`, `Field::new` | none (compile-time curve constants) | `if` in `dbl_mod`, `panic!` in `hex_digit` | yes | evaluated at compile time for public constants only |
 | `wipe` | buffer | `ct::zeroize` | no | |
@@ -286,7 +353,7 @@ is below `$len`, so it never exceeds the capacity and never reallocates.
 
 | Function | Secret input | Operation | Branch, index, VT? | Why acceptable |
 |---|---|---|---|---|
-| `x25519` | scalar | clamp; 255-step loop `t = 254..0`; `kt = (kc[t / 8] >> (t % 8)) & 1`; `swap ^= kt`; `cswap(mask(swap))`; identical field-operation sequence per step; final `inv(z2)` | no | index `t / 8` is the public loop counter; the same 5 `mul`, 4 `sqr`, `add` and `sub` run for every scalar. `kc` wiped; `x2`, `z2`, `x3`, `z3` and temporaries are stack values and not. |
+| `x25519` | scalar | clamp; 255-step loop `t = 254..0`; `kt = (kc[t / 8] >> (t % 8)) & 1`; `swap ^= kt`; `cswap(mask(swap))`; identical field-operation sequence per step; final `inv(z2)` | no | index `t / 8` is the public loop counter; the same 5 `mul`, 4 `sqr`, `add` and `sub` run for every scalar. `kc`, ladder state and the unreduced result are wiped. A mutation of `cswap` to a branch was **not** seen by the Hamming-weight classes and was seen by random-against-constant scalars: the classes matter (`constant-time.md`). |
 | `diffie_hellman` | result | `fold(0, or)` then `if acc == 0` | yes, on "is zero" | zero occurs exactly for a small-order peer (public); a valid exchange never takes it |
 | `SecretKey`, `SharedSecret` | key | wipe on drop; redacted `Debug` | no | |
 
@@ -295,85 +362,181 @@ is below `$len`, so it never exceeds the capacity and never reallocates.
 | Function | Secret input | Operation | Branch, index, VT? | Why acceptable |
 |---|---|---|---|---|
 | `Curve::add`, `double` | coordinates | complete RCB formulas over `Field` | no | no special case for identity or equal points |
-| `Curve::mul` | scalar | `for i in (0..64 * N).rev()`: `double`, `add`, `select(mask(bit))` | no | fixed `64 N` iterations (leading zero bits cost the same); no window table, no precomputation: **no table lookup in the EC code at all**. The start point is the identity, which the complete formulas accept. |
+| `Curve::window_table` | the point (public in ECDH, the generator in signing) | `[0..15] * p` by double and add | no | the sequence does not depend on `p` |
+| `Curve::select_entry` | the window digit | reads all 16 entries, `mask((digit ^ i) - 1 >> 63)`, or-accumulate | no | no secret-indexed address; mask behind `black_box` (via `mont::mask`) |
+| `Curve::mul` | scalar | `digit(w) = (k[w / 16] >> (4 * (w % 16))) & 15`; four `double`, one `add(select_entry)` per window, over all `16 N` windows | no | the sequence of field operations, the branches and the addresses depend only on `N`. Leading zero windows cost the same. The index `w / 16` is the public loop counter. |
+| `Curve::mul_add_vartime` | none (public scalars and points) | Shamir's trick, skips zero windows, `t[d]` indexed by digit | yes | verification only; the doc forbids a secret scalar, and `ecdsa::verify` is the only caller |
 | `Curve::to_affine` | `p.z` | `is_zero_bit(z) == 1` returns `None`, else Fermat `inv` | yes, only when the result is the identity | unreachable for a validated peer and `d` in `[1, n-1]` (n prime, cofactor 1); `ecdh` and `sign_scalar` turn it into an error |
 | `on_curve` | public key | `is_zero_bit(diff) == 1` | yes | public point |
-| `SecretKey::from_bytes`, `from_random_octets` | key bytes | length checks; `is_zero_bit(d) == 1 or !lt_vartime(d, n)` | yes, on the outcome | reject-only; a valid key takes the same path |
-| `SecretKey::limbs`, `expose_bytes` | key | copies | no | residue: D1 |
+| `SecretKey::from_bytes`, `from_random_octets` | key bytes | length checks; `is_zero_bit(d) == 1 \|\| !lt(d, n)` | yes, on the outcome | reject-only; a valid key takes the same path |
+| `SecretKey::limbs`, `expose_bytes` | key | copies, `limbs` in a wiping guard | no | residue: D1 (fixed) |
 | `SecretKey::public_key` | key | `Curve::mul`, `to_affine(..).expect(..)` | panic only on the identity (unreachable) | |
 | `PublicKey::from_sec1_uncompressed`, `PartialEq` | peer data | checks, derived `==` on arrays | yes | public |
-| `ecdh` | key | `Curve::mul`, `to_affine`, `from_mont` | no | shared point left on the stack: D1 |
+| `ecdh` | key | `Curve::mul`, `to_affine`, `from_mont`; shared point, coordinates and plain `x` in guards | no | |
 
 ### `ecdsa`
 
 | Function | Secret input | Operation | Branch, index, VT? | Why acceptable |
 |---|---|---|---|---|
 | `digest_to_scalar` | digest (public) | `digest.len() > $len`, `reduce_once` | branch on length | public |
-| `sign_scalar` | `d`, `k` | `Curve::mul(k, G)`; `to_affine(..)?`; `is_zero_bit(r) == 1`; `inv(k)` by Fermat; `s = k^-1 (e + r d)`; `is_zero_bit(s) == 1` | yes, on `r == 0`, `s == 0`, identity | each has probability about 2^-256 and only rejects the nonce; **no variable-time inversion of the nonce** (`Uint::mod_inverse` is not used) |
+| `sign_scalar` | `d`, `k` | `Curve::mul(k, G)`; `to_affine(..)?`; `is_zero_bit(r) == 1`; `inv(k)` by Fermat; `s = k^-1 (e + r d)`; `is_zero_bit(s) == 1` | yes, on `r == 0`, `s == 0`, identity | each has probability about 2^-256 and only rejects the nonce; no variable-time inversion of the nonce; `k`, `km`, `kinv`, `dm`, `sm`, `rp`, `y` in guards |
 | `sign_with_nonce` | nonce | length checks; `in_range(&kl)` | yes, reject-only | |
-| `sign_deterministic` | `d`, RFC 6979 state `K`, `V` | HMAC calls through the caller's `Hmac`; `while t.len() < $len`; `if in_range(&k)` else regenerate | yes: the generation loop and the retry | trip counts are fixed by lengths; the retry reveals that a rejected candidate (never used) was out of range (about 2^-32 on P-256), which RFC 6979 accepts; `kk`, `v`, `t` wiped; `x` and `k` not (D1) |
-| `verify`, `verify_der`, `parse_der`, `take_integer`, `encode_der` | none (public) | all VT | yes | public; `x_mod_n(&x) == r` is an array compare of public values; `encode_der` branches on leading zeros of the public signature |
+| `sign_deterministic` | `d`, RFC 6979 state `K`, `V` | HMAC calls through the caller's `Hmac`; `while t.len() < $len`; `if in_range(&k)` else regenerate | yes: the generation loop and the retry | trip counts are fixed by lengths; the retry reveals that a rejected candidate (never used) was out of range (about 2^-32 on P-256), which RFC 6979 accepts; `kk`, `v`, `t` wiped, the key copy `x` and `k` in guards |
+| `verify`, `verify_der`, `parse_der`, `take_integer`, `encode_der`, `x_matches_r` | none (public) | all VT, `mul_add_vartime` | yes | public; `x_matches_r` compares public field elements with `==` |
 
 ### `bignum` and `rsa`
 
 | Function | Secret input | Operation | Branch, index, VT? | Why acceptable |
 |---|---|---|---|---|
-| `Uint::from_be_bytes` | any | `take_while(zero)`, `trim` | yes, on leading zero octets and limbs | public, except `RsaPrivateKey::from_be_bytes(d)` at load time (leading zeros of `d`, once) |
-| `Uint::bits`, `bit`, `is_odd`, `is_zero`, `is_one`, `Ord`, `Eq` | any | `leading_zeros`, `get`, compares | yes | VT by contract (module docs) |
-| `Uint::add`, `sub`, `mul`, `shl`, `shr`, `divrem`, `rem`, `mod_mul`, `mod_inverse`, `mod_exp` | any | data-dependent loops, `Vec` growth, carries | yes | VT by contract. None is called on a secret in `src/`: `mod_inverse` and `mod_exp_secret` have no other caller; `mod_exp` is called by `public_op` (see D4) |
-| `Mont::new` | modulus | doubling loop with an `ge_wide` branch | yes, on the modulus | the modulus is public in every use here (`n` of a public key). **If CRT is ever added, `p` and `q` are secret and `Mont::new` on them leaks them**: a constant-time `R mod n` is needed first. |
-| `Mont::mul` | operands | CIOS with `vec![0u64; k + 2]` and `diff` allocations; `keep_diff` mask | no | allocation size is `k` (public); `t`, `diff` wiped; mask not behind `black_box` (D3). A heap allocation per multiply is timing noise and an allocator side channel (public sizes). |
-| `Uint::mod_exp_secret` | exponent `d` | `self >= m` (public base); `exp.bits() > nbits`; ladder `i in (0..nbits).rev()`, `b = (e[i / 64] >> (i % 64)) & 1`, `ct_swap`, two `Mont::mul` per bit | branch on the bit length of `exp` only to reject; index is public | trip count is `m.bits()`, not `exp.bits()`, so a short `d` costs the same. **No blinding, no CRT.** Residue: D2. |
-| `ct_swap` | bit | mask xor swap | no | not behind `black_box` (D3) |
-| `RsaPublicKey::verify_pkcs1_v15`, `verify_pss`, `recover`, `public_op`, `encrypt_pkcs1_v15` | none | all VT | yes | public key, signature, ciphertext; re-encode and `ct::eq`. `verify_pss` branches on separator and zero bytes of a `DB` derived from a public signature. |
+| `Uint::from_be_bytes`, `bits`, `bit`, `is_odd`, `Ord`, `Eq`, `add`, `sub`, `mul`, `shl`, `shr`, `divrem`, `rem`, `mod_mul`, `mod_inverse`, `mod_exp` | any | data-dependent loops, `Vec` growth, carries, `trim` | yes | VT by contract (module docs). None is called on a secret in `src/`; `mod_exp` is called by `public_op` on public values |
+| `Mont::new` | modulus | doubling loop with an `ge_wide` branch | yes, on the modulus | the modulus is public in every use here (`n` of a public key). If CRT is ever added, `p` and `q` are secret and this leaks them. |
+| `Mont::mul`, `sqr` | operands | CIOS or squaring over `k` limbs in a caller-supplied scratch (no allocation); `keep_diff` mask behind `black_box` | no | `k` is public |
+| `Mont::window_table`, `to_mont_limbs`, `finish_fixed` | base, result | fixed-width limb vectors | no | no trim |
+| `ct_select` | the window digit | all 16 entries, mask `((digit ^ i) - 1 >> 63)` behind `black_box` | no | |
+| `Uint::secret_pow` | exponent `d` | `self >= m`, `exp.bits() > nbits` (reject only); `e[..exp.limbs.len()].copy_from_slice`; windows `top = nbits.div_ceil(4) - 1` down to 0: four `sqr`, `ct_select`, one `mul`, `digit(w) = (e[w * 4 / 64] >> (w * 4 % 64)) & 0xf` | branch on the bit length of `exp` only to reject; indices are loop counters | the trip count is `m.bits()`, not `exp.bits()`; the copy length is the limb count of `d` (a leading-zero-limb leak of `d`, probability 2^-64 per limb, and `d` is a key loaded once). Every intermediate is a guard. |
+| `Uint::rsa_private_block` | `d`; the plaintext | `secret_pow`, then the public re-check by square-and-multiply over the bits of `e` on the limbs, `finish_fixed`, `ct::eq` of two fixed-width encodings | yes, on `e` bits (public) and on the re-check outcome | no `>= n`, `rem`, `trim`, `bits()` touches the plaintext. The one branch that depends on the secret is the fault report. |
+| `Uint::mod_exp_secret` | exponent | `secret_pow`, then `from_limbs` (trims) | the trim is a branch on the result's leading zero limbs | R2 |
+| `RsaPublicKey::verify_pkcs1_v15`, `verify_pss`, `recover`, `public_op`, `encrypt_pkcs1_v15` | none | all VT | yes | public key, signature, ciphertext; re-encode and `ct::eq` |
 | `RsaPrivateKey::from_be_bytes` | `d` | `is_odd`, `d >= n` | yes, load time, reject | |
-| `private_op` | `d`; and `m` for decrypt | `mod_exp_secret`, then `public_op(&m) != *c` | yes, on `m` | D4 |
-| `sign_pkcs1_v15`, `sign_pss` | `d` (salt is not secret: it is in the signature) | `emsa_*` (public), `private_op` | no on `d` | output is public |
-| `decrypt_pkcs1_v15_fixed` | plaintext | mask accumulation `bad or= ...` over `em[2..sep]`, mask select of `fallback` | no branch on `em`; `sep = k - l - 1` is public | `u32` mask not behind `black_box` (D3); a `private_op` self-check failure returns `fallback` (reveals a fault only); `em` not wiped (D4) |
-| `decrypt_pkcs1_v15` | plaintext | `position`, early returns | yes | D5 |
+| `private_block`, `private_op` | `d`; the plaintext for decrypt | `rsa_private_block`; `private_op` re-wraps it in a `Uint` | `private_op` trims | `private_op` is used only where the result is public (signature, key probe) |
+| `sign_pkcs1_v15`, `sign_pss` | `d` (salt is not secret: it is in the signature) | `emsa_*` (public), `private_block` | no on `d` | output is public |
+| `decrypt_pkcs1_v15_fixed` | plaintext | `Uint::from_be_bytes(ct)` (public), `private_block`, `bad \|= ...` over `em[2..sep]` with `(b - 1) >> 8 & 1` per octet, `black_box` mask, masked select of `fallback` | no branch on `em`; `sep = k - l - 1` is public; a failure of the range, length or self-check returns `fallback` early | a ciphertext that is not below `n` is refused early (public: the peer chose it); the version octets are overwritten by the caller unconditionally |
+| `decrypt_pkcs1_v15` | plaintext | `position`, early returns | yes | R3 |
+
+### Engines and protocol-level secret handling
+
+| Site | Secret input | Operation | Branch, index, VT? | Why acceptable |
+|---|---|---|---|---|
+| `tls12::Handshake` server Finished (`tls12.rs`, `WaitFinished`) and `tls12_server` client Finished; `dtls` reaches the first through `Handshake` | verify data (PRF over the master secret and the transcript) | `body.len() != VERIFY_DATA_LEN` then `ct::eq(body, &expected)`; failure is `DecryptError` | yes, on the verdict | public accept or reject; the peer controls `body`, the secret is `expected` |
+| `tls13::Handshake`, `tls13_server` Finished | `finished_verify_data` (HMAC under the finished key) | `ct::eq(&expected, body)` | yes, on the verdict | as above; the `ct::eq` length check is on public lengths |
+| `tls13_server` HelloRetryRequest cookie echo | the cookie the server sent | `ct::eq(sent, echo)` | yes, on the verdict | the cookie is not a long-term secret |
+| `resume::verify_psk_binder` | binder key (from the PSK) | recomputes the binder, `ct::eq` | yes, on the verdict | no engine calls it (no server resumption); constant-time on its own |
+| `resume::Secret`, `Ticket13`, `Session12`, `MemorySessionStore` | PSK, main secret, ticket | wiped on drop; the store matches on server name and session id with `eq_ignore_ascii_case` and `==` | yes | the keys of the store are public (server name, session id); the store is client side |
+| `tls12_resume` | main secret | `master_array`, `derive_key_block`, `finished_verify_data`; every `master` copy zeroised | no | R4 for the replaced `expected_server_finished` |
+| `dtls_cookie::CookieGenerator` | the cookie secret | `Hmac::mac(secret, ..)` over a canonical encoding; `verify` computes up to four candidates (two buckets, current and previous secret) and ORs the `ct::eq` results with `\|=` (no short circuit) | `if let Ok(..)` on an address length (public) | all candidates are always computed; the secrets are wiped on drop and on `rotate` |
+| `dtls_server::Server` | the cookie secret (inside `CookieGenerator`), the master secret and keys (inside `ServerHandshake`) | no comparison of its own: the cookie goes through `CookieGenerator::verify` and the client Finished through the `tls12_server` `ct::eq`; every branch is on public header fields (record version, epoch, content type, message type, `message_seq`, phase), the client address and the clock; the epoch-0 sequence number is public | no | reviewed against the questions below with no finding; the cookie `respond` path is stateless and its answer (HelloVerifyRequest or proceed) is the verdict, as for `dtls_cookie` |
+| `tls12_server_resume::SessionCache12` lookups | the session id (a public identifier sent in the clear) and the cached main secret | `iter().find(\|e\| e.id == id)`, `any`, `retain` on the id | early exit on the id, which is public; the main secret is only copied out | not a finding: the id alone resumes nothing, since the abbreviated handshake needs the main secret for both Finished values (`tls12_server` `ct::eq`); the cached `master` is zeroised on drop |
+| `tls12_server_resume` ticket sealing and opening | the ticket key, the main secret in the ticket plaintext | `TicketKey::seal`/`open` (AEAD, `ct::zeroize` of the plaintext copies); `Found::decode` branches on the version and `ems` octets only after the AEAD authenticated them | `open` returns `Option`, a public verdict | reviewed, no finding |
+| `tls13_server_resume` ticket and binder | the ticket key, the resumption PSK | `open` (AEAD) then `decode`; the binder is checked by `resume::verify_psk_binder` (`ct::eq`) for the one chosen identity; the PSK and plaintext copies are zeroised | the binder verdict | reviewed, no finding; the identity index and the age window are public values |
+| `sigverify` | none (public key, content, signature) | scheme classification, hashing, `rsa`/`ecdsa` verify | yes | public values only |
+| `signer` (`RsaPssSigner`, `RsaPkcs1Signer`, `EcdsaSigner`) | the RSA private key, the P-256 or P-384 secret scalar, the PSS salt | `RsaPrivateKey::sign_pss` and `sign_pkcs1_v15`, `ecdsa::{p256,p384}::sign_deterministic` (RFC 6979 through `hmac`); the salt is drawn from the caller's `Random` and zeroised after the call | branches only on the scheme code point (public) and on the random source's verdict | reviewed, no finding; the file adds no comparison of a secret and keeps no copy of the key beyond the one the caller handed over |
+| `tls12_server::premaster` (RSA key transport) | the decrypted premaster | `fallback = version \|\| random`, `decrypt_pkcs1_v15_fixed`, then the two version octets overwritten | no branch on the plaintext | the 1.2 construction of RFC 5246 section 7.4.7.1 (first form); RSA key exchange is itself off by default (decision D9) |
+| `tls12_server::premaster` (ECDHE) | the ephemeral secret | `x25519::diffie_hellman`, `p256::ecdh`, `p384::ecdh` | the all-zero and identity checks reject only | |
+| `record_tls13` open | the inner plaintext | `rposition(\|&b\| b != 0)` after the AEAD open | yes, on the padding length | R1 |
+| `record_tls12` AEAD open | | `aead.open(..)`, any failure is `BAD_MAC` | on the verdict | |
+| `exporter` | exporter secret | `check(label, context, len)` (public); `hkdf::expand_label` or `prf` | branches on public lengths and label bytes | the secret is never branched on |
+| `tls13_keys`, `hkdf`-based schedule | secrets | fixed-size `Secret`s, `expand_label`, `ct::zeroize` | no | |
 
 ### The specific items asked for
 
-* **Public-input-only variable-time paths:** `ecdsa::{verify, verify_der, parse_der, encode_der}`,
-  `PublicKey::from_sec1_uncompressed`, `RsaPublicKey::*` including `Uint::mod_exp` with `e = 65537`, all `bignum`
-  arithmetic, `Mont::new`, `hex_limbs`, `dbl_mod`.
-* **`lt_vartime`:** the body is branch-free; the name overstates the leak (D6).
-* **Montgomery conditional subtractions:** `mont::Field::{mul, add, sub, reduce_once}` and `bignum::Mont::mul`, all masked;
-  only the `mont.rs` ones are behind `black_box` (D3).
-* **`black_box` reliance:** `ct::{eq, is_zero_u8, mask_u64, zeroize*}`, `mont::mask`; wipes only in `bignum::Uint::drop`,
-  `Mont::mul`, `mod_exp_secret`, `gcm::Gcm::drop`, `chacha::Poly1305::drop`. Not covered: `aes`, `gcm::gf_mul`, the
-  `chacha` final reduction, `cbc::lt_mask`, `bignum::ct_swap` and the `Mont::mul` mask.
-* **Table lookups:** none indexed by a secret anywhere in `src/` at this commit: the S-box is computed, GHASH has no
-  table, the EC multiplier has no window, SHA-2 and ChaCha index by round number. The tables that exist are `K256`/`K512`
-  (round constants, public index).
+* **Public-input-only variable-time paths:** `ecdsa::{verify, verify_der, parse_der, encode_der, x_matches_r}`,
+  `Curve::mul_add_vartime`, `PublicKey::from_sec1_uncompressed`, `RsaPublicKey::*` including `Uint::mod_exp` with
+  `e = 65537`, all `bignum` arithmetic except the `secret_pow` family, `Mont::new`, `hex_limbs`, `dbl_mod`,
+  `sigverify`.
+* **`lt`** (was `lt_vartime`): the body is branch-free; callers branch on it only to reject.
+* **Montgomery conditional subtractions:** `mont::Field::{mul, add, sub, reduce_once}` and `bignum::Mont::{mul, sqr}`,
+  all masked, all behind `black_box`.
+* **`black_box` reliance:** `ct::{eq, is_zero_u8, mask_u64, zeroize*}`, `mont::mask`, `bignum::ct_select` and the
+  `Mont` masks, `cbc::lt_mask`, Poly1305's `keep_g`, the RSA fixed-decrypt mask. `aes` and `gcm` have no run-time mask.
+* **Table lookups:** none indexed by a secret anywhere in `src/`: the S-box is computed on bit planes, GHASH has no
+  table, the EC multiplier and the RSA ladder scan every table entry with masks, SHA-2 and ChaCha index by round number.
+  The tables that exist are `K256`/`K512` (round constants, public index) and the 16-entry window tables (scanned, not
+  indexed). The exceptions are the public-input ones: `mul_add_vartime`, and `Field::pow`, whose index comes from a
+  public constant exponent.
 * **Early returns on length:** `ct::eq`, `Aes::new`, `hkdf::expand`, `Aead::check`, `cbc::*`, `check_tls12_padding`
-  (`n < mac_len + 1`), `ecdsa` signature width, `rsa::decrypt_*` (`ct.len() != k`). Each is a length visible on the wire.
-* **Loop bounds that depend on a secret:** none. Closest: the retry `loop` in `ecdsa::sign_deterministic` (reject-only),
-  `check_tls12_padding` (fixed 255, shortened only by the public `n`), `mod_exp_secret` (the public modulus width),
-  `Field::pow` (public exponent).
-* **`Vec` growth that depends on a secret:** none. `Uint` trims and grows only in the VT operations (D4 names the one place
-  a secret meets `trim`); `mod_exp_secret`'s `resize` is D2.
-* **Comparison functions:** `ct::eq`, `Digest::eq`, `Hmac::verify`, the GCM and ChaCha tag checks (CT); `rsa` verify (CT
-  compare of public values); `Uint` `Ord`/`Eq` (VT); `PublicKey`'s derived `PartialEq` (VT, public); `lt_vartime` (D6);
-  `ecdsa::verify`'s `x_mod_n == r` (array `==`, public).
+  (`n < mac_len + 1`), `open_cbc` (record length), `ecdsa` signature width, `rsa::decrypt_*` (`ct.len() != k`),
+  Finished (`body.len() != VERIFY_DATA_LEN`). Each is a length visible on the wire.
+* **Loop bounds that depend on a secret:** none. Closest: the retry `loop` in `ecdsa::sign_deterministic`
+  (reject-only), `check_tls12_padding` (fixed 255, shortened only by the public `n`), `open_cbc` (fixed
+  `pmax + 1` candidates), `secret_pow` (the public modulus width), `Field::pow` (public exponent), R1's scan (post-AEAD).
+* **`Vec` growth that depends on a secret:** none. `Uint` trims and grows only in the VT operations (R2 and `private_op`
+  name the places a result meets `trim`); `secret_pow` allocates every guarded vector at its final width.
+* **Comparison functions:** `ct::eq`, `Digest::eq`, `Hmac::verify`, the GCM and ChaCha tag checks, the Finished checks,
+  the binder check, the cookie check (CT); `rsa` verify (CT compare of public values); `Uint` `Ord`/`Eq` (VT);
+  `PublicKey`'s derived `PartialEq` (VT, public); `ecdsa::verify`'s `x_matches_r` (array `==`, public); the session
+  store's `==` on public keys.
 
-## What `tests/timing.rs` does and does not show
+## File inventory
 
-Three `#[ignore]`d tests, run by hand, release, one thread (`cargo test --release --test timing -- --ignored --nocapture
---test-threads=1`): `ct::eq` early versus late mismatch with a positive control (a naive early-exit compare, which must come
-out far below 1.0 or the harness is blind); X25519 with an all-zero versus an all-one free-bit scalar; AES-128-GCM
-`open_detached` with the tag differing in the first versus the last octet. They print the ratio of medians of interleaved
-batches. Assertions: the control below 0.5, the others between 0.5 and 2.0. The tests carry `#[ignore = "timing smoke
-test, ..."]`; `tests/roadmap_rows.rs` was changed to exempt that prefix from its orphan-stub check, because no row names
-them. One run on the review machine (Windows 11, release, three tests on parallel threads, so noisier than the documented
-command): GCM 1.026, X25519 0.996, `ct::eq` 0.988, control 0.001.
+The fingerprint that ties this review to the source. `tests/robustness.rs::secret_dependent_branches_reviewed` recomputes
+the last two columns from `src/` and fails on a difference, on a source file missing from the table and on a table row
+with no file. Class: `secret` (reads or computes on secret values; a branch-site count is pinned), `engine` (handles
+secrets through the primitives above; only the `ct::eq` count is pinned), `public` (public values only), `plan` (no
+secret handling). Branch sites: occurrences of the words `if`, `match`, `while`, `loop`, `return`, `break`, `continue`
+and of `&&`, `||`, `?`, `.position(`, `.rposition(`, `.any(`, `.all(`, `.find(`, `.contains(`, `.min(`, `.max(`,
+`unwrap_or` outside `#[cfg(test)]`, comment lines skipped. `ct::eq` sites: calls of `ct::eq(` outside `#[cfg(test)]`.
+A failure means the file changed since this review: re-read the change against "Questions to ask of any rewrite"
+and then update the number. The fingerprint notices that code changed, not that the change leaks, and it does not
+see a new `==` on a secret in an `engine` file.
 
-What this cannot show: a leak of a few percent (a ratio inside 0.5 to 2.0 is not a pass in any statistical sense; there is
-no confidence interval); anything about inputs other than the two extremes; and the GCM test is insensitive to the tag
-compare itself, because the bit-serial GHASH costs thousands of times more than a 16-octet compare, so it only shows that
-the open path does not return early on a bad tag. The `ct::eq` test covers one length and one compiler. A real test needs
-dudect-style t-tests over many more samples. None of it reads generated code. The only mutation done is the harness's own
-positive control (the naive compare is seen at 0.001); no mutation of `src/` was made because this task does not edit `src/`.
+| File | Class | Branch sites | `ct::eq` sites |
+|---|---|---|---|
+
+| `src/aead.rs` | public | - | 0 |
+| `src/aes.rs` | secret | 11 | 0 |
+| `src/auth.rs` | public | - | 0 |
+| `src/bignum.rs` | secret | 77 | 1 |
+| `src/cbc.rs` | secret | 16 | 0 |
+| `src/chacha.rs` | secret | 23 | 1 |
+| `src/ct.rs` | secret | 10 | 0 |
+| `src/dtls.rs` | engine | - | 0 |
+| `src/dtls_cookie.rs` | engine | - | 1 |
+| `src/dtls_server.rs` | engine | - | 0 |
+| `src/dtls_frag.rs` | public | - | 0 |
+| `src/dtls_timer.rs` | public | - | 0 |
+| `src/ecdsa.rs` | secret | 35 | 0 |
+| `src/error.rs` | public | - | 0 |
+| `src/exporter.rs` | engine | - | 0 |
+| `src/gcm.rs` | secret | 23 | 1 |
+| `src/hash.rs` | secret | 6 | 1 |
+| `src/hkdf.rs` | secret | 8 | 0 |
+| `src/hmac.rs` | secret | 1 | 1 |
+| `src/lib.rs` | plan | - | 0 |
+| `src/mont.rs` | secret | 16 | 0 |
+| `src/p256.rs` | secret | 0 | 0 |
+| `src/p384.rs` | secret | 0 | 0 |
+| `src/prf.rs` | secret | 4 | 0 |
+| `src/record.rs` | engine | - | 0 |
+| `src/record_dtls.rs` | engine | - | 0 |
+| `src/record_tls12.rs` | secret | 103 | 1 |
+| `src/record_tls13.rs` | engine | - | 0 |
+| `src/resume.rs` | engine | - | 1 |
+| `src/rsa.rs` | secret | 99 | 2 |
+| `src/sha1.rs` | secret | 1 | 0 |
+| `src/sha2.rs` | secret | 0 | 0 |
+| `src/sigverify.rs` | public | - | 0 |
+| `src/signer.rs` | engine | - | 0 |
+| `src/tls.rs` | engine | - | 0 |
+| `src/tls12.rs` | engine | - | 1 |
+| `src/tls12_cbc.rs` | public | - | 0 |
+| `src/tls12_events.rs` | public | - | 0 |
+| `src/tls12_msg.rs` | public | - | 0 |
+| `src/tls12_resume.rs` | engine | - | 0 |
+| `src/tls12_server.rs` | engine | - | 1 |
+| `src/tls12_server_resume.rs` | engine | - | 0 |
+| `src/tls13.rs` | engine | - | 1 |
+| `src/tls13_client.rs` | engine | - | 0 |
+| `src/tls13_keys.rs` | engine | - | 0 |
+| `src/tls13_msg.rs` | public | - | 0 |
+| `src/tls13_resume.rs` | engine | - | 0 |
+| `src/tls13_server.rs` | engine | - | 2 |
+| `src/tls13_server_resume.rs` | engine | - | 0 |
+| `src/weier.rs` | secret | 27 | 0 |
+| `src/wire.rs` | public | - | 0 |
+| `src/x25519.rs` | secret | 2 | 0 |
+
+## What `tests/timing.rs` and `tests/constant_time.rs` do and do not show
+
+`tests/timing.rs` keeps its three `#[ignore]`d smoke tests (ratio of medians of interleaved batches: `ct::eq`, X25519
+with an all-zero against an all-one scalar, AES-128-GCM with the tag wrong in the first or the last octet) and gains
+three more (ChaCha20-Poly1305, HMAC verify, P-256 ECDH). They are a quick look, with no confidence interval.
+`tests/constant_time.rs` is the real harness: a dudect-style two-class test with Welch's t-statistic, percentile
+cropping, a null-run noise baseline, and a positive control, over `ct::eq` (and so every Finished and tag compare),
+the AEAD tag checks, HMAC, X25519, P-256 ECDH and ECDSA, the RSA fixed-width decrypt and the CBC padding and record
+path. Its results, the machine, the thresholds, the mutation checks and what it cannot see are in
+`docs/notes/constant-time.md`. The measurements are `#[ignore]`d with the `timing smoke test` prefix that
+`tests/roadmap_rows.rs` exempts from its orphan-stub rule; the positive control, the statistic's own tests and one
+deterministic operation count (`Hmac::verify` hashes the same amount whatever the mismatch) are ordinary tests.
 
 ## Questions to ask of any rewrite (aes-speed, pk-speed)
 
@@ -386,18 +549,20 @@ positive control (the naive compare is seen at 0.001); no mutation of `src/` was
 5. Does any `Vec` grow, `resize`, `clone` or `to_vec` hold a secret (leaves an unwiped copy)?
 6. Is every new copy of a key, scalar or nonce wiped on every exit, including `?` returns?
 7. If CRT is added to RSA, `p` and `q` are secret: `Mont::new` and `Uint::rem` need constant-time versions.
-8. Run the timing test, and read the release disassembly of the hot loop for conditional jumps on secret-dependent flags.
+8. Run the timing harness (`cargo test --release --test constant_time -- --ignored --nocapture --test-threads=1`),
+   with input classes that differ in *predictability* as well as in value (see the X25519 finding in
+   `constant-time.md`), and read the release disassembly of the hot loop for conditional jumps on secret-dependent flags.
+9. Update the File inventory table: a changed branch-site count is the prompt to do items 1 to 8.
 
-## What remains for the two ROADMAP rows (both stay `[open]`)
+## The two ROADMAP rows
 
-* `bignum::secret_operations_are_constant_time`: needs (a) D2 and D3 fixed; (b) a measurement that is more than a smoke
-  test (a dudect-style two-class t-test at 10^5 samples or more, or inspection of the generated assembly of
-  `mod_exp_secret`, `Field::mul` and `Curve::mul` on each supported target); (c) a test that fails on regression, for
-  instance a `cfg(test)` counter in `Mont::mul` showing the same multiply sequence for exponents of different Hamming
-  weight (needs a hook in `src/`, which this task could not add).
-* `robustness::secret_dependent_branches_reviewed`: this note is the review for `6c5e5c5`. The row can go `[ok]` when a test
-  named in it exists and fails on regression; a feasible form is a source-level lint test that scans `src/` for forbidden
-  constructs (`position(`, `.contains(`, `unwrap_or` on masks, `as usize` indexing on named secrets) against an allow-list
-  that mirrors this note's tables. It also depends on the D-findings being fixed or accepted by the owner, on `record`
-  computing the MAC over a data-independent amount of input (Lucky13), and on repeating this review for `record`, `tls12`,
-  `tls13` and `dtls`, which are placeholders now.
+* `robustness::secret_dependent_branches_reviewed` (M8, "A reviewed list of every place a secret value reaches a branch,
+  an index or a comparison"): **`[ok]`** for the files named in "Method". This note is the list; the File inventory is
+  the fingerprint, and the test fails when a file in `src/` is missing from it or a `secret` file's branch-site count or
+  any file's `ct::eq` count differs from the table. What the test does not do: read the change. What the review does not
+  cover: generated code (item D3), cache and microarchitectural channels, the message codecs and engine bodies outside the
+  sites listed in "Method".
+* `bignum::secret_operations_are_constant_time` (M2): stays **`[open]`**. The statistical harness exists and
+  its results are in `constant-time.md`, but a timing measurement cannot prove constant time, the harness cannot
+  see a table lookup that stays in L1 (shown by mutation), and nothing here inspects generated code. The row's first
+  test stays the `not implemented` stub; the measurements are `#[ignore]`d and named after it in the row.

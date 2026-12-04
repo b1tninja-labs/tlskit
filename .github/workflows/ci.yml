@@ -376,17 +376,24 @@ jobs:
       - name: toolchain (stable)
         run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy --no-self-update && rustup default stable
       - if: needs.changes.outputs.rust == 'true'
-        run: cargo fmt --check
+        run: cargo fmt --all --check
       - if: needs.changes.outputs.rust == 'true'
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
       - if: needs.changes.outputs.test_run == 'true'
-        run: cargo test $TEST_ARGS
+        run: |
+          # The selected test files belong to the core package; the other members are small and always run.
+          if [ -n "$TEST_ARGS" ]; then
+            cargo test -p tlskit $TEST_ARGS
+            cargo test --workspace --exclude tlskit
+          else
+            cargo test --workspace
+          fi
       - if: needs.changes.outputs.src == 'true'
-        run: cargo doc --no-deps
+        run: cargo doc --workspace --no-deps
         env:
           RUSTDOCFLAGS: -D warnings
       - if: needs.changes.outputs.src == 'true'
-        run: cargo build
+        run: cargo build --workspace
   # The RFC 7748 section 5.2 one-million-iteration X25519 vector is skipped in debug builds
   # (#[cfg_attr(debug_assertions, ignore)]), so only a release build runs it. The ignored
   # timing smoke test is deliberately not run in CI.
@@ -397,7 +404,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
-      - run: cargo test --release --test ec_x25519 rfc7748_5_2_iterated_1000000 -- --exact --nocapture
+      - run: cargo test --release -p tlskit --test ec_x25519 rfc7748_5_2_iterated_1000000 -- --exact --nocapture
   # The library must build for a target with no operating system, so an accidental `std` use fails here.
   no_std:
     needs: changes
@@ -410,8 +417,8 @@ jobs:
           --target thumbv7em-none-eabi --target x86_64-unknown-none && rustup default stable
       - name: no std path in src
         run: "! grep -rnE '(^|[^a-z_])std::|extern crate std|use std' src"
-      - run: cargo build --lib --target thumbv7em-none-eabi
-      - run: cargo build --lib --target x86_64-unknown-none
+      - run: cargo build -p tlskit --lib --target thumbv7em-none-eabi
+      - run: cargo build -p tlskit --target x86_64-unknown-none
   # Third-party vectors (Project Wycheproof) in release mode, as a status of their own; also run by `check` and `msrv`
   # through `cargo test`. Data is committed, no network. `wycheproof-drift` looks for upstream changes weekly.
   vectors:
@@ -425,7 +432,7 @@ jobs:
         run: |
           n=$(grep -h -m1 -o 'commit [0-9a-f]\{40\}' tests/data/wycheproof_extra/*.txt | sort -u | wc -l)
           test "$n" -eq 1 || { echo "data files disagree on the Wycheproof commit"; exit 1; }
-      - run: cargo test --release --test wycheproof --test wycheproof_extra
+      - run: cargo test --release -p tlskit --test wycheproof --test wycheproof_extra
   # The declared minimum supported Rust version (no let-chains and nothing newer than 1.85). RUSTUP_TOOLCHAIN
   # beats rust-toolchain.toml (which says "stable"), and the version is asserted so a silent fallback fails.
   msrv:
@@ -440,9 +447,16 @@ jobs:
       - run: rustup toolchain install 1.85 --profile minimal --no-self-update
       - run: rustc --version | grep -q '^rustc 1\.85\.'
       - if: needs.changes.outputs.src == 'true'
-        run: cargo build
+        run: cargo build --workspace
       - if: needs.changes.outputs.test_run == 'true'
-        run: cargo test $TEST_ARGS
+        run: |
+          # The selected test files belong to the core package; the other members are small and always run.
+          if [ -n "$TEST_ARGS" ]; then
+            cargo test -p tlskit $TEST_ARGS
+            cargo test --workspace --exclude tlskit
+          else
+            cargo test --workspace
+          fi
   # The one required status check. A job skipped by the selection counts as passing here; a failed or cancelled
   # job, or a failed `changes` job (whose dependents are then skipped), does not.
   ci-ok:

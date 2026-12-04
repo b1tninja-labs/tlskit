@@ -87,7 +87,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::auth::{Authenticator, ServerAuth, SignatureScheme, Verdict};
+use crate::auth::{Authenticator, ProtocolVersion, ServerAuth, SignatureScheme, Verdict};
 use crate::dtls_frag;
 use crate::error::{Alert, Error, Result};
 use crate::hash::{Digest, Hash};
@@ -524,6 +524,15 @@ impl Handshake {
         resume: Option<Resume12>,
     ) -> Result<(Self, Vec<u8>)> {
         let any_ecdhe = Self::validate(&config)?;
+        // Every pair listed in signature_algorithms is one the client "is willing to verify" (RFC 5246 section
+        // 7.4.1.4.1): do not offer one that `on_server_key_exchange` would refuse.
+        if config
+            .signature_schemes
+            .iter()
+            .any(|s| !scheme_is_rsa(*s) && !scheme_is_ecdsa_family(*s))
+        {
+            return Err(Error::Invalid("signature scheme this client would refuse"));
+        }
         let mut client_random = [0u8; 32];
         rng.fill(&mut client_random);
         let hello = msg::encode_client_hello(&ClientHelloParams {
@@ -1307,6 +1316,7 @@ impl Handshake {
         signed.extend_from_slice(&self.server_random);
         signed.extend_from_slice(ske.params);
         let verdict = auth.authenticate_server(&ServerAuth {
+            version: ProtocolVersion::Tls12,
             server_name: self.server_name.as_deref(),
             certificates: self.certificates.iter().map(Vec::as_slice).collect(),
             scheme: ske.scheme,

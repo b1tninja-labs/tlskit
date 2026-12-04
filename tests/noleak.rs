@@ -378,6 +378,36 @@ enum Class {
 /// `the_inventory_covers_every_public_type_that_holds_octets` until it is added here with a class.
 const INVENTORY: &[(&str, &str, Class, &str)] = &[
     (
+        "tls13_server_resume.rs",
+        "TicketKey",
+        Class::Secret,
+        "the key tickets are sealed under",
+    ),
+    (
+        "tls13_server_resume.rs",
+        "Resumption13",
+        Class::Secret,
+        "the TLS 1.3 server's resumption settings: the ticket key, a random source, the clock",
+    ),
+    (
+        "tls13_server_resume.rs",
+        "TicketLedger",
+        Class::Public,
+        "spent ticket nonces, which are the first octets of a ticket on the wire; Debug shows a count",
+    ),
+    (
+        "tls12_server_resume.rs",
+        "SessionCache12",
+        Class::Secret,
+        "cached sessions: session id and main secret",
+    ),
+    (
+        "tls12_server_resume.rs",
+        "Resumption12",
+        Class::Secret,
+        "the TLS 1.2 server's resumption settings: the session cache and the ticket key",
+    ),
+    (
         "tls12_resume.rs",
         "Resume12",
         Class::Secret,
@@ -410,6 +440,36 @@ const INVENTORY: &[(&str, &str, Class, &str)] = &[
         "a policy name",
     ),
     ("tls.rs", "RandomError", Class::Public, "a unit error"),
+    (
+        "tls.rs",
+        "FailClosedRandom",
+        Class::Secret,
+        "wraps the caller's random source, whose draws are secrets; Debug names the type only",
+    ),
+    (
+        "tls.rs",
+        "RandomFailure",
+        Class::Public,
+        "a shared flag: has the source failed",
+    ),
+    (
+        "signer.rs",
+        "RsaPssSigner",
+        Class::Secret,
+        "an RSA private key and a random source",
+    ),
+    (
+        "signer.rs",
+        "RsaPkcs1Signer",
+        Class::Secret,
+        "an RSA private key",
+    ),
+    (
+        "signer.rs",
+        "EcdsaSigner",
+        Class::Secret,
+        "a P-256 or P-384 secret scalar",
+    ),
     (
         "tls12.rs",
         "Offered",
@@ -716,6 +776,18 @@ const INVENTORY: &[(&str, &str, Class, &str)] = &[
         "the DTLS engine over the record layer: master secret, keys, plaintext queued for the caller",
     ),
     ("dtls.rs", "Event", Class::Plaintext, "ApplicationData"),
+    (
+        "dtls_server.rs",
+        "Config",
+        Class::Secret,
+        "the cookie HMAC secret and the credentials",
+    ),
+    (
+        "dtls_server.rs",
+        "Server",
+        Class::Secret,
+        "the DTLS server test peer: master secret, keys, cookie secret, plaintext queued for the caller",
+    ),
     (
         "tls12.rs",
         "Client",
@@ -2000,7 +2072,10 @@ fn no_secret_in_debug_or_error() {
     tls13_server_and_resumption(&mut cov);
     tls_facade(&mut cov);
     tls12_resumption(&mut cov);
+    server_side_resumption(&mut cov);
     dtls_client(&mut cov);
+    dtls_server_peer(&mut cov);
+    signers(&mut cov);
 
     // Every entry that holds a secret or plaintext was built and looked at.
     let mut unexercised = Vec::new();
@@ -2035,12 +2110,48 @@ enum Wipe {
 use Wipe::{Drop as Own, No, Via, ViaGeneric};
 
 const WIPES: &[(&str, &str, Wipe)] = &[
+    ("tls13_server_resume.rs", "TicketKey", Own),
+    (
+        "tls13_server_resume.rs",
+        "Resumption13",
+        Via("tls13_server_resume.rs", "TicketKey"),
+    ),
+    (
+        "tls12_server_resume.rs",
+        "SessionCache12",
+        Via("tls12_server_resume.rs", "Entry"),
+    ),
+    (
+        "tls12_server_resume.rs",
+        "Resumption12",
+        Via("tls13_server_resume.rs", "TicketKey"),
+    ),
     (
         "tls12_resume.rs",
         "Resume12",
         ViaGeneric("resume.rs", "Secret"),
     ),
     ("tls.rs", "Client", ViaGeneric("tls13_keys.rs", "Secret")),
+    (
+        "tls.rs",
+        "FailClosedRandom",
+        No("holds the caller's random source, no key material of its own"),
+    ),
+    (
+        "signer.rs",
+        "RsaPssSigner",
+        No("holds the caller's RsaPrivateKey, which wipes itself (rsa.rs RsaPrivateKey row)"),
+    ),
+    (
+        "signer.rs",
+        "RsaPkcs1Signer",
+        No("holds the caller's RsaPrivateKey, which wipes itself (rsa.rs RsaPrivateKey row)"),
+    ),
+    (
+        "signer.rs",
+        "EcdsaSigner",
+        No("holds the caller's SecretKey, which wipes itself (weier.rs SecretKey row)"),
+    ),
     (
         "tls.rs",
         "Event",
@@ -2159,6 +2270,18 @@ const WIPES: &[(&str, &str, Wipe)] = &[
         "dtls.rs",
         "Event",
         No("plaintext handed to the caller, who owns it"),
+    ),
+    (
+        "dtls_server.rs",
+        "Config",
+        No(
+            "the caller's configuration value: Server::new wipes the caller's copy of the cookie secret it takes, the credentials are the caller's own keys",
+        ),
+    ),
+    (
+        "dtls_server.rs",
+        "Server",
+        ViaGeneric("tls12_server.rs", "Secret"),
     ),
     ("tls12.rs", "Client", ViaGeneric("tls12.rs", "Secret")),
     ("tls12.rs", "Handshake", Via("tls12.rs", "Secret")),
@@ -2779,6 +2902,45 @@ fn tls13_server_and_resumption(cov: &mut Coverage) {
     assert_error_clean("server garbage input", &e, &all);
 }
 
+// ------------------------------------------------------------------ the ready-made signers
+
+/// The signers print no key, and a signing error is a fixed string.
+fn signers(cov: &mut Coverage) {
+    use tlskit::signer::{EcdsaSigner, RsaPkcs1Signer, RsaPssSigner};
+    let key = tls12_support::rsa_key();
+    let rsa = tlskit::rsa::RsaPrivateKey::from_be_bytes(&key.n, &key.e, &key.d).unwrap();
+    let log = std::rc::Rc::default();
+    let rng = TlsRng {
+        state: Vec::new(),
+        log: std::rc::Rc::clone(&log),
+    };
+    let ec: [u8; 32] = arr(91);
+    let marks: Marks = vec![("d", &key.d), ("n", &key.n), ("ec scalar", &ec)];
+    let pss = RsaPssSigner::new(rsa.clone(), Box::new(rng));
+    let pkcs1 = RsaPkcs1Signer::new(rsa.clone());
+    let p256_key = tlskit::p256::SecretKey::from_random_octets(&ec);
+    let ecdsa = EcdsaSigner::p256(p256_key.unwrap());
+    assert_debug_clean("RsaPssSigner", &pss, &marks);
+    assert_debug_clean("RsaPkcs1Signer", &pkcs1, &marks);
+    assert_debug_clean("EcdsaSigner", &ecdsa, &marks);
+    cov.hit("signer.rs", "RsaPssSigner");
+    cov.hit("signer.rs", "RsaPkcs1Signer");
+    cov.hit("signer.rs", "EcdsaSigner");
+    // A failing source: a fixed-string error and no signature.
+    let mut failing = RsaPssSigner::new(rsa, Box::new(FailingRng));
+    let e = failing
+        .sign_with(
+            tlskit::auth::SignatureScheme::RSA_PSS_RSAE_SHA256,
+            b"content",
+        )
+        .unwrap_err();
+    assert_error_clean("RsaPssSigner failing rng", &e, &marks);
+    let (adapter, failure) = tlskit::tls::FailClosedRandom::new(Box::new(FailingRng));
+    assert_debug_clean("FailClosedRandom", &adapter, &marks);
+    assert_debug_clean("RandomFailure", &failure, &marks);
+    cov.hit("tls.rs", "FailClosedRandom");
+}
+
 // ------------------------------------------------------------------ the combined client (`tls`)
 
 /// The facade's randomness seam, recording every draw: each is a secret or a public value, and none may be printed.
@@ -2965,6 +3127,71 @@ fn dtls_client(cov: &mut Coverage) {
     }
 }
 
+/// The DTLS server test peer after a full handshake with the crate's client, with application data from the client
+/// and after a forged record: its `Debug`, the `Config`, the `Event` and every error show none of the secrets.
+fn dtls_server_peer(cov: &mut Coverage) {
+    use tlskit::dtls::Event;
+    use tlskit::dtls_server::{Config, Server};
+    let key = tls12_support::rsa_key();
+    let cookie_secret = [0x5au8; 32];
+    let plain = PLAIN.to_vec();
+    let marks: Marks = vec![
+        ("rsa private exponent", &key.d),
+        ("ecdsa private key", &tls12_support::ECDSA256_SECRET),
+        ("cookie secret", &cookie_secret),
+        ("plaintext", &plain),
+    ];
+    let cfg = Config::new(server12_config(), b"192.0.2.1:4433".to_vec(), cookie_secret);
+    assert_debug_clean("dtls_server::Config", &cfg, &marks);
+    cov.hit("dtls_server.rs", "Config");
+    let mut bad = Config::new(server12_config(), Vec::new(), cookie_secret);
+    bad.pmtu = 10;
+    assert_error_clean(
+        "dtls_server::Server::new with a tiny MTU",
+        &Server::new(bad, tls12_support::random(1))
+            .map(|_| ())
+            .unwrap_err(),
+        &marks,
+    );
+    let mut server = Server::new(cfg, tls12_support::random(2)).unwrap();
+    let mut client = dtls_support::client_with(
+        dtls_support::dtls_config(0xc02b, tls12_support::P256, 1200),
+        5,
+    );
+    for now in 0..40 {
+        while let Some(d) = client.poll_transmit() {
+            server.handle_datagram(now, &d).unwrap();
+        }
+        while let Some(d) = server.poll_transmit() {
+            client.handle_datagram(now, &d).unwrap();
+        }
+        if client.is_established() && server.is_established() {
+            break;
+        }
+    }
+    assert!(server.is_established() && client.is_established());
+    assert_debug_clean("dtls_server::Server", &server, &marks);
+    cov.hit("dtls_server.rs", "Server");
+    client.send_application_data(&plain).unwrap();
+    let d = client.poll_transmit().unwrap();
+    server.handle_datagram(50, &d).unwrap();
+    let mut ev = None;
+    while let Some(e) = server.poll_event() {
+        if matches!(e, Event::ApplicationData(_)) {
+            ev = Some(e);
+        }
+    }
+    let ev = ev.expect("the application data arrives");
+    assert_eq!(ev, Event::ApplicationData(plain.clone()));
+    assert_debug_clean("dtls_server event", &ev, &marks);
+    let mut forged = d.clone();
+    *forged.last_mut().unwrap() ^= 1;
+    if let Err(e) = server.handle_datagram(51, &forged) {
+        assert_error_clean("dtls_server forged record", &e, &marks);
+    }
+    assert_debug_clean("dtls_server::Server after a forged record", &server, &marks);
+}
+
 fn tls12_resumption(cov: &mut Coverage) {
     use tls12_resume_support::{FullOpts, NAME, ResumeOpts, cfg_ems, drive_resume, full};
     use tlskit::resume::{MemorySessionStore, Policy12};
@@ -3059,4 +3286,79 @@ fn tls12_resumption(cov: &mut Coverage) {
     ];
     assert_debug_clean("Resume12", &r, &as_marks(&marks));
     cov.hit("tls12_resume.rs", "Resume12");
+}
+
+// ------------------------------------------------------------------ server-side resumption (the test-peer servers)
+
+fn server_side_resumption(cov: &mut Coverage) {
+    use tlskit::tls12_server::Server as Server12;
+    use tlskit::tls12_server_resume::{Resumption12, SessionCache12};
+    use tlskit::tls13_server_resume::{Resumption13, TicketKey, TicketLedger};
+
+    // The ticket key, alone and inside the resumption settings of both servers.
+    let key_bytes: [u8; 32] = arr(90);
+    let master: [u8; 48] = arr(91);
+    let marks: Marks = vec![("ticket key", &key_bytes), ("cached main secret", &master)];
+    let key = TicketKey::new(key_bytes);
+    assert_debug_clean("TicketKey", &key, &marks);
+    cov.hit("tls13_server_resume.rs", "TicketKey");
+    let r13 = Resumption13::new(TicketKey::new(key_bytes), tls12_support::random(1));
+    assert_debug_clean("Resumption13", &r13, &marks);
+    cov.hit("tls13_server_resume.rs", "Resumption13");
+    let ledger = TicketLedger::new(4);
+    assert_debug_clean("TicketLedger", &ledger, &marks);
+    cov.hit("tls13_server_resume.rs", "TicketLedger");
+
+    let cache = SessionCache12::new(4);
+    cache.insert(&[7u8; 32], &master, 0xc02b, true, 1);
+    assert_debug_clean("SessionCache12", &cache, &marks);
+    cov.hit("tls12_server_resume.rs", "SessionCache12");
+    let r12 = Resumption12 {
+        cache: Some(cache.clone()),
+        ticket_key: Some(TicketKey::new(key_bytes)),
+        ..Resumption12::default()
+    };
+    assert_debug_clean("Resumption12", &r12, &marks);
+    cov.hit("tls12_server_resume.rs", "Resumption12");
+
+    // The servers that hold them, and the errors a bad setting gives.
+    let s12 = Server12::new(server12_config(), tls12_support::random(2))
+        .unwrap()
+        .with_resumption(r12);
+    assert_debug_clean("tls12_server::Server with resumption", &s12, &marks);
+    let mut bad = Resumption13::new(TicketKey::new(key_bytes), tls12_support::random(3));
+    bad.lifetime_secs = 0;
+    let s13 = Server13::new(
+        ServerConfig13 {
+            certificate_chain: vec![vec![1, 2, 3]],
+            ..ServerConfig13::default()
+        },
+        ServerInputs {
+            random: [9; 32],
+            x25519_secret: Some([1; 32]),
+            p256_secret: Some([2; 32]),
+            p384_secret: Some([3; 48]),
+        },
+        FakeSigner,
+    )
+    .unwrap();
+    let e = s13.with_resumption(bad).unwrap_err();
+    assert_error_clean("with_resumption refused", &e, &marks);
+    let s13 = Server13::new(
+        ServerConfig13 {
+            certificate_chain: vec![vec![1, 2, 3]],
+            ..ServerConfig13::default()
+        },
+        ServerInputs {
+            random: [9; 32],
+            x25519_secret: Some([1; 32]),
+            p256_secret: Some([2; 32]),
+            p384_secret: Some([3; 48]),
+        },
+        FakeSigner,
+    )
+    .unwrap()
+    .with_resumption(r13)
+    .unwrap();
+    assert_debug_clean("tls13_server::Server with resumption", &s13, &marks);
 }

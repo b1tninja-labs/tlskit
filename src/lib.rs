@@ -31,8 +31,8 @@
 //! | Record layer | `record` (TLS 1.2, TLS 1.3 and DTLS 1.2 records, replay window, handshake reassembly) |
 //! | Client front end | `tls` (one client for TLS 1.3 and TLS 1.2, one validated `Config`, one fallible `Random`) |
 //! | Handshake engines | `tls13` (client, over handshake messages and over records), `tls12` (client), `tls12_msg` (TLS 1.2 message codecs) |
-//! | Server test peers | `tls13_server`, `tls12_server` |
-//! | DTLS 1.2 | `dtls` (client engine over datagrams), `dtls_frag`, `dtls_cookie`, `dtls_timer` |
+//! | Server test peers | `tls13_server`, `tls12_server`, `tls13_server_resume`, `tls12_server_resume`, `dtls_server` (the resume modules hold the resumption settings of the two TLS servers), `signer` (ready-made RSA and ECDSA signers for them) |
+//! | DTLS 1.2 | `dtls` (client engine over datagrams), `dtls_server` (server test peer), `dtls_frag`, `dtls_cookie`, `dtls_timer` |
 //! | Policy and extras | `auth` (the `Authenticator` trait), `resume` (tickets, sessions, the store), `exporter` |
 //!
 //! `Error`, `Alert` and `Result` are re-exported at the root.
@@ -51,6 +51,7 @@ pub mod ct;
 pub mod dtls;
 pub mod dtls_cookie;
 pub mod dtls_frag;
+pub mod dtls_server;
 pub mod dtls_timer;
 pub mod ecdsa;
 pub mod error;
@@ -71,6 +72,7 @@ pub mod resume;
 pub mod rsa;
 pub mod sha1;
 pub mod sha2;
+pub mod signer;
 pub mod sigverify;
 pub mod tls;
 pub mod tls12;
@@ -78,12 +80,14 @@ mod tls12_cbc;
 mod tls12_events;
 pub mod tls12_msg;
 pub mod tls12_server;
+pub mod tls12_server_resume;
 pub mod tls13;
 mod tls13_client;
 mod tls13_keys;
 mod tls13_msg;
 mod tls13_resume;
 pub mod tls13_server;
+pub mod tls13_server_resume;
 mod weier;
 pub mod wire;
 pub mod x25519;

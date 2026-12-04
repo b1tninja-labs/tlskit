@@ -1,31 +1,40 @@
 # Instructions for coding agents
 
-`tlskit` is a Rust library crate (edition 2024, MSRV 1.85): a native, sans-I/O TLS and DTLS library built from the
-published specifications with **no third-party dependency of any kind, dev-dependencies included**. `PLAN.md` is the
+`tlskit` is a Cargo workspace (edition 2024, MSRV 1.85). Its core, the root package `tlskit`, is a native, sans-I/O TLS and
+DTLS library built from the published specifications; the first-party member crates around it (`tlskit-io`,
+`tlskit-der`, `tlskit-cli`) carry the I/O, the DER codecs and the command line. **No crate in the workspace has a
+third-party dependency of any kind, dev-dependencies included**; members depend on one another by `path` only. `PLAN.md` is the
 design and the ladder, `ROADMAP.md` the obligation matrix and the open owner decisions, `docs/sources.md` the
 specification spine. This file takes precedence over `D:\code\AGENTS.md` for work in this project. Read
 `docs/layout.md` before adding modules.
 
-The crate is a no-I/O core. The caller moves octets, supplies the time and the randomness, and decides trust through
-an `Authenticator` it implements. Sockets, timers, clocks, files and certificate parsing stay out of the core.
+The core is a no-I/O crate. The caller moves octets, supplies the time and the randomness, and decides trust through
+an `Authenticator` it implements. Sockets, timers, clocks, files and certificate parsing stay out of the core: they
+live in the members (`docs/notes/workspace.md`, `docs/notes/tlskit-io.md`).
 
 ## Commands
 
 Run from this directory, never from `D:\code`:
 
-    cargo fmt --check
-    cargo clippy --all-targets -- -D warnings
-    cargo test
-    cargo doc --no-deps          # with RUSTDOCFLAGS=-D warnings
-    cargo build                  # the no_std build
-    cargo +1.85 build            # the MSRV build
+    cargo fmt --all --check
+    cargo clippy --workspace --all-targets -- -D warnings
+    cargo test --workspace
+    cargo doc --workspace --no-deps     # with RUSTDOCFLAGS=-D warnings
+    cargo build --workspace
+    cargo +1.85 build --workspace       # the MSRV build
+    cargo build -p tlskit --target x86_64-unknown-none   # the core stays no_std (CI; needs the target installed)
+
+`cargo test` at the root without `--workspace` runs the core package's tests only. A change inside one member may
+run `-p <member>` while working, but all of the above must pass before it is done.
 
 `python -m projecthub shells verify --rust D:/code/tlskit` runs the gate set in one pass.
 
 ## Invariants
 
-1. **First-party only (owner, 2026-12-04).** `[dependencies]` and `[dev-dependencies]` stay empty. A primitive the crate
-   needs is written here, from its specification, with the specification's vectors as tests. A test helper that needs
+1. **First-party only (owner, 2026-12-04).** No crate of the workspace takes a third-party dependency. The core
+   `tlskit` has no `[dependencies]`, `[dev-dependencies]` or `[build-dependencies]` at all; a member may list only
+   `path` dependencies on other members (`tests/smoke.rs` checks every manifest). A primitive a crate needs is
+   written here, from its specification, with the specification's vectors as tests. A test helper that needs
    `unsafe` has no home here; write the test without it.
 2. **The matrix and the code agree.** `ROADMAP.md` rows are `Status | Obligation | Anchor | Test`. A row is `[ok]` only
    when the test it names exists and would fail if the behaviour regressed. Tests for unbuilt rows are
@@ -38,7 +47,11 @@ Run from this directory, never from `D:\code`:
    cited by section.
 5. **No secret in a log, a `Debug`, a `Display` or an error.** Key, secret, ticket and plaintext types have redacting
    `Debug`. `Error` payloads are `&'static str` and never carry input.
-6. **`unsafe` is forbidden** by the lint table; the crate is `no_std` with `alloc`. Do not use `std`.
+6. **`unsafe` is forbidden** by the shared `[workspace.lints]` table in `tlskit` and in every member crate except
+   `tlskit-io`, whose single module `tlskit-io/src/os.rs` (the operating-system entropy source, owner decision
+   2026-12-04) is the only place in the workspace that may contain `unsafe`, each block with a SAFETY argument
+   (`tests/smoke.rs` greps for any other). The core `tlskit` is `no_std` with `alloc`: do not use `std` there; the
+   members may.
 7. **Secret-dependent work is constant-time** (`ROADMAP.md` D6): no branch or table index on a secret, comparisons
    through `ct`, never `==` on a MAC, tag or Finished value.
 8. **Fail closed.** Any decode or verify failure yields an `Error`, a fatal alert to send, and no usable keys.
@@ -50,7 +63,8 @@ Run from this directory, never from `D:\code`:
 
 - Never run `cargo fmt` or `cargo clippy --fix` outside this directory.
 - Do not raise `rust-version` without updating `clippy.toml`, `docs/msrv.md` and CI together.
-- Do not add a dependency. Not even for tests.
+- Do not add a dependency. Not even for tests. Adding a workspace member is an owner decision: `tests/smoke.rs`
+  fails when a crate directory is not in `members`.
 - `ROADMAP.md` carries the matrix; keep the owner decisions below it as prose, not as table rows.
 - Other agents own the module files (`hash`, `hmac`, ...). Add a module with the procedure in `docs/layout.md`, and
   touch another module's file only to fix a failing gate.

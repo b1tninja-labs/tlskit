@@ -1,13 +1,26 @@
 # Crate layout
 
-A single crate: `Cargo.toml`, `src/lib.rs`, `tests/`, `docs/`. There is no helper crate and no dependency.
+A Cargo workspace whose root package is the core crate `tlskit`: `Cargo.toml`, `src/lib.rs`, `tests/`, `docs/` stay at the
+root, so every path in `ROADMAP.md`, the notes and the tests is unchanged. The `[workspace]` section of the root manifest
+lists the first-party member crates; there is no third-party dependency anywhere (`docs/notes/workspace.md`).
+
+| Member | Directory | What it is | `std`? | `unsafe`? |
+|---|---|---|---|---|
+| `tlskit` | `.` (root: `src/`, `tests/`) | the sans-I/O core described below | no (`no_std` + `alloc`) | forbidden |
+| `tlskit-io` | `tlskit-io/` | operating-system entropy (`os`), `clock`, blocking TCP and UDP drivers; depends on `tlskit` by path (`docs/notes/tlskit-io.md`) | yes | only in `src/os.rs` |
+| `tlskit-der` | `tlskit-der/` | DER and PKCS codecs for the tools (placeholder until its rows land) | yes | forbidden |
+| `tlskit-cli` | `tlskit-cli/` | the `tlskit` command line (placeholder until its rows land) | yes | forbidden |
+
+Members keep their own `src/` and `tests/`; their tests are named in `ROADMAP.md` as `tlskit-io/tests/<module>::name`
+(`tests/roadmap_rows.rs`). The rest of this file describes the core.
 
 - Library code lives under `src/`, one flat module per file. `lib.rs` holds the crate documentation (the layering and
   the module map), the module declarations and the re-exports; no code beyond `name()` (and a `cfg(doctest)` item that compiles the
   examples of `docs/usage.md`).
 - Integration tests live in `tests/`, one file per module with the same name, and use only the public API. Unit tests
   sit beside the code in `#[cfg(test)]` modules.
-- Lints are configured in the manifest (`[lints]`), not with `#![...]` attributes scattered in files.
+- Lints are configured in the manifest (`[workspace.lints]`, inherited by `[lints] workspace = true`; `tlskit-io` repeats
+  the table with `unsafe_code = "deny"`), not with `#![...]` attributes scattered in files.
 - `ROADMAP.md` is the obligation matrix, `docs/sources.md` the specification spine, `docs/notes/<module>.md` the
   per-module reading record.
 
@@ -27,8 +40,8 @@ Every `pub mod` of `src/lib.rs` is in the table (`tests/docs_sync.rs` fails when
 | Record layer | `record` (TLS 1.2, TLS 1.3, DTLS 1.2) |
 | Client front end | `tls` (one client for TLS 1.3 and TLS 1.2) |
 | Handshake engines | `tls13` (client over messages and over records), `tls12` (client), `tls12_msg` (TLS 1.2 message codecs) |
-| Server test peers | `tls13_server`, `tls12_server` (not hardened for internet exposure, decision D3) |
-| DTLS 1.2 | `dtls` (client engine over datagrams), `dtls_frag`, `dtls_cookie`, `dtls_timer` |
+| Server test peers | `tls13_server`, `tls12_server`, `tls13_server_resume`, `tls12_server_resume`, `dtls_server` (not hardened for internet exposure, decision D3), `signer` (ready-made RSA and ECDSA signers for them) |
+| DTLS 1.2 | `dtls` (client engine over datagrams), `dtls_server` (server test peer), `dtls_frag`, `dtls_cookie`, `dtls_timer` |
 | Policy and extras | `auth`, `resume`, `exporter` |
 
 Dependencies point down the table: an engine may use the record layer and the primitives; a primitive never uses an
@@ -38,7 +51,7 @@ engine. `ct` and `error` are used by everything. The front end `tls` sits over `
 
 `tests/<module>.rs` for each module (same name), with support code in `tests/common`, `tests/ec_support`,
 `tests/facade_support`, `tests/tls12_support` and `tests/tls12_resume_support`. Cross-cutting files:
-`tests/traces.rs` (RFC 8448 byte for byte), `tests/loopback.rs` (the crate's own client and server roles over
+`tests/traces.rs` (RFC 8448 byte for byte), `tests/apigaps.rs` (the consumer-gap rows), `tests/loopback.rs` (the crate's own client and server roles over
 in-memory queues; stubs until its rows land), `tests/robustness.rs` (mutation sweeps), `tests/fuzz_sweep.rs` (randomised fuzz-style sweeps), `tests/noleak.rs` (no secret in
 `Debug`, `Display` or an `Error`), `tests/rdp_needs.rs` (the M9 rows), `tests/roadmap_rows.rs`
 (`docs/notes/roadmap-rows.md`), `tests/docs_sync.rs` (this file's lists against the code). The examples in
@@ -59,12 +72,16 @@ kept in step with the directory:
 - `ci-affected.md`: how `.github/workflows/ci.yml` runs only the checks a change can affect, its fail-safes and the `ci-ok` aggregator (no module).
 - `assurance.md`: the scheduled mutation, coverage, Miri and release/timing workflows (`.github/workflows/assurance-*.yml`); no code.
 - `audit-aead.md`: the mutation audit of `aes`, `cbc`, `gcm`, `chacha` and `aead`, mutant to test (`tests/audit_aead.rs`).
+- `apigaps.md`: the API gaps the first consumer (`rdpkit` `rdpconnect`) found: version in `ServerAuth`, facade `peer_certificates`, the alert contract, ready-made signers, the randomness contract, the legacy TLS owner decision (`signer`, `tests/apigaps.rs`).
+- `audit-dtls.md`: the mutation audit of the DTLS 1.2 client engine (`dtls`, with spot checks of `dtls_frag`, `dtls_timer`, `dtls_cookie`, `record_dtls`) and its corruption sweep (`tests/audit_dtls.rs`).
 - `audit-ec.md`: the mutation audit of the EC modules (`x25519`, `p256`, `p384`, `ecdsa`; `tests/audit_ec.rs`).
 - `audit-hash.md`: the mutation audit of `hash`, `sha1`, `sha2`, `hmac`, `hkdf`, `prf` and `ct` (`tests/audit_hash.rs`).
 - `audit-rsa.md`: the audit of `rsa` and `bignum` against RFC 8017 and the mutation results (`tests/audit_rsa.rs`).
 - `c2sp-survey.md`: research on C2SP material that could be added to `primarysource`; no code.
 - `cbc12.md`: the TLS 1.2 CBC-HMAC suites in the client (`tls12`, `tests/tls12_cbc.rs`).
+- `dtls.md`: the DTLS 1.2 client engine over datagrams (`dtls`): what was read, decisions, what the engine does.
 - `dtls-cookie.md`: the DTLS 1.2 stateless cookie exchange (`dtls_cookie`).
+- `dtls-server.md`: the DTLS 1.2 server test peer (`dtls_server`).
 - `dtls-frag.md`: DTLS 1.2 handshake framing, fragmentation and reassembly (`dtls_frag`).
 - `dtls-timer.md`: the DTLS 1.2 retransmission state machine (`dtls_timer`).
 - `ec.md`: X25519, P-256, P-384 and ECDSA (`x25519`, `p256`, `p384`, `ecdsa`).
@@ -72,26 +89,35 @@ kept in step with the directory:
 - `exporter.md`: keying material exporters and channel bindings (`exporter`).
 - `fuzz-sweep.md`: the randomised fuzz-style sweeps over every peer-facing parser and the mutation checks that prove they fail when a length check goes (`tests/fuzz_sweep.rs`).
 - `hash.md`: hashes, HMAC, HKDF, the TLS 1.2 PRF and constant-time helpers (`hash`, `sha1`, `sha2`, `hmac`, `hkdf`, `prf`, `ct`).
+- `interop.md`: the one-off loopback interop run against OpenSSL, Python ssl, .NET SChannel and curl: peers, matrix, quirks, what was not run.
 - `nist-a.md`: the NIST reading note for FIPS 180-4 and FIPS 197 (corpus text, no `cite:` lines).
 - `nist-b.md`: the NIST reading record for SP 800-38A and D, FIPS 186-5 and SP 800-186, with RFC 7748 and RFC 6979 sections.
 - `noleak.md`: the check that no key, secret, ticket or plaintext octet reaches `Debug`, `Display` or an `Error` (`tests/noleak.rs`).
 - `oracles.md`: every vector that is not a published vector, with how it was produced.
 - `rdp-needs.md`: what RDP needs from the TLS and DTLS layer, from the Microsoft Open Specifications (M9).
+- `perf.md`: throughput and handshake measurements and the speed-ups of `aes`, `gcm`, `chacha` and the TLS 1.3 record writer (`tests/perf_diff.rs`).
 - `record.md`: the record layer (TLS 1.2, TLS 1.3, DTLS 1.2): sources read, vectors, the CBC side-channel statement and the API for the handshake engines (`record`).
 - `record-version.md`: the record header version policy (`RecordVersionPolicy`): RFC lines read, the accepted sets per state, the alert choice, the tension with "MUST be ignored" and the mutation table (`record`).
+- `review13.md`: the independent review of the TLS 1.3 engines against RFC 9846: MUST matrix, independent key schedule, findings and mutation table (`tests/review13.rs`).
 - `resume.md`: resumption building blocks: tickets, PSK binders, sessions and the store (`resume`).
+- `review-dtls.md`: the independent review of the DTLS 1.2 client and the record layers: sources read, the RFC 6347 errata, the MUST/SHOULD matrix, the Lucky13 assessment and the mutation table (`tests/review_dtls.rs`).
 - `roadmap-rows.md`: the matrix check `tests/roadmap_rows.rs` and the rules it enforces.
 - `robustness.md`: panic freedom and fail-closed sweeps over decoders and engines (`tests/robustness.rs`).
 - `rsa.md`: big integers and RSA (`bignum`, `rsa`).
 - `second-reader.md`: the second computation of every derived constant table (`tests/second_reader.rs`).
 - `secret-flow.md`: where a secret reaches a branch, an index or a variable-time operation (decision D6).
+- `constant-time.md`: the dudect-style timing harness (`tests/constant_time.rs`), its method, results, mutation checks and limits.
 - `sigverify.md`: the signature helper for an Authenticator (`sigverify`).
 - `tls-facade.md`: the combined TLS 1.3 and TLS 1.2 client front end (`tls`) and its M9 rows.
 - `tls12.md`: the TLS 1.2 client engine and message codecs (`tls12`, `tls12_msg`).
 - `tls12-server.md`: the TLS 1.2 server as a test peer (`tls12_server`).
 - `tls12_resume.md`: TLS 1.2 resumption and the exporter in the client engine (`tls12`, a child module).
+- `review12.md`: independent review of the TLS 1.2 engines against the RFC text (`tests/review12.rs`).
 - `tls13.md`: the TLS 1.3 client engine (`tls13`): sources read, decisions, mutation checks.
 - `tls13-server.md`: the TLS 1.3 server role as a test peer (`tls13_server`): sources read, decisions, mutation checks.
+- `loopback.md`: server-side resumption of the test-peer servers and the loopback rows: sources read, decisions, mutation table.
+- `tlskit-io.md`: the member crate `tlskit-io`: operating-system entropy (`os`, the one `unsafe` module), the clock and the blocking TCP and UDP drivers; sources read, decisions, mutation checks.
+- `workspace.md`: the Cargo workspace: members, shared lints, the dependency and `unsafe` guards in `tests/smoke.rs`, CI, packaging.
 - `wycheproof.md`: Project Wycheproof vectors against the primitives (`tests/wycheproof.rs`).
 
 ## Adding a module
