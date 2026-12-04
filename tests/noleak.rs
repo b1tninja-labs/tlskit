@@ -2364,7 +2364,7 @@ fn tls12_server(cov: &mut Coverage) {
         let mut server = ServerHandshake::new(server12_config(), srng).unwrap();
         let mut marks = base.clone();
         let mut texts: Vec<String> = Vec::new();
-        let mut note =
+        let note =
             |outs: &[Output], marks: &mut Vec<(&'static str, Vec<u8>)>, texts: &mut Vec<String>| {
                 for o in outs {
                     texts.extend(renderings(o));

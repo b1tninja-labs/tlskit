@@ -46,6 +46,9 @@ impl core::fmt::Debug for Event {
             Self::ApplicationData(d) => write!(f, "ApplicationData({} octets)", d.len()),
             Self::PeerClosed => f.write_str("PeerClosed"),
             Self::AlertReceived(a) => f.debug_tuple("AlertReceived").field(a).finish(),
+            Self::AuthenticationNeeded => f.write_str("AuthenticationNeeded"),
+            Self::TruncatedClose => f.write_str("TruncatedClose"),
+            Self::AlertSent(a) => f.debug_tuple("AlertSent").field(a).finish(),
         }
     }
 }

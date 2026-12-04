@@ -1233,6 +1233,10 @@ impl core::fmt::Debug for Event {
             Self::HandshakeComplete => f.write_str("HandshakeComplete"),
             Self::ApplicationData(d) => write!(f, "ApplicationData({} octets)", d.len()),
             Self::Closed => f.write_str("Closed"),
+            Self::AuthenticationNeeded => f.write_str("AuthenticationNeeded"),
+            Self::TruncatedClose => f.write_str("TruncatedClose"),
+            Self::AlertReceived(a) => f.debug_tuple("AlertReceived").field(a).finish(),
+            Self::AlertSent(a) => f.debug_tuple("AlertSent").field(a).finish(),
         }
     }
 }
