@@ -221,3 +221,9 @@ RFC 9846 §5, §5.1 to §5.5, §7.2, §7.3, §4.7.3, appendix B.4, appendix E.4,
 nonce rules: RFC 5288 §3, RFC 7905 §2, RFC 5289 §3 (read), RFC 8422 §6 (the table lines only, through `rfc_grep`). Vectors: RFC 8448
 §3 (lines 154 to 871, read; both errata on file read and irrelevant to records). Not read: RFC 5246 appendices A.6 and E and
 §7.2.2, RFC 9147, RFC 8449. `cite:` lines are in `docs/notes/record.md`.
+
+## Robustness sweeps (`robustness`, branch `robustness`; `docs/notes/robustness.md`)
+
+Protocol text used only for two statements, from search hits (sections not read in full): RFC 9846 §5.1 paragraph 3 (key change
+alignment), RFC 9846 Appendix E paragraph 3 (`legacy_record_version` ignored), RFC 5246 §E.1 paragraph 9 (obsolete; ClientHello
+record version). The sweeps otherwise assert the crate's own documented bounds. Not read: everything else.
