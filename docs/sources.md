@@ -248,3 +248,8 @@ implemented). Not read: RFC 10015 beyond its status line, RFC 7366 §4 onward, t
 - Status: RFC 5246, RFC 7627 and RFC 8422 are obsolete by RFC 9846 by status and RFC 9846 restates no TLS 1.2 server rule apart
   from the downgrade sentinel and the version negotiation of Appendix E.2; RFC 5746 and RFC 6066 are current.
 - Not read: RFC 5246 §7.4.4, §7.4.6, §7.4.8, RFC 8422 §5.3, §5.5, §5.6, RFC 5077, RFC 9846 §4.3.1 for the server side.
+## Robustness sweeps (`robustness`, branch `robustness`; `docs/notes/robustness.md`)
+
+Protocol text used only for two statements, from search hits (sections not read in full): RFC 9846 §5.1 paragraph 3 (key change
+alignment), RFC 9846 Appendix E paragraph 3 (`legacy_record_version` ignored), RFC 5246 §E.1 paragraph 9 (obsolete; ClientHello
+record version). The sweeps otherwise assert the crate's own documented bounds. Not read: everything else.
