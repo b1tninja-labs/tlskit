@@ -104,6 +104,7 @@ otherwise. Calls issued in parallel errored where the same call alone worked; `r
 - Not built: compressed points, P-521, X448, SPKI parsing, blinding, A.2.1 key generation with extra bits.
 
 <<<<<<< HEAD
+<<<<<<< HEAD
 ## NIST FIPS 180-4 and FIPS 197 (read as corpus text, 2026-12-04)
 
 - The `nist_*` tools fail (`sections.sqlite` is index schema 1, the tool reads 2: a human must run `primarysource nist index`),
@@ -119,3 +120,10 @@ FIPS 197 (sha256 `2e94fd7b8805c45b353ff45841c6f9cd931e6cf7a76be20e787e6463ba999b
 - Used: RFC 7714 (PROPOSED STANDARD, current), §16 and §17, from `rfc7714.txt`; see `docs/notes/oracles.md`.
 - Owner: to replace the McGrew-Viega and FIPS 197 (2001) Appendix C unverified tests, place the GCM specification (Appendix B) or NIST CAVP `gcmEncryptExtIV128.rsp`, `gcmEncryptExtIV256.rsp` and the AES KAT files (`ECBVarKey192.rsp` etc.) under `D:/reference/nist/cavp/`.
 >>>>>>> vector-hunt
+=======
+## ECDSA-Sig-Value DER audit (branch `der-verify`, 2026-12-04)
+
+- Read from files (the `itu` tools were not used): X.690 (02/2021) clauses 8.1.2.4 to 8.1.5, 8.3, 8.9, 9.1, 10.1 and 11, and X.680 (02/2021) Table 1, from `D:\reference\itu\corpus\X.690-2021-02.pdf` and `X.680-2021-02.pdf` (PDF pages in `docs/notes/ec.md`). No cite lines: the tools were bypassed.
+- Read through `rfc_grep`/`rfc_read`: RFC 3279 §2.2.2¶15-16 (the ECDSA signature section is 2.2.2, not 2.2.3), RFC 5480 Appendix A¶75, RFC 9846 §4.3.3¶7 and ¶10.
+- Not read: RFC 4492 (named by RFC 9846 for the structure, obsolete), X9.62, any published malformed-ECDSA vector set. Whether deployed TLS peers send non-DER signatures is unverified.
+>>>>>>> der-verify

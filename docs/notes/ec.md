@@ -31,12 +31,7 @@ makes all public keys differ), so a transcription error would be caught by tests
 Not read, so **unverified**:
 
 * SEC 1 (the uncompressed point encoding, `04 || X || Y`): taken from RFC 9846 §4.3.8.2, which states the form.
-* ASN.1 `ECDSA-Sig-Value` and the DER rules. `rfc_read("RFC3279§2.2.3")` and `rfc_cite` for it failed (the section
-  number is not in the index; 2.2.2 and 2.2.1 are, and the signature value definition was not located in this
-  session). RFC 3279 (PROPOSED STANDARD, current, updated by RFC 5480 and others) and RFC 5480 were confirmed by
-  `rfc_info` only. The strict-DER rules implemented (short-form length only, no leading zero unless the next octet has the
-  high bit, no negative, no empty, no trailing octets) are from X.680/X.690 knowledge and **not read**. Items 14 and 15
-  below stay open until X.690 8.3 and 10.1 (via `itu_*`) are cited.
+* SEC 1 aside, the ECDSA-Sig-Value DER rules are now read, see "DER audit" below (replaces the earlier unverified note).
 * The low-order X25519 points in `small_order_points_are_refused` are typed from memory; the test itself proves them
   (each must yield an all-zero output, which it does), but no spec text lists them.
 * Test-only SHA-256 and SHA-384 constants are from memory of FIPS 180-4; the RFC 6979 vectors passing proves them
@@ -127,8 +122,8 @@ unless marked. "Depends on" names other items here, never another agent's module
     `ec_ecdsa::rfc6979_signatures_with_given_nonce_and_verify`, `verification_rejects_invalid_signatures`,
     `s_not_reduced_modulo_n_is_refused`, `library_signatures_verify_under_the_slow_reference`. Depends on 6, 7.
 14. **ECDSA DER ECDSA-Sig-Value, strict.** Anchor: RFC 3279 (section not located), RFC 5480, X.690 §8.3 and §10.1
-    (**unverified**, not read). Tests: `ec_ecdsa::der_round_trip_and_verify_der`, `malleable_der_is_refused`.
-    Mark `[unverified]` until the anchors are read. Depends on 13.
+    (read 2026-12-04, see "DER audit"). Tests: `ec_ecdsa::der_round_trip_and_verify_der`, `malleable_der_is_refused`, `audit_der::*`.
+    Depends on 13.
 15. **ECDSA sign with caller nonce.** Anchor: FIPS 186-5 §6.4.1. Tests: `ec_ecdsa::rfc6979_signatures_with_given_nonce_and_verify`,
     `sign_with_nonce_rejects_bad_nonces`. Depends on 6, 7.
 16. **ECDSA RFC 6979 deterministic signing.** Anchor: RFC 6979 §2.3, §3.2, §A.2.5, §A.2.6. Test:
@@ -137,3 +132,48 @@ unless marked. "Depends on" names other items here, never another agent's module
 17. **Digest truncation and extension (bits2int).** Anchor: RFC 6979 §2.3.2; FIPS 186-5 §6.4.1 step 2. Test:
     `ec_ecdsa::rfc6979_signatures_with_given_nonce_and_verify` (P-256 with SHA-384 digest) and
     `library_signatures_verify_under_the_slow_reference` (20-, 32- and 64-octet digests). Depends on 15.
+
+## DER audit (branch `der-verify`, 2026-12-04)
+
+Sources read. The `itu` tools were not used (index schema mismatch); the PDFs under `D:\reference\itu\corpus\` were
+converted with `pdftotext -layout` (output outside the repository) and read:
+
+| Source | Clauses (PDF page) | Used for |
+|---|---|---|
+| `X.690-2021-02.pdf` (Rec. ITU-T X.690 (02/2021)) | 8.1.2.4, 8.1.2.5 (13); 8.1.3.2 to 8.1.3.6, 8.1.5 (13-14); 8.3.1 to 8.3.3 (15); 8.9.1, 8.9.2 (18); 9.1, 10.1 (27); 11 (28) | definite length forms, indefinite form, INTEGER minimal two's complement, SEQUENCE constructed, DER fewest length octets |
+| `X.680-2021-02.pdf` | Table 1 (26): UNIVERSAL 2 INTEGER, UNIVERSAL 16 SEQUENCE | tags `02`, `30` |
+| RFC 3279 (PROPOSED STANDARD, current) | §2.2.2¶15-16 (line 381) | "they MUST be ASN.1 encoded", `Ecdsa-Sig-Value ::= SEQUENCE { r INTEGER, s INTEGER }`. The section is 2.2.2, not 2.2.3 |
+| RFC 5480 (current) | Appendix A¶75 (line 996) | `ECDSA-Sig-Value ::= SEQUENCE { r INTEGER, s INTEGER }` |
+| RFC 9846 (current) | §4.3.3¶7 (line 1891) | "The signature is represented as a DER-encoded [X690] ECDSA-Sig-Value structure as defined in [RFC4492]" (RFC 4492 is itself obsolete); §4.3.3¶10: TLS 1.2 peers may use any advertised curve |
+
+`rfc_cite(style="short")` returned only the ref string for these paragraphs, so the cite lines are the refs above.
+
+Findings:
+
+* 8.3.2: for more than one content octet, the first octet plus bit 8 of the second are neither all ones nor all zero.
+  Implemented as: pad `00` only when the next high bit is set; every high bit set without pad is refused as negative
+  (8.3.3). This is stricter than DER only in that a genuine negative INTEGER such as `ff 80` is also refused, which is
+  correct because r and s are positive.
+* 10.1 plus 8.1.3.5 Note 2: DER uses the definite form in the fewest octets, so `81 xx` for xx below 128, `80`
+  (indefinite) and `ff` are refused. The parser's `& 0x80` test refuses all long forms; the longest valid body is 102
+  octets (P-384), so no long form can ever be minimal.
+* 8.9.1/8.9.2: SEQUENCE tag `30` (constructed), exactly two INTEGERs in order. A primitive `10` tag, SET `31`, a
+  constructed INTEGER `22` and wrong component types are refused.
+* Trailing octets after the SEQUENCE are not an X.690 clause (clause 11 has no INTEGER or SEQUENCE rule; 9.1 and 10.1
+  concern lengths). They are refused as a framing rule: the signature opaque is exactly one encoding.
+* Defect search: `parse_der`, `take_integer` and `encode_der` match the clauses line by line; no defect found, no
+  `src` change. INTEGER 0 (`02 01 00`) parses (valid DER); `verify` refuses it by the 1..n-1 range check.
+
+Policy on non-DER peers: RFC 9846 §4.3.3¶7 says the signature is DER-encoded and the section read has no text allowing
+BER. tlskit therefore verifies strictly and does not repair BER or non-minimal integers (a lenient parser makes the
+signature malleable, and a lenient verifier is a decision the caller can make by re-encoding). Whether deployed peers
+ever send non-DER signatures was not established from any source read here: that is unverified, and a field issue to
+revisit if it appears.
+
+Mutation record (`tests/audit_der.rs`, each applied to `src/ecdsa.rs` once and reverted): trailing octets after the
+SEQUENCE, trailing element inside, SEQUENCE tag, INTEGER tag, empty INTEGER, negative INTEGER, non-minimal `00`
+padding, over-wide INTEGER, `encode_der` pad omitted, `encode_der` leading zeros kept, truncated SEQUENCE check: each made
+at least one `audit_der` test fail. Two mutants survive: removing the `& 0x80` long-form refusal on the SEQUENCE length
+or on the INTEGER length. They are equivalent mutants: the long-form first octet read as a short length (`0x81` = 129
+and above) never equals the real body length (at most 102) so the length comparison still refuses. The explicit
+refusal is a second guard, kept because it names the rule.
