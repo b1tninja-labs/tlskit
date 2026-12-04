@@ -483,6 +483,8 @@ fn inspect_command() {
         "{}",
         r.stdout
     );
+    let r = run(&["inspect", "-", "--format", "hex"], Some(b"150303000201 00"));
+    assert!(r.stdout.contains("alert warning close_notify(0)"), "{}", r.stdout);
     // Garbage and a bad flag.
     let r = run(
         &["inspect", "-", "--format", "raw"],
