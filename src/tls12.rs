@@ -1132,7 +1132,7 @@ impl Handshake {
 // ---- the client over the record layer -------------------------------------------------------------------------------
 
 /// What a [`Client`] reports to the caller.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub enum Event {
     /// The handshake is complete; application data may flow both ways.
     HandshakeComplete,
@@ -1140,6 +1140,17 @@ pub enum Event {
     ApplicationData(Vec<u8>),
     /// The server's `close_notify` arrived (answered if we had not closed first): the connection is over.
     Closed,
+}
+
+impl core::fmt::Debug for Event {
+    /// Application data is plaintext: only its length is shown.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::HandshakeComplete => f.write_str("HandshakeComplete"),
+            Self::ApplicationData(d) => write!(f, "ApplicationData({} octets)", d.len()),
+            Self::Closed => f.write_str("Closed"),
+        }
+    }
 }
 
 const fn protection_of(bulk: Bulk) -> Tls12Protection {

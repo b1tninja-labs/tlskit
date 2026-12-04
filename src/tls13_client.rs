@@ -17,7 +17,7 @@ use crate::record::{ContentType, HandshakeBuffer, Tls13Receiver, Tls13Sender, Tl
 use crate::tls13::{Action, ClientInputs, Config, Handshake, Level};
 
 /// What the caller learns from the connection.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Event {
     /// The handshake is complete; application data may be sent.
     HandshakeComplete,
@@ -27,6 +27,18 @@ pub enum Event {
     PeerClosed,
     /// The peer sent a fatal alert; the connection is over and nothing was sent in answer.
     AlertReceived(Alert),
+}
+
+impl core::fmt::Debug for Event {
+    /// Application data is plaintext: only its length is shown.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::HandshakeComplete => f.write_str("HandshakeComplete"),
+            Self::ApplicationData(d) => write!(f, "ApplicationData({} octets)", d.len()),
+            Self::PeerClosed => f.write_str("PeerClosed"),
+            Self::AlertReceived(a) => f.debug_tuple("AlertReceived").field(a).finish(),
+        }
+    }
 }
 
 /// How far the sending side has got (monotonic).

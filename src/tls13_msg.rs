@@ -282,9 +282,18 @@ pub(crate) fn check_new_session_ticket(body: &[u8]) -> Result<()> {
 
 /// Reassembles handshake messages from the plaintext of handshake records (RFC 9846, section 5.1): messages may be
 /// split across records and several may share one.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct MessageBuffer {
     buf: Vec<u8>,
+}
+
+impl core::fmt::Debug for MessageBuffer {
+    /// The buffer holds decrypted handshake records, which may include a `NewSessionTicket`: only the length is shown.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("MessageBuffer")
+            .field("buffered", &self.buf.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl MessageBuffer {
