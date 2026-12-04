@@ -52,15 +52,34 @@ documented as holding the SP 800-73 family. Unverified: no NIST RSA known-answer
 
 ## What is and is not constant time
 
-Constant-time-oriented, never measured or audited: `Uint::mod_exp_secret` (Montgomery ladder, trip
-count = modulus width, mask-based swaps, mask-based final subtraction, no secret-indexed table);
-`RsaPrivateKey::decrypt_pkcs1_v15_fixed` padding check (masks, no branch on decrypted bytes);
-`ct_eq`. Everything else, including `divrem`, `mod_inverse`, `mod_exp`, comparison and all
-verification, is variable time and takes public inputs. No base blinding (no RNG here), no CRT. A
-private operation is re-checked with the public exponent before release. Operand lengths are public.
-`Uint` zeroes on drop best effort (`Vec` moves may leave copies); `Debug` never prints values.
-The compiler may reintroduce branches; the `u128` limb product is not guaranteed constant time on
-every target.
+Constant-time-oriented, never measured or audited: `Uint::mod_exp_secret` (fixed 4-bit windows, trip count = modulus
+width, every window four Montgomery squarings, one table select and one multiplication; the select reads and masks
+all 16 table entries so no address depends on a secret digit, and a zero digit multiplies by one so every window does
+the same work; mask-based final subtraction in every product). It replaced a Montgomery ladder: same claim (no secret
+branch, no secret-indexed address), but the whole table is touched per window and the table, accumulator and exponent
+copy are overwritten at the end on a best-effort basis; the table of powers of the (secret) base lives on the heap.
+`RsaPrivateKey::decrypt_pkcs1_v15_fixed` padding check (masks, no branch on decrypted bytes); `ct_eq`.
+Everything else, including `divrem`, `mod_inverse`, `mod_exp`, comparison and all verification, is variable time and
+takes public inputs; in particular `mod_exp` skips zero exponent bits and digits and is for public exponents only.
+No base blinding (no RNG here), no CRT. A private operation is re-checked with the public exponent before release.
+Operand lengths are public. `Uint` zeroes on drop best effort (`Vec` moves may leave copies); `Debug` never prints
+values. The compiler may reintroduce branches; the `u128` limb product is not guaranteed constant time on every target.
+
+## Speed work (`pk-speed`)
+
+Montgomery products no longer allocate (one scratch buffer per exponentiation), there is a dedicated squaring
+(off-diagonal products doubled), and setting up a context no longer costs `2 * 64 k` modulus-sized doublings: `R mod n`
+is reached from `2^(bits - 1)` and `R^2 mod n` by `O(log k)` Montgomery products. An `e = 65537` verification is now
+about 17 squarings and multiplications plus the setup. Release benchmark, RSA-2048, best of six batches, same
+machine (noisy), before is `main` at 6c5e5c5:
+
+| Operation | before ops/s | after ops/s |
+|---|---|---|
+| verify PKCS#1 v1.5, e = 65537 | 14 800 | 33 900 |
+| verify PSS, e = 65537 | 14 500 | 32 000 |
+| sign (secret exponent, includes the public re-check) | 188 | 350 |
+
+Differential tests: `tests/pk_speed.rs` against schoolbook square-and-multiply built on `Uint::mul`/`rem`.
 
 ## Decisions
 

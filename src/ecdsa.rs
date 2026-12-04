@@ -193,17 +193,74 @@ macro_rules! ecdsa_curve {
                 let u = f.from_mont(&f.mul(&f.to_mont(&e), &sinv));
                 let v = f.from_mont(&f.mul(&f.to_mont(&r), &sinv));
                 let (qx, qy) = key.affine_mont();
-                let sum = CURVE.add(
-                    &CURVE.mul(&u, &CURVE.generator()),
-                    &CURVE.mul(&v, &CURVE.from_affine(&qx, &qy)),
+                // Everything here is public, so the variable-time double-scalar path is used (see
+                // `Curve::mul_add_vartime`): u * G + v * Q in one chain of doublings.
+                let sum = CURVE.mul_add_vartime(
+                    &u,
+                    &CURVE.generator(),
+                    &v,
+                    &CURVE.from_affine(&qx, &qy),
                 );
-                let Some((x, _)) = CURVE.to_affine(&sum) else {
-                    return Err(Error::Invalid("signature rejected"));
-                };
-                if x_mod_n(&x) == r {
+                if x_matches_r(&sum, &r) {
                     Ok(())
                 } else {
                     Err(Error::Invalid("signature rejected"))
+                }
+            }
+
+            /// `x(P) mod n == r` for a projective `P`, without inverting `Z`: `x = X / Z`, and `x mod n` is
+            /// `r` exactly when `x == r` or `x == r + n` (the latter only when `r + n < p`). The identity
+            /// (`Z == 0`) never matches. Public data only.
+            fn x_matches_r(p: &crate::weier::Proj<$n>, r: &[u64; $n]) -> bool {
+                let fp = &CURVE.fp;
+                if is_zero_bit(&p.z) == 1 {
+                    return false;
+                }
+                if fp.mul(&fp.to_mont(r), &p.z) == p.x {
+                    return true;
+                }
+                let (rn, carry) = crate::mont::add_n(r, CURVE.order());
+                carry == 0
+                    && lt_vartime(&rn, &fp.m)
+                    && fp.mul(&fp.to_mont(&rn), &p.z) == p.x
+            }
+
+            #[cfg(test)]
+            mod tests {
+                use super::{CURVE, x_matches_r};
+                use crate::weier::Proj;
+
+                /// The `r + n` branch of the inversion-free check needs a point whose x lies in `[n, p)`, which
+                /// a real signature reaches with probability about 2^-128 on these curves; so the function is
+                /// driven directly with a projective `(X : Y : Z)` built from chosen values.
+                #[test]
+                fn x_matches_r_accepts_r_and_r_plus_n_only() {
+                    let fp = &CURVE.fp;
+                    let at = |v: &[u64; $n], z: &[u64; $n]| Proj {
+                        x: fp.mul(&fp.to_mont(v), z),
+                        y: fp.one(),
+                        z: *z,
+                    };
+                    let mut r = [0u64; $n];
+                    r[0] = 5;
+                    let mut zl = [0u64; $n];
+                    zl[0] = 7;
+                    zl[1] = 3;
+                    let z = fp.to_mont(&zl);
+                    assert!(x_matches_r(&at(&r, &z), &r), "x == r");
+                    let (rn, carry) = crate::mont::add_n(&r, CURVE.order());
+                    assert_eq!(carry, 0);
+                    assert!(x_matches_r(&at(&rn, &z), &r), "x == r + n");
+                    let mut r2 = r;
+                    r2[0] += 1;
+                    assert!(!x_matches_r(&at(&r, &z), &r2));
+                    assert!(!x_matches_r(&at(&rn, &z), &r2));
+                    let mut big = *CURVE.order();
+                    big[0] -= 1; // n - 1: n - 1 + n is not below p, so only x == r can match
+                    assert!(x_matches_r(&at(&big, &z), &big));
+                    let mut inf = at(&r, &z);
+                    inf.z = [0; $n];
+                    assert!(!x_matches_r(&inf, &r), "the identity never matches");
                 }
             }
 
