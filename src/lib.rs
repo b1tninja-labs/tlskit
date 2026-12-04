@@ -5,26 +5,35 @@
 //! trust through an `Authenticator` it implements; the crate parses no X.509. `PLAN.md` holds the design and the
 //! ladder, `ROADMAP.md` the obligation matrix, `docs/sources.md` the specification spine.
 //!
+//! # What is built
+//!
+//! Clients for TLS 1.3 and TLS 1.2 (`tls` is the one front end for both, `tls13::Client` and `tls12::Client` are the
+//! engines) over the record layer, with session resumption, the keying material exporter, and a signature helper for
+//! an `Authenticator`. `tls13_server` and `tls12_server` are **test peers**, not hardened for internet exposure.
+//! DTLS 1.2: the client engine `dtls` (datagrams in and out, the caller's clock on every call, retransmission by
+//! deadline) over the DTLS record layer, handshake framing and reassembly, the cookie logic and the retransmission
+//! timer state machine; the DTLS server is not built. `ROADMAP.md` is the authority on every row; `docs/usage.md` shows how to drive
+//! a client, with examples that `cargo test` compiles and runs.
+//!
+//! Not provided: X.509, I/O, randomness, a clock, 0-RTT, client certificates, renegotiation.
+//!
 //! # Modules
 //!
-//! Built: `aead`, `aes`, `auth`, `bignum`, `cbc`, `chacha`, `ct`, `dtls`, `dtls_cookie`, `dtls_frag`, `dtls_timer`, `ecdsa`, `error`, `exporter`, `gcm`, `hash`, `hkdf`, `hmac`, `p256`, `p384`, `prf`, `record`, `resume`, `rsa`, `sha1`, `sha2`, `sigverify`, `tls`, `tls12`, `tls12_msg`, `tls12_server`, `tls13`, `tls13_server`, `wire`, `x25519`. `record`, `tls12`, `tls13` and `dtls` are being built (see `ROADMAP.md`); each module lands with its own `pub mod` line (see `docs/layout.md`, "Adding a module").
-//! Declared so far: `auth`, `dtls`, `record`, `tls12`, `tls13`, `wire` (placeholders until their rows land), `resume`, `aead`, `aes`, `bignum`, `cbc`, `chacha`, `ct`, `ecdsa`, `error`, `gcm`, `hash`, `hkdf`, `hmac`, `p256`, `p384`, `prf`, `rsa`, `sha1`, `sha2`, `x25519`. Each further module lands with its own `pub mod` line (see `docs/layout.md`, "Adding a module").
+//! Every `pub mod` of this crate is in the table (`tests/docs_sync.rs` fails when one is missing). Each module lands
+//! with its own `pub mod` line (see `docs/layout.md`, "Adding a module").
 //!
 //! | Layer | Modules |
 //! |---|---|
-//! | Hashes and MACs | `hash`, `hmac`, `hkdf`, `prf` |
+//! | Hashes and MACs | `hash`, `sha1`, `sha2`, `hmac`, `hkdf`, `prf` |
 //! | Symmetric ciphers | `aes`, `cbc`, `gcm`, `chacha`, `aead` |
-//! | Public key | `bignum`, `rsa` (verify), `x25519`, `p256`, `p384`, `ecdsa`, `sigverify` |
-//! | Support | `ct`, `error`, `wire` |
-//! | Record layer | `record` (TLS 1.2, TLS 1.3, DTLS 1.2) |
-//! | Handshake engines | `tls12`, `tls12_server` (test peer), `tls13` (client, over handshake messages), `tls13_server` (test-peer server), `dtls`, `dtls_server` (test peer), `dtls_frag`, `dtls_timer`, `dtls_cookie` |
+//! | Public key | `bignum`, `rsa` (verify; PKCS#1 v1.5 encryption and decryption only for the flagged RSA key exchange), `x25519`, `p256`, `p384`, `ecdsa`, `sigverify` (signature check for an Authenticator) |
+//! | Support | `ct` (constant time, zeroise), `error`, `wire` (bounds-checked reader and writer) |
+//! | Record layer | `record` (TLS 1.2, TLS 1.3 and DTLS 1.2 records, replay window, handshake reassembly) |
 //! | Client front end | `tls` (one client for TLS 1.3 and TLS 1.2, one validated `Config`, one fallible `Random`) |
-//! | Symmetric ciphers | `aes`, `gcm`, `chacha` |
-//! | Public key | `bignum`, `rsa` (verify), `x25519`, `p256`, `p384`, `ecdsa` (verify) |
-//! | Support | `ct` (constant-time helpers) |
-//! | Record layer | `record` (TLS 1.2, TLS 1.3, DTLS 1.2; built, see its module documentation) |
-//! | Handshake engines | `tls12`, `tls13`, `dtls` |
-//! | Policy and extras | `auth` (the `Authenticator` trait), `resume`, `exporter` |
+//! | Handshake engines | `tls13` (client, over handshake messages and over records), `tls12` (client), `tls12_msg` (TLS 1.2 message codecs) |
+//! | Server test peers | `tls13_server`, `tls12_server`, `dtls_server` |
+//! | DTLS 1.2 | `dtls` (client engine over datagrams), `dtls_server` (server test peer), `dtls_frag`, `dtls_cookie`, `dtls_timer` |
+//! | Policy and extras | `auth` (the `Authenticator` trait), `resume` (tickets, sessions, the store), `exporter` |
 //!
 //! `Error`, `Alert` and `Result` are re-exported at the root.
 
@@ -81,6 +90,12 @@ pub mod wire;
 pub mod x25519;
 
 pub use error::{Alert, Error, Result};
+
+/// Compiles and runs the code blocks of `docs/usage.md` under `cargo test --doc`; not part of the library.
+#[cfg(doctest)]
+#[doc = include_str!("../docs/usage.md")]
+#[allow(dead_code)]
+struct UsageDoctests;
 
 /// The name of this crate, as Cargo knows it.
 #[must_use]

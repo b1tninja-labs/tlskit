@@ -6,6 +6,55 @@
 //! and checks that none spans a key change (5.1), drops the compatibility `change_cipher_spec` (5 and appendix E.4),
 //! installs the keys the engine derives, ratchets them for a KeyUpdate (4.7.3), and turns alert records into engine calls.
 //! Every handshake decision is the engine's.
+//!
+//! # Example
+//!
+//! The caller supplies the randomness in [`ClientInputs`]. The values below are fixed for the example and are **not**
+//! secret or random; draw every one from a secure source, once per connection.
+//!
+//! ```
+//! use tlskit::Alert;
+//! use tlskit::auth::{Authenticator, ServerAuth, Verdict};
+//! use tlskit::tls13::{Client, ClientInputs, Config, Event};
+//!
+//! struct Refuse;
+//! impl Authenticator for Refuse {
+//!     fn authenticate_server(&mut self, _: &ServerAuth<'_>) -> Verdict {
+//!         Verdict::Reject(Alert::BadCertificate)
+//!     }
+//! }
+//!
+//! let config = Config {
+//!     server_name: Some("example.test".to_owned()),
+//!     ..Config::default()
+//! };
+//! let inputs = ClientInputs {
+//!     random: [0x11; 32],
+//!     legacy_session_id: Vec::new(),
+//!     x25519_secret: Some([0x22; 32]),
+//!     p256_secret: None,
+//!     p384_secret: None,
+//! };
+//! let mut client = Client::new(config, inputs, Refuse).unwrap();
+//!
+//! // The ClientHello record is queued by `new`, as one flight.
+//! let flight = client.take_flight().expect("the first flight");
+//! assert_eq!(flight[0], 22);
+//! assert!(client.take_output().is_empty());
+//! assert!(client.poll_event().is_none());
+//!
+//! // Not connected yet: no application data and no exporter.
+//! assert!(!client.is_connected());
+//! assert!(client.send_application_data(b"early").is_err());
+//! assert!(client.take_output().is_empty(), "and nothing was queued");
+//! assert!(client.export_keying_material(b"EXPERIMENTAL demo", b"", 16).is_err());
+//!
+//! // A server alert that ends the connection is an event and an error; nothing is sent back.
+//! let fatal = [21, 3, 3, 0, 2, 2, 40]; // alert record, fatal, handshake_failure
+//! assert!(client.handle_input(&fatal).is_err());
+//! assert!(client.is_dead());
+//! assert_eq!(client.poll_event(), Some(Event::AlertReceived(Alert::HandshakeFailure)));
+//! ```
 #![allow(clippy::doc_markdown)]
 
 use alloc::collections::VecDeque;

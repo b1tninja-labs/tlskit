@@ -16,6 +16,37 @@
 //! A TLS 1.2 exporter refuses to run on a session without the extended master secret unless the caller opts in
 //! (RFC 7627 section 5.4). Secrets are zeroized on drop (best effort, see [`ct`]) and never shown by `Debug`.
 
+//!
+//! # Example
+//!
+//! The values here are fixed for the example; a connection supplies its own secrets.
+//!
+//! ```
+//! use tlskit::exporter::{Tls12Exporter, tls_server_end_point, CertSignatureHash};
+//! use tlskit::sha2::Sha256;
+//!
+//! let master_secret = [0x11u8; 48];
+//! let (client_random, server_random) = ([0x22u8; 32], [0x33u8; 32]);
+//!
+//! // A session with the extended main secret.
+//! let ems = Tls12Exporter::<Sha256>::new(&master_secret, client_random, server_random, true);
+//! let with = ems.export(b"EXPERIMENTAL demo", Some(b"ctx"), 32).unwrap();
+//! let none = ems.export(b"EXPERIMENTAL demo", None, 32).unwrap();
+//! let empty = ems.export(b"EXPERIMENTAL demo", Some(b""), 32).unwrap();
+//! assert_ne!(none, empty, "an absent context and an empty context differ in TLS 1.2");
+//! assert_ne!(with, none);
+//! assert_eq!(ems.channel_binding().unwrap().len(), 32);
+//!
+//! // Without the extended main secret the exporter refuses, unless the caller opts in.
+//! let classic = Tls12Exporter::<Sha256>::new(&master_secret, client_random, server_random, false);
+//! assert!(classic.export(b"EXPERIMENTAL demo", None, 32).is_err());
+//! assert!(classic.allow_without_extended_master_secret().export(b"EXPERIMENTAL demo", None, 32).is_ok());
+//!
+//! // `tls-server-end-point` is the hash of the leaf certificate's octets.
+//! let digest = tls_server_end_point(b"leaf certificate DER", CertSignatureHash::Sha256);
+//! assert_eq!(digest.len(), 32);
+//! ```
+
 use alloc::vec::Vec;
 use core::fmt;
 use core::marker::PhantomData;
