@@ -37,6 +37,14 @@ fn member_names(root_manifest: &str) -> Vec<String> {
         .collect()
 }
 
+/// First-party crates of the portfolio that live outside this repository, as `(package, path from a member directory)`.
+/// A non-core member may depend on them by `path` (the portfolio convention for sibling projects: a checkout next to
+/// this one); nothing else outside the workspace is allowed, and the core `tlskit` never may.
+const SIBLINGS: [(&str, &str); 2] = [
+    ("berkit", "../../berkit/crates/berkit"),
+    ("x509read", "../../berkit/crates/x509read"),
+];
+
 /// The workspace members are first-party only: a member's dependency entry must be a one-line inline table with a
 /// `path` to another workspace member (the core `tlskit` included) and none of `version`, `git`, `registry`, `branch`,
 /// `tag`, `rev`, `package`, `workspace`; the entry's name is that member's package name. Anything else fails: a
@@ -129,6 +137,9 @@ fn workspace_members_depend_only_on_members_by_path() {
         assert_eq!(name, m, "a member's directory and package name agree");
         packages.push(name.to_owned());
     }
+    // Declared first-party siblings outside this repository (see `SIBLINGS`): allowed for the non-core members only,
+    // because the core is checked by `manifest_declares_no_dependencies` and never reaches this list.
+    packages.extend(SIBLINGS.iter().map(|(n, _)| (*n).to_owned()));
     let allowed: Vec<&str> = packages.iter().map(String::as_str).collect();
     for m in &members {
         let text = std::fs::read_to_string(root().join(m).join("Cargo.toml")).unwrap();
@@ -147,6 +158,20 @@ fn workspace_members_depend_only_on_members_by_path() {
                 .and_then(|r| r.split('"').next())
                 .unwrap();
             let name = line.split('=').next().unwrap().trim();
+            if let Some((_, declared)) = SIBLINGS.iter().find(|(n, _)| *n == name) {
+                // The path is exactly the declared one. The sibling checkout may be absent (a fresh clone), when the
+                // crate cannot build either and there is no manifest to read.
+                assert_eq!(path, *declared, "{m}: `{name}` has an undeclared path");
+                if let Ok(target) =
+                    std::fs::read_to_string(root().join(m).join(path).join("Cargo.toml"))
+                {
+                    assert!(
+                        target.contains(&format!("name = \"{name}\"")),
+                        "{m}: `{name}` points at {path}, which is another package"
+                    );
+                }
+                continue;
+            }
             let target = std::fs::read_to_string(root().join(m).join(path).join("Cargo.toml"))
                 .unwrap_or_else(|e| panic!("{m}: path {path}: {e}"));
             assert!(
@@ -214,7 +239,7 @@ workspace=true"
             let p = e.path();
             let name = e.file_name().to_string_lossy().into_owned();
             if p.is_dir() {
-                if name != "target" && name != ".git" && name != "data" {
+                if name != "target" && !name.starts_with('.') && name != "data" {
                     stack.push(p);
                 }
             } else if p.extension().is_some_and(|x| x == "rs") {

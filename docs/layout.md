@@ -8,7 +8,7 @@ lists the first-party member crates; there is no third-party dependency anywhere
 |---|---|---|---|---|
 | `tlskit` | `.` (root: `src/`, `tests/`) | the sans-I/O core described below | no (`no_std` + `alloc`) | forbidden |
 | `tlskit-io` | `tlskit-io/` | operating-system entropy (`os`), `clock`, blocking TCP and UDP drivers; depends on `tlskit` by path (`docs/notes/tlskit-io.md`) | yes | only in `src/os.rs` |
-| `tlskit-der` | `tlskit-der/` | DER and PKCS codecs for the tools (placeholder until its rows land) | yes | forbidden |
+| `tlskit-der` | `tlskit-der/` | PEM (RFC 7468), SPKI and private-key loading into tlskit's key types, SHA-256 fingerprints and a display-only certificate summary, on top of the first-party `berkit` and `x509read` by sibling path (`docs/notes/tlskit-der.md`); not a validator | yes | forbidden |
 | `tlskit-cli` | `tlskit-cli/` | the `tlskit` command line (`connect`, `listen`, `dtls`, `probe`, `inspect`, `cert`) as a library plus the binary; depends on `tlskit`, `tlskit-io` and `tlskit-der` by path (`docs/notes/cli.md`) | yes | forbidden |
 
 Members keep their own `src/` and `tests/`; their tests are named in `ROADMAP.md` as `tlskit-io/tests/<module>::name`
@@ -114,6 +114,7 @@ kept in step with the directory:
 - `tls13.md`: the TLS 1.3 client engine (`tls13`): sources read, decisions, mutation checks.
 - `tls13-server.md`: the TLS 1.3 server role as a test peer (`tls13_server`): sources read, decisions, mutation checks.
 - `loopback.md`: server-side resumption of the test-peer servers and the loopback rows: sources read, decisions, mutation table.
+- `tlskit-der.md`: the member crate `tlskit-der`: PEM, key loading, SPKI and fingerprints and the display-only certificate summary on top of `berkit` and `x509read`; sources read, decisions, requests for the berkit owner, mutation record, sweeps.
 - `tlskit-io.md`: the member crate `tlskit-io`: operating-system entropy (`os`, the one `unsafe` module), the clock and the blocking TCP and UDP drivers; sources read, decisions, mutation checks.
 - `workspace.md`: the Cargo workspace: members, shared lints, the dependency and `unsafe` guards in `tests/smoke.rs`, CI, packaging.
 - `wycheproof.md`: Project Wycheproof vectors against the primitives (`tests/wycheproof.rs`).

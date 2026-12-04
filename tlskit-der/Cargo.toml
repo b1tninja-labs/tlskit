@@ -1,22 +1,19 @@
 [package]
 name = "tlskit-der"
 version = "0.1.0"
-edition = "2024"
-rust-version = "1.85"
+edition.workspace = true
+rust-version.workspace = true
 description = "PEM, key loading and certificate display for the tlskit tools, on top of berkit and x509read. Not a validator."
-license = "Apache-2.0"
-publish = false
+license.workspace = true
+publish.workspace = true
 
-# First-party sibling path dependencies only: no crates.io dependency of any kind.
+# First-party sibling path dependencies only, no crates.io dependency of any kind: `tlskit` is the core of this
+# workspace, `berkit` (BER and DER reader) and `x509read` (RFC 5280 certificate reader) are the portfolio's own
+# crates, a sibling checkout at ../../berkit (the portfolio convention; see docs/notes/tlskit-der.md).
 [dependencies]
 tlskit = { path = ".." }
 berkit = { path = "../../berkit/crates/berkit" }
 x509read = { path = "../../berkit/crates/x509read" }
 
-[lints.rust]
-unsafe_code = "forbid"
-missing_docs = "warn"
-
-[lints.clippy]
-all = { level = "warn", priority = -1 }
-pedantic = { level = "warn", priority = -1 }
+[lints]
+workspace = true
