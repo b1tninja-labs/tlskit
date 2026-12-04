@@ -1519,8 +1519,84 @@ fn client_handshake_ecdhe_gcm() {
 }
 
 #[test]
-#[ignore = "not implemented: server handshake"]
-fn server_handshake() {}
+fn server_handshake() {
+    // The message-level client engine against the real server engine (a test peer): every suite and group, the keys
+    // each side installs agree, and both Finished messages verify. The record-level and negative tests are in
+    // `tests/tls12_server.rs`.
+    use tlskit::tls12_server::{Credential, ServerConfig, ServerHandshake};
+    for (suite, name) in SUITES {
+        for group in [X25519, P256, P384] {
+            let mut cfg = cfg_named();
+            cfg.cipher_suites = vec![CipherSuite(suite)];
+            cfg.groups = vec![NamedGroup(group)];
+            let (mut client, ch) = Handshake::new(cfg, random(7)).unwrap();
+            let signer = if matches!(suite, 0xc02b | 0xc02c | 0xcca9) {
+                TestSigner::ecdsa_p256()
+            } else {
+                TestSigner::rsa()
+            };
+            let mut server = ServerHandshake::new(
+                ServerConfig::new(vec![Credential::ecdhe(chain(), Box::new(signer))]),
+                random(9),
+            )
+            .unwrap();
+            let flight: Vec<Vec<u8>> = server
+                .handle_handshake(&ch)
+                .unwrap()
+                .into_iter()
+                .map(|o| match o {
+                    Output::Handshake(m) => m,
+                    other => panic!("unexpected output {other:?}"),
+                })
+                .collect();
+            assert_eq!(flight.len(), 4, "{name}");
+            let mut auth = TestAuth::default();
+            let outs = deliver(&mut client, &flight, &mut auth).unwrap();
+            let mut client_msgs = Vec::new();
+            let mut client_write = None;
+            for o in outs {
+                match o {
+                    Output::Handshake(m) => client_msgs.push(m),
+                    Output::WriteKeys(k) => client_write = Some(k),
+                    Output::ChangeCipherSpec => {}
+                    other => panic!("unexpected output {other:?}"),
+                }
+            }
+            let client_write = client_write.unwrap();
+            assert_eq!(client_msgs.len(), 2, "ClientKeyExchange and Finished");
+            assert!(
+                server.handle_handshake(&client_msgs[0]).unwrap().is_empty(),
+                "{name}"
+            );
+            let mut outs = server.handle_change_cipher_spec(&[1]).unwrap();
+            let Output::ReadKeys(server_read) = outs.remove(0) else {
+                panic!("expected ReadKeys")
+            };
+            assert_eq!(server_read.key(), client_write.key(), "{name}");
+            assert_eq!(server_read.fixed_iv(), client_write.fixed_iv(), "{name}");
+            let outs = server.handle_handshake(&client_msgs[1]).unwrap();
+            let [
+                Output::ChangeCipherSpec,
+                Output::WriteKeys(server_write),
+                Output::Handshake(fin),
+                Output::Established,
+            ] = <[Output; 4]>::try_from(outs).unwrap_or_else(|_| panic!("server finish shape"))
+            else {
+                panic!("server finish shape")
+            };
+            let mut read = client.handle_change_cipher_spec(&[1]).unwrap();
+            let Output::ReadKeys(client_read) = read.remove(0) else {
+                panic!("expected ReadKeys")
+            };
+            assert_eq!(client_read.key(), server_write.key(), "{name}");
+            assert_eq!(client_read.fixed_iv(), server_write.fixed_iv(), "{name}");
+            let done = client.handle_handshake(&fin, &mut auth).unwrap();
+            assert!(matches!(done.as_slice(), [Output::Established]));
+            assert!(client.accepts_application_data() && server.accepts_application_data());
+            assert_eq!(auth.calls[0].chain, chain());
+        }
+    }
+}
 
 #[test]
 fn certificate_message_rules() {
