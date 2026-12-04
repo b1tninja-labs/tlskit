@@ -473,5 +473,6 @@ fn main() -> tlskit::Result<()> {
   offers AEAD ECDHE suites only (no CBC), and no DTLS 1.0 or 1.3.
 * **The server roles are test peers**, not hardened for internet exposure (decision D3): `tls13::Server` and
   `tls12_server::Server`.
-* **No interoperability claim.** The crate agrees with the specifications and with itself; no OpenSSL, rustls or
-  Schannel is in the test set.
+* **Interoperability is a one-off check, not a test.** The suite agrees with the specifications and with itself; no OpenSSL,
+  rustls or Schannel runs in `cargo test`. A loopback run against OpenSSL, Python ssl, Schannel and curl is recorded in
+  `docs/notes/interop.md`.
