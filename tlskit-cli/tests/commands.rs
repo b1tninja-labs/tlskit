@@ -529,19 +529,6 @@ fn inspect_command() {
         1
     );
     assert_eq!(run(&["inspect", "/no/such/file"], None).code, 4);
-    // Certificates through `cert`.
-    let r = run(&["cert", &data("p256.crt.pem")], None);
-    assert_eq!(r.code, 0, "{}", r.stderr);
-    assert!(
-        r.stdout.contains("p256.example.test")
-            && r.stdout.contains("pin:      sha256:")
-            && r.stdout.contains("display only"),
-        "{}",
-        r.stdout
-    );
-    let r = run(&["cert", &data("p256.crt.pem"), "--json"], None);
-    let j = parse_json(r.stdout.trim()).unwrap();
-    assert_eq!(j.get("event").and_then(|e| e.str()), Some("cert"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -679,4 +666,36 @@ fn keylog_command() {
     assert_eq!(r.code, 0);
     assert!(!none.exists());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cert_command() {
+    let r = run(&["cert", &data("p256.crt.pem")], None);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert!(
+        r.stdout.contains("p256.example.test")
+            && r.stdout.contains("pin:      sha256:")
+            && r.stdout.contains("display only"),
+        "{}",
+        r.stdout
+    );
+    let r = run(&["cert", &data("p256.crt.pem"), "--json"], None);
+    let j = parse_json(r.stdout.trim()).unwrap();
+    assert_eq!(j.get("event").and_then(|e| e.str()), Some("cert"));
+    // Every certificate of a chain file is shown; a file that is no certificate is an error, a missing one an I/O error.
+    let chain = format!("{}{}", std::fs::read_to_string(data("p256.crt.pem")).unwrap(), std::fs::read_to_string(data("p384.crt.pem")).unwrap());
+    let r = run(&["cert", "-"], Some(chain.as_bytes()));
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert!(r.stdout.contains("[0]") && r.stdout.contains("[1]") && r.stdout.contains("p384.example.test"), "{}", r.stdout);
+    let r = run(&["cert", "-"], Some(b"-----BEGIN PRIVATE KEY-----
+AAAA
+-----END PRIVATE KEY-----
+"));
+    assert_eq!(r.code, 1, "{}", r.stderr);
+    assert_eq!(run(&["cert", "/no/such/file"], None).code, 4);
+    // The pin it prints is the pin `connect` accepts.
+    let l = Listener::p256(&[]);
+    let pin = support::pin_of("p256.crt.pem", false);
+    let r = run(&["connect", &l.target(), "--pin", &pin, "--send", "x", "--idle", "100"], None);
+    assert_eq!(r.code, 0, "{}", r.stderr);
 }

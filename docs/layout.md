@@ -9,7 +9,7 @@ lists the first-party member crates; there is no third-party dependency anywhere
 | `tlskit` | `.` (root: `src/`, `tests/`) | the sans-I/O core described below | no (`no_std` + `alloc`) | forbidden |
 | `tlskit-io` | `tlskit-io/` | operating-system entropy (`os`), `clock`, blocking TCP and UDP drivers; depends on `tlskit` by path (`docs/notes/tlskit-io.md`) | yes | only in `src/os.rs` |
 | `tlskit-der` | `tlskit-der/` | DER and PKCS codecs for the tools (placeholder until its rows land) | yes | forbidden |
-| `tlskit-cli` | `tlskit-cli/` | the `tlskit` command line (placeholder until its rows land) | yes | forbidden |
+| `tlskit-cli` | `tlskit-cli/` | the `tlskit` command line (`connect`, `listen`, `dtls`, `probe`, `inspect`, `cert`) as a library plus the binary; depends on `tlskit`, `tlskit-io` and `tlskit-der` by path (`docs/notes/cli.md`) | yes | forbidden |
 
 Members keep their own `src/` and `tests/`; their tests are named in `ROADMAP.md` as `tlskit-io/tests/<module>::name`
 (`tests/roadmap_rows.rs`). The rest of this file describes the core.
@@ -77,6 +77,7 @@ kept in step with the directory:
 - `audit-rsa.md`: the audit of `rsa` and `bignum` against RFC 8017 and the mutation results (`tests/audit_rsa.rs`).
 - `c2sp-survey.md`: research on C2SP material that could be added to `primarysource`; no code.
 - `cbc12.md`: the TLS 1.2 CBC-HMAC suites in the client (`tls12`, `tests/tls12_cbc.rs`).
+- `cli.md`: the `tlskit` command line: design, flags, trust, exit codes, JSON, key log, session file, the core accessors it needed, the manual interop runs (`tlskit-cli/`).
 - `dtls.md`: the DTLS 1.2 client engine over datagrams (`dtls`): what was read, decisions, what the engine does.
 - `dtls-cookie.md`: the DTLS 1.2 stateless cookie exchange (`dtls_cookie`).
 - `dtls-server.md`: the DTLS 1.2 server test peer (`dtls_server`).

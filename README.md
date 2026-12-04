@@ -43,6 +43,12 @@ the library.
 
 The crate is not published (`publish = false`).
 
+## Command line
+
+`cargo build --workspace` builds `tlskit` (workspace member `tlskit-cli`): `connect`, `listen`, `dtls connect|listen`, `probe`,
+`inspect` and `cert`, with a readable report, `--json`, pinned or `--insecure` trust (no trust store yet), `--keylog`,
+`--session-file`, and fixed exit codes. See `docs/usage.md` section 10 and `docs/notes/cli.md`.
+
 ## Modules
 
 | Layer | Modules |

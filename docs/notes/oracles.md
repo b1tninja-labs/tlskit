@@ -50,3 +50,11 @@ independent published source for the UNVERIFIED SOURCE McGrew-Viega cases above.
 crate on loopback by a harness kept outside the repository. No captured flight, key or certificate was committed and no value from
 those tools is used by any test: there was no defect to reproduce, so no replay vector exists. If one is ever added from a real-implementation
 capture, it belongs in this file with its provenance.
+
+## The command line (`tlskit-cli`, 2026-12-04)
+
+`tlskit-cli/tests/data/*.pem` are copies of the `tlskit-der` fixtures (self-signed P-256, P-384 and RSA-2048 leaves and
+their PKCS#8, PKCS#1 and SEC1 keys, made with OpenSSL once, outside the repository; see the `tlskit-der` notes). The
+manual interop runs of `docs/notes/cli.md` (Git for Windows OpenSSL 3.5.6 `s_server`/`s_client`, Python 3.14 `ssl`) are one-off
+checks of agreement with another implementation; none is run by `cargo test` and no value from them is a vector.
+
