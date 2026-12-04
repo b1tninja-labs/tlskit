@@ -56,6 +56,7 @@ of the library), `docs/sources.md` (the specification spine), `docs/msrv.md`, `C
 kept in step with the directory:
 
 - `aead.md`: AES, CBC, GCM, ChaCha20-Poly1305 and the `Aead` trait (`aes`, `cbc`, `gcm`, `chacha`, `aead`).
+- `assurance.md`: the scheduled mutation, coverage, Miri and release/timing workflows (`.github/workflows/assurance-*.yml`); no code.
 - `audit-aead.md`: the mutation audit of `aes`, `cbc`, `gcm`, `chacha` and `aead`, mutant to test (`tests/audit_aead.rs`).
 - `audit-ec.md`: the mutation audit of the EC modules (`x25519`, `p256`, `p384`, `ecdsa`; `tests/audit_ec.rs`).
 - `audit-hash.md`: the mutation audit of `hash`, `sha1`, `sha2`, `hmac`, `hkdf`, `prf` and `ct` (`tests/audit_hash.rs`).
