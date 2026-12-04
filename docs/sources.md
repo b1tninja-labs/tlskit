@@ -171,7 +171,6 @@ FIPS 197 (sha256 `2e94fd7b8805c45b353ff45841c6f9cd931e6cf7a76be20e787e6463ba999b
   obsolete RFC 6347 text. RFC 5246 §7.4.1.2 (obsolete by RFC 9846) for the ClientHello extensions tail.
 - RFC 6347 has 9 reported errata and none verified; the ClientHello grammar omits extensions (eid 3917) and the
   HelloVerifyRequest version rule contradicts itself (eid 4103). Not read: §4.2.2, §4.2.4, §4.1.
-=======
 ## Resumption (`resume`, 2026-12-04)
 
 - Read through `rfc_read` and cited with `rfc_cite`: RFC 9846 §4.3.9, §4.3.11 (with §4.3.11.1 and §4.3.11.2), §4.5.3,
