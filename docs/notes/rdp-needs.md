@@ -52,6 +52,29 @@ N10 caller alerts; N11 EOF event; N12 HelloRequest; N13 randomness seam; N14 arb
 The rows are `[open]` stubs. No code was written, so no mutation test applies yet; when a row is filled in, the
 mutation (break, watch fail, revert) is recorded here.
 
+### Rows built by the `api-events` branch (N1, N2, N10, N11, N12)
+
+Protocol text read through `rfc_read` for this work: RFC 5246 section 7.4.1.1 (HelloRequest: may be sent at any time;
+ignored by the client when it is currently negotiating; MAY be ignored otherwise or answered with `no_renegotiation`;
+never in the message hashes), `cite: RFC 5246 section 7.4.1.1`, status obsolete by RFC 9846 (confirmed with
+`rfc_info`). Not read: RFC 5246 section 7.2.2 text for the alert code 100 (the existing code already used
+`Unknown(100)`; the value is **unverified** by this branch), [MS-TLSP] note 16 (taken from the table above). RFC 9846
+was not read for "no HelloRequest in TLS 1.3": that is stated from the absence of the type in the engine's dispatch,
+**unverified** against the RFC text.
+
+Choice made: the policy applies in every state including mid-handshake (the row says so), which differs from RFC 5246
+section 7.4.1.1 paragraph 5 (ignore while negotiating); `Ignore` gives that behaviour.
+
+Mutation checks (break, watch `rdp_needs::<test>` fail, revert):
+
+| Test | Mutation |
+|---|---|
+| peer_certificate_chain_after_handshake | tls12 stores an empty chain; tls13 clears the chain in `on_finished` (it did, and the first run of the test failed on it: removed) |
+| authentication_can_be_deferred | `Defer` treated as Accept in tls12; tls13 resolve without adding CertificateVerify to the transcript |
+| caller_can_send_fatal_alert | `abort_with_alert` does nothing (tls12, tls13) |
+| eof_without_close_notify_is_reported | tls13 `transport_closed` raises no event; tls12 forgets that the peer's close_notify arrived |
+| hello_request_is_refused_not_ignored | default policy `Ignore`; refusal only after the handshake |
+
 ## Records and flights (rows N3, N4, N14), built 2026-12-04
 
 Sources: RFC 5246 section 6.2.1 paragraph 9 and RFC 9846 section 5.1 paragraph 6, seen as `rfc_search` snippets (zero-length

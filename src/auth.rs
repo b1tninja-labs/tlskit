@@ -58,6 +58,14 @@ pub enum Verdict {
     /// Not acceptable; the engine sends this alert (`bad_certificate`, `unknown_ca`, `certificate_expired`,
     /// `decrypt_error` for a bad signature, and the rest) and ends the handshake.
     Reject(Alert),
+    /// No decision yet (a prompt for a self-signed certificate cannot block a sans-I/O core). The engine stops at
+    /// the certificate decision, sends no further handshake octets, raises its `AuthenticationNeeded` event and
+    /// resumes when the caller answers with `resolve_authentication`, passing [`Verdict::Accept`] or
+    /// [`Verdict::Reject`]. The Authenticator saw the whole [`ServerAuth`] in this call, so it keeps whatever
+    /// copy it needs (the signature check included); the chain is also available from the client's
+    /// `peer_certificates`. Not available for TLS 1.2 RSA key transport, whose method returns a key or an alert
+    /// at once.
+    Defer,
 }
 
 /// The caller's trust decision for a server. Implemented by the caller; the crate never supplies a default.

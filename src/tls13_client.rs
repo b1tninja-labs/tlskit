@@ -11,7 +11,7 @@
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
-use crate::auth::Authenticator;
+use crate::auth::{Authenticator, Verdict};
 use crate::error::{Alert, Error, Result};
 use crate::record::{ContentType, HandshakeBuffer, Tls13Receiver, Tls13Sender, Tls13Suite};
 use crate::resume::SessionStore;
@@ -28,6 +28,14 @@ pub enum Event {
     PeerClosed,
     /// The peer sent a fatal alert; the connection is over and nothing was sent in answer.
     AlertReceived(Alert),
+    /// The Authenticator answered `Verdict::Defer`: the engine waits, sending nothing, until the caller calls
+    /// `Client::resolve_authentication` or `Client::abort_with_alert`.
+    AuthenticationNeeded,
+    /// The transport ended (see `Client::transport_closed`) without the peer's `close_notify`: never a clean
+    /// close, because the stream may have been cut short.
+    TruncatedClose,
+    /// A fatal alert was queued for the peer, by a local failure or by `Client::abort_with_alert`.
+    AlertSent(Alert),
 }
 
 impl core::fmt::Debug for Event {
@@ -64,6 +72,7 @@ pub struct Client<A: Authenticator> {
     stage: Stage,
     complete: bool,
     dead: bool,
+    transport_ended: bool,
 }
 
 impl<A: Authenticator> core::fmt::Debug for Client<A> {
@@ -111,6 +120,7 @@ impl<A: Authenticator> Client<A> {
             stage: Stage::Start,
             complete: false,
             dead: false,
+            transport_ended: false,
         };
         c.pump()?;
         c.end_flight();
@@ -247,6 +257,10 @@ impl<A: Authenticator> Client<A> {
                 self.input.clear();
                 return Ok(());
             }
+            if self.hs.awaiting_authentication() {
+                // Records wait in `input` until the verdict arrives; nothing more is parsed or sent.
+                return Ok(());
+            }
             let (rec, used) = match self.rx.read(&self.input) {
                 Ok(x) => x,
                 Err(Error::Truncated) => return Ok(()),
@@ -300,7 +314,15 @@ impl<A: Authenticator> Client<A> {
             self.abort(a)?;
             return Err(Error::Alert(a));
         }
+        self.drain_messages()
+    }
+
+    /// Feeds the buffered handshake messages to the engine, stopping when a verdict is pending.
+    fn drain_messages(&mut self) -> Result<()> {
         loop {
+            if self.hs.awaiting_authentication() {
+                return Ok(());
+            }
             let m = match self.hb.next_message() {
                 Ok(Some(m)) => m,
                 Ok(None) => return Ok(()),
@@ -311,6 +333,9 @@ impl<A: Authenticator> Client<A> {
             };
             let r = self.hs.handle_message(&m.encoded);
             self.pump()?;
+            if r.is_ok() && self.hs.awaiting_authentication() {
+                self.events.push_back(Event::AuthenticationNeeded);
+            }
             if let Err(e) = r {
                 self.dead = true;
                 return Err(e);
@@ -408,6 +433,7 @@ impl<A: Authenticator> Client<A> {
                         .write(ContentType::Alert, &[level, a.to_u8()], &mut self.output)?;
                     if !a.is_closure() {
                         self.dead = true;
+                        self.events.push_back(Event::AlertSent(a));
                     }
                 }
             }
@@ -446,6 +472,68 @@ impl<A: Authenticator> Client<A> {
             .write(ContentType::ApplicationData, data, &mut self.output);
         self.end_flight();
         r
+    }
+
+    /// The server's certificate chain exactly as the Authenticator saw it (opaque DER, leaf first), for the
+    /// caller to pin, or to take the leaf's `SubjectPublicKey` from. Empty before the Certificate message.
+    #[must_use]
+    pub fn peer_certificates(&self) -> &[Vec<u8>] {
+        self.hs.peer_certificates()
+    }
+
+    /// Answers [`Event::AuthenticationNeeded`]: `Accept` resumes the handshake with the records held back,
+    /// `Reject(alert)` sends that fatal alert and ends the connection.
+    ///
+    /// # Errors
+    ///
+    /// `Error::Invalid` when no verdict is pending or `verdict` is `Defer`; `Error::Alert(alert)` for a rejection
+    /// (the alert record is in [`Client::take_output`]); otherwise whatever the held-back records cause.
+    pub fn resolve_authentication(&mut self, verdict: Verdict) -> Result<()> {
+        if self.dead {
+            return Err(Error::Invalid("connection is closed"));
+        }
+        match self.hs.resolve_authentication(verdict) {
+            Ok(()) => {}
+            Err(Error::Alert(a)) => {
+                self.pump()?;
+                self.dead = true;
+                return Err(Error::Alert(a));
+            }
+            Err(e) => return Err(e),
+        }
+        self.drain_messages()?;
+        self.handle_input(&[])
+    }
+
+    /// Ends the connection with a fatal `alert` of the caller's choosing (CredSSP reports `access_denied` and the
+    /// certificate alerts this way): the alert record is queued in [`Client::take_output`], [`Event::AlertSent`] is
+    /// raised, the secrets are forgotten and every further call fails.
+    ///
+    /// # Errors
+    ///
+    /// `Error::Invalid` when the connection is already over or `alert` is a closure alert (use [`Client::close`]).
+    pub fn abort_with_alert(&mut self, alert: Alert) -> Result<()> {
+        if self.dead {
+            return Err(Error::Invalid("connection is closed"));
+        }
+        if alert.is_closure() {
+            return Err(Error::Invalid("a closure alert is not a fatal alert"));
+        }
+        self.abort(alert)
+    }
+
+    /// Tells the engine the transport ended (end of stream, reset, timeout). Unless the peer's `close_notify` was
+    /// already received this raises [`Event::TruncatedClose`], once; it is never reported as a clean close. The
+    /// connection is over afterwards and nothing is sent.
+    pub fn transport_closed(&mut self) {
+        if self.transport_ended || self.hs.peer_closed() {
+            return;
+        }
+        self.transport_ended = true;
+        self.hs.transport_lost();
+        self.dead = true;
+        self.input.clear();
+        self.events.push_back(Event::TruncatedClose);
     }
 
     /// Closes the write side with `close_notify`.

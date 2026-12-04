@@ -56,6 +56,7 @@ use crate::record::{
 };
 use crate::rsa::RsaPublicKey;
 use crate::sha2::{Sha256, Sha384};
+pub use crate::tls12_events::HelloRequestPolicy;
 use crate::tls12_msg::{
     self as msg, Bulk, CipherSuite, ClientHelloParams, KeyExchange, NamedGroup, PrfHash,
     SuiteParams, extension_type, handshake_type,
@@ -309,6 +310,8 @@ pub struct Handshake {
     read_keys: Option<TrafficKeys>,
     expected_server_finished: Vec<u8>,
     pending_alert: Option<Alert>,
+    hello_request: HelloRequestPolicy,
+    auth_pending: bool,
 }
 
 impl core::fmt::Debug for Handshake {
@@ -500,6 +503,8 @@ impl Handshake {
             read_keys: None,
             expected_server_finished: Vec::new(),
             pending_alert: None,
+            hello_request: HelloRequestPolicy::default(),
+            auth_pending: false,
         };
         Ok((engine, hello))
     }
@@ -543,7 +548,50 @@ impl Handshake {
         self.pending_alert.take()
     }
 
+    /// The server's certificate chain as the Authenticator saw it (opaque DER, leaf first); empty until the
+    /// `Certificate` message was accepted. The crate parses none of it.
+    #[must_use]
+    pub fn peer_certificates(&self) -> &[Vec<u8>] {
+        &self.certificates
+    }
+
+    /// True while an [`Authenticator`] verdict of [`Verdict::Defer`] is unanswered.
+    #[must_use]
+    pub const fn awaiting_authentication(&self) -> bool {
+        self.auth_pending
+    }
+
+    /// Sets how a server `HelloRequest` is answered (default [`HelloRequestPolicy::RefuseWithNoRenegotiation`]).
+    pub fn set_hello_request_policy(&mut self, policy: HelloRequestPolicy) {
+        self.hello_request = policy;
+    }
+
+    /// Supplies the verdict an Authenticator deferred. Until it is supplied the engine takes no handshake message.
+    ///
+    /// # Errors
+    ///
+    /// `Error::Invalid` when no verdict is pending or `verdict` is [`Verdict::Defer`] again; `Error::Alert` when
+    /// the verdict is a rejection (the engine is failed and the alert is available from [`Handshake::take_alert`]).
+    pub fn resolve_authentication(&mut self, verdict: Verdict) -> Result<()> {
+        if !self.auth_pending {
+            return Err(Error::Invalid("no authentication verdict is pending"));
+        }
+        match verdict {
+            Verdict::Accept => {
+                self.auth_pending = false;
+                Ok(())
+            }
+            Verdict::Reject(alert) => {
+                self.auth_pending = false;
+                self.abort(alert);
+                Err(Error::Alert(alert))
+            }
+            Verdict::Defer => Err(Error::Invalid("the verdict is still deferred")),
+        }
+    }
+
     fn abort(&mut self, alert: Alert) {
+        self.auth_pending = false;
         self.state = State::Failed;
         self.pending_alert = Some(alert);
         self.forget();
@@ -686,17 +734,24 @@ impl Handshake {
     fn on_handshake(&mut self, message: &[u8], auth: &mut dyn Authenticator) -> Step<Vec<Output>> {
         let (t, body) = dec(msg::split_handshake(message))?;
         if t == handshake_type::HELLO_REQUEST {
-            // Not hashed, ignored during a handshake, refused politely afterwards (RFC 5246 section 7.4.1.1).
+            // Never hashed, never renegotiated; answered by policy in every state (RFC 5246 section 7.4.1.1).
             if !body.is_empty() {
                 return fail(Alert::DecodeError, "HelloRequest has a body");
             }
-            if self.state == State::Established {
+            let live = !matches!(self.state, State::Closing | State::Closed | State::Failed);
+            if live && self.hello_request == HelloRequestPolicy::RefuseWithNoRenegotiation {
                 return Ok(vec![Output::Alert {
                     fatal: false,
                     alert: Alert::Unknown(100),
                 }]);
             }
             return Ok(Vec::new());
+        }
+        if self.auth_pending {
+            return fail(
+                Alert::UnexpectedMessage,
+                "handshake message while the authentication verdict is pending",
+            );
         }
         match (self.state, t) {
             (State::WaitServerHello, handshake_type::SERVER_HELLO) => {
@@ -869,6 +924,7 @@ impl Handshake {
         let Some((_, params)) = self.suite else {
             return fail(Alert::InternalError, "no suite");
         };
+        self.certificates = certs.iter().map(|c| c.to_vec()).collect();
         if params.kx == KeyExchange::Rsa {
             match auth.authenticate_rsa_key_transport(self.server_name.as_deref(), &certs) {
                 Ok(key) => self.rsa_key = Some(key),
@@ -881,7 +937,6 @@ impl Handshake {
             }
             self.state = State::WaitCertificateRequestOrDone;
         } else {
-            self.certificates = certs.iter().map(|c| c.to_vec()).collect();
             self.state = State::WaitServerKeyExchange;
         }
         Ok(())
@@ -950,11 +1005,16 @@ impl Handshake {
             signed_content: &signed,
             signature: ske.signature,
         });
-        if let Verdict::Reject(alert) = verdict {
-            return Err(Fail {
-                alert,
-                error: Error::Alert(alert),
-            });
+        match verdict {
+            Verdict::Accept => {}
+            Verdict::Reject(alert) => {
+                return Err(Fail {
+                    alert,
+                    error: Error::Alert(alert),
+                });
+            }
+            // Decided later: the Client stops feeding messages until `resolve_authentication`.
+            Verdict::Defer => self.auth_pending = true,
         }
         self.share = Some(share);
         self.state = State::WaitCertificateRequestOrDone;
@@ -1154,6 +1214,16 @@ pub enum Event {
     ApplicationData(Vec<u8>),
     /// The server's `close_notify` arrived (answered if we had not closed first): the connection is over.
     Closed,
+    /// The Authenticator answered [`Verdict::Defer`]: the engine waits, sending nothing, until the caller calls
+    /// [`Client::resolve_authentication`] or [`Client::abort_with_alert`].
+    AuthenticationNeeded,
+    /// The transport ended (see [`Client::transport_closed`]) without a `close_notify` from the server: the stream
+    /// may have been cut short, so this is never a clean close.
+    TruncatedClose,
+    /// The server sent a fatal (or otherwise connection-ending) alert; nothing is sent in answer.
+    AlertReceived(Alert),
+    /// A fatal alert, or the `no_renegotiation` refusal of a `HelloRequest`, was queued for the server.
+    AlertSent(Alert),
 }
 
 impl core::fmt::Debug for Event {
@@ -1222,6 +1292,8 @@ pub struct Client<A: Authenticator> {
     flights: VecDeque<usize>,
     events: VecDeque<Event>,
     dead: bool,
+    peer_closed: bool,
+    transport_ended: bool,
 }
 
 impl<A: Authenticator> core::fmt::Debug for Client<A> {
@@ -1253,6 +1325,8 @@ impl<A: Authenticator> Client<A> {
             flights: VecDeque::new(),
             events: VecDeque::new(),
             dead: false,
+            peer_closed: false,
+            transport_ended: false,
         };
         c.tx.write(ContentType::Handshake, &hello, &mut c.output)?;
         c.end_flight();
@@ -1335,6 +1409,10 @@ impl<A: Authenticator> Client<A> {
                 self.input.clear();
                 return Ok(());
             }
+            if self.hs.awaiting_authentication() {
+                // Octets wait in `input` until the verdict arrives; nothing more is parsed or sent.
+                return Ok(());
+            }
             match self.rx.read(&self.input) {
                 Err(Error::Truncated) => return Ok(()),
                 Err(e) => return Err(self.fail(e, None)),
@@ -1388,6 +1466,72 @@ impl<A: Authenticator> Client<A> {
         r
     }
 
+    /// The server's certificate chain exactly as the Authenticator saw it (opaque DER, leaf first), for the
+    /// caller to pin, or to take the leaf's `SubjectPublicKey` from. Empty before the `Certificate` message.
+    #[must_use]
+    pub fn peer_certificates(&self) -> &[Vec<u8>] {
+        self.hs.peer_certificates()
+    }
+
+    /// Sets how a server `HelloRequest` is answered (default: refuse with `no_renegotiation`).
+    pub fn set_hello_request_policy(&mut self, policy: HelloRequestPolicy) {
+        self.hs.set_hello_request_policy(policy);
+    }
+
+    /// Answers [`Event::AuthenticationNeeded`]: `Accept` resumes the handshake with the octets that were held back,
+    /// `Reject(alert)` queues that fatal alert and ends the connection.
+    ///
+    /// # Errors
+    ///
+    /// `Error::Invalid` when no verdict is pending or `verdict` is `Defer`; for a rejection `Error::Alert(alert)`
+    /// (the alert is in [`Client::take_output`]); otherwise whatever the held-back octets cause.
+    pub fn resolve_authentication(&mut self, verdict: Verdict) -> Result<()> {
+        if self.dead {
+            return Err(Error::Invalid("connection is closed"));
+        }
+        match self.hs.resolve_authentication(verdict) {
+            Ok(()) => {}
+            Err(e @ Error::Alert(a)) => return Err(self.fail(e, Some(a))),
+            Err(e) => return Err(e),
+        }
+        if let Err(e) = self.drain_messages() {
+            return Err(self.fail(e, None));
+        }
+        self.handle_input(&[])
+    }
+
+    /// Ends the connection with a fatal `alert` of the caller's choosing (`CredSSP` reports `access_denied`,
+    /// `bad_certificate`, `certificate_expired` and `unknown_ca` this way): the alert is queued in
+    /// [`Client::take_output`], [`Event::AlertSent`] is raised, the keys are forgotten and every further call fails.
+    ///
+    /// # Errors
+    ///
+    /// `Error::Invalid` when the connection is already over or `alert` is a closure alert (use [`Client::close`]).
+    pub fn abort_with_alert(&mut self, alert: Alert) -> Result<()> {
+        if self.is_closed() {
+            return Err(Error::Invalid("connection is closed"));
+        }
+        if alert.is_closure() {
+            return Err(Error::Invalid("a closure alert is not a fatal alert"));
+        }
+        self.fail(Error::Alert(alert), Some(alert));
+        Ok(())
+    }
+
+    /// Tells the engine the transport ended (end of stream, reset, timeout). Unless the server's `close_notify`
+    /// was already received this raises [`Event::TruncatedClose`], once: an end without `close_notify` can be a
+    /// truncation attack and is never reported as a clean close. The connection is over afterwards.
+    pub fn transport_closed(&mut self) {
+        if self.transport_ended || self.peer_closed {
+            return;
+        }
+        self.transport_ended = true;
+        self.hs.fail_with(Alert::InternalError);
+        self.dead = true;
+        self.input.clear();
+        self.events.push_back(Event::TruncatedClose);
+    }
+
     fn fail(&mut self, e: Error, engine_alert: Option<Alert>) -> Error {
         if !self.dead {
             let alert = engine_alert
@@ -1403,6 +1547,7 @@ impl<A: Authenticator> Client<A> {
                 &alert_body(true, alert),
                 &mut self.output,
             );
+            self.events.push_back(Event::AlertSent(alert));
         }
         self.dead = true;
         self.input.clear();
@@ -1414,11 +1559,7 @@ impl<A: Authenticator> Client<A> {
         match rec.content_type {
             ContentType::Handshake => {
                 self.reassembly.push(&rec.data)?;
-                while let Some(m) = self.reassembly.next_message()? {
-                    let outs = self.engine(|hs, auth| hs.handle_handshake(&m.encoded, auth))?;
-                    self.apply(outs)?;
-                }
-                Ok(())
+                self.drain_messages()
             }
             ContentType::ChangeCipherSpec => {
                 let outs = self.engine(|hs, _| hs.handle_change_cipher_spec(&rec.data))?;
@@ -1438,6 +1579,21 @@ impl<A: Authenticator> Client<A> {
         }
     }
 
+    /// Feeds the buffered handshake messages to the engine, stopping when a verdict is pending.
+    fn drain_messages(&mut self) -> Result<()> {
+        while !self.hs.awaiting_authentication() {
+            let Some(m) = self.reassembly.next_message()? else {
+                break;
+            };
+            let outs = self.engine(|hs, auth| hs.handle_handshake(&m.encoded, auth))?;
+            self.apply(outs)?;
+            if self.hs.awaiting_authentication() {
+                self.events.push_back(Event::AuthenticationNeeded);
+            }
+        }
+        Ok(())
+    }
+
     /// Runs an engine call; on failure the engine's alert is queued here and the error is passed up as is.
     fn engine(
         &mut self,
@@ -1451,6 +1607,9 @@ impl<A: Authenticator> Client<A> {
                     // A fatal alert from the peer: nothing to send back.
                     self.dead = true;
                     self.input.clear();
+                    if let Error::Alert(a) = e {
+                        self.events.push_back(Event::AlertReceived(a));
+                    }
                     return Err(e);
                 }
                 Err(self.fail(e, alert))
@@ -1480,9 +1639,15 @@ impl<A: Authenticator> Client<A> {
                         &alert_body(fatal, alert),
                         &mut self.output,
                     )?;
+                    if alert != Alert::CloseNotify {
+                        self.events.push_back(Event::AlertSent(alert));
+                    }
                 }
                 Output::Established => self.events.push_back(Event::HandshakeComplete),
-                Output::Closed => self.events.push_back(Event::Closed),
+                Output::Closed => {
+                    self.peer_closed = true;
+                    self.events.push_back(Event::Closed);
+                }
             }
         }
         Ok(())

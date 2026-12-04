@@ -1,8 +1,8 @@
 # How `rdpkit` drives `tlskit`
 
-Status: a requirements note written before the engines exist. Method and cite lines: `docs/notes/rdp-needs.md`. Type and
-method names below are **proposed** (the engines are being built in parallel); the rows in `ROADMAP.md` section M9 are
-the binding part. Rows `[open]` there are the API requirements `tlskit` does not yet meet.
+Status: a requirements note written before the engines exist. Method and cite lines: `docs/notes/rdp-needs.md`. Names
+below that carry a row marked `[ok]` in `ROADMAP.md` section M9 are the real API (`tls12::Client` and `tls13::Client`);
+the others are still **proposed**. The rows in section M9 are the binding part. Rows `[open]` there are the API requirements `tlskit` does not yet meet.
 
 ## 1. What RDP asks of the TLS layer, in one paragraph
 
@@ -21,12 +21,17 @@ Windows 10 clients and Server 2016 and later.
     let mut tls = Client::new(config, rng)?;            // config: offer policy (row offer_policy_is_caller_supplied)
     loop {
         for octets in tls.take_output() { socket.write(octets) }   // one buffer per flight (client_final_flight_is_one_buffer)
-        match tls.event() {                              // None when it needs input
-            Event::NeedAuthentication => ...             // Authenticator verdict (section 4)
-            Event::HandshakeComplete => break,
-            Event::Alert(a) | Event::Closed { clean } => ...
+        match tls.poll_event() {                         // None when it needs input
+            Some(Event::AuthenticationNeeded) => ...     // deferred verdict (section 4); answer with
+                                                         // tls.resolve_authentication(Verdict) or
+                                                         // tls.abort_with_alert(Alert::AccessDenied)
+            Some(Event::HandshakeComplete) => break,
+            Some(Event::AlertReceived(a) | Event::AlertSent(a)) => ...
+            Some(Event::Closed | Event::PeerClosed) => ...       // close_notify seen (1.2 / 1.3 spelling)
+            Some(Event::TruncatedClose) => ...           // from tls.transport_closed(), never a clean close
             None => tls.handle_input(&socket.read()?)?,  // any slicing (input_split_at_every_octet)
         }
+    // socket EOF or reset: tls.transport_closed()      (row eof_without_close_notify_is_reported)
     }
     tls.write(&tsrequest_der)?;                          // one write, one record (one_write_is_one_record)
     let plain = tls.read();                              // decrypted octets, in order
@@ -56,7 +61,14 @@ single `write`; the Windows server needs each in one unfragmented TLS record ([M
   caller must be able to send one (`caller_can_send_fatal_alert`) and see any received one. 21 (decryption_failed) is
   not a TLS 1.2 alert; it must arrive as `Alert::Unknown(21)`, not as a decode error.
 - Windows can fail to send alerts and drops connections; an end of stream without close_notify is a separate event
-  (`eof_without_close_notify_is_reported`). A HelloRequest is refused, not ignored (`hello_request_is_refused_not_ignored`).
+  (`eof_without_close_notify_is_reported`). A HelloRequest is refused, not ignored
+  (`hello_request_is_refused_not_ignored`): `tls12::Client::set_hello_request_policy(HelloRequestPolicy::Ignore |
+  RefuseWithNoRenegotiation)`, default refuse (a warning `no_renegotiation`, 100), applied in every state including
+  the middle of a handshake; the message is never hashed. TLS 1.3 has no HelloRequest (renegotiation is gone), so
+  there is no policy there and a handshake message of type 0 is `unexpected_message`.
+- Alerts and endings, both versions: `abort_with_alert(Alert)` (fatal alerts only; closure alerts are `close()`),
+  `Event::AlertSent` / `Event::AlertReceived` (TLS 1.2 gained the latter), and `transport_closed()`, which raises
+  `Event::TruncatedClose` unless the peer's close_notify was already received.
 
 ## 4. The Authenticator contract for RDP
 
@@ -65,14 +77,21 @@ signed content and the signature; the crate parses no X.509 (D8). What RDP needs
 
 1. **Windows RDP certificates are usually self-signed or from a private CA** ([MS-CSSP] 3.1.5 and note 24: trusted-CA or
    self-signed). `rdpkit`'s `X509Trust` (`Refuse`, `AcceptUnverified`, `Anchors`) therefore becomes the Authenticator.
-   A prompt cannot block a sans-I/O core, so the verdict can be deferred (`authentication_can_be_deferred`).
+   A prompt cannot block a sans-I/O core, so the verdict can be deferred (`authentication_can_be_deferred`): the
+   Authenticator returns `Verdict::Defer` (an additive variant; existing Authenticators are unchanged), the client
+   stops, sends nothing and raises `Event::AuthenticationNeeded`, and the caller answers with
+   `Client::resolve_authentication(Verdict::Accept | Verdict::Reject(alert))` or abandons the connection with
+   `Client::abort_with_alert`. Octets that arrive meanwhile are held, not parsed. The Authenticator saw the whole
+   `ServerAuth` in the call that deferred, so it keeps the copy it needs (and checks the signature at that point);
+   the chain is also in `Client::peer_certificates()`. TLS 1.2 RSA key transport cannot be deferred (its method
+   returns a key or an alert at once).
    `AcceptUnverified` still has to verify the CertificateVerify or ServerKeyExchange signature against the leaf's key,
    which the `rsa` and `ecdsa` modules provide.
 2. **The chain may be the leaf alone**: Windows omits the root ([MS-TLSP] 2.2.4 note 15) and sets no key-usage
    requirement (note 14).
 3. **The leaf's SubjectPublicKey for CredSSP.** v5 and v6 hash the ASN.1 `SubjectPublicKey` of the certificate that was
    used in the handshake with a 32-octet nonce and a magic string; v2 to v4 compare and echo the key
-   ([MS-CSSP] 3.1.5). `tlskit` exposes the chain it authenticated (`peer_certificate_chain_after_handshake`); `rdpkit`
+   ([MS-CSSP] 3.1.5). `tlskit` exposes the chain it authenticated (`Client::peer_certificates() -> &[Vec<u8>]`, both versions, `peer_certificate_chain_after_handshake`); `rdpkit`
    already has DER reading in `x509.rs` and `credssp.rs` and extracts the key and computes `client_binding_hash` itself.
    `tlskit` returns octets, not a parsed key, so no X.509 enters the crate.
 4. **RDSTLS**: the Authenticator compares the leaf octets with the redirection packet's TargetCertificate, and the
