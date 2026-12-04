@@ -1566,3 +1566,67 @@ fn certificate_message_rules() {
         Alert::DecodeError,
     );
 }
+
+/// A source that fills a long request with zero octets (and every other octet with a fixed value) but gives a
+/// non-zero octet for a one-octet request, to exercise the RSA padding string rule (no zero octet in `PS`).
+struct ZeroHeavy;
+
+impl tlskit::tls12::Random for ZeroHeavy {
+    fn fill(&mut self, out: &mut [u8]) {
+        if out.len() == 1 {
+            out[0] = 0x5a;
+        } else {
+            for (i, b) in out.iter_mut().enumerate() {
+                *b = if i % 2 == 0 { 0 } else { 0x77 };
+            }
+        }
+    }
+}
+
+#[test]
+fn rsa_padding_string_has_no_zero_octets() {
+    // RSAES-PKCS1-v1_5 needs a padding string of non-zero octets (RFC 8017 section 7.2.1; RFC 5246 section 7.4.7.1
+    // uses it). The server's decryption would find a short message if a zero octet slipped into PS.
+    let mut server = Server::new(0x009c, X25519);
+    let mut auth = TestAuth::default();
+    complete_with(
+        Config::default().with_rsa_key_transport(),
+        &mut server,
+        &mut auth,
+        Box::new(ZeroHeavy),
+    );
+    assert_eq!(server.pms.len(), 48);
+}
+
+#[test]
+fn signature_scheme_must_have_been_offered() {
+    // Right family, but not offered: refused before the Authenticator is asked.
+    ske_fails(
+        X25519,
+        |s| s.ske_for(&ecdh_params(3, X25519, &s.ecdh_public()), 0x0603),
+        Alert::IllegalParameter,
+    );
+    let cfg = Config {
+        signature_schemes: vec![tlskit::auth::SignatureScheme::ECDSA_SECP384R1_SHA384],
+        ..cfg_named()
+    };
+    let mut server = Server::new(0xc02b, X25519); // signs with ecdsa_secp256r1_sha256
+    let mut auth = TestAuth::default();
+    flight_fails(cfg, &mut server, |_| {}, &mut auth, Alert::IllegalParameter);
+    assert!(auth.calls.is_empty());
+    // The same scheme is accepted once it is on the list.
+    let cfg = Config {
+        signature_schemes: vec![tlskit::auth::SignatureScheme::ECDSA_SECP256R1_SHA256],
+        ..cfg_named()
+    };
+    let mut server = Server::new(0xc02b, X25519);
+    complete(cfg, &mut server, &mut TestAuth::default(), 1);
+}
+
+#[test]
+#[ignore = "not implemented: client over record layer"]
+fn client_over_record_layer() {}
+
+#[test]
+#[ignore = "not implemented: cbc hmac suites"]
+fn cbc_hmac_suites() {}

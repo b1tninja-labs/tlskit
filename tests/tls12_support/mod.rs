@@ -632,7 +632,17 @@ pub fn deliver(
 
 /// A whole handshake against `server`; panics on any failure.
 pub fn complete(cfg: Config, server: &mut Server, auth: &mut TestAuth, seed: u64) -> Complete {
-    let (mut hs, ch) = Handshake::new(cfg, random(seed)).unwrap();
+    complete_with(cfg, server, auth, random(seed))
+}
+
+/// As `complete`, with the caller's randomness.
+pub fn complete_with(
+    cfg: Config,
+    server: &mut Server,
+    auth: &mut TestAuth,
+    rng: Box<dyn Random>,
+) -> Complete {
+    let (mut hs, ch) = Handshake::new(cfg, rng).unwrap();
     let server_msgs = server.hello_flight(&ch);
     let outputs = deliver(&mut hs, &server_msgs, auth).unwrap();
     let mut shape = Vec::new();

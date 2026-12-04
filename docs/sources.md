@@ -102,3 +102,21 @@ otherwise. Calls issued in parallel errored where the same call alone worked; `r
   `primarysource itu index X.690#2021-02`), RFC 3279 and RFC 5480 ECDSA sections, SEC 1. The strict-DER row says so.
 - From memory, validated only by tests: Renes-Costello-Batina formulas, X25519 low-order points. See `docs/notes/oracles.md`.
 - Not built: compressed points, P-521, X448, SPKI parsing, blinding, A.2.1 key generation with extra bits.
+
+## TLS 1.2 client engine (branch `tls12`, 2026-12-04)
+
+Details and `cite:` lines are in `docs/notes/tls12.md`. Summary:
+
+- Read through `rfc_read` (status by `rfc_info`): RFC 5246 §4.7, §6.3, §7.1 to §7.4.4, §7.4.7, §7.4.9, §8.1 (OBSOLETE,
+  obsoleted by RFC 9846; its errata 2865 and 4507 were read); RFC 7627 §3, §4, §5.1, §5.2 (OBSOLETE, obsoleted by RFC
+  9846); RFC 5746 §3.2 to §3.4 (current); RFC 8422 §5.1, §5.2, §5.4, §5.7, §5.10, §5.11 (OBSOLETE, obsoleted by RFC
+  9846; errata 5703 and 6002 read); RFC 5288 §3, RFC 5289 §3.1, §3.2, RFC 7905 §2, RFC 6066 §3 (all current); RFC 9846
+  §1.4, §4.2.3 (the downgrade sentinel), §4.3.1, Appendix D, Appendix E and E.1; RFC 10015 §1.1 to §4 and the §5.2 table.
+- TLS 1.2 wire text exists only in RFC 5246 (obsolete by status) with the deltas in RFC 9846 Appendix D; RFC 8422 and RFC
+  7627 are likewise obsolete by RFC 9846, whose renamed terms (main secret, extended main secret) the crate uses in
+  ROADMAP and keeps the old PRF labels for ("extended master secret", "master secret").
+- Not read: RFC 5246 §5, §6.2.3, §7.4.5, §7.4.6, §7.4.8, Appendix A.5; RFC 5077; RFC 9846 §4.2.2, §4.3.3, §9.3. The
+  ServerHelloDone empty body is from the message structure in §7.3 and §7.4 (unverified as a text). A NewSessionTicket is
+  refused (the engine never offers `session_ticket`), unverified against RFC 5077.
+- RFC 10015 §4 says clients MUST NOT offer RSA cipher suites in (D)TLS 1.2; the engine offers them only behind
+  `Config::allow_rsa_key_transport` (decision D9), a deliberate opt-in deviation. Finite-field DH is never offered.
