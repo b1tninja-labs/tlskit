@@ -232,6 +232,9 @@ pub struct Server {
     /// (key, iv) of the client's and the server's direction as this server derived them.
     pub client_write: (Vec<u8>, Vec<u8>),
     pub server_write: (Vec<u8>, Vec<u8>),
+    /// The MAC keys of the CBC suites (empty for an AEAD suite).
+    pub client_mac: Vec<u8>,
+    pub server_mac: Vec<u8>,
     pub client_finished: Vec<u8>,
     pub session_hash: Vec<u8>,
 }
@@ -241,11 +244,14 @@ fn suite_is_rsa_transport(s: u16) -> bool {
 }
 
 fn suite_is_ecdsa(s: u16) -> bool {
-    matches!(s, 0xc02b | 0xc02c | 0xcca9)
+    matches!(
+        s,
+        0xc02b | 0xc02c | 0xcca9 | 0xc009 | 0xc00a | 0xc023 | 0xc024
+    )
 }
 
 pub fn suite_sha384(s: u16) -> bool {
-    matches!(s, 0xc02c | 0xc030 | 0x009d)
+    matches!(s, 0xc02c | 0xc030 | 0x009d | 0xc024 | 0xc028)
 }
 
 pub fn suite_lens(s: u16) -> (usize, usize) {
@@ -253,7 +259,20 @@ pub fn suite_lens(s: u16) -> (usize, usize) {
         0xc02b | 0xc02f | 0x009c => (16, 4),
         0xc02c | 0xc030 | 0x009d => (32, 4),
         0xcca8 | 0xcca9 => (32, 12),
+        // CBC: AES key length and no fixed IV (RFC 5246 section 6.3); the MAC key is `suite_mac_len`.
+        0xc009 | 0xc013 | 0xc023 | 0xc027 => (16, 0),
+        0xc00a | 0xc014 | 0xc024 | 0xc028 => (32, 0),
         _ => panic!("suite"),
+    }
+}
+
+/// `mac_key_length` of a suite: the HMAC output length for CBC, 0 for an AEAD.
+pub fn suite_mac_len(s: u16) -> usize {
+    match s {
+        0xc009 | 0xc00a | 0xc013 | 0xc014 => 20,
+        0xc023 | 0xc027 => 32,
+        0xc024 | 0xc028 => 48,
+        _ => 0,
     }
 }
 
@@ -282,6 +301,8 @@ impl Server {
             master: Vec::new(),
             client_write: (Vec::new(), Vec::new()),
             server_write: (Vec::new(), Vec::new()),
+            client_mac: Vec::new(),
+            server_mac: Vec::new(),
             client_finished: Vec::new(),
             session_hash: Vec::new(),
         }
@@ -446,10 +467,21 @@ impl Server {
                         tls_prf(sha384, &self.pms, b"master secret", &seed, 48)
                     };
                     let (k, v) = suite_lens(self.suite);
+                    let m = suite_mac_len(self.suite);
                     let seed = [&self.random[..], &self.client_random[..]].concat();
-                    let kb = tls_prf(sha384, &self.master, b"key expansion", &seed, 2 * k + 2 * v);
-                    self.client_write = (kb[..k].to_vec(), kb[2 * k..2 * k + v].to_vec());
-                    self.server_write = (kb[k..2 * k].to_vec(), kb[2 * k + v..].to_vec());
+                    let kb = tls_prf(
+                        sha384,
+                        &self.master,
+                        b"key expansion",
+                        &seed,
+                        2 * (m + k + v),
+                    );
+                    // client MAC, server MAC, client key, server key, client IV, server IV.
+                    self.client_mac = kb[..m].to_vec();
+                    self.server_mac = kb[m..2 * m].to_vec();
+                    let (kb_k, kb_v) = (&kb[2 * m..2 * m + 2 * k], &kb[2 * m + 2 * k..]);
+                    self.client_write = (kb_k[..k].to_vec(), kb_v[..v].to_vec());
+                    self.server_write = (kb_k[k..].to_vec(), kb_v[v..].to_vec());
                 }
                 FINISHED => {
                     if !saw_cke || i + 1 != msgs.len() {

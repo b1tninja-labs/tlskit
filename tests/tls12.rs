@@ -1620,8 +1620,30 @@ fn signature_scheme_must_have_been_offered() {
 }
 
 #[test]
-#[ignore = "not implemented: cbc hmac suites"]
-fn cbc_hmac_suites() {}
+fn cbc_hmac_suites() {
+    // The engine (handshake messages only) with each CBC-HMAC suite, enabled by the caller: the traffic keys carry
+    // the MAC keys and no fixed IV, and agree with the scripted server's independent key block. The record-level
+    // handshakes, data and tamper tests are in `tests/tls12_cbc.rs`.
+    for suite in [
+        0xc009u16, 0xc00a, 0xc013, 0xc014, 0xc023, 0xc024, 0xc027, 0xc028,
+    ] {
+        for (group, ems) in [(X25519, true), (P256, false), (P384, true)] {
+            let mut cfg = cfg_named().with_cbc_suites();
+            cfg.cipher_suites = vec![CipherSuite(suite)];
+            cfg.require_extended_master_secret = ems;
+            let mut server = Server::new(suite, group);
+            server.ems = ems;
+            let c = complete(cfg, &mut server, &mut TestAuth::default(), 4);
+            assert_eq!(c.hs.cipher_suite(), Some(CipherSuite(suite)));
+            assert_eq!(c.write_keys.mac_key(), server.client_mac, "{suite:#06x}");
+            assert_eq!(c.read_keys.mac_key(), server.server_mac, "{suite:#06x}");
+            assert_eq!(c.write_keys.key(), server.client_write.0);
+            assert_eq!(c.read_keys.key(), server.server_write.0);
+            assert!(c.write_keys.fixed_iv().is_empty() && c.read_keys.fixed_iv().is_empty());
+            assert_eq!(c.write_keys.mac_key().len(), suite_mac_len(suite));
+        }
+    }
+}
 
 #[test]
 fn ec_point_must_not_be_empty() {

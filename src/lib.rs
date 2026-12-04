@@ -63,6 +63,7 @@ pub mod sha1;
 pub mod sha2;
 pub mod sigverify;
 pub mod tls12;
+mod tls12_cbc;
 pub mod tls12_msg;
 pub mod tls13;
 mod tls13_client;
