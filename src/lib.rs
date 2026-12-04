@@ -18,6 +18,11 @@
 //! | Support | `ct`, `error`, `wire` |
 //! | Record layer | `record` (TLS 1.2, TLS 1.3, DTLS 1.2) |
 //! | Handshake engines | `tls12`, `tls13` (client, over handshake messages), `dtls`, `dtls_frag`, `dtls_timer`, `dtls_cookie` |
+//! | Symmetric ciphers | `aes`, `gcm`, `chacha` |
+//! | Public key | `bignum`, `rsa` (verify), `x25519`, `p256`, `p384`, `ecdsa` (verify) |
+//! | Support | `ct` (constant-time helpers) |
+//! | Record layer | `record` (TLS 1.2, TLS 1.3, DTLS 1.2; built, see its module documentation) |
+//! | Handshake engines | `tls12`, `tls13`, `dtls` |
 //! | Policy and extras | `auth` (the `Authenticator` trait), `resume`, `exporter` |
 //!
 //! `Error`, `Alert` and `Result` are re-exported at the root.
@@ -49,6 +54,9 @@ pub mod p256;
 pub mod p384;
 pub mod prf;
 pub mod record;
+mod record_dtls;
+mod record_tls12;
+mod record_tls13;
 pub mod resume;
 pub mod rsa;
 pub mod sha1;
