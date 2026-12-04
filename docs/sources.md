@@ -289,3 +289,10 @@ Read through `rfc_read` and `rfc_grep` on 2026-12-04: RFC 5246 section 6.2.1, ap
 RFC 6347 by RFC 9147 which is DTLS 1.3 only); RFC 6347 sections 1, 4.1 (to 4.1.2.1) and 4.2.1 paragraphs 14 to 19. Not read:
 RFC 9846 appendix D beyond a grep hit list, RFC 9147, RFC 6347 section 4.1.2.7 and the rest of section 4.2.1. The web
 material on other libraries' behaviour was gathered by the coordinator and is unverified here.
+
+## `dtls_server` (DTLS 1.2 server test peer; `docs/notes/dtls-server.md`)
+
+RFC 6347 §4.2.1 read in full through `rfc_read` on 2026-12-04 (RFC 6347 is obsolete by RFC 9147, which is DTLS 1.3 only, so no
+current text restates DTLS 1.2); `rfc_errata` for RFC 6347 read: nine reported, none verified (5186 and 4103 bear on this
+module and are described in the notes). Other facts come from the notes of `dtls`, `dtls_cookie`, `dtls_timer`. Not read:
+RFC 6347 §3.2.1, §3.2.2 and §4.2.2 here.

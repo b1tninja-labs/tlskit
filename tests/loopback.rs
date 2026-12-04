@@ -1310,10 +1310,6 @@ fn facade_client_against_both_servers() {
 
 // ------------------------------------------------------------------------------------------------ DTLS (open)
 
-#[test]
-#[ignore = "not implemented: dtls12 loopback with loss and reorder"]
-fn dtls12_loopback_with_loss_and_reorder() {}
-
 /// The ticket bytes the client's store holds for the name.
 fn ticket_of(store: &mut MemorySessionStore, now: u64) -> Vec<u8> {
     store
