@@ -532,15 +532,18 @@ macro_rules! suite {
                 let key = sk();
                 let pk = key.public_key();
                 let d = b_from_be(&hex($key));
-                let r = small(0x1234);
-                let e = submod(&[0; 14], &mulmod(&r, &d, &ec.n), &ec.n);
-                let digest = b_to_be(&e, len);
-                for s in [1u32, 77] {
-                    let sig = [b_to_be(&r, len), b_to_be(&small(s), len)].concat();
-                    assert_eq!(
-                        ecdsa::verify(&pk, &digest, &sig),
-                        Err(Error::Invalid("signature rejected"))
-                    );
+                for rv in [1u32, 0x1234] {
+                    let r = small(rv);
+                    let e = submod(&[0; 14], &mulmod(&r, &d, &ec.n), &ec.n);
+                    let digest = b_to_be(&e, len);
+                    for s in [1u32, 77] {
+                        let sig = [b_to_be(&r, len), b_to_be(&small(s), len)].concat();
+                        assert_eq!(
+                            ecdsa::verify(&pk, &digest, &sig),
+                            Err(Error::Invalid("signature rejected")),
+                            "r = {rv}, s = {s}"
+                        );
+                    }
                 }
             }
 
