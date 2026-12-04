@@ -442,6 +442,8 @@ enum State {
     WaitCertificateOrRequest,
     WaitCertificate,
     WaitCertificateVerify,
+    /// The Authenticator answered `Verdict::Defer`; the CertificateVerify is held in `pending_cv`.
+    WaitAuthentication,
     WaitFinished,
     Connected,
     Closed,
@@ -479,6 +481,7 @@ pub struct Handshake<A: Authenticator> {
     write_generation: u64,
     closure: Closure,
     resume: ResumeState,
+    pending_cv: Vec<u8>,
 }
 
 /// Which directions have been closed with `close_notify`.
@@ -598,6 +601,7 @@ impl<A: Authenticator> Handshake<A> {
             write_generation: 0,
             closure: Closure::default(),
             resume,
+            pending_cv: Vec::new(),
         };
         let hello = h.build_client_hello()?;
         h.ch1.clone_from(&hello);
@@ -1376,12 +1380,73 @@ impl<A: Authenticator> Handshake<A> {
             };
             self.auth.authenticate_server(&a)
         };
-        if let Verdict::Reject(a) = verdict {
-            return Err(alert(a));
+        match verdict {
+            Verdict::Accept => {}
+            Verdict::Reject(a) => return Err(alert(a)),
+            Verdict::Defer => {
+                // Stop here: the message joins the transcript only when the verdict is Accept.
+                self.pending_cv = raw.to_vec();
+                self.state = State::WaitAuthentication;
+                return Ok(());
+            }
         }
         self.transcript_mut()?.update(raw);
         self.state = State::WaitFinished;
         Ok(())
+    }
+
+    /// The server's certificate chain exactly as the Authenticator saw it (opaque DER, leaf first); empty before
+    /// the Certificate message (a failure clears it). The crate parses none of it.
+    #[must_use]
+    pub fn peer_certificates(&self) -> &[Vec<u8>] {
+        &self.chain
+    }
+
+    /// True while an Authenticator verdict of `Verdict::Defer` is unanswered; the engine takes no message then.
+    #[must_use]
+    pub fn awaiting_authentication(&self) -> bool {
+        self.state == State::WaitAuthentication
+    }
+
+    /// Supplies the verdict the Authenticator deferred: `Accept` continues with the Finished, `Reject(a)` fails
+    /// the connection with alert `a` (queued for sending, as for any local failure).
+    ///
+    /// # Errors
+    ///
+    /// `Error::Invalid` when no verdict is pending or `verdict` is `Defer` again; `Error::Alert(a)` for a rejection.
+    pub fn resolve_authentication(&mut self, verdict: Verdict) -> Result<()> {
+        if self.state != State::WaitAuthentication {
+            return Err(Error::Invalid("no authentication verdict is pending"));
+        }
+        match verdict {
+            Verdict::Accept => {
+                let raw = core::mem::take(&mut self.pending_cv);
+                match self.transcript_mut() {
+                    Ok(t) => t.update(&raw),
+                    Err(e) => {
+                        self.fail(Alert::InternalError);
+                        return Err(e);
+                    }
+                }
+                self.state = State::WaitFinished;
+                Ok(())
+            }
+            Verdict::Reject(a) => {
+                self.fail(a);
+                Err(alert(a))
+            }
+            Verdict::Defer => Err(Error::Invalid("the verdict is still deferred")),
+        }
+    }
+
+    /// Records that the transport ended without a `close_notify`: the connection is over, the secrets are
+    /// forgotten and nothing is queued for sending (there is no peer to tell).
+    pub fn transport_lost(&mut self) {
+        if !self.closure.peer {
+            self.state = State::Failed;
+            self.secrets = Secrets::default();
+            self.ephemerals.clear();
+        }
     }
 
     fn on_finished(&mut self, raw: &[u8], body: &[u8]) -> Result<()> {
@@ -1458,7 +1523,7 @@ impl<A: Authenticator> Handshake<A> {
         self.secrets.server_application_traffic = Some(s_ap);
         self.secrets.exporter = Some(exporter);
         self.secrets.resumption = Some(resumption);
-        self.chain.clear();
+        // The chain is public data and stays: the caller reads it with `peer_certificates` after completion.
         self.out.push_back(Action::Complete);
         self.state = State::Connected;
         Ok(())

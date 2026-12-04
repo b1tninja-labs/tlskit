@@ -64,6 +64,7 @@ pub mod sha2;
 pub mod sigverify;
 pub mod tls12;
 mod tls12_cbc;
+mod tls12_events;
 pub mod tls12_msg;
 pub mod tls12_server;
 pub mod tls13;
