@@ -50,8 +50,8 @@ use crate::auth::SignatureScheme;
 use crate::ct;
 use crate::error::{Alert, Error, Result};
 use crate::record::{
-    ContentType, Endpoint, HandshakeBuffer, RecordVersionPolicy, TLS_HEADER_LEN, Tls13Receiver,
-    Tls13Sender, Tls13Suite, parse_tls_header,
+    ContentType, Endpoint, HandshakeBuffer, MAX_PLAINTEXT_LEN, RecordVersionPolicy, TLS_HEADER_LEN,
+    TLS13_MAX_CIPHERTEXT_LEN, Tls13Receiver, Tls13Sender, Tls13Suite, parse_tls_header,
 };
 use crate::tls13::{Action, CipherSuite, Event, Level, NamedGroup, TrafficKeys};
 use crate::tls13_keys::{
@@ -1673,6 +1673,16 @@ impl<S: Signer> Server<S> {
             Err(_) => return Ok(Skip::Proceed),
         };
         if h.content_type != ContentType::ApplicationData {
+            return Ok(Skip::Proceed);
+        }
+        // A record over the length limit is a record_overflow whatever it carries (RFC 9846, 5.2): not early data,
+        // and not worth waiting for its body. The receiver reports it.
+        let limit = if self.rx.is_protected() {
+            TLS13_MAX_CIPHERTEXT_LEN
+        } else {
+            MAX_PLAINTEXT_LEN
+        };
+        if usize::from(h.length) > limit {
             return Ok(Skip::Proceed);
         }
         let total = TLS_HEADER_LEN + usize::from(h.length);
