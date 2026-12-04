@@ -1641,3 +1641,28 @@ fn a_protected_client_hello_after_the_handshake_is_refused_politely() {
         "warning no_renegotiation(100)"
     );
 }
+
+#[test]
+fn a_repeat_of_the_client_flight_before_the_handshake_ends_repeats_flight_two() {
+    let (mut c, mut s, flight2, flight3) = scripted_to_flight3(0xc02b, false);
+    s.handle_datagram(10, &flight3[0]).unwrap(); // the ClientKeyExchange
+    assert!(s.poll_transmit().is_none());
+    // The client sends it again (resealed), after the minimum interval since flight 2 went out.
+    let again = c.resend_flight3();
+    s.handle_datagram(700, &again[0]).unwrap();
+    let out = drain(&mut s);
+    assert_eq!(out.len(), flight2.len(), "flight 2 is repeated");
+    assert_eq!(plain_messages(&out), plain_messages(&flight2));
+}
+
+#[test]
+fn a_hello_verify_request_takes_the_record_sequence_number_of_the_client_hello() {
+    let (mut c, mut s) = manual(0xc02b, 1200);
+    let h1 = drain_client(&mut c).remove(0);
+    for rseq in [0u64, 7, 1 << 40] {
+        let h = record_with_message_seq(&h1, 0, rseq);
+        s.handle_datagram(0, &h).unwrap();
+        let out = drain(&mut s);
+        assert_eq!(records_of(&out[0])[0].0.sequence, rseq);
+    }
+}
