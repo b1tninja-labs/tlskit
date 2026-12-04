@@ -228,6 +228,12 @@ Not an RFC: third-party test vectors, Apache-2.0, <https://github.com/C2SP/wyche
 `c0cfeee0654850a5f407628a00381e6e685227cd` (2026-11-29), fetched 2026-12-04. Read: the `testvectors_v1/*.json` files listed in
 `tests/data/wycheproof/MANIFEST.tsv` (cases, flags, comments). Not read: the repository's `doc/`, `schemas/` and README, and the
 RFC text behind each decision (see `docs/notes/wycheproof.md`, which states what is unverified). No `rfc_*` tool was needed.
+=======
+## TLS 1.3 server role (branch `server13`, `docs/notes/tls13-server.md`)
+
+- Read through `rfc_read` (RFC 9846 is current, PROPOSED STANDARD): §4.2.1 to §4.2.4, §4.3 (the extension table), §4.3.1, §4.3.2, §4.3.3, §4.3.7, §4.3.8, §4.3.9, §4.3.10, §4.4.1, §4.5.1, §4.5.2, §4.5.3, §4.7.3, §9.2, Appendix A.2 and E.4; RFC 7301 §3; RFC 6066 §3; RFC 8448 §2 (the RSA private key).
+- Not read: RFC 9846 §4.3.11 (so a `pre_shared_key` offer is ignored without parsing it and its position is not enforced), §4.3.4 to §4.3.6, §4.4.2 (no CertificateRequest is sent), §4.6, §8.
+- Sections read and not read are in `docs/notes/tls13-server.md`.
 
 ## TLS 1.2 CBC-HMAC suites (`tls12_cbc`, branch `cbc12`; reading in `docs/notes/cbc12.md`)
 

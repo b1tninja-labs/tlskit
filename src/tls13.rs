@@ -53,6 +53,9 @@ use crate::{p256, p384, x25519};
 
 pub use crate::tls13_client::{Client, Event};
 pub use crate::tls13_msg::MessageBuffer;
+pub use crate::tls13_server::{
+    Server, ServerConfig, ServerExtension, ServerHandshake, ServerInputs, ServerSecrets, Signer,
+};
 
 /// A TLS 1.3 cipher suite code point (RFC 9846, appendix B.4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
