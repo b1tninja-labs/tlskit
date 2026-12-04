@@ -1,8 +1,9 @@
 # tlskit
 
 A native, sans-I/O TLS and DTLS library in Rust: the caller moves octets, supplies the time and the randomness, and
-decides trust through an `Authenticator` it implements. The crate is `no_std` with `alloc`, forbids `unsafe`, and has no
-dependency of any kind (a test checks the manifest). It parses no X.509.
+decides trust through an `Authenticator` it implements. The core crate is `no_std` with `alloc`, forbids `unsafe`, and has no
+dependency of any kind (a test checks the manifest). It sits in a Cargo workspace with first-party member crates for the operating
+system entropy, a clock and blocking socket drivers (`tlskit-io`), DER codecs (`tlskit-der`) and a command line (`tlskit-cli`); none has a third-party dependency. It parses no X.509.
 
 ## Status
 
@@ -61,15 +62,16 @@ The crate is not published (`publish = false`).
 
 Run from this directory; all must pass:
 
-    cargo fmt --check
-    cargo clippy --all-targets -- -D warnings
-    cargo test                                             # includes the doctests of docs/usage.md
-    RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
+    cargo fmt --all --check
+    cargo clippy --workspace --all-targets -- -D warnings
+    cargo test --workspace                                 # includes the doctests of docs/usage.md
+    RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+    cargo build --workspace
 
 Also checked in CI:
 
-    cargo +1.85 build && cargo +1.85 test                  # minimum supported Rust version
-    cargo build --lib --target thumbv7em-none-eabi         # no operating system, so no `std`
+    cargo +1.85 build --workspace && cargo +1.85 test --workspace   # minimum supported Rust version
+    cargo build -p tlskit --lib --target thumbv7em-none-eabi        # the core, with no operating system, so no `std`
     cargo test --release --test ec_x25519 rfc7748_5_2_iterated_1000000   # skipped in debug builds
 
 Minimum supported Rust version: 1.85 (see `docs/msrv.md`). Contributing and the rules: `CONTRIBUTING.md` and

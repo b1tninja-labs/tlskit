@@ -1,0 +1,11 @@
+[package]
+name = "tlskit-der"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "DER and PKCS codecs for tlskit's tools (placeholder: built by the der-pkcs work)."
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

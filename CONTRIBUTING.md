@@ -4,9 +4,11 @@
 
 ## Rules
 
-- No dependency of any kind: not a dependency, not a dev-dependency, not a build-dependency. `tests/smoke.rs` fails if
-  `Cargo.toml` gains one. Tests use the crate's own primitives.
-- No `unsafe`, and no `std` in `src` (the crate is `no_std` plus `alloc`). Do not relax the `[lints]` table.
+- No third-party dependency in any workspace member: not a dependency, not a dev-dependency, not a build-dependency.
+  The core `tlskit` takes no dependency at all; the other members take `path` dependencies on workspace members only.
+  `tests/smoke.rs` fails otherwise. Tests use the workspace's own primitives.
+- No `unsafe`, except in `tlskit-io/src/os.rs`; no `std` in the core's `src` (it is `no_std` plus `alloc`; the other
+  members use `std`). Do not relax the lint tables.
 - Protocol facts (RFC numbers, sections, code points, wire layouts, test vectors) come only from the `primarysource`
   tools, never from memory. Record what you read in `docs/notes/<module>.md` and `docs/sources.md`, and mark whatever
   you did not read as unverified.
@@ -24,15 +26,16 @@
 
 ## Gates
 
-Run these in the crate directory before a change is done; CI runs them too.
+Run these in the workspace root before a change is done; CI runs them too.
 
-    cargo fmt --check
-    cargo clippy --all-targets -- -D warnings
-    cargo test
-    RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
-    cargo +1.85 build
+    cargo fmt --all --check
+    cargo clippy --workspace --all-targets -- -D warnings
+    cargo test --workspace
+    RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+    cargo build --workspace
+    cargo +1.85 build --workspace
 
-CI also builds the library for `thumbv7em-none-eabi` and runs the one-million-iteration X25519 vector in a release
+CI also builds the core package (`-p tlskit`) for `thumbv7em-none-eabi` and `x86_64-unknown-none` and runs the one-million-iteration X25519 vector in a release
 build (`cargo test --release --test ec_x25519 rfc7748_5_2_iterated_1000000`); that test is ignored in debug builds.
 The `--ignored` tests are `not implemented` stubs and are not part of CI.
 

@@ -1,7 +1,9 @@
 //! The obligation matrix in `ROADMAP.md` is checked against the test suite.
 //!
 //! Every row of the `Status | Obligation | Anchor | Test` table must have a status of `[ok]` or `[open]`, and
-//! name tests as `module::test_name`, where `tests/<module>.rs` holds a `#[test] fn test_name`. An `[ok]` row's
+//! name tests as `module::test_name`, where `tests/<module>.rs` holds a `#[test] fn test_name`, or, for a test in a
+//! member crate of the workspace, as `<member>/tests/<module>::test_name` (the path from this directory, `<member>`
+//! being a `tlskit-*` directory). An `[ok]` row's
 //! tests are live; an `[open]` row's first test is an `#[ignore = "not implemented..."]` stub. Row ids derived from the
 //! Obligation text by the `projecthub` rule (see `docs/notes/roadmap-rows.md`) are unique, a test is named by one row,
 //! and every path an Anchor cell names exists. Anything `projecthub sync --check` would refuse (an unknown status, a
@@ -208,6 +210,25 @@ fn find_fn(source: &str, name: &str) -> Option<TestFn> {
     Some(f)
 }
 
+/// The file a test cell's module part names: `tests/<module>.rs` of this crate, or `<member>/tests/<module>.rs` for the
+/// path-qualified form. `None` for any other shape (so `..` or a deeper path is a missing file, not a read).
+fn test_file(root: &Path, module: &str) -> Option<std::path::PathBuf> {
+    let ident = |s: &str| {
+        !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+    };
+    match module.split('/').collect::<Vec<_>>().as_slice() {
+        [m] if ident(m) => Some(root.join("tests").join(format!("{m}.rs"))),
+        [member, "tests", m]
+            if member.starts_with("tlskit-") && ident(&member.replace('-', "_")) && ident(m) =>
+        {
+            Some(root.join(member).join("tests").join(format!("{m}.rs")))
+        }
+        _ => None,
+    }
+}
+
 fn read_test_file(
     root: &Path,
     module: &str,
@@ -215,19 +236,21 @@ fn read_test_file(
 ) -> Option<String> {
     cache
         .entry(module.to_owned())
-        .or_insert_with(|| {
-            std::fs::read_to_string(root.join("tests").join(format!("{module}.rs"))).ok()
-        })
+        .or_insert_with(|| test_file(root, module).and_then(|p| std::fs::read_to_string(p).ok()))
         .clone()
 }
 
-/// Paths an Anchor cell names between backticks: `src/..`, `docs/..`, `tests/..`.
+/// Paths an Anchor cell names between backticks: `src/..`, `docs/..`, `tests/..`, `tlskit-<member>/..`.
 fn anchor_paths(anchor: &str) -> Vec<String> {
     anchor
         .split('`')
         .skip(1)
         .step_by(2)
-        .filter(|s| ["src/", "docs/", "tests/"].iter().any(|p| s.starts_with(p)))
+        .filter(|s| {
+            ["src/", "docs/", "tests/", "tlskit-"]
+                .iter()
+                .any(|p| s.starts_with(p))
+        })
         .map(str::to_owned)
         .collect()
 }
@@ -239,20 +262,36 @@ fn orphan_stubs(root: &Path, all: &[Row], out: &mut Vec<String>) {
         .filter(|r| r.status == "[open]")
         .filter_map(|r| r.tests.first().cloned())
         .collect();
-    let dir = root.join("tests");
-    let mut files: Vec<_> = std::fs::read_dir(&dir)
-        .expect("tests directory")
+    // This crate's tests (named `module`) and each member crate's (named `<member>/tests/<module>`).
+    let mut dirs = vec![(root.join("tests"), String::new())];
+    let mut members: Vec<String> = std::fs::read_dir(root)
+        .expect("crate root")
         .filter_map(Result::ok)
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|e| e == "rs"))
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("tlskit-") && root.join(n).join("tests").is_dir())
         .collect();
-    files.sort();
-    for path in files {
-        let module = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or_default()
-            .to_owned();
+    members.sort();
+    for m in members {
+        dirs.push((root.join(&m).join("tests"), format!("{m}/tests/")));
+    }
+    let mut files: Vec<(std::path::PathBuf, String)> = Vec::new();
+    for (dir, prefix) in dirs {
+        let mut here: Vec<_> = std::fs::read_dir(&dir)
+            .expect("tests directory")
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|e| e == "rs"))
+            .collect();
+        here.sort();
+        files.extend(here.into_iter().map(|p| (p, prefix.clone())));
+    }
+    for (path, prefix) in files {
+        let module = format!(
+            "{prefix}{}",
+            path.file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default()
+        );
         let text = std::fs::read_to_string(&path).unwrap_or_default();
         let lines: Vec<&str> = text.lines().collect();
         for (i, l) in lines.iter().enumerate() {
@@ -328,7 +367,7 @@ fn problems() -> Vec<String> {
             out.push(format!("no test: {who} names no test"));
         }
         for (n, t) in row.tests.iter().enumerate() {
-            let Some((module, name)) = t.split_once("::") else {
+            let Some((module, name)) = t.rsplit_once("::") else {
                 out.push(format!(
                     "test form: {who} names {t:?}, not module::test_name"
                 ));
@@ -346,7 +385,13 @@ fn problems() -> Vec<String> {
                 }
             }
             let Some(source) = read_test_file(root, module, &mut cache) else {
-                out.push(format!("missing file: {who}: {t} has no tests/{module}.rs"));
+                out.push(format!(
+                    "missing file: {who}: {t} has no {}",
+                    test_file(root, module).map_or_else(
+                        || format!("test file for module {module:?}"),
+                        |p| p.strip_prefix(root).unwrap_or(&p).display().to_string()
+                    )
+                ));
                 continue;
             };
             let Some(f) = find_fn(&source, name) else {
@@ -471,4 +516,28 @@ fn every_row_parses() {
         all.iter()
             .all(|r| !r.obligation.is_empty() && !r.anchor.is_empty())
     );
+}
+
+#[test]
+fn test_cells_name_a_file_of_this_crate_or_of_a_member() {
+    let root = Path::new("/r");
+    let at = |m: &str| test_file(root, m).map(|p| p.to_string_lossy().replace(char::from(92), "/"));
+    assert_eq!(at("hash").as_deref(), Some("/r/tests/hash.rs"));
+    assert_eq!(
+        at("tlskit-io/tests/tcp").as_deref(),
+        Some("/r/tlskit-io/tests/tcp.rs")
+    );
+    for bad in [
+        "",
+        "../x",
+        "tlskit-io/tests/../x",
+        "tlskit-io/tests/a/b",
+        "tlskit-io/src/os",
+        "other/tests/tcp",
+        "tlskit-io/tests/",
+        "tests/hash",
+        "Hash",
+    ] {
+        assert_eq!(at(bad), None, "{bad:?}");
+    }
 }

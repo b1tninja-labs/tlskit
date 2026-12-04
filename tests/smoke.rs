@@ -5,10 +5,10 @@ fn public_api_names_the_crate() {
     assert_eq!(tlskit::name(), "tlskit");
 }
 
-/// The crate takes no third-party code, not even for tests. The manifest is read as text with `std` only: a table
-/// header whose name is `dependencies`, `dev-dependencies` or `build-dependencies` (bare, `target.<cfg>.` prefixed,
-/// or `workspace.dependencies`, with the quoted or dotted forms of an entry) fails, and so does a dotted key such as
-/// `dependencies.foo = "1"` or `[dependencies.foo]` under any of them.
+/// The core crate takes no dependency of any kind, not even for tests. The manifest is read as text with `std` only: a
+/// table header whose name is `dependencies`, `dev-dependencies` or `build-dependencies` (bare, `target.<cfg>.`
+/// prefixed, or `workspace.dependencies`, with the quoted or dotted forms of an entry) fails, and so does a dotted key
+/// such as `dependencies.foo = "1"` or `[dependencies.foo]` under any of them.
 #[test]
 fn manifest_declares_no_dependencies() {
     let manifest =
@@ -18,6 +18,260 @@ fn manifest_declares_no_dependencies() {
         offenders.is_empty(),
         "tlskit takes no dependency of any kind; Cargo.toml has: {offenders:?}"
     );
+}
+
+fn root() -> std::path::PathBuf {
+    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+/// The quoted names of the single-line `members = [...]` of the root manifest's `[workspace]`.
+fn member_names(root_manifest: &str) -> Vec<String> {
+    let line = root_manifest
+        .lines()
+        .find(|l| l.trim_start().starts_with("members"))
+        .expect("the root manifest lists `members = [...]` on one line");
+    line.split('"')
+        .skip(1)
+        .step_by(2)
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The workspace members are first-party only: a member's dependency entry must be a one-line inline table with a
+/// `path` to another workspace member (the core `tlskit` included) and none of `version`, `git`, `registry`, `branch`,
+/// `tag`, `rev`, `package`, `workspace`; the entry's name is that member's package name. Anything else fails: a
+/// crates.io or git dependency, a `[dependencies.foo]` table, a dotted key, a `[workspace.dependencies]` table.
+/// `members` are the package names allowed as dependencies.
+fn member_dependency_offenders(manifest: &str, members: &[&str]) -> Vec<String> {
+    const KINDS: [&str; 3] = ["dependencies", "dev-dependencies", "build-dependencies"];
+    const FORBIDDEN: [&str; 8] = [
+        "version",
+        "git",
+        "registry",
+        "branch",
+        "tag",
+        "rev",
+        "package",
+        "workspace",
+    ];
+    let unquote = |s: &str| s.trim().trim_matches(|c| c == '"' || c == '\'').to_owned();
+    let mut found = Vec::new();
+    let mut in_deps = false;
+    for raw in manifest.lines() {
+        let line = raw.trim();
+        if line.starts_with('#') || line.is_empty() {
+            continue;
+        }
+        if let Some(header) = line.strip_prefix('[') {
+            let header = header.trim_start_matches('[');
+            let path = &header[..header.find(']').unwrap_or(header.len())];
+            let segments: Vec<String> = path.split('.').map(unquote).collect();
+            let last = segments.last().map_or("", String::as_str);
+            // `[dependencies]` and `[target.<cfg>.dependencies]` open an entry list; `[dependencies.foo]` and
+            // `[workspace.dependencies]` do not exist in a first-party member.
+            let names_kind = segments.iter().any(|s| KINDS.contains(&s.as_str()));
+            in_deps =
+                KINDS.contains(&last) && segments.first().map(String::as_str) != Some("workspace");
+            if names_kind && !in_deps {
+                found.push(line.to_owned());
+            }
+        } else if in_deps {
+            let Some((key, value)) = line.split_once('=') else {
+                found.push(line.to_owned());
+                continue;
+            };
+            let (key, value) = (key.trim(), value.trim());
+            let keys: Vec<&str> = value
+                .strip_prefix('{')
+                .and_then(|v| v.strip_suffix('}'))
+                .map(|v| {
+                    v.split(',')
+                        .filter_map(|kv| kv.split('=').next())
+                        .map(str::trim)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let ok = members.contains(&key)
+                && keys.contains(&"path")
+                && !keys.iter().any(|k| FORBIDDEN.contains(k));
+            if !ok {
+                found.push(line.to_owned());
+            }
+        } else if let Some((key, _)) = line.split_once('=') {
+            if key
+                .split('.')
+                .map(unquote)
+                .any(|s| KINDS.contains(&s.as_str()))
+            {
+                found.push(line.to_owned());
+            }
+        }
+    }
+    found
+}
+
+/// Every workspace member is first-party: its dependencies are `path` dependencies on other members and nothing else
+/// (no crates.io, no git, no registry), and its `path` names a directory whose package is that member.
+#[test]
+fn workspace_members_depend_only_on_members_by_path() {
+    let root_manifest = std::fs::read_to_string(root().join("Cargo.toml")).unwrap();
+    let members = member_names(&root_manifest);
+    assert_ne!(members.len(), 0);
+    let mut packages: Vec<String> = vec!["tlskit".to_owned()];
+    for m in &members {
+        let text = std::fs::read_to_string(root().join(m).join("Cargo.toml"))
+            .unwrap_or_else(|e| panic!("member {m}: {e}"));
+        let name = text
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("name = \""))
+            .and_then(|r| r.strip_suffix('"'))
+            .unwrap_or_else(|| panic!("member {m}: no package name"));
+        assert_eq!(name, m, "a member's directory and package name agree");
+        packages.push(name.to_owned());
+    }
+    let allowed: Vec<&str> = packages.iter().map(String::as_str).collect();
+    for m in &members {
+        let text = std::fs::read_to_string(root().join(m).join("Cargo.toml")).unwrap();
+        let offenders = member_dependency_offenders(&text, &allowed);
+        assert!(
+            offenders.is_empty(),
+            "{m}/Cargo.toml may depend only on workspace members by `path`; it has: {offenders:?}"
+        );
+        for line in text
+            .lines()
+            .filter(|l| l.contains("path =") && l.contains('{'))
+        {
+            let path = line
+                .split("path = \"")
+                .nth(1)
+                .and_then(|r| r.split('"').next())
+                .unwrap();
+            let name = line.split('=').next().unwrap().trim();
+            let target = std::fs::read_to_string(root().join(m).join(path).join("Cargo.toml"))
+                .unwrap_or_else(|e| panic!("{m}: path {path}: {e}"));
+            assert!(
+                target.contains(&format!("name = \"{name}\"")),
+                "{m}: `{name}` points at {path}, which is another package"
+            );
+        }
+    }
+}
+
+/// A crate directory next to the core is a member (or the workspace file is wrong), so no crate escapes the checks.
+#[test]
+fn every_crate_directory_is_a_member() {
+    let members = member_names(&std::fs::read_to_string(root().join("Cargo.toml")).unwrap());
+    let mut dirs: Vec<String> = std::fs::read_dir(root())
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.path().join("Cargo.toml").is_file())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    dirs.sort();
+    let mut want = members.clone();
+    want.sort();
+    assert_eq!(
+        dirs, want,
+        "directories with a Cargo.toml against `members`"
+    );
+}
+
+/// Members share the workspace lint table, except tlskit-io, which repeats it with `unsafe_code = "deny"`; and
+/// `unsafe` appears nowhere in the workspace except `tlskit-io/src/os.rs`.
+#[test]
+fn lints_are_shared_and_unsafe_stays_in_one_file() {
+    let root_manifest = std::fs::read_to_string(root().join("Cargo.toml")).unwrap();
+    let flat = |t: &str| t.replace(|c: char| c == ' ' || c == char::from(13), "");
+    for m in member_names(&root_manifest) {
+        let text = std::fs::read_to_string(root().join(&m).join("Cargo.toml")).unwrap();
+        if m == "tlskit-io" {
+            assert!(text.contains("unsafe_code = \"deny\""));
+            assert!(
+                !flat(&text).contains(
+                    "[lints]
+workspace=true"
+                ),
+                "tlskit-io lists its own tables"
+            );
+            for line in [
+                "missing_docs=\"warn\"",
+                "pedantic={level=\"warn\",priority=-1}",
+                "all={level=\"warn\",priority=-1}",
+            ] {
+                assert!(flat(&text).contains(line), "tlskit-io lints: {line}");
+            }
+        } else {
+            assert!(
+                flat(&text).contains("[lints]\nworkspace=true"),
+                "{m} must inherit the lint table"
+            );
+        }
+    }
+    assert!(flat(&root_manifest).contains("[workspace.lints.rust]\nunsafe_code=\"forbid\""));
+    let mut stack = vec![root()];
+    while let Some(dir) = stack.pop() {
+        for e in std::fs::read_dir(&dir).unwrap().filter_map(Result::ok) {
+            let p = e.path();
+            let name = e.file_name().to_string_lossy().into_owned();
+            if p.is_dir() {
+                if name != "target" && name != ".git" && name != "data" {
+                    stack.push(p);
+                }
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                let rel = p
+                    .strip_prefix(root())
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                // This file talks about the word; the one module that needs it is allowed.
+                if rel == "tlskit-io/src/os.rs" || rel == "tests/smoke.rs" {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&p).unwrap_or_default();
+                let uses = text.lines().any(|l| {
+                    let t = l.trim_start();
+                    !t.starts_with("//")
+                        && (t.contains("unsafe {")
+                            || t.contains("unsafe fn")
+                            || t.contains("unsafe impl")
+                            || t.contains("unsafe extern")
+                            || t.contains("allow(unsafe_code)"))
+                });
+                assert!(!uses, "{rel} uses unsafe; only tlskit-io/src/os.rs may");
+            }
+        }
+    }
+}
+
+#[test]
+fn member_dependency_scan_sees_every_spelling() {
+    let members = ["tlskit", "tlskit-io"];
+    let good = "[package]\nname = \"x\"\n[dependencies]\ntlskit = { path = \"..\" }\n[dev-dependencies]\ntlskit-io = { path = \"../tlskit-io\" }\n[lints]\nworkspace = true\n";
+    assert_eq!(
+        member_dependency_offenders(good, &members),
+        Vec::<String>::new()
+    );
+    for bad in [
+        "[dependencies]\nserde = \"1\"",
+        "[dependencies]\nserde = { version = \"1\" }",
+        "[dependencies]\ntlskit = { path = \"..\", version = \"0.1\" }",
+        "[dependencies]\ntlskit = { git = \"https://x\" }",
+        "[dependencies]\ntlskit = \"0.1\"",
+        "[dependencies]\nrand = { path = \"../rand\" }",
+        "[dependencies]\ntlskit = { path = \"..\", package = \"rand\" }",
+        "[dev-dependencies]\nserde = \"1\"",
+        "[build-dependencies]\ncc = \"1\"",
+        "[target.'cfg(unix)'.dependencies]\nlibc = \"0.2\"",
+        "[dependencies.serde]\nversion = \"1\"",
+        "[workspace.dependencies]\ntlskit = { path = \"..\" }",
+        "dependencies.serde = \"1\"",
+        "[ \"dependencies\" ]\nserde = \"1\"",
+    ] {
+        assert!(
+            !member_dependency_offenders(bad, &members).is_empty(),
+            "missed: {bad}"
+        );
+    }
 }
 
 /// The manifest lines that open or extend a dependency table.

@@ -91,6 +91,11 @@ The state below is as of this revision; the rows are the authority.
    three DTLS rows (a 1132-octet datagram limit, caller timer settings, datagram-shaped output), which the DTLS client
    now has to be shown to meet.
 
+10. **M11 CLI and tools** (started 2026-12-04, owner decision): the repository is a Cargo workspace. `tlskit-io` (OS
+    entropy in the one `unsafe` module, a monotonic clock, blocking TCP and UDP drivers) is built; `tlskit-der` and
+    `tlskit-cli` (connect, listen, dtls, probe, inspect, keylog, pin trust, `--insecure`, exit codes, JSON output) are
+    placeholders with open rows. See `docs/notes/workspace.md`.
+
 What remains, in order: the DTLS 1.2 server, then the loopback rows, then the M8 and M9 leftovers that depend on them. The two decisions still
 owner-held are D6 (how much side-channel assurance beyond review) and D3 (whether the server roles become supported
 API or stay test peers).
@@ -112,5 +117,6 @@ API or stay test peers).
 
 ## Non-goals
 
-I/O, sockets, a certificate parser or path validator, OCSP and CRL processing, a certificate store, a CLI, QUIC
-(`tlswire` explores it), TLS before 1.2, and any dependency.
+In the core crate: I/O, sockets, a certificate parser or path validator, OCSP and CRL processing, a certificate store, a
+CLI, QUIC (`tlswire` explores it), TLS before 1.2, and any dependency. Since 2026-12-04 the I/O, the clock, the operating-system entropy, the DER
+codecs and the command line exist as first-party member crates of the workspace (M11), never in the core.
