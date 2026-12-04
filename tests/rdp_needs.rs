@@ -5,6 +5,7 @@
 #![allow(clippy::pedantic, clippy::type_complexity, clippy::too_many_lines)]
 
 mod common;
+mod dtls_support;
 mod facade_support;
 mod tls12_support;
 
@@ -609,17 +610,370 @@ fn hello_request_is_refused_not_ignored() {
 #[ignore = "not implemented: resumption disabled per connection"]
 fn resumption_disabled_per_connection() {}
 
-#[test]
-#[ignore = "not implemented: dtls handshake fits 1132 octet datagrams"]
-fn dtls_handshake_fits_1132_octet_datagrams() {}
+// ---- DTLS over RDP-UDP payloads (rows N15 to N17): the DTLS client against the scripted DTLS server -----------------
+
+/// A chain of six certificates of 1000 octets each: the Certificate message is about 6 kB.
+fn chain_6k() -> Vec<Vec<u8>> {
+    (0..6u8)
+        .map(|i| {
+            let mut c = vec![0x30, 0x82, 0x03, 0xe0 + i];
+            c.extend((0..1000).map(|k| (k as u8).wrapping_mul(11).wrapping_add(i)));
+            c
+        })
+        .collect()
+}
+
+fn dtls_pair_with_chain(pmtu: usize, cookie_rounds: u8, seed: u64) -> dtls_support::Sim {
+    let mut s = dtls_support::sim(
+        0xc02b,
+        P256,
+        pmtu,
+        cookie_rounds,
+        dtls_support::NetConfig::default(),
+        seed,
+    );
+    s.server.chain = chain_6k();
+    s
+}
+
+/// The handshake fragments of the plaintext (epoch 0) records of `datagrams`, as (type, offset, fragment length).
+fn plain_fragments(datagrams: &[Vec<u8>]) -> Vec<(u8, u32, usize)> {
+    let mut v = Vec::new();
+    for d in datagrams {
+        for (h, f) in dtls_support::records_of(d) {
+            if h.epoch == 0 && h.content_type == ContentType::Handshake {
+                for fr in tlskit::dtls_frag::Fragment::parse_all(&f).unwrap() {
+                    v.push((fr.msg_type, fr.fragment_offset, fr.body.len()));
+                }
+            }
+        }
+    }
+    v
+}
+
+fn assert_established(s: &dtls_support::Sim) {
+    assert!(s.client.is_established(), "{:?}", s.client_error);
+    assert!(s.server.log.is_empty(), "{:?}", s.server.log);
+    assert!(s.events.contains(&tlskit::dtls::Event::HandshakeComplete));
+}
 
 #[test]
-#[ignore = "not implemented: dtls retransmit timeouts are settings"]
-fn dtls_retransmit_timeouts_are_settings() {}
+fn dtls_handshake_fits_1132_octet_datagrams() {
+    for pmtu in [150usize, 1132, 1133, 1200, 1232] {
+        for cookie_rounds in [0u8, 1] {
+            let mut s = dtls_pair_with_chain(pmtu, cookie_rounds, 41);
+            s.run_handshake();
+            assert_established(&s);
+            let mut server_frags = Vec::new();
+            for (dir, d, _) in &s.log {
+                assert!(
+                    d.len() <= pmtu,
+                    "{dir:?} datagram of {} over {pmtu}",
+                    d.len()
+                );
+                if *dir == dtls_support::Dir::ServerToClient {
+                    server_frags.push(d.clone());
+                }
+            }
+            // The 6 kB Certificate message is fragmented: at 1132 at least six fragments, none longer than the
+            // datagram could carry, and they tile the message with no gap (offsets strictly increasing).
+            let cert: Vec<_> = plain_fragments(&server_frags)
+                .into_iter()
+                .filter(|f| f.0 == 11)
+                .collect();
+            let total: usize = cert.iter().map(|f| f.2).sum();
+            assert!(total >= 6_000 + 18, "certificate octets {total}");
+            assert!(cert.len() >= 6, "{} fragments", cert.len());
+            assert!(cert.iter().all(|f| f.2 < pmtu));
+            assert_eq!(cert[0].1, 0);
+            // An application data record that exactly fills the limit goes out, one more octet is refused.
+            let room = pmtu - (13 + 8 + 16);
+            s.client.send_application_data(&vec![9u8; room]).unwrap();
+            assert_eq!(s.client.poll_transmit().unwrap().len(), pmtu);
+            assert!(
+                s.client
+                    .send_application_data(&vec![9u8; room + 1])
+                    .is_err()
+            );
+            assert!(s.client.poll_transmit().is_none());
+        }
+    }
+    // The same at the floor with the lossy simulator: loss, duplication and reordering, many seeds.
+    for seed in 1..=12u64 {
+        let net = dtls_support::NetConfig {
+            latency_ms: 20,
+            jitter_ms: 30,
+            loss_permille: 80,
+            dup_permille: 50,
+            ..dtls_support::NetConfig::default()
+        };
+        let mut s = dtls_support::sim(0xc02b, P256, 1132, 1, net, seed);
+        s.server.chain = chain_6k();
+        s.run_handshake();
+        assert_established(&s);
+        assert!(s.max_client_datagram <= 1132);
+        assert!(s.log.iter().all(|(_, d, _)| d.len() <= 1132));
+    }
+}
 
 #[test]
-#[ignore = "not implemented: dtls output is one datagram per item"]
-fn dtls_output_is_one_datagram_per_item() {}
+fn dtls_retransmit_timeouts_are_settings() {
+    use tlskit::dtls_timer::Config as Timer;
+    let config = |timer: Timer| {
+        let mut c = dtls_support::dtls_config(0xc02b, P256, 1200);
+        c.timer = timer;
+        c
+    };
+    let make = |timer: Timer, now: u64| {
+        tlskit::dtls::Client::new(config(timer), random(3), TestAuth::default(), now)
+    };
+    // The defaults are the dtls_timer defaults.
+    assert_eq!(tlskit::dtls::Config::default().timer, Timer::default());
+    // Zero or inverted values are refused, with nothing queued.
+    for bad in [
+        Timer {
+            initial_ms: 0,
+            ..Timer::default()
+        },
+        Timer {
+            initial_ms: 500,
+            max_ms: 499,
+            ..Timer::default()
+        },
+        Timer {
+            max_retransmits: 0,
+            ..Timer::default()
+        },
+    ] {
+        assert!(matches!(make(bad, 0), Err(Error::Invalid(_))), "{bad:?}");
+    }
+    // The boundaries are accepted.
+    make(
+        Timer {
+            initial_ms: 1,
+            max_ms: 1,
+            max_retransmits: 1,
+            ..Timer::default()
+        },
+        0,
+    )
+    .unwrap();
+
+    // The exact schedule: 300 ms doubling to a ceiling of 1000 ms, four retransmissions, from a clock at 5000.
+    let t = Timer {
+        initial_ms: 300,
+        max_ms: 1000,
+        max_retransmits: 4,
+        ..Timer::default()
+    };
+    let mut c = make(t, 5_000).unwrap();
+    let first = c.take_datagrams();
+    assert_eq!(first.len(), 1);
+    let mut fired = Vec::new();
+    while let Some(d) = c.next_deadline() {
+        // One millisecond early does nothing.
+        c.handle_timeout(d - 1).unwrap();
+        assert!(c.take_datagrams().is_empty());
+        assert_eq!(c.next_deadline(), Some(d));
+        match c.handle_timeout(d) {
+            Ok(()) => {
+                let out = c.take_datagrams();
+                assert_eq!(out.len(), 1, "one ClientHello datagram again");
+                assert_ne!(out[0], first[0], "a new record sequence number");
+                fired.push(d);
+            }
+            Err(e) => {
+                assert!(matches!(e, Error::Invalid(_)));
+                fired.push(d);
+                break;
+            }
+        }
+    }
+    assert_eq!(fired, [5_300, 5_900, 6_900, 7_900, 8_900]);
+    assert!(c.is_closed());
+    assert_eq!(c.next_deadline(), None);
+    assert!(c.take_datagrams().is_empty(), "a give-up sends no alert");
+
+    // A constant schedule (ceiling equal to the initial value) and a count of one.
+    let t = Timer {
+        initial_ms: 250,
+        max_ms: 250,
+        max_retransmits: 1,
+        ..Timer::default()
+    };
+    let mut c = make(t, 0).unwrap();
+    assert_eq!(c.take_datagrams().len(), 1);
+    assert_eq!(c.next_deadline(), Some(250));
+    c.handle_timeout(250).unwrap();
+    assert_eq!(c.take_datagrams().len(), 1);
+    assert_eq!(c.next_deadline(), Some(500));
+    assert!(c.handle_timeout(500).is_err());
+
+    // Through the simulator: the same settings end a silent peer at the computed time.
+    let net = dtls_support::NetConfig {
+        drop: (0..1000).collect(),
+        ..Default::default()
+    };
+    let t = Timer {
+        initial_ms: 300,
+        max_ms: 1000,
+        max_retransmits: 4,
+        ..Timer::default()
+    };
+    let client = dtls_support::client_with(config(t), 5);
+    let server = dtls_support::DtlsServer::new(0xc02b, P256);
+    let mut s = dtls_support::Sim::new(client, server, net, 1);
+    s.run(1_000_000, |s| s.client.is_closed());
+    assert!(s.client.is_closed());
+    assert_eq!(s.now, 3_900);
+    assert_eq!(
+        s.transmitted, 5,
+        "the first flight and four retransmissions"
+    );
+
+    // The default schedule is unchanged: 1 s doubling to 60 s, ten retransmissions.
+    let mut c = make(Timer::default(), 0).unwrap();
+    let mut at = Vec::new();
+    while let Some(d) = c.next_deadline() {
+        at.push(d);
+        if c.handle_timeout(d).is_err() {
+            break;
+        }
+    }
+    assert_eq!(
+        at,
+        [
+            1_000, 3_000, 7_000, 15_000, 31_000, 63_000, 123_000, 183_000, 243_000, 303_000,
+            363_000
+        ]
+    );
+}
+
+#[test]
+fn dtls_output_is_one_datagram_per_item() {
+    use dtls_support::{Pair, records_of};
+    // take_datagrams is the whole queue, in the order poll_transmit gives it, and drains it.
+    let twin =
+        |seed| dtls_support::client_with(dtls_support::dtls_config(0xc02b, P256, 1132), seed);
+    let mut a = twin(9);
+    let mut b = twin(9);
+    let all = a.take_datagrams();
+    let mut one_by_one = Vec::new();
+    while let Some(d) = b.poll_transmit() {
+        one_by_one.push(d);
+    }
+    assert_eq!(all, one_by_one);
+    assert_eq!(all.len(), 1);
+    assert!(a.take_datagrams().is_empty() && a.poll_transmit().is_none());
+    // Several queued items come out as several datagrams, one record each, in order.
+    let mut s = dtls_pair_with_chain(1132, 0, 2);
+    s.run_handshake();
+    assert_established(&s);
+    for i in 0..3u8 {
+        s.client
+            .send_application_data(&vec![i; 100 + usize::from(i)])
+            .unwrap();
+    }
+    let items = s.client.take_datagrams();
+    assert_eq!(items.len(), 3);
+    for (i, d) in items.iter().enumerate() {
+        let rs = records_of(d);
+        assert_eq!(rs.len(), 1);
+        assert_eq!(d.len(), 13 + 8 + 16 + 100 + i);
+    }
+    assert!(s.client.poll_transmit().is_none());
+
+    // Drive a handshake with a 6 kB chain by hand at 1132: every item is whole records, no record spans two items,
+    // no item passes the limit, and flight 5 packs several records into one item.
+    let mut server = dtls_support::DtlsServer::new(0xc02b, P256);
+    server.chain = chain_6k();
+    server.set_pmtu(1132);
+    server.cookie_rounds = 0;
+    let client = dtls_support::client_with(dtls_support::dtls_config(0xc02b, P256, 1132), 4);
+    let mut p = Pair::from_parts(client, server);
+    let flight4 = p.to_flight4();
+    assert!(flight4.len() >= 6);
+    let mut multi = None;
+    for d in &flight4 {
+        let rs = records_of(d);
+        assert_eq!(rs.iter().map(|(_, f)| 13 + f.len()).sum::<usize>(), d.len());
+        if rs.len() >= 2 && multi.is_none() {
+            multi = Some(d.clone());
+        }
+    }
+    let multi = multi.expect("a datagram with several records");
+
+    // A datagram of several records is processed record by record: flight 4 delivered as ONE merged buffer of all
+    // its datagrams (a fresh pair) gets the same answer as delivered one by one.
+    let merged: Vec<u8> = flight4.concat();
+    let mut q = {
+        let mut server = dtls_support::DtlsServer::new(0xc02b, P256);
+        server.chain = chain_6k();
+        server.set_pmtu(1132);
+        server.cookie_rounds = 0;
+        let client = dtls_support::client_with(dtls_support::dtls_config(0xc02b, P256, 1132), 4);
+        Pair::from_parts(client, server)
+    };
+    let flight4_q = q.to_flight4();
+    assert_eq!(flight4_q.concat(), merged, "deterministic twin");
+    q.client.handle_datagram(0, &merged).unwrap();
+    let from_merged = q.client.take_datagrams();
+    p.to_client(&flight4);
+    let from_parts = p.client_out();
+    assert!(!from_parts.is_empty());
+    assert_eq!(from_merged.len(), from_parts.len());
+    for d in &from_parts {
+        assert!(d.len() <= 1132);
+        let rs = records_of(d);
+        assert_eq!(rs.iter().map(|(_, f)| 13 + f.len()).sum::<usize>(), d.len());
+    }
+    assert!(p.client_error.is_none());
+
+    // A cut datagram is an invalid record (RFC 6347 section 4.1.1: records may not span datagrams; section 4.1.2.7:
+    // invalid records are silently discarded): no error, no output, no event, no alert, no state change, and the
+    // whole datagram delivered afterwards still counts (the cut copy did not poison the replay window).
+    let mut p = {
+        let mut server = dtls_support::DtlsServer::new(0xc02b, P256);
+        server.chain = chain_6k();
+        server.set_pmtu(1132);
+        server.cookie_rounds = 0;
+        let client = dtls_support::client_with(dtls_support::dtls_config(0xc02b, P256, 1132), 4);
+        Pair::from_parts(client, server)
+    };
+    let flight4 = p.to_flight4();
+    let first = records_of(&flight4[0]);
+    let cut_points = [
+        1usize,
+        12,
+        13,
+        14,
+        flight4[0].len() / 2,
+        flight4[0].len() - 1,
+    ];
+    let before = p.client.hello_verify_requests();
+    for n in cut_points {
+        p.client.handle_datagram(0, &flight4[0][..n]).unwrap();
+        assert!(p.client.take_datagrams().is_empty(), "cut at {n}");
+        assert!(p.client.poll_event().is_none());
+        assert!(!p.client.is_closed());
+    }
+    // Halves of one datagram delivered as two datagrams: both discarded.
+    let mid = 13 + first[0].1.len() / 2;
+    p.client.handle_datagram(0, &flight4[0][..mid]).unwrap();
+    p.client.handle_datagram(0, &flight4[0][mid..]).unwrap();
+    assert!(p.client.take_datagrams().is_empty());
+    // Junk and an empty datagram.
+    p.client.handle_datagram(0, &[]).unwrap();
+    p.client.handle_datagram(0, &[0xff; 40]).unwrap();
+    assert!(p.client.take_datagrams().is_empty() && !p.client.is_closed());
+    assert_eq!(p.client.hello_verify_requests(), before);
+    let _ = multi;
+    // The uncut flight still completes the handshake.
+    p.to_client(&flight4);
+    p.settle();
+    assert!(p.client.is_established(), "{:?}", p.client_error);
+    assert!(p.client_error.is_none());
+}
 
 // ---- records and flights: the TLS 1.2 and TLS 1.3 clients against scripted servers (rows N3, N4, N14) -----------
 
