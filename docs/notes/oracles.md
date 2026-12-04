@@ -15,7 +15,6 @@ in as data. None is a specification vector.
 | `tests/rsa.rs`, `tests/common/rfc8448.rs` | RFC 8448 signatures and certificate data | extracted by script from the RFC text | published (RFC 8448), checked against the text |
 | `tests/ec_x25519.rs` `small_order_points_are_refused` | low-order point octets | from memory, checked by the in-test slow reference | unverified source; row says so |
 | `tests/common/rfc8448_trace.rs` | the three RFC 8448 traces (sections 3, 5, 7) as named octet strings | parsed by a Python script from the RFC text, outside the repository; lengths asserted | published (RFC 8448), checked against the text; the script is not in the repository |
-=======
 | `tests/audit_ec.rs` `SMALL_Y_256`, `SMALL_Y_384` | P-256 point with y = 5, P-384 point with y = 1 (x-coordinates) | one-off Python polynomial gcd for roots of `x^3 - 3x + b - y^2` | oracle; every test re-checks the curve equation with `ec_support` |
 | `tests/ec_support` | affine reference for P-256, P-384, X25519 | written in the tests | cross-check, not a vector |
 | `src/ec` formulas (`weier.rs`) | Renes-Costello-Batina complete formulas | from memory | validated only by agreement with the affine reference |
