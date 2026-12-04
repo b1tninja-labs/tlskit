@@ -926,7 +926,8 @@ fn finished_is_checked_and_ordered() {
 
 #[test]
 fn transcript_covers_the_right_messages() {
-    // A HelloRequest in the middle of the handshake is ignored and not hashed (RFC 5246 section 7.4.1.1):
+    // A HelloRequest in the middle of the handshake is refused by the default policy and never hashed (RFC 5246
+    // section 7.4.1.1); the outputs here are filtered to handshake messages:
     // the server's transcript has none, and the Finished messages still agree.
     let mut server = Server::new(0xc02b, X25519);
     let mut auth = TestAuth::default();
