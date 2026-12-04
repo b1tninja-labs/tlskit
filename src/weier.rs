@@ -5,8 +5,9 @@
 //! including doubling, the identity and inverses, so no input needs a special case and none can steer control flow.
 //! The identity is `(0 : 1 : 0)`.
 //!
-//! Scalar multiplication is a fixed-length double-and-add-always over all `64 N` bits with a masked select, so the
-//! sequence of field operations and memory accesses does not depend on the scalar.
+//! Secret-scalar multiplication ([`Curve::mul`]) is a fixed 4-bit window over all `64 N` bits with a constant-time
+//! table select, so the sequence of field operations and memory accesses does not depend on the scalar.
+//! [`Curve::mul_add_vartime`] is the separate, variable-time double-scalar path for signature verification.
 
 // Justified allows for this module: names such as `a`, `b`, `x2` mirror the published formulas so the code can
 // be read against them line by line; the `as` casts split a wide product into limbs or take one octet of a limb
@@ -18,7 +19,7 @@
     clippy::wrong_self_convention
 )]
 
-use crate::mont::{Field, hex_limbs, is_zero_bit, mask, select, to_mont_const};
+use crate::mont::{Field, hex_limbs, is_zero_bit, mask, to_mont_const};
 
 /// A projective point with coordinates in Montgomery form.
 #[derive(Clone, Copy)]
@@ -196,18 +197,91 @@ impl<const N: usize> Curve<N> {
         }
     }
 
-    /// `k * p` for a plain-integer scalar `k` (little-endian limbs), over all `64 N` bits.
-    pub(crate) fn mul(&self, k: &[u64; N], p: &Proj<N>) -> Proj<N> {
-        let mut acc = self.infinity();
-        for i in (0..64 * N).rev() {
-            acc = self.double(&acc);
-            let sum = self.add(&acc, p);
-            let m = mask((k[i / 64] >> (i % 64)) & 1);
-            acc = Proj {
-                x: select(m, &sum.x, &acc.x),
-                y: select(m, &sum.y, &acc.y),
-                z: select(m, &sum.z, &acc.z),
+    /// `[0 * p, 1 * p, ..., 15 * p]`. The sequence of operations does not depend on `p`.
+    fn window_table(&self, p: &Proj<N>) -> [Proj<N>; 16] {
+        let mut t = [self.infinity(); 16];
+        t[1] = *p;
+        for i in 2..16 {
+            t[i] = if i % 2 == 0 {
+                self.double(&t[i / 2])
+            } else {
+                self.add(&t[i - 1], p)
             };
+        }
+        t
+    }
+
+    /// `t[digit]` for `digit < 16`, reading every entry and combining them with masks, so the memory
+    /// access pattern does not depend on `digit`.
+    fn select_entry(t: &[Proj<N>; 16], digit: u64) -> Proj<N> {
+        let mut out = Proj {
+            x: [0; N],
+            y: [0; N],
+            z: [0; N],
+        };
+        for (i, e) in (0u64..).zip(t.iter()) {
+            // 1 when `digit == i`; both are below 16, so `(digit ^ i) - 1` only wraps when they are equal.
+            let m = mask((digit ^ i).wrapping_sub(1) >> 63);
+            for j in 0..N {
+                out.x[j] |= e.x[j] & m;
+                out.y[j] |= e.y[j] & m;
+                out.z[j] |= e.z[j] & m;
+            }
+        }
+        out
+    }
+
+    /// `k * p` for a plain-integer scalar `k` (little-endian limbs), which may be **secret**.
+    ///
+    /// Fixed 4-bit windows over all `64 N` bits, most significant first: every window is four doublings, one
+    /// constant-time table select over all 16 entries and one complete addition (digit zero selects the
+    /// identity, which the complete formula absorbs). The sequence of field operations, the branches and the
+    /// memory addresses depend only on `N`, never on `k` or `p`.
+    pub(crate) fn mul(&self, k: &[u64; N], p: &Proj<N>) -> Proj<N> {
+        let table = self.window_table(p);
+        let digit = |w: usize| (k[w / 16] >> (4 * (w % 16))) & 15;
+        let top = 16 * N - 1;
+        let mut acc = Self::select_entry(&table, digit(top));
+        for w in (0..top).rev() {
+            for _ in 0..4 {
+                acc = self.double(&acc);
+            }
+            acc = self.add(&acc, &Self::select_entry(&table, digit(w)));
+        }
+        acc
+    }
+
+    /// `u * p + v * q` for **public** scalars (Shamir's trick: one shared chain of doublings, 4-bit windows
+    /// of both scalars interleaved).
+    ///
+    /// Variable time on purpose: it skips zero windows and starts at the first non-zero one, and indexes the
+    /// tables by the digits. Only signature verification uses it, where `u`, `v`, `p` and `q` are all derived
+    /// from public values. Never call it with a secret scalar; [`Curve::mul`] is the secret path.
+    pub(crate) fn mul_add_vartime(
+        &self,
+        u: &[u64; N],
+        p: &Proj<N>,
+        v: &[u64; N],
+        q: &Proj<N>,
+    ) -> Proj<N> {
+        let tp = self.window_table(p);
+        let tq = self.window_table(q);
+        let digit = |k: &[u64; N], w: usize| ((k[w / 16] >> (4 * (w % 16))) & 15) as usize;
+        let mut acc = self.infinity();
+        let mut started = false;
+        for w in (0..16 * N).rev() {
+            if started {
+                for _ in 0..4 {
+                    acc = self.double(&acc);
+                }
+            }
+            for (k, t) in [(u, &tp), (v, &tq)] {
+                let d = digit(k, w);
+                if d != 0 {
+                    acc = if started { self.add(&acc, &t[d]) } else { t[d] };
+                    started = true;
+                }
+            }
         }
         acc
     }

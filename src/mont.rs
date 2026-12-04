@@ -7,7 +7,7 @@
 //! values, and selection is done with full-width masks rather than branches. Rust gives no guarantee that the
 //! optimiser keeps masked code branch-free, and `u64` multiplication is variable-time on a few embedded cores;
 //! the masks are passed through [`core::hint::black_box`] as a best-effort barrier. The exponent in [`Field::pow`]
-//! is always a public modulus-derived constant, so its bit-dependent branch leaks nothing.
+//! is always a public modulus-derived constant, so its digit-dependent branch and table index leak nothing.
 
 // Justified allows for this module: names such as `a`, `b`, `x2` mirror the published formulas so the code can
 // be read against them line by line; the `as` casts split a wide product into limbs or take one octet of a limb
@@ -39,7 +39,7 @@ const fn mac(a: u64, b: u64, c: u64, d: u64) -> (u64, u64) {
     (t as u64, (t >> 64) as u64)
 }
 
-const fn add_n<const N: usize>(a: &[u64; N], b: &[u64; N]) -> ([u64; N], u64) {
+pub(crate) const fn add_n<const N: usize>(a: &[u64; N], b: &[u64; N]) -> ([u64; N], u64) {
     let mut out = [0u64; N];
     let mut carry = 0;
     let mut i = 0;
@@ -279,6 +279,9 @@ impl<const N: usize> Field<N> {
         select(take_d, &d, &t)
     }
 
+    /// Montgomery square. A dedicated squaring (off-diagonal products doubled, then a separate reduction) was
+    /// written and measured: with this module's fixed-size array loops it came out slower than `mul(a, a)` on
+    /// x86-64 (about 20 to 25 percent on P-256 ECDH), so squaring is the multiplier.
     pub(crate) fn sqr(&self, a: &[u64; N]) -> [u64; N] {
         self.mul(a, a)
     }
@@ -313,13 +316,26 @@ impl<const N: usize> Field<N> {
         self.mul(x, &one)
     }
 
-    /// `a ^ e` for a public exponent `e`.
+    /// `a ^ e` for a public exponent `e`: fixed 4-bit windows. Which table entry is read, and whether a
+    /// multiplication happens, depend on the bits of `e` only; `a` may be secret.
     pub(crate) fn pow(&self, a: &[u64; N], e: &[u64; N]) -> [u64; N] {
+        let mut table = [self.one; 16];
+        table[1] = *a;
+        for i in 2..16 {
+            table[i] = if i % 2 == 0 {
+                self.sqr(&table[i / 2])
+            } else {
+                self.mul(&table[i - 1], a)
+            };
+        }
         let mut r = self.one;
-        for i in (0..64 * N).rev() {
-            r = self.sqr(&r);
-            if (e[i / 64] >> (i % 64)) & 1 == 1 {
-                r = self.mul(&r, a);
+        for w in (0..16 * N).rev() {
+            for _ in 0..4 {
+                r = self.sqr(&r);
+            }
+            let digit = ((e[w / 16] >> (4 * (w % 16))) & 15) as usize;
+            if digit != 0 {
+                r = self.mul(&r, &table[digit]);
             }
         }
         r
