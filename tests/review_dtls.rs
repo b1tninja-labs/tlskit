@@ -12,6 +12,7 @@
     clippy::type_complexity,
     clippy::too_many_arguments,
     clippy::needless_range_loop,
+    clippy::explicit_counter_loop,
     clippy::many_single_char_names
 )]
 
