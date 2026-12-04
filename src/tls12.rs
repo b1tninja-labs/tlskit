@@ -47,11 +47,12 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::auth::{Authenticator, ServerAuth, SignatureScheme, Verdict};
+use crate::dtls_frag;
 use crate::error::{Alert, Error, Result};
 use crate::hash::{Digest, Hash};
 use crate::record::{
-    ContentType, HandshakeBuffer as RecordHandshakeBuffer, Received, Tls12Protection,
-    Tls12Receiver, Tls12Sender, Tls12WriteKeys,
+    ContentType, DTLS12_VERSION, HandshakeBuffer as RecordHandshakeBuffer, Received,
+    Tls12Protection, Tls12Receiver, Tls12Sender, Tls12WriteKeys,
 };
 use crate::rsa::RsaPublicKey;
 use crate::sha2::{Sha256, Sha384};
@@ -300,6 +301,15 @@ pub struct Handshake {
     read_keys: Option<TrafficKeys>,
     expected_server_finished: Vec<u8>,
     pending_alert: Option<Alert>,
+    dtls: Option<DtlsMode>,
+}
+
+/// What the engine needs to speak DTLS 1.2 instead of TLS 1.2 (see [`Handshake::new_dtls`]).
+struct DtlsMode {
+    /// The `ClientHello` body as the TLS encoder wrote it; `dtls_client_hello` rewrites version and cookie.
+    hello_body: Vec<u8>,
+    /// `message_seq` of the next message this engine sends (RFC 6347 section 4.2.2).
+    send_seq: u16,
 }
 
 impl core::fmt::Debug for Handshake {
@@ -486,8 +496,114 @@ impl Handshake {
             read_keys: None,
             expected_server_finished: Vec::new(),
             pending_alert: None,
+            dtls: None,
         };
         Ok((engine, hello))
+    }
+
+    /// Starts a DTLS 1.2 handshake (RFC 6347): validates `config` and draws `ClientHello.random` like
+    /// [`Handshake::new`], but sends nothing yet. [`Handshake::dtls_client_hello`] produces the `ClientHello`
+    /// (once, or again with a cookie after a `HelloVerifyRequest`).
+    ///
+    /// In this mode every handshake message, in both directions, is in its DTLS form: the 12-octet header with
+    /// `message_seq`, fragment offset 0 and fragment length equal to the length (RFC 6347 section 4.2.6 hashes
+    /// exactly that, whatever the fragmentation). [`Handshake::handle_handshake`] takes such a message and
+    /// [`Output::Handshake`] carries one. The `ServerHello` must carry `{254, 253}`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Handshake::new`], and [`Error::Invalid`] when [`Config::tls13_capable`] is set (DTLS 1.3 is a different
+    /// protocol).
+    pub fn new_dtls(config: Config, rng: Box<dyn Random>) -> Result<Self> {
+        if config.tls13_capable {
+            return Err(Error::Invalid("a DTLS 1.2 client cannot offer TLS 1.3"));
+        }
+        let (mut engine, hello) = Self::new(config, rng)?;
+        let (_, body) = msg::split_handshake(&hello)?;
+        engine.dtls = Some(DtlsMode {
+            hello_body: body.to_vec(),
+            send_seq: 0,
+        });
+        engine.transcript.clear();
+        Ok(engine)
+    }
+
+    /// DTLS: the `ClientHello` in DTLS form with `message_seq` and `cookie` (empty for the first). The random,
+    /// session id, suites and extensions are the same every time, as RFC 6347 section 4.2.1 requires of the
+    /// retransmission with a cookie. The transcript restarts with this message, which is the rule that the first
+    /// `ClientHello` and the `HelloVerifyRequest` are not hashed (RFC 6347 section 4.2.1, section 4.2.6); the next
+    /// message the engine sends is numbered `message_seq + 1`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] outside DTLS mode or after the `ServerHello`; [`Error::TooLong`] for a cookie over 255
+    /// octets.
+    pub fn dtls_client_hello(&mut self, cookie: &[u8], message_seq: u16) -> Result<Vec<u8>> {
+        if self.state != State::WaitServerHello {
+            return Err(Error::Invalid("ClientHello after the ServerHello"));
+        }
+        let Some(mode) = self.dtls.as_mut() else {
+            return Err(Error::Invalid("not a DTLS handshake"));
+        };
+        let mut r = crate::wire::Reader::new(&mode.hello_body);
+        r.u16()?; // client_version: replaced
+        let random = r.take(32)?;
+        let session_id = r.vec8()?;
+        let rest = r.rest();
+        let mut w = crate::wire::Writer::new();
+        w.u16(DTLS12_VERSION);
+        w.bytes(random);
+        w.vec8(|w| {
+            w.bytes(session_id.peek_rest());
+            Ok(())
+        })?;
+        w.vec8(|w| {
+            w.bytes(cookie);
+            Ok(())
+        })?;
+        w.bytes(rest);
+        let message = dtls_frag::transcript_form(
+            msg::handshake_type::CLIENT_HELLO,
+            message_seq,
+            w.as_slice(),
+        )?;
+        mode.send_seq = message_seq.wrapping_add(1);
+        self.transcript.clear();
+        self.transcript.extend_from_slice(&message);
+        Ok(message)
+    }
+
+    /// Splits one complete message into type and body: TLS form, or in DTLS mode the unfragmented DTLS form.
+    fn split_message<'a>(&self, message: &'a [u8]) -> Result<(u8, &'a [u8])> {
+        if self.dtls.is_none() {
+            return msg::split_handshake(message);
+        }
+        let f = dtls_frag::Fragment::parse(message)?;
+        if f.fragment_offset != 0 || f.body.len() != f.length as usize {
+            return Err(Error::Invalid("handshake message is fragmented"));
+        }
+        Ok((f.msg_type, f.body))
+    }
+
+    /// Frames a message this engine sends: TLS header, or in DTLS mode the next `message_seq`.
+    fn frame_message(&mut self, msg_type: u8, body: &[u8]) -> Result<Vec<u8>> {
+        match self.dtls.as_mut() {
+            None => msg::encode_handshake(msg_type, body),
+            Some(mode) => {
+                let m = dtls_frag::transcript_form(msg_type, mode.send_seq, body)?;
+                mode.send_seq = mode.send_seq.wrapping_add(1);
+                Ok(m)
+            }
+        }
+    }
+
+    /// The version the `ServerHello` must carry.
+    fn wire_version(&self) -> u16 {
+        if self.dtls.is_some() {
+            DTLS12_VERSION
+        } else {
+            msg::TLS12_VERSION
+        }
     }
 
     /// True once the handshake is complete and until the connection closes or fails. Application data is accepted
@@ -670,7 +786,7 @@ impl Handshake {
     }
 
     fn on_handshake(&mut self, message: &[u8], auth: &mut dyn Authenticator) -> Step<Vec<Output>> {
-        let (t, body) = dec(msg::split_handshake(message))?;
+        let (t, body) = dec(self.split_message(message))?;
         if t == handshake_type::HELLO_REQUEST {
             // Not hashed, ignored during a handshake, refused politely afterwards (RFC 5246 section 7.4.1.1).
             if !body.is_empty() {
@@ -745,7 +861,7 @@ impl Handshake {
                 );
             }
         }
-        if sh.version != msg::TLS12_VERSION {
+        if sh.version != self.wire_version() {
             return fail(Alert::ProtocolVersion, "server version is not TLS 1.2");
         }
         if !self.session_id.is_empty() && sh.session_id == self.session_id {
@@ -988,7 +1104,7 @@ impl Handshake {
             };
             // PreMasterSecret: the offered client_version then 46 random octets (RFC 5246 section 7.4.7.1).
             let mut pms = Secret(vec![0u8; 48]);
-            pms.0[..2].copy_from_slice(&msg::TLS12_VERSION.to_be_bytes());
+            pms.0[..2].copy_from_slice(&self.wire_version().to_be_bytes());
             self.rng.fill(&mut pms.0[2..]);
             let k = key.modulus_bits().div_ceil(8);
             let Some(ps_len) = k.checked_sub(48 + 3) else {
@@ -1078,18 +1194,12 @@ impl Handshake {
         let mut out = Vec::new();
         if self.cert_requested {
             // No client certificate: an empty Certificate (RFC 5246 section 7.4.2).
-            let m = dec(msg::encode_handshake(
-                handshake_type::CERTIFICATE,
-                &[0, 0, 0],
-            ))?;
+            let m = dec(self.frame_message(handshake_type::CERTIFICATE, &[0, 0, 0]))?;
             self.transcript.extend_from_slice(&m);
             out.push(Output::Handshake(m));
         }
         let (cke_body, pms) = self.client_key_exchange(params.kx)?;
-        let cke = dec(msg::encode_handshake(
-            handshake_type::CLIENT_KEY_EXCHANGE,
-            &cke_body,
-        ))?;
+        let cke = dec(self.frame_message(handshake_type::CLIENT_KEY_EXCHANGE, &cke_body))?;
         self.transcript.extend_from_slice(&cke);
         out.push(Output::Handshake(cke));
 
@@ -1115,7 +1225,7 @@ impl Handshake {
         self.read_keys = Some(server_keys);
 
         let verify = finished_verify_data(params.prf, &master, true, &self.transcript);
-        let finished = dec(msg::encode_handshake(handshake_type::FINISHED, &verify))?;
+        let finished = dec(self.frame_message(handshake_type::FINISHED, &verify))?;
         self.transcript.extend_from_slice(&finished);
         self.expected_server_finished =
             finished_verify_data(params.prf, &master, false, &self.transcript).to_vec();
@@ -1150,7 +1260,7 @@ const fn protection_of(bulk: Bulk) -> Tls12Protection {
     }
 }
 
-fn write_keys_of(keys: &TrafficKeys) -> Result<Tls12WriteKeys> {
+pub(crate) fn write_keys_of(keys: &TrafficKeys) -> Result<Tls12WriteKeys> {
     let params = keys
         .suite()
         .params()
