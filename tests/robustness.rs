@@ -9,10 +9,6 @@ fn decoders_survive_corruption() {}
 fn engines_survive_corruption() {}
 
 #[test]
-#[ignore = "not implemented: no secret in debug or error"]
-fn no_secret_in_debug_or_error() {}
-
-#[test]
 #[ignore = "not implemented: secret dependent branches reviewed"]
 fn secret_dependent_branches_reviewed() {}
 

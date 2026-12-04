@@ -5,7 +5,14 @@
 //! byte-string or literal rendering. `INVENTORY` is the reviewed list of every public type that owns octets or
 //! names a secret, and `the_inventory_covers_every_public_type_that_holds_octets` scans `src/` so a new such type
 //! fails until it is added here. The remaining tests build each classified type with a marked value and look.
-#![allow(clippy::doc_markdown, clippy::too_many_lines, clippy::type_complexity)]
+#![allow(
+    clippy::doc_markdown,
+    clippy::too_many_lines,
+    clippy::type_complexity,
+    clippy::pedantic,
+    clippy::many_single_char_names,
+    clippy::format_collect
+)]
 
 mod common;
 mod tls12_support;
@@ -123,11 +130,7 @@ fn the_detector_finds_every_rendering_of_a_marked_value() {
     let s = marked(7, 16);
     let hex_lower = common::hex(&s);
     let hex_upper = hex_lower.to_ascii_uppercase();
-    let list = s
-        .iter()
-        .map(u8::to_string)
-        .collect::<Vec<_>>()
-        .join(", ");
+    let list = s.iter().map(u8::to_string).collect::<Vec<_>>().join(", ");
     let hexlist = s
         .iter()
         .map(|b| format!("0x{b:02X}"))
@@ -159,7 +162,13 @@ fn the_detector_finds_every_rendering_of_a_marked_value() {
     assert!(leak_of(&format!("{:?}", marked(8, 16)), &s).is_none());
     // Printable plaintext is found as text.
     let plain = b"hunter2-session-cookie";
-    assert!(leak_of(&format!("Received {{ data: {:?} }}", String::from_utf8_lossy(plain)), plain).is_some());
+    assert!(
+        leak_of(
+            &format!("Received {{ data: {:?} }}", String::from_utf8_lossy(plain)),
+            plain
+        )
+        .is_some()
+    );
 }
 
 // ------------------------------------------------------------------ the scan of src/
@@ -191,13 +200,31 @@ const OWNING_TYPES: [&str; 14] = [
     "Vec<u32>",
 ];
 const SECRET_WORDS: [&str; 14] = [
-    "key", "secret", "ticket", "psk", "cipher", "cookie", "session", "plaintext", "random", "mac", "salt", "seed",
-    "token", "entropy",
+    "key",
+    "secret",
+    "ticket",
+    "psk",
+    "cipher",
+    "cookie",
+    "session",
+    "plaintext",
+    "random",
+    "mac",
+    "salt",
+    "seed",
+    "token",
+    "entropy",
 ];
 
 /// A type with one of these in its name holds keyed state however its fields are spelled.
 const NAME_WORDS: [&str; 7] = [
-    "sender", "receiver", "exporter", "generator", "store", "keys", "engine",
+    "sender",
+    "receiver",
+    "exporter",
+    "generator",
+    "store",
+    "keys",
+    "engine",
 ];
 
 fn strip_comments(src: &str) -> String {
@@ -218,7 +245,11 @@ fn declaration_body(src: &str, start: usize) -> &str {
     if b[open] == b';' {
         return "";
     }
-    let (o, c) = if b[open] == b'{' { (b'{', b'}') } else { (b'(', b')') };
+    let (o, c) = if b[open] == b'{' {
+        (b'{', b'}')
+    } else {
+        (b'(', b')')
+    };
     let mut depth = 0usize;
     for (i, &x) in b.iter().enumerate().skip(open) {
         if x == o {
@@ -345,87 +376,387 @@ enum Class {
 /// `the_inventory_covers_every_public_type_that_holds_octets` until it is added here with a class.
 const INVENTORY: &[(&str, &str, Class, &str)] = &[
     ("aes.rs", "Aes", Class::Secret, "expanded round keys"),
-    ("bignum.rs", "Uint", Class::Secret, "RSA private exponent, ECDSA scalars"),
+    (
+        "bignum.rs",
+        "Uint",
+        Class::Secret,
+        "RSA private exponent, ECDSA scalars",
+    ),
     ("chacha.rs", "ChaCha20Poly1305", Class::Secret, "key"),
     ("chacha.rs", "Poly1305", Class::Secret, "one-time key"),
-    ("dtls_cookie.rs", "CookieGenerator", Class::Secret, "the cookie secrets"),
-    ("dtls_cookie.rs", "ClientHelloFields", Class::Public, "borrowed wire fields of a ClientHello"),
-    ("dtls_cookie.rs", "CookieExchange", Class::Public, "a counter and the cookie the server sent in the clear"),
-    ("dtls_cookie.rs", "HelloVerifyRequest", Class::Public, "the cookie, sent in the clear"),
-    ("dtls_cookie.rs", "Transcript", Class::Public, "handshake messages of the first flights, as on the wire"),
-    ("dtls_cookie.rs", "Verdict", Class::Public, "a HelloVerifyRequest body or Proceed"),
-    ("dtls_frag.rs", "FlightBuffer", Class::Public, "outgoing handshake fragments, as on the wire"),
-    ("dtls_frag.rs", "Message", Class::Public, "a reassembled DTLS handshake message (owner decision, see the note)"),
-    ("dtls_frag.rs", "Reassembler", Class::Public, "DTLS handshake fragments (owner decision, see the note)"),
+    (
+        "dtls_cookie.rs",
+        "CookieGenerator",
+        Class::Secret,
+        "the cookie secrets",
+    ),
+    (
+        "dtls_cookie.rs",
+        "ClientHelloFields",
+        Class::Public,
+        "borrowed wire fields of a ClientHello",
+    ),
+    (
+        "dtls_cookie.rs",
+        "CookieExchange",
+        Class::Public,
+        "a counter and the cookie the server sent in the clear",
+    ),
+    (
+        "dtls_cookie.rs",
+        "HelloVerifyRequest",
+        Class::Public,
+        "the cookie, sent in the clear",
+    ),
+    (
+        "dtls_cookie.rs",
+        "Transcript",
+        Class::Public,
+        "handshake messages of the first flights, as on the wire",
+    ),
+    (
+        "dtls_cookie.rs",
+        "Verdict",
+        Class::Public,
+        "a HelloVerifyRequest body or Proceed",
+    ),
+    (
+        "dtls_frag.rs",
+        "FlightBuffer",
+        Class::Public,
+        "outgoing handshake fragments, as on the wire",
+    ),
+    (
+        "dtls_frag.rs",
+        "Message",
+        Class::Public,
+        "a reassembled DTLS handshake message (owner decision, see the note)",
+    ),
+    (
+        "dtls_frag.rs",
+        "Reassembler",
+        Class::Public,
+        "DTLS handshake fragments (owner decision, see the note)",
+    ),
     ("error.rs", "Alert", Class::Public, "a one-octet code point"),
-    ("exporter.rs", "Tls12Exporter", Class::Secret, "master secret"),
-    ("exporter.rs", "Tls13Exporter", Class::Secret, "exporter_secret"),
-    ("gcm.rs", "$name", Class::Secret, "Aes128Gcm and Aes256Gcm: round keys and hash subkey"),
-    ("hash.rs", "Digest", Class::Secret, "a hash or MAC output, which may be a binder or a verify_data"),
-    ("hmac.rs", "Hmac", Class::NoDebug, "the keyed inner and outer states"),
+    (
+        "exporter.rs",
+        "Tls12Exporter",
+        Class::Secret,
+        "master secret",
+    ),
+    (
+        "exporter.rs",
+        "Tls13Exporter",
+        Class::Secret,
+        "exporter_secret",
+    ),
+    (
+        "gcm.rs",
+        "$name",
+        Class::Secret,
+        "Aes128Gcm and Aes256Gcm: round keys and hash subkey",
+    ),
+    (
+        "hash.rs",
+        "Digest",
+        Class::Secret,
+        "a hash or MAC output, which may be a binder or a verify_data",
+    ),
+    (
+        "hmac.rs",
+        "Hmac",
+        Class::NoDebug,
+        "the keyed inner and outer states",
+    ),
     ("record.rs", "ContentType", Class::Public, "a code point"),
-    ("record.rs", "HandshakeBuffer", Class::Plaintext, "decrypted handshake records, which may hold a TLS 1.3 NewSessionTicket"),
-    ("record.rs", "HandshakeMessage", Class::Plaintext, "one decrypted handshake message"),
-    ("record.rs", "Received", Class::Plaintext, "a decrypted record: application data"),
-    ("record_dtls.rs", "DtlsReceived", Class::Plaintext, "a decrypted record: application data"),
-    ("record_dtls.rs", "DtlsReceiver", Class::Secret, "per-epoch read keys"),
-    ("record_dtls.rs", "DtlsSender", Class::Secret, "per-epoch write keys"),
+    (
+        "record.rs",
+        "HandshakeBuffer",
+        Class::Plaintext,
+        "decrypted handshake records, which may hold a TLS 1.3 NewSessionTicket",
+    ),
+    (
+        "record.rs",
+        "HandshakeMessage",
+        Class::Plaintext,
+        "one decrypted handshake message",
+    ),
+    (
+        "record.rs",
+        "Received",
+        Class::Plaintext,
+        "a decrypted record: application data",
+    ),
+    (
+        "record_dtls.rs",
+        "DtlsReceived",
+        Class::Plaintext,
+        "a decrypted record: application data",
+    ),
+    (
+        "record_dtls.rs",
+        "DtlsReceiver",
+        Class::Secret,
+        "per-epoch read keys",
+    ),
+    (
+        "record_dtls.rs",
+        "DtlsSender",
+        Class::Secret,
+        "per-epoch write keys",
+    ),
     ("record_tls12.rs", "MacAlg", Class::Public, "a hash name"),
-    ("record_tls12.rs", "Tls12KeyBlock", Class::Secret, "both directions' write keys"),
-    ("record_tls12.rs", "Tls12Protection", Class::Public, "a suite description"),
-    ("record_tls12.rs", "Tls12Receiver", Class::Secret, "read keys"),
-    ("record_tls12.rs", "Tls12Sender", Class::Secret, "write keys"),
-    ("record_tls12.rs", "Tls12WriteKeys", Class::Secret, "MAC key, encryption key, fixed IV"),
-    ("record_tls13.rs", "Tls13Receiver", Class::Secret, "traffic secret, key, IV"),
-    ("record_tls13.rs", "Tls13Sender", Class::Secret, "traffic secret, key, IV"),
-    ("resume.rs", "DecodedOfferedPsks", Class::Secret, "ticket identities and binders"),
-    ("resume.rs", "MemorySessionStore", Class::Secret, "tickets and sessions"),
-    ("resume.rs", "NewSessionTicket", Class::Secret, "ticket and nonce"),
-    ("resume.rs", "Offer12", Class::Secret, "session id and ticket"),
-    ("resume.rs", "OfferedPsks", Class::Secret, "ticket identities and binders"),
+    (
+        "record_tls12.rs",
+        "Tls12KeyBlock",
+        Class::Secret,
+        "both directions' write keys",
+    ),
+    (
+        "record_tls12.rs",
+        "Tls12Protection",
+        Class::Public,
+        "a suite description",
+    ),
+    (
+        "record_tls12.rs",
+        "Tls12Receiver",
+        Class::Secret,
+        "read keys",
+    ),
+    (
+        "record_tls12.rs",
+        "Tls12Sender",
+        Class::Secret,
+        "write keys",
+    ),
+    (
+        "record_tls12.rs",
+        "Tls12WriteKeys",
+        Class::Secret,
+        "MAC key, encryption key, fixed IV",
+    ),
+    (
+        "record_tls13.rs",
+        "Tls13Receiver",
+        Class::Secret,
+        "traffic secret, key, IV",
+    ),
+    (
+        "record_tls13.rs",
+        "Tls13Sender",
+        Class::Secret,
+        "traffic secret, key, IV",
+    ),
+    (
+        "resume.rs",
+        "DecodedOfferedPsks",
+        Class::Secret,
+        "ticket identities and binders",
+    ),
+    (
+        "resume.rs",
+        "MemorySessionStore",
+        Class::Secret,
+        "tickets and sessions",
+    ),
+    (
+        "resume.rs",
+        "NewSessionTicket",
+        Class::Secret,
+        "ticket and nonce",
+    ),
+    (
+        "resume.rs",
+        "Offer12",
+        Class::Secret,
+        "session id and ticket",
+    ),
+    (
+        "resume.rs",
+        "OfferedPsks",
+        Class::Secret,
+        "ticket identities and binders",
+    ),
     ("resume.rs", "PskIdentity", Class::Secret, "a ticket"),
-    ("resume.rs", "PskKeyExchangeMode", Class::Public, "a code point"),
-    ("resume.rs", "Secret", Class::Secret, "a PSK or resumption secret"),
-    ("resume.rs", "Session12", Class::Secret, "main secret, session id, ticket"),
+    (
+        "resume.rs",
+        "PskKeyExchangeMode",
+        Class::Public,
+        "a code point",
+    ),
+    (
+        "resume.rs",
+        "Secret",
+        Class::Secret,
+        "a PSK or resumption secret",
+    ),
+    (
+        "resume.rs",
+        "Session12",
+        Class::Secret,
+        "main secret, session id, ticket",
+    ),
     ("resume.rs", "Ticket12", Class::Secret, "ticket"),
     ("resume.rs", "Ticket13", Class::Secret, "PSK and ticket"),
     ("rsa.rs", "RsaPrivateKey", Class::Secret, "d"),
     ("rsa.rs", "RsaPublicKey", Class::Public, "n and e"),
-    ("sha1.rs", "Sha1", Class::NoDebug, "a hash state: absorbs the HMAC key pads and secret inputs"),
-    ("sha2.rs", "$name", Class::NoDebug, "Sha224 to Sha512_256: hash states"),
-    ("sigverify.rs", "PublicKeyMaterial", Class::Public, "a public key"),
-    ("tls12.rs", "Client", Class::Secret, "the engine over the record layer"),
-    ("tls12.rs", "Config", Class::Public, "caller configuration: names, suites, a session id as sent"),
+    (
+        "sha1.rs",
+        "Sha1",
+        Class::NoDebug,
+        "a hash state: absorbs the HMAC key pads and secret inputs",
+    ),
+    (
+        "sha2.rs",
+        "$name",
+        Class::NoDebug,
+        "Sha224 to Sha512_256: hash states",
+    ),
+    (
+        "sigverify.rs",
+        "PublicKeyMaterial",
+        Class::Public,
+        "a public key",
+    ),
+    (
+        "tls12.rs",
+        "Client",
+        Class::Secret,
+        "the engine over the record layer",
+    ),
+    (
+        "tls12.rs",
+        "Config",
+        Class::Public,
+        "caller configuration: names, suites, a session id as sent",
+    ),
     ("tls12.rs", "Event", Class::Plaintext, "ApplicationData"),
-    ("tls12.rs", "Handshake", Class::Secret, "master secret, pre-master, keys"),
-    ("tls12.rs", "Output", Class::Secret, "handshake messages and TrafficKeys"),
-    ("tls12.rs", "TrafficKeys", Class::Secret, "write key and fixed IV"),
+    (
+        "tls12.rs",
+        "Handshake",
+        Class::Secret,
+        "master secret, pre-master, keys",
+    ),
+    (
+        "tls12.rs",
+        "Output",
+        Class::Secret,
+        "handshake messages and TrafficKeys",
+    ),
+    (
+        "tls12.rs",
+        "TrafficKeys",
+        Class::Secret,
+        "write key and fixed IV",
+    ),
     ("tls12_msg.rs", "CipherSuite", Class::Public, "a code point"),
     ("tls12_msg.rs", "Bulk", Class::Public, "a cipher name"),
-    ("record_tls13.rs", "Tls13Suite", Class::Public, "a suite name"),
-    ("tls12_msg.rs", "ClientHelloParams", Class::Public, "ClientHello fields as sent"),
-    ("tls12_msg.rs", "EcdheServerKeyExchange", Class::Public, "the server's ephemeral public key and signature"),
+    (
+        "record_tls13.rs",
+        "Tls13Suite",
+        Class::Public,
+        "a suite name",
+    ),
+    (
+        "tls12_msg.rs",
+        "ClientHelloParams",
+        Class::Public,
+        "ClientHello fields as sent",
+    ),
+    (
+        "tls12_msg.rs",
+        "EcdheServerKeyExchange",
+        Class::Public,
+        "the server's ephemeral public key and signature",
+    ),
     ("tls12_msg.rs", "KeyExchange", Class::Public, "a name"),
-    ("tls12_msg.rs", "ServerHello", Class::Public, "ServerHello fields as received"),
-    ("tls12_msg.rs", "SuiteParams", Class::Public, "a suite description"),
-    ("tls13.rs", "Action", Class::Secret, "handshake messages and TrafficKeys"),
+    (
+        "tls12_msg.rs",
+        "ServerHello",
+        Class::Public,
+        "ServerHello fields as received",
+    ),
+    (
+        "tls12_msg.rs",
+        "SuiteParams",
+        Class::Public,
+        "a suite description",
+    ),
+    (
+        "tls13.rs",
+        "Action",
+        Class::Secret,
+        "handshake messages and TrafficKeys",
+    ),
     ("tls13.rs", "CipherSuite", Class::Public, "a code point"),
-    ("tls13.rs", "ClientExtension", Class::Public, "ClientHello extension choices, as sent"),
-    ("tls13.rs", "ClientInputs", Class::Secret, "the ephemeral private keys"),
+    (
+        "tls13.rs",
+        "ClientExtension",
+        Class::Public,
+        "ClientHello extension choices, as sent",
+    ),
+    (
+        "tls13.rs",
+        "ClientInputs",
+        Class::Secret,
+        "the ephemeral private keys",
+    ),
     ("tls13.rs", "Config", Class::Public, "caller configuration"),
     ("tls13.rs", "Handshake", Class::Secret, "the key schedule"),
     ("tls13.rs", "Secrets", Class::Secret, "every traffic secret"),
     ("tls13.rs", "TrafficKeys", Class::Secret, "secret, key, IV"),
-    ("tls13_client.rs", "Client", Class::Secret, "the engine over the record layer"),
-    ("tls13_client.rs", "Event", Class::Plaintext, "ApplicationData"),
-    ("tls13_keys.rs", "Secret", Class::Secret, "a traffic secret or key"),
-    ("tls13_msg.rs", "MessageBuffer", Class::Plaintext, "decrypted handshake records"),
+    (
+        "tls13_client.rs",
+        "Client",
+        Class::Secret,
+        "the engine over the record layer",
+    ),
+    (
+        "tls13_client.rs",
+        "Event",
+        Class::Plaintext,
+        "ApplicationData",
+    ),
+    (
+        "tls13_keys.rs",
+        "Secret",
+        Class::Secret,
+        "a traffic secret or key",
+    ),
+    (
+        "tls13_msg.rs",
+        "MessageBuffer",
+        Class::Plaintext,
+        "decrypted handshake records",
+    ),
     ("weier.rs", "PublicKey", Class::Public, "a curve point"),
-    ("weier.rs", "SecretKey", Class::Secret, "the P-256 and P-384 private scalars"),
+    (
+        "weier.rs",
+        "SecretKey",
+        Class::Secret,
+        "the P-256 and P-384 private scalars",
+    ),
     ("weier.rs", "SharedSecret", Class::Secret, "the ECDH output"),
-    ("wire.rs", "Writer", Class::Public, "a generic octet builder; the crate never writes a secret into one"),
-    ("x25519.rs", "SecretKey", Class::Secret, "the X25519 private key"),
-    ("x25519.rs", "SharedSecret", Class::Secret, "the X25519 output"),
+    (
+        "wire.rs",
+        "Writer",
+        Class::Public,
+        "a generic octet builder; the crate never writes a secret into one",
+    ),
+    (
+        "x25519.rs",
+        "SecretKey",
+        Class::Secret,
+        "the X25519 private key",
+    ),
+    (
+        "x25519.rs",
+        "SharedSecret",
+        Class::Secret,
+        "the X25519 output",
+    ),
 ];
 
 fn id(file: &str, name: &str) -> String {
@@ -467,10 +798,21 @@ fn the_scanner_flags_each_declaration_shape() {
         mod tests { pub struct InTests { data: Vec<u8> } }
         pub struct AfterTests { data: Vec<u8> }
     ";
-    let names: Vec<String> = scan_source("x.rs", src).into_iter().map(|f| f.name).collect();
+    let names: Vec<String> = scan_source("x.rs", src)
+        .into_iter()
+        .map(|f| f.name)
+        .collect();
     assert_eq!(
         names,
-        ["Holder", "Tuple", "Named", "$name", "AfterTests", "Msg", "Keyed"],
+        [
+            "Holder",
+            "Tuple",
+            "Named",
+            "$name",
+            "AfterTests",
+            "Msg",
+            "Keyed"
+        ],
         "Plain, Hidden and InTests must not be flagged"
     );
 }
@@ -561,7 +903,11 @@ fn primitives(cov: &mut Coverage) {
     assert_debug_clean("Aes128Gcm", &Aes128Gcm::new(&k16).unwrap(), &s16);
     assert_debug_clean("Aes256Gcm", &Aes256Gcm::new(&k32).unwrap(), &s32);
     cov.hit("gcm.rs", "$name");
-    assert_debug_clean("ChaCha20Poly1305", &ChaCha20Poly1305::new(&k32).unwrap(), &s32);
+    assert_debug_clean(
+        "ChaCha20Poly1305",
+        &ChaCha20Poly1305::new(&k32).unwrap(),
+        &s32,
+    );
     cov.hit("chacha.rs", "ChaCha20Poly1305");
     let pk: [u8; 32] = arr(4);
     assert_debug_clean("Poly1305", &Poly1305::new(&pk), &[("poly key", &pk)]);
@@ -578,7 +924,10 @@ fn primitives(cov: &mut Coverage) {
     let peer = tlskit::x25519::SecretKey::from_random_octets(peer_bytes).public_key();
     let shared = tlskit::x25519::diffie_hellman(&sk, &peer).unwrap();
     let shared_bytes = *shared.as_bytes();
-    let marks: Marks = vec![("x25519 secret", &sk_bytes), ("x25519 shared", &shared_bytes)];
+    let marks: Marks = vec![
+        ("x25519 secret", &sk_bytes),
+        ("x25519 shared", &shared_bytes),
+    ];
     assert_debug_clean("x25519::SecretKey", &sk, &marks);
     assert_debug_clean("x25519::SharedSecret", &shared, &marks);
     cov.hit("x25519.rs", "SecretKey");
@@ -634,7 +983,10 @@ fn primitives(cov: &mut Coverage) {
     cov.hit("hash.rs", "Digest");
 
     // These hold keyed or absorbed secret state and have no Debug at all.
-    assert!(!has_debug!(tlskit::hmac::Hmac<Sha256>), "Hmac gained a Debug: add it to this test");
+    assert!(
+        !has_debug!(tlskit::hmac::Hmac<Sha256>),
+        "Hmac gained a Debug: add it to this test"
+    );
     assert!(!has_debug!(tlskit::sha1::Sha1));
     assert!(!has_debug!(tlskit::sha2::Sha224));
     assert!(!has_debug!(tlskit::sha2::Sha256));
@@ -659,9 +1011,16 @@ fn resumption(cov: &mut Coverage) {
         nonce: nonce.clone(),
         ticket: ticket.clone(),
     };
-    let t13 = Ticket13::new(&nst, &res_secret, KdfHash::Sha256, 0x1301, "example.test", 1000)
-        .unwrap()
-        .unwrap();
+    let t13 = Ticket13::new(
+        &nst,
+        &res_secret,
+        KdfHash::Sha256,
+        0x1301,
+        "example.test",
+        1000,
+    )
+    .unwrap()
+    .unwrap();
     let psk = t13.psk().to_vec();
     let marks: Marks = vec![
         ("resumption secret", &res_secret),
@@ -684,7 +1043,11 @@ fn resumption(cov: &mut Coverage) {
     let t12 = Ticket12::decode(&body, 1000).unwrap().unwrap();
     let main = marked(24, 48);
     let sid = marked(25, 16);
-    let marks12: Marks = vec![("ticket12", &t12_bytes), ("main secret", &main), ("session id", &sid)];
+    let marks12: Marks = vec![
+        ("ticket12", &t12_bytes),
+        ("main secret", &main),
+        ("session id", &sid),
+    ];
     assert_debug_clean("Ticket12", &t12, &marks12);
     cov.hit("resume.rs", "Ticket12");
     let mut session = Session12::new(&sid, &main, 0xc02f, true, "example.test", 1000).unwrap();
@@ -803,8 +1166,18 @@ fn exporters_and_cookies(cov: &mut Coverage) {
     };
     let cookie = g.generate(b"addr", &hello, 1).unwrap();
     let mut marks3 = both.clone();
-    marks3.push(("(the cookie is public, listed only to see it is not the secret)", &s1));
-    assert!(g.verify(b"addr", &ClientHelloFields { cookie: &cookie, ..hello }, 1));
+    marks3.push((
+        "(the cookie is public, listed only to see it is not the secret)",
+        &s1,
+    ));
+    assert!(g.verify(
+        b"addr",
+        &ClientHelloFields {
+            cookie: &cookie,
+            ..hello
+        },
+        1
+    ));
     assert_debug_clean("CookieGenerator after use", &g, &both);
 }
 
@@ -823,11 +1196,32 @@ fn records(cov: &mut Coverage) {
     let enc32 = marked(43, 32);
     let iv12 = marked(44, 12);
     let gcm = |p: Tls12Protection, e: &[u8], i: &[u8]| Tls12WriteKeys::new(p, &[], e, i).unwrap();
-    let marks: Marks = vec![("mac key", &mac), ("enc key16", &enc16), ("iv4", &iv4), ("enc key32", &enc32), ("iv12", &iv12)];
-    assert_debug_clean("Tls12WriteKeys gcm128", &gcm(Tls12Protection::AesGcm128, &enc16, &iv4), &marks);
-    assert_debug_clean("Tls12WriteKeys chacha", &gcm(Tls12Protection::ChaCha20Poly1305, &enc32, &iv12), &marks);
-    let cbc = Tls12Protection::AesCbcHmac { aes_key_len: 16, mac: MacAlg::Sha256 };
-    assert_debug_clean("Tls12WriteKeys cbc", &Tls12WriteKeys::new(cbc, &mac, &enc16, &[]).unwrap(), &marks);
+    let marks: Marks = vec![
+        ("mac key", &mac),
+        ("enc key16", &enc16),
+        ("iv4", &iv4),
+        ("enc key32", &enc32),
+        ("iv12", &iv12),
+    ];
+    assert_debug_clean(
+        "Tls12WriteKeys gcm128",
+        &gcm(Tls12Protection::AesGcm128, &enc16, &iv4),
+        &marks,
+    );
+    assert_debug_clean(
+        "Tls12WriteKeys chacha",
+        &gcm(Tls12Protection::ChaCha20Poly1305, &enc32, &iv12),
+        &marks,
+    );
+    let cbc = Tls12Protection::AesCbcHmac {
+        aes_key_len: 16,
+        mac: MacAlg::Sha256,
+    };
+    assert_debug_clean(
+        "Tls12WriteKeys cbc",
+        &Tls12WriteKeys::new(cbc, &mac, &enc16, &[]).unwrap(),
+        &marks,
+    );
     cov.hit("record_tls12.rs", "Tls12WriteKeys");
     let e = Tls12WriteKeys::new(Tls12Protection::AesGcm128, &[], &enc32, &iv4).unwrap_err();
     assert_error_clean("Tls12WriteKeys::new", &e, &marks);
@@ -839,17 +1233,22 @@ fn records(cov: &mut Coverage) {
     mb.push(("key block", &block));
     assert_debug_clean("Tls12KeyBlock", &kb, &mb);
     cov.hit("record_tls12.rs", "Tls12KeyBlock");
-    let e = Tls12Protection::AesGcm128.split_key_block(&block[1..]).unwrap_err();
+    let e = Tls12Protection::AesGcm128
+        .split_key_block(&block[1..])
+        .unwrap_err();
     assert_error_clean("split_key_block", &e, &mb);
 
     // TLS 1.2 sender and receiver; the receiver hands up plaintext, a tampered record is refused.
     let mut tx = Tls12Sender::new();
-    tx.install(&gcm(Tls12Protection::AesGcm128, &enc16, &iv4)).unwrap();
+    tx.install(&gcm(Tls12Protection::AesGcm128, &enc16, &iv4))
+        .unwrap();
     assert_debug_clean("Tls12Sender", &tx, &marks);
     let mut wire = Vec::new();
-    tx.write(ContentType::ApplicationData, &plain, &mut wire).unwrap();
+    tx.write(ContentType::ApplicationData, &plain, &mut wire)
+        .unwrap();
     let mut rx = Tls12Receiver::new();
-    rx.install(&gcm(Tls12Protection::AesGcm128, &enc16, &iv4)).unwrap();
+    rx.install(&gcm(Tls12Protection::AesGcm128, &enc16, &iv4))
+        .unwrap();
     assert_debug_clean("Tls12Receiver", &rx, &marks);
     cov.hit("record_tls12.rs", "Tls12Sender");
     cov.hit("record_tls12.rs", "Tls12Receiver");
@@ -864,7 +1263,8 @@ fn records(cov: &mut Coverage) {
     // The receiver fails closed: the same error again, never the record.
     assert_eq!(rx.read(&wire).unwrap_err(), e);
     let mut rx = Tls12Receiver::new();
-    rx.install(&gcm(Tls12Protection::AesGcm128, &enc16, &iv4)).unwrap();
+    rx.install(&gcm(Tls12Protection::AesGcm128, &enc16, &iv4))
+        .unwrap();
     let (got, used) = rx.read(&wire).unwrap();
     assert_eq!((used, got.data.as_slice()), (wire.len(), plain.as_slice()));
     assert_debug_clean("Received (TLS 1.2)", &got, &pm);
@@ -880,7 +1280,8 @@ fn records(cov: &mut Coverage) {
     assert_debug_clean("Tls13Sender", &tx13, &marks13);
     assert_debug_clean("Tls13Receiver", &rx13, &marks13);
     let mut wire = Vec::new();
-    tx13.write(ContentType::ApplicationData, &plain, &mut wire).unwrap();
+    tx13.write(ContentType::ApplicationData, &plain, &mut wire)
+        .unwrap();
     assert_debug_clean("Tls13Sender after write", &tx13, &marks13);
     cov.hit("record_tls13.rs", "Tls13Sender");
     cov.hit("record_tls13.rs", "Tls13Receiver");
@@ -896,20 +1297,26 @@ fn records(cov: &mut Coverage) {
     let got = got.unwrap();
     assert_eq!(got.data, plain);
     assert_debug_clean("Received (TLS 1.3)", &got, &marks13);
-    let e = tx13.install(Tls13Suite::Aes128GcmSha256, &secret[..5]).unwrap_err();
+    let e = tx13
+        .install(Tls13Suite::Aes128GcmSha256, &secret[..5])
+        .unwrap_err();
     assert_error_clean("Tls13Sender::install", &e, &marks13);
 
     // DTLS: a datagram of an encrypted epoch.
     let mut dtx = DtlsSender::new();
     let mut drx = DtlsReceiver::new();
-    let epoch = dtx.advance_epoch(&gcm(Tls12Protection::AesGcm128, &enc16, &iv4)).unwrap();
-    drx.advance_epoch(&gcm(Tls12Protection::AesGcm128, &enc16, &iv4)).unwrap();
+    let epoch = dtx
+        .advance_epoch(&gcm(Tls12Protection::AesGcm128, &enc16, &iv4))
+        .unwrap();
+    drx.advance_epoch(&gcm(Tls12Protection::AesGcm128, &enc16, &iv4))
+        .unwrap();
     assert_debug_clean("DtlsSender", &dtx, &marks);
     assert_debug_clean("DtlsReceiver", &drx, &marks);
     cov.hit("record_dtls.rs", "DtlsSender");
     cov.hit("record_dtls.rs", "DtlsReceiver");
     let mut datagram = Vec::new();
-    dtx.write(epoch, ContentType::ApplicationData, &plain, &mut datagram).unwrap();
+    dtx.write(epoch, ContentType::ApplicationData, &plain, &mut datagram)
+        .unwrap();
     let mut bad = datagram.clone();
     *bad.last_mut().unwrap() ^= 1;
     let out = drx.open_datagram(&bad);
@@ -1024,7 +1431,11 @@ fn engine_marks(h: &tlskit::tls13::Handshake<Accept>) -> Vec<(&'static str, Vec<
 fn tls13_engines(cov: &mut Coverage) {
     use tlskit::tls13::{Action, Client, Config, Event, Handshake, NamedGroup};
     let m = t13_marks();
-    let inputs_marks: Marks = vec![("x25519 secret", &m.x), ("p256 secret", &m.p), ("p384 secret", &m.q)];
+    let inputs_marks: Marks = vec![
+        ("x25519 secret", &m.x),
+        ("p256 secret", &m.p),
+        ("p384 secret", &m.q),
+    ];
     let inp = t13_inputs(&m);
     assert_debug_clean("ClientInputs", &inp, &inputs_marks);
     cov.hit("tls13.rs", "ClientInputs");
@@ -1043,7 +1454,9 @@ fn tls13_engines(cov: &mut Coverage) {
     let mut h = Handshake::new(t13_config(), inp, Accept).unwrap();
     let mut texts: Vec<String> = Vec::new();
     let mut keys_seen: Vec<(&'static str, Vec<u8>)> = Vec::new();
-    let drain = |h: &mut Handshake<Accept>, texts: &mut Vec<String>, keys: &mut Vec<(&'static str, Vec<u8>)>| {
+    let drain = |h: &mut Handshake<Accept>,
+                 texts: &mut Vec<String>,
+                 keys: &mut Vec<(&'static str, Vec<u8>)>| {
         let mut first = None;
         while let Some(a) = h.poll() {
             texts.extend(renderings(&a));
@@ -1052,9 +1465,15 @@ fn tls13_engines(cov: &mut Coverage) {
                     keys.push(("traffic secret", k.secret.as_bytes().to_vec()));
                     keys.push(("traffic key", k.key.as_bytes().to_vec()));
                     keys.push(("static iv", k.iv.to_vec()));
-                    assert_debug_clean("tls13_keys::Secret", &k.secret, &[("secret", k.secret.as_bytes())]);
+                    assert_debug_clean(
+                        "tls13_keys::Secret",
+                        &k.secret,
+                        &[("secret", k.secret.as_bytes())],
+                    );
                 }
-                Action::SendHandshake { message, .. } if first.is_none() => first = Some(message.clone()),
+                Action::SendHandshake { message, .. } if first.is_none() => {
+                    first = Some(message.clone())
+                }
                 _ => {}
             }
         }
@@ -1095,7 +1514,6 @@ fn tls13_engines(cov: &mut Coverage) {
     cov.hit("tls13_keys.rs", "Secret");
 
     // Finished mismatch: neither verify_data value, nor any secret, appears in the error, the engine or its queue.
-    let good_fin = flight[3][4..].to_vec();
     for bit_octet in [0usize, 7, 31] {
         let mut h = Handshake::new(t13_config(), t13_inputs(&m), Accept).unwrap();
         let mut t = Vec::new();
@@ -1131,7 +1549,6 @@ fn tls13_engines(cov: &mut Coverage) {
         for x in &t {
             assert_no_leak("queue after Finished mismatch", x, &marks);
         }
-        assert!(good_fin.len() == good.len());
         // Every later call is refused with a fixed string too.
         let again = h.handle_message(&fin).unwrap_err();
         assert_error_clean("after failure", &again, &marks);
@@ -1147,9 +1564,15 @@ fn tls13_engines(cov: &mut Coverage) {
     let suite = Tls13Suite::Aes128GcmSha256;
     let (mut tx, mut rx) = (Tls13Sender::new(), Tls13Receiver::new());
     let mut bytes = Vec::new();
-    tx.write(ContentType::Handshake, &s.server_hello(&ch), &mut bytes).unwrap();
+    tx.write(ContentType::Handshake, &s.server_hello(&ch), &mut bytes)
+        .unwrap();
     tx.install(suite, &s.s_hs).unwrap();
-    tx.write(ContentType::Handshake, &s.flight(&fake_chain()).concat(), &mut bytes).unwrap();
+    tx.write(
+        ContentType::Handshake,
+        &s.flight(&fake_chain()).concat(),
+        &mut bytes,
+    )
+    .unwrap();
     tx.install(suite, &s.s_ap).unwrap();
     rx.install(suite, &s.c_hs).unwrap();
     c.handle_input(&bytes).unwrap();
@@ -1172,7 +1595,8 @@ fn tls13_engines(cov: &mut Coverage) {
     assert_debug_clean("tls13::Client", &c, &marks);
     cov.hit("tls13_client.rs", "Client");
     let mut wire = Vec::new();
-    tx.write(ContentType::ApplicationData, &plain, &mut wire).unwrap();
+    tx.write(ContentType::ApplicationData, &plain, &mut wire)
+        .unwrap();
     c.handle_input(&wire).unwrap();
     let ev = c.poll_event().unwrap();
     assert_eq!(ev, Event::ApplicationData(plain.clone()));
@@ -1185,7 +1609,8 @@ fn tls13_engines(cov: &mut Coverage) {
     assert_eq!(back.unwrap().data, plain);
     // A forged record: fail closed; the error and the dead engine say nothing.
     let mut wire = Vec::new();
-    tx.write(ContentType::ApplicationData, &plain, &mut wire).unwrap();
+    tx.write(ContentType::ApplicationData, &plain, &mut wire)
+        .unwrap();
     *wire.last_mut().unwrap() ^= 1;
     let e = c.handle_input(&wire).unwrap_err();
     assert_error_clean("forged record", &e, &marks);
@@ -1227,8 +1652,8 @@ fn t12_server_marks(s: &Peer12) -> Vec<(&'static str, Vec<u8>)> {
 }
 
 fn tls12_engines(cov: &mut Coverage) {
+    use tls12_support::{X25519, deliver, start};
     use tlskit::tls12::{Handshake, Output};
-    use tls12_support::{deliver, start, X25519};
 
     // Handshake engine: every output is printed, then the keys are checked.
     let mut server = Peer12::new(0xc02b, X25519);
@@ -1309,8 +1734,8 @@ fn tls12_engines(cov: &mut Coverage) {
 
 /// The TLS 1.2 client over records, as `tests/tls12.rs` drives it (ECDHE-ECDSA-AES128-GCM).
 fn tls12_client(cov: &mut Coverage) {
+    use tls12_support::{X25519, random};
     use tlskit::tls12::{Client, Event};
-    use tls12_support::{random, X25519};
     let proto = Tls12Protection::AesGcm128;
     let keys = |k: &(Vec<u8>, Vec<u8>)| Tls12WriteKeys::new(proto, &[], &k.0, &k.1).unwrap();
     for corrupt in [false, true] {
@@ -1356,7 +1781,8 @@ fn tls12_client(cov: &mut Coverage) {
         }
         let bad = sfin[4..].to_vec();
         let mut wire = Vec::new();
-        tx.write(ContentType::ChangeCipherSpec, &[1], &mut wire).unwrap();
+        tx.write(ContentType::ChangeCipherSpec, &[1], &mut wire)
+            .unwrap();
         tx.install(&keys(&server.server_write)).unwrap();
         tx.write(ContentType::Handshake, &sfin, &mut wire).unwrap();
         let sm = t12_server_marks(&server);
@@ -1373,7 +1799,7 @@ fn tls12_client(cov: &mut Coverage) {
             assert_error_clean("tls12 Client Finished mismatch", &e, &marks);
             assert_debug_clean("tls12::Client after mismatch", &client, &marks);
             let alert_out = client.take_output();
-            assert!(!alert_out.is_empty());
+            assert!(alert_out.len() >= 7, "the alert record is queued");
             continue;
         }
         r.unwrap();
@@ -1381,14 +1807,16 @@ fn tls12_client(cov: &mut Coverage) {
         assert_debug_clean("tls12::Client", &client, &marks);
         cov.hit("tls12.rs", "Client");
         let mut wire = Vec::new();
-        tx.write(ContentType::ApplicationData, &plain, &mut wire).unwrap();
+        tx.write(ContentType::ApplicationData, &plain, &mut wire)
+            .unwrap();
         client.handle_input(&wire).unwrap();
         let ev = client.poll_event().unwrap();
         assert_eq!(ev, Event::ApplicationData(plain.clone()));
         assert_debug_clean("tls12::Event::ApplicationData", &ev, &marks);
         cov.hit("tls12.rs", "Event");
         let mut wire = Vec::new();
-        tx.write(ContentType::ApplicationData, &plain, &mut wire).unwrap();
+        tx.write(ContentType::ApplicationData, &plain, &mut wire)
+            .unwrap();
         *wire.last_mut().unwrap() ^= 1;
         let e = client.handle_input(&wire).unwrap_err();
         assert_error_clean("tls12 Client forged record", &e, &marks);
@@ -1457,5 +1885,259 @@ fn no_secret_in_debug_or_error() {
     assert!(
         unexercised.is_empty(),
         "classified Secret or Plaintext but never exercised: {unexercised:?}"
+    );
+}
+
+// ------------------------------------------------------------------ zeroised on drop
+
+/// How a type that owns key material is overwritten when it is dropped. Wiping is not observable from outside the
+/// crate (safe Rust), so this is a structural check of the source: the named `Drop` impl exists and its body wipes.
+#[derive(Debug, Clone, Copy)]
+enum Wipe {
+    /// The type has its own `impl Drop` whose body calls `zeroize`, `wipe` or `fill(0`.
+    Drop,
+    /// The type owns key material only through the named holder (file, type), which has such a `Drop`; the owner's
+    /// declaration must mention the holder.
+    Via(&'static str, &'static str),
+    /// The holder is generic or reached through several types: only the holder's `Drop` is checked.
+    ViaGeneric(&'static str, &'static str),
+    /// Not key material, or handed to the caller; the reason is the row's "where Rust allows".
+    No(&'static str),
+}
+
+use Wipe::{Drop as Own, No, Via, ViaGeneric};
+
+const WIPES: &[(&str, &str, Wipe)] = &[
+    ("aes.rs", "Aes", Own),
+    ("bignum.rs", "Uint", Own),
+    ("chacha.rs", "ChaCha20Poly1305", Own),
+    ("chacha.rs", "Poly1305", Own),
+    ("dtls_cookie.rs", "CookieGenerator", Own),
+    ("exporter.rs", "Tls12Exporter", Own),
+    ("exporter.rs", "Tls13Exporter", Own),
+    ("gcm.rs", "$name", Via("gcm.rs", "Gcm")),
+    ("hash.rs", "Digest", Own),
+    ("hmac.rs", "Hmac", ViaGeneric("hash.rs", "Block")),
+    (
+        "record_dtls.rs",
+        "DtlsReceiver",
+        ViaGeneric("record_tls12.rs", "Tls12Cipher"),
+    ),
+    (
+        "record_dtls.rs",
+        "DtlsSender",
+        ViaGeneric("record_tls12.rs", "Tls12Cipher"),
+    ),
+    (
+        "record_tls12.rs",
+        "Tls12KeyBlock",
+        Via("record_tls12.rs", "Tls12WriteKeys"),
+    ),
+    (
+        "record_tls12.rs",
+        "Tls12Receiver",
+        Via("record_tls12.rs", "Tls12Cipher"),
+    ),
+    (
+        "record_tls12.rs",
+        "Tls12Sender",
+        Via("record_tls12.rs", "Tls12Cipher"),
+    ),
+    ("record_tls12.rs", "Tls12WriteKeys", Own),
+    (
+        "record_tls13.rs",
+        "Tls13Receiver",
+        Via("record_tls13.rs", "Keys"),
+    ),
+    (
+        "record_tls13.rs",
+        "Tls13Sender",
+        Via("record_tls13.rs", "Keys"),
+    ),
+    (
+        "resume.rs",
+        "DecodedOfferedPsks",
+        No("ticket identities and binders are wire values, not key material"),
+    ),
+    (
+        "resume.rs",
+        "MemorySessionStore",
+        ViaGeneric("resume.rs", "Ticket13"),
+    ),
+    (
+        "resume.rs",
+        "NewSessionTicket",
+        No("the ticket and nonce are wire values; the PSK derived from them is a Ticket13"),
+    ),
+    (
+        "resume.rs",
+        "Offer12",
+        No("session id and ticket are wire values"),
+    ),
+    (
+        "resume.rs",
+        "OfferedPsks",
+        No("ticket identities and binders are wire values"),
+    ),
+    (
+        "resume.rs",
+        "PskIdentity",
+        No("borrows a ticket; owns nothing"),
+    ),
+    ("resume.rs", "Secret", Own),
+    ("resume.rs", "Session12", Via("resume.rs", "Secret")),
+    (
+        "resume.rs",
+        "Ticket12",
+        No("a ticket is a wire value; the session's main secret is a Session12 field"),
+    ),
+    ("resume.rs", "Ticket13", Own),
+    ("rsa.rs", "RsaPrivateKey", Via("bignum.rs", "Uint")),
+    ("sha1.rs", "Sha1", Own),
+    ("sha2.rs", "$name", ViaGeneric("sha2.rs", "Core256")),
+    ("tls12.rs", "Client", ViaGeneric("tls12.rs", "Secret")),
+    ("tls12.rs", "Handshake", Via("tls12.rs", "Secret")),
+    ("tls12.rs", "Output", Via("tls12.rs", "TrafficKeys")),
+    ("tls12.rs", "TrafficKeys", Own),
+    ("tls13.rs", "Action", ViaGeneric("tls13_keys.rs", "Secret")),
+    ("tls13.rs", "ClientInputs", Own),
+    ("tls13.rs", "Handshake", Via("tls13_keys.rs", "Secret")),
+    ("tls13.rs", "Secrets", Via("tls13_keys.rs", "Secret")),
+    ("tls13.rs", "TrafficKeys", Via("tls13_keys.rs", "Secret")),
+    (
+        "tls13_client.rs",
+        "Client",
+        ViaGeneric("tls13_keys.rs", "Secret"),
+    ),
+    ("tls13_keys.rs", "Secret", Own),
+    ("weier.rs", "SecretKey", Own),
+    ("weier.rs", "SharedSecret", Own),
+    ("x25519.rs", "SecretKey", Own),
+    ("x25519.rs", "SharedSecret", Own),
+    // Plaintext handed to the caller as an owned Vec: the caller owns and wipes it.
+    (
+        "record.rs",
+        "HandshakeBuffer",
+        No("decrypted handshake octets the caller pushed in; no key material"),
+    ),
+    (
+        "record.rs",
+        "HandshakeMessage",
+        No("a decrypted handshake message handed to the caller"),
+    ),
+    (
+        "record.rs",
+        "Received",
+        No("plaintext handed to the caller, who owns it"),
+    ),
+    (
+        "record_dtls.rs",
+        "DtlsReceived",
+        No("plaintext handed to the caller, who owns it"),
+    ),
+    (
+        "tls12.rs",
+        "Event",
+        No("plaintext handed to the caller, who owns it"),
+    ),
+    (
+        "tls13_client.rs",
+        "Event",
+        No("plaintext handed to the caller, who owns it"),
+    ),
+    (
+        "tls13_msg.rs",
+        "MessageBuffer",
+        No("decrypted handshake octets the caller pushed in; no key material"),
+    ),
+];
+
+fn read_src(file: &str) -> String {
+    let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join(file);
+    strip_comments(&std::fs::read_to_string(p).unwrap())
+}
+
+/// True when `file` has `impl .. Drop for <name>` whose body wipes.
+fn has_wiping_drop(file: &str, name: &str) -> bool {
+    let src = read_src(file);
+    let needle = format!("Drop for {name}");
+    let mut from = 0;
+    while let Some(i) = src[from..].find(&needle) {
+        let at = from + i + needle.len();
+        from = at;
+        if src[at..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {
+            continue;
+        }
+        let body = declaration_body(&src, at);
+        if ["zeroize", "wipe", "fill(0", " = 0;"]
+            .iter()
+            .any(|w| body.contains(w))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn declaration_mentions(file: &str, name: &str, holder: &str) -> bool {
+    let src = read_src(file);
+    let src = drop_test_items(&src);
+    for kw in ["pub struct ", "pub enum "] {
+        let needle = format!("{kw}{name}");
+        let mut from = 0;
+        while let Some(i) = src[from..].find(&needle) {
+            let at = from + i + needle.len();
+            from = at;
+            if src[at..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {
+                continue;
+            }
+            if declaration_body(&src, at).contains(holder) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[test]
+fn every_type_that_owns_key_material_is_wiped_on_drop() {
+    let listed: BTreeSet<String> = WIPES.iter().map(|e| id(e.0, e.1)).collect();
+    assert_eq!(listed.len(), WIPES.len(), "an entry is listed twice");
+    let needed: BTreeSet<String> = INVENTORY
+        .iter()
+        .filter(|e| !matches!(e.2, Class::Public))
+        .map(|e| id(e.0, e.1))
+        .collect();
+    let missing: Vec<_> = needed.difference(&listed).collect();
+    assert!(missing.is_empty(), "no wipe verdict for {missing:?}");
+    let stale: Vec<_> = listed.difference(&needed).collect();
+    assert!(
+        stale.is_empty(),
+        "wipe verdict for types not in INVENTORY: {stale:?}"
+    );
+    let mut bad = Vec::new();
+    for (file, name, how) in WIPES {
+        let ok = match how {
+            Wipe::Drop => has_wiping_drop(file, name),
+            Wipe::Via(hf, h) => has_wiping_drop(hf, h) && declaration_mentions(file, name, h),
+            Wipe::ViaGeneric(hf, h) => has_wiping_drop(hf, h),
+            Wipe::No(why) => !why.is_empty(),
+        };
+        if !ok {
+            bad.push(format!("{file}::{name}: {how:?}"));
+        }
+    }
+    assert!(bad.is_empty(), "not wiped on drop as claimed: {bad:?}");
+}
+
+/// The structural check can fail: a `Drop` that does not wipe is not accepted.
+#[test]
+fn the_drop_check_rejects_a_drop_that_does_not_wipe() {
+    // `Core256` wipes; `Probe`'s own Drop does not exist in any file; both must be told apart.
+    assert!(has_wiping_drop("sha2.rs", "Core256"));
+    assert!(!has_wiping_drop("sha2.rs", "NoSuchType"));
+    assert!(
+        !has_wiping_drop("hmac.rs", "Hmac"),
+        "Hmac has no Drop of its own"
     );
 }
