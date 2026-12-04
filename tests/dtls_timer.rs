@@ -385,9 +385,10 @@ fn exhaustive_state_transitions() {
     let expected = |s: S, e: Ev| -> (T, A) {
         match (s, e) {
             (S::Prep, Ev::Sent) | (S::Sending, Ev::Sent | Ev::SentLast) => (T::Waiting, A::None),
-            (S::Prep, Ev::SentLast) => (T::Finished, A::Done),
+            (S::Prep, Ev::SentLast) | (S::Wait | S::WaitEmpty, Ev::NextLast) => {
+                (T::Finished, A::Done)
+            }
             (S::Wait | S::WaitEmpty, Ev::Next) => (T::Preparing, A::None),
-            (S::Wait | S::WaitEmpty, Ev::NextLast) => (T::Finished, A::Done),
             (S::Wait, Ev::Dup | Ev::Timeout) => (T::Sending, A::Retransmit),
             (S::Hold, Ev::Dup) => (T::Finished, A::Retransmit),
             (S::Hold, Ev::Timeout) => (T::Finished, A::Release),
@@ -418,8 +419,8 @@ fn deterministic_for_the_same_inputs() {
         let mut x = seed;
         let mut rnd = move || {
             x = x
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
             x >> 33
         };
         let mut m = Retransmitter::new(Role::Client, Config::default());
