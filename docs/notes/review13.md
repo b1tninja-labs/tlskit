@@ -274,5 +274,7 @@ Each row: change, test that failed, change reverted (all in the worktree, verifi
 | the client `"traffic upd"` label changed | `ks` fails |
 | client: accept `0x0401` in `valid_in_certificate_verify` | `ccv` fails |
 | client: accept `KeyUpdate` request value 2 | `cku` fails |
+| server: pre_shared_key last-extension check disabled | `spk` (first test) fails |
+| client: cookie insertion disabled | `cck` fails |
 
 All rows were run on the merged tree (each mutation applied with sed, `cargo test --test review13`, reverted with `git checkout src`). The `traffic upd` row mutated the client label only; the `0x0401` row added the scheme to the client `valid_in_certificate_verify`; the KeyUpdate row changed the client bound to `> 2`; the pre_shared_key row disabled the last-extension check; the cookie row disabled the insertion. Other mutations were not run and are not claimed.
