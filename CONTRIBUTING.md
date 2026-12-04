@@ -17,6 +17,10 @@
   `#[ignore = "not implemented: ..."]` stub that is the first test of the row.
 - Commit messages say why and carry no AI attribution trailer. Write scratch output outside the repository.
 - Say why in the commit message when you add anything to `Cargo.toml`.
+- Documentation tells what is built now, without marketing. A new module goes in the tables of `src/lib.rs`,
+  `docs/layout.md` and `README.md`, and a new `docs/notes/*.md` file gets one line in `docs/layout.md`
+  (`tests/docs_sync.rs` fails otherwise). Examples are doctests, written against the real API (`cargo test` runs them,
+  `docs/usage.md` included); keep `std::` out of `src`, since CI greps for it.
 
 ## Gates
 

@@ -37,6 +37,61 @@
 //! engine's output away, queues one fatal `internal_error` alert (unprotected: no key had been installed) and
 //! returns an error; the engine is dropped. A failed draw never reaches the wire as a zero or repeated value.
 //!
+//! # Example
+//!
+//! Construction, the first flight and event polling; a whole handshake in memory is in `docs/usage.md`. The
+//! [`Random`] below is a counter and **not** a random source.
+//!
+//! ```
+//! use tlskit::Alert;
+//! use tlskit::auth::{Authenticator, ServerAuth, Verdict};
+//! use tlskit::tls::{Client, Config, ConfigError, ProtocolVersion, Random, RandomError};
+//!
+//! struct Counter(u8);
+//! impl Random for Counter {
+//!     fn fill(&mut self, out: &mut [u8]) -> Result<(), RandomError> {
+//!         for b in out {
+//!             self.0 = self.0.wrapping_add(1);
+//!             *b = self.0;
+//!         }
+//!         Ok(())
+//!     }
+//! }
+//!
+//! struct Refuse;
+//! impl Authenticator for Refuse {
+//!     fn authenticate_server(&mut self, _: &ServerAuth<'_>) -> Verdict {
+//!         Verdict::Reject(Alert::BadCertificate)
+//!     }
+//! }
+//!
+//! // One validated value: an invalid combination is refused before any connection exists.
+//! let mut bad = Config::builder();
+//! bad.floor = ProtocolVersion::Tls13;
+//! bad.ceiling = ProtocolVersion::Tls12;
+//! assert_eq!(bad.build().unwrap_err(), ConfigError::FloorAboveCeiling);
+//!
+//! let mut builder = Config::builder();
+//! builder.server_name = Some("example.test".to_owned());
+//! let config = builder.build().unwrap();
+//! assert_eq!(config.ceiling(), ProtocolVersion::Tls13);
+//!
+//! let mut client = Client::new(config.clone(), Box::new(Counter(0)), Refuse).unwrap();
+//! let hello = client.take_output();
+//! assert_eq!(hello[0], 22, "a handshake record: the ClientHello is queued by `new`");
+//! assert!(client.poll_event().is_none(), "nothing to report until the server answers");
+//! assert_eq!(client.version(), None, "the ServerHello has not chosen a version yet");
+//!
+//! // A random source that fails ends `new` with an error and no output: never a zero or repeated value.
+//! struct Broken;
+//! impl Random for Broken {
+//!     fn fill(&mut self, _: &mut [u8]) -> Result<(), RandomError> {
+//!         Err(RandomError)
+//!     }
+//! }
+//! assert!(Client::new(config, Box::new(Broken), Refuse).is_err());
+//! ```
+//!
 //! # Not built here
 //!
 //! Session id and ticket resumption: [`ConfigBuilder::resumption`] is a flag only and is off by default; nothing
