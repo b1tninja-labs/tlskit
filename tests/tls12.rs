@@ -1525,3 +1525,44 @@ fn client_handshake_ecdhe_gcm() {}
 #[test]
 #[ignore = "not implemented: server handshake"]
 fn server_handshake() {}
+
+#[test]
+fn certificate_message_rules() {
+    // A chain of any length is handed over whole; an empty list or an empty entry is refused.
+    for n in [1usize, 2, 5] {
+        let mut server = Server::new(0xc02b, X25519);
+        let long: Vec<Vec<u8>> = (0..n).map(|i| vec![0x30, 0x01, i as u8]).collect();
+        let (mut hs, ch) = start(cfg_named(), 1);
+        server.read_client_hello(&ch);
+        let mut parts = server.hello_parts();
+        parts[1] = encode_certificate(&long);
+        let mut auth = TestAuth::default();
+        // The signature does not depend on the certificates, so the whole flight is accepted.
+        deliver(&mut hs, &parts, &mut auth).unwrap();
+        assert_eq!(auth.calls[0].chain, long);
+    }
+    let mut server = Server::new(0xc02b, X25519);
+    let mut auth = TestAuth::default();
+    flight_fails(
+        cfg_named(),
+        &mut server,
+        |p| p[1] = encode_certificate(&[]),
+        &mut auth,
+        Alert::HandshakeFailure,
+    );
+    flight_fails(
+        cfg_named(),
+        &mut server,
+        |p| p[1] = hs(CERTIFICATE, &[0, 0, 3, 0, 0, 0]),
+        &mut auth,
+        Alert::DecodeError,
+    );
+    // An entry that claims more than the list holds.
+    flight_fails(
+        cfg_named(),
+        &mut server,
+        |p| p[1] = hs(CERTIFICATE, &[0, 0, 5, 0, 0, 9, 1, 2]),
+        &mut auth,
+        Alert::DecodeError,
+    );
+}
