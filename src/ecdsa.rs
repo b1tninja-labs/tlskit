@@ -10,6 +10,11 @@ use alloc::vec::Vec;
 
 /// A keyed MAC supplied by the caller for RFC 6979 deterministic signing. It must be HMAC over the same hash
 /// that produced the digest being signed (RFC 6979 3.2 uses one hash for everything).
+///
+/// The `key` and the `parts` handed to [`Hmac::mac`] include the private scalar and the RFC 6979 state `K`
+/// and `V`; this crate wipes its own copies, but what the implementation keeps (its key schedule, its
+/// buffers, the returned `Vec` before this crate wipes it) is out of this crate's hands, so an implementation
+/// should wipe its own state too.
 pub trait Hmac {
     /// Output length in octets, the hash length.
     fn output_len(&self) -> usize;
@@ -24,8 +29,11 @@ macro_rules! ecdsa_curve {
         pub mod $modname {
             use super::Hmac;
             use crate::$curve::{CURVE, PublicKey, SecretKey};
+            use crate::ct::Secret;
             use crate::error::Error;
-            use crate::mont::{is_zero_bit, limbs_from_be, limbs_to_be, lt_vartime, wipe};
+            use crate::mont::{
+                SecretLimbs, is_zero_bit, limbs_from_be, limbs_to_be, lt, wipe,
+            };
             use alloc::vec::Vec;
 
             /// Octets in `r`, in `s`, and in a digest-sized integer on this curve.
@@ -48,19 +56,21 @@ macro_rules! ecdsa_curve {
 
             /// Core of FIPS 186-5 6.4.1 steps 4 to 9 for a given `k`; `None` when `r` or `s` is zero.
             fn sign_scalar(d: &SecretKey, e: &[u64; $n], k: &[u64; $n]) -> Option<([u64; $n], [u64; $n])> {
-                let rp = CURVE.mul(k, &CURVE.generator());
-                let (x, _) = CURVE.to_affine(&rp)?;
+                // `rp = k * G` and its affine y are functions of the nonce; only `x` (as `r`) is published.
+                let rp = Secret::new(CURVE.mul(k, &CURVE.generator()));
+                let (x, y) = CURVE.to_affine(&rp)?;
+                let _y = SecretLimbs::<$n>::new(y);
                 let r = x_mod_n(&x);
                 if is_zero_bit(&r) == 1 {
                     return None;
                 }
                 let f = &CURVE.fnn;
-                let km = f.to_mont(k);
-                let kinv = f.inv(&km);
+                let km = SecretLimbs::<$n>::new(f.to_mont(k));
+                let kinv = SecretLimbs::<$n>::new(f.inv(&km));
                 let rm = f.to_mont(&r);
-                let dm = f.to_mont(&d.limbs());
+                let dm = SecretLimbs::<$n>::new(f.to_mont(&d.limbs()));
                 let em = f.to_mont(e);
-                let sm = f.mul(&kinv, &f.add(&em, &f.mul(&rm, &dm)));
+                let sm = SecretLimbs::<$n>::new(f.mul(&kinv, &f.add(&em, &f.mul(&rm, &dm))));
                 let s = f.from_mont(&sm);
                 if is_zero_bit(&s) == 1 {
                     return None;
@@ -77,7 +87,7 @@ macro_rules! ecdsa_curve {
             }
 
             fn in_range(v: &[u64; $n]) -> bool {
-                is_zero_bit(v) == 0 && lt_vartime(v, CURVE.order())
+                is_zero_bit(v) == 0 && lt(v, CURVE.order())
             }
 
             /// Signs `digest` with the caller-chosen nonce `k` (big-endian, [`SCALAR_LEN`] octets).
@@ -100,7 +110,7 @@ macro_rules! ecdsa_curve {
                 if k.len() > $len {
                     return Err(Error::TooLong("nonce"));
                 }
-                let kl = limbs_from_be::<$n>(k);
+                let kl = SecretLimbs::<$n>::new(limbs_from_be::<$n>(k));
                 if !in_range(&kl) {
                     return Err(Error::Invalid("nonce outside [1, n-1]"));
                 }
@@ -127,7 +137,8 @@ macro_rules! ecdsa_curve {
                 if hlen == 0 {
                     return Err(Error::Unsupported("zero-length HMAC"));
                 }
-                let x = key.expose_bytes();
+                // A full copy of the private scalar; wiped when `x` drops, on every exit.
+                let x = Secret::new(key.expose_bytes());
                 let e = digest_to_scalar(digest);
                 let mut h_oct = [0u8; $len];
                 limbs_to_be(&e, &mut h_oct);
@@ -135,7 +146,7 @@ macro_rules! ecdsa_curve {
                 let mut v = alloc::vec![1u8; hlen];
                 let mut kk = alloc::vec![0u8; hlen];
                 for tag in [0u8, 1u8] {
-                    let nk = hmac.mac(&kk, &[&v, &[tag], &x, &h_oct]);
+                    let nk = hmac.mac(&kk, &[&v, &[tag], &x[..], &h_oct]);
                     wipe(&mut kk);
                     kk = nk;
                     let nv = hmac.mac(&kk, &[&v]);
@@ -150,7 +161,7 @@ macro_rules! ecdsa_curve {
                         v = nv;
                         t.extend_from_slice(&v);
                     }
-                    let k = limbs_from_be::<$n>(&t[..$len]);
+                    let k = SecretLimbs::<$n>::new(limbs_from_be::<$n>(&t[..$len]));
                     wipe(&mut t);
                     if in_range(&k) {
                         if let Some((r, s)) = sign_scalar(key, &e, &k) {
@@ -221,7 +232,7 @@ macro_rules! ecdsa_curve {
                 }
                 let (rn, carry) = crate::mont::add_n(r, CURVE.order());
                 carry == 0
-                    && lt_vartime(&rn, &fp.m)
+                    && lt(&rn, &fp.m)
                     && fp.mul(&fp.to_mont(&rn), &p.z) == p.x
             }
 
@@ -261,6 +272,81 @@ macro_rules! ecdsa_curve {
                     let mut inf = at(&r, &z);
                     inf.z = [0; $n];
                     assert!(!x_matches_r(&inf, &r), "the identity never matches");
+                }
+
+                /// A deterministic stand-in MAC (not HMAC: only the signing control flow is under test here).
+                struct FakeMac;
+
+                impl super::Hmac for FakeMac {
+                    fn output_len(&self) -> usize {
+                        32
+                    }
+                    fn mac(&self, key: &[u8], parts: &[&[u8]]) -> alloc::vec::Vec<u8> {
+                        let mut out = [0u8; 32];
+                        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+                        for b in key.iter().chain(parts.iter().flat_map(|p| p.iter())) {
+                            s = (s ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3).rotate_left(13);
+                        }
+                        for (i, o) in out.iter_mut().enumerate() {
+                            s = s.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(i as u64 + 1);
+                            *o = (s >> 56) as u8;
+                        }
+                        out.to_vec()
+                    }
+                }
+
+                fn test_key() -> super::SecretKey {
+                    let mut d = [0x5au8; $len];
+                    d[0] = 0x11;
+                    super::SecretKey::from_bytes(&d).expect("in range")
+                }
+
+                /// The secret values `sign_deterministic` holds are in wiping guards: the copy of the private
+                /// scalar, the nonce, its inverse, `d` and the products in Montgomery form, and the point
+                /// `k * G`. Each guard that drops holding a non-zero value is counted (see `ct::observe`), so
+                /// removing a guard from `sign_scalar` or `sign_deterministic` lowers the count. Wiping itself is
+                /// not observable from safe Rust except through the guard's own post-condition, which the guard
+                /// asserts in test builds.
+                #[test]
+                fn deterministic_signing_wipes_key_nonce_and_inverse() {
+                    let key = test_key();
+                    let digest = [0xa5u8; 32];
+                    let before = crate::ct::observe::nonzero_drops();
+                    let sig = super::sign_deterministic(&key, &digest, &FakeMac).expect("signs");
+                    let wiped = crate::ct::observe::nonzero_drops() - before;
+                    // x (key copy), k, rp, y, km, kinv, dm and the `limbs()` it came from, sm.
+                    assert_eq!(wiped, 9, "guards that held a secret when dropped");
+                    let again = super::sign_deterministic(&key, &digest, &FakeMac).expect("signs");
+                    assert_eq!(sig, again, "deterministic");
+                    assert!(super::verify(&key.public_key(), &digest, &sig).is_ok());
+                }
+
+                #[test]
+                fn signing_with_a_nonce_wipes_the_nonce_and_its_inverse() {
+                    let key = test_key();
+                    let mut k = [0x33u8; $len];
+                    k[0] = 0x01;
+                    let before = crate::ct::observe::nonzero_drops();
+                    let sig = super::sign_with_nonce(&key, &[7u8; 32], &k).expect("signs");
+                    let wiped = crate::ct::observe::nonzero_drops() - before;
+                    // kl, rp, y, km, kinv, dm and its `limbs()`, sm.
+                    assert_eq!(wiped, 8);
+                    assert!(super::verify(&key.public_key(), &[7u8; 32], &sig).is_ok());
+                }
+
+                #[test]
+                fn ecdh_wipes_the_scalar_copy_and_the_shared_point() {
+                    let a = test_key();
+                    let mut other = [0x77u8; $len];
+                    other[0] = 0x01;
+                    let b = super::SecretKey::from_bytes(&other).expect("in range");
+                    let before = crate::ct::observe::nonzero_drops();
+                    let s1 = crate::$curve::ecdh(&a, &b.public_key()).expect("agrees");
+                    let wiped = crate::ct::observe::nonzero_drops() - before - 1; // minus `b.public_key()`'s scalar copy
+                    // the scalar limbs, the shared point, its affine x and y, the plain x.
+                    assert_eq!(wiped, 5);
+                    let s2 = crate::$curve::ecdh(&b, &a.public_key()).expect("agrees");
+                    assert_eq!(s1.as_bytes(), s2.as_bytes());
                 }
             }
 

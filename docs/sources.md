@@ -49,7 +49,7 @@ Nothing here quotes a specification. Status was confirmed with `rfc_info` before
 | RFC 5869, HKDF (2010-05, informational) | HKDF | **Status confirmed.** **Outline:** §2.2, §2.3, Appendix A.1 to A.7. Not read |
 | RFC 8439, ChaCha20 and Poly1305 (2018-06, informational, current) | The ChaCha20-Poly1305 AEAD and vectors | **Status:** obsoletes RFC 7539. **Outline:** §2.1.1, §2.2.1, §2.3.2, §2.4.2, §2.5.2, §2.6.2, §2.8.2, Appendix A.1 to A.5. Not read |
 | RFC 7748, Elliptic Curves for Security (2016-01, informational) | X25519 | **Status confirmed.** **Outline:** §5, §5.1 (side channels), §5.2 (vectors), §6.1. Not read |
-| RFC 8017, PKCS #1 v2.2 (2016-11, informational, current) | RSA verification, and the flagged PKCS#1 v1.5 encryption | **Status:** obsoletes RFC 3447. **Outline:** §5.1.1, §5.2.2, §7.2.1, §8.1.2, §8.2.2, §9.1, §9.1.2, §9.2, Appendix B.2.1. Not read |
+| RFC 8017, PKCS #1 v2.2 (2016-11, informational, current) | RSA verification, and the flagged PKCS#1 v1.5 encryption | **Status:** obsoletes RFC 3447. **Outline:** §3.1, §4.1, §4.2, §5.1.1, §5.1.2, §5.2.1, §5.2.2, §7.2.1, §7.2.2, §8.1.1, §8.1.2, §8.2.1, §8.2.2, §9.1, §9.1.2, §9.2, Appendix B.2.1. Read through `rfc_read`; the sections listed in `docs/notes/audit-rsa.md` were compared with the code step by step (2026-12-04), Appendix B.2.1 was read at merge |
 | RFC 8032, EdDSA (2017-01, informational) | Only if ROADMAP D7 says yes | **Status confirmed.** Not read |
 | FIPS 180-4, FIPS 197, FIPS 186-5, NIST SP 800-38A, SP 800-38D, SP 800-186 | The defining standards and vectors for SHA, AES, ECDSA and curves, CBC, GCM | **Unverified:** `nist_info` and `nist_search` errored on 2026-12-04, and the server describes its nist corpus as the PIV family. When a row needs one, read the pinned PDF under `D:\reference` with `pdftotext` and record it here |
 | ITU-T X.690 (DER) | The DER ECDSA signature form | **Unverified:** the `itu_*` tool was not consulted |
@@ -85,7 +85,7 @@ otherwise. Calls issued in parallel errored where the same call alone worked; `r
 ## RSA and bignum (merge of `rsa`, 2026-12-04)
 
 - Read through `rfc_read` at merge: RFC 8017 §7.2.1, §8.1.2, §9.1.2 and Appendix B.2.1; the PSS and MGF1 code was
-  compared with them step by step. Still unread: RFC 8017 §3.1, §5.1.1, §5.1.2, §8.1.1, §8.2.1.
+  compared with them step by step. Read in the RSA audit (`docs/notes/audit-rsa.md`): §3.1, §4.1, §4.2, §5.1.1, §5.1.2, §5.2.1, §5.2.2, §7.2.2, §8.1.1, §8.2.1, §8.2.2, §9.2 and `rfc_errata ref=RFC8017 status=all`.
 - RFC 10015 §4¶1 (L223): "Clients MUST NOT offer and servers MUST NOT select RSA cipher suites"; read by `rfc_grep`
   (paragraph located, not the whole section).
 - No NIST SigVer vectors were available (the nist corpus did not answer): RSA verification is checked against the

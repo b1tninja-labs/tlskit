@@ -114,7 +114,7 @@ the dependency column is on other items. None has been filed as an issue.
    redacted. Anchor: AGENTS.md secret rule. Tests: `debug_shows_only_the_size`,
    `private_key_validation_and_redaction`. Depends: none.
 6. **RSA public key validation** - odd modulus 1024..16384 bits, odd exponent 3..2^256 below n;
-   DER leading zero ignored. Anchor: RFC 8017 §3.1 (key requirements; unread, unverified). Test:
+   DER leading zero ignored. Anchor: RFC 8017 §3.1 (key requirements; read in the audit, see audit-rsa.md). Test:
    `key_validation`. Depends: 1.
 7. **RSASSA-PKCS1-v1_5 verify by re-encode and compare** - RFC 8017 §8.2.2 and §9.2; DigestInfo
    prefixes for SHA-1/256/384/512. Tests: `rfc8448_certificate_signature_pkcs1_v15_sha256`,
@@ -130,7 +130,7 @@ the dependency column is on other items. None has been filed as an issue.
 10. **Signature representative range and length** - s = 0, s >= n (including the s + n twin), wrong
     lengths refused. Anchor: RFC 8017 §8.2.2 steps 1 and 2. Test:
     `signature_representative_out_of_range_is_refused`. Depends: 7, 12.
-11. **RSASSA-PSS verify with MGF1** - RFC 8017 §8.1.2 (text unread) and §9.1.2, salt length as a
+11. **RSASSA-PSS verify with MGF1** - RFC 8017 §8.1.2 (text unread; §8.1.1 read in the audit) and §9.1.2, salt length as a
     parameter; TLS 1.3 uses salt = digest length (RFC 9846 §4.3.3). Tests:
     `rfc8448_rsa_pss_rsae_sha256_certificate_verify`, `rfc8448_pss_is_refused_when_anything_changes`,
     `pss_sign_verify_all_hashes_and_salt_lengths`,
@@ -141,7 +141,7 @@ the dependency column is on other items. None has been filed as an issue.
     as a primitive; TLS 1.2 RSA key exchange refused by default by the engine (RFC 10015 §4).
     Test: `encrypt_decrypt_round_trip_and_refusals`. Depends: 3, 6.
 14. **RSA private operations** - sign (PKCS#1 v1.5, PSS), decrypt, self-check against the public
-    exponent, `check_pair`. Anchor: RFC 8017 §5.1.2, §8.1.1, §8.2.1 (unread, unverified). Tests:
+    exponent, `check_pair`. Anchor: RFC 8017 §5.1.2, §5.2.1, §8.1.1, §8.2.1 (read in the audit, see audit-rsa.md). Tests:
     `generated_key_is_consistent`, `pkcs1_v15_sign_verify_all_hashes_and_both_exponents`,
     `pss_sign_verify_all_hashes_and_salt_lengths`. Depends: 3, 6.
 15. **TLS 1.2 premaster fallback** - fixed-length decrypt returns the caller's random fallback on any
