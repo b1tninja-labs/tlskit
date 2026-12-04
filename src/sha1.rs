@@ -21,42 +21,73 @@ pub struct Sha1 {
     block: Block<64>,
 }
 
+/// One SHA-1 round with the working variables passed by name; `$t` is the round number.
+macro_rules! sha1_round {
+    ($w:ident, $t:expr, $f:ident, $k:expr; $a:ident, $b:ident, $c:ident, $d:ident, $e:ident) => {
+        if $t >= 16 {
+            $w[$t & 15] =
+                ($w[($t + 13) & 15] ^ $w[($t + 8) & 15] ^ $w[($t + 2) & 15] ^ $w[$t & 15])
+                    .rotate_left(1);
+        }
+        $e = $e
+            .wrapping_add($a.rotate_left(5))
+            .wrapping_add($f($b, $c, $d))
+            .wrapping_add($k)
+            .wrapping_add($w[$t & 15]);
+        $b = $b.rotate_left(30);
+    };
+}
+
+macro_rules! sha1_five {
+    ($w:ident, $t:expr, $f:ident, $k:expr; $a:ident, $b:ident, $c:ident, $d:ident, $e:ident) => {
+        sha1_round!($w, $t, $f, $k; $a, $b, $c, $d, $e);
+        sha1_round!($w, $t + 1, $f, $k; $e, $a, $b, $c, $d);
+        sha1_round!($w, $t + 2, $f, $k; $d, $e, $a, $b, $c);
+        sha1_round!($w, $t + 3, $f, $k; $c, $d, $e, $a, $b);
+        sha1_round!($w, $t + 4, $f, $k; $b, $c, $d, $e, $a);
+    };
+}
+
+fn f_ch(b: u32, c: u32, d: u32) -> u32 {
+    d ^ (b & (c ^ d))
+}
+fn f_par(b: u32, c: u32, d: u32) -> u32 {
+    b ^ c ^ d
+}
+fn f_maj(b: u32, c: u32, d: u32) -> u32 {
+    (b & c) | (d & (b | c))
+}
+
+/// Compress every whole 64-octet block of `blocks` (its length is a multiple of 64) into `state`,
+/// with a rolling 16-word schedule and rounds unrolled five at a time.
 #[allow(
     clippy::many_single_char_names,
     reason = "FIPS 180-4 names the working variables a to e"
 )]
-fn compress(state: &mut [u32; 5], block: &[u8; 64]) {
-    let mut w = [0u32; 80];
-    for (wi, chunk) in w.iter_mut().zip(block.chunks_exact(4)) {
-        *wi = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+fn compress(state: &mut [u32; 5], blocks: &[u8]) {
+    for block in blocks.chunks_exact(64) {
+        let mut w = [0u32; 16];
+        for (wi, chunk) in w.iter_mut().zip(block.chunks_exact(4)) {
+            *wi = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = *state;
+        for j in 0..4usize {
+            sha1_five!(w, 5 * j, f_ch, 0x5a82_7999u32; a, b, c, d, e);
+        }
+        for j in 4..8usize {
+            sha1_five!(w, 5 * j, f_par, 0x6ed9_eba1u32; a, b, c, d, e);
+        }
+        for j in 8..12usize {
+            sha1_five!(w, 5 * j, f_maj, 0x8f1b_bcdcu32; a, b, c, d, e);
+        }
+        for j in 12..16usize {
+            sha1_five!(w, 5 * j, f_par, 0xca62_c1d6u32; a, b, c, d, e);
+        }
+        for (s, v) in state.iter_mut().zip([a, b, c, d, e]) {
+            *s = s.wrapping_add(v);
+        }
+        ct::zeroize_u32(&mut w);
     }
-    for t in 16..80 {
-        w[t] = (w[t - 3] ^ w[t - 8] ^ w[t - 14] ^ w[t - 16]).rotate_left(1);
-    }
-    let [mut a, mut b, mut c, mut d, mut e] = *state;
-    for (t, wt) in w.iter().enumerate() {
-        let (f, k) = match t / 20 {
-            0 => ((b & c) | (!b & d), 0x5a82_7999),
-            1 => (b ^ c ^ d, 0x6ed9_eba1),
-            2 => ((b & c) | (b & d) | (c & d), 0x8f1b_bcdc),
-            _ => (b ^ c ^ d, 0xca62_c1d6),
-        };
-        let tmp = a
-            .rotate_left(5)
-            .wrapping_add(f)
-            .wrapping_add(e)
-            .wrapping_add(k)
-            .wrapping_add(*wt);
-        e = d;
-        d = c;
-        c = b.rotate_left(30);
-        b = a;
-        a = tmp;
-    }
-    for (s, v) in state.iter_mut().zip([a, b, c, d, e]) {
-        *s = s.wrapping_add(v);
-    }
-    ct::zeroize_u32(&mut w);
 }
 
 impl Hash for Sha1 {

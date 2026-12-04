@@ -226,94 +226,126 @@ const IV512_224: [u64; 8] = [
     0x1112_e6ad_91d6_92a1,
 ];
 
-#[allow(
-    clippy::many_single_char_names,
-    reason = "FIPS 180-4 names the working variables a to h"
-)]
-fn compress256(state: &mut [u32; 8], block: &[u8; 64]) {
-    let mut w = [0u32; 64];
-    for (wi, chunk) in w.iter_mut().zip(block.chunks_exact(4)) {
-        *wi = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-    }
-    for t in 16..64 {
-        let s0 = w[t - 15].rotate_right(7) ^ w[t - 15].rotate_right(18) ^ (w[t - 15] >> 3);
-        let s1 = w[t - 2].rotate_right(17) ^ w[t - 2].rotate_right(19) ^ (w[t - 2] >> 10);
-        w[t] = w[t - 16]
-            .wrapping_add(s0)
-            .wrapping_add(w[t - 7])
-            .wrapping_add(s1);
-    }
-    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
-    for (k, wt) in K256.iter().zip(&w) {
-        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-        let ch = (e & f) ^ (!e & g);
-        let t1 = h
-            .wrapping_add(s1)
-            .wrapping_add(ch)
-            .wrapping_add(*k)
-            .wrapping_add(*wt);
-        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-        let maj = (a & b) ^ (a & c) ^ (b & c);
-        let t2 = s0.wrapping_add(maj);
-        h = g;
-        g = f;
-        f = e;
-        e = d.wrapping_add(t1);
-        d = c;
-        c = b;
-        b = a;
-        a = t1.wrapping_add(t2);
-    }
-    for (s, v) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
-        *s = s.wrapping_add(v);
-    }
-    ct::zeroize_u32(&mut w);
+/// One SHA-2 round with the working variables passed by name, so that eight rounds in a row rotate the
+/// names instead of moving the values (the rotation the standard does with `h = g; g = f; ...`).
+macro_rules! sha2_round {
+    ($s1:ident, $s0:ident; $a:ident, $b:ident, $c:ident, $d:ident, $e:ident, $f:ident, $g:ident, $h:ident; $k:expr, $w:expr) => {
+        let t1 = $h
+            .wrapping_add($s1($e))
+            .wrapping_add($g ^ ($e & ($f ^ $g)))
+            .wrapping_add($k)
+            .wrapping_add($w);
+        $d = $d.wrapping_add(t1);
+        $h = t1
+            .wrapping_add($s0($a))
+            .wrapping_add(($a & $b) | ($c & ($a | $b)));
+    };
 }
 
+/// Eight rounds starting at round `$t` (a multiple of 8), working on the message words `$w`.
+macro_rules! sha2_eight {
+    ($s1:ident, $s0:ident, $kk:ident, $w:ident, $t:expr; $a:ident, $b:ident, $c:ident, $d:ident, $e:ident, $f:ident, $g:ident, $h:ident) => {
+        sha2_round!($s1, $s0; $a, $b, $c, $d, $e, $f, $g, $h; $kk[$t], $w[$t & 15]);
+        sha2_round!($s1, $s0; $h, $a, $b, $c, $d, $e, $f, $g; $kk[$t + 1], $w[($t + 1) & 15]);
+        sha2_round!($s1, $s0; $g, $h, $a, $b, $c, $d, $e, $f; $kk[$t + 2], $w[($t + 2) & 15]);
+        sha2_round!($s1, $s0; $f, $g, $h, $a, $b, $c, $d, $e; $kk[$t + 3], $w[($t + 3) & 15]);
+        sha2_round!($s1, $s0; $e, $f, $g, $h, $a, $b, $c, $d; $kk[$t + 4], $w[($t + 4) & 15]);
+        sha2_round!($s1, $s0; $d, $e, $f, $g, $h, $a, $b, $c; $kk[$t + 5], $w[($t + 5) & 15]);
+        sha2_round!($s1, $s0; $c, $d, $e, $f, $g, $h, $a, $b; $kk[$t + 6], $w[($t + 6) & 15]);
+        sha2_round!($s1, $s0; $b, $c, $d, $e, $f, $g, $h, $a; $kk[$t + 7], $w[($t + 7) & 15]);
+    };
+}
+
+fn big_s1_256(x: u32) -> u32 {
+    x.rotate_right(6) ^ x.rotate_right(11) ^ x.rotate_right(25)
+}
+fn big_s0_256(x: u32) -> u32 {
+    x.rotate_right(2) ^ x.rotate_right(13) ^ x.rotate_right(22)
+}
+fn small_s0_256(x: u32) -> u32 {
+    x.rotate_right(7) ^ x.rotate_right(18) ^ (x >> 3)
+}
+fn small_s1_256(x: u32) -> u32 {
+    x.rotate_right(17) ^ x.rotate_right(19) ^ (x >> 10)
+}
+fn big_s1_512(x: u64) -> u64 {
+    x.rotate_right(14) ^ x.rotate_right(18) ^ x.rotate_right(41)
+}
+fn big_s0_512(x: u64) -> u64 {
+    x.rotate_right(28) ^ x.rotate_right(34) ^ x.rotate_right(39)
+}
+fn small_s0_512(x: u64) -> u64 {
+    x.rotate_right(1) ^ x.rotate_right(8) ^ (x >> 7)
+}
+fn small_s1_512(x: u64) -> u64 {
+    x.rotate_right(19) ^ x.rotate_right(61) ^ (x >> 6)
+}
+
+/// Compress every whole 64-octet block of `blocks` (its length is a multiple of 64) into `state`.
+///
+/// The message schedule is a rolling 16-word window and the 64 rounds are unrolled eight at a time, so
+/// nothing is copied and no table is indexed by data.
 #[allow(
     clippy::many_single_char_names,
     reason = "FIPS 180-4 names the working variables a to h"
 )]
-fn compress512(state: &mut [u64; 8], block: &[u8; 128]) {
-    let mut w = [0u64; 80];
-    for (wi, chunk) in w.iter_mut().zip(block.chunks_exact(8)) {
-        let mut b = [0u8; 8];
-        b.copy_from_slice(chunk);
-        *wi = u64::from_be_bytes(b);
+fn compress256(state: &mut [u32; 8], blocks: &[u8]) {
+    for block in blocks.chunks_exact(64) {
+        let mut w = [0u32; 16];
+        for (wi, chunk) in w.iter_mut().zip(block.chunks_exact(4)) {
+            *wi = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+        sha2_eight!(big_s1_256, big_s0_256, K256, w, 0; a, b, c, d, e, f, g, h);
+        sha2_eight!(big_s1_256, big_s0_256, K256, w, 8; a, b, c, d, e, f, g, h);
+        for base in [16usize, 32, 48] {
+            for i in 0..16 {
+                w[i] = w[i]
+                    .wrapping_add(small_s0_256(w[(i + 1) & 15]))
+                    .wrapping_add(w[(i + 9) & 15])
+                    .wrapping_add(small_s1_256(w[(i + 14) & 15]));
+            }
+            sha2_eight!(big_s1_256, big_s0_256, K256, w, base; a, b, c, d, e, f, g, h);
+            sha2_eight!(big_s1_256, big_s0_256, K256, w, base + 8; a, b, c, d, e, f, g, h);
+        }
+        for (s, v) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+            *s = s.wrapping_add(v);
+        }
+        ct::zeroize_u32(&mut w);
     }
-    for t in 16..80 {
-        let s0 = w[t - 15].rotate_right(1) ^ w[t - 15].rotate_right(8) ^ (w[t - 15] >> 7);
-        let s1 = w[t - 2].rotate_right(19) ^ w[t - 2].rotate_right(61) ^ (w[t - 2] >> 6);
-        w[t] = w[t - 16]
-            .wrapping_add(s0)
-            .wrapping_add(w[t - 7])
-            .wrapping_add(s1);
+}
+
+/// Compress every whole 128-octet block of `blocks` into `state` (see [`compress256`]).
+#[allow(
+    clippy::many_single_char_names,
+    reason = "FIPS 180-4 names the working variables a to h"
+)]
+fn compress512(state: &mut [u64; 8], blocks: &[u8]) {
+    for block in blocks.chunks_exact(128) {
+        let mut w = [0u64; 16];
+        for (wi, chunk) in w.iter_mut().zip(block.chunks_exact(8)) {
+            let mut b = [0u8; 8];
+            b.copy_from_slice(chunk);
+            *wi = u64::from_be_bytes(b);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+        sha2_eight!(big_s1_512, big_s0_512, K512, w, 0; a, b, c, d, e, f, g, h);
+        sha2_eight!(big_s1_512, big_s0_512, K512, w, 8; a, b, c, d, e, f, g, h);
+        for base in [16usize, 32, 48, 64] {
+            for i in 0..16 {
+                w[i] = w[i]
+                    .wrapping_add(small_s0_512(w[(i + 1) & 15]))
+                    .wrapping_add(w[(i + 9) & 15])
+                    .wrapping_add(small_s1_512(w[(i + 14) & 15]));
+            }
+            sha2_eight!(big_s1_512, big_s0_512, K512, w, base; a, b, c, d, e, f, g, h);
+            sha2_eight!(big_s1_512, big_s0_512, K512, w, base + 8; a, b, c, d, e, f, g, h);
+        }
+        for (s, v) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+            *s = s.wrapping_add(v);
+        }
+        ct::zeroize_u64(&mut w);
     }
-    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
-    for (k, wt) in K512.iter().zip(&w) {
-        let s1 = e.rotate_right(14) ^ e.rotate_right(18) ^ e.rotate_right(41);
-        let ch = (e & f) ^ (!e & g);
-        let t1 = h
-            .wrapping_add(s1)
-            .wrapping_add(ch)
-            .wrapping_add(*k)
-            .wrapping_add(*wt);
-        let s0 = a.rotate_right(28) ^ a.rotate_right(34) ^ a.rotate_right(39);
-        let maj = (a & b) ^ (a & c) ^ (b & c);
-        let t2 = s0.wrapping_add(maj);
-        h = g;
-        g = f;
-        f = e;
-        e = d.wrapping_add(t1);
-        d = c;
-        c = b;
-        b = a;
-        a = t1.wrapping_add(t2);
-    }
-    for (s, v) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
-        *s = s.wrapping_add(v);
-    }
-    ct::zeroize_u64(&mut w);
 }
 
 #[derive(Clone)]

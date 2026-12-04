@@ -79,6 +79,14 @@ pub enum Bulk {
     Aes256Gcm,
     /// `AEAD_CHACHA20_POLY1305` (RFC 7905 section 2).
     ChaCha20Poly1305,
+    /// AES-128-CBC with HMAC-SHA-1, MAC-then-encrypt (RFC 5246 section 6.2.3.2; see `tls12_cbc`).
+    Aes128CbcSha1,
+    /// AES-256-CBC with HMAC-SHA-1.
+    Aes256CbcSha1,
+    /// AES-128-CBC with HMAC-SHA-256.
+    Aes128CbcSha256,
+    /// AES-256-CBC with HMAC-SHA-384.
+    Aes256CbcSha384,
 }
 
 impl Bulk {
@@ -86,8 +94,22 @@ impl Bulk {
     #[must_use]
     pub const fn key_len(self) -> usize {
         match self {
-            Self::Aes128Gcm => 16,
-            Self::Aes256Gcm | Self::ChaCha20Poly1305 => 32,
+            Self::Aes128Gcm | Self::Aes128CbcSha1 | Self::Aes128CbcSha256 => 16,
+            Self::Aes256Gcm
+            | Self::ChaCha20Poly1305
+            | Self::Aes256CbcSha1
+            | Self::Aes256CbcSha384 => 32,
+        }
+    }
+
+    /// `mac_key_length` in octets: 0 for an AEAD, the HMAC output length for a CBC suite (RFC 5246 section 6.3).
+    #[must_use]
+    pub const fn mac_key_len(self) -> usize {
+        match self {
+            Self::Aes128CbcSha1 | Self::Aes256CbcSha1 => 20,
+            Self::Aes128CbcSha256 => 32,
+            Self::Aes256CbcSha384 => 48,
+            _ => 0,
         }
     }
 
@@ -98,6 +120,11 @@ impl Bulk {
         match self {
             Self::Aes128Gcm | Self::Aes256Gcm => 4,
             Self::ChaCha20Poly1305 => 12,
+            // TLS 1.2 CBC carries an explicit IV in every record: no fixed IV (RFC 5246 section 6.3).
+            Self::Aes128CbcSha1
+            | Self::Aes256CbcSha1
+            | Self::Aes128CbcSha256
+            | Self::Aes256CbcSha384 => 0,
         }
     }
 }
@@ -150,6 +177,9 @@ impl CipherSuite {
         use Bulk::{Aes128Gcm, Aes256Gcm, ChaCha20Poly1305};
         use KeyExchange::{EcdheEcdsa, EcdheRsa, Rsa};
         use PrfHash::{Sha256, Sha384};
+        if let Some(p) = crate::tls12_cbc::cbc_params(self.0) {
+            return Some(p);
+        }
         let (kx, bulk, prf) = match self.0 {
             0xc02b => (EcdheEcdsa, Aes128Gcm, Sha256),
             0xc02c => (EcdheEcdsa, Aes256Gcm, Sha384),
