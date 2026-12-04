@@ -22,6 +22,12 @@ bodies of the engines outside the sites above. There was no disassembly and no `
 code is the timing measurement of `docs/notes/constant-time.md`, which is one machine, one compiler, a few input
 classes, and cannot see cache-line effects of a table that fits in L1 (the harness was shown not to see one).
 
+Main moved while this was written (`046673b`, record-version policy, `docs/usage.md`). The diff of `src/` since `c6091dd` was
+read for secret handling: it adds the record version policy and content-type and length checks on header fields and on
+the (authenticated) inner-plaintext length, in `record.rs`, `record_dtls.rs`, `record_tls12.rs`, `record_tls13.rs`, `tls.rs`,
+the engines and `dtls.rs`, and a `sigverify`/`resume` addition with no new comparison of a secret. `open_cbc`, the padding check
+and every `ct::eq` site are unchanged. The inventory counts below are those of the merged tree.
+
 ## Findings at `c6091dd`
 
 Real ones first. None is a demonstrated key-recovery timing leak; each is reported, none is changed (the brief was a
@@ -486,7 +492,7 @@ see a new `==` on a secret in an `engine` file.
 | `src/prf.rs` | secret | 4 | 0 |
 | `src/record.rs` | engine | - | 0 |
 | `src/record_dtls.rs` | engine | - | 0 |
-| `src/record_tls12.rs` | secret | 95 | 1 |
+| `src/record_tls12.rs` | secret | 103 | 1 |
 | `src/record_tls13.rs` | engine | - | 0 |
 | `src/resume.rs` | engine | - | 1 |
 | `src/rsa.rs` | secret | 99 | 2 |

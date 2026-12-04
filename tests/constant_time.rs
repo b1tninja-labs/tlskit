@@ -31,6 +31,7 @@
 #![allow(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
     clippy::many_single_char_names,
     clippy::too_many_lines,
     reason = "a numeric harness: counts are far below 2^52, and t, n, m, s are the statistic's own names"
@@ -172,7 +173,7 @@ fn analyse(samples: &[(Class, f64)]) -> Analysis {
         if (q - 0.90).abs() < 1e-9 {
             mean_a = a.mean;
             mean_b = b.mean;
-            sd = ((a.variance() + b.variance()) / 2.0).sqrt();
+            sd = f64::midpoint(a.variance(), b.variance()).sqrt();
         }
     }
     let max_abs_t = t.iter().map(|x| x.1.abs()).fold(0.0, f64::max);
@@ -256,6 +257,7 @@ impl Outcome {
 const T_FLOOR: f64 = 10.0;
 
 /// Runs the null experiment, then the real one, prints a table and returns both.
+#[allow(clippy::assertions_on_constants, reason = "refuse a debug build")]
 fn run<S>(
     name: &str,
     classes: &str,
@@ -644,6 +646,22 @@ fn measure_x25519_scalar_weight() {
     assert_no_leak(&o);
 }
 
+/// RFC 6979 needs an HMAC from the caller; this one is over SHA-256.
+struct Mac;
+
+impl ecdsa::Hmac for Mac {
+    fn output_len(&self) -> usize {
+        32
+    }
+    fn mac(&self, key: &[u8], parts: &[&[u8]]) -> Vec<u8> {
+        let mut m = Hmac::<Sha256>::new(key);
+        for p in parts {
+            m.update(p);
+        }
+        m.finalize().as_bytes().to_vec()
+    }
+}
+
 /// A P-256 private scalar below `n`: `small` has only its low 32 bits non-zero (about 224 leading zero bits),
 /// otherwise uniform below `0x7f00...`.
 fn p256_scalar(small: bool, rng: &mut Rng) -> p256::SecretKey {
@@ -678,20 +696,6 @@ fn measure_p256_ecdh_and_ecdsa_scalar_classes() {
     );
     assert_no_leak(&o);
 
-    // ECDSA with the RFC 6979 nonce: the key class, then the digest class.
-    struct Mac;
-    impl ecdsa::Hmac for Mac {
-        fn output_len(&self) -> usize {
-            32
-        }
-        fn mac(&self, key: &[u8], parts: &[&[u8]]) -> Vec<u8> {
-            let mut m = Hmac::<Sha256>::new(key);
-            for p in parts {
-                m.update(p);
-            }
-            m.finalize().as_bytes().to_vec()
-        }
-    }
     let o = run(
         "P-256 ecdsa sign_deterministic, private key size",
         "A key below 2^32, B uniform 255-bit",

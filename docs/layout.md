@@ -82,6 +82,7 @@ kept in step with the directory:
 - `rsa.md`: big integers and RSA (`bignum`, `rsa`).
 - `second-reader.md`: the second computation of every derived constant table (`tests/second_reader.rs`).
 - `secret-flow.md`: where a secret reaches a branch, an index or a variable-time operation (decision D6).
+- `constant-time.md`: the dudect-style timing harness (`tests/constant_time.rs`), its method, results, mutation checks and limits.
 - `sigverify.md`: the signature helper for an Authenticator (`sigverify`).
 - `tls-facade.md`: the combined TLS 1.3 and TLS 1.2 client front end (`tls`) and its M9 rows.
 - `tls12.md`: the TLS 1.2 client engine and message codecs (`tls12`, `tls12_msg`).

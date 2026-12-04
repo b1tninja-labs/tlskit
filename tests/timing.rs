@@ -168,12 +168,13 @@ fn timing_gcm_tag_mismatch_position() {
 #[test]
 #[ignore = "timing smoke test, run on a quiet machine: cargo test --release -- --ignored"]
 fn timing_chacha_tag_mismatch_position() {
-    let aead = ChaCha20Poly1305::new(&[9u8; 32]).expect("key length");
+    let cipher = ChaCha20Poly1305::new(&[9u8; 32]).expect("key length");
     let nonce = [1u8; 12];
     let aad = [2u8; 13];
     let mut sealed = [9u8; 64];
     let mut tag = [0u8; 16];
-    aead.seal_detached(&nonce, &aad, &mut sealed, &mut tag)
+    cipher
+        .seal_detached(&nonce, &aad, &mut sealed, &mut tag)
         .expect("seal");
     let mut early = tag;
     early[0] ^= 1;
@@ -181,7 +182,7 @@ fn timing_chacha_tag_mismatch_position() {
     late[15] ^= 1;
     let open = |t: &[u8; 16]| {
         let mut buf = sealed;
-        let r = aead.open_detached(&nonce, &aad, &mut buf, t);
+        let r = cipher.open_detached(&nonce, &aad, &mut buf, t);
         assert!(r.is_err(), "a flipped tag must be refused");
     };
     let q = ratio(
