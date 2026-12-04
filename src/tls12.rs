@@ -37,7 +37,8 @@
 //! # Not built here
 //!
 //! Resumption (a non-empty `session_id` that the server echoes is refused), renegotiation, client certificates
-//! (a `CertificateRequest` is answered with an empty Certificate), the CBC-HMAC suites and DTLS. A `NewSessionTicket`
+//! (a `CertificateRequest` is answered with an empty Certificate) and DTLS. The CBC-HMAC suites are built (opt-in
+//! through [`Config::with_cbc_suites`], see `tls12_cbc`). A `NewSessionTicket`
 //! is refused as `unexpected_message` because the engine never offers the `session_ticket` extension.
 
 use alloc::boxed::Box;
@@ -50,7 +51,7 @@ use crate::auth::{Authenticator, ServerAuth, SignatureScheme, Verdict};
 use crate::error::{Alert, Error, Result};
 use crate::hash::{Digest, Hash};
 use crate::record::{
-    ContentType, HandshakeBuffer as RecordHandshakeBuffer, Received, Tls12Protection,
+    ContentType, HandshakeBuffer as RecordHandshakeBuffer, MacAlg, Received, Tls12Protection,
     Tls12Receiver, Tls12Sender, Tls12WriteKeys,
 };
 use crate::rsa::RsaPublicKey;
@@ -148,6 +149,7 @@ impl Config {
 /// when dropped.
 pub struct TrafficKeys {
     suite: CipherSuite,
+    mac_key: Vec<u8>,
     key: Vec<u8>,
     fixed_iv: Vec<u8>,
 }
@@ -157,6 +159,12 @@ impl TrafficKeys {
     #[must_use]
     pub const fn suite(&self) -> CipherSuite {
         self.suite
+    }
+
+    /// `client_write_MAC_key` or `server_write_MAC_key`: empty for an AEAD suite.
+    #[must_use]
+    pub fn mac_key(&self) -> &[u8] {
+        &self.mac_key
     }
 
     /// `client_write_key` or `server_write_key`.
@@ -180,6 +188,7 @@ impl core::fmt::Debug for TrafficKeys {
 
 impl Drop for TrafficKeys {
     fn drop(&mut self) {
+        ct::zeroize(&mut self.mac_key);
         ct::zeroize(&mut self.key);
         ct::zeroize(&mut self.fixed_iv);
     }
@@ -365,8 +374,8 @@ pub fn derive_key_block(
     client_random: &[u8; 32],
     server_random: &[u8; 32],
 ) -> (TrafficKeys, TrafficKeys) {
-    let (k, v) = (bulk.key_len(), bulk.fixed_iv_len());
-    let mut block = Secret(vec![0u8; 2 * k + 2 * v]);
+    let (m, k, v) = (bulk.mac_key_len(), bulk.key_len(), bulk.fixed_iv_len());
+    let mut block = Secret(vec![0u8; 2 * (m + k + v)]);
     prf_fill(
         prf_hash,
         master_secret,
@@ -374,16 +383,21 @@ pub fn derive_key_block(
         &[server_random, client_random],
         &mut block.0,
     );
+    // client MAC, server MAC, client key, server key, client IV, server IV (RFC 5246 section 6.3).
     let b = &block.0;
+    let (c_mac, s_mac, c_key, s_key) = (0, m, 2 * m, 2 * m + k);
+    let (c_iv, s_iv) = (2 * (m + k), 2 * (m + k) + v);
     let client = TrafficKeys {
         suite,
-        key: b[..k].to_vec(),
-        fixed_iv: b[2 * k..2 * k + v].to_vec(),
+        mac_key: b[c_mac..c_mac + m].to_vec(),
+        key: b[c_key..c_key + k].to_vec(),
+        fixed_iv: b[c_iv..c_iv + v].to_vec(),
     };
     let server = TrafficKeys {
         suite,
-        key: b[k..2 * k].to_vec(),
-        fixed_iv: b[2 * k + v..].to_vec(),
+        mac_key: b[s_mac..s_mac + m].to_vec(),
+        key: b[s_key..s_key + k].to_vec(),
+        fixed_iv: b[s_iv..s_iv + v].to_vec(),
     };
     (client, server)
 }
@@ -1147,6 +1161,22 @@ const fn protection_of(bulk: Bulk) -> Tls12Protection {
         Bulk::Aes128Gcm => Tls12Protection::AesGcm128,
         Bulk::Aes256Gcm => Tls12Protection::AesGcm256,
         Bulk::ChaCha20Poly1305 => Tls12Protection::ChaCha20Poly1305,
+        Bulk::Aes128CbcSha1 => Tls12Protection::AesCbcHmac {
+            aes_key_len: 16,
+            mac: MacAlg::Sha1,
+        },
+        Bulk::Aes256CbcSha1 => Tls12Protection::AesCbcHmac {
+            aes_key_len: 32,
+            mac: MacAlg::Sha1,
+        },
+        Bulk::Aes128CbcSha256 => Tls12Protection::AesCbcHmac {
+            aes_key_len: 16,
+            mac: MacAlg::Sha256,
+        },
+        Bulk::Aes256CbcSha384 => Tls12Protection::AesCbcHmac {
+            aes_key_len: 32,
+            mac: MacAlg::Sha384,
+        },
     }
 }
 
@@ -1155,7 +1185,12 @@ fn write_keys_of(keys: &TrafficKeys) -> Result<Tls12WriteKeys> {
         .suite()
         .params()
         .ok_or(Error::Invalid("unknown suite"))?;
-    Tls12WriteKeys::new(protection_of(params.bulk), &[], keys.key(), keys.fixed_iv())
+    Tls12WriteKeys::new(
+        protection_of(params.bulk),
+        keys.mac_key(),
+        keys.key(),
+        keys.fixed_iv(),
+    )
 }
 
 /// The sans-I/O TLS 1.2 client: the [`Handshake`] engine joined to the record layer.
@@ -1172,6 +1207,8 @@ pub struct Client<A: Authenticator> {
     reassembly: RecordHandshakeBuffer,
     input: Vec<u8>,
     output: Vec<u8>,
+    /// Lengths of the flights already delimited at the front of `output` (see [`Client::take_flight`]).
+    flights: VecDeque<usize>,
     events: VecDeque<Event>,
     dead: bool,
 }
@@ -1189,19 +1226,25 @@ impl<A: Authenticator> Client<A> {
     ///
     /// As [`Handshake::new`].
     pub fn new(config: Config, rng: Box<dyn Random>, auth: A) -> Result<Self> {
+        // One source for the engine and for the CBC explicit IVs (RFC 5246 section 6.2.3.2).
+        let (rng, entropy) = crate::tls12_cbc::share(rng);
         let (hs, hello) = Handshake::new(config, rng)?;
+        let mut tx = Tls12Sender::new();
+        tx.set_entropy(entropy);
         let mut c = Self {
             hs,
             auth,
-            tx: Tls12Sender::new(),
+            tx,
             rx: Tls12Receiver::new(),
             reassembly: RecordHandshakeBuffer::new(),
             input: Vec::new(),
             output: Vec::new(),
+            flights: VecDeque::new(),
             events: VecDeque::new(),
             dead: false,
         };
         c.tx.write(ContentType::Handshake, &hello, &mut c.output)?;
+        c.end_flight();
         Ok(c)
     }
 
@@ -1229,9 +1272,29 @@ impl<A: Authenticator> Client<A> {
         self.dead || self.hs.is_closed()
     }
 
-    /// The octets to send to the server, emptied by the call.
+    /// The octets to send to the server, emptied by the call: every flight queued so far, concatenated.
     pub fn take_output(&mut self) -> Vec<u8> {
+        self.flights.clear();
         core::mem::take(&mut self.output)
+    }
+
+    /// The oldest queued flight as one contiguous buffer, or `None` when nothing is queued.
+    ///
+    /// A flight is what one call ([`Client::new`], [`Client::handle_input`], [`Client::send_application_data`] or
+    /// [`Client::close`]) queued. The client's last handshake flight (`ClientKeyExchange`, `ChangeCipherSpec` and
+    /// `Finished`, three records) is therefore one buffer that can go out in a single transport write, which
+    /// Windows RDP servers expect. [`Client::take_output`] still returns everything queued, flights concatenated.
+    pub fn take_flight(&mut self) -> Option<Vec<u8>> {
+        let n = self.flights.pop_front()?;
+        Some(self.output.drain(..n).collect())
+    }
+
+    /// Delimits the octets queued since the last flight as one flight.
+    fn end_flight(&mut self) {
+        let sealed: usize = self.flights.iter().sum();
+        if self.output.len() > sealed {
+            self.flights.push_back(self.output.len() - sealed);
+        }
     }
 
     /// The next event, if any.
@@ -1245,6 +1308,12 @@ impl<A: Authenticator> Client<A> {
     ///
     /// Any protocol or record error. It is fatal; the alert to send is already in [`Client::take_output`].
     pub fn handle_input(&mut self, data: &[u8]) -> Result<()> {
+        let r = self.handle_input_inner(data);
+        self.end_flight();
+        r
+    }
+
+    fn handle_input_inner(&mut self, data: &[u8]) -> Result<()> {
         if self.dead {
             return Err(Error::Invalid("connection is closed"));
         }
@@ -1268,7 +1337,10 @@ impl<A: Authenticator> Client<A> {
         }
     }
 
-    /// Sends application data, fragmented as the record layer needs.
+    /// Sends application data. A write of at most [`crate::record::MAX_PLAINTEXT_LEN`] (2^14) octets is exactly
+    /// one record: no 1/n-1 split, no padding, no coalescing with an earlier write. A longer write is cut into
+    /// records of that size, the last one shorter. An empty write queues nothing (RFC 5246 section 6.2.1 only
+    /// permits zero-length application data records). Each call is one flight for [`Client::take_flight`].
     ///
     /// # Errors
     ///
@@ -1279,8 +1351,14 @@ impl<A: Authenticator> Client<A> {
                 "application data before the handshake is complete",
             ));
         }
-        self.tx
-            .write(ContentType::ApplicationData, data, &mut self.output)
+        if data.is_empty() {
+            return Ok(());
+        }
+        let r = self
+            .tx
+            .write(ContentType::ApplicationData, data, &mut self.output);
+        self.end_flight();
+        r
     }
 
     /// Closes: queues a `close_notify` and forgets the keys; the server's `close_notify` then yields
@@ -1294,7 +1372,9 @@ impl<A: Authenticator> Client<A> {
             return Err(Error::Invalid("connection is closed"));
         }
         let outs = self.hs.close()?;
-        self.apply(outs)
+        let r = self.apply(outs);
+        self.end_flight();
+        r
     }
 
     fn fail(&mut self, e: Error, engine_alert: Option<Alert>) -> Error {
