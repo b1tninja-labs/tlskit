@@ -24,8 +24,9 @@ use crate::error::{Alert, Error, Result};
 use crate::gcm::{Aes128Gcm, Aes256Gcm};
 use crate::hkdf::expand_label;
 use crate::record::{
-    ContentType, MAX_PLAINTEXT_LEN, Received, TLS_HEADER_LEN, TLS12_VERSION,
-    TLS13_MAX_CIPHERTEXT_LEN, parse_tls_header, put_tls_header,
+    ContentType, Endpoint, MAX_PLAINTEXT_LEN, Received, RecordVersionPolicy, TLS_HEADER_LEN,
+    TLS12_VERSION, TLS13_MAX_CIPHERTEXT_LEN, parse_tls_header, put_tls_header,
+    tls13_version_accepted,
 };
 use crate::sha2::{Sha256, Sha384};
 
@@ -435,6 +436,10 @@ pub struct Tls13Receiver {
     keys: Option<Keys>,
     failed: Option<Error>,
     compat_ccs: bool,
+    policy: RecordVersionPolicy,
+    endpoint: Endpoint,
+    first_flight: bool,
+    legacy_peer: bool,
 }
 
 impl core::fmt::Debug for Tls13Receiver {
@@ -460,7 +465,40 @@ impl Tls13Receiver {
             keys: None,
             failed: None,
             compat_ccs: false,
+            policy: RecordVersionPolicy::Strict,
+            endpoint: Endpoint::Client,
+            first_flight: true,
+            legacy_peer: false,
         }
+    }
+
+    /// Chooses how the record version field is checked (default [`RecordVersionPolicy::Strict`]).
+    pub fn set_version_policy(&mut self, policy: RecordVersionPolicy) {
+        self.policy = policy;
+    }
+
+    /// The version policy in force.
+    #[must_use]
+    pub const fn version_policy(&self) -> RecordVersionPolicy {
+        self.policy
+    }
+
+    /// Says which side this receiver reads for (default [`Endpoint::Client`]: it reads a server's records).
+    pub fn set_endpoint(&mut self, endpoint: Endpoint) {
+        self.endpoint = endpoint;
+    }
+
+    /// A client that also offered TLS 1.2 calls this: until the server's first handshake record, a plaintext alert
+    /// may be a TLS 1.2 server's and then carries `0x0301` to `0x0303` (see [`crate::record::tls13_version_accepted`]).
+    pub fn set_legacy_peer_possible(&mut self, possible: bool) {
+        self.legacy_peer = possible;
+    }
+
+    /// A server calls this once the first `ClientHello` has been processed: from then on every record must carry
+    /// `0x0303` under [`RecordVersionPolicy::Strict`] (a second `ClientHello` after a `HelloRetryRequest` included).
+    /// A client's receiver does the same by itself on the first plaintext handshake record. It never goes back.
+    pub fn set_version_negotiated(&mut self) {
+        self.first_flight = false;
     }
 
     /// Installs a traffic secret and restarts at sequence number zero.
@@ -538,6 +576,16 @@ impl Tls13Receiver {
 
     fn read_inner(&mut self, input: &[u8]) -> Result<(Option<Received>, usize)> {
         let h = parse_tls_header(input)?;
+        if !tls13_version_accepted(
+            self.policy,
+            self.endpoint,
+            self.first_flight,
+            self.legacy_peer,
+            h.content_type,
+            h.version,
+        ) {
+            return Err(Error::Alert(Alert::ProtocolVersion));
+        }
         let len = usize::from(h.length);
         let limit = if self.keys.is_some() {
             TLS13_MAX_CIPHERTEXT_LEN
@@ -560,6 +608,21 @@ impl Tls13Receiver {
         let Some(k) = &mut self.keys else {
             if h.content_type == ContentType::ApplicationData {
                 return Err(unexpected);
+            }
+            // RFC 9846 section 5.1: no zero-length handshake fragment; an alert record holds exactly one alert.
+            if (h.content_type == ContentType::Handshake && fragment.is_empty())
+                || (h.content_type == ContentType::Alert && fragment.len() != 2)
+            {
+                return Err(
+                    if h.content_type == ContentType::Alert && !fragment.is_empty() {
+                        Error::Alert(Alert::DecodeError)
+                    } else {
+                        unexpected
+                    },
+                );
+            }
+            if self.endpoint == Endpoint::Client && h.content_type == ContentType::Handshake {
+                self.first_flight = false;
             }
             return Ok((
                 Some(Received {
@@ -597,6 +660,9 @@ impl Tls13Receiver {
             || (buf.is_empty() && matches!(ct, ContentType::Handshake | ContentType::Alert))
         {
             return Err(unexpected);
+        }
+        if ct == ContentType::Alert && buf.len() != 2 {
+            return Err(Error::Alert(Alert::DecodeError));
         }
         Ok((
             Some(Received {

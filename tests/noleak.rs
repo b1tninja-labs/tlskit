@@ -15,6 +15,7 @@
 )]
 
 mod common;
+mod dtls_support;
 mod tls12_resume_support;
 mod tls12_support;
 
@@ -708,6 +709,13 @@ const INVENTORY: &[(&str, &str, Class, &str)] = &[
         Class::Public,
         "a public key",
     ),
+    (
+        "dtls.rs",
+        "Client",
+        Class::Secret,
+        "the DTLS engine over the record layer: master secret, keys, plaintext queued for the caller",
+    ),
+    ("dtls.rs", "Event", Class::Plaintext, "ApplicationData"),
     (
         "tls12.rs",
         "Client",
@@ -1670,7 +1678,9 @@ fn tls13_engines(cov: &mut Coverage) {
     let m = t13_marks();
     let mut c = Client::new(t13_config(), t13_inputs(&m), Accept).unwrap();
     let out = c.take_output();
-    let (r, _) = Tls13Receiver::new().read(&out).unwrap();
+    let mut hello_rx = Tls13Receiver::new();
+    hello_rx.set_endpoint(tlskit::record::Endpoint::Server);
+    let (r, _) = hello_rx.read(&out).unwrap();
     let mut s = Peer13::new(0x1301, 0x001d);
     let ch = s.take_client_hello(&r.unwrap().data);
     let suite = Tls13Suite::Aes128GcmSha256;
@@ -1990,6 +2000,7 @@ fn no_secret_in_debug_or_error() {
     tls13_server_and_resumption(&mut cov);
     tls_facade(&mut cov);
     tls12_resumption(&mut cov);
+    dtls_client(&mut cov);
 
     // Every entry that holds a secret or plaintext was built and looked at.
     let mut unexercised = Vec::new();
@@ -2143,6 +2154,12 @@ const WIPES: &[(&str, &str, Wipe)] = &[
     ("rsa.rs", "RsaPrivateKey", Via("bignum.rs", "Uint")),
     ("sha1.rs", "Sha1", Own),
     ("sha2.rs", "$name", ViaGeneric("sha2.rs", "Core256")),
+    ("dtls.rs", "Client", ViaGeneric("tls12.rs", "Secret")),
+    (
+        "dtls.rs",
+        "Event",
+        No("plaintext handed to the caller, who owns it"),
+    ),
     ("tls12.rs", "Client", ViaGeneric("tls12.rs", "Secret")),
     ("tls12.rs", "Handshake", Via("tls12.rs", "Secret")),
     ("tls12.rs", "Output", Via("tls12.rs", "TrafficKeys")),
@@ -2896,6 +2913,57 @@ fn tls_facade(cov: &mut Coverage) {
 }
 
 // ------------------------------------------------------------------ TLS 1.2 resumption
+
+/// The DTLS client after a full handshake, after application data from the server and after a forged record: its
+/// `Debug`, the `Event` carrying the plaintext and every error it returned show none of the server's secrets or the
+/// plaintext.
+fn dtls_client(cov: &mut Coverage) {
+    use dtls_support::Pair;
+    use tlskit::dtls::Event;
+    for corrupt in [false, true] {
+        let mut p = Pair::new(0xc02b, tls12_support::X25519, 1200, 1);
+        p.server.corrupt_finished = corrupt;
+        p.settle();
+        let plain = PLAIN.to_vec();
+        let mut marks: Marks = Vec::new();
+        let sm = t12_server_marks(&p.server.inner);
+        // The scripted server keeps no pre-master secret; its other secrets are the ones the client derived too.
+        marks.extend(
+            sm.iter()
+                .filter(|(_, v)| !v.is_empty())
+                .map(|(n, v)| (*n, v.as_slice())),
+        );
+        marks.push(("plaintext", &plain));
+        if corrupt {
+            let e = p.client_error.expect("the bad Finished is refused");
+            assert_error_clean("dtls Client Finished mismatch", &e, &marks);
+            assert_debug_clean("dtls::Client after mismatch", &p.client, &marks);
+            continue;
+        }
+        assert!(p.client.is_established(), "{:?}", p.client_error);
+        assert_debug_clean("dtls::Client", &p.client, &marks);
+        cov.hit("dtls.rs", "Client");
+        let d = p.server.app_datagram(&plain);
+        p.client.handle_datagram(p.now, &d).unwrap();
+        let mut ev = None;
+        while let Some(e) = p.client.poll_event() {
+            if matches!(e, Event::ApplicationData(_)) {
+                ev = Some(e);
+            }
+        }
+        let ev = ev.expect("the application data arrives");
+        assert_eq!(ev, Event::ApplicationData(plain.clone()));
+        assert_debug_clean("dtls::Event::ApplicationData", &ev, &marks);
+        cov.hit("dtls.rs", "Event");
+        let mut forged = p.server.app_datagram(&plain);
+        *forged.last_mut().unwrap() ^= 1;
+        // A record that fails authentication is dropped (RFC 6347 section 4.1.2.7); whatever is returned is clean.
+        if let Err(e) = p.client.handle_datagram(p.now, &forged) {
+            assert_error_clean("dtls Client forged record", &e, &marks);
+        }
+        assert_debug_clean("dtls::Client after a forged record", &p.client, &marks);
+    }
+}
 
 fn tls12_resumption(cov: &mut Coverage) {
     use tls12_resume_support::{FullOpts, NAME, ResumeOpts, cfg_ems, drive_resume, full};

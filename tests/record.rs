@@ -28,10 +28,10 @@ use tlskit::hash::Hash;
 use tlskit::hkdf::expand_label;
 use tlskit::hmac::Hmac;
 use tlskit::record::{
-    ContentType, DTLS_HEADER_LEN, DiscardReason, DtlsReceiver, DtlsSender, Entropy,
-    HandshakeBuffer, MAX_PLAINTEXT_LEN, MacAlg, ReplayCheck, ReplayWindow, TLS_HEADER_LEN,
-    TLS12_MAX_CIPHERTEXT_LEN, TLS13_MAX_CIPHERTEXT_LEN, Tls12Protection, Tls12Receiver,
-    Tls12Sender, Tls12Suite, Tls12WriteKeys, Tls13Receiver, Tls13Sender, Tls13Suite,
+    ContentType, DTLS_HEADER_LEN, DiscardReason, DtlsReceiver, DtlsSender, Endpoint, Entropy,
+    HandshakeBuffer, MAX_PLAINTEXT_LEN, MacAlg, RecordVersionPolicy, ReplayCheck, ReplayWindow,
+    TLS_HEADER_LEN, TLS12_MAX_CIPHERTEXT_LEN, TLS13_MAX_CIPHERTEXT_LEN, Tls12Protection,
+    Tls12Receiver, Tls12Sender, Tls12Suite, Tls12WriteKeys, Tls13Receiver, Tls13Sender, Tls13Suite,
     parse_dtls_header, parse_tls_header, split_datagram,
 };
 use tlskit::sha1::Sha1;
@@ -338,15 +338,25 @@ fn record_limits_and_fragmentation() {
     ] {
         let data: Vec<u8> = (0..len).map(|i| u8::try_from(i % 251).unwrap()).collect();
         // TLS 1.2 plaintext.
-        let mut wire = Vec::new();
-        Tls12Sender::new()
-            .write(ContentType::ApplicationData, &data, &mut wire)
-            .unwrap();
-        let got = read_all(&mut Tls12Receiver::new(), &wire);
-        assert_eq!(got.len(), records, "TLS 1.2 plaintext, {len} octets");
-        let joined: Vec<u8> = got.iter().flat_map(|(_, d)| d.clone()).collect();
-        assert_eq!(joined, data);
-        assert!(got.iter().all(|(_, d)| d.len() <= MAX_PLAINTEXT_LEN));
+        // Handshake records, because the receiver refuses plaintext application data and a zero-length handshake
+        // fragment (RFC 5246 section 6.2.1; see tests/record_version.rs).
+        if len == 0 {
+            assert_eq!(
+                Tls12Receiver::new().read(&[22, 3, 3, 0, 0]),
+                Err(Error::Alert(Alert::UnexpectedMessage)),
+                "a zero-length handshake fragment is refused"
+            );
+        } else {
+            let mut wire = Vec::new();
+            Tls12Sender::new()
+                .write(ContentType::Handshake, &data, &mut wire)
+                .unwrap();
+            let got = read_all(&mut Tls12Receiver::new(), &wire);
+            assert_eq!(got.len(), records, "TLS 1.2 plaintext, {len} octets");
+            let joined: Vec<u8> = got.iter().flat_map(|(_, d)| d.clone()).collect();
+            assert_eq!(joined, data);
+            assert!(got.iter().all(|(_, d)| d.len() <= MAX_PLAINTEXT_LEN));
+        }
         // TLS 1.2 protected (AES-128-GCM).
         let (mut tx, mut rx, _) = tls12_pair(Tls12Protection::AesGcm128);
         let mut wire = Vec::new();
@@ -1324,10 +1334,19 @@ fn tls13_record_protection() {
     tx.set_plaintext_version(0x0301);
     let ch = t13_write(&mut tx, ContentType::Handshake, b"\x01\x00\x00\x00");
     assert_eq!(&ch[..3], &[22, 3, 1]);
+    let mut server_rx = Tls13Receiver::new();
+    server_rx.set_endpoint(Endpoint::Server);
     assert_eq!(
-        Tls13Receiver::new().read(&ch).unwrap().0.unwrap().version,
+        server_rx.read(&ch).unwrap().0.unwrap().version,
         0x0301,
-        "version is ignored"
+        "a server-side receiver accepts the initial ClientHello version"
+    );
+    let mut lenient = Tls13Receiver::new();
+    lenient.set_version_policy(RecordVersionPolicy::Lenient);
+    assert_eq!(
+        lenient.read(&ch).unwrap().0.unwrap().version,
+        0x0301,
+        "Lenient ignores the version"
     );
 
     // The dummy change_cipher_spec of the compatibility mode (RFC 9846 section 5, appendix E.4).
@@ -2160,6 +2179,619 @@ fn dtls_replay_window() {
     assert!(DtlsReceiver::with_window_size(32).is_err());
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Rejected early data (RFC 9846 4.3.10): the TLS 1.3 server never accepts `early_data` (decision D5), so the records a
+// client protected with the 0-RTT key are records it cannot deprotect. It skips them (up to a caller-set budget of
+// octets) instead of ending the connection. The skipping itself lives in `tls13::Server` (the record layer joined to
+// the engine); these tests drive it with records written by `Tls13Sender`, a made-up early traffic key and a client key
+// schedule written here from RFC 9846 7.1 with the crate's primitives (`common::tls13_peer`). Sources and the mutation
+// table are in `docs/notes/robustness.md` (section "Rejected early data").
+
+mod early13 {
+    use crate::common::tls13_peer::{Alg, KeyPair, exts, fake_chain, frame, u16be, vec8, vec16};
+    use tlskit::auth::SignatureScheme;
+    use tlskit::record::{ContentType, Tls13Receiver, Tls13Sender, Tls13Suite};
+    use tlskit::tls13::{NamedGroup, Server, ServerConfig, ServerInputs, Signer};
+    use tlskit::{Alert, Error, Result};
+
+    pub const SUITE: u16 = 0x1301;
+
+    pub struct FakeSigner;
+
+    impl Signer for FakeSigner {
+        fn scheme(&self) -> SignatureScheme {
+            SignatureScheme::ECDSA_SECP256R1_SHA256
+        }
+        fn sign(&mut self, _: &[u8]) -> Result<Vec<u8>> {
+            Ok(vec![0x30, 6, 2, 1, 1, 2, 1, 1])
+        }
+    }
+
+    fn list16(v: &[u16]) -> Vec<u8> {
+        vec16(&v.iter().flat_map(|x| x.to_be_bytes()).collect::<Vec<u8>>())
+    }
+
+    /// A client that offers `early_data` (or not) and keeps the key schedule needed for its Finished.
+    pub struct Peer {
+        pub server: Server<FakeSigner>,
+        alg: Alg,
+        server_group: u16,
+        kp: KeyPair,
+        transcript: Vec<u8>,
+        master: Vec<u8>,
+        c_hs: Vec<u8>,
+        s_hs: Vec<u8>,
+        plain: Tls13Sender,
+        early: Tls13Sender,
+        hs_tx: Option<Tls13Sender>,
+        app_tx: Option<Tls13Sender>,
+        out_rx: Option<Tls13Receiver>,
+        pub offered: bool,
+    }
+
+    impl Peer {
+        /// A server that skips at most `budget` octets, in `server_group`, and a client that sends its first share in
+        /// `client_group` (a different group makes the server retry).
+        pub fn new(budget: usize, server_group: u16, client_group: u16) -> Self {
+            let cfg = ServerConfig {
+                cipher_suites: vec![tlskit::tls13::CipherSuite(SUITE)],
+                groups: vec![NamedGroup(server_group)],
+                certificate_chain: fake_chain(),
+                max_skipped_early_data: budget,
+                ..ServerConfig::default()
+            };
+            let inputs = ServerInputs {
+                random: [0x5a; 32],
+                x25519_secret: Some([0x21; 32]),
+                p256_secret: Some([0x22; 32]),
+                p384_secret: Some([0x23; 48]),
+            };
+            let mut early = Tls13Sender::new();
+            early
+                .install(Tls13Suite::Aes128GcmSha256, &[0xee; 32])
+                .unwrap();
+            let _ = client_group;
+            Self {
+                server: Server::new(cfg, inputs, FakeSigner).unwrap(),
+                alg: Alg::of_suite(SUITE),
+                server_group,
+                kp: KeyPair::new(server_group, 0x61),
+                transcript: Vec::new(),
+                master: Vec::new(),
+                c_hs: Vec::new(),
+                s_hs: Vec::new(),
+                plain: Tls13Sender::new(),
+                early,
+                hs_tx: None,
+                app_tx: None,
+                out_rx: None,
+                offered: false,
+            }
+        }
+
+        fn hello(group: u16, public: &[u8], early_data: bool) -> Vec<u8> {
+            let mut shares = u16be(group).to_vec();
+            shares.extend_from_slice(&vec16(public));
+            let mut sni = vec![0u8];
+            sni.extend_from_slice(&vec16(b"example.test"));
+            let mut list = vec![
+                (0u16, vec16(&sni)),
+                (10, list16(&[0x001d, 0x0017, 0x0018])),
+                (51, vec16(&shares)),
+                (43, vec8(&[3, 4])),
+                (13, list16(&[0x0403, 0x0804])),
+                (45, vec8(&[1])),
+            ];
+            if early_data {
+                list.push((42, vec![]));
+            }
+            let mut b = vec![3, 3];
+            b.extend_from_slice(&[0x11; 32]);
+            b.extend_from_slice(&vec8(&[]));
+            b.extend_from_slice(&vec16(&SUITE.to_be_bytes()));
+            b.extend_from_slice(&vec8(&[0]));
+            b.extend_from_slice(&exts(&list));
+            frame(1, &b)
+        }
+
+        /// The first ClientHello as a plaintext record, offering `early_data` when `early_data` is true; `group` is the
+        /// group of its only key share.
+        pub fn first_hello(&mut self, group: u16, early_data: bool) -> Vec<u8> {
+            self.offered = early_data;
+            let kp = KeyPair::new(group, 0x61);
+            let ch = Self::hello(group, &kp.public(), early_data);
+            self.transcript.extend_from_slice(&ch);
+            let mut out = Vec::new();
+            self.plain
+                .write(ContentType::Handshake, &ch, &mut out)
+                .unwrap();
+            out
+        }
+
+        /// After a HelloRetryRequest (`hrr` is the message): the second ClientHello with a share in the server's
+        /// group, with `early_data` when `early_data` is true (a client must not do that, RFC 9846 4.3.10).
+        pub fn second_hello(&mut self, hrr: &[u8], early_data: bool) -> Vec<u8> {
+            let h = self.alg.digest(&self.transcript);
+            let mut t = vec![254, 0, 0, u8::try_from(h.len()).unwrap()];
+            t.extend_from_slice(&h);
+            self.transcript = t;
+            self.transcript.extend_from_slice(hrr);
+            let ch = Self::hello(self.server_group, &self.kp.public(), early_data);
+            self.transcript.extend_from_slice(&ch);
+            let mut out = Vec::new();
+            self.plain
+                .write(ContentType::Handshake, &ch, &mut out)
+                .unwrap();
+            out
+        }
+
+        /// One record of `n` octets protected with the key of the rejected 0-RTT data.
+        pub fn early_record(&mut self, n: usize) -> Vec<u8> {
+            let mut out = Vec::new();
+            self.early
+                .write(ContentType::ApplicationData, &vec![0x77; n], &mut out)
+                .unwrap();
+            out
+        }
+
+        /// The first record of `out` (a plaintext handshake record) and the rest.
+        pub fn split_first(out: &[u8]) -> (&[u8], &[u8]) {
+            let n = 5 + usize::from(u16::from_be_bytes([out[3], out[4]]));
+            out.split_at(n)
+        }
+
+        /// Takes the ServerHello record at the start of `out`, derives the handshake secrets, reads the encrypted
+        /// flight that follows and checks the server's Finished; returns the records of the flight as
+        /// `(content type, body)` and installs the keys that deprotect what the server sends later.
+        pub fn server_flight(&mut self, out: &[u8]) -> Vec<(u8, Vec<u8>)> {
+            let (sh_rec, rest) = Self::split_first(out);
+            assert_eq!(sh_rec[0], 22);
+            let sh = &sh_rec[5..];
+            self.transcript.extend_from_slice(sh);
+            let ks = locate_key_share(&sh[4..]);
+            let z = self.kp.agree(&ks);
+            let a = self.alg;
+            let zeros = vec![0u8; a.len()];
+            let early = a.extract(&[], &zeros);
+            let d = a.derive(&early, "derived", &a.digest(b""));
+            let hs = a.extract(&d, &z);
+            let th = a.digest(&self.transcript);
+            self.c_hs = a.derive(&hs, "c hs traffic", &th);
+            self.s_hs = a.derive(&hs, "s hs traffic", &th);
+            let d2 = a.derive(&hs, "derived", &a.digest(b""));
+            self.master = a.extract(&d2, &zeros);
+            let mut rx = Tls13Receiver::new();
+            rx.install(Tls13Suite::Aes128GcmSha256, &self.s_hs).unwrap();
+            let mut recs: Vec<(u8, Vec<u8>)> = Vec::new();
+            let mut rest = rest;
+            let mut finished = false;
+            while !rest.is_empty() {
+                let (r, used) = rx.read(rest).unwrap();
+                rest = &rest[used..];
+                let r = r.unwrap();
+                let is_fin =
+                    r.content_type == ContentType::Handshake && r.data.first() == Some(&20);
+                recs.push((r.content_type.to_u8(), r.data));
+                if is_fin && !finished {
+                    finished = true;
+                    // The four messages: EncryptedExtensions, Certificate, CertificateVerify, Finished.
+                    let msgs: Vec<&Vec<u8>> =
+                        recs.iter().filter(|r| r.0 == 22).map(|r| &r.1).collect();
+                    assert_eq!(msgs.len(), 4);
+                    for m in &msgs[..3] {
+                        self.transcript.extend_from_slice(m);
+                    }
+                    let fin = msgs[3];
+                    let fk = a.label(&self.s_hs, "finished", b"", a.len());
+                    assert_eq!(
+                        &fin[4..],
+                        a.hmac(&fk, &a.digest(&self.transcript)).as_slice()
+                    );
+                    self.transcript.extend_from_slice(fin);
+                    // The server sends under its application key from here on (RFC 9846 7.1).
+                    let th = a.digest(&self.transcript);
+                    let s_ap = a.derive(&self.master, "s ap traffic", &th);
+                    rx = Tls13Receiver::new();
+                    rx.install(Tls13Suite::Aes128GcmSha256, &s_ap).unwrap();
+                }
+            }
+            assert!(finished, "the flight ends with the Finished");
+            self.out_rx = Some(rx);
+            recs
+        }
+
+        /// The sender of the client's handshake traffic.
+        fn hs_sender(&mut self) -> &mut Tls13Sender {
+            if self.hs_tx.is_none() {
+                let mut t = Tls13Sender::new();
+                t.install(Tls13Suite::Aes128GcmSha256, &self.c_hs).unwrap();
+                self.hs_tx = Some(t);
+            }
+            self.hs_tx.as_mut().unwrap()
+        }
+
+        /// A record of `ct` protected with the client handshake traffic key: the key the server uses to trial-decrypt.
+        pub fn handshake_record(&mut self, ct: ContentType, data: &[u8]) -> Vec<u8> {
+            let mut out = Vec::new();
+            self.hs_sender().write(ct, data, &mut out).unwrap();
+            out
+        }
+
+        /// The client's genuine Finished message.
+        pub fn finished_message(&self) -> Vec<u8> {
+            let a = self.alg;
+            let fk = a.label(&self.c_hs, "finished", b"", a.len());
+            frame(20, &a.hmac(&fk, &a.digest(&self.transcript)))
+        }
+
+        /// The genuine Finished in one record under the handshake key.
+        pub fn finished_record(&mut self) -> Vec<u8> {
+            let f = self.finished_message();
+            self.handshake_record(ContentType::Handshake, &f)
+        }
+
+        /// After the handshake: a record protected with the client application traffic key (`generation` 0).
+        pub fn application_record(&mut self, data: &[u8]) -> Vec<u8> {
+            if self.app_tx.is_none() {
+                let a = self.alg;
+                let th = a.digest(&self.transcript);
+                let c_ap = a.derive(&self.master, "c ap traffic", &th);
+                let mut t = Tls13Sender::new();
+                t.install(Tls13Suite::Aes128GcmSha256, &c_ap).unwrap();
+                self.app_tx = Some(t);
+            }
+            let mut out = Vec::new();
+            self.app_tx
+                .as_mut()
+                .unwrap()
+                .write(ContentType::ApplicationData, data, &mut out)
+                .unwrap();
+            out
+        }
+
+        /// What the server queued, as `(content type, body)`: plaintext records as they are, protected ones
+        /// deprotected with the server handshake key (known once `server_flight` has run).
+        pub fn records_of(&mut self, out: &[u8]) -> Vec<(u8, Vec<u8>)> {
+            let mut recs = Vec::new();
+            let mut rest = out;
+            while !rest.is_empty() {
+                let n = 5 + usize::from(u16::from_be_bytes([rest[3], rest[4]]));
+                let (rec, tail) = rest.split_at(n);
+                rest = tail;
+                if rec[0] == 23 {
+                    let rx = self.out_rx.as_mut().expect("protected record before keys");
+                    let (r, _) = rx.read(rec).unwrap();
+                    let r = r.unwrap();
+                    recs.push((r.content_type.to_u8(), r.data));
+                } else {
+                    recs.push((rec[0], rec[5..].to_vec()));
+                }
+            }
+            recs
+        }
+
+        /// True when `recs` hold exactly one fatal alert, the last record, with this description.
+        pub fn ends_with_fatal(recs: &[(u8, Vec<u8>)], a: Alert) -> bool {
+            let fatal = recs
+                .iter()
+                .filter(|r| r.0 == 21 && r.1.first() == Some(&2))
+                .count();
+            fatal == 1
+                && recs
+                    .last()
+                    .is_some_and(|r| r.0 == 21 && r.1 == [2, a.to_u8()])
+        }
+
+        pub fn expect_err(r: Result<()>, a: Alert) {
+            assert_eq!(r, Err(Error::Alert(a)));
+        }
+    }
+
+    /// The key exchange octets of a ServerHello body (the `key_share` extension, type 51).
+    fn locate_key_share(sh: &[u8]) -> Vec<u8> {
+        // version(2) random(32) session id(1+n) suite(2) compression(1) then the extension list.
+        let sid = usize::from(sh[34]);
+        let mut p = 35 + sid + 3;
+        let total = usize::from(u16::from_be_bytes([sh[p], sh[p + 1]]));
+        p += 2;
+        let end = p + total;
+        while p < end {
+            let t = u16::from_be_bytes([sh[p], sh[p + 1]]);
+            let l = usize::from(u16::from_be_bytes([sh[p + 2], sh[p + 3]]));
+            if t == 51 {
+                let body = &sh[p + 4..p + 4 + l];
+                let n = usize::from(u16::from_be_bytes([body[2], body[3]]));
+                return body[4..4 + n].to_vec();
+            }
+            p += 4 + l;
+        }
+        panic!("no key_share in the ServerHello");
+    }
+}
+
+/// The octets one early record of 10 payload octets takes on the wire: header, payload, inner type, tag.
+fn early_record_len() -> usize {
+    TLS_HEADER_LEN + 10 + 1 + 16
+}
+
+const X25519_GROUP: u16 = 0x001d;
+const P256_GROUP: u16 = 0x0017;
+
 #[test]
-#[ignore = "not implemented: tls13 server skips undecryptable records of rejected early data"]
-fn tls13_skip_rejected_early_data() {}
+fn tls13_skip_rejected_early_data() {
+    use early13::Peer;
+    use tlskit::tls13::Event;
+    let rec = early_record_len();
+    assert_eq!(
+        Peer::new(0, X25519_GROUP, X25519_GROUP)
+            .early_record(10)
+            .len(),
+        rec
+    );
+
+    // The budget counts the octets of whole records, headers included, and a record that does not fit in what is left
+    // ends the connection: three records are skipped with a budget of exactly three records and not with one octet less.
+    for (budget, skipped) in [
+        (3 * rec, 3),
+        (3 * rec - 1, 2),
+        (2 * rec, 2),
+        (rec, 1),
+        (rec - 1, 0),
+        (0, 0),
+        (usize::MAX, 3),
+    ] {
+        let mut p = Peer::new(budget, X25519_GROUP, X25519_GROUP);
+        let mut wire = p.first_hello(X25519_GROUP, true);
+        for _ in 0..3 {
+            wire.extend_from_slice(&p.early_record(10));
+        }
+        let r = p.server.handle_input(&wire);
+        let out = p.server.take_output();
+        let recs = p.server_flight(&out);
+        if skipped == 3 {
+            assert_eq!(r, Ok(()), "budget {budget}");
+            assert!(!recs.iter().any(|r| r.0 == 21), "no alert, budget {budget}");
+            let fin = p.finished_record();
+            p.server.handle_input(&fin).unwrap();
+            assert_eq!(p.server.poll_event(), Some(Event::HandshakeComplete));
+            assert!(p.server.is_connected());
+        } else {
+            Peer::expect_err(r, Alert::BadRecordMac);
+            assert!(p.server.is_dead() && !p.server.is_connected());
+            assert!(
+                Peer::ends_with_fatal(&recs, Alert::BadRecordMac),
+                "budget {budget} (skipped {skipped}): exactly one fatal bad_record_mac, last"
+            );
+            // Fail closed: no secrets, nothing more is accepted or sent, not even the genuine Finished.
+            assert!(p.server.handshake().secrets().master_secret().is_none());
+            let fin = p.finished_record();
+            assert!(p.server.handle_input(&fin).is_err());
+            assert!(p.server.handle_input(&[]).is_err());
+            assert_eq!(p.server.take_output(), Vec::<u8>::new());
+            assert!(p.server.poll_event().is_none());
+        }
+    }
+
+    // Delivery one octet at a time gives the same result, early data on both sides of the server's flight, and
+    // application data then flows: the handshake keys, then the application keys, are in use.
+    let mut p = Peer::new(3 * rec, X25519_GROUP, X25519_GROUP);
+    let mut wire = p.first_hello(X25519_GROUP, true);
+    wire.extend_from_slice(&p.early_record(10));
+    wire.extend_from_slice(&p.early_record(10));
+    for b in &wire {
+        p.server.handle_input(&[*b]).unwrap();
+    }
+    let out = p.server.take_output();
+    p.server_flight(&out);
+    let mut wire = p.early_record(10);
+    wire.extend_from_slice(&p.finished_record());
+    for b in &wire {
+        p.server.handle_input(&[*b]).unwrap();
+    }
+    assert_eq!(p.server.poll_event(), Some(Event::HandshakeComplete));
+    let data = p.application_record(b"hello");
+    p.server.handle_input(&data).unwrap();
+    assert_eq!(
+        p.server.poll_event(),
+        Some(Event::ApplicationData(b"hello".to_vec()))
+    );
+    // Skipping is over for good, whatever budget is left: a record under the early key is now a fatal error.
+    let junk = p.early_record(10);
+    assert_eq!(
+        p.server.handle_input(&junk),
+        Err(Error::Alert(Alert::BadRecordMac))
+    );
+    assert!(p.server.is_dead() && !p.server.is_connected());
+
+    // The first record that deprotects ends the skipping, even when it does not complete the handshake: a handshake
+    // record holding the start of the Finished, then an early record, which is no longer skipped.
+    let mut p = Peer::new(usize::MAX, X25519_GROUP, X25519_GROUP);
+    let mut wire = p.first_hello(X25519_GROUP, true);
+    wire.extend_from_slice(&p.early_record(10));
+    p.server.handle_input(&wire).unwrap();
+    let out = p.server.take_output();
+    p.server_flight(&out);
+    let fin = p.finished_message();
+    let part = p.handshake_record(ContentType::Handshake, &fin[..10]);
+    p.server.handle_input(&part).unwrap();
+    assert!(!p.server.is_connected());
+    let junk = p.early_record(10);
+    assert_eq!(
+        p.server.handle_input(&junk),
+        Err(Error::Alert(Alert::BadRecordMac))
+    );
+
+    // A record that deprotects is never discarded: application data under the handshake key before the Finished is
+    // an unexpected message, not early data.
+    let mut p = Peer::new(usize::MAX, X25519_GROUP, X25519_GROUP);
+    let mut wire = p.first_hello(X25519_GROUP, true);
+    wire.extend_from_slice(&p.early_record(10));
+    p.server.handle_input(&wire).unwrap();
+    let out = p.server.take_output();
+    p.server_flight(&out);
+    let data = p.handshake_record(ContentType::ApplicationData, b"not early");
+    assert_eq!(
+        p.server.handle_input(&data),
+        Err(Error::Alert(Alert::UnexpectedMessage))
+    );
+
+    // Records that are over the length limit are never "skipped": they end the connection with record_overflow
+    // (RFC 9846 5.2) as soon as the header is in, early data or not; at the limit they are skipped.
+    for (len, ok) in [
+        (TLS13_MAX_CIPHERTEXT_LEN, true),
+        (TLS13_MAX_CIPHERTEXT_LEN + 1, false),
+        (0xffff, false),
+    ] {
+        let mut p = Peer::new(usize::MAX, X25519_GROUP, X25519_GROUP);
+        let mut wire = p.first_hello(X25519_GROUP, true);
+        p.server.handle_input(&wire).unwrap();
+        wire.clear();
+        wire.extend_from_slice(&[
+            23,
+            3,
+            3,
+            u8::try_from(len >> 8).unwrap(),
+            u8::try_from(len & 0xff).unwrap(),
+        ]);
+        if ok {
+            wire.extend(std::iter::repeat_n(0x5au8, len));
+            p.server.handle_input(&wire).unwrap();
+        } else {
+            // Only the header: the verdict does not wait for the body.
+            assert_eq!(
+                p.server.handle_input(&wire),
+                Err(Error::Alert(Alert::RecordOverflow)),
+                "length {len:#x}"
+            );
+        }
+    }
+}
+
+#[test]
+fn tls13_skip_rejected_early_data_after_hello_retry_request() {
+    use early13::Peer;
+    use tlskit::tls13::Event;
+    let rec = early_record_len();
+    // The server retries (its group is P-256, the client's share is X25519). Until the second ClientHello the keys are
+    // still plaintext, so every record of outer type application_data is early data and is dropped without a trial
+    // decryption; after the key change the trial decryption under the handshake key takes over. One budget covers both.
+    // Records: two with the first hello, one between the retry and the second hello, one after the server's flight.
+    for (budget, fails_at) in [
+        (4 * rec, None),
+        (4 * rec - 1, Some(4)),
+        (3 * rec, Some(4)),
+        (3 * rec - 1, Some(3)),
+        (2 * rec, Some(3)),
+        (rec, Some(2)),
+        (0, Some(1)),
+    ] {
+        let mut p = Peer::new(budget, P256_GROUP, X25519_GROUP);
+        let mut wire = p.first_hello(X25519_GROUP, true);
+        wire.extend_from_slice(&p.early_record(10));
+        wire.extend_from_slice(&p.early_record(10));
+        let r = p.server.handle_input(&wire);
+        let out = p.server.take_output();
+        let (hrr_rec, rest) = Peer::split_first(&out);
+        assert_eq!(
+            hrr_rec[0], 22,
+            "the HelloRetryRequest is a plaintext record"
+        );
+        if fails_at.is_some_and(|n| n <= 2) {
+            // The budget ran out in the plaintext phase: one plaintext fatal alert after the retry request.
+            assert_eq!(r, Err(Error::Alert(Alert::BadRecordMac)), "budget {budget}");
+            assert_eq!(rest, [21, 3, 3, 0, 2, 2, 20], "budget {budget}");
+            assert!(p.server.is_dead());
+            assert!(p.server.handle_input(&[]).is_err());
+            continue;
+        }
+        assert_eq!(r, Ok(()), "budget {budget}");
+        assert_eq!(rest, []);
+        let hrr = hrr_rec[5..].to_vec();
+        let mut wire = p.early_record(10);
+        let r = p.server.handle_input(&wire);
+        if fails_at == Some(3) {
+            assert_eq!(r, Err(Error::Alert(Alert::BadRecordMac)), "budget {budget}");
+            let out = p.server.take_output();
+            assert_eq!(out, [21, 3, 3, 0, 2, 2, 20], "budget {budget}");
+            continue;
+        }
+        r.unwrap();
+        wire = p.second_hello(&hrr, false);
+        p.server.handle_input(&wire).unwrap();
+        let out = p.server.take_output();
+        let recs = p.server_flight(&out);
+        assert!(!recs.iter().any(|r| r.0 == 21));
+        let junk = p.early_record(10);
+        let r = p.server.handle_input(&junk);
+        if fails_at.is_some() {
+            assert_eq!(r, Err(Error::Alert(Alert::BadRecordMac)), "budget {budget}");
+            let out = p.server.take_output();
+            let recs = p.records_of(&out);
+            assert!(Peer::ends_with_fatal(&recs, Alert::BadRecordMac));
+        } else {
+            assert_eq!(r, Ok(()), "budget {budget}");
+            let fin = p.finished_record();
+            p.server.handle_input(&fin).unwrap();
+            assert_eq!(p.server.poll_event(), Some(Event::HandshakeComplete));
+        }
+    }
+
+    // Only records of outer type application_data are early data: a ChangeCipherSpec (the compatibility record) between
+    // them is neither skipped nor charged, and a plaintext handshake record (the second ClientHello) is processed.
+    let mut p = Peer::new(2 * rec, P256_GROUP, X25519_GROUP);
+    let mut wire = p.first_hello(X25519_GROUP, true);
+    wire.extend_from_slice(&p.early_record(10));
+    p.server.handle_input(&wire).unwrap();
+    let out = p.server.take_output();
+    let hrr = out[5..].to_vec();
+    let mut wire = vec![20, 3, 3, 0, 1, 1];
+    wire.extend_from_slice(&p.early_record(10));
+    wire.extend_from_slice(&[20, 3, 3, 0, 1, 1]);
+    wire.extend_from_slice(&p.second_hello(&hrr, false));
+    p.server.handle_input(&wire).unwrap();
+    let out = p.server.take_output();
+    p.server_flight(&out);
+    let fin = p.finished_record();
+    p.server.handle_input(&fin).unwrap();
+    assert!(p.server.is_connected());
+
+    // The second ClientHello must not offer early_data again (RFC 9846 4.3.10): illegal_parameter, one plaintext... the
+    // keys are still plaintext, so the alert is a plaintext record.
+    let mut p = Peer::new(usize::MAX, P256_GROUP, X25519_GROUP);
+    let wire = p.first_hello(X25519_GROUP, true);
+    p.server.handle_input(&wire).unwrap();
+    let out = p.server.take_output();
+    let hrr = out[5..].to_vec();
+    let wire = p.second_hello(&hrr, true);
+    assert_eq!(
+        p.server.handle_input(&wire),
+        Err(Error::Alert(Alert::IllegalParameter))
+    );
+    assert!(p.server.is_dead());
+}
+
+#[test]
+fn tls13_rejected_early_data_is_not_skipped_without_the_offer() {
+    use early13::Peer;
+    // No early_data in the ClientHello: a record that does not deprotect is fatal at once, however large the budget.
+    let mut p = Peer::new(usize::MAX, X25519_GROUP, X25519_GROUP);
+    let mut wire = p.first_hello(X25519_GROUP, false);
+    wire.extend_from_slice(&p.early_record(10));
+    assert_eq!(
+        p.server.handle_input(&wire),
+        Err(Error::Alert(Alert::BadRecordMac))
+    );
+    assert!(!p.offered && p.server.is_dead());
+    // After a retry (plaintext keys) protected application data is an unexpected message, not early data.
+    let mut p = Peer::new(usize::MAX, P256_GROUP, X25519_GROUP);
+    let wire = p.first_hello(X25519_GROUP, false);
+    p.server.handle_input(&wire).unwrap();
+    let out = p.server.take_output();
+    let hrr = out[5..].to_vec();
+    let mut wire = p.early_record(10);
+    wire.extend_from_slice(&p.second_hello(&hrr, false));
+    assert_eq!(
+        p.server.handle_input(&wire),
+        Err(Error::Alert(Alert::UnexpectedMessage))
+    );
+}

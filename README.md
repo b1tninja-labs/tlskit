@@ -6,13 +6,57 @@ dependency of any kind (a test checks the manifest). It parses no X.509.
 
 ## Status
 
-Not usable as a TLS library yet. Built and tested: the primitives (`hash`, `sha1`, `sha2`, `hmac`, `hkdf`, `prf`, `ct`,
-`aes`, `cbc`, `gcm`, `chacha`, `aead`, `bignum`, `rsa` verify, `x25519`, `p256`, `p384`, `ecdsa`) and the support
-modules `wire` (bounds-checked reader and writer), `error` and `auth`. `record`, `tls12`, `tls13` and `dtls` are
-placeholders. `ROADMAP.md` lists every obligation with its test and whether it is `[ok]` or `[open]`; `PLAN.md` holds
-the design.
+`ROADMAP.md` is the authority: every obligation with its test and whether it is `[ok]` or `[open]`. This section
+summarises it; if they disagree, the matrix is right.
+
+**Built and tested**
+
+- Clients: TLS 1.3 (`tls13`), TLS 1.2 with ECDHE and AEAD suites, CBC-HMAC opt-in (`tls12`, `tls12_msg`), and one front
+  end that offers both and continues as the server chooses (`tls`). Session resumption in both engines (`resume`), the
+  keying material exporter and channel bindings (`exporter`), KeyUpdate, HelloRetryRequest, the extended main secret
+  policy, deferred authentication verdicts, one-record-per-write, and the RFC 8448 traces byte for byte.
+- Record layer for TLS 1.2, TLS 1.3 and DTLS 1.2 records with a replay window (`record`).
+- Primitives: `hash`, `sha1`, `sha2`, `hmac`, `hkdf`, `prf`, `ct`, `aes`, `cbc`, `gcm`, `chacha`, `aead`, `bignum`,
+  `rsa` (verify; PKCS#1 v1.5 encryption and decryption only for the flagged RSA key exchange), `x25519`, `p256`, `p384`,
+  `ecdsa`, and `sigverify` (the signature check an `Authenticator` calls). Support: `wire`, `error`, `auth`.
+- Server roles, as **test peers** and not hardened for internet exposure: `tls13_server`, `tls12_server`.
+- DTLS 1.2 client (`dtls`): one datagram in, datagrams out, the caller's clock on every call, retransmission by
+  deadline, over its parts `dtls_frag` (handshake framing and reassembly), `dtls_cookie` (the cookie exchange) and
+  `dtls_timer` (the retransmission state machine, clock-free). AEAD ECDHE suites only; no resumption.
+
+**Not built yet** (open rows)
+
+- The DTLS 1.2 server, and the DTLS loopback of the crate's own client against it over a lossy channel.
+- The loopback rows of the crate's own client against its own server, which are stubs in `tests/loopback.rs`.
+- M8 and M9 leftovers: the written side-channel review, the secret-operation timing evidence, mutation sweeps of the
+  DTLS client and the server engines, the three M9 DTLS rows (a 1132-octet datagram limit, caller timer settings,
+  datagram-shaped output), per-connection resumption switch-off in the `tls` front end, and the rejection row of
+  `auth`.
+
+**Not provided, by design:** X.509 (certificate parsing and validation belong to the caller's `Authenticator`), I/O,
+randomness, a clock, 0-RTT, client certificates, renegotiation, TLS 1.0 and 1.1, DTLS 1.0 and 1.3. There is no claim
+of interoperability with OpenSSL, rustls or Schannel: the crate is tested against the specifications and against itself.
+
+`docs/usage.md` shows how to drive a client, with examples that `cargo test` compiles and runs. `PLAN.md` holds the
+design and the ladder, `docs/layout.md` the module map and the notes list, `docs/integration.md` what `rdpkit` asks of
+the library.
 
 The crate is not published (`publish = false`).
+
+## Modules
+
+| Layer | Modules |
+|---|---|
+| Hashes and MACs | `hash`, `sha1`, `sha2`, `hmac`, `hkdf`, `prf` |
+| Symmetric ciphers | `aes`, `cbc`, `gcm`, `chacha`, `aead` |
+| Public key | `bignum`, `rsa`, `x25519`, `p256`, `p384`, `ecdsa`, `sigverify` |
+| Support | `ct`, `error`, `wire` |
+| Record layer | `record` |
+| Client front end | `tls` |
+| Handshake engines | `tls13`, `tls12`, `tls12_msg` |
+| Server test peers | `tls13_server`, `tls12_server` |
+| DTLS 1.2 | `dtls` (client), `dtls_frag`, `dtls_cookie`, `dtls_timer` |
+| Policy and extras | `auth`, `resume`, `exporter` |
 
 ## Develop
 
@@ -20,7 +64,7 @@ Run from this directory; all must pass:
 
     cargo fmt --check
     cargo clippy --all-targets -- -D warnings
-    cargo test
+    cargo test                                             # includes the doctests of docs/usage.md
     RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
 
 Also checked in CI:

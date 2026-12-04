@@ -30,6 +30,58 @@
 //! (a field in the handshake was incorrect). A key the caller handed over that cannot be parsed is
 //! `Error::Alert(Alert::BadCertificate)`; that alert choice is unverified (see `docs/notes/sigverify.md`).
 
+//!
+//! # Example
+//!
+//! Sign with a P-256 key (the way a test peer would) and verify through the helper, as an Authenticator does with the
+//! `signed_content` and `signature` it is handed. The fixed nonce is for the example only.
+//!
+//! ```
+//! use tlskit::auth::SignatureScheme;
+//! use tlskit::hash::Hash;
+//! use tlskit::sha2::Sha256;
+//! use tlskit::sigverify::{self, ProtocolVersion, PublicKeyMaterial};
+//! use tlskit::{Alert, Error, ecdsa, p256};
+//!
+//! let key = p256::SecretKey::from_random_octets(&[0x42; 32]).unwrap();
+//! let point = key.public_key().to_sec1_uncompressed();
+//! let content = b"64 spaces, a context string, a zero octet and a transcript hash";
+//!
+//! let digest = Sha256::digest(content);
+//! let raw = ecdsa::p256::sign_with_nonce(&key, digest.as_bytes(), &[0x33; 32]).unwrap();
+//! let der = ecdsa::p256::encode_der(&raw).unwrap();
+//!
+//! let scheme = SignatureScheme::ECDSA_SECP256R1_SHA256;
+//! let public = PublicKeyMaterial::Ec(&point);
+//! sigverify::verify(scheme, &public, content, &der, ProtocolVersion::Tls13).unwrap();
+//!
+//! // A bad signature is `decrypt_error`.
+//! let mut bad = der.clone();
+//! let last = bad.len() - 1;
+//! bad[last] ^= 1;
+//! assert_eq!(
+//!     sigverify::verify(scheme, &public, content, &bad, ProtocolVersion::Tls13),
+//!     Err(Error::Alert(Alert::DecryptError))
+//! );
+//!
+//! // A SHA-1 scheme is never valid in a TLS 1.3 CertificateVerify: `illegal_parameter`, before any key is looked at.
+//! assert_eq!(
+//!     sigverify::verify(sigverify::ECDSA_SHA1, &public, content, &der, ProtocolVersion::Tls13),
+//!     Err(Error::Alert(Alert::IllegalParameter))
+//! );
+//! // In TLS 1.2 it is refused too, unless the caller's policy allows legacy schemes (this signature is SHA-256, so it
+//! // then fails as a bad signature instead).
+//! let legacy = sigverify::Policy { allow_legacy: true };
+//! assert_eq!(
+//!     sigverify::verify(sigverify::ECDSA_SHA1, &public, content, &der, ProtocolVersion::Tls12),
+//!     Err(Error::Alert(Alert::IllegalParameter))
+//! );
+//! assert_eq!(
+//!     sigverify::verify_with_policy(sigverify::ECDSA_SHA1, &public, content, &der, ProtocolVersion::Tls12, legacy),
+//!     Err(Error::Alert(Alert::DecryptError))
+//! );
+//! ```
+
 use alloc::vec::Vec;
 
 use crate::auth::SignatureScheme;

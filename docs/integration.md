@@ -112,11 +112,13 @@ the exporter of M6; a tls-unique accessor is not planned (O5).
   speaks is unverified. D4 (DTLS 1.2 first, 1.0 on evidence) stands until a trace exists (O3).
 - Framing: the DTLS records, handshake included, travel in RDP-UDP source payloads whose size is the negotiated MTU in
   [1132, 1232] ([MS-RDPEUDP] 3.1.1.3). The engine therefore takes a datagram limit (M5 row) and must work at 1132
-  (`dtls_handshake_fits_1132_octet_datagrams`); output is a list of datagrams, input one datagram per call
-  (`dtls_output_is_one_datagram_per_item`).
+  (`dtls_handshake_fits_1132_octet_datagrams`); output is a list of datagrams (`Client::take_datagrams()`, or `poll_transmit()` one at a time; each item
+  is whole records and becomes one RDP-UDP source payload), input one datagram per `handle_datagram` call; a cut or
+  junk datagram is discarded silently, never an error (`dtls_output_is_one_datagram_per_item`).
 - Timers: lossy RDP-UDP does not retransmit, so the DTLS flight retransmission is `tlskit`'s; RDP-UDP's own
   retransmit minimum is 500 ms (version 1) or 300 ms (version 2); [MS-RDPEUDP] 1.3.2.1 says only the SYN, SYN+ACK and ACK are retransmitted in this mode. The DTLS
-  initial timeout, ceiling and give-up count are settings (`dtls_retransmit_timeouts_are_settings`); `rdpkit` calls
+  initial timeout, ceiling and give-up count are settings (`dtls::Config::timer`: `initial_ms`, `max_ms`,
+  `max_retransmits`, validated; `dtls_retransmit_timeouts_are_settings`); `rdpkit` calls
   `handle_timeout(now_ms)` when `next_deadline()` passes.
 - Order of use ([MS-RDPEMT] 3.1.5.5): RDP-UDP SYN exchange; DTLS handshake to `HandshakeComplete`; only then the Tunnel
   Create Request; no data before the response. That ordering is `rdpkit`'s; `tlskit` only has to say when the handshake

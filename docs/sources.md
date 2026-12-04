@@ -270,3 +270,12 @@ record version). The sweeps otherwise assert the crate's own documented bounds. 
 RFC 6066 section 3 (server_name; no literal addresses), RFC 7301 section 3.1 (ALPN ProtocolNameList), RFC 9846 section
 4.2.3, Appendix D and Appendix E.1 (downgrade sentinel, renamed extended main secret, negotiating with an older server),
 all read through `rfc_read` on 2026-12-04; cite lines in `docs/notes/tls-facade.md`.
+
+## Record header version policy (`record`, branch `recver`; `docs/notes/record-version.md`)
+
+Read through `rfc_read` and `rfc_grep` on 2026-12-04: RFC 5246 section 6.2.1, appendix E.1, section 7.2.2 (the
+`record_overflow`, `illegal_parameter`, `decode_error` and `protocol_version` entries); RFC 9846 sections 5, 5.1, 5.2, 6,
+6.2 (the entries named in the note) and appendix E, E.2, E.4, E.5 (status: current; RFC 5246 and RFC 6347 are obsolete,
+RFC 6347 by RFC 9147 which is DTLS 1.3 only); RFC 6347 sections 1, 4.1 (to 4.1.2.1) and 4.2.1 paragraphs 14 to 19. Not read:
+RFC 9846 appendix D beyond a grep hit list, RFC 9147, RFC 6347 section 4.1.2.7 and the rest of section 4.2.1. The web
+material on other libraries' behaviour was gathered by the coordinator and is unverified here.

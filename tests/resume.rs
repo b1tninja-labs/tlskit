@@ -726,7 +726,7 @@ fn engines_use_resume_building_blocks() {
     )
     .unwrap();
     assert_eq!(store.ticket_count(), 0, "single use");
-    let recs = read_all(&mut tlskit::record::Tls13Receiver::new(), &c2.take_output());
+    let recs = read_all(&mut psk_server::client_rx(), &c2.take_output());
     let ch = parse(&recs[0].1);
     let (trunc, ids, b) = split_offer(&recs[0].1, &ch);
     assert_eq!(ids, [(vec![0xee; 24], 1_500 + 77)]);
