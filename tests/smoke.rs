@@ -370,7 +370,7 @@ fn every_workflow_that_runs_cargo_checks_out_the_siblings_beside_the_repository(
     let mut cargo_jobs = 0;
     for entry in std::fs::read_dir(&dir).unwrap().filter_map(Result::ok) {
         let file = entry.file_name().to_string_lossy().into_owned();
-        if !file.ends_with(".yml") {
+        if entry.path().extension().is_none_or(|e| e != "yml") {
             continue;
         }
         let text = std::fs::read_to_string(entry.path())
