@@ -513,3 +513,53 @@ fn json_output() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn no_secret_reaches_stdout_or_stderr() {
+    // Every secret the tool can hold (key-log values, the PSK, the main secret, the ticket) is written only to the files the
+    // user named; none appears in any output, human or JSON, on success or failure.
+    let dir = std::env::temp_dir().join(format!("tlskit-cli-noleak-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let l = Listener::p256(&[]);
+    let t = target(&l);
+    let mut outputs = String::new();
+    let mut secrets: Vec<String> = Vec::new();
+    for (i, extra) in [&[][..], &["--max-version", "1.2"][..]].into_iter().enumerate() {
+        let kl = dir.join(format!("k{i}.log"));
+        let sf = dir.join(format!("s{i}.txt"));
+        for round in 0..2 {
+            for json in [false, true] {
+                let mut a = vec!["connect", &t, "--insecure", "--send", "x", "--idle", "100", "--keylog", kl.to_str().unwrap(), "--session-file", sf.to_str().unwrap()];
+                if json {
+                    a.push("--json");
+                }
+                a.extend_from_slice(extra);
+                let r = run(&a, None);
+                assert_eq!(r.code, 0, "round {round}: {}", r.stderr);
+                outputs.push_str(&r.stdout);
+                outputs.push_str(&r.stderr);
+            }
+        }
+        for line in std::fs::read_to_string(&kl).unwrap().lines() {
+            secrets.push(line.split(' ').nth(2).unwrap().to_owned());
+        }
+        for line in std::fs::read_to_string(&sf).unwrap().lines() {
+            if let Some((k, v)) = line.split_once(' ') {
+                if ["psk", "main_secret", "identity", "ticket", "session_id"].contains(&k) && v.len() >= 8 {
+                    secrets.push(v.to_owned());
+                }
+            }
+        }
+    }
+    // Failure paths too: refused trust, a bad pin, a rejected signature.
+    for a in [&["connect", &t][..], &["connect", &t, "--pin", &pin_of("p384.crt.pem", false)], &["connect", &t, "--json"]] {
+        let r = run(a, None);
+        outputs.push_str(&r.stdout);
+        outputs.push_str(&r.stderr);
+    }
+    assert!(secrets.len() >= 10);
+    for s in &secrets {
+        assert!(s.len() >= 8 && !outputs.contains(s.as_str()), "a secret reached the output: len {} start {}", s.len(), &s[..s.len().min(6)]);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
