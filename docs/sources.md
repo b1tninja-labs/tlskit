@@ -103,9 +103,19 @@ otherwise. Calls issued in parallel errored where the same call alone worked; `r
 - From memory, validated only by tests: Renes-Costello-Batina formulas, X25519 low-order points. See `docs/notes/oracles.md`.
 - Not built: compressed points, P-521, X448, SPKI parsing, blinding, A.2.1 key generation with extra bits.
 
+<<<<<<< HEAD
 ## NIST FIPS 180-4 and FIPS 197 (read as corpus text, 2026-12-04)
 
 - The `nist_*` tools fail (`sections.sqlite` is index schema 1, the tool reads 2: a human must run `primarysource nist index`),
   so there is no `cite:` line. The pinned text files under `D:\reference\nist\corpus` were read directly; file hashes and
   the sections read are in `docs/notes/nist-a.md`. FIPS 180-4 is the August 2015 edition; FIPS 197 is the 2001 standard as
   updated 2023-05-09 (FIPS 197-upd1). Re-run `nist_cite` for these sections when the index is rebuilt.
+=======
+## Published AES-GCM vectors (vector-hunt, 2026-12-04)
+
+- Searched: `D:/reference` (nist/corpus holds the FIPS 197 2023 update and SP 800-38A to G; no CAVP or SHAVS response files, no `.rsp`; 
+c2sp holds only XAES-256-GCM.md), `rfc_search`, RFC 4106 §9, RFC 4543 §6 and RFC 5116 (all defer to the GCM specification's Appendix B, which is in no corpus). 
+FIPS 197 (sha256 `2e94fd7b8805c45b353ff45841c6f9cd931e6cf7a76be20e787e6463ba999b75`) has Appendix A key expansion and Appendix B; its Appendix C is only a pointer; SP 800-38D has no vectors.
+- Used: RFC 7714 (PROPOSED STANDARD, current), §16 and §17, from `rfc7714.txt`; see `docs/notes/oracles.md`.
+- Owner: to replace the McGrew-Viega and FIPS 197 (2001) Appendix C unverified tests, place the GCM specification (Appendix B) or NIST CAVP `gcmEncryptExtIV128.rsp`, `gcmEncryptExtIV256.rsp` and the AES KAT files (`ECBVarKey192.rsp` etc.) under `D:/reference/nist/cavp/`.
+>>>>>>> vector-hunt

@@ -17,3 +17,14 @@ in as data. None is a specification vector.
 | `tests/ec_support` | affine reference for P-256, P-384, X25519 | written in the tests | cross-check, not a vector |
 | `src/ec` formulas (`weier.rs`) | Renes-Costello-Batina complete formulas | from memory | validated only by agreement with the affine reference |
 | `src/sha2.rs`, `src/aes.rs` constants | SHA constants and AES S-box | computed (roots of primes, GF(2^8)) | checked by the published digests and FIPS 197 Appendix B |
+
+## Published vectors transcribed by script (not oracles)
+
+`tests/data/rfc7714_gcm.txt` holds RFC 7714 §16.1.1, §16.1.3, §16.2.1, §16.2.3, §17.1 and §17.3 (key, IV, AAD, plaintext,
+ciphertext, tag, H), parsed from `D:/reference/rfc/mirror/rfc/rfc7714.txt` (SHA-256 `342116b69f55f905522c358e3711cfc3d88a445f5361a8728bb49f72655b5350`;
+section lines 1353-1462, 1575-1637, 1698-1811, 1911-1973, 2135-2246, 2359-2424) by a script kept outside the repository
+(`extract7714.py`, SHA-256 `75bdab8e061e1c2ca5b2cf8812b9cde22ce82524a4538a7b501d45200ec287f4`; the output file has SHA-256
+`024c6bf14c0e3a066da5d3bf00ee767a7234bdd07fd61f3d3065f64b59a037e3`). The script asserts ciphertext length equals plaintext length
+and H is 16 octets. No Python output is used as a value. Mutations tried: AAD bit-length halved in GHASH (fails 16.1.1 tag),
+one tag octet changed in the data file (fails 17.3). RFC 7714 errata 4938 and 7858 do not touch these vectors (7858 corrects
+the packet in the §17 introduction; every §17 example already uses the corrected packet).
