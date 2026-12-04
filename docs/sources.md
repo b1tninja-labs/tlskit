@@ -49,7 +49,7 @@ Nothing here quotes a specification. Status was confirmed with `rfc_info` before
 | RFC 5869, HKDF (2010-05, informational) | HKDF | **Status confirmed.** **Outline:** §2.2, §2.3, Appendix A.1 to A.7. Not read |
 | RFC 8439, ChaCha20 and Poly1305 (2018-06, informational, current) | The ChaCha20-Poly1305 AEAD and vectors | **Status:** obsoletes RFC 7539. **Outline:** §2.1.1, §2.2.1, §2.3.2, §2.4.2, §2.5.2, §2.6.2, §2.8.2, Appendix A.1 to A.5. Not read |
 | RFC 7748, Elliptic Curves for Security (2016-01, informational) | X25519 | **Status confirmed.** **Outline:** §5, §5.1 (side channels), §5.2 (vectors), §6.1. Not read |
-| RFC 8017, PKCS #1 v2.2 (2016-11, informational, current) | RSA verification, and the flagged PKCS#1 v1.5 encryption | **Status:** obsoletes RFC 3447. **Outline:** §5.1.1, §5.2.2, §7.2.1, §8.1.2, §8.2.2, §9.1, §9.1.2, §9.2, Appendix B.2.1. Not read |
+| RFC 8017, PKCS #1 v2.2 (2016-11, informational, current) | RSA verification, and the flagged PKCS#1 v1.5 encryption | **Status:** obsoletes RFC 3447. **Outline:** §3.1, §4.1, §4.2, §5.1.1, §5.1.2, §5.2.1, §5.2.2, §7.2.1, §7.2.2, §8.1.1, §8.1.2, §8.2.1, §8.2.2, §9.1, §9.1.2, §9.2, Appendix B.2.1. Read through `rfc_read`; the sections listed in `docs/notes/audit-rsa.md` were compared with the code step by step (2026-12-04), Appendix B.2.1 was read at merge |
 | RFC 8032, EdDSA (2017-01, informational) | Only if ROADMAP D7 says yes | **Status confirmed.** Not read |
 | FIPS 180-4, FIPS 197, FIPS 186-5, NIST SP 800-38A, SP 800-38D, SP 800-186 | The defining standards and vectors for SHA, AES, ECDSA and curves, CBC, GCM | **Unverified:** `nist_info` and `nist_search` errored on 2026-12-04, and the server describes its nist corpus as the PIV family. When a row needs one, read the pinned PDF under `D:\reference` with `pdftotext` and record it here |
 | ITU-T X.690 (DER) | The DER ECDSA signature form | **Unverified:** the `itu_*` tool was not consulted |
@@ -85,7 +85,7 @@ otherwise. Calls issued in parallel errored where the same call alone worked; `r
 ## RSA and bignum (merge of `rsa`, 2026-12-04)
 
 - Read through `rfc_read` at merge: RFC 8017 §7.2.1, §8.1.2, §9.1.2 and Appendix B.2.1; the PSS and MGF1 code was
-  compared with them step by step. Still unread: RFC 8017 §3.1, §5.1.1, §5.1.2, §8.1.1, §8.2.1.
+  compared with them step by step. Read in the RSA audit (`docs/notes/audit-rsa.md`): §3.1, §4.1, §4.2, §5.1.1, §5.1.2, §5.2.1, §5.2.2, §7.2.2, §8.1.1, §8.2.1, §8.2.2, §9.2 and `rfc_errata ref=RFC8017 status=all`.
 - RFC 10015 §4¶1 (L223): "Clients MUST NOT offer and servers MUST NOT select RSA cipher suites"; read by `rfc_grep`
   (paragraph located, not the whole section).
 - No NIST SigVer vectors were available (the nist corpus did not answer): RSA verification is checked against the
@@ -226,4 +226,19 @@ nonce rules: RFC 5288 §3, RFC 7905 §2, RFC 5289 §3 (read), RFC 8422 §6 (the 
 
 - Read through `rfc_read` (RFC 9846 is current, PROPOSED STANDARD): §4.2.1 to §4.2.4, §4.3 (the extension table), §4.3.1, §4.3.2, §4.3.3, §4.3.7, §4.3.8, §4.3.9, §4.3.10, §4.4.1, §4.5.1, §4.5.2, §4.5.3, §4.7.3, §9.2, Appendix A.2 and E.4; RFC 7301 §3; RFC 6066 §3; RFC 8448 §2 (the RSA private key).
 - Not read: RFC 9846 §4.3.11 (so a `pre_shared_key` offer is ignored without parsing it and its position is not enforced), §4.3.4 to §4.3.6, §4.4.2 (no CertificateRequest is sent), §4.6, §8.
-- Cite lines are in `docs/notes/tls13-server.md`.
+- Sections read and not read are in `docs/notes/tls13-server.md`.
+
+## TLS 1.2 CBC-HMAC suites (`tls12_cbc`, branch `cbc12`; reading in `docs/notes/cbc12.md`)
+
+Read: RFC 5289 §3.1 (code points and PRF/MAC of the `_SHA256`/`_SHA384` suites; RFC 5289 is updated by RFC 10015), RFC 8422 §6 (the
+`_SHA` code points; RFC 4492 is obsolete by RFC 8422, itself obsolete by RFC 9846, with no later text restating the table), RFC 5246 §5
+paragraph 3 (SHA-256 PRF default) and §6.3 (key block, no IV for CBC), RFC 7366 §3 (encrypt-then-MAC, read only to record that it is not
+implemented). Not read: RFC 10015 beyond its status line, RFC 7366 §4 onward, the erratum on RFC 7366 §3.
+## TLS 1.2 server (`tls12_server`, branch `server12`; details and `cite:` lines in `docs/notes/tls12-server.md`)
+
+- Read through `primarysource` (`rfc_read`): RFC 5246 §7.4.1.2, §7.4.1.3, §7.4.1.4 (with §7.4.1.4.1), §7.4.2, §7.4.3, §7.4.5, §7.4.7.1;
+  RFC 7627 §5.2; RFC 5746 §3.6; RFC 8422 §5.1, §5.2, §5.4, §5.11; RFC 6066 §3; RFC 9846 §4.2.3 (the sentinel, lines 1395-1430) and
+  Appendix E.2.
+- Status: RFC 5246, RFC 7627 and RFC 8422 are obsolete by RFC 9846 by status and RFC 9846 restates no TLS 1.2 server rule apart
+  from the downgrade sentinel and the version negotiation of Appendix E.2; RFC 5746 and RFC 6066 are current.
+- Not read: RFC 5246 §7.4.4, §7.4.6, §7.4.8, RFC 8422 §5.3, §5.5, §5.6, RFC 5077, RFC 9846 §4.3.1 for the server side.
