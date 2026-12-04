@@ -14,6 +14,35 @@
 //! [`MemorySessionStore`] is a bounded in-memory implementation. Secrets are overwritten on drop (best effort, see
 //! [`crate::ct`]), never appear in `Debug`, and are not in any [`Error`].
 
+//!
+//! # Example
+//!
+//! A ticket goes into a store with the caller's clock and comes out once.
+//!
+//! ```
+//! use tlskit::resume::{KdfHash, MemorySessionStore, NewSessionTicket, Policy12, SessionStore, Ticket13};
+//!
+//! let issued = NewSessionTicket {
+//!     lifetime: 3600, // seconds
+//!     age_add: 0x1234_5678,
+//!     nonce: vec![0],
+//!     ticket: b"opaque ticket octets".to_vec(),
+//! };
+//! // `resumption_secret` comes from the finished connection (`Handshake::secrets`); fixed here.
+//! let ticket = Ticket13::new(&issued, &[0x07; 32], KdfHash::Sha256, 0x1301, "example.test", 1_000)
+//!     .unwrap()
+//!     .expect("a non-zero lifetime");
+//!
+//! let mut store = MemorySessionStore::new(4, Policy12::default());
+//! store.insert(ticket, 1_000);
+//! assert_eq!(store.ticket_count(), 1);
+//!
+//! // Names compare case-insensitively; a ticket is handed out at most once, whether or not it is accepted.
+//! let taken = store.take("EXAMPLE.TEST", 2_000).expect("unexpired");
+//! assert_eq!(taken.identity(), b"opaque ticket octets");
+//! assert!(store.take("example.test", 2_000).is_none());
+//! ```
+
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;

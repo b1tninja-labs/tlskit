@@ -6,6 +6,55 @@
 //! verifies the signature over `signed_content` (the primitives in [`crate::rsa`] and [`crate::ecdsa`] are there to
 //! help). Returning [`Verdict::Reject`] ends the handshake with that alert and no application data is accepted.
 
+//!
+//! # Example
+//!
+//! An Authenticator that pins the leaf certificate by its octets and checks the name. It does not verify the
+//! signature, which a real one must (see [`crate::sigverify`]); it is called here by hand with a value built the way
+//! an engine would build it.
+//!
+//! ```
+//! use tlskit::Alert;
+//! use tlskit::auth::{Authenticator, ServerAuth, SignatureScheme, Verdict};
+//!
+//! struct PinLeaf {
+//!     leaf: Vec<u8>,
+//! }
+//!
+//! impl Authenticator for PinLeaf {
+//!     fn authenticate_server(&mut self, a: &ServerAuth<'_>) -> Verdict {
+//!         if a.server_name != Some("example.test") {
+//!             return Verdict::Reject(Alert::BadCertificate);
+//!         }
+//!         match a.certificates.first() {
+//!             Some(leaf) if *leaf == self.leaf.as_slice() => Verdict::Accept,
+//!             Some(_) => Verdict::Reject(Alert::UnknownCa),
+//!             None => Verdict::Reject(Alert::BadCertificate),
+//!         }
+//!     }
+//! }
+//!
+//! let mut auth = PinLeaf { leaf: vec![1, 2, 3] };
+//! let chain = vec![&[1u8, 2, 3][..], &[9, 9][..]];
+//! let mut server_auth = ServerAuth {
+//!     server_name: Some("example.test"),
+//!     certificates: chain,
+//!     scheme: SignatureScheme::ECDSA_SECP256R1_SHA256,
+//!     signed_content: b"the content the signature covers",
+//!     signature: b"the signature as sent",
+//! };
+//! assert_eq!(auth.authenticate_server(&server_auth), Verdict::Accept);
+//!
+//! server_auth.server_name = Some("elsewhere.test");
+//! assert_eq!(auth.authenticate_server(&server_auth), Verdict::Reject(Alert::BadCertificate));
+//!
+//! // TLS 1.2 RSA key transport is refused unless the Authenticator implements it.
+//! assert_eq!(
+//!     auth.authenticate_rsa_key_transport(Some("example.test"), &[]).unwrap_err(),
+//!     Alert::UnsupportedCertificate
+//! );
+//! ```
+
 use alloc::vec::Vec;
 
 use crate::error::Alert;

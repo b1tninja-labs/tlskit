@@ -41,7 +41,46 @@
 //! [`Resume12`] and [`Client::new_resuming`]; without it a non-empty `session_id` that the server echoes is refused,
 //! and a `NewSessionTicket` is refused as `unexpected_message` because the engine never offers the `session_ticket`
 //! extension.
-
+//!
+//! # Example
+//!
+//! The record-level [`Client`] with a [`Random`] that is a counter (**not** a random source). A whole handshake
+//! against the crate's TLS 1.2 test peer is in `docs/usage.md`.
+//!
+//! ```
+//! use tlskit::Alert;
+//! use tlskit::auth::{Authenticator, ServerAuth, Verdict};
+//! use tlskit::tls12::{Client, Config, Event, Random};
+//!
+//! struct Counter(u8);
+//! impl Random for Counter {
+//!     fn fill(&mut self, out: &mut [u8]) {
+//!         for b in out {
+//!             self.0 = self.0.wrapping_add(1);
+//!             *b = self.0;
+//!         }
+//!     }
+//! }
+//!
+//! struct Refuse;
+//! impl Authenticator for Refuse {
+//!     fn authenticate_server(&mut self, _: &ServerAuth<'_>) -> Verdict {
+//!         Verdict::Reject(Alert::BadCertificate)
+//!     }
+//! }
+//!
+//! let mut client = Client::new(Config::default(), Box::new(Counter(0)), Refuse).unwrap();
+//! let hello = client.take_output();
+//! assert_eq!(hello[0], 22, "the ClientHello is queued by `new`");
+//! assert!(!client.is_established());
+//! assert!(client.send_application_data(b"early").is_err());
+//! assert!(client.take_output().is_empty(), "and nothing was queued");
+//!
+//! // The transport ended with no close_notify: a distinct event, never a clean close.
+//! client.transport_closed();
+//! assert_eq!(client.poll_event(), Some(Event::TruncatedClose));
+//! assert!(client.is_closed());
+//! ```
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::string::String;

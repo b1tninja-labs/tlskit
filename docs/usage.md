@@ -1,0 +1,409 @@
+# Driving tlskit
+
+How a caller uses the client engines. Every code block below is compiled and run by `cargo test --doc`
+(`src/lib.rs` includes this file under `cfg(doctest)`), so an example that stops matching the API fails the build.
+What is built and what is not is decided by `ROADMAP.md`; this file only describes the call pattern.
+
+There are three client types and they share one shape:
+
+| Type | Use it for |
+|---|---|
+| `tlskit::tls::Client` | The front end: offers TLS 1.3 and TLS 1.2 in one `ClientHello` and continues as whichever the server picks. One validated `tls::Config`, one fallible `tls::Random`. |
+| `tlskit::tls13::Client` | TLS 1.3 only, with the engine's own `tls13::Config` and `ClientInputs` (the randomness you draw yourself). Also has resumption and the exporter. |
+| `tlskit::tls12::Client` | TLS 1.2 only, with `tls12::Config` and an infallible `tls12::Random`. Also has resumption and the exporter. |
+
+Each is **sans-I/O**: it owns no socket, no clock and no entropy source. Your code moves octets.
+
+## 1. The call pattern
+
+```text
+let mut c = Client::new(config, random, authenticator)?;   // queues the ClientHello
+loop {
+    socket.write_all(&c.take_output());                    // whatever is queued, possibly nothing
+    while let Some(event) = c.poll_event() { ... }         // handshake done, data, alerts, close
+    c.handle_input(&socket.read()?)?;                      // any slicing, down to one octet
+}
+c.send_application_data(b"...")?;                          // after HandshakeComplete
+socket.write_all(&c.take_output());
+c.close()?;                                                // close_notify
+```
+
+`take_output` returns every octet queued since the last call. After any call that can queue something
+(`new`, `handle_input`, `send_application_data`, `close`, `resolve_authentication`, `abort_with_alert`) take the output
+and send it before you wait for more input. A fatal error is returned from `handle_input` as an `Error`; if an alert
+is to be sent it is already in `take_output`, so send it and then drop the connection.
+
+The example below runs a whole TLS 1.3 handshake in memory against the crate's own test-peer server
+(`tls13::Server`, "not hardened for internet exposure"), moves application data both ways and closes. The
+`DemoRandom` is **not** a random source: it is a counter, there to keep the example short and deterministic. The
+`Pinned` authenticator is a real one (section 3): it verifies the server's signature against a key it already knows.
+
+```rust
+use tlskit::auth::{Authenticator, ServerAuth, SignatureScheme, Verdict};
+use tlskit::hash::Hash;
+use tlskit::sha2::Sha256;
+use tlskit::sigverify::{self, ProtocolVersion, PublicKeyMaterial};
+use tlskit::tls::{Client, Config, Event, Random, RandomError};
+use tlskit::tls13::{Event as ServerEvent, Server, ServerConfig, ServerInputs, Signer};
+use tlskit::{Alert, Error, ecdsa, p256};
+
+/// A counter, not entropy. A real caller draws from the operating system.
+struct DemoRandom(u8);
+impl Random for DemoRandom {
+    fn fill(&mut self, out: &mut [u8]) -> Result<(), RandomError> {
+        for b in out {
+            self.0 = self.0.wrapping_mul(37).wrapping_add(11);
+            *b = self.0;
+        }
+        Ok(())
+    }
+}
+
+/// Trust by pinning: accept exactly the server that proves possession of this P-256 key.
+struct Pinned([u8; 65]);
+impl Authenticator for Pinned {
+    fn authenticate_server(&mut self, a: &ServerAuth<'_>) -> Verdict {
+        let key = PublicKeyMaterial::Ec(&self.0);
+        match sigverify::verify(a.scheme, &key, a.signed_content, a.signature, ProtocolVersion::Tls13) {
+            Ok(()) => Verdict::Accept,
+            Err(Error::Alert(alert)) => Verdict::Reject(alert),
+            Err(_) => Verdict::Reject(Alert::HandshakeFailure),
+        }
+    }
+}
+
+/// The test peer's signing key; the crate has no certificate code, so the chain is opaque octets.
+struct DemoSigner(p256::SecretKey);
+impl Signer for DemoSigner {
+    fn scheme(&self) -> SignatureScheme {
+        SignatureScheme::ECDSA_SECP256R1_SHA256
+    }
+    fn sign(&mut self, content: &[u8]) -> tlskit::Result<Vec<u8>> {
+        let digest = Sha256::digest(content);
+        let sig = ecdsa::p256::sign_with_nonce(&self.0, digest.as_bytes(), &[0x33; 32])?;
+        ecdsa::p256::encode_der(&sig)
+    }
+}
+
+fn main() -> tlskit::Result<()> {
+    let key = p256::SecretKey::from_random_octets(&[0x42; 32])?;
+    let pinned = Pinned(key.public_key().to_sec1_uncompressed());
+
+    let config = Config::builder().build().expect("the default configuration is valid");
+    let mut client = Client::new(config, Box::new(DemoRandom(1)), pinned)?;
+
+    let server_config = ServerConfig {
+        certificate_chain: vec![vec![0x30, 0x03, 0x02, 0x01, 0x05]],
+        ..ServerConfig::default()
+    };
+    let inputs = ServerInputs {
+        random: [0x5a; 32],
+        x25519_secret: Some([0x21; 32]),
+        p256_secret: Some([0x22; 32]),
+        p384_secret: Some([0x23; 48]),
+    };
+    let mut server = Server::new(server_config, inputs, DemoSigner(key))?;
+
+    // Move octets until both sides are quiet. Your loop reads and writes a socket instead.
+    let pump = |c: &mut Client<Pinned>, s: &mut Server<DemoSigner>| -> tlskit::Result<()> {
+        loop {
+            let to_server = c.take_output();
+            let to_client = s.take_output();
+            if to_server.is_empty() && to_client.is_empty() {
+                return Ok(());
+            }
+            s.handle_input(&to_server)?;
+            c.handle_input(&to_client)?;
+        }
+    };
+    pump(&mut client, &mut server)?;
+
+    assert_eq!(client.poll_event(), Some(Event::HandshakeComplete));
+    assert!(client.is_established() && server.is_connected());
+
+    client.send_application_data(b"ping")?;
+    pump(&mut client, &mut server)?;
+    assert_eq!(server.poll_event(), Some(ServerEvent::HandshakeComplete));
+    assert_eq!(server.poll_event(), Some(ServerEvent::ApplicationData(b"ping".to_vec())));
+
+    server.send_application_data(b"pong")?;
+    pump(&mut client, &mut server)?;
+    assert_eq!(client.poll_event(), Some(Event::ApplicationData(b"pong".to_vec())));
+
+    client.close()?;
+    pump(&mut client, &mut server)?;
+    assert_eq!(server.poll_event(), Some(ServerEvent::PeerClosed));
+    Ok(())
+}
+```
+
+Things the example shows that hold for every client:
+
+* The first output exists right after `new`: the `ClientHello` is already queued.
+* `HandshakeComplete` is the only signal that application data may be sent. Before it, `send_application_data` is an
+  `Error::Invalid`.
+* Events are polled, not called back. `tls::Event` is `HandshakeComplete`, `ApplicationData(Vec<u8>)`, `PeerClosed`,
+  `AlertReceived(Alert)`, `AuthenticationNeeded`, `TruncatedClose` and `AlertSent(Alert)`. `tls12::Event` has `Closed`
+  where the others have `PeerClosed`. `Debug` of an event shows only the length of application data.
+* `is_established`, `is_closed` (and on `tls13::Client` `is_connected`, `is_dead`) answer from state, for a caller that
+  does not want to track events.
+
+## 2. Randomness and time
+
+There is no entropy source in the crate and no clock; the caller supplies both.
+
+* **Randomness.** `tls::Client::new` takes a `Box<dyn tls::Random>`. `fill` may fail (`RandomError`) and every use is
+  checked: a failing source makes `new` return an `Error` and queue nothing, or, if it fails later (the TLS 1.2
+  engine draws its ECDHE secret after the `ServerHello`), makes `handle_input` return an error with one fatal
+  `internal_error` alert queued and the connection gone. A failed draw never reaches the wire as a zero or repeated
+  value. `tls12::Client` takes an infallible `tls12::Random`; `tls13::Client` takes the octets in `ClientInputs`
+  (client random, legacy session id, one secret per key-share group), which you draw once per connection. Use a
+  cryptographically secure source, and never reuse a `ClientInputs`.
+* **Time.** The TLS engines need no clock to handshake: certificate validity is the Authenticator's business. Time
+  enters only for resumption, as `now_ms` on one monotonic scale of your choosing (section 7), and for the DTLS
+  retransmission timer (`dtls_timer`), which is built as a clock-free component but not yet wired into a DTLS engine.
+
+## 3. The Authenticator contract
+
+The crate parses no X.509 and never decides trust. When the server's authentication arrives, the engine calls
+`Authenticator::authenticate_server(&mut self, &ServerAuth) -> Verdict` once:
+
+* `ServerAuth::server_name` is the name you configured, if any.
+* `ServerAuth::certificates` is the chain exactly as sent, leaf first, one opaque DER string per certificate. The chain
+  can be the leaf alone.
+* `ServerAuth::scheme`, `signed_content` and `signature` are what the server signed. For TLS 1.3 the content is the
+  `CertificateVerify` content (64 spaces, the context string, a zero octet, the transcript hash); for TLS 1.2 it is
+  `client_random || server_random || ServerKeyExchange parameters`.
+* **You** must check the chain, the name, the validity period and **the signature**. The engine does not verify the
+  `CertificateVerify` or `ServerKeyExchange` signature itself; an Authenticator that returns `Accept` without checking
+  it has authenticated nothing.
+* The verdict is `Accept`, `Reject(Alert)` (the engine sends exactly that alert, once, and accepts no application
+  data) or `Defer`.
+* The Authenticator is not told which protocol version is in use. `sigverify::verify` takes it as a parameter: pass
+  `ProtocolVersion::Tls13` if the client's floor is TLS 1.3, and decide deliberately if you offer both.
+
+`tlskit::sigverify::verify` does the signature half for you once you have parsed the leaf's public key out of the
+certificate with your own X.509 code: `PublicKeyMaterial::Rsa { modulus, exponent }` or `PublicKeyMaterial::Ec(sec1)`.
+It applies the scheme's hash, refuses schemes not allowed for the version or not fitting the key, and returns
+`Error::Alert(DecryptError)` for a bad signature and `Error::Alert(IllegalParameter)` for a scheme that is not valid
+there, which map straight onto `Verdict::Reject` as the example above does. SHA-1 schemes and an ECDSA pair with a hash
+weaker than the curve are refused in TLS 1.2 unless `verify_with_policy` is given `Policy { allow_legacy: true }`.
+
+After the handshake `peer_certificates()` (on `tls13::Client` and `tls12::Client`) returns the chain the Authenticator
+saw, so you can take the leaf's public key from it without keeping your own copy.
+
+`authenticate_rsa_key_transport` exists for TLS 1.2 RSA key transport only. That key exchange is refused unless the
+caller sets `allow_rsa_key_transport` (RFC 10015 deprecates it), and the default implementation rejects it.
+
+### Deferring the verdict
+
+A prompt for a self-signed certificate cannot block a sans-I/O core. Return `Verdict::Defer`: the client stops, sends
+nothing further and raises `Event::AuthenticationNeeded`. Octets that arrive meanwhile are held, not parsed. Answer with
+`resolve_authentication(Verdict::Accept | Verdict::Reject(alert))`, or end the connection with
+`abort_with_alert(alert)`. Your Authenticator saw the whole `ServerAuth` in the call that deferred, so it must keep what
+it needs (the signature check belongs in that call). Not available for TLS 1.2 RSA key transport.
+
+```rust
+use tlskit::auth::{Authenticator, ServerAuth, SignatureScheme, Verdict};
+use tlskit::hash::Hash;
+use tlskit::sha2::Sha256;
+use tlskit::sigverify::{self, ProtocolVersion, PublicKeyMaterial};
+use tlskit::tls12::{Client, Config, Event, Random};
+use tlskit::tls12_server::{Credential, Server, ServerConfig, Signer, SignerKind};
+use tlskit::{Alert, Error, ecdsa, p256};
+
+struct DemoRandom(u8);
+impl Random for DemoRandom {
+    fn fill(&mut self, out: &mut [u8]) {
+        for b in out {
+            self.0 = self.0.wrapping_mul(37).wrapping_add(11);
+            *b = self.0;
+        }
+    }
+}
+
+/// Verifies the signature in the call (the Authenticator must), then leaves the trust decision to the application.
+struct Ask {
+    key: [u8; 65],
+    chain_len: usize,
+}
+impl Authenticator for Ask {
+    fn authenticate_server(&mut self, a: &ServerAuth<'_>) -> Verdict {
+        self.chain_len = a.certificates.len();
+        let key = PublicKeyMaterial::Ec(&self.key);
+        match sigverify::verify(a.scheme, &key, a.signed_content, a.signature, ProtocolVersion::Tls12) {
+            Ok(()) => Verdict::Defer,
+            Err(Error::Alert(alert)) => Verdict::Reject(alert),
+            Err(_) => Verdict::Reject(Alert::HandshakeFailure),
+        }
+    }
+}
+
+struct DemoSigner {
+    key: p256::SecretKey,
+    schemes: [SignatureScheme; 1],
+}
+impl Signer for DemoSigner {
+    fn kind(&self) -> SignerKind {
+        SignerKind::Ecdsa
+    }
+    fn schemes(&self) -> &[SignatureScheme] {
+        &self.schemes
+    }
+    fn sign(&mut self, _scheme: SignatureScheme, content: &[u8]) -> tlskit::Result<Vec<u8>> {
+        let digest = Sha256::digest(content);
+        let sig = ecdsa::p256::sign_with_nonce(&self.key, digest.as_bytes(), &[0x33; 32])?;
+        ecdsa::p256::encode_der(&sig)
+    }
+}
+
+fn main() -> tlskit::Result<()> {
+    let key = p256::SecretKey::from_random_octets(&[0x42; 32])?;
+    let ask = Ask { key: key.public_key().to_sec1_uncompressed(), chain_len: 0 };
+    let config = Config { server_name: Some("example.test".to_owned()), ..Config::default() };
+    let mut client = Client::new(config, Box::new(DemoRandom(7)), ask)?;
+
+    let signer = DemoSigner { key, schemes: [SignatureScheme::ECDSA_SECP256R1_SHA256] };
+    let credential = Credential::ecdhe(vec![vec![0x30, 0x03, 0x02, 0x01, 0x05]], Box::new(signer));
+    let mut server = Server::new(ServerConfig::new(vec![credential]), Box::new(DemoRandom(99)))?;
+
+    let pump = |c: &mut Client<Ask>, s: &mut Server| -> tlskit::Result<()> {
+        loop {
+            let to_server = c.take_output();
+            let to_client = s.take_output();
+            if to_server.is_empty() && to_client.is_empty() {
+                return Ok(());
+            }
+            s.handle_input(&to_server)?;
+            c.handle_input(&to_client)?;
+        }
+    };
+
+    // The engine stops at the certificate decision: no Finished goes out, no application data is possible.
+    pump(&mut client, &mut server)?;
+    assert_eq!(client.poll_event(), Some(Event::AuthenticationNeeded));
+    assert!(!client.is_established());
+    assert_eq!(client.authenticator().chain_len, 1);
+    assert_eq!(client.peer_certificates().len(), 1, "the chain is kept for the caller");
+
+    // ... the application asks its user, then answers:
+    client.resolve_authentication(Verdict::Accept)?;
+    pump(&mut client, &mut server)?;
+    assert_eq!(client.poll_event(), Some(Event::HandshakeComplete));
+    assert!(client.is_established());
+    Ok(())
+}
+```
+
+If you decide against the peer, answer `resolve_authentication(Verdict::Reject(alert))` (the alert is queued and the call
+returns `Error::Alert(alert)`) or call `abort_with_alert(alert)` instead.
+
+## 4. One record per write, and flights
+
+* A `send_application_data` call of at most 2^14 octets (`record::MAX_PLAINTEXT_LEN`) is exactly one TLS record: no
+  padding, no splitting, no coalescing with an earlier write. A longer write is cut into records of that size. An empty
+  write queues nothing. (A protocol that needs a whole message in one unfragmented record, such as a CredSSP
+  `TSRequest`, relies on this.) The one exception on TLS 1.3 is a `KeyUpdate` record that goes first when the record
+  layer reaches its key-usage limit.
+* `take_output()` concatenates every flight queued so far. `take_flight()` on `tls13::Client` and `tls12::Client`
+  returns the oldest flight as one contiguous buffer: what one call queued. The client's last TLS 1.2 handshake flight
+  (`ClientKeyExchange`, `ChangeCipherSpec`, `Finished`) is therefore one buffer to put in a single transport write.
+  `tls::Client` offers `take_output` only.
+* Input may be split at any octet and may carry several records; the result is the same as for one whole buffer.
+
+## 5. Errors and alerts
+
+* `Error` is `Truncated`, `Invalid`, `Unsupported`, `TooLong` or `Alert(Alert)`. Its text names a rule and never
+  carries input data, a key or a secret.
+* `handle_input` returning `Err` means the connection is over. If the engine detected the fault, the fatal alert record
+  is already in `take_output`; if the peer sent a fatal alert (`Event::AlertReceived`), nothing is sent back.
+* `Event::AlertSent` reports every alert the engine queued, including the `no_renegotiation` refusal of a TLS 1.2
+  `HelloRequest` (the default; `set_hello_request_policy` changes it).
+* `abort_with_alert(alert)` ends the connection with a fatal alert of your choosing (a closure alert is refused: use
+  `close`). Alerts you receive, such as RDP's `Alert::Unknown(21)`, are typed with an `Unknown(u8)` fallback, never a
+  decode error.
+* `close()` queues `close_notify`. The peer's arrives as `PeerClosed` (`Closed` on `tls12::Client`).
+* **Call `transport_closed()` when your socket ends** (end of stream, reset, timeout). Unless the peer's
+  `close_notify` was already seen, the client raises `TruncatedClose`, which is never a clean close: an end of stream
+  without `close_notify` can be a truncation attack.
+* Nothing secret appears in `Debug` output: key and secret types print a redacted form, and keys are overwritten on
+  drop on a best-effort basis (Rust gives no stronger guarantee).
+
+## 6. Exporter and channel binding
+
+After the handshake `tls13::Client::export_keying_material(label, context, length)` gives the RFC 9846 section 7.5
+exporter, and `tls12::Client::export_keying_material(label, Option<&[u8]>, length)` the RFC 5705 one (a TLS 1.2 session
+without the extended main secret is refused unless you call `export_keying_material_without_ems`). `tls::Client` does
+not expose an exporter; use the version-specific client if you need one. The pure functions are in
+`tlskit::exporter` (`Tls12Exporter`, `Tls13Exporter`, `tls_server_end_point`, `tls_unique`, and `channel_binding` for
+RFC 9266 `tls-exporter`), over secrets you hold. Labels that RFC 5705 reserves, empty or non-printable labels,
+oversized contexts and outputs are refused.
+
+```rust
+use tlskit::exporter::{Tls13Exporter, CHANNEL_BINDING_LEN};
+use tlskit::sha2::Sha256;
+
+fn main() -> tlskit::Result<()> {
+    // The exporter secret of a TLS 1.3 connection is as long as the suite's hash (32 octets for SHA-256).
+    let secret = [0x07u8; 32];
+    let exporter = Tls13Exporter::<Sha256>::new(&secret)?;
+
+    let key = exporter.export(b"EXPERIMENTAL demo", b"context", 16)?;
+    assert_eq!(key.len(), 16);
+    assert_eq!(key, exporter.export(b"EXPERIMENTAL demo", b"context", 16)?, "deterministic");
+    assert_ne!(key, exporter.export(b"EXPERIMENTAL demo", b"other", 16)?, "the context matters");
+
+    // A label RFC 5705 reserves is refused.
+    assert!(exporter.export(b"master secret", b"", 16).is_err());
+
+    assert_eq!(exporter.channel_binding()?.len(), CHANNEL_BINDING_LEN);
+    Ok(())
+}
+```
+
+## 7. Resumption
+
+Resumption is off unless you ask.
+
+* **TLS 1.3**: build `tls13::ResumeConfig::from_store(&mut store, server_name, now_ms)` (it removes one unexpired
+  ticket for the name from your `resume::SessionStore` and keeps the tickets this connection receives), and construct
+  with `tls13::Client::new_with_resumption`. Feed input with `handle_input_at(data, now_ms)` so tickets are stamped
+  with your clock, then `store_tickets(&mut store, now_ms)` after the handshake. `is_resumed()` says whether the server
+  accepted. A ticket is single use. Only `psk_dhe_ke` is offered; 0-RTT is never used.
+* **TLS 1.2**: `tls12::Resume12` with `tls12::Client::new_resuming` for session id or ticket resumption;
+  `set_time(now_ms)`, `session()`, `update_store(&mut store, now_ms)` and `resumed()` on the client.
+* `resume::MemorySessionStore` is a bounded in-memory store; implement `SessionStore` to persist elsewhere (a stored
+  ticket carries the PSK, so protect it like a key).
+* `tls::Client` does not do resumption yet: `ConfigBuilder::resumption` is a reserved flag and changes nothing on the
+  wire.
+
+```rust
+use tlskit::resume::{MemorySessionStore, Policy12, SessionStore};
+
+fn main() {
+    // At most 8 tickets and 8 sessions; TLS 1.2 sessions and tickets age out under `Policy12`.
+    let mut store = MemorySessionStore::new(8, Policy12::default());
+    assert_eq!(store.ticket_count(), 0);
+    // Nothing stored for the name, so the caller does a full handshake.
+    assert!(store.take("example.test", 1_000).is_none());
+}
+```
+
+## 8. What is not provided
+
+* **No X.509.** No certificate parser, path validation, name matching, revocation or trust store. That is your
+  Authenticator.
+* **No I/O.** No sockets, no threads, no async runtime, no timers.
+* **No randomness source and no clock.** Both are supplied by the caller (section 2).
+* **No 0-RTT.** `early_data` is neither offered nor accepted.
+* **No client certificates.** A `CertificateRequest` is answered with an empty `Certificate` (or an abort, by policy in
+  `tls13::Config::certificate_request`); post-handshake authentication is not offered.
+* **No renegotiation**, no compression, no TLS 1.0 or 1.1, no finite-field Diffie-Hellman, and RSA key transport only
+  behind an explicit flag.
+* **DTLS is not yet a handshake engine.** The DTLS 1.2 record layer, the handshake framing and reassembly
+  (`dtls_frag`), the cookie logic (`dtls_cookie`) and the retransmission timer state machine (`dtls_timer`) exist as
+  parts; the client handshake engine and the DTLS server are open rows in `ROADMAP.md` (M5, M7, M9).
+* **The server roles are test peers**, not hardened for internet exposure (decision D3): `tls13::Server` and
+  `tls12_server::Server`.
+* **No interoperability claim.** The crate agrees with the specifications and with itself; no OpenSSL, rustls or
+  Schannel is in the test set.
