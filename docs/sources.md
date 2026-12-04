@@ -253,3 +253,9 @@ implemented). Not read: RFC 10015 beyond its status line, RFC 7366 §4 onward, t
 Protocol text used only for two statements, from search hits (sections not read in full): RFC 9846 §5.1 paragraph 3 (key change
 alignment), RFC 9846 Appendix E paragraph 3 (`legacy_record_version` ignored), RFC 5246 §E.1 paragraph 9 (obsolete; ClientHello
 record version). The sweeps otherwise assert the crate's own documented bounds. Not read: everything else.
+
+## `tls` (combined client front end)
+
+RFC 6066 section 3 (server_name; no literal addresses), RFC 7301 section 3.1 (ALPN ProtocolNameList), RFC 9846 section
+4.2.3, Appendix D and Appendix E.1 (downgrade sentinel, renamed extended main secret, negotiating with an older server),
+all read through `rfc_read` on 2026-12-04; cite lines in `docs/notes/tls-facade.md`.

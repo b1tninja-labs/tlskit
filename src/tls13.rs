@@ -231,6 +231,19 @@ impl Default for Config {
     }
 }
 
+/// What a client that also offers TLS 1.2 adds to the ClientHello this engine builds (the combined client of the
+/// `tls` module). The TLS 1.2 cipher suites follow the TLS 1.3 ones in `cipher_suites`, and `supported_versions` then
+/// lists TLS 1.3 followed by TLS 1.2 (RFC 9846, Appendix E.1). The engine itself never negotiates TLS 1.2: a
+/// ServerHello that selects it is `protocol_version`, and the caller hands that connection to the TLS 1.2 engine. The
+/// TLS 1.2 extensions (`extended_master_secret`, `renegotiation_info`, `ec_point_formats`) are
+/// [`ClientExtension::Raw`] entries of [`Config::extensions`], so a HelloRetryRequest's second ClientHello repeats
+/// them. The default is empty: a TLS 1.3 only ClientHello.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LegacyOffer {
+    /// TLS 1.2 (or older) cipher suite code points, offered after the TLS 1.3 suites.
+    pub cipher_suites: Vec<u16>,
+}
+
 /// The random inputs of one connection: this crate has no randomness source.
 ///
 /// Every field must come from a cryptographically secure source and be used for one connection only (RFC 9846,
@@ -459,6 +472,7 @@ struct Retry {
 /// The client side of the TLS 1.3 handshake over handshake messages. See the module documentation.
 pub struct Handshake<A: Authenticator> {
     cfg: Config,
+    legacy: LegacyOffer,
     auth: A,
     state: State,
     out: VecDeque<Action>,
@@ -542,12 +556,44 @@ impl<A: Authenticator> Handshake<A> {
     /// As [`Handshake::new`], and `Error::Invalid` when the ticket is for another server name than
     /// [`Config::server_name`] or the configuration lists `psk_ke`.
     pub fn new_with_resumption(
+        cfg: Config,
+        inputs: ClientInputs,
+        auth: A,
+        resume: ResumeConfig,
+    ) -> Result<Self> {
+        Self::new_full(cfg, inputs, auth, resume, LegacyOffer::default())
+    }
+
+    /// As [`Handshake::new`] for a client that also offers TLS 1.2: the ClientHello carries `legacy`'s suites and
+    /// lists TLS 1.2 in `supported_versions` (see [`LegacyOffer`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Handshake::new`]; a legacy suite code point that is one of the TLS 1.3 suites is `Error::Invalid`.
+    pub fn new_combined(
+        cfg: Config,
+        inputs: ClientInputs,
+        auth: A,
+        legacy: LegacyOffer,
+    ) -> Result<Self> {
+        Self::new_full(cfg, inputs, auth, ResumeConfig::off(), legacy)
+    }
+
+    pub(crate) fn new_full(
         mut cfg: Config,
         mut inputs: ClientInputs,
         auth: A,
         resume: ResumeConfig,
+        legacy: LegacyOffer,
     ) -> Result<Self> {
         Self::validate(&cfg, &inputs)?;
+        if legacy
+            .cipher_suites
+            .iter()
+            .any(|s| CipherSuite(*s).hash().is_some())
+        {
+            return Err(Error::Invalid("legacy cipher suite is a TLS 1.3 suite"));
+        }
         let resume = ResumeState::new(resume, &cfg)?;
         if resume.wants_modes(&cfg) {
             // psk_key_exchange_modes must accompany pre_shared_key; only psk_dhe_ke is offered. It goes before a
@@ -581,6 +627,7 @@ impl<A: Authenticator> Handshake<A> {
             random: inputs.random,
             session_id: core::mem::take(&mut inputs.legacy_session_id),
             cfg,
+            legacy,
             auth,
             state: State::WaitServerHello,
             out: VecDeque::new(),
@@ -708,6 +755,7 @@ impl<A: Authenticator> Handshake<A> {
 
     /// Encodes one entry of the extension list: its type and its `extension_data`, or `None` when the entry is
     /// absent from this ClientHello. `so_far` is the number of octets the ClientHello has before this extension.
+    #[allow(clippy::too_many_lines)]
     fn encode_extension(
         &self,
         e: &ClientExtension,
@@ -768,6 +816,9 @@ impl<A: Authenticator> Handshake<A> {
                 typ = ext::SUPPORTED_VERSIONS;
                 data.vec8(|l| {
                     l.u16(0x0304);
+                    if !self.legacy.cipher_suites.is_empty() {
+                        l.u16(0x0303);
+                    }
                     Ok(())
                 })?;
             }
@@ -829,6 +880,9 @@ impl<A: Authenticator> Handshake<A> {
         body.vec16(|w| {
             for s in &cfg.cipher_suites {
                 w.u16(s.0);
+            }
+            for s in &self.legacy.cipher_suites {
+                w.u16(*s);
             }
             Ok(())
         })?;
@@ -905,6 +959,13 @@ impl<A: Authenticator> Handshake<A> {
     #[must_use]
     pub fn authenticator(&self) -> &A {
         &self.auth
+    }
+
+    /// Gives the authenticator back, dropping the engine (the combined client hands the connection to the TLS 1.2
+    /// engine and the authenticator goes with it).
+    #[must_use]
+    pub fn into_authenticator(self) -> A {
+        self.auth
     }
 
     /// The negotiated cipher suite, once the ServerHello is processed.
