@@ -92,3 +92,11 @@ Not covered, and why (none is a defect):
 - That the Wycheproof verdicts themselves are right: they are taken as published; the corpus' schema files and README
   were not read.
 - RFC text behind the decisions was not re-read for this note.
+
+## Delta added by `tests/wycheproof_extra.rs` (2026-12-04)
+
+Five more files (RSA PKCS#1 v1.5 2048/SHA-384 and 4096/SHA-256, PSS 4096/SHA-256, RSAES 3072, ECDSA P-384/SHA-512 DER) in
+`tests/data/wycheproof_extra/` (0.84 MB, provenance and hashes in its README), all passing, about 21 s in debug. Same decisions
+as above (`MissingNull` refused; no `acceptable` ECDSA case). Mutations applied and reverted, each caught by the named delta
+test: SHA-384 DigestInfo OID byte changed; last EM octet not compared; PSS separator and final hash comparison dropped;
+RSAES block type and padding minimum dropped; ECDSA digest not truncated, `r`/`s` range check dropped, DER trailing octets accepted.

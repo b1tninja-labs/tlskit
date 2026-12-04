@@ -52,9 +52,10 @@ engine. `ct` and `error` are used by everything. The front end `tls` sits over `
 `tests/<module>.rs` for each module (same name), with support code in `tests/common`, `tests/ec_support`,
 `tests/facade_support`, `tests/tls12_support` and `tests/tls12_resume_support`. Cross-cutting files:
 `tests/traces.rs` (RFC 8448 byte for byte), `tests/apigaps.rs` (the consumer-gap rows), `tests/loopback.rs` (the crate's own client and server roles over
-in-memory queues; stubs until its rows land), `tests/robustness.rs` (mutation sweeps), `tests/noleak.rs` (no secret in
+in-memory queues; stubs until its rows land), `tests/robustness.rs` (mutation sweeps), `tests/fuzz_sweep.rs` (randomised fuzz-style sweeps), `tests/noleak.rs` (no secret in
 `Debug`, `Display` or an `Error`), `tests/rdp_needs.rs` (the M9 rows), `tests/roadmap_rows.rs`
-(`docs/notes/roadmap-rows.md`), `tests/docs_sync.rs` (this file's lists against the code). The examples in
+(`docs/notes/roadmap-rows.md`), `tests/docs_sync.rs` (this file's lists against the code), `tests/path_map_sync.rs`
+(`tests/path_map.tsv`, which test files belong to which source file; see below). The examples in
 `docs/usage.md` and in the module documentation are doctests: `cargo test` runs them.
 
 ## Documents
@@ -69,6 +70,8 @@ of the library), `docs/sources.md` (the specification spine), `docs/msrv.md`, `C
 kept in step with the directory:
 
 - `aead.md`: AES, CBC, GCM, ChaCha20-Poly1305 and the `Aead` trait (`aes`, `cbc`, `gcm`, `chacha`, `aead`).
+- `ci-affected.md`: how `.github/workflows/ci.yml` runs only the checks a change can affect, its fail-safes and the `ci-ok` aggregator (no module).
+- `assurance.md`: the scheduled mutation, coverage, Miri and release/timing workflows (`.github/workflows/assurance-*.yml`); no code.
 - `audit-aead.md`: the mutation audit of `aes`, `cbc`, `gcm`, `chacha` and `aead`, mutant to test (`tests/audit_aead.rs`).
 - `apigaps.md`: the API gaps the first consumer (`rdpkit` `rdpconnect`) found: version in `ServerAuth`, facade `peer_certificates`, the alert contract, ready-made signers, the randomness contract, the legacy TLS owner decision (`signer`, `tests/apigaps.rs`).
 - `audit-dtls.md`: the mutation audit of the DTLS 1.2 client engine (`dtls`, with spot checks of `dtls_frag`, `dtls_timer`, `dtls_cookie`, `record_dtls`) and its corruption sweep (`tests/audit_dtls.rs`).
@@ -86,6 +89,7 @@ kept in step with the directory:
 - `ec.md`: X25519, P-256, P-384 and ECDSA (`x25519`, `p256`, `p384`, `ecdsa`).
 - `error.md`: the alert code points and the error type (`error`).
 - `exporter.md`: keying material exporters and channel bindings (`exporter`).
+- `fuzz-sweep.md`: the randomised fuzz-style sweeps over every peer-facing parser and the mutation checks that prove they fail when a length check goes (`tests/fuzz_sweep.rs`).
 - `hash.md`: hashes, HMAC, HKDF, the TLS 1.2 PRF and constant-time helpers (`hash`, `sha1`, `sha2`, `hmac`, `hkdf`, `prf`, `ct`).
 - `interop.md`: the one-off loopback interop run against OpenSSL, Python ssl, .NET SChannel and curl: peers, matrix, quirks, what was not run.
 - `nist-a.md`: the NIST reading note for FIPS 180-4 and FIPS 197 (corpus text, no `cite:` lines).
@@ -134,7 +138,14 @@ kept in step with the directory:
 5. **Sources entry.** Add the documents and sections to `docs/sources.md` in the same change.
 6. **Crate docs.** Add the module to the table in `src/lib.rs`, to the table above and to `README.md`;
    `tests/docs_sync.rs` fails if one is missing. Say in `ROADMAP.md` which rows it closes.
-7. **Gates.** Run the commands in `AGENTS.md`; `cargo doc` with `-D warnings` and the no_std build must pass.
+7. **Path map.** Add the module's row to `tests/path_map.tsv` (`src/<name>.rs<TAB>` the tests that name it, or `=` and the
+   public modules that use it for a private module). `tests/path_map_sync.rs` fails on a missing row.
+8. **Gates.** Run the commands in `AGENTS.md`; `cargo doc` with `-D warnings` and the no_std build must pass.
+
+`tests/path_map.tsv` is the reviewable answer to "which tests belong to this file": one row per `src/*.rs`, the row of a
+`pub mod` being exactly the tests that name it through the crate path (in the test or its support directories), checked by
+`tests/path_map_sync.rs`. A changed path re-runs its row and the rows of the modules that use it; the CI selector
+(`docs/notes/ci-affected.md`) computes that closure from the source, the map states and checks the direct part.
 
 A `//!` comment at the top of the module names what it implements by section, what it refuses and where its vectors
 come from. A module takes no dependency, and no `std`.

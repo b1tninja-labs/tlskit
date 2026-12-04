@@ -96,9 +96,9 @@ have `berkit`, `pemkit` and `x509kit` clones next to them).
 
 `actions/checkout` refuses a `path` outside `$GITHUB_WORKSPACE`, so every job of `.github/workflows/ci.yml` checks this repository out
 into `$GITHUB_WORKSPACE/tlskit` and the three siblings into `$GITHUB_WORKSPACE/berkit`, `/pemkit` and `/x509kit` (the layout above, one level
-down), and `defaults.run.working-directory: tlskit` makes every cargo and grep step run in the repository. All four jobs need all four
+down), and `defaults.run.working-directory: tlskit` makes every cargo and grep step run in the repository. Every job that runs cargo needs all four
 checkouts, including `release_vectors` and `no_std`, because cargo loads the manifest of every member and path dependency even for
-`-p tlskit`. This is the approach pemkit and x509kit use for berkit. `tests/smoke.rs::ci_checks_out_the_siblings_beside_the_repository`
+`-p tlskit`. This is the approach pemkit and x509kit use for berkit. `tests/smoke.rs::every_workflow_that_runs_cargo_checks_out_the_siblings_beside_the_repository`
 reads the workflow and fails if a job lacks a checkout, the directory names, the token line or the working directory.
 
 **What CI needs from the owner (not created):** the three sibling repositories are private, and a workflow's own `GITHUB_TOKEN` is scoped to
@@ -113,3 +113,24 @@ line can be dropped for it (then the smoke test's count of 3 per job changes).
 Verified locally on 2026-12-04 by simulating the layout in a directory outside the repository (a fresh clone of the branch as `tlskit/`
 with clones of the three siblings beside it): `cargo metadata`, `cargo build --workspace` and the smoke tests from `tlskit/` (see the report in
 `tlskit-pki.md`). The workflow itself was **not run** on GitHub.
+
+### The `no_std` job and the former grep (2026-12-04)
+
+The job used to run `! grep -rnE '(^|[^a-z_])std::|extern crate std|use std' src` before the two bare-metal builds. The grep matched
+`extern crate std;` and `std::thread_local!` inside the `#[cfg(test)]` modules of `src/ct.rs` and `src/record_tls12.rs`, so it failed on
+`main` as written. Choice: **drop the grep and rely on the bare-metal builds** (`cargo build -p tlskit --lib --target thumbv7em-none-eabi` and
+`cargo build -p tlskit --target x86_64-unknown-none`). `cargo build` does not compile `cfg(test)` code, so those builds see exactly the
+non-test code, and a `std` path there is a compile error (`cannot find module or crate std`), which a text grep can only approximate (it also
+misses `use ::std`, a re-export through an alias, and macros). Simulated locally on 2026-12-04 (the `x86_64-unknown-none` target is not installed
+on this machine, so the installed `thumbv7em-none-eabi` stood in): the build passes on the tree, and a `std::vec::Vec::<u8>::new()` appended to
+non-test code in `src/ct.rs` fails it with E0433; reverted.
+
+### Workflows after the selector merge (2026-12-04)
+
+`ci.yml` keeps the `changes` selector, the `ci-ok` aggregator and the separate `vectors` job (`docs/notes/ci-affected.md`) and adds, to every job that
+runs cargo, the four checkouts described above. The selector checks this repository out into `tlskit/` (it needs the history for `git diff` and runs
+no cargo, so it has no sibling checkouts); `ci-ok` has no checkout and sets `working-directory: .`; the four `assurance-*.yml` workflows (coverage, Miri,
+mutation, release) have the sibling checkouts and the working-directory default on every job; `wycheproof-drift.yml` runs no cargo and is unchanged.
+`tests/smoke.rs::every_workflow_that_runs_cargo_checks_out_the_siblings_beside_the_repository` reads every workflow file, splits it into jobs, and fails
+for a job that runs cargo without all four checkouts (with the token) or a workflow with such a job and no `tlskit` working-directory default
+(mutation: removing one token line in `assurance-miri.yml` fails it). `tests/path_map.tsv` has `tlskit-pki` rows for the five source files.

@@ -354,46 +354,90 @@ fn dependency_scan_sees_every_spelling() {
 /// The non-core members reach the sibling repositories at `../../<name>` from their own directory, that is, in a
 /// directory beside this repository's. `actions/checkout` refuses a `path` outside `$GITHUB_WORKSPACE`, so CI checks
 /// this repository out into `tlskit/` and every sibling into a directory of its own beside it, and cargo runs in
-/// `tlskit/`. Every job needs all four checkouts (cargo loads every member's path dependencies even for `-p tlskit`);
-/// the siblings are private, so their checkouts carry the secret `SIBLINGS_TOKEN` (docs/notes/workspace.md).
+/// `tlskit/`. Every job of every workflow that runs cargo needs all four checkouts (cargo loads every member's path
+/// dependencies even for `-p tlskit`); the siblings are private, so their checkouts carry the secret `SIBLINGS_TOKEN`
+/// (docs/notes/workspace.md). A job that runs no cargo (the change selector, the `ci-ok` aggregator, the Wycheproof
+/// drift check) needs none; a workflow with a cargo job must also set the `tlskit` working-directory default.
 #[test]
-fn ci_checks_out_the_siblings_beside_the_repository() {
-    let ci = std::fs::read_to_string(root().join(".github/workflows/ci.yml"))
-        .unwrap()
-        .replace("\r\n", "\n");
-    let jobs = ci.matches("    runs-on:").count();
-    assert!(jobs >= 4, "{jobs} jobs");
-    assert!(
-        ci.contains("defaults:\n  run:\n    working-directory: tlskit\n"),
-        "cargo runs in the directory the repository is checked out into"
-    );
-    assert_eq!(
-        ci.matches("uses: actions/checkout@").count(),
-        jobs * (1 + SIBLINGS.len()),
-        "every job checks out this repository and each sibling"
-    );
-    assert_eq!(
-        ci.matches("          path: tlskit\n").count(),
-        jobs,
-        "this repository goes to tlskit/"
-    );
+fn every_workflow_that_runs_cargo_checks_out_the_siblings_beside_the_repository() {
     for (name, declared) in SIBLINGS {
         assert!(
             declared.starts_with("../../"),
             "{name}: a sibling is a directory beside this repository"
         );
-        let checkout =
-            format!("          repository: b1tninja-labs/{name}\n          path: {name}\n");
-        assert_eq!(
-            ci.matches(&checkout).count(),
-            jobs,
-            "{name}: one checkout per job"
-        );
     }
-    assert_eq!(
-        ci.matches("          token: ${{ secrets.SIBLINGS_TOKEN }}\n")
-            .count(),
-        jobs * SIBLINGS.len(),
-        "the private siblings are checked out with the secret"
+    let dir = root().join(".github/workflows");
+    let mut cargo_jobs = 0;
+    for entry in std::fs::read_dir(&dir).unwrap().filter_map(Result::ok) {
+        let file = entry.file_name().to_string_lossy().into_owned();
+        if !file.ends_with(".yml") {
+            continue;
+        }
+        let text = std::fs::read_to_string(entry.path())
+            .unwrap()
+            .replace("\r\n", "\n");
+        let (head, jobs) = text
+            .split_once("\njobs:\n")
+            .unwrap_or_else(|| panic!("{file}: no jobs"));
+        // Split the jobs at their two-space-indented keys.
+        let mut parts: Vec<(String, String)> = Vec::new();
+        for line in jobs.lines() {
+            if line.starts_with("  ")
+                && !line.starts_with("   ")
+                && line.trim_end().ends_with(':')
+                && !line.trim_start().starts_with('#')
+            {
+                parts.push((line.trim().to_owned(), String::new()));
+            } else if let Some((_, body)) = parts.last_mut() {
+                body.push_str(line);
+                body.push('\n');
+            }
+        }
+        let mut file_has_cargo = false;
+        for (job, body) in &parts {
+            let runs_cargo = body
+                .lines()
+                .filter(|l| !l.trim_start().starts_with('#'))
+                .map(|l| l.trim_start().trim_start_matches("- ").trim_start())
+                .any(|l| l.starts_with("cargo ") || l.starts_with("run: cargo "));
+            let checkouts = body.matches("uses: actions/checkout@").count();
+            if !runs_cargo {
+                continue;
+            }
+            file_has_cargo = true;
+            cargo_jobs += 1;
+            assert_eq!(
+                checkouts,
+                1 + SIBLINGS.len(),
+                "{file} {job}: this repository and each sibling"
+            );
+            assert!(
+                body.contains("          path: tlskit\n"),
+                "{file} {job}: this repository goes to tlskit/"
+            );
+            for (sibling, _) in SIBLINGS {
+                let checkout = format!(
+                    "          repository: b1tninja-labs/{sibling}\n          path: {sibling}\n          token: ${{{{ secrets.SIBLINGS_TOKEN }}}}\n"
+                );
+                assert!(
+                    body.contains(&checkout),
+                    "{file} {job}: no checkout of {sibling} with the token"
+                );
+            }
+        }
+        if file_has_cargo {
+            assert!(
+                format!(
+                    "{head}
+"
+                )
+                .contains("defaults:\n  run:\n    working-directory: tlskit\n"),
+                "{file}: cargo runs in the directory the repository is checked out into"
+            );
+        }
+    }
+    assert!(
+        cargo_jobs >= 8,
+        "{cargo_jobs} cargo jobs found: is the parser reading the workflows?"
     );
 }
