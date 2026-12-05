@@ -18,7 +18,7 @@ mod support;
 use std::io::Write;
 use std::net::TcpListener;
 
-use support::{Listener, data, json_lines, parse_json, run};
+use support::{Listener, data, json_lines, parse_json, pin_of, run};
 
 const INSECURE: &str = "--insecure";
 
@@ -1028,4 +1028,130 @@ fn a_reset_is_a_truncation_not_a_clean_close() {
         r.code,
         r.stderr
     );
+}
+
+#[test]
+fn connect_with_a_client_certificate() {
+    // The listener asks for a client certificate and requires one; `--cert` and `--key` answer in both versions
+    // and for both key kinds, and the listener's report names the leaf it saw.
+    let p256_cert = data("p256.crt.pem");
+    let p256_key = data("p256.pk8.pem");
+    let rsa_cert = data("rsa.crt.pem");
+    let rsa_key = data("rsa.pk8.pem");
+    let l = Listener::p256(&["--require-client-cert"]);
+    for (cert, key, scheme13, scheme12) in [
+        (
+            &p256_cert,
+            &p256_key,
+            "ecdsa_secp256r1_sha256",
+            "ecdsa_secp256r1_sha256",
+        ),
+        (
+            &rsa_cert,
+            &rsa_key,
+            "rsa_pss_rsae_sha256",
+            "rsa_pss_rsae_sha256",
+        ),
+    ] {
+        let r = connect(&l, &["--cert", cert, "--key", key, "--send", "hi 1.3"], b"");
+        assert_eq!(r.code, 0, "{}", r.stderr);
+        assert_eq!(r.stdout, "hi 1.3");
+        assert!(
+            r.stderr.contains(&format!(
+                "client auth  certificate sent, CertificateVerify {scheme13}"
+            )),
+            "{}",
+            r.stderr
+        );
+        let r = connect(
+            &l,
+            &[
+                "--cert",
+                cert,
+                "--key",
+                key,
+                "--max-version",
+                "1.2",
+                "--send",
+                "hi 1.2",
+            ],
+            b"",
+        );
+        assert_eq!(r.code, 0, "{}", r.stderr);
+        assert_eq!(r.stdout, "hi 1.2");
+        assert!(
+            r.stderr.contains(&format!(
+                "client auth  certificate sent, CertificateVerify {scheme12}"
+            )),
+            "{}",
+            r.stderr
+        );
+    }
+    // The client certificates OpenSSL made for the interop run of `docs/notes/clientauth.md` (provenance in
+    // `docs/notes/oracles.md`): the leaf is pinned, so the listener accepts exactly it.
+    for kind in ["ec", "rsa"] {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/data/clientauth");
+        let cert = dir.join(format!("client-{kind}.crt.pem"));
+        let key = dir.join(format!("client-{kind}.pk8.pem"));
+        let (cert, key) = (
+            cert.to_string_lossy().into_owned(),
+            key.to_string_lossy().into_owned(),
+        );
+        let r = run(&["cert", &cert], None);
+        assert_eq!(r.code, 0, "{}", r.stderr);
+        let pin = r
+            .stdout
+            .lines()
+            .map(str::trim)
+            .find(|l| l.starts_with("pin:      spki-sha256:"))
+            .and_then(|l| l.strip_prefix("pin:"))
+            .map(|p| p.trim().to_owned())
+            .expect("a pin line");
+        let l = Listener::p256(&["--require-client-cert", "--client-pin", &pin]);
+        for extra in [&[][..], &["--max-version", "1.2"][..]] {
+            let mut args = vec![
+                "--cert",
+                cert.as_str(),
+                "--key",
+                key.as_str(),
+                "--send",
+                "x",
+            ];
+            args.extend_from_slice(extra);
+            let r = connect(&l, &args, b"");
+            assert_eq!(r.code, 0, "{kind}: {}", r.stderr);
+            assert_eq!(r.stdout, "x");
+        }
+    }
+    // Without one the required request ends the handshake, in both versions.
+    for extra in [&[][..], &["--max-version", "1.2"][..]] {
+        let r = connect(&l, extra, b"x");
+        assert_ne!(r.code, 0, "{}", r.stderr);
+    }
+    // An optional request is answered with nothing when the client has nothing, and the data still flows.
+    let l = Listener::p256(&["--request-client-cert"]);
+    let r = connect(&l, &["--send", "anon"], b"");
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert_eq!(r.stdout, "anon");
+    assert!(!r.stderr.contains("client auth"), "{}", r.stderr);
+    // A pin on the client's leaf: the right certificate passes, another does not.
+    let good = pin_of("p256.crt.pem", true);
+    let l = Listener::p256(&["--require-client-cert", "--client-pin", &good]);
+    let r = connect(
+        &l,
+        &["--cert", &p256_cert, "--key", &p256_key, "--send", "p"],
+        b"",
+    );
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let r = connect(
+        &l,
+        &["--cert", &rsa_cert, "--key", &rsa_key, "--send", "p"],
+        b"",
+    );
+    assert_ne!(r.code, 0, "{}", r.stderr);
+    // The two flags go together, and the key has to be a key.
+    let r = connect(&l, &["--cert", &p256_cert], b"");
+    assert_eq!(r.code, 2, "{}", r.stderr);
+    let r = connect(&l, &["--cert", &p256_cert, "--key", &p256_cert], b"");
+    assert_eq!(r.code, 2, "{}", r.stderr);
 }

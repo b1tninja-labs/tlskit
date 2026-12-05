@@ -277,6 +277,12 @@ impl<A: Authenticator> Client<A> {
         Ok(c)
     }
 
+    /// Gives the engine the credentials a CertificateRequest may be answered with; see
+    /// [`Handshake::set_client_credentials`].
+    pub fn set_client_credentials(&mut self, credentials: Vec<crate::auth::ClientCredential>) {
+        self.hs.set_client_credentials(credentials);
+    }
+
     /// Chooses how the record version field of what the server sends is checked (default
     /// [`RecordVersionPolicy::Strict`]: exactly `0x0303` on every record, RFC 9846 sections 5.1 and 5.2; see
     /// `docs/notes/record-version.md`). Call it before feeding input.

@@ -39,6 +39,9 @@ pub fn spec() -> Spec {
         Flag { name: "no-wait", value: None, help: "do not wait for a reply after sending" },
         Flag { name: "idle", value: Some("MS"), help: "after data arrived, stop waiting for more after MS milliseconds (default 1000)" },
         Flag { name: "session-file", value: Some("PATH"), help: "resume from, and store the new ticket in, this file (TLS 1.3 unless --max-version 1.2)" },
+        Flag { name: "cert", value: Some("PEM"), help: "client certificate chain, leaf first (PEM), sent when the server requests one; needs --key" },
+        Flag { name: "key", value: Some("PEM"), help: "private key of the client certificate (PKCS#8, PKCS#1 or SEC1 PEM, unencrypted); needs --cert" },
+        Flag { name: "post-handshake-auth", value: None, help: "offer TLS 1.3 post-handshake authentication, so that the server may ask for the client certificate after the handshake" },
         Flag { name: "keylog", value: Some("PATH"), help: "append the traffic secrets in NSS key-log format (a packet analyser reads it); the only place secrets are written" },
     ]);
     Spec {
@@ -65,6 +68,8 @@ pub trait View: StreamEngine {
     fn resumed(&self) -> bool;
     /// The key-log lines for this connection.
     fn key_log(&self, random: &[u8; 32]) -> Vec<String>;
+    /// The scheme of the client's `CertificateVerify`, when a client certificate was sent.
+    fn client_scheme(&self) -> Option<u16>;
 }
 
 fn lines13(random: &[u8; 32], s: &tls13::Secrets) -> Vec<String> {
@@ -99,6 +104,9 @@ impl<A: Authenticator> View for tls::Client<A> {
     fn resumed(&self) -> bool {
         tls::Client::resumed(self)
     }
+    fn client_scheme(&self) -> Option<u16> {
+        self.client_signature_scheme().map(|s| s.0)
+    }
     fn key_log(&self, random: &[u8; 32]) -> Vec<String> {
         if let Some(s) = self.tls13_secrets() {
             lines13(random, s)
@@ -125,6 +133,42 @@ struct Ctx<'a> {
     extra: Vec<(&'static str, Json)>,
     wants_tickets: bool,
     connect_ms: f64,
+    /// `--cert` and `--key`: the chain and the key text, turned into a credential for each connection.
+    client_cert: Option<ClientCert>,
+}
+
+/// The chain (DER) and the key text of `--cert` and `--key`.
+type ClientCert = (Vec<Vec<u8>>, String);
+
+impl Ctx<'_> {
+    fn credentials(&self) -> Result<Vec<tlskit::auth::ClientCredential>, Failure> {
+        match &self.client_cert {
+            None => Ok(Vec::new()),
+            Some((chain, key)) => crate::certs::client_credential(chain.clone(), key)
+                .map(|c| vec![c])
+                .map_err(Failure::usage),
+        }
+    }
+}
+
+/// Reads `--cert` and `--key`: both or neither.
+fn load_client_cert(args: &Args) -> Result<Option<ClientCert>, Failure> {
+    let (cert, key) = (args.value("cert"), args.value("key"));
+    let (Some(cert), Some(key)) = (cert, key) else {
+        if cert.is_some() || key.is_some() {
+            return Err(Failure::usage("--cert and --key go together"));
+        }
+        return Ok(None);
+    };
+    let cert_text =
+        std::fs::read_to_string(cert).map_err(|e| Failure::usage(format!("--cert {cert}: {e}")))?;
+    let key_text =
+        std::fs::read_to_string(key).map_err(|e| Failure::usage(format!("--key {key}: {e}")))?;
+    let chain = crate::certs::load_chain(&cert_text)
+        .map_err(|e| Failure::usage(format!("--cert {cert}: {e}")))?;
+    crate::certs::load_private_key(&key_text)
+        .map_err(|e| Failure::usage(format!("--key {key}: {e}")))?;
+    Ok(Some((chain, key_text)))
 }
 
 fn ms(d: Duration) -> f64 {
@@ -163,6 +207,7 @@ fn run_inner(args: &Args, out: &Out, extra: &mut Vec<(&'static str, Json)>) -> R
     }
     // Validate the offer before touching the network.
     settings.config().map_err(Failure::usage)?;
+    let client_cert = load_client_cert(args)?;
     let payload = read_payload(args)?;
     let stored = match args.value("session-file") {
         Some(p) => session::read(Path::new(p)).map_err(Failure::usage)?,
@@ -205,14 +250,19 @@ fn run_inner(args: &Args, out: &Out, extra: &mut Vec<(&'static str, Json)>) -> R
         extra: Vec::new(),
         wants_tickets: args.value("session-file").is_some(),
         connect_ms,
+        client_cert,
     };
     out.info(&format!("tlskit connect {target}  (peer {addr})"));
     let result = if let Some(path) = args.value("session-file") {
         run_resumable(&settings, auth, stream, &mut ctx, Path::new(path), stored)
     } else {
         let config = settings.config().map_err(Failure::usage)?;
+        let credentials = ctx.credentials()?;
         match tls::Client::new(config, random::boxed(), auth) {
-            Ok(client) => drive(client, stream, &mut ctx).0,
+            Ok(mut client) => {
+                client.set_client_credentials(credentials);
+                drive(client, stream, &mut ctx).0
+            }
             Err(e) => Err(Failure::io(format!("cannot start the handshake: {e:?}"))),
         }
     };
@@ -361,6 +411,12 @@ fn report<E: View>(ctx: &mut Ctx<'_>, e: &E, hs_ms: f64) {
         alpn.as_deref().unwrap_or("none")
     ));
     ctx.out.info(&format!("  trust        {trust_text}"));
+    if let Some(s) = e.client_scheme() {
+        ctx.out.info(&format!(
+            "  client auth  certificate sent, CertificateVerify {}",
+            names::scheme(s)
+        ));
+    }
     if rec.chain.is_empty() {
         ctx.out.info("  certificates none");
     } else {
@@ -415,6 +471,10 @@ fn report<E: View>(ctx: &mut Ctx<'_>, e: &E, hs_ms: f64) {
         ("resumed", Json::Bool(e.resumed())),
         ("alpn", Json::opt_str(alpn.clone())),
         ("trust", Json::str(trust_json)),
+        (
+            "client_signature_scheme",
+            Json::opt_str(e.client_scheme().map(names::scheme)),
+        ),
         ("connect_ms", Json::UInt(ctx.connect_ms as u64)),
         ("handshake_ms", Json::UInt(hs_ms as u64)),
         ("chain", chain_json(&rec.chain)),
@@ -591,6 +651,9 @@ impl<E: View> View for Biased<E> {
     fn alpn(&self) -> Option<Vec<u8>> {
         self.0.alpn()
     }
+    fn client_scheme(&self) -> Option<u16> {
+        self.0.client_scheme()
+    }
     fn resumed(&self) -> bool {
         self.0.resumed()
     }
@@ -738,8 +801,9 @@ fn run_resumable(
     ));
     let handle = shared.handle();
     let config = s.config_resuming(handle).map_err(Failure::usage)?;
-    let client = tls::Client::new_at(config, random::boxed(), auth, cfg_now)
+    let mut client = tls::Client::new_at(config, random::boxed(), auth, cfg_now)
         .map_err(|e| Failure::io(format!("cannot start the handshake: {e:?}")))?;
+    client.set_client_credentials(ctx.credentials()?);
     let (result, engine) = drive(Biased(client), stream, ctx);
     let version = engine.as_ref().and_then(|e| e.0.version());
     let now = ctx.clock.now_ms() + BIAS_MS;

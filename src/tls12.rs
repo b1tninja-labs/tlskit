@@ -36,11 +36,20 @@
 //!
 //! # Not built here
 //!
-//! Renegotiation, client certificates (a `CertificateRequest` is answered with an empty Certificate) and DTLS. The
-//! CBC-HMAC suites are built (opt-in through [`Config::with_cbc_suites`], see `tls12_cbc`). Resumption is opt in, see
+//! Renegotiation. The CBC-HMAC suites are built (opt-in through [`Config::with_cbc_suites`], see `tls12_cbc`). Resumption is opt in, see
 //! [`Resume12`] and [`Client::new_resuming`]; without it a non-empty `session_id` that the server echoes is refused,
 //! and a `NewSessionTicket` is refused as `unexpected_message` because the engine never offers the `session_ticket`
 //! extension.
+//!
+//! # Client certificates
+//!
+//! A `CertificateRequest` (RFC 5246 section 7.4.4) is answered from the credentials of
+//! [`Handshake::set_client_credentials`]: the first one whose signer has a scheme the request's
+//! `supported_signature_algorithms` lists and whose key kind (`rsa_sign` for the RSA schemes, `ecdsa_sign` for the
+//! ECDSA ones, RFC 8422 section 5.5) the request's `certificate_types` lists, and whose issuers fit its
+//! `certificate_authorities` (matched as octets), is sent as the Certificate (7.4.6) and followed by a
+//! `CertificateVerify` over every handshake message so far (7.4.8). With none, [`Config::certificate_request`]
+//! decides: an empty Certificate (the default) or an alert.
 //!
 //! # Example
 //!
@@ -87,7 +96,10 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::auth::{Authenticator, ProtocolVersion, ServerAuth, SignatureScheme, Verdict};
+use crate::auth::{
+    Authenticator, CertificateRequestPolicy, ClientCredential, ProtocolVersion, ServerAuth,
+    SignatureScheme, Verdict, select_credential,
+};
 use crate::dtls_frag;
 use crate::error::{Alert, Error, Result};
 use crate::hash::{Digest, Hash};
@@ -102,6 +114,7 @@ use crate::tls12_msg::{
     self as msg, Bulk, CipherSuite, ClientHelloParams, KeyExchange, NamedGroup, PrfHash,
     SuiteParams, extension_type, handshake_type,
 };
+use crate::wire::Writer;
 use crate::{ct, p256, p384, p521, prf, x25519};
 
 // Session resumption and the exporter (RFC 5246 section 7.3, RFC 5077, RFC 7627 section 5.3, RFC 5705): a child
@@ -164,6 +177,9 @@ pub struct Config {
     /// lower version after a failed attempt at a higher one). The library keeps no record of earlier attempts, so
     /// the caller that retries sets it. Refused together with a resumption, which the RFC forbids. Default `false`.
     pub fallback_scsv: bool,
+    /// What to do with a `CertificateRequest` when no credential of [`Handshake::set_client_credentials`] fits it:
+    /// answer with an empty Certificate (the default) or end the handshake with an alert.
+    pub certificate_request: CertificateRequestPolicy,
 }
 
 impl Default for Config {
@@ -196,6 +212,7 @@ impl Default for Config {
             require_extended_master_secret: true,
             tls13_capable: false,
             fallback_scsv: false,
+            certificate_request: CertificateRequestPolicy::SendEmptyCertificate,
         }
     }
 }
@@ -378,7 +395,10 @@ pub struct Handshake {
     /// The group of the `ServerKeyExchange` and the scheme it was signed with; `None` for a resumed session.
     kex_group: Option<NamedGroup>,
     server_scheme: Option<SignatureScheme>,
-    cert_requested: bool,
+    request: Option<msg::CertificateRequest>,
+    credentials: Vec<ClientCredential>,
+    request_policy: CertificateRequestPolicy,
+    client_scheme: Option<SignatureScheme>,
     master: Secret,
     read_keys: Option<TrafficKeys>,
     expected_server_finished: Vec<u8>,
@@ -707,7 +727,10 @@ impl Handshake {
             share: None,
             kex_group: None,
             server_scheme: None,
-            cert_requested: false,
+            request: None,
+            credentials: Vec::new(),
+            request_policy: config.certificate_request,
+            client_scheme: None,
             master: Secret(Vec::new()),
             read_keys: None,
             expected_server_finished: Vec::new(),
@@ -717,6 +740,18 @@ impl Handshake {
             resume: None,
             dtls: None,
         }
+    }
+
+    /// Gives the engine the credentials it may answer a `CertificateRequest` with, in order of preference (see the
+    /// module documentation). Call it before the server's `ServerHelloDone` arrives; a later call replaces the list.
+    pub fn set_client_credentials(&mut self, credentials: Vec<ClientCredential>) {
+        self.credentials = credentials;
+    }
+
+    /// The scheme of the client's `CertificateVerify`, `None` when the client sent no certificate.
+    #[must_use]
+    pub const fn client_signature_scheme(&self) -> Option<SignatureScheme> {
+        self.client_scheme
     }
 
     /// The extensions of the `ServerHello` that answered [`Offered::extensions`], as `(type, extension_data)`.
@@ -1133,8 +1168,7 @@ impl Handshake {
             }
             (State::WaitCertificateRequestOrDone, handshake_type::CERTIFICATE_REQUEST) => {
                 self.transcript.extend_from_slice(message);
-                dec(msg::check_certificate_request(body))?;
-                self.cert_requested = true;
+                self.request = Some(dec(msg::decode_certificate_request(body))?);
                 self.state = State::WaitServerHelloDone;
                 Ok(Vec::new())
             }
@@ -1565,9 +1599,35 @@ impl Handshake {
             return fail(Alert::InternalError, "no suite");
         };
         let mut out = Vec::new();
-        if self.cert_requested {
-            // No client certificate: an empty Certificate (RFC 5246 section 7.4.2).
-            let m = dec(self.frame_message(handshake_type::CERTIFICATE, &[0, 0, 0]))?;
+        let mut chosen = None;
+        if let Some(req) = self.request.take() {
+            // RFC 5246 section 7.4.6: a certificate the request fits, else a Certificate with no certificates.
+            let cas: Vec<&[u8]> = req
+                .certificate_authorities
+                .iter()
+                .map(Vec::as_slice)
+                .collect();
+            let types = &req.certificate_types;
+            chosen = select_credential(&self.credentials, &req.signature_algorithms, &cas, |s| {
+                (scheme_is_rsa(s) && types.contains(&msg::CERT_TYPE_RSA_SIGN))
+                    || (scheme_is_ecdsa_family(s) && types.contains(&msg::CERT_TYPE_ECDSA_SIGN))
+            });
+            if chosen.is_none() {
+                if let CertificateRequestPolicy::Abort(a) = self.request_policy {
+                    return fail(a, "no client certificate fits the CertificateRequest");
+                }
+            }
+            let mut w = Writer::new();
+            dec(w.vec24(|list| {
+                for c in chosen.map_or(&[][..], |(i, _)| self.credentials[i].chain.as_slice()) {
+                    list.vec24(|e| {
+                        e.bytes(c);
+                        Ok(())
+                    })?;
+                }
+                Ok(())
+            }))?;
+            let m = dec(self.frame_message(handshake_type::CERTIFICATE, w.as_slice()))?;
             self.transcript.extend_from_slice(&m);
             out.push(Output::Handshake(m));
         }
@@ -1596,6 +1656,29 @@ impl Handshake {
             &self.server_random,
         );
         self.read_keys = Some(server_keys);
+
+        // CertificateVerify (RFC 5246 section 7.4.8) right after ClientKeyExchange: the signature covers every
+        // handshake message so far, and the client's Finished covers it in turn.
+        if let Some((i, scheme)) = chosen {
+            let content = self.transcript.clone();
+            let signature = self.credentials[i]
+                .signer
+                .sign(scheme, &content)
+                .map_err(|error| Fail {
+                    alert: Alert::InternalError,
+                    error,
+                })?;
+            let mut w = Writer::new();
+            w.u16(scheme.0);
+            dec(w.vec16(|s| {
+                s.bytes(&signature);
+                Ok(())
+            }))?;
+            let cv = dec(self.frame_message(handshake_type::CERTIFICATE_VERIFY, w.as_slice()))?;
+            self.transcript.extend_from_slice(&cv);
+            out.push(Output::Handshake(cv));
+            self.client_scheme = Some(scheme);
+        }
 
         let verify = finished_verify_data(params.prf, &master, true, &self.transcript);
         let finished = dec(self.frame_message(handshake_type::FINISHED, &verify))?;
@@ -1994,6 +2077,18 @@ impl<A: Authenticator> Client<A> {
     #[must_use]
     pub fn peer_certificates(&self) -> &[Vec<u8>] {
         self.hs.peer_certificates()
+    }
+
+    /// Gives the engine the credentials a `CertificateRequest` may be answered with; see
+    /// [`Handshake::set_client_credentials`].
+    pub fn set_client_credentials(&mut self, credentials: Vec<ClientCredential>) {
+        self.hs.set_client_credentials(credentials);
+    }
+
+    /// The scheme of the client's `CertificateVerify`, `None` when the client sent no certificate.
+    #[must_use]
+    pub const fn client_signature_scheme(&self) -> Option<SignatureScheme> {
+        self.hs.client_signature_scheme()
     }
 
     /// Sets how a server `HelloRequest` is answered (default: refuse with `no_renegotiation`).

@@ -32,6 +32,7 @@ pub const CERTIFICATE: u8 = 11;
 pub const SERVER_KEY_EXCHANGE: u8 = 12;
 pub const CERTIFICATE_REQUEST: u8 = 13;
 pub const SERVER_HELLO_DONE: u8 = 14;
+pub const CERTIFICATE_VERIFY: u8 = 15;
 pub const CLIENT_KEY_EXCHANGE: u8 = 16;
 pub const FINISHED: u8 = 20;
 
@@ -237,6 +238,12 @@ pub struct Server {
     pub server_mac: Vec<u8>,
     pub client_finished: Vec<u8>,
     pub session_hash: Vec<u8>,
+    /// The uncompressed P-256 point of the key a client certificate is allowed to prove (RFC 5246 section 7.4.8
+    /// checked here, independently of the engine). `None`: only an empty client Certificate is accepted.
+    pub client_pub: Option<Vec<u8>>,
+    /// The chain of the client's Certificate and the scheme of its CertificateVerify, once seen.
+    pub client_chain: Vec<Vec<u8>>,
+    pub client_cv_scheme: Option<u16>,
 }
 
 fn suite_is_rsa_transport(s: u16) -> bool {
@@ -304,6 +311,9 @@ impl Server {
             client_mac: Vec::new(),
             server_mac: Vec::new(),
             client_finished: Vec::new(),
+            client_pub: None,
+            client_chain: Vec::new(),
+            client_cv_scheme: None,
             session_hash: Vec::new(),
         }
     }
@@ -445,8 +455,38 @@ impl Server {
                         return Err("unexpected client Certificate".into());
                     }
                     if body != [0, 0, 0] {
-                        return Err("client Certificate is not empty".into());
+                        if self.client_pub.is_none() {
+                            return Err("client Certificate is not empty".into());
+                        }
+                        let mut r = Reader::new(body);
+                        let mut list = r.vec24().map_err(|e| format!("{e:?}"))?;
+                        r.finish().map_err(|e| format!("{e:?}"))?;
+                        while !list.is_empty() {
+                            let c = list.vec24().map_err(|e| format!("{e:?}"))?;
+                            self.client_chain.push(c.peek_rest().to_vec());
+                        }
                     }
+                    self.record(m);
+                }
+                CERTIFICATE_VERIFY => {
+                    // RFC 5246 section 7.4.8: it immediately follows the ClientKeyExchange, and the signature is
+                    // over every handshake message before it.
+                    if !saw_cke || self.client_chain.is_empty() || self.client_cv_scheme.is_some() {
+                        return Err("CertificateVerify out of place".into());
+                    }
+                    let mut r = Reader::new(body);
+                    let scheme = r.u16().map_err(|e| format!("{e:?}"))?;
+                    let sig = r.vec16().map_err(|e| format!("{e:?}"))?;
+                    r.finish().map_err(|e| format!("{e:?}"))?;
+                    if scheme != ECDSA_P256_SHA256 {
+                        return Err(format!("unexpected CertificateVerify scheme {scheme:#06x}"));
+                    }
+                    let point = self.client_pub.clone().unwrap();
+                    let pk = p256::PublicKey::from_sec1_uncompressed(&point)
+                        .map_err(|e| format!("{e:?}"))?;
+                    ecdsa::p256::verify_der(&pk, &sha256(&self.transcript), sig.peek_rest())
+                        .map_err(|e| format!("CertificateVerify does not verify: {e:?}"))?;
+                    self.client_cv_scheme = Some(scheme);
                     self.record(m);
                 }
                 CLIENT_KEY_EXCHANGE => {
@@ -484,6 +524,9 @@ impl Server {
                     self.server_write = (kb_k[k..].to_vec(), kb_v[v..].to_vec());
                 }
                 FINISHED => {
+                    if !self.client_chain.is_empty() && self.client_cv_scheme.is_none() {
+                        return Err("a client certificate without a CertificateVerify".into());
+                    }
                     if !saw_cke || i + 1 != msgs.len() {
                         return Err("Finished out of place".into());
                     }

@@ -56,9 +56,10 @@
 //! );
 //! ```
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 
-use crate::error::Alert;
+use crate::error::{Alert, Error};
 use crate::rsa::RsaPublicKey;
 
 /// A TLS `SignatureScheme` code point (RFC 9846 section 4.2.3), carried as the wire value.
@@ -152,6 +153,20 @@ pub trait Authenticator {
     /// decoded the messages and before any application data is accepted.
     fn authenticate_server(&mut self, auth: &ServerAuth<'_>) -> Verdict;
 
+    /// Judges the certificate chain and the `CertificateVerify` signature of a client that answered a server's
+    /// request for client authentication (RFC 9846 sections 4.4.2 and 4.5.2, RFC 5246 sections 7.4.4 to 7.4.8). Only
+    /// the server engines call it, and only for a non-empty client Certificate: an empty one is the server's own
+    /// policy ([`ClientAuthMode`]). The caller verifies the signature over `signed_content` as for a server (see
+    /// [`crate::sigverify`]) and returns [`Verdict::Reject`] with `decrypt_error` when it does not verify.
+    /// [`Verdict::Defer`] is not available here (a server engine treats it as a rejection with `internal_error`).
+    ///
+    /// The default rejects with `bad_certificate`, so an Authenticator written for clients only can never admit a
+    /// client by accident.
+    fn authenticate_client(&mut self, auth: &ClientAuth<'_>) -> Verdict {
+        let _ = auth;
+        Verdict::Reject(Alert::BadCertificate)
+    }
+
     /// TLS 1.2 RSA key transport only (refused by default, RFC 10015 section 4; the caller must opt in). No
     /// signature accompanies the server's certificate in that key exchange, so there is nothing for
     /// [`Authenticator::authenticate_server`] to check: the caller judges the chain and the name here and returns
@@ -170,4 +185,205 @@ pub trait Authenticator {
         let _ = (server_name, certificates);
         Err(Alert::UnsupportedCertificate)
     }
+}
+
+/// What a client presented to a server that asked for client authentication, as opaque octets (the mirror of
+/// [`ServerAuth`]).
+#[derive(Clone, Debug)]
+pub struct ClientAuth<'a> {
+    /// The protocol version the handshake negotiated; pass it on to [`crate::sigverify::verify`] unchanged.
+    pub version: ProtocolVersion,
+    /// The name the client asked for (`server_name`), when it sent one.
+    pub server_name: Option<&'a str>,
+    /// The certificate chain exactly as sent, leaf first, one DER octet string per entry. Never parsed here.
+    pub certificates: Vec<&'a [u8]>,
+    /// The signature scheme of the `CertificateVerify`.
+    pub scheme: SignatureScheme,
+    /// The octets the signature covers: for TLS 1.3 the `CertificateVerify` content (64 spaces, the context string
+    /// `TLS 1.3, client CertificateVerify`, a zero octet and the transcript hash); for TLS 1.2 the concatenation of
+    /// every handshake message from the `ClientHello` up to, not including, the `CertificateVerify` (RFC 5246
+    /// section 7.4.8), which the scheme's hash is applied to by the verifier.
+    pub signed_content: &'a [u8],
+    /// The signature as sent.
+    pub signature: &'a [u8],
+}
+
+/// What a server does with a client that sends no certificate (RFC 9846 section 4.5.1.3, RFC 5246 section 7.4.6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClientAuthMode {
+    /// An empty Certificate ends the handshake: `certificate_required` in TLS 1.3, `handshake_failure` in TLS 1.2.
+    Required,
+    /// An empty Certificate is accepted and the client is simply not authenticated.
+    Optional,
+}
+
+/// A server's request for client authentication.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClientAuthConfig {
+    /// What an empty client Certificate means.
+    pub mode: ClientAuthMode,
+    /// The schemes the server can verify, in descending order of preference: the `signature_algorithms` of the
+    /// request (TLS 1.3 drops the ones a `CertificateVerify` may not carry, PKCS#1 v1.5 and SHA-1).
+    pub signature_algorithms: Vec<SignatureScheme>,
+    /// The distinguished names of the acceptable CAs, each a DER `Name` (RFC 9846 section 4.3.4, RFC 5246 section
+    /// 7.4.4). Empty: no `certificate_authorities` guidance.
+    pub certificate_authorities: Vec<Vec<u8>>,
+    /// TLS 1.3 only: send no `CertificateRequest` in the handshake; the server asks later, at a moment of its
+    /// choosing, with `request_client_authentication` (RFC 9846 section 4.7.2). The TLS 1.2 server refuses a
+    /// configuration that sets it (TLS 1.2 has no post-handshake authentication).
+    pub post_handshake_only: bool,
+}
+
+impl ClientAuthConfig {
+    /// A request the client must answer with a certificate, over the usual schemes.
+    #[must_use]
+    pub fn required() -> Self {
+        Self::with_mode(ClientAuthMode::Required)
+    }
+
+    /// A request the client may decline with an empty Certificate, over the usual schemes.
+    #[must_use]
+    pub fn optional() -> Self {
+        Self::with_mode(ClientAuthMode::Optional)
+    }
+
+    fn with_mode(mode: ClientAuthMode) -> Self {
+        Self {
+            mode,
+            signature_algorithms: alloc::vec![
+                SignatureScheme::ECDSA_SECP256R1_SHA256,
+                SignatureScheme::ECDSA_SECP384R1_SHA384,
+                SignatureScheme::RSA_PSS_RSAE_SHA256,
+                SignatureScheme::RSA_PSS_RSAE_SHA384,
+                SignatureScheme::RSA_PSS_RSAE_SHA512,
+                SignatureScheme::RSA_PKCS1_SHA256,
+                SignatureScheme::RSA_PKCS1_SHA384,
+            ],
+            certificate_authorities: Vec::new(),
+            post_handshake_only: false,
+        }
+    }
+}
+
+/// What a client does when the server requests a certificate and the client has none that fits (RFC 9846 section
+/// 4.4.2, RFC 5246 section 7.4.6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CertificateRequestPolicy {
+    /// Answer with a Certificate message with no certificates and go on (the default; RFC 9846 section 4.5.1: a
+    /// Finished is sent whether or not the Certificate is empty).
+    SendEmptyCertificate,
+    /// Abort the handshake with this alert (for example `handshake_failure` or `access_denied`).
+    Abort(Alert),
+}
+
+/// The client's signing key, as an engine sees it: the crate has no private-key parsing, so the caller signs. Every
+/// [`crate::tls12_server::Signer`] is a `ClientSigner` (and so are the types of [`crate::signer`]); a TLS 1.3 only
+/// [`crate::tls13_server::Signer`] goes through [`crate::tls13_server::SingleSchemeSigner`].
+pub trait ClientSigner {
+    /// The schemes the key can sign with, most preferred first.
+    fn schemes(&self) -> &[SignatureScheme];
+
+    /// Signs `content` with `scheme`, one of [`ClientSigner::schemes`], and returns the signature as it goes on the
+    /// wire (DER for ECDSA). The signer hashes as the scheme says: `content` is the TLS 1.3 `CertificateVerify`
+    /// content or the TLS 1.2 handshake messages, never a digest.
+    ///
+    /// # Errors
+    ///
+    /// Any error ends the handshake with `internal_error`.
+    fn sign(
+        &mut self,
+        scheme: SignatureScheme,
+        content: &[u8],
+    ) -> core::result::Result<Vec<u8>, Error>;
+}
+
+/// A client certificate chain with the key that signs for it.
+///
+/// The chain is opaque: the crate parses no certificate (decision D8), so it cannot tell which CA issued a
+/// certificate or what a key is for. Choosing a credential that fits a request is therefore done on what the
+/// caller states here: the signer's schemes and, optionally, the distinguished names of the issuers.
+pub struct ClientCredential {
+    /// The chain as sent, leaf first, one opaque DER string per entry. Never parsed here.
+    pub chain: Vec<Vec<u8>>,
+    /// The signer for the leaf's key.
+    pub signer: Box<dyn ClientSigner + Send>,
+    /// The DER distinguished names of the CAs this chain was issued by or chains to. Empty: the credential is
+    /// offered whatever `certificate_authorities` the request lists. Non-empty: it is offered only when the request
+    /// lists none, or lists one of these names (compared as octets).
+    pub issuers: Vec<Vec<u8>>,
+    /// A complete DER OCSP response for the leaf, sent in the leaf's `status_request` extension when the server's
+    /// TLS 1.3 `CertificateRequest` asks for one (RFC 9846 section 4.5.1.1). Never parsed here.
+    pub ocsp_response: Option<Vec<u8>>,
+}
+
+impl ClientCredential {
+    /// A credential with no issuer names and no OCSP response.
+    #[must_use]
+    pub fn new(chain: Vec<Vec<u8>>, signer: Box<dyn ClientSigner + Send>) -> Self {
+        Self {
+            chain,
+            signer,
+            issuers: Vec::new(),
+            ocsp_response: None,
+        }
+    }
+
+    /// Sets [`ClientCredential::issuers`].
+    #[must_use]
+    pub fn with_issuers(mut self, issuers: Vec<Vec<u8>>) -> Self {
+        self.issuers = issuers;
+        self
+    }
+
+    /// Sets [`ClientCredential::ocsp_response`].
+    #[must_use]
+    pub fn with_ocsp_response(mut self, response: Vec<u8>) -> Self {
+        self.ocsp_response = Some(response);
+        self
+    }
+
+    /// Whether this credential may answer a request that lists `authorities` (an empty list guides nothing).
+    pub(crate) fn fits_authorities(&self, authorities: &[&[u8]]) -> bool {
+        authorities.is_empty()
+            || self.issuers.is_empty()
+            || self
+                .issuers
+                .iter()
+                .any(|i| authorities.contains(&i.as_slice()))
+    }
+}
+
+impl core::fmt::Debug for ClientCredential {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "ClientCredential({} certificates, key redacted)",
+            self.chain.len()
+        )
+    }
+}
+
+/// The first credential that fits a request, with the scheme to sign with: the chain must be non-empty with no empty
+/// entry, it must fit the `authorities`, and the signer must have a scheme (in the signer's order) that is in
+/// `offered` and that `usable` accepts.
+pub(crate) fn select_credential(
+    credentials: &[ClientCredential],
+    offered: &[u16],
+    authorities: &[&[u8]],
+    usable: impl Fn(SignatureScheme) -> bool,
+) -> Option<(usize, SignatureScheme)> {
+    credentials.iter().enumerate().find_map(|(i, c)| {
+        if c.chain.is_empty()
+            || c.chain.iter().any(Vec::is_empty)
+            || !c.fits_authorities(authorities)
+        {
+            return None;
+        }
+        c.signer
+            .schemes()
+            .iter()
+            .copied()
+            .find(|s| offered.contains(&s.0) && usable(*s))
+            .map(|s| (i, s))
+    })
 }

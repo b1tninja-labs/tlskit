@@ -533,28 +533,99 @@ pub fn decode_ecdhe_server_key_exchange(body: &[u8]) -> Result<EcdheServerKeyExc
     })
 }
 
-/// Checks a `CertificateRequest` body structurally (RFC 5246 section 7.4.4 with erratum 2865 on the length bounds).
+/// `ClientCertificateType` `rsa_sign` (RFC 5246 section 7.4.4).
+pub const CERT_TYPE_RSA_SIGN: u8 = 1;
+/// `ClientCertificateType` `ecdsa_sign` (RFC 8422 section 5.5, obsolete by RFC 9846 whose text no longer carries it).
+pub const CERT_TYPE_ECDSA_SIGN: u8 = 64;
+
+/// A decoded `CertificateRequest` (RFC 5246 section 7.4.4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CertificateRequest {
+    /// The `certificate_types`, as sent.
+    pub certificate_types: Vec<u8>,
+    /// The `supported_signature_algorithms` as `SignatureScheme` code points, in the server's order.
+    pub signature_algorithms: Vec<u16>,
+    /// The `certificate_authorities`: DER distinguished names, each non-empty.
+    pub certificate_authorities: Vec<Vec<u8>>,
+}
+
+/// Decodes a `CertificateRequest` body (RFC 5246 section 7.4.4 with erratum 2865 on the length bounds).
 ///
 /// # Errors
 ///
 /// [`Error::Truncated`] / [`Error::Invalid`] for a malformed body.
-pub fn check_certificate_request(body: &[u8]) -> Result<()> {
+pub fn decode_certificate_request(body: &[u8]) -> Result<CertificateRequest> {
     let mut r = Reader::new(body);
     let types = r.vec8()?;
     if types.is_empty() {
         return Err(Error::Invalid("no certificate types"));
     }
-    let algs = r.vec16()?;
+    let certificate_types = types.peek_rest().to_vec();
+    let mut algs = r.vec16()?;
     if algs.remaining() < 2 || algs.remaining() % 2 != 0 {
         return Err(Error::Invalid("signature algorithm list"));
     }
+    let mut signature_algorithms = Vec::new();
+    while !algs.is_empty() {
+        signature_algorithms.push(algs.u16()?);
+    }
     let mut cas = r.vec16()?;
     r.finish()?;
+    let mut certificate_authorities = Vec::new();
     while !cas.is_empty() {
         let dn = cas.vec16()?;
         if dn.is_empty() {
             return Err(Error::Invalid("empty distinguished name"));
         }
+        certificate_authorities.push(dn.peek_rest().to_vec());
     }
-    Ok(())
+    Ok(CertificateRequest {
+        certificate_types,
+        signature_algorithms,
+        certificate_authorities,
+    })
+}
+
+/// Encodes a `CertificateRequest` body (RFC 5246 section 7.4.4).
+///
+/// # Errors
+///
+/// [`Error::Invalid`] for an empty type or scheme list, [`Error::TooLong`] past a length bound.
+pub fn encode_certificate_request(req: &CertificateRequest) -> Result<Vec<u8>> {
+    if req.certificate_types.is_empty()
+        || req.signature_algorithms.is_empty()
+        || req.certificate_authorities.iter().any(Vec::is_empty)
+    {
+        return Err(Error::Invalid("certificate request"));
+    }
+    let mut w = Writer::new();
+    w.vec8(|w| {
+        w.bytes(&req.certificate_types);
+        Ok(())
+    })?;
+    w.vec16(|w| {
+        for s in &req.signature_algorithms {
+            w.u16(*s);
+        }
+        Ok(())
+    })?;
+    w.vec16(|w| {
+        for dn in &req.certificate_authorities {
+            w.vec16(|w| {
+                w.bytes(dn);
+                Ok(())
+            })?;
+        }
+        Ok(())
+    })?;
+    Ok(w.into_vec())
+}
+
+/// Checks a `CertificateRequest` body structurally (see [`decode_certificate_request`]).
+///
+/// # Errors
+///
+/// [`Error::Truncated`] / [`Error::Invalid`] for a malformed body.
+pub fn check_certificate_request(body: &[u8]) -> Result<()> {
+    decode_certificate_request(body).map(|_| ())
 }

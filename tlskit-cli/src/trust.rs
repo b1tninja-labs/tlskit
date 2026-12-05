@@ -122,7 +122,7 @@ impl CliAuth {
         )
     }
 
-    fn pinned(pins: &[Pin], leaf: &[u8]) -> bool {
+    pub(crate) fn pinned(pins: &[Pin], leaf: &[u8]) -> bool {
         let cert = spki::fingerprint_sha256(leaf);
         let key = spki::spki_fingerprint_of_certificate(leaf).ok();
         pins.iter().any(|p| match p {

@@ -326,6 +326,8 @@ pub struct ClientSettings {
     pub ems: ExtendedMainSecret,
     /// Record version policy.
     pub record_versions: RecordVersionPolicy,
+    /// Offer `post_handshake_auth` (TLS 1.3): a server may then ask for a client certificate after the handshake.
+    pub post_handshake_auth: bool,
 }
 
 impl ClientSettings {
@@ -364,6 +366,7 @@ impl ClientSettings {
             sigalgs: sigalgs(args)?.unwrap_or_default(),
             ems: ems(args)?,
             record_versions: record_versions(args)?,
+            post_handshake_auth: args.flag("post-handshake-auth"),
         })
     }
 
@@ -414,6 +417,7 @@ impl ClientSettings {
         b.alpn.clone_from(&self.alpn);
         b.extended_main_secret = self.ems;
         b.record_version_policy = self.record_versions;
+        b.post_handshake_auth = self.post_handshake_auth;
         b.build().map_err(|e: ConfigError| match e {
             ConfigError::NoSuiteForVersion(v) => format!(
                 "no cipher suite for {v:?} in --suites: add one, or narrow --min-version/--max-version"

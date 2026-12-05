@@ -185,3 +185,56 @@ pub fn load_private_key(pem_text: &str) -> Result<key::PrivateKey, String> {
 pub fn load_chain(pem_text: &str) -> Result<Vec<Vec<u8>>, String> {
     certificates_from_bytes(pem_text.as_bytes())
 }
+
+/// A signer for a client certificate whose key is RSA: `rsa_pss_rsae_*` first (the only RSA signatures TLS 1.3 may
+/// carry in a `CertificateVerify`, and what TLS 1.2 servers list first), then PKCS#1 v1.5 for TLS 1.2 peers that list
+/// nothing else. The engine picks the first of these the server's request lists.
+struct RsaClientSigner {
+    pss: tlskit::signer::RsaPssSigner,
+    pkcs1: tlskit::signer::RsaPkcs1Signer,
+    schemes: [SignatureScheme; 6],
+}
+
+impl tlskit::auth::ClientSigner for RsaClientSigner {
+    fn schemes(&self) -> &[SignatureScheme] {
+        &self.schemes
+    }
+
+    fn sign(&mut self, scheme: SignatureScheme, content: &[u8]) -> tlskit::Result<Vec<u8>> {
+        if matches!(scheme.0, 0x0401 | 0x0501 | 0x0601) {
+            tlskit::auth::ClientSigner::sign(&mut self.pkcs1, scheme, content)
+        } else {
+            tlskit::auth::ClientSigner::sign(&mut self.pss, scheme, content)
+        }
+    }
+}
+
+/// The credential of `--cert` and `--key`: the chain as DER and a signer for the key (PEM text, unencrypted).
+///
+/// # Errors
+///
+/// The key text holds no usable key.
+pub fn client_credential(
+    chain: Vec<Vec<u8>>,
+    key_text: &str,
+) -> Result<tlskit::auth::ClientCredential, String> {
+    use tlskit::auth::ClientSigner;
+    use tlskit::signer::{EcdsaSigner, RsaPkcs1Signer, RsaPssSigner};
+    let signer: Box<dyn ClientSigner + Send> = match load_private_key(key_text)? {
+        key::PrivateKey::Rsa(k) => Box::new(RsaClientSigner {
+            pss: RsaPssSigner::new(k.clone(), tlskit_io::random::boxed()),
+            pkcs1: RsaPkcs1Signer::new(k),
+            schemes: [
+                SignatureScheme::RSA_PSS_RSAE_SHA256,
+                SignatureScheme::RSA_PSS_RSAE_SHA384,
+                SignatureScheme::RSA_PSS_RSAE_SHA512,
+                SignatureScheme::RSA_PKCS1_SHA256,
+                SignatureScheme::RSA_PKCS1_SHA384,
+                SignatureScheme::RSA_PKCS1_SHA512,
+            ],
+        }),
+        key::PrivateKey::P256(k) => Box::new(EcdsaSigner::p256(k)),
+        key::PrivateKey::P384(k) => Box::new(EcdsaSigner::p384(k)),
+    };
+    Ok(tlskit::auth::ClientCredential::new(chain, signer))
+}

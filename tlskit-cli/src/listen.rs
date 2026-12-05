@@ -6,7 +6,9 @@ use std::net::{TcpListener, TcpStream};
 use std::time::Duration;
 
 use tlskit::Result as TlsResult;
-use tlskit::auth::SignatureScheme;
+use tlskit::auth::{
+    Authenticator, ClientAuth, ClientAuthConfig, ServerAuth, SignatureScheme, Verdict,
+};
 use tlskit::signer::{EcdsaSigner, RsaPkcs1Signer, RsaPssSigner};
 use tlskit::tls12_msg::{CipherSuite as Suite12, NamedGroup as Group12};
 use tlskit::tls12_server::{
@@ -80,6 +82,21 @@ pub fn spec() -> Spec {
                 help: "key exchange groups accepted (default: x25519, secp256r1, secp384r1)",
             },
             Flag {
+                name: "request-client-cert",
+                value: None,
+                help: "ask the client for a certificate; a client that has none is served unauthenticated",
+            },
+            Flag {
+                name: "require-client-cert",
+                value: None,
+                help: "ask the client for a certificate and refuse one that sends none",
+            },
+            Flag {
+                name: "client-pin",
+                value: Some("PIN[,PIN]"),
+                help: "accept only a client leaf matching `sha256:<hex>` or `spki-sha256:<hex>` (default: any chain whose CertificateVerify verifies under its own leaf key: a lab check of possession, no chain is validated)",
+            },
+            Flag {
                 name: "reply",
                 value: Some("TEXT"),
                 help: "answer the first data with TEXT and close (default: echo)",
@@ -149,6 +166,51 @@ fn signer12(key: PrivateKey) -> Box<dyn Signer12 + Send> {
     }
 }
 
+/// What the listener learned about the client's certificate, for the report.
+type SeenClient = std::sync::Arc<std::sync::Mutex<Option<String>>>;
+
+/// The Authenticator of the listener's client authentication: the `CertificateVerify` must verify under the leaf's own key
+/// and, with pins, the leaf must match one. NO chain is validated (the lab peer has no trust store).
+struct ClientVerifier {
+    pins: Vec<crate::trust::Pin>,
+    seen: SeenClient,
+}
+
+impl Authenticator for ClientVerifier {
+    fn authenticate_server(&mut self, _: &ServerAuth<'_>) -> Verdict {
+        Verdict::Reject(tlskit::Alert::UnsupportedCertificate)
+    }
+
+    fn authenticate_client(&mut self, auth: &ClientAuth<'_>) -> Verdict {
+        let Some(leaf) = auth.certificates.first() else {
+            return Verdict::Reject(tlskit::Alert::BadCertificate);
+        };
+        if !self.pins.is_empty() && !crate::trust::CliAuth::pinned(&self.pins, leaf) {
+            return Verdict::Reject(tlskit::Alert::BadCertificate);
+        }
+        match certs::verify_leaf(
+            leaf,
+            auth.scheme,
+            auth.signed_content,
+            auth.signature,
+            auth.version,
+        ) {
+            certs::LeafCheck::Verified => {
+                if let Ok(mut s) = self.seen.lock() {
+                    *s = Some(format!(
+                        "sha256:{} ({})",
+                        names::hex(&tlskit_pki::spki::fingerprint_sha256(leaf)),
+                        names::scheme(auth.scheme.0)
+                    ));
+                }
+                Verdict::Accept
+            }
+            certs::LeafCheck::KeyUnavailable(_) => Verdict::Reject(tlskit::Alert::BadCertificate),
+            certs::LeafCheck::Failed(a) => Verdict::Reject(a),
+        }
+    }
+}
+
 struct Setup {
     chain: Vec<Vec<u8>>,
     cert_text: String,
@@ -162,13 +224,27 @@ struct Setup {
     ticket_key: [u8; 32],
     cache: SessionCache12,
     ledger: TicketLedger,
+    client_auth: Option<ClientAuthConfig>,
+    client_pins: Vec<crate::trust::Pin>,
 }
 
-fn build13(s: &Setup) -> Result<Server13<Signer13Any>, String> {
+fn client_verifier(s: &Setup) -> (Box<dyn Authenticator + Send>, SeenClient) {
+    let seen = SeenClient::default();
+    (
+        Box::new(ClientVerifier {
+            pins: s.client_pins.clone(),
+            seen: seen.clone(),
+        }),
+        seen,
+    )
+}
+
+fn build13(s: &Setup) -> Result<(Server13<Signer13Any>, SeenClient), String> {
     let key = certs::load_private_key(&s.key_text)?;
     let mut cfg = Config13 {
         certificate_chain: s.chain.clone(),
         alpn: s.alpn.clone(),
+        client_auth: s.client_auth.clone(),
         ..Config13::default()
     };
     let su: Vec<Suite13> = s
@@ -185,8 +261,10 @@ fn build13(s: &Setup) -> Result<Server13<Signer13Any>, String> {
     }
     let inputs =
         random::server_inputs(&cfg.groups).map_err(|e| format!("cannot draw secrets: {e:?}"))?;
-    let mut server =
-        Server13::new(cfg, inputs, signer13(key)).map_err(|e| format!("TLS 1.3 server: {e:?}"))?;
+    let (verifier, seen) = client_verifier(s);
+    let mut server = Server13::new(cfg, inputs, signer13(key))
+        .map_err(|e| format!("TLS 1.3 server: {e:?}"))?
+        .with_client_authenticator(verifier);
     if s.resume {
         let mut r = Resumption13::new(
             TicketKey::new(s.ticket_key),
@@ -200,10 +278,10 @@ fn build13(s: &Setup) -> Result<Server13<Signer13Any>, String> {
             .map_err(|e| format!("TLS 1.3 resumption: {e:?}"))?;
         server.set_time(now);
     }
-    Ok(server)
+    Ok((server, seen))
 }
 
-fn build12(s: &Setup) -> Result<Server12, String> {
+fn build12(s: &Setup) -> Result<(Server12, SeenClient), String> {
     let key = certs::load_private_key(&s.key_text)?;
     let mut cfg = Config12::new(vec![Credential::ecdhe(s.chain.clone(), signer12(key))]);
     if !s.suites.is_empty() {
@@ -218,8 +296,11 @@ fn build12(s: &Setup) -> Result<Server12, String> {
         cfg.groups = s.groups.iter().map(|g| Group12(*g)).collect();
     }
     cfg.tls13_capable = s.max13;
+    cfg.client_auth = s.client_auth.clone();
+    let (verifier, seen) = client_verifier(s);
     let mut server = Server12::new(cfg, Box::new(random::fail_closed().0))
-        .map_err(|e| format!("TLS 1.2 server: {e:?}"))?;
+        .map_err(|e| format!("TLS 1.2 server: {e:?}"))?
+        .with_client_authenticator(verifier);
     if s.resume {
         let now = crate::common::now_unix_ms();
         server = server.with_resumption(Resumption12 {
@@ -230,7 +311,7 @@ fn build12(s: &Setup) -> Result<Server12, String> {
         });
         server.set_time(now);
     }
-    Ok(server)
+    Ok((server, seen))
 }
 
 /// Runs `listen`; the return value is the exit code.
@@ -306,7 +387,26 @@ fn run_inner(args: &Args, out: &Out) -> Result<i32, (i32, String)> {
         },
         cache: LockedCache12::new(64).handle(),
         ledger: LockedLedger::new(256).handle(),
+        client_auth: match (
+            args.flag("require-client-cert"),
+            args.flag("request-client-cert"),
+        ) {
+            (true, _) => Some(ClientAuthConfig::required()),
+            (false, true) => Some(ClientAuthConfig::optional()),
+            (false, false) => None,
+        },
+        client_pins: args
+            .value("client-pin")
+            .map(|t| csv(t).and_then(|v| v.iter().map(|p| crate::trust::parse_pin(p)).collect()))
+            .transpose()
+            .map_err(usage)?
+            .unwrap_or_default(),
     };
+    if args.value("client-pin").is_some() && setup.client_auth.is_none() {
+        return Err(usage(
+            "--client-pin needs --request-client-cert or --require-client-cert".into(),
+        ));
+    }
     let _ = &setup.cert_text;
     let timeout = Duration::from_secs(timeout_secs(args).map_err(usage)?);
     let bind = args.value("bind").unwrap_or("127.0.0.1");
@@ -397,16 +497,18 @@ fn serve(
         }
     };
     if use13 {
-        let engine = build13(setup)?;
-        talk(engine, stream, &buf, reply, timeout, out, peer)
+        let (engine, seen) = build13(setup)?;
+        talk(engine, &seen, stream, &buf, reply, timeout, out, peer)
     } else {
-        let engine = build12(setup)?;
-        talk(engine, stream, &buf, reply, timeout, out, peer)
+        let (engine, seen) = build12(setup)?;
+        talk(engine, &seen, stream, &buf, reply, timeout, out, peer)
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn talk<E: StreamEngine>(
     mut engine: E,
+    seen: &SeenClient,
     stream: TcpStream,
     first: &[u8],
     reply: Option<&[u8]>,
@@ -424,10 +526,15 @@ fn talk<E: StreamEngine>(
     }
     d.handshake(timeout)
         .map_err(|e| format!("handshake failed: {e}"))?;
+    let client = seen.lock().ok().and_then(|s| s.clone());
     out.info(&format!("  {peer}: handshake complete"));
+    if let Some(c) = &client {
+        out.info(&format!("  {peer}: client certificate {c}"));
+    }
     out.event(&Json::obj(vec![
         ("event", Json::str("handshake")),
         ("peer", Json::str(peer)),
+        ("client_certificate", Json::opt_str(client)),
     ]));
     let _ = names::hex;
     loop {
