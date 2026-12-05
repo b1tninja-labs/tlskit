@@ -1,0 +1,502 @@
+//! Tests added by the RFC 9846 conformance matrix (`docs/compliance/rfc9846.tsv`, `docs/compliance/README.md`).
+//!
+//! Two kinds of test live here:
+//!
+//! * live tests for the rows the matrix work closed (the TLS 1.3 client's ClientHello configuration rules of 4.3.3,
+//!   4.3.7, 4.3.8 and Appendix B.3.1, and the server's refusal of a PSK offer it cannot honour);
+//! * `#[ignore = "not implemented: ..."]` stubs, one per backlog row of `ROADMAP.md` (milestone M12), each the first
+//!   test of its row. A stub is filled in when its row is built and never deleted.
+#![allow(clippy::doc_markdown, clippy::too_many_lines)]
+
+use tlskit::auth::{Authenticator, ServerAuth, SignatureScheme, Verdict};
+use tlskit::record::{ContentType, Endpoint, HandshakeBuffer, Tls13Receiver, Tls13Suite};
+use tlskit::resume::{MemorySessionStore, Policy12, SessionStore};
+use tlskit::tls13::{
+    CipherSuite, Client, ClientExtension, ClientInputs, Config, Handshake, NamedGroup,
+    ResumeConfig, Server, ServerConfig, ServerInputs, Signer,
+};
+use tlskit::tls13_server_resume::{Resumption13, TicketKey};
+use tlskit::{Alert, Error};
+
+/// Refuses everything: these tests never reach the Certificate.
+struct Nobody;
+
+impl Authenticator for Nobody {
+    fn authenticate_server(&mut self, _: &ServerAuth<'_>) -> Verdict {
+        Verdict::Reject(Alert::BadCertificate)
+    }
+}
+
+fn inputs() -> ClientInputs {
+    ClientInputs {
+        random: [0x31; 32],
+        legacy_session_id: Vec::new(),
+        x25519_secret: Some([0x32; 32]),
+        p256_secret: Some([0x33; 32]),
+        p384_secret: Some([0x34; 48]),
+    }
+}
+
+fn config() -> Config {
+    Config {
+        server_name: Some("example.test".into()),
+        cipher_suites: vec![CipherSuite::AES_128_GCM_SHA256],
+        ..Config::default()
+    }
+}
+
+fn refused(cfg: Config) -> Option<&'static str> {
+    match Handshake::new(cfg, inputs(), Nobody) {
+        Err(Error::Invalid(why)) => Some(why),
+        Err(other) => panic!("wrong error {other:?}"),
+        Ok(_) => None,
+    }
+}
+
+/// RFC 9846 4.3.7: the `named_group_list` has no duplicate entry.
+#[test]
+fn client_refuses_duplicate_supported_groups() {
+    let mut cfg = config();
+    assert_eq!(refused(cfg.clone()), None, "the default list is fine");
+    cfg.supported_groups = vec![0x001d, 0x0017, 0x001d];
+    assert_eq!(refused(cfg), Some("duplicate supported group"));
+}
+
+/// RFC 9846 B.3.1.4 and 4.3.3 with B.3.1.3: groups and schemes in the `obsolete_RESERVED` ranges (and the MD5, SHA-224
+/// and DSA pairs among them) are never offered.
+#[test]
+fn client_refuses_obsolete_groups_and_schemes() {
+    // The edges of every group range: 0x0000, 0x0001 to 0x0016 (secp256k1 is 0x0016), 0x001a to 0x001c, 0xff01 and
+    // 0xff02. 0x0017 to 0x0019, 0x001d and 0x001e are live, and so is the FFDHE block.
+    for g in [0x0000, 0x0001, 0x0016, 0x001a, 0x001c, 0xff01, 0xff02] {
+        let mut cfg = config();
+        cfg.supported_groups = vec![0x001d, g];
+        assert_eq!(refused(cfg), Some("obsolete supported group"), "{g:#06x}");
+    }
+    for g in [0x0017, 0x0018, 0x0019, 0x001e, 0x0100, 0x0104, 0xfe00] {
+        let mut cfg = config();
+        cfg.supported_groups = vec![0x001d, g];
+        assert_eq!(refused(cfg), None, "{g:#06x}");
+    }
+    // The edges of every scheme range: MD5 (0x01xx), SHA-224 (0x03xx), DSA (0x0202, 0x0402, 0x0502, 0x0602) and the
+    // reserved ranges around them.
+    for s in [
+        0x0000, 0x0101, 0x0200, 0x0202, 0x0204, 0x0301, 0x0400, 0x0402, 0x0404, 0x0500, 0x0502,
+        0x0504, 0x0600, 0x0602, 0x0604, 0x06ff,
+    ] {
+        let mut cfg = config();
+        cfg.signature_algorithms = vec![0x0403, s];
+        assert_eq!(refused(cfg), Some("obsolete signature scheme"), "{s:#06x}");
+    }
+    for s in [
+        0x0201, 0x0203, 0x0401, 0x0403, 0x0501, 0x0503, 0x0601, 0x0603, 0x0700, 0x0804, 0x080b,
+        0x0807,
+    ] {
+        let mut cfg = config();
+        cfg.signature_algorithms = vec![s];
+        assert_eq!(refused(cfg), None, "{s:#06x}");
+    }
+}
+
+/// RFC 9846 4.3.3: a client that offers the legacy SHA-1 schemes lists them after every other scheme.
+#[test]
+fn client_refuses_sha1_schemes_listed_before_others() {
+    for list in [
+        vec![0x0201, 0x0403],
+        vec![0x0403, 0x0203, 0x0804],
+        vec![0x0201, 0x0203, 0x0804],
+    ] {
+        let mut cfg = config();
+        cfg.signature_algorithms = list;
+        assert_eq!(refused(cfg), Some("SHA-1 signature schemes must come last"));
+    }
+    for list in [
+        vec![0x0403, 0x0201],
+        vec![0x0403, 0x0201, 0x0203],
+        vec![0x0201],
+    ] {
+        let mut cfg = config();
+        cfg.signature_algorithms = list;
+        assert_eq!(refused(cfg), None);
+    }
+}
+
+/// RFC 9846 4.3.8: the key shares follow the order of `supported_groups`, though they may be a non-contiguous subset.
+#[test]
+fn client_refuses_key_shares_out_of_supported_groups_order() {
+    let x = NamedGroup::X25519;
+    let p = NamedGroup::SECP256R1;
+    let q = NamedGroup::SECP384R1;
+    let mut cfg = config();
+    cfg.supported_groups = vec![x.0, p.0, q.0];
+    cfg.key_share_groups = vec![p, x];
+    assert_eq!(
+        refused(cfg.clone()),
+        Some("key share groups are not in supported_groups order")
+    );
+    cfg.key_share_groups = vec![x, q];
+    assert_eq!(refused(cfg.clone()), None, "a subset in order is fine");
+    cfg.key_share_groups = vec![q, p];
+    assert_eq!(
+        refused(cfg.clone()),
+        Some("key share groups are not in supported_groups order")
+    );
+    cfg.key_share_groups = vec![x, p, q];
+    assert_eq!(refused(cfg), None);
+    // The extension list does not matter: the rule is about the shares.
+    let mut cfg = config();
+    cfg.extensions.retain(|e| *e != ClientExtension::Cookie);
+    assert_eq!(refused(cfg), None);
+}
+
+/// Accepts every certificate: these tests look at what the server does with a ClientHello, not at authentication.
+struct Anyone;
+
+impl Authenticator for Anyone {
+    fn authenticate_server(&mut self, _: &ServerAuth<'_>) -> Verdict {
+        Verdict::Accept
+    }
+}
+
+/// Signs nothing real; the peer is the crate's own client, which hands the signature to `Anyone`.
+struct Stub;
+
+impl Signer for Stub {
+    fn scheme(&self) -> SignatureScheme {
+        SignatureScheme::ECDSA_SECP256R1_SHA256
+    }
+    fn sign(&mut self, _: &[u8]) -> tlskit::Result<Vec<u8>> {
+        Ok(vec![0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01])
+    }
+}
+
+struct Counter(u8);
+
+impl tlskit::tls12::Random for Counter {
+    fn fill(&mut self, out: &mut [u8]) {
+        for b in out {
+            self.0 = self.0.wrapping_add(7);
+            *b = self.0;
+        }
+    }
+}
+
+const NAME: &str = "example.test";
+const T0: u64 = 1_000_000;
+
+fn resuming_server() -> Server<Stub> {
+    let mut s = Server::new(
+        ServerConfig {
+            cipher_suites: vec![CipherSuite::AES_128_GCM_SHA256],
+            groups: vec![NamedGroup::X25519],
+            certificate_chain: vec![vec![1, 2, 3, 4]],
+            ..ServerConfig::default()
+        },
+        ServerInputs {
+            random: [0x5a; 32],
+            x25519_secret: Some([0x21; 32]),
+            p256_secret: Some([0x22; 32]),
+            p384_secret: Some([0x23; 48]),
+        },
+        Stub,
+    )
+    .unwrap();
+    let mut r = Resumption13::new(TicketKey::new([9; 32]), Box::new(Counter(9)));
+    r.now_ms = T0 + 5_000;
+    s = s.with_resumption(r).unwrap();
+    s
+}
+
+fn ticket_client_config() -> Config {
+    let mut c = Config {
+        server_name: Some(NAME.into()),
+        cipher_suites: vec![CipherSuite::AES_128_GCM_SHA256],
+        key_share_groups: vec![NamedGroup::X25519],
+        ..Config::default()
+    };
+    c.extensions
+        .push(ClientExtension::PskKeyExchangeModes(vec![1]));
+    c
+}
+
+/// A store holding one ticket from a full handshake between the crate's own client and server.
+fn store_with_one_ticket() -> MemorySessionStore {
+    let mut store = MemorySessionStore::new(4, Policy12::default());
+    let mut c = Client::new_with_resumption(
+        ticket_client_config(),
+        inputs(),
+        Anyone,
+        ResumeConfig {
+            ticket: None,
+            now_ms: T0,
+            store_tickets: true,
+        },
+    )
+    .unwrap();
+    let mut s = resuming_server();
+    for _ in 0..30 {
+        let (co, so) = (c.take_output(), s.take_output());
+        if co.is_empty() && so.is_empty() {
+            break;
+        }
+        s.handle_input(&co).unwrap();
+        c.handle_input_at(&so, T0 + 5_000).unwrap();
+    }
+    assert!(c.is_connected() && s.is_connected() && !s.handshake().is_resumed());
+    assert_eq!(c.store_tickets(&mut store, T0), 1);
+    store
+}
+
+/// The first flight (one plaintext record) of a client that offers the stored ticket.
+fn psk_hello(store: &mut MemorySessionStore) -> Vec<u8> {
+    let ticket = store.take(NAME, T0 + 5_000).unwrap();
+    let mut c = Client::new_with_resumption(
+        ticket_client_config(),
+        inputs(),
+        Anyone,
+        ResumeConfig {
+            ticket: Some(ticket),
+            now_ms: T0 + 5_000,
+            store_tickets: false,
+        },
+    )
+    .unwrap();
+    c.take_output()
+}
+
+/// RFC 9846 4.2.1 and 4.3.9: a server that selects a PSK takes a mode the client listed. This server has only
+/// `psk_dhe_ke`, so a PSK offer whose `psk_key_exchange_modes` lists only `psk_ke` is declined and a full handshake
+/// follows (4.3.11: a PSK that cannot be used is ignored); the same offer with `psk_dhe_ke` listed is accepted (the
+/// control). The
+/// crate's client never lists `psk_ke` with a ticket, so the octet is patched in the record it wrote (the binder then
+/// no longer matches, which proves the server decided on the modes before it looked at the binder).
+#[test]
+fn server_declines_a_psk_offer_that_lists_only_psk_ke() {
+    let mut store = store_with_one_ticket();
+    let hello = psk_hello(&mut store);
+    let at = hello
+        .windows(6)
+        .position(|w| w == [0x00, 0x2d, 0x00, 0x02, 0x01, 0x01])
+        .expect("the psk_key_exchange_modes extension");
+    assert_eq!(
+        hello[at + 1..]
+            .windows(6)
+            .position(|w| w == [0x00, 0x2d, 0x00, 0x02, 0x01, 0x01]),
+        None,
+        "exactly one"
+    );
+    // Control: as written, the offer is accepted.
+    let mut s = resuming_server();
+    s.handle_input(&hello).unwrap();
+    assert!(s.handshake().is_resumed(), "the unpatched offer resumes");
+    // psk_ke only: no PSK is selected, the handshake carries on as a full one.
+    let mut patched = hello.clone();
+    patched[at + 5] = 0x00;
+    let mut s = resuming_server();
+    s.handle_input(&patched).unwrap();
+    assert!(
+        !s.handshake().is_resumed(),
+        "psk_ke is not offered by this server"
+    );
+}
+
+/// Reads one direction's octets with the crate's own receiver, switching keys where the handshake does, and returns
+/// the handshake message types in order, the application data and the number of alerts. The receiver already refuses
+/// an empty Handshake or Alert record and a plaintext record after keys are installed; this reader adds that every
+/// message that precedes a key change (ClientHello, ServerHello, Finished, KeyUpdate) ends on a record boundary and
+/// that an Alert record holds exactly one alert (RFC 9846 5.1, 5.4).
+fn read_stream(
+    stream: &[u8],
+    endpoint: Endpoint,
+    handshake_secret: &[u8],
+    application_secret: &[u8],
+) -> (Vec<u8>, Vec<u8>, usize) {
+    let mut rx = Tls13Receiver::new();
+    rx.set_endpoint(endpoint);
+    rx.set_compat_ccs_allowed(true);
+    let mut buf = HandshakeBuffer::new();
+    let mut finished_seen = false;
+    let (mut types, mut data, mut alerts) = (Vec::new(), Vec::new(), 0);
+    let mut at = 0;
+    while at < stream.len() {
+        let (rec, used) = rx.read(&stream[at..]).expect("a well-formed record");
+        at += used;
+        let Some(rec) = rec else { continue };
+        match rec.content_type {
+            ContentType::Handshake => {
+                buf.push(&rec.data).unwrap();
+                while let Some(m) = buf.next_message().unwrap() {
+                    types.push(m.msg_type);
+                    match m.msg_type {
+                        // ClientHello, ServerHello: the next record is under the handshake keys.
+                        1 | 2 => {
+                            assert!(buf.is_aligned(), "a hello ends its record");
+                            rx.install(Tls13Suite::Aes128GcmSha256, handshake_secret)
+                                .unwrap();
+                        }
+                        // Finished: the next record is under the application keys.
+                        20 if !finished_seen => {
+                            finished_seen = true;
+                            assert!(buf.is_aligned(), "the first Finished ends its record");
+                            rx.install(Tls13Suite::Aes128GcmSha256, application_secret)
+                                .unwrap();
+                        }
+                        // KeyUpdate: the next record is under the next generation.
+                        24 => {
+                            assert!(buf.is_aligned(), "a KeyUpdate ends its record");
+                            rx.key_update().unwrap();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            ContentType::Alert => {
+                assert_eq!(rec.data.len(), 2, "one alert per record");
+                alerts += 1;
+            }
+            ContentType::ApplicationData => data.extend_from_slice(&rec.data),
+            ContentType::ChangeCipherSpec => panic!("the receiver drops the dummy record"),
+        }
+    }
+    assert!(buf.is_aligned(), "no message is left half sent");
+    (types, data, alerts)
+}
+
+/// RFC 9846 5.1 and 5.4, the sending side: everything two engines write in a full handshake that issues tickets, a
+/// KeyUpdate that asks for an answer, application data and a closure is read back by the receiver (which refuses a
+/// zero-length Handshake or Alert record), the messages that precede a key change end their records, and every Alert
+/// record holds one alert. Nothing in the stream is read until the end, so a record that the receiver would not take
+/// is a failure of the sender.
+#[test]
+fn what_the_engines_write_is_aligned_never_empty_and_one_alert_per_record() {
+    let mut c = Client::new_with_resumption(
+        ticket_client_config(),
+        inputs(),
+        Anyone,
+        ResumeConfig {
+            ticket: None,
+            now_ms: T0,
+            store_tickets: true,
+        },
+    )
+    .unwrap();
+    let mut s = resuming_server();
+    let (mut c2s, mut s2c) = (Vec::new(), Vec::new());
+    let mut pump = |c: &mut Client<Anyone>, s: &mut Server<Stub>| {
+        for _ in 0..30 {
+            let (co, so) = (c.take_output(), s.take_output());
+            if co.is_empty() && so.is_empty() {
+                return;
+            }
+            c2s.extend_from_slice(&co);
+            s2c.extend_from_slice(&so);
+            s.handle_input(&co).unwrap();
+            c.handle_input_at(&so, T0 + 5_000).unwrap();
+        }
+        panic!("the two sides never went quiet");
+    };
+    pump(&mut c, &mut s);
+    assert!(c.is_connected() && s.is_connected());
+    let secret = |v: Option<&[u8]>| v.expect("a secret").to_vec();
+    let cs = c.handshake().secrets();
+    let (chs, shs) = (
+        secret(cs.client_handshake_traffic_secret()),
+        secret(cs.server_handshake_traffic_secret()),
+    );
+    let (cap, sap) = (
+        secret(cs.client_application_traffic_secret()),
+        secret(cs.server_application_traffic_secret()),
+    );
+    // A KeyUpdate that asks for an answer, data both ways, then both close.
+    c.key_update(true).unwrap();
+    pump(&mut c, &mut s);
+    c.send_application_data(b"ping").unwrap();
+    s.send_application_data(b"pong").unwrap();
+    pump(&mut c, &mut s);
+    c.close();
+    s.close();
+    pump(&mut c, &mut s);
+
+    let (types, data, alerts) = read_stream(&c2s, Endpoint::Server, &chs, &cap);
+    assert_eq!(
+        types,
+        [1, 20, 24],
+        "ClientHello, Finished and the KeyUpdate that asks for an answer"
+    );
+    assert_eq!(data, b"ping");
+    assert_eq!(alerts, 1, "close_notify");
+    let (types, data, alerts) = read_stream(&s2c, Endpoint::Client, &shs, &sap);
+    // ServerHello, EncryptedExtensions, Certificate, CertificateVerify, Finished, the ticket, the answer to the
+    // client's KeyUpdate request (a KeyUpdate that asks for nothing).
+    assert_eq!(types, [2, 8, 11, 15, 20, 4, 24]);
+    assert_eq!(data, b"pong");
+    assert_eq!(alerts, 1, "close_notify");
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Stubs, one per backlog row of ROADMAP.md (M12). Each is the first test of its row and is filled in, never deleted,
+// when the row is built.
+
+#[test]
+#[ignore = "not implemented: client certificate authentication (Certificate, CertificateVerify, oid_filters, status_request answers) answering a CertificateRequest; ROADMAP row M12 client authentication"]
+fn client_authentication_not_implemented() {
+    unimplemented!(
+        "client certificates are never sent: the client answers a CertificateRequest with an empty Certificate"
+    );
+}
+
+#[test]
+#[ignore = "not implemented: post-handshake authentication (post_handshake_auth offered, a late CertificateRequest answered, the server requesting); ROADMAP row M12 post-handshake authentication"]
+fn post_handshake_authentication_not_implemented() {
+    unimplemented!(
+        "post_handshake_auth is never offered and a late CertificateRequest is unexpected_message"
+    );
+}
+
+#[test]
+#[ignore = "not implemented: 0-RTT early data in both roles with the anti-replay store of RFC 9846 section 8 and the early exporter; ROADMAP row M12 0-RTT"]
+fn zero_rtt_not_implemented() {
+    unimplemented!("early data is never offered or accepted (decision D5)");
+}
+
+#[test]
+#[ignore = "not implemented: externally provisioned PSKs and psk_ke (PSK-only) key establishment; ROADMAP row M12 external PSKs"]
+fn external_psk_not_implemented() {
+    unimplemented!("only ticket PSKs with psk_dhe_ke exist");
+}
+
+#[test]
+#[ignore = "not implemented: the RawPublicKey certificate type and the client_certificate_type and server_certificate_type extensions; ROADMAP row M12 raw public keys"]
+fn raw_public_key_not_implemented() {
+    unimplemented!("only X.509 certificate chains are exchanged");
+}
+
+#[test]
+#[ignore = "not implemented: signature_algorithms_cert, sent and interpreted; ROADMAP row M12 signature_algorithms_cert"]
+fn signature_algorithms_cert_is_not_interpreted() {
+    unimplemented!("signature_algorithms_cert is neither sent nor read");
+}
+
+#[test]
+#[ignore = "not implemented: OCSP stapling (status_request in a CertificateEntry) in both roles; ROADMAP row M12 certificate status"]
+fn certificate_status_not_implemented() {
+    unimplemented!("status_request is never offered and an answer is unsupported_extension");
+}
+
+#[test]
+#[ignore = "not implemented: a server that requires the server_name extension and answers its absence with missing_extension; ROADMAP row M12 required server name"]
+fn server_cannot_require_server_name() {
+    unimplemented!("ServerConfig has no switch that requires server_name");
+}
+
+#[test]
+#[ignore = "not implemented: finite-field groups (ffdhe2048 to ffdhe8192) and secp521r1 key exchange; ROADMAP row M12 more groups"]
+fn finite_field_groups_not_implemented() {
+    unimplemented!("only x25519, secp256r1 and secp384r1 can be negotiated");
+}
+
+#[test]
+#[ignore = "not implemented: one server that negotiates TLS 1.3 or TLS 1.2 from supported_versions, with the downgrade sentinel and protocol_version rules of RFC 9846 4.3.1 and Appendix E.2; ROADMAP row M12 combined server"]
+fn combined_server_negotiation_not_implemented() {
+    unimplemented!("tls13::Server is TLS 1.3 only and tls12_server::Server is TLS 1.2 only");
+}

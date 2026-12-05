@@ -325,3 +325,8 @@ Rewrite as an adapter (`derslim`, 2026-12-04): the PEM, base64, key-structure, c
 `pemkit` and `x509kit`, which record their own sources (`pemkit/docs/sources.md`, `x509kit/docs/sources.md`); they were not re-read here. Re-read
 for the adapter's own checks: RFC 5915 §3 (scalar length, `publicKey` a convenience) and its verified erratum 3962 (no effect), RFC 5480 §2.2
 (compressed form optional, hybrid forbidden, any other first octet rejected), RFC 8017 A.1.1 (`RSAPublicKey`).
+
+RFC 9846 conformance matrix (`compliance`, 2026-12-05), through `rfc_info`, `rfc_errata` and `rfc_read`: RFC 9846 (PROPOSED STANDARD, 2026-07, current) sections 1 to 9 and 11 and Appendix B to F with 
+`view=normative` (every paragraph that has a BCP 14 keyword), the plain text of §9.2, Appendix B.3.1.3, B.3.1.4, D and E.1, and the errata list (one verified, eid 9040 on 
+Appendix E.2, applied). Not read: the plain text of §4.1 to §8 outside the paragraphs above (the earlier `review13` pass read §4.3, §4.5.2 and §7), RFC 7250, RFC 6066, 
+RFC 6960, RFC 7919, RFC 9963. The matrix is `docs/compliance/rfc9846.tsv`; `docs/notes/compliance-rfc9846.md` has the details.

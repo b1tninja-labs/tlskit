@@ -124,7 +124,21 @@ fn trace_config(session_ticket: bool, hrr: bool, compat: bool) -> Config {
     }
     ext.push(ClientExtension::KeyShare);
     ext.push(ClientExtension::SupportedVersions);
-    ext.push(ClientExtension::SignatureAlgorithms);
+    // The published list has DSA pairs in it, which `Config::signature_algorithms` refuses (RFC 9846 4.3.3), so the
+    // extension goes out as raw octets; the Config list below is the part of it the engine may use.
+    let mut sigalgs = vec![];
+    sigalgs.extend_from_slice(
+        &u16::try_from(TRACE_SIGALGS.len() * 2)
+            .unwrap()
+            .to_be_bytes(),
+    );
+    for s in TRACE_SIGALGS {
+        sigalgs.extend_from_slice(&s.to_be_bytes());
+    }
+    ext.push(ClientExtension::Raw {
+        typ: 13,
+        data: sigalgs,
+    });
     ext.push(ClientExtension::Cookie);
     ext.push(ClientExtension::PskKeyExchangeModes(vec![1]));
     ext.push(ClientExtension::Raw {
@@ -147,7 +161,11 @@ fn trace_config(session_ticket: bool, hrr: bool, compat: bool) -> Config {
             GROUPS.to_vec()
         },
         key_share_groups: vec![NamedGroup::X25519],
-        signature_algorithms: TRACE_SIGALGS.to_vec(),
+        signature_algorithms: TRACE_SIGALGS
+            .iter()
+            .copied()
+            .filter(|s| ![0x0402, 0x0502, 0x0602, 0x0202, 0x0203].contains(s))
+            .collect(),
         extensions: ext,
         compatibility_mode: compat,
         ..Config::default()
