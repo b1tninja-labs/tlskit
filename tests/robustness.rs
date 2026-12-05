@@ -488,6 +488,7 @@ fn tls12_hello_encoder(rng: &mut Xs) {
         groups: &groups,
         signature_schemes: &schemes,
         offer_tls13: rng.below(2) == 0,
+        fallback_scsv: rng.below(2) == 0,
     };
     if let Ok(m) = tls12_msg::encode_client_hello(&p) {
         assert!(m.len() >= 4 && m.len() < 1 << 20);

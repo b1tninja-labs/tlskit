@@ -1119,6 +1119,18 @@ impl ServerHandshake {
                 }
             }
         }
+        // RFC 7919 section 4: a client that offers a finite-field group (a code point from 256 to 511, known or not)
+        // and gets no suite it proposed is told insufficient_security. No finite-field suite is ever selected (D9).
+        let ffdhe_offered = h
+            .groups
+            .as_deref()
+            .is_some_and(|g| g.iter().any(|c| (256..=511).contains(c)));
+        if ffdhe_offered {
+            return fail(
+                Alert::InsufficientSecurity,
+                "no acceptable cipher suite for a client that offered finite-field groups",
+            );
+        }
         fail(Alert::HandshakeFailure, "no acceptable cipher suite")
     }
 
@@ -1172,6 +1184,23 @@ impl ServerHandshake {
             if self.dtls.is_none() && !v.contains(&msg::TLS12_VERSION) {
                 return fail(Alert::ProtocolVersion, "client does not offer TLS 1.2");
             }
+        }
+        // RFC 7507 section 3: a client that signals a fallback retry, to a version below the highest this server
+        // supports, is refused. Only a TLS 1.3 capable TLS server has a higher version than the one it serves here (DTLS
+        // 1.2 is the only DTLS version, and a server without TLS 1.3 tops out at 1.2, which `too_low` already covers).
+        if self.dtls.is_none()
+            && self.policy.tls13
+            && h.suites.contains(&msg::TLS_FALLBACK_SCSV)
+            && h.version < msg::TLS13_VERSION
+            && !h
+                .versions
+                .as_ref()
+                .is_some_and(|v| v.contains(&msg::TLS13_VERSION))
+        {
+            return fail(
+                Alert::InappropriateFallback,
+                "TLS_FALLBACK_SCSV below the server's highest version",
+            );
         }
         if !h.compression.contains(&0) {
             return fail(

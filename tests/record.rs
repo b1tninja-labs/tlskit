@@ -2798,3 +2798,38 @@ fn tls13_rejected_early_data_is_not_skipped_without_the_offer() {
         Err(Error::Alert(Alert::UnexpectedMessage))
     );
 }
+
+/// RFC 5246 section 6.1: the sequence number starts at zero when the keys become current, counts one per record, is
+/// part of what the receiver authenticates (a replayed or reordered record fails), and does not wrap: the sender
+/// refuses the record after the last number and appends nothing.
+#[test]
+fn tls12_sequence_numbers_start_at_zero_count_per_record_and_never_wrap() {
+    let (mut tx, mut rx, _) = tls12_pair(Tls12Protection::AesGcm128);
+    assert_eq!(tx.next_sequence(), 0);
+    let mut first = Vec::new();
+    tx.write(ContentType::ApplicationData, b"one", &mut first)
+        .unwrap();
+    let mut second = Vec::new();
+    tx.write(ContentType::ApplicationData, b"two", &mut second)
+        .unwrap();
+    assert_eq!(tx.next_sequence(), 2);
+    assert_eq!(rx.next_sequence(), 0);
+    assert_eq!(read_all(&mut rx, &first)[0].1, b"one");
+    assert_eq!(read_all(&mut rx, &second)[0].1, b"two");
+    assert_eq!(rx.next_sequence(), 2);
+    // The first record again: the receiver now expects number 2, so it fails to authenticate.
+    assert_eq!(rx.read(&first).unwrap_err(), BAD_MAC);
+    // The last number is usable once; the next record would wrap, so nothing is produced.
+    let (mut tx, _rx, _) = tls12_pair(Tls12Protection::AesGcm128);
+    tx.fast_forward_sequence(u64::MAX - 1).unwrap();
+    let mut wire = Vec::new();
+    tx.write(ContentType::ApplicationData, b"last", &mut wire)
+        .unwrap();
+    assert_eq!(tx.next_sequence(), u64::MAX);
+    let n = wire.len();
+    assert!(matches!(
+        tx.write(ContentType::ApplicationData, b"one too many", &mut wire),
+        Err(Error::TooLong(_))
+    ));
+    assert_eq!(wire.len(), n, "nothing is appended");
+}

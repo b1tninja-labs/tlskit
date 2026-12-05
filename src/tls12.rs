@@ -139,6 +139,7 @@ pub struct Offered {
 
 /// What the client offers and requires.
 #[derive(Clone, Debug)]
+#[allow(clippy::struct_excessive_bools)] // independent switches of the caller, each read in one place
 pub struct Config {
     /// The host name for `server_name` and for [`ServerAuth::server_name`]; `None` sends no extension.
     pub server_name: Option<String>,
@@ -159,6 +160,10 @@ pub struct Config {
     /// The client is also TLS 1.3 capable: send `supported_versions` and enforce the downgrade sentinel
     /// (RFC 9846 section 4.2.3). Default `false`.
     pub tls13_capable: bool,
+    /// Add `TLS_FALLBACK_SCSV` after the other suites (RFC 7507 section 4: SHOULD, for a hello that retries at a
+    /// lower version after a failed attempt at a higher one). The library keeps no record of earlier attempts, so
+    /// the caller that retries sets it. Refused together with a resumption, which the RFC forbids. Default `false`.
+    pub fallback_scsv: bool,
 }
 
 impl Default for Config {
@@ -190,6 +195,7 @@ impl Default for Config {
             allow_rsa_key_transport: false,
             require_extended_master_secret: true,
             tls13_capable: false,
+            fallback_scsv: false,
         }
     }
 }
@@ -537,6 +543,10 @@ impl Handshake {
         {
             return Err(Error::Invalid("signature scheme this client would refuse"));
         }
+        // RFC 7507 section 4: a client that resumes a session at the version it negotiated MUST NOT send the SCSV.
+        if config.fallback_scsv && resume.as_ref().is_some_and(Resume12::holds_session) {
+            return Err(Error::Invalid("TLS_FALLBACK_SCSV with a resumption"));
+        }
         let mut client_random = [0u8; 32];
         rng.fill(&mut client_random);
         let hello = msg::encode_client_hello(&ClientHelloParams {
@@ -547,6 +557,7 @@ impl Handshake {
             groups: &config.groups,
             signature_schemes: &config.signature_schemes,
             offer_tls13: config.tls13_capable,
+            fallback_scsv: config.fallback_scsv,
         })?;
         let (hello, session_id, resume) = resume12::start(
             resume,

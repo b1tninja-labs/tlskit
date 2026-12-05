@@ -123,6 +123,12 @@ impl Resume12 {
         self
     }
 
+    /// Whether a cached session is held to be offered (the connection may resume), as against a fresh connection
+    /// that only asks for a ticket.
+    pub(crate) const fn holds_session(&self) -> bool {
+        self.session.is_some()
+    }
+
     /// Looks `server_name` up in `store` at `now_ms`.
     #[must_use]
     pub fn from_store(

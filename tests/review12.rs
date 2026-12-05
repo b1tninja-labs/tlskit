@@ -3246,3 +3246,345 @@ fn server_resumption_ems_rules() {
     assert!(failed);
     assert!(plain_alerts(&out).contains(&(2, Alert::HandshakeFailure.to_u8())));
 }
+
+// =====================================================================================================================
+// The RFC 5246 conformance matrix (docs/compliance/rfc5246.tsv): rows added with it
+// =====================================================================================================================
+
+/// RFC 7507 section 3: `TLS_FALLBACK_SCSV` in a hello whose version is below the server's highest supported version is
+/// a fatal `inappropriate_fallback`, in a record of the client's version (RFC 7507 section 3, first bullet).
+#[test]
+fn server_refuses_a_fallback_signal_below_its_highest_version() {
+    const SCSV: u16 = 0x5600;
+    let hello = |suites: &[u16], extra: Option<Vec<u8>>| {
+        let mut e = good_client_exts();
+        e.extend(extra);
+        ch_msg(0x0303, &crandom(), &[], suites, &[0], Some(&e))
+    };
+    let both = ext(43, &v8(&[3, 4, 3, 3]));
+    let only12 = ext(43, &v8(&[3, 3]));
+    // A server that also speaks TLS 1.3: a TLS 1.2 hello carrying the signal is a retry at a lower version.
+    for (why, suites, extra) in [
+        ("signal last", vec![0xc02b, SCSV], None),
+        ("signal first", vec![SCSV, 0xc02b], None),
+        ("signal alone", vec![SCSV], None),
+        (
+            "supported_versions without 1.3",
+            vec![0xc02b, SCSV],
+            Some(only12.clone()),
+        ),
+    ] {
+        let (mut s, _) = server_with(|c| c.tls13_capable = true);
+        let (failed, out) = send_ch(&mut s, &hello(&suites, extra));
+        assert!(failed, "{why}: must be refused");
+        assert_eq!(
+            plain_alerts(&out),
+            vec![(2, Alert::InappropriateFallback.to_u8())],
+            "{why}"
+        );
+        assert_eq!(parse_records(&out)[0].1, 0x0303, "{why}: record version");
+    }
+    // The same hello without the signal, or with TLS 1.3 offered next to it, is served.
+    for (why, suites, extra) in [
+        ("no signal", vec![0xc02b], None),
+        ("1.3 offered", vec![0xc02b, SCSV], Some(both)),
+    ] {
+        let (mut s, _) = server_with(|c| c.tls13_capable = true);
+        let (failed, out) = send_ch(&mut s, &hello(&suites, extra));
+        assert!(!failed, "{why}: {:?}", plain_alerts(&out));
+    }
+    // A server that tops out at TLS 1.2 has nothing higher to protect: the signal is ignored, and it is never selected.
+    let (mut s, _) = server_with(|_| {});
+    let (failed, out) = send_ch(&mut s, &hello(&[SCSV, 0xc02b], None));
+    assert!(!failed);
+    let m = split_hs(&parse_records(&out)[0].2);
+    assert_eq!(&m[0].1[35..37], &[0xc0, 0x2b], "the signal is not a suite");
+    server_refuses(
+        hello(&[SCSV], None),
+        Some(Alert::HandshakeFailure),
+        "the signal alone",
+    );
+}
+
+/// RFC 7507 section 4: the client adds the signal last and only when asked; a resumption never carries it.
+#[test]
+fn client_adds_the_fallback_signal_last_and_only_on_request() {
+    let suites_of = |cfg: Config| -> Vec<u16> {
+        let (_c, out) = new_client(cfg, Auth(Default::default()));
+        let m = extract_client_hello(&out);
+        let b = &m[4..];
+        let n = u16::from_be_bytes([b[35], b[36]]) as usize;
+        b[37..37 + n]
+            .chunks(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect()
+    };
+    let plain = suites_of(default_cfg());
+    assert!(!plain.contains(&0x5600), "off by default: {plain:04x?}");
+    for cfg in [default_cfg(), default_cfg().with_rsa_key_transport()] {
+        let base = suites_of(cfg.clone());
+        let mut on = cfg;
+        on.fallback_scsv = true;
+        let with = suites_of(on);
+        assert_eq!(with.last(), Some(&0x5600), "after every suite");
+        assert_eq!(
+            &with[..with.len() - 1],
+            &base[..],
+            "the suites are as before"
+        );
+    }
+    // A resumption at the negotiated version never carries it (the cached session is offered): refused.
+    let sess = Session12::new(
+        &stream(6000, 32),
+        &stream(5000, 48),
+        0xc02b,
+        true,
+        "example.com",
+        0,
+    )
+    .unwrap();
+    let r = tlskit::tls12::Resume12::new(Policy12::default(), 1000).with_session(sess);
+    let mut cfg = default_cfg();
+    cfg.fallback_scsv = true;
+    assert!(
+        Client::new_resuming(cfg.clone(), Box::new(Rng(0)), Auth(Default::default()), r).is_err()
+    );
+    // A connection that only asks for a ticket is not a resumption.
+    let r = tlskit::tls12::Resume12::new(Policy12::default(), 1000);
+    assert!(Client::new_resuming(cfg, Box::new(Rng(0)), Auth(Default::default()), r).is_ok());
+    // The server's answer is a fatal alert the engine reports as such.
+    let (mut c, _) = new_client(default_cfg(), Auth(Default::default()));
+    let e = c.handle_input(&rec(21, 0x0303, &[2, Alert::InappropriateFallback.to_u8()]));
+    assert_eq!(e, Err(tlskit::Error::Alert(Alert::InappropriateFallback)));
+}
+
+/// Suites that RFC 5246 appendix A.5, RFC 7465, RFC 10015 and RFC 7919 forbid, named by the code points those
+/// documents give, plus the two signalling values.
+const FORBIDDEN_SUITES: &[(u16, &str)] = &[
+    (0x0000, "NULL_WITH_NULL_NULL"),
+    (0x0001, "RSA_WITH_NULL_MD5"),
+    (0x0002, "RSA_WITH_NULL_SHA"),
+    (0x003b, "RSA_WITH_NULL_SHA256"),
+    (0x0004, "RSA_WITH_RC4_128_MD5"),
+    (0x0005, "RSA_WITH_RC4_128_SHA"),
+    (0xc002, "ECDH_ECDSA_WITH_RC4_128_SHA"),
+    (0xc007, "ECDHE_ECDSA_WITH_RC4_128_SHA"),
+    (0xc00c, "ECDH_RSA_WITH_RC4_128_SHA"),
+    (0xc011, "ECDHE_RSA_WITH_RC4_128_SHA"),
+    (0x000a, "RSA_WITH_3DES_EDE_CBC_SHA"),
+    (0x002f, "RSA_WITH_AES_128_CBC_SHA"),
+    (0x0035, "RSA_WITH_AES_256_CBC_SHA"),
+    (0x003c, "RSA_WITH_AES_128_CBC_SHA256"),
+    (0x003d, "RSA_WITH_AES_256_CBC_SHA256"),
+    (0x0018, "DH_anon_WITH_RC4_128_MD5"),
+    (0x001b, "DH_anon_WITH_3DES_EDE_CBC_SHA"),
+    (0x0034, "DH_anon_WITH_AES_128_CBC_SHA"),
+    (0x003a, "DH_anon_WITH_AES_256_CBC_SHA"),
+    (0x006c, "DH_anon_WITH_AES_128_CBC_SHA256"),
+    (0x006d, "DH_anon_WITH_AES_256_CBC_SHA256"),
+    (0x00a6, "DH_anon_WITH_AES_128_GCM_SHA256"),
+    (0xc016, "ECDH_anon_WITH_RC4_128_SHA"),
+    (0xc018, "ECDH_anon_WITH_AES_128_CBC_SHA"),
+    (0x0013, "DHE_DSS_WITH_3DES_EDE_CBC_SHA"),
+    (0x0016, "DHE_RSA_WITH_3DES_EDE_CBC_SHA"),
+    (0x0032, "DHE_DSS_WITH_AES_128_CBC_SHA"),
+    (0x0033, "DHE_RSA_WITH_AES_128_CBC_SHA"),
+    (0x0038, "DHE_DSS_WITH_AES_256_CBC_SHA"),
+    (0x0039, "DHE_RSA_WITH_AES_256_CBC_SHA"),
+    (0x0040, "DHE_DSS_WITH_AES_128_CBC_SHA256"),
+    (0x0067, "DHE_RSA_WITH_AES_128_CBC_SHA256"),
+    (0x006a, "DHE_DSS_WITH_AES_256_CBC_SHA256"),
+    (0x006b, "DHE_RSA_WITH_AES_256_CBC_SHA256"),
+    (0x009e, "DHE_RSA_WITH_AES_128_GCM_SHA256"),
+    (0x000d, "DH_DSS_WITH_3DES_EDE_CBC_SHA"),
+    (0x0010, "DH_RSA_WITH_3DES_EDE_CBC_SHA"),
+    (0x0030, "DH_DSS_WITH_AES_128_CBC_SHA"),
+    (0x0031, "DH_RSA_WITH_AES_128_CBC_SHA"),
+    (0x0036, "DH_DSS_WITH_AES_256_CBC_SHA"),
+    (0x0037, "DH_RSA_WITH_AES_256_CBC_SHA"),
+    (0x003e, "DH_DSS_WITH_AES_128_CBC_SHA256"),
+    (0x003f, "DH_RSA_WITH_AES_128_CBC_SHA256"),
+    (0x0068, "DH_DSS_WITH_AES_256_CBC_SHA256"),
+    (0x0069, "DH_RSA_WITH_AES_256_CBC_SHA256"),
+    (0x00a0, "DH_RSA_WITH_AES_128_GCM_SHA256"),
+    (0xc025, "ECDH_ECDSA_WITH_AES_128_CBC_SHA256"),
+    (0xc02d, "ECDH_ECDSA_WITH_AES_128_GCM_SHA256"),
+    (0xc031, "ECDH_RSA_WITH_AES_128_GCM_SHA256"),
+    (0x5600, "TLS_FALLBACK_SCSV (RFC 7507 section 2)"),
+    (
+        0x00ff,
+        "TLS_EMPTY_RENEGOTIATION_INFO_SCSV (RFC 5746 section 3.3)",
+    ),
+];
+
+/// RFC 5246 appendix A.5 (NULL, anonymous), RFC 7465 (RC4), RFC 10015 sections 2 and 3 (static and ephemeral
+/// finite-field DH, static ECDH) and RFC 7919 section 4: none is ever offered, selected or configured; a peer that
+/// offers only these is refused; a signalling value is never a suite.
+#[test]
+fn null_anonymous_rc4_and_finite_field_suites_are_never_offered_or_selected() {
+    use tlskit::tls12_msg::CipherSuite;
+    // Offered by the client: not in the default list, and not in the list with every opt-in switched on.
+    let all_optins = |mut c: Config| {
+        c = c.with_rsa_key_transport();
+        c
+    };
+    for cfg in [default_cfg(), all_optins(default_cfg())] {
+        let (_c, out) = new_client(cfg, Auth(Default::default()));
+        let m = extract_client_hello(&out);
+        let b = &m[4..];
+        let n = u16::from_be_bytes([b[35], b[36]]) as usize;
+        for c in b[37..37 + n].chunks(2) {
+            let code = u16::from_be_bytes([c[0], c[1]]);
+            assert!(
+                !FORBIDDEN_SUITES.iter().any(|(f, _)| *f == code),
+                "the client offers {code:04x}"
+            );
+        }
+    }
+    for &(code, name) in FORBIDDEN_SUITES {
+        // A client configuration cannot name it (the table of suites the engine implements has no such entry).
+        let mut cfg = default_cfg();
+        cfg.cipher_suites = vec![CipherSuite(code)];
+        assert!(
+            Client::new(cfg, Box::new(Rng(0)), Auth(Default::default())).is_err(),
+            "{name}: client configuration"
+        );
+        // A server configuration cannot name it either.
+        let mut sc = ServerConfig::new(creds(&Default::default()));
+        sc.cipher_suites.push(CipherSuite(code));
+        assert!(
+            Server::new(sc, Box::new(Rng(0))).is_err(),
+            "{name}: server configuration"
+        );
+        // A ServerHello that selects it is refused: it was never offered.
+        assert_refused(
+            vec![sh(code, &good_exts())],
+            Some(Alert::IllegalParameter),
+            name,
+        );
+        // A hello that offers only it is refused; one that offers it next to a good suite is served with the good one.
+        server_refuses(
+            ch_msg(
+                0x0303,
+                &crandom(),
+                &[],
+                &[code],
+                &[0],
+                Some(&good_client_exts()),
+            ),
+            Some(Alert::HandshakeFailure),
+            name,
+        );
+        let (mut s, _) = server_with(|_| {});
+        let (failed, out) = send_ch(
+            &mut s,
+            &ch_msg(
+                0x0303,
+                &crandom(),
+                &[],
+                &[code, 0xc02b],
+                &[0],
+                Some(&good_client_exts()),
+            ),
+        );
+        assert!(!failed, "{name}: {:?}", plain_alerts(&out));
+        let m = split_hs(&parse_records(&out)[0].2);
+        assert_eq!(
+            &m[0].1[35..37],
+            &[0xc0, 0x2b],
+            "{name}: the good suite is chosen"
+        );
+    }
+}
+
+/// RFC 7685 section 3 (the server MUST NOT echo the padding extension) and the RFC 6066 extensions this server does
+/// not implement (types read from RFC 6066 section 1.1): each is ignored and none is answered.
+#[test]
+fn extensions_the_server_does_not_implement_are_ignored_and_never_echoed() {
+    for (name, e) in [
+        ("padding(21), zero filled", ext(21, &[0; 40])),
+        ("padding(21), empty", ext(21, &[])),
+        ("max_fragment_length(1)", ext(1, &[1])),
+        ("client_certificate_url(2)", ext(2, &[])),
+        ("trusted_ca_keys(3)", ext(3, &v16(&[]))),
+        ("truncated_hmac(4)", ext(4, &[])),
+        ("status_request(5)", ext(5, &[1, 0, 0, 0, 0])),
+    ] {
+        let mut exts = good_client_exts();
+        exts.push(e);
+        let ch = ch_msg(0x0303, &crandom(), &[], &[0xc02b], &[0], Some(&exts));
+        let f = server_full(ch, true, |_| {});
+        let mut types: Vec<u16> = f.exts.iter().map(|(t, _)| *t).collect();
+        types.sort();
+        assert_eq!(types, vec![0x000b, 0x0017, 0xff01], "{name}");
+    }
+}
+
+/// RFC 7919 section 4: a client that lists a finite-field group (code points 256 to 511, even an unknown one) and
+/// proposes no suite the server accepts is told `insufficient_security`; no finite-field suite is ever selected, so a
+/// finite-field suite next to a usable one is skipped, and without such a group the alert stays `handshake_failure`.
+#[test]
+fn a_client_offering_finite_field_groups_and_no_usable_suite_gets_insufficient_security() {
+    let with_groups = |g: &[u16]| {
+        let mut e = good_client_exts();
+        e[3] = x_groups(g);
+        e
+    };
+    for (why, groups, want) in [
+        ("ffdhe2048", vec![0x0100], Alert::InsufficientSecurity),
+        (
+            "the top of the range",
+            vec![0x001d, 0x01ff],
+            Alert::InsufficientSecurity,
+        ),
+        (
+            "an unknown code in the range",
+            vec![0x0101, 0x0017],
+            Alert::InsufficientSecurity,
+        ),
+        (
+            "just below the range",
+            vec![0x00ff],
+            Alert::HandshakeFailure,
+        ),
+        (
+            "just above the range",
+            vec![0x0200],
+            Alert::HandshakeFailure,
+        ),
+        (
+            "elliptic curves only",
+            vec![0x001d],
+            Alert::HandshakeFailure,
+        ),
+    ] {
+        server_refuses(
+            ch_msg(
+                0x0303,
+                &crandom(),
+                &[],
+                &[0x009e, 0x0033],
+                &[0],
+                Some(&with_groups(&groups)),
+            ),
+            Some(want),
+            why,
+        );
+    }
+    // A usable suite and group next to the finite-field ones is served, with the usable suite.
+    let (mut s, _) = server_with(|_| {});
+    let (failed, out) = send_ch(
+        &mut s,
+        &ch_msg(
+            0x0303,
+            &crandom(),
+            &[],
+            &[0x009e, 0xc02b],
+            &[0],
+            Some(&with_groups(&[0x0100, 0x001d])),
+        ),
+    );
+    assert!(!failed, "{:?}", plain_alerts(&out));
+    let m = split_hs(&parse_records(&out)[0].2);
+    assert_eq!(&m[0].1[35..37], &[0xc0, 0x2b]);
+}

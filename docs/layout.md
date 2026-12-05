@@ -55,7 +55,7 @@ engine. `ct` and `error` are used by everything. The front end `tls` sits over `
 in-memory queues; stubs until its rows land), `tests/robustness.rs` (mutation sweeps), `tests/fuzz_sweep.rs` (randomised fuzz-style sweeps), `tests/noleak.rs` (no secret in
 `Debug`, `Display` or an `Error`), `tests/rdp_needs.rs` (the M9 rows), `tests/roadmap_rows.rs`
 (`docs/notes/roadmap-rows.md`), `tests/docs_sync.rs` (this file's lists against the code), `tests/path_map_sync.rs`
-(`tests/path_map.tsv`, which test files belong to which source file; see below). The examples in
+(`tests/path_map.tsv`, which test files belong to which source file; see below), `tests/compliance_sync.rs` (every `docs/compliance/*.tsv` conformance matrix against the suite) and `tests/compliance_rfc5246.rs` (the stubs of its open rows). The examples in
 `docs/usage.md` and in the module documentation are doctests: `cargo test` runs them.
 
 ## Documents
@@ -121,6 +121,7 @@ kept in step with the directory:
 - `tls12-server.md`: the TLS 1.2 server as a test peer (`tls12_server`).
 - `tls12_resume.md`: TLS 1.2 resumption and the exporter in the client engine (`tls12`, a child module).
 - `review12.md`: independent review of the TLS 1.2 engines against the RFC text (`tests/review12.rs`).
+- `compliance-rfc5246.md`: the RFC 5246 conformance matrix (`docs/compliance/rfc5246.tsv`, `rfc5246-updates.tsv`), its sources, the tests it added and the mutation checks.
 - `tls13.md`: the TLS 1.3 client engine (`tls13`): sources read, decisions, mutation checks.
 - `tls13-server.md`: the TLS 1.3 server role as a test peer (`tls13_server`): sources read, decisions, mutation checks.
 - `loopback.md`: server-side resumption of the test-peer servers and the loopback rows: sources read, decisions, mutation table.
