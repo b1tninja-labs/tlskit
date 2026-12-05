@@ -52,8 +52,9 @@ record layer themselves.
 ## Evidence
 
 * `tests/send.rs`: the compile-time assertions, and `send_connections_run_on_another_thread`, which builds a TLS 1.3
-  facade client, moves it into `std::thread::spawn` and drives it there. Mutation (2026-12-04): a `std::rc::Rc<()>` field
-  added to `tls::Client` stops `tests/send.rs` from compiling; reverted.
+  facade client, moves it into `std::thread::spawn` and drives it there. Failure shown (2026-12-04): before the fixes the same file did not compile, with `Rc<Cell<bool>>`, `Rc<RefCell<dyn
+  SessionStore>>`, `dyn Random`, `dyn Entropy`, `Rc<RefCell<VecDeque<..>>>` named as the types that cannot be sent; a mutation that
+  drops `+ Send` from one field only broke the build elsewhere, so it is not claimed.
 * Every existing test passes against the changed signatures (the facade, resumption, CBC, DTLS, no-leak and RDP suites).
   The order in which the TLS 1.2 client draws randomness did not change (`tests/tls12_cbc.rs`, `tests/tls12.rs` scripted
   sources).
