@@ -1,5 +1,7 @@
 //! Server-side TLS 1.3 session resumption for the test-peer server of [`crate::tls13_server`]: stateless tickets
-//! sealed under a caller-supplied key, PSK acceptance with `psk_dhe_ke`, and `NewSessionTicket` issuing.
+//! sealed under a caller-supplied key, PSK acceptance with `psk_dhe_ke` (and `psk_ke` when the caller allows it),
+//! `NewSessionTicket` issuing, externally provisioned PSKs ([`ExternalPskConfig`]) and the 0-RTT policy with its
+//! anti-replay defences ([`EarlyDataPolicy`], [`ReplayDefence`], [`AntiReplay`], [`ReplayState`]).
 //!
 //! Like the server it serves, this is a **test peer** (decision D3): it exists so the loopback tests can drive the
 //! crate's own resuming client against a real implementation of the other role. Nothing here is reviewed for hostile
@@ -18,11 +20,17 @@
 //!   validate multiple binders"), in constant time ([`crate::resume::verify_psk_binder`]). A bad binder aborts the
 //!   handshake with `decrypt_error`; every other reason to refuse a ticket is a quiet fall back to a full handshake
 //!   (4.3.11: "If no acceptable PSKs are found, the server SHOULD perform a non-PSK handshake").
-//! * `early_data` is never accepted (decision D5), so ticket ages are checked here by policy and not as the 0-RTT
-//!   anti-replay window of RFC 9846 section 8 (not built).
+//! * Early data (0-RTT) is accepted only when the caller sets an [`EarlyDataPolicy`] (default: never, decision D23), the
+//!   client offered it, the first identity was selected, the suite and ALPN protocol are those of the PSK, the ticket
+//!   age is within the policy's freshness window (section 8.3) and the replay defence of section 8 agrees: single-use
+//!   tickets through the [`TicketLedger`] (8.1) or the recording of validated binders in an [`AntiReplay`] store (8.2).
+//!   Any failed condition rejects the early data only: the handshake goes on as 1-RTT (4.3.10).
 //! * After the client's Finished the server sends [`Resumption13::tickets`] `NewSessionTicket` messages, each with a
 //!   fresh `ticket_age_add`, a distinct one-octet `ticket_nonce` and the PSK derived from the resumption secret and
-//!   that nonce (4.7.1), and no extensions.
+//!   that nonce (4.7.1), with an `early_data` extension holding `max_early_data_size` when a policy is set.
+//! * External PSKs ([`ExternalPskConfig`]) are found by identity through a caller-supplied [`PskStore`]; their binders
+//!   use the label `ext binder` and their `obfuscated_ticket_age` is ignored (4.3.11). They are never combined with a
+//!   certificate: the engine sends no Certificate and no CertificateRequest when one is selected (4.4.2, F.1).
 //!
 //! The caller supplies the clock ([`Resumption13::now_ms`], set with `set_time` on the server) and the randomness.
 #![allow(clippy::doc_markdown)]
@@ -38,8 +46,7 @@ use crate::chacha::ChaCha20Poly1305;
 use crate::ct;
 use crate::error::{Alert, Error, Result};
 use crate::resume::{
-    KdfHash, MAX_TICKET_LIFETIME_SECS, Secret, decode_offered_psks, deobfuscate_age,
-    resumption_psk, verify_psk_binder,
+    KdfHash, MAX_TICKET_LIFETIME_SECS, PskStore, Secret, deobfuscate_age, resumption_psk,
 };
 use crate::sha2::{Sha256, Sha384};
 use crate::tls12::Random;
@@ -52,7 +59,7 @@ use crate::wire::Writer;
 /// [`crate::tls12_server_resume`] sealed under the same key is not a TLS 1.3 ticket.
 const CONTEXT13: &[u8] = b"tlskit tls13 ticket v1";
 /// The version octet of the sealed record.
-const RECORD_VERSION: u8 = 1;
+const RECORD_VERSION: u8 = 2;
 /// Length of the AEAD nonce, which leads the ticket.
 pub(crate) const NONCE_LEN: usize = 12;
 /// Length of the AEAD tag.
@@ -261,7 +268,29 @@ pub struct Resumption13 {
     pub now_ms: u64,
     /// When set, a ticket resumes at most once across every connection sharing the ledger.
     pub ledger: Option<TicketLedger>,
+    /// Also accept `psk_ke` (no key exchange, so no forward secrecy for the connection, RFC 9846 appendix F.1) for a
+    /// ticket when the client lists it. Off by default: a ticket resumes with `psk_dhe_ke` only.
+    pub allow_psk_ke: bool,
     rng: Box<dyn Random + Send>,
+}
+
+/// What a ticket that opened allows (its record, checked).
+pub(crate) struct Opened {
+    /// The PSK.
+    pub(crate) psk: Secret,
+    /// The server's own view of the ticket's age in milliseconds.
+    pub(crate) age_ms: u64,
+    /// How far the age the client reported is from `age_ms`.
+    pub(crate) skew_ms: u64,
+    /// 0-RTT parameters the ticket was issued with.
+    pub(crate) early: Option<EarlyOffer>,
+}
+
+/// What a PSK allows for 0-RTT: the parameters "associated with the PSK" (RFC 9846 section 4.3.10).
+pub(crate) struct EarlyOffer {
+    pub(crate) suite: u16,
+    pub(crate) alpn: Option<Vec<u8>>,
+    pub(crate) max: u32,
 }
 
 impl Resumption13 {
@@ -276,6 +305,7 @@ impl Resumption13 {
             age_window_ms: 10_000,
             now_ms: 0,
             ledger: None,
+            allow_psk_ke: false,
             rng,
         }
     }
@@ -289,57 +319,9 @@ impl Resumption13 {
         Ok(())
     }
 
-    /// Chooses the PSK to resume with from a `pre_shared_key` `extension_data`, or `None` for a full handshake.
-    ///
-    /// `ch` is the whole ClientHello message whose last extension is that `pre_shared_key`, `prefix` is the binder
-    /// transcript prefix (empty, or `message_hash(ClientHello1) || HelloRetryRequest` after a retry) and `hash` the
-    /// KDF hash of the negotiated suite.
-    ///
-    /// # Errors
-    ///
-    /// `decode_error` for a malformed extension; `decrypt_error` when the chosen identity's binder does not verify.
-    pub(crate) fn accept(
-        &mut self,
-        ext: &[u8],
-        ch: &[u8],
-        prefix: &[u8],
-        hash: KdfHash,
-    ) -> Result<Option<Accepted>> {
-        let offer = decode_offered_psks(ext).map_err(|_| Error::Alert(Alert::DecodeError))?;
-        // The extension is the last in the message, so its binders list ends the message (4.3.11).
-        let cut = ch
-            .len()
-            .checked_sub(ext.len() - offer.binders_offset)
-            .ok_or(Error::Alert(Alert::DecodeError))?;
-        for (i, (identity, obfuscated)) in offer.identities.iter().enumerate() {
-            let Some(psk) = self.open_ticket(identity, *obfuscated, hash) else {
-                continue;
-            };
-            let id = ticket_id(identity);
-            let binder = &offer.binders[i];
-            match hash {
-                KdfHash::Sha256 => {
-                    verify_psk_binder::<Sha256>(psk.as_bytes(), prefix, &ch[..cut], binder)?;
-                }
-                KdfHash::Sha384 => {
-                    verify_psk_binder::<Sha384>(psk.as_bytes(), prefix, &ch[..cut], binder)?;
-                }
-            }
-            // The check in `open_ticket` and this spend are two steps; the spend is the one that decides, so a
-            // ticket presented on two connections at once resumes on only one of them.
-            if let (Some(ledger), Some(id)) = (&self.ledger, id) {
-                if !ledger.spend(id) {
-                    continue;
-                }
-            }
-            let index = u16::try_from(i).map_err(|_| Error::Alert(Alert::IllegalParameter))?;
-            return Ok(Some(Accepted { index, psk }));
-        }
-        Ok(None)
-    }
-
-    /// The PSK inside `identity` when it is one of ours and acceptable now, else `None`.
-    fn open_ticket(&self, identity: &[u8], obfuscated: u32, hash: KdfHash) -> Option<Secret> {
+    /// The PSK inside `identity` when it is one of ours and acceptable now (the same KDF hash, within its lifetime and
+    /// the age window, not spent), else `None`.
+    pub(crate) fn open(&self, identity: &[u8], obfuscated: u32, hash: KdfHash) -> Option<Opened> {
         let mut plain = self.key.open(CONTEXT13, identity)?;
         let rec = Record::decode(&plain);
         ct::zeroize(&mut plain);
@@ -361,16 +343,45 @@ impl Resumption13 {
                 return None;
             }
         }
-        Some(Secret::new(core::mem::take(&mut rec.psk)))
+        let early = (rec.early_max != 0).then(|| EarlyOffer {
+            suite: rec.suite,
+            alpn: rec.alpn.take(),
+            max: rec.early_max,
+        });
+        Some(Opened {
+            psk: Secret::new(core::mem::take(&mut rec.psk)),
+            age_ms,
+            skew_ms: reported.abs_diff(age_ms),
+            early,
+        })
+    }
+
+    /// Spends the ticket `identity` in the ledger, when there is one: false when it was spent already (by another
+    /// connection, in the instant since [`Resumption13::open`]) or the ledger could not say. The step that decides.
+    pub(crate) fn spend(&self, identity: &[u8]) -> bool {
+        match (&self.ledger, ticket_id(identity)) {
+            (Some(ledger), Some(id)) => ledger.spend(id),
+            (Some(_), None) => false,
+            (None, _) => true,
+        }
+    }
+
+    /// True when tickets are single use across connections (a ledger is set): RFC 9846 section 8.1.
+    pub(crate) const fn single_use(&self) -> bool {
+        self.ledger.is_some()
     }
 
     /// The `NewSessionTicket` messages (handshake messages with their header) to send after the client's Finished:
-    /// [`Resumption13::tickets`] of them, from `resumption_secret`.
+    /// [`Resumption13::tickets`] of them, from `resumption_secret`. With `early_max` each carries the `early_data`
+    /// extension with that `max_early_data_size` (RFC 9846 section 4.7.1) and its record keeps the ALPN protocol of
+    /// this connection, which a 0-RTT handshake with the ticket must select again (section 4.3.10).
     pub(crate) fn issue(
         &mut self,
         resumption_secret: &[u8],
         alg: HashAlg,
         suite: CipherSuite,
+        alpn: Option<&[u8]>,
+        early_max: Option<u32>,
     ) -> Result<Vec<Vec<u8>>> {
         let mut out = Vec::new();
         for n in 0..self.tickets {
@@ -390,6 +401,8 @@ impl Resumption13 {
                 lifetime_secs: self.lifetime_secs,
                 age_add,
                 psk: psk.as_bytes().to_vec(),
+                early_max: early_max.unwrap_or(0),
+                alpn: alpn.map(<[u8]>::to_vec),
             };
             let mut plain = rec.encode()?;
             let ticket = self.key.seal(CONTEXT13, seal_nonce, &plain);
@@ -406,7 +419,17 @@ impl Resumption13 {
                 w.bytes(&ticket);
                 Ok(())
             })?;
-            w.vec16(|_| Ok(()))?;
+            // The one extension this message defines (4.7.1): early_data with max_early_data_size.
+            w.vec16(|w| {
+                if let Some(max) = early_max {
+                    w.u16(42);
+                    w.vec16(|w| {
+                        w.u32(max);
+                        Ok(())
+                    })?;
+                }
+                Ok(())
+            })?;
             out.push(frame(ht::NEW_SESSION_TICKET, w.as_slice())?);
         }
         Ok(out)
@@ -442,6 +465,20 @@ pub(crate) struct Accepted {
     pub(crate) index: u16,
     /// The PSK that goes into the Early Secret.
     pub(crate) psk: Secret,
+    /// A ticket or an external PSK.
+    pub(crate) kind: crate::resume::PskKind,
+    /// `psk_ke` was selected: no `key_share` and no (EC)DHE secret.
+    pub(crate) ke: bool,
+    /// The validated binder of this identity (RFC 9846 section 8.2: the storage key of ClientHello recording is
+    /// derived only from validated parts).
+    pub(crate) binder: Vec<u8>,
+    /// The identity the client sent for it.
+    pub(crate) identity: Vec<u8>,
+    /// What the PSK allows for 0-RTT, before the policy and the ClientHello are checked.
+    pub(crate) early: Option<EarlyOffer>,
+    /// A ticket's own age in milliseconds by the server's clock, and how far the client's reported age is from it
+    /// (an external PSK has none).
+    pub(crate) age: Option<(u64, u64)>,
 }
 
 /// What a ticket holds (the plaintext that is sealed).
@@ -451,6 +488,10 @@ struct Record {
     lifetime_secs: u32,
     age_add: u32,
     psk: Vec<u8>,
+    /// `max_early_data_size` the ticket was issued with (zero: no early data).
+    early_max: u32,
+    /// The ALPN protocol of the connection that issued the ticket.
+    alpn: Option<Vec<u8>>,
 }
 
 impl Record {
@@ -463,6 +504,14 @@ impl Record {
         w.u32(self.age_add);
         w.vec8(|w| {
             w.bytes(&self.psk);
+            Ok(())
+        })?;
+        w.u32(self.early_max);
+        // ALPN protocol names are 1 to 255 octets, so an empty vector is "none".
+        w.vec8(|w| {
+            if let Some(p) = &self.alpn {
+                w.bytes(p);
+            }
             Ok(())
         })?;
         Ok(w.into_vec())
@@ -479,6 +528,8 @@ impl Record {
         let lifetime_secs = r.u32().ok()?;
         let age_add = r.u32().ok()?;
         let psk = r.vec8().ok()?.rest().to_vec();
+        let early_max = r.u32().ok()?;
+        let alpn = r.vec8().ok()?.rest().to_vec();
         r.finish().ok()?;
         Some(Self {
             suite,
@@ -486,6 +537,8 @@ impl Record {
             lifetime_secs,
             age_add,
             psk,
+            early_max,
+            alpn: (!alpn.is_empty()).then_some(alpn),
         })
     }
 }
@@ -496,12 +549,13 @@ impl Drop for Record {
     }
 }
 
-/// Whether a `psk_key_exchange_modes` `extension_data` lists `psk_dhe_ke` (RFC 9846 section 4.3.9).
+/// The modes a `psk_key_exchange_modes` `extension_data` lists: `(psk_ke, psk_dhe_ke)` (RFC 9846 section 4.3.9). An
+/// unknown mode is ignored (the server just cannot select it).
 ///
 /// # Errors
 ///
 /// `decode_error` for a body that is not `ke_modes<1..255>`.
-pub(crate) fn modes_include_dhe(data: &[u8]) -> Result<bool> {
+pub(crate) fn parse_modes(data: &[u8]) -> Result<(bool, bool)> {
     let mut r = crate::wire::Reader::new(data);
     let modes = r
         .vec8()
@@ -511,7 +565,214 @@ pub(crate) fn modes_include_dhe(data: &[u8]) -> Result<bool> {
     if modes.is_empty() {
         return Err(Error::Alert(Alert::DecodeError));
     }
-    Ok(modes.contains(&crate::resume::PskKeyExchangeMode::PskDheKe.to_u8()))
+    Ok((
+        modes.contains(&crate::resume::PskKeyExchangeMode::PskKe.to_u8()),
+        modes.contains(&crate::resume::PskKeyExchangeMode::PskDheKe.to_u8()),
+    ))
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// External PSKs.
+
+/// The externally provisioned PSKs a server accepts, and with which key exchange modes (RFC 9846 sections 2.2, 4.3.9
+/// and 4.3.11). Pass it to
+/// [`ServerHandshake::with_external_psks`](crate::tls13_server::ServerHandshake::with_external_psks).
+///
+/// The client names a PSK by identity; the server finds it through the caller's [`PskStore`], verifies the binder (label
+/// `ext binder`, constant time) and ignores the `obfuscated_ticket_age`. An identity the store does not know is
+/// ignored like an unknown ticket. A connection with an external PSK has no certificate and no CertificateRequest
+/// (section 4.4.2 and appendix F.1), so a server that wants nothing else sets [`ExternalPskConfig::psk_only`].
+pub struct ExternalPskConfig {
+    pub(crate) store: Box<dyn PskStore + Send>,
+    /// Accept `psk_ke` (no key exchange: no forward secrecy, appendix F.1). Default true.
+    pub psk_ke: bool,
+    /// Accept `psk_dhe_ke`. Default true. When the client lists both and sent a usable `key_share`, this is preferred.
+    pub psk_dhe_ke: bool,
+    /// A ClientHello that offers no acceptable PSK is refused with `unknown_psk_identity` instead of answered with a
+    /// certificate handshake. Default false.
+    pub psk_only: bool,
+}
+
+impl ExternalPskConfig {
+    /// Both key exchange modes accepted, a certificate handshake as the fallback.
+    #[must_use]
+    pub fn new(store: Box<dyn PskStore + Send>) -> Self {
+        Self {
+            store,
+            psk_ke: true,
+            psk_dhe_ke: true,
+            psk_only: false,
+        }
+    }
+}
+
+impl fmt::Debug for ExternalPskConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExternalPskConfig")
+            .field("psk_ke", &self.psk_ke)
+            .field("psk_dhe_ke", &self.psk_dhe_ke)
+            .field("psk_only", &self.psk_only)
+            .finish_non_exhaustive()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// 0-RTT policy and anti-replay.
+
+/// What an anti-replay store is asked about a ClientHello that asks for 0-RTT (RFC 9846 section 8.2).
+#[derive(Debug)]
+pub struct ReplayQuery<'a> {
+    /// The binder of the selected PSK, already validated: "the server MUST derive the storage key only from validated
+    /// sections of the ClientHello" (section 8.2). It is a MAC over the ClientHello up to the binders, so it commits to
+    /// the client's random and key shares as well.
+    pub binder: &'a [u8],
+    /// The identity of the selected PSK (a ticket or an external identity), for stores that want it.
+    pub identity: &'a [u8],
+    /// The server's clock, in milliseconds on the caller's scale.
+    pub now_ms: u64,
+    /// The server's own view of the ticket's age in milliseconds, already within the freshness window. `None` for an
+    /// external PSK, whose ClientHello carries no age: nothing bounds when such a ClientHello was first sent, so a
+    /// store must keep its key as long as it can.
+    pub ticket_age_ms: Option<u64>,
+    /// The freshness window of the policy ([`EarlyDataPolicy::freshness_window_ms`]): an entry must outlive twice
+    /// this, the span in which a replayed ClientHello can still look fresh.
+    pub freshness_window_ms: u64,
+}
+
+/// The ClientHello recording of RFC 9846 section 8.2: remember the validated binders of the 0-RTT ClientHellos and
+/// refuse a repeat.
+///
+/// `record` decides whether the 0-RTT data of this ClientHello may be accepted: `true` means "not seen before, and now
+/// recorded", `false` means "a repeat, or I cannot tell". A `false` rejects the early data only; the handshake goes on
+/// (section 8.2: a store with false positives "MUST NOT abort the handshake"). An implementation that cannot answer
+/// (full, unavailable) must say `false`: fail closed. The store is the caller's (a cluster-wide one for a deployment
+/// with several servers: the guarantee is "at most once per server instance", section 8, and a store shared between
+/// instances improves it to once overall).
+pub trait AntiReplay: Send {
+    /// Records the ClientHello and returns true, or returns false for a repeat.
+    fn record(&mut self, query: &ReplayQuery<'_>) -> bool;
+}
+
+/// A bounded in-memory [`AntiReplay`] store with the rules of RFC 9846 section 8.2:
+///
+/// * it **rejects 0-RTT after a fresh start** until the recording window has passed (`started_ms` plus the retention),
+///   "as long as any portion of their recording window overlaps the startup time";
+/// * it keeps the binder of a ticket's ClientHello for twice the freshness window (or `retain_ms`, if longer), after
+///   which the freshness check of the engine (section 8.3) refuses a replay by itself;
+/// * it keeps the binder of an external PSK's ClientHello for as long as it lives: such a ClientHello carries no age,
+///   so nothing else limits a replay. A restart loses them, which is why 0-RTT with external PSKs wants a store the
+///   caller persists, or fresh PSKs per deployment;
+/// * when full it rejects (never evicts something it may still be asked about).
+///
+/// To share one between connections, put it behind a lock the caller owns and implement [`AntiReplay`] for a handle
+/// to that.
+pub struct ReplayState {
+    entries: VecDeque<(Vec<u8>, Option<u64>)>,
+    capacity: usize,
+    retain_ms: u64,
+    started_ms: u64,
+}
+
+impl ReplayState {
+    /// A store that starts at `started_ms` (on the caller's clock: the moment the server instance started), holds at most
+    /// `capacity` entries (at least one) and keeps a ticket's entry for at least `retain_ms`.
+    #[must_use]
+    pub fn new(retain_ms: u64, capacity: usize, started_ms: u64) -> Self {
+        Self {
+            entries: VecDeque::new(),
+            capacity: capacity.max(1),
+            retain_ms,
+            started_ms,
+        }
+    }
+
+    /// How many ClientHellos are remembered.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// True when none is remembered.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+impl fmt::Debug for ReplayState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ReplayState({}/{})", self.entries.len(), self.capacity)
+    }
+}
+
+impl AntiReplay for ReplayState {
+    fn record(&mut self, q: &ReplayQuery<'_>) -> bool {
+        let retain = self.retain_ms.max(q.freshness_window_ms.saturating_mul(2));
+        // A fresh start: replays sent before it cannot be told from new ones while the window overlaps it (8.2).
+        if q.now_ms < self.started_ms.saturating_add(retain) {
+            return false;
+        }
+        self.entries
+            .retain(|(_, expires)| expires.is_none_or(|t| t > q.now_ms));
+        if self.entries.iter().any(|(k, _)| k.as_slice() == q.binder) {
+            return false;
+        }
+        if self.entries.len() >= self.capacity {
+            return false;
+        }
+        let expires = q.ticket_age_ms.map(|_| q.now_ms.saturating_add(retain));
+        self.entries.push_back((q.binder.to_vec(), expires));
+        true
+    }
+}
+
+/// How a server keeps 0-RTT from being accepted twice (RFC 9846 section 8).
+pub enum ReplayDefence {
+    /// Single-use tickets (section 8.1): needs a ledger on the [`Resumption13`] ([`Resumption13::ledger`], which the
+    /// engine spends from when it accepts the PSK) and covers tickets only. 0-RTT with an external PSK is refused
+    /// under this defence: nothing makes its ClientHello unique.
+    SingleUseTickets,
+    /// ClientHello recording (section 8.2) in the caller's store, for tickets and external PSKs.
+    ClientHelloRecording(Box<dyn AntiReplay + Send>),
+}
+
+impl fmt::Debug for ReplayDefence {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SingleUseTickets => f.write_str("SingleUseTickets"),
+            Self::ClientHelloRecording(_) => f.write_str("ClientHelloRecording"),
+        }
+    }
+}
+
+/// The server's 0-RTT settings: **off unless this is given** (decision D23), and then only for a ClientHello that
+/// passes every check of RFC 9846 sections 4.3.10 and 8. Pass it to
+/// [`ServerHandshake::with_early_data`](crate::tls13_server::ServerHandshake::with_early_data).
+#[derive(Debug)]
+pub struct EarlyDataPolicy {
+    /// `max_early_data_size`: what the server announces in a ticket's `early_data` extension and enforces (a connection that
+    /// sends more ends with `unexpected_message`, section 4.7.1). For an external PSK the smaller of this and the
+    /// size provisioned with the PSK.
+    pub max_early_data_size: u32,
+    /// How far the age the client reports (`obfuscated_ticket_age` minus `ticket_age_add`) may be from the age the server
+    /// computes, in milliseconds, for 0-RTT (section 8.3; "on the order of ten seconds" for the Internet). Outside it
+    /// the PSK is still accepted for 1-RTT and the early data is rejected. It cannot exceed
+    /// [`Resumption13::age_window_ms`], which refuses the ticket altogether.
+    pub freshness_window_ms: u64,
+    /// The defence against replay; without a working one no early data is accepted.
+    pub replay: ReplayDefence,
+}
+
+impl EarlyDataPolicy {
+    /// A policy with a freshness window of ten seconds.
+    #[must_use]
+    pub const fn new(max_early_data_size: u32, replay: ReplayDefence) -> Self {
+        Self {
+            max_early_data_size,
+            freshness_window_ms: 10_000,
+            replay,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -575,12 +836,12 @@ mod tests {
 
     #[test]
     fn psk_key_exchange_modes_are_decoded_strictly() {
-        assert!(modes_include_dhe(&[1, 1]).unwrap());
-        assert!(modes_include_dhe(&[2, 0, 1]).unwrap());
-        assert!(!modes_include_dhe(&[1, 0]).unwrap());
+        assert_eq!(parse_modes(&[1, 1]).unwrap(), (false, true));
+        assert_eq!(parse_modes(&[2, 0, 1]).unwrap(), (true, true));
+        assert_eq!(parse_modes(&[1, 0]).unwrap(), (true, false));
         for bad in [&[0u8][..], &[], &[1], &[2, 1], &[1, 1, 9]] {
             assert_eq!(
-                modes_include_dhe(bad).unwrap_err(),
+                parse_modes(bad).unwrap_err(),
                 Error::Alert(Alert::DecodeError),
                 "{bad:?}"
             );

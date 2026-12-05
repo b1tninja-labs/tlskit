@@ -67,7 +67,8 @@ use crate::record::{
 };
 use crate::resume::SessionStore;
 use crate::tls13::{
-    Action, ClientInputs, Config, ExtraSecrets, Handshake, LegacyOffer, Level, ResumeConfig,
+    Action, ClientInputs, Config, EarlyDataStatus, ExtraSecrets, Handshake, LegacyOffer, Level,
+    PskConfig, ResumeConfig,
 };
 
 /// What the caller learns from the connection.
@@ -161,12 +162,38 @@ impl<A: Authenticator> Client<A> {
         auth: A,
         resume: ResumeConfig,
     ) -> Result<Self> {
-        Self::build(
+        Self::build_psk(
             cfg,
             inputs,
             ExtraSecrets::default(),
             auth,
             resume,
+            PskConfig::default(),
+            LegacyOffer::default(),
+        )
+    }
+
+    /// As [`Client::new_with_resumption`], with external PSKs and early data as `psk` says; see
+    /// [`Handshake::new_with_psks`]. With [`PskConfig::early_data`] and a first PSK that allows it the first flight
+    /// carries `early_data` and [`Client::send_early_data`] may be called at once.
+    ///
+    /// # Errors
+    ///
+    /// As [`Handshake::new_with_psks`].
+    pub fn new_with_psks(
+        cfg: Config,
+        inputs: ClientInputs,
+        auth: A,
+        resume: ResumeConfig,
+        psk: PskConfig,
+    ) -> Result<Self> {
+        Self::build_psk(
+            cfg,
+            inputs,
+            ExtraSecrets::default(),
+            auth,
+            resume,
+            psk,
             LegacyOffer::default(),
         )
     }
@@ -252,8 +279,28 @@ impl<A: Authenticator> Client<A> {
         resume: ResumeConfig,
         legacy: LegacyOffer,
     ) -> Result<Self> {
+        Self::build_psk(
+            cfg,
+            inputs,
+            extra,
+            auth,
+            resume,
+            PskConfig::default(),
+            legacy,
+        )
+    }
+
+    fn build_psk(
+        cfg: Config,
+        inputs: ClientInputs,
+        extra: ExtraSecrets,
+        auth: A,
+        resume: ResumeConfig,
+        psk: PskConfig,
+        legacy: LegacyOffer,
+    ) -> Result<Self> {
         let legacy_peer = !legacy.cipher_suites.is_empty();
-        let hs = Handshake::new_full(cfg, inputs, extra, auth, resume, legacy)?;
+        let hs = Handshake::new_psk_full(cfg, inputs, extra, auth, resume, psk, legacy)?;
         let mut tx = Tls13Sender::new();
         tx.set_plaintext_version(0x0301);
         let mut rx = Tls13Receiver::new();
@@ -619,6 +666,12 @@ impl<A: Authenticator> Client<A> {
                 Action::SendChangeCipherSpec => {
                     self.tx.write_compat_change_cipher_spec(&mut self.output);
                 }
+                Action::DiscardEarlyKeys => {
+                    // The early data was rejected: what follows is the second ClientHello in plaintext, or records
+                    // under the handshake keys that the next action installs (RFC 9846 section 4.3.10).
+                    self.tx = Tls13Sender::new();
+                    self.tx.set_plaintext_version(0x0303);
+                }
                 Action::SetWriteKeys { level, keys } => {
                     let suite =
                         Tls13Suite::from_code(keys.suite.0).ok_or(Error::Unsupported("suite"))?;
@@ -701,6 +754,61 @@ impl<A: Authenticator> Client<A> {
             .write(ContentType::ApplicationData, data, &mut self.output);
         self.end_flight();
         r
+    }
+
+    /// Sends application data as 0-RTT early data (RFC 9846 sections 2.3 and 4.3.10), protected under the
+    /// `client_early_traffic_secret` keys, in the first flight and until the server's Finished arrives. The octets
+    /// count against the `max_early_data_size` of the PSK; one call is one record for at most 2^14 octets (longer
+    /// data is cut into records), like [`Client::send_application_data`].
+    ///
+    /// **Replay.** Early data has no replay protection of its own: a server may process it more than once, and an
+    /// attacker can replay it (section 8, appendix F.5). Send only what is safe to replay. The engine never resends
+    /// what the server rejected ([`Client::early_data_status`] says so): that is the application's choice.
+    ///
+    /// # Errors
+    ///
+    /// `Error::Invalid` when early data was not offered (see [`PskConfig::early_data`]), when it was rejected or
+    /// `EndOfEarlyData` was sent already, when the connection is over, or when `data` would pass `max_early_data_size`
+    /// (nothing is sent then).
+    pub fn send_early_data(&mut self, data: &[u8]) -> Result<()> {
+        if self.dead {
+            return Err(Error::Invalid("connection not open"));
+        }
+        if data.is_empty() {
+            return Ok(());
+        }
+        // RFC 9846 section 5.5: no KeyUpdate exists before the handshake keys, so the early keys cannot be renewed; the
+        // sender stops at the key usage limit instead of passing it.
+        if self.tx.needs_key_update() {
+            return Err(Error::Invalid("early data key usage limit reached"));
+        }
+        self.hs.reserve_early_data(data.len())?;
+        let r = self
+            .tx
+            .write(ContentType::ApplicationData, data, &mut self.output);
+        self.end_flight();
+        r
+    }
+
+    /// Where the early data attempt stands (RFC 9846 section 4.3.10): offered, accepted or rejected by the server.
+    #[must_use]
+    pub fn early_data_status(&self) -> EarlyDataStatus {
+        self.hs.early_data_status()
+    }
+
+    /// The early exporter (RFC 9846 section 7.5), a separate interface from [`Client::export_keying_material`]; see
+    /// [`Handshake::export_early_keying_material`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Handshake::export_early_keying_material`].
+    pub fn export_early_keying_material(
+        &self,
+        label: &[u8],
+        context: &[u8],
+        length: usize,
+    ) -> Result<Vec<u8>> {
+        self.hs.export_early_keying_material(label, context, length)
     }
 
     /// The server's certificate chain exactly as the Authenticator saw it (opaque DER, leaf first), for the

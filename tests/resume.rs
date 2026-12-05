@@ -423,18 +423,19 @@ fn tls13_psk_resumption() {
         Alert::DecryptError
     );
 
-    // ---- configuration: psk_ke is never offered, the name must match, an unusable ticket is not offered.
+    // ---- configuration: psk_ke is offered only when the caller lists it (decision D23, tests/psk_early.rs), an unknown
+    // mode is refused, the name must match, an unusable ticket is not offered.
     let mut c = config();
     c.extensions
         .push(ClientExtension::PskKeyExchangeModes(vec![0, 1]));
+    assert!(new_resumed(c, ticket_a().0).is_ok());
+    let mut c = config();
+    c.extensions
+        .push(ClientExtension::PskKeyExchangeModes(vec![0, 2]));
     assert!(matches!(
         new_resumed(c, ticket_a().0),
         Err(Error::Invalid(_))
     ));
-    let mut c = config();
-    c.extensions
-        .push(ClientExtension::PskKeyExchangeModes(vec![0]));
-    assert!(new_resumed(c, ticket_a().0).is_err());
     let mut c = config();
     c.server_name = Some("other.test".into());
     assert!(new_resumed(c, ticket_a().0).is_err());

@@ -23,8 +23,17 @@
 //!
 //! # What it refuses
 //!
-//! 0-RTT is never offered (decision D5) and an `early_data` extension from the server is an error; a pre-shared key
-//! is offered only when the caller opts in with [`ResumeConfig`] (a resumption ticket, `psk_dhe_ke` only).
+//! A pre-shared key is offered only when the caller opts in with [`ResumeConfig`] (a resumption ticket) or
+//! [`PskConfig`] (external PSKs); `psk_ke` is offered only when the caller lists it in `psk_key_exchange_modes`. 0-RTT
+//! is offered only when [`PskConfig::early_data`] is set and the first PSK allows it (RFC 9846 sections 2.3 and 4.3.10;
+//! decision D23 lifted D5): an `early_data` extension from the server that was not offered is an error, a
+//! HelloRetryRequest ends the attempt, and rejected data is never sent again by the engine.
+//!
+//! # PSKs, early data and certificates
+//!
+//! A PSK handshake has no Certificate and no CertificateVerify (RFC 9846 section 2.2). With an external PSK a
+//! CertificateRequest, in the handshake or after it, is `unexpected_message` (section 4.4.2 and appendix F.1: external
+//! PSKs are never combined with certificate authentication).
 //!
 //! # Client authentication
 //!
@@ -67,8 +76,8 @@ use crate::{ffdhe, p256, p384, p521, x25519};
 
 pub use crate::tls13_client::{Client, Event};
 pub use crate::tls13_msg::MessageBuffer;
-pub use crate::tls13_resume::ResumeConfig;
 use crate::tls13_resume::ResumeState;
+pub use crate::tls13_resume::{PskConfig, ResumeConfig};
 pub use crate::tls13_server::{
     Server, ServerConfig, ServerExtension, ServerHandshake, ServerInputs, ServerSecrets, Signer,
 };
@@ -147,6 +156,10 @@ pub enum Level {
     Handshake,
     /// Keys derived from the application traffic secrets (post-handshake messages).
     Application,
+    /// Keys derived from the `client_early_traffic_secret`: the client's 0-RTT application data and its
+    /// `EndOfEarlyData` (RFC 9846 section 7.3, table 3). Only a client that offered early data, and a server that
+    /// accepted it (reading), sees this level.
+    Early,
 }
 
 /// One entry of the ClientHello extension list, in the order the caller wants them on the wire.
@@ -171,10 +184,15 @@ pub enum ClientExtension {
     /// post-handshake CertificateRequest (section 4.7.2). Without this entry a late CertificateRequest is
     /// `unexpected_message`.
     PostHandshakeAuth,
-    /// `psk_key_exchange_modes` with these modes. Offered only when the caller lists it, or when a resumption ticket is
-    /// offered (then `psk_dhe_ke` alone is added if the caller listed none). With a ticket, `psk_ke` (0) in the list
-    /// is refused: it is never offered.
+    /// `psk_key_exchange_modes` with these modes (`psk_ke` is 0, `psk_dhe_ke` is 1, RFC 9846 section 4.3.9). Offered
+    /// only when the caller lists it, or when a PSK is offered (then `psk_dhe_ke` alone is added if the caller listed
+    /// none). `psk_ke` is offered only when listed here; a server that selects it answers with no `key_share`, and
+    /// the connection then has no forward secrecy (appendix F.1).
     PskKeyExchangeModes(Vec<u8>),
+    /// `early_data` (RFC 9846 section 4.3.10, empty `extension_data`): where in the list the extension goes. It is
+    /// sent only in the first ClientHello of a connection that offers early data ([`PskConfig::early_data`] with a
+    /// first PSK that allows it); it is added before a trailing `padding` entry when the list has none.
+    EarlyData,
     /// `padding` (RFC 7685) that pads the second ClientHello to this many octets; absent from the first. It must be
     /// the last entry.
     PaddingAfterRetry(usize),
@@ -483,6 +501,11 @@ pub enum Action {
         /// The keys.
         keys: TrafficKeys,
     },
+    /// Stop protecting with the early traffic keys of [`Level::Early`]: the early data was rejected (a
+    /// HelloRetryRequest, or an EncryptedExtensions without `early_data`). Only a client that offered early data sees
+    /// this action; the next record is plaintext (the second ClientHello) or protected by the handshake keys of the
+    /// `SetWriteKeys` that follows.
+    DiscardEarlyKeys,
     /// The handshake is complete: the server is authenticated and application data may flow both ways.
     Complete,
     /// Send this alert (the connection is finished after a fatal one, and after `close_notify` for writing).
@@ -495,6 +518,8 @@ pub enum Action {
 #[derive(Clone, Debug, Default)]
 pub struct Secrets {
     early: Option<Secret>,
+    client_early_traffic: Option<Secret>,
+    early_exporter: Option<Secret>,
     handshake: Option<Secret>,
     master: Option<Secret>,
     client_handshake_traffic: Option<Secret>,
@@ -520,6 +545,17 @@ impl Secrets {
         /// The Early Secret (`HKDF-Extract(0, 0)` while no PSK is offered).
         early_secret,
         early
+    );
+    accessor!(
+        /// `client_early_traffic_secret`, while early data is offered or accepted (RFC 9846 section 7.1).
+        client_early_traffic_secret,
+        client_early_traffic
+    );
+    accessor!(
+        /// `early_exporter_secret`, while early data is offered or accepted; use
+        /// [`Handshake::export_early_keying_material`], not this.
+        early_exporter_secret,
+        early_exporter
     );
     accessor!(
         /// The Handshake Secret.
@@ -637,7 +673,50 @@ struct Retry {
     cookie: Option<Vec<u8>>,
 }
 
+/// Where a client's attempt to send early data stands (RFC 9846 section 4.3.10).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EarlyDataStatus {
+    /// `early_data` was not offered (not asked for, no PSK that allows it, or after a HelloRetryRequest the attempt
+    /// was never made).
+    NotOffered,
+    /// The first ClientHello carried `early_data` and the server has not said yet: early data may be sent.
+    Offered,
+    /// The server's EncryptedExtensions carried `early_data`: the data is processed and `EndOfEarlyData` follows the
+    /// server's Finished.
+    Accepted,
+    /// The server declined (a HelloRetryRequest, or an EncryptedExtensions without `early_data`). What the
+    /// application sent as early data was discarded: the engine never sends it again (section 4.3.10: a TLS
+    /// implementation SHOULD NOT resend automatically).
+    Rejected,
+}
+
+/// The state of the client's early data.
+struct Early {
+    status: EarlyDataStatus,
+    /// What 0-RTT with the first PSK uses (suite, ALPN, size limit).
+    params: Option<crate::resume::EarlyDataParams>,
+    /// Application data octets sent so far (counted against `max_early_data_size`).
+    sent: u64,
+    /// `EndOfEarlyData` was sent: no more early data.
+    ended: bool,
+    /// The hash of the first PSK, which the early secrets and the early keys are derived with.
+    hash: Option<HashAlg>,
+}
+
+impl Early {
+    const fn none() -> Self {
+        Self {
+            status: EarlyDataStatus::NotOffered,
+            params: None,
+            sent: 0,
+            ended: false,
+            hash: None,
+        }
+    }
+}
+
 /// The client side of the TLS 1.3 handshake over handshake messages. See the module documentation.
+#[allow(clippy::struct_excessive_bools)] // independent protocol facts, each read separately
 pub struct Handshake<A: Authenticator> {
     cfg: Config,
     legacy: LegacyOffer,
@@ -674,6 +753,15 @@ pub struct Handshake<A: Authenticator> {
     closure: Closure,
     resume: ResumeState,
     pending_cv: Vec<u8>,
+    early: Early,
+    /// The client's handshake write keys, held back while early data may still be sent under the early keys.
+    pending_write: Option<TrafficKeys>,
+    /// The first ClientHello carried `early_data`; read by the extension encoder.
+    early_in_this_hello: bool,
+    /// The identity index the server selected (early data needs 0).
+    psk_index: Option<usize>,
+    /// The cipher suite the server selected, kept for the early data checks.
+    server_suite: Option<u16>,
 }
 
 /// A CertificateRequest as the client reads it (RFC 9846 section 4.4.2).
@@ -829,15 +917,76 @@ impl<A: Authenticator> Handshake<A> {
         )
     }
 
+    /// As [`Handshake::new_with_resumption`], with external PSKs and early data as `psk` says (nothing is offered by
+    /// default): the ticket of `resume` (if any) and then the PSKs of [`PskConfig::external`] go in one
+    /// `pre_shared_key` extension, each with its own binder.
+    ///
+    /// With [`PskConfig::early_data`] and a first PSK that allows it, the first ClientHello carries `early_data`: the
+    /// actions then end with `SetWriteKeys` at [`Level::Early`], the application may send data under those keys (the
+    /// record adapter [`Client::send_early_data`] does), and the handshake keys are installed only when the server's
+    /// answer is known. See [`Handshake::early_data_status`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Handshake::new_with_resumption`], and `Error::Invalid` or `Error::Unsupported` for a PSK or early data
+    /// configuration the engine cannot honour: an external PSK whose hash no offered suite has, an early-data suite that
+    /// is not offered or has another hash than its PSK, `psk_dhe_ke` listed without a `key_share` entry, `psk_only`
+    /// with nothing to offer.
+    pub fn new_with_psks(
+        cfg: Config,
+        inputs: ClientInputs,
+        auth: A,
+        resume: ResumeConfig,
+        psk: PskConfig,
+    ) -> Result<Self> {
+        Self::new_psk_full(
+            cfg,
+            inputs,
+            ExtraSecrets::default(),
+            auth,
+            resume,
+            psk,
+            LegacyOffer::default(),
+        )
+    }
+
     pub(crate) fn new_full(
-        mut cfg: Config,
-        mut inputs: ClientInputs,
+        cfg: Config,
+        inputs: ClientInputs,
         extra: ExtraSecrets,
         auth: A,
         resume: ResumeConfig,
         legacy: LegacyOffer,
     ) -> Result<Self> {
-        Self::validate(&cfg, &inputs, &extra, &legacy)?;
+        Self::new_psk_full(
+            cfg,
+            inputs,
+            extra,
+            auth,
+            resume,
+            PskConfig::default(),
+            legacy,
+        )
+    }
+
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    pub(crate) fn new_psk_full(
+        mut cfg: Config,
+        mut inputs: ClientInputs,
+        extra: ExtraSecrets,
+        auth: A,
+        resume: ResumeConfig,
+        psk: PskConfig,
+        legacy: LegacyOffer,
+    ) -> Result<Self> {
+        if psk.early_data && !legacy.cipher_suites.is_empty() {
+            // RFC 9846 appendix E.3: a client that sent 0-RTT MUST fail on a TLS 1.2 ServerHello, which a client that
+            // falls back to TLS 1.2 cannot do.
+            return Err(Error::Unsupported(
+                "early data from a client that also offers TLS 1.2",
+            ));
+        }
+        Self::validate(&cfg, &inputs, &extra, &legacy, psk.psk_only)?;
         if legacy
             .cipher_suites
             .iter()
@@ -845,17 +994,36 @@ impl<A: Authenticator> Handshake<A> {
         {
             return Err(Error::Invalid("legacy cipher suite is a TLS 1.3 suite"));
         }
-        let resume = ResumeState::new(resume, &cfg)?;
-        if resume.wants_modes(&cfg) {
-            // psk_key_exchange_modes must accompany pre_shared_key; only psk_dhe_ke is offered. It goes before a
-            // trailing padding extension, which `validate` requires to be last.
-            let at = cfg.extensions.len()
+        let resume = ResumeState::new(resume, psk, &cfg)?;
+        let before_padding = |cfg: &Config| {
+            cfg.extensions.len()
                 - usize::from(matches!(
                     cfg.extensions.last(),
                     Some(ClientExtension::PaddingAfterRetry(_))
-                ));
-            cfg.extensions
-                .insert(at, ClientExtension::PskKeyExchangeModes(alloc::vec![1]));
+                ))
+        };
+        if resume.wants_modes(&cfg) {
+            // psk_key_exchange_modes must accompany pre_shared_key; psk_dhe_ke alone is offered (psk_ke only when the
+            // caller lists it), or psk_ke when the list has no key_share. It goes before a trailing padding extension,
+            // which `validate` requires to be last.
+            let at = before_padding(&cfg);
+            let dhe = cfg
+                .extensions
+                .iter()
+                .any(|e| matches!(e, ClientExtension::KeyShare));
+            cfg.extensions.insert(
+                at,
+                ClientExtension::PskKeyExchangeModes(alloc::vec![u8::from(dhe)]),
+            );
+        }
+        if resume.early_wanted()
+            && !cfg
+                .extensions
+                .iter()
+                .any(|e| matches!(e, ClientExtension::EarlyData))
+        {
+            let at = before_padding(&cfg);
+            cfg.extensions.insert(at, ClientExtension::EarlyData);
         }
         let mut ephemerals = Vec::new();
         if let Some(s) = inputs.x25519_secret.take() {
@@ -907,6 +1075,11 @@ impl<A: Authenticator> Handshake<A> {
             closure: Closure::default(),
             resume,
             pending_cv: Vec::new(),
+            early: Early::none(),
+            pending_write: None,
+            early_in_this_hello: false,
+            psk_index: None,
+            server_suite: None,
         };
         h.pha = h
             .cfg
@@ -919,7 +1092,126 @@ impl<A: Authenticator> Handshake<A> {
             level: Level::Initial,
             message: hello,
         });
+        if h.early.status == EarlyDataStatus::Offered {
+            // Appendix E.4: when offering early data the dummy ChangeCipherSpec goes right after the first
+            // ClientHello, before the first early record.
+            if h.cfg.compatibility_mode {
+                h.ccs_sent = true;
+                h.out.push_back(Action::SendChangeCipherSpec);
+            }
+            h.install_early_write_keys()?;
+        }
         Ok(h)
+    }
+
+    /// Queues the install of the early write keys (the early traffic secret under the suite of the PSK's parameters).
+    fn install_early_write_keys(&mut self) -> Result<()> {
+        let params = self
+            .early
+            .params
+            .as_ref()
+            .ok_or(Error::Invalid("no early data parameters"))?;
+        let hash = self.early.hash.ok_or(Error::Invalid("no PSK"))?;
+        let secret = self
+            .secrets
+            .client_early_traffic
+            .clone()
+            .ok_or(Error::Invalid("no early traffic secret"))?;
+        let keys = Self::keys(hash, CipherSuite(params.suite), &secret)?;
+        self.out.push_back(Action::SetWriteKeys {
+            level: Level::Early,
+            keys,
+        });
+        Ok(())
+    }
+
+    /// Where the early data attempt stands (RFC 9846 section 4.3.10): [`EarlyDataStatus::Offered`] from the first
+    /// ClientHello until the server's EncryptedExtensions (or a HelloRetryRequest) decides.
+    #[must_use]
+    pub const fn early_data_status(&self) -> EarlyDataStatus {
+        self.early.status
+    }
+
+    /// The ALPN protocol and the size limit early data was offered under, while it is offered or accepted.
+    #[must_use]
+    pub fn early_data_limit(&self) -> Option<u32> {
+        match self.early.status {
+            EarlyDataStatus::Offered | EarlyDataStatus::Accepted => {
+                self.early.params.as_ref().map(|p| p.max_early_data_size)
+            }
+            _ => None,
+        }
+    }
+
+    /// Accounts for `n` octets of early application data about to be sent: the record adapter calls it before it
+    /// writes them.
+    ///
+    /// # Errors
+    ///
+    /// `Error::Invalid` when early data is not on offer (not offered, rejected, `EndOfEarlyData` already sent, the
+    /// connection over), or when `n` more octets would pass the `max_early_data_size` of the PSK (section 4.7.1: the
+    /// server ends a connection that sends more); nothing is counted then.
+    pub fn reserve_early_data(&mut self, n: usize) -> Result<()> {
+        if matches!(self.state, State::Connected | State::Closed | State::Failed)
+            || self.early.ended
+            || !matches!(
+                self.early.status,
+                EarlyDataStatus::Offered | EarlyDataStatus::Accepted
+            )
+        {
+            return Err(Error::Invalid("early data is not on offer"));
+        }
+        let max = u64::from(
+            self.early
+                .params
+                .as_ref()
+                .map_or(0, |p| p.max_early_data_size),
+        );
+        let total = self
+            .early
+            .sent
+            .checked_add(n as u64)
+            .filter(|t| *t <= max)
+            .ok_or(Error::Invalid("more than max_early_data_size"))?;
+        self.early.sent = total;
+        Ok(())
+    }
+
+    /// The early exporter (RFC 9846 section 7.5, `early_exporter_secret`): a separate interface from
+    /// [`Handshake::export_keying_material`], as the RFC recommends, so that neither is used by accident. It is
+    /// available while early data is offered or accepted, and bound to the ClientHello and the first PSK only: it
+    /// carries the replay caveats of 0-RTT (section 2.3).
+    ///
+    /// # Errors
+    ///
+    /// `Error::Invalid` when early data was not offered or was rejected, and the exporter's limits otherwise.
+    pub fn export_early_keying_material(
+        &self,
+        label: &[u8],
+        context: &[u8],
+        length: usize,
+    ) -> Result<Vec<u8>> {
+        if !matches!(
+            self.early.status,
+            EarlyDataStatus::Offered | EarlyDataStatus::Accepted
+        ) {
+            return Err(Error::Invalid("no early exporter"));
+        }
+        let hash = self.early.hash.ok_or(Error::Invalid("no PSK"))?;
+        crate::tls13_resume::export(
+            hash,
+            self.secrets.early_exporter_secret(),
+            label,
+            context,
+            length,
+        )
+    }
+
+    /// The kind of PSK the server accepted ([`crate::resume::PskKind::Resumption`] for a ticket,
+    /// [`crate::resume::PskKind::External`] for an external PSK), or `None` for a handshake with a certificate.
+    #[must_use]
+    pub const fn accepted_psk(&self) -> Option<crate::resume::PskKind> {
+        self.resume.accepted()
     }
 
     /// The rules of RFC 9846 about what a ClientHello may offer: no duplicate or obsolete `supported_groups` entry
@@ -969,17 +1261,29 @@ impl<A: Authenticator> Handshake<A> {
         inputs: &ClientInputs,
         extra: &ExtraSecrets,
         legacy: &LegacyOffer,
+        psk_only: bool,
     ) -> Result<()> {
         if cfg.cipher_suites.is_empty() || cfg.cipher_suites.iter().any(|s| s.hash().is_none()) {
             return Err(Error::Unsupported("cipher suite"));
         }
-        if cfg.supported_groups.is_empty() {
+        // A PSK-only ClientHello may leave out the three extensions only a certificate handshake or a DHE needs
+        // (RFC 9846 section 9.2); the lists are then not looked at when their entry is absent.
+        let listed = |f: fn(&ClientExtension) -> bool| cfg.extensions.iter().any(f);
+        let need = |present: bool| !psk_only || present;
+        if need(listed(|e| matches!(e, ClientExtension::SupportedGroups)))
+            && cfg.supported_groups.is_empty()
+        {
             return Err(Error::Invalid("no supported group"));
         }
-        if cfg.signature_algorithms.is_empty() {
+        if need(listed(|e| {
+            matches!(e, ClientExtension::SignatureAlgorithms)
+        })) && cfg.signature_algorithms.is_empty()
+        {
             return Err(Error::Invalid("no signature algorithm"));
         }
-        if cfg.key_share_groups.is_empty() {
+        if need(listed(|e| matches!(e, ClientExtension::KeyShare)))
+            && cfg.key_share_groups.is_empty()
+        {
             return Err(Error::Invalid("no key share group"));
         }
         for (i, g) in cfg.key_share_groups.iter().enumerate() {
@@ -1030,6 +1334,7 @@ impl<A: Authenticator> Handshake<A> {
                     }
                     ext::PSK_KEY_EXCHANGE_MODES
                 }
+                ClientExtension::EarlyData => ext::EARLY_DATA,
                 ClientExtension::PaddingAfterRetry(_) => {
                     if i + 1 != cfg.extensions.len() {
                         return Err(Error::Invalid("padding must be the last extension"));
@@ -1045,7 +1350,7 @@ impl<A: Authenticator> Handshake<A> {
                 )
             {
                 return Err(Error::Unsupported(
-                    "0-RTT and PSK are not offered, and post-handshake auth is offered with ClientExtension::PostHandshakeAuth only",
+                    "PSK and early data are offered with ResumeConfig, PskConfig and ClientExtension::EarlyData, and post-handshake auth with ClientExtension::PostHandshakeAuth, never as a raw extension",
                 ));
             }
             if seen.contains(&typ) {
@@ -1053,13 +1358,23 @@ impl<A: Authenticator> Handshake<A> {
             }
             seen.push(typ);
         }
-        for must in [
-            ext::SUPPORTED_VERSIONS,
-            ext::SUPPORTED_GROUPS,
-            ext::KEY_SHARE,
-            ext::SIGNATURE_ALGORITHMS,
-        ] {
-            if !seen.contains(&must) {
+        // supported_groups and key_share go together (section 9.2); a certificate handshake needs them and
+        // signature_algorithms, a PSK-only ClientHello needs only supported_versions.
+        if seen.contains(&ext::SUPPORTED_GROUPS) != seen.contains(&ext::KEY_SHARE) {
+            return Err(Error::Invalid("supported_groups and key_share go together"));
+        }
+        let must: &[u16] = if psk_only {
+            &[ext::SUPPORTED_VERSIONS]
+        } else {
+            &[
+                ext::SUPPORTED_VERSIONS,
+                ext::SUPPORTED_GROUPS,
+                ext::KEY_SHARE,
+                ext::SIGNATURE_ALGORITHMS,
+            ]
+        };
+        for m in must {
+            if !seen.contains(m) {
                 return Err(Error::Invalid(
                     "a mandatory extension is missing from the list",
                 ));
@@ -1169,6 +1484,14 @@ impl<A: Authenticator> Handshake<A> {
             ClientExtension::PostHandshakeAuth => {
                 typ = ext::POST_HANDSHAKE_AUTH;
             }
+            ClientExtension::EarlyData => {
+                // Only the first ClientHello, and only when the first PSK is offered with early data (section 4.2.2:
+                // a second ClientHello omits it).
+                if !self.early_in_this_hello {
+                    return Ok(None);
+                }
+                typ = ext::EARLY_DATA;
+            }
             ClientExtension::PskKeyExchangeModes(modes) => {
                 typ = ext::PSK_KEY_EXCHANGE_MODES;
                 data.vec8(|l| {
@@ -1197,6 +1520,12 @@ impl<A: Authenticator> Handshake<A> {
 
     /// Builds the ClientHello for the current state: the first one, or the second after a HelloRetryRequest.
     fn build_client_hello(&mut self) -> Result<Vec<u8>> {
+        // The PSKs to offer, fixed first: whether `early_data` goes in depends on whether the first PSK is among them.
+        let psk = self.resume.offered_psks(self.alg)?;
+        self.early_in_this_hello = self.retry.is_none()
+            && psk.is_some()
+            && self.resume.early_candidate().is_some()
+            && self.resume.first_is_offered();
         let cfg = &self.cfg;
         let mut body = Writer::new();
         body.u16(0x0303);
@@ -1236,7 +1565,6 @@ impl<A: Authenticator> Handshake<A> {
             offered.push(typ);
         }
         // pre_shared_key is the last extension (RFC 9846, section 4.3.11); its binder is filled in below.
-        let psk = self.resume.offered_psks(self.alg);
         if let Some(p) = &psk {
             exts.u16(ext::PRE_SHARED_KEY);
             exts.vec16(|w| {
@@ -1256,6 +1584,17 @@ impl<A: Authenticator> Handshake<A> {
         let mut msg = frame(ht::CLIENT_HELLO, body.as_slice())?;
         if let Some(p) = psk {
             self.resume.finish_binder(&mut msg, p)?;
+        }
+        if self.early_in_this_hello {
+            // The early secrets cover the whole first ClientHello, binders included (RFC 9846 section 7.1, RFC 8448 section 4).
+            let s = self.resume.early_secrets(&msg)?;
+            self.secrets.client_early_traffic =
+                Some(Secret::from_slice(s.client_early_traffic_secret.as_bytes()));
+            self.secrets.early_exporter =
+                Some(Secret::from_slice(s.early_exporter_secret.as_bytes()));
+            self.early.status = EarlyDataStatus::Offered;
+            self.early.params = self.resume.early_candidate().cloned();
+            self.early.hash = self.resume.first_hash().map(crate::tls13_resume::alg_of);
         }
         Ok(msg)
     }
@@ -1344,10 +1683,11 @@ impl<A: Authenticator> Handshake<A> {
         self.resume.set_time_ms(now_ms);
     }
 
-    /// True when the server accepted the offered ticket: this is a resumed handshake.
+    /// True when the server accepted the offered ticket: this is a resumed handshake (and not a handshake with an
+    /// external PSK, see [`Handshake::accepted_psk`]).
     #[must_use]
     pub fn is_resumed(&self) -> bool {
-        self.resume.resumed()
+        self.resume.accepted() == Some(crate::resume::PskKind::Resumption)
     }
 
     /// The tickets received so far (only when resumption was switched on with [`ResumeConfig::store_tickets`]),
@@ -1385,6 +1725,7 @@ impl<A: Authenticator> Handshake<A> {
         self.chain.clear();
         self.request = None;
         self.pha_transcript = None;
+        self.pending_write = None;
     }
 
     /// Processes one complete handshake message (header included).
@@ -1434,6 +1775,7 @@ impl<A: Authenticator> Handshake<A> {
                     self.alg,
                     self.suite,
                     self.cfg.server_name.as_deref(),
+                    self.alpn_protocol(),
                 )
             }
             (State::Connected, ht::KEY_UPDATE) => self.on_key_update(body),
@@ -1592,6 +1934,11 @@ impl<A: Authenticator> Handshake<A> {
             group,
             cookie,
         });
+        // Early data is not permitted after a HelloRetryRequest (section 4.2.2): the server skips what was sent. The
+        // second ClientHello omits `early_data`, and the early keys go.
+        if self.early.status == EarlyDataStatus::Offered {
+            self.reject_early_data();
+        }
         if self.cfg.compatibility_mode && !self.ccs_sent {
             self.ccs_sent = true;
             self.out.push_back(Action::SendChangeCipherSpec);
@@ -1608,6 +1955,7 @@ impl<A: Authenticator> Handshake<A> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_lines)]
     fn on_real_server_hello(&mut self, raw: &[u8], sh: &ServerHello<'_>) -> Result<()> {
         let suite = CipherSuite(sh.cipher_suite);
         if self
@@ -1639,29 +1987,45 @@ impl<A: Authenticator> Handshake<A> {
                 share = Some((g, kx));
             }
         }
+        let modes: Vec<u8> = self
+            .cfg
+            .extensions
+            .iter()
+            .find_map(|e| match e {
+                ClientExtension::PskKeyExchangeModes(m) => Some(m.clone()),
+                _ => None,
+            })
+            .unwrap_or_default();
         let psk = self
             .resume
-            .on_server_hello(selected, alg, share.is_some())?;
-        let Some((group, kx)) = share else {
-            return Err(alert(Alert::MissingExtension));
+            .on_server_hello(selected, alg, share.is_some(), &modes)?;
+        // The (EC)DHE secret, or none for psk_ke (a PSK was selected and the server sent no key_share, section 4.3.9).
+        let shared = match (share, psk.is_some()) {
+            (Some((group, kx)), _) => {
+                if !self.shares_sent.contains(&group) {
+                    return Err(alert(Alert::IllegalParameter));
+                }
+                if self
+                    .retry
+                    .as_ref()
+                    .and_then(|r| r.group)
+                    .is_some_and(|g| g != group)
+                {
+                    return Err(alert(Alert::IllegalParameter));
+                }
+                let (_, eph) = self
+                    .ephemerals
+                    .iter()
+                    .find(|(id, _)| *id == group)
+                    .ok_or(alert(Alert::IllegalParameter))?;
+                self.group = Some(group);
+                Some(eph.agree(kx)?)
+            }
+            (None, true) => None,
+            (None, false) => return Err(alert(Alert::MissingExtension)),
         };
-        if !self.shares_sent.contains(&group) {
-            return Err(alert(Alert::IllegalParameter));
-        }
-        if self
-            .retry
-            .as_ref()
-            .and_then(|r| r.group)
-            .is_some_and(|g| g != group)
-        {
-            return Err(alert(Alert::IllegalParameter));
-        }
-        let (_, eph) = self
-            .ephemerals
-            .iter()
-            .find(|(id, _)| *id == group)
-            .ok_or(alert(Alert::IllegalParameter))?;
-        let shared = eph.agree(kx)?;
+        self.psk_index = psk.as_ref().map(|u| u.index);
+        self.server_suite = Some(suite.0);
         // The transcript: ClientHello (and the message_hash form after a retry) is already or still held.
         let th = if let Some(mut th) = self.transcript.take() {
             th.update(raw);
@@ -1673,17 +2037,23 @@ impl<A: Authenticator> Handshake<A> {
             th
         };
         self.ch1.clear();
-        self.group = Some(group);
         self.suite = Some(suite);
         self.alg = Some(alg);
         // Key schedule (RFC 9846, section 7.1).
         let zeros = Secret::zeros(alg.len());
-        // The Early Secret is HKDF-Extract(0, PSK) when the server accepted the ticket (section 7.1).
-        let early = alg.extract(&[], psk.as_ref().map_or(zeros.as_bytes(), |t| t.psk()));
+        // The Early Secret is HKDF-Extract(0, PSK) when the server accepted a PSK (section 7.1).
+        let early = alg.extract(
+            &[],
+            psk.as_ref().map_or(zeros.as_bytes(), |t| t.psk.as_bytes()),
+        );
         drop(psk);
         let empty_hash = alg.digest(b"");
         let derived = alg.derive(early.as_bytes(), b"derived", &empty_hash)?;
-        let handshake = alg.extract(derived.as_bytes(), shared.as_bytes());
+        // Without an (EC)DHE secret (psk_ke) the 0-value of Hash.length zeros is the input (section 7.1).
+        let handshake = alg.extract(
+            derived.as_bytes(),
+            shared.as_ref().map_or(zeros.as_bytes(), Secret::as_bytes),
+        );
         let hash = th.current();
         let c_hs = alg.derive(handshake.as_bytes(), b"c hs traffic", &hash)?;
         let s_hs = alg.derive(handshake.as_bytes(), b"s hs traffic", &hash)?;
@@ -1702,12 +2072,28 @@ impl<A: Authenticator> Handshake<A> {
             level: Level::Handshake,
             keys: read,
         });
-        self.out.push_back(Action::SetWriteKeys {
-            level: Level::Handshake,
-            keys: write,
-        });
+        if self.early.status == EarlyDataStatus::Offered {
+            // The early write keys stay until the server's answer is known (EncryptedExtensions): the application may
+            // still be sending early data, and an accepted attempt ends with EndOfEarlyData under them (section 4.6).
+            self.pending_write = Some(write);
+        } else {
+            self.out.push_back(Action::SetWriteKeys {
+                level: Level::Handshake,
+                keys: write,
+            });
+        }
         self.state = State::WaitEncryptedExtensions;
         Ok(())
+    }
+
+    /// The early data attempt failed (a HelloRetryRequest, or no `early_data` in EncryptedExtensions): forget the
+    /// early secrets and tell the record adapter to stop using the early keys (RFC 9846 section 4.3.10: the server
+    /// "will generally not have the 0-RTT record protection keys"; the data is not resent by the engine).
+    fn reject_early_data(&mut self) {
+        self.early.status = EarlyDataStatus::Rejected;
+        self.secrets.client_early_traffic = None;
+        self.secrets.early_exporter = None;
+        self.out.push_back(Action::DiscardEarlyKeys);
     }
 
     fn keys(alg: HashAlg, suite: CipherSuite, secret: &Secret) -> Result<TrafficKeys> {
@@ -1734,13 +2120,34 @@ impl<A: Authenticator> Handshake<A> {
         let exts = parse_extensions(&mut r)?;
         r.finish()?;
         let mut kept = Vec::new();
+        let mut early_ext: Option<&[u8]> = None;
         for e in &exts {
-            // `early_data` is in the list for the message but is never offered (decision D5), so it is refused here
-            // as an extension that was not first offered.
+            // `early_data` is valid in this message, but only when this client offered it (section 4.3.10); the
+            // classification refuses it otherwise as an extension that was not first offered.
             self.classify(e, ext::IN_ENCRYPTED_EXTENSIONS, &[])?;
+            if e.typ == ext::EARLY_DATA {
+                early_ext = Some(e.data);
+            }
             kept.push((e.typ, e.data.to_vec()));
         }
         self.server_extensions = kept;
+        if let Some(data) = early_ext {
+            // EarlyDataIndication is `Empty` in EncryptedExtensions (section 4.3.10).
+            if !data.is_empty() {
+                return Err(Error::Invalid(
+                    "early_data in EncryptedExtensions is not empty",
+                ));
+            }
+            self.accept_early_data()?;
+        } else if self.early.status == EarlyDataStatus::Offered {
+            self.reject_early_data();
+            if let Some(keys) = self.pending_write.take() {
+                self.out.push_back(Action::SetWriteKeys {
+                    level: Level::Handshake,
+                    keys,
+                });
+            }
+        }
         self.transcript_mut()?.update(raw);
         // A resumed handshake has no Certificate or CertificateVerify (section 2.2).
         self.state = if self.resume.resumed() {
@@ -1748,6 +2155,24 @@ impl<A: Authenticator> Handshake<A> {
         } else {
             State::WaitCertificateOrRequest
         };
+        Ok(())
+    }
+
+    /// The server answered `early_data` in EncryptedExtensions. The client checks what it can of the rules the server
+    /// had to follow (RFC 9846 sections 4.3.10 and 4.3.11): the first PSK was selected, the cipher suite and the ALPN
+    /// protocol are those of the PSK. Any other outcome is `illegal_parameter`: the data was already sent under keys
+    /// the server cannot have a right to use.
+    fn accept_early_data(&mut self) -> Result<()> {
+        let bad = alert(Alert::IllegalParameter);
+        let params = self.early.params.as_ref().ok_or(bad)?;
+        if self.early.status != EarlyDataStatus::Offered
+            || self.psk_index != Some(0)
+            || self.server_suite != Some(params.suite)
+            || self.alpn_protocol() != params.alpn
+        {
+            return Err(bad);
+        }
+        self.early.status = EarlyDataStatus::Accepted;
         Ok(())
     }
 
@@ -1893,7 +2318,9 @@ impl<A: Authenticator> Handshake<A> {
     /// client's Finished plus this request, and the Finished key comes from the current
     /// `client_application_traffic_secret_N` (Table 2).
     fn on_post_handshake_request(&mut self, raw: &[u8], body: &[u8]) -> Result<()> {
-        if !self.pha {
+        // An external PSK is never combined with certificate-based authentication, neither in the handshake nor after
+        // it (RFC 9846 section 4.4.2 and appendix F.1).
+        if !self.pha || self.resume.accepted() == Some(crate::resume::PskKind::External) {
             return Err(alert(Alert::UnexpectedMessage));
         }
         let alg = self.alg.ok_or(Error::Invalid("no hash"))?;
@@ -2086,6 +2513,24 @@ impl<A: Authenticator> Handshake<A> {
         if self.cfg.compatibility_mode && !self.ccs_sent {
             self.ccs_sent = true;
             self.out.push_back(Action::SendChangeCipherSpec);
+        }
+        if self.early.status == EarlyDataStatus::Accepted && !self.early.ended {
+            // Section 4.6: the server accepted early data, so after its Finished comes EndOfEarlyData, under the early
+            // keys, and then the rest of the client's flight under the handshake keys. It is part of the transcript the
+            // client Finished covers (RFC 8448 section 4).
+            let eoed = frame(ht::END_OF_EARLY_DATA, &[])?;
+            self.transcript_mut()?.update(&eoed);
+            self.out.push_back(Action::SendHandshake {
+                level: Level::Early,
+                message: eoed,
+            });
+            self.early.ended = true;
+        }
+        if let Some(keys) = self.pending_write.take() {
+            self.out.push_back(Action::SetWriteKeys {
+                level: Level::Handshake,
+                keys,
+            });
         }
         if let Some(request) = self.request.take() {
             let mut th = self

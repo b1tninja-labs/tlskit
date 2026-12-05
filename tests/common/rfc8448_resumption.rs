@@ -69,3 +69,35 @@ pub const SERVER_HELLO: &str = "02 00 00 5c 03 03 3c cf d2 de c8 90 22
 pub const ENCRYPTED_EXTENSIONS: &str = "08 00 00 28 00 26 00 0a 00 14 00
  12 00 1d 00 17 00 18 00 19 01 00 01 01 01 02 01 03 01 04 00 1c
  00 02 40 01 00 00 00 00 00 2a 00 00";
+
+// The rest of RFC 8448 section 4 (read through `rfc_read` `RFC8448§4`, 2026-12-05): the early secrets, the records the
+// client sends and receives, and the secrets after the client Finished.
+
+/// `client_early_traffic_secret` ("tls13 c e traffic" over the 512-octet ClientHello, section 4 paragraph 26).
+pub const CLIENT_EARLY_TRAFFIC_SECRET: &str = "3f bb e6 a6 0d eb 66 c3 0a 32 79 5a ba 0e ff 7e aa 10 10 55 86 e7 be 5c 09 67 8d 63 b6 ca ab 62";
+
+/// `early_exporter_secret` ("tls13 e exp master", paragraph 31).
+pub const EARLY_EXPORTER_SECRET: &str = "b2 02 68 66 61 09 37 d7 42 3e 5b e9 08 62 cc f2 4c 0e 60 91 18 6d 34 f8 12 08 9f f5 be 2e f7 df";
+
+/// The early application data the client sends: `41 42 43 44 45 46`, as one record (paragraph 39).
+pub const EARLY_DATA_RECORD: &str =
+    "17 03 03 00 17 ab 1d f4 20 e7 5c 45 7a 7c c5 d2 84 4f 76 d5 ae e4 b4 ed bf 04 9b e0";
+
+/// The server's EncryptedExtensions and Finished in one protected record (paragraph 94).
+pub const SERVER_FLIGHT_RECORD: &str = "17 03 03 00 61 dc 48 23 7b 4b 87 9f 50 d0 d4 d2 62 ea 8b 47 16 eb 40 dd c1 eb 95 7e 11 12 6e 8a 71 49 c2 d0 12 d3 7a 71 15 95 7e 64 ce 30 00 8b 9e 03 23 f2 c0 5a 9c 1c 77 b4 f3 78 49 a6 95 ab 25 50 60 a3 3f ee 77 0c a9 5c b8 48 6b fd 08 43 b8 70 24 86 5c a3 5c c4 1c 4e 51 5c 64 dc b1 36 9f 98 63 5b c7 a5";
+
+/// The client's `EndOfEarlyData` under the early keys (paragraph 134).
+pub const END_OF_EARLY_DATA_RECORD: &str =
+    "17 03 03 00 15 ac a6 fc 94 48 41 29 8d f9 95 93 72 5f 9b f9 75 44 29 b1 2f 09";
+
+/// The client's Finished under the handshake keys (paragraph 151).
+pub const CLIENT_FINISHED_RECORD: &str = "17 03 03 00 35 00 f8 b4 67 d1 4c f2 2a 4b 3f 0b 6a e0 d8 e6 cc 8d 08 e0 db 35 15 ef 5c 2b df 19 22 ea fb b7 00 09 96 47 16 d8 34 fb 70 c3 d2 a5 6c 5b 1f 5f 6b db a6 c3 33 cf";
+
+/// The `resumption_secret` of this second connection ("tls13 res master", paragraph 161): it covers the EndOfEarlyData.
+pub const RESUMPTION_SECRET_2: &str = "5e 95 bd f1 f8 90 05 ea 2e 9a a0 ba 85 e7 28 e3 c1 9c 5f e0 c6 99 e3 f5 be e5 9f ae bd 0b 54 06";
+
+/// The client's 50 octets of application data (`00 01 .. 31`) as one record (paragraph 168).
+pub const CLIENT_APP_RECORD: &str = "17 03 03 00 43 b1 ce bc e2 42 aa 20 1b e9 ae 5e 1c b2 a9 aa 4b 33 d4 e8 66 af 1e db 06 89 19 23 77 41 aa 03 1d 7a 74 d4 91 c9 9b 9d 4e 23 2b 74 20 6b c6 fb aa 04 fe 78 be 44 a9 b4 f5 43 20 a1 7e b7 69 92 af ac 31 03";
+
+/// The server's 50 octets of application data as one record (paragraph 171).
+pub const SERVER_APP_RECORD: &str = "17 03 03 00 43 27 5e 9f 20 ac ff 57 bc 00 06 57 d3 86 7d f0 39 cc cf 79 04 78 84 cf 75 77 17 46 f7 40 b5 a8 3f 46 2a 09 54 c3 58 13 93 a2 03 a2 5a 7d d1 41 41 ef 1a 37 90 0c db 62 ff 62 de e1 ba 39 ab 25 90 cb f1 94";
