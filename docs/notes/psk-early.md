@@ -66,6 +66,9 @@ RFC 8470. RFC 9846 F.6 and F.7 (PSK identity exposure, misbinding) were not read
   says to proceed and reject 0-RTT only; the stricter existing rule is kept (`rows 4.3.10-p6-s*` in the matrix say so).
 * **External PSK 0-RTT cannot be time-bounded** (no age): `ReplayState` keeps such an entry for ever (capacity-bound, then it
   rejects) and a restart loses it. The type's documentation says so; a caller that needs more supplies its own `AntiReplay`.
+* **The single-use ledger refuses when full** (review wave 3, `docs/notes/review-wave3.md` RW3-1): an identity is kept until
+  twice `Resumption13::age_window_ms` after its spend, the only span in which a replay of that ClientHello can still pass the
+  age check, and a full ledger turns the next ticket away (a full handshake) instead of forgetting one.
 * **Rejected early data is never resent** by the engine; the status is `EarlyDataStatus::Rejected` and the application decides.
 * **No new `Event` variant**: `tls::Client` and `tlskit-io` match `tls13::Event` exhaustively, so the early data of a server is
   `Server::poll_early_data` and the client's outcome is `Client::early_data_status`. The facade and the CLI have no flags yet (not small).

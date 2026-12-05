@@ -123,6 +123,7 @@ kept in step with the directory:
 - `review13.md`: the independent review of the TLS 1.3 engines against RFC 9846: MUST matrix, independent key schedule, findings and mutation table (`tests/review13.rs`).
 - `resume.md`: resumption building blocks: tickets, PSK binders, sessions and the store (`resume`).
 - `review-dtls.md`: the independent review of the DTLS 1.2 client and the record layers: sources read, the RFC 6347 errata, the MUST/SHOULD matrix, the Lucky13 assessment and the mutation table (`tests/review_dtls.rs`).
+- `review-wave3.md`: the independent review of the 0-RTT and external PSK code, client authentication, the `Send` caches, P-521, FFDHE, legacy TLS, the DTLS 1.3 record layer and the CLI (2026-12-05): findings RW3-1 to RW3-4, what was checked and is not exploitable (`tests/review_wave3.rs`, `tlskit-cli/tests/review_wave3.rs`).
 - `roadmap-rows.md`: the matrix check `tests/roadmap_rows.rs` and the rules it enforces.
 - `robustness.md`: panic freedom and fail-closed sweeps over decoders and engines (`tests/robustness.rs`).
 - `send.md`: why the client engines and the facade were not `Send`, what changed (`+ Send` on boxed sources, `Arc` for the failure flag and `SharedSessionStore`), the server engines that still are not, and the evidence (`tests/send.rs`).

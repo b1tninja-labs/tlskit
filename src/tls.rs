@@ -1165,6 +1165,30 @@ pub(crate) fn alpn_answer(extensions: &[(u16, Vec<u8>)]) -> Option<Vec<u8>> {
     (names.remaining() == 0).then(|| name.peek_rest().to_vec())
 }
 
+/// True when `answer`, the `extension_data` of a server's ALPN answer, holds exactly one protocol name and that name is
+/// in `offered`, the `extension_data` the client sent (RFC 7301 section 3.1; RFC 9325 section 3.8 paragraph 4: a client
+/// SHOULD abort when the server acknowledges ALPN without selecting a protocol from the client's list).
+pub(crate) fn alpn_answer_was_offered(offered: &[u8], answer: &[u8]) -> bool {
+    let Some(name) = alpn_answer(&[(ALPN, answer.to_vec())]) else {
+        return false;
+    };
+    let mut r = Reader::new(offered);
+    let Ok(mut names) = r.vec16() else {
+        return false;
+    };
+    if r.finish().is_err() {
+        return false;
+    }
+    while names.remaining() > 0 {
+        match names.vec8() {
+            Ok(n) if n.peek_rest() == name.as_slice() => return true,
+            Ok(_) => {}
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
 /// The name of a `NamedGroup` code point (RFC 9846 Appendix B.3.1.4, read). The crate implements `x25519`,
 /// `secp256r1`, `secp384r1`, `secp521r1` and the five RFC 7919 groups; `x448` is named so a report can say what a
 /// server chose.

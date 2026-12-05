@@ -17,8 +17,8 @@ use common::tls13_peer::{Alg, HmacFor, fake_chain, signing_key};
 use tlskit::auth::{Authenticator, ServerAuth, SignatureScheme, Verdict};
 use tlskit::resume::{MemorySessionStore, Policy12};
 use tlskit::tls13::{
-    Action, CipherSuite, Client, ClientExtension, Handshake, ClientInputs, Config, EarlyDataStatus, NamedGroup,
-    PskConfig, ResumeConfig, Server, ServerConfig, ServerInputs, Signer,
+    Action, CipherSuite, Client, ClientExtension, ClientInputs, Config, EarlyDataStatus, Handshake,
+    NamedGroup, PskConfig, ResumeConfig, Server, ServerConfig, ServerInputs, Signer,
 };
 use tlskit::tls13_server_resume::{
     AntiReplay, EarlyDataPolicy, ReplayDefence, ReplayQuery, ReplayState, Resumption13, TicketKey,
@@ -112,10 +112,7 @@ fn server_inputs() -> ServerInputs {
     }
 }
 
-fn resumption(
-    now: u64,
-    ledger: Option<tlskit::tls13_server_resume::TicketLedger>,
-) -> Resumption13 {
+fn resumption(now: u64, ledger: Option<tlskit::tls13_server_resume::TicketLedger>) -> Resumption13 {
     // Every server connection draws its own nonces (two with one seed would issue one ticket identity twice).
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0x77);
     let seed = NEXT.fetch_add(0x101, std::sync::atomic::Ordering::Relaxed);
@@ -182,7 +179,10 @@ fn store_with_ticket(
         },
     )
     .unwrap();
-    let mut s = resuming_server(resumption(T0, Some(ledger.clone())), Some(policy_single_use()));
+    let mut s = resuming_server(
+        resumption(T0, Some(ledger.clone())),
+        Some(policy_single_use()),
+    );
     s.set_time(T0);
     pump(&mut c, &mut s, T0).unwrap();
     assert!(c.is_connected() && s.is_connected());

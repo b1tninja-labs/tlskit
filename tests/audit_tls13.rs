@@ -1015,23 +1015,43 @@ fn the_tls13_signer_uses_the_first_configured_scheme() {
 }
 
 /// Kills `srv_ledger_if_neg` (`if s.len() >= self.capacity` => `!(..)`, `TicketLedger::spend`): the ledger keeps
-/// at most `capacity` identities, forgetting the oldest, however many tickets are spent.
+/// at most `capacity` identities and, while none of them may be forgotten yet (twice the age window after its spend),
+/// refuses the next ticket instead of forgetting one (review wave 3, RW3-1); a refused ticket is a full handshake.
 #[test]
-fn the_ticket_ledger_forgets_the_oldest_beyond_its_capacity() {
+fn the_ticket_ledger_refuses_beyond_its_capacity_until_an_entry_may_be_forgotten() {
     let t0 = 1_000_000;
     let ledger = cache_support::ledger13(2);
     assert!(ledger.is_empty());
-    for (i, want) in [(0u8, 1usize), (1, 2), (2, 2), (3, 2)] {
-        assert!(resume_with(
-            t0,
-            10_000,
-            t0 + 1_000,
-            t0 + 1_000,
-            Some(&ledger),
-            0x10 + i * 0x20
-        ));
+    for (i, resumed, want) in [
+        (0u8, true, 1usize),
+        (1, true, 2),
+        (2, false, 2),
+        (3, false, 2),
+    ] {
+        assert_eq!(
+            resume_with(
+                t0,
+                10_000,
+                t0 + 1_000,
+                t0 + 1_000,
+                Some(&ledger),
+                0x10 + i * 0x20
+            ),
+            resumed,
+            "resumption {}",
+            i + 1
+        );
         assert_eq!(ledger.len(), want, "after {} resumptions", i + 1);
     }
+    // One window and a tick after the spends the ClientHellos could still be replayed (the reported age may be a whole
+    // window behind the server's, so the replay stays fresh for up to twice the window): still refused.
+    let mid = t0 + 1_000 + 10_001;
+    assert!(!resume_with(t0, 10_000, mid, mid, Some(&ledger), 0x70));
+    assert_eq!(ledger.len(), 2);
+    // Twice the window (20 s) and a tick after the two spends they may be forgotten: a new ticket fits, alone.
+    let later = t0 + 1_000 + 20_001;
+    assert!(resume_with(t0, 10_000, later, later, Some(&ledger), 0x90));
+    assert_eq!(ledger.len(), 1);
 }
 
 /// Kills `cli_cr_sigalgs_or_and` (`list.is_empty() || list.remaining() % 2 != 0` => `&&`, `on_certificate_request`)
