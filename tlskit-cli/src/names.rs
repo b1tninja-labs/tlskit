@@ -16,6 +16,23 @@ pub fn hex(bytes: &[u8]) -> String {
     s
 }
 
+/// Octets that came from the peer, as text that is safe to print on a terminal: printable ASCII as it is, every other
+/// octet (control characters, DEL, an escape sequence, anything not ASCII) and the backslash as `\xNN`. The ALPN
+/// protocol a server names is such a value and was printed as lossy UTF-8, which carries an `ESC [` sequence to the
+/// terminal unchanged.
+#[must_use]
+pub fn printable(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len());
+    for &b in bytes {
+        if (0x20..0x7f).contains(&b) && b != b'\\' {
+            s.push(char::from(b));
+        } else {
+            let _ = write!(s, "\\x{b:02x}");
+        }
+    }
+    s
+}
+
 /// Decodes hex (either case); `None` for an odd length or a non-hex character.
 #[must_use]
 pub fn unhex(text: &str) -> Option<Vec<u8>> {

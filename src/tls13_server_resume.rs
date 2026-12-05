@@ -122,16 +122,23 @@ impl Drop for TicketKey {
     }
 }
 
-/// The spent ticket identities of a [`TicketLedger`]: a bounded queue the caller's lock protects. Build one with
+/// The spent ticket identities of a [`TicketLedger`]: a bounded set the caller's lock protects. Build one with
 /// [`LedgerState::new`], put it behind a lock and implement [`SharedLedger`] over that lock (`tlskit-io` has
 /// `LockedLedger`).
+///
+/// Each identity is kept until the last instant a replay of the ClientHello that spent it could still pass the ticket
+/// age check (twice [`Resumption13::age_window_ms`] after the spend). A full ledger **refuses** to spend (the ticket is
+/// not accepted, which is a full handshake) and never forgets an identity that can still be replayed: forgetting the
+/// oldest, as an earlier version did, let anyone who could complete `capacity` resumptions inside the window push a
+/// victim's spent ticket out and replay the victim's 0-RTT ClientHello (RFC 9846 section 8.1).
 pub struct LedgerState {
-    spent: VecDeque<[u8; NONCE_LEN]>,
+    /// The identity and the first instant (the caller's clock, milliseconds) it may be forgotten.
+    spent: VecDeque<([u8; NONCE_LEN], u64)>,
     capacity: usize,
 }
 
 impl LedgerState {
-    /// An empty state remembering up to `capacity` tickets (at least one), forgetting the oldest first.
+    /// An empty state remembering up to `capacity` tickets (at least one) at a time.
     #[must_use]
     pub fn new(capacity: usize) -> Self {
         Self {
@@ -153,19 +160,22 @@ impl LedgerState {
     }
 
     fn is_spent(&self, id: &[u8; NONCE_LEN]) -> bool {
-        self.spent.contains(id)
+        self.spent.iter().any(|(s, _)| s == id)
     }
 
-    /// Records `id` as spent unless it already is; true when this call spent it. One step under the lock, so of two
-    /// connections presenting the same ticket at once exactly one gets `true`.
-    fn spend(&mut self, id: [u8; NONCE_LEN]) -> bool {
+    /// Records `id` as spent unless it already is, to be forgotten at `forget_at_ms`; true when this call spent it.
+    /// Identities whose time has passed at `now_ms` are dropped first. False for a repeat and, failing closed, when the
+    /// ledger is still full. One step under the lock, so of two connections presenting the same ticket at once exactly
+    /// one gets `true`.
+    fn spend(&mut self, id: [u8; NONCE_LEN], now_ms: u64, forget_at_ms: u64) -> bool {
         if self.is_spent(&id) {
             return false;
         }
+        self.spent.retain(|(_, until)| *until > now_ms);
         if self.spent.len() >= self.capacity {
-            self.spent.pop_front();
+            return false;
         }
-        self.spent.push_back(id);
+        self.spent.push_back((id, forget_at_ms));
         true
     }
 }
@@ -185,7 +195,8 @@ pub trait SharedLedger: Send + Sync {
 /// The tickets already spent, shared between connections (a cheap-to-clone, `Send + Sync` handle over a
 /// [`SharedLedger`] the caller supplies): with it a ticket is accepted once, even when the connections run on
 /// different threads. Without one, a ticket may be replayed until it expires (the client side of this crate spends a
-/// ticket once all the same). It keeps at most the capacity of its [`LedgerState`], forgetting the oldest first.
+/// ticket once all the same). It keeps at most the capacity of its [`LedgerState`] and, when that is reached, refuses
+/// further tickets until the oldest may be forgotten (a full handshake) instead of forgetting one that can be replayed.
 #[derive(Clone)]
 pub struct TicketLedger(Arc<dyn SharedLedger>);
 
@@ -232,9 +243,10 @@ impl TicketLedger {
         self.run(|s| s.is_spent(id)).unwrap_or(true)
     }
 
-    /// Spends the ticket; false when it already was, or when the lock did not run (fail closed).
-    fn spend(&self, id: [u8; NONCE_LEN]) -> bool {
-        self.run(|s| s.spend(id)).unwrap_or(false)
+    /// Spends the ticket; false when it already was, when the ledger is full, or when the lock did not run (fail closed).
+    fn spend(&self, id: [u8; NONCE_LEN], now_ms: u64, forget_at_ms: u64) -> bool {
+        self.run(|s| s.spend(id, now_ms, forget_at_ms))
+            .unwrap_or(false)
     }
 }
 
@@ -360,7 +372,12 @@ impl Resumption13 {
     /// connection, in the instant since [`Resumption13::open`]) or the ledger could not say. The step that decides.
     pub(crate) fn spend(&self, identity: &[u8]) -> bool {
         match (&self.ledger, ticket_id(identity)) {
-            (Some(ledger), Some(id)) => ledger.spend(id),
+            // A replay of the ClientHello that spends the ticket fails the age check once the age the client reported
+            // is more than `age_window_ms` from the server's own: from the spend on that takes at most twice the window.
+            (Some(ledger), Some(id)) => {
+                let hold = self.age_window_ms.saturating_mul(2).saturating_add(1);
+                ledger.spend(id, self.now_ms, self.now_ms.saturating_add(hold))
+            }
             (Some(_), None) => false,
             (None, _) => true,
         }
@@ -712,8 +729,10 @@ impl AntiReplay for ReplayState {
         if q.now_ms < self.started_ms.saturating_add(retain) {
             return false;
         }
+        // `expires` is the last instant a repeat can still look fresh (twice the window after the first), so an entry is
+        // kept through it and dropped one tick later.
         self.entries
-            .retain(|(_, expires)| expires.is_none_or(|t| t > q.now_ms));
+            .retain(|(_, expires)| expires.is_none_or(|t| t >= q.now_ms));
         if self.entries.iter().any(|(k, _)| k.as_slice() == q.binder) {
             return false;
         }
@@ -817,20 +836,32 @@ mod tests {
     }
 
     #[test]
-    fn the_ledger_remembers_in_order_and_forgets_the_oldest() {
+    fn the_ledger_remembers_until_its_time_and_refuses_when_full() {
         let l = ledger(2);
         assert!(l.is_empty());
-        assert!(l.spend([1; NONCE_LEN]));
-        assert!(l.spend([2; NONCE_LEN]));
-        assert!(!l.spend([2; NONCE_LEN]), "a second spend is refused");
+        assert!(l.spend([1; NONCE_LEN], 0, 100));
+        assert!(l.spend([2; NONCE_LEN], 0, 200));
+        assert!(
+            !l.spend([2; NONCE_LEN], 0, 200),
+            "a second spend is refused"
+        );
         assert!(l.is_spent(&[1; NONCE_LEN]) && l.is_spent(&[2; NONCE_LEN]));
-        assert!(l.spend([3; NONCE_LEN]));
+        // Full: nothing is forgotten before its time, the new ticket is refused.
+        assert!(!l.spend([3; NONCE_LEN], 99, 300));
         assert_eq!(l.len(), 2);
-        assert!(!l.is_spent(&[1; NONCE_LEN]), "the oldest is forgotten");
-        assert!(l.is_spent(&[3; NONCE_LEN]));
+        assert!(l.is_spent(&[1; NONCE_LEN]));
+        // At the moment the oldest may be forgotten, it is, and only it.
+        assert!(l.spend([3; NONCE_LEN], 100, 300));
+        assert_eq!(l.len(), 2);
+        assert!(
+            !l.is_spent(&[1; NONCE_LEN]),
+            "the oldest is forgotten at its time"
+        );
+        assert!(l.is_spent(&[2; NONCE_LEN]) && l.is_spent(&[3; NONCE_LEN]));
         // A handle shares the state.
         let h = l.clone();
-        assert!(h.spend([4; NONCE_LEN]));
+        assert!(!h.spend([4; NONCE_LEN], 150, 400), "full again");
+        assert!(h.spend([4; NONCE_LEN], 200, 400));
         assert!(l.is_spent(&[4; NONCE_LEN]));
     }
 
