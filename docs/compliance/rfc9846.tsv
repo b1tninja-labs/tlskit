@@ -204,7 +204,7 @@ id	level	role	requirement	status	test	note
 4.5.1.2-p2-s2	MUST	both	The end-entity certificate allows signing with a scheme the peer listed (digitalSignature bit, key compatible).	na	-	Certificate checks are the caller's (D8); the engine checks the CertificateVerify scheme against the offered list
 4.5.1.2-p2-s3	SHOULD	both	A chain contains a certificate issued by a listed certificate_authorities CA.	na	-	Chain choice is the caller's (D8)
 4.5.1.2-p4-s1	MUST	client	A client's end-entity certificate matches the recognised oid_filters.	na	-	The engine recognises no certificate extension OID (D8); the caller builds credentials that satisfy the filters it recognises, and the filters are skipped (4.3.5-p3-s2)
-4.5.1.2-p6-s1	MAY	server	Servers may require server_name.	open	compliance_rfc9846::server_cannot_require_server_name	Servers cannot be configured to require it; XS (B10)
+4.5.1.2-p6-s1	MAY	server	Servers may require server_name.	ok	compliance_rfc9846::server_cannot_require_server_name	B10 built 2026-12-05: ServerConfig::require_server_name; the credential choice by name is tls13_server::the_selector_picks_the_chain_by_server_name
 4.5.1.2-p6-s2	SHOULD	client	A client sends server_name when the server is identified by name.	ok	tls13::client_hello_encode; audit_tls13::a_host_name_is_not_taken_for_an_ip_literal	
 4.5.1.2-p7-s1	MUST	both	All certificates sent are signed with an algorithm the peer advertised, when possible.	na	-	Chain choice is the caller's (D8)
 4.5.1.2-p8-s1	SHOULD	server	If no such chain exists the server sends a chain of its choice.	na	-	Chain choice is the caller's (D8)
@@ -360,7 +360,7 @@ id	level	role	requirement	status	test	note
 9.2-p6-s2	MUST	client	supported_groups and key_share come together; an empty client_shares list is allowed.	ok	tls13::client_hello_configuration_is_validated	
 9.2-p7-s1	MUST	server	A ClientHello that breaks those rules is aborted with missing_extension.	ok	review13::server_client_hello_version_and_mandatory_extensions; review13::server_accepts_a_psk_hello_without_signature_algorithms; audit_tls13::a_client_hello_without_signature_algorithms_or_groups_is_missing_an_extension	
 9.2-p8-s1	MUST	both	server_name is supported with applications that can use it.	ok	tls13_server::alpn_and_server_name; audit_tls13::a_host_name_is_not_taken_for_an_ip_literal	
-9.2-p8-s2	SHOULD	server	A server that requires server_name answers its absence with missing_extension.	open	compliance_rfc9846::server_cannot_require_server_name	XS; see 4.5.1.2-p6-s1
+9.2-p8-s2	SHOULD	server	A server that requires server_name answers its absence with missing_extension.	ok	compliance_rfc9846::server_cannot_require_server_name	Fatal missing_extension (109); see 4.5.1.2-p6-s1
 9.3-p1-s1	MUST	both	The protocol invariants are followed.	ok	review13::server_client_hello_version_and_mandatory_extensions; review13::client_server_hello_hostile_but_well_formed_fields	The substantive rows are 9.3-p3 and 9.3-p4
 9.3-p3-s1	MUST	both	Extensible fields are handled correctly.	ok	review13::server_client_hello_version_and_mandatory_extensions	
 9.3-p4-s1	MUST	client	A client supports every non-GREASE parameter it advertises.	ok	tls13::suites_and_groups	Config validation refuses a suite or group the engine cannot run

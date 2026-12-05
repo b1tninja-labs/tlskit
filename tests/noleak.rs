@@ -634,6 +634,12 @@ const INVENTORY: &[(&str, &str, Class, &str)] = &[
     ),
     (
         "tls13_server.rs",
+        "ServerCredential",
+        Class::Secret,
+        "the caller's signer; the chain is public and Debug shows only its length",
+    ),
+    (
+        "tls13_server.rs",
         "ServerExtension",
         Class::Public,
         "EncryptedExtensions choices, as sent",
@@ -2515,6 +2521,11 @@ const WIPES: &[(&str, &str, Wipe)] = &[
         "ServerHandshake",
         ViaGeneric("tls13_keys.rs", "Secret"),
     ),
+    (
+        "tls13_server.rs",
+        "ServerCredential",
+        No("the key is the caller's signer, which wipes itself; the chain is public"),
+    ),
     ("tls13_server.rs", "ServerInputs", Own),
     (
         "tls13_server.rs",
@@ -3324,6 +3335,10 @@ fn tls13_server_and_resumption(cov: &mut Coverage) {
     cov.hit("tls13_server.rs", "ServerConfig");
     cov.hit("tls13_server.rs", "ServerExtension");
     assert_debug_clean("ServerExtension", &cfg().extensions, &all);
+    let credential =
+        tlskit::tls13::ServerCredential::new(vec![plain.clone(), plain.clone()], FakeSigner);
+    assert_debug_clean("ServerCredential", &credential, &all);
+    cov.hit("tls13_server.rs", "ServerCredential");
 
     // Application data both ways; a forged record; garbage first.
     client.send_application_data(&plain).unwrap();

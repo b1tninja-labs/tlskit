@@ -186,7 +186,7 @@ DTLS 1.2 is its own matrix (RFC 6347), written by another agent. RFC 5077 (ticke
 
 | File | Rows | ok | partial | open | na | deviation |
 |---|---|---|---|---|---|---|
-| `rfc9846.tsv` | 412 | 326 | 21 | 6 | 56 | 3 |
+| `rfc9846.tsv` | 412 | 328 | 21 | 4 | 56 | 3 |
 
 `rfc9846.tsv`: RFC 9846, TLS 1.3 (PROPOSED STANDARD, 2026-07, current; it obsoletes RFC 8446, 5246, 5077, 6961, 7627 and 8422
 and updates 5705 and 6066), for the TLS 1.3 client engine and the TLS 1.3 server engine. The statements of RFC 9846 about TLS 1.2
@@ -252,7 +252,7 @@ are working days for one engineer who has read the sections, including tests aga
 | B7 | ffdhe groups (RFC 7919, not read) and secp521r1 | 4.3.8.1, 4.3.8.2 | 4 | `finite_field_groups_not_implemented` |
 | B8 | OCSP stapling: `status_request` in a CertificateEntry (RFC 6066 and RFC 6960, not read) | 4.5.1-p6, 4.5.1.1 | 2 | `certificate_status_not_implemented` |
 | B9 | One server that negotiates TLS 1.3 or TLS 1.2 | 4.3.1-p3, E.2 | 3 | `combined_server_negotiation_not_implemented` |
-| B10 | A server that requires `server_name` | 4.5.1.2-p6, 9.2-p8 | 0.5 | `server_cannot_require_server_name` |
+| B10 | A server that requires `server_name` and chooses its certificate by it: **built 2026-12-05**, rows `ok` (`compliance_rfc9846::server_cannot_require_server_name`, `tests/tls13_server.rs`) | 4.5.1.2-p6, 9.2-p8 | 0.5 | built |
 
 Open rows with no stub (the gap is under half a day and needs no row): `4.3.7-p7-s3`, a server sending `supported_groups`
 (part of B6).

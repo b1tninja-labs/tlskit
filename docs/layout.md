@@ -138,6 +138,8 @@ kept in step with the directory:
 - `tls12_resume.md`: TLS 1.2 resumption and the exporter in the client engine (`tls12`, a child module).
 - `review12.md`: independent review of the TLS 1.2 engines against the RFC text (`tests/review12.rs`).
 - `compliance-rfc5246.md`: the RFC 5246 conformance matrix (`docs/compliance/rfc5246.tsv`, `rfc5246-updates.tsv`), its sources, the tests it added and the mutation checks.
+- `tls13-ext.md`: the TLS 1.3 extensions of M12 (backlog B5, B6, B8, B9, B10): the credential selector and required server name, `signature_algorithms_cert`, certificate status, raw public keys, the combined TLS 1.3 and TLS 1.2 server: sources read, decisions, what is not built.
+- `mutations-tls13-ext.md`: the mutation record of `tls13-ext.md`, mutant to test (`tests/tls13_server.rs`, `tests/compliance_rfc9846.rs` and the files its rows name).
 - `tls13.md`: the TLS 1.3 client engine (`tls13`): sources read, decisions, mutation checks.
 - `tls13-server.md`: the TLS 1.3 server role as a test peer (`tls13_server`): sources read, decisions, mutation checks.
 - `loopback.md`: server-side resumption of the test-peer servers and the loopback rows: sources read, decisions, mutation table.

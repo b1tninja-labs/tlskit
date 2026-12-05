@@ -431,3 +431,13 @@ external PSK vector is published; the external PSK evidence is the independent c
 `docs/notes/interop.md`. Not read: RFC 9257 and RFC 9258 beyond that search (importers are not built), RFC 8773 (certificates with external
 PSKs), RFC 8470 (HTTP over 0-RTT, an application profile), RFC 7301 beyond what 4.3.10 says of ALPN, and RFC 9846 4.2.4 and 4.3.1 for this change
 (read for the earlier work).
+
+## TLS 1.3 extensions of M12: B10, B6, B8, B5, B9 (branch `tls13ext`, 2026-12-05; `docs/notes/tls13-ext.md`)
+
+Through `rfc_info`, `rfc_errata` and `rfc_read`. B10: RFC 9846 (PROPOSED STANDARD, current) 4.3 (L1504-1704, table 1: the extensions of each message,
+`client_certificate_type` and `server_certificate_type` are CH and EE, `status_request` CH, CR, CT, `signature_algorithms_cert` CH, CR), 9.2 (L4552-4613,
+paragraphs 7 and 8: a server MAY require `server_name`), 4.5.1 and 4.5.1.1 to 4.5.1.3 (L2783-3009, the Certificate structure with `X509(0)` and
+`RawPublicKey(2)`, certificate selection by `server_name` and the offered algorithms); RFC 6066 (PROPOSED STANDARD, current, updated by RFC 8446 and 9846;
+errata 3283 and 4817 verified, neither changes a rule used) section 3 (L292-412, paragraph 7: the unrecognised name, paragraph 13: the empty
+acknowledgement) and section 8 (L765-877) and 9 (L878-934). Not read for this step: RFC 6066 sections 4 to 7.
+

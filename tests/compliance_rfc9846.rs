@@ -459,10 +459,95 @@ fn certificate_status_not_implemented() {
     unimplemented!("status_request is never offered and an answer is unsupported_extension");
 }
 
+/// RFC 9846 9.2 (backlog B10, built 2026-12-05; the stub of this row is filled in here): a server MAY require
+/// `server_name` and SHOULD answer a ClientHello without it with a fatal `missing_extension` (109). The crate's own
+/// client, run without a name, gets exactly that alert from a server with `require_server_name`, and with a name the
+/// same pair completes (the control); a server without the switch accepts the nameless hello. RFC 6066 section 3: a
+/// name this server does not serve is a fatal `unrecognized_name` (112) under the default policy and the handshake
+/// goes on, with no `server_name` acknowledgement, under `Continue`.
 #[test]
-#[ignore = "not implemented: a server that requires the server_name extension and answers its absence with missing_extension; ROADMAP row M12 required server name"]
 fn server_cannot_require_server_name() {
-    unimplemented!("ServerConfig has no switch that requires server_name");
+    use tlskit::tls13::UnrecognizedNamePolicy;
+    let server = |f: &dyn Fn(&mut ServerConfig)| {
+        let mut cfg = ServerConfig {
+            cipher_suites: vec![CipherSuite::AES_128_GCM_SHA256],
+            groups: vec![NamedGroup::X25519],
+            certificate_chain: vec![vec![1, 2, 3, 4]],
+            ..ServerConfig::default()
+        };
+        f(&mut cfg);
+        Server::new(
+            cfg,
+            ServerInputs {
+                random: [0x5a; 32],
+                x25519_secret: Some([0x21; 32]),
+                p256_secret: Some([0x22; 32]),
+                p384_secret: Some([0x23; 48]),
+            },
+            Stub,
+        )
+        .unwrap()
+    };
+    let client = |name: Option<&str>| {
+        let cfg = Config {
+            server_name: name.map(str::to_owned),
+            cipher_suites: vec![CipherSuite::AES_128_GCM_SHA256],
+            ..Config::default()
+        };
+        Client::new(cfg, inputs(), Anyone).unwrap()
+    };
+    let fatal = |a: Alert| [21, 3, 3, 0, 2, 2, a.to_u8()];
+    let finish = |mut c: Client<Anyone>, mut s: Server<Stub>| {
+        for _ in 0..30 {
+            let (co, so) = (c.take_output(), s.take_output());
+            if co.is_empty() && so.is_empty() {
+                break;
+            }
+            s.handle_input(&co).unwrap();
+            c.handle_input(&so).unwrap();
+        }
+        assert!(c.is_connected() && s.is_connected());
+        c
+    };
+    // Required, absent: missing_extension, fatal, and nothing else sent.
+    let mut s = server(&|c| c.require_server_name = true);
+    let mut c = client(None);
+    assert_eq!(
+        s.handle_input(&c.take_output()),
+        Err(Error::Alert(Alert::MissingExtension))
+    );
+    assert_eq!(s.take_output(), fatal(Alert::MissingExtension));
+    // Required, present: the same pair completes. Not required, absent: accepted.
+    finish(
+        client(Some(NAME)),
+        server(&|c| c.require_server_name = true),
+    );
+    finish(client(None), server(&|_| {}));
+    // An unrecognised name: fatal unrecognized_name, or continue with no acknowledgement.
+    let serves_other = |c: &mut ServerConfig| c.server_names = vec!["other.test".into()];
+    let mut s = server(&serves_other);
+    assert_eq!(
+        s.handle_input(&client(Some(NAME)).take_output()),
+        Err(Error::Alert(Alert::UnrecognizedName))
+    );
+    assert_eq!(s.take_output(), fatal(Alert::UnrecognizedName));
+    let c = finish(
+        client(Some(NAME)),
+        server(&|c| {
+            serves_other(c);
+            c.unrecognized_name = UnrecognizedNamePolicy::Continue;
+        }),
+    );
+    assert!(
+        c.handshake().server_extensions().is_empty(),
+        "no acknowledgement of a name that was not used"
+    );
+    // The recognised name is acknowledged, in the control run.
+    let c = finish(
+        client(Some(NAME)),
+        server(&|c| c.server_names = vec![NAME.into()]),
+    );
+    assert_eq!(c.handshake().server_extensions(), &[(0, vec![])]);
 }
 
 /// RFC 9846 4.3.8.1 and 4.3.8.2 (backlog B7, built 2026-12-05; the stub `finite_field_groups_not_implemented` of this row

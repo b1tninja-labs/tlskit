@@ -23,7 +23,11 @@
 //! * Selection: the cipher suite (the server's order), the group (a group for which the client sent a share, the
 //!   server's order; otherwise a HelloRetryRequest for the server's most preferred group the client supports; no
 //!   overlap is `handshake_failure`), the signature scheme (the [`Signer`]'s, which must be in the client's
-//!   `signature_algorithms`), ALPN (RFC 7301) and the server name (RFC 6066), both surfaced to the caller.
+//!   `signature_algorithms`), ALPN (RFC 7301) and the server name (RFC 6066), both surfaced to the caller. With
+//!   [`ServerHandshake::new_with_credentials`] the certificate chain is chosen per connection by a
+//!   [`CredentialSelector`] (by `server_name` and the client's schemes, RFC 9846 4.5.1.2); a server that requires the
+//!   name ([`ServerConfig::require_server_name`]) answers its absence with `missing_extension` (9.2), and a name it
+//!   does not serve is fatal or tolerated by [`ServerConfig::unrecognized_name`] (RFC 6066 3).
 //! * HelloRetryRequest (4.2.4) with an optional caller-supplied `cookie`; the second ClientHello is checked against the
 //!   first (4.2.2): everything but the key share, cookie, `early_data`, `padding` and `pre_shared_key` is unchanged.
 //! * ServerHello, EncryptedExtensions, Certificate (opaque chain octets from the caller), CertificateVerify (the
@@ -172,6 +176,170 @@ pub enum ServerExtension {
     },
 }
 
+/// What a server does with a `server_name` it does not recognise (RFC 6066 section 3, read: the server SHOULD either
+/// abort with a fatal `unrecognized_name(112)` or continue; a warning-level alert is NOT RECOMMENDED because the
+/// client's reaction to it is unpredictable, so this server never sends one).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UnrecognizedNamePolicy {
+    /// Abort the handshake with a fatal `unrecognized_name` alert (the default).
+    #[default]
+    Abort,
+    /// Continue the handshake with the default credential and acknowledge no name: the empty `server_name` of
+    /// EncryptedExtensions says the server used the name (RFC 6066 section 3), and it did not. The client's own
+    /// endpoint identification then decides whether to go on.
+    Continue,
+}
+
+/// A certificate chain with the key that signs for it, one of the choices of a [`CredentialSelector`].
+///
+/// The chain is opaque (the crate parses no X.509, decision D8), so what a credential is *for* is stated by the caller
+/// in the fields below.
+pub struct ServerCredential<S> {
+    /// The chain, leaf first, as opaque DER octets.
+    pub chain: Vec<Vec<u8>>,
+    /// The signer for the leaf's key (it must belong to the first certificate of `chain`).
+    pub signer: S,
+    /// The names this chain serves, compared case-insensitively. A leading `*.` stands for exactly one label (so
+    /// `*.example.test` serves `a.example.test` and not `example.test` or `a.b.example.test`). Empty: a default
+    /// credential, for any name and for none.
+    pub server_names: Vec<String>,
+}
+
+impl<S: Signer> ServerCredential<S> {
+    /// A credential with no names (a default credential).
+    #[must_use]
+    pub fn new(chain: Vec<Vec<u8>>, signer: S) -> Self {
+        Self {
+            chain,
+            signer,
+            server_names: Vec::new(),
+        }
+    }
+
+    /// Sets [`ServerCredential::server_names`].
+    #[must_use]
+    pub fn with_server_names(mut self, names: &[&str]) -> Self {
+        self.server_names = names.iter().map(|n| (*n).into()).collect();
+        self
+    }
+}
+
+impl<S> fmt::Debug for ServerCredential<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "ServerCredential({} certificates, key redacted)",
+            self.chain.len()
+        )
+    }
+}
+
+/// What a [`CredentialSelector`] is told about a ClientHello.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CredentialRequest {
+    /// The `host_name` of the client's `server_name`, when it sent one.
+    pub server_name: Option<String>,
+    /// The client's `signature_algorithms`, in its order of preference (the schemes it can verify in a
+    /// CertificateVerify, RFC 9846 section 4.3.3).
+    pub signature_algorithms: Vec<SignatureScheme>,
+    /// What this server does with a name no credential serves ([`ServerConfig::unrecognized_name`]).
+    pub unrecognized_name: UnrecognizedNamePolicy,
+}
+
+/// What a [`CredentialSelector`] is told about one candidate, in the order the caller gave the credentials.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CredentialInfo<'a> {
+    /// [`ServerCredential::server_names`].
+    pub server_names: &'a [String],
+    /// The scheme the credential's signer signs with.
+    pub scheme: SignatureScheme,
+}
+
+/// A selector's answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CredentialChoice {
+    /// The index of the chosen credential among the candidates.
+    pub index: usize,
+    /// The choice used the client's `server_name` (the engine then acknowledges it with an empty `server_name` in
+    /// EncryptedExtensions, RFC 6066 section 3).
+    pub name_used: bool,
+}
+
+/// The caller's hook that chooses the certificate chain by what the client said (RFC 9846 section 4.5.1.2: the
+/// `server_name` guides certificate selection, and the sender chooses among several certificates by the peer's
+/// `signature_algorithms`). It runs once per connection, on the first ClientHello that needs a certificate.
+pub trait CredentialSelector {
+    /// Picks one of `candidates`.
+    ///
+    /// # Errors
+    ///
+    /// The fatal alert to send: `unrecognized_name` for a name nothing serves, `handshake_failure` when no credential
+    /// can sign with a scheme the client lists, or any other.
+    fn select(
+        &mut self,
+        request: &CredentialRequest,
+        candidates: &[CredentialInfo<'_>],
+    ) -> core::result::Result<CredentialChoice, Alert>;
+}
+
+/// Whether `pattern` (a [`ServerCredential::server_names`] entry) serves `name`.
+fn name_matches(pattern: &str, name: &str) -> bool {
+    match pattern.strip_prefix("*.") {
+        Some(rest) => name
+            .split_once('.')
+            .is_some_and(|(label, tail)| !label.is_empty() && tail.eq_ignore_ascii_case(rest)),
+        None => pattern.eq_ignore_ascii_case(name),
+    }
+}
+
+/// The selector [`ServerHandshake::new_with_credentials`] installs: the credentials whose
+/// [`ServerCredential::server_names`] serve the client's name, else (per [`UnrecognizedNamePolicy`]) the default
+/// credentials (those with no names, or all of them when none is a default); among those, the first whose signer's
+/// scheme the client lists.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NameSelector;
+
+impl CredentialSelector for NameSelector {
+    fn select(
+        &mut self,
+        request: &CredentialRequest,
+        candidates: &[CredentialInfo<'_>],
+    ) -> core::result::Result<CredentialChoice, Alert> {
+        let named: Vec<usize> = match &request.server_name {
+            Some(n) => (0..candidates.len())
+                .filter(|&i| {
+                    candidates[i]
+                        .server_names
+                        .iter()
+                        .any(|p| name_matches(p, n))
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+        let name_used = !named.is_empty();
+        let pool: Vec<usize> = if name_used {
+            named
+        } else if request.server_name.is_some()
+            && request.unrecognized_name == UnrecognizedNamePolicy::Abort
+        {
+            return Err(Alert::UnrecognizedName);
+        } else {
+            let defaults: Vec<usize> = (0..candidates.len())
+                .filter(|&i| candidates[i].server_names.is_empty())
+                .collect();
+            if defaults.is_empty() {
+                (0..candidates.len()).collect()
+            } else {
+                defaults
+            }
+        };
+        pool.into_iter()
+            .find(|&i| request.signature_algorithms.contains(&candidates[i].scheme))
+            .map(|index| CredentialChoice { index, name_used })
+            .ok_or(Alert::HandshakeFailure)
+    }
+}
+
 /// What the caller chooses for a server connection.
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
@@ -185,13 +353,17 @@ pub struct ServerConfig {
     /// The server names the certificate is for (case-insensitive). Empty: any name, or none, is accepted. A name
     /// the client sends that is not listed is `unrecognized_name`.
     pub server_names: Vec<String>,
-    /// Refuse a ClientHello without a `server_name` extension with `missing_extension` (RFC 9846, 9.2).
+    /// Refuse a ClientHello without a `server_name` extension with `missing_extension` (RFC 9846, 9.2: a server MAY
+    /// require the extension and SHOULD answer its absence so).
     pub require_server_name: bool,
     /// The ALPN protocols the server speaks, most preferred first. Empty: ALPN is not used. When the client
     /// offers ALPN and none matches, the handshake fails with `no_application_protocol` (RFC 7301, 3.2).
     pub alpn: Vec<Vec<u8>>,
     /// The EncryptedExtensions, in wire order.
     pub extensions: Vec<ServerExtension>,
+    /// What to do with a `server_name` that is not in [`ServerConfig::server_names`] (when that list is not empty) or
+    /// that no credential serves ([`CredentialSelector`]). Default: abort with `unrecognized_name`.
+    pub unrecognized_name: UnrecognizedNamePolicy,
     /// A `cookie` to put in a HelloRetryRequest. When set, every handshake is retried once (a cookie round trip) and
     /// the second ClientHello must echo it exactly. The cookie is opaque to the engine; a stateless deployment would
     /// make it a MAC over the first ClientHello, which is the caller's job.
@@ -223,6 +395,7 @@ impl Default for ServerConfig {
             certificate_chain: Vec::new(),
             server_names: Vec::new(),
             require_server_name: false,
+            unrecognized_name: UnrecognizedNamePolicy::Abort,
             alpn: Vec::new(),
             extensions: alloc::vec![ServerExtension::ServerName, ServerExtension::Alpn],
             retry_cookie: None,
@@ -689,7 +862,16 @@ fn parse_server_name(data: &[u8]) -> Result<Option<String>> {
 #[allow(clippy::struct_excessive_bools)] // independent protocol facts, each read separately
 pub struct ServerHandshake<S: Signer> {
     cfg: ServerConfig,
-    signer: S,
+    /// The candidates; the single credential of [`ServerHandshake::new`] is the only one when there is no selector.
+    credentials: Vec<ServerCredential<S>>,
+    selector: Option<Box<dyn CredentialSelector + Send>>,
+    /// The credential in use (index into `credentials`) once `credential_chosen`.
+    chosen: usize,
+    credential_chosen: bool,
+    /// The selector said the client's name guided the choice (true without a selector).
+    credential_name_used: bool,
+    /// The client's `server_name` is acknowledged in EncryptedExtensions.
+    name_used: bool,
     state: State,
     out: VecDeque<Action>,
     random: [u8; 32],
@@ -773,12 +955,64 @@ impl<S: Signer> ServerHandshake<S> {
     ///
     /// As [`ServerHandshake::new`].
     pub fn new_with_groups(
-        cfg: ServerConfig,
-        mut inputs: ServerInputs,
+        mut cfg: ServerConfig,
+        inputs: ServerInputs,
         extra: ExtraSecrets,
         signer: S,
     ) -> Result<Self> {
-        Self::validate(&cfg, &inputs, &extra, &signer)?;
+        let chain = core::mem::take(&mut cfg.certificate_chain);
+        let mut credential = ServerCredential::new(chain, signer);
+        credential.server_names.clone_from(&cfg.server_names);
+        Self::build(cfg, inputs, extra, alloc::vec![credential], None)
+    }
+
+    /// As [`ServerHandshake::new_with_groups`] with several credentials and a [`CredentialSelector`] that picks one
+    /// per connection by the client's `server_name` and `signature_algorithms` (RFC 9846 section 4.5.1.2). The
+    /// installed selector is [`NameSelector`]; [`ServerHandshake::with_credential_selector`] replaces it.
+    /// [`ServerConfig::certificate_chain`] is ignored: the chains are those of `credentials`.
+    ///
+    /// # Errors
+    ///
+    /// As [`ServerHandshake::new`] for each credential, and `Error::Invalid` for none.
+    pub fn new_with_credentials(
+        cfg: ServerConfig,
+        inputs: ServerInputs,
+        extra: ExtraSecrets,
+        credentials: Vec<ServerCredential<S>>,
+    ) -> Result<Self> {
+        Self::build(
+            cfg,
+            inputs,
+            extra,
+            credentials,
+            Some(Box::new(NameSelector)),
+        )
+    }
+
+    /// Replaces the selector of a server built with [`ServerHandshake::new_with_credentials`].
+    #[must_use]
+    pub fn with_credential_selector(
+        mut self,
+        selector: Box<dyn CredentialSelector + Send>,
+    ) -> Self {
+        self.selector = Some(selector);
+        self
+    }
+
+    fn build(
+        cfg: ServerConfig,
+        mut inputs: ServerInputs,
+        extra: ExtraSecrets,
+        credentials: Vec<ServerCredential<S>>,
+        selector: Option<Box<dyn CredentialSelector + Send>>,
+    ) -> Result<Self> {
+        Self::validate(&cfg, &inputs, &extra)?;
+        if credentials.is_empty() {
+            return Err(Error::Invalid("no credential"));
+        }
+        for c in &credentials {
+            Self::validate_credential(c)?;
+        }
         let mut ephemerals = Vec::new();
         if let Some(s) = inputs.x25519_secret.take() {
             ephemerals.push((
@@ -800,7 +1034,12 @@ impl<S: Signer> ServerHandshake<S> {
         Ok(Self {
             random: inputs.random,
             cfg,
-            signer,
+            credentials,
+            selector,
+            chosen: 0,
+            credential_chosen: false,
+            credential_name_used: true,
+            name_used: false,
             state: State::WaitClientHello,
             out: VecDeque::new(),
             ephemerals,
@@ -1462,12 +1701,20 @@ impl<S: Signer> ServerHandshake<S> {
         fresh
     }
 
-    fn validate(
-        cfg: &ServerConfig,
-        inputs: &ServerInputs,
-        extra: &ExtraSecrets,
-        signer: &S,
-    ) -> Result<()> {
+    fn validate_credential(c: &ServerCredential<S>) -> Result<()> {
+        if c.chain.is_empty() || c.chain.iter().any(|c| c.is_empty() || c.len() >= 1 << 24) {
+            return Err(Error::Invalid("certificate chain"));
+        }
+        if !valid_in_certificate_verify(c.signer.scheme().0) {
+            return Err(Error::Unsupported("signature scheme in CertificateVerify"));
+        }
+        if c.server_names.iter().any(String::is_empty) {
+            return Err(Error::Invalid("empty server name"));
+        }
+        Ok(())
+    }
+
+    fn validate(cfg: &ServerConfig, inputs: &ServerInputs, extra: &ExtraSecrets) -> Result<()> {
         if cfg.cipher_suites.is_empty() || cfg.cipher_suites.iter().any(|s| s.hash().is_none()) {
             return Err(Error::Unsupported("cipher suite"));
         }
@@ -1488,17 +1735,6 @@ impl<S: Signer> ServerHandshake<S> {
             if cfg.groups[..i].contains(g) {
                 return Err(Error::Invalid("duplicate group"));
             }
-        }
-        if cfg.certificate_chain.is_empty()
-            || cfg
-                .certificate_chain
-                .iter()
-                .any(|c| c.is_empty() || c.len() >= 1 << 24)
-        {
-            return Err(Error::Invalid("certificate chain"));
-        }
-        if !valid_in_certificate_verify(signer.scheme().0) {
-            return Err(Error::Unsupported("signature scheme in CertificateVerify"));
         }
         if inputs.random == HELLO_RETRY_REQUEST_RANDOM
             || inputs.random[24..] == DOWNGRADE_TLS12
@@ -1592,7 +1828,14 @@ impl<S: Signer> ServerHandshake<S> {
     /// The caller's signer, for reading back what it recorded.
     #[must_use]
     pub fn signer(&self) -> &S {
-        &self.signer
+        &self.credentials[self.chosen].signer
+    }
+
+    /// The index of the credential in use among those given to [`ServerHandshake::new_with_credentials`] (0 for
+    /// [`ServerHandshake::new`]), once the ClientHello chose one.
+    #[must_use]
+    pub fn selected_credential(&self) -> Option<usize> {
+        self.credential_chosen.then_some(self.chosen)
     }
 
     /// The negotiated cipher suite, once chosen.
@@ -1726,7 +1969,7 @@ impl<S: Signer> ServerHandshake<S> {
 
     /// The checks and selections that depend on the configuration: returns the suite, and the offered group's
     /// share (`None` when no share is acceptable) together with the group to ask for in that case.
-    fn select(&self, h: &Hello) -> Result<(CipherSuite, Selection)> {
+    fn select(&mut self, h: &Hello) -> Result<(CipherSuite, Selection)> {
         let suite = *self
             .cfg
             .cipher_suites
@@ -1766,13 +2009,45 @@ impl<S: Signer> ServerHandshake<S> {
     /// Certificate authentication needs `signature_algorithms` (RFC 9846, 4.3.3: a server that authenticates
     /// through a certificate and gets none MUST abort with `missing_extension`), and the scheme of the signer
     /// among them (4.5.2).
-    fn require_signature_algorithms(&self, h: &Hello) -> Result<()> {
+    fn require_signature_algorithms(&mut self, h: &Hello) -> Result<()> {
         let Some(sigalgs) = &h.sigalgs else {
             return Err(alert(Alert::MissingExtension));
         };
-        if !sigalgs.contains(&self.signer.scheme().0) {
+        self.choose_credential(h, sigalgs)?;
+        if !sigalgs.contains(&self.credentials[self.chosen].signer.scheme().0) {
             return Err(alert(Alert::HandshakeFailure));
         }
+        Ok(())
+    }
+
+    /// Asks the selector (once per connection; a second ClientHello after a HelloRetryRequest repeats every
+    /// extension that matters, 4.2.2) which credential answers this ClientHello.
+    fn choose_credential(&mut self, h: &Hello, sigalgs: &[u16]) -> Result<()> {
+        if self.credential_chosen {
+            return Ok(());
+        }
+        if let Some(selector) = self.selector.as_mut() {
+            let request = CredentialRequest {
+                server_name: h.server_name.clone(),
+                signature_algorithms: sigalgs.iter().map(|s| SignatureScheme(*s)).collect(),
+                unrecognized_name: self.cfg.unrecognized_name,
+            };
+            let infos: Vec<CredentialInfo<'_>> = self
+                .credentials
+                .iter()
+                .map(|c| CredentialInfo {
+                    server_names: &c.server_names,
+                    scheme: c.signer.scheme(),
+                })
+                .collect();
+            let choice = selector.select(&request, &infos).map_err(alert)?;
+            if choice.index >= self.credentials.len() {
+                return Err(alert(Alert::InternalError));
+            }
+            self.chosen = choice.index;
+            self.credential_name_used = choice.name_used;
+        }
+        self.credential_chosen = true;
         Ok(())
     }
 
@@ -1780,15 +2055,21 @@ impl<S: Signer> ServerHandshake<S> {
         if self.cfg.require_server_name && h.server_name.is_none() {
             return Err(alert(Alert::MissingExtension));
         }
+        let mut name_used = h.server_name.is_some();
         if let Some(name) = &h.server_name {
-            if !self.cfg.server_names.is_empty()
+            if self.selector.is_none()
+                && !self.cfg.server_names.is_empty()
                 && !self
                     .cfg
                     .server_names
                     .iter()
                     .any(|n| n.eq_ignore_ascii_case(name))
             {
-                return Err(alert(Alert::UnrecognizedName));
+                // RFC 6066 section 3: abort with a fatal unrecognized_name, or continue (never a warning).
+                match self.cfg.unrecognized_name {
+                    UnrecognizedNamePolicy::Abort => return Err(alert(Alert::UnrecognizedName)),
+                    UnrecognizedNamePolicy::Continue => name_used = false,
+                }
             }
         }
         self.selected_alpn = None;
@@ -1802,6 +2083,7 @@ impl<S: Signer> ServerHandshake<S> {
             self.selected_alpn = Some(p.clone());
         }
         self.server_name.clone_from(&h.server_name);
+        self.name_used = name_used && self.credential_name_used;
         Ok(())
     }
 
@@ -2220,8 +2502,11 @@ impl<S: Signer> ServerHandshake<S> {
         // Certificate (4.5.1): an empty context and a chain of entries with no extensions.
         let mut cert = Writer::new();
         cert.vec8(|_| Ok(()))?;
+        if !self.credential_chosen {
+            return Err(alert(Alert::InternalError));
+        }
         cert.vec24(|list| {
-            for c in &self.cfg.certificate_chain {
+            for c in &self.credentials[self.chosen].chain {
                 list.vec24(|w| {
                     w.bytes(c);
                     Ok(())
@@ -2235,12 +2520,14 @@ impl<S: Signer> ServerHandshake<S> {
         self.queue_handshake(cert);
         // CertificateVerify (4.5.2).
         let content = certificate_verify_content(true, &th.current());
-        let signature = self
+        let credential = &mut self.credentials[self.chosen];
+        let scheme = credential.signer.scheme();
+        let signature = credential
             .signer
             .sign(&content)
             .map_err(|_| alert(Alert::InternalError))?;
         let mut cv = Writer::new();
-        cv.u16(self.signer.scheme().0);
+        cv.u16(scheme.0);
         cv.vec16(|w| {
             w.bytes(&signature);
             Ok(())
@@ -2324,7 +2611,7 @@ impl<S: Signer> ServerHandshake<S> {
         for e in &self.cfg.extensions {
             match e {
                 ServerExtension::ServerName => {
-                    if self.server_name.is_some() {
+                    if self.name_used {
                         list.u16(ext::SERVER_NAME);
                         list.vec16(|_| Ok(()))?;
                     }
@@ -2660,10 +2947,46 @@ impl<S: Signer> Server<S> {
         extra: ExtraSecrets,
         signer: S,
     ) -> Result<Self> {
+        Ok(Self::over(ServerHandshake::new_with_groups(
+            cfg, inputs, extra, signer,
+        )?))
+    }
+
+    /// As [`Server::new_with_groups`] with several credentials and a selector; see
+    /// [`ServerHandshake::new_with_credentials`].
+    ///
+    /// # Errors
+    ///
+    /// As [`ServerHandshake::new_with_credentials`].
+    pub fn new_with_credentials(
+        cfg: ServerConfig,
+        inputs: ServerInputs,
+        extra: ExtraSecrets,
+        credentials: Vec<ServerCredential<S>>,
+    ) -> Result<Self> {
+        Ok(Self::over(ServerHandshake::new_with_credentials(
+            cfg,
+            inputs,
+            extra,
+            credentials,
+        )?))
+    }
+
+    /// Replaces the credential selector; see [`ServerHandshake::with_credential_selector`].
+    #[must_use]
+    pub fn with_credential_selector(
+        mut self,
+        selector: Box<dyn CredentialSelector + Send>,
+    ) -> Self {
+        self.hs = self.hs.with_credential_selector(selector);
+        self
+    }
+
+    fn over(hs: ServerHandshake<S>) -> Self {
         let mut rx = Tls13Receiver::new();
         rx.set_endpoint(Endpoint::Server);
-        Ok(Self {
-            hs: ServerHandshake::new_with_groups(cfg, inputs, extra, signer)?,
+        Self {
+            hs,
             tx: Tls13Sender::new(),
             rx,
             hb: HandshakeBuffer::new(),
@@ -2678,7 +3001,7 @@ impl<S: Signer> Server<S> {
             probe: None,
             early_data: VecDeque::new(),
             early_received: 0,
-        })
+        }
     }
 
     /// Chooses how the record version field of what the client sends is checked (default

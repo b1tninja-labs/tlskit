@@ -22,8 +22,10 @@ use tlskit::bignum::Uint;
 use tlskit::record::{ContentType, Tls13Receiver, Tls13Sender, Tls13Suite};
 use tlskit::rsa::{HashAlg, RsaPrivateKey, RsaPublicKey};
 use tlskit::tls13::{
-    Action, CipherSuite, Client, ClientExtension, ClientInputs, Config, Event, Level, NamedGroup,
-    Server, ServerConfig, ServerExtension, ServerHandshake, ServerInputs, Signer,
+    Action, CipherSuite, Client, ClientExtension, ClientInputs, Config, CredentialChoice,
+    CredentialInfo, CredentialRequest, CredentialSelector, Event, Level, NamedGroup, Server,
+    ServerConfig, ServerCredential, ServerExtension, ServerHandshake, ServerInputs, Signer,
+    UnrecognizedNamePolicy,
 };
 use tlskit::{Alert, Error, Result, ecdsa, p256, p384};
 
@@ -2784,4 +2786,320 @@ fn rfc8448_server_over_records_sends_the_trace_records() {
         s.handle_input(&w).unwrap();
         assert_eq!(s.poll_event(), Some(Event::HandshakeComplete));
     }
+}
+
+// ------------------------------------------------------------------ credential selection (backlog B10, M12)
+
+/// A distinct fake chain: the first certificate is `tag` repeated, so a test can tell which chain was sent.
+fn chain_of(tag: u8) -> Vec<Vec<u8>> {
+    vec![vec![tag; 40], vec![0x30, 0x03, 0x02, 0x01, tag]]
+}
+
+/// Three credentials: `a.test` (P-256), `*.b.test` (P-384) and a default one with no name (P-256, tag 3).
+fn three_credentials() -> Vec<ServerCredential<AnySigner>> {
+    vec![
+        ServerCredential::new(chain_of(1), signer(Kind::P256)).with_server_names(&["a.test"]),
+        ServerCredential::new(chain_of(2), signer(Kind::P384)).with_server_names(&["*.b.test"]),
+        ServerCredential::new(chain_of(3), signer(Kind::P256)),
+    ]
+}
+
+fn credential_server(
+    creds: Vec<ServerCredential<AnySigner>>,
+    policy: UnrecognizedNamePolicy,
+) -> Server<AnySigner> {
+    let cfg = ServerConfig {
+        cipher_suites: vec![CipherSuite(0x1301)],
+        groups: vec![NamedGroup(0x001d)],
+        unrecognized_name: policy,
+        ..ServerConfig::default()
+    };
+    Server::new_with_credentials(
+        cfg,
+        server_inputs(),
+        tlskit::tls13::ExtraSecrets::default(),
+        creds,
+    )
+    .expect("server")
+}
+
+/// A client for `name` that accepts only `schemes` and verifies with the signer kind `kind`.
+fn named_client(name: &str, schemes: &[u16], kind: Kind) -> Client<VerifyAuth> {
+    let mut cfg = client_cfg(0x1301, &[0x001d]);
+    cfg.server_name = Some(name.into());
+    cfg.signature_algorithms = schemes.to_vec();
+    Client::new(cfg, client_inputs(&[]), verifier(kind)).expect("client")
+}
+
+const P256_ONLY: [u16; 1] = [0x0403];
+const P384_ONLY: [u16; 1] = [0x0503];
+const BOTH_EC: [u16; 2] = [0x0403, 0x0503];
+
+#[test]
+fn the_selector_picks_the_chain_by_server_name() {
+    for (name, kind, schemes, tag, index) in [
+        ("a.test", Kind::P256, &P256_ONLY[..], 1u8, 0usize),
+        ("A.TEST", Kind::P256, &BOTH_EC[..], 1, 0),
+        ("x.b.test", Kind::P384, &BOTH_EC[..], 2, 1),
+    ] {
+        let mut c = named_client(name, schemes, kind);
+        let mut s = credential_server(three_credentials(), UnrecognizedNamePolicy::Abort);
+        run(&mut c, &mut s, usize::MAX);
+        assert!(c.is_connected() && s.is_connected(), "{name}");
+        assert_eq!(s.handshake().selected_credential(), Some(index), "{name}");
+        assert_eq!(
+            c.handshake().authenticator().chain,
+            chain_of(tag),
+            "{name}: the chain of the credential"
+        );
+        assert_eq!(
+            s.handshake().signer().scheme().0,
+            schemes_of(kind),
+            "{name}"
+        );
+        // The name was used to choose: RFC 6066 section 3 wants the empty server_name in EncryptedExtensions.
+        assert_eq!(c.handshake().server_extensions(), &[(0, vec![])], "{name}");
+    }
+}
+
+fn schemes_of(kind: Kind) -> u16 {
+    match kind {
+        Kind::P256 => 0x0403,
+        Kind::P384 => 0x0503,
+        Kind::Rsa => 0x0804,
+    }
+}
+
+#[test]
+fn a_wildcard_name_serves_one_label_only() {
+    // `*.b.test` serves one label: `b.test` and `x.y.b.test` are unrecognised, so the default credential would
+    // answer under `Continue` and the handshake fails under `Abort`.
+    for name in ["b.test", "x.y.b.test", ".b.test"] {
+        let mut c = named_client(name, &BOTH_EC, Kind::P256);
+        let mut s = credential_server(three_credentials(), UnrecognizedNamePolicy::Abort);
+        let err = (0..8).find_map(|_| {
+            let co = c.take_output();
+            s.handle_input(&co).err()
+        });
+        assert_eq!(err, Some(Error::Alert(Alert::UnrecognizedName)), "{name}");
+        let mut c = named_client(name, &BOTH_EC, Kind::P256);
+        let mut s = credential_server(three_credentials(), UnrecognizedNamePolicy::Continue);
+        run(&mut c, &mut s, usize::MAX);
+        assert_eq!(s.handshake().selected_credential(), Some(2), "{name}");
+    }
+}
+
+/// RFC 6066 section 3: an unrecognised name is a fatal `unrecognized_name` or the handshake continues; with
+/// `Continue` the default credential answers and no `server_name` is acknowledged (the server did not use it).
+#[test]
+fn an_unrecognised_name_aborts_or_continues_without_an_acknowledgement() {
+    let mut c = named_client("c.test", &P256_ONLY, Kind::P256);
+    let mut s = credential_server(three_credentials(), UnrecognizedNamePolicy::Abort);
+    let hello = c.take_output();
+    assert_eq!(
+        s.handle_input(&hello),
+        Err(Error::Alert(Alert::UnrecognizedName))
+    );
+    // The alert is fatal-level (2), never a warning (RFC 6066 section 3: NOT RECOMMENDED).
+    let out = s.take_output();
+    assert_eq!(out, [21, 3, 3, 0, 2, 2, Alert::UnrecognizedName.to_u8()]);
+    assert_eq!(s.handshake().selected_credential(), None);
+
+    let mut c = named_client("c.test", &P256_ONLY, Kind::P256);
+    let mut s = credential_server(three_credentials(), UnrecognizedNamePolicy::Continue);
+    run(&mut c, &mut s, usize::MAX);
+    assert!(c.is_connected() && s.is_connected());
+    assert_eq!(s.handshake().selected_credential(), Some(2));
+    assert_eq!(c.handshake().authenticator().chain, chain_of(3));
+    assert_eq!(c.handshake().server_extensions(), &[], "no acknowledgement");
+    assert_eq!(
+        s.handshake().server_name(),
+        Some("c.test"),
+        "still surfaced"
+    );
+}
+
+/// The signature schemes the client lists choose among credentials that serve the same name, and a name whose only
+/// credential signs with a scheme the client lacks is `handshake_failure`, not another chain.
+#[test]
+fn the_selector_honours_the_offered_signature_schemes() {
+    let both = || {
+        vec![
+            ServerCredential::new(chain_of(1), signer(Kind::P256)).with_server_names(&["a.test"]),
+            ServerCredential::new(chain_of(2), signer(Kind::P384)).with_server_names(&["a.test"]),
+        ]
+    };
+    for (schemes, kind, want) in [
+        (&BOTH_EC[..], Kind::P256, 0usize),
+        (&P384_ONLY[..], Kind::P384, 1),
+        (&[0x0503u16, 0x0403][..], Kind::P384, 0),
+    ] {
+        // The third row lists P-384 first, but this server's order of credentials wins (P-256 first).
+        let kind = if want == 0 { Kind::P256 } else { kind };
+        let mut c = named_client("a.test", schemes, kind);
+        let mut s = credential_server(both(), UnrecognizedNamePolicy::Abort);
+        run(&mut c, &mut s, usize::MAX);
+        assert_eq!(
+            s.handshake().selected_credential(),
+            Some(want),
+            "{schemes:?}"
+        );
+    }
+    let mut c = named_client("a.test", &[0x0804], Kind::Rsa);
+    let mut s = credential_server(both(), UnrecognizedNamePolicy::Continue);
+    assert_eq!(
+        s.handle_input(&c.take_output()),
+        Err(Error::Alert(Alert::HandshakeFailure))
+    );
+}
+
+/// A caller's hook sees the request and the candidates and decides; its alert and a bad index are fatal.
+#[test]
+fn a_caller_hook_chooses_the_credential_and_its_failures_are_fatal() {
+    struct Hook {
+        seen: std::sync::Arc<std::sync::Mutex<Vec<(CredentialRequest, usize)>>>,
+        answer: std::result::Result<CredentialChoice, Alert>,
+    }
+    impl CredentialSelector for Hook {
+        fn select(
+            &mut self,
+            request: &CredentialRequest,
+            candidates: &[CredentialInfo<'_>],
+        ) -> std::result::Result<CredentialChoice, Alert> {
+            self.seen
+                .lock()
+                .unwrap()
+                .push((request.clone(), candidates.len()));
+            assert_eq!(candidates[0].server_names, ["a.test".to_owned()]);
+            assert_eq!(
+                candidates[1].scheme,
+                SignatureScheme::ECDSA_SECP384R1_SHA384
+            );
+            self.answer
+        }
+    }
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let hook = |answer| {
+        Box::new(Hook {
+            seen: seen.clone(),
+            answer,
+        })
+    };
+    // The hook ignores the name and takes credential 1.
+    let mut c = named_client("a.test", &BOTH_EC, Kind::P384);
+    let mut s = credential_server(three_credentials(), UnrecognizedNamePolicy::Abort)
+        .with_credential_selector(hook(Ok(CredentialChoice {
+            index: 1,
+            name_used: false,
+        })));
+    run(&mut c, &mut s, usize::MAX);
+    assert_eq!(c.handshake().authenticator().chain, chain_of(2));
+    assert_eq!(
+        c.handshake().server_extensions(),
+        &[],
+        "the hook said the name was not used"
+    );
+    {
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "once per connection");
+        let (req, n) = &seen[0];
+        assert_eq!(req.server_name.as_deref(), Some("a.test"));
+        assert_eq!(
+            req.signature_algorithms,
+            [
+                SignatureScheme::ECDSA_SECP256R1_SHA256,
+                SignatureScheme::ECDSA_SECP384R1_SHA384
+            ]
+        );
+        assert_eq!(*n, 3);
+    }
+    // Its alert is the connection's alert; an index out of range is an internal error.
+    for (answer, want) in [
+        (Err(Alert::AccessDenied), Alert::AccessDenied),
+        (
+            Ok(CredentialChoice {
+                index: 3,
+                name_used: true,
+            }),
+            Alert::InternalError,
+        ),
+    ] {
+        let mut c = named_client("a.test", &BOTH_EC, Kind::P256);
+        let mut s = credential_server(three_credentials(), UnrecognizedNamePolicy::Abort)
+            .with_credential_selector(hook(answer));
+        assert_eq!(s.handle_input(&c.take_output()), Err(Error::Alert(want)));
+    }
+}
+
+/// A hello retry round trip asks the selector once: the second ClientHello repeats every extension that matters.
+#[test]
+fn the_selector_is_asked_once_across_a_hello_retry_request() {
+    let scfg = ServerConfig {
+        cipher_suites: vec![CipherSuite(0x1301)],
+        groups: vec![NamedGroup(0x001d)],
+        ..ServerConfig::default()
+    };
+    let mut cfg2 = client_cfg(0x1301, &[0x0017]);
+    cfg2.server_name = Some("a.test".into());
+    cfg2.supported_groups = vec![0x0017, 0x001d];
+    let mut c2 = Client::new(cfg2, client_inputs(&[]), verifier(Kind::P256)).unwrap();
+    /// The default selector, counting its calls.
+    struct Counting(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+    impl CredentialSelector for Counting {
+        fn select(
+            &mut self,
+            request: &CredentialRequest,
+            candidates: &[CredentialInfo<'_>],
+        ) -> std::result::Result<CredentialChoice, Alert> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tlskit::tls13::NameSelector.select(request, candidates)
+        }
+    }
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut s = Server::new_with_credentials(
+        scfg,
+        server_inputs(),
+        tlskit::tls13::ExtraSecrets::default(),
+        three_credentials(),
+    )
+    .unwrap()
+    .with_credential_selector(Box::new(Counting(calls.clone())));
+    run(&mut c2, &mut s, usize::MAX);
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "asked once for two hellos"
+    );
+    assert!(
+        s.handshake().retry_sent(),
+        "the share was for another group"
+    );
+    assert!(c2.is_connected() && s.is_connected());
+    assert_eq!(s.handshake().selected_credential(), Some(0));
+    assert_eq!(c2.handshake().authenticator().chain, chain_of(1));
+}
+
+#[test]
+fn credentials_are_validated() {
+    let new = |creds: Vec<ServerCredential<AnySigner>>| {
+        Server::new_with_credentials(
+            ServerConfig::default(),
+            server_inputs(),
+            tlskit::tls13::ExtraSecrets::default(),
+            creds,
+        )
+        .err()
+    };
+    assert_eq!(new(vec![]), Some(Error::Invalid("no credential")));
+    assert_eq!(
+        new(vec![ServerCredential::new(vec![], signer(Kind::P256))]),
+        Some(Error::Invalid("certificate chain"))
+    );
+    assert_eq!(
+        new(vec![
+            ServerCredential::new(chain_of(1), signer(Kind::P256)).with_server_names(&[""])
+        ]),
+        Some(Error::Invalid("empty server name"))
+    );
+    assert!(new(three_credentials()).is_none());
 }
