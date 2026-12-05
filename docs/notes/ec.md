@@ -99,7 +99,9 @@ Known gap: the `y >= p` check in `PublicKey::from_sec1_uncompressed` has no acce
 `y + p < 2^k`, which needs a cubic solved). The `x >= p` check is tested with a constructed point; the all-ones `y` is
 refused by the equation as well. Reviewed, not mutation-proven.
 
-Not implemented: key generation with extra random bits (FIPS 186-5 A.2.1); compressed points; ECDH with P-521; X448;
+P-521 was added later (`docs/notes/groups.md`).
+
+Not implemented: key generation with extra random bits (FIPS 186-5 A.2.1); compressed points; X448;
 SEC 1 / PKCS#8 private key encodings; SPKI parsing (belongs with the certificate code); low-s normalisation (not
 needed by TLS; RFC 6979 vectors are not normalised).
 

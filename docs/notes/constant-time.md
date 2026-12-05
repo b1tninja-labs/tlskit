@@ -204,3 +204,14 @@ What a trace does not see: which operands an operation reads (a secret-indexed t
 `t[digit]`, still shows no change here, and the timing harness did not see it either), a branch that leaves the
 operation sequence unchanged (the `cswap` that branches instead of masking), and anything the compiler does to the code.
 Those are the contents of the open row `constant_time::generated_code_has_no_secret_dependent_branch`.
+
+## P-521 and the finite-field groups (branch `groups`, 2026-12-05)
+
+* `ecdsa::p521::tests::secret_scalar_operations_perform_the_same_operations_for_every_secret` is the macro test of the other
+  curves instantiated for P-521 (its scalar shapes are masked to the 521-bit order: the top-bit shape is `0x01`).
+* `ffdhe::tests::secret_exponentiation_performs_the_same_operations_for_every_exponent_and_peer`: six exponent shapes (the top
+  bit is forced, so "all zero octets" is `0x80 00 ..`) as `public_key` and as the key of `agree` against peers `2`, `p - 2`
+  and a scatter; the ladder length is the exponent width (232 bits for ffdhe2048), checked to be well below the modulus-width
+  ladder; the control is the public-exponent `Uint::mod_exp`.
+* `constant_time::measure_p521_and_ecdsa_nonce_inversion_classes` (`#[ignore]`d, run in release): P-521 ECDH scalar size, the nonce
+  1 against uniform, the deterministic signing key size. See the run record in `docs/notes/mutations-groups.md` if one was made.

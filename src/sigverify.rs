@@ -18,8 +18,9 @@
 //!   unless [`Policy::allow_legacy`] is set. So is an ECDSA pair where the hash is weaker than the key's curve
 //!   (SHA-256 on P-384); this is a policy choice of this helper, not a rule of the RFC.
 //!   MD5 and SHA-224 pairs are not implemented and not recognised (RFC 9846 section 4.3.3: MUST NOT be used).
-//! * `ecdsa_secp521r1_sha512` and the `EdDSA` schemes are recognised and refused with [`Error::Unsupported`]: the
-//!   crate has no P-521 or Edwards arithmetic.
+//! * `ecdsa_secp521r1_sha512` is verified over P-521 (a 133-octet point) with SHA-512; with SHA-256 or SHA-384 on a P-521
+//!   key, TLS 1.2 refuses the pair unless [`Policy::allow_legacy`] is set, as for P-384. The `EdDSA` schemes are
+//!   recognised and refused with [`Error::Unsupported`]: the crate has no Edwards arithmetic.
 //!
 //! # Errors
 //!
@@ -92,7 +93,7 @@ use crate::md5::Md5;
 use crate::rsa::{HashAlg, RsaHasher, RsaPublicKey};
 use crate::sha1::Sha1;
 use crate::sha2::{Sha256, Sha384, Sha512};
-use crate::{p256, p384};
+use crate::{p256, p384, p521};
 
 /// `rsa_pss_pss_sha256` (RFC 9846 section 4.3.3).
 pub const RSA_PSS_PSS_SHA256: SignatureScheme = SignatureScheme(0x0809);
@@ -100,7 +101,7 @@ pub const RSA_PSS_PSS_SHA256: SignatureScheme = SignatureScheme(0x0809);
 pub const RSA_PSS_PSS_SHA384: SignatureScheme = SignatureScheme(0x080a);
 /// `rsa_pss_pss_sha512`.
 pub const RSA_PSS_PSS_SHA512: SignatureScheme = SignatureScheme(0x080b);
-/// `ecdsa_secp521r1_sha512`; recognised, not supported.
+/// `ecdsa_secp521r1_sha512`.
 pub const ECDSA_SECP521R1_SHA512: SignatureScheme = SignatureScheme(0x0603);
 /// `ed25519`; recognised, not supported.
 pub const ED25519: SignatureScheme = SignatureScheme(0x0807);
@@ -152,6 +153,7 @@ enum Kind {
 enum Curve {
     P256,
     P384,
+    P521,
 }
 
 const ILLEGAL: Error = Error::Alert(Alert::IllegalParameter);
@@ -173,11 +175,12 @@ fn classify(scheme: SignatureScheme) -> Result<Spec, Error> {
         0x0201 => (Kind::Pkcs1, HashAlg::Sha1, false),
         0x0403 => (Kind::Ecdsa(Curve::P256), HashAlg::Sha256, true),
         0x0503 => (Kind::Ecdsa(Curve::P384), HashAlg::Sha384, true),
+        0x0603 => (Kind::Ecdsa(Curve::P521), HashAlg::Sha512, true),
         0x0203 => (Kind::Ecdsa(Curve::P256), HashAlg::Sha1, false),
         0x0804 | 0x0809 => (Kind::Pss, HashAlg::Sha256, true),
         0x0805 | 0x080a => (Kind::Pss, HashAlg::Sha384, true),
         0x0806 | 0x080b => (Kind::Pss, HashAlg::Sha512, true),
-        0x0603 | 0x0807 | 0x0808 => return Err(Error::Unsupported("signature scheme")),
+        0x0807 | 0x0808 => return Err(Error::Unsupported("signature scheme")),
         _ => return Err(ILLEGAL),
     };
     Ok(Spec { kind, hash, tls13 })
@@ -304,12 +307,17 @@ pub fn verify_with_policy(
             let have = match point.len() {
                 65 => Curve::P256,
                 97 => Curve::P384,
+                133 => Curve::P521,
                 _ => return Err(BAD_KEY),
             };
             if version == ProtocolVersion::Tls13 && have != want {
                 return Err(ILLEGAL);
             }
-            let weak = have == Curve::P384 && strength(spec.hash) < 384;
+            let weak = match have {
+                Curve::P256 => false,
+                Curve::P384 => strength(spec.hash) < 384,
+                Curve::P521 => strength(spec.hash) < 512,
+            };
             if version == ProtocolVersion::Tls12 && weak && !policy.allow_legacy {
                 return Err(ILLEGAL);
             }
@@ -321,6 +329,10 @@ pub fn verify_with_policy(
                 Curve::P384 => {
                     let q = p384::PublicKey::from_sec1_uncompressed(point).map_err(|_| BAD_KEY)?;
                     ecdsa::p384::verify_der(&q, &digest, sig)
+                }
+                Curve::P521 => {
+                    let q = p521::PublicKey::from_sec1_uncompressed(point).map_err(|_| BAD_KEY)?;
+                    ecdsa::p521::verify_der(&q, &digest, sig)
                 }
             };
             r.map_err(|_| DECRYPT)

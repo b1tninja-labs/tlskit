@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use common::{digest, unhex};
 use tlskit::aead::Aead;
 use tlskit::chacha::ChaCha20Poly1305;
-use tlskit::ecdsa::{p256 as ecdsa256, p384 as ecdsa384};
+use tlskit::ecdsa::{p256 as ecdsa256, p384 as ecdsa384, p521 as ecdsa521};
 use tlskit::gcm::{Aes128Gcm, Aes256Gcm};
 use tlskit::hash::Hash;
 use tlskit::hkdf;
@@ -26,7 +26,7 @@ use tlskit::hmac::Hmac;
 use tlskit::rsa::{HashAlg, RsaPrivateKey, RsaPublicKey};
 use tlskit::sha1::Sha1;
 use tlskit::sha2::{Sha256, Sha384, Sha512};
-use tlskit::{p256, p384, x25519};
+use tlskit::{p256, p384, p521, x25519};
 
 /// `result` of a Wycheproof case.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -432,6 +432,10 @@ fn ecdh_p256() {
 fn ecdh_p384() {
     ecdh_file!(p384, "ecdh_secp384r1_ecpoint_test", t(276, 18, 1));
 }
+#[test]
+fn ecdh_p521() {
+    ecdh_file!(p521, "ecdh_secp521r1_ecpoint_test", t(229, 28, 1));
+}
 
 // ---------------------------------------------------------------------------------------------------------------
 // ECDSA verification
@@ -535,6 +539,26 @@ fn ecdsa_p384_sha384_p1363() {
         "ecdsa_secp384r1_sha384_p1363_test",
         false,
         t(149, 80, 0)
+    );
+}
+#[test]
+fn ecdsa_p521_sha512_der() {
+    ecdsa_file!(
+        p521,
+        ecdsa521,
+        "ecdsa_secp521r1_sha512_test",
+        true,
+        t(191, 175, 0)
+    );
+}
+#[test]
+fn ecdsa_p521_sha512_p1363() {
+    ecdsa_file!(
+        p521,
+        ecdsa521,
+        "ecdsa_secp521r1_sha512_p1363_test",
+        false,
+        t(185, 80, 0)
     );
 }
 

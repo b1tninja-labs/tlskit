@@ -6,12 +6,12 @@ use common::rfc8448::*;
 use common::{TestHasher, digest, gen_key, unhex};
 use std::sync::OnceLock;
 use tlskit::auth::SignatureScheme as S;
-use tlskit::ecdsa::{self, p256 as e256, p384 as e384};
+use tlskit::ecdsa::{self, p256 as e256, p384 as e384, p521 as e521};
 use tlskit::error::{Alert, Error};
 use tlskit::hash::Hash;
 use tlskit::rsa::{HashAlg, RsaPrivateKey};
 use tlskit::sigverify::*;
-use tlskit::{p256 as k256, p384 as k384};
+use tlskit::{p256 as k256, p384 as k384, p521 as k521};
 
 const DECRYPT: Error = Error::Alert(Alert::DecryptError);
 const ILLEGAL: Error = Error::Alert(Alert::IllegalParameter);
@@ -45,6 +45,7 @@ struct Keys {
     rsa: [(RsaPrivateKey, Vec<u8>, Vec<u8>); 2],
     ec256: [(k256::SecretKey, Vec<u8>); 2],
     ec384: [(k384::SecretKey, Vec<u8>); 2],
+    ec521: [(k521::SecretKey, Vec<u8>); 2],
 }
 
 fn keys() -> &'static Keys {
@@ -68,7 +69,15 @@ fn keys() -> &'static Keys {
             let q = sk.public_key().to_sec1_uncompressed().to_vec();
             (sk, q)
         };
+        let e521 = |b: u8| {
+            let mut d = [b; 66];
+            d[0] = 0;
+            let sk = k521::SecretKey::from_bytes(&d).unwrap();
+            let q = sk.public_key().to_sec1_uncompressed().to_vec();
+            (sk, q)
+        };
         Keys {
+            ec521: [e521(0x11), e521(0x22)],
             rsa: [rsa(11), rsa(12)],
             ec256: [e256(0x11), e256(0x22)],
             ec384: [e384(0x11), e384(0x22)],
@@ -83,14 +92,16 @@ enum K {
     Pss,
     Ec256,
     Ec384,
+    Ec521,
 }
 
-const SCHEMES: [(u16, &str, HashAlg, K); 13] = [
+const SCHEMES: [(u16, &str, HashAlg, K); 14] = [
     (0x0401, "rsa_pkcs1_sha256", HashAlg::Sha256, K::Pkcs1),
     (0x0501, "rsa_pkcs1_sha384", HashAlg::Sha384, K::Pkcs1),
     (0x0601, "rsa_pkcs1_sha512", HashAlg::Sha512, K::Pkcs1),
     (0x0403, "ecdsa_secp256r1_sha256", HashAlg::Sha256, K::Ec256),
     (0x0503, "ecdsa_secp384r1_sha384", HashAlg::Sha384, K::Ec384),
+    (0x0603, "ecdsa_secp521r1_sha512", HashAlg::Sha512, K::Ec521),
     (0x0804, "rsa_pss_rsae_sha256", HashAlg::Sha256, K::Pss),
     (0x0805, "rsa_pss_rsae_sha384", HashAlg::Sha384, K::Pss),
     (0x0806, "rsa_pss_rsae_sha512", HashAlg::Sha512, K::Pss),
@@ -125,6 +136,10 @@ fn sign(kind: K, hash: HashAlg, content: &[u8], which: usize) -> Vec<u8> {
             let raw = e384::sign_deterministic(&k.ec384[which].0, &d, &GenHmac(hash)).unwrap();
             e384::encode_der(&raw).unwrap()
         }
+        K::Ec521 => {
+            let raw = e521::sign_deterministic(&k.ec521[which].0, &d, &GenHmac(hash)).unwrap();
+            e521::encode_der(&raw).unwrap()
+        }
     }
 }
 
@@ -137,6 +152,7 @@ fn pubkey(kind: K, which: usize) -> PublicKeyMaterial<'static> {
         },
         K::Ec256 => PublicKeyMaterial::Ec(&k.ec256[which].1),
         K::Ec384 => PublicKeyMaterial::Ec(&k.ec384[which].1),
+        K::Ec521 => PublicKeyMaterial::Ec(&k.ec521[which].1),
     }
 }
 
@@ -446,9 +462,9 @@ fn version_legacy_and_unsupported_scheme_rules() {
         assert_eq!(verify(S(code), &key, CONTENT, &sig, V12), Err(ILLEGAL));
         verify_with_policy(S(code), &key, CONTENT, &sig, V12, LEGACY).unwrap();
     }
-    // recognised but not implemented, and never recognised
+    // recognised but not implemented (EdDSA), and never recognised
     let key = pubkey(K::Ec256, 0);
-    for code in [0x0603, 0x0807, 0x0808] {
+    for code in [0x0807, 0x0808] {
         assert!(matches!(
             verify(S(code), &key, CONTENT, &[0; 64], V13),
             Err(Error::Unsupported(_))
@@ -544,4 +560,80 @@ fn scheme_constants_match_the_rfc_code_points() {
     assert_eq!(ED448.0, 0x0808);
     assert_eq!(RSA_PKCS1_SHA1.0, 0x0201);
     assert_eq!(ECDSA_SHA1.0, 0x0203);
+}
+
+/// P-521 keys (133-octet points): the hash must be at least as strong as the curve in TLS 1.2 unless the caller allows
+/// legacy pairs, and in TLS 1.3 the scheme names the curve.
+#[test]
+fn p521_key_policy_curve_binding_and_weak_hash() {
+    let k = keys();
+    let q521 = pubkey(K::Ec521, 0);
+    // TLS 1.2, ecdsa_secp256r1_sha256 over a P-521 key: refused unless allow_legacy (hash weaker than the curve).
+    let d256 = digest(HashAlg::Sha256, CONTENT);
+    let raw = e521::sign_deterministic(&k.ec521[0].0, &d256, &GenHmac(HashAlg::Sha256)).unwrap();
+    let sig = e521::encode_der(&raw).unwrap();
+    assert_eq!(verify(S(0x0403), &q521, CONTENT, &sig, V12), Err(ILLEGAL));
+    verify_with_policy(S(0x0403), &q521, CONTENT, &sig, V12, LEGACY).unwrap();
+    // SHA-384 is weaker than the P-521 strength too.
+    let d384 = digest(HashAlg::Sha384, CONTENT);
+    let raw = e521::sign_deterministic(&k.ec521[0].0, &d384, &GenHmac(HashAlg::Sha384)).unwrap();
+    let sig384 = e521::encode_der(&raw).unwrap();
+    assert_eq!(
+        verify(S(0x0503), &q521, CONTENT, &sig384, V12),
+        Err(ILLEGAL)
+    );
+    verify_with_policy(S(0x0503), &q521, CONTENT, &sig384, V12, LEGACY).unwrap();
+    // TLS 1.3: the scheme and the key's curve must agree, both ways.
+    assert_eq!(verify(S(0x0403), &q521, CONTENT, &sig, V13), Err(ILLEGAL));
+    assert_eq!(
+        verify(S(0x0503), &q521, CONTENT, &sig384, V13),
+        Err(ILLEGAL)
+    );
+    let sig512 = sign(K::Ec521, HashAlg::Sha512, CONTENT, 0);
+    verify(S(0x0603), &q521, CONTENT, &sig512, V13).unwrap();
+    verify(S(0x0603), &q521, CONTENT, &sig512, V12).unwrap();
+    assert_eq!(
+        verify(S(0x0603), &pubkey(K::Ec384, 0), CONTENT, &sig512, V13),
+        Err(ILLEGAL)
+    );
+    assert_eq!(
+        verify(S(0x0603), &pubkey(K::Ec256, 0), CONTENT, &sig512, V13),
+        Err(ILLEGAL)
+    );
+    // A point of the wrong length and a point that is not on the curve are bad keys.
+    let mut off = k.ec521[0].1.clone();
+    off[132] ^= 1;
+    assert_eq!(
+        verify(
+            S(0x0603),
+            &PublicKeyMaterial::Ec(&off),
+            CONTENT,
+            &sig512,
+            V13
+        ),
+        Err(BAD_KEY)
+    );
+    assert_eq!(
+        verify(
+            S(0x0603),
+            &PublicKeyMaterial::Ec(&k.ec521[0].1[..132]),
+            CONTENT,
+            &sig512,
+            V13
+        ),
+        Err(BAD_KEY)
+    );
+    // The other P-521 key does not verify; a flipped signature octet does not verify; the DER long form is parsed.
+    assert_eq!(
+        verify(S(0x0603), &pubkey(K::Ec521, 1), CONTENT, &sig512, V13),
+        Err(DECRYPT)
+    );
+    let mut bad = sig512.clone();
+    let n = bad.len();
+    bad[n - 1] ^= 1;
+    assert_eq!(verify(S(0x0603), &q521, CONTENT, &bad, V13), Err(DECRYPT));
+    assert!(
+        sig512.len() > 128,
+        "a P-521 signature takes the long length form"
+    );
 }

@@ -76,6 +76,8 @@ impl SignatureScheme {
     pub const ECDSA_SECP256R1_SHA256: Self = Self(0x0403);
     /// `ecdsa_secp384r1_sha384`.
     pub const ECDSA_SECP384R1_SHA384: Self = Self(0x0503);
+    /// `ecdsa_secp521r1_sha512`.
+    pub const ECDSA_SECP521R1_SHA512: Self = Self(0x0603);
     /// `rsa_pss_rsae_sha256`.
     pub const RSA_PSS_RSAE_SHA256: Self = Self(0x0804);
     /// `rsa_pss_rsae_sha384`.

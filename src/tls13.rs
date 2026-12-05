@@ -49,7 +49,7 @@ use crate::tls13_msg::{
     parse_extensions, parse_server_hello, split,
 };
 use crate::wire::{Reader, Writer};
-use crate::{p256, p384, x25519};
+use crate::{ffdhe, p256, p384, p521, x25519};
 
 pub use crate::tls13_client::{Client, Event};
 pub use crate::tls13_msg::MessageBuffer;
@@ -108,8 +108,20 @@ impl NamedGroup {
     pub const SECP256R1: Self = Self(0x0017);
     /// `secp384r1`.
     pub const SECP384R1: Self = Self(0x0018);
+    /// `secp521r1`.
+    pub const SECP521R1: Self = Self(0x0019);
     /// `x25519`.
     pub const X25519: Self = Self(0x001D);
+    /// `ffdhe2048` (RFC 7919).
+    pub const FFDHE2048: Self = Self(0x0100);
+    /// `ffdhe3072`.
+    pub const FFDHE3072: Self = Self(0x0101);
+    /// `ffdhe4096`.
+    pub const FFDHE4096: Self = Self(0x0102);
+    /// `ffdhe6144`.
+    pub const FFDHE6144: Self = Self(0x0103);
+    /// `ffdhe8192`.
+    pub const FFDHE8192: Self = Self(0x0104);
 }
 
 /// The protection a handshake message is sent under.
@@ -176,7 +188,9 @@ pub struct Config {
     /// The offered cipher suites, most preferred first. Only the three TLS 1.3 suites this crate implements.
     pub cipher_suites: Vec<CipherSuite>,
     /// The `supported_groups` code points, most preferred first. Groups this crate cannot generate a share for
-    /// (secp521r1, the finite-field groups) may be listed; a HelloRetryRequest that selects one is refused.
+    /// (x448, a code point it does not know) may be listed; a HelloRetryRequest that selects one is refused.
+    /// secp521r1 and the five finite-field groups need their secret in [`ExtraSecrets`] when they get a share, or when
+    /// a HelloRetryRequest may select them (see [`Handshake::new_with_groups`]).
     pub supported_groups: Vec<u16>,
     /// The groups for which the first ClientHello carries a share, in the order of `supported_groups`. Each needs its
     /// secret in [`ClientInputs`].
@@ -296,9 +310,96 @@ impl ClientInputs {
                 GroupSecret::X25519(k) => inputs.x25519_secret = Some(k),
                 GroupSecret::P256(k) => inputs.p256_secret = Some(k),
                 GroupSecret::P384(k) => inputs.p384_secret = Some(k),
+                GroupSecret::P521(_) | GroupSecret::Ffdhe(..) => {
+                    return Err(Error::Invalid(
+                        "secp521r1 and the finite-field groups take ExtraSecrets::from_random",
+                    ));
+                }
             }
         }
         Ok(inputs)
+    }
+}
+
+/// Secrets for the groups beyond the three fields of [`ClientInputs`]: secp521r1 and the RFC 7919 finite-field
+/// groups. A separate type, handed to [`Handshake::new_with_groups`] (and the matching constructors of
+/// [`crate::tls13_client::Client`], the server types and the facade), so that the public structs [`ClientInputs`] and
+/// [`crate::tls13_server::ServerInputs`] keep their fields and every caller that builds them by name keeps compiling.
+///
+/// The octets must come from a cryptographically secure source and serve one connection only. Redacted by `Debug`,
+/// overwritten when dropped.
+#[derive(Default)]
+pub struct ExtraSecrets {
+    /// The secp521r1 private scalar: [`p521::SCALAR_LEN`] octets (the seven high bits are discarded, see
+    /// [`p521::SecretKey::from_random_octets`]).
+    pub p521_secret: Option<[u8; 66]>,
+    /// One private exponent per finite-field group: [`ffdhe::Group::exponent_len`] octets (the top bit is forced, see
+    /// [`ffdhe::SecretKey::from_random_octets`]).
+    pub ffdhe_secrets: Vec<(ffdhe::Group, Vec<u8>)>,
+}
+
+impl ExtraSecrets {
+    /// Draws a secret for each of `groups` that needs one here (secp521r1 and the finite-field groups; the three
+    /// groups of [`ClientInputs`] are ignored) from `rng`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] when the source fails or a P-521 draw is refused eight times.
+    pub fn from_random(rng: &mut dyn crate::tls::Random, groups: &[u16]) -> Result<Self> {
+        use crate::tls::{GroupSecret, draw_group_secret};
+        let mut out = Self::default();
+        for &g in groups {
+            if !matches!(g, 0x0019 | 0x0100..=0x0104) {
+                continue;
+            }
+            match draw_group_secret(rng, g)? {
+                GroupSecret::P521(k) => out.p521_secret = Some(k),
+                GroupSecret::Ffdhe(group, k) => out.ffdhe_secrets.push((group, k)),
+                _ => {}
+            }
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn has(&self, group: u16) -> bool {
+        if group == NamedGroup::SECP521R1.0 {
+            return self.p521_secret.is_some();
+        }
+        ffdhe::Group::from_code_point(group)
+            .is_some_and(|g| self.ffdhe_secrets.iter().any(|(h, _)| *h == g))
+    }
+
+    /// Moves the secrets into ephemeral keys (the octets are wiped).
+    pub(crate) fn into_ephemerals(mut self) -> Result<Vec<(u16, Ephemeral)>> {
+        let mut out = Vec::new();
+        if let Some(mut s) = self.p521_secret.take() {
+            let k = p521::SecretKey::from_random_octets(&s);
+            ct::zeroize(&mut s);
+            out.push((NamedGroup::SECP521R1.0, Ephemeral::P521(k?)));
+        }
+        for (g, mut s) in core::mem::take(&mut self.ffdhe_secrets) {
+            let k = ffdhe::SecretKey::from_random_octets(g, &s);
+            ct::zeroize(&mut s);
+            out.push((g.code_point(), Ephemeral::Ffdhe(k?)));
+        }
+        Ok(out)
+    }
+}
+
+impl fmt::Debug for ExtraSecrets {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ExtraSecrets { <redacted> }")
+    }
+}
+
+impl Drop for ExtraSecrets {
+    fn drop(&mut self) {
+        if let Some(s) = &mut self.p521_secret {
+            ct::zeroize(s);
+        }
+        for (_, s) in &mut self.ffdhe_secrets {
+            ct::zeroize(s);
+        }
     }
 }
 
@@ -451,23 +552,27 @@ impl Secrets {
     );
 }
 
-enum Ephemeral {
+pub(crate) enum Ephemeral {
     X25519(x25519::SecretKey),
     P256(p256::SecretKey),
     P384(p384::SecretKey),
+    P521(p521::SecretKey),
+    Ffdhe(ffdhe::SecretKey),
 }
 
 impl Ephemeral {
-    fn public(&self) -> Vec<u8> {
+    pub(crate) fn public(&self) -> Vec<u8> {
         match self {
             Self::X25519(k) => k.public_key().to_vec(),
             Self::P256(k) => k.public_key().to_sec1_uncompressed().to_vec(),
             Self::P384(k) => k.public_key().to_sec1_uncompressed().to_vec(),
+            Self::P521(k) => k.public_key().to_sec1_uncompressed().to_vec(),
+            Self::Ffdhe(k) => k.public_key().as_bytes().to_vec(),
         }
     }
 
     /// The shared secret with the server's `key_exchange`; every failure is `illegal_parameter`.
-    fn agree(&self, share: &[u8]) -> Result<Secret> {
+    pub(crate) fn agree(&self, share: &[u8]) -> Result<Secret> {
         let bad = Error::Alert(Alert::IllegalParameter);
         match self {
             Self::X25519(k) => {
@@ -483,6 +588,17 @@ impl Ephemeral {
             Self::P384(k) => {
                 let peer = p384::PublicKey::from_sec1_uncompressed(share).map_err(|_| bad)?;
                 let z = p384::ecdh(k, &peer).map_err(|_| bad)?;
+                Ok(Secret::from_slice(z.as_bytes()))
+            }
+            Self::P521(k) => {
+                let peer = p521::PublicKey::from_sec1_uncompressed(share).map_err(|_| bad)?;
+                let z = p521::ecdh(k, &peer).map_err(|_| bad)?;
+                Ok(Secret::from_slice(z.as_bytes()))
+            }
+            Self::Ffdhe(k) => {
+                // RFC 9846 4.3.8.1: padded to the length of p, and 1 < Y < p - 1.
+                let peer = ffdhe::PublicKey::from_bytes(k.group(), share).map_err(|_| bad)?;
+                let z = ffdhe::agree(k, &peer).map_err(|_| bad)?;
                 Ok(Secret::from_slice(z.as_bytes()))
             }
         }
@@ -629,7 +745,38 @@ impl<A: Authenticator> Handshake<A> {
         auth: A,
         resume: ResumeConfig,
     ) -> Result<Self> {
-        Self::new_full(cfg, inputs, auth, resume, LegacyOffer::default())
+        Self::new_full(
+            cfg,
+            inputs,
+            ExtraSecrets::default(),
+            auth,
+            resume,
+            LegacyOffer::default(),
+        )
+    }
+
+    /// As [`Handshake::new`] for a client that also has secrets for secp521r1 or the RFC 7919 finite-field groups
+    /// (`extra`): those groups may then be in [`Config::key_share_groups`], and a HelloRetryRequest may select them.
+    /// FFDHE is never a default: nothing here offers it unless the caller lists the group in
+    /// [`Config::supported_groups`] (decision D9; it costs a modular exponentiation of 2048 to 8192 bits per handshake).
+    ///
+    /// # Errors
+    ///
+    /// As [`Handshake::new`].
+    pub fn new_with_groups(
+        cfg: Config,
+        inputs: ClientInputs,
+        extra: ExtraSecrets,
+        auth: A,
+    ) -> Result<Self> {
+        Self::new_full(
+            cfg,
+            inputs,
+            extra,
+            auth,
+            ResumeConfig::off(),
+            LegacyOffer::default(),
+        )
     }
 
     /// As [`Handshake::new`] for a client that also offers TLS 1.2: the ClientHello carries `legacy`'s suites and
@@ -644,17 +791,25 @@ impl<A: Authenticator> Handshake<A> {
         auth: A,
         legacy: LegacyOffer,
     ) -> Result<Self> {
-        Self::new_full(cfg, inputs, auth, ResumeConfig::off(), legacy)
+        Self::new_full(
+            cfg,
+            inputs,
+            ExtraSecrets::default(),
+            auth,
+            ResumeConfig::off(),
+            legacy,
+        )
     }
 
     pub(crate) fn new_full(
         mut cfg: Config,
         mut inputs: ClientInputs,
+        extra: ExtraSecrets,
         auth: A,
         resume: ResumeConfig,
         legacy: LegacyOffer,
     ) -> Result<Self> {
-        Self::validate(&cfg, &inputs, &legacy)?;
+        Self::validate(&cfg, &inputs, &extra, &legacy)?;
         if legacy
             .cipher_suites
             .iter()
@@ -691,6 +846,7 @@ impl<A: Authenticator> Handshake<A> {
             ct::zeroize(&mut s);
             ephemerals.push((NamedGroup::SECP384R1.0, Ephemeral::P384(k?)));
         }
+        ephemerals.extend(extra.into_ephemerals()?);
         let mut h = Self {
             random: inputs.random,
             session_id: core::mem::take(&mut inputs.legacy_session_id),
@@ -770,7 +926,12 @@ impl<A: Authenticator> Handshake<A> {
         Ok(())
     }
 
-    fn validate(cfg: &Config, inputs: &ClientInputs, legacy: &LegacyOffer) -> Result<()> {
+    fn validate(
+        cfg: &Config,
+        inputs: &ClientInputs,
+        extra: &ExtraSecrets,
+        legacy: &LegacyOffer,
+    ) -> Result<()> {
         if cfg.cipher_suites.is_empty() || cfg.cipher_suites.iter().any(|s| s.hash().is_none()) {
             return Err(Error::Unsupported("cipher suite"));
         }
@@ -788,6 +949,7 @@ impl<A: Authenticator> Handshake<A> {
                 NamedGroup::X25519 => inputs.x25519_secret.is_some(),
                 NamedGroup::SECP256R1 => inputs.p256_secret.is_some(),
                 NamedGroup::SECP384R1 => inputs.p384_secret.is_some(),
+                NamedGroup(0x0019 | 0x0100..=0x0104) => extra.has(g.0),
                 _ => return Err(Error::Unsupported("key share group")),
             };
             if !have {

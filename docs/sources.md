@@ -101,7 +101,7 @@ otherwise. Calls issued in parallel errored where the same call alone worked; `r
 - Unread: X.690 §8.3 and §10.1 (the `itu` index is at schema version 1 and the tool wants 2: a human must run
   `primarysource itu index X.690#2021-02`), RFC 3279 and RFC 5480 ECDSA sections, SEC 1. The strict-DER row says so.
 - From memory, validated only by tests: Renes-Costello-Batina formulas, X25519 low-order points. See `docs/notes/oracles.md`.
-- Not built: compressed points, P-521, X448, SPKI parsing, blinding, A.2.1 key generation with extra bits.
+- Not built: compressed points, X448, SPKI parsing, blinding, A.2.1 key generation with extra bits.
 
 ## TLS 1.2 client engine (branch `tls12`, 2026-12-04)
 
@@ -361,3 +361,19 @@ Read through `rfc_read` (ranges are the tool's line ranges): RFC 2246 sections 4
 `rfc_grep` list for 710-725) and A.5 (1150-1170). Errata read through `rfc_errata`: RFC 4346 (116, 117 held; 1075, 1896 verified), RFC 2246 (3481 rejected, 3482 held), RFC 1321 (550 to
 553 and 585 verified, editorial or about the reference driver). Not read: RFC 2246 sections 6.1, 7.2, 7.3, 7.4.2, appendix E.1 and F; RFC 4346 sections 7.2.2 (beyond erratum 1896) and
 7.4; RFC 4492 sections 5.1 to 5.3 and 5.7; RFC 5746 sections 3.5 on; RFC 7627 section 5.3; RFC 7465; RFC 5705; FIPS 46-3 and SP 800-67; [MS-RDPBCGR].
+
+## secp521r1 and the RFC 7919 groups (branch `groups`, 2026-12-05; reading record `docs/notes/groups.md`)
+
+- Read through `primarysource`: RFC 9846 §4.3.8.1, §4.3.8.2, §7.4.1 (`cite:` RFC 9846 §4.3.8.1 "Diffie-Hellman Parameters"; status
+  PROPOSED STANDARD, current); RFC 7919 §2, §5.2 and Appendix A (`cite:` RFC 7919 §A.1 "ffdhe2048"; PROPOSED STANDARD, current;
+  `rfc_errata` read: eid 4908 held, eid 7579 verified, neither changes a constant); RFC 6979 §A.2.7 (`cite:` RFC 6979 §A.2.7 "ECDSA,
+  521 Bits (Prime Field)"). The P-521 domain parameters are SP 800-186 §3.2.1.5, read as text from
+  `D:/reference/nist/corpus/sp800-186.txt` lines 879-955 because `nist_search` indexes only the appendix mention (`cite:` NIST SP
+  800-186 §G.1.4 "Curve P-521" is the nearest section it knows).
+- The five RFC 7919 primes were extracted by a script from the primarysource mirror text of Appendix A (lines 1033-1610 of
+  `rfc7919.txt`), not typed; `q` of each group is test data (`tests/data/rfc7919_q.txt`), and the structure, `q = (p-1)/2` and
+  primality are tests (`tests/ffdhe.rs`).
+- Wycheproof, same pinned commit as the rest (`c0cfeee0654850a5f407628a00381e6e685227cd`): `ecdh_secp521r1_ecpoint_test`,
+  `ecdsa_secp521r1_sha512_test`, `ecdsa_secp521r1_sha512_p1363_test` (`tests/data/wycheproof/README.md`). Untrusted data.
+- Not read: RFC 7919 §3, §4, §5.1, §5.3 (TLS 1.2 behaviour, never negotiated here; RFC 10015 and D9), RFC 8422 §5.4 (obsoleted by RFC
+  9846 per `rfc_info`; the P-521 point rules are those of RFC 9846 §4.3.8.2, read), SEC 1.

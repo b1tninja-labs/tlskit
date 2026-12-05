@@ -102,3 +102,9 @@ The round-two matrix of `docs/notes/interop.md` is a one-off run against OpenSSL
 | `legacy_tls::prf_matches_the_independent_oracle`, `legacy_tls::master_secret_extended_master_secret_and_finished_match_the_oracle` | the TLS 1.0 PRF (even, odd and empty secret, 80 and 100 octets), the master secret, the extended master secret, a 136-octet key block and the two Finished values | a 12-line implementation of RFC 2246 section 5 and 7.4.9 in Python 3.14.3 (`hmac`, `hashlib`), written for this module and run outside the repository; RFC 2246 prints no vector for any of them |
 
 The interop evidence of `docs/notes/interop.md` ("Legacy TLS") is OpenSSL 3.5.6 (Git for Windows); none of it runs under `cargo test`.
+## Groups work (branch `groups`, 2026-12-05)
+
+No value in a test is produced by an outside tool. Two data extractions used one: the RFC 7919 primes (and `q`) were cut out of the
+primarysource mirror text of Appendix A by an `awk` script and checked in the tests (structure, `q = (p - 1) / 2` against the
+RFC's own `q`, Fermat tests); the three P-521 Wycheproof files were converted by the Python script described in
+`tests/data/wycheproof/README.md` (a reduced copy of the existing converter). Neither runs under `cargo test`.

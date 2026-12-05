@@ -1909,8 +1909,20 @@ fn config_is_validated() {
     cfg.groups = vec![];
     assert!(ServerHandshake::new(cfg, random(1)).is_err());
     let mut cfg = both_creds();
-    cfg.groups = vec![NamedGroup(25)];
+    cfg.groups = vec![NamedGroup(30)];
     assert!(ServerHandshake::new(cfg, random(1)).is_err());
+    let mut cfg = both_creds();
+    cfg.groups = vec![NamedGroup(0x0100)];
+    assert!(
+        ServerHandshake::new(cfg, random(1)).is_err(),
+        "no FFDHE in TLS 1.2 (RFC 10015)"
+    );
+    let mut cfg = both_creds();
+    cfg.groups = vec![NamedGroup(25)];
+    assert!(
+        ServerHandshake::new(cfg, random(1)).is_ok(),
+        "secp521r1 is implemented"
+    );
     // The extended master secret is required by default; RSA key transport is off.
     let cfg = ServerConfig::new(vec![]);
     assert!(

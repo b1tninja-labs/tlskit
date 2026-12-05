@@ -24,7 +24,7 @@ pub trait Hmac {
 
 /// Generates the ECDSA API of one curve as a module of this one.
 macro_rules! ecdsa_curve {
-    ($modname:ident, $curve:ident, $n:literal, $len:literal) => {
+    ($modname:ident, $curve:ident, $n:literal, $len:literal, $qbits:literal, $top:literal) => {
         /// ECDSA over the curve of the same name.
         pub mod $modname {
             use super::Hmac;
@@ -40,13 +40,36 @@ macro_rules! ecdsa_curve {
             pub const SCALAR_LEN: usize = $len;
             /// Octets in a raw `r || s` signature.
             pub const SIGNATURE_LEN: usize = 2 * $len;
-            /// Largest DER `ECDSA-Sig-Value` for this curve (both integers full width with a pad octet).
-            pub const MAX_DER_LEN: usize = 2 + 2 * (2 + $len + 1);
+            /// Largest DER `ECDSA-Sig-Value` for this curve (both integers full width with a pad octet, and the
+            /// one-octet long-form length of the SEQUENCE when the body reaches 128 octets, as on P-521).
+            pub const MAX_DER_LEN: usize = 2 * (2 + $len + 1) + if 2 * (2 + $len + 1) >= 0x80 { 3 } else { 2 };
 
-            /// `bits2int` of RFC 6979 2.3.2 followed by one conditional subtraction of `n`.
+            /// Bits of the last octet of an order-sized integer that exceed the order's bit length (0 for P-256 and
+            /// P-384, 7 for P-521, whose order has 521 bits in 66 octets).
+            const EXCESS_BITS: u32 = 8 * $len as u32 - $qbits;
+
+            /// `x >> EXCESS_BITS` for a whole-width integer: `bits2int` of RFC 6979 2.3.2 keeps the leftmost
+            /// `qlen` bits of an input that is longer than `qlen`.
+            fn drop_excess_bits(mut x: [u64; $n]) -> [u64; $n] {
+                if EXCESS_BITS == 0 {
+                    return x;
+                }
+                for i in 0..$n {
+                    let hi = if i + 1 < $n { x[i + 1] } else { 0 };
+                    x[i] = (x[i] >> EXCESS_BITS) | (hi << (64 - EXCESS_BITS));
+                }
+                x
+            }
+
+            /// `bits2int` of RFC 6979 2.3.2 followed by one conditional subtraction of `n`. An input of at least
+            /// [`SCALAR_LEN`] octets keeps its leftmost `qlen` bits (the first [`SCALAR_LEN`] octets, shifted right by
+            /// the excess); a shorter one is taken as it is.
             fn digest_to_scalar(digest: &[u8]) -> [u64; $n] {
-                let d = if digest.len() > $len { &digest[..$len] } else { digest };
-                let e = limbs_from_be::<$n>(d);
+                let e = if digest.len() >= $len {
+                    drop_excess_bits(limbs_from_be::<$n>(&digest[..$len]))
+                } else {
+                    limbs_from_be::<$n>(digest)
+                };
                 CURVE.fnn.reduce_once(&e)
             }
 
@@ -161,7 +184,8 @@ macro_rules! ecdsa_curve {
                         v = nv;
                         t.extend_from_slice(&v);
                     }
-                    let k = SecretLimbs::<$n>::new(limbs_from_be::<$n>(&t[..$len]));
+                    // RFC 6979 3.2 step h.3: `k = bits2int(T)`, the leftmost `qlen` bits of `T`.
+                    let k = SecretLimbs::<$n>::new(drop_excess_bits(limbs_from_be::<$n>(&t[..$len])));
                     wipe(&mut t);
                     if in_range(&k) {
                         if let Some((r, s)) = sign_scalar(key, &e, &k) {
@@ -297,7 +321,7 @@ macro_rules! ecdsa_curve {
 
                 fn test_key() -> super::SecretKey {
                     let mut d = [0x5au8; $len];
-                    d[0] = 0x11;
+                    d[0] = 0x11 & $top;
                     super::SecretKey::from_bytes(&d).expect("in range")
                 }
 
@@ -349,17 +373,19 @@ macro_rules! ecdsa_curve {
                     crate::mont::limbs_to_be(&nm1, &mut v);
                     out.push(v);
                     let mut v = [0u8; $len];
-                    v[0] = 0x80;
+                    v[0] = ($top >> 1) + 1;
                     out.push(v);
                     let mut v = [0xffu8; $len];
-                    v[0] = 0x7f;
+                    v[0] = $top >> 1;
                     out.push(v);
-                    out.push([0xa5u8; $len]);
+                    let mut v = [0xa5u8; $len];
+                    v[0] &= $top;
+                    out.push(v);
                     let mut v = [0u8; $len];
                     for (i, b) in v.iter_mut().enumerate() {
                         *b = u8::try_from(i & 0xff).unwrap().wrapping_mul(37).wrapping_add(11);
                     }
-                    v[0] = 0x31;
+                    v[0] = 0x31 & $top;
                     out.push(v);
                     out
                 }
@@ -431,8 +457,8 @@ macro_rules! ecdsa_curve {
 
             /// Decodes `SEQUENCE { INTEGER r, INTEGER s }` to raw `r || s` under strict DER.
             ///
-            /// Refused: any tag other than `30`/`02`; long-form or non-minimal lengths (a valid value is at most
-            /// [`MAX_DER_LEN`] octets, so the short form always suffices); length mismatches and trailing
+            /// Refused: any tag other than `30`/`02`; non-minimal lengths and every long form but the one-octet `81 LL` of a
+            /// SEQUENCE body of at least 128 octets (only P-521 reaches it; INTEGER lengths are always short form); length mismatches and trailing
             /// octets; empty integers; negative integers; redundant leading zero octets; integers wider than
             /// the group order. Range (`1..n-1`) is checked by [`verify`].
             ///
@@ -446,14 +472,27 @@ macro_rules! ecdsa_curve {
                 if der[0] != 0x30 {
                     return Err(Error::Invalid("signature is not a SEQUENCE"));
                 }
-                if der[1] & 0x80 != 0 {
-                    return Err(Error::Invalid("non-minimal or oversized DER length"));
-                }
-                let body = &der[2..];
-                if body.len() < usize::from(der[1]) {
+                // Short form below 128; the one-octet long form `81 LL` only for LL >= 128 (minimal DER), which a
+                // P-521 signature needs (its body can reach 138 octets). Anything else is refused.
+                let (body_len, header) = if der[1] & 0x80 == 0 {
+                    (usize::from(der[1]), 2)
+                } else {
+                    if der[1] != 0x81 {
+                        return Err(Error::Invalid("non-minimal or oversized DER length"));
+                    }
+                    if der.len() < 3 {
+                        return Err(Error::Truncated);
+                    }
+                    if der[2] < 0x80 {
+                        return Err(Error::Invalid("non-minimal or oversized DER length"));
+                    }
+                    (usize::from(der[2]), 3)
+                };
+                let body = &der[header..];
+                if body.len() < body_len {
                     return Err(Error::Truncated);
                 }
-                if body.len() > usize::from(der[1]) {
+                if body.len() > body_len {
                     return Err(Error::Invalid("trailing octets after signature"));
                 }
                 let (r, rest) = take_integer(body)?;
@@ -527,9 +566,12 @@ macro_rules! ecdsa_curve {
                     }
                     body.extend_from_slice(mag);
                 }
-                let mut out = Vec::with_capacity(body.len() + 2);
+                let mut out = Vec::with_capacity(body.len() + 3);
                 out.push(0x30);
-                out.push(u8::try_from(body.len()).expect("short length"));
+                if body.len() >= 0x80 {
+                    out.push(0x81);
+                }
+                out.push(u8::try_from(body.len()).expect("one-octet length"));
                 out.extend_from_slice(&body);
                 Ok(out)
             }
@@ -537,5 +579,6 @@ macro_rules! ecdsa_curve {
     };
 }
 
-ecdsa_curve!(p256, p256, 4, 32);
-ecdsa_curve!(p384, p384, 6, 48);
+ecdsa_curve!(p256, p256, 4, 32, 256, 0xff);
+ecdsa_curve!(p384, p384, 6, 48, 384, 0xff);
+ecdsa_curve!(p521, p521, 9, 66, 521, 0x01);

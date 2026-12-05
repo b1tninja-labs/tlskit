@@ -186,7 +186,7 @@ DTLS 1.2 is its own matrix (RFC 6347), written by another agent. RFC 5077 (ticke
 
 | File | Rows | ok | partial | open | na | deviation |
 |---|---|---|---|---|---|---|
-| `rfc9846.tsv` | 412 | 288 | 24 | 43 | 54 | 3 |
+| `rfc9846.tsv` | 412 | 290 | 23 | 42 | 54 | 3 |
 
 `rfc9846.tsv`: RFC 9846, TLS 1.3 (PROPOSED STANDARD, 2026-07, current; it obsoletes RFC 8446, 5246, 5077, 6961, 7627 and 8422
 and updates 5705 and 6066), for the TLS 1.3 client engine and the TLS 1.3 server engine. The statements of RFC 9846 about TLS 1.2
@@ -215,7 +215,10 @@ reading and is one setter away (`docs/notes/record-version.md`).
 | `4.3.3-p10-s3` | On TLS 1.2 an ECDSA signature on any advertised curve is accepted. | Check is in the TLS 1.2 engine and sigverify; see rfc5246.tsv. No row-specific test named here |
 | `4.3.8-p10-s1` | Key exchange values for each share are generated independently. | Secrets come from the caller's ClientInputs (one per group, each used at most once) |
 | `4.3.8-p11-s1` | A key share is not reused for several connections. | Every ephemeral secret is consumed once by construction; the caller must draw fresh ones per connection (ClientInputs docs) |
-| `4.3.8.2-p5-s1` | Elliptic-curve shares (P-256, P-384, P-521) are validated as points on the curve. | P-256 and P-384 only; secp521r1 is not implemented (backlog row B7) |
+>>>>
+<<<<
+| B7 | ffdhe groups (RFC 7919, not read) and secp521r1 | 4.3.8.1, 4.3.8.2 | 4 | `finite_field_groups_not_implemented` |
+====
 | `4.3.10-p6-s1` | A server validates the ticket age against the time since issue when handling 0-RTT. | The age window is enforced for every PSK resumption, which is stricter than the 0-RTT case; 0-RTT itself is not built (B2) |
 | `4.3.11-p5-s1` | Each PSK has one hash; external PSKs record it or default to SHA-256; the server picks a compatible PSK and suite. | Ticket PSKs carry their suite hash; external PSKs are B3 |
 | `4.5.1-p8-s1` | Receivers cope with extra certificates and any order, the end-entity first. | The engine passes the list to the Authenticator untouched, leaf first; ordering tolerance is the Authenticator's (certpath) |
@@ -253,6 +256,10 @@ are working days for one engineer who has read the sections, including tests aga
 
 Open rows with no stub (the gap is under half a day and needs no row): `4.3.7-p7-s3`, a server sending `supported_groups`
 (part of B6).
+
+B7 (the ffdhe groups of RFC 7919 and secp521r1) was built on 2026-12-05 (branch `groups`, `docs/notes/groups.md`): rows 4.3.8.1-p3-s1 and
+4.3.8.2-p5-s1 are `ok`, its stub `finite_field_groups_not_implemented` became the live test
+`finite_field_groups_and_secp521r1_are_negotiated`, and the B7 line left this table. FFDHE stays off by default (decision D9).
 
 ## What the pass found
 

@@ -35,7 +35,7 @@ Every `pub mod` of `src/lib.rs` is in the table (`tests/docs_sync.rs` fails when
 |---|---|
 | Hashes and MACs | `hash`, `sha1`, `sha2`, `hmac`, `hkdf`, `prf`, `md5` (TLS 1.0 and 1.1 only, RFC 1321) |
 | Symmetric ciphers | `aes`, `cbc`, `gcm`, `chacha`, `aead` |
-| Public key | `bignum`, `rsa` (verify; PKCS#1 v1.5 encryption and decryption only for the flagged RSA key exchange), `x25519`, `p256`, `p384`, `ecdsa`, `sigverify` (signature check for an Authenticator) |
+| Public key | `bignum`, `rsa` (verify; PKCS#1 v1.5 encryption and decryption only for the flagged RSA key exchange), `x25519`, `ffdhe` (the RFC 7919 groups), `p256`, `p384`, `p521`, `ecdsa`, `sigverify` (signature check for an Authenticator) |
 | Support | `ct`, `error`, `wire` |
 | Record layer | `record` (TLS 1.2, TLS 1.3, DTLS 1.2) |
 | Client front end | `tls` (one client for TLS 1.3 and TLS 1.2) |
@@ -95,6 +95,8 @@ kept in step with the directory:
 - `audit-legacy-tls.md`: the mutation audit of the legacy TLS 1.0 and 1.1 family (`md5`, `tls10`, `tls10_msg`, `tls10_server`, `record_tls10`, the legacy parts of `sigverify`, `rsa` and `tls`; the killing tests are in `tests/legacy_tls.rs` and `tests/legacy_tls_facade.rs`).
 - `ec.md`: X25519, P-256, P-384 and ECDSA (`x25519`, `p256`, `p384`, `ecdsa`).
 - `legacy-tls.md`: the opt-in TLS 1.0 and 1.1 client, its test peer and the MD5 + SHA-1 PRF: sources read, the RFC 8996 position, decisions, the interop run and what was not built (`md5`, `tls10`, `tls10_server`, `tests/legacy_tls.rs`).
+- `groups.md`: secp521r1 and the RFC 7919 finite-field groups, what was read and the decisions (`p521`, `ecdsa::p521`, `ffdhe`, `bignum`).
+- `mutations-groups.md`: the mutation checks of the `groups.md` rules, mutant to test (`tests/ec_p521.rs`, `tests/ffdhe.rs`, `tests/wycheproof.rs`).
 - `error.md`: the alert code points and the error type (`error`).
 - `exporter.md`: keying material exporters and channel bindings (`exporter`).
 - `fuzz-sweep.md`: the randomised fuzz-style sweeps over every peer-facing parser and the mutation checks that prove they fail when a length check goes (`tests/fuzz_sweep.rs`).

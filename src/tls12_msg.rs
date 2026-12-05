@@ -204,6 +204,8 @@ impl NamedGroup {
     pub const SECP256R1: Self = Self(0x0017);
     /// `secp384r1` (24).
     pub const SECP384R1: Self = Self(0x0018);
+    /// `secp521r1` (25).
+    pub const SECP521R1: Self = Self(0x0019);
     /// `x25519` (29).
     pub const X25519: Self = Self(0x001d);
 }

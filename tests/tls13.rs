@@ -306,11 +306,23 @@ fn client_hello_configuration_is_validated() {
     assert!(bad(cfg, inputs()).is_some());
     // A group this crate cannot make a share for.
     let cfg = Config {
-        supported_groups: vec![0x0019],
-        key_share_groups: vec![NamedGroup(0x0019)],
+        supported_groups: vec![0x001e],
+        key_share_groups: vec![NamedGroup(0x001e)],
         ..base_config()
     };
     assert!(matches!(bad(cfg, inputs()), Some(Error::Unsupported(_))));
+    // secp521r1 and the finite-field groups are implemented, but the share needs its secret (`ExtraSecrets`).
+    for g in [0x0019u16, 0x0100] {
+        let cfg = Config {
+            supported_groups: vec![g],
+            key_share_groups: vec![NamedGroup(g)],
+            ..base_config()
+        };
+        assert!(
+            matches!(bad(cfg, inputs()), Some(Error::Invalid(_))),
+            "{g:#06x}"
+        );
+    }
     // Session id and compatibility mode disagree, both ways.
     let mut inp = inputs();
     inp.legacy_session_id = vec![1; 32];

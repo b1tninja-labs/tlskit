@@ -315,7 +315,7 @@ impl<const N: usize> Curve<N> {
 /// Generates the key and ECDH API of one NIST curve in the module that invokes it. The module must define
 /// `CURVE: Curve<$n>` and use the lengths given here.
 macro_rules! nist_curve_api {
-    ($n:literal, $scalar_len:literal, $point_len:literal, $name:literal) => {
+    ($n:literal, $scalar_len:literal, $point_len:literal, $name:literal, $top_mask:literal) => {
         use crate::ct::Secret;
         use crate::error::Error;
         use crate::mont::{SecretLimbs, limbs_from_be, limbs_to_be, lt, wipe};
@@ -370,14 +370,24 @@ macro_rules! nist_curve_api {
             /// that `d = x + 1` for `x` in `[0, n-2]`; this code instead takes the octets as `d` and accepts `[1, n-1]`,
             /// an equivalent-distribution process with a different mapping): the caller supplies
             /// [`SCALAR_LEN`] octets from a cryptographically secure source, and this crate has no source of
-            /// its own. The octets are used as the key when they fall in `[1, n - 1]`.
+            /// its own. The octets are used as the key when they fall in `[1, n - 1]`. For P-521 the order has 521 bits
+            /// and the octets 528, so the seven high bits of the first octet are discarded before the range check
+            /// (rejection sampling on 521 bits); for P-256 and P-384 nothing is discarded.
             ///
             /// # Errors
             ///
-            /// [`Error::Invalid`] when the octets are out of range (about 2^-32 for P-256, about 2^-194 for P-384); the caller
-            /// draws fresh octets and calls again. Never reuse rejected octets.
+            /// [`Error::Invalid`] when the octets are out of range (about 2^-32 for P-256, about 2^-194 for P-384, about
+            /// 2^-260 for P-521); the caller draws fresh octets and calls again. Never reuse rejected octets.
             pub fn from_random_octets(octets: &[u8]) -> Result<Self, Error> {
-                Self::from_bytes(octets)
+                if octets.len() != SCALAR_LEN {
+                    return Self::from_bytes(octets);
+                }
+                let mut masked = [0u8; SCALAR_LEN];
+                masked.copy_from_slice(octets);
+                masked[0] &= $top_mask;
+                let key = Self::from_bytes(&masked);
+                wipe(&mut masked);
+                key
             }
 
             /// The private scalar as big-endian octets. Handle with the care owed to the key itself.

@@ -14,4 +14,4 @@ pub(crate) const CURVE: Curve<4> = Curve::new(
     "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5",
 );
 
-nist_curve_api!(4, 32, 65, "P-256");
+nist_curve_api!(4, 32, 65, "P-256", 0xff);
