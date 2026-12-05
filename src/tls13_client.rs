@@ -261,7 +261,7 @@ impl<A: Authenticator> Client<A> {
     }
 
     /// The application protocol the server selected in ALPN, when the caller offered the extension (as a
-    /// [`ClientExtension::Raw`] entry) and the server answered a single name; see [`Handshake::alpn_protocol`].
+    /// [`crate::tls13::ClientExtension::Raw`] entry) and the server answered a single name; see [`Handshake::alpn_protocol`].
     #[must_use]
     pub fn alpn_protocol(&self) -> Option<Vec<u8>> {
         self.hs.alpn_protocol()
