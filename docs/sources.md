@@ -325,3 +325,13 @@ Rewrite as an adapter (`derslim`, 2026-12-04): the PEM, base64, key-structure, c
 `pemkit` and `x509kit`, which record their own sources (`pemkit/docs/sources.md`, `x509kit/docs/sources.md`); they were not re-read here. Re-read
 for the adapter's own checks: RFC 5915 §3 (scalar length, `publicKey` a convenience) and its verified erratum 3962 (no effect), RFC 5480 §2.2
 (compressed form optional, hybrid forbidden, any other first octet rejected), RFC 8017 A.1.1 (`RSAPublicKey`).
+
+## DTLS conformance matrices (branch `comp6347`, 2026-12-05)
+
+- Read through `rfc_read view=normative`: all of RFC 6347 and RFC 9147, RFC 9146, RFC 9853, RFC 8996 and RFC 10015; RFC 9147
+  section 4 and 4.2.3 in plain text; `rfc_errata` for RFC 6347 (9 reported, none verified) and RFC 9147 (1 verified,
+  editorial; 8 reported). Status checks with `rfc_info`: RFC 6347 OBSOLETE (obsoleted by RFC 9147, DTLS 1.3 only, so the
+  DTLS 1.2 text is still only in RFC 6347 and its updates RFC 7507, 7905, 8996, 9146, 10015); RFC 7507 OBSOLETE (RFC 8996);
+  RFC 9147 current, updated by RFC 9853; RFC 9146 current; RFC 8996 current. Rows and the reading record: `docs/compliance/`,
+  `docs/notes/compliance-dtls.md`. Not read: the RFC 9147 text outside sections 4 and 4.2.3 (rows carry paraphrases of the
+  normative paragraphs only), RFC 9853 and RFC 9146 outside their normative paragraphs.

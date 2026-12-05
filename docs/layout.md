@@ -85,6 +85,7 @@ kept in step with the directory:
 - `c2sp-survey.md`: research on C2SP material that could be added to `primarysource`; no code.
 - `cbc12.md`: the TLS 1.2 CBC-HMAC suites in the client (`tls12`, `tests/tls12_cbc.rs`).
 - `cli.md`: the `tlskit` command line: design, flags, trust, exit codes, JSON, key log, session file, the core accessors it needed, the manual interop runs (`tlskit-cli/`).
+- `compliance-dtls.md`: the DTLS conformance matrices of RFC 6347 and RFC 9147 (`docs/compliance/`, `tests/compliance_sync.rs`): sources read, decisions D4a and D4b, mutation checks.
 - `dtls.md`: the DTLS 1.2 client engine over datagrams (`dtls`): what was read, decisions, what the engine does.
 - `dtls-cookie.md`: the DTLS 1.2 stateless cookie exchange (`dtls_cookie`).
 - `dtls-server.md`: the DTLS 1.2 server test peer (`dtls_server`).
