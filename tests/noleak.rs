@@ -1053,6 +1053,18 @@ const INVENTORY: &[(&str, &str, Class, &str)] = &[
     ),
     (
         "auth.rs",
+        "RawPublicKeyAuth",
+        Class::Public,
+        "what a peer sent: its public key (a SubjectPublicKeyInfo), the signed content and the signature",
+    ),
+    (
+        "tls13_server.rs",
+        "CredentialInfo",
+        Class::Public,
+        "what a credential selector may know of a candidate: names, schemes and whether a key or response is held",
+    ),
+    (
+        "auth.rs",
         "ClientCredential",
         Class::Secret,
         "the caller's client signer; the chain is public",

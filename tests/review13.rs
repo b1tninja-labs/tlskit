@@ -3350,3 +3350,75 @@ fn server_accepts_a_psk_hello_without_signature_algorithms() {
         assert!(!s.handshake().is_resumed());
     }
 }
+
+/// RFC 7250 and RFC 9846 4.5.1 (B5), client side: the answers in EncryptedExtensions are one octet and one of the types
+/// the client offered; an answer to an extension that was not offered is `unsupported_extension`; with the raw public
+/// key type negotiated the server's Certificate holds exactly one entry, which the Authenticator receives as a raw key.
+#[test]
+fn client_certificate_type_rules() {
+    use tlskit::auth::CertificateType;
+    let rpk = CertificateType::RAW_PUBLIC_KEY;
+    let offering = |server: &[CertificateType], client: &[CertificateType]| {
+        let mut cfg = base_config(&[0x1301]);
+        cfg.server_certificate_types = server.to_vec();
+        cfg.client_certificate_types = client.to_vec();
+        cfg.extensions.push(ClientExtension::ServerCertificateType);
+        cfg.extensions.push(ClientExtension::ClientCertificateType);
+        cfg
+    };
+    // An answer the client did not offer (the list was X.509 only, so the extension was not sent): unsupported_extension.
+    for typ in [19u16, 20] {
+        let mut r = Run::new(offering(&[], &[]));
+        r.go_ee();
+        r.refuse(&Run::ee_msg(&[(typ, vec![2])]), Alert::UnsupportedExtension);
+    }
+    // Offered raw keys: the answer must be one octet naming an offered type; anything else is refused.
+    for typ in [19u16, 20] {
+        let (s, c) = if typ == 20 {
+            (&[rpk][..], &[][..])
+        } else {
+            (&[][..], &[rpk][..])
+        };
+        for (body, alert) in [
+            (vec![3], Alert::IllegalParameter),
+            (vec![0], Alert::IllegalParameter),
+            (vec![1], Alert::IllegalParameter),
+            (vec![], Alert::DecodeError),
+            (vec![2, 2], Alert::DecodeError),
+            (vec![1, 2], Alert::DecodeError),
+        ] {
+            let mut r = Run::new(offering(s, c));
+            r.go_ee();
+            r.refuse(&Run::ee_msg(&[(typ, body.clone())]), alert);
+        }
+        let mut r = Run::new(offering(s, c));
+        r.go_ee();
+        r.feed(&Run::ee_msg(&[(typ, vec![2])]))
+            .expect("the offered type");
+        assert_eq!(
+            if typ == 20 {
+                r.h.server_certificate_type()
+            } else {
+                r.h.client_certificate_type()
+            },
+            rpk
+        );
+    }
+    // Offered both types: an answer of X.509 is allowed and the default.
+    let mut r = Run::new(offering(&[rpk, CertificateType::X509], &[]));
+    r.go_ee();
+    r.feed(&Run::ee_msg(&[(20, vec![0])]))
+        .expect("X.509 was offered");
+    assert_eq!(r.h.server_certificate_type(), CertificateType::X509);
+    // With the raw type negotiated the Certificate holds one entry, the key; two are illegal_parameter.
+    let mut r = Run::new(offering(&[rpk], &[]));
+    r.go_ee();
+    r.feed(&Run::ee_msg(&[(20, vec![2])])).unwrap();
+    r.refuse(&Run::good_cert(), Alert::IllegalParameter);
+    let mut r = Run::new(offering(&[rpk], &[]));
+    r.go_ee();
+    r.feed(&Run::ee_msg(&[(20, vec![2])])).unwrap();
+    r.feed(&Run::cert_msg(b"", &[(vec![7, 7, 7], vec![])]))
+        .expect("one SubjectPublicKeyInfo");
+    assert_eq!(r.h.peer_certificates(), [vec![7, 7, 7]]);
+}

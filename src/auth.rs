@@ -147,6 +147,41 @@ pub enum Verdict {
     Defer,
 }
 
+/// A TLS certificate type (RFC 9846 section 4.5.1, RFC 7250 section 3, read): what the `cert_data` of a
+/// `CertificateEntry` holds, as negotiated by the `server_certificate_type` and `client_certificate_type` extensions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CertificateType(pub u8);
+
+impl CertificateType {
+    /// `X509(0)`: a DER X.509 certificate; the default when nothing is negotiated.
+    pub const X509: Self = Self(0);
+    /// `RawPublicKey(2)`: a DER `SubjectPublicKeyInfo` (RFC 7250). The `OpenPGP` type (1) must not be used with TLS 1.3
+    /// (RFC 9846 section 4.5.1).
+    pub const RAW_PUBLIC_KEY: Self = Self(2);
+}
+
+/// A peer that authenticated with a raw public key (RFC 7250): the DER `SubjectPublicKeyInfo` it sent in place of a
+/// certificate, and its `CertificateVerify`. Nothing binds the key to an identity in the protocol: the caller does it out
+/// of band (pinning, DANE, a provisioned list; RFC 7250 sections 1 and 6), and verifies the signature with the key
+/// (see [`crate::sigverify`]; the crate parses no ASN.1, so reading the key out of the `SubjectPublicKeyInfo` is the
+/// caller's, usually through `tlskit-pki`).
+#[derive(Clone, Debug)]
+pub struct RawPublicKeyAuth<'a> {
+    /// The protocol version of the handshake (raw public keys are negotiated in TLS 1.3 here).
+    pub version: ProtocolVersion,
+    /// The name the caller asked to connect to (when this is a server's key), or the name the client asked for (when
+    /// it is a client's key).
+    pub server_name: Option<&'a str>,
+    /// The DER `SubjectPublicKeyInfo` exactly as sent (never empty).
+    pub public_key: &'a [u8],
+    /// The signature scheme of the `CertificateVerify`.
+    pub scheme: SignatureScheme,
+    /// The octets the signature covers: the TLS 1.3 `CertificateVerify` content, as for [`ServerAuth::signed_content`].
+    pub signed_content: &'a [u8],
+    /// The signature as sent.
+    pub signature: &'a [u8],
+}
+
 /// A certificate status the server stapled to its Certificate (RFC 9846 section 4.5.1.1, RFC 6066 section 8, read): an
 /// OCSP response for one certificate of the chain, as the opaque octets that came in the `status_request` extension of
 /// the `CertificateEntry`. The crate parses no OCSP response (the certificate path library does); the caller judges it
@@ -189,6 +224,27 @@ pub trait Authenticator {
     fn on_certificate_status(&mut self, status: &CertificateStatus<'_>) -> Verdict {
         let _ = status;
         Verdict::Accept
+    }
+
+    /// Judges a server that authenticated with a raw public key (RFC 7250), which the client offered with
+    /// `server_certificate_type` and the server chose. The caller checks that the key belongs to the server it meant
+    /// to reach (out of band) and verifies the signature over `signed_content`; [`Verdict::Defer`] is as for
+    /// [`Authenticator::authenticate_server`].
+    ///
+    /// The default rejects with `unsupported_certificate`, so an Authenticator written for certificates can never
+    /// take a bare key for a server by accident, and a client that offers raw public keys needs an Authenticator that
+    /// implements this.
+    fn authenticate_server_raw_public_key(&mut self, auth: &RawPublicKeyAuth<'_>) -> Verdict {
+        let _ = auth;
+        Verdict::Reject(Alert::UnsupportedCertificate)
+    }
+
+    /// Judges a client that authenticated with a raw public key (RFC 7250), which the server asked for by selecting the
+    /// type in `client_certificate_type`. As [`Authenticator::authenticate_server_raw_public_key`], for a server
+    /// engine; [`Verdict::Defer`] is not available. The default rejects with `unsupported_certificate`.
+    fn authenticate_client_raw_public_key(&mut self, auth: &RawPublicKeyAuth<'_>) -> Verdict {
+        let _ = auth;
+        Verdict::Reject(Alert::UnsupportedCertificate)
     }
 
     /// Judges the certificate chain and the `CertificateVerify` signature of a client that answered a server's
@@ -358,9 +414,21 @@ pub struct ClientCredential {
     /// does not fit is the fallback, used only when no chain fits and never when it involves SHA-1 the request does
     /// not accept. Empty: not stated, the chain always fits.
     pub chain_signature_schemes: Vec<SignatureScheme>,
+    /// The DER `SubjectPublicKeyInfo` of the signer's key, sent as the single entry of the Certificate when the server
+    /// selected the raw public key type for the client (RFC 7250: [`CertificateType::RAW_PUBLIC_KEY`]). A credential
+    /// with one is used only for that type, and one without is never used for it.
+    pub raw_public_key: Option<Vec<u8>>,
 }
 
 impl ClientCredential {
+    /// A credential for the raw public key type alone: its `SubjectPublicKeyInfo` and the signer for it (no chain).
+    #[must_use]
+    pub fn raw(public_key: Vec<u8>, signer: Box<dyn ClientSigner + Send>) -> Self {
+        let mut c = Self::new(Vec::new(), signer);
+        c.raw_public_key = Some(public_key);
+        c
+    }
+
     /// A credential with no issuer names, no OCSP response and no stated chain signature schemes.
     #[must_use]
     pub fn new(chain: Vec<Vec<u8>>, signer: Box<dyn ClientSigner + Send>) -> Self {
@@ -370,6 +438,7 @@ impl ClientCredential {
             issuers: Vec::new(),
             ocsp_response: None,
             chain_signature_schemes: Vec::new(),
+            raw_public_key: None,
         }
     }
 
@@ -457,14 +526,18 @@ pub(crate) fn select_credential(
     offered: &[u16],
     authorities: &[&[u8]],
     cert_schemes: Option<&[SignatureScheme]>,
+    raw: bool,
     usable: impl Fn(SignatureScheme) -> bool,
 ) -> Option<(usize, SignatureScheme)> {
     let pick = |want: ChainFit| {
         credentials.iter().enumerate().find_map(|(i, c)| {
-            if c.chain.is_empty()
-                || c.chain.iter().any(Vec::is_empty)
-                || !c.fits_authorities(authorities)
-            {
+            // The raw public key type needs a credential that has a key to send, an X.509 one needs a chain.
+            let has_what_is_sent = if raw {
+                c.raw_public_key.as_ref().is_some_and(|k| !k.is_empty())
+            } else {
+                !c.chain.is_empty() && !c.chain.iter().any(Vec::is_empty)
+            };
+            if !has_what_is_sent || !c.fits_authorities(authorities) {
                 return None;
             }
             let fit =

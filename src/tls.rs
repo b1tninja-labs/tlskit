@@ -120,7 +120,7 @@ use core::fmt;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 pub use crate::auth::CertificateRequestPolicy;
-use crate::auth::{Authenticator, ClientCredential, SignatureScheme};
+use crate::auth::{Authenticator, CertificateType, ClientCredential, SignatureScheme};
 use crate::error::{Alert, Error, Result};
 use crate::exporter::{self, CertSignatureHash};
 use crate::hash::Digest;
@@ -553,6 +553,8 @@ pub struct Config {
     legacy_tls: LegacyTls,
     post_handshake_auth: bool,
     certificate_status: bool,
+    server_certificate_types: Vec<CertificateType>,
+    client_certificate_types: Vec<CertificateType>,
     certificate_request: CertificateRequestPolicy,
     fallback_scsv: bool,
     legacy_ems: ExtendedMainSecret,
@@ -621,6 +623,16 @@ pub struct ConfigBuilder {
     /// OCSP response. Off by default. A TLS 1.2 server is not asked: the TLS 1.2 `CertificateStatus` message is not
     /// built.
     pub request_certificate_status: bool,
+    /// The certificate types accepted from the server, most preferred first (RFC 7250), sent in the TLS 1.3 ClientHello
+    /// unless the list holds nothing but X.509. A raw public key reaches the Authenticator as
+    /// [`Authenticator::authenticate_server_raw_public_key`], whose default rejects: an Authenticator that wants them
+    /// implements it and binds the key to the server out of band. Only TLS 1.3 negotiates them here: a connection that
+    /// may fall back to TLS 1.2 fails closed if a TLS 1.2 server selects a raw key. Empty (the default): X.509.
+    pub server_certificate_types: Vec<CertificateType>,
+    /// The certificate types this client can provide when the server asks for a certificate (RFC 7250); list only the
+    /// types some credential of [`Client::set_client_credentials`] serves (a [`ClientCredential::raw`] for
+    /// [`CertificateType::RAW_PUBLIC_KEY`]). Empty (the default): X.509.
+    pub client_certificate_types: Vec<CertificateType>,
     /// What to do with a server's CertificateRequest when no credential of [`Client::set_client_credentials`] fits
     /// it: an empty Certificate (the default) or an alert. Both versions.
     pub certificate_request: CertificateRequestPolicy,
@@ -667,6 +679,8 @@ impl Default for ConfigBuilder {
             legacy_tls: LegacyTls::Refused,
             post_handshake_auth: false,
             request_certificate_status: false,
+            server_certificate_types: Vec::new(),
+            client_certificate_types: Vec::new(),
             certificate_request: CertificateRequestPolicy::SendEmptyCertificate,
             fallback_scsv: false,
             legacy_extended_main_secret: ExtendedMainSecret::Required,
@@ -858,6 +872,8 @@ impl ConfigBuilder {
             legacy_tls: self.legacy_tls,
             post_handshake_auth: self.post_handshake_auth,
             certificate_status: self.request_certificate_status,
+            server_certificate_types: self.server_certificate_types,
+            client_certificate_types: self.client_certificate_types,
             certificate_request: self.certificate_request,
             fallback_scsv: self.fallback_scsv,
             legacy_ems: self.legacy_extended_main_secret,
@@ -1339,6 +1355,8 @@ impl<A: Authenticator> Client<A> {
             key_share_groups: vec![tls13::NamedGroup(config.groups[0])],
             signature_algorithms: config.signature_schemes.clone(),
             signature_algorithms_cert: config.signature_schemes_cert.clone(),
+            server_certificate_types: config.server_certificate_types.clone(),
+            client_certificate_types: config.client_certificate_types.clone(),
             extensions,
             // A non-empty session id (a cached TLS 1.2 session's) makes the TLS 1.3 handshake look like a TLS 1.2
             // resumption, so the dummy `ChangeCipherSpec` goes with it (RFC 9846 Appendix E.4, read).
@@ -1407,6 +1425,8 @@ impl<A: Authenticator> Client<A> {
         if config.certificate_status {
             extensions.push(ClientExtension::StatusRequest);
         }
+        extensions.push(ClientExtension::ServerCertificateType);
+        extensions.push(ClientExtension::ClientCertificateType);
         extensions.push(ClientExtension::Cookie);
         // Always listed, with or without a session store: a server issues tickets only to a client that lists a PSK
         // mode (RFC 9846 section 4.3.9), and Windows Server 2025 (Schannel) answers a hello without it by completing

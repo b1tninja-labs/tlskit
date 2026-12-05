@@ -77,8 +77,8 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use crate::auth::{
-    Authenticator, ChainFit, ClientAuth, ClientAuthConfig, ClientAuthMode, ProtocolVersion,
-    SignatureScheme, Verdict, chain_fit,
+    Authenticator, CertificateType, ChainFit, ClientAuth, ClientAuthConfig, ClientAuthMode,
+    ProtocolVersion, RawPublicKeyAuth, SignatureScheme, Verdict, chain_fit,
 };
 use crate::ct;
 use crate::error::{Alert, Error, Result};
@@ -214,6 +214,11 @@ pub struct ServerCredential<S> {
     /// CertificateEntry for a client that asked for one (RFC 9846 section 4.5.1.1, RFC 6066 section 8: the body is a
     /// `CertificateStatus`). Never parsed here; the caller keeps it fresh. `None`: nothing is stapled.
     pub ocsp_response: Option<Vec<u8>>,
+    /// The DER `SubjectPublicKeyInfo` of the signer's key, sent as the single entry of the Certificate to a client that
+    /// offered the raw public key type (RFC 7250, RFC 9846 section 4.5.1). The caller keeps it equal to the key of
+    /// `signer`; the crate parses no ASN.1. A credential may carry a chain, a key or both; `chain` may be empty only
+    /// when this is set.
+    pub raw_public_key: Option<Vec<u8>>,
 }
 
 impl<S: Signer> ServerCredential<S> {
@@ -226,7 +231,15 @@ impl<S: Signer> ServerCredential<S> {
             server_names: Vec::new(),
             chain_signature_schemes: Vec::new(),
             ocsp_response: None,
+            raw_public_key: None,
         }
+    }
+
+    /// Sets [`ServerCredential::raw_public_key`].
+    #[must_use]
+    pub fn with_raw_public_key(mut self, public_key: Vec<u8>) -> Self {
+        self.raw_public_key = Some(public_key);
+        self
     }
 
     /// Sets [`ServerCredential::ocsp_response`].
@@ -274,6 +287,9 @@ pub struct CredentialRequest {
     pub signature_algorithms_cert: Option<Vec<SignatureScheme>>,
     /// The client asked for an OCSP response (`status_request` with status type `ocsp`, RFC 6066 section 8).
     pub status_request: bool,
+    /// The client's `server_certificate_type`: the certificate types it can process from the server, in its order of
+    /// preference (RFC 7250 section 4.1). `None`: it sent none, and X.509 is meant.
+    pub server_certificate_types: Option<Vec<CertificateType>>,
     /// What this server does with a name no credential serves ([`ServerConfig::unrecognized_name`]); [`NameSelector`]
     /// applies it only when every credential is named and none matches.
     pub unrecognized_name: UnrecognizedNamePolicy,
@@ -302,6 +318,10 @@ pub struct CredentialInfo<'a> {
     pub chain_signature_schemes: &'a [SignatureScheme],
     /// [`ServerCredential::ocsp_response`] is set.
     pub has_ocsp_response: bool,
+    /// The credential has a certificate chain ([`CertificateType::X509`]).
+    pub has_certificate_chain: bool,
+    /// [`ServerCredential::raw_public_key`] is set ([`CertificateType::RAW_PUBLIC_KEY`]).
+    pub has_raw_public_key: bool,
 }
 
 /// A selector's answer.
@@ -397,8 +417,20 @@ impl CredentialSelector for NameSelector {
         };
         // RFC 9846 4.5.1.2 paragraphs 7 and 8: a chain signed only with what the client advertised, else a fallback
         // chain (never SHA-1 the client did not advertise).
+        // RFC 7250 section 4.2: the credential must be able to send a certificate type the client can process.
+        let types = request
+            .server_certificate_types
+            .as_deref()
+            .unwrap_or(&[CertificateType::X509]);
+        let serves = |i: &usize| {
+            types.iter().any(|t| {
+                (*t == CertificateType::X509 && candidates[*i].has_certificate_chain)
+                    || (*t == CertificateType::RAW_PUBLIC_KEY && candidates[*i].has_raw_public_key)
+            })
+        };
         let capable: Vec<usize> = pool.into_iter().filter(signs).collect();
-        let pick = |want: ChainFit| capable.iter().copied().find(|i| fit(i) == want);
+        let usable: Vec<usize> = capable.iter().copied().filter(serves).collect();
+        let pick = |want: ChainFit| usable.iter().copied().find(|i| fit(i) == want);
         pick(ChainFit::Fits)
             .or_else(|| pick(ChainFit::Fallback))
             .map(|index| CredentialChoice { index, name_used })
@@ -445,6 +477,11 @@ pub struct ServerConfig {
     /// [`ServerHandshake::with_client_authenticator`]; without one the handshake fails with `internal_error` when
     /// the request is due.
     pub client_auth: Option<ClientAuthConfig>,
+    /// The certificate types this server accepts from a client it asks for a certificate, most preferred first (RFC
+    /// 7250 section 4.2). The type chosen is the first of the client's `client_certificate_type` that is listed here; none in
+    /// common is a fatal `unsupported_certificate`. Default `[X509]`; add [`CertificateType::RAW_PUBLIC_KEY`] to accept a
+    /// bare key, judged by [`Authenticator::authenticate_client_raw_public_key`].
+    pub client_certificate_types: Vec<CertificateType>,
 }
 
 impl Default for ServerConfig {
@@ -471,6 +508,7 @@ impl Default for ServerConfig {
             retry_cookie: None,
             max_skipped_early_data: 1 << 14,
             client_auth: None,
+            client_certificate_types: alloc::vec![CertificateType::X509],
         }
     }
 }
@@ -674,6 +712,9 @@ struct Hello {
     sigalgs_cert: Option<Vec<u16>>,
     /// The client sent `status_request` with the status type `ocsp`.
     status_ocsp: bool,
+    /// The client's `server_certificate_type` and `client_certificate_type` lists, when it sent them.
+    server_cert_types: Option<Vec<u8>>,
+    client_cert_types: Option<Vec<u8>>,
     shares: Vec<(u16, Vec<u8>)>,
     server_name: Option<String>,
     alpn: Vec<Vec<u8>>,
@@ -816,6 +857,22 @@ fn parse_hello(body: &[u8]) -> Result<Hello> {
     let sigalgs_cert = find(&exts, ext::SIGNATURE_ALGORITHMS_CERT)
         .map(u16_list)
         .transpose()?;
+    // RFC 7250 section 3: `CertificateType client_certificate_types<1..2^8-1>`.
+    let cert_types = |typ: u16| -> Result<Option<Vec<u8>>> {
+        find(&exts, typ)
+            .map(|d| {
+                let mut r = Reader::new(d);
+                let list = r.vec8()?.rest().to_vec();
+                r.finish()?;
+                if list.is_empty() {
+                    return Err(Error::Invalid("empty certificate type list"));
+                }
+                Ok(list)
+            })
+            .transpose()
+    };
+    let server_cert_types = cert_types(ext::SERVER_CERTIFICATE_TYPE)?;
+    let client_cert_types = cert_types(ext::CLIENT_CERTIFICATE_TYPE)?;
     let status_ocsp = match find(&exts, ext::STATUS_REQUEST) {
         None => false,
         Some(d) => parse_status_request(d)?,
@@ -909,6 +966,8 @@ fn parse_hello(body: &[u8]) -> Result<Hello> {
         sigalgs,
         sigalgs_cert,
         status_ocsp,
+        server_cert_types,
+        client_cert_types,
         shares,
         server_name,
         alpn,
@@ -978,6 +1037,11 @@ pub struct ServerHandshake<S: Signer> {
     name_used: bool,
     /// The client asked for an OCSP response.
     status_requested: bool,
+    /// The certificate type of the server's Certificate, and the one asked of the client (`None`: not negotiated).
+    server_cert_type: CertificateType,
+    client_cert_type: CertificateType,
+    client_type_answer: Option<CertificateType>,
+    server_type_answer: bool,
     state: State,
     out: VecDeque<Action>,
     random: [u8; 32],
@@ -1147,6 +1211,10 @@ impl<S: Signer> ServerHandshake<S> {
             credential_name_used: true,
             name_used: false,
             status_requested: false,
+            server_cert_type: CertificateType::X509,
+            client_cert_type: CertificateType::X509,
+            client_type_answer: None,
+            server_type_answer: false,
             state: State::WaitClientHello,
             out: VecDeque::new(),
             ephemerals,
@@ -1361,6 +1429,10 @@ impl<S: Signer> ServerHandshake<S> {
         if c.entries.iter().any(|(_, exts)| !exts.is_empty()) {
             return Err(alert(Alert::UnsupportedExtension));
         }
+        // RFC 9846 4.5.1: with the raw public key type the list holds no more than one entry.
+        if self.client_cert_type == CertificateType::RAW_PUBLIC_KEY && c.entries.len() > 1 {
+            return Err(alert(Alert::IllegalParameter));
+        }
         if c.entries.is_empty() {
             let required = self
                 .cfg
@@ -1392,14 +1464,25 @@ impl<S: Signer> ServerHandshake<S> {
             return Err(alert(Alert::InternalError));
         };
         let certificates: Vec<&[u8]> = chain.iter().map(Vec::as_slice).collect();
-        let verdict = auth.authenticate_client(&ClientAuth {
-            version: ProtocolVersion::Tls13,
-            server_name: self.server_name.as_deref(),
-            certificates,
-            scheme: SignatureScheme(scheme),
-            signed_content: &content,
-            signature,
-        });
+        let verdict = if self.client_cert_type == CertificateType::RAW_PUBLIC_KEY {
+            auth.authenticate_client_raw_public_key(&RawPublicKeyAuth {
+                version: ProtocolVersion::Tls13,
+                server_name: self.server_name.as_deref(),
+                public_key: certificates.first().copied().unwrap_or(&[]),
+                scheme: SignatureScheme(scheme),
+                signed_content: &content,
+                signature,
+            })
+        } else {
+            auth.authenticate_client(&ClientAuth {
+                version: ProtocolVersion::Tls13,
+                server_name: self.server_name.as_deref(),
+                certificates,
+                scheme: SignatureScheme(scheme),
+                signed_content: &content,
+                signature,
+            })
+        };
         match verdict {
             Verdict::Accept => {}
             Verdict::Reject(a) => return Err(alert(a)),
@@ -1809,7 +1892,16 @@ impl<S: Signer> ServerHandshake<S> {
     }
 
     fn validate_credential(c: &ServerCredential<S>) -> Result<()> {
-        if c.chain.is_empty() || c.chain.iter().any(|c| c.is_empty() || c.len() >= 1 << 24) {
+        if c.raw_public_key
+            .as_ref()
+            .is_some_and(|k| k.is_empty() || k.len() >= 1 << 24)
+        {
+            return Err(Error::Invalid("raw public key length"));
+        }
+        // A chain, a raw public key or both; an empty chain only beside a key.
+        if (c.chain.is_empty() && c.raw_public_key.is_none())
+            || c.chain.iter().any(|c| c.is_empty() || c.len() >= 1 << 24)
+        {
             return Err(Error::Invalid("certificate chain"));
         }
         if !valid_in_certificate_verify(c.signer.scheme().0) {
@@ -1897,8 +1989,15 @@ impl<S: Signer> ServerHandshake<S> {
                     }
                     // `early_data` is refused (D5); the two with their own entries must use them; the rest must be
                     // valid in EncryptedExtensions or unknown to the table.
-                    if matches!(*typ, ext::EARLY_DATA | ext::SERVER_NAME | ext::ALPN)
-                        || (ext::KNOWN.contains(typ) && !ext::IN_ENCRYPTED_EXTENSIONS.contains(typ))
+                    if matches!(
+                        *typ,
+                        ext::EARLY_DATA
+                            | ext::SERVER_NAME
+                            | ext::ALPN
+                            | ext::SERVER_CERTIFICATE_TYPE
+                            | ext::CLIENT_CERTIFICATE_TYPE
+                    ) || (ext::KNOWN.contains(typ)
+                        && !ext::IN_ENCRYPTED_EXTENSIONS.contains(typ))
                     {
                         return Err(Error::Invalid(
                             "extension not allowed in EncryptedExtensions",
@@ -1942,6 +2041,19 @@ impl<S: Signer> ServerHandshake<S> {
     #[must_use]
     pub fn signer(&self) -> &S {
         &self.credentials[self.chosen].signer
+    }
+
+    /// The certificate type of the server's own Certificate: [`CertificateType::X509`] unless the client offered raw
+    /// public keys and this server's credential could send one.
+    #[must_use]
+    pub fn server_certificate_type(&self) -> CertificateType {
+        self.server_cert_type
+    }
+
+    /// The certificate type the server asked the client for ([`CertificateType::X509`] unless negotiated).
+    #[must_use]
+    pub fn client_certificate_type(&self) -> CertificateType {
+        self.client_cert_type
     }
 
     /// Whether the client asked for an OCSP response (`status_request`, RFC 6066 section 8) in its ClientHello.
@@ -2154,6 +2266,10 @@ impl<S: Signer> ServerHandshake<S> {
                     .as_ref()
                     .map(|l| l.iter().map(|s| SignatureScheme(*s)).collect()),
                 status_request: h.status_ocsp,
+                server_certificate_types: h
+                    .server_cert_types
+                    .as_ref()
+                    .map(|l| l.iter().map(|t| CertificateType(*t)).collect()),
                 unrecognized_name: self.cfg.unrecognized_name,
             };
             let infos: Vec<CredentialInfo<'_>> = self
@@ -2164,6 +2280,8 @@ impl<S: Signer> ServerHandshake<S> {
                     scheme: c.signer.scheme(),
                     chain_signature_schemes: &c.chain_signature_schemes,
                     has_ocsp_response: c.ocsp_response.is_some(),
+                    has_certificate_chain: !c.chain.is_empty(),
+                    has_raw_public_key: c.raw_public_key.is_some(),
                 })
                 .collect();
             let choice = selector.select(&request, &infos).map_err(alert)?;
@@ -2173,7 +2291,53 @@ impl<S: Signer> ServerHandshake<S> {
             self.chosen = choice.index;
             self.credential_name_used = choice.name_used;
         }
+        // RFC 7250 section 4.2: the first type of the client's `server_certificate_type` (X.509 when it sent none) that
+        // the chosen credential can send; none is a fatal unsupported_certificate.
+        let credential = &self.credentials[self.chosen];
+        let wanted = h.server_cert_types.as_deref().unwrap_or(&[0]);
+        let t = wanted
+            .iter()
+            .copied()
+            .map(CertificateType)
+            .find(|t| {
+                (*t == CertificateType::X509 && !credential.chain.is_empty())
+                    || (*t == CertificateType::RAW_PUBLIC_KEY
+                        && credential.raw_public_key.is_some())
+            })
+            .ok_or(alert(Alert::UnsupportedCertificate))?;
+        self.server_cert_type = t;
+        self.server_type_answer = h.server_cert_types.is_some();
         self.credential_chosen = true;
+        Ok(())
+    }
+
+    /// RFC 7250 section 4.2: when the server asks the client for a certificate and the client listed the types it can
+    /// provide, the server names one it accepts (the first of the client's list that `client_certificate_types` has);
+    /// none in common is fatal. A server that does not ask, or a client that listed nothing, negotiates nothing
+    /// (X.509).
+    fn negotiate_client_certificate_type(&mut self, h: &Hello) -> Result<()> {
+        self.client_cert_type = CertificateType::X509;
+        self.client_type_answer = None;
+        let Some(offered) = &h.client_cert_types else {
+            return Ok(());
+        };
+        let requesting = !self.resumed
+            && self
+                .cfg
+                .client_auth
+                .as_ref()
+                .is_some_and(|a| !a.post_handshake_only);
+        if !requesting {
+            return Ok(());
+        }
+        let t = offered
+            .iter()
+            .copied()
+            .map(CertificateType)
+            .find(|t| self.cfg.client_certificate_types.contains(t))
+            .ok_or(alert(Alert::UnsupportedCertificate))?;
+        self.client_cert_type = t;
+        self.client_type_answer = Some(t);
         Ok(())
     }
 
@@ -2593,6 +2757,7 @@ impl<S: Signer> ServerHandshake<S> {
             });
         }
 
+        self.negotiate_client_certificate_type(h)?;
         // EncryptedExtensions (4.4.1).
         let ee = self.encrypted_extensions(h)?;
         th.update(&ee);
@@ -2635,13 +2800,26 @@ impl<S: Signer> ServerHandshake<S> {
         // 4.5.1.1: the OCSP response goes in the `status_request` extension of the leaf's entry, as a
         // CertificateStatus (RFC 6066 section 8: ocsp(1) and `OCSPResponse<1..2^24-1>`), and only for a client that
         // asked (4.3 paragraph 9: no response without a request).
-        let ocsp = if self.status_requested {
+        let raw = self.server_cert_type == CertificateType::RAW_PUBLIC_KEY;
+        let ocsp = if self.status_requested && !raw {
             self.credentials[self.chosen].ocsp_response.as_deref()
         } else {
             None
         };
+        // RFC 9846 4.5.1: with the raw public key type the list is the one SubjectPublicKeyInfo.
+        let credential = &self.credentials[self.chosen];
+        let entries: &[Vec<u8>] = if raw {
+            core::slice::from_ref(
+                credential
+                    .raw_public_key
+                    .as_ref()
+                    .ok_or(alert(Alert::InternalError))?,
+            )
+        } else {
+            &credential.chain
+        };
         cert.vec24(|list| {
-            for (n, c) in self.credentials[self.chosen].chain.iter().enumerate() {
+            for (n, c) in entries.iter().enumerate() {
                 list.vec24(|w| {
                     w.bytes(c);
                     Ok(())
@@ -2786,6 +2964,21 @@ impl<S: Signer> ServerHandshake<S> {
                     }
                 }
             }
+        }
+        // RFC 7250 section 4.2: the certificate types chosen, for a client that listed them.
+        if self.server_type_answer && !self.resumed {
+            list.u16(ext::SERVER_CERTIFICATE_TYPE);
+            list.vec16(|w| {
+                w.u8(self.server_cert_type.0);
+                Ok(())
+            })?;
+        }
+        if let Some(t) = self.client_type_answer {
+            list.u16(ext::CLIENT_CERTIFICATE_TYPE);
+            list.vec16(|w| {
+                w.u8(t.0);
+                Ok(())
+            })?;
         }
         if self.early_accepted {
             // 4.3.10: an empty early_data extension says the server will process the early data.

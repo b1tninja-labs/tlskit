@@ -79,3 +79,36 @@ Decisions:
 * The server answers only an `ocsp` request; a request of another status type is not an error and gets no response (the extension body is not
   interpreted past the type). The responder ID list and the request extensions of an `ocsp` request are read for their shape and ignored: the caller supplies
   the response it has.
+
+## B5: raw public keys and certificate type negotiation (TLS 1.3, both roles)
+
+Read, through `rfc_read` (L121-766 of the tool's text of RFC 7250, PROPOSED STANDARD, current; `rfc_errata`: one held for document update, editorial,
+on the IANA text): 3 (the `Certificate` payload as a container, `SubjectPublicKeyInfo` as the DER of RFC 5280 4.1, `ClientCertTypeExtension` and
+`ServerCertTypeExtension`: a list `<1..2^8-1>` from the client and one value from the server), 4.1 (the client omits types it cannot provide or process and
+omits the whole extension when only the default X.509 is left), 4.2 (the server's three outcomes: no support, no common type = fatal
+`unsupported_certificate`, common type = answer; `client_certificate_type` only when the server requests a certificate; a single value in
+`server_certificate_type`), 4.3 and 4.4 (authentication is only through an out-of-band binding), 5 (the three examples), 6 (the binding is out of band; an
+attacker who flips the types is caught by the Finished), 7 (code point 2, extensions allocated, errata 5013). RFC 9846 4.3 (table 1: both extensions are CH and
+EE in TLS 1.3, so the answer goes in EncryptedExtensions, not in a ServerHello) and 4.5.1 (`CertificateType` X509(0) and RawPublicKey(2), the single entry
+of a raw key list, OpenPGP must not be used). Not read: RFC 7250 Appendix A (an example encoding), RFC 7250 beyond section 7, RFC 6091 (OpenPGP).
+
+Decisions:
+
+* New Authenticator hooks, `authenticate_server_raw_public_key` and `authenticate_client_raw_public_key`, with a `RawPublicKeyAuth` (the DER
+  `SubjectPublicKeyInfo`, the scheme, the CertificateVerify content and the signature). The defaults reject with `unsupported_certificate`, so an
+  Authenticator written before this existed can never accept a bare key: before this change `ServerAuth::certificates` would have held it and a pinning
+  Authenticator that compares octets might have taken it for a certificate.
+* The client offers a type list only when the caller configured it (`Config::server_certificate_types`, `client_certificate_types` and the extension entries,
+  or the facade fields) and drops each list that holds nothing but X.509 (RFC 7250 4.1). Only 0 and 2 can be configured.
+* The facade offers the types in the TLS 1.3 hello only. A connection with a TLS 1.2 floor that meets a TLS 1.2 server which picks a raw key fails closed
+  in the TLS 1.2 engine (an extension it did not offer, or a Certificate it cannot read as X.509); RFC 7250 text for TLS 1.2 is about the TLS 1.2 message
+  flow and is not built.
+* The server's credential carries a chain, a raw key or both (`ServerCredential::raw_public_key`; `chain` may be empty only beside a key); the selector sees
+  the offered types and `NameSelector` keeps only credentials that can send one of them (`unsupported_certificate` when none), and the engine then takes
+  the first of the client's list the chosen credential can send, so the client's order decides when a credential can send both.
+* The client types: `ServerConfig::client_certificate_types` (default X.509 only) lists what the server accepts; the answer is the first of the client's
+  list in it. The extension is answered only when the server requests a certificate in the handshake (a post-handshake-only request negotiates nothing,
+  RFC 7250 4.2). A client with no credential for the type the server picked sends an empty Certificate (4.5.1), `certificate_required` for a required one.
+* `ServerExtension::Raw` with type 19 or 20 is refused at construction: the engine builds those answers.
+* The raw key is the single entry; its CertificateEntry extensions follow the same table as any entry (a stapled status for a bare key is not sent).
+* No `SubjectPublicKeyInfo` is parsed and nothing checks that the credential's signer matches `raw_public_key`: the test checks it through `sigverify`.

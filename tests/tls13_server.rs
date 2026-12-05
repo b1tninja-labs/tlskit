@@ -15,7 +15,9 @@ mod common;
 use std::sync::OnceLock;
 
 use common::rfc8448_trace::{Block, COMPAT, HRR, SIMPLE};
-use common::tls13_peer::{Alg, HmacFor, KeyPair, exts, fake_chain, frame, u16be, vec8, vec16};
+use common::tls13_peer::{
+    Alg, HmacFor, KeyPair, exts, fake_chain, frame, u16be, vec8, vec16, vec24,
+};
 use common::{TestHasher, TestKey, gen_key, pattern, sha256, sha384, unhex};
 use tlskit::auth::{Authenticator, ServerAuth, SignatureScheme, Verdict};
 use tlskit::bignum::Uint;
@@ -3145,4 +3147,73 @@ fn credentials_are_validated() {
         Some(Error::Invalid("empty server name"))
     );
     assert!(new(three_credentials()).is_none());
+}
+
+/// RFC 9846 4.5.1 (B5), the server reading a client's raw key: with the raw public key type negotiated for the client its
+/// Certificate holds no more than one entry (`illegal_parameter` otherwise); with X.509 a chain of any length is read.
+#[test]
+fn a_client_certificate_with_two_entries_is_illegal_when_a_raw_key_was_negotiated() {
+    use tlskit::auth::{CertificateType, ClientAuthConfig};
+    #[derive(Default)]
+    struct Spy(std::sync::Arc<std::sync::Mutex<Vec<(&'static str, Vec<u8>)>>>);
+    impl Authenticator for Spy {
+        fn authenticate_server(&mut self, _: &ServerAuth<'_>) -> Verdict {
+            Verdict::Accept
+        }
+        fn authenticate_client(&mut self, a: &tlskit::auth::ClientAuth<'_>) -> Verdict {
+            self.0
+                .lock()
+                .unwrap()
+                .push(("x509", a.certificates[0].to_vec()));
+            Verdict::Accept
+        }
+        fn authenticate_client_raw_public_key(
+            &mut self,
+            a: &tlskit::auth::RawPublicKeyAuth<'_>,
+        ) -> Verdict {
+            self.0.lock().unwrap().push(("raw", a.public_key.to_vec()));
+            Verdict::Accept
+        }
+    }
+    let run = |types: &[CertificateType], offered: Option<Vec<u8>>, entries: usize| {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut s = mk_server(|c| {
+            c.client_auth = Some(ClientAuthConfig::optional());
+            c.client_certificate_types = types.to_vec();
+        })
+        .with_client_authenticator(Box::new(Spy(seen.clone())));
+        let mut ch = ch_for(0x1301, 0x001d);
+        if let Some(o) = offered {
+            ch.set(19, vec8(&o));
+        }
+        s.handle_message(&ch.encode()).unwrap();
+        drain(&mut s);
+        let mut list = Vec::new();
+        for n in 0..entries {
+            list.extend_from_slice(&vec24(&[0x30, 0x03, n as u8]));
+            list.extend_from_slice(&vec16(&[]));
+        }
+        let mut body = vec8(&[]);
+        body.extend_from_slice(&vec24(&list));
+        let r = s.handle_message(&frame(11, &body));
+        (r, seen.lock().unwrap().clone(), s)
+    };
+    let rpk = CertificateType::RAW_PUBLIC_KEY;
+    // Raw type negotiated: two entries refused, one accepted (the entry is kept as the client's key).
+    let (r, _, mut s) = run(&[rpk], Some(vec![2]), 2);
+    assert_eq!(r, Err(Error::Alert(Alert::IllegalParameter)));
+    assert!(s.is_failed());
+    assert!(
+        drain(&mut s)
+            .iter()
+            .any(|a| matches!(a, Action::Alert(Alert::IllegalParameter)))
+    );
+    let (r, _, s) = run(&[rpk], Some(vec![2]), 1);
+    assert_eq!(r, Ok(()));
+    assert_eq!(s.client_certificates(), [vec![0x30, 0x03, 0]]);
+    assert_eq!(s.client_certificate_type(), rpk);
+    // X.509 negotiated (the client listed nothing): a chain of two is fine.
+    let (r, _, s) = run(&[rpk, CertificateType::X509], None, 2);
+    assert_eq!(r, Ok(()));
+    assert_eq!(s.client_certificate_type(), CertificateType::X509);
 }

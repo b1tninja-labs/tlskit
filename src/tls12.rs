@@ -1613,6 +1613,7 @@ impl Handshake {
                 &req.signature_algorithms,
                 &cas,
                 None,
+                false,
                 |s| {
                     (scheme_is_rsa(s) && types.contains(&msg::CERT_TYPE_RSA_SIGN))
                         || (scheme_is_ecdsa_family(s) && types.contains(&msg::CERT_TYPE_ECDSA_SIGN))

@@ -58,3 +58,31 @@ Run with `cargo test --test compliance_rfc9846 --test review13 --test tls13_serv
 | the client ignores trailing octets after the response | `review13::client_certificate_status_rules` |
 | the client reports the event before the Authenticator has accepted | `review13::client_certificate_status_rules` is not enough: `compliance_rfc9846::certificate_status_not_implemented` (the refusal case has no event) |
 | the credential's OCSP length is not validated | `compliance_rfc9846::certificate_status_not_implemented` |
+
+## B5: raw public keys and certificate types (`src/tls13.rs`, `src/tls13_server.rs`, `src/auth.rs`, `src/tls.rs`)
+
+Run with `cargo test --test compliance_rfc9846 --test review13 --test tls13_server --test tls_facade`.
+
+| Mutant | Killed by |
+|---|---|
+| the client sends an X.509-only list instead of omitting it | `compliance_rfc9846::raw_public_key_not_implemented` |
+| the client writes the same type for every list entry | `compliance_rfc9846::raw_public_key_not_implemented` |
+| the client accepts an answer it did not offer | `review13::client_certificate_type_rules` |
+| the client reads the first octet of an answer longer than one | `review13::client_certificate_type_rules` |
+| the client accepts two entries for a raw key | `review13::client_certificate_type_rules` |
+| the client judges a raw key with `authenticate_server` | `compliance_rfc9846::raw_public_key_not_implemented` |
+| the server ignores the client's order of preference | `compliance_rfc9846::raw_public_key_not_implemented` |
+| the server does not answer `server_certificate_type` | `compliance_rfc9846::raw_public_key_not_implemented` |
+| the server sends the chain where a raw key was chosen | `compliance_rfc9846::raw_public_key_not_implemented` |
+| the server answers `client_certificate_type` without asking for a certificate | `compliance_rfc9846::raw_public_key_not_implemented` |
+| no client type in common is not fatal | `compliance_rfc9846::raw_public_key_not_implemented` |
+| the server judges a raw client key with `authenticate_client` | `compliance_rfc9846::raw_public_key_not_implemented` |
+| the server accepts two entries for a raw client key | `tls13_server::a_client_certificate_with_two_entries_is_illegal_when_a_raw_key_was_negotiated` |
+| a `ServerExtension::Raw` of type 19 or 20 is accepted beside the engine's own answer | `compliance_rfc9846::raw_public_key_not_implemented` |
+| the selector ignores the types a credential can send | `compliance_rfc9846::raw_public_key_not_implemented` |
+| the facade drops the two certificate type entries | `tls_facade::the_facade_offers_certificate_types_only_when_configured` |
+| a client credential without a key is used for a raw key | `compliance_rfc9846::raw_public_key_not_implemented` |
+| an empty raw key is accepted at construction | `compliance_rfc9846::raw_public_key_not_implemented` |
+
+The first run of this table left two survivors (the Raw-extension refusal and the selector's type filter); each got a test case (the
+construction check and a server with the chain-only credential listed first) and was killed on the rerun.

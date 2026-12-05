@@ -130,6 +130,25 @@ fn the_facade_asks_for_certificate_status_and_reports_the_response() {
     );
 }
 
+/// RFC 7250 (B5): the facade offers certificate types only when configured, and only in the TLS 1.3 hello.
+#[test]
+fn the_facade_offers_certificate_types_only_when_configured() {
+    use tlskit::auth::CertificateType;
+    let hello = |server: &[CertificateType], client_types: &[CertificateType]| {
+        let mut b = named("example.test");
+        b.server_certificate_types = server.to_vec();
+        b.client_certificate_types = client_types.to_vec();
+        let mut c = client(b.build().unwrap(), 1);
+        let h = hello_of(&c.take_output());
+        (ext_of(&h, 20), ext_of(&h, 19))
+    };
+    let (rpk, x509) = (CertificateType::RAW_PUBLIC_KEY, CertificateType::X509);
+    assert_eq!(hello(&[], &[]), (None, None));
+    assert_eq!(hello(&[x509], &[x509]), (None, None));
+    assert_eq!(hello(&[rpk, x509], &[]), (Some(vec![2, 2, 0]), None));
+    assert_eq!(hello(&[], &[rpk]), (None, Some(vec![1, 2])));
+}
+
 #[test]
 fn tls13_server_gets_tls13() {
     for chunk in [usize::MAX, 1] {

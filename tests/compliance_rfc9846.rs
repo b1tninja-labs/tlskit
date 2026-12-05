@@ -11,7 +11,8 @@
     clippy::too_many_lines,
     clippy::many_single_char_names,
     clippy::type_complexity,
-    clippy::assert_is_empty
+    clippy::assert_is_empty,
+    clippy::items_after_statements
 )]
 
 use tlskit::auth::{Authenticator, ServerAuth, SignatureScheme, Verdict};
@@ -443,10 +444,407 @@ fn what_the_engines_write_is_aligned_never_empty_and_one_alert_per_record() {
 // Stubs, one per backlog row of ROADMAP.md (M12). Each is the first test of its row and is filled in, never deleted,
 // when the row is built.
 
+/// Judges raw public keys the way a caller's Authenticator would: it knows the one key it expects out of band (here the
+/// public point of a test key; the crate parses no `SubjectPublicKeyInfo`) and verifies the CertificateVerify with it.
+#[derive(Default)]
+struct Rpk {
+    point: Vec<u8>,
+    server_keys: Vec<Vec<u8>>,
+    client_keys: Vec<Vec<u8>>,
+    x509_servers: usize,
+}
+
+impl Rpk {
+    fn expecting(key: &tlskit::p256::SecretKey) -> Self {
+        Self {
+            point: key.public_key().to_sec1_uncompressed().to_vec(),
+            ..Self::default()
+        }
+    }
+    fn check(&self, a: &tlskit::auth::RawPublicKeyAuth<'_>) -> Verdict {
+        let key = tlskit::sigverify::PublicKeyMaterial::Ec(&self.point);
+        match tlskit::sigverify::verify(a.scheme, &key, a.signed_content, a.signature, a.version) {
+            Ok(()) => Verdict::Accept,
+            Err(_) => Verdict::Reject(Alert::DecryptError),
+        }
+    }
+}
+
+impl Authenticator for Rpk {
+    fn authenticate_server(&mut self, _: &ServerAuth<'_>) -> Verdict {
+        self.x509_servers += 1;
+        Verdict::Accept
+    }
+    fn authenticate_server_raw_public_key(
+        &mut self,
+        a: &tlskit::auth::RawPublicKeyAuth<'_>,
+    ) -> Verdict {
+        self.server_keys.push(a.public_key.to_vec());
+        self.check(a)
+    }
+    fn authenticate_client_raw_public_key(
+        &mut self,
+        a: &tlskit::auth::RawPublicKeyAuth<'_>,
+    ) -> Verdict {
+        self.client_keys.push(a.public_key.to_vec());
+        self.check(a)
+    }
+}
+
+/// RFC 7250 and RFC 9846 4.5.1 (backlog B5, built 2026-12-05; the stub of this row is filled in here): raw public keys and
+/// certificate type negotiation in TLS 1.3, both roles. The client offers `server_certificate_type` and
+/// `client_certificate_type` (omitted when only X.509 is left); the server answers in EncryptedExtensions with one type
+/// each, and sends a Certificate whose one entry is the `SubjectPublicKeyInfo`; the Authenticator gets the key through
+/// the new hooks, whose defaults reject; no type in common is `unsupported_certificate`; a client with no raw key
+/// answers a raw key request with an empty Certificate.
 #[test]
-#[ignore = "not implemented: the RawPublicKey certificate type and the client_certificate_type and server_certificate_type extensions; ROADMAP row M12 raw public keys"]
 fn raw_public_key_not_implemented() {
-    unimplemented!("only X.509 certificate chains are exchanged");
+    use tlskit::auth::{CertificateType, ClientAuthConfig, ClientCredential};
+    use tlskit::signer::EcdsaSigner;
+    use tlskit::tls13::ServerCredential;
+    let key = |seed: u8| tlskit::p256::SecretKey::from_random_octets(&[seed; 32]).unwrap();
+    let (spki_s, spki_c) = (
+        vec![0x30, 0x06, 1, 2, 3, 4, 5, 6],
+        vec![0x30, 0x04, 9, 8, 7, 6],
+    );
+    let (rpk, x509) = (CertificateType::RAW_PUBLIC_KEY, CertificateType::X509);
+    let client_cfg = |server_types: &[CertificateType], client_types: &[CertificateType]| {
+        let mut cfg = config();
+        cfg.server_certificate_types = server_types.to_vec();
+        cfg.client_certificate_types = client_types.to_vec();
+        cfg.extensions.push(ClientExtension::ServerCertificateType);
+        cfg.extensions.push(ClientExtension::ClientCertificateType);
+        cfg
+    };
+    // On the wire: the extensions are omitted unless a type other than X.509 is offered, and obey RFC 7250 section 3.
+    let ext = |cfg: Config, typ: u16| {
+        let hello = Client::new(cfg, inputs(), Anyone).unwrap().take_output();
+        hello_extensions(&hello)
+            .into_iter()
+            .find(|(t, _)| *t == typ)
+            .map(|(_, d)| d)
+    };
+    assert_eq!(ext(client_cfg(&[rpk], &[]), 20), Some(vec![1, 2]));
+    assert_eq!(ext(client_cfg(&[rpk, x509], &[]), 20), Some(vec![2, 2, 0]));
+    assert_eq!(ext(client_cfg(&[], &[rpk]), 19), Some(vec![1, 2]));
+    assert_eq!(ext(client_cfg(&[x509, rpk], &[rpk]), 19), Some(vec![1, 2]));
+    for none in [&[][..], &[x509][..]] {
+        assert_eq!(
+            ext(client_cfg(none, none), 20),
+            None,
+            "only the default type left: omitted"
+        );
+        assert_eq!(ext(client_cfg(none, none), 19), None);
+    }
+    assert_eq!(ext(config(), 20), None);
+    for bad in [
+        vec![CertificateType(1)],
+        vec![CertificateType(99)],
+        vec![rpk, rpk],
+    ] {
+        let r = Client::new(client_cfg(&bad, &[]), inputs(), Anyone).map(|_| ());
+        assert!(
+            matches!(r, Err(Error::Unsupported(_) | Error::Invalid(_))),
+            "{bad:?}"
+        );
+        let r = Client::new(client_cfg(&[], &bad), inputs(), Anyone).map(|_| ());
+        assert!(
+            matches!(r, Err(Error::Unsupported(_) | Error::Invalid(_))),
+            "{bad:?}"
+        );
+    }
+    // The server and the pair.
+    let make_server = |creds: Vec<ServerCredential<EcdsaSigner>>,
+                       f: &dyn Fn(&mut ServerConfig),
+                       auth: Option<Box<dyn Authenticator + Send>>| {
+        let mut cfg = ServerConfig {
+            cipher_suites: vec![CipherSuite::AES_128_GCM_SHA256],
+            groups: vec![NamedGroup::X25519],
+            ..ServerConfig::default()
+        };
+        f(&mut cfg);
+        let mut s = Server::new_with_credentials(
+            cfg,
+            ServerInputs {
+                random: [0x5a; 32],
+                x25519_secret: Some([0x21; 32]),
+                p256_secret: Some([0x22; 32]),
+                p384_secret: Some([0x23; 48]),
+            },
+            tlskit::tls13::ExtraSecrets::default(),
+            creds,
+        )
+        .unwrap();
+        if let Some(a) = auth {
+            s = s.with_client_authenticator(a);
+        }
+        s
+    };
+    fn drive<A: Authenticator>(
+        c: &mut Client<A>,
+        s: &mut Server<EcdsaSigner>,
+    ) -> Result<(), Error> {
+        for _ in 0..30 {
+            let (co, so) = (c.take_output(), s.take_output());
+            if co.is_empty() && so.is_empty() {
+                return Ok(());
+            }
+            s.handle_input(&co)?;
+            c.handle_input(&so)?;
+        }
+        Ok(())
+    }
+    let raw_cred = || {
+        ServerCredential::new(vec![], EcdsaSigner::p256(key(0x61)))
+            .with_raw_public_key(spki_s.clone())
+    };
+    let chain_cred = || ServerCredential::new(vec![vec![1, 2, 3, 4]], EcdsaSigner::p256(key(0x61)));
+    let no_hook = |_: &mut ServerConfig| {};
+    // 1. The server's raw key: one entry, the SubjectPublicKeyInfo; the Authenticator verifies the signature with it.
+    let mut c = Client::new(
+        client_cfg(&[rpk], &[]),
+        inputs(),
+        Rpk::expecting(&key(0x61)),
+    )
+    .unwrap();
+    let mut s = make_server(vec![raw_cred()], &no_hook, None);
+    drive(&mut c, &mut s).unwrap();
+    assert!(c.is_connected() && s.is_connected());
+    assert_eq!(c.handshake().server_certificate_type(), rpk);
+    assert_eq!(s.handshake().server_certificate_type(), rpk);
+    assert_eq!(
+        c.handshake().peer_certificates(),
+        std::slice::from_ref(&spki_s)
+    );
+    assert_eq!(
+        c.handshake().authenticator().server_keys,
+        std::slice::from_ref(&spki_s)
+    );
+    assert_eq!(c.handshake().authenticator().x509_servers, 0);
+    assert!(c.handshake().server_extensions().contains(&(20, vec![2])));
+    // 2. Offered [raw, X.509] to a server with a chain only: X.509, answered as such.
+    let mut c = Client::new(
+        client_cfg(&[rpk, x509], &[]),
+        inputs(),
+        Rpk::expecting(&key(0x61)),
+    )
+    .unwrap();
+    let mut s = make_server(vec![chain_cred()], &no_hook, None);
+    drive(&mut c, &mut s).unwrap();
+    assert_eq!(c.handshake().server_certificate_type(), x509);
+    assert!(c.handshake().server_extensions().contains(&(20, vec![0])));
+    assert_eq!(
+        (
+            c.handshake().authenticator().x509_servers,
+            c.handshake().authenticator().server_keys.len()
+        ),
+        (1, 0)
+    );
+    // The client's order of preference decides between two types the credential can send; a credential with both.
+    let both = ServerCredential::new(vec![vec![1, 2, 3, 4]], EcdsaSigner::p256(key(0x61)))
+        .with_raw_public_key(spki_s.clone());
+    for (offer, want) in [(&[x509, rpk][..], x509), (&[rpk, x509][..], rpk)] {
+        let mut c =
+            Client::new(client_cfg(offer, &[]), inputs(), Rpk::expecting(&key(0x61))).unwrap();
+        let both = ServerCredential::new(both.chain.clone(), EcdsaSigner::p256(key(0x61)))
+            .with_raw_public_key(spki_s.clone());
+        let mut s = make_server(vec![both], &no_hook, None);
+        drive(&mut c, &mut s).unwrap();
+        assert_eq!(s.handshake().server_certificate_type(), want, "{offer:?}");
+    }
+    // 3. Only a raw key offered, only a chain held: fatal unsupported_certificate (RFC 7250 section 4.2).
+    let mut c = Client::new(
+        client_cfg(&[rpk], &[]),
+        inputs(),
+        Rpk::expecting(&key(0x61)),
+    )
+    .unwrap();
+    let mut s = make_server(vec![chain_cred()], &no_hook, None);
+    assert_eq!(
+        drive(&mut c, &mut s),
+        Err(Error::Alert(Alert::UnsupportedCertificate))
+    );
+    // Likewise a list of types the server does not know.
+    let mut cfg = config();
+    cfg.extensions.push(ClientExtension::Raw {
+        typ: 20,
+        data: vec![2, 99, 98],
+    });
+    let mut c = Client::new(cfg, inputs(), Anyone).unwrap();
+    let mut s = make_server(vec![chain_cred()], &no_hook, None);
+    assert_eq!(
+        drive(&mut c, &mut s),
+        Err(Error::Alert(Alert::UnsupportedCertificate))
+    );
+    // 4. An Authenticator that does not implement the hook rejects a raw key (the default).
+    let mut c = Client::new(client_cfg(&[rpk], &[]), inputs(), Anyone).unwrap();
+    let mut s = make_server(vec![raw_cred()], &no_hook, None);
+    assert_eq!(
+        drive(&mut c, &mut s),
+        Err(Error::Alert(Alert::UnsupportedCertificate))
+    );
+    // 5. A wrong signature is the Authenticator's decrypt_error.
+    let mut c = Client::new(
+        client_cfg(&[rpk], &[]),
+        inputs(),
+        Rpk::expecting(&key(0x70)),
+    )
+    .unwrap();
+    let mut s = make_server(vec![raw_cred()], &no_hook, None);
+    assert_eq!(
+        drive(&mut c, &mut s),
+        Err(Error::Alert(Alert::DecryptError))
+    );
+    // 6. The client's raw key: the server asks (client_auth), accepts the type, and the Authenticator gets the key.
+    let accept_raw = |c: &mut ServerConfig| {
+        c.client_auth = Some(ClientAuthConfig::required());
+        c.client_certificate_types = vec![rpk];
+    };
+    let client_cred =
+        || ClientCredential::raw(spki_c.clone(), Box::new(EcdsaSigner::p256(key(0x62))));
+    let mut c = Client::new(client_cfg(&[], &[rpk]), inputs(), Rpk::default()).unwrap();
+    c.set_client_credentials(vec![client_cred()]);
+    let mut s = make_server(
+        vec![chain_cred()],
+        &accept_raw,
+        Some(Box::new(Rpk::expecting(&key(0x62)))),
+    );
+    drive(&mut c, &mut s).unwrap();
+    assert!(c.is_connected() && s.is_connected() && s.handshake().client_authenticated());
+    assert_eq!(s.handshake().client_certificate_type(), rpk);
+    assert_eq!(c.handshake().client_certificate_type(), rpk);
+    assert_eq!(
+        s.handshake().client_certificates(),
+        std::slice::from_ref(&spki_c)
+    );
+    assert!(c.handshake().server_extensions().contains(&(19, vec![2])));
+    // ... and the server did not choose a type for the server: X.509 stays.
+    assert_eq!(c.handshake().server_certificate_type(), x509);
+    // 7. The server accepts X.509 only: no type in common, fatal.
+    let mut c = Client::new(client_cfg(&[], &[rpk]), inputs(), Rpk::default()).unwrap();
+    c.set_client_credentials(vec![client_cred()]);
+    let mut s = make_server(
+        vec![chain_cred()],
+        &|c: &mut ServerConfig| c.client_auth = Some(ClientAuthConfig::required()),
+        Some(Box::new(Rpk::default())),
+    );
+    assert_eq!(
+        drive(&mut c, &mut s),
+        Err(Error::Alert(Alert::UnsupportedCertificate))
+    );
+    // 8. The server's Authenticator does not implement the client hook: the default rejects.
+    struct OnlyX509;
+    impl Authenticator for OnlyX509 {
+        fn authenticate_server(&mut self, _: &ServerAuth<'_>) -> Verdict {
+            Verdict::Accept
+        }
+        fn authenticate_client(&mut self, _: &tlskit::auth::ClientAuth<'_>) -> Verdict {
+            Verdict::Accept
+        }
+    }
+    let mut c = Client::new(client_cfg(&[], &[rpk]), inputs(), Rpk::default()).unwrap();
+    c.set_client_credentials(vec![client_cred()]);
+    let mut s = make_server(vec![chain_cred()], &accept_raw, Some(Box::new(OnlyX509)));
+    assert_eq!(
+        drive(&mut c, &mut s),
+        Err(Error::Alert(Alert::UnsupportedCertificate))
+    );
+    // 9. The client offers a raw key for itself but holds only a chain: the server selected the raw type, the client has
+    // nothing to send and answers with an empty Certificate; a required client is refused with certificate_required.
+    let chain_only =
+        ClientCredential::new(vec![vec![5, 5]], Box::new(EcdsaSigner::p256(key(0x62))));
+    let mut c = Client::new(client_cfg(&[], &[rpk]), inputs(), Rpk::default()).unwrap();
+    c.set_client_credentials(vec![chain_only]);
+    let mut s = make_server(
+        vec![chain_cred()],
+        &accept_raw,
+        Some(Box::new(Rpk::expecting(&key(0x62)))),
+    );
+    assert_eq!(
+        drive(&mut c, &mut s),
+        Err(Error::Alert(Alert::CertificateRequired))
+    );
+    // 10. A server that asks for no certificate sends no client_certificate_type, whatever the client listed.
+    let mut c = Client::new(client_cfg(&[], &[rpk]), inputs(), Rpk::default()).unwrap();
+    let mut s = make_server(vec![chain_cred()], &no_hook, None);
+    drive(&mut c, &mut s).unwrap();
+    assert!(
+        c.handshake()
+            .server_extensions()
+            .iter()
+            .all(|(t, _)| *t != 19)
+    );
+    assert_eq!(c.handshake().client_certificate_type(), x509);
+    // 11. Malformed lists: an empty list, a length that overruns, trailing octets are decode_error.
+    for body in [vec![0], vec![1], vec![1, 2, 9], vec![]] {
+        for typ in [19u16, 20] {
+            let mut cfg = config();
+            cfg.extensions.push(ClientExtension::Raw {
+                typ,
+                data: body.clone(),
+            });
+            let mut c = Client::new(cfg, inputs(), Anyone).unwrap();
+            let mut s = make_server(vec![chain_cred()], &no_hook, None);
+            assert_eq!(
+                drive(&mut c, &mut s),
+                Err(Error::Alert(Alert::DecodeError)),
+                "{typ} {body:?}"
+            );
+        }
+    }
+    // The selector skips a credential that cannot send an offered type: [chain, raw key] and a raw-only client.
+    let mut c = Client::new(
+        client_cfg(&[rpk], &[]),
+        inputs(),
+        Rpk::expecting(&key(0x61)),
+    )
+    .unwrap();
+    let mut s = make_server(vec![chain_cred(), raw_cred()], &no_hook, None);
+    drive(&mut c, &mut s).unwrap();
+    assert_eq!(s.handshake().selected_credential(), Some(1));
+    assert_eq!(c.handshake().server_certificate_type(), rpk);
+    // An X.509-only client takes the first credential, which has a chain.
+    let mut c = Client::new(config(), inputs(), Rpk::expecting(&key(0x61))).unwrap();
+    let mut s = make_server(vec![raw_cred(), chain_cred()], &no_hook, None);
+    drive(&mut c, &mut s).unwrap();
+    assert_eq!(s.handshake().selected_credential(), Some(1));
+    // The engine builds the two certificate type answers; a caller's raw entry for either is refused.
+    for typ in [19u16, 20] {
+        let r = Server::new_with_credentials(
+            ServerConfig {
+                extensions: vec![tlskit::tls13::ServerExtension::Raw { typ, data: vec![2] }],
+                ..ServerConfig::default()
+            },
+            ServerInputs {
+                random: [0x5a; 32],
+                x25519_secret: Some([0x21; 32]),
+                p256_secret: Some([0x22; 32]),
+                p384_secret: Some([0x23; 48]),
+            },
+            tlskit::tls13::ExtraSecrets::default(),
+            vec![chain_cred()],
+        );
+        assert!(matches!(r, Err(Error::Invalid(_))), "{typ}");
+    }
+    // 12. A credential holding neither a chain nor a key, or an empty key, is refused at construction.
+    for bad in [
+        ServerCredential::new(vec![], EcdsaSigner::p256(key(0x61))),
+        ServerCredential::new(vec![vec![1]], EcdsaSigner::p256(key(0x61)))
+            .with_raw_public_key(vec![]),
+    ] {
+        let r = Server::new_with_credentials(
+            ServerConfig::default(),
+            ServerInputs {
+                random: [0x5a; 32],
+                x25519_secret: Some([0x21; 32]),
+                p256_secret: Some([0x22; 32]),
+                p384_secret: Some([0x23; 48]),
+            },
+            tlskit::tls13::ExtraSecrets::default(),
+            vec![bad],
+        );
+        assert!(matches!(r, Err(Error::Invalid(_))));
+    }
 }
 
 /// The extensions of the ClientHello in the first record a client wrote.
