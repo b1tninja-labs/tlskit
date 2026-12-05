@@ -10,7 +10,6 @@ readme = "README.md"
 keywords = ["tls", "dtls", "tcp", "udp", "entropy"]
 categories = ["cryptography", "network-programming"]
 include = ["/src/**/*", "/README.md", "/LICENSE"]
-publish.workspace = true
 
 [dependencies]
 tlskit = { version = "0.1.0", path = ".." }
