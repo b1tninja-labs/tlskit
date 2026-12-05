@@ -503,6 +503,15 @@ nothing is excluded, only prioritised, so a feature that was never built (0-RTT,
   owner cleared for pushing. The `D:\code` root repository (`PORTFOLIO.md` rows) is likewise unpushed. Both wait for
   the owner's word, not a delegate's.
 
+- **D23, full compliance backlog (owner goal 2026-12-05).** The owner's standing goal is full standards compliance,
+  first-party, in priority order, never by exclusion. Consequences recorded here: D5 (0-RTT never) is lifted and replaced by
+  0-RTT as an opt-in with replay protection (RFC 9846 section 8 read when it is built); client certificates, post-handshake
+  authentication, external PSKs, raw public keys, `signature_algorithms_cert`, ffdhe groups, secp521r1, OCSP stapling, the
+  combined TLS 1.3/1.2 server, DTLS 1.3 and TLS 1.0/1.1 (RFC 8996: opt-in, off by default) are all built, in the order of
+  the backlog rows in M12 and M-DTLS. D10 (strict record versions) stays a documented deviation until a compatible
+  strict-but-conforming policy replaces it (RFC 9846 appendix E: plaintext versions MUST be ignored; protected record
+  versions MAY be validated).
+
 ## Follow-ups
 
 - Read the text of each anchor section through `primarysource` when its row starts, and move it from outline-confirmed
