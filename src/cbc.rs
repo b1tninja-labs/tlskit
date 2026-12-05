@@ -170,6 +170,8 @@ pub fn check_tls12_padding(plain: &[u8], mac_len: usize) -> Tls12Padding {
         if i + 2 > n {
             break; // depends on the public length only
         }
+        #[cfg(test)]
+        probe::scanned();
         let byte = plain[n - 2 - i];
         let in_pad = lt_mask(i, pad_len); // all ones while i < pad_len
         let in_pad8 = u8::try_from(in_pad & 0xff).unwrap_or(0);
@@ -182,6 +184,27 @@ pub fn check_tls12_padding(plain: &[u8], mac_len: usize) -> Tls12Padding {
     Tls12Padding {
         padding_len: pad_len & ok,
         valid: ok != 0,
+    }
+}
+
+/// Test-only instrumentation: how many padding positions [`check_tls12_padding`] looked at. The equal-work test of
+/// the record layer (`record_tls12::tests::cbc_work_does_not_depend_on_the_padding`) reads it; it is not compiled
+/// into the library.
+#[cfg(test)]
+pub(crate) mod probe {
+    extern crate std;
+    use core::cell::Cell;
+
+    std::thread_local! {
+        static SCANNED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn scanned() {
+        SCANNED.with(|c| c.set(c.get() + 1));
+    }
+
+    pub(crate) fn take_scanned() -> usize {
+        SCANNED.with(|c| c.replace(0))
     }
 }
 

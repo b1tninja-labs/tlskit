@@ -109,7 +109,10 @@ prefer them.
   (the RFC's minimum is 32; this crate does not offer 32). Duplicates, too-old, wrong-epoch, malformed and
   authentication-failed records are discarded; `open_datagram` never fails and the module cannot produce an alert.
 - **Epoch 0 of DTLS is unauthenticated plaintext** by definition; a record whose epoch field is flipped to 0 is delivered as such.
-  The engine must treat epoch-0 content as untrusted (it is the handshake's job).
+  The engine must treat epoch-0 content as untrusted (it is the handshake's job). **Epoch 0 has no replay window in effect**
+  (`dtlsfix`): the window never moves there, so a forged record cannot make genuine ones `TooOld`; a repeated epoch-0 number
+  (last 64) is delivered flagged `DtlsReceived::repeat` and the engines use the flag only to avoid answering a duplicate as a
+  retransmitted flight. Authenticated epochs keep the window (64 default).
 - **DTLS record size**: DTLS records are not fragmented by the record layer; `max_plaintext_len(epoch)` tells the handshake
   layer how much fits within `pmtu - 13 - expansion`, and `write` refuses a record that would not fit.
 - **CBC padding is always minimal on send** (`fragment_len` is exact); the receiver accepts any legal padding length.
@@ -220,6 +223,7 @@ Every mutation was applied, the named test run and seen to fail, and the mutatio
 | `header13` without the sequence number; GCM explicit nonce `seq + 1`; ChaCha nonce without XOR; MAC header without the type | `tls12_gcm_chacha_record`, `tls12_cbc_hmac_record`, `dtls12_epochs_and_sequence` |
 | CBC ignores the claimed padding length; CBC ignores the padding verdict (the record with a wrong length byte and a MAC valid under zero padding is accepted); short AEAD fragment gives a different error | `tls12_cbc_hmac_record`, `tls12_gcm_chacha_record` |
 | CBC MAC loop runs only to the real candidate (work depends on the padding) | `record_tls12::tests::cbc_work_does_not_depend_on_the_padding` only (the integration tests cannot see work) |
+| scan of 254 padding positions; early return on a padding failure (in `open_cbc` or on an oversized claim in `check_tls12_padding`); scan that stops at the first mismatch (`dtlsfix`, SHA-1, SHA-256 and SHA-384, success against failure paths, padding 255 and its farthest octet, oversized claims, a `cfg(test)` probe counting scanned positions) | `record_tls12::tests::cbc_work_does_not_depend_on_the_padding`; the 254 scan also `review_dtls::known_gap_cbc_equal_work_covers_success_sha1_sha384_and_oversized_claims` |
 | fragment size `+ 1`; overflow checked after the body; TLS 1.2 failure not sticky; TLS 1.3 limit off by one | `record_limits_and_fragmentation` |
 | TLS 1.3 nonce without sequence; plaintext accepted after keys; plaintext application data accepted; inner type taken from the last octet; CCS always dropped; AAD fixed; inner limit off by one | `tls13_record_protection` |
 | label `"traffic upd"` misspelt; ratchet without sequence reset | `tls13_key_update` |

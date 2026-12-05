@@ -956,10 +956,11 @@ fn dtls_rx_run(b: &[u8]) {
         assert_eq!(rx.window(0).and_then(ReplayWindow::highest), w0);
         assert_eq!(rx.window(e).and_then(ReplayWindow::highest), w1);
     }
-    // A second delivery of the same datagram: every record accepted the first time is now a replay.
+    // A second delivery of the same datagram: every record accepted the first time is now a replay (epoch 0 has no
+    // window: its records come again, flagged `repeat`).
     let again = rx.open_datagram(b);
     assert!(
-        again.records.is_empty(),
+        again.records.iter().all(|r| r.epoch == 0 && r.repeat),
         "a replayed datagram was accepted twice"
     );
     let mut plain = DtlsReceiver::new();

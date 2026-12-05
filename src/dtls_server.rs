@@ -726,7 +726,7 @@ impl Server {
                 } else {
                     // A repeat of the client's last flight (its CKE or Finished, or the ClientHello): the client did
                     // not get ours, or we did not get its end.
-                    self.peer_duplicate = true;
+                    self.peer_duplicate |= !record.repeat;
                 }
             }
             return Ok(());
@@ -734,7 +734,7 @@ impl Server {
         for f in fragments {
             if f.msg_type == handshake_type::CLIENT_HELLO {
                 if f.message_seq == self.hello_seq {
-                    self.peer_duplicate = true;
+                    self.peer_duplicate |= !record.repeat;
                 }
                 continue; // the one that started the handshake, repeated, or a stray one: never part of this flight
             }
@@ -753,7 +753,7 @@ impl Server {
                 body: f.body,
             };
             match self.reassembly.accept(&numbered) {
-                Ok(Accepted::Stale) => self.peer_duplicate = true,
+                Ok(Accepted::Stale) => self.peer_duplicate |= !record.repeat,
                 Err(e) if authenticated => return Err(e),
                 Ok(Accepted::Buffered | Accepted::Dropped) | Err(_) => {}
             }

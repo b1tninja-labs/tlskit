@@ -1356,6 +1356,9 @@ impl Scripted {
         for d in flight4 {
             for _ in 0..2 {
                 for r in self.rx.open_datagram(d).records {
+                    if r.repeat {
+                        continue; // epoch 0 delivers a repeated record number, flagged
+                    }
                     match r.content_type {
                         ContentType::ChangeCipherSpec => {
                             for o in self.hs.handle_change_cipher_spec(&r.data).unwrap() {
