@@ -39,7 +39,7 @@ use crate::sha1::Sha1;
 use crate::sha2::{Sha256, Sha384};
 
 /// Reborrows an owned entropy source for one call (the trait object's lifetime bound is shortened here).
-pub(crate) fn entropy_ref(e: &mut Option<Box<dyn Entropy>>) -> Option<&mut dyn Entropy> {
+pub(crate) fn entropy_ref(e: &mut Option<Box<dyn Entropy + Send>>) -> Option<&mut dyn Entropy> {
     match e {
         Some(b) => Some(&mut **b),
         None => None,
@@ -583,7 +583,7 @@ pub struct Tls12Sender {
     seq: u64,
     max_fragment: usize,
     plaintext_version: u16,
-    entropy: Option<Box<dyn Entropy>>,
+    entropy: Option<Box<dyn Entropy + Send>>,
 }
 
 impl core::fmt::Debug for Tls12Sender {
@@ -615,7 +615,7 @@ impl Tls12Sender {
     }
 
     /// Supplies the random source for CBC explicit IVs. Required before a CBC suite is used to write.
-    pub fn set_entropy(&mut self, entropy: Box<dyn Entropy>) {
+    pub fn set_entropy(&mut self, entropy: Box<dyn Entropy + Send>) {
         self.entropy = Some(entropy);
     }
 
@@ -688,22 +688,57 @@ impl Tls12Sender {
     /// `Error::Invalid` for empty non-application data or a CBC suite without an entropy source;
     /// `Error::TooLong` when the sequence number would wrap (the connection must be closed).
     pub fn write(&mut self, ct: ContentType, data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+        self.write_inner(ct, data, out, None)
+    }
+
+    /// As [`Tls12Sender::write`], drawing the CBC explicit IVs from `entropy` for this call instead of from the
+    /// source set by [`Tls12Sender::set_entropy`]. The client engine lends its own random source this way.
+    pub(crate) fn write_with_entropy(
+        &mut self,
+        ct: ContentType,
+        data: &[u8],
+        out: &mut Vec<u8>,
+        entropy: &mut dyn Entropy,
+    ) -> Result<()> {
+        self.write_inner(ct, data, out, Some(entropy))
+    }
+
+    fn write_inner(
+        &mut self,
+        ct: ContentType,
+        data: &[u8],
+        out: &mut Vec<u8>,
+        mut entropy: Option<&mut dyn Entropy>,
+    ) -> Result<()> {
+        // Reborrows the lent source for one record (the trait object's lifetime bound is shortened here).
+        fn lend<'a>(e: &'a mut Option<&mut dyn Entropy>) -> Option<&'a mut dyn Entropy> {
+            match e {
+                Some(b) => Some(&mut **b),
+                None => None,
+            }
+        }
         if data.is_empty() && ct != ContentType::ApplicationData {
             return Err(Error::Invalid("zero-length fragment"));
         }
         let mut staged = Vec::with_capacity(data.len() + 64);
         if data.is_empty() {
-            self.write_one(ct, &[], &mut staged)?;
+            self.write_one(ct, &[], &mut staged, lend(&mut entropy))?;
         } else {
             for chunk in data.chunks(self.max_fragment) {
-                self.write_one(ct, chunk, &mut staged)?;
+                self.write_one(ct, chunk, &mut staged, lend(&mut entropy))?;
             }
         }
         out.extend_from_slice(&staged);
         Ok(())
     }
 
-    fn write_one(&mut self, ct: ContentType, chunk: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    fn write_one(
+        &mut self,
+        ct: ContentType,
+        chunk: &[u8],
+        out: &mut Vec<u8>,
+        lent: Option<&mut dyn Entropy>,
+    ) -> Result<()> {
         let Some(cipher) = &self.cipher else {
             let len = u16::try_from(chunk.len()).map_err(|_| Error::TooLong("record"))?;
             put_tls_header(out, ct, self.plaintext_version, len);
@@ -719,7 +754,10 @@ impl Tls12Sender {
             ct,
             TLS12_VERSION,
             chunk,
-            entropy_ref(&mut self.entropy),
+            match lent {
+                Some(e) => Some(e),
+                None => entropy_ref(&mut self.entropy),
+            },
             &mut frag,
         )?;
         let len = u16::try_from(frag.len()).map_err(|_| Error::TooLong("record"))?;

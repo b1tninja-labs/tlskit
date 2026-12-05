@@ -116,7 +116,7 @@ fn inputs_are_fresh_for_each_connection() {
 #[test]
 fn the_fail_closed_adapter_over_the_os_source_reports_no_failure() {
     let (adapter, failure) = fail_closed();
-    let mut engine_side: Box<dyn tlskit::tls12::Random> = Box::new(adapter);
+    let mut engine_side: Box<dyn tlskit::tls12::Random + Send> = Box::new(adapter);
     let mut buf = [0u8; 64];
     engine_side.fill(&mut buf);
     assert!(!failure.has_failed());

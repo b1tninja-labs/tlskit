@@ -1269,9 +1269,7 @@ fn resumption(cov: &mut Coverage) {
     // The facade's handle to a store (here holding the TLS 1.2 session), alone and inside a Config and a ConfigBuilder.
     let mut held = MemorySessionStore::new(4, policy);
     held.insert12(session.clone(), 1000);
-    let shared: std::rc::Rc<std::cell::RefCell<dyn SessionStore>> =
-        std::rc::Rc::new(std::cell::RefCell::new(held));
-    let handle = tlskit::tls::SessionStoreHandle::shared(shared);
+    let handle = common::Locked::new(held).handle();
     assert_debug_clean("tls::SessionStoreHandle", &handle, &marks12);
     cov.hit("tls.rs", "SessionStoreHandle");
     let builder = tlskit::tls::ConfigBuilder {
@@ -2526,28 +2524,28 @@ impl Signer for P256Signer {
 
 /// A random source that keeps everything it hands out, so the secrets the engines draw can be searched for.
 struct Recorder(
-    Box<dyn tlskit::tls12::Random>,
-    std::rc::Rc<std::cell::RefCell<Vec<Vec<u8>>>>,
+    Box<dyn tlskit::tls12::Random + Send>,
+    std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
 );
 
 impl tlskit::tls12::Random for Recorder {
     fn fill(&mut self, out: &mut [u8]) {
         self.0.fill(out);
-        self.1.borrow_mut().push(out.to_vec());
+        self.1.lock().unwrap().push(out.to_vec());
     }
 }
 
 fn recorded(
     seed: u64,
 ) -> (
-    Box<dyn tlskit::tls12::Random>,
-    std::rc::Rc<std::cell::RefCell<Vec<Vec<u8>>>>,
+    Box<dyn tlskit::tls12::Random + Send>,
+    std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
 ) {
-    let log = std::rc::Rc::default();
+    let log = std::sync::Arc::default();
     (
         Box::new(Recorder(
             tls12_support::random(seed),
-            std::rc::Rc::clone(&log),
+            std::sync::Arc::clone(&log),
         )),
         log,
     )
@@ -2664,7 +2662,7 @@ fn tls12_server(cov: &mut Coverage) {
         }
         note(&done, &mut marks, &mut texts);
         assert!(server.accepts_application_data() && client.accepts_application_data());
-        let (cdraws, sdraws) = (clog.borrow().clone(), slog.borrow().clone());
+        let (cdraws, sdraws) = (clog.lock().unwrap().clone(), slog.lock().unwrap().clone());
         assert!(
             cdraws.len() >= 2 && sdraws.len() >= 2,
             "each side drew its ephemeral secret"
@@ -2942,10 +2940,10 @@ fn signers(cov: &mut Coverage) {
     use tlskit::signer::{EcdsaSigner, RsaPkcs1Signer, RsaPssSigner};
     let key = tls12_support::rsa_key();
     let rsa = tlskit::rsa::RsaPrivateKey::from_be_bytes(&key.n, &key.e, &key.d).unwrap();
-    let log = std::rc::Rc::default();
+    let log = std::sync::Arc::default();
     let rng = TlsRng {
         state: Vec::new(),
-        log: std::rc::Rc::clone(&log),
+        log: std::sync::Arc::clone(&log),
     };
     let ec: [u8; 32] = arr(91);
     let marks: Marks = vec![("d", &key.d), ("n", &key.n), ("ec scalar", &ec)];
@@ -2979,7 +2977,7 @@ fn signers(cov: &mut Coverage) {
 /// The facade's randomness seam, recording every draw: each is a secret or a public value, and none may be printed.
 struct TlsRng {
     state: Vec<u8>,
-    log: std::rc::Rc<std::cell::RefCell<Vec<Vec<u8>>>>,
+    log: std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
 }
 
 impl tlskit::tls::Random for TlsRng {
@@ -2987,7 +2985,7 @@ impl tlskit::tls::Random for TlsRng {
         let v = marked(self.state.len() as u8 ^ 0x5a, out.len());
         self.state.push(0);
         out.copy_from_slice(&v);
-        self.log.borrow_mut().push(v);
+        self.log.lock().unwrap().push(v);
         Ok(())
     }
 }
@@ -3022,10 +3020,10 @@ fn tls_facade(cov: &mut Coverage) {
 
     // Against the TLS 1.3 server and the TLS 1.2 server.
     for tls13 in [true, false] {
-        let log = std::rc::Rc::default();
+        let log = std::sync::Arc::default();
         let rng = TlsRng {
             state: Vec::new(),
-            log: std::rc::Rc::clone(&log),
+            log: std::sync::Arc::clone(&log),
         };
         let mut client = Client::new(mk_config(), Box::new(rng), Accept).unwrap();
         assert_debug_clean("tls::Client at start", &client, &[("plaintext", &plain)]);
@@ -3065,7 +3063,7 @@ fn tls_facade(cov: &mut Coverage) {
             client.handle_input(&d).unwrap();
         }
         assert!(client.is_established());
-        let draws: Vec<Vec<u8>> = log.borrow().clone();
+        let draws: Vec<Vec<u8>> = log.lock().unwrap().clone();
         let mut owned: Vec<(&'static str, Vec<u8>)> =
             draws.iter().map(|d| ("rng draw", d.clone())).collect();
         owned.push(("plaintext", plain.clone()));

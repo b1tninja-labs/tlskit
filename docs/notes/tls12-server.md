@@ -20,7 +20,7 @@ credential choice (the name is exposed through `client_server_name()` and is not
 * `Server` is the record adapter, same API as `tls12::Client` (`handle_input`, `take_output`, `poll_event`,
   `send_application_data`, `close`). It is **not generic**: the brief asked for `Server<A>`, but a server without client
   authentication has nothing for `A` to be, and the signer lives in the `Credential`.
-* `Credential { chain, signer: Option<Box<dyn Signer>>, rsa_decryption_key: Option<RsaPrivateKey> }`; `ServerConfig`
+* `Credential { chain, signer: Option<Box<dyn Signer + Send>>, rsa_decryption_key: Option<RsaPrivateKey> }`; `ServerConfig`
   holds a list of them, suites in the server's order, groups in the server's order, and three flags
   (`allow_rsa_key_transport` default false, `require_extended_master_secret` default true, `tls13_capable` default false).
 * `Signer { kind() -> SignerKind::{Ecdsa, Rsa}, schemes() -> &[SignatureScheme], sign(scheme, content) }`: the signer hashes as the

@@ -222,3 +222,38 @@ pub fn gen_key(seed: u64, bits: usize, e: u64) -> TestKey {
 pub mod rfc8448;
 pub mod rfc8448_trace;
 pub mod tls13_peer;
+
+/// A session store behind a `Mutex`, the lock the core leaves to the caller (`tls::SharedSessionStore`). Tests keep
+/// the `Arc` to look inside the store with [`Locked::lock`].
+pub struct Locked<S>(std::sync::Mutex<S>);
+
+impl<S: tlskit::resume::SessionStore + Send + 'static> Locked<S> {
+    /// Wraps `store`.
+    pub fn new(store: S) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self(std::sync::Mutex::new(store)))
+    }
+
+    /// The store, locked for the caller.
+    pub fn lock(&self) -> std::sync::MutexGuard<'_, S> {
+        self.0.lock().unwrap()
+    }
+
+    /// A facade handle to this store; the `Arc` stays with the caller.
+    pub fn handle(self: &std::sync::Arc<Self>) -> tlskit::tls::SessionStoreHandle {
+        tlskit::tls::SessionStoreHandle::shared(self.clone())
+    }
+}
+
+impl<S: tlskit::resume::SessionStore + Send + 'static> tlskit::tls::SharedSessionStore
+    for Locked<S>
+{
+    fn with(&self, f: &mut dyn FnMut(&mut dyn tlskit::resume::SessionStore)) -> bool {
+        match self.0.try_lock() {
+            Ok(mut store) => {
+                f(&mut *store);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+}

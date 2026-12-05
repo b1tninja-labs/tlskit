@@ -228,6 +228,8 @@ impl<const N: usize> Curve<N> {
     /// `t[digit]` for `digit < 16`, reading every entry and combining them with masks, so the memory
     /// access pattern does not depend on `digit`.
     fn select_entry(t: &[Proj<N>; 16], digit: u64) -> Proj<N> {
+        #[cfg(test)]
+        crate::mont::trace::event(6);
         let mut out = Proj {
             x: [0; N],
             y: [0; N],

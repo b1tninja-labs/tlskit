@@ -12,10 +12,6 @@
 //! `encrypt_then_mac` (RFC 7366) is not offered and so never negotiated: the engine refuses a `ServerHello` that
 //! carries it as an unsolicited extension.
 
-use alloc::boxed::Box;
-use alloc::rc::Rc;
-use core::cell::RefCell;
-
 use crate::record::Entropy;
 use crate::tls12::{Config, Random};
 use crate::tls12_msg::{Bulk, CipherSuite, KeyExchange, PrfHash, SuiteParams};
@@ -110,24 +106,13 @@ impl Config {
     }
 }
 
-/// One caller-supplied [`Random`] shared by the handshake engine and the record sender's explicit-IV source.
-struct Shared(Rc<RefCell<Box<dyn Random>>>);
+/// Lends the handshake engine's [`Random`] to the record sender for one write, so that the CBC explicit IV comes from
+/// the one caller-supplied source, in program order, without a second owner of it (a second owner would need a lock,
+/// and the engine is `Send` without one).
+pub(crate) struct Lent<'a>(pub(crate) &'a mut (dyn Random + Send));
 
-impl Random for Shared {
+impl Entropy for Lent<'_> {
     fn fill(&mut self, out: &mut [u8]) {
-        self.0.borrow_mut().fill(out);
+        self.0.fill(out);
     }
-}
-
-impl Entropy for Shared {
-    fn fill(&mut self, out: &mut [u8]) {
-        self.0.borrow_mut().fill(out);
-    }
-}
-
-/// Splits `rng` into the engine's [`Random`] and the record sender's [`Entropy`], both drawing from the one
-/// caller-supplied source (the sans-I/O engine is single-threaded, so the two never run at once).
-pub(crate) fn share(rng: Box<dyn Random>) -> (Box<dyn Random>, Box<dyn Entropy>) {
-    let rc = Rc::new(RefCell::new(rng));
-    (Box::new(Shared(Rc::clone(&rc))), Box::new(Shared(rc)))
 }

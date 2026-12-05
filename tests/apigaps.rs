@@ -253,14 +253,21 @@ fn client12(
     .unwrap()
 }
 
-fn server12_cfg(suite: u16, signer: Box<dyn tlskit::tls12_server::Signer>) -> ServerConfig12 {
+fn server12_cfg(
+    suite: u16,
+    signer: Box<dyn tlskit::tls12_server::Signer + Send>,
+) -> ServerConfig12 {
     let mut c = ServerConfig12::new(vec![Credential::ecdhe(tls12_chain(), signer)]);
     c.cipher_suites = vec![Suite12(suite)];
     c.groups = vec![Group12(0x0017)];
     c
 }
 
-fn server12(suite: u16, signer: Box<dyn tlskit::tls12_server::Signer>, seed: u64) -> Server12 {
+fn server12(
+    suite: u16,
+    signer: Box<dyn tlskit::tls12_server::Signer + Send>,
+    seed: u64,
+) -> Server12 {
     Server12::new(server12_cfg(suite, signer), tls12_support::random(seed)).unwrap()
 }
 
@@ -712,7 +719,7 @@ struct Script {
     rng: Rng,
     calls: usize,
     fail_at: Option<usize>,
-    sizes: std::rc::Rc<std::cell::RefCell<Vec<usize>>>,
+    sizes: std::sync::Arc<std::sync::Mutex<Vec<usize>>>,
 }
 
 impl Random for Script {
@@ -722,7 +729,7 @@ impl Random for Script {
         if self.fail_at.is_some_and(|f| n >= f) {
             return Err(RandomError);
         }
-        self.sizes.borrow_mut().push(out.len());
+        self.sizes.lock().unwrap().push(out.len());
         out.copy_from_slice(&self.rng.bytes(out.len()));
         Ok(())
     }
@@ -871,7 +878,7 @@ fn the_adapter_fails_closed_and_stays_failed() {
         }
     }
     let (adapter, failure) = FailClosedRandom::new(Box::new(FailsOnce(0)));
-    let mut r: Box<dyn tlskit::tls12::Random> = Box::new(adapter);
+    let mut r: Box<dyn tlskit::tls12::Random + Send> = Box::new(adapter);
     let mut a = [0u8; 8];
     r.fill(&mut a);
     assert_eq!(a, [0x33; 8]);
@@ -910,7 +917,7 @@ fn dtls_cfg() -> dtls::Config {
     c
 }
 
-fn dtls_server_cfg(signer: Box<dyn tlskit::tls12_server::Signer>) -> DtlsServerConfig {
+fn dtls_server_cfg(signer: Box<dyn tlskit::tls12_server::Signer + Send>) -> DtlsServerConfig {
     DtlsServerConfig::new(
         server12_cfg(ECDHE_ECDSA_GCM128, signer),
         b"198.51.100.7:50123".to_vec(),
@@ -922,7 +929,7 @@ fn dtls_client(auth: SigAuth, seed: u64) -> DtlsClient<SigAuth> {
     DtlsClient::new(dtls_cfg(), tls12_support::random(seed), auth, 0).unwrap()
 }
 
-fn dtls_server(signer: Box<dyn tlskit::tls12_server::Signer>, seed: u64) -> DtlsServer {
+fn dtls_server(signer: Box<dyn tlskit::tls12_server::Signer + Send>, seed: u64) -> DtlsServer {
     DtlsServer::new(dtls_server_cfg(signer), tls12_support::random(seed)).unwrap()
 }
 

@@ -120,20 +120,15 @@ fn facade_client_tls13_echo_with_close_notify() {
 /// the clock the connection was constructed with (which here is zero).
 #[test]
 fn the_facade_is_told_the_drivers_clock() {
-    use std::cell::RefCell;
-    use std::rc::Rc;
     use tlskit::resume::{MemorySessionStore, Policy12, SessionStore};
+    use tlskit_io::store::LockedStore;
 
     let (addr, h) = serve(|s| echo(support::server13_with_tickets(), s));
-    let store = Rc::new(RefCell::new(MemorySessionStore::new(
-        4,
-        Policy12::default(),
-    )));
-    let dynamic: Rc<RefCell<dyn SessionStore>> = store.clone();
+    let store = LockedStore::new(MemorySessionStore::new(4, Policy12::default()));
     let config = tls::ConfigBuilder {
         server_name: Some(NAME.into()),
         resumption: true,
-        session_store: Some(tls::SessionStoreHandle::shared(dynamic)),
+        session_store: Some(store.handle()),
         ..tls::Config::builder()
     }
     .build()
@@ -145,7 +140,7 @@ fn the_facade_is_told_the_drivers_clock() {
     std::thread::sleep(Duration::from_millis(120));
     c.send(b"x").unwrap();
     assert_eq!(c.recv(T).unwrap().as_deref(), Some(&b"x"[..]));
-    let ticket = store.borrow_mut().take(NAME, 1_000_000).expect("a ticket");
+    let ticket = store.lock().take(NAME, 1_000_000).expect("a ticket");
     assert!(
         ticket.received_at_ms() >= 100,
         "stamped {} ms: the driver's reading, not the construction time",

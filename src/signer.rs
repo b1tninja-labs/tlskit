@@ -120,7 +120,7 @@ fn pick(schemes: &[SignatureScheme], allowed: &[SignatureScheme]) -> Result<Vec<
 /// scheme's salt (SHA-512 needs 130 octets, so a 2048-bit key is fine) is an error at signing time.
 pub struct RsaPssSigner {
     key: RsaPrivateKey,
-    rng: Box<dyn Random>,
+    rng: Box<dyn Random + Send>,
     schemes: Vec<SignatureScheme>,
 }
 
@@ -137,7 +137,7 @@ impl fmt::Debug for RsaPssSigner {
 impl RsaPssSigner {
     /// A signer for the three `rsa_pss_rsae_*` schemes, `rsa_pss_rsae_sha256` first.
     #[must_use]
-    pub fn new(key: RsaPrivateKey, rng: Box<dyn Random>) -> Self {
+    pub fn new(key: RsaPrivateKey, rng: Box<dyn Random + Send>) -> Self {
         Self {
             key,
             rng,

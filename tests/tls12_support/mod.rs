@@ -67,7 +67,7 @@ impl tlskit::tls12::Random for TestRandom {
     }
 }
 
-pub fn random(seed: u64) -> Box<dyn Random> {
+pub fn random(seed: u64) -> Box<dyn Random + Send> {
     Box::new(TestRandom(Rng(seed)))
 }
 
@@ -704,7 +704,7 @@ pub fn complete_with(
     cfg: Config,
     server: &mut Server,
     auth: &mut TestAuth,
-    rng: Box<dyn Random>,
+    rng: Box<dyn Random + Send>,
 ) -> Complete {
     let (mut hs, ch) = Handshake::new(cfg, rng).unwrap();
     let server_msgs = server.hello_flight(&ch);

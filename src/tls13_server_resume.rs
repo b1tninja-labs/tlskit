@@ -184,14 +184,14 @@ pub struct Resumption13 {
     pub now_ms: u64,
     /// When set, a ticket resumes at most once across every connection sharing the ledger.
     pub ledger: Option<TicketLedger>,
-    rng: Box<dyn Random>,
+    rng: Box<dyn Random + Send>,
 }
 
 impl Resumption13 {
     /// Resumption with one ticket per connection, a lifetime of one hour, an age window of ten seconds and no
     /// ledger. `rng` supplies the nonces and `ticket_age_add` values.
     #[must_use]
-    pub fn new(key: TicketKey, rng: Box<dyn Random>) -> Self {
+    pub fn new(key: TicketKey, rng: Box<dyn Random + Send>) -> Self {
         Self {
             key,
             lifetime_secs: 3600,

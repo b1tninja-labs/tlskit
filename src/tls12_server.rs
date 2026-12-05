@@ -118,7 +118,7 @@ pub struct Credential {
     /// The chain as sent, leaf first, one opaque DER string per entry. Never parsed here.
     pub chain: Vec<Vec<u8>>,
     /// The signer for the `ECDHE_*` suites; `None` for a credential used only for RSA key transport.
-    pub signer: Option<Box<dyn Signer>>,
+    pub signer: Option<Box<dyn Signer + Send>>,
     /// The RSA private key matching the leaf, used only when [`ServerConfig::allow_rsa_key_transport`] is set.
     pub rsa_decryption_key: Option<RsaPrivateKey>,
 }
@@ -126,7 +126,7 @@ pub struct Credential {
 impl Credential {
     /// A credential for the ECDHE suites.
     #[must_use]
-    pub fn ecdhe(chain: Vec<Vec<u8>>, signer: Box<dyn Signer>) -> Self {
+    pub fn ecdhe(chain: Vec<Vec<u8>>, signer: Box<dyn Signer + Send>) -> Self {
         Self {
             chain,
             signer: Some(signer),
@@ -470,7 +470,7 @@ pub struct ServerHandshake {
     suites: Vec<CipherSuite>,
     groups: Vec<NamedGroup>,
     policy: Policy,
-    rng: Box<dyn Random>,
+    rng: Box<dyn Random + Send>,
     client_random: [u8; 32],
     server_random: [u8; 32],
     client_version: u16,
@@ -516,7 +516,7 @@ impl ServerHandshake {
     /// [`Error::Invalid`] for no credential, an empty or oversize chain, an empty or unknown suite list, an RSA key
     /// transport suite without [`ServerConfig::allow_rsa_key_transport`], an unsupported group, or an ECDHE suite
     /// with no group.
-    pub fn new(config: ServerConfig, rng: Box<dyn Random>) -> Result<Self> {
+    pub fn new(config: ServerConfig, rng: Box<dyn Random + Send>) -> Result<Self> {
         if config.credentials.is_empty() {
             return Err(Error::Invalid("no credential"));
         }
@@ -604,7 +604,7 @@ impl ServerHandshake {
     ///
     /// As [`ServerHandshake::new`], and [`Error::Invalid`] when [`ServerConfig::tls13_capable`] is set (DTLS 1.3 is
     /// a different protocol) or a suite is not AEAD (the DTLS record layer here protects with AEAD only).
-    pub fn new_dtls(config: ServerConfig, rng: Box<dyn Random>) -> Result<Self> {
+    pub fn new_dtls(config: ServerConfig, rng: Box<dyn Random + Send>) -> Result<Self> {
         if config.tls13_capable {
             return Err(Error::Invalid(
                 "a DTLS 1.2 server cannot be TLS 1.3 capable",
@@ -1575,7 +1575,7 @@ impl Server {
     /// # Errors
     ///
     /// As [`ServerHandshake::new`].
-    pub fn new(config: ServerConfig, rng: Box<dyn Random>) -> Result<Self> {
+    pub fn new(config: ServerConfig, rng: Box<dyn Random + Send>) -> Result<Self> {
         let mut rx = Tls12Receiver::new();
         rx.set_endpoint(Endpoint::Server);
         Ok(Self {

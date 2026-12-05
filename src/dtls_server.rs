@@ -228,7 +228,7 @@ impl Server {
     ///
     /// [`Error::Invalid`] for a configuration the engine refuses (see [`ServerHandshake::new_dtls`]), a `pmtu`
     /// below [`MIN_PMTU`], a zero `cookie_period_ms`, or unusable reassembly limits.
-    pub fn new(config: Config, rng: Box<dyn Random>) -> Result<Self> {
+    pub fn new(config: Config, rng: Box<dyn Random + Send>) -> Result<Self> {
         if config.pmtu < MIN_PMTU {
             return Err(Error::Invalid("path MTU below the DTLS minimum"));
         }

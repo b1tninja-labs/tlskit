@@ -687,8 +687,9 @@ impl Tls13Receiver {
             .map_err(|_| Error::Alert(Alert::BadRecordMac))?;
         k.seq += 1;
         buf.truncate(n);
-        // RFC 9846 section 5.4: scan from the end for the first non-zero octet, within the AEAD output.
-        let Some(at) = buf.iter().rposition(|&b| b != 0) else {
+        // RFC 9846 section 5.4: the content type is the last non-zero octet of the AEAD output. The scan
+        // visits every octet, so its time does not reveal the padding length (docs/notes/secret-flow.md R1).
+        let Some(at) = last_nonzero(&buf) else {
             return Err(unexpected);
         };
         let ct = ContentType::from_u8(buf[at]).ok_or(unexpected)?;
@@ -715,9 +716,49 @@ impl Tls13Receiver {
     }
 }
 
+/// The index of the last non-zero octet of `buf`, found by visiting every octet with arithmetic only: each
+/// octet contributes `(index + 1)` when it is non-zero and `0` otherwise, and the answer is the maximum. No
+/// branch and no address depends on an octet, so the time depends on `buf.len()` only, not on where the padding
+/// starts; the loop is also vectorisable, which a per-octet mask behind `black_box` is not. The one branch is on
+/// whether any non-zero octet exists, which is a protocol violation by the (authenticated) sender. `buf` is at
+/// most 2^14 + 1 octets here, so `index + 1` fits a `u32`.
+fn last_nonzero(buf: &[u8]) -> Option<usize> {
+    let mut best = 0u32;
+    for (i, &b) in (1u32..).zip(buf) {
+        // 1 when `b != 0`: adding 255 carries into bit 8 exactly then.
+        let nonzero = (u32::from(b) + 255) >> 8;
+        best = best.max(i * nonzero);
+    }
+    best.checked_sub(1).map(|at| at as usize)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn last_nonzero_agrees_with_rposition() {
+        let cases: [&[u8]; 8] = [
+            &[],
+            &[0],
+            &[0, 0, 0],
+            &[23],
+            &[1, 0, 0, 0],
+            &[0, 0, 5, 0],
+            &[7, 0, 9],
+            &[0, 255, 0, 255],
+        ];
+        for c in cases {
+            assert_eq!(last_nonzero(c), c.iter().rposition(|&b| b != 0), "{c:?}");
+        }
+        let mut long = alloc::vec![0u8; 16_641];
+        assert_eq!(last_nonzero(&long), None);
+        for at in [0usize, 1, 255, 256, 16_384, 16_640] {
+            long[at] = 22;
+            assert_eq!(last_nonzero(&long), Some(at));
+            long[at] = 0;
+        }
+    }
 
     #[test]
     fn key_usage_limits_and_key_update_signal() {

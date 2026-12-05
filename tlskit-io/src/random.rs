@@ -19,7 +19,7 @@ impl Random for OsRandom {
 
 /// A boxed [`OsRandom`], for `tlskit::tls::Client::new`.
 #[must_use]
-pub fn boxed() -> Box<dyn Random> {
+pub fn boxed() -> Box<dyn Random + Send> {
     Box::new(OsRandom)
 }
 

@@ -414,8 +414,9 @@ impl<H: Hash> CookieGenerator<H> {
         let mut ok = false;
         for secret in core::iter::once(&self.current).chain(self.previous.as_ref()) {
             for b in buckets {
-                if let Ok(expected) = Self::mac(secret, b, client_address, hello) {
+                if let Ok(mut expected) = Self::mac(secret, b, client_address, hello) {
                     ok |= ct::eq(&expected, hello.cookie);
+                    ct::zeroize(&mut expected);
                 }
             }
         }

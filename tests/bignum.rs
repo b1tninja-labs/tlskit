@@ -260,6 +260,97 @@ fn debug_shows_only_the_size() {
     assert_eq!(s, "Uint(<64 bits>)");
 }
 
+/// The black-box half of the row on secret operations: the secret paths give the right answer for every shape of
+/// secret the in-crate operation-trace tests (`bignum::tests`, `rsa::tests`, `ecdsa::*::tests`, which count the
+/// field operations and table selects and are shown to fail on a skipped multiplication, a short-cut inversion and
+/// a skipped private operation) feed them, so a "fix" that makes the work uniform by making it wrong fails here.
+/// Exponent shapes against the public path on a 1024-bit modulus; the private RSA decrypt, whose padding parse is
+/// now a masked scan (finding R3), against a plain `position`-based reference over every separator position and
+/// every header defect.
 #[test]
-#[ignore = "not implemented: constant-time behaviour of secret operations is by construction and not measured; needs a reviewed list and a measurement harness"]
-fn secret_operations_are_constant_time() {}
+fn secret_operations_are_constant_time() {
+    use common::{TestKey, gen_key};
+    use tlskit::rsa::RsaPrivateKey;
+    let k: TestKey = gen_key(0x5eed_0b1e, 1024, 65537);
+    let n = Uint::from_be_bytes(&k.n).unwrap();
+    let top = n.bits() - 1;
+    let ones = Uint::one().shl(top).unwrap().sub(&Uint::one()).unwrap();
+    let exps = [
+        Uint::zero(),
+        Uint::one(),
+        Uint::from_u64(2),
+        Uint::from_u64(0xf),
+        Uint::from_u64(0xaaaa_aaaa_aaaa_aaaa),
+        Uint::one().shl(top - 1).unwrap(),
+        ones,
+        Uint::from_be_bytes(&k.d).unwrap(),
+    ];
+    let bases = [
+        Uint::zero(),
+        Uint::one(),
+        Uint::from_u64(2),
+        n.sub(&Uint::one()).unwrap(),
+        Uint::from_u64(0xdead_beef_0bad_cafe).shl(300).unwrap(),
+    ];
+    for b in &bases {
+        for e in &exps {
+            assert_eq!(
+                b.mod_exp_secret(e, &n).unwrap(),
+                b.mod_exp(e, &n).unwrap(),
+                "base {b:?} exponent {e:?}"
+            );
+        }
+    }
+
+    let key = RsaPrivateKey::from_be_bytes(&k.n, &k.e, &k.d).unwrap();
+    let len = k.n.len();
+    let e = Uint::from_be_bytes(&k.e).unwrap();
+    let mut rng = Rng(7);
+    // The reference parse of RFC 8017 section 7.2.2 step 3, written with an early exit.
+    let reference = |em: &[u8]| -> Option<Vec<u8>> {
+        if em[0] != 0 || em[1] != 2 {
+            return None;
+        }
+        let sep = em[2..].iter().position(|&b| b == 0)? + 2;
+        (sep >= 10).then(|| em[sep + 1..].to_vec())
+    };
+    let mut seen_ok = 0;
+    let mut seen_err = 0;
+    for sep in (2..len).chain([len - 1, 2, 9, 10, 11]) {
+        for defect in 0..4 {
+            let mut em = rng.nonzero_bytes(len);
+            em[0] = 0;
+            em[1] = 2;
+            em[sep] = 0;
+            match defect {
+                1 => em[1] = 1,
+                2 => em[0] = 1,
+                _ => {}
+            }
+            if defect == 3 {
+                em[sep] = 7; // every octet after the header is non-zero: no separator at all
+            } else {
+                // A message of arbitrary octets, zeros included: the separator is the first zero, not the last.
+                let tail = rng.bytes(len - sep - 1);
+                em[sep + 1..].copy_from_slice(&tail);
+            }
+            let ct = Uint::from_be_bytes(&em)
+                .unwrap()
+                .mod_exp(&e, &n)
+                .unwrap()
+                .to_be_bytes_padded(len)
+                .unwrap();
+            let got = key.decrypt_pkcs1_v15(&ct).ok();
+            assert_eq!(got, reference(&em), "separator {sep} defect {defect}");
+            if got.is_some() {
+                seen_ok += 1;
+            } else {
+                seen_err += 1;
+            }
+        }
+    }
+    assert!(
+        seen_ok > 100 && seen_err > 100,
+        "{seen_ok} accepted, {seen_err} refused"
+    );
+}

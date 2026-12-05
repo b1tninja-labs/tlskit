@@ -58,6 +58,44 @@ review and a measurement, and each of these is an owner decision).
   design); AES is bitsliced, with no S-box computation per byte and no mask; GHASH is a carry-less product by integer
   multiplication, with no per-bit mask.
 
+### Resolution of R1 to R4 (branch `ctsend`, 2026-12-04)
+
+Each finding was either fixed or its limit written down. Evidence for each is a unit test, a known-answer test or a
+timing run; the mutation that shows the test can fail is named.
+
+* **R1, fixed.** `Tls13Receiver::read` finds the content type with `last_nonzero` (`src/record_tls13.rs`): every
+  octet of the inner plaintext contributes `(index + 1)` if it is non-zero and `0` otherwise, and the answer is the
+  maximum, so the work is a function of the record length (public: it is on the wire) and not of the padding length. No
+  mask behind `black_box` is needed and the loop vectorises; the cost on a 16 KiB ChaCha20-Poly1305 record is about
+  5 microseconds on a 22 microsecond receive (the first, per-octet-mask version cost 12 and was replaced). The one
+  branch is on "no non-zero octet at all", a protocol violation by the authenticated sender. Tests:
+  `record_tls13::tests::last_nonzero_agrees_with_rposition` (the same answers as `rposition` on every shape and at six
+  positions of a 16 641-octet buffer), and the timing run `constant_time::measure_tls13_record_padding_length` (content
+  16384 and padding 0 against content 384 and padding 16000, same ciphertext length): `max |t|` 5.3 against a threshold
+  of 10, resolution 15 ns; with the original `rposition` put back, the same run saw the leak, `|t|` 363.7, a
+  2.9 microsecond (11.6 percent) difference. Mutation reverted.
+* **R2, limit written down, not changed.** `Uint::mod_exp_secret` keeps its `Uint` result, and the result is trimmed
+  by construction (`Uint` is a trimmed limb vector; its length is part of its value). The documentation of the function
+  and of the module now say that the *exponent* may be secret and the *result must not be*, and name the fixed-width
+  path (`rsa_private_block`, crate-private, never builds a `Uint`) that every secret result in `src/` goes through. No
+  call in `src/` uses `mod_exp_secret` at all (tests and benchmarks do). A public fixed-width variant would have to
+  return `ct::Secret`, which is `pub(crate)`, or an unwiped `Vec`; neither was judged better than the documented limit.
+* **R3, parse fixed, interface unchanged.** `RsaPrivateKey::decrypt_pkcs1_v15` now scans the whole decrypted block with
+  masks (first zero octet after the two header octets, `sep >= 10`, header octets) and has one exit on the combined verdict.
+  There is no `position`, no early return and no check that short-circuits, so the time of the parse no longer
+  depends on the separator position or on which check failed. What remains is the interface: a single success or failure
+  bit and a message whose length is the length of the returned vector; both are the API, so the doc comment keeps the
+  warning and points the TLS server at `decrypt_pkcs1_v15_fixed` (which `src/` already uses). It stays `pub` because
+  `tests/` and the test server use it. Tests: `bignum::secret_operations_are_constant_time` compares the masked parse
+  with a `position`-based reference over every separator position 2 to 127 and four header defects (separator at
+  9 accepted: fails; "last zero instead of first": fails), `tests/rsa.rs` and `tests/audit_rsa.rs` (unchanged, still
+  pass) and the timing run `measure_rsa_sign_and_generic_decrypt_classes`, which cannot resolve the parse itself (about
+  100 ns against a resolution of 0.9 microsecond) and says so; the structural argument above is what carries it.
+* **R4, fixed where it was a one-line wipe.** `refresh_expected_finished` (`tls12_resume.rs`) and the line that sets
+  `expected_server_finished` (`tls12.rs`) wipe the previous allocation before replacing it; `CookieGenerator::verify`
+  wipes each recomputed cookie after the compare. Not changed: the `clone()` of traffic secrets and the `Clone` of
+  `Ticket13`/`Session12` (each clone is a self-wiping guard; the cost is only lifetime).
+
 Checked and found as claimed (not findings): the CBC record path does the same work for every padding length (a
 counting hash proves the hash work in a unit test, and the harness found no timing difference over 512-octet records
 with padding 0 against 255, or valid against invalid); `ct::eq` is the only comparison of a MAC, tag, Finished value,
@@ -240,7 +278,7 @@ AArch64 application cores).
 | `bignum` all other operations | VT | public values only |
 | `rsa` verify, encrypt | VT allowed | public key, signature, ciphertext; compares go through `ct::eq` anyway |
 | `rsa` sign, `decrypt_pkcs1_v15_fixed` | CT | the self-check outcome is the one branch left (a fault) |
-| `rsa::decrypt_pkcs1_v15` | VT, oracle | R3 |
+| `rsa::decrypt_pkcs1_v15` | CT parse, oracle by interface | R3 |
 | `resume::verify_psk_binder`, `dtls_cookie::CookieGenerator::verify`, the Finished checks | CT compare | `ct::eq` after a length check on public lengths; no engine calls `verify_psk_binder` (neither server resumes) |
 
 ## Function by function
@@ -395,13 +433,13 @@ Table lookups: none. `Backend::BitslicedConstantTime` matches the code. Early re
 | `ct_select` | the window digit | all 16 entries, mask `((digit ^ i) - 1 >> 63)` behind `black_box` | no | |
 | `Uint::secret_pow` | exponent `d` | `self >= m`, `exp.bits() > nbits` (reject only); `e[..exp.limbs.len()].copy_from_slice`; windows `top = nbits.div_ceil(4) - 1` down to 0: four `sqr`, `ct_select`, one `mul`, `digit(w) = (e[w * 4 / 64] >> (w * 4 % 64)) & 0xf` | branch on the bit length of `exp` only to reject; indices are loop counters | the trip count is `m.bits()`, not `exp.bits()`; the copy length is the limb count of `d` (a leading-zero-limb leak of `d`, probability 2^-64 per limb, and `d` is a key loaded once). Every intermediate is a guard. |
 | `Uint::rsa_private_block` | `d`; the plaintext | `secret_pow`, then the public re-check by square-and-multiply over the bits of `e` on the limbs, `finish_fixed`, `ct::eq` of two fixed-width encodings | yes, on `e` bits (public) and on the re-check outcome | no `>= n`, `rem`, `trim`, `bits()` touches the plaintext. The one branch that depends on the secret is the fault report. |
-| `Uint::mod_exp_secret` | exponent | `secret_pow`, then `from_limbs` (trims) | the trim is a branch on the result's leading zero limbs | R2 |
+| `Uint::mod_exp_secret` | exponent | `secret_pow`, then `from_limbs` (trims) | the trim is a branch on the result's leading zero limbs | R2: the exponent may be secret, the result must be public (documented); the ladder does the same operations for every exponent (`bignum::tests::secret_exponentiation_performs_the_same_operations_for_every_secret`) |
 | `RsaPublicKey::verify_pkcs1_v15`, `verify_pss`, `recover`, `public_op`, `encrypt_pkcs1_v15` | none | all VT | yes | public key, signature, ciphertext; re-encode and `ct::eq` |
 | `RsaPrivateKey::from_be_bytes` | `d` | `is_odd`, `d >= n` | yes, load time, reject | |
 | `private_block`, `private_op` | `d`; the plaintext for decrypt | `rsa_private_block`; `private_op` re-wraps it in a `Uint` | `private_op` trims | `private_op` is used only where the result is public (signature, key probe) |
 | `sign_pkcs1_v15`, `sign_pss` | `d` (salt is not secret: it is in the signature) | `emsa_*` (public), `private_block` | no on `d` | output is public |
 | `decrypt_pkcs1_v15_fixed` | plaintext | `Uint::from_be_bytes(ct)` (public), `private_block`, `bad \|= ...` over `em[2..sep]` with `(b - 1) >> 8 & 1` per octet, `black_box` mask, masked select of `fallback` | no branch on `em`; `sep = k - l - 1` is public; a failure of the range, length or self-check returns `fallback` early | a ciphertext that is not below `n` is refused early (public: the peer chose it); the version octets are overwritten by the caller unconditionally |
-| `decrypt_pkcs1_v15` | plaintext | `position`, early returns | yes | R3 |
+| `decrypt_pkcs1_v15` | plaintext | masked scan of the whole block, one exit on the combined verdict | the verdict only (the interface) | R3: parse fixed; Ok/Err and the message length are the API |
 
 ### Engines and protocol-level secret handling
 
@@ -422,7 +460,7 @@ Table lookups: none. `Backend::BitslicedConstantTime` matches the code. Early re
 | `signer` (`RsaPssSigner`, `RsaPkcs1Signer`, `EcdsaSigner`) | the RSA private key, the P-256 or P-384 secret scalar, the PSS salt | `RsaPrivateKey::sign_pss` and `sign_pkcs1_v15`, `ecdsa::{p256,p384}::sign_deterministic` (RFC 6979 through `hmac`); the salt is drawn from the caller's `Random` and zeroised after the call | branches only on the scheme code point (public) and on the random source's verdict | reviewed, no finding; the file adds no comparison of a secret and keeps no copy of the key beyond the one the caller handed over |
 | `tls12_server::premaster` (RSA key transport) | the decrypted premaster | `fallback = version \|\| random`, `decrypt_pkcs1_v15_fixed`, then the two version octets overwritten | no branch on the plaintext | the 1.2 construction of RFC 5246 section 7.4.7.1 (first form); RSA key exchange is itself off by default (decision D9) |
 | `tls12_server::premaster` (ECDHE) | the ephemeral secret | `x25519::diffie_hellman`, `p256::ecdh`, `p384::ecdh` | the all-zero and identity checks reject only | |
-| `record_tls13` open | the inner plaintext | `rposition(\|&b\| b != 0)` after the AEAD open | yes, on the padding length | R1 |
+| `record_tls13` open | the inner plaintext | `last_nonzero`: a maximum of `index + 1` over every octet after the AEAD open | no (one branch on "no non-zero octet", an authenticated violation) | R1: fixed |
 | `record_tls12` AEAD open | | `aead.open(..)`, any failure is `BAD_MAC` | on the verdict | |
 | `exporter` | exporter secret | `check(label, context, len)` (public); `hkdf::expand_label` or `prf` | branches on public lengths and label bytes | the secret is never branched on |
 | `tls13_keys`, `hkdf`-based schedule | secrets | fixed-size `Secret`s, `expand_label`, `ct::zeroize` | no | |
@@ -498,10 +536,10 @@ see a new `==` on a secret in an `engine` file.
 | `src/prf.rs` | secret | 4 | 0 |
 | `src/record.rs` | engine | - | 0 |
 | `src/record_dtls.rs` | engine | - | 0 |
-| `src/record_tls12.rs` | secret | 105 | 1 |
+| `src/record_tls12.rs` | secret | 107 | 1 |
 | `src/record_tls13.rs` | engine | - | 0 |
 | `src/resume.rs` | engine | - | 1 |
-| `src/rsa.rs` | secret | 99 | 2 |
+| `src/rsa.rs` | secret | 96 | 2 |
 | `src/sha1.rs` | secret | 1 | 0 |
 | `src/sha2.rs` | secret | 0 | 0 |
 | `src/sigverify.rs` | public | - | 0 |
@@ -562,7 +600,32 @@ deterministic operation count (`Hmac::verify` hashes the same amount whatever th
   any file's `ct::eq` count differs from the table. What the test does not do: read the change. What the review does not
   cover: generated code (item D3), cache and microarchitectural channels, the message codecs and engine bodies outside the
   sites listed in "Method".
-* `bignum::secret_operations_are_constant_time` (M2): stays **`[open]`**. The statistical harness exists and
-  its results are in `constant-time.md`, but a timing measurement cannot prove constant time, the harness cannot
-  see a table lookup that stays in L1 (shown by mutation), and nothing here inspects generated code. The row's first
-  test stays the `not implemented` stub; the measurements are `#[ignore]`d and named after it in the row.
+* `bignum::secret_operations_are_constant_time` (M2): **`[ok]`** as the structural row since `ctsend`. The claim it
+  carries is the one in the obligation: no secret-dependent branch or index in the bignum, field, curve and RSA
+  private paths, evidenced by this review, by the operation-trace unit tests below (deterministic, run by `cargo test`)
+  and by the timing harness. The generated code is **not** inspected, a cache-line effect of a table that fits in L1
+  cannot be seen by the timing harness (shown by mutation), and a secret-dependent branch that leaves the sequence of
+  field operations unchanged is invisible to the trace: those limits moved to the new `[open]` row
+  `constant_time::generated_code_has_no_secret_dependent_branch`, which also holds the `#[ignore]`d timing runs.
+
+### Public paths from a secret into bignum, field, curve and RSA code (inventory at `ctsend`)
+
+| Public entry | Secret | Reaches | Verdict | Evidence |
+|---|---|---|---|---|
+| `p256::ecdh`, `p384::ecdh` | the private scalar | `Curve::mul` (4-bit windows over all `64 N` bits, `select_entry` scans 16 entries, complete formulas), `to_affine` (inversion of `Z` by `Field::pow` with the public exponent `p - 2`, branch only on the identity) | CT by construction | trace test `ecdsa::{p256,p384}::tests::secret_scalar_operations_perform_the_same_operations_for_every_secret` (scalars 1, 2, `n - 1`, top bit, all ones, alternating, scatter); timing: P-256 and P-384 scalar size classes |
+| `SecretKey::public_key` | the scalar | `Curve::mul` with the generator | CT by construction | same trace test; `expect` is on an unreachable identity |
+| `ecdsa::{p256,p384}::sign_with_nonce`, `sign_deterministic` | the key `d`, the nonce `k`, RFC 6979 state | `Curve::mul(k, G)`, `Field::inv(k)` (Fermat, public exponent `n - 2`), `s = k^-1 (e + r d)` in Montgomery form; `r == 0`, `s == 0`, the range check and the RFC 6979 retry branch on values that only reject a nonce | CT by construction; the retry reveals that a discarded candidate was out of range (RFC 6979 accepts that) | trace test (keys x nonces x digests, nonce 1 included); timing: P-256 and P-384 nonce 1 against uniform, key size; a shortcut `inv(one) = one` was seen at `|t|` 403 |
+| `x25519::x25519` | the scalar | the 255-step ladder with `cswap` by mask | CT by construction | timing (weight, swap predictability, fixed against random) |
+| `RsaPrivateKey::{sign_pkcs1_v15, sign_pss, decrypt_pkcs1_v15_fixed, decrypt_pkcs1_v15}` | `d`; for decryption the plaintext | `Uint::rsa_private_block`: `secret_pow` (windows over the modulus width, `ct_select` over 16 entries), the public-exponent re-check, fixed-width encoding | CT by construction; the outcome of the re-check (a fault) is the one branch; the padding checks are masked (R3) | trace test `rsa::tests::the_private_operation_performs_the_same_operations_for_every_block` (eight block shapes through both decrypts, and two digests through the signer); timing: sign, fixed and generic decrypt classes |
+| `Uint::mod_exp_secret` | the exponent (the result must be public) | `secret_pow` then `from_limbs` | CT in the exponent; VT in the result's leading zero limbs (R2) | trace test (eight exponent shapes against five bases); timing: exponent size, weight and base on a 1024-bit modulus; a skipped multiplication on a zero digit was seen at `|t|` 688 |
+| `RsaPrivateKey::from_be_bytes`, `SecretKey::from_bytes` | the key, once at load | `is_odd`, `d >= n`, `lt` | VT by design, reject only | not measured |
+| `Mont::new` (bignum) | the modulus | a doubling loop with a comparison | VT; the modulus is public for every key in this crate (CRT, which would make `p` and `q` secret, is not implemented) | review |
+| `Uint::{divrem, mod_inverse, mod_mul, ...}` | none by contract | variable time | not reachable from a secret in `src/` | review, module docs |
+
+The trace instrument is `mont::trace` (a `cfg(test)` thread-local count and FNV hash of the kind of every field
+operation, table select, constant-time swap and Montgomery product, in order). It sees an operation that is skipped, added
+or reordered; it does not see which operands an operation reads, nor a branch that leaves the sequence unchanged.
+Mutations (each run, each failed the named test, each reverted): `Curve::mul` skips the addition on a zero digit (both
+curves, `ecdh` shape); `secret_pow` skips the select and multiplication on a zero digit; `Field::inv` returns early
+when the input is one (both curves); `rsa_private_block` returns before the re-check when the result's low bit is
+clear (the block that ends in a zero octet).

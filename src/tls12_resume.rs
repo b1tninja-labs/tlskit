@@ -434,8 +434,9 @@ impl Handshake {
         let Some(mut master) = master_array(&self.master.0) else {
             return fail(Alert::InternalError, "no main secret");
         };
-        self.expected_server_finished =
-            finished_verify_data(params.prf, &master, false, &self.transcript).to_vec();
+        let fresh = finished_verify_data(params.prf, &master, false, &self.transcript).to_vec();
+        ct::zeroize(&mut self.expected_server_finished);
+        self.expected_server_finished = fresh;
         ct::zeroize(&mut master);
         Ok(())
     }
@@ -631,7 +632,7 @@ impl<A: Authenticator> Client<A> {
     /// As [`Client::new`]; also a malformed hello cannot occur from the engine's own encoder.
     pub fn new_resuming(
         config: Config,
-        rng: Box<dyn Random>,
+        rng: Box<dyn Random + Send>,
         auth: A,
         resume: Resume12,
     ) -> Result<Self> {
@@ -704,7 +705,7 @@ impl Handshake {
     /// As [`Handshake::new`].
     pub fn new_resuming(
         config: Config,
-        rng: Box<dyn Random>,
+        rng: Box<dyn Random + Send>,
         resume: Resume12,
     ) -> Result<(Self, Vec<u8>)> {
         Self::new_with(config, rng, Some(resume))

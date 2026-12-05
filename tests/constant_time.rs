@@ -926,6 +926,289 @@ fn measure_cbc_padding_and_record() {
     assert_no_leak(&o);
 }
 
+/// A uniform integer of `bytes` octets (leading octet masked to `top_mask`), for the secret-exponent runs.
+fn uint_bytes(rng: &mut Rng, bytes: usize, top_mask: u8) -> tlskit::bignum::Uint {
+    let mut v = vec![0u8; bytes];
+    rng.fill(&mut v);
+    v[0] &= top_mask;
+    tlskit::bignum::Uint::from_be_bytes(&v).expect("uint")
+}
+
+#[test]
+#[ignore = "timing smoke test (dudect-style measurement): cargo test --release --test constant_time -- --ignored --nocapture --test-threads=1"]
+fn measure_bignum_secret_exponentiation_classes() {
+    use common::{TestKey, gen_key};
+    use tlskit::bignum::Uint;
+    assert_harness_sees_a_leak();
+    let k: TestKey = gen_key(0x5eed_0b1e, 1024, 65537);
+    let n = Uint::from_be_bytes(&k.n).unwrap();
+    let base = |rng: &mut Rng| uint_bytes(rng, 127, 0xff);
+    // Exponent size: one limb against a uniform 1023-bit exponent (the ladder's trip count is the modulus width).
+    let o = run(
+        "Uint::mod_exp_secret, 1024-bit modulus, exponent size",
+        "A exponent below 2^64, B uniform 1023-bit",
+        Cfg { n: 12_000, reps: 1 },
+        |c, rng| {
+            let e = if c == Class::A {
+                let mut v = [0u8; 8];
+                rng.fill(&mut v);
+                Uint::from_be_bytes(&v).unwrap()
+            } else {
+                uint_bytes(rng, 128, 0x7f)
+            };
+            (base(rng), e)
+        },
+        |(b, e)| {
+            black_box(
+                black_box(&*b)
+                    .mod_exp_secret(black_box(e), &n)
+                    .expect("modexp"),
+            );
+        },
+    );
+    assert_no_leak(&o);
+    // Exponent weight: 1 (every window digit zero) against 2^1023 - 1 (every digit fifteen).
+    let ones = Uint::one().shl(1023).unwrap().sub(&Uint::one()).unwrap();
+    let o = run(
+        "Uint::mod_exp_secret, 1024-bit modulus, exponent weight",
+        "A exponent 1 (all window digits zero), B exponent 2^1023 - 1 (all digits fifteen)",
+        Cfg { n: 12_000, reps: 1 },
+        |c, rng| {
+            let e = if c == Class::A {
+                Uint::one()
+            } else {
+                ones.clone()
+            };
+            (base(rng), e)
+        },
+        |(b, e)| {
+            black_box(
+                black_box(&*b)
+                    .mod_exp_secret(black_box(e), &n)
+                    .expect("modexp"),
+            );
+        },
+    );
+    assert_no_leak(&o);
+    // Base: 1 against uniform, a fixed uniform exponent.
+    let e = uint_bytes(&mut Rng(99), 128, 0x7f);
+    let o = run(
+        "Uint::mod_exp_secret, 1024-bit modulus, base",
+        "A base 1, B uniform",
+        Cfg { n: 12_000, reps: 1 },
+        |c, rng| {
+            if c == Class::A {
+                Uint::one()
+            } else {
+                base(rng)
+            }
+        },
+        |b| {
+            black_box(
+                black_box(&*b)
+                    .mod_exp_secret(black_box(&e), &n)
+                    .expect("modexp"),
+            );
+        },
+    );
+    assert_no_leak(&o);
+}
+
+fn p384_scalar(small: bool, rng: &mut Rng) -> tlskit::p384::SecretKey {
+    loop {
+        let mut d = [0u8; 48];
+        if small {
+            rng.fill(&mut d[44..]);
+        } else {
+            rng.fill(&mut d);
+            d[0] &= 0x7f;
+        }
+        if let Ok(k) = tlskit::p384::SecretKey::from_bytes(&d) {
+            return k;
+        }
+    }
+}
+
+/// A 32- or 48-octet nonce: `small` is exactly one (the value whose Montgomery form is the field's own `one`,
+/// where a shortcut in the inversion or the multiplier would show), otherwise uniform below `0x7f00...`.
+fn nonce<const N: usize>(small: bool, rng: &mut Rng) -> [u8; N] {
+    let mut k = [0u8; N];
+    if small {
+        k[N - 1] = 1;
+    } else {
+        rng.fill(&mut k);
+        k[0] &= 0x7f;
+    }
+    k
+}
+
+#[test]
+#[ignore = "timing smoke test (dudect-style measurement): cargo test --release --test constant_time -- --ignored --nocapture --test-threads=1"]
+fn measure_p384_and_ecdsa_nonce_inversion_classes() {
+    assert_harness_sees_a_leak();
+    let mut r = Rng(78);
+    let peer = p384_scalar(false, &mut r).public_key();
+    let o = run(
+        "P-384 ecdh, fixed peer, private scalar size",
+        "A scalar below 2^32, B uniform 383-bit",
+        Cfg { n: 20_000, reps: 1 },
+        |c, rng| p384_scalar(c == Class::A, rng),
+        |sk| {
+            black_box(tlskit::p384::ecdh(black_box(sk), black_box(&peer)).expect("ecdh"));
+        },
+    );
+    assert_no_leak(&o);
+    // The nonce goes through the multiplier and then the inversion modulo n (Fermat, a fixed public exponent).
+    let key256 = p256_scalar(false, &mut r);
+    let digest = [0x5au8; 32];
+    let o = run(
+        "P-256 ecdsa sign_with_nonce, nonce size",
+        "A nonce 1, B uniform 255-bit",
+        Cfg { n: 30_000, reps: 1 },
+        |c, rng| nonce::<32>(c == Class::A, rng),
+        |k| {
+            black_box(ecdsa::p256::sign_with_nonce(&key256, &digest, black_box(k)).expect("sign"));
+        },
+    );
+    assert_no_leak(&o);
+    let key384 = p384_scalar(false, &mut r);
+    let digest = [0x5au8; 48];
+    let o = run(
+        "P-384 ecdsa sign_with_nonce, nonce size",
+        "A nonce 1, B uniform 383-bit",
+        Cfg { n: 15_000, reps: 1 },
+        |c, rng| nonce::<48>(c == Class::A, rng),
+        |k| {
+            black_box(ecdsa::p384::sign_with_nonce(&key384, &digest, black_box(k)).expect("sign"));
+        },
+    );
+    assert_no_leak(&o);
+    let o = run(
+        "P-384 ecdsa sign_deterministic, private key size",
+        "A key below 2^32, B uniform 383-bit",
+        Cfg { n: 15_000, reps: 1 },
+        |c, rng| (p384_scalar(c == Class::A, rng), rng.bytes::<48>()),
+        |(sk, digest)| {
+            black_box(ecdsa::p384::sign_deterministic(sk, digest, &Mac).expect("sign"));
+        },
+    );
+    assert_no_leak(&o);
+}
+
+#[test]
+#[ignore = "timing smoke test (dudect-style measurement): cargo test --release --test constant_time -- --ignored --nocapture --test-threads=1"]
+fn measure_rsa_sign_and_generic_decrypt_classes() {
+    use common::{TestKey, gen_key};
+    use tlskit::bignum::Uint;
+    use tlskit::rsa::{HashAlg, RsaPrivateKey};
+    assert_harness_sees_a_leak();
+    let k: TestKey = gen_key(0x5eed_0b1e, 1024, 65537);
+    let key = RsaPrivateKey::from_be_bytes(&k.n, &k.e, &k.d).expect("key");
+    let (n, e) = (
+        Uint::from_be_bytes(&k.n).unwrap(),
+        Uint::from_be_bytes(&k.e).unwrap(),
+    );
+    let len = k.n.len();
+    let o = run(
+        "RSA-1024 sign_pkcs1_v15, digest",
+        "A digest all zero, B digest random",
+        Cfg { n: 15_000, reps: 1 },
+        |c, rng| {
+            if c == Class::A {
+                [0u8; 32]
+            } else {
+                rng.bytes::<32>()
+            }
+        },
+        |digest| {
+            black_box(
+                key.sign_pkcs1_v15(HashAlg::Sha256, black_box(digest))
+                    .expect("sign"),
+            );
+        },
+    );
+    assert_no_leak(&o);
+    let enc = |em: &[u8]| {
+        Uint::from_be_bytes(em)
+            .unwrap()
+            .mod_exp(&e, &n)
+            .unwrap()
+            .to_be_bytes_padded(len)
+            .unwrap()
+    };
+    // 00 02 PS 00 message, the separator at `sep`.
+    let block = |sep: usize, rng: &mut Rng| {
+        let mut em = vec![0u8; len];
+        rng.fill(&mut em);
+        em[0] = 0;
+        em[1] = 2;
+        for b in &mut em[2..sep] {
+            if *b == 0 {
+                *b = 1;
+            }
+        }
+        em[sep] = 0;
+        em
+    };
+    // The parse after the private operation is a masked scan of the whole block (R3). Its time is about
+    // 0.1 microsecond against a private operation of tens of microseconds, so the resolution column below is
+    // the honest statement: a structural early exit is not visible to this run, which is why the source and
+    // `docs/notes/secret-flow.md` argue it, and the operation trace test covers the private operation.
+    let o = run(
+        "RSA-1024 decrypt_pkcs1_v15 (masked parse), separator position",
+        "A separator at octet 10, B separator at octet 126 (both valid)",
+        Cfg { n: 15_000, reps: 1 },
+        |c, rng| enc(&block(if c == Class::A { 10 } else { len - 2 }, rng)),
+        |ct_bytes| {
+            black_box(key.decrypt_pkcs1_v15(black_box(ct_bytes)).expect("valid"));
+        },
+    );
+    assert_no_leak(&o);
+}
+
+#[test]
+#[ignore = "timing smoke test (dudect-style measurement): cargo test --release --test constant_time -- --ignored --nocapture --test-threads=1"]
+fn measure_tls13_record_padding_length() {
+    use tlskit::record::{ContentType, Tls13Receiver, Tls13Sender, Tls13Suite};
+    assert_harness_sees_a_leak();
+    // The same ciphertext length (one full 2^14 + 1 octet inner plaintext) with the padding at the two ends: no
+    // padding and 16384 octets of content, against 384 octets of content and 16000 octets of padding. The
+    // receiver's scan for the content type starts at the end of the inner plaintext, so a scan that stops at
+    // the first non-zero octet does 1 step for A and 16001 for B; ChaCha20-Poly1305 keeps the cipher cost low.
+    let suite = Tls13Suite::ChaCha20Poly1305Sha256;
+    let secret = [7u8; 32];
+    let data = vec![0x42u8; 16_384];
+    let o = run(
+        "Tls13Receiver::read, ChaCha20-Poly1305, one 16 KiB record",
+        "A content 16384 and padding 0, B content 384 and padding 16000",
+        Cfg { n: 6_000, reps: 1 },
+        |c, _rng| {
+            let mut tx = Tls13Sender::new();
+            tx.install(suite, &secret).expect("install");
+            let mut out = Vec::new();
+            if c == Class::A {
+                tx.write_padded(ContentType::ApplicationData, &data, 0, &mut out)
+            } else {
+                tx.write_padded(ContentType::ApplicationData, &data[..384], 16_000, &mut out)
+            }
+            .expect("seal");
+            let mut rx = Tls13Receiver::new();
+            rx.install(suite, &secret).expect("install");
+            (rx, out)
+        },
+        |(rx, rec)| {
+            let r = rx.read(black_box(rec));
+            assert!(r.is_ok(), "a valid record");
+            let _ = black_box(r);
+        },
+    );
+    assert_no_leak(&o);
+}
+
+#[test]
+#[ignore = "not implemented: the release disassembly of the secret operations has not been read for conditional jumps on secret-derived flags (docs/notes/constant-time.md, \"What this cannot show\")"]
+fn generated_code_has_no_secret_dependent_branch() {}
+
 // ---------------------------------------------------------------------------------------- the real tests
 
 /// The statistic against values computed by hand. Class A: 1, 2, 3, 4 (mean 2.5, variance 5/3); class B: 2, 4,

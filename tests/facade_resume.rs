@@ -12,20 +12,14 @@ mod common;
 mod facade_support;
 mod tls12_support;
 
-use std::cell::RefCell;
-use std::rc::Rc;
-
 use common::sha256;
 use common::tls13_peer::{Alg, HmacFor, fake_chain, signing_key};
 use facade_support::{FAuth, hello_of, rng};
 use tls12_support::{TestSigner as Signer12, chain, random, tls_prf};
 use tlskit::auth::SignatureScheme;
 use tlskit::exporter::CertSignatureHash;
-use tlskit::resume::{MemorySessionStore, Policy12, SessionStore};
-use tlskit::tls::{
-    Client, ConfigBuilder, ConfigError, Event, ExtendedMainSecret, ProtocolVersion,
-    SessionStoreHandle,
-};
+use tlskit::resume::{MemorySessionStore, Policy12};
+use tlskit::tls::{Client, ConfigBuilder, ConfigError, Event, ExtendedMainSecret, ProtocolVersion};
 use tlskit::tls12_msg::CipherSuite as Suite12;
 use tlskit::tls12_server::{Credential, Server as Server12, ServerConfig as ServerConfig12};
 use tlskit::tls12_server_resume::{Resumption12, SessionCache12};
@@ -178,23 +172,17 @@ fn res12(cache: Option<&SessionCache12>, tickets: bool, now: u64) -> Resumption1
 
 // ---------------------------------------------------------------------------------------------------- clients
 
-type Store = Rc<RefCell<MemorySessionStore>>;
+type Store = std::sync::Arc<common::Locked<MemorySessionStore>>;
 
 fn store() -> Store {
-    Rc::new(RefCell::new(MemorySessionStore::new(
-        8,
-        Policy12::default(),
-    )))
+    common::Locked::new(MemorySessionStore::new(8, Policy12::default()))
 }
 
 fn builder(store: Option<&Store>, resumption: bool) -> ConfigBuilder {
     ConfigBuilder {
         server_name: Some(NAME.into()),
         resumption,
-        session_store: store.map(|s| {
-            let dynamic: Rc<RefCell<dyn SessionStore>> = s.clone();
-            SessionStoreHandle::shared(dynamic)
-        }),
+        session_store: store.map(common::Locked::handle),
         ..tlskit::tls::Config::builder()
     }
 }
@@ -336,17 +324,13 @@ fn tls13_full_then_resumed_then_resumed_again() {
     assert!(c1.is_established() && !c1.resumed() && !s1.resumed());
     assert_eq!(c1.version(), Some(ProtocolVersion::Tls13));
     assert_eq!(c1.peer_certificates().len(), fake_chain().len());
-    assert_eq!(
-        st.borrow().ticket_count(),
-        1,
-        "the NewSessionTicket was kept"
-    );
+    assert_eq!(st.lock().ticket_count(), 1, "the NewSessionTicket was kept");
     talk(&mut c1, &mut s1);
 
     // The ticket is single use: resumption takes it out and the resumed connection leaves a new one.
     let later = T0 + 5_000;
     let mut c2 = client(builder(Some(&st), true), 2, later);
-    assert_eq!(st.borrow().ticket_count(), 0, "taken by the new connection");
+    assert_eq!(st.lock().ticket_count(), 0, "taken by the new connection");
     let mut s2 = server13(
         &[X25519],
         &[],
@@ -373,7 +357,7 @@ fn tls13_full_then_resumed_then_resumed_again() {
         Some(X25519),
         "psk_dhe_ke keeps the key exchange"
     );
-    assert_eq!(st.borrow().ticket_count(), 1);
+    assert_eq!(st.lock().ticket_count(), 1);
     talk(&mut c2, &mut s2);
 
     // And again, from the ticket the resumed connection left.
@@ -395,7 +379,7 @@ fn tls13_resumption_through_a_hello_retry_request() {
     let mut s1 = server13(&[P256], &[], Some(resumption13(T0, None, ticket_key())), 1);
     run(&mut c1, &mut s1, usize::MAX).unwrap();
     assert_eq!(c1.named_group(), Some(P256), "the group of the retry");
-    assert_eq!(st.borrow().ticket_count(), 1);
+    assert_eq!(st.lock().ticket_count(), 1);
     let mut c2 = client(builder(Some(&st), true), 2, T0 + 1000);
     let mut s2 = server13(
         &[P256],
@@ -436,7 +420,7 @@ fn tls13_a_server_that_refuses_the_ticket_gets_a_full_handshake() {
     );
     assert!(c2.signature_scheme().is_some());
     assert_eq!(
-        st.borrow().ticket_count(),
+        st.lock().ticket_count(),
         1,
         "the new connection left a new ticket"
     );
@@ -464,7 +448,7 @@ fn tls13_a_ticket_for_another_name_is_not_offered() {
     other.server_name = Some("other.test".into());
     let mut c2 = client(other, 2, T0 + 10);
     assert_eq!(
-        st.borrow().ticket_count(),
+        st.lock().ticket_count(),
         1,
         "still there: it is for example.test"
     );
@@ -525,7 +509,7 @@ fn tls12_resumption_by_session_id_and_by_ticket() {
             c1.signature_scheme(),
             Some(SignatureScheme::ECDSA_SECP256R1_SHA256)
         );
-        assert_eq!(st.borrow().session_count(), 1, "the session was kept");
+        assert_eq!(st.lock().session_count(), 1, "the session was kept");
         talk(&mut c1, &mut s1);
 
         let later = T0 + 60_000;
@@ -576,7 +560,7 @@ fn tls12_a_server_that_forgot_the_session_gets_a_full_handshake() {
     let mut c1 = client(builder(Some(&st), true), 1, T0);
     let mut s1 = server12(0xc02b, Some(res12(Some(&cache), false, T0)));
     run(&mut c1, &mut s1, usize::MAX).unwrap();
-    assert_eq!(st.borrow().session_count(), 1);
+    assert_eq!(st.lock().session_count(), 1);
     // A new server with an empty cache: the id is not echoed, the handshake is a full one, a new session is stored.
     let empty = SessionCache12::new(4);
     let mut c2 = client(builder(Some(&st), true), 2, T0 + 1000);
@@ -586,7 +570,7 @@ fn tls12_a_server_that_forgot_the_session_gets_a_full_handshake() {
     assert_eq!(c2.authenticator().unwrap().calls, 1);
     assert_eq!(c2.named_group(), Some(X25519));
     assert_eq!(
-        st.borrow().session_count(),
+        st.lock().session_count(),
         2,
         "the new session next to the old one"
     );
@@ -606,7 +590,7 @@ fn tls12_a_failed_connection_makes_the_client_forget_the_session() {
     let mut c1 = client(builder(Some(&st), true), 1, T0);
     let mut s1 = server12(0xc02b, Some(res12(Some(&cache), false, T0)));
     run(&mut c1, &mut s1, usize::MAX).unwrap();
-    assert_eq!(st.borrow().session_count(), 1);
+    assert_eq!(st.lock().session_count(), 1);
     // The resumed connection is damaged in flight: the client ends it with a fatal alert, and the session it used
     // must not be offered again (RFC 5246 section 7.2.2).
     let mut c2 = client(builder(Some(&st), true), 2, T0 + 1000);
@@ -618,7 +602,7 @@ fn tls12_a_failed_connection_makes_the_client_forget_the_session() {
     flight[n - 3] ^= 0x55; // inside the server's Finished
     assert!(c2.handle_input(&flight).is_err());
     assert!(c2.is_closed());
-    assert_eq!(st.borrow().session_count(), 0, "removed");
+    assert_eq!(st.lock().session_count(), 0, "removed");
 }
 
 #[test]
@@ -635,7 +619,7 @@ fn tls12_ceiling_resumption_and_the_extended_main_secret_policy() {
     let mut s1 = server12(0xc02b, Some(res12(Some(&cache), false, T0)));
     run(&mut c1, &mut s1, usize::MAX).unwrap();
     assert!(!c1.resumed());
-    assert_eq!(st.borrow().session_count(), 1);
+    assert_eq!(st.lock().session_count(), 1);
     let mut c2 = client(b(&st), 2, T0 + 1);
     let mut s2 = server12(0xc02b, Some(res12(Some(&cache), false, T0 + 1)));
     let h = open(&mut c2, &mut s2);
@@ -677,7 +661,10 @@ fn version_fallback_a_tls12_only_server_after_a_tls13_ticket() {
     run(&mut c, &mut s, usize::MAX).unwrap();
     assert_eq!(c.version(), Some(ProtocolVersion::Tls12));
     assert_eq!(
-        (st.borrow().ticket_count(), st.borrow().session_count()),
+        {
+            let g = st.lock();
+            (g.ticket_count(), g.session_count())
+        },
         (0, 1),
         "the 1.3 ticket was spent by the hello"
     );
@@ -692,7 +679,10 @@ fn version_fallback_a_tls12_only_server_after_a_tls13_ticket() {
     run(&mut c, &mut s, usize::MAX).unwrap();
     assert!(!c.resumed(), "no ticket to offer, so a full handshake");
     assert_eq!(
-        (st.borrow().ticket_count(), st.borrow().session_count()),
+        {
+            let g = st.lock();
+            (g.ticket_count(), g.session_count())
+        },
         (1, 1)
     );
 
@@ -1254,7 +1244,7 @@ fn a_cached_tls12_session_id_turns_on_the_dummy_change_cipher_spec() {
     let mut c = client(builder(Some(&st), true), 1, T0);
     let mut s = server12(0xc02b, Some(res12(Some(&cache), false, T0)));
     run(&mut c, &mut s, usize::MAX).unwrap();
-    assert_eq!(st.borrow().session_count(), 1);
+    assert_eq!(st.lock().session_count(), 1);
 
     // With the session id: the first record of the second flight is the dummy ChangeCipherSpec, and the TLS 1.3 server
     // that answers carries on to a full handshake (it does not know the id).

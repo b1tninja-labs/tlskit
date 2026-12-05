@@ -612,19 +612,13 @@ fn hello_request_is_refused_not_ignored() {
 /// also when the configuration carries a session store; with the switch on the same ticket is kept.
 #[test]
 fn resumption_disabled_per_connection() {
-    use std::{cell::RefCell, rc::Rc};
-    use tlskit::resume::{MemorySessionStore, Policy12, SessionStore};
-    use tlskit::tls::SessionStoreHandle;
+    use tlskit::resume::{MemorySessionStore, Policy12};
 
-    let store: Rc<RefCell<MemorySessionStore>> = Rc::new(RefCell::new(MemorySessionStore::new(
-        4,
-        Policy12::default(),
-    )));
+    let store = common::Locked::new(MemorySessionStore::new(4, Policy12::default()));
     let config = |switch: bool| {
-        let shared: Rc<RefCell<dyn SessionStore>> = store.clone();
         ConfigBuilder {
             resumption: switch,
-            session_store: Some(SessionStoreHandle::shared(shared)),
+            session_store: Some(store.handle()),
             ..named("rdp.test")
         }
         .build()
@@ -674,7 +668,7 @@ fn resumption_disabled_per_connection() {
         c.handle_input(&wire).unwrap();
         assert!(c.is_established());
         assert!(c.poll_event().is_none(), "a ticket is no event");
-        results.push(store.borrow().ticket_count());
+        results.push(store.lock().ticket_count());
     }
     assert_eq!(
         results,

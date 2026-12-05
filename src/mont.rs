@@ -134,6 +134,8 @@ pub(crate) fn select<const N: usize>(m: u64, a: &[u64; N], b: &[u64; N]) -> [u64
 /// Swaps `a` and `b` when `m` is all-ones.
 #[inline]
 pub(crate) fn cswap<const N: usize>(m: u64, a: &mut [u64; N], b: &mut [u64; N]) {
+    #[cfg(test)]
+    trace::event(5);
     let mut i = 0;
     while i < N {
         let t = m & (a[i] ^ b[i]);
@@ -264,6 +266,8 @@ impl<const N: usize> Field<N> {
 
     /// Montgomery product `a * b / R mod m`, for `a * b < m * R`.
     pub(crate) fn mul(&self, a: &[u64; N], b: &[u64; N]) -> [u64; N] {
+        #[cfg(test)]
+        trace::event(1);
         let mut t = [0u64; N];
         let mut hi = 0u64;
         for &ai in a {
@@ -294,12 +298,16 @@ impl<const N: usize> Field<N> {
     }
 
     pub(crate) fn add(&self, a: &[u64; N], b: &[u64; N]) -> [u64; N] {
+        #[cfg(test)]
+        trace::event(2);
         let (s, carry) = add_n(a, b);
         let (d, borrow) = sub_n(&s, &self.m);
         select(mask(carry | (borrow ^ 1)), &d, &s)
     }
 
     pub(crate) fn sub(&self, a: &[u64; N], b: &[u64; N]) -> [u64; N] {
+        #[cfg(test)]
+        trace::event(3);
         let (d, borrow) = sub_n(a, b);
         let (e, _) = add_n(&d, &self.m);
         select(mask(borrow), &e, &d)
@@ -307,6 +315,8 @@ impl<const N: usize> Field<N> {
 
     /// Subtracts the modulus once if `x >= m`. Valid for `x < 2 m`.
     pub(crate) fn reduce_once(&self, x: &[u64; N]) -> [u64; N] {
+        #[cfg(test)]
+        trace::event(4);
         let (d, borrow) = sub_n(x, &self.m);
         select(mask(borrow ^ 1), &d, x)
     }
@@ -351,5 +361,38 @@ impl<const N: usize> Field<N> {
     /// `a ^ -1` by Fermat's little theorem; the inverse of zero is zero. The modulus must be prime.
     pub(crate) fn inv(&self, a: &[u64; N]) -> [u64; N] {
         self.pow(a, &self.m_minus_2)
+    }
+}
+
+/// The sequence of field and table operations a computation performs, as an event count and a rolling hash, so
+/// that a unit test can assert that two secret inputs make the same sequence. A secret-dependent branch that
+/// skips or adds a field operation, a table select or a swap changes it; a branch that only changes which
+/// operands an operation reads does not (the timing harness and the source review cover that). Per thread.
+#[cfg(test)]
+pub(crate) mod trace {
+    extern crate std;
+    use core::cell::Cell;
+
+    std::thread_local! {
+        static COUNT: Cell<u64> = const { Cell::new(0) };
+        static HASH: Cell<u64> = const { Cell::new(0xcbf2_9ce4_8422_2325) };
+    }
+
+    /// Records one operation of kind `op` (FNV-1a over the kinds, in order).
+    pub(crate) fn event(op: u8) {
+        COUNT.with(|c| c.set(c.get() + 1));
+        HASH.with(|h| h.set((h.get() ^ u64::from(op)).wrapping_mul(0x0100_0000_01b3)));
+    }
+
+    /// Runs `f` and returns the `(count, hash)` of the operations it recorded on this thread.
+    pub(crate) fn of<R>(f: impl FnOnce() -> R) -> ((u64, u64), R) {
+        let (c0, h0) = (COUNT.with(Cell::get), HASH.with(Cell::get));
+        COUNT.with(|c| c.set(0));
+        HASH.with(|h| h.set(0xcbf2_9ce4_8422_2325));
+        let r = f();
+        let out = (COUNT.with(Cell::get), HASH.with(Cell::get));
+        COUNT.with(|c| c.set(c0));
+        HASH.with(|h| h.set(h0));
+        (out, r)
     }
 }

@@ -112,12 +112,12 @@
 #![allow(clippy::doc_markdown)]
 
 use alloc::boxed::Box;
-use alloc::rc::Rc;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::cell::{Cell, RefCell};
 use core::fmt;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::auth::{Authenticator, SignatureScheme};
 use crate::error::{Alert, Error, Result};
@@ -237,7 +237,7 @@ pub(crate) fn draw_group_secret(rng: &mut dyn Random, group: u16) -> Result<Grou
 /// }
 ///
 /// let (adapter, failure) = FailClosedRandom::new(Box::new(Counter(1)));
-/// let mut engine_side: Box<dyn tlskit::tls12::Random> = Box::new(adapter);
+/// let mut engine_side: Box<dyn tlskit::tls12::Random + Send> = Box::new(adapter);
 /// let mut buf = [0u8; 4];
 /// engine_side.fill(&mut buf);
 /// assert_eq!((buf, failure.has_failed()), ([0x5a; 4], false));
@@ -245,8 +245,8 @@ pub(crate) fn draw_group_secret(rng: &mut dyn Random, group: u16) -> Result<Grou
 /// assert_eq!((buf, failure.has_failed()), ([0; 4], true));
 /// ```
 pub struct FailClosedRandom {
-    rng: Box<dyn Random>,
-    failed: Rc<Cell<bool>>,
+    rng: Box<dyn Random + Send>,
+    failed: Arc<AtomicBool>,
 }
 
 impl fmt::Debug for FailClosedRandom {
@@ -257,35 +257,35 @@ impl fmt::Debug for FailClosedRandom {
 
 /// Tells whether the source behind a [`FailClosedRandom`] has failed. Clones share the verdict.
 #[derive(Clone, Debug)]
-pub struct RandomFailure(Rc<Cell<bool>>);
+pub struct RandomFailure(Arc<AtomicBool>);
 
 impl RandomFailure {
     /// True once the source failed to fill a request, for good.
     #[must_use]
     pub fn has_failed(&self) -> bool {
-        self.0.get()
+        self.0.load(Ordering::Relaxed)
     }
 }
 
 impl FailClosedRandom {
     /// Wraps `rng` and returns the handle that reports its failure.
     #[must_use]
-    pub fn new(rng: Box<dyn Random>) -> (Self, RandomFailure) {
-        let failed = Rc::new(Cell::new(false));
+    pub fn new(rng: Box<dyn Random + Send>) -> (Self, RandomFailure) {
+        let failed = Arc::new(AtomicBool::new(false));
         (Self::with_flag(rng, failed.clone()), RandomFailure(failed))
     }
 
-    fn with_flag(rng: Box<dyn Random>, failed: Rc<Cell<bool>>) -> Self {
+    fn with_flag(rng: Box<dyn Random + Send>, failed: Arc<AtomicBool>) -> Self {
         Self { rng, failed }
     }
 }
 
 impl tls12::Random for FailClosedRandom {
     fn fill(&mut self, out: &mut [u8]) {
-        if self.failed.get() || self.rng.fill(out).is_err() {
+        if self.failed.load(Ordering::Relaxed) || self.rng.fill(out).is_err() {
             // Nobody who checks `RandomFailure` uses these octets; the front end discards them.
             ct::zeroize(out);
-            self.failed.set(true);
+            self.failed.store(true, Ordering::Relaxed);
         }
     }
 }
@@ -409,31 +409,70 @@ fn suite_is_13(code: u16) -> bool {
     tls13::CipherSuite(code).hash().is_some()
 }
 
-/// The caller's [`SessionStore`], shared by every connection built from a [`Config`] that carries it. The facade is
-/// single threaded (it is not `Send`), so the store is a `Rc<RefCell<..>>`: the connection borrows it only inside
-/// [`Client::new_at`] (to find a ticket or session) and inside [`Client::handle_input`] (to keep what the handshake
-/// produced); a borrow held elsewhere at those moments makes `new_at` fail and is skipped by `handle_input` (the
-/// ticket stays in the engine and is stored by a later call).
+/// A [`SessionStore`] that several connections, and the code that persists it, may reach from different threads.
+///
+/// The crate is `no_std` and holds no lock, so the lock is the caller's: implement this over a `Mutex` (the
+/// `tlskit-io` crate has `LockedStore`) or over a store that is thread safe in its own right. The facade only ever
+/// holds the store inside one call of [`SharedSessionStore::with`], never across a call into the engine's `Authenticator`
+/// or `Random`.
+///
+/// ```
+/// use std::sync::Mutex;
+/// use tlskit::resume::{MemorySessionStore, SessionStore};
+/// use tlskit::tls::SharedSessionStore;
+///
+/// struct Locked(Mutex<MemorySessionStore>);
+///
+/// impl SharedSessionStore for Locked {
+///     fn with(&self, f: &mut dyn FnMut(&mut dyn SessionStore)) -> bool {
+///         match self.0.try_lock() {
+///             Ok(mut store) => {
+///                 f(&mut *store);
+///                 true
+///             }
+///             Err(_) => false,
+///         }
+///     }
+/// }
+/// ```
+pub trait SharedSessionStore: Send + Sync {
+    /// Runs `f` once with exclusive access to the store and returns `true`, or returns `false` without running it
+    /// when the store is busy (a `try_lock` that failed). The facade does not wait: a busy store fails
+    /// [`Client::new_at`] and is skipped by [`Client::handle_input`], which keeps the ticket for a later call.
+    fn with(&self, f: &mut dyn FnMut(&mut dyn SessionStore)) -> bool;
+}
+
+/// The caller's [`SessionStore`], shared by every connection built from a [`Config`] that carries it. The handle is a
+/// reference-counted [`SharedSessionStore`], so a [`Config`] and a [`Client`] built from it are `Send` (and a
+/// `Config` is `Sync`): the connection reaches the store only inside [`Client::new_at`] (to find a ticket or session)
+/// and inside [`Client::handle_input`] (to keep what the handshake produced); a store that is busy at those moments
+/// makes `new_at` fail and is skipped by `handle_input` (the ticket stays in the engine and is stored by a later call).
 #[derive(Clone)]
-pub struct SessionStoreHandle(Rc<RefCell<dyn SessionStore>>);
+pub struct SessionStoreHandle(Arc<dyn SharedSessionStore>);
 
 impl SessionStoreHandle {
     /// Wraps `store`, which the handle then owns. Use [`SessionStoreHandle::shared`] to keep access to it.
     #[must_use]
-    pub fn new(store: impl SessionStore + 'static) -> Self {
-        Self(Rc::new(RefCell::new(store)))
+    pub fn new(store: impl SharedSessionStore + 'static) -> Self {
+        Self(Arc::new(store))
     }
 
-    /// Wraps a store the caller also holds (a clone of the same `Rc`), say to inspect or persist it.
+    /// Wraps a store the caller also holds (a clone of the same `Arc`), say to inspect or persist it.
     #[must_use]
-    pub fn shared(store: Rc<RefCell<dyn SessionStore>>) -> Self {
+    pub fn shared(store: Arc<dyn SharedSessionStore>) -> Self {
         Self(store)
     }
 
-    fn borrow(&self) -> Result<core::cell::RefMut<'_, dyn SessionStore + 'static>> {
-        self.0
-            .try_borrow_mut()
-            .map_err(|_| Error::Invalid("the session store is in use"))
+    /// Runs `f` on the store, or fails when the store is busy.
+    fn with<R>(&self, f: impl FnOnce(&mut dyn SessionStore) -> R) -> Result<R> {
+        let mut f = Some(f);
+        let mut out = None;
+        self.0.with(&mut |store| {
+            if let Some(f) = f.take() {
+                out = Some(f(store));
+            }
+        });
+        out.ok_or(Error::Invalid("the session store is in use"))
     }
 }
 
@@ -841,7 +880,7 @@ struct Undecided {
     hello: Vec<u8>,
     /// Every octet received so far.
     buf: Vec<u8>,
-    rng: Box<dyn Random>,
+    rng: Box<dyn Random + Send>,
     config: Config,
     session_id: Vec<u8>,
     /// The TLS 1.2 resumption decision made when the `ClientHello` was built (the hello carries its session id and
@@ -860,7 +899,7 @@ pub struct Client<A: Authenticator> {
     inner: Inner<A>,
     undecided: Option<Box<Undecided>>,
     out: Vec<u8>,
-    rng_failed: Rc<Cell<bool>>,
+    rng_failed: Arc<AtomicBool>,
     /// The caller's clock (milliseconds on any monotonic scale; the one the stored sessions use).
     now_ms: u64,
     /// Where this connection keeps what its handshake produced; `Some` only when resumption is active.
@@ -952,7 +991,7 @@ impl<A: Authenticator> Client<A> {
     ///
     /// [`Error::Invalid`] when the random source fails (nothing is queued), when resumption is active (it needs a
     /// clock), or the engine's refusal of a combination it cannot honour.
-    pub fn new(config: Config, rng: Box<dyn Random>, auth: A) -> Result<Self> {
+    pub fn new(config: Config, rng: Box<dyn Random + Send>, auth: A) -> Result<Self> {
         if config.resumption_active() {
             return Err(Error::Invalid(
                 "resumption needs a clock: use Client::new_at",
@@ -973,8 +1012,13 @@ impl<A: Authenticator> Client<A> {
     /// # Errors
     ///
     /// As [`Client::new`], except that a clock is given; also when the session store is borrowed elsewhere.
-    pub fn new_at(config: Config, mut rng: Box<dyn Random>, auth: A, now_ms: u64) -> Result<Self> {
-        let rng_failed = Rc::new(Cell::new(false));
+    pub fn new_at(
+        config: Config,
+        mut rng: Box<dyn Random + Send>,
+        auth: A,
+        now_ms: u64,
+    ) -> Result<Self> {
+        let rng_failed = Arc::new(AtomicBool::new(false));
         let store = config
             .resumption_active()
             .then(|| config.session_store.clone())
@@ -1013,7 +1057,7 @@ impl<A: Authenticator> Client<A> {
         };
         let resume = match (&store, config.server_name.as_deref()) {
             (Some(handle), Some(name)) => tls13::ResumeConfig {
-                ticket: handle.borrow()?.take(name, now_ms),
+                ticket: handle.with(|store| store.take(name, now_ms))?,
                 now_ms,
                 store_tickets: true,
             },
@@ -1117,8 +1161,7 @@ impl<A: Authenticator> Client<A> {
             return Ok(None);
         }
         let session = handle
-            .borrow()?
-            .get12(name, now_ms)
+            .with(|store| store.get12(name, now_ms))?
             .filter(|s| !(s.extended_main_secret && config.ems == ExtendedMainSecret::Off));
         let mut resume = Resume12::new(config.session_policy, now_ms);
         if let Some(s) = session {
@@ -1159,9 +1202,9 @@ impl<A: Authenticator> Client<A> {
 
     fn new_tls12_only(
         config: &Config,
-        mut rng: Box<dyn Random>,
+        mut rng: Box<dyn Random + Send>,
         auth: A,
-        rng_failed: Rc<Cell<bool>>,
+        rng_failed: Arc<AtomicBool>,
         store: Option<SessionStoreHandle>,
         now_ms: u64,
     ) -> Result<Self> {
@@ -1474,7 +1517,7 @@ impl<A: Authenticator> Client<A> {
             Inner::Failed => return Err(Error::Invalid("connection is closed")),
         };
         self.sync_store();
-        if self.rng_failed.get() {
+        if self.rng_failed.load(Ordering::Relaxed) {
             // Whatever the engine did with the failed draw never leaves: drop it and its output, say so.
             self.inner = Inner::Failed;
             self.out
@@ -1492,19 +1535,18 @@ impl<A: Authenticator> Client<A> {
         let Some(handle) = &self.store else {
             return;
         };
-        let Ok(mut store) = handle.borrow() else {
-            return;
-        };
         let now = self.now_ms;
-        match &mut self.inner {
+        let inner = &mut self.inner;
+        // A busy store is skipped: nothing is lost, the engine keeps what it has until the next call.
+        let _ = handle.with(|store| match inner {
             Inner::Tls13(c) => {
                 if c.is_connected() {
-                    c.store_tickets(&mut *store, now);
+                    c.store_tickets(store, now);
                 }
             }
-            Inner::Tls12(c) => c.update_store(&mut *store, now),
+            Inner::Tls12(c) => c.update_store(store, now),
             Inner::Failed => {}
-        }
+        });
     }
 
     /// Tells the client the time (see [`Client::new_at`]): a ticket or session received from now on is stamped with

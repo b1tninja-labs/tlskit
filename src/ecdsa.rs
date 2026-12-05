@@ -334,6 +334,76 @@ macro_rules! ecdsa_curve {
                     assert!(super::verify(&key.public_key(), &[7u8; 32], &sig).is_ok());
                 }
 
+                /// Scalars as big-endian octets for the trace tests: one, two, `n - 1`, the weight-one top bit, all
+                /// bits set below the top byte, an alternating pattern and a scatter.
+                fn shapes() -> alloc::vec::Vec<[u8; $len]> {
+                    let mut out = alloc::vec::Vec::new();
+                    for last in [1u8, 2] {
+                        let mut v = [0u8; $len];
+                        v[$len - 1] = last;
+                        out.push(v);
+                    }
+                    let mut nm1 = *CURVE.order();
+                    nm1[0] -= 1;
+                    let mut v = [0u8; $len];
+                    crate::mont::limbs_to_be(&nm1, &mut v);
+                    out.push(v);
+                    let mut v = [0u8; $len];
+                    v[0] = 0x80;
+                    out.push(v);
+                    let mut v = [0xffu8; $len];
+                    v[0] = 0x7f;
+                    out.push(v);
+                    out.push([0xa5u8; $len]);
+                    let mut v = [0u8; $len];
+                    for (i, b) in v.iter_mut().enumerate() {
+                        *b = u8::try_from(i & 0xff).unwrap().wrapping_mul(37).wrapping_add(11);
+                    }
+                    v[0] = 0x31;
+                    out.push(v);
+                    out
+                }
+
+                /// The secret-scalar operations (the multiplier, the nonce inversion by a fixed exponent, the
+                /// signature scalars) perform the same sequence of field operations and table selects for every
+                /// private key, nonce and digest: the trace of `sign_with_nonce`, `ecdh` and `public_key` is
+                /// the same for scalars of every shape. A skipped addition on a zero window digit, a
+                /// short-cut inversion or a conditional field operation changes it. The control is
+                /// `mul_add_vartime`, which does depend on its (public) scalars.
+                #[test]
+                fn secret_scalar_operations_perform_the_same_operations_for_every_secret() {
+                    use crate::mont::trace;
+                    let shapes = shapes();
+                    let peer = test_key().public_key();
+                    let digest = [0x42u8; 32];
+                    let (sign_ref, _) = trace::of(|| super::sign_with_nonce(&test_key(), &digest, &shapes[2]).unwrap());
+                    let (ecdh_ref, _) = trace::of(|| crate::$curve::ecdh(&test_key(), &peer).unwrap());
+                    let (pub_ref, _) = trace::of(|| test_key().public_key());
+                    assert!(sign_ref.0 > 1000 && ecdh_ref.0 > 1000 && pub_ref.0 > 1000, "the trace must see the multiplier");
+                    for d in &shapes {
+                        let key = super::SecretKey::from_bytes(d).expect("in range");
+                        let (t, _) = trace::of(|| crate::$curve::ecdh(&key, &peer).unwrap());
+                        assert_eq!(t, ecdh_ref, "ecdh, scalar {d:?}");
+                        let (t, _) = trace::of(|| key.public_key());
+                        assert_eq!(t, pub_ref, "public_key, scalar {d:?}");
+                        for k in &shapes {
+                            let (t, r) = trace::of(|| super::sign_with_nonce(&key, &digest, k));
+                            r.expect("signs");
+                            assert_eq!(t, sign_ref, "sign, key {d:?} nonce {k:?}");
+                        }
+                    }
+                    for dg in [&[0u8; 32][..], &[0xffu8; 32][..], &[1u8][..], &[]] {
+                        let (t, r) = trace::of(|| super::sign_with_nonce(&test_key(), dg, &shapes[5]));
+                        r.expect("signs");
+                        assert_eq!(t, sign_ref, "digest {dg:?}");
+                    }
+                    // Control: the verification path skips zero windows, so its work depends on its scalars.
+                    let g = CURVE.generator();
+                    let (lo, _) = trace::of(|| CURVE.mul_add_vartime(&[1; $n], &g, &[1; $n], &g));
+                    let (hi, _) = trace::of(|| CURVE.mul_add_vartime(&[u64::MAX; $n], &g, &[u64::MAX; $n], &g));
+                    assert_ne!(lo, hi);
+                }
+
                 #[test]
                 fn ecdh_wipes_the_scalar_copy_and_the_shared_point() {
                     let a = test_key();

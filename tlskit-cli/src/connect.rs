@@ -1,10 +1,8 @@
 //! `tlskit connect HOST:PORT`: a TCP and TLS client over `tlskit-io`.
 
-use std::cell::RefCell;
 use std::io::{IsTerminal, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::Path;
-use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use tlskit::auth::{Authenticator, ProtocolVersion};
@@ -727,17 +725,14 @@ fn run_resumable(
     let cfg_now = ctx.clock.now_ms() + BIAS_MS;
     let had_13_ticket = matches!(&stored, Some(Stored::Tls13 { server, .. }) if server.eq_ignore_ascii_case(&s.server_name));
     let had_12_session = matches!(&stored, Some(Stored::Tls12 { server, .. }) if server.eq_ignore_ascii_case(&s.server_name));
-    let shared = Rc::new(RefCell::new(load_store(
+    let shared = tlskit_io::store::LockedStore::new(load_store(
         stored,
         &s.server_name,
         unix_now,
         cfg_now,
         ctx.out,
-    )));
-    let handle = {
-        let dynamic: Rc<RefCell<dyn SessionStore>> = shared.clone();
-        tls::SessionStoreHandle::shared(dynamic)
-    };
+    ));
+    let handle = shared.handle();
     let config = s.config_resuming(handle).map_err(Failure::usage)?;
     let client = tls::Client::new_at(config, random::boxed(), auth, cfg_now)
         .map_err(|e| Failure::io(format!("cannot start the handshake: {e:?}")))?;
@@ -745,20 +740,14 @@ fn run_resumable(
     let version = engine.as_ref().and_then(|e| e.0.version());
     let now = ctx.clock.now_ms() + BIAS_MS;
     let saved = if result.is_ok() {
-        stored_from(
-            &mut shared.borrow_mut(),
-            version,
-            &s.server_name,
-            now,
-            unix_now,
-        )
+        stored_from(&mut shared.lock(), version, &s.server_name, now, unix_now)
     } else {
         None
     };
     // Persist: the new session replaces the old one. A TLS 1.3 ticket is spent whatever happened, and a TLS 1.2 session
     // the facade dropped after a fatal failure (RFC 5246 section 7.2.2) must not stay in the file either.
     let old_gone = (had_13_ticket && saved.is_none())
-        || (had_12_session && shared.borrow_mut().get12(&s.server_name, now).is_none());
+        || (had_12_session && shared.lock().get12(&s.server_name, now).is_none());
     match saved {
         Some(st) => match session::write(path, &st) {
             Ok(()) => ctx.out.info(&format!(

@@ -24,7 +24,7 @@ pub struct TestRandom {
     pub fail_at: Option<usize>,
 }
 
-pub fn rng(seed: u64) -> Box<dyn Random> {
+pub fn rng(seed: u64) -> Box<dyn Random + Send> {
     Box::new(TestRandom {
         rng: Rng(seed),
         calls: 0,
@@ -32,7 +32,7 @@ pub fn rng(seed: u64) -> Box<dyn Random> {
     })
 }
 
-pub fn rng_failing_at(seed: u64, n: usize) -> Box<dyn Random> {
+pub fn rng_failing_at(seed: u64, n: usize) -> Box<dyn Random + Send> {
     Box::new(TestRandom {
         rng: Rng(seed),
         calls: 0,

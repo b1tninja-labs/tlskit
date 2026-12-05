@@ -247,7 +247,7 @@ impl<A: Authenticator> Client<A> {
     /// [`Error::Invalid`] for a configuration the TLS engine refuses (see [`tls12::Handshake::new_dtls`]), a
     /// `pmtu` below [`MIN_PMTU`], timer settings that are zero or inverted (see [`Config::timer`]), or unusable
     /// reassembly limits.
-    pub fn new(config: Config, rng: Box<dyn Random>, auth: A, now_ms: u64) -> Result<Self> {
+    pub fn new(config: Config, rng: Box<dyn Random + Send>, auth: A, now_ms: u64) -> Result<Self> {
         if config.pmtu < MIN_PMTU {
             return Err(Error::Invalid("path MTU below the DTLS minimum"));
         }

@@ -402,7 +402,7 @@ fn print_failed_chain(out: &Out, rec: &crate::trust::AuthRecord) {
     ]));
 }
 
-fn signer12(key: PrivateKey) -> Box<dyn Signer12> {
+fn signer12(key: PrivateKey) -> Box<dyn Signer12 + Send> {
     match key {
         PrivateKey::Rsa(k) => Box::new(RsaPkcs1Signer::new(k)),
         PrivateKey::P256(k) => Box::new(EcdsaSigner::p256(k)),
