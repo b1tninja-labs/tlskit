@@ -49,3 +49,13 @@ kept. Thinned flags are those with dozens of structurally identical cases (`Coun
 `InvalidAsnInPadding`, `ModifiedPadding`, ...), and `maxline=2000` on three HKDF files drops the cases whose output is
 longer than 2000 hex digits (the 8160-octet maximal-output cases are kept in the SHA-256 file). Checked once by comparing the flag sets of every source file with its converted file: no flag and no `result` value
 that occurs in a source file is missing from its converted file.
+
+## P-521 files (added 2026-12-05, branch `groups`)
+
+`ecdh_secp521r1_ecpoint_test.txt`, `ecdsa_secp521r1_sha512_test.txt` and `ecdsa_secp521r1_sha512_p1363_test.txt` come from the
+same checkout (commit `c0cfeee0654850a5f407628a00381e6e685227cd`, source SHA-256 values in `MANIFEST.tsv`) and the same
+rules: the converter above was run with only these three emits and the thinning of the P-384 files (`EC` for the ECDH file,
+`DERNOISE` for both ECDSA files). The reduced script, kept outside the repository next to the converter, has SHA-256
+`37f76f6b7a843a61b7ec2e122fa29d95c89e99872a373aa9252ec938e7ea3793`; it is the converter's `emit` function followed by
+those three calls. Counts: ECDH 661 in the source, 258 converted; ECDSA DER 542, 366; ECDSA P1363 318, 265. The
+`ecdsa_secp521r1_sha3_512` and `shake256` files are not converted (the crate has no SHA-3). Untrusted data, like the rest.

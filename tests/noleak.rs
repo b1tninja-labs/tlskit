@@ -379,6 +379,30 @@ enum Class {
 /// `the_inventory_covers_every_public_type_that_holds_octets` until it is added here with a class.
 const INVENTORY: &[(&str, &str, Class, &str)] = &[
     (
+        "ffdhe.rs",
+        "SecretKey",
+        Class::Secret,
+        "an RFC 7919 private exponent",
+    ),
+    (
+        "ffdhe.rs",
+        "SharedSecret",
+        Class::Secret,
+        "the finite-field Diffie-Hellman output",
+    ),
+    (
+        "ffdhe.rs",
+        "PublicKey",
+        Class::Public,
+        "a validated public value, which is on the wire",
+    ),
+    (
+        "tls13.rs",
+        "ExtraSecrets",
+        Class::Secret,
+        "the secp521r1 scalar and the finite-field exponents handed to the TLS 1.3 client and server",
+    ),
+    (
         "tls13_server_resume.rs",
         "TicketKey",
         Class::Secret,
@@ -1164,6 +1188,51 @@ fn primitives(cov: &mut Coverage) {
     assert_debug_clean("p384::SharedSecret", &p384_z, &marks);
     cov.hit("weier.rs", "SecretKey");
     cov.hit("weier.rs", "SharedSecret");
+    // P-521 shares the macro (and the row) of the other curves; the 66-octet scalar has seven discarded bits.
+    let mut p521_bytes = marked(12, 66);
+    p521_bytes[0] = 0;
+    let p521_sk = tlskit::p521::SecretKey::from_random_octets(&p521_bytes).unwrap();
+    let p521_peer = tlskit::p521::SecretKey::from_random_octets(&{
+        let mut b = marked(13, 66);
+        b[0] = 0;
+        b
+    })
+    .unwrap()
+    .public_key();
+    let p521_z = tlskit::p521::ecdh(&p521_sk, &p521_peer).unwrap();
+    let p521_z_bytes = *p521_z.as_bytes();
+    let marks: Marks = vec![("p521 scalar", &p521_bytes), ("p521 shared", &p521_z_bytes)];
+    assert_debug_clean("p521::SecretKey", &p521_sk, &marks);
+    assert_debug_clean("p521::SharedSecret", &p521_z, &marks);
+    // The finite-field exponent and shared secret, and the extra secrets of the TLS 1.3 constructors.
+    let g = tlskit::ffdhe::Group::Ffdhe2048;
+    let mut exp = marked(14, g.exponent_len());
+    exp[0] |= 0x80;
+    let ff_sk = tlskit::ffdhe::SecretKey::from_random_octets(g, &exp).unwrap();
+    let ff_peer = tlskit::ffdhe::SecretKey::from_random_octets(g, &{
+        let mut b = marked(15, g.exponent_len());
+        b[0] |= 0x80;
+        b
+    })
+    .unwrap()
+    .public_key();
+    let ff_z = tlskit::ffdhe::agree(&ff_sk, &ff_peer).unwrap();
+    let ff_z_bytes = ff_z.as_bytes().to_vec();
+    let marks: Marks = vec![("ffdhe exponent", &exp), ("ffdhe shared", &ff_z_bytes)];
+    assert_debug_clean("ffdhe::SecretKey", &ff_sk, &marks);
+    assert_debug_clean("ffdhe::SharedSecret", &ff_z, &marks);
+    cov.hit("ffdhe.rs", "SecretKey");
+    cov.hit("ffdhe.rs", "SharedSecret");
+    let mut extra = tlskit::tls13::ExtraSecrets::default();
+    extra.p521_secret = Some(<[u8; 66]>::try_from(p521_bytes.clone()).unwrap());
+    extra.ffdhe_secrets.push((g, exp.clone()));
+    assert_debug_clean("ExtraSecrets", &extra, &marks);
+    assert_debug_clean(
+        "ExtraSecrets (p521)",
+        &extra,
+        &[("p521 scalar", &p521_bytes[..])],
+    );
+    cov.hit("tls13.rs", "ExtraSecrets");
     // A bad scalar and a bad point give fixed strings.
     let e = tlskit::p256::SecretKey::from_bytes(&[0u8; 32]).unwrap_err();
     assert_error_clean("p256 zero scalar", &e, &marks);
@@ -2347,6 +2416,9 @@ const WIPES: &[(&str, &str, Wipe)] = &[
     ),
     ("tls13.rs", "Action", ViaGeneric("tls13_keys.rs", "Secret")),
     ("tls13.rs", "ClientInputs", Own),
+    ("tls13.rs", "ExtraSecrets", Own),
+    ("ffdhe.rs", "SecretKey", Via("ct.rs", "Secret")),
+    ("ffdhe.rs", "SharedSecret", Via("ct.rs", "Secret")),
     ("tls13.rs", "Handshake", Via("tls13_keys.rs", "Secret")),
     ("tls13.rs", "Secrets", Via("tls13_keys.rs", "Secret")),
     ("tls13.rs", "TrafficKeys", Via("tls13_keys.rs", "Secret")),

@@ -1159,10 +1159,15 @@ fn scheme_and_group_names_follow_the_registry() {
         (0x0018, "secp384r1"),
         (0x0019, "secp521r1"),
         (0x001e, "x448"),
+        (0x0100, "ffdhe2048"),
+        (0x0101, "ffdhe3072"),
+        (0x0102, "ffdhe4096"),
+        (0x0103, "ffdhe6144"),
+        (0x0104, "ffdhe8192"),
     ] {
         assert_eq!(group_name(code), Some(name));
     }
-    for code in [0x0016, 0x001a, 0x001c, 0x001f, 0x0100, 0] {
+    for code in [0x0016, 0x001a, 0x001c, 0x001f, 0x0105, 0x01fc, 0] {
         assert_eq!(group_name(code), None);
     }
 }

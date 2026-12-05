@@ -287,12 +287,28 @@ fn config_is_validated() {
         bad(cfg_suites(&[0xc02b, 0x009c])),
         "RSA key transport needs the flag"
     );
+    for g in [0x0100u16, 0x0101, 0x0104] {
+        assert!(
+            bad(Config {
+                groups: vec![NamedGroup(g)],
+                ..Config::default()
+            }),
+            "RFC 10015: no finite-field group for TLS 1.2"
+        );
+    }
     assert!(
-        bad(Config {
-            groups: vec![NamedGroup(0x0019)],
+        !bad(Config {
+            groups: vec![NamedGroup::SECP521R1],
             ..Config::default()
         }),
-        "secp521r1 is not implemented"
+        "secp521r1 is implemented"
+    );
+    assert!(
+        bad(Config {
+            groups: vec![NamedGroup(0x001e)],
+            ..Config::default()
+        }),
+        "x448 is not implemented"
     );
     assert!(
         bad(Config {

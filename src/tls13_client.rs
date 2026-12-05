@@ -66,7 +66,9 @@ use crate::record::{
     ContentType, HandshakeBuffer, RecordVersionPolicy, Tls13Receiver, Tls13Sender, Tls13Suite,
 };
 use crate::resume::SessionStore;
-use crate::tls13::{Action, ClientInputs, Config, Handshake, LegacyOffer, Level, ResumeConfig};
+use crate::tls13::{
+    Action, ClientInputs, Config, ExtraSecrets, Handshake, LegacyOffer, Level, ResumeConfig,
+};
 
 /// What the caller learns from the connection.
 #[derive(Clone, PartialEq, Eq)]
@@ -159,7 +161,35 @@ impl<A: Authenticator> Client<A> {
         auth: A,
         resume: ResumeConfig,
     ) -> Result<Self> {
-        Self::build(cfg, inputs, auth, resume, LegacyOffer::default())
+        Self::build(
+            cfg,
+            inputs,
+            ExtraSecrets::default(),
+            auth,
+            resume,
+            LegacyOffer::default(),
+        )
+    }
+
+    /// As [`Client::new`] with secrets for secp521r1 or the finite-field groups; see [`Handshake::new_with_groups`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Handshake::new_with_groups`].
+    pub fn new_with_groups(
+        cfg: Config,
+        inputs: ClientInputs,
+        extra: ExtraSecrets,
+        auth: A,
+    ) -> Result<Self> {
+        Self::build(
+            cfg,
+            inputs,
+            extra,
+            auth,
+            ResumeConfig::off(),
+            LegacyOffer::default(),
+        )
     }
 
     /// As [`Client::new`] for a client that also offers TLS 1.2; see [`LegacyOffer`].
@@ -173,7 +203,14 @@ impl<A: Authenticator> Client<A> {
         auth: A,
         legacy: LegacyOffer,
     ) -> Result<Self> {
-        Self::build(cfg, inputs, auth, ResumeConfig::off(), legacy)
+        Self::build(
+            cfg,
+            inputs,
+            ExtraSecrets::default(),
+            auth,
+            ResumeConfig::off(),
+            legacy,
+        )
     }
 
     /// As [`Client::new_combined`], with resumption on as `resume` says; see [`Client::new_with_resumption`].
@@ -188,18 +225,35 @@ impl<A: Authenticator> Client<A> {
         legacy: LegacyOffer,
         resume: ResumeConfig,
     ) -> Result<Self> {
-        Self::build(cfg, inputs, auth, resume, legacy)
+        Self::build(cfg, inputs, ExtraSecrets::default(), auth, resume, legacy)
+    }
+
+    /// As [`Client::new_combined_resuming`] with secrets for secp521r1 or the finite-field groups.
+    ///
+    /// # Errors
+    ///
+    /// As [`Client::new_combined_resuming`].
+    pub fn new_combined_resuming_with_groups(
+        cfg: Config,
+        inputs: ClientInputs,
+        extra: ExtraSecrets,
+        auth: A,
+        legacy: LegacyOffer,
+        resume: ResumeConfig,
+    ) -> Result<Self> {
+        Self::build(cfg, inputs, extra, auth, resume, legacy)
     }
 
     fn build(
         cfg: Config,
         inputs: ClientInputs,
+        extra: ExtraSecrets,
         auth: A,
         resume: ResumeConfig,
         legacy: LegacyOffer,
     ) -> Result<Self> {
         let legacy_peer = !legacy.cipher_suites.is_empty();
-        let hs = Handshake::new_full(cfg, inputs, auth, resume, legacy)?;
+        let hs = Handshake::new_full(cfg, inputs, extra, auth, resume, legacy)?;
         let mut tx = Tls13Sender::new();
         tx.set_plaintext_version(0x0301);
         let mut rx = Tls13Receiver::new();

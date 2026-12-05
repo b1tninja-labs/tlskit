@@ -70,7 +70,7 @@ use crate::tls12_msg::{
 };
 use crate::tls12_server_resume::{Found, Resumption12, server_names_match};
 use crate::wire::{Reader, Writer};
-use crate::{ct, p256, p384, x25519};
+use crate::{ct, p256, p384, p521, x25519};
 
 /// `session_ticket` extension type and `NewSessionTicket` message type (RFC 5077 sections 3.2 and 3.3).
 const SESSION_TICKET_EXT: u16 = 35;
@@ -257,6 +257,7 @@ enum Ephemeral {
     X25519(x25519::SecretKey),
     P256(p256::SecretKey),
     P384(p384::SecretKey),
+    P521(p521::SecretKey),
 }
 
 /// What the `ClientHello` said, after structural checks.
@@ -547,6 +548,7 @@ impl ServerHandshake {
                 NamedGroup::X25519,
                 NamedGroup::SECP256R1,
                 NamedGroup::SECP384R1,
+                NamedGroup::SECP521R1,
             ]
             .contains(g)
             {
@@ -1138,6 +1140,22 @@ impl ServerHandshake {
         )
     }
 
+    fn draw_p521(&mut self) -> Step<p521::SecretKey> {
+        for _ in 0..8 {
+            let mut buf = [0u8; p521::SCALAR_LEN];
+            self.rng.fill(&mut buf);
+            let k = p521::SecretKey::from_random_octets(&buf);
+            ct::zeroize(&mut buf);
+            if let Ok(k) = k {
+                return Ok(k);
+            }
+        }
+        fail(
+            Alert::InternalError,
+            "random source gave no valid P-521 scalar",
+        )
+    }
+
     fn draw_p384(&mut self) -> Step<p384::SecretKey> {
         for _ in 0..8 {
             let mut buf = [0u8; p384::SCALAR_LEN];
@@ -1313,6 +1331,11 @@ impl ServerHandshake {
                 let public = sk.public_key().to_sec1_uncompressed().to_vec();
                 (Ephemeral::P384(sk), public)
             }
+            NamedGroup::SECP521R1 => {
+                let sk = self.draw_p521()?;
+                let public = sk.public_key().to_sec1_uncompressed().to_vec();
+                (Ephemeral::P521(sk), public)
+            }
             _ => return fail(Alert::InternalError, "unsupported group"),
         };
         self.ephemeral = Some(eph);
@@ -1406,6 +1429,18 @@ impl ServerHandshake {
                     return fail(
                         Alert::IllegalParameter,
                         "P-384 shared point is the identity",
+                    );
+                };
+                Ok(Secret(shared.as_bytes().to_vec()))
+            }
+            Ephemeral::P521(sk) => {
+                let Ok(peer) = p521::PublicKey::from_sec1_uncompressed(point) else {
+                    return fail(Alert::IllegalParameter, "invalid P-521 point");
+                };
+                let Ok(shared) = p521::ecdh(&sk, &peer) else {
+                    return fail(
+                        Alert::IllegalParameter,
+                        "P-521 shared point is the identity",
                     );
                 };
                 Ok(Secret(shared.as_bytes().to_vec()))

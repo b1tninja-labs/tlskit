@@ -328,10 +328,10 @@ fn config_refuses_invalid_combinations_precisely() {
     );
     assert_eq!(
         refused(ConfigBuilder {
-            groups: vec![0x001d, 0x0019],
+            groups: vec![0x001d, 0x001e],
             ..d()
         }),
-        ConfigError::UnsupportedGroup(0x0019)
+        ConfigError::UnsupportedGroup(0x001e)
     );
     assert_eq!(
         refused(ConfigBuilder {

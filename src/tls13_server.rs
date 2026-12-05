@@ -58,7 +58,9 @@ use crate::record::{
     TLS13_MAX_CIPHERTEXT_LEN, Tls13Receiver, Tls13Sender, Tls13Suite, parse_tls_header,
 };
 use crate::resume::KdfHash;
-use crate::tls13::{Action, CipherSuite, Event, Level, NamedGroup, TrafficKeys};
+use crate::tls13::{
+    Action, CipherSuite, Ephemeral, Event, ExtraSecrets, Level, NamedGroup, TrafficKeys,
+};
 use crate::tls13_keys::{
     HashAlg, Secret, Transcript, certificate_verify_content, finished_verify_data,
     traffic_key_and_iv,
@@ -202,6 +204,11 @@ impl ServerInputs {
                 GroupSecret::X25519(k) => inputs.x25519_secret = Some(k),
                 GroupSecret::P256(k) => inputs.p256_secret = Some(k),
                 GroupSecret::P384(k) => inputs.p384_secret = Some(k),
+                GroupSecret::P521(_) | GroupSecret::Ffdhe(..) => {
+                    return Err(Error::Invalid(
+                        "secp521r1 and the finite-field groups take ExtraSecrets::from_random",
+                    ));
+                }
             }
         }
         Ok(inputs)
@@ -300,44 +307,6 @@ impl ServerSecrets {
         resumption_secret,
         resumption
     );
-}
-
-enum Ephemeral {
-    X25519(x25519::SecretKey),
-    P256(p256::SecretKey),
-    P384(p384::SecretKey),
-}
-
-impl Ephemeral {
-    fn public(&self) -> Vec<u8> {
-        match self {
-            Self::X25519(k) => k.public_key().to_vec(),
-            Self::P256(k) => k.public_key().to_sec1_uncompressed().to_vec(),
-            Self::P384(k) => k.public_key().to_sec1_uncompressed().to_vec(),
-        }
-    }
-
-    /// The shared secret with the client's `key_exchange`; every failure is `illegal_parameter`.
-    fn agree(&self, share: &[u8]) -> Result<Secret> {
-        let bad = Error::Alert(Alert::IllegalParameter);
-        match self {
-            Self::X25519(k) => {
-                let peer: [u8; 32] = share.try_into().map_err(|_| bad)?;
-                let z = x25519::diffie_hellman(k, &peer).map_err(|_| bad)?;
-                Ok(Secret::from_slice(z.as_bytes()))
-            }
-            Self::P256(k) => {
-                let peer = p256::PublicKey::from_sec1_uncompressed(share).map_err(|_| bad)?;
-                let z = p256::ecdh(k, &peer).map_err(|_| bad)?;
-                Ok(Secret::from_slice(z.as_bytes()))
-            }
-            Self::P384(k) => {
-                let peer = p384::PublicKey::from_sec1_uncompressed(share).map_err(|_| bad)?;
-                let z = p384::ecdh(k, &peer).map_err(|_| bad)?;
-                Ok(Secret::from_slice(z.as_bytes()))
-            }
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -648,8 +617,24 @@ impl<S: Signer> ServerHandshake<S> {
     /// a signer whose scheme is not valid in a CertificateVerify, an invalid `extensions` list (duplicates, `early_data`,
     /// a type the table of RFC 9846 4.3 does not allow in EncryptedExtensions), an empty cookie or ALPN protocol, a
     /// server random that is a HelloRetryRequest value or ends in a downgrade sentinel, an invalid ephemeral secret.
-    pub fn new(cfg: ServerConfig, mut inputs: ServerInputs, signer: S) -> Result<Self> {
-        Self::validate(&cfg, &inputs, &signer)?;
+    pub fn new(cfg: ServerConfig, inputs: ServerInputs, signer: S) -> Result<Self> {
+        Self::new_with_groups(cfg, inputs, ExtraSecrets::default(), signer)
+    }
+
+    /// As [`ServerHandshake::new`] with secrets for secp521r1 or the RFC 7919 finite-field groups (`extra`), which may
+    /// then be in [`ServerConfig::groups`]. FFDHE is never a default (decision D9): it is offered only when the caller
+    /// lists the group.
+    ///
+    /// # Errors
+    ///
+    /// As [`ServerHandshake::new`].
+    pub fn new_with_groups(
+        cfg: ServerConfig,
+        mut inputs: ServerInputs,
+        extra: ExtraSecrets,
+        signer: S,
+    ) -> Result<Self> {
+        Self::validate(&cfg, &inputs, &extra, &signer)?;
         let mut ephemerals = Vec::new();
         if let Some(s) = inputs.x25519_secret.take() {
             ephemerals.push((
@@ -667,6 +652,7 @@ impl<S: Signer> ServerHandshake<S> {
             ct::zeroize(&mut s);
             ephemerals.push((NamedGroup::SECP384R1.0, Ephemeral::P384(k?)));
         }
+        ephemerals.extend(extra.into_ephemerals()?);
         Ok(Self {
             random: inputs.random,
             cfg,
@@ -757,7 +743,12 @@ impl<S: Signer> ServerHandshake<S> {
         r.accept(offer, raw, prefix, hash)
     }
 
-    fn validate(cfg: &ServerConfig, inputs: &ServerInputs, signer: &S) -> Result<()> {
+    fn validate(
+        cfg: &ServerConfig,
+        inputs: &ServerInputs,
+        extra: &ExtraSecrets,
+        signer: &S,
+    ) -> Result<()> {
         if cfg.cipher_suites.is_empty() || cfg.cipher_suites.iter().any(|s| s.hash().is_none()) {
             return Err(Error::Unsupported("cipher suite"));
         }
@@ -769,6 +760,7 @@ impl<S: Signer> ServerHandshake<S> {
                 NamedGroup::X25519 => inputs.x25519_secret.is_some(),
                 NamedGroup::SECP256R1 => inputs.p256_secret.is_some(),
                 NamedGroup::SECP384R1 => inputs.p384_secret.is_some(),
+                NamedGroup(0x0019 | 0x0100..=0x0104) => extra.has(g.0),
                 _ => return Err(Error::Unsupported("group")),
             };
             if !have {
@@ -1727,10 +1719,25 @@ impl<S: Signer> Server<S> {
     ///
     /// As [`ServerHandshake::new`].
     pub fn new(cfg: ServerConfig, inputs: ServerInputs, signer: S) -> Result<Self> {
+        Self::new_with_groups(cfg, inputs, ExtraSecrets::default(), signer)
+    }
+
+    /// As [`Server::new`] with secrets for secp521r1 or the finite-field groups; see
+    /// [`ServerHandshake::new_with_groups`].
+    ///
+    /// # Errors
+    ///
+    /// As [`ServerHandshake::new_with_groups`].
+    pub fn new_with_groups(
+        cfg: ServerConfig,
+        inputs: ServerInputs,
+        extra: ExtraSecrets,
+        signer: S,
+    ) -> Result<Self> {
         let mut rx = Tls13Receiver::new();
         rx.set_endpoint(Endpoint::Server);
         Ok(Self {
-            hs: ServerHandshake::new(cfg, inputs, signer)?,
+            hs: ServerHandshake::new_with_groups(cfg, inputs, extra, signer)?,
             tx: Tls13Sender::new(),
             rx,
             hb: HandshakeBuffer::new(),

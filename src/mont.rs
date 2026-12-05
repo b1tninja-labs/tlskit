@@ -177,9 +177,10 @@ pub(crate) fn limbs_from_le<const N: usize>(bytes: &[u8]) -> [u64; N] {
     out
 }
 
-/// Writes limbs as big-endian into `out`, which must be exactly `8 N` octets.
+/// Writes limbs as big-endian into `out`: the low `out.len()` octets, which may be fewer than `8 N` when the integer is
+/// known to fit (a 521-bit value in 66 octets); the dropped high octets are zero by the callers' construction.
 pub(crate) fn limbs_to_be<const N: usize>(x: &[u64; N], out: &mut [u8]) {
-    assert!(out.len() == 8 * N, "output width");
+    assert!(out.len() <= 8 * N, "output width");
     for (i, o) in out.iter_mut().rev().enumerate() {
         *o = (x[i / 8] >> (8 * (i % 8))) as u8;
     }

@@ -395,7 +395,10 @@ Table lookups: none. `Backend::BitslicedConstantTime` matches the code. Early re
 | `diffie_hellman` | result | `fold(0, or)` then `if acc == 0` | yes, on "is zero" | zero occurs exactly for a small-order peer (public); a valid exchange never takes it |
 | `SecretKey`, `SharedSecret` | key | wipe on drop; redacted `Debug` | no | |
 
-### `weier`, `p256`, `p384` (macro `nist_curve_api`)
+### `weier`, `p256`, `p384`, `p521` (macro `nist_curve_api`)
+
+`p521` (branch `groups`) is the same macro over `Field<9>`; the only additions are `$top_mask` (the seven high bits of the first
+octet are cleared in `from_random_octets`, a public constant per curve) and `limbs_to_be` writing the low `out.len()` octets.
 
 | Function | Secret input | Operation | Branch, index, VT? | Why acceptable |
 |---|---|---|---|---|
@@ -413,6 +416,20 @@ Table lookups: none. `Backend::BitslicedConstantTime` matches the code. Early re
 | `ecdh` | key | `Curve::mul`, `to_affine`, `from_mont`; shared point, coordinates and plain `x` in guards | no | |
 
 ### `ecdsa`
+
+The macro gained `EXCESS_BITS` and `drop_excess_bits` (a shift of the nonce candidate `T` by a **public** constant, 7 for P-521 and
+0 for the others; the `if EXCESS_BITS == 0` branch is on a constant) and a long-form DER length (public data only). The nonce
+candidate shift is straight-line code over all limbs.
+
+### `ffdhe` (RFC 7919 groups)
+
+| Function | Secret input | Operation | Branch, index, VT? | Why acceptable |
+|---|---|---|---|---|
+| `SecretKey::from_random_octets` | the exponent octets | length checks on public lengths; `x[0] \|= 0x80`; copy into a `Secret<Vec<u8>>` | no (the length checks are on the public length) | no rejection step: every `8 * len`-bit value with the top bit set is in `[2, p - 2]` |
+| `SecretKey::public_key` | the exponent | `Uint::mod_exp_secret_bits(2, x, 8 * len, p)`: `secret_pow_bits`, ladder length fixed by the public exponent width, 16-entry masked table select | no | trace test `ffdhe::tests::secret_exponentiation_performs_the_same_operations_for_every_exponent_and_peer`; the result is public, so `from_limbs` trimming is harmless |
+| `agree` | the exponent; the result | `Uint::mod_exp_secret_block`: the same ladder, then `encode_limbs_be` at the width of `p` | no | the shared secret never becomes a trimmed `Uint`: no branch on its leading zero limbs; guard wipes it; the trace test covers peers `2`, `p - 2` and a scatter |
+| `PublicKey::from_bytes` | none (peer data) | `Uint` comparisons | VT | public values |
+| `SecretKey::exponent` | the exponent | `Uint::from_be_bytes` (trims leading zero limbs: the exponent has its top bit forced, so the limb count is fixed by the public length) | no | the one place a `Uint` holds the exponent; wiped on drop |
 
 | Function | Secret input | Operation | Branch, index, VT? | Why acceptable |
 |---|---|---|---|---|
@@ -513,7 +530,7 @@ see a new `==` on a secret in an `engine` file.
 | `src/aead.rs` | public | - | 0 |
 | `src/aes.rs` | secret | 11 | 0 |
 | `src/auth.rs` | public | - | 0 |
-| `src/bignum.rs` | secret | 77 | 1 |
+| `src/bignum.rs` | secret | 84 | 1 |
 | `src/cbc.rs` | secret | 16 | 0 |
 | `src/chacha.rs` | secret | 23 | 1 |
 | `src/ct.rs` | secret | 10 | 0 |
@@ -522,7 +539,7 @@ see a new `==` on a secret in an `engine` file.
 | `src/dtls_server.rs` | engine | - | 0 |
 | `src/dtls_frag.rs` | public | - | 0 |
 | `src/dtls_timer.rs` | public | - | 0 |
-| `src/ecdsa.rs` | secret | 35 | 0 |
+| `src/ecdsa.rs` | secret | 39 | 0 |
 | `src/error.rs` | public | - | 0 |
 | `src/exporter.rs` | engine | - | 0 |
 | `src/gcm.rs` | secret | 23 | 1 |
@@ -532,7 +549,9 @@ see a new `==` on a secret in an `engine` file.
 | `src/lib.rs` | plan | - | 0 |
 | `src/mont.rs` | secret | 16 | 0 |
 | `src/p256.rs` | secret | 0 | 0 |
+| `src/ffdhe.rs` | secret | 25 | 0 |
 | `src/p384.rs` | secret | 0 | 0 |
+| `src/p521.rs` | secret | 0 | 0 |
 | `src/prf.rs` | secret | 4 | 0 |
 | `src/record.rs` | engine | - | 0 |
 | `src/record_dtls.rs` | engine | - | 0 |
@@ -559,7 +578,7 @@ see a new `==` on a secret in an `engine` file.
 | `src/tls13_resume.rs` | engine | - | 0 |
 | `src/tls13_server.rs` | engine | - | 2 |
 | `src/tls13_server_resume.rs` | engine | - | 0 |
-| `src/weier.rs` | secret | 27 | 0 |
+| `src/weier.rs` | secret | 29 | 0 |
 | `src/wire.rs` | public | - | 0 |
 | `src/x25519.rs` | secret | 2 | 0 |
 
@@ -617,6 +636,7 @@ deterministic operation count (`Hmac::verify` hashes the same amount whatever th
 | `ecdsa::{p256,p384}::sign_with_nonce`, `sign_deterministic` | the key `d`, the nonce `k`, RFC 6979 state | `Curve::mul(k, G)`, `Field::inv(k)` (Fermat, public exponent `n - 2`), `s = k^-1 (e + r d)` in Montgomery form; `r == 0`, `s == 0`, the range check and the RFC 6979 retry branch on values that only reject a nonce | CT by construction; the retry reveals that a discarded candidate was out of range (RFC 6979 accepts that) | trace test (keys x nonces x digests, nonce 1 included); timing: P-256 and P-384 nonce 1 against uniform, key size; a shortcut `inv(one) = one` was seen at `|t|` 403 |
 | `x25519::x25519` | the scalar | the 255-step ladder with `cswap` by mask | CT by construction | timing (weight, swap predictability, fixed against random) |
 | `RsaPrivateKey::{sign_pkcs1_v15, sign_pss, decrypt_pkcs1_v15_fixed, decrypt_pkcs1_v15}` | `d`; for decryption the plaintext | `Uint::rsa_private_block`: `secret_pow` (windows over the modulus width, `ct_select` over 16 entries), the public-exponent re-check, fixed-width encoding | CT by construction; the outcome of the re-check (a fault) is the one branch; the padding checks are masked (R3) | trace test `rsa::tests::the_private_operation_performs_the_same_operations_for_every_block` (eight block shapes through both decrypts, and two digests through the signer); timing: sign, fixed and generic decrypt classes |
+| `ffdhe::SecretKey::public_key`, `ffdhe::agree` | the exponent (and, for `agree`, the secret result) | `Uint::mod_exp_secret_bits`, `Uint::mod_exp_secret_block` over `secret_pow_bits` | CT in the exponent; the block form never trims the result | trace test `ffdhe::tests::secret_exponentiation_performs_the_same_operations_for_every_exponent_and_peer` |
 | `Uint::mod_exp_secret` | the exponent (the result must be public) | `secret_pow` then `from_limbs` | CT in the exponent; VT in the result's leading zero limbs (R2) | trace test (eight exponent shapes against five bases); timing: exponent size, weight and base on a 1024-bit modulus; a skipped multiplication on a zero digit was seen at `|t|` 688 |
 | `RsaPrivateKey::from_be_bytes`, `SecretKey::from_bytes` | the key, once at load | `is_odd`, `d >= n`, `lt` | VT by design, reject only | not measured |
 | `Mont::new` (bignum) | the modulus | a doubling loop with a comparison | VT; the modulus is public for every key in this crate (CRT, which would make `p` and `q` secret, is not implemented) | review |

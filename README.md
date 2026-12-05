@@ -18,7 +18,7 @@ summarises it; if they disagree, the matrix is right.
   policy, deferred authentication verdicts, one-record-per-write, and the RFC 8448 traces byte for byte.
 - Record layer for TLS 1.2, TLS 1.3 and DTLS 1.2 records with a replay window (`record`).
 - Primitives: `hash`, `sha1`, `sha2`, `hmac`, `hkdf`, `prf`, `ct`, `aes`, `cbc`, `gcm`, `chacha`, `aead`, `bignum`,
-  `rsa` (verify; PKCS#1 v1.5 encryption and decryption only for the flagged RSA key exchange), `x25519`, `p256`, `p384`,
+  `rsa` (verify; PKCS#1 v1.5 encryption and decryption only for the flagged RSA key exchange), `x25519`, `ffdhe`, `p256`, `p384`, `p521`,
   `ecdsa`, and `sigverify` (the signature check an `Authenticator` calls). Support: `wire`, `error`, `auth`.
 - Server roles, as **test peers** and not hardened for internet exposure: `tls13_server`, `tls12_server`, with resumption (`tls13_server_resume`, `tls12_server_resume`).
 - DTLS 1.2 client (`dtls`): one datagram in, datagrams out, the caller's clock on every call, retransmission by
@@ -55,7 +55,7 @@ The crate is not published (`publish = false`).
 |---|---|
 | Hashes and MACs | `hash`, `sha1`, `sha2`, `hmac`, `hkdf`, `prf` |
 | Symmetric ciphers | `aes`, `cbc`, `gcm`, `chacha`, `aead` |
-| Public key | `bignum`, `rsa`, `x25519`, `p256`, `p384`, `ecdsa`, `sigverify` |
+| Public key | `bignum`, `rsa`, `x25519`, `ffdhe`, `p256`, `p384`, `p521`, `ecdsa`, `sigverify` |
 | Support | `ct`, `error`, `wire` |
 | Record layer | `record` |
 | Client front end | `tls` |

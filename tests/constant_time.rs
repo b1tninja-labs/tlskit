@@ -1380,3 +1380,72 @@ fn hmac_verify_hashes_the_same_amount_on_every_mismatch() {
     assert_eq!(seen.map(|s| s.1), Some(2));
     good.fill(0);
 }
+
+fn p521_scalar(small: bool, rng: &mut Rng) -> tlskit::p521::SecretKey {
+    loop {
+        let mut d = [0u8; 66];
+        if small {
+            rng.fill(&mut d[62..]);
+        } else {
+            rng.fill(&mut d);
+            d[0] = 0;
+            d[1] &= 0x7f;
+        }
+        if let Ok(k) = tlskit::p521::SecretKey::from_bytes(&d) {
+            return k;
+        }
+    }
+}
+
+/// A 66-octet P-521 nonce: `small` is exactly one, otherwise uniform below `2^511`.
+fn nonce521(small: bool, rng: &mut Rng) -> [u8; 66] {
+    let mut k = [0u8; 66];
+    if small {
+        k[65] = 1;
+    } else {
+        rng.fill(&mut k);
+        k[0] = 0;
+        k[1] &= 0x7f;
+    }
+    k
+}
+
+#[test]
+#[ignore = "timing smoke test (dudect-style measurement): cargo test --release --test constant_time -- --ignored --nocapture --test-threads=1"]
+fn measure_p521_and_ecdsa_nonce_inversion_classes() {
+    assert_harness_sees_a_leak();
+    let mut r = Rng(521);
+    let peer = p521_scalar(false, &mut r).public_key();
+    let o = run(
+        "P-521 ecdh, fixed peer, private scalar size",
+        "A scalar below 2^32, B uniform 511-bit",
+        Cfg { n: 8_000, reps: 1 },
+        |c, rng| p521_scalar(c == Class::A, rng),
+        |sk| {
+            black_box(tlskit::p521::ecdh(black_box(sk), black_box(&peer)).expect("ecdh"));
+        },
+    );
+    assert_no_leak(&o);
+    let key521 = p521_scalar(false, &mut r);
+    let digest = [0x5au8; 64];
+    let o = run(
+        "P-521 ecdsa sign_with_nonce, nonce size",
+        "A nonce 1, B uniform 511-bit",
+        Cfg { n: 6_000, reps: 1 },
+        |c, rng| nonce521(c == Class::A, rng),
+        |k| {
+            black_box(ecdsa::p521::sign_with_nonce(&key521, &digest, black_box(k)).expect("sign"));
+        },
+    );
+    assert_no_leak(&o);
+    let o = run(
+        "P-521 ecdsa sign_deterministic, private key size",
+        "A key below 2^32, B uniform 511-bit",
+        Cfg { n: 6_000, reps: 1 },
+        |c, rng| (p521_scalar(c == Class::A, rng), rng.bytes::<64>()),
+        |(sk, digest)| {
+            black_box(ecdsa::p521::sign_deterministic(sk, digest, &Mac).expect("sign"));
+        },
+    );
+    assert_no_leak(&o);
+}

@@ -102,7 +102,7 @@ use crate::tls12_msg::{
     self as msg, Bulk, CipherSuite, ClientHelloParams, KeyExchange, NamedGroup, PrfHash,
     SuiteParams, extension_type, handshake_type,
 };
-use crate::{ct, p256, p384, prf, x25519};
+use crate::{ct, p256, p384, p521, prf, x25519};
 
 // Session resumption and the exporter (RFC 5246 section 7.3, RFC 5077, RFC 7627 section 5.3, RFC 5705): a child
 // module, so that it sees the engine's private state while the logic lives in its own file.
@@ -336,6 +336,7 @@ enum ServerShare {
     X25519([u8; 32]),
     P256(p256::PublicKey),
     P384(p384::PublicKey),
+    P521(p521::PublicKey),
 }
 
 /// What the configuration fixed for the whole handshake.
@@ -650,9 +651,11 @@ impl Handshake {
                 NamedGroup::X25519,
                 NamedGroup::SECP256R1,
                 NamedGroup::SECP384R1,
+                NamedGroup::SECP521R1,
             ]
             .contains(g)
             {
+                // Also the finite-field groups of RFC 7919: never used with TLS 1.2 (RFC 10015, decision D9).
                 return Err(Error::Invalid("unsupported group"));
             }
         }
@@ -1342,6 +1345,10 @@ impl Handshake {
                 Ok(k) => ServerShare::P384(k),
                 Err(_) => return fail(Alert::IllegalParameter, "invalid P-384 point"),
             },
+            NamedGroup::SECP521R1 => match p521::PublicKey::from_sec1_uncompressed(ske.point) {
+                Ok(k) => ServerShare::P521(k),
+                Err(_) => return fail(Alert::IllegalParameter, "invalid P-521 point"),
+            },
             _ => return fail(Alert::IllegalParameter, "unsupported group"),
         };
         // The signature scheme must be one we offered (RFC 5246 section 7.4.3) and suit the key exchange.
@@ -1421,6 +1428,22 @@ impl Handshake {
         )
     }
 
+    fn draw_p521(&mut self) -> Step<p521::SecretKey> {
+        for _ in 0..8 {
+            let mut buf = [0u8; p521::SCALAR_LEN];
+            self.rng.fill(&mut buf);
+            let k = p521::SecretKey::from_random_octets(&buf);
+            ct::zeroize(&mut buf);
+            if let Ok(k) = k {
+                return Ok(k);
+            }
+        }
+        fail(
+            Alert::InternalError,
+            "random source gave no valid P-521 scalar",
+        )
+    }
+
     /// Builds the `ClientKeyExchange` body and the premaster secret for the negotiated key exchange.
     fn client_key_exchange(&mut self, kx: KeyExchange) -> Step<(Vec<u8>, Secret)> {
         let mut w = crate::wire::Writer::new();
@@ -1491,6 +1514,19 @@ impl Handshake {
                         return fail(
                             Alert::IllegalParameter,
                             "P-384 shared point is the identity",
+                        );
+                    };
+                    (
+                        sk.public_key().to_sec1_uncompressed().to_vec(),
+                        Secret(shared.as_bytes().to_vec()),
+                    )
+                }
+                ServerShare::P521(peer) => {
+                    let sk = self.draw_p521()?;
+                    let Ok(shared) = p521::ecdh(&sk, &peer) else {
+                        return fail(
+                            Alert::IllegalParameter,
+                            "P-521 shared point is the identity",
                         );
                     };
                     (

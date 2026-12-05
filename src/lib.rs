@@ -26,7 +26,7 @@
 //! |---|---|
 //! | Hashes and MACs | `hash`, `sha1`, `sha2`, `hmac`, `hkdf`, `prf` |
 //! | Symmetric ciphers | `aes`, `cbc`, `gcm`, `chacha`, `aead` |
-//! | Public key | `bignum`, `rsa` (verify; PKCS#1 v1.5 encryption and decryption only for the flagged RSA key exchange), `x25519`, `p256`, `p384`, `ecdsa`, `sigverify` (signature check for an Authenticator) |
+//! | Public key | `bignum`, `rsa` (verify; PKCS#1 v1.5 encryption and decryption only for the flagged RSA key exchange), `x25519`, `ffdhe` (RFC 7919 groups), `p256`, `p384`, `p521`, `ecdsa`, `sigverify` (signature check for an Authenticator) |
 //! | Support | `ct` (constant time, zeroise), `error`, `wire` (bounds-checked reader and writer) |
 //! | Record layer | `record` (TLS 1.2, TLS 1.3 and DTLS 1.2 records, replay window, handshake reassembly) |
 //! | Client front end | `tls` (one client for TLS 1.3 and TLS 1.2, one validated `Config`, one fallible `Random`) |
@@ -56,6 +56,7 @@ pub mod dtls_timer;
 pub mod ecdsa;
 pub mod error;
 pub mod exporter;
+pub mod ffdhe;
 pub mod gcm;
 pub mod hash;
 pub mod hkdf;
@@ -63,6 +64,7 @@ pub mod hmac;
 mod mont;
 pub mod p256;
 pub mod p384;
+pub mod p521;
 pub mod prf;
 pub mod record;
 mod record_dtls;

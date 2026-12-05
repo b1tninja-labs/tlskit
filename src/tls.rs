@@ -129,7 +129,7 @@ use crate::tls12::{self, Offered, Resume12, ResumePlan, resume_plan};
 use crate::tls12_msg::{self as msg, KeyExchange, extension_type, handshake_type};
 use crate::tls13::{self, ClientExtension, ClientInputs, LegacyOffer};
 use crate::wire::{Reader, Writer};
-use crate::{ct, p256, p384};
+use crate::{ct, ffdhe, p256, p384, p521};
 
 /// `application_layer_protocol_negotiation` (RFC 7301 section 3.1, read).
 const ALPN: u16 = 16;
@@ -141,6 +141,7 @@ const SESSION_TICKET: u16 = 35;
 const X25519: u16 = 0x001d;
 const SECP256R1: u16 = 0x0017;
 const SECP384R1: u16 = 0x0018;
+const SECP521R1: u16 = 0x0019;
 
 // ---- randomness -------------------------------------------------------------------------------------------------
 
@@ -192,6 +193,8 @@ pub(crate) enum GroupSecret {
     X25519([u8; 32]),
     P256([u8; 32]),
     P384([u8; 48]),
+    P521([u8; 66]),
+    Ffdhe(ffdhe::Group, Vec<u8>),
 }
 
 /// The private scalar or secret of the group with this code point, drawn from `rng`.
@@ -204,7 +207,18 @@ pub(crate) fn draw_group_secret(rng: &mut dyn Random, group: u16) -> Result<Grou
         SECP384R1 => Ok(GroupSecret::P384(draw_scalar::<48>(rng, |b| {
             p384::SecretKey::from_random_octets(b).is_ok()
         })?)),
-        _ => Err(Error::Invalid("unsupported group")),
+        SECP521R1 => Ok(GroupSecret::P521(draw_scalar::<66>(rng, |b| {
+            p521::SecretKey::from_random_octets(b).is_ok()
+        })?)),
+        g => {
+            // RFC 7919 groups: a short exponent of `exponent_len` octets, every value usable (the top bit is forced).
+            let group =
+                ffdhe::Group::from_code_point(g).ok_or(Error::Invalid("unsupported group"))?;
+            let mut v = alloc::vec![0u8; group.exponent_len()];
+            rng.fill(&mut v)
+                .map_err(|RandomError| Error::Invalid("random source failed"))?;
+            Ok(GroupSecret::Ffdhe(group, v))
+        }
     }
 }
 
@@ -595,6 +609,12 @@ fn is_ip_literal(name: &str) -> bool {
 }
 
 impl ConfigBuilder {
+    /// Whether every listed group is an RFC 7919 finite-field group, which TLS 1.2 cannot use.
+    fn only_finite_field_groups(&self) -> bool {
+        let ff = |g: &u16| ffdhe::Group::from_code_point(*g).is_some();
+        self.groups.iter().all(ff)
+    }
+
     /// Validates and freezes the settings.
     ///
     /// # Errors
@@ -638,8 +658,14 @@ impl ConfigBuilder {
         if self.groups.is_empty() {
             return Err(ConfigError::NoGroup);
         }
+        // A client that stops at TLS 1.2 cannot use a list of finite-field groups alone (RFC 10015, decision D9).
+        if self.ceiling < ProtocolVersion::Tls13 && self.only_finite_field_groups() {
+            return Err(ConfigError::NoGroup);
+        }
         for (i, &g) in self.groups.iter().enumerate() {
-            if ![X25519, SECP256R1, SECP384R1].contains(&g) {
+            if ![X25519, SECP256R1, SECP384R1, SECP521R1].contains(&g)
+                && ffdhe::Group::from_code_point(g).is_none()
+            {
                 return Err(ConfigError::UnsupportedGroup(g));
             }
             if self.groups[..i].contains(&g) {
@@ -799,11 +825,19 @@ impl Config {
         Some(w.into_vec())
     }
 
+    /// The groups TLS 1.2 may use: the list without the finite-field groups (RFC 10015, decision D9).
+    fn groups_12(&self) -> impl Iterator<Item = u16> + '_ {
+        self.groups
+            .iter()
+            .copied()
+            .filter(|g| ffdhe::Group::from_code_point(*g).is_none())
+    }
+
     fn tls12_config(&self, session_id: &[u8]) -> tls12::Config {
         tls12::Config {
             server_name: self.server_name.clone(),
             cipher_suites: self.suites_12(),
-            groups: self.groups.iter().map(|g| msg::NamedGroup(*g)).collect(),
+            groups: self.groups_12().map(msg::NamedGroup).collect(),
             signature_schemes: self
                 .signature_schemes
                 .iter()
@@ -930,15 +964,21 @@ pub(crate) fn alpn_answer(extensions: &[(u16, Vec<u8>)]) -> Option<Vec<u8>> {
 }
 
 /// The name of a `NamedGroup` code point (RFC 9846 Appendix B.3.1.4, read). The crate implements `x25519`,
-/// `secp256r1` and `secp384r1`; `secp521r1` and `x448` are named so a report can say what a server chose.
+/// `secp256r1`, `secp384r1`, `secp521r1` and the five RFC 7919 groups; `x448` is named so a report can say what a
+/// server chose.
 #[must_use]
 pub const fn group_name(code: u16) -> Option<&'static str> {
     match code {
         X25519 => Some("x25519"),
         SECP256R1 => Some("secp256r1"),
         SECP384R1 => Some("secp384r1"),
-        0x0019 => Some("secp521r1"),
+        SECP521R1 => Some("secp521r1"),
         0x001e => Some("x448"),
+        0x0100 => Some("ffdhe2048"),
+        0x0101 => Some("ffdhe3072"),
+        0x0102 => Some("ffdhe4096"),
+        0x0103 => Some("ffdhe6144"),
+        0x0104 => Some("ffdhe8192"),
         _ => None,
     }
 }
@@ -1034,7 +1074,7 @@ impl<A: Authenticator> Client<A> {
         };
         let plan = Self::plan_tls12(&config, &mut *rng, &session_id, store.as_ref(), now_ms)?;
         let hello_id = plan.as_ref().map_or(&session_id, |p| &p.session_id);
-        let inputs = Self::draw_inputs(&config, random, hello_id, &mut *rng)?;
+        let (inputs, extra) = Self::draw_inputs(&config, random, hello_id, &mut *rng)?;
         let legacy = if config.floor <= ProtocolVersion::Tls12 {
             LegacyOffer {
                 cipher_suites: config.suites_12().iter().map(|s| s.0).collect(),
@@ -1063,7 +1103,9 @@ impl<A: Authenticator> Client<A> {
             },
             _ => tls13::ResumeConfig::off(),
         };
-        let mut c13 = tls13::Client::new_combined_resuming(cfg13, inputs, auth, legacy, resume)?;
+        let mut c13 = tls13::Client::new_combined_resuming_with_groups(
+            cfg13, inputs, extra, auth, legacy, resume,
+        )?;
         c13.set_record_version_policy(config.record_version_policy);
         let out = c13.take_output();
         let undecided = if config.floor <= ProtocolVersion::Tls12 {
@@ -1182,7 +1224,8 @@ impl<A: Authenticator> Client<A> {
         random: [u8; 32],
         session_id: &[u8],
         rng: &mut dyn Random,
-    ) -> Result<ClientInputs> {
+    ) -> Result<(ClientInputs, tls13::ExtraSecrets)> {
+        let mut extra = tls13::ExtraSecrets::default();
         let mut inputs = ClientInputs {
             random,
             legacy_session_id: session_id.to_vec(),
@@ -1195,9 +1238,11 @@ impl<A: Authenticator> Client<A> {
                 GroupSecret::X25519(k) => inputs.x25519_secret = Some(k),
                 GroupSecret::P256(k) => inputs.p256_secret = Some(k),
                 GroupSecret::P384(k) => inputs.p384_secret = Some(k),
+                GroupSecret::P521(k) => extra.p521_secret = Some(k),
+                GroupSecret::Ffdhe(g, k) => extra.ffdhe_secrets.push((g, k)),
             }
         }
-        Ok(inputs)
+        Ok((inputs, extra))
     }
 
     fn new_tls12_only(
@@ -1298,8 +1343,9 @@ impl<A: Authenticator> Client<A> {
                 w.u16(extension_type::SUPPORTED_GROUPS);
                 w.vec16(|w| {
                     w.vec16(|w| {
-                        for g in &config.groups {
-                            w.u16(*g);
+                        // RFC 10015: finite-field groups are never offered for TLS 1.2 (decision D9).
+                        for g in config.groups_12() {
+                            w.u16(g);
                         }
                         Ok(())
                     })

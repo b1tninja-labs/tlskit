@@ -499,10 +499,26 @@ impl Uint {
     /// and a panic wipe them too. The exponent copy is allocated at its final width, so no earlier,
     /// shorter copy of it is left behind by a reallocation.
     fn secret_pow(&self, mont: &Mont, exp: &Self, m: &Self) -> Result<Secret<Vec<u64>>> {
+        self.secret_pow_bits(mont, exp, m, m.bits())
+    }
+
+    /// [`Uint::secret_pow`] with the number of exponent bits the ladder walks fixed by the caller (a public width)
+    /// instead of by the width of `m`: the work depends on `exp_bits` only, never on the value of `exp`. `exp_bits`
+    /// must not exceed the width of `m`, and `exp` must have at most `exp_bits` bits.
+    fn secret_pow_bits(
+        &self,
+        mont: &Mont,
+        exp: &Self,
+        m: &Self,
+        exp_bits: usize,
+    ) -> Result<Secret<Vec<u64>>> {
         if self >= m {
             return Err(Error::Invalid("base is not reduced"));
         }
-        let nbits = m.bits();
+        if exp_bits == 0 || exp_bits > m.bits() {
+            return Err(Error::Invalid("exponent width outside the modulus width"));
+        }
+        let nbits = exp_bits;
         if exp.bits() > nbits {
             return Err(Error::Invalid("exponent longer than the modulus"));
         }
@@ -528,6 +544,42 @@ impl Uint {
             core::mem::swap(&mut acc, &mut tmp);
         }
         Ok(Secret::new(mont.finish_fixed(&acc, &mut scratch)))
+    }
+
+    /// `self ^ exp mod m` for a **secret** exponent of at most `exp_bits` bits (a public width) and a result that is
+    /// public (a finite-field Diffie-Hellman public value): [`Uint::mod_exp_secret`] with the ladder length set by
+    /// `exp_bits`, not by the width of `m`, so a short exponent does not pay for the full modulus width.
+    ///
+    /// # Errors
+    ///
+    /// As [`Uint::mod_exp_secret`]; [`Error::Invalid`] when `exp_bits` is zero or wider than `m`.
+    pub(crate) fn mod_exp_secret_bits(
+        &self,
+        exp: &Self,
+        exp_bits: usize,
+        m: &Self,
+    ) -> Result<Self> {
+        let mont = Mont::new(m)?;
+        let limbs = self.secret_pow_bits(&mont, exp, m, exp_bits)?;
+        Self::from_limbs(limbs.to_vec())
+    }
+
+    /// `self ^ exp mod m` for a secret exponent of at most `exp_bits` bits and a **secret result** (a finite-field
+    /// Diffie-Hellman shared secret): exactly `ceil(bits(m) / 8)` big-endian octets in a guard that wipes them. The
+    /// result is never built as a [`Uint`], so nothing trims or branches on it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Uint::mod_exp_secret_bits`].
+    pub(crate) fn mod_exp_secret_block(
+        &self,
+        exp: &Self,
+        exp_bits: usize,
+        m: &Self,
+    ) -> Result<Secret<Vec<u8>>> {
+        let mont = Mont::new(m)?;
+        let limbs = self.secret_pow_bits(&mont, exp, m, exp_bits)?;
+        Ok(Secret::new(encode_limbs_be(&limbs, m.bits().div_ceil(8))))
     }
 
     /// The RSA private operation `self ^ d mod n` followed by the public re-check `x ^ e == self`, with the

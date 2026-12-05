@@ -9,7 +9,7 @@
 //! |---|---|---|---|---|
 //! | [`RsaPssSigner`] | [`RsaPrivateKey`] | `rsa_pss_rsae_sha256`, `_sha384`, `_sha512` | yes | yes (the only RSA signatures a `CertificateVerify` may carry) |
 //! | [`RsaPkcs1Signer`] | [`RsaPrivateKey`] | `rsa_pkcs1_sha256`, `_sha384`, `_sha512` | yes | no: refused by the TLS 1.3 server, so the type does not implement its trait |
-//! | [`EcdsaSigner`] | P-256 or P-384 [`SecretKey`](crate::p256::SecretKey) | `ecdsa_secp256r1_sha256`, `ecdsa_secp384r1_sha384` | yes | yes |
+//! | [`EcdsaSigner`] | P-256, P-384 or P-521 [`SecretKey`](crate::p256::SecretKey) | `ecdsa_secp256r1_sha256`, `ecdsa_secp384r1_sha384`, `ecdsa_secp521r1_sha512` | yes | yes |
 //!
 //! # Randomness
 //!
@@ -61,12 +61,12 @@ use crate::error::{Error, Result};
 use crate::hash::Hash;
 use crate::hmac::Hmac as HmacOf;
 use crate::rsa::{HashAlg, RsaHasher, RsaPrivateKey};
-use crate::sha2::{Sha256, Sha384};
+use crate::sha2::{Sha256, Sha384, Sha512};
 use crate::sigverify::Hasher;
 use crate::tls::Random;
 use crate::tls12_server::{Signer as Signer12, SignerKind};
 use crate::tls13_server::Signer as Signer13;
-use crate::{p256, p384};
+use crate::{p256, p384, p521};
 
 const RSA_PSS_RSAE: [SignatureScheme; 3] = [
     SignatureScheme::RSA_PSS_RSAE_SHA256,
@@ -291,9 +291,10 @@ impl<H: Hash> ecdsa::Hmac for HmacFor<H> {
 enum EcKey {
     P256(p256::SecretKey),
     P384(p384::SecretKey),
+    P521(p521::SecretKey),
 }
 
-/// Deterministic ECDSA (RFC 6979) over a P-256 or P-384 key: `ecdsa_secp256r1_sha256` or `ecdsa_secp384r1_sha384`,
+/// Deterministic ECDSA (RFC 6979) over a P-256, P-384 or P-521 key: `ecdsa_secp256r1_sha256`, `ecdsa_secp384r1_sha384` or `ecdsa_secp521r1_sha512`,
 /// the DER `ECDSA-Sig-Value` on the wire.
 ///
 /// Implements [`crate::tls12_server::Signer`] (kind [`SignerKind::Ecdsa`]) and [`crate::tls13_server::Signer`]. No randomness is
@@ -332,6 +333,15 @@ impl EcdsaSigner {
         }
     }
 
+    /// A P-521 signer (`ecdsa_secp521r1_sha512`).
+    #[must_use]
+    pub fn p521(key: p521::SecretKey) -> Self {
+        Self {
+            key: EcKey::P521(key),
+            schemes: [SignatureScheme::ECDSA_SECP521R1_SHA512],
+        }
+    }
+
     /// Signs `content` with `scheme`, which must be the signer's own.
     ///
     /// # Errors
@@ -359,6 +369,15 @@ impl EcdsaSigner {
                     &HmacFor::<Sha384>(core::marker::PhantomData),
                 )?;
                 ecdsa::p384::encode_der(&raw)
+            }
+            EcKey::P521(k) => {
+                let digest = Sha512::digest(content);
+                let raw = ecdsa::p521::sign_deterministic(
+                    k,
+                    digest.as_bytes(),
+                    &HmacFor::<Sha512>(core::marker::PhantomData),
+                )?;
+                ecdsa::p521::encode_der(&raw)
             }
         }
     }

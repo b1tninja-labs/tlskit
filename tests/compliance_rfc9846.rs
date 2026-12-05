@@ -6,7 +6,11 @@
 //!   4.3.7, 4.3.8 and Appendix B.3.1, and the server's refusal of a PSK offer it cannot honour);
 //! * `#[ignore = "not implemented: ..."]` stubs, one per backlog row of `ROADMAP.md` (milestone M12), each the first
 //!   test of its row. A stub is filled in when its row is built and never deleted.
-#![allow(clippy::doc_markdown, clippy::too_many_lines)]
+#![allow(
+    clippy::doc_markdown,
+    clippy::too_many_lines,
+    clippy::many_single_char_names
+)]
 
 use tlskit::auth::{Authenticator, ServerAuth, SignatureScheme, Verdict};
 use tlskit::record::{ContentType, Endpoint, HandshakeBuffer, Tls13Receiver, Tls13Suite};
@@ -489,10 +493,99 @@ fn server_cannot_require_server_name() {
     unimplemented!("ServerConfig has no switch that requires server_name");
 }
 
+/// RFC 9846 4.3.8.1 and 4.3.8.2 (backlog B7, built 2026-12-05; the stub `finite_field_groups_not_implemented` of this row
+/// is filled in here): a ClientHello with shares for secp521r1 and the five finite-field groups carries each share at
+/// the length the RFC fixes (a 133-octet uncompressed P-521 point, a value padded to the size of the prime), in the
+/// order of `supported_groups`; the engine refuses a share group without its secret; FFDHE is in no default list; and
+/// the full exchanges are in `tests/groups.rs`.
 #[test]
-#[ignore = "not implemented: finite-field groups (ffdhe2048 to ffdhe8192) and secp521r1 key exchange; ROADMAP row M12 more groups"]
-fn finite_field_groups_not_implemented() {
-    unimplemented!("only x25519, secp256r1 and secp384r1 can be negotiated");
+fn finite_field_groups_and_secp521r1_are_negotiated() {
+    use tlskit::ffdhe::Group;
+    use tlskit::tls13::ExtraSecrets;
+    let groups = [0x001d, 0x0019, 0x0100, 0x0101, 0x0102, 0x0103, 0x0104];
+    let mut extra = ExtraSecrets::default();
+    extra.p521_secret = Some([0x41; 66]);
+    for g in Group::ALL {
+        extra.ffdhe_secrets.push((g, vec![0x42; g.exponent_len()]));
+    }
+    let cfg = Config {
+        supported_groups: groups.to_vec(),
+        key_share_groups: groups.iter().copied().map(NamedGroup).collect(),
+        ..config()
+    };
+    Handshake::new_with_groups(cfg.clone(), inputs(), extra, Nobody)
+        .expect("the message-level engine builds");
+    // The hello through the record client, read back by a walker that shares no code with the engine.
+    let mut extra = ExtraSecrets::default();
+    extra.p521_secret = Some([0x41; 66]);
+    for g in Group::ALL {
+        extra.ffdhe_secrets.push((g, vec![0x42; g.exponent_len()]));
+    }
+    let mut c = Client::new_with_groups(cfg, inputs(), extra, Nobody).expect("builds");
+    let out = c.take_output();
+    let (typ, ver_len, body) = (out[0], &out[3..5], &out[5..]);
+    assert_eq!(
+        (
+            typ,
+            usize::from(u16::from_be_bytes([ver_len[0], ver_len[1]]))
+        ),
+        (22, body.len())
+    );
+    // Walk the ClientHello to the key_share extension (type 51).
+    let mut p = 4 + 2 + 32; // handshake header, version, random
+    p += 1 + usize::from(body[p]); // legacy_session_id
+    p += 2 + usize::from(u16::from_be_bytes([body[p], body[p + 1]])); // cipher_suites
+    p += 1 + usize::from(body[p]); // compression_methods
+    let ext_len = usize::from(u16::from_be_bytes([body[p], body[p + 1]]));
+    p += 2;
+    let end = p + ext_len;
+    let mut shares = Vec::new();
+    while p < end {
+        let typ = u16::from_be_bytes([body[p], body[p + 1]]);
+        let len = usize::from(u16::from_be_bytes([body[p + 2], body[p + 3]]));
+        if typ == 51 {
+            let list = &body[p + 4 + 2..p + 4 + len];
+            let mut q = 0;
+            while q < list.len() {
+                let g = u16::from_be_bytes([list[q], list[q + 1]]);
+                let l = usize::from(u16::from_be_bytes([list[q + 2], list[q + 3]]));
+                shares.push((g, list[q + 4..q + 4 + l].to_vec()));
+                q += 4 + l;
+            }
+        }
+        p += 4 + len;
+    }
+    let got: Vec<(u16, usize)> = shares.iter().map(|(g, v)| (*g, v.len())).collect();
+    assert_eq!(
+        got,
+        vec![
+            (0x001d, 32),
+            (0x0019, 133),
+            (0x0100, 256),
+            (0x0101, 384),
+            (0x0102, 512),
+            (0x0103, 768),
+            (0x0104, 1024)
+        ]
+    );
+    assert_eq!(shares[1].1[0], 4, "uncompressed point form");
+    // The group list defaults never offer a finite-field group.
+    assert!(
+        !Config::default()
+            .supported_groups
+            .iter()
+            .any(|g| (0x0100..=0x0104).contains(g))
+    );
+    // A share group without its secret is refused.
+    let cfg = Config {
+        supported_groups: vec![0x0100],
+        key_share_groups: vec![NamedGroup(0x0100)],
+        ..config()
+    };
+    assert!(matches!(
+        Handshake::new(cfg, inputs(), Nobody),
+        Err(Error::Invalid("key share group without a secret"))
+    ));
 }
 
 #[test]
