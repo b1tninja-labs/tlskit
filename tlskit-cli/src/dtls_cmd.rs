@@ -1,6 +1,6 @@
 //! `tlskit dtls connect` and `tlskit dtls listen`: the DTLS 1.2 client and test-peer server over UDP.
 
-use std::io::{IsTerminal, Read};
+use std::io::IsTerminal;
 use std::net::{ToSocketAddrs, UdpSocket};
 use std::time::{Duration, Instant};
 
@@ -192,18 +192,21 @@ fn payload(args: &Args) -> Result<Vec<u8>, Failure> {
         return Ok(t.as_bytes().to_vec());
     }
     if let Some(p) = args.value("send-file") {
-        return std::fs::read(p).map_err(|e| Failure::usage(format!("--send-file {p}: {e}")));
+        let file =
+            std::fs::File::open(p).map_err(|e| Failure::usage(format!("--send-file {p}: {e}")))?;
+        return crate::connect::read_capped(
+            file,
+            crate::connect::MAX_SEND,
+            &format!("--send-file {p}"),
+        )
+        .map_err(Failure::usage);
     }
     let stdin = std::io::stdin();
     if stdin.is_terminal() {
         return Ok(Vec::new());
     }
-    let mut v = Vec::new();
-    stdin
-        .lock()
-        .read_to_end(&mut v)
-        .map_err(|e| Failure::io(format!("reading stdin: {e}")))?;
-    Ok(v)
+    crate::connect::read_capped(stdin.lock(), crate::connect::MAX_SEND, "stdin")
+        .map_err(Failure::usage)
 }
 
 fn connect_inner(

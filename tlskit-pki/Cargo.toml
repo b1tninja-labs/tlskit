@@ -9,7 +9,7 @@ repository.workspace = true
 readme = "README.md"
 keywords = ["tls", "x509", "pem", "certificate", "pinning"]
 categories = ["cryptography", "parser-implementations"]
-include = ["src/**/*", "README.md", "LICENSE"]
+include = ["/src/**/*", "/README.md", "/LICENSE"]
 publish.workspace = true
 
 # First-party sibling path dependencies only, no crates.io dependency of any kind: `tlskit` is the core of this

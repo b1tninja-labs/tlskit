@@ -63,7 +63,7 @@ in-memory queues; stubs until its rows land), `tests/robustness.rs` (mutation sw
 
 `README.md` (status and commands), `PLAN.md` (design, ladder, what is merged), `ROADMAP.md` (the obligation matrix:
 the authority on what is built), `docs/usage.md` (how to drive a client), `docs/integration.md` (what `rdpkit` asks
-of the library), `docs/sources.md` (the specification spine), `docs/msrv.md`, `CONTRIBUTING.md`, `AGENTS.md`.
+of the library), `docs/sources.md` (the specification spine), `docs/msrv.md`, `docs/cli.md` (the command-line reference: flags, exit codes, JSON, bounds), `docs/publishing.md` (the crates.io Trusted Publishing setup, not run), `SECURITY.md`, `CONTRIBUTING.md`, `AGENTS.md`.
 
 ## Notes files
 
@@ -79,6 +79,7 @@ kept in step with the directory:
 - `audit-tls13.md`: the mutation audit of the TLS 1.3 engines and the facade (`tls13*`, `tls`, `resume`, `exporter`, `sigverify`, `signer`) and its soak test (`tests/audit_tls13.rs`).
 - `audit-ec.md`: the mutation audit of the EC modules (`x25519`, `p256`, `p384`, `ecdsa`; `tests/audit_ec.rs`).
 - `clientauth.md`: client certificate authentication (backlog B1 and B4, TLS 1.2, DTLS open): the types, the rules read, the decisions, the OpenSSL interop runs (`tests/client_auth.rs`).
+- `mutations-cli-polish.md`: the mutation record of the `connect --json` fields, `serve`, `help <command>`, the send and receive bounds and the hostile-server test (`tlskit-cli/tests/mvp.rs`).
 - `mutations-clientauth.md`: the mutation record of client authentication, one mutant per rule, and the test that killed it (`tests/client_auth.rs`).
 - `audit-members.md`: the mutation audit of the member crates `tlskit-io`, `tlskit-pki` and `tlskit-cli` (`tlskit-io/tests/audit.rs`, `tlskit-pki/tests/audit.rs`, `tlskit-cli/tests/audit.rs`).
 - `audit-hash.md`: the mutation audit of `hash`, `sha1`, `sha2`, `hmac`, `hkdf`, `prf` and `ct` (`tests/audit_hash.rs`).
@@ -115,6 +116,7 @@ kept in step with the directory:
 - `psk-early.md`: externally provisioned PSKs, `psk_ke` and opt-in 0-RTT early data (ROADMAP backlog B3 and B2): rules read, decisions, what is not built, the OpenSSL runs (`tests/psk_early.rs`, `tests/traces.rs`).
 - `mutations-psk-early.md`: the mutation checks of the `psk-early.md` rules, mutant to test (`tests/psk_early.rs`, `tests/traces.rs`).
 - `rdp-needs.md`: what RDP needs from the TLS and DTLS layer, from the Microsoft Open Specifications (M9).
+- `packaging.md`: what each of the four packages would ship (`cargo package --list`, sizes), the path dependencies that become version dependencies, the publish order across the five repositories and the extras' cycle hazard; nothing is published.
 - `perf.md`: throughput and handshake measurements and the speed-ups of `aes`, `gcm`, `chacha` and the TLS 1.3 record writer (`tests/perf_diff.rs`).
 - `record.md`: the record layer (TLS 1.2, TLS 1.3, DTLS 1.2): sources read, vectors, the CBC side-channel statement and the API for the handshake engines (`record`).
 - `record-version.md`: the record header version policy (`RecordVersionPolicy`): RFC lines read, the accepted sets per state, the alert choice, the tension with "MUST be ignored" and the mutation table (`record`).

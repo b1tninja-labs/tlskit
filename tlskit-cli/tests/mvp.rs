@@ -175,11 +175,20 @@ fn help_of_a_command_is_its_dash_dash_help_with_exit_codes_and_examples() {
         let b = run(&f, None);
         assert_eq!((a.code, b.code), (0, 0), "{words:?}");
         assert_eq!(a.stdout, b.stdout, "{words:?}");
-        assert!(a.stdout.contains("\nExit codes: 0 ok, 1 handshake or peer failure, 2 usage, 3 trust failure, 4 I/O or timeout, 5 closed without close_notify.\n"), "{words:?}");
+        assert!(a.stdout.contains("\nExit codes: 0 "), "{words:?}");
+        // The clients have the six codes, a server, a prober and a decoder the ones they can end with.
+        let five = a
+            .stdout
+            .contains("3 trust failure, 4 I/O error or timeout, 5 ");
+        assert_eq!(five, words.last() == Some(&"connect"), "{words:?}");
         assert!(a.stdout.contains("\nExamples:\n  tlskit "), "{words:?}");
         assert!(a.stderr.is_empty(), "{words:?}: {}", a.stderr);
     }
-    assert!(run(&["help", "listen"], None).stdout.contains("  tlskit serve 4433 "));
+    assert!(
+        run(&["help", "listen"], None)
+            .stdout
+            .contains("  tlskit serve 4433 ")
+    );
     let r = run(&["help", "nonsense"], None);
     assert_eq!(r.code, 2);
     assert!(
@@ -205,7 +214,7 @@ fn what_is_read_to_be_sent_is_capped_to_the_octet() {
     let e = tlskit_cli::connect::read_capped(Cursor::new(vec![7u8; 11]), 10, "stdin").unwrap_err();
     assert!(e.contains("stdin holds more than 10 octets"), "{e}");
     let e = tlskit_cli::connect::read_capped(Cursor::new(Vec::<u8>::new()), 0, "x").unwrap();
-    assert!(e.is_empty());
+    assert_eq!(e.len(), 0);
     assert_eq!(tlskit_cli::connect::MAX_SEND, 64 << 20);
     assert_eq!(tlskit_cli::connect::DEFAULT_MAX_RECEIVE, 256 << 20);
 }

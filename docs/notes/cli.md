@@ -4,6 +4,11 @@ Crate `tlskit-cli/` (binary `tlskit`, library `tlskit_cli` so the parser, the en
 directly). std only, no third-party dependency, `unsafe` forbidden. Built on `tlskit` (engines), `tlskit-io` (drivers,
 entropy, clock) and `tlskit-pki` (PEM, key loading, certificate display, fingerprints). Rows: `ROADMAP.md` M11.
 
+**Branch `mvp` (2026-12-05):** the user-facing reference is now `docs/cli.md`; the polish of that branch (the `sni`,
+`early_data`, `signature_scheme`, `serial`, `public_key` and `sans` fields of `connect --json`, the `serve` alias, `help <command>`
+with per-command exit codes and examples, `--max-receive`, the 64 MiB cap on what is sent, the hostile-server test) is in
+`tlskit-cli/tests/mvp.rs` and `docs/notes/mutations-cli-polish.md`. Nothing about trust or the opt-ins changed.
+
 ## Design
 
 The owner dislikes `openssl s_client`'s design, so: subcommands, a readable report, structured output, sane defaults and

@@ -91,10 +91,31 @@ fn examples(name: &str) -> &'static [&'static str] {
     }
 }
 
+/// The exit codes of one command, as shown by its help (`docs/cli.md` has the same table).
+fn exit_codes(name: &str) -> &'static str {
+    match name {
+        "connect" | "dtls connect" => {
+            "0 ok, 1 handshake or peer failure, 2 usage, 3 trust failure, 4 I/O error or timeout, 5 the peer ended the transport without close_notify."
+        }
+        "listen" | "dtls listen" => {
+            "0 served (with --once: the connection succeeded), 1 the connection failed (with --once), 2 usage, 4 cannot bind or I/O error."
+        }
+        "probe" => {
+            "0 some handshake succeeded, 1 none did, 2 usage, 4 the server cannot be reached."
+        }
+        "inspect" => {
+            "0 ok, 1 the input could not be decoded, 2 usage, 4 the input could not be read."
+        }
+        _ => "0 ok, 1 the input is not a certificate, 2 usage, 4 the input could not be read.",
+    }
+}
+
 /// The text of `<command> --help`: the usage and the flags, then the exit codes and the examples.
 fn full_help(spec: &Spec) -> String {
     let mut s = help_text(spec);
-    s.push_str("\nExit codes: 0 ok, 1 handshake or peer failure, 2 usage, 3 trust failure, 4 I/O or timeout, 5 closed without close_notify.\n");
+    s.push_str("\nExit codes: ");
+    s.push_str(exit_codes(spec.name));
+    s.push('\n');
     let ex = examples(spec.name);
     if !ex.is_empty() {
         s.push_str("\nExamples:\n");

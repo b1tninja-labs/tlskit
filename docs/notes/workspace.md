@@ -67,7 +67,9 @@ missing test.
   `x86_64-unknown-none`) and still greps `src` (the core's) for `std::`.
 - `Cargo.lock` stays committed (it now lists the four packages, no third-party entry).
 - `cargo package --list -p tlskit` (checked with `--allow-dirty`): the member directories are not in the core's package
-  (cargo leaves out subdirectories that hold their own `Cargo.toml`); `tests/`, `docs/` and the root files are.
+  (cargo leaves out subdirectories that hold their own `Cargo.toml`). Before branch `mvp` (2026-12-05) `tests/`, `docs/` and the
+  root files were in it; each package now has an `include` list and ships only its source, README, LICENSE (and the core's
+  `docs/usage.md`): `docs/notes/packaging.md`.
 - `cargo test` at the root without `--workspace` runs the core package's tests only (checked: 60-odd result lines, the
   member crates are not among them).
 - `cargo fmt --check` without `--all` formats the root package only; the gates say `cargo fmt --all --check`.

@@ -1,0 +1,151 @@
+# The `tlskit` command line
+
+Reference for the binary `tlskit` (package `tlskit-cli`, `cargo build --workspace` or `cargo run -p tlskit-cli --
+<args>`). The design, the evidence and the manual interop runs are `docs/notes/cli.md`; `tlskit help <command>` prints
+the flags of one command with its exit codes and examples (the same text as `<command> --help`).
+
+`std` only, no argument-parsing crate, **no interactive prompt anywhere**. Long flags only (`--flag value` or
+`--flag=value`), `--` ends the flags, an unknown or repeated flag, a missing value or a wrong number of positional arguments
+is a usage error (exit 2). The human report goes to stderr, data to stdout; with `--json` stdout carries one JSON object
+per line and nothing else.
+
+| Command | What |
+|---|---|
+| `tlskit connect HOST:PORT` | TLS 1.3 and 1.2 client: report, then data from stdin to the peer and the reply to stdout |
+| `tlskit listen PORT` (alias `serve`) | the crate's test-peer server, **lab use only, not hardened** |
+| `tlskit dtls connect HOST:PORT`, `tlskit dtls listen PORT` | DTLS 1.2 client and test-peer server over UDP |
+| `tlskit probe HOST:PORT` | which versions, suites, groups and signature schemes a server accepts |
+| `tlskit inspect FILE\|-` | decode a captured TLS record stream or DTLS datagrams (nothing is decrypted) |
+| `tlskit cert FILE\|-` | display-only summary and fingerprints of a PEM or DER certificate |
+| `tlskit help [COMMAND]`, `--help`, `--version` | help; the version is the package version (no commit hash: that needs a build script) |
+
+## Exit codes
+
+| Code | `connect`, `dtls connect` | `listen`, `dtls listen` | `probe` | `inspect`, `cert` |
+|---|---|---|---|---|
+| 0 | ok | served; with `--once` the connection succeeded | some handshake succeeded | ok |
+| 1 | handshake or peer failure (alert received or sent, protocol error, closed during the handshake, a signature that does not verify) | the connection failed (with `--once`) | no handshake succeeded | `inspect`: the input could not be decoded; `cert`: it is not a certificate |
+| 2 | usage | usage (a bad flag, a missing or unreadable `--cert` or `--key`, an encrypted key) | usage | usage |
+| 3 | trust failure (the chain is not pinned and not `--insecure`) | | | |
+| 4 | I/O error or timeout, also nothing listens, also more than `--max-receive` octets | cannot bind, I/O error | the server cannot be reached | the input could not be read |
+| 5 | the peer ended the transport without `close_notify` after the handshake (what arrived is still written) | | | |
+
+With `--json` the last line is `{"event":"result","outcome":...,"exit_code":N,...}`; `outcome` is one of `ok`,
+`alert_received`, `protocol_error`, `closed_during_handshake`, `usage`, `trust_failure`, `io_error`, `timeout`,
+`truncated_close`.
+
+## `connect`
+
+```text
+tlskit connect example.org:443 --pin spki-sha256:<hex>
+tlskit connect 10.0.0.5:4433 --insecure --send 'GET / HTTP/1.0\r\n\r\n'
+echo hello | tlskit connect lab:4433 --pin sha256:<hex> --alpn h2,http/1.1 --keylog keys.log
+tlskit connect lab:4433 --pin sha256:<hex> --session-file lab.session     # run twice: the second run resumes
+tlskit connect lab:4433 --pin sha256:<hex> --cert client.pem --key client.key
+tlskit connect lab:4433 --pin sha256:<hex> --json | jq -c 'select(.event=="result")'
+```
+
+An IPv6 target is `[::1]:443`. `--sni NAME` overrides the name (default the host; **not sent for an IP literal**). Version
+range `--min-version`/`--max-version 1.2|1.3`, `--suites`, `--groups`, `--sigalgs`, `--ems`, `--record-versions`,
+`--timeout SECONDS` (10), `--idle MS` (1000), `--no-wait`, `--quiet`. Run `tlskit help connect` for every flag.
+
+**Trust.** No trust store exists yet: the default is to refuse (exit 3) and print the chain and the `--pin` lines that would
+admit it. `--pin sha256:<hex>` (the leaf certificate) or `--pin spki-sha256:<hex>` (its public key), comma separated;
+`--insecure` accepts any chain, always with a warning (also under `--quiet` and as a `warning` event in `--json`). Whatever
+the mode, the handshake signature is verified under the leaf key. Names, validity and revocation are not checked anywhere.
+
+### `connect --json`
+
+One object per line: `warning` (`--insecure`, a legacy version), `connected`, `chain` (on a failure), `handshake`,
+`keylog`, `data_sent`, `data_received`, `closed`, and always last `result`. The `handshake` event:
+
+| Field | Meaning |
+|---|---|
+| `version`, `suite`, `suite_id` | negotiated protocol version and cipher suite |
+| `group`, `group_id` | key exchange group (null for a resumed TLS 1.2 session) |
+| `signature_scheme`, `signature` | the scheme of the server's handshake signature and whether it `verified`, `unchecked` or `failed` |
+| `ems`, `resumed` | extended main secret in use; whether a session was resumed |
+| `alpn` | the protocol the server chose, or null |
+| `sni` | the name sent in `server_name`, or null (an IP literal sends none) |
+| `early_data` | always `"not_offered"`: this tool never offers 0-RTT |
+| `trust` | `pinned`, `insecure`, `resumed` or `refused` |
+| `client_signature_scheme` | when a client certificate was sent |
+| `connect_ms`, `handshake_ms` | timings |
+| `chain` | the certificates, each with `index`, `sha256`, `spki_sha256`, `subject`, `issuer`, `not_before`, `not_after`, `serial`, `public_key`, `sans` and `display_only: true` |
+
+The `result` line repeats `version`, `suite`, `group`, `signature_scheme`, `alpn`, `sni`, `early_data`, `resumed`, `trust`,
+`certificates`, `bytes_sent`, `bytes_received` and `peer` on a success. Application data is counted, never written, in
+`--json` mode, and no secret appears. The certificate fields are **display only**, from `tlskit-pki`'s summary, never a trust decision.
+
+### Bounds
+
+* What is sent (stdin, `--send-file`, `--send`) is held in memory: at most 64 MiB (`MAX_SEND`); more is a usage error (exit 2).
+  `dtls connect` has the same limit.
+* What is received is written as it arrives and counted; at most `--max-receive BYTES` (default 256 MiB) of application data
+  is accepted: at the limit the output stops, the connection is dropped and the run ends with exit 4 and the counts.
+* A peer that sends nothing is bounded by `--timeout`, a slow one by `--idle`; every record is bounded by the record layer
+  (no length from the peer is trusted); `inspect` reads at most 16 MiB.
+* The binary is run against scripted hostile servers (noise, an HTTP answer, plaintext alerts, an oversized record, a lying
+  handshake length, a truncated record, an unknown content type, an immediate close, silence): it exits 1, 4 or 5 and prints a
+  result line, never a panic (`tlskit-cli/tests/mvp.rs`).
+
+### Keys and passwords
+
+Nothing secret is ever given on the command line. `--key PATH` names a PEM **file** (PKCS#8, PKCS#1 or SEC1,
+**unencrypted**); there is no password, passphrase, token or PSK flag in any command, and a test enumerates every flag of every
+command to keep it so. An encrypted key (`ENCRYPTED PRIVATE KEY`, or a legacy `Proc-Type: 4,ENCRYPTED` block) is refused
+with a usage error that does not print the file. Reading a password from a file, an environment variable or standard input
+would be the way to add decryption; it is **not built**: the decryption extra `pemkit-crypt` could be used by `tlskit-pki`
+without a crate cycle, but that is a new dependency edge awaiting the owner's decision (`docs/notes/packaging.md`).
+Decrypt a key first with a tool of your choice (for example `openssl pkcs8 -in enc.pem -out plain.pem`) and keep the result
+mode 0600. `--keylog PATH` and `--session-file PATH` write secrets to the file you name (0600 where the platform has modes).
+
+## `listen` (alias `serve`) and `dtls listen`
+
+```text
+tlskit listen 4433 --cert chain.pem --key key.pem --reply hello
+tlskit serve 4433 --cert chain.pem --key key.pem --once --json
+tlskit dtls listen 4444 --cert chain.pem --key key.pem --mtu 600
+```
+
+The crate's test-peer servers: they echo what they receive, or answer `--reply TEXT`. One connection at a time, bound to
+127.0.0.1 unless `--bind`. **Lab use only, not hardened for an untrusted network.** `listen` prints `listening on ADDR:PORT`
+on stderr (`0` picks a free port).
+
+## `probe`
+
+```text
+tlskit probe lab:4433
+tlskit probe lab:4433 --json --concurrency 4 --legacy-tls
+```
+
+One handshake attempt per candidate (version, suite, group, signature scheme), each offering only that candidate; no
+certificate is validated. `--timeout` per attempt (5), `--concurrency` (1, at most 16).
+
+## `inspect` and `cert`
+
+```text
+tlskit inspect capture.hex            # hex text or raw octets, auto-detected
+tlskit inspect datagrams.bin --dtls
+tlskit cert chain.pem                 # every certificate, fingerprints, the --pin text
+tlskit cert server.der --json
+```
+
+## Off by default
+
+The command line never offers or accepts **0-RTT**, and has no flag for it (a test checks every flag name). TLS 1.0 and 1.1
+need `--legacy-tls 1.0|1.1` (RFC 8996: MUST NOT be used; a warning is printed when one is negotiated), an RSA PKCS#1 v1.5
+signature without the NULL parameters needs `--allow-missing-digest-null`, and `--suites`/`--groups` carry the non-default
+suites and groups. Externally provisioned PSKs are library-only.
+
+## What remains
+
+* **No trust store** (no chain validation): pin or `--insecure`. The certificate-path crate is `certpath`, not published.
+* Encrypted private keys are refused (above); no password input path exists.
+* `listen` serves one connection at a time and is a test peer; `dtls listen` serves one association; the TLS 1.2 test
+  server has no ALPN; `listen --groups` cannot serve the ffdhe groups.
+* `--version` prints the package version only (a commit hash would need a build script).
+* No `tlskit connect` reuse of one connection for several requests, no HTTP layer, no client-side `--cert` for DTLS.
+* Interop evidence is the hand runs in `docs/notes/cli.md` against OpenSSL, Python `ssl`, Schannel and curl; the polish of
+  this change (`--json` fields, `serve`, `help`, the bounds) was tested against the crate's own peers and scripted servers only.
+* A man page file is not generated: `tlskit help <command>` is the manual.

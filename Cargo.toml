@@ -11,7 +11,7 @@ keywords = ["tls", "dtls", "no-std", "sans-io", "cryptography"]
 categories = ["cryptography", "network-programming", "no-std"]
 # Only what a user of the crate needs: the source, the readme, the licence, and docs/usage.md (src/lib.rs includes it
 # for the doctests under cfg(doctest)). No tests, test data, notes or workflows; see docs/notes/packaging.md.
-include = ["src/**/*", "docs/usage.md", "README.md", "LICENSE"]
+include = ["/src/**/*", "/docs/usage.md", "/README.md", "/LICENSE"]
 publish.workspace = true # remove once the name is confirmed free: python names.py --crates tlskit
 
 [lints]
