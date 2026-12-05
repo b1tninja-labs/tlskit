@@ -424,6 +424,23 @@ the command-line rows are built too (`docs/notes/cli.md`).
   as the default and lenient is opt-in.
 - **D18, encrypted PEM (PBES2, legacy).** Waits for a first-party crypto sibling; `pemkit` does not grow its own.
 
+- **D19, server engines and `Send`.** The server engines become `Send` by giving `SessionCache12` and `TicketLedger` the
+  caller-supplied-lock treatment the client's session store already has (the core is `no_std` and cannot own a `Mutex`);
+  a branch builds it. The alternative, single-threaded servers, was rejected because `rdpkit`'s server-side tests and any
+  threaded relay would need `Send` anyway, and the cost is one more trait the caller can ignore.
+- **D20, Teletex display.** `x509kit` keeps the RFC 4514 `#` hex form for TeletexString by default: RFC 4518 section 2.1
+  (read) leaves the mapping a local matter and says to avoid the type, and a guessed Latin-1 reading would be a silent
+  reinterpretation in a security tool. OpenSSL and the Python `pkix` reader do print Latin-1; if a consumer needs that, it
+  is an opt-in renderer mode added later, not the default.
+- **D21, encrypted private keys.** `pemkit` gets no crypto of its own and no new repository: PBES2 (RFC 8018) and legacy
+  AES-CBC PEM decryption are built as `extras/pemkit-crypt` inside the `pemkit` repository over `tlskit`'s first-party
+  primitives (an extra, like `certpath-tlskit`), with DES and 3DES out of scope. A separate crypto repository stays a
+  proposal for the owner.
+- **D22, `berkit` and the root repository.** The `berkit` `Mode` change (BER and DER do not differ for OID types,
+  X.690 8.19.2, 8.20) is committed on `berkit` main locally and not pushed: `berkit` is not among the repositories the
+  owner cleared for pushing. The `D:\code` root repository (`PORTFOLIO.md` rows) is likewise unpushed. Both wait for
+  the owner's word, not a delegate's.
+
 ## Follow-ups
 
 - Read the text of each anchor section through `primarysource` when its row starts, and move it from outline-confirmed
