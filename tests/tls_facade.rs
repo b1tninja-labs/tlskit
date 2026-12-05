@@ -52,6 +52,31 @@ fn combined_hello_offers_both_versions() {
     assert!(c.send_application_data(b"x").is_err());
 }
 
+/// RFC 9846 4.3.3 (B6): a facade configuration with its own list for certificates puts `signature_algorithms_cert` in
+/// the combined hello right after `signature_algorithms`; an equal list or none sends nothing.
+#[test]
+fn the_facade_sends_signature_algorithms_cert_only_when_the_lists_differ() {
+    use tlskit::auth::SignatureScheme;
+    let hello = |cert: Option<Vec<SignatureScheme>>| {
+        let mut b = named("example.test");
+        b.certificate_signature_schemes = cert;
+        let mut c = client(b.build().unwrap(), 1);
+        let out = c.take_output();
+        let h = hello_of(&out);
+        let order: Vec<u16> = h.extensions.iter().map(|(t, _)| *t).collect();
+        (ext_of(&h, 13), ext_of(&h, 50), order)
+    };
+    let (handshake_list, none, _) = hello(None);
+    assert_eq!(none, None);
+    let (_, same, _) = hello(Some(ConfigBuilder::default().signature_schemes.clone()));
+    assert_eq!(same, None, "an equal list sends nothing");
+    let (hs, cert, order) = hello(Some(vec![SignatureScheme(0x0403), SignatureScheme(0x0201)]));
+    assert_eq!(hs, handshake_list, "the handshake list is untouched");
+    assert_eq!(cert, Some(vec![0, 4, 4, 3, 2, 1]));
+    let at = order.iter().position(|t| *t == 13).unwrap();
+    assert_eq!(order[at + 1], 50, "right after signature_algorithms");
+}
+
 #[test]
 fn tls13_server_gets_tls13() {
     for chunk in [usize::MAX, 1] {

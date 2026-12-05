@@ -65,7 +65,7 @@ src/tls13_resume.rs	=tls13
 src/tls13_server.rs	apigaps,client_auth,noleak,send
 src/tls13_server_resume.rs	audit_tls12,audit_tls13,client_auth,compliance_rfc9846,facade_resume,loopback,noleak,psk_early,review12,review13,send
 src/weier.rs	=ecdsa,p256,p384,p521
-src/wire.rs	apigaps,audit_dtls,audit_tls12,auth,client_auth,compliance_dtls12,dtls,dtls_server,exporter,facade_resume,fuzz_sweep,groups,loopback,noleak,rdp_needs,record_version,resume,review13,review_dtls,robustness,robustness_servers,send,tls12,tls12_cbc,tls12_resume,tls12_server,tls_facade,wire
+src/wire.rs	apigaps,audit_dtls,audit_tls12,auth,client_auth,compliance_dtls12,compliance_rfc9846,dtls,dtls_server,exporter,facade_resume,fuzz_sweep,groups,loopback,noleak,rdp_needs,record_version,resume,review13,review_dtls,robustness,robustness_servers,send,tls12,tls12_cbc,tls12_resume,tls12_server,tls_facade,wire
 src/x25519.rs	apigaps,audit_dtls,audit_ec,audit_hash,audit_record,audit_rsa,audit_tls12,audit_tls13,auth,bignum,client_auth,compliance_dtls12,compliance_rfc5246,constant_time,dtls,dtls13,dtls_frag,dtls_server,ec_x25519,exporter,facade_options,facade_resume,fuzz_sweep,groups,hash,hkdf,hmac,legacy_tls,legacy_tls_facade,loopback,md5,noleak,pk_speed,prf,psk_early,rdp_needs,record,record_version,resume,review12,review13,review_dtls,robustness,robustness_servers,rsa,second_reader,send,sigverify,timing,tls12,tls12_cbc,tls12_resume,tls12_server,tls13,tls13_server,tls_facade,traces,wipe,wycheproof,wycheproof_extra
 src/tls12_resume.rs	=tls12
 src/lib.rs	-

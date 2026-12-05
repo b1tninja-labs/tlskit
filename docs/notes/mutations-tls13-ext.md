@@ -15,5 +15,27 @@ A row says what was broken and which test killed it. Run with `cargo test --test
 | the selector is asked at every ClientHello | `tls13_server::the_selector_is_asked_once_across_a_hello_retry_request`, `tls13_server::a_caller_hook_chooses_the_credential_and_its_failures_are_fatal` |
 | the index the selector returns is not range-checked | `tls13_server::a_caller_hook_chooses_the_credential_and_its_failures_are_fatal` |
 | the Certificate message always sends credential 0 | `tls13_server::the_selector_picks_the_chain_by_server_name` and two more |
-| the name pool ignores the name | `tls13_server::the_selector_picks_the_chain_by_server_name` and two more |
-| an unrecognised name is served by the default credential under `Abort` | `tls13_server::a_wildcard_name_serves_one_label_only`, `tls13_server::an_unrecognised_name_aborts_or_continues_without_an_acknowledgement` |
+| the name pool ignores the name | `tls13_server::the_selector_honours_the_offered_signature_schemes`, `tls13_server::the_selector_picks_the_chain_by_server_name` and one more |
+| a name nobody serves does not abort in the selector under `Abort` | `tls13_server::a_wildcard_name_serves_one_label_only`, `tls13_server::an_unrecognised_name_aborts_or_continues_without_an_acknowledgement` |
+| a catch-all credential is not used for a name | `compliance_rfc9846::signature_algorithms_cert_is_not_interpreted` (and the catch-all tests) |
+| the catch-all credential acknowledges nothing | `tls13_server::a_credential_without_names_is_the_catch_all` |
+
+## B6: `signature_algorithms_cert` (`src/tls13.rs`, `src/tls13_server.rs`, `src/auth.rs`)
+
+Run with `cargo test --test tls13_server --test compliance_rfc9846 --test client_auth`.
+
+| Mutant | Killed by |
+|---|---|
+| the client never sends the extension | `compliance_rfc9846::signature_algorithms_cert_is_not_interpreted` |
+| the client sends it even when the two lists are equal | `compliance_rfc9846::signature_algorithms_cert_is_not_interpreted` |
+| the client does not check its certificate list (obsolete scheme, SHA-1 order, empty) | `compliance_rfc9846::signature_algorithms_cert_is_not_interpreted` |
+| the server ignores the client's extension | `compliance_rfc9846::signature_algorithms_cert_is_not_interpreted` |
+| `chain_fit` does not refuse a SHA-1 chain | `client_auth::tls13_the_signature_algorithms_cert_of_the_request_ranks_the_credentials` (and the server case e) |
+| `chain_fit` takes one accepted scheme for all (`any` for `all`) | `compliance_rfc9846::signature_algorithms_cert_is_not_interpreted` (a chain of two schemes) |
+| `chain_fit` treats an unstated chain as a fallback | `client_auth::tls13_the_signature_algorithms_cert_of_the_request_ranks_the_credentials` |
+| the server has no fallback chain | `compliance_rfc9846::signature_algorithms_cert_is_not_interpreted` |
+| a malformed `signature_algorithms_cert` is tolerated by the server | `compliance_rfc9846::signature_algorithms_cert_is_not_interpreted` |
+| the client ignores its credentials' `chain_signature_schemes` | `client_auth::tls13_the_signature_algorithms_cert_of_the_request_ranks_the_credentials` |
+| the client reads a CertificateRequest's list as `signature_algorithms` | `client_auth::tls13_the_signature_algorithms_cert_of_the_request_ranks_the_credentials` |
+| the client has no fallback chain | `client_auth::tls13_the_signature_algorithms_cert_of_the_request_ranks_the_credentials` |
+| the facade does not add the `SignatureAlgorithmsCert` entry to its extension list | `tls_facade::the_facade_sends_signature_algorithms_cert_only_when_the_lists_differ` |

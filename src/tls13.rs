@@ -180,6 +180,10 @@ pub enum ClientExtension {
     SupportedVersions,
     /// `signature_algorithms` from [`Config::signature_algorithms`].
     SignatureAlgorithms,
+    /// `signature_algorithms_cert` (RFC 9846 section 4.3.3) from [`Config::signature_algorithms_cert`]: sent only when
+    /// that list is set and differs from [`Config::signature_algorithms`] (a client with one policy for both may omit
+    /// the extension).
+    SignatureAlgorithmsCert,
     /// `cookie`: present only in the second ClientHello after a HelloRetryRequest that carried one.
     Cookie,
     /// `post_handshake_auth` (RFC 9846, section 4.3.6, empty `extension_data`): the client is willing to answer a
@@ -228,6 +232,12 @@ pub struct Config {
     pub key_share_groups: Vec<NamedGroup>,
     /// The `signature_algorithms` code points, most preferred first (legacy SHA-1 values last).
     pub signature_algorithms: Vec<u16>,
+    /// The schemes the client accepts in the signatures of certificates, when that differs from
+    /// [`Config::signature_algorithms`] (RFC 9846 section 4.3.3: without the extension the first list applies to both).
+    /// Sent by the [`ClientExtension::SignatureAlgorithmsCert`] entry of [`Config::extensions`], which
+    /// [`Config::with_signature_algorithms_cert`] adds. The same rules as for `signature_algorithms`: no MD5, SHA-224 or
+    /// DSA scheme, the legacy SHA-1 schemes last.
+    pub signature_algorithms_cert: Option<Vec<u16>>,
     /// The ClientHello extensions in wire order.
     pub extensions: Vec<ClientExtension>,
     /// Compatibility mode (Appendix E.4): the legacy session id must then be 32 octets, and a dummy
@@ -262,6 +272,7 @@ impl Default for Config {
                 SignatureScheme::RSA_PKCS1_SHA384.0,
                 SignatureScheme::RSA_PKCS1_SHA512.0,
             ],
+            signature_algorithms_cert: None,
             extensions: alloc::vec![
                 ClientExtension::ServerName,
                 ClientExtension::SupportedGroups,
@@ -273,6 +284,28 @@ impl Default for Config {
             compatibility_mode: false,
             certificate_request: CertificateRequestPolicy::SendEmptyCertificate,
         }
+    }
+}
+
+impl Config {
+    /// Sets [`Config::signature_algorithms_cert`] and puts [`ClientExtension::SignatureAlgorithmsCert`] right after
+    /// `signature_algorithms` in [`Config::extensions`] when it is not listed yet.
+    #[must_use]
+    pub fn with_signature_algorithms_cert(mut self, schemes: Vec<u16>) -> Self {
+        self.signature_algorithms_cert = Some(schemes);
+        if !self
+            .extensions
+            .contains(&ClientExtension::SignatureAlgorithmsCert)
+        {
+            let at = self
+                .extensions
+                .iter()
+                .position(|e| matches!(e, ClientExtension::SignatureAlgorithms))
+                .map_or(self.extensions.len(), |p| p + 1);
+            self.extensions
+                .insert(at, ClientExtension::SignatureAlgorithmsCert);
+        }
+        self
     }
 }
 
@@ -1231,15 +1264,19 @@ impl<A: Authenticator> Handshake<A> {
         }
         // 4.3.3: no MD5, SHA-224 or DSA pair, and the legacy SHA-1 values (rsa_pkcs1_sha1, ecdsa_sha1) lowest priority.
         // A caller that must send such a list byte for byte (a trace replay) uses a `ClientExtension::Raw` entry.
-        let mut legacy_seen = false;
-        for s in &cfg.signature_algorithms {
-            if obsolete_scheme(*s) {
-                return Err(Error::Invalid("obsolete signature scheme"));
-            }
-            if matches!(*s, 0x0201 | 0x0203) {
-                legacy_seen = true;
-            } else if legacy_seen {
-                return Err(Error::Invalid("SHA-1 signature schemes must come last"));
+        for list in core::iter::once(&cfg.signature_algorithms)
+            .chain(cfg.signature_algorithms_cert.as_ref())
+        {
+            let mut legacy_seen = false;
+            for s in list {
+                if obsolete_scheme(*s) {
+                    return Err(Error::Invalid("obsolete signature scheme"));
+                }
+                if matches!(*s, 0x0201 | 0x0203) {
+                    legacy_seen = true;
+                } else if legacy_seen {
+                    return Err(Error::Invalid("SHA-1 signature schemes must come last"));
+                }
             }
         }
         // 4.3.8: the shares appear in the order of `supported_groups` (a non-contiguous subset is allowed).
@@ -1282,6 +1319,13 @@ impl<A: Authenticator> Handshake<A> {
         })) && cfg.signature_algorithms.is_empty()
         {
             return Err(Error::Invalid("no signature algorithm"));
+        }
+        if cfg
+            .signature_algorithms_cert
+            .as_ref()
+            .is_some_and(|l| l.is_empty() || l.len() > 0x7ff0)
+        {
+            return Err(Error::Invalid("signature_algorithms_cert length"));
         }
         if need(listed(|e| matches!(e, ClientExtension::KeyShare)))
             && cfg.key_share_groups.is_empty()
@@ -1328,6 +1372,7 @@ impl<A: Authenticator> Handshake<A> {
                 ClientExtension::KeyShare => ext::KEY_SHARE,
                 ClientExtension::SupportedVersions => ext::SUPPORTED_VERSIONS,
                 ClientExtension::SignatureAlgorithms => ext::SIGNATURE_ALGORITHMS,
+                ClientExtension::SignatureAlgorithmsCert => ext::SIGNATURE_ALGORITHMS_CERT,
                 ClientExtension::Cookie => ext::COOKIE,
                 ClientExtension::PostHandshakeAuth => ext::POST_HANDSHAKE_AUTH,
                 ClientExtension::PskKeyExchangeModes(m) => {
@@ -1468,6 +1513,23 @@ impl<A: Authenticator> Handshake<A> {
                 typ = ext::SIGNATURE_ALGORITHMS;
                 data.vec16(|l| {
                     for s in &cfg.signature_algorithms {
+                        l.u16(*s);
+                    }
+                    Ok(())
+                })?;
+            }
+            ClientExtension::SignatureAlgorithmsCert => {
+                // 4.3.3: omitted when the policy for certificates is the one for the handshake.
+                let Some(list) = cfg
+                    .signature_algorithms_cert
+                    .as_ref()
+                    .filter(|l| **l != cfg.signature_algorithms)
+                else {
+                    return Ok(None);
+                };
+                typ = ext::SIGNATURE_ALGORITHMS_CERT;
+                data.vec16(|l| {
+                    for s in list {
                         l.u16(*s);
                     }
                     Ok(())
@@ -2182,8 +2244,9 @@ impl<A: Authenticator> Handshake<A> {
     ///
     /// The `signature_algorithms` extension must be there (`missing_extension`), an extension the table lists for
     /// other messages only is `illegal_parameter`, and an extension this client does not interpret is ignored
-    /// (`oid_filters`, `signature_algorithms_cert`, `compress_certificate` and the rest; the credential's chain is the
-    /// caller's choice, so the filters are the caller's to apply when it builds its credentials).
+    /// (`oid_filters`, `compress_certificate` and the rest; the credential's chain is the caller's choice, so the
+    /// filters are the caller's to apply when it builds its credentials). `signature_algorithms_cert` is read: it
+    /// ranks the credentials by their declared chain signatures ([`ClientCredential::chain_signature_schemes`]).
     fn read_request(&self, body: &[u8]) -> Result<Request> {
         let (ctx, exts) = parse_certificate_request(body)?;
         for e in &exts {
@@ -2222,9 +2285,36 @@ impl<A: Authenticator> Handshake<A> {
             }
         }
         let cas: Vec<&[u8]> = authorities.iter().map(Vec::as_slice).collect();
-        let chosen = select_credential(&self.credentials, &signature_algorithms, &cas, |s| {
-            valid_in_certificate_verify(s.0)
-        });
+        // 4.3.3: the schemes the server accepts in certificate signatures are its `signature_algorithms_cert`, and
+        // its `signature_algorithms` when it sent none.
+        let cert_schemes: Vec<SignatureScheme> = match find(&exts, ext::SIGNATURE_ALGORITHMS_CERT) {
+            Some(d) => {
+                let mut r = Reader::new(d);
+                let mut list = r.vec16()?;
+                r.finish()?;
+                if list.is_empty() || list.remaining() % 2 != 0 {
+                    return Err(Error::Invalid(
+                        "signature_algorithms_cert in CertificateRequest",
+                    ));
+                }
+                let mut v = Vec::new();
+                while !list.is_empty() {
+                    v.push(SignatureScheme(list.u16()?));
+                }
+                v
+            }
+            None => signature_algorithms
+                .iter()
+                .map(|s| SignatureScheme(*s))
+                .collect(),
+        };
+        let chosen = select_credential(
+            &self.credentials,
+            &signature_algorithms,
+            &cas,
+            Some(&cert_schemes),
+            |s| valid_in_certificate_verify(s.0),
+        );
         if chosen.is_none() {
             if let CertificateRequestPolicy::Abort(a) = self.cfg.certificate_request {
                 return Err(alert(a));

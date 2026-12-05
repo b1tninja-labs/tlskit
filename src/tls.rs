@@ -540,6 +540,7 @@ pub struct Config {
     cipher_suites: Vec<u16>,
     groups: Vec<u16>,
     signature_schemes: Vec<u16>,
+    signature_schemes_cert: Option<Vec<u16>>,
     server_name: Option<String>,
     alpn: Vec<Vec<u8>>,
     ems: ExtendedMainSecret,
@@ -573,6 +574,12 @@ pub struct ConfigBuilder {
     pub groups: Vec<u16>,
     /// `signature_algorithms` in preference order; one list for both versions.
     pub signature_schemes: Vec<SignatureScheme>,
+    /// The schemes accepted in the signatures of the certificates, when that differs from `signature_schemes`: sent
+    /// as `signature_algorithms_cert` in the TLS 1.3 ClientHello (RFC 9846 section 4.3.3, mandatory to implement,
+    /// section 9.2), so that a server with several chains can pick one the client verifies. `None` (the default): one
+    /// list for both, no extension. A list equal to `signature_schemes` sends nothing. The same rules as for
+    /// `signature_schemes` (no MD5, SHA-224 or DSA scheme, SHA-1 last) are checked when the connection starts.
+    pub certificate_signature_schemes: Option<Vec<SignatureScheme>>,
     /// The name of the server. Handed to the Authenticator; sent in `server_name` unless it is an IP literal.
     pub server_name: Option<String>,
     /// ALPN protocol names in preference order; the extension is sent only when this is not empty.
@@ -640,6 +647,7 @@ impl Default for ConfigBuilder {
                 .iter()
                 .map(|s| SignatureScheme(*s))
                 .collect(),
+            certificate_signature_schemes: None,
             server_name: None,
             alpn: Vec::new(),
             extended_main_secret: ExtendedMainSecret::Required,
@@ -827,6 +835,9 @@ impl ConfigBuilder {
             cipher_suites: self.cipher_suites,
             groups: self.groups,
             signature_schemes: self.signature_schemes.iter().map(|s| s.0).collect(),
+            signature_schemes_cert: self
+                .certificate_signature_schemes
+                .map(|l| l.iter().map(|s| s.0).collect()),
             server_name: self.server_name,
             alpn: self.alpn,
             ems: self.extended_main_secret,
@@ -1304,6 +1315,7 @@ impl<A: Authenticator> Client<A> {
             supported_groups: config.groups.clone(),
             key_share_groups: vec![tls13::NamedGroup(config.groups[0])],
             signature_algorithms: config.signature_schemes.clone(),
+            signature_algorithms_cert: config.signature_schemes_cert.clone(),
             extensions,
             // A non-empty session id (a cached TLS 1.2 session's) makes the TLS 1.3 handshake look like a TLS 1.2
             // resumption, so the dummy `ChangeCipherSpec` goes with it (RFC 9846 Appendix E.4, read).
@@ -1365,8 +1377,11 @@ impl<A: Authenticator> Client<A> {
             ClientExtension::KeyShare,
             ClientExtension::SupportedVersions,
             ClientExtension::SignatureAlgorithms,
-            ClientExtension::Cookie,
         ]);
+        if config.signature_schemes_cert.is_some() {
+            extensions.push(ClientExtension::SignatureAlgorithmsCert);
+        }
+        extensions.push(ClientExtension::Cookie);
         // Always listed, with or without a session store: a server issues tickets only to a client that lists a PSK
         // mode (RFC 9846 section 4.3.9), and Windows Server 2025 (Schannel) answers a hello without it by completing
         // the handshake and then sending `internal_error` (probe evidence in `docs/notes/interop.md`). Only

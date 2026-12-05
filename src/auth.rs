@@ -314,10 +314,16 @@ pub struct ClientCredential {
     /// A complete DER OCSP response for the leaf, sent in the leaf's `status_request` extension when the server's
     /// TLS 1.3 `CertificateRequest` asks for one (RFC 9846 section 4.5.1.1). Never parsed here.
     pub ocsp_response: Option<Vec<u8>>,
+    /// The signature schemes the certificates of `chain` are signed with (the crate parses no certificate, so the
+    /// caller says): each of them is a scheme the request must accept for certificates, its `signature_algorithms_cert`
+    /// or else its `signature_algorithms`, for the chain to be preferred (RFC 9846 section 4.5.1.2). A chain that
+    /// does not fit is the fallback, used only when no chain fits and never when it involves SHA-1 the request does
+    /// not accept. Empty: not stated, the chain always fits.
+    pub chain_signature_schemes: Vec<SignatureScheme>,
 }
 
 impl ClientCredential {
-    /// A credential with no issuer names and no OCSP response.
+    /// A credential with no issuer names, no OCSP response and no stated chain signature schemes.
     #[must_use]
     pub fn new(chain: Vec<Vec<u8>>, signer: Box<dyn ClientSigner + Send>) -> Self {
         Self {
@@ -325,7 +331,15 @@ impl ClientCredential {
             signer,
             issuers: Vec::new(),
             ocsp_response: None,
+            chain_signature_schemes: Vec::new(),
         }
+    }
+
+    /// Sets [`ClientCredential::chain_signature_schemes`].
+    #[must_use]
+    pub fn with_chain_signature_schemes(mut self, schemes: Vec<SignatureScheme>) -> Self {
+        self.chain_signature_schemes = schemes;
+        self
     }
 
     /// Sets [`ClientCredential::issuers`].
@@ -363,27 +377,70 @@ impl core::fmt::Debug for ClientCredential {
     }
 }
 
+/// How a chain whose certificates are signed with `chain` suits a peer that accepts `accepted` for certificate
+/// signatures (RFC 9846 section 4.5.1.2 paragraphs 7 and 8, read; the schemes are the ones the caller states for
+/// the chain, the crate parses no certificate).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChainFit {
+    /// Every signature is by an accepted scheme, or the caller stated none: the chain is signed only by what the peer
+    /// advertised, "if it is able to provide such a chain".
+    Fits,
+    /// Not every signature is by an accepted scheme, but no SHA-1 is involved (or the peer advertised SHA-1): the
+    /// fallback chain the sender MAY send when it has no chain that fits.
+    Fallback,
+    /// A fallback that uses SHA-1 (`rsa_pkcs1_sha1`, `ecdsa_sha1`) although the peer advertised neither: it MUST NOT be
+    /// sent.
+    Refused,
+}
+
+/// Classifies a chain against the peer's accepted certificate signature schemes; see [`ChainFit`].
+pub(crate) fn chain_fit(chain: &[SignatureScheme], accepted: &[SignatureScheme]) -> ChainFit {
+    const SHA1: [u16; 2] = [0x0201, 0x0203];
+    if chain.iter().all(|s| accepted.contains(s)) {
+        return ChainFit::Fits;
+    }
+    let sha1_in_chain = chain.iter().any(|s| SHA1.contains(&s.0));
+    let sha1_accepted = accepted.iter().any(|s| SHA1.contains(&s.0));
+    if sha1_in_chain && !sha1_accepted {
+        ChainFit::Refused
+    } else {
+        ChainFit::Fallback
+    }
+}
+
 /// The first credential that fits a request, with the scheme to sign with: the chain must be non-empty with no empty
 /// entry, it must fit the `authorities`, and the signer must have a scheme (in the signer's order) that is in
-/// `offered` and that `usable` accepts.
+/// `offered` and that `usable` accepts. With `cert_schemes` (what the request accepts for certificate signatures:
+/// its `signature_algorithms_cert`, else its `signature_algorithms`, RFC 9846 section 4.3.3) a credential whose
+/// declared chain signatures all fit it comes first, and one that does not is used only when none does and it
+/// involves no SHA-1 the request does not accept (section 4.5.1.2 paragraphs 7 to 9: the fallback chain).
 pub(crate) fn select_credential(
     credentials: &[ClientCredential],
     offered: &[u16],
     authorities: &[&[u8]],
+    cert_schemes: Option<&[SignatureScheme]>,
     usable: impl Fn(SignatureScheme) -> bool,
 ) -> Option<(usize, SignatureScheme)> {
-    credentials.iter().enumerate().find_map(|(i, c)| {
-        if c.chain.is_empty()
-            || c.chain.iter().any(Vec::is_empty)
-            || !c.fits_authorities(authorities)
-        {
-            return None;
-        }
-        c.signer
-            .schemes()
-            .iter()
-            .copied()
-            .find(|s| offered.contains(&s.0) && usable(*s))
-            .map(|s| (i, s))
-    })
+    let pick = |want: ChainFit| {
+        credentials.iter().enumerate().find_map(|(i, c)| {
+            if c.chain.is_empty()
+                || c.chain.iter().any(Vec::is_empty)
+                || !c.fits_authorities(authorities)
+            {
+                return None;
+            }
+            let fit =
+                cert_schemes.map_or(ChainFit::Fits, |a| chain_fit(&c.chain_signature_schemes, a));
+            if fit != want {
+                return None;
+            }
+            c.signer
+                .schemes()
+                .iter()
+                .copied()
+                .find(|s| offered.contains(&s.0) && usable(*s))
+                .map(|s| (i, s))
+        })
+    };
+    pick(ChainFit::Fits).or_else(|| pick(ChainFit::Fallback))
 }

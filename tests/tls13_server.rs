@@ -2795,7 +2795,14 @@ fn chain_of(tag: u8) -> Vec<Vec<u8>> {
     vec![vec![tag; 40], vec![0x30, 0x03, 0x02, 0x01, tag]]
 }
 
-/// Three credentials: `a.test` (P-256), `*.b.test` (P-384) and a default one with no name (P-256, tag 3).
+/// Two named credentials: `a.test` (P-256, tag 1) and `*.b.test` (P-384, tag 2).
+fn two_named_credentials() -> Vec<ServerCredential<AnySigner>> {
+    let mut c = three_credentials();
+    c.pop();
+    c
+}
+
+/// Three credentials: `a.test` (P-256), `*.b.test` (P-384) and a catch-all with no name (P-256, tag 3).
 fn three_credentials() -> Vec<ServerCredential<AnySigner>> {
     vec![
         ServerCredential::new(chain_of(1), signer(Kind::P256)).with_server_names(&["a.test"]),
@@ -2872,29 +2879,29 @@ fn schemes_of(kind: Kind) -> u16 {
 
 #[test]
 fn a_wildcard_name_serves_one_label_only() {
-    // `*.b.test` serves one label: `b.test` and `x.y.b.test` are unrecognised, so the default credential would
-    // answer under `Continue` and the handshake fails under `Abort`.
+    // `*.b.test` serves one label: `b.test`, `x.y.b.test` and `.b.test` are unrecognised by a server whose credentials
+    // are all named, which aborts under `Abort` and goes on with the first credential under `Continue`.
     for name in ["b.test", "x.y.b.test", ".b.test"] {
         let mut c = named_client(name, &BOTH_EC, Kind::P256);
-        let mut s = credential_server(three_credentials(), UnrecognizedNamePolicy::Abort);
+        let mut s = credential_server(two_named_credentials(), UnrecognizedNamePolicy::Abort);
         let err = (0..8).find_map(|_| {
             let co = c.take_output();
             s.handle_input(&co).err()
         });
         assert_eq!(err, Some(Error::Alert(Alert::UnrecognizedName)), "{name}");
         let mut c = named_client(name, &BOTH_EC, Kind::P256);
-        let mut s = credential_server(three_credentials(), UnrecognizedNamePolicy::Continue);
+        let mut s = credential_server(two_named_credentials(), UnrecognizedNamePolicy::Continue);
         run(&mut c, &mut s, usize::MAX);
-        assert_eq!(s.handshake().selected_credential(), Some(2), "{name}");
+        assert_eq!(s.handshake().selected_credential(), Some(0), "{name}");
     }
 }
 
 /// RFC 6066 section 3: an unrecognised name is a fatal `unrecognized_name` or the handshake continues; with
-/// `Continue` the default credential answers and no `server_name` is acknowledged (the server did not use it).
+/// `Continue` the first credential answers and no `server_name` is acknowledged (the server did not use it).
 #[test]
 fn an_unrecognised_name_aborts_or_continues_without_an_acknowledgement() {
     let mut c = named_client("c.test", &P256_ONLY, Kind::P256);
-    let mut s = credential_server(three_credentials(), UnrecognizedNamePolicy::Abort);
+    let mut s = credential_server(two_named_credentials(), UnrecognizedNamePolicy::Abort);
     let hello = c.take_output();
     assert_eq!(
         s.handle_input(&hello),
@@ -2906,17 +2913,49 @@ fn an_unrecognised_name_aborts_or_continues_without_an_acknowledgement() {
     assert_eq!(s.handshake().selected_credential(), None);
 
     let mut c = named_client("c.test", &P256_ONLY, Kind::P256);
-    let mut s = credential_server(three_credentials(), UnrecognizedNamePolicy::Continue);
+    let mut s = credential_server(two_named_credentials(), UnrecognizedNamePolicy::Continue);
     run(&mut c, &mut s, usize::MAX);
     assert!(c.is_connected() && s.is_connected());
-    assert_eq!(s.handshake().selected_credential(), Some(2));
-    assert_eq!(c.handshake().authenticator().chain, chain_of(3));
+    assert_eq!(s.handshake().selected_credential(), Some(0));
+    assert_eq!(c.handshake().authenticator().chain, chain_of(1));
     assert_eq!(c.handshake().server_extensions(), &[], "no acknowledgement");
     assert_eq!(
         s.handshake().server_name(),
         Some("c.test"),
         "still surfaced"
     );
+}
+
+/// A credential with no names serves every name no named credential serves, acknowledges it, and answers a client
+/// that sent no name; under either policy.
+#[test]
+fn a_credential_without_names_is_the_catch_all() {
+    for policy in [
+        UnrecognizedNamePolicy::Abort,
+        UnrecognizedNamePolicy::Continue,
+    ] {
+        let mut c = named_client("c.test", &P256_ONLY, Kind::P256);
+        let mut s = credential_server(three_credentials(), policy);
+        run(&mut c, &mut s, usize::MAX);
+        assert_eq!(s.handshake().selected_credential(), Some(2), "{policy:?}");
+        assert_eq!(c.handshake().authenticator().chain, chain_of(3));
+        assert_eq!(c.handshake().server_extensions(), &[(0, vec![])]);
+        // A client without a name: the catch-all too, and nothing to acknowledge.
+        let mut cfg = client_cfg(0x1301, &[0x001d]);
+        cfg.server_name = None;
+        let mut c = Client::new(cfg, client_inputs(&[]), verifier(Kind::P256)).unwrap();
+        let mut s = credential_server(three_credentials(), policy);
+        run(&mut c, &mut s, usize::MAX);
+        assert_eq!(s.handshake().selected_credential(), Some(2));
+        assert_eq!(c.handshake().server_extensions(), &[]);
+    }
+    // Without a catch-all, a client with no name gets the first credential.
+    let mut cfg = client_cfg(0x1301, &[0x001d]);
+    cfg.server_name = None;
+    let mut c = Client::new(cfg, client_inputs(&[]), verifier(Kind::P256)).unwrap();
+    let mut s = credential_server(two_named_credentials(), UnrecognizedNamePolicy::Abort);
+    run(&mut c, &mut s, usize::MAX);
+    assert_eq!(s.handshake().selected_credential(), Some(0));
 }
 
 /// The signature schemes the client lists choose among credentials that serve the same name, and a name whose only

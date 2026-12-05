@@ -447,10 +447,192 @@ fn raw_public_key_not_implemented() {
     unimplemented!("only X.509 certificate chains are exchanged");
 }
 
+/// The extensions of the ClientHello in the first record a client wrote.
+fn hello_extensions(record: &[u8]) -> Vec<(u16, Vec<u8>)> {
+    use tlskit::wire::Reader;
+    let mut r = Reader::new(record);
+    assert_eq!(r.u8().unwrap(), 22, "a handshake record");
+    r.u16().unwrap();
+    let mut body = r.vec16().unwrap();
+    assert_eq!(body.u8().unwrap(), 1, "a ClientHello");
+    let mut hello = body.vec24().unwrap();
+    hello.u16().unwrap();
+    hello.take(32).unwrap();
+    hello.vec8().unwrap();
+    hello.vec16().unwrap();
+    hello.vec8().unwrap();
+    let mut exts = hello.vec16().unwrap();
+    let mut out = Vec::new();
+    while !exts.is_empty() {
+        let typ = exts.u16().unwrap();
+        out.push((typ, exts.vec16().unwrap().rest().to_vec()));
+    }
+    out
+}
+
+/// RFC 9846 4.3.3 and 9.2 (backlog B6, built 2026-12-05; the stub of this row is filled in here):
+/// `signature_algorithms_cert` is sent by a client whose list for certificates differs from the one for the
+/// handshake, directly after `signature_algorithms`, and not otherwise; its list obeys the rules of the first one; and
+/// a server reads it: it chooses, among several chains, the one signed only with schemes the client accepts for
+/// certificates (the extension, else `signature_algorithms`), falls back to another chain when none fits (4.5.1.2:
+/// never one signed with SHA-1 the client did not advertise), and refuses a malformed extension with `decode_error`.
 #[test]
-#[ignore = "not implemented: signature_algorithms_cert, sent and interpreted; ROADMAP row M12 signature_algorithms_cert"]
 fn signature_algorithms_cert_is_not_interpreted() {
-    unimplemented!("signature_algorithms_cert is neither sent nor read");
+    use tlskit::tls13::ServerCredential;
+    let sig = |l: &[u16]| {
+        let mut v = u16::try_from(l.len() * 2).unwrap().to_be_bytes().to_vec();
+        for s in l {
+            v.extend_from_slice(&s.to_be_bytes());
+        }
+        v
+    };
+    // The client. Different lists: sent, right after signature_algorithms.
+    let first_hello = |cfg: Config| Client::new(cfg, inputs(), Anyone).map(|mut c| c.take_output());
+    let default_list = Config::default().signature_algorithms;
+    let hello = first_hello(config().with_signature_algorithms_cert(vec![0x0403, 0x0201])).unwrap();
+    let exts = hello_extensions(&hello);
+    let at = exts.iter().position(|(t, _)| *t == 13).unwrap();
+    assert_eq!(
+        exts[at].1,
+        sig(&default_list),
+        "signature_algorithms is unchanged"
+    );
+    assert_eq!(exts[at + 1], (50, sig(&[0x0403, 0x0201])));
+    // The same list for both, or none: nothing is sent.
+    for cfg in [
+        config().with_signature_algorithms_cert(default_list.clone()),
+        config(),
+    ] {
+        let exts = hello_extensions(&first_hello(cfg).unwrap());
+        assert!(exts.iter().all(|(t, _)| *t != 50));
+    }
+    // Its list obeys the rules of signature_algorithms (4.3.3): no obsolete scheme, SHA-1 last, not empty.
+    for bad in [vec![0x0403, 0x0301], vec![0x0201, 0x0403], vec![]] {
+        assert!(
+            matches!(
+                first_hello(config().with_signature_algorithms_cert(bad.clone())),
+                Err(Error::Invalid(_))
+            ),
+            "{bad:?}"
+        );
+    }
+    // The server: a full handshake with the crate's own client; the chain that arrived is the tag of the first octet.
+    let (rsa, ecdsa, sha1) = ([0x0401], [0x0403], [0x0201]);
+    let cred = |tag: u8, schemes: &[u16]| {
+        ServerCredential::new(vec![vec![tag; 8]], Stub).with_chain_signature_schemes(
+            &schemes
+                .iter()
+                .map(|s| SignatureScheme(*s))
+                .collect::<Vec<_>>(),
+        )
+    };
+    let serve = |creds: Vec<ServerCredential<Stub>>, cert_list: Option<Vec<u16>>| {
+        let mut s = Server::new_with_credentials(
+            ServerConfig {
+                cipher_suites: vec![CipherSuite::AES_128_GCM_SHA256],
+                groups: vec![NamedGroup::X25519],
+                ..ServerConfig::default()
+            },
+            ServerInputs {
+                random: [0x5a; 32],
+                x25519_secret: Some([0x21; 32]),
+                p256_secret: Some([0x22; 32]),
+                p384_secret: Some([0x23; 48]),
+            },
+            tlskit::tls13::ExtraSecrets::default(),
+            creds,
+        )
+        .unwrap();
+        let cfg = match cert_list {
+            Some(l) => config().with_signature_algorithms_cert(l),
+            None => config(),
+        };
+        let mut c = Client::new(cfg, inputs(), Anyone).unwrap();
+        for _ in 0..30 {
+            let (co, so) = (c.take_output(), s.take_output());
+            if co.is_empty() && so.is_empty() {
+                break;
+            }
+            s.handle_input(&co)?;
+            c.handle_input(&so).unwrap();
+        }
+        assert!(c.is_connected() && s.is_connected());
+        Ok::<u8, Error>(c.handshake().peer_certificates()[0][0])
+    };
+    let got = |creds: Vec<ServerCredential<Stub>>, l: Option<Vec<u16>>| serve(creds, l);
+    // a: no extension, so the handshake list also applies to certificates: it has rsa_pkcs1_sha256, the first chain.
+    assert_eq!(got(vec![cred(1, &rsa), cred(2, &ecdsa)], None), Ok(1));
+    // b: the client takes only ECDSA in certificates: the second chain, though the first is listed first.
+    assert_eq!(
+        got(vec![cred(1, &rsa), cred(2, &ecdsa)], Some(vec![0x0403])),
+        Ok(2)
+    );
+    // c: and only RSA PKCS#1 SHA-256 in certificates: the first.
+    assert_eq!(
+        got(vec![cred(2, &ecdsa), cred(1, &rsa)], Some(vec![0x0401])),
+        Ok(1)
+    );
+    // d: a SHA-1 chain is not sent unless the client advertised SHA-1 ...
+    assert_eq!(
+        got(vec![cred(3, &sha1), cred(2, &ecdsa)], Some(vec![0x0403])),
+        Ok(2)
+    );
+    assert_eq!(
+        got(vec![cred(3, &sha1)], Some(vec![0x0403])),
+        Err(Error::Alert(Alert::UnsupportedCertificate))
+    );
+    // e: ... and is, when it did.
+    assert_eq!(
+        got(
+            vec![cred(3, &sha1), cred(2, &ecdsa)],
+            Some(vec![0x0403, 0x0201])
+        ),
+        Ok(3)
+    );
+    // f: no chain fits but none involves SHA-1: the fallback chain is sent (4.5.1.2 paragraph 8).
+    assert_eq!(got(vec![cred(1, &rsa)], Some(vec![0x0403])), Ok(1));
+    // Every signature of the chain must be accepted, not one of them: leaf ECDSA with an RSA intermediate does not
+    // fit a client that takes ECDSA only.
+    assert_eq!(
+        got(
+            vec![cred(5, &[0x0403, 0x0401]), cred(2, &ecdsa)],
+            Some(vec![0x0403])
+        ),
+        Ok(2)
+    );
+    // A chain with no stated schemes always fits.
+    assert_eq!(
+        got(vec![cred(4, &[]), cred(2, &ecdsa)], Some(vec![0x0403])),
+        Ok(4)
+    );
+    // A malformed signature_algorithms_cert is a decode_error: odd length, trailing octets, empty.
+    for body in [
+        vec![0, 3, 4, 3, 5],
+        vec![0, 2, 4, 3, 9],
+        vec![0, 0],
+        vec![0, 4, 4, 3],
+    ] {
+        let mut cfg = config();
+        cfg.extensions.push(ClientExtension::Raw {
+            typ: 50,
+            data: body.clone(),
+        });
+        let mut s = resuming_server();
+        let hello = Client::new(cfg, inputs(), Anyone).unwrap().take_output();
+        assert_eq!(
+            s.handle_input(&hello),
+            Err(Error::Alert(Alert::DecodeError)),
+            "{body:?}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "not implemented: a server that sends supported_groups from its configuration and certificate_authorities in a ClientHello; ROADMAP row M12 small optional extensions"]
+fn server_supported_groups_and_certificate_authorities_not_implemented() {
+    unimplemented!(
+        "no ServerExtension builds supported_groups; no ClientExtension carries certificate_authorities"
+    );
 }
 
 #[test]

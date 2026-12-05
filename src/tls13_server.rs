@@ -77,8 +77,8 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use crate::auth::{
-    Authenticator, ClientAuth, ClientAuthConfig, ClientAuthMode, ProtocolVersion, SignatureScheme,
-    Verdict,
+    Authenticator, ChainFit, ClientAuth, ClientAuthConfig, ClientAuthMode, ProtocolVersion,
+    SignatureScheme, Verdict, chain_fit,
 };
 use crate::ct;
 use crate::error::{Alert, Error, Result};
@@ -200,9 +200,16 @@ pub struct ServerCredential<S> {
     /// The signer for the leaf's key (it must belong to the first certificate of `chain`).
     pub signer: S,
     /// The names this chain serves, compared case-insensitively. A leading `*.` stands for exactly one label (so
-    /// `*.example.test` serves `a.example.test` and not `example.test` or `a.b.example.test`). Empty: a default
-    /// credential, for any name and for none.
+    /// `*.example.test` serves `a.example.test` and not `example.test` or `a.b.example.test`). Empty: a catch-all
+    /// credential, which serves any name that no named credential serves, and a client that sent none.
     pub server_names: Vec<String>,
+    /// The signature schemes the certificates of `chain` are signed with (the crate parses no certificate, so the
+    /// caller says; a self-signed or trust-anchor certificate at the end need not be listed, RFC 9846 section 4.3.3
+    /// paragraph 8). [`NameSelector`] prefers a chain all of whose schemes the client accepts for certificates (its
+    /// `signature_algorithms_cert`, else its `signature_algorithms`), falls back to another chain when none fits
+    /// (4.5.1.2 paragraph 8) and never to one signed with SHA-1 the client did not advertise. Empty: not stated, the
+    /// chain always fits.
+    pub chain_signature_schemes: Vec<SignatureScheme>,
 }
 
 impl<S: Signer> ServerCredential<S> {
@@ -213,7 +220,15 @@ impl<S: Signer> ServerCredential<S> {
             chain,
             signer,
             server_names: Vec::new(),
+            chain_signature_schemes: Vec::new(),
         }
+    }
+
+    /// Sets [`ServerCredential::chain_signature_schemes`].
+    #[must_use]
+    pub fn with_chain_signature_schemes(mut self, schemes: &[SignatureScheme]) -> Self {
+        self.chain_signature_schemes = schemes.to_vec();
+        self
     }
 
     /// Sets [`ServerCredential::server_names`].
@@ -242,8 +257,24 @@ pub struct CredentialRequest {
     /// The client's `signature_algorithms`, in its order of preference (the schemes it can verify in a
     /// CertificateVerify, RFC 9846 section 4.3.3).
     pub signature_algorithms: Vec<SignatureScheme>,
-    /// What this server does with a name no credential serves ([`ServerConfig::unrecognized_name`]).
+    /// The client's `signature_algorithms_cert` (RFC 9846 section 4.3.3), when it sent one: the schemes it can verify
+    /// in the signatures of certificates.
+    pub signature_algorithms_cert: Option<Vec<SignatureScheme>>,
+    /// What this server does with a name no credential serves ([`ServerConfig::unrecognized_name`]); [`NameSelector`]
+    /// applies it only when every credential is named and none matches.
     pub unrecognized_name: UnrecognizedNamePolicy,
+}
+
+impl CredentialRequest {
+    /// The schemes the client accepts in the signatures of certificates: its `signature_algorithms_cert`, and when
+    /// it sent none its `signature_algorithms` (RFC 9846 section 4.3.3: without the extension the handshake list
+    /// also applies to certificates).
+    #[must_use]
+    pub fn certificate_schemes(&self) -> &[SignatureScheme] {
+        self.signature_algorithms_cert
+            .as_deref()
+            .unwrap_or(&self.signature_algorithms)
+    }
 }
 
 /// What a [`CredentialSelector`] is told about one candidate, in the order the caller gave the credentials.
@@ -253,6 +284,8 @@ pub struct CredentialInfo<'a> {
     pub server_names: &'a [String],
     /// The scheme the credential's signer signs with.
     pub scheme: SignatureScheme,
+    /// [`ServerCredential::chain_signature_schemes`].
+    pub chain_signature_schemes: &'a [SignatureScheme],
 }
 
 /// A selector's answer.
@@ -293,9 +326,12 @@ fn name_matches(pattern: &str, name: &str) -> bool {
 }
 
 /// The selector [`ServerHandshake::new_with_credentials`] installs: the credentials whose
-/// [`ServerCredential::server_names`] serve the client's name, else (per [`UnrecognizedNamePolicy`]) the default
-/// credentials (those with no names, or all of them when none is a default); among those, the first whose signer's
-/// scheme the client lists.
+/// [`ServerCredential::server_names`] serve the client's name, else the catch-all credentials (those with no names);
+/// when the client sent no name, the catch-all credentials, or all of them when there is none; when the client's name
+/// is served by nobody (every credential is named and none matches) [`UnrecognizedNamePolicy`] decides: a fatal
+/// `unrecognized_name`, or all the credentials with no `server_name` acknowledgement. Among those, the first whose
+/// signer's scheme the client lists and whose chain is signed only with schemes the client accepts for certificates
+/// (RFC 9846 4.5.1.2: [`ServerCredential::chain_signature_schemes`]), else the first fallback chain.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NameSelector;
 
@@ -305,38 +341,56 @@ impl CredentialSelector for NameSelector {
         request: &CredentialRequest,
         candidates: &[CredentialInfo<'_>],
     ) -> core::result::Result<CredentialChoice, Alert> {
-        let named: Vec<usize> = match &request.server_name {
-            Some(n) => (0..candidates.len())
-                .filter(|&i| {
-                    candidates[i]
-                        .server_names
-                        .iter()
-                        .any(|p| name_matches(p, n))
-                })
-                .collect(),
-            None => Vec::new(),
-        };
-        let name_used = !named.is_empty();
-        let pool: Vec<usize> = if name_used {
-            named
-        } else if request.server_name.is_some()
-            && request.unrecognized_name == UnrecognizedNamePolicy::Abort
-        {
-            return Err(Alert::UnrecognizedName);
-        } else {
-            let defaults: Vec<usize> = (0..candidates.len())
-                .filter(|&i| candidates[i].server_names.is_empty())
-                .collect();
-            if defaults.is_empty() {
-                (0..candidates.len()).collect()
-            } else {
-                defaults
+        let all = || -> Vec<usize> { (0..candidates.len()).collect() };
+        let catch_all: Vec<usize> = (0..candidates.len())
+            .filter(|&i| candidates[i].server_names.is_empty())
+            .collect();
+        let (pool, name_used) = match &request.server_name {
+            Some(n) => {
+                let named: Vec<usize> = (0..candidates.len())
+                    .filter(|&i| {
+                        candidates[i]
+                            .server_names
+                            .iter()
+                            .any(|p| name_matches(p, n))
+                    })
+                    .collect();
+                if !named.is_empty() {
+                    (named, true)
+                } else if !catch_all.is_empty() {
+                    (catch_all, true)
+                } else if request.unrecognized_name == UnrecognizedNamePolicy::Abort {
+                    return Err(Alert::UnrecognizedName);
+                } else {
+                    (all(), false)
+                }
             }
+            None if catch_all.is_empty() => (all(), false),
+            None => (catch_all, false),
         };
-        pool.into_iter()
-            .find(|&i| request.signature_algorithms.contains(&candidates[i].scheme))
+        let signs = |i: &usize| {
+            request
+                .signature_algorithms
+                .contains(&candidates[*i].scheme)
+        };
+        let fit = |i: &usize| {
+            chain_fit(
+                candidates[*i].chain_signature_schemes,
+                request.certificate_schemes(),
+            )
+        };
+        // RFC 9846 4.5.1.2 paragraphs 7 and 8: a chain signed only with what the client advertised, else a fallback
+        // chain (never SHA-1 the client did not advertise).
+        let capable: Vec<usize> = pool.into_iter().filter(signs).collect();
+        let pick = |want: ChainFit| capable.iter().copied().find(|i| fit(i) == want);
+        pick(ChainFit::Fits)
+            .or_else(|| pick(ChainFit::Fallback))
             .map(|index| CredentialChoice { index, name_used })
-            .ok_or(Alert::HandshakeFailure)
+            .ok_or(if capable.is_empty() {
+                Alert::HandshakeFailure
+            } else {
+                Alert::UnsupportedCertificate
+            })
     }
 }
 
@@ -600,6 +654,8 @@ struct Hello {
     groups: Vec<u16>,
     /// `None` only for a hello with `pre_shared_key` (RFC 9846, 9.2).
     sigalgs: Option<Vec<u16>>,
+    /// The client's `signature_algorithms_cert`, when it sent one.
+    sigalgs_cert: Option<Vec<u16>>,
     shares: Vec<(u16, Vec<u8>)>,
     server_name: Option<String>,
     alpn: Vec<Vec<u8>>,
@@ -737,6 +793,11 @@ fn parse_hello(body: &[u8]) -> Result<Hello> {
         return Err(alert(Alert::MissingExtension));
     }
     let sigalgs = sig.map(u16_list).transpose()?;
+    // 4.3.3: a SignatureSchemeList like `signature_algorithms`; the extension applies to certificates only. A
+    // malformed list or trailing data is a decode error (4.3 paragraph 6).
+    let sigalgs_cert = find(&exts, ext::SIGNATURE_ALGORITHMS_CERT)
+        .map(u16_list)
+        .transpose()?;
     let groups = grp.map(u16_list).transpose()?.unwrap_or_default();
     let mut shares: Vec<(u16, Vec<u8>)> = Vec::new();
     if let Some(ks) = ks {
@@ -824,6 +885,7 @@ fn parse_hello(body: &[u8]) -> Result<Hello> {
         extensions: exts.iter().map(|e| (e.typ, e.data.to_vec())).collect(),
         groups,
         sigalgs,
+        sigalgs_cert,
         shares,
         server_name,
         alpn,
@@ -2030,6 +2092,10 @@ impl<S: Signer> ServerHandshake<S> {
             let request = CredentialRequest {
                 server_name: h.server_name.clone(),
                 signature_algorithms: sigalgs.iter().map(|s| SignatureScheme(*s)).collect(),
+                signature_algorithms_cert: h
+                    .sigalgs_cert
+                    .as_ref()
+                    .map(|l| l.iter().map(|s| SignatureScheme(*s)).collect()),
                 unrecognized_name: self.cfg.unrecognized_name,
             };
             let infos: Vec<CredentialInfo<'_>> = self
@@ -2038,6 +2104,7 @@ impl<S: Signer> ServerHandshake<S> {
                 .map(|c| CredentialInfo {
                     server_names: &c.server_names,
                     scheme: c.signer.scheme(),
+                    chain_signature_schemes: &c.chain_signature_schemes,
                 })
                 .collect();
             let choice = selector.select(&request, &infos).map_err(alert)?;

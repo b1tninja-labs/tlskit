@@ -24,12 +24,36 @@ Decisions:
   signer schemes. It is not generic over the signer, so it is a plain `Box<dyn ... + Send>`.
 * One call per connection: the choice is made at the first ClientHello that needs a certificate (not for a PSK-only hello) and kept across a
   HelloRetryRequest, because the second ClientHello must repeat every extension but the key share, cookie, `early_data`, padding and PSK (4.2.2).
-* `NameSelector`: the credentials whose names serve the client's name (exact, case-insensitive, or `*.` for exactly one label); if none does, the
-  policy decides (`Abort`: fatal `unrecognized_name`; `Continue`: the credentials with no names, all of them when none is a default); then the first
-  of those whose scheme the client lists, else `handshake_failure` (a name that matches only a chain the client cannot verify is not served another
-  chain silently). The empty `server_name` acknowledgement is sent only when the name was used (`CredentialChoice::name_used`).
+* `NameSelector`: the credentials whose names serve the client's name (exact, case-insensitive, or `*.` for exactly one label); else the catch-all
+  credentials (no names: they serve any name, as the earlier empty `server_names` did); if every credential is named and none matches, the policy
+  decides (`Abort`: fatal `unrecognized_name`; `Continue`: all the credentials, nothing acknowledged); then the first of those whose scheme the
+  client lists, else `handshake_failure` (a name that matches only a chain the client cannot verify is not served another chain silently). The empty `server_name` acknowledgement is sent only when the name was used (`CredentialChoice::name_used`).
 * A fatal alert only: this server never sends a warning-level `unrecognized_name`.
 * The allow-list `ServerConfig::server_names` keeps its meaning without a selector and now follows `unrecognized_name` too.
 
 Not done: SNI from a resumption ticket is the existing session logic (unchanged); IDNA comparison of names is not done (names are compared as ASCII,
 RFC 6066 3 paragraph 10 asks for the RFC 5890 comparison and the engine accepts only ASCII names, `parse_server_name`).
+
+## B6: `signature_algorithms_cert`
+
+Read: RFC 9846 4.3.3 (L1799-1967: paragraph 1, the extension applies to signatures in certificates and `signature_algorithms` also applies to them when
+it is absent; paragraph 2, TLS 1.2 implementations SHOULD process it and an implementation with one policy MAY omit it; paragraphs 7 and 8, the legacy
+SHA-1 values go last and a server MUST NOT offer a SHA-1 signed certificate unless no valid chain exists without one), 4.5.1.2 paragraphs 7 to 11, 9.2
+(mandatory to implement), 4.3 table 1 (CH and CR only; a server sends it only in a CertificateRequest, `ext::IN_CERTIFICATE_REQUEST`).
+
+Decisions:
+
+* The crate parses no certificate, so the signature algorithms of a chain are *declared* by the caller
+  (`ServerCredential::chain_signature_schemes`, `ClientCredential::chain_signature_schemes`; a trust anchor or self-signed certificate at the end is
+  not listed, 4.3.3 paragraph 8). Empty means not stated and the chain always fits. This is the one honest way to implement 4.5.1.2 paragraph 7 here.
+* `auth::chain_fit` has three answers: `Fits` (every declared scheme accepted), `Fallback` (not every one, no SHA-1 involved or SHA-1 advertised) and
+  `Refused` (SHA-1 in the chain and neither SHA-1 scheme advertised: 4.5.1.2 paragraph 8 MUST NOT). A selector takes the first `Fits`, else the first
+  `Fallback`; the server answers `unsupported_certificate` (the default certificate alert of 4.5.1.2 paragraph 10) when only refused chains can sign,
+  and `handshake_failure` when no credential's scheme is offered.
+* The client sends the extension only when `Config::signature_algorithms_cert` is set and differs from `signature_algorithms`; the entry
+  `ClientExtension::SignatureAlgorithmsCert` is not in the default list, so no existing ClientHello changes by a byte; `Config::with_signature_algorithms_cert`
+  adds it. The facade has `ConfigBuilder::certificate_signature_schemes`.
+* The server's CertificateRequest already carried the extension when its list holds a scheme a CertificateVerify may not use (B1); a client now reads
+  it (an odd length or an empty list is `decode_error`) and ranks its credentials by it.
+* TLS 1.2: the combined client's ClientHello carries the extension (a server may ignore it, the TLS 1.2 rows are RFC 5246 text); the TLS 1.2 engines do
+  not read it, row 4.3.3-p2-s1 stays `partial`.
