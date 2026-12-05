@@ -1013,13 +1013,12 @@ fn p384_scalar(small: bool, rng: &mut Rng) -> tlskit::p384::SecretKey {
     }
 }
 
-/// A 32- or 48-octet nonce: `small` has only its low four octets non-zero (a nonce of one is the case where
-/// a shortcut in the inversion would show), otherwise uniform below `0x7f00...`.
+/// A 32- or 48-octet nonce: `small` is exactly one (the value whose Montgomery form is the field's own `one`,
+/// where a shortcut in the inversion or the multiplier would show), otherwise uniform below `0x7f00...`.
 fn nonce<const N: usize>(small: bool, rng: &mut Rng) -> [u8; N] {
     let mut k = [0u8; N];
     if small {
-        rng.fill(&mut k[N - 4..]);
-        k[N - 1] |= 1;
+        k[N - 1] = 1;
     } else {
         rng.fill(&mut k);
         k[0] &= 0x7f;
@@ -1048,7 +1047,7 @@ fn measure_p384_and_ecdsa_nonce_inversion_classes() {
     let digest = [0x5au8; 32];
     let o = run(
         "P-256 ecdsa sign_with_nonce, nonce size",
-        "A nonce below 2^32 (odd), B uniform 255-bit",
+        "A nonce 1, B uniform 255-bit",
         Cfg { n: 30_000, reps: 1 },
         |c, rng| nonce::<32>(c == Class::A, rng),
         |k| {
@@ -1060,7 +1059,7 @@ fn measure_p384_and_ecdsa_nonce_inversion_classes() {
     let digest = [0x5au8; 48];
     let o = run(
         "P-384 ecdsa sign_with_nonce, nonce size",
-        "A nonce below 2^32 (odd), B uniform 383-bit",
+        "A nonce 1, B uniform 383-bit",
         Cfg { n: 15_000, reps: 1 },
         |c, rng| nonce::<48>(c == Class::A, rng),
         |k| {
