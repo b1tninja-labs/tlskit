@@ -866,6 +866,24 @@ const INVENTORY: &[(&str, &str, Class, &str)] = &[
         "a suite description",
     ),
     (
+        "auth.rs",
+        "ClientAuthConfig",
+        Class::Public,
+        "a server's request for a client certificate: schemes and CA names",
+    ),
+    (
+        "auth.rs",
+        "ClientCredential",
+        Class::Secret,
+        "the caller's client signer; the chain is public",
+    ),
+    (
+        "tls12_msg.rs",
+        "CertificateRequest",
+        Class::Public,
+        "a decoded CertificateRequest: types, schemes, CA names",
+    ),
+    (
         "tls12_server.rs",
         "Credential",
         Class::Secret,
@@ -2141,6 +2159,11 @@ enum Wipe {
 use Wipe::{Drop as Own, No, Via, ViaGeneric};
 
 const WIPES: &[(&str, &str, Wipe)] = &[
+    (
+        "auth.rs",
+        "ClientCredential",
+        No("the key is the caller's signer, which wipes itself; the chain is public"),
+    ),
     ("tls13_server_resume.rs", "TicketKey", Own),
     (
         "tls13_server_resume.rs",
@@ -2585,6 +2608,14 @@ fn tls12_server(cov: &mut Coverage) {
     assert_debug_clean("Credential", &cfg.credentials[0], &as_marks(&base));
     cov.hit("tls12_server.rs", "ServerConfig");
     cov.hit("tls12_server.rs", "Credential");
+    let client_credential = tlskit::auth::ClientCredential::new(
+        tls12_support::chain(),
+        Box::new(P256Signer([SignatureScheme(
+            tls12_support::ECDSA_P256_SHA256,
+        )])),
+    );
+    assert_debug_clean("ClientCredential", &client_credential, &as_marks(&base));
+    cov.hit("auth.rs", "ClientCredential");
     let e = ServerHandshake::new(ServerConfig::new(Vec::new()), random(1)).unwrap_err();
     assert_error_clean(
         "ServerHandshake::new without credentials",

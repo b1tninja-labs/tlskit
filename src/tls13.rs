@@ -24,8 +24,19 @@
 //! # What it refuses
 //!
 //! 0-RTT is never offered (decision D5) and an `early_data` extension from the server is an error; a pre-shared key
-//! is offered only when the caller opts in with [`ResumeConfig`] (a resumption ticket, `psk_dhe_ke` only); client certificates are never sent: a CertificateRequest is answered with an empty
-//! Certificate or the alert the caller's policy names; post-handshake authentication is not offered.
+//! is offered only when the caller opts in with [`ResumeConfig`] (a resumption ticket, `psk_dhe_ke` only).
+//!
+//! # Client authentication
+//!
+//! A CertificateRequest (4.4.2) is answered from the credentials the caller gave with
+//! [`Handshake::set_client_credentials`]: the first one whose signer has a scheme the request's
+//! `signature_algorithms` lists (and a `CertificateVerify` may carry) and whose issuers fit the request's
+//! `certificate_authorities` (matched as octets; the crate parses no certificate, decision D8) is sent as Certificate
+//! and CertificateVerify (4.5.1, 4.5.2, context string `TLS 1.3, client CertificateVerify`). With none, the
+//! [`CertificateRequestPolicy`] decides: an empty Certificate (the default) or an alert. `post_handshake_auth` is
+//! offered only when the caller lists [`ClientExtension::PostHandshakeAuth`]; a post-handshake CertificateRequest
+//! (4.7.2) is then answered the same way, with the Handshake Context and Base Key of Table 2 of section 4.5, and
+//! is `unexpected_message` otherwise.
 //!
 //! The engine has no randomness source: [`ClientInputs`] carries the client random, the legacy session id and the
 //! ephemeral secrets, and every ephemeral secret is used at most once.
@@ -36,7 +47,10 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
-use crate::auth::{Authenticator, ProtocolVersion, ServerAuth, SignatureScheme, Verdict};
+use crate::auth::{
+    Authenticator, ClientCredential, ProtocolVersion, ServerAuth, SignatureScheme, Verdict,
+    select_credential,
+};
 use crate::ct;
 use crate::error::{Alert, Error, Result};
 pub use crate::tls13_keys::Secret;
@@ -141,6 +155,10 @@ pub enum ClientExtension {
     SignatureAlgorithms,
     /// `cookie`: present only in the second ClientHello after a HelloRetryRequest that carried one.
     Cookie,
+    /// `post_handshake_auth` (RFC 9846, section 4.3.6, empty `extension_data`): the client is willing to answer a
+    /// post-handshake CertificateRequest (section 4.7.2). Without this entry a late CertificateRequest is
+    /// `unexpected_message`.
+    PostHandshakeAuth,
     /// `psk_key_exchange_modes` with these modes. Offered only when the caller lists it, or when a resumption ticket is
     /// offered (then `psk_dhe_ke` alone is added if the caller listed none). With a ticket, `psk_ke` (0) in the list
     /// is refused: it is never offered.
@@ -159,14 +177,7 @@ pub enum ClientExtension {
     },
 }
 
-/// What to do when the server sends a CertificateRequest (RFC 9846, section 4.4.2).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CertificateRequestPolicy {
-    /// Answer with a Certificate message with no certificates and then Finished (section 4.5.1).
-    SendEmptyCertificate,
-    /// Abort the handshake with this alert (for example `handshake_failure` or `access_denied`).
-    Abort(Alert),
-}
+pub use crate::auth::CertificateRequestPolicy;
 
 /// What the caller chooses for a connection.
 #[derive(Clone, Debug)]
@@ -188,7 +199,7 @@ pub struct Config {
     /// Compatibility mode (Appendix E.4): the legacy session id must then be 32 octets, and a dummy
     /// ChangeCipherSpec is requested before the client's second flight.
     pub compatibility_mode: bool,
-    /// The answer to a CertificateRequest.
+    /// What to do with a CertificateRequest when no credential of [`Handshake::set_client_credentials`] fits it.
     pub certificate_request: CertificateRequestPolicy,
 }
 
@@ -528,13 +539,30 @@ pub struct Handshake<A: Authenticator> {
     group: Option<u16>,
     server_scheme: Option<u16>,
     chain: Vec<Vec<u8>>,
-    request_context: Option<Vec<u8>>,
+    /// The CertificateRequest of the main handshake, kept until the client's flight is built.
+    request: Option<Request>,
+    credentials: Vec<ClientCredential>,
+    /// `post_handshake_auth` was offered.
+    pha: bool,
+    /// The transcript through the client Finished: the start of the Handshake Context of every post-handshake
+    /// authentication (Table 2 of RFC 9846 section 4.5). Kept only when `pha` is set.
+    pha_transcript: Option<Transcript>,
+    client_scheme: Option<u16>,
     server_extensions: Vec<(u16, Vec<u8>)>,
     update_requested_outstanding: bool,
     write_generation: u64,
     closure: Closure,
     resume: ResumeState,
     pending_cv: Vec<u8>,
+}
+
+/// A CertificateRequest as the client reads it (RFC 9846 section 4.4.2).
+struct Request {
+    context: Vec<u8>,
+    /// An (empty) `status_request` extension asked for an OCSP response (section 4.5.1.1).
+    wants_ocsp: bool,
+    /// The credential and scheme that answer it, `None` for an empty Certificate.
+    chosen: Option<(usize, SignatureScheme)>,
 }
 
 /// Which directions have been closed with `close_notify`.
@@ -708,7 +736,11 @@ impl<A: Authenticator> Handshake<A> {
             group: None,
             server_scheme: None,
             chain: Vec::new(),
-            request_context: None,
+            request: None,
+            credentials: Vec::new(),
+            pha: false,
+            pha_transcript: None,
+            client_scheme: None,
             server_extensions: Vec::new(),
             update_requested_outstanding: false,
             write_generation: 0,
@@ -716,6 +748,11 @@ impl<A: Authenticator> Handshake<A> {
             resume,
             pending_cv: Vec::new(),
         };
+        h.pha = h
+            .cfg
+            .extensions
+            .iter()
+            .any(|e| matches!(e, ClientExtension::PostHandshakeAuth));
         let hello = h.build_client_hello()?;
         h.ch1.clone_from(&hello);
         h.out.push_back(Action::SendHandshake {
@@ -819,6 +856,7 @@ impl<A: Authenticator> Handshake<A> {
                 ClientExtension::SupportedVersions => ext::SUPPORTED_VERSIONS,
                 ClientExtension::SignatureAlgorithms => ext::SIGNATURE_ALGORITHMS,
                 ClientExtension::Cookie => ext::COOKIE,
+                ClientExtension::PostHandshakeAuth => ext::POST_HANDSHAKE_AUTH,
                 ClientExtension::PskKeyExchangeModes(m) => {
                     if m.is_empty() || m.len() > 255 {
                         return Err(Error::Invalid("psk_key_exchange_modes length"));
@@ -833,12 +871,14 @@ impl<A: Authenticator> Handshake<A> {
                 }
                 ClientExtension::Raw { typ, .. } => *typ,
             };
-            if matches!(
-                typ,
-                ext::PRE_SHARED_KEY | ext::EARLY_DATA | ext::POST_HANDSHAKE_AUTH
-            ) {
+            if matches!(e, ClientExtension::Raw { .. })
+                && matches!(
+                    typ,
+                    ext::PRE_SHARED_KEY | ext::EARLY_DATA | ext::POST_HANDSHAKE_AUTH
+                )
+            {
                 return Err(Error::Unsupported(
-                    "0-RTT, PSK and post-handshake auth are not offered",
+                    "0-RTT and PSK are not offered, and post-handshake auth is offered with ClientExtension::PostHandshakeAuth only",
                 ));
             }
             if seen.contains(&typ) {
@@ -955,6 +995,9 @@ impl<A: Authenticator> Handshake<A> {
                     l.bytes(cookie);
                     Ok(())
                 })?;
+            }
+            ClientExtension::PostHandshakeAuth => {
+                typ = ext::POST_HANDSHAKE_AUTH;
             }
             ClientExtension::PskKeyExchangeModes(modes) => {
                 typ = ext::PSK_KEY_EXCHANGE_MODES;
@@ -1170,6 +1213,8 @@ impl<A: Authenticator> Handshake<A> {
         self.secrets = Secrets::default();
         self.ephemerals.clear();
         self.chain.clear();
+        self.request = None;
+        self.pha_transcript = None;
     }
 
     /// Processes one complete handshake message (header included).
@@ -1222,6 +1267,9 @@ impl<A: Authenticator> Handshake<A> {
                 )
             }
             (State::Connected, ht::KEY_UPDATE) => self.on_key_update(body),
+            (State::Connected, ht::CERTIFICATE_REQUEST) => {
+                self.on_post_handshake_request(msg, body)
+            }
             _ => Err(alert(Alert::UnexpectedMessage)),
         }
     }
@@ -1533,7 +1581,13 @@ impl<A: Authenticator> Handshake<A> {
         Ok(())
     }
 
-    fn on_certificate_request(&mut self, raw: &[u8], body: &[u8]) -> Result<()> {
+    /// Decodes a CertificateRequest (RFC 9846 section 4.4.2) and picks the credential that answers it.
+    ///
+    /// The `signature_algorithms` extension must be there (`missing_extension`), an extension the table lists for
+    /// other messages only is `illegal_parameter`, and an extension this client does not interpret is ignored
+    /// (`oid_filters`, `signature_algorithms_cert`, `compress_certificate` and the rest; the credential's chain is the
+    /// caller's choice, so the filters are the caller's to apply when it builds its credentials).
+    fn read_request(&self, body: &[u8]) -> Result<Request> {
         let (ctx, exts) = parse_certificate_request(body)?;
         for e in &exts {
             if !ext::IN_CERTIFICATE_REQUEST.contains(&e.typ) && ext::KNOWN.contains(&e.typ) {
@@ -1544,18 +1598,171 @@ impl<A: Authenticator> Handshake<A> {
             return Err(alert(Alert::MissingExtension));
         };
         let mut r = Reader::new(sigalgs);
-        let list = r.vec16()?;
+        let mut list = r.vec16()?;
         r.finish()?;
         if list.is_empty() || list.remaining() % 2 != 0 {
             return Err(Error::Invalid("signature_algorithms in CertificateRequest"));
         }
-        if let CertificateRequestPolicy::Abort(a) = self.cfg.certificate_request {
-            return Err(alert(a));
+        let mut signature_algorithms = Vec::new();
+        while !list.is_empty() {
+            signature_algorithms.push(list.u16()?);
         }
-        self.request_context = Some(ctx.to_vec());
+        // 4.3.4: `DistinguishedName authorities<3..2^16-1>`, each name `<1..2^16-1>`.
+        let mut authorities = Vec::new();
+        if let Some(cas) = find(&exts, ext::CERTIFICATE_AUTHORITIES) {
+            let mut r = Reader::new(cas);
+            let mut list = r.vec16()?;
+            r.finish()?;
+            if list.remaining() < 3 {
+                return Err(Error::Invalid("certificate_authorities"));
+            }
+            while !list.is_empty() {
+                let name = list.vec16()?.rest();
+                if name.is_empty() {
+                    return Err(Error::Invalid("empty DistinguishedName"));
+                }
+                authorities.push(name.to_vec());
+            }
+        }
+        let cas: Vec<&[u8]> = authorities.iter().map(Vec::as_slice).collect();
+        let chosen = select_credential(&self.credentials, &signature_algorithms, &cas, |s| {
+            valid_in_certificate_verify(s.0)
+        });
+        if chosen.is_none() {
+            if let CertificateRequestPolicy::Abort(a) = self.cfg.certificate_request {
+                return Err(alert(a));
+            }
+        }
+        Ok(Request {
+            context: ctx.to_vec(),
+            wants_ocsp: find(&exts, ext::STATUS_REQUEST).is_some(),
+            chosen,
+        })
+    }
+
+    fn on_certificate_request(&mut self, raw: &[u8], body: &[u8]) -> Result<()> {
+        let request = self.read_request(body)?;
+        self.request = Some(request);
         self.transcript_mut()?.update(raw);
         self.state = State::WaitCertificate;
         Ok(())
+    }
+
+    /// The Certificate and, for a credential, CertificateVerify that answer `request`, added to `th` (RFC 9846
+    /// sections 4.5.1 and 4.5.2). `th` holds the Handshake Context of Table 2 of section 4.5 on entry.
+    fn client_auth_messages(
+        &mut self,
+        request: &Request,
+        th: &mut Transcript,
+    ) -> Result<Vec<Vec<u8>>> {
+        let internal = alert(Alert::InternalError);
+        let mut cert = Writer::new();
+        cert.vec8(|c| {
+            c.bytes(&request.context);
+            Ok(())
+        })?;
+        let ocsp = request
+            .chosen
+            .filter(|_| request.wants_ocsp)
+            .and_then(|(i, _)| self.credentials[i].ocsp_response.as_deref());
+        let chain: &[Vec<u8>] = request
+            .chosen
+            .map_or(&[][..], |(i, _)| self.credentials[i].chain.as_slice());
+        cert.vec24(|list| {
+            for (n, c) in chain.iter().enumerate() {
+                list.vec24(|w| {
+                    w.bytes(c);
+                    Ok(())
+                })?;
+                list.vec16(|w| {
+                    // 4.5.1.1: the body of the client's `status_request` is a CertificateStatus (RFC 6066
+                    // section 8: status_type ocsp(1) and an `OCSPResponse<1..2^24-1>`).
+                    if let (0, Some(resp)) = (n, ocsp) {
+                        w.u16(ext::STATUS_REQUEST);
+                        w.vec16(|s| {
+                            s.u8(1);
+                            s.vec24(|o| {
+                                o.bytes(resp);
+                                Ok(())
+                            })
+                        })?;
+                    }
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        })?;
+        let cert = frame(ht::CERTIFICATE, cert.as_slice())?;
+        th.update(&cert);
+        let mut out = alloc::vec![cert];
+        let Some((i, scheme)) = request.chosen else {
+            return Ok(out);
+        };
+        // 4.5.2: the signature covers Transcript-Hash(Handshake Context, Certificate).
+        let content = certificate_verify_content(false, &th.current());
+        let signature = self.credentials[i]
+            .signer
+            .sign(scheme, &content)
+            .map_err(|_| internal)?;
+        let mut cv = Writer::new();
+        cv.u16(scheme.0);
+        cv.vec16(|w| {
+            w.bytes(&signature);
+            Ok(())
+        })?;
+        let cv = frame(ht::CERTIFICATE_VERIFY, cv.as_slice())?;
+        th.update(&cv);
+        out.push(cv);
+        self.client_scheme = Some(scheme.0);
+        Ok(out)
+    }
+
+    /// A CertificateRequest after the handshake (RFC 9846 section 4.7.2): `unexpected_message` unless the client
+    /// offered `post_handshake_auth`; otherwise Certificate, CertificateVerify (when a credential fits) and Finished
+    /// are queued together, so they go out consecutively. The Handshake Context is the transcript through the
+    /// client's Finished plus this request, and the Finished key comes from the current
+    /// `client_application_traffic_secret_N` (Table 2).
+    fn on_post_handshake_request(&mut self, raw: &[u8], body: &[u8]) -> Result<()> {
+        if !self.pha {
+            return Err(alert(Alert::UnexpectedMessage));
+        }
+        let alg = self.alg.ok_or(Error::Invalid("no hash"))?;
+        let request = self.read_request(body)?;
+        let mut th = self
+            .pha_transcript
+            .clone()
+            .ok_or(Error::Invalid("no transcript"))?;
+        th.update(raw);
+        let messages = self.client_auth_messages(&request, &mut th)?;
+        let base = self
+            .secrets
+            .client_application_traffic
+            .clone()
+            .ok_or(Error::Invalid("no secret"))?;
+        let verify = finished_verify_data(alg, base.as_bytes(), &th.current())?;
+        let fin = frame(ht::FINISHED, &verify)?;
+        for message in messages.into_iter().chain(core::iter::once(fin)) {
+            self.out.push_back(Action::SendHandshake {
+                level: Level::Application,
+                message,
+            });
+        }
+        Ok(())
+    }
+
+    /// Gives the engine the credentials it may answer a CertificateRequest with, in order of preference. Call it
+    /// before the server's CertificateRequest arrives (right after the constructor) and, for post-handshake
+    /// authentication, keep them for the life of the connection; a later call replaces the list. With none (the
+    /// default) every request is answered by [`Config::certificate_request`].
+    pub fn set_client_credentials(&mut self, credentials: Vec<ClientCredential>) {
+        self.credentials = credentials;
+    }
+
+    /// The signature scheme of the client's most recent `CertificateVerify`, `None` while the client has sent none
+    /// (an empty Certificate answers a request without one).
+    #[must_use]
+    pub fn client_signature_scheme(&self) -> Option<SignatureScheme> {
+        self.client_scheme.map(SignatureScheme)
     }
 
     fn on_certificate(&mut self, raw: &[u8], body: &[u8]) -> Result<()> {
@@ -1710,19 +1917,19 @@ impl<A: Authenticator> Handshake<A> {
             self.ccs_sent = true;
             self.out.push_back(Action::SendChangeCipherSpec);
         }
-        if let Some(ctx) = self.request_context.take() {
-            let mut w = Writer::new();
-            w.vec8(|c| {
-                c.bytes(&ctx);
-                Ok(())
-            })?;
-            w.vec24(|_| Ok(()))?;
-            let msg = frame(ht::CERTIFICATE, w.as_slice())?;
-            self.transcript_mut()?.update(&msg);
-            self.out.push_back(Action::SendHandshake {
-                level: Level::Handshake,
-                message: msg,
-            });
+        if let Some(request) = self.request.take() {
+            let mut th = self
+                .transcript
+                .take()
+                .ok_or(Error::Invalid("no transcript"))?;
+            let messages = self.client_auth_messages(&request, &mut th);
+            self.transcript = Some(th);
+            for message in messages? {
+                self.out.push_back(Action::SendHandshake {
+                    level: Level::Handshake,
+                    message,
+                });
+            }
         }
         let verify = finished_verify_data(alg, c_hs.as_bytes(), &self.transcript_mut()?.current())?;
         let fin = frame(ht::FINISHED, &verify)?;
@@ -1731,6 +1938,9 @@ impl<A: Authenticator> Handshake<A> {
             level: Level::Handshake,
             message: fin,
         });
+        if self.pha {
+            self.pha_transcript = self.transcript.clone();
+        }
         let hash = self.transcript_mut()?.current();
         let resumption = alg.derive(master.as_bytes(), b"res master", &hash)?;
         self.out.push_back(Action::SetWriteKeys {

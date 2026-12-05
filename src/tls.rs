@@ -119,7 +119,8 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use crate::auth::{Authenticator, SignatureScheme};
+pub use crate::auth::CertificateRequestPolicy;
+use crate::auth::{Authenticator, ClientCredential, SignatureScheme};
 use crate::error::{Alert, Error, Result};
 use crate::exporter::{self, CertSignatureHash};
 use crate::hash::Digest;
@@ -486,6 +487,7 @@ impl fmt::Debug for SessionStoreHandle {
 /// Everything a connection offers and requires, as one value. Build it with [`Config::builder`]; the only way to
 /// get a `Config` is [`ConfigBuilder::build`], which refuses invalid combinations.
 #[derive(Clone, Debug)]
+#[allow(clippy::struct_excessive_bools)] // independent switches, each read separately
 pub struct Config {
     floor: ProtocolVersion,
     ceiling: ProtocolVersion,
@@ -501,6 +503,8 @@ pub struct Config {
     session_policy: Policy12,
     middlebox_compatibility: bool,
     record_version_policy: RecordVersionPolicy,
+    post_handshake_auth: bool,
+    certificate_request: CertificateRequestPolicy,
 }
 
 /// The settings of a [`Config`] before validation. [`ConfigBuilder::default`] is the safe default: TLS 1.2 to TLS 1.3,
@@ -508,6 +512,7 @@ pub struct Config {
 /// server name, no ALPN. The fields are public so a caller can widen the offer for a legacy peer without a library
 /// change; [`ConfigBuilder::build`] checks the result.
 #[derive(Clone, Debug)]
+#[allow(clippy::struct_excessive_bools)] // independent switches, each read separately
 pub struct ConfigBuilder {
     /// The lowest version accepted.
     pub floor: ProtocolVersion,
@@ -546,6 +551,13 @@ pub struct ConfigBuilder {
     /// [`RecordVersionPolicy::Strict`]; `docs/notes/record-version.md` has the accepted values per state and the
     /// interoperability risk of `Strict`; `Lenient` ignores the minor octet).
     pub record_version_policy: RecordVersionPolicy,
+    /// Offer `post_handshake_auth` (RFC 9846 section 4.3.6) in the TLS 1.3 `ClientHello`, so that a server may
+    /// request a client certificate after the handshake (section 4.7.2). Off by default; it has an effect only with
+    /// credentials ([`Client::set_client_credentials`]) and a TLS 1.3 ceiling.
+    pub post_handshake_auth: bool,
+    /// What to do with a server's CertificateRequest when no credential of [`Client::set_client_credentials`] fits
+    /// it: an empty Certificate (the default) or an alert. Both versions.
+    pub certificate_request: CertificateRequestPolicy,
 }
 
 impl Default for ConfigBuilder {
@@ -572,6 +584,8 @@ impl Default for ConfigBuilder {
             session_policy: Policy12::default(),
             middlebox_compatibility: false,
             record_version_policy: RecordVersionPolicy::Strict,
+            post_handshake_auth: false,
+            certificate_request: CertificateRequestPolicy::SendEmptyCertificate,
         }
     }
 }
@@ -692,6 +706,8 @@ impl ConfigBuilder {
             session_policy: self.session_policy,
             middlebox_compatibility: self.middlebox_compatibility,
             record_version_policy: self.record_version_policy,
+            post_handshake_auth: self.post_handshake_auth,
+            certificate_request: self.certificate_request,
         })
     }
 }
@@ -813,6 +829,7 @@ impl Config {
             allow_rsa_key_transport: self.allow_rsa_key_transport,
             require_extended_master_secret: self.ems == ExtendedMainSecret::Required,
             tls13_capable: self.ceiling >= ProtocolVersion::Tls13,
+            certificate_request: self.certificate_request,
         }
     }
 
@@ -904,6 +921,8 @@ pub struct Client<A: Authenticator> {
     now_ms: u64,
     /// Where this connection keeps what its handshake produced; `Some` only when resumption is active.
     store: Option<SessionStoreHandle>,
+    /// Credentials given before the first server message showed which engine continues.
+    credentials: Vec<ClientCredential>,
 }
 
 impl<A: Authenticator> fmt::Debug for Client<A> {
@@ -1053,7 +1072,7 @@ impl<A: Authenticator> Client<A> {
             // A non-empty session id (a cached TLS 1.2 session's) makes the TLS 1.3 handshake look like a TLS 1.2
             // resumption, so the dummy `ChangeCipherSpec` goes with it (RFC 9846 Appendix E.4, read).
             compatibility_mode: config.middlebox_compatibility || !hello_id.is_empty(),
-            certificate_request: tls13::CertificateRequestPolicy::SendEmptyCertificate,
+            certificate_request: config.certificate_request,
         };
         let resume = match (&store, config.server_name.as_deref()) {
             (Some(handle), Some(name)) => tls13::ResumeConfig {
@@ -1085,6 +1104,7 @@ impl<A: Authenticator> Client<A> {
             rng_failed,
             now_ms,
             store,
+            credentials: Vec::new(),
         })
     }
 
@@ -1098,6 +1118,9 @@ impl<A: Authenticator> Client<A> {
         let mut extensions = Vec::new();
         if config.sni_name().is_some() {
             extensions.push(ClientExtension::ServerName);
+        }
+        if config.post_handshake_auth {
+            extensions.push(ClientExtension::PostHandshakeAuth);
         }
         extensions.extend([
             ClientExtension::SupportedGroups,
@@ -1246,6 +1269,7 @@ impl<A: Authenticator> Client<A> {
             rng_failed,
             now_ms,
             store,
+            credentials: Vec::new(),
         })
     }
 
@@ -1506,7 +1530,41 @@ impl<A: Authenticator> Client<A> {
         }
     }
 
+    /// Gives the connection the credentials it may answer a CertificateRequest with, in order of preference (both
+    /// versions; see [`tls13::Handshake::set_client_credentials`] and [`tls12::Handshake::set_client_credentials`]
+    /// for how one is chosen). Call it right after the constructor and before the first server octets; a later call
+    /// replaces the list. For post-handshake authentication (TLS 1.3, [`ConfigBuilder::post_handshake_auth`]) the
+    /// credentials stay for the life of the connection.
+    pub fn set_client_credentials(&mut self, credentials: Vec<ClientCredential>) {
+        self.credentials = credentials;
+        if self.undecided.is_none() {
+            self.pass_credentials();
+        }
+    }
+
+    fn pass_credentials(&mut self) {
+        let credentials = core::mem::take(&mut self.credentials);
+        match &mut self.inner {
+            Inner::Tls13(c) => c.set_client_credentials(credentials),
+            Inner::Tls12(c) => c.set_client_credentials(credentials),
+            Inner::Failed => {}
+        }
+    }
+
+    /// The signature scheme of the client's most recent `CertificateVerify`, `None` while the client has sent none.
+    #[must_use]
+    pub fn client_signature_scheme(&self) -> Option<SignatureScheme> {
+        match &self.inner {
+            Inner::Tls13(c) => c.handshake().client_signature_scheme(),
+            Inner::Tls12(c) => c.client_signature_scheme(),
+            Inner::Failed => None,
+        }
+    }
+
     fn forward(&mut self, data: &[u8]) -> Result<()> {
+        if !self.credentials.is_empty() {
+            self.pass_credentials();
+        }
         let now = self.now_ms;
         let r = match &mut self.inner {
             Inner::Tls13(c) => c.handle_input_at(data, now),

@@ -50,7 +50,10 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::auth::SignatureScheme;
+use crate::auth::{
+    Authenticator, ClientAuth, ClientAuthConfig, ClientAuthMode, ProtocolVersion, SignatureScheme,
+    Verdict,
+};
 use crate::dtls_frag;
 use crate::error::{Alert, Error, Result};
 use crate::hash::{Digest, Hash};
@@ -113,6 +116,18 @@ pub trait Signer {
     fn sign(&mut self, scheme: SignatureScheme, content: &[u8]) -> Result<Vec<u8>>;
 }
 
+/// Every [`Signer`] signs for a client certificate as well: the same schemes and the same `sign` (the content is
+/// the handshake messages of RFC 5246 section 7.4.8 here, not a `ServerKeyExchange`).
+impl<T: Signer + ?Sized> crate::auth::ClientSigner for T {
+    fn schemes(&self) -> &[SignatureScheme] {
+        Signer::schemes(self)
+    }
+
+    fn sign(&mut self, scheme: SignatureScheme, content: &[u8]) -> Result<Vec<u8>> {
+        Signer::sign(self, scheme, content)
+    }
+}
+
 /// A certificate chain with the keys that go with it.
 pub struct Credential {
     /// The chain as sent, leaf first, one opaque DER string per entry. Never parsed here.
@@ -171,6 +186,10 @@ pub struct ServerConfig {
     /// The server also supports TLS 1.3: set the downgrade sentinel in `ServerHello.random` (RFC 9846 section
     /// 4.2.3). Default `false`.
     pub tls13_capable: bool,
+    /// Request a client certificate (RFC 5246 section 7.4.4). `None` (the default): never. Needs an Authenticator,
+    /// see [`ServerHandshake::with_client_authenticator`]; without one the handshake fails with `internal_error`
+    /// when the request is due.
+    pub client_auth: Option<ClientAuthConfig>,
 }
 
 impl ServerConfig {
@@ -195,6 +214,7 @@ impl ServerConfig {
             allow_rsa_key_transport: false,
             require_extended_master_secret: true,
             tls13_capable: false,
+            client_auth: None,
         }
     }
 
@@ -242,7 +262,11 @@ impl Drop for Secret {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
     WaitClientHello,
+    /// A `CertificateRequest` was sent: the client's Certificate is next.
+    WaitClientCertificate,
     WaitClientKeyExchange,
+    /// The client presented a certificate: its `CertificateVerify` follows the `ClientKeyExchange`.
+    WaitCertificateVerify,
     WaitChangeCipherSpec,
     WaitFinished,
     Established,
@@ -464,6 +488,7 @@ struct Policy {
 }
 
 /// The TLS 1.2 server handshake. See the module documentation.
+#[allow(clippy::struct_excessive_bools)] // independent protocol facts, each read separately
 pub struct ServerHandshake {
     state: State,
     credentials: Vec<Credential>,
@@ -490,6 +515,11 @@ pub struct ServerHandshake {
     issue_ticket: bool,
     new_session_id: Vec<u8>,
     used_session_id: Vec<u8>,
+    client_auth: Option<ClientAuthConfig>,
+    authenticator: Option<Box<dyn Authenticator + Send>>,
+    client_chain: Vec<Vec<u8>>,
+    client_scheme: Option<SignatureScheme>,
+    client_authenticated: bool,
 }
 
 /// What the engine needs to speak DTLS 1.2 instead of TLS 1.2 (see [`ServerHandshake::new_dtls`]).
@@ -528,6 +558,17 @@ impl ServerHandshake {
         }
         if config.cipher_suites.is_empty() {
             return Err(Error::Invalid("no cipher suite"));
+        }
+        if let Some(ca) = &config.client_auth {
+            let total: usize = ca.certificate_authorities.iter().map(|n| n.len() + 2).sum();
+            if ca.signature_algorithms.is_empty()
+                || ca.post_handshake_only
+                || ca.signature_algorithms.len() > 0x7ff0
+                || ca.certificate_authorities.iter().any(Vec::is_empty)
+                || total > 0xffff
+            {
+                return Err(Error::Invalid("client authentication request"));
+            }
         }
         let mut any_ecdhe = false;
         for s in &config.cipher_suites {
@@ -586,7 +627,111 @@ impl ServerHandshake {
             issue_ticket: false,
             new_session_id: Vec::new(),
             used_session_id: Vec::new(),
+            client_auth: config.client_auth,
+            authenticator: None,
+            client_chain: Vec::new(),
+            client_scheme: None,
+            client_authenticated: false,
         })
+    }
+
+    /// Gives the engine the Authenticator that judges a client's chain and `CertificateVerify`
+    /// ([`Authenticator::authenticate_client`]); needed when [`ServerConfig::client_auth`] is set.
+    #[must_use]
+    pub fn with_client_authenticator(mut self, auth: Box<dyn Authenticator + Send>) -> Self {
+        self.authenticator = Some(auth);
+        self
+    }
+
+    /// The client's chain exactly as the Authenticator saw it (opaque DER, leaf first); empty when the client
+    /// presented none.
+    #[must_use]
+    pub fn client_certificates(&self) -> &[Vec<u8>] {
+        &self.client_chain
+    }
+
+    /// True once the client's Certificate and `CertificateVerify` were accepted by the Authenticator.
+    #[must_use]
+    pub const fn client_authenticated(&self) -> bool {
+        self.client_authenticated
+    }
+
+    /// The scheme of the client's accepted `CertificateVerify`.
+    #[must_use]
+    pub const fn client_signature_scheme(&self) -> Option<SignatureScheme> {
+        self.client_scheme
+    }
+
+    /// The client's Certificate (RFC 5246 section 7.4.6): a chain, or none (`handshake_failure` under
+    /// [`ClientAuthMode::Required`], RFC 5246 section 7.4.6).
+    fn on_client_certificate(&mut self, body: &[u8]) -> Step<()> {
+        let mut r = Reader::new(body);
+        let mut list = dec(r.vec24())?;
+        dec(r.finish())?;
+        let mut chain = Vec::new();
+        while !list.is_empty() {
+            let c = dec(list.vec24())?.rest();
+            if c.is_empty() {
+                return fail(Alert::DecodeError, "empty certificate");
+            }
+            chain.push(c.to_vec());
+        }
+        if chain.is_empty()
+            && self
+                .client_auth
+                .as_ref()
+                .is_some_and(|a| a.mode == ClientAuthMode::Required)
+        {
+            return fail(Alert::HandshakeFailure, "the client sent no certificate");
+        }
+        self.client_chain = chain;
+        self.state = State::WaitClientKeyExchange;
+        Ok(())
+    }
+
+    /// The client's `CertificateVerify` (RFC 5246 section 7.4.8) over `content`, the handshake messages before it.
+    fn on_certificate_verify(&mut self, body: &[u8], content: &[u8]) -> Step<()> {
+        let mut r = Reader::new(body);
+        let scheme = dec(r.u16())?;
+        let signature = dec(r.vec16())?.rest();
+        dec(r.finish())?;
+        let listed = self
+            .client_auth
+            .as_ref()
+            .is_some_and(|a| a.signature_algorithms.iter().any(|s| s.0 == scheme));
+        if !listed {
+            return fail(
+                Alert::IllegalParameter,
+                "CertificateVerify scheme was not requested",
+            );
+        }
+        let Some(auth) = self.authenticator.as_mut() else {
+            return fail(Alert::InternalError, "no client authenticator");
+        };
+        let certificates: Vec<&[u8]> = self.client_chain.iter().map(Vec::as_slice).collect();
+        let verdict = auth.authenticate_client(&ClientAuth {
+            version: ProtocolVersion::Tls12,
+            server_name: self.client_server_name.as_deref(),
+            certificates,
+            scheme: SignatureScheme(scheme),
+            signed_content: content,
+            signature,
+        });
+        match verdict {
+            Verdict::Accept => {}
+            Verdict::Reject(alert) => {
+                return fail(alert, "the Authenticator rejected the client");
+            }
+            Verdict::Defer => {
+                return fail(
+                    Alert::InternalError,
+                    "a deferred client verdict is not supported",
+                );
+            }
+        }
+        self.client_scheme = Some(SignatureScheme(scheme));
+        self.client_authenticated = true;
+        Ok(())
     }
 
     /// Creates the engine in DTLS 1.2 mode (RFC 6347), as [`ServerHandshake::new`] otherwise.
@@ -1026,9 +1171,24 @@ impl ServerHandshake {
                 self.transcript.extend_from_slice(message);
                 self.on_client_hello(body)
             }
+            (State::WaitClientCertificate, handshake_type::CERTIFICATE) => {
+                self.transcript.extend_from_slice(message);
+                self.on_client_certificate(body)?;
+                Ok(Vec::new())
+            }
             (State::WaitClientKeyExchange, handshake_type::CLIENT_KEY_EXCHANGE) => {
                 self.transcript.extend_from_slice(message);
                 self.on_client_key_exchange(body)?;
+                Ok(Vec::new())
+            }
+            (State::WaitCertificateVerify, handshake_type::CERTIFICATE_VERIFY) => {
+                // The signature covers the messages before this one (RFC 5246 section 7.4.8).
+                let content = core::mem::take(&mut self.transcript);
+                let judged = self.on_certificate_verify(body, &content);
+                self.transcript = content;
+                judged?;
+                self.transcript.extend_from_slice(message);
+                self.after_certificate_verify()?;
                 Ok(Vec::new())
             }
             (State::WaitFinished, handshake_type::FINISHED) => {
@@ -1274,9 +1434,26 @@ impl ServerHandshake {
             let ske = self.server_key_exchange(choice.credential, group, scheme)?;
             out.push(self.record_msg(handshake_type::SERVER_KEY_EXCHANGE, &ske)?);
         }
+        if let Some(ca) = &self.client_auth {
+            if self.authenticator.is_none() {
+                return fail(Alert::InternalError, "no client authenticator");
+            }
+            // RFC 5246 section 7.4.4 (the RSA and ECDSA signing types of RFC 8422 section 5.5) and the schemes
+            // and CAs the caller configured.
+            let body = dec(msg::encode_certificate_request(&msg::CertificateRequest {
+                certificate_types: vec![msg::CERT_TYPE_RSA_SIGN, msg::CERT_TYPE_ECDSA_SIGN],
+                signature_algorithms: ca.signature_algorithms.iter().map(|s| s.0).collect(),
+                certificate_authorities: ca.certificate_authorities.clone(),
+            }))?;
+            out.push(self.record_msg(handshake_type::CERTIFICATE_REQUEST, &body)?);
+        }
         out.push(self.record_msg(handshake_type::SERVER_HELLO_DONE, &[])?);
+        self.state = if self.client_auth.is_some() {
+            State::WaitClientCertificate
+        } else {
+            State::WaitClientKeyExchange
+        };
         self.choice = Some((choice, ems));
-        self.state = State::WaitClientKeyExchange;
         Ok(out)
     }
 
@@ -1449,6 +1626,28 @@ impl ServerHandshake {
         self.expected_client_finished =
             finished_verify_data(prf, &master, true, &self.transcript).to_vec();
         ct::zeroize(&mut master);
+        // A client that presented a certificate proves its key next; its Finished then covers the
+        // CertificateVerify too (`after_certificate_verify` recomputes what is expected).
+        self.state = if self.client_chain.is_empty() {
+            State::WaitChangeCipherSpec
+        } else {
+            State::WaitCertificateVerify
+        };
+        Ok(())
+    }
+
+    /// After an accepted `CertificateVerify` (already in the transcript): the client's Finished is now expected over
+    /// the transcript including it.
+    fn after_certificate_verify(&mut self) -> Step<()> {
+        let Some((choice, _)) = &self.choice else {
+            return fail(Alert::InternalError, "no suite");
+        };
+        let Ok(mut master) = <[u8; 48]>::try_from(self.master.0.as_slice()) else {
+            return fail(Alert::InternalError, "no master secret");
+        };
+        self.expected_client_finished =
+            finished_verify_data(choice.params.prf, &master, true, &self.transcript).to_vec();
+        ct::zeroize(&mut master);
         self.state = State::WaitChangeCipherSpec;
         Ok(())
     }
@@ -1600,6 +1799,14 @@ impl Server {
     #[must_use]
     pub const fn handshake(&self) -> &ServerHandshake {
         &self.hs
+    }
+
+    /// Gives the engine the Authenticator for client certificates; see
+    /// [`ServerHandshake::with_client_authenticator`].
+    #[must_use]
+    pub fn with_client_authenticator(mut self, auth: Box<dyn Authenticator + Send>) -> Self {
+        self.hs = self.hs.with_client_authenticator(auth);
+        self
     }
 
     /// Switches on session resumption; see [`ServerHandshake::with_resumption`].
