@@ -209,6 +209,16 @@ fn set_len(mut der: Vec<u8>) -> Vec<u8> {
     der
 }
 
+/// A well-formed PKCS#8 Ed25519 key (RFC 8410: the private key is an OCTET STRING holding an OCTET STRING of 32).
+fn ed25519_pkcs8() -> Vec<u8> {
+    let mut der = vec![
+        0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04,
+        0x20,
+    ];
+    der.extend([7u8; 32]);
+    der
+}
+
 #[test]
 fn pkcs8_algorithm_mapping() {
     // The PKCS#8 walk is pemkit's; what is tested is the mapping of its answers: an EC key converts, another
@@ -238,8 +248,8 @@ fn pkcs8_algorithm_mapping() {
     ));
     // Ed25519 (1.3.101.112) is another algorithm.
     assert_eq!(
-        key::from_pkcs8_der(&build(0, &[0x2b, 0x65, 0x70], None)).unwrap_err(),
-        Error::Unsupported("private key algorithm other than RSA and EC")
+        key::from_pkcs8_der(&ed25519_pkcs8()).unwrap_err(),
+        Error::Unsupported("private key kind this adapter does not know")
     );
     // The algorithm's curve decides the scalar length: a P-256 scalar under a P-384 algorithm is refused.
     assert_eq!(
