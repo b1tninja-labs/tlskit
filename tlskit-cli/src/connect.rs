@@ -134,8 +134,11 @@ struct Ctx<'a> {
     wants_tickets: bool,
     connect_ms: f64,
     /// `--cert` and `--key`: the chain and the key text, turned into a credential for each connection.
-    client_cert: Option<(Vec<Vec<u8>>, String)>,
+    client_cert: Option<ClientCert>,
 }
+
+/// The chain (DER) and the key text of `--cert` and `--key`.
+type ClientCert = (Vec<Vec<u8>>, String);
 
 impl Ctx<'_> {
     fn credentials(&self) -> Result<Vec<tlskit::auth::ClientCredential>, Failure> {
@@ -149,7 +152,7 @@ impl Ctx<'_> {
 }
 
 /// Reads `--cert` and `--key`: both or neither.
-fn load_client_cert(args: &Args) -> Result<Option<(Vec<Vec<u8>>, String)>, Failure> {
+fn load_client_cert(args: &Args) -> Result<Option<ClientCert>, Failure> {
     let (cert, key) = (args.value("cert"), args.value("key"));
     let (Some(cert), Some(key)) = (cert, key) else {
         if cert.is_some() || key.is_some() {

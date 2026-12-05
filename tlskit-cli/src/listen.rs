@@ -169,7 +169,7 @@ fn signer12(key: PrivateKey) -> Box<dyn Signer12 + Send> {
 /// What the listener learned about the client's certificate, for the report.
 type SeenClient = std::sync::Arc<std::sync::Mutex<Option<String>>>;
 
-/// The Authenticator of the listener's client authentication: the CertificateVerify must verify under the leaf's own key
+/// The Authenticator of the listener's client authentication: the `CertificateVerify` must verify under the leaf's own key
 /// and, with pins, the leaf must match one. NO chain is validated (the lab peer has no trust store).
 struct ClientVerifier {
     pins: Vec<crate::trust::Pin>,

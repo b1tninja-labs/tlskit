@@ -2799,3 +2799,64 @@ fn tls13_a_resumed_handshake_has_no_certificate_request_even_when_one_is_configu
 fn dtls_client_authentication_not_implemented() {
     unimplemented!("the DTLS client answers a CertificateRequest with an empty Certificate");
 }
+
+// ---- tests added after the mutation pass (docs/notes/mutations-clientauth.md) -------------------------------------------------
+
+#[test]
+fn tls13_a_pkcs1_scheme_listed_in_the_request_is_still_not_used_in_a_certificate_verify() {
+    // A request that (wrongly) lists rsa_pkcs1_sha256 in `signature_algorithms`: the PKCS#1 signer fits the list but
+    // not 4.5.2, so the client declines instead of sending a CertificateVerify the server must refuse.
+    let signer = tlskit::signer::RsaPkcs1Signer::new(tls12_support::rsa_private());
+    let cred = ClientCredential::new(vec![vec![0x30, 0x00]], Box::new(signer));
+    let sigalgs = (13u16, tls13_peer::vec16(&[0x04, 0x01, 0x08, 0x04]));
+    let (c, r, answer) = scripted_with_request(vec![cred], &[sigalgs]);
+    r.unwrap();
+    assert_eq!(answer.iter().map(|m| m[0]).collect::<Vec<_>>(), [11, 20]);
+    assert_eq!(c.client_signature_scheme(), None);
+}
+
+#[test]
+fn a_server_without_an_authenticator_refuses_at_the_client_hello_not_later() {
+    let auth = Auth::new();
+    let scfg = ServerConfig13 {
+        certificate_chain: tls13_peer::fake_chain(),
+        client_auth: required(),
+        ..ServerConfig13::default()
+    };
+    let sinputs = ServerInputs::from_random(&mut *rng(42), &scfg.groups).unwrap();
+    let mut s = tlskit::tls13::ServerHandshake::new(scfg, sinputs, EcdsaSigner::p256(server_key()))
+        .unwrap();
+    let cfg = client_config(false);
+    let inputs = ClientInputs::from_random(&mut *rng(41), &cfg.key_share_groups, false).unwrap();
+    let mut c = Handshake::new(cfg, inputs, auth).unwrap();
+    let ch = only_messages(drain_client(&mut c)).remove(0);
+    assert_eq!(alert_err(s.handle_message(&ch)), Alert::InternalError);
+    assert!(
+        only_messages(drain_server(&mut s))
+            .iter()
+            .all(|m| m[0] != 13 && m[0] != 11),
+        "no request and no certificate went out"
+    );
+    // TLS 1.2: the same at the ClientHello.
+    let mut cfg = ServerConfig12::new(vec![Credential::ecdhe(
+        tls13_peer::fake_chain(),
+        Box::new(EcdsaSigner::p256(server_key())),
+    )]);
+    cfg.client_auth = required();
+    let mut s = Server12Hs::new(cfg, rng12(1)).unwrap();
+    let (_, ch) = Client12::new(Config12::default(), rng12(2)).unwrap();
+    assert!(s.handle_handshake(&ch).is_err());
+    assert_eq!(s.take_alert(), Some(Alert::InternalError));
+}
+
+#[test]
+fn tls12_the_abort_policy_is_not_consulted_when_a_credential_fits() {
+    let auth = Auth::new();
+    let mut b = v12();
+    b.certificate_request = CertificateRequestPolicy::Abort(Alert::AccessDenied);
+    let mut client = facade(b, &auth, vec![ec_credential()]);
+    let mut server = server12(&auth, required());
+    let o = pump(&mut client, &mut server);
+    assert!(o.client.is_none() && o.server.is_none(), "{o:?}");
+    assert!(server.handshake().client_authenticated());
+}

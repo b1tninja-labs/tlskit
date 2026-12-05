@@ -523,8 +523,11 @@ fn main() -> tlskit::Result<()> {
 * **No I/O.** No sockets, no threads, no async runtime, no timers.
 * **No randomness source and no clock.** Both are supplied by the caller (section 2).
 * **No 0-RTT.** `early_data` is neither offered nor accepted.
-* **No client certificates.** A `CertificateRequest` is answered with an empty `Certificate` (or an abort, by policy in
-  `tls13::Config::certificate_request`); post-handshake authentication is not offered.
+* **Client certificates are the caller's.** Give the client `ClientCredential`s (`Client::set_client_credentials`: the chain as
+  DER and a signer, no certificate is parsed) and it answers a `CertificateRequest` with a Certificate and a CertificateVerify in
+  TLS 1.3 and TLS 1.2; with no credential that fits, it sends an empty `Certificate` (or aborts, by `ConfigBuilder::certificate_request`).
+  `ConfigBuilder::post_handshake_auth` offers TLS 1.3 post-handshake authentication. The test-peer servers request and judge
+  client certificates through `Authenticator::authenticate_client` (`docs/notes/clientauth.md`).
 * **No renegotiation**, no compression, no TLS 1.0 or 1.1 (an owner decision, not an oversight: RFC 8996 forbids
   negotiating them; the `ROADMAP.md` row `Legacy TLS 1.0 and 1.1` records the question), no finite-field Diffie-Hellman, and RSA key transport only
   behind an explicit flag.

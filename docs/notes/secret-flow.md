@@ -557,7 +557,7 @@ see a new `==` on a secret in an `engine` file.
 | `src/tls13_keys.rs` | engine | - | 0 |
 | `src/tls13_msg.rs` | public | - | 0 |
 | `src/tls13_resume.rs` | engine | - | 0 |
-| `src/tls13_server.rs` | engine | - | 2 |
+| `src/tls13_server.rs` | engine | - | 3 |
 | `src/tls13_server_resume.rs` | engine | - | 0 |
 | `src/weier.rs` | secret | 27 | 0 |
 | `src/wire.rs` | public | - | 0 |

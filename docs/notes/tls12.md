@@ -64,7 +64,8 @@ not answered. After a closure alert further input is ignored.
   the scheme must be one the client offered and of the right family for the suite (ECDSA/EdDSA schemes for
   ECDHE_ECDSA, RSA schemes for ECDHE_RSA); the all-zero X25519 shared secret is refused. These alert choices
   (`illegal_parameter`) are mine; RFC 8422 section 5.11 says only "abort the handshake".
-* **Client certificate request.** A CertificateRequest is parsed for structure and answered with an empty Certificate
+* **Client certificate request.** (Superseded by `docs/notes/clientauth.md`: the engine now answers from the caller's credentials and
+  sends an empty Certificate only when none fits.) A CertificateRequest is parsed for structure and answered with an empty Certificate
   (RFC 5246 section 7.2/7.4.2 text read: the client may send no certificate). No client authentication is offered.
 * **NewSessionTicket** is refused as `unexpected_message`: the engine never offers `session_ticket`, so a conforming
   server cannot send it. The brief said "tolerated"; RFC 5077 (obsoleted by RFC 9846) was **not read**, so this is

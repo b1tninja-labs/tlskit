@@ -92,3 +92,19 @@ checks of agreement with another implementation; none is run by `cargo test` and
 The round-two matrix of `docs/notes/interop.md` is a one-off run against OpenSSL 3.5.6, Python 3.14.3 `ssl`, SChannel through .NET Framework
 `SslStream` and curl; none of it runs under `cargo test`. The exporter and key-log comparisons used an independent Python HKDF/PRF derivation
 (`hmac`/`hashlib`), validated first against `openssl s_client -keymatexport`.
+
+## Client certificate fixtures and interop (OpenSSL, oracle; `docs/notes/clientauth.md`)
+
+`tests/data/clientauth/client-ec.crt.pem`, `client-ec.pk8.pem`, `client-rsa.crt.pem` and `client-rsa.pk8.pem` were produced once on
+2026-12-05 with Git's `C:\Program Files\Git\usr\bin\openssl.exe` (OpenSSL 3.5.6, 7 Apr 2026), outside the repository, and pasted in as
+data. They are throwaway: self-signed, ten years, `keyUsage=digitalSignature`, `extendedKeyUsage=clientAuth`, subjects
+`CN=tlskit-client-ec` (P-256) and `CN=tlskit-client-rsa` (RSA 2048). Commands (abridged): `openssl req -x509 -newkey ec -pkeyopt
+ec_paramgen_curve:P-256 -nodes -keyout ec.key -out ec.crt -subj /CN=tlskit-client-ec -days 3650 -addext keyUsage=digitalSignature -addext
+extendedKeyUsage=clientAuth` and the same with `-newkey rsa:2048`. SHA-256 of the files: `client-ec.crt.pem`
+`9014e0badd6d503d8bc139889fd64858f495941d1004467e30e3983c416f906a`, `client-ec.pk8.pem`
+`ec71f4b04fe8e2c3752b6d64f514d8f122254783347c115c72f7e090acff3327`, `client-rsa.crt.pem`
+`c30830c78083bc8aa00f5c49d3d9632f12f38f6da9bf8df55cdf5a5b0592f9f7`, `client-rsa.pk8.pem`
+`069eb96ed3357aff8b9e26be1ace57276106bed5ea5d1d5a6afee58b8061ffb3`. The only test that reads them is
+`tlskit-cli/tests/commands::connect_with_a_client_certificate`, which pins the leaf and lets the `tlskit` binary talk to its own
+listener; nothing runs OpenSSL at test time. The interop runs that used them (`s_server -Verify`, `s_client -cert`, post-handshake
+authentication with the `c` console command) are tabulated in `docs/notes/clientauth.md`; no captured byte of any of them is a test vector.

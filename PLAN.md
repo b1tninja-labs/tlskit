@@ -45,8 +45,8 @@ parses no X.509 and does not verify a certificate's signature; the caller does, 
 - Session resumption, the keying material exporter, and the typed `Alert`.
 - Server roles after the clients, first as the test peer for the loopback rows.
 - **Not built by default:** finite-field Diffie-Hellman for TLS 1.2 (never; RFC 10015 deprecates it) and RSA key transport (refused unless the caller sets an explicit flag; D9),
-  renegotiation, compression, 0-RTT (D5), TLS 1.0 and 1.1 (RFC 8996), client certificates until the Authenticator
-  shape is settled, any X.509 parsing, any I/O.
+  renegotiation, compression, 0-RTT (D5), TLS 1.0 and 1.1 (RFC 8996), any X.509 parsing, any I/O. (Client certificates were
+  built on 2026-12-05 with caller-supplied credentials: `docs/notes/clientauth.md`.)
 
 **RSA encryption.** RSAES-OAEP does not belong here. RSAES-PKCS1-v1_5 exists only for the flagged TLS 1.2 RSA key
 exchange (D9, refused by default; RFC 10015 deprecates it): the client *encrypts* the pre-master secret, and the TLS 1.2

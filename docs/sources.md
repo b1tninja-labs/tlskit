@@ -339,3 +339,13 @@ RFC 9846 conformance matrix (`compliance`, 2026-12-05), through `rfc_info`, `rfc
 `view=normative` (every paragraph that has a BCP 14 keyword), the plain text of §9.2, Appendix B.3.1.3, B.3.1.4, D and E.1, and the errata list (one verified, eid 9040 on 
 Appendix E.2, applied). Not read: the plain text of §4.1 to §8 outside the paragraphs above (the earlier `review13` pass read §4.3, §4.5.2 and §7), RFC 7250, RFC 6066, 
 RFC 6960, RFC 7919, RFC 9963. The matrix is `docs/compliance/rfc9846.tsv`; `docs/notes/compliance-rfc9846.md` has the details.
+
+## Client certificate authentication (branch `clientauth`, 2026-12-05; `docs/notes/clientauth.md`)
+
+Through `rfc_info`, `rfc_errata` and `rfc_read`: RFC 9846 (PROPOSED STANDARD, current) section 4.3.4 (L1968-1999), 4.3.5 (L2000-2053), 4.3.6
+(L2054-2066), 4.4.2 (L2673-2721), 4.5 and Table 2 (L2722-2783), 4.5.1 to 4.5.1.3 (L2783-3009), 4.5.2 (L3010-3108), 4.5.3 (L3109-3169), 4.7.2
+(L3315-3341); RFC 5246 (OBSOLETE, superseded by RFC 8446 and RFC 9846, whose text is still the only TLS 1.2 wire text) section 7.4.4 (L2981-3087),
+7.4.6 (L3110-3207), 7.4.8 (L3484-3540) and erratum 2865 (verified, applied); RFC 8422 (OBSOLETE, obsoleted by RFC 9846) section 5.5 (L1107-1158,
+`ecdsa_sign(64)`) and 5.6 (L1159-1209): RFC 9846 does not restate the code point, so the only source is an obsolete document; RFC 6066 section 8
+(L765-877, `CertificateStatus`) with its errata (4817, editorial); RFC 8448 section 6 (client authentication; errata 5645 and 5720 read, neither
+changes a value used). Not read: RFC 5246 sections 7.3 and 7.4.1.4.1, RFC 6960, RFC 6347 for this change, RFC 7250, RFC 8773.
