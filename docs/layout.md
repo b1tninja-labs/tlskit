@@ -50,7 +50,7 @@ engine. `ct` and `error` are used by everything. The front end `tls` sits over `
 ## Tests
 
 `tests/<module>.rs` for each module (same name), with support code in `tests/common`, `tests/ec_support`,
-`tests/facade_support`, `tests/tls12_support` and `tests/tls12_resume_support`. Cross-cutting files:
+`tests/facade_support`, `tests/tls12_support`, `tests/tls12_resume_support` and `tests/cache_support` (the shared server caches behind a `Mutex`). Cross-cutting files:
 `tests/traces.rs` (RFC 8448 byte for byte), `tests/apigaps.rs` (the consumer-gap rows), `tests/loopback.rs` (the crate's own client and server roles over
 in-memory queues; stubs until its rows land), `tests/robustness.rs` (mutation sweeps), `tests/fuzz_sweep.rs` (randomised fuzz-style sweeps), `tests/noleak.rs` (no secret in
 `Debug`, `Display` or an `Error`), `tests/rdp_needs.rs` (the M9 rows), `tests/roadmap_rows.rs`

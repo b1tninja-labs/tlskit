@@ -83,22 +83,19 @@ fn the_record_layers_and_signers_are_send() {
     assert_send::<tlskit::resume::MemorySessionStore>();
 }
 
-/// The server engines are not `Send` yet: `tls12_server::{Server, ServerHandshake}` and `dtls_server::Server` hold a
-/// `Resumption12` whose `SessionCache12` is an `Rc<RefCell<VecDeque<..>>>` handle shared by every connection of one
-/// server, and `tls13_server::{Server, ServerHandshake}` hold a `Resumption13` whose `TicketLedger` is the same shape.
-/// A cache shared between connections on different threads needs a lock, and the `no_std` core has none (`Mutex` is
-/// `std`; an `UnsafeCell` spin lock is `unsafe`, which the core forbids). The remedy is the one the facade's session
-/// store took (`tls::SharedSessionStore`: the caller supplies the lock), an owner decision recorded in ROADMAP.md.
+/// The server engines are `Send`: `tls12_server::{Server, ServerHandshake}` and `dtls_server::Server` hold a
+/// `Resumption12` whose `SessionCache12` is a handle over a lock the caller supplies (`SharedCache12`), and
+/// `tls13_server::{Server, ServerHandshake}` hold a `Resumption13` whose `TicketLedger` is the same shape
+/// (`SharedLedger`); the `no_std` core has no lock of its own (docs/notes/send.md).
 #[test]
-#[ignore = "not implemented: the shared resumption caches (SessionCache12, TicketLedger) are Rc<RefCell<..>> handles and the no_std core has no lock; see the ROADMAP row"]
 fn the_server_engines_are_send() {
-    // assert_send::<tlskit::tls12_server::Server>();
-    // assert_send::<tlskit::tls12_server::ServerHandshake>();
-    // assert_send::<tlskit::tls12_server_resume::SessionCache12>();
-    // assert_send::<tlskit::tls12_server_resume::Resumption12>();
-    // assert_send::<tlskit::tls13_server::Server<tlskit::signer::EcdsaSigner>>();
-    // assert_send::<tlskit::tls13_server::ServerHandshake<tlskit::signer::EcdsaSigner>>();
-    // assert_send::<tlskit::tls13_server_resume::TicketLedger>();
-    // assert_send::<tlskit::tls13_server_resume::Resumption13>();
-    // assert_send::<tlskit::dtls_server::Server>();
+    assert_send::<tlskit::tls12_server::Server>();
+    assert_send::<tlskit::tls12_server::ServerHandshake>();
+    assert_send::<tlskit::tls12_server_resume::SessionCache12>();
+    assert_send::<tlskit::tls12_server_resume::Resumption12>();
+    assert_send::<tlskit::tls13_server::Server<tlskit::signer::EcdsaSigner>>();
+    assert_send::<tlskit::tls13_server::ServerHandshake<tlskit::signer::EcdsaSigner>>();
+    assert_send::<tlskit::tls13_server_resume::TicketLedger>();
+    assert_send::<tlskit::tls13_server_resume::Resumption13>();
+    assert_send::<tlskit::dtls_server::Server>();
 }

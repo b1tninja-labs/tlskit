@@ -10,6 +10,7 @@
     clippy::format_collect
 )]
 
+mod cache_support;
 mod common;
 mod tls12_resume_support;
 mod tls12_support;
@@ -388,7 +389,7 @@ fn resuming_hello(sid: &[u8]) -> Vec<u8> {
 #[test]
 fn a_resumed_server_hello_carries_the_downgrade_sentinel() {
     for tls13 in [true, false] {
-        let cache = SessionCache12::new(4);
+        let cache = cache_support::cache12(4);
         cache.insert(&[1; 32], &[9; 48], 0xc02b, true, NOW, Some(NAME));
         let mut s = cached_server(tls13, &cache);
         let outs = s.handle_handshake(&resuming_hello(&[1; 32])).unwrap();
@@ -402,7 +403,7 @@ fn a_resumed_server_hello_carries_the_downgrade_sentinel() {
 /// Kills `s_fs_suite_offered`: a session is not resumed when the client's hello no longer lists its suite.
 #[test]
 fn a_session_whose_suite_the_client_dropped_is_not_resumed() {
-    let cache = SessionCache12::new(4);
+    let cache = cache_support::cache12(4);
     cache.insert(&[1; 32], &[9; 48], 0xc02b, true, NOW, None);
     for (suites, resumed) in [
         (vec![Suite::ECDHE_ECDSA_AES_128_GCM_SHA256], true),

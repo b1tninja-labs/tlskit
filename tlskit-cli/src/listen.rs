@@ -19,6 +19,7 @@ use tlskit::tls13_server_resume::{Resumption13, TicketKey, TicketLedger};
 use tlskit_io::clock::MonotonicClock;
 use tlskit_io::engine::StreamEngine;
 use tlskit_io::random;
+use tlskit_io::store::{LockedCache12, LockedLedger};
 use tlskit_io::tcp::TcpDriver;
 use tlskit_pki::key::PrivateKey;
 
@@ -303,8 +304,8 @@ fn run_inner(args: &Args, out: &Out) -> Result<i32, (i32, String)> {
             tlskit_io::os::fill_random(&mut k).map_err(|e| (exit::IO, format!("{e}")))?;
             k
         },
-        cache: SessionCache12::new(64),
-        ledger: TicketLedger::new(256),
+        cache: LockedCache12::new(64).handle(),
+        ledger: LockedLedger::new(256).handle(),
     };
     let _ = &setup.cert_text;
     let timeout = Duration::from_secs(timeout_secs(args).map_err(usage)?);

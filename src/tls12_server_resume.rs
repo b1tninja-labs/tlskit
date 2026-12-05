@@ -31,10 +31,9 @@
 #![allow(clippy::doc_markdown)]
 
 use alloc::collections::VecDeque;
-use alloc::rc::Rc;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::cell::RefCell;
 use core::fmt;
 
 use crate::ct;
@@ -47,12 +46,30 @@ use crate::wire::{Reader, Writer};
 const CONTEXT12: &[u8] = b"tlskit tls12 ticket v1";
 const RECORD_VERSION: u8 = 2;
 
-/// The session id cache shared by the connections of one server (a cheap-to-clone handle).
-#[derive(Clone)]
-pub struct SessionCache12 {
-    entries: Rc<RefCell<VecDeque<Entry>>>,
+/// The sessions of a [`SessionCache12`]: a bounded queue the caller's lock protects. Build one with
+/// [`CacheState12::new`], put it behind a lock and implement [`SharedCache12`] over that lock (`tlskit-io` has
+/// `LockedCache12`).
+pub struct CacheState12 {
+    entries: VecDeque<Entry>,
     capacity: usize,
 }
+
+/// The lock around a [`CacheState12`], supplied by the caller.
+///
+/// The crate is `no_std` and holds no lock, so a server that is `Send` reaches the cache its connections share through
+/// this trait: implement it over a `Mutex` (`tlskit-io` has `LockedCache12`) or over any other exclusive access. A
+/// call of [`SharedCache12::with`] runs `f` **exactly once** with the state, waiting for the lock if need be (the
+/// critical section is a few comparisons and no call into the caller's code). An implementation that cannot run `f`
+/// makes lookups find nothing and inserts do nothing, which is a full handshake: never a wrong resumption.
+pub trait SharedCache12: Send + Sync {
+    /// Runs `f` once with exclusive access to the state.
+    fn with(&self, f: &mut dyn FnMut(&mut CacheState12));
+}
+
+/// The session id cache shared by the connections of one server: a cheap-to-clone, `Send + Sync` handle over a
+/// [`SharedCache12`] the caller supplies. Every connection of one server is given a clone.
+#[derive(Clone)]
+pub struct SessionCache12(Arc<dyn SharedCache12>);
 
 struct Entry {
     id: Vec<u8>,
@@ -69,12 +86,12 @@ impl Drop for Entry {
     }
 }
 
-impl SessionCache12 {
-    /// An empty cache holding up to `capacity` sessions (at least one); the oldest is evicted first.
+impl CacheState12 {
+    /// An empty state holding up to `capacity` sessions (at least one); the oldest is evicted first.
     #[must_use]
     pub fn new(capacity: usize) -> Self {
         Self {
-            entries: Rc::default(),
+            entries: VecDeque::new(),
             capacity: capacity.max(1),
         }
     }
@@ -82,19 +99,88 @@ impl SessionCache12 {
     /// How many sessions are cached.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.entries.borrow().len()
+        self.entries.len()
     }
 
     /// True when nothing is cached.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.entries.borrow().is_empty()
+        self.entries.is_empty()
     }
 
     /// True when a session with this id is cached.
     #[must_use]
     pub fn contains(&self, id: &[u8]) -> bool {
-        self.entries.borrow().iter().any(|e| e.id == id)
+        self.entries.iter().any(|e| e.id == id)
+    }
+
+    fn insert(&mut self, entry: Entry) {
+        self.entries.retain(|e| e.id != entry.id);
+        if self.entries.len() >= self.capacity {
+            self.entries.pop_front();
+        }
+        self.entries.push_back(entry);
+    }
+
+    fn get(&self, id: &[u8]) -> Option<Found> {
+        let e = self.entries.iter().find(|e| e.id == id)?;
+        Some(Found {
+            master: e.master,
+            suite: e.suite,
+            ems: e.ems,
+            created_ms: e.created_ms,
+            by_ticket: false,
+            server_name: e.server_name.clone(),
+        })
+    }
+
+    fn remove(&mut self, id: &[u8]) {
+        self.entries.retain(|e| e.id != id);
+    }
+}
+
+impl SessionCache12 {
+    /// A cache over the caller's lock, which the handle then owns. Use [`SessionCache12::shared`] to keep access to
+    /// it. The capacity is the one the [`CacheState12`] inside the lock was built with.
+    #[must_use]
+    pub fn new(lock: impl SharedCache12 + 'static) -> Self {
+        Self(Arc::new(lock))
+    }
+
+    /// A cache over a lock the caller also holds (a clone of the same `Arc`), say to look inside it.
+    #[must_use]
+    pub fn shared(lock: Arc<dyn SharedCache12>) -> Self {
+        Self(lock)
+    }
+
+    /// Runs `f` on the state, or `None` when the lock implementation did not run it.
+    fn run<R>(&self, f: impl FnOnce(&mut CacheState12) -> R) -> Option<R> {
+        let mut f = Some(f);
+        let mut out = None;
+        self.0.with(&mut |state| {
+            if let Some(f) = f.take() {
+                out = Some(f(state));
+            }
+        });
+        out
+    }
+
+    /// How many sessions are cached.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.run(|s| s.len()).unwrap_or(0)
+    }
+
+    /// True when nothing is cached.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.run(|s| s.is_empty()).unwrap_or(true)
+    }
+
+    /// True when a session with this id is cached.
+    #[must_use]
+    pub fn contains(&self, id: &[u8]) -> bool {
+        self.run(|s| s.contains(id)).unwrap_or(false)
     }
 
     /// Adds a session, replacing one with the same id and evicting the oldest when full. The engine calls this
@@ -114,36 +200,33 @@ impl SessionCache12 {
         now_ms: u64,
         server_name: Option<&str>,
     ) {
-        let mut v = self.entries.borrow_mut();
-        v.retain(|e| e.id != id);
-        if v.len() >= self.capacity {
-            v.pop_front();
-        }
-        v.push_back(Entry {
+        let entry = Entry {
             id: id.to_vec(),
             master: *master,
             suite,
             ems,
             created_ms: now_ms,
             server_name: server_name.map(String::from),
-        });
+        };
+        self.run(|s| s.insert(entry));
     }
 
     pub(crate) fn get(&self, id: &[u8]) -> Option<Found> {
-        let v = self.entries.borrow();
-        let e = v.iter().find(|e| e.id == id)?;
-        Some(Found {
-            master: e.master,
-            suite: e.suite,
-            ems: e.ems,
-            created_ms: e.created_ms,
-            by_ticket: false,
-            server_name: e.server_name.clone(),
-        })
+        self.run(|s| s.get(id)).flatten()
     }
 
     pub(crate) fn remove(&self, id: &[u8]) {
-        self.entries.borrow_mut().retain(|e| e.id != id);
+        self.run(|s| s.remove(id));
+    }
+}
+
+impl fmt::Debug for CacheState12 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "CacheState12({} sessions, secrets redacted)",
+            self.entries.len()
+        )
     }
 }
 
@@ -339,6 +422,21 @@ impl Found {
 mod tests {
     use super::*;
 
+    extern crate std;
+
+    /// The caller's lock, as a test supplies it.
+    struct Locked(std::sync::Mutex<CacheState12>);
+
+    impl SharedCache12 for Locked {
+        fn with(&self, f: &mut dyn FnMut(&mut CacheState12)) {
+            f(&mut self.0.lock().unwrap());
+        }
+    }
+
+    fn cache(capacity: usize) -> SessionCache12 {
+        SessionCache12::new(Locked(std::sync::Mutex::new(CacheState12::new(capacity))))
+    }
+
     struct Counter(u8);
 
     impl Random for Counter {
@@ -352,7 +450,7 @@ mod tests {
 
     #[test]
     fn the_cache_replaces_by_id_and_evicts_the_oldest() {
-        let c = SessionCache12::new(3);
+        let c = cache(3);
         c.insert(b"a", &[1; 48], 0xc02b, true, 10, None);
         c.insert(b"b", &[2; 48], 0xc02b, false, 20, None);
         c.insert(b"a", &[3; 48], 0xc02c, true, 30, None);
@@ -438,7 +536,7 @@ mod tests {
         assert!(r.find(Some(&bad), b"").is_none());
         assert!(Resumption12::default().find(Some(ticket), b"").is_none());
         // A presented ticket decides: a valid id in the cache is not used behind a ticket that does not open.
-        let cache = SessionCache12::new(2);
+        let cache = cache(2);
         cache.insert(b"id", &[9; 48], 0xc02b, true, 1_000, None);
         let with_cache = Resumption12 {
             cache: Some(cache),
