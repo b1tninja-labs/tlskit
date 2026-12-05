@@ -39,3 +39,22 @@ Run with `cargo test --test tls13_server --test compliance_rfc9846 --test client
 | the client reads a CertificateRequest's list as `signature_algorithms` | `client_auth::tls13_the_signature_algorithms_cert_of_the_request_ranks_the_credentials` |
 | the client has no fallback chain | `client_auth::tls13_the_signature_algorithms_cert_of_the_request_ranks_the_credentials` |
 | the facade does not add the `SignatureAlgorithmsCert` entry to its extension list | `tls_facade::the_facade_sends_signature_algorithms_cert_only_when_the_lists_differ` |
+
+## B8: certificate status (`src/tls13.rs`, `src/tls13_server.rs`, `src/auth.rs`, `src/tls13_client.rs`)
+
+Run with `cargo test --test compliance_rfc9846 --test review13 --test tls13_server`.
+
+| Mutant | Killed by |
+|---|---|
+| the client's `status_request` body is wrong (one octet short) | `compliance_rfc9846::certificate_status_not_implemented` |
+| the server staples to a client that did not ask | `compliance_rfc9846::certificate_status_not_implemented` |
+| the server staples on the second entry instead of the first | `compliance_rfc9846::certificate_status_not_implemented` |
+| the server writes the wrong status type | `compliance_rfc9846::certificate_status_not_implemented` |
+| the server accepts a request with an empty ResponderID | `compliance_rfc9846::certificate_status_not_implemented` |
+| the client does not call `on_certificate_status` | `compliance_rfc9846::certificate_status_not_implemented`, `review13::client_certificate_status_rules` |
+| the client sends `bad_certificate` for a refusal instead of the Authenticator's alert | `compliance_rfc9846::certificate_status_not_implemented` |
+| the client accepts an empty OCSPResponse | `review13::client_certificate_status_rules` |
+| the client accepts a status type other than ocsp | `review13::client_certificate_status_rules` |
+| the client ignores trailing octets after the response | `review13::client_certificate_status_rules` |
+| the client reports the event before the Authenticator has accepted | `review13::client_certificate_status_rules` is not enough: `compliance_rfc9846::certificate_status_not_implemented` (the refusal case has no event) |
+| the credential's OCSP length is not validated | `compliance_rfc9846::certificate_status_not_implemented` |

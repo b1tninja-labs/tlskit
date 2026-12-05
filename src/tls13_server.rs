@@ -210,6 +210,10 @@ pub struct ServerCredential<S> {
     /// (4.5.1.2 paragraph 8) and never to one signed with SHA-1 the client did not advertise. Empty: not stated, the
     /// chain always fits.
     pub chain_signature_schemes: Vec<SignatureScheme>,
+    /// A complete DER OCSP response for the leaf, stapled in the `status_request` extension of the leaf's
+    /// CertificateEntry for a client that asked for one (RFC 9846 section 4.5.1.1, RFC 6066 section 8: the body is a
+    /// `CertificateStatus`). Never parsed here; the caller keeps it fresh. `None`: nothing is stapled.
+    pub ocsp_response: Option<Vec<u8>>,
 }
 
 impl<S: Signer> ServerCredential<S> {
@@ -221,7 +225,15 @@ impl<S: Signer> ServerCredential<S> {
             signer,
             server_names: Vec::new(),
             chain_signature_schemes: Vec::new(),
+            ocsp_response: None,
         }
+    }
+
+    /// Sets [`ServerCredential::ocsp_response`].
+    #[must_use]
+    pub fn with_ocsp_response(mut self, response: Vec<u8>) -> Self {
+        self.ocsp_response = Some(response);
+        self
     }
 
     /// Sets [`ServerCredential::chain_signature_schemes`].
@@ -260,6 +272,8 @@ pub struct CredentialRequest {
     /// The client's `signature_algorithms_cert` (RFC 9846 section 4.3.3), when it sent one: the schemes it can verify
     /// in the signatures of certificates.
     pub signature_algorithms_cert: Option<Vec<SignatureScheme>>,
+    /// The client asked for an OCSP response (`status_request` with status type `ocsp`, RFC 6066 section 8).
+    pub status_request: bool,
     /// What this server does with a name no credential serves ([`ServerConfig::unrecognized_name`]); [`NameSelector`]
     /// applies it only when every credential is named and none matches.
     pub unrecognized_name: UnrecognizedNamePolicy,
@@ -286,6 +300,8 @@ pub struct CredentialInfo<'a> {
     pub scheme: SignatureScheme,
     /// [`ServerCredential::chain_signature_schemes`].
     pub chain_signature_schemes: &'a [SignatureScheme],
+    /// [`ServerCredential::ocsp_response`] is set.
+    pub has_ocsp_response: bool,
 }
 
 /// A selector's answer.
@@ -656,6 +672,8 @@ struct Hello {
     sigalgs: Option<Vec<u16>>,
     /// The client's `signature_algorithms_cert`, when it sent one.
     sigalgs_cert: Option<Vec<u16>>,
+    /// The client sent `status_request` with the status type `ocsp`.
+    status_ocsp: bool,
     shares: Vec<(u16, Vec<u8>)>,
     server_name: Option<String>,
     alpn: Vec<Vec<u8>>,
@@ -798,6 +816,10 @@ fn parse_hello(body: &[u8]) -> Result<Hello> {
     let sigalgs_cert = find(&exts, ext::SIGNATURE_ALGORITHMS_CERT)
         .map(u16_list)
         .transpose()?;
+    let status_ocsp = match find(&exts, ext::STATUS_REQUEST) {
+        None => false,
+        Some(d) => parse_status_request(d)?,
+    };
     let groups = grp.map(u16_list).transpose()?.unwrap_or_default();
     let mut shares: Vec<(u16, Vec<u8>)> = Vec::new();
     if let Some(ks) = ks {
@@ -886,12 +908,32 @@ fn parse_hello(body: &[u8]) -> Result<Hello> {
         groups,
         sigalgs,
         sigalgs_cert,
+        status_ocsp,
         shares,
         server_name,
         alpn,
         early_data,
         cookie,
     })
+}
+
+/// RFC 6066 section 8: a `CertificateStatusRequest`. `true` for the type `ocsp` (1), whose `OCSPStatusRequest` is a list of
+/// `ResponderID<1..2^16-1>` and the request extensions, both of which this server reads and ignores; a status type it
+/// does not know is not an error and is not answered (`false`).
+fn parse_status_request(data: &[u8]) -> Result<bool> {
+    let mut r = Reader::new(data);
+    if r.u8()? != 1 {
+        return Ok(false);
+    }
+    let mut ids = r.vec16()?;
+    while !ids.is_empty() {
+        if ids.vec16()?.rest().is_empty() {
+            return Err(Error::Invalid("empty ResponderID"));
+        }
+    }
+    r.vec16()?;
+    r.finish()?;
+    Ok(true)
 }
 
 /// RFC 6066, section 3: a list of `(name_type, name)`; one `host_name` at most.
@@ -934,6 +976,8 @@ pub struct ServerHandshake<S: Signer> {
     credential_name_used: bool,
     /// The client's `server_name` is acknowledged in EncryptedExtensions.
     name_used: bool,
+    /// The client asked for an OCSP response.
+    status_requested: bool,
     state: State,
     out: VecDeque<Action>,
     random: [u8; 32],
@@ -1102,6 +1146,7 @@ impl<S: Signer> ServerHandshake<S> {
             credential_chosen: false,
             credential_name_used: true,
             name_used: false,
+            status_requested: false,
             state: State::WaitClientHello,
             out: VecDeque::new(),
             ephemerals,
@@ -1773,6 +1818,12 @@ impl<S: Signer> ServerHandshake<S> {
         if c.server_names.iter().any(String::is_empty) {
             return Err(Error::Invalid("empty server name"));
         }
+        if c.ocsp_response
+            .as_ref()
+            .is_some_and(|o| o.is_empty() || o.len() >= 1 << 24)
+        {
+            return Err(Error::Invalid("OCSP response length"));
+        }
         Ok(())
     }
 
@@ -1891,6 +1942,12 @@ impl<S: Signer> ServerHandshake<S> {
     #[must_use]
     pub fn signer(&self) -> &S {
         &self.credentials[self.chosen].signer
+    }
+
+    /// Whether the client asked for an OCSP response (`status_request`, RFC 6066 section 8) in its ClientHello.
+    #[must_use]
+    pub fn status_request_offered(&self) -> bool {
+        self.status_requested
     }
 
     /// The index of the credential in use among those given to [`ServerHandshake::new_with_credentials`] (0 for
@@ -2096,6 +2153,7 @@ impl<S: Signer> ServerHandshake<S> {
                     .sigalgs_cert
                     .as_ref()
                     .map(|l| l.iter().map(|s| SignatureScheme(*s)).collect()),
+                status_request: h.status_ocsp,
                 unrecognized_name: self.cfg.unrecognized_name,
             };
             let infos: Vec<CredentialInfo<'_>> = self
@@ -2105,6 +2163,7 @@ impl<S: Signer> ServerHandshake<S> {
                     server_names: &c.server_names,
                     scheme: c.signer.scheme(),
                     chain_signature_schemes: &c.chain_signature_schemes,
+                    has_ocsp_response: c.ocsp_response.is_some(),
                 })
                 .collect();
             let choice = selector.select(&request, &infos).map_err(alert)?;
@@ -2151,6 +2210,7 @@ impl<S: Signer> ServerHandshake<S> {
         }
         self.server_name.clone_from(&h.server_name);
         self.name_used = name_used && self.credential_name_used;
+        self.status_requested = h.status_ocsp;
         Ok(())
     }
 
@@ -2572,13 +2632,33 @@ impl<S: Signer> ServerHandshake<S> {
         if !self.credential_chosen {
             return Err(alert(Alert::InternalError));
         }
+        // 4.5.1.1: the OCSP response goes in the `status_request` extension of the leaf's entry, as a
+        // CertificateStatus (RFC 6066 section 8: ocsp(1) and `OCSPResponse<1..2^24-1>`), and only for a client that
+        // asked (4.3 paragraph 9: no response without a request).
+        let ocsp = if self.status_requested {
+            self.credentials[self.chosen].ocsp_response.as_deref()
+        } else {
+            None
+        };
         cert.vec24(|list| {
-            for c in &self.credentials[self.chosen].chain {
+            for (n, c) in self.credentials[self.chosen].chain.iter().enumerate() {
                 list.vec24(|w| {
                     w.bytes(c);
                     Ok(())
                 })?;
-                list.vec16(|_| Ok(()))?;
+                list.vec16(|w| {
+                    if let (0, Some(resp)) = (n, ocsp) {
+                        w.u16(ext::STATUS_REQUEST);
+                        w.vec16(|s| {
+                            s.u8(1);
+                            s.vec24(|o| {
+                                o.bytes(resp);
+                                Ok(())
+                            })
+                        })?;
+                    }
+                    Ok(())
+                })?;
             }
             Ok(())
         })?;

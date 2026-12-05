@@ -90,6 +90,15 @@ pub enum Event {
     TruncatedClose,
     /// A fatal alert was queued for the peer, by a local failure or by `Client::abort_with_alert`.
     AlertSent(Alert),
+    /// The server stapled an OCSP response to the certificate at `entry` of its chain (RFC 9846 section 4.5.1.1) and
+    /// the Authenticator accepted it ([`crate::auth::Authenticator::on_certificate_status`]). It comes before
+    /// [`Event::HandshakeComplete`]. `response` is the complete DER `OCSPResponse`, never parsed by this crate.
+    CertificateStatus {
+        /// The index in the chain of the certificate the response is for (0 is the leaf).
+        entry: usize,
+        /// The OCSP response.
+        response: Vec<u8>,
+    },
 }
 
 impl core::fmt::Debug for Event {
@@ -103,6 +112,11 @@ impl core::fmt::Debug for Event {
             Self::AuthenticationNeeded => f.write_str("AuthenticationNeeded"),
             Self::TruncatedClose => f.write_str("TruncatedClose"),
             Self::AlertSent(a) => f.debug_tuple("AlertSent").field(a).finish(),
+            Self::CertificateStatus { entry, response } => write!(
+                f,
+                "CertificateStatus {{ entry: {entry}, response: {} octets }}",
+                response.len()
+            ),
         }
     }
 }
@@ -651,6 +665,10 @@ impl<A: Authenticator> Client<A> {
 
     /// Carries out the engine's actions in order.
     fn pump(&mut self) -> Result<()> {
+        for (entry, response) in self.hs.take_status_events() {
+            self.events
+                .push_back(Event::CertificateStatus { entry, response });
+        }
         while let Some(action) = self.hs.poll() {
             match action {
                 Action::SendHandshake { message, .. } => {

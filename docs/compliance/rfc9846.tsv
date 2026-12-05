@@ -187,7 +187,7 @@ id	level	role	requirement	status	test	note
 4.5.1-p6-s1	SHALL	server	A server Certificate has a zero-length certificate_request_context.	ok	review13::server_server_hello_and_flight_shape; review13::client_certificate_rules	
 4.5.1-p6-s2	MUST	client	A client Certificate echoes the context of the request it answers.	ok	review13::client_certificate_request_rules_and_the_answer	
 4.5.1-p6-s3	MUST	both	Extensions in a Certificate correspond to ClientHello or CertificateRequest extensions.	ok	review13::client_certificate_rules; audit_tls13::every_extension_of_the_table_is_judged_in_every_server_message	
-4.5.1-p6-s4	SHOULD	both	An extension for the whole chain is placed on the first entry.	na	-	No Certificate extension (status_request, SCT) is sent; B8
+4.5.1-p6-s4	SHOULD	both	An extension for the whole chain is placed on the first entry.	ok	compliance_rfc9846::certificate_status_not_implemented	The only Certificate extension the server sends (the OCSP status) goes on the first entry; a client accepts it on any entry
 4.5.1-p7-s1	MUST	both	The sender's certificate is the first CertificateEntry.	ok	review13::server_server_hello_and_flight_shape; tls13::certificate_message_checks	ServerAuth.certificates is leaf first
 4.5.1-p7-s2	SHOULD	both	Each following certificate certifies the one before it.	na	-	The chain is the caller's (D8)
 4.5.1-p7-s3	MAY	both	A trust-anchor certificate may be omitted.	na	-	The chain is the caller's (D8)
@@ -195,7 +195,7 @@ id	level	role	requirement	status	test	note
 4.5.1-p9-s1	MUST	both	With the RawPublicKey type negotiated the list holds at most one SPKI entry.	open	compliance_rfc9846::raw_public_key_not_implemented	B5
 4.5.1-p10-s1	MUST NOT	both	The OpenPGP certificate type is not used with TLS 1.3.	ok	review13::client_encrypted_extensions_rules	Certificate-type extensions are never offered, so any answer is unsolicited
 4.5.1-p11-s1	MUST	server	The server's certificate_list is non-empty.	ok	review13::server_server_hello_and_flight_shape; review13::client_certificate_rules	
-4.5.1.1-p1-s1	MUST	server	The status_request body in a certificate entry is a CertificateStatus structure.	open	compliance_rfc9846::certificate_status_not_implemented	B8 (OCSP stapling is not offered or sent)
+4.5.1.1-p1-s1	MUST	server	The status_request body in a certificate entry is a CertificateStatus structure.	ok	compliance_rfc9846::certificate_status_not_implemented; review13::client_certificate_status_rules	B8 built 2026-12-05 for TLS 1.3 (ServerCredential::ocsp_response, ClientExtension::StatusRequest); the TLS 1.2 CertificateStatus message is a separate open ROADMAP row
 4.5.1.1-p2-s1	MUST NOT	server	A TLS 1.3 server does not act on status_request_v2 and never sends it.	ok	review13::server_client_hello_version_and_mandatory_extensions; audit_tls13::every_extension_of_the_table_is_judged_in_every_server_message	Unknown extensions are ignored
 4.5.1.1-p2-s2	MUST	server	A TLS 1.3 server processes a ClientHello that contains status_request_v2.	ok	review13::server_client_hello_version_and_mandatory_extensions	
 4.5.1.1-p3-s1	MAY	server	A server may ask for an OCSP response with an empty status_request in CertificateRequest.	na	-	The server's request carries no status_request: it does not ask clients for OCSP responses (optional)

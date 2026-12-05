@@ -9,7 +9,9 @@
 #![allow(
     clippy::doc_markdown,
     clippy::too_many_lines,
-    clippy::many_single_char_names
+    clippy::many_single_char_names,
+    clippy::type_complexity,
+    clippy::assert_is_empty
 )]
 
 use tlskit::auth::{Authenticator, ServerAuth, SignatureScheme, Verdict};
@@ -628,6 +630,12 @@ fn signature_algorithms_cert_is_not_interpreted() {
 }
 
 #[test]
+#[ignore = "not implemented: the TLS 1.2 CertificateStatus handshake message (RFC 6066 section 8) in the TLS 1.2 engines; ROADMAP row M12 certificate status in TLS 1.2"]
+fn tls12_certificate_status_message_not_implemented() {
+    unimplemented!("the TLS 1.2 engines neither offer status_request nor answer it");
+}
+
+#[test]
 #[ignore = "not implemented: a server that sends supported_groups from its configuration and certificate_authorities in a ClientHello; ROADMAP row M12 small optional extensions"]
 fn server_supported_groups_and_certificate_authorities_not_implemented() {
     unimplemented!(
@@ -635,10 +643,213 @@ fn server_supported_groups_and_certificate_authorities_not_implemented() {
     );
 }
 
+/// Records what the engine hands to `on_certificate_status` and answers as told.
+#[derive(Default)]
+struct Stapled {
+    seen: Vec<(
+        tlskit::auth::ProtocolVersion,
+        Option<String>,
+        usize,
+        usize,
+        u8,
+        Vec<u8>,
+    )>,
+    reject: Option<Alert>,
+}
+
+impl Authenticator for Stapled {
+    fn authenticate_server(&mut self, _: &ServerAuth<'_>) -> Verdict {
+        Verdict::Accept
+    }
+    fn on_certificate_status(&mut self, s: &tlskit::auth::CertificateStatus<'_>) -> Verdict {
+        self.seen.push((
+            s.version,
+            s.server_name.map(str::to_owned),
+            s.certificates.len(),
+            s.entry,
+            s.status_type,
+            s.response.to_vec(),
+        ));
+        self.reject.map_or(Verdict::Accept, Verdict::Reject)
+    }
+}
+
+/// RFC 9846 4.5.1.1 and RFC 6066 section 8 (backlog B8, built 2026-12-05; the stub of this row is filled in here): a
+/// client that offers `status_request` gets the server's OCSP response in the leaf's CertificateEntry as a
+/// `CertificateStatus`, hands it to `Authenticator::on_certificate_status`, reports it as an event before the
+/// handshake completes, and aborts with `bad_certificate_status_response` (113) when the Authenticator refuses it; a
+/// server staples only for a client that asked and only what it was given; malformed requests are `decode_error`.
 #[test]
-#[ignore = "not implemented: OCSP stapling (status_request in a CertificateEntry) in both roles; ROADMAP row M12 certificate status"]
 fn certificate_status_not_implemented() {
-    unimplemented!("status_request is never offered and an answer is unsupported_extension");
+    use tlskit::auth::ProtocolVersion;
+    use tlskit::tls13::{Event, ServerCredential};
+    let ocsp = vec![0x30, 0x03, 0x0a, 0x01, 0x00];
+    let server = |staple: Option<Vec<u8>>| {
+        let mut cred = ServerCredential::new(vec![vec![1, 2, 3, 4]], Stub);
+        cred.ocsp_response = staple;
+        Server::new_with_credentials(
+            ServerConfig {
+                cipher_suites: vec![CipherSuite::AES_128_GCM_SHA256],
+                groups: vec![NamedGroup::X25519],
+                ..ServerConfig::default()
+            },
+            ServerInputs {
+                random: [0x5a; 32],
+                x25519_secret: Some([0x21; 32]),
+                p256_secret: Some([0x22; 32]),
+                p384_secret: Some([0x23; 48]),
+            },
+            tlskit::tls13::ExtraSecrets::default(),
+            vec![cred],
+        )
+        .unwrap()
+    };
+    let client = |ext: Option<ClientExtension>, reject: Option<Alert>| {
+        let mut cfg = config();
+        cfg.extensions.extend(ext);
+        Client::new(
+            cfg,
+            inputs(),
+            Stapled {
+                reject,
+                ..Stapled::default()
+            },
+        )
+        .unwrap()
+    };
+    let go = |c: &mut Client<Stapled>, s: &mut Server<Stub>| -> Result<(), Error> {
+        for _ in 0..30 {
+            let (co, so) = (c.take_output(), s.take_output());
+            if co.is_empty() && so.is_empty() {
+                break;
+            }
+            s.handle_input(&co)?;
+            c.handle_input(&so)?;
+        }
+        Ok(())
+    };
+    let events =
+        |c: &mut Client<Stapled>| std::iter::from_fn(|| c.poll_event()).collect::<Vec<_>>();
+    // The request on the wire: status_type ocsp, no responder IDs, no request extensions.
+    let hello = client(Some(ClientExtension::StatusRequest), None).take_output();
+    assert!(hello_extensions(&hello).contains(&(5, vec![1, 0, 0, 0, 0])));
+    assert!(
+        hello_extensions(&client(None, None).take_output())
+            .iter()
+            .all(|(t, _)| *t != 5)
+    );
+    // Asked and stapled: the Authenticator and the event see the response, before the handshake completes.
+    let (mut c, mut s) = (
+        client(Some(ClientExtension::StatusRequest), None),
+        server(Some(ocsp.clone())),
+    );
+    go(&mut c, &mut s).unwrap();
+    assert!(c.is_connected() && s.is_connected() && s.handshake().status_request_offered());
+    assert_eq!(c.handshake().certificate_status(), &[(0, ocsp.clone())]);
+    assert_eq!(
+        c.handshake().authenticator().seen,
+        [(
+            ProtocolVersion::Tls13,
+            Some(NAME.to_owned()),
+            1,
+            0,
+            1,
+            ocsp.clone()
+        )]
+    );
+    assert_eq!(
+        events(&mut c),
+        [
+            Event::CertificateStatus {
+                entry: 0,
+                response: ocsp.clone()
+            },
+            Event::HandshakeComplete
+        ]
+    );
+    // Asked, nothing to staple: no response, no call, a handshake as before.
+    let (mut c, mut s) = (
+        client(Some(ClientExtension::StatusRequest), None),
+        server(None),
+    );
+    go(&mut c, &mut s).unwrap();
+    assert!(c.is_connected() && c.handshake().certificate_status().is_empty());
+    assert!(c.handshake().authenticator().seen.is_empty());
+    // Not asked: nothing is stapled even when the server has a response (an unsolicited one would be
+    // unsupported_extension, 4.3 paragraph 9, so the handshake completing proves none was sent).
+    let (mut c, mut s) = (client(None, None), server(Some(ocsp.clone())));
+    go(&mut c, &mut s).unwrap();
+    assert!(c.is_connected() && c.handshake().certificate_status().is_empty());
+    assert!(!s.handshake().status_request_offered());
+    // The Authenticator refuses the response: bad_certificate_status_response, no handshake.
+    let (mut c, mut s) = (
+        client(
+            Some(ClientExtension::StatusRequest),
+            Some(Alert::BadCertificateStatusResponse),
+        ),
+        server(Some(ocsp.clone())),
+    );
+    assert_eq!(
+        go(&mut c, &mut s),
+        Err(Error::Alert(Alert::BadCertificateStatusResponse))
+    );
+    assert!(!c.is_connected());
+    let ev = events(&mut c);
+    assert!(
+        ev.contains(&Event::AlertSent(Alert::BadCertificateStatusResponse)),
+        "{ev:?}"
+    );
+    assert!(!ev.contains(&Event::HandshakeComplete));
+    // A server refuses a malformed request (decode_error) and ignores a status type it does not know.
+    let raw = |body: &[u8]| {
+        let mut c = client(
+            Some(ClientExtension::Raw {
+                typ: 5,
+                data: body.to_vec(),
+            }),
+            None,
+        );
+        let mut s = server(Some(ocsp.clone()));
+        let r = go(&mut c, &mut s);
+        (r, c)
+    };
+    for bad in [
+        &[1u8, 0, 2, 0, 0, 0, 0][..],
+        &[1, 0, 0, 0, 0, 9],
+        &[1, 0, 0, 0],
+        &[1],
+        &[],
+    ] {
+        assert_eq!(raw(bad).0, Err(Error::Alert(Alert::DecodeError)), "{bad:?}");
+    }
+    let (r, c) = raw(&[2, 9, 9]);
+    assert!(
+        r.is_ok() && c.handshake().certificate_status().is_empty(),
+        "an unknown status type is not answered"
+    );
+    let (r, c) = raw(&[1, 0, 3, 0, 1, 0x41, 0, 0]);
+    assert!(r.is_ok());
+    assert_eq!(
+        c.handshake().certificate_status(),
+        &[(0, ocsp.clone())],
+        "with a responder ID"
+    );
+    // A response must be non-empty and below 2^24 octets.
+    let bad = ServerCredential::new(vec![vec![1]], Stub).with_ocsp_response(vec![]);
+    assert!(matches!(
+        Server::new_with_credentials(
+            ServerConfig::default(),
+            ServerInputs {
+                random: [0x5a; 32],
+                x25519_secret: Some([0x21; 32]),
+                p256_secret: Some([0x22; 32]),
+                p384_secret: Some([0x23; 48]),
+            },
+            tlskit::tls13::ExtraSecrets::default(),
+            vec![bad],
+        ),
+        Err(Error::Invalid("OCSP response length"))
+    ));
 }
 
 /// RFC 9846 9.2 (backlog B10, built 2026-12-05; the stub of this row is filled in here): a server MAY require

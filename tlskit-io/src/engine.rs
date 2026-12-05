@@ -88,6 +88,9 @@ fn from13(e: tls13::Event) -> Event {
         tls13::Event::AuthenticationNeeded => Event::AuthenticationNeeded,
         tls13::Event::TruncatedClose => Event::TruncatedClose,
         tls13::Event::AlertSent(a) => Event::AlertSent(a),
+        tls13::Event::CertificateStatus { entry, response } => {
+            Event::CertificateStatus { entry, response }
+        }
     }
 }
 

@@ -57,3 +57,25 @@ Decisions:
   it (an odd length or an empty list is `decode_error`) and ranks its credentials by it.
 * TLS 1.2: the combined client's ClientHello carries the extension (a server may ignore it, the TLS 1.2 rows are RFC 5246 text); the TLS 1.2 engines do
   not read it, row 4.3.3-p2-s1 stays `partial`.
+
+## B8: certificate status (OCSP stapling) in TLS 1.3
+
+Read: RFC 9846 4.5.1 and 4.5.1.1 (L2783-3009: the CertificateEntry extensions, "Extensions in the Certificate message from the server MUST correspond to
+ones from the ClientHello"; the body of the server's `status_request` MUST be a CertificateStatus; `status_request_v2` is deprecated and a TLS 1.3 server
+MUST NOT act on it or send it, which the engines already satisfy by never reading or writing it), 4.3 paragraph 9 (no response to a request that was never
+made: `unsupported_extension`); RFC 6066 8 (L765-877: `CertificateStatusRequest`, `OCSPStatusRequest`, `CertificateStatus` with `OCSPResponse<1..2^24-1>`,
+paragraph 17: a client that requested and received a response MUST check it and abort with `bad_certificate_status_response(113)` when it is not
+satisfactory) and 9 (the alert). RFC 6066 errata 4817 (editorial, `ResponderIDs`) read. RFC 6961 is OBSOLETE (obsoleted by RFC 8446 and 9846) and was not read
+beyond `rfc_info`; RFC 6960 (how an OCSP response is interpreted) was not read: nothing here parses a response.
+
+Decisions:
+
+* The hook is `Authenticator::on_certificate_status(&CertificateStatus) -> Verdict`, called per stapled response between decoding the Certificate and the
+  CertificateVerify. **The default accepts**, as the owner asked (a hook that rejected by default would make `status_request` unusable until overridden); the
+  documentation says so and says what a caller that asks for stapling must do. An accepted response is also an event (`tls13::Event::CertificateStatus`,
+  `tls::Event::CertificateStatus`) and an accessor (`Handshake::certificate_status`). `Verdict::Defer` is not offered here: it is `internal_error`.
+* The facade offers the extension only in the TLS 1.3 ClientHello (`ConfigBuilder::request_certificate_status`); the TLS 1.2 `CertificateStatus` message (RFC 6066 8,
+  handshake type of section 2, not read for this change) is not built: a separate open ROADMAP row.
+* The server answers only an `ocsp` request; a request of another status type is not an error and gets no response (the extension body is not
+  interpreted past the type). The responder ID list and the request extensions of an `ocsp` request are read for their shape and ignored: the caller supplies
+  the response it has.

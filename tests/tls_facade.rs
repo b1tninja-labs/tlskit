@@ -77,6 +77,59 @@ fn the_facade_sends_signature_algorithms_cert_only_when_the_lists_differ() {
     assert_eq!(order[at + 1], 50, "right after signature_algorithms");
 }
 
+/// RFC 9846 4.5.1.1 (B8): the facade asks for stapling only when configured, and a stapled OCSP response reaches the
+/// caller as an event before the handshake completes, whichever engine carried it.
+#[test]
+fn the_facade_asks_for_certificate_status_and_reports_the_response() {
+    use tlskit::signer::EcdsaSigner;
+    use tlskit::tls13::{Server, ServerConfig, ServerCredential, ServerInputs};
+    let ask = |on: bool| {
+        let mut b = named("example.test");
+        b.request_certificate_status = on;
+        let c = client(b.build().unwrap(), 1);
+        (c, on)
+    };
+    let (mut c, _) = ask(false);
+    assert_eq!(ext_of(&hello_of(&c.take_output()), 5), None);
+    let (mut c, _) = ask(true);
+    let first = c.take_output();
+    assert_eq!(ext_of(&hello_of(&first), 5), Some(vec![1, 0, 0, 0, 0]));
+    // Against the crate's TLS 1.3 server with a response to staple.
+    let ocsp = vec![0x30, 0x03, 0x0a, 0x01, 0x00];
+    let cfg = ServerConfig {
+        cipher_suites: vec![tlskit::tls13::CipherSuite::AES_128_GCM_SHA256],
+        ..ServerConfig::default()
+    };
+    let inputs = ServerInputs::from_random(&mut *rng(5), &cfg.groups).unwrap();
+    let cred = ServerCredential::new(
+        common::tls13_peer::fake_chain(),
+        EcdsaSigner::p256(common::tls13_peer::signing_key()),
+    )
+    .with_ocsp_response(ocsp.clone());
+    let mut s = Server::new_with_credentials(
+        cfg,
+        inputs,
+        tlskit::tls13::ExtraSecrets::default(),
+        vec![cred],
+    )
+    .unwrap();
+    s.handle_input(&first).unwrap();
+    c.handle_input(&s.take_output()).unwrap();
+    s.handle_input(&c.take_output()).unwrap();
+    assert!(c.is_established());
+    let events: Vec<Event> = std::iter::from_fn(|| c.poll_event()).collect();
+    assert_eq!(
+        events,
+        [
+            Event::CertificateStatus {
+                entry: 0,
+                response: ocsp
+            },
+            Event::HandshakeComplete
+        ]
+    );
+}
+
 #[test]
 fn tls13_server_gets_tls13() {
     for chunk in [usize::MAX, 1] {

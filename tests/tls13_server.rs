@@ -2835,6 +2835,8 @@ fn named_client(name: &str, schemes: &[u16], kind: Kind) -> Client<VerifyAuth> {
     let mut cfg = client_cfg(0x1301, &[0x001d]);
     cfg.server_name = Some(name.into());
     cfg.signature_algorithms = schemes.to_vec();
+    // Every client of this section asks for an OCSP response; no credential here has one to staple.
+    cfg.extensions.push(ClientExtension::StatusRequest);
     Client::new(cfg, client_inputs(&[]), verifier(kind)).expect("client")
 }
 
@@ -3010,6 +3012,7 @@ fn a_caller_hook_chooses_the_credential_and_its_failures_are_fatal() {
                 .unwrap()
                 .push((request.clone(), candidates.len()));
             assert_eq!(candidates[0].server_names, ["a.test".to_owned()]);
+            assert!(!candidates[0].has_ocsp_response);
             assert_eq!(
                 candidates[1].scheme,
                 SignatureScheme::ECDSA_SECP384R1_SHA384
@@ -3051,6 +3054,7 @@ fn a_caller_hook_chooses_the_credential_and_its_failures_are_fatal() {
             ]
         );
         assert_eq!(*n, 3);
+        assert!(req.status_request, "the client asked for an OCSP response");
     }
     // Its alert is the connection's alert; an index out of range is an internal error.
     for (answer, want) in [

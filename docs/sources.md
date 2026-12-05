@@ -441,3 +441,4 @@ paragraphs 7 and 8: a server MAY require `server_name`), 4.5.1 and 4.5.1.1 to 4.
 errata 3283 and 4817 verified, neither changes a rule used) section 3 (L292-412, paragraph 7: the unrecognised name, paragraph 13: the empty
 acknowledgement) and section 8 (L765-877) and 9 (L878-934). Not read for this step: RFC 6066 sections 4 to 7.
 B6: RFC 9846 4.3.3 (L1799-1967, paragraphs 1, 2, 6 to 10) and 4.5.1.2 (inside L2783-3009: paragraphs 7 to 11, certificate selection), 4.3.4 not re-read.
+B8: RFC 9846 4.5.1 and 4.5.1.1 (L2783-3009), RFC 6066 8 and 9 (L765-934) and the verified errata 3283 and 4817; RFC 6961 (OBSOLETE, status only) and RFC 6960 not read.

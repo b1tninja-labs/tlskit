@@ -147,11 +147,49 @@ pub enum Verdict {
     Defer,
 }
 
+/// A certificate status the server stapled to its Certificate (RFC 9846 section 4.5.1.1, RFC 6066 section 8, read): an
+/// OCSP response for one certificate of the chain, as the opaque octets that came in the `status_request` extension of
+/// the `CertificateEntry`. The crate parses no OCSP response (the certificate path library does); the caller judges it
+/// against `certificates` and the time.
+#[derive(Clone, Debug)]
+pub struct CertificateStatus<'a> {
+    /// The protocol version of the handshake (only TLS 1.3 staples through a `CertificateEntry`).
+    pub version: ProtocolVersion,
+    /// The name the caller asked to connect to, when it gave one.
+    pub server_name: Option<&'a str>,
+    /// The certificate chain exactly as sent, leaf first. The `CertificateVerify` has not been checked yet.
+    pub certificates: Vec<&'a [u8]>,
+    /// The index in `certificates` of the entry that carried the status; 0 is the leaf.
+    pub entry: usize,
+    /// The `CertificateStatusType`: 1, `ocsp`.
+    pub status_type: u8,
+    /// The complete DER `OCSPResponse`, as sent (never empty).
+    pub response: &'a [u8],
+}
+
 /// The caller's trust decision for a server. Implemented by the caller; the crate never supplies a default.
 pub trait Authenticator {
     /// Judges the server's certificate chain and its signature. Called once per handshake, after the engine has
     /// decoded the messages and before any application data is accepted.
     fn authenticate_server(&mut self, auth: &ServerAuth<'_>) -> Verdict;
+
+    /// Judges a certificate status the server stapled (an OCSP response in the `status_request` extension of a
+    /// `CertificateEntry`), for a client that asked for one ([`crate::tls13::ClientExtension::StatusRequest`]). It is
+    /// called once per stapled response, in the order of the chain, when the Certificate message has been decoded and
+    /// before `CertificateVerify` and [`Authenticator::authenticate_server`]. RFC 6066 section 8 says a client that
+    /// receives an OCSP response MUST check it and abort with `bad_certificate_status_response` when it is not
+    /// satisfactory: return `Verdict::Reject(Alert::BadCertificateStatusResponse)`. [`Verdict::Defer`] is not available
+    /// here (the engine treats it as `internal_error`). An accepted response is also reported as an event
+    /// (`tls13::Event::CertificateStatus`).
+    ///
+    /// **The default accepts**, because the crate cannot judge an OCSP response itself and a default that rejected
+    /// would make every client that asks for stapling unusable until it overrides the method; an Authenticator of a
+    /// client that sends `status_request` therefore has to implement this method (or read the events) or the stapled
+    /// response is never examined. A client that never asks is never called.
+    fn on_certificate_status(&mut self, status: &CertificateStatus<'_>) -> Verdict {
+        let _ = status;
+        Verdict::Accept
+    }
 
     /// Judges the certificate chain and the `CertificateVerify` signature of a client that answered a server's
     /// request for client authentication (RFC 9846 sections 4.4.2 and 4.5.2, RFC 5246 sections 7.4.4 to 7.4.8). Only

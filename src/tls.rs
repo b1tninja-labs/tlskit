@@ -552,6 +552,7 @@ pub struct Config {
     record_version_policy: RecordVersionPolicy,
     legacy_tls: LegacyTls,
     post_handshake_auth: bool,
+    certificate_status: bool,
     certificate_request: CertificateRequestPolicy,
     fallback_scsv: bool,
     legacy_ems: ExtendedMainSecret,
@@ -614,6 +615,12 @@ pub struct ConfigBuilder {
     /// request a client certificate after the handshake (section 4.7.2). Off by default; it has an effect only with
     /// credentials ([`Client::set_client_credentials`]) and a TLS 1.3 ceiling.
     pub post_handshake_auth: bool,
+    /// Ask the server to staple an OCSP response (`status_request`, RFC 6066 section 8) in the TLS 1.3 ClientHello. A
+    /// response that arrives goes to [`Authenticator::on_certificate_status`] (whose default accepts: an Authenticator
+    /// that asks for stapling has to judge it) and is reported as [`Event::CertificateStatus`]; the crate parses no
+    /// OCSP response. Off by default. A TLS 1.2 server is not asked: the TLS 1.2 `CertificateStatus` message is not
+    /// built.
+    pub request_certificate_status: bool,
     /// What to do with a server's CertificateRequest when no credential of [`Client::set_client_credentials`] fits
     /// it: an empty Certificate (the default) or an alert. Both versions.
     pub certificate_request: CertificateRequestPolicy,
@@ -659,6 +666,7 @@ impl Default for ConfigBuilder {
             record_version_policy: RecordVersionPolicy::Strict,
             legacy_tls: LegacyTls::Refused,
             post_handshake_auth: false,
+            request_certificate_status: false,
             certificate_request: CertificateRequestPolicy::SendEmptyCertificate,
             fallback_scsv: false,
             legacy_extended_main_secret: ExtendedMainSecret::Required,
@@ -849,6 +857,7 @@ impl ConfigBuilder {
             record_version_policy: self.record_version_policy,
             legacy_tls: self.legacy_tls,
             post_handshake_auth: self.post_handshake_auth,
+            certificate_status: self.request_certificate_status,
             certificate_request: self.certificate_request,
             fallback_scsv: self.fallback_scsv,
             legacy_ems: self.legacy_extended_main_secret,
@@ -1070,6 +1079,15 @@ pub enum Event {
     ApplicationData(Vec<u8>),
     /// The server's `close_notify`: no more data will arrive.
     PeerClosed,
+    /// TLS 1.3 only: the server stapled an OCSP response to the certificate at `entry` of its chain and the
+    /// Authenticator accepted it ([`Authenticator::on_certificate_status`]); requested with
+    /// [`ConfigBuilder::request_certificate_status`]. It comes before [`Event::HandshakeComplete`].
+    CertificateStatus {
+        /// The index in the chain of the certificate the response is for (0 is the leaf).
+        entry: usize,
+        /// The complete DER `OCSPResponse`; the crate does not parse it.
+        response: Vec<u8>,
+    },
     /// The server sent a fatal alert (reported by the TLS 1.3 engine; the TLS 1.2 engine reports it only as the error
     /// of [`Client::handle_input`]).
     AlertReceived(Alert),
@@ -1094,6 +1112,11 @@ impl fmt::Debug for Event {
             Self::HandshakeComplete => f.write_str("HandshakeComplete"),
             Self::ApplicationData(d) => write!(f, "ApplicationData({} octets)", d.len()),
             Self::PeerClosed => f.write_str("PeerClosed"),
+            Self::CertificateStatus { entry, response } => write!(
+                f,
+                "CertificateStatus {{ entry: {entry}, response: {} octets }}",
+                response.len()
+            ),
             Self::AlertReceived(a) => f.debug_tuple("AlertReceived").field(a).finish(),
             Self::AuthenticationNeeded => f.write_str("AuthenticationNeeded"),
             Self::TruncatedClose => f.write_str("TruncatedClose"),
@@ -1380,6 +1403,9 @@ impl<A: Authenticator> Client<A> {
         ]);
         if config.signature_schemes_cert.is_some() {
             extensions.push(ClientExtension::SignatureAlgorithmsCert);
+        }
+        if config.certificate_status {
+            extensions.push(ClientExtension::StatusRequest);
         }
         extensions.push(ClientExtension::Cookie);
         // Always listed, with or without a session store: a server issues tickets only to a client that lists a PSK
@@ -1771,6 +1797,9 @@ impl<A: Authenticator> Client<A> {
                 tls13::Event::AuthenticationNeeded => Event::AuthenticationNeeded,
                 tls13::Event::TruncatedClose => Event::TruncatedClose,
                 tls13::Event::AlertSent(a) => Event::AlertSent(a),
+                tls13::Event::CertificateStatus { entry, response } => {
+                    Event::CertificateStatus { entry, response }
+                }
             }),
             Inner::Tls12(c) => c.poll_event().map(|e| match e {
                 tls12::Event::HandshakeComplete => Event::HandshakeComplete,

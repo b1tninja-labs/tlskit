@@ -57,8 +57,8 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use crate::auth::{
-    Authenticator, ClientCredential, ProtocolVersion, ServerAuth, SignatureScheme, Verdict,
-    select_credential,
+    Authenticator, CertificateStatus, ClientCredential, ProtocolVersion, ServerAuth,
+    SignatureScheme, Verdict, select_credential,
 };
 use crate::ct;
 use crate::error::{Alert, Error, Result};
@@ -180,6 +180,12 @@ pub enum ClientExtension {
     SupportedVersions,
     /// `signature_algorithms` from [`Config::signature_algorithms`].
     SignatureAlgorithms,
+    /// `status_request` (RFC 6066 section 8, RFC 9846 section 4.5.1.1): asks the server to staple an OCSP response for
+    /// its certificate (`status_type` ocsp, no responder IDs and no request extensions). A server that has one sends
+    /// it in the `status_request` extension of a CertificateEntry; the engine decodes it, gives it to
+    /// [`Authenticator::on_certificate_status`] and reports it as [`Event::CertificateStatus`]. Without this entry a
+    /// stapled response is `unsupported_extension` (RFC 9846 section 4.3 paragraph 9).
+    StatusRequest,
     /// `signature_algorithms_cert` (RFC 9846 section 4.3.3) from [`Config::signature_algorithms_cert`]: sent only when
     /// that list is set and differs from [`Config::signature_algorithms`] (a client with one policy for both may omit
     /// the extension).
@@ -307,6 +313,22 @@ impl Config {
         }
         self
     }
+}
+
+/// A `CertificateStatus` (RFC 6066 section 8) from the `status_request` extension of a CertificateEntry: `status_type`
+/// ocsp(1) and an `OCSPResponse<1..2^24-1>`. Another status type, an empty response or trailing octets is a decode
+/// error (RFC 9846 section 4.3 paragraph 6).
+fn parse_certificate_status(data: &[u8]) -> Result<&[u8]> {
+    let mut r = Reader::new(data);
+    if r.u8()? != 1 {
+        return Err(Error::Invalid("unknown CertificateStatusType"));
+    }
+    let response = r.vec24()?.rest();
+    r.finish()?;
+    if response.is_empty() {
+        return Err(Error::Invalid("empty OCSPResponse"));
+    }
+    Ok(response)
 }
 
 /// What a client that also offers TLS 1.2 adds to the ClientHello this engine builds (the combined client of the
@@ -773,6 +795,10 @@ pub struct Handshake<A: Authenticator> {
     group: Option<u16>,
     server_scheme: Option<u16>,
     chain: Vec<Vec<u8>>,
+    /// The OCSP responses the server stapled, as (index of the entry, DER response), in chain order.
+    certificate_status: Vec<(usize, Vec<u8>)>,
+    /// The accepted ones the owner of the engine has not yet been told of.
+    status_events: Vec<(usize, Vec<u8>)>,
     /// The CertificateRequest of the main handshake, kept until the client's flight is built.
     request: Option<Request>,
     credentials: Vec<ClientCredential>,
@@ -1105,6 +1131,8 @@ impl<A: Authenticator> Handshake<A> {
             pha_transcript: None,
             client_scheme: None,
             server_extensions: Vec::new(),
+            certificate_status: Vec::new(),
+            status_events: Vec::new(),
             update_requested_outstanding: false,
             write_generation: 0,
             closure: Closure::default(),
@@ -1373,6 +1401,7 @@ impl<A: Authenticator> Handshake<A> {
                 ClientExtension::SupportedVersions => ext::SUPPORTED_VERSIONS,
                 ClientExtension::SignatureAlgorithms => ext::SIGNATURE_ALGORITHMS,
                 ClientExtension::SignatureAlgorithmsCert => ext::SIGNATURE_ALGORITHMS_CERT,
+                ClientExtension::StatusRequest => ext::STATUS_REQUEST,
                 ClientExtension::Cookie => ext::COOKIE,
                 ClientExtension::PostHandshakeAuth => ext::POST_HANDSHAKE_AUTH,
                 ClientExtension::PskKeyExchangeModes(m) => {
@@ -1517,6 +1546,12 @@ impl<A: Authenticator> Handshake<A> {
                     }
                     Ok(())
                 })?;
+            }
+            ClientExtension::StatusRequest => {
+                // RFC 6066 section 8: CertificateStatusRequest { ocsp(1), OCSPStatusRequest { responder_id_list<0..>
+                // empty, request_extensions<0..> empty } }.
+                typ = ext::STATUS_REQUEST;
+                data.bytes(&[1, 0, 0, 0, 0]);
             }
             ClientExtension::SignatureAlgorithmsCert => {
                 // 4.3.3: omitted when the policy for certificates is the one for the handshake.
@@ -1787,6 +1822,8 @@ impl<A: Authenticator> Handshake<A> {
         self.secrets = Secrets::default();
         self.ephemerals.clear();
         self.chain.clear();
+        self.certificate_status.clear();
+        self.status_events.clear();
         self.request = None;
         self.pha_transcript = None;
         self.pending_write = None;
@@ -2468,9 +2505,50 @@ impl<A: Authenticator> Handshake<A> {
             }
         }
         self.chain = c.entries.iter().map(|(d, _)| d.to_vec()).collect();
+        // 4.5.1.1: the body of a server's `status_request` is a CertificateStatus; the extension is here only
+        // because this client offered it (`classify`). Each response goes to the Authenticator, which must judge it
+        // (RFC 6066 section 8: a response that is not satisfactory aborts with bad_certificate_status_response).
+        self.certificate_status.clear();
+        for (entry, (_, exts)) in c.entries.iter().enumerate() {
+            if let Some(e) = exts.iter().find(|e| e.typ == ext::STATUS_REQUEST) {
+                self.certificate_status
+                    .push((entry, parse_certificate_status(e.data)?.to_vec()));
+            }
+        }
+        for (entry, response) in self.certificate_status.clone() {
+            let verdict = {
+                let chain: Vec<&[u8]> = self.chain.iter().map(Vec::as_slice).collect();
+                self.auth.on_certificate_status(&CertificateStatus {
+                    version: ProtocolVersion::Tls13,
+                    server_name: self.cfg.server_name.as_deref(),
+                    certificates: chain,
+                    entry,
+                    status_type: 1,
+                    response: &response,
+                })
+            };
+            match verdict {
+                Verdict::Accept => self.status_events.push((entry, response)),
+                Verdict::Reject(a) => return Err(alert(a)),
+                Verdict::Defer => return Err(alert(Alert::InternalError)),
+            }
+        }
         self.transcript_mut()?.update(raw);
         self.state = State::WaitCertificateVerify;
         Ok(())
+    }
+
+    /// The OCSP responses the server stapled to its certificate chain (RFC 9846 section 4.5.1.1), as the index of the
+    /// entry that carried each and the complete DER `OCSPResponse`, in chain order. Empty unless this client offered
+    /// [`ClientExtension::StatusRequest`] and the server answered. The crate does not parse them.
+    #[must_use]
+    pub fn certificate_status(&self) -> &[(usize, Vec<u8>)] {
+        &self.certificate_status
+    }
+
+    /// The accepted stapled responses not yet reported, once each.
+    pub(crate) fn take_status_events(&mut self) -> Vec<(usize, Vec<u8>)> {
+        core::mem::take(&mut self.status_events)
     }
 
     fn on_certificate_verify(&mut self, raw: &[u8], body: &[u8]) -> Result<()> {
