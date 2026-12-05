@@ -526,8 +526,14 @@ fn main() -> tlskit::Result<()> {
 * **No client certificates.** A `CertificateRequest` is answered with an empty `Certificate` (or an abort, by policy in
   `tls13::Config::certificate_request`); post-handshake authentication is not offered.
 * **No renegotiation**, no compression, no TLS 1.0 or 1.1 (an owner decision, not an oversight: RFC 8996 forbids
-  negotiating them; the `ROADMAP.md` row `Legacy TLS 1.0 and 1.1` records the question), no finite-field Diffie-Hellman, and RSA key transport only
-  behind an explicit flag.
+  negotiating them; the `ROADMAP.md` row `Legacy TLS 1.0 and 1.1` records the question), no finite-field Diffie-Hellman
+  unless you ask for it (the RFC 7919 groups exist for TLS 1.3 only, are in no default list, and never reach TLS 1.2;
+  see below), and RSA key transport only behind an explicit flag.
+* **secp521r1 and the RFC 7919 groups are opt-in.** List the group in `tls13::Config::supported_groups` (or the facade's
+  `ConfigBuilder::groups`), and hand the secret to `tls13::Client::new_with_groups` as a `tls13::ExtraSecrets` (the facade
+  draws it from its `Random`); `ClientInputs` and `ServerInputs` keep their three curve fields. A finite-field
+  group costs one 2048- to 8192-bit exponentiation per side, which is why it is not a default
+  (`docs/notes/groups.md`).
 * **No DTLS server, no DTLS resumption.** The DTLS 1.2 client exists (section 8); the DTLS server, and the loopback of
   the crate's own DTLS client against it over a lossy channel, are open rows in `ROADMAP.md` (M7, M8). The DTLS client
   offers AEAD ECDHE suites only (no CBC), and no DTLS 1.0 or 1.3.

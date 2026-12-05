@@ -92,3 +92,11 @@ checks of agreement with another implementation; none is run by `cargo test` and
 The round-two matrix of `docs/notes/interop.md` is a one-off run against OpenSSL 3.5.6, Python 3.14.3 `ssl`, SChannel through .NET Framework
 `SslStream` and curl; none of it runs under `cargo test`. The exporter and key-log comparisons used an independent Python HKDF/PRF derivation
 (`hmac`/`hashlib`), validated first against `openssl s_client -keymatexport`.
+
+
+## Groups work (branch `groups`, 2026-12-05)
+
+No value in a test is produced by an outside tool. Two data extractions used one: the RFC 7919 primes (and `q`) were cut out of the
+primarysource mirror text of Appendix A by an `awk` script and checked in the tests (structure, `q = (p - 1) / 2` against the
+RFC's own `q`, Fermat tests); the three P-521 Wycheproof files were converted by the Python script described in
+`tests/data/wycheproof/README.md` (a reduced copy of the existing converter). Neither runs under `cargo test`.

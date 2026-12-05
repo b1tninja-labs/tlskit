@@ -601,3 +601,68 @@ fn the_constant_time_evidence_for_the_new_groups_is_in_the_tree() {
     let ct = read("tests/constant_time.rs");
     assert!(ct.contains("fn measure_p521_and_ecdsa_nonce_inversion_classes"));
 }
+
+/// The one key share of a ClientHello made one octet longer or shorter, every enclosing length fixed up (record,
+/// handshake, extension block, `key_share` extension, share list, entry), so that only the share itself is wrong.
+fn server_answer_to_resized_share(group: u16, delta: isize) -> Result<(), Error> {
+    let mut c = client13(&[group], &[group], 0x26);
+    let mut h = c.take_output();
+    let share = common::tls13_peer::parse_client_hello(&h[5..])
+        .shares()
+        .into_iter()
+        .find(|(g, _)| *g == group)
+        .unwrap()
+        .1;
+    let at = h
+        .windows(share.len())
+        .position(|w| w == &share[..])
+        .expect("share in hello");
+    // The extension block length sits before the extensions: walk the fixed part of the hello.
+    let body = &h[5..];
+    let mut p = 4 + 2 + 32;
+    p += 1 + usize::from(body[p]);
+    p += 2 + usize::from(u16::from_be_bytes([body[p], body[p + 1]]));
+    p += 1 + usize::from(body[p]);
+    let ext_len_at = 5 + p;
+    let bump = |h: &mut Vec<u8>, pos: usize, width: usize| {
+        let mut v = 0usize;
+        for b in &h[pos..pos + width] {
+            v = (v << 8) | usize::from(*b);
+        }
+        let v = v.checked_add_signed(delta).unwrap();
+        for (i, b) in h[pos..pos + width].iter_mut().enumerate() {
+            *b = (v >> (8 * (width - 1 - i))) as u8;
+        }
+    };
+    // Fix the lengths first (the positions are all before the share), then change the share.
+    for (pos, width) in [
+        (3, 2),
+        (6, 3),
+        (ext_len_at, 2),
+        (at - 8, 2),
+        (at - 6, 2),
+        (at - 2, 2),
+    ] {
+        bump(&mut h, pos, width);
+    }
+    if delta > 0 {
+        h.insert(at + share.len(), 0);
+    } else {
+        h.remove(at + share.len() - 1);
+    }
+    let mut s = server13(&[group], 0x48);
+    s.handle_input(&h)
+}
+
+#[test]
+fn a_key_share_of_the_wrong_length_is_illegal_parameter_for_the_new_groups() {
+    for g in [0x0019u16, 0x0100, 0x0102] {
+        for delta in [1isize, -1] {
+            let r = server_answer_to_resized_share(g, delta);
+            assert!(
+                matches!(r, Err(Error::Alert(Alert::IllegalParameter))),
+                "{g:#06x} delta {delta}: {r:?}"
+            );
+        }
+    }
+}
