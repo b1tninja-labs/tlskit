@@ -25,10 +25,12 @@ summarises it; if they disagree, the matrix is right.
 - DTLS 1.2 client (`dtls`): one datagram in, datagrams out, the caller's clock on every call, retransmission by
   deadline, over its parts `dtls_frag` (handshake framing and reassembly), `dtls_cookie` (the cookie exchange) and
   `dtls_timer` (the retransmission state machine, clock-free). AEAD ECDHE suites only; no resumption.
-
+- DTLS 1.3 (RFC 9147): the record layer (`dtls13`) and the handshake engines `dtls13_client` (client) and `dtls13_server` (test peer): the 1-RTT handshake, the stateless cookie exchange through a HelloRetryRequest, flights with `ACK`s and
+  selective retransmission, `KeyUpdate`, `NewSessionTicket` delivery, alerts and path-MTU back-off. No third-party DTLS 1.3 peer exists in the dev set (OpenSSL 3.5 has none); the evidence is the crate's own roles under loss, scripted peers with an
+  independent key schedule and hostile-datagram sweeps (`docs/notes/dtls13-handshake.md`).
 **Backlog** (the `[open]` rows of `ROADMAP.md`; the 28 open when this was written)
 
-- DTLS 1.3 beyond the record layer (handshake framing, flights and ACKs, the engines, KeyUpdate, Connection IDs, RFC 9853).
+- DTLS 1.3 beyond the handshake engines: Connection IDs (RFC 9146), the return routability check (RFC 9853), a dual-stack 1.2/1.3 client, PSK and resumption, 0-RTT, client certificates, a caller-side association table.
 - DTLS 1.2 refinements: Connection ID (RFC 9146), path-MTU back-off on the server, a caller-side association table.
 - Extensions: raw public keys, `signature_algorithms_cert`, certificate status (`status_request`), `max_fragment_length`.
 - Servers: a combined TLS 1.3 and TLS 1.2 server, TLS 1.2 client authentication (both roles, rows still open), a server that requires `server_name`.
@@ -143,7 +145,7 @@ Exit codes: 0 ok, 1 handshake or peer failure, 2 usage, 3 trust failure, 4 I/O o
 | Handshake engines | `tls13`, `tls12`, `tls12_msg`, `tls10` (deprecated TLS 1.0 and 1.1 client, opt-in) |
 | Server test peers | `tls13_server`, `tls12_server`, `tls13_server_resume`, `tls12_server_resume`, `dtls_server`, `tls10_server`, `signer` |
 | DTLS 1.2 | `dtls` (client), `dtls_server` (test peer), `dtls_frag`, `dtls_cookie`, `dtls_timer` |
-| DTLS 1.3 | `dtls13` (record layer only) |
+| DTLS 1.3 | `dtls13` (record layer), `dtls13_client` and `dtls13_server` (handshake engines: cookie exchange, flights, ACK and retransmission, `KeyUpdate`) |
 | Policy and extras | `auth`, `resume`, `exporter` |
 
 ## Develop

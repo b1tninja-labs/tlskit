@@ -22,8 +22,23 @@
     clippy::doc_markdown,
     reason = "docs name protocol messages such as ClientHello"
 )]
+// The handshake tests below are long scripted exchanges with short names: pedantic style lints add noise there.
+#![allow(
+    clippy::pedantic,
+    clippy::type_complexity,
+    clippy::nonminimal_bool,
+    clippy::format_collect,
+    clippy::field_reassign_with_default,
+    clippy::cloned_ref_to_slice_refs,
+    clippy::identity_op,
+    clippy::wrong_self_convention,
+    clippy::collapsible_if,
+    clippy::if_same_then_else,
+    clippy::explicit_counter_loop
+)]
 
 mod common;
+mod dtls13_support;
 
 use common::{hex, unhex};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -1614,37 +1629,1846 @@ fn hostile_datagrams_never_panic_and_never_accept_a_modified_record() {
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// The DTLS 1.3 handshake (RFC 9147 sections 5, 5.7, 5.8, 7 and 8), `dtls13_client` and `dtls13_server`.
+//
+// Evidence, as `docs/notes/dtls13-handshake.md` says: RFC 9147 has no handshake vector and no third-party DTLS 1.3
+// peer exists in the dev set (OpenSSL 3.5 has none: the note records the check). So the tests are (a) the crate's own
+// client and server over a deterministic lossy network, (b) message-level peers written here with their own key
+// schedule and transcript, whose schedule is first checked against RFC 8448 with the `tls13 ` prefix, and (c)
+// hostile-datagram sweeps.
+
+use dtls13_support::*;
+use tlskit::dtls13_client::Event;
+use tlskit::error::Alert;
+
+fn trace(role: &str, prefix: &str, n: usize, name: &str) -> Vec<u8> {
+    let b = common::rfc8448_trace::SIMPLE
+        .iter()
+        .filter(|b| b.role == role && b.desc.starts_with(prefix))
+        .nth(n)
+        .unwrap_or_else(|| panic!("no block {role} {prefix} #{n}"));
+    unhex(b.fields.iter().find(|(k, _)| *k == name).unwrap().1)
+}
+
+/// The test-side key schedule is the code every scripted peer below stands on: it must reproduce RFC 8448 with the
+/// `tls13 ` prefix (the same arithmetic as the `dtls13` prefix, which has no published vector).
 #[test]
-#[ignore = "not implemented: DTLS 1.3 handshake message framing (RFC 9147, docs/compliance/rfc9147.tsv)"]
-fn handshake_header_fragmentation_and_the_transcript_without_dtls_fields() {}
+fn the_independent_key_schedule_reproduces_rfc_8448() {
+    use tlskit::sha2::Sha256;
+    let ecdhe = trace("server", "extract secret \"handshake\"", 0, "IKM");
+    let th_sh = trace("server", "derive secret \"tls13 c hs traffic\"", 0, "hash");
+    let hs = handshake_stage::<Sha256>(TLS, &ecdhe, &th_sh);
+    assert_eq!(
+        hs.handshake_secret,
+        trace("server", "extract secret \"handshake\"", 0, "secret")
+    );
+    assert_eq!(
+        hs.c_hs,
+        trace(
+            "server",
+            "derive secret \"tls13 c hs traffic\"",
+            0,
+            "expanded"
+        )
+    );
+    assert_eq!(
+        hs.s_hs,
+        trace(
+            "server",
+            "derive secret \"tls13 s hs traffic\"",
+            0,
+            "expanded"
+        )
+    );
+    let th_sf = trace("server", "derive secret \"tls13 c ap traffic\"", 0, "hash");
+    let (c_ap, s_ap) = application_stage::<Sha256>(TLS, &hs.handshake_secret, &th_sf);
+    assert_eq!(
+        c_ap,
+        trace(
+            "server",
+            "derive secret \"tls13 c ap traffic\"",
+            0,
+            "expanded"
+        )
+    );
+    assert_eq!(
+        s_ap,
+        trace(
+            "server",
+            "derive secret \"tls13 s ap traffic\"",
+            0,
+            "expanded"
+        )
+    );
+    // The DTLS prefix gives different secrets from the same inputs (RFC 9147 section 5.9: key separation).
+    let d = handshake_stage::<Sha256>(DTLS, &ecdhe, &th_sh);
+    assert_ne!(d.c_hs, hs.c_hs);
+    assert_ne!(d.s_hs, hs.s_hs);
+}
+
+fn new_pair(
+    pmtu: usize,
+    ccfg: impl FnOnce(&mut tlskit::dtls13_client::Config),
+    scfg: impl FnOnce(&mut tlskit::dtls13_server::Config),
+    net: Net,
+    seed: u64,
+) -> Sim {
+    let mut c = client_cfg(pmtu);
+    ccfg(&mut c);
+    let mut s = server_cfg(pmtu);
+    scfg(&mut s);
+    Sim::new(
+        new_client(c, seed),
+        new_server(s, seed + 100),
+        net,
+        seed + 1000,
+    )
+}
+
+fn lossless() -> Net {
+    Net {
+        latency_ms: 5,
+        ..Net::default()
+    }
+}
+
+/// Both sides established, and data flows both ways.
+fn assert_works(sim: &mut Sim, what: &str) {
+    assert!(
+        sim.handshake_done(),
+        "{what}: {:?} {:?} {:?} {:?}",
+        sim.cerr,
+        sim.serr,
+        sim.cevents,
+        sim.sevents
+    );
+    // Application data is not retransmitted: send enough copies that some survive the loss, and check that every
+    // record that arrives is one of ours, intact.
+    let n = sim.cevents.len();
+    let m = sim.sevents.len();
+    for i in 0..40u8 {
+        sim.send_client(&[b'c', i, 1, 2, 3]);
+        sim.send_server(&[b's', i, 4, 5, 6]);
+        let t = sim.now + 50;
+        sim.run(t);
+    }
+    let t = sim.now + 30_000;
+    sim.run(t);
+    let to_server = app_data(&sim.sevents[m..]);
+    let to_client = app_data(&sim.cevents[n..]);
+    assert!(!to_server.is_empty(), "{what}: server got no data");
+    assert!(!to_client.is_empty(), "{what}: client got no data");
+    assert!(
+        to_server
+            .iter()
+            .all(|d| d.len() == 5 && d[0] == b'c' && d[2..] == [1, 2, 3]),
+        "{what}"
+    );
+    assert!(
+        to_client
+            .iter()
+            .all(|d| d.len() == 5 && d[0] == b's' && d[2..] == [4, 5, 6]),
+        "{what}"
+    );
+}
 
 #[test]
-#[ignore = "not implemented: DTLS 1.3 flights, ACK and retransmission (RFC 9147, docs/compliance/rfc9147.tsv)"]
-fn ack_message_flights_and_the_retransmission_state_machine() {}
+fn client_and_server_handshake_engines_over_datagrams() {
+    use tlskit::tls13::{CipherSuite as Cs, NamedGroup as Ng};
+    // The suites, the groups and the cookie exchange, lossless.
+    for suite in [
+        Cs::AES_128_GCM_SHA256,
+        Cs::AES_256_GCM_SHA384,
+        Cs::CHACHA20_POLY1305_SHA256,
+    ] {
+        for group in [Ng::X25519, Ng::SECP256R1, Ng::SECP384R1] {
+            for cookie in [true, false] {
+                let mut sim = new_pair(
+                    1200,
+                    |c| {
+                        c.cipher_suites = vec![suite];
+                        c.groups = vec![group];
+                        c.alpn = vec![b"h3".to_vec(), b"coap".to_vec()];
+                    },
+                    |s| {
+                        s.cipher_suites = vec![suite];
+                        s.groups = vec![group];
+                        s.require_cookie = cookie;
+                        s.alpn = vec![b"coap".to_vec()];
+                    },
+                    lossless(),
+                    7,
+                );
+                sim.run(60_000);
+                let what = format!("{suite:?} {group:?} cookie {cookie}");
+                assert_works(&mut sim, &what);
+                assert_eq!(sim.client.cipher_suite(), Some(suite), "{what}");
+                assert_eq!(sim.server.cipher_suite(), Some(suite), "{what}");
+                assert_eq!(sim.client.named_group(), Some(group), "{what}");
+                assert_eq!(sim.client.alpn_protocol(), Some(&b"coap"[..]), "{what}");
+                assert_eq!(sim.server.alpn_protocol(), Some(&b"coap"[..]), "{what}");
+                assert_eq!(
+                    sim.server.client_server_name(),
+                    Some("example.test"),
+                    "{what}"
+                );
+                assert_eq!(sim.client.send_epoch(), 3, "{what}");
+                assert_eq!(sim.server.send_epoch(), 3, "{what}");
+                // The authenticator saw the chain exactly as sent, the name, and a CertificateVerify over the
+                // TLS 1.3 content (64 spaces, the context string, the transcript hash).
+                let call = &sim.client.authenticator().calls[0];
+                assert_eq!(call.chain, big_chain(), "{what}");
+                assert_eq!(call.name.as_deref(), Some("example.test"), "{what}");
+                assert_eq!(&call.content[..64], &[0x20u8; 64][..], "{what}");
+                assert_eq!(
+                    &call.content[64..64 + 34],
+                    b"TLS 1.3, server CertificateVerify\0",
+                    "{what}"
+                );
+                // No ChangeCipherSpec anywhere (RFC 9147 section 5): its content type (20) never opens a datagram.
+                assert!(sim.log.iter().all(|l| l.1[0] != 20), "{what}");
+            }
+        }
+    }
+    // Loss: every datagram dropped in turn, at a large and a small datagram size.
+    for pmtu in [1200usize, 150] {
+        let n = {
+            let mut sim = new_pair(pmtu, |_| {}, |_| {}, lossless(), 3);
+            sim.run(120_000);
+            assert!(sim.handshake_done());
+            sim.log.len()
+        };
+        for drop in 0..n {
+            let net = Net {
+                drop: vec![drop],
+                ..lossless()
+            };
+            let mut sim = new_pair(pmtu, |_| {}, |_| {}, net, 3);
+            sim.run(300_000);
+            assert_works(
+                &mut sim,
+                &format!("pmtu {pmtu}, datagram {drop} of {n} dropped"),
+            );
+        }
+    }
+    // Random loss, duplication and reordering over twelve seeds, at three sizes.
+    for seed in 0..12u64 {
+        for pmtu in [1200usize, 400, 150] {
+            let net = Net {
+                latency_ms: 20,
+                jitter_ms: 60,
+                loss_permille: 200,
+                dup_permille: 100,
+                ..Net::default()
+            };
+            let mut sim = new_pair(pmtu, |_| {}, |_| {}, net, seed);
+            sim.run(900_000);
+            assert_works(&mut sim, &format!("seed {seed}, pmtu {pmtu}"));
+        }
+    }
+    // The cookie-less server may send at most three times what it received before the address is validated (RFC 9147
+    // section 5.1 paragraph 14), and still completes.
+    let mut sim = new_pair(1200, |_| {}, |s| s.require_cookie = false, lossless(), 11);
+    sim.run(300_000);
+    assert_works(&mut sim, "no cookie exchange");
+    let done = sim.s_done_at.unwrap();
+    let lat = 5;
+    let mut sent = 0usize;
+    for l in sim.log.iter().filter(|l| l.3 < done) {
+        if l.0 == Dir::ServerToClient {
+            sent += l.1.len();
+            let got: usize = sim
+                .log
+                .iter()
+                .filter(|c| c.0 == Dir::ClientToServer && c.3 + lat <= l.3)
+                .map(|c| c.1.len())
+                .sum();
+            assert!(sent <= 3 * got, "{sent} octets sent after {got} received");
+        }
+    }
+}
+
+/// Drives a scripted client against a real server in lock step: every batch of server datagrams is answered with
+/// the client's replies and an ACK of what was read.
+fn drive_scripted_client(
+    s: &mut tlskit::dtls13_server::Server<tlskit::signer::EcdsaSigner>,
+    c: &mut ScriptedClient,
+    now: &mut u64,
+) {
+    let mut to_server = vec![c.send_client_hello()];
+    for _ in 0..200 {
+        if to_server.is_empty() {
+            break;
+        }
+        for d in to_server.drain(..) {
+            s.handle_datagram(*now, &d).unwrap();
+        }
+        *now += 1;
+        let mut got = false;
+        while let Some(d) = s.poll_transmit() {
+            got = true;
+            to_server.extend(c.on_server_datagram(&d));
+        }
+        if got && !c.finished_seen && !c.seen_records.is_empty() {
+            to_server.push(c.ack());
+        }
+    }
+}
 
 #[test]
-#[ignore = "not implemented: DTLS 1.3 ClientHello fields and the cookie exchange through HelloRetryRequest (RFC 9147, docs/compliance/rfc9147.tsv)"]
-fn cookie_exchange_through_hello_retry_request_and_the_client_hello_fields() {}
+fn independent_peers_agree_with_the_engines_on_keys_and_transcript() {
+    // A scripted server (own key schedule, own transcript) against the real client: with and without a
+    // HelloRetryRequest, whole and fragmented, the client's Finished must equal the independent computation.
+    for hrr in [false, true] {
+        for frag in [0usize, 40] {
+            let mut c = new_client(client_cfg(1200), 5);
+            let mut sv = ScriptedServer::new(ServerOpts {
+                hrr_cookie: hrr.then(|| vec![0xAB; 20]),
+                fragment: frag,
+                ..ServerOpts::default()
+            });
+            let mut now = 0;
+            let mut flights = Vec::new();
+            while let Some(d) = c.poll_transmit() {
+                flights.extend(sv.on_client_hello(&d));
+            }
+            if hrr {
+                for d in flights.drain(..) {
+                    c.handle_datagram(now, &d).unwrap();
+                }
+                while let Some(d) = c.poll_transmit() {
+                    flights.extend(sv.on_client_hello(&d));
+                }
+            }
+            for d in flights.drain(..) {
+                now += 1;
+                c.handle_datagram(now, &d).unwrap();
+            }
+            let mut sent = 0;
+            while let Some(d) = c.poll_transmit() {
+                sv.on_client_datagram(&d);
+                sent += 1;
+            }
+            assert!(c.is_established(), "hrr {hrr} frag {frag}");
+            assert!(sent > 0);
+            assert_eq!(sv.client_finished_ok, Some(true), "hrr {hrr} frag {frag}");
+            assert_eq!(sv.got_client_hello, if hrr { 2 } else { 1 });
+        }
+    }
+    // A scripted client against the real server, at a size that forces fragmentation and ACK-driven sending.
+    for pmtu in [1200usize, 120] {
+        let mut s = new_server(server_cfg(pmtu), 9);
+        // A client with a legacy_session_id: the server never echoes it (checked in the scripted client).
+        let mut c = ScriptedClient::new(ClientOpts {
+            legacy_session_id: vec![9; 4],
+            ..ClientOpts::default()
+        });
+        let mut now = 0u64;
+        drive_scripted_client(&mut s, &mut c, &mut now);
+        eprintln!(
+            "pmtu {pmtu}: processed {} msgs {:?} sizes {:?} now {now} {s:?}",
+            c.processed,
+            c.msgs.keys().collect::<Vec<_>>(),
+            c.datagram_sizes.len()
+        );
+        assert!(c.finished_seen, "pmtu {pmtu}");
+        assert!(s.is_established(), "pmtu {pmtu}: {s:?}");
+        assert!(c.got_hrr.is_some(), "the server ran the cookie exchange");
+    }
+}
 
 #[test]
-#[ignore = "not implemented: DTLS 1.3 client and server handshake engines over datagrams (RFC 9147, docs/compliance/rfc9147.tsv)"]
-fn client_and_server_handshake_engines_over_datagrams() {}
+fn a_finished_over_the_wrong_transcript_is_refused_and_an_echoed_session_id_is_illegal() {
+    // The client's Finished over a transcript in the wrong form: the server ends with decrypt_error.
+    let mut s = new_server(server_cfg(1200), 9);
+    let mut c = ScriptedClient::new(ClientOpts {
+        dtls_form_transcript: true,
+        ..ClientOpts::default()
+    });
+    let mut now = 0u64;
+    let mut to_server = vec![c.send_client_hello()];
+    let mut err = None;
+    let mut last = None;
+    for _ in 0..20 {
+        for d in to_server.drain(..) {
+            if let Err(e) = s.handle_datagram(now, &d) {
+                err = Some(e);
+            }
+        }
+        now += 1;
+        while let Some(d) = s.poll_transmit() {
+            last = Some(d.clone());
+            to_server.extend(c.on_server_datagram(&d));
+        }
+    }
+    assert_eq!(err, Some(tlskit::error::Error::Alert(Alert::DecryptError)));
+    assert!(s.is_closed());
+    // The fatal alert went out in epoch 2 (the highest the server sends in at that point): a protected record.
+    let alert = last.expect("the alert datagram");
+    assert_eq!(alert[0] & 0xe0, 0x20, "a unified header");
+    let mut rx = Dtls13Receiver::new();
+    rx.install_epoch(2, Tls13Suite::Aes128GcmSha256, &c.hs.as_ref().unwrap().s_hs)
+        .unwrap();
+    let recs = open(&mut rx, &alert);
+    assert!(
+        recs.iter()
+            .any(|r| r.2 == ContentType13::Alert && r.3 == vec![2, 51]),
+        "{recs:?}"
+    );
+
+    // A ServerHello that is not {254,253} (a TLS 1.3 one, 0x0303) is illegal_parameter (section 5.4).
+    let mut c = new_client(client_cfg(1200), 5);
+    let mut sv = ScriptedServer::new(ServerOpts {
+        server_version: Some(0x0303),
+        ..ServerOpts::default()
+    });
+    let hello = c.poll_transmit().unwrap();
+    let flight = sv.on_client_hello(&hello);
+    assert_eq!(
+        c.handle_datagram(0, &flight[0]),
+        Err(tlskit::error::Error::Alert(Alert::IllegalParameter))
+    );
+
+    // Erratum 8066: a server that echoes a non-empty legacy_session_id is refused by the client.
+    let mut c = new_client(client_cfg(1200), 5);
+    let mut sv = ScriptedServer::new(ServerOpts {
+        echo_session_id: Some(vec![1, 2, 3, 4]),
+        ..ServerOpts::default()
+    });
+    let hello = c.poll_transmit().unwrap();
+    let flight = sv.on_client_hello(&hello);
+    let r = c.handle_datagram(0, &flight[0]);
+    assert_eq!(r, Err(tlskit::error::Error::Alert(Alert::IllegalParameter)));
+    assert!(c.is_closed());
+}
 
 #[test]
-#[ignore = "not implemented: DTLS 1.3 KeyUpdate with acknowledgement (RFC 9147, docs/compliance/rfc9147.tsv)"]
-fn key_update_with_acknowledgement_and_epoch_switch() {}
+fn application_data_before_the_peer_finished_is_held_and_never_delivered_early() {
+    // RFC 9147 section 5.8.1 paragraph 10: epoch 3 records that arrive before the Finished are buffered or discarded.
+    let mut s = new_server(server_cfg(1200), 9);
+    let mut c = ScriptedClient::new(ClientOpts::default());
+    let mut now = 0u64;
+    let mut to_server = vec![c.send_client_hello()];
+    let mut early = Vec::new();
+    for _ in 0..20 {
+        for d in to_server.drain(..) {
+            s.handle_datagram(now, &d).unwrap();
+        }
+        now += 1;
+        while let Some(d) = s.poll_transmit() {
+            let replies = c.on_server_datagram(&d);
+            if c.finished_seen && early.is_empty() {
+                // The Finished is held back; application data under the new keys goes first.
+                early.push(
+                    c.wire
+                        .seal(3, ContentType13::ApplicationData, b"early data"),
+                );
+                to_server.push(early[0].clone());
+            }
+            to_server.extend(replies);
+        }
+    }
+    let mut events = Vec::new();
+    while let Some(e) = s.poll_event() {
+        events.push(e);
+    }
+    assert!(s.is_established());
+    assert_eq!(
+        events,
+        vec![
+            Event::HandshakeComplete,
+            Event::ApplicationData(b"early data".to_vec())
+        ],
+        "delivered after the Finished, not before"
+    );
+    // Without the Finished the record is never delivered.
+    let mut s = new_server(server_cfg(1200), 9);
+    let mut c = ScriptedClient::new(ClientOpts::default());
+    let mut to_server = vec![c.send_client_hello()];
+    let mut now = 0;
+    for _ in 0..20 {
+        for d in to_server.drain(..) {
+            s.handle_datagram(now, &d).unwrap();
+        }
+        now += 1;
+        while let Some(d) = s.poll_transmit() {
+            let replies = c.on_server_datagram(&d);
+            if c.finished_seen {
+                to_server.push(
+                    c.wire
+                        .seal(3, ContentType13::ApplicationData, b"early data"),
+                );
+            } else {
+                to_server.extend(replies);
+            }
+        }
+    }
+    assert!(!s.is_established());
+    assert_eq!(s.poll_event(), None);
+}
 
 #[test]
-#[ignore = "not implemented: DTLS 1.3 post-handshake messages (RFC 9147, docs/compliance/rfc9147.tsv)"]
-fn post_handshake_messages_and_their_per_category_state_machines() {}
+fn a_rejecting_authenticator_and_a_bad_signature_end_the_client_with_an_alert() {
+    for (reject, want) in [
+        (Some(Alert::BadCertificate), Alert::BadCertificate),
+        (Some(Alert::UnknownCa), Alert::UnknownCa),
+    ] {
+        let mut sim = new_pair(1200, |_| {}, |_| {}, lossless(), 4);
+        let mut c = client_cfg(1200);
+        c.pmtu = 1200;
+        let auth = Auth {
+            reject,
+            ..Auth::default()
+        };
+        sim.client = tlskit::dtls13_client::Client::new(c, random(4), auth, 0).unwrap();
+        sim.run(30_000);
+        assert_eq!(sim.cerr, Some(tlskit::error::Error::Alert(want)));
+        assert!(sim.client.is_closed());
+        assert!(!sim.client.is_established());
+    }
+}
+
+/// Hostile datagrams: every byte of every datagram of a clean handshake damaged in turn, and pseudo-random datagrams,
+/// at every stage. Nothing may panic, and the two sides may never both claim to be established unable to talk.
+#[test]
+fn hostile_handshake_datagrams_never_panic_and_never_split_the_keys() {
+    let n = {
+        let mut sim = new_pair(1200, |_| {}, |_| {}, lossless(), 3);
+        sim.run(60_000);
+        assert!(sim.handshake_done());
+        sim.log.len()
+    };
+    let mut total = 0usize;
+    for i in 0..n {
+        let len = {
+            let mut sim = new_pair(1200, |_| {}, |_| {}, lossless(), 3);
+            sim.run(60_000);
+            sim.log[i].1.len()
+        };
+        let mut at = 0;
+        while at < len {
+            for x in [0x01u8, 0x80, 0xff] {
+                let net = Net {
+                    corrupt: Some((i, at, x)),
+                    ..lossless()
+                };
+                let r = catch_unwind(AssertUnwindSafe(|| {
+                    let mut sim = new_pair(1200, |_| {}, |_| {}, net, 3);
+                    sim.run(120_000);
+                    if sim.handshake_done() {
+                        sim.send_client(b"ping");
+                        let t = sim.now + 1000;
+                        sim.run(t);
+                        // A damaged record never authenticates: where both sides finished, they share keys.
+                        assert!(
+                            app_data(&sim.sevents).contains(&b"ping".to_vec()),
+                            "keys differ"
+                        );
+                    }
+                }));
+                assert!(r.is_ok(), "datagram {i} byte {at} xor {x:#x}");
+                total += 1;
+            }
+            at += if at < 40 { 1 } else { (len / 12).max(1) };
+        }
+    }
+    assert!(total > 500);
+    // Random octets to engines in each state: a client before and after the ServerHello, a server before and after
+    // the ClientHello.
+    let mut x: u64 = 0x1234_5678_9abc_def1;
+    let mut next = move || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    };
+    for k in 0..400usize {
+        let len = usize::try_from(next() % 300).unwrap();
+        let mut w: Vec<u8> = (0..len).map(|_| next().to_le_bytes()[0]).collect();
+        if !w.is_empty() {
+            w[0] = [22u8, 21, 26, 0x2a, 0x2b, 0x2e, 0x20][k % 7];
+        }
+        let mut sim = new_pair(1200, |_| {}, |_| {}, lossless(), 3);
+        if k % 2 == 1 {
+            sim.run(20);
+        }
+        let r = catch_unwind(AssertUnwindSafe(|| {
+            let _ = sim.client.handle_datagram(30, &w);
+            let _ = sim.server.handle_datagram(30, &w);
+            let _ = sim.client.handle_timeout(5_000);
+            let _ = sim.server.handle_timeout(5_000);
+        }));
+        assert!(r.is_ok(), "random datagram {k}");
+    }
+}
+
+fn parse_record_header(d: &[u8]) -> (u8, u16, u16, u64, usize) {
+    (
+        d[0],
+        u16::from_be_bytes([d[1], d[2]]),
+        u16::from_be_bytes([d[3], d[4]]),
+        u64::from_be_bytes([0, 0, d[5], d[6], d[7], d[8], d[9], d[10]]),
+        usize::from(u16::from_be_bytes([d[11], d[12]])),
+    )
+}
 
 #[test]
-#[ignore = "not implemented: DTLS 1.3 alerts, closure and new associations (RFC 9147, docs/compliance/rfc9147.tsv)"]
-fn alerts_closure_and_new_associations() {}
+fn handshake_header_fragmentation_and_the_transcript_without_dtls_fields() {
+    // The wire form of the first message of a real client (RFC 9147 sections 4 and 5.2): a plaintext record, then the
+    // DTLSHandshake header msg_type, length, message_seq, fragment_offset, fragment_length, then the ClientHello.
+    let mut c = new_client(client_cfg(1200), 5);
+    let d = c.poll_transmit().unwrap();
+    let (ct, version, epoch, seq, len) = parse_record_header(&d);
+    assert_eq!((ct, epoch, seq), (22, 0, 0));
+    assert_eq!(
+        version, 0xFEFD,
+        "legacy_record_version is {{254,253}} (section 4 paragraph 6)"
+    );
+    assert_eq!(d.len(), 13 + len);
+    let frags = parse_frags(&d[13..]);
+    assert_eq!(frags.len(), 1);
+    let f = &frags[0];
+    assert_eq!((f.typ, f.seq, f.off), (1, 0, 0));
+    assert_eq!(
+        f.len,
+        f.body.len(),
+        "unfragmented: fragment_length equals length"
+    );
+    assert_eq!(
+        &d[13 + 1..13 + 4],
+        &(f.len as u32).to_be_bytes()[1..],
+        "the 24-bit length"
+    );
+    assert_eq!(
+        &d[13 + 4..13 + 6],
+        &[0, 0],
+        "message_seq 0 for the first message"
+    );
+    assert_eq!(
+        &f.body[..2],
+        &[0xFE, 0xFD],
+        "the ClientHello follows the 12-octet header"
+    );
+
+    // Fragmentation by the real server at a small datagram size, read by a scripted client with its own keys and
+    // reassembly: every datagram fits, the fragments of a message never overlap, even across transmissions (what an
+    // ACK covered is not sent again, RFC 9147 sections 5.5 and 7.2), they tile the message, and every fragment of a
+    // message states the same length.
+    let pmtu = 140;
+    let mut s = new_server(server_cfg(pmtu), 9);
+    let mut c = ScriptedClient::new(ClientOpts::default());
+    let mut now = 0u64;
+    drive_scripted_client(&mut s, &mut c, &mut now);
+    assert!(c.finished_seen && s.is_established());
+    assert!(
+        c.datagram_sizes.iter().all(|&n| n <= pmtu),
+        "{:?}",
+        c.datagram_sizes
+    );
+    let mut by_seq: std::collections::BTreeMap<u16, Vec<&Frag>> = Default::default();
+    for f in &c.fragments {
+        by_seq.entry(f.seq).or_default().push(f);
+    }
+    assert_eq!(
+        by_seq.keys().copied().collect::<Vec<_>>(),
+        vec![0, 1, 2, 3, 4, 5],
+        "HRR, ServerHello and four more"
+    );
+    for (seq, fs) in &by_seq {
+        let total = fs[0].len;
+        assert!(
+            fs.iter().all(|f| f.len == total && f.typ == fs[0].typ),
+            "message {seq}"
+        );
+        let mut covered = vec![0u8; total];
+        for f in fs {
+            for b in &mut covered[f.off..f.off + f.body.len()] {
+                *b += 1;
+            }
+        }
+        assert!(
+            covered.iter().all(|&n| n == 1),
+            "message {seq}: fragments overlap or leave a gap"
+        );
+    }
+    assert!(
+        by_seq[&3].len() > 5,
+        "the Certificate was cut into several fragments"
+    );
+
+    // The transcript is made of whole TLS messages: the scripted client's Finished over that form is accepted (above),
+    // over anything else it is not (`a_finished_over_the_wrong_transcript...`).
+
+    // Section 5.5 paragraph 4: a retransmitted byte that changed is illegal_parameter. A scripted server sends the
+    // first half of an EncryptedExtensions, then a fragment that overlaps it with a different byte.
+    let mut c = new_client(client_cfg(1200), 5);
+    let mut sv = ScriptedServer::new(ServerOpts::default());
+    let hello = c.poll_transmit().unwrap();
+    let flight = sv.on_client_hello(&hello);
+    c.handle_datagram(0, &flight[0]).unwrap();
+    let part = |sv: &mut ScriptedServer, off: usize, body: &[u8]| {
+        sv.wire.seal(
+            2,
+            ContentType13::Handshake,
+            &dtls_fragment(8, 4, 1, off, body),
+        )
+    };
+    c.handle_datagram(1, &part(&mut sv, 0, &[0, 2])).unwrap();
+    // Overlapping and identical: accepted (receivers must handle overlapping ranges).
+    c.handle_datagram(2, &part(&mut sv, 0, &[0, 2])).unwrap();
+    c.handle_datagram(3, &part(&mut sv, 1, &[2, 0])).unwrap();
+    // Overlapping with a changed byte.
+    let r = c.handle_datagram(4, &part(&mut sv, 1, &[9, 0]));
+    assert_eq!(r, Err(tlskit::error::Error::Alert(Alert::IllegalParameter)));
+    assert!(c.is_closed());
+}
 
 #[test]
-#[ignore = "not implemented: DTLS 1.3 path MTU and record size (RFC 9147, docs/compliance/rfc9147.tsv)"]
-fn path_mtu_record_size_and_the_retransmission_back_off() {}
+fn ack_message_flights_and_the_retransmission_state_machine() {
+    // (a) What the ACK says, and in which epoch. A scripted server sends ServerHello, EncryptedExtensions, then a record
+    // with a message beyond the reassembly window (dropped, so not acknowledgeable), then the Finished before the
+    // Certificate (out of order, buffered).
+    let mut c = new_client(client_cfg(1200), 5);
+    let mut sv = ScriptedServer::new(ServerOpts::default());
+    let hello = c.poll_transmit().unwrap();
+    let flight = sv.on_client_hello(&hello);
+    assert_eq!(
+        flight.len(),
+        5,
+        "ServerHello, EncryptedExtensions, Certificate, CertificateVerify, Finished"
+    );
+    let far = sv.wire.seal(
+        2,
+        ContentType13::Handshake,
+        &dtls_fragment(11, 10, 200, 0, &[0; 10]),
+    );
+    c.handle_datagram(0, &flight[0]).unwrap();
+    assert_eq!(c.poll_transmit(), None, "the first records need no ACK");
+    c.handle_datagram(1, &flight[1]).unwrap();
+    c.handle_datagram(2, &far).unwrap();
+    assert_eq!(c.poll_transmit(), None);
+    c.handle_datagram(3, &flight[4]).unwrap();
+    let ack = c
+        .poll_transmit()
+        .expect("an out-of-order message is a disruption: ACK now (section 7.1)");
+    assert_eq!(ack[0] & 0xe0, 0x20);
+    assert_eq!(
+        ack[0] & 3,
+        2,
+        "an ACK is sent in the highest epoch the sender has (section 7 paragraph 7)"
+    );
+    let recs = open(&mut sv.wire.rx, &ack);
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0].2, ContentType13::Ack);
+    let n = usize::from(u16::from_be_bytes([recs[0].3[0], recs[0].3[1]]));
+    assert_eq!(
+        n,
+        3 * 16,
+        "the ServerHello, the EncryptedExtensions and the buffered Finished"
+    );
+    let nums: Vec<(u64, u64)> = recs[0].3[2..]
+        .chunks(16)
+        .map(|r| {
+            (
+                u64::from_be_bytes(r[..8].try_into().unwrap()),
+                u64::from_be_bytes(r[8..].try_into().unwrap()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        nums,
+        vec![(0, 0), (2, 0), (2, 3)],
+        "increasing, and not the dropped record (2, 4)"
+    );
+
+    // (b) An EncryptedExtensions before any ServerHello cannot be read: an empty ACK (section 7.1 paragraph 8).
+    let mut c = new_client(client_cfg(1200), 5);
+    let mut sv = ScriptedServer::new(ServerOpts::default());
+    let hello = c.poll_transmit().unwrap();
+    let flight = sv.on_client_hello(&hello);
+    c.handle_datagram(0, &flight[1]).unwrap();
+    let ack = c.poll_transmit().expect("an empty ACK");
+    assert_eq!((ack[0], &ack[11..]), (26, &[0u8, 2, 0, 0][..]));
+
+    // (c) The retransmission timer: 1000 ms doubling to 60 s (section 5.8.2), the same epoch and message_seq each time
+    // with new record numbers (sections 4.2.1 and 5.2), and an end when the budget is spent. A ClientHello nobody
+    // answers shows it.
+    let mut c = new_client(client_cfg(1200), 5);
+    let mut last = 0u64;
+    let mut gaps = Vec::new();
+    let mut numbers = Vec::new();
+    let first = c.poll_transmit().unwrap();
+    numbers.push(parse_record_header(&first).3);
+    loop {
+        let due = c
+            .next_deadline()
+            .expect("the ClientHello is retransmitted until answered");
+        gaps.push(due - last);
+        last = due;
+        match c.handle_timeout(due) {
+            Ok(()) => {}
+            Err(e) => {
+                assert_eq!(
+                    e,
+                    tlskit::error::Error::Invalid("handshake retransmission budget spent")
+                );
+                break;
+            }
+        }
+        let d = c.poll_transmit().expect("retransmission");
+        let (ct, _, epoch, seq, _) = parse_record_header(&d);
+        assert_eq!((ct, epoch), (22, 0), "the epoch of the original");
+        let f = parse_frags(&d[13..]);
+        assert_eq!((f[0].typ, f[0].seq), (1, 0), "the same message_seq");
+        numbers.push(seq);
+    }
+    assert_eq!(
+        gaps,
+        vec![
+            1000, 2000, 4000, 8000, 16000, 32000, 60000, 60000, 60000, 60000, 60000
+        ]
+    );
+    assert!(
+        numbers.windows(2).all(|w| w[1] > w[0]),
+        "a retransmission is a new record: {numbers:?}"
+    );
+    assert!(c.is_closed());
+    // An application profile may choose other values (section 5.8.2 paragraph 3): 400 ms for DTLS-SRTP.
+    let mut cfg = client_cfg(1200);
+    cfg.timer.initial_ms = 400;
+    let c = new_client(cfg, 5);
+    assert_eq!(c.next_deadline(), Some(400));
+    // The final flight of a client whose ServerHello flight took one second to arrive: the timer is 1.5 round trips
+    // (section 5.8.2 paragraph 5), the same epoch and message_seq on every retransmission.
+    let mut c = new_client(client_cfg(1200), 5);
+    let mut sv = ScriptedServer::new(ServerOpts::default());
+    let hello = c.poll_transmit().unwrap();
+    let flight = sv.on_client_hello(&hello);
+    for d in &flight {
+        c.handle_datagram(1000, d).unwrap();
+    }
+    assert!(c.is_established());
+    let first = c.poll_transmit().expect("the final flight");
+    sv.on_client_datagram(&first);
+    let mut last = 1000u64;
+    let mut gaps = Vec::new();
+    loop {
+        let due = c
+            .next_deadline()
+            .expect("the final flight is retransmitted until acknowledged");
+        gaps.push(due - last);
+        last = due;
+        if c.handle_timeout(due).is_err() {
+            break;
+        }
+        let d = c.poll_transmit().expect("retransmission");
+        let recs = sv.on_client_datagram(&d);
+        assert_eq!(recs[0].0, 2, "the epoch of the original");
+        let f = parse_frags(&recs[0].3);
+        assert_eq!((f[0].typ, f[0].seq), (20, 1), "the same message_seq");
+    }
+    assert_eq!(gaps[..4], [1500, 3000, 6000, 12000]);
+
+    // (d) The server acknowledges the client's final flight in epoch 3, and again, for a retransmission, for twice the
+    // MSL (section 5.8.1 paragraph 9); after that the old epoch is gone.
+    let mut s = new_server(server_cfg(1200), 9);
+    let mut c = ScriptedClient::new(ClientOpts::default());
+    let mut now = 0u64;
+    drive_scripted_client(&mut s, &mut c, &mut now);
+    assert!(s.is_established());
+    let (e, q) = c.finished_record.unwrap();
+    assert_eq!(
+        c.acks.last().unwrap().0,
+        3,
+        "the highest epoch the server has"
+    );
+    assert!(
+        c.acks.last().unwrap().1.contains(&(e, q)),
+        "the Finished record is acknowledged: {:?}",
+        c.acks
+    );
+    let acks = c.acks.len();
+    now += 10;
+    let again = c.resend_finished();
+    let new_q = c.wire.next_seq(2) - 1;
+    s.handle_datagram(now, &again).unwrap();
+    while let Some(d) = s.poll_transmit() {
+        c.on_server_datagram(&d);
+    }
+    assert_eq!(
+        c.acks.len(),
+        acks + 1,
+        "a retransmitted final flight is answered with a new ACK"
+    );
+    assert!(
+        c.acks.last().unwrap().1.contains(&(2, new_q)),
+        "{:?}",
+        c.acks.last()
+    );
+    // Not for a record that is not a handshake record: application data draws no ACK (section 7.1 paragraph 7).
+    let data = c.wire.seal(3, ContentType13::ApplicationData, b"x");
+    s.handle_datagram(now + 1, &data).unwrap();
+    assert_eq!(s.poll_transmit(), None);
+    assert_eq!(s.poll_event(), Some(Event::HandshakeComplete));
+    assert_eq!(s.poll_event(), Some(Event::ApplicationData(b"x".to_vec())));
+    // After twice the MSL the receive keys of epoch 2 are retired.
+    let hold = s.next_deadline().expect("the hold timer");
+    s.handle_timeout(hold).unwrap();
+    let late = c.resend_finished();
+    s.handle_datagram(hold + 1, &late).unwrap();
+    assert_eq!(s.poll_transmit(), None, "epoch 2 is gone");
+
+    // (e) A repeat of the client's flight makes the server repeat its own, at most once per 500 ms, and not at all once
+    // an ACK showed part of it arrived (section 5.8.1 paragraph 7 case 3).
+    let mut s = new_server(server_cfg(1200), 9);
+    let mut c = ScriptedClient::new(ClientOpts::default());
+    let hello = c.send_client_hello();
+    s.handle_datagram(0, &hello).unwrap();
+    let hrr = s.poll_transmit().unwrap();
+    assert_eq!(s.poll_transmit(), None);
+    c.on_server_datagram(&hrr);
+    let ch2 = {
+        let body = c.client_hello_body();
+        let f = dtls_fragment(1, body.len(), 1, 0, &body);
+        let n = c.wire.seq0;
+        c.wire.seq0 += 1;
+        plain_record(22, 0xFEFD, n, &f)
+    };
+    s.handle_datagram(10, &ch2).unwrap();
+    let mut first = 0;
+    while s.poll_transmit().is_some() {
+        first += 1;
+    }
+    assert!(first > 0);
+    s.handle_datagram(100, &ch2).unwrap();
+    assert_eq!(
+        s.poll_transmit(),
+        None,
+        "a repeat 90 ms after the flight is not answered"
+    );
+    s.handle_datagram(700, &ch2).unwrap();
+    let mut again = 0;
+    while s.poll_transmit().is_some() {
+        again += 1;
+    }
+    assert_eq!(
+        again, first,
+        "a repeat 690 ms after is answered with the whole flight"
+    );
+
+    // (g) An ACK may not name an epoch above its own (erratum 8108): fatal when protected; an unauthenticated one is
+    // ignored whole, so that a forged record cannot end the association.
+    let (mut s, mut c, now) = established_scripted();
+    let mut body = vec![0, 16];
+    body.extend_from_slice(&5u64.to_be_bytes());
+    body.extend_from_slice(&0u64.to_be_bytes());
+    let forged = c.wire.plain(26, &body);
+    s.handle_datagram(now, &forged).unwrap();
+    assert!(s.is_established());
+    let high = c.wire.seal(3, ContentType13::Ack, &body);
+    assert_eq!(
+        s.handle_datagram(now, &high),
+        Err(tlskit::error::Error::Alert(Alert::IllegalParameter))
+    );
+
+    // (f) No more than ten records in one transmission (section 5.8.3 paragraph 2): a flight of dozens of fragments goes
+    // out ten at a time, more as ACKs come in.
+    let mut s = new_server(server_cfg(60), 9);
+    let mut c = ScriptedClient::new(ClientOpts::default());
+    let hello = c.send_client_hello();
+    s.handle_datagram(0, &hello).unwrap();
+    while let Some(d) = s.poll_transmit() {
+        c.on_server_datagram(&d);
+    }
+    let ch2 = {
+        let body = c.client_hello_body();
+        let f = dtls_fragment(1, body.len(), 1, 0, &body);
+        let n = c.wire.seq0;
+        c.wire.seq0 += 1;
+        plain_record(22, 0xFEFD, n, &f)
+    };
+    let before = c.fragments.len();
+    s.handle_datagram(10, &ch2).unwrap();
+    let mut records = 0;
+    while let Some(d) = s.poll_transmit() {
+        c.on_server_datagram(&d);
+        records += 1;
+    }
+    assert!(
+        records > 0 && c.fragments.len() - before <= 10,
+        "{} fragments in the first transmission",
+        c.fragments.len() - before
+    );
+}
+
+#[test]
+fn flight_timer_adapts_to_the_measured_round_trip() {
+    // RFC 9147 section 5.8.2 paragraph 5: after a message was sent and acknowledged without retransmission the timer
+    // becomes 1.5 times the measured round trip. 200 ms each way: the server's flight is acknowledged by the client's
+    // flight 400 ms after it was sent, so a ticket sent later has a retransmit timer of 600 ms and not 1000.
+    let net = Net {
+        latency_ms: 200,
+        ..Net::default()
+    };
+    let mut sim = new_pair(1200, |_| {}, |_| {}, net, 7);
+    sim.run(5_000);
+    assert!(sim.handshake_done());
+    for l in &sim.log {
+        eprintln!("{} {:?} {}", l.3, l.0, l.1.len());
+    }
+    let now = sim.now;
+    sim.server
+        .send_new_session_ticket(now, 3600, 7, b"n", b"ticket")
+        .unwrap();
+    let due = sim.server.next_deadline().unwrap();
+    assert_eq!(due - now, 600);
+}
+
+#[test]
+fn cookie_exchange_through_hello_retry_request_and_the_client_hello_fields() {
+    // The ClientHello of a real client (RFC 9147 section 5.3): {254,253}, an empty legacy_session_id and legacy_cookie,
+    // compression null only, and `supported_versions` carrying only 0xfefc.
+    let mut c = new_client(client_cfg(1200), 5);
+    let d = c.poll_transmit().unwrap();
+    let body = &parse_frags(&d[13..])[0].body;
+    assert_eq!(&body[..2], &[0xFE, 0xFD]);
+    assert_eq!(body[34], 0, "legacy_session_id is empty");
+    assert_eq!(
+        body[35], 0,
+        "legacy_cookie is empty (section 5.1 paragraph 7)"
+    );
+    let suites = usize::from(u16::from_be_bytes([body[36], body[37]]));
+    assert_eq!(
+        &body[38 + suites..38 + suites + 2],
+        &[1, 0],
+        "legacy_compression_methods: null"
+    );
+    let find = |t: u16| -> Option<Vec<u8>> {
+        let mut p = 38 + suites + 2;
+        let el = usize::from(u16::from_be_bytes([body[p], body[p + 1]]));
+        p += 2;
+        let end = p + el;
+        while p < end {
+            let et = u16::from_be_bytes([body[p], body[p + 1]]);
+            let l = usize::from(u16::from_be_bytes([body[p + 2], body[p + 3]]));
+            if et == t {
+                return Some(body[p + 4..p + 4 + l].to_vec());
+            }
+            p += 4 + l;
+        }
+        None
+    };
+    assert_eq!(
+        find(43),
+        Some(vec![2, 0xFE, 0xFC]),
+        "supported_versions: DTLS 1.3 only"
+    );
+    assert_eq!(
+        find(44),
+        None,
+        "no cookie extension in the first ClientHello"
+    );
+
+    // A server that runs the cookie exchange answers with a HelloRetryRequest and keeps no state (section 5.1).
+    let mut s = new_server(server_cfg(1200), 9);
+    let mut sc = ScriptedClient::new(ClientOpts::default());
+    let hello1 = sc.send_client_hello();
+    s.handle_datagram(0, &hello1).unwrap();
+    let hrr_dg = s.poll_transmit().unwrap();
+    assert_eq!(
+        s.poll_transmit(),
+        None,
+        "one datagram, never retransmitted by the server"
+    );
+    assert!(s.is_stateless());
+    assert_eq!(s.next_deadline(), None, "no timer while stateless");
+    assert!(
+        hrr_dg.len() <= 3 * hello1.len(),
+        "no more than three times: {} against {}",
+        hrr_dg.len(),
+        hello1.len()
+    );
+    let hrr = &parse_frags(&hrr_dg[13..])[0];
+    assert_eq!((hrr.typ, hrr.seq), (2, 0));
+    assert_eq!(&hrr.body[2..34], &HRR_RANDOM, "a HelloRetryRequest");
+    // The cookie holds a hash of the first ClientHello, not its contents (section 11 paragraph 5).
+    let cookie_at = hrr.body.windows(2).position(|w| w == [0, 44]).unwrap();
+    let cookie = &hrr.body[cookie_at + 6..];
+    assert_eq!(cookie.len(), 1 + 2 + 2 + 32 + 32);
+    assert!(
+        !hrr_dg.windows(32).any(|w| w == [0x11u8; 32]),
+        "the ClientHello random is not in the answer"
+    );
+    // The same ClientHello again gives the same HelloRetryRequest body (nothing was remembered).
+    s.handle_datagram(1, &hello1).unwrap();
+    let again = s.poll_transmit().unwrap();
+    assert_eq!(parse_frags(&again[13..])[0].body, hrr.body);
+    assert!(s.is_stateless());
+
+    // The second ClientHello is accepted by the same server, and by a brand new one with the same secret and address
+    // (stateless), and refused by one for another address (the cookie depends on the client's address, section 11).
+    sc.on_server_datagram(&hrr_dg);
+    let ch2 = {
+        let body = sc.client_hello_body();
+        let f = dtls_fragment(1, body.len(), 1, 0, &body);
+        plain_record(22, 0xFEFD, 2, &f)
+    };
+    let mut fresh = new_server(server_cfg(1200), 10);
+    fresh.handle_datagram(5, &ch2).unwrap();
+    assert!(
+        !fresh.is_stateless(),
+        "accepted by a server that never saw the first ClientHello"
+    );
+    let mut other_cfg = server_cfg(1200);
+    // The same length as the right address, so that only its bytes differ.
+    other_cfg.client_address = b"198.51.100.8:50123".to_vec();
+    let mut other = new_server(other_cfg, 10);
+    assert_eq!(
+        other.handle_datagram(5, &ch2),
+        Err(tlskit::error::Error::Alert(Alert::IllegalParameter))
+    );
+    // A cookie with one octet changed is illegal_parameter, and the server is then closed with an alert queued.
+    let mut bad = ch2.clone();
+    let at = bad.windows(cookie.len()).position(|w| w == cookie).unwrap() + 10;
+    bad[at] ^= 1;
+    let mut s2 = new_server(server_cfg(1200), 10);
+    assert_eq!(
+        s2.handle_datagram(5, &bad),
+        Err(tlskit::error::Error::Alert(Alert::IllegalParameter))
+    );
+    assert!(s2.is_closed() && s2.poll_transmit().is_some());
+    // Rotation: the previous secret still verifies, the one before it does not (section 5.1 paragraph 12).
+    let mut rot = new_server(server_cfg(1200), 10);
+    rot.rotate_cookie_secret([1; 32]);
+    let mut rot_ok = rot;
+    assert!(rot_ok.handle_datagram(5, &ch2).is_ok(), "one rotation");
+    let mut rot2 = new_server(server_cfg(1200), 10);
+    rot2.rotate_cookie_secret([1; 32]);
+    rot2.rotate_cookie_secret([2; 32]);
+    assert_eq!(
+        rot2.handle_datagram(5, &ch2),
+        Err(tlskit::error::Error::Alert(Alert::IllegalParameter)),
+        "two rotations"
+    );
+    // Cookies expire: a cookie made in one period verifies in it and the next, not later.
+    let mut cfg = server_cfg(1200);
+    cfg.cookie_period_ms = 1000;
+    let mut t = new_server(cfg.clone(), 11);
+    let mut tc = ScriptedClient::new(ClientOpts::default());
+    t.handle_datagram(0, &tc.send_client_hello()).unwrap();
+    let h = t.poll_transmit().unwrap();
+    tc.on_server_datagram(&h);
+    let body = tc.client_hello_body();
+    let ch2 = plain_record(22, 0xFEFD, 2, &dtls_fragment(1, body.len(), 1, 0, &body));
+    let mut t_late = new_server(cfg.clone(), 11);
+    assert_eq!(
+        t_late.handle_datagram(2500, &ch2),
+        Err(tlskit::error::Error::Alert(Alert::IllegalParameter)),
+        "two periods later"
+    );
+    let mut t_next = new_server(cfg.clone(), 11);
+    assert!(
+        t_next.handle_datagram(1500, &ch2).is_ok(),
+        "the next period"
+    );
+
+    // A ClientHello with a legacy_cookie is illegal_parameter (section 5.3).
+    let mut s3 = new_server(server_cfg(1200), 10);
+    let mut bad_client = ScriptedClient::new(ClientOpts {
+        legacy_cookie: vec![1, 2, 3],
+        ..ClientOpts::default()
+    });
+    assert_eq!(
+        s3.handle_datagram(0, &bad_client.send_client_hello()),
+        Err(tlskit::error::Error::Alert(Alert::IllegalParameter))
+    );
+    // supported_versions without DTLS 1.3 is protocol_version.
+    let mut s4 = new_server(server_cfg(1200), 10);
+    let mut old = ScriptedClient::new(ClientOpts {
+        versions: vec![0xFEFD, 0xFEFF],
+        ..ClientOpts::default()
+    });
+    assert_eq!(
+        s4.handle_datagram(0, &old.send_client_hello()),
+        Err(tlskit::error::Error::Alert(Alert::ProtocolVersion))
+    );
+
+    // The client: a cookie in the HelloRetryRequest is echoed in the second ClientHello (checked by the scripted server
+    // in `independent_peers...`), a second HelloRetryRequest is unexpected_message (section 5.1 paragraph 16), one that
+    // changes nothing is illegal_parameter, and HelloVerifyRequest is not a DTLS 1.3 message (section 5.2 paragraph 8).
+    let mut c = new_client(client_cfg(1200), 5);
+    let mut sv = ScriptedServer::new(ServerOpts::default());
+    let hello = c.poll_transmit().unwrap();
+    let _ = sv.on_client_hello(&hello);
+    let hrr1 = sv.send(0, 2, 0, &hrr_body(Some(&[7; 16]), 0));
+    c.handle_datagram(0, &hrr1[0]).unwrap();
+    let ch2 = c.poll_transmit().expect("a second ClientHello");
+    let f2 = &parse_frags(&ch2[13..])[0];
+    assert_eq!(f2.seq, 1, "the second ClientHello is message_seq 1");
+    let want = [&[0u8, 44, 0, 18, 0, 16][..], &[7u8; 16][..]].concat();
+    assert!(
+        f2.body.windows(want.len()).any(|w| w == want.as_slice()),
+        "the cookie is echoed"
+    );
+    let hrr2 = sv.send(0, 2, 1, &hrr_body(Some(&[8; 16]), 0));
+    assert_eq!(
+        c.handle_datagram(1, &hrr2[0]),
+        Err(tlskit::error::Error::Alert(Alert::UnexpectedMessage))
+    );
+    let mut c = new_client(client_cfg(1200), 5);
+    let _ = c.poll_transmit();
+    let nothing = sv.send(0, 2, 0, &hrr_body(None, 0));
+    assert_eq!(
+        c.handle_datagram(0, &nothing[0]),
+        Err(tlskit::error::Error::Alert(Alert::IllegalParameter))
+    );
+    let mut c = new_client(client_cfg(1200), 5);
+    let _ = c.poll_transmit();
+    let hvr = plain_record(22, 0xFEFD, 0, &dtls_fragment(3, 3, 0, 0, &[0xFE, 0xFD, 0]));
+    // Unauthenticated and not a DTLS 1.3 message: dropped, the association goes on.
+    assert_eq!(c.handle_datagram(0, &hvr), Ok(()));
+    assert!(!c.is_closed());
+    assert_eq!(c.poll_transmit(), None);
+    // A server never sends a HelloVerifyRequest or a ChangeCipherSpec: the plaintext handshake types of a whole
+    // exchange are HelloRetryRequest and ServerHello (2) and ClientHello (1) only.
+    let mut sim = new_pair(1200, |_| {}, |_| {}, lossless(), 7);
+    sim.run(30_000);
+    for l in &sim.log {
+        if l.1[0] == 22 {
+            let len = parse_record_header(&l.1).4;
+            assert!(
+                parse_frags(&l.1[13..13 + len])
+                    .iter()
+                    .all(|f| f.typ == 1 || f.typ == 2)
+            );
+        }
+        assert_ne!(l.1[0], 20);
+    }
+
+    // A group the client sent no share for: the server answers with a HelloRetryRequest naming it (and, with no
+    // cookie exchange configured, still carries a cookie because that is how it stays stateless), and the handshake
+    // completes with the second ClientHello.
+    let mut sim = new_pair(
+        1200,
+        |c| {
+            c.groups = vec![
+                tlskit::tls13::NamedGroup::SECP256R1,
+                tlskit::tls13::NamedGroup::X25519,
+            ]
+        },
+        |s| {
+            s.groups = vec![tlskit::tls13::NamedGroup::X25519];
+            s.require_cookie = false;
+        },
+        lossless(),
+        7,
+    );
+    sim.run(30_000);
+    assert!(sim.handshake_done(), "{:?} {:?}", sim.cerr, sim.serr);
+    assert_eq!(
+        sim.client.named_group(),
+        Some(tlskit::tls13::NamedGroup::X25519)
+    );
+    let hellos = sim
+        .datagrams(Dir::ClientToServer)
+        .iter()
+        .filter(|d| d[0] == 22 && parse_frags(&d[13..])[0].typ == 1)
+        .count();
+    assert_eq!(
+        hellos, 2,
+        "ClientHello, then ClientHello after the HelloRetryRequest"
+    );
+}
+
+/// The two epoch bits of a unified header: epoch 3 is 3, epoch 4 is 0.
+fn epoch_of(d: &[u8]) -> u64 {
+    assert_eq!(d[0] & 0xe0, 0x20, "a protected record");
+    u64::from(d[0] & 3)
+}
+
+/// An established scripted client against a real server, and the client's and the server's application secrets.
+fn established_scripted() -> (
+    tlskit::dtls13_server::Server<tlskit::signer::EcdsaSigner>,
+    ScriptedClient,
+    u64,
+) {
+    let mut s = new_server(server_cfg(1200), 9);
+    let mut c = ScriptedClient::new(ClientOpts::default());
+    let mut now = 0u64;
+    drive_scripted_client(&mut s, &mut c, &mut now);
+    assert!(s.is_established() && c.finished_seen);
+    while s.poll_event().is_some() {}
+    (s, c, now)
+}
+
+#[test]
+fn key_update_with_acknowledgement_and_epoch_switch() {
+    // (a) Between the real engines: the new keys are used only after the KeyUpdate is acknowledged, and the peer's
+    // update_requested makes it update too (RFC 9147 section 8).
+    let mut sim = new_pair(1200, |_| {}, |_| {}, lossless(), 7);
+    sim.run(30_000);
+    assert!(sim.handshake_done());
+    let now = sim.now;
+    sim.client.key_update(now, true).unwrap();
+    assert_eq!(
+        sim.client.key_update(now, false),
+        Err(tlskit::error::Error::Invalid(
+            "a KeyUpdate is already unacknowledged"
+        )),
+        "no second KeyUpdate before the first is acknowledged"
+    );
+    assert_eq!(sim.client.send_epoch(), 3, "still the old keys");
+    sim.send_client(b"during the update");
+    let sent = sim.log.len();
+    assert_eq!(
+        epoch_of(&sim.log[sent - 1].1),
+        3,
+        "a record sent before the ACK uses the old epoch"
+    );
+    let t = now + 2_000;
+    sim.run(t);
+    assert!(
+        sim.cevents.contains(&Event::KeyUpdated { send_epoch: 4 }),
+        "{:?}",
+        sim.cevents
+    );
+    assert!(
+        sim.sevents.contains(&Event::KeyUpdated { send_epoch: 4 }),
+        "the update was requested: {:?}",
+        sim.sevents
+    );
+    assert_eq!((sim.client.send_epoch(), sim.server.send_epoch()), (4, 4));
+    let before = sim.cevents.len();
+    sim.send_client(b"after the update");
+    sim.send_server(b"after the update, too");
+    let last_c = sim
+        .log
+        .iter()
+        .rev()
+        .find(|l| l.0 == Dir::ClientToServer)
+        .unwrap();
+    assert_eq!(epoch_of(&last_c.1), 4 & 3, "epoch 4: the low two bits");
+    let t = sim.now + 100;
+    sim.run(t);
+    assert!(app_data(&sim.sevents).contains(&b"after the update".to_vec()));
+    assert!(app_data(&sim.cevents[before..]).contains(&b"after the update, too".to_vec()));
+    assert!(
+        app_data(&sim.sevents).contains(&b"during the update".to_vec()),
+        "the old epoch was still accepted"
+    );
+
+    // (b) The ACK is lost: the KeyUpdate is retransmitted in the old epoch, no record uses the new keys meanwhile, and
+    // the keys switch after the ACK finally arrives.
+    let net = Net {
+        blackout: Some((Dir::ServerToClient, 100, 2_500)),
+        ..lossless()
+    };
+    let mut sim = new_pair(1200, |_| {}, |_| {}, net, 7);
+    sim.run(90);
+    assert!(sim.handshake_done());
+    sim.now = 100;
+    sim.client.key_update(100, false).unwrap();
+    sim.flush();
+    let mut t = 100;
+    while t < 2_400 {
+        t += 100;
+        sim.run(t);
+        sim.send_client(&[1, 2, 3]);
+    }
+    for l in sim
+        .log
+        .iter()
+        .filter(|l| l.0 == Dir::ClientToServer && l.3 >= 100 && l.3 < 2_500)
+    {
+        assert_eq!(
+            epoch_of(&l.1),
+            3,
+            "no record under the new keys before the ACK: sent at {}",
+            l.3
+        );
+    }
+    assert!(!sim.cevents.contains(&Event::KeyUpdated { send_epoch: 4 }));
+    sim.run(10_000);
+    assert!(
+        sim.cevents.contains(&Event::KeyUpdated { send_epoch: 4 }),
+        "{:?} {:?}",
+        sim.cevents,
+        sim.cerr
+    );
+    assert_eq!(sim.client.send_epoch(), 4);
+    assert!(sim.serr.is_none() && sim.cerr.is_none());
+
+    // (c) The receiver keeps the old keys until a record under the new ones decrypts (section 8 paragraph 3): a scripted
+    // client updates, then sends under both epochs, in a different order than it made them.
+    let (mut s, mut c, mut now) = established_scripted();
+    let (c_ap, _) = c.app.clone().unwrap();
+    let next = xl::<tlskit::sha2::Sha256>(DTLS, &c_ap, "traffic upd", b"", 32);
+    let seq = c.next_seq;
+    c.next_seq += 1;
+    let ku = c.wire.seal(
+        3,
+        ContentType13::Handshake,
+        &dtls_fragment(24, 1, seq, 0, &[0]),
+    );
+    c.wire
+        .tx
+        .install_epoch(4, Tls13Suite::Aes128GcmSha256, &next)
+        .unwrap();
+    now += 1;
+    s.handle_datagram(now, &ku).unwrap();
+    let ack = s.poll_transmit().expect("every KeyUpdate is acknowledged");
+    assert_eq!(
+        epoch_of(&ack),
+        3,
+        "the ACK goes in the sender's epoch: the server has not updated"
+    );
+    c.on_server_datagram(&ack);
+    assert_eq!(
+        c.acks.last().unwrap().1,
+        vec![(3, c.acks.last().unwrap().1[0].1)]
+    );
+    assert!(
+        s.poll_transmit().is_none(),
+        "update_requested was not set: the server does not update"
+    );
+    let new1 = c
+        .wire
+        .seal(4, ContentType13::ApplicationData, b"new keys 1");
+    let old1 = c
+        .wire
+        .seal(3, ContentType13::ApplicationData, b"old keys late");
+    let old2 = c
+        .wire
+        .seal(3, ContentType13::ApplicationData, b"old keys after");
+    s.handle_datagram(now, &old1).unwrap();
+    s.handle_datagram(now, &new1).unwrap();
+    s.handle_datagram(now, &old2).unwrap();
+    let got: Vec<Event> = std::iter::from_fn(|| s.poll_event()).collect();
+    assert_eq!(
+        got,
+        vec![
+            Event::ApplicationData(b"old keys late".to_vec()),
+            Event::ApplicationData(b"new keys 1".to_vec()),
+        ],
+        "the old keys serve until a new-key record decrypts, and not after"
+    );
+
+    // (d) update_requested: the server updates, in epoch 3 until its KeyUpdate is acknowledged.
+    let (mut s, mut c, mut now) = established_scripted();
+    let (c_ap, s_ap) = c.app.clone().unwrap();
+    let seq = c.next_seq;
+    c.next_seq += 1;
+    let ku = c.wire.seal(
+        3,
+        ContentType13::Handshake,
+        &dtls_fragment(24, 1, seq, 0, &[1]),
+    );
+    now += 1;
+    s.handle_datagram(now, &ku).unwrap();
+    let mut seen = Vec::new();
+    while let Some(d) = s.poll_transmit() {
+        seen.push(d);
+    }
+    assert_eq!(seen.len(), 2, "the ACK and the server's own KeyUpdate");
+    assert!(seen.iter().all(|d| epoch_of(d) == 3));
+    for d in &seen {
+        c.on_server_datagram(d);
+    }
+    let their_ku = {
+        let mut rx = Dtls13Receiver::new();
+        rx.install_epoch(3, Tls13Suite::Aes128GcmSha256, &s_ap)
+            .unwrap();
+        // The KeyUpdate record is the one that is not the ACK.
+        let mut found = None;
+        for d in &seen {
+            for r in open(&mut rx, d) {
+                if r.2 == ContentType13::Handshake {
+                    found = Some(parse_frags(&r.3));
+                }
+            }
+        }
+        found.expect("a KeyUpdate")
+    };
+    assert_eq!(
+        (their_ku[0].typ, their_ku[0].body.clone()),
+        (24, vec![0]),
+        "update_not_requested"
+    );
+    s.send_application_data(now, b"before the ack").unwrap();
+    let d = s.poll_transmit().unwrap();
+    assert_eq!(epoch_of(&d), 3);
+    // Acknowledge it (in the epoch the client already uses: 4 after its own update, here 3 for brevity).
+    let ack_body = {
+        let mut b = vec![0, 16];
+        b.extend_from_slice(&3u64.to_be_bytes());
+        // The KeyUpdate record is the second record the server sent in epoch 3 (the ACK was the first).
+        b.extend_from_slice(&1u64.to_be_bytes());
+        b
+    };
+    let ack = c.wire.seal(3, ContentType13::Ack, &ack_body);
+    // The client's own receive side must update to read epoch 4: derive from the server secret.
+    let s_next = xl::<tlskit::sha2::Sha256>(DTLS, &s_ap, "traffic upd", b"", 32);
+    c.wire
+        .rx
+        .install_epoch(4, Tls13Suite::Aes128GcmSha256, &s_next)
+        .unwrap();
+    s.handle_datagram(now + 2, &ack).unwrap();
+    assert_eq!(
+        s.send_epoch(),
+        4,
+        "the server switched once the KeyUpdate was acknowledged"
+    );
+    assert_eq!(s.poll_event(), Some(Event::KeyUpdated { send_epoch: 4 }));
+    s.send_application_data(now + 3, b"after the ack").unwrap();
+    let d = s.poll_transmit().unwrap();
+    assert_eq!(epoch_of(&d), 4 & 3);
+    let recs = open(&mut c.wire.rx, &d);
+    assert_eq!(recs[0].3, b"after the ack");
+    let _ = c_ap;
+}
+
+#[test]
+fn post_handshake_messages_and_their_per_category_state_machines() {
+    // Several NewSessionTickets may be outstanding at once, each its own state machine (RFC 9147 section 5.8.4), each
+    // delivered once and acknowledged once per record.
+    let mut sim = new_pair(1200, |_| {}, |_| {}, lossless(), 7);
+    sim.run(30_000);
+    assert!(sim.handshake_done());
+    let now = sim.now;
+    for i in 0..3u8 {
+        sim.server
+            .send_new_session_ticket(now, 3600, u32::from(i), &[i], &[0xA0 + i; 20])
+            .unwrap();
+    }
+    sim.flush();
+    let t = now + 2_000;
+    sim.run(t);
+    let tickets: Vec<&tlskit::dtls13_client::SessionTicket> = sim
+        .cevents
+        .iter()
+        .filter_map(|e| match e {
+            Event::NewSessionTicket(t) => Some(t),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(tickets.len(), 3, "{:?}", sim.cevents);
+    for (i, t) in tickets.iter().enumerate() {
+        assert_eq!(
+            (
+                t.lifetime,
+                t.age_add as usize,
+                t.nonce.clone(),
+                t.ticket.clone()
+            ),
+            (3600, i, vec![i as u8], vec![0xA0 + i as u8; 20])
+        );
+    }
+    // All three were acknowledged: the server has nothing left to retransmit (only the hold timer remains).
+    let later = sim.now + 100_000;
+    let n = sim.log.len();
+    sim.run(later);
+    assert!(
+        sim.log[n..]
+            .iter()
+            .all(|l| l.0 == Dir::ClientToServer || l.1.len() < 5),
+        "a flight went on being retransmitted"
+    );
+    // The ticket is a credential: Debug shows no octets of it.
+    assert!(
+        !format!("{:?}", sim.cevents).contains("160"),
+        "{:?}",
+        sim.cevents
+    );
+
+    // A ticket whose datagram is lost is retransmitted by its own timer; one whose ACK is lost is retransmitted and
+    // acknowledged again but delivered once.
+    for blackout in [(Dir::ServerToClient, 0u64, 1), (Dir::ClientToServer, 0, 1)] {
+        let mut sim = new_pair(1200, |_| {}, |_| {}, lossless(), 7);
+        sim.run(30_000);
+        let now = sim.now;
+        sim.net.blackout = Some((blackout.0, now, now + 1_500));
+        sim.server
+            .send_new_session_ticket(now, 60, 1, b"n", b"ticket one")
+            .unwrap();
+        sim.flush();
+        let t = now + 20_000;
+        sim.run(t);
+        let got = sim
+            .cevents
+            .iter()
+            .filter(|e| matches!(e, Event::NewSessionTicket(_)))
+            .count();
+        assert_eq!(got, 1, "{blackout:?}: delivered exactly once");
+    }
+
+    // A KeyUpdate and a ticket are independent: both complete, and the switch to the new keys follows the
+    // acknowledgement of both (erratum 8047).
+    let mut sim = new_pair(1200, |_| {}, |_| {}, lossless(), 7);
+    sim.run(30_000);
+    let now = sim.now;
+    sim.server
+        .send_new_session_ticket(now, 60, 1, b"n", b"ticket two")
+        .unwrap();
+    sim.server.key_update(now, false).unwrap();
+    assert_eq!(
+        sim.server.key_update(now, false),
+        Err(tlskit::error::Error::Invalid(
+            "a KeyUpdate is already unacknowledged"
+        )),
+        "one KeyUpdate at a time"
+    );
+    sim.flush();
+    let t = now + 5_000;
+    sim.run(t);
+    assert!(
+        sim.cevents
+            .iter()
+            .any(|e| matches!(e, Event::NewSessionTicket(_)))
+    );
+    assert!(sim.sevents.contains(&Event::KeyUpdated { send_epoch: 4 }));
+
+    // A client does not send tickets, and a post-handshake message this crate does not build (a CertificateRequest) is
+    // unexpected_message, not ignored.
+    let (mut s, mut c, now) = established_scripted();
+    let seq = c.next_seq;
+    c.next_seq += 1;
+    let nst = c.wire.seal(
+        3,
+        ContentType13::Handshake,
+        &dtls_fragment(4, 1, seq, 0, &[0]),
+    );
+    assert_eq!(
+        s.handle_datagram(now, &nst),
+        Err(tlskit::error::Error::Alert(Alert::UnexpectedMessage))
+    );
+    let mut cl = new_client(client_cfg(1200), 5);
+    let mut sv = ScriptedServer::new(ServerOpts::default());
+    let flight = sv.on_client_hello(&cl.poll_transmit().unwrap());
+    for d in &flight {
+        cl.handle_datagram(0, d).unwrap();
+    }
+    assert!(cl.is_established());
+    let (_, s_ap) = sv.app.clone().unwrap();
+    let _ = s_ap;
+    let cr = sv.send(3, 13, 5, &[0, 0, 0]);
+    assert_eq!(
+        cl.handle_datagram(1, &cr[0]),
+        Err(tlskit::error::Error::Alert(Alert::UnexpectedMessage))
+    );
+}
+
+#[test]
+fn alerts_closure_and_new_associations() {
+    // A fatal error sends the alert, and a repeat of the offending record draws a new one (RFC 9147 section 5.10
+    // paragraph 1), a few times only: a peer that goes on is not answered forever.
+    let mut c = new_client(client_cfg(1200), 5);
+    let mut sv = ScriptedServer::new(ServerOpts::default());
+    let flight = sv.on_client_hello(&c.poll_transmit().unwrap());
+    c.handle_datagram(0, &flight[0]).unwrap();
+    let bad = sv.wire.seal(
+        2,
+        ContentType13::Handshake,
+        &dtls_fragment(11, 2, 1, 0, &[0, 0]),
+    );
+    // A Certificate where EncryptedExtensions belongs.
+    assert_eq!(
+        c.handle_datagram(1, &bad),
+        Err(tlskit::error::Error::Alert(Alert::UnexpectedMessage))
+    );
+    assert!(c.is_closed());
+    let mut alerts = 0;
+    while c.poll_transmit().is_some() {
+        alerts += 1;
+    }
+    assert_eq!(alerts, 1);
+    let mut repeated = 0;
+    for i in 0..20 {
+        c.handle_datagram(2 + i, &bad).unwrap();
+        while c.poll_transmit().is_some() {
+            repeated += 1;
+        }
+    }
+    assert!(
+        (1..=8).contains(&repeated),
+        "{repeated} repeats of the alert: a new one, but not without end"
+    );
+
+    // A valid close_notify ends the association; records after it, by epoch and sequence number, are ignored; the
+    // closure is answered (section 5.10 paragraph 2, RFC 9846 section 6.1).
+    let (mut s, mut c, now) = established_scripted();
+    let early = c.wire.seal(3, ContentType13::ApplicationData, b"before");
+    let close = c.wire.seal(3, ContentType13::Alert, &[1, 0]);
+    let after = c
+        .wire
+        .seal(3, ContentType13::ApplicationData, b"after the closure");
+    // The datagram order is reversed: the record after the alert arrives first, then the alert.
+    let both = [after.clone(), early.clone()].concat();
+    s.handle_datagram(now, &both).unwrap();
+    s.handle_datagram(now, &close).unwrap();
+    s.handle_datagram(now, &after).unwrap();
+    let evs: Vec<Event> = std::iter::from_fn(|| s.poll_event()).collect();
+    assert!(evs.contains(&Event::ApplicationData(b"before".to_vec())));
+    assert_eq!(evs.last(), Some(&Event::Closed));
+    assert!(s.is_closed());
+    let reply = s.poll_transmit().expect("close_notify answered");
+    let recs = open(&mut c.wire.rx, &reply);
+    assert!(
+        recs.iter()
+            .any(|r| r.2 == ContentType13::Alert && r.3 == vec![1, 0])
+    );
+    // Within one datagram: the alert, then a record with a higher sequence number is ignored, a lower one is not.
+    let (mut s, mut c, now) = established_scripted();
+    let low = c.wire.seal(3, ContentType13::ApplicationData, b"low");
+    let close = c.wire.seal(3, ContentType13::Alert, &[1, 0]);
+    let high = c.wire.seal(3, ContentType13::ApplicationData, b"high");
+    s.handle_datagram(now, &[close, high, low].concat())
+        .unwrap();
+    let evs: Vec<Event> = std::iter::from_fn(|| s.poll_event()).collect();
+    assert!(
+        !evs.contains(&Event::ApplicationData(b"high".to_vec())),
+        "{evs:?}"
+    );
+
+    // A fatal alert from the peer ends the association with the event and the error; nothing is sent back.
+    let (mut s, mut c, now) = established_scripted();
+    let fatal = c.wire.seal(3, ContentType13::Alert, &[2, 40]);
+    assert_eq!(
+        s.handle_datagram(now, &fatal),
+        Err(tlskit::error::Error::Alert(Alert::HandshakeFailure))
+    );
+    assert_eq!(s.poll_event(), Some(Event::Alert(Alert::HandshakeFailure)));
+    assert_eq!(s.poll_transmit(), None);
+
+    // An unauthenticated epoch-0 alert does not end an established association; one before the keys exist ends the
+    // client's attempt.
+    let (mut s, _c, now) = established_scripted();
+    let spoof = plain_record(21, 0xFEFD, 99, &[2, 40]);
+    s.handle_datagram(now, &spoof).unwrap();
+    assert!(s.is_established());
+    let mut c = new_client(client_cfg(1200), 5);
+    let _ = c.poll_transmit();
+    assert_eq!(
+        c.handle_datagram(0, &plain_record(21, 0xFEFD, 0, &[2, 40])),
+        Err(tlskit::error::Error::Alert(Alert::HandshakeFailure))
+    );
+
+    // An epoch-0 ClientHello on an association that exists never destroys it (section 5.11 paragraph 1): the engine
+    // reads it as a stale retransmission, and data still flows.
+    let (mut s, mut c, now) = established_scripted();
+    let hello = c.send_client_hello();
+    s.handle_datagram(now, &hello).unwrap();
+    assert!(s.is_established() && !s.is_closed());
+    let data = c
+        .wire
+        .seal(3, ContentType13::ApplicationData, b"still here");
+    s.handle_datagram(now, &data).unwrap();
+    assert_eq!(
+        s.poll_event(),
+        Some(Event::ApplicationData(b"still here".to_vec()))
+    );
+
+    // close() sends close_notify in the application epoch, and a peer's closure after ours ends the association.
+    let mut sim = new_pair(1200, |_| {}, |_| {}, lossless(), 7);
+    sim.run(30_000);
+    sim.client.close().unwrap();
+    sim.flush();
+    let t = sim.now + 1_000;
+    sim.run(t);
+    assert!(sim.sevents.contains(&Event::Closed));
+    assert!(sim.server.is_closed());
+}
+
+#[test]
+fn path_mtu_record_size_and_the_retransmission_back_off() {
+    // Every datagram fits the size the caller gave, whatever the flight (RFC 9147 sections 4.3 and 4.4).
+    for pmtu in [1200usize, 500, 200, 80] {
+        let mut sim = new_pair(
+            pmtu,
+            |c| c.min_pmtu = 64,
+            |s| s.min_pmtu = 64,
+            lossless(),
+            7,
+        );
+        sim.run(120_000);
+        assert!(sim.handshake_done(), "pmtu {pmtu}");
+        assert!(
+            sim.log.iter().all(|l| l.1.len() <= pmtu),
+            "pmtu {pmtu}: {:?}",
+            sim.log.iter().map(|l| l.1.len()).max()
+        );
+        // A message too big for one record is fragmented at once: the Certificate (1.8 KiB) is in several records.
+        if pmtu < 1800 {
+            assert!(
+                sim.log
+                    .iter()
+                    .filter(|l| l.0 == Dir::ServerToClient)
+                    .count()
+                    > 3,
+                "pmtu {pmtu}"
+            );
+        }
+    }
+    // The record expansion is discoverable (section 4.4 paragraph 6): 5 octets of header, 1 of inner type, 16 of tag,
+    // and application data larger than the room is refused rather than sent too big.
+    let expansion = tlskit::dtls13_client::Client::<Auth>::record_expansion();
+    assert_eq!(expansion, 22);
+    let mut sim = new_pair(300, |_| {}, |_| {}, lossless(), 7);
+    sim.run(60_000);
+    assert!(sim.handshake_done());
+    let room = sim.client.current_pmtu() - expansion;
+    sim.client
+        .send_application_data(sim.now, &vec![7u8; room])
+        .unwrap();
+    let d = sim.client.poll_transmit().unwrap();
+    assert_eq!(d.len(), 300, "exactly the datagram size");
+    assert!(
+        sim.client
+            .send_application_data(sim.now, &vec![7u8; room + 1])
+            .is_err()
+    );
+    // The caller can lower the size when its transport reports one smaller (paragraph 7: never below the minimum).
+    sim.client.set_pmtu(200).unwrap();
+    assert_eq!(sim.client.current_pmtu(), 200);
+    assert!(
+        sim.client
+            .send_application_data(sim.now, &vec![7u8; 200 - expansion + 1])
+            .is_err()
+    );
+    assert!(sim.client.set_pmtu(10).is_err());
+
+    // Repeated unanswered retransmissions back off to a smaller record size (section 4.4 paragraph 12): a path that
+    // silently drops anything over 400 octets in the server's direction. The server starts at 1200 and ends below
+    // 400, and the handshake completes.
+    let net = Net {
+        max_len: Some((Dir::ServerToClient, 400)),
+        ..lossless()
+    };
+    let mut sim = new_pair(1200, |_| {}, |s| s.min_pmtu = 128, net, 7);
+    sim.run(600_000);
+    assert!(sim.handshake_done(), "{:?} {:?}", sim.cerr, sim.serr);
+    assert!(
+        sim.server.current_pmtu() <= 400,
+        "{}",
+        sim.server.current_pmtu()
+    );
+    // With the back-off turned off by a floor equal to the size, the same path never completes.
+    let net = Net {
+        max_len: Some((Dir::ServerToClient, 400)),
+        ..lossless()
+    };
+    let mut sim = new_pair(1200, |_| {}, |s| s.min_pmtu = 1200, net, 7);
+    sim.run(600_000);
+    assert!(!sim.handshake_done());
+}
+
+#[test]
+#[ignore = "not implemented: DTLS 1.3 engine options: dual-stack DTLS 1.2/1.3 client, PSK and resumption, 0-RTT, client certificates (RFC 9147, docs/compliance/rfc9147.tsv)"]
+fn engine_options_dual_stack_psk_zero_rtt_and_client_certificates() {}
+
+#[test]
+#[ignore = "not implemented: a caller-side association table for DTLS 1.3 epoch-0 ClientHellos on a known address (RFC 9147 section 5.11)"]
+fn association_table_for_epoch_0_client_hellos_on_a_known_address() {}
 
 #[test]
 #[ignore = "not implemented: DTLS 1.3 Connection IDs (RFC 9147, docs/compliance/rfc9147.tsv)"]

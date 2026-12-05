@@ -40,6 +40,12 @@ row's start re-reads its sections.
 | `dtls_server.rs`: an unauthenticated epoch-0 `ClientHello` on an established server ends it | `compliance_dtls12::an_unproven_client_hello_does_not_destroy_an_established_association` |
 | `rfc6347.tsv`: a test name misspelt | `compliance_sync::the_compliance_matrices_agree_with_the_test_suite` (and each fault kind of the check is shown by `the_check_catches_each_kind_of_fault`) |
 
+## DTLS 1.3 handshake update (2026-12-05)
+
+The handshake, ACK, cookie, KeyUpdate, post-handshake, alert and PMTU rows of `rfc9147.tsv` were closed by `src/dtls13_client.rs`, `src/dtls13_server.rs`,
+`src/dtls13_flight.rs` and `src/dtls13_handshake.rs`: 103 `ok` rows, 17 `partial`, 38 `open` (the Connection ID, RFC 9853, the dual-stack and option rows, and the
+association table), reading record `docs/notes/dtls13-handshake.md`, mutation record `docs/notes/mutations-dtls13-hs.md`.
+
 ## DTLS 1.3 record layer update (2026-12-05)
 
 The record-layer rows of `rfc9147.tsv` (sections 4 to 4.5.3, 6.1 and 11-9) were closed by `src/dtls13.rs`: 34 `ok` and 3 more `partial`, with the

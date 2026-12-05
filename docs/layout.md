@@ -28,7 +28,7 @@ Members keep their own `src/` and `tests/`; their tests are named in `ROADMAP.md
 
 Every `pub mod` of `src/lib.rs` is in the table (`tests/docs_sync.rs` fails when one is missing, and likewise when a
 `docs/notes` file is not listed below). A few files are private modules of a public one and have no row of their own:
-`mont`, `weier`, `record_tls12`, `record_tls13`, `record_dtls`, `dtls13_keys`, `record_tls10`, `tls10_msg`, `tls12_events`, `tls12_cbc`, `tls13_client`,
+`mont`, `weier`, `record_tls12`, `record_tls13`, `record_dtls`, `dtls13_keys`, `dtls13_flight`, `dtls13_handshake`, `record_tls10`, `tls10_msg`, `tls12_events`, `tls12_cbc`, `tls13_client`,
 `tls13_keys`, `tls13_msg`, `tls13_resume`, and `tls12_resume` (a child module of `tls12`).
 
 | Layer | Modules |
@@ -42,7 +42,7 @@ Every `pub mod` of `src/lib.rs` is in the table (`tests/docs_sync.rs` fails when
 | Handshake engines | `tls13` (client over messages and over records), `tls12` (client), `tls12_msg` (TLS 1.2 message codecs), `tls10` (deprecated TLS 1.0 and 1.1 client, opt-in only; with the private `tls10_msg` and `record_tls10`) |
 | Server test peers | `tls13_server`, `tls12_server`, `tls13_server_resume`, `tls12_server_resume`, `dtls_server` (not hardened for internet exposure, decision D3), `tls10_server` (the deprecated TLS 1.0 and 1.1 peer, same status), `signer` (ready-made RSA and ECDSA signers for them) |
 | DTLS 1.2 | `dtls` (client engine over datagrams), `dtls_server` (server test peer), `dtls_frag`, `dtls_cookie`, `dtls_timer` |
-| DTLS 1.3 | `dtls13` (the record layer: unified header, epochs and record numbers, record number encryption, AEAD protection, replay windows, usage limits; the handshake is not built yet) |
+| DTLS 1.3 | `dtls13` (the record layer: unified header, epochs and record numbers, record number encryption, AEAD protection, replay windows, usage limits), `dtls13_client` and `dtls13_server` (the handshake engines over datagrams: cookie exchange through a HelloRetryRequest, flights, ACK and retransmission, KeyUpdate, NewSessionTicket; the server is a test peer, decision D3; the private `dtls13_flight` is the flight layer and `dtls13_handshake` the shared hello codecs, key schedule and connection state) |
 | Policy and extras | `auth`, `resume`, `exporter` |
 
 Dependencies point down the table: an engine may use the record layer and the primitives; a primitive never uses an
@@ -92,6 +92,8 @@ kept in step with the directory:
 - `compliance-dtls.md`: the DTLS conformance matrices of RFC 6347 and RFC 9147 (`docs/compliance/`, `tests/compliance_sync.rs`): sources read, decisions D4a and D4b, mutation checks.
 - `compliance-rfc9846.md`: the RFC 9846 conformance matrix `docs/compliance/rfc9846.tsv`: what was read, what the pass changed, the mutation table (`tests/compliance_sync.rs`, `tests/compliance_rfc9846.rs`).
 - `dtls13-record.md`: the DTLS 1.3 record layer (`dtls13`, with the private `dtls13_keys`): sources read, decisions, rows closed and left (`tests/dtls13.rs`).
+- `dtls13-handshake.md`: the DTLS 1.3 handshake engines (`dtls13_client`, `dtls13_server`, with the private `dtls13_flight` and `dtls13_handshake`): what was read in RFC 9147 and RFC 9853, decisions, deviations, evidence, what is not built (`tests/dtls13.rs`).
+- `mutations-dtls13-hs.md`: the mutation record of the DTLS 1.3 handshake engines, one mutant per rule and the test that killed it (`tests/dtls13.rs`).
 - `mutations-dtls13-record.md`: the mutation record of the DTLS 1.3 record layer, one mutant per rule and the test that killed it (`tests/dtls13.rs`).
 - `dtls.md`: the DTLS 1.2 client engine over datagrams (`dtls`): what was read, decisions, what the engine does.
 - `dtls-cookie.md`: the DTLS 1.2 stateless cookie exchange (`dtls_cookie`).
