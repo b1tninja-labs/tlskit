@@ -438,22 +438,6 @@ fn what_the_engines_write_is_aligned_never_empty_and_one_alert_per_record() {
 // when the row is built.
 
 #[test]
-#[ignore = "not implemented: client certificate authentication (Certificate, CertificateVerify, oid_filters, status_request answers) answering a CertificateRequest; ROADMAP row M12 client authentication"]
-fn client_authentication_not_implemented() {
-    unimplemented!(
-        "client certificates are never sent: the client answers a CertificateRequest with an empty Certificate"
-    );
-}
-
-#[test]
-#[ignore = "not implemented: post-handshake authentication (post_handshake_auth offered, a late CertificateRequest answered, the server requesting); ROADMAP row M12 post-handshake authentication"]
-fn post_handshake_authentication_not_implemented() {
-    unimplemented!(
-        "post_handshake_auth is never offered and a late CertificateRequest is unexpected_message"
-    );
-}
-
-#[test]
 #[ignore = "not implemented: 0-RTT early data in both roles with the anti-replay store of RFC 9846 section 8 and the early exporter; ROADMAP row M12 0-RTT"]
 fn zero_rtt_not_implemented() {
     unimplemented!("early data is never offered or accepted (decision D5)");

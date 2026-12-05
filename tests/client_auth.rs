@@ -2405,7 +2405,7 @@ fn deliver12(s: &mut Server12Hs, messages: &[Vec<u8>]) -> Option<Alert> {
 }
 
 #[test]
-fn tls12_the_flights_have_the_shape_of_rfc_5246_7_3() {
+fn tls12_the_flights_have_the_order_of_rfc_5246_7_4_4_7_4_6_and_7_4_8() {
     let mut p = pair12(required());
     // Server: ServerHello, Certificate, ServerKeyExchange, CertificateRequest, ServerHelloDone (7.4.4: after the
     // ServerKeyExchange).
@@ -2715,4 +2715,87 @@ fn tls12_the_scripted_server_verifies_the_clients_certificate_verify_and_finishe
     server
         .client_flight(&msgs)
         .expect("an empty Certificate verifies");
+}
+
+// ---- a server that authenticates with a resumption PSK sends no CertificateRequest (4.4.2) ---------------------------------
+
+#[test]
+fn tls13_a_resumed_handshake_has_no_certificate_request_even_when_one_is_configured() {
+    use tlskit::resume::{MemorySessionStore, Policy12, SessionStore};
+    use tlskit::tls13::ResumeConfig;
+    use tlskit::tls13_server_resume::{Resumption13, TicketKey};
+    const NAME: &str = "example.test";
+    const NOW: u64 = 1_000_000;
+    let auth = Auth::new();
+    let mut store = MemorySessionStore::new(8, Policy12::default());
+    // One connection, a full handshake with client authentication, leaves a ticket.
+    let connect = |store: &mut MemorySessionStore, seed: u64| {
+        let mut cfg = client_config(false);
+        cfg.server_name = Some(NAME.into());
+        cfg.extensions
+            .push(ClientExtension::PskKeyExchangeModes(vec![1]));
+        let inputs =
+            ClientInputs::from_random(&mut *rng(seed), &cfg.key_share_groups, false).unwrap();
+        let resume = ResumeConfig::from_store(store, NAME, NOW);
+        let mut c = Handshake::new_with_resumption(cfg, inputs, auth.clone(), resume).unwrap();
+        c.set_client_credentials(vec![ec_credential()]);
+        c.set_time_ms(NOW);
+        let scfg = ServerConfig13 {
+            certificate_chain: tls13_peer::fake_chain(),
+            client_auth: required(),
+            ..ServerConfig13::default()
+        };
+        let sinputs = ServerInputs::from_random(&mut *rng(seed + 1), &scfg.groups).unwrap();
+        let mut r = Resumption13::new(TicketKey::new([0x33; 32]), rng12(seed + 2));
+        r.now_ms = NOW;
+        let mut s =
+            tlskit::tls13::ServerHandshake::new(scfg, sinputs, EcdsaSigner::p256(server_key()))
+                .unwrap()
+                .with_client_authenticator(Box::new(auth.clone()))
+                .with_resumption(r)
+                .unwrap();
+        s.set_time(NOW);
+        let ch = only_messages(drain_client(&mut c)).remove(0);
+        s.handle_message(&ch).unwrap();
+        let sf = only_messages(drain_server(&mut s));
+        for m in &sf {
+            c.handle_message(m).unwrap();
+        }
+        let cf = only_messages(drain_client(&mut c));
+        (c, s, sf, cf)
+    };
+    let (mut c, mut s, sf, cf) = connect(&mut store, 100);
+    assert_eq!(
+        sf.iter().map(|m| m[0]).collect::<Vec<_>>(),
+        [2, 8, 13, 11, 15, 20]
+    );
+    assert_eq!(deliver(&mut s, &cf), None);
+    assert!(s.client_authenticated());
+    for t in only_messages(drain_server(&mut s)) {
+        c.handle_message(&t).unwrap();
+    }
+    let tickets = c.take_tickets();
+    assert_eq!(tickets.len(), 1, "the first connection leaves one ticket");
+    for t in tickets {
+        store.insert(t, NOW);
+    }
+    // The next connection offers the ticket: the server resumes, sends no request, and the client answers none.
+    let (c2, mut s2, sf2, cf2) = connect(&mut store, 200);
+    assert!(s2.is_resumed() && c2.is_resumed());
+    assert_eq!(sf2.iter().map(|m| m[0]).collect::<Vec<_>>(), [2, 8, 20]);
+    assert_eq!(cf2.iter().map(|m| m[0]).collect::<Vec<_>>(), [20]);
+    assert_eq!(deliver(&mut s2, &cf2), None);
+    assert!(s2.is_connected());
+    assert!(
+        !s2.client_authenticated(),
+        "the identity is the first connection's, not this one's"
+    );
+}
+
+// ---- not built --------------------------------------------------------------------------------------------------------------
+
+#[test]
+#[ignore = "not implemented: client certificates in DTLS 1.2 (no credential or client_auth setting on dtls::Client and dtls_server; flights with a chain and a CertificateVerify untested); ROADMAP row client certificates in DTLS 1.2"]
+fn dtls_client_authentication_not_implemented() {
+    unimplemented!("the DTLS client answers a CertificateRequest with an empty Certificate");
 }
