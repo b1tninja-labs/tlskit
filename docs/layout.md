@@ -38,7 +38,7 @@ Every `pub mod` of `src/lib.rs` is in the table (`tests/docs_sync.rs` fails when
 | Public key | `bignum`, `rsa` (verify; PKCS#1 v1.5 encryption and decryption only for the flagged RSA key exchange), `x25519`, `ffdhe` (the RFC 7919 groups), `p256`, `p384`, `p521`, `ecdsa`, `sigverify` (signature check for an Authenticator) |
 | Support | `ct`, `error`, `wire` |
 | Record layer | `record` (TLS 1.2, TLS 1.3, DTLS 1.2) |
-| Client front end | `tls` (one client for TLS 1.3 and TLS 1.2) |
+| Client and server front ends | `tls` (one client and one test-peer server for TLS 1.3 and TLS 1.2) |
 | Handshake engines | `tls13` (client over messages and over records), `tls12` (client), `tls12_msg` (TLS 1.2 message codecs), `tls10` (deprecated TLS 1.0 and 1.1 client, opt-in only; with the private `tls10_msg` and `record_tls10`) |
 | Server test peers | `tls13_server`, `tls12_server`, `tls13_server_resume`, `tls12_server_resume`, `dtls_server` (not hardened for internet exposure, decision D3), `tls10_server` (the deprecated TLS 1.0 and 1.1 peer, same status), `signer` (ready-made RSA and ECDSA signers for them) |
 | DTLS 1.2 | `dtls` (client engine over datagrams), `dtls_server` (server test peer), `dtls_frag`, `dtls_cookie`, `dtls_timer` |

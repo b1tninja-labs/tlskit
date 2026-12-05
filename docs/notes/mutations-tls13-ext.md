@@ -86,3 +86,28 @@ Run with `cargo test --test compliance_rfc9846 --test review13 --test tls13_serv
 
 The first run of this table left two survivors (the Raw-extension refusal and the selector's type filter); each got a test case (the
 construction check and a server with the chain-only credential listed first) and was killed on the rerun.
+
+## B9: the combined server (`src/tls.rs`, `src/tls12_server.rs`)
+
+Run with `cargo test --test compliance_rfc9846`; the test is `combined_server_negotiation_not_implemented`.
+
+| Mutant | Killed |
+|---|---|
+| TLS 1.3 is never chosen from `supported_versions` | yes |
+| no `supported_versions`: any `legacy_version` of 0x0303 or later is TLS 1.2 | yes (0x0304 and 0x0305) |
+| no `supported_versions`: any `legacy_version` of 0x0301 or later is TLS 1.2 | yes (0x0302 and 0x0301) |
+| no `supported_versions` and a `legacy_version` other than 0x0303: TLS 1.2 anyway | yes |
+| TLS 1.2 chosen whether or not the list holds 0x0303 | yes |
+| an unreadable hello goes to the TLS 1.2 engine | yes |
+| a first record of any type is read as a ClientHello | yes |
+| a first message of any type is read as a ClientHello | **equivalent**: the engines give the same alert (`unexpected_message`) for a first message that is not a ClientHello, so the check in `decide_engine` is defence in depth and no test can tell it from its absence |
+| the length of the first ClientHello is not bounded | yes |
+| only the first record is read | yes (the hello split over two records) |
+| the TLS 1.2 side is not told that TLS 1.3 exists | yes (the sentinel) |
+| the buffered octets are not replayed into the chosen engine | yes |
+| a failed random source is ignored | yes |
+| a refusal sends no alert | yes |
+| the TLS 1.2 engine does not require `server_name` | yes |
+| the TLS 1.2 engine judges `legacy_version` although `supported_versions` is present | yes |
+| `ServerTls13::new` drops the names of the configuration | yes |
+| a refusal does not end the connection | yes |

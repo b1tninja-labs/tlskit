@@ -498,6 +498,12 @@ const INVENTORY: &[(&str, &str, Class, &str)] = &[
     ),
     (
         "tls.rs",
+        "Server",
+        Class::Secret,
+        "the combined server over the TLS 1.2 and TLS 1.3 engines; Debug names the state only",
+    ),
+    (
+        "tls.rs",
         "Config",
         Class::Public,
         "caller configuration: versions, suites, names, ALPN",
@@ -2486,6 +2492,7 @@ const WIPES: &[(&str, &str, Wipe)] = &[
         ViaGeneric("resume.rs", "Secret"),
     ),
     ("tls.rs", "Client", ViaGeneric("tls13_keys.rs", "Secret")),
+    ("tls.rs", "Server", ViaGeneric("tls13_keys.rs", "Secret")),
     (
         "tls.rs",
         "SessionStoreHandle",
@@ -3520,6 +3527,35 @@ fn tls_facade(cov: &mut Coverage) {
         let m = as_marks(&owned);
         assert_debug_clean("tls::Client", &client, &m);
         cov.hit("tls.rs", "Client");
+        // The combined server, before and after it chose an engine: only its state is shown.
+        let mut combined = tlskit::tls::Server::new(
+            Some(tlskit::tls::ServerTls13::new(
+                ServerConfig13 {
+                    certificate_chain: vec![plain.clone()],
+                    ..ServerConfig13::default()
+                },
+                FakeSigner,
+            )),
+            Some(server12_config()),
+            Box::new(TlsRng {
+                state: Vec::new(),
+                log: std::sync::Arc::default(),
+            }),
+        )
+        .unwrap();
+        assert_debug_clean("tls::Server at start", &combined, &m);
+        let mut hello_client = Client::new(
+            mk_config(),
+            Box::new(TlsRng {
+                state: Vec::new(),
+                log: std::sync::Arc::default(),
+            }),
+            Accept,
+        )
+        .unwrap();
+        combined.handle_input(&hello_client.take_output()).unwrap();
+        assert_debug_clean("tls::Server after the hello", &combined, &m);
+        cov.hit("tls.rs", "Server");
         if let Some(s) = s13.as_mut() {
             s.send_application_data(&plain).unwrap();
             client.handle_input(&s.take_output()).unwrap();

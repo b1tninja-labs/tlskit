@@ -145,3 +145,11 @@ independent `Alg` of `tests/common/tls13_peer.rs` (HMAC and HKDF over the crate'
 checked byte for byte against RFC 8448 section 4 in `tests/traces.rs` (`tests/common/rfc8448_resumption.rs` gained the early
 secrets and the records of that section, transcribed from the RFC text read through `rfc_read` on 2026-12-05). OpenSSL 3.5.6 was run
 once as a peer (`docs/notes/interop.md`): no captured byte is stored anywhere.
+
+## The combined server against OpenSSL (B9, 2026-12-05)
+
+One-time interop, no value stored: OpenSSL 3.5.6 `s_client` (default, `-tls1_3`, `-tls1_2`) was run once against `tls::Server` over loopback TCP by a
+scratch integration test that was deleted before the commit (it started `openssl`, so the suite never does). The certificate was made by
+`openssl req -new -x509` from a P-256 key the scratch test wrote as SEC1 DER; the server signed with `tlskit::signer::EcdsaSigner`. Results are in
+`docs/notes/tls13-ext.md` (B9): both versions, the two mismatched pairs refused with `protocol_version`; `-tls1_1` not runnable. The committed evidence is
+the crate's own clients and the hand-built hellos of `compliance_rfc9846::combined_server_negotiation_not_implemented`, not OpenSSL.

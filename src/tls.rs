@@ -112,6 +112,7 @@
 #![allow(clippy::doc_markdown)]
 
 use alloc::boxed::Box;
+use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
@@ -132,6 +133,7 @@ use crate::tls12_msg::{self as msg, KeyExchange, extension_type, handshake_type}
 use crate::tls13::{self, ClientExtension, ClientInputs, LegacyOffer};
 use crate::wire::{Reader, Writer};
 use crate::{ct, ffdhe, p256, p384, p521};
+use crate::{tls12_server, tls13_server};
 
 /// `application_layer_protocol_negotiation` (RFC 7301 section 3.1, read).
 const ALPN: u16 = 16;
@@ -2405,5 +2407,482 @@ impl<A: Authenticator> Client<A> {
             Inner::Pending(_) => false,
             Inner::Failed => true,
         }
+    }
+}
+
+// ---- the server -------------------------------------------------------------------------------------------------
+
+/// The TLS 1.3 half of a [`Server`]: the engine's configuration and the credentials it chooses from (one per
+/// [`tls13_server::ServerCredential`]; see [`tls13_server::CredentialSelector`] for how one is picked).
+pub struct ServerTls13<S: tls13_server::Signer> {
+    config: tls13_server::ServerConfig,
+    credentials: Vec<tls13_server::ServerCredential<S>>,
+}
+
+impl<S: tls13_server::Signer> ServerTls13<S> {
+    /// One credential, as [`tls13_server::ServerHandshake::new`] takes it: the chain of
+    /// [`tls13_server::ServerConfig::certificate_chain`] and `signer`.
+    #[must_use]
+    pub fn new(mut config: tls13_server::ServerConfig, signer: S) -> Self {
+        let chain = core::mem::take(&mut config.certificate_chain);
+        let mut credential = tls13_server::ServerCredential::new(chain, signer);
+        credential.server_names.clone_from(&config.server_names);
+        Self {
+            config,
+            credentials: vec![credential],
+        }
+    }
+
+    /// Several credentials, chosen from per connection; see
+    /// [`tls13_server::ServerHandshake::new_with_credentials`].
+    #[must_use]
+    pub fn with_credentials(
+        config: tls13_server::ServerConfig,
+        credentials: Vec<tls13_server::ServerCredential<S>>,
+    ) -> Self {
+        Self {
+            config,
+            credentials,
+        }
+    }
+}
+
+enum ServerState<S: tls13_server::Signer> {
+    /// The first ClientHello has not been read yet; both engines are built and wait.
+    Undecided {
+        tls13: Option<Box<tls13_server::Server<S>>>,
+        tls12: Option<Box<tls12_server::Server>>,
+    },
+    Tls13(Box<tls13_server::Server<S>>),
+    Tls12(Box<tls12_server::Server>),
+    Failed,
+}
+
+/// Which engine a ClientHello belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HelloDecision {
+    NeedMore,
+    Tls13,
+    Tls12,
+    /// Neither: the alert to send.
+    Refuse(Alert),
+}
+
+/// The largest handshake message the server buffers to read the first ClientHello.
+const MAX_FIRST_HELLO: usize = 1 << 17;
+
+/// Reads the first ClientHello out of the plaintext records in `buf` (without consuming them) and decides, by RFC 9846
+/// section 4.3.1 and appendix E.2 with erratum 9040 (read), which engine serves it:
+///
+/// * `supported_versions` present: only it decides (4.3.1 paragraph 4); TLS 1.3 when it lists 0x0304 and a TLS 1.3 engine
+///   exists, else TLS 1.2 when it lists 0x0303 and a TLS 1.2 engine exists, else `protocol_version`. Unknown versions
+///   are ignored.
+/// * Absent: TLS 1.2 when `legacy_version` is 0x0303 and a TLS 1.2 engine exists; anything else is `protocol_version`
+///   (erratum 9040: TLS 1.2 or abort; RFC 9846 4.3.1 paragraph 3 lets a server abort a hello of 0x0304 or later).
+/// * A hello that cannot be read goes to the TLS 1.3 engine when there is one, else the TLS 1.2 engine: their own
+///   checks give the right alert.
+fn decide_engine(buf: &[u8], has13: bool, has12: bool) -> HelloDecision {
+    // The handshake message, across as many handshake records as it takes.
+    let mut message: Vec<u8> = Vec::new();
+    let mut pos = 0;
+    loop {
+        if buf.len() < pos + 5 {
+            return HelloDecision::NeedMore;
+        }
+        let len = usize::from(u16::from_be_bytes([buf[pos + 3], buf[pos + 4]]));
+        if buf[pos] != 22 {
+            return HelloDecision::Refuse(Alert::UnexpectedMessage);
+        }
+        if buf.len() < pos + 5 + len {
+            return HelloDecision::NeedMore;
+        }
+        message.extend_from_slice(&buf[pos + 5..pos + 5 + len]);
+        pos += 5 + len;
+        if message.len() >= 4 {
+            if message[0] != 1 {
+                return HelloDecision::Refuse(Alert::UnexpectedMessage);
+            }
+            let need = 4
+                + (usize::from(message[1]) << 16
+                    | usize::from(message[2]) << 8
+                    | usize::from(message[3]));
+            if need > MAX_FIRST_HELLO {
+                return HelloDecision::Refuse(Alert::IllegalParameter);
+            }
+            if message.len() >= need {
+                message.truncate(need);
+                break;
+            }
+        }
+        if message.len() > MAX_FIRST_HELLO {
+            return HelloDecision::Refuse(Alert::IllegalParameter);
+        }
+    }
+    let unreadable = if has13 {
+        HelloDecision::Tls13
+    } else {
+        HelloDecision::Tls12
+    };
+    let Ok((legacy_version, versions)) = read_hello_versions(&message[4..]) else {
+        return unreadable;
+    };
+    match versions {
+        Some(list) => {
+            if has13 && list.contains(&0x0304) {
+                HelloDecision::Tls13
+            } else if has12 && list.contains(&0x0303) {
+                HelloDecision::Tls12
+            } else {
+                HelloDecision::Refuse(Alert::ProtocolVersion)
+            }
+        }
+        None if has12 && legacy_version == 0x0303 => HelloDecision::Tls12,
+        None => HelloDecision::Refuse(Alert::ProtocolVersion),
+    }
+}
+
+/// `legacy_version` and the versions of `supported_versions`, when the extension is there, of a ClientHello body.
+fn read_hello_versions(body: &[u8]) -> Result<(u16, Option<Vec<u16>>)> {
+    let mut r = Reader::new(body);
+    let legacy_version = r.u16()?;
+    r.take(32)?;
+    r.vec8()?;
+    r.vec16()?;
+    r.vec8()?;
+    if r.is_empty() {
+        return Ok((legacy_version, None));
+    }
+    let mut exts = r.vec16()?;
+    r.finish()?;
+    while !exts.is_empty() {
+        let typ = exts.u16()?;
+        let data = exts.vec16()?;
+        if typ == SUPPORTED_VERSIONS {
+            let mut d = data;
+            let mut list = d.vec8()?;
+            d.finish()?;
+            let mut out = Vec::new();
+            while !list.is_empty() {
+                out.push(list.u16()?);
+            }
+            return Ok((legacy_version, Some(out)));
+        }
+    }
+    Ok((legacy_version, None))
+}
+
+/// A TLS server for TLS 1.3 and TLS 1.2 behind one interface: it reads the first `ClientHello`, decides the version by
+/// RFC 9846 section 4.3.1 and appendix E.2 (see [`Server::new`]) and continues as the TLS 1.3 server
+/// ([`tls13_server::Server`]) or the TLS 1.2 server ([`tls12_server::Server`]), handed every octet received so far, so
+/// every check and alert after the choice is that engine's. A **test peer, not hardened for internet exposure**, like
+/// the engines (decision D3).
+///
+/// A TLS 1.3 server that negotiates TLS 1.2 sets the last eight octets of `ServerHello.random` to `DOWNGRD\x01`
+/// (RFC 9846 section 4.2.3, read): the TLS 1.2 engine does it because [`Server::new`] marks it `tls13_capable` when a TLS
+/// 1.3 configuration is given. The events are those of [`Client`] ([`Event`]).
+pub struct Server<S: tls13_server::Signer> {
+    state: ServerState<S>,
+    /// Octets received before the version was decided.
+    input: Vec<u8>,
+    /// Octets queued here: the alert of a refusal made before an engine took over.
+    out: Vec<u8>,
+    events: VecDeque<Event>,
+    rng_failed: Arc<AtomicBool>,
+    authenticator: Option<Box<dyn Authenticator + Send>>,
+}
+
+impl<S: tls13_server::Signer> fmt::Debug for Server<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let state = match &self.state {
+            ServerState::Undecided { .. } => "awaiting the ClientHello",
+            ServerState::Tls13(_) => "TLS 1.3",
+            ServerState::Tls12(_) => "TLS 1.2",
+            ServerState::Failed => "failed",
+        };
+        write!(f, "tls::Server({state}, secrets redacted)")
+    }
+}
+
+impl<S: tls13_server::Signer> Server<S> {
+    /// Builds both engines and waits for the `ClientHello`. `tls13` and `tls12` say which versions this server speaks:
+    /// with only one, a client that offers nothing else gets `protocol_version`. The randomness for the TLS 1.3 key
+    /// shares is drawn now; the TLS 1.2 engine draws its own as it goes, through an adapter that remembers a failure of
+    /// the source ([`Server::handle_input`] then ends the connection with `internal_error`).
+    /// [`tls12_server::ServerConfig::tls13_capable`] is set when a TLS 1.3 configuration is present, which is what makes
+    /// the TLS 1.2 side set the downgrade sentinel.
+    ///
+    /// For a server that requires the name set [`tls13_server::ServerConfig::require_server_name`] and
+    /// [`tls12_server::ServerConfig::require_server_name`] (a TLS 1.3 ClientHello without it is `missing_extension`).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] when neither version is given or the random source fails; any error of the engines'
+    /// constructors (no credential, an unusable configuration).
+    pub fn new(
+        tls13: Option<ServerTls13<S>>,
+        tls12: Option<tls12_server::ServerConfig>,
+        mut rng: Box<dyn Random + Send>,
+    ) -> Result<Self> {
+        if tls13.is_none() && tls12.is_none() {
+            return Err(Error::Invalid("no protocol version"));
+        }
+        let has13 = tls13.is_some();
+        let engine13 = match tls13 {
+            Some(t) => {
+                let inputs = tls13_server::ServerInputs::from_random(&mut *rng, &t.config.groups)?;
+                Some(Box::new(tls13_server::Server::new_with_credentials(
+                    t.config,
+                    inputs,
+                    tls13::ExtraSecrets::default(),
+                    t.credentials,
+                )?))
+            }
+            None => None,
+        };
+        let rng_failed = Arc::new(AtomicBool::new(false));
+        let engine12 = match tls12 {
+            Some(mut c) => {
+                c.tls13_capable = has13;
+                let engine_rng = Box::new(FailClosedRandom::with_flag(rng, rng_failed.clone()));
+                Some(Box::new(tls12_server::Server::new(c, engine_rng)?))
+            }
+            None => None,
+        };
+        Ok(Self {
+            state: ServerState::Undecided {
+                tls13: engine13,
+                tls12: engine12,
+            },
+            input: Vec::new(),
+            out: Vec::new(),
+            events: VecDeque::new(),
+            rng_failed,
+            authenticator: None,
+        })
+    }
+
+    /// Gives the server the Authenticator that judges a client's certificate, for the engine that ends up serving the
+    /// connection (needed when the configuration requests client authentication; see
+    /// [`tls13_server::ServerHandshake::with_client_authenticator`]).
+    #[must_use]
+    pub fn with_client_authenticator(mut self, auth: Box<dyn Authenticator + Send>) -> Self {
+        self.authenticator = Some(auth);
+        self
+    }
+
+    /// The octets to send, emptied by the call.
+    pub fn take_output(&mut self) -> Vec<u8> {
+        let mut o = core::mem::take(&mut self.out);
+        match &mut self.state {
+            ServerState::Tls13(s) => o.extend_from_slice(&s.take_output()),
+            ServerState::Tls12(s) => o.extend_from_slice(&s.take_output()),
+            ServerState::Undecided { .. } | ServerState::Failed => {}
+        }
+        o
+    }
+
+    /// The next event, if any.
+    pub fn poll_event(&mut self) -> Option<Event> {
+        if let Some(e) = self.events.pop_front() {
+            return Some(e);
+        }
+        match &mut self.state {
+            ServerState::Tls13(s) => s.poll_event().map(event_of_tls13),
+            ServerState::Tls12(s) => s.poll_event().map(event_of_tls12),
+            ServerState::Undecided { .. } | ServerState::Failed => None,
+        }
+    }
+
+    /// Consumes octets from the client: any amount, split anywhere.
+    ///
+    /// # Errors
+    ///
+    /// Any protocol, record or Authenticator failure, as the engine reports it; the fatal alert, if one is to be sent,
+    /// is already in [`Server::take_output`]. A first flight that fits neither version is `protocol_version`
+    /// (RFC 9846 appendix E.2), one that does not start with a ClientHello record is `unexpected_message`, one longer
+    /// than the first ClientHello may be is `illegal_parameter`: each ends the connection with that alert, unprotected.
+    pub fn handle_input(&mut self, data: &[u8]) -> Result<()> {
+        if matches!(self.state, ServerState::Failed) {
+            return Err(Error::Invalid("connection is closed"));
+        }
+        if !matches!(self.state, ServerState::Undecided { .. }) {
+            return self.forward(data);
+        }
+        self.input.extend_from_slice(data);
+        let (has13, has12) = match &self.state {
+            ServerState::Undecided { tls13, tls12 } => (tls13.is_some(), tls12.is_some()),
+            _ => (false, false),
+        };
+        match decide_engine(&self.input, has13, has12) {
+            HelloDecision::NeedMore => Ok(()),
+            HelloDecision::Refuse(a) => Err(self.refuse(a)),
+            HelloDecision::Tls13 | HelloDecision::Tls12 => {
+                let want13 = decide_engine(&self.input, has13, has12) == HelloDecision::Tls13;
+                let ServerState::Undecided { tls13, tls12 } =
+                    core::mem::replace(&mut self.state, ServerState::Failed)
+                else {
+                    return Err(Error::Invalid("connection is closed"));
+                };
+                let auth = self.authenticator.take();
+                self.state = if want13 {
+                    let mut s = tls13.ok_or(Error::Invalid("no TLS 1.3 engine"))?;
+                    if let Some(a) = auth {
+                        *s = (*s).with_client_authenticator(a);
+                    }
+                    ServerState::Tls13(s)
+                } else {
+                    let mut s = tls12.ok_or(Error::Invalid("no TLS 1.2 engine"))?;
+                    if let Some(a) = auth {
+                        *s = (*s).with_client_authenticator(a);
+                    }
+                    ServerState::Tls12(s)
+                };
+                let all = core::mem::take(&mut self.input);
+                self.forward(&all)
+            }
+        }
+    }
+
+    fn forward(&mut self, data: &[u8]) -> Result<()> {
+        let r = match &mut self.state {
+            ServerState::Tls13(s) => s.handle_input(data),
+            ServerState::Tls12(s) => s.handle_input(data),
+            ServerState::Undecided { .. } | ServerState::Failed => {
+                Err(Error::Invalid("connection is closed"))
+            }
+        };
+        // A failed source is never a quiet success: the TLS 1.2 engine got zeros, so nothing it made is sent.
+        if self.rng_failed.load(Ordering::Relaxed) {
+            if let ServerState::Tls12(s) = &mut self.state {
+                let _ = s.take_output();
+            }
+            self.state = ServerState::Failed;
+            self.out
+                .extend_from_slice(&plaintext_alert(Alert::InternalError));
+            self.events
+                .push_back(Event::AlertSent(Alert::InternalError));
+            return Err(Error::Invalid("the random source failed"));
+        }
+        r
+    }
+
+    /// Ends the connection with `a` before any engine took over: the alert goes out in the clear.
+    fn refuse(&mut self, a: Alert) -> Error {
+        self.state = ServerState::Failed;
+        self.input.clear();
+        self.out.extend_from_slice(&plaintext_alert(a));
+        self.events.push_back(Event::AlertSent(a));
+        Error::Alert(a)
+    }
+
+    /// Sends application data once the handshake is complete.
+    ///
+    /// # Errors
+    ///
+    /// When the handshake is not complete or the connection is over.
+    pub fn send_application_data(&mut self, data: &[u8]) -> Result<()> {
+        match &mut self.state {
+            ServerState::Tls13(s) => s.send_application_data(data),
+            ServerState::Tls12(s) => s.send_application_data(data),
+            ServerState::Undecided { .. } | ServerState::Failed => Err(Error::Invalid(
+                "application data before the handshake is complete",
+            )),
+        }
+    }
+
+    /// Queues `close_notify`.
+    ///
+    /// # Errors
+    ///
+    /// When the connection is over.
+    pub fn close(&mut self) -> Result<()> {
+        match &mut self.state {
+            ServerState::Tls13(s) => {
+                s.close();
+                Ok(())
+            }
+            ServerState::Tls12(s) => s.close(),
+            ServerState::Undecided { .. } | ServerState::Failed => {
+                Err(Error::Invalid("connection is closed"))
+            }
+        }
+    }
+
+    /// The negotiated version, once the ClientHello has been read.
+    #[must_use]
+    pub fn version(&self) -> Option<ProtocolVersion> {
+        match &self.state {
+            ServerState::Tls13(_) => Some(ProtocolVersion::Tls13),
+            ServerState::Tls12(_) => Some(ProtocolVersion::Tls12),
+            ServerState::Undecided { .. } | ServerState::Failed => None,
+        }
+    }
+
+    /// The negotiated cipher suite code point, once chosen.
+    #[must_use]
+    pub fn cipher_suite(&self) -> Option<u16> {
+        match &self.state {
+            ServerState::Tls13(s) => s.handshake().cipher_suite().map(|c| c.0),
+            ServerState::Tls12(s) => s.handshake().cipher_suite().map(|c| c.0),
+            ServerState::Undecided { .. } | ServerState::Failed => None,
+        }
+    }
+
+    /// The host name of the client's `server_name`, when it sent one.
+    #[must_use]
+    pub fn server_name(&self) -> Option<&str> {
+        match &self.state {
+            ServerState::Tls13(s) => s.handshake().server_name(),
+            ServerState::Tls12(s) => s.handshake().client_server_name(),
+            ServerState::Undecided { .. } | ServerState::Failed => None,
+        }
+    }
+
+    /// True once the handshake is complete and until the connection ends.
+    #[must_use]
+    pub fn is_established(&self) -> bool {
+        match &self.state {
+            ServerState::Tls13(s) => s.is_connected(),
+            ServerState::Tls12(s) => s.is_established(),
+            ServerState::Undecided { .. } | ServerState::Failed => false,
+        }
+    }
+
+    /// True once the connection is over, by closure or failure.
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        match &self.state {
+            ServerState::Tls13(s) => s.is_dead() || s.handshake().peer_closed(),
+            ServerState::Tls12(s) => s.is_closed(),
+            ServerState::Undecided { .. } => false,
+            ServerState::Failed => true,
+        }
+    }
+}
+
+fn event_of_tls13(e: tls13::Event) -> Event {
+    match e {
+        tls13::Event::HandshakeComplete => Event::HandshakeComplete,
+        tls13::Event::ApplicationData(d) => Event::ApplicationData(d),
+        tls13::Event::PeerClosed => Event::PeerClosed,
+        tls13::Event::AlertReceived(a) => Event::AlertReceived(a),
+        tls13::Event::AuthenticationNeeded => Event::AuthenticationNeeded,
+        tls13::Event::TruncatedClose => Event::TruncatedClose,
+        tls13::Event::AlertSent(a) => Event::AlertSent(a),
+        tls13::Event::CertificateStatus { entry, response } => {
+            Event::CertificateStatus { entry, response }
+        }
+    }
+}
+
+fn event_of_tls12(e: tls12::Event) -> Event {
+    match e {
+        tls12::Event::HandshakeComplete => Event::HandshakeComplete,
+        tls12::Event::ApplicationData(d) => Event::ApplicationData(d),
+        tls12::Event::Closed => Event::PeerClosed,
+        tls12::Event::AuthenticationNeeded => Event::AuthenticationNeeded,
+        tls12::Event::TruncatedClose => Event::TruncatedClose,
+        tls12::Event::AlertReceived(a) => Event::AlertReceived(a),
+        tls12::Event::AlertSent(a) => Event::AlertSent(a),
     }
 }

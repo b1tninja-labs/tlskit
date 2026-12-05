@@ -1436,8 +1436,388 @@ fn finite_field_groups_and_secp521r1_are_negotiated() {
     ));
 }
 
+/// A counter, not a random source: the facade's `Random` for the combined server of the next test.
+struct Seq(u8, bool);
+
+impl tlskit::tls::Random for Seq {
+    fn fill(&mut self, out: &mut [u8]) -> Result<(), tlskit::tls::RandomError> {
+        if self.1 {
+            return Err(tlskit::tls::RandomError);
+        }
+        for b in out {
+            self.0 = self.0.wrapping_add(7);
+            *b = self.0;
+        }
+        Ok(())
+    }
+}
+
+/// RFC 9846 4.3.1, 4.2.3 and Appendix E.2 with erratum 9040 (backlog B9, built 2026-12-05; the stub of this row is
+/// filled in here): one server, `tls::Server`, reads the first ClientHello and serves TLS 1.3 or TLS 1.2 from
+/// `supported_versions`, or TLS 1.2 alone when the extension is absent and `legacy_version` is 0x0303 (any other
+/// version, or no common version, is a fatal `protocol_version`); a TLS 1.3 capable server that negotiates TLS 1.2 sets
+/// `DOWNGRD\x01` in `ServerHello.random`; a first record that is not a handshake record, a first message that is not a
+/// ClientHello and one that is too long end the connection with `unexpected_message`, `unexpected_message` and
+/// `illegal_parameter`; a hello split over records or over calls is read whole; a server that requires `server_name`
+/// refuses a hello without it in both versions; a failing random source ends a TLS 1.2 connection with `internal_error`.
 #[test]
-#[ignore = "not implemented: one server that negotiates TLS 1.3 or TLS 1.2 from supported_versions, with the downgrade sentinel and protocol_version rules of RFC 9846 4.3.1 and Appendix E.2; ROADMAP row M12 combined server"]
 fn combined_server_negotiation_not_implemented() {
-    unimplemented!("tls13::Server is TLS 1.3 only and tls12_server::Server is TLS 1.2 only");
+    use tlskit::signer::EcdsaSigner;
+    use tlskit::tls::{self, Event, ProtocolVersion};
+    use tlskit::tls12_server::{Credential, ServerConfig as ServerConfig12};
+    use tlskit::tls13::ServerConfig as ServerConfig13;
+    let key = || tlskit::p256::SecretKey::from_random_octets(&[0x61; 32]).unwrap();
+    let chain = || vec![vec![1u8, 2, 3, 4]];
+    let cfg13 = |require: bool| ServerConfig13 {
+        certificate_chain: chain(),
+        require_server_name: require,
+        ..ServerConfig13::default()
+    };
+    let cfg12 = |require: bool| {
+        let mut c = ServerConfig12::new(vec![Credential::ecdhe(
+            chain(),
+            Box::new(EcdsaSigner::p256(key())),
+        )]);
+        c.require_server_name = require;
+        c
+    };
+    let server = |v13: bool, v12: bool, require: bool| {
+        tls::Server::new(
+            v13.then(|| tls::ServerTls13::new(cfg13(require), EcdsaSigner::p256(key()))),
+            v12.then(|| cfg12(require)),
+            Box::new(Seq(1, false)),
+        )
+        .unwrap()
+    };
+    let facade_client = |floor: ProtocolVersion, ceiling: ProtocolVersion, name: Option<&str>| {
+        let mut b = tls::Config::builder();
+        b.floor = floor;
+        b.ceiling = ceiling;
+        b.server_name = name.map(str::to_owned);
+        b.cipher_suites.retain(|s| {
+            let is13 = (0x1301..=0x1303).contains(s);
+            (is13 && ceiling >= ProtocolVersion::Tls13)
+                || (!is13 && floor <= ProtocolVersion::Tls12)
+        });
+        tls::Client::new(b.build().unwrap(), Box::new(Seq(9, false)), Anyone).unwrap()
+    };
+    let pump =
+        |c: &mut tls::Client<Anyone>, s: &mut tls::Server<EcdsaSigner>| -> Result<(), Error> {
+            for _ in 0..40 {
+                let (co, so) = (c.take_output(), s.take_output());
+                if co.is_empty() && so.is_empty() {
+                    return Ok(());
+                }
+                s.handle_input(&co)?;
+                c.handle_input(&so)?;
+            }
+            Ok(())
+        };
+    let (t12, t13) = (ProtocolVersion::Tls12, ProtocolVersion::Tls13);
+    let fatal = |a: Alert| [21, 3, 3, 0, 2, 2, a.to_u8()].to_vec();
+    // The tail of ServerHello.random in the first record a server wrote.
+    let random_tail = |out: &[u8]| -> [u8; 8] {
+        assert_eq!((out[0], out[5]), (22, 2), "a ServerHello record");
+        out[5 + 4 + 2 + 24..5 + 4 + 2 + 32].try_into().unwrap()
+    };
+    let downgrd = [0x44, 0x4f, 0x57, 0x4e, 0x47, 0x52, 0x44, 0x01];
+    // Both versions on both sides: TLS 1.3, and data both ways, and close.
+    let (mut c, mut s) = (
+        facade_client(t12, t13, Some(NAME)),
+        server(true, true, false),
+    );
+    pump(&mut c, &mut s).unwrap();
+    assert_eq!((c.version(), s.version()), (Some(t13), Some(t13)));
+    assert!(c.is_established() && s.is_established());
+    c.send_application_data(b"ping").unwrap();
+    s.handle_input(&c.take_output()).unwrap();
+    s.send_application_data(b"pong").unwrap();
+    c.handle_input(&s.take_output()).unwrap();
+    assert_eq!(s.poll_event(), Some(Event::HandshakeComplete));
+    assert_eq!(
+        s.poll_event(),
+        Some(Event::ApplicationData(b"ping".to_vec()))
+    );
+    assert_eq!(c.poll_event(), Some(Event::HandshakeComplete));
+    assert_eq!(
+        c.poll_event(),
+        Some(Event::ApplicationData(b"pong".to_vec()))
+    );
+    assert_eq!(s.server_name(), Some(NAME));
+    assert!(
+        s.cipher_suite()
+            .is_some_and(|x| (0x1301..=0x1303).contains(&x))
+    );
+    s.close().unwrap();
+    c.handle_input(&s.take_output()).unwrap();
+    assert_eq!(c.poll_event(), Some(Event::PeerClosed));
+    // A TLS 1.2 client (ceiling 1.2): TLS 1.2 with the downgrade sentinel, data both ways.
+    let (mut c, mut s) = (
+        facade_client(t12, t12, Some(NAME)),
+        server(true, true, false),
+    );
+    let first = c.take_output();
+    s.handle_input(&first).unwrap();
+    let flight = s.take_output();
+    assert_eq!(
+        random_tail(&flight),
+        downgrd,
+        "TLS 1.3 capable and negotiating TLS 1.2"
+    );
+    c.handle_input(&flight).unwrap();
+    pump(&mut c, &mut s).unwrap();
+    assert_eq!((c.version(), s.version()), (Some(t12), Some(t12)));
+    assert!(c.is_established() && s.is_established());
+    c.send_application_data(b"ping").unwrap();
+    s.handle_input(&c.take_output()).unwrap();
+    assert!(
+        std::iter::from_fn(|| s.poll_event())
+            .any(|e| e == Event::ApplicationData(b"ping".to_vec()))
+    );
+    // A TLS 1.2 only server: no sentinel, and a combined client (which would refuse one) is served TLS 1.2.
+    let (mut c, mut s) = (
+        facade_client(t12, t13, Some(NAME)),
+        server(false, true, false),
+    );
+    let first = c.take_output();
+    s.handle_input(&first).unwrap();
+    let flight = s.take_output();
+    assert_ne!(random_tail(&flight), downgrd);
+    c.handle_input(&flight).unwrap();
+    pump(&mut c, &mut s).unwrap();
+    assert_eq!((c.version(), s.version()), (Some(t12), Some(t12)));
+    // No common version: protocol_version, fatal, in the clear, and the connection is over.
+    for (cf, cc, v13, v12) in [(t12, t12, true, false), (t13, t13, false, true)] {
+        let mut c = facade_client(cf, cc, Some(NAME));
+        let mut s = server(v13, v12, false);
+        assert_eq!(
+            s.handle_input(&c.take_output()),
+            Err(Error::Alert(Alert::ProtocolVersion))
+        );
+        assert_eq!(s.take_output(), fatal(Alert::ProtocolVersion));
+        assert!(s.is_closed());
+        assert_eq!(
+            s.poll_event(),
+            Some(Event::AlertSent(Alert::ProtocolVersion))
+        );
+        assert!(
+            s.handle_input(b"x").is_err(),
+            "nothing is accepted after the refusal"
+        );
+    }
+    // A ClientHello made by hand: legacy_version and supported_versions are the variables.
+    let vec16 = |b: &[u8]| {
+        let mut v = u16::try_from(b.len()).unwrap().to_be_bytes().to_vec();
+        v.extend_from_slice(b);
+        v
+    };
+    let hello = |legacy: u16, versions: Option<&[u8]>| {
+        let mut exts: Vec<(u16, Vec<u8>)> = vec![
+            (10, vec![0, 2, 0, 0x1d]),
+            (13, vec![0, 2, 4, 3]),
+            (11, vec![1, 0]),
+            (23, vec![]),
+            (0xff01, vec![0]),
+        ];
+        if let Some(v) = versions {
+            exts.push((43, v.to_vec()));
+        }
+        let mut e = Vec::new();
+        for (typ, data) in &exts {
+            e.extend_from_slice(&typ.to_be_bytes());
+            e.extend_from_slice(&vec16(data));
+        }
+        let mut body = legacy.to_be_bytes().to_vec();
+        body.extend_from_slice(&[0x11; 32]);
+        body.push(0);
+        body.extend_from_slice(&vec16(&[0xc0, 0x2b, 0x13, 0x01]));
+        body.extend_from_slice(&[1, 0]);
+        body.extend_from_slice(&vec16(&e));
+        let mut msg = vec![
+            1,
+            0,
+            u8::try_from(body.len() >> 8).unwrap(),
+            u8::try_from(body.len() & 0xff).unwrap(),
+        ];
+        msg.extend_from_slice(&body);
+        let mut rec = vec![22, 3, 1];
+        rec.extend_from_slice(&vec16(&msg));
+        rec
+    };
+    let run = |v13: bool, v12: bool, input: &[u8]| {
+        let mut s = server(v13, v12, false);
+        let r = s.handle_input(input);
+        (r, s)
+    };
+    // Absent supported_versions: TLS 1.2 when legacy_version is 0x0303 (erratum 9040), else protocol_version.
+    let (r, mut s) = run(true, true, &hello(0x0303, None));
+    assert_eq!(r, Ok(()));
+    assert_eq!(s.version(), Some(t12));
+    assert_eq!(random_tail(&s.take_output()), downgrd);
+    for legacy in [0x0302, 0x0301, 0x0304, 0x0305] {
+        let (r, mut s) = run(true, true, &hello(legacy, None));
+        assert_eq!(
+            r,
+            Err(Error::Alert(Alert::ProtocolVersion)),
+            "{legacy:#06x}"
+        );
+        assert_eq!(s.take_output(), fatal(Alert::ProtocolVersion));
+    }
+    // Present: only it decides, whatever legacy_version says; unknown versions are ignored.
+    let (r, s) = run(true, true, &hello(0x0301, Some(&[4, 3, 3, 0x0a, 0x0a])));
+    assert_eq!(
+        (r, s.version()),
+        (Ok(()), Some(t12)),
+        "0x0303 listed, legacy_version not used"
+    );
+    let (r, s) = run(
+        false,
+        true,
+        &hello(0x0303, Some(&[6, 3, 4, 3, 3, 0x0a, 0x0a])),
+    );
+    assert_eq!(
+        (r, s.version()),
+        (Ok(()), Some(t12)),
+        "a TLS 1.2 only server ignores 0x0304"
+    );
+    let (r, s) = run(true, true, &hello(0x0303, Some(&[2, 3, 4])));
+    assert_eq!(
+        (r, s.version()),
+        (
+            Err(Error::Alert(Alert::MissingExtension)),
+            None.or(Some(t13))
+        ),
+        "0x0304 listed: the TLS 1.3 engine judges this hello, which has no key_share"
+    );
+    for versions in [&[4u8, 3, 2, 3, 1][..], &[2, 0x0a, 0x0a][..]] {
+        let (r, mut s) = run(true, true, &hello(0x0303, Some(versions)));
+        assert_eq!(r, Err(Error::Alert(Alert::ProtocolVersion)), "{versions:?}");
+        assert_eq!(s.take_output(), fatal(Alert::ProtocolVersion));
+    }
+    // An unreadable supported_versions goes to the TLS 1.3 engine (decode_error), or the TLS 1.2 one without it.
+    let (r, _) = run(true, true, &hello(0x0303, Some(&[3, 3, 3, 3])));
+    assert_eq!(r, Err(Error::Alert(Alert::DecodeError)));
+    // Only one version on the server: the other is refused at once.
+    let (r, _) = run(true, false, &hello(0x0303, None));
+    assert_eq!(r, Err(Error::Alert(Alert::ProtocolVersion)));
+    let (r, _) = run(false, true, &hello(0x0303, Some(&[2, 3, 4])));
+    assert_eq!(r, Err(Error::Alert(Alert::ProtocolVersion)));
+    // The first record must be a handshake record carrying a ClientHello, and not an absurd one.
+    for (input, alert) in [
+        (vec![23, 3, 3, 0, 1, 0xaa], Alert::UnexpectedMessage),
+        (vec![21, 3, 3, 0, 2, 1, 0], Alert::UnexpectedMessage),
+        (vec![22, 3, 3, 0, 4, 2, 0, 0, 0], Alert::UnexpectedMessage),
+        (
+            vec![22, 3, 3, 0, 4, 1, 0xff, 0xff, 0xff],
+            Alert::IllegalParameter,
+        ),
+    ] {
+        let (r, mut s) = run(true, true, &input);
+        assert_eq!(r, Err(Error::Alert(alert)), "{input:?}");
+        assert_eq!(s.take_output(), fatal(alert));
+    }
+    // Nothing is decided on a partial header or a partial message.
+    let first = hello(0x0303, None);
+    for cut in [0, 3, 5, 9, first.len() - 1] {
+        let (r, s) = run(true, true, &first[..cut]);
+        assert_eq!((r, s.version()), (Ok(()), None), "cut at {cut}");
+    }
+    // A hello split over two handshake records, and one fed a byte at a time, is read whole.
+    let split = |rec: &[u8], at: usize| {
+        let msg = &rec[5..];
+        let mut out = Vec::new();
+        for part in [&msg[..at], &msg[at..]] {
+            out.extend_from_slice(&[22, 3, 1]);
+            out.extend_from_slice(&u16::try_from(part.len()).unwrap().to_be_bytes());
+            out.extend_from_slice(part);
+        }
+        out
+    };
+    let (r, s) = run(true, true, &split(&first, 20));
+    assert_eq!((r, s.version()), (Ok(()), Some(t12)));
+    let (r, s) = run(true, true, &split(&first, 2));
+    assert_eq!(
+        (r, s.version()),
+        (Ok(()), Some(t12)),
+        "the handshake header itself split"
+    );
+    let mut s = server(true, true, false);
+    for b in &first {
+        s.handle_input(&[*b]).unwrap();
+    }
+    assert_eq!(s.version(), Some(t12));
+    // The same for a real TLS 1.3 client, a byte at a time in both directions.
+    let (mut c, mut s) = (
+        facade_client(t12, t13, Some(NAME)),
+        server(true, true, false),
+    );
+    for _ in 0..40 {
+        let (co, so) = (c.take_output(), s.take_output());
+        if co.is_empty() && so.is_empty() {
+            break;
+        }
+        for b in &co {
+            s.handle_input(&[*b]).unwrap();
+        }
+        for b in &so {
+            c.handle_input(&[*b]).unwrap();
+        }
+    }
+    assert!(c.is_established() && s.is_established() && s.version() == Some(t13));
+    // A server that requires server_name: the TLS 1.3 engine and the TLS 1.2 engine each answer missing_extension (the
+    // TLS 1.2 engine reports it as an error of its own and queues the alert).
+    for (floor, ceiling) in [(t12, t13), (t12, t12)] {
+        let mut c = facade_client(floor, ceiling, None);
+        let mut s = server(true, true, true);
+        assert!(s.handle_input(&c.take_output()).is_err(), "{ceiling:?}");
+        assert_eq!(
+            s.take_output(),
+            fatal(Alert::MissingExtension),
+            "{ceiling:?}"
+        );
+        let mut c = facade_client(floor, ceiling, Some(NAME));
+        let mut s = server(true, true, true);
+        pump(&mut c, &mut s).unwrap();
+        assert!(s.is_established(), "{ceiling:?}");
+    }
+    // The single credential of `ServerTls13::new` serves the names of the configuration: another name is refused.
+    let mut s = tls::Server::new(
+        Some(tls::ServerTls13::new(
+            ServerConfig13 {
+                server_names: vec!["other.test".into()],
+                ..cfg13(false)
+            },
+            EcdsaSigner::p256(key()),
+        )),
+        None,
+        Box::new(Seq(1, false)),
+    )
+    .unwrap();
+    let mut c = facade_client(t12, t13, Some(NAME));
+    assert_eq!(
+        s.handle_input(&c.take_output()),
+        Err(Error::Alert(Alert::UnrecognizedName))
+    );
+    // A source that fails: at construction for TLS 1.3 (the key shares are drawn there), and for TLS 1.2 on the first
+    // draw, which ends the connection with internal_error and sends nothing else.
+    let bad = tls::Server::new(
+        Some(tls::ServerTls13::new(
+            cfg13(false),
+            EcdsaSigner::p256(key()),
+        )),
+        None,
+        Box::new(Seq(1, true)),
+    );
+    assert!(matches!(bad, Err(Error::Invalid(_))));
+    let mut s =
+        tls::Server::<EcdsaSigner>::new(None, Some(cfg12(false)), Box::new(Seq(1, true))).unwrap();
+    let mut c = facade_client(t12, t12, Some(NAME));
+    assert!(s.handle_input(&c.take_output()).is_err());
+    assert_eq!(s.take_output(), fatal(Alert::InternalError));
+    assert!(s.is_closed());
+    // No version at all is a configuration error.
+    assert!(matches!(
+        tls::Server::<EcdsaSigner>::new(None, None, Box::new(Seq(1, false))),
+        Err(Error::Invalid("no protocol version"))
+    ));
 }

@@ -112,3 +112,40 @@ Decisions:
 * `ServerExtension::Raw` with type 19 or 20 is refused at construction: the engine builds those answers.
 * The raw key is the single entry; its CertificateEntry extensions follow the same table as any entry (a stapled status for a bare key is not sent).
 * No `SubjectPublicKeyInfo` is parsed and nothing checks that the credential's signer matches `raw_public_key`: the test checks it through `sigverify`.
+
+## B9: the combined TLS 1.3 and TLS 1.2 server (`tls::Server`)
+
+Read: RFC 9846 4.3.1 (L1705-1764: paragraph 3, a server that supports TLS 1.2 and gets no `supported_versions` MUST negotiate TLS 1.2 or older and MAY abort a
+hello of 0x0304 or later; paragraph 4, with the extension present only it decides, unknown versions are ignored, a list without 0x0304 must be
+tolerated; paragraph 5, a server that negotiates a pre-1.3 version sends no `supported_versions`), 4.2.3 (L1329-1443: paragraphs 8 to 13, the
+sentinels `DOWNGRD\x01` for TLS 1.2 and `\x00` below, which a TLS 1.3 server MUST set), Appendix E.2 (L6332-6351) and its verified erratum 9040 (the
+text for an absent `supported_versions`: TLS 1.2 when `legacy_version` is TLS 1.2, otherwise `protocol_version`; "we no longer support < TLS 1.2"). Erratum 9042
+and 9043 (reported only: the sentinel for TLS 1.1) read and not applied beyond what the engines already do.
+
+Decisions:
+
+* The facade is the one place that drives two engines. `Server::new` builds both (the TLS 1.3 key shares are drawn from the caller's `Random` there; the TLS 1.2
+  engine draws as it goes, through the fail-closed adapter of the client) and keeps them idle until the first ClientHello is whole. The decision reads only
+  `legacy_version` and `supported_versions`, never the rest, and then the chosen engine receives every octet received so far, so every later check and alert
+  is the engine's. The other engine is dropped.
+* The decision follows erratum 9040, not the older text of E.2: an absent `supported_versions` with a `legacy_version` other than 0x0303 is `protocol_version`,
+  which 4.3.1 paragraph 3 also allows for 0x0304 and above. TLS 1.3 wins when both are listed (4.3.1 paragraph 2 makes the list the client's preference,
+  and a TLS 1.3 capable server prefers its newest version).
+* The first flight must be plaintext handshake records holding one ClientHello of at most 2^17 octets (`unexpected_message` and `illegal_parameter`
+  otherwise; the alert is unprotected, 7 octets). A hello that cannot be parsed for the two fields goes to the TLS 1.3 engine when there is one: its
+  alert (`decode_error`, `missing_extension`) is the precise one.
+* The downgrade sentinel is set by the TLS 1.2 engine when `tls13_capable`; `Server::new` sets it from the presence of the TLS 1.3 configuration, so a
+  caller cannot forget it. A TLS 1.2 only `Server` sets none.
+* `require_server_name` (RFC 9846 9.2) is a switch of each engine's own configuration; the TLS 1.2 server gained it (its alert is `missing_extension`, which the TLS
+  1.2 engine reports as `Error::Invalid` with the alert queued, as its other refusals).
+* A defect found by the test: the TLS 1.2 server refused a ClientHello whose `legacy_version` was below 0x0303 even when `supported_versions` listed 0x0303,
+  contrary to 4.3.1 paragraph 4 (the extension alone decides). Fixed in `tls12_server`; DTLS (which has no such extension) is unchanged.
+* Not passed through: resumption, session tickets, `set_time`, a post-handshake client certificate request, early data, the per-engine accessors. The engines can
+  be driven directly when those are needed.
+* A TLS 1.2 `CertificateStatus`, raw public keys in TLS 1.2 and the TLS 1.3 only features apply to the engine that was chosen: TLS 1.2 clients get none of them.
+
+Interop (one time, OpenSSL 3.5.6 `s_client` against `tls::Server`, a self-signed P-256 certificate made by `openssl req` from a key written as SEC1 DER by
+the test, loopback TCP; the scratch test was not kept, `docs/notes/oracles.md`): the default client negotiated TLS 1.3 and `-tls1_2` negotiated TLS 1.2
+(`ECDHE-ECDSA-AES128-GCM-SHA256`) with a server that has both, and each way exchanged a line of application data and a `close_notify`; the default client with a TLS 1.2 only server
+got TLS 1.2 and with a TLS 1.3 only server TLS 1.3; `-tls1_2` against a TLS 1.3 only server and `-tls1_3` against a TLS 1.2 only server were refused with
+`protocol_version` (OpenSSL printed alert 70); `-tls1_1` could not be run (the client has no protocol available at its default security level).
