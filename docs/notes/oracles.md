@@ -145,3 +145,19 @@ independent `Alg` of `tests/common/tls13_peer.rs` (HMAC and HKDF over the crate'
 checked byte for byte against RFC 8448 section 4 in `tests/traces.rs` (`tests/common/rfc8448_resumption.rs` gained the early
 secrets and the records of that section, transcribed from the RFC text read through `rfc_read` on 2026-12-05). OpenSSL 3.5.6 was run
 once as a peer (`docs/notes/interop.md`): no captured byte is stored anywhere.
+
+## Interop round three (2026-12-05): peers as oracles, nothing taken as a value
+
+`docs/notes/interop.md` ("Round three") drove the crate and its command lines against third-party peers on loopback. No captured flight, key, certificate, ticket or
+transcript from those runs was committed, and no value from them is used by a test. Provenance of what was used as an oracle, for the record:
+
+| What | Oracle | Command or source | Used for |
+|---|---|---|---|
+| TLS 1.2/1.3, DTLS 1.2, PSK, 0-RTT, client authentication, groups, legacy TLS peer | OpenSSL 3.5.6 (7 Apr 2026), `C:\Program Files\Git\usr\bin\openssl.exe` | `s_server` / `s_client` command lines in the round-three tables | verdicts only (handshake completed, alert received, printed `depth=0 CN=`, `Early data was accepted\|rejected`) |
+| the same, second implementation | Python 3.14.3 `ssl` (OpenSSL 3.0.18, 30 Sep 2025) | `SSLContext` servers and clients | verdicts only |
+| Windows SChannel (TLS 1.0, 1.1, 1.2, 1.3, client certificates) | .NET Framework 4.8 `SslStream`, Windows 10.0.26300 | scripts outside the repository, per-process `SslProtocols`, throwaway certificates in `CurrentUser\My` removed afterwards (count 0 checked) | verdicts only |
+| public key hash and PEM of 81 store certificates | OpenSSL 3.5.6 | `openssl x509 -outform PEM`, `x509 -pubkey \| pkey -pubin -outform DER \| sha256` (re-encodes the key: differs from the SPKI octets only for a certificate whose modulus is not DER) | cross-check of `tlskit cert`, `pemkit`, `x509kit`; the 81 certificates are the `LocalMachine\Root` (74) and `CA` (7) stores, public data exported with `Export-Certificate`, kept outside the repositories, not committed |
+| the names the fix uses | RFC 7507 section 2 (`TLS_FALLBACK_SCSV {0x56, 0x00}`), RFC 5746 section 6 (`0x00,0xFF`), both read through `rfc_*` | `docs/sources.md` | `tlskit-cli/src/names.rs`, test `formats::the_signalling_values_and_the_legacy_rsa_scheme_are_named` (asserts names for code points; no oracle value) |
+| Wycheproof `MissingNull` cases | the vectors already under `tests/data/wycheproof/` (commit `c0cfeee`, see above) | `cargo test -p tlskit --test wycheproof --test wycheproof_extra` | the only evidence for the DigestInfo option: no third-party peer sends the absent form |
+
+The fix of round three (`names.rs`) came from a capture read by eye: `tlskit inspect` over the crate's own `--fallback-scsv` hello printed `unknown_suite(0x5600)`. The test builds no capture.
