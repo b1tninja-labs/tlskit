@@ -431,3 +431,18 @@ external PSK vector is published; the external PSK evidence is the independent c
 `docs/notes/interop.md`. Not read: RFC 9257 and RFC 9258 beyond that search (importers are not built), RFC 8773 (certificates with external
 PSKs), RFC 8470 (HTTP over 0-RTT, an application profile), RFC 7301 beyond what 4.3.10 says of ALPN, and RFC 9846 4.2.4 and 4.3.1 for this change
 (read for the earlier work).
+
+DTLS 1.3 handshake engines (`dtls13d`, 2026-12-05), through `rfc_info`, `rfc_read`, `rfc_errata`, `rfc_grep`, `rfc_outline` (cite lines are the
+`RFC 9147 lines a-b` the tool returns): RFC 9147 (PROPOSED STANDARD, 2022-04, current, obsoletes RFC 6347, updated by RFC 9853) read in plain
+text at L754-834 (section 4.4, PMTU), L991-1340 (5.1 to 5.6: cookie exchange, handshake header, ClientHello and ServerHello, fragmentation),
+L1344-1790 (5.7 to 5.11: flights, timeout and retransmission, label prefix, alerts, new associations), L1786-2230 (6, 6.1, 7 to 8: the example, epochs,
+ACK, KeyUpdate) and L2792-2862 (appendix A.2 and A.3); section 4 and 4.2.3 were read for the record layer (`docs/notes/dtls13-record.md`). All ten
+(nine reported, one verified) errata read (`rfc_errata status=all`): 8100 (verified, editorial) and, as reported text followed where it only tightens the RFC, 8047 (no new keys
+before the KeyUpdate and the messages before it are acknowledged), 8048 (message_seq never wraps), 8050 (the sender's epoch limit), 8066 (an empty
+legacy_session_id_echo, the client aborts otherwise), 8067 (legacy_session_id), 8107 (ACK epoch), 8108 (an ACK may not name an epoch above its own),
+8051 and 8141 (no effect). RFC 9853 (return routability check, PROPOSED STANDARD, 2026-03, updates RFC 9146 and RFC 9147): `rfc_info` and `rfc_grep`
+only; the update concerns the Connection ID and the `rrc` subprotocol, which are later rows, and changes nothing in the handshake built here. RFC
+9846 (current) for the Handshake messages, the key schedule (section 7.1), the traffic secrets and the Finished, as read for the TLS 1.3 engines.
+RFC 8448 (the SIMPLE trace values) for the test-side key schedule. Not read: RFC 9146 (Connection ID), RFC 9853 beyond the lines above, RFC 9147
+sections 9 to 14 beyond the normative view read for the matrix. No third-party DTLS 1.3 peer: Git's OpenSSL 3.5.6 has no `-dtls1_3` option
+(`s_server -dtls1_3` is "Unknown option"), recorded in `docs/notes/dtls13-handshake.md`.

@@ -901,4 +901,26 @@ mod tests {
         c.on_post_handshake(0, &ku, 3).unwrap();
         assert!(c.link.has_flight(Kind::KeyUpdate));
     }
+
+    /// RFC 9147 section 4.5.3 paragraph 1: a key update is started before the AEAD usage limit is reached.
+    #[test]
+    fn the_engine_starts_a_key_update_near_the_usage_limit() {
+        let mut c = established();
+        c.link
+            .tx
+            .fast_forward_sequence(3, 23_726_566 - 100)
+            .unwrap();
+        assert!(!c.link.has_flight(Kind::KeyUpdate));
+        c.send_application_data(0, b"x").unwrap();
+        assert!(
+            c.link.has_flight(Kind::KeyUpdate),
+            "the KeyUpdate goes out with the data"
+        );
+        let mut early = established();
+        early.send_application_data(0, b"x").unwrap();
+        assert!(
+            !early.link.has_flight(Kind::KeyUpdate),
+            "not before it is due"
+        );
+    }
 }

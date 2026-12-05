@@ -16,6 +16,7 @@
 
 mod cache_support;
 mod common;
+mod dtls13_support;
 mod dtls_support;
 mod legacy_support;
 mod tls12_resume_support;
@@ -963,6 +964,42 @@ const INVENTORY: &[(&str, &str, Class, &str)] = &[
         "the DTLS engine over the record layer: master secret, keys, plaintext queued for the caller",
     ),
     ("dtls.rs", "Event", Class::Plaintext, "ApplicationData"),
+    (
+        "dtls13_client.rs",
+        "Client",
+        Class::Secret,
+        "the DTLS 1.3 client: handshake and traffic secrets, ephemeral keys, plaintext queued for the caller",
+    ),
+    (
+        "dtls13_client.rs",
+        "Config",
+        Class::Public,
+        "names, suites, groups and timers: what the ClientHello shows",
+    ),
+    (
+        "dtls13_handshake.rs",
+        "Event",
+        Class::Plaintext,
+        "application data and a ticket handed to the caller",
+    ),
+    (
+        "dtls13_handshake.rs",
+        "SessionTicket",
+        Class::Secret,
+        "a ticket and its nonce: a bearer credential",
+    ),
+    (
+        "dtls13_server.rs",
+        "Config",
+        Class::Secret,
+        "the cookie HMAC secret and the certificate chain",
+    ),
+    (
+        "dtls13_server.rs",
+        "Server",
+        Class::Secret,
+        "the DTLS 1.3 test peer: handshake and traffic secrets, cookie secrets, plaintext queued for the caller",
+    ),
     (
         "dtls_server.rs",
         "Config",
@@ -2389,6 +2426,7 @@ fn no_secret_in_debug_or_error() {
     dtls13_record_layer(&mut cov);
     dtls_client(&mut cov);
     dtls_server_peer(&mut cov);
+    dtls13_peers(&mut cov);
     signers(&mut cov);
 
     // Every entry that holds a secret or plaintext was built and looked at.
@@ -2656,6 +2694,29 @@ const WIPES: &[(&str, &str, Wipe)] = &[
         "Event",
         No("plaintext handed to the caller, who owns it"),
     ),
+    (
+        "dtls13_client.rs",
+        "Client",
+        ViaGeneric("tls13_keys.rs", "Secret"),
+    ),
+    (
+        "dtls13_handshake.rs",
+        "Event",
+        No("plaintext handed to the caller, who owns it"),
+    ),
+    (
+        "dtls13_handshake.rs",
+        "SessionTicket",
+        No("a ticket handed to the caller, who owns it"),
+    ),
+    (
+        "dtls13_server.rs",
+        "Config",
+        No(
+            "the caller's configuration value: the Server wipes the copy of the cookie secret it holds",
+        ),
+    ),
+    ("dtls13_server.rs", "Server", Own),
     (
         "dtls_server.rs",
         "Config",
@@ -3651,6 +3712,64 @@ fn dtls_client(cov: &mut Coverage) {
 
 /// The DTLS server test peer after a full handshake with the crate's client, with application data from the client
 /// and after a forged record: its `Debug`, the `Config`, the `Event` and every error show none of the secrets.
+/// The DTLS 1.3 client and test-peer server after a full handshake over the simulated network, with application data
+/// and a ticket: the `Debug` of the engines, the configurations and the events shows none of the secrets.
+fn dtls13_peers(cov: &mut Coverage) {
+    use dtls13_support::{
+        ECDSA256_SECRET, Net, SECRET, Sim, client_cfg, new_client, new_server, server_cfg,
+    };
+    use tlskit::dtls13_client::Event;
+    let plain = PLAIN.to_vec();
+    let ticket = marked(91, 24);
+    let marks: Marks = vec![
+        ("ecdsa private key", &ECDSA256_SECRET),
+        ("cookie secret", &SECRET),
+        ("plaintext", &plain),
+    ];
+    let scfg = server_cfg(1200);
+    assert_debug_clean("dtls13_server::Config", &scfg, &marks);
+    cov.hit("dtls13_server.rs", "Config");
+    let ccfg = client_cfg(1200);
+    assert_debug_clean("dtls13_client::Config", &ccfg, &marks);
+    cov.hit("dtls13_client.rs", "Config");
+    let net = Net {
+        latency_ms: 5,
+        ..Net::default()
+    };
+    let mut sim = Sim::new(new_client(ccfg, 1), new_server(scfg, 2), net, 3);
+    sim.run(30_000);
+    assert!(sim.handshake_done());
+    assert_debug_clean("dtls13_client::Client", &sim.client, &marks);
+    cov.hit("dtls13_client.rs", "Client");
+    assert_debug_clean("dtls13_server::Server", &sim.server, &marks);
+    cov.hit("dtls13_server.rs", "Server");
+    sim.send_client(&plain);
+    let now = sim.now;
+    sim.server
+        .send_new_session_ticket(now, 60, 1, b"n", &ticket)
+        .unwrap();
+    sim.flush();
+    let t = now + 1_000;
+    sim.run(t);
+    let ev = sim
+        .sevents
+        .iter()
+        .find(|e| matches!(e, Event::ApplicationData(_)))
+        .expect("the application data arrives");
+    assert_debug_clean("dtls13 Event::ApplicationData", ev, &marks);
+    cov.hit("dtls13_handshake.rs", "Event");
+    let tk = sim
+        .cevents
+        .iter()
+        .find_map(|e| match e {
+            Event::NewSessionTicket(t) => Some(t),
+            _ => None,
+        })
+        .expect("the ticket arrives");
+    assert_debug_clean("dtls13 SessionTicket", tk, &[("ticket", &ticket)]);
+    cov.hit("dtls13_handshake.rs", "SessionTicket");
+}
+
 fn dtls_server_peer(cov: &mut Coverage) {
     use tlskit::dtls::Event;
     use tlskit::dtls_server::{Config, Server};

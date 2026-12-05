@@ -99,6 +99,17 @@ pub struct Config {
     pub reassembly: Limits,
 }
 
+impl core::fmt::Debug for Config {
+    /// The cookie secret and the chain are not printed.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("dtls13_server::Config")
+            .field("require_cookie", &self.require_cookie)
+            .field("pmtu", &self.pmtu)
+            .field("certificates", &self.certificate_chain.len())
+            .finish_non_exhaustive()
+    }
+}
+
 impl Config {
     /// A configuration with the defaults: the three suites, X25519, secp256r1 and secp384r1, a cookie exchange for
     /// every handshake with 60 s buckets, a 1200 octet datagram.
@@ -174,6 +185,15 @@ impl<S: Signer> core::fmt::Debug for Server<S> {
             "dtls13_server::Server({:?}, {:?})",
             self.conn.phase, self.st
         )
+    }
+}
+
+impl<S: Signer> Drop for Server<S> {
+    fn drop(&mut self) {
+        ct::zeroize(&mut self.cfg.cookie_secret);
+        if let Some(p) = self.previous_secret.as_mut() {
+            ct::zeroize(p);
+        }
     }
 }
 
@@ -753,7 +773,7 @@ impl<S: Signer> Server<S> {
         self.conn.link.set_amplification_limit(false, 0);
         self.conn.link.active_tx = 3;
         self.conn.establish();
-        self.conn.link.request_ack();
+        // The ACK of the final client flight is sent by `process` (the record of the Finished is on the list).
         self.conn.link.retire_tx_before_when_idle(3);
         self.hold_until = Some(now.saturating_add(self.cfg.timer.hold_ms));
         self.expected_finished.clear();

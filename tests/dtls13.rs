@@ -1959,7 +1959,11 @@ fn independent_peers_agree_with_the_engines_on_keys_and_transcript() {
     // A scripted client against the real server, at a size that forces fragmentation and ACK-driven sending.
     for pmtu in [1200usize, 120] {
         let mut s = new_server(server_cfg(pmtu), 9);
-        let mut c = ScriptedClient::new(ClientOpts::default());
+        // A client with a legacy_session_id: the server never echoes it (checked in the scripted client).
+        let mut c = ScriptedClient::new(ClientOpts {
+            legacy_session_id: vec![9; 4],
+            ..ClientOpts::default()
+        });
         let mut now = 0u64;
         drive_scripted_client(&mut s, &mut c, &mut now);
         eprintln!(
@@ -2011,6 +2015,19 @@ fn a_finished_over_the_wrong_transcript_is_refused_and_an_echoed_session_id_is_i
         recs.iter()
             .any(|r| r.2 == ContentType13::Alert && r.3 == vec![2, 51]),
         "{recs:?}"
+    );
+
+    // A ServerHello that is not {254,253} (a TLS 1.3 one, 0x0303) is illegal_parameter (section 5.4).
+    let mut c = new_client(client_cfg(1200), 5);
+    let mut sv = ScriptedServer::new(ServerOpts {
+        server_version: Some(0x0303),
+        ..ServerOpts::default()
+    });
+    let hello = c.poll_transmit().unwrap();
+    let flight = sv.on_client_hello(&hello);
+    assert_eq!(
+        c.handle_datagram(0, &flight[0]),
+        Err(tlskit::error::Error::Alert(Alert::IllegalParameter))
     );
 
     // Erratum 8066: a server that echoes a non-empty legacy_session_id is refused by the client.
@@ -2540,6 +2557,21 @@ fn ack_message_flights_and_the_retransmission_state_machine() {
         "a repeat 690 ms after is answered with the whole flight"
     );
 
+    // (g) An ACK may not name an epoch above its own (erratum 8108): fatal when protected; an unauthenticated one is
+    // ignored whole, so that a forged record cannot end the association.
+    let (mut s, mut c, now) = established_scripted();
+    let mut body = vec![0, 16];
+    body.extend_from_slice(&5u64.to_be_bytes());
+    body.extend_from_slice(&0u64.to_be_bytes());
+    let forged = c.wire.plain(26, &body);
+    s.handle_datagram(now, &forged).unwrap();
+    assert!(s.is_established());
+    let high = c.wire.seal(3, ContentType13::Ack, &body);
+    assert_eq!(
+        s.handle_datagram(now, &high),
+        Err(tlskit::error::Error::Alert(Alert::IllegalParameter))
+    );
+
     // (f) No more than ten records in one transmission (section 5.8.3 paragraph 2): a flight of dozens of fragments goes
     // out ten at a time, more as ACKs come in.
     let mut s = new_server(server_cfg(60), 9);
@@ -2689,7 +2721,8 @@ fn cookie_exchange_through_hello_retry_request_and_the_client_hello_fields() {
         "accepted by a server that never saw the first ClientHello"
     );
     let mut other_cfg = server_cfg(1200);
-    other_cfg.client_address = b"203.0.113.9:4444".to_vec();
+    // The same length as the right address, so that only its bytes differ.
+    other_cfg.client_address = b"198.51.100.8:50123".to_vec();
     let mut other = new_server(other_cfg, 10);
     assert_eq!(
         other.handle_datagram(5, &ch2),
@@ -3428,6 +3461,14 @@ fn path_mtu_record_size_and_the_retransmission_back_off() {
     sim.run(600_000);
     assert!(!sim.handshake_done());
 }
+
+#[test]
+#[ignore = "not implemented: DTLS 1.3 engine options: dual-stack DTLS 1.2/1.3 client, PSK and resumption, 0-RTT, client certificates (RFC 9147, docs/compliance/rfc9147.tsv)"]
+fn engine_options_dual_stack_psk_zero_rtt_and_client_certificates() {}
+
+#[test]
+#[ignore = "not implemented: a caller-side association table for DTLS 1.3 epoch-0 ClientHellos on a known address (RFC 9147 section 5.11)"]
+fn association_table_for_epoch_0_client_hellos_on_a_known_address() {}
 
 #[test]
 #[ignore = "not implemented: DTLS 1.3 Connection IDs (RFC 9147, docs/compliance/rfc9147.tsv)"]

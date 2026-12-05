@@ -531,6 +531,8 @@ pub struct ServerOpts {
     pub echo_session_id: Option<Vec<u8>>,
     /// Fragment every message into pieces of at most this many body octets (0: do not fragment).
     pub fragment: usize,
+    /// The ServerHello's `legacy_version`, when it is not {254,253}.
+    pub server_version: Option<u16>,
 }
 
 /// A message-level DTLS 1.3 server written for the tests: its own key schedule, its own transcript, the crate's
@@ -700,7 +702,12 @@ impl ScriptedServer {
         let public = sk.public_key();
         let peer: [u8; 32] = share.as_slice().try_into().unwrap();
         let ecdhe = tlskit::x25519::diffie_hellman(&sk, &peer).unwrap();
-        let mut sh = vec![0xFE, 0xFD];
+        let mut sh = self
+            .opts
+            .server_version
+            .unwrap_or(0xFEFD)
+            .to_be_bytes()
+            .to_vec();
         sh.extend_from_slice(&[0x99; 32]);
         match &self.opts.echo_session_id {
             Some(s) => {
@@ -1108,6 +1115,7 @@ impl ScriptedClient {
                 2 => {
                     self.transcript.extend_from_slice(&whole);
                     let sid_len = usize::from(b[34]);
+                    assert_eq!(sid_len, 0, "legacy_session_id_echo is empty in DTLS 1.3");
                     let ext = &b[35 + sid_len + 3 + 2..];
                     let mut p = 0;
                     let mut share = None;
