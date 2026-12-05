@@ -356,7 +356,7 @@ fn dependency_scan_sees_every_spelling() {
 /// directory beside this repository's. `actions/checkout` refuses a `path` outside `$GITHUB_WORKSPACE`, so CI checks
 /// this repository out into `tlskit/` and every sibling into a directory of its own beside it, and cargo runs in
 /// `tlskit/`. Every job of every workflow that runs cargo needs all four checkouts (cargo loads every member's path
-/// dependencies even for `-p tlskit`); the siblings are private, so their checkouts carry the secret `SIBLINGS_TOKEN`
+/// dependencies even for `-p tlskit`); the siblings are public repositories, so their checkouts need no token and no secret
 /// (docs/notes/workspace.md). A job that runs no cargo (the change selector, the `ci-ok` aggregator, the Wycheproof
 /// drift check) needs none; a workflow with a cargo job must also set the `tlskit` working-directory default.
 #[test]
@@ -426,11 +426,11 @@ fn every_workflow_that_runs_cargo_checks_out_the_siblings_beside_the_repository(
             );
             for sibling in CI_CHECKOUTS {
                 let checkout = format!(
-                    "          repository: b1tninja-labs/{sibling}\n          path: {sibling}\n          token: ${{{{ secrets.SIBLINGS_TOKEN }}}}\n"
+                    "          repository: b1tninja-labs/{sibling}\n          path: {sibling}\n"
                 );
                 assert!(
                     body.contains(&checkout),
-                    "{file} {job}: no checkout of {sibling} with the token"
+                    "{file} {job}: no checkout of {sibling} (public repository, no token)"
                 );
             }
         }

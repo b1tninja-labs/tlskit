@@ -102,16 +102,9 @@ into `$GITHUB_WORKSPACE/tlskit` and the three siblings into `$GITHUB_WORKSPACE/b
 down), and `defaults.run.working-directory: tlskit` makes every cargo and grep step run in the repository. Every job that runs cargo needs all four
 checkouts, including `release_vectors` and `no_std`, because cargo loads the manifest of every member and path dependency even for
 `-p tlskit`. This is the approach pemkit and x509kit use for berkit. `tests/smoke.rs::every_workflow_that_runs_cargo_checks_out_the_siblings_beside_the_repository`
-reads the workflow and fails if a job lacks a checkout, the directory names, the token line or the working directory.
+reads the workflow and fails if a job lacks a checkout, the directory names or the working directory.
 
-**What CI needs from the owner (not created):** the three sibling repositories are private, and a workflow's own `GITHUB_TOKEN` is scoped to
-the repository it runs in, so `permissions:` cannot grant access to them. Each sibling checkout passes `token: ${{ secrets.SIBLINGS_TOKEN }}`.
-Create the repository (or organisation) secret `SIBLINGS_TOKEN` in `b1tninja-labs/tlskit`: a fine-grained personal access token (or a
-GitHub App installation token) whose resource owner is `b1tninja-labs`, repository access limited to `berkit`, `pemkit` and `x509kit`, with
-the single permission "Contents: Read-only". Without the secret every job fails at the first sibling checkout (an empty `token` falls back to
-`GITHUB_TOKEN`, which cannot read them). Runs started from a fork's pull request do not receive repository secrets and will fail the same way.
-`berkit` was recorded as a public repository by the first build of this crate and pemkit's and x509kit's own CI check it out without a token; not re-checked here. If it is public its checkout would work without the token, and the token
-line can be dropped for it (then the smoke test's count of 3 per job changes).
+**CI credentials: none.** The sibling repositories berkit, pemkit and x509kit are public (pemkit and x509kit were made public on 2026-12-04 at the owner's instruction), so `actions/checkout` needs no token and no repository secret; the earlier `SIBLINGS_TOKEN` requirement is gone. The private repositories (tlskit, certpath) have their Actions access level set to organization.
 
 Verified locally on 2026-12-04 by simulating the layout in a directory outside the repository (a fresh clone of the branch as `tlskit/`
 with clones of the three siblings beside it): `cargo metadata`, `cargo build --workspace` and the smoke tests from `tlskit/` (see the report in

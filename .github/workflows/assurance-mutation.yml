@@ -16,8 +16,7 @@ env:
 # x509kit by relative path, and cargo loads every member's path dependencies even for `-p tlskit`, so EVERY job that runs cargo
 # checks the four repositories out side by side (actions/checkout refuses a `path` outside $GITHUB_WORKSPACE): this repository into
 # $GITHUB_WORKSPACE/tlskit, the siblings into /berkit, /pemkit and /x509kit, and `defaults.run.working-directory` is tlskit. The
-# siblings are fetched with the repository secret SIBLINGS_TOKEN (fine-grained token or App token, read-only Contents on the three
-# repositories). tests/smoke.rs reads every workflow.
+# siblings are public repositories, so checkout needs no token and no secret. tests/smoke.rs reads every workflow.
 defaults:
   run:
     working-directory: tlskit
@@ -37,17 +36,14 @@ jobs:
         with:
           repository: b1tninja-labs/berkit
           path: berkit
-          token: ${{ secrets.SIBLINGS_TOKEN }}
       - uses: actions/checkout@v4
         with:
           repository: b1tninja-labs/pemkit
           path: pemkit
-          token: ${{ secrets.SIBLINGS_TOKEN }}
       - uses: actions/checkout@v4
         with:
           repository: b1tninja-labs/x509kit
           path: x509kit
-          token: ${{ secrets.SIBLINGS_TOKEN }}
       - uses: dtolnay/rust-toolchain@stable
       - name: install cargo-mutants
         run: cargo install --locked cargo-mutants --version 27.1.0

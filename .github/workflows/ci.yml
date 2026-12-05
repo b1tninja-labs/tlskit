@@ -13,13 +13,12 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 env:
   CARGO_TERM_COLOR: always
-# Sibling layout (docs/notes/workspace.md, "CI"): `tlskit-pki` depends on the private first-party repositories pemkit and
+# Sibling layout (docs/notes/workspace.md, "CI"): `tlskit-pki` depends on the public first-party repositories pemkit and
 # x509kit by relative path (and they on berkit, which is therefore checked out too), and cargo loads every member's path dependencies
 # even for `-p tlskit`, so EVERY job that runs cargo
 # checks the four repositories out side by side (actions/checkout refuses a `path` outside $GITHUB_WORKSPACE): this repository into
 # $GITHUB_WORKSPACE/tlskit, the siblings into /berkit, /pemkit and /x509kit, and `defaults.run.working-directory` is tlskit. The
-# siblings are fetched with the repository secret SIBLINGS_TOKEN (fine-grained token or App token, read-only Contents on the three
-# repositories). The `changes` selector runs no cargo and needs only this repository. tests/smoke.rs reads every workflow.
+# siblings are public repositories (2026-12-04), so checkout needs no token and no secret. The `changes` selector runs no cargo and needs only this repository. tests/smoke.rs reads every workflow.
 defaults:
   run:
     working-directory: tlskit
@@ -423,17 +422,14 @@ jobs:
         with:
           repository: b1tninja-labs/berkit
           path: berkit
-          token: ${{ secrets.SIBLINGS_TOKEN }}
       - uses: actions/checkout@v4
         with:
           repository: b1tninja-labs/pemkit
           path: pemkit
-          token: ${{ secrets.SIBLINGS_TOKEN }}
       - uses: actions/checkout@v4
         with:
           repository: b1tninja-labs/x509kit
           path: x509kit
-          token: ${{ secrets.SIBLINGS_TOKEN }}
       - name: toolchain (stable)
         run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy --no-self-update && rustup default stable
       - if: needs.changes.outputs.rust == 'true'
@@ -474,17 +470,14 @@ jobs:
         with:
           repository: b1tninja-labs/berkit
           path: berkit
-          token: ${{ secrets.SIBLINGS_TOKEN }}
       - uses: actions/checkout@v4
         with:
           repository: b1tninja-labs/pemkit
           path: pemkit
-          token: ${{ secrets.SIBLINGS_TOKEN }}
       - uses: actions/checkout@v4
         with:
           repository: b1tninja-labs/x509kit
           path: x509kit
-          token: ${{ secrets.SIBLINGS_TOKEN }}
       - run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
       - run: cargo test --release -p tlskit --test ec_x25519 rfc7748_5_2_iterated_1000000 -- --exact --nocapture
   # The library must build for a target with no operating system, so an accidental `std` use fails here. This build
@@ -503,17 +496,14 @@ jobs:
         with:
           repository: b1tninja-labs/berkit
           path: berkit
-          token: ${{ secrets.SIBLINGS_TOKEN }}
       - uses: actions/checkout@v4
         with:
           repository: b1tninja-labs/pemkit
           path: pemkit
-          token: ${{ secrets.SIBLINGS_TOKEN }}
       - uses: actions/checkout@v4
         with:
           repository: b1tninja-labs/x509kit
           path: x509kit
-          token: ${{ secrets.SIBLINGS_TOKEN }}
       - run: >-
           rustup toolchain install stable --profile minimal --no-self-update
           --target thumbv7em-none-eabi --target x86_64-unknown-none && rustup default stable
@@ -533,17 +523,14 @@ jobs:
         with:
           repository: b1tninja-labs/berkit
           path: berkit
-          token: ${{ secrets.SIBLINGS_TOKEN }}
       - uses: actions/checkout@v4
         with:
           repository: b1tninja-labs/pemkit
           path: pemkit
-          token: ${{ secrets.SIBLINGS_TOKEN }}
       - uses: actions/checkout@v4
         with:
           repository: b1tninja-labs/x509kit
           path: x509kit
-          token: ${{ secrets.SIBLINGS_TOKEN }}
       - run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
       - name: every transcribed file names one and the same upstream commit
         run: |
@@ -568,17 +555,14 @@ jobs:
         with:
           repository: b1tninja-labs/berkit
           path: berkit
-          token: ${{ secrets.SIBLINGS_TOKEN }}
       - uses: actions/checkout@v4
         with:
           repository: b1tninja-labs/pemkit
           path: pemkit
-          token: ${{ secrets.SIBLINGS_TOKEN }}
       - uses: actions/checkout@v4
         with:
           repository: b1tninja-labs/x509kit
           path: x509kit
-          token: ${{ secrets.SIBLINGS_TOKEN }}
       - run: rustup toolchain install 1.85 --profile minimal --no-self-update
       - run: rustc --version | grep -q '^rustc 1\.85\.'
       - if: needs.changes.outputs.src == 'true'

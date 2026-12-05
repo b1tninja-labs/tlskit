@@ -121,7 +121,7 @@ Found while writing the adapter against `x509kit` head a29b27f and `pemkit` head
   ROADMAP, README, AGENTS.md, PLAN.md, `docs/layout.md`, `docs/msrv.md`, `docs/notes/*`, `tests/smoke.rs`'s member list. The rename is easily
   reverted; say so if the owner prefers another name.
 - **BER keys** (decision 1): accept `Encoding::Ber` or stay strict.
-- **CI token.** The three sibling repositories are private: the workflow checks them out with the repository secret `SIBLINGS_TOKEN`
+- **CI token.** None: the three sibling repositories are public since 2026-12-04, so the checkouts need no token and no secret (docs/notes/workspace.md).
   (`docs/notes/workspace.md`, "CI and the siblings"). The secret was not created.
 
 ## Sources read
