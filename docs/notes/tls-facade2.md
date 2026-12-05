@@ -96,7 +96,46 @@ server rules) beyond what `resume13.md` records; RFC 7301 3.2 (server selection)
 
 ## Mutations
 
-MUTATIONS_TABLE
+2026-12-04, one mutant at a time, `CARGO_TARGET_DIR=D:/temp/claude/mut-f2`, 120 s cap per run, each reverted with `git checkout`
+(script outside the repository). Test names are in `tests/facade_resume.rs` unless another file is named.
+
+| Mutant | Caught by |
+|---|---|
+| `Config::resumption_active` ignores the switch (a store alone enables resumption) | `rdp_needs::resumption_disabled_per_connection` |
+| the stored TLS 1.3 ticket is never taken | `tls13_full_then_resumed_then_resumed_again`, `tls13_resumption_through_a_hello_retry_request`, `tls13_alpn_is_answered_...`, `tls13_a_server_that_refuses_...`, `version_fallback_...` |
+| tickets are never moved into the store | the same five and `tls13_a_ticket_for_another_name_is_not_offered` |
+| the TLS 1.2 session is never kept (`update_store` skipped) | `tls12_resumption_by_session_id_and_by_ticket`, `tls12_a_server_that_forgot_...`, `tls12_a_failed_connection_...`, `tls12_ceiling_...`, `version_fallback_...`, `a_cached_tls12_session_id_...` |
+| no TLS 1.2 plan (no session id, no ticket request in the hello) | `a_resuming_hello_asks_for_tickets_...` and the TLS 1.2 tests above |
+| the hello ignores the plan's session id | `tls12_resumption_by_session_id_and_by_ticket`, `version_fallback_...`, `a_cached_...` |
+| the `session_ticket` extension is not sent | `a_resuming_hello_asks_for_tickets_...`, `tls12_resumption_by_session_id_and_by_ticket`, `version_fallback_...` |
+| `session_ticket` not requested when nothing is stored (`tls12_resume::plan`) | `a_resuming_hello_asks_for_tickets_...`, `tls12_resumption_by_session_id_and_by_ticket` |
+| the plan's state is not handed to the TLS 1.2 engine (`Handshake::continue_resuming`) | `tls12_a_server_that_forgot_...`, `tls12_a_failed_connection_...`, `a_cached_...` |
+| a session with the extended main secret offered under policy `Off` | `tls12_ceiling_resumption_and_the_extended_main_secret_policy` |
+| the store is synced only after a successful input | `tls12_a_failed_connection_makes_the_client_forget_the_session` |
+| `Client::new` accepts an active configuration (no clock) | `the_resumption_switch_needs_a_store_and_a_name_and_the_clock` |
+| the switch without a store accepted by `build` | the same, and `rdp_needs::resumption_disabled_per_connection` |
+| a cached session id does not turn on the dummy `ChangeCipherSpec` | `a_cached_tls12_session_id_turns_on_the_dummy_change_cipher_spec` |
+| the TLS 1.3 engine refuses a session id of any length but 0 or 32 (`validate`) | `tls12_resumption_by_session_id_and_by_ticket`, `version_fallback_...`, `a_cached_...` |
+| TLS 1.2 exporter treats an absent context as empty | `tls12_exporter_matches_the_prf_and_refuses_without_the_extended_main_secret` |
+| the exporter's `without_ems` opt-in is ignored | the same |
+| channel binding with no context instead of an empty one | the same |
+| `tls_server_end_point` takes the last certificate | the same and `tls13_exporter_and_channel_bindings_match_the_formula_and_the_peer` |
+| TLS 1.2 group not reported / TLS 1.3 scheme not reported (facade) | `the_accessors_report_what_was_negotiated` and the resumption tests that read them |
+| TLS 1.3 group forgotten / TLS 1.2 group forgotten / TLS 1.3 scheme forgotten (engines) | `the_accessors_report_what_was_negotiated`, `the_engine_clients_report_the_same`, `tls13_resumption_through_a_hello_retry_request` |
+| `tls13::Client::key_update` does not pump the engine's actions | `tls13_engine_client_key_update`, `tls13_key_update_by_the_application_on_the_facade` |
+| `tls13::Client::key_update` ignores `request_peer` | `tls13_key_update_by_the_application_on_the_facade` |
+| the facade's `key_update` succeeds on TLS 1.2 | `tls12_has_no_key_update` |
+| `tls::Client::set_time` does nothing; `StreamEngine for tls::Client` does not pass the clock on | `tlskit-io/tests/tcp::the_facade_is_told_the_drivers_clock` |
+| CLI: a spent TLS 1.3 ticket stays in the file | `tlskit-cli/tests/session::a_failed_connection_keeps_or_drops_the_stored_session_by_version` |
+| CLI: no clock bias (`BIAS_MS = 0`) | `tlskit-cli/tests/session::a_stored_tickets_age_is_the_age_on_the_file` (it **survived** until that test was added: the sessions of the other tests are seconds old) |
+| CLI: the group missing in the JSON event | `tlskit-cli/tests/commands::connect_reports_the_negotiated_group` |
+| CLI: an unbracketed IPv6 address accepted | `tlskit-cli/tests/formats::host_and_port_split_with_brackets_for_ipv6` |
+| CLI: the session file does not switch resumption on / the TLS 1.2 session not read back | `tlskit-cli/tests/session` (all three) |
+| CLI: `listen --groups` ignored; `listen --alpn` ignored | `tlskit-cli/tests/commands::listen_flags_limit_what_is_negotiated` (and `connect_command` for ALPN) |
+
+Not mutation-tested: `alpn_answer`'s single-name rule (no test peer sends two names), the `Debug` text of `SessionStoreHandle`
+(a fixed string; `tests/noleak.rs` would see a store's contents if it printed them), the IPv6 and reset tests on a platform other
+than Windows, the Unix file-mode code.
 
 ## Limits and unverified
 
