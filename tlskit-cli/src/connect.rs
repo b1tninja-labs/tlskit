@@ -1,8 +1,10 @@
 //! `tlskit connect HOST:PORT`: a TCP and TLS client over `tlskit-io`.
 
+use std::cell::RefCell;
 use std::io::{IsTerminal, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::Path;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use tlskit::auth::{Authenticator, ProtocolVersion};
@@ -10,9 +12,7 @@ use tlskit::resume::{
     KdfHash, MemorySessionStore, Policy12, Secret, Session12, SessionStore, Ticket12, Ticket13,
 };
 use tlskit::tls;
-use tlskit::tls12::{self, Resume12};
-use tlskit::tls12_msg;
-use tlskit::tls13::{self, ClientExtension, NamedGroup, ResumeConfig};
+use tlskit::tls13;
 use tlskit_io::clock::MonotonicClock;
 use tlskit_io::engine::StreamEngine;
 use tlskit_io::random;
@@ -20,8 +20,8 @@ use tlskit_io::tcp::TcpDriver;
 
 use crate::args::{Args, Flag, Spec};
 use crate::common::{
-    ClientSettings, Failure, chain_json, classify, client_flags, is_ip_literal, now_unix_ms,
-    result_json, split_host_port, timeout_secs, trust_flags, trust_mode,
+    ClientSettings, Failure, chain_json, classify, client_flags, now_unix_ms, result_json,
+    split_host_port, timeout_secs, trust_flags, trust_mode,
 };
 use crate::json::Json;
 use crate::keylog::{self, Tls13Secrets};
@@ -57,6 +57,8 @@ pub trait View: StreamEngine {
     fn version(&self) -> Option<ProtocolVersion>;
     /// The negotiated suite.
     fn suite(&self) -> Option<u16>;
+    /// The group of the key exchange, as a code point.
+    fn group(&self) -> Option<u16>;
     /// Whether the extended main secret is in use.
     fn ems(&self) -> Option<bool>;
     /// The ALPN protocol the server chose.
@@ -65,15 +67,6 @@ pub trait View: StreamEngine {
     fn resumed(&self) -> bool;
     /// The key-log lines for this connection.
     fn key_log(&self, random: &[u8; 32]) -> Vec<String>;
-}
-
-fn alpn_of(list: &[(u16, Vec<u8>)]) -> Option<Vec<u8>> {
-    let (_, data) = list.iter().find(|(t, _)| *t == 16)?;
-    let mut r = tlskit::wire::Reader::new(data);
-    let mut names = r.vec16().ok()?;
-    r.finish().ok()?;
-    let name = names.vec8().ok()?;
-    (names.remaining() == 0).then(|| name.peek_rest().to_vec())
 }
 
 fn lines13(random: &[u8; 32], s: &tls13::Secrets) -> Vec<String> {
@@ -102,8 +95,11 @@ impl<A: Authenticator> View for tls::Client<A> {
     fn alpn(&self) -> Option<Vec<u8>> {
         self.alpn_protocol()
     }
+    fn group(&self) -> Option<u16> {
+        self.named_group()
+    }
     fn resumed(&self) -> bool {
-        false
+        tls::Client::resumed(self)
     }
     fn key_log(&self, random: &[u8; 32]) -> Vec<String> {
         if let Some(s) = self.tls13_secrets() {
@@ -113,51 +109,6 @@ impl<A: Authenticator> View for tls::Client<A> {
         } else {
             Vec::new()
         }
-    }
-}
-
-impl<A: Authenticator> View for tls13::Client<A> {
-    fn version(&self) -> Option<ProtocolVersion> {
-        Some(ProtocolVersion::Tls13)
-    }
-    fn suite(&self) -> Option<u16> {
-        self.handshake().cipher_suite().map(|s| s.0)
-    }
-    fn ems(&self) -> Option<bool> {
-        Some(true)
-    }
-    fn alpn(&self) -> Option<Vec<u8>> {
-        alpn_of(self.handshake().server_extensions())
-    }
-    fn resumed(&self) -> bool {
-        self.is_resumed()
-    }
-    fn key_log(&self, random: &[u8; 32]) -> Vec<String> {
-        lines13(random, self.handshake().secrets())
-    }
-}
-
-impl<A: Authenticator> View for tls12::Client<A> {
-    fn version(&self) -> Option<ProtocolVersion> {
-        Some(ProtocolVersion::Tls12)
-    }
-    fn suite(&self) -> Option<u16> {
-        self.handshake().cipher_suite().map(|s| s.0)
-    }
-    fn ems(&self) -> Option<bool> {
-        Some(self.handshake().extended_master_secret())
-    }
-    fn alpn(&self) -> Option<Vec<u8>> {
-        alpn_of(self.handshake().server_extensions())
-    }
-    fn resumed(&self) -> bool {
-        tls12::Client::resumed(self)
-    }
-    fn key_log(&self, random: &[u8; 32]) -> Vec<String> {
-        self.handshake()
-            .main_secret()
-            .map(|m| vec![keylog::tls12_line(random, m)])
-            .unwrap_or_default()
     }
 }
 
@@ -387,8 +338,15 @@ fn report<E: View>(ctx: &mut Ctx<'_>, e: &E, hs_ms: f64) {
         "  suite        {}",
         suite.map_or_else(|| "?".to_owned(), names::suite)
     ));
-    ctx.out
-        .info("  group        (the engine does not report the negotiated group)");
+    let group = e
+        .group()
+        .map(|g| tls::group_name(g).map_or_else(|| format!("unknown ({g:#06x})"), str::to_owned));
+    ctx.out.info(&format!(
+        "  group        {}",
+        group
+            .as_deref()
+            .unwrap_or("none (resumed TLS 1.2 sessions have no key exchange)")
+    ));
     ctx.out.info(&format!("  signature    {sig_text}"));
     ctx.out.info(&format!(
         "  ems          {}",
@@ -443,7 +401,11 @@ fn report<E: View>(ctx: &mut Ctx<'_>, e: &E, hs_ms: f64) {
             "suite_id",
             suite.map_or(Json::Null, |s| Json::UInt(u64::from(s))),
         ),
-        ("group", Json::Null),
+        ("group", Json::opt_str(group.clone())),
+        (
+            "group_id",
+            e.group().map_or(Json::Null, |g| Json::UInt(u64::from(g))),
+        ),
         (
             "signature_scheme",
             Json::opt_str(rec.scheme.map(names::scheme)),
@@ -460,6 +422,7 @@ fn report<E: View>(ctx: &mut Ctx<'_>, e: &E, hs_ms: f64) {
     ctx.extra.push(("version", Json::opt_str(version)));
     ctx.extra
         .push(("suite", Json::opt_str(suite.map(names::suite))));
+    ctx.extra.push(("group", Json::opt_str(group)));
     ctx.extra.push(("resumed", Json::Bool(e.resumed())));
     ctx.extra.push(("trust", Json::str(trust_json)));
     ctx.extra.push(("certificates", chain_json(&rec.chain)));
@@ -579,15 +542,176 @@ fn finish_counts(ctx: &mut Ctx<'_>, sent: u64, received: u64) {
     ctx.extra.push(("bytes_received", Json::UInt(received)));
 }
 
-// ---- resumption: the engines are driven directly, because the front end has no resumption yet ----
+// ---- resumption: the facade does it, the CLI only maps the file to and from a store ----
 
+/// Added to the monotonic clock so that a stored session's age can be subtracted without underflow: the facade, the
+/// store and the driver all count in this one scale (the driver is wrapped in [`Biased`]).
 const BIAS_MS: u64 = 1 << 40;
 
-fn groups_of(s: &ClientSettings) -> Vec<u16> {
-    if s.groups.is_empty() {
-        vec![0x001d, 0x0017, 0x0018]
-    } else {
-        s.groups.clone()
+/// An engine whose clock readings are shifted by [`BIAS_MS`] on their way in.
+struct Biased<E>(E);
+
+impl<E: StreamEngine> StreamEngine for Biased<E> {
+    fn handle_input(&mut self, data: &[u8], now_ms: u64) -> tlskit::Result<()> {
+        self.0.handle_input(data, now_ms.saturating_add(BIAS_MS))
+    }
+    fn take_output(&mut self) -> Vec<u8> {
+        self.0.take_output()
+    }
+    fn poll_event(&mut self) -> Option<tls::Event> {
+        self.0.poll_event()
+    }
+    fn send_application_data(&mut self, data: &[u8]) -> tlskit::Result<()> {
+        self.0.send_application_data(data)
+    }
+    fn close(&mut self) -> tlskit::Result<()> {
+        self.0.close()
+    }
+    fn transport_closed(&mut self) {
+        self.0.transport_closed();
+    }
+    fn is_established(&self) -> bool {
+        self.0.is_established()
+    }
+}
+
+impl<E: View> View for Biased<E> {
+    fn version(&self) -> Option<ProtocolVersion> {
+        self.0.version()
+    }
+    fn suite(&self) -> Option<u16> {
+        self.0.suite()
+    }
+    fn group(&self) -> Option<u16> {
+        self.0.group()
+    }
+    fn ems(&self) -> Option<bool> {
+        self.0.ems()
+    }
+    fn alpn(&self) -> Option<Vec<u8>> {
+        self.0.alpn()
+    }
+    fn resumed(&self) -> bool {
+        self.0.resumed()
+    }
+    fn key_log(&self, random: &[u8; 32]) -> Vec<String> {
+        self.0.key_log(random)
+    }
+}
+
+/// The session file's content as entries of a store (an expired ticket is dropped, with a note).
+fn load_store(
+    stored: Option<Stored>,
+    server_name: &str,
+    unix_now: u64,
+    cfg_now: u64,
+    out: &Out,
+) -> MemorySessionStore {
+    let mut store = MemorySessionStore::new(8, Policy12::default());
+    let Some(stored) = stored.filter(|st| st.server().eq_ignore_ascii_case(server_name)) else {
+        return store;
+    };
+    match stored {
+        Stored::Tls13 {
+            server,
+            suite,
+            sha384,
+            identity,
+            psk,
+            lifetime_secs,
+            age_add,
+            received_unix_ms,
+        } => {
+            let age = unix_now.saturating_sub(received_unix_ms);
+            if age > u64::from(lifetime_secs) * 1000 {
+                out.info("  session-file the stored ticket has expired; doing a full handshake");
+            } else if let Ok(t) = Ticket13::from_parts(
+                &identity,
+                &psk,
+                lifetime_secs,
+                age_add,
+                cfg_now.saturating_sub(age),
+                suite,
+                if sha384 {
+                    KdfHash::Sha384
+                } else {
+                    KdfHash::Sha256
+                },
+                &server,
+            ) {
+                store.insert(t, cfg_now);
+            }
+        }
+        Stored::Tls12 {
+            server,
+            suite,
+            session_id,
+            main_secret,
+            ems,
+            created_unix_ms,
+            ticket,
+        } => {
+            let age = unix_now.saturating_sub(created_unix_ms);
+            let created = cfg_now.saturating_sub(age);
+            let ticket = ticket.and_then(|t| {
+                let mut body = vec![0, 0, 0, 0];
+                body.extend_from_slice(&u16::try_from(t.len()).ok()?.to_be_bytes());
+                body.extend_from_slice(&t);
+                Ticket12::decode(&body, created).ok().flatten()
+            });
+            store.insert12(
+                Session12 {
+                    session_id,
+                    main_secret: Secret::new(main_secret),
+                    suite,
+                    extended_main_secret: ems,
+                    created_at_ms: created,
+                    server_name: server,
+                    ticket,
+                },
+                cfg_now,
+            );
+        }
+    }
+    store
+}
+
+/// What the finished connection leaves in the store, as the one session the file holds: a TLS 1.3 ticket for a
+/// TLS 1.3 connection, the newest TLS 1.2 session for a TLS 1.2 one.
+fn stored_from(
+    store: &mut MemorySessionStore,
+    version: Option<ProtocolVersion>,
+    server_name: &str,
+    now: u64,
+    unix_now: u64,
+) -> Option<Stored> {
+    match version? {
+        ProtocolVersion::Tls13 => {
+            let t = store.take(server_name, now)?;
+            let age = now.saturating_sub(t.received_at_ms());
+            Some(Stored::Tls13 {
+                server: t.server_name().to_owned(),
+                suite: t.suite(),
+                sha384: t.hash() == KdfHash::Sha384,
+                identity: t.identity().to_vec(),
+                psk: t.psk().to_vec(),
+                lifetime_secs: t.lifetime_secs(),
+                age_add: t.age_add(),
+                received_unix_ms: unix_now.saturating_sub(age),
+            })
+        }
+        ProtocolVersion::Tls12 => {
+            let s12 = store.get12(server_name, now)?;
+            Some(Stored::Tls12 {
+                server: s12.server_name.clone(),
+                suite: s12.suite,
+                session_id: s12.session_id.clone(),
+                main_secret: s12.main_secret.as_bytes().to_vec(),
+                ems: s12.extended_main_secret,
+                created_unix_ms: unix_now,
+                ticket: s12.ticket.as_ref().map(|t| t.as_bytes().to_vec()),
+            })
+        }
     }
 }
 
@@ -601,127 +725,42 @@ fn run_resumable(
 ) -> Result<(), Failure> {
     let unix_now = now_unix_ms();
     let cfg_now = ctx.clock.now_ms() + BIAS_MS;
-    let stored = stored.filter(|st| st.server().eq_ignore_ascii_case(&s.server_name));
-    let t13_ok = s.ceiling >= ProtocolVersion::Tls13;
-    let t12_ok = s.floor <= ProtocolVersion::Tls12;
-    let plan13 = match &stored {
-        Some(Stored::Tls13 { .. }) if t13_ok => true,
-        Some(Stored::Tls12 { .. }) if t12_ok => false,
-        _ => t13_ok,
+    let had_13_ticket = matches!(&stored, Some(Stored::Tls13 { server, .. }) if server.eq_ignore_ascii_case(&s.server_name));
+    let had_12_session = matches!(&stored, Some(Stored::Tls12 { server, .. }) if server.eq_ignore_ascii_case(&s.server_name));
+    let shared = Rc::new(RefCell::new(load_store(
+        stored,
+        &s.server_name,
+        unix_now,
+        cfg_now,
+        ctx.out,
+    )));
+    let handle = {
+        let dynamic: Rc<RefCell<dyn SessionStore>> = shared.clone();
+        tls::SessionStoreHandle::shared(dynamic)
     };
-    let had_stored = stored.is_some();
-    let (result, saved): (Result<(), Failure>, Option<Stored>) = if plan13 {
-        let ticket = match stored {
-            Some(Stored::Tls13 {
-                server,
-                suite,
-                sha384,
-                identity,
-                psk,
-                lifetime_secs,
-                age_add,
-                received_unix_ms,
-            }) => {
-                let age = unix_now.saturating_sub(received_unix_ms);
-                if age > u64::from(lifetime_secs) * 1000 {
-                    ctx.out.info(
-                        "  session-file the stored ticket has expired; doing a full handshake",
-                    );
-                    None
-                } else {
-                    Ticket13::from_parts(
-                        &identity,
-                        &psk,
-                        lifetime_secs,
-                        age_add,
-                        cfg_now.saturating_sub(age),
-                        suite,
-                        if sha384 {
-                            KdfHash::Sha384
-                        } else {
-                            KdfHash::Sha256
-                        },
-                        &server,
-                    )
-                    .ok()
-                }
-            }
-            _ => None,
-        };
-        let client = build13(s, auth, ticket, cfg_now)?;
-        let (r, engine) = drive(client, stream, ctx);
-        let saved = engine.and_then(|mut e| {
-            let mut store = MemorySessionStore::new(8, Policy12::default());
-            let now = ctx.clock.now_ms();
-            e.store_tickets(&mut store, now);
-            let t = store.take(&s.server_name, now)?;
-            let age = now.saturating_sub(t.received_at_ms());
-            Some(Stored::Tls13 {
-                server: t.server_name().to_owned(),
-                suite: t.suite(),
-                sha384: t.hash() == KdfHash::Sha384,
-                identity: t.identity().to_vec(),
-                psk: t.psk().to_vec(),
-                lifetime_secs: t.lifetime_secs(),
-                age_add: t.age_add(),
-                received_unix_ms: unix_now.saturating_sub(age),
-            })
-        });
-        (r, saved)
+    let config = s.config_resuming(handle).map_err(Failure::usage)?;
+    let client = tls::Client::new_at(config, random::boxed(), auth, cfg_now)
+        .map_err(|e| Failure::io(format!("cannot start the handshake: {e:?}")))?;
+    let (result, engine) = drive(Biased(client), stream, ctx);
+    let version = engine.as_ref().and_then(|e| e.0.version());
+    let now = ctx.clock.now_ms() + BIAS_MS;
+    let saved = if result.is_ok() {
+        stored_from(
+            &mut shared.borrow_mut(),
+            version,
+            &s.server_name,
+            now,
+            unix_now,
+        )
     } else {
-        let session = match stored {
-            Some(Stored::Tls12 {
-                server,
-                suite,
-                session_id,
-                main_secret,
-                ems,
-                created_unix_ms,
-                ticket,
-            }) => {
-                let age = unix_now.saturating_sub(created_unix_ms);
-                let created = cfg_now.saturating_sub(age);
-                let ticket = ticket.and_then(|t| {
-                    let mut body = vec![0, 0, 0, 0];
-                    body.extend_from_slice(&u16::try_from(t.len()).ok()?.to_be_bytes());
-                    body.extend_from_slice(&t);
-                    Ticket12::decode(&body, created).ok().flatten()
-                });
-                Some(Session12 {
-                    session_id,
-                    main_secret: Secret::new(main_secret),
-                    suite,
-                    extended_main_secret: ems,
-                    created_at_ms: created,
-                    server_name: server,
-                    ticket,
-                })
-            }
-            _ => None,
-        };
-        let (client, failure) = build12(s, auth, session, cfg_now)?;
-        let (r, engine) = drive(client, stream, ctx);
-        let r = match (r, failure.has_failed()) {
-            (Ok(()), true) => Err(Failure::io("the operating-system random source failed")),
-            (r, _) => r,
-        };
-        let saved = engine.and_then(|e| {
-            let s12 = e.session()?;
-            Some(Stored::Tls12 {
-                server: s12.server_name.clone(),
-                suite: s12.suite,
-                session_id: s12.session_id.clone(),
-                main_secret: s12.main_secret.as_bytes().to_vec(),
-                ems: s12.extended_main_secret,
-                created_unix_ms: unix_now,
-                ticket: s12.ticket.as_ref().map(|t| t.as_bytes().to_vec()),
-            })
-        });
-        (r, saved)
+        None
     };
-    // Persist: the new session replaces the old one; a spent TLS 1.3 ticket with no successor is removed.
+    // Persist: the new session replaces the old one. A TLS 1.3 ticket is spent whatever happened, and a TLS 1.2 session
+    // the facade dropped after a fatal failure (RFC 5246 section 7.2.2) must not stay in the file either.
+    let old_gone = (had_13_ticket && saved.is_none())
+        || (had_12_session && shared.borrow_mut().get12(&s.server_name, now).is_none());
     match saved {
-        Some(st) if result.is_ok() => match session::write(path, &st) {
+        Some(st) => match session::write(path, &st) {
             Ok(()) => ctx.out.info(&format!(
                 "  session-file new session stored in {}",
                 path.display()
@@ -731,130 +770,10 @@ fn run_resumable(
                 path.display()
             )),
         },
-        _ if had_stored && plan13 => {
+        None if old_gone => {
             let _ = std::fs::remove_file(path);
         }
-        _ => {}
+        None => {}
     }
     result
-}
-
-fn alpn_ext(s: &ClientSettings) -> Option<ClientExtension> {
-    if s.alpn.is_empty() {
-        return None;
-    }
-    let mut w = tlskit::wire::Writer::new();
-    w.vec16(|w| {
-        for p in &s.alpn {
-            w.vec8(|w| {
-                w.bytes(p);
-                Ok(())
-            })?;
-        }
-        Ok(())
-    })
-    .ok()?;
-    Some(ClientExtension::Raw {
-        typ: 16,
-        data: w.into_vec(),
-    })
-}
-
-fn build13(
-    s: &ClientSettings,
-    auth: CliAuth,
-    ticket: Option<Ticket13>,
-    cfg_now: u64,
-) -> Result<tls13::Client<CliAuth>, Failure> {
-    let groups = groups_of(s);
-    let mut cfg = tls13::Config {
-        server_name: Some(s.server_name.clone()),
-        supported_groups: groups.clone(),
-        key_share_groups: vec![NamedGroup(groups[0])],
-        ..tls13::Config::default()
-    };
-    let suites: Vec<tls13::CipherSuite> = s
-        .suites
-        .iter()
-        .filter(|c| (0x1301..=0x1305).contains(*c))
-        .map(|c| tls13::CipherSuite(*c))
-        .collect();
-    if !suites.is_empty() {
-        cfg.cipher_suites = suites;
-    }
-    if !s.sigalgs.is_empty() {
-        cfg.signature_algorithms.clone_from(&s.sigalgs);
-    }
-    cfg.extensions = vec![
-        ClientExtension::SupportedGroups,
-        ClientExtension::KeyShare,
-        ClientExtension::SupportedVersions,
-        ClientExtension::SignatureAlgorithms,
-        ClientExtension::Cookie,
-        // Asking for tickets: a server issues none to a client that does not list a PSK mode (RFC 9846 4.3.9).
-        ClientExtension::PskKeyExchangeModes(vec![1]),
-    ];
-    if !is_ip_literal(&s.server_name) {
-        cfg.extensions.insert(0, ClientExtension::ServerName);
-    }
-    cfg.extensions.extend(alpn_ext(s));
-    let all: Vec<NamedGroup> = groups.iter().map(|g| NamedGroup(*g)).collect();
-    let inputs = random::client_inputs(&all, false)
-        .map_err(|e| Failure::io(format!("cannot draw the handshake secrets: {e:?}")))?;
-    let resume = ResumeConfig {
-        ticket,
-        now_ms: cfg_now,
-        store_tickets: true,
-    };
-    let mut c = tls13::Client::new_with_resumption(cfg, inputs, auth, resume)
-        .map_err(|e| Failure::usage(format!("the TLS 1.3 offer is refused: {e:?}")))?;
-    c.set_record_version_policy(s.record_versions);
-    Ok(c)
-}
-
-fn build12(
-    s: &ClientSettings,
-    auth: CliAuth,
-    session: Option<Session12>,
-    cfg_now: u64,
-) -> Result<(tls12::Client<CliAuth>, tlskit::tls::RandomFailure), Failure> {
-    if !s.alpn.is_empty() {
-        return Err(Failure::usage(
-            "--alpn is not supported together with --session-file on TLS 1.2 (the resuming TLS 1.2 engine builds its own ClientHello)",
-        ));
-    }
-    let mut cfg = tls12::Config {
-        server_name: Some(s.server_name.clone()),
-        require_extended_master_secret: s.ems == tlskit::tls::ExtendedMainSecret::Required,
-        tls13_capable: false,
-        ..tls12::Config::default()
-    };
-    let suites: Vec<tls12_msg::CipherSuite> = s
-        .suites
-        .iter()
-        .filter(|c| !(0x1301..=0x1305).contains(*c))
-        .map(|c| tls12_msg::CipherSuite(*c))
-        .collect();
-    if !suites.is_empty() {
-        cfg.cipher_suites = suites;
-    }
-    if !s.groups.is_empty() {
-        cfg.groups = s.groups.iter().map(|g| tls12_msg::NamedGroup(*g)).collect();
-    }
-    if !s.sigalgs.is_empty() {
-        cfg.signature_schemes = s
-            .sigalgs
-            .iter()
-            .map(|x| tlskit::auth::SignatureScheme(*x))
-            .collect();
-    }
-    let (rng, failure) = random::fail_closed();
-    let mut resume = Resume12::new(Policy12::default(), cfg_now);
-    if let Some(sess) = session {
-        resume = resume.with_session(sess);
-    }
-    let mut c = tls12::Client::new_resuming(cfg, Box::new(rng), auth, resume)
-        .map_err(|e| Failure::usage(format!("the TLS 1.2 offer is refused: {e:?}")))?;
-    c.set_record_version_policy(s.record_versions);
-    Ok((c, failure))
 }

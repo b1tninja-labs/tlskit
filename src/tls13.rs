@@ -525,6 +525,8 @@ pub struct Handshake<A: Authenticator> {
     alg: Option<HashAlg>,
     transcript: Option<Transcript>,
     secrets: Secrets,
+    group: Option<u16>,
+    server_scheme: Option<u16>,
     chain: Vec<Vec<u8>>,
     request_context: Option<Vec<u8>>,
     server_extensions: Vec<(u16, Vec<u8>)>,
@@ -623,7 +625,7 @@ impl<A: Authenticator> Handshake<A> {
         resume: ResumeConfig,
         legacy: LegacyOffer,
     ) -> Result<Self> {
-        Self::validate(&cfg, &inputs)?;
+        Self::validate(&cfg, &inputs, &legacy)?;
         if legacy
             .cipher_suites
             .iter()
@@ -678,6 +680,8 @@ impl<A: Authenticator> Handshake<A> {
             alg: None,
             transcript: None,
             secrets: Secrets::default(),
+            group: None,
+            server_scheme: None,
             chain: Vec::new(),
             request_context: None,
             server_extensions: Vec::new(),
@@ -696,7 +700,7 @@ impl<A: Authenticator> Handshake<A> {
         Ok(h)
     }
 
-    fn validate(cfg: &Config, inputs: &ClientInputs) -> Result<()> {
+    fn validate(cfg: &Config, inputs: &ClientInputs, legacy: &LegacyOffer) -> Result<()> {
         if cfg.cipher_suites.is_empty() || cfg.cipher_suites.iter().any(|s| s.hash().is_none()) {
             return Err(Error::Unsupported("cipher suite"));
         }
@@ -727,7 +731,14 @@ impl<A: Authenticator> Handshake<A> {
             }
         }
         let sid = inputs.legacy_session_id.len();
-        if sid != if cfg.compatibility_mode { 32 } else { 0 } {
+        // A combined ClientHello may carry the id of a cached TLS 1.2 session (any length up to 32) so that a TLS 1.2
+        // server can resume it; a TLS 1.3 server just echoes it.
+        let id_ok = if legacy.cipher_suites.is_empty() {
+            sid == if cfg.compatibility_mode { 32 } else { 0 }
+        } else {
+            sid <= 32
+        };
+        if !id_ok {
             return Err(Error::Invalid(
                 "legacy_session_id does not match compatibility mode",
             ));
@@ -1011,6 +1022,21 @@ impl<A: Authenticator> Handshake<A> {
         self.suite
     }
 
+    /// The group of the key exchange the `ServerHello` selected (its `key_share`), once it was accepted. A
+    /// HelloRetryRequest does not change this: it reports the group the handshake ended with.
+    #[must_use]
+    pub fn named_group(&self) -> Option<NamedGroup> {
+        self.group.map(NamedGroup)
+    }
+
+    /// The signature scheme of the server's `CertificateVerify`, once that message was accepted by the engine's
+    /// own checks (the Authenticator then checks the signature). `None` before it, and for a resumed handshake, which
+    /// has no `CertificateVerify`.
+    #[must_use]
+    pub fn server_signature_scheme(&self) -> Option<SignatureScheme> {
+        self.server_scheme.map(SignatureScheme)
+    }
+
     /// The secrets derived so far; see [`Secrets`].
     #[must_use]
     pub fn secrets(&self) -> &Secrets {
@@ -1023,6 +1049,14 @@ impl<A: Authenticator> Handshake<A> {
     #[must_use]
     pub fn server_extensions(&self) -> &[(u16, Vec<u8>)] {
         &self.server_extensions
+    }
+
+    /// The application protocol the server selected in ALPN (RFC 7301 section 3.1: a `ProtocolNameList` of exactly one
+    /// name in `EncryptedExtensions`), when the caller offered the extension and the server answered. `None` when the
+    /// answer is missing or malformed.
+    #[must_use]
+    pub fn alpn_protocol(&self) -> Option<Vec<u8>> {
+        crate::tls::alpn_answer(&self.server_extensions)
     }
 
     /// Sets the caller's clock (milliseconds) used to stamp received tickets and to age the offered one.
@@ -1354,6 +1388,7 @@ impl<A: Authenticator> Handshake<A> {
             th
         };
         self.ch1.clear();
+        self.group = Some(group);
         self.suite = Some(suite);
         self.alg = Some(alg);
         // Key schedule (RFC 9846, section 7.1).
@@ -1481,6 +1516,7 @@ impl<A: Authenticator> Handshake<A> {
         {
             return Err(alert(Alert::IllegalParameter));
         }
+        self.server_scheme = Some(scheme);
         let hash = self.transcript_mut()?.current();
         let content = certificate_verify_content(true, &hash);
         let verdict = {

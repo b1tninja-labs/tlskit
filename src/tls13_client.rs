@@ -176,6 +176,21 @@ impl<A: Authenticator> Client<A> {
         Self::build(cfg, inputs, auth, ResumeConfig::off(), legacy)
     }
 
+    /// As [`Client::new_combined`], with resumption on as `resume` says; see [`Client::new_with_resumption`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Handshake::new_combined`] and [`Handshake::new_with_resumption`].
+    pub fn new_combined_resuming(
+        cfg: Config,
+        inputs: ClientInputs,
+        auth: A,
+        legacy: LegacyOffer,
+        resume: ResumeConfig,
+    ) -> Result<Self> {
+        Self::build(cfg, inputs, auth, resume, legacy)
+    }
+
     fn build(
         cfg: Config,
         inputs: ClientInputs,
@@ -225,6 +240,49 @@ impl<A: Authenticator> Client<A> {
     #[must_use]
     pub fn is_resumed(&self) -> bool {
         self.hs.is_resumed()
+    }
+
+    /// The negotiated cipher suite, once the `ServerHello` has been accepted.
+    #[must_use]
+    pub fn cipher_suite(&self) -> Option<crate::tls13::CipherSuite> {
+        self.hs.cipher_suite()
+    }
+
+    /// The group of the key exchange the server selected; see [`Handshake::named_group`].
+    #[must_use]
+    pub fn named_group(&self) -> Option<crate::tls13::NamedGroup> {
+        self.hs.named_group()
+    }
+
+    /// The signature scheme of the server's `CertificateVerify`; see [`Handshake::server_signature_scheme`].
+    #[must_use]
+    pub fn server_signature_scheme(&self) -> Option<crate::auth::SignatureScheme> {
+        self.hs.server_signature_scheme()
+    }
+
+    /// The application protocol the server selected in ALPN, when the caller offered the extension (as a
+    /// [`ClientExtension::Raw`] entry) and the server answered a single name; see [`Handshake::alpn_protocol`].
+    #[must_use]
+    pub fn alpn_protocol(&self) -> Option<Vec<u8>> {
+        self.hs.alpn_protocol()
+    }
+
+    /// Updates the sending keys (RFC 9846 section 4.7.3) and, when `request_peer` is true, asks the server to update
+    /// its own. The `KeyUpdate` goes out under the old keys, everything after it under the new. The server's answer to
+    /// a request arrives through [`Client::handle_input`]; the receiving keys then change by themselves.
+    ///
+    /// # Errors
+    ///
+    /// `Error::Invalid` before the handshake is complete, after the connection ended or closed its sending side, when
+    /// a request is already outstanding and another is asked for, or past 2^48 updates.
+    pub fn key_update(&mut self, request_peer: bool) -> Result<()> {
+        if !self.is_connected() {
+            return Err(Error::Invalid("connection not open"));
+        }
+        self.hs.key_update(request_peer)?;
+        self.pump()?;
+        self.end_flight();
+        Ok(())
     }
 
     /// Moves the tickets received so far into `store`, stamped with the clock the caller last supplied

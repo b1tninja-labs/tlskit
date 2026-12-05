@@ -5,7 +5,8 @@ Branch `facade`. New: `src/tls.rs`, `tests/tls_facade.rs`, `tests/facade_support
 `extended_main_secret_policy_and_report`, `sni_absent_for_ip_literal_and_alpn_optional`,
 `random_source_failure_is_an_error` (rows `[ok]`). The input slicing row was filled on `main` at engine level; the front end's own
 check is `tls_facade::the_front_end_is_indifferent_to_input_slicing`. `resumption_disabled_per_connection`
-stays an ignored stub and its row `[open]`: the flag exists, but the resumption itself is `resume12` and `resume13`.
+stayed an ignored stub in this pass (the flag existed, the resumption itself was `resume12` and `resume13`); the second pass
+(`tls-facade2.md`) filled it in and flipped the row.
 
 ## Design
 
@@ -36,8 +37,8 @@ stays an ignored stub and its row `[open]`: the flag exists, but the resumption 
   `Off` (not sent; an answer to it is `unsupported_extension` through the new `Offered` check). The report is
   `Client::extended_main_secret()` (`Some(true)` for TLS 1.3). The derivation follows `Handshake::ems`, which the scripted
   server mirrors (it derives with the session hash only when it agreed), so a mismatch fails the Finished exchange.
-* **Resumption** is a flag only (`ConfigBuilder::resumption`), off by default, used by nothing; a test shows the
-  ClientHello bytes are identical with it set.
+* **Resumption** was a flag only in this first pass; it is built in the second (`tls-facade2.md`): the flag is the
+  per-connection switch and needs a session store.
 * **SNI and ALPN.** `server_name` goes to the Authenticator always; the extension is sent only for a name that is not
   an IPv4 dotted quad or contains a colon (RFC 6066 section 3, read: literal addresses not permitted in HostName;
   names must be ASCII without trailing dot). ALPN (RFC 7301 section 3.1, read: ProtocolNameList of 1..255-octet names, no

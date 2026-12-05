@@ -183,6 +183,48 @@ pub(super) fn start(
     let Some(resume) = resume else {
         return Ok((hello, config_session_id.to_vec(), None));
     };
+    let plan = plan(
+        resume,
+        || {
+            // RFC 5077 section 3.4: the client MAY generate an id; the echo tells resumption from fallback.
+            let mut sid = vec![0u8; 32];
+            rng.fill(&mut sid);
+            Ok(sid)
+        },
+        config_session_id,
+        server_name,
+        suites,
+    )?;
+    let hello = amend_client_hello(
+        &hello,
+        &plan.session_id,
+        plan.ticket_extension.as_deref(),
+        plan.send_ems,
+    )?;
+    Ok((hello, plan.session_id, Some(plan.state)))
+}
+
+/// What a resuming client decided to put in its `ClientHello`, and the state the engine needs to answer the
+/// `ServerHello`. Used by [`start`] (the engine builds the hello) and by the combined client of [`crate::tls`], whose
+/// `ClientHello` is built by the TLS 1.3 engine.
+pub(crate) struct ResumePlan {
+    /// The `session_id` the `ClientHello` carries.
+    pub(crate) session_id: Vec<u8>,
+    /// The body of the `session_ticket` extension to send (the ticket, or empty to ask for one); `None` sends none.
+    pub(crate) ticket_extension: Option<Vec<u8>>,
+    /// Whether the `ClientHello` carries `extended_master_secret`.
+    pub(crate) send_ems: bool,
+    pub(super) state: Box<ResumeState>,
+}
+
+/// Decides what a `ClientHello` offers. `fresh_id` makes the 32-octet session id of a ticket-only offer.
+pub(crate) fn plan(
+    resume: Resume12,
+    fresh_id: impl FnOnce() -> Result<Vec<u8>>,
+    config_session_id: &[u8],
+    server_name: Option<&str>,
+    suites: &[CipherSuite],
+) -> Result<ResumePlan> {
     let Resume12 {
         policy,
         now_ms,
@@ -198,10 +240,7 @@ pub(super) fn start(
     let (session_id, ticket, send_ems) = match &offer {
         Some(o) => {
             let sid = if o.session_id.is_empty() {
-                // RFC 5077 section 3.4: the client MAY generate an id; the echo tells resumption from fallback.
-                let mut sid = vec![0u8; 32];
-                rng.fill(&mut sid);
-                sid
+                fresh_id()?
             } else {
                 o.session_id.clone()
             };
@@ -210,8 +249,7 @@ pub(super) fn start(
         None => (config_session_id.to_vec(), None, true),
     };
     let send_ticket_ext = tickets || ticket.is_some();
-    let ticket_field = send_ticket_ext.then(|| ticket.as_deref().unwrap_or(&[]));
-    let hello = amend_client_hello(&hello, &session_id, ticket_field, send_ems)?;
+    let ticket_extension = send_ticket_ext.then(|| ticket.unwrap_or_default());
     let state = ResumeState {
         policy,
         now_ms,
@@ -229,7 +267,12 @@ pub(super) fn start(
         used_key: None,
         remove: None,
     };
-    Ok((hello, session_id, Some(Box::new(state))))
+    Ok(ResumePlan {
+        session_id,
+        ticket_extension,
+        send_ems,
+        state: Box::new(state),
+    })
 }
 
 /// Rewrites an encoded `ClientHello`: the `session_id`, the extended main secret extension (dropped when

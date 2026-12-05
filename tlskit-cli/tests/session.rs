@@ -92,21 +92,20 @@ fn session_resumption_tls13_and_tls12() {
         );
         // The JSON says so too.
         let t = l.target();
-        let r = run(
-            &[
-                "connect",
-                &t,
-                "--insecure",
-                "--json",
-                "--send",
-                "x",
-                "--idle",
-                "100",
-                "--session-file",
-                f.to_str().unwrap(),
-            ],
-            None,
-        );
+        let mut json_args = vec![
+            "connect",
+            &t,
+            "--insecure",
+            "--json",
+            "--send",
+            "x",
+            "--idle",
+            "100",
+            "--session-file",
+            f.to_str().unwrap(),
+        ];
+        json_args.extend_from_slice(extra);
+        let r = run(&json_args, None);
         let lines = support::json_lines(&r.stdout);
         let hs = lines
             .iter()
@@ -157,6 +156,117 @@ fn session_resumption_tls13_and_tls12() {
     );
     assert!(r.stderr.contains("resumed      no"), "{}", r.stderr);
     for p in [f, f2, f3] {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+fn session_version(f: &std::path::Path) -> String {
+    std::fs::read_to_string(f)
+        .unwrap()
+        .lines()
+        .nth(1)
+        .unwrap()
+        .to_owned()
+}
+
+/// The facade does the resumption, so the version is the server's choice and a stored session of the other version
+/// is not an obstacle: it is used when the server picks its version and replaced when the server picks the other.
+#[test]
+fn session_file_survives_a_version_change_of_the_server() {
+    let f = temp("session-fallback");
+    // A server that only speaks TLS 1.2: a full handshake, a TLS 1.2 session in the file, then a resumption, with the
+    // client offering both versions throughout.
+    {
+        let old = Listener::p256(&["--max-version", "1.2"]);
+        let r = go(&old, &f, &[]);
+        assert_eq!(r.code, 0, "{}", r.stderr);
+        assert!(r.stderr.contains("version      TLS 1.2"), "{}", r.stderr);
+        assert_eq!(session_version(&f), "version 1.2");
+        let r = go(&old, &f, &[]);
+        assert!(r.stderr.contains("resumed      yes"), "{}", r.stderr);
+        assert!(r.stderr.contains("version      TLS 1.2"), "{}", r.stderr);
+        // The same with ALPN offered: TLS 1.2 resumption with ALPN (the listener's TLS 1.2 server has none to answer).
+        let r = go(&old, &f, &["--alpn", "h2,http/1.1"]);
+        assert_eq!(r.code, 0, "{}", r.stderr);
+        assert!(r.stderr.contains("resumed      yes"), "{}", r.stderr);
+        assert!(r.stderr.contains("alpn         none"), "{}", r.stderr);
+    }
+    // The server is upgraded to TLS 1.3 only: the TLS 1.2 session is not usable, the handshake is a full TLS 1.3 one,
+    // and the file now holds a TLS 1.3 ticket.
+    let new = Listener::p256(&["--min-version", "1.3", "--alpn", "h2"]);
+    let r = go(&new, &f, &["--alpn", "h2"]);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert!(
+        r.stderr.contains("version      TLS 1.3") && r.stderr.contains("resumed      no"),
+        "{}",
+        r.stderr
+    );
+    assert!(r.stderr.contains("alpn         h2"), "{}", r.stderr);
+    assert_eq!(session_version(&f), "version 1.3");
+    let r = go(&new, &f, &["--alpn", "h2"]);
+    assert!(r.stderr.contains("resumed      yes"), "{}", r.stderr);
+    assert!(r.stderr.contains("alpn         h2"), "{}", r.stderr);
+    // The server is downgraded again (restarted as TLS 1.2 only): the TLS 1.3 ticket is spent in vain, a full TLS 1.2
+    // handshake follows, and the file holds a TLS 1.2 session.
+    let old = Listener::p256(&["--max-version", "1.2"]);
+    let r = go(&old, &f, &[]);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert!(
+        r.stderr.contains("version      TLS 1.2") && r.stderr.contains("resumed      no"),
+        "{}",
+        r.stderr
+    );
+    assert_eq!(session_version(&f), "version 1.2");
+    let _ = std::fs::remove_file(&f);
+}
+
+/// A TLS 1.3 ticket is single use: when the connection that offered it fails, the file no longer holds it. A TLS 1.2
+/// session is reusable, so the same failure against a server that never saw it leaves the file alone.
+#[test]
+fn a_failed_connection_keeps_or_drops_the_stored_session_by_version() {
+    let wrong_pin = format!("sha256:{}", "00".repeat(32));
+    let fail = |l: &Listener, f: &std::path::Path| {
+        let t = l.target();
+        run(
+            &[
+                "connect",
+                &t,
+                "--pin",
+                &wrong_pin,
+                "--send",
+                "x",
+                "--session-file",
+                f.to_str().unwrap(),
+            ],
+            None,
+        )
+    };
+    // TLS 1.3: the ticket goes out in the hello, the other server cannot use it, the pin refuses the full handshake.
+    let f13 = temp("session-failed-13");
+    assert_eq!(
+        go(&Listener::p256(&["--min-version", "1.3"]), &f13, &[]).code,
+        0
+    );
+    assert!(f13.exists());
+    let r = fail(&Listener::p256(&["--min-version", "1.3"]), &f13);
+    assert_eq!(
+        r.code, 3,
+        "trust failure
+{}",
+        r.stderr
+    );
+    assert!(!f13.exists(), "the spent ticket is gone");
+    // TLS 1.2: the session was offered, not used up.
+    let f12 = temp("session-failed-12");
+    assert_eq!(
+        go(&Listener::p256(&["--max-version", "1.2"]), &f12, &[]).code,
+        0
+    );
+    let before = std::fs::read_to_string(&f12).unwrap();
+    let r = fail(&Listener::p256(&["--max-version", "1.2"]), &f12);
+    assert_eq!(r.code, 3, "{}", r.stderr);
+    assert_eq!(std::fs::read_to_string(&f12).unwrap(), before, "untouched");
+    for p in [f13, f12] {
         let _ = std::fs::remove_file(p);
     }
 }

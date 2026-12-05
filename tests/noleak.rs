@@ -453,6 +453,12 @@ const INVENTORY: &[(&str, &str, Class, &str)] = &[
         "a shared flag: has the source failed",
     ),
     (
+        "tls.rs",
+        "SessionStoreHandle",
+        Class::Secret,
+        "the caller's shared SessionStore, which holds tickets and sessions; Debug names the type only",
+    ),
+    (
         "signer.rs",
         "RsaPssSigner",
         Class::Secret,
@@ -1260,6 +1266,26 @@ fn resumption(cov: &mut Coverage) {
     all.extend(marks12.iter().copied());
     assert_debug_clean("MemorySessionStore", &store, &all);
     cov.hit("resume.rs", "MemorySessionStore");
+    // The facade's handle to a store (here holding the TLS 1.2 session), alone and inside a Config and a ConfigBuilder.
+    let mut held = MemorySessionStore::new(4, policy);
+    held.insert12(session.clone(), 1000);
+    let shared: std::rc::Rc<std::cell::RefCell<dyn SessionStore>> =
+        std::rc::Rc::new(std::cell::RefCell::new(held));
+    let handle = tlskit::tls::SessionStoreHandle::shared(shared);
+    assert_debug_clean("tls::SessionStoreHandle", &handle, &marks12);
+    cov.hit("tls.rs", "SessionStoreHandle");
+    let builder = tlskit::tls::ConfigBuilder {
+        server_name: Some("example.test".into()),
+        resumption: true,
+        session_store: Some(handle),
+        ..tlskit::tls::ConfigBuilder::default()
+    };
+    assert_debug_clean("tls::ConfigBuilder with a store", &builder, &marks12);
+    assert_debug_clean(
+        "tls::Config with a store",
+        &builder.build().unwrap(),
+        &marks12,
+    );
 
     // The pre_shared_key extension: ticket identities and binders.
     let binder = marked(26, 32);
@@ -2132,6 +2158,13 @@ const WIPES: &[(&str, &str, Wipe)] = &[
         ViaGeneric("resume.rs", "Secret"),
     ),
     ("tls.rs", "Client", ViaGeneric("tls13_keys.rs", "Secret")),
+    (
+        "tls.rs",
+        "SessionStoreHandle",
+        No(
+            "shares the caller's store, whose tickets and sessions wipe themselves (resume.rs Ticket13, Session12 rows)",
+        ),
+    ),
     (
         "tls.rs",
         "FailClosedRandom",

@@ -53,7 +53,9 @@ single `write`; the Windows server needs each in one unfragmented TLS record ([M
 - Combined client: offers 1.3 and 1.2, continues as the ServerHello says (`client_negotiates_tls12_or_tls13`).
 - The client's last TLS 1.2 flight goes out as one buffer: Windows RDP servers want ClientKeyExchange, ChangeCipherSpec
   and Finished in a single frame ([MS-RDPBCGR] 5.4.5.1 note 57).
-- No resumption on a CredSSP connection ([MS-CSSP] 3.1.5): `resumption_disabled_per_connection`.
+- No resumption on a CredSSP connection ([MS-CSSP] 3.1.5): `resumption_disabled_per_connection`. Resumption is a
+  per-connection switch, off by default, and needs a session store and `Client::new_at`; a configuration without them
+  offers and keeps nothing (`docs/notes/tls-facade2.md`).
 - No client certificate: CredSSP states the server does not ask; `SSL_WITH_USER_AUTH_REQUIRED_BY_SERVER` is only sent by
   RDP 6.0 servers, which are out of scope (M4 already refuses a CertificateRequest).
 - SNI: RDP is usually dialled by address; no SNI for an IP literal. ALPN: not used by any document read.

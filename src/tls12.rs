@@ -109,6 +109,7 @@ use crate::{ct, p256, p384, prf, x25519};
 #[path = "tls12_resume.rs"]
 mod resume12;
 pub use resume12::Resume12;
+pub(crate) use resume12::{ResumePlan, plan as resume_plan};
 
 /// The last eight octets of `ServerHello.random` when a TLS 1.3 capable server negotiates TLS 1.2
 /// (RFC 9846 section 4.2.3).
@@ -367,6 +368,9 @@ pub struct Handshake {
     certificates: Vec<Vec<u8>>,
     rsa_key: Option<RsaPublicKey>,
     share: Option<ServerShare>,
+    /// The group of the `ServerKeyExchange` and the scheme it was signed with; `None` for a resumed session.
+    kex_group: Option<NamedGroup>,
+    server_scheme: Option<SignatureScheme>,
     cert_requested: bool,
     master: Secret,
     read_keys: Option<TrafficKeys>,
@@ -612,6 +616,20 @@ impl Handshake {
         ))
     }
 
+    /// As [`Handshake::continue_after_client_hello`] for a `ClientHello` that carries a resumption offer decided by
+    /// `plan` (the combined client of the `tls` module); `config.session_id` must be `plan.session_id`.
+    pub(crate) fn continue_resuming(
+        config: Config,
+        offered: Offered,
+        rng: Box<dyn Random>,
+        client_hello: &[u8],
+        plan: ResumePlan,
+    ) -> Result<Self> {
+        let mut hs = Self::continue_after_client_hello(config, offered, rng, client_hello)?;
+        hs.resume = Some(plan.state);
+        Ok(hs)
+    }
+
     /// Checks `config`; returns whether an ECDHE suite is offered.
     fn validate(config: &Config) -> Result<bool> {
         let mut any_ecdhe = false;
@@ -673,6 +691,8 @@ impl Handshake {
             certificates: Vec::new(),
             rsa_key: None,
             share: None,
+            kex_group: None,
+            server_scheme: None,
             cert_requested: false,
             master: Secret(Vec::new()),
             read_keys: None,
@@ -830,6 +850,27 @@ impl Handshake {
     #[must_use]
     pub const fn extended_master_secret(&self) -> bool {
         self.ems
+    }
+
+    /// The application protocol the server selected in ALPN (RFC 7301 section 3.1), when the caller offered the
+    /// extension (see [`Offered::extensions`]) and the server answered a single name. `None` otherwise.
+    #[must_use]
+    pub fn alpn_protocol(&self) -> Option<Vec<u8>> {
+        crate::tls::alpn_answer(&self.server_extensions)
+    }
+
+    /// The group of the ECDHE exchange the `ServerKeyExchange` named, once it was accepted. `None` for a resumed
+    /// session (there is no key exchange) and before the `ServerKeyExchange`.
+    #[must_use]
+    pub const fn named_group(&self) -> Option<NamedGroup> {
+        self.kex_group
+    }
+
+    /// The signature scheme of the `ServerKeyExchange`, once it was accepted (the Authenticator checked the signature).
+    /// `None` for a resumed session and before the `ServerKeyExchange`.
+    #[must_use]
+    pub const fn server_signature_scheme(&self) -> Option<SignatureScheme> {
+        self.server_scheme
     }
 
     /// The 48-octet main (master) secret, once the key exchange has derived it and until the connection is
@@ -1342,6 +1383,8 @@ impl Handshake {
             Verdict::Defer => self.auth_pending = true,
         }
         self.share = Some(share);
+        self.kex_group = Some(ske.group);
+        self.server_scheme = Some(ske.scheme);
         self.state = State::WaitCertificateRequestOrDone;
         Ok(())
     }
@@ -1700,6 +1743,35 @@ impl<A: Authenticator> Client<A> {
         })
     }
 
+    /// As [`Client::continue_after_client_hello`] with a resumption offer decided by `plan`.
+    pub(crate) fn continue_resuming(
+        config: Config,
+        offered: Offered,
+        rng: Box<dyn Random>,
+        auth: A,
+        client_hello: &[u8],
+        plan: ResumePlan,
+    ) -> Result<Self> {
+        let (rng, entropy) = crate::tls12_cbc::share(rng);
+        let hs = Handshake::continue_resuming(config, offered, rng, client_hello, plan)?;
+        let mut tx = Tls12Sender::new();
+        tx.set_entropy(entropy);
+        Ok(Self {
+            hs,
+            auth,
+            tx,
+            rx: Tls12Receiver::new(),
+            reassembly: RecordHandshakeBuffer::new(),
+            input: Vec::new(),
+            output: Vec::new(),
+            flights: VecDeque::new(),
+            events: VecDeque::new(),
+            dead: false,
+            peer_closed: false,
+            transport_ended: false,
+        })
+    }
+
     /// Chooses how the record version field of what the server sends is checked (default
     /// [`RecordVersionPolicy::Strict`]; see `docs/notes/record-version.md`). Call it before feeding input.
     pub fn set_record_version_policy(&mut self, policy: RecordVersionPolicy) {
@@ -1710,6 +1782,36 @@ impl<A: Authenticator> Client<A> {
     #[must_use]
     pub const fn authenticator(&self) -> &A {
         &self.auth
+    }
+
+    /// The negotiated cipher suite, once the `ServerHello` has been accepted.
+    #[must_use]
+    pub fn cipher_suite(&self) -> Option<CipherSuite> {
+        self.hs.cipher_suite()
+    }
+
+    /// The group of the ECDHE exchange; see [`Handshake::named_group`].
+    #[must_use]
+    pub const fn named_group(&self) -> Option<NamedGroup> {
+        self.hs.named_group()
+    }
+
+    /// The signature scheme of the `ServerKeyExchange`; see [`Handshake::server_signature_scheme`].
+    #[must_use]
+    pub const fn server_signature_scheme(&self) -> Option<SignatureScheme> {
+        self.hs.server_signature_scheme()
+    }
+
+    /// The application protocol the server selected in ALPN; see [`Handshake::alpn_protocol`].
+    #[must_use]
+    pub fn alpn_protocol(&self) -> Option<Vec<u8>> {
+        self.hs.alpn_protocol()
+    }
+
+    /// Whether the extended master secret is in effect; see [`Handshake::extended_master_secret`].
+    #[must_use]
+    pub const fn extended_master_secret(&self) -> bool {
+        self.hs.extended_master_secret()
     }
 
     /// The engine, for inspection (negotiated suite, extended master secret).
