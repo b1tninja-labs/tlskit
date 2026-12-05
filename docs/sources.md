@@ -431,3 +431,9 @@ external PSK vector is published; the external PSK evidence is the independent c
 `docs/notes/interop.md`. Not read: RFC 9257 and RFC 9258 beyond that search (importers are not built), RFC 8773 (certificates with external
 PSKs), RFC 8470 (HTTP over 0-RTT, an application profile), RFC 7301 beyond what 4.3.10 says of ALPN, and RFC 9846 4.2.4 and 4.3.1 for this change
 (read for the earlier work).
+
+Interop round three (2026-12-05), `tlskit-cli/src/names.rs`: the two signalling cipher suite values `inspect` now names. RFC 7507 section 2
+(read through `rfc_read` on 2026-12-05; RFC 7507 is OBSOLETE, superseded by RFC 8996, the value is unchanged): `TLS_FALLBACK_SCSV {0x56, 0x00}`,
+"it can never be selected by the server". RFC 5746 section 6 (a `rfc_search` hit, paragraph 2 of the section, read as a snippet only; RFC 5746 is
+current): "cipher suite number 0x00,0xFF with name TLS_EMPTY_RENEGOTIATION_INFO_SCSV". 0xFE01 (`rsa_md5_sha1` in the report) is not a
+registered code point: it is the crate's own `sigverify::LEGACY_RSA_MD5_SHA1`.

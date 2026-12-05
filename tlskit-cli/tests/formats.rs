@@ -16,7 +16,7 @@ use tlskit_cli::args::{Flag, Parsed, Spec, help_text, parse};
 use tlskit_cli::inspect::{decode_input, extension_line, inspect_stream};
 use tlskit_cli::json::Json;
 use tlskit_cli::keylog::{self, Tls13Secrets};
-use tlskit_cli::names::{alert_name, hex, unhex};
+use tlskit_cli::names::{alert_name, hex, scheme, suite, unhex};
 use tlskit_cli::session::Stored;
 use tlskit_cli::trust::{Pin, parse_pin};
 
@@ -553,4 +553,27 @@ fn inspect_names_the_cbc_suites_and_session_ticket_of_an_openssl_hello() {
     assert!(!text.contains("unknown_extension(35)"));
     // 0x009f (a DHE suite the crate does not implement) stays unnamed.
     assert!(text.contains("unknown_suite(0x009f)"));
+}
+
+/// Found by the round-three interop run: `tlskit inspect` of the crate's own `--fallback-scsv` hello printed
+/// `unknown_suite(0x5600)`, and the report of a TLS 1.0 or 1.1 RSA handshake `unknown_scheme(0xfe01)`.
+/// Code points: RFC 7507 section 2 (`TLS_FALLBACK_SCSV`), RFC 5746 section 3.3 (`TLS_EMPTY_RENEGOTIATION_INFO_SCSV`);
+/// 0xfe01 is the crate's `tlskit::sigverify::LEGACY_RSA_MD5_SHA1`.
+#[test]
+fn the_signalling_values_and_the_legacy_rsa_scheme_are_named() {
+    assert_eq!(suite(0x5600), "TLS_FALLBACK_SCSV (0x5600)");
+    assert_eq!(suite(0x00ff), "TLS_EMPTY_RENEGOTIATION_INFO_SCSV (0x00ff)");
+    assert_eq!(scheme(0xfe01), "rsa_md5_sha1");
+    assert_eq!(
+        scheme(tlskit::sigverify::LEGACY_RSA_MD5_SHA1.0),
+        "rsa_md5_sha1"
+    );
+    // A signalling value is not a suite a user can ask for.
+    assert_eq!(
+        tlskit_cli::names::suite_from_text("TLS_FALLBACK_SCSV"),
+        None
+    );
+    assert_eq!(tlskit_cli::names::suite_from_text("0x5600"), Some(0x5600));
+    // Unnamed code points still say so.
+    assert_eq!(suite(0x0067), "unknown_suite(0x0067)");
 }

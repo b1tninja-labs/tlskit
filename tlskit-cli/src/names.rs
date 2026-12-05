@@ -189,6 +189,9 @@ pub fn scheme(s: u16) -> String {
         0x080b => "rsa_pss_pss_sha512",
         0x0201 => "rsa_pkcs1_sha1",
         0x0203 => "ecdsa_sha1",
+        // Not an IANA code point: the crate's own value for the `MD5 || SHA-1` RSA signature of TLS 1.0 and 1.1
+        // (`tlskit::sigverify::LEGACY_RSA_MD5_SHA1`), which the report shows for those versions.
+        0xfe01 => "rsa_md5_sha1",
         _ => return format!("unknown_scheme(0x{s:04x})"),
     };
     n.to_owned()
@@ -234,11 +237,23 @@ pub const SUITES: &[(u16, &str)] = &[
 /// A cipher suite as `NAME (0xXXXX)`.
 #[must_use]
 pub fn suite(c: u16) -> String {
-    SUITES.iter().find(|(v, _)| *v == c).map_or_else(
-        || format!("unknown_suite(0x{c:04x})"),
-        |(_, n)| format!("{n} (0x{c:04x})"),
-    )
+    SUITES
+        .iter()
+        .chain(SIGNALLING_VALUES)
+        .find(|(v, _)| *v == c)
+        .map_or_else(
+            || format!("unknown_suite(0x{c:04x})"),
+            |(_, n)| format!("{n} (0x{c:04x})"),
+        )
 }
+
+/// The signalling cipher suite values a `ClientHello` may carry (they are not suites and never negotiated): named in
+/// `inspect` so that the hello of `connect --fallback-scsv` and of a client that sends the renegotiation SCSV does not
+/// show `unknown_suite`. Not accepted by [`suite_from_text`]: `--suites` is a list of suites.
+const SIGNALLING_VALUES: &[(u16, &str)] = &[
+    (0x00ff, "TLS_EMPTY_RENEGOTIATION_INFO_SCSV"),
+    (0x5600, "TLS_FALLBACK_SCSV"),
+];
 
 /// A suite given as a name (`TLS_AES_128_GCM_SHA256`, with or without `TLS_`) or as `0x1301`.
 #[must_use]
