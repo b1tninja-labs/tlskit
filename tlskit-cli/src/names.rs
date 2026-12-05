@@ -145,9 +145,11 @@ pub fn group(g: u16) -> String {
 /// The group named on the command line, or `None`.
 #[must_use]
 pub fn group_from_name(n: &str) -> Option<u16> {
-    [0x0017, 0x0018, 0x0019, 0x001d, 0x001e]
-        .into_iter()
-        .find(|g| group(*g) == n)
+    [
+        0x0017, 0x0018, 0x0019, 0x001d, 0x001e, 0x0100, 0x0101, 0x0102, 0x0103, 0x0104,
+    ]
+    .into_iter()
+    .find(|g| group(*g) == n)
 }
 
 /// `SignatureScheme` (RFC 9846 B.3.1.3).
@@ -196,6 +198,10 @@ pub const SUITES: &[(u16, &str)] = &[
     (0xc030, "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384"),
     (0xcca8, "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256"),
     (0xcca9, "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256"),
+    // The RSA key transport suites of TLS 1.0 and 1.1 (RFC 5246 appendix A.5 code points, as `tlskit::tls10` names them);
+    // the facade lists them only behind the explicit RSA key transport flag, which this tool never sets.
+    (0x002f, "TLS_RSA_WITH_AES_128_CBC_SHA"),
+    (0x0035, "TLS_RSA_WITH_AES_256_CBC_SHA"),
     // The CBC suites the TLS 1.2 engine can negotiate when a caller enables them (`tlskit::tls12_cbc`,
     // `tlskit::record_tls12`); named as those modules name them (RFC 8422 section 6, RFC 5289 section 3.1).
     (0xc009, "TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA"),

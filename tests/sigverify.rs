@@ -156,7 +156,10 @@ fn pubkey(kind: K, which: usize) -> PublicKeyMaterial<'static> {
     }
 }
 
-const LEGACY: Policy = Policy { allow_legacy: true };
+const LEGACY: Policy = Policy {
+    allow_legacy: true,
+    rsa: tlskit::rsa::RsaVerifyPolicy::Strict,
+};
 const CONTENT: &[u8] = b"signed content: randoms and parameters";
 
 #[test]
@@ -636,4 +639,72 @@ fn p521_key_policy_curve_binding_and_weak_hash() {
         sig512.len() > 128,
         "a P-521 signature takes the long length form"
     );
+}
+
+/// RFC 5246 section 4.7 through the helper: a TLS 1.2 `rsa_pkcs1_*` signature whose DigestInfo has no NULL parameters
+/// is refused by the default policy (decision D23) and accepted with `Policy::rsa` set to the opt-in; the NULL form
+/// verifies either way, and TLS 1.3 refuses PKCS#1 v1.5 whatever the policy.
+#[test]
+fn rsa_pkcs1_without_null_parameters_follows_the_policy() {
+    use tlskit::rsa::RsaVerifyPolicy::AcceptMissingNullParameters as Accept;
+    let k = keys();
+    let key = pubkey(K::Pkcs1, 0);
+    let accepting = Policy {
+        rsa: Accept,
+        ..Policy::default()
+    };
+    for (code, name, hash, kind) in SCHEMES {
+        if kind != K::Pkcs1 || code == 0x0201 {
+            continue;
+        }
+        let d = digest(hash, CONTENT);
+        // DigestInfo with the AlgorithmIdentifier parameters absent, DER, written here from the ASN.1 shape.
+        let oid: Vec<u8> = [
+            &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02][..],
+            &[match hash {
+                HashAlg::Sha256 => 1,
+                HashAlg::Sha384 => 2,
+                _ => 3,
+            }],
+        ]
+        .concat();
+        let alg_id = [
+            &[0x30, oid.len() as u8 + 2, 0x06, oid.len() as u8][..],
+            &oid,
+        ]
+        .concat();
+        let body = [&alg_id[..], &[0x04, d.len() as u8], &d[..]].concat();
+        let info = [&[0x30, body.len() as u8][..], &body].concat();
+        let absent = k.rsa[0].0.sign_pkcs1_v15_raw(&info).unwrap();
+        let with_null = sign(K::Pkcs1, hash, CONTENT, 0);
+        let s = S(code);
+        assert_eq!(
+            verify(s, &key, CONTENT, &absent, V12),
+            Err(Error::Alert(Alert::DecryptError)),
+            "{name}: default policy"
+        );
+        assert_eq!(
+            verify_with_policy(s, &key, CONTENT, &absent, V12, accepting),
+            Ok(()),
+            "{name}: opt-in"
+        );
+        for policy in [Policy::default(), accepting] {
+            assert_eq!(
+                verify_with_policy(s, &key, CONTENT, &with_null, V12, policy),
+                Ok(()),
+                "{name}: NULL form"
+            );
+        }
+        // A different message is still refused under the opt-in.
+        assert_eq!(
+            verify_with_policy(s, &key, b"other", &absent, V12, accepting),
+            Err(Error::Alert(Alert::DecryptError)),
+            "{name}: wrong content"
+        );
+        assert_eq!(
+            verify_with_policy(s, &key, CONTENT, &absent, V13, accepting),
+            Err(Error::Alert(Alert::IllegalParameter)),
+            "{name}: TLS 1.3"
+        );
+    }
 }

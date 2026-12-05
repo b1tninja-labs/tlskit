@@ -44,8 +44,9 @@
 //!
 //! # Not built here
 //!
-//! Resumption, renegotiation (a `HelloRequest` is answered with the `no_renegotiation` warning), client
-//! certificates (as in the TLS engine), the CBC suites, connection ids, and the server role.
+//! Resumption, renegotiation (a `HelloRequest` is answered with the `no_renegotiation` warning), the CBC suites,
+//! connection ids, and the server role. Client certificates are built: [`Client::set_client_credentials`] and
+//! [`Config::tls`]'s `certificate_request` policy (`docs/notes/clientauth.md`).
 //!
 //! # Record size back-off
 //!
@@ -294,6 +295,23 @@ impl<A: Authenticator> Client<A> {
     #[must_use]
     pub fn is_closed(&self) -> bool {
         matches!(self.phase, Phase::Closed | Phase::Dead)
+    }
+
+    /// Gives the engine the credentials it may answer the server's `CertificateRequest` with, in order of
+    /// preference (see [`tls12::Handshake::set_client_credentials`]); call it before the server's `ServerHelloDone`
+    /// arrives, that is, right after [`Client::new`]. A fitting credential makes flight 5 `Certificate`,
+    /// `ClientKeyExchange`, `CertificateVerify`, `ChangeCipherSpec`, `Finished`: the chain is fragmented to the
+    /// datagram size and the whole flight is retransmitted like any other (RFC 6347 section 4.2.4, 4.2.3). With no
+    /// credential, or none that fits, [`Config::tls`]'s `certificate_request` policy decides: an empty `Certificate`
+    /// (the default) or an alert.
+    pub fn set_client_credentials(&mut self, credentials: Vec<crate::auth::ClientCredential>) {
+        self.engine.set_client_credentials(credentials);
+    }
+
+    /// The scheme of the client's `CertificateVerify`, `None` when the client sent no certificate.
+    #[must_use]
+    pub const fn client_signature_scheme(&self) -> Option<crate::auth::SignatureScheme> {
+        self.engine.client_signature_scheme()
     }
 
     /// The Authenticator the caller supplied.

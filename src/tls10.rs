@@ -33,8 +33,9 @@
 //!
 //! Resumption, client certificates (a `CertificateRequest` is answered with an empty `Certificate`), renegotiation (a
 //! `HelloRequest` is refused with `no_renegotiation` by policy), 3DES (optional, not built: DES-EDE3 is not a
-//! first-party primitive here), compression, the SSL 2.0 compatible hello, and every fallback: this client never
-//! retries with a lower version, so RFC 7507's SCSV (obsoleted by RFC 8996) is not sent.
+//! first-party primitive here), compression, the SSL 2.0 compatible hello, and every automatic fallback: this client
+//! never retries with a lower version by itself, so RFC 7507's SCSV (obsoleted by RFC 8996) is sent only when the
+//! caller that retries sets [`Config::fallback_scsv`].
 //!
 //! # Side channels
 //!
@@ -161,6 +162,7 @@ pub(crate) fn suite_params(s: CipherSuite) -> Option<(LegacyKx, usize)> {
 
 /// What the legacy client offers and requires.
 #[derive(Clone, Debug)]
+#[allow(clippy::struct_excessive_bools)] // independent switches of the caller, each read in one place
 pub struct Config {
     /// The host name for `server_name` and for [`ServerAuth::server_name`]; `None` sends no extension.
     pub server_name: Option<String>,
@@ -182,6 +184,10 @@ pub struct Config {
     /// that then negotiates TLS 1.1 or lower and carries a downgrade sentinel in its random is refused
     /// (RFC 9846 section 4.2.3). Default `false`.
     pub offered_tls12_or_later: bool,
+    /// Add `TLS_FALLBACK_SCSV` after the suites (RFC 7507 section 4: SHOULD, when this hello retries at a lower
+    /// version after a failed attempt at a higher one). The caller that retries sets it; this client keeps no record
+    /// of earlier attempts. Default `false`.
+    pub fallback_scsv: bool,
 }
 
 impl Config {
@@ -203,6 +209,7 @@ impl Config {
             allow_rsa_key_transport: false,
             require_extended_master_secret: false,
             offered_tls12_or_later: false,
+            fallback_scsv: false,
         }
     }
 
@@ -542,6 +549,7 @@ impl<A: Authenticator> Client<A> {
             server_name: config.server_name.as_deref(),
             groups: &config.groups,
             any_ecdhe,
+            fallback_scsv: config.fallback_scsv,
         })?;
         let offered = Offered {
             extended_master_secret: true,

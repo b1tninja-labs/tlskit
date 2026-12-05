@@ -560,7 +560,7 @@ see a new `==` on a secret in an `engine` file.
 | `src/record_tls12.rs` | secret | 107 | 1 |
 | `src/record_tls13.rs` | engine | - | 0 |
 | `src/resume.rs` | engine | - | 1 |
-| `src/rsa.rs` | secret | 105 | 3 |
+| `src/rsa.rs` | secret | 108 | 4 |
 | `src/sha1.rs` | secret | 1 | 0 |
 | `src/sha2.rs` | secret | 0 | 0 |
 | `src/sigverify.rs` | public | - | 0 |
@@ -631,6 +631,8 @@ Read against the questions of this note when `md5`, `tls10`, `tls10_msg`, `recor
 * `tls10.rs` and `tls10_server.rs` (`engine`, one `ct::eq` each): Finished is compared with `ct::eq`; the PRF, the key block and the premaster secret go through
   `hmac`, `p256`/`p384`/`x25519` (reviewed above) and `Secret` wipes; the RSA premaster of the test peer is decrypted with `decrypt_pkcs1_v15_fixed` (the masked form)
   and the version check on it picks the random fallback instead of failing. The client builds `PreMasterSecret` and encrypts with the caller-supplied padding.
+* `rsa.rs` (+3 sites, +1 `ct::eq`, branch `facadeopts`): `verify_pkcs1_v15_with_policy` compares the recovered block, a public value, against one or two
+  canonical blocks built from the public digest; both comparisons always run (`|`, not `||`) and neither input is secret. `digest_info_prefix_without_null` is a table of constants.
 * `rsa.rs` (+9 sites, +1 `ct::eq`): `verify_pkcs1_v15_raw` and `emsa_pkcs1_v15_raw` work on public values (a signature and what it must say); `sign_pkcs1_v15_raw` goes through the
   same `private_block` as the existing signers.
 

@@ -35,7 +35,17 @@ pub fn client_flags() -> Vec<Flag> {
         Flag {
             name: "max-version",
             value: Some("1.2|1.3"),
-            help: "highest protocol version (default 1.3)",
+            help: "highest protocol version (default 1.3; 1.0 or 1.1 only with --legacy-tls)",
+        },
+        Flag {
+            name: "legacy-tls",
+            value: Some("1.0|1.1"),
+            help: "ALSO accept TLS 1.0 or 1.1, down to this version (RFC 8996: MUST NOT be used; for peers that cannot do better; excludes --min-version; adds the AES-CBC-SHA ECDHE suites after the default ones; the extended main secret is then optional for those versions)",
+        },
+        Flag {
+            name: "fallback-scsv",
+            value: None,
+            help: "add TLS_FALLBACK_SCSV to the hello (RFC 7507 section 4: for a retry at a lower version; needs --max-version 1.2 or lower)",
         },
         Flag {
             name: "suites",
@@ -45,7 +55,7 @@ pub fn client_flags() -> Vec<Flag> {
         Flag {
             name: "groups",
             value: Some("a,b"),
-            help: "key exchange groups: x25519, secp256r1, secp384r1 (default: all three)",
+            help: "key exchange groups: x25519, secp256r1, secp384r1, secp521r1, ffdhe2048..ffdhe8192 (the ffdhe groups are for TLS 1.3 only; default: x25519, secp256r1, secp384r1)",
         },
         Flag {
             name: "sigalgs",
@@ -154,11 +164,35 @@ pub fn csv(text: &str) -> Result<Vec<String>, String> {
     Ok(v)
 }
 
-fn version(text: &str, flag: &str) -> Result<ProtocolVersion, String> {
+fn version(text: &str, flag: &str, legacy: bool) -> Result<ProtocolVersion, String> {
     match text {
+        "1.0" | "1.1" if !legacy => Err(format!(
+            "--{flag}: TLS {text} is refused unless --legacy-tls is given (RFC 8996: MUST NOT be used)"
+        )),
+        "1.0" => Ok(ProtocolVersion::Tls10),
+        "1.1" => Ok(ProtocolVersion::Tls11),
         "1.2" => Ok(ProtocolVersion::Tls12),
         "1.3" => Ok(ProtocolVersion::Tls13),
         _ => Err(format!("--{flag}: `{text}` is not 1.2 or 1.3")),
+    }
+}
+
+/// The floor of `--legacy-tls`: TLS 1.0 or TLS 1.1.
+///
+/// # Errors
+///
+/// Any other value, or `--min-version` as well.
+pub fn legacy_floor(args: &Args) -> Result<Option<ProtocolVersion>, String> {
+    let Some(v) = args.value("legacy-tls") else {
+        return Ok(None);
+    };
+    if args.value("min-version").is_some() {
+        return Err("--legacy-tls sets the lowest version: it excludes --min-version".to_owned());
+    }
+    match v {
+        "1.0" => Ok(Some(ProtocolVersion::Tls10)),
+        "1.1" => Ok(Some(ProtocolVersion::Tls11)),
+        _ => Err(format!("--legacy-tls: `{v}` is not 1.0 or 1.1")),
     }
 }
 
@@ -168,13 +202,15 @@ fn version(text: &str, flag: &str) -> Result<ProtocolVersion, String> {
 ///
 /// A bad version, or a floor above the ceiling.
 pub fn version_range(args: &Args) -> Result<(ProtocolVersion, ProtocolVersion), String> {
+    let legacy = legacy_floor(args)?;
     let floor = args
         .value("min-version")
-        .map(|v| version(v, "min-version"))
-        .transpose()?;
+        .map(|v| version(v, "min-version", false))
+        .transpose()?
+        .or(legacy);
     let ceiling = args
         .value("max-version")
-        .map(|v| version(v, "max-version"))
+        .map(|v| version(v, "max-version", legacy.is_some()))
         .transpose()?;
     let (f, c) = (
         floor.unwrap_or(ProtocolVersion::Tls12),
@@ -217,7 +253,7 @@ pub fn groups(args: &Args) -> Result<Option<Vec<u16>>, String> {
                 .iter()
                 .map(|n| {
                     names::group_from_name(n).ok_or_else(|| {
-                        format!("--groups: unknown group `{n}` (x25519, secp256r1, secp384r1)")
+                        format!("--groups: unknown group `{n}` (x25519, secp256r1, secp384r1, secp521r1, ffdhe2048, ffdhe3072, ffdhe4096, ffdhe6144, ffdhe8192)")
                     })
                 })
                 .collect()
@@ -328,6 +364,10 @@ pub struct ClientSettings {
     pub record_versions: RecordVersionPolicy,
     /// Offer `post_handshake_auth` (TLS 1.3): a server may then ask for a client certificate after the handshake.
     pub post_handshake_auth: bool,
+    /// `--legacy-tls`: the floor of an explicit opt-in to TLS 1.0 or 1.1 (RFC 8996: MUST NOT be used).
+    pub legacy_floor: Option<ProtocolVersion>,
+    /// `--fallback-scsv`: add `TLS_FALLBACK_SCSV` (RFC 7507 section 4).
+    pub fallback_scsv: bool,
 }
 
 impl ClientSettings {
@@ -339,10 +379,12 @@ impl ClientSettings {
     pub fn from_args(args: &Args, host: &str) -> Result<Self, String> {
         let (mut floor, mut ceiling) = version_range(args)?;
         let suites = suites(args)?.unwrap_or_default();
-        // A suite list that only fits one version narrows the range unless the user chose one.
+        // A suite list that only fits one version narrows the range unless the user chose one (an explicit legacy
+        // floor is a choice).
         if !suites.is_empty()
             && args.value("min-version").is_none()
             && args.value("max-version").is_none()
+            && args.value("legacy-tls").is_none()
         {
             let has13 = suites.iter().any(|s| (0x1301..=0x1305).contains(s));
             let has12 = suites.iter().any(|s| !(0x1301..=0x1305).contains(s));
@@ -367,6 +409,8 @@ impl ClientSettings {
             ems: ems(args)?,
             record_versions: record_versions(args)?,
             post_handshake_auth: args.flag("post-handshake-auth"),
+            legacy_floor: legacy_floor(args)?,
+            fallback_scsv: args.flag("fallback-scsv"),
         })
     }
 
@@ -390,6 +434,11 @@ impl ClientSettings {
 
     fn build_config(&self, store: Option<SessionStoreHandle>) -> Result<Config, String> {
         let mut b = Config::builder();
+        // The legacy opt-in first: it appends the CBC suites to the default list and sets the legacy extended main
+        // secret policy; an explicit `--suites` list below replaces the list as a whole.
+        if let Some(f) = self.legacy_floor {
+            b = b.with_legacy_tls(f);
+        }
         b.resumption = store.is_some();
         b.session_store = store;
         b.floor = self.floor;
@@ -418,10 +467,14 @@ impl ClientSettings {
         b.extended_main_secret = self.ems;
         b.record_version_policy = self.record_versions;
         b.post_handshake_auth = self.post_handshake_auth;
+        b.fallback_scsv = self.fallback_scsv;
         b.build().map_err(|e: ConfigError| match e {
             ConfigError::NoSuiteForVersion(v) => format!(
                 "no cipher suite for {v:?} in --suites: add one, or narrow --min-version/--max-version"
             ),
+            ConfigError::FallbackScsvAtHighestVersion => {
+                "--fallback-scsv is for a retry at a lower version (RFC 7507 section 4: a hello at the highest version MUST NOT carry it): add --max-version 1.2 or lower".to_owned()
+            }
             other => format!("the offer is not valid: {other}"),
         })
     }

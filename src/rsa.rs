@@ -105,6 +105,48 @@ impl HashAlg {
             ],
         }
     }
+
+    /// The DER `DigestInfo` up to, but excluding, the digest, with the `AlgorithmIdentifier.parameters` field absent
+    /// (RFC 5246 section 4.7): the same as [`HashAlg::digest_info_prefix`] without the two octets `05 00`, and the two
+    /// enclosing lengths two less.
+    #[must_use]
+    pub const fn digest_info_prefix_without_null(self) -> &'static [u8] {
+        match self {
+            Self::Sha1 => &[
+                0x30, 0x1f, 0x30, 0x07, 0x06, 0x05, 0x2b, 0x0e, 0x03, 0x02, 0x1a, 0x04, 0x14,
+            ],
+            Self::Sha256 => &[
+                0x30, 0x2f, 0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02,
+                0x01, 0x04, 0x20,
+            ],
+            Self::Sha384 => &[
+                0x30, 0x3f, 0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02,
+                0x02, 0x04, 0x30,
+            ],
+            Self::Sha512 => &[
+                0x30, 0x4f, 0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02,
+                0x03, 0x04, 0x40,
+            ],
+        }
+    }
+}
+
+/// How [`RsaPublicKey::verify_pkcs1_v15_with_policy`] treats the `DigestInfo` of an RSASSA-PKCS1-v1_5 signature.
+///
+/// RFC 5246 section 4.7 says an implementation MUST accept a `DigestInfo` whose `AlgorithmIdentifier.parameters` are
+/// absent as well as the NULL that RFC 8017 section 9.2 writes (a statement of TLS 1.2; RFC 9846 Appendix D keeps the
+/// TLS 1.2 wire text). Accepting the absent form is also what lets a forger widen the set of blocks a verifier takes,
+/// and the Wycheproof suite files the case under `acceptable` with the flag `MissingNull`. The default is therefore
+/// [`RsaVerifyPolicy::Strict`], a documented deviation from RFC 5246 section 4.7 (decision D23) until the owner flips
+/// it. Under either value the check stays a whole-block comparison against the canonical encoding(s): there is no
+/// `DigestInfo` parser, so no other deviation (BER lengths, extra fields, trailing data) is ever accepted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum RsaVerifyPolicy {
+    /// Only the DER block of RFC 8017 section 9.2 with the explicit NULL parameters verifies (the default).
+    #[default]
+    Strict,
+    /// Also accept the one other canonical DER encoding, with the `parameters` field absent (RFC 5246 section 4.7).
+    AcceptMissingNullParameters,
 }
 
 /// The hashing RSASSA-PSS needs, supplied by the caller from its hash implementations.
@@ -226,10 +268,39 @@ impl RsaPublicKey {
     /// [`Error::Invalid`] if the signature does not verify or the digest length does not match
     /// `alg`; [`Error::Unsupported`] if the modulus is too short for the encoding.
     pub fn verify_pkcs1_v15(&self, alg: HashAlg, digest: &[u8], sig: &[u8]) -> Result<()> {
-        let expected = emsa_pkcs1_v15(alg, digest, self.k)?;
+        self.verify_pkcs1_v15_with_policy(alg, digest, sig, RsaVerifyPolicy::Strict)
+    }
+
+    /// As [`RsaPublicKey::verify_pkcs1_v15`], with the `DigestInfo` policy chosen by the caller: under
+    /// [`RsaVerifyPolicy::AcceptMissingNullParameters`] the block with absent hash parameters also verifies
+    /// (RFC 5246 section 4.7, which says a TLS 1.2 implementation MUST accept it). The two canonical blocks are
+    /// compared in full and in constant time; nothing else is parsed or accepted.
+    ///
+    /// # Errors
+    ///
+    /// As [`RsaPublicKey::verify_pkcs1_v15`].
+    pub fn verify_pkcs1_v15_with_policy(
+        &self,
+        alg: HashAlg,
+        digest: &[u8],
+        sig: &[u8],
+        policy: RsaVerifyPolicy,
+    ) -> Result<()> {
+        let expected = emsa_pkcs1_v15(alg.digest_info_prefix(), alg, digest, self.k)?;
+        let absent = match policy {
+            RsaVerifyPolicy::Strict => None,
+            RsaVerifyPolicy::AcceptMissingNullParameters => Some(emsa_pkcs1_v15(
+                alg.digest_info_prefix_without_null(),
+                alg,
+                digest,
+                self.k,
+            )?),
+        };
         let m = self.recover(sig)?;
         let em = m.to_be_bytes_padded(self.k).map_err(|_| BAD_SIGNATURE)?;
-        if crate::ct::eq(&em, &expected) {
+        let with_null = crate::ct::eq(&em, &expected);
+        let without_null = absent.is_some_and(|a| crate::ct::eq(&em, &a));
+        if with_null | without_null {
             Ok(())
         } else {
             Err(BAD_SIGNATURE)
@@ -337,11 +408,10 @@ impl RsaPublicKey {
 }
 
 /// EMSA-PKCS1-v1_5-ENCODE (RFC 8017 section 9.2) over a digest.
-fn emsa_pkcs1_v15(alg: HashAlg, digest: &[u8], em_len: usize) -> Result<Vec<u8>> {
+fn emsa_pkcs1_v15(prefix: &[u8], alg: HashAlg, digest: &[u8], em_len: usize) -> Result<Vec<u8>> {
     if digest.len() != alg.digest_len() {
         return Err(Error::Invalid("digest length does not match the hash"));
     }
-    let prefix = alg.digest_info_prefix();
     let t_len = prefix.len() + digest.len();
     if em_len < t_len + 11 {
         return Err(Error::Unsupported("rsa modulus too short for the encoding"));
@@ -473,7 +543,7 @@ impl RsaPrivateKey {
     /// [`Error::Unsupported`] if the modulus is too short.
     pub fn sign_pkcs1_v15(&self, alg: HashAlg, digest: &[u8]) -> Result<Vec<u8>> {
         let k = self.public.k;
-        let em = emsa_pkcs1_v15(alg, digest, k)?;
+        let em = emsa_pkcs1_v15(alg.digest_info_prefix(), alg, digest, k)?;
         let s = self.private_block(&Uint::from_be_bytes(&em)?)?;
         Ok(s.to_vec()) // a signature: public
     }

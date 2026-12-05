@@ -72,7 +72,7 @@
 //! );
 //! // In TLS 1.2 it is refused too, unless the caller's policy allows legacy schemes (this signature is SHA-256, so it
 //! // then fails as a bad signature instead).
-//! let legacy = sigverify::Policy { allow_legacy: true };
+//! let legacy = sigverify::Policy { allow_legacy: true, ..Default::default() };
 //! assert_eq!(
 //!     sigverify::verify(sigverify::ECDSA_SHA1, &public, content, &der, ProtocolVersion::Tls12),
 //!     Err(Error::Alert(Alert::IllegalParameter))
@@ -90,7 +90,7 @@ use crate::ecdsa;
 use crate::error::{Alert, Error};
 use crate::hash::Hash;
 use crate::md5::Md5;
-use crate::rsa::{HashAlg, RsaHasher, RsaPublicKey};
+use crate::rsa::{HashAlg, RsaHasher, RsaPublicKey, RsaVerifyPolicy};
 use crate::sha1::Sha1;
 use crate::sha2::{Sha256, Sha384, Sha512};
 use crate::{p256, p384, p521};
@@ -140,6 +140,11 @@ pub enum PublicKeyMaterial<'a> {
 pub struct Policy {
     /// Accept SHA-1 schemes and ECDSA pairs whose hash is weaker than the curve, in TLS 1.2 only.
     pub allow_legacy: bool,
+    /// How an RSASSA-PKCS1-v1_5 `DigestInfo` is read in TLS 1.2: [`RsaVerifyPolicy::Strict`] (the default, a
+    /// documented deviation from RFC 5246 section 4.7) or [`RsaVerifyPolicy::AcceptMissingNullParameters`], which
+    /// also accepts the block with absent hash parameters, as that section requires. No effect on TLS 1.3 (which
+    /// refuses PKCS#1 v1.5 here) or on the legacy versions (no `DigestInfo`).
+    pub rsa: RsaVerifyPolicy,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -296,7 +301,7 @@ pub fn verify_with_policy(
         (Kind::Pkcs1 | Kind::Pss, PublicKeyMaterial::Rsa { modulus, exponent }) => {
             let k = RsaPublicKey::from_be_bytes(modulus, exponent).map_err(|_| BAD_KEY)?;
             let r = if spec.kind == Kind::Pkcs1 {
-                k.verify_pkcs1_v15(spec.hash, &digest, sig)
+                k.verify_pkcs1_v15_with_policy(spec.hash, &digest, sig, policy.rsa)
             } else {
                 let salt = spec.hash.digest_len();
                 k.verify_pss(&hasher, spec.hash, spec.hash, salt, &digest, sig)

@@ -12,9 +12,10 @@ use std::rc::Rc;
 use tlskit::Alert;
 use tlskit::auth::{Authenticator, ProtocolVersion, ServerAuth, SignatureScheme, Verdict};
 use tlskit::ct;
+use tlskit::rsa::RsaVerifyPolicy;
 use tlskit_pki::spki;
 
-use crate::certs::{LeafCheck, verify_leaf};
+use crate::certs::{LeafCheck, verify_leaf_with};
 use crate::names::unhex;
 
 /// One pin.
@@ -106,6 +107,7 @@ pub type SharedRecord = Rc<RefCell<AuthRecord>>;
 pub struct CliAuth {
     trust: Trust,
     record: SharedRecord,
+    rsa: RsaVerifyPolicy,
 }
 
 impl CliAuth {
@@ -117,9 +119,18 @@ impl CliAuth {
             Self {
                 trust,
                 record: Rc::clone(&record),
+                rsa: RsaVerifyPolicy::Strict,
             },
             record,
         )
+    }
+
+    /// Sets how a TLS 1.2 RSASSA-PKCS1-v1_5 `DigestInfo` without NULL parameters is judged
+    /// ([`RsaVerifyPolicy::AcceptMissingNullParameters`] is what RFC 5246 section 4.7 asks for; the default refuses).
+    #[must_use]
+    pub const fn with_rsa_policy(mut self, rsa: RsaVerifyPolicy) -> Self {
+        self.rsa = rsa;
+        self
     }
 
     pub(crate) fn pinned(pins: &[Pin], leaf: &[u8]) -> bool {
@@ -158,12 +169,13 @@ impl Authenticator for CliAuth {
             Trust::Insecure => {}
         }
         let insecure = self.trust == Trust::Insecure;
-        match verify_leaf(
+        match verify_leaf_with(
             leaf,
             SignatureScheme(auth.scheme.0),
             auth.signed_content,
             auth.signature,
             auth.version,
+            self.rsa,
         ) {
             LeafCheck::Verified => {
                 rec.signature = Signature::Verified;

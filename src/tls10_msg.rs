@@ -27,6 +27,8 @@ pub(crate) struct HelloParams<'a> {
     pub server_name: Option<&'a str>,
     pub groups: &'a [NamedGroup],
     pub any_ecdhe: bool,
+    /// Append `TLS_FALLBACK_SCSV` after the suites (RFC 7507 section 4).
+    pub fallback_scsv: bool,
 }
 
 /// Encodes the `ClientHello`: `server_name` when a name is given, `extended_master_secret` (RFC 7627 section 5.1),
@@ -56,6 +58,10 @@ pub(crate) fn encode_client_hello(p: &HelloParams<'_>) -> Result<Vec<u8>> {
     w.vec16(|w| {
         for s in p.suites {
             w.u16(s.0);
+        }
+        if p.fallback_scsv {
+            // After every suite the client means to negotiate (RFC 7507 section 4).
+            w.u16(crate::tls12_msg::TLS_FALLBACK_SCSV);
         }
         w.u16(SCSV_EMPTY_RENEGOTIATION_INFO);
         Ok(())

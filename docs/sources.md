@@ -387,3 +387,19 @@ Through `rfc_info`, `rfc_errata` and `rfc_read`: RFC 9846 (PROPOSED STANDARD, cu
 `ecdsa_sign(64)`) and 5.6 (L1159-1209): RFC 9846 does not restate the code point, so the only source is an obsolete document; RFC 6066 section 8
 (L765-877, `CertificateStatus`) with its errata (4817, editorial); RFC 8448 section 6 (client authentication; errata 5645 and 5720 read, neither
 changes a value used). Not read: RFC 5246 sections 7.3 and 7.4.1.4.1, RFC 6960, RFC 6347 for this change, RFC 7250, RFC 8773.
+
+## Facade options, DTLS client authentication and the CLI opt-ins (branch `facadeopts`, 2026-12-05; `docs/notes/mutations-facade-options.md`)
+
+Through `rfc_info`, `rfc_read` and `rfc_errata`: RFC 7507 (PROPOSED STANDARD, OBSOLETE, obsoleted by RFC 8996; `rfc_errata`: none) section 4,
+lines 209-274 of the tool's text (`cite:` RFC 7507 §4 "Client Behavior"): the SHOULD to add the value after the suites of a hello whose
+`client_version` is below the client's highest, the MUST NOT in a resumption at the negotiated version, the MUST NOT in a hello at the highest
+version, and the note that a version the client has disabled is not "supported". RFC 5246 (OBSOLETE) section 4.7 (lines 634-751; paragraph 5
+is the DigestInfo rule: `parameters` MUST be NULL for the hashes without parameters, "but implementations MUST accept both without parameters
+and with NULL parameters"); `rfc_errata` RFC 5246: ten verified, none on section 4.7. RFC 6347 (OBSOLETE, obsoleted by RFC 9147, which is DTLS 1.3
+only, so there is no current text of DTLS 1.2) section 4.2.4 (lines 1114-1374; Figure 1 gives flight 5 as `Certificate*`, `ClientKeyExchange`,
+`CertificateVerify*`, `[ChangeCipherSpec]`, `Finished`, and the rules that the flight is retransmitted whole and that the node sending the last
+flight answers a repeat of the peer's last flight); RFC 5246 sections 7.4.4, 7.4.6 and 7.4.8 as in the clientauth entry above. Wycheproof: the
+RSASSA-PKCS1-v1_5 files already pinned (`tests/data/wycheproof/`, `tests/data/wycheproof_extra/`), now run in both `RsaVerifyPolicy` modes.
+Not read: RFC 8017 section 9.2 and Appendix A.2.4 (the DigestInfo encoding is cited by `src/rsa.rs` from the earlier pass; the absent-parameters
+prefixes were derived from the ASN.1 shape and are checked by an independent DER builder in `tests/rsa.rs`), RFC 8996 beyond the status line,
+RFC 6347 section 4.2.3 (the reordering rule was taken from the section 4.2.4 text and from the engine's existing reassembly tests).

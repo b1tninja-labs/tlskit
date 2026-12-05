@@ -148,7 +148,8 @@ impl core::fmt::Debug for Config {
 enum Phase {
     /// No `ClientHello` with a valid cookie yet: no state.
     Listen,
-    /// Flight 2 is out; the `ClientKeyExchange` is awaited.
+    /// Flight 2 is out; the `ClientKeyExchange` (and the client's `CertificateVerify`, when it presented a
+    /// certificate) is awaited.
     AwaitKeyExchange,
     /// The `ClientKeyExchange` is in; the client's `ChangeCipherSpec` is awaited.
     AwaitChangeCipherSpec,
@@ -294,6 +295,37 @@ impl Server {
     #[must_use]
     pub fn extended_master_secret(&self) -> bool {
         self.engine.extended_master_secret()
+    }
+
+    /// Gives the engine the Authenticator that judges a client's chain and `CertificateVerify`
+    /// ([`Authenticator::authenticate_client`](crate::auth::Authenticator::authenticate_client)); needed when
+    /// [`ServerConfig::client_auth`] of [`Config::tls`] is set (RFC 6347 section 4.2.4 flight 5 then also carries the
+    /// client's `Certificate` and `CertificateVerify`; both are fragmented, held and retransmitted like any message).
+    #[must_use]
+    pub fn with_client_authenticator(
+        mut self,
+        auth: Box<dyn crate::auth::Authenticator + Send>,
+    ) -> Self {
+        self.engine = self.engine.with_client_authenticator(auth);
+        self
+    }
+
+    /// True once the client's `Certificate` and `CertificateVerify` were accepted by the Authenticator.
+    #[must_use]
+    pub const fn client_authenticated(&self) -> bool {
+        self.engine.client_authenticated()
+    }
+
+    /// The client's chain exactly as the Authenticator saw it (opaque DER, leaf first); empty when it sent none.
+    #[must_use]
+    pub fn client_certificates(&self) -> &[Vec<u8>] {
+        self.engine.client_certificates()
+    }
+
+    /// The scheme of the client's accepted `CertificateVerify`.
+    #[must_use]
+    pub const fn client_signature_scheme(&self) -> Option<crate::auth::SignatureScheme> {
+        self.engine.client_signature_scheme()
     }
 
     /// The host name from the client's `server_name`, if it sent one.
@@ -772,7 +804,13 @@ impl Server {
         let form = dtls_frag::transcript_form(msg_type, seq, body)?;
         let outs = self.engine.handle_handshake(&form)?;
         match msg_type {
-            handshake_type::CLIENT_KEY_EXCHANGE => {
+            handshake_type::CLIENT_KEY_EXCHANGE if self.engine.expects_certificate_verify() => {
+                // The client presented a certificate: its `CertificateVerify` still comes before its
+                // `ChangeCipherSpec`, so a `ChangeCipherSpec` that arrives now is held (RFC 6347 section 4.2.3 lets
+                // records of one flight arrive in any order).
+                self.apply(now_ms, outs)
+            }
+            handshake_type::CLIENT_KEY_EXCHANGE | handshake_type::CERTIFICATE_VERIFY => {
                 self.phase = Phase::AwaitChangeCipherSpec;
                 self.apply(now_ms, outs)?;
                 if core::mem::take(&mut self.ccs_pending) {

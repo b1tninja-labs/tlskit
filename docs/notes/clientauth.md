@@ -58,9 +58,13 @@ only), RFC 6960 (the OCSP response is opaque), RFC 6347 (no DTLS change), RFC 72
   order (4.7.2-p3-s1, tested).
 * **TLS 1.2 `certificate_types`**: the client maps RSA schemes to `rsa_sign(1)` and ECDSA schemes to `ecdsa_sign(64)`;
   `dss_sign`, the fixed-DH types and the deprecated ECDH ones are never answered.
-* **DTLS is not exposed.** `dtls::Client` and `dtls_server::Server` run the same `tls12` engines, so Certificate and
-  CertificateVerify exist in them, but no setting reaches them and nothing tests the retransmission or fragmentation of
-  those flights: ROADMAP row "Client certificates in DTLS 1.2", `[open]` with an ignored stub.
+* **DTLS is exposed (branch `facadeopts`, 2026-12-05).** `dtls::Client::set_client_credentials` and `dtls::Config::tls.certificate_request` carry the
+  client side, `dtls_server::Server::with_client_authenticator` with `Config::tls.client_auth` the server side. The engines were the same, so only the
+  hand-off and one ordering rule were needed: the DTLS server holds a `ChangeCipherSpec` that overtakes the client's `CertificateVerify`
+  (`ServerHandshake::expects_certificate_verify`; without it the server's phase moved to "await ChangeCipherSpec" at the `ClientKeyExchange` and
+  a reordered flight 5 failed). Flight 5 is `Certificate`, `ClientKeyExchange`, `CertificateVerify`, `ChangeCipherSpec`, `Finished` (RFC 6347 section
+  4.2.4 Figure 1, read); tests in `tests/client_auth.rs` (`dtls_*`) run the crate's DTLS client and server over a lossy, reordering network at
+  PMTUs of 1200, 300, 250 and 200 with 2100-octet chains. Mutations: `docs/notes/mutations-facade-options.md`. No third-party DTLS peer was run.
 * **No `rfc5246.tsv`** exists on the base commit of this branch; the TLS 1.2 rows are ROADMAP rows only. The owner session
   that adds the matrix should take the evidence from `tests/client_auth.rs`.
 

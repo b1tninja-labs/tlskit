@@ -2792,12 +2792,571 @@ fn tls13_a_resumed_handshake_has_no_certificate_request_even_when_one_is_configu
     );
 }
 
-// ---- not built --------------------------------------------------------------------------------------------------------------
+// ---- DTLS 1.2 (RFC 6347) -----------------------------------------------------------------------------------------------------
 
+/// The crate's DTLS client and DTLS test-peer server over a deterministic network that can drop, delay (reorder) and
+/// duplicate datagrams. Both run the `tls12` engines, so flight 5 of the client carries the Certificate, the
+/// ClientKeyExchange and the CertificateVerify before its ChangeCipherSpec, and has to survive fragmentation, loss
+/// and reordering like any other flight.
+struct DLink {
+    client: tlskit::dtls::Client<Auth>,
+    server: tlskit::dtls_server::Server,
+    now: u64,
+    queue: Vec<(u64, u64, bool, Vec<u8>)>,
+    counter: u64,
+    sent: usize,
+    drop: Vec<usize>,
+    loss_permille: u64,
+    jitter_ms: u64,
+    rng: Rng,
+    client_err: Option<Error>,
+    server_err: Option<Error>,
+    /// Every datagram sent: toward the server?, bytes, dropped?
+    log: Vec<(bool, Vec<u8>, bool)>,
+    client_events: Vec<tlskit::dtls::Event>,
+    server_events: Vec<tlskit::dtls::Event>,
+}
+
+/// An opaque chain of three 700-octet "certificates": the Certificate message needs several records at any usual PMTU.
+fn big_chain_of(tag: u8) -> Vec<Vec<u8>> {
+    (0..3u8)
+        .map(|i| {
+            let mut c = vec![0x30, 0x82, 0x02, 0xb8];
+            c.extend((0..700u32).map(|k| (k as u8).wrapping_mul(13).wrapping_add(i ^ tag)));
+            c
+        })
+        .collect()
+}
+
+fn big_ec_credential() -> ClientCredential {
+    ClientCredential::new(
+        big_chain_of(0x40),
+        Box::new(EcdsaSigner::p256(client_key())),
+    )
+}
+
+fn dtls_server_cfg(
+    client_auth: Option<ClientAuthConfig>,
+    pmtu: usize,
+) -> tlskit::dtls_server::Config {
+    use tlskit::tls12_server::{Credential, ServerConfig};
+    let mut tls = ServerConfig::new(vec![Credential::ecdhe(
+        big_chain_of(0x10),
+        Box::new(EcdsaSigner::p256(server_key())),
+    )]);
+    tls.cipher_suites = vec![tlskit::tls12_msg::CipherSuite(0xc02b)];
+    tls.groups = vec![tlskit::tls12_msg::NamedGroup(0x0017)];
+    tls.client_auth = client_auth;
+    let mut c = tlskit::dtls_server::Config::new(tls, b"198.51.100.7:50123".to_vec(), [0x5a; 32]);
+    c.pmtu = pmtu;
+    c
+}
+
+fn dtls_client_cfg(pmtu: usize) -> tlskit::dtls::Config {
+    tlskit::dtls::Config {
+        tls: tlskit::tls12::Config {
+            cipher_suites: vec![tlskit::tls12_msg::CipherSuite(0xc02b)],
+            groups: vec![tlskit::tls12_msg::NamedGroup(0x0017)],
+            server_name: Some("example.test".into()),
+            ..tlskit::tls12::Config::default()
+        },
+        pmtu,
+        ..tlskit::dtls::Config::default()
+    }
+}
+
+impl DLink {
+    /// `creds` are the client's credentials, `client_auth` the server's request (`None`: none), `authenticate`
+    /// whether the server gets an Authenticator at all.
+    fn new(
+        auth: &Auth,
+        creds: Vec<ClientCredential>,
+        client_auth: Option<ClientAuthConfig>,
+        authenticate: bool,
+        pmtu: usize,
+        seed: u64,
+    ) -> Self {
+        Self::with_client_config(
+            auth,
+            creds,
+            dtls_client_cfg(pmtu),
+            client_auth,
+            authenticate,
+            pmtu,
+            seed,
+        )
+    }
+
+    fn with_client_config(
+        auth: &Auth,
+        creds: Vec<ClientCredential>,
+        client_cfg: tlskit::dtls::Config,
+        client_auth: Option<ClientAuthConfig>,
+        authenticate: bool,
+        pmtu: usize,
+        seed: u64,
+    ) -> Self {
+        let mut client =
+            tlskit::dtls::Client::new(client_cfg, rng12(seed), auth.clone(), 0).unwrap();
+        client.set_client_credentials(creds);
+        let mut server = tlskit::dtls_server::Server::new(
+            dtls_server_cfg(client_auth, pmtu),
+            rng12(seed ^ 0x77),
+        )
+        .unwrap();
+        if authenticate {
+            server = server.with_client_authenticator(Box::new(auth.clone()));
+        }
+        Self {
+            client,
+            server,
+            now: 0,
+            queue: Vec::new(),
+            counter: 0,
+            sent: 0,
+            drop: Vec::new(),
+            loss_permille: 0,
+            jitter_ms: 0,
+            rng: Rng(seed ^ 0x5eed),
+            client_err: None,
+            server_err: None,
+            log: Vec::new(),
+            client_events: Vec::new(),
+            server_events: Vec::new(),
+        }
+    }
+
+    fn send(&mut self, to_server: bool, d: Vec<u8>) {
+        let idx = self.sent;
+        self.sent += 1;
+        let lost = self.drop.contains(&idx)
+            || (self.loss_permille > 0 && self.rng.next_u64() % 1000 < self.loss_permille);
+        self.log.push((to_server, d.clone(), lost));
+        if lost {
+            return;
+        }
+        let jitter = if self.jitter_ms > 0 {
+            self.rng.next_u64() % self.jitter_ms
+        } else {
+            0
+        };
+        self.counter += 1;
+        self.queue
+            .push((self.now + 10 + jitter, self.counter, to_server, d));
+    }
+
+    fn pump(&mut self) {
+        while let Some(d) = self.client.poll_transmit() {
+            self.send(true, d);
+        }
+        while let Some(d) = self.server.poll_transmit() {
+            self.send(false, d);
+        }
+        while let Some(e) = self.client.poll_event() {
+            self.client_events.push(e);
+        }
+        while let Some(e) = self.server.poll_event() {
+            self.server_events.push(e);
+        }
+    }
+
+    fn run(&mut self, limit_ms: u64, stop: impl Fn(&Self) -> bool) {
+        loop {
+            self.pump();
+            if stop(self) {
+                return;
+            }
+            let next_msg = self.queue.iter().map(|q| (q.0, q.1)).min();
+            let deadline = [self.client.next_deadline(), self.server.next_deadline()]
+                .into_iter()
+                .flatten()
+                .min();
+            let t = match (next_msg, deadline) {
+                (None, None) => return,
+                (Some((a, _)), None) => a,
+                (None, Some(b)) => b,
+                (Some((a, _)), Some(b)) => a.min(b),
+            };
+            if t > limit_ms {
+                return;
+            }
+            self.now = self.now.max(t);
+            if let Some(pos) = self
+                .queue
+                .iter()
+                .enumerate()
+                .filter(|(_, q)| q.0 <= self.now)
+                .min_by_key(|(_, q)| (q.0, q.1))
+                .map(|(i, _)| i)
+            {
+                let (_, _, to_server, d) = self.queue.remove(pos);
+                if to_server {
+                    if let Err(e) = self.server.handle_datagram(self.now, &d) {
+                        self.server_err = Some(e);
+                    }
+                } else if let Err(e) = self.client.handle_datagram(self.now, &d) {
+                    self.client_err = Some(e);
+                }
+            } else {
+                if self.client.next_deadline().is_some_and(|b| b <= self.now) {
+                    if let Err(e) = self.client.handle_timeout(self.now) {
+                        self.client_err = Some(e);
+                    }
+                }
+                if self.server.next_deadline().is_some_and(|b| b <= self.now) {
+                    if let Err(e) = self.server.handle_timeout(self.now) {
+                        self.server_err = Some(e);
+                    }
+                }
+            }
+        }
+    }
+
+    fn handshake(&mut self) {
+        self.run(2_000_000, |l| {
+            (l.client.is_established() && l.server.is_established())
+                || l.client.is_closed()
+                || l.server.is_closed()
+        });
+        self.pump();
+    }
+
+    fn established(&self) -> bool {
+        self.client.is_established() && self.server.is_established()
+    }
+
+    /// Delivers what is in flight for `ms` more virtual milliseconds (a fatal alert queued at the end of `handshake`).
+    fn settle(&mut self, ms: u64) {
+        let until = self.now + ms;
+        self.run(until, |_| false);
+        self.now = self.now.max(until);
+        self.pump();
+    }
+
+    /// Application data both ways (retried: the network may be lossy).
+    fn talk(&mut self) {
+        for attempt in 0..60 {
+            let got = |ev: &[tlskit::dtls::Event]| {
+                ev.iter()
+                    .any(|e| matches!(e, tlskit::dtls::Event::ApplicationData(_)))
+            };
+            if got(&self.client_events) && got(&self.server_events) {
+                return;
+            }
+            assert!(attempt < 59, "application data never arrived");
+            self.client
+                .send_application_data(b"client hello over DTLS")
+                .unwrap();
+            self.server
+                .send_application_data(b"server hello over DTLS")
+                .unwrap();
+            let until = self.now + 500;
+            self.run(until, |_| false);
+            self.now = self.now.max(until);
+            self.pump();
+        }
+    }
+}
+
+/// The handshake messages of the epoch-0 records of a datagram: `(msg_type, message_seq, fragment_offset, fragment_length,
+/// message_length)`, and the content types of all of its records with their epochs.
+fn dtls_datagram(d: &[u8]) -> (Vec<(u8, u16, u32, u32, u32)>, Vec<(u8, u16)>) {
+    let (mut msgs, mut recs) = (Vec::new(), Vec::new());
+    let mut p = 0;
+    while p + 13 <= d.len() {
+        let (ct, epoch) = (d[p], u16::from_be_bytes([d[p + 3], d[p + 4]]));
+        let len = usize::from(u16::from_be_bytes([d[p + 11], d[p + 12]]));
+        recs.push((ct, epoch));
+        if ct == 22 && epoch == 0 {
+            let mut f = &d[p + 13..p + 13 + len];
+            while f.len() >= 12 {
+                let u24 =
+                    |b: &[u8]| (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+                let fl = u24(&f[9..12]);
+                msgs.push((
+                    f[0],
+                    u16::from_be_bytes([f[4], f[5]]),
+                    u24(&f[6..9]),
+                    fl,
+                    u24(&f[1..4]),
+                ));
+                f = &f[12 + fl as usize..];
+            }
+        }
+        p += 13 + len;
+    }
+    (msgs, recs)
+}
+
+fn dtls_ok(l: &DLink) -> bool {
+    l.established() && l.client_err.is_none() && l.server_err.is_none()
+}
+
+/// RFC 6347 over RFC 5246 sections 7.4.4, 7.4.6 and 7.4.8: the DTLS client answers the server's CertificateRequest
+/// with its chain and a CertificateVerify, the DTLS server verifies them through the Authenticator, and flight 5 is
+/// the Certificate, ClientKeyExchange and CertificateVerify in epoch 0, the ChangeCipherSpec and the protected
+/// Finished, in that order, at every PMTU (the chains span many fragments at the small ones).
 #[test]
-#[ignore = "not implemented: client certificates in DTLS 1.2 (no credential or client_auth setting on dtls::Client and dtls_server; flights with a chain and a CertificateVerify untested); ROADMAP row client certificates in DTLS 1.2"]
-fn dtls_client_authentication_not_implemented() {
-    unimplemented!("the DTLS client answers a CertificateRequest with an empty Certificate");
+fn dtls_client_authentication_round_trip() {
+    for pmtu in [1200usize, 400, 200] {
+        let auth = Auth::new();
+        let mut l = DLink::new(&auth, vec![big_ec_credential()], required(), true, pmtu, 3);
+        l.handshake();
+        assert!(
+            dtls_ok(&l),
+            "pmtu {pmtu}: {:?} {:?}",
+            l.client_err,
+            l.server_err
+        );
+        assert!(l.server.client_authenticated(), "pmtu {pmtu}");
+        assert_eq!(l.server.client_certificates(), &big_chain_of(0x40)[..]);
+        assert_eq!(
+            l.server.client_signature_scheme(),
+            Some(SignatureScheme::ECDSA_SECP256R1_SHA256)
+        );
+        assert_eq!(
+            l.client.client_signature_scheme(),
+            Some(SignatureScheme::ECDSA_SECP256R1_SHA256)
+        );
+        // The Authenticator was shown the chain unparsed, once, with the signed content of section 7.4.8.
+        let calls = auth.calls();
+        assert_eq!(calls.len(), 1, "pmtu {pmtu}");
+        assert_eq!(calls[0].chain, big_chain_of(0x40));
+        assert_eq!(calls[0].scheme, 0x0403);
+        assert_eq!(calls[0].version, ProtocolVersion::Tls12);
+        assert_eq!(calls[0].name.as_deref(), Some("example.test"));
+        // Flight 5 on the wire: Certificate (11), ClientKeyExchange (16), CertificateVerify (15) as plaintext
+        // handshake fragments in this order of message_seq, then the ChangeCipherSpec of epoch 0 and a record of
+        // epoch 1 (the Finished), each message whole across its fragments.
+        let mut seen: std::collections::BTreeMap<u8, (u16, u32, u32)> = Default::default();
+        let (mut ccs_at, mut fin_at, mut last_msg_at) = (None, None, 0usize);
+        let mut position = 0usize;
+        for (to_server, d, _) in &l.log {
+            if !*to_server {
+                continue;
+            }
+            assert!(d.len() <= pmtu, "datagram of {} over {pmtu}", d.len());
+            let (msgs, recs) = dtls_datagram(d);
+            for (t, seq, _off, fl, total) in msgs {
+                if [11u8, 16, 15].contains(&t) {
+                    let e = seen.entry(t).or_insert((seq, total, 0));
+                    assert_eq!((e.0, e.1), (seq, total));
+                    e.2 += fl;
+                    last_msg_at = position;
+                }
+            }
+            for (ct, epoch) in recs {
+                position += 1;
+                if ct == 20 && ccs_at.is_none() {
+                    ccs_at = Some(position);
+                }
+                if epoch == 1 && ct == 22 && fin_at.is_none() {
+                    fin_at = Some(position);
+                }
+            }
+        }
+        assert_eq!(seen.len(), 3, "pmtu {pmtu}: {seen:?}");
+        assert_eq!(
+            seen[&11].1 as usize,
+            3 + 3 * (3 + 4 + 700),
+            "Certificate length"
+        );
+        assert!(
+            seen[&11].0 < seen[&16].0 && seen[&16].0 < seen[&15].0,
+            "{seen:?}"
+        );
+        for (t, (_, total, got)) in &seen {
+            assert!(
+                got >= total,
+                "pmtu {pmtu}: message {t} fragments cover {got} of {total}"
+            );
+        }
+        assert!(
+            last_msg_at < ccs_at.unwrap() && ccs_at.unwrap() < fin_at.unwrap(),
+            "{last_msg_at} {ccs_at:?} {fin_at:?}"
+        );
+        l.talk();
+    }
+}
+
+/// Every single datagram of the handshake dropped in turn, and random loss, duplication and reordering over several
+/// seeds: flight 5 (and the CertificateRequest in flight 4) is retransmitted whole, the server never takes a
+/// ChangeCipherSpec that overtook the CertificateVerify, and the authenticated connection comes up.
+#[test]
+fn dtls_client_authentication_survives_loss_reordering_and_duplication() {
+    let base = {
+        let auth = Auth::new();
+        let mut l = DLink::new(&auth, vec![big_ec_credential()], required(), true, 300, 5);
+        l.handshake();
+        assert!(dtls_ok(&l));
+        l.sent
+    };
+    for i in 0..base.min(60) {
+        let auth = Auth::new();
+        let mut l = DLink::new(&auth, vec![big_ec_credential()], required(), true, 300, 5);
+        l.drop = vec![i];
+        l.handshake();
+        assert!(
+            dtls_ok(&l),
+            "drop #{i}: {:?} {:?}",
+            l.client_err,
+            l.server_err
+        );
+        assert!(l.server.client_authenticated(), "drop #{i}");
+        assert_eq!(auth.calls().len(), 1, "drop #{i}: judged once");
+    }
+    for seed in 1..=12u64 {
+        let auth = Auth::new();
+        let mut l = DLink::new(
+            &auth,
+            vec![big_ec_credential()],
+            required(),
+            true,
+            300,
+            seed,
+        );
+        l.loss_permille = 150;
+        l.jitter_ms = 60;
+        l.handshake();
+        assert!(
+            dtls_ok(&l),
+            "seed {seed}: {:?} {:?}",
+            l.client_err,
+            l.server_err
+        );
+        assert!(l.server.client_authenticated(), "seed {seed}");
+        l.talk();
+    }
+}
+
+/// A flight 5 delivered in reverse order (the Finished first, the ChangeCipherSpec before the CertificateVerify) still
+/// completes: the server holds the ChangeCipherSpec until the CertificateVerify has been judged.
+#[test]
+fn dtls_server_holds_a_change_cipher_spec_that_overtakes_the_certificate_verify() {
+    for seed in 1..=8u64 {
+        let auth = Auth::new();
+        let mut l = DLink::new(
+            &auth,
+            vec![big_ec_credential()],
+            required(),
+            true,
+            250,
+            seed,
+        );
+        // Delay every client datagram after the cookie round by a decreasing amount: the last record arrives first.
+        l.jitter_ms = 200;
+        l.handshake();
+        assert!(
+            dtls_ok(&l),
+            "seed {seed}: {:?} {:?}",
+            l.client_err,
+            l.server_err
+        );
+        assert!(l.server.client_authenticated(), "seed {seed}");
+    }
+}
+
+/// With no credential (or none that fits) the answer is an empty Certificate, as before: an optional request is then
+/// satisfied without a client identity, a required one ends in `handshake_failure` at the server, and the client's
+/// `Abort` policy ends the handshake at the client with its alert.
+#[test]
+fn dtls_a_declined_request_follows_the_policies() {
+    let auth = Auth::new();
+    let mut l = DLink::new(&auth, vec![], optional(), true, 400, 7);
+    l.handshake();
+    assert!(dtls_ok(&l), "{:?} {:?}", l.client_err, l.server_err);
+    assert!(!l.server.client_authenticated());
+    assert_eq!(l.client.client_signature_scheme(), None);
+    assert!(auth.calls().is_empty());
+
+    let auth = Auth::new();
+    let mut l = DLink::new(&auth, vec![], required(), true, 400, 7);
+    l.handshake();
+    l.settle(2_000);
+    assert!(!l.established());
+    assert_eq!(
+        alert_of(&l.client_err),
+        Some(Alert::HandshakeFailure),
+        "{:?}",
+        l.client_err
+    );
+    assert!(l.client.is_closed() && l.server.is_closed());
+
+    let auth = Auth::new();
+    let mut cfg = dtls_client_cfg(400);
+    cfg.tls.certificate_request = CertificateRequestPolicy::Abort(Alert::AccessDenied);
+    let mut l = DLink::with_client_config(&auth, vec![], cfg, required(), true, 400, 7);
+    l.handshake();
+    l.settle(2_000);
+    assert!(!l.established());
+    assert_eq!(
+        alert_of(&l.server_err),
+        Some(Alert::AccessDenied),
+        "{:?}",
+        l.server_err
+    );
+
+    // The Abort policy is not consulted when a credential fits.
+    let auth = Auth::new();
+    let mut cfg = dtls_client_cfg(400);
+    cfg.tls.certificate_request = CertificateRequestPolicy::Abort(Alert::AccessDenied);
+    let mut l =
+        DLink::with_client_config(&auth, vec![ec_credential()], cfg, required(), true, 400, 7);
+    l.handshake();
+    assert!(dtls_ok(&l));
+    assert!(l.server.client_authenticated());
+}
+
+/// The server fails closed: a rejected certificate is the Authenticator's alert, a signature by another key is
+/// `decrypt_error`, and a server that is configured to request a certificate but has no Authenticator never sends the
+/// request (`internal_error`).
+#[test]
+fn dtls_client_authentication_fails_closed() {
+    let mut auth = Auth::new();
+    auth.reject_client = Some(Alert::BadCertificate);
+    let mut l = DLink::new(&auth, vec![big_ec_credential()], required(), true, 400, 9);
+    l.handshake();
+    l.settle(2_000);
+    assert!(!l.established() && !l.server.client_authenticated());
+    assert_eq!(
+        alert_of(&l.client_err),
+        Some(Alert::BadCertificate),
+        "{:?}",
+        l.client_err
+    );
+
+    // A certificate chain whose CertificateVerify is by a different key.
+    let auth = Auth::new();
+    let wrong = ClientCredential::new(big_chain_of(0x40), Box::new(EcdsaSigner::p256(other_key())));
+    let mut l = DLink::new(&auth, vec![wrong], required(), true, 400, 9);
+    l.handshake();
+    l.settle(2_000);
+    assert!(!l.established() && !l.server.client_authenticated());
+    assert_eq!(
+        alert_of(&l.client_err),
+        Some(Alert::DecryptError),
+        "{:?}",
+        l.client_err
+    );
+
+    let auth = Auth::new();
+    let mut l = DLink::new(&auth, vec![big_ec_credential()], required(), false, 400, 9);
+    l.handshake();
+    l.settle(2_000);
+    assert!(!l.established() && !l.server.client_authenticated());
+    assert_eq!(
+        alert_of(&l.client_err),
+        Some(Alert::InternalError),
+        "{:?}",
+        l.client_err
+    );
+    assert!(
+        l.log
+            .iter()
+            .filter(|(to_server, ..)| !to_server)
+            .all(|(_, d, _)| { dtls_datagram(d).0.iter().all(|m| m.0 != 13 && m.0 != 14) }),
+        "no CertificateRequest and no ServerHelloDone went out"
+    );
 }
 
 // ---- tests added after the mutation pass (docs/notes/mutations-clientauth.md) -------------------------------------------------

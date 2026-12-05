@@ -820,6 +820,7 @@ fn the_leaf_signature_policy_admits_a_weak_pairing_but_never_sha_one() {
             v,
             Policy {
                 allow_legacy: false,
+                ..Policy::default()
             },
         )
     };
@@ -831,7 +832,10 @@ fn the_leaf_signature_policy_admits_a_weak_pairing_but_never_sha_one() {
             b"c",
             b"s",
             v,
-            Policy { allow_legacy: true },
+            Policy {
+                allow_legacy: true,
+                ..Policy::default()
+            },
         )
     };
     let got = |der: &[u8], scheme: u16, v: ProtocolVersion| match certs::verify_leaf(
