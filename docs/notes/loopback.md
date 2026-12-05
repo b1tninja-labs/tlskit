@@ -103,3 +103,18 @@ Rows 29 and 40 survived the first sweep and were killed after strengthening the 
 re-run for those two). Not mutation-testable with the crate's own clients, so unchecked: the `pre_shared_key`-last and
 missing-modes aborts and the choice among several identities (the client offers one PSK, last and with its modes).
 Test-only run times: about 4 s for `loopback`.
+
+## Server-name binding of TLS 1.2 sessions (srvfix)
+
+`SessionCache12::insert(id, master, suite, ems, now_ms, server_name)` gained the last parameter (compatibility note: pass `None`
+for sessions restored without a name; they then resume only for a hello without server_name). The ticket plaintext moved to
+record version 2 and carries the name. Resumption by id or ticket for a different name is a full handshake (RFC 6066 section 3,
+read; see `docs/notes/tls12-server.md`). The loopback test `tls12_resumption_requires_the_same_server_name` relabels the stored
+client session (the crate's client itself offers a session only to the name it was made for) so that the server is offered a
+different name, by id and by ticket, and a case-different spelling of the name still resumes.
+
+## TLS 1.3 server and PSK hellos (srvfix)
+
+The resuming server accepts a psk_dhe_ke ClientHello that has `pre_shared_key` and no `signature_algorithms` (RFC 9846 9.2) and
+refuses it with `missing_extension` when the PSK is not accepted; see `docs/notes/tls13-server.md`. The loopback clients always
+send signature_algorithms (the crate's client requires it in its configuration); the review13 test rewrites a hello instead.

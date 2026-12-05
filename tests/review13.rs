@@ -3072,13 +3072,191 @@ fn handshake_message_size_bound_is_a_documented_deviation() {
     assert!(b.next_message().is_err());
 }
 
-/// RFC 9846 9.2: a ClientHello that contains `pre_shared_key` need not contain `signature_algorithms` or
-/// `supported_groups` (they are required only "if not containing a pre_shared_key extension"). A resuming server
-/// whose ticket is valid must answer such a ClientHello with a resumed handshake; `parse_hello` demands them
-/// unconditionally and answers `missing_extension`. Needs a ticket issued by an earlier connection to be written as a
-/// real test.
+/// RFC 9846 9.2: a ClientHello that contains `pre_shared_key` need not contain `signature_algorithms` ("If not
+/// containing a pre_shared_key extension, it MUST contain both"), and 4.3.3 requires `missing_extension` only from "a
+/// server [that] is authenticating via a certificate". A PSK-only handshake needs no certificate authentication.
+///
+/// The ticket comes from an earlier connection between the crate's own client and server; the second ClientHello is
+/// the crate's client with `signature_algorithms` left out of its extension list. Accepted PSK: resumed, no
+/// Certificate. PSK not accepted (another key, or resumption off, or a spent single-use ticket): the server would
+/// authenticate by certificate and refuses with `missing_extension`.
 #[test]
-#[ignore = "not implemented: known defect: a resuming server refuses a psk_dhe_ke ClientHello without signature_algorithms (RFC 9846 9.2)"]
 fn server_accepts_a_psk_hello_without_signature_algorithms() {
-    panic!("known defect: see the ignore reason and docs/notes/review13.md finding 3");
+    use tlskit::resume::{MemorySessionStore, Policy12, SessionStore};
+    use tlskit::tls13::{CipherSuite, NamedGroup, Server};
+    use tlskit::tls13_server_resume::{Resumption13, TicketKey};
+
+    struct Counter(u8);
+    impl tlskit::tls12::Random for Counter {
+        fn fill(&mut self, out: &mut [u8]) {
+            for b in out {
+                self.0 = self.0.wrapping_add(7);
+                *b = self.0;
+            }
+        }
+    }
+    fn pump(c: &mut Client<Rec>, s: &mut Server<Sig>) -> tlskit::Result<()> {
+        for _ in 0..30 {
+            let (co, so) = (c.take_output(), s.take_output());
+            if co.is_empty() && so.is_empty() {
+                return Ok(());
+            }
+            s.handle_input(&co)?;
+            c.handle_input_at(&so, T0 + 5_000)?;
+        }
+        panic!("no quiet");
+    }
+    const NAME: &str = "example.test";
+    const T0: u64 = 1_000_000;
+    let cfg = |with_sigalgs: bool| {
+        let mut c = Config {
+            server_name: Some(NAME.into()),
+            cipher_suites: vec![CipherSuite(0x1301)],
+            key_share_groups: vec![NamedGroup(0x001d)],
+            ..Config::default()
+        };
+        c.extensions
+            .push(ClientExtension::PskKeyExchangeModes(vec![1]));
+        if !with_sigalgs {
+            c.extensions
+                .retain(|e| !matches!(e, ClientExtension::SignatureAlgorithms));
+        }
+        c
+    };
+    let inputs = || ClientInputs {
+        random: [0x31; 32],
+        legacy_session_id: Vec::new(),
+        x25519_secret: Some([0x32; 32]),
+        p256_secret: Some([0x33; 32]),
+        p384_secret: Some([0x34; 48]),
+    };
+    let server = |key: u8, resume: bool| {
+        let mut s = Server::new(
+            ServerConfig {
+                cipher_suites: vec![CipherSuite(0x1301)],
+                groups: vec![NamedGroup(0x001d)],
+                certificate_chain: vec![vec![1, 2, 3, 4]],
+                ..ServerConfig::default()
+            },
+            ServerInputs {
+                random: [0x5a; 32],
+                x25519_secret: Some([0x21; 32]),
+                p256_secret: Some([0x22; 32]),
+                p384_secret: Some([0x23; 48]),
+            },
+            Sig {
+                content: Vec::new(),
+            },
+        )
+        .unwrap();
+        if resume {
+            let mut r = Resumption13::new(TicketKey::new([key; 32]), Box::new(Counter(key)));
+            r.now_ms = T0 + 5_000;
+            s = s.with_resumption(r).unwrap();
+        }
+        s
+    };
+    // A full handshake with the crate's own client and server that leaves one ticket in a fresh store.
+    let store_with_ticket = || {
+        let mut store = MemorySessionStore::new(4, Policy12::default());
+        let mut c = Client::new_with_resumption(
+            cfg(true),
+            inputs(),
+            Rec::default(),
+            ResumeConfig {
+                ticket: None,
+                now_ms: T0,
+                store_tickets: true,
+            },
+        )
+        .unwrap();
+        let mut s = server(9, true);
+        pump(&mut c, &mut s).unwrap();
+        assert!(!c.handshake().is_resumed() && !s.handshake().is_resumed());
+        assert_eq!(c.store_tickets(&mut store, T0), 1);
+        store
+    };
+    // The crate's client always sends signature_algorithms (its configuration requires it), so the hello it
+    // builds is rewritten: the extension is dropped and the binder recomputed (RFC 9846 4.3.11.2, rebuilt here:
+    // binder = HMAC(finished_key(Derive-Secret(Early Secret, "res binder", "")), Hash(truncated ClientHello))).
+    let hello_without_sigalgs = |store: &mut MemorySessionStore| -> Vec<u8> {
+        let ticket = store.take(NAME, T0 + 5_000).unwrap();
+        let psk = ticket.psk().to_vec();
+        let mut c = Client::new_with_resumption(
+            cfg(true),
+            inputs(),
+            Rec::default(),
+            ResumeConfig {
+                ticket: Some(ticket),
+                now_ms: T0 + 5_000,
+                store_tickets: false,
+            },
+        )
+        .unwrap();
+        let rec = c.take_output();
+        assert_eq!(
+            (rec[0], rec[5]),
+            (22, 1),
+            "a handshake record with a ClientHello"
+        );
+        let mut r = tlskit::wire::Reader::new(&rec[5 + 4..]);
+        let mut head = r.take(2 + 32).unwrap().to_vec();
+        head.extend_from_slice(&v8(r.vec8().unwrap().rest()));
+        head.extend_from_slice(&v16(r.vec16().unwrap().rest()));
+        head.extend_from_slice(&v8(r.vec8().unwrap().rest()));
+        let mut list = r.vec16().unwrap();
+        let mut exts: Vec<(u16, Vec<u8>)> = Vec::new();
+        while !list.is_empty() {
+            let t = list.u16().unwrap();
+            exts.push((t, list.vec16().unwrap().rest().to_vec()));
+        }
+        let before = exts.len();
+        exts.retain(|(t, _)| *t != X_SIGALGS);
+        assert_eq!(exts.len(), before - 1);
+        assert_eq!(exts.last().unwrap().0, X_PSK, "pre_shared_key stays last");
+        // identities stay; the binders list becomes a placeholder of the same size (32 octets under SHA-256).
+        let psk_data = &mut exts.last_mut().unwrap().1;
+        let mut pr = tlskit::wire::Reader::new(psk_data);
+        let identities = v16(pr.vec16().unwrap().rest());
+        *psk_data = [identities, v16(&v8(&[0u8; 32]))].concat();
+        let mut body = head;
+        body.extend_from_slice(&ext_block(&exts));
+        let mut msg = hs_msg(1, &body);
+        let hf = Hf::S256;
+        let early = hf.extract(&[0u8; 32], &psk);
+        let binder_key = hf.derive(&early, "res binder", &hf.hash(b""));
+        let finished_key = hf.label(&binder_key, "finished", &[], 32);
+        let truncated = msg.len() - (2 + 1 + 32);
+        let binder = hf.mac(&finished_key, &hf.hash(&msg[..truncated]));
+        msg[truncated + 3..].copy_from_slice(&binder);
+        let mut out = vec![22, 3, 1];
+        out.extend_from_slice(&v16(&msg));
+        out
+    };
+
+    // Accepted PSK: resumed, no Certificate sent.
+    let mut st = store_with_ticket();
+    let hello = hello_without_sigalgs(&mut st);
+    let mut s = server(9, true);
+    s.handle_input(&hello).unwrap();
+    assert!(s.handshake().is_resumed(), "PSK-only handshake");
+    let out = s.take_output();
+    // ServerHello (plaintext record) then only protected records: a Certificate is inside none of them, and the
+    // server's secrets say it resumed. The flight has no more than the ServerHello and the protected EE and Finished.
+    assert_eq!(out[0], 22);
+    assert!(s.handshake().secrets().handshake_secret().is_some());
+
+    // PSK not accepted (another ticket key; resumption off): a certificate handshake would be needed, and a hello
+    // without signature_algorithms cannot have one: missing_extension (4.3.3, 9.2).
+    for (key, resume) in [(10, true), (9, false)] {
+        let mut st = store_with_ticket();
+        let hello = hello_without_sigalgs(&mut st);
+        let mut s = server(key, resume);
+        assert_eq!(
+            s.handle_input(&hello),
+            Err(Error::Alert(Alert::MissingExtension)),
+            "key {key} resume {resume}"
+        );
+        assert!(!s.handshake().is_resumed());
+    }
 }

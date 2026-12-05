@@ -68,7 +68,7 @@ use crate::tls12_msg::{
     self as msg, Bulk, CipherSuite, KeyExchange, NamedGroup, PrfHash, SuiteParams, extension_type,
     handshake_type,
 };
-use crate::tls12_server_resume::{Found, Resumption12};
+use crate::tls12_server_resume::{Found, Resumption12, server_names_match};
 use crate::wire::{Reader, Writer};
 use crate::{ct, p256, p384, x25519};
 
@@ -689,6 +689,10 @@ impl ServerHandshake {
         let Some(found) = r.find(h.ticket, h.session_id) else {
             return Ok(None);
         };
+        // RFC 6066 section 3: a different server_name is a full handshake, never an abort.
+        if !server_names_match(found.server_name.as_deref(), h.server_name.as_deref()) {
+            return Ok(None);
+        }
         let suite = CipherSuite(found.suite);
         if !h.suites.contains(&found.suite)
             || !self.suites.contains(&suite)
@@ -766,7 +770,13 @@ impl ServerHandshake {
             let Some(r) = self.resumption.as_deref() else {
                 return fail(Alert::InternalError, "no resumption state");
             };
-            let body = dec(r.issue(&mut *self.rng, &found.master, found.suite, ems))?;
+            let body = dec(r.issue(
+                &mut *self.rng,
+                &found.master,
+                found.suite,
+                ems,
+                found.server_name.as_deref(),
+            ))?;
             out.push(self.record_msg(NEW_SESSION_TICKET, &body)?);
         }
         let prf = params.prf;
@@ -1461,7 +1471,13 @@ impl ServerHandshake {
         // section 3.3); the session id is cached now that the client's Finished verified.
         if self.issue_ticket {
             if let Some(r) = self.resumption.as_deref() {
-                let body = r.issue(&mut *self.rng, &master, suite.0, ems);
+                let body = r.issue(
+                    &mut *self.rng,
+                    &master,
+                    suite.0,
+                    ems,
+                    self.client_server_name.as_deref(),
+                );
                 match body {
                     Ok(body) => out.push(self.record_msg(NEW_SESSION_TICKET, &body)?),
                     Err(e) => {
@@ -1477,7 +1493,14 @@ impl ServerHandshake {
         if !self.new_session_id.is_empty() {
             if let Some(r) = self.resumption.as_deref() {
                 if let Some(c) = &r.cache {
-                    c.insert(&self.new_session_id, &master, suite.0, ems, r.now_ms);
+                    c.insert(
+                        &self.new_session_id,
+                        &master,
+                        suite.0,
+                        ems,
+                        r.now_ms,
+                        self.client_server_name.as_deref(),
+                    );
                 }
             }
             self.used_session_id.clone_from(&self.new_session_id);

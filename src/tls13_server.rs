@@ -358,7 +358,8 @@ struct Hello {
     suites_raw: Vec<u8>,
     extensions: Vec<(u16, Vec<u8>)>,
     groups: Vec<u16>,
-    sigalgs: Vec<u16>,
+    /// `None` only for a hello with `pre_shared_key` (RFC 9846, 9.2).
+    sigalgs: Option<Vec<u16>>,
     shares: Vec<(u16, Vec<u8>)>,
     server_name: Option<String>,
     alpn: Vec<Vec<u8>>,
@@ -471,18 +472,21 @@ fn parse_hello(body: &[u8]) -> Result<Hello> {
     if compression != [0] {
         return Err(alert(Alert::IllegalParameter));
     }
-    // 9.2: signature_algorithms for certificate authentication, supported_groups and key_share together.
-    let (Some(sig), Some(grp), Some(ks)) = (
-        find(&exts, ext::SIGNATURE_ALGORITHMS),
-        find(&exts, ext::SUPPORTED_GROUPS),
-        find(&exts, ext::KEY_SHARE),
-    ) else {
+    // 9.2: without a pre_shared_key the hello MUST contain signature_algorithms and supported_groups; with or
+    // without one, supported_groups and key_share go together. A hello with a pre_shared_key may lack
+    // signature_algorithms (a PSK-only handshake has no certificate authentication, 4.3.3 and 9.2): whether
+    // that is acceptable depends on whether the PSK is accepted, which `require_signature_algorithms` decides.
+    let has_psk = find(&exts, ext::PRE_SHARED_KEY).is_some();
+    let sig = find(&exts, ext::SIGNATURE_ALGORITHMS);
+    let grp = find(&exts, ext::SUPPORTED_GROUPS);
+    let ks = find(&exts, ext::KEY_SHARE);
+    if grp.is_some() != ks.is_some() || (!has_psk && (sig.is_none() || grp.is_none())) {
         return Err(alert(Alert::MissingExtension));
-    };
-    let sigalgs = u16_list(sig)?;
-    let groups = u16_list(grp)?;
+    }
+    let sigalgs = sig.map(u16_list).transpose()?;
+    let groups = grp.map(u16_list).transpose()?.unwrap_or_default();
     let mut shares: Vec<(u16, Vec<u8>)> = Vec::new();
-    {
+    if let Some(ks) = ks {
         let mut kr = Reader::new(ks);
         let mut list = kr.vec16()?;
         kr.finish()?;
@@ -983,9 +987,14 @@ impl<S: Signer> ServerHandshake<S> {
             .iter()
             .find(|s| h.suites.contains(&s.0))
             .ok_or(alert(Alert::HandshakeFailure))?;
-        // The signature scheme is fixed by the signer: the client must accept it (4.5.2).
-        if !h.sigalgs.contains(&self.signer.scheme().0) {
-            return Err(alert(Alert::HandshakeFailure));
+        // A hello with a pre_shared_key may be answered without a certificate: the signature scheme is then
+        // checked once the PSK is known not to be accepted (`require_signature_algorithms`).
+        if h.ext(ext::PRE_SHARED_KEY).is_none() {
+            self.require_signature_algorithms(h)?;
+        }
+        // No supported_groups and key_share (a psk_ke-only offer): this server needs a (EC)DHE exchange.
+        if h.groups.is_empty() {
+            return Err(alert(Alert::MissingExtension));
         }
         let chosen = self
             .cfg
@@ -1004,6 +1013,19 @@ impl<S: Signer> ServerHandshake<S> {
             Selection::Retry(*g)
         };
         Ok((suite, selection))
+    }
+
+    /// Certificate authentication needs `signature_algorithms` (RFC 9846, 4.3.3: a server that authenticates
+    /// through a certificate and gets none MUST abort with `missing_extension`), and the scheme of the signer
+    /// among them (4.5.2).
+    fn require_signature_algorithms(&self, h: &Hello) -> Result<()> {
+        let Some(sigalgs) = &h.sigalgs else {
+            return Err(alert(Alert::MissingExtension));
+        };
+        if !sigalgs.contains(&self.signer.scheme().0) {
+            return Err(alert(Alert::HandshakeFailure));
+        }
+        Ok(())
     }
 
     fn check_names_and_alpn(&mut self, h: &Hello) -> Result<()> {
@@ -1057,6 +1079,9 @@ impl<S: Signer> ServerHandshake<S> {
         let mut th = Transcript::new(alg);
         th.update(raw);
         let psk = self.accept_psk(raw, &h, alg, false)?;
+        if psk.is_none() {
+            self.require_signature_algorithms(&h)?;
+        }
         self.send_server_hello(th, &h, suite, alg, group, psk)?;
         self.client = Some(h);
         Ok(())
@@ -1212,6 +1237,9 @@ impl<S: Signer> ServerHandshake<S> {
         th.update(raw);
         self.retry = Some(r);
         let psk = self.accept_psk(raw, &h, alg, true)?;
+        if psk.is_none() {
+            self.require_signature_algorithms(&h)?;
+        }
         self.send_server_hello(th, &h, suite, alg, group, psk)?;
         self.client = Some(h);
         Ok(())

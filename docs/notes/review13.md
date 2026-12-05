@@ -39,8 +39,8 @@ section 8 (0-RTT anti-replay, the engines refuse 0-RTT), Appendix B (data struct
 Two defects provable from the RFC text, both fixed with a regression test (failing before the fix, see "Mutation and
 failing-first checks"): the client did not copy a HelloRetryRequest cookie when the caller's extension list had no
 `Cookie` entry (4.3.2), and the server ignored a `pre_shared_key` that was not the last extension or lacked
-`psk_key_exchange_modes` unless resumption was configured (4.3.11, 4.3.9). One divergence left open (ROADMAP row, ignored stub):
-a server that resumes rejects a ClientHello with `pre_shared_key` but without `signature_algorithms` (9.2 permits it). Documented
+`psk_key_exchange_modes` unless resumption was configured (4.3.11, 4.3.9). One divergence, now fixed (see finding 3 below):
+a server that resumes rejected a ClientHello with `pre_shared_key` but without `signature_algorithms` (9.2 permits it). Documented
 deviations, not changed: the default `RecordVersionPolicy::Strict` refuses a plaintext record with a version other than 0x0303
 (owner decision, `docs/notes/record-version.md`); the 256 KiB bound on a handshake message (4 allows 2^24-1). The key schedule of
 all three suites (client and server, with and without a HelloRetryRequest) equals my independent derivation.
@@ -242,12 +242,19 @@ Fixed, each with a regression test that failed before the fix (outputs below):
    (`tls13_server::psk_is_ignored_and_early_data_is_not_accepted`) keeps passing: its pre_shared_key is last and psk modes are
    present. Tests `spk`.
 
-Open (ROADMAP row, ignored stub, `known defect:`):
+Fixed (srvfix, ROADMAP row `[ok]`):
 
 3. 9.2 says a ClientHello without `pre_shared_key` MUST contain signature_algorithms and supported_groups; with one it
-   need not. `parse_hello` demands signature_algorithms, supported_groups and key_share unconditionally, so a resuming server
-   answers `missing_extension` to a psk_dhe_ke ClientHello that omits signature_algorithms. Fix needs the resumption
-   plumbing (a ticket the server accepts) to test and a decision on the fallback to a full handshake: left open.
+   need not. `parse_hello` demanded them unconditionally, so a resuming server answered `missing_extension` to a psk_dhe_ke
+   ClientHello that omits signature_algorithms. Now `parse_hello` requires them only without a `pre_shared_key`
+   (supported_groups and key_share must always go together), and `require_signature_algorithms` runs when no PSK was
+   accepted: absent is `missing_extension` (4.3.3, read: "If a server is authenticating via a certificate and the client has not
+   sent a signature_algorithms extension, then the server MUST abort the handshake with a missing_extension alert"), present
+   without the signer's scheme is `handshake_failure` as before. Test: `review13::server_accepts_a_psk_hello_without_signature_algorithms`
+   (a ticket from a connection between the crate's own client and server; the crate's client cannot omit
+   signature_algorithms, so the test rewrites its ClientHello and recomputes the binder with the reviewer's own HKDF).
+   Unread: a hello with a PSK but no supported_groups/key_share is answered `missing_extension` by analogy (9.2 "REQUIRED for DHE
+   or ECDHE", this server does psk_dhe_ke only); no RFC text naming the alert for that case was read.
 
 Deviations and judgements (no change):
 

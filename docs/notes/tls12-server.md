@@ -160,6 +160,31 @@ rather than `==` (constant time is by construction, not measured). The mutation 
 ## Open points and owner decisions
 
 * `Server` is not generic (see Shape); say if `Server<A>` is wanted for symmetry with `tls12::Client<A>`.
-* No resumption or session tickets (row `resume::tls12_session_resumption` and the loopback row stay open).
+* Resumption lives in `src/tls12_server_resume.rs` (see the section below and `docs/notes/loopback.md`).
 * The scripted `tests/tls12_support::Server` stays as it is: it can produce deliberately malformed flights that the real server
   must not, which the client tests need; the real server is used by the loopback and `server_handshake` rows only.
+
+## Resumption and server_name (srvfix)
+
+Read through `rfc_read`: RFC 6066 section 3 (current, PROPOSED STANDARD; no verified errata on the section). `cite:` RFC 6066 §3
+"Server Name Indication", lines 292-412. What it says that this server relies on (paragraph 14): a server MUST NOT accept a
+request to resume if the server_name extension "contains a different name" and "proceeds with a full handshake"; paragraph 10:
+HostName is ASCII, A-labels for internationalized names, "DNS hostnames are case-insensitive", comparison algorithm in RFC 5890
+section 2.3.2.4.
+
+Implemented: the session id cache entry and the ticket plaintext (record version 2) both carry the name the session was
+created for (`Option<String>`, absent when the original hello had no server_name). `ServerHandshake::find_session` compares it
+with the resuming hello's name through `tls12_server_resume::server_names_match` (ASCII case-insensitive equality) and, on any
+difference, returns no session: a full handshake, never an alert, and the cached session stays for the right name. Both id and
+ticket paths go through the same check; a renewed ticket repeats the stored name.
+
+Not read / unverified: RFC 5890 section 2.3.2.4 (the comparison the RFC names); only ASCII case-folding is implemented, which is
+exact for ASCII A-labels. A session with a name and a hello without one (and the reverse) is refused; paragraph 14 only speaks
+of a "different name", so this is a deliberate stricter choice (a full handshake is always a safe answer), not an RFC
+requirement. Tickets issued before this change (record version 1) no longer open and fall back to a full handshake.
+
+Compatibility: `SessionCache12::insert` gained a final parameter `server_name: Option<&str>` and `Resumption12::issue` (crate
+private) gained the same. Callers that restore persisted sessions pass `None`; such sessions resume only for hellos without a
+server_name.
+
+Mutations (each one at a time, reverted): comparison disabled (`if false && ...`): `review12::server_does_not_resume_a_session_for_a_different_server_name` and `loopback::tls12_resumption_requires_the_same_server_name` fail; name not stored in the ticket (`None` passed to `issue`): `loopback::tls12_resumption_by_ticket` and the new loopback test fail; name not stored in the cache (`None` to `insert`): `tls12_resumption_by_session_id`, `tls12_a_failed_connection_makes_the_server_forget_the_session` and the new test fail.
