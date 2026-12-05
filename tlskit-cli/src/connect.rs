@@ -39,6 +39,7 @@ pub fn spec() -> Spec {
         Flag { name: "send-file", value: Some("PATH"), help: "send the contents of a file after the handshake" },
         Flag { name: "no-wait", value: None, help: "do not wait for a reply after sending" },
         Flag { name: "idle", value: Some("MS"), help: "after data arrived, stop waiting for more after MS milliseconds (default 1000)" },
+        Flag { name: "max-receive", value: Some("BYTES"), help: "stop and fail (exit 4) when the peer has sent more than BYTES of application data (default 268435456, 256 MiB)" },
         Flag { name: "session-file", value: Some("PATH"), help: "resume from, and store the new ticket in, this file (TLS 1.3 unless --max-version 1.2)" },
         Flag { name: "cert", value: Some("PEM"), help: "client certificate chain, leaf first (PEM), sent when the server requests one; needs --key" },
         Flag { name: "key", value: Some("PEM"), help: "private key of the client certificate (PKCS#8, PKCS#1 or SEC1 PEM, unencrypted); needs --cert" },
@@ -135,6 +136,10 @@ struct Ctx<'a> {
     extra: Vec<(&'static str, Json)>,
     wants_tickets: bool,
     connect_ms: f64,
+    /// The name the `server_name` extension carries (`None` for an IP literal).
+    sni: Option<String>,
+    /// `--max-receive`: the most application data the run accepts.
+    max_receive: u64,
     /// `--cert` and `--key`: the chain and the key text, turned into a credential for each connection.
     client_cert: Option<ClientCert>,
 }
@@ -173,6 +178,12 @@ fn load_client_cert(args: &Args) -> Result<Option<ClientCert>, Failure> {
     Ok(Some((chain, key_text)))
 }
 
+/// The default of `--max-receive`: 256 MiB of application data.
+pub const DEFAULT_MAX_RECEIVE: u64 = 256 << 20;
+
+/// The most data `--send-file` or stdin may supply: the payload is held in memory.
+pub const MAX_SEND: u64 = 64 << 20;
+
 fn ms(d: Duration) -> f64 {
     d.as_secs_f64() * 1000.0
 }
@@ -208,7 +219,15 @@ fn run_inner(args: &Args, out: &Out, extra: &mut Vec<(&'static str, Json)>) -> R
         return Err(Failure::usage("--send and --send-file exclude each other"));
     }
     // Validate the offer before touching the network.
-    settings.config().map_err(Failure::usage)?;
+    let sni = settings
+        .config()
+        .map_err(Failure::usage)?
+        .sni_name()
+        .map(str::to_owned);
+    let max_receive = args
+        .number("max-receive")
+        .map_err(|e| Failure::usage(e.0))?
+        .unwrap_or(DEFAULT_MAX_RECEIVE);
     let client_cert = load_client_cert(args)?;
     let payload = read_payload(args)?;
     let stored = match args.value("session-file") {
@@ -257,6 +276,8 @@ fn run_inner(args: &Args, out: &Out, extra: &mut Vec<(&'static str, Json)>) -> R
         extra: Vec::new(),
         wants_tickets: args.value("session-file").is_some(),
         connect_ms,
+        sni,
+        max_receive,
         client_cert,
     };
     out.info(&format!("tlskit connect {target}  (peer {addr})"));
@@ -282,17 +303,33 @@ fn read_payload(args: &Args) -> Result<Vec<u8>, Failure> {
         return Ok(t.as_bytes().to_vec());
     }
     if let Some(p) = args.value("send-file") {
-        return std::fs::read(p).map_err(|e| Failure::usage(format!("--send-file {p}: {e}")));
+        let file =
+            std::fs::File::open(p).map_err(|e| Failure::usage(format!("--send-file {p}: {e}")))?;
+        return read_capped(file, MAX_SEND, &format!("--send-file {p}")).map_err(Failure::usage);
     }
     let stdin = std::io::stdin();
     if stdin.is_terminal() {
         return Ok(Vec::new());
     }
+    read_capped(stdin.lock(), MAX_SEND, "stdin").map_err(Failure::usage)
+}
+
+/// Reads `from` to its end, refusing more than `limit` octets (one more is read to tell "exactly the limit" from
+/// "more"), so memory stays bounded whatever is piped in.
+///
+/// # Errors
+///
+/// The reader failed, or it holds more than `limit` octets.
+pub fn read_capped(from: impl Read, limit: u64, what: &str) -> Result<Vec<u8>, String> {
     let mut v = Vec::new();
-    stdin
-        .lock()
+    from.take(limit.saturating_add(1))
         .read_to_end(&mut v)
-        .map_err(|e| Failure::io(format!("reading stdin: {e}")))?;
+        .map_err(|e| format!("{what}: {e}"))?;
+    if v.len() as u64 > limit {
+        return Err(format!(
+            "{what} holds more than {limit} octets, the most one run sends"
+        ));
+    }
     Ok(v)
 }
 
@@ -360,6 +397,9 @@ fn print_chain_after_failure(ctx: &Ctx<'_>) {
     ]));
 }
 
+/// What the JSON says about 0-RTT: this tool never offers it (it is opt-in in the library and off by default).
+pub const EARLY_DATA: &str = "not_offered";
+
 fn report<E: View>(ctx: &mut Ctx<'_>, e: &E, hs_ms: f64) {
     let rec = ctx.rec.borrow().clone();
     let version = e.version().map(|v| match v {
@@ -426,6 +466,12 @@ fn report<E: View>(ctx: &mut Ctx<'_>, e: &E, hs_ms: f64) {
         "  alpn         {}",
         alpn.as_deref().unwrap_or("none")
     ));
+    ctx.out.info(&format!(
+        "  sni          {}",
+        ctx.sni.as_deref().unwrap_or("none (not sent)")
+    ));
+    ctx.out
+        .info("  early data   not offered (0-RTT is off in this tool)");
     ctx.out.info(&format!("  trust        {trust_text}"));
     if let Some(s) = e.client_scheme() {
         ctx.out.info(&format!(
@@ -486,6 +532,8 @@ fn report<E: View>(ctx: &mut Ctx<'_>, e: &E, hs_ms: f64) {
         ("ems", e.ems().map_or(Json::Null, Json::Bool)),
         ("resumed", Json::Bool(e.resumed())),
         ("alpn", Json::opt_str(alpn.clone())),
+        ("sni", Json::opt_str(ctx.sni.clone())),
+        ("early_data", Json::str(EARLY_DATA)),
         ("trust", Json::str(trust_json)),
         (
             "client_signature_scheme",
@@ -499,6 +547,13 @@ fn report<E: View>(ctx: &mut Ctx<'_>, e: &E, hs_ms: f64) {
     ctx.extra
         .push(("suite", Json::opt_str(suite.map(names::suite))));
     ctx.extra.push(("group", Json::opt_str(group)));
+    ctx.extra.push((
+        "signature_scheme",
+        Json::opt_str(rec.scheme.map(names::scheme)),
+    ));
+    ctx.extra.push(("alpn", Json::opt_str(alpn)));
+    ctx.extra.push(("sni", Json::opt_str(ctx.sni.clone())));
+    ctx.extra.push(("early_data", Json::str(EARLY_DATA)));
     ctx.extra.push(("resumed", Json::Bool(e.resumed())));
     ctx.extra.push(("trust", Json::str(trust_json)));
     ctx.extra.push(("certificates", chain_json(&rec.chain)));
@@ -543,8 +598,9 @@ fn exchange<E: View>(d: &mut TcpDriver<E>, ctx: &mut Ctx<'_>) -> Result<(), Fail
             }
             match d.next_event(left) {
                 Ok(tlskit::tls::Event::ApplicationData(b)) => {
-                    received += b.len() as u64;
-                    ctx.out.data(&b);
+                    if !deliver(ctx, &mut received, &b) {
+                        return Err(over_limit(ctx, 0, received));
+                    }
                 }
                 Ok(tlskit::tls::Event::PeerClosed) => {
                     peer_closed = true;
@@ -578,8 +634,9 @@ fn exchange<E: View>(d: &mut TcpDriver<E>, ctx: &mut Ctx<'_>) -> Result<(), Fail
             };
             match d.recv(t) {
                 Ok(Some(b)) => {
-                    received += b.len() as u64;
-                    ctx.out.data(&b);
+                    if !deliver(ctx, &mut received, &b) {
+                        return Err(over_limit(ctx, sent, received));
+                    }
                 }
                 Ok(None) => {
                     peer_closed = true;
@@ -597,8 +654,9 @@ fn exchange<E: View>(d: &mut TcpDriver<E>, ctx: &mut Ctx<'_>) -> Result<(), Fail
         let _ = d.close();
         // Collect the peer's close_notify if it comes promptly; nothing here is an error.
         while let Ok(Some(b)) = d.recv(Duration::from_millis(300)) {
-            received += b.len() as u64;
-            ctx.out.data(&b);
+            if !deliver(ctx, &mut received, &b) {
+                return Err(over_limit(ctx, sent, received));
+            }
         }
     }
     finish_counts(ctx, sent, received);
@@ -607,6 +665,24 @@ fn exchange<E: View>(d: &mut TcpDriver<E>, ctx: &mut Ctx<'_>) -> Result<(), Fail
         ("clean", Json::Bool(true)),
     ]));
     Ok(())
+}
+
+/// Writes what the peer sent, but no more than `--max-receive` octets in all; false once the limit was passed.
+fn deliver(ctx: &Ctx<'_>, received: &mut u64, b: &[u8]) -> bool {
+    let room = ctx.max_receive.saturating_sub(*received);
+    let take = usize::try_from(room).map_or(b.len(), |r| r.min(b.len()));
+    ctx.out.data(&b[..take]);
+    *received += take as u64;
+    take == b.len()
+}
+
+/// The failure for a peer that sent more than `--max-receive` (the connection is dropped, not closed politely).
+fn over_limit(ctx: &mut Ctx<'_>, sent: u64, received: u64) -> Failure {
+    finish_counts(ctx, sent, received);
+    Failure::io(format!(
+        "the peer sent more than --max-receive ({} octets); stopped reading",
+        ctx.max_receive
+    ))
 }
 
 fn finish_counts(ctx: &mut Ctx<'_>, sent: u64, received: u64) {

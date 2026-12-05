@@ -5,6 +5,11 @@ edition.workspace = true
 rust-version.workspace = true
 description = "Operating-system entropy, a monotonic clock and blocking TCP/UDP drivers for the sans-I/O tlskit engines."
 license.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["tls", "dtls", "tcp", "udp", "entropy"]
+categories = ["cryptography", "network-programming"]
+include = ["src/**/*", "README.md", "LICENSE"]
 publish.workspace = true
 
 [dependencies]

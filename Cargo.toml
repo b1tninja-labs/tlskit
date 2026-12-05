@@ -6,6 +6,12 @@ rust-version.workspace = true
 description = "A native, sans-I/O TLS and DTLS library: record layer and handshake engines with no I/O in the core, no third-party dependency."
 license.workspace = true
 readme = "README.md"
+repository.workspace = true
+keywords = ["tls", "dtls", "no-std", "sans-io", "cryptography"]
+categories = ["cryptography", "network-programming", "no-std"]
+# Only what a user of the crate needs: the source, the readme, the licence, and docs/usage.md (src/lib.rs includes it
+# for the doctests under cfg(doctest)). No tests, test data, notes or workflows; see docs/notes/packaging.md.
+include = ["src/**/*", "docs/usage.md", "README.md", "LICENSE"]
 publish.workspace = true # remove once the name is confirmed free: python names.py --crates tlskit
 
 [lints]
@@ -21,6 +27,7 @@ resolver = "2"
 edition = "2024"
 rust-version = "1.85"
 license = "Apache-2.0"
+repository = "https://github.com/b1tninja-labs/tlskit"
 publish = false
 
 # Shared by every member through `[lints] workspace = true`. The one exception is tlskit-io, which lists the same

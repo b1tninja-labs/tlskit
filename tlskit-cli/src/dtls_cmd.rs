@@ -124,7 +124,7 @@ pub fn listen_spec() -> Spec {
             Flag {
                 name: "key",
                 value: Some("PEM"),
-                help: "private key of the leaf - required",
+                help: "private key of the leaf (PKCS#8, PKCS#1 or SEC1 PEM file, unencrypted) - required",
             },
             Flag {
                 name: "bind",

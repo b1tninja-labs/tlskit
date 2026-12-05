@@ -26,3 +26,9 @@ pub mod spki;
 pub mod summary;
 
 pub use error::{Error, Result};
+
+/// Compiles the code blocks of `README.md` under `cargo test --doc`; not part of the library.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+#[allow(dead_code)]
+struct ReadmeDoctests;

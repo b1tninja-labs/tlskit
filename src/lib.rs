@@ -12,8 +12,22 @@
 //! an `Authenticator`. `tls13_server` and `tls12_server` are **test peers**, not hardened for internet exposure.
 //! DTLS 1.2: the client engine `dtls` (datagrams in and out, the caller's clock on every call, retransmission by
 //! deadline) over the DTLS record layer, handshake framing and reassembly, the cookie logic and the retransmission
-//! timer state machine; the DTLS server is not built. `ROADMAP.md` is the authority on every row; `docs/usage.md` shows how to drive
+//! timer state machine; `dtls_server` is a test-peer server. `ROADMAP.md` is the authority on every row; `docs/usage.md` shows how to drive
 //! a client, with examples that `cargo test` compiles and runs.
+//!
+//! # Model, minimum Rust version, evidence
+//!
+//! *Sans-I/O:* an engine owns no socket, clock or entropy source. The caller feeds it octets (`handle_input`), writes
+//! what it queued (`take_output`), reads its events (`poll_event`), passes the time where a call needs it and supplies
+//! the randomness through the `tls::Random` trait; the sibling crate `tlskit-io` does all three with `std`. *`no_std`:*
+//! this crate needs `alloc` only and has no dependency of any kind. *MSRV:* Rust 1.85 (edition 2024).
+//!
+//! *Evidence:* the RFC 8448 traces byte for byte, the published vectors of every primitive, tests against the
+//! specifications and against the crate's own client and server roles, and the conformance matrices of
+//! `docs/compliance` (RFC 9846, RFC 5246 and its updates, RFC 6347, RFC 9147), each row naming the test that would
+//! fail on a regression. There is **no third-party peer** in the test suite; one-off hand runs against OpenSSL,
+//! Python `ssl`, Schannel and curl are recorded in `docs/notes/interop.md` and show agreement, not conformance. The
+//! servers are test peers, not hardened for the internet; no third-party audit has been done.
 //!
 //! Also built, **off by default and never reached by accident**: a TLS 1.0 and TLS 1.1 client (`tls10`; RFC 8996 says
 //! both MUST NOT be used) for the one peer class that still speaks nothing newer, behind `tls::Config::legacy_tls`.
@@ -113,6 +127,12 @@ pub use error::{Alert, Error, Result};
 #[doc = include_str!("../docs/usage.md")]
 #[allow(dead_code)]
 struct UsageDoctests;
+
+/// Compiles and runs the code blocks of `README.md` under `cargo test --doc`; not part of the library.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+#[allow(dead_code)]
+struct ReadmeDoctests;
 
 /// The name of this crate, as Cargo knows it.
 #[must_use]

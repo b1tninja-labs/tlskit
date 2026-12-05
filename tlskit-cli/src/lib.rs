@@ -46,14 +46,14 @@ Usage: tlskit <command> [flags]
 
 Commands:
   connect HOST:PORT      TLS client: handshake report on stderr, data on stdin/stdout
-  listen PORT            TLS test-peer server (lab use only)
+  listen PORT            TLS test-peer server (lab use only; `serve` is the same command)
   dtls connect HOST:PORT DTLS 1.2 client over UDP
   dtls listen PORT       DTLS 1.2 test-peer server (lab use only)
   probe HOST:PORT        which versions, suites, groups and signature schemes a server accepts
   inspect FILE|-         decode a captured TLS or DTLS byte stream
   cert FILE              show a certificate (display only) and its fingerprints
 
-Every command takes long flags only (`--flag value` or `--flag=value`) and `--help`.
+Every command takes long flags only (`--flag value` or `--flag=value`) and `--help`; `tlskit help <command>` prints the same.
 Exit codes: 0 ok, 1 handshake or peer failure, 2 usage, 3 trust failure, 4 I/O or timeout, 5 closed without close_notify.
 Trust: no trust store exists yet; pin a server with --pin, or use --insecure in a lab.
 ";
@@ -63,10 +63,75 @@ fn usage(msg: &str) -> i32 {
     exit::USAGE
 }
 
+/// Worked examples shown after the flags of `help <command>` and `<command> --help`.
+fn examples(name: &str) -> &'static [&'static str] {
+    match name {
+        "connect" => &[
+            "tlskit connect example.org:443 --pin spki-sha256:<hex>",
+            "tlskit connect 10.0.0.5:4433 --insecure --send 'GET / HTTP/1.0\\r\\n\\r\\n'",
+            "tlskit connect lab:4433 --pin sha256:<hex> --json",
+            "tlskit connect lab:4433 --pin sha256:<hex> --cert client.pem --key client.key",
+        ],
+        "listen" => &[
+            "tlskit listen 4433 --cert chain.pem --key key.pem --reply hello",
+            "tlskit serve 4433 --cert chain.pem --key key.pem --once --json",
+        ],
+        "probe" => &[
+            "tlskit probe lab:4433",
+            "tlskit probe lab:4433 --json --concurrency 4",
+        ],
+        "inspect" => &[
+            "tlskit inspect capture.hex",
+            "tlskit inspect datagrams.bin --dtls",
+        ],
+        "cert" => &["tlskit cert chain.pem", "tlskit cert server.der --json"],
+        "dtls connect" => &["tlskit dtls connect lab:4444 --insecure --mtu 600 --send ping"],
+        "dtls listen" => &["tlskit dtls listen 4444 --cert chain.pem --key key.pem --mtu 600"],
+        _ => &[],
+    }
+}
+
+/// The text of `<command> --help`: the usage and the flags, then the exit codes and the examples.
+fn full_help(spec: &Spec) -> String {
+    let mut s = help_text(spec);
+    s.push_str("\nExit codes: 0 ok, 1 handshake or peer failure, 2 usage, 3 trust failure, 4 I/O or timeout, 5 closed without close_notify.\n");
+    let ex = examples(spec.name);
+    if !ex.is_empty() {
+        s.push_str("\nExamples:\n");
+        for l in ex {
+            s.push_str("  ");
+            s.push_str(l);
+            s.push('\n');
+        }
+    }
+    s
+}
+
+/// `tlskit help [command]`.
+fn help_for(words: &[String]) -> i32 {
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    let spec = match words.as_slice() {
+        [] | ["dtls"] => {
+            print!("{TOP_HELP}");
+            return exit::OK;
+        }
+        ["connect"] => connect::spec(),
+        ["listen" | "serve"] => listen::spec(),
+        ["probe"] => probe::spec(),
+        ["inspect"] => inspect::spec(),
+        ["cert"] => inspect::cert_spec(),
+        ["dtls", "connect"] => dtls_cmd::connect_spec(),
+        ["dtls", "listen"] => dtls_cmd::listen_spec(),
+        other => return usage(&format!("`help {}` is not a command", other.join(" "))),
+    };
+    print!("{}", full_help(&spec));
+    exit::OK
+}
+
 fn with_spec(spec: &Spec, rest: &[String], f: impl FnOnce(&args::Args) -> i32) -> i32 {
     match parse(spec, rest) {
         Ok(Parsed::Help) => {
-            print!("{}", help_text(spec));
+            print!("{}", full_help(spec));
             exit::OK
         }
         Ok(Parsed::Args(a)) => f(&a),
@@ -98,7 +163,8 @@ pub fn run(argv: &[String]) -> i32 {
     };
     let rest = &argv[1..];
     match cmd.as_str() {
-        "--help" | "help" | "-h" => {
+        "help" => help_for(rest),
+        "--help" | "-h" => {
             print!("{TOP_HELP}");
             exit::OK
         }
@@ -107,7 +173,7 @@ pub fn run(argv: &[String]) -> i32 {
             exit::OK
         }
         "connect" => with_spec(&connect::spec(), rest, connect::run),
-        "listen" => with_spec(&listen::spec(), rest, listen::run),
+        "listen" | "serve" => with_spec(&listen::spec(), rest, listen::run),
         "probe" => with_spec(&probe::spec(), rest, probe::run),
         "inspect" => with_spec(&inspect::spec(), rest, inspect::run),
         "cert" => with_spec(&inspect::cert_spec(), rest, inspect::run_cert),

@@ -5,6 +5,11 @@ edition.workspace = true
 rust-version.workspace = true
 description = "The tlskit command line: connect, listen, dtls, probe, inspect, cert. std only, no argument-parsing crate."
 license.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["tls", "dtls", "cli", "handshake", "diagnostics"]
+categories = ["command-line-utilities", "network-programming", "cryptography"]
+include = ["src/**/*", "README.md", "LICENSE"]
 publish.workspace = true
 
 # First-party path dependencies only (tests/smoke.rs enforces it): the core, the I/O drivers and the DER tools.

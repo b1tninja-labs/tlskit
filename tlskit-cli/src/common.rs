@@ -618,6 +618,25 @@ pub fn chain_json(chain: &[Vec<u8>]) -> Json {
                     ("issuer", Json::opt_str(s.map(|s| s.issuer.clone()))),
                     ("not_before", Json::opt_str(s.map(|s| s.not_before.clone()))),
                     ("not_after", Json::opt_str(s.map(|s| s.not_after.clone()))),
+                    ("serial", Json::opt_str(s.map(|s| s.serial_hex.clone()))),
+                    ("public_key", Json::opt_str(s.map(|s| s.public_key.clone()))),
+                    (
+                        "sans",
+                        Json::Arr(
+                            s.map(|s| {
+                                s.san
+                                    .iter()
+                                    .map(|e| match e {
+                                        tlskit_pki::summary::SanEntry::Dns(d) => Json::str(d),
+                                        tlskit_pki::summary::SanEntry::Ip(i) => {
+                                            Json::str(i.to_string())
+                                        }
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                        ),
+                    ),
                     ("display_only", Json::Bool(true)),
                 ])
             })

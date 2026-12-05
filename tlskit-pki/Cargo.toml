@@ -3,8 +3,13 @@ name = "tlskit-pki"
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
-description = "The tlskit adapter over the first-party pemkit and x509kit: private keys into tlskit's key types, certificate keys into sigverify material, SHA-256 pins, a display-only certificate summary. Not a validator."
+description = "The tlskit adapter over pemkit and x509kit: private keys, certificate keys, SHA-256 pins and a display-only certificate summary. Not a validator."
 license.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["tls", "x509", "pem", "certificate", "pinning"]
+categories = ["cryptography", "parser-implementations"]
+include = ["src/**/*", "README.md", "LICENSE"]
 publish.workspace = true
 
 # First-party sibling path dependencies only, no crates.io dependency of any kind: `tlskit` is the core of this
