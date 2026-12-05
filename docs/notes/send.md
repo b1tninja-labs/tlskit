@@ -117,7 +117,17 @@ through `tests/cache_support::{cache12, ledger13}` (`review12` too).
   handles of one `LockedCache12`; the caller sees all four through `lock()`; a poisoned lock still serves.
 * Unit tests in `tls12_server_resume` and `tls13_server_resume` keep their eviction, replace and "a handle shares the state"
   checks over a test `Mutex`; the ledger's now also checks that a second `spend` of the same identity is refused.
-* Mutations (one at a time, each reverted; results below).
+* Mutations (one at a time, 2026-12-05, each reverted; "killed" means the named test failed):
+  1. `LedgerState::spend` does not record the ticket: killed by the unit test `the_ledger_remembers_in_order_and_forgets_the_oldest`,
+     `loopback::tls13_a_ticket_resumes_once_across_threads` and `loopback::tls13_client_server_loopback`.
+  2. `LedgerState::spend` without its "already spent" check (always true): killed by the unit test above.
+  3. `Resumption13::accept` ignores the result of `spend` (the check-then-spend race): killed by
+     `loopback::tls13_a_ticket_resumes_once_across_threads` in 6 of 6 runs (both connections resume); the sequential
+     tests do not see it, because `open_ticket`'s early `is_spent` still refuses a ticket spent earlier.
+  4. `Resumption12::fresh` always true (expiry ignored for cached sessions and tickets): killed by the unit test
+     `a_ticket_round_trips_and_expires` and `loopback::tls12_resumption_falls_back_to_a_full_handshake`.
+  5. `SessionCache12::remove` does nothing (a failed connection's id stays resumable): killed by
+     `loopback::tls12_a_failed_connection_makes_the_server_forget_the_session`.
 
 ### Not checked
 
