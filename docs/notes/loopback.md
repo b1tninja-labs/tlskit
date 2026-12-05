@@ -112,3 +112,9 @@ record version 2 and carries the name. Resumption by id or ticket for a differen
 read; see `docs/notes/tls12-server.md`). The loopback test `tls12_resumption_requires_the_same_server_name` relabels the stored
 client session (the crate's client itself offers a session only to the name it was made for) so that the server is offered a
 different name, by id and by ticket, and a case-different spelling of the name still resumes.
+
+## TLS 1.3 server and PSK hellos (srvfix)
+
+The resuming server accepts a psk_dhe_ke ClientHello that has `pre_shared_key` and no `signature_algorithms` (RFC 9846 9.2) and
+refuses it with `missing_extension` when the PSK is not accepted; see `docs/notes/tls13-server.md`. The loopback clients always
+send signature_algorithms (the crate's client requires it in its configuration); the review13 test rewrites a hello instead.

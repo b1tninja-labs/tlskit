@@ -80,3 +80,17 @@ were killed; none survived.
 | 45 | sni allow list ignored | 1 | `alpn_and_server_name` |
 | 46 | require sni ignored | 1 | `alpn_and_server_name` |
 | 47 | signer error as is | 1 | `a_signer_that_fails_ends_the_handshake_with_internal_error` |
+
+## PSK hellos without signature_algorithms (srvfix)
+
+Read through `rfc_read`: RFC 9846 section 9.2 (current; `cite:` RFC 9846 §9.2 "Mandatory-to-Implement Extensions", lines 4552-4613:
+a ClientHello without `pre_shared_key` MUST contain signature_algorithms and supported_groups; supported_groups and key_share go
+together; a non-conforming hello is `missing_extension`) and section 4.3.3 (lines 1799-1967: clients that want certificate
+authentication MUST send signature_algorithms; a server authenticating via a certificate without it MUST abort with
+`missing_extension`). `Hello.sigalgs` is now `Option<Vec<u16>>`. The certificate-path check (`require_signature_algorithms`)
+runs after the PSK decision: not before, so a valid ticket resumes whatever the hello's signature_algorithms say, and not for the
+first hello of a retry (the second decides). A PSK that is not accepted (unknown key, resumption off, spent ledger entry, no
+psk_dhe_ke) with no signature_algorithms is `missing_extension`.
+
+Mutations: `parse_hello` requiring sig/groups unconditionally again fails the positive half; `require_signature_algorithms`
+accepting an absent extension fails the refusal half (`key 10 resume true`, a ticket the server cannot open).
