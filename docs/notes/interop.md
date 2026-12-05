@@ -194,3 +194,6 @@ beside `pre_shared_key`, so this is a peer's behaviour, not a conformance findin
 on the wire). Test: `tls_facade::resumption_is_off_by_default_and_a_store_alone_enables_nothing` (mutation: removing the push in
 `Client::combined_extensions` fails it). The plain `tls13::Client` default hello is unchanged (its tests pin a hello without the
 extension); a caller of the engine directly adds `ClientExtension::PskKeyExchangeModes(vec![1])` to `Config::extensions`.
+
+Confirmed 2026-12-05 by the rdpkit session against the real Windows Server 2025 guest: `tools/rdpconnect` built on this change, with its own resumption
+workaround switched off, reached the Active state (TLS 1.3, suite 0x1302, CredSSP v6, no errors, the desktop drawn at 1024x768).
