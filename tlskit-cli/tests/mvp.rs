@@ -179,6 +179,7 @@ fn help_of_a_command_is_its_dash_dash_help_with_exit_codes_and_examples() {
         assert!(a.stdout.contains("\nExamples:\n  tlskit "), "{words:?}");
         assert!(a.stderr.is_empty(), "{words:?}: {}", a.stderr);
     }
+    assert!(run(&["help", "listen"], None).stdout.contains("  tlskit serve 4433 "));
     let r = run(&["help", "nonsense"], None);
     assert_eq!(r.code, 2);
     assert!(
