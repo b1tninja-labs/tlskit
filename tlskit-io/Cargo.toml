@@ -13,7 +13,7 @@ include = ["/src/**/*", "/README.md", "/LICENSE"]
 publish.workspace = true
 
 [dependencies]
-tlskit = { path = ".." }
+tlskit = { version = "0.1.0", path = ".." }
 
 # The same tables as `[workspace.lints]`, except `unsafe_code`: `deny` here so the single module `os` (the OS entropy
 # source) can carry `#[allow(unsafe_code)]`. tests/smoke.rs keeps the two in step and keeps `unsafe` inside os.rs.

@@ -87,3 +87,18 @@ way when they are next edited.
 Every sibling repository needs its own `release.yml` and its own trusted-publisher entries, and the order is the one in
 `docs/notes/packaging.md`: `berkit`, then `pemkit` and `x509kit`, then this repository's four packages, then the extras
 (detached packages that this workflow does not publish).
+
+## Exact commands (prepared 2026-12-05, not run)
+
+State: every member dependency carries `version = "0.1.0"` beside its `path` (`tests/smoke.rs` accepts exactly a plain `X.Y.Z`
+beside a `path`, nothing else); `publish = false` (workspace) is still set and is removed in separate commits, per crate,
+only when that crate's turn comes.
+
+Today `cargo package -p tlskit` passes (it has no dependencies); `tlskit-io`, `tlskit-pki` and `tlskit-cli` fail only because
+`tlskit` (and, for `tlskit-pki`, `pemkit` and `x509kit`) are not on crates.io yet.
+
+1. `tlskit`: remove `publish = false` for the core (the member must stop inheriting `publish.workspace`), commit, push, then
+   `cargo package -p tlskit` and `cargo publish -p tlskit`.
+2. `tlskit-io`: after `tlskit` is indexed: `cargo package -p tlskit-io`, `cargo publish -p tlskit-io`.
+3. `tlskit-pki`: after `tlskit`, `pemkit` and `x509kit` are indexed: `cargo package -p tlskit-pki`, `cargo publish -p tlskit-pki`.
+4. `tlskit-cli`: after the three above: `cargo package -p tlskit-cli`, `cargo publish -p tlskit-cli`.

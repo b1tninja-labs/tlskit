@@ -14,9 +14,9 @@ publish.workspace = true
 
 # First-party path dependencies only (tests/smoke.rs enforces it): the core, the I/O drivers and the DER tools.
 [dependencies]
-tlskit = { path = ".." }
-tlskit-io = { path = "../tlskit-io" }
-tlskit-pki = { path = "../tlskit-pki" }
+tlskit = { version = "0.1.0", path = ".." }
+tlskit-io = { version = "0.1.0", path = "../tlskit-io" }
+tlskit-pki = { version = "0.1.0", path = "../tlskit-pki" }
 
 [lints]
 workspace = true

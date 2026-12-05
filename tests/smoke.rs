@@ -52,10 +52,26 @@ const CI_CHECKOUTS: [&str; 3] = ["berkit", "pemkit", "x509kit"];
 /// `tag`, `rev`, `package`, `workspace`; the entry's name is that member's package name. Anything else fails: a
 /// crates.io or git dependency, a `[dependencies.foo]` table, a dotted key, a `[workspace.dependencies]` table.
 /// `members` are the package names allowed as dependencies.
+/// Whether the inline table `value` carries `version = "X.Y.Z"` (digits and dots only).
+fn plain_version(value: &str) -> bool {
+    value
+        .split("version")
+        .nth(1)
+        .and_then(|r| r.trim_start().strip_prefix('='))
+        .and_then(|r| r.trim_start().strip_prefix('"'))
+        .and_then(|r| r.split('"').next())
+        .is_some_and(|v| {
+            let parts: Vec<&str> = v.split('.').collect();
+            parts.len() == 3
+                && parts
+                    .iter()
+                    .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+        })
+}
+
 fn member_dependency_offenders(manifest: &str, members: &[&str]) -> Vec<String> {
     const KINDS: [&str; 3] = ["dependencies", "dev-dependencies", "build-dependencies"];
-    const FORBIDDEN: [&str; 8] = [
-        "version",
+    const FORBIDDEN: [&str; 7] = [
         "git",
         "registry",
         "branch",
@@ -101,8 +117,12 @@ fn member_dependency_offenders(manifest: &str, members: &[&str]) -> Vec<String> 
                         .collect()
                 })
                 .unwrap_or_default();
+            // A `version` beside the `path` is what crates.io needs of a published crate (cargo uses the path locally);
+            // it must be a plain `X.Y.Z` requirement on a first-party package, never a range or a registry choice.
+            let version_ok = !keys.contains(&"version") || plain_version(value);
             let ok = members.contains(&key)
                 && keys.contains(&"path")
+                && version_ok
                 && !keys.iter().any(|k| FORBIDDEN.contains(k));
             if !ok {
                 found.push(line.to_owned());
@@ -273,7 +293,7 @@ workspace=true"
 #[test]
 fn member_dependency_scan_sees_every_spelling() {
     let members = ["tlskit", "tlskit-io"];
-    let good = "[package]\nname = \"x\"\n[dependencies]\ntlskit = { path = \"..\" }\n[dev-dependencies]\ntlskit-io = { path = \"../tlskit-io\" }\n[lints]\nworkspace = true\n";
+    let good = "[package]\nname = \"x\"\n[dependencies]\ntlskit = { path = \"..\" }\n[dev-dependencies]\ntlskit-io = { version = \"0.1.0\", path = \"../tlskit-io\" }\n[lints]\nworkspace = true\n";
     assert_eq!(
         member_dependency_offenders(good, &members),
         Vec::<String>::new()
@@ -282,6 +302,9 @@ fn member_dependency_scan_sees_every_spelling() {
         "[dependencies]\nserde = \"1\"",
         "[dependencies]\nserde = { version = \"1\" }",
         "[dependencies]\ntlskit = { path = \"..\", version = \"0.1\" }",
+        "[dependencies]\ntlskit = { path = \"..\", version = \">=0.1.0\" }",
+        "[dependencies]\ntlskit = { path = \"..\", version = \"0.1.0\", registry = \"x\" }",
+        "[dependencies]\ntlskit = { version = \"0.1.0\" }",
         "[dependencies]\ntlskit = { git = \"https://x\" }",
         "[dependencies]\ntlskit = \"0.1\"",
         "[dependencies]\nrand = { path = \"../rand\" }",

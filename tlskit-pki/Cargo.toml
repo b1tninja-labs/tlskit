@@ -18,9 +18,9 @@ publish.workspace = true
 # one (each of them needs `berkit` checked out beside it, but this crate does not name it); the portfolio convention,
 # see docs/notes/tlskit-pki.md and docs/notes/workspace.md.
 [dependencies]
-tlskit = { path = ".." }
-pemkit = { path = "../../pemkit" }
-x509kit = { path = "../../x509kit" }
+tlskit = { version = "0.1.0", path = ".." }
+pemkit = { version = "0.1.0", path = "../../pemkit" }
+x509kit = { version = "0.1.0", path = "../../x509kit" }
 
 [lints]
 workspace = true
