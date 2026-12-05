@@ -78,6 +78,7 @@ kept in step with the directory:
 - `audit-ec.md`: the mutation audit of the EC modules (`x25519`, `p256`, `p384`, `ecdsa`; `tests/audit_ec.rs`).
 - `audit-hash.md`: the mutation audit of `hash`, `sha1`, `sha2`, `hmac`, `hkdf`, `prf` and `ct` (`tests/audit_hash.rs`).
 - `audit-rsa.md`: the audit of `rsa` and `bignum` against RFC 8017 and the mutation results (`tests/audit_rsa.rs`).
+- `audit-tls12.md`: the mutation audit of the TLS 1.2 engines (`tls12`, `tls12_msg`, `tls12_events`, `tls12_cbc`, `tls12_resume`, `tls12_server`, `tls12_server_resume`; `tests/audit_tls12.rs`).
 - `c2sp-survey.md`: research on C2SP material that could be added to `primarysource`; no code.
 - `cbc12.md`: the TLS 1.2 CBC-HMAC suites in the client (`tls12`, `tests/tls12_cbc.rs`).
 - `cli.md`: the `tlskit` command line: design, flags, trust, exit codes, JSON, key log, session file, the core accessors it needed, the manual interop runs (`tlskit-cli/`).
