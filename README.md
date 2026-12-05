@@ -36,7 +36,7 @@ summarises it; if they disagree, the matrix is right.
   `auth`.
 
 **Not provided, by design:** X.509 (certificate parsing and validation belong to the caller's `Authenticator`), I/O,
-randomness, a clock, 0-RTT, renegotiation, TLS 1.0 and 1.1, DTLS 1.0 and 1.3. Interoperability was checked once, by hand, on loopback against OpenSSL 3.5, Python's ssl, Windows Schannel (.NET `SslStream`) and curl (`docs/notes/interop.md`); that harness is not part of the test suite, which still tests against the specifications and against itself.
+randomness, a clock, renegotiation, TLS 1.0 and 1.1, DTLS 1.0 and 1.3 (0-RTT early data and externally provisioned PSKs are built and off unless the caller opts in, `docs/notes/psk-early.md`). Interoperability was checked once, by hand, on loopback against OpenSSL 3.5, Python's ssl, Windows Schannel (.NET `SslStream`) and curl (`docs/notes/interop.md`); that harness is not part of the test suite, which still tests against the specifications and against itself.
 
 `docs/usage.md` shows how to drive a client, with examples that `cargo test` compiles and runs. `PLAN.md` holds the
 design and the ladder, `docs/layout.md` the module map and the notes list, `docs/integration.md` what `rdpkit` asks of

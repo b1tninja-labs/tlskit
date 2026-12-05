@@ -137,3 +137,11 @@ C ChaCha20-Poly1305, epoch 4, a two-octet connection ID, 16-bit number 4660; D, 
 header with each other. The crate's record bytes equal the oracle's, octet for octet, for A to C. These are an independent second computation by the
 same author, not an interoperating implementation (AGENTS.md invariant 10): they would not catch a misreading shared by both. The one reading the RFC leaves open
 (the byte order of the ChaCha20 counter in section 4.2.3) is settled by RFC 9001 section 5.4.4 and by OpenSSL's own definition of the `enc -chacha20` IV.
+## External PSKs and 0-RTT (2026-12-05)
+
+No value in `tests/psk_early.rs` is an oracle: RFC 9257 and RFC 9258 publish no vector for an external PSK handshake, so the
+external binder, the zero input of `psk_ke` and the early secrets are recomputed in the test from the RFC 9846 formulas with the
+independent `Alg` of `tests/common/tls13_peer.rs` (HMAC and HKDF over the crate's own hashes, not `resume`), and the 0-RTT path is
+checked byte for byte against RFC 8448 section 4 in `tests/traces.rs` (`tests/common/rfc8448_resumption.rs` gained the early
+secrets and the records of that section, transcribed from the RFC text read through `rfc_read` on 2026-12-05). OpenSSL 3.5.6 was run
+once as a peer (`docs/notes/interop.md`): no captured byte is stored anywhere.

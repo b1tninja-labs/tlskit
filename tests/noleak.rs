@@ -838,6 +838,61 @@ const INVENTORY: &[(&str, &str, Class, &str)] = &[
     ),
     (
         "resume.rs",
+        "EarlyDataParams",
+        Class::Public,
+        "what 0-RTT with a PSK may use: a size, a suite code point and an ALPN protocol name",
+    ),
+    (
+        "resume.rs",
+        "EarlyDataSecrets",
+        Class::Secret,
+        "client_early_traffic_secret and early_exporter_secret",
+    ),
+    (
+        "resume.rs",
+        "ExternalPsk",
+        Class::Secret,
+        "an external PSK and its identity",
+    ),
+    (
+        "resume.rs",
+        "MemoryPskStore",
+        Class::Secret,
+        "external PSKs",
+    ),
+    ("resume.rs", "PskKind", Class::Public, "a label choice"),
+    (
+        "tls13_resume.rs",
+        "PskConfig",
+        Class::Secret,
+        "external PSKs to offer",
+    ),
+    (
+        "tls13_server_resume.rs",
+        "ExternalPskConfig",
+        Class::Secret,
+        "the caller's store of external PSKs",
+    ),
+    (
+        "tls13_server_resume.rs",
+        "ReplayDefence",
+        Class::Public,
+        "a choice, and the caller's anti-replay store",
+    ),
+    (
+        "tls13_server_resume.rs",
+        "ReplayQuery",
+        Class::Public,
+        "a validated binder and an identity, both of which the client sent in the clear",
+    ),
+    (
+        "tls13_server_resume.rs",
+        "ReplayState",
+        Class::Public,
+        "validated binders of ClientHellos (public on the wire); Debug shows counts",
+    ),
+    (
+        "resume.rs",
         "MemorySessionStore",
         Class::Secret,
         "tickets and sessions",
@@ -1421,6 +1476,50 @@ fn resumption(cov: &mut Coverage) {
     cov.hit("resume.rs", "Ticket13");
     assert_debug_clean("resume::Secret", &Secret::new(psk.clone()), &marks);
     cov.hit("resume.rs", "Secret");
+
+    // External PSKs, the early data secrets and the offer configuration (RFC 9846 sections 4.3.11 and 7.1).
+    {
+        use tlskit::resume::{EarlyDataParams, ExternalPsk, MemoryPskStore, early_data_secrets};
+        use tlskit::sha2::Sha256;
+        use tlskit::tls13::PskConfig;
+        let ext_secret = marked(60, 32);
+        let ext_id = marked(61, 20);
+        let ext = ExternalPsk::new(&ext_id, &ext_secret, KdfHash::Sha256).unwrap();
+        let emarks: Marks = vec![
+            ("external secret", &ext_secret),
+            ("external identity", &ext_id),
+        ];
+        assert_debug_clean("ExternalPsk", &ext, &emarks);
+        cov.hit("resume.rs", "ExternalPsk");
+        let params = EarlyDataParams {
+            max_early_data_size: 10,
+            suite: 0x1301,
+            alpn: None,
+        };
+        assert_debug_clean("EarlyDataParams", &params, &emarks);
+        cov.hit("resume.rs", "EarlyDataParams");
+        let mut ext_store = MemoryPskStore::new();
+        ext_store.insert(ext.clone());
+        assert_debug_clean("MemoryPskStore", &ext_store, &emarks);
+        cov.hit("resume.rs", "MemoryPskStore");
+        let es = early_data_secrets::<Sha256>(&ext_secret, b"a ClientHello").unwrap();
+        let early_marks: Marks = vec![
+            (
+                "early traffic secret",
+                es.client_early_traffic_secret.as_bytes(),
+            ),
+            ("early exporter secret", es.early_exporter_secret.as_bytes()),
+            ("external secret", &ext_secret),
+        ];
+        assert_debug_clean("EarlyDataSecrets", &es, &early_marks);
+        cov.hit("resume.rs", "EarlyDataSecrets");
+        let pc = PskConfig {
+            external: vec![ext],
+            ..PskConfig::default()
+        };
+        assert_debug_clean("PskConfig", &pc, &emarks);
+        cov.hit("tls13_resume.rs", "PskConfig");
+    }
 
     // TLS 1.2 ticket and session.
     let t12_bytes = marked(23, 30);
@@ -2335,6 +2434,23 @@ const WIPES: &[(&str, &str, Wipe)] = &[
         "tls13_server_resume.rs",
         "Resumption13",
         Via("tls13_server_resume.rs", "TicketKey"),
+    ),
+    ("resume.rs", "EarlyDataSecrets", Via("resume.rs", "Secret")),
+    ("resume.rs", "ExternalPsk", Via("resume.rs", "Secret")),
+    (
+        "resume.rs",
+        "MemoryPskStore",
+        ViaGeneric("resume.rs", "ExternalPsk"),
+    ),
+    (
+        "tls13_resume.rs",
+        "PskConfig",
+        ViaGeneric("resume.rs", "ExternalPsk"),
+    ),
+    (
+        "tls13_server_resume.rs",
+        "ExternalPskConfig",
+        No("the store is the caller's, and it wipes the external PSKs it owns"),
     ),
     (
         "tls12_server_resume.rs",
@@ -3717,6 +3833,29 @@ fn server_side_resumption(cov: &mut Coverage) {
     let state = tlskit::tls13_server_resume::LedgerState::new(4);
     assert_debug_clean("LedgerState", &state, &marks);
     cov.hit("tls13_server_resume.rs", "LedgerState");
+    // External PSKs and the 0-RTT policy of the server.
+    {
+        use tlskit::resume::{ExternalPsk, KdfHash, MemoryPskStore};
+        use tlskit::tls13_server_resume::{
+            EarlyDataPolicy, ExternalPskConfig, ReplayDefence, ReplayState,
+        };
+        let secret = marked(62, 32);
+        let id = marked(63, 16);
+        let mut store = MemoryPskStore::new();
+        store.insert(ExternalPsk::new(&id, &secret, KdfHash::Sha256).unwrap());
+        let emarks: Marks = vec![("external secret", &secret), ("external identity", &id)];
+        let cfg = ExternalPskConfig::new(Box::new(store));
+        assert_debug_clean("ExternalPskConfig", &cfg, &emarks);
+        cov.hit("tls13_server_resume.rs", "ExternalPskConfig");
+        let policy = EarlyDataPolicy::new(
+            100,
+            ReplayDefence::ClientHelloRecording(Box::new(ReplayState::new(1000, 4, 0))),
+        );
+        assert_debug_clean("EarlyDataPolicy", &policy, &emarks);
+        let rs = ReplayState::new(1000, 4, 0);
+        assert_debug_clean("ReplayState", &rs, &emarks);
+        cov.hit("tls13_server_resume.rs", "ReplayState");
+    }
 
     let cache = cache_support::cache12(4);
     cache.insert(&[7u8; 32], &master, 0xc02b, true, 1, None);

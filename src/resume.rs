@@ -6,8 +6,11 @@
 //! TLS 1.2: [`Session12`] and [`Ticket12`] with the abbreviated-handshake rules, including the extended main secret
 //! rule (RFC 7627 section 5.3, obsoleted by RFC 9846 which renames the extension but restates no resumption text).
 //!
-//! 0-RTT is never used by this crate (decision D5): no early traffic secret is derived here, and the
-//! `early_data` extension of a ticket is framed but ignored.
+//! Externally provisioned PSKs ([`ExternalPsk`], a caller-supplied [`PskStore`], the `ext binder` label of
+//! [`PskKind::External`]) and the secrets of 0-RTT ([`early_data_secrets`], the `max_early_data_size` and ALPN a
+//! [`Ticket13`] carries) are here too; the engines that use them are [`crate::tls13`] and [`crate::tls13_server`]
+//! (RFC 9846 sections 4.3.10, 4.3.11, 7.1 and 8; `docs/notes/psk-early.md`). 0-RTT is off unless the caller asks
+//! for it (decision D23, which lifted D5).
 //!
 //! The crate has no clock and no randomness. Every time is a caller-supplied count of milliseconds on one
 //! monotonic clock of the caller's choosing, and a [`SessionStore`] is a trait the caller implements;
@@ -158,19 +161,101 @@ fn early_secret<H: Hash>(psk: &[u8]) -> Digest {
     hkdf::extract::<H>(&zeros[..H::OUTPUT_LEN], psk)
 }
 
+/// Which kind of PSK a binder is computed for. The label of the binder key differs, "so that one kind of PSK cannot
+/// be substituted for the other" (RFC 9846 section 7.1: `res binder` for the resumption secret of a previous
+/// handshake, `ext binder` for a PSK provisioned outside TLS).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PskKind {
+    /// A PSK derived from a `resumption_secret` (a ticket): the label `res binder`.
+    Resumption,
+    /// An externally provisioned PSK: the label `ext binder`.
+    External,
+}
+
+impl PskKind {
+    /// The `Derive-Secret` label of the binder key.
+    #[must_use]
+    pub const fn binder_label(self) -> &'static [u8] {
+        match self {
+            Self::Resumption => b"res binder",
+            Self::External => b"ext binder",
+        }
+    }
+}
+
+/// The binder key of a PSK of `kind`: `Derive-Secret(Early Secret, "res binder" | "ext binder", "")`
+/// (RFC 9846 section 7.1, figure 5).
+///
+/// # Errors
+///
+/// [`Error::Invalid`] when `psk` is empty, or when `kind` is [`PskKind::Resumption`] and `psk` is not `H::OUTPUT_LEN`
+/// octets (a PSK from [`resumption_psk`] always is; an external PSK may be of any length).
+pub fn binder_key<H: Hash>(kind: PskKind, psk: &[u8]) -> Result<Secret> {
+    if psk.is_empty() {
+        return Err(Error::Invalid("PSK is empty"));
+    }
+    if kind == PskKind::Resumption && psk.len() != H::OUTPUT_LEN {
+        return Err(Error::Invalid("PSK is not Hash.length octets"));
+    }
+    // `Digest` overwrites itself on drop, so the Early Secret does not outlive this call.
+    let early = early_secret::<H>(psk);
+    let key = hkdf::derive_secret_from_messages::<H>(early.as_bytes(), kind.binder_label(), b"")?;
+    Ok(Secret(key.as_bytes().to_vec()))
+}
+
 /// The binder key of a resumption PSK: `Derive-Secret(Early Secret, "res binder", "")` (RFC 9846 section 7.1).
 ///
 /// # Errors
 ///
 /// [`Error::Invalid`] when `psk` is not `H::OUTPUT_LEN` octets (a PSK from [`resumption_psk`] always is).
 pub fn resumption_binder_key<H: Hash>(psk: &[u8]) -> Result<Secret> {
-    if psk.len() != H::OUTPUT_LEN {
-        return Err(Error::Invalid("PSK is not Hash.length octets"));
+    binder_key::<H>(PskKind::Resumption, psk)
+}
+
+/// The binder key of an externally provisioned PSK: `Derive-Secret(Early Secret, "ext binder", "")`
+/// (RFC 9846 section 7.1).
+///
+/// # Errors
+///
+/// [`Error::Invalid`] when `psk` is empty.
+pub fn external_binder_key<H: Hash>(psk: &[u8]) -> Result<Secret> {
+    binder_key::<H>(PskKind::External, psk)
+}
+
+/// The two secrets a `ClientHello` that offers early data fixes (RFC 9846 section 7.1, figure 5), both derived from the
+/// Early Secret of the first PSK over `ClientHello` (the whole message, binders included).
+///
+/// Redacted by `Debug` and overwritten on drop (the [`Secret`] type).
+#[derive(Debug)]
+pub struct EarlyDataSecrets {
+    /// `client_early_traffic_secret`: `Derive-Secret(Early Secret, "c e traffic", ClientHello)`; the 0-RTT application
+    /// data and `EndOfEarlyData` are protected under keys derived from it (section 7.3).
+    pub client_early_traffic_secret: Secret,
+    /// `early_exporter_secret`: `Derive-Secret(Early Secret, "e exp master", ClientHello)` (sections 7.1 and 7.5).
+    pub early_exporter_secret: Secret,
+}
+
+/// `client_early_traffic_secret` and `early_exporter_secret` of `psk` for the `ClientHello` `client_hello` (the complete
+/// handshake message, 4-octet header and binders included: RFC 8448 section 4 hashes the 512-octet message).
+///
+/// `H` is the hash of the PSK. The client does not know the server's cipher suite when it sends early data, so the PSK's
+/// hash is the one in use (RFC 9846 section 4.3.11: each PSK has a single Hash algorithm).
+///
+/// # Errors
+///
+/// [`Error::Invalid`] when `psk` is empty.
+pub fn early_data_secrets<H: Hash>(psk: &[u8], client_hello: &[u8]) -> Result<EarlyDataSecrets> {
+    if psk.is_empty() {
+        return Err(Error::Invalid("PSK is empty"));
     }
-    // `Digest` overwrites itself on drop, so the Early Secret does not outlive this call.
     let early = early_secret::<H>(psk);
-    let key = hkdf::derive_secret_from_messages::<H>(early.as_bytes(), b"res binder", b"")?;
-    Ok(Secret(key.as_bytes().to_vec()))
+    let th = H::digest(client_hello);
+    let traffic = hkdf::derive_secret::<H>(early.as_bytes(), b"c e traffic", th.as_bytes())?;
+    let exporter = hkdf::derive_secret::<H>(early.as_bytes(), b"e exp master", th.as_bytes())?;
+    Ok(EarlyDataSecrets {
+        client_early_traffic_secret: Secret(traffic.as_bytes().to_vec()),
+        early_exporter_secret: Secret(exporter.as_bytes().to_vec()),
+    })
 }
 
 /// A PSK binder from a binder key and `Transcript-Hash(Truncate(ClientHello))`: the construction of Finished
@@ -213,7 +298,26 @@ pub fn psk_binder<H: Hash>(
     transcript_prefix: &[u8],
     truncated_client_hello: &[u8],
 ) -> Result<Digest> {
-    let binder_key = resumption_binder_key::<H>(psk)?;
+    psk_binder_for::<H>(
+        PskKind::Resumption,
+        psk,
+        transcript_prefix,
+        truncated_client_hello,
+    )
+}
+
+/// The PSK binder of a PSK of `kind` (see [`psk_binder`], which is this for [`PskKind::Resumption`]).
+///
+/// # Errors
+///
+/// As [`binder_key`].
+pub fn psk_binder_for<H: Hash>(
+    kind: PskKind,
+    psk: &[u8],
+    transcript_prefix: &[u8],
+    truncated_client_hello: &[u8],
+) -> Result<Digest> {
+    let binder_key = binder_key::<H>(kind, psk)?;
     let mut h = H::new();
     h.update(transcript_prefix);
     h.update(truncated_client_hello);
@@ -233,7 +337,28 @@ pub fn verify_psk_binder<H: Hash>(
     truncated_client_hello: &[u8],
     binder: &[u8],
 ) -> Result<()> {
-    let expected = psk_binder::<H>(psk, transcript_prefix, truncated_client_hello)?;
+    verify_psk_binder_for::<H>(
+        PskKind::Resumption,
+        psk,
+        transcript_prefix,
+        truncated_client_hello,
+        binder,
+    )
+}
+
+/// Check the binder of a PSK of `kind` in constant time (see [`verify_psk_binder`]).
+///
+/// # Errors
+///
+/// [`Error::Alert`]`(DecryptError)` when it does not match; the errors of [`psk_binder_for`] otherwise.
+pub fn verify_psk_binder_for<H: Hash>(
+    kind: PskKind,
+    psk: &[u8],
+    transcript_prefix: &[u8],
+    truncated_client_hello: &[u8],
+    binder: &[u8],
+) -> Result<()> {
+    let expected = psk_binder_for::<H>(kind, psk, transcript_prefix, truncated_client_hello)?;
     if ct::eq(expected.as_bytes(), binder) {
         Ok(())
     } else {
@@ -289,14 +414,26 @@ impl NewSessionTicket {
     /// Decode the body of a `NewSessionTicket` handshake message (the 4-octet handshake header already removed).
     ///
     /// The extensions block is checked for framing (each extension is a `uint16` type and a `uint16`-prefixed
-    /// body) and otherwise ignored: unrecognised extensions must be ignored, and `early_data` is never acted on
-    /// (decision D5).
+    /// body) and otherwise ignored: unrecognised extensions must be ignored. The `early_data` extension is
+    /// checked (four octets) and dropped here; [`NewSessionTicket::decode_with_early_data`] returns it.
     ///
     /// # Errors
     ///
     /// [`Error::Truncated`] or [`Error::Invalid`] on a malformed body, including an empty ticket (the ticket
     /// vector is 1 to 2^16-1 octets) and trailing octets.
     pub fn decode(body: &[u8]) -> Result<Self> {
+        Ok(Self::decode_with_early_data(body)?.0)
+    }
+
+    /// As [`NewSessionTicket::decode`], also returning the `max_early_data_size` of an `early_data` extension
+    /// (RFC 9846 sections 4.3.10 and 4.7.1: the only extension defined for this message, a `uint32`), or `None` when
+    /// the message has none. A body of the extension that is not exactly four octets, and two extensions of one type
+    /// (section 4.3), are errors.
+    ///
+    /// # Errors
+    ///
+    /// As [`NewSessionTicket::decode`], and [`Error::Invalid`] for a malformed or repeated `early_data` extension.
+    pub fn decode_with_early_data(body: &[u8]) -> Result<(Self, Option<u32>)> {
         let mut r = Reader::new(body);
         let lifetime = r.u32()?;
         let age_add = r.u32()?;
@@ -307,16 +444,31 @@ impl NewSessionTicket {
         }
         let mut exts = r.vec16()?;
         r.finish()?;
+        let mut max_early = None;
+        let mut seen: Vec<u16> = Vec::new();
         while !exts.is_empty() {
-            let _extension_type = exts.u16()?;
-            let _body = exts.vec16()?;
+            let extension_type = exts.u16()?;
+            let mut data = exts.vec16()?;
+            if seen.contains(&extension_type) {
+                return Err(Error::Invalid("repeated extension in NewSessionTicket"));
+            }
+            seen.push(extension_type);
+            // `early_data` (42) is the one extension this message defines.
+            if extension_type == 42 {
+                let size = data.u32()?;
+                data.finish()?;
+                max_early = Some(size);
+            }
         }
-        Ok(Self {
-            lifetime,
-            age_add,
-            nonce,
-            ticket,
-        })
+        Ok((
+            Self {
+                lifetime,
+                age_add,
+                nonce,
+                ticket,
+            },
+            max_early,
+        ))
     }
 }
 
@@ -338,6 +490,7 @@ pub struct Ticket13 {
     suite: u16,
     hash: KdfHash,
     server_name: String,
+    early: Option<EarlyDataParams>,
 }
 
 impl fmt::Debug for Ticket13 {
@@ -349,8 +502,23 @@ impl fmt::Debug for Ticket13 {
             .field("lifetime_secs", &self.lifetime_secs)
             .field("ticket_len", &self.ticket.len())
             .field("psk", &self.psk)
+            .field("early_data", &self.early)
             .finish_non_exhaustive()
     }
+}
+
+/// What 0-RTT with one PSK may use: the parameters "associated with the PSK" (RFC 9846 section 4.3.10): for a ticket
+/// those negotiated in the connection that established it, for an external PSK those provisioned with the key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EarlyDataParams {
+    /// `max_early_data_size`: the most 0-RTT application data (plaintext octets, no padding, no inner content
+    /// type) a client may send with the PSK (sections 4.3.10 and 4.7.1). Zero means no early data.
+    pub max_early_data_size: u32,
+    /// The cipher suite code point the 0-RTT data is protected with (it must use the hash of the PSK).
+    pub suite: u16,
+    /// The ALPN protocol associated with the PSK, if any: a server accepts early data only when it selects the
+    /// same protocol (section 4.3.10).
+    pub alpn: Option<Vec<u8>>,
 }
 
 impl Ticket13 {
@@ -392,6 +560,7 @@ impl Ticket13 {
             suite,
             hash,
             server_name: String::from(server_name),
+            early: None,
         }))
     }
 
@@ -429,7 +598,32 @@ impl Ticket13 {
             suite,
             hash,
             server_name: String::from(server_name),
+            early: None,
         })
+    }
+
+    /// Records that the server allows early data with this ticket (the `early_data` extension of its
+    /// `NewSessionTicket`, RFC 9846 section 4.7.1): `max_early_data_size` octets, under the ALPN protocol `alpn` that
+    /// the connection which issued the ticket negotiated (the parameters of 0-RTT are those of the PSK, section
+    /// 4.3.10). A size of zero removes the permission.
+    #[must_use]
+    pub fn with_early_data(mut self, max_early_data_size: u32, alpn: Option<Vec<u8>>) -> Self {
+        self.early = if max_early_data_size == 0 {
+            None
+        } else {
+            Some(EarlyDataParams {
+                max_early_data_size,
+                suite: self.suite,
+                alpn,
+            })
+        };
+        self
+    }
+
+    /// What 0-RTT with this ticket may use, or `None` when the server did not allow early data with it.
+    #[must_use]
+    pub const fn early_data(&self) -> Option<&EarlyDataParams> {
+        self.early.as_ref()
     }
 
     /// The `ticket_age_add` the server sent with the ticket.
@@ -517,6 +711,172 @@ impl Drop for Ticket13 {
     fn drop(&mut self) {
         // The identity is a linkable label rather than a key, but nothing needs it once the ticket is gone.
         ct::zeroize(&mut self.ticket);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Externally provisioned PSKs.
+
+/// The longest PSK identity (`opaque identity<1..2^16-1>`, RFC 9846 section 4.3.11).
+pub const MAX_PSK_IDENTITY_LEN: usize = 0xffff;
+
+/// A PSK provisioned outside TLS: its identity, its secret, the KDF hash it is bound to and, optionally, what 0-RTT with
+/// it may use (RFC 9846 sections 2.2 and 4.3.10: "the PSK identity and the KDF hash algorithm to be used with the PSK
+/// MUST also be provisioned", and for 0-RTT "the associated values are those provisioned along with the key").
+///
+/// The secret is overwritten on drop and `Debug` redacts it; the identity is a linkable label (appendix C.4), so
+/// `Debug` shows only its length. **A PSK must carry enough entropy** (section 2.2: a password is open to a
+/// dictionary attack on the binder): this type checks only that the secret is not empty.
+#[derive(Clone)]
+pub struct ExternalPsk {
+    identity: Vec<u8>,
+    secret: Secret,
+    hash: KdfHash,
+    early: Option<EarlyDataParams>,
+}
+
+impl fmt::Debug for ExternalPsk {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExternalPsk")
+            .field("identity_len", &self.identity.len())
+            .field("hash", &self.hash)
+            .field("secret", &self.secret)
+            .field("early_data", &self.early)
+            .finish()
+    }
+}
+
+impl ExternalPsk {
+    /// A PSK with `identity` (1 to 65535 octets) and `secret` (not empty), bound to `hash`. Section 4.3.11 says the hash
+    /// defaults to SHA-256 when none is provisioned: pass [`KdfHash::Sha256`] then.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for an empty identity or secret; [`Error::TooLong`] beyond [`MAX_PSK_IDENTITY_LEN`] octets of
+    /// identity or 65535 of secret.
+    pub fn new(identity: &[u8], secret: &[u8], hash: KdfHash) -> Result<Self> {
+        if identity.is_empty() || secret.is_empty() {
+            return Err(Error::Invalid(
+                "an external PSK needs an identity and a secret",
+            ));
+        }
+        if identity.len() > MAX_PSK_IDENTITY_LEN {
+            return Err(Error::TooLong("PSK identity"));
+        }
+        if secret.len() > 0xffff {
+            return Err(Error::TooLong("PSK secret"));
+        }
+        Ok(Self {
+            identity: identity.to_vec(),
+            secret: Secret::new(secret.to_vec()),
+            hash,
+            early: None,
+        })
+    }
+
+    /// Allows 0-RTT with this PSK under `params` (see [`EarlyDataParams`]).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] when `max_early_data_size` is zero.
+    pub fn with_early_data(mut self, params: EarlyDataParams) -> Result<Self> {
+        if params.max_early_data_size == 0 {
+            return Err(Error::Invalid("max_early_data_size is zero"));
+        }
+        self.early = Some(params);
+        Ok(self)
+    }
+
+    /// The identity that goes in `PskIdentity.identity`.
+    #[must_use]
+    pub fn identity(&self) -> &[u8] {
+        &self.identity
+    }
+
+    /// The PSK itself. Handle with the care owed to a key.
+    #[must_use]
+    pub fn secret(&self) -> &[u8] {
+        self.secret.as_bytes()
+    }
+
+    /// The KDF hash the PSK is bound to.
+    #[must_use]
+    pub const fn hash(&self) -> KdfHash {
+        self.hash
+    }
+
+    /// What 0-RTT with this PSK may use, or `None` when none was provisioned.
+    #[must_use]
+    pub const fn early_data(&self) -> Option<&EarlyDataParams> {
+        self.early.as_ref()
+    }
+}
+
+impl Drop for ExternalPsk {
+    fn drop(&mut self) {
+        ct::zeroize(&mut self.identity);
+    }
+}
+
+/// Where a server finds the external PSK that goes with an identity a client sent.
+///
+/// The crate has no database: the caller implements this over whatever it keeps (a table in memory, a lookup in a
+/// hardware module). Return `None` for an identity that is unknown or not acceptable now; the server then ignores it
+/// (RFC 9846 section 4.3.11: unknown PSKs "SHOULD simply be ignored"). The identity is the client's octets: do not
+/// trust its length or content. The returned PSK is a copy the engine drops (and wipes) when it is done.
+pub trait PskStore {
+    /// The PSK for `identity`, or `None`.
+    fn lookup(&mut self, identity: &[u8]) -> Option<ExternalPsk>;
+}
+
+/// A [`PskStore`] over a list held in memory.
+#[derive(Default)]
+pub struct MemoryPskStore {
+    entries: Vec<ExternalPsk>,
+}
+
+impl fmt::Debug for MemoryPskStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MemoryPskStore")
+            .field("entries", &self.entries.len())
+            .finish()
+    }
+}
+
+impl MemoryPskStore {
+    /// An empty store.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    /// Adds `psk`, replacing an entry with the same identity.
+    pub fn insert(&mut self, psk: ExternalPsk) {
+        self.entries.retain(|e| e.identity != psk.identity);
+        self.entries.push(psk);
+    }
+
+    /// The number of PSKs held.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// True when the store holds none.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+impl PskStore for MemoryPskStore {
+    fn lookup(&mut self, identity: &[u8]) -> Option<ExternalPsk> {
+        self.entries
+            .iter()
+            .find(|e| e.identity == identity)
+            .cloned()
     }
 }
 

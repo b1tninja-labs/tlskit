@@ -16,8 +16,8 @@ use tlskit::auth::{Authenticator, ServerAuth, SignatureScheme, Verdict};
 use tlskit::gcm::Aes128Gcm;
 use tlskit::rsa::{HashAlg, RsaPublicKey};
 use tlskit::tls13::{
-    Action, CipherSuite, ClientExtension, ClientInputs, Config, Handshake, Level, NamedGroup,
-    TrafficKeys,
+    Action, CipherSuite, Client, ClientExtension, ClientInputs, Config, Event, Handshake, Level,
+    NamedGroup, TrafficKeys,
 };
 
 fn nth<'a>(t: &'a [Block], role: &str, prefix: &str, n: usize) -> &'a Block {
@@ -701,24 +701,25 @@ fn ref_binder(psk: &[u8], truncated: &[u8]) -> Vec<u8> {
         .to_vec()
 }
 
-/// RFC 8448 section 4, as far as a client that never sends `early_data` (decision D5) can follow it. The published
-/// ClientHello carries an empty `early_data` extension, so every transcript hash from the binder on differs from ours;
-/// what does not depend on that extension is compared: our ClientHello up to the binders equals the trace's with the
-/// four octets of `early_data` and the two length fields adjusted, the identity and the obfuscated age are the trace's,
-/// the ServerHello of the trace is accepted, and the Early, Handshake and Main secrets (which come from the PSK and the
-/// ECDHE secret, not from the transcript) equal the trace's. The server's EncryptedExtensions, which carries
-/// `early_data`, is refused.
+/// RFC 8448 section 4, the resumed handshake **with 0-RTT**, replayed byte for byte through the record-layer client:
+/// the 512-octet ClientHello with `early_data` and the binder of the trace (the binder also equals an independent
+/// chain with the `res binder` label), the early traffic and exporter secrets, the 28-octet early data record, the
+/// server's flight accepted (`early_data` in EncryptedExtensions, selected identity 0), then the client's
+/// EndOfEarlyData record under the early keys and its Finished under the handshake keys (the Finished covers the
+/// EndOfEarlyData), the resumption secret over the transcript that includes it, and the application data records.
 #[test]
+#[allow(clippy::too_many_lines)]
 fn rfc8448_resumption_byte_for_byte() {
     use rfc8448_resumption as r;
     use tlskit::resume::{KdfHash, NewSessionTicket, Ticket13};
-    use tlskit::tls13::ResumeConfig;
+    use tlskit::tls13::{EarlyDataStatus, PskConfig, ResumeConfig};
 
     let trace_ch = unhex(r::RFC8448_RESUMPTION_CLIENT_HELLO);
     assert_eq!(trace_ch.len(), 512);
-    // The ticket of section 3 (205-octet message), received 6 ms before the resumption.
+    // The ticket of section 3 (205-octet message, its early_data extension allows 1024 octets), received 6 ms before.
     let nst_msg = unhex(r::RFC8448_NST);
-    let nst = NewSessionTicket::decode(&nst_msg[4..]).unwrap();
+    let (nst, max_early) = NewSessionTicket::decode_with_early_data(&nst_msg[4..]).unwrap();
+    assert_eq!(max_early, Some(1024));
     let ticket = Ticket13::new(
         &nst,
         &unhex(r::RFC8448_RESUMPTION_SECRET),
@@ -728,13 +729,21 @@ fn rfc8448_resumption_byte_for_byte() {
         1_000_000,
     )
     .unwrap()
-    .unwrap();
+    .unwrap()
+    .with_early_data(1024, None);
     assert_eq!(ticket.psk(), unhex(r::RFC8448_PSK));
     let mut cfg = trace_config(false, false, false);
     cfg.extensions.push(ClientExtension::Raw {
         typ: 21,
         data: vec![0; 87],
     });
+    // The extension list of the trace puts early_data right after key_share.
+    let at = cfg
+        .extensions
+        .iter()
+        .position(|e| matches!(e, ClientExtension::KeyShare))
+        .unwrap();
+    cfg.extensions.insert(at + 1, ClientExtension::EarlyData);
     let inp = ClientInputs {
         random: arr32(&trace_ch[6..38]),
         legacy_session_id: Vec::new(),
@@ -742,67 +751,103 @@ fn rfc8448_resumption_byte_for_byte() {
         p256_secret: None,
         p384_secret: None,
     };
-    let mut h = Handshake::new_with_resumption(
+    let now = 1_000_006;
+    let mut c = Client::new_with_psks(
         cfg,
         inp,
         auth(),
         ResumeConfig {
             ticket: Some(ticket),
-            now_ms: 1_000_006,
+            now_ms: now,
             store_tickets: true,
+        },
+        PskConfig {
+            early_data: true,
+            ..PskConfig::default()
         },
     )
     .expect("new");
-    let (level, ours) = sent(&mut h);
-    assert_eq!(level, Level::Initial);
+    assert_eq!(c.early_data_status(), EarlyDataStatus::Offered);
 
-    // The trace's ClientHello without `early_data`: find the extension, drop its four octets, fix both lengths.
-    let mut expected = trace_ch[..477].to_vec();
-    let at = expected
-        .windows(4)
-        .position(|w| w == [0x00, 0x2a, 0x00, 0x00])
-        .expect("early_data");
-    assert_eq!(at, 137, "after the key_share extension");
-    expected.drain(at..at + 4);
-    // ClientHello: header (4), version (2), random (32), session id (1), suites (2 + 6), compression (2), then the
-    // two-octet extensions length at offset 49.
-    let hs_len = u32::from_be_bytes([0, expected[1], expected[2], expected[3]]) - 4;
-    expected[1..4].copy_from_slice(&hs_len.to_be_bytes()[1..]);
-    let ext_len = u16::from_be_bytes([expected[49], expected[50]]) - 4;
-    expected[49..51].copy_from_slice(&ext_len.to_be_bytes());
-    assert_eq!(ours.len(), 512 - 4);
-    assert_eq!(ours[..expected.len()], expected[..], "up to the binders");
-    // The tail is the binders list: 00 21 20 <binder>, ours over our own truncated message (a different transcript).
-    let tail = &ours[expected.len()..];
-    assert_eq!(tail[..3], [0x00, 0x21, 0x20]);
-    assert_eq!(tail[3..], ref_binder(&unhex(r::RFC8448_PSK), &expected)[..]);
-    assert_ne!(
-        tail[3..],
-        unhex(r::RFC8448_BINDER)[..],
-        "the trace's binder covers early_data"
-    );
-    // Identity and obfuscated age (6 ms + ticket_age_add) are the trace's.
-    assert_eq!(trace_ch[473..477], [0xfa, 0xd6, 0xaa, 0xcb]);
-    assert_eq!(expected[expected.len() - 4..], [0xfa, 0xd6, 0xaa, 0xcb]);
-    assert!(h.poll().is_none());
-
-    // The trace's ServerHello selects identity 0 with an x25519 share: accepted, resumed, and the secrets that do not
-    // depend on the transcript are the trace's.
-    h.handle_message(&unhex(r::SERVER_HELLO))
-        .expect("ServerHello");
-    assert!(h.is_resumed());
-    let s = h.secrets();
-    assert_eq!(s.early_secret().unwrap(), unhex(r::EARLY_SECRET));
-    assert_eq!(s.handshake_secret().unwrap(), unhex(r::HANDSHAKE_SECRET));
-    assert_eq!(s.master_secret().unwrap(), unhex(r::MASTER_SECRET));
-    assert_ne!(
-        s.client_handshake_traffic_secret().unwrap(),
-        unhex(r::CLIENT_HANDSHAKE_TRAFFIC_SECRET),
-        "the transcript differs by the early_data extension"
-    );
-    // The server's EncryptedExtensions of the trace carries early_data, which was not offered.
+    // The first flight: the record of the trace (version 0x0301, 512 octets of ClientHello).
+    let mut want = vec![0x16, 0x03, 0x01, 0x02, 0x00];
+    want.extend_from_slice(&trace_ch);
     assert_eq!(
-        h.handle_message(&unhex(r::ENCRYPTED_EXTENSIONS)),
-        Err(tlskit::Error::Alert(tlskit::Alert::UnsupportedExtension))
+        c.take_output(),
+        want,
+        "ClientHello with early_data and the trace's binder"
     );
+    // The binder is the independent chain's too (the label is `res binder`, a ticket).
+    assert_eq!(
+        trace_ch[trace_ch.len() - 32..],
+        ref_binder(&unhex(r::RFC8448_PSK), &trace_ch[..trace_ch.len() - 35])[..]
+    );
+    // The early secrets and the 0-RTT record.
+    let s = c.handshake().secrets();
+    assert_eq!(
+        s.client_early_traffic_secret().unwrap(),
+        unhex(r::CLIENT_EARLY_TRAFFIC_SECRET)
+    );
+    assert_eq!(
+        s.early_exporter_secret().unwrap(),
+        unhex(r::EARLY_EXPORTER_SECRET)
+    );
+    c.send_early_data(&[0x41, 0x42, 0x43, 0x44, 0x45, 0x46])
+        .unwrap();
+    assert_eq!(c.take_output(), unhex(r::EARLY_DATA_RECORD));
+    // More than the 1024 octets of the ticket cannot be sent.
+    assert!(c.send_early_data(&[0u8; 1019]).is_err());
+    assert!(c.take_output().is_empty(), "a refused write sends nothing");
+
+    // The server's ServerHello record and its protected flight (EncryptedExtensions with early_data, Finished).
+    let mut sh_rec = vec![0x16, 0x03, 0x03, 0x00, 0x60];
+    sh_rec.extend_from_slice(&unhex(r::SERVER_HELLO));
+    c.handle_input_at(&sh_rec, now).unwrap();
+    let secrets = c.handshake().secrets();
+    assert_eq!(secrets.early_secret().unwrap(), unhex(r::EARLY_SECRET));
+    assert_eq!(
+        secrets.handshake_secret().unwrap(),
+        unhex(r::HANDSHAKE_SECRET)
+    );
+    assert_eq!(
+        secrets.client_handshake_traffic_secret().unwrap(),
+        unhex(r::CLIENT_HANDSHAKE_TRAFFIC_SECRET),
+        "the transcript includes the early_data extension"
+    );
+    assert_eq!(
+        c.early_data_status(),
+        EarlyDataStatus::Offered,
+        "not decided before EncryptedExtensions"
+    );
+    assert_eq!(c.take_output(), Vec::<u8>::new());
+    c.handle_input_at(&unhex(r::SERVER_FLIGHT_RECORD), now)
+        .unwrap();
+    assert_eq!(c.early_data_status(), EarlyDataStatus::Accepted);
+    assert!(c.is_connected());
+    // EndOfEarlyData under the early keys, then the Finished under the handshake keys.
+    let mut want = unhex(r::END_OF_EARLY_DATA_RECORD);
+    want.extend_from_slice(&unhex(r::CLIENT_FINISHED_RECORD));
+    assert_eq!(c.take_output(), want);
+    assert_eq!(
+        c.handshake().secrets().resumption_secret().unwrap(),
+        unhex(r::RESUMPTION_SECRET_2),
+        "the resumption secret covers the EndOfEarlyData"
+    );
+    assert!(
+        c.send_early_data(b"late").is_err(),
+        "no early data after EndOfEarlyData"
+    );
+    // Application data both ways, from the trace.
+    let payload: Vec<u8> = (0u8..50).collect();
+    c.send_application_data(&payload).unwrap();
+    assert_eq!(c.take_output(), unhex(r::CLIENT_APP_RECORD));
+    c.handle_input_at(&unhex(r::SERVER_APP_RECORD), now)
+        .unwrap();
+    let mut got = Vec::new();
+    while let Some(e) = c.poll_event() {
+        if let Event::ApplicationData(d) = e {
+            got.extend(d);
+        }
+    }
+    assert_eq!(got, payload);
 }

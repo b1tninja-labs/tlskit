@@ -112,6 +112,8 @@ kept in step with the directory:
 - `nist-b.md`: the NIST reading record for SP 800-38A and D, FIPS 186-5 and SP 800-186, with RFC 7748 and RFC 6979 sections.
 - `noleak.md`: the check that no key, secret, ticket or plaintext octet reaches `Debug`, `Display` or an `Error` (`tests/noleak.rs`).
 - `oracles.md`: every vector that is not a published vector, with how it was produced.
+- `psk-early.md`: externally provisioned PSKs, `psk_ke` and opt-in 0-RTT early data (ROADMAP backlog B3 and B2): rules read, decisions, what is not built, the OpenSSL runs (`tests/psk_early.rs`, `tests/traces.rs`).
+- `mutations-psk-early.md`: the mutation checks of the `psk-early.md` rules, mutant to test (`tests/psk_early.rs`, `tests/traces.rs`).
 - `rdp-needs.md`: what RDP needs from the TLS and DTLS layer, from the Microsoft Open Specifications (M9).
 - `perf.md`: throughput and handshake measurements and the speed-ups of `aes`, `gcm`, `chacha` and the TLS 1.3 record writer (`tests/perf_diff.rs`).
 - `record.md`: the record layer (TLS 1.2, TLS 1.3, DTLS 1.2): sources read, vectors, the CBC side-channel statement and the API for the handshake engines (`record`).

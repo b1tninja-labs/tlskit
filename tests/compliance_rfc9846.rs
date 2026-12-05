@@ -442,18 +442,6 @@ fn what_the_engines_write_is_aligned_never_empty_and_one_alert_per_record() {
 // when the row is built.
 
 #[test]
-#[ignore = "not implemented: 0-RTT early data in both roles with the anti-replay store of RFC 9846 section 8 and the early exporter; ROADMAP row M12 0-RTT"]
-fn zero_rtt_not_implemented() {
-    unimplemented!("early data is never offered or accepted (decision D5)");
-}
-
-#[test]
-#[ignore = "not implemented: externally provisioned PSKs and psk_ke (PSK-only) key establishment; ROADMAP row M12 external PSKs"]
-fn external_psk_not_implemented() {
-    unimplemented!("only ticket PSKs with psk_dhe_ke exist");
-}
-
-#[test]
 #[ignore = "not implemented: the RawPublicKey certificate type and the client_certificate_type and server_certificate_type extensions; ROADMAP row M12 raw public keys"]
 fn raw_public_key_not_implemented() {
     unimplemented!("only X.509 certificate chains are exchanged");

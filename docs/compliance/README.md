@@ -186,7 +186,7 @@ DTLS 1.2 is its own matrix (RFC 6347), written by another agent. RFC 5077 (ticke
 
 | File | Rows | ok | partial | open | na | deviation |
 |---|---|---|---|---|---|---|
-| `rfc9846.tsv` | 412 | 303 | 23 | 29 | 54 | 3 |
+| `rfc9846.tsv` | 412 | 326 | 21 | 6 | 56 | 3 |
 
 `rfc9846.tsv`: RFC 9846, TLS 1.3 (PROPOSED STANDARD, 2026-07, current; it obsoletes RFC 8446, 5246, 5077, 6961, 7627 and 8422
 and updates 5705 and 6066), for the TLS 1.3 client engine and the TLS 1.3 server engine. The statements of RFC 9846 about TLS 1.2
@@ -244,8 +244,8 @@ are working days for one engineer who has read the sections, including tests aga
 | Id | Gap | Rows of the matrix | Effort | Stub |
 |---|---|---|---|---|
 | B1 | Client certificate authentication (Certificate and CertificateVerify, `status_request` answer, `certificate_authorities`; the server requesting): **built 2026-12-05**, rows `ok` (`tests/client_auth.rs`); `oid_filters` is the caller's (D8, `na`) | 4.3.5, 4.4.2, 4.5.1.1-p3, 4.5.1.2-p4, 4.5.2-p1/p15 | 4 | built |
-| B2 | 0-RTT in both roles with the section 8 anti-replay store and the early exporter (owner decision D5 to be revisited) | 4.3.10, 4.3.11, 4.6, 4.7.1-p11, 7.5, 8, E.3, F.5.1 | 6 | `zero_rtt_not_implemented` |
-| B3 | External PSKs and `psk_ke` | 2.2-p6, 4.3.9-p5, 4.3.11-p4, 4.4.2-p6, F.1-p9 | 3 | `external_psk_not_implemented` |
+| B2 | 0-RTT in both roles with the section 8 anti-replay store and the early exporter: **built 2026-12-05** (D5 lifted by D23), rows `ok` (`tests/psk_early.rs`, `tests/traces.rs`) | 4.3.10, 4.3.11, 4.6, 4.7.1-p11, 7.5, 8, E.3, F.5.1 | 6 | built |
+| B3 | External PSKs and `psk_ke`: **built 2026-12-05**, rows `ok` (`tests/psk_early.rs`) | 2.2-p6, 4.3.9-p5, 4.3.11-p4, 4.4.2-p6, F.1-p9 | 3 | built |
 | B4 | Post-handshake authentication: **built 2026-12-05**, rows `ok` (`tests/client_auth.rs`) | 4.4.2-p4/p6, 4.7.2 | 2 (after B1) | built |
 | B5 | Raw public keys and certificate-type negotiation (RFC 7250, not read) | 4.5.1-p9 | 2 | `raw_public_key_not_implemented` |
 | B6 | `signature_algorithms_cert`, server `supported_groups`, `certificate_authorities` | 4.3.3-p2, 4.3.7-p7, 9.2-p1 | 1 | `signature_algorithms_cert_is_not_interpreted` |
