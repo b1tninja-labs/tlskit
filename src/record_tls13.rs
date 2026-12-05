@@ -295,6 +295,26 @@ impl Tls13Sender {
         k.ratchet()
     }
 
+    /// Moves the sequence number forward to `seq`, as if that many records had been written, so that a test can
+    /// reach the key usage limit without writing 2^24.5 records. It never moves backwards (that would reuse a
+    /// nonce). Not part of the API: it exists for the audit tests and is hidden from the documentation.
+    ///
+    /// # Errors
+    ///
+    /// `Error::Invalid` when no key is installed or `seq` is below the current sequence number.
+    #[doc(hidden)]
+    pub fn fast_forward_sequence(&mut self, seq: u64) -> Result<()> {
+        let k = self
+            .keys
+            .as_mut()
+            .ok_or(Error::Invalid("no traffic key installed"))?;
+        if seq < k.seq {
+            return Err(Error::Invalid("sequence number cannot move backwards"));
+        }
+        k.seq = seq;
+        Ok(())
+    }
+
     /// True once keys are installed.
     #[must_use]
     pub const fn is_protected(&self) -> bool {
@@ -530,6 +550,25 @@ impl Tls13Receiver {
         k.ratchet()
     }
 
+    /// Moves the expected sequence number forward to `seq`; the receiving twin of
+    /// [`Tls13Sender::fast_forward_sequence`], hidden from the documentation for the same reason.
+    ///
+    /// # Errors
+    ///
+    /// `Error::Invalid` when no key is installed or `seq` is below the current sequence number.
+    #[doc(hidden)]
+    pub fn fast_forward_sequence(&mut self, seq: u64) -> Result<()> {
+        let k = self
+            .keys
+            .as_mut()
+            .ok_or(Error::Invalid("no traffic key installed"))?;
+        if seq < k.seq {
+            return Err(Error::Invalid("sequence number cannot move backwards"));
+        }
+        k.seq = seq;
+        Ok(())
+    }
+
     /// Allows (or stops allowing) the dummy `change_cipher_spec` record, which RFC 9846 section 5 says to drop
     /// at any time after the first `ClientHello` and before the peer's `Finished`. The engine sets it after it
     /// has sent or received the first `ClientHello` and clears it when the peer's `Finished` is processed.
@@ -714,6 +753,35 @@ mod tests {
             tx.write(ContentType::ApplicationData, b"x", &mut out)
                 .unwrap();
         }
+    }
+
+    #[test]
+    fn max_generation_is_2_pow_48_minus_1() {
+        // The constant itself, against a literal (RFC 9846 section 7.2 allows 2^48-1 updates): the test below
+        // reads the constant, so it cannot tell `(1 << 48) - 2` or `1 << 48` from the right value.
+        assert_eq!(MAX_GENERATION, 281_474_976_710_655);
+        let mut tx = Tls13Sender::new();
+        tx.install(Tls13Suite::Aes128GcmSha256, &[1; 32]).unwrap();
+        tx.keys.as_mut().unwrap().generation = 281_474_976_710_654;
+        tx.key_update().unwrap();
+        assert_eq!(tx.generation(), 281_474_976_710_655);
+        assert!(matches!(tx.key_update(), Err(Error::TooLong(_))));
+        assert_eq!(tx.generation(), 281_474_976_710_655);
+    }
+
+    #[test]
+    fn the_usage_limit_and_the_margin_are_the_published_figures() {
+        // Literals, not the constants (the test above reads the constants): 2^24.5 records of RFC 9846 section
+        // 5.5 and the margin of 1024.
+        assert_eq!(AES_GCM_RECORD_LIMIT, 23_726_566);
+        assert_eq!(KEY_UPDATE_MARGIN, 1024);
+        let mut tx = Tls13Sender::new();
+        tx.install(Tls13Suite::Aes128GcmSha256, &[9; 32]).unwrap();
+        tx.fast_forward_sequence(23_726_566 - 1024 - 1).unwrap();
+        assert!(!tx.needs_key_update());
+        tx.fast_forward_sequence(23_726_566 - 1024).unwrap();
+        assert!(tx.needs_key_update());
+        assert!(tx.fast_forward_sequence(5).is_err(), "never backwards");
     }
 
     #[test]

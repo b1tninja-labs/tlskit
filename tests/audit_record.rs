@@ -828,11 +828,12 @@ const AES_GCM_RECORD_LIMIT: u64 = 23_726_566;
 /// How many records before the limit `needs_key_update` starts to say true.
 const KEY_UPDATE_MARGIN: u64 = 1024;
 
-/// The three walks below write 2^24.5 records each (minutes in a debug build), so they run only when
-/// `TLSKIT_AUDIT_SLOW` is set (the pattern of `TLSKIT_ROBUSTNESS=full`): `TLSKIT_AUDIT_SLOW=1 cargo test --test
-/// audit_record usage_limit`. Without it they return at once and the mutants of the usage limit are not held by a
-/// default run; `docs/notes/audit-record.md` says which mutants these tests kill. (`#[ignore]` is not available
-/// here: `tests/roadmap_rows.rs` demands an open row for every ignored test.)
+/// The walks from sequence number zero write 2^24.5 records each (minutes in a debug build), so the full walks run
+/// only when `TLSKIT_AUDIT_SLOW` is set (the nightly workflow sets it): `TLSKIT_AUDIT_SLOW=1 cargo test --test
+/// audit_record full_walk`. Without it they return at once. The same assertions run in every default run from a
+/// sequence number a few thousand records short of the limit (`fast_forward_sequence`), which is what holds the
+/// mutants of the usage limit (`u09` to `u12`, `u60`). (`#[ignore]` is not available here: `tests/roadmap_rows.rs`
+/// demands an open row for every ignored test.)
 fn slow_walks_enabled() -> bool {
     let on = std::env::var_os("TLSKIT_AUDIT_SLOW").is_some();
     if !on {
@@ -841,14 +842,19 @@ fn slow_walks_enabled() -> bool {
     on
 }
 
-/// Writes one-octet records until the suite's usage limit (or `AES_GCM_RECORD_LIMIT + 2048` records, whichever comes
-/// first), checking `needs_key_update` before every record.
-fn walk_usage_limit(suite: Tls13Suite, secret_len: usize, limit: Option<u64>) {
+/// Where the fast walks start: more than the margin (1024) and a record or two short of it, so that the walk crosses
+/// the `needs_key_update` signal, the last record before the limit, and 2048 records past it.
+const FAST_START: u64 = AES_GCM_RECORD_LIMIT - KEY_UPDATE_MARGIN - 100;
+
+/// Writes one-octet records from sequence number `start` until the suite's usage limit (or `AES_GCM_RECORD_LIMIT +
+/// 2048` records, whichever comes first), checking `needs_key_update` before every record.
+fn walk_usage_limit(suite: Tls13Suite, secret_len: usize, limit: Option<u64>, start: u64) {
     let mut tx = Tls13Sender::new();
     tx.install(suite, &vec![0x42u8; secret_len]).unwrap();
+    tx.fast_forward_sequence(start).unwrap();
     let mut out = Vec::with_capacity(64);
     let mut first_flag = None;
-    for i in 0..AES_GCM_RECORD_LIMIT + 2048 {
+    for i in start..AES_GCM_RECORD_LIMIT + 2048 {
         assert_eq!(tx.next_sequence(), i);
         if tx.needs_key_update() && first_flag.is_none() {
             first_flag = Some(i);
@@ -895,26 +901,58 @@ fn walk_usage_limit(suite: Tls13Suite, secret_len: usize, limit: Option<u64>) {
 
 #[test]
 fn tls13_aes128_usage_limit_is_exact() {
-    if !slow_walks_enabled() {
-        return;
-    }
-    walk_usage_limit(Tls13Suite::Aes128GcmSha256, 32, Some(AES_GCM_RECORD_LIMIT));
+    walk_usage_limit(
+        Tls13Suite::Aes128GcmSha256,
+        32,
+        Some(AES_GCM_RECORD_LIMIT),
+        FAST_START,
+    );
 }
 
 #[test]
 fn tls13_aes256_usage_limit_is_exact() {
-    if !slow_walks_enabled() {
-        return;
-    }
-    walk_usage_limit(Tls13Suite::Aes256GcmSha384, 48, Some(AES_GCM_RECORD_LIMIT));
+    walk_usage_limit(
+        Tls13Suite::Aes256GcmSha384,
+        48,
+        Some(AES_GCM_RECORD_LIMIT),
+        FAST_START,
+    );
 }
 
 #[test]
 fn tls13_chacha_has_no_usage_limit_at_the_aes_figure() {
-    if !slow_walks_enabled() {
-        return;
+    walk_usage_limit(Tls13Suite::ChaCha20Poly1305Sha256, 32, None, FAST_START);
+}
+
+#[test]
+fn full_walk_tls13_aes128_usage_limit_is_exact() {
+    if slow_walks_enabled() {
+        walk_usage_limit(
+            Tls13Suite::Aes128GcmSha256,
+            32,
+            Some(AES_GCM_RECORD_LIMIT),
+            0,
+        );
     }
-    walk_usage_limit(Tls13Suite::ChaCha20Poly1305Sha256, 32, None);
+}
+
+#[test]
+fn full_walk_tls13_aes256_usage_limit_is_exact() {
+    if slow_walks_enabled() {
+        walk_usage_limit(
+            Tls13Suite::Aes256GcmSha384,
+            48,
+            Some(AES_GCM_RECORD_LIMIT),
+            0,
+        );
+    }
+}
+
+#[test]
+fn full_walk_tls13_chacha_has_no_usage_limit_at_the_aes_figure() {
+    if slow_walks_enabled() {
+        walk_usage_limit(Tls13Suite::ChaCha20Poly1305Sha256, 32, None, 0);
+    }
 }
 
 // Keep the imports used while the file grows.

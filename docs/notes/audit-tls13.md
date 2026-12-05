@@ -84,11 +84,16 @@ the unmodified code.
 | `a_change_cipher_spec_after_the_handshake_is_refused` | b000 |
 | `compatibility_mode_sends_one_change_cipher_spec_after_a_retry` | m006 |
 | `the_servers_key_update_refusals_reach_the_caller` | m093 |
-| `the_automatic_key_update_near_the_usage_limit_asks_for_nothing` (soak, runs only with `TLSKIT_SOAK` set) | m218, m073 |
+| `the_automatic_key_update_near_the_usage_limit_asks_for_nothing` (default run: both ends fast-forwarded to 50 records short of the signal; `soak_the_automatic_key_update_near_the_usage_limit_from_zero` is the same from sequence number zero, gated on `TLSKIT_SOAK`, run nightly) | m218, m073 |
 
-The soak test needs 23.7 million records each way to reach the sender's key usage limit (`record_tls13.rs`: AES-GCM
-limit 23,726,566 less a margin of 1024), so it is gated on the environment variable `TLSKIT_SOAK` (an `#[ignore]` needs a ROADMAP row): `TLSKIT_SOAK=1 cargo test --release --test audit_tls13 the_automatic -- --nocapture`
-(about 4 minutes in release, passes on the unmodified code). Run against the mutants `self.hs.key_update(false)` =>
+Reaching the sender's key usage limit from zero takes 23.7 million records each way (`record_tls13.rs`: AES-GCM
+limit 23,726,566 less a margin of 1024). The default run therefore moves both ends' sequence numbers forward with the
+hidden `fast_forward_sequences` of `Client` and `Server` (wave 2 follow-up, branch `slow`; it never moves backwards,
+so no nonce is reused) and walks the last 50 records, in about a second. The same test from sequence number zero is
+`soak_the_automatic_key_update_near_the_usage_limit_from_zero`, gated on the environment variable `TLSKIT_SOAK` (an
+`#[ignore]` needs a ROADMAP row) and run nightly by `.github/workflows/nightly.yml`: `TLSKIT_SOAK=1 cargo test --release
+--test audit_tls13 soak -- --nocapture` (about 4 minutes in release, passes on the unmodified code). The fast test
+was run against `m218` and `m073` and fails on both. Run against the mutants `self.hs.key_update(false)` =>
 `(true)` of `Client::send_application_data` (m218) and of `Server::send_application_data` (m073) it fails with "a
 KeyUpdate that asks nothing is answered with nothing" (both runs made in release mode in the mutant worktrees).
 
@@ -121,7 +126,7 @@ The reasons are in the table. They fall into a few kinds:
   labels and the transcript are covered by the RFC 8448 traces (`traces`).
   The HKDF, record and X25519 code under them is the subject of other audits.
 * Tier 2 and the audit pass ran the survivors only; the 289 mutants killed in tier 1 were not re-run against the new file.
-* The soak test was run twice against the mutants and once on the unmodified code; it is not part of the default run.
+* The soak test was run twice against the mutants and once on the unmodified code; the fast variant is part of the default run, the full soak runs nightly.
 
 ## The mutants
 
@@ -267,7 +272,7 @@ failed (and its first failing test where cargo printed it); a mutant killed in t
 | m070 | tls13_server.rs:1864 | `self.abort(Alert::UnexpectedMessage)?;` => `self.abort(Alert::UnexpectedMessage).ok();` | equivalent | abort's only error is a failed write of the alert record, which cannot fail (plaintext or under a fresh key); the caller returns the alert as the error next either way |
 | m071 | tls13_server.rs:1140 | `self.ccs_sent = true;` => `self.ccs_sent = false;` | killed | tls13_server (hello_retry_request_message) |
 | m072 | tls13_server.rs:808 | `if cfg.server_names.iter().any(String::is_empty) {` => `if !(cfg.server_names.iter().any(String::is_empty)) {` | killed | review13 (server_accepts_a_psk_hello_without_signature_algorithms) |
-| m073 | tls13_server.rs:2093 | `self.hs.key_update(false)?;` => `self.hs.key_update(true)?;` | survived, killed by the soak test | audit_tls13: the_automatic_key_update_near_the_usage_limit_asks_for_nothing |
+| m073 | tls13_server.rs:2093 | `self.hs.key_update(false)?;` => `self.hs.key_update(true)?;` | survived, killed by the soak test and now by the fast variant | audit_tls13: the_automatic_key_update_near_the_usage_limit_asks_for_nothing |
 | m074 | tls13_server.rs:2070 | `let level = u8::from(!a.is_closure()) + 1;` => `let level = u8::from(!a.is_closure()) - 1;` | killed | tls13_server (a_bad_client_finished_over_records_is_decrypt_error_and_nothing_is_readable_after) |
 | m075 | tls13_server.rs:1574 | `if request == 1 && self.write_generation < (1 << 48) - 1 {` => `if request == 2 && self.write_generation < (1 << 48) - 1 {` | killed | review13 (server_post_handshake_and_finished_rules) |
 | m077 | tls13_server.rs:1929 | `if left < total {` => `if left <= total {` | survived, killed by new test | audit_tls13: skipped_early_data_may_use_the_whole_budget |
@@ -403,7 +408,7 @@ failed (and its first failing test where cargo printed it); a mutant killed in t
 | m214 | tls13_client.rs:589 | `if !a.is_closure() {` => `if !(!a.is_closure()) {` | killed | review13 (records_change_cipher_spec_rules) |
 | m216 | tls13_client.rs:647 | `if self.dead {` => `if !(self.dead) {` | killed | rdp_needs (authentication_can_be_deferred) |
 | m217 | tls13_client.rs:487 | `self.pump()?;` => `self.pump().ok();` | equivalent | error path unreachable: the call fails only on a record write over the key usage limit (2^24.5 records, the soak test's territory) or an unknown suite, neither possible here; the result is the same Ok otherwise |
-| m218 | tls13_client.rs:622 | `self.hs.key_update(false)?;` => `self.hs.key_update(true)?;` | survived, killed by the soak test | audit_tls13: the_automatic_key_update_near_the_usage_limit_asks_for_nothing |
+| m218 | tls13_client.rs:622 | `self.hs.key_update(false)?;` => `self.hs.key_update(true)?;` | survived, killed by the soak test and now by the fast variant | audit_tls13: the_automatic_key_update_near_the_usage_limit_asks_for_nothing |
 | m219 | tls13_client.rs:580 | `if !self.dead {` => `if !(!self.dead) {` | killed | review13 (records_alert_rules) |
 | m220 | tls13_client.rs:363 | `if self.output.len() > sealed {` => `if !(self.output.len() > sealed) {` | killed | rdp_needs (client_final_flight_is_one_buffer) |
 | m221 | tls13_client.rs:615 | `if !self.is_connected() {` => `if !(!self.is_connected()) {` | killed | tls13 (client_key_update_over_records) |

@@ -28,6 +28,8 @@ summary. The drift job only reads the public Wycheproof repository with `git clo
 is a decision for `ci.yml` and these files together. The nightly channel moves, so a Miri failure after a nightly bump
 may be the toolchain, not the crate: rerun with an earlier nightly before concluding anything.
 
+`nightly.yml` is the one scheduled workflow that needs no tool beyond the stable toolchain: every night it runs the full key-usage-limit walks of `tests/audit_record.rs` (`TLSKIT_AUDIT_SLOW`) and the soak test of `tests/audit_tls13.rs` (`TLSKIT_SOAK`) from sequence number zero, in release mode. The default `cargo test` runs the same assertions from a sequence number a few records short of the limit, through the hidden `fast_forward_sequence` hooks of the record senders.
+
 ## What each workflow does
 
 ### `assurance-mutation.yml` (weekly, Sunday)

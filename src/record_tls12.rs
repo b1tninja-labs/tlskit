@@ -662,6 +662,22 @@ impl Tls12Sender {
         self.seq
     }
 
+    /// Moves the sequence number forward to `seq`, so that a test can reach the end of the sequence space
+    /// without writing 2^64 records. It never moves backwards (that would reuse a nonce). Hidden from the
+    /// documentation: it is not part of the API.
+    ///
+    /// # Errors
+    ///
+    /// `Error::Invalid` when `seq` is below the current sequence number.
+    #[doc(hidden)]
+    pub fn fast_forward_sequence(&mut self, seq: u64) -> Result<()> {
+        if seq < self.seq {
+            return Err(Error::Invalid("sequence number cannot move backwards"));
+        }
+        self.seq = seq;
+        Ok(())
+    }
+
     /// Fragments `data` into records of at most the maximum fragment length and appends them to `out`.
     ///
     /// Empty `data` is one empty record for `ApplicationData` and an error for every other type (RFC 5246

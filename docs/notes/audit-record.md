@@ -62,6 +62,8 @@ compile. Of those 42:
 The new tests were themselves checked the way the brief asks: each of the 22 mutants above was applied again with the
 new tests in the tree and the named test fails; the tests pass on the unmutated tree (`cargo test --test audit_record`:
 18 passed, the three slow ones returning at once; with `TLSKIT_AUDIT_SLOW=1` they run about 8 minutes under load and pass).
+Wave 2 follow-up: the three walks now run in a default run from `FAST_START`, and the full walks are `full_walk_*` (21
+tests, about a second); see "Not killed".
 
 ## What the audit found weak, and the test that now holds it
 
@@ -81,7 +83,7 @@ new tests in the tree and the named test fails; the tests pass on the unmutated 
 | the epoch-0 repeat hint remembers exactly 64 numbers | `dtls_epoch0_remembers_exactly_the_last_64_sequence_numbers` |
 | `max_plaintext_len` at a path MTU that leaves no room for a single octet (plaintext and AEAD epochs) | `dtls_path_mtu_leaves_room_for_the_header_and_at_least_one_octet` |
 | the probe receiver that decides whether an early-data record is skipped copies the real receiver's version policy | `rejected_early_data_is_skipped_under_the_receivers_version_policy` |
-| the TLS 1.3 key usage limit 23,726,566, the `needs_key_update` margin of 1024 and the cut-back of a multi-record write that crosses the limit (`u09` to `u12`, `u60`) | `tls13_aes128_usage_limit_is_exact`, `tls13_aes256_usage_limit_is_exact`, `tls13_chacha_has_no_usage_limit_at_the_aes_figure` (slow, gated: `TLSKIT_AUDIT_SLOW=1 cargo test --test audit_record usage_limit`; without the variable they return at once) |
+| the TLS 1.3 key usage limit 23,726,566, the `needs_key_update` margin of 1024 and the cut-back of a multi-record write that crosses the limit (`u09` to `u12`, `u60`) | `tls13_aes128_usage_limit_is_exact`, `tls13_aes256_usage_limit_is_exact`, `tls13_chacha_has_no_usage_limit_at_the_aes_figure` (default run, from `FAST_START`; the same walks from zero as `full_walk_*`, gated: `TLSKIT_AUDIT_SLOW=1 cargo test --test audit_record full_walk`, nightly) |
 
 ## Obligations of the brief and where each is held
 
@@ -91,7 +93,7 @@ new tests in the tree and the named test fails; the tests pass on the unmutated 
 | AEAD additional data and the CBC MAC header (`seq + type + version + length`, the TLS 1.3 five-octet header) | `t60`-`t64`, `t80`, `t81`, `t98`, `t99`, `u78`, `u115`, `d93` | `record` (independent oracle), `record_version` (the version is bound into the tag) |
 | CBC MAC and padding paths (running HMAC over every candidate length, masks, `want`, `pmax`, `base`, the length gate) | `t82`-`t146` | `record`, `tls12_cbc`, `review12`; the last MAC octet by `audit_record` |
 | TLS 1.3 inner plaintext, zero padding, content type, empty and oversize records | `u66`-`u77`, `u118`-`u135` | `record`, `review13`, `record_version` |
-| KeyUpdate ratchet (label, secret update, sequence reset, generation count) | `u26`-`u34`, `u45`, `u46`, `u138` | `record` (`tls13_key_update`), in-source unit tests; the constant `MAX_GENERATION` is not reachable (below) |
+| KeyUpdate ratchet (label, secret update, sequence reset, generation count) | `u26`-`u34`, `u45`, `u46`, `u138` | `record` (`tls13_key_update`), in-source unit tests; the constant `MAX_GENERATION` by the in-source `max_generation_is_2_pow_48_minus_1` |
 | limits (2^14, 2^14+2048, 2^14+256, the 2^24.5 usage limit, the 48-bit sequence) | `r39`-`r44`, `t73`, `t74`, `t102`-`t104`, `u09`-`u17`, `u47`-`u49`, `u64`, `u65`, `u69`-`u71`, `u123`, `u124`, `d53`-`d58`, `d84`, `d85` | `record`, `review_dtls`, in-source unit tests, `audit_record` (usage limit) |
 | replay window and epoch rules | `d15`-`d45`, `d73`-`d110` | `record`, `review_dtls`, `audit_dtls`, `audit_record` (size range, epoch-0 memory) |
 | record version policy | `r09`-`r38`, `t168`, `t180`-`t185`, `u82`-`u93`, `d76`-`d81` | `record_version`, `audit_record` (first-flight flag, reported version) |
@@ -104,18 +106,15 @@ new tests in the tree and the named test fails; the tests pass on the unmutated 
 
 - Equivalent mutants and the two no-op sanity mutants are listed with their reasons in the table.
 - `u09` to `u12` and `u60` (the usage limit 23,726,566, the margin of 1024, and the cut-back of a multi-record write that
-  crosses the limit) are killed only by the three slow tests, which a default `cargo test` does not run: they return at
-  once unless `TLSKIT_AUDIT_SLOW` is set (an `#[ignore]` would have needed an open ROADMAP row for each, which
-  `tests/roadmap_rows.rs` enforces). A default run therefore does **not** hold those five mutants; a run with the variable
-  does (verified, see Result). Owner decision if wanted: add the three to the nightly assurance workflow with the
-  variable set, or give `Tls13Sender` a `#[cfg(test)]` way to start at a given sequence number so the limit can be tested
-  in microseconds.
-- `u13`, `u14` (`MAX_GENERATION` one off): the sending half refuses the `2^48`-th key update, and the constant cannot be
-  tested from outside the crate: `generation` has no setter and 2^48 ratchets are out of reach. The in-source unit test
-  `at_most_2_pow_48_minus_1_key_updates_are_sent` pins the comparison (`u45`, `u46` die) but not the constant. Owner
-  decision if wanted: a `#[cfg(test)]` unit test that sets `generation` to `MAX_GENERATION - 1` and
-  `MAX_GENERATION` and checks the constant against `(1 << 48) - 1`; the brief confines this audit to
-  `tests/audit_record.rs`.
+  crosses the limit) were first held only by the three slow walks. They are now held by a default run: the walks start
+  at `FAST_START`, 1124 records short of the limit, through the hidden `Tls13Sender::fast_forward_sequence` (wave 2
+  follow-up, branch `slow`), and the three full walks from sequence number zero remain as `full_walk_*` tests gated on
+  `TLSKIT_AUDIT_SLOW`, run nightly by `.github/workflows/nightly.yml`. Re-run with the fast tests in the tree, one
+  mutant at a time: `u09`, `u10`, `u11`, `u12` and `u60` each fail `tls13_aes128_usage_limit_is_exact` and
+  `tls13_aes256_usage_limit_is_exact`.
+- `u13`, `u14` (`MAX_GENERATION` one off) are killed by the in-source unit test
+  `record_tls13::tests::max_generation_is_2_pow_48_minus_1`, which sets `generation` to the literal 2^48-2, checks the
+  constant against the literal 281,474,976,710,655 and that the next update is refused. Both mutants fail it.
 - Mutants of the checks `seq == u64::MAX` (TLS 1.2 and 1.3 senders and receivers) and of the 48-bit DTLS sequence end
   need a sequence number the public API cannot reach (no setter, 2^48 or 2^64 records). Only the DTLS one (`d57`) is in
   the list, and the in-source unit test `the_48_bit_sequence_number_is_used_up_and_not_wrapped` kills it; the others
@@ -300,12 +299,12 @@ target); "(+n)" counts more failing tests in that binary.
 | u06 | record_tls13 | `0x1303 => Some(Self::ChaCha20Poly1305Sha256),` -> `0x1305 => Some(Self::ChaCha20Poly1305Sha256),` | killed | record: suite_code_points_and_key_block |
 | u07 | record_tls13 | `Self::Aes128GcmSha256 => 16,` -> `Self::Aes128GcmSha256 => 32,` | killed | record_version: tls13_client_hello_retry_request_record_is_0x0303_too, the_facade_config_carries_the_policy_to_both_engines, header_sanity_rules_hold_under_both_policies (+4) |
 | u08 | record_tls13 | `Self::Aes256GcmSha384 => 48,` -> `Self::Aes256GcmSha384 => 32,` | killed | record: tls13_key_update, tls13_record_protection |
-| u09 | record_tls13 | `const KEY_UPDATE_MARGIN: u64 = 1024;` -> `const KEY_UPDATE_MARGIN: u64 = 1023;` | survived tiers 1 and 2 | audit_record (slow, `TLSKIT_AUDIT_SLOW=1`): tls13_aes128_usage_limit_is_exact, tls13_aes256_usage_limit_is_exact |
-| u10 | record_tls13 | `const KEY_UPDATE_MARGIN: u64 = 1024;` -> `const KEY_UPDATE_MARGIN: u64 = 1025;` | survived tiers 1 and 2 | audit_record (slow, `TLSKIT_AUDIT_SLOW=1`): tls13_aes128_usage_limit_is_exact, tls13_aes256_usage_limit_is_exact |
-| u11 | record_tls13 | `const AES_GCM_RECORD_LIMIT: u64 = 23_726_566;` -> `const AES_GCM_RECORD_LIMIT: u64 = 23_726_565;` | survived tiers 1 and 2 | audit_record (slow, `TLSKIT_AUDIT_SLOW=1`): tls13_aes128_usage_limit_is_exact, tls13_aes256_usage_limit_is_exact |
-| u12 | record_tls13 | `const AES_GCM_RECORD_LIMIT: u64 = 23_726_566;` -> `const AES_GCM_RECORD_LIMIT: u64 = 23_726_567;` | survived tiers 1 and 2 | audit_record (slow, `TLSKIT_AUDIT_SLOW=1`): tls13_aes128_usage_limit_is_exact, tls13_aes256_usage_limit_is_exact |
-| u13 | record_tls13 | `const MAX_GENERATION: u64 = (1 << 48) - 1;` -> `const MAX_GENERATION: u64 = (1 << 48) - 2;` | survives (not reachable) | not killed: needs 2^48-1 key updates; `generation` has no setter outside `src/`, so only an in-source unit test can set it (the existing `at_most_2_pow_48_minus_1_key_updates_are_sent` pins `>=` but not the constant) |
-| u14 | record_tls13 | `const MAX_GENERATION: u64 = (1 << 48) - 1;` -> `const MAX_GENERATION: u64 = 1 << 48;` | survives (not reachable) | not killed: same as `u13` |
+| u09 | record_tls13 | `const KEY_UPDATE_MARGIN: u64 = 1024;` -> `const KEY_UPDATE_MARGIN: u64 = 1023;` | survived tiers 1 and 2; killed by the fast walks | audit_record: tls13_aes128_usage_limit_is_exact, tls13_aes256_usage_limit_is_exact (also the full_walk_* tests, nightly) |
+| u10 | record_tls13 | `const KEY_UPDATE_MARGIN: u64 = 1024;` -> `const KEY_UPDATE_MARGIN: u64 = 1025;` | survived tiers 1 and 2; killed by the fast walks | audit_record: tls13_aes128_usage_limit_is_exact, tls13_aes256_usage_limit_is_exact (also the full_walk_* tests, nightly) |
+| u11 | record_tls13 | `const AES_GCM_RECORD_LIMIT: u64 = 23_726_566;` -> `const AES_GCM_RECORD_LIMIT: u64 = 23_726_565;` | survived tiers 1 and 2; killed by the fast walks | audit_record: tls13_aes128_usage_limit_is_exact, tls13_aes256_usage_limit_is_exact (also the full_walk_* tests, nightly) |
+| u12 | record_tls13 | `const AES_GCM_RECORD_LIMIT: u64 = 23_726_566;` -> `const AES_GCM_RECORD_LIMIT: u64 = 23_726_567;` | survived tiers 1 and 2; killed by the fast walks | audit_record: tls13_aes128_usage_limit_is_exact, tls13_aes256_usage_limit_is_exact (also the full_walk_* tests, nightly) |
+| u13 | record_tls13 | `const MAX_GENERATION: u64 = (1 << 48) - 1;` -> `const MAX_GENERATION: u64 = (1 << 48) - 2;` | survived, killed by the unit test | unit tests: record_tls13::tests::max_generation_is_2_pow_48_minus_1 |
+| u14 | record_tls13 | `const MAX_GENERATION: u64 = (1 << 48) - 1;` -> `const MAX_GENERATION: u64 = 1 << 48;` | survived, killed by the unit test | unit tests: record_tls13::tests::max_generation_is_2_pow_48_minus_1 |
 | u15 | record_tls13 | `Self::ChaCha20Poly1305Sha256 => u64::MAX,` -> `Self::ChaCha20Poly1305Sha256 => AES_GCM_RECORD_LIMIT,` | killed | unit tests: record_tls13::tests::key_usage_limits_and_key_update_signal |
 | u16 | record_tls13 | `...Self::Aes128GcmSha256 \| Self::Aes256GcmSha384 => AES_GCM_RECORD_LIMIT, Self::ChaCha20Poly1305Sha256 ...` -> `...Self::Aes128GcmSha256 => AES_GCM_RECORD_LIMIT, Self::Aes256GcmSha384 \| Self::ChaCha20Poly1305Sha256 ...` | killed | unit tests: record_tls13::tests::key_usage_limits_and_key_update_signal |
 | u17 | record_tls13 | `...Self::Aes128GcmSha256 \| Self::Aes256GcmSha384 => AES_GCM_RECORD_LIMIT, Self::ChaCha20Poly1305Sha256 => u64::MAX,...` -> `...Self::Aes256GcmSha384 \| Self::ChaCha20Poly1305Sha256 => AES_GCM_RECORD_LIMIT, Self::Aes128GcmSha256 => u64::MAX,...` | killed | unit tests: record_tls13::tests::key_usage_limits_and_key_update_signal |
@@ -340,7 +339,7 @@ target); "(+n)" counts more failing tests in that binary.
 | u56 | record_tls13 | `if self.keys.is_none() && (ct == ContentType::ApplicationData \|\| padding != 0) {` -> `if self.keys.is_none() && (ct == ContentType::ApplicationData && padding != 0) {` | killed | record: tls13_record_protection |
 | u58 | record_tls13 | `if self.keys.is_none() && (ct == ContentType::ApplicationData \|\| padding != 0) {` -> `if self.keys.is_none() && (ct != ContentType::ApplicationData \|\| padding != 0) {` | killed | record_version: tls13_server_judges_the_clienthello_and_every_later_record, the_facade_config_carries_the_policy_to_both_engines, tls13_client_hello_retry_request_record_is_0x0303_too (+2) |
 | u59 | record_tls13 | `if self.keys.is_none() && (ct == ContentType::ApplicationData \|\| padding != 0) {` -> `if self.keys.is_none() && (ct == ContentType::ApplicationData \|\| padding == 0) {` | killed | record_version: tls13_server_judges_the_clienthello_and_every_later_record, the_facade_config_carries_the_policy_to_both_engines, tls13_client_hello_retry_request_record_is_0x0303_too (+2) |
-| u60 | record_tls13 | `if r.is_err() { out.truncate(start); }` -> `(nothing)` | survived tiers 1 and 2 | audit_record (slow, `TLSKIT_AUDIT_SLOW=1`): tls13_aes128_usage_limit_is_exact, tls13_aes256_usage_limit_is_exact |
+| u60 | record_tls13 | `if r.is_err() { out.truncate(start); }` -> `(nothing)` | survived tiers 1 and 2; killed by the fast walks | audit_record: tls13_aes128_usage_limit_is_exact, tls13_aes256_usage_limit_is_exact (also the full_walk_* tests, nightly) |
 | u61 | record_tls13 | `data.chunks(self.max_fragment)` -> `data.chunks(self.max_fragment + 1)` | killed | record: record_limits_and_fragmentation |
 | u63 | record_tls13 | `put_tls_header(out, ct, self.plaintext_version, len);` -> `put_tls_header(out, ct, TLS12_VERSION, len);` | killed | record: tls13_record_protection |
 | u64 | record_tls13 | `if k.seq >= k.suite.hard_limit() {` -> `if k.seq > k.suite.hard_limit() {` | killed | unit tests: record_tls13::tests::key_usage_limits_and_key_update_signal |

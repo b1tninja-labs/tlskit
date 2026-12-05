@@ -327,6 +327,27 @@ impl DtlsSender {
         self.epochs.iter().find(|e| e.epoch == epoch).map(|e| e.seq)
     }
 
+    /// Moves the sequence number of `epoch` forward to `seq`, so that a test can reach the 48-bit limit without
+    /// writing 2^48 records. It never moves backwards (that would reuse a nonce). Hidden from the documentation:
+    /// it is not part of the API.
+    ///
+    /// # Errors
+    ///
+    /// `Error::Invalid` for an unknown epoch or when `seq` is below the current sequence number.
+    #[doc(hidden)]
+    pub fn fast_forward_sequence(&mut self, epoch: u16, seq: u64) -> Result<()> {
+        let e = self
+            .epochs
+            .iter_mut()
+            .find(|e| e.epoch == epoch)
+            .ok_or(Error::Invalid("unknown epoch"))?;
+        if seq < e.seq {
+            return Err(Error::Invalid("sequence number cannot move backwards"));
+        }
+        e.seq = seq;
+        Ok(())
+    }
+
     fn pmtu_room(&self) -> usize {
         self.pmtu
             .map_or(usize::MAX, |p| p.saturating_sub(DTLS_HEADER_LEN))

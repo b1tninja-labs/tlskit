@@ -1774,6 +1774,20 @@ impl<S: Signer> Server<S> {
         self.hs.set_time(now_ms);
     }
 
+    /// Moves the sending and the receiving sequence numbers forward, as if that many records had gone each way, so
+    /// that a test can reach the key usage limit without 2^24.5 records (see
+    /// [`Tls13Sender::fast_forward_sequence`]). Both ends of a connection must be moved to the same value. Hidden
+    /// from the documentation: it is not part of the API.
+    ///
+    /// # Errors
+    ///
+    /// `Error::Invalid` before the traffic keys are installed or when a value is below the current one.
+    #[doc(hidden)]
+    pub fn fast_forward_sequences(&mut self, send: u64, receive: u64) -> Result<()> {
+        self.tx.fast_forward_sequence(send)?;
+        self.rx.fast_forward_sequence(receive)
+    }
+
     /// True when the handshake is complete and this side has not closed.
     #[must_use]
     pub fn is_connected(&self) -> bool {

@@ -435,25 +435,26 @@ fn drain_events_s(s: &mut Server<EcSigner>) -> usize {
 
 /// Kills `cli_auto_ku_requests` (`self.hs.key_update(false)` => `(true)` in `Client::send_application_data`) and the
 /// same mutant of `Server::send_application_data`: the KeyUpdate a sender makes near its key usage limit does not
-/// ask the peer to update in return (RFC 9846 section 4.7.3), so the peer answers with nothing. Needs 23.7 million
-/// records to reach the limit, so it runs only when `TLSKIT_SOAK` is set (an `#[ignore]` would need a ROADMAP row):
-/// `TLSKIT_SOAK=1 cargo test --release --test audit_tls13 the_automatic -- --nocapture`.
-#[test]
-fn the_automatic_key_update_near_the_usage_limit_asks_for_nothing() {
-    if std::env::var_os("TLSKIT_SOAK").is_none() {
-        eprintln!("soak test skipped: set TLSKIT_SOAK=1 and run in release mode");
-        return;
-    }
+/// ask the peer to update in return (RFC 9846 section 4.7.3), so the peer answers with nothing. The sequence numbers
+/// of both ends are moved to `start` (`fast_forward_sequences`), so the walk to the limit is a few records.
+fn automatic_key_update_near_the_limit(start: u64) {
     // Client to server.
     let (mut c, mut s) = connected_pair();
-    let mut sent = 0u64;
+    if start > 0 {
+        c.fast_forward_sequences(start, start).unwrap();
+        s.fast_forward_sequences(start, start).unwrap();
+    }
+    let mut sent = start;
+    let mut batch = 0;
     while sent < RECORDS_BEFORE_AUTOMATIC_KEY_UPDATE {
         c.send_application_data(b"x").unwrap();
         sent += 1;
-        if sent % 8192 == 0 {
+        batch += 1;
+        if batch == 8192 {
             s.handle_input(&c.take_output()).unwrap();
             assert_eq!(drain_events_s(&mut s), 8192);
             assert!(s.take_output().is_empty());
+            batch = 0;
         }
     }
     s.handle_input(&c.take_output()).unwrap();
@@ -486,14 +487,21 @@ fn the_automatic_key_update_near_the_usage_limit_asks_for_nothing() {
     );
     // Server to client.
     let (mut c, mut s) = connected_pair();
-    let mut sent = 0u64;
+    if start > 0 {
+        c.fast_forward_sequences(start, start).unwrap();
+        s.fast_forward_sequences(start, start).unwrap();
+    }
+    let mut sent = start;
+    let mut batch = 0;
     while sent < RECORDS_BEFORE_AUTOMATIC_KEY_UPDATE {
         s.send_application_data(b"x").unwrap();
         sent += 1;
-        if sent % 8192 == 0 {
+        batch += 1;
+        if batch == 8192 {
             c.handle_input(&s.take_output()).unwrap();
             assert_eq!(drain_events_c(&mut c), 8192);
             assert!(c.take_output().is_empty());
+            batch = 0;
         }
     }
     c.handle_input(&s.take_output()).unwrap();
@@ -502,6 +510,23 @@ fn the_automatic_key_update_near_the_usage_limit_asks_for_nothing() {
     c.handle_input(&s.take_output()).unwrap();
     assert_eq!(drain_events_c(&mut c), 1);
     assert!(c.take_output().is_empty());
+}
+
+/// The default run: both ends start 50 records short of the point where the sender asks for a KeyUpdate.
+#[test]
+fn the_automatic_key_update_near_the_usage_limit_asks_for_nothing() {
+    automatic_key_update_near_the_limit(RECORDS_BEFORE_AUTOMATIC_KEY_UPDATE - 50);
+}
+
+/// The soak run from sequence number zero (23.7 million records each way): only when `TLSKIT_SOAK` is set, which the
+/// nightly workflow does: `TLSKIT_SOAK=1 cargo test --release --test audit_tls13 soak -- --nocapture`.
+#[test]
+fn soak_the_automatic_key_update_near_the_usage_limit_from_zero() {
+    if std::env::var_os("TLSKIT_SOAK").is_none() {
+        eprintln!("soak test skipped: set TLSKIT_SOAK=1 and run in release mode");
+        return;
+    }
+    automatic_key_update_near_the_limit(0);
 }
 
 // ------------------------------------------------------------------ the extension table of RFC 9846 section 4.3
