@@ -10,6 +10,7 @@
     clippy::items_after_statements
 )]
 
+mod cache_support;
 mod common;
 mod facade_support;
 mod tls12_support;
@@ -460,7 +461,7 @@ fn replay13(
 fn resumption_sequence13(client_groups: &[u16], server_groups: &[u16]) {
     for suite in ALL13 {
         let mut store = MemorySessionStore::new(8, Policy12::default());
-        let ledger = TicketLedger::new(16);
+        let ledger = cache_support::ledger13(16);
         // 1. Full handshake: the server issues one ticket after the client's Finished.
         let mut c1 = client13(
             suite,
@@ -552,6 +553,72 @@ fn resumption_sequence13(client_groups: &[u16], server_groups: &[u16]) {
         // The client's own store handed the ticket out once and holds none now.
         assert_eq!(store3.ticket_count(), 0);
     }
+}
+
+/// One ticket, two server connections on two threads sharing one ledger (`SharedLedger`): the ticket resumes on exactly
+/// one of them, whichever spends it first, and the other does a full handshake. (If the ledger did not record a spent
+/// ticket, or the check and the spend were not one step under the lock, both would resume.)
+#[test]
+fn tls13_a_ticket_resumes_once_across_threads() {
+    use std::sync::{Arc, Barrier};
+    let suite = 0x1301;
+    let g = [0x001d_u16];
+    let mut store = MemorySessionStore::new(8, Policy12::default());
+    let ledger = cache_support::ledger13(16);
+    let mut c1 = client13(suite, &g, ResumeConfig::from_store(&mut store, NAME, T0));
+    let mut s1 = server13(suite, &g, Some(resumption13(T0, 1, Some(ledger.clone()))));
+    run(&mut c1, &mut s1, usize::MAX).unwrap();
+    assert_eq!(c1.t.store_tickets(&mut store, T0), 1);
+    let secret =
+        c1.t.handshake()
+            .secrets()
+            .resumption_secret()
+            .unwrap()
+            .to_vec();
+    let t = store.take(NAME, T0).unwrap();
+    let dup = replay13(&t, &secret, t.lifetime_secs(), |_| {});
+    store.insert(t, T0);
+    let mut store2 = MemorySessionStore::new(8, Policy12::default());
+    let later = T0 + 5_000;
+    store2.insert(dup, later);
+
+    // Both connections are built here and moved to their threads; only the ledger is shared.
+    let mut pairs = Vec::new();
+    for st in [&mut store, &mut store2] {
+        let mut c = client13(suite, &g, ResumeConfig::from_store(st, NAME, later));
+        c.now = later;
+        let s = server13(
+            suite,
+            &g,
+            Some(resumption13(later, 1, Some(ledger.clone()))),
+        );
+        pairs.push((c, s));
+    }
+    let barrier = Arc::new(Barrier::new(2));
+    let threads: Vec<_> = pairs
+        .into_iter()
+        .map(|(mut c, mut s)| {
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                run(&mut c, &mut s, usize::MAX).unwrap();
+                hs13_done(&mut c, &mut s);
+                (c.t.is_resumed(), s.t.handshake().is_resumed())
+            })
+        })
+        .collect();
+    let results: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+    let resumed = results.iter().filter(|r| r.1).count();
+    assert_eq!(resumed, 1, "the ticket resumed once: {results:?}");
+    assert!(
+        results.iter().all(|r| r.0 == r.1),
+        "client and server agree: {results:?}"
+    );
+    assert_eq!(
+        ledger.len(),
+        1,
+        "one spent ticket, from the first connection"
+    );
 }
 
 #[test]
@@ -962,7 +1029,7 @@ fn first12(
 #[test]
 fn tls12_resumption_by_session_id() {
     for (suite, group) in [(0xc02b, X25519), (0xc030, P256), (0xcca8, P384)] {
-        let cache = SessionCache12::new(4);
+        let cache = cache_support::cache12(4);
         let mut store = MemorySessionStore::new(4, policy());
         let (c1, _s1) = first12(suite, group, false, &cache, &mut store);
         assert_eq!(c1.t.authenticator().calls.len(), 1);
@@ -999,7 +1066,7 @@ fn tls12_resumption_by_session_id() {
 fn tls12_resumption_by_ticket() {
     for (suite, group) in [(0xc02c, X25519), (0xc02f, P256), (0xcca9, P384)] {
         for renew in [false, true] {
-            let cache = SessionCache12::new(4);
+            let cache = cache_support::cache12(4);
             let mut store = MemorySessionStore::new(4, policy());
             let (c1, s1) = first12(suite, group, true, &cache, &mut store);
             assert_eq!(c1.t.authenticator().calls.len(), 1);
@@ -1051,11 +1118,11 @@ fn tls12_resumption_falls_back_to_a_full_handshake() {
     };
     // By id: an id the server never issued, a session older than the server's limit.
     for case in 0..2 {
-        let cache = SessionCache12::new(4);
+        let cache = cache_support::cache12(4);
         let mut store = MemorySessionStore::new(4, policy());
         first12(suite, group, false, &cache, &mut store);
         let (server_cache, max_age) = match case {
-            0 => (SessionCache12::new(4), 3600),
+            0 => (cache_support::cache12(4), 3600),
             _ => (cache.clone(), 5),
         };
         let mut c = fresh_client(&mut store, later, false);
@@ -1081,7 +1148,7 @@ fn tls12_resumption_falls_back_to_a_full_handshake() {
     }
     // By ticket: another key, a flipped bit, a server that stopped issuing tickets, a ticket past the server's limit.
     for case in 0..4 {
-        let cache = SessionCache12::new(4);
+        let cache = cache_support::cache12(4);
         let mut store = MemorySessionStore::new(4, policy());
         let (c1, _) = first12(suite, group, true, &cache, &mut store);
         if case == 1 {
@@ -1116,7 +1183,7 @@ fn tls12_resumption_falls_back_to_a_full_handshake() {
     }
     // A client that presents a ticket the server cannot use and a session id that is in its cache: the id is not
     // used for resumption while a ticket is presented (RFC 5077 section 3.4), so this is a full handshake.
-    let cache = SessionCache12::new(4);
+    let cache = cache_support::cache12(4);
     let mut store = MemorySessionStore::new(4, policy());
     first12(suite, group, false, &cache, &mut store);
     assert_eq!(cache.len(), 1);
@@ -1148,7 +1215,7 @@ fn tls12_resumption_requires_the_same_server_name() {
             ("other.test", false),
             ("example.tes", false),
         ] {
-            let cache = SessionCache12::new(4);
+            let cache = cache_support::cache12(4);
             let mut store = MemorySessionStore::new(4, policy());
             first12(suite, group, by_ticket, &cache, &mut store);
             // The client itself offers a session only to the name it was made for, so the stored session is
@@ -1181,7 +1248,7 @@ fn tls12_resumption_and_the_extended_main_secret() {
     // session type is public data), and the server's cache seeded with the same master secret: this drives the EMS
     // rules of RFC 7627 5.3 on the server without a client that can omit the extension in a full handshake.
     let (suite, group) = (0xc02b, X25519);
-    let cache = SessionCache12::new(4);
+    let cache = cache_support::cache12(4);
     let mut store = MemorySessionStore::new(4, policy());
     let (c1, _) = first12(suite, group, false, &cache, &mut store);
     drop(c1);
@@ -1194,7 +1261,7 @@ fn tls12_resumption_and_the_extended_main_secret() {
         ..policy()
     };
     let attempt = |client_ems: bool, server_ems: bool, allow: bool| {
-        let cache = SessionCache12::new(4);
+        let cache = cache_support::cache12(4);
         cache.insert(&id, &master, suite, server_ems, T0, Some(NAME));
         let mut c = client12(
             cfg12(suite, group),
@@ -1249,7 +1316,7 @@ fn tls12_resumption_and_the_extended_main_secret() {
 fn tls12_a_failed_connection_makes_the_server_forget_the_session() {
     // RFC 5246 7.2.2: the identifier of a connection that ended with a fatal alert must not be resumed again.
     let (suite, group) = (0xc02b, X25519);
-    let cache = SessionCache12::new(4);
+    let cache = cache_support::cache12(4);
     let mut store = MemorySessionStore::new(4, policy());
     first12(suite, group, false, &cache, &mut store);
     assert_eq!(cache.len(), 1);

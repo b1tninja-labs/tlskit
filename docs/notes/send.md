@@ -10,13 +10,8 @@ Branch `ctsend`, 2026-12-04. No protocol fact was needed; no `primarysource` doc
 TLS 1.3, DTLS), the three signers, `MemorySessionStore`, `CookieGenerator` and the server configuration types. `A`
 is the caller's `Authenticator`: the client is `Send` exactly when it is.
 
-**Not done (owner decision, ROADMAP row `send::the_server_engines_are_send`):** `tls12_server::{Server, ServerHandshake}`,
-`dtls_server::Server`, `tls13_server::{Server, ServerHandshake}` and the two shared caches `SessionCache12` and
-`TicketLedger`. The caches are cheap-to-clone handles over `Rc<RefCell<VecDeque<..>>>`, shared by every connection of one
-server through `&self` methods. Sharing across threads needs a lock; the `no_std` core has none (`std::sync::Mutex` is
-`std`; a spin lock needs `UnsafeCell`, i.e. `unsafe`, which the core forbids). The remedy that fits is the one taken below
-for the session store: a trait the caller implements over a lock of its choosing (`tlskit-io` would supply the `Mutex`
-version). It changes the signature of `SessionCache12::new` and `TicketLedger::new`, so it was left for a decision.
+The server engines followed (section "The server engines" below, owner decision D16): `tls12_server::{Server, ServerHandshake}`,
+`tls13_server::{Server, ServerHandshake}`, `dtls_server::Server` and the two shared caches `SessionCache12` and `TicketLedger`.
 
 ## What blocked it
 
@@ -65,3 +60,67 @@ record layer themselves.
 * A target without atomics (`target_has_atomic = "ptr"` false) cannot build `alloc::sync::Arc`; the CI target
   `x86_64-unknown-none` has them. The crate declares no such target.
 * No data race can be shown by a compile-time assertion: `Send` here is the compiler's, over safe code only.
+
+## The server engines (branch `serversend`, 2026-12-05)
+
+No protocol fact was needed; no `primarysource` document was read for this change.
+
+The server engines held nothing that was not `Send` except the two shared resumption caches. `SessionCache12` and
+`TicketLedger` were cheap-to-clone handles over `Rc<RefCell<VecDeque<..>>>`, shared by every connection of one server through
+`&self` methods. They now take the treatment the client's `SessionStoreHandle` got: the state is a plain struct
+(`tls12_server_resume::CacheState12`, `tls13_server_resume::LedgerState`), the lock is a trait the caller implements
+(`SharedCache12`, `SharedLedger`: `Send + Sync`, one method `with(&self, f: &mut dyn FnMut(&mut State))`), and the cache is a
+handle over `Arc<dyn Shared..>`. The `no_std` core still holds no lock. `tlskit_io::store::{LockedCache12, LockedLedger}` are the
+`Mutex` implementations (a poisoned lock still serves: the state holds sessions and ticket identities only);
+`tests/cache_support::{cache12, ledger13}` are the test ones.
+
+Decisions inside the decision:
+
+* **`with` waits, and runs `f` exactly once.** Unlike the client's `SharedSessionStore::with` (a `try_lock`, because the facade
+  must not block inside a call), a server cache is on the path of every handshake and the critical section is a few
+  comparisons, so a busy lock is waited for. A busy-skipping `remove` would leave the id of a failed connection resumable
+  (RFC 5246 section 7.2.2 as already cited in `tls12_server_resume`), and a busy-skipping ledger would let a ticket be replayed.
+  An implementation that does not run `f` fails safe: the cache finds nothing and stores nothing (a full handshake) and the
+  ledger reports every ticket spent and refuses to spend (`TicketLedger::is_spent` is `true`, `spend` is `false`).
+* **The spend is the decision.** `Resumption13::accept` used to test `is_spent` in `open_ticket` and spend after the binder
+  verified: two steps, so two connections on two threads could both pass the test before either spent. `LedgerState::spend` is
+  now test-and-insert in one step under the lock and returns whether this call spent the ticket; `accept` moves on to the
+  next identity (a full handshake if there is none) when it did not. The early `is_spent` stays as a cheap refusal.
+* **No lock-free default.** A convenience that keeps the old call shape and is still `Send` would need a handle that clones to
+  shared state without a lock, which safe `no_std` code cannot build (no `Mutex`, and `UnsafeCell` is `unsafe`). A handle that
+  owns its state and does not share would silently break the "every connection of one server shares one cache" contract, so it
+  was not added. A single-threaded caller uses the same `Locked*` types; an uncontended `Mutex` is cheap.
+
+### API breaks (compile-time)
+
+1. `SessionCache12::new(capacity)` is `SessionCache12::new(lock: impl SharedCache12 + 'static)`, with
+   `SessionCache12::shared(Arc<dyn SharedCache12>)` to keep access; the capacity moves to `CacheState12::new(capacity)`. In a
+   program that links `tlskit-io`: `LockedCache12::new(64).handle()`.
+2. `TicketLedger::new(capacity)` is `TicketLedger::new(lock: impl SharedLedger + 'static)` and `TicketLedger::shared(..)`, with
+   `LedgerState::new(capacity)`; `LockedLedger::new(256).handle()`.
+3. `SessionCache12` and `TicketLedger` are `Send + Sync` and still `Clone` (a clone shares the state). `len`, `is_empty` and
+   `contains` are unchanged in shape. `SessionCache12::insert` is unchanged.
+
+Call sites updated: `tlskit-cli/src/listen.rs`; `tests/{audit_tls12,audit_tls13,facade_resume,loopback,noleak,review12}.rs`
+through `tests/cache_support::{cache12, ledger13}` (`review12` too).
+
+### Evidence
+
+* `tests/send.rs::the_server_engines_are_send`: the nine compile-time assertions (the stub's comments, now live). The only
+  types that failed them before the change were the two caches and, through them, `Resumption12`, `Resumption13` and every
+  server holding one; no other field of the server engines needed a change.
+* `tests/loopback.rs::tls13_a_ticket_resumes_once_across_threads`: one ticket, two (client, server) pairs built on the main
+  thread and moved to two threads that start together on a `Barrier`, one shared ledger; exactly one server resumes, the other
+  does a full handshake, and the ledger holds one spent ticket. The existing sequential refusal
+  (`resumption_sequence13`, step 3) is unchanged.
+* `tlskit-io/tests/store::the_server_caches_are_shared_through_their_handles_across_threads`: four threads insert through
+  handles of one `LockedCache12`; the caller sees all four through `lock()`; a poisoned lock still serves.
+* Unit tests in `tls12_server_resume` and `tls13_server_resume` keep their eviction, replace and "a handle shares the state"
+  checks over a test `Mutex`; the ledger's now also checks that a second `spend` of the same identity is refused.
+* Mutations (one at a time, each reverted; results below).
+
+### Not checked
+
+* The threaded test shows one winner for a ticket presented on two threads; it cannot show the absence of every
+  interleaving that matters, only that the check-and-spend step is one critical section (a mutant that splits it is listed
+  below).

@@ -8,6 +8,7 @@
     clippy::items_after_statements
 )]
 
+mod cache_support;
 mod common;
 mod facade_support;
 mod tls12_support;
@@ -312,7 +313,7 @@ fn a_resuming_hello_asks_for_tickets_and_offers_what_is_stored() {
 #[test]
 fn tls13_full_then_resumed_then_resumed_again() {
     let st = store();
-    let ledger = TicketLedger::new(16);
+    let ledger = cache_support::ledger13(16);
     let mut c1 = client(builder(Some(&st), true), 1, T0);
     let mut s1 = server13(
         &[X25519],
@@ -490,7 +491,7 @@ fn tls13_alpn_is_answered_on_the_full_and_the_resumed_handshake() {
 fn tls12_resumption_by_session_id_and_by_ticket() {
     for (by_ticket, suite) in [(false, 0xc02b_u16), (true, 0xc02c), (false, 0xcca9)] {
         let st = store();
-        let cache = SessionCache12::new(4);
+        let cache = cache_support::cache12(4);
         let mk = |now| {
             let r = if by_ticket {
                 res12(None, true, now)
@@ -556,13 +557,13 @@ fn tls12_resumption_by_session_id_and_by_ticket() {
 #[test]
 fn tls12_a_server_that_forgot_the_session_gets_a_full_handshake() {
     let st = store();
-    let cache = SessionCache12::new(4);
+    let cache = cache_support::cache12(4);
     let mut c1 = client(builder(Some(&st), true), 1, T0);
     let mut s1 = server12(0xc02b, Some(res12(Some(&cache), false, T0)));
     run(&mut c1, &mut s1, usize::MAX).unwrap();
     assert_eq!(st.lock().session_count(), 1);
     // A new server with an empty cache: the id is not echoed, the handshake is a full one, a new session is stored.
-    let empty = SessionCache12::new(4);
+    let empty = cache_support::cache12(4);
     let mut c2 = client(builder(Some(&st), true), 2, T0 + 1000);
     let mut s2 = server12(0xc02b, Some(res12(Some(&empty), false, T0 + 1000)));
     run(&mut c2, &mut s2, usize::MAX).unwrap();
@@ -586,7 +587,7 @@ fn tls12_a_server_that_forgot_the_session_gets_a_full_handshake() {
 #[test]
 fn tls12_a_failed_connection_makes_the_client_forget_the_session() {
     let st = store();
-    let cache = SessionCache12::new(4);
+    let cache = cache_support::cache12(4);
     let mut c1 = client(builder(Some(&st), true), 1, T0);
     let mut s1 = server12(0xc02b, Some(res12(Some(&cache), false, T0)));
     run(&mut c1, &mut s1, usize::MAX).unwrap();
@@ -608,7 +609,7 @@ fn tls12_a_failed_connection_makes_the_client_forget_the_session() {
 #[test]
 fn tls12_ceiling_resumption_and_the_extended_main_secret_policy() {
     let st = store();
-    let cache = SessionCache12::new(4);
+    let cache = cache_support::cache12(4);
     let b = |s: &Store| {
         let mut b = builder(Some(s), true);
         b.ceiling = ProtocolVersion::Tls12;
@@ -646,8 +647,8 @@ fn version_fallback_a_tls12_only_server_after_a_tls13_ticket() {
     // The store holds a TLS 1.3 ticket and a TLS 1.2 session for the name. The combined hello offers both; a TLS 1.2
     // server resumes the session, a TLS 1.3 server resumes the ticket.
     let st = store();
-    let cache = SessionCache12::new(4);
-    let ledger = TicketLedger::new(8);
+    let cache = cache_support::cache12(4);
+    let ledger = cache_support::ledger13(8);
     let mut c = client(builder(Some(&st), true), 1, T0);
     let mut s = server13(
         &[X25519],
@@ -1240,7 +1241,7 @@ fn a_cached_tls12_session_id_turns_on_the_dummy_change_cipher_spec() {
         facade_support::plain_records(&second_flight)
     };
     let st = store();
-    let cache = SessionCache12::new(4);
+    let cache = cache_support::cache12(4);
     let mut c = client(builder(Some(&st), true), 1, T0);
     let mut s = server12(0xc02b, Some(res12(Some(&cache), false, T0)));
     run(&mut c, &mut s, usize::MAX).unwrap();

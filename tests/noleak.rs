@@ -14,6 +14,7 @@
     clippy::format_collect
 )]
 
+mod cache_support;
 mod common;
 mod dtls_support;
 mod tls12_resume_support;
@@ -400,6 +401,12 @@ const INVENTORY: &[(&str, &str, Class, &str)] = &[
         "SessionCache12",
         Class::Secret,
         "cached sessions: session id and main secret",
+    ),
+    (
+        "tls13_server_resume.rs",
+        "LedgerState",
+        Class::Public,
+        "spent ticket nonces behind the caller's lock, which are the first octets of a ticket on the wire; Debug shows a count",
     ),
     (
         "tls12_server_resume.rs",
@@ -2143,7 +2150,7 @@ const WIPES: &[(&str, &str, Wipe)] = &[
     (
         "tls12_server_resume.rs",
         "SessionCache12",
-        Via("tls12_server_resume.rs", "Entry"),
+        ViaGeneric("tls12_server_resume.rs", "Entry"),
     ),
     (
         "tls12_server_resume.rs",
@@ -3323,8 +3330,8 @@ fn tls12_resumption(cov: &mut Coverage) {
 
 fn server_side_resumption(cov: &mut Coverage) {
     use tlskit::tls12_server::Server as Server12;
-    use tlskit::tls12_server_resume::{Resumption12, SessionCache12};
-    use tlskit::tls13_server_resume::{Resumption13, TicketKey, TicketLedger};
+    use tlskit::tls12_server_resume::Resumption12;
+    use tlskit::tls13_server_resume::{Resumption13, TicketKey};
 
     // The ticket key, alone and inside the resumption settings of both servers.
     let key_bytes: [u8; 32] = arr(90);
@@ -3336,14 +3343,19 @@ fn server_side_resumption(cov: &mut Coverage) {
     let r13 = Resumption13::new(TicketKey::new(key_bytes), tls12_support::random(1));
     assert_debug_clean("Resumption13", &r13, &marks);
     cov.hit("tls13_server_resume.rs", "Resumption13");
-    let ledger = TicketLedger::new(4);
+    let ledger = cache_support::ledger13(4);
     assert_debug_clean("TicketLedger", &ledger, &marks);
     cov.hit("tls13_server_resume.rs", "TicketLedger");
+    let state = tlskit::tls13_server_resume::LedgerState::new(4);
+    assert_debug_clean("LedgerState", &state, &marks);
+    cov.hit("tls13_server_resume.rs", "LedgerState");
 
-    let cache = SessionCache12::new(4);
+    let cache = cache_support::cache12(4);
     cache.insert(&[7u8; 32], &master, 0xc02b, true, 1, None);
     assert_debug_clean("SessionCache12", &cache, &marks);
     cov.hit("tls12_server_resume.rs", "SessionCache12");
+    let state = tlskit::tls12_server_resume::CacheState12::new(4);
+    assert_debug_clean("CacheState12", &state, &marks);
     let r12 = Resumption12 {
         cache: Some(cache.clone()),
         ticket_key: Some(TicketKey::new(key_bytes)),

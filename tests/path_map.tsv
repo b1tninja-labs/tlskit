@@ -18,7 +18,7 @@ src/ct.rs	audit_hash,constant_time,ct,timing
 src/dtls.rs	apigaps,audit_dtls,dtls,dtls_server,noleak,rdp_needs,review_dtls,send
 src/dtls_cookie.rs	apigaps,audit_dtls,dtls,dtls_cookie,dtls_server,fuzz_sweep,noleak,rdp_needs,review_dtls,robustness,send
 src/dtls_frag.rs	apigaps,audit_dtls,dtls,dtls_frag,dtls_server,fuzz_sweep,noleak,rdp_needs,review_dtls,robustness
-src/dtls_server.rs	apigaps,dtls,dtls_server,noleak
+src/dtls_server.rs	apigaps,dtls,dtls_server,noleak,send
 src/dtls_timer.rs	audit_dtls,dtls_server,dtls_timer,rdp_needs
 src/ecdsa.rs	apigaps,audit_der,audit_dtls,audit_ec,audit_hash,audit_record,audit_rsa,audit_tls12,audit_tls13,auth,bignum,constant_time,dtls,dtls_frag,dtls_server,ec_ecdsa,ec_nist,ec_x25519,exporter,facade_resume,fuzz_sweep,hash,hkdf,hmac,loopback,noleak,pk_speed,prf,rdp_needs,record,record_version,resume,review_dtls,robustness,robustness_servers,rsa,second_reader,send,sigverify,tls12,tls12_cbc,tls12_resume,tls12_server,tls13,tls13_server,tls_facade,traces,wipe,wycheproof,wycheproof_extra
 src/error.rs	apigaps,audit_aead,audit_der,audit_dtls,audit_ec,audit_hash,audit_record,audit_rsa,audit_tls12,audit_tls13,auth,bignum,chacha,dtls,dtls_cookie,dtls_frag,dtls_server,ec_ecdsa,ec_nist,error,exporter,facade_resume,fuzz_sweep,gcm,hkdf,loopback,noleak,rdp_needs,record,record_version,resume,review12,review13,review_dtls,robustness,robustness_servers,rsa,send,sigverify,tls12,tls12_cbc,tls12_resume,tls12_server,tls13,tls13_server,tls_facade,traces,wire
@@ -47,14 +47,14 @@ src/tls12_cbc.rs	=tls12,tls12_msg
 src/tls12_events.rs	=tls12
 src/tls12_msg.rs	apigaps,audit_dtls,audit_tls12,dtls,dtls_server,exporter,facade_resume,fuzz_sweep,loopback,noleak,rdp_needs,record_version,resume,review12,review_dtls,robustness,robustness_servers,tls12,tls12_cbc,tls12_resume,tls12_server
 src/tls12_server.rs	apigaps,audit_dtls,audit_tls12,auth,dtls,dtls_server,exporter,facade_resume,fuzz_sweep,loopback,noleak,rdp_needs,record_version,resume,review12,review_dtls,robustness,robustness_servers,send,tls12,tls12_cbc,tls12_resume,tls12_server,tls_facade
-src/tls12_server_resume.rs	audit_tls12,facade_resume,loopback,noleak,review12
+src/tls12_server_resume.rs	audit_tls12,audit_tls13,facade_resume,loopback,noleak,review12,send
 src/tls13.rs	apigaps,audit_dtls,audit_hash,audit_record,audit_rsa,audit_tls12,audit_tls13,auth,bignum,constant_time,dtls,dtls_frag,dtls_server,exporter,facade_resume,fuzz_sweep,hash,hkdf,hmac,loopback,noleak,pk_speed,prf,rdp_needs,record,record_version,resume,review13,review_dtls,robustness,robustness_servers,rsa,send,sigverify,tls12,tls12_cbc,tls12_resume,tls12_server,tls13,tls13_server,tls_facade,traces,wipe,wycheproof,wycheproof_extra
 src/tls13_client.rs	=tls13
 src/tls13_keys.rs	=tls13,tls13_server,tls13_server_resume
 src/tls13_msg.rs	=tls13,tls13_server,tls13_server_resume
 src/tls13_resume.rs	=tls13
 src/tls13_server.rs	apigaps,noleak,send
-src/tls13_server_resume.rs	audit_tls12,audit_tls13,facade_resume,loopback,noleak,review13
+src/tls13_server_resume.rs	audit_tls12,audit_tls13,facade_resume,loopback,noleak,review12,review13,send
 src/weier.rs	=ecdsa,p256,p384
 src/wire.rs	apigaps,audit_dtls,audit_tls12,auth,dtls,dtls_server,exporter,facade_resume,fuzz_sweep,loopback,noleak,rdp_needs,record_version,resume,review13,review_dtls,robustness,robustness_servers,send,tls12,tls12_cbc,tls12_resume,tls12_server,tls_facade,wire
 src/x25519.rs	apigaps,audit_dtls,audit_ec,audit_hash,audit_record,audit_rsa,audit_tls12,audit_tls13,auth,bignum,constant_time,dtls,dtls_frag,dtls_server,ec_x25519,exporter,facade_resume,fuzz_sweep,hash,hkdf,hmac,loopback,noleak,pk_speed,prf,rdp_needs,record,record_version,resume,review12,review13,review_dtls,robustness,robustness_servers,rsa,second_reader,send,sigverify,timing,tls12,tls12_cbc,tls12_resume,tls12_server,tls13,tls13_server,tls_facade,traces,wipe,wycheproof,wycheproof_extra

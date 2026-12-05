@@ -11,6 +11,7 @@
     clippy::assert_is_empty
 )]
 
+mod cache_support;
 mod common;
 
 use common::sha256;
@@ -1018,7 +1019,7 @@ fn the_tls13_signer_uses_the_first_configured_scheme() {
 #[test]
 fn the_ticket_ledger_forgets_the_oldest_beyond_its_capacity() {
     let t0 = 1_000_000;
-    let ledger = TicketLedger::new(2);
+    let ledger = cache_support::ledger13(2);
     assert!(ledger.is_empty());
     for (i, want) in [(0u8, 1usize), (1, 2), (2, 2), (3, 2)] {
         assert!(resume_with(

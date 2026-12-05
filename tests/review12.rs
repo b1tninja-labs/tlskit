@@ -3079,6 +3079,9 @@ fn cbc_suites_full_handshake_and_records() {
 
 use tlskit::tls12_server_resume::{Resumption12, SessionCache12};
 
+mod cache_support;
+use cache_support::cache12;
+
 fn sni_exts(name: &str) -> Vec<Vec<u8>> {
     let mut e = good_client_exts();
     e[0] = ext(0, &v16(&cat(&[&[0], &v16(name.as_bytes())])));
@@ -3093,7 +3096,7 @@ fn cached(cache: &SessionCache12) -> Option<Resumption12> {
 
 #[test]
 fn server_resumes_by_id_and_the_abbreviated_flight_matches_the_rfc() {
-    let cache = SessionCache12::new(4);
+    let cache = cache12(4);
     let ch1 = ch_msg(
         0x0303,
         &crandom(),
@@ -3183,7 +3186,7 @@ fn server_resumes_by_id_and_the_abbreviated_flight_matches_the_rfc() {
 
 #[test]
 fn server_does_not_resume_a_session_for_a_different_server_name() {
-    let cache = SessionCache12::new(4);
+    let cache = cache12(4);
     let ch1 = ch_msg(
         0x0303,
         &crandom(),
@@ -3224,7 +3227,7 @@ fn server_does_not_resume_a_session_for_a_different_server_name() {
 #[test]
 fn server_resumption_ems_rules() {
     // RFC 7627 5.3: session with EMS, ClientHello without it: the server MUST abort the abbreviated handshake.
-    let cache = SessionCache12::new(4);
+    let cache = cache12(4);
     let ch1 = ch_msg(
         0x0303,
         &crandom(),

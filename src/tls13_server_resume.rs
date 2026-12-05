@@ -29,9 +29,8 @@
 
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
-use alloc::rc::Rc;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::cell::RefCell;
 use core::fmt;
 
 use crate::aead::Aead;
@@ -116,21 +115,20 @@ impl Drop for TicketKey {
     }
 }
 
-/// The tickets already spent, shared between connections (a cheap-to-clone handle): with it a ticket is accepted
-/// once. Without one, a ticket may be replayed until it expires (the client side of this crate spends a ticket once
-/// all the same). It keeps at most `capacity` identities, forgetting the oldest first.
-#[derive(Clone)]
-pub struct TicketLedger {
-    spent: Rc<RefCell<VecDeque<[u8; NONCE_LEN]>>>,
+/// The spent ticket identities of a [`TicketLedger`]: a bounded queue the caller's lock protects. Build one with
+/// [`LedgerState::new`], put it behind a lock and implement [`SharedLedger`] over that lock (`tlskit-io` has
+/// `LockedLedger`).
+pub struct LedgerState {
+    spent: VecDeque<[u8; NONCE_LEN]>,
     capacity: usize,
 }
 
-impl TicketLedger {
-    /// An empty ledger remembering up to `capacity` tickets (at least one).
+impl LedgerState {
+    /// An empty state remembering up to `capacity` tickets (at least one), forgetting the oldest first.
     #[must_use]
     pub fn new(capacity: usize) -> Self {
         Self {
-            spent: Rc::default(),
+            spent: VecDeque::new(),
             capacity: capacity.max(1),
         }
     }
@@ -138,25 +136,104 @@ impl TicketLedger {
     /// How many tickets are remembered.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.spent.borrow().len()
+        self.spent.len()
     }
 
     /// True when no ticket was spent yet.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.spent.borrow().is_empty()
+        self.spent.is_empty()
     }
 
     fn is_spent(&self, id: &[u8; NONCE_LEN]) -> bool {
-        self.spent.borrow().contains(id)
+        self.spent.contains(id)
     }
 
-    fn spend(&self, id: [u8; NONCE_LEN]) {
-        let mut s = self.spent.borrow_mut();
-        if s.len() >= self.capacity {
-            s.pop_front();
+    /// Records `id` as spent unless it already is; true when this call spent it. One step under the lock, so of two
+    /// connections presenting the same ticket at once exactly one gets `true`.
+    fn spend(&mut self, id: [u8; NONCE_LEN]) -> bool {
+        if self.is_spent(&id) {
+            return false;
         }
-        s.push_back(id);
+        if self.spent.len() >= self.capacity {
+            self.spent.pop_front();
+        }
+        self.spent.push_back(id);
+        true
+    }
+}
+
+/// The lock around a [`LedgerState`], supplied by the caller.
+///
+/// The crate is `no_std` and holds no lock, so a server that is `Send` reaches the ledger its connections share through
+/// this trait: implement it over a `Mutex` (`tlskit-io` has `LockedLedger`) or over any other exclusive access. A call
+/// of [`SharedLedger::with`] runs `f` **exactly once** with the state, waiting for the lock if need be. An
+/// implementation that cannot run `f` makes the ledger refuse every ticket (nothing is reported unspent that was not
+/// seen to be), which is a full handshake: the ledger fails closed.
+pub trait SharedLedger: Send + Sync {
+    /// Runs `f` once with exclusive access to the state.
+    fn with(&self, f: &mut dyn FnMut(&mut LedgerState));
+}
+
+/// The tickets already spent, shared between connections (a cheap-to-clone, `Send + Sync` handle over a
+/// [`SharedLedger`] the caller supplies): with it a ticket is accepted once, even when the connections run on
+/// different threads. Without one, a ticket may be replayed until it expires (the client side of this crate spends a
+/// ticket once all the same). It keeps at most the capacity of its [`LedgerState`], forgetting the oldest first.
+#[derive(Clone)]
+pub struct TicketLedger(Arc<dyn SharedLedger>);
+
+impl TicketLedger {
+    /// A ledger over the caller's lock, which the handle then owns. Use [`TicketLedger::shared`] to keep access to
+    /// it. The capacity is the one the [`LedgerState`] inside the lock was built with.
+    #[must_use]
+    pub fn new(lock: impl SharedLedger + 'static) -> Self {
+        Self(Arc::new(lock))
+    }
+
+    /// A ledger over a lock the caller also holds (a clone of the same `Arc`), say to look inside it.
+    #[must_use]
+    pub fn shared(lock: Arc<dyn SharedLedger>) -> Self {
+        Self(lock)
+    }
+
+    /// Runs `f` on the state, or `None` when the lock implementation did not run it.
+    fn run<R>(&self, f: impl FnOnce(&mut LedgerState) -> R) -> Option<R> {
+        let mut f = Some(f);
+        let mut out = None;
+        self.0.with(&mut |state| {
+            if let Some(f) = f.take() {
+                out = Some(f(state));
+            }
+        });
+        out
+    }
+
+    /// How many tickets are remembered.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.run(|s| s.len()).unwrap_or(0)
+    }
+
+    /// True when no ticket was spent yet.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.run(|s| s.is_empty()).unwrap_or(true)
+    }
+
+    /// True when the ticket was spent, or when the lock did not run (fail closed).
+    fn is_spent(&self, id: &[u8; NONCE_LEN]) -> bool {
+        self.run(|s| s.is_spent(id)).unwrap_or(true)
+    }
+
+    /// Spends the ticket; false when it already was, or when the lock did not run (fail closed).
+    fn spend(&self, id: [u8; NONCE_LEN]) -> bool {
+        self.run(|s| s.spend(id)).unwrap_or(false)
+    }
+}
+
+impl fmt::Debug for LedgerState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "LedgerState({} spent)", self.spent.len())
     }
 }
 
@@ -248,8 +325,12 @@ impl Resumption13 {
                     verify_psk_binder::<Sha384>(psk.as_bytes(), prefix, &ch[..cut], binder)?;
                 }
             }
+            // The check in `open_ticket` and this spend are two steps; the spend is the one that decides, so a
+            // ticket presented on two connections at once resumes on only one of them.
             if let (Some(ledger), Some(id)) = (&self.ledger, id) {
-                ledger.spend(id);
+                if !ledger.spend(id) {
+                    continue;
+                }
             }
             let index = u16::try_from(i).map_err(|_| Error::Alert(Alert::IllegalParameter))?;
             return Ok(Some(Accepted { index, psk }));
@@ -437,6 +518,21 @@ pub(crate) fn modes_include_dhe(data: &[u8]) -> Result<bool> {
 mod tests {
     use super::*;
 
+    extern crate std;
+
+    /// The caller's lock, as a test supplies it.
+    struct Locked(std::sync::Mutex<LedgerState>);
+
+    impl SharedLedger for Locked {
+        fn with(&self, f: &mut dyn FnMut(&mut LedgerState)) {
+            f(&mut self.0.lock().unwrap());
+        }
+    }
+
+    fn ledger(capacity: usize) -> TicketLedger {
+        TicketLedger::new(Locked(std::sync::Mutex::new(LedgerState::new(capacity))))
+    }
+
     #[test]
     fn a_ticket_opens_only_under_its_key_and_context() {
         let key = TicketKey::new([7; 32]);
@@ -461,18 +557,19 @@ mod tests {
 
     #[test]
     fn the_ledger_remembers_in_order_and_forgets_the_oldest() {
-        let l = TicketLedger::new(2);
+        let l = ledger(2);
         assert!(l.is_empty());
-        l.spend([1; NONCE_LEN]);
-        l.spend([2; NONCE_LEN]);
+        assert!(l.spend([1; NONCE_LEN]));
+        assert!(l.spend([2; NONCE_LEN]));
+        assert!(!l.spend([2; NONCE_LEN]), "a second spend is refused");
         assert!(l.is_spent(&[1; NONCE_LEN]) && l.is_spent(&[2; NONCE_LEN]));
-        l.spend([3; NONCE_LEN]);
+        assert!(l.spend([3; NONCE_LEN]));
         assert_eq!(l.len(), 2);
         assert!(!l.is_spent(&[1; NONCE_LEN]), "the oldest is forgotten");
         assert!(l.is_spent(&[3; NONCE_LEN]));
         // A handle shares the state.
         let h = l.clone();
-        h.spend([4; NONCE_LEN]);
+        assert!(h.spend([4; NONCE_LEN]));
         assert!(l.is_spent(&[4; NONCE_LEN]));
     }
 
