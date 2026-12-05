@@ -96,3 +96,90 @@ against SChannel in both roles for TLS 1.2 and TLS 1.3 (SChannel as server with 
 
 No regression test was added because there was no defect, so no mutation was run. The harness results are not part of
 `cargo test` (no third-party peer may run at test time).
+
+## Round two (2026-12-04)
+
+Loopback only again. Peers: OpenSSL 3.5.6 (7 Apr 2026, Git for Windows) `s_server`/`s_client`, Python 3.14.3 `ssl` (OpenSSL 3.0.18),
+.NET Framework 4.8 `SslStream` over SChannel (Windows PowerShell 5.1, Windows 10.0.26300), curl 8.19.0 (round one). Code under test: main at
+`2b3f519` (facade `tls::Client`, `tlskit-cli`) plus the CLI naming fix below. The round-two harness is again outside the repository
+(`D:/temp/claude/interop/r2/*.py`, about 900 lines of Python orchestration, plus three subcommands in the round-one cargo project:
+`interop r2 sni|export|dtlsbackoff`). It drives the real `tlskit` binary (`listen`, `connect`, `probe`, `inspect`, `cert`, `dtls`) wherever the
+CLI can express the case, a TCP/UDP relay that logs both directions (and can corrupt or drop), and the Rust harness only where an engine accessor
+is needed (server-side SNI/ALPN, exporter, DTLS back-off with a floor below the CLI's default).
+
+### Results
+
+| Area | Peer | Cases | Result |
+|---|---|---|---|
+| tlskit **servers** resume (`tlskit listen`): TLS 1.3 ticket, TLS 1.2 ticket, TLS 1.2 session id; ECDSA and RSA | `s_client -sess_out` then `-sess_in` | 6 | all pass (second connection `Reused`) |
+| Peer-initiated KeyUpdate to the tlskit TLS 1.3 server: `K` (update_requested) x5, `k` x2, echo checked after each | `s_client -no_ign_eof` stdin commands | 1 (7 updates) | pass; the server answered each `K` with its own KeyUpdate and the data after every update was echoed |
+| Peer-initiated KeyUpdate to the tlskit client (OpenSSL server in its own console, `K`/`k` typed through the console input) | `s_server` | 1 (3 updates) | pass: three data lines delivered after the updates, exit 0 |
+| TLS 1.2 renegotiation attempt against the tlskit server (`R`, with `-legacy_renegotiation`; without it `s_client` silently does nothing) | `s_client` | 1 | pass: the server's reply is a (protected) warning `no_renegotiation`; `s_client` then closes with its own fatal `handshake_failure` |
+| Server-initiated TLS 1.2 renegotiation (HelloRequest, `r`/`R` at the `s_server` console) against the tlskit client | `s_server` | 4 | the client answers with a protected 26-octet alert record at once; OpenSSL then raises `SSL_R_NO_RENEGOTIATION` and closes with a fatal `handshake_failure`, which the client reports. Consistent with a warning `no_renegotiation`; the alert body is encrypted in the capture and was not decrypted |
+| Post-handshake fatal alert **from the peer** (a relay flips one bit of the next protected record, so OpenSSL answers `bad_record_mac`): tlskit client vs `s_server`, tlskit server vs `s_client`; TLS 1.2 and 1.3 | both | 4 | all pass: `peer sent a fatal alert: bad_record_mac`, client exit 1, server logs the alert |
+| HelloRetryRequest, OpenSSL as the restricting server: P-256 only (client leads with X25519), P-384 only (3 groups), P-384 only with a client lacking P-384 | `s_server -groups` | 3 | pass; HRR seen on the wire (ServerHello with the HRR key_share, second ClientHello with the same random), the last case ends in `handshake_failure` |
+| Client certificate request: `-verify 1` (optional) and `-Verify 1` (required); TLS 1.2 and 1.3 | `s_server` | 4 | optional: handshake and data (empty Certificate sent); required: the server rejects (`certificate_required` in 1.3, `handshake_failure` in 1.2), client exit 1 |
+| ALPN: the server prefers `http/1.1` over the client's `h2,http/1.1`; no overlap (alert `no_application_protocol`); TLS 1.2 and 1.3 | `s_server -alpn` | 4 | pass |
+| ALPN and SNI as seen by the tlskit servers (`tls13_server`: `server_name()`, `client_alpn()`, `alpn()`; `tls12_server`: `client_server_name()`), with and without SNI and ALPN, ECDSA and RSA | `s_client -servername -alpn` | 12 | pass; the 1.3 server selects `http/1.1` and `s_client` reports it; no ALPN and no SNI read as `None` |
+| OCSP stapling and SCT extensions | | 0 | **not exercisable**: the clients send no `status_request` and no `signed_certificate_timestamp`, so OpenSSL has nothing to answer (stapling was not configured on the server and not checked on the wire). Unsolicited ones would need a scripted peer |
+| `tlskit probe` against servers restricted to one version/suite/group/sigalg (TLS 1.2 P-256 + `ECDSA+SHA256`, TLS 1.3 AES-256 + X25519, TLS 1.3 ChaCha + P-384 on an RSA certificate, TLS 1.2 ChaCha + X25519 + `RSA+SHA256`, both versions unrestricted) and a closed port (exit 4) | `s_server -www` | 6 | all report exactly the accepted set (versions, suites, groups, signature schemes per version) |
+| Facade combined hello (`tlskit connect` defaults) against TLS 1.2-only, TLS 1.3-only and dual servers; ECDSA P-256, P-384, RSA | `s_server`; Python `ssl` (RSA/ECDSA, same three) | 15 | all pass, version chosen by the server, signature verified under the leaf key |
+| CLI TLS 1.2 CBC suites (0xc023/0xc024) | Python `ssl` (`@SECLEVEL=0`) | 2 | pass |
+| Facade resumption through `--session-file`: 1.3 ticket, 1.2 ticket, combined hello, 1.2 session id; ECDSA and RSA; a stored 1.3 ticket meeting a 1.2-only server and a stored 1.2 session meeting a 1.3-only server (full handshakes expected) | `s_server -www` (one process per pair so the ticket key is shared) | 9 | all pass |
+| `--keylog` vs the server's `-keylogfile`, same session: TLS 1.3 (ECDSA, RSA) five labels, TLS 1.2 `CLIENT_RANDOM` | `s_server` | 4 | label sets equal and every secret equal byte for byte |
+| Exporter, facade client (`export_keying_material`, three label/context combinations incl. absent vs empty context), TLS 1.3 and 1.2 | `s_server` | 2 (+2 oracle checks) | equal to an independent Python HKDF/PRF derivation from the secrets OpenSSL logged; the derivation itself equals `s_client -keymatexport` for the same session in both versions (no OpenSSL-side exporter was available against a tlskit **server**: the servers expose none) |
+| `tlskit inspect` on captures made by the harness relay (TLS 1.2, TLS 1.3: SNI, ALPN, groups, suites, the leaf fingerprint equal to `tlskit cert`, `--json` one valid object, hex text input, truncated captures) and on every datagram of a DTLS handshake with `s_server -mtu 300` | relay | 3 | pass |
+| `tlskit cert` (PEM and DER; P-256, P-384, RSA) vs `openssl x509`: SHA-256, SPKI SHA-256, serial | OpenSSL | 6 | pass |
+| `tlskit dtls listen` (also `-mtu 256` on the client) | `s_client -dtls1_2` | 2 | pass |
+| `dtls::Client` record-size back-off: a relay drops client datagrams above 100 octets (the 130-octet ClientHello), pmtu 1200, floor 60: nine retransmissions at 130, then fragments of 75 octets; handshake completes, signature verified; same with `s_server -mtu 300`; with the floor at 400 the budget is spent (`handshake retransmission budget spent`, correct); control run without drops: no retransmission | `s_server -dtls1_2` | 5 | all as expected |
+| SChannel **server** with `tlskit connect`: RSA and ECDSA throwaway certificates, TLS 1.2, TLS 1.3 and both; default list, each version alone, AES-256-GCM, the CBC pair; 1 MB received, pattern checked | .NET `SslStream` | 16 | all pass (exit 5 each time: SChannel closes TCP without `close_notify`, as in round one). Versions/suites seen: TLS 1.2 ECDHE-RSA-AES256-GCM and -CBC-SHA384, ECDHE-ECDSA-AES256-GCM and -CBC-SHA384, TLS 1.3 AES-256-GCM; `rsa_pss_rsae_sha256` under TLS 1.2 on an RSA certificate; with both versions allowed SChannel picked TLS 1.3 |
+| SChannel **client** to `tlskit listen`, ECDSA and RSA, TLS 1.2 and 1.3, 100 KB echoed | .NET `SslStream` | 4 | pass (the 100,007 octets came back; the script's pattern check is for the other protocol and reads false) |
+| Certificate store | | | `Cert:\CurrentUser\My` held no `CN=tlskit-interop*` entry before, after the server runs and after the client runs (checked three times) |
+
+### Strict record version policy: every combination checked
+
+`RecordVersionPolicy::Strict` (the default) was in force in every run above. No peer ever caused a record-version refusal, and no run printed one.
+Combinations: tlskit **client** (TLS 1.2 and 1.3, plus the combined hello) against OpenSSL `s_server` (TLS 1.2-only, TLS 1.3-only, both; ECDSA P-256/P-384,
+RSA), Python `ssl` server (same three, ECDSA and RSA, plus CBC), SChannel server (TLS 1.2, 1.3, both; RSA and ECDSA); tlskit **servers** (`listen`: TLS 1.2
+and 1.3, ECDSA and RSA) against `s_client` (including KeyUpdate, renegotiation, resumption, bad-record alerts) and the SChannel client; DTLS 1.2 client and
+server against `s_server`/`s_client` (plain, `-mtu` small, retransmission with back-off). That includes TLS 1.3 records after KeyUpdate and the
+compatibility ChangeCipherSpec.
+
+### Defects found
+
+No protocol defect. One cosmetic defect in `tlskit-cli` (fixed here): `names::suite` and `names::extension` knew only the AEAD suites and not
+`session_ticket`, so `tlskit connect`, `dtls connect`, `probe`'s table and `inspect` printed `unknown_suite(0xc024)` and `unknown_extension(35)` for a suite
+the engine had negotiated and an extension it sends itself (and `--suites` could only take the CBC suites as hex). Found by the SChannel run (SChannel
+chose a CBC suite) and by `inspect` on an OpenSSL ClientHello. Fix: the eight CBC suites with the names `tlskit::record_tls12` gives them, and
+`session_ticket` as extension 35 (`names.rs`); regression test
+`formats::inspect_names_the_cbc_suites_and_session_ticket_of_an_openssl_hello` on the captured ClientHello (provenance in `oracles.md`). Mutation: restoring
+the old `names.rs` makes the test fail (see below).
+
+### Peer quirks and harness errors (none a crate defect)
+
+* **`s_server` in its default (interactive) mode never completes a handshake when its stdin is a pipe or a file** (Git for Windows build); `-www`/`-rev`
+  work. The `K`/`k`/`r`/`R` console commands therefore ran in a server started with `CREATE_NEW_CONSOLE`, keys injected with `WriteConsoleInputW`
+  (`conin.py`); its output went to `-msgfile`.
+* **`s_client`'s `K`/`k`/`R` commands discard the rest of the stdin chunk they arrived in**, so the line after a command is lost when the writes coalesce;
+  the harness spaces them by a second (a first run that looked like a tlskit failure, "8 of 9 lines echoed", was this).
+* `s_client` needs `-no_ign_eof` (and not `-quiet`) to read commands; its `R` does nothing without `-legacy_renegotiation` even though the crate's
+  TLS 1.2 server sends `renegotiation_info`.
+* OpenSSL turns a client's warning `no_renegotiation` answer to its HelloRequest into its own fatal `handshake_failure`.
+* `s_server -dtls1_2` serves one association; a second client from another port gets nothing, so each DTLS case starts a fresh server. A UDP socket on
+  Windows reports ICMP port-unreachable as `ConnectionResetError` on the next `recvfrom`, which killed the first relay thread until it was told to continue.
+* OpenSSL's `-keymatexport` hashes with the session's PRF/HKDF hash (SHA-384 for the default AES-256 suite): the first derivation mismatch was the harness
+  using SHA-256.
+* The .NET `SslStream.Close` sends no `close_notify` (exit 5 with all data), as in round one.
+
+### Not run, and why
+
+* The `RecordVersionPolicy::Lenient` and any non-default policy against peers; unsolicited OCSP staples and SCTs (see above); a TLS 1.3 `KeyUpdate` the
+  other way from SChannel or Python (neither can trigger one); `post_handshake_auth` and early data (not implemented by the crate).
+* The server-side exporter (the servers have none) and DTLS CBC (not implemented), the TLS 1.2 CBC suites in the crate's own server roles, other TLS
+  libraries (rustls, GnuTLS, NSS, BoringSSL: not installed), a real RDP server.
+* The CLI's `--keylog` was compared with a server log only for clients; a server-side key log is not offered by `tlskit listen`.
+
+### Mutation check
+
+One mutant, `tlskit-cli/src/names.rs` restored to its state on main (no CBC names, no `session_ticket`): `formats::inspect_names_the_cbc_suites_and_session_ticket_of_an_openssl_hello`
+fails with `missing TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA384 (0xc024)`; with the fix it passes. The round-two harness results themselves are not part of `cargo test`.

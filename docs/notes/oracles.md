@@ -82,3 +82,13 @@ their PKCS#8, PKCS#1 and SEC1 keys, made with OpenSSL once, outside the reposito
 manual interop runs of `docs/notes/cli.md` (Git for Windows OpenSSL 3.5.6 `s_server`/`s_client`, Python 3.14 `ssl`) are one-off
 checks of agreement with another implementation; none is run by `cargo test` and no value from them is a vector.
 
+
+## Interop round two (2026-12-04)
+
+| Test | What | Source |
+|---|---|---|
+| `tlskit-cli/tests/formats.rs::inspect_names_the_cbc_suites_and_session_ticket_of_an_openssl_hello` | the 191-octet `ClientHello` record of `openssl s_client -tls1_2 -connect 127.0.0.1:PORT` (OpenSSL 3.5.6, Git for Windows), copied from a TCP relay's log of the client-to-server direction; the random is OpenSSL's, nothing was edited | one-off capture, harness outside the repository (`D:/temp/claude/interop/r2`); the expectations (suite names, extension 35) are the crate's own `record_tls12`/`tls12_cbc` names, not OpenSSL's |
+
+The round-two matrix of `docs/notes/interop.md` is a one-off run against OpenSSL 3.5.6, Python 3.14.3 `ssl`, SChannel through .NET Framework
+`SslStream` and curl; none of it runs under `cargo test`. The exporter and key-log comparisons used an independent Python HKDF/PRF derivation
+(`hmac`/`hashlib`), validated first against `openssl s_client -keymatexport`.
