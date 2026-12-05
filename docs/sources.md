@@ -325,3 +325,18 @@ Rewrite as an adapter (`derslim`, 2026-12-04): the PEM, base64, key-structure, c
 `pemkit` and `x509kit`, which record their own sources (`pemkit/docs/sources.md`, `x509kit/docs/sources.md`); they were not re-read here. Re-read
 for the adapter's own checks: RFC 5915 §3 (scalar length, `publicKey` a convenience) and its verified erratum 3962 (no effect), RFC 5480 §2.2
 (compressed form optional, hybrid forbidden, any other first octet rejected), RFC 8017 A.1.1 (`RSAPublicKey`).
+
+## Legacy TLS 1.0 and 1.1 (`md5`, `tls10`, `tls10_msg`, `record_tls10`, `tls10_server`; branch `legacytls`; `docs/notes/legacy-tls.md`)
+
+Status first (`rfc_info`, 2026-12-05): RFC 2246 (TLS 1.0) HISTORIC and OBSOLETE (obsoleted by RFC 4346; updated by 3546, 5746, 6176, 7465, 7507, 7919); RFC 4346 (TLS 1.1)
+HISTORIC and OBSOLETE (obsoleted by RFC 5246, the chain ends at RFC 9846; two verified errata); RFC 8996 (BCP 195, current; obsoletes RFC 5469 and RFC 7507);
+RFC 4492 INFORMATIONAL and obsolete by RFC 8422; RFC 3268 obsolete by RFC 5246; RFC 5746 current; RFC 7507 obsolete by RFC 8996; RFC 7457 INFORMATIONAL current;
+RFC 7627 obsolete by RFC 9846; RFC 1321 INFORMATIONAL current (updated by RFC 6151). The two protocol RFCs are obsolete by status and **still the only text** of TLS 1.0 and 1.1.
+
+Read through `rfc_read` (ranges are the tool's line ranges): RFC 2246 sections 4.7 (525-595), 5, 6.2.3 to 6.3 (1002-1234), 7.4.1 to 7.4.1.3 (1841-2093), 7.4.3 (2193-2326), 7.4.4 to 7.4.6
+(2327-2419), 7.4.7 and 7.4.7.1 (2420-2549), 7.4.8 to 8.1.2 (2550-2710), appendix E.2 (3856-3882); RFC 4346 sections 1.1 (241-263), 6.2.3.2 (1150-1322), 6.3 (1323-1358), F.2 and F.3
+(4424-4470); RFC 8996 sections 4 and 5; RFC 3268 and RFC 4492 code points by `rfc_grep`; RFC 4492 sections 5.4 (1060-1140) and 5.10 (1455-1490); RFC 5746 sections 3.2 to 3.4 (246-361) and 4.1
+(482-519); RFC 7627 sections 3, 4 and 6.2 (260-312, 595-608); RFC 7457 section 2.3; RFC 5246 section 9; RFC 1321 sections 3.1 to 3.5 (134-300), the reference constants (726-800 and the
+`rfc_grep` list for 710-725) and A.5 (1150-1170). Errata read through `rfc_errata`: RFC 4346 (116, 117 held; 1075, 1896 verified), RFC 2246 (3481 rejected, 3482 held), RFC 1321 (550 to
+553 and 585 verified, editorial or about the reference driver). Not read: RFC 2246 sections 6.1, 7.2, 7.3, 7.4.2, appendix E.1 and F; RFC 4346 sections 7.2.2 (beyond erratum 1896) and
+7.4; RFC 4492 sections 5.1 to 5.3 and 5.7; RFC 5746 sections 3.5 on; RFC 7627 section 5.3; RFC 7465; RFC 5705; FIPS 46-3 and SP 800-67; [MS-RDPBCGR].

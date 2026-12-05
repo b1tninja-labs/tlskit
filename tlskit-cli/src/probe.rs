@@ -95,6 +95,8 @@ impl Outcome {
 
 fn vname(v: ProtocolVersion) -> &'static str {
     match v {
+        ProtocolVersion::Tls10 => "TLS 1.0",
+        ProtocolVersion::Tls11 => "TLS 1.1",
         ProtocolVersion::Tls12 => "TLS 1.2",
         ProtocolVersion::Tls13 => "TLS 1.3",
     }
@@ -278,6 +280,8 @@ pub fn run(args: &Args) -> i32 {
         let (suites, sigs): (&[u16], &[u16]) = match v {
             ProtocolVersion::Tls13 => (&SUITES_13, &SIGS_13),
             ProtocolVersion::Tls12 => (&SUITES_12, &SIGS_12),
+            // The probe never offers TLS 1.0 or 1.1 (RFC 8996).
+            ProtocolVersion::Tls10 | ProtocolVersion::Tls11 => (&[], &[]),
         };
         for s in suites {
             let mut c = cand("suite", names::suite(*s), *v);

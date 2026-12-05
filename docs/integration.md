@@ -133,7 +133,7 @@ has the mutation table.
 - **Randomness.** The whole crate is driven by `tls::Random` or an adapter of it (`docs/usage.md` section 2), including
   how a Windows caller without an OS generator in `std` supplies one. The crate calls no operating-system API; an
   entropy crate shared by the portfolio would be a decision for the owner, not a library change.
-- **TLS 1.0 and 1.1 (PROTOCOL_SSL)** stay unbuilt: an owner decision (O1), now a `ROADMAP.md` row with an ignored stub.
+- **TLS 1.0 and 1.1 (PROTOCOL_SSL)** were an owner decision (O1) and are now built as an opt-in (2026-12-05, `docs/notes/legacy-tls.md`); the text that follows is the position before that decision.
   RFC 8996 section 4 and 5 say TLS 1.0 and 1.1 MUST NOT be used and their negotiation MUST NOT be permitted, and a
   hello carrying those versions gets a `protocol_version` alert. The lab guests that speak only TLS 1.0 (unpatched
   Windows 7, Server 2008 R2) are therefore unreachable until the owner decides whether a flag-gated opt-in is wanted.
@@ -159,7 +159,7 @@ has the mutation table.
 
 ## 6. Not needed from `tlskit` (from what was read)
 
-Client certificates, 0-RTT, session tickets for RDP, TLS 1.0 and 1.1 (see O1), DTLS 1.3, a server role (see O7), a
+Client certificates, 0-RTT, session tickets for RDP, TLS 1.0 and 1.1 (built as an opt-in on 2026-12-05, see O1), DTLS 1.3, a server role (see O7), a
 certificate parser, a trust store, channel-binding accessors beyond the leaf.
 
 ## 7. Owner decisions (not library choices)
@@ -167,8 +167,10 @@ certificate parser, a trust store, channel-binding accessors beyond the leaf.
 - **O1, the oldest Windows to reach.** TLS 1.2 floor excludes Windows Vista, Server 2008 and XP-era servers, which
   speak at most TLS 1.0 by default ([MS-RDPBCGR] 6 note 54). Reaching them means TLS 1.0 and CBC suites in a crate that
   today decided against both (D2). Which servers must `rdpkit` reach? Not derivable from the specifications. RFC 8996 says
-  TLS 1.0 and 1.1 MUST NOT be negotiated; the `ROADMAP.md` row `Legacy TLS 1.0 and 1.1` holds the question and the
-  shape of a flag-gated opt-in.
+  TLS 1.0 and 1.1 MUST NOT be negotiated. **Decided and built 2026-12-05 (D12):** an explicit, off-by-default opt-in
+  (`tls::Config::legacy_tls`, `ConfigBuilder::with_legacy_tls`; a connection that negotiates one reports
+  `Event::LegacyProtocol` first); AES-CBC-SHA suites only, no resumption, no client certificates; `docs/notes/legacy-tls.md`.
+  What the owner still has to say: which real servers it must reach (one-time interop was against OpenSSL only).
 - **O2, extended main secret default.** Windows through Server 2012 R2 lacks it ([MS-TLSP] note 5). `required` refuses
   those servers; `offered and tolerated` connects and accepts the weaker binding. Default for RDP?
 - **O3, DTLS version evidence.** Who captures a live Windows lossy multitransport handshake to settle DTLS 1.0 versus 1.2

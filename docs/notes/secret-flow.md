@@ -530,21 +530,26 @@ see a new `==` on a secret in an `engine` file.
 | `src/hkdf.rs` | secret | 8 | 0 |
 | `src/hmac.rs` | secret | 1 | 1 |
 | `src/lib.rs` | plan | - | 0 |
+| `src/md5.rs` | secret | 7 | 0 |
 | `src/mont.rs` | secret | 16 | 0 |
 | `src/p256.rs` | secret | 0 | 0 |
 | `src/p384.rs` | secret | 0 | 0 |
 | `src/prf.rs` | secret | 4 | 0 |
 | `src/record.rs` | engine | - | 0 |
 | `src/record_dtls.rs` | engine | - | 0 |
+| `src/record_tls10.rs` | secret | 56 | 0 |
 | `src/record_tls12.rs` | secret | 107 | 1 |
 | `src/record_tls13.rs` | engine | - | 0 |
 | `src/resume.rs` | engine | - | 1 |
-| `src/rsa.rs` | secret | 96 | 2 |
+| `src/rsa.rs` | secret | 105 | 3 |
 | `src/sha1.rs` | secret | 1 | 0 |
 | `src/sha2.rs` | secret | 0 | 0 |
 | `src/sigverify.rs` | public | - | 0 |
 | `src/signer.rs` | engine | - | 0 |
 | `src/tls.rs` | engine | - | 0 |
+| `src/tls10.rs` | engine | - | 1 |
+| `src/tls10_msg.rs` | public | - | 0 |
+| `src/tls10_server.rs` | engine | - | 1 |
 | `src/tls12.rs` | engine | - | 1 |
 | `src/tls12_cbc.rs` | public | - | 0 |
 | `src/tls12_events.rs` | public | - | 0 |
@@ -591,6 +596,24 @@ deterministic operation count (`Hmac::verify` hashes the same amount whatever th
    with input classes that differ in *predictability* as well as in value (see the X25519 finding in
    `constant-time.md`), and read the release disassembly of the hot loop for conditional jumps on secret-dependent flags.
 9. Update the File inventory table: a changed branch-site count is the prompt to do items 1 to 8.
+
+## The legacy TLS 1.0 and 1.1 family (2026-12-05, `docs/notes/legacy-tls.md`)
+
+Read against the questions of this note when `md5`, `tls10`, `tls10_msg`, `record_tls10`, `tls10_server` and the block-type-1 functions of `rsa` were added:
+
+* `md5.rs` (class `secret`, 7 branch sites): the compression has no branch and no table index on the input (round selectors are loop counters, the
+  schedule is indexed by `i`-derived constants); the branches are the buffering of the public length. It hashes HMAC key pads and the pre-master
+  and master secrets inside HMAC only. The constant-time claim is the structural one of `sha1`; nothing was measured.
+* `record_tls10.rs` (`secret`, 56 sites): the CBC receive path calls `record_tls12::open_cbc_body`, the function of the TLS 1.2 path (padding scan over 255 positions,
+  MAC at every candidate length, selection by mask, one `BAD_MAC`); the legacy receiver adds only public decisions (version, length, content type, an
+  empty record) and the IV residue taken from the ciphertext as received. The sender's branches are on public lengths. The unit test that counts the hash work
+  (`record_tls12::tests::cbc_work_does_not_depend_on_the_padding`) covers `open_cbc_body` through `open_cbc`; no counting test covers the legacy receiver's call
+  itself (a caller that stopped using the shared function would be caught by the loopback tests, not by a work count): **a gap, stated**.
+* `tls10.rs` and `tls10_server.rs` (`engine`, one `ct::eq` each): Finished is compared with `ct::eq`; the PRF, the key block and the premaster secret go through
+  `hmac`, `p256`/`p384`/`x25519` (reviewed above) and `Secret` wipes; the RSA premaster of the test peer is decrypted with `decrypt_pkcs1_v15_fixed` (the masked form)
+  and the version check on it picks the random fallback instead of failing. The client builds `PreMasterSecret` and encrypts with the caller-supplied padding.
+* `rsa.rs` (+9 sites, +1 `ct::eq`): `verify_pkcs1_v15_raw` and `emsa_pkcs1_v15_raw` work on public values (a signature and what it must say); `sign_pkcs1_v15_raw` goes through the
+  same `private_block` as the existing signers.
 
 ## The two ROADMAP rows
 

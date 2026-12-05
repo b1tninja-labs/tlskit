@@ -242,6 +242,10 @@ impl Default for Config {
 pub struct LegacyOffer {
     /// TLS 1.2 (or older) cipher suite code points, offered after the TLS 1.3 suites.
     pub cipher_suites: Vec<u16>,
+    /// Versions older than TLS 1.2 to list in `supported_versions` after `0x0303` (`0x0302`, `0x0301`), empty unless the
+    /// caller allowed the deprecated TLS 1.0 and 1.1 (`tls::LegacyTls::Allowed`). A server that follows RFC 9846
+    /// section 4.2.1 selects only a version listed there, so without them it could never choose one of those.
+    pub older_versions: Vec<u16>,
 }
 
 /// The random inputs of one connection: this crate has no randomness source.
@@ -866,6 +870,9 @@ impl<A: Authenticator> Handshake<A> {
                     l.u16(0x0304);
                     if !self.legacy.cipher_suites.is_empty() {
                         l.u16(0x0303);
+                        for v in &self.legacy.older_versions {
+                            l.u16(*v);
+                        }
                     }
                     Ok(())
                 })?;

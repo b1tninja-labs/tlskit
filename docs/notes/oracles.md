@@ -92,3 +92,13 @@ checks of agreement with another implementation; none is run by `cargo test` and
 The round-two matrix of `docs/notes/interop.md` is a one-off run against OpenSSL 3.5.6, Python 3.14.3 `ssl`, SChannel through .NET Framework
 `SslStream` and curl; none of it runs under `cargo test`. The exporter and key-log comparisons used an independent Python HKDF/PRF derivation
 (`hmac`/`hashlib`), validated first against `openssl s_client -keymatexport`.
+
+
+## Legacy TLS 1.0 and 1.1 (2026-12-05)
+
+| Test | What | Source |
+|---|---|---|
+| `md5::md5_padding_edges_match_the_oracle` | MD5 of the pattern `byte i = (7i + 3) mod 256` for 55, 56, 63, 64, 65 and 128 octets | Python 3.14.3 `hashlib.md5`; RFC 1321 prints no such vector (its seven A.5 strings are the published ones) |
+| `legacy_tls::prf_matches_the_independent_oracle`, `legacy_tls::master_secret_extended_master_secret_and_finished_match_the_oracle` | the TLS 1.0 PRF (even, odd and empty secret, 80 and 100 octets), the master secret, the extended master secret, a 136-octet key block and the two Finished values | a 12-line implementation of RFC 2246 section 5 and 7.4.9 in Python 3.14.3 (`hmac`, `hashlib`), written for this module and run outside the repository; RFC 2246 prints no vector for any of them |
+
+The interop evidence of `docs/notes/interop.md` ("Legacy TLS") is OpenSSL 3.5.6 (Git for Windows); none of it runs under `cargo test`.

@@ -28,19 +28,19 @@ Members keep their own `src/` and `tests/`; their tests are named in `ROADMAP.md
 
 Every `pub mod` of `src/lib.rs` is in the table (`tests/docs_sync.rs` fails when one is missing, and likewise when a
 `docs/notes` file is not listed below). A few files are private modules of a public one and have no row of their own:
-`mont`, `weier`, `record_tls12`, `record_tls13`, `record_dtls`, `tls12_events`, `tls12_cbc`, `tls13_client`,
+`mont`, `weier`, `record_tls12`, `record_tls13`, `record_dtls`, `record_tls10`, `tls10_msg`, `tls12_events`, `tls12_cbc`, `tls13_client`,
 `tls13_keys`, `tls13_msg`, `tls13_resume`, and `tls12_resume` (a child module of `tls12`).
 
 | Layer | Modules |
 |---|---|
-| Hashes and MACs | `hash`, `sha1`, `sha2`, `hmac`, `hkdf`, `prf` |
+| Hashes and MACs | `hash`, `sha1`, `sha2`, `hmac`, `hkdf`, `prf`, `md5` (TLS 1.0 and 1.1 only, RFC 1321) |
 | Symmetric ciphers | `aes`, `cbc`, `gcm`, `chacha`, `aead` |
 | Public key | `bignum`, `rsa` (verify; PKCS#1 v1.5 encryption and decryption only for the flagged RSA key exchange), `x25519`, `p256`, `p384`, `ecdsa`, `sigverify` (signature check for an Authenticator) |
 | Support | `ct`, `error`, `wire` |
 | Record layer | `record` (TLS 1.2, TLS 1.3, DTLS 1.2) |
 | Client front end | `tls` (one client for TLS 1.3 and TLS 1.2) |
-| Handshake engines | `tls13` (client over messages and over records), `tls12` (client), `tls12_msg` (TLS 1.2 message codecs) |
-| Server test peers | `tls13_server`, `tls12_server`, `tls13_server_resume`, `tls12_server_resume`, `dtls_server` (not hardened for internet exposure, decision D3), `signer` (ready-made RSA and ECDSA signers for them) |
+| Handshake engines | `tls13` (client over messages and over records), `tls12` (client), `tls12_msg` (TLS 1.2 message codecs), `tls10` (deprecated TLS 1.0 and 1.1 client, opt-in only; with the private `tls10_msg` and `record_tls10`) |
+| Server test peers | `tls13_server`, `tls12_server`, `tls13_server_resume`, `tls12_server_resume`, `dtls_server` (not hardened for internet exposure, decision D3), `tls10_server` (the deprecated TLS 1.0 and 1.1 peer, same status), `signer` (ready-made RSA and ECDSA signers for them) |
 | DTLS 1.2 | `dtls` (client engine over datagrams), `dtls_server` (server test peer), `dtls_frag`, `dtls_cookie`, `dtls_timer` |
 | Policy and extras | `auth`, `resume`, `exporter` |
 
@@ -90,7 +90,9 @@ kept in step with the directory:
 - `dtls-server.md`: the DTLS 1.2 server test peer (`dtls_server`).
 - `dtls-frag.md`: DTLS 1.2 handshake framing, fragmentation and reassembly (`dtls_frag`).
 - `dtls-timer.md`: the DTLS 1.2 retransmission state machine (`dtls_timer`).
+- `audit-legacy-tls.md`: the mutation audit of the legacy TLS 1.0 and 1.1 family (`md5`, `tls10`, `tls10_msg`, `tls10_server`, `record_tls10`, the legacy parts of `sigverify`, `rsa` and `tls`; the killing tests are in `tests/legacy_tls.rs` and `tests/legacy_tls_facade.rs`).
 - `ec.md`: X25519, P-256, P-384 and ECDSA (`x25519`, `p256`, `p384`, `ecdsa`).
+- `legacy-tls.md`: the opt-in TLS 1.0 and 1.1 client, its test peer and the MD5 + SHA-1 PRF: sources read, the RFC 8996 position, decisions, the interop run and what was not built (`md5`, `tls10`, `tls10_server`, `tests/legacy_tls.rs`).
 - `error.md`: the alert code points and the error type (`error`).
 - `exporter.md`: keying material exporters and channel bindings (`exporter`).
 - `fuzz-sweep.md`: the randomised fuzz-style sweeps over every peer-facing parser and the mutation checks that prove they fail when a length check goes (`tests/fuzz_sweep.rs`).

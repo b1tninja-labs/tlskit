@@ -78,7 +78,7 @@ fn handshake_step(e: &tlskit::tls::Event) -> Option<std::result::Result<(), Driv
         Event::TruncatedClose => Some(Err(DriveError::Truncated)),
         Event::PeerClosed => Some(Err(DriveError::Closed)),
         Event::AuthenticationNeeded => Some(Err(DriveError::AuthenticationNeeded)),
-        Event::ApplicationData(_) | Event::AlertSent(_) => None,
+        Event::ApplicationData(_) | Event::AlertSent(_) | Event::LegacyProtocol(_) => None,
     }
 }
 
@@ -92,6 +92,6 @@ fn recv_step(e: tlskit::tls::Event) -> Option<std::result::Result<Option<Vec<u8>
         Event::AlertReceived(a) => Some(Err(DriveError::AlertReceived(a))),
         Event::TruncatedClose => Some(Err(DriveError::Truncated)),
         Event::AuthenticationNeeded => Some(Err(DriveError::AuthenticationNeeded)),
-        Event::HandshakeComplete | Event::AlertSent(_) => None,
+        Event::HandshakeComplete | Event::AlertSent(_) | Event::LegacyProtocol(_) => None,
     }
 }

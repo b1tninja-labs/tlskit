@@ -227,3 +227,10 @@ Each was applied to the library, the test run, and the change reverted. Every on
 | `tls13_server::ServerHandshake` Debug prints the master secret | `ServerHandshake leaks master` |
 | `ResumeConfig` Debug prints the PSK of its ticket | `ResumeConfig leaks psk` |
 | `tls::Event` Debug prints the data | `tls::Event leaks plaintext` |
+
+## The legacy TLS 1.0 and 1.1 family (2026-12-05)
+
+`md5::Md5` (`NoDebug`, wiped on drop), `tls10::Client`, `tls10::Event`, `tls10_server::{Server, ServerConfig, Credential, ServerKey}` are in the inventory; `tls10::Config` and `tls10::Offered`
+are public configuration. The probe (`tls10_family` in `tests/noleak.rs`) completes handshakes of both versions with marked RSA and ECDSA keys, the master secret and marked application data,
+and checks the `Debug` of the client, the server, their configuration, credential and key, every event, and the error and server state after a corrupted record. The server types got redacting `Debug`
+impls for this (their keys have none of their own). Not marked: the ephemeral ECDH secrets and the pre-master secret (the random source of this probe is not logged, unlike the TLS 1.2 probe's).

@@ -324,7 +324,7 @@ impl Drop for Tls12Cipher {
 
 /// `seq_num + type + version + length`, the AEAD additional data and the MAC header (RFC 5246 sections 6.2.3.1 and
 /// 6.2.3.3).
-fn header13(seq: u64, ct: ContentType, version: u16, len: u16) -> [u8; 13] {
+pub(crate) fn header13(seq: u64, ct: ContentType, version: u16, len: u16) -> [u8; 13] {
     let mut h = [0u8; 13];
     h[..8].copy_from_slice(&seq.to_be_bytes());
     h[8] = ct.to_u8();
@@ -497,7 +497,7 @@ impl Tls12Cipher {
 }
 
 /// One-shot HMAC over the concatenation of `parts`, as a fixed buffer (the first `mac.len()` octets are the tag).
-fn hmac_dispatch(mac: MacAlg, key: &[u8], parts: &[&[u8]]) -> [u8; MAX_OUTPUT_LEN] {
+pub(crate) fn hmac_dispatch(mac: MacAlg, key: &[u8], parts: &[&[u8]]) -> [u8; MAX_OUTPUT_LEN] {
     fn run<H: Hash>(key: &[u8], parts: &[&[u8]]) -> [u8; MAX_OUTPUT_LEN] {
         let mut h = Hmac::<H>::new(key);
         for p in parts {
@@ -525,11 +525,27 @@ fn open_cbc<H: Hash>(
     version: u16,
     fragment: &[u8],
 ) -> Result<Vec<u8>> {
-    let mac_len = H::OUTPUT_LEN;
     // These checks look at the public length only.
     let Some((iv, body)) = fragment.split_first_chunk::<16>() else {
         return Err(BAD_MAC);
     };
+    open_cbc_body::<H>(aes, iv, mac_key, seq, ct, version, body)
+}
+
+/// The decryption of [`open_cbc`] with the IV given by the caller: the explicit IV of TLS 1.1 and 1.2 is split off
+/// the fragment, the implicit IV of TLS 1.0 (the last ciphertext block of the previous record, RFC 2246 section
+/// 6.2.3.2) is held by the record layer. `body` is the ciphertext after any IV. The padding and MAC work is the same
+/// data-independent amount (see the module documentation), so the TLS 1.0 and 1.1 receivers share it.
+pub(crate) fn open_cbc_body<H: Hash>(
+    aes: &Aes,
+    iv: &[u8; 16],
+    mac_key: &[u8],
+    seq: u64,
+    ct: ContentType,
+    version: u16,
+    body: &[u8],
+) -> Result<Vec<u8>> {
+    let mac_len = H::OUTPUT_LEN;
     if body.len() % 16 != 0 || body.len() < mac_len + 1 || body.len() < 16 {
         return Err(BAD_MAC);
     }

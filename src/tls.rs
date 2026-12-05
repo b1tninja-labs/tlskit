@@ -125,6 +125,7 @@ use crate::exporter::{self, CertSignatureHash};
 use crate::hash::Digest;
 use crate::record::RecordVersionPolicy;
 use crate::resume::{Policy12, SessionStore};
+use crate::tls10;
 use crate::tls12::{self, Offered, Resume12, ResumePlan, resume_plan};
 use crate::tls12_msg::{self as msg, KeyExchange, extension_type, handshake_type};
 use crate::tls13::{self, ClientExtension, ClientInputs, LegacyOffer};
@@ -309,6 +310,22 @@ pub enum ExtendedMainSecret {
     Off,
 }
 
+/// Whether the client may negotiate TLS 1.0 or TLS 1.1.
+///
+/// RFC 8996 (BCP 195) says both MUST NOT be used and that negotiating either from any version of TLS MUST NOT be
+/// permitted, so the default is [`LegacyTls::Refused`] and it is the only value a default [`ConfigBuilder`] holds. A
+/// floor below TLS 1.2 is a [`ConfigError::LegacyTlsNotAllowed`] unless this is [`LegacyTls::Allowed`]; a connection
+/// that does negotiate one reports [`Event::LegacyProtocol`] before anything else and answers
+/// [`Client::version`] with `Tls10` or `Tls11`. See `tls10` for what is and is not built (decision D12).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum LegacyTls {
+    /// TLS 1.0 and 1.1 are never offered, accepted or negotiated (the default).
+    #[default]
+    Refused,
+    /// A floor of [`ProtocolVersion::Tls10`] or [`ProtocolVersion::Tls11`] is permitted.
+    Allowed,
+}
+
 /// Why a [`ConfigBuilder`] was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConfigError {
@@ -328,6 +345,9 @@ pub enum ConfigError {
     NoSuiteForVersion(ProtocolVersion),
     /// An RSA key transport suite is listed without [`ConfigBuilder::allow_rsa_key_transport`] (decision D9).
     RsaKeyTransportWithoutFlag(u16),
+    /// The floor is TLS 1.0 or TLS 1.1 (RFC 8996: MUST NOT be used) but [`ConfigBuilder::legacy_tls`] is not
+    /// [`LegacyTls::Allowed`].
+    LegacyTlsNotAllowed,
     /// No group listed.
     NoGroup,
     /// A group this crate has no key exchange for.
@@ -365,6 +385,12 @@ impl ConfigError {
             }
             Self::NoSuiteForVersion(ProtocolVersion::Tls13) => {
                 "the range includes TLS 1.3 but no TLS 1.3 cipher suite is listed"
+            }
+            Self::NoSuiteForVersion(_) => {
+                "the range includes TLS 1.0 or 1.1 but no AES-CBC-SHA suite of those versions is listed"
+            }
+            Self::LegacyTlsNotAllowed => {
+                "the floor is TLS 1.0 or 1.1 (RFC 8996: MUST NOT be used) and legacy_tls is not Allowed"
             }
             Self::RsaKeyTransportWithoutFlag(_) => {
                 "RSA key transport suite without the explicit flag"
@@ -501,6 +527,7 @@ pub struct Config {
     session_policy: Policy12,
     middlebox_compatibility: bool,
     record_version_policy: RecordVersionPolicy,
+    legacy_tls: LegacyTls,
 }
 
 /// The settings of a [`Config`] before validation. [`ConfigBuilder::default`] is the safe default: TLS 1.2 to TLS 1.3,
@@ -546,6 +573,9 @@ pub struct ConfigBuilder {
     /// [`RecordVersionPolicy::Strict`]; `docs/notes/record-version.md` has the accepted values per state and the
     /// interoperability risk of `Strict`; `Lenient` ignores the minor octet).
     pub record_version_policy: RecordVersionPolicy,
+    /// Whether a floor of TLS 1.0 or TLS 1.1 is permitted (RFC 8996: MUST NOT be used). Default
+    /// [`LegacyTls::Refused`]; see [`ConfigBuilder::with_legacy_tls`] for the usual way to set it.
+    pub legacy_tls: LegacyTls,
 }
 
 impl Default for ConfigBuilder {
@@ -572,6 +602,7 @@ impl Default for ConfigBuilder {
             session_policy: Policy12::default(),
             middlebox_compatibility: false,
             record_version_policy: RecordVersionPolicy::Strict,
+            legacy_tls: LegacyTls::Refused,
         }
     }
 }
@@ -595,60 +626,31 @@ fn is_ip_literal(name: &str) -> bool {
 }
 
 impl ConfigBuilder {
-    /// Validates and freezes the settings.
-    ///
-    /// # Errors
-    ///
-    /// The first [`ConfigError`] found: version range, then suites, groups, schemes, name, ALPN.
-    pub fn build(self) -> core::result::Result<Config, ConfigError> {
-        if self.floor > self.ceiling {
-            return Err(ConfigError::FloorAboveCeiling);
-        }
-        if self.cipher_suites.is_empty() {
-            return Err(ConfigError::NoCipherSuite);
-        }
-        let (mut any13, mut any12) = (false, false);
-        for (i, &s) in self.cipher_suites.iter().enumerate() {
-            if self.cipher_suites[..i].contains(&s) {
-                return Err(ConfigError::DuplicateCipherSuite(s));
-            }
-            if suite_is_13(s) {
-                if self.ceiling < ProtocolVersion::Tls13 {
-                    return Err(ConfigError::Tls13SuiteBelowCeiling(s));
-                }
-                any13 = true;
-            } else if let Some(p) = msg::CipherSuite(s).params() {
-                if self.floor > ProtocolVersion::Tls12 {
-                    return Err(ConfigError::Tls12SuiteAboveFloor(s));
-                }
-                if p.kx == KeyExchange::Rsa && !self.allow_rsa_key_transport {
-                    return Err(ConfigError::RsaKeyTransportWithoutFlag(s));
-                }
-                any12 = true;
-            } else {
-                return Err(ConfigError::UnknownCipherSuite(s));
+    /// Opts in to the deprecated TLS 1.0 and TLS 1.1 (RFC 8996: MUST NOT be used; decision D12): sets
+    /// [`ConfigBuilder::legacy_tls`] to [`LegacyTls::Allowed`], the floor to `floor` (which must be
+    /// [`ProtocolVersion::Tls10`] or [`ProtocolVersion::Tls11`]), appends the `TLS_ECDHE_{ECDSA,RSA}_WITH_AES_{128,256}_CBC_SHA`
+    /// suites after the current list (they are the suites those versions can use here; the `TLS_RSA_WITH_AES_*_CBC_SHA`
+    /// ones stay off unless the caller adds them with [`ConfigBuilder::allow_rsa_key_transport`]) and relaxes the
+    /// extended main secret policy to [`ExtendedMainSecret::OfferedAndTolerated`], because the peers that need this
+    /// do not know the extension. The relaxation applies to TLS 1.2 handshakes of the same connection too. Nothing
+    /// else changes: TLS 1.3 and the AEAD suites stay first, so a peer that can do better does.
+    #[must_use]
+    pub fn with_legacy_tls(mut self, floor: ProtocolVersion) -> Self {
+        self.floor = floor;
+        self.legacy_tls = LegacyTls::Allowed;
+        for s in msg::CipherSuite::CBC_SUITES {
+            if tls10::suite_params(s).is_some() && !self.cipher_suites.contains(&s.0) {
+                self.cipher_suites.push(s.0);
             }
         }
-        if self.ceiling >= ProtocolVersion::Tls13 && !any13 {
-            return Err(ConfigError::NoSuiteForVersion(ProtocolVersion::Tls13));
+        if self.extended_main_secret == ExtendedMainSecret::Required {
+            self.extended_main_secret = ExtendedMainSecret::OfferedAndTolerated;
         }
-        if self.floor <= ProtocolVersion::Tls12 && !any12 {
-            return Err(ConfigError::NoSuiteForVersion(ProtocolVersion::Tls12));
-        }
-        if self.groups.is_empty() {
-            return Err(ConfigError::NoGroup);
-        }
-        for (i, &g) in self.groups.iter().enumerate() {
-            if ![X25519, SECP256R1, SECP384R1].contains(&g) {
-                return Err(ConfigError::UnsupportedGroup(g));
-            }
-            if self.groups[..i].contains(&g) {
-                return Err(ConfigError::DuplicateGroup(g));
-            }
-        }
-        if self.signature_schemes.is_empty() {
-            return Err(ConfigError::NoSignatureScheme);
-        }
+        self
+    }
+
+    /// The server name, the ALPN list and the resumption switch (the last part of [`ConfigBuilder::build`]).
+    fn check_names_and_resumption(&self) -> core::result::Result<(), ConfigError> {
         if let Some(n) = &self.server_name {
             let bad = n.is_empty()
                 || n.len() > 255
@@ -677,6 +679,81 @@ impl ConfigBuilder {
                 return Err(ConfigError::ResumptionWithoutServerName);
             }
         }
+        Ok(())
+    }
+
+    /// Validates and freezes the settings.
+    ///
+    /// # Errors
+    ///
+    /// The first [`ConfigError`] found: version range, then suites, groups, schemes, name, ALPN.
+    pub fn build(self) -> core::result::Result<Config, ConfigError> {
+        if self.floor > self.ceiling {
+            return Err(ConfigError::FloorAboveCeiling);
+        }
+        if self.floor < ProtocolVersion::Tls12 && self.legacy_tls != LegacyTls::Allowed {
+            return Err(ConfigError::LegacyTlsNotAllowed);
+        }
+        if self.cipher_suites.is_empty() {
+            return Err(ConfigError::NoCipherSuite);
+        }
+        let (mut any13, mut any12, mut any_legacy) = (false, false, false);
+        for (i, &s) in self.cipher_suites.iter().enumerate() {
+            if self.cipher_suites[..i].contains(&s) {
+                return Err(ConfigError::DuplicateCipherSuite(s));
+            }
+            if suite_is_13(s) {
+                if self.ceiling < ProtocolVersion::Tls13 {
+                    return Err(ConfigError::Tls13SuiteBelowCeiling(s));
+                }
+                any13 = true;
+            } else if let Some(p) = msg::CipherSuite(s).params() {
+                if self.floor > ProtocolVersion::Tls12 {
+                    return Err(ConfigError::Tls12SuiteAboveFloor(s));
+                }
+                if p.kx == KeyExchange::Rsa && !self.allow_rsa_key_transport {
+                    return Err(ConfigError::RsaKeyTransportWithoutFlag(s));
+                }
+                any12 = true;
+                any_legacy |= tls10::suite_params(msg::CipherSuite(s)).is_some();
+            } else if tls10::suite_params(msg::CipherSuite(s)).is_some()
+                && self.legacy_tls == LegacyTls::Allowed
+            {
+                // The RSA key transport suites of TLS 1.0 and 1.1 (`TLS_RSA_WITH_AES_{128,256}_CBC_SHA`), which the TLS 1.2
+                // engine does not implement: listable only behind both opt-ins (D9 and `legacy_tls`).
+                if !self.allow_rsa_key_transport {
+                    return Err(ConfigError::RsaKeyTransportWithoutFlag(s));
+                }
+                any_legacy = true;
+            } else {
+                return Err(ConfigError::UnknownCipherSuite(s));
+            }
+        }
+        if self.ceiling >= ProtocolVersion::Tls13 && !any13 {
+            return Err(ConfigError::NoSuiteForVersion(ProtocolVersion::Tls13));
+        }
+        if self.floor <= ProtocolVersion::Tls12 && self.ceiling >= ProtocolVersion::Tls12 && !any12
+        {
+            return Err(ConfigError::NoSuiteForVersion(ProtocolVersion::Tls12));
+        }
+        if self.floor < ProtocolVersion::Tls12 && !any_legacy {
+            return Err(ConfigError::NoSuiteForVersion(self.floor));
+        }
+        if self.groups.is_empty() {
+            return Err(ConfigError::NoGroup);
+        }
+        for (i, &g) in self.groups.iter().enumerate() {
+            if ![X25519, SECP256R1, SECP384R1].contains(&g) {
+                return Err(ConfigError::UnsupportedGroup(g));
+            }
+            if self.groups[..i].contains(&g) {
+                return Err(ConfigError::DuplicateGroup(g));
+            }
+        }
+        if self.signature_schemes.is_empty() {
+            return Err(ConfigError::NoSignatureScheme);
+        }
+        self.check_names_and_resumption()?;
         Ok(Config {
             floor: self.floor,
             ceiling: self.ceiling,
@@ -692,6 +769,7 @@ impl ConfigBuilder {
             session_policy: self.session_policy,
             middlebox_compatibility: self.middlebox_compatibility,
             record_version_policy: self.record_version_policy,
+            legacy_tls: self.legacy_tls,
         })
     }
 }
@@ -713,6 +791,12 @@ impl Config {
     #[must_use]
     pub const fn ceiling(&self) -> ProtocolVersion {
         self.ceiling
+    }
+
+    /// Whether TLS 1.0 and TLS 1.1 may be negotiated (default [`LegacyTls::Refused`]).
+    #[must_use]
+    pub const fn legacy_tls(&self) -> LegacyTls {
+        self.legacy_tls
     }
 
     /// The offered cipher suites, in order.
@@ -766,11 +850,23 @@ impl Config {
             .collect()
     }
 
+    /// The TLS 1.2 suites of the offer: the ones the TLS 1.2 engine implements.
     fn suites_12(&self) -> Vec<msg::CipherSuite> {
         self.cipher_suites
             .iter()
             .filter(|s| !SUITES_13.contains(s))
             .map(|s| msg::CipherSuite(*s))
+            .filter(|s| s.params().is_some())
+            .collect()
+    }
+
+    /// Every suite below TLS 1.3 that the hello lists: the TLS 1.2 ones and, when the caller allowed them, the two RSA
+    /// key transport suites of TLS 1.0 and 1.1 that only the legacy engine can serve.
+    fn suites_pre13(&self) -> Vec<u16> {
+        self.cipher_suites
+            .iter()
+            .copied()
+            .filter(|s| !SUITES_13.contains(s))
             .collect()
     }
 
@@ -816,6 +912,35 @@ impl Config {
         }
     }
 
+    /// The legacy engine's configuration for this offer: only the suites TLS 1.0 and 1.1 can use, the floor and the
+    /// ceiling clamped to those versions. `combined` says the `ClientHello` also offered TLS 1.2 or later (the downgrade
+    /// sentinel is then enforced).
+    fn legacy_config(&self, combined: bool) -> tls10::Config {
+        let mut c = tls10::Config::deprecated_opt_in();
+        c.server_name.clone_from(&self.server_name);
+        c.min_version = if self.floor == ProtocolVersion::Tls10 {
+            tls10::LegacyVersion::Tls10
+        } else {
+            tls10::LegacyVersion::Tls11
+        };
+        c.max_version = if self.ceiling == ProtocolVersion::Tls10 {
+            tls10::LegacyVersion::Tls10
+        } else {
+            tls10::LegacyVersion::Tls11
+        };
+        c.cipher_suites = self
+            .cipher_suites
+            .iter()
+            .map(|s| msg::CipherSuite(*s))
+            .filter(|s| tls10::suite_params(*s).is_some())
+            .collect();
+        c.groups = self.groups.iter().map(|g| msg::NamedGroup(*g)).collect();
+        c.allow_rsa_key_transport = self.allow_rsa_key_transport;
+        c.require_extended_master_secret = self.ems == ExtendedMainSecret::Required;
+        c.offered_tls12_or_later = combined;
+        c
+    }
+
     fn tls12_offered(&self, send_ems: bool) -> Offered {
         Offered {
             extended_master_secret: self.ems != ExtendedMainSecret::Off && send_ems,
@@ -849,6 +974,11 @@ pub enum Event {
     TruncatedClose,
     /// A fatal alert, or the refusal of a HelloRequest, was queued for the server.
     AlertSent(Alert),
+    /// **Warning.** The server negotiated TLS 1.0 or TLS 1.1, which RFC 8996 says MUST NOT be used, because the
+    /// caller allowed it ([`LegacyTls::Allowed`]). It is the first event of such a connection, before any application
+    /// data; the version is the one [`Client::version`] reports. A caller that does not expect a downgrade should
+    /// close the connection when it sees this.
+    LegacyProtocol(ProtocolVersion),
 }
 
 impl fmt::Debug for Event {
@@ -862,6 +992,7 @@ impl fmt::Debug for Event {
             Self::AuthenticationNeeded => f.write_str("AuthenticationNeeded"),
             Self::TruncatedClose => f.write_str("TruncatedClose"),
             Self::AlertSent(a) => f.debug_tuple("AlertSent").field(a).finish(),
+            Self::LegacyProtocol(v) => f.debug_tuple("LegacyProtocol").field(v).finish(),
         }
     }
 }
@@ -871,6 +1002,11 @@ impl fmt::Debug for Event {
 enum Inner<A: Authenticator> {
     Tls13(Box<tls13::Client<A>>),
     Tls12(Box<tls12::Client<A>>),
+    /// TLS 1.0 or 1.1, chosen by the `ServerHello` of a caller that allowed them ([`LegacyTls::Allowed`]).
+    Legacy(Box<tls10::Client<A>>),
+    /// A TLS 1.2 ceiling with legacy versions allowed: the engine is chosen by the `ServerHello`, so for now the
+    /// Authenticator waits here.
+    Pending(Option<A>),
     Failed,
 }
 
@@ -892,6 +1028,8 @@ enum Choice {
     NeedMore,
     Tls13,
     Tls12,
+    /// The `ServerHello` has `server_version` TLS 1.0 or 1.1 and no `supported_versions`.
+    Legacy(u16),
 }
 
 /// A TLS client for TLS 1.3 and TLS 1.2 behind one interface. See the module documentation.
@@ -909,10 +1047,11 @@ pub struct Client<A: Authenticator> {
 impl<A: Authenticator> fmt::Debug for Client<A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let state = match (&self.inner, &self.undecided) {
-            (Inner::Failed, _) => "failed",
+            (Inner::Failed | Inner::Pending(_), _) => "failed",
             (_, Some(_)) => "awaiting ServerHello",
             (Inner::Tls13(_), None) => "TLS 1.3",
             (Inner::Tls12(_), None) => "TLS 1.2",
+            (Inner::Legacy(_), None) => "legacy TLS (RFC 8996: MUST NOT be used)",
         };
         write!(f, "tls::Client({state}, secrets redacted)")
     }
@@ -979,6 +1118,11 @@ fn hello_from_record(record: &[u8]) -> Result<Vec<u8>> {
     Ok(body.peek_rest().to_vec())
 }
 
+/// The [`ProtocolVersion`] of a legacy wire value.
+fn version_of(wire: u16) -> Option<ProtocolVersion> {
+    tls10::LegacyVersion::from_wire(wire).map(tls10::LegacyVersion::protocol)
+}
+
 fn plaintext_alert(alert: Alert) -> [u8; 7] {
     [21, 3, 3, 0, 2, 2, alert.to_u8()]
 }
@@ -1023,6 +1167,9 @@ impl<A: Authenticator> Client<A> {
             .resumption_active()
             .then(|| config.session_store.clone())
             .flatten();
+        if config.ceiling < ProtocolVersion::Tls12 {
+            return Self::new_legacy_only(&config, rng, auth, rng_failed, now_ms);
+        }
         if config.ceiling < ProtocolVersion::Tls13 {
             return Self::new_tls12_only(&config, rng, auth, rng_failed, store, now_ms);
         }
@@ -1037,7 +1184,12 @@ impl<A: Authenticator> Client<A> {
         let inputs = Self::draw_inputs(&config, random, hello_id, &mut *rng)?;
         let legacy = if config.floor <= ProtocolVersion::Tls12 {
             LegacyOffer {
-                cipher_suites: config.suites_12().iter().map(|s| s.0).collect(),
+                cipher_suites: config.suites_pre13(),
+                older_versions: [ProtocolVersion::Tls11, ProtocolVersion::Tls10]
+                    .into_iter()
+                    .filter(|v| *v >= config.floor)
+                    .map(tls10::LegacyVersion::wire_of)
+                    .collect(),
             }
         } else {
             LegacyOffer::default()
@@ -1200,6 +1352,27 @@ impl<A: Authenticator> Client<A> {
         Ok(inputs)
     }
 
+    /// A client whose ceiling is TLS 1.1 or below: the legacy engine builds and sends its own `ClientHello`.
+    fn new_legacy_only(
+        config: &Config,
+        rng: Box<dyn Random + Send>,
+        auth: A,
+        rng_failed: Arc<AtomicBool>,
+        now_ms: u64,
+    ) -> Result<Self> {
+        let engine_rng = Box::new(FailClosedRandom::with_flag(rng, rng_failed.clone()));
+        let mut c10 = tls10::Client::new(config.legacy_config(false), engine_rng, auth)?;
+        let out = c10.take_output();
+        Ok(Self {
+            inner: Inner::Legacy(Box::new(c10)),
+            undecided: None,
+            out,
+            rng_failed,
+            now_ms,
+            store: None,
+        })
+    }
+
     fn new_tls12_only(
         config: &Config,
         mut rng: Box<dyn Random + Send>,
@@ -1211,6 +1384,32 @@ impl<A: Authenticator> Client<A> {
         let random: [u8; 32] = draw(&mut *rng)?;
         let plan = Self::plan_tls12(config, &mut *rng, &[], store.as_ref(), now_ms)?;
         let hello = Self::encode_tls12_hello(config, &random, plan.as_ref())?;
+        if config.floor < ProtocolVersion::Tls12 {
+            // TLS 1.0 and 1.1 are allowed: the `ServerHello` decides which engine takes over, so the Authenticator
+            // and the random source wait (`Client::handle_input`).
+            let mut out = Vec::new();
+            crate::record::Tls12Sender::new().write(
+                crate::record::ContentType::Handshake,
+                &hello,
+                &mut out,
+            )?;
+            let session_id = plan.as_ref().map_or(Vec::new(), |p| p.session_id.clone());
+            return Ok(Self {
+                inner: Inner::Pending(Some(auth)),
+                undecided: Some(Box::new(Undecided {
+                    hello,
+                    buf: Vec::new(),
+                    rng,
+                    config: config.clone(),
+                    session_id,
+                    plan,
+                })),
+                out,
+                rng_failed,
+                now_ms,
+                store,
+            });
+        }
         let engine_rng = Box::new(FailClosedRandom::with_flag(rng, rng_failed.clone()));
         let sid = plan.as_ref().map_or(&[][..], |p| p.session_id.as_slice());
         let tls12_config = config.tls12_config(sid);
@@ -1380,15 +1579,15 @@ impl<A: Authenticator> Client<A> {
         if m[0] != handshake_type::SERVER_HELLO {
             return Choice::Tls13;
         }
-        let parsed = (|| -> Result<bool> {
+        let parsed = (|| -> Result<(u16, bool)> {
             let mut r = Reader::new(&m[4..]);
-            r.u16()?;
+            let version = r.u16()?;
             r.take(32)?;
             r.vec8()?;
             r.u16()?;
             r.u8()?;
             if r.remaining() == 0 {
-                return Ok(false);
+                return Ok((version, false));
             }
             let mut exts = r.vec16()?;
             r.finish()?;
@@ -1396,14 +1595,15 @@ impl<A: Authenticator> Client<A> {
                 let t = exts.u16()?;
                 exts.vec16()?;
                 if t == SUPPORTED_VERSIONS {
-                    return Ok(true);
+                    return Ok((version, true));
                 }
             }
-            Ok(false)
+            Ok((version, false))
         })();
         match parsed {
-            Ok(false) => Choice::Tls12,
-            Ok(true) | Err(_) => Choice::Tls13,
+            Ok((v, false)) if tls10::LegacyVersion::from_wire(v).is_some() => Choice::Legacy(v),
+            Ok((_, false)) => Choice::Tls12,
+            Ok((_, true)) | Err(_) => Choice::Tls13,
         }
     }
 
@@ -1415,7 +1615,8 @@ impl<A: Authenticator> Client<A> {
         match &mut self.inner {
             Inner::Tls13(c) => o.extend_from_slice(&c.take_output()),
             Inner::Tls12(c) => o.extend_from_slice(&c.take_output()),
-            Inner::Failed => {}
+            Inner::Legacy(c) => o.extend_from_slice(&c.take_output()),
+            Inner::Failed | Inner::Pending(_) => {}
         }
         o
     }
@@ -1441,7 +1642,17 @@ impl<A: Authenticator> Client<A> {
                 tls12::Event::AlertReceived(a) => Event::AlertReceived(a),
                 tls12::Event::AlertSent(a) => Event::AlertSent(a),
             }),
-            Inner::Failed => None,
+            Inner::Legacy(c) => c.poll_event().map(|e| match e {
+                tls10::Event::LegacyProtocol(v) => Event::LegacyProtocol(v.protocol()),
+                tls10::Event::HandshakeComplete => Event::HandshakeComplete,
+                tls10::Event::ApplicationData(d) => Event::ApplicationData(d),
+                tls10::Event::Closed => Event::PeerClosed,
+                tls10::Event::AuthenticationNeeded => Event::AuthenticationNeeded,
+                tls10::Event::TruncatedClose => Event::TruncatedClose,
+                tls10::Event::AlertReceived(a) => Event::AlertReceived(a),
+                tls10::Event::AlertSent(a) => Event::AlertSent(a),
+            }),
+            Inner::Failed | Inner::Pending(_) => None,
         }
     }
 
@@ -1466,7 +1677,13 @@ impl<A: Authenticator> Client<A> {
                 Ok(())
             }
             Choice::Tls13 => self.forward(&u.buf),
-            Choice::Tls12 => {
+            Choice::Legacy(v)
+                if u.config.legacy_tls == LegacyTls::Allowed
+                    && version_of(v).is_some_and(|v| v >= u.config.floor) =>
+            {
+                self.switch_to_legacy(*u)
+            }
+            Choice::Tls12 | Choice::Legacy(_) => {
                 let Undecided {
                     hello,
                     buf,
@@ -1475,10 +1692,11 @@ impl<A: Authenticator> Client<A> {
                     session_id,
                     plan,
                 } = *u;
-                let Inner::Tls13(c13) = core::mem::replace(&mut self.inner, Inner::Failed) else {
-                    return Err(Error::Invalid("connection is closed"));
+                let auth = match core::mem::replace(&mut self.inner, Inner::Failed) {
+                    Inner::Tls13(c13) => (*c13).into_authenticator(),
+                    Inner::Pending(Some(a)) => a,
+                    _ => return Err(Error::Invalid("connection is closed")),
                 };
-                let auth = (*c13).into_authenticator();
                 let engine_rng =
                     Box::new(FailClosedRandom::with_flag(rng, self.rng_failed.clone()));
                 let offered = config.tls12_offered(plan.as_ref().is_none_or(|p| p.send_ems));
@@ -1506,6 +1724,41 @@ impl<A: Authenticator> Client<A> {
         }
     }
 
+    /// The `ServerHello` chose TLS 1.0 or 1.1 and the caller allowed it: the legacy engine takes over the connection
+    /// with the `ClientHello` that was sent and the octets received so far.
+    fn switch_to_legacy(&mut self, u: Undecided) -> Result<()> {
+        let Undecided {
+            hello,
+            buf,
+            rng,
+            config,
+            ..
+        } = u;
+        let auth = match core::mem::replace(&mut self.inner, Inner::Failed) {
+            Inner::Tls13(c13) => (*c13).into_authenticator(),
+            Inner::Pending(Some(a)) => a,
+            _ => return Err(Error::Invalid("connection is closed")),
+        };
+        let engine_rng = Box::new(FailClosedRandom::with_flag(rng, self.rng_failed.clone()));
+        let offered = tls10::Offered {
+            extended_master_secret: config.ems != ExtendedMainSecret::Off,
+            extensions: if config.alpn.is_empty() {
+                Vec::new()
+            } else {
+                vec![ALPN]
+            },
+        };
+        let c10 = tls10::Client::continue_after_client_hello(
+            config.legacy_config(true),
+            offered,
+            engine_rng,
+            auth,
+            &hello,
+        )?;
+        self.inner = Inner::Legacy(Box::new(c10));
+        self.forward(&buf)
+    }
+
     fn forward(&mut self, data: &[u8]) -> Result<()> {
         let now = self.now_ms;
         let r = match &mut self.inner {
@@ -1514,7 +1767,10 @@ impl<A: Authenticator> Client<A> {
                 c.set_time(now);
                 c.handle_input(data)
             }
-            Inner::Failed => return Err(Error::Invalid("connection is closed")),
+            Inner::Legacy(c) => c.handle_input(data),
+            Inner::Failed | Inner::Pending(_) => {
+                return Err(Error::Invalid("connection is closed"));
+            }
         };
         self.sync_store();
         if self.rng_failed.load(Ordering::Relaxed) {
@@ -1545,7 +1801,7 @@ impl<A: Authenticator> Client<A> {
                 }
             }
             Inner::Tls12(c) => c.update_store(store, now),
-            Inner::Failed => {}
+            Inner::Legacy(_) | Inner::Failed | Inner::Pending(_) => {}
         });
     }
 
@@ -1564,7 +1820,8 @@ impl<A: Authenticator> Client<A> {
         match &mut self.inner {
             Inner::Tls13(c) => c.resolve_authentication(verdict),
             Inner::Tls12(c) => c.resolve_authentication(verdict),
-            Inner::Failed => Err(Error::Invalid("connection is closed")),
+            Inner::Legacy(c) => c.resolve_authentication(verdict),
+            Inner::Failed | Inner::Pending(_) => Err(Error::Invalid("connection is closed")),
         }
     }
 
@@ -1577,7 +1834,8 @@ impl<A: Authenticator> Client<A> {
         match &mut self.inner {
             Inner::Tls13(c) => c.abort_with_alert(alert),
             Inner::Tls12(c) => c.abort_with_alert(alert),
-            Inner::Failed => Err(Error::Invalid("connection is closed")),
+            Inner::Legacy(c) => c.abort_with_alert(alert),
+            Inner::Failed | Inner::Pending(_) => Err(Error::Invalid("connection is closed")),
         }
     }
 
@@ -1586,7 +1844,8 @@ impl<A: Authenticator> Client<A> {
         match &mut self.inner {
             Inner::Tls13(c) => c.transport_closed(),
             Inner::Tls12(c) => c.transport_closed(),
-            Inner::Failed => {}
+            Inner::Legacy(c) => c.transport_closed(),
+            Inner::Failed | Inner::Pending(_) => {}
         }
     }
 
@@ -1604,7 +1863,8 @@ impl<A: Authenticator> Client<A> {
         match &mut self.inner {
             Inner::Tls13(c) => c.send_application_data(data),
             Inner::Tls12(c) => c.send_application_data(data),
-            Inner::Failed => Err(Error::Invalid("connection is closed")),
+            Inner::Legacy(c) => c.send_application_data(data),
+            Inner::Failed | Inner::Pending(_) => Err(Error::Invalid("connection is closed")),
         }
     }
 
@@ -1621,7 +1881,8 @@ impl<A: Authenticator> Client<A> {
                 Ok(())
             }
             Inner::Tls12(c) => c.close(),
-            Inner::Failed => Err(Error::Invalid("connection is closed")),
+            Inner::Legacy(c) => c.close(),
+            Inner::Failed | Inner::Pending(_) => Err(Error::Invalid("connection is closed")),
         }
     }
 
@@ -1631,10 +1892,11 @@ impl<A: Authenticator> Client<A> {
         if self.undecided.is_some() {
             return None;
         }
-        match self.inner {
+        match &self.inner {
             Inner::Tls13(_) => Some(ProtocolVersion::Tls13),
             Inner::Tls12(_) => Some(ProtocolVersion::Tls12),
-            Inner::Failed => None,
+            Inner::Legacy(c) => c.version().map(tls10::LegacyVersion::protocol),
+            Inner::Failed | Inner::Pending(_) => None,
         }
     }
 
@@ -1644,7 +1906,8 @@ impl<A: Authenticator> Client<A> {
         match &self.inner {
             Inner::Tls13(c) => c.handshake().cipher_suite().map(|s| s.0),
             Inner::Tls12(c) => c.handshake().cipher_suite().map(|s| s.0),
-            Inner::Failed => None,
+            Inner::Legacy(c) => c.cipher_suite().map(|s| s.0),
+            Inner::Failed | Inner::Pending(_) => None,
         }
     }
 
@@ -1660,7 +1923,8 @@ impl<A: Authenticator> Client<A> {
         match &self.inner {
             Inner::Tls13(_) => Some(true),
             Inner::Tls12(c) => Some(c.handshake().extended_master_secret()),
-            Inner::Failed => None,
+            Inner::Legacy(c) => Some(c.extended_master_secret()),
+            Inner::Failed | Inner::Pending(_) => None,
         }
     }
 
@@ -1670,7 +1934,8 @@ impl<A: Authenticator> Client<A> {
         let list: &[(u16, Vec<u8>)] = match &self.inner {
             Inner::Tls13(c) => c.handshake().server_extensions(),
             Inner::Tls12(c) => c.handshake().server_extensions(),
-            Inner::Failed => return None,
+            Inner::Legacy(c) => c.server_extensions(),
+            Inner::Failed | Inner::Pending(_) => return None,
         };
         alpn_answer(list)
     }
@@ -1683,7 +1948,7 @@ impl<A: Authenticator> Client<A> {
         match &self.inner {
             Inner::Tls13(c) => c.is_resumed(),
             Inner::Tls12(c) => c.resumed(),
-            Inner::Failed => false,
+            Inner::Legacy(_) | Inner::Failed | Inner::Pending(_) => false,
         }
     }
 
@@ -1698,7 +1963,8 @@ impl<A: Authenticator> Client<A> {
         match &self.inner {
             Inner::Tls13(c) => c.named_group().map(|g| g.0),
             Inner::Tls12(c) => c.named_group().map(|g| g.0),
-            Inner::Failed => None,
+            Inner::Legacy(c) => c.named_group().map(|g| g.0),
+            Inner::Failed | Inner::Pending(_) => None,
         }
     }
 
@@ -1721,7 +1987,8 @@ impl<A: Authenticator> Client<A> {
         match &self.inner {
             Inner::Tls13(c) => c.server_signature_scheme(),
             Inner::Tls12(c) => c.server_signature_scheme(),
-            Inner::Failed => None,
+            Inner::Legacy(c) => c.server_signature_scheme(),
+            Inner::Failed | Inner::Pending(_) => None,
         }
     }
 
@@ -1781,7 +2048,10 @@ impl<A: Authenticator> Client<A> {
                 c.export_keying_material_without_ems(label, context, length)
             }
             Inner::Tls12(c) => c.export_keying_material(label, context, length),
-            Inner::Failed => Err(Error::Invalid("connection is closed")),
+            Inner::Legacy(_) => Err(Error::Unsupported(
+                "keying material exporters are not built for TLS 1.0 and 1.1",
+            )),
+            Inner::Failed | Inner::Pending(_) => Err(Error::Invalid("connection is closed")),
         }
     }
 
@@ -1825,7 +2095,8 @@ impl<A: Authenticator> Client<A> {
         match &mut self.inner {
             Inner::Tls13(c) => c.key_update(request_peer),
             Inner::Tls12(_) => Err(Error::Unsupported("TLS 1.2 has no KeyUpdate")),
-            Inner::Failed => Err(Error::Invalid("connection is closed")),
+            Inner::Legacy(_) => Err(Error::Unsupported("TLS 1.0 and 1.1 have no KeyUpdate")),
+            Inner::Failed | Inner::Pending(_) => Err(Error::Invalid("connection is closed")),
         }
     }
 
@@ -1841,7 +2112,8 @@ impl<A: Authenticator> Client<A> {
         match &self.inner {
             Inner::Tls13(c) => c.peer_certificates(),
             Inner::Tls12(c) => c.peer_certificates(),
-            Inner::Failed => &[],
+            Inner::Legacy(c) => c.peer_certificates(),
+            Inner::Failed | Inner::Pending(_) => &[],
         }
     }
 
@@ -1867,12 +2139,24 @@ impl<A: Authenticator> Client<A> {
         }
     }
 
+    /// The master secret of a TLS 1.0 or 1.1 connection, once derived (see `tls10::Client::main_secret`); `None`
+    /// for every other version. It is a key: for a key-log file the caller asked for and nothing else.
+    #[must_use]
+    pub fn legacy_main_secret(&self) -> Option<&[u8]> {
+        match &self.inner {
+            Inner::Legacy(c) if self.undecided.is_none() => c.main_secret(),
+            _ => None,
+        }
+    }
+
     /// The caller's Authenticator.
     #[must_use]
     pub fn authenticator(&self) -> Option<&A> {
         match &self.inner {
             Inner::Tls13(c) => Some(c.handshake().authenticator()),
             Inner::Tls12(c) => Some(c.authenticator()),
+            Inner::Legacy(c) => Some(c.authenticator()),
+            Inner::Pending(a) => a.as_ref(),
             Inner::Failed => None,
         }
     }
@@ -1883,7 +2167,8 @@ impl<A: Authenticator> Client<A> {
         match &self.inner {
             Inner::Tls13(c) => c.is_connected(),
             Inner::Tls12(c) => c.is_established(),
-            Inner::Failed => false,
+            Inner::Legacy(c) => c.is_established(),
+            Inner::Failed | Inner::Pending(_) => false,
         }
     }
 
@@ -1893,6 +2178,8 @@ impl<A: Authenticator> Client<A> {
         match &self.inner {
             Inner::Tls13(c) => c.is_dead() || c.handshake().peer_closed(),
             Inner::Tls12(c) => c.is_closed(),
+            Inner::Legacy(c) => c.is_closed(),
+            Inner::Pending(_) => false,
             Inner::Failed => true,
         }
     }

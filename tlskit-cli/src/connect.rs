@@ -306,6 +306,8 @@ fn print_chain_after_failure(ctx: &Ctx<'_>) {
 fn report<E: View>(ctx: &mut Ctx<'_>, e: &E, hs_ms: f64) {
     let rec = ctx.rec.borrow().clone();
     let version = e.version().map(|v| match v {
+        ProtocolVersion::Tls10 => "TLS 1.0",
+        ProtocolVersion::Tls11 => "TLS 1.1",
         ProtocolVersion::Tls12 => "TLS 1.2",
         ProtocolVersion::Tls13 => "TLS 1.3",
     });
@@ -710,6 +712,8 @@ fn stored_from(
                 ticket: s12.ticket.as_ref().map(|t| t.as_bytes().to_vec()),
             })
         }
+        // The CLI never offers TLS 1.0 or 1.1 and those versions keep no session.
+        ProtocolVersion::Tls10 | ProtocolVersion::Tls11 => None,
     }
 }
 
