@@ -1773,3 +1773,41 @@ fn record_version_when_established_epoch_zero_repeats_and_data_need_dtls_12() {
         assert!(s.is_established());
     }
 }
+
+// ---- RFC 6347 section 4.2.4 (docs/compliance/rfc6347.tsv) ---------------------------------------------------------
+
+#[test]
+fn epoch_one_application_data_before_the_finished_is_not_delivered() {
+    // The client's Finished is the last record that opens the new epoch for the server; application data of that
+    // epoch that overtakes it must be held or dropped, never handed to the caller before the handshake is verified.
+    let (mut c, mut s, _, flight3) = scripted_to_flight3(0xc02b, false);
+    s.handle_datagram(10, &flight3[0]).unwrap(); // ClientKeyExchange
+    s.handle_datagram(10, &flight3[1]).unwrap(); // ChangeCipherSpec: the server now has the epoch-1 keys
+    let early = c.seal(1, ContentType::ApplicationData, b"early");
+    s.handle_datagram(11, &early).unwrap();
+    assert!(!s.is_established());
+    assert!(s.poll_event().is_none(), "early data reached the caller");
+    // The Finished completes the handshake; the early record was dropped or is delivered after it, not before.
+    s.handle_datagram(12, &flight3[2]).unwrap();
+    assert!(s.is_established());
+    let mut seen = Vec::new();
+    while let Some(e) = s.poll_event() {
+        seen.push(e);
+    }
+    assert!(
+        seen.iter()
+            .all(|e| matches!(e, Event::HandshakeComplete | Event::ApplicationData(_))),
+        "{seen:?}"
+    );
+    if let Some(at) = seen
+        .iter()
+        .position(|e| matches!(e, Event::ApplicationData(_)))
+    {
+        assert!(
+            seen[..at]
+                .iter()
+                .any(|e| matches!(e, Event::HandshakeComplete)),
+            "data before HandshakeComplete: {seen:?}"
+        );
+    }
+}
