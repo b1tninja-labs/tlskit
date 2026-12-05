@@ -66,13 +66,13 @@ code does something the text does not say (decision recorded); **n/a** = not thi
 | 4.1 | premature records of the next epoch: MAY buffer or discard | covered: receiver discards and says `FutureEpoch` (R same test), the client buffers up to 16 datagrams (`dtls::epoch_and_replay_discipline`) |
 | 4.1 | rehandshake: process data immediately only if the parameters are unchanged | n/a, renegotiation is not built (`no_renegotiation` warning) |
 | 4.1.1 | each record fits one datagram; records consecutive; first octet of the datagram begins a record; records do not span datagrams | covered, `dtls::path_mtu_and_record_size`; R's `records` parser asserts the records fill every client datagram exactly |
-| 4.1.1.1 | a message too big for the PMTU SHOULD be fragmented at once; repeated retransmissions with unknown PMTU SHOULD back off to a smaller record size | fragmenting covered; **the back-off is not built** (`dtls.rs` "Not built here"): new `[open]` ROADMAP row |
+| 4.1.1.1 | a message too big for the PMTU SHOULD be fragmented at once; repeated retransmissions with unknown PMTU SHOULD back off to a smaller record size | fragmenting covered; the back-off was not built at the review, **built on `dtlsfix`** (R `known_gap_retransmissions_back_off_to_smaller_records`), see "Resolution" |
 | 4.1.2.1 | MAC (and AEAD data) use the 64-bit `epoch || sequence_number` and the on-the-wire version {254,253} | covered, R `dtls_additional_data_binds_epoch_sequence_type_and_version`, `cbc_record_mac_covers_epoch_sequence_type_version_and_length` |
 | 4.1.2.1, 4.1.2.7 | invalid records SHOULD be silently discarded; an alert, if any, MUST be fatal | covered: the receiver never produces an alert (`DatagramOutput`), R `dtls_rejects_zero_length_non_application_records_and_plaintext_application_data`. RFC 5288's "MUST send bad_record_mac for every GCM failure" is overridden for DTLS by this text, as the DTLS rules say |
 | 4.1.2.2 | RC4 / stream ciphers MUST NOT be used | covered by construction: `Tls12Protection` has no stream cipher |
 | 4.1.2.6 | replay window, size 32 minimum, 64 preferred and the default | covered for 64: R `replay_window_edges_and_authentication_before_advance` (left edge 100 - 63 accepted, 100 - 64 refused), `replay_window_matches_a_model_for_shuffled_input` (sizes 64, 100, 128). Sizes below 64 are refused by `with_size` (stricter than the MUST for 32, harmless) |
 | 4.1.2.6 | the first check applied to a record; the window is updated only if authentication succeeds | covered, R same test (a forged record at sequence 5000 leaves `highest` at 100; the genuine 5000 is accepted afterwards) and `cbc_record_any_bad_padding_octet_is_refused_and_the_window_does_not_move` |
-| 4.1.2.6 | the window applies to every record "that has been matched to a session" | **divergent in effect** (owner decision): epoch 0 has no MAC, so the window moves on an unauthenticated record, see "Findings" |
+| 4.1.2.6 | the window applies to every record "that has been matched to a session"; its right edge is the highest *validated* number | **resolved (branch `dtlsfix`)**: epoch 0 validates nothing, so its window never moves (R `epoch0_window_does_not_slide_on_unauthenticated_records`), see "Resolution" |
 | 4.2.1 | server SHOULD cookie-exchange; client MUST retransmit the ClientHello with the cookie and use the same parameters | client covered, R `hello_verify_request_retry_repeats_the_parameters_and_numbers_the_messages`; server n/a here (`dtls_cookie` unit rows) |
 | 4.2.1 | cookie up to 255 octets; HelloVerifyRequest and the first ClientHello are not in the handshake hash | covered, R `full_handshake_wire_invariants_and_independent_finished_verification` (checks both the match and that a transcript with them differs) and `dtls_cookie::transcript_excludes_first_client_hello_and_hello_verify_request` |
 | 4.2.1 | the client SHOULD answer a second HelloVerifyRequest with a new ClientHello | covered, R same retry test (three rounds, one numbered 0 again) |
@@ -120,7 +120,7 @@ code does something the text does not say (decision recorded); **n/a** = not thi
 
 ## Findings
 
-1. **Epoch-0 replay window moves without authentication (owner decision, hardening).** RFC 6347 4.1.2.6 updates the window
+1. **Epoch-0 replay window moves without authentication (owner decision, hardening). RESOLVED on `dtlsfix`, see "Resolution".** RFC 6347 4.1.2.6 updates the window
    only "if the MAC verification succeeds"; epoch 0 has no MAC, so literal compliance means the window moves on any
    record. The consequence: one forged epoch-0 record with a huge sequence number (a spoofed datagram carrying only a
    plaintext handshake record) makes every genuine epoch-0 record that follows `TooOld`, and the handshake stalls until
@@ -129,9 +129,9 @@ code does something the text does not say (decision recorded); **n/a** = not thi
    slides) in epoch 0, leaving duplicate handling to `message_seq`. Pinned by R
    `epoch0_window_slides_without_authentication_owner_decision`; the failing-first test is the ignored
    `known_defect_epoch0_window_is_poisoned_by_one_unauthenticated_record`. New `[open]` ROADMAP row.
-2. **Section 4.1.1.1 record-size back-off after repeated retransmissions (SHOULD) is not built.** Said so in `dtls.rs`; no
+2. **Section 4.1.1.1 record-size back-off after repeated retransmissions (SHOULD) is not built. RESOLVED on `dtlsfix`.** Said so in `dtls.rs`; no
    ROADMAP row existed. New `[open]` row with an ignored stub.
-3. **The Lucky13 test is narrower than its claim** (below). No defect in `open_cbc` was found. New `[open]` row.
+3. **The Lucky13 test is narrower than its claim** (below). RESOLVED on `dtlsfix`: the classes were added. No defect in `open_cbc` was found. New `[open]` row.
 4. Observations without a row: the client ignores datagrams after the association ended (4.2.7 SHOULD to repeat an alert);
    the receiver's smallest replay window is 64 (the RFC's MUST is for 32); the TLS 1.3 receiver accepts a longer inner
    plaintext than 5.4 allows a sender to write.
@@ -207,3 +207,49 @@ test and the bound is a lenient-by-design point, not an obligation.
   4.1.2.6; OpenSSL-style stacks do the same, so interoperability does not force a change.
 * A DTLS 1.2 server was not available on `main`; the 4.2.4 last-flight, 4.2.1 cookie-numbering and 4.2.8 obligations
   need the same review when `dtls_server.rs` lands.
+
+## Resolution of findings 1 to 3 (branch `dtlsfix`, 2026-12-04)
+
+Re-read for this: RFC 6347 4.1.2.6 (paragraphs 1 to 5; `rfc_read RFC6347§4.1.2.6`) and 4.1.1.1 (paragraphs 15 to 17;
+`rfc_read RFC6347§4.1.1.1`). Not re-read: 4.2.x beyond what the 2026-12-04 review already read.
+
+1. **Epoch-0 window.** Paragraph 4: "The \"right\" edge of the window represents the highest validated sequence number value
+   received"; paragraph 5: the window "is updated only if the MAC verification succeeds". Epoch 0 has no MAC, so no number
+   there is ever validated and the window stays empty (`highest()` is `None`); `check` is then `Fresh` for every number
+   and `mark` is not called. This is the strict reading and the stricter behaviour: one forged datagram can no longer make
+   the genuine records `TooOld`. The price is that the record layer no longer refuses a repeated epoch-0 record, so
+   duplicate handling moves to where it was already complete for handshake data (the reassembler: `message_seq`,
+   fragment ranges, `Accepted::Stale`). What the window used to prevent was a network duplicate of flight 4 or 6 being
+   taken for the peer retransmitting its flight (an extra send of ours, bounded by the 500 ms `dup_min_interval_ms`). To keep
+   that, `DtlsReceiver` remembers the last 64 delivered epoch-0 sequence numbers and flags a repeated one
+   `DtlsReceived::repeat`; it is **delivered anyway** (a spoofed number must not be able to suppress a genuine record: a
+   filter on remembered numbers would give the attacker the same stall by sending numbers 0 to 63 ahead of time, because
+   epoch-0 numbers are small and predictable). The engines (client and server) only skip the "peer repeated its flight"
+   trigger for a `repeat` record. Epoch 1 and later are unchanged (window, `Replay`, `TooOld`). Tests: `epoch0_window_does_not_slide_on_unauthenticated_records` (renamed from the pin
+   `epoch0_window_slides_without_authentication_owner_decision`, reversed), the former stub
+   `known_defect_epoch0_window_is_poisoned_by_one_unauthenticated_record` (now live), `dtls::a_network_duplicate_of_an_epoch_0_record_is_not_a_retransmission_of_the_flight`;
+   changed expectations in `record::dtls_replay_window`, `fuzz_sweep::fuzz_record_dtls_receiver`, and the scripted peers of
+   `tests/dtls_support` and `tests/dtls_server.rs` (they skip a `repeat` record, as the engines do). Mutants: window marked
+   in every epoch (killed by both epoch-0 tests); `repeat` never set (killed by `epoch0_window_does_not_slide_...`);
+   `repeat` ignored by the client (killed by `a_network_duplicate_...`). The server's `repeat` use was mutated to "always
+   duplicate" and **no test failed** (`tests/dtls_server.rs` passes 38 of 38): that path has no test of its own; the same
+   code shape as the client's, recorded here instead of claimed.
+2. **Record-size back-off (4.1.1.1, paragraph 17).** "2-3" retransmissions is the RFC's own figure; `BACKOFF_AFTER` is
+   2. After the 2nd unanswered timer-driven retransmission of a flight and every 2nd after, the client halves its datagram
+   size, at the 3rd, 5th, 7th and 9th of the ten the budget allows: 1200, 600, 300, 150, 75 down to the floor
+   `Config::min_pmtu` (default 512 = this crate's choice, nothing in the RFC; at or above `pmtu` it disables the
+   back-off). The flight is held as whole messages and fragmented at each seal. The RFC says the back-off applies "if
+   the PMTU is unknown"; this crate has no PMTU discovery, so `Config::pmtu` is a caller's assumption and the back-off
+   always applies unless `min_pmtu` forbids it. It does not grow back. Mutants (no back-off; floor ignored; back-off at
+   every retransmission) are each killed by `known_gap_retransmissions_back_off_to_smaller_records`.
+3. **Lucky13 test.** `cbc_work_does_not_depend_on_the_padding` now covers SHA-1, SHA-256 and SHA-384 at five record
+   lengths each: the genuine-MAC success path against a bad MAC, a flipped octet at every position of every padding
+   in `{0, 1, 2, 15, 16, 17, 31, 100, 254, 255, max}` (the farthest position of the padding of 255 included), the
+   length octet off by one, and every claimed padding above what the record holds; it asserts equality of octets
+   absorbed, finalisations and (via a `cfg(test)` probe in `cbc.rs`) padding positions scanned, plus the closed forms
+   (2 finalisations per candidate, `min(255, n - 1)` positions), so a uniformly shortened scan fails too, and that
+   records refused on their public length do no work. Mutants, each killed by it: scan 254 positions (killed through the
+   closed form, which is how a uniform shortening is seen), early return on a padding failure in `open_cbc`, early return
+   on an oversized claim in `check_tls12_padding`, break on first mismatch in the scan. The black-box half is
+   `known_gap_cbc_equal_work_covers_success_sha1_sha384_and_oversized_claims` (killed by the 254-position scan too).
+   Still not covered: timing and memory access patterns (counts only).

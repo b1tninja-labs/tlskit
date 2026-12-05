@@ -1409,3 +1409,31 @@ fn engine_is_deterministic_for_the_same_inputs() {
     };
     assert_eq!(run(), run());
 }
+
+#[test]
+fn a_network_duplicate_of_an_epoch_0_record_is_not_a_retransmission_of_the_flight() {
+    // Epoch 0 has no replay window, so a repeated record is delivered again (flagged `repeat`). The client must not
+    // take it for the server repeating flight 4: that would answer a duplicated or replayed datagram with flight 5
+    // each time. A genuine repeat (the same messages in new records) still does.
+    let mut p = Pair::new(0xc02b, P256, 1200, 1);
+    let flight4 = p.to_flight4();
+    p.now = 1_000;
+    p.to_client(&flight4);
+    let f5 = p.client_out();
+    assert!(!f5.is_empty());
+    p.now = 5_000; // past the minimum interval between answers to repeats
+    p.to_client(&flight4);
+    assert!(p.client_error.is_none(), "{:?}", p.client_error);
+    assert!(
+        p.client_out().is_empty(),
+        "the same datagrams again are not a retransmission"
+    );
+    let items = p.server.flight4.clone();
+    let fresh = p.server.pack(&items);
+    p.now = 9_000;
+    p.to_client(&fresh);
+    assert!(
+        !p.client_out().is_empty(),
+        "the same messages in new records are one: flight 5 is sent again"
+    );
+}

@@ -249,6 +249,11 @@ impl DtlsServer {
             self.future.push_back(datagram.to_vec());
         }
         for r in opened.records {
+            if r.repeat {
+                // An epoch-0 record number seen before: the receiver delivers it (nothing there is authenticated)
+                // and flags it; a network duplicate is not a retransmission of the flight.
+                continue;
+            }
             self.seen_records.push((r.epoch, r.sequence));
             self.on_record(r);
         }
@@ -628,6 +633,8 @@ pub struct NetConfig {
     pub drop: Vec<usize>,
     /// Datagrams (by global transmit index) that are delivered twice.
     pub duplicate: Vec<usize>,
+    /// A path MTU: a client-to-server datagram longer than this is dropped (a black hole, as when ICMP is filtered).
+    pub drop_client_datagrams_over: Option<usize>,
 }
 
 pub struct Sim {
@@ -670,7 +677,13 @@ impl Sim {
     fn send(&mut self, dir: Dir, d: Vec<u8>) {
         let idx = self.transmitted;
         self.transmitted += 1;
-        let lost = self.net.drop.contains(&idx)
+        let too_big = dir == Dir::ClientToServer
+            && self
+                .net
+                .drop_client_datagrams_over
+                .is_some_and(|m| d.len() > m);
+        let lost = too_big
+            || self.net.drop.contains(&idx)
             || (self.net.loss_permille > 0 && self.rng.next_u64() % 1000 < self.net.loss_permille);
         self.log.push((dir, d.clone(), lost));
         if dir == Dir::ClientToServer {

@@ -45,8 +45,17 @@
 //! # Not built here
 //!
 //! Resumption, renegotiation (a `HelloRequest` is answered with the `no_renegotiation` warning), client
-//! certificates (as in the TLS engine), the CBC suites, a smaller record size after repeated retransmissions
-//! (section 4.1.1.1), connection ids, and the server role.
+//! certificates (as in the TLS engine), the CBC suites, connection ids, and the server role.
+//!
+//! # Record size back-off
+//!
+//! The datagram size is [`Config::pmtu`]. When retransmissions of one flight keep getting no answer, the path MTU
+//! may be smaller than assumed, and RFC 6347 section 4.1.1.1 says subsequent retransmissions SHOULD back off to a
+//! smaller record size, fragmenting the messages again. After [`BACKOFF_AFTER`] (2) unanswered retransmissions and
+//! after every further 2, the client halves the size it packs to, never below [`Config::min_pmtu`]; the flight is
+//! kept as whole messages and cut afresh each time it is sealed. A flight answered by the peer, and a retransmission
+//! caused by a repeated peer flight rather than the timer, change nothing. The size stays down for the rest of the
+//! handshake (the handshake is short, and the RFC gives no way up).
 
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
@@ -69,6 +78,15 @@ use crate::tls12_msg::handshake_type;
 /// suites offered (13 octets of record header, 8 of explicit nonce and 16 of tag, then a 12-octet handshake header).
 pub const MIN_PMTU: usize = DTLS_HEADER_LEN + 24 + dtls_frag::HEADER_LEN + 1;
 
+/// The default of [`Config::min_pmtu`].
+pub const DEFAULT_MIN_PMTU: usize = 512;
+
+/// After this many unanswered retransmissions of one flight the next ones use a smaller datagram size. RFC 6347
+/// section 4.1.1.1 gives no exact number and calls "2-3" appropriate; 2 is chosen, so that of the ten retransmissions
+/// the default budget allows, the first two are at full size and the later ones step down (retransmissions 3, 5, 7
+/// and 9 each halve the size, to the floor).
+pub const BACKOFF_AFTER: u32 = 2;
+
 /// How many datagrams of an epoch that has not started yet are held, and how many early application data records.
 const HOLD_LIMIT: usize = 16;
 
@@ -80,6 +98,13 @@ pub struct Config {
     /// The largest datagram payload the caller can send: the path MTU less the IP and UDP headers (RFC 6347
     /// section 4.1.1.1). Handshake messages are fragmented and records packed to fit it. At least [`MIN_PMTU`].
     pub pmtu: usize,
+    /// The smallest datagram size the record size may back off to (RFC 6347 section 4.1.1.1: when repeated
+    /// retransmissions of a flight get no response, subsequent ones SHOULD use a smaller record size, fragmenting the
+    /// messages again). After every [`BACKOFF_AFTER`] unanswered retransmissions of one flight the client halves the
+    /// size it packs datagrams to, but never below this value; a `min_pmtu` of at least [`Config::pmtu`] turns the
+    /// back-off off (a caller on a path whose size it knows, such as the 1132 to 1232 octet payload of RDP-UDP,
+    /// passes its fixed size here). At least [`MIN_PMTU`]; the default of 512 is this crate's choice, not the RFC's.
+    pub min_pmtu: usize,
     /// Retransmission timer values and budget (RFC 6347 section 4.2.4.1; the budget is this crate's policy): the
     /// initial timeout (`initial_ms`), the back-off ceiling (`max_ms`) and the number of retransmissions after which
     /// the handshake fails (`max_retransmits`) are the caller's to choose, to sit beside the timers of the transport
@@ -97,6 +122,7 @@ impl Default for Config {
         Self {
             tls: tls12::Config::default(),
             pmtu: 1200,
+            min_pmtu: DEFAULT_MIN_PMTU,
             timer: dtls_timer::Config::default(),
             max_hello_verify_requests: DEFAULT_MAX_HELLO_VERIFY_REQUESTS,
             reassembly: Limits::default(),
@@ -164,6 +190,9 @@ enum Phase {
 }
 
 /// One record payload of a flight, with the epoch it is sent in.
+///
+/// A handshake item holds a whole message in DTLS form (header with offset 0, fragment length = length): it is cut
+/// into fragments when the flight is sealed, so that a retransmission can use a smaller datagram size.
 struct Item {
     epoch: u16,
     content_type: ContentType,
@@ -179,7 +208,10 @@ pub struct Client<A: Authenticator> {
     reassembly: Reassembler,
     timer: Retransmitter,
     cookie: CookieExchange,
+    /// The datagram size records are packed to now: [`Config::pmtu`], smaller after back-off.
     pmtu: usize,
+    /// The floor of the back-off ([`Config::min_pmtu`], at most the starting size).
+    min_pmtu: usize,
     phase: Phase,
     /// `message_seq` of the `ClientHello` last sent.
     hello_seq: u16,
@@ -219,6 +251,9 @@ impl<A: Authenticator> Client<A> {
         if config.pmtu < MIN_PMTU {
             return Err(Error::Invalid("path MTU below the DTLS minimum"));
         }
+        if config.min_pmtu < MIN_PMTU {
+            return Err(Error::Invalid("minimum path MTU below the DTLS minimum"));
+        }
         validate_timer(&config.timer)?;
         let engine = Handshake::new_dtls(config.tls, rng)?;
         let mut tx = DtlsSender::new();
@@ -232,6 +267,7 @@ impl<A: Authenticator> Client<A> {
             timer: Retransmitter::new(Role::Client, config.timer),
             cookie: CookieExchange::new(config.max_hello_verify_requests),
             pmtu: config.pmtu,
+            min_pmtu: config.min_pmtu.min(config.pmtu),
             phase: Phase::Hello,
             hello_seq: 0,
             server_replied: false,
@@ -284,6 +320,13 @@ impl<A: Authenticator> Client<A> {
         self.cookie.received()
     }
 
+    /// The datagram size the client packs to now: [`Config::pmtu`] until retransmissions get no answer, then smaller
+    /// (see [`Config::min_pmtu`]).
+    #[must_use]
+    pub const fn current_pmtu(&self) -> usize {
+        self.pmtu
+    }
+
     /// The next datagram to send, if any. Each is at most [`Config::pmtu`] octets.
     pub fn poll_transmit(&mut self) -> Option<Vec<u8>> {
         self.out.pop_front()
@@ -324,6 +367,9 @@ impl<A: Authenticator> Client<A> {
             return Ok(());
         }
         let action = self.timer.handle_timeout(now_ms);
+        if action == Action::Retransmit {
+            self.back_off(self.timer.retransmits());
+        }
         match self.run_action(now_ms, action) {
             Ok(()) => Ok(()),
             Err(e) => Err(self.fail(e)),
@@ -416,21 +462,18 @@ impl<A: Authenticator> Client<A> {
             .engine
             .dtls_client_hello(self.cookie.cookie(), self.hello_seq)?;
         let mut flight = Vec::new();
-        self.push_message(&mut flight, 0, &message)?;
+        Self::push_message(&mut flight, 0, &message)?;
         self.send_flight(now_ms, flight)
     }
 
-    /// Fragments one DTLS-form message into record payloads of `epoch`.
-    fn push_message(&self, flight: &mut Vec<Item>, epoch: u16, message: &[u8]) -> Result<()> {
-        let f = Fragment::parse(message)?;
-        let max = self.tx.max_plaintext_len(epoch)?;
-        for data in dtls_frag::fragment_message(f.msg_type, f.message_seq, f.body, max)? {
-            flight.push(Item {
-                epoch,
-                content_type: ContentType::Handshake,
-                data,
-            });
-        }
+    /// Adds one DTLS-form message to a flight; it is fragmented when the flight is sealed.
+    fn push_message(flight: &mut Vec<Item>, epoch: u16, message: &[u8]) -> Result<()> {
+        Fragment::parse(message)?;
+        flight.push(Item {
+            epoch,
+            content_type: ContentType::Handshake,
+            data: message.to_vec(),
+        });
         Ok(())
     }
 
@@ -444,35 +487,75 @@ impl<A: Authenticator> Client<A> {
         self.run_action(now_ms, action)
     }
 
-    /// Seals the held flight and queues it as datagrams: records are packed until the next would pass the PMTU.
+    /// Seals the held flight and queues it as datagrams: handshake messages are cut to fit the current datagram size
+    /// and records are packed until the next would pass it.
     fn emit_flight(&mut self) -> Result<()> {
         let flight = core::mem::take(&mut self.flight);
-        let mut result = Ok(());
+        let result = self.seal_flight(&flight);
+        self.flight = flight;
+        result
+    }
+
+    fn seal_flight(&mut self, flight: &[Item]) -> Result<()> {
         let mut datagram = Vec::new();
-        for item in &flight {
-            let len = match self.tx.record_len(item.epoch, item.data.len()) {
-                Ok(len) => len,
-                Err(e) => {
-                    result = Err(e);
-                    break;
+        let mut result = Ok(());
+        'items: for item in flight {
+            let payloads = if item.content_type == ContentType::Handshake {
+                let max = match self.tx.max_plaintext_len(item.epoch) {
+                    Ok(max) => max,
+                    Err(e) => {
+                        result = Err(e);
+                        break;
+                    }
+                };
+                match Fragment::parse(&item.data).and_then(|f| {
+                    dtls_frag::fragment_message(f.msg_type, f.message_seq, f.body, max)
+                }) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        result = Err(e);
+                        break;
+                    }
                 }
+            } else {
+                alloc::vec![item.data.clone()]
             };
-            if !datagram.is_empty() && datagram.len() + len > self.pmtu {
-                self.out.push_back(core::mem::take(&mut datagram));
-            }
-            if let Err(e) = self
-                .tx
-                .write(item.epoch, item.content_type, &item.data, &mut datagram)
-            {
-                result = Err(e);
-                break;
+            for data in &payloads {
+                let len = match self.tx.record_len(item.epoch, data.len()) {
+                    Ok(len) => len,
+                    Err(e) => {
+                        result = Err(e);
+                        break 'items;
+                    }
+                };
+                if !datagram.is_empty() && datagram.len() + len > self.pmtu {
+                    self.out.push_back(core::mem::take(&mut datagram));
+                }
+                if let Err(e) = self
+                    .tx
+                    .write(item.epoch, item.content_type, data, &mut datagram)
+                {
+                    result = Err(e);
+                    break 'items;
+                }
             }
         }
         if !datagram.is_empty() {
             self.out.push_back(datagram);
         }
-        self.flight = flight;
         result
+    }
+
+    /// RFC 6347 section 4.1.1.1: when repeated retransmissions of a flight get no response the path MTU may be
+    /// the cause, so the next ones use a smaller datagram size. Called with the number of the timer-driven
+    /// retransmission about to be sent (1 for the first): after [`BACKOFF_AFTER`] of them have gone unanswered,
+    /// and after every further [`BACKOFF_AFTER`], the size is halved, never below [`Config::min_pmtu`].
+    fn back_off(&mut self, retransmission: u32) {
+        if retransmission > BACKOFF_AFTER && (retransmission - 1) % BACKOFF_AFTER == 0 {
+            let smaller = (self.pmtu / 2).max(self.min_pmtu);
+            self.pmtu = smaller;
+            self.tx.set_pmtu(Some(smaller));
+        }
     }
 
     fn run_action(&mut self, now_ms: u64, action: Action) -> Result<()> {
@@ -554,7 +637,9 @@ impl<A: Authenticator> Client<A> {
             match self.reassembly.accept(&f) {
                 Ok(Accepted::Stale) => {
                     let complete = f.fragment_offset == 0 && f.body.len() == f.length as usize;
-                    if f.msg_type == HELLO_VERIFY_REQUEST
+                    if record.repeat {
+                        // A repeated record number is a network duplicate, not the server's retransmission.
+                    } else if f.msg_type == HELLO_VERIFY_REQUEST
                         && complete
                         && self.phase == Phase::Hello
                         && !self.server_replied
@@ -707,7 +792,7 @@ impl<A: Authenticator> Client<A> {
                 Output::Handshake(message) => {
                     let epoch = self.tx.current_epoch();
                     let mut items = flight.take().unwrap_or_default();
-                    self.push_message(&mut items, epoch, &message)?;
+                    Self::push_message(&mut items, epoch, &message)?;
                     flight = Some(items);
                 }
                 Output::ChangeCipherSpec => {

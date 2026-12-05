@@ -439,7 +439,12 @@ struct RxEpoch {
     epoch: u16,
     cipher: Option<Tls12Cipher>,
     window: ReplayWindow,
+    /// Epoch 0 only: the last [`EPOCH0_RECENT`] sequence numbers delivered, a hint and never a filter.
+    recent: Vec<u64>,
 }
+
+/// How many epoch-0 sequence numbers are remembered to flag a repeat ([`DtlsReceived::repeat`]).
+const EPOCH0_RECENT: usize = 64;
 
 /// A record accepted by [`DtlsReceiver`].
 #[derive(Clone, PartialEq, Eq)]
@@ -454,6 +459,12 @@ pub struct DtlsReceived {
     pub version: u16,
     /// The plaintext fragment.
     pub data: Vec<u8>,
+    /// Epoch 0 only: this sequence number was delivered before (among the last 64). The record is delivered all
+    /// the same, because nothing in epoch 0 is authenticated and a spoofed copy of a number must not be able to
+    /// suppress the genuine record; an engine uses the flag only to avoid taking a network duplicate for a
+    /// retransmission of the peer's flight. Always `false` in an authenticated epoch, where the window refuses
+    /// duplicates ([`DiscardReason::Replay`]).
+    pub repeat: bool,
 }
 
 impl core::fmt::Debug for DtlsReceived {
@@ -504,7 +515,9 @@ pub struct DatagramOutput {
 
 /// The receiving half of a DTLS 1.2 association: per-epoch keys and replay windows.
 ///
-/// Epoch 0 is plaintext. [`DtlsReceiver::advance_epoch`] installs the keys of the next epoch when the peer's
+/// Epoch 0 is plaintext and has **no replay window in effect**: a record nobody authenticated must not be able to
+/// move a window (one forged record with a huge sequence number would otherwise make every genuine epoch-0 record
+/// `TooOld`). [`DtlsReceiver::advance_epoch`] installs the keys of the next epoch when the peer's
 /// `ChangeCipherSpec` arrives; the old epoch stays until [`DtlsReceiver::retire_epochs_before`] (RFC 6347
 /// section 4.1: records of the old epoch MUST be accepted until the handshake completes, and MAY be retained for
 /// the maximum segment lifetime after).
@@ -538,6 +551,7 @@ impl DtlsReceiver {
                 epoch: 0,
                 cipher: None,
                 window: ReplayWindow::new(),
+                recent: Vec::new(),
             }],
             window_size: 64,
             policy: RecordVersionPolicy::Strict,
@@ -578,6 +592,7 @@ impl DtlsReceiver {
                 epoch: 0,
                 cipher: None,
                 window,
+                recent: Vec::new(),
             }],
             window_size: size,
             policy: RecordVersionPolicy::Strict,
@@ -606,6 +621,7 @@ impl DtlsReceiver {
             epoch,
             cipher: Some(cipher),
             window: ReplayWindow::with_size(self.window_size)?,
+            recent: Vec::new(),
         });
         Ok(epoch)
     }
@@ -670,6 +686,10 @@ impl DtlsReceiver {
         if e.cipher.is_none() && h.content_type == ContentType::ApplicationData {
             return Err(DiscardReason::Malformed);
         }
+        // Epoch 0 carries no authentication, so no sequence number there has been validated and none may move the
+        // window (RFC 6347 section 4.1.2.6: the right edge is the highest *validated* number, updated only after
+        // authentication). Its window therefore never leaves the empty state and checks as `Fresh`; duplicates of a
+        // plaintext handshake record are absorbed by the reassembler (`message_seq`, fragment ranges).
         match e.window.check(h.sequence) {
             ReplayCheck::Fresh => {}
             ReplayCheck::Duplicate => return Err(DiscardReason::Replay),
@@ -687,8 +707,20 @@ impl DtlsReceiver {
         if data.is_empty() && h.content_type != ContentType::ApplicationData {
             return Err(DiscardReason::Malformed);
         }
-        e.window.mark(h.sequence);
+        let mut repeat = false;
+        if e.cipher.is_some() {
+            e.window.mark(h.sequence);
+        } else {
+            repeat = e.recent.contains(&h.sequence);
+            if !repeat {
+                if e.recent.len() == EPOCH0_RECENT {
+                    e.recent.remove(0);
+                }
+                e.recent.push(h.sequence);
+            }
+        }
         Ok(DtlsReceived {
+            repeat,
             epoch: h.epoch,
             sequence: h.sequence,
             content_type: h.content_type,

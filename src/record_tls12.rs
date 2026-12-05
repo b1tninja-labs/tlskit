@@ -876,6 +876,7 @@ mod tests {
 
     use super::*;
     use crate::hash::Digest;
+    use alloc::format;
     use alloc::vec;
     use core::cell::Cell;
 
@@ -884,15 +885,16 @@ mod tests {
         static FINISHED: Cell<usize> = const { Cell::new(0) };
     }
 
-    /// SHA-256 that counts the octets it absorbs and the finalisations it does.
+    /// A hash that counts the octets it absorbs and the finalisations it does (so the number of compression
+    /// blocks, a function of the two, as well).
     #[derive(Clone)]
-    struct Counting(Sha256);
+    struct Counting<H: Hash>(H);
 
-    impl Hash for Counting {
-        const BLOCK_LEN: usize = Sha256::BLOCK_LEN;
-        const OUTPUT_LEN: usize = Sha256::OUTPUT_LEN;
+    impl<H: Hash> Hash for Counting<H> {
+        const BLOCK_LEN: usize = H::BLOCK_LEN;
+        const OUTPUT_LEN: usize = H::OUTPUT_LEN;
         fn new() -> Self {
-            Self(Sha256::new())
+            Self(H::new())
         }
         fn update(&mut self, data: &[u8]) {
             ABSORBED.with(|c| c.set(c.get() + data.len()));
@@ -904,56 +906,159 @@ mod tests {
         }
     }
 
-    fn counts() -> (usize, usize) {
-        (ABSORBED.with(Cell::get), FINISHED.with(Cell::get))
+    /// `(octets absorbed, finalisations, padding positions scanned)` since the last call, which resets them.
+    fn take_counts() -> (usize, usize, usize) {
+        (
+            ABSORBED.with(|c| c.replace(0)),
+            FINISHED.with(|c| c.replace(0)),
+            cbc::probe::take_scanned(),
+        )
     }
 
-    /// The work `open_cbc` does on a `n`-octet decrypted body is the same whatever the padding is, valid or not.
+    const MAC_KEY: [u8; 48] = [9u8; 48];
+
+    /// A genuine record body (the decrypted `content || MAC || padding || padding_length`, then CBC-encrypted under
+    /// a fresh IV) for a `n`-octet body with `pad` padding octets, built with the plain hash `H`.
+    fn cbc_fragment<H: Hash>(
+        aes: &Aes,
+        n: usize,
+        pad: usize,
+        tweak: impl FnOnce(&mut [u8]),
+    ) -> (Vec<u8>, Vec<u8>) {
+        let mac_len = H::OUTPUT_LEN;
+        let content_len = n - 1 - mac_len - pad;
+        let content: Vec<u8> = (0..content_len)
+            .map(|i| u8::try_from(i % 251).unwrap())
+            .collect();
+        let mut mac = Hmac::<H>::new(&MAC_KEY[..H::OUTPUT_LEN]);
+        mac.update(&header13(
+            5,
+            ContentType::ApplicationData,
+            TLS12_VERSION,
+            u16::try_from(content_len).unwrap(),
+        ));
+        mac.update(&content);
+        let mut plain = content.clone();
+        plain.extend_from_slice(mac.finalize().as_bytes());
+        plain.extend(core::iter::repeat_n(u8::try_from(pad).unwrap(), pad + 1));
+        assert_eq!(plain.len(), n);
+        tweak(&mut plain);
+        let iv = [1u8; 16];
+        cbc::encrypt_in_place(aes, &iv, &mut plain).unwrap();
+        let mut fragment = iv.to_vec();
+        fragment.extend_from_slice(&plain);
+        (fragment, content)
+    }
+
+    /// Runs `open_cbc::<Counting<H>>` and returns its verdict and the work it did.
+    fn counted_open<H: Hash>(
+        aes: &Aes,
+        fragment: &[u8],
+    ) -> (Result<Vec<u8>>, (usize, usize, usize)) {
+        let _ = take_counts();
+        let r = open_cbc::<Counting<H>>(
+            aes,
+            &MAC_KEY[..H::OUTPUT_LEN],
+            5,
+            ContentType::ApplicationData,
+            TLS12_VERSION,
+            fragment,
+        );
+        (r, take_counts())
+    }
+
+    /// For one hash and one body length `n`: every class of record does exactly the same work as the success path.
+    fn equal_work_for<H: Hash>(aes: &Aes, n: usize) {
+        let mac_len = H::OUTPUT_LEN;
+        let max_pad = n - 1 - mac_len;
+        let pads: Vec<usize> = [0usize, 1, 2, 15, 16, 17, 31, 100, 254, 255, max_pad]
+            .into_iter()
+            .filter(|p| *p <= max_pad.min(255))
+            .collect();
+        // The reference: a genuine record, success. Every other record of this length must cost the same.
+        let (frag, content) = cbc_fragment::<H>(aes, n, pads[0], |_| {});
+        let (ok, reference) = counted_open::<H>(aes, &frag);
+        assert_eq!(ok, Ok(content), "n {n}: the success path succeeds");
+        // One finalisation per candidate content length (`pmax + 1` of them, a function of `n` alone), and the scan
+        // looks at every position it may need to: 255, fewer only when the record is shorter.
+        let pmax = (n - 1 - mac_len).min(255);
+        assert_eq!(
+            reference.1,
+            2 * (pmax + 1),
+            "n {n}: finalisations (HMAC inner and outer, per candidate)"
+        );
+        assert_eq!(
+            reference.2,
+            255.min(n - 1),
+            "n {n}: padding positions scanned"
+        );
+        assert!(reference.0 > 0);
+        let same = |what: &str, frag: &[u8], want: bool| {
+            let (r, c) = counted_open::<H>(aes, frag);
+            assert_eq!(r.is_ok(), want, "n {n}: {what}");
+            assert_eq!(c, reference, "n {n}: {what} did different work");
+        };
+        for &pad in &pads {
+            let (frag, _) = cbc_fragment::<H>(aes, n, pad, |_| {});
+            same(&format!("valid padding {pad}"), &frag, true);
+            // A bad MAC: the content is changed, the padding is right.
+            if n - 1 - mac_len - pad > 0 {
+                let (frag, _) = cbc_fragment::<H>(aes, n, pad, |p| p[0] ^= 1);
+                same(&format!("bad MAC, padding {pad}"), &frag, false);
+            }
+            // A bad padding octet at every position of the padding, the farthest one (index n - 2 - (pad - 1)
+            // from the front, i.e. the first octet of the padding) included.
+            for pos in 0..pad {
+                let (frag, _) = cbc_fragment::<H>(aes, n, pad, |p| p[n - 2 - pos] ^= 0x80);
+                same(&format!("padding {pad} bad at {pos}"), &frag, false);
+            }
+            // The padding length octet itself changed to another in-range value: the padding octets disagree.
+            let (frag, _) = cbc_fragment::<H>(aes, n, pad, |p| p[n - 1] ^= 1);
+            same(
+                &format!("padding {pad} length octet off by one"),
+                &frag,
+                false,
+            );
+        }
+        // Claims larger than the record can hold, every value above the maximum up to 255.
+        for claim in (max_pad + 1)..=255usize {
+            let (frag, _) = cbc_fragment::<H>(aes, n, 0, |p| {
+                p[n - 1] = u8::try_from(claim).unwrap();
+            });
+            same(&format!("oversized claim {claim}"), &frag, false);
+        }
+    }
+
+    fn lens(mac_len: usize) -> Vec<usize> {
+        let shortest = (mac_len + 1).div_ceil(16) * 16;
+        let for_255 = (mac_len + 256).div_ceil(16) * 16;
+        // the shortest record, the next, one that fits padding 255 exactly or nearly, and a long one
+        vec![shortest, shortest + 16, for_255, for_255 + 16, 1024]
+    }
+
+    /// The work `open_cbc` does on a record of `n` decrypted octets is the same whatever the padding is: for SHA-1,
+    /// SHA-256 and SHA-384, for the success path against every failure path (bad padding at every position, bad
+    /// MAC, a claim the record cannot hold, the farthest padding position at the maximum padding of 255), and for
+    /// the shortest legal record. Counted: octets absorbed and finalisations by the hash, padding positions scanned
+    /// by `check_tls12_padding` (the scan is not a hash operation). A record the receiver refuses on its public
+    /// length alone never reaches the work (checked at the end).
     #[test]
     fn cbc_work_does_not_depend_on_the_padding() {
         let aes = Aes::new(&[7u8; 16]).unwrap();
-        let iv = [1u8; 16];
-        let mac_len = Sha256::OUTPUT_LEN;
-        for n in [48usize, 64, 320, 1024] {
-            let mut seen: Option<(usize, usize)> = None;
-            for pad in [0usize, 1, 2, 15, 16, 17, 31, 100, 255] {
-                if pad + 1 + mac_len > n {
-                    continue;
-                }
-                for broken in [false, true] {
-                    // content || (stand-in) MAC || padding || length byte, all filled with the padding value.
-                    let mut plain = vec![0xa5u8; n];
-                    let pad_byte = u8::try_from(pad).unwrap();
-                    for b in &mut plain[n - 1 - pad..] {
-                        *b = pad_byte;
-                    }
-                    if broken && pad > 0 {
-                        plain[n - 2] ^= 1;
-                    }
-                    cbc::encrypt_in_place(&aes, &iv, &mut plain).unwrap();
-                    let mut fragment = iv.to_vec();
-                    fragment.extend_from_slice(&plain);
-                    ABSORBED.with(|c| c.set(0));
-                    FINISHED.with(|c| c.set(0));
-                    let r = open_cbc::<Counting>(
-                        &aes,
-                        &[9u8; 32],
-                        5,
-                        ContentType::ApplicationData,
-                        TLS12_VERSION,
-                        &fragment,
-                    );
-                    assert_eq!(r, Err(BAD_MAC), "the stand-in MAC never verifies");
-                    let c = counts();
-                    match seen {
-                        None => seen = Some(c),
-                        Some(first) => {
-                            assert_eq!(c, first, "n {n}, padding {pad}, broken {broken}");
-                        }
-                    }
-                }
-            }
-            assert!(seen.is_some());
+        for n in lens(Sha1::OUTPUT_LEN) {
+            equal_work_for::<Sha1>(&aes, n);
+        }
+        for n in lens(Sha256::OUTPUT_LEN) {
+            equal_work_for::<Sha256>(&aes, n);
+        }
+        for n in lens(Sha384::OUTPUT_LEN) {
+            equal_work_for::<Sha384>(&aes, n);
+        }
+        // Short records and bad lengths are decided on the public length: no hash, no scan.
+        for len in [0usize, 15, 16, 17, 32, 16 + 16 * 2 + 1, 16 + 32 - 16] {
+            let (r, c) = counted_open::<Sha256>(&aes, &vec![0u8; len]);
+            assert_eq!(r, Err(BAD_MAC), "length {len}");
+            assert_eq!(c, (0, 0, 0), "length {len}");
         }
     }
 

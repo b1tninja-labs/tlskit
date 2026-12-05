@@ -65,7 +65,9 @@ Section numbers quoted in the source comments for these were taken from the firs
 
 - `HOLD_LIMIT` 16 for each hold; `max_hello_verify_requests` 3; retransmission budget 10 (`dtls_timer`).
 - `MIN_PMTU` = 13 (record header) + 24 (explicit nonce and tag) + 12 (handshake header) + 1 octet of data.
-- No smaller record size after repeated retransmissions (RFC 6347 §4.1.1.1, not read), no connection ids, no
+- Record-size back-off (RFC 6347 §4.1.1.1 ¶15-17, read 2026-12-04): `BACKOFF_AFTER` 2 unanswered timer-driven retransmissions
+  (the RFC says "2-3" seems appropriate), then halving at every further 2 down to `Config::min_pmtu` (default 512, this crate's
+  choice). No connection ids, no
   resumption, no renegotiation, no client certificates, no server role (`dtls::server_handshake_with_cookie` is an
   open, ignored stub in `tests/dtls.rs`).
 - An unauthenticated record never causes an alert (§4.1.2.7, read).
@@ -75,3 +77,11 @@ Section numbers quoted in the source comments for these were taken from the firs
 `tests/dtls.rs` (17 tests, one of them the ignored server stub), `tests/audit_dtls.rs` (the audit's killers and the corruption sweep,
 which proves `robustness::dtls_engine_survives_corruption`). The mutants, which test kills each, and the equivalent
 ones with their argument are in `docs/notes/audit-dtls.md`.
+
+## Epoch 0 and repeats (2026-12-04)
+
+The record layer has no replay window in epoch 0 (RFC 6347 §4.1.2.6 ¶4-5, read: only validated numbers move a window, and
+epoch 0 validates nothing). A record whose number was delivered before (last 64) arrives flagged `DtlsReceived::repeat`;
+the client does not take such a record for the server repeating its flight (`peer_duplicate`), so a network duplicate or a
+replayed datagram is not answered with a flight retransmission. A genuine repeat (new records, same messages) is. See
+`review-dtls.md`, "Resolution".

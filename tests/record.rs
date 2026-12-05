@@ -2159,7 +2159,10 @@ fn dtls_replay_window() {
     let e1 = dtls_write(&mut tx, 1, ContentType::Handshake, b"one");
     assert_eq!(rx.open_datagram(&e0).records.len(), 1);
     assert_eq!(rx.open_datagram(&e1).records.len(), 1);
-    assert_eq!(rx.open_datagram(&e0).discarded, [DiscardReason::Replay]);
+    // Epoch 0 has no replay window (nothing in it is authenticated): the repeat is delivered, flagged.
+    let again = rx.open_datagram(&e0);
+    assert_eq!((again.records.len(), again.records[0].repeat), (1, true));
+    assert_eq!(rx.window(0).unwrap().highest(), None);
     assert_eq!(rx.open_datagram(&e1).discarded, [DiscardReason::Replay]);
 
     // A larger window accepts what a window of 64 refuses.

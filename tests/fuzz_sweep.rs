@@ -779,8 +779,9 @@ fn dtls_rx_run(b: &[u8]) {
     assert!(out.records.len() + out.discarded.len() <= b.len() / 13 + 1);
     // A second delivery of the same datagram: whatever was accepted is now a replay.
     let again = rx.open_datagram(b);
+    // (Epoch 0 has no window: its records come again, flagged `repeat`.)
     assert!(
-        again.records.is_empty(),
+        again.records.iter().all(|r| r.epoch == 0 && r.repeat),
         "a replayed datagram was accepted twice"
     );
     let _ = e;

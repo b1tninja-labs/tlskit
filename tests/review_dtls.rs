@@ -529,24 +529,47 @@ fn epoch_never_wraps() {
     );
 }
 
-/// RFC 6347 section 4.1.2.6 updates the window only after the MAC verified. Epoch 0 has no MAC: this crate's
-/// window still slides there. A forged epoch-0 record with a huge sequence number makes every genuine epoch-0
-/// record after it `TooOld`. Documented as an owner decision in `docs/notes/review-dtls.md`; this test pins the
-/// current behaviour so a change is noticed.
+/// RFC 6347 section 4.1.2.6 updates the window only after the MAC verified, and its right edge is the highest
+/// *validated* sequence number. Epoch 0 validates nothing, so its window never moves: one forged plaintext record
+/// with a huge sequence number cannot make the genuine ones `TooOld` (this test was the pin of the old, sliding
+/// behaviour, reversed when the ROADMAP row closed; `docs/notes/review-dtls.md` finding 1). A repeated record number
+/// is delivered, flagged `repeat`, so the engine can tell a network duplicate from a retransmission; duplicate
+/// handshake data is absorbed by the reassembler. In epoch 1 the window still refuses a duplicate.
 #[test]
-fn epoch0_window_slides_without_authentication_owner_decision() {
+fn epoch0_window_does_not_slide_on_unauthenticated_records() {
     let mut rx = DtlsReceiver::new();
+    let forged = rx.open_datagram(&record(22, 0xfefd, 0, 1u64 << 40, b"forged"));
     assert_eq!(
-        rx.open_datagram(&record(22, 0xfefd, 0, 1u64 << 40, b"forged"))
-            .records
-            .len(),
-        1
+        forged.records.len(),
+        1,
+        "nothing is authenticated: it is delivered"
     );
+    assert!(!forged.records[0].repeat);
     assert_eq!(
-        rx.open_datagram(&record(22, 0xfefd, 0, 1, b"genuine"))
-            .discarded,
-        vec![DiscardReason::TooOld]
+        rx.window(0).unwrap().highest(),
+        None,
+        "the window did not move"
     );
+    for seq in [1u64, 0, 2, 63, 64, 65, 5000] {
+        let r = rx.open_datagram(&record(22, 0xfefd, 0, seq, b"genuine"));
+        assert_eq!(
+            r.records.len(),
+            1,
+            "genuine record {seq}: {:?}",
+            r.discarded
+        );
+    }
+    // The same number again is delivered and flagged.
+    let r = rx.open_datagram(&record(22, 0xfefd, 0, 1, b"genuine"));
+    assert_eq!((r.records.len(), r.records[0].repeat), (1, true));
+    // The hint is bounded: 64 numbers are remembered, older ones are forgotten (and delivered, unflagged).
+    for seq in 100..200u64 {
+        let _ = rx.open_datagram(&record(22, 0xfefd, 0, seq, b"x"));
+    }
+    let r = rx.open_datagram(&record(22, 0xfefd, 0, 100, b"x"));
+    assert!(!r.records[0].repeat);
+    let r = rx.open_datagram(&record(22, 0xfefd, 0, 199, b"x"));
+    assert!(r.records[0].repeat);
 }
 
 // ---- CBC with HMAC, RFC 5246 6.2.3.2 --------------------------------------------------------------------------------
@@ -1423,10 +1446,9 @@ fn flight_5_keeps_the_epochs_when_it_is_retransmitted() {
 
 // ---- known gaps: the first test of each [open] row in ROADMAP.md ----------------------------------------------------
 
-/// RFC 6347 section 4.1.2.6 moves the window only after authentication; epoch 0 has no authentication, so today a
-/// forged plaintext record far to the right makes the genuine ones `TooOld`.
+/// RFC 6347 section 4.1.2.6 moves the window only after authentication; epoch 0 has no authentication, so one forged
+/// plaintext record far to the right must not make the genuine ones `TooOld`.
 #[test]
-#[ignore = "not implemented: known defect: a forged epoch-0 record with a huge sequence number moves the replay window and every genuine epoch-0 record after it is TooOld"]
 fn known_defect_epoch0_window_is_poisoned_by_one_unauthenticated_record() {
     let mut rx = DtlsReceiver::new();
     let _ = rx.open_datagram(&record(22, 0xfefd, 0, 1u64 << 40, b"forged"));
@@ -1439,10 +1461,216 @@ fn known_defect_epoch0_window_is_poisoned_by_one_unauthenticated_record() {
     );
 }
 
+/// RFC 6347 section 4.1.1.1: when repeated retransmissions get no response, subsequent ones SHOULD back off to a
+/// smaller record size, fragmenting the message again. A path that drops client datagrams over 100 octets (the
+/// `ClientHello` is a few hundred) is crossed after the back-off; the floor `Config::min_pmtu` is never passed.
 #[test]
-#[ignore = "not implemented: record size back-off after repeated retransmissions (RFC 6347 section 4.1.1.1, SHOULD)"]
-fn known_gap_retransmissions_back_off_to_smaller_records() {}
+fn known_gap_retransmissions_back_off_to_smaller_records() {
+    let cfg = |pmtu: usize, min_pmtu: usize| {
+        let mut c = dtls_config(0xc02b, P256, pmtu);
+        c.min_pmtu = min_pmtu;
+        c
+    };
+    let make = |c: tlskit::dtls::Config, net: NetConfig| {
+        let mut server = DtlsServer::new(0xc02b, P256);
+        server.set_pmtu(1200);
+        Sim::new(client_with(c, 3), server, net, 9)
+    };
+    let black_hole = || NetConfig {
+        latency_ms: 10,
+        drop_client_datagrams_over: Some(100),
+        ..NetConfig::default()
+    };
 
+    // 1. Back-off to 75 octets crosses the 100-octet path; the handshake completes.
+    let mut s = make(cfg(1200, 64), black_hole());
+    s.run_handshake();
+    assert!(
+        s.client.is_established(),
+        "{:?} {:?}",
+        s.client_error,
+        s.server.log
+    );
+    assert!(s.client.current_pmtu() <= 100 && s.client.current_pmtu() >= 64);
+    // The size steps down at the third, fifth, seventh and ninth retransmission (see 6.): the original and the
+    // first eight retransmissions are the whole 131-octet ClientHello (it fits 1200, 600, 300 and 150), the tenth
+    // transmission is the first cut into fragments.
+    let sizes: Vec<usize> = s
+        .log
+        .iter()
+        .filter(|(d, _, _)| *d == Dir::ClientToServer)
+        .map(|(_, b, _)| b.len())
+        .collect();
+    assert!(
+        sizes[0] > 100,
+        "the ClientHello does not fit the path: {}",
+        sizes[0]
+    );
+    assert!(sizes[..9].iter().all(|&n| n == sizes[0]), "{sizes:?}");
+    assert!(
+        sizes[9] < sizes[0],
+        "the ninth retransmission is cut: {sizes:?}"
+    );
+    assert!(sizes.iter().all(|&n| n <= 1200));
+
+    // 2. The floor holds: min_pmtu 600 stops the back-off there, the path stays a black hole and the handshake
+    //    ends when the retransmission budget is spent.
+    let mut s = make(cfg(1200, 600), black_hole());
+    s.run_handshake();
+    assert!(!s.client.is_established());
+    assert_eq!(s.client.current_pmtu(), 600);
+    assert!(matches!(&s.client_error, Some(Error::Invalid(m)) if m.contains("budget")));
+    assert!(
+        s.log
+            .iter()
+            .filter(|(d, _, _)| *d == Dir::ClientToServer)
+            .all(|(_, b, _)| b.len() <= 1200)
+    );
+    // 3. A floor at or above the starting size turns the back-off off.
+    let mut s = make(cfg(1200, 1200), black_hole());
+    s.run_handshake();
+    assert_eq!(s.client.current_pmtu(), 1200);
+    assert!(!s.client.is_established());
+
+    // 4. An answered flight changes nothing: on a clean path the size stays at the configured value.
+    let mut s = make(
+        cfg(1200, 64),
+        NetConfig {
+            latency_ms: 10,
+            ..NetConfig::default()
+        },
+    );
+    s.run_handshake();
+    assert!(s.client.is_established(), "{:?}", s.client_error);
+    assert_eq!(s.client.current_pmtu(), 1200);
+
+    // 6. The schedule: the size in force after each of the ten timer-driven retransmissions, with and without a
+    //    floor in the way. N = 2 unanswered retransmissions, then halving at the 3rd, 5th, 7th and 9th.
+    for (floor, want) in [
+        (
+            64usize,
+            [1200usize, 1200, 600, 600, 300, 300, 150, 150, 75, 75],
+        ),
+        (200, [1200, 1200, 600, 600, 300, 300, 200, 200, 200, 200]),
+    ] {
+        let mut c = client_with(cfg(1200, floor), 4);
+        let mut seen = Vec::new();
+        let mut now = 0;
+        while let Some(t) = c.next_deadline() {
+            now = t;
+            if c.handle_timeout(now).is_err() {
+                break;
+            }
+            let sent = c.take_datagrams();
+            assert!(sent.iter().all(|d| d.len() <= c.current_pmtu()));
+            seen.push(c.current_pmtu());
+        }
+        let _ = now;
+        assert_eq!(seen[..10], want, "floor {floor}");
+    }
+
+    // 5. min_pmtu under the DTLS minimum is refused.
+    let mut c = cfg(1200, 64);
+    c.min_pmtu = tlskit::dtls::MIN_PMTU - 1;
+    assert!(Client::new(c, t12::random(1), t12::TestAuth::default(), 0).is_err());
+}
+
+/// The black-box half of the equal-work row: for SHA-1, SHA-256 and SHA-384 the success path succeeds and every
+/// failure path (bad MAC, a flipped octet at every position of a padding of 255 including the farthest one, an
+/// oversized claim of every value the record cannot hold, the shortest record) gives the one and the same refusal
+/// with the replay window unmoved. The work counting itself needs an instrumented hash and sits in the library's
+/// unit test `record_tls12::tests::cbc_work_does_not_depend_on_the_padding` (octets absorbed, finalisations and
+/// padding positions scanned, equal for every class, per hash and record length; four mutants shown to fail it,
+/// `docs/notes/review-dtls.md`).
 #[test]
-#[ignore = "not implemented: equal-work counting for the CBC success path, SHA-1, SHA-384, oversized claimed padding and the farthest padding octet"]
-fn known_gap_cbc_equal_work_covers_success_sha1_sha384_and_oversized_claims() {}
+fn known_gap_cbc_equal_work_covers_success_sha1_sha384_and_oversized_claims() {
+    fn run<H: tlskit::hash::Hash>(mac: MacAlg, key_len: usize) {
+        let mac_key = vec![0x5au8; key_len];
+        let aes_key = [0x77u8; 16];
+        let keys = Tls12WriteKeys::new(
+            Tls12Protection::AesCbcHmac {
+                aes_key_len: 16,
+                mac,
+            },
+            &mac_key,
+            &aes_key,
+            &[],
+        )
+        .unwrap();
+        let mut rx = DtlsReceiver::new();
+        rx.advance_epoch(&keys).unwrap();
+        let mut seq = 0u64;
+        // content || MAC || padding || padding_length, `tamper(plain)` before encryption; None to leave it.
+        let mut build = |content_len: usize, pad: usize, tamper: &dyn Fn(&mut Vec<u8>)| {
+            let content = vec![0x61u8; content_len];
+            let mut m = Hmac::<H>::new(&mac_key);
+            m.update(&seq64(1, seq));
+            m.update(&[23]);
+            m.update(&0xfefdu16.to_be_bytes());
+            m.update(&u16::try_from(content_len).unwrap().to_be_bytes());
+            m.update(&content);
+            let mut plain = content;
+            plain.extend_from_slice(m.finalize().as_bytes());
+            plain.extend(std::iter::repeat_n(u8::try_from(pad).unwrap(), pad + 1));
+            assert_eq!(plain.len() % 16, 0, "test bug: padding does not align");
+            tamper(&mut plain);
+            let iv = [seq as u8; 16];
+            cbc::encrypt_in_place(&Aes::new(&aes_key).unwrap(), &iv, &mut plain).unwrap();
+            let mut f = iv.to_vec();
+            f.extend(plain);
+            let r = record(23, 0xfefd, 1, seq, &f);
+            seq += 1;
+            r
+        };
+        let open = |rx: &mut DtlsReceiver, r: Vec<u8>| rx.open_datagram(&r);
+        let align = |pad: usize| (16 - (key_len + pad + 1) % 16) % 16;
+        let refused = |out: tlskit::record::DatagramOutput, what: &str| {
+            assert_eq!(
+                out.discarded,
+                vec![DiscardReason::AuthenticationFailed],
+                "{what}"
+            );
+            assert!(out.records.is_empty(), "{what}");
+        };
+        // The success path, at padding 0, 1 and the maximum 255, and the shortest legal record.
+        for pad in [0usize, 1, 255] {
+            let r = build(align(pad), pad, &|_| {});
+            assert_eq!(open(&mut rx, r).records.len(), 1, "valid padding {pad}");
+        }
+        // The shortest legal record: one block holding the MAC (rounded up) and the padding_length octet.
+        let body = (key_len + 1).div_ceil(16) * 16;
+        let r = build(body - key_len - 1, 0, &|_| {});
+        assert_eq!(open(&mut rx, r).records.len(), 1, "shortest record");
+        // Bad MAC at the maximum padding.
+        let r = build(align(255), 255, &|p| p[0] ^= 1);
+        refused(open(&mut rx, r), "bad MAC, padding 255");
+        // A flipped octet at every position of a padding of 255 (octet j from the end; 0 is the length octet),
+        // the farthest one (j = 255) included.
+        for j in 0..=255usize {
+            let r = build(align(255), 255, &move |p| {
+                let n = p.len();
+                p[n - 1 - j] ^= 0x01;
+            });
+            refused(
+                open(&mut rx, r),
+                &format!("{mac:?}: padding 255, octet {j} flipped"),
+            );
+        }
+        // A claimed padding the record cannot hold: the shortest record, every claim above its room.
+        for claim in (body - key_len)..=255usize {
+            let r = build(body - key_len - 1, 0, &move |p| {
+                let n = p.len();
+                p[n - 1] = u8::try_from(claim).unwrap();
+            });
+            refused(
+                open(&mut rx, r),
+                &format!("{mac:?}: oversized claim {claim}"),
+            );
+        }
+        // None of that moved the window.
+        assert_eq!(rx.window(1).unwrap().highest(), Some(3));
+    }
+    run::<tlskit::sha1::Sha1>(MacAlg::Sha1, 20);
+    run::<Sha256>(MacAlg::Sha256, 32);
+    run::<Sha384>(MacAlg::Sha384, 48);
+}
