@@ -647,40 +647,47 @@ fn an_external_psk_handshake_has_no_certificate_request_even_when_one_is_configu
 fn a_client_refuses_a_certificate_request_after_an_external_psk() {
     // Message-level: an accepted external PSK leaves the client waiting for Finished, where a CertificateRequest is out
     // of order (4.4.2, F.1); and after the handshake a post-handshake request is refused even with post_handshake_auth.
-    let mut cfg = client_cfg(None, None);
-    cfg.extensions.push(ClientExtension::PostHandshakeAuth);
-    let mut h = Handshake::new_with_psks(
-        cfg,
-        inputs(0x31),
-        Auth::default(),
-        ResumeConfig::off(),
-        ext_only(),
-    )
-    .unwrap();
-    let mut s = ServerHandshake::new(server_cfg(), server_inputs(), Sig)
-        .unwrap()
-        .with_external_psks(ExternalPskConfig::new(ext_store(ext_psk())));
-    let mut msgs = Vec::new();
-    while let Some(a) = h.poll() {
-        if let Action::SendHandshake { message, .. } = a {
-            s.handle_message(&message).unwrap();
+    for after_the_handshake in [false, true] {
+        let mut cfg = client_cfg(None, None);
+        cfg.extensions.push(ClientExtension::PostHandshakeAuth);
+        let mut h = Handshake::new_with_psks(
+            cfg,
+            inputs(0x31),
+            Auth::default(),
+            ResumeConfig::off(),
+            ext_only(),
+        )
+        .unwrap();
+        let mut s = ServerHandshake::new(server_cfg(), server_inputs(), Sig)
+            .unwrap()
+            .with_external_psks(ExternalPskConfig::new(ext_store(ext_psk())));
+        let mut msgs = Vec::new();
+        while let Some(a) = h.poll() {
+            if let Action::SendHandshake { message, .. } = a {
+                s.handle_message(&message).unwrap();
+            }
         }
-    }
-    while let Some(a) = s.poll() {
-        if let Action::SendHandshake { message, .. } = a {
-            msgs.push(message);
+        while let Some(a) = s.poll() {
+            if let Action::SendHandshake { message, .. } = a {
+                msgs.push(message);
+            }
         }
+        // ServerHello, EncryptedExtensions, Finished: no Certificate among them.
+        assert_eq!(msgs.iter().map(|m| m[0]).collect::<Vec<_>>(), [2, 8, 20]);
+        h.handle_message(&msgs[0]).unwrap();
+        h.handle_message(&msgs[1]).unwrap();
+        if after_the_handshake {
+            h.handle_message(&msgs[2]).unwrap();
+            assert!(h.is_connected());
+        }
+        // A CertificateRequest, in the handshake or after it, is unexpected_message.
+        let cr = [13u8, 0, 0, 4, 0, 0, 0, 0];
+        assert_eq!(
+            h.handle_message(&cr),
+            Err(Error::Alert(Alert::UnexpectedMessage)),
+            "{after_the_handshake}"
+        );
     }
-    // ServerHello, EncryptedExtensions, Finished: no Certificate among them.
-    assert_eq!(msgs.iter().map(|m| m[0]).collect::<Vec<_>>(), [2, 8, 20]);
-    h.handle_message(&msgs[0]).unwrap();
-    h.handle_message(&msgs[1]).unwrap();
-    // A CertificateRequest here is unexpected_message.
-    let cr = [13u8, 0, 0, 4, 0, 0, 0, 0];
-    assert_eq!(
-        h.handle_message(&cr),
-        Err(Error::Alert(Alert::UnexpectedMessage))
-    );
 }
 
 // ------------------------------------------------- the client's checks of the server's answer (4.3.9, 4.3.11)
@@ -2178,4 +2185,93 @@ fn the_client_requires_identity_zero_when_the_server_accepts_early_data() {
         drive(&mut h, &mut s, &add_early),
         Err(Error::Alert(Alert::IllegalParameter))
     );
+}
+
+#[test]
+fn a_different_cipher_suite_rejects_early_data() {
+    // 4.3.10: the suite must be the one associated with the PSK. SHA-256 PSKs fit TLS_CHACHA20_POLY1305_SHA256 too, so the
+    // PSK is accepted for 1-RTT while the early data (protected under the ticket's suite) is not.
+    let mut store = MemorySessionStore::new(4, Policy12::default());
+    first_connection(&mut store, Some(policy_recording()), None, None);
+    let t1 = T0 + 5_000;
+    let mut cfg = client_cfg(Some(vec![1]), None);
+    cfg.cipher_suites = vec![CipherSuite(0x1301), CipherSuite(0x1303)];
+    let mut c = Client::new_with_psks(
+        cfg,
+        inputs(0x5b),
+        Auth::default(),
+        ResumeConfig::from_store(&mut store, NAME, t1),
+        PskConfig {
+            early_data: true,
+            ..PskConfig::default()
+        },
+    )
+    .unwrap();
+    c.send_early_data(b"under the old suite").unwrap();
+    let mut scfg = server_cfg();
+    scfg.cipher_suites = vec![CipherSuite(0x1303), CipherSuite(0x1301)];
+    let mut s = Server::new(scfg, server_inputs(), Sig)
+        .unwrap()
+        .with_resumption(resumption(t1, 1, None))
+        .unwrap()
+        .with_early_data(policy_recording())
+        .unwrap();
+    s.set_time(t1);
+    pump(&mut c, &mut s, t1).unwrap();
+    assert!(c.is_connected() && s.is_connected());
+    assert_eq!(c.cipher_suite(), Some(CipherSuite(0x1303)));
+    assert!(c.is_resumed(), "the PSK is accepted: the hash is the same");
+    assert!(!s.early_data_accepted());
+    assert_eq!(c.early_data_status(), EarlyDataStatus::Rejected);
+}
+
+#[test]
+fn single_use_tickets_without_a_ledger_accept_no_early_data() {
+    // The policy says SingleUseTickets but the Resumption13 has no ledger: the defence is not there, so 0-RTT is
+    // refused (fail closed) while the ticket itself resumes.
+    let mut store = MemorySessionStore::new(4, Policy12::default());
+    first_connection(&mut store, Some(policy_recording()), None, None);
+    let t1 = T0 + 5_000;
+    let mut c = early_client(&mut store, t1, None, 0x5c);
+    c.send_early_data(b"unguarded").unwrap();
+    let mut s = resuming_server(resumption(t1, 1, None), Some(policy_single_use()), &[]);
+    s.set_time(t1);
+    pump(&mut c, &mut s, t1).unwrap();
+    assert!(c.is_resumed() && s.handshake().is_resumed());
+    assert!(!s.early_data_accepted());
+    assert_eq!(c.early_data_status(), EarlyDataStatus::Rejected);
+}
+
+#[test]
+fn no_ticket_is_sent_to_a_client_whose_modes_the_server_cannot_use() {
+    // 4.3.9: "Servers SHOULD NOT send NewSessionTicket with tickets that are not compatible with the advertised modes".
+    for (allow, modes, tickets) in [
+        (false, vec![0u8], 0),
+        (true, vec![0u8], 1),
+        (false, vec![1u8], 1),
+        (false, vec![0u8, 1], 1),
+    ] {
+        let mut c = Client::new_with_resumption(
+            client_cfg(Some(modes.clone()), None),
+            inputs(0x5d),
+            Auth::default(),
+            ResumeConfig {
+                ticket: None,
+                now_ms: T0,
+                store_tickets: true,
+            },
+        )
+        .unwrap();
+        let mut r = resumption(T0, 1, None);
+        r.allow_psk_ke = allow;
+        let mut s = resuming_server(r, None, &[]);
+        pump(&mut c, &mut s, T0).unwrap();
+        assert!(c.is_connected());
+        let mut store = MemorySessionStore::new(4, Policy12::default());
+        assert_eq!(
+            c.store_tickets(&mut store, T0),
+            tickets,
+            "{allow} {modes:?}"
+        );
+    }
 }
