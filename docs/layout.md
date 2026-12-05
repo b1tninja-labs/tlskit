@@ -75,6 +75,7 @@ kept in step with the directory:
 - `audit-aead.md`: the mutation audit of `aes`, `cbc`, `gcm`, `chacha` and `aead`, mutant to test (`tests/audit_aead.rs`).
 - `apigaps.md`: the API gaps the first consumer (`rdpkit` `rdpconnect`) found: version in `ServerAuth`, facade `peer_certificates`, the alert contract, ready-made signers, the randomness contract, the legacy TLS owner decision (`signer`, `tests/apigaps.rs`).
 - `audit-dtls.md`: the mutation audit of the DTLS 1.2 client engine (`dtls`, with spot checks of `dtls_frag`, `dtls_timer`, `dtls_cookie`, `record_dtls`) and its corruption sweep (`tests/audit_dtls.rs`).
+- `audit-tls13.md`: the mutation audit of the TLS 1.3 engines and the facade (`tls13*`, `tls`, `resume`, `exporter`, `sigverify`, `signer`) and its soak test (`tests/audit_tls13.rs`).
 - `audit-ec.md`: the mutation audit of the EC modules (`x25519`, `p256`, `p384`, `ecdsa`; `tests/audit_ec.rs`).
 - `audit-hash.md`: the mutation audit of `hash`, `sha1`, `sha2`, `hmac`, `hkdf`, `prf` and `ct` (`tests/audit_hash.rs`).
 - `audit-rsa.md`: the audit of `rsa` and `bignum` against RFC 8017 and the mutation results (`tests/audit_rsa.rs`).
