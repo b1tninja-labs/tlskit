@@ -235,7 +235,7 @@ pub struct DtlsSender {
     epochs: Vec<TxEpoch>,
     pmtu: Option<usize>,
     plaintext_version: u16,
-    entropy: Option<Box<dyn Entropy>>,
+    entropy: Option<Box<dyn Entropy + Send>>,
 }
 
 impl core::fmt::Debug for DtlsSender {
@@ -270,7 +270,7 @@ impl DtlsSender {
     }
 
     /// Supplies the random source for CBC explicit IVs.
-    pub fn set_entropy(&mut self, entropy: Box<dyn Entropy>) {
+    pub fn set_entropy(&mut self, entropy: Box<dyn Entropy + Send>) {
         self.entropy = Some(entropy);
     }
 

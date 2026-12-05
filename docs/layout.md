@@ -108,6 +108,7 @@ kept in step with the directory:
 - `review-dtls.md`: the independent review of the DTLS 1.2 client and the record layers: sources read, the RFC 6347 errata, the MUST/SHOULD matrix, the Lucky13 assessment and the mutation table (`tests/review_dtls.rs`).
 - `roadmap-rows.md`: the matrix check `tests/roadmap_rows.rs` and the rules it enforces.
 - `robustness.md`: panic freedom and fail-closed sweeps over decoders and engines (`tests/robustness.rs`).
+- `send.md`: why the client engines and the facade were not `Send`, what changed (`+ Send` on boxed sources, `Arc` for the failure flag and `SharedSessionStore`), the server engines that still are not, and the evidence (`tests/send.rs`).
 - `rsa.md`: big integers and RSA (`bignum`, `rsa`).
 - `second-reader.md`: the second computation of every derived constant table (`tests/second_reader.rs`).
 - `secret-flow.md`: where a secret reaches a branch, an index or a variable-time operation (decision D6).

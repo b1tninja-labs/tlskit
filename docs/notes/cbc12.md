@@ -23,8 +23,9 @@ Not from memory: every code point above was read through `rfc_read` / `rfc_grep`
 
 - CBC suites are opt-in: not in `Config::default`; `Config::with_cbc_suites()` appends the eight after every present suite
   (SHA-256/384 MAC first, ECDSA before RSA, AES-128 before AES-256), so they are offered last. A caller may also list them by hand.
-- Explicit IVs: `Client::new` wraps the caller's `Random` in one shared source (`Rc<RefCell<..>>`, the engine is single-threaded and
-  already `!Send`) used both by the handshake engine and as the sender's `Entropy`.
+- Explicit IVs: `Client` draws them from the one `Random` the caller gave the handshake engine: for each record it lends that source to the
+  sender (`Tls12Sender::write_with_entropy`, `tls12_cbc::Lent`), so no second owner and no `Rc<RefCell<..>>` is needed (that sharing made the
+  engine `!Send`; `docs/notes/send.md`). The draws happen in the same order as before.
 - Server `ServerHello` suite selection already requires the suite to be in the offered list.
 
 ## Mutation checks (each made the named tests fail; reverted)

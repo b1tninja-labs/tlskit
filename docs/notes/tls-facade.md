@@ -92,4 +92,4 @@ engine. Not mutation-tested: the ALPN answer parser for malformed server data (r
 * `AlertReceived` exists only for TLS 1.3; the TLS 1.2 engine reports a received fatal alert as the error of
   `handle_input`. Rows `caller_can_send_fatal_alert`, `eof_without_close_notify_is_reported`, certificate chain access,
   deferred authentication, one-write-one-record, final flight in one buffer and HelloRequest are not built here.
-* The facade is not `Send` (the TLS 1.2 engine's `Box<dyn Random>` and the shared failure flag are `Rc`/non-`Send`).
+* The facade was not `Send` when this note was written (the TLS 1.2 engine's boxed `Random` and the shared failure flag were `Rc`/non-`Send`). It is now: `docs/notes/send.md`.

@@ -357,7 +357,7 @@ macro_rules! ecdsa_curve {
                     out.push([0xa5u8; $len]);
                     let mut v = [0u8; $len];
                     for (i, b) in v.iter_mut().enumerate() {
-                        *b = (i as u8).wrapping_mul(37).wrapping_add(11);
+                        *b = u8::try_from(i & 0xff).unwrap().wrapping_mul(37).wrapping_add(11);
                     }
                     v[0] = 0x31;
                     out.push(v);

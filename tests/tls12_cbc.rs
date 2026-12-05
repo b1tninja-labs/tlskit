@@ -38,7 +38,7 @@ fn protection(suite: u16) -> Tls12Protection {
     Tls12Protection::AesCbcHmac { aes_key_len, mac }
 }
 
-fn entropy(seed: u64) -> Box<dyn tlskit::record::Entropy> {
+fn entropy(seed: u64) -> Box<dyn tlskit::record::Entropy + Send> {
     let mut rng = Rng(seed);
     Box::new(move |out: &mut [u8]| out.copy_from_slice(&rng.bytes(out.len())))
 }

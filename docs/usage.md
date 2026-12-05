@@ -429,7 +429,7 @@ Resumption is off unless you ask.
 * `resume::MemorySessionStore` is a bounded in-memory store; implement `SessionStore` to persist elsewhere (a stored
   ticket carries the PSK, so protect it like a key).
 * **`tls::Client`** does both with one `ClientHello`: set `ConfigBuilder::resumption = true`, give it a
-  `SessionStoreHandle` (`session_store`, a `Rc<RefCell<dyn SessionStore>>` you can keep a clone of) and a server name,
+  `SessionStoreHandle` (`session_store`, an `Arc<dyn SharedSessionStore>` you can keep a clone of: `tlskit_io::store::LockedStore` is one over a `Mutex`) and a server name,
   and start the connection with `Client::new_at(config, rng, auth, now_ms)` (`Client::new` refuses an active
   configuration: resumption needs a clock; `set_time` moves it). The stored TLS 1.3 ticket for the name goes out as
   the `pre_shared_key` (it leaves the store: single use), the stored TLS 1.2 session as the hello's session id and

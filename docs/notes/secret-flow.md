@@ -536,10 +536,10 @@ see a new `==` on a secret in an `engine` file.
 | `src/prf.rs` | secret | 4 | 0 |
 | `src/record.rs` | engine | - | 0 |
 | `src/record_dtls.rs` | engine | - | 0 |
-| `src/record_tls12.rs` | secret | 105 | 1 |
+| `src/record_tls12.rs` | secret | 107 | 1 |
 | `src/record_tls13.rs` | engine | - | 0 |
 | `src/resume.rs` | engine | - | 1 |
-| `src/rsa.rs` | secret | 95 | 2 |
+| `src/rsa.rs` | secret | 96 | 2 |
 | `src/sha1.rs` | secret | 1 | 0 |
 | `src/sha2.rs` | secret | 0 | 0 |
 | `src/sigverify.rs` | public | - | 0 |

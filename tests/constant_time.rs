@@ -959,7 +959,11 @@ fn measure_bignum_secret_exponentiation_classes() {
             (base(rng), e)
         },
         |(b, e)| {
-            black_box(black_box(&*b).mod_exp_secret(black_box(e), &n).expect("modexp"));
+            black_box(
+                black_box(&*b)
+                    .mod_exp_secret(black_box(e), &n)
+                    .expect("modexp"),
+            );
         },
     );
     assert_no_leak(&o);
@@ -970,11 +974,19 @@ fn measure_bignum_secret_exponentiation_classes() {
         "A exponent 1 (all window digits zero), B exponent 2^1023 - 1 (all digits fifteen)",
         Cfg { n: 12_000, reps: 1 },
         |c, rng| {
-            let e = if c == Class::A { Uint::one() } else { ones.clone() };
+            let e = if c == Class::A {
+                Uint::one()
+            } else {
+                ones.clone()
+            };
             (base(rng), e)
         },
         |(b, e)| {
-            black_box(black_box(&*b).mod_exp_secret(black_box(e), &n).expect("modexp"));
+            black_box(
+                black_box(&*b)
+                    .mod_exp_secret(black_box(e), &n)
+                    .expect("modexp"),
+            );
         },
     );
     assert_no_leak(&o);
@@ -992,7 +1004,11 @@ fn measure_bignum_secret_exponentiation_classes() {
             }
         },
         |b| {
-            black_box(black_box(&*b).mod_exp_secret(black_box(&e), &n).expect("modexp"));
+            black_box(
+                black_box(&*b)
+                    .mod_exp_secret(black_box(&e), &n)
+                    .expect("modexp"),
+            );
         },
     );
     assert_no_leak(&o);
@@ -1105,7 +1121,10 @@ fn measure_rsa_sign_and_generic_decrypt_classes() {
             }
         },
         |digest| {
-            black_box(key.sign_pkcs1_v15(HashAlg::Sha256, black_box(digest)).expect("sign"));
+            black_box(
+                key.sign_pkcs1_v15(HashAlg::Sha256, black_box(digest))
+                    .expect("sign"),
+            );
         },
     );
     assert_no_leak(&o);

@@ -5,6 +5,7 @@
 //!
 //! * [`os`] is the operating-system CSPRNG and the only `unsafe` in the workspace; [`random`] wraps it as a
 //!   [`tlskit::tls::Random`] and builds the per-connection inputs of every engine.
+//! * [`store`] is a session store behind a `Mutex`, for the facade's `SharedSessionStore`.
 //! * [`clock`] is the monotonic millisecond clock the DTLS timers and ticket ages use.
 //! * [`engine`] is the small interface the drivers need, implemented here for the engine types.
 //! * [`tcp`] drives a stream engine over a `TcpStream`; [`udp`] drives a datagram engine over a `UdpSocket`.
@@ -15,6 +16,7 @@ pub mod clock;
 pub mod engine;
 pub mod os;
 pub mod random;
+pub mod store;
 pub mod tcp;
 pub mod udp;
 

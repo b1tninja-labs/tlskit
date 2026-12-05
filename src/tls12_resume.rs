@@ -632,7 +632,7 @@ impl<A: Authenticator> Client<A> {
     /// As [`Client::new`]; also a malformed hello cannot occur from the engine's own encoder.
     pub fn new_resuming(
         config: Config,
-        rng: Box<dyn Random>,
+        rng: Box<dyn Random + Send>,
         auth: A,
         resume: Resume12,
     ) -> Result<Self> {
@@ -705,7 +705,7 @@ impl Handshake {
     /// As [`Handshake::new`].
     pub fn new_resuming(
         config: Config,
-        rng: Box<dyn Random>,
+        rng: Box<dyn Random + Send>,
         resume: Resume12,
     ) -> Result<(Self, Vec<u8>)> {
         Self::new_with(config, rng, Some(resume))

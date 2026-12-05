@@ -359,7 +359,7 @@ pub struct Handshake {
     policy: Policy,
     extra_offered: Vec<u16>,
     server_extensions: Vec<(u16, Vec<u8>)>,
-    rng: Box<dyn Random>,
+    rng: Box<dyn Random + Send>,
     client_random: [u8; 32],
     server_random: [u8; 32],
     transcript: Vec<u8>,
@@ -518,13 +518,13 @@ impl Handshake {
     /// [`Error::Invalid`] for an empty or unknown suite list, an RSA key transport suite without
     /// [`Config::allow_rsa_key_transport`], an unsupported group, an empty scheme list, a session id over 32
     /// octets or an unusable host name.
-    pub fn new(config: Config, rng: Box<dyn Random>) -> Result<(Self, Vec<u8>)> {
+    pub fn new(config: Config, rng: Box<dyn Random + Send>) -> Result<(Self, Vec<u8>)> {
         Self::new_with(config, rng, None)
     }
 
     fn new_with(
         config: Config,
-        mut rng: Box<dyn Random>,
+        mut rng: Box<dyn Random + Send>,
         resume: Option<Resume12>,
     ) -> Result<(Self, Vec<u8>)> {
         let any_ecdhe = Self::validate(&config)?;
@@ -587,7 +587,7 @@ impl Handshake {
     pub fn continue_after_client_hello(
         config: Config,
         offered: Offered,
-        rng: Box<dyn Random>,
+        rng: Box<dyn Random + Send>,
         client_hello: &[u8],
     ) -> Result<Self> {
         let any_ecdhe = Self::validate(&config)?;
@@ -621,7 +621,7 @@ impl Handshake {
     pub(crate) fn continue_resuming(
         config: Config,
         offered: Offered,
-        rng: Box<dyn Random>,
+        rng: Box<dyn Random + Send>,
         client_hello: &[u8],
         plan: ResumePlan,
     ) -> Result<Self> {
@@ -662,7 +662,7 @@ impl Handshake {
     fn start(
         config: Config,
         offered: Offered,
-        rng: Box<dyn Random>,
+        rng: Box<dyn Random + Send>,
         client_random: [u8; 32],
         hello: Vec<u8>,
         any_ecdhe: bool,
@@ -724,7 +724,7 @@ impl Handshake {
     ///
     /// As [`Handshake::new`], and [`Error::Invalid`] when [`Config::tls13_capable`] is set (DTLS 1.3 is a different
     /// protocol) or a CBC-HMAC suite is configured (the DTLS record layer is AEAD only).
-    pub fn new_dtls(config: Config, rng: Box<dyn Random>) -> Result<Self> {
+    pub fn new_dtls(config: Config, rng: Box<dyn Random + Send>) -> Result<Self> {
         if config.tls13_capable {
             return Err(Error::Invalid("a DTLS 1.2 client cannot offer TLS 1.3"));
         }
@@ -1675,25 +1675,23 @@ impl<A: Authenticator> Client<A> {
     /// # Errors
     ///
     /// As [`Handshake::new`].
-    pub fn new(config: Config, rng: Box<dyn Random>, auth: A) -> Result<Self> {
+    pub fn new(config: Config, rng: Box<dyn Random + Send>, auth: A) -> Result<Self> {
         Self::new_with(config, rng, auth, None)
     }
 
     fn new_with(
         config: Config,
-        rng: Box<dyn Random>,
+        rng: Box<dyn Random + Send>,
         auth: A,
         resume: Option<Resume12>,
     ) -> Result<Self> {
-        // One source for the engine and for the CBC explicit IVs (RFC 5246 section 6.2.3.2).
-        let (rng, entropy) = crate::tls12_cbc::share(rng);
+        // One source for the engine and for the CBC explicit IVs (RFC 5246 section 6.2.3.2): the sender borrows the
+        // engine's own source for each write (`Client::write_record`).
         let (hs, hello) = Handshake::new_with(config, rng, resume)?;
-        let mut tx = Tls12Sender::new();
-        tx.set_entropy(entropy);
         let mut c = Self {
             hs,
             auth,
-            tx,
+            tx: Tls12Sender::new(),
             rx: Tls12Receiver::new(),
             reassembly: RecordHandshakeBuffer::new(),
             input: Vec::new(),
@@ -1704,7 +1702,7 @@ impl<A: Authenticator> Client<A> {
             peer_closed: false,
             transport_ended: false,
         };
-        c.tx.write(ContentType::Handshake, &hello, &mut c.output)?;
+        c.write_record(ContentType::Handshake, &hello)?;
         c.end_flight();
         Ok(c)
     }
@@ -1719,19 +1717,16 @@ impl<A: Authenticator> Client<A> {
     pub fn continue_after_client_hello(
         config: Config,
         offered: Offered,
-        rng: Box<dyn Random>,
+        rng: Box<dyn Random + Send>,
         auth: A,
         client_hello: &[u8],
     ) -> Result<Self> {
         // One source for the engine and for the CBC explicit IVs, as in `Client::new`.
-        let (rng, entropy) = crate::tls12_cbc::share(rng);
         let hs = Handshake::continue_after_client_hello(config, offered, rng, client_hello)?;
-        let mut tx = Tls12Sender::new();
-        tx.set_entropy(entropy);
         Ok(Self {
             hs,
             auth,
-            tx,
+            tx: Tls12Sender::new(),
             rx: Tls12Receiver::new(),
             reassembly: RecordHandshakeBuffer::new(),
             input: Vec::new(),
@@ -1748,19 +1743,16 @@ impl<A: Authenticator> Client<A> {
     pub(crate) fn continue_resuming(
         config: Config,
         offered: Offered,
-        rng: Box<dyn Random>,
+        rng: Box<dyn Random + Send>,
         auth: A,
         client_hello: &[u8],
         plan: ResumePlan,
     ) -> Result<Self> {
-        let (rng, entropy) = crate::tls12_cbc::share(rng);
         let hs = Handshake::continue_resuming(config, offered, rng, client_hello, plan)?;
-        let mut tx = Tls12Sender::new();
-        tx.set_entropy(entropy);
         Ok(Self {
             hs,
             auth,
-            tx,
+            tx: Tls12Sender::new(),
             rx: Tls12Receiver::new(),
             reassembly: RecordHandshakeBuffer::new(),
             input: Vec::new(),
@@ -1771,6 +1763,16 @@ impl<A: Authenticator> Client<A> {
             peer_closed: false,
             transport_ended: false,
         })
+    }
+
+    /// Seals `data` into `output`, lending the engine's random source to the record sender for the CBC explicit IVs.
+    fn write_record(&mut self, ct: ContentType, data: &[u8]) -> Result<()> {
+        self.tx.write_with_entropy(
+            ct,
+            data,
+            &mut self.output,
+            &mut crate::tls12_cbc::Lent(&mut *self.hs.rng),
+        )
     }
 
     /// Chooses how the record version field of what the server sends is checked (default
@@ -1919,9 +1921,7 @@ impl<A: Authenticator> Client<A> {
         if data.is_empty() {
             return Ok(());
         }
-        let r = self
-            .tx
-            .write(ContentType::ApplicationData, data, &mut self.output);
+        let r = self.write_record(ContentType::ApplicationData, data);
         self.end_flight();
         r
     }
@@ -2018,11 +2018,7 @@ impl<A: Authenticator> Client<A> {
                     _ => Alert::DecodeError,
                 });
             self.hs.fail_with(alert);
-            let _ = self.tx.write(
-                ContentType::Alert,
-                &alert_body(true, alert),
-                &mut self.output,
-            );
+            let _ = self.write_record(ContentType::Alert, &alert_body(true, alert));
             self.events.push_back(Event::AlertSent(alert));
         }
         self.dead = true;
@@ -2101,12 +2097,10 @@ impl<A: Authenticator> Client<A> {
         for o in outs {
             match o {
                 Output::Handshake(m) => {
-                    self.tx
-                        .write(ContentType::Handshake, &m, &mut self.output)?;
+                    self.write_record(ContentType::Handshake, &m)?;
                 }
                 Output::ChangeCipherSpec => {
-                    self.tx
-                        .write(ContentType::ChangeCipherSpec, &[1], &mut self.output)?;
+                    self.write_record(ContentType::ChangeCipherSpec, &[1])?;
                 }
                 Output::WriteKeys(k) => self.tx.install(&write_keys_of(&k)?)?,
                 Output::ReadKeys(k) => {
@@ -2114,11 +2108,7 @@ impl<A: Authenticator> Client<A> {
                     self.rx.install(&write_keys_of(&k)?)?;
                 }
                 Output::Alert { fatal, alert } => {
-                    self.tx.write(
-                        ContentType::Alert,
-                        &alert_body(fatal, alert),
-                        &mut self.output,
-                    )?;
+                    self.write_record(ContentType::Alert, &alert_body(fatal, alert))?;
                     if alert != Alert::CloseNotify {
                         self.events.push_back(Event::AlertSent(alert));
                     }

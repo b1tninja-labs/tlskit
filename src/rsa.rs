@@ -501,6 +501,10 @@ impl RsaPrivateKey {
     /// # Errors
     ///
     /// One [`Error::Invalid`] for every malformed ciphertext or padding.
+    #[allow(
+        clippy::needless_bitwise_bool,
+        reason = "`&` computes every term: `&&` could branch on a value derived from the decrypted block"
+    )]
     pub fn decrypt_pkcs1_v15(&self, ct: &[u8]) -> Result<Vec<u8>> {
         const BAD: Error = Error::Invalid("rsa decryption error");
         let k = self.public.k;

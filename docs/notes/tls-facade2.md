@@ -6,8 +6,8 @@ Branch `facade2` (from `main` 8912e6c). New: `tests/facade_resume.rs`, this note
 
 ## Resumption through `tls::Client`
 
-* **What the caller supplies.** `ConfigBuilder::session_store: Option<SessionStoreHandle>` (a `Rc<RefCell<dyn SessionStore>>`
-  behind a type whose `Debug` shows nothing), `ConfigBuilder::session_policy: Policy12` (default: no legacy resumption, 24
+* **What the caller supplies.** `ConfigBuilder::session_store: Option<SessionStoreHandle>` (an `Arc<dyn SharedSessionStore>`
+  behind a type whose `Debug` shows nothing; the `Rc<RefCell<dyn SessionStore>>` of the first version was replaced when the facade became `Send`, `docs/notes/send.md`), `ConfigBuilder::session_policy: Policy12` (default: no legacy resumption, 24
   hours) and the existing per-connection switch `ConfigBuilder::resumption` (default `false`). Resumption is active when the
   switch is set; `build` refuses the switch without a store (`ResumptionWithoutStore`) or without a server name
   (`ResumptionWithoutServerName`), so a switch can never silently do nothing. A store with the switch off changes no octet
@@ -139,7 +139,7 @@ than Windows, the Unix file-mode code.
 
 ## Limits and unverified
 
-* `tls::Client` is still not `Send`; the store handle is `Rc`.
+* `tls::Client` is `Send` since `docs/notes/send.md`; the store handle is an `Arc` of a caller-locked `SharedSessionStore`.
 * A TLS 1.3 ticket is spent when the connection starts even if the server turns out to be TLS 1.2 only.
 * No interop run of the combined hello with a TLS 1.2 session id against a third-party TLS 1.3 server (the crate's own servers only):
   unverified that every deployed server tolerates a non-empty `legacy_session_id` that is not its own compatibility id (RFC 9846 E.4 says

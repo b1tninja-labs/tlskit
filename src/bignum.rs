@@ -984,7 +984,10 @@ mod tests {
             Uint::from_u64(0xdead_beef_0bad_cafe).shl(40).unwrap(),
         ];
         let (reference, _) = trace::of(|| bases[2].mod_exp_secret(&exps[1], &n).unwrap());
-        assert!(reference.0 > 4 * 37, "the trace must see the ladder: {reference:?}");
+        assert!(
+            reference.0 > 4 * 37,
+            "the trace must see the ladder: {reference:?}"
+        );
         for x in &bases {
             for ex in &exps {
                 let (t, _) = trace::of(|| x.mod_exp_secret(ex, &n).unwrap());

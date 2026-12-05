@@ -436,9 +436,13 @@ fn resumption_is_off_by_default_and_a_store_alone_enables_nothing() {
     );
     // A store with the switch off changes no octet (tests/facade_resume.rs has the resumption itself).
     let with_store = ConfigBuilder {
-        session_store: Some(tlskit::tls::SessionStoreHandle::new(
-            tlskit::resume::MemorySessionStore::new(4, tlskit::resume::Policy12::default()),
-        )),
+        session_store: Some(
+            common::Locked::new(tlskit::resume::MemorySessionStore::new(
+                4,
+                tlskit::resume::Policy12::default(),
+            ))
+            .handle(),
+        ),
         ..named("rdp.test")
     }
     .build()

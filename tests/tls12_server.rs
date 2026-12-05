@@ -13,9 +13,6 @@
 mod common;
 mod tls12_support;
 
-use std::cell::RefCell;
-use std::rc::Rc;
-
 use common::{sha256, sha384};
 use tls12_support::{
     ECDSA_P256_SHA256, ECDSA_P384_SHA384, ECDSA256_SECRET, ECDSA384_SECRET, P256, P384,
@@ -58,7 +55,7 @@ impl ecdsa::Hmac for HmacT {
     }
 }
 
-type SignLog = Rc<RefCell<Vec<(u16, Vec<u8>)>>>;
+type SignLog = std::sync::Arc<std::sync::Mutex<Vec<(u16, Vec<u8>)>>>;
 
 /// Signs with the fixed test keys over `ecdsa::sign_deterministic` and the RSA private key helpers.
 struct TestSigner {
@@ -74,7 +71,7 @@ impl TestSigner {
             kind,
             schemes: schemes.iter().map(|s| SignatureScheme(*s)).collect(),
             fail: false,
-            log: Rc::default(),
+            log: std::sync::Arc::default(),
         }
     }
     fn p256() -> Self {
@@ -96,7 +93,7 @@ impl Signer for TestSigner {
         &self.schemes
     }
     fn sign(&mut self, scheme: SignatureScheme, content: &[u8]) -> tlskit::Result<Vec<u8>> {
-        self.log.borrow_mut().push((scheme.0, content.to_vec()));
+        self.log.lock().unwrap().push((scheme.0, content.to_vec()));
         if self.fail {
             return Err(Error::Invalid("signer refuses"));
         }
@@ -250,8 +247,11 @@ fn p384_signer_and_scheme_choice() {
     );
     assert_eq!(client.authenticator().calls[0].scheme, ECDSA_P384_SHA384);
     // The signer was handed exactly what the client verified: client_random || server_random || params.
-    assert_eq!(log.borrow().len(), 1);
-    assert_eq!(log.borrow()[0].1, client.authenticator().calls[0].content);
+    assert_eq!(log.lock().unwrap().len(), 1);
+    assert_eq!(
+        log.lock().unwrap()[0].1,
+        client.authenticator().calls[0].content
+    );
 }
 
 // ---- an independent scripted client ----------------------------------------------------------------------------------

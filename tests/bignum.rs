@@ -349,5 +349,8 @@ fn secret_operations_are_constant_time() {
             }
         }
     }
-    assert!(seen_ok > 100 && seen_err > 100, "{seen_ok} accepted, {seen_err} refused");
+    assert!(
+        seen_ok > 100 && seen_err > 100,
+        "{seen_ok} accepted, {seen_err} refused"
+    );
 }

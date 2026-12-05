@@ -1851,7 +1851,7 @@ use tlskit::auth::SignatureScheme;
 use tlskit::error::Result as TkResult;
 use tlskit::tls12_server::{Credential, Server, ServerConfig, Signer, SignerKind};
 
-type SignLog = Rc<RefCell<Vec<(u16, Vec<u8>)>>>;
+type SignLog = std::sync::Arc<std::sync::Mutex<Vec<(u16, Vec<u8>)>>>;
 struct TSigner {
     kind: SignerKind,
     schemes: Vec<SignatureScheme>,
@@ -1865,7 +1865,7 @@ impl Signer for TSigner {
         &self.schemes
     }
     fn sign(&mut self, scheme: SignatureScheme, content: &[u8]) -> TkResult<Vec<u8>> {
-        self.log.borrow_mut().push((scheme.0, content.to_vec()));
+        self.log.lock().unwrap().push((scheme.0, content.to_vec()));
         Ok(b"scripted-signature".to_vec())
     }
 }
@@ -2077,7 +2077,7 @@ fn server_full_r(
     assert_eq!(kb.len(), 8 + pl + sl);
     assert_eq!(&kb[8 + pl..], SIG);
     assert_eq!(msgs[3].1.len(), 0, "ServerHelloDone is empty");
-    let signed = log.borrow().last().cloned().unwrap();
+    let signed = log.lock().unwrap().last().cloned().unwrap();
     assert_eq!(
         signed.0, scheme,
         "the scheme on the wire is the one the signer was asked to use"
@@ -2317,7 +2317,7 @@ fn server_no_signature_algorithms_means_sha1_rsa_or_sha1_ecdsa() {
     .unwrap();
     let (failed, out) = send_ch(&mut s, &ch);
     assert!(!failed, "{:?}", plain_alerts(&out));
-    assert_eq!(log.borrow()[0].0, 0x0203);
+    assert_eq!(log.lock().unwrap()[0].0, 0x0203);
     let rsa = TSigner {
         kind: SignerKind::Rsa,
         schemes: vec![SignatureScheme(0x0401), SignatureScheme(0x0201)],
@@ -2331,7 +2331,7 @@ fn server_no_signature_algorithms_means_sha1_rsa_or_sha1_ecdsa() {
     let ch = ch_msg(0x0303, &crandom(), &[], &[0xc02f], &[0], Some(&exts));
     let (failed, _) = send_ch(&mut s, &ch);
     assert!(!failed);
-    assert_eq!(log.borrow()[1].0, 0x0201);
+    assert_eq!(log.lock().unwrap()[1].0, 0x0201);
 }
 
 #[test]
