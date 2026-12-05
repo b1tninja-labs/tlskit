@@ -1264,3 +1264,45 @@ fn a_cached_tls12_session_id_turns_on_the_dummy_change_cipher_spec() {
     let recs = first_record_after_the_server_flight(&mut c, &mut s);
     assert_eq!(recs.first().map(|r| r.0), Some(23), "{recs:?}");
 }
+
+// ---------------------------------------------------------------------------------------------------- fallback signal
+
+/// RFC 7507 section 4: a resumption at the negotiated version MUST NOT carry `TLS_FALLBACK_SCSV`, so a client with the
+/// option set and a cached session to offer does not start; one that only asks for a ticket (nothing cached) does,
+/// and its hello carries the value last.
+#[test]
+fn tls12_fallback_scsv_is_never_sent_with_a_resumption() {
+    let st = store();
+    let cache = cache_support::cache12(4);
+    let b = |s: &Store| {
+        let mut b = builder(Some(s), true);
+        b.ceiling = ProtocolVersion::Tls12;
+        b.cipher_suites.retain(|c| !(0x1301..=0x1305).contains(c));
+        b
+    };
+    let fb = |s: &Store| {
+        let mut b = b(s);
+        b.fallback_scsv = true;
+        b
+    };
+    // Nothing cached: a ticket request only, the value is allowed and last.
+    let mut c = client(fb(&st), 1, T0);
+    let h = hello_of(&c.take_output());
+    assert_eq!(h.suites.last(), Some(&0x5600));
+    assert!(h.ext(35).is_some(), "the ticket request is still there");
+    // Cache a session by a full handshake without the option.
+    let mut c1 = client(b(&st), 2, T0);
+    let mut s1 = server12(0xc02b, Some(res12(Some(&cache), false, T0)));
+    run(&mut c1, &mut s1, usize::MAX).unwrap();
+    assert_eq!(st.lock().session_count(), 1);
+    // Cached: the combination is refused, and the session stays for a later attempt.
+    let e = Client::new_at(fb(&st).build().unwrap(), rng(3), FAuth::default(), T0 + 1).err();
+    assert!(
+        matches!(e, Some(Error::Invalid(m)) if m.contains("TLS_FALLBACK_SCSV")),
+        "{e:?}"
+    );
+    assert_eq!(st.lock().session_count(), 1);
+    // Without the option the session is offered as before.
+    let mut c3 = client(b(&st), 4, T0 + 1);
+    assert!(!hello_of(&c3.take_output()).suites.contains(&0x5600));
+}

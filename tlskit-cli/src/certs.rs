@@ -3,6 +3,7 @@
 //! whether a certificate is trustworthy.
 
 use tlskit::auth::{ProtocolVersion, SignatureScheme};
+use tlskit::rsa::RsaVerifyPolicy;
 use tlskit::sigverify;
 use tlskit_pki::{key, pem, spki, summary};
 
@@ -121,6 +122,28 @@ pub fn verify_leaf(
     signature: &[u8],
     version: ProtocolVersion,
 ) -> LeafCheck {
+    verify_leaf_with(
+        leaf,
+        scheme,
+        content,
+        signature,
+        version,
+        RsaVerifyPolicy::Strict,
+    )
+}
+
+/// As [`verify_leaf`], with the `DigestInfo` policy of a TLS 1.2 RSASSA-PKCS1-v1_5 signature
+/// (`--allow-missing-digest-null`: RFC 5246 section 4.7 says a `DigestInfo` without NULL parameters MUST be accepted;
+/// the default refuses it, decision D23).
+#[must_use]
+pub fn verify_leaf_with(
+    leaf: &[u8],
+    scheme: SignatureScheme,
+    content: &[u8],
+    signature: &[u8],
+    version: ProtocolVersion,
+    rsa: RsaVerifyPolicy,
+) -> LeafCheck {
     let public = match spki::public_key_of_certificate(leaf) {
         Ok(p) => p,
         Err(e) => return LeafCheck::KeyUnavailable(e.to_string()),
@@ -130,6 +153,7 @@ pub fn verify_leaf(
     // verify) but never a SHA-1 scheme, which `Policy::allow_legacy` would also admit.
     let policy = sigverify::Policy {
         allow_legacy: version == ProtocolVersion::Tls12 && !matches!(scheme.0, 0x0201 | 0x0203),
+        rsa,
     };
     match sigverify::verify_with_policy(
         scheme,

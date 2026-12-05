@@ -391,7 +391,7 @@ changes a value used). Not read: RFC 5246 sections 7.3 and 7.4.1.4.1, RFC 6960, 
 ## DTLS 1.3 record layer (branch `dtls13rec`, 2026-12-05; reading record `docs/notes/dtls13-record.md`)
 
 - Read through `primarysource` (`rfc_info`: RFC 9147 PROPOSED STANDARD, current, updated by RFC 9853; RFC 9846 PROPOSED STANDARD, current): RFC 9147 section 4 and its
-  subsections (L347-963; `cite:` RFC 9147 �4 "The DTLS Record Layer"), section 5.9 (L1732-1740), section 6.1 (L1853-1966), section 8 (L2132-2226); RFC 9846
+  subsections (L347-963; `cite:` RFC 9147 §4 "The DTLS Record Layer"), section 5.9 (L1732-1740), section 6.1 (L1853-1966), section 8 (L2132-2226); RFC 9846
   sections 5.2 (L3540-3650), 5.3 (L3651-3683), 5.4 (L3684-3736), 5.5 (L3737-3755) and 7.3 (L4211-4250); RFC 9001 section 5.4.4 (L1344-1361, the little-endian
   ChaCha20 counter). `rfc_errata RFC9147 status=all` read in full: eid 8100 (verified, editorial) and the eight reported ones, of which 8141 and 8050 touch the record layer.
 - RFC 9853: `rfc_info` and a `rfc_grep` for the record-layer terms only; no record-layer change found. Not read in full (unverified).
@@ -399,3 +399,18 @@ changes a value used). Not read: RFC 5246 sections 7.3 and 7.4.1.4.1, RFC 6960, 
 - Taken from RFC 9846 and not restated for DTLS by RFC 9147 (unverified for DTLS 1.3): the 2^14 + 256 ciphertext limit, no empty handshake or alert content, the zero
   padding scan. RFC 6347 is obsolete by RFC 9147 and says nothing here; no current text restates DTLS 1.2.
 - The record known answers are an independent computation outside the repository (`docs/notes/oracles.md`), not a published vector.
+## Facade options, DTLS client authentication and the CLI opt-ins (branch `facadeopts`, 2026-12-05; `docs/notes/mutations-facade-options.md`)
+
+Through `rfc_info`, `rfc_read` and `rfc_errata`: RFC 7507 (PROPOSED STANDARD, OBSOLETE, obsoleted by RFC 8996; `rfc_errata`: none) section 4,
+lines 209-274 of the tool's text (`cite:` RFC 7507 §4 "Client Behavior"): the SHOULD to add the value after the suites of a hello whose
+`client_version` is below the client's highest, the MUST NOT in a resumption at the negotiated version, the MUST NOT in a hello at the highest
+version, and the note that a version the client has disabled is not "supported". RFC 5246 (OBSOLETE) section 4.7 (lines 634-751; paragraph 5
+is the DigestInfo rule: `parameters` MUST be NULL for the hashes without parameters, "but implementations MUST accept both without parameters
+and with NULL parameters"); `rfc_errata` RFC 5246: ten verified, none on section 4.7. RFC 6347 (OBSOLETE, obsoleted by RFC 9147, which is DTLS 1.3
+only, so there is no current text of DTLS 1.2) section 4.2.4 (lines 1114-1374; Figure 1 gives flight 5 as `Certificate*`, `ClientKeyExchange`,
+`CertificateVerify*`, `[ChangeCipherSpec]`, `Finished`, and the rules that the flight is retransmitted whole and that the node sending the last
+flight answers a repeat of the peer's last flight); RFC 5246 sections 7.4.4, 7.4.6 and 7.4.8 as in the clientauth entry above. Wycheproof: the
+RSASSA-PKCS1-v1_5 files already pinned (`tests/data/wycheproof/`, `tests/data/wycheproof_extra/`), now run in both `RsaVerifyPolicy` modes.
+Not read: RFC 8017 section 9.2 and Appendix A.2.4 (the DigestInfo encoding is cited by `src/rsa.rs` from the earlier pass; the absent-parameters
+prefixes were derived from the ASN.1 shape and are checked by an independent DER builder in `tests/rsa.rs`), RFC 8996 beyond the status line,
+RFC 6347 section 4.2.3 (the reordering rule was taken from the section 4.2.4 text and from the engine's existing reassembly tests).

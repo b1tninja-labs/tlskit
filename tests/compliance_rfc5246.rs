@@ -4,6 +4,8 @@
 //! Each `#[ignore]`d test is the first test of an `[open]` row of `ROADMAP.md` (milestone M12a) and is named by the
 //! matrix rows that wait for it. Fill a stub in when its row is built; never delete it.
 
+mod common;
+
 use std::fs;
 use std::path::Path;
 
@@ -87,22 +89,120 @@ fn tls12_status_request_ocsp_stapling() {
     unimplemented!("status_request");
 }
 
-// RFC 7507 section 4 for the combined client of `tls`: its own ClientHello is built outside `tls12`, which has the
-// option (`tls12::Config::fallback_scsv`); the facade offers none.
+/// RFC 7507 section 4 for the combined client of `tls`: its `ClientHello` is built outside `tls12`, so the option
+/// (`tls::ConfigBuilder::fallback_scsv`, default off) adds `TLS_FALLBACK_SCSV` after every suite of the retry's hello.
+/// The fuller tests (legacy hellos, server answers, resumption, the TLS 1.3 ceiling) are `tests/facade_options.rs`.
 #[test]
-#[ignore = "not implemented: TLS_FALLBACK_SCSV option on the tls facade (RFC 7507 section 4); see ROADMAP row TLS_FALLBACK_SCSV on the facade"]
 fn tls_facade_fallback_scsv_option() {
-    unimplemented!("TLS_FALLBACK_SCSV on the facade");
+    use tlskit::auth::{Authenticator, ServerAuth, Verdict};
+    use tlskit::error::Alert;
+    use tlskit::tls::{self, ProtocolVersion, RandomError};
+
+    struct NoAuth;
+    impl Authenticator for NoAuth {
+        fn authenticate_server(&mut self, _a: &ServerAuth<'_>) -> Verdict {
+            Verdict::Reject(Alert::BadCertificate)
+        }
+    }
+    struct Fixed;
+    impl tls::Random for Fixed {
+        fn fill(&mut self, out: &mut [u8]) -> Result<(), RandomError> {
+            out.fill(0x5a);
+            Ok(())
+        }
+    }
+    let suites = |fallback: bool| -> Vec<u16> {
+        let mut b = tls::Config::builder();
+        b.ceiling = ProtocolVersion::Tls12;
+        b.cipher_suites.retain(|s| !(0x1301..=0x1303).contains(s));
+        b.fallback_scsv = fallback;
+        let mut c = tls::Client::new(b.build().unwrap(), Box::new(Fixed), NoAuth).unwrap();
+        let out = c.take_output();
+        // record header (5), handshake header (4), version (2), random (32), session id.
+        let body = &out[9..];
+        let p = 34 + 1 + usize::from(body[34]);
+        let n = usize::from(u16::from_be_bytes([body[p], body[p + 1]]));
+        body[p + 2..p + 2 + n]
+            .chunks(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect()
+    };
+    let off = suites(false);
+    let on = suites(true);
+    assert!(!off.contains(&0x5600), "off by default");
+    assert_eq!(on.last(), Some(&0x5600), "after every suite");
+    assert_eq!(&on[..on.len() - 1], &off[..], "the suites are as before");
+    // The highest version never carries it.
+    let mut b = tls::Config::builder();
+    b.fallback_scsv = true;
+    assert!(b.build().is_err());
 }
 
-// RFC 5246 section 4.7 says an implementation MUST accept a PKCS#1 v1.5 DigestInfo with the hash parameters absent as
-// well as with NULL. `rsa::RsaPublicKey::verify_pkcs1_v15` rebuilds the block with NULL and compares, so it refuses
-// the absent form (Wycheproof `MissingNull`, refused by documented policy: docs/notes/wycheproof.md). Accepting both
-// is a relaxation of a verifier that the owner has not decided.
+/// RFC 5246 section 4.7 says an implementation MUST accept a PKCS#1 v1.5 `DigestInfo` with the hash parameters absent as
+/// well as with NULL. The owner decision (2026-12-05, D23): the default stays strict (the absent form, Wycheproof
+/// `MissingNull`, is refused) and `RsaVerifyPolicy::AcceptMissingNullParameters` is the explicit opt-in that
+/// complies, on `RsaPublicKey::verify_pkcs1_v15_with_policy` and through `sigverify::Policy::rsa` for TLS 1.2. The
+/// detailed tests are `rsa::digestinfo_without_null_is_refused_by_default_and_accepted_by_the_opt_in`,
+/// `rsa::the_opt_in_admits_no_other_digestinfo_deviation`, `sigverify::rsa_pkcs1_without_null_parameters_follows_the_policy`
+/// and the Wycheproof `*_accepting_missing_null` tests; this one pins the default and the matrix claim.
 #[test]
-#[ignore = "not implemented: owner decision pending (RFC 5246 section 4.7 asks to accept a DigestInfo without NULL parameters); see ROADMAP row RSA PKCS#1 v1.5 DigestInfo without NULL"]
 fn digestinfo_without_null_parameters_is_an_owner_decision() {
-    unimplemented!("owner decision pending");
+    use tlskit::auth::SignatureScheme;
+    use tlskit::error::{Alert, Error};
+    use tlskit::rsa::{HashAlg, RsaPrivateKey, RsaPublicKey, RsaVerifyPolicy};
+    use tlskit::sigverify::{self, Policy, PublicKeyMaterial};
+
+    assert_eq!(RsaVerifyPolicy::default(), RsaVerifyPolicy::Strict);
+    assert_eq!(Policy::default().rsa, RsaVerifyPolicy::Strict);
+    let k = common::gen_key(0x5246_0407, 1024, 65537);
+    let private = RsaPrivateKey::from_be_bytes(&k.n, &k.e, &k.d).unwrap();
+    let public = RsaPublicKey::from_be_bytes(&k.n, &k.e).unwrap();
+    let content = b"ServerKeyExchange signed parameters";
+    let digest = common::sha256(content);
+    // DigestInfo for SHA-256 with the parameters absent (30 2f 30 0b 06 09 <oid> 04 20 <digest>), from the ASN.1 shape.
+    let mut info = vec![0x30, 0x2f, 0x30, 0x0b, 0x06, 0x09];
+    info.extend([
+        0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x04, 0x20,
+    ]);
+    info.extend(&digest);
+    let absent = private.sign_pkcs1_v15_raw(&info).unwrap();
+    let with_null = private.sign_pkcs1_v15(HashAlg::Sha256, &digest).unwrap();
+    let strict = RsaVerifyPolicy::Strict;
+    let accept = RsaVerifyPolicy::AcceptMissingNullParameters;
+    let v = |sig: &[u8], p| public.verify_pkcs1_v15_with_policy(HashAlg::Sha256, &digest, sig, p);
+    assert!(v(&with_null, strict).is_ok() && v(&with_null, accept).is_ok());
+    assert!(
+        v(&absent, strict).is_err(),
+        "documented deviation by default"
+    );
+    assert!(
+        public
+            .verify_pkcs1_v15(HashAlg::Sha256, &digest, &absent)
+            .is_err()
+    );
+    assert!(
+        v(&absent, accept).is_ok(),
+        "RFC 5246 section 4.7 with the opt-in"
+    );
+    // Through the TLS 1.2 signature helper.
+    let key = PublicKeyMaterial::Rsa {
+        modulus: &k.n,
+        exponent: &k.e,
+    };
+    let s = SignatureScheme::RSA_PKCS1_SHA256;
+    let v12 = tlskit::auth::ProtocolVersion::Tls12;
+    let accepting = Policy {
+        rsa: accept,
+        ..Policy::default()
+    };
+    assert_eq!(
+        sigverify::verify(s, &key, content, &absent, v12),
+        Err(Error::Alert(Alert::DecryptError))
+    );
+    assert_eq!(
+        sigverify::verify_with_policy(s, &key, content, &absent, v12, accepting),
+        Ok(())
+    );
 }
 
 /// RFC 6066 section 9: the four alerts of that document (`certificate_unobtainable` (111), `unrecognized_name`,

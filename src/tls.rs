@@ -380,6 +380,9 @@ pub enum ConfigError {
     ResumptionWithoutStore,
     /// [`ConfigBuilder::resumption`] is set but there is no [`ConfigBuilder::server_name`]: a session is kept per name.
     ResumptionWithoutServerName,
+    /// [`ConfigBuilder::fallback_scsv`] is set with a TLS 1.3 ceiling: a hello that offers the client's highest
+    /// version MUST NOT carry `TLS_FALLBACK_SCSV` (RFC 7507 section 4). A retry lowers the ceiling first.
+    FallbackScsvAtHighestVersion,
 }
 
 impl ConfigError {
@@ -418,6 +421,9 @@ impl ConfigError {
             Self::InvalidAlpnProtocol => "invalid ALPN protocol name",
             Self::ResumptionWithoutStore => "resumption is on but no session store was supplied",
             Self::ResumptionWithoutServerName => "resumption is on but no server name was set",
+            Self::FallbackScsvAtHighestVersion => {
+                "TLS_FALLBACK_SCSV with a TLS 1.3 ceiling (RFC 7507 section 4: not in a first attempt)"
+            }
         }
     }
 }
@@ -546,6 +552,8 @@ pub struct Config {
     legacy_tls: LegacyTls,
     post_handshake_auth: bool,
     certificate_request: CertificateRequestPolicy,
+    fallback_scsv: bool,
+    legacy_ems: ExtendedMainSecret,
 }
 
 /// The settings of a [`Config`] before validation. [`ConfigBuilder::default`] is the safe default: TLS 1.2 to TLS 1.3,
@@ -602,6 +610,19 @@ pub struct ConfigBuilder {
     /// What to do with a server's CertificateRequest when no credential of [`Client::set_client_credentials`] fits
     /// it: an empty Certificate (the default) or an alert. Both versions.
     pub certificate_request: CertificateRequestPolicy,
+    /// Add `TLS_FALLBACK_SCSV` after the cipher suites (RFC 7507 section 4: a client that sends a version below its
+    /// highest SHOULD). The library keeps no record of earlier attempts: the caller that retries after a failed
+    /// attempt at a higher version lowers [`ConfigBuilder::ceiling`] and sets this. Default `false`. A TLS 1.3
+    /// ceiling is refused ([`ConfigError::FallbackScsvAtHighestVersion`]: a hello at the client's highest version
+    /// MUST NOT carry it), and a client that would offer a cached session for resumption fails to start (the RFC
+    /// forbids the value in a resumption). A server that answers `inappropriate_fallback` reaches the caller as
+    /// [`Error::Alert`].
+    pub fallback_scsv: bool,
+    /// The extended main secret policy for a TLS 1.0 or TLS 1.1 handshake of the connection (default
+    /// [`ExtendedMainSecret::Required`]; [`ConfigBuilder::with_legacy_tls`] relaxes it to `OfferedAndTolerated`
+    /// because the peers that need those versions do not know the extension). It does not touch
+    /// [`ConfigBuilder::extended_main_secret`], so a TLS 1.2 handshake of the same connection keeps its own policy.
+    pub legacy_extended_main_secret: ExtendedMainSecret,
 }
 
 impl Default for ConfigBuilder {
@@ -631,6 +652,8 @@ impl Default for ConfigBuilder {
             legacy_tls: LegacyTls::Refused,
             post_handshake_auth: false,
             certificate_request: CertificateRequestPolicy::SendEmptyCertificate,
+            fallback_scsv: false,
+            legacy_extended_main_secret: ExtendedMainSecret::Required,
         }
     }
 }
@@ -659,9 +682,10 @@ impl ConfigBuilder {
     /// [`ProtocolVersion::Tls10`] or [`ProtocolVersion::Tls11`]), appends the `TLS_ECDHE_{ECDSA,RSA}_WITH_AES_{128,256}_CBC_SHA`
     /// suites after the current list (they are the suites those versions can use here; the `TLS_RSA_WITH_AES_*_CBC_SHA`
     /// ones stay off unless the caller adds them with [`ConfigBuilder::allow_rsa_key_transport`]) and relaxes the
-    /// extended main secret policy to [`ExtendedMainSecret::OfferedAndTolerated`], because the peers that need this
-    /// do not know the extension. The relaxation applies to TLS 1.2 handshakes of the same connection too. Nothing
-    /// else changes: TLS 1.3 and the AEAD suites stay first, so a peer that can do better does.
+    /// legacy extended main secret policy ([`ConfigBuilder::legacy_extended_main_secret`]) to
+    /// [`ExtendedMainSecret::OfferedAndTolerated`], because the peers that need this do not know the extension. The
+    /// relaxation applies to TLS 1.0 and 1.1 handshakes only: a TLS 1.2 handshake of the same connection keeps
+    /// [`ConfigBuilder::extended_main_secret`] (default `Required`). Nothing else changes: TLS 1.3 and the AEAD suites stay first, so a peer that can do better does.
     #[must_use]
     pub fn with_legacy_tls(mut self, floor: ProtocolVersion) -> Self {
         self.floor = floor;
@@ -671,8 +695,8 @@ impl ConfigBuilder {
                 self.cipher_suites.push(s.0);
             }
         }
-        if self.extended_main_secret == ExtendedMainSecret::Required {
-            self.extended_main_secret = ExtendedMainSecret::OfferedAndTolerated;
+        if self.legacy_extended_main_secret == ExtendedMainSecret::Required {
+            self.legacy_extended_main_secret = ExtendedMainSecret::OfferedAndTolerated;
         }
         self
     }
@@ -727,6 +751,9 @@ impl ConfigBuilder {
         }
         if self.floor < ProtocolVersion::Tls12 && self.legacy_tls != LegacyTls::Allowed {
             return Err(ConfigError::LegacyTlsNotAllowed);
+        }
+        if self.fallback_scsv && self.ceiling >= ProtocolVersion::Tls13 {
+            return Err(ConfigError::FallbackScsvAtHighestVersion);
         }
         if self.cipher_suites.is_empty() {
             return Err(ConfigError::NoCipherSuite);
@@ -812,6 +839,8 @@ impl ConfigBuilder {
             legacy_tls: self.legacy_tls,
             post_handshake_auth: self.post_handshake_auth,
             certificate_request: self.certificate_request,
+            fallback_scsv: self.fallback_scsv,
+            legacy_ems: self.legacy_extended_main_secret,
         })
     }
 }
@@ -851,6 +880,18 @@ impl Config {
     #[must_use]
     pub const fn extended_main_secret(&self) -> ExtendedMainSecret {
         self.ems
+    }
+
+    /// The extended main secret policy of TLS 1.0 and TLS 1.1 handshakes.
+    #[must_use]
+    pub const fn legacy_extended_main_secret(&self) -> ExtendedMainSecret {
+        self.legacy_ems
+    }
+
+    /// Whether the hello carries `TLS_FALLBACK_SCSV` (RFC 7507 section 4).
+    #[must_use]
+    pub const fn fallback_scsv(&self) -> bool {
+        self.fallback_scsv
     }
 
     /// Whether the per-connection resumption switch is set.
@@ -959,8 +1000,8 @@ impl Config {
             allow_rsa_key_transport: self.allow_rsa_key_transport,
             require_extended_master_secret: self.ems == ExtendedMainSecret::Required,
             tls13_capable: self.ceiling >= ProtocolVersion::Tls13,
-            // The facade builds its own ClientHello and never adds TLS_FALLBACK_SCSV (ROADMAP: facade fallback option).
-            fallback_scsv: false,
+            // The facade builds its own ClientHello (`encode_tls12_hello`); this records what it offered.
+            fallback_scsv: self.fallback_scsv,
             certificate_request: self.certificate_request,
         }
     }
@@ -989,7 +1030,8 @@ impl Config {
             .collect();
         c.groups = self.groups.iter().map(|g| msg::NamedGroup(*g)).collect();
         c.allow_rsa_key_transport = self.allow_rsa_key_transport;
-        c.require_extended_master_secret = self.ems == ExtendedMainSecret::Required;
+        c.require_extended_master_secret = self.legacy_ems == ExtendedMainSecret::Required;
+        c.fallback_scsv = self.fallback_scsv;
         c.offered_tls12_or_later = combined;
         c
     }
@@ -1454,6 +1496,10 @@ impl<A: Authenticator> Client<A> {
     ) -> Result<Self> {
         let random: [u8; 32] = draw(&mut *rng)?;
         let plan = Self::plan_tls12(config, &mut *rng, &[], store.as_ref(), now_ms)?;
+        if config.fallback_scsv && plan.as_ref().is_some_and(ResumePlan::offers_session) {
+            // RFC 7507 section 4: a resumption at the negotiated version MUST NOT carry the value.
+            return Err(Error::Invalid("TLS_FALLBACK_SCSV with a resumption"));
+        }
         let hello = Self::encode_tls12_hello(config, &random, plan.as_ref())?;
         if config.floor < ProtocolVersion::Tls12 {
             // TLS 1.0 and 1.1 are allowed: the `ServerHello` decides which engine takes over, so the Authenticator
@@ -1540,6 +1586,10 @@ impl<A: Authenticator> Client<A> {
         w.vec16(|w| {
             for s in &config.cipher_suites {
                 w.u16(*s);
+            }
+            if config.fallback_scsv {
+                // Last, after every suite the client means to negotiate (RFC 7507 section 4).
+                w.u16(msg::TLS_FALLBACK_SCSV);
             }
             Ok(())
         })?;

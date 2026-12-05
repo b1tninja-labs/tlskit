@@ -209,11 +209,11 @@ fn opting_in_lists_the_legacy_versions_and_suites_after_the_current_ones() {
         hello_versions(&c.take_output()),
         Some(vec![0x0304, 0x0303, 0x0302])
     );
-    // The extended main secret is relaxed by the helper, and only by it.
+    // The legacy extended main secret policy is relaxed by the helper, and only by it (TLS 1.2 keeps its own).
     assert_eq!(
         tls::Config::builder()
             .with_legacy_tls(ProtocolVersion::Tls10)
-            .extended_main_secret,
+            .legacy_extended_main_secret,
         ExtendedMainSecret::OfferedAndTolerated
     );
     assert_eq!(
@@ -410,7 +410,7 @@ fn the_extended_main_secret_policy_reaches_the_legacy_engine() {
         (ExtendedMainSecret::OfferedAndTolerated, true),
     ] {
         let mut b = builder(ProtocolVersion::Tls13).with_legacy_tls(ProtocolVersion::Tls10);
-        b.extended_main_secret = policy;
+        b.legacy_extended_main_secret = policy;
         let mut c = Facade::new(b.build().unwrap(), frandom(12), Auth::default()).unwrap();
         let mut sc = server_config(true, LegacyVersion::Tls10, LegacyVersion::Tls11);
         sc.extended_master_secret = false;

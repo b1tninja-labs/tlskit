@@ -39,7 +39,11 @@ How it is kept from happening by accident:
    `DOWNGRD\x01` (RFC 9846 section 4.2.3: read for `tls12`, `docs/notes/tls12.md`). The combined hello lists `0x0302` and `0x0301` in
    `supported_versions` only when allowed and only down to the floor; without them a server that follows RFC 9846 section 4.2.1 (OpenSSL 3.5.6
    did, found in the interop run) answers `protocol_version` to a hello that lists 1.3 and 1.2 only, so an opt-in without them would not work.
-   The client never retries with a lower version, so the fallback SCSV of RFC 7507 (obsoleted by RFC 8996, `rfc_info`) is never sent.
+   The client never retries with a lower version by itself, so the fallback SCSV of RFC 7507 (obsoleted by RFC 8996, `rfc_info`) is sent only when
+   the caller that retries sets `tls::ConfigBuilder::fallback_scsv` (or `tls10::Config::fallback_scsv`); see `tests/facade_options.rs`.
+7. The extended main secret policy of the legacy versions is a setting of its own (`ConfigBuilder::legacy_extended_main_secret`, default `Required`;
+   `with_legacy_tls` relaxes it to `OfferedAndTolerated`). It used to be the same setting as the TLS 1.2 one, so allowing TLS 1.0 also made a TLS 1.2
+   server without the extension acceptable; that was a defect of the helper and is fixed (`facade_options::legacy_opt_in_keeps_the_tls12_extended_main_secret_policy`).
 
 ## Sources read (`rfc_read` unless noted; line ranges are the tool's, `cite:` lines are in `docs/sources.md`)
 

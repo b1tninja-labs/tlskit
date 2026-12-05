@@ -23,7 +23,7 @@ use tlskit::gcm::{Aes128Gcm, Aes256Gcm};
 use tlskit::hash::Hash;
 use tlskit::hkdf;
 use tlskit::hmac::Hmac;
-use tlskit::rsa::{HashAlg, RsaPrivateKey, RsaPublicKey};
+use tlskit::rsa::{HashAlg, RsaPrivateKey, RsaPublicKey, RsaVerifyPolicy};
 use tlskit::sha1::Sha1;
 use tlskit::sha2::{Sha256, Sha384, Sha512};
 use tlskit::{p256, p384, p521, x25519};
@@ -607,6 +607,51 @@ macro_rules! rsa_pkcs1_file {
             assert_eq!(tally, $want);
         }
     };
+}
+
+/// The same files under the opt-in `RsaVerifyPolicy::AcceptMissingNullParameters` (RFC 5246 section 4.7): the one
+/// `acceptable` case (`MissingNull`) now verifies; every `valid` case still does and every `invalid` case is still
+/// refused. The default mode is the macro above (the acceptable case refused).
+macro_rules! rsa_pkcs1_file_accepting_missing_null {
+    ($file:literal, $want:expr) => {{
+        let tally = each_case(data!($file), |c| {
+            let id = c.id();
+            let alg = hash_alg(c.g("sha"));
+            let d = digest(alg, &c.hex("msg"));
+            let r = rsa_key(c).verify_pkcs1_v15_with_policy(
+                alg,
+                &d,
+                &c.hex("sig"),
+                RsaVerifyPolicy::AcceptMissingNullParameters,
+            );
+            match c.verdict {
+                Verdict::Valid => {
+                    r.unwrap_or_else(|e| panic!("{id}: valid signature refused: {e:?}"))
+                }
+                Verdict::Acceptable => {
+                    assert!(c.has_flag("MissingNull"), "{id}");
+                    r.unwrap_or_else(|e| {
+                        panic!("{id}: MissingNull refused under the opt-in: {e:?}")
+                    });
+                }
+                Verdict::Invalid => assert!(r.is_err(), "{id}: invalid signature accepted"),
+            }
+        });
+        assert_eq!(tally, $want);
+    }};
+}
+
+#[test]
+fn rsa_pkcs1_2048_sha256_accepting_missing_null() {
+    rsa_pkcs1_file_accepting_missing_null!("rsa_signature_2048_sha256_test", t(9, 249, 1));
+}
+#[test]
+fn rsa_pkcs1_3072_sha384_accepting_missing_null() {
+    rsa_pkcs1_file_accepting_missing_null!("rsa_signature_3072_sha384_test", t(7, 135, 1));
+}
+#[test]
+fn rsa_pkcs1_4096_sha512_accepting_missing_null() {
+    rsa_pkcs1_file_accepting_missing_null!("rsa_signature_4096_sha512_test", t(7, 96, 1));
 }
 
 #[test]

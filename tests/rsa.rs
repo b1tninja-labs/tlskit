@@ -13,7 +13,7 @@ use std::fmt::Write as _;
 use std::sync::OnceLock;
 use tlskit::bignum::Uint;
 use tlskit::error::Error;
-use tlskit::rsa::{HashAlg, RsaHasher, RsaPrivateKey, RsaPublicKey};
+use tlskit::rsa::{HashAlg, RsaHasher, RsaPrivateKey, RsaPublicKey, RsaVerifyPolicy};
 
 const BAD_SIG: Error = Error::Invalid("rsa signature invalid");
 
@@ -814,4 +814,237 @@ fn fixed_length_decrypt_substitutes_the_fallback_on_every_defect() {
 fn unused_helpers_stay_referenced() {
     // keeps the shared support module's other helpers exercised in this binary
     assert_eq!(digest(HashAlg::Sha256, b"abc"), sha256(b"abc"));
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// RFC 5246 section 4.7: a DigestInfo without NULL parameters (policy `RsaVerifyPolicy`, decision D23)
+
+/// DER of a length.
+#[allow(clippy::cast_possible_truncation)]
+fn der_len(n: usize) -> Vec<u8> {
+    if n < 0x80 {
+        vec![n as u8]
+    } else if n < 0x100 {
+        vec![0x81, n as u8]
+    } else {
+        vec![0x82, (n >> 8) as u8, n as u8]
+    }
+}
+
+fn der(tag: u8, body: &[u8]) -> Vec<u8> {
+    let mut v = vec![tag];
+    v.extend(der_len(body.len()));
+    v.extend_from_slice(body);
+    v
+}
+
+/// The hash OID content octets (2.16.840.1.101.3.4.2.x for SHA-2; 1.3.14.3.2.26 for SHA-1), written out here and not
+/// taken from the crate.
+fn oid_of(alg: HashAlg) -> Vec<u8> {
+    match alg {
+        HashAlg::Sha1 => vec![0x2b, 0x0e, 0x03, 0x02, 0x1a],
+        HashAlg::Sha256 => vec![0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01],
+        HashAlg::Sha384 => vec![0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02],
+        HashAlg::Sha512 => vec![0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03],
+    }
+}
+
+/// `DigestInfo ::= SEQUENCE { AlgorithmIdentifier, OCTET STRING }`, built from scratch, with or without the NULL.
+fn digest_info(oid: &[u8], with_null: bool, d: &[u8]) -> Vec<u8> {
+    let mut alg = der(0x06, oid);
+    if with_null {
+        alg.extend([0x05, 0x00]);
+    }
+    let mut body = der(0x30, &alg);
+    body.extend(der(0x04, d));
+    der(0x30, &body)
+}
+
+/// `00 01 FF.. 00 || t`, signed with the private key without any other encoding.
+fn sign_block(k: &TestKey, t: &[u8]) -> Vec<u8> {
+    let mut em = vec![0, 1];
+    em.extend(std::iter::repeat_n(0xff, k.n.len() - t.len() - 3));
+    em.push(0);
+    em.extend_from_slice(t);
+    raw_sign(k, &em)
+}
+
+/// RFC 5246 section 4.7 ("implementations MUST accept both without parameters and with NULL parameters"): the default
+/// refuses the absent form, the opt-in accepts it for every hash, and in both modes the NULL form verifies.
+#[test]
+fn digestinfo_without_null_is_refused_by_default_and_accepted_by_the_opt_in() {
+    use tlskit::rsa::RsaVerifyPolicy::{AcceptMissingNullParameters as Accept, Strict};
+    assert_eq!(RsaVerifyPolicy::default(), Strict);
+    let k = test_key();
+    let key = public(k);
+    for alg in ALL_HASHES {
+        let d = digest(alg, b"a signed message");
+        let with_null = sign_block(k, &digest_info(&oid_of(alg), true, &d));
+        let without = sign_block(k, &digest_info(&oid_of(alg), false, &d));
+        // The crate's own signer writes the NULL form, which is the one the independent encoder produced.
+        assert_eq!(with_null, private(k).sign_pkcs1_v15(alg, &d).unwrap());
+        for policy in [Strict, Accept] {
+            assert_eq!(
+                key.verify_pkcs1_v15_with_policy(alg, &d, &with_null, policy),
+                Ok(()),
+                "{alg:?} {policy:?}: NULL form"
+            );
+        }
+        assert_eq!(
+            key.verify_pkcs1_v15_with_policy(alg, &d, &without, Strict),
+            Err(BAD_SIG),
+            "{alg:?}: absent form under the default"
+        );
+        assert_eq!(key.verify_pkcs1_v15(alg, &d, &without), Err(BAD_SIG));
+        assert_eq!(
+            key.verify_pkcs1_v15_with_policy(alg, &d, &without, Accept),
+            Ok(()),
+            "{alg:?}: absent form with the opt-in"
+        );
+        // The digest still matters.
+        let other = digest(alg, b"another message");
+        assert_eq!(
+            key.verify_pkcs1_v15_with_policy(alg, &other, &without, Accept),
+            Err(BAD_SIG)
+        );
+        // And so does the hash: the absent form of one hash does not verify as another.
+        for other_alg in ALL_HASHES {
+            if other_alg != alg {
+                let od = digest(other_alg, b"a signed message");
+                assert_eq!(
+                    key.verify_pkcs1_v15_with_policy(other_alg, &od, &without, Accept),
+                    Err(BAD_SIG),
+                    "{alg:?} signature checked as {other_alg:?}"
+                );
+            }
+        }
+    }
+}
+
+/// The opt-in admits exactly one more block. Every other defect of the DigestInfo is refused in both modes: the
+/// verifier compares whole blocks, so there is no parser to be lenient.
+#[test]
+#[allow(clippy::too_many_lines)] // one table of defects, each a few lines
+fn the_opt_in_admits_no_other_digestinfo_deviation() {
+    use tlskit::rsa::RsaVerifyPolicy::{AcceptMissingNullParameters as Accept, Strict};
+    let k = test_key();
+    let key = public(k);
+    let alg = HashAlg::Sha256;
+    let d = digest(alg, b"m");
+    let oid = oid_of(alg);
+    let good = digest_info(&oid, false, &d);
+    let mut cases: Vec<(&str, Vec<u8>)> = Vec::new();
+    // NULL with a body, a different NULL-like parameter, an empty SEQUENCE as parameters.
+    let alg_id = |params: &[u8]| {
+        let mut a = der(0x06, &oid);
+        a.extend_from_slice(params);
+        der(0x30, &[der(0x30, &a), der(0x04, &d)].concat())
+    };
+    cases.push(("NULL with one content octet", alg_id(&[0x05, 0x01, 0x00])));
+    cases.push(("empty SEQUENCE parameters", alg_id(&[0x30, 0x00])));
+    cases.push(("OCTET STRING parameters", alg_id(&[0x04, 0x00])));
+    cases.push(("two NULLs", alg_id(&[0x05, 0x00, 0x05, 0x00])));
+    // BER: non-minimal lengths in the otherwise absent form.
+    let mut ber = good.clone();
+    ber.splice(1..2, [0x81, good[1]]);
+    cases.push(("long-form outer length", ber));
+    let mut ber = good.clone();
+    ber.splice(3..4, [0x81, good[3]]);
+    cases.push(("long-form inner length", ber));
+    // Trailing data after the digest (inside and outside the outer SEQUENCE).
+    let mut t = good.clone();
+    t.push(0);
+    cases.push(("octet after the DigestInfo", t));
+    let mut t = good.clone();
+    t.extend([0x05, 0x00]);
+    t[1] += 2;
+    cases.push(("NULL after the digest, inside", t));
+    // Digest of the wrong length, a missing OCTET STRING tag.
+    cases.push(("short digest", digest_info(&oid, false, &d[..d.len() - 1])));
+    let mut t = good.clone();
+    let at = t.len() - d.len() - 2;
+    t[at] = 0x05;
+    cases.push(("digest not an OCTET STRING", t));
+    // The padding string: too short, and a zero inside it.
+    for (why, tweak) in [("short padding", 0usize), ("zero in padding", 1)] {
+        let mut em = vec![0, 1];
+        if tweak == 0 {
+            em.extend(std::iter::repeat_n(0xff, 7));
+            em.push(0);
+            em.extend_from_slice(&good);
+            em.resize(k.n.len(), 0);
+            // Too short padding with the remainder filled after: a block that is not the canonical one.
+            let sig = raw_sign(k, &em);
+            for policy in [Strict, Accept] {
+                assert_eq!(
+                    key.verify_pkcs1_v15_with_policy(alg, &d, &sig, policy),
+                    Err(BAD_SIG),
+                    "{why} {policy:?}"
+                );
+            }
+        } else {
+            em.extend(std::iter::repeat_n(0xff, k.n.len() - good.len() - 3));
+            em[10] = 0;
+            em.push(0);
+            em.extend_from_slice(&good);
+            let sig = raw_sign(k, &em);
+            for policy in [Strict, Accept] {
+                assert_eq!(
+                    key.verify_pkcs1_v15_with_policy(alg, &d, &sig, policy),
+                    Err(BAD_SIG),
+                    "{why} {policy:?}"
+                );
+            }
+        }
+    }
+    for (why, t) in cases {
+        let sig = sign_block(k, &t);
+        for policy in [Strict, Accept] {
+            assert_eq!(
+                key.verify_pkcs1_v15_with_policy(alg, &d, &sig, policy),
+                Err(BAD_SIG),
+                "{why} {policy:?}"
+            );
+        }
+    }
+    // One octet of the digest wrong, at either end: still refused under the opt-in (the whole block is compared).
+    for at in [0, d.len() / 2, d.len() - 1] {
+        let mut bad = d.clone();
+        bad[at] ^= 0x01;
+        for with_null in [false, true] {
+            let sig = sign_block(k, &digest_info(&oid, with_null, &bad));
+            assert_eq!(
+                key.verify_pkcs1_v15_with_policy(alg, &d, &sig, Accept),
+                Err(BAD_SIG),
+                "digest octet {at}, with_null {with_null}"
+            );
+        }
+    }
+    // Block type 0 / 2 headers around the absent form are no better.
+    for bt in [0u8, 2] {
+        let mut em = vec![0, bt];
+        em.extend(std::iter::repeat_n(0xff, k.n.len() - good.len() - 3));
+        em.push(0);
+        em.extend_from_slice(&good);
+        let sig = raw_sign(k, &em);
+        assert_eq!(
+            key.verify_pkcs1_v15_with_policy(alg, &d, &sig, Accept),
+            Err(BAD_SIG),
+            "block type {bt}"
+        );
+    }
+    // A signature that is not the full width, and a representative past the modulus, as before.
+    let ok = sign_block(k, &good);
+    assert_eq!(
+        key.verify_pkcs1_v15_with_policy(alg, &d, &ok[1..], Accept),
+        Err(BAD_SIG)
+    );
+    assert_eq!(
+        key.verify_pkcs1_v15_with_policy(alg, &d, &k.n, Accept),
+        Err(BAD_SIG)
+    );
+    assert_eq!(
+        key.verify_pkcs1_v15_with_policy(alg, &d, &ok, Accept),
+        Ok(())
+    );
 }

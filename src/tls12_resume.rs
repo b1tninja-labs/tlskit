@@ -223,6 +223,13 @@ pub(crate) struct ResumePlan {
     pub(super) state: Box<ResumeState>,
 }
 
+impl ResumePlan {
+    /// Whether the hello offers a cached session for resumption (a ticket-only request does not).
+    pub(crate) fn offers_session(&self) -> bool {
+        self.state.offered.is_some()
+    }
+}
+
 /// Decides what a `ClientHello` offers. `fresh_id` makes the 32-octet session id of a ticket-only offer.
 pub(crate) fn plan(
     resume: Resume12,

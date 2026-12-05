@@ -2427,7 +2427,10 @@ fn public_key_code_survives_hostile_input() {
                     &content,
                     sig,
                     version,
-                    sigverify::Policy { allow_legacy: true },
+                    sigverify::Policy {
+                        allow_legacy: true,
+                        ..Default::default()
+                    },
                 );
             });
         }
@@ -2446,7 +2449,10 @@ fn public_key_code_survives_hostile_input() {
                             &content,
                             sig,
                             version,
-                            sigverify::Policy { allow_legacy: true },
+                            sigverify::Policy {
+                                allow_legacy: true,
+                                ..Default::default()
+                            },
                         )
                     });
                     assert!(

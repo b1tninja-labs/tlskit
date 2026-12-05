@@ -56,7 +56,7 @@ engine. `ct` and `error` are used by everything. The front end `tls` sits over `
 in-memory queues; stubs until its rows land), `tests/robustness.rs` (mutation sweeps), `tests/fuzz_sweep.rs` (randomised fuzz-style sweeps), `tests/noleak.rs` (no secret in
 `Debug`, `Display` or an `Error`), `tests/rdp_needs.rs` (the M9 rows), `tests/roadmap_rows.rs`
 (`docs/notes/roadmap-rows.md`), `tests/docs_sync.rs` (this file's lists against the code), `tests/path_map_sync.rs`
-(`tests/path_map.tsv`, which test files belong to which source file; see below), `tests/compliance_sync.rs` (every `docs/compliance/*.tsv` conformance matrix against the suite) and `tests/compliance_rfc5246.rs` (the stubs of its open rows). The examples in
+(`tests/path_map.tsv`, which test files belong to which source file; see below), `tests/compliance_sync.rs` (every `docs/compliance/*.tsv` conformance matrix against the suite) and `tests/compliance_rfc5246.rs` (the stubs of its open rows), `tests/facade_options.rs` (the facade options that gate a peer class: `TLS_FALLBACK_SCSV`, the split extended main secret policy). The examples in
 `docs/usage.md` and in the module documentation are doctests: `cargo test` runs them.
 
 ## Documents
@@ -102,6 +102,7 @@ kept in step with the directory:
 - `legacy-tls.md`: the opt-in TLS 1.0 and 1.1 client, its test peer and the MD5 + SHA-1 PRF: sources read, the RFC 8996 position, decisions, the interop run and what was not built (`md5`, `tls10`, `tls10_server`, `tests/legacy_tls.rs`).
 - `groups.md`: secp521r1 and the RFC 7919 finite-field groups, what was read and the decisions (`p521`, `ecdsa::p521`, `ffdhe`, `bignum`).
 - `mutations-groups.md`: the mutation checks of the `groups.md` rules, mutant to test (`tests/ec_p521.rs`, `tests/ffdhe.rs`, `tests/wycheproof.rs`).
+- `mutations-facade-options.md`: the mutation record of the facade options (`TLS_FALLBACK_SCSV`, the split extended main secret policy), `RsaVerifyPolicy`, DTLS client authentication and the CLI opt-ins, mutant to test (`tests/facade_options.rs`, `tests/rsa.rs`, `tests/client_auth.rs`, `tlskit-cli/tests/legacy.rs`).
 - `error.md`: the alert code points and the error type (`error`).
 - `exporter.md`: keying material exporters and channel bindings (`exporter`).
 - `fuzz-sweep.md`: the randomised fuzz-style sweeps over every peer-facing parser and the mutation checks that prove they fail when a length check goes (`tests/fuzz_sweep.rs`).

@@ -43,6 +43,11 @@ pub fn spec() -> Spec {
                 help: "attempts in flight at once (default 1, at most 16)",
             },
             Flag {
+                name: "legacy-tls",
+                value: None,
+                help: "ALSO probe TLS 1.1 and TLS 1.0 (RFC 8996: MUST NOT be used; for finding out whether an old peer still speaks them)",
+            },
+            Flag {
                 name: "json",
                 value: None,
                 help: "one JSON line per candidate and a final summary on stdout",
@@ -102,7 +107,13 @@ fn vname(v: ProtocolVersion) -> &'static str {
     }
 }
 
-const GROUPS: [u16; 3] = [0x001d, 0x0017, 0x0018];
+/// The groups probed for TLS 1.2 (and for TLS 1.3, which adds the finite-field groups of RFC 7919).
+const GROUPS: [u16; 4] = [0x001d, 0x0017, 0x0018, 0x0019];
+const GROUPS_FFDHE: [u16; 5] = [0x0100, 0x0101, 0x0102, 0x0103, 0x0104];
+/// What the legacy engine can offer (it has no secp521r1).
+const GROUPS_LEGACY: [u16; 3] = [0x001d, 0x0017, 0x0018];
+/// The AES-CBC-SHA ECDHE suites of TLS 1.0 and 1.1.
+const SUITES_LEGACY: [u16; 4] = [0xc009, 0xc00a, 0xc013, 0xc014];
 const SIGS_13: [u16; 5] = [0x0403, 0x0503, 0x0804, 0x0805, 0x0806];
 const SIGS_12: [u16; 8] = [
     0x0403, 0x0503, 0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601,
@@ -122,6 +133,9 @@ fn attempt(addr: std::net::SocketAddr, sni: &str, c: &Candidate, timeout: Durati
         ems: ExtendedMainSecret::OfferedAndTolerated,
         record_versions: tlskit::record::RecordVersionPolicy::Lenient,
         post_handshake_auth: false,
+        legacy_floor: matches!(c.version, ProtocolVersion::Tls10 | ProtocolVersion::Tls11)
+            .then_some(c.version),
+        fallback_scsv: false,
     };
     let config = match settings.config() {
         Ok(c) => c,
@@ -255,10 +269,14 @@ pub fn run(args: &Args) -> i32 {
     let workers = usize::try_from(conc).unwrap_or(1);
 
     // Stage 1: versions. The first attempt also tells whether the server is reachable at all.
-    let versions = vec![
+    let mut versions = vec![
         cand("version", "TLS 1.3".into(), ProtocolVersion::Tls13),
         cand("version", "TLS 1.2".into(), ProtocolVersion::Tls12),
     ];
+    if args.flag("legacy-tls") {
+        versions.push(cand("version", "TLS 1.1".into(), ProtocolVersion::Tls11));
+        versions.push(cand("version", "TLS 1.0".into(), ProtocolVersion::Tls10));
+    }
     if TcpStream::connect_timeout(&addr, timeout).is_err() {
         out.error(&format!("cannot connect to {addr}"));
         out.event(&Json::obj(vec![
@@ -281,15 +299,20 @@ pub fn run(args: &Args) -> i32 {
         let (suites, sigs): (&[u16], &[u16]) = match v {
             ProtocolVersion::Tls13 => (&SUITES_13, &SIGS_13),
             ProtocolVersion::Tls12 => (&SUITES_12, &SIGS_12),
-            // The probe never offers TLS 1.0 or 1.1 (RFC 8996).
-            ProtocolVersion::Tls10 | ProtocolVersion::Tls11 => (&[], &[]),
+            // TLS 1.0 and 1.1 are probed only with --legacy-tls (RFC 8996); they have no `signature_algorithms`.
+            ProtocolVersion::Tls10 | ProtocolVersion::Tls11 => (&SUITES_LEGACY, &[]),
+        };
+        let groups: Vec<u16> = match v {
+            ProtocolVersion::Tls13 => GROUPS.iter().chain(&GROUPS_FFDHE).copied().collect(),
+            ProtocolVersion::Tls12 => GROUPS.to_vec(),
+            ProtocolVersion::Tls10 | ProtocolVersion::Tls11 => GROUPS_LEGACY.to_vec(),
         };
         for s in suites {
             let mut c = cand("suite", names::suite(*s), *v);
             c.suites = vec![*s];
             stage2.push(c);
         }
-        for g in GROUPS {
+        for g in groups {
             let mut c = cand("group", names::group(g), *v);
             c.groups = vec![g];
             stage2.push(c);

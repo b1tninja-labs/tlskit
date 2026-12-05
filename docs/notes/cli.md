@@ -43,6 +43,20 @@ Flags: `--sni NAME` (default HOST, not sent for an IP literal, still shown and g
 `--send-file PATH`, `--no-wait`, `--idle MS`, `--timeout SECONDS`, `--quiet`. A suite list that fits only one version
 narrows the version range when the user gave none.
 
+Opt-ins for the peers the defaults refuse (branch `facadeopts`, 2026-12-05; tests `tlskit-cli/tests/legacy.rs`):
+
+| Flag | What it does | Facade setting |
+|---|---|---|
+| `--legacy-tls 1.0\|1.1` | the floor: TLS 1.0 or 1.1 may be negotiated (RFC 8996 says they MUST NOT be used). Excludes `--min-version`; `--max-version 1.0\|1.1` is accepted only with it. A negotiated 1.0 or 1.1 is shown in the report and warned about on stderr. `--suites` replaces the whole list, so a legacy floor with a suite list needs a `TLS_ECDHE_*_WITH_AES_*_CBC_SHA` suite in it. | `ConfigBuilder::with_legacy_tls(floor)`: the CBC-SHA ECDHE suites are appended after the default ones, and the legacy extended main secret policy becomes `OfferedAndTolerated`. `--ems` still governs TLS 1.2 only. |
+| `--fallback-scsv` | `TLS_FALLBACK_SCSV` last among the suites (RFC 7507 section 4: for a retry at a lower version). A usage error unless the ceiling is TLS 1.2 or lower (`--max-version 1.2`): a hello at the highest version MUST NOT carry it. | `ConfigBuilder::fallback_scsv` |
+| `--allow-missing-digest-null` | a TLS 1.2 RSA PKCS#1 v1.5 handshake signature whose DigestInfo has no NULL hash parameters verifies (RFC 5246 section 4.7 says it MUST be accepted; the default refuses it, D23). | `RsaVerifyPolicy::AcceptMissingNullParameters` in the leaf check (`certs::verify_leaf_with`, `CliAuth::with_rsa_policy`) |
+| `--groups` | now also `secp521r1` and `ffdhe2048`, `ffdhe3072`, `ffdhe4096`, `ffdhe6144`, `ffdhe8192` (the ffdhe groups are TLS 1.3 only: with a TLS 1.2 ceiling they are refused before connecting, RFC 10015). `listen --groups` shares the parser but the CLI listener has no secrets for those groups yet, so it does not serve them. | `ConfigBuilder::groups` |
+| `probe --legacy-tls` | also probes TLS 1.1 and 1.0, with their four CBC-SHA ECDHE suites and the x25519, secp256r1, secp384r1 groups (no signature schemes: those versions have none). `probe` now also tries secp521r1 for TLS 1.2 and 1.3 and the ffdhe groups for TLS 1.3. | |
+
+`inspect` already named every version and group in `names` (`TLS 1.0`, `TLS 1.1`, `secp521r1`, `ffdhe2048` to `ffdhe8192`); a test now pins that for a
+hello that offers them. `connect` against an in-process TLS 1.0/1.1 server (the core crate's `tls10_server`) and against a TLS 1.2 server whose RSA signer
+writes the DigestInfo without NULL is in the tests; no third-party peer was run for these flags.
+
 Data: `--send`, `--send-file`, or stdin when it is not a terminal (nothing is read from a terminal, so there is no
 interactive mode). After sending, the tool waits for the first reply up to `--timeout`, then for more until `--idle`
 milliseconds of silence, or until the peer's `close_notify`; then it sends `close_notify` itself. It does **not**
@@ -137,8 +151,8 @@ first datagram), echoes or answers `--reply`, and exits.
 ### `probe`
 
 One handshake attempt per candidate, each offering only that candidate, `--timeout` each (default 5 s), `--concurrency 1`
-by default (at most 16, threads). Stage 1 offers TLS 1.3 and TLS 1.2 alone; for every accepted version stage 2 offers each
-suite, each group and each signature scheme alone. EMS is "offered and tolerated" and record versions lenient so a quirk does
+by default (at most 16, threads). Stage 1 offers TLS 1.3 and TLS 1.2 alone (and TLS 1.1 and 1.0 with `--legacy-tls`); for every accepted version stage 2 offers each
+suite, each group (secp521r1 from TLS 1.2 on, the ffdhe groups for TLS 1.3 only) and each signature scheme (none for TLS 1.0 and 1.1) alone. EMS is "offered and tolerated" and record versions lenient so a quirk does
 not read as a refusal. No certificate is validated. Exit 0 if some version completed, 1 if none, 4 if the server cannot be
 reached. "rejected" is a fatal alert or a close; "failed" a local or protocol error; "timeout" no answer.
 

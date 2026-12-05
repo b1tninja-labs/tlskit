@@ -18,7 +18,7 @@ mod common;
 use common::{TestHasher, sha1, sha256, sha384, sha512};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use tlskit::ecdsa::{p256 as e256, p384 as e384};
-use tlskit::rsa::{HashAlg, RsaPrivateKey, RsaPublicKey};
+use tlskit::rsa::{HashAlg, RsaPrivateKey, RsaPublicKey, RsaVerifyPolicy};
 use tlskit::{p256, p384};
 
 macro_rules! data {
@@ -271,6 +271,25 @@ fn rsa_pkcs1_run(src: (&str, &str), expect: usize) {
     });
 }
 
+/// The same files under `RsaVerifyPolicy::AcceptMissingNullParameters`: the `acceptable` MissingNull case verifies.
+fn rsa_pkcs1_run_accepting_missing_null(src: (&str, &str), expect: usize) {
+    each(src, expect, |g, c| {
+        let key =
+            RsaPublicKey::from_be_bytes(&g.h("n"), &g.h("e")).map_err(|e| format!("key: {e:?}"))?;
+        let alg = alg_of(g.s("sha"));
+        let d = digest_of(alg, &c.h("msg"));
+        let ok = key
+            .verify_pkcs1_v15_with_policy(
+                alg,
+                &d,
+                &c.h("sig"),
+                RsaVerifyPolicy::AcceptMissingNullParameters,
+            )
+            .is_ok();
+        judge(c, ok, Some(true))
+    });
+}
+
 fn rsa_pss_run(src: (&str, &str), expect: usize) {
     each(src, expect, |g, c| {
         let key =
@@ -292,6 +311,14 @@ fn ecdsa_p384_sha512_der() {
 #[test]
 fn rsa_pkcs1_v15_2048_sha384() {
     rsa_pkcs1_run(data!("rsa_signature_2048_sha384_test"), 258);
+}
+#[test]
+fn rsa_pkcs1_v15_2048_sha384_accepting_missing_null() {
+    rsa_pkcs1_run_accepting_missing_null(data!("rsa_signature_2048_sha384_test"), 258);
+}
+#[test]
+fn rsa_pkcs1_v15_4096_sha256_accepting_missing_null() {
+    rsa_pkcs1_run_accepting_missing_null(data!("rsa_signature_4096_sha256_test"), 258);
 }
 #[test]
 fn rsa_pkcs1_v15_4096_sha256() {

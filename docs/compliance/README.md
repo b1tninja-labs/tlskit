@@ -278,8 +278,8 @@ write (alignment before key changes, no empty Handshake or Alert record, one ale
 `rfc_read view=normative` over sections 1 to 9 and 11 and Appendices B to F, and the plain text of 9.2, B.3.1.3, B.3.1.4 and
 Appendix D and E. The normative view prints only paragraphs that contain a BCP 14 keyword, so a rule stated without one (a
 structure's bounds, a figure) has no row. `docs/notes/compliance-rfc9846.md` lists what was read, the mutations and what was not.
-| `rfc5246.tsv` | 131 | 77 | 8 | 11 | 34 | 1 |
-| `rfc5246-updates.tsv` | 196 | 104 | 6 | 10 | 67 | 9 |
+| `rfc5246.tsv` | 131 | 77 | 8 | 10 | 34 | 2 |
+| `rfc5246-updates.tsv` | 196 | 105 | 5 | 10 | 67 | 9 |
 
 The summary lines above are checked by `tests/compliance_sync.rs`. Read them with care: `na` is mostly the SSL 2.0, finite-field,
 renegotiation, client-authentication-extension and certificate-content rows (`D8`: the core parses no X.509, the caller's
@@ -299,12 +299,12 @@ covers a rule, the row is `partial` and says so (6.1-26, 6.2.3.2-10).
 
 * **RFC 7507 was not implemented.** The server had no `TLS_FALLBACK_SCSV` check and the client could not send the value.
   Built: the server (a TLS 1.3 capable server refuses the value in a hello that does not also offer 1.3, with
-  `inappropriate_fallback`) and `tls12::Config::fallback_scsv`. The `tls` facade has no option yet (backlog B5).
+  `inappropriate_fallback`) and `tls12::Config::fallback_scsv`. The `tls` facade option followed (`tls::ConfigBuilder::fallback_scsv`, backlog B5, built 2026-12-05).
 * **RFC 7919 section 4** asks for `insufficient_security` when a client lists a finite-field group and no suite is
   acceptable; the server sent `handshake_failure`. Fixed.
 * **RFC 5246 section 4.7** says an implementation MUST accept a PKCS#1 v1.5 DigestInfo without NULL parameters; the RSA
   verifier refuses it on purpose (Wycheproof `MissingNull`, `docs/notes/wycheproof.md`). That is a documented policy
-  without a decision number; it is open row B6.
+  without a decision number; since 2026-12-05 the opt-in `RsaVerifyPolicy::AcceptMissingNullParameters` complies and the default stays strict (D23, row `deviation`, backlog B6).
 * **RFC 5288 section 4 against RFC 5246 appendix E.1:** a GCM suite below TLS 1.2 is `illegal_parameter` in the first and
   `protocol_version` in the second; the client sends `protocol_version`. Owner decision B7.
 * **The default HelloRequest policy** answers a `no_renegotiation` warning even in the middle of a handshake, where
@@ -313,7 +313,7 @@ covers a rule, the row is `partial` and says so (6.1-26, 6.2.3.2-10).
 
 ## Owner decisions needed (rows marked `OWNER DECISION NEEDED` in a note)
 
-* B6: accept a DigestInfo without NULL (RFC 5246 4.7). A relaxation of a verifier; strict DER of both forms only.
+* B6: make accepting a DigestInfo without NULL (RFC 5246 4.7) the default. The opt-in exists; the default stays strict (a relaxation of a verifier; both canonical DER forms only, whole-block comparison).
 * B7: the alert for a GCM suite chosen below TLS 1.2 (RFC 5288 section 4 or RFC 5246 appendix E.1).
 * B8: ratify as a deviation the opt-in legacy resumption that omits `extended_master_secret` from its ClientHello
   (RFC 7627 5.3: MUST send it; it also says a server MUST NOT resume without it when the hello has it).
@@ -326,8 +326,8 @@ covers a rule, the row is `partial` and says so (6.1-26, 6.2.3.2-10).
 | B2 | The same, server role: send CertificateRequest, hand the chain and CertificateVerify to the Authenticator | 7.4.6-2b | M, 2 days after B1 |
 | B3 | `max_fragment_length` negotiation (the record layer already has `set_max_fragment`) | U6066-4-* | S, 1 day |
 | B4 | `status_request` client side: the extension, the CertificateStatus codec, a hook to the Authenticator (no OCSP parsing in the core) | U6066-8-2, -9, -17 | M, 2 days |
-| B5 | `TLS_FALLBACK_SCSV` option on the `tls` facade (its ClientHello is built outside `tls12`) | U7507-4-2 | S, half a day |
-| B6 | DigestInfo without NULL, if the owner says yes | 4.7-5b | S, half a day, plus a decision |
+| B5 | `TLS_FALLBACK_SCSV` option on the `tls` facade (its ClientHello is built outside `tls12`): **built 2026-12-05**, row `ok` | U7507-4-2 | built |
+| B6 | DigestInfo without NULL: the opt-in is **built 2026-12-05** (`RsaVerifyPolicy::AcceptMissingNullParameters`); flipping the default is the owner's decision | 4.7-5b | built; decision pending |
 | B9 | RFC 7685 padding extension on the client (a MAY; only if a peer needs a longer hello) | U7685-3-1, -5 | S, hours |
 | B10 | The receiver's sequence wrap as an integration test (needs a public way to move the receiver's counter, as the sender has) | 6.1-26 | S |
 | B11 | CBC padding and MAC work equalised and measured on the target (Lucky13 class); stays `partial` until the ignored measurements run in CI | 6.2.3.2-10 | M, owner's assurance level (D6) |

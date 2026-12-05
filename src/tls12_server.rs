@@ -652,6 +652,14 @@ impl ServerHandshake {
         &self.client_chain
     }
 
+    /// True while the client presented a certificate and its `CertificateVerify` is the next handshake message
+    /// (after the `ClientKeyExchange`). A datagram transport uses it to hold a `ChangeCipherSpec` that overtook the
+    /// `CertificateVerify`.
+    #[must_use]
+    pub const fn expects_certificate_verify(&self) -> bool {
+        matches!(self.state, State::WaitCertificateVerify)
+    }
+
     /// True once the client's Certificate and `CertificateVerify` were accepted by the Authenticator.
     #[must_use]
     pub const fn client_authenticated(&self) -> bool {

@@ -9,6 +9,7 @@ use tlskit::auth::{Authenticator, ProtocolVersion};
 use tlskit::resume::{
     KdfHash, MemorySessionStore, Policy12, Secret, Session12, SessionStore, Ticket12, Ticket13,
 };
+use tlskit::rsa::RsaVerifyPolicy;
 use tlskit::tls;
 use tlskit::tls13;
 use tlskit_io::clock::MonotonicClock;
@@ -41,6 +42,7 @@ pub fn spec() -> Spec {
         Flag { name: "session-file", value: Some("PATH"), help: "resume from, and store the new ticket in, this file (TLS 1.3 unless --max-version 1.2)" },
         Flag { name: "cert", value: Some("PEM"), help: "client certificate chain, leaf first (PEM), sent when the server requests one; needs --key" },
         Flag { name: "key", value: Some("PEM"), help: "private key of the client certificate (PKCS#8, PKCS#1 or SEC1 PEM, unencrypted); needs --cert" },
+        Flag { name: "allow-missing-digest-null", value: None, help: "accept a TLS 1.2 RSA PKCS#1 v1.5 signature whose DigestInfo has no NULL hash parameters, as RFC 5246 section 4.7 asks (the default refuses it)" },
         Flag { name: "post-handshake-auth", value: None, help: "offer TLS 1.3 post-handshake authentication, so that the server may ask for the client certificate after the handshake" },
         Flag { name: "keylog", value: Some("PATH"), help: "append the traffic secrets in NSS key-log format (a packet analyser reads it); the only place secrets are written" },
     ]);
@@ -236,6 +238,11 @@ fn run_inner(args: &Args, out: &Out, extra: &mut Vec<(&'static str, Json)>) -> R
     extra.push(("peer", Json::str(addr.to_string())));
 
     let (auth, rec) = CliAuth::new(trust.clone());
+    let auth = auth.with_rsa_policy(if args.flag("allow-missing-digest-null") {
+        RsaVerifyPolicy::AcceptMissingNullParameters
+    } else {
+        RsaVerifyPolicy::Strict
+    });
     let mut ctx = Ctx {
         out,
         rec,
@@ -384,6 +391,15 @@ fn report<E: View>(ctx: &mut Ctx<'_>, e: &E, hs_ms: f64) {
     ctx.out.info(&format!("  handshake    {hs_ms:.1} ms"));
     ctx.out
         .info(&format!("  version      {}", version.unwrap_or("?")));
+    if matches!(
+        e.version(),
+        Some(ProtocolVersion::Tls10 | ProtocolVersion::Tls11)
+    ) {
+        ctx.out.warn(&format!(
+            "{} was negotiated: RFC 8996 says it MUST NOT be used (--legacy-tls is for peers that cannot do better)",
+            version.unwrap_or("?")
+        ));
+    }
     ctx.out.info(&format!(
         "  suite        {}",
         suite.map_or_else(|| "?".to_owned(), names::suite)
