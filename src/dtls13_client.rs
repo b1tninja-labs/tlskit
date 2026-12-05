@@ -30,7 +30,7 @@ use crate::auth::{Authenticator, ProtocolVersion, ServerAuth, SignatureScheme, V
 use crate::ct;
 use crate::dtls_frag::{Limits, Message};
 use crate::dtls_timer;
-use crate::dtls13_flight::{self, Kind, Link, LinkConfig, Received};
+use crate::dtls13_flight::{self, Kind, Link, LinkConfig};
 use crate::dtls13_handshake::{
     Conn, DTLS13_VERSION, HT_CERTIFICATE, HT_CERTIFICATE_REQUEST, HT_CERTIFICATE_VERIFY,
     HT_CLIENT_HELLO, HT_ENCRYPTED_EXTENSIONS, HT_FINISHED, HT_SERVER_HELLO, LEGACY_VERSION, Phase,
@@ -186,6 +186,7 @@ impl<A: Authenticator> Client<A> {
         let mut conn = Conn::new(link, true);
         conn.plaintext_alerts = true;
         conn.link.ack_without_keys = true;
+        conn.link.hellos_expected = true;
         let random: [u8; 32] = draw(rng.as_mut())?;
         let mut c = Self {
             conn,
@@ -460,6 +461,7 @@ impl<A: Authenticator> Client<A> {
     /// not an error: it is [`Event::Closed`].
     pub fn handle_datagram(&mut self, now_ms: u64, datagram: &[u8]) -> Result<()> {
         if self.is_closed() {
+            self.conn.repeat_alert();
             return Ok(());
         }
         match self.process(now_ms, datagram) {
@@ -472,20 +474,28 @@ impl<A: Authenticator> Client<A> {
     }
 
     fn process(&mut self, now: u64, datagram: &[u8]) -> Result<()> {
-        let got: Received = self.conn.link.receive(now, datagram)?;
-        let duplicate = got.duplicate;
-        let mut handshake_seen = duplicate;
-        for item in got.items {
-            if matches!(item, dtls13_flight::Rx::Handshake { .. }) {
-                handshake_seen = true;
-            }
-            if let Some((msg, epoch)) = self.conn.dispatch(now, item)? {
-                self.on_message(now, &msg, epoch)?;
-            }
-            if self.is_closed() {
-                return Ok(());
+        self.conn.link.begin_datagram(datagram.len());
+        let mut duplicate = false;
+        let mut handshake_seen = false;
+        let mut rest = datagram;
+        while !rest.is_empty() {
+            let (got, used) = self.conn.link.receive_record(now, rest)?;
+            rest = &rest[used..];
+            duplicate |= got.duplicate;
+            handshake_seen |= got.duplicate;
+            for item in got.items {
+                if matches!(item, dtls13_flight::Rx::Handshake { .. }) {
+                    handshake_seen = true;
+                }
+                if let Some((msg, epoch)) = self.conn.dispatch(now, item)? {
+                    self.on_message(now, &msg, epoch)?;
+                }
+                if self.is_closed() {
+                    return Ok(());
+                }
             }
         }
+        self.conn.link.end_datagram(now);
         if self.conn.phase == Phase::Established
             && handshake_seen
             && self.conn.link.pending_acks() > 0
@@ -633,6 +643,7 @@ impl<A: Authenticator> Client<A> {
         self.conn.link.install_rx(2, suite, s_hs.as_bytes())?;
         self.conn.link.active_tx = 2;
         self.conn.plaintext_alerts = false;
+        self.conn.link.hellos_expected = false;
         self.conn.link.implicit_ack_main(now);
         self.schedule = Some(sched);
         self.c_hs = Some(c_hs);

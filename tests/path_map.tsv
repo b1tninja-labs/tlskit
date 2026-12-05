@@ -66,7 +66,7 @@ src/tls13_client.rs	=tls13
 src/tls13_keys.rs	=tls13,tls13_server,tls13_server_resume
 src/tls13_msg.rs	=tls13,tls13_server,tls13_server_resume
 src/tls13_resume.rs	=tls13
-src/tls13_server.rs	apigaps,client_auth,noleak,send
+src/tls13_server.rs	apigaps,client_auth,dtls13,noleak,send
 src/tls13_server_resume.rs	audit_tls12,audit_tls13,client_auth,compliance_rfc9846,facade_resume,loopback,noleak,psk_early,review12,review13,send
 src/weier.rs	=ecdsa,p256,p384,p521
 src/wire.rs	apigaps,audit_dtls,audit_tls12,auth,client_auth,compliance_dtls12,dtls,dtls_server,exporter,facade_resume,fuzz_sweep,groups,loopback,noleak,rdp_needs,record_version,resume,review13,review_dtls,robustness,robustness_servers,send,tls12,tls12_cbc,tls12_resume,tls12_server,tls_facade,wire

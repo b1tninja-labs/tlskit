@@ -521,7 +521,14 @@ pub(crate) struct Conn {
     pub(crate) peer_alert: Option<Alert>,
     /// The main flight was acknowledged (explicitly or by the peer's response).
     pub(crate) main_done: bool,
+    /// The fatal alert this side sent when it failed, repeated when the offending record arrives again.
+    failed: Option<Alert>,
+    repeats: u8,
 }
+
+/// How many times a fatal alert is sent again when a datagram arrives after the association failed (RFC 9147 section
+/// 5.10 paragraph 1: a new alert for a repeated offending record, and an end to a peer that persists).
+const MAX_ALERT_REPEATS: u8 = 4;
 
 /// How many application data records that arrive before the peer's Finished are held (RFC 9147 section 5.8.1
 /// paragraph 10: discard or buffer).
@@ -545,6 +552,18 @@ impl Conn {
             early: VecDeque::new(),
             peer_alert: None,
             main_done: false,
+            failed: None,
+            repeats: MAX_ALERT_REPEATS,
+        }
+    }
+
+    /// A datagram arrived after this side ended the association with a fatal alert: send the alert again, a few times.
+    pub(crate) fn repeat_alert(&mut self) {
+        if let Some(a) = self.failed {
+            if self.repeats > 0 {
+                self.repeats -= 1;
+                self.link.send_alert(a, true);
+            }
         }
     }
 
@@ -561,7 +580,9 @@ impl Conn {
     /// Ends the association with a fatal alert for `e`; returns the error to hand to the caller.
     pub(crate) fn fail(&mut self, e: Error) -> Error {
         if !self.is_closed() {
-            self.link.send_alert(alert_for(&e), true);
+            let a = alert_for(&e);
+            self.link.send_alert(a, true);
+            self.failed = Some(a);
         }
         self.phase = Phase::Dead;
         self.link.clear();
@@ -819,5 +840,65 @@ impl Conn {
         self.link.clear();
         self.phase = Phase::Closing;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dtls_frag::Limits;
+    use crate::dtls13::MAX_SENDER_EPOCH;
+    use crate::dtls13_flight::LinkConfig;
+
+    fn established() -> Conn {
+        let link = Link::new(LinkConfig {
+            pmtu: 1200,
+            min_pmtu: 512,
+            timer: crate::dtls_timer::Config::default(),
+            reassembly: Limits::default(),
+        })
+        .unwrap();
+        let mut c = Conn::new(link, true);
+        c.suite = Some(Tls13Suite::Aes128GcmSha256);
+        c.install_application(Secret::from_slice(&[1; 32]), Secret::from_slice(&[2; 32]))
+            .unwrap();
+        c.phase = Phase::Established;
+        c.link.handshake_over = true;
+        c.link.active_tx = 3;
+        c
+    }
+
+    /// RFC 9147 section 8 paragraph 6 (and erratum 8050): a sender never lets its epoch pass 2^48-1, and ignores
+    /// `update_requested` rather than send a `KeyUpdate` that would; the receiving side does not enforce the limit.
+    #[test]
+    fn a_key_update_at_the_epoch_limit_is_refused_and_update_requested_ignored() {
+        let suite = Tls13Suite::Aes128GcmSha256;
+        // At the last epoch: no KeyUpdate of ours, and a received update_requested is ignored.
+        let mut c = established();
+        c.link
+            .install_tx(MAX_SENDER_EPOCH, suite, &[3; 32])
+            .unwrap();
+        c.link.active_tx = MAX_SENDER_EPOCH;
+        assert!(matches!(c.key_update(0, false), Err(Error::TooLong(_))));
+        assert!(!c.link.has_flight(Kind::KeyUpdate));
+        let ku = Message {
+            msg_type: HT_KEY_UPDATE,
+            message_seq: 0,
+            body: alloc::vec![1],
+        };
+        c.on_post_handshake(0, &ku, 3).unwrap();
+        assert!(
+            !c.link.has_flight(Kind::KeyUpdate),
+            "update_requested ignored"
+        );
+        assert_eq!(c.rx_epoch, 4, "the receive side still follows the peer");
+        // One epoch below the limit: allowed, and update_requested is honoured.
+        let mut c = established();
+        c.link
+            .install_tx(MAX_SENDER_EPOCH - 1, suite, &[3; 32])
+            .unwrap();
+        c.link.active_tx = MAX_SENDER_EPOCH - 1;
+        c.on_post_handshake(0, &ku, 3).unwrap();
+        assert!(c.link.has_flight(Kind::KeyUpdate));
     }
 }

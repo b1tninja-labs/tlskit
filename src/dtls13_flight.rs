@@ -147,8 +147,6 @@ pub(crate) struct Received {
     pub(crate) items: Vec<Rx>,
     /// A record repeated a handshake fragment of a message already delivered: the peer retransmitted.
     pub(crate) duplicate: bool,
-    /// Records that could not be deprotected for lack of keys (an epoch not started).
-    pub(crate) no_keys: usize,
 }
 
 /// Limits and timers of the layer.
@@ -160,6 +158,7 @@ pub(crate) struct LinkConfig {
     pub(crate) reassembly: Limits,
 }
 
+#[allow(clippy::struct_excessive_bools)] // independent protocol flags
 pub(crate) struct Link {
     pub(crate) tx: Dtls13Sender,
     pub(crate) rx: Dtls13Receiver,
@@ -189,6 +188,15 @@ pub(crate) struct Link {
     pub(crate) rx_seen: u64,
     retire_tx: Option<u64>,
     last_nokey_ack: Option<u64>,
+    amp_limited: bool,
+    rx_bytes: u64,
+    tx_bytes: u64,
+    dg_disruption: bool,
+    dg_new_flight: bool,
+    dg_no_keys: usize,
+    /// Whether a plaintext hello is a message this side waits for (a client before the ServerHello): any other is
+    /// an unauthenticated forgery or a stale repeat and is dropped, never a reason to end the association.
+    pub(crate) hellos_expected: bool,
 }
 
 fn overhead(epoch: u64) -> usize {
@@ -230,6 +238,13 @@ impl Link {
             rx_seen: 0,
             retire_tx: None,
             last_nokey_ack: None,
+            amp_limited: false,
+            rx_bytes: 0,
+            tx_bytes: 0,
+            dg_disruption: false,
+            dg_new_flight: false,
+            dg_no_keys: 0,
+            hellos_expected: false,
         })
     }
 
@@ -416,6 +431,7 @@ impl Link {
         let mut dg = Datagram::new();
         let mut visited = 0usize;
         let mut next_cursor = start;
+        let mut blocked = false;
         'outer: while visited < n {
             let idx = (start + visited) % n;
             let (mi, s, e) = pending[idx];
@@ -429,12 +445,17 @@ impl Link {
                     next_cursor = idx;
                     break 'outer;
                 }
-                let mut room = self.pmtu.saturating_sub(dg.len());
+                let mut room = self.datagram_cap().saturating_sub(dg.len());
                 if room < overhead(epoch) + HEADER_LEN + 1 {
-                    if !dg.is_empty() {
-                        self.out.push_back(core::mem::take(&mut dg).into_vec());
+                    if !dg.is_empty() && !self.try_out(core::mem::take(&mut dg).into_vec()) {
+                        blocked = true;
+                        break 'outer;
                     }
-                    room = self.pmtu;
+                    room = self.datagram_cap();
+                    if room < overhead(epoch) + HEADER_LEN + 1 {
+                        blocked = true;
+                        break 'outer;
+                    }
                 }
                 let take = (e - at).min(room - overhead(epoch) - HEADER_LEN);
                 let len = u32::try_from(self.flights[i].msgs[mi].body.len())
@@ -479,13 +500,47 @@ impl Link {
             visited += 1;
             next_cursor = (start + visited) % n;
         }
-        if !dg.is_empty() {
-            self.out.push_back(dg.into_vec());
+        if !blocked && !dg.is_empty() && !self.try_out(dg.into_vec()) {
+            blocked = true;
         }
         let f = &mut self.flights[i];
-        f.cursor = if visited >= n { 0 } else { next_cursor };
+        f.cursor = if blocked || visited >= n {
+            0
+        } else {
+            next_cursor
+        };
         f.deadline = Some(now + f.interval);
         Ok(())
+    }
+
+    /// The largest datagram that may be queued now: the path size, or what the amplification limit still allows.
+    fn datagram_cap(&self) -> usize {
+        if self.amp_limited {
+            let left = (3 * self.rx_bytes).saturating_sub(self.tx_bytes);
+            self.pmtu.min(usize::try_from(left).unwrap_or(usize::MAX))
+        } else {
+            self.pmtu
+        }
+    }
+
+    /// Queues a flight datagram unless the amplification limit forbids it (RFC 9147 section 5.1 paragraph 14: before
+    /// the client's address is validated, send at most three times what it sent).
+    fn try_out(&mut self, d: Vec<u8>) -> bool {
+        let len = d.len() as u64;
+        if self.amp_limited && self.tx_bytes + len > 3 * self.rx_bytes {
+            return false;
+        }
+        self.tx_bytes += len;
+        self.out.push_back(d);
+        true
+    }
+
+    /// Turns the three-times limit of section 5.1 on or off (a server before the client's address is validated).
+    pub(crate) fn set_amplification_limit(&mut self, on: bool, received_so_far: u64) {
+        if on {
+            self.rx_bytes += received_so_far;
+        }
+        self.amp_limited = on;
     }
 
     /// When the layer next needs [`Link::handle_timeout`].
@@ -641,26 +696,39 @@ impl Link {
         self.closed_at = Some((epoch, seq));
     }
 
-    /// Reads one datagram.
+    /// Starts reading a datagram of `len` octets. Its records are read one at a time with [`Link::receive_record`], so
+    /// that keys a record installs (the ServerHello) serve the records after it in the same datagram; the datagram is
+    /// closed with [`Link::end_datagram`].
+    pub(crate) fn begin_datagram(&mut self, len: usize) {
+        self.rx_bytes += len as u64;
+        self.dg_disruption = false;
+        self.dg_new_flight = false;
+        self.dg_no_keys = 0;
+    }
+
+    /// Reads the first record of `rest`. Returns what it carried and how many octets it took (all of `rest` when it
+    /// cannot be framed).
     ///
     /// # Errors
     ///
     /// An `Error::Alert` for a fault in an authenticated record (a handshake record that does not parse, fragments
     /// that contradict each other, an `ACK` naming an epoch above its own, a hello in a protected record, the
     /// forgery limit). Invalid records are dropped without an error (section 4.5.2).
-    pub(crate) fn receive(&mut self, now: u64, datagram: &[u8]) -> Result<Received> {
-        let out = self.rx.open_datagram(datagram);
+    pub(crate) fn receive_record(&mut self, now: u64, rest: &[u8]) -> Result<(Received, usize)> {
         let mut got = Received::default();
+        let used = match crate::dtls13::parse_record(rest, 0) {
+            Ok((_, used)) => used,
+            Err(_) => rest.len(),
+        };
+        let out = self.rx.open_datagram(&rest[..used]);
         for d in &out.discarded {
             if *d == Discard13::NoCipherState {
-                got.no_keys += 1;
+                self.dg_no_keys += 1;
             }
         }
         if out.close_required {
             return Err(Error::Alert(Alert::BadRecordMac));
         }
-        let mut disruption = false;
-        let mut new_flight_records = false;
         for rec in out.records {
             if self
                 .closed_at
@@ -673,8 +741,10 @@ impl Link {
             }
             match rec.content_type {
                 ContentType13::Handshake => {
-                    new_flight_records = true;
+                    self.dg_new_flight = true;
+                    let mut disruption = false;
                     self.on_handshake(&rec, &mut got, &mut disruption)?;
+                    self.dg_disruption |= disruption;
                 }
                 ContentType13::Ack => self.on_ack(now, &rec)?,
                 ContentType13::ApplicationData => {
@@ -694,12 +764,18 @@ impl Link {
                 }
             }
         }
-        if disruption {
+        Ok((got, used))
+    }
+
+    /// Ends a datagram: decides whether an `ACK` is due now (a disruption, or records that could not be read for lack
+    /// of keys) or after a quarter of the retransmit timer (section 7.1 paragraph 2).
+    pub(crate) fn end_datagram(&mut self, now: u64) {
+        if self.dg_disruption {
             self.ack_flag = true;
-        } else if new_flight_records && !self.handshake_over && self.ack_due.is_none() {
+        } else if self.dg_new_flight && !self.handshake_over && self.ack_due.is_none() {
             self.ack_due = Some(now + self.base_interval / 4);
         }
-        if got.no_keys > 0
+        if self.dg_no_keys > 0
             && self.ack_without_keys
             && self
                 .last_nokey_ack
@@ -708,7 +784,6 @@ impl Link {
             self.last_nokey_ack = Some(now);
             self.ack_flag = true;
         }
-        Ok(got)
     }
 
     fn on_handshake(
@@ -726,12 +801,20 @@ impl Link {
         let mut ackable = !frags.is_empty();
         for f in &frags {
             let hello = matches!(f.msg_type, CLIENT_HELLO | SERVER_HELLO);
-            if hello == protected {
+            if hello == protected || (hello && !self.hellos_expected) {
                 // A hello is never protected and nothing else is plaintext.
                 if protected {
                     return Err(Error::Alert(Alert::UnexpectedMessage));
                 }
                 ackable = false;
+                if hello
+                    && !protected
+                    && usize::from(f.message_seq.wrapping_sub(self.reasm.next_receive_seq()))
+                        >= 0x8000
+                {
+                    // A repeat of a hello already read: the peer is retransmitting (section 5.8.1 paragraph 7).
+                    got.duplicate = true;
+                }
                 continue;
             }
             let before = self.reasm.next_receive_seq();
@@ -813,7 +896,8 @@ impl Link {
                 Ok(())
             };
         }
-        let mut partial: Vec<usize> = Vec::new();
+        // Flights an ACK touched, and whether it told them something new.
+        let mut partial: Vec<(usize, bool)> = Vec::new();
         for &(e, s) in &numbers {
             for (fi, f) in self.flights.iter_mut().enumerate() {
                 let hits: Vec<(usize, usize, usize)> = f
@@ -824,10 +908,13 @@ impl Link {
                     .collect();
                 for (mi, from, to) in hits {
                     let m = &mut f.msgs[mi];
-                    m.acked = merge(&m.acked, from, to);
+                    let merged = merge(&m.acked, from, to);
+                    let new = merged != m.acked;
+                    m.acked = merged;
                     f.any_acked = true;
-                    if !partial.contains(&fi) {
-                        partial.push(fi);
+                    match partial.iter_mut().find(|p| p.0 == fi) {
+                        Some(p) => p.1 |= new,
+                        None => partial.push((fi, new)),
                     }
                 }
             }
@@ -844,24 +931,27 @@ impl Link {
             self.sample_rtt(&f, now);
             let seq = f.msgs.first().map_or(0, |m| m.seq);
             self.completed.push_back((f.kind, seq));
-            partial.retain(|&p| p != fi);
+            partial.retain(|p| p.0 != fi);
             for p in &mut partial {
-                if *p > fi {
-                    *p -= 1;
+                if p.0 > fi {
+                    p.0 -= 1;
                 }
             }
         }
-        // Any ACK, even an empty one, is a sign of a live peer that lacks something: resend (rate limited).
+        // An ACK that named something new for a flight is progress: send what is still missing at once. One that
+        // names nothing new (an empty ACK, a repeat) is a sign of a live peer that lacks something; it is answered
+        // at most once per `dup_min_interval_ms`, so that a stream of ACKs cannot be used to make the sender flood.
         let min = self.cfg.timer.dup_min_interval_ms;
-        let targets: Vec<usize> = if numbers.is_empty() {
-            (0..self.flights.len()).collect()
+        let targets: Vec<(usize, bool)> = if numbers.is_empty() {
+            (0..self.flights.len()).map(|i| (i, false)).collect()
         } else {
             partial
         };
-        for fi in targets {
-            if self.flights[fi]
-                .last_ack_emit
-                .is_some_and(|t| now < t.saturating_add(min))
+        for (fi, progress) in targets {
+            if !progress
+                && self.flights[fi]
+                    .last_ack_emit
+                    .is_some_and(|t| now < t.saturating_add(min))
             {
                 continue;
             }

@@ -68,6 +68,7 @@ const HELLO_BUFFER: usize = 1 << 14;
 const COOKIE_VERSION: u8 = 1;
 
 /// What the server is and how it behaves.
+#[derive(Clone)]
 pub struct Config {
     /// The suites the server accepts, most preferred first (the server's preference decides).
     pub cipher_suites: Vec<CipherSuite>,
@@ -160,6 +161,7 @@ pub struct Server<S: Signer> {
     transcript: TranscriptBuf,
     expected_finished: Vec<u8>,
     hold_until: Option<u64>,
+    start_bytes: u64,
     sni: Option<String>,
     group: Option<NamedGroup>,
     alpn: Option<Vec<u8>>,
@@ -217,6 +219,7 @@ impl<S: Signer> Server<S> {
             transcript: TranscriptBuf::new(),
             expected_finished: Vec::new(),
             hold_until: None,
+            start_bytes: 0,
             sni: None,
             group: None,
             alpn: None,
@@ -348,6 +351,7 @@ impl<S: Signer> Server<S> {
     /// from the client as `Error::Alert` with [`Event::Alert`] queued.
     pub fn handle_datagram(&mut self, now_ms: u64, datagram: &[u8]) -> Result<()> {
         if self.is_closed() {
+            self.conn.repeat_alert();
             return Ok(());
         }
         let r = if self.st == St::Start {
@@ -366,6 +370,7 @@ impl<S: Signer> Server<S> {
 
     /// The stateless phase: epoch-0 ClientHello fragments only.
     fn start(&mut self, now: u64, datagram: &[u8]) -> Result<()> {
+        self.start_bytes = self.start_bytes.saturating_add(datagram.len() as u64);
         for rec in split_datagram(datagram, 0) {
             let Ok(Record13::Plaintext(p)) = rec else {
                 continue;
@@ -565,6 +570,11 @@ impl<S: Signer> Server<S> {
             }
             self.transcript.set_hash(alg);
             self.transcript.push(&ch);
+            // No cookie exchange: the address is unproven, so at most three times what the client sent goes out
+            // until its Finished verifies (section 5.1 paragraph 14).
+            self.conn
+                .link
+                .set_amplification_limit(true, self.start_bytes);
             return self.accept_hello(now, 0, &view, &choice);
         };
 
@@ -697,20 +707,28 @@ impl<S: Signer> Server<S> {
     }
 
     fn process(&mut self, now: u64, datagram: &[u8]) -> Result<()> {
-        let got = self.conn.link.receive(now, datagram)?;
-        let duplicate = got.duplicate;
-        let mut handshake_seen = duplicate;
-        for item in got.items {
-            if matches!(item, Rx::Handshake { .. }) {
-                handshake_seen = true;
-            }
-            if let Some((msg, epoch)) = self.conn.dispatch(now, item)? {
-                self.on_message(now, &msg, epoch)?;
-            }
-            if self.is_closed() {
-                return Ok(());
+        self.conn.link.begin_datagram(datagram.len());
+        let mut duplicate = false;
+        let mut handshake_seen = false;
+        let mut rest = datagram;
+        while !rest.is_empty() {
+            let (got, used) = self.conn.link.receive_record(now, rest)?;
+            rest = &rest[used..];
+            duplicate |= got.duplicate;
+            handshake_seen |= got.duplicate;
+            for item in got.items {
+                if matches!(item, Rx::Handshake { .. }) {
+                    handshake_seen = true;
+                }
+                if let Some((msg, epoch)) = self.conn.dispatch(now, item)? {
+                    self.on_message(now, &msg, epoch)?;
+                }
+                if self.is_closed() {
+                    return Ok(());
+                }
             }
         }
+        self.conn.link.end_datagram(now);
         if self.conn.phase == Phase::Established
             && handshake_seen
             && self.conn.link.pending_acks() > 0
@@ -732,6 +750,7 @@ impl<S: Signer> Server<S> {
         }
         // The client's flight answers ours: the implicit acknowledgement (RFC 9147 section 7.2).
         self.conn.link.implicit_ack_main(now);
+        self.conn.link.set_amplification_limit(false, 0);
         self.conn.link.active_tx = 3;
         self.conn.establish();
         self.conn.link.request_ack();
