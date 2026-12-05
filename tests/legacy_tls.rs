@@ -662,6 +662,7 @@ fn a_server_that_resumes_the_offered_session_id_is_refused() {
         groups: &[NamedGroup::SECP256R1],
         signature_schemes: &[tlskit::auth::SignatureScheme::RSA_PKCS1_SHA256],
         offer_tls13: false,
+        fallback_scsv: false,
     })
     .unwrap();
     let mut cfg = Config::deprecated_opt_in();
