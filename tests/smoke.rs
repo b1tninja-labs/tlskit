@@ -40,11 +40,12 @@ fn member_names(root_manifest: &str) -> Vec<String> {
 /// First-party crates of the portfolio that live outside this repository, as `(package, path from a member directory)`.
 /// A non-core member may depend on them by `path` (the portfolio convention for sibling projects: a checkout next to
 /// this one); nothing else outside the workspace is allowed, and the core `tlskit` never may.
-const SIBLINGS: [(&str, &str); 3] = [
-    ("berkit", "../../berkit/crates/berkit"),
-    ("pemkit", "../../pemkit"),
-    ("x509kit", "../../x509kit"),
-];
+const SIBLINGS: [(&str, &str); 2] = [("pemkit", "../../pemkit"), ("x509kit", "../../x509kit")];
+
+/// The repositories every cargo job of CI checks out beside this one: the `SIBLINGS`, plus `berkit`, which no member
+/// names but which `pemkit` and `x509kit` do, by `../berkit/crates/berkit` from their own directories. Cargo loads
+/// that manifest, so the checkout is needed although this workspace has no dependency on it.
+const CI_CHECKOUTS: [&str; 3] = ["berkit", "pemkit", "x509kit"];
 
 /// The workspace members are first-party only: a member's dependency entry must be a one-line inline table with a
 /// `path` to another workspace member (the core `tlskit` included) and none of `version`, `git`, `registry`, `branch`,
@@ -365,7 +366,15 @@ fn every_workflow_that_runs_cargo_checks_out_the_siblings_beside_the_repository(
             declared.starts_with("../../"),
             "{name}: a sibling is a directory beside this repository"
         );
+        assert!(
+            CI_CHECKOUTS.contains(&name),
+            "{name}: a declared sibling must be checked out by CI"
+        );
     }
+    assert!(
+        !SIBLINGS.iter().any(|(n, _)| *n == "berkit"),
+        "berkit is reached through pemkit and x509kit, never named by a member"
+    );
     let dir = root().join(".github/workflows");
     let mut cargo_jobs = 0;
     for entry in std::fs::read_dir(&dir).unwrap().filter_map(Result::ok) {
@@ -408,14 +417,14 @@ fn every_workflow_that_runs_cargo_checks_out_the_siblings_beside_the_repository(
             cargo_jobs += 1;
             assert_eq!(
                 checkouts,
-                1 + SIBLINGS.len(),
+                1 + CI_CHECKOUTS.len(),
                 "{file} {job}: this repository and each sibling"
             );
             assert!(
                 body.contains("          path: tlskit\n"),
                 "{file} {job}: this repository goes to tlskit/"
             );
-            for (sibling, _) in SIBLINGS {
+            for sibling in CI_CHECKOUTS {
                 let checkout = format!(
                     "          repository: b1tninja-labs/{sibling}\n          path: {sibling}\n          token: ${{{{ secrets.SIBLINGS_TOKEN }}}}\n"
                 );

@@ -268,3 +268,79 @@ fn a_key_tlskit_cannot_use_is_named_by_its_algorithm_not_an_error() {
     let s = summary::summarize(&cert_around(&spki)).unwrap();
     assert_eq!(s.public_key, "unsupported (1.3.101.112)");
 }
+
+/// Every control character a terminal may act on: C0, DEL and C1.
+fn controls() -> impl Iterator<Item = char> {
+    ('\u{0}'..='\u{1f}')
+        .chain(['\u{7f}'])
+        .chain('\u{80}'..='\u{9f}')
+}
+
+/// `\XX` per UTF-8 octet.
+fn escaped(c: char) -> String {
+    let mut b = [0u8; 4];
+    c.encode_utf8(&mut b)
+        .bytes()
+        .map(|o| format!("\\{o:02X}"))
+        .collect()
+}
+
+fn no_control_but_newline(text: &str) -> bool {
+    !text.chars().any(|x| x.is_control() && x != '\n')
+}
+
+#[test]
+fn every_control_character_in_a_name_is_escaped_per_octet() {
+    // C0 (NUL, LF, CR, TAB, ESC, US ...), DEL and C1 each replace the start of the subject and issuer CN.
+    for c in controls() {
+        let mut der = der_of(P384_CRT);
+        let mut buf = [0u8; 4];
+        let enc = c.encode_utf8(&mut buf).as_bytes().to_vec();
+        // Same length: a one-octet control replaces `p`, a two-octet one replaces `p3`.
+        let tail: &[u8] = if enc.len() == 1 { b"384.ex" } else { b"84.ex" };
+        let needle = b"p384.ex";
+        let with = [&enc[..], tail].concat();
+        assert_eq!(needle.len(), with.len());
+        patch(&mut der, needle, &with, false);
+        let s = summary::summarize(&der).unwrap();
+        let want = escaped(c);
+        for (what, text) in [("subject", &s.subject), ("issuer", &s.issuer)] {
+            assert!(text.contains(&want), "U+{:04X} {what}: {text}", c as u32);
+            assert!(
+                no_control_but_newline(text),
+                "U+{:04X} {what}: {text:?}",
+                c as u32
+            );
+        }
+        assert!(no_control_but_newline(&s.to_string()), "U+{:04X}", c as u32);
+    }
+}
+
+#[test]
+fn every_ascii_control_character_in_a_dns_name_is_escaped() {
+    // A dNSName is an IA5String: C0 and DEL can appear (C1 cannot, see the next test).
+    for c in ('\u{0}'..='\u{1f}').chain(['\u{7f}']) {
+        let mut der = der_of(P256_CRT);
+        let mut with = *b"p256.example.test";
+        with[0] = c as u8;
+        patch(&mut der, b"p256.example.test", &with, true);
+        let s = summary::summarize(&der).unwrap();
+        let want = format!("{}256.example.test", escaped(c));
+        assert_eq!(s.san, vec![SanEntry::Dns(want)], "U+{:04X}", c as u32);
+        assert!(no_control_but_newline(&s.to_string()), "U+{:04X}", c as u32);
+    }
+}
+
+#[test]
+fn a_c1_control_in_a_dns_name_is_not_a_name() {
+    // Not IA5: x509kit refuses the extension, the summary warns and shows no name.
+    let mut der = der_of(P256_CRT);
+    patch(&mut der, b"p2", &[0xc2, 0x9b], true);
+    let s = summary::summarize(&der).unwrap();
+    assert!(s.san.is_empty(), "{:?}", s.san);
+    assert!(
+        s.warnings.contains(&"subjectAltName is malformed"),
+        "{:?}",
+        s.warnings
+    );
+}

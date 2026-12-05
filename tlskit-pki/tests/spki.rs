@@ -244,7 +244,7 @@ fn refusals() {
         spki::public_key_of_certificate(&spki_of(&[0x2b, 0x65, 0x70], None, &[0u8; 32])),
         Err(Error::Unsupported(_))
     ));
-    // RSAPublicKey: negative modulus, zero exponent, a third integer, not a SEQUENCE.
+    // RSAPublicKey: negative modulus, zero exponent, a third integer, a wrong tag, a SET instead of a SEQUENCE.
     let negative = [0x30, 0x06, 0x02, 0x01, 0xc1, 0x02, 0x01, 0x03];
     let rsa = |k: &[u8]| {
         spki::public_key_of_certificate(&spki_of(RSA_ENCRYPTION, Some(&[0x05, 0x00]), k))
@@ -252,11 +252,11 @@ fn refusals() {
     };
     assert_eq!(
         rsa(&negative),
-        Err(Error::Invalid("RSAPublicKey needs two positive INTEGERs"))
+        Err(Error::Invalid("RSA modulus or exponent is not positive"))
     );
     assert_eq!(
         rsa(&[0x30, 0x06, 0x02, 0x01, 0x23, 0x02, 0x01, 0x00]),
-        Err(Error::Invalid("RSA modulus or exponent is zero"))
+        Err(Error::Invalid("RSA modulus or exponent is not positive"))
     );
     assert_eq!(
         rsa(&[
@@ -270,7 +270,7 @@ fn refusals() {
     );
     assert_eq!(
         rsa(&[0x31, 0x06, 0x02, 0x01, 0x23, 0x02, 0x01, 0x03]),
-        Err(Error::Invalid("RSAPublicKey is not a SEQUENCE"))
+        Err(Error::Invalid("RSAPublicKey needs two positive INTEGERs"))
     );
     assert!(matches!(
         rsa(&[0x30, 0x06, 0x02, 0x01, 0x23, 0x02, 0x01, 0x03, 0x00]),
@@ -279,8 +279,22 @@ fn refusals() {
 }
 
 #[test]
+fn an_exponent_with_a_sign_pad_is_returned_without_it() {
+    // modulus 0x23, exponent 0x00C1 (the pad octet keeps it positive): both magnitudes are the bare octets.
+    let key = [0x30, 0x07, 0x02, 0x01, 0x23, 0x02, 0x02, 0x00, 0xc1];
+    let der = spki_of(RSA_ENCRYPTION, Some(&[0x05, 0x00]), &key);
+    assert_eq!(
+        spki::public_key_of_certificate(&der),
+        Ok(PublicKey::Rsa {
+            modulus: &[0x23],
+            exponent: &[0xc1]
+        })
+    );
+}
+
+#[test]
 fn a_key_bit_string_with_unused_bits_is_refused_by_name() {
-    // Last data octet 0x80 with seven unused bits is a valid DER BIT STRING for berkit (the unused bits are
+    // Last data octet 0x80 with seven unused bits is a valid DER BIT STRING for the DER reader (the unused bits are
     // zero), so only this crate's whole-octet rule refuses it.
     let p256_oid = [0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
     let mut carrier = spki_of(EC_PUBLIC_KEY, Some(&p256_oid), &[0x04, 0x80]);
@@ -298,5 +312,39 @@ fn a_key_bit_string_with_unused_bits_is_refused_by_name() {
 }
 
 #[test]
-#[ignore = "not implemented: needs a public stand-alone SubjectPublicKeyInfo decoder in x509kit (docs/notes/tlskit-pki.md, request 1)"]
-fn a_public_key_block_is_read_without_a_certificate() {}
+fn a_public_key_block_is_read_without_a_certificate() {
+    // The SPKI of each test certificate, read as a stand-alone `SubjectPublicKeyInfo`, gives the same key.
+    for pem in [RSA_CRT, P256_CRT, P384_CRT] {
+        let der = cert(pem);
+        let spki_der = spki::spki_of_certificate(&der).unwrap();
+        assert_eq!(
+            spki::public_key_of_spki_der(spki_der).unwrap(),
+            key_of(&der)
+        );
+    }
+    // A stand-alone encoding is exactly one element: trailing octets, truncation and empty input are refused.
+    let der = cert(P256_CRT);
+    let good = spki::spki_of_certificate(&der).unwrap();
+    let mut trailing = good.to_vec();
+    trailing.push(0);
+    assert!(matches!(
+        spki::public_key_of_spki_der(&trailing),
+        Err(Error::Certificate(_))
+    ));
+    assert!(matches!(
+        spki::public_key_of_spki_der(&good[..good.len() - 1]),
+        Err(Error::Certificate(_))
+    ));
+    assert!(matches!(
+        spki::public_key_of_spki_der(&[]),
+        Err(Error::Certificate(_))
+    ));
+    // The checks of `public_key` apply to this entry point too (off-curve point).
+    let mut off = good.to_vec();
+    let last = off.len() - 1;
+    off[last] ^= 1;
+    assert_eq!(
+        spki::public_key_of_spki_der(&off),
+        Err(Error::Invalid("EC point is not on the curve"))
+    );
+}

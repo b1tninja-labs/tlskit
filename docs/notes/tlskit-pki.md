@@ -12,8 +12,8 @@ certificate says DISPLAY ONLY and takes no trust decision.
 | Repository (sibling checkout, path dependency) | Owns | Used here through |
 |---|---|---|
 | `pemkit` (`../../pemkit`) | strict base64, RFC 7468 PEM, PKCS#8 / PKCS#1 / SEC1 structure into neutral `RsaPrivate`, `EcPrivate`, `OtherPrivate`, the writers, `KeyError::Encrypted` | `pemkit::pem` (re-exported as `tlskit_pki::pem`), `pemkit::key::{parse_pem, parse_pkcs8, parse_rsa_pkcs1, parse_ec_sec1}`, `pemkit::oids::NamedCurve`, `pemkit::base64` (pin text) |
-| `x509kit` (`../../x509kit`) | the certificate reader (strict DER), typed extensions, `Policy`, `Time` with Unix seconds, `SubjectPublicKeyInfo` and `KeyKind`, typed `Name`, the OID table, RFC 4514 / ISO / hex display helpers | `read`, `tbs.spki`, `tbs.extensions` and `ParsedExtension::decode`, `display::{Rfc4514, Iso, Oid, Hex}`, `oids::{SECP256R1, SECP384R1, SUBJECT_ALT_NAME, BASIC_CONSTRAINTS}` |
-| `berkit` (`../../berkit/crates/berkit`) | the DER framing under both | only to read the `RSAPublicKey` inside a key BIT STRING (`tlskit-pki/src/spki.rs`, one function) and in `Error::Der` |
+| `x509kit` (`../../x509kit`) | the certificate reader (strict DER), typed extensions, `Policy`, `Time` with Unix seconds, `SubjectPublicKeyInfo` and `KeyKind`, typed `Name`, the OID table, RFC 4514 / ISO / hex display helpers | `read`, `tbs.spki`, `SubjectPublicKeyInfo::decode`, `rsa_public_key()` (`modulus_magnitude()`, `exponent_magnitude()`), `ec_public_key()` (`curve`, `point`, `form`), `tbs.extensions` and `ParsedExtension::decode`, `display::{Rfc4514, Escaped, Iso, Oid, Hex}`, `oids::{SUBJECT_ALT_NAME, BASIC_CONSTRAINTS}` |
+| `berkit` (not a dependency of this crate) | the DER framing under both | nothing: the `RSAPublicKey` walk is x509kit's `rsa_public_key()` and the error type is `pemkit::DerError`. `berkit` is still checked out beside this repository (by CI and locally) because `pemkit`'s and `x509kit`'s own manifests name `../berkit/crates/berkit`, and cargo loads it |
 | `tlskit` (the core) | the primitives | `sha2`, `rsa`, `p256`, `p384`, `bignum`, `sigverify::PublicKeyMaterial` |
 
 What stays in `tlskit-pki` (and is the only code here):
@@ -21,14 +21,32 @@ What stays in `tlskit-pki` (and is the only code here):
 | Module | What | Why it cannot live in pemkit or x509kit |
 |---|---|---|
 | `key` | `EcPrivate` into `p256`/`p384::SecretKey` (curve OID mapping, exact scalar length, tlskit's range check, derived point equal to an embedded `publicKey`); `RsaPrivate` into `RsaPrivateKey` (`p * q = n`, `check_pair`); `Error::{EncryptedKey, KeyRejected, Unsupported}` mapping | they need tlskit's types; pemkit is neutral and does no arithmetic (`pemkit/docs/notes/tlskit-der-move.md`) |
-| `spki` | x509kit `SubjectPublicKeyInfo` into `sigverify::PublicKeyMaterial` (RSA modulus and exponent, EC point checked on the curve, uncompressed only, whole-octet BIT STRING); SHA-256 certificate and SPKI fingerprints and pins; colon hex | tlskit's key shapes and `tlskit::sha2` |
-| `summary` | the display summary assembled from x509kit's accessors; terminal safety (see request 2) | the summary is this tool's text, not a library type |
+| `spki` | x509kit's `SubjectPublicKeyInfo` (from a certificate or `SubjectPublicKeyInfo::decode`) into `sigverify::PublicKeyMaterial`: x509kit's `rsa_public_key()` and `ec_public_key()` do the structure; here the curve is limited to `secp256r1` and `secp384r1`, the point must be uncompressed, have the curve's length and lie on the curve (tlskit's `p256` / `p384`), and x509kit's structure errors are mapped to this crate's `Error::{Invalid, Unsupported, Der}` messages; SHA-256 certificate and SPKI fingerprints and pins; colon hex | tlskit's key shapes and `tlskit::sha2` |
+| `summary` | the display summary assembled from x509kit's accessors; terminal safety is x509kit's (`Rfc4514` and `Escaped` escape C0, DEL and C1) | the summary is this tool's text, not a library type |
 
 Deleted in the rewrite (now `pemkit`'s or `x509kit`'s, with their own tests): `base64.rs`, `pem.rs`, the PKCS#8 / PKCS#1 / SEC1
 walks in `key.rs`, `der.rs`, `oids.rs`, `name.rs` (RFC 4514 renderer), `time.rs` (calendar arithmetic), the SPKI splitter
 (`spki::parse`, `subject_public_key`), the SAN and basicConstraints decoders in `summary.rs`, the `PemError` type (pemkit's is
 re-exported through `Error::Pem`), and the tests whose subject moved: `tests/pem.rs`, `tests/oids.rs`, the structural halves
 of `tests/key.rs`, the time and name tests of `tests/summary.rs`, the PEM and depth-bound parts of `tests/hostile.rs`.
+
+## Second slimming (branch `pkislim2`, 2026-12-04): berkit dropped
+
+Against `x509kit` e23b2a8 and `pemkit` e597988, which delivered requests 1 to 4 below. Deleted from `tlskit-pki`: the `RSAPublicKey` DER walk
+(`rsa_public_key`, `magnitude`) and the berkit imports in `spki.rs`; `terminal_safe` in `summary.rs`; the whole-octet and `04` first-octet
+checks and the OID-to-curve mapping in `public_key` (x509kit's accessors do them); the `berkit` dependency of `Cargo.toml` and the `berkit`
+entry of the smoke test's `SIBLINGS` (which is now exactly `pemkit` and `x509kit`; a new `CI_CHECKOUTS` list keeps `berkit` checked out
+because `pemkit` and `x509kit` need it beside them). `Error::Der` now carries `pemkit::DerError` (the same type as before). Added:
+`spki::public_key_of_spki_der(&[u8])` (a PEM `PUBLIC KEY` block, through `SubjectPublicKeyInfo::decode`).
+
+Behaviour changes, each listed: (1) the byte-slice entry point exists again (`public_key_of_spki_der`); (2) a zero or a negative RSA modulus
+or exponent is one message, `invalid structure: RSA modulus or exponent is not positive` (x509kit reports `NotPositive` for both; it was two
+messages), and an `RSAPublicKey` whose first element is not a SEQUENCE is now the generic `RSAPublicKey needs two positive INTEGERs` (was
+`RSAPublicKey is not a SEQUENCE`); (3) a `dNSName` is shown in x509kit's RFC 4514 escaped form (`Escaped`): besides every control character,
+the characters `"` `+` `,` `;` `<` `>` `\`, a leading space or `#`, and a trailing space get a backslash (before, only controls were
+escaped); (4) the escape of a control character is unchanged in form (`\XX` per UTF-8 octet) and now comes from x509kit for subject, issuer
+and SAN alike; (5) an EC key with a hybrid-form first octet (06, 07) or any other is `Invalid("EC point must start with 04")` as before, and
+an unknown or unsupported curve is checked before the point form, as before. The CLI's integration tests pass unchanged.
 
 ## API change for `tlskit-cli` (the only consumer)
 
@@ -67,15 +85,19 @@ Unix seconds from x509kit rather than berkit text parsing in this crate.
    only; no `Error` carries input octets. Not covered: the caller's own copy of the PEM `String`, and the transient `Vec`s inside
    `Uint` during `p * q`.
 5. **Summary (DISPLAY ONLY).** Every field comes from x509kit's typed values; subject and issuer are `display::Rfc4514` text (RFC 4514
-   escapes, `#hex` for types without a string form), then passed through `terminal_safe`, which writes every control character
-   (U+0000 to U+001F, U+007F and the C1 range U+0080 to U+009F) as `\XX` per UTF-8 octet. x509kit's renderer already does the first
-   two ranges; the C1 range (U+009B is the 8-bit CSI) it leaves in the text. SAN shows `dNSName` (terminal-safe) and `iPAddress`
+   escapes, `#hex` for types without a string form), which writes every control character (U+0000 to U+001F, U+007F and the C1 range
+   U+0080 to U+009F) as `\XX` per UTF-8 octet (the C1 range since x509kit e23b2a8; U+009B is the 8-bit CSI), so the adapter's own
+   `terminal_safe` pass is gone. SAN shows `dNSName` through `display::Escaped` and `iPAddress`
    (4 or 16 octets), counts other forms; `basicConstraints` shows `cA`, `pathLenConstraint`, `critical`; a malformed SAN or
    basicConstraints is a warning, not an error. The reader is x509kit's strict `Policy` (the default), so an input that breaks DER (an
    unordered multi-valued RDN, an encoded default `critical`) is a certificate error or an `Unparsed` extension warning, as with
    x509read before it. The crate never compares a date to a clock.
 
 ## Requests for the x509kit and pemkit owners (nothing was edited there)
+
+**All four were delivered** (x509kit e23b2a8: `SubjectPublicKeyInfo::decode`, `rsa_public_key()`, `ec_public_key()`, `display::escape_rfc4514` and
+`Escaped`, C1 escaped in `Rfc4514`; pemkit e597988: `pemkit::der::{Error, ErrorClass, Mode}` and `pemkit::DerError`) and are used as described in "Second
+slimming". The text below is the original request, kept as the record. Nothing further is requested.
 
 Found while writing the adapter against `x509kit` head a29b27f and `pemkit` head 28ac01f, on 2026-12-04:
 
@@ -112,6 +134,10 @@ Everything else the adapter relies on was read by the first build (RFC 7468, RFC
 (`pemkit/docs/sources.md`, `x509kit/docs/sources.md`); it was **not re-read for this change**. Not read: RFC 5208 (obsolete), RFC 4519, the
 RFC 5280 extension sections other than 4.2.1.6 and 4.2.1.9; the `RSA PRIVATE KEY` label has no RFC source (OpenSSL convention, unverified).
 
+No new protocol source was read for the second slimming: the RFC 8017 A.1.1, RFC 5480 §2.1.1 and §2.2 and RFC 4514 §2.4 statements behind
+`rsa_public_key()`, `ec_public_key()` and `Escaped` are x509kit's rows (`x509kit/docs/notes/keys.md`), not re-read here; the adapter's own checks (curve limit,
+length, on-curve) are tlskit's choices, not protocol text.
+
 ## Oracles
 
 Listed in `docs/notes/oracles.md`: three throwaway key pairs (RSA 2048, P-256, P-384), their PKCS#8 / traditional / SEC1 / encrypted PEM
@@ -125,8 +151,8 @@ and `openssl rsa -modulus` printed. No test runs OpenSSL.
 |---|---|---|
 | `tests/adapter.rs` | 1 | PEM text to pin, fingerprint, summary, a PKCS#8 key signing and the certificate's key verifying through `sigverify`, PEM re-encode |
 | `tests/key.rs` | 9 | scalars and RSA signing equal to OpenSSL's, labels, encrypted keys, secp256k1 refused, EC and RSA conversion refusals, PKCS#8 algorithm mapping, no secret in `Debug` or errors |
-| `tests/spki.rs` | 10 and one ignored stub (the open row) | fingerprints and pins, subslice, RSA and EC keys equal to OpenSSL's, `sigverify` shape, RFC 7468 Figures 15 and 16, refusals, unused bits |
-| `tests/summary.rs` | 11 | summary fields equal to OpenSSL's, Figure 16, display text, terminal safety (C0, C1, SAN), non-IA5 SAN warning, x509kit refusal |
+| `tests/spki.rs` | 12 | fingerprints and pins, subslice, RSA and EC keys equal to OpenSSL's, `sigverify` shape, RFC 7468 Figures 15 and 16, refusals, unused bits, a stand-alone SPKI, an exponent with a pad octet |
+| `tests/summary.rs` | 14 | summary fields equal to OpenSSL's, Figure 16, display text, terminal safety (every C0, DEL and C1 character in subject, issuer and SAN; C1 in a SAN is a warning), non-IA5 SAN warning, x509kit refusal |
 | `tests/hostile.rs` | 8 | truncation, bit flips, depth bombs, huge lengths, damaged key PEM, SPKI truncations and flips, through the adapter's entry points |
 
 Moved with their subject (no longer here): the RFC 4648 and RFC 7468 PEM vectors and the PEM damage sweeps (`pemkit`), the OID table check, the
@@ -169,6 +195,19 @@ file). 39 mutants of the adapter code; the first run left three alive, each a mi
 Not mutation-tested: the `From` impls of `Error` other than the two mapped arms above, `Display` wording outside the substrings tested, the zeroization
 in pemkit (best effort, not observable by a safe test), the sweeps' two-second bound, `pin_text` (pemkit's base64, tested there; the pin equals OpenSSL's
 in `spki::fingerprints_match_openssl`), and `hex_upper` (x509kit's `Hex`).
+
+## Mutation record, second slimming (2026-12-04; one mutant at a time, `CARGO_TARGET_DIR=D:/temp/mut_pki_target`, 120 s cap, harness `D:/temp/mut_pki.py` outside the repository)
+
+Every changed adapter function (`key_error`, `public_key`, `public_key_of_spki_der`, the `summarize` name and SAN lines). `cargo test -p tlskit-pki --test spki
+--test summary`; source restored after each. 16 mutants: wrong wording for RSA parameters (killed by `spki::refusals`), `NotPositive` message (refusals), the
+point-format arm removed (refusals), modulus pad kept (`rsa_modulus_and_exponent_match_openssl`), exponent pad kept (**survived**: the fixtures' exponent is
+65537, which has no pad; killed after `an_exponent_with_a_sign_pad_is_returned_without_it`), P-256 and P-384 table entries swapped (two mutants, key and
+verification tests), compressed check removed, length check `!=` to `>`, on-curve check disabled (refusals), secp521r1 mapped to P-384
+(refusals), SAN not escaped (`every_ascii_control_character_in_a_dns_name_is_escaped`), subject and issuer replaced by an OID text
+(`summary` field tests, the first through a first attempt that did not compile and was redone). The `public_key_of_spki_der` mutant (the last octet of the input dropped before `decode`) is killed by `a_public_key_block_is_read_without_a_certificate`. Whether
+x509kit's `decode` refuses trailing octets is x509kit's row; the adapter test only pins that the entry point passes the whole slice and surfaces the refusal as
+`Error::Certificate`. The numbers above come from three runs of the harness (the first for the table, one to redo the exponent and issuer mutants, one for the
+`decode` mutant); `git status` was clean of source changes after each.
 
 ## Sweeps (`hostile.rs`, no panic, no hang)
 

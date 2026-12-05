@@ -5,21 +5,22 @@
 //! line looks right can still be forged; use a path validator (a later `tlskit-x509` crate) for trust.
 //!
 //! Every field comes from `x509kit`'s typed accessors (RFC 5280 §4.1, §4.2.1.6, §4.2.1.9) and its `display`
-//! renderers; this module only collects them and keeps the terminal safe. The two extensions shown are
+//! renderers, which escape every control character (C0, DEL and C1); this module only collects them. The two extensions shown are
 //! `subjectAltName` (`dNSName` and `iPAddress`; other name forms are only counted) and `basicConstraints`. A
 //! malformed extension is not an error: it is skipped and named in [`Summary::warnings`].
 
 use crate::error::Result;
 use crate::spki;
-use core::fmt::{self, Write};
+use core::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use x509kit::display::{Hex, Iso, Oid, Rfc4514};
+use x509kit::display::{Escaped, Hex, Iso, Oid, Rfc4514};
 use x509kit::{Decoded, Extension, GeneralName, Policy, oids};
 
 /// One name from `subjectAltName` that this crate shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SanEntry {
-    /// A `dNSName`, with every control character written as `\XX` so it cannot move a terminal cursor.
+    /// A `dNSName` in RFC 4514 escaped form (x509kit `Escaped`): every control character, C1 included, is written
+    /// as `\XX` per UTF-8 octet so it cannot move a terminal cursor.
     Dns(String),
     /// An `iPAddress` (4 or 16 octets).
     Ip(IpAddr),
@@ -73,28 +74,10 @@ pub struct Summary {
     pub warnings: Vec<&'static str>,
 }
 
-/// `s` with every control character (U+0000 to U+001F, U+007F, U+0080 to U+009F) written as `\XX` per UTF-8
-/// octet. x509kit's RFC 4514 renderer does the same for the first two ranges; the C1 range (U+009B is the
-/// 8-bit CSI) it leaves, which a terminal may act on, so every rendered name passes through here too.
-fn terminal_safe(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        if c.is_control() {
-            let mut buf = [0u8; 4];
-            for b in c.encode_utf8(&mut buf).bytes() {
-                let _ = write!(out, "\\{b:02X}");
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
 fn read_san(names: x509kit::GeneralNames<'_>, out: &mut Summary) {
     for n in &names {
         match n {
-            GeneralName::DnsName(s) => out.san.push(SanEntry::Dns(terminal_safe(s))),
+            GeneralName::DnsName(s) => out.san.push(SanEntry::Dns(Escaped(s).to_string())),
             GeneralName::IpAddress(&[a, b, c, d]) => {
                 out.san
                     .push(SanEntry::Ip(IpAddr::V4(Ipv4Addr::new(a, b, c, d))));
@@ -124,8 +107,8 @@ pub fn summarize(cert_der: &[u8]) -> Result<Summary> {
     let mut s = Summary {
         version: tbs.version.number(),
         serial_hex: Hex(tbs.serial_number).to_string(),
-        subject: terminal_safe(&Rfc4514(tbs.subject).to_string()),
-        issuer: terminal_safe(&Rfc4514(tbs.issuer).to_string()),
+        subject: Rfc4514(tbs.subject).to_string(),
+        issuer: Rfc4514(tbs.issuer).to_string(),
         not_before: Iso(tbs.validity.not_before).to_string(),
         not_before_unix: tbs.validity.not_before.unix,
         not_after: Iso(tbs.validity.not_after).to_string(),

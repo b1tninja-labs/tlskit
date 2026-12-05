@@ -13,8 +13,9 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 env:
   CARGO_TERM_COLOR: always
-# Sibling layout (docs/notes/workspace.md, "CI"): `tlskit-pki` depends on the private first-party repositories berkit, pemkit and
-# x509kit by relative path, and cargo loads every member's path dependencies even for `-p tlskit`, so EVERY job that runs cargo
+# Sibling layout (docs/notes/workspace.md, "CI"): `tlskit-pki` depends on the private first-party repositories pemkit and
+# x509kit by relative path (and they on berkit, which is therefore checked out too), and cargo loads every member's path dependencies
+# even for `-p tlskit`, so EVERY job that runs cargo
 # checks the four repositories out side by side (actions/checkout refuses a `path` outside $GITHUB_WORKSPACE): this repository into
 # $GITHUB_WORKSPACE/tlskit, the siblings into /berkit, /pemkit and /x509kit, and `defaults.run.working-directory` is tlskit. The
 # siblings are fetched with the repository secret SIBLINGS_TOKEN (fine-grained token or App token, read-only Contents on the three

@@ -77,7 +77,7 @@ missing test.
 ## First-party sibling repositories and CI (branch `derslim`, 2026-12-04)
 
 Owner decision: every distinct library is its own first-party repository and keeps the `kit` suffix. The member `tlskit-pki`
-depends on three of them by relative path (the portfolio convention; `tests/smoke.rs::SIBLINGS` lists them and the test
+depends on two of them by relative path (the portfolio convention; `tests/smoke.rs::SIBLINGS` lists them and the test
 refuses any other path outside the workspace, and any sibling dependency for the core, which `manifest_declares_no_dependencies`
 keeps at none):
 
@@ -85,7 +85,10 @@ keeps at none):
 |---|---|---|
 | `pemkit` | `../../pemkit` | `b1tninja-labs/pemkit` |
 | `x509kit` | `../../x509kit` | `b1tninja-labs/x509kit` |
-| `berkit` | `../../berkit/crates/berkit` | `b1tninja-labs/berkit` (pemkit's and x509kit's own manifests also name `../berkit/crates/berkit`) |
+
+`berkit` (`b1tninja-labs/berkit`) is **not** a dependency of any member since branch `pkislim2` (2026-12-04): `tlskit-pki` reads keys through x509kit's
+accessors and names DER errors as `pemkit::DerError`. It is still checked out beside this repository, because pemkit's and x509kit's own manifests name
+`../berkit/crates/berkit` and cargo loads it (`tests/smoke.rs::CI_CHECKOUTS` lists berkit, pemkit and x509kit; `SIBLINGS` lists only the two the member names).
 
 The untracked `D:\code\berkit\crates\x509read` is no longer used by anything here; the previous `x509read` entry of `SIBLINGS` is gone.
 Layout on disk: `tlskit`, `berkit`, `pemkit` and `x509kit` are sibling directories (locally `D:\code`). A git worktree of tlskit

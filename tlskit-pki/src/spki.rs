@@ -7,14 +7,10 @@
 
 use crate::error::{Error, Result};
 pub use crate::key::Curve;
-use berkit::Mode;
-use berkit::integer;
-use berkit::tag::{Class, Tag};
-use berkit::tlv::Tlv;
 use core::fmt::Write;
 use tlskit::sigverify::PublicKeyMaterial;
 use tlskit::{p256, p384, sha2};
-use x509kit::{KeyKind, Policy, SubjectPublicKeyInfo, oids};
+use x509kit::{KeyKind, PointForm, SubjectPublicKeyInfo};
 
 /// A public key in the shape the verification helper takes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,95 +70,91 @@ pub fn spki_of_certificate(cert_der: &[u8]) -> Result<&[u8]> {
     Ok(x509kit::read(cert_der)?.tbs.spki.encoding)
 }
 
-/// A positive INTEGER's magnitude (no pad octet).
-fn magnitude(t: core::result::Result<Tlv<'_>, berkit::Error>) -> Result<&[u8]> {
-    const BAD: &str = "RSAPublicKey needs two positive INTEGERs";
-    let t = t?;
-    if t.tag() != Tag::new(Class::Universal, false, 2) {
-        return Err(Error::Invalid(BAD));
+/// The adapter's name for what x509kit's key accessors refuse, so the messages callers match on stay stable.
+/// `rsa` selects the wording for a key-parameter failure.
+fn key_error(e: x509kit::Error, rsa: bool) -> Error {
+    use x509kit::StructureKind as K;
+    match e {
+        x509kit::Error::Der(e) => Error::Der(e),
+        x509kit::Error::Structure(s) => match s.kind {
+            K::WrongKeyAlgorithm => {
+                Error::Unsupported("public key algorithm other than RSA and EC")
+            }
+            K::KeyParameters if rsa => Error::Invalid("rsaEncryption parameters must be NULL"),
+            K::KeyParameters => Error::Invalid("id-ecPublicKey needs a namedCurve"),
+            K::KeyBitString => Error::Invalid("subjectPublicKey is not a whole-octet BIT STRING"),
+            K::PointFormat => Error::Invalid("EC point must start with 04"),
+            K::NotPositive => Error::Invalid("RSA modulus or exponent is not positive"),
+            _ => Error::Invalid("RSAPublicKey needs two positive INTEGERs"),
+        },
     }
-    let m = integer::decode(t.content(), Mode::Der)?
-        .unsigned_bytes()
-        .ok_or(Error::Invalid(BAD))?;
-    if m == [0] {
-        return Err(Error::Invalid("RSA modulus or exponent is zero"));
-    }
-    Ok(m)
 }
 
-/// Read `RSAPublicKey ::= SEQUENCE { modulus INTEGER, publicExponent INTEGER }` (RFC 8017 A.1.1): the two
-/// magnitudes. x509kit leaves the contents of the key BIT STRING undecoded, so this is the one DER walk the
-/// adapter keeps (berkit does the framing).
-fn rsa_public_key(der_bytes: &[u8]) -> Result<(&[u8], &[u8])> {
-    let top = Tlv::parse_exact(der_bytes, Mode::Der, &Policy::STRICT.limits)?;
-    if top.tag() != Tag::new(Class::Universal, true, 16) {
-        return Err(Error::Invalid("RSAPublicKey is not a SEQUENCE"));
-    }
-    let mut it = top.children();
-    let (Some(n), Some(e), None) = (it.next(), it.next(), it.next()) else {
-        return Err(Error::Invalid("RSAPublicKey needs two positive INTEGERs"));
-    };
-    Ok((magnitude(n)?, magnitude(e)?))
-}
-
-/// Interpret a certificate's `SubjectPublicKeyInfo` as a key tlskit can verify with.
+/// Interpret a `SubjectPublicKeyInfo` as a key tlskit can verify with.
 ///
-/// RSA needs `rsaEncryption` with NULL parameters (RFC 8017 A.1). An EC key needs `id-ecPublicKey` with a
+/// The structure is read by x509kit ([`SubjectPublicKeyInfo::rsa_public_key`] and
+/// [`SubjectPublicKeyInfo::ec_public_key`]); what is checked here is what tlskit needs and x509kit leaves to the
+/// caller. RSA needs `rsaEncryption` with NULL parameters (RFC 8017 A.1). An EC key needs `id-ecPublicKey` with a
 /// `namedCurve` of `secp256r1` or `secp384r1` (RFC 5480 §2.1.1) and an uncompressed point (RFC 5480 §2.2);
 /// compressed points are refused as unsupported because [`PublicKeyMaterial::Ec`] takes the uncompressed form,
-/// and the point must lie on the curve. The key BIT STRING must have no unused bits.
+/// and the point must have the curve's length and lie on the curve (tlskit's own `p256`/`p384`).
 ///
 /// # Errors
 ///
 /// [`Error::Unsupported`] for another algorithm, curve or a compressed point; [`Error::Invalid`] for a
 /// malformed key; [`Error::Der`] for an encoding berkit refuses.
 pub fn public_key<'a>(spki: &SubjectPublicKeyInfo<'a>) -> Result<PublicKey<'a>> {
-    if spki.public_key.unused_bits() != 0 || spki.public_key.is_empty() {
-        return Err(Error::Invalid(
-            "subjectPublicKey is not a whole-octet BIT STRING",
-        ));
-    }
-    let key = spki.public_key.data();
     match spki.kind() {
         KeyKind::Rsa => {
-            if spki.algorithm.parameters != Some(&[0x05, 0x00]) {
-                return Err(Error::Invalid("rsaEncryption parameters must be NULL"));
-            }
-            let (modulus, exponent) = rsa_public_key(key)?;
-            Ok(PublicKey::Rsa { modulus, exponent })
+            let k = spki.rsa_public_key().map_err(|e| key_error(e, true))?;
+            Ok(PublicKey::Rsa {
+                modulus: k.modulus_magnitude(),
+                exponent: k.exponent_magnitude(),
+            })
         }
-        KeyKind::Ec { curve } => {
-            let oid = curve.ok_or(Error::Invalid("id-ecPublicKey needs a namedCurve"))?;
-            let (curve, len) = if oids::is(&oid, oids::SECP256R1) {
-                (Curve::P256, p256::POINT_LEN)
-            } else if oids::is(&oid, oids::SECP384R1) {
-                (Curve::P384, p384::POINT_LEN)
-            } else {
-                return Err(Error::Unsupported(
-                    "elliptic curve other than secp256r1 and secp384r1",
-                ));
+        KeyKind::Ec { .. } => {
+            let k = spki.ec_public_key().map_err(|e| key_error(e, false))?;
+            let (curve, len) = match k.curve {
+                x509kit::Curve::Secp256r1 => (Curve::P256, p256::POINT_LEN),
+                x509kit::Curve::Secp384r1 => (Curve::P384, p384::POINT_LEN),
+                _ => {
+                    return Err(Error::Unsupported(
+                        "elliptic curve other than secp256r1 and secp384r1",
+                    ));
+                }
             };
-            match key.first() {
-                Some(0x04) => {}
-                Some(0x02 | 0x03) => return Err(Error::Unsupported("compressed EC point")),
-                _ => return Err(Error::Invalid("EC point must start with 04")),
+            if k.form == PointForm::Compressed {
+                return Err(Error::Unsupported("compressed EC point"));
             }
-            if key.len() != len {
+            if k.point.len() != len {
                 return Err(Error::Invalid("EC point has the wrong length"));
             }
             let on_curve = match curve {
-                Curve::P256 => p256::PublicKey::from_sec1_uncompressed(key).is_ok(),
-                Curve::P384 => p384::PublicKey::from_sec1_uncompressed(key).is_ok(),
+                Curve::P256 => p256::PublicKey::from_sec1_uncompressed(k.point).is_ok(),
+                Curve::P384 => p384::PublicKey::from_sec1_uncompressed(k.point).is_ok(),
             };
             if !on_curve {
                 return Err(Error::Invalid("EC point is not on the curve"));
             }
-            Ok(PublicKey::Ec { curve, point: key })
+            Ok(PublicKey::Ec {
+                curve,
+                point: k.point,
+            })
         }
         _ => Err(Error::Unsupported(
             "public key algorithm other than RSA and EC",
         )),
     }
+}
+
+/// [`public_key`] of a stand-alone DER `SubjectPublicKeyInfo` (the content of a `PUBLIC KEY` PEM block),
+/// read with [`SubjectPublicKeyInfo::decode`]: exactly one element.
+///
+/// # Errors
+///
+/// [`Error::Certificate`] if x509kit refuses the encoding, then as [`public_key`].
+pub fn public_key_of_spki_der(spki_der: &[u8]) -> Result<PublicKey<'_>> {
+    public_key(&SubjectPublicKeyInfo::decode(spki_der)?)
 }
 
 /// [`public_key`] of the certificate in `cert_der`.

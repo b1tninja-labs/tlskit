@@ -8,8 +8,8 @@ use core::fmt;
 pub enum Error {
     /// pemkit refused the PEM text.
     Pem(pemkit::PemError),
-    /// berkit refused the DER encoding.
-    Der(berkit::Error),
+    /// The DER reader refused the DER encoding.
+    Der(pemkit::DerError),
     /// x509kit refused the certificate.
     Certificate(x509kit::Error),
     /// The encoding is DER but not the structure that was asked for.
@@ -45,8 +45,8 @@ impl From<pemkit::PemError> for Error {
         Self::Pem(e)
     }
 }
-impl From<berkit::Error> for Error {
-    fn from(e: berkit::Error) -> Self {
+impl From<pemkit::DerError> for Error {
+    fn from(e: pemkit::DerError) -> Self {
         Self::Der(e)
     }
 }

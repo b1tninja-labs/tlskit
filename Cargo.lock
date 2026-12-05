@@ -37,7 +37,6 @@ dependencies = [
 name = "tlskit-pki"
 version = "0.1.0"
 dependencies = [
- "berkit",
  "pemkit",
  "tlskit",
  "x509kit",

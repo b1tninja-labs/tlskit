@@ -8,14 +8,14 @@ license.workspace = true
 publish.workspace = true
 
 # First-party sibling path dependencies only, no crates.io dependency of any kind: `tlskit` is the core of this
-# workspace; `pemkit` (PEM and private-key containers), `x509kit` (X.509 reader) and `berkit` (BER and DER reader,
-# used here only to read the `RSAPublicKey` inside a key BIT STRING) are the portfolio's own repositories, sibling
-# checkouts beside this one (the portfolio convention; see docs/notes/tlskit-pki.md and docs/notes/workspace.md).
+# workspace; `pemkit` (PEM and private-key containers, and the DER error types it re-exports) and `x509kit` (X.509
+# reader, key accessors, RFC 4514 escaping) are the portfolio's own repositories, sibling checkouts beside this
+# one (each of them needs `berkit` checked out beside it, but this crate does not name it); the portfolio convention,
+# see docs/notes/tlskit-pki.md and docs/notes/workspace.md.
 [dependencies]
 tlskit = { path = ".." }
 pemkit = { path = "../../pemkit" }
 x509kit = { path = "../../x509kit" }
-berkit = { path = "../../berkit/crates/berkit" }
 
 [lints]
 workspace = true
