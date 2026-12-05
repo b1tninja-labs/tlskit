@@ -423,7 +423,7 @@ Resumption is off unless you ask.
   ticket for the name from your `resume::SessionStore` and keeps the tickets this connection receives), and construct
   with `tls13::Client::new_with_resumption`. Feed input with `handle_input_at(data, now_ms)` so tickets are stamped
   with your clock, then `store_tickets(&mut store, now_ms)` after the handshake. `is_resumed()` says whether the server
-  accepted. A ticket is single use. Only `psk_dhe_ke` is offered; 0-RTT is never used.
+  accepted. A ticket is single use. Only `psk_dhe_ke` is offered unless the caller lists `psk_ke` in `ClientExtension::PskKeyExchangeModes`; 0-RTT is used only with `tls13::PskConfig::early_data` (see the 0-RTT section of `tls13::Client::send_early_data`).
 * **TLS 1.2**: `tls12::Resume12` with `tls12::Client::new_resuming` for session id or ticket resumption;
   `set_time(now_ms)`, `session()`, `update_store(&mut store, now_ms)` and `resumed()` on the client.
 * `resume::MemorySessionStore` is a bounded in-memory store; implement `SessionStore` to persist elsewhere (a stored
@@ -522,7 +522,7 @@ fn main() -> tlskit::Result<()> {
   Authenticator.
 * **No I/O.** No sockets, no threads, no async runtime, no timers.
 * **No randomness source and no clock.** Both are supplied by the caller (section 2).
-* **No 0-RTT.** `early_data` is neither offered nor accepted.
+* **0-RTT is off by default.** `early_data` is offered only through `tls13::Client::new_with_psks` with `PskConfig::early_data` (not through `tls::Client`), is accepted by the test-peer server only under an `EarlyDataPolicy`, and is replayable: send only what is safe to replay (RFC 9846 section 8, appendix F.5). External PSKs go through the same `PskConfig` (`docs/notes/psk-early.md`).
 * **Client certificates are the caller's.** Give the client `ClientCredential`s (`Client::set_client_credentials`: the chain as
   DER and a signer, no certificate is parsed) and it answers a `CertificateRequest` with a Certificate and a CertificateVerify in
   TLS 1.3 and TLS 1.2; with no credential that fits, it sends an empty `Certificate` (or aborts, by `ConfigBuilder::certificate_request`).

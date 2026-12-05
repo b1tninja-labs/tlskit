@@ -387,3 +387,21 @@ Through `rfc_info`, `rfc_errata` and `rfc_read`: RFC 9846 (PROPOSED STANDARD, cu
 `ecdsa_sign(64)`) and 5.6 (L1159-1209): RFC 9846 does not restate the code point, so the only source is an obsolete document; RFC 6066 section 8
 (L765-877, `CertificateStatus`) with its errata (4817, editorial); RFC 8448 section 6 (client authentication; errata 5645 and 5720 read, neither
 changes a value used). Not read: RFC 5246 sections 7.3 and 7.4.1.4.1, RFC 6960, RFC 6347 for this change, RFC 7250, RFC 8773.
+
+## External PSKs, `psk_ke` and 0-RTT early data (branch `pskearly`, 2026-12-05; `docs/notes/psk-early.md`)
+
+Through `rfc_info` (RFC 9846 PROPOSED STANDARD, current), `rfc_errata` and `rfc_read` (line numbers of the RFC 9846 text the tool printed):
+section 2.2 (L639-721), 2.3 (L722-794), 4.2.2 (L1170-1230, the ClientHello-after-HelloRetryRequest rules; L1310-1345, paragraph 10: early
+data while waiting for the ServerHello), 4.3.9 (L2296-2335), 4.3.10 (L2336-2458), 4.3.11 to 4.3.11.3 (L2459-2642), 4.4.2 paragraph 6
+(L2706-2730), 4.6 (L3170-3185), 4.7.1 (L3192-3314), 7.1 (L4034-4189, figure 5 with `ext binder`, `res binder`, `c e traffic`, `e exp master`),
+7.3 (L4211-4250), 7.5 (L4299-4333), 8 to 8.3 (L4334-4532), 9.2 (L4552-4613), appendix B.3.4 (L5966-5975), C.4 (L6181-6213), E.3 (L6352-6371),
+E.4 (L6372-6404), F.1 to F.1.4 (L6453-6724), F.5 and F.5.1 (L6852-6943), F.8 (L6971-6983). RFC 9846 errata: 4 reported, 1 verified (9040,
+appendix E.2, not touched here). RFC 8446 errata (all 49 read): 6204 and 6205 (held for document update: external PSKs and certificates,
+`CertificateRequest` after an external PSK; RFC 9846 4.4.2 paragraph 6 and F.1 paragraph 9 carry the corrected text and are what the rows
+follow), 8794 (held, the figure of section 2.3 and `EndOfEarlyData`: the text of 4.6 is followed), 6126, 6127 and 7003 (not applicable).
+RFC 8448 section 4 (the "Resumed 0-RTT Handshake" trace, L872-1616; errata 5645 and 5720 read: neither changes a value used) is replayed
+byte for byte in `tests/traces.rs`. RFC 9257 and RFC 9258 (external PSK guidance and importers): searched for test vectors, none, so no
+external PSK vector is published; the external PSK evidence is the independent chain in `tests/psk_early.rs` and the OpenSSL runs of
+`docs/notes/interop.md`. Not read: RFC 9257 and RFC 9258 beyond that search (importers are not built), RFC 8773 (certificates with external
+PSKs), RFC 8470 (HTTP over 0-RTT, an application profile), RFC 7301 beyond what 4.3.10 says of ALPN, and RFC 9846 4.2.4 and 4.3.1 for this change
+(read for the earlier work).

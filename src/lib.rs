@@ -18,7 +18,8 @@
 //! Also built, **off by default and never reached by accident**: a TLS 1.0 and TLS 1.1 client (`tls10`; RFC 8996 says
 //! both MUST NOT be used) for the one peer class that still speaks nothing newer, behind `tls::Config::legacy_tls`.
 //!
-//! Not provided: X.509, I/O, randomness, a clock, 0-RTT, client certificates, renegotiation.
+//! Not provided: X.509, I/O, randomness, a clock, renegotiation. Client certificates, externally provisioned PSKs (with `psk_ke`) and 0-RTT early data
+//! are built and off unless the caller asks (`tls13::PskConfig`, `tls13_server_resume::EarlyDataPolicy`; 0-RTT is replayable by nature).
 //!
 //! # Modules
 //!

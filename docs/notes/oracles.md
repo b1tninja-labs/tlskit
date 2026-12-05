@@ -123,3 +123,12 @@ extendedKeyUsage=clientAuth` and the same with `-newkey rsa:2048`. SHA-256 of th
 `tlskit-cli/tests/commands::connect_with_a_client_certificate`, which pins the leaf and lets the `tlskit` binary talk to its own
 listener; nothing runs OpenSSL at test time. The interop runs that used them (`s_server -Verify`, `s_client -cert`, post-handshake
 authentication with the `c` console command) are tabulated in `docs/notes/clientauth.md`; no captured byte of any of them is a test vector.
+
+## External PSKs and 0-RTT (2026-12-05)
+
+No value in `tests/psk_early.rs` is an oracle: RFC 9257 and RFC 9258 publish no vector for an external PSK handshake, so the
+external binder, the zero input of `psk_ke` and the early secrets are recomputed in the test from the RFC 9846 formulas with the
+independent `Alg` of `tests/common/tls13_peer.rs` (HMAC and HKDF over the crate's own hashes, not `resume`), and the 0-RTT path is
+checked byte for byte against RFC 8448 section 4 in `tests/traces.rs` (`tests/common/rfc8448_resumption.rs` gained the early
+secrets and the records of that section, transcribed from the RFC text read through `rfc_read` on 2026-12-05). OpenSSL 3.5.6 was run
+once as a peer (`docs/notes/interop.md`): no captured byte is stored anywhere.

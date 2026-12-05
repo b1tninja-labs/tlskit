@@ -220,3 +220,26 @@ read from the certificate by `tlskit-pki`).
 OpenSSL sends an empty application record before the data of a TLS 1.0 write (its own BEAST countermeasure); the engine accepts it (a zero-length application record is legal, RFC 2246
 section 6.2.1 is not among the sections read: observed, not derived). The extended master secret was agreed in every run. Not run: Windows (Schannel) 7 or Server 2008 R2 guests (the RDP peer
 class this exists for; the owner's lab), other TLS libraries, 3DES.
+
+## External PSKs and 0-RTT with OpenSSL (2026-12-05, one time, outside `cargo test`)
+
+Peer: `C:\Program Files\Git\usr\bin\openssl.exe`, OpenSSL 3.5.6 (7 Apr 2026). Harness: a throw-away Rust integration test over
+`std::net` TCP (kept outside the repository, deleted after the run) that drove `tls13::Client` and `tls13::Server` against
+`openssl s_server` and `openssl s_client` started as child processes (killed by the handle that started them). The server
+certificate was made for the key `[0x42; 32]` (`openssl ec` over a hand-built SEC1 DER, `openssl req -x509`, 2 days). All four
+runs below passed on the first attempt; nothing here is part of the test suite, and no third-party peer is in the dev set
+(`AGENTS.md` invariant 10).
+
+| # | Direction | Command line (abridged) | Result |
+|---|---|---|---|
+| A1 | tlskit client, external PSK, `psk_dhe_ke` | `s_server -tls1_3 -psk 4242..42 -psk_identity interop-identity -nocert -ciphersuites TLS_AES_128_GCM_SHA256` | connected, `accepted_psk = External`, group X25519, suite 0x1301, "hello from tlskit..." printed by `s_server` |
+| A2 | same, client lists `psk_ke` only | adds `-allow_no_dhe_kex` | connected, **no key_share** (`named_group = None`), data delivered: OpenSSL accepts `psk_ke` with an external PSK |
+| A3 | same, client lists both modes | `-allow_no_dhe_kex` | connected with X25519 (`psk_dhe_ke` preferred by OpenSSL too) |
+| B1, B2 | OpenSSL client, tlskit server with a `MemoryPskStore` | `s_client -tls1_3 -psk 4242..42 -psk_identity interop-identity` (also with `-allow_no_dhe_kex`) | connected, `accepted_psk = External`, X25519, "ping from openssl" received, "pong from tlskit" printed |
+| C | tlskit client 0-RTT to `s_server -early_data -max_early_data 16384` | run 1: full handshake, 2 tickets stored, ticket carries `early_data` (16384, suite 0x1301); run 2: `PskConfig::early_data`, `send_early_data` before any server byte | `early_data_status = Accepted`, resumed, early exporter available; `s_server` printed "early hello from tlskit" then "after the handshake" |
+| D | OpenSSL client 0-RTT to the tlskit server (`EarlyDataPolicy` with `SingleUseTickets` and a ledger) | run 1: `s_client -sess_out sess.pem` (full handshake); run 2: `s_client -sess_in sess.pem -early_data early.txt` | `early_data_accepted`, `poll_early_data` returned "early hello from openssl", then "second connection" as application data |
+
+What it shows: the `ext binder` label, the zero (EC)DHE input of `psk_ke`, the 0-value `obfuscated_ticket_age`, `early_data` in
+both directions, `EndOfEarlyData` and the transcript that includes it all agree with an independent implementation. What it does not
+show: OpenSSL's replay handling (it was not attacked), HelloRetryRequest with 0-RTT, ALPN mismatch, an OpenSSL server that
+rejects early data. Those paths are covered only by the crate's own tests.

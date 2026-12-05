@@ -797,8 +797,7 @@ fn rfc8448_resumption_byte_for_byte() {
     assert_eq!(c.take_output(), unhex(r::EARLY_DATA_RECORD));
     // More than the 1024 octets of the ticket cannot be sent.
     assert!(c.send_early_data(&[0u8; 1019]).is_err());
-    c.send_early_data(&[0u8; 1018]).unwrap();
-    let _ = c.take_output();
+    assert!(c.take_output().is_empty(), "a refused write sends nothing");
 
     // The server's ServerHello record and its protected flight (EncryptedExtensions with early_data, Finished).
     let mut sh_rec = vec![0x16, 0x03, 0x03, 0x00, 0x60];

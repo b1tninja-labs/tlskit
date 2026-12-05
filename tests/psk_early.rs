@@ -2152,11 +2152,20 @@ fn the_client_requires_identity_zero_when_the_server_accepts_early_data() {
             },
         )
         .unwrap();
-        let s = ServerHandshake::new(server_cfg(), server_inputs(), Sig)
+        let mut s = ServerHandshake::new(server_cfg(), server_inputs(), Sig)
             .unwrap()
-            .with_external_psks(ExternalPskConfig::new(ext_store(ext_psk())))
+            .with_external_psks(ExternalPskConfig::new(ext_store(
+                ext_psk()
+                    .with_early_data(EarlyDataParams {
+                        max_early_data_size: 100,
+                        suite: SUITE,
+                        alpn: None,
+                    })
+                    .unwrap(),
+            )))
             .with_early_data(policy_recording())
             .unwrap();
+        s.set_time(T0);
         (h, s)
     };
     let add_early = |t: u8, m: Vec<u8>| {
@@ -2274,4 +2283,90 @@ fn no_ticket_is_sent_to_a_client_whose_modes_the_server_cannot_use() {
             "{allow} {modes:?}"
         );
     }
+}
+
+#[test]
+fn a_corrupted_record_after_end_of_early_data_is_bad_record_mac_not_skipped() {
+    // Once early data is accepted nothing is skipped: after EndOfEarlyData the client's records are under the handshake
+    // keys and a record that does not decrypt ends the connection (5.2), unlike the trial decryption of rejected data.
+    let mut store = MemorySessionStore::new(4, Policy12::default());
+    first_connection(&mut store, Some(policy_recording()), None, None);
+    let t1 = T0 + 5_000;
+    let mut c = early_client(&mut store, t1, None, 0x5e);
+    c.send_early_data(b"data").unwrap();
+    let mut s = resuming_server(resumption(t1, 1, None), Some(policy_recording()), &[]);
+    s.set_time(t1);
+    s.handle_input(&c.take_output()).unwrap();
+    assert!(s.early_data_accepted());
+    c.handle_input_at(&s.take_output(), t1).unwrap();
+    // The client's answer: the EndOfEarlyData record (early keys) and the Finished record (handshake keys).
+    let out = c.take_output();
+    let first = 5 + usize::from(u16::from_be_bytes([out[3], out[4]]));
+    let mut bad = out[..first].to_vec();
+    let mut finished = out[first..].to_vec();
+    let n = finished.len();
+    finished[n - 1] ^= 1;
+    bad.extend_from_slice(&finished);
+    assert_eq!(s.handle_input(&bad), Err(Error::Alert(Alert::BadRecordMac)));
+    assert!(s.is_dead());
+}
+
+#[test]
+fn the_recording_key_is_the_validated_binder_not_the_whole_hello() {
+    // 8.2: "the server MUST derive the storage key only from validated sections of the ClientHello". The server selects the
+    // first identity it knows and validates only that binder; an attacker who changes the binder of an identity the server
+    // does not check must not make a repeat look new.
+    let known = ext_psk()
+        .with_early_data(EarlyDataParams {
+            max_early_data_size: 512,
+            suite: SUITE,
+            alpn: None,
+        })
+        .unwrap();
+    let other = ExternalPsk::new(b"a second identity", &[0x77; 32], KdfHash::Sha256).unwrap();
+    let mut c = Client::new_with_psks(
+        client_cfg(Some(vec![1]), None),
+        inputs(0x5f),
+        Auth::default(),
+        ResumeConfig::off(),
+        PskConfig {
+            external: vec![known.clone(), other],
+            early_data: true,
+            ..PskConfig::default()
+        },
+    )
+    .unwrap();
+    let hello = c.take_flight().unwrap();
+    let state = std::sync::Arc::new(std::sync::Mutex::new(recording()));
+    struct Shared(std::sync::Arc<std::sync::Mutex<ReplayState>>);
+    impl AntiReplay for Shared {
+        fn record(&mut self, q: &ReplayQuery<'_>) -> bool {
+            self.0.lock().unwrap().record(q)
+        }
+    }
+    let mk = || {
+        let mut s = ext_server(ExternalPskConfig::new(ext_store(known.clone())))
+            .with_early_data(EarlyDataPolicy::new(
+                MAX_EARLY,
+                ReplayDefence::ClientHelloRecording(Box::new(Shared(state.clone()))),
+            ))
+            .unwrap();
+        s.set_time(T0);
+        s
+    };
+    let mut s1 = mk();
+    s1.handle_input(&hello).unwrap();
+    assert!(s1.early_data_accepted());
+    // The same hello with the last octet (the binder of the identity the server does not select) changed.
+    let mut altered = hello.clone();
+    let n = altered.len();
+    altered[n - 1] ^= 1;
+    let mut s2 = mk();
+    s2.handle_input(&altered).unwrap();
+    assert_eq!(s2.handshake().accepted_psk(), Some(PskKind::External));
+    assert!(
+        !s2.early_data_accepted(),
+        "a repeat, whatever the unvalidated binder says"
+    );
+    assert_eq!(state.lock().unwrap().len(), 1);
 }
