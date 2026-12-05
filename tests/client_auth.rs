@@ -926,6 +926,70 @@ fn tls13_the_signature_algorithms_of_the_request_decide_the_credential() {
     );
 }
 
+/// RFC 9846 4.3.3 and 4.5.1.2 (backlog B6): the server's `signature_algorithms_cert` is what its certificate
+/// validation accepts, so a client with several credentials prefers the one whose declared chain signatures all fit it
+/// (its `signature_algorithms` when the extension is absent), uses another only when none fits, and never one signed
+/// with SHA-1 the request does not list. A request carries the extension when its list holds a PKCS#1 v1.5 or SHA-1
+/// scheme a CertificateVerify may not use.
+#[test]
+fn tls13_the_signature_algorithms_cert_of_the_request_ranks_the_credentials() {
+    let by_tag = |tag: u8, chain_schemes: &[SignatureScheme]| {
+        ClientCredential::new(
+            vec![vec![0x30, 0x03, 0x02, 0x01, tag]],
+            Box::new(EcdsaSigner::p256(client_key())),
+        )
+        .with_chain_signature_schemes(chain_schemes.to_vec())
+    };
+    let ecdsa = SignatureScheme::ECDSA_SECP256R1_SHA256;
+    let (pkcs1_256, pkcs1_512) = (
+        SignatureScheme::RSA_PKCS1_SHA256,
+        SignatureScheme::RSA_PKCS1_SHA512,
+    );
+    let sha1 = SignatureScheme(0x0201);
+    // The request: ECDSA for the CertificateVerify, plus PKCS#1 SHA-256 (and `extra`) for certificates only.
+    let run = |creds: Vec<ClientCredential>, extra: &[SignatureScheme]| {
+        let mut list = vec![ecdsa, pkcs1_256];
+        list.extend_from_slice(extra);
+        let auth = Auth::new();
+        let mut client = facade(v13(), &auth, creds);
+        let mut server = server13(&auth, only(&list, ClientAuthMode::Optional));
+        let o = pump(&mut client, &mut server);
+        assert!(o.client.is_none() && o.server.is_none(), "{o:?}");
+        server
+            .handshake()
+            .client_certificates()
+            .first()
+            .map(|c| c[4])
+    };
+    // The second credential fits and the first does not: the second, though it is listed later.
+    assert_eq!(
+        run(vec![by_tag(1, &[pkcs1_512]), by_tag(2, &[pkcs1_256])], &[]),
+        Some(2)
+    );
+    // One that fits comes first anyway; one with no stated schemes always fits.
+    assert_eq!(
+        run(vec![by_tag(1, &[pkcs1_256]), by_tag(2, &[pkcs1_256])], &[]),
+        Some(1)
+    );
+    assert_eq!(
+        run(vec![by_tag(1, &[]), by_tag(2, &[pkcs1_256])], &[]),
+        Some(1)
+    );
+    // None fits, none involves SHA-1: the fallback chain is sent (4.5.1.2 paragraph 9).
+    assert_eq!(run(vec![by_tag(1, &[pkcs1_512])], &[]), Some(1));
+    // SHA-1 the request does not list: never sent, so the client sends an empty Certificate.
+    assert_eq!(run(vec![by_tag(1, &[sha1])], &[]), None);
+    assert_eq!(
+        run(vec![by_tag(1, &[sha1]), by_tag(2, &[pkcs1_512])], &[]),
+        Some(2)
+    );
+    // SHA-1 the request lists (last): the chain fits.
+    assert_eq!(
+        run(vec![by_tag(1, &[sha1]), by_tag(2, &[pkcs1_256])], &[sha1]),
+        Some(1)
+    );
+}
+
 #[test]
 fn tls13_a_credential_whose_signer_only_has_a_pkcs1_scheme_is_never_used_in_a_certificate_verify() {
     // RFC 9846 4.5.2 / 4.3.3: rsa_pkcs1_* is for certificates only. The request lists it (as the server's own

@@ -451,3 +451,15 @@ only; the update concerns the Connection ID and the `rrc` subprotocol, which are
 RFC 8448 (the SIMPLE trace values) for the test-side key schedule. Not read: RFC 9146 (Connection ID), RFC 9853 beyond the lines above, RFC 9147
 sections 9 to 14 beyond the normative view read for the matrix. No third-party DTLS 1.3 peer: Git's OpenSSL 3.5.6 has no `-dtls1_3` option
 (`s_server -dtls1_3` is "Unknown option"), recorded in `docs/notes/dtls13-handshake.md`.
+## TLS 1.3 extensions of M12: B10, B6, B8, B5, B9 (branch `tls13ext`, 2026-12-05; `docs/notes/tls13-ext.md`)
+
+Through `rfc_info`, `rfc_errata` and `rfc_read`. B10: RFC 9846 (PROPOSED STANDARD, current) 4.3 (L1504-1704, table 1: the extensions of each message,
+`client_certificate_type` and `server_certificate_type` are CH and EE, `status_request` CH, CR, CT, `signature_algorithms_cert` CH, CR), 9.2 (L4552-4613,
+paragraphs 7 and 8: a server MAY require `server_name`), 4.5.1 and 4.5.1.1 to 4.5.1.3 (L2783-3009, the Certificate structure with `X509(0)` and
+`RawPublicKey(2)`, certificate selection by `server_name` and the offered algorithms); RFC 6066 (PROPOSED STANDARD, current, updated by RFC 8446 and 9846;
+errata 3283 and 4817 verified, neither changes a rule used) section 3 (L292-412, paragraph 7: the unrecognised name, paragraph 13: the empty
+acknowledgement) and section 8 (L765-877) and 9 (L878-934). Not read for this step: RFC 6066 sections 4 to 7.
+B6: RFC 9846 4.3.3 (L1799-1967, paragraphs 1, 2, 6 to 10) and 4.5.1.2 (inside L2783-3009: paragraphs 7 to 11, certificate selection), 4.3.4 not re-read.
+B8: RFC 9846 4.5.1 and 4.5.1.1 (L2783-3009), RFC 6066 8 and 9 (L765-934) and the verified errata 3283 and 4817; RFC 6961 (OBSOLETE, status only) and RFC 6960 not read.
+B5: RFC 7250 (PROPOSED STANDARD, current; one erratum held for document update, 5013, on the IANA text) sections 1 to 7 (L121-766: structure, client and server behaviour, the three examples, security considerations and IANA); RFC 9846 4.3 (L1504-1704, table 1) and 4.5.1 (L2783-3009). Not read: RFC 7250 Appendix A (L919-975) and RFC 6091.
+B9: RFC 9846 4.3.1 (L1705-1764), 4.2.3 (L1329-1443) and Appendix E.2 (L6332-6351), `rfc_errata` RFC 9846 (4 reported, 1 verified: 9040; reported 9042 and 9043 on the TLS 1.1 sentinel, 9157 and 9161 not touched). RFC 8446 `rfc_errata` read in full (not applicable).

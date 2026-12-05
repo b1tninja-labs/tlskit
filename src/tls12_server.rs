@@ -169,6 +169,7 @@ impl core::fmt::Debug for Credential {
 
 /// What the server offers and requires.
 #[derive(Debug)]
+#[allow(clippy::struct_excessive_bools)] // independent switches, each read separately
 pub struct ServerConfig {
     /// The credentials; the first one that fits the selected suite is used.
     pub credentials: Vec<Credential>,
@@ -186,6 +187,10 @@ pub struct ServerConfig {
     /// The server also supports TLS 1.3: set the downgrade sentinel in `ServerHello.random` (RFC 9846 section
     /// 4.2.3). Default `false`.
     pub tls13_capable: bool,
+    /// Refuse a `ClientHello` without a `server_name` extension with `missing_extension` (RFC 9846 section 9.2 lets a server
+    /// require it and says to answer so; the alert is the TLS 1.3 one and a TLS 1.2 client has no other for it). Default
+    /// `false`. Checked before anything else about the hello is judged but its framing.
+    pub require_server_name: bool,
     /// Request a client certificate (RFC 5246 section 7.4.4). `None` (the default): never. Needs an Authenticator,
     /// see [`ServerHandshake::with_client_authenticator`]; without one the handshake fails with `internal_error`
     /// when the request is due.
@@ -214,6 +219,7 @@ impl ServerConfig {
             allow_rsa_key_transport: false,
             require_extended_master_secret: true,
             tls13_capable: false,
+            require_server_name: false,
             client_auth: None,
         }
     }
@@ -482,10 +488,12 @@ fn scheme_in(list: Option<&[u16]>, s: SignatureScheme, default: SignatureScheme)
 
 /// What the configuration fixed for the whole handshake.
 #[derive(Clone, Copy)]
+#[allow(clippy::struct_excessive_bools)] // independent switches, each read separately
 struct Policy {
     allow_rsa: bool,
     require_ems: bool,
     tls13: bool,
+    require_server_name: bool,
 }
 
 /// The TLS 1.2 server handshake. See the module documentation.
@@ -608,6 +616,7 @@ impl ServerHandshake {
                 allow_rsa: config.allow_rsa_key_transport,
                 require_ems: config.require_extended_master_secret,
                 tls13: config.tls13_capable,
+                require_server_name: config.require_server_name,
             },
             rng,
             client_random: [0; 32],
@@ -1355,6 +1364,9 @@ impl ServerHandshake {
     #[allow(clippy::too_many_lines)]
     fn on_client_hello(&mut self, body: &[u8]) -> Step<Vec<Output>> {
         let h = parse_client_hello(body, self.dtls.is_some())?;
+        if self.policy.require_server_name && h.server_name.is_none() {
+            return fail(Alert::MissingExtension, "server_name is required");
+        }
         // A client_version below 1.2 cannot be served; one above it is served at 1.2 (RFC 5246 section 7.4.1.3, RFC
         // 5746 section 3.6). When supported_versions is present it decides (RFC 9846 appendix E.2).
         // DTLS version numbers count down: DTLS 1.0 is 0xFEFF, 1.2 is 0xFEFD, and anything not 0xFE.. is no DTLS.
@@ -1363,7 +1375,9 @@ impl ServerHandshake {
         } else {
             h.version < msg::TLS12_VERSION
         };
-        if too_low {
+        // RFC 9846 section 4.3.1 paragraph 4: with `supported_versions` present the server MUST NOT use legacy_version
+        // for version negotiation, so a low value there is no reason to refuse (DTLS has no such extension).
+        if too_low && (self.dtls.is_some() || h.versions.is_none()) {
             return fail(Alert::ProtocolVersion, "client_version below TLS 1.2");
         }
         if let Some(v) = &h.versions {

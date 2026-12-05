@@ -363,9 +363,17 @@ struct Rec {
     content: Vec<u8>,
     chain: Vec<Vec<u8>>,
     name: Option<String>,
+    /// The stapled responses `on_certificate_status` saw, and what to answer.
+    statuses: Vec<(usize, Vec<u8>)>,
+    reject_status: Option<Alert>,
 }
 
 impl Authenticator for Rec {
+    fn on_certificate_status(&mut self, s: &tlskit::auth::CertificateStatus<'_>) -> Verdict {
+        self.statuses.push((s.entry, s.response.to_vec()));
+        self.reject_status.map_or(Verdict::Accept, Verdict::Reject)
+    }
+
     fn authenticate_server(&mut self, a: &ServerAuth<'_>) -> Verdict {
         self.calls += 1;
         self.scheme = a.scheme.0;
@@ -430,10 +438,16 @@ impl Run {
         Self::with(cfg, false)
     }
     fn with(cfg: Config, compat: bool) -> Self {
+        Self::with_all(cfg, compat, Rec::default())
+    }
+    fn with_rec(cfg: Config, rec: Rec) -> Self {
+        Self::with_all(cfg, false, rec)
+    }
+    fn with_all(cfg: Config, compat: bool, rec: Rec) -> Self {
         let suite = cfg.cipher_suites[0].0;
         let mut cfg = cfg;
         cfg.compatibility_mode = compat;
-        let mut h = Handshake::new(cfg, client_inputs(compat), Rec::default()).expect("new");
+        let mut h = Handshake::new(cfg, client_inputs(compat), rec).expect("new");
         let ch1 = take_hello(&mut h);
         assert!(h.poll().is_none());
         let ch = parse_ch(&ch1);
@@ -1336,6 +1350,82 @@ fn client_certificate_rules() {
     let mut r = Run::std();
     r.go_cert();
     r.refuse(&hs_msg(CT, &[0, 0, 0, 9, 0, 0, 5, 1]), Alert::DecodeError);
+}
+
+/// RFC 9846 4.5.1.1 and RFC 6066 section 8 (B8): the body of a server's `status_request` in a CertificateEntry is a
+/// CertificateStatus (type ocsp(1), a non-empty `OCSPResponse<1..2^24-1>`, nothing after it); every response goes to
+/// the Authenticator in chain order, whose refusal is the alert it names; the extension is accepted in any entry of
+/// the chain (an OCSP response for an intermediate), and a type other than ocsp is a decode error.
+#[test]
+fn client_certificate_status_rules() {
+    let with_status = || {
+        let mut cfg = base_config(&[0x1301]);
+        cfg.extensions.push(ClientExtension::StatusRequest);
+        cfg
+    };
+    let entry = |n: u8, status: Vec<u8>| (vec![n], vec![(X_STATUS, status)]);
+    let ok = |resp: &[u8]| {
+        let mut b = vec![1, 0, 0, u8::try_from(resp.len()).unwrap()];
+        b.extend_from_slice(resp);
+        b
+    };
+    // Malformed bodies: decode_error.
+    for bad in [
+        vec![],
+        vec![1],
+        vec![1, 0, 0],
+        vec![1, 0, 0, 0],
+        vec![1, 0, 0, 1],
+        vec![2, 0, 0, 1, 7],
+        vec![0, 0, 0, 1, 7],
+        vec![1, 0, 0, 1, 7, 9],
+    ] {
+        let mut r = Run::new(with_status());
+        r.go_cert();
+        r.refuse(
+            &Run::cert_msg(b"", &[entry(1, bad.clone())]),
+            Alert::DecodeError,
+        );
+    }
+    // Two entries, a response on each, in chain order; both reach the Authenticator and the accessor.
+    let mut r = Run::new(with_status());
+    r.go_cert();
+    r.feed(&Run::cert_msg(
+        b"",
+        &[entry(1, ok(&[7, 7])), (vec![2], vec![]), entry(3, ok(&[8]))],
+    ))
+    .expect("two responses");
+    assert_eq!(
+        r.h.authenticator().statuses,
+        [(0, vec![7, 7]), (2, vec![8])]
+    );
+    assert_eq!(r.h.certificate_status(), &[(0, vec![7, 7]), (2, vec![8])]);
+    // A refusal is the alert the Authenticator names, and the first refusal ends the handshake.
+    let mut r = Run::with_rec(
+        with_status(),
+        Rec {
+            reject_status: Some(Alert::BadCertificateStatusResponse),
+            ..Rec::default()
+        },
+    );
+    r.go_cert();
+    r.refuse(
+        &Run::cert_msg(b"", &[entry(1, ok(&[7])), entry(2, ok(&[8]))]),
+        Alert::BadCertificateStatusResponse,
+    );
+    assert_eq!(
+        r.h.authenticator().statuses.len(),
+        1,
+        "no second call after a refusal"
+    );
+    // Without the offer the response is unsupported_extension (the existing rule) and nothing reaches the Authenticator.
+    let mut r = Run::std();
+    r.go_cert();
+    r.refuse(
+        &Run::cert_msg(b"", &[entry(1, ok(&[7]))]),
+        Alert::UnsupportedExtension,
+    );
+    assert_eq!(r.h.authenticator().statuses, []);
 }
 
 #[test]
@@ -3259,4 +3349,76 @@ fn server_accepts_a_psk_hello_without_signature_algorithms() {
         );
         assert!(!s.handshake().is_resumed());
     }
+}
+
+/// RFC 7250 and RFC 9846 4.5.1 (B5), client side: the answers in EncryptedExtensions are one octet and one of the types
+/// the client offered; an answer to an extension that was not offered is `unsupported_extension`; with the raw public
+/// key type negotiated the server's Certificate holds exactly one entry, which the Authenticator receives as a raw key.
+#[test]
+fn client_certificate_type_rules() {
+    use tlskit::auth::CertificateType;
+    let rpk = CertificateType::RAW_PUBLIC_KEY;
+    let offering = |server: &[CertificateType], client: &[CertificateType]| {
+        let mut cfg = base_config(&[0x1301]);
+        cfg.server_certificate_types = server.to_vec();
+        cfg.client_certificate_types = client.to_vec();
+        cfg.extensions.push(ClientExtension::ServerCertificateType);
+        cfg.extensions.push(ClientExtension::ClientCertificateType);
+        cfg
+    };
+    // An answer the client did not offer (the list was X.509 only, so the extension was not sent): unsupported_extension.
+    for typ in [19u16, 20] {
+        let mut r = Run::new(offering(&[], &[]));
+        r.go_ee();
+        r.refuse(&Run::ee_msg(&[(typ, vec![2])]), Alert::UnsupportedExtension);
+    }
+    // Offered raw keys: the answer must be one octet naming an offered type; anything else is refused.
+    for typ in [19u16, 20] {
+        let (s, c) = if typ == 20 {
+            (&[rpk][..], &[][..])
+        } else {
+            (&[][..], &[rpk][..])
+        };
+        for (body, alert) in [
+            (vec![3], Alert::IllegalParameter),
+            (vec![0], Alert::IllegalParameter),
+            (vec![1], Alert::IllegalParameter),
+            (vec![], Alert::DecodeError),
+            (vec![2, 2], Alert::DecodeError),
+            (vec![1, 2], Alert::DecodeError),
+        ] {
+            let mut r = Run::new(offering(s, c));
+            r.go_ee();
+            r.refuse(&Run::ee_msg(&[(typ, body.clone())]), alert);
+        }
+        let mut r = Run::new(offering(s, c));
+        r.go_ee();
+        r.feed(&Run::ee_msg(&[(typ, vec![2])]))
+            .expect("the offered type");
+        assert_eq!(
+            if typ == 20 {
+                r.h.server_certificate_type()
+            } else {
+                r.h.client_certificate_type()
+            },
+            rpk
+        );
+    }
+    // Offered both types: an answer of X.509 is allowed and the default.
+    let mut r = Run::new(offering(&[rpk, CertificateType::X509], &[]));
+    r.go_ee();
+    r.feed(&Run::ee_msg(&[(20, vec![0])]))
+        .expect("X.509 was offered");
+    assert_eq!(r.h.server_certificate_type(), CertificateType::X509);
+    // With the raw type negotiated the Certificate holds one entry, the key; two are illegal_parameter.
+    let mut r = Run::new(offering(&[rpk], &[]));
+    r.go_ee();
+    r.feed(&Run::ee_msg(&[(20, vec![2])])).unwrap();
+    r.refuse(&Run::good_cert(), Alert::IllegalParameter);
+    let mut r = Run::new(offering(&[rpk], &[]));
+    r.go_ee();
+    r.feed(&Run::ee_msg(&[(20, vec![2])])).unwrap();
+    r.feed(&Run::cert_msg(b"", &[(vec![7, 7, 7], vec![])]))
+        .expect("one SubjectPublicKeyInfo");
+    assert_eq!(r.h.peer_certificates(), [vec![7, 7, 7]]);
 }

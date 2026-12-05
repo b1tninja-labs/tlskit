@@ -57,8 +57,8 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use crate::auth::{
-    Authenticator, ClientCredential, ProtocolVersion, ServerAuth, SignatureScheme, Verdict,
-    select_credential,
+    Authenticator, CertificateStatus, CertificateType, ClientCredential, ProtocolVersion,
+    RawPublicKeyAuth, ServerAuth, SignatureScheme, Verdict, select_credential,
 };
 use crate::ct;
 use crate::error::{Alert, Error, Result};
@@ -79,7 +79,9 @@ pub use crate::tls13_msg::MessageBuffer;
 use crate::tls13_resume::ResumeState;
 pub use crate::tls13_resume::{PskConfig, ResumeConfig};
 pub use crate::tls13_server::{
-    Server, ServerConfig, ServerExtension, ServerHandshake, ServerInputs, ServerSecrets, Signer,
+    CredentialChoice, CredentialInfo, CredentialRequest, CredentialSelector, NameSelector, Server,
+    ServerConfig, ServerCredential, ServerExtension, ServerHandshake, ServerInputs, ServerSecrets,
+    Signer, UnrecognizedNamePolicy,
 };
 
 /// A TLS 1.3 cipher suite code point (RFC 9846, appendix B.4).
@@ -178,6 +180,23 @@ pub enum ClientExtension {
     SupportedVersions,
     /// `signature_algorithms` from [`Config::signature_algorithms`].
     SignatureAlgorithms,
+    /// `server_certificate_type` (RFC 7250 section 3, RFC 9846 section 4.3 table 1) from
+    /// [`Config::server_certificate_types`]: the certificate types this client can process from the server, most
+    /// preferred first. Omitted when the list holds no type other than the default X.509 (RFC 7250 section 4.1).
+    ServerCertificateType,
+    /// `client_certificate_type` (RFC 7250) from [`Config::client_certificate_types`]: the types this client can provide
+    /// when asked for a certificate. Omitted when the list holds no type other than X.509.
+    ClientCertificateType,
+    /// `status_request` (RFC 6066 section 8, RFC 9846 section 4.5.1.1): asks the server to staple an OCSP response for
+    /// its certificate (`status_type` ocsp, no responder IDs and no request extensions). A server that has one sends
+    /// it in the `status_request` extension of a CertificateEntry; the engine decodes it, gives it to
+    /// [`Authenticator::on_certificate_status`] and reports it as [`Event::CertificateStatus`]. Without this entry a
+    /// stapled response is `unsupported_extension` (RFC 9846 section 4.3 paragraph 9).
+    StatusRequest,
+    /// `signature_algorithms_cert` (RFC 9846 section 4.3.3) from [`Config::signature_algorithms_cert`]: sent only when
+    /// that list is set and differs from [`Config::signature_algorithms`] (a client with one policy for both may omit
+    /// the extension).
+    SignatureAlgorithmsCert,
     /// `cookie`: present only in the second ClientHello after a HelloRetryRequest that carried one.
     Cookie,
     /// `post_handshake_auth` (RFC 9846, section 4.3.6, empty `extension_data`): the client is willing to answer a
@@ -226,6 +245,21 @@ pub struct Config {
     pub key_share_groups: Vec<NamedGroup>,
     /// The `signature_algorithms` code points, most preferred first (legacy SHA-1 values last).
     pub signature_algorithms: Vec<u16>,
+    /// The schemes the client accepts in the signatures of certificates, when that differs from
+    /// [`Config::signature_algorithms`] (RFC 9846 section 4.3.3: without the extension the first list applies to both).
+    /// Sent by the [`ClientExtension::SignatureAlgorithmsCert`] entry of [`Config::extensions`], which
+    /// [`Config::with_signature_algorithms_cert`] adds. The same rules as for `signature_algorithms`: no MD5, SHA-224 or
+    /// DSA scheme, the legacy SHA-1 schemes last.
+    pub signature_algorithms_cert: Option<Vec<u16>>,
+    /// The certificate types the client accepts from the server, most preferred first (RFC 7250). Sent by
+    /// [`ClientExtension::ServerCertificateType`] unless it holds only [`CertificateType::X509`]. Only X.509 and raw
+    /// public keys exist in TLS 1.3 (OpenPGP must not be used, RFC 9846 section 4.5.1); a raw public key reaches the
+    /// Authenticator through [`Authenticator::authenticate_server_raw_public_key`], whose default rejects. Empty: X.509.
+    pub server_certificate_types: Vec<CertificateType>,
+    /// The certificate types the client can provide when the server asks for a certificate, most preferred first,
+    /// listing only types some credential of [`Handshake::set_client_credentials`] serves (RFC 7250 section 4.1). Sent by
+    /// [`ClientExtension::ClientCertificateType`] unless it holds only X.509. Empty: X.509.
+    pub client_certificate_types: Vec<CertificateType>,
     /// The ClientHello extensions in wire order.
     pub extensions: Vec<ClientExtension>,
     /// Compatibility mode (Appendix E.4): the legacy session id must then be 32 octets, and a dummy
@@ -260,6 +294,9 @@ impl Default for Config {
                 SignatureScheme::RSA_PKCS1_SHA384.0,
                 SignatureScheme::RSA_PKCS1_SHA512.0,
             ],
+            signature_algorithms_cert: None,
+            server_certificate_types: Vec::new(),
+            client_certificate_types: Vec::new(),
             extensions: alloc::vec![
                 ClientExtension::ServerName,
                 ClientExtension::SupportedGroups,
@@ -272,6 +309,44 @@ impl Default for Config {
             certificate_request: CertificateRequestPolicy::SendEmptyCertificate,
         }
     }
+}
+
+impl Config {
+    /// Sets [`Config::signature_algorithms_cert`] and puts [`ClientExtension::SignatureAlgorithmsCert`] right after
+    /// `signature_algorithms` in [`Config::extensions`] when it is not listed yet.
+    #[must_use]
+    pub fn with_signature_algorithms_cert(mut self, schemes: Vec<u16>) -> Self {
+        self.signature_algorithms_cert = Some(schemes);
+        if !self
+            .extensions
+            .contains(&ClientExtension::SignatureAlgorithmsCert)
+        {
+            let at = self
+                .extensions
+                .iter()
+                .position(|e| matches!(e, ClientExtension::SignatureAlgorithms))
+                .map_or(self.extensions.len(), |p| p + 1);
+            self.extensions
+                .insert(at, ClientExtension::SignatureAlgorithmsCert);
+        }
+        self
+    }
+}
+
+/// A `CertificateStatus` (RFC 6066 section 8) from the `status_request` extension of a CertificateEntry: `status_type`
+/// ocsp(1) and an `OCSPResponse<1..2^24-1>`. Another status type, an empty response or trailing octets is a decode
+/// error (RFC 9846 section 4.3 paragraph 6).
+fn parse_certificate_status(data: &[u8]) -> Result<&[u8]> {
+    let mut r = Reader::new(data);
+    if r.u8()? != 1 {
+        return Err(Error::Invalid("unknown CertificateStatusType"));
+    }
+    let response = r.vec24()?.rest();
+    r.finish()?;
+    if response.is_empty() {
+        return Err(Error::Invalid("empty OCSPResponse"));
+    }
+    Ok(response)
 }
 
 /// What a client that also offers TLS 1.2 adds to the ClientHello this engine builds (the combined client of the
@@ -738,6 +813,14 @@ pub struct Handshake<A: Authenticator> {
     group: Option<u16>,
     server_scheme: Option<u16>,
     chain: Vec<Vec<u8>>,
+    /// The certificate type the server selected for itself (`server_certificate_type` of EncryptedExtensions) and the one
+    /// it asked the client for (`client_certificate_type`); X.509 when neither was sent.
+    server_cert_type: CertificateType,
+    client_cert_type: CertificateType,
+    /// The OCSP responses the server stapled, as (index of the entry, DER response), in chain order.
+    certificate_status: Vec<(usize, Vec<u8>)>,
+    /// The accepted ones the owner of the engine has not yet been told of.
+    status_events: Vec<(usize, Vec<u8>)>,
     /// The CertificateRequest of the main handshake, kept until the client's flight is built.
     request: Option<Request>,
     credentials: Vec<ClientCredential>,
@@ -1073,6 +1156,10 @@ impl<A: Authenticator> Handshake<A> {
             pha_transcript: None,
             client_scheme: None,
             server_extensions: Vec::new(),
+            server_cert_type: CertificateType::X509,
+            client_cert_type: CertificateType::X509,
+            certificate_status: Vec::new(),
+            status_events: Vec::new(),
             update_requested_outstanding: false,
             write_generation: 0,
             closure: Closure::default(),
@@ -1232,15 +1319,19 @@ impl<A: Authenticator> Handshake<A> {
         }
         // 4.3.3: no MD5, SHA-224 or DSA pair, and the legacy SHA-1 values (rsa_pkcs1_sha1, ecdsa_sha1) lowest priority.
         // A caller that must send such a list byte for byte (a trace replay) uses a `ClientExtension::Raw` entry.
-        let mut legacy_seen = false;
-        for s in &cfg.signature_algorithms {
-            if obsolete_scheme(*s) {
-                return Err(Error::Invalid("obsolete signature scheme"));
-            }
-            if matches!(*s, 0x0201 | 0x0203) {
-                legacy_seen = true;
-            } else if legacy_seen {
-                return Err(Error::Invalid("SHA-1 signature schemes must come last"));
+        for list in core::iter::once(&cfg.signature_algorithms)
+            .chain(cfg.signature_algorithms_cert.as_ref())
+        {
+            let mut legacy_seen = false;
+            for s in list {
+                if obsolete_scheme(*s) {
+                    return Err(Error::Invalid("obsolete signature scheme"));
+                }
+                if matches!(*s, 0x0201 | 0x0203) {
+                    legacy_seen = true;
+                } else if legacy_seen {
+                    return Err(Error::Invalid("SHA-1 signature schemes must come last"));
+                }
             }
         }
         // 4.3.8: the shares appear in the order of `supported_groups` (a non-contiguous subset is allowed).
@@ -1283,6 +1374,24 @@ impl<A: Authenticator> Handshake<A> {
         })) && cfg.signature_algorithms.is_empty()
         {
             return Err(Error::Invalid("no signature algorithm"));
+        }
+        if cfg
+            .signature_algorithms_cert
+            .as_ref()
+            .is_some_and(|l| l.is_empty() || l.len() > 0x7ff0)
+        {
+            return Err(Error::Invalid("signature_algorithms_cert length"));
+        }
+        // RFC 7250 section 3 and RFC 9846 section 4.5.1: X.509 and raw public keys, each at most once.
+        for list in [&cfg.server_certificate_types, &cfg.client_certificate_types] {
+            for (i, t) in list.iter().enumerate() {
+                if *t != CertificateType::X509 && *t != CertificateType::RAW_PUBLIC_KEY {
+                    return Err(Error::Unsupported("certificate type"));
+                }
+                if list[..i].contains(t) {
+                    return Err(Error::Invalid("duplicate certificate type"));
+                }
+            }
         }
         if need(listed(|e| matches!(e, ClientExtension::KeyShare)))
             && cfg.key_share_groups.is_empty()
@@ -1329,6 +1438,10 @@ impl<A: Authenticator> Handshake<A> {
                 ClientExtension::KeyShare => ext::KEY_SHARE,
                 ClientExtension::SupportedVersions => ext::SUPPORTED_VERSIONS,
                 ClientExtension::SignatureAlgorithms => ext::SIGNATURE_ALGORITHMS,
+                ClientExtension::SignatureAlgorithmsCert => ext::SIGNATURE_ALGORITHMS_CERT,
+                ClientExtension::StatusRequest => ext::STATUS_REQUEST,
+                ClientExtension::ServerCertificateType => ext::SERVER_CERTIFICATE_TYPE,
+                ClientExtension::ClientCertificateType => ext::CLIENT_CERTIFICATE_TYPE,
                 ClientExtension::Cookie => ext::COOKIE,
                 ClientExtension::PostHandshakeAuth => ext::POST_HANDSHAKE_AUTH,
                 ClientExtension::PskKeyExchangeModes(m) => {
@@ -1469,6 +1582,52 @@ impl<A: Authenticator> Handshake<A> {
                 typ = ext::SIGNATURE_ALGORITHMS;
                 data.vec16(|l| {
                     for s in &cfg.signature_algorithms {
+                        l.u16(*s);
+                    }
+                    Ok(())
+                })?;
+            }
+            ClientExtension::ServerCertificateType | ClientExtension::ClientCertificateType => {
+                let server = matches!(e, ClientExtension::ServerCertificateType);
+                let list = if server {
+                    &cfg.server_certificate_types
+                } else {
+                    &cfg.client_certificate_types
+                };
+                // RFC 7250 section 4.1: with no type left but the default X.509 the extension is omitted.
+                if list.iter().all(|t| *t == CertificateType::X509) {
+                    return Ok(None);
+                }
+                typ = if server {
+                    ext::SERVER_CERTIFICATE_TYPE
+                } else {
+                    ext::CLIENT_CERTIFICATE_TYPE
+                };
+                data.vec8(|l| {
+                    for t in list {
+                        l.u8(t.0);
+                    }
+                    Ok(())
+                })?;
+            }
+            ClientExtension::StatusRequest => {
+                // RFC 6066 section 8: CertificateStatusRequest { ocsp(1), OCSPStatusRequest { responder_id_list<0..>
+                // empty, request_extensions<0..> empty } }.
+                typ = ext::STATUS_REQUEST;
+                data.bytes(&[1, 0, 0, 0, 0]);
+            }
+            ClientExtension::SignatureAlgorithmsCert => {
+                // 4.3.3: omitted when the policy for certificates is the one for the handshake.
+                let Some(list) = cfg
+                    .signature_algorithms_cert
+                    .as_ref()
+                    .filter(|l| **l != cfg.signature_algorithms)
+                else {
+                    return Ok(None);
+                };
+                typ = ext::SIGNATURE_ALGORITHMS_CERT;
+                data.vec16(|l| {
+                    for s in list {
                         l.u16(*s);
                     }
                     Ok(())
@@ -1726,6 +1885,8 @@ impl<A: Authenticator> Handshake<A> {
         self.secrets = Secrets::default();
         self.ephemerals.clear();
         self.chain.clear();
+        self.certificate_status.clear();
+        self.status_events.clear();
         self.request = None;
         self.pha_transcript = None;
         self.pending_write = None;
@@ -2145,6 +2306,26 @@ impl<A: Authenticator> Handshake<A> {
             kept.push((e.typ, e.data.to_vec()));
         }
         self.server_extensions = kept;
+        // RFC 7250 section 4.2: the server's choice is one octet and one of the types this client offered.
+        for e in &exts {
+            let offered = match e.typ {
+                ext::SERVER_CERTIFICATE_TYPE => &self.cfg.server_certificate_types,
+                ext::CLIENT_CERTIFICATE_TYPE => &self.cfg.client_certificate_types,
+                _ => continue,
+            };
+            let [t] = *e.data else {
+                return Err(Error::Invalid("certificate type"));
+            };
+            let t = CertificateType(t);
+            if !offered.contains(&t) {
+                return Err(alert(Alert::IllegalParameter));
+            }
+            if e.typ == ext::SERVER_CERTIFICATE_TYPE {
+                self.server_cert_type = t;
+            } else {
+                self.client_cert_type = t;
+            }
+        }
         if let Some(data) = early_ext {
             // EarlyDataIndication is `Empty` in EncryptedExtensions (section 4.3.10).
             if !data.is_empty() {
@@ -2194,8 +2375,9 @@ impl<A: Authenticator> Handshake<A> {
     ///
     /// The `signature_algorithms` extension must be there (`missing_extension`), an extension the table lists for
     /// other messages only is `illegal_parameter`, and an extension this client does not interpret is ignored
-    /// (`oid_filters`, `signature_algorithms_cert`, `compress_certificate` and the rest; the credential's chain is the
-    /// caller's choice, so the filters are the caller's to apply when it builds its credentials).
+    /// (`oid_filters`, `compress_certificate` and the rest; the credential's chain is the caller's choice, so the
+    /// filters are the caller's to apply when it builds its credentials). `signature_algorithms_cert` is read: it
+    /// ranks the credentials by their declared chain signatures ([`ClientCredential::chain_signature_schemes`]).
     fn read_request(&self, body: &[u8]) -> Result<Request> {
         let (ctx, exts) = parse_certificate_request(body)?;
         for e in &exts {
@@ -2234,9 +2416,37 @@ impl<A: Authenticator> Handshake<A> {
             }
         }
         let cas: Vec<&[u8]> = authorities.iter().map(Vec::as_slice).collect();
-        let chosen = select_credential(&self.credentials, &signature_algorithms, &cas, |s| {
-            valid_in_certificate_verify(s.0)
-        });
+        // 4.3.3: the schemes the server accepts in certificate signatures are its `signature_algorithms_cert`, and
+        // its `signature_algorithms` when it sent none.
+        let cert_schemes: Vec<SignatureScheme> = match find(&exts, ext::SIGNATURE_ALGORITHMS_CERT) {
+            Some(d) => {
+                let mut r = Reader::new(d);
+                let mut list = r.vec16()?;
+                r.finish()?;
+                if list.is_empty() || list.remaining() % 2 != 0 {
+                    return Err(Error::Invalid(
+                        "signature_algorithms_cert in CertificateRequest",
+                    ));
+                }
+                let mut v = Vec::new();
+                while !list.is_empty() {
+                    v.push(SignatureScheme(list.u16()?));
+                }
+                v
+            }
+            None => signature_algorithms
+                .iter()
+                .map(|s| SignatureScheme(*s))
+                .collect(),
+        };
+        let chosen = select_credential(
+            &self.credentials,
+            &signature_algorithms,
+            &cas,
+            Some(&cert_schemes),
+            self.client_cert_type == CertificateType::RAW_PUBLIC_KEY,
+            |s| valid_in_certificate_verify(s.0),
+        );
         if chosen.is_none() {
             if let CertificateRequestPolicy::Abort(a) = self.cfg.certificate_request {
                 return Err(alert(a));
@@ -2274,9 +2484,18 @@ impl<A: Authenticator> Handshake<A> {
             .chosen
             .filter(|_| request.wants_ocsp)
             .and_then(|(i, _)| self.credentials[i].ocsp_response.as_deref());
-        let chain: &[Vec<u8>] = request
-            .chosen
-            .map_or(&[][..], |(i, _)| self.credentials[i].chain.as_slice());
+        // RFC 9846 4.5.1: with the raw public key type negotiated for the client the list is the one SubjectPublicKeyInfo.
+        let raw = self.client_cert_type == CertificateType::RAW_PUBLIC_KEY;
+        let chain: &[Vec<u8>] = match request.chosen {
+            Some((i, _)) if raw => core::slice::from_ref(
+                self.credentials[i]
+                    .raw_public_key
+                    .as_ref()
+                    .ok_or(internal)?,
+            ),
+            Some((i, _)) => self.credentials[i].chain.as_slice(),
+            None => &[],
+        };
         cert.vec24(|list| {
             for (n, c) in chain.iter().enumerate() {
                 list.vec24(|w| {
@@ -2389,10 +2608,69 @@ impl<A: Authenticator> Handshake<A> {
                 self.classify(e, ext::IN_CERTIFICATE, &[])?;
             }
         }
+        // RFC 9846 4.5.1: with the raw public key type the list holds no more than one entry, the SubjectPublicKeyInfo.
+        if self.server_cert_type == CertificateType::RAW_PUBLIC_KEY && c.entries.len() != 1 {
+            return Err(alert(Alert::IllegalParameter));
+        }
         self.chain = c.entries.iter().map(|(d, _)| d.to_vec()).collect();
+        // 4.5.1.1: the body of a server's `status_request` is a CertificateStatus; the extension is here only
+        // because this client offered it (`classify`). Each response goes to the Authenticator, which must judge it
+        // (RFC 6066 section 8: a response that is not satisfactory aborts with bad_certificate_status_response).
+        self.certificate_status.clear();
+        for (entry, (_, exts)) in c.entries.iter().enumerate() {
+            if let Some(e) = exts.iter().find(|e| e.typ == ext::STATUS_REQUEST) {
+                self.certificate_status
+                    .push((entry, parse_certificate_status(e.data)?.to_vec()));
+            }
+        }
+        for (entry, response) in self.certificate_status.clone() {
+            let verdict = {
+                let chain: Vec<&[u8]> = self.chain.iter().map(Vec::as_slice).collect();
+                self.auth.on_certificate_status(&CertificateStatus {
+                    version: ProtocolVersion::Tls13,
+                    server_name: self.cfg.server_name.as_deref(),
+                    certificates: chain,
+                    entry,
+                    status_type: 1,
+                    response: &response,
+                })
+            };
+            match verdict {
+                Verdict::Accept => self.status_events.push((entry, response)),
+                Verdict::Reject(a) => return Err(alert(a)),
+                Verdict::Defer => return Err(alert(Alert::InternalError)),
+            }
+        }
         self.transcript_mut()?.update(raw);
         self.state = State::WaitCertificateVerify;
         Ok(())
+    }
+
+    /// The certificate type the server selected for itself: [`CertificateType::X509`] unless this client offered raw public
+    /// keys and the server chose one. With [`CertificateType::RAW_PUBLIC_KEY`], [`Handshake::peer_certificates`] holds the
+    /// one `SubjectPublicKeyInfo`.
+    #[must_use]
+    pub fn server_certificate_type(&self) -> CertificateType {
+        self.server_cert_type
+    }
+
+    /// The certificate type the server asked this client to present, [`CertificateType::X509`] unless negotiated.
+    #[must_use]
+    pub fn client_certificate_type(&self) -> CertificateType {
+        self.client_cert_type
+    }
+
+    /// The OCSP responses the server stapled to its certificate chain (RFC 9846 section 4.5.1.1), as the index of the
+    /// entry that carried each and the complete DER `OCSPResponse`, in chain order. Empty unless this client offered
+    /// [`ClientExtension::StatusRequest`] and the server answered. The crate does not parse them.
+    #[must_use]
+    pub fn certificate_status(&self) -> &[(usize, Vec<u8>)] {
+        &self.certificate_status
+    }
+
+    /// The accepted stapled responses not yet reported, once each.
+    pub(crate) fn take_status_events(&mut self) -> Vec<(usize, Vec<u8>)> {
+        core::mem::take(&mut self.status_events)
     }
 
     fn on_certificate_verify(&mut self, raw: &[u8], body: &[u8]) -> Result<()> {
@@ -2404,7 +2682,17 @@ impl<A: Authenticator> Handshake<A> {
         self.server_scheme = Some(scheme);
         let hash = self.transcript_mut()?.current();
         let content = certificate_verify_content(true, &hash);
-        let verdict = {
+        let verdict = if self.server_cert_type == CertificateType::RAW_PUBLIC_KEY {
+            self.auth
+                .authenticate_server_raw_public_key(&RawPublicKeyAuth {
+                    version: ProtocolVersion::Tls13,
+                    server_name: self.cfg.server_name.as_deref(),
+                    public_key: self.chain.first().map_or(&[], Vec::as_slice),
+                    scheme: SignatureScheme(scheme),
+                    signed_content: &content,
+                    signature,
+                })
+        } else {
             let chain: Vec<&[u8]> = self.chain.iter().map(Vec::as_slice).collect();
             let a = ServerAuth {
                 version: ProtocolVersion::Tls13,

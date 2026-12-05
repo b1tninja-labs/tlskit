@@ -186,7 +186,7 @@ DTLS 1.2 is its own matrix (RFC 6347), written by another agent. RFC 5077 (ticke
 
 | File | Rows | ok | partial | open | na | deviation |
 |---|---|---|---|---|---|---|
-| `rfc9846.tsv` | 412 | 326 | 21 | 6 | 56 | 3 |
+| `rfc9846.tsv` | 412 | 337 | 19 | 1 | 52 | 3 |
 
 `rfc9846.tsv`: RFC 9846, TLS 1.3 (PROPOSED STANDARD, 2026-07, current; it obsoletes RFC 8446, 5246, 5077, 6961, 7627 and 8422
 and updates 5705 and 6066), for the TLS 1.3 client engine and the TLS 1.3 server engine. The statements of RFC 9846 about TLS 1.2
@@ -247,12 +247,12 @@ are working days for one engineer who has read the sections, including tests aga
 | B2 | 0-RTT in both roles with the section 8 anti-replay store and the early exporter: **built 2026-12-05** (D5 lifted by D23), rows `ok` (`tests/psk_early.rs`, `tests/traces.rs`) | 4.3.10, 4.3.11, 4.6, 4.7.1-p11, 7.5, 8, E.3, F.5.1 | 6 | built |
 | B3 | External PSKs and `psk_ke`: **built 2026-12-05**, rows `ok` (`tests/psk_early.rs`) | 2.2-p6, 4.3.9-p5, 4.3.11-p4, 4.4.2-p6, F.1-p9 | 3 | built |
 | B4 | Post-handshake authentication: **built 2026-12-05**, rows `ok` (`tests/client_auth.rs`) | 4.4.2-p4/p6, 4.7.2 | 2 (after B1) | built |
-| B5 | Raw public keys and certificate-type negotiation (RFC 7250, not read) | 4.5.1-p9 | 2 | `raw_public_key_not_implemented` |
-| B6 | `signature_algorithms_cert`, server `supported_groups`, `certificate_authorities` | 4.3.3-p2, 4.3.7-p7, 9.2-p1 | 1 | `signature_algorithms_cert_is_not_interpreted` |
+| B5 | Raw public keys and certificate-type negotiation in TLS 1.3: **built 2026-12-05**, rows `ok` (`compliance_rfc9846::raw_public_key_not_implemented`, `review13::client_certificate_type_rules`); TLS 1.2 and DTLS raw keys are not built | 4.5.1-p9 | built | built |
+| B6 | `signature_algorithms_cert`: **built 2026-12-05**, rows `ok` (`compliance_rfc9846::signature_algorithms_cert_is_not_interpreted`, `tests/client_auth.rs`); server `supported_groups` and `certificate_authorities` in a ClientHello remain | 4.3.3-p2, 4.3.7-p7, 9.2-p1 | 0.5 left | `server_supported_groups_and_certificate_authorities_not_implemented` |
 | B7 | ffdhe groups (RFC 7919, not read) and secp521r1 | 4.3.8.1, 4.3.8.2 | 4 | `finite_field_groups_not_implemented` |
-| B8 | OCSP stapling: `status_request` in a CertificateEntry (RFC 6066 and RFC 6960, not read) | 4.5.1-p6, 4.5.1.1 | 2 | `certificate_status_not_implemented` |
-| B9 | One server that negotiates TLS 1.3 or TLS 1.2 | 4.3.1-p3, E.2 | 3 | `combined_server_negotiation_not_implemented` |
-| B10 | A server that requires `server_name` | 4.5.1.2-p6, 9.2-p8 | 0.5 | `server_cannot_require_server_name` |
+| B8 | OCSP stapling: `status_request` in a CertificateEntry in TLS 1.3: **built 2026-12-05**, rows `ok` (`compliance_rfc9846::certificate_status_not_implemented`, `review13::client_certificate_status_rules`); the TLS 1.2 `CertificateStatus` message remains | 4.5.1-p6, 4.5.1.1 | 1 left | `tls12_certificate_status_message_not_implemented` |
+| B9 | One server that negotiates TLS 1.3 or TLS 1.2: **built 2026-12-05** (`tls::Server`), rows `ok` (`compliance_rfc9846::combined_server_negotiation_not_implemented`) | 4.3.1-p3, E.2 | built | built |
+| B10 | A server that requires `server_name` and chooses its certificate by it: **built 2026-12-05**, rows `ok` (`compliance_rfc9846::server_cannot_require_server_name`, `tests/tls13_server.rs`) | 4.5.1.2-p6, 9.2-p8 | 0.5 | built |
 
 Open rows with no stub (the gap is under half a day and needs no row): `4.3.7-p7-s3`, a server sending `supported_groups`
 (part of B6).

@@ -1608,10 +1608,17 @@ impl Handshake {
                 .map(Vec::as_slice)
                 .collect();
             let types = &req.certificate_types;
-            chosen = select_credential(&self.credentials, &req.signature_algorithms, &cas, |s| {
-                (scheme_is_rsa(s) && types.contains(&msg::CERT_TYPE_RSA_SIGN))
-                    || (scheme_is_ecdsa_family(s) && types.contains(&msg::CERT_TYPE_ECDSA_SIGN))
-            });
+            chosen = select_credential(
+                &self.credentials,
+                &req.signature_algorithms,
+                &cas,
+                None,
+                false,
+                |s| {
+                    (scheme_is_rsa(s) && types.contains(&msg::CERT_TYPE_RSA_SIGN))
+                        || (scheme_is_ecdsa_family(s) && types.contains(&msg::CERT_TYPE_ECDSA_SIGN))
+                },
+            );
             if chosen.is_none() {
                 if let CertificateRequestPolicy::Abort(a) = self.request_policy {
                     return fail(a, "no client certificate fits the CertificateRequest");

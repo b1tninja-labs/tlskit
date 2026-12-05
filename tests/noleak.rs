@@ -499,6 +499,12 @@ const INVENTORY: &[(&str, &str, Class, &str)] = &[
     ),
     (
         "tls.rs",
+        "Server",
+        Class::Secret,
+        "the combined server over the TLS 1.2 and TLS 1.3 engines; Debug names the state only",
+    ),
+    (
+        "tls.rs",
         "Config",
         Class::Public,
         "caller configuration: versions, suites, names, ALPN",
@@ -632,6 +638,12 @@ const INVENTORY: &[(&str, &str, Class, &str)] = &[
         "ServerConfig",
         Class::Public,
         "caller configuration: names, ALPN, the retry cookie as sent",
+    ),
+    (
+        "tls13_server.rs",
+        "ServerCredential",
+        Class::Secret,
+        "the caller's signer; the chain is public and Debug shows only its length",
     ),
     (
         "tls13_server.rs",
@@ -1081,6 +1093,18 @@ const INVENTORY: &[(&str, &str, Class, &str)] = &[
         "ClientAuthConfig",
         Class::Public,
         "a server's request for a client certificate: schemes and CA names",
+    ),
+    (
+        "auth.rs",
+        "RawPublicKeyAuth",
+        Class::Public,
+        "what a peer sent: its public key (a SubjectPublicKeyInfo), the signed content and the signature",
+    ),
+    (
+        "tls13_server.rs",
+        "CredentialInfo",
+        Class::Public,
+        "what a credential selector may know of a candidate: names, schemes and whether a key or response is held",
     ),
     (
         "auth.rs",
@@ -2506,6 +2530,7 @@ const WIPES: &[(&str, &str, Wipe)] = &[
         ViaGeneric("resume.rs", "Secret"),
     ),
     ("tls.rs", "Client", ViaGeneric("tls13_keys.rs", "Secret")),
+    ("tls.rs", "Server", ViaGeneric("tls13_keys.rs", "Secret")),
     (
         "tls.rs",
         "SessionStoreHandle",
@@ -2552,6 +2577,11 @@ const WIPES: &[(&str, &str, Wipe)] = &[
         "tls13_server.rs",
         "ServerHandshake",
         ViaGeneric("tls13_keys.rs", "Secret"),
+    ),
+    (
+        "tls13_server.rs",
+        "ServerCredential",
+        No("the key is the caller's signer, which wipes itself; the chain is public"),
     ),
     ("tls13_server.rs", "ServerInputs", Own),
     (
@@ -3385,6 +3415,10 @@ fn tls13_server_and_resumption(cov: &mut Coverage) {
     cov.hit("tls13_server.rs", "ServerConfig");
     cov.hit("tls13_server.rs", "ServerExtension");
     assert_debug_clean("ServerExtension", &cfg().extensions, &all);
+    let credential =
+        tlskit::tls13::ServerCredential::new(vec![plain.clone(), plain.clone()], FakeSigner);
+    assert_debug_clean("ServerCredential", &credential, &all);
+    cov.hit("tls13_server.rs", "ServerCredential");
 
     // Application data both ways; a forged record; garbage first.
     client.send_application_data(&plain).unwrap();
@@ -3554,6 +3588,35 @@ fn tls_facade(cov: &mut Coverage) {
         let m = as_marks(&owned);
         assert_debug_clean("tls::Client", &client, &m);
         cov.hit("tls.rs", "Client");
+        // The combined server, before and after it chose an engine: only its state is shown.
+        let mut combined = tlskit::tls::Server::new(
+            Some(tlskit::tls::ServerTls13::new(
+                ServerConfig13 {
+                    certificate_chain: vec![plain.clone()],
+                    ..ServerConfig13::default()
+                },
+                FakeSigner,
+            )),
+            Some(server12_config()),
+            Box::new(TlsRng {
+                state: Vec::new(),
+                log: std::sync::Arc::default(),
+            }),
+        )
+        .unwrap();
+        assert_debug_clean("tls::Server at start", &combined, &m);
+        let mut hello_client = Client::new(
+            mk_config(),
+            Box::new(TlsRng {
+                state: Vec::new(),
+                log: std::sync::Arc::default(),
+            }),
+            Accept,
+        )
+        .unwrap();
+        combined.handle_input(&hello_client.take_output()).unwrap();
+        assert_debug_clean("tls::Server after the hello", &combined, &m);
+        cov.hit("tls.rs", "Server");
         if let Some(s) = s13.as_mut() {
             s.send_application_data(&plain).unwrap();
             client.handle_input(&s.take_output()).unwrap();

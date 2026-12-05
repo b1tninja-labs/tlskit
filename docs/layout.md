@@ -38,7 +38,7 @@ Every `pub mod` of `src/lib.rs` is in the table (`tests/docs_sync.rs` fails when
 | Public key | `bignum`, `rsa` (verify; PKCS#1 v1.5 encryption and decryption only for the flagged RSA key exchange), `x25519`, `ffdhe` (the RFC 7919 groups), `p256`, `p384`, `p521`, `ecdsa`, `sigverify` (signature check for an Authenticator) |
 | Support | `ct`, `error`, `wire` |
 | Record layer | `record` (TLS 1.2, TLS 1.3, DTLS 1.2) |
-| Client front end | `tls` (one client for TLS 1.3 and TLS 1.2) |
+| Client and server front ends | `tls` (one client and one test-peer server for TLS 1.3 and TLS 1.2) |
 | Handshake engines | `tls13` (client over messages and over records), `tls12` (client), `tls12_msg` (TLS 1.2 message codecs), `tls10` (deprecated TLS 1.0 and 1.1 client, opt-in only; with the private `tls10_msg` and `record_tls10`) |
 | Server test peers | `tls13_server`, `tls12_server`, `tls13_server_resume`, `tls12_server_resume`, `dtls_server` (not hardened for internet exposure, decision D3), `tls10_server` (the deprecated TLS 1.0 and 1.1 peer, same status), `signer` (ready-made RSA and ECDSA signers for them) |
 | DTLS 1.2 | `dtls` (client engine over datagrams), `dtls_server` (server test peer), `dtls_frag`, `dtls_cookie`, `dtls_timer` |
@@ -141,6 +141,8 @@ kept in step with the directory:
 - `tls12_resume.md`: TLS 1.2 resumption and the exporter in the client engine (`tls12`, a child module).
 - `review12.md`: independent review of the TLS 1.2 engines against the RFC text (`tests/review12.rs`).
 - `compliance-rfc5246.md`: the RFC 5246 conformance matrix (`docs/compliance/rfc5246.tsv`, `rfc5246-updates.tsv`), its sources, the tests it added and the mutation checks.
+- `tls13-ext.md`: the TLS 1.3 extensions of M12 (backlog B5, B6, B8, B9, B10): the credential selector and required server name, `signature_algorithms_cert`, certificate status, raw public keys, the combined TLS 1.3 and TLS 1.2 server: sources read, decisions, what is not built.
+- `mutations-tls13-ext.md`: the mutation record of `tls13-ext.md`, mutant to test (`tests/tls13_server.rs`, `tests/compliance_rfc9846.rs` and the files its rows name).
 - `tls13.md`: the TLS 1.3 client engine (`tls13`): sources read, decisions, mutation checks.
 - `tls13-server.md`: the TLS 1.3 server role as a test peer (`tls13_server`): sources read, decisions, mutation checks.
 - `loopback.md`: server-side resumption of the test-peer servers and the loopback rows: sources read, decisions, mutation table.
