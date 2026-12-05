@@ -418,22 +418,33 @@ fn config_defaults_are_the_safe_ones() {
 // ---- resumption flag --------------------------------------------------------------------------------------------------
 
 #[test]
-fn resumption_is_off_by_default_and_the_flag_enables_nothing() {
+fn resumption_is_off_by_default_and_a_store_alone_enables_nothing() {
     let off = hello_of(&client(named("rdp.test").build().unwrap(), 9).take_output());
     // No session id, no session_ticket (35), no pre_shared_key (41), no psk_key_exchange_modes (45).
     assert!(off.session_id.is_empty());
     for t in [35u16, 41, 45] {
         assert!(off.ext(t).is_none(), "extension {t}");
     }
+    // The switch is refused without somewhere to keep sessions: no silent no-op.
     let flagged = ConfigBuilder {
         resumption: true,
+        ..named("rdp.test")
+    };
+    assert_eq!(
+        flagged.build().unwrap_err(),
+        tlskit::tls::ConfigError::ResumptionWithoutStore
+    );
+    // A store with the switch off changes no octet (tests/facade_resume.rs has the resumption itself).
+    let with_store = ConfigBuilder {
+        session_store: Some(tlskit::tls::SessionStoreHandle::new(
+            tlskit::resume::MemorySessionStore::new(4, tlskit::resume::Policy12::default()),
+        )),
         ..named("rdp.test")
     }
     .build()
     .unwrap();
-    assert!(flagged.resumption());
-    // Until resumption is built the flag changes no octet.
-    let on_bytes = client(flagged, 9).take_output();
+    assert!(!with_store.resumption() && !with_store.resumption_active());
+    let on_bytes = client(with_store, 9).take_output();
     let off_bytes = client(named("rdp.test").build().unwrap(), 9).take_output();
     assert_eq!(on_bytes, off_bytes);
     // A TLS 1.3 NewSessionTicket after the handshake is ignored without error.

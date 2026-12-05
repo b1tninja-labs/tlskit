@@ -773,3 +773,259 @@ AAAA
     );
     assert_eq!(r.code, 0, "{}", r.stderr);
 }
+
+/// The report names the negotiated group (the facade now exposes it), in the text and in the JSON events.
+#[test]
+fn connect_reports_the_negotiated_group() {
+    let l = Listener::p256(&[]);
+    for (groups, name, id) in [
+        ("x25519", "x25519", 0x001d_u64),
+        ("secp256r1", "secp256r1", 0x0017),
+        ("secp384r1", "secp384r1", 0x0018),
+    ] {
+        for (version, extra) in [
+            ("TLS 1.3", &[][..]),
+            ("TLS 1.2", &["--max-version", "1.2"][..]),
+        ] {
+            let mut args = vec!["--groups", groups, "--send", "g"];
+            args.extend_from_slice(extra);
+            let r = connect(&l, &args, b"");
+            assert_eq!(r.code, 0, "{}", r.stderr);
+            assert!(r.stderr.contains(version), "{}", r.stderr);
+            assert!(
+                r.stderr.contains(&format!("group        {name}\n")),
+                "{version} {groups}\n{}",
+                r.stderr
+            );
+            let mut args = vec!["--groups", groups, "--send", "g", "--json"];
+            args.extend_from_slice(extra);
+            let r = connect(&l, &args, b"");
+            let lines = json_lines(&r.stdout);
+            let hs = lines
+                .iter()
+                .find(|j| j.get("event").and_then(support::J::str) == Some("handshake"))
+                .unwrap();
+            assert_eq!(hs.get("group").and_then(support::J::str), Some(name));
+            assert_eq!(
+                hs.get("group_id").and_then(support::J::num),
+                Some(id as f64)
+            );
+            let result = lines.last().unwrap();
+            assert_eq!(result.get("group").and_then(support::J::str), Some(name));
+        }
+    }
+}
+
+/// `listen --suites`, `--groups` and `--alpn` reach the servers: what the client negotiates is what the listener was
+/// limited to, in both versions.
+#[test]
+fn listen_flags_limit_what_is_negotiated() {
+    let l13 = Listener::p256(&[
+        "--suites",
+        "TLS_AES_256_GCM_SHA384",
+        "--groups",
+        "secp384r1",
+        "--alpn",
+        "h2",
+    ]);
+    let r = connect(&l13, &["--send", "x", "--alpn", "http/1.1,h2"], b"");
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert!(
+        r.stderr.contains("TLS_AES_256_GCM_SHA384 (0x1302)")
+            && r.stderr.contains("group        secp384r1")
+            && r.stderr.contains("alpn         h2"),
+        "{}",
+        r.stderr
+    );
+    // A client that offers nothing the listener serves is refused (here: no common group).
+    let r = connect(&l13, &["--send", "x", "--groups", "x25519"], b"");
+    assert_ne!(r.code, 0, "{}", r.stderr);
+    let l12 = Listener::p256(&[
+        "--max-version",
+        "1.2",
+        "--suites",
+        "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384",
+        "--groups",
+        "secp256r1",
+    ]);
+    let r = connect(&l12, &["--send", "x"], b"");
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert!(
+        r.stderr.contains("TLS 1.2")
+            && r.stderr.contains("0xc02c")
+            && r.stderr.contains("group        secp256r1"),
+        "{}",
+        r.stderr
+    );
+    let r = connect(&l12, &["--send", "x", "--groups", "x25519"], b"");
+    assert_ne!(r.code, 0, "{}", r.stderr);
+}
+
+/// IPv6 targets: `[::1]:PORT` against a listener bound to `::1`. Skipped (with a message) where the machine has no
+/// IPv6 loopback.
+#[test]
+fn connect_over_ipv6_loopback() {
+    if TcpListener::bind("[::1]:0").is_err() {
+        eprintln!("SKIPPED connect_over_ipv6_loopback: no IPv6 loopback on this machine");
+        return;
+    }
+    let l = Listener::p256(&["--bind", "::1"]);
+    let target = l.target();
+    assert!(target.starts_with("[::1]:"), "{target}");
+    for extra in [&[][..], &["--max-version", "1.2"][..]] {
+        let mut args = vec![
+            "connect", &target, INSECURE, "--send", "six", "--idle", "100",
+        ];
+        args.extend_from_slice(extra);
+        let r = run(&args, None);
+        assert_eq!(r.code, 0, "{}", r.stderr);
+        assert_eq!(r.stdout, "six");
+        assert!(r.stderr.contains(&format!("peer {target}")), "{}", r.stderr);
+        // An address literal is no SNI, but the report still shows the name.
+        assert!(r.stderr.contains("::1"), "{}", r.stderr);
+    }
+    // The same through --json and the unbracketed spelling is a usage error, not a guess.
+    let r = run(
+        &[
+            "connect", &target, INSECURE, "--json", "--send", "j", "--idle", "100",
+        ],
+        None,
+    );
+    let lines = json_lines(&r.stdout);
+    assert_eq!(
+        lines.last().unwrap().get("peer").and_then(support::J::str),
+        Some(target.as_str())
+    );
+    let bare = target.replace(['[', ']'], "");
+    let r = run(&["connect", &bare, INSECURE], None);
+    assert_eq!(r.code, 2, "{}", r.stderr);
+    // A name that resolves to both: `localhost` works with a listener on either family.
+}
+
+/// A server that completes the handshake and then closes with data left unread makes the operating system send a
+/// reset. The client must not take that for a clean close: exit 5 (`truncated_close`) after the handshake, exit 1
+/// (`closed_during_handshake`) before it, and what had arrived is still written.
+#[test]
+fn a_reset_is_a_truncation_not_a_clean_close() {
+    use std::io::Read;
+    use std::time::Duration;
+    use tlskit::signer::EcdsaSigner;
+    use tlskit::tls13_server::{Server, ServerConfig};
+
+    // One connection: `handshake` says whether to finish the TLS handshake before the abrupt close.
+    fn serve_once(handshake: bool) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let h = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            if handshake {
+                let cert = std::fs::read_to_string(data("p256.crt.pem")).unwrap();
+                let key = std::fs::read_to_string(data("p256.pk8.pem")).unwrap();
+                let chain = tlskit_cli::certs::load_chain(&cert).unwrap();
+                let tlskit_pki::key::PrivateKey::P256(k) =
+                    tlskit_cli::certs::load_private_key(&key).unwrap()
+                else {
+                    panic!("a P-256 fixture")
+                };
+                let cfg = ServerConfig {
+                    certificate_chain: chain,
+                    ..ServerConfig::default()
+                };
+                let inputs = tlskit_io::random::server_inputs(&cfg.groups).unwrap();
+                let mut srv = Server::new(cfg, inputs, EcdsaSigner::p256(k)).unwrap();
+                let mut buf = [0u8; 4096];
+                while !srv.is_connected() {
+                    let n = s.read(&mut buf).unwrap();
+                    assert!(n > 0, "the client left during the handshake");
+                    srv.handle_input(&buf[..n]).unwrap();
+                    let out = srv.take_output();
+                    if !out.is_empty() {
+                        s.write_all(&out).unwrap();
+                    }
+                }
+                let out = srv.take_output();
+                if !out.is_empty() {
+                    s.write_all(&out).unwrap();
+                }
+            }
+            // The client's next octets stay unread in the receive buffer; closing now sends a reset, not a FIN.
+            std::thread::sleep(Duration::from_millis(600));
+            drop(s);
+        });
+        (addr, h)
+    }
+
+    // After the handshake.
+    let (addr, h) = serve_once(true);
+    let r = run(
+        &[
+            "connect",
+            &addr.to_string(),
+            INSECURE,
+            "--send",
+            "unread",
+            "--timeout",
+            "10",
+            "--json",
+        ],
+        None,
+    );
+    h.join().unwrap();
+    let lines = json_lines(&r.stdout);
+    let result = lines.last().unwrap();
+    let outcome = result.get("outcome").and_then(support::J::str).unwrap();
+    eprintln!(
+        "reset after the handshake: exit {} outcome {outcome}",
+        r.code
+    );
+    // Exit 5 where the reset surfaces as the end of the stream, exit 4 where the platform reports it as an I/O error
+    // before the driver can tell; never 0 and never a clean `closed`.
+    assert!(
+        matches!((r.code, outcome), (5, "truncated_close") | (4, "io_error")),
+        "code {} outcome {outcome}\n{}\n{}",
+        r.code,
+        r.stdout,
+        r.stderr
+    );
+    assert!(
+        !lines
+            .iter()
+            .any(|j| j.get("event").and_then(support::J::str) == Some("closed")),
+        "no clean close was reported"
+    );
+    // Before the handshake finished: the reset arrives while the ServerHello is awaited.
+    let (addr, h) = serve_once(false);
+    let r = run(
+        &[
+            "connect",
+            &addr.to_string(),
+            INSECURE,
+            "--timeout",
+            "10",
+            "--json",
+        ],
+        None,
+    );
+    h.join().unwrap();
+    let lines = json_lines(&r.stdout);
+    let outcome = lines
+        .last()
+        .unwrap()
+        .get("outcome")
+        .and_then(support::J::str)
+        .unwrap();
+    eprintln!(
+        "reset during the handshake: exit {} outcome {outcome}",
+        r.code
+    );
+    assert!(
+        matches!(
+            (r.code, outcome),
+            (1, "closed_during_handshake") | (4, "io_error")
+        ),
+        "code {} outcome {outcome}\n{}",
+        r.code,
+        r.stderr
+    );
+}

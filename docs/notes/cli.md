@@ -13,7 +13,7 @@ flag, a missing value, a value given to a switch, a repeated flag and a wrong po
 
 | Command | What |
 |---|---|
-| `tlskit connect HOST:PORT` | TCP + TLS client over the facade `tls::Client` (TLS 1.3 and 1.2) and `TcpDriver` |
+| `tlskit connect HOST:PORT` | TCP + TLS client over the facade `tls::Client` (TLS 1.3 and 1.2) and `TcpDriver`; an IPv6 target is `[::1]:443` (unbracketed IPv6 is a usage error) |
 | `tlskit listen PORT --cert chain.pem --key key.pem` | the test-peer servers (`tls13_server`, `tls12_server`), **lab use only, not hardened (D3)** |
 | `tlskit dtls connect HOST:PORT` / `tlskit dtls listen PORT` | `dtls::Client` / `dtls_server::Server` over `UdpDriver`, `--mtu` |
 | `tlskit probe HOST:PORT` | which versions, suites, groups and signature schemes a server accepts |
@@ -53,8 +53,8 @@ stderr.
 The report (stderr, `--quiet` removes it): connect and handshake time, version, suite, group, signature scheme (and
 whether it was verified), extended main secret, resumed, ALPN, trust decision, and the chain with subject, issuer,
 validity, key, serial, names and SHA-256 fingerprints of the certificate and of its public key, all **display only**.
-The negotiated group is not reported: no engine or the facade exposes it (reported to the owner as a missing accessor,
-not added). On a trust failure the chain and the `--pin` lines that would admit it are printed.
+The negotiated group is reported (`tls::Client::named_group`, added in the second facade pass; a resumed TLS 1.2 session has no
+key exchange and says so), in the text and as `group` and `group_id` in the JSON. On a trust failure the chain and the `--pin` lines that would admit it are printed.
 
 ### Trust (`src/trust.rs`)
 
@@ -85,6 +85,10 @@ checked anywhere.
 | 4 | I/O error or timeout (also: nothing listens) | `io_error`, `timeout` |
 | 5 | the peer ended the transport without `close_notify` after the handshake (what arrived is still written) | `truncated_close` |
 
+A peer that closes with unread data makes the operating system send a **reset** (RST), which `tlskit-io` maps to a truncation: exit 5
+(`truncated_close`) after the handshake and exit 1 (`closed_during_handshake`) before it. A platform that reports the reset as an I/O
+error before the driver can tell gives exit 4 (`io_error`); the test accepts both and prints which it saw (on Windows: 5 and 1).
+
 ### `--json`
 
 One JSON object per line on stdout; the human report is not printed, application data is only counted (never written), and
@@ -108,13 +112,17 @@ The secrets come from the engines' redacting `Secrets` view and, for the facade,
 ### `--session-file PATH` (`src/session.rs`)
 
 A first-party text file, one session, mode 0600 (format in the module documentation; strict parse, 64 KiB limit, secrets
-redacted in `Debug`). **The facade has no resumption yet** (`Config::resumption` is a reserved flag), so with
-`--session-file` the CLI drives `tls13::Client` or `tls12::Client` directly: the stored session's version decides; with no
-stored session TLS 1.3 only, or TLS 1.2 only with `--max-version 1.2`. Consequences: no version fallback in this mode, and
-`--alpn` is refused for TLS 1.2 (the resuming engine builds its own `ClientHello`). Times are Unix milliseconds in the file
-and converted to the engines' clock; a TLS 1.3 ticket is single use, so each run replaces the file with the new ticket (or
-removes it when none came). Needs `psk_key_exchange_modes` in the offer (a server issues no ticket otherwise; found
-by a first run that stored nothing).
+redacted in `Debug`). **The run goes through the facade** (`tls::Client::new_at` over a `MemorySessionStore` filled from the file,
+resumption switched on), so the server chooses the version and nothing is decided by the file: a stored TLS 1.2 session meets a TLS
+1.3 server with a full handshake and the file then holds a TLS 1.3 ticket, a stored TLS 1.3 ticket meets a TLS 1.2 only server with a
+full TLS 1.2 handshake and the file then holds a session, and `--alpn` works on a resumed TLS 1.2 session (the facade's hello carries
+it). (Before the second facade pass the CLI drove the engines directly, had no version fallback and refused `--alpn` on TLS 1.2.)
+Times are Unix milliseconds in the file; the facade, the store and the driver count in one scale (the monotonic clock plus 2^40 so a
+stored age can be subtracted, through a `Biased` wrapper around the engine). A TLS 1.3 ticket is single use, so each run replaces
+the file with the new ticket (or removes it when none came or the connection failed after offering it); a TLS 1.2 session is reusable
+and is kept when a connection fails for another reason (a pin that does not match another server), dropped when the facade removed it
+after a fatal failure of a connection that used it. The file holds one session: a TLS 1.3 connection leaves a ticket, a TLS 1.2 one a
+session. Needs `psk_key_exchange_modes` in the offer (a server issues no ticket otherwise; the facade sends it whenever it resumes).
 
 ### `listen` and `dtls listen`
 
@@ -123,7 +131,7 @@ ECDSA). The first record is read to see whether the `ClientHello` offers TLS 1.3
 engine is built and fed those octets; a client offering nothing the listener serves gets a plaintext fatal
 `protocol_version`. Tickets are on by default (a fresh key per run, single-use ledger, session cache for TLS 1.2),
 `--no-resume` turns them off. Connections are served one at a time; `--once` exits after the first. The default bind is
-127.0.0.1. ALPN is TLS 1.3 only (the TLS 1.2 server has no ALPN). `dtls listen` serves one association (the sender of the
+127.0.0.1 (`--bind ::1` works; the client target is then `[::1]:PORT`). ALPN is TLS 1.3 only (the TLS 1.2 server has no ALPN). Every flag the spec lists (`--alpn`, `--reply`, `--min-version`, `--max-version`, `--suites`, `--groups`, `--no-resume`, `--once`, `--bind`, `--timeout`) reaches the engines and has a test (`commands::listen_command`, `commands::listen_flags_limit_what_is_negotiated`); `--keylog` and `--session-file` are `connect` flags (a server-side key log would need the TLS 1.2 test peer to expose its main secret, which it does not). `dtls listen` serves one association (the sender of the
 first datagram), echoes or answers `--reply`, and exits.
 
 ### `probe`
@@ -144,7 +152,7 @@ through `tlskit-pki` (display only), alerts, and shows protected records as encr
 data, DTLS epoch above 0). Nothing is decrypted. Input hex or raw (auto: only hex digits and whitespace means hex), at most
 16 MiB, never a panic. `cert` accepts PEM (every `CERTIFICATE` block) or one DER certificate.
 
-## Core changes (the core stays unchanged except for these accessors)
+## Core changes (the core stays unchanged except for these accessors; the second facade pass added more, see `tls-facade2.md`)
 
 | Change | Why |
 |---|---|
@@ -152,8 +160,8 @@ data, DTLS epoch above 0). Nothing is decrypted. Input hex or raw (auto: only he
 | `tls::Client::tls13_secrets()` and `tls::Client::tls12_main_secret()` | the facade hid its engine, so a key log was impossible through it |
 | `resume::Ticket13::from_parts`, `age_add()`, `received_at_ms()` | a TLS 1.3 ticket could not be written to a file and read back: `ticket_age_add` was private and there was no constructor from stored parts |
 
-Missing and **not** added (owner decisions): the negotiated group is not exposed by any engine or the facade; the facade has
-no resumption; the TLS 1.2 resuming engine takes no ALPN.
+Missing and **not** added (owner decisions) in the first pass, built in the second (`tls-facade2.md`): the negotiated group, the
+facade's resumption, ALPN with a resumed TLS 1.2 session.
 
 ## Sources read (2026-12-04)
 
@@ -189,7 +197,7 @@ runs checked nothing about trust. The fixtures were produced by the `tlskit-pki`
 
 ## Tests (`tlskit-cli/tests/`)
 
-`commands.rs` (6), `policy.rs` (4), `session.rs` (1), `formats.rs` (7), run the built binary (`CARGO_BIN_EXE_tlskit`) against
+`commands.rs` (11), `policy.rs` (5), `session.rs` (3), `formats.rs` (8), run the built binary (`CARGO_BIN_EXE_tlskit`) against
 `tlskit listen` on 127.0.0.1 and the library directly. `support/mod.rs` has the listener harness and a tiny JSON parser that is
 not the encoder. The `keylog` test puts a relay between the client and the listener to compare the key-log random with the
 `ClientHello.random` on the wire. The `inspect` tests capture flights from the engines' `take_output`. The hostile sweep runs
@@ -224,4 +232,5 @@ with lying lengths.
 
 Not mutation-checked: the Windows-only and Unix-only file-mode code (0600 is not set on Windows; the Unix branch was not
 compiled here), `listen --alpn`, `--record-versions`, `--ems`, `--sigalgs`, and the `probe --concurrency` threading beyond
-the two-worker run. The `ConnectionReset`-as-truncation path and IPv6 targets were not exercised.
+the two-worker run. The second pass exercised the `ConnectionReset`-as-truncation path (`commands::a_reset_is_a_truncation_not_a_clean_close`) and IPv6
+targets (`commands::connect_over_ipv6_loopback`, `formats::host_and_port_split_with_brackets_for_ipv6`).

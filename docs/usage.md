@@ -385,8 +385,10 @@ returns `Error::Alert(alert)`) or call `abort_with_alert(alert)` instead.
 
 After the handshake `tls13::Client::export_keying_material(label, context, length)` gives the RFC 9846 section 7.5
 exporter, and `tls12::Client::export_keying_material(label, Option<&[u8]>, length)` the RFC 5705 one (a TLS 1.2 session
-without the extended main secret is refused unless you call `export_keying_material_without_ems`). `tls::Client` does
-not expose an exporter; use the version-specific client if you need one. The pure functions are in
+without the extended main secret is refused unless you call `export_keying_material_without_ems`). `tls::Client` has the
+same: `export_keying_material(label, Option<&[u8]>, length)` for whichever version was negotiated (TLS 1.3 treats no
+context as an empty one), `tls_exporter_channel_binding()` for RFC 9266 and `tls_server_end_point(CertSignatureHash)` for
+RFC 5929 (you say which hash the certificate's signature uses; the crate parses no certificate). The pure functions are in
 `tlskit::exporter` (`Tls12Exporter`, `Tls13Exporter`, `tls_server_end_point`, `tls_unique`, and `channel_binding` for
 RFC 9266 `tls-exporter`), over secrets you hold. Labels that RFC 5705 reserves, empty or non-printable labels,
 oversized contexts and outputs are refused.
@@ -426,8 +428,14 @@ Resumption is off unless you ask.
   `set_time(now_ms)`, `session()`, `update_store(&mut store, now_ms)` and `resumed()` on the client.
 * `resume::MemorySessionStore` is a bounded in-memory store; implement `SessionStore` to persist elsewhere (a stored
   ticket carries the PSK, so protect it like a key).
-* `tls::Client` does not do resumption yet: `ConfigBuilder::resumption` is a reserved flag and changes nothing on the
-  wire.
+* **`tls::Client`** does both with one `ClientHello`: set `ConfigBuilder::resumption = true`, give it a
+  `SessionStoreHandle` (`session_store`, a `Rc<RefCell<dyn SessionStore>>` you can keep a clone of) and a server name,
+  and start the connection with `Client::new_at(config, rng, auth, now_ms)` (`Client::new` refuses an active
+  configuration: resumption needs a clock; `set_time` moves it). The stored TLS 1.3 ticket for the name goes out as
+  the `pre_shared_key` (it leaves the store: single use), the stored TLS 1.2 session as the hello's session id and
+  ticket; the server's answer decides the version and whether it resumed (`Client::resumed()`), and a server that
+  declines gets a full handshake on the same connection. Tickets and sessions that the handshake produces are put in the
+  store as they arrive. With the switch off (the default) nothing is offered or kept, also when a store is configured.
 
 ```rust
 use tlskit::resume::{MemorySessionStore, Policy12, SessionStore};

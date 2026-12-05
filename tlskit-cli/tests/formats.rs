@@ -492,3 +492,30 @@ fn leaf_signature_check_admits_sha256_on_a_p384_key_in_tls12_only() {
         LeafCheck::KeyUnavailable(_)
     ));
 }
+
+#[test]
+fn host_and_port_split_with_brackets_for_ipv6() {
+    use tlskit_cli::common::split_host_port as split;
+    assert_eq!(
+        split("example.org:443"),
+        Ok(("example.org".to_owned(), 443))
+    );
+    assert_eq!(split("10.0.0.5:4433"), Ok(("10.0.0.5".to_owned(), 4433)));
+    assert_eq!(split("[::1]:443"), Ok(("::1".to_owned(), 443)));
+    assert_eq!(
+        split("[2001:db8::7]:65535"),
+        Ok(("2001:db8::7".to_owned(), 65535))
+    );
+    // Without brackets an IPv6 address cannot be told from a port: refused, not guessed.
+    assert!(split("::1:443").unwrap_err().contains("brackets"));
+    assert!(split("fe80::1").unwrap_err().contains("brackets"));
+    // Brackets belong to IPv6 addresses only, and must close.
+    assert!(split("[example.org]:443").is_err());
+    assert!(split("[::1:443").is_err());
+    assert!(split("[]:443").is_err());
+    // Port and host rules as before.
+    assert!(split("example.org").is_err());
+    assert!(split("example.org:0").is_err());
+    assert!(split("example.org:65536").is_err());
+    assert!(split(":443").is_err());
+}

@@ -4,7 +4,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use tlskit::record::RecordVersionPolicy;
-use tlskit::tls::{Config, ConfigError, ExtendedMainSecret, ProtocolVersion};
+use tlskit::tls::{Config, ConfigError, ExtendedMainSecret, ProtocolVersion, SessionStoreHandle};
 use tlskit_io::DriveError;
 
 use crate::args::{Args, Flag};
@@ -97,19 +97,32 @@ pub fn trust_flags() -> Vec<Flag> {
     ]
 }
 
-/// `HOST:PORT`, `[v6]:PORT` or `v4:PORT` split into host and port.
+/// `HOST:PORT`, `[v6]:PORT` or `v4:PORT` split into host and port. An IPv6 address must be in brackets: without them
+/// the colons cannot be told from the port's (`fe80::1` is not a host `fe80:` and a port `1`).
 ///
 /// # Errors
 ///
-/// No port, a port that is not 1 to 65535, or an empty host.
+/// No port, a port that is not 1 to 65535, an empty host, an unbracketed IPv6 address, or brackets around something
+/// that is not an IPv6 address.
 pub fn split_host_port(s: &str) -> Result<(String, u16), String> {
     let (host, port) = s
         .rsplit_once(':')
         .ok_or_else(|| format!("`{s}` is not HOST:PORT"))?;
-    let host = host
-        .strip_prefix('[')
-        .and_then(|h| h.strip_suffix(']'))
-        .unwrap_or(host);
+    let host = if let Some(inner) = host.strip_prefix('[') {
+        let inner = inner
+            .strip_suffix(']')
+            .ok_or_else(|| format!("`{s}`: the bracket is not closed before the port"))?;
+        if inner.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(format!("`{s}`: only an IPv6 address goes in brackets"));
+        }
+        inner
+    } else if host.contains(':') {
+        return Err(format!(
+            "`{s}`: an IPv6 address needs brackets, as in [::1]:443"
+        ));
+    } else {
+        host
+    };
     if host.is_empty() {
         return Err(format!("`{s}` has an empty host"));
     }
@@ -360,7 +373,22 @@ impl ClientSettings {
     ///
     /// The configuration the crate refuses, with its reason in words.
     pub fn config(&self) -> Result<Config, String> {
+        self.build_config(None)
+    }
+
+    /// As [`ClientSettings::config`] with resumption switched on over `store`.
+    ///
+    /// # Errors
+    ///
+    /// As [`ClientSettings::config`].
+    pub fn config_resuming(&self, store: SessionStoreHandle) -> Result<Config, String> {
+        self.build_config(Some(store))
+    }
+
+    fn build_config(&self, store: Option<SessionStoreHandle>) -> Result<Config, String> {
         let mut b = Config::builder();
+        b.resumption = store.is_some();
+        b.session_store = store;
         b.floor = self.floor;
         b.ceiling = self.ceiling;
         if self.suites.is_empty() {

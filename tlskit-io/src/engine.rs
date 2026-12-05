@@ -113,7 +113,9 @@ fn from_dtls(e: dtls::Event) -> Event {
 }
 
 impl<A: Authenticator> StreamEngine for tls::Client<A> {
-    fn handle_input(&mut self, data: &[u8], _now_ms: u64) -> Result<()> {
+    fn handle_input(&mut self, data: &[u8], now_ms: u64) -> Result<()> {
+        // Tickets and sessions that arrive in `data` are stamped with the driver's clock (a no-op without resumption).
+        tls::Client::set_time(self, now_ms);
         tls::Client::handle_input(self, data)
     }
     fn take_output(&mut self) -> Vec<u8> {

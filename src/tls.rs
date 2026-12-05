@@ -92,12 +92,21 @@
 //! assert!(Client::new(config, Box::new(Broken), Refuse).is_err());
 //! ```
 //!
+//! # Resumption
+//!
+//! Off unless the caller asks, per connection: [`ConfigBuilder::resumption`] (default `false`) together with a
+//! [`SessionStoreHandle`] ([`ConfigBuilder::session_store`]) and a server name, and the connection is started with
+//! [`Client::new_at`], which supplies the clock. The one `ClientHello` then offers the stored TLS 1.3 ticket for the
+//! name (single use, `psk_dhe_ke`) and the stored TLS 1.2 session (by id or ticket), and asks for new tickets; the
+//! `ServerHello` decides which version resumes, or that a full handshake follows. What a handshake produces is
+//! kept in the store by [`Client::handle_input`]. `docs/notes/tls-facade2.md` has the design and the tests.
+//!
 //! # Not built here
 //!
-//! Session id and ticket resumption: [`ConfigBuilder::resumption`] is a flag only and is off by default; nothing
-//! uses it yet, so setting it changes no octet on the wire. The `server_name` extension is not sent for an IP
-//! literal (RFC 6066 section 3: literal addresses are not permitted in `HostName`), but the name is still given to
-//! the [`Authenticator`], which is where an address is matched against a certificate.
+//! The `server_name` extension is not sent for an IP literal (RFC 6066 section 3: literal addresses are not permitted
+//! in `HostName`), but the name is still given to the [`Authenticator`], which is where an address is matched against
+//! a certificate. `tls-unique` has no entry here: it needs the first `Finished`, which the TLS 1.2 engine does not
+//! expose (see [`crate::exporter::tls_unique`] for the function over a value you hold).
 //!
 //! The doc-comment protocol names are code points and message names, not code.
 #![allow(clippy::doc_markdown)]
@@ -107,13 +116,16 @@ use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::cell::Cell;
+use core::cell::{Cell, RefCell};
 use core::fmt;
 
 use crate::auth::{Authenticator, SignatureScheme};
 use crate::error::{Alert, Error, Result};
+use crate::exporter::{self, CertSignatureHash};
+use crate::hash::Digest;
 use crate::record::RecordVersionPolicy;
-use crate::tls12::{self, Offered};
+use crate::resume::{Policy12, SessionStore};
+use crate::tls12::{self, Offered, Resume12, ResumePlan, resume_plan};
 use crate::tls12_msg::{self as msg, KeyExchange, extension_type, handshake_type};
 use crate::tls13::{self, ClientExtension, ClientInputs, LegacyOffer};
 use crate::wire::{Reader, Writer};
@@ -123,6 +135,8 @@ use crate::{ct, p256, p384};
 const ALPN: u16 = 16;
 /// `supported_versions` as an extension type.
 const SUPPORTED_VERSIONS: u16 = extension_type::SUPPORTED_VERSIONS;
+/// `session_ticket` (RFC 5077 section 3.2, as read for `resume12.md`).
+const SESSION_TICKET: u16 = 35;
 
 const X25519: u16 = 0x001d;
 const SECP256R1: u16 = 0x0017;
@@ -326,6 +340,11 @@ pub enum ConfigError {
     InvalidServerName,
     /// An ALPN protocol name that is empty or longer than 255 octets, or a list too long for the extension.
     InvalidAlpnProtocol,
+    /// [`ConfigBuilder::resumption`] is set but no [`ConfigBuilder::session_store`] was supplied: there is nowhere to
+    /// keep or find a session.
+    ResumptionWithoutStore,
+    /// [`ConfigBuilder::resumption`] is set but there is no [`ConfigBuilder::server_name`]: a session is kept per name.
+    ResumptionWithoutServerName,
 }
 
 impl ConfigError {
@@ -356,6 +375,8 @@ impl ConfigError {
             Self::NoSignatureScheme => "no signature scheme listed",
             Self::InvalidServerName => "invalid server name",
             Self::InvalidAlpnProtocol => "invalid ALPN protocol name",
+            Self::ResumptionWithoutStore => "resumption is on but no session store was supplied",
+            Self::ResumptionWithoutServerName => "resumption is on but no server name was set",
         }
     }
 }
@@ -388,6 +409,41 @@ fn suite_is_13(code: u16) -> bool {
     tls13::CipherSuite(code).hash().is_some()
 }
 
+/// The caller's [`SessionStore`], shared by every connection built from a [`Config`] that carries it. The facade is
+/// single threaded (it is not `Send`), so the store is a `Rc<RefCell<..>>`: the connection borrows it only inside
+/// [`Client::new_at`] (to find a ticket or session) and inside [`Client::handle_input`] (to keep what the handshake
+/// produced); a borrow held elsewhere at those moments makes `new_at` fail and is skipped by `handle_input` (the
+/// ticket stays in the engine and is stored by a later call).
+#[derive(Clone)]
+pub struct SessionStoreHandle(Rc<RefCell<dyn SessionStore>>);
+
+impl SessionStoreHandle {
+    /// Wraps `store`, which the handle then owns. Use [`SessionStoreHandle::shared`] to keep access to it.
+    #[must_use]
+    pub fn new(store: impl SessionStore + 'static) -> Self {
+        Self(Rc::new(RefCell::new(store)))
+    }
+
+    /// Wraps a store the caller also holds (a clone of the same `Rc`), say to inspect or persist it.
+    #[must_use]
+    pub fn shared(store: Rc<RefCell<dyn SessionStore>>) -> Self {
+        Self(store)
+    }
+
+    fn borrow(&self) -> Result<core::cell::RefMut<'_, dyn SessionStore + 'static>> {
+        self.0
+            .try_borrow_mut()
+            .map_err(|_| Error::Invalid("the session store is in use"))
+    }
+}
+
+impl fmt::Debug for SessionStoreHandle {
+    /// A store holds keys: nothing of it is shown.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SessionStoreHandle(..)")
+    }
+}
+
 /// Everything a connection offers and requires, as one value. Build it with [`Config::builder`]; the only way to
 /// get a `Config` is [`ConfigBuilder::build`], which refuses invalid combinations.
 #[derive(Clone, Debug)]
@@ -402,6 +458,8 @@ pub struct Config {
     ems: ExtendedMainSecret,
     allow_rsa_key_transport: bool,
     resumption: bool,
+    session_store: Option<SessionStoreHandle>,
+    session_policy: Policy12,
     middlebox_compatibility: bool,
     record_version_policy: RecordVersionPolicy,
 }
@@ -430,8 +488,18 @@ pub struct ConfigBuilder {
     pub extended_main_secret: ExtendedMainSecret,
     /// Permit TLS 1.2 RSA key transport suites in `cipher_suites` (decision D9).
     pub allow_rsa_key_transport: bool,
-    /// Resumption by session id or ticket. Reserved: it enables nothing yet.
+    /// Resumption by TLS 1.3 ticket, TLS 1.2 session id or TLS 1.2 ticket for this connection: the per-connection
+    /// switch, **off by default** (a CredSSP connection must not resume, `docs/notes/rdp-needs.md` N8). Setting it
+    /// requires [`ConfigBuilder::session_store`] and a [`ConfigBuilder::server_name`]; the connection must then be
+    /// started with [`Client::new_at`], which supplies the clock. A `Config` with a store and this flag off never
+    /// offers anything and never keeps anything, so one template can serve connections that do and do not resume.
     pub resumption: bool,
+    /// Where tickets and sessions are found and kept; see [`SessionStoreHandle`]. `None` (the default) means there is
+    /// nothing to resume from.
+    pub session_store: Option<SessionStoreHandle>,
+    /// How long a TLS 1.2 session or ticket is kept and whether a session without the extended main secret may be
+    /// offered ([`Policy12`], default: no legacy resumption, 24 hours).
+    pub session_policy: Policy12,
     /// Middlebox compatibility mode (RFC 9846 Appendix E.4): a random 32-octet legacy session id and the dummy
     /// `ChangeCipherSpec`. Off by default.
     pub middlebox_compatibility: bool,
@@ -461,6 +529,8 @@ impl Default for ConfigBuilder {
             extended_main_secret: ExtendedMainSecret::Required,
             allow_rsa_key_transport: false,
             resumption: false,
+            session_store: None,
+            session_policy: Policy12::default(),
             middlebox_compatibility: false,
             record_version_policy: RecordVersionPolicy::Strict,
         }
@@ -560,6 +630,14 @@ impl ConfigBuilder {
         if total > 0xffff {
             return Err(ConfigError::InvalidAlpnProtocol);
         }
+        if self.resumption {
+            if self.session_store.is_none() {
+                return Err(ConfigError::ResumptionWithoutStore);
+            }
+            if self.server_name.is_none() {
+                return Err(ConfigError::ResumptionWithoutServerName);
+            }
+        }
         Ok(Config {
             floor: self.floor,
             ceiling: self.ceiling,
@@ -571,6 +649,8 @@ impl ConfigBuilder {
             ems: self.extended_main_secret,
             allow_rsa_key_transport: self.allow_rsa_key_transport,
             resumption: self.resumption,
+            session_store: self.session_store,
+            session_policy: self.session_policy,
             middlebox_compatibility: self.middlebox_compatibility,
             record_version_policy: self.record_version_policy,
         })
@@ -608,10 +688,23 @@ impl Config {
         self.ems
     }
 
-    /// Whether the resumption flag is set (it enables nothing yet).
+    /// Whether the per-connection resumption switch is set.
     #[must_use]
     pub const fn resumption(&self) -> bool {
         self.resumption
+    }
+
+    /// True when connections built from this configuration offer and keep sessions: the switch is set (a store and a
+    /// server name are then guaranteed by [`ConfigBuilder::build`]).
+    #[must_use]
+    pub fn resumption_active(&self) -> bool {
+        self.resumption && self.session_store.is_some()
+    }
+
+    /// The caller's session store, if any.
+    #[must_use]
+    pub const fn session_store(&self) -> Option<&SessionStoreHandle> {
+        self.session_store.as_ref()
     }
 
     /// The name the `server_name` extension carries: `None` without a name or for an IP literal.
@@ -684,9 +777,9 @@ impl Config {
         }
     }
 
-    fn tls12_offered(&self) -> Offered {
+    fn tls12_offered(&self, send_ems: bool) -> Offered {
         Offered {
-            extended_master_secret: self.ems != ExtendedMainSecret::Off,
+            extended_master_secret: self.ems != ExtendedMainSecret::Off && send_ems,
             extensions: if self.alpn.is_empty() {
                 Vec::new()
             } else {
@@ -751,6 +844,9 @@ struct Undecided {
     rng: Box<dyn Random>,
     config: Config,
     session_id: Vec<u8>,
+    /// The TLS 1.2 resumption decision made when the `ClientHello` was built (the hello carries its session id and
+    /// ticket); `None` when resumption is off or the floor is TLS 1.3.
+    plan: Option<ResumePlan>,
 }
 
 enum Choice {
@@ -765,6 +861,10 @@ pub struct Client<A: Authenticator> {
     undecided: Option<Box<Undecided>>,
     out: Vec<u8>,
     rng_failed: Rc<Cell<bool>>,
+    /// The caller's clock (milliseconds on any monotonic scale; the one the stored sessions use).
+    now_ms: u64,
+    /// Where this connection keeps what its handshake produced; `Some` only when resumption is active.
+    store: Option<SessionStoreHandle>,
 }
 
 impl<A: Authenticator> fmt::Debug for Client<A> {
@@ -776,6 +876,55 @@ impl<A: Authenticator> fmt::Debug for Client<A> {
             (Inner::Tls12(_), None) => "TLS 1.2",
         };
         write!(f, "tls::Client({state}, secrets redacted)")
+    }
+}
+
+/// The protocol the server selected, from the extensions it answered (RFC 7301 section 3.1, read: a `ProtocolNameList`
+/// holding exactly one name). `None` when ALPN was not answered or the answer is malformed.
+pub(crate) fn alpn_answer(extensions: &[(u16, Vec<u8>)]) -> Option<Vec<u8>> {
+    let (_, data) = extensions.iter().find(|(t, _)| *t == ALPN)?;
+    let mut r = Reader::new(data);
+    let mut names = r.vec16().ok()?;
+    r.finish().ok()?;
+    let name = names.vec8().ok()?;
+    (names.remaining() == 0).then(|| name.peek_rest().to_vec())
+}
+
+/// The name of a `NamedGroup` code point (RFC 9846 Appendix B.3.1.4, read). The crate implements `x25519`,
+/// `secp256r1` and `secp384r1`; `secp521r1` and `x448` are named so a report can say what a server chose.
+#[must_use]
+pub const fn group_name(code: u16) -> Option<&'static str> {
+    match code {
+        X25519 => Some("x25519"),
+        SECP256R1 => Some("secp256r1"),
+        SECP384R1 => Some("secp384r1"),
+        0x0019 => Some("secp521r1"),
+        0x001e => Some("x448"),
+        _ => None,
+    }
+}
+
+/// The name of a `SignatureScheme` code point (RFC 9846 Appendix B.3.1.3, read).
+#[must_use]
+pub const fn signature_scheme_name(code: u16) -> Option<&'static str> {
+    match code {
+        0x0401 => Some("rsa_pkcs1_sha256"),
+        0x0501 => Some("rsa_pkcs1_sha384"),
+        0x0601 => Some("rsa_pkcs1_sha512"),
+        0x0403 => Some("ecdsa_secp256r1_sha256"),
+        0x0503 => Some("ecdsa_secp384r1_sha384"),
+        0x0603 => Some("ecdsa_secp521r1_sha512"),
+        0x0804 => Some("rsa_pss_rsae_sha256"),
+        0x0805 => Some("rsa_pss_rsae_sha384"),
+        0x0806 => Some("rsa_pss_rsae_sha512"),
+        0x0807 => Some("ed25519"),
+        0x0808 => Some("ed448"),
+        0x0809 => Some("rsa_pss_pss_sha256"),
+        0x080a => Some("rsa_pss_pss_sha384"),
+        0x080b => Some("rsa_pss_pss_sha512"),
+        0x0201 => Some("rsa_pkcs1_sha1"),
+        0x0203 => Some("ecdsa_sha1"),
+        _ => None,
     }
 }
 
@@ -796,16 +945,42 @@ fn plaintext_alert(alert: Alert) -> [u8; 7] {
 }
 
 impl<A: Authenticator> Client<A> {
-    /// Starts a connection and queues the `ClientHello`.
+    /// Starts a connection and queues the `ClientHello`. For a configuration with resumption active use
+    /// [`Client::new_at`], which supplies the clock resumption needs.
     ///
     /// # Errors
     ///
-    /// [`Error::Invalid`] when the random source fails (nothing is queued), or the engine's refusal of a
-    /// combination it cannot honour.
-    pub fn new(config: Config, mut rng: Box<dyn Random>, auth: A) -> Result<Self> {
+    /// [`Error::Invalid`] when the random source fails (nothing is queued), when resumption is active (it needs a
+    /// clock), or the engine's refusal of a combination it cannot honour.
+    pub fn new(config: Config, rng: Box<dyn Random>, auth: A) -> Result<Self> {
+        if config.resumption_active() {
+            return Err(Error::Invalid(
+                "resumption needs a clock: use Client::new_at",
+            ));
+        }
+        Self::new_at(config, rng, auth, 0)
+    }
+
+    /// As [`Client::new`], telling the connection the time (`now_ms`, milliseconds on any monotonic scale of the
+    /// caller's choosing, the one its [`SessionStore`] uses). With resumption active ([`ConfigBuilder::resumption`])
+    /// the stored TLS 1.3 ticket for the server name (single use: it leaves the store now, whatever the server
+    /// answers) and the stored TLS 1.2 session (it stays) are offered in the one `ClientHello`: the ticket as a
+    /// `pre_shared_key` with `psk_dhe_ke`, the session by its id and ticket (RFC 5246 section 7.3, RFC 5077), the
+    /// `legacy_session_id` of the combined hello being the session's. A server that does not resume gets, and gives,
+    /// a full handshake on the same connection. Without a stored entry the hello only asks for tickets
+    /// (`psk_key_exchange_modes`, an empty `session_ticket`), so the handshake leaves something to resume.
+    ///
+    /// # Errors
+    ///
+    /// As [`Client::new`], except that a clock is given; also when the session store is borrowed elsewhere.
+    pub fn new_at(config: Config, mut rng: Box<dyn Random>, auth: A, now_ms: u64) -> Result<Self> {
         let rng_failed = Rc::new(Cell::new(false));
+        let store = config
+            .resumption_active()
+            .then(|| config.session_store.clone())
+            .flatten();
         if config.ceiling < ProtocolVersion::Tls13 {
-            return Self::new_tls12_only(&config, rng, auth, rng_failed);
+            return Self::new_tls12_only(&config, rng, auth, rng_failed, store, now_ms);
         }
         let random: [u8; 32] = draw(&mut *rng)?;
         let session_id = if config.middlebox_compatibility {
@@ -813,7 +988,9 @@ impl<A: Authenticator> Client<A> {
         } else {
             Vec::new()
         };
-        let inputs = Self::draw_inputs(&config, random, &session_id, &mut *rng)?;
+        let plan = Self::plan_tls12(&config, &mut *rng, &session_id, store.as_ref(), now_ms)?;
+        let hello_id = plan.as_ref().map_or(&session_id, |p| &p.session_id);
+        let inputs = Self::draw_inputs(&config, random, hello_id, &mut *rng)?;
         let legacy = if config.floor <= ProtocolVersion::Tls12 {
             LegacyOffer {
                 cipher_suites: config.suites_12().iter().map(|s| s.0).collect(),
@@ -821,6 +998,59 @@ impl<A: Authenticator> Client<A> {
         } else {
             LegacyOffer::default()
         };
+        let extensions = Self::combined_extensions(&config, plan.as_ref(), store.is_some());
+        let cfg13 = tls13::Config {
+            server_name: config.server_name.clone(),
+            cipher_suites: config.suites_13(),
+            supported_groups: config.groups.clone(),
+            key_share_groups: vec![tls13::NamedGroup(config.groups[0])],
+            signature_algorithms: config.signature_schemes.clone(),
+            extensions,
+            // A non-empty session id (a cached TLS 1.2 session's) makes the TLS 1.3 handshake look like a TLS 1.2
+            // resumption, so the dummy `ChangeCipherSpec` goes with it (RFC 9846 Appendix E.4, read).
+            compatibility_mode: config.middlebox_compatibility || !hello_id.is_empty(),
+            certificate_request: tls13::CertificateRequestPolicy::SendEmptyCertificate,
+        };
+        let resume = match (&store, config.server_name.as_deref()) {
+            (Some(handle), Some(name)) => tls13::ResumeConfig {
+                ticket: handle.borrow()?.take(name, now_ms),
+                now_ms,
+                store_tickets: true,
+            },
+            _ => tls13::ResumeConfig::off(),
+        };
+        let mut c13 = tls13::Client::new_combined_resuming(cfg13, inputs, auth, legacy, resume)?;
+        c13.set_record_version_policy(config.record_version_policy);
+        let out = c13.take_output();
+        let undecided = if config.floor <= ProtocolVersion::Tls12 {
+            Some(Box::new(Undecided {
+                hello: hello_from_record(&out)?,
+                buf: Vec::new(),
+                rng,
+                config,
+                session_id: plan.as_ref().map_or(session_id, |p| p.session_id.clone()),
+                plan,
+            }))
+        } else {
+            None
+        };
+        Ok(Self {
+            inner: Inner::Tls13(Box::new(c13)),
+            undecided,
+            out,
+            rng_failed,
+            now_ms,
+            store,
+        })
+    }
+
+    /// The extensions of the combined `ClientHello` for the TLS 1.3 engine: its own, the TLS 1.2 ones as raw entries
+    /// (so a HelloRetryRequest repeats them), ALPN. `tickets` asks for TLS 1.3 tickets (`psk_key_exchange_modes`).
+    fn combined_extensions(
+        config: &Config,
+        plan: Option<&ResumePlan>,
+        tickets: bool,
+    ) -> Vec<ClientExtension> {
         let mut extensions = Vec::new();
         if config.sni_name().is_some() {
             extensions.push(ClientExtension::ServerName);
@@ -832,8 +1062,14 @@ impl<A: Authenticator> Client<A> {
             ClientExtension::SignatureAlgorithms,
             ClientExtension::Cookie,
         ]);
+        if tickets {
+            // A server issues tickets only to a client that lists a PSK mode (RFC 9846 section 4.3.9, as read for
+            // `tls13.md`); only `psk_dhe_ke` is ever offered.
+            extensions.push(ClientExtension::PskKeyExchangeModes(vec![1]));
+        }
         if config.floor <= ProtocolVersion::Tls12 {
-            if config.ems != ExtendedMainSecret::Off {
+            let send_ems = plan.is_none_or(|p| p.send_ems);
+            if config.ems != ExtendedMainSecret::Off && send_ems {
                 extensions.push(ClientExtension::Raw {
                     typ: extension_type::EXTENDED_MASTER_SECRET,
                     data: Vec::new(),
@@ -849,40 +1085,52 @@ impl<A: Authenticator> Client<A> {
                     data: vec![1, 0],
                 });
             }
+            if let Some(ticket) = plan.and_then(|p| p.ticket_extension.clone()) {
+                extensions.push(ClientExtension::Raw {
+                    typ: SESSION_TICKET,
+                    data: ticket,
+                });
+            }
         }
         if let Some(data) = config.alpn_data() {
             extensions.push(ClientExtension::Raw { typ: ALPN, data });
         }
-        let cfg13 = tls13::Config {
-            server_name: config.server_name.clone(),
-            cipher_suites: config.suites_13(),
-            supported_groups: config.groups.clone(),
-            key_share_groups: vec![tls13::NamedGroup(config.groups[0])],
-            signature_algorithms: config.signature_schemes.clone(),
-            extensions,
-            compatibility_mode: config.middlebox_compatibility,
-            certificate_request: tls13::CertificateRequestPolicy::SendEmptyCertificate,
+        extensions
+    }
+
+    /// What a TLS 1.2 resumption puts in the `ClientHello`: the stored session for the server name (if any, it
+    /// stays in the store), the ticket request, and the engine state that answers the `ServerHello`. `None` unless
+    /// resumption is active and TLS 1.2 is in range. A session that has the extended main secret is not offered when
+    /// the policy is `Off` (the hello then would not carry the extension, which RFC 7627 section 5.3 requires of it).
+    fn plan_tls12(
+        config: &Config,
+        rng: &mut dyn Random,
+        compat_id: &[u8],
+        store: Option<&SessionStoreHandle>,
+        now_ms: u64,
+    ) -> Result<Option<ResumePlan>> {
+        let (Some(handle), Some(name)) = (store, config.server_name.as_deref()) else {
+            return Ok(None);
         };
-        let mut c13 = tls13::Client::new_combined(cfg13, inputs, auth, legacy)?;
-        c13.set_record_version_policy(config.record_version_policy);
-        let out = c13.take_output();
-        let undecided = if config.floor <= ProtocolVersion::Tls12 {
-            Some(Box::new(Undecided {
-                hello: hello_from_record(&out)?,
-                buf: Vec::new(),
-                rng,
-                config,
-                session_id,
-            }))
-        } else {
-            None
-        };
-        Ok(Self {
-            inner: Inner::Tls13(Box::new(c13)),
-            undecided,
-            out,
-            rng_failed,
-        })
+        if config.floor > ProtocolVersion::Tls12 {
+            return Ok(None);
+        }
+        let session = handle
+            .borrow()?
+            .get12(name, now_ms)
+            .filter(|s| !(s.extended_main_secret && config.ems == ExtendedMainSecret::Off));
+        let mut resume = Resume12::new(config.session_policy, now_ms);
+        if let Some(s) = session {
+            resume = resume.with_session(s);
+        }
+        let plan = resume_plan(
+            resume,
+            || Ok(draw::<32>(rng)?.to_vec()),
+            compat_id,
+            Some(name),
+            &config.suites_12(),
+        )?;
+        Ok(Some(plan))
     }
 
     fn draw_inputs(
@@ -913,17 +1161,33 @@ impl<A: Authenticator> Client<A> {
         mut rng: Box<dyn Random>,
         auth: A,
         rng_failed: Rc<Cell<bool>>,
+        store: Option<SessionStoreHandle>,
+        now_ms: u64,
     ) -> Result<Self> {
         let random: [u8; 32] = draw(&mut *rng)?;
-        let hello = Self::encode_tls12_hello(config, &random)?;
+        let plan = Self::plan_tls12(config, &mut *rng, &[], store.as_ref(), now_ms)?;
+        let hello = Self::encode_tls12_hello(config, &random, plan.as_ref())?;
         let engine_rng = Box::new(FailClosedRandom::with_flag(rng, rng_failed.clone()));
-        let mut c12 = tls12::Client::continue_after_client_hello(
-            config.tls12_config(&[]),
-            config.tls12_offered(),
-            engine_rng,
-            auth,
-            &hello,
-        )?;
+        let sid = plan.as_ref().map_or(&[][..], |p| p.session_id.as_slice());
+        let tls12_config = config.tls12_config(sid);
+        let offered = config.tls12_offered(plan.as_ref().is_none_or(|p| p.send_ems));
+        let mut c12 = match plan {
+            Some(plan) => tls12::Client::continue_resuming(
+                tls12_config,
+                offered,
+                engine_rng,
+                auth,
+                &hello,
+                plan,
+            )?,
+            None => tls12::Client::continue_after_client_hello(
+                tls12_config,
+                offered,
+                engine_rng,
+                auth,
+                &hello,
+            )?,
+        };
         c12.set_record_version_policy(config.record_version_policy);
         let mut out = Vec::new();
         crate::record::Tls12Sender::new().write(
@@ -936,16 +1200,27 @@ impl<A: Authenticator> Client<A> {
             undecided: None,
             out,
             rng_failed,
+            now_ms,
+            store,
         })
     }
 
     /// The ClientHello of a client whose ceiling is TLS 1.2 (RFC 5246 section 7.4.1.2 and the extensions of RFC 6066
     /// section 3, RFC 7301 section 3.1, RFC 7627 section 5.1, RFC 5746 section 3.2, RFC 8422 section 5.1).
-    fn encode_tls12_hello(config: &Config, random: &[u8; 32]) -> Result<Vec<u8>> {
+    fn encode_tls12_hello(
+        config: &Config,
+        random: &[u8; 32],
+        plan: Option<&ResumePlan>,
+    ) -> Result<Vec<u8>> {
         let mut w = Writer::new();
         w.u16(msg::TLS12_VERSION);
         w.bytes(random);
-        w.vec8(|_| Ok(()))?;
+        w.vec8(|w| {
+            if let Some(p) = plan {
+                w.bytes(&p.session_id);
+            }
+            Ok(())
+        })?;
         w.vec16(|w| {
             for s in &config.cipher_suites {
                 w.u16(*s);
@@ -969,7 +1244,7 @@ impl<A: Authenticator> Client<A> {
                     })
                 })?;
             }
-            if config.ems != ExtendedMainSecret::Off {
+            if config.ems != ExtendedMainSecret::Off && plan.is_none_or(|p| p.send_ems) {
                 w.u16(extension_type::EXTENDED_MASTER_SECRET);
                 w.u16(0);
             }
@@ -1006,6 +1281,13 @@ impl<A: Authenticator> Client<A> {
                 w.u16(ALPN);
                 w.vec16(|w| {
                     w.bytes(&data);
+                    Ok(())
+                })?;
+            }
+            if let Some(ticket) = plan.and_then(|p| p.ticket_extension.as_deref()) {
+                w.u16(SESSION_TICKET);
+                w.vec16(|w| {
+                    w.bytes(ticket);
                     Ok(())
                 })?;
             }
@@ -1147,6 +1429,7 @@ impl<A: Authenticator> Client<A> {
                     rng,
                     config,
                     session_id,
+                    plan,
                 } = *u;
                 let Inner::Tls13(c13) = core::mem::replace(&mut self.inner, Inner::Failed) else {
                     return Err(Error::Invalid("connection is closed"));
@@ -1154,13 +1437,24 @@ impl<A: Authenticator> Client<A> {
                 let auth = (*c13).into_authenticator();
                 let engine_rng =
                     Box::new(FailClosedRandom::with_flag(rng, self.rng_failed.clone()));
-                let mut c12 = tls12::Client::continue_after_client_hello(
-                    config.tls12_config(&session_id),
-                    config.tls12_offered(),
-                    engine_rng,
-                    auth,
-                    &hello,
-                )?;
+                let offered = config.tls12_offered(plan.as_ref().is_none_or(|p| p.send_ems));
+                let mut c12 = match plan {
+                    Some(plan) => tls12::Client::continue_resuming(
+                        config.tls12_config(&session_id),
+                        offered,
+                        engine_rng,
+                        auth,
+                        &hello,
+                        plan,
+                    )?,
+                    None => tls12::Client::continue_after_client_hello(
+                        config.tls12_config(&session_id),
+                        offered,
+                        engine_rng,
+                        auth,
+                        &hello,
+                    )?,
+                };
                 c12.set_record_version_policy(config.record_version_policy);
                 self.inner = Inner::Tls12(Box::new(c12));
                 self.forward(&buf)
@@ -1169,11 +1463,16 @@ impl<A: Authenticator> Client<A> {
     }
 
     fn forward(&mut self, data: &[u8]) -> Result<()> {
+        let now = self.now_ms;
         let r = match &mut self.inner {
-            Inner::Tls13(c) => c.handle_input(data),
-            Inner::Tls12(c) => c.handle_input(data),
+            Inner::Tls13(c) => c.handle_input_at(data, now),
+            Inner::Tls12(c) => {
+                c.set_time(now);
+                c.handle_input(data)
+            }
             Inner::Failed => return Err(Error::Invalid("connection is closed")),
         };
+        self.sync_store();
         if self.rng_failed.get() {
             // Whatever the engine did with the failed draw never leaves: drop it and its output, say so.
             self.inner = Inner::Failed;
@@ -1182,6 +1481,35 @@ impl<A: Authenticator> Client<A> {
             return Err(Error::Invalid("random source failed"));
         }
         r
+    }
+
+    /// Keeps in the session store what the handshake produced since the last call: TLS 1.3 tickets as they arrive, a
+    /// TLS 1.2 session once the handshake completed, and the removal of a TLS 1.2 session that a failed connection
+    /// had used (RFC 5246 section 7.2.2). Skipped while the caller holds the store: nothing is lost, the engine keeps
+    /// it until the next call.
+    fn sync_store(&mut self) {
+        let Some(handle) = &self.store else {
+            return;
+        };
+        let Ok(mut store) = handle.borrow() else {
+            return;
+        };
+        let now = self.now_ms;
+        match &mut self.inner {
+            Inner::Tls13(c) => {
+                if c.is_connected() {
+                    c.store_tickets(&mut *store, now);
+                }
+            }
+            Inner::Tls12(c) => c.update_store(&mut *store, now),
+            Inner::Failed => {}
+        }
+    }
+
+    /// Tells the client the time (see [`Client::new_at`]): a ticket or session received from now on is stamped with
+    /// it, and so is the age of what is kept. Values must not go backwards.
+    pub fn set_time(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
     }
 
     /// Supplies the verdict of a deferred authentication ([`Event::AuthenticationNeeded`]).
@@ -1301,13 +1629,161 @@ impl<A: Authenticator> Client<A> {
             Inner::Tls12(c) => c.handshake().server_extensions(),
             Inner::Failed => return None,
         };
-        let (_, data) = list.iter().find(|(t, _)| *t == ALPN)?;
-        let mut r = Reader::new(data);
-        let names = r.vec16().ok()?;
-        r.finish().ok()?;
-        let mut names = names;
-        let name = names.vec8().ok()?;
-        (names.remaining() == 0).then(|| name.peek_rest().to_vec())
+        alpn_answer(list)
+    }
+
+    /// True when the server resumed: a TLS 1.3 handshake whose `ServerHello` accepted the offered ticket (no
+    /// `Certificate` followed), or a TLS 1.2 handshake whose `ServerHello` echoed the offered session. `false` for a
+    /// full handshake, including one that followed a refused offer (the fallback).
+    #[must_use]
+    pub fn resumed(&self) -> bool {
+        match &self.inner {
+            Inner::Tls13(c) => c.is_resumed(),
+            Inner::Tls12(c) => c.resumed(),
+            Inner::Failed => false,
+        }
+    }
+
+    /// The group of the key exchange, as a code point (`0x001d` is X25519): TLS 1.3 the `key_share` of the
+    /// `ServerHello` (after a HelloRetryRequest the group it asked for), TLS 1.2 the curve of the `ServerKeyExchange`.
+    /// `None` before the key exchange was accepted and for a resumed TLS 1.2 session (no key exchange happens).
+    #[must_use]
+    pub fn named_group(&self) -> Option<u16> {
+        if self.undecided.is_some() {
+            return None;
+        }
+        match &self.inner {
+            Inner::Tls13(c) => c.named_group().map(|g| g.0),
+            Inner::Tls12(c) => c.named_group().map(|g| g.0),
+            Inner::Failed => None,
+        }
+    }
+
+    /// The name of [`Client::named_group`] (see [`group_name`]): `None` before the exchange, `Some("unknown")` for a
+    /// code point without a name.
+    #[must_use]
+    pub fn named_group_name(&self) -> Option<&'static str> {
+        self.named_group()
+            .map(|g| group_name(g).unwrap_or("unknown"))
+    }
+
+    /// The signature scheme the server used to prove its key: the `CertificateVerify` of TLS 1.3 or the
+    /// `ServerKeyExchange` of TLS 1.2 (the Authenticator checked the signature). `None` before that message and for a
+    /// resumed handshake, which has none.
+    #[must_use]
+    pub fn signature_scheme(&self) -> Option<SignatureScheme> {
+        if self.undecided.is_some() {
+            return None;
+        }
+        match &self.inner {
+            Inner::Tls13(c) => c.server_signature_scheme(),
+            Inner::Tls12(c) => c.server_signature_scheme(),
+            Inner::Failed => None,
+        }
+    }
+
+    /// The name of [`Client::signature_scheme`] (see [`signature_scheme_name`]).
+    #[must_use]
+    pub fn signature_scheme_name(&self) -> Option<&'static str> {
+        self.signature_scheme()
+            .map(|s| signature_scheme_name(s.0).unwrap_or("unknown"))
+    }
+
+    /// Keying material bound to this connection (RFC 5705, RFC 9846 section 7.5): `length` octets for `label` and
+    /// `context`, once the handshake is complete. TLS 1.3 treats an absent context as an empty one; TLS 1.2
+    /// distinguishes them. A TLS 1.2 session without the extended main secret is refused (RFC 7627 section 5.4); use
+    /// [`Client::export_keying_material_without_ems`] to take the risk knowingly.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] before the handshake is complete; [`Error::Unsupported`] for the missing extended main
+    /// secret; the exporter's own checks (reserved or malformed label, oversize context or length).
+    pub fn export_keying_material(
+        &self,
+        label: &[u8],
+        context: Option<&[u8]>,
+        length: usize,
+    ) -> Result<Vec<u8>> {
+        self.exporter(false, label, context, length)
+    }
+
+    /// As [`Client::export_keying_material`] without the extended main secret gate (TLS 1.2 only; identical for
+    /// TLS 1.3).
+    ///
+    /// # Errors
+    ///
+    /// As [`Client::export_keying_material`] except for the gate.
+    pub fn export_keying_material_without_ems(
+        &self,
+        label: &[u8],
+        context: Option<&[u8]>,
+        length: usize,
+    ) -> Result<Vec<u8>> {
+        self.exporter(true, label, context, length)
+    }
+
+    fn exporter(
+        &self,
+        legacy: bool,
+        label: &[u8],
+        context: Option<&[u8]>,
+        length: usize,
+    ) -> Result<Vec<u8>> {
+        if self.undecided.is_some() || !self.is_established() {
+            return Err(Error::Invalid("the handshake is not complete"));
+        }
+        match &self.inner {
+            Inner::Tls13(c) => c.export_keying_material(label, context.unwrap_or(&[]), length),
+            Inner::Tls12(c) if legacy => {
+                c.export_keying_material_without_ems(label, context, length)
+            }
+            Inner::Tls12(c) => c.export_keying_material(label, context, length),
+            Inner::Failed => Err(Error::Invalid("connection is closed")),
+        }
+    }
+
+    /// The `tls-exporter` channel binding (RFC 9266): 32 octets from the exporter with the label
+    /// `EXPORTER-Channel-Binding` and an empty context. TLS 1.2 gives it only with the extended main secret.
+    ///
+    /// # Errors
+    ///
+    /// As [`Client::export_keying_material`].
+    pub fn tls_exporter_channel_binding(&self) -> Result<[u8; exporter::CHANNEL_BINDING_LEN]> {
+        let v = self.export_keying_material(
+            exporter::CHANNEL_BINDING_LABEL,
+            Some(&[]),
+            exporter::CHANNEL_BINDING_LEN,
+        )?;
+        <[u8; exporter::CHANNEL_BINDING_LEN]>::try_from(v.as_slice())
+            .map_err(|_| Error::Invalid("exporter length"))
+    }
+
+    /// The `tls-server-end-point` channel binding (RFC 5929 section 4.1): the digest of the server's leaf certificate
+    /// as received. The crate parses no certificate, so the caller says which hash the certificate's signature
+    /// algorithm uses ([`CertSignatureHash`]). `None` when there is no certificate (before the `Certificate`
+    /// message, or in a resumed handshake).
+    #[must_use]
+    pub fn tls_server_end_point(&self, signature_hash: CertSignatureHash) -> Option<Digest> {
+        let leaf = self.peer_certificates().first()?;
+        Some(exporter::tls_server_end_point(leaf, signature_hash))
+    }
+
+    /// Updates this side's sending keys (RFC 9846 section 4.7.3) and, when `request_peer` is true, asks the server to
+    /// update its own. TLS 1.3 only: TLS 1.2 has no such message and renegotiation is refused.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] before the handshake is complete or when the connection is over; [`Error::Unsupported`] on
+    /// TLS 1.2; the engine's refusal of a second outstanding request.
+    pub fn key_update(&mut self, request_peer: bool) -> Result<()> {
+        if self.undecided.is_some() {
+            return Err(Error::Invalid("the handshake is not complete"));
+        }
+        match &mut self.inner {
+            Inner::Tls13(c) => c.key_update(request_peer),
+            Inner::Tls12(_) => Err(Error::Unsupported("TLS 1.2 has no KeyUpdate")),
+            Inner::Failed => Err(Error::Invalid("connection is closed")),
+        }
     }
 
     /// The server's certificate chain exactly as the Authenticator saw it (opaque DER, leaf first; the crate parses

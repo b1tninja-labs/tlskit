@@ -111,6 +111,7 @@ kept in step with the directory:
 - `constant-time.md`: the dudect-style timing harness (`tests/constant_time.rs`), its method, results, mutation checks and limits.
 - `sigverify.md`: the signature helper for an Authenticator (`sigverify`).
 - `tls-facade.md`: the combined TLS 1.3 and TLS 1.2 client front end (`tls`) and its M9 rows.
+- `tls-facade2.md`: the second pass over the combined client: resumption through `tls::Client`, the exporter and channel bindings, the accessors, application KeyUpdate and the CLI over them.
 - `tls12.md`: the TLS 1.2 client engine and message codecs (`tls12`, `tls12_msg`).
 - `tls12-server.md`: the TLS 1.2 server as a test peer (`tls12_server`).
 - `tls12_resume.md`: TLS 1.2 resumption and the exporter in the client engine (`tls12`, a child module).

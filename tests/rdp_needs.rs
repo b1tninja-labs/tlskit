@@ -607,9 +607,82 @@ fn hello_request_is_refused_not_ignored() {
     assert!(c.is_dead());
 }
 
+/// Resumption is a per-connection switch that is off by default (a CredSSP connection must not resume, [MS-CSSP]
+/// 3.1.5 step 1): with the switch off a connection offers nothing, keeps nothing and ignores a ticket without error,
+/// also when the configuration carries a session store; with the switch on the same ticket is kept.
 #[test]
-#[ignore = "not implemented: resumption disabled per connection"]
-fn resumption_disabled_per_connection() {}
+fn resumption_disabled_per_connection() {
+    use std::{cell::RefCell, rc::Rc};
+    use tlskit::resume::{MemorySessionStore, Policy12, SessionStore};
+    use tlskit::tls::SessionStoreHandle;
+
+    let store: Rc<RefCell<MemorySessionStore>> = Rc::new(RefCell::new(MemorySessionStore::new(
+        4,
+        Policy12::default(),
+    )));
+    let config = |switch: bool| {
+        let shared: Rc<RefCell<dyn SessionStore>> = store.clone();
+        ConfigBuilder {
+            resumption: switch,
+            session_store: Some(SessionStoreHandle::shared(shared)),
+            ..named("rdp.test")
+        }
+        .build()
+        .unwrap()
+    };
+    // A NewSessionTicket the server sends after the handshake (lifetime, age_add, nonce, ticket, no extensions).
+    let nst = {
+        let mut body = vec![0, 0, 0x1c, 0x20, 1, 2, 3, 4, 0];
+        body.extend_from_slice(&[0, 4, 9, 9, 9, 9]);
+        body.extend_from_slice(&[0, 0]);
+        p13::frame(4, &body)
+    };
+    let mut results = Vec::new();
+    for switch in [false, true] {
+        let mut c = tlskit::tls::Client::new_at(
+            config(switch),
+            facade_support::rng(9),
+            FAuth::default(),
+            5_000,
+        )
+        .unwrap();
+        // The hello: the default offers nothing about resumption in either version.
+        let first = c.take_output();
+        let h = hello_of(&first);
+        assert!(h.ext(41).is_none(), "never a PSK without a stored ticket");
+        assert_eq!(
+            h.ext(45).is_some(),
+            switch,
+            "psk_key_exchange_modes only when asking for tickets"
+        );
+        assert_eq!(
+            h.ext(35).is_some(),
+            switch,
+            "session_ticket only when asking for tickets"
+        );
+        assert!(h.session_id.is_empty());
+        // The scripted server answers; the ticket arrives after the handshake.
+        let mut p = {
+            let mut p = Peer13::new(&first, 0x1301, 0x001d);
+            let flight = p.flight(&[]);
+            feed(&mut c, &flight, usize::MAX).unwrap();
+            assert_eq!(c.poll_event(), Some(Event::HandshakeComplete));
+            p.take_client_finished(&c.take_output());
+            p
+        };
+        let mut wire = Vec::new();
+        p.tx.write(ContentType::Handshake, &nst, &mut wire).unwrap();
+        c.handle_input(&wire).unwrap();
+        assert!(c.is_established());
+        assert!(c.poll_event().is_none(), "a ticket is no event");
+        results.push(store.borrow().ticket_count());
+    }
+    assert_eq!(
+        results,
+        [0, 1],
+        "the switch decides whether the ticket is kept"
+    );
+}
 
 // ---- DTLS over RDP-UDP payloads (rows N15 to N17): the DTLS client against the scripted DTLS server -----------------
 
