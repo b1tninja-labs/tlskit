@@ -44,7 +44,7 @@ randomness, a clock, renegotiation, TLS 1.0 and 1.1, DTLS 1.0 and 1.3 (0-RTT ear
 design and the ladder, `docs/layout.md` the module map and the notes list, `docs/integration.md` what `rdpkit` asks of
 the library.
 
-The crate is not published (`publish = false`, the name is not cleared: `ROADMAP.md` D1) and nothing in this repository publishes it; `docs/publishing.md` and `docs/notes/packaging.md` say what a release needs.
+The crates are published on crates.io at 0.1.0 (`tlskit`, `tlskit-io`, `tlskit-pki`, `tlskit-cli`; published 2026-12-05, `ROADMAP.md` D1). A `v*` tag runs `release.yml`; `docs/publishing.md` and `docs/notes/packaging.md` say what a release needs, and a changed crate needs a version bump first.
 
 ## Usage
 

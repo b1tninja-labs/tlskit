@@ -55,7 +55,7 @@ run `-p <member>` while working, but all of the above must pass before it is don
 7. **Secret-dependent work is constant-time** (`ROADMAP.md` D6): no branch or table index on a secret, comparisons
    through `ct`, never `==` on a MAC, tag or Finished value.
 8. **Fail closed.** Any decode or verify failure yields an `Error`, a fatal alert to send, and no usable keys.
-9. **The name is not cleared to publish.** `publish = false` stays until `ROADMAP.md` D1 is decided.
+9. **Published 2026-12-05 (0.1.0): `tlskit`, `tlskit-io`, `tlskit-pki`, `tlskit-cli`.** A published version cannot be replaced: a change that should reach crates.io needs a version bump first, and a `v*` tag runs `release.yml` (the owner approves it as the `release` reviewer), so never push a tag unless a release is intended. The detached extras of the sibling repositories stay `publish = false`.
 10. **No third-party peer exists in the dev set.** The traces (RFC 8448), the published vectors and the crate's own
     client and server roles are the evidence. Say so in a note rather than claiming interoperability.
 

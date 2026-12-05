@@ -490,8 +490,8 @@ nothing is excluded, only prioritised, so a feature that was never built (0-RTT,
 
 **Default, owner may veto** (the plan works to these until told otherwise):
 
-- **D1, the name.** `publish = false` stays until the owner decides to publish; the portfolio records the name free on
-  crates.io on 2026-12-04.
+- **D1, the name (decided 2026-12-05).** `tlskit`, `tlskit-io`, `tlskit-pki` and `tlskit-cli` were published at 0.1.0 on
+  2026-12-05, each with a crates.io trusted publisher (`release.yml`, environment `release`).
 - **D2, TLS 1.2 CBC-HMAC suites.** Default is AEAD only (AES-GCM, ChaCha20-Poly1305). The CBC rows
   (`aes::cbc_sp800_38a_f2`, `record::tls12_cbc_hmac_record`) are built only if a peer that must be reachable offers
   nothing else. Which peers `rdpkit` must reach is the owner's knowledge; no Windows version was looked up for this plan.
