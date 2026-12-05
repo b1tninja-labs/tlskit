@@ -1,0 +1,812 @@
+//! The DTLS 1.3 server handshake engine (RFC 9147), sans I/O, as a **test peer**.
+//!
+//! Like [`crate::dtls_server`] it serves one association, is not hardened for internet exposure (decision D3) and
+//! exists so that the crate's own [`crate::dtls13_client::Client`] has a real implementation of the other role to run
+//! against. It shares the flight layer, the key schedule and the post-handshake machinery with the client and has the
+//! same shape: [`Server::handle_datagram`], [`Server::poll_transmit`], [`Server::next_deadline`],
+//! [`Server::handle_timeout`], [`Server::poll_event`].
+//!
+//! # The cookie exchange keeps no state
+//!
+//! While no ClientHello has been accepted the server holds no handshake state (RFC 9147 section 5.1). A ClientHello
+//! without a cookie is answered, when [`Config::require_cookie`] is set or the client sent no share for the group the
+//! server selects, with a HelloRetryRequest whose `cookie` extension is `version || cipher_suite || selected_group ||
+//! Hash(ClientHello1) || HMAC(secret, time bucket, client address, those fields)`. That is everything the second
+//! ClientHello needs (section 5.1 paragraph 10: the first ClientHello enters the transcript as a `message_hash`, and
+//! the whole HelloRetryRequest is rebuilt from the cookie), so nothing is kept between the two. A cookie that does not
+//! verify, or does not fit the second ClientHello, ends the handshake with `illegal_parameter` (paragraph 15). The one
+//! thing kept before a ClientHello verifies is a scratch buffer, bounded to 16 KiB, for a ClientHello that arrives in
+//! several fragments; it holds no key, no transcript and no timer. The HelloRetryRequest is sent once and never
+//! retransmitted by the server (the client's ClientHello timer does that), and it is smaller than any ClientHello
+//! datagram a client can send except a fragmented one, so the server is no amplifier.
+//!
+//! # Epochs and the end of the handshake
+//!
+//! The server's flight is ServerHello (epoch 0) then EncryptedExtensions, Certificate, CertificateVerify and Finished
+//! (epoch 2). Epoch 3 is installed in both directions at once, but application data from the client that arrives
+//! before its Finished verified is held (a few records, section 5.8.1 paragraph 10) and none is sent before. The
+//! client's Finished is acknowledged in epoch 3 (the highest, section 7 paragraph 7); for twice the MSL
+//! ([`dtls_timer::Config::hold_ms`]) the receive keys of epoch 2 are kept, and a retransmitted final client flight
+//! is answered with a new ACK (section 5.8.1 paragraph 9). What is not built is listed in the client's module
+//! documentation.
+
+#![allow(clippy::doc_markdown)] // protocol message names such as ClientHello are not code
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use crate::ct;
+use crate::dtls_frag::{Fragment, Limits, Message, Reassembler};
+use crate::dtls_timer;
+use crate::dtls13::{ContentType13, Record13, split_datagram};
+use crate::dtls13_flight::{self, Kind, Link, LinkConfig, Rx};
+use crate::dtls13_handshake::{
+    Conn, HT_CERTIFICATE, HT_CERTIFICATE_VERIFY, HT_CLIENT_HELLO, HT_ENCRYPTED_EXTENSIONS,
+    HT_FINISHED, HT_NEW_SESSION_TICKET, HT_SERVER_HELLO, Phase, Schedule, TranscriptBuf, alg_of,
+    alpn_list, certificate_body, client_shares, offers_dtls13, parse_client_hello, put_ext,
+    server_hello_body, server_name_of, u16_list, whole,
+};
+pub use crate::dtls13_handshake::{Event, SessionTicket};
+use crate::error::{Alert, Error, Result};
+use crate::hmac::Hmac;
+use crate::record::Tls13Suite;
+use crate::sha2::Sha256;
+use crate::tls::{GroupSecret, Random, draw, draw_group_secret};
+use crate::tls13::{CipherSuite, Ephemeral, NamedGroup};
+use crate::tls13_keys::certificate_verify_content;
+use crate::tls13_msg::{HELLO_RETRY_REQUEST_RANDOM, ext, find};
+pub use crate::tls13_server::Signer;
+use crate::wire::Writer;
+
+/// The smallest `pmtu` the engines accept.
+pub const MIN_PMTU: usize = dtls13_flight::MIN_PMTU;
+
+/// The largest ClientHello the stateless scratch buffer takes.
+const HELLO_BUFFER: usize = 1 << 14;
+
+/// Version octet of the cookie format.
+const COOKIE_VERSION: u8 = 1;
+
+/// What the server is and how it behaves.
+pub struct Config {
+    /// The suites the server accepts, most preferred first (the server's preference decides).
+    pub cipher_suites: Vec<CipherSuite>,
+    /// The groups the server accepts, most preferred first.
+    pub groups: Vec<NamedGroup>,
+    /// The certificate chain, leaf first, as opaque DER (the crate parses no X.509).
+    pub certificate_chain: Vec<Vec<u8>>,
+    /// The ALPN protocols the server speaks, most preferred first (empty: ALPN is not used). When the client offers
+    /// ALPN and none matches, the handshake fails with `no_application_protocol`.
+    pub alpn: Vec<Vec<u8>>,
+    /// The octets of the peer's transport address as the caller sees them; the cookie is bound to it (RFC 9147
+    /// section 11 paragraph 4).
+    pub client_address: Vec<u8>,
+    /// The secret the cookies are made with (random octets from the caller).
+    pub cookie_secret: [u8; 32],
+    /// Run the cookie exchange for every handshake (RFC 9147 section 5.1 paragraph 14: the default SHOULD be that it
+    /// is; turn it off only where amplification is no problem).
+    pub require_cookie: bool,
+    /// The length of one cookie time bucket in milliseconds; a cookie verifies in its bucket and the next.
+    pub cookie_period_ms: u64,
+    /// The largest datagram payload the caller can send. At least [`MIN_PMTU`].
+    pub pmtu: usize,
+    /// The smallest size the back-off may reach (default 512).
+    pub min_pmtu: usize,
+    /// Timers, retransmission budget and the hold time of the final flight.
+    pub timer: dtls_timer::Config,
+    /// Bounds on the memory the reassembly of the client's messages may use.
+    pub reassembly: Limits,
+}
+
+impl Config {
+    /// A configuration with the defaults: the three suites, X25519, secp256r1 and secp384r1, a cookie exchange for
+    /// every handshake with 60 s buckets, a 1200 octet datagram.
+    #[must_use]
+    pub fn new(
+        certificate_chain: Vec<Vec<u8>>,
+        client_address: Vec<u8>,
+        cookie_secret: [u8; 32],
+    ) -> Self {
+        Self {
+            cipher_suites: alloc::vec![
+                CipherSuite::AES_128_GCM_SHA256,
+                CipherSuite::AES_256_GCM_SHA384,
+                CipherSuite::CHACHA20_POLY1305_SHA256,
+            ],
+            groups: alloc::vec![
+                NamedGroup::X25519,
+                NamedGroup::SECP256R1,
+                NamedGroup::SECP384R1
+            ],
+            certificate_chain,
+            alpn: Vec::new(),
+            client_address,
+            cookie_secret,
+            require_cookie: true,
+            cookie_period_ms: 60_000,
+            pmtu: 1200,
+            min_pmtu: 512,
+            timer: dtls_timer::Config::default(),
+            reassembly: Limits::default(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum St {
+    /// No ClientHello accepted yet: no state.
+    Start,
+    WaitFinished,
+    Established,
+}
+
+/// What a ClientHello made the server choose.
+struct Choice<'a> {
+    suite: Tls13Suite,
+    group: u16,
+    share: Option<&'a [u8]>,
+    alpn: Option<Vec<u8>>,
+}
+
+/// The DTLS 1.3 test-peer server. See the module documentation.
+pub struct Server<S: Signer> {
+    conn: Conn,
+    signer: S,
+    cfg: Config,
+    previous_secret: Option<[u8; 32]>,
+    rng: Box<dyn Random + Send>,
+    st: St,
+    scratch: Option<(u16, Reassembler)>,
+    transcript: TranscriptBuf,
+    expected_finished: Vec<u8>,
+    hold_until: Option<u64>,
+    sni: Option<String>,
+    group: Option<NamedGroup>,
+    alpn: Option<Vec<u8>>,
+}
+
+impl<S: Signer> core::fmt::Debug for Server<S> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "dtls13_server::Server({:?}, {:?})",
+            self.conn.phase, self.st
+        )
+    }
+}
+
+impl<S: Signer> Server<S> {
+    /// Creates the server; it speaks only after a ClientHello arrives.
+    ///
+    /// # Errors
+    ///
+    /// `Error::Invalid` for a configuration the engine refuses (no suite, group or certificate, a suite or group not
+    /// implemented, a scheme a CertificateVerify may not carry, a `pmtu` below [`MIN_PMTU`], a zero cookie period or
+    /// zero timers).
+    pub fn new(config: Config, rng: Box<dyn Random + Send>, signer: S) -> Result<Self> {
+        if config.cipher_suites.is_empty()
+            || config.cipher_suites.iter().any(|s| s.hash().is_none())
+            || config.groups.is_empty()
+            || config
+                .groups
+                .iter()
+                .any(|g| !matches!(g.0, 0x001D | 0x0017 | 0x0018))
+            || config.certificate_chain.is_empty()
+            || config.cookie_period_ms == 0
+            || matches!(
+                signer.scheme().0,
+                0x0401 | 0x0501 | 0x0601 | 0x0201 | 0x0203 | 0x0202
+            )
+        {
+            return Err(Error::Invalid("DTLS 1.3 server configuration"));
+        }
+        let link = Link::new(LinkConfig {
+            pmtu: config.pmtu,
+            min_pmtu: config.min_pmtu.min(config.pmtu),
+            timer: config.timer,
+            reassembly: config.reassembly,
+        })?;
+        Ok(Self {
+            conn: Conn::new(link, false),
+            signer,
+            cfg: config,
+            previous_secret: None,
+            rng,
+            st: St::Start,
+            scratch: None,
+            transcript: TranscriptBuf::new(),
+            expected_finished: Vec::new(),
+            hold_until: None,
+            sni: None,
+            group: None,
+            alpn: None,
+        })
+    }
+
+    /// Installs a new cookie secret; the one it replaces still verifies cookies already handed out (RFC 9147 section
+    /// 5.1 paragraph 12: keys with overlapping lifetimes).
+    pub fn rotate_cookie_secret(&mut self, secret: [u8; 32]) {
+        if let Some(p) = self.previous_secret.as_mut() {
+            ct::zeroize(p);
+        }
+        self.previous_secret = Some(core::mem::replace(&mut self.cfg.cookie_secret, secret));
+    }
+
+    /// True once the handshake is complete and until the association ends.
+    #[must_use]
+    pub fn is_established(&self) -> bool {
+        self.conn.phase == Phase::Established
+    }
+
+    /// True once the association is over.
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.conn.is_closed()
+    }
+
+    /// True while no ClientHello has been accepted: the server holds no handshake state.
+    #[must_use]
+    pub fn is_stateless(&self) -> bool {
+        self.st == St::Start
+    }
+
+    /// The negotiated cipher suite.
+    #[must_use]
+    pub fn cipher_suite(&self) -> Option<CipherSuite> {
+        self.conn.suite.map(|s| CipherSuite(s.code()))
+    }
+
+    /// The negotiated group.
+    #[must_use]
+    pub const fn named_group(&self) -> Option<NamedGroup> {
+        self.group
+    }
+
+    /// The `server_name` the client sent, if any.
+    #[must_use]
+    pub fn client_server_name(&self) -> Option<&str> {
+        self.sni.as_deref()
+    }
+
+    /// The ALPN protocol selected.
+    #[must_use]
+    pub fn alpn_protocol(&self) -> Option<&[u8]> {
+        self.alpn.as_deref()
+    }
+
+    /// The epoch records are sent in now.
+    #[must_use]
+    pub fn send_epoch(&self) -> u64 {
+        self.conn.link.active_tx
+    }
+
+    /// The datagram size the server packs to now.
+    #[must_use]
+    pub fn current_pmtu(&self) -> usize {
+        self.conn.link.pmtu()
+    }
+
+    /// Tells the engine the path MTU changed (RFC 9147 section 4.4).
+    ///
+    /// # Errors
+    ///
+    /// `Error::Invalid` below [`MIN_PMTU`].
+    pub fn set_pmtu(&mut self, pmtu: usize) -> Result<()> {
+        self.conn.link.set_pmtu(pmtu)
+    }
+
+    /// The next datagram to send, if any.
+    pub fn poll_transmit(&mut self) -> Option<Vec<u8>> {
+        self.conn.link.poll_transmit()
+    }
+
+    /// The next event, if any.
+    pub fn poll_event(&mut self) -> Option<Event> {
+        self.conn.events.pop_front()
+    }
+
+    /// The time at which [`Server::handle_timeout`] must be called, if a timer runs.
+    #[must_use]
+    pub fn next_deadline(&self) -> Option<u64> {
+        if self.is_closed() {
+            return None;
+        }
+        [self.conn.link.next_deadline(), self.hold_until]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
+    /// The caller's clock reached [`Server::next_deadline`].
+    ///
+    /// # Errors
+    ///
+    /// `Error::Invalid` when a flight's retransmission budget is spent (no alert is sent).
+    pub fn handle_timeout(&mut self, now_ms: u64) -> Result<()> {
+        if self.is_closed() {
+            return Ok(());
+        }
+        if self.hold_until.is_some_and(|t| now_ms >= t) {
+            self.hold_until = None;
+            self.conn.link.rx.retire_epochs_before(3);
+        }
+        match self.conn.link.handle_timeout(now_ms) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.conn.phase = Phase::Dead;
+                self.conn.link.clear();
+                Err(e)
+            }
+        }
+    }
+
+    /// Consumes one received datagram at time `now_ms`.
+    ///
+    /// # Errors
+    ///
+    /// A protocol violation by the peer or a refused parameter (fatal; the alert is already queued); a fatal alert
+    /// from the client as `Error::Alert` with [`Event::Alert`] queued.
+    pub fn handle_datagram(&mut self, now_ms: u64, datagram: &[u8]) -> Result<()> {
+        if self.is_closed() {
+            return Ok(());
+        }
+        let r = if self.st == St::Start {
+            self.start(now_ms, datagram)
+        } else {
+            self.process(now_ms, datagram)
+        };
+        match r {
+            Ok(()) => match self.conn.peer_alert.take() {
+                Some(a) => Err(Error::Alert(a)),
+                None => Ok(()),
+            },
+            Err(e) => Err(self.conn.fail(e)),
+        }
+    }
+
+    /// The stateless phase: epoch-0 ClientHello fragments only.
+    fn start(&mut self, now: u64, datagram: &[u8]) -> Result<()> {
+        for rec in split_datagram(datagram, 0) {
+            let Ok(Record13::Plaintext(p)) = rec else {
+                continue;
+            };
+            if p.content_type != ContentType13::Handshake {
+                continue;
+            }
+            let Ok(frags) = Fragment::parse_all(p.fragment) else {
+                continue;
+            };
+            for f in frags {
+                if f.msg_type != HT_CLIENT_HELLO || f.message_seq > 1 {
+                    continue;
+                }
+                if self
+                    .scratch
+                    .as_ref()
+                    .is_none_or(|(s, _)| *s != f.message_seq)
+                {
+                    let limits = Limits {
+                        max_message_len: HELLO_BUFFER,
+                        max_buffered_bytes: HELLO_BUFFER,
+                        max_future_messages: 1,
+                    };
+                    self.scratch = Some((f.message_seq, Reassembler::new(limits)?));
+                }
+                let Some((seq, reasm)) = self.scratch.as_mut() else {
+                    continue;
+                };
+                let seq = *seq;
+                let at0 = Fragment {
+                    message_seq: 0,
+                    ..f
+                };
+                if reasm.accept(&at0).is_err() {
+                    continue;
+                }
+                if let Some(m) = reasm.pop() {
+                    self.scratch = None;
+                    return self.on_client_hello(now, seq, &m.body);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn mac(secret: &[u8; 32], bucket: u64, addr: &[u8], fields: &[u8]) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.bytes(b"dtls13 cookie");
+        w.bytes(&bucket.to_be_bytes());
+        w.u16(u16::try_from(addr.len()).unwrap_or(u16::MAX));
+        w.bytes(addr);
+        w.bytes(fields);
+        Hmac::<Sha256>::mac(secret, w.as_slice())
+            .as_bytes()
+            .to_vec()
+    }
+
+    fn make_cookie(&self, now: u64, suite: u16, group: u16, hello_hash: &[u8]) -> Vec<u8> {
+        let mut fields = Vec::new();
+        fields.push(COOKIE_VERSION);
+        fields.extend_from_slice(&suite.to_be_bytes());
+        fields.extend_from_slice(&group.to_be_bytes());
+        fields.extend_from_slice(hello_hash);
+        let bucket = now / self.cfg.cookie_period_ms;
+        let tag = Self::mac(
+            &self.cfg.cookie_secret,
+            bucket,
+            &self.cfg.client_address,
+            &fields,
+        );
+        fields.extend_from_slice(&tag);
+        fields
+    }
+
+    /// Verifies a cookie; returns `(suite, group or 0, Hash(ClientHello1))`.
+    fn check_cookie(&self, now: u64, cookie: &[u8]) -> Option<(u16, u16, Vec<u8>)> {
+        let split = cookie.len().checked_sub(32)?;
+        let (fields, tag) = cookie.split_at(split);
+        let [v, s1, s2, g1, g2, hash @ ..] = fields else {
+            return None;
+        };
+        if *v != COOKIE_VERSION {
+            return None;
+        }
+        let suite = u16::from_be_bytes([*s1, *s2]);
+        let group = u16::from_be_bytes([*g1, *g2]);
+        let alg = alg_of(Tls13Suite::from_code(suite)?);
+        if hash.len() != alg.len() {
+            return None;
+        }
+        let bucket = now / self.cfg.cookie_period_ms;
+        let mut ok = false;
+        for secret in core::iter::once(&self.cfg.cookie_secret).chain(self.previous_secret.as_ref())
+        {
+            for b in [bucket, bucket.saturating_sub(1)] {
+                let expected = Self::mac(secret, b, &self.cfg.client_address, fields);
+                ok |= ct::eq(&expected, tag);
+            }
+        }
+        ok.then(|| (suite, group, hash.to_vec()))
+    }
+
+    fn choose<'a>(
+        &self,
+        view: &'a crate::dtls13_handshake::ClientHelloView<'a>,
+    ) -> Result<Choice<'a>> {
+        let exts = &view.extensions;
+        let versions =
+            find(exts, ext::SUPPORTED_VERSIONS).ok_or(Error::Alert(Alert::MissingExtension))?;
+        if !offers_dtls13(versions)? {
+            return Err(Error::Alert(Alert::ProtocolVersion));
+        }
+        let suite = self
+            .cfg
+            .cipher_suites
+            .iter()
+            .find(|s| view.suites.contains(&s.0))
+            .and_then(|s| Tls13Suite::from_code(s.0))
+            .ok_or(Error::Alert(Alert::HandshakeFailure))?;
+        let sigs = u16_list(
+            find(exts, ext::SIGNATURE_ALGORITHMS).ok_or(Error::Alert(Alert::MissingExtension))?,
+        )?;
+        if !sigs.contains(&self.signer.scheme().0) {
+            return Err(Error::Alert(Alert::HandshakeFailure));
+        }
+        let groups = u16_list(
+            find(exts, ext::SUPPORTED_GROUPS).ok_or(Error::Alert(Alert::MissingExtension))?,
+        )?;
+        let shares = client_shares(
+            find(exts, ext::KEY_SHARE).ok_or(Error::Alert(Alert::MissingExtension))?,
+        )?;
+        let group = self
+            .cfg
+            .groups
+            .iter()
+            .find(|g| groups.contains(&g.0))
+            .map(|g| g.0)
+            .ok_or(Error::Alert(Alert::HandshakeFailure))?;
+        let share = shares.iter().find(|(g, _)| *g == group).map(|(_, k)| *k);
+        let alpn = match (find(exts, ext::ALPN), self.cfg.alpn.is_empty()) {
+            (Some(d), false) => {
+                let offered = alpn_list(d)?;
+                let hit = self
+                    .cfg
+                    .alpn
+                    .iter()
+                    .find(|p| offered.iter().any(|o| o == &p.as_slice()))
+                    .ok_or(Error::Alert(Alert::NoApplicationProtocol))?;
+                Some(hit.clone())
+            }
+            _ => None,
+        };
+        Ok(Choice {
+            suite,
+            group,
+            share,
+            alpn,
+        })
+    }
+
+    fn on_client_hello(&mut self, now: u64, ch_seq: u16, body: &[u8]) -> Result<()> {
+        let view = parse_client_hello(body)?;
+        if view.compression != [0] {
+            return Err(Error::Alert(Alert::IllegalParameter));
+        }
+        // RFC 9147 section 5.3: any other value in legacy_cookie ends the handshake with illegal_parameter.
+        if !view.cookie.is_empty() {
+            return Err(Error::Alert(Alert::IllegalParameter));
+        }
+        let choice = self.choose(&view)?;
+        let ch = whole(HT_CLIENT_HELLO, body)?;
+        let alg = alg_of(choice.suite);
+        let cookie_ext = find(&view.extensions, ext::COOKIE);
+
+        let Some(cd) = cookie_ext else {
+            if ch_seq != 0 {
+                // A second ClientHello without the cookie it was sent: not a message of this exchange.
+                return Ok(());
+            }
+            if self.cfg.require_cookie || choice.share.is_none() {
+                let group = if choice.share.is_none() {
+                    choice.group
+                } else {
+                    0
+                };
+                let cookie = self.make_cookie(now, choice.suite.code(), group, &alg.digest(&ch));
+                let hrr = server_hello_body(
+                    &HELLO_RETRY_REQUEST_RANDOM,
+                    choice.suite.code(),
+                    None,
+                    (group != 0).then_some(group),
+                    Some(&cookie),
+                )?;
+                // Stateless: send it once, keep nothing but the record counter.
+                return self.conn.link.send_oneshot(HT_SERVER_HELLO, 0, &hrr);
+            }
+            self.transcript.set_hash(alg);
+            self.transcript.push(&ch);
+            return self.accept_hello(now, 0, &view, &choice);
+        };
+
+        // A ClientHello with a cookie: the second one of the exchange.
+        let mut r = crate::wire::Reader::new(cd);
+        let cookie = r.vec16()?.rest();
+        r.finish()?;
+        let (suite, group, first_hash) = self
+            .check_cookie(now, cookie)
+            .ok_or(Error::Alert(Alert::IllegalParameter))?;
+        if ch_seq != 1
+            || suite != choice.suite.code()
+            || (group != 0 && group != choice.group)
+            || choice.share.is_none()
+        {
+            return Err(Error::Alert(Alert::IllegalParameter));
+        }
+        let hrr = server_hello_body(
+            &HELLO_RETRY_REQUEST_RANDOM,
+            suite,
+            None,
+            (group != 0).then_some(group),
+            Some(cookie),
+        )?;
+        let hrr_msg = whole(HT_SERVER_HELLO, &hrr)?;
+        self.transcript.restart_with_hrr(alg, &first_hash, &hrr_msg);
+        self.transcript.push(&ch);
+        self.accept_hello(now, 1, &view, &choice)
+    }
+
+    /// The ClientHello is accepted: the server's first flight.
+    fn accept_hello(
+        &mut self,
+        now: u64,
+        ch_seq: u16,
+        view: &crate::dtls13_handshake::ClientHelloView<'_>,
+        choice: &Choice<'_>,
+    ) -> Result<()> {
+        let share = choice.share.ok_or(Error::Alert(Alert::IllegalParameter))?;
+        if let Some(n) = find(&view.extensions, ext::SERVER_NAME) {
+            if let Some(name) = server_name_of(n)? {
+                self.sni = core::str::from_utf8(name).ok().map(String::from);
+            }
+        }
+        let suite = choice.suite;
+        let alg = alg_of(suite);
+        self.conn.suite = Some(suite);
+        self.conn.link.skip_receive_to(ch_seq + 1)?;
+        self.conn.link.set_next_message_seq(ch_seq);
+
+        let eph = match draw_group_secret(self.rng.as_mut(), choice.group)? {
+            GroupSecret::X25519(s) => {
+                Ephemeral::X25519(crate::x25519::SecretKey::from_random_octets(s))
+            }
+            GroupSecret::P256(s) => {
+                Ephemeral::P256(crate::p256::SecretKey::from_random_octets(&s)?)
+            }
+            GroupSecret::P384(s) => {
+                Ephemeral::P384(crate::p384::SecretKey::from_random_octets(&s)?)
+            }
+            _ => return Err(Error::Alert(Alert::InternalError)),
+        };
+        let shared = eph.agree(share)?;
+        let random: [u8; 32] = draw(self.rng.as_mut())?;
+        let sh_body = server_hello_body(
+            &random,
+            suite.code(),
+            Some((choice.group, &eph.public())),
+            None,
+            None,
+        )?;
+        let sh = whole(HT_SERVER_HELLO, &sh_body)?;
+        self.transcript.push(&sh);
+        let mut sched = Schedule::new(alg, shared.as_bytes())?;
+        let (c_hs, s_hs) = sched.handshake_secrets(&self.transcript.current()?)?;
+
+        let mut messages: Vec<(u8, Vec<u8>, u64)> = alloc::vec![(HT_SERVER_HELLO, sh_body, 0)];
+        let mut ee = Writer::new();
+        ee.vec16(|w| {
+            if let Some(p) = &choice.alpn {
+                put_ext(w, ext::ALPN, |w| {
+                    w.vec16(|w| {
+                        w.vec8(|w| {
+                            w.bytes(p);
+                            Ok(())
+                        })
+                    })
+                })?;
+            }
+            Ok(())
+        })?;
+        let mut push = |t: &mut TranscriptBuf, typ: u8, body: Vec<u8>| -> Result<()> {
+            t.push(&whole(typ, &body)?);
+            messages.push((typ, body, 2));
+            Ok(())
+        };
+        push(&mut self.transcript, HT_ENCRYPTED_EXTENSIONS, ee.into_vec())?;
+        push(
+            &mut self.transcript,
+            HT_CERTIFICATE,
+            certificate_body(&[], &self.cfg.certificate_chain)?,
+        )?;
+        let content = certificate_verify_content(true, &self.transcript.current()?);
+        let sig = self
+            .signer
+            .sign(&content)
+            .map_err(|_| Error::Alert(Alert::InternalError))?;
+        let mut cv = Writer::new();
+        cv.u16(self.signer.scheme().0);
+        cv.vec16(|w| {
+            w.bytes(&sig);
+            Ok(())
+        })?;
+        push(&mut self.transcript, HT_CERTIFICATE_VERIFY, cv.into_vec())?;
+        let verify = sched.finished(s_hs.as_bytes(), &self.transcript.current()?)?;
+        push(&mut self.transcript, HT_FINISHED, verify)?;
+        let th = self.transcript.current()?;
+        let (c_ap, s_ap) = sched.application_secrets(&th)?;
+        self.expected_finished = sched.finished(c_hs.as_bytes(), &th)?;
+
+        self.conn.link.install_tx(2, suite, s_hs.as_bytes())?;
+        self.conn.link.install_rx(2, suite, c_hs.as_bytes())?;
+        self.conn.install_application(s_ap, c_ap)?;
+        self.conn.link.active_tx = 2;
+        self.conn.link.start_flight(Kind::Main, messages, now)?;
+        self.group = Some(NamedGroup(choice.group));
+        self.alpn.clone_from(&choice.alpn);
+        self.st = St::WaitFinished;
+        Ok(())
+    }
+
+    fn process(&mut self, now: u64, datagram: &[u8]) -> Result<()> {
+        let got = self.conn.link.receive(now, datagram)?;
+        let duplicate = got.duplicate;
+        let mut handshake_seen = duplicate;
+        for item in got.items {
+            if matches!(item, Rx::Handshake { .. }) {
+                handshake_seen = true;
+            }
+            if let Some((msg, epoch)) = self.conn.dispatch(now, item)? {
+                self.on_message(now, &msg, epoch)?;
+            }
+            if self.is_closed() {
+                return Ok(());
+            }
+        }
+        if self.conn.phase == Phase::Established
+            && handshake_seen
+            && self.conn.link.pending_acks() > 0
+        {
+            self.conn.link.request_ack();
+        }
+        if duplicate && self.st == St::WaitFinished {
+            self.conn.link.retransmit_main(now)?;
+        }
+        self.conn.after_receive(now)
+    }
+
+    fn on_message(&mut self, now: u64, msg: &Message, epoch: u64) -> Result<()> {
+        if self.st != St::WaitFinished || msg.msg_type != HT_FINISHED || epoch != 2 {
+            return Err(Error::Alert(Alert::UnexpectedMessage));
+        }
+        if !ct::eq(&self.expected_finished, &msg.body) {
+            return Err(Error::Alert(Alert::DecryptError));
+        }
+        // The client's flight answers ours: the implicit acknowledgement (RFC 9147 section 7.2).
+        self.conn.link.implicit_ack_main(now);
+        self.conn.link.active_tx = 3;
+        self.conn.establish();
+        self.conn.link.request_ack();
+        self.conn.link.retire_tx_before_when_idle(3);
+        self.hold_until = Some(now.saturating_add(self.cfg.timer.hold_ms));
+        self.expected_finished.clear();
+        self.st = St::Established;
+        Ok(())
+    }
+
+    /// Sends application data as one record in one datagram.
+    ///
+    /// # Errors
+    ///
+    /// `Error::Invalid` before the handshake is complete; `Error::TooLong` when it does not fit one datagram.
+    pub fn send_application_data(&mut self, now_ms: u64, data: &[u8]) -> Result<()> {
+        self.conn.send_application_data(now_ms, data)
+    }
+
+    /// Starts a `KeyUpdate` (RFC 9147 section 8).
+    ///
+    /// # Errors
+    ///
+    /// As [`crate::dtls13_client::Client::key_update`].
+    pub fn key_update(&mut self, now_ms: u64, request_peer: bool) -> Result<()> {
+        self.conn.key_update(now_ms, request_peer)
+    }
+
+    /// Sends a `NewSessionTicket` in epoch 3 (or the current one): several may be outstanding (RFC 9147 section
+    /// 5.8.4 paragraph 4). Nothing here makes the ticket resumable: the crate has no DTLS 1.3 PSK path yet.
+    ///
+    /// # Errors
+    ///
+    /// `Error::Invalid` before the handshake is complete or for an empty ticket.
+    pub fn send_new_session_ticket(
+        &mut self,
+        now_ms: u64,
+        lifetime: u32,
+        age_add: u32,
+        nonce: &[u8],
+        ticket: &[u8],
+    ) -> Result<()> {
+        if self.conn.phase != Phase::Established {
+            return Err(Error::Invalid("ticket before the handshake is complete"));
+        }
+        if ticket.is_empty() {
+            return Err(Error::Invalid("empty ticket"));
+        }
+        let mut w = Writer::new();
+        w.u32(lifetime);
+        w.u32(age_add);
+        w.vec8(|w| {
+            w.bytes(nonce);
+            Ok(())
+        })?;
+        w.vec16(|w| {
+            w.bytes(ticket);
+            Ok(())
+        })?;
+        w.vec16(|_| Ok(()))?;
+        let epoch = self.conn.link.active_tx;
+        self.conn.link.start_flight(
+            Kind::Ticket,
+            alloc::vec![(HT_NEW_SESSION_TICKET, w.into_vec(), epoch)],
+            now_ms,
+        )?;
+        Ok(())
+    }
+
+    /// Closes: queues a `close_notify`.
+    ///
+    /// # Errors
+    ///
+    /// When the association is already over or closing.
+    pub fn close(&mut self) -> Result<()> {
+        self.conn.close()
+    }
+}

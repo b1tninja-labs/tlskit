@@ -1,0 +1,823 @@
+//! What the DTLS 1.3 client and server engines share (RFC 9147): the hello codecs with the DTLS differences (section
+//! 5.3 and 5.4), the key schedule with the `dtls13` label prefix (section 5.9), the connection state after the
+//! handshake (application data, `KeyUpdate` of section 8, `NewSessionTicket`, alerts of section 5.10) and the events
+//! both engines report.
+//!
+//! Private: the public faces are [`crate::dtls13_client`] and [`crate::dtls13_server`]. The TLS 1.3 message bodies
+//! that DTLS leaves unchanged are read with the codecs of `tls13_msg`; the transcript, the traffic secret and the
+//! Finished arithmetic come from `tls13_keys`, with the one difference that every `HKDF-Expand-Label` here uses the
+//! prefix `dtls13` (section 5.9).
+#![allow(clippy::doc_markdown)] // protocol message names such as ClientHello are not code
+#![allow(clippy::many_single_char_names)] // reader and list cursors
+
+use alloc::collections::VecDeque;
+use alloc::vec::Vec;
+
+use crate::dtls_frag::Message;
+use crate::dtls13_flight::{Kind, Link, Rx};
+use crate::error::{Alert, Error, Result};
+use crate::hkdf::{DTLS13_PREFIX, expand_label_with_prefix};
+use crate::record::Tls13Suite;
+use crate::sha2::{Sha256, Sha384};
+use crate::tls13_keys::{HashAlg, Secret};
+use crate::tls13_msg::{self, Extension, ext, frame};
+use crate::wire::{Reader, Writer};
+
+/// `legacy_version` of every DTLS 1.3 hello: DTLS 1.2 (RFC 9147 section 5.3, 5.4).
+pub(crate) const LEGACY_VERSION: u16 = 0xFEFD;
+/// The `supported_versions` value of DTLS 1.3 (RFC 9147 section 5.3).
+pub(crate) const DTLS13_VERSION: u16 = 0xFEFC;
+
+pub(crate) const HT_CLIENT_HELLO: u8 = 1;
+pub(crate) const HT_SERVER_HELLO: u8 = 2;
+pub(crate) const HT_NEW_SESSION_TICKET: u8 = 4;
+pub(crate) const HT_ENCRYPTED_EXTENSIONS: u8 = 8;
+pub(crate) const HT_CERTIFICATE: u8 = 11;
+pub(crate) const HT_CERTIFICATE_REQUEST: u8 = 13;
+pub(crate) const HT_CERTIFICATE_VERIFY: u8 = 15;
+pub(crate) const HT_FINISHED: u8 = 20;
+pub(crate) const HT_KEY_UPDATE: u8 = 24;
+
+/// The suite's hash.
+pub(crate) const fn alg_of(suite: Tls13Suite) -> HashAlg {
+    match suite {
+        Tls13Suite::Aes256GcmSha384 => HashAlg::Sha384,
+        _ => HashAlg::Sha256,
+    }
+}
+
+/// `HKDF-Expand-Label` with the DTLS 1.3 prefix (RFC 9147 section 5.9).
+pub(crate) fn expand(
+    alg: HashAlg,
+    secret: &[u8],
+    label: &[u8],
+    context: &[u8],
+    len: usize,
+) -> Result<Secret> {
+    let mut out = alloc::vec![0u8; len];
+    let r = match alg {
+        HashAlg::Sha256 => {
+            expand_label_with_prefix::<Sha256>(secret, DTLS13_PREFIX, label, context, &mut out)
+        }
+        HashAlg::Sha384 => {
+            expand_label_with_prefix::<Sha384>(secret, DTLS13_PREFIX, label, context, &mut out)
+        }
+    };
+    match r {
+        Ok(()) => {
+            let s = Secret::from_slice(&out);
+            crate::ct::zeroize(&mut out);
+            Ok(s)
+        }
+        Err(e) => {
+            crate::ct::zeroize(&mut out);
+            Err(e)
+        }
+    }
+}
+
+/// `Derive-Secret(secret, label, Messages)` from the transcript hash.
+fn derive(alg: HashAlg, secret: &[u8], label: &[u8], th: &[u8]) -> Result<Secret> {
+    expand(alg, secret, label, th, alg.len())
+}
+
+/// The traffic secrets of the schedule (RFC 9846 section 7.1 with the prefix of RFC 9147 section 5.9).
+pub(crate) struct Schedule {
+    alg: HashAlg,
+    handshake: Secret,
+    master: Option<Secret>,
+}
+
+impl Schedule {
+    /// Early secret, `derived`, and the handshake secret from the (EC)DHE output.
+    pub(crate) fn new(alg: HashAlg, ecdhe: &[u8]) -> Result<Self> {
+        let zeros = Secret::zeros(alg.len());
+        let early = alg.extract(zeros.as_bytes(), zeros.as_bytes());
+        let derived = derive(alg, early.as_bytes(), b"derived", &alg.digest(b""))?;
+        let handshake = alg.extract(derived.as_bytes(), ecdhe);
+        Ok(Self {
+            alg,
+            handshake,
+            master: None,
+        })
+    }
+
+    /// `client_handshake_traffic_secret` and `server_handshake_traffic_secret` over `ClientHello..ServerHello`.
+    pub(crate) fn handshake_secrets(&self, th: &[u8]) -> Result<(Secret, Secret)> {
+        Ok((
+            derive(self.alg, self.handshake.as_bytes(), b"c hs traffic", th)?,
+            derive(self.alg, self.handshake.as_bytes(), b"s hs traffic", th)?,
+        ))
+    }
+
+    /// `client_application_traffic_secret_0` and `server_application_traffic_secret_0` over
+    /// `ClientHello..server Finished`.
+    pub(crate) fn application_secrets(&mut self, th: &[u8]) -> Result<(Secret, Secret)> {
+        if self.master.is_none() {
+            let derived = derive(
+                self.alg,
+                self.handshake.as_bytes(),
+                b"derived",
+                &self.alg.digest(b""),
+            )?;
+            let zeros = Secret::zeros(self.alg.len());
+            self.master = Some(self.alg.extract(derived.as_bytes(), zeros.as_bytes()));
+        }
+        let m = self.master.as_ref().ok_or(Error::Invalid("schedule"))?;
+        Ok((
+            derive(self.alg, m.as_bytes(), b"c ap traffic", th)?,
+            derive(self.alg, m.as_bytes(), b"s ap traffic", th)?,
+        ))
+    }
+
+    /// `verify_data` of a Finished (RFC 9846 section 4.5.3) with the DTLS prefix on `finished_key`.
+    pub(crate) fn finished(&self, base: &[u8], th: &[u8]) -> Result<Vec<u8>> {
+        let fk = expand(self.alg, base, b"finished", b"", self.alg.len())?;
+        Ok(self.alg.hmac(fk.as_bytes(), th))
+    }
+}
+
+/// `application_traffic_secret_N+1` (RFC 9846 section 7.2 with the DTLS prefix).
+pub(crate) fn next_traffic_secret(alg: HashAlg, secret: &[u8]) -> Result<Secret> {
+    expand(alg, secret, b"traffic upd", b"", alg.len())
+}
+
+/// A transcript of whole TLS handshake messages (RFC 9147 section 5.2 paragraph 4), kept as octets until the hash is
+/// known (the client learns the suite from the ServerHello) and as a running hash after.
+pub(crate) struct TranscriptBuf {
+    raw: Vec<u8>,
+    hash: Option<crate::tls13_keys::Transcript>,
+}
+
+impl TranscriptBuf {
+    pub(crate) const fn new() -> Self {
+        Self {
+            raw: Vec::new(),
+            hash: None,
+        }
+    }
+
+    pub(crate) fn push(&mut self, msg: &[u8]) {
+        match &mut self.hash {
+            Some(h) => h.update(msg),
+            None => self.raw.extend_from_slice(msg),
+        }
+    }
+
+    /// Fixes the hash; what was pushed so far is absorbed.
+    pub(crate) fn set_hash(&mut self, alg: HashAlg) {
+        if self.hash.is_none() {
+            let mut h = crate::tls13_keys::Transcript::new(alg);
+            h.update(&self.raw);
+            self.raw.clear();
+            self.hash = Some(h);
+        }
+    }
+
+    /// The HelloRetryRequest rule (RFC 9147 section 5.1 paragraph 9, RFC 9846 section 4.4.1): replace the first
+    /// ClientHello by a `message_hash` message of its hash, then absorb the HelloRetryRequest.
+    pub(crate) fn restart_with_hrr(&mut self, alg: HashAlg, hello_hash: &[u8], hrr: &[u8]) {
+        let mut t = crate::tls13_keys::Transcript::new(alg);
+        t.update(&[
+            tls13_msg::ht::MESSAGE_HASH,
+            0,
+            0,
+            u8::try_from(hello_hash.len()).unwrap_or(u8::MAX),
+        ]);
+        t.update(hello_hash);
+        t.update(hrr);
+        self.raw.clear();
+        self.hash = Some(t);
+    }
+
+    /// The hash of everything pushed.
+    pub(crate) fn current(&self) -> Result<Vec<u8>> {
+        self.hash
+            .as_ref()
+            .map(crate::tls13_keys::Transcript::current)
+            .ok_or(Error::Invalid("transcript hash not fixed"))
+    }
+
+    /// The hash of the first ClientHello alone (before the suite chose the hash: the suite is known by then).
+    pub(crate) fn hash_of_raw(&self, alg: HashAlg) -> Vec<u8> {
+        alg.digest(&self.raw)
+    }
+}
+
+/// A `NewSessionTicket` as received (RFC 9846 section 4.7.1). The crate does not resume DTLS 1.3 sessions yet: the
+/// ticket is handed over for the caller to keep.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SessionTicket {
+    /// `ticket_lifetime` in seconds.
+    pub lifetime: u32,
+    /// `ticket_age_add`.
+    pub age_add: u32,
+    /// `ticket_nonce`.
+    pub nonce: Vec<u8>,
+    /// The opaque `ticket`.
+    pub ticket: Vec<u8>,
+}
+
+impl core::fmt::Debug for SessionTicket {
+    /// A ticket is a bearer credential: only its length is shown.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SessionTicket")
+            .field("lifetime", &self.lifetime)
+            .field("ticket_len", &self.ticket.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// What a DTLS 1.3 engine reports to the caller.
+#[derive(PartialEq, Eq)]
+pub enum Event {
+    /// The handshake is complete; application data may flow both ways.
+    HandshakeComplete,
+    /// One application data record from the peer.
+    ApplicationData(Vec<u8>),
+    /// The peer sent a `NewSessionTicket` (acknowledged).
+    NewSessionTicket(SessionTicket),
+    /// A `KeyUpdate` of ours was acknowledged and we now send in `send_epoch` (RFC 9147 section 8).
+    KeyUpdated {
+        /// The epoch records are now sent in.
+        send_epoch: u64,
+    },
+    /// The peer sent a fatal alert (or one this crate treats as one): the association is over.
+    Alert(Alert),
+    /// The peer's `close_notify` arrived: the association is over.
+    Closed,
+}
+
+impl core::fmt::Debug for Event {
+    /// Application data is plaintext and a ticket a credential: only lengths are shown.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::HandshakeComplete => f.write_str("HandshakeComplete"),
+            Self::ApplicationData(d) => write!(f, "ApplicationData({} octets)", d.len()),
+            Self::NewSessionTicket(t) => f.debug_tuple("NewSessionTicket").field(t).finish(),
+            Self::KeyUpdated { send_epoch } => f
+                .debug_struct("KeyUpdated")
+                .field("send_epoch", send_epoch)
+                .finish(),
+            Self::Alert(a) => f.debug_tuple("Alert").field(a).finish(),
+            Self::Closed => f.write_str("Closed"),
+        }
+    }
+}
+
+/// The alert an error maps to when the engine must end the handshake.
+pub(crate) fn alert_for(e: &Error) -> Alert {
+    match e {
+        Error::Alert(a) => *a,
+        Error::Truncated | Error::Invalid(_) | Error::TooLong(_) => Alert::DecodeError,
+        Error::Unsupported(_) => Alert::HandshakeFailure,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Hello and message codecs.
+
+/// An extension on the wire.
+pub(crate) fn put_ext(
+    w: &mut Writer,
+    typ: u16,
+    f: impl FnOnce(&mut Writer) -> Result<()>,
+) -> Result<()> {
+    w.u16(typ);
+    w.vec16(f)
+}
+
+/// What a ClientHello offers, read by the server.
+pub(crate) struct ClientHelloView<'a> {
+    pub(crate) cookie: &'a [u8],
+    pub(crate) suites: Vec<u16>,
+    pub(crate) compression: &'a [u8],
+    pub(crate) extensions: Vec<Extension<'a>>,
+}
+
+/// Reads a DTLS 1.3 ClientHello body (RFC 9147 section 5.3).
+pub(crate) fn parse_client_hello(body: &[u8]) -> Result<ClientHelloView<'_>> {
+    let mut r = Reader::new(body);
+    let version = r.u16()?;
+    if version != LEGACY_VERSION {
+        return Err(Error::Alert(Alert::DecodeError));
+    }
+    r.take(32)?;
+    let session_id = r.vec8()?.rest();
+    if session_id.len() > 32 {
+        return Err(Error::Alert(Alert::DecodeError));
+    }
+    let cookie = r.vec8()?.rest();
+    let mut s = r.vec16()?;
+    let mut suites = Vec::new();
+    while !s.is_empty() {
+        suites.push(s.u16()?);
+    }
+    if suites.is_empty() {
+        return Err(Error::Alert(Alert::DecodeError));
+    }
+    let compression = r.vec8()?.rest();
+    if compression.is_empty() {
+        return Err(Error::Alert(Alert::DecodeError));
+    }
+    let extensions = tls13_msg::parse_extensions(&mut r)?;
+    r.finish()?;
+    Ok(ClientHelloView {
+        cookie,
+        suites,
+        compression,
+        extensions,
+    })
+}
+
+/// `extension_data` of `supported_versions` in a ClientHello: does the list hold DTLS 1.3?
+pub(crate) fn offers_dtls13(data: &[u8]) -> Result<bool> {
+    let mut r = Reader::new(data);
+    let l = r.vec8()?.rest();
+    r.finish()?;
+    if l.len() % 2 != 0 || l.is_empty() {
+        return Err(Error::Alert(Alert::DecodeError));
+    }
+    Ok(l.chunks_exact(2)
+        .any(|c| u16::from_be_bytes([c[0], c[1]]) == DTLS13_VERSION))
+}
+
+/// A list of `u16` behind a 16-bit length (`supported_groups`, `signature_algorithms`).
+pub(crate) fn u16_list(data: &[u8]) -> Result<Vec<u16>> {
+    let mut r = Reader::new(data);
+    let l = r.vec16()?.rest();
+    r.finish()?;
+    if l.len() % 2 != 0 {
+        return Err(Error::Alert(Alert::DecodeError));
+    }
+    Ok(l.chunks_exact(2)
+        .map(|c| u16::from_be_bytes([c[0], c[1]]))
+        .collect())
+}
+
+/// The shares of a ClientHello `key_share`.
+pub(crate) fn client_shares(data: &[u8]) -> Result<Vec<(u16, &[u8])>> {
+    let mut r = Reader::new(data);
+    let mut l = r.vec16()?;
+    r.finish()?;
+    let mut v: Vec<(u16, &[u8])> = Vec::new();
+    while !l.is_empty() {
+        let g = l.u16()?;
+        let k = l.vec16()?.rest();
+        if v.iter().any(|&(x, _)| x == g) {
+            return Err(Error::Alert(Alert::IllegalParameter));
+        }
+        v.push((g, k));
+    }
+    Ok(v)
+}
+
+/// The host name of a `server_name` extension, if it carries one.
+pub(crate) fn server_name_of(data: &[u8]) -> Result<Option<&[u8]>> {
+    let mut r = Reader::new(data);
+    let mut l = r.vec16()?;
+    r.finish()?;
+    let mut name = None;
+    while !l.is_empty() {
+        let t = l.u8()?;
+        let n = l.vec16()?.rest();
+        if t == 0 && name.is_none() {
+            name = Some(n);
+        }
+    }
+    Ok(name)
+}
+
+/// The names of an ALPN extension.
+pub(crate) fn alpn_list(data: &[u8]) -> Result<Vec<&[u8]>> {
+    let mut r = Reader::new(data);
+    let mut l = r.vec16()?;
+    r.finish()?;
+    let mut v = Vec::new();
+    while !l.is_empty() {
+        let p = l.vec8()?.rest();
+        if p.is_empty() {
+            return Err(Error::Alert(Alert::DecodeError));
+        }
+        v.push(p);
+    }
+    Ok(v)
+}
+
+/// A ServerHello body (RFC 9147 section 5.4): `legacy_version` {254,253}, an empty `legacy_session_id_echo`.
+pub(crate) fn server_hello_body(
+    random: &[u8; 32],
+    suite: u16,
+    share: Option<(u16, &[u8])>,
+    hrr_group: Option<u16>,
+    cookie: Option<&[u8]>,
+) -> Result<Vec<u8>> {
+    let mut w = Writer::new();
+    w.u16(LEGACY_VERSION);
+    w.bytes(random);
+    w.vec8(|_| Ok(()))?;
+    w.u16(suite);
+    w.u8(0);
+    w.vec16(|w| {
+        put_ext(w, ext::SUPPORTED_VERSIONS, |w| {
+            w.u16(DTLS13_VERSION);
+            Ok(())
+        })?;
+        if let Some((g, k)) = share {
+            put_ext(w, ext::KEY_SHARE, |w| {
+                w.u16(g);
+                w.vec16(|w| {
+                    w.bytes(k);
+                    Ok(())
+                })
+            })?;
+        }
+        if let Some(g) = hrr_group {
+            put_ext(w, ext::KEY_SHARE, |w| {
+                w.u16(g);
+                Ok(())
+            })?;
+        }
+        if let Some(c) = cookie {
+            put_ext(w, ext::COOKIE, |w| {
+                w.vec16(|w| {
+                    w.bytes(c);
+                    Ok(())
+                })
+            })?;
+        }
+        Ok(())
+    })?;
+    Ok(w.into_vec())
+}
+
+/// A Certificate body of the main handshake: empty request context, the chain with no entry extensions.
+pub(crate) fn certificate_body(context: &[u8], chain: &[Vec<u8>]) -> Result<Vec<u8>> {
+    let mut w = Writer::new();
+    w.vec8(|w| {
+        w.bytes(context);
+        Ok(())
+    })?;
+    w.vec24(|w| {
+        for c in chain {
+            w.vec24(|w| {
+                w.bytes(c);
+                Ok(())
+            })?;
+            w.vec16(|_| Ok(()))?;
+        }
+        Ok(())
+    })?;
+    Ok(w.into_vec())
+}
+
+/// A KeyUpdate message body is one octet (RFC 9846 section 4.7.2).
+pub(crate) fn parse_key_update(body: &[u8]) -> Result<bool> {
+    match body {
+        [0] => Ok(false),
+        [1] => Ok(true),
+        [_] => Err(Error::Alert(Alert::IllegalParameter)),
+        _ => Err(Error::Alert(Alert::DecodeError)),
+    }
+}
+
+/// A whole TLS handshake message for the transcript.
+pub(crate) fn whole(typ: u8, body: &[u8]) -> Result<Vec<u8>> {
+    frame(typ, body)
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The connection state shared by both roles.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Phase {
+    Handshaking,
+    Established,
+    /// We sent `close_notify` and wait for the peer's.
+    Closing,
+    Closed,
+    Dead,
+}
+
+#[allow(clippy::struct_excessive_bools)] // independent protocol flags
+pub(crate) struct Conn {
+    pub(crate) link: Link,
+    pub(crate) phase: Phase,
+    pub(crate) suite: Option<Tls13Suite>,
+    pub(crate) events: VecDeque<Event>,
+    pub(crate) client: bool,
+    tx_secret: Option<Secret>,
+    rx_secret: Option<Secret>,
+    /// The next sending secret, derived when a `KeyUpdate` was sent and used once it is acknowledged.
+    pending_tx: Option<Secret>,
+    /// An `update_requested` that arrived while our own `KeyUpdate` was unacknowledged.
+    owed_update: bool,
+    rx_epoch: u64,
+    retire_rx_below: Option<u64>,
+    /// Plaintext alerts are honoured only before any key exists (a client waiting for the ServerHello).
+    pub(crate) plaintext_alerts: bool,
+    early: VecDeque<Vec<u8>>,
+    /// A fatal alert from the peer, returned by the call that read it.
+    pub(crate) peer_alert: Option<Alert>,
+    /// The main flight was acknowledged (explicitly or by the peer's response).
+    pub(crate) main_done: bool,
+}
+
+/// How many application data records that arrive before the peer's Finished are held (RFC 9147 section 5.8.1
+/// paragraph 10: discard or buffer).
+const EARLY_HOLD: usize = 16;
+
+impl Conn {
+    pub(crate) fn new(link: Link, client: bool) -> Self {
+        Self {
+            link,
+            phase: Phase::Handshaking,
+            suite: None,
+            events: VecDeque::new(),
+            client,
+            tx_secret: None,
+            rx_secret: None,
+            pending_tx: None,
+            owed_update: false,
+            rx_epoch: 0,
+            retire_rx_below: None,
+            plaintext_alerts: false,
+            early: VecDeque::new(),
+            peer_alert: None,
+            main_done: false,
+        }
+    }
+
+    pub(crate) fn alg(&self) -> Result<HashAlg> {
+        self.suite
+            .map(alg_of)
+            .ok_or(Error::Invalid("suite not chosen"))
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        matches!(self.phase, Phase::Closed | Phase::Dead)
+    }
+
+    /// Ends the association with a fatal alert for `e`; returns the error to hand to the caller.
+    pub(crate) fn fail(&mut self, e: Error) -> Error {
+        if !self.is_closed() {
+            self.link.send_alert(alert_for(&e), true);
+        }
+        self.phase = Phase::Dead;
+        self.link.clear();
+        match e {
+            Error::Alert(_) => e,
+            other => other,
+        }
+    }
+
+    /// Installs the application secrets: epoch 3 in both directions, and what `KeyUpdate` needs later.
+    pub(crate) fn install_application(&mut self, tx: Secret, rx: Secret) -> Result<()> {
+        let suite = self.suite.ok_or(Error::Invalid("suite not chosen"))?;
+        self.link.install_tx(3, suite, tx.as_bytes())?;
+        self.link.install_rx(3, suite, rx.as_bytes())?;
+        self.tx_secret = Some(tx);
+        self.rx_secret = Some(rx);
+        self.rx_epoch = 3;
+        Ok(())
+    }
+
+    /// The handshake is complete.
+    pub(crate) fn establish(&mut self) {
+        self.phase = Phase::Established;
+        self.link.handshake_over = true;
+        self.events.push_back(Event::HandshakeComplete);
+        while let Some(d) = self.early.pop_front() {
+            self.events.push_back(Event::ApplicationData(d));
+        }
+    }
+
+    pub(crate) fn hold_early(&mut self, data: Vec<u8>) {
+        if self.early.len() < EARLY_HOLD {
+            self.early.push_back(data);
+        }
+    }
+
+    /// Sends our `KeyUpdate` (RFC 9147 section 8): the new keys are used only after it is acknowledged.
+    ///
+    /// # Errors
+    ///
+    /// `Error::Invalid` before the handshake is complete or while one of ours is unacknowledged;
+    /// `Error::TooLong` when the epoch would pass 2^48-1.
+    pub(crate) fn key_update(&mut self, now: u64, request_peer: bool) -> Result<()> {
+        if self.phase != Phase::Established {
+            return Err(Error::Invalid("KeyUpdate needs an established connection"));
+        }
+        if self.link.has_flight(Kind::KeyUpdate) || self.pending_tx.is_some() {
+            return Err(Error::Invalid("a KeyUpdate is already unacknowledged"));
+        }
+        self.link.tx.next_epoch()?;
+        let alg = self.alg()?;
+        let cur = self
+            .tx_secret
+            .as_ref()
+            .ok_or(Error::Invalid("no sending secret"))?;
+        let next = next_traffic_secret(alg, cur.as_bytes())?;
+        let epoch = self.link.active_tx;
+        self.link.start_flight(
+            Kind::KeyUpdate,
+            alloc::vec![(HT_KEY_UPDATE, alloc::vec![u8::from(request_peer)], epoch)],
+            now,
+        )?;
+        self.pending_tx = Some(next);
+        Ok(())
+    }
+
+    /// Switches the sending keys once the `KeyUpdate` and every message before it is acknowledged (erratum 8047).
+    fn try_switch_tx(&mut self, now: u64) -> Result<()> {
+        if self.pending_tx.is_none()
+            || self.link.has_flight(Kind::KeyUpdate)
+            || self.link.has_flight(Kind::Ticket)
+        {
+            return Ok(());
+        }
+        let suite = self.suite.ok_or(Error::Invalid("suite not chosen"))?;
+        let next = self
+            .pending_tx
+            .take()
+            .ok_or(Error::Invalid("no pending secret"))?;
+        let epoch = self.link.tx.next_epoch()?;
+        self.link.install_tx(epoch, suite, next.as_bytes())?;
+        self.link.active_tx = epoch;
+        self.tx_secret = Some(next);
+        self.events
+            .push_back(Event::KeyUpdated { send_epoch: epoch });
+        self.link.retire_tx_before_when_idle(epoch);
+        if core::mem::take(&mut self.owed_update) {
+            self.key_update(now, false)?;
+        }
+        Ok(())
+    }
+
+    /// Handles one item of a datagram that needs no engine knowledge: application data, alerts and (once the
+    /// handshake is complete) post-handshake messages. Returns the handshake message the engine must handle while
+    /// the handshake is still running.
+    pub(crate) fn dispatch(&mut self, now: u64, item: Rx) -> Result<Option<(Message, u64)>> {
+        match item {
+            Rx::Data { data } => {
+                match self.phase {
+                    Phase::Established => self.events.push_back(Event::ApplicationData(data)),
+                    Phase::Handshaking => self.hold_early(data),
+                    _ => {}
+                }
+                Ok(None)
+            }
+            Rx::Alert {
+                data,
+                protected,
+                epoch,
+                seq,
+            } => {
+                self.on_alert(&data, protected, epoch, seq);
+                Ok(None)
+            }
+            Rx::Handshake { msg, epoch } => {
+                if self.phase == Phase::Handshaking {
+                    Ok(Some((msg, epoch)))
+                } else if self.phase == Phase::Established {
+                    self.on_post_handshake(now, &msg, epoch)?;
+                    Ok(None)
+                } else {
+                    Ok(None)
+                }
+            }
+        }
+    }
+
+    /// Bookkeeping after any datagram: epochs, the ACK, `KeyUpdate` completion, the limits.
+    pub(crate) fn after_receive(&mut self, now: u64) -> Result<()> {
+        if let Some(below) = self.retire_rx_below {
+            if self.link.rx_seen >= below {
+                self.link.rx.retire_epochs_before(below);
+                self.retire_rx_below = None;
+            }
+        }
+        while let Some((kind, _)) = self.link.take_completed() {
+            if kind == Kind::Main {
+                self.main_done = true;
+            }
+        }
+        self.try_switch_tx(now)?;
+        if self.phase == Phase::Established
+            && !self.link.has_flight(Kind::KeyUpdate)
+            && self.pending_tx.is_none()
+            && self.link.rx.forgery_status(self.rx_epoch)
+                == Some(crate::dtls13::ForgeryStatus::KeyUpdateAdvised)
+        {
+            self.key_update(now, true)?;
+        }
+        self.link.maybe_retire();
+        self.link.finish_receive(now)
+    }
+
+    fn on_alert(&mut self, data: &[u8], protected: bool, epoch: u64, seq: u64) {
+        if !protected && !self.plaintext_alerts {
+            return;
+        }
+        let &[_, desc] = data else {
+            return;
+        };
+        let a = Alert::from_u8(desc);
+        if a.is_closure() && protected {
+            self.link.note_closure(epoch, seq);
+            if self.phase == Phase::Established {
+                // Answer, then the association is over (RFC 9846 section 6.1).
+                self.link.send_alert(Alert::CloseNotify, false);
+            }
+            self.phase = Phase::Closed;
+            self.link.clear();
+            self.events.push_back(Event::Closed);
+            return;
+        }
+        if a.is_closure() {
+            return;
+        }
+        // Every other alert is fatal in TLS 1.3 whatever its level.
+        self.link.note_closure(epoch, seq);
+        self.phase = Phase::Dead;
+        self.link.clear();
+        self.events.push_back(Event::Alert(a));
+        self.peer_alert = Some(a);
+    }
+
+    fn on_post_handshake(&mut self, now: u64, msg: &Message, epoch: u64) -> Result<()> {
+        if epoch < 3 {
+            return Err(Error::Alert(Alert::UnexpectedMessage));
+        }
+        match msg.msg_type {
+            HT_KEY_UPDATE => {
+                let request = parse_key_update(&msg.body)?;
+                let alg = self.alg()?;
+                let cur = self
+                    .rx_secret
+                    .as_ref()
+                    .ok_or(Error::Invalid("no receiving secret"))?;
+                let next = next_traffic_secret(alg, cur.as_bytes())?;
+                let suite = self.suite.ok_or(Error::Invalid("suite"))?;
+                let e = self.link.rx.next_epoch()?;
+                self.link.install_rx(e, suite, next.as_bytes())?;
+                self.rx_secret = Some(next);
+                self.rx_epoch = e;
+                self.retire_rx_below = Some(e);
+                if request {
+                    // Section 8 paragraph 6: past the epoch limit, ignore the request.
+                    if self.link.tx.next_epoch().is_ok() {
+                        if self.link.has_flight(Kind::KeyUpdate) || self.pending_tx.is_some() {
+                            self.owed_update = true;
+                        } else {
+                            self.key_update(now, false)?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            HT_NEW_SESSION_TICKET if self.client => {
+                tls13_msg::check_new_session_ticket(&msg.body)?;
+                let mut r = Reader::new(&msg.body);
+                let lifetime = r.u32()?;
+                let age_add = r.u32()?;
+                let nonce = r.vec8()?.rest().to_vec();
+                let ticket = r.vec16()?.rest().to_vec();
+                self.events
+                    .push_back(Event::NewSessionTicket(SessionTicket {
+                        lifetime,
+                        age_add,
+                        nonce,
+                        ticket,
+                    }));
+                Ok(())
+            }
+            _ => Err(Error::Alert(Alert::UnexpectedMessage)),
+        }
+    }
+
+    pub(crate) fn send_application_data(&mut self, now: u64, data: &[u8]) -> Result<()> {
+        if self.phase != Phase::Established {
+            return Err(Error::Invalid(
+                "application data before the handshake is complete",
+            ));
+        }
+        if self.link.tx.needs_key_update(self.link.active_tx)
+            && !self.link.has_flight(Kind::KeyUpdate)
+            && self.pending_tx.is_none()
+        {
+            self.key_update(now, false)?;
+        }
+        self.link.send_app(data)
+    }
+
+    pub(crate) fn close(&mut self) -> Result<()> {
+        if matches!(self.phase, Phase::Closing | Phase::Closed | Phase::Dead) {
+            return Err(Error::Invalid("connection is closed"));
+        }
+        self.link.send_alert(Alert::CloseNotify, false);
+        self.link.clear();
+        self.phase = Phase::Closing;
+        Ok(())
+    }
+}

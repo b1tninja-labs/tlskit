@@ -24,6 +24,7 @@
 )]
 
 mod common;
+mod dtls13_support;
 
 use common::{hex, unhex};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -1653,3 +1654,131 @@ fn connection_ids_negotiation_new_connection_id_and_request_connection_id() {}
 #[test]
 #[ignore = "not implemented: RFC 9853 return routability check for DTLS 1.2 and 1.3 (RFC 9147, docs/compliance/rfc9147.tsv)"]
 fn return_routability_check_of_rfc_9853() {}
+
+#[test]
+fn smoke_handshake() {
+    use dtls13_support::*;
+    let c = new_client(client_cfg(1200), 1);
+    let s = new_server(server_cfg(1200), 2);
+    let mut sim = Sim::new(
+        c,
+        s,
+        Net {
+            latency_ms: 10,
+            ..Net::default()
+        },
+        7,
+    );
+    sim.run(30_000);
+    eprintln!(
+        "{:?} {:?} {:?} {:?}",
+        sim.cerr, sim.serr, sim.cevents, sim.sevents
+    );
+    assert!(sim.handshake_done());
+    eprintln!("datagrams {}", sim.log.len());
+}
+
+#[test]
+fn smoke_every_drop() {
+    use dtls13_support::*;
+    for pmtu in [1200usize, 300, 128] {
+        let n = {
+            let mut sim = Sim::new(
+                new_client(client_cfg(pmtu), 1),
+                new_server(server_cfg(pmtu), 2),
+                Net {
+                    latency_ms: 10,
+                    ..Net::default()
+                },
+                7,
+            );
+            sim.run(60_000);
+            assert!(sim.handshake_done(), "pmtu {pmtu}");
+            sim.log.len()
+        };
+        for drop in 0..n {
+            let mut sim = Sim::new(
+                new_client(client_cfg(pmtu), 1),
+                new_server(server_cfg(pmtu), 2),
+                Net {
+                    latency_ms: 10,
+                    drop: vec![drop],
+                    ..Net::default()
+                },
+                7,
+            );
+            sim.run(120_000);
+            assert!(
+                sim.handshake_done(),
+                "pmtu {pmtu} drop {drop} of {n}: {:?} {:?} {:?} {:?}",
+                sim.cerr,
+                sim.serr,
+                sim.cevents,
+                sim.sevents
+            );
+        }
+        eprintln!("pmtu {pmtu}: {n} datagrams ok");
+    }
+}
+
+#[test]
+fn smoke_random_loss() {
+    use dtls13_support::*;
+    for seed in 0..12u64 {
+        for pmtu in [1200usize, 200] {
+            let net = Net {
+                latency_ms: 20,
+                jitter_ms: 40,
+                loss_permille: 250,
+                dup_permille: 100,
+                ..Net::default()
+            };
+            let mut sim = Sim::new(
+                new_client(client_cfg(pmtu), seed),
+                new_server(server_cfg(pmtu), seed + 100),
+                net,
+                seed + 1000,
+            );
+            sim.run(600_000);
+            assert!(
+                sim.handshake_done(),
+                "seed {seed} pmtu {pmtu}: {:?} {:?} {:?} {:?}",
+                sim.cerr,
+                sim.serr,
+                sim.cevents,
+                sim.sevents
+            );
+        }
+    }
+}
+
+#[test]
+fn smoke_debug() {
+    use dtls13_support::*;
+    let pmtu = 128;
+    let mut sim = Sim::new(
+        new_client(client_cfg(pmtu), 1),
+        new_server(server_cfg(pmtu), 2),
+        Net {
+            latency_ms: 10,
+            drop: vec![7],
+            ..Net::default()
+        },
+        7,
+    );
+    sim.run(120_000);
+    for (i, l) in sim.log.iter().enumerate() {
+        eprintln!(
+            "{i} t={} {:?} len={} lost={} first={:02x} ",
+            l.3,
+            l.0,
+            l.1.len(),
+            l.2,
+            l.1[0]
+        );
+    }
+    eprintln!(
+        "{:?} {:?} {:?} {:?} {:?} {:?}",
+        sim.cerr, sim.serr, sim.cevents, sim.sevents, sim.client, sim.server
+    );
+}
