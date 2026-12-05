@@ -119,6 +119,7 @@ fn attempt(addr: std::net::SocketAddr, sni: &str, c: &Candidate, timeout: Durati
         sigalgs: c.sigalgs.clone(),
         ems: ExtendedMainSecret::OfferedAndTolerated,
         record_versions: tlskit::record::RecordVersionPolicy::Lenient,
+        post_handshake_auth: false,
     };
     let config = match settings.config() {
         Ok(c) => c,
