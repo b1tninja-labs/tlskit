@@ -226,3 +226,9 @@ From `tlskit/`, `cargo build --workspace --locked` succeeded (so `Cargo.lock` is
 Found on the way, not caused by this change: the CI job `no_std` runs `! grep -rnE '(^|[^a-z_])std::|extern crate std|use std' src`, which matches the
 `extern crate std` and `std::thread_local!` lines of the test modules in `src/ct.rs` and `src/record_tls12.rs` on `main` too, so that step would fail
 as written (owner: restrict the grep to non-test code, or exclude those two blocks).
+
+### Re-verified after `pkislim2` (2026-12-04)
+
+Fresh clone of branch `pkislim2` as `D:/temp/ci-sim/tlskit` with `berkit` 377f1be, `pemkit` e597988 and `x509kit` e23b2a8 beside it: `cargo build --workspace
+--locked` succeeded, and `smoke`, `roadmap_rows`, `docs_sync`, `path_map_sync`, `noleak` and the CLI tests passed. The `berkit` checkout is still needed (pemkit's and
+x509kit's manifests name `../berkit/crates/berkit`), so `ci.yml` keeps it; no member names it. The GitHub workflow was **not run**.
