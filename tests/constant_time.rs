@@ -1186,6 +1186,10 @@ fn measure_tls13_record_padding_length() {
     assert_no_leak(&o);
 }
 
+#[test]
+#[ignore = "not implemented: the release disassembly of the secret operations has not been read for conditional jumps on secret-derived flags (docs/notes/constant-time.md, \"What this cannot show\")"]
+fn generated_code_has_no_secret_dependent_branch() {}
+
 // ---------------------------------------------------------------------------------------- the real tests
 
 /// The statistic against values computed by hand. Class A: 1, 2, 3, 4 (mean 2.5, variance 5/3); class B: 2, 4,

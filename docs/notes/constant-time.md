@@ -45,7 +45,8 @@ TLSKIT_CT_SCALE=6 cargo test --release --test constant_time -- --ignored --nocap
 
 On a quiet machine, release mode (debug is refused), one thread. The tests are `#[ignore]`d with the
 `timing smoke test` prefix because a wall-clock test is flaky on a loaded machine; `tests/roadmap_rows.rs` exempts
-that prefix. They are named by the ROADMAP row `bignum::secret_operations_are_constant_time`, which stays `[open]`.
+that prefix. They are named by the ROADMAP row `constant_time::generated_code_has_no_secret_dependent_branch`, which is `[open]`
+(the structural row `bignum::secret_operations_are_constant_time` is `[ok]` since `ctsend`; see "Operation traces" below).
 The ordinary tests (`cargo test`): the statistic against hand-computed values, the cropping test, the null-population
 test, the positive control, `ct::eq` against the early-exit effect, and `hmac_verify_hashes_the_same_amount_on_every_mismatch`
 (a counting hash: `Hmac::verify` absorbs the same octets and finalises the same number of times for a correct tag,
@@ -94,8 +95,27 @@ smallest difference of means the run could resolve at its threshold, in nanoseco
 | x25519, fixed peer, scalar Hamming weight | A about 8 set bits, B about 246 set bits | 40000 | 1 | +0.002% | 2.2 | 0.8 | 2807.5 | 280.75 |
 | x25519, fixed peer, conditional-swap predictability | A uniformly random scalar (unpredictable swaps), B constant bits (never swap), about 8 bits flipped in B | 40000 | 1 | +0.032% | 1.3 | 2.0 | 1061.4 | 106.14 |
 | x25519, fixed peer, fixed scalar against random scalars | A one fixed scalar, B uniformly random | 40000 | 1 | +0.060% | 1.0 | 2.6 | 2315.7 | 231.57 |
+| Uint::mod_exp_secret, 1024-bit modulus, exponent size | A exponent below 2^64, B uniform 1023-bit | 12000 | 1 | +0.008% | 1.3 | 2.3 | 11577.4 | 2113.74 |
+| Uint::mod_exp_secret, 1024-bit modulus, exponent weight | A exponent 1 (every window digit zero), B exponent 2^1023 - 1 (every digit fifteen) | 12000 | 1 | +0.028% | 2.3 | 2.1 | 3701.3 | 675.76 |
+| Uint::mod_exp_secret, 1024-bit modulus, base | A base 1, B uniform | 12000 | 1 | +0.080% | 1.6 | 3.2 | 4889.2 | 892.64 |
+| P-384 ecdh, fixed peer, private scalar size | A scalar below 2^32, B uniform 383-bit | 20000 | 1 | -0.030% | 1.5 | 1.4 | 4150.4 | 586.96 |
+| P-256 ecdsa sign_with_nonce, nonce | A nonce 1, B uniform 255-bit | 30000 | 1 | +0.035% | 0.8 | 1.7 | 1593.7 | 184.02 |
+| P-384 ecdsa sign_with_nonce, nonce | A nonce 1, B uniform 383-bit | 15000 | 1 | -0.017% | 1.2 | 1.0 | 5593.1 | 913.34 |
+| P-384 ecdsa sign_deterministic, private key size | A key below 2^32, B uniform 383-bit | 15000 | 1 | -0.000% | 2.7 | 1.3 | 2601.4 | 424.81 |
+| RSA-1024 sign_pkcs1_v15, digest | A digest all zero, B digest random | 15000 | 1 | -0.051% | 0.6 | 3.1 | 9708.8 | 1585.45 |
+| RSA-1024 decrypt_pkcs1_v15 (masked parse), separator position | A separator at octet 10, B at octet 126 (both valid) | 15000 | 1 | -0.097% | 2.3 | 2.3 | 24124.7 | 3939.54 |
+| Tls13Receiver::read, ChaCha20-Poly1305, one 16 KiB record | A content 16384 and padding 0, B content 384 and padding 16000 | 6000 | 1 | -0.034% | 2.0 | 4.1 | 503.3 | 129.96 |
 
-All 28 measurements passed: the largest real `max |t|` was 5.5 (P-256 ECDH, one crop) and the largest null `max |t|` 3.1, against a threshold of 10 each time.
+All 38 measurements passed. The first 28 rows are from the first run: the largest real `max |t|` was 5.5 (P-256 ECDH, one
+crop) and the largest null `max |t|` 3.1, against a threshold of 10 each time. The last ten rows were added on branch
+`ctsend` (2026-12-04, the same machine, rustc and profile, other agents building at times) and are from a second full
+run in which the first 28 passed again (their figures were not re-tabulated): the largest real `max |t|` of the ten
+was 4.1 (the TLS 1.3 receiver) and the largest null 2.7. The RSA-1024 parse row cannot resolve the thing it is named
+for: the masked scan costs about 0.1 microsecond against a private operation of 380 microseconds with a
+standard deviation of 24, so the resolution is 3.9 microseconds. It is a regression guard for the work around
+the parse, not evidence about the parse; the parse is argued from its source (`secret-flow.md` R3) and by the
+equality test against a reference parse. The nonce class "1" is the value whose Montgomery form is the field's `one`,
+the only class that exposes a shortcut in the modular inversion.
 `tests/timing.rs` (ratio of medians, loose bounds) gave 0.997 to 1.006 for every target except X25519 low against high
 weight, which gave 1.071 in a 21-round run: that is the noise of a median over 21 batches (the 40 000-measurement
 test above has 0.002 percent), and it is why the ratio tests are smoke tests only.
@@ -122,6 +142,14 @@ Each mutation was made in a copy of the source outside the repository, the measu
 | `cbc::check_tls12_padding` stops scanning at the claimed padding length | padding length 0 against 255 | **seen**, `|t|` 1314 |
 | `record_tls12::open_cbc` computes candidate MACs only up to the real length (the Lucky 13 shortcut) | `Tls12Receiver::read`, padding length 0 against 255 | **seen**, `|t|` 890 |
 
+Mutations added on `ctsend` (each in the working tree, the run made, the file restored with `git checkout`):
+
+| Mutation | Test | Result |
+|---|---|---|
+| `Tls13Receiver::read` finds the content type with `rposition` again (the pre-fix code) | `measure_tls13_record_padding_length` | **seen**, `|t|` 363.7, 2.9 microseconds (11.6 percent) of 22 |
+| `secret_pow` skips the select and the multiplication when the window digit is zero | `measure_bignum_secret_exponentiation_classes` (size class) | **seen**, `|t|` 687.7 |
+| `Field::inv` returns its input when it is one (a shortcut on one nonce value) | `measure_p384_and_ecdsa_nonce_inversion_classes` (P-256 nonce 1 against uniform) | **seen**, `|t|` 403.0 (the earlier class "nonce below 2^32" did not contain the value and would have missed it; the class was changed to exactly 1) |
+
 The positive control and these mutations are the reason the "no leak seen" rows can be
 read as "this harness could have seen a branch- or loop-shaped leak of the size above, and did not".
 
@@ -145,3 +173,34 @@ read as "this harness could have seen a branch- or loop-shaped leak of the size 
 * **The multiply instruction.** `u64`/`u128` multiplication is assumed constant latency (true of this CPU).
 
 A leak that this harness sees is a finding; a leak it does not see is not an absence.
+
+## Operation traces (deterministic, in the default test run)
+
+A timing run is flaky and has a resolution; a count is neither. `mont::trace` (`src/mont.rs`, `cfg(test)`) records, per
+thread, the kind of every `Field` product, addition, subtraction and reduction, every window-table select (`weier`
+`select_entry`, `bignum` `ct_select`), every Montgomery product and squaring of the big-integer ladder and every
+constant-time swap, as a count and an FNV hash of the order. Unit tests assert that the trace is identical for every
+secret of the shapes that matter:
+
+* `bignum::tests::secret_exponentiation_performs_the_same_operations_for_every_secret`: eight exponents (0, 1, 2, 15,
+  alternating bits, the top bit alone, all ones, a real RSA `d`) against five bases (0, 1, 2, `n - 1`, a scatter) through
+  `mod_exp_secret`; `rsa_private_block` for four bases. The control is the public-exponent `mod_exp`, whose trace does
+  differ for exponents 65537 and 2^32 - 1, so the probe can see a difference.
+* `ecdsa::{p256,p384}::tests::secret_scalar_operations_perform_the_same_operations_for_every_secret`: seven scalar shapes
+  (1, 2, `n - 1`, the top bit alone, 0x7f ff.., 0xa5 repeated, a scatter) as the ECDH scalar, the key (`public_key`) and
+  the ECDSA nonce, every pair of key and nonce through `sign_with_nonce` (the nonce inversion included), and four digests;
+  the control is `mul_add_vartime`.
+* `rsa::tests::the_private_operation_performs_the_same_operations_for_every_block`: eight padded-block shapes (an
+  eight-octet message, the separator at the minimum 10, at 9, at 2, at the last octet, a bad second octet, a bad first
+  octet, no separator) through `decrypt_pkcs1_v15_fixed` and `decrypt_pkcs1_v15`, which must agree with each other, and two
+  digests through `sign_pkcs1_v15`.
+
+Mutations (each applied, the named test seen to fail, each reverted): `Curve::mul` adds only when the digit is non-zero
+(P-256 and P-384 `ecdh` shape); `secret_pow` multiplies only when the digit is non-zero; `Field::inv` returns early for
+an input of one (both curves, the nonce-1 shape); `rsa_private_block` returns before its re-check when the low bit of
+the result is clear (the block that ends in a zero octet).
+
+What a trace does not see: which operands an operation reads (a secret-indexed table read, a `select_entry` that indexes
+`t[digit]`, still shows no change here, and the timing harness did not see it either), a branch that leaves the
+operation sequence unchanged (the `cswap` that branches instead of masking), and anything the compiler does to the code.
+Those are the contents of the open row `constant_time::generated_code_has_no_secret_dependent_branch`.

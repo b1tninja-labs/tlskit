@@ -329,6 +329,10 @@ fn secret_operations_are_constant_time() {
             }
             if defect == 3 {
                 em[sep] = 7; // every octet after the header is non-zero: no separator at all
+            } else {
+                // A message of arbitrary octets, zeros included: the separator is the first zero, not the last.
+                let tail = rng.bytes(len - sep - 1);
+                em[sep + 1..].copy_from_slice(&tail);
             }
             let ct = Uint::from_be_bytes(&em)
                 .unwrap()

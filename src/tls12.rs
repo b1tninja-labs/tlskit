@@ -1553,8 +1553,9 @@ impl Handshake {
         let verify = finished_verify_data(params.prf, &master, true, &self.transcript);
         let finished = dec(self.frame_message(handshake_type::FINISHED, &verify))?;
         self.transcript.extend_from_slice(&finished);
-        self.expected_server_finished =
-            finished_verify_data(params.prf, &master, false, &self.transcript).to_vec();
+        let fresh = finished_verify_data(params.prf, &master, false, &self.transcript).to_vec();
+        ct::zeroize(&mut self.expected_server_finished);
+        self.expected_server_finished = fresh;
         ct::zeroize(&mut master);
 
         out.push(Output::ChangeCipherSpec);

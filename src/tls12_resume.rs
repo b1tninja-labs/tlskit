@@ -434,8 +434,9 @@ impl Handshake {
         let Some(mut master) = master_array(&self.master.0) else {
             return fail(Alert::InternalError, "no main secret");
         };
-        self.expected_server_finished =
-            finished_verify_data(params.prf, &master, false, &self.transcript).to_vec();
+        let fresh = finished_verify_data(params.prf, &master, false, &self.transcript).to_vec();
+        ct::zeroize(&mut self.expected_server_finished);
+        self.expected_server_finished = fresh;
         ct::zeroize(&mut master);
         Ok(())
     }
