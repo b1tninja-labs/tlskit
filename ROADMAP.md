@@ -393,6 +393,32 @@ the command-line rows are built too (`docs/notes/cli.md`).
   and the signature and checks them itself; the crate exports verify primitives (`rsa`, `ecdsa`) for it. Whether a
   shared X.509 sibling should exist or `rdpkit`'s `x509` module serves is open.
 
+**Decided (delegate, 2026-12-04, after reading the sources named; the owner may veto any of them):**
+
+- **D10, record version.** `RecordVersionPolicy::Strict` stays the default. RFC 9846 appendix E ¶3 (read) says
+  `TLSPlaintext.legacy_record_version` MUST be ignored and the `TLSCiphertext` one MAY be validated against the fixed
+  constant, so Strict is a deliberate, documented deviation for plaintext records only; `Lenient` is the literal reading
+  and stays one setter away (also on the facade). Reason: a transport-security library fails closed, and no live peer
+  has been shown to send an odd plaintext value. Revisit if an interop run finds one.
+- **D11, DTLS datagram size for RDP.** MS-RDPEUDP §2.2.2.5 (read): the RDP-UDP MTU is 1132 to 1232 octets. `rdpkit` sets
+  `pmtu` at most 1232 and `min_pmtu` 1132 through `Config`; the crate default of 512 stays for everyone else. MS-RDPEMT
+  §1.4 still cites RFC 4347 (DTLS 1.0) for the lossy transport; which DTLS version each Windows release speaks was not
+  found in the sections read, so it is **unverified** and D4 stands (DTLS 1.0 only after a live peer needs it).
+- **D12, TLS 1.0 and 1.1.** Not built. RFC 8996 (read, status current) deprecates both and DTLS 1.0. A flag-gated opt-in
+  returns only with a named peer that offers nothing newer.
+- **D13, keys.** Private-key containers are strict DER; BER-encoded keys are refused. A BER reader belongs to a caller
+  that has such a file, not to the default path.
+- **D14, renegotiation and `HelloRequest`.** Refused with a `no_renegotiation` warning (already built); never honoured.
+- **D15, TLS 1.3 ticket spend.** A ticket is spent only once the negotiated version is known to be 1.3 (the cautious
+  order); a failed attempt does not burn it.
+- **D16, `tls::Client` and `Send`.** Making the facade `Send` is wanted by `rdpkit`'s async callers; it is a follow-up
+  change with a compile-time assertion test, not a decision left open.
+- **D17, `certpath` and `x509kit`.** Unknown critical extensions are always refused (RFC 5280); a non-critical extension
+  the validator does not build is ignored and listed in the result. Names are compared ASCII/A-label only and anything
+  else is refused (fail closed). The PKITS case table stays labelled second-hand. `x509kit` keeps its strict `Policy`
+  as the default and lenient is opt-in.
+- **D18, encrypted PEM (PBES2, legacy).** Waits for a first-party crypto sibling; `pemkit` does not grow its own.
+
 ## Follow-ups
 
 - Read the text of each anchor section through `primarysource` when its row starts, and move it from outline-confirmed
