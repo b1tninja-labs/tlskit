@@ -90,7 +90,7 @@ tlskit-io/src/engine.rs	tlskit-io:tcp
 tlskit-io/src/lib.rs	-
 tlskit-io/src/os.rs	tlskit-io:entropy
 tlskit-io/src/random.rs	tlskit-io:entropy,tlskit-io:tcp,tlskit-io:udp
-tlskit-io/src/store.rs	tlskit-io:store
+tlskit-io/src/store.rs	tlskit-io:store,tlskit-io:tcp
 tlskit-io/src/tcp.rs	tlskit-io:tcp
 tlskit-io/src/udp.rs	tlskit-io:udp
 tlskit-io/*	-
