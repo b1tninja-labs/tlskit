@@ -86,6 +86,7 @@ kept in step with the directory:
 - `cbc12.md`: the TLS 1.2 CBC-HMAC suites in the client (`tls12`, `tests/tls12_cbc.rs`).
 - `cli.md`: the `tlskit` command line: design, flags, trust, exit codes, JSON, key log, session file, the core accessors it needed, the manual interop runs (`tlskit-cli/`).
 - `compliance-dtls.md`: the DTLS conformance matrices of RFC 6347 and RFC 9147 (`docs/compliance/`, `tests/compliance_sync.rs`): sources read, decisions D4a and D4b, mutation checks.
+- `compliance-rfc9846.md`: the RFC 9846 conformance matrix `docs/compliance/rfc9846.tsv`: what was read, what the pass changed, the mutation table (`tests/compliance_sync.rs`, `tests/compliance_rfc9846.rs`).
 - `dtls.md`: the DTLS 1.2 client engine over datagrams (`dtls`): what was read, decisions, what the engine does.
 - `dtls-cookie.md`: the DTLS 1.2 stateless cookie exchange (`dtls_cookie`).
 - `dtls-server.md`: the DTLS 1.2 server test peer (`dtls_server`).
@@ -129,6 +130,9 @@ kept in step with the directory:
 - `tlskit-io.md`: the member crate `tlskit-io`: operating-system entropy (`os`, the one `unsafe` module), the clock and the blocking TCP and UDP drivers; sources read, decisions, mutation checks.
 - `workspace.md`: the Cargo workspace: members, shared lints, the dependency and `unsafe` guards in `tests/smoke.rs`, CI, packaging.
 - `wycheproof.md`: Project Wycheproof vectors against the primitives (`tests/wycheproof.rs`).
+
+`docs/compliance/` holds one conformance matrix per specification (`*.tsv`, one row per normative statement with its status and test) and 
+its `README.md`; `tests/compliance_sync.rs` checks every file there, so a new matrix needs no edit to the test.
 
 ## Adding a module
 

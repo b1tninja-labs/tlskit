@@ -563,6 +563,29 @@ const fn valid_in_certificate_verify(scheme: u16) -> bool {
     matches!(scheme, 0x0403 | 0x0503 | 0x0603 | 0x0804..=0x080b)
 }
 
+/// `NamedGroup` code points in the `obsolete_RESERVED` ranges, which a TLS 1.3 implementation must not offer (RFC 9846,
+/// Appendix B.3.1.4).
+const fn obsolete_group(group: u16) -> bool {
+    matches!(group, 0x0000..=0x0016 | 0x001a..=0x001c | 0xff01..=0xff02)
+}
+
+/// `SignatureScheme` code points that are reserved or obsolete (the MD5, SHA-224 and DSA pairs of TLS 1.2 among them),
+/// which must not be offered (RFC 9846, section 4.3.3 and Appendix B.3.1.3).
+const fn obsolete_scheme(scheme: u16) -> bool {
+    matches!(
+        scheme,
+        0x0000..=0x0200
+            | 0x0202
+            | 0x0204..=0x0400
+            | 0x0402
+            | 0x0404..=0x0500
+            | 0x0502
+            | 0x0504..=0x0600
+            | 0x0602
+            | 0x0604..=0x06ff
+    )
+}
+
 impl<A: Authenticator> fmt::Debug for Handshake<A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Handshake")
@@ -579,7 +602,9 @@ impl<A: Authenticator> Handshake<A> {
     /// `Error::Invalid` or `Error::Unsupported` for a configuration this engine cannot honour: an unsupported cipher
     /// suite, no groups or signature algorithms, a key-share group without its secret or not in `supported_groups`,
     /// a session id that does not match [`Config::compatibility_mode`], duplicate or misplaced extension entries,
-    /// an invalid ephemeral secret (the caller draws fresh octets).
+    /// an invalid ephemeral secret (the caller draws fresh octets); and a list RFC 9846 forbids offering: a duplicate
+    /// or obsolete `supported_groups` entry, key-share groups out of the order of `supported_groups`, an obsolete
+    /// (MD5, SHA-224, DSA, reserved) signature scheme, or a SHA-1 scheme listed before another scheme.
     pub fn new(cfg: Config, inputs: ClientInputs, auth: A) -> Result<Self> {
         Self::new_with_resumption(cfg, inputs, auth, ResumeConfig::off())
     }
@@ -700,6 +725,47 @@ impl<A: Authenticator> Handshake<A> {
         Ok(h)
     }
 
+    /// The rules of RFC 9846 about what a ClientHello may offer: no duplicate or obsolete `supported_groups` entry
+    /// (4.3.7, B.3.1.4), no obsolete signature scheme and the legacy SHA-1 schemes last (4.3.3, B.3.1.3), the key shares in
+    /// the order of `supported_groups` (4.3.8).
+    fn check_offered_lists(cfg: &Config) -> Result<()> {
+        // 4.3.7: no duplicate group; B.3.1.4: no obsolete group.
+        for (i, g) in cfg.supported_groups.iter().enumerate() {
+            if cfg.supported_groups[..i].contains(g) {
+                return Err(Error::Invalid("duplicate supported group"));
+            }
+            if obsolete_group(*g) {
+                return Err(Error::Invalid("obsolete supported group"));
+            }
+        }
+        // 4.3.3: no MD5, SHA-224 or DSA pair, and the legacy SHA-1 values (rsa_pkcs1_sha1, ecdsa_sha1) lowest priority.
+        // A caller that must send such a list byte for byte (a trace replay) uses a `ClientExtension::Raw` entry.
+        let mut legacy_seen = false;
+        for s in &cfg.signature_algorithms {
+            if obsolete_scheme(*s) {
+                return Err(Error::Invalid("obsolete signature scheme"));
+            }
+            if matches!(*s, 0x0201 | 0x0203) {
+                legacy_seen = true;
+            } else if legacy_seen {
+                return Err(Error::Invalid("SHA-1 signature schemes must come last"));
+            }
+        }
+        // 4.3.8: the shares appear in the order of `supported_groups` (a non-contiguous subset is allowed).
+        let mut from = 0;
+        for g in &cfg.key_share_groups {
+            match cfg.supported_groups[from..].iter().position(|x| *x == g.0) {
+                Some(p) => from += p + 1,
+                None => {
+                    return Err(Error::Invalid(
+                        "key share groups are not in supported_groups order",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn validate(cfg: &Config, inputs: &ClientInputs, legacy: &LegacyOffer) -> Result<()> {
         if cfg.cipher_suites.is_empty() || cfg.cipher_suites.iter().any(|s| s.hash().is_none()) {
             return Err(Error::Unsupported("cipher suite"));
@@ -730,6 +796,7 @@ impl<A: Authenticator> Handshake<A> {
                 return Err(Error::Invalid("duplicate key share group"));
             }
         }
+        Self::check_offered_lists(cfg)?;
         let sid = inputs.legacy_session_id.len();
         // A combined ClientHello may carry the id of a cached TLS 1.2 session (any length up to 32) so that a TLS 1.2
         // server can resume it; a TLS 1.3 server just echoes it.

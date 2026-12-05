@@ -1,172 +1,172 @@
-id	level	role	statement	status	tests
-4-2	MUST NOT	both	A plaintext record's 48-bit sequence number may not exceed 2^48-1 (the upper 16 bits of the 64-bit number are zero).	open	dtls13::epoch_counter_and_record_number_reconstruction
-4-6a	MUST	both	legacy_record_version is {254,253} on every record except an initial ClientHello, which may carry {254,255}.	open	dtls13::unified_header_and_plaintext_record_codec
-4-6b	MUST	both	legacy_record_version is ignored for all purposes.	open	dtls13::unified_header_and_plaintext_record_codec
-4-8a	MAY	both	Mix 8-bit and 16-bit sequence numbers (S bit) on one connection.	open	dtls13::unified_header_and_plaintext_record_codec
-4-12a	MAY	both	Omit the length field (clear L) so the record takes the rest of the datagram.	open	dtls13::unified_header_and_plaintext_record_codec
-4-12b	MUST	both	Omit the length only on the last record of a datagram.	open	dtls13::unified_header_and_plaintext_record_codec
-4-13a	MUST	both	With a negotiated CID, put it in every datagram.	open	dtls13::connection_ids_negotiation_new_connection_id_and_request_connection_id
-4-13b	MUST NOT	both	Never mix records of several associations in one datagram.	open	dtls13::connection_ids_negotiation_new_connection_id_and_request_connection_id
-4-13c	MUST	both	Discard the rest of a datagram when a later record's CID names another association.	open	dtls13::connection_ids_negotiation_new_connection_id_and_request_connection_id
-4.1-2a	MUST	both	First octet alert(21), handshake(22) or ack(26): read the record as DTLSPlaintext.	open	dtls13::datagram_demultiplexing_by_first_octet
-4.1-2b	MUST	both	Any other first octet whose top three bits are 001: process as DTLSCiphertext.	open	dtls13::datagram_demultiplexing_by_first_octet
-4.1-2c	MUST	both	Anything else is rejected as a record that failed deprotection.	open	dtls13::datagram_demultiplexing_by_first_octet
-4.2.1-1a	SHOULD	both	Discard records of earlier epochs.	open	dtls13::epoch_counter_and_record_number_reconstruction
-4.2.1-1b	MAY	both	Keep earlier-epoch keys up to the MSL for reordering.	open	dtls13::epoch_counter_and_record_number_reconstruction
-4.2.1-2a	MAY	both	Buffer or discard records of a new epoch that arrive before the handshake completes.	open	dtls13::epoch_counter_and_record_number_reconstruction
-4.2.1-2b	SHOULD	both	Buffer them over a reliable transport.	na: datagram transports only	
-4.2.1-3	MUST	both	Send a retransmission with the same epoch and keys as the original.	open	dtls13::ack_message_flights_and_the_retransmission_state_machine
-4.2.1-4	MUST	both	Abandon the association or rekey before the sequence number wraps.	open	dtls13::epoch_counter_and_record_number_reconstruction
-4.2.1-5	MUST NOT	both	Never let the epoch wrap; terminate the association and start a new one.	open	dtls13::epoch_counter_and_record_number_reconstruction
-4.2.2-1	RECOMMENDED	both	Rebuild the full epoch and sequence number with the algorithm of section 4.2.2.	open	dtls13::epoch_counter_and_record_number_reconstruction
-4.2.2-2	SHOULD	both	If the epoch bits match the current epoch, take the full number numerically closest to one above the highest deprotected number.	open	dtls13::epoch_counter_and_record_number_reconstruction
-4.2.2-3	SHOULD	both	After the handshake, a mismatching epoch maps to the most recent past epoch with the same low bits, then the number is rebuilt for it.	open	dtls13::epoch_counter_and_record_number_reconstruction
-4.2.3-10a	MUST	both	Reject a ciphertext shorter than 16 octets as a failed deprotection.	open	dtls13::record_number_encryption_with_aes_and_chacha20
-4.2.3-10b	MUST	both	Pad a short plaintext so the ciphertext reaches the length the mask needs.	open	dtls13::record_number_encryption_with_aes_and_chacha20
-4.2.3-11	MUST	both	A future suite not based on AES or ChaCha20 defines its own record-number encryption.	na: binds authors of future suites	
-4.3-1a	MUST	both	Each record fits in one datagram.	open	dtls13::path_mtu_record_size_and_the_retransmission_back_off
-4.3-1b	SHOULD	both	Size records to the PMTU estimate.	open	dtls13::path_mtu_record_size_and_the_retransmission_back_off
-4.3-2a	MUST	both	The first octet of a datagram begins a record.	open	dtls13::unified_header_and_plaintext_record_codec
-4.3-2b	MUST NOT	both	A record may not span datagrams.	open	dtls13::unified_header_and_plaintext_record_codec
-4.4-3	SHOULD	both	Behave as the PMTU rules of section 4.4 describe (umbrella of the rows below).	open	dtls13::path_mtu_record_size_and_the_retransmission_back_off
-4.4-5a	SHOULD	both	Let the upper layer obtain the PMTU estimate (UDP, DCCP).	open	dtls13::path_mtu_record_size_and_the_retransmission_back_off
-4.4-5b	MUST NOT	both	Over TCP or SCTP never write a record larger than 2^14 octets.	na: datagram transports only	
-4.4-6	SHOULD	both	Let the upper layer discover the record expansion, or report the PMTU less the expansion.	open	dtls13::path_mtu_record_size_and_the_retransmission_back_off
-4.4-7	SHOULD	both	Ignore ICMP messages that claim a PMTU below 576 (IPv4) or 1280 (IPv6).	na: the crate sees no ICMP; the caller owns the socket	
-4.4-8	MUST	both	Tell the upper layer when the transport says the PMTU was exceeded.	na: the crate sees no ICMP; the caller owns the socket	
-4.4-9	SHOULD NOT	both	Do not interfere with the upper layer's PMTU discovery.	na: sans-I/O	
-4.4-10	SHOULD	both	Let the upper layer set the DF bit or prohibit local fragmentation; honor a probing request.	na: sans-I/O, the caller owns the socket	
-4.4-11	SHOULD	both	Handshake PMTU handling prefers quick completion (umbrella of 4.4-12).	open	dtls13::path_mtu_record_size_and_the_retransmission_back_off
-4.4-12a	SHOULD	both	When a message is too big, fragment it at once.	open	dtls13::path_mtu_record_size_and_the_retransmission_back_off
-4.4-12b	SHOULD	both	After repeated unanswered retransmissions with unknown PMTU, retransmit with a smaller record size.	open	dtls13::path_mtu_record_size_and_the_retransmission_back_off
-4.5.1-1	SHOULD	both	Check record numbers with a sliding window, one window per epoch.	open	dtls13::per_epoch_replay_windows_and_invalid_record_handling
-4.5.1-2a	MUST	both	Start each epoch's counter at zero and reject a duplicate of any record number received in that epoch.	open	dtls13::per_epoch_replay_windows_and_invalid_record_handling
-4.5.1-2b	SHOULD	both	Run the duplicate check after deprotection so the discard is no timing channel.	open	dtls13::per_epoch_replay_windows_and_invalid_record_handling
-4.5.1-3	SHOULD	both	Pick a window large enough for the plausible reordering.	open	dtls13::per_epoch_replay_windows_and_invalid_record_handling
-4.5.1-5	MUST NOT	both	Do not move the window for a record until it has deprotected successfully.	open	dtls13::per_epoch_replay_windows_and_invalid_record_handling
-4.5.2-1a	SHOULD	both	Silently discard invalid records and keep the association.	open	dtls13::per_epoch_replay_windows_and_invalid_record_handling
-4.5.2-1b	MAY	both	Log an error for a discarded record.	na: no logging facility by design	
-4.5.2-1c	MUST	both	Any alert sent for an invalid record is fatal.	open	dtls13::per_epoch_replay_windows_and_invalid_record_handling
-4.5.2-1d	NOT RECOMMENDED	both	Do not alert on invalid records over UDP.	open	dtls13::per_epoch_replay_windows_and_invalid_record_handling
-4.5.3-1a	SHOULD NOT	both	Do not protect more records with one key than the AEAD limit allows.	open	dtls13::aead_usage_limits_and_forgery_counters
-4.5.3-1b	SHOULD	both	Start a key update before the limit.	open	dtls13::aead_usage_limits_and_forgery_counters
-4.5.3-4a	MUST	both	Count the received records that fail authentication under each key.	open	dtls13::aead_usage_limits_and_forgery_counters
-4.5.3-4b	SHOULD	both	Close the connection when the failure count passes the AEAD's limit.	open	dtls13::aead_usage_limits_and_forgery_counters
-4.5.3-4c	SHOULD	both	Ask for a key update (update_requested) before that limit.	open	dtls13::aead_usage_limits_and_forgery_counters
-4.5.3-6a	MUST NOT	both	Do not use TLS_AES_128_CCM_8_SHA256 without extra forgery safeguards.	na: no CCM suite is built (docs/notes/record.md)	
-4.5.3-6b	MUST	both	If CCM_8 is used, set usage limits that fit the safeguards in place.	na: no CCM suite is built	
-4.5.3-7	MUST	both	A suite specified for DTLS defines its AEAD usage limits.	na: binds authors of suite specifications	
-5-4a	MUST NOT	server	Do not echo the client's legacy_session_id (no compatibility mode; erratum 8066 adds that the echo field is empty).	open	dtls13::client_and_server_handshake_engines_over_datagrams
-5-4b	MUST NOT	both	Send no ChangeCipherSpec records.	open	dtls13::client_and_server_handshake_engines_over_datagrams
-5.1-3a	MAY	server	Answer a ClientHello with a HelloRetryRequest carrying a stateless cookie extension.	open	dtls13::cookie_exchange_through_hello_retry_request_and_the_client_hello_fields
-5.1-3b	MUST	client	Send a new ClientHello with the cookie added as an extension.	open	dtls13::cookie_exchange_through_hello_retry_request_and_the_client_hello_fields
-5.1-7	MUST	client	The initial ClientHello has a zero-length legacy_cookie and no cookie extension.	open	dtls13::cookie_exchange_through_hello_retry_request_and_the_client_hello_fields
-5.1-8	MUST	client	Answer a HelloRetryRequest with a new ClientHello built as in TLS 1.3.	open	dtls13::cookie_exchange_through_hello_retry_request_and_the_client_hello_fields
-5.1-12	RECOMMENDED	server	Rotate cookie secrets with overlapping lifetimes (the DTLS 1.2 cookie module already keeps the current and previous secret).	partial	dtls_cookie::cookie_time_bucket_and_secret_rotation
-5.1-14a	SHOULD	server	Run a cookie exchange for each new handshake, and by default.	open	dtls13::cookie_exchange_through_hello_retry_request_and_the_client_hello_fields
-5.1-14b	MAY	server	Skip it where amplification is no problem, on resumption or PSK with a known address.	open	dtls13::cookie_exchange_through_hello_retry_request_and_the_client_hello_fields
-5.1-14c	SHOULD	server	Send no more than three times what the client sent before its address is validated.	open	dtls13::cookie_exchange_through_hello_retry_request_and_the_client_hello_fields
-5.1-14d	MUST	client	Be prepared for a cookie exchange in every handshake.	open	dtls13::cookie_exchange_through_hello_retry_request_and_the_client_hello_fields
-5.1-15	MUST	server	A ClientHello with an invalid cookie ends the handshake with illegal_parameter (DTLS 1.2 treats it as no cookie).	open	dtls13::cookie_exchange_through_hello_retry_request_and_the_client_hello_fields
-5.1-16	MUST	client	A second HelloRetryRequest in one connection ends the handshake with unexpected_message.	open	dtls13::cookie_exchange_through_hello_retry_request_and_the_client_hello_fields
-5.1-17	SHOULD	client	Offer connection_id even when not wanting one, unless a profile says otherwise.	open	dtls13::connection_ids_negotiation_new_connection_id_and_request_connection_id
-5.2-7a	MUST	both	Discard a handshake message below next_receive_seq.	partial	dtls_frag::delivery_waits_for_next_receive_seq
-5.2-7b	SHOULD	both	Queue a message ahead of next_receive_seq.	partial	dtls_frag::delivery_waits_for_next_receive_seq
-5.2-7c	MAY	both	Discard a message that is ahead.	partial	dtls_frag::memory_caps
-5.2-8a	MUST NOT	both	Do not use HelloVerifyRequest for the return-routability check in DTLS 1.3.	open	dtls13::cookie_exchange_through_hello_retry_request_and_the_client_hello_fields
-5.2-8b	MUST	client	A client that supports both DTLS 1.2 and 1.3 must be ready to talk to a DTLS 1.2 server.	open	dtls13::client_and_server_handshake_engines_over_datagrams
-5.3-3a	MUST	client	legacy_version in the ClientHello is {254,253}; supported_versions carries 0xfefc for DTLS 1.3.	open	dtls13::cookie_exchange_through_hello_retry_request_and_the_client_hello_fields
-5.3-3b	SHOULD	client	Use a cached pre-1.3 session id in legacy_session_id (errata 8067), otherwise a zero-length vector (MUST).	open	dtls13::cookie_exchange_through_hello_retry_request_and_the_client_hello_fields
-5.3-3c	MUST	client	A DTLS 1.3-only client sets legacy_cookie to zero length.	open	dtls13::cookie_exchange_through_hello_retry_request_and_the_client_hello_fields
-5.3-3d	MUST	server	A DTLS 1.3 ClientHello with a non-empty legacy_cookie ends the handshake with illegal_parameter.	open	dtls13::cookie_exchange_through_hello_retry_request_and_the_client_hello_fields
-5.5-2a	MUST NOT	both	Fragment ranges do not overlap.	partial	dtls_frag::fragments_fit_and_cover_for_every_size
-5.5-2b	MUST	both	Each fragment placed in a record is delivered in one datagram.	partial	dtls_frag::fragments_fit_and_cover_for_every_size
-5.5-3	MUST	both	Process fragments of the next expected message; the transcript holds whole TLS handshake messages without message_seq and the fragment fields (unlike DTLS 1.2, whose hash keeps them).	open	dtls13::handshake_header_fragmentation_and_the_transcript_without_dtls_fields
-5.5-4a	MUST	both	Handle overlapping fragment ranges.	partial	dtls_frag::overlapping_fragments_with_identical_bytes_are_accepted
-5.5-4b	MUST NOT	both	Never change handshake message bytes on retransmission.	partial	dtls_frag::flight_buffer_keeps_fragments_for_retransmission
-5.5-4c	MAY	both	Check that retransmitted bytes are identical.	partial	dtls_frag::conflicting_overlap_is_refused_and_changes_nothing
-5.5-4d	SHOULD	both	Abort with illegal_parameter if a byte changes.	open	dtls13::handshake_header_fragmentation_and_the_transcript_without_dtls_fields
-5.6-1	SHOULD NOT	server	Do not accept epoch-1 records indefinitely once epoch-3 records can be processed.	na: 0-RTT is never offered or accepted (D5)	
-5.8.1-5	SHOULD	both	On retransmission leave out messages or fragments the peer has acknowledged.	open	dtls13::ack_message_flights_and_the_retransmission_state_machine
-5.8.1-9	MUST	server	For at least twice the MSL in FINISHED, answer a retransmitted client final flight with a retransmitted ACK.	open	dtls13::ack_message_flights_and_the_retransmission_state_machine
-5.8.1-10a	MUST	both	Discard or buffer epoch-3-and-later application data until the peer's Finished has arrived.	open	dtls13::client_and_server_handshake_engines_over_datagrams
-5.8.1-10b	MAY	both	Take such early data as evidence of loss and retransmit the final flight at once.	open	dtls13::client_and_server_handshake_engines_over_datagrams
-5.8.2-2	SHOULD	both	Initial timer 1000 ms, doubled at each retransmission, up to at least 60 s (the DTLS 1.2 timer component does this).	partial	dtls_timer::backoff_is_1_2_4_and_capped
-5.8.2-3	MAY	both	A deployment profile may choose other timeouts (IoT, 400 ms for DTLS-SRTP).	open	dtls13::ack_message_flights_and_the_retransmission_state_machine
-5.8.2-4	SHOULD	both	Use 1.5 times an externally known RTT as the retransmit timer.	open	dtls13::ack_message_flights_and_the_retransmission_state_machine
-5.8.2-5a	SHOULD	both	Keep the timer until a message is acknowledged without retransmission, then set it to 1.5 times the measured RTT.	open	dtls13::ack_message_flights_and_the_retransmission_state_machine
-5.8.2-5b	MAY	both	Reset the timer to its initial value after a long idle time.	open	dtls13::ack_message_flights_and_the_retransmission_state_machine
-5.8.3-2	SHOULD NOT	both	Do not send more than 10 records in one transmission.	open	dtls13::ack_message_flights_and_the_retransmission_state_machine
-5.8.4-4a	MAY	server	Send several NewSessionTicket or CertificateRequest messages without waiting for acknowledgement.	open	dtls13::post_handshake_messages_and_their_per_category_state_machines
-5.8.4-4b	MUST NOT	both	Do not send a KeyUpdate, NewConnectionId or RequestConnectionId while an earlier one of the same type is unacknowledged.	open	dtls13::post_handshake_messages_and_their_per_category_state_machines
-5.9-1	SHALL	both	The HKDF-Expand-Label prefix is "dtls13" (no trailing space) in DTLS 1.3.	partial	hkdf::expand_label_encoding_and_limits
-5.10-1a	SHOULD	both	Generate a new alert if the offending record is received again.	open	dtls13::alerts_closure_and_new_associations
-5.10-1b	SHOULD	both	Detect a peer that persistently sends bad messages and end the local state.	open	dtls13::alerts_closure_and_new_associations
-5.10-1c	SHOULD NOT	both	Do not depend on receiving alerts to learn of errors or closure.	open	dtls13::alerts_closure_and_new_associations
-5.10-2	MUST	both	Ignore data with an epoch and sequence number after a valid closure alert.	open	dtls13::alerts_closure_and_new_associations
-5.11-1a	SHOULD	server	On an epoch-0 ClientHello for a known address and port, proceed with a new handshake.	open	dtls13::alerts_closure_and_new_associations
-5.11-1b	MUST NOT	server	Do not destroy the existing association until the newcomer shows reachability (cookie exchange or verified Finished).	open	dtls13::alerts_closure_and_new_associations
-5.11-1c	MUST	server	Abandon the old association after the newcomer's Finished verifies.	open	dtls13::alerts_closure_and_new_associations
-6.1-4	SHOULD	both	Treat a record whose epoch has no cipher state as a failed deprotection.	open	dtls13::epoch_counter_and_record_number_reconstruction
-6.1-5	MUST	both	Terminate the connection if the epoch would wrap.	open	dtls13::epoch_counter_and_record_number_reconstruction
-7-4	MUST NOT	both	Do not acknowledge handshake records that were not processed or buffered (including messages discarded as not next).	open	dtls13::ack_message_flights_and_the_retransmission_state_machine
-7-6a	SHOULD	both	Acknowledge each received and processed post-handshake record once.	open	dtls13::ack_message_flights_and_the_retransmission_state_machine
-7-6b	MAY	both	One ACK may cover more than one flight.	open	dtls13::ack_message_flights_and_the_retransmission_state_machine
-7-7a	MUST	both	During the handshake send an ACK in an epoch at least that of the record acknowledged (erratum 8107 refines epoch 1).	open	dtls13::ack_message_flights_and_the_retransmission_state_machine
-7-7b	SHOULD	both	Use the highest current sending epoch.	open	dtls13::ack_message_flights_and_the_retransmission_state_machine
-7-7c	MUST	both	After the handshake use the highest available sending epoch.	open	dtls13::ack_message_flights_and_the_retransmission_state_machine
-7.1-1	SHOULD	both	Send an ACK when a disruption in the incoming flight is detected (RECOMMENDED on two stated occasions).	open	dtls13::ack_message_flights_and_the_retransmission_state_machine
-7.1-3	MUST	both	Acknowledge every flight not implicitly acknowledged by the next flight.	open	dtls13::ack_message_flights_and_the_retransmission_state_machine
-7.1-5a	SHOULD NOT	both	Send no ACK for an implicitly acknowledged flight unless the response cannot be generated at once.	open	dtls13::ack_message_flights_and_the_retransmission_state_machine
-7.1-5b	MUST	both	Acknowledge all other flights.	open	dtls13::ack_message_flights_and_the_retransmission_state_machine
-7.1-5c	MAY	both	Send explicit ACKs even for flights that will be acknowledged implicitly.	open	dtls13::ack_message_flights_and_the_retransmission_state_machine
-7.1-5d	SHOULD	both	Put as many received record numbers into an ACK as fit, favouring unacknowledged ones.	open	dtls13::ack_message_flights_and_the_retransmission_state_machine
-7.1-7	MUST NOT	both	No ACK for records of any type but handshake, nor for records that cannot be deprotected.	open	dtls13::ack_message_flights_and_the_retransmission_state_machine
-7.2-1a	SHOULD	both	On an ACK record what was received and leave it out of later retransmissions; retransmit what is still unacknowledged.	open	dtls13::ack_message_flights_and_the_retransmission_state_machine
-7.2-1b	MUST	both	When every message of a flight is acknowledged, cancel all its retransmissions.	open	dtls13::ack_message_flights_and_the_retransmission_state_machine
-7.2-1c	MUST	both	A record in any ACK counts as acknowledged.	open	dtls13::ack_message_flights_and_the_retransmission_state_machine
-7.2-1d	MUST	both	Any record responding to a flight acknowledges the whole flight implicitly.	open	dtls13::ack_message_flights_and_the_retransmission_state_machine
-8-1a	MUST	both	Acknowledge every KeyUpdate.	open	dtls13::key_update_with_acknowledgement_and_epoch_switch
-8-1b	MUST NOT	both	Send no record under the new keys and no new KeyUpdate until the previous KeyUpdate is acknowledged (erratum 8047 tightens this).	open	dtls13::key_update_with_acknowledgement_and_epoch_switch
-8-2a	SHOULD	both	Process a record of an older epoch, found by the epoch rules of section 4.2.2.	open	dtls13::key_update_with_acknowledgement_and_epoch_switch
-8-2b	MAY	both	Discard such out-of-epoch records.	open	dtls13::key_update_with_acknowledgement_and_epoch_switch
-8-3	MUST	both	Keep the pre-update receive keys until a record under the new keys has decrypted.	open	dtls13::key_update_with_acknowledgement_and_epoch_switch
-8-6a	MUST NOT	both	A sender never lets its epoch exceed 2^48-1.	open	dtls13::key_update_with_acknowledgement_and_epoch_switch
-8-6b	MUST NOT	both	A receiver does not enforce that limit.	open	dtls13::key_update_with_acknowledgement_and_epoch_switch
-8-6c	SHOULD	both	Ignore update_requested rather than send a KeyUpdate that would pass the limit.	open	dtls13::key_update_with_acknowledgement_and_epoch_switch
-9-3a	MUST	both	A NewConnectionId with cid_immediate has one of its CIDs used at once for all later records.	open	dtls13::connection_ids_negotiation_new_connection_id_and_request_connection_id
-9-3b	MAY	both	With cid_spare an existing or new CID may be used.	open	dtls13::connection_ids_negotiation_new_connection_id_and_request_connection_id
-9-4a	SHOULD	both	Use the CIDs the peer supplied in the order given.	open	dtls13::connection_ids_negotiation_new_connection_id_and_request_connection_id
-9-4b	MAY	both	Discard spare CIDs beyond what is wanted.	open	dtls13::connection_ids_negotiation_new_connection_id_and_request_connection_id
-9-4c	MUST NOT	both	Have no more than one NewConnectionId outstanding.	open	dtls13::connection_ids_negotiation_new_connection_id_and_request_connection_id
-9-5a	MUST NOT	both	Send no NewConnectionId when connection_id was not negotiated or an empty CID is to be received.	open	dtls13::connection_ids_negotiation_new_connection_id_and_request_connection_id
-9-5b	MUST NOT	both	Send no RequestConnectionId when sending an empty CID.	open	dtls13::connection_ids_negotiation_new_connection_id_and_request_connection_id
-9-5c	MUST	both	End the connection with unexpected_message when a peer breaks those rules.	open	dtls13::connection_ids_negotiation_new_connection_id_and_request_connection_id
-9-6	SHOULD	both	Use a new CID when sending on a new path, and request new CIDs ahead of path changes.	open	dtls13::connection_ids_negotiation_new_connection_id_and_request_connection_id
-9-9a	SHOULD	both	Answer RequestConnectionId with a NewConnectionId (cid_spare, num_cids CIDs) as soon as possible.	open	dtls13::connection_ids_negotiation_new_connection_id_and_request_connection_id
-9-9b	MUST NOT	both	Send no RequestConnectionId while an earlier request is unfulfilled.	open	dtls13::connection_ids_negotiation_new_connection_id_and_request_connection_id
-9-9c	MAY	both	Answer an excessive request with fewer CIDs, or none.	open	dtls13::connection_ids_negotiation_new_connection_id_and_request_connection_id
-9-9d	MAY	both	Answer an excessive number of requests by ending the connection with too_many_cids_requested (52).	open	dtls13::connection_ids_negotiation_new_connection_id_and_request_connection_id
-9-10a	MUST NOT	both	Send neither message when no CID was negotiated.	open	dtls13::connection_ids_negotiation_new_connection_id_and_request_connection_id
-9-10b	MUST	both	Abort with unexpected_message when either arrives with no CID negotiated.	open	dtls13::connection_ids_negotiation_new_connection_id_and_request_connection_id
-9.1-4	MUST	both	With no CID negotiated, reject any record that carries a CID.	open	dtls13::connection_ids_negotiation_new_connection_id_and_request_connection_id
-11-2a	SHOULD	server	Use the cookie exchange unless amplification is no threat.	open	dtls13::cookie_exchange_through_hello_retry_request_and_the_client_hello_fields
-11-2b	MUST	client	Be prepared for a cookie exchange with every handshake.	open	dtls13::cookie_exchange_through_hello_retry_request_and_the_client_hello_fields
-11-4a	MUST	server	The cookie depends on the client's address.	open	dtls13::cookie_exchange_through_hello_retry_request_and_the_client_hello_fields
-11-4b	MUST NOT	server	No one but the issuer can make a cookie it accepts (an integrity check under a secret key); cookie work is bounded for unauthenticated senders.	partial	dtls_cookie::stateless_cookie_covers_the_required_fields
-11-5	SHOULD	server	Build the cookie so that knowing it does not reveal the ClientHello contents (Encrypted Client Hello).	open	dtls13::cookie_exchange_through_hello_retry_request_and_the_client_hello_fields
-11-7	MUST NOT	both	Do not change the address sent to on packets from a different address without a reachability test.	open	dtls13::connection_ids_negotiation_new_connection_id_and_request_connection_id
-11-9	SHOULD NOT	both	Do not end the connection on an invalid record.	open	dtls13::per_epoch_replay_windows_and_invalid_record_handling
-11-13	SHOULD	both	Use fresh CIDs when local addresses or ports change.	open	dtls13::connection_ids_negotiation_new_connection_id_and_request_connection_id
-14-5	MUST	both	A suite specified for DTLS defines AEAD usage limits (RFC 9147 section 4.5.3).	na: binds authors of suite specifications	
-U9853-3-1a	MUST	client	RFC 9853 (updates RFC 9147): a client that offers the rrc extension (type 61, empty) also offers connection_id; a server answers rrc only if the client offered both.	open	dtls13::return_routability_check_of_rfc_9853
-U9853-3-1b	MUST NOT	both	Do not use RRC unless both sides exchanged rrc.	open	dtls13::return_routability_check_of_rfc_9853
-U9853-3.1-1	SHOULD	both	On a CID record from a new source address, run the return routability check unless the application validates the address.	open	dtls13::return_routability_check_of_rfc_9853
-U9853-4-4	MUST	both	A return_routability_check message is authenticated and encrypted under the current security context.	open	dtls13::return_routability_check_of_rfc_9853
-U9853-4-6	MUST	both	Parse the three RRC message types and ignore unknown msg_type values.	open	dtls13::return_routability_check_of_rfc_9853
-U9853-5-1	MUST	both	After seeing an address change, stop sending buffered application data to it or stay within the anti-amplification limit, then start the check.	open	dtls13::return_routability_check_of_rfc_9853
-U9853-5.2-2	MUST	both	Respond to path_challenge with path_response (preferred path) or path_drop; the initiator acts on the answer and on timer expiry as section 5.2 lists.	open	dtls13::return_routability_check_of_rfc_9853
-U9853-5.3-1	MUST	both	Each path_challenge carries random data (retransmissions are paced and go in separate packets).	open	dtls13::return_routability_check_of_rfc_9853
-U9853-5.4-1	MUST	both	The responder answers each valid challenge exactly once, at once, to the address it came from; the initiator silently discards invalid answers.	open	dtls13::return_routability_check_of_rfc_9853
-U9853-5.5-2	SHOULD	both	Timer T is 3 times the active path RTT when known, else 1 second.	open	dtls13::return_routability_check_of_rfc_9853
-U9853-9-1	SHOULD	both	On DTLS 1.3 avoid using one CID on several paths.	open	dtls13::return_routability_check_of_rfc_9853
+id	level	role	requirement	status	test	note
+4-2	MUST NOT	both	A plaintext record's 48-bit sequence number may not exceed 2^48-1 (the upper 16 bits of the 64-bit number are zero).	open	dtls13::epoch_counter_and_record_number_reconstruction	
+4-6a	MUST	both	legacy_record_version is {254,253} on every record except an initial ClientHello, which may carry {254,255}.	open	dtls13::unified_header_and_plaintext_record_codec	
+4-6b	MUST	both	legacy_record_version is ignored for all purposes.	open	dtls13::unified_header_and_plaintext_record_codec	
+4-8a	MAY	both	Mix 8-bit and 16-bit sequence numbers (S bit) on one connection.	open	dtls13::unified_header_and_plaintext_record_codec	
+4-12a	MAY	both	Omit the length field (clear L) so the record takes the rest of the datagram.	open	dtls13::unified_header_and_plaintext_record_codec	
+4-12b	MUST	both	Omit the length only on the last record of a datagram.	open	dtls13::unified_header_and_plaintext_record_codec	
+4-13a	MUST	both	With a negotiated CID, put it in every datagram.	open	dtls13::connection_ids_negotiation_new_connection_id_and_request_connection_id	
+4-13b	MUST NOT	both	Never mix records of several associations in one datagram.	open	dtls13::connection_ids_negotiation_new_connection_id_and_request_connection_id	
+4-13c	MUST	both	Discard the rest of a datagram when a later record's CID names another association.	open	dtls13::connection_ids_negotiation_new_connection_id_and_request_connection_id	
+4.1-2a	MUST	both	First octet alert(21), handshake(22) or ack(26): read the record as DTLSPlaintext.	open	dtls13::datagram_demultiplexing_by_first_octet	
+4.1-2b	MUST	both	Any other first octet whose top three bits are 001: process as DTLSCiphertext.	open	dtls13::datagram_demultiplexing_by_first_octet	
+4.1-2c	MUST	both	Anything else is rejected as a record that failed deprotection.	open	dtls13::datagram_demultiplexing_by_first_octet	
+4.2.1-1a	SHOULD	both	Discard records of earlier epochs.	open	dtls13::epoch_counter_and_record_number_reconstruction	
+4.2.1-1b	MAY	both	Keep earlier-epoch keys up to the MSL for reordering.	open	dtls13::epoch_counter_and_record_number_reconstruction	
+4.2.1-2a	MAY	both	Buffer or discard records of a new epoch that arrive before the handshake completes.	open	dtls13::epoch_counter_and_record_number_reconstruction	
+4.2.1-2b	SHOULD	both	Buffer them over a reliable transport.	na		datagram transports only
+4.2.1-3	MUST	both	Send a retransmission with the same epoch and keys as the original.	open	dtls13::ack_message_flights_and_the_retransmission_state_machine	
+4.2.1-4	MUST	both	Abandon the association or rekey before the sequence number wraps.	open	dtls13::epoch_counter_and_record_number_reconstruction	
+4.2.1-5	MUST NOT	both	Never let the epoch wrap; terminate the association and start a new one.	open	dtls13::epoch_counter_and_record_number_reconstruction	
+4.2.2-1	RECOMMENDED	both	Rebuild the full epoch and sequence number with the algorithm of section 4.2.2.	open	dtls13::epoch_counter_and_record_number_reconstruction	
+4.2.2-2	SHOULD	both	If the epoch bits match the current epoch, take the full number numerically closest to one above the highest deprotected number.	open	dtls13::epoch_counter_and_record_number_reconstruction	
+4.2.2-3	SHOULD	both	After the handshake, a mismatching epoch maps to the most recent past epoch with the same low bits, then the number is rebuilt for it.	open	dtls13::epoch_counter_and_record_number_reconstruction	
+4.2.3-10a	MUST	both	Reject a ciphertext shorter than 16 octets as a failed deprotection.	open	dtls13::record_number_encryption_with_aes_and_chacha20	
+4.2.3-10b	MUST	both	Pad a short plaintext so the ciphertext reaches the length the mask needs.	open	dtls13::record_number_encryption_with_aes_and_chacha20	
+4.2.3-11	MUST	both	A future suite not based on AES or ChaCha20 defines its own record-number encryption.	na		binds authors of future suites
+4.3-1a	MUST	both	Each record fits in one datagram.	open	dtls13::path_mtu_record_size_and_the_retransmission_back_off	
+4.3-1b	SHOULD	both	Size records to the PMTU estimate.	open	dtls13::path_mtu_record_size_and_the_retransmission_back_off	
+4.3-2a	MUST	both	The first octet of a datagram begins a record.	open	dtls13::unified_header_and_plaintext_record_codec	
+4.3-2b	MUST NOT	both	A record may not span datagrams.	open	dtls13::unified_header_and_plaintext_record_codec	
+4.4-3	SHOULD	both	Behave as the PMTU rules of section 4.4 describe (umbrella of the rows below).	open	dtls13::path_mtu_record_size_and_the_retransmission_back_off	
+4.4-5a	SHOULD	both	Let the upper layer obtain the PMTU estimate (UDP, DCCP).	open	dtls13::path_mtu_record_size_and_the_retransmission_back_off	
+4.4-5b	MUST NOT	both	Over TCP or SCTP never write a record larger than 2^14 octets.	na		datagram transports only
+4.4-6	SHOULD	both	Let the upper layer discover the record expansion, or report the PMTU less the expansion.	open	dtls13::path_mtu_record_size_and_the_retransmission_back_off	
+4.4-7	SHOULD	both	Ignore ICMP messages that claim a PMTU below 576 (IPv4) or 1280 (IPv6).	na		the crate sees no ICMP; the caller owns the socket
+4.4-8	MUST	both	Tell the upper layer when the transport says the PMTU was exceeded.	na		the crate sees no ICMP; the caller owns the socket
+4.4-9	SHOULD NOT	both	Do not interfere with the upper layer's PMTU discovery.	na		sans-I/O
+4.4-10	SHOULD	both	Let the upper layer set the DF bit or prohibit local fragmentation; honor a probing request.	na		sans-I/O, the caller owns the socket
+4.4-11	SHOULD	both	Handshake PMTU handling prefers quick completion (umbrella of 4.4-12).	open	dtls13::path_mtu_record_size_and_the_retransmission_back_off	
+4.4-12a	SHOULD	both	When a message is too big, fragment it at once.	open	dtls13::path_mtu_record_size_and_the_retransmission_back_off	
+4.4-12b	SHOULD	both	After repeated unanswered retransmissions with unknown PMTU, retransmit with a smaller record size.	open	dtls13::path_mtu_record_size_and_the_retransmission_back_off	
+4.5.1-1	SHOULD	both	Check record numbers with a sliding window, one window per epoch.	open	dtls13::per_epoch_replay_windows_and_invalid_record_handling	
+4.5.1-2a	MUST	both	Start each epoch's counter at zero and reject a duplicate of any record number received in that epoch.	open	dtls13::per_epoch_replay_windows_and_invalid_record_handling	
+4.5.1-2b	SHOULD	both	Run the duplicate check after deprotection so the discard is no timing channel.	open	dtls13::per_epoch_replay_windows_and_invalid_record_handling	
+4.5.1-3	SHOULD	both	Pick a window large enough for the plausible reordering.	open	dtls13::per_epoch_replay_windows_and_invalid_record_handling	
+4.5.1-5	MUST NOT	both	Do not move the window for a record until it has deprotected successfully.	open	dtls13::per_epoch_replay_windows_and_invalid_record_handling	
+4.5.2-1a	SHOULD	both	Silently discard invalid records and keep the association.	open	dtls13::per_epoch_replay_windows_and_invalid_record_handling	
+4.5.2-1b	MAY	both	Log an error for a discarded record.	na		no logging facility by design
+4.5.2-1c	MUST	both	Any alert sent for an invalid record is fatal.	open	dtls13::per_epoch_replay_windows_and_invalid_record_handling	
+4.5.2-1d	NOT RECOMMENDED	both	Do not alert on invalid records over UDP.	open	dtls13::per_epoch_replay_windows_and_invalid_record_handling	
+4.5.3-1a	SHOULD NOT	both	Do not protect more records with one key than the AEAD limit allows.	open	dtls13::aead_usage_limits_and_forgery_counters	
+4.5.3-1b	SHOULD	both	Start a key update before the limit.	open	dtls13::aead_usage_limits_and_forgery_counters	
+4.5.3-4a	MUST	both	Count the received records that fail authentication under each key.	open	dtls13::aead_usage_limits_and_forgery_counters	
+4.5.3-4b	SHOULD	both	Close the connection when the failure count passes the AEAD's limit.	open	dtls13::aead_usage_limits_and_forgery_counters	
+4.5.3-4c	SHOULD	both	Ask for a key update (update_requested) before that limit.	open	dtls13::aead_usage_limits_and_forgery_counters	
+4.5.3-6a	MUST NOT	both	Do not use TLS_AES_128_CCM_8_SHA256 without extra forgery safeguards.	na		no CCM suite is built (docs/notes/record.md)
+4.5.3-6b	MUST	both	If CCM_8 is used, set usage limits that fit the safeguards in place.	na		no CCM suite is built
+4.5.3-7	MUST	both	A suite specified for DTLS defines its AEAD usage limits.	na		binds authors of suite specifications
+5-4a	MUST NOT	server	Do not echo the client's legacy_session_id (no compatibility mode; erratum 8066 adds that the echo field is empty).	open	dtls13::client_and_server_handshake_engines_over_datagrams	
+5-4b	MUST NOT	both	Send no ChangeCipherSpec records.	open	dtls13::client_and_server_handshake_engines_over_datagrams	
+5.1-3a	MAY	server	Answer a ClientHello with a HelloRetryRequest carrying a stateless cookie extension.	open	dtls13::cookie_exchange_through_hello_retry_request_and_the_client_hello_fields	
+5.1-3b	MUST	client	Send a new ClientHello with the cookie added as an extension.	open	dtls13::cookie_exchange_through_hello_retry_request_and_the_client_hello_fields	
+5.1-7	MUST	client	The initial ClientHello has a zero-length legacy_cookie and no cookie extension.	open	dtls13::cookie_exchange_through_hello_retry_request_and_the_client_hello_fields	
+5.1-8	MUST	client	Answer a HelloRetryRequest with a new ClientHello built as in TLS 1.3.	open	dtls13::cookie_exchange_through_hello_retry_request_and_the_client_hello_fields	
+5.1-12	RECOMMENDED	server	Rotate cookie secrets with overlapping lifetimes (the DTLS 1.2 cookie module already keeps the current and previous secret).	partial	dtls_cookie::cookie_time_bucket_and_secret_rotation	
+5.1-14a	SHOULD	server	Run a cookie exchange for each new handshake, and by default.	open	dtls13::cookie_exchange_through_hello_retry_request_and_the_client_hello_fields	
+5.1-14b	MAY	server	Skip it where amplification is no problem, on resumption or PSK with a known address.	open	dtls13::cookie_exchange_through_hello_retry_request_and_the_client_hello_fields	
+5.1-14c	SHOULD	server	Send no more than three times what the client sent before its address is validated.	open	dtls13::cookie_exchange_through_hello_retry_request_and_the_client_hello_fields	
+5.1-14d	MUST	client	Be prepared for a cookie exchange in every handshake.	open	dtls13::cookie_exchange_through_hello_retry_request_and_the_client_hello_fields	
+5.1-15	MUST	server	A ClientHello with an invalid cookie ends the handshake with illegal_parameter (DTLS 1.2 treats it as no cookie).	open	dtls13::cookie_exchange_through_hello_retry_request_and_the_client_hello_fields	
+5.1-16	MUST	client	A second HelloRetryRequest in one connection ends the handshake with unexpected_message.	open	dtls13::cookie_exchange_through_hello_retry_request_and_the_client_hello_fields	
+5.1-17	SHOULD	client	Offer connection_id even when not wanting one, unless a profile says otherwise.	open	dtls13::connection_ids_negotiation_new_connection_id_and_request_connection_id	
+5.2-7a	MUST	both	Discard a handshake message below next_receive_seq.	partial	dtls_frag::delivery_waits_for_next_receive_seq	
+5.2-7b	SHOULD	both	Queue a message ahead of next_receive_seq.	partial	dtls_frag::delivery_waits_for_next_receive_seq	
+5.2-7c	MAY	both	Discard a message that is ahead.	partial	dtls_frag::memory_caps	
+5.2-8a	MUST NOT	both	Do not use HelloVerifyRequest for the return-routability check in DTLS 1.3.	open	dtls13::cookie_exchange_through_hello_retry_request_and_the_client_hello_fields	
+5.2-8b	MUST	client	A client that supports both DTLS 1.2 and 1.3 must be ready to talk to a DTLS 1.2 server.	open	dtls13::client_and_server_handshake_engines_over_datagrams	
+5.3-3a	MUST	client	legacy_version in the ClientHello is {254,253}; supported_versions carries 0xfefc for DTLS 1.3.	open	dtls13::cookie_exchange_through_hello_retry_request_and_the_client_hello_fields	
+5.3-3b	SHOULD	client	Use a cached pre-1.3 session id in legacy_session_id (errata 8067), otherwise a zero-length vector (MUST).	open	dtls13::cookie_exchange_through_hello_retry_request_and_the_client_hello_fields	
+5.3-3c	MUST	client	A DTLS 1.3-only client sets legacy_cookie to zero length.	open	dtls13::cookie_exchange_through_hello_retry_request_and_the_client_hello_fields	
+5.3-3d	MUST	server	A DTLS 1.3 ClientHello with a non-empty legacy_cookie ends the handshake with illegal_parameter.	open	dtls13::cookie_exchange_through_hello_retry_request_and_the_client_hello_fields	
+5.5-2a	MUST NOT	both	Fragment ranges do not overlap.	partial	dtls_frag::fragments_fit_and_cover_for_every_size	
+5.5-2b	MUST	both	Each fragment placed in a record is delivered in one datagram.	partial	dtls_frag::fragments_fit_and_cover_for_every_size	
+5.5-3	MUST	both	Process fragments of the next expected message; the transcript holds whole TLS handshake messages without message_seq and the fragment fields (unlike DTLS 1.2, whose hash keeps them).	open	dtls13::handshake_header_fragmentation_and_the_transcript_without_dtls_fields	
+5.5-4a	MUST	both	Handle overlapping fragment ranges.	partial	dtls_frag::overlapping_fragments_with_identical_bytes_are_accepted	
+5.5-4b	MUST NOT	both	Never change handshake message bytes on retransmission.	partial	dtls_frag::flight_buffer_keeps_fragments_for_retransmission	
+5.5-4c	MAY	both	Check that retransmitted bytes are identical.	partial	dtls_frag::conflicting_overlap_is_refused_and_changes_nothing	
+5.5-4d	SHOULD	both	Abort with illegal_parameter if a byte changes.	open	dtls13::handshake_header_fragmentation_and_the_transcript_without_dtls_fields	
+5.6-1	SHOULD NOT	server	Do not accept epoch-1 records indefinitely once epoch-3 records can be processed.	na		0-RTT is never offered or accepted (D5)
+5.8.1-5	SHOULD	both	On retransmission leave out messages or fragments the peer has acknowledged.	open	dtls13::ack_message_flights_and_the_retransmission_state_machine	
+5.8.1-9	MUST	server	For at least twice the MSL in FINISHED, answer a retransmitted client final flight with a retransmitted ACK.	open	dtls13::ack_message_flights_and_the_retransmission_state_machine	
+5.8.1-10a	MUST	both	Discard or buffer epoch-3-and-later application data until the peer's Finished has arrived.	open	dtls13::client_and_server_handshake_engines_over_datagrams	
+5.8.1-10b	MAY	both	Take such early data as evidence of loss and retransmit the final flight at once.	open	dtls13::client_and_server_handshake_engines_over_datagrams	
+5.8.2-2	SHOULD	both	Initial timer 1000 ms, doubled at each retransmission, up to at least 60 s (the DTLS 1.2 timer component does this).	partial	dtls_timer::backoff_is_1_2_4_and_capped	
+5.8.2-3	MAY	both	A deployment profile may choose other timeouts (IoT, 400 ms for DTLS-SRTP).	open	dtls13::ack_message_flights_and_the_retransmission_state_machine	
+5.8.2-4	SHOULD	both	Use 1.5 times an externally known RTT as the retransmit timer.	open	dtls13::ack_message_flights_and_the_retransmission_state_machine	
+5.8.2-5a	SHOULD	both	Keep the timer until a message is acknowledged without retransmission, then set it to 1.5 times the measured RTT.	open	dtls13::ack_message_flights_and_the_retransmission_state_machine	
+5.8.2-5b	MAY	both	Reset the timer to its initial value after a long idle time.	open	dtls13::ack_message_flights_and_the_retransmission_state_machine	
+5.8.3-2	SHOULD NOT	both	Do not send more than 10 records in one transmission.	open	dtls13::ack_message_flights_and_the_retransmission_state_machine	
+5.8.4-4a	MAY	server	Send several NewSessionTicket or CertificateRequest messages without waiting for acknowledgement.	open	dtls13::post_handshake_messages_and_their_per_category_state_machines	
+5.8.4-4b	MUST NOT	both	Do not send a KeyUpdate, NewConnectionId or RequestConnectionId while an earlier one of the same type is unacknowledged.	open	dtls13::post_handshake_messages_and_their_per_category_state_machines	
+5.9-1	SHALL	both	The HKDF-Expand-Label prefix is "dtls13" (no trailing space) in DTLS 1.3.	partial	hkdf::expand_label_encoding_and_limits	
+5.10-1a	SHOULD	both	Generate a new alert if the offending record is received again.	open	dtls13::alerts_closure_and_new_associations	
+5.10-1b	SHOULD	both	Detect a peer that persistently sends bad messages and end the local state.	open	dtls13::alerts_closure_and_new_associations	
+5.10-1c	SHOULD NOT	both	Do not depend on receiving alerts to learn of errors or closure.	open	dtls13::alerts_closure_and_new_associations	
+5.10-2	MUST	both	Ignore data with an epoch and sequence number after a valid closure alert.	open	dtls13::alerts_closure_and_new_associations	
+5.11-1a	SHOULD	server	On an epoch-0 ClientHello for a known address and port, proceed with a new handshake.	open	dtls13::alerts_closure_and_new_associations	
+5.11-1b	MUST NOT	server	Do not destroy the existing association until the newcomer shows reachability (cookie exchange or verified Finished).	open	dtls13::alerts_closure_and_new_associations	
+5.11-1c	MUST	server	Abandon the old association after the newcomer's Finished verifies.	open	dtls13::alerts_closure_and_new_associations	
+6.1-4	SHOULD	both	Treat a record whose epoch has no cipher state as a failed deprotection.	open	dtls13::epoch_counter_and_record_number_reconstruction	
+6.1-5	MUST	both	Terminate the connection if the epoch would wrap.	open	dtls13::epoch_counter_and_record_number_reconstruction	
+7-4	MUST NOT	both	Do not acknowledge handshake records that were not processed or buffered (including messages discarded as not next).	open	dtls13::ack_message_flights_and_the_retransmission_state_machine	
+7-6a	SHOULD	both	Acknowledge each received and processed post-handshake record once.	open	dtls13::ack_message_flights_and_the_retransmission_state_machine	
+7-6b	MAY	both	One ACK may cover more than one flight.	open	dtls13::ack_message_flights_and_the_retransmission_state_machine	
+7-7a	MUST	both	During the handshake send an ACK in an epoch at least that of the record acknowledged (erratum 8107 refines epoch 1).	open	dtls13::ack_message_flights_and_the_retransmission_state_machine	
+7-7b	SHOULD	both	Use the highest current sending epoch.	open	dtls13::ack_message_flights_and_the_retransmission_state_machine	
+7-7c	MUST	both	After the handshake use the highest available sending epoch.	open	dtls13::ack_message_flights_and_the_retransmission_state_machine	
+7.1-1	SHOULD	both	Send an ACK when a disruption in the incoming flight is detected (RECOMMENDED on two stated occasions).	open	dtls13::ack_message_flights_and_the_retransmission_state_machine	
+7.1-3	MUST	both	Acknowledge every flight not implicitly acknowledged by the next flight.	open	dtls13::ack_message_flights_and_the_retransmission_state_machine	
+7.1-5a	SHOULD NOT	both	Send no ACK for an implicitly acknowledged flight unless the response cannot be generated at once.	open	dtls13::ack_message_flights_and_the_retransmission_state_machine	
+7.1-5b	MUST	both	Acknowledge all other flights.	open	dtls13::ack_message_flights_and_the_retransmission_state_machine	
+7.1-5c	MAY	both	Send explicit ACKs even for flights that will be acknowledged implicitly.	open	dtls13::ack_message_flights_and_the_retransmission_state_machine	
+7.1-5d	SHOULD	both	Put as many received record numbers into an ACK as fit, favouring unacknowledged ones.	open	dtls13::ack_message_flights_and_the_retransmission_state_machine	
+7.1-7	MUST NOT	both	No ACK for records of any type but handshake, nor for records that cannot be deprotected.	open	dtls13::ack_message_flights_and_the_retransmission_state_machine	
+7.2-1a	SHOULD	both	On an ACK record what was received and leave it out of later retransmissions; retransmit what is still unacknowledged.	open	dtls13::ack_message_flights_and_the_retransmission_state_machine	
+7.2-1b	MUST	both	When every message of a flight is acknowledged, cancel all its retransmissions.	open	dtls13::ack_message_flights_and_the_retransmission_state_machine	
+7.2-1c	MUST	both	A record in any ACK counts as acknowledged.	open	dtls13::ack_message_flights_and_the_retransmission_state_machine	
+7.2-1d	MUST	both	Any record responding to a flight acknowledges the whole flight implicitly.	open	dtls13::ack_message_flights_and_the_retransmission_state_machine	
+8-1a	MUST	both	Acknowledge every KeyUpdate.	open	dtls13::key_update_with_acknowledgement_and_epoch_switch	
+8-1b	MUST NOT	both	Send no record under the new keys and no new KeyUpdate until the previous KeyUpdate is acknowledged (erratum 8047 tightens this).	open	dtls13::key_update_with_acknowledgement_and_epoch_switch	
+8-2a	SHOULD	both	Process a record of an older epoch, found by the epoch rules of section 4.2.2.	open	dtls13::key_update_with_acknowledgement_and_epoch_switch	
+8-2b	MAY	both	Discard such out-of-epoch records.	open	dtls13::key_update_with_acknowledgement_and_epoch_switch	
+8-3	MUST	both	Keep the pre-update receive keys until a record under the new keys has decrypted.	open	dtls13::key_update_with_acknowledgement_and_epoch_switch	
+8-6a	MUST NOT	both	A sender never lets its epoch exceed 2^48-1.	open	dtls13::key_update_with_acknowledgement_and_epoch_switch	
+8-6b	MUST NOT	both	A receiver does not enforce that limit.	open	dtls13::key_update_with_acknowledgement_and_epoch_switch	
+8-6c	SHOULD	both	Ignore update_requested rather than send a KeyUpdate that would pass the limit.	open	dtls13::key_update_with_acknowledgement_and_epoch_switch	
+9-3a	MUST	both	A NewConnectionId with cid_immediate has one of its CIDs used at once for all later records.	open	dtls13::connection_ids_negotiation_new_connection_id_and_request_connection_id	
+9-3b	MAY	both	With cid_spare an existing or new CID may be used.	open	dtls13::connection_ids_negotiation_new_connection_id_and_request_connection_id	
+9-4a	SHOULD	both	Use the CIDs the peer supplied in the order given.	open	dtls13::connection_ids_negotiation_new_connection_id_and_request_connection_id	
+9-4b	MAY	both	Discard spare CIDs beyond what is wanted.	open	dtls13::connection_ids_negotiation_new_connection_id_and_request_connection_id	
+9-4c	MUST NOT	both	Have no more than one NewConnectionId outstanding.	open	dtls13::connection_ids_negotiation_new_connection_id_and_request_connection_id	
+9-5a	MUST NOT	both	Send no NewConnectionId when connection_id was not negotiated or an empty CID is to be received.	open	dtls13::connection_ids_negotiation_new_connection_id_and_request_connection_id	
+9-5b	MUST NOT	both	Send no RequestConnectionId when sending an empty CID.	open	dtls13::connection_ids_negotiation_new_connection_id_and_request_connection_id	
+9-5c	MUST	both	End the connection with unexpected_message when a peer breaks those rules.	open	dtls13::connection_ids_negotiation_new_connection_id_and_request_connection_id	
+9-6	SHOULD	both	Use a new CID when sending on a new path, and request new CIDs ahead of path changes.	open	dtls13::connection_ids_negotiation_new_connection_id_and_request_connection_id	
+9-9a	SHOULD	both	Answer RequestConnectionId with a NewConnectionId (cid_spare, num_cids CIDs) as soon as possible.	open	dtls13::connection_ids_negotiation_new_connection_id_and_request_connection_id	
+9-9b	MUST NOT	both	Send no RequestConnectionId while an earlier request is unfulfilled.	open	dtls13::connection_ids_negotiation_new_connection_id_and_request_connection_id	
+9-9c	MAY	both	Answer an excessive request with fewer CIDs, or none.	open	dtls13::connection_ids_negotiation_new_connection_id_and_request_connection_id	
+9-9d	MAY	both	Answer an excessive number of requests by ending the connection with too_many_cids_requested (52).	open	dtls13::connection_ids_negotiation_new_connection_id_and_request_connection_id	
+9-10a	MUST NOT	both	Send neither message when no CID was negotiated.	open	dtls13::connection_ids_negotiation_new_connection_id_and_request_connection_id	
+9-10b	MUST	both	Abort with unexpected_message when either arrives with no CID negotiated.	open	dtls13::connection_ids_negotiation_new_connection_id_and_request_connection_id	
+9.1-4	MUST	both	With no CID negotiated, reject any record that carries a CID.	open	dtls13::connection_ids_negotiation_new_connection_id_and_request_connection_id	
+11-2a	SHOULD	server	Use the cookie exchange unless amplification is no threat.	open	dtls13::cookie_exchange_through_hello_retry_request_and_the_client_hello_fields	
+11-2b	MUST	client	Be prepared for a cookie exchange with every handshake.	open	dtls13::cookie_exchange_through_hello_retry_request_and_the_client_hello_fields	
+11-4a	MUST	server	The cookie depends on the client's address.	open	dtls13::cookie_exchange_through_hello_retry_request_and_the_client_hello_fields	
+11-4b	MUST NOT	server	No one but the issuer can make a cookie it accepts (an integrity check under a secret key); cookie work is bounded for unauthenticated senders.	partial	dtls_cookie::stateless_cookie_covers_the_required_fields	
+11-5	SHOULD	server	Build the cookie so that knowing it does not reveal the ClientHello contents (Encrypted Client Hello).	open	dtls13::cookie_exchange_through_hello_retry_request_and_the_client_hello_fields	
+11-7	MUST NOT	both	Do not change the address sent to on packets from a different address without a reachability test.	open	dtls13::connection_ids_negotiation_new_connection_id_and_request_connection_id	
+11-9	SHOULD NOT	both	Do not end the connection on an invalid record.	open	dtls13::per_epoch_replay_windows_and_invalid_record_handling	
+11-13	SHOULD	both	Use fresh CIDs when local addresses or ports change.	open	dtls13::connection_ids_negotiation_new_connection_id_and_request_connection_id	
+14-5	MUST	both	A suite specified for DTLS defines AEAD usage limits (RFC 9147 section 4.5.3).	na		binds authors of suite specifications
+U9853-3-1a	MUST	client	RFC 9853 (updates RFC 9147): a client that offers the rrc extension (type 61, empty) also offers connection_id; a server answers rrc only if the client offered both.	open	dtls13::return_routability_check_of_rfc_9853	
+U9853-3-1b	MUST NOT	both	Do not use RRC unless both sides exchanged rrc.	open	dtls13::return_routability_check_of_rfc_9853	
+U9853-3.1-1	SHOULD	both	On a CID record from a new source address, run the return routability check unless the application validates the address.	open	dtls13::return_routability_check_of_rfc_9853	
+U9853-4-4	MUST	both	A return_routability_check message is authenticated and encrypted under the current security context.	open	dtls13::return_routability_check_of_rfc_9853	
+U9853-4-6	MUST	both	Parse the three RRC message types and ignore unknown msg_type values.	open	dtls13::return_routability_check_of_rfc_9853	
+U9853-5-1	MUST	both	After seeing an address change, stop sending buffered application data to it or stay within the anti-amplification limit, then start the check.	open	dtls13::return_routability_check_of_rfc_9853	
+U9853-5.2-2	MUST	both	Respond to path_challenge with path_response (preferred path) or path_drop; the initiator acts on the answer and on timer expiry as section 5.2 lists.	open	dtls13::return_routability_check_of_rfc_9853	
+U9853-5.3-1	MUST	both	Each path_challenge carries random data (retransmissions are paced and go in separate packets).	open	dtls13::return_routability_check_of_rfc_9853	
+U9853-5.4-1	MUST	both	The responder answers each valid challenge exactly once, at once, to the address it came from; the initiator silently discards invalid answers.	open	dtls13::return_routability_check_of_rfc_9853	
+U9853-5.5-2	SHOULD	both	Timer T is 3 times the active path RTT when known, else 1 second.	open	dtls13::return_routability_check_of_rfc_9853	
+U9853-9-1	SHOULD	both	On DTLS 1.3 avoid using one CID on several paths.	open	dtls13::return_routability_check_of_rfc_9853	
