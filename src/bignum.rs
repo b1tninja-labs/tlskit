@@ -12,10 +12,14 @@
 //!   memory addresses: fixed 4-bit windows over a trip count fixed by the *modulus* width, a table
 //!   select that reads and masks all 16 entries (so no address depends on a secret digit, though the
 //!   whole table is touched on every window), and a branch-free final subtraction in every Montgomery
-//!   product. It has not
-//!   been audited or measured on any hardware, the compiler is free to undo it, and the
-//!   `u128` multiply used for limb products is not guaranteed constant time on every target.
-//!   There is no base blinding (this crate has no randomness source).
+//!   product. The work done is the same for every exponent (a unit test counts the Montgomery products and
+//!   table selects for exponents of every weight and shape) and `tests/constant_time.rs` measures it, but
+//!   the compiler is free to undo it and the `u128` multiply used for limb products is not guaranteed
+//!   constant time on every target. There is no base blinding (this crate has no randomness source).
+//!   The *result* of [`Uint::mod_exp_secret`] is a trimmed [`Uint`]: building it branches on the number of
+//!   leading zero limbs of the result, so it must be public (a signature, a DH public value). A secret
+//!   result (an RSA decryption) is produced by the crate-private fixed-width path `rsa_private_block`
+//!   instead, which never builds a [`Uint`] (`docs/notes/secret-flow.md`, finding R2).
 //! * Everything else (`add`, `sub`, `mul`, `divrem`, `mod_inverse`, [`Uint::mod_exp`], comparison,
 //!   `Ord`, `PartialEq`) is variable time and must only be given public values. `mod_inverse` and
 //!   `divrem` in particular branch on their operands.
@@ -470,6 +474,12 @@ impl Uint {
     /// Montgomery multiplication; a zero digit multiplies by one, so every window does the same work. See
     /// the module documentation for what this does and does not promise.
     ///
+    /// The exponent may be secret; the **result must not be**: it is returned as a trimmed [`Uint`], and
+    /// trimming branches on the number of leading zero limbs of the result (about 2^-64 per limb for a
+    /// random residue, certain for a small one). Use it where the result is public. The fixed-width form
+    /// that keeps a secret result secret is crate-private (`rsa_private_block`, used by
+    /// [`crate::rsa::RsaPrivateKey::decrypt_pkcs1_v15_fixed`]).
+    ///
     /// `self` must already be reduced (`self < m`) and `exp` must have at most as many bits as
     /// `m`; neither is reduced here, because reducing a secret would branch on it.
     ///
@@ -588,6 +598,8 @@ const WINDOW: usize = 4;
 /// Writes entry `digit` of the flat 16-entry `table` into `out`, reading every entry and combining them with
 /// masks: the addresses touched do not depend on `digit`, and nothing branches on it.
 fn ct_select(table: &[u64], digit: u64, out: &mut [u64]) {
+    #[cfg(test)]
+    crate::mont::trace::event(9);
     let k = out.len();
     out.fill(0);
     for (i, entry) in (0u64..16).zip(table.chunks_exact(k)) {
@@ -706,6 +718,8 @@ impl Mont {
     /// are `k` limbs and `out` must not alias them; `scratch` is at least `3 k + 2` limbs and is clobbered, so
     /// no product allocates.
     fn mul(&self, a: &[u64], b: &[u64], out: &mut [u64], scratch: &mut [u64]) {
+        #[cfg(test)]
+        crate::mont::trace::event(7);
         let k = self.k;
         let (t, diff) = scratch[..2 * k + 2].split_at_mut(k + 2);
         t.fill(0);
@@ -751,6 +765,8 @@ impl Mont {
     /// one word-by-word reduction. Same contract as [`Mont::mul`]; `scratch` is at least `3 k + 2` limbs.
     #[allow(clippy::many_single_char_names)] // the algorithm's own notation
     fn sqr(&self, a: &[u64], out: &mut [u64], scratch: &mut [u64]) {
+        #[cfg(test)]
+        crate::mont::trace::event(8);
         let k = self.k;
         let (t, diff) = scratch[..=3 * k].split_at_mut(2 * k + 1);
         t.fill(0);
@@ -937,5 +953,56 @@ mod tests {
         let before = ct::observe::nonzero_drops();
         drop(block);
         assert_eq!(ct::observe::nonzero_drops() - before, 1, "the result block");
+    }
+
+    /// The Montgomery products, squarings and table selects `secret_pow` and `rsa_private_block` perform, as a
+    /// count and a hash of their order, are the same for every exponent and every base: weight 0, weight 1,
+    /// all ones, a single top bit, alternating bits and a scatter, against bases 0, 1, 2, `n - 1` and a
+    /// scatter. A secret-dependent skipped multiplication or select changes the trace. The control is the
+    /// public-exponent `mod_exp`, whose trace does depend on its exponent, so the probe can see a difference.
+    #[test]
+    fn secret_exponentiation_performs_the_same_operations_for_every_secret() {
+        use crate::mont::trace;
+        let (n, e, d) = key();
+        let top = n.bits() - 1;
+        let all_ones = Uint::one().shl(top).unwrap().sub(&Uint::one()).unwrap();
+        let exps = [
+            Uint::zero(),
+            Uint::one(),
+            Uint::from_u64(2),
+            Uint::from_u64(0xf),
+            Uint::from_u64(0xaaaa_aaaa_aaaa_aaaa),
+            Uint::one().shl(top - 1).unwrap(),
+            all_ones,
+            d.clone(),
+        ];
+        let bases = [
+            Uint::zero(),
+            Uint::one(),
+            Uint::from_u64(2),
+            n.sub(&Uint::one()).unwrap(),
+            Uint::from_u64(0xdead_beef_0bad_cafe).shl(40).unwrap(),
+        ];
+        let (reference, _) = trace::of(|| bases[2].mod_exp_secret(&exps[1], &n).unwrap());
+        assert!(reference.0 > 4 * 37, "the trace must see the ladder: {reference:?}");
+        for x in &bases {
+            for ex in &exps {
+                let (t, _) = trace::of(|| x.mod_exp_secret(ex, &n).unwrap());
+                assert_eq!(t, reference, "exponent {ex:?} base {x:?}");
+            }
+        }
+        // The RSA private block: the ladder, the re-check over the public exponent, the encoding.
+        let (reference, _) = trace::of(|| bases[2].rsa_private_block(&d, &e, &n));
+        for x in [&bases[1], &bases[3], &bases[4]] {
+            // Only a value that is a valid private-operation input matters here: a self-check failure is the
+            // same trace as a success, because the check runs to its end either way.
+            let (t, _) = trace::of(|| x.rsa_private_block(&d, &e, &n));
+            assert_eq!(t, reference, "base {x:?}");
+        }
+        // Control: the public path does different work for different exponents.
+        let b = Uint::from_u64(3);
+        let (t_low, _) = trace::of(|| b.mod_exp(&Uint::from_u64(0x10001), &n).unwrap());
+        let (t_high, _) = trace::of(|| b.mod_exp(&Uint::from_u64(0xffff_ffff), &n).unwrap());
+        assert_ne!(t_low, t_high);
     }
 }

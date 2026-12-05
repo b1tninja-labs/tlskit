@@ -44,7 +44,7 @@
 //! the outcome of the re-check, which reports a fault and nothing about the plaintext.
 
 use crate::bignum::{MAX_BITS, Uint};
-use crate::ct::Secret;
+use crate::ct::{self, Secret};
 use crate::error::{Error, Result};
 use alloc::vec;
 use alloc::vec::Vec;
@@ -486,14 +486,17 @@ impl RsaPrivateKey {
         Ok(s.to_vec()) // a signature: public
     }
 
-    /// RSAES-PKCS1-V1_5-DECRYPT (RFC 8017 section 7.2.2) with a variable-time padding parse.
+    /// RSAES-PKCS1-V1_5-DECRYPT (RFC 8017 section 7.2.2) with a single verdict.
     ///
-    /// **Oracle-shaped: do not use this on ciphertext from a peer.** It branches on the decrypted bytes
-    /// (`position`, early returns) and its single error says only that the padding was bad, which is exactly
-    /// the success-or-failure bit a Bleichenbacher attacker needs, in the time taken as well as in the return
-    /// value. It exists for local use on ciphertext the caller produced itself (tests, tools). For TLS, where
-    /// the peer chooses the ciphertext, use [`RsaPrivateKey::decrypt_pkcs1_v15_fixed`], the only form that
-    /// is meant to be exposed. RSA key exchange is itself refused by default (decision D9, RFC 10015).
+    /// **Oracle-shaped by its interface: do not use this on ciphertext from a peer.** The padding is checked
+    /// by a scan that visits every octet of the block with masks (no `position`, no early return), so the
+    /// time of the parse does not depend on where the separator is or on which check failed; what is left is
+    /// the verdict itself. The single error says only that the padding was bad, which is exactly the
+    /// success-or-failure bit a Bleichenbacher attacker needs, and the length of the message is the length of
+    /// the returned vector. Both are the interface, not the timing: any caller that acts on them hands them to
+    /// whoever can observe the action. For TLS, where the peer chooses the ciphertext, use
+    /// [`RsaPrivateKey::decrypt_pkcs1_v15_fixed`], the form that returns a fallback instead of an error.
+    /// RSA key exchange is itself refused by default (decision D9, RFC 10015).
     ///
     /// # Errors
     ///
@@ -506,13 +509,22 @@ impl RsaPrivateKey {
         }
         let c = Uint::from_be_bytes(ct)?;
         let em = self.private_block(&c).map_err(|_| BAD)?;
-        if em[0] != 0 || em[1] != 2 {
+        // The first zero octet after the two header octets, by a masked scan of the whole block.
+        let mut sep = 0u64;
+        let mut seen = false;
+        for (i, &b) in (2u64..).zip(&em[2..]) {
+            let zero = ct::is_zero_u8(b);
+            sep = ct::select_u64(zero & !seen, i, sep);
+            seen |= zero;
+        }
+        // `sep >= 10` (at least eight padding octets) without a comparison branch: `sep` is below 2^63.
+        let long_enough = (sep.wrapping_sub(10) >> 63) == 0;
+        let header = ct::is_zero_u8(em[0] | (em[1] ^ 2));
+        // `&`, not `&&`: every term is computed.
+        if !(header & seen & long_enough) {
             return Err(BAD);
         }
-        let sep = em[2..].iter().position(|&b| b == 0).ok_or(BAD)? + 2;
-        if sep < 10 {
-            return Err(BAD);
-        }
+        let sep = usize::try_from(sep).map_err(|_| BAD)?;
         Ok(em[sep + 1..].to_vec())
     }
 
@@ -611,5 +623,55 @@ mod tests {
         // The generic form decrypts the same block and also wipes it.
         let c = encrypt_block(&key, &em);
         assert_eq!(key.decrypt_pkcs1_v15(&c).unwrap(), b"secret!!");
+    }
+
+    /// The private operation performs the same Montgomery products and selects whatever the padded block
+    /// holds: a valid block with the separator early or late, a bad header, no separator, a short padding
+    /// string, an empty message, and for both decrypting forms and for signing. (The masked parse after the
+    /// private operation does no field work; its structure is in the source and is measured in
+    /// `tests/constant_time.rs`.) The trace is of the whole call, so a branch that skipped the private
+    /// operation for a block that is going to be rejected would change it.
+    #[test]
+    fn the_private_operation_performs_the_same_operations_for_every_block() {
+        use crate::mont::trace;
+        let key = key();
+        let k = key.public.k;
+        let block = |kind: u8, sep: usize| {
+            let mut em = vec![0u8, 2];
+            em.extend_from_slice(&vec![0x11; sep - 2]);
+            em.push(0);
+            em.resize(k, 0x77);
+            match kind {
+                1 => em[1] = 1,
+                2 => em[0] = 1,
+                3 => em[2..].fill(0x11),
+                _ => {}
+            }
+            em
+        };
+        let fallback = [0xeeu8; 8];
+        let blocks = [
+            block(0, k - 9),
+            block(0, 10),
+            block(0, 9),
+            block(0, 2),
+            block(0, k - 1),
+            block(1, 40),
+            block(2, 40),
+            block(3, 40),
+        ];
+        let mut reference = None;
+        for em in &blocks {
+            let c = encrypt_block(&key, em);
+            let (t, _) = trace::of(|| key.decrypt_pkcs1_v15_fixed(&c, &fallback));
+            let (t2, _) = trace::of(|| key.decrypt_pkcs1_v15(&c));
+            assert_eq!(t, t2, "the two forms do the same private operation");
+            assert_eq!(*reference.get_or_insert(t), t, "block {:?}", &em[..12]);
+            assert!(t.0 > 100);
+        }
+        let digest = [0x5au8; 32];
+        let (a, _) = trace::of(|| key.sign_pkcs1_v15(HashAlg::Sha256, &digest).unwrap());
+        let (b, _) = trace::of(|| key.sign_pkcs1_v15(HashAlg::Sha256, &[0u8; 32]).unwrap());
+        assert_eq!(a, b);
     }
 }

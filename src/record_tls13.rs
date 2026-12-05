@@ -687,8 +687,9 @@ impl Tls13Receiver {
             .map_err(|_| Error::Alert(Alert::BadRecordMac))?;
         k.seq += 1;
         buf.truncate(n);
-        // RFC 9846 section 5.4: scan from the end for the first non-zero octet, within the AEAD output.
-        let Some(at) = buf.iter().rposition(|&b| b != 0) else {
+        // RFC 9846 section 5.4: the content type is the last non-zero octet of the AEAD output. The scan
+        // visits every octet, so its time does not reveal the padding length (docs/notes/secret-flow.md R1).
+        let Some(at) = last_nonzero(&buf) else {
             return Err(unexpected);
         };
         let ct = ContentType::from_u8(buf[at]).ok_or(unexpected)?;
@@ -715,9 +716,51 @@ impl Tls13Receiver {
     }
 }
 
+/// The index of the last non-zero octet of `buf`, found by visiting every octet with masks: the time and the
+/// memory accessed depend on `buf.len()` only, not on where the padding starts. The one branch is on whether
+/// any non-zero octet exists, which is a protocol violation by the (authenticated) sender.
+fn last_nonzero(buf: &[u8]) -> Option<usize> {
+    let mut at = 0u64;
+    let mut found = false;
+    for (i, &b) in (0u64..).zip(buf) {
+        let nonzero = !ct::is_zero_u8(b);
+        at = ct::select_u64(nonzero, i, at);
+        found |= nonzero;
+    }
+    if found {
+        usize::try_from(at).ok()
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn last_nonzero_agrees_with_rposition() {
+        let cases: [&[u8]; 8] = [
+            &[],
+            &[0],
+            &[0, 0, 0],
+            &[23],
+            &[1, 0, 0, 0],
+            &[0, 0, 5, 0],
+            &[7, 0, 9],
+            &[0, 255, 0, 255],
+        ];
+        for c in cases {
+            assert_eq!(last_nonzero(c), c.iter().rposition(|&b| b != 0), "{c:?}");
+        }
+        let mut long = alloc::vec![0u8; 16_641];
+        assert_eq!(last_nonzero(&long), None);
+        for at in [0usize, 1, 255, 256, 16_384, 16_640] {
+            long[at] = 22;
+            assert_eq!(last_nonzero(&long), Some(at));
+            long[at] = 0;
+        }
+    }
 
     #[test]
     fn key_usage_limits_and_key_update_signal() {
