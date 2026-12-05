@@ -28,7 +28,7 @@ Members keep their own `src/` and `tests/`; their tests are named in `ROADMAP.md
 
 Every `pub mod` of `src/lib.rs` is in the table (`tests/docs_sync.rs` fails when one is missing, and likewise when a
 `docs/notes` file is not listed below). A few files are private modules of a public one and have no row of their own:
-`mont`, `weier`, `record_tls12`, `record_tls13`, `record_dtls`, `record_tls10`, `tls10_msg`, `tls12_events`, `tls12_cbc`, `tls13_client`,
+`mont`, `weier`, `record_tls12`, `record_tls13`, `record_dtls`, `dtls13_keys`, `record_tls10`, `tls10_msg`, `tls12_events`, `tls12_cbc`, `tls13_client`,
 `tls13_keys`, `tls13_msg`, `tls13_resume`, and `tls12_resume` (a child module of `tls12`).
 
 | Layer | Modules |
@@ -90,6 +90,8 @@ kept in step with the directory:
 - `cli.md`: the `tlskit` command line: design, flags, trust, exit codes, JSON, key log, session file, the core accessors it needed, the manual interop runs (`tlskit-cli/`).
 - `compliance-dtls.md`: the DTLS conformance matrices of RFC 6347 and RFC 9147 (`docs/compliance/`, `tests/compliance_sync.rs`): sources read, decisions D4a and D4b, mutation checks.
 - `compliance-rfc9846.md`: the RFC 9846 conformance matrix `docs/compliance/rfc9846.tsv`: what was read, what the pass changed, the mutation table (`tests/compliance_sync.rs`, `tests/compliance_rfc9846.rs`).
+- `dtls13-record.md`: the DTLS 1.3 record layer (`dtls13`, with the private `dtls13_keys`): sources read, decisions, rows closed and left (`tests/dtls13.rs`).
+- `mutations-dtls13-record.md`: the mutation record of the DTLS 1.3 record layer, one mutant per rule and the test that killed it (`tests/dtls13.rs`).
 - `dtls.md`: the DTLS 1.2 client engine over datagrams (`dtls`): what was read, decisions, what the engine does.
 - `dtls-cookie.md`: the DTLS 1.2 stateless cookie exchange (`dtls_cookie`).
 - `dtls-server.md`: the DTLS 1.2 server test peer (`dtls_server`).

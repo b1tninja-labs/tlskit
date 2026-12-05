@@ -503,6 +503,32 @@ fn unified_header_and_plaintext_record_codec() {
     };
     assert_eq!((c2.length_field, c2.body.len()), (None, 5 + 1 + 16));
 
+    // The connection ID hook (RFC 9147 section 4 paragraph 13; its negotiation is the Connection ID row): a record whose
+    // connection ID is not the association's discards the rest of the datagram, even when it would authenticate.
+    let secret = secret_for(Tls13Suite::Aes128GcmSha256);
+    let aes = Tls13Suite::Aes128GcmSha256;
+    let mut ours = Dtls13Sender::new();
+    ours.set_connection_id(&[1, 2]).unwrap();
+    ours.install_epoch(3, aes, &secret).unwrap();
+    let mut other = Dtls13Sender::new();
+    other.set_connection_id(&[9, 9]).unwrap();
+    other.install_epoch(3, aes, &secret).unwrap();
+    let mut d = Datagram::new();
+    let opts = SealOptions::default();
+    ours.write(3, ContentType13::Handshake, b"x", opts, &mut d)
+        .unwrap();
+    other
+        .write(3, ContentType13::Handshake, b"x", opts, &mut d)
+        .unwrap();
+    ours.write(3, ContentType13::Handshake, b"x", opts, &mut d)
+        .unwrap();
+    let mut r = Dtls13Receiver::new();
+    r.set_connection_id(&[1, 2]).unwrap();
+    r.install_epoch(3, aes, &secret).unwrap();
+    let out = r.open_datagram(d.as_bytes());
+    assert_eq!(accepted(&out), 1);
+    assert_eq!(out.discarded, [Discard13::ConnectionId]);
+
     // 4.3-2a, 4.3-2b: the first octet of the datagram begins a record and no record spans datagrams. Every truncation
     // of a three-record datagram yields the whole records before the cut, then one error, never a panic and never a
     // record that reaches beyond the datagram.
@@ -667,6 +693,10 @@ fn epoch_counter_and_record_number_reconstruction() {
             Some(256),
             Some(65_535),
             Some(65_536),
+            Some(200),
+            Some(300),
+            Some(40_000),
+            Some(100_000),
             Some(1 << 40),
             Some((1 << 48) + 77),
         ];

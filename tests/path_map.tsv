@@ -16,7 +16,7 @@ src/cbc.rs	aes,audit_aead,audit_record,constant_time,hash_speed,legacy_tls,recor
 src/chacha.rs	aead,audit_aead,audit_tls12,chacha,constant_time,noleak,perf_diff,record,review12,review_dtls,robustness,second_reader,timing,wycheproof
 src/ct.rs	audit_hash,constant_time,ct,timing
 src/dtls.rs	apigaps,audit_dtls,compliance_dtls12,dtls,dtls_server,noleak,rdp_needs,review_dtls,send
-src/dtls13.rs	dtls13
+src/dtls13.rs	dtls13,noleak
 src/dtls13_keys.rs	=dtls13
 src/dtls_cookie.rs	apigaps,audit_dtls,compliance_dtls12,dtls,dtls_cookie,dtls_server,fuzz_sweep,noleak,rdp_needs,review_dtls,robustness,send
 src/dtls_frag.rs	apigaps,audit_dtls,compliance_dtls12,dtls,dtls_frag,dtls_server,fuzz_sweep,noleak,rdp_needs,review_dtls,robustness

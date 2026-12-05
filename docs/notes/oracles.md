@@ -123,3 +123,17 @@ extendedKeyUsage=clientAuth` and the same with `-newkey rsa:2048`. SHA-256 of th
 `tlskit-cli/tests/commands::connect_with_a_client_certificate`, which pins the leaf and lets the `tlskit` binary talk to its own
 listener; nothing runs OpenSSL at test time. The interop runs that used them (`s_server -Verify`, `s_client -cert`, post-handshake
 authentication with the `c` console command) are tabulated in `docs/notes/clientauth.md`; no captured byte of any of them is a test vector.
+
+## DTLS 1.3 record layer (`tests/dtls13.rs`, `ORACLES`)
+
+RFC 9147 publishes no record vector. Six records were produced once, on 2026-12-05, outside the repository by `oracle.py` (kept in the
+scratch directory of the work, not committed; its output is pasted into `tests/dtls13.rs` as data): HKDF-Expand-Label with the `dtls13` prefix over
+Python 3.14 `hashlib` and `hmac` (key, IV, `sn_key`), AES-ECB, AES-CTR and the ChaCha20 keystream from Git's `openssl enc` (OpenSSL 3.5.6, 7 Apr 2026; for
+ChaCha20 the 16-octet IV of `enc -chacha20` is the little-endian counter and the nonce, which is exactly the record number mask input), GHASH and Poly1305
+written in the script, the unified header, the nonce (IV xor the 64-bit sequence number), the additional data and the encrypted sequence number assembled by
+hand. Cases: A AES-128-GCM-SHA256, epoch 3, 16-bit number 258, length present, three octets of padding; B AES-256-GCM-SHA384, epoch 7, 8-bit number 5, no length field;
+C ChaCha20-Poly1305, epoch 4, a two-octet connection ID, 16-bit number 4660; D, E, F AES-128-GCM records whose inner plaintext is all zero, has type 99, or is an empty handshake
+(authentic records the receiver must discard). The test also compares the oracle's derived key, IV and `sn_key` with the crate's `hkdf` and the oracle's nonce, mask and
+header with each other. The crate's record bytes equal the oracle's, octet for octet, for A to C. These are an independent second computation by the
+same author, not an interoperating implementation (AGENTS.md invariant 10): they would not catch a misreading shared by both. The one reading the RFC leaves open
+(the byte order of the ChaCha20 counter in section 4.2.3) is settled by RFC 9001 section 5.4.4 and by OpenSSL's own definition of the `enc -chacha20` IV.

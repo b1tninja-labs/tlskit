@@ -535,6 +535,8 @@ see a new `==` on a secret in an `engine` file.
 | `src/chacha.rs` | secret | 23 | 1 |
 | `src/ct.rs` | secret | 10 | 0 |
 | `src/dtls.rs` | engine | - | 0 |
+| `src/dtls13.rs` | engine | - | 0 |
+| `src/dtls13_keys.rs` | secret | 14 | 0 |
 | `src/dtls_cookie.rs` | engine | - | 1 |
 | `src/dtls_server.rs` | engine | - | 0 |
 | `src/dtls_frag.rs` | public | - | 0 |
@@ -633,6 +635,20 @@ Read against the questions of this note when `md5`, `tls10`, `tls10_msg`, `recor
   and the version check on it picks the random fallback instead of failing. The client builds `PreMasterSecret` and encrypts with the caller-supplied padding.
 * `rsa.rs` (+9 sites, +1 `ct::eq`): `verify_pkcs1_v15_raw` and `emsa_pkcs1_v15_raw` work on public values (a signature and what it must say); `sign_pkcs1_v15_raw` goes through the
   same `private_block` as the existing signers.
+
+## The DTLS 1.3 record layer (2026-12-05, `docs/notes/dtls13-record.md`)
+
+Read against the questions below when `dtls13` and `dtls13_keys` were added:
+
+* `dtls13_keys.rs` (class `secret`, 14 sites): the traffic secret goes through `hkdf` and is not kept; the key, IV and `sn_key` are derived into stack arrays that are wiped
+  (`ct::zeroize`) or owned by `Aes`, the GCM and ChaCha20-Poly1305 keys, which wipe themselves. The nonce is an XOR with no branch. The record number mask is AES (the
+  bitsliced constant-time `aes`) on the first 16 ciphertext octets, or one `chacha20_block`: no branch or index on a key or a ciphertext octet. The branches are on the suite (public) and on the
+  `?` of the derivation. `last_nonzero` is the masked scan of R1 (the same function as `record_tls13`, with the agreement test), so the padding length is not
+  a time.
+* `dtls13.rs` (`engine`, no `ct::eq`): the framing branches on public header fields; the AEAD tag comparison is the one of `gcm` and `chacha`; the mask is applied by a zipped XOR. The
+  reconstruction of the sequence number works on the decrypted (public after unmasking) low bits and the highest authenticated number. Where the receiver answers is public by
+  design: a record that fails deprotection is discarded and counted, and the reason is the same for every cause of an authentication failure. The replay check follows the AEAD, as RFC 9147 section 4.5.1 says,
+  so the discard is not a timing channel for the record number. Computing the full number from the partial one before the AEAD is a smaller channel the RFC names and accepts.
 
 ## The two ROADMAP rows
 

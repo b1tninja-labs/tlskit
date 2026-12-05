@@ -380,6 +380,51 @@ enum Class {
 /// `the_inventory_covers_every_public_type_that_holds_octets` until it is added here with a class.
 const INVENTORY: &[(&str, &str, Class, &str)] = &[
     (
+        "dtls13.rs",
+        "CiphertextRecord",
+        Class::Public,
+        "a protected record as it is on the wire",
+    ),
+    (
+        "dtls13.rs",
+        "Datagram",
+        Class::Public,
+        "records as they go on the wire",
+    ),
+    ("dtls13.rs", "Discard13", Class::Public, "a reason code"),
+    (
+        "dtls13.rs",
+        "Dtls13Received",
+        Class::Plaintext,
+        "a decrypted record: application data",
+    ),
+    (
+        "dtls13.rs",
+        "Dtls13Receiver",
+        Class::Secret,
+        "per-epoch read keys",
+    ),
+    (
+        "dtls13.rs",
+        "Dtls13Sender",
+        Class::Secret,
+        "per-epoch write keys",
+    ),
+    ("dtls13.rs", "FirstOctet", Class::Public, "a code point"),
+    ("dtls13.rs", "ForgeryStatus", Class::Public, "a state name"),
+    (
+        "dtls13.rs",
+        "PlaintextRecord",
+        Class::Public,
+        "an unprotected record as it is on the wire",
+    ),
+    (
+        "dtls13.rs",
+        "Record13",
+        Class::Public,
+        "a record as it is on the wire",
+    ),
+    (
         "ffdhe.rs",
         "SecretKey",
         Class::Secret,
@@ -2242,6 +2287,7 @@ fn no_secret_in_debug_or_error() {
     tls_facade(&mut cov);
     tls12_resumption(&mut cov);
     server_side_resumption(&mut cov);
+    dtls13_record_layer(&mut cov);
     dtls_client(&mut cov);
     dtls_server_peer(&mut cov);
     signers(&mut cov);
@@ -2369,6 +2415,21 @@ const WIPES: &[(&str, &str, Wipe)] = &[
     ("gcm.rs", "$name", Via("gcm.rs", "Gcm")),
     ("hash.rs", "Digest", Own),
     ("hmac.rs", "Hmac", ViaGeneric("hash.rs", "Block")),
+    (
+        "dtls13.rs",
+        "Dtls13Received",
+        No("plaintext handed to the caller, who owns it"),
+    ),
+    (
+        "dtls13.rs",
+        "Dtls13Receiver",
+        ViaGeneric("dtls13_keys.rs", "Protection"),
+    ),
+    (
+        "dtls13.rs",
+        "Dtls13Sender",
+        ViaGeneric("dtls13_keys.rs", "Protection"),
+    ),
     (
         "record_dtls.rs",
         "DtlsReceiver",
@@ -3356,6 +3417,74 @@ fn tls_facade(cov: &mut Coverage) {
 /// The DTLS client after a full handshake, after application data from the server and after a forged record: its
 /// `Debug`, the `Event` carrying the plaintext and every error it returned show none of the server's secrets or the
 /// plaintext.
+/// The DTLS 1.3 record layer: keys, traffic secret and decrypted content stay out of every `Debug`.
+fn dtls13_record_layer(cov: &mut Coverage) {
+    use tlskit::dtls13::{
+        ContentType13, Datagram, Dtls13Receiver, Dtls13Sender, FirstOctet, Record13, SealOptions,
+        classify_first_octet, split_datagram,
+    };
+    let secret = marked(81, 32);
+    let plain = marked(82, 40);
+    let marks = [("traffic secret", &secret[..])];
+    let pm = [("traffic secret", &secret[..]), ("plaintext", &plain[..])];
+    let suite = Tls13Suite::Aes128GcmSha256;
+    let mut tx = Dtls13Sender::new();
+    let mut rx = Dtls13Receiver::new();
+    tx.install_epoch(3, suite, &secret).unwrap();
+    rx.install_epoch(3, suite, &secret).unwrap();
+    assert_debug_clean("Dtls13Sender", &tx, &marks);
+    assert_debug_clean("Dtls13Receiver", &rx, &marks);
+    cov.hit("dtls13.rs", "Dtls13Sender");
+    cov.hit("dtls13.rs", "Dtls13Receiver");
+    let mut d = Datagram::new();
+    tx.write_plaintext(ContentType13::Handshake, b"hello", false, &mut d)
+        .unwrap();
+    tx.write(
+        3,
+        ContentType13::ApplicationData,
+        &plain,
+        SealOptions::default(),
+        &mut d,
+    )
+    .unwrap();
+    assert_debug_clean("Datagram", &d, &pm);
+    cov.hit("dtls13.rs", "Datagram");
+    for r in split_datagram(d.as_bytes(), 0) {
+        let r = r.unwrap();
+        assert_debug_clean("Record13", &r, &pm);
+        cov.hit("dtls13.rs", "Record13");
+        match r {
+            Record13::Plaintext(p) => {
+                assert_debug_clean("PlaintextRecord", &p, &pm);
+                cov.hit("dtls13.rs", "PlaintextRecord");
+            }
+            Record13::Ciphertext(c) => {
+                assert_debug_clean("CiphertextRecord", &c, &pm);
+                cov.hit("dtls13.rs", "CiphertextRecord");
+            }
+        }
+    }
+    assert_debug_clean("FirstOctet", &classify_first_octet(0x2f), &pm);
+    assert_eq!(classify_first_octet(0x2f), FirstOctet::Ciphertext);
+    cov.hit("dtls13.rs", "FirstOctet");
+    let mut bad = d.as_bytes().to_vec();
+    *bad.last_mut().unwrap() ^= 1;
+    let out = rx.open_datagram(&bad);
+    assert_debug_clean("Datagram13Output (discarded)", &out, &pm);
+    cov.hit("dtls13.rs", "Discard13");
+    let status = rx.forgery_status(3).unwrap();
+    assert_debug_clean("ForgeryStatus", &status, &pm);
+    cov.hit("dtls13.rs", "ForgeryStatus");
+    let out = rx.open_datagram(d.as_bytes());
+    assert_eq!(out.records.len(), 2);
+    assert_eq!(out.records[1].data, plain);
+    assert_debug_clean("Datagram13Output", &out, &pm);
+    assert_debug_clean("Dtls13Received", &out.records[1], &pm);
+    cov.hit("dtls13.rs", "Dtls13Received");
+    assert_debug_clean("Dtls13Receiver after use", &rx, &pm);
+    assert_debug_clean("Dtls13Sender after use", &tx, &pm);
+}
+
 fn dtls_client(cov: &mut Coverage) {
     use dtls_support::Pair;
     use tlskit::dtls::Event;

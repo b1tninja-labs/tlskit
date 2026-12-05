@@ -387,3 +387,15 @@ Through `rfc_info`, `rfc_errata` and `rfc_read`: RFC 9846 (PROPOSED STANDARD, cu
 `ecdsa_sign(64)`) and 5.6 (L1159-1209): RFC 9846 does not restate the code point, so the only source is an obsolete document; RFC 6066 section 8
 (L765-877, `CertificateStatus`) with its errata (4817, editorial); RFC 8448 section 6 (client authentication; errata 5645 and 5720 read, neither
 changes a value used). Not read: RFC 5246 sections 7.3 and 7.4.1.4.1, RFC 6960, RFC 6347 for this change, RFC 7250, RFC 8773.
+
+## DTLS 1.3 record layer (branch `dtls13rec`, 2026-12-05; reading record `docs/notes/dtls13-record.md`)
+
+- Read through `primarysource` (`rfc_info`: RFC 9147 PROPOSED STANDARD, current, updated by RFC 9853; RFC 9846 PROPOSED STANDARD, current): RFC 9147 section 4 and its
+  subsections (L347-963; `cite:` RFC 9147 §4 "The DTLS Record Layer"), section 5.9 (L1732-1740), section 6.1 (L1853-1966), section 8 (L2132-2226); RFC 9846
+  sections 5.2 (L3540-3650), 5.3 (L3651-3683), 5.4 (L3684-3736), 5.5 (L3737-3755) and 7.3 (L4211-4250); RFC 9001 section 5.4.4 (L1344-1361, the little-endian
+  ChaCha20 counter). `rfc_errata RFC9147 status=all` read in full: eid 8100 (verified, editorial) and the eight reported ones, of which 8141 and 8050 touch the record layer.
+- RFC 9853: `rfc_info` and a `rfc_grep` for the record-layer terms only; no record-layer change found. Not read in full (unverified).
+- Not read: RFC 9147 sections 5 (except 5.9), 7, 9, 10 to 14 and the appendices (handshake, ACK, Connection ID, appendix B AEAD analysis); RFC 9146; RFC 4303 section 3.4.3.
+- Taken from RFC 9846 and not restated for DTLS by RFC 9147 (unverified for DTLS 1.3): the 2^14 + 256 ciphertext limit, no empty handshake or alert content, the zero
+  padding scan. RFC 6347 is obsolete by RFC 9147 and says nothing here; no current text restates DTLS 1.2.
+- The record known answers are an independent computation outside the repository (`docs/notes/oracles.md`), not a published vector.

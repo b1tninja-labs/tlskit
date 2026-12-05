@@ -23,7 +23,7 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::dtls13_keys::{FORGERY_LIMIT, KEY_UPDATE_MARGIN, Protection, send_limit};
+use crate::dtls13_keys::{FORGERY_LIMIT, KEY_UPDATE_MARGIN, Protection, last_nonzero, send_limit};
 use crate::error::{Error, Result};
 use crate::record::{
     MAX_PLAINTEXT_LEN, ReplayCheck, ReplayWindow, TLS13_MAX_CIPHERTEXT_LEN, Tls13Suite,
@@ -1106,10 +1106,7 @@ impl Dtls13Receiver {
         e.window.mark(sequence);
 
         // RFC 9846 section 5.4: scan from the end for the first non-zero octet, which is the content type.
-        let end = data
-            .iter()
-            .rposition(|&b| b != 0)
-            .ok_or(Discard13::BadInnerPlaintext)?;
+        let end = last_nonzero(&data).ok_or(Discard13::BadInnerPlaintext)?;
         let content_type = ContentType13::from_u8(data[end]).ok_or(Discard13::BadInnerPlaintext)?;
         data.truncate(end);
         if data.len() > MAX_PLAINTEXT_LEN

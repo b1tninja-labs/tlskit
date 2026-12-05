@@ -39,3 +39,9 @@ row's start re-reads its sections.
 | `dtls_server.rs`: application data delivered in any phase | `dtls_server::epoch_one_application_data_before_the_finished_is_not_delivered` |
 | `dtls_server.rs`: an unauthenticated epoch-0 `ClientHello` on an established server ends it | `compliance_dtls12::an_unproven_client_hello_does_not_destroy_an_established_association` |
 | `rfc6347.tsv`: a test name misspelt | `compliance_sync::the_compliance_matrices_agree_with_the_test_suite` (and each fault kind of the check is shown by `the_check_catches_each_kind_of_fault`) |
+
+## DTLS 1.3 record layer update (2026-12-05)
+
+The record-layer rows of `rfc9147.tsv` (sections 4 to 4.5.3, 6.1 and 11-9) were closed by `src/dtls13.rs`: 34 `ok` and 3 more `partial`, with the
+reading record in `docs/notes/dtls13-record.md` and the mutation record in `docs/notes/mutations-dtls13-record.md`. The rows that wait for an engine
+(4.2.1-1a, 4.5.3-1b, 4.5.3-4c) are `partial` with the reason in their note.

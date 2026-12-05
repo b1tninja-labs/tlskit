@@ -34,6 +34,21 @@ pub(crate) const fn send_limit(suite: Tls13Suite) -> u64 {
     }
 }
 
+/// The index of the last non-zero octet of `buf`, found by visiting every octet with arithmetic only: each octet
+/// contributes `(index + 1)` when it is non-zero and `0` otherwise, and the answer is the maximum, so the time depends
+/// on `buf.len()` (public: it is on the wire) and not on where the padding starts (the same function as `record_tls13`,
+/// `docs/notes/secret-flow.md` R1). The one branch is on whether any non-zero octet exists, a violation by the
+/// authenticated sender. `buf` is at most 2^14 + 1 octets here, so `index + 1` fits a `u32`.
+pub(crate) fn last_nonzero(buf: &[u8]) -> Option<usize> {
+    let mut best = 0u32;
+    for (i, &b) in (1u32..).zip(buf) {
+        // 1 when `b != 0`: adding 255 carries into bit 8 exactly then.
+        let nonzero = (u32::from(b) + 255) >> 8;
+        best = best.max(i * nonzero);
+    }
+    best.checked_sub(1).map(|at| at as usize)
+}
+
 enum AeadKey {
     Gcm128(Aes128Gcm),
     Gcm256(Aes256Gcm),
@@ -175,6 +190,7 @@ impl Protection {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
 
     #[test]
     fn the_iv_and_the_chacha_sn_key_are_wiped() {
@@ -192,6 +208,29 @@ mod tests {
             if let SnKey::ChaCha(k) = &p.sn {
                 assert_eq!(k, &[0u8; 32]);
             }
+        }
+    }
+
+    #[test]
+    fn last_nonzero_agrees_with_rposition() {
+        let mut buf = vec![0u8; 16_641];
+        assert_eq!(last_nonzero(&[]), None);
+        assert_eq!(last_nonzero(&buf), None);
+        for at in [0usize, 1, 2, 255, 256, 8_000, 16_639, 16_640] {
+            buf.fill(0);
+            buf[at] = 0x17;
+            assert_eq!(last_nonzero(&buf), Some(at));
+            buf[0] = 0x01;
+            assert_eq!(last_nonzero(&buf), buf.iter().rposition(|&b| b != 0));
+        }
+        for shape in [
+            &[1u8][..],
+            &[0, 0, 5, 0, 0],
+            &[9, 0, 9],
+            &[0xFF, 0xFF],
+            &[0, 0x80],
+        ] {
+            assert_eq!(last_nonzero(shape), shape.iter().rposition(|&b| b != 0));
         }
     }
 
