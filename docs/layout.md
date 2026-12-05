@@ -77,6 +77,7 @@ kept in step with the directory:
 - `audit-dtls.md`: the mutation audit of the DTLS 1.2 client engine (`dtls`, with spot checks of `dtls_frag`, `dtls_timer`, `dtls_cookie`, `record_dtls`) and its corruption sweep (`tests/audit_dtls.rs`).
 - `audit-tls13.md`: the mutation audit of the TLS 1.3 engines and the facade (`tls13*`, `tls`, `resume`, `exporter`, `sigverify`, `signer`) and its soak test (`tests/audit_tls13.rs`).
 - `audit-ec.md`: the mutation audit of the EC modules (`x25519`, `p256`, `p384`, `ecdsa`; `tests/audit_ec.rs`).
+- `audit-members.md`: the mutation audit of the member crates `tlskit-io`, `tlskit-pki` and `tlskit-cli` (`tlskit-io/tests/audit.rs`, `tlskit-pki/tests/audit.rs`, `tlskit-cli/tests/audit.rs`).
 - `audit-hash.md`: the mutation audit of `hash`, `sha1`, `sha2`, `hmac`, `hkdf`, `prf` and `ct` (`tests/audit_hash.rs`).
 - `audit-record.md`: the mutation audit of the record layer (`record`, `record_tls12`, `record_tls13`, `record_dtls`, with the early-data skip of `tls13_server`), mutant to test (`tests/audit_record.rs`).
 - `audit-rsa.md`: the audit of `rsa` and `bignum` against RFC 8017 and the mutation results (`tests/audit_rsa.rs`).
