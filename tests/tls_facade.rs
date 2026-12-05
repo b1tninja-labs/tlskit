@@ -420,9 +420,11 @@ fn config_defaults_are_the_safe_ones() {
 #[test]
 fn resumption_is_off_by_default_and_a_store_alone_enables_nothing() {
     let off = hello_of(&client(named("rdp.test").build().unwrap(), 9).take_output());
-    // No session id, no session_ticket (35), no pre_shared_key (41), no psk_key_exchange_modes (45).
+    // No session id, no session_ticket (35), no pre_shared_key (41). psk_key_exchange_modes (45) is always listed (psk_dhe_ke
+    // only): Windows Server 2025 (Schannel) sends internal_error after the handshake to a hello without it.
+    assert_eq!(off.ext(45), Some(&[1u8, 1][..]));
     assert!(off.session_id.is_empty());
-    for t in [35u16, 41, 45] {
+    for t in [35u16, 41] {
         assert!(off.ext(t).is_none(), "extension {t}");
     }
     // The switch is refused without somewhere to keep sessions: no silent no-op.

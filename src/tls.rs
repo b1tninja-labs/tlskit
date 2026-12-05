@@ -1062,11 +1062,12 @@ impl<A: Authenticator> Client<A> {
             ClientExtension::SignatureAlgorithms,
             ClientExtension::Cookie,
         ]);
-        if tickets {
-            // A server issues tickets only to a client that lists a PSK mode (RFC 9846 section 4.3.9, as read for
-            // `tls13.md`); only `psk_dhe_ke` is ever offered.
-            extensions.push(ClientExtension::PskKeyExchangeModes(vec![1]));
-        }
+        // Always listed, with or without a session store: a server issues tickets only to a client that lists a PSK
+        // mode (RFC 9846 section 4.3.9), and Windows Server 2025 (Schannel) answers a hello without it by completing
+        // the handshake and then sending `internal_error` (probe evidence in `docs/notes/interop.md`). Only
+        // `psk_dhe_ke` is ever offered; a ticket the server sends without a store is read and dropped.
+        let _ = tickets;
+        extensions.push(ClientExtension::PskKeyExchangeModes(vec![1]));
         if config.floor <= ProtocolVersion::Tls12 {
             let send_ems = plan.is_none_or(|p| p.send_ems);
             if config.ems != ExtendedMainSecret::Off && send_ems {

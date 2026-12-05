@@ -183,3 +183,14 @@ the old `names.rs` makes the test fail (see below).
 
 One mutant, `tlskit-cli/src/names.rs` restored to its state on main (no CBC names, no `session_ticket`): `formats::inspect_names_the_cbc_suites_and_session_ticket_of_an_openssl_hello`
 fails with `missing TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA384 (0xc024)`; with the fix it passes. The round-two harness results themselves are not part of `cargo test`.
+
+## Windows Server 2025 (Schannel) and `psk_key_exchange_modes` (2026-12-05, from the rdpkit lab probe)
+
+A read-only probe from the rdpkit session against a lab RDP guest (its table is kept by that session outside this repository): the
+facade's default TLS 1.3 hello (no session store) lacked `psk_key_exchange_modes`; Windows logged Schannel 36880 (handshake
+completed) and sent alert 80 (`internal_error`) in the same millisecond after our Finished. With the extension added
+there was no alert and the server sent a `NewSessionTicket`. RFC 9846 section 4.3.9 (read through `rfc_read`) requires the extension only
+beside `pre_shared_key`, so this is a peer's behaviour, not a conformance finding. The facade now always lists `psk_dhe_ke` (`[1, 1]`
+on the wire). Test: `tls_facade::resumption_is_off_by_default_and_a_store_alone_enables_nothing` (mutation: removing the push in
+`Client::combined_extensions` fails it). The plain `tls13::Client` default hello is unchanged (its tests pin a hello without the
+extension); a caller of the engine directly adds `ClientExtension::PskKeyExchangeModes(vec![1])` to `Config::extensions`.

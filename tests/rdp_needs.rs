@@ -650,10 +650,9 @@ fn resumption_disabled_per_connection() {
         let first = c.take_output();
         let h = hello_of(&first);
         assert!(h.ext(41).is_none(), "never a PSK without a stored ticket");
-        assert_eq!(
+        assert!(
             h.ext(45).is_some(),
-            switch,
-            "psk_key_exchange_modes only when asking for tickets"
+            "psk_key_exchange_modes is always listed (Schannel answers a hello without it with internal_error)"
         );
         assert_eq!(
             h.ext(35).is_some(),

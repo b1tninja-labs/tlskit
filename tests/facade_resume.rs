@@ -297,11 +297,12 @@ fn a_resuming_hello_asks_for_tickets_and_offers_what_is_stored() {
     assert_eq!(h.ext(45), Some(&[1u8, 1][..]), "psk_dhe_ke only");
     assert_eq!(h.ext(35), Some(&[][..]));
     assert!(h.ext(41).is_none() && h.session_id.is_empty());
-    // Switched off, even with the store present: the bytes of a configuration without a store.
+    // Switched off, even with the store present: the bytes of a configuration without a store (psk_key_exchange_modes
+    // is listed either way, so a server that needs it, Schannel, is satisfied).
     let off = client(builder(Some(&st), false), 5, T0).take_output();
     let plain = client(builder(None, false), 5, T0).take_output();
     assert_eq!(off, plain);
-    for t in [35u16, 41, 45] {
+    for t in [35u16, 41] {
         assert!(hello_of(&off).ext(t).is_none(), "extension {t}");
     }
     // Floor TLS 1.3: tickets for TLS 1.3 only, no TLS 1.2 ticket request.
