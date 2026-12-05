@@ -21,6 +21,7 @@ summarises it; if they disagree, the matrix is right.
   `rsa` (verify; PKCS#1 v1.5 encryption and decryption only for the flagged RSA key exchange), `x25519`, `p256`, `p384`,
   `ecdsa`, and `sigverify` (the signature check an `Authenticator` calls). Support: `wire`, `error`, `auth`.
 - Server roles, as **test peers** and not hardened for internet exposure: `tls13_server`, `tls12_server`, with resumption (`tls13_server_resume`, `tls12_server_resume`).
+- **Deprecated, opt-in only:** a TLS 1.0 and TLS 1.1 client (`tls10`, with `md5`; RFC 8996 says MUST NOT be used, decision D12) that no default path reaches: `tls::Config::legacy_tls` is `Refused` unless the caller opts in, and a connection that does negotiate one reports `Event::LegacyProtocol` first. Its test-peer server is `tls10_server`.
 - DTLS 1.2 client (`dtls`): one datagram in, datagrams out, the caller's clock on every call, retransmission by
   deadline, over its parts `dtls_frag` (handshake framing and reassembly), `dtls_cookie` (the cookie exchange) and
   `dtls_timer` (the retransmission state machine, clock-free). AEAD ECDHE suites only; no resumption.
@@ -53,14 +54,14 @@ The crate is not published (`publish = false`).
 
 | Layer | Modules |
 |---|---|
-| Hashes and MACs | `hash`, `sha1`, `sha2`, `hmac`, `hkdf`, `prf` |
+| Hashes and MACs | `hash`, `sha1`, `sha2`, `hmac`, `hkdf`, `prf`, `md5` (TLS 1.0 and 1.1 only) |
 | Symmetric ciphers | `aes`, `cbc`, `gcm`, `chacha`, `aead` |
 | Public key | `bignum`, `rsa`, `x25519`, `p256`, `p384`, `ecdsa`, `sigverify` |
 | Support | `ct`, `error`, `wire` |
 | Record layer | `record` |
 | Client front end | `tls` |
-| Handshake engines | `tls13`, `tls12`, `tls12_msg` |
-| Server test peers | `tls13_server`, `tls12_server`, `tls13_server_resume`, `tls12_server_resume`, `dtls_server`, `signer` |
+| Handshake engines | `tls13`, `tls12`, `tls12_msg`, `tls10` (deprecated TLS 1.0 and 1.1 client, opt-in) |
+| Server test peers | `tls13_server`, `tls12_server`, `tls13_server_resume`, `tls12_server_resume`, `dtls_server`, `tls10_server`, `signer` |
 | DTLS 1.2 | `dtls` (client), `dtls_server` (test peer), `dtls_frag`, `dtls_cookie`, `dtls_timer` |
 | Policy and extras | `auth`, `resume`, `exporter` |
 

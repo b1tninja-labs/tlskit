@@ -236,6 +236,24 @@ impl RsaPublicKey {
         }
     }
 
+    /// PKCS #1 v1.5 block-type-1 verification of `data` **without** a `DigestInfo` (RFC 2246 section 4.7: TLS 1.0
+    /// and 1.1 sign the 36 octets `MD5(m) || SHA-1(m)` this way). Block type 0 is not accepted (erratum 1075 of
+    /// RFC 4346). Only the legacy TLS engines call it; it is no general signature scheme.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] if the signature does not verify; [`Error::Unsupported`] if the modulus is too short.
+    pub fn verify_pkcs1_v15_raw(&self, data: &[u8], sig: &[u8]) -> Result<()> {
+        let expected = emsa_pkcs1_v15_raw(data, self.k)?;
+        let m = self.recover(sig)?;
+        let em = m.to_be_bytes_padded(self.k).map_err(|_| BAD_SIGNATURE)?;
+        if crate::ct::eq(&em, &expected) {
+            Ok(())
+        } else {
+            Err(BAD_SIGNATURE)
+        }
+    }
+
     /// RSASSA-PSS-VERIFY (RFC 8017 section 8.1.2) over a digest the caller computed.
     ///
     /// `alg` hashes the message and the salted block, `mgf_alg` is the hash inside MGF1 and
@@ -334,6 +352,20 @@ fn emsa_pkcs1_v15(alg: HashAlg, digest: &[u8], em_len: usize) -> Result<Vec<u8>>
     em.push(0);
     em.extend_from_slice(prefix);
     em.extend_from_slice(digest);
+    Ok(em)
+}
+
+/// The block-type-1 encoding of RFC 2246 section 4.7 and RFC 8017 section 9.2 **without** a `DigestInfo`: `00 01 FF..FF
+/// 00 || data`, with at least eight `FF` octets. TLS 1.0 and 1.1 sign the 36 octets `MD5 || SHA-1` this way.
+fn emsa_pkcs1_v15_raw(data: &[u8], em_len: usize) -> Result<Vec<u8>> {
+    if em_len < data.len() + 11 {
+        return Err(Error::Unsupported("rsa modulus too short for the encoding"));
+    }
+    let mut em = Vec::with_capacity(em_len);
+    em.extend_from_slice(&[0, 1]);
+    em.resize(em_len - data.len() - 1, 0xff);
+    em.push(0);
+    em.extend_from_slice(data);
     Ok(em)
 }
 
@@ -444,6 +476,19 @@ impl RsaPrivateKey {
         let em = emsa_pkcs1_v15(alg, digest, k)?;
         let s = self.private_block(&Uint::from_be_bytes(&em)?)?;
         Ok(s.to_vec()) // a signature: public
+    }
+
+    /// The signing counterpart of [`RsaPublicKey::verify_pkcs1_v15_raw`]: a block-type-1 signature over `data` with
+    /// no `DigestInfo`, for the legacy TLS test peer.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unsupported`] if the modulus is too short; [`Error::Invalid`] for a failed self-check.
+    pub fn sign_pkcs1_v15_raw(&self, data: &[u8]) -> Result<Vec<u8>> {
+        let k = self.public.k;
+        let em = emsa_pkcs1_v15_raw(data, k)?;
+        let s = self.private_block(&Uint::from_be_bytes(&em)?)?;
+        Ok(s.to_vec())
     }
 
     /// RSASSA-PSS-SIGN over a digest, with the salt supplied by the caller.

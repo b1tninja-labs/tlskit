@@ -40,8 +40,8 @@ against tlskit main 44a3490). Tests: `tests/apigaps.rs`; ROADMAP milestone M10.
    `ClientInputs::from_random`, `ServerInputs::from_random` for TLS 1.3. The facade's old private adapter and draw code
    were replaced by these, so the facade tests cover them too. No OS call anywhere; `docs/usage.md` section 2 says how a
    Windows caller supplies a source.
-6. **Legacy TLS 1.0/1.1** (gap 3). Owner decision, not built; ROADMAP row plus an ignored stub; the question and the
-   shape of an opt-in are in the row and in the comment above the stub.
+6. **Legacy TLS 1.0/1.1** (gap 3). Was an owner decision; **built 2026-12-05 as an off-by-default opt-in** (D12, `docs/notes/legacy-tls.md`):
+   the stub `legacy_tls_1_0_and_1_1_opt_in_is_an_owner_decision` is filled in with the default-refusal property of the API.
 
 ## Mutation table (one mutant at a time, separate target dir, 120 s cap; all killed after the fix noted)
 

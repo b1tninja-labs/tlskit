@@ -88,6 +88,7 @@ use crate::auth::SignatureScheme;
 use crate::ecdsa;
 use crate::error::{Alert, Error};
 use crate::hash::Hash;
+use crate::md5::Md5;
 use crate::rsa::{HashAlg, RsaHasher, RsaPublicKey};
 use crate::sha1::Sha1;
 use crate::sha2::{Sha256, Sha384, Sha512};
@@ -109,6 +110,13 @@ pub const ED448: SignatureScheme = SignatureScheme(0x0808);
 pub const RSA_PKCS1_SHA1: SignatureScheme = SignatureScheme(0x0201);
 /// `ecdsa_sha1` (legacy, as above).
 pub const ECDSA_SHA1: SignatureScheme = SignatureScheme(0x0203);
+
+/// The signature of an RSA `ServerKeyExchange` in TLS 1.0 and 1.1: PKCS #1 block type 1 over the 36 octets
+/// `MD5(m) || SHA-1(m)` with no `DigestInfo` (RFC 2246 sections 4.7 and 7.4.3). The value is a private-use code point
+/// of this crate (`0xFE01`), **never sent on the wire**: those versions have no `signature_algorithms`. It is valid
+/// only under [`ProtocolVersion::Tls10`] and [`ProtocolVersion::Tls11`]; under TLS 1.2 and 1.3 it is
+/// `illegal_parameter`.
+pub const LEGACY_RSA_MD5_SHA1: SignatureScheme = SignatureScheme(0xFE01);
 
 pub use crate::auth::ProtocolVersion;
 
@@ -205,6 +213,42 @@ fn strength(h: HashAlg) -> u32 {
     }
 }
 
+/// The signatures of TLS 1.0 and 1.1: [`LEGACY_RSA_MD5_SHA1`] with an RSA key and [`ECDSA_SHA1`] (RFC 4492 section
+/// 5.4, SHA-1 over the signed content, any curve) with an EC key. Nothing else is valid there. The version is the
+/// caller's opt-in, so [`Policy::allow_legacy`] is not consulted.
+fn verify_legacy(
+    scheme: SignatureScheme,
+    key: &PublicKeyMaterial<'_>,
+    content: &[u8],
+    sig: &[u8],
+) -> Result<(), Error> {
+    match (scheme, key) {
+        (LEGACY_RSA_MD5_SHA1, PublicKeyMaterial::Rsa { modulus, exponent }) => {
+            let k = RsaPublicKey::from_be_bytes(modulus, exponent).map_err(|_| BAD_KEY)?;
+            let mut block = [0u8; 36];
+            block[..16].copy_from_slice(Md5::digest(content).as_bytes());
+            block[16..].copy_from_slice(Sha1::digest(content).as_bytes());
+            k.verify_pkcs1_v15_raw(&block, sig).map_err(|_| DECRYPT)
+        }
+        (ECDSA_SHA1, PublicKeyMaterial::Ec(point)) => {
+            let digest = Sha1::digest(content);
+            let r = match point.len() {
+                65 => {
+                    let q = p256::PublicKey::from_sec1_uncompressed(point).map_err(|_| BAD_KEY)?;
+                    ecdsa::p256::verify_der(&q, digest.as_bytes(), sig)
+                }
+                97 => {
+                    let q = p384::PublicKey::from_sec1_uncompressed(point).map_err(|_| BAD_KEY)?;
+                    ecdsa::p384::verify_der(&q, digest.as_bytes(), sig)
+                }
+                _ => return Err(BAD_KEY),
+            };
+            r.map_err(|_| DECRYPT)
+        }
+        _ => Err(ILLEGAL),
+    }
+}
+
 /// Verifies `sig` over `content` with the strict [`Policy`].
 ///
 /// # Errors
@@ -233,6 +277,9 @@ pub fn verify_with_policy(
     version: ProtocolVersion,
     policy: Policy,
 ) -> Result<(), Error> {
+    if version < ProtocolVersion::Tls12 {
+        return verify_legacy(scheme, key, content, sig);
+    }
     let spec = classify(scheme)?;
     let legacy_hash = spec.hash == HashAlg::Sha1;
     match version {

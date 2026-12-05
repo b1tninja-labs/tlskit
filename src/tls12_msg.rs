@@ -278,7 +278,7 @@ fn is_ip_literal(name: &str) -> bool {
 
 /// The `HostName` to send for a configured server name: ASCII "without a trailing dot", and `None` for a literal IP
 /// address, which "is not permitted in `HostName`" (RFC 6066 section 3). The name stays the one the Authenticator sees.
-fn sni_host_name(name: &str) -> Result<Option<&str>> {
+pub(crate) fn sni_host_name(name: &str) -> Result<Option<&str>> {
     if name.is_empty() || !name.is_ascii() || name.len() > 255 {
         return Err(Error::Invalid("server name"));
     }

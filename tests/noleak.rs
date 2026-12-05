@@ -17,6 +17,7 @@
 mod cache_support;
 mod common;
 mod dtls_support;
+mod legacy_support;
 mod tls12_resume_support;
 mod tls12_support;
 
@@ -482,6 +483,55 @@ const INVENTORY: &[(&str, &str, Class, &str)] = &[
         "EcdsaSigner",
         Class::Secret,
         "a P-256 or P-384 secret scalar",
+    ),
+    (
+        "md5.rs",
+        "Md5",
+        Class::NoDebug,
+        "a hash state: absorbs the HMAC key pads and secrets of the TLS 1.0 PRF",
+    ),
+    (
+        "tls10.rs",
+        "Client",
+        Class::Secret,
+        "the legacy engine over the record layer: master secret, keys",
+    ),
+    (
+        "tls10.rs",
+        "Config",
+        Class::Public,
+        "caller configuration: names, suites, groups",
+    ),
+    ("tls10.rs", "Event", Class::Plaintext, "ApplicationData"),
+    (
+        "tls10.rs",
+        "Offered",
+        Class::Public,
+        "what an externally built ClientHello offered: extension types",
+    ),
+    (
+        "tls10_server.rs",
+        "Credential",
+        Class::Secret,
+        "the server's private key",
+    ),
+    (
+        "tls10_server.rs",
+        "Server",
+        Class::Secret,
+        "the legacy test peer over the record layer",
+    ),
+    (
+        "tls10_server.rs",
+        "ServerConfig",
+        Class::Secret,
+        "the credential",
+    ),
+    (
+        "tls10_server.rs",
+        "ServerKey",
+        Class::Secret,
+        "an RSA or P-256 private key",
     ),
     (
         "tls12.rs",
@@ -2100,6 +2150,7 @@ fn no_secret_in_debug_or_error() {
     tls12_engines(&mut cov);
     tls12_client(&mut cov);
     tls12_server(&mut cov);
+    tls10_family(&mut cov);
     tls13_server_and_resumption(&mut cov);
     tls_facade(&mut cov);
     tls12_resumption(&mut cov);
@@ -2301,6 +2352,33 @@ const WIPES: &[(&str, &str, Wipe)] = &[
     ),
     ("resume.rs", "Ticket13", Own),
     ("rsa.rs", "RsaPrivateKey", Via("bignum.rs", "Uint")),
+    ("md5.rs", "Md5", Own),
+    ("tls10.rs", "Client", ViaGeneric("tls10.rs", "Secret")),
+    (
+        "tls10.rs",
+        "Event",
+        No("plaintext handed to the caller, who owns it"),
+    ),
+    (
+        "tls10_server.rs",
+        "Credential",
+        ViaGeneric("bignum.rs", "Uint"),
+    ),
+    (
+        "tls10_server.rs",
+        "Server",
+        ViaGeneric("tls10_server.rs", "Secret"),
+    ),
+    (
+        "tls10_server.rs",
+        "ServerConfig",
+        ViaGeneric("bignum.rs", "Uint"),
+    ),
+    (
+        "tls10_server.rs",
+        "ServerKey",
+        ViaGeneric("bignum.rs", "Uint"),
+    ),
     ("sha1.rs", "Sha1", Own),
     ("sha2.rs", "$name", ViaGeneric("sha2.rs", "Core256")),
     ("dtls.rs", "Client", ViaGeneric("tls12.rs", "Secret")),
@@ -2486,6 +2564,64 @@ fn the_drop_check_rejects_a_drop_that_does_not_wipe() {
         !has_wiping_drop("hmac.rs", "Hmac"),
         "Hmac has no Drop of its own"
     );
+}
+
+// ------------------------------------------------------------------ the legacy TLS 1.0 and 1.1 family
+
+fn tls10_family(cov: &mut Coverage) {
+    use legacy_support::{
+        Auth, client_config, credential, drain, pump, random, rsa_key, server_config,
+    };
+    use tlskit::tls10::{Client, Event, LegacyVersion};
+    use tlskit::tls10_server::Server;
+
+    let key = rsa_key();
+    let base: Vec<(&'static str, Vec<u8>)> = vec![
+        ("rsa private exponent", key.d.clone()),
+        ("ecdsa private key", vec![0x42; 32]),
+    ];
+    for rsa in [true, false] {
+        let cred = credential(rsa);
+        assert_debug_clean("tls10_server::Credential", &cred, &as_marks(&base));
+        assert_debug_clean("tls10_server::ServerKey", &cred.key, &as_marks(&base));
+        cov.hit("tls10_server.rs", "Credential");
+        cov.hit("tls10_server.rs", "ServerKey");
+    }
+    let scfg = server_config(true, LegacyVersion::Tls10, LegacyVersion::Tls11);
+    assert_debug_clean("tls10_server::ServerConfig", &scfg, &as_marks(&base));
+    cov.hit("tls10_server.rs", "ServerConfig");
+    for version in [LegacyVersion::Tls10, LegacyVersion::Tls11] {
+        let mut c =
+            Client::new(client_config(version, version), random(61), Auth::default()).unwrap();
+        let mut s = Server::new(server_config(true, version, version), random(62)).unwrap();
+        pump(&mut c, &mut s).unwrap();
+        let plain = PLAIN.to_vec();
+        let mut marks = base.clone();
+        marks.push(("master secret", c.main_secret().unwrap().to_vec()));
+        marks.push(("plaintext", plain.clone()));
+        let m = as_marks(&marks);
+        c.send_application_data(&plain).unwrap();
+        s.handle_input(&c.take_output()).unwrap();
+        s.send_application_data(&plain).unwrap();
+        c.handle_input(&s.take_output()).unwrap();
+        assert_debug_clean("tls10::Client", &c, &m);
+        assert_debug_clean("tls10_server::Server", &s, &m);
+        cov.hit("tls10.rs", "Client");
+        cov.hit("tls10_server.rs", "Server");
+        for ev in drain(&mut c) {
+            assert_debug_clean("tls10::Event", &ev, &m);
+            if matches!(ev, Event::ApplicationData(_)) {
+                cov.hit("tls10.rs", "Event");
+            }
+        }
+        // A failure: a corrupted record gives an alert and an error with no secret in either.
+        c.send_application_data(&plain).unwrap();
+        let mut wire = c.take_output();
+        *wire.last_mut().unwrap() ^= 1;
+        let e = s.handle_input(&wire).unwrap_err();
+        assert_error_clean("tls10_server bad record", &e, &m);
+        assert_debug_clean("tls10_server::Server after a failure", &s, &m);
+    }
 }
 
 // ------------------------------------------------------------------ the TLS 1.2 server

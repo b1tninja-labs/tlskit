@@ -84,12 +84,20 @@ impl SignatureScheme {
     pub const RSA_PSS_RSAE_SHA512: Self = Self(0x0806);
 }
 
-/// The protocol whose rules apply to a handshake. Ordered: `Tls12 < Tls13`. DTLS 1.2 is [`ProtocolVersion::Tls12`]
-/// (the signature rules are the same). It is defined here so that [`ServerAuth::version`] and
-/// [`crate::sigverify::verify`] share one type; it is re-exported as `sigverify::ProtocolVersion` and
+/// The protocol whose rules apply to a handshake. Ordered: `Tls10 < Tls11 < Tls12 < Tls13`. DTLS 1.2 is
+/// [`ProtocolVersion::Tls12`] (the signature rules are the same). It is defined here so that [`ServerAuth::version`]
+/// and [`crate::sigverify::verify`] share one type; it is re-exported as `sigverify::ProtocolVersion` and
 /// `tls::ProtocolVersion`.
+///
+/// `Tls10` and `Tls11` exist only for the opt-in legacy engines (`tls10`, RFC 8996 says both MUST NOT be used): a
+/// default [`crate::tls::Config`] never reaches them, and an Authenticator that never expects them can treat both as
+/// "refuse" (`sigverify::verify` does not verify a TLS 1.2 or 1.3 scheme under them).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ProtocolVersion {
+    /// TLS 1.0 (RFC 2246, Historic): the `ServerKeyExchange` signature is `MD5 || SHA-1` for RSA and SHA-1 for ECDSA.
+    Tls10,
+    /// TLS 1.1 (RFC 4346, Historic): the same signatures as TLS 1.0.
+    Tls11,
     /// TLS 1.2 or DTLS 1.2 (RFC 5246 wire text, with the deltas of RFC 9846 Appendix D).
     Tls12,
     /// TLS 1.3 (RFC 9846).
@@ -110,7 +118,9 @@ pub struct ServerAuth<'a> {
     /// The signature scheme the server used.
     pub scheme: SignatureScheme,
     /// The octets the signature covers: for TLS 1.3 the `CertificateVerify` content (64 spaces, the context string, a
-    /// zero octet and the transcript hash); for TLS 1.2 `client_random || server_random || ServerKeyExchange` parameters.
+    /// zero octet and the transcript hash); for TLS 1.2 and for TLS 1.0 and 1.1
+    /// `client_random || server_random || ServerKeyExchange` parameters (the hash is the scheme's, or `MD5 || SHA-1`
+    /// for `sigverify::LEGACY_RSA_MD5_SHA1`).
     pub signed_content: &'a [u8],
     /// The signature as sent.
     pub signature: &'a [u8],

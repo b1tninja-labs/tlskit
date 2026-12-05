@@ -197,3 +197,26 @@ extension); a caller of the engine directly adds `ClientExtension::PskKeyExchang
 
 Confirmed 2026-12-05 by the rdpkit session against the real Windows Server 2025 guest: `tools/rdpconnect` built on this change, with its own resumption
 workaround switched off, reached the Active state (TLS 1.3, suite 0x1302, CredSSP v6, no errors, the desktop drawn at 1024x768).
+
+## Legacy TLS 1.0 and 1.1 (2026-12-05, one time, outside `cargo test`)
+
+Peer: OpenSSL 3.5.6 (7 Apr 2026, Git for Windows `usr/bin/openssl.exe`, MSYS). **What worked with no provider or build change:** `s_server -tls1` or `-tls1_1` (TLS 1.0 and 1.1 are
+compiled in), `-cipher '<suite>@SECLEVEL=0'` (the `@SECLEVEL=0` suffix is what lowers the security level for TLS 1.0, 1.1 and SHA-1 signatures; without it OpenSSL 3 refuses the version),
+`-www` for an HTTP answer. No legacy provider was needed (it is for MD2, RC4-40 and the like, not for these suites). Certificates: `openssl req -x509 -newkey rsa:2048` and
+`-newkey ec -pkeyopt ec_paramgen_curve:prime256v1`, `-subj /CN=localhost` (set `MSYS2_ARG_CONV_EXCL=*` in Git Bash or the `/CN` is mangled to a path). The client was a scratch program
+outside the repository (a `tlskit` and `tlskit-pki` path dependency, `std::net::TcpStream`; its Authenticator verified the `ServerKeyExchange` signature through `sigverify` with the key
+read from the certificate by `tlskit-pki`).
+
+| Peer role | Offer | Result |
+|---|---|---|
+| `s_server -tls1`, RSA cert | engine, `0xC013` `0xC014` `0x002F` `0x0035` | handshake, EMS agreed, `GET /` answered, `close_notify`; signature verified (`MD5 \|\| SHA-1`, 256 octets) |
+| `s_server -tls1`, EC cert | engine, `0xC009` `0xC00A` | same, ECDSA over SHA-1 verified |
+| `s_server -tls1_1`, RSA and EC certs | engine, all six suites | same, TLS 1.1 |
+| `s_server -tls1` / `-tls1_1` | facade, floor 1.0, ceiling 1.3 / 1.2 / 1.1 | `LegacyProtocol(Tls10 or Tls11)` first, data, close. With ceiling 1.3 it needed `0x0302` and `0x0301` in `supported_versions`: before that was added OpenSSL answered `protocol_version`, because it picks only from that extension (RFC 9846 section 4.2.1) |
+| `s_server -tls1_2`, `-tls1_3` | facade, floor 1.0 | TLS 1.2 or 1.3 negotiated, no warning event |
+| `s_server -tls1`, client floor 1.1 | engine | refused (`server version outside the offered range`) |
+| `s_client -tls1` / `-tls1_1` against `tls10_server` | `ECDHE-RSA-AES128-SHA`, `ECDHE-RSA-AES256-SHA`, `ECDHE-ECDSA-AES128-SHA`, `AES128-SHA`, `AES256-SHA` | handshake completes, data both ways, `close_notify` |
+
+OpenSSL sends an empty application record before the data of a TLS 1.0 write (its own BEAST countermeasure); the engine accepts it (a zero-length application record is legal, RFC 2246
+section 6.2.1 is not among the sections read: observed, not derived). The extended master secret was agreed in every run. Not run: Windows (Schannel) 7 or Server 2008 R2 guests (the RDP peer
+class this exists for; the owner's lab), other TLS libraries, 3DES.

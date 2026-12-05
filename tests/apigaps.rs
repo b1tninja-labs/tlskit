@@ -1439,17 +1439,30 @@ fn a_protected_alert_after_the_handshake_reaches_the_dtls_engines() {
     assert_eq!((alert, closed), (None, true));
 }
 
-// ================================================================ (6) legacy TLS 1.0 and 1.1: an owner decision
+// ================================================================ (6) legacy TLS 1.0 and 1.1: built as an opt-in (2026-12-05)
 
-// The decision question, the RFC 8996 status and the shape of an opt-in are in the ROADMAP row `Legacy TLS 1.0 and 1.1`
-// and in `docs/notes/apigaps.md`. In short: RFC 8996 section 4 and 5 (read) say TLS 1.0 and TLS 1.1 MUST NOT be used,
-// that negotiating either from any version of TLS MUST NOT be permitted, and that a hello carrying {03,01} or {03,02}
-// is answered with `protocol_version`. If the owner wants unpatched Windows 7 and Server 2008 R2 guests reachable
-// (MS-RDPBCGR PROTOCOL_SSL), an opt-in would be a default-off cargo feature `legacy-tls` plus a default-off runtime
-// `LegacyPolicy` on `tls::Config`, an engine of its own for the 1.0 and 1.1 key schedule and record protection, and an
-// event that tells the caller the connection is legacy. This stub is filled in only if that decision is made.
+// RFC 8996 (BCP 195, current) says TLS 1.0 and 1.1 MUST NOT be used and that their negotiation MUST NOT be permitted.
+// The owner decision of 2026-12-05 (D12) builds them anyway as an explicit, named opt-in that no default path reaches
+// (`docs/notes/legacy-tls.md`; the engine and its loopback, interop and mutation tests are `tests/legacy_tls.rs`).
+// This was the stub of the open row; it is filled in with the one property that belongs to the API-gap list: the
+// default configuration refuses a floor below TLS 1.2, and the opt-in is a typed value of its own.
 #[test]
-#[ignore = "not implemented: owner decision pending (RFC 8996 forbids negotiating TLS 1.0 and 1.1); see ROADMAP row Legacy TLS 1.0 and 1.1"]
 fn legacy_tls_1_0_and_1_1_opt_in_is_an_owner_decision() {
-    unimplemented!("owner decision pending");
+    use tlskit::tls::{Config, ConfigError, LegacyTls};
+    let default = Config::builder().build().unwrap();
+    assert_eq!(default.legacy_tls(), LegacyTls::Refused);
+    assert_eq!(default.floor(), ProtocolVersion::Tls12);
+    for floor in [ProtocolVersion::Tls10, ProtocolVersion::Tls11] {
+        let mut b = Config::builder();
+        b.floor = floor;
+        assert_eq!(b.build().unwrap_err(), ConfigError::LegacyTlsNotAllowed);
+    }
+    let opted = Config::builder()
+        .with_legacy_tls(ProtocolVersion::Tls11)
+        .build()
+        .unwrap();
+    assert_eq!(
+        (opted.legacy_tls(), opted.floor()),
+        (LegacyTls::Allowed, ProtocolVersion::Tls11)
+    );
 }
