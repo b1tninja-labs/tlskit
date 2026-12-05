@@ -783,7 +783,12 @@ fn selection_rules() {
     let mut cfg = both_creds();
     cfg.groups = vec![NamedGroup::SECP384R1, NamedGroup::X25519];
     assert_eq!(selected(cfg, &spec).unwrap().f.ske.unwrap().group, P384);
+    // A finite-field group in the list (0x0100 is ffdhe2048) and no acceptable suite: insufficient_security (RFC 7919
+    // section 4); without the finite-field group the same hello is handshake_failure.
     spec = Spec::new(0xc02b, X25519).set(GROUPS, &v16(&[0, 25, 0x01, 0x00]));
+    let (_, a) = selected(both_creds(), &spec).err().unwrap();
+    assert_eq!(a, Some(Alert::InsufficientSecurity));
+    spec = Spec::new(0xc02b, X25519).set(GROUPS, &v16(&[0, 25]));
     let (_, a) = selected(both_creds(), &spec).err().unwrap();
     assert_eq!(a, Some(Alert::HandshakeFailure));
     let (_, a) = selected(both_creds(), &Spec::new(0xc02b, X25519).without(GROUPS))

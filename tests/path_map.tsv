@@ -60,7 +60,7 @@ src/wire.rs	apigaps,audit_dtls,audit_tls12,auth,compliance_dtls12,dtls,dtls_serv
 src/x25519.rs	apigaps,audit_dtls,audit_ec,audit_hash,audit_record,audit_rsa,audit_tls12,audit_tls13,auth,bignum,compliance_dtls12,constant_time,dtls,dtls_frag,dtls_server,ec_x25519,exporter,facade_resume,fuzz_sweep,hash,hkdf,hmac,loopback,noleak,pk_speed,prf,rdp_needs,record,record_version,resume,review12,review13,review_dtls,robustness,robustness_servers,rsa,second_reader,send,sigverify,timing,tls12,tls12_cbc,tls12_resume,tls12_server,tls13,tls13_server,tls_facade,traces,wipe,wycheproof,wycheproof_extra
 src/tls12_resume.rs	=tls12
 src/lib.rs	-
-*	compliance_sync,docs_sync,dtls13,path_map_sync,smoke
+*	compliance_rfc5246,compliance_sync,docs_sync,dtls13,path_map_sync,smoke
 tlskit-cli/src/args.rs	tlskit-cli:audit,tlskit-cli:formats
 tlskit-cli/src/certs.rs	tlskit-cli:audit,tlskit-cli:commands,tlskit-cli:formats
 tlskit-cli/src/common.rs	tlskit-cli:audit,tlskit-cli:formats

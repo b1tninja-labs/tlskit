@@ -339,3 +339,11 @@ RFC 9846 conformance matrix (`compliance`, 2026-12-05), through `rfc_info`, `rfc
 `view=normative` (every paragraph that has a BCP 14 keyword), the plain text of §9.2, Appendix B.3.1.3, B.3.1.4, D and E.1, and the errata list (one verified, eid 9040 on 
 Appendix E.2, applied). Not read: the plain text of §4.1 to §8 outside the paragraphs above (the earlier `review13` pass read §4.3, §4.5.2 and §7), RFC 7250, RFC 6066, 
 RFC 6960, RFC 7919, RFC 9963. The matrix is `docs/compliance/rfc9846.tsv`; `docs/notes/compliance-rfc9846.md` has the details.
+RFC 5246 conformance matrix (`comp5246`, 2026-12-05), through `rfc_read` (`view=normative` over the whole text of each document),
+`rfc_info`, `rfc_errata` and `rfc_grep`: RFC 5246 (PROPOSED STANDARD, state OBSOLETE, obsoleted by RFC 8446 and RFC 9846, still the only
+text of the TLS 1.2 handshake and record layer; all 10 verified errata read) with appendix A.5 in plain text; the updates RFC 5746, RFC 7627
+(OBSOLETE, RFC 9846), RFC 7507 (OBSOLETE, RFC 8996; §2, §3 in plain text), RFC 7905 (no BCP 14 keyword), RFC 5288, RFC 5289, RFC 8422 (OBSOLETE,
+RFC 9846; §6 in plain text), RFC 7919, RFC 8996, RFC 10015, RFC 7465, RFC 7685, RFC 6066; and from RFC 9846 §1.4, §4.2.3 and §9.3. Suite code points from
+RFC 5246 A.5, RFC 4492 §6 (OBSOLETE, RFC 8422), RFC 5288 §3 and RFC 5289 §3 by `rfc_grep`; extension types from RFC 6066 §1.1. The rows, their
+statuses and the tests are in `docs/compliance/`; what was and was not read is in `docs/notes/compliance-rfc5246.md`. Not read in plain text: the
+explanatory text around most rows, RFC 7905 §2, RFC 5077, RFC 8446.

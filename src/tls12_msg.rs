@@ -253,7 +253,13 @@ pub struct ClientHelloParams<'a> {
     pub signature_schemes: &'a [SignatureScheme],
     /// Also send `supported_versions` listing 1.3 then 1.2 (a TLS 1.3 capable client).
     pub offer_tls13: bool,
+    /// Append `TLS_FALLBACK_SCSV` after every other suite (RFC 7507 section 4): this hello retries after a failed
+    /// attempt at a higher version.
+    pub fallback_scsv: bool,
 }
+
+/// `TLS_FALLBACK_SCSV`, a signalling value and not a suite (RFC 7507 section 2).
+pub const TLS_FALLBACK_SCSV: u16 = 0x5600;
 
 /// Whether `name` is an IPv4 dotted quad or contains a colon (an IPv6 literal, bracketed or not).
 fn is_ip_literal(name: &str) -> bool {
@@ -324,6 +330,10 @@ pub fn encode_client_hello(p: &ClientHelloParams<'_>) -> Result<Vec<u8>> {
     w.vec16(|w| {
         for s in p.suites {
             w.u16(s.0);
+        }
+        if p.fallback_scsv {
+            // Last, after every suite the client means to negotiate (RFC 7507 section 4).
+            w.u16(TLS_FALLBACK_SCSV);
         }
         Ok(())
     })?;

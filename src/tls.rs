@@ -813,6 +813,8 @@ impl Config {
             allow_rsa_key_transport: self.allow_rsa_key_transport,
             require_extended_master_secret: self.ems == ExtendedMainSecret::Required,
             tls13_capable: self.ceiling >= ProtocolVersion::Tls13,
+            // The facade builds its own ClientHello and never adds TLS_FALLBACK_SCSV (ROADMAP: facade fallback option).
+            fallback_scsv: false,
         }
     }
 
