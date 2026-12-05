@@ -78,6 +78,7 @@ kept in step with the directory:
 - `audit-tls13.md`: the mutation audit of the TLS 1.3 engines and the facade (`tls13*`, `tls`, `resume`, `exporter`, `sigverify`, `signer`) and its soak test (`tests/audit_tls13.rs`).
 - `audit-ec.md`: the mutation audit of the EC modules (`x25519`, `p256`, `p384`, `ecdsa`; `tests/audit_ec.rs`).
 - `audit-hash.md`: the mutation audit of `hash`, `sha1`, `sha2`, `hmac`, `hkdf`, `prf` and `ct` (`tests/audit_hash.rs`).
+- `audit-record.md`: the mutation audit of the record layer (`record`, `record_tls12`, `record_tls13`, `record_dtls`, with the early-data skip of `tls13_server`), mutant to test (`tests/audit_record.rs`).
 - `audit-rsa.md`: the audit of `rsa` and `bignum` against RFC 8017 and the mutation results (`tests/audit_rsa.rs`).
 - `audit-tls12.md`: the mutation audit of the TLS 1.2 engines (`tls12`, `tls12_msg`, `tls12_events`, `tls12_cbc`, `tls12_resume`, `tls12_server`, `tls12_server_resume`; `tests/audit_tls12.rs`).
 - `c2sp-survey.md`: research on C2SP material that could be added to `primarysource`; no code.
