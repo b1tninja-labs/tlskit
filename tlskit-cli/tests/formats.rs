@@ -519,3 +519,38 @@ fn host_and_port_split_with_brackets_for_ipv6() {
     assert!(split("example.org:65536").is_err());
     assert!(split(":443").is_err());
 }
+
+/// Interop round two (docs/notes/interop.md): `inspect` and the connect report printed `unknown_suite(0xc024)` and
+/// `unknown_extension(35)` for suites the TLS 1.2 engine negotiates and an extension it sends. The bytes are the
+/// `ClientHello` record of `openssl s_client -tls1_2` (OpenSSL 3.5.6, loopback, no SNI), captured by a TCP relay;
+/// provenance in docs/notes/oracles.md.
+#[test]
+fn inspect_names_the_cbc_suites_and_session_ticket_of_an_openssl_hello() {
+    let hello = unhex(
+        "16030100ba010000b60303f329f2f15893e389e6b43a29b402055368c5950eb3cc34c2379a4234524ee85b000036c02cc030\
+         009fcca9cca8ccaac02bc02f009ec024c028006bc023c0270067c00ac0140039c009c0130033009d009c003d003c0035002f\
+         01000057ff01000100000b000403000102000a000c000a001d0017001e00180019002300000016000000170000000d002a00\
+         28040305030603080708080809080a080b080408050806040105010601030303010302040205020602",
+    )
+    .expect("hex");
+    let items = inspect_stream(&hello, false);
+    let text = items
+        .iter()
+        .flat_map(|i| i.lines.iter().cloned())
+        .collect::<Vec<_>>()
+        .join("\n");
+    for want in [
+        "TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA384 (0xc024)",
+        "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384 (0xc028)",
+        "TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256 (0xc023)",
+        "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256 (0xc027)",
+        "TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA (0xc00a)",
+        "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA (0xc013)",
+        "session_ticket(35)",
+    ] {
+        assert!(text.contains(want), "missing {want} in:\n{text}");
+    }
+    assert!(!text.contains("unknown_extension(35)"));
+    // 0x009f (a DHE suite the crate does not implement) stays unnamed.
+    assert!(text.contains("unknown_suite(0x009f)"));
+}

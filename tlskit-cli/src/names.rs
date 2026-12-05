@@ -95,6 +95,7 @@ pub fn extension(t: u16) -> String {
         20 => "server_certificate_type",
         21 => "padding",
         23 => "extended_master_secret",
+        35 => "session_ticket",
         27 => "compress_certificate",
         28 => "record_size_limit",
         34 => "delegated_credential",
@@ -195,6 +196,16 @@ pub const SUITES: &[(u16, &str)] = &[
     (0xc030, "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384"),
     (0xcca8, "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256"),
     (0xcca9, "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256"),
+    // The CBC suites the TLS 1.2 engine can negotiate when a caller enables them (`tlskit::tls12_cbc`,
+    // `tlskit::record_tls12`); named as those modules name them (RFC 8422 section 6, RFC 5289 section 3.1).
+    (0xc009, "TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA"),
+    (0xc00a, "TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA"),
+    (0xc013, "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA"),
+    (0xc014, "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA"),
+    (0xc023, "TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256"),
+    (0xc024, "TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA384"),
+    (0xc027, "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256"),
+    (0xc028, "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384"),
 ];
 
 /// A cipher suite as `NAME (0xXXXX)`.
