@@ -1137,6 +1137,45 @@ fn tls12_resumption_falls_back_to_a_full_handshake() {
 }
 
 #[test]
+fn tls12_resumption_requires_the_same_server_name() {
+    // RFC 6066 section 3: a session is resumed only for the name it was created for, by id and by ticket; another
+    // name (or none) is a full handshake, never an alert. A case-different spelling of the name is the same name.
+    let (suite, group) = (0xc02b, X25519);
+    let later = T0 + 10_000;
+    for by_ticket in [false, true] {
+        for (name, resumes) in [
+            ("EXAMPLE.test", true),
+            ("other.test", false),
+            ("example.tes", false),
+        ] {
+            let cache = SessionCache12::new(4);
+            let mut store = MemorySessionStore::new(4, policy());
+            first12(suite, group, by_ticket, &cache, &mut store);
+            // The client itself offers a session only to the name it was made for, so the stored session is
+            // relabelled: the server is then offered another name with a session it made for NAME.
+            let mut sess = store.get12(NAME, T0).unwrap();
+            sess.server_name = name.into();
+            let mut store = MemorySessionStore::new(4, policy());
+            store.insert12(sess, T0);
+            let r = Resume12::from_store(&mut store, name, policy(), later).with_tickets(by_ticket);
+            let mut cfg = cfg12(suite, group);
+            cfg.server_name = Some(name.into());
+            let mut c = client12(cfg, 2, Some(r));
+            c.now = later;
+            let mut s = server12(creds12(), Some(res12(Some(&cache), true, later)));
+            run(&mut c, &mut s, usize::MAX).unwrap();
+            hs12_done(&mut c, &mut s);
+            assert_eq!(
+                (c.t.resumed(), s.t.handshake().resumed()),
+                (resumes, resumes),
+                "ticket {by_ticket}, name {name:?}"
+            );
+            exchange(&mut c, &mut s, 1000);
+        }
+    }
+}
+
+#[test]
 fn tls12_resumption_and_the_extended_main_secret() {
     // A real session, copied into a client record that claims it had or had not used the extension (the client's
     // session type is public data), and the server's cache seeded with the same master secret: this drives the EMS
@@ -1156,7 +1195,7 @@ fn tls12_resumption_and_the_extended_main_secret() {
     };
     let attempt = |client_ems: bool, server_ems: bool, allow: bool| {
         let cache = SessionCache12::new(4);
-        cache.insert(&id, &master, suite, server_ems, T0);
+        cache.insert(&id, &master, suite, server_ems, T0, Some(NAME));
         let mut c = client12(
             cfg12(suite, group),
             2,

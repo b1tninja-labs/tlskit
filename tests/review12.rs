@@ -3182,7 +3182,6 @@ fn server_resumes_by_id_and_the_abbreviated_flight_matches_the_rfc() {
 }
 
 #[test]
-#[ignore = "not implemented: known defect: a session cached for one server_name is resumed for another (RFC 6066 section 3, MUST NOT)"]
 fn server_does_not_resume_a_session_for_a_different_server_name() {
     let cache = SessionCache12::new(4);
     let ch1 = ch_msg(
@@ -3208,13 +3207,18 @@ fn server_does_not_resume_a_session_for_a_different_server_name() {
     let (mut server, _) = server_with_r(|_| {}, cached(&cache));
     let (failed, out) = send_ch(&mut server, &ch2);
     assert!(!failed);
-    let m = split_hs(&parse_records(&out)[0].2);
-    assert_ne!(
-        &m[0].1[35..67],
-        &sid[..],
-        "the server must start a new session, not echo the id"
+    assert!(
+        !server.handshake().resumed(),
+        "a different server_name is a full handshake, not an abort"
     );
-    assert!(!server.handshake().resumed());
+    // A full flight: ServerHello, Certificate, ServerKeyExchange, ServerHelloDone. (The id itself may repeat: this
+    // test's server draws from the same deterministic randomness as the first one.)
+    let all: Vec<u8> = parse_records(&out)
+        .iter()
+        .flat_map(|r| r.2.clone())
+        .collect();
+    let order: Vec<u8> = split_hs(&all).iter().map(|m| m.0).collect();
+    assert_eq!(order, vec![2, 11, 12, 14]);
 }
 
 #[test]

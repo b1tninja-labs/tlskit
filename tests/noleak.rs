@@ -3310,7 +3310,7 @@ fn server_side_resumption(cov: &mut Coverage) {
     cov.hit("tls13_server_resume.rs", "TicketLedger");
 
     let cache = SessionCache12::new(4);
-    cache.insert(&[7u8; 32], &master, 0xc02b, true, 1);
+    cache.insert(&[7u8; 32], &master, 0xc02b, true, 1, None);
     assert_debug_clean("SessionCache12", &cache, &marks);
     cov.hit("tls12_server_resume.rs", "SessionCache12");
     let r12 = Resumption12 {

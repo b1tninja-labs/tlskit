@@ -32,6 +32,7 @@
 
 use alloc::collections::VecDeque;
 use alloc::rc::Rc;
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 use core::fmt;
@@ -44,7 +45,7 @@ use crate::wire::{Reader, Writer};
 
 /// The additional data bound into a TLS 1.2 ticket, distinct from the TLS 1.3 one.
 const CONTEXT12: &[u8] = b"tlskit tls12 ticket v1";
-const RECORD_VERSION: u8 = 1;
+const RECORD_VERSION: u8 = 2;
 
 /// The session id cache shared by the connections of one server (a cheap-to-clone handle).
 #[derive(Clone)]
@@ -59,6 +60,7 @@ struct Entry {
     suite: u16,
     ems: bool,
     created_ms: u64,
+    server_name: Option<String>,
 }
 
 impl Drop for Entry {
@@ -97,7 +99,21 @@ impl SessionCache12 {
 
     /// Adds a session, replacing one with the same id and evicting the oldest when full. The engine calls this
     /// when a full handshake completes; a caller may also use it to restore sessions it persisted.
-    pub fn insert(&self, id: &[u8], master: &[u8; 48], suite: u16, ems: bool, now_ms: u64) {
+    ///
+    /// `server_name` is the host name the session was created for (`None` when the `ClientHello` carried no
+    /// `server_name`). A later `ClientHello` resumes the session only with the same name (RFC 6066 section 3, MUST
+    /// NOT otherwise); see [`server_names_match`]. This parameter was added after the first release of the cache:
+    /// a caller that restores sessions it persisted without a name passes `None`, and those sessions are then
+    /// resumed only by hellos without a `server_name`.
+    pub fn insert(
+        &self,
+        id: &[u8],
+        master: &[u8; 48],
+        suite: u16,
+        ems: bool,
+        now_ms: u64,
+        server_name: Option<&str>,
+    ) {
         let mut v = self.entries.borrow_mut();
         v.retain(|e| e.id != id);
         if v.len() >= self.capacity {
@@ -109,6 +125,7 @@ impl SessionCache12 {
             suite,
             ems,
             created_ms: now_ms,
+            server_name: server_name.map(String::from),
         });
     }
 
@@ -121,6 +138,7 @@ impl SessionCache12 {
             ems: e.ems,
             created_ms: e.created_ms,
             by_ticket: false,
+            server_name: e.server_name.clone(),
         })
     }
 
@@ -146,6 +164,27 @@ pub(crate) struct Found {
     pub(crate) ems: bool,
     pub(crate) created_ms: u64,
     pub(crate) by_ticket: bool,
+    /// The `server_name` host name the session was created for, if the original hello had one.
+    pub(crate) server_name: Option<String>,
+}
+
+/// Whether a session created for `stored` may be resumed by a hello carrying `offered` (RFC 6066 section 3: the
+/// server "MUST NOT accept the request to resume the session if the server_name extension contains a different
+/// name"; it "proceeds with a full handshake" instead).
+///
+/// Host names are compared as ASCII case-insensitive strings, because RFC 6066 section 3 says "DNS hostnames are
+/// case-insensitive" and that names are ASCII with internationalized names as A-labels. The comparison algorithm
+/// the RFC points to (RFC 5890 section 2.3.2.4) was NOT read; for A-labels already in ASCII a case-insensitive
+/// comparison is what is implemented here (unverified against that section). A session with a name and a hello
+/// without one (or the reverse) is treated as different: the RFC text read does not decide that case, and the
+/// safe answer is a full handshake.
+#[must_use]
+pub fn server_names_match(stored: Option<&str>, offered: Option<&str>) -> bool {
+    match (stored, offered) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        _ => false,
+    }
 }
 
 impl Drop for Found {
@@ -226,6 +265,7 @@ impl Resumption12 {
         master: &[u8; 48],
         suite: u16,
         ems: bool,
+        server_name: Option<&str>,
     ) -> Result<Vec<u8>> {
         let key = self
             .ticket_key
@@ -239,6 +279,16 @@ impl Resumption12 {
         w.u8(u8::from(ems));
         w.bytes(master);
         w.bytes(&self.now_ms.to_be_bytes());
+        match server_name {
+            None => w.u8(0),
+            Some(n) => {
+                w.u8(1);
+                w.vec16(|b| {
+                    b.bytes(n.as_bytes());
+                    Ok(())
+                })?;
+            }
+        }
         let ticket = key.seal(CONTEXT12, nonce, w.as_slice());
         let mut plain = w.into_vec();
         ct::zeroize(&mut plain);
@@ -268,6 +318,11 @@ impl Found {
         let master: [u8; 48] = r.take(48).ok()?.try_into().ok()?;
         let hi = r.u32().ok()?;
         let lo = r.u32().ok()?;
+        let server_name = match r.u8().ok()? {
+            0 => None,
+            1 => Some(String::from_utf8(r.vec16().ok()?.peek_rest().to_vec()).ok()?),
+            _ => return None,
+        };
         r.finish().ok()?;
         Some(Self {
             master,
@@ -275,6 +330,7 @@ impl Found {
             ems,
             created_ms: (u64::from(hi) << 32) | u64::from(lo),
             by_ticket: false,
+            server_name,
         })
     }
 }
@@ -297,19 +353,25 @@ mod tests {
     #[test]
     fn the_cache_replaces_by_id_and_evicts_the_oldest() {
         let c = SessionCache12::new(3);
-        c.insert(b"a", &[1; 48], 0xc02b, true, 10);
-        c.insert(b"b", &[2; 48], 0xc02b, false, 20);
-        c.insert(b"a", &[3; 48], 0xc02c, true, 30);
+        c.insert(b"a", &[1; 48], 0xc02b, true, 10, None);
+        c.insert(b"b", &[2; 48], 0xc02b, false, 20, None);
+        c.insert(b"a", &[3; 48], 0xc02c, true, 30, None);
         assert_eq!(c.len(), 2, "the same id replaces");
         assert_eq!(c.get(b"a").unwrap().master, [3; 48]);
-        c.insert(b"c", &[4; 48], 0xc02b, true, 40);
-        c.insert(b"d", &[5; 48], 0xc02b, true, 50);
+        c.insert(b"c", &[4; 48], 0xc02b, true, 40, Some("c.example"));
+        c.insert(b"d", &[5; 48], 0xc02b, true, 50, None);
         assert!(!c.contains(b"b"), "the oldest went");
         assert!(c.contains(b"a") && c.contains(b"c"));
         let f = c.get(b"c").unwrap();
         assert_eq!(
-            (f.suite, f.ems, f.created_ms, f.by_ticket),
-            (0xc02b, true, 40, false)
+            (
+                f.suite,
+                f.ems,
+                f.created_ms,
+                f.by_ticket,
+                f.server_name.clone()
+            ),
+            (0xc02b, true, 40, false, Some("c.example".into()))
         );
         c.remove(b"a");
         assert!(c.get(b"a").is_none());
@@ -332,7 +394,9 @@ mod tests {
     #[test]
     fn a_ticket_round_trips_and_expires() {
         let r = settings(1_000);
-        let body = r.issue(&mut Counter(0), &[7; 48], 0xcca9, true).unwrap();
+        let body = r
+            .issue(&mut Counter(0), &[7; 48], 0xcca9, true, Some("t.example"))
+            .unwrap();
         // lifetime_hint, then the ticket as a vector.
         let ticket = &body[6..];
         assert_eq!(&body[..4], &3600u32.to_be_bytes());
@@ -345,6 +409,11 @@ mod tests {
             (f.master, f.suite, f.ems, f.created_ms, f.by_ticket),
             ([7; 48], 0xcca9, true, 1_000, true)
         );
+        assert_eq!(f.server_name.as_deref(), Some("t.example"));
+        let none = r
+            .issue(&mut Counter(0), &[7; 48], 0xcca9, true, None)
+            .unwrap();
+        assert_eq!(r.find(Some(&none[6..]), b"").unwrap().server_name, None);
         // Fresh strictly inside the age limit, in the caller's clock, and never from the future.
         assert!(settings(1_000 + 99_999).find(Some(ticket), b"").is_some());
         assert!(settings(1_000 + 100_000).find(Some(ticket), b"").is_none());
@@ -356,9 +425,10 @@ mod tests {
         };
         assert!(other.find(Some(ticket), b"").is_none());
         // A well-formed TLS 1.2 record, sealed with the TLS 1.3 context: only the context says it is not ours.
-        let mut sealed_record = alloc::vec![1, 0xc0, 0x2b, 1];
+        let mut sealed_record = alloc::vec![RECORD_VERSION, 0xc0, 0x2b, 1];
         sealed_record.extend_from_slice(&[1; 48]);
         sealed_record.extend_from_slice(&1_000u64.to_be_bytes());
+        sealed_record.push(0);
         let sealed13 = TicketKey::new([5; 32])
             .seal(b"tlskit tls13 ticket v1", [1; NONCE_LEN], &sealed_record)
             .unwrap();
@@ -369,7 +439,7 @@ mod tests {
         assert!(Resumption12::default().find(Some(ticket), b"").is_none());
         // A presented ticket decides: a valid id in the cache is not used behind a ticket that does not open.
         let cache = SessionCache12::new(2);
-        cache.insert(b"id", &[9; 48], 0xc02b, true, 1_000);
+        cache.insert(b"id", &[9; 48], 0xc02b, true, 1_000, None);
         let with_cache = Resumption12 {
             cache: Some(cache),
             ..settings(1_000)
@@ -381,5 +451,20 @@ mod tests {
         );
         assert!(with_cache.find(None, b"id").is_some());
         assert!(with_cache.find(None, b"").is_none());
+    }
+}
+
+#[cfg(test)]
+mod name_tests {
+    use super::server_names_match as m;
+
+    #[test]
+    fn names_match_only_when_equal_ignoring_ascii_case() {
+        assert!(m(None, None));
+        assert!(m(Some("a.example"), Some("A.Example")));
+        assert!(!m(Some("a.example"), Some("b.example")));
+        assert!(!m(Some("a.example"), None));
+        assert!(!m(None, Some("a.example")));
+        assert!(!m(Some("a.example"), Some("a.example.")));
     }
 }
