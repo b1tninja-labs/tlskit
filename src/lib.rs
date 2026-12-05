@@ -36,6 +36,7 @@
 //! | Handshake engines | `tls13` (client, over handshake messages and over records), `tls12` (client), `tls12_msg` (TLS 1.2 message codecs), `tls10` (**deprecated** TLS 1.0 and 1.1 client, opt-in only, RFC 8996) |
 //! | Server test peers | `tls13_server`, `tls12_server`, `tls13_server_resume`, `tls12_server_resume`, `dtls_server` (the resume modules hold the resumption settings of the two TLS servers), `tls10_server` (the deprecated TLS 1.0 and 1.1 peer), `signer` (ready-made RSA and ECDSA signers for them) |
 //! | DTLS 1.2 | `dtls` (client engine over datagrams), `dtls_server` (server test peer), `dtls_frag`, `dtls_cookie`, `dtls_timer` |
+//! | DTLS 1.3 | `dtls13` (record layer only: unified header, epochs and record numbers, record number encryption, AEAD protection, replay windows, usage limits; no handshake yet) |
 //! | Policy and extras | `auth` (the `Authenticator` trait, client credentials, the request for a client certificate), `resume` (tickets, sessions, the store), `exporter` |
 //!
 //! `Error`, `Alert` and `Result` are re-exported at the root.
@@ -52,6 +53,8 @@ pub mod cbc;
 pub mod chacha;
 pub mod ct;
 pub mod dtls;
+pub mod dtls13;
+mod dtls13_keys;
 pub mod dtls_cookie;
 pub mod dtls_frag;
 pub mod dtls_server;

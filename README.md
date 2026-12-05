@@ -63,6 +63,7 @@ The crate is not published (`publish = false`).
 | Handshake engines | `tls13`, `tls12`, `tls12_msg`, `tls10` (deprecated TLS 1.0 and 1.1 client, opt-in) |
 | Server test peers | `tls13_server`, `tls12_server`, `tls13_server_resume`, `tls12_server_resume`, `dtls_server`, `tls10_server`, `signer` |
 | DTLS 1.2 | `dtls` (client), `dtls_server` (test peer), `dtls_frag`, `dtls_cookie`, `dtls_timer` |
+| DTLS 1.3 | `dtls13` (record layer only) |
 | Policy and extras | `auth`, `resume`, `exporter` |
 
 ## Develop

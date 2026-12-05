@@ -1,33 +1,33 @@
 id	level	role	requirement	status	test	note
-4-2	MUST NOT	both	A plaintext record's 48-bit sequence number may not exceed 2^48-1 (the upper 16 bits of the 64-bit number are zero).	open	dtls13::epoch_counter_and_record_number_reconstruction	
-4-6a	MUST	both	legacy_record_version is {254,253} on every record except an initial ClientHello, which may carry {254,255}.	open	dtls13::unified_header_and_plaintext_record_codec	
-4-6b	MUST	both	legacy_record_version is ignored for all purposes.	open	dtls13::unified_header_and_plaintext_record_codec	
-4-8a	MAY	both	Mix 8-bit and 16-bit sequence numbers (S bit) on one connection.	open	dtls13::unified_header_and_plaintext_record_codec	
-4-12a	MAY	both	Omit the length field (clear L) so the record takes the rest of the datagram.	open	dtls13::unified_header_and_plaintext_record_codec	
-4-12b	MUST	both	Omit the length only on the last record of a datagram.	open	dtls13::unified_header_and_plaintext_record_codec	
+4-2	MUST NOT	both	A plaintext record's 48-bit sequence number may not exceed 2^48-1 (the upper 16 bits of the 64-bit number are zero).	ok	dtls13::epoch_counter_and_record_number_reconstruction	
+4-6a	MUST	both	legacy_record_version is {254,253} on every record except an initial ClientHello, which may carry {254,255}.	ok	dtls13::unified_header_and_plaintext_record_codec	
+4-6b	MUST	both	legacy_record_version is ignored for all purposes.	ok	dtls13::unified_header_and_plaintext_record_codec	
+4-8a	MAY	both	Mix 8-bit and 16-bit sequence numbers (S bit) on one connection.	ok	dtls13::unified_header_and_plaintext_record_codec	
+4-12a	MAY	both	Omit the length field (clear L) so the record takes the rest of the datagram.	ok	dtls13::unified_header_and_plaintext_record_codec	
+4-12b	MUST	both	Omit the length only on the last record of a datagram.	ok	dtls13::unified_header_and_plaintext_record_codec	enforced by Datagram: nothing can be appended after a record without a length
 4-13a	MUST	both	With a negotiated CID, put it in every datagram.	open	dtls13::connection_ids_negotiation_new_connection_id_and_request_connection_id	
 4-13b	MUST NOT	both	Never mix records of several associations in one datagram.	open	dtls13::connection_ids_negotiation_new_connection_id_and_request_connection_id	
 4-13c	MUST	both	Discard the rest of a datagram when a later record's CID names another association.	open	dtls13::connection_ids_negotiation_new_connection_id_and_request_connection_id	
-4.1-2a	MUST	both	First octet alert(21), handshake(22) or ack(26): read the record as DTLSPlaintext.	open	dtls13::datagram_demultiplexing_by_first_octet	
-4.1-2b	MUST	both	Any other first octet whose top three bits are 001: process as DTLSCiphertext.	open	dtls13::datagram_demultiplexing_by_first_octet	
-4.1-2c	MUST	both	Anything else is rejected as a record that failed deprotection.	open	dtls13::datagram_demultiplexing_by_first_octet	
-4.2.1-1a	SHOULD	both	Discard records of earlier epochs.	open	dtls13::epoch_counter_and_record_number_reconstruction	
-4.2.1-1b	MAY	both	Keep earlier-epoch keys up to the MSL for reordering.	open	dtls13::epoch_counter_and_record_number_reconstruction	
-4.2.1-2a	MAY	both	Buffer or discard records of a new epoch that arrive before the handshake completes.	open	dtls13::epoch_counter_and_record_number_reconstruction	
+4.1-2a	MUST	both	First octet alert(21), handshake(22) or ack(26): read the record as DTLSPlaintext.	ok	dtls13::datagram_demultiplexing_by_first_octet	
+4.1-2b	MUST	both	Any other first octet whose top three bits are 001: process as DTLSCiphertext.	ok	dtls13::datagram_demultiplexing_by_first_octet	
+4.1-2c	MUST	both	Anything else is rejected as a record that failed deprotection.	ok	dtls13::datagram_demultiplexing_by_first_octet	
+4.2.1-1a	SHOULD	both	Discard records of earlier epochs.	partial	dtls13::epoch_counter_and_record_number_reconstruction	the receiver keeps older epochs until the engine calls retire_epochs_before; no engine drives it yet
+4.2.1-1b	MAY	both	Keep earlier-epoch keys up to the MSL for reordering.	ok	dtls13::epoch_counter_and_record_number_reconstruction	
+4.2.1-2a	MAY	both	Buffer or discard records of a new epoch that arrive before the handshake completes.	ok	dtls13::epoch_counter_and_record_number_reconstruction	
 4.2.1-2b	SHOULD	both	Buffer them over a reliable transport.	na		datagram transports only
 4.2.1-3	MUST	both	Send a retransmission with the same epoch and keys as the original.	open	dtls13::ack_message_flights_and_the_retransmission_state_machine	
-4.2.1-4	MUST	both	Abandon the association or rekey before the sequence number wraps.	open	dtls13::epoch_counter_and_record_number_reconstruction	
-4.2.1-5	MUST NOT	both	Never let the epoch wrap; terminate the association and start a new one.	open	dtls13::epoch_counter_and_record_number_reconstruction	
-4.2.2-1	RECOMMENDED	both	Rebuild the full epoch and sequence number with the algorithm of section 4.2.2.	open	dtls13::epoch_counter_and_record_number_reconstruction	
-4.2.2-2	SHOULD	both	If the epoch bits match the current epoch, take the full number numerically closest to one above the highest deprotected number.	open	dtls13::epoch_counter_and_record_number_reconstruction	
-4.2.2-3	SHOULD	both	After the handshake, a mismatching epoch maps to the most recent past epoch with the same low bits, then the number is rebuilt for it.	open	dtls13::epoch_counter_and_record_number_reconstruction	
-4.2.3-10a	MUST	both	Reject a ciphertext shorter than 16 octets as a failed deprotection.	open	dtls13::record_number_encryption_with_aes_and_chacha20	
-4.2.3-10b	MUST	both	Pad a short plaintext so the ciphertext reaches the length the mask needs.	open	dtls13::record_number_encryption_with_aes_and_chacha20	
+4.2.1-4	MUST	both	Abandon the association or rekey before the sequence number wraps.	ok	dtls13::epoch_counter_and_record_number_reconstruction	
+4.2.1-5	MUST NOT	both	Never let the epoch wrap; terminate the association and start a new one.	ok	dtls13::epoch_counter_and_record_number_reconstruction	
+4.2.2-1	RECOMMENDED	both	Rebuild the full epoch and sequence number with the algorithm of section 4.2.2.	ok	dtls13::epoch_counter_and_record_number_reconstruction	
+4.2.2-2	SHOULD	both	If the epoch bits match the current epoch, take the full number numerically closest to one above the highest deprotected number.	ok	dtls13::epoch_counter_and_record_number_reconstruction	a tie of exactly half a window takes the higher number (RFC 9000 appendix A.3; RFC 9147 is silent)
+4.2.2-3	SHOULD	both	After the handshake, a mismatching epoch maps to the most recent past epoch with the same low bits, then the number is rebuilt for it.	ok	dtls13::epoch_counter_and_record_number_reconstruction	
+4.2.3-10a	MUST	both	Reject a ciphertext shorter than 16 octets as a failed deprotection.	ok	dtls13::record_number_encryption_with_aes_and_chacha20	
+4.2.3-10b	MUST	both	Pad a short plaintext so the ciphertext reaches the length the mask needs.	ok	dtls13::record_number_encryption_with_aes_and_chacha20	
 4.2.3-11	MUST	both	A future suite not based on AES or ChaCha20 defines its own record-number encryption.	na		binds authors of future suites
 4.3-1a	MUST	both	Each record fits in one datagram.	open	dtls13::path_mtu_record_size_and_the_retransmission_back_off	
 4.3-1b	SHOULD	both	Size records to the PMTU estimate.	open	dtls13::path_mtu_record_size_and_the_retransmission_back_off	
-4.3-2a	MUST	both	The first octet of a datagram begins a record.	open	dtls13::unified_header_and_plaintext_record_codec	
-4.3-2b	MUST NOT	both	A record may not span datagrams.	open	dtls13::unified_header_and_plaintext_record_codec	
+4.3-2a	MUST	both	The first octet of a datagram begins a record.	ok	dtls13::unified_header_and_plaintext_record_codec	
+4.3-2b	MUST NOT	both	A record may not span datagrams.	ok	dtls13::unified_header_and_plaintext_record_codec	
 4.4-3	SHOULD	both	Behave as the PMTU rules of section 4.4 describe (umbrella of the rows below).	open	dtls13::path_mtu_record_size_and_the_retransmission_back_off	
 4.4-5a	SHOULD	both	Let the upper layer obtain the PMTU estimate (UDP, DCCP).	open	dtls13::path_mtu_record_size_and_the_retransmission_back_off	
 4.4-5b	MUST NOT	both	Over TCP or SCTP never write a record larger than 2^14 octets.	na		datagram transports only
@@ -39,20 +39,20 @@ id	level	role	requirement	status	test	note
 4.4-11	SHOULD	both	Handshake PMTU handling prefers quick completion (umbrella of 4.4-12).	open	dtls13::path_mtu_record_size_and_the_retransmission_back_off	
 4.4-12a	SHOULD	both	When a message is too big, fragment it at once.	open	dtls13::path_mtu_record_size_and_the_retransmission_back_off	
 4.4-12b	SHOULD	both	After repeated unanswered retransmissions with unknown PMTU, retransmit with a smaller record size.	open	dtls13::path_mtu_record_size_and_the_retransmission_back_off	
-4.5.1-1	SHOULD	both	Check record numbers with a sliding window, one window per epoch.	open	dtls13::per_epoch_replay_windows_and_invalid_record_handling	
-4.5.1-2a	MUST	both	Start each epoch's counter at zero and reject a duplicate of any record number received in that epoch.	open	dtls13::per_epoch_replay_windows_and_invalid_record_handling	
-4.5.1-2b	SHOULD	both	Run the duplicate check after deprotection so the discard is no timing channel.	open	dtls13::per_epoch_replay_windows_and_invalid_record_handling	
-4.5.1-3	SHOULD	both	Pick a window large enough for the plausible reordering.	open	dtls13::per_epoch_replay_windows_and_invalid_record_handling	
-4.5.1-5	MUST NOT	both	Do not move the window for a record until it has deprotected successfully.	open	dtls13::per_epoch_replay_windows_and_invalid_record_handling	
-4.5.2-1a	SHOULD	both	Silently discard invalid records and keep the association.	open	dtls13::per_epoch_replay_windows_and_invalid_record_handling	
+4.5.1-1	SHOULD	both	Check record numbers with a sliding window, one window per epoch.	ok	dtls13::per_epoch_replay_windows_and_invalid_record_handling	
+4.5.1-2a	MUST	both	Start each epoch's counter at zero and reject a duplicate of any record number received in that epoch.	ok	dtls13::per_epoch_replay_windows_and_invalid_record_handling	
+4.5.1-2b	SHOULD	both	Run the duplicate check after deprotection so the discard is no timing channel.	ok	dtls13::per_epoch_replay_windows_and_invalid_record_handling	
+4.5.1-3	SHOULD	both	Pick a window large enough for the plausible reordering.	ok	dtls13::per_epoch_replay_windows_and_invalid_record_handling	
+4.5.1-5	MUST NOT	both	Do not move the window for a record until it has deprotected successfully.	ok	dtls13::per_epoch_replay_windows_and_invalid_record_handling	
+4.5.2-1a	SHOULD	both	Silently discard invalid records and keep the association.	ok	dtls13::per_epoch_replay_windows_and_invalid_record_handling	
 4.5.2-1b	MAY	both	Log an error for a discarded record.	na		no logging facility by design
-4.5.2-1c	MUST	both	Any alert sent for an invalid record is fatal.	open	dtls13::per_epoch_replay_windows_and_invalid_record_handling	
-4.5.2-1d	NOT RECOMMENDED	both	Do not alert on invalid records over UDP.	open	dtls13::per_epoch_replay_windows_and_invalid_record_handling	
-4.5.3-1a	SHOULD NOT	both	Do not protect more records with one key than the AEAD limit allows.	open	dtls13::aead_usage_limits_and_forgery_counters	
-4.5.3-1b	SHOULD	both	Start a key update before the limit.	open	dtls13::aead_usage_limits_and_forgery_counters	
-4.5.3-4a	MUST	both	Count the received records that fail authentication under each key.	open	dtls13::aead_usage_limits_and_forgery_counters	
-4.5.3-4b	SHOULD	both	Close the connection when the failure count passes the AEAD's limit.	open	dtls13::aead_usage_limits_and_forgery_counters	
-4.5.3-4c	SHOULD	both	Ask for a key update (update_requested) before that limit.	open	dtls13::aead_usage_limits_and_forgery_counters	
+4.5.2-1c	MUST	both	Any alert sent for an invalid record is fatal.	ok	dtls13::per_epoch_replay_windows_and_invalid_record_handling	
+4.5.2-1d	NOT RECOMMENDED	both	Do not alert on invalid records over UDP.	ok	dtls13::per_epoch_replay_windows_and_invalid_record_handling	the receiver never produces an alert; only the forgery limit asks the caller to close
+4.5.3-1a	SHOULD NOT	both	Do not protect more records with one key than the AEAD limit allows.	ok	dtls13::aead_usage_limits_and_forgery_counters	
+4.5.3-1b	SHOULD	both	Start a key update before the limit.	partial	dtls13::aead_usage_limits_and_forgery_counters	the sender says needs_key_update 1024 records early; the engine that sends the KeyUpdate is a later row
+4.5.3-4a	MUST	both	Count the received records that fail authentication under each key.	ok	dtls13::aead_usage_limits_and_forgery_counters	
+4.5.3-4b	SHOULD	both	Close the connection when the failure count passes the AEAD's limit.	ok	dtls13::aead_usage_limits_and_forgery_counters	close_required is set and the receiver stops; the caller closes
+4.5.3-4c	SHOULD	both	Ask for a key update (update_requested) before that limit.	partial	dtls13::aead_usage_limits_and_forgery_counters	forgery_status advises a key update at half the limit; sending update_requested is a later row
 4.5.3-6a	MUST NOT	both	Do not use TLS_AES_128_CCM_8_SHA256 without extra forgery safeguards.	na		no CCM suite is built (docs/notes/record.md)
 4.5.3-6b	MUST	both	If CCM_8 is used, set usage limits that fit the safeguards in place.	na		no CCM suite is built
 4.5.3-7	MUST	both	A suite specified for DTLS defines its AEAD usage limits.	na		binds authors of suite specifications
@@ -107,8 +107,8 @@ id	level	role	requirement	status	test	note
 5.11-1a	SHOULD	server	On an epoch-0 ClientHello for a known address and port, proceed with a new handshake.	open	dtls13::alerts_closure_and_new_associations	
 5.11-1b	MUST NOT	server	Do not destroy the existing association until the newcomer shows reachability (cookie exchange or verified Finished).	open	dtls13::alerts_closure_and_new_associations	
 5.11-1c	MUST	server	Abandon the old association after the newcomer's Finished verifies.	open	dtls13::alerts_closure_and_new_associations	
-6.1-4	SHOULD	both	Treat a record whose epoch has no cipher state as a failed deprotection.	open	dtls13::epoch_counter_and_record_number_reconstruction	
-6.1-5	MUST	both	Terminate the connection if the epoch would wrap.	open	dtls13::epoch_counter_and_record_number_reconstruction	
+6.1-4	SHOULD	both	Treat a record whose epoch has no cipher state as a failed deprotection.	ok	dtls13::epoch_counter_and_record_number_reconstruction	
+6.1-5	MUST	both	Terminate the connection if the epoch would wrap.	ok	dtls13::epoch_counter_and_record_number_reconstruction	
 7-4	MUST NOT	both	Do not acknowledge handshake records that were not processed or buffered (including messages discarded as not next).	open	dtls13::ack_message_flights_and_the_retransmission_state_machine	
 7-6a	SHOULD	both	Acknowledge each received and processed post-handshake record once.	open	dtls13::ack_message_flights_and_the_retransmission_state_machine	
 7-6b	MAY	both	One ACK may cover more than one flight.	open	dtls13::ack_message_flights_and_the_retransmission_state_machine	
@@ -156,7 +156,7 @@ id	level	role	requirement	status	test	note
 11-4b	MUST NOT	server	No one but the issuer can make a cookie it accepts (an integrity check under a secret key); cookie work is bounded for unauthenticated senders.	partial	dtls_cookie::stateless_cookie_covers_the_required_fields	
 11-5	SHOULD	server	Build the cookie so that knowing it does not reveal the ClientHello contents (Encrypted Client Hello).	open	dtls13::cookie_exchange_through_hello_retry_request_and_the_client_hello_fields	
 11-7	MUST NOT	both	Do not change the address sent to on packets from a different address without a reachability test.	open	dtls13::connection_ids_negotiation_new_connection_id_and_request_connection_id	
-11-9	SHOULD NOT	both	Do not end the connection on an invalid record.	open	dtls13::per_epoch_replay_windows_and_invalid_record_handling	
+11-9	SHOULD NOT	both	Do not end the connection on an invalid record.	ok	dtls13::per_epoch_replay_windows_and_invalid_record_handling	
 11-13	SHOULD	both	Use fresh CIDs when local addresses or ports change.	open	dtls13::connection_ids_negotiation_new_connection_id_and_request_connection_id	
 14-5	MUST	both	A suite specified for DTLS defines AEAD usage limits (RFC 9147 section 4.5.3).	na		binds authors of suite specifications
 U9853-3-1a	MUST	client	RFC 9853 (updates RFC 9147): a client that offers the rrc extension (type 61, empty) also offers connection_id; a server answers rrc only if the client offered both.	open	dtls13::return_routability_check_of_rfc_9853	
