@@ -270,3 +270,37 @@ fn a_failed_connection_keeps_or_drops_the_stored_session_by_version() {
         let _ = std::fs::remove_file(p);
     }
 }
+
+/// The age of a stored ticket is the age on the file, not the age of the process: a ticket the file says was received
+/// 30 seconds before the server issued it is outside the server's age window and is refused (a full handshake follows),
+/// while the same file untouched resumes.
+#[test]
+fn a_stored_tickets_age_is_the_age_on_the_file() {
+    let l = Listener::p256(&["--min-version", "1.3"]);
+    let f = temp("session-age");
+    assert_eq!(go(&l, &f, &[]).code, 0);
+    // Control: the file as written resumes.
+    let r = go(&l, &f, &[]);
+    assert!(r.stderr.contains("resumed      yes"), "{}", r.stderr);
+    // The aged copy of the ticket the server has just issued is not resumed.
+    let text = std::fs::read_to_string(&f).unwrap();
+    let aged: String = text
+        .lines()
+        .map(|line| match line.strip_prefix("received_unix_ms ") {
+            Some(n) => format!(
+                "received_unix_ms {}
+",
+                n.parse::<u64>().unwrap() - 30_000
+            ),
+            None => format!(
+                "{line}
+"
+            ),
+        })
+        .collect();
+    std::fs::write(&f, aged).unwrap();
+    let r = go(&l, &f, &[]);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert!(r.stderr.contains("resumed      no"), "{}", r.stderr);
+    let _ = std::fs::remove_file(&f);
+}
