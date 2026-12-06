@@ -46,3 +46,46 @@ first-hand; the build plan follows. Nothing here is from memory.
    once `draft-becker-cnsa2-tls-profile` is read.
 5. **PKI**: ML-DSA and ML-KEM keys and certificates in x509kit, pemkit (PKCS#8 seed and expanded forms, RFC 9881 section 8, RFC 9935),
    certpath (ML-DSA signature verification through the adapter, a CNSA 2.0 algorithm-profile check).
+
+## CNSA 2.0 profiles read (2026-12-06, from the datatracker pages in the browser pane)
+
+Both are Internet-Drafts from the Independent Submission stream, intended status Informational; neither has IETF consensus. Cite them
+as work in progress. The CNSA 2.0 FAQ they reference was not read.
+
+### `draft-becker-cnsa2-tls-profile-06` (2026-10-30): CNSA 2.0 profile for TLS 1.3
+
+- **Pure ML-KEM-1024, not hybrid.** Key establishment is ML-KEM-1024 as TLS group `MLKEM1024` (0x0202), first and only in
+  `supported_groups`, the first key share, and the server MUST select it. (The advisory allows RFC 10024 hybrids only for
+  organisations that need a hybrid; the profile text above does not include them.)
+- Cipher suite `TLS_AES_256_GCM_SHA384` (0x1302) first; HKDF over SHA-384. Authentication by X.509 only, signature scheme `mldsa87`
+  (0x0906) first in `signature_algorithms` (and `signature_algorithms_cert` if sent), CertificateVerify ML-DSA-87 only,
+  **HashML-DSA not permitted** (external-mu allowed).
+- TLS 1.3 only, `supported_versions` listing 0x0304 first; TLS 1.2 or lower can never be CNSA compliant.
+- A configuration that prefers CNSA but must interoperate presents the CNSA algorithms first; if no CNSA-only interop is intended
+  the session MUST fail when any aspect is not achieved.
+- External PSK only together with certificates (RFC 8773bis `tls_cert_with_extern_psk`), `psk_dhe_ke` with ML-KEM-1024 only (never
+  `psk_ke`), PSKs at least 256 bits. Resumption requests `psk_dhe_ke` with the same group rules.
+- Certificate status via CRL distribution points or OCSP (with or without stapling).
+- **`early_data` MUST NOT be included** by either side. DTLS 1.3 follows the same rules (version 0xFEFC).
+
+### `draft-jenkins-cnsa2-pkix-profile-08` (2026-12-02): CNSA 2.0 certificates and CRLs
+
+- Every certificate is X.509 v3 with an ML-DSA-87 verification key or an ML-KEM-1024 encapsulation key; every certificate and CRL
+  signature is ML-DSA-87; the parameters of both AlgorithmIdentifiers are absent (RFC 9881 and RFC 9935 identifiers). Other hashing
+  outside ML-DSA and ML-KEM is SHA-384 (SHOULD) or SHA-512. LMS/XMSS and SLH-DSA do not appear in this profile.
+- Self-signed CA: subjectKeyIdentifier, keyUsage (critical; keyCertSign and cRLSign set; digitalSignature and nonRepudiation may be
+  set; nothing else), basicConstraints (critical, cA, **no pathLenConstraint**).
+- Non-self-signed CA: additionally authorityKeyIdentifier; keyUsage as above; basicConstraints critical, pathLenConstraint optional;
+  certificatePolicies only if a policy is asserted (non-critical, avoid qualifiers); relying parties MUST process policyMappings,
+  policyConstraints and inhibitAnyPolicy.
+- End entity: keyUsage critical; signature certificates set digitalSignature (nonRepudiation may be set), key establishment
+  certificates set keyEncipherment only; **extendedKeyUsage present** and consistent, `anyExtendedKeyUsage` MUST NOT be asserted;
+  subjectKeyIdentifier SHOULD be present.
+- CRLs follow the same signature rules; other revocation methods (OCSP) must authenticate the issuing CA by an ML-DSA-87 signature.
+
+### Consequences for this repository
+
+- The TLS `Config::cnsa2()` profile is pure `MLKEM1024` plus `mldsa87` plus `TLS_AES_256_GCM_SHA384`, TLS 1.3 only, early data off, and
+  fails closed otherwise; hybrids (RFC 10024) are a separate, non-CNSA option.
+- certpath's `AlgorithmProfile::Cnsa2` checks the certificate rules above; the strict profile lint in x509kit gains the matching
+  findings.
