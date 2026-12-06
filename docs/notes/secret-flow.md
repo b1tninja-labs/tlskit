@@ -266,7 +266,8 @@ AArch64 application cores).
 | `chacha`, `poly1305` | CT | add, rotate, xor, 32x32 to 64 multiplies (platform); final reduction by a mask behind `black_box` |
 | `sha1`, `sha2`, `Block` | CT | indices are round numbers and lengths; the only tables are `K256`/`K512`, indexed by round number |
 | `sha3` (Keccak-f, the sponge) | CT | the 17 branch sites are loops and `min` over the rate position and the input and output lengths, which are public; the permutation indexes fixed lane positions and the constant tables by round and lane number; read 2026-12-06 with the module, not re-read against disassembly |
-| `lms` verification (`verify`, `verify_lms`, `Verifier`, `verify_lmots`) | VT, public only | handles the public key, the message and the signature only; the 70 branch sites are length checks, loops over the parameter set and the tree path, and the early exits of a refusal; the final root comparison is `ct::eq`; read 2026-12-06 with the module |
+| `lms` verification (`verify`, `verify_lms`, `Verifier`, `verify_lmots`) | VT, public only | handles the public key, the message and the signature only; the branch sites of the verification half are length checks, loops over the parameter set and the tree path, and the early exits of a refusal; the final root comparison is `ct::eq`; read 2026-12-06 with the module |
+| `lms` signing (`HssPrivateKey`, `Tree`, `LevelSeed`) | CT in the seeds, public elsewhere | the seeds (`SEED`, the derivation roots) are used only as hash input (`x_q[i] = H(I \|\| q \|\| i \|\| 0xff \|\| SEED)`, the child-tree derivations): no branch, index or loop count depends on a seed octet, and the hash functions are the constant-time ones above; the data-dependent work (the number of chain steps `a`, the leaf `q`, the authentication path) is a function of the message hash and the index, which are in the signature and so public; the WOTS chain values start secret and are wiped (`ct::zeroize`) after use, the temporaries holding a derived seed are wiped, `Secret` wipes on drop; read 2026-12-06 with the module, no disassembly, the timing harness was not run on it |
 | `xmss` verification (`verify`, `verify_mt`, `Verifier`, `keyed_hash`) | VT, public only | handles the public key, the message and the signature only; the 29 branch sites are length checks, loops over the parameter set and the tree, the parity of the leaf index at each level of the path and the early exits of a refusal; the final comparison is `ct::eq`; read 2026-12-06 with the module |
 | `hmac`, `hkdf`, `prf` | CT | key and output lengths public; `Hmac::verify` uses `ct::eq` |
 | `mont::Field` | CT | fixed loops, masks behind `black_box`; `pow` branches and indexes on its exponent, always a public modulus-derived constant |
@@ -556,7 +557,7 @@ see a new `==` on a secret in an `engine` file.
 | `src/hkdf.rs` | secret | 8 | 0 |
 | `src/hmac.rs` | secret | 1 | 1 |
 | `src/lib.rs` | plan | - | 0 |
-| `src/lms.rs` | public | - | 2 |
+| `src/lms.rs` | secret | 127 | 2 |
 | `src/md5.rs` | secret | 7 | 0 |
 | `src/mont.rs` | secret | 16 | 0 |
 | `src/p256.rs` | secret | 0 | 0 |
@@ -704,3 +705,17 @@ Mutations (each run, each failed the named test, each reverted): `Curve::mul` sk
 curves, `ecdh` shape); `secret_pow` skips the select and multiplication on a zero digit; `Field::inv` returns early
 when the input is one (both curves); `rsa_private_block` returns before the re-check when the result's low bit is
 clear (the block that ends in a zero octet).
+
+## Stateful hash-based signatures (2026-12-06, `docs/notes/lms-xmss.md`)
+
+Read against the questions above when the signing half of `lms` (and, with it, of `xmss`) was added.
+
+1. Index on a secret byte: none. The seeds enter only as the last operand of a hash; `coef` indexes the digits of the message hash `Q || Cksm(Q)` (public: `C` and the signature carry everything that determines it), the node numbers are the leaf number `q` (public) and its ancestors.
+2. Branch on a secret: none. The loops run `a` times (a digit of `Q`), `2^w - 1` times (the parameter set) or `p` times; `take_index` and `enter` branch on the store's reply and the global index, which is public.
+3. Masks: not used; there is no secret-dependent select.
+4. Loop trip counts: parameter-set sizes, the digits of the public message hash, the tree height.
+5. Copies of a secret in a `Vec`: the signature `Vec` holds the released chain values only; `Secret` (a fixed array) holds each seed; `LevelSeed::new` and `Tree::build` copy a seed into a new `Secret`, each wiped on drop.
+6. Wipes: the chain temporaries (`ct::zeroize` after each chain), the derived-seed temporaries in `generate` and `enter`, `Secret::drop`. The `master` slice the caller passes is the caller's to wipe. A `?` return between a derivation and its wipe cannot occur (no `?` there).
+7. Not applicable (no RSA).
+8. The timing harness was not run: the claim is structural. The randomized message hash and the chain are not secret-dependent in time; the measured claim would need the harness extended to a signer.
+9. Inventory updated: `src/lms.rs` is class `secret` with 127 branch sites and 2 `ct::eq` sites (the verification half's comparisons); the signing half has none, it compares no secret.

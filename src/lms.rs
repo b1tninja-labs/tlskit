@@ -38,11 +38,17 @@
 //! depend on all of them; the only comparison, of the recomputed root with the key, is nevertheless made with
 //! [`ct::eq`]. Signing is in the second part of this module and says what is and is not constant time there.
 
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "the casts are of tree and leaf numbers below 2^25, chain indices below 266 and checked parameter sizes"
+)]
+
 use crate::ct;
 use crate::error::{Error, Result};
 use crate::hash::Hash;
 use crate::sha2::Sha256;
 use crate::sha3::Shake256;
+use crate::tls::Random;
 use alloc::vec::Vec;
 use core::fmt;
 
@@ -821,4 +827,673 @@ pub fn verify_lms(public_key: &[u8], message: &[u8], signature: &[u8]) -> Result
     let mut v = Verifier::lms(public_key, signature)?;
     v.update(message);
     v.finish()
+}
+
+// =====================================================================================================================
+// Key generation and signing
+// =====================================================================================================================
+
+/// Why a durable counter could not hand out indices: see [`StateStore::reserve`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StoreError {
+    /// The store could not make the reservation durable (a write or flush failed, the device is gone). No index was
+    /// handed out; the signer produces no signature.
+    Failed(&'static str),
+    /// The store has no unused indices left.
+    Exhausted,
+}
+
+/// The durable counter behind a stateful signing key: the one thing the caller must get right.
+///
+/// A hash-based one-time key must never sign two messages (RFC 8554 section 5.4.1, RFC 8391 section 4.1.9, NIST
+/// SP 800-208 sections 8.1 and 9.1, RFC 10033). The signer therefore never uses an index it did not first obtain from
+/// [`reserve`](Self::reserve), and never produces a signature before that call has returned `Ok`: **advance, then sign**.
+///
+/// # Contract
+///
+/// * `reserve(count)` hands out `count` consecutive indices `first .. first + count` and **durably records** that they
+///   are used up before it returns: after any crash, power loss or restart a later call must start at or after
+///   `first + count`. Durable means on non-volatile storage and flushed, not merely written to a cache (SP 800-208
+///   section 9.1). A store that cannot guarantee this must return an error.
+/// * The indices returned over the life of the key never repeat and never go backwards. (The signer refuses a store that
+///   goes backwards within one run, [`SignError::Rollback`]; it cannot detect a rollback across a restart, which is why
+///   the store, not the signer, owns the durability.)
+/// * On `Err` the store may or may not have advanced; indices are only ever lost, never reused.
+/// * Copying the store, or two stores for one key, defeats the scheme: one counter per key, exclusive.
+///
+/// Indices are *positions in the key's whole index space*: the leaf number `q` of an LMS key, the global leaf number of
+/// an HSS key (the bottom leaf in the low bits, the number of the bottom tree above it), `idx` of an XMSS key and
+/// `idx_MT` of an XMSS^MT key. The signer asks for several at once (the `batch` it is configured with) to keep writes
+/// rare; the unused ones of a batch are lost on a crash, which is safe.
+pub trait StateStore {
+    /// Durably reserve the next `count` (at least 1) indices and return the first.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Failed`] when the reservation could not be made durable, [`StoreError::Exhausted`] when the store
+    /// has no more indices.
+    fn reserve(&mut self, count: u64) -> core::result::Result<u64, StoreError>;
+}
+
+/// Why a signing operation produced no signature. None of these carries key material or input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SignError {
+    /// Every one-time key of the key has been used (or reserved): it can sign no more, ever. RFC 8554 section 6.2:
+    /// "MUST NOT generate any more signatures".
+    Exhausted,
+    /// The [`StateStore`] failed to reserve an index durably; nothing was signed.
+    Store(&'static str),
+    /// The [`StateStore`] returned an index below one it had already handed out in this run (its state went backwards):
+    /// nothing was signed, and the key should be treated as suspect.
+    Rollback,
+    /// The random source failed (the reserved index is lost, which is safe).
+    Random,
+    /// A parameter combination this implementation does not build.
+    Unsupported(&'static str),
+    /// An argument that is wrong (lengths, typecodes, mixed hash functions).
+    Invalid(&'static str),
+}
+
+impl fmt::Display for SignError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Exhausted => f.write_str("every one-time key has been used"),
+            Self::Store(why) => write!(f, "state store: {why}"),
+            Self::Rollback => f.write_str("state store went backwards"),
+            Self::Random => f.write_str("the random source failed"),
+            Self::Unsupported(what) => write!(f, "unsupported: {what}"),
+            Self::Invalid(what) => write!(f, "invalid: {what}"),
+        }
+    }
+}
+
+impl core::error::Error for SignError {}
+
+/// The tallest tree the in-memory signer builds: it keeps all `2^(h+1)` nodes (`m` octets each, 64 MB for `h = 20`
+/// and `m = 32`). Larger trees (`h = 25`) verify but are not signed here.
+pub const MAX_SIGNING_HEIGHT: u32 = 20;
+/// The most index bits of an HSS key the signer supports (the global index is a `u64`).
+const MAX_INDEX_BITS: u32 = 62;
+
+/// A secret `n`-octet value (a seed): wiped on drop, `Debug` shows nothing.
+struct Secret {
+    bytes: [u8; MAX_N],
+    len: usize,
+}
+
+impl Secret {
+    fn new(bytes: &[u8]) -> Self {
+        let mut s = Self {
+            bytes: [0; MAX_N],
+            len: bytes.len(),
+        };
+        s.bytes[..bytes.len()].copy_from_slice(bytes);
+        s
+    }
+    fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+}
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        ct::zeroize(&mut self.bytes);
+    }
+}
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Secret({} bytes, redacted)", self.len)
+    }
+}
+
+/// The seed and identifier of one LMS tree, the root of its pseudorandom key derivation (RFC 8554 Appendix A, SP 800-208
+/// section 6.1): `SEED` is `m` secret octets from an approved random bit generator, `I` 16 octets from one.
+pub struct LevelSeed {
+    seed: Secret,
+    id: [u8; ID_LEN],
+    /// The number, within its level, of the tree these belong to (0 unless set by [`at_tree`](Self::at_tree)).
+    tree: u64,
+}
+
+impl LevelSeed {
+    /// A seed of `n` octets (24 or 32, the hash output length of the parameter set) and an identifier, for the first
+    /// tree of a level.
+    #[must_use]
+    pub fn new(seed: &[u8], id: [u8; ID_LEN]) -> Self {
+        Self {
+            seed: Secret::new(seed),
+            id,
+            tree: 0,
+        }
+    }
+
+    /// Say that these are the seed and identifier of tree number `tree` of the level, not of the first one (the form
+    /// of RFC 8554 Appendix F test case 2, whose second-level tree is the one the top tree's leaf 3 signed). The other
+    /// trees of the level are derived from the seed. A top level has one tree: only 0 is accepted there.
+    #[must_use]
+    pub fn at_tree(mut self, tree: u64) -> Self {
+        self.tree = tree;
+        self
+    }
+}
+
+impl fmt::Debug for LevelSeed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LevelSeed")
+            .field("seed", &self.seed)
+            .finish_non_exhaustive()
+    }
+}
+
+/// `H(parts...)` for the parameter set's hash, returning a [`Node`].
+fn hash_parts(function: HashFunction, parts: &[&[u8]]) -> Node {
+    let mut h = LmHash::new(function);
+    for p in parts {
+        h.update(p);
+    }
+    h.finish()
+}
+
+/// One LMS tree with all its nodes (RFC 8554 section 5): the secret is only `seed`; `nodes` is public.
+struct Tree {
+    lms: &'static LmsParams,
+    ots: &'static LmotsParams,
+    id: [u8; ID_LEN],
+    seed: Secret,
+    /// `T[r]` at `r * m ..`, `r` from 1 to `2^(h+1) - 1`; slot 0 is unused.
+    nodes: Vec<u8>,
+}
+
+impl Tree {
+    fn build(
+        lms: &'static LmsParams,
+        ots: &'static LmotsParams,
+        id: [u8; ID_LEN],
+        seed: Secret,
+    ) -> Self {
+        let m = lms.m;
+        let leaves = 1usize << lms.h;
+        let mut tree = Self {
+            lms,
+            ots,
+            id,
+            seed,
+            nodes: alloc::vec![0u8; 2 * leaves * m],
+        };
+        for q in 0..leaves {
+            let k = tree.ots_public_hash(q as u32);
+            let r = (leaves + q) as u32;
+            let leaf = hash_parts(lms.hash, &[&id, &r.to_be_bytes(), &D_LEAF, &k[..m]]);
+            tree.nodes[(leaves + q) * m..(leaves + q + 1) * m].copy_from_slice(&leaf[..m]);
+        }
+        for r in (1..leaves).rev() {
+            let parent = hash_parts(
+                lms.hash,
+                &[
+                    &id,
+                    &(r as u32).to_be_bytes(),
+                    &D_INTR,
+                    &tree.nodes[2 * r * m..(2 * r + 1) * m],
+                    &tree.nodes[(2 * r + 1) * m..(2 * r + 2) * m],
+                ],
+            );
+            tree.nodes[r * m..(r + 1) * m].copy_from_slice(&parent[..m]);
+        }
+        tree
+    }
+
+    /// `x_q[i] = H(I || u32str(q) || u16str(i) || u8str(0xff) || SEED)` (RFC 8554 Appendix A).
+    fn x(&self, q: u32, i: u16) -> Node {
+        hash_parts(
+            self.ots.hash,
+            &[
+                &self.id,
+                &q.to_be_bytes(),
+                &i.to_be_bytes(),
+                &[0xFF],
+                self.seed.as_bytes(),
+            ],
+        )
+    }
+
+    /// The LM-OTS public key hash `K` of leaf `q` (Algorithm 1).
+    fn ots_public_hash(&self, q: u32) -> Node {
+        let ots = self.ots;
+        let max = (1u32 << ots.w) - 1;
+        let mut acc = LmHash::new(ots.hash);
+        acc.update(&self.id)
+            .update(&q.to_be_bytes())
+            .update(&D_PBLC);
+        for i in 0..ots.p {
+            let index = u16::try_from(i).unwrap_or(u16::MAX);
+            let mut tmp = self.x(q, index);
+            for j in 0..max {
+                tmp = chain_step(
+                    ots.hash,
+                    &self.id,
+                    q,
+                    index,
+                    u8::try_from(j).unwrap_or(u8::MAX),
+                    &tmp,
+                );
+            }
+            acc.update(&tmp[..ots.n]);
+            ct::zeroize(&mut tmp);
+        }
+        acc.finish()
+    }
+
+    fn root(&self) -> Node {
+        let m = self.lms.m;
+        let mut out = [0u8; MAX_N];
+        out[..m].copy_from_slice(&self.nodes[m..2 * m]);
+        out
+    }
+
+    fn public_key(&self) -> LmsPublicKey {
+        LmsPublicKey {
+            lms: self.lms,
+            ots: self.ots,
+            id: self.id,
+            root: self.root(),
+        }
+    }
+
+    /// The randomizer for a signature on a public key: deterministic (a function of the tree seed and the leaf), so a
+    /// leaf that signs the root of its child tree again after a restart produces the same signature, never a second
+    /// one on the same leaf for different input. It lies outside the `x_q[i]` inputs (`i = 0xFFFF`).
+    fn derived_randomizer(&self, q: u32) -> Node {
+        hash_parts(
+            self.ots.hash,
+            &[
+                &self.id,
+                &q.to_be_bytes(),
+                &0xFFFFu16.to_be_bytes(),
+                &[0xFF],
+                self.seed.as_bytes(),
+            ],
+        )
+    }
+
+    /// The LMS signature of `message` with leaf `q` and randomizer `c` (`n` octets): Algorithm 3 inside the framing of
+    /// section 5.4. The caller owns the one-time use of `q`.
+    fn sign(&self, q: u32, message: &[u8], c: &[u8]) -> Vec<u8> {
+        let ots = self.ots;
+        let lms = self.lms;
+        let mut out = Vec::with_capacity(8 + ots.signature_len() + lms.m * lms.h as usize);
+        out.extend_from_slice(&q.to_be_bytes());
+        out.extend_from_slice(&ots.typecode.to_be_bytes());
+        out.extend_from_slice(c);
+        let mut h = message_hash_start(ots.hash, &self.id, q, c);
+        h.update(message);
+        let q_hash = h.finish();
+        let digits = digits_with_checksum(ots, &q_hash);
+        for i in 0..ots.p {
+            let index = u16::try_from(i).unwrap_or(u16::MAX);
+            let a = coef(&digits, i, ots.w);
+            let mut tmp = self.x(q, index);
+            for j in 0..a {
+                tmp = chain_step(
+                    ots.hash,
+                    &self.id,
+                    q,
+                    index,
+                    u8::try_from(j).unwrap_or(u8::MAX),
+                    &tmp,
+                );
+            }
+            out.extend_from_slice(&tmp[..ots.n]);
+            ct::zeroize(&mut tmp);
+        }
+        out.extend_from_slice(&lms.typecode.to_be_bytes());
+        let m = lms.m;
+        let mut node = (1usize << lms.h) + q as usize;
+        while node > 1 {
+            let sibling = node ^ 1;
+            out.extend_from_slice(&self.nodes[sibling * m..(sibling + 1) * m]);
+            node /= 2;
+        }
+        out
+    }
+}
+
+/// The parameter sets of one level of an HSS key: typecodes from RFC 8554 Table 2 and RFC 9858 Table 2 (LMS) and
+/// RFC 8554 Table 1 and RFC 9858 Table 1 (LM-OTS).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LevelParams {
+    /// The LMS typecode.
+    pub lms_type: u32,
+    /// The LM-OTS typecode.
+    pub lmots_type: u32,
+}
+
+/// An HSS private key (RFC 8554 section 6) that signs only through a [`StateStore`]: see the module documentation for the
+/// state discipline. There is deliberately no `Clone`, no accessor for the seeds and no way to set an index: the one
+/// source of indices is the store.
+///
+/// The **global index** of a signature numbers the bottom-level leaves of the whole hypertree: its low `h_{L-1}` bits are
+/// the leaf in the bottom tree, the bits above them the leaf of the tree above that, and so on up to level 0. Trees below
+/// level 0 are derived from the level's seed, built when the index first enters them, and their roots signed by the leaf
+/// of the parent that the index selects, once per tree and run; the randomizer of that signature is deterministic
+/// so a restart that re-signs the same root reproduces the same signature (SP 800-208 footnote 9).
+pub struct HssPrivateKey<S: StateStore> {
+    specs: Vec<(&'static LmsParams, &'static LmotsParams)>,
+    seeds: Vec<LevelSeed>,
+    /// The tree at each level and its number within the level (`None` until the index enters it).
+    trees: Vec<Option<(Tree, u64)>>,
+    /// `signed[l]` is the LMS signature of the public key of the current tree at level `l + 1` by the tree at level `l`.
+    signed: Vec<Vec<u8>>,
+    store: S,
+    batch: u64,
+    next: u64,
+    end: u64,
+    high_water: u64,
+    index_bits: u32,
+    public: HssPublicKey,
+}
+
+impl<S: StateStore> fmt::Debug for HssPrivateKey<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HssPrivateKey")
+            .field("levels", &self.specs.len())
+            .field("index_bits", &self.index_bits)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Derive `H(level_seed || tag || u8 level || u64 tree)` for the child trees of a level and the per-level seeds of
+/// [`HssPrivateKey::generate`].
+fn derive(function: HashFunction, secret: &[u8], tag: u8, level: u8, tree: u64) -> Node {
+    hash_parts(function, &[secret, &[tag], &[level], &tree.to_be_bytes()])
+}
+
+const TAG_TREE_SEED: u8 = 1;
+const TAG_TREE_ID: u8 = 2;
+const TAG_LEVEL_SEED: u8 = 3;
+const TAG_LEVEL_ID: u8 = 4;
+
+impl<S: StateStore> HssPrivateKey<S> {
+    /// Build a key from a master secret of `n` octets (24 or 32, from an approved random bit generator): the seed
+    /// and identifier of each level are derived from it by hashing with distinct tags. `levels` lists the parameter sets
+    /// from the top (level 0) down; all must use one hash function (SP 800-208 section 4). Only the level 0 tree is
+    /// built here, which costs `2^h` one-time public keys.
+    ///
+    /// `batch` (at least 1) is how many indices to reserve per call of the store.
+    ///
+    /// # Errors
+    ///
+    /// [`SignError::Invalid`] for 0 or more than 8 levels, unassigned typecodes, mixed hash functions or a master secret
+    /// of the wrong length, [`SignError::Unsupported`] for a tree above [`MAX_SIGNING_HEIGHT`] or more than 62 index bits.
+    pub fn generate(
+        levels: &[LevelParams],
+        master: &[u8],
+        store: S,
+        batch: u64,
+    ) -> core::result::Result<Self, SignError> {
+        let first = levels.first().ok_or(SignError::Invalid("no levels"))?;
+        let lms =
+            lms_params(first.lms_type).ok_or(SignError::Invalid("unassigned LMS typecode"))?;
+        if master.len() != lms.m {
+            return Err(SignError::Invalid("master secret length is not n"));
+        }
+        let mut seeds = Vec::new();
+        for l in 0..levels.len() {
+            let level = u8::try_from(l).unwrap_or(u8::MAX);
+            let mut seed = derive(lms.hash, master, TAG_LEVEL_SEED, level, 0);
+            let id = derive(lms.hash, master, TAG_LEVEL_ID, level, 0);
+            let mut id16 = [0u8; ID_LEN];
+            id16.copy_from_slice(&id[..ID_LEN]);
+            seeds.push(LevelSeed::new(&seed[..lms.m], id16));
+            ct::zeroize(&mut seed);
+        }
+        Self::from_level_seeds(levels, seeds, store, batch)
+    }
+
+    /// Build a key from the explicit seed and identifier of the first tree of each level (the form the RFC 8554 and
+    /// NIST test vectors give). Later trees of a level are derived from its seed.
+    ///
+    /// # Errors
+    ///
+    /// As [`generate`](Self::generate).
+    pub fn from_level_seeds(
+        levels: &[LevelParams],
+        seeds: Vec<LevelSeed>,
+        store: S,
+        batch: u64,
+    ) -> core::result::Result<Self, SignError> {
+        if levels.is_empty() || levels.len() > MAX_LEVELS as usize {
+            return Err(SignError::Invalid("level count outside 1 to 8"));
+        }
+        if seeds.len() != levels.len() {
+            return Err(SignError::Invalid("one seed per level"));
+        }
+        if batch == 0 {
+            return Err(SignError::Invalid("batch of 0"));
+        }
+        let mut specs = Vec::new();
+        let mut index_bits = 0u32;
+        for (l, p) in levels.iter().enumerate() {
+            let lms =
+                lms_params(p.lms_type).ok_or(SignError::Invalid("unassigned LMS typecode"))?;
+            let ots = lmots_params(p.lmots_type)
+                .ok_or(SignError::Invalid("unassigned LM-OTS typecode"))?;
+            let first_hash = specs
+                .first()
+                .map_or(lms.hash, |s: &(&LmsParams, &LmotsParams)| s.0.hash);
+            if lms.hash != ots.hash || lms.hash != first_hash {
+                return Err(SignError::Invalid(
+                    "one hash function for every parameter set",
+                ));
+            }
+            if lms.h > MAX_SIGNING_HEIGHT {
+                return Err(SignError::Unsupported(
+                    "tree taller than the in-memory signer builds",
+                ));
+            }
+            if seeds[l].seed.len != lms.m {
+                return Err(SignError::Invalid("seed length is not n"));
+            }
+            index_bits += lms.h;
+            specs.push((lms, ots));
+        }
+        if index_bits > MAX_INDEX_BITS {
+            return Err(SignError::Unsupported("more than 62 index bits"));
+        }
+        if seeds[0].tree != 0 {
+            return Err(SignError::Invalid("the top level has one tree, number 0"));
+        }
+        let top = Tree::build(
+            specs[0].0,
+            specs[0].1,
+            seeds[0].id,
+            Secret::new(seeds[0].seed.as_bytes()),
+        );
+        let public = HssPublicKey {
+            levels: u32::try_from(levels.len()).unwrap_or(u32::MAX),
+            top: top.public_key(),
+        };
+        let mut trees: Vec<Option<(Tree, u64)>> = (0..levels.len()).map(|_| None).collect();
+        trees[0] = Some((top, 0));
+        Ok(Self {
+            signed: (1..levels.len()).map(|_| Vec::new()).collect(),
+            specs,
+            seeds,
+            trees,
+            store,
+            batch,
+            next: 0,
+            end: 0,
+            high_water: 0,
+            index_bits,
+            public,
+        })
+    }
+
+    /// The HSS public key `u32str(L) || lms_public_key`.
+    #[must_use]
+    pub fn public_key(&self) -> &HssPublicKey {
+        &self.public
+    }
+
+    /// The number of signatures the whole key can make, `2^(sum of heights)`.
+    #[must_use]
+    pub fn capacity(&self) -> u64 {
+        1u64 << self.index_bits
+    }
+
+    /// Hand back the store, for a caller that wants to inspect or close it. The key is consumed: it cannot sign again.
+    #[must_use]
+    pub fn into_store(self) -> S {
+        self.store
+    }
+
+    /// The next global index, reserved from the store when the current window is used up.
+    fn take_index(&mut self) -> core::result::Result<u64, SignError> {
+        if self.next == self.end {
+            let capacity = self.capacity();
+            if self.high_water >= capacity {
+                return Err(SignError::Exhausted);
+            }
+            let first = match self.store.reserve(self.batch) {
+                Ok(first) => first,
+                Err(StoreError::Failed(why)) => return Err(SignError::Store(why)),
+                Err(StoreError::Exhausted) => return Err(SignError::Exhausted),
+            };
+            if first < self.high_water {
+                return Err(SignError::Rollback);
+            }
+            if first >= capacity {
+                self.high_water = capacity;
+                return Err(SignError::Exhausted);
+            }
+            self.next = first;
+            self.end = first.saturating_add(self.batch).min(capacity);
+            self.high_water = self.end;
+        }
+        let index = self.next;
+        self.next += 1;
+        Ok(index)
+    }
+
+    /// The bits of the global index at and above level `l`'s leaves: `H_l`, the sum of the heights from level `l` down.
+    fn bits_below(&self, level: usize) -> u32 {
+        self.specs[level..].iter().map(|s| s.0.h).sum()
+    }
+
+    /// Make the trees at every level the ones the global index `g` lies in, building and signing as needed.
+    fn enter(&mut self, g: u64) {
+        for l in 1..self.specs.len() {
+            let tree_number = g >> self.bits_below(l);
+            let current = matches!(&self.trees[l], Some((_, t)) if *t == tree_number);
+            if current {
+                continue;
+            }
+            let (lms, ots) = self.specs[l];
+            let level = u8::try_from(l).unwrap_or(u8::MAX);
+            let tree = if tree_number == self.seeds[l].tree {
+                Tree::build(
+                    lms,
+                    ots,
+                    self.seeds[l].id,
+                    Secret::new(self.seeds[l].seed.as_bytes()),
+                )
+            } else {
+                let mut seed = derive(
+                    lms.hash,
+                    self.seeds[l].seed.as_bytes(),
+                    TAG_TREE_SEED,
+                    level,
+                    tree_number,
+                );
+                let id = derive(
+                    lms.hash,
+                    self.seeds[l].seed.as_bytes(),
+                    TAG_TREE_ID,
+                    level,
+                    tree_number,
+                );
+                let mut id16 = [0u8; ID_LEN];
+                id16.copy_from_slice(&id[..ID_LEN]);
+                let built = Tree::build(lms, ots, id16, Secret::new(&seed[..lms.m]));
+                ct::zeroize(&mut seed);
+                built
+            };
+            // the parent leaf that signs this tree's public key
+            let parent_leaf = (tree_number & ((1u64 << self.specs[l - 1].0.h) - 1)) as u32;
+            let public_bytes = tree.public_key().to_bytes();
+            let signature = match &self.trees[l - 1] {
+                Some((parent, _)) => {
+                    let c = parent.derived_randomizer(parent_leaf);
+                    parent.sign(parent_leaf, &public_bytes, &c[..parent.ots.n])
+                }
+                None => Vec::new(),
+            };
+            self.signed[l - 1] = signature;
+            self.trees[l] = Some((tree, tree_number));
+        }
+    }
+
+    /// Sign `message`: reserve an index durably, then sign with it, then return the signature.
+    ///
+    /// The order is the safety argument. The index comes from [`StateStore::reserve`], whose `Ok` means the reservation is
+    /// on non-volatile storage; only after that does any signing work start, and the signature is returned only after it
+    /// is complete. If the store fails, nothing is computed and nothing is returned. If the process dies at any point,
+    /// the index is already spent. The randomizer `C` is drawn from `random` after the reservation (a failure of the
+    /// source burns an index, which is safe).
+    ///
+    /// # Errors
+    ///
+    /// [`SignError::Exhausted`] when the key is used up, [`SignError::Store`] and [`SignError::Rollback`] from the store,
+    /// [`SignError::Random`] from the source.
+    pub fn sign(
+        &mut self,
+        message: &[u8],
+        random: &mut dyn Random,
+    ) -> core::result::Result<Vec<u8>, SignError> {
+        let g = self.take_index()?;
+        let n = self.specs[0].0.m;
+        let mut c = [0u8; MAX_N];
+        random.fill(&mut c[..n]).map_err(|_| SignError::Random)?;
+        Ok(self.sign_with(g, message, &c[..n]))
+    }
+
+    /// Sign with an explicit randomizer, **for known-answer tests only**: the index still comes from the store, but `c`
+    /// is the caller's. A fixed `c` costs nothing in security of the one-time key (each index is used once) but defeats the
+    /// randomized hashing of SP 800-208 section 9.2.
+    ///
+    /// # Errors
+    ///
+    /// As [`sign`](Self::sign), and [`SignError::Invalid`] when `c` is not `n` octets.
+    #[doc(hidden)]
+    pub fn sign_with_randomizer(
+        &mut self,
+        message: &[u8],
+        c: &[u8],
+    ) -> core::result::Result<Vec<u8>, SignError> {
+        if c.len() != self.specs[0].0.m {
+            return Err(SignError::Invalid("randomizer length is not n"));
+        }
+        let g = self.take_index()?;
+        Ok(self.sign_with(g, message, c))
+    }
+
+    fn sign_with(&mut self, g: u64, message: &[u8], c: &[u8]) -> Vec<u8> {
+        self.enter(g);
+        let levels = self.specs.len();
+        let mut out = Vec::new();
+        out.extend_from_slice(&u32::try_from(levels - 1).unwrap_or(0).to_be_bytes());
+        for l in 0..levels - 1 {
+            out.extend_from_slice(&self.signed[l]);
+            if let Some((tree, _)) = &self.trees[l + 1] {
+                out.extend_from_slice(&tree.public_key().to_bytes());
+            }
+        }
+        let bottom = levels - 1;
+        let leaf = (g & ((1u64 << self.specs[bottom].0.h) - 1)) as u32;
+        if let Some((tree, _)) = &self.trees[bottom] {
+            out.extend_from_slice(&tree.sign(leaf, message, c));
+        }
+        out
+    }
 }

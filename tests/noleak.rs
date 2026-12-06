@@ -765,6 +765,30 @@ const INVENTORY: &[(&str, &str, Class, &str)] = &[
     ),
     (
         "lms.rs",
+        "HssPrivateKey",
+        Class::Secret,
+        "the seeds and identifiers of every level, the trees' seeds and the state store: Debug prints the level count and the index bits only",
+    ),
+    (
+        "lms.rs",
+        "LevelSeed",
+        Class::Secret,
+        "the seed of a tree, a pseudorandom key derivation root, and its identifier: Debug prints only the redacted seed",
+    ),
+    (
+        "lms.rs",
+        "SignError",
+        Class::Public,
+        "static texts naming a refusal; no input and no key material",
+    ),
+    (
+        "lms.rs",
+        "StoreError",
+        Class::Public,
+        "static texts naming why a store could not reserve",
+    ),
+    (
+        "lms.rs",
         "HssPublicKey",
         Class::Public,
         "an HSS public key: the level count, the typecodes, the identifier and the root, which are published",
@@ -2459,6 +2483,60 @@ fn error_and_alert_texts_are_fixed() {
     assert_eq!(Error::Truncated.to_string(), "truncated input");
 }
 
+// ------------------------------------------------------------------ stateful hash-based signature keys
+
+/// A durable counter for the test.
+struct CountingStore(u64);
+
+impl tlskit::lms::StateStore for CountingStore {
+    fn reserve(&mut self, count: u64) -> Result<u64, tlskit::lms::StoreError> {
+        let first = self.0;
+        self.0 += count;
+        Ok(first)
+    }
+}
+
+fn stateful_signature_keys(cov: &mut Coverage) {
+    use tlskit::lms::{HssPrivateKey, LevelParams, LevelSeed, SignError, StoreError};
+    let seed: [u8; 24] = arr(120);
+    let master: [u8; 24] = arr(121);
+    let id: [u8; 16] = arr(122);
+    let marks: Marks = vec![
+        ("tree seed", &seed),
+        ("master secret", &master),
+        ("identifier", &id),
+    ];
+    let level = LevelSeed::new(&seed, id);
+    assert_debug_clean("LevelSeed", &level, &marks[..1]);
+    cov.hit("lms.rs", "LevelSeed");
+    let params = LevelParams {
+        lms_type: 0x0A,
+        lmots_type: 0x06,
+    };
+    let key = HssPrivateKey::generate(&[params], &master, CountingStore(0), 1).unwrap();
+    assert_debug_clean("HssPrivateKey", &key, &marks);
+    cov.hit("lms.rs", "HssPrivateKey");
+    let key = HssPrivateKey::from_level_seeds(&[params], vec![level], CountingStore(0), 1).unwrap();
+    assert_debug_clean("HssPrivateKey from seeds", &key, &marks);
+    // the errors carry static texts only
+    for e in [
+        SignError::Exhausted,
+        SignError::Store("flush failed"),
+        SignError::Rollback,
+        SignError::Random,
+        SignError::Unsupported("a feature"),
+        SignError::Invalid("a rule"),
+    ] {
+        assert_debug_clean("SignError", &e, &marks);
+        assert_debug_clean("SignError display", &e.to_string(), &marks);
+    }
+    for e in [StoreError::Failed("flush failed"), StoreError::Exhausted] {
+        assert_debug_clean("StoreError", &e, &marks);
+    }
+    cov.hit("lms.rs", "SignError");
+    cov.hit("lms.rs", "StoreError");
+}
+
 // ------------------------------------------------------------------ the row
 
 #[test]
@@ -2477,6 +2555,7 @@ fn no_secret_in_debug_or_error() {
     tls_facade(&mut cov);
     tls12_resumption(&mut cov);
     server_side_resumption(&mut cov);
+    stateful_signature_keys(&mut cov);
     dtls13_record_layer(&mut cov);
     dtls_client(&mut cov);
     dtls_server_peer(&mut cov);
@@ -2516,6 +2595,8 @@ enum Wipe {
 use Wipe::{Drop as Own, No, Via, ViaGeneric};
 
 const WIPES: &[(&str, &str, Wipe)] = &[
+    ("lms.rs", "LevelSeed", Via("lms.rs", "Secret")),
+    ("lms.rs", "HssPrivateKey", ViaGeneric("lms.rs", "Secret")),
     (
         "auth.rs",
         "ClientCredential",
