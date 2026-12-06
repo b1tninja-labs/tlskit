@@ -350,3 +350,21 @@ Loopback, `target/debug/tlskit` of the branch, Git's `openssl.exe` 3.5.6, throwa
 
 Defect found by this run before it: the TLS 1.2 client refused `rsa_pss_pss_*` in a `ServerKeyExchange` (and the facade offered it), so an `id-RSASSA-PSS` server in TLS 1.2 failed with `illegal_parameter`: fixed in `tls12::scheme_is_rsa`
 (test `apigaps::a_tls12_handshake_with_a_pss_pss_signer_completes_and_reports_the_pss_pss_scheme`; `audit_tls12::every_scheme_the_engine_can_verify_may_be_offered` now lists 0x0809 to 0x080b as accepted).
+
+## Round five (2026-12-06): case H explained, and the small fixes (branch `smallfixes`)
+
+Loopback, `target/debug/tlskit` of the branch, Git's `openssl.exe` 3.5.6, the throwaway fixtures of `tlskit-cli/tests/data`; scratch outside the repository.
+
+### Case H of round four: `dtls connect --sigalgs rsa_pss_pss_sha256` to `s_server -dtls1_2` with a PSS certificate
+
+**Not a defect of this crate; OpenSSL does not serve an `id-RSASSA-PSS`-only certificate over DTLS 1.2.** Evidence, each run once:
+
+* The two `ClientHello`s, printed by `s_server -msg` (the DTLS one over UDP, the TLS one over TCP with `connect --max-version 1.2 --sigalgs rsa_pss_pss_sha256`), are the same message apart from the version, the DTLS
+  header fields (`message_seq`, fragment offset and length) and the cookie: twelve octets of suites `c02b c02f cca9 cca8 c02c c030`, `extended_master_secret`, `renegotiation_info`, `supported_groups` x25519, secp256r1, secp384r1,
+  `ec_point_formats` uncompressed, `signature_algorithms` = `0x0809` only. So the cipher list holds the `ECDHE_RSA` suites and `signature_algorithms` lists `rsa_pss_pss_sha256`.
+* OpenSSL's **own** client does the same: `s_client -dtls1_2 -sigalgs rsa_pss_pss_sha256` to `s_server -dtls1_2` with the `pss256` certificate gets `alert handshake failure` with the server logging `no shared cipher`, while
+  `s_client -tls1_2` to `s_server -tls1_2` with the same files completes (`Peer signature type: rsa_pss_pss_sha256`).
+* The crate's own DTLS client and server complete with the scheme: `apigaps::a_dtls12_handshake_with_a_pss_pss_signer_completes_and_reports_the_pss_pss_scheme` (and the CLI test `connect_to_a_dtls_server_with_a_p521_or_pss_key`).
+
+The likely reason, from memory of OpenSSL's source and **unverified here** (the source is not on this host): `ssl_set_cert_masks` lets a certificate that has only a PSS key provide `RSA` authentication when the negotiated version
+is TLS 1.2, by a comparison against the TLS version number, which a DTLS version number never satisfies. The probe cannot say more; the three observations above are what was measured. No change to the crate.
