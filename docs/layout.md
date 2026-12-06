@@ -74,6 +74,7 @@ kept in step with the directory:
 - `ci-affected.md`: how `.github/workflows/ci.yml` runs only the checks a change can affect, its fail-safes and the `ci-ok` aggregator (no module).
 - `assurance.md`: the scheduled mutation, coverage, Miri and release/timing workflows (`.github/workflows/assurance-*.yml`); no code.
 - `audit-aead.md`: the mutation audit of `aes`, `cbc`, `gcm`, `chacha` and `aead`, mutant to test (`tests/audit_aead.rs`).
+- `smallfixes.md`: the ALPN answer check in the TLS 1.2, DTLS 1.2 and legacy client engines (RW3-3), the TLS 1.2 `CertificateStatus` message (RFC 6066 section 8) in the client and server engines, the `probe` additions, mutations and the API changes (`tests/smallfixes.rs`).
 - `apigaps.md`: the API gaps the first consumer (`rdpkit` `rdpconnect`) found: version in `ServerAuth`, facade `peer_certificates`, the alert contract, ready-made signers, the randomness contract, the legacy TLS owner decision (`signer`, `tests/apigaps.rs`).
 - `audit-dtls.md`: the mutation audit of the DTLS 1.2 client engine (`dtls`, with spot checks of `dtls_frag`, `dtls_timer`, `dtls_cookie`, `record_dtls`) and its corruption sweep (`tests/audit_dtls.rs`).
 - `audit-tls13.md`: the mutation audit of the TLS 1.3 engines and the facade (`tls13*`, `tls`, `resume`, `exporter`, `sigverify`, `signer`) and its soak test (`tests/audit_tls13.rs`).

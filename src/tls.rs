@@ -619,11 +619,12 @@ pub struct ConfigBuilder {
     /// request a client certificate after the handshake (section 4.7.2). Off by default; it has an effect only with
     /// credentials ([`Client::set_client_credentials`]) and a TLS 1.3 ceiling.
     pub post_handshake_auth: bool,
-    /// Ask the server to staple an OCSP response (`status_request`, RFC 6066 section 8) in the TLS 1.3 ClientHello. A
+    /// Ask the server to staple an OCSP response (`status_request`, RFC 6066 section 8) in the `ClientHello`. A
     /// response that arrives goes to [`Authenticator::on_certificate_status`] (whose default accepts: an Authenticator
     /// that asks for stapling has to judge it) and is reported as [`Event::CertificateStatus`]; the crate parses no
-    /// OCSP response. Off by default. A TLS 1.2 server is not asked: the TLS 1.2 `CertificateStatus` message is not
-    /// built.
+    /// OCSP response. Off by default. In TLS 1.3 the response comes in a `CertificateEntry` and may cover any entry
+    /// of the chain; in TLS 1.2 it comes in a `CertificateStatus` message after the `Certificate` (entry 0, the leaf).
+    /// TLS 1.0 and 1.1 are not asked to staple: the legacy engine does not read the message.
     pub request_certificate_status: bool,
     /// The certificate types accepted from the server, most preferred first (RFC 7250), sent in the TLS 1.3 ClientHello
     /// unless the list holds nothing but X.509. A raw public key reaches the Authenticator as
@@ -1041,6 +1042,8 @@ impl Config {
             // The facade builds its own ClientHello (`encode_tls12_hello`); this records what it offered.
             fallback_scsv: self.fallback_scsv,
             certificate_request: self.certificate_request,
+            alpn: self.alpn.clone(),
+            request_certificate_status: self.certificate_status,
         }
     }
 
@@ -1082,6 +1085,8 @@ impl Config {
             } else {
                 vec![ALPN]
             },
+            alpn: self.alpn_data(),
+            status_request: self.certificate_status,
         }
     }
 }
@@ -1738,6 +1743,13 @@ impl<A: Authenticator> Client<A> {
                     Ok(())
                 })?;
             }
+            if config.certificate_status {
+                w.u16(extension_type::STATUS_REQUEST);
+                w.vec16(|w| {
+                    w.bytes(&msg::OCSP_STATUS_REQUEST);
+                    Ok(())
+                })?;
+            }
             if let Some(ticket) = plan.and_then(|p| p.ticket_extension.as_deref()) {
                 w.u16(SESSION_TICKET);
                 w.vec16(|w| {
@@ -1855,6 +1867,9 @@ impl<A: Authenticator> Client<A> {
                 tls12::Event::TruncatedClose => Event::TruncatedClose,
                 tls12::Event::AlertReceived(a) => Event::AlertReceived(a),
                 tls12::Event::AlertSent(a) => Event::AlertSent(a),
+                tls12::Event::CertificateStatus { entry, response } => {
+                    Event::CertificateStatus { entry, response }
+                }
             }),
             Inner::Legacy(c) => c.poll_event().map(|e| match e {
                 tls10::Event::LegacyProtocol(v) => Event::LegacyProtocol(v.protocol()),
@@ -1961,6 +1976,7 @@ impl<A: Authenticator> Client<A> {
             } else {
                 vec![ALPN]
             },
+            alpn: config.alpn_data(),
         };
         let c10 = tls10::Client::continue_after_client_hello(
             config.legacy_config(true),
@@ -2908,5 +2924,8 @@ fn event_of_tls12(e: tls12::Event) -> Event {
         tls12::Event::TruncatedClose => Event::TruncatedClose,
         tls12::Event::AlertReceived(a) => Event::AlertReceived(a),
         tls12::Event::AlertSent(a) => Event::AlertSent(a),
+        tls12::Event::CertificateStatus { entry, response } => {
+            Event::CertificateStatus { entry, response }
+        }
     }
 }

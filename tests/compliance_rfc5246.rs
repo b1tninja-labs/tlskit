@@ -81,12 +81,105 @@ fn tls12_max_fragment_length_negotiation() {
     unimplemented!("max_fragment_length");
 }
 
-// RFC 6066 section 8: asking for a certificate status (OCSP stapling) and checking the CertificateStatus message
-// the server returns. The client never sends status_request, so a server never answers with one.
+/// RFC 6066 section 8 (built 2026-12-06, branch `smallfixes`; the stub of this row is filled in here): the TLS 1.2 client
+/// asks for a certificate status with `status_request`, the server staples a response in a `CertificateStatus` message
+/// after its `Certificate`, and the client hands it to the Authenticator, which judges it (the crate parses no OCSP
+/// response): an unsatisfactory one aborts with `bad_certificate_status_response`. The message rules, the unsolicited
+/// cases and the DTLS 1.2 and combined-client paths are `tests/smallfixes.rs`.
 #[test]
-#[ignore = "not implemented: status_request extension and CertificateStatus message (RFC 6066 section 8); see ROADMAP row TLS 1.2 status_request"]
 fn tls12_status_request_ocsp_stapling() {
-    unimplemented!("status_request");
+    use tlskit::auth::{Authenticator, CertificateStatus, ServerAuth, Verdict};
+    use tlskit::signer::EcdsaSigner;
+    use tlskit::tls12::{Client, Config, Event, Random};
+    use tlskit::tls12_server::{Credential, Server, ServerConfig};
+    use tlskit::{Alert, p256};
+    struct Counter(u8);
+    impl Random for Counter {
+        fn fill(&mut self, out: &mut [u8]) {
+            for b in out {
+                self.0 = self.0.wrapping_add(13);
+                *b = self.0;
+            }
+        }
+    }
+    struct Judge {
+        verdict: Verdict,
+        seen: Vec<Vec<u8>>,
+    }
+    impl Authenticator for Judge {
+        fn authenticate_server(&mut self, _: &ServerAuth<'_>) -> Verdict {
+            Verdict::Accept
+        }
+        fn on_certificate_status(&mut self, s: &CertificateStatus<'_>) -> Verdict {
+            self.seen.push(s.response.to_vec());
+            match self.verdict {
+                Verdict::Reject(a) => Verdict::Reject(a),
+                _ => Verdict::Accept,
+            }
+        }
+    }
+    let response = b"\x30\x03\x0a\x01\x00 a DER OCSPResponse the crate never parses".to_vec();
+    let run = |verdict: Verdict, ask: bool| {
+        let key = p256::SecretKey::from_random_octets(&[0x61; 32]).unwrap();
+        let credential =
+            Credential::ecdhe(vec![vec![1, 2, 3, 4]], Box::new(EcdsaSigner::p256(key)))
+                .with_ocsp_response(response.clone());
+        let mut server_cfg = ServerConfig::new(vec![credential]);
+        server_cfg.cipher_suites = vec![tlskit::tls12_msg::CipherSuite(0xc02b)];
+        let mut server = Server::new(server_cfg, Box::new(Counter(1))).unwrap();
+        let cfg = Config {
+            cipher_suites: vec![tlskit::tls12_msg::CipherSuite(0xc02b)],
+            request_certificate_status: ask,
+            ..Config::default()
+        };
+        let mut client = Client::new(
+            cfg,
+            Box::new(Counter(77)),
+            Judge {
+                verdict,
+                seen: Vec::new(),
+            },
+        )
+        .unwrap();
+        let mut failed = false;
+        for _ in 0..20 {
+            let (co, so) = (client.take_output(), server.take_output());
+            if co.is_empty() && so.is_empty() {
+                break;
+            }
+            failed |= server.handle_input(&co).is_err();
+            failed |= client.handle_input(&so).is_err();
+        }
+        let mut events = Vec::new();
+        while let Some(e) = client.poll_event() {
+            events.push(e);
+        }
+        (failed, client.authenticator().seen.clone(), events)
+    };
+    // Asked and satisfactory: the Authenticator saw the response, the event precedes the end of the handshake.
+    let (failed, seen, events) = run(Verdict::Accept, true);
+    assert!(!failed);
+    assert_eq!(seen, vec![response.clone()]);
+    assert_eq!(
+        events,
+        vec![
+            Event::CertificateStatus {
+                entry: 0,
+                response: response.clone()
+            },
+            Event::HandshakeComplete
+        ]
+    );
+    // Not asked: nothing is stapled.
+    let (failed, seen, events) = run(Verdict::Accept, false);
+    assert!(!failed && seen.is_empty());
+    assert_eq!(events, vec![Event::HandshakeComplete]);
+    // Asked and unsatisfactory: the handshake is aborted with the alert RFC 6066 section 8 names.
+    let (failed, seen, events) = run(Verdict::Reject(Alert::BadCertificateStatusResponse), true);
+    assert!(failed);
+    assert_eq!(seen.len(), 1);
+    assert!(events.contains(&Event::AlertSent(Alert::BadCertificateStatusResponse)));
+    assert!(!events.contains(&Event::HandshakeComplete));
 }
 
 /// RFC 7507 section 4 for the combined client of `tls`: its `ClientHello` is built outside `tls12`, so the option

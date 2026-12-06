@@ -979,7 +979,7 @@ fn parse_hello(body: &[u8]) -> Result<Hello> {
 /// RFC 6066 section 8: a `CertificateStatusRequest`. `true` for the type `ocsp` (1), whose `OCSPStatusRequest` is a list of
 /// `ResponderID<1..2^16-1>` and the request extensions, both of which this server reads and ignores; a status type it
 /// does not know is not an error and is not answered (`false`).
-fn parse_status_request(data: &[u8]) -> Result<bool> {
+pub(crate) fn parse_status_request(data: &[u8]) -> Result<bool> {
     let mut r = Reader::new(data);
     if r.u8()? != 1 {
         return Ok(false);

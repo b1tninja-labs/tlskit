@@ -39,14 +39,20 @@ pub mod handshake_type {
     pub const CLIENT_KEY_EXCHANGE: u8 = 16;
     /// `finished`.
     pub const FINISHED: u8 = 20;
+    /// `certificate_status` (RFC 6066 section 2, line 254 of the RFC text: `certificate_status(22)`).
+    pub const CERTIFICATE_STATUS: u8 = 22;
 }
 
 /// `ExtensionType` code points this engine reads or writes.
 pub mod extension_type {
     /// `server_name` (RFC 6066 section 3, code point from RFC 9846 section 4.3).
     pub const SERVER_NAME: u16 = 0;
+    /// `status_request` (RFC 6066 section 8; code point 5 as the TLS 1.3 engine lists it).
+    pub const STATUS_REQUEST: u16 = 5;
     /// `supported_groups`, the `elliptic_curves` of RFC 8422 section 5.1.
     pub const SUPPORTED_GROUPS: u16 = 10;
+    /// `application_layer_protocol_negotiation` (RFC 7301 section 3.1, value 16).
+    pub const ALPN: u16 = 16;
     /// `ec_point_formats` (RFC 8422 section 5.1).
     pub const EC_POINT_FORMATS: u16 = 11;
     /// `signature_algorithms` (RFC 5246 section 7.4.1.4.1).
@@ -408,6 +414,103 @@ pub fn encode_client_hello(p: &ClientHelloParams<'_>) -> Result<Vec<u8>> {
         Ok(())
     })?;
     encode_handshake(handshake_type::CLIENT_HELLO, w.as_slice())
+}
+
+/// Appends extensions to an encoded `ClientHello` (after the ones already there), for the options of
+/// [`crate::tls12::Config`] that the encoder does not know. The handshake length and the extension block length are
+/// recomputed.
+pub(crate) fn append_client_hello_extensions(
+    hello: &[u8],
+    extra: &[(u16, Vec<u8>)],
+) -> Result<Vec<u8>> {
+    if extra.is_empty() {
+        return Ok(hello.to_vec());
+    }
+    let (t, body) = split_handshake(hello)?;
+    if t != handshake_type::CLIENT_HELLO {
+        return Err(Error::Invalid("not a ClientHello"));
+    }
+    let mut r = Reader::new(body);
+    let version = r.u16()?;
+    let random = r.take(32)?;
+    let session_id = r.vec8()?;
+    let suites = r.vec16()?;
+    let compression = r.vec8()?;
+    let exts = r.vec16()?;
+    r.finish()?;
+    let mut w = Writer::new();
+    w.u16(version);
+    w.bytes(random);
+    w.vec8(|w| {
+        w.bytes(session_id.peek_rest());
+        Ok(())
+    })?;
+    w.vec16(|w| {
+        w.bytes(suites.peek_rest());
+        Ok(())
+    })?;
+    w.vec8(|w| {
+        w.bytes(compression.peek_rest());
+        Ok(())
+    })?;
+    w.vec16(|w| {
+        w.bytes(exts.peek_rest());
+        for (ty, data) in extra {
+            w.u16(*ty);
+            w.vec16(|w| {
+                w.bytes(data);
+                Ok(())
+            })?;
+        }
+        Ok(())
+    })?;
+    encode_handshake(handshake_type::CLIENT_HELLO, w.as_slice())
+}
+
+/// The `extension_data` of an ALPN extension offering `protocols` (RFC 7301 section 3.1: a `ProtocolNameList` of
+/// `ProtocolName<1..2^8-1>` in a `<2..2^16-1>` vector).
+///
+/// # Errors
+///
+/// [`Error::Invalid`] for an empty list or an empty or over-long name.
+pub(crate) fn alpn_extension_data(protocols: &[Vec<u8>]) -> Result<Vec<u8>> {
+    if protocols.is_empty() || protocols.iter().any(|p| p.is_empty() || p.len() > 255) {
+        return Err(Error::Invalid("ALPN protocol list"));
+    }
+    let mut w = Writer::new();
+    w.vec16(|w| {
+        for p in protocols {
+            w.vec8(|w| {
+                w.bytes(p);
+                Ok(())
+            })?;
+        }
+        Ok(())
+    })?;
+    Ok(w.into_vec())
+}
+
+/// The `extension_data` of a `status_request` for OCSP with no responder IDs and no request extensions (RFC 6066
+/// section 8: `status_type` ocsp(1), an empty `responder_id_list`, an empty `request_extensions`).
+pub(crate) const OCSP_STATUS_REQUEST: [u8; 5] = [1, 0, 0, 0, 0];
+
+/// Decodes a TLS 1.2 `CertificateStatus` body (RFC 6066 section 8: `status_type` ocsp(1), then an
+/// `OCSPResponse<1..2^24-1>`, one response only) and returns the response.
+///
+/// # Errors
+///
+/// [`Error::Invalid`] for another status type, an empty response or trailing octets; [`Error::Truncated`] when short.
+pub(crate) fn decode_certificate_status(body: &[u8]) -> Result<&[u8]> {
+    let mut r = Reader::new(body);
+    if r.u8()? != 1 {
+        return Err(Error::Invalid("unknown CertificateStatusType"));
+    }
+    let resp = r.vec24()?.rest();
+    r.finish()?;
+    if resp.is_empty() {
+        return Err(Error::Invalid("empty OCSPResponse"));
+    }
+    Ok(resp)
 }
 
 /// A decoded `ServerHello` body.

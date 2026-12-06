@@ -468,6 +468,11 @@ pub struct Offered {
     pub extended_master_secret: bool,
     /// Further extension types the `ClientHello` carried; a server's answer to one is kept and not interpreted.
     pub extensions: Vec<u16>,
+    /// The `extension_data` of the ALPN extension the `ClientHello` carried (a `ProtocolNameList`, RFC 7301 section
+    /// 3.1), when the caller wants the answer checked: an ALPN answer that is not exactly one name of this list ends
+    /// the handshake with `illegal_parameter` (RFC 9325 section 3.8: a client SHOULD abort). `None` leaves the answer
+    /// unchecked.
+    pub alpn: Option<Vec<u8>>,
 }
 
 /// The sans-I/O TLS 1.0 and TLS 1.1 client. See the module documentation: this is a deprecated protocol, and the
@@ -554,6 +559,7 @@ impl<A: Authenticator> Client<A> {
         let offered = Offered {
             extended_master_secret: true,
             extensions: Vec::new(),
+            alpn: None,
         };
         let mut c = Self::start(config, offered, rng, auth, random, hello.clone(), any_ecdhe);
         c.write_record(ContentType::Handshake, &hello)?;
@@ -1238,6 +1244,17 @@ impl<A: Authenticator> Client<A> {
                     }
                 }
                 other if self.offered.extensions.contains(&other) => {
+                    // RFC 7301 section 3.1 and RFC 9325 section 3.8: see `tls12::Handshake`.
+                    if other == extension_type::ALPN {
+                        if let Some(offered) = &self.offered.alpn {
+                            if !crate::tls::alpn_answer_was_offered(offered, data) {
+                                return fail(
+                                    Alert::IllegalParameter,
+                                    "ALPN answer is not a protocol the client offered",
+                                );
+                            }
+                        }
+                    }
                     self.server_extensions.push((other, data.to_vec()));
                 }
                 _ => {

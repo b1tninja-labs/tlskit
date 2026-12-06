@@ -672,6 +672,7 @@ fn a_server_that_resumes_the_offered_session_id_is_refused() {
         tls10::Offered {
             extended_master_secret: false,
             extensions: Vec::new(),
+            alpn: None,
         },
         random(2),
         Auth::default(),

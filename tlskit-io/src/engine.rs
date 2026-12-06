@@ -103,6 +103,9 @@ fn from12(e: tls12::Event) -> Event {
         tls12::Event::TruncatedClose => Event::TruncatedClose,
         tls12::Event::AlertReceived(a) => Event::AlertReceived(a),
         tls12::Event::AlertSent(a) => Event::AlertSent(a),
+        tls12::Event::CertificateStatus { entry, response } => {
+            Event::CertificateStatus { entry, response }
+        }
     }
 }
 
