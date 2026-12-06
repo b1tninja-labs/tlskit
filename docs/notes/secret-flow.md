@@ -268,7 +268,8 @@ AArch64 application cores).
 | `sha3` (Keccak-f, the sponge) | CT | the 17 branch sites are loops and `min` over the rate position and the input and output lengths, which are public; the permutation indexes fixed lane positions and the constant tables by round and lane number; read 2026-12-06 with the module, not re-read against disassembly |
 | `lms` verification (`verify`, `verify_lms`, `Verifier`, `verify_lmots`) | VT, public only | handles the public key, the message and the signature only; the branch sites of the verification half are length checks, loops over the parameter set and the tree path, and the early exits of a refusal; the final root comparison is `ct::eq`; read 2026-12-06 with the module |
 | `lms` signing (`HssPrivateKey`, `Tree`, `LevelSeed`) | CT in the seeds, public elsewhere | the seeds (`SEED`, the derivation roots) are used only as hash input (`x_q[i] = H(I \|\| q \|\| i \|\| 0xff \|\| SEED)`, the child-tree derivations): no branch, index or loop count depends on a seed octet, and the hash functions are the constant-time ones above; the data-dependent work (the number of chain steps `a`, the leaf `q`, the authentication path) is a function of the message hash and the index, which are in the signature and so public; the WOTS chain values start secret and are wiped (`ct::zeroize`) after use, the temporaries holding a derived seed are wiped, `Secret` wipes on drop; read 2026-12-06 with the module, no disassembly, the timing harness was not run on it |
-| `xmss` verification (`verify`, `verify_mt`, `Verifier`, `keyed_hash`) | VT, public only | handles the public key, the message and the signature only; the 29 branch sites are length checks, loops over the parameter set and the tree, the parity of the leaf index at each level of the path and the early exits of a refusal; the final comparison is `ct::eq`; read 2026-12-06 with the module |
+| `xmss` signing (`PrivateKey`) | CT in the secrets, public elsewhere | `SK_PRF`, `S_XMSS` and the derived WOTS+ elements are only hash input (`PRF`, `PRFkeygen`, `F`); no branch, index or loop count depends on one; the chain length, leaf and path are functions of `M'` and the index, which are in the signature; the elements and derived chain values are wiped after use, `Secret` wipes on drop; read 2026-12-06 with the module, not measured |
+| `xmss` verification (`verify`, `verify_mt`, `Verifier`, `keyed_hash`) | VT, public only | handles the public key, the message and the signature only; the branch sites of the verification half are length checks, loops over the parameter set and the tree, the parity of the leaf index at each level of the path and the early exits of a refusal; the final comparison is `ct::eq`; read 2026-12-06 with the module |
 | `hmac`, `hkdf`, `prf` | CT | key and output lengths public; `Hmac::verify` uses `ct::eq` |
 | `mont::Field` | CT | fixed loops, masks behind `black_box`; `pow` branches and indexes on its exponent, always a public modulus-derived constant |
 | `x25519` | CT | fixed 255-step ladder, `cswap` by mask |
@@ -598,7 +599,7 @@ see a new `==` on a secret in an `engine` file.
 | `src/weier.rs` | secret | 29 | 0 |
 | `src/wire.rs` | public | - | 0 |
 | `src/x25519.rs` | secret | 2 | 0 |
-| `src/xmss.rs` | public | - | 1 |
+| `src/xmss.rs` | secret | 54 | 1 |
 
 ## What `tests/timing.rs` and `tests/constant_time.rs` do and do not show
 

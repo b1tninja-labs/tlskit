@@ -472,3 +472,7 @@ fn the_keyed_functions_match_a_direct_computation_for_every_family() {
         }
     }
 }
+
+#[test]
+#[ignore = "not implemented: no outside XMSS or XMSS^MT signature exists for a leaf index above 0 or for the SHA2-512, SHAKE and 192-bit parameter sets (RFC 8391 prints no vectors, ACVP has no XMSS)"]
+fn outside_xmss_signatures_at_leaf_above_zero_and_for_other_parameter_sets() {}

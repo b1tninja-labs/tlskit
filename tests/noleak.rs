@@ -807,6 +807,12 @@ const INVENTORY: &[(&str, &str, Class, &str)] = &[
     ),
     (
         "xmss.rs",
+        "PrivateKey",
+        Class::Secret,
+        "SK_PRF, S_XMSS and SEED, the trees and the state store: Debug prints the parameter set name only",
+    ),
+    (
+        "xmss.rs",
         "KeyedFunction",
         Class::Public,
         "the number of a keyed hash function (F, H, H_msg, PRF, PRFkeygen), a code point",
@@ -2535,6 +2541,28 @@ fn stateful_signature_keys(cov: &mut Coverage) {
     }
     cov.hit("lms.rs", "SignError");
     cov.hit("lms.rs", "StoreError");
+    // XMSS: the three secrets of a key
+    let sk_prf: [u8; 32] = arr(130);
+    let s_xmss: [u8; 32] = arr(131);
+    let public_seed: [u8; 32] = arr(132);
+    let marks: Marks = vec![
+        ("SK_PRF", &sk_prf),
+        ("S_XMSS", &s_xmss),
+        ("SEED", &public_seed),
+    ];
+    let key = tlskit::xmss::PrivateKey::generate(
+        false,
+        1,
+        &sk_prf,
+        &s_xmss,
+        &public_seed,
+        CountingStore(0),
+        1,
+    )
+    .unwrap();
+    // SEED is public, but nothing in a key's Debug should be octets at all
+    assert_debug_clean("xmss PrivateKey", &key, &marks);
+    cov.hit("xmss.rs", "PrivateKey");
 }
 
 // ------------------------------------------------------------------ the row
@@ -2595,6 +2623,7 @@ enum Wipe {
 use Wipe::{Drop as Own, No, Via, ViaGeneric};
 
 const WIPES: &[(&str, &str, Wipe)] = &[
+    ("xmss.rs", "PrivateKey", ViaGeneric("xmss.rs", "Secret")),
     ("lms.rs", "LevelSeed", Via("lms.rs", "Secret")),
     ("lms.rs", "HssPrivateKey", ViaGeneric("lms.rs", "Secret")),
     (

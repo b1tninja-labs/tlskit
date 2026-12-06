@@ -150,3 +150,40 @@ family with a direct computation from the standards' text. One mutant is equival
 | from_level_seeds: seed length unchecked | killed by level_seeds_are_checked (11 s) |
 | from_level_seeds: top level tree number unchecked | killed by level_seeds_are_checked (13 s) |
 | from_level_seeds: tall tree accepted check removed | killed by timeout: the mutant builds a 2^25-leaf tree (121 s cap) |
+
+## `xmss` signing and the second half of verification (`src/xmss.rs` unit tests, `tests/xmss.rs`)
+
+30 mutants, run against the unit tests inside `src/xmss.rs` and `tests/xmss.rs` (the integration signer tests of `tests/xmss_sign.rs` take over a minute per run and were not used as the killer). The seven `verify:` mutants that survived the verification commit (they need a leaf index above 0) are killed by the signer round trips. Five more survived the first signing run and were fixed by sharper tests: the H_msg index field (`idx` as 4 octets is identical below 2^32, so `signatures_cross_tree_boundaries_and_indices_beyond_32_bits` signs at `2^34 + 5` with `h = 36`), the rollback boundary (`a_store_that_repeats_an_index_is_refused`), `r` (the verifier never recomputes it, so `r_is_the_prf_of_the_index_under_sk_prf` pins it), and the trees of a layer not rebuilt at a tree boundary.
+
+| Mutant | Result |
+|---|---|
+| verify: rootFromSig parity taken from the wrong bit | killed by xmss::tests::a_leaf_matches_the_tree_a_signature_commits_to, xmss::tests::every_family_signs_and_verifies_xmss_and_xmss_mt_at_small_heights, xmss::tests::the_index_split_of_xmss_mt_is_exercised_at_every_layer (3 s) |
+| verify: H_msg key index as 4 octets in a zero field | killed by xmss::tests::signatures_cross_tree_boundaries_and_indices_beyond_32_bits (28 s) |
+| verify: XMSS^MT layer 0 leaf takes the tree bits | killed by xmss::tests::a_leaf_matches_the_tree_a_signature_commits_to, xmss::tests::every_family_signs_and_verifies_xmss_and_xmss_mt_at_small_heights, xmss::tests::the_index_split_of_xmss_mt_is_exercised_at_every_layer (2 s) |
+| verify: XMSS^MT tree index not shifted | killed by xmss::tests::a_leaf_matches_the_tree_a_signature_commits_to, xmss::tests::every_family_signs_and_verifies_xmss_and_xmss_mt_at_small_heights, xmss::tests::the_index_split_of_xmss_mt_is_exercised_at_every_layer (2 s) |
+| verify: XMSS^MT tree address not set | killed by xmss::tests::every_family_signs_and_verifies_xmss_and_xmss_mt_at_small_heights, xmss::tests::the_index_split_of_xmss_mt_is_exercised_at_every_layer (3 s) |
+| verify: XMSS^MT next leaf not masked to a bit | killed by xmss::tests::every_family_signs_and_verifies_xmss_and_xmss_mt_at_small_heights, xmss::tests::the_index_split_of_xmss_mt_is_exercised_at_every_layer (3 s) |
+| verify: XMSS^MT tree index not shifted for the next layer | killed by xmss::tests::every_family_signs_and_verifies_xmss_and_xmss_mt_at_small_heights, xmss::tests::the_index_split_of_xmss_mt_is_exercised_at_every_layer (2 s) |
+| sign: a failing store is ignored | killed by xmss::tests::a_failing_or_backwards_store_yields_no_signature (27 s) |
+| sign: rollback not detected | killed by xmss::tests::a_store_that_repeats_an_index_is_refused (28 s) |
+| sign: window not clipped to the capacity | killed by xmss::tests::every_family_signs_and_verifies_xmss_and_xmss_mt_at_small_heights (3 s) |
+| sign: the high-water mark is not updated | killed by xmss::tests::a_failing_or_backwards_store_yields_no_signature (30 s) |
+| sign: the window starts at 0 | killed by xmss::tests::a_crash_loses_the_unused_window_and_never_repeats_an_index, xmss::tests::a_failing_or_backwards_store_yields_no_signature, xmss::tests::every_family_signs_and_verifies_xmss_and_xmss_mt_at_small_heights, xmss::tests::signing_is_deterministic_for_an_index_and_needs_no_randomness, xmss::tests::the_index_split_of_xmss_mt_is_exercised_at_every_layer (3 s) |
+| sign: index not advanced | killed by xmss::tests::a_failing_or_backwards_store_yields_no_signature, xmss::tests::every_family_signs_and_verifies_xmss_and_xmss_mt_at_small_heights, xmss::tests::the_store_is_asked_before_signing_and_in_batches (3 s) |
+| sign: r hashes the index in the wrong place | killed by xmss::tests::r_is_the_prf_of_the_index_under_sk_prf (29 s) |
+| sign: H_msg key index field | killed by xmss::tests::signatures_cross_tree_boundaries_and_indices_beyond_32_bits (27 s) |
+| sign: authentication path takes the node itself | killed by xmss::tests::a_leaf_matches_the_tree_a_signature_commits_to, xmss::tests::every_family_signs_and_verifies_xmss_and_xmss_mt_at_small_heights, xmss::tests::the_index_split_of_xmss_mt_is_exercised_at_every_layer (3 s) |
+| sign: layer tree index not shifted by the layer | killed by xmss::tests::a_leaf_matches_the_tree_a_signature_commits_to, xmss::tests::every_family_signs_and_verifies_xmss_and_xmss_mt_at_small_heights, xmss::tests::the_index_split_of_xmss_mt_is_exercised_at_every_layer (3 s) |
+| sign: layer leaf not shifted by the layer | killed by xmss::tests::every_family_signs_and_verifies_xmss_and_xmss_mt_at_small_heights, xmss::tests::the_index_split_of_xmss_mt_is_exercised_at_every_layer (3 s) |
+| sign: the next layer signs the message again, not the root | killed by xmss::tests::every_family_signs_and_verifies_xmss_and_xmss_mt_at_small_heights, xmss::tests::the_index_split_of_xmss_mt_is_exercised_at_every_layer (3 s) |
+| sign: trees rebuilt only when a layer is empty | killed by xmss::tests::signatures_cross_tree_boundaries_and_indices_beyond_32_bits (27 s) |
+| tree: node child height off by one | killed by xmss::tests::a_leaf_matches_the_tree_a_signature_commits_to, xmss::tests::every_family_signs_and_verifies_xmss_and_xmss_mt_at_small_heights, xmss::tests::the_index_split_of_xmss_mt_is_exercised_at_every_layer (3 s) |
+| tree: parent index offset | killed by xmss::tests::a_leaf_matches_the_tree_a_signature_commits_to, xmss::tests::every_family_signs_and_verifies_xmss_and_xmss_mt_at_small_heights, xmss::tests::the_index_split_of_xmss_mt_is_exercised_at_every_layer (3 s) |
+| leaf: one chain step short | killed by xmss::tests::a_leaf_matches_the_tree_a_signature_commits_to, xmss::tests::every_family_signs_and_verifies_xmss_and_xmss_mt_at_small_heights, xmss::tests::the_index_split_of_xmss_mt_is_exercised_at_every_layer (5 s) |
+| prf_keygen: tweak 4 -> 3 | killed by the_keyed_functions_match_a_direct_computation_for_every_family (36 s) |
+| prf_keygen: chain address in the hash address word | killed by xmss::tests::prf_keygen_is_the_standards_formula (29 s) |
+| prf_keygen: layer address not set | killed by xmss::tests::prf_keygen_is_the_standards_formula (28 s) |
+| generate: zero batch accepted | killed by xmss::tests::refusals_and_redaction (29 s) |
+| generate: seed lengths unchecked | killed by xmss::tests::refusals_and_redaction (27 s) |
+| public key: SEED and root swapped | killed by xmss::tests::a_leaf_matches_the_tree_a_signature_commits_to, xmss::tests::every_family_signs_and_verifies_xmss_and_xmss_mt_at_small_heights, xmss::tests::the_index_split_of_xmss_mt_is_exercised_at_every_layer (2 s) |
+| capacity 2^h - 1 | killed by xmss::tests::a_failing_or_backwards_store_yields_no_signature, xmss::tests::a_leaf_matches_the_tree_a_signature_commits_to, xmss::tests::every_family_signs_and_verifies_xmss_and_xmss_mt_at_small_heights (2 s) |

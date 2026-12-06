@@ -116,3 +116,8 @@ upper-layer signatures of an HSS or XMSS^MT key (SP 800-208 footnote 9) is not d
   verifies (`rfc8554_test_case_2_second_level_signature_is_reproduced_byte_for_byte`).
 * Round trips for one, two and three levels across tree boundaries, every hash family, exhaustion, and the state store behaviours: durable before work, failing store, crash after reservation, lost batch, lost writes (demonstration), rollback,
   exhausted store, failing random source (`docs/notes/mutations-lms-xmss.md` lists the mutants each of these kills).
+
+## Evidence for XMSS signing
+
+`tests/xmss_sign.rs` signs with the standard sets XMSS-SHA2_10_256 (from leaf 5) and XMSSMT-SHA2_20/2_256 (across both layers and a tree boundary) and checks them with the public verifier, and the state discipline (reserve before work, a restart never repeats an index, exhaustion). The unit tests inside `src/xmss.rs` run all seven hash families at heights 2 to 6 and at `h = 36` with `d = 18` (an index above 2^32), pin `PRFkeygen` and `r` to the standards' formulas through `keyed_hash`, and run the same store failure cases as for LMS. There is no outside signature to compare a signer's octets with (see "What is not independently verified").
+

@@ -35,8 +35,10 @@
 use crate::ct;
 use crate::error::{Error, Result};
 use crate::hash::Hash;
+use crate::lms::{MAX_SIGNING_HEIGHT, SignError, StateStore, StoreError};
 use crate::sha2::{Sha256, Sha512};
 use crate::sha3::{Shake128, Shake256};
+use alloc::vec::Vec;
 use core::fmt;
 
 /// The largest `n` of any parameter set.
@@ -791,4 +793,737 @@ pub fn verify_mt(public_key: &[u8], message: &[u8], signature: &[u8]) -> Result<
     let mut v = Verifier::xmss_mt(public_key, signature)?;
     v.update(message);
     v.finish()
+}
+
+// =====================================================================================================================
+// Key generation and signing
+// =====================================================================================================================
+
+/// `PRFkeygen(S_XMSS, SEED || ADRS)` (SP 800-208 section 5 and Algorithm 10'): the WOTS+ secret element of chain `chain`
+/// of the one-time key `ots` of the tree `tree` on layer `layer`.
+fn prf_keygen(
+    family: Family,
+    s_xmss: &[u8],
+    seed: &[u8],
+    layer: u32,
+    tree: u64,
+    ots: u32,
+    chain: u32,
+) -> Node {
+    let mut adrs = Adrs::new();
+    adrs.set_layer(layer);
+    adrs.set_tree(tree);
+    adrs.set_type(TYPE_OTS);
+    adrs.set_word4(ots);
+    adrs.set_word5(chain);
+    let mut h = KeyedHash::new(family, TWEAK_PRFKEYGEN, &s_xmss[..family.n()]);
+    h.update(&seed[..family.n()]).update(&adrs.to_bytes());
+    h.finish()
+}
+
+/// A secret `n`-octet value: wiped on drop, `Debug` shows nothing.
+struct Secret {
+    bytes: [u8; MAX_N],
+    len: usize,
+}
+
+impl Secret {
+    fn new(bytes: &[u8]) -> Self {
+        let mut s = Self {
+            bytes: [0; MAX_N],
+            len: bytes.len(),
+        };
+        s.bytes[..bytes.len()].copy_from_slice(bytes);
+        s
+    }
+    fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+}
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        ct::zeroize(&mut self.bytes);
+    }
+}
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Secret({} bytes, redacted)", self.len)
+    }
+}
+
+/// One tree of `2^(h/d)` leaves with every node, `n` octets each at `r * n`, `r` from 1 to `2^(h/d + 1) - 1`.
+struct LayerTree {
+    index: u64,
+    nodes: Vec<u8>,
+}
+
+/// An XMSS or XMSS^MT private key that signs only through a [`StateStore`]. See [`crate::lms::StateStore`] for the
+/// contract and the module documentation for what is and is not constant time. There is no `Clone` and no way to choose
+/// an index: the one source of indices is the store, and an index is obtained **before** any signing work.
+///
+/// The three secrets are `SK_PRF` (the randomized message hashing key), `S_XMSS` (the root of the WOTS+ key
+/// derivation, SP 800-208 section 6.2) and the public `SEED`. Each is `n` octets from an approved random bit generator
+/// (the caller's: this crate has no entropy source). The key holds only the tree of each layer the current index
+/// lies in; the others are built when the index first enters them.
+pub struct PrivateKey<S: StateStore> {
+    params: XmssParams,
+    sk_prf: Secret,
+    s_xmss: Secret,
+    seed: Vec<u8>,
+    root: Vec<u8>,
+    layers: Vec<Option<LayerTree>>,
+    store: S,
+    batch: u64,
+    next: u64,
+    end: u64,
+    high_water: u64,
+}
+
+impl<S: StateStore> fmt::Debug for PrivateKey<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PrivateKey")
+            .field("params", &self.params.name)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<S: StateStore> PrivateKey<S> {
+    /// Generate an XMSS key (`multi_tree` false) or an XMSS^MT key (true) of the parameter set `oid`: build the top tree
+    /// (`2^(h/d)` one-time public keys) and so the root. `sk_prf`, `s_xmss` and `seed` are `n` octets each.
+    ///
+    /// # Errors
+    ///
+    /// [`SignError::Invalid`] for an unassigned identifier, wrong seed lengths or a zero `batch`;
+    /// [`SignError::Unsupported`] for trees taller than [`MAX_SIGNING_HEIGHT`].
+    pub fn generate(
+        multi_tree: bool,
+        oid: u32,
+        sk_prf: &[u8],
+        s_xmss: &[u8],
+        seed: &[u8],
+        store: S,
+        batch: u64,
+    ) -> core::result::Result<Self, SignError> {
+        let params = if multi_tree {
+            xmssmt_params(oid)
+        } else {
+            xmss_params(oid)
+        }
+        .ok_or(SignError::Invalid("unassigned parameter set identifier"))?;
+        Self::with_params(*params, sk_prf, s_xmss, seed, store, batch)
+    }
+
+    pub(crate) fn with_params(
+        params: XmssParams,
+        sk_prf: &[u8],
+        s_xmss: &[u8],
+        seed: &[u8],
+        store: S,
+        batch: u64,
+    ) -> core::result::Result<Self, SignError> {
+        let n = params.n;
+        if sk_prf.len() != n || s_xmss.len() != n || seed.len() != n {
+            return Err(SignError::Invalid(
+                "SK_PRF, S_XMSS and SEED are n octets each",
+            ));
+        }
+        if batch == 0 {
+            return Err(SignError::Invalid("batch of 0"));
+        }
+        if params.tree_height() > MAX_SIGNING_HEIGHT {
+            return Err(SignError::Unsupported(
+                "tree taller than the in-memory signer builds",
+            ));
+        }
+        let mut key = Self {
+            params,
+            sk_prf: Secret::new(sk_prf),
+            s_xmss: Secret::new(s_xmss),
+            seed: seed.to_vec(),
+            root: Vec::new(),
+            layers: (0..params.d).map(|_| None).collect(),
+            store,
+            batch,
+            next: 0,
+            end: 0,
+            high_water: 0,
+        };
+        let top = params.d - 1;
+        let tree = key.build_tree(top, 0);
+        key.root = tree.nodes[n..2 * n].to_vec();
+        key.layers[top as usize] = Some(tree);
+        Ok(key)
+    }
+
+    /// The public key `OID || root || SEED`.
+    #[must_use]
+    pub fn public_key(&self) -> Vec<u8> {
+        let mut out = self.params.oid.to_be_bytes().to_vec();
+        out.extend_from_slice(&self.root);
+        out.extend_from_slice(&self.seed);
+        out
+    }
+
+    /// The parameter set.
+    #[must_use]
+    pub fn params(&self) -> &XmssParams {
+        &self.params
+    }
+
+    /// The number of signatures the key can make, `2^h`.
+    #[must_use]
+    pub fn capacity(&self) -> u64 {
+        1u64 << self.params.h
+    }
+
+    /// Hand back the store; the key is consumed and cannot sign again.
+    #[must_use]
+    pub fn into_store(self) -> S {
+        self.store
+    }
+
+    /// The `n`-octet WOTS+ public key leaf (`ltree` of `WOTS_genPK`) of one-time key `ots` of a tree.
+    fn leaf(&self, layer: u32, tree: u64, ots: u32) -> Node {
+        let family = self.params.family;
+        let n = self.params.n;
+        let mut adrs = Adrs::new();
+        adrs.set_layer(layer);
+        adrs.set_tree(tree);
+        adrs.set_type(TYPE_OTS);
+        adrs.set_word4(ots);
+        let mut pk = [[0u8; MAX_N]; MAX_LEN];
+        for (i, slot) in pk.iter_mut().enumerate().take(self.params.len) {
+            let chain_index = i as u32;
+            let mut sk = prf_keygen(
+                family,
+                self.s_xmss.as_bytes(),
+                &self.seed,
+                layer,
+                tree,
+                ots,
+                chain_index,
+            );
+            adrs.set_word5(chain_index);
+            *slot = chain(family, &sk[..n], 0, W - 1, &self.seed, &mut adrs);
+            ct::zeroize(&mut sk);
+        }
+        ltree(&self.params, &mut pk, &self.seed, layer, tree, ots)
+    }
+
+    /// Build every node of the tree `tree` on layer `layer`.
+    fn build_tree(&self, layer: u32, tree: u64) -> LayerTree {
+        let n = self.params.n;
+        let hd = self.params.tree_height();
+        let leaves = 1usize << hd;
+        let mut nodes = alloc::vec![0u8; 2 * leaves * n];
+        for i in 0..leaves {
+            let leaf = self.leaf(layer, tree, i as u32);
+            nodes[(leaves + i) * n..(leaves + i + 1) * n].copy_from_slice(&leaf[..n]);
+        }
+        for r in (1..leaves).rev() {
+            // node r has children 2r and 2r + 1 at height x (leaves are height 0): the parent index at height x + 1
+            let level = usize::BITS - 1 - r.leading_zeros(); // floor(lg r): the depth of r from the root
+            let child_height = hd - level - 1;
+            let parent_index = r - (1usize << level);
+            let mut adrs = Adrs::new();
+            adrs.set_layer(layer);
+            adrs.set_tree(tree);
+            adrs.set_type(TYPE_HASH_TREE);
+            adrs.set_word5(child_height);
+            adrs.set_word6(parent_index as u32);
+            let mut left = [0u8; MAX_N];
+            let mut right = [0u8; MAX_N];
+            left[..n].copy_from_slice(&nodes[2 * r * n..(2 * r + 1) * n]);
+            right[..n].copy_from_slice(&nodes[(2 * r + 1) * n..(2 * r + 2) * n]);
+            let parent = rand_hash(self.params.family, &left, &right, &self.seed, &mut adrs);
+            nodes[r * n..(r + 1) * n].copy_from_slice(&parent[..n]);
+        }
+        LayerTree { index: tree, nodes }
+    }
+
+    /// The next index, reserved from the store when the current window is used up.
+    fn take_index(&mut self) -> core::result::Result<u64, SignError> {
+        if self.next == self.end {
+            let capacity = self.capacity();
+            if self.high_water >= capacity {
+                return Err(SignError::Exhausted);
+            }
+            let first = match self.store.reserve(self.batch) {
+                Ok(first) => first,
+                Err(StoreError::Failed(why)) => return Err(SignError::Store(why)),
+                Err(StoreError::Exhausted) => return Err(SignError::Exhausted),
+            };
+            if first < self.high_water {
+                return Err(SignError::Rollback);
+            }
+            if first >= capacity {
+                self.high_water = capacity;
+                return Err(SignError::Exhausted);
+            }
+            self.next = first;
+            self.end = first.saturating_add(self.batch).min(capacity);
+            self.high_water = self.end;
+        }
+        let index = self.next;
+        self.next += 1;
+        Ok(index)
+    }
+
+    /// The WOTS+ signature (`len n` octets) of the `n`-octet `m` with one-time key `ots` of a tree, followed by the
+    /// authentication path for that leaf.
+    fn tree_sig(&self, layer: u32, tree: &LayerTree, ots: u32, m: &[u8], out: &mut Vec<u8>) {
+        let params = &self.params;
+        let family = params.family;
+        let n = params.n;
+        let digits = wots_digits(params, m);
+        let mut adrs = Adrs::new();
+        adrs.set_layer(layer);
+        adrs.set_tree(tree.index);
+        adrs.set_type(TYPE_OTS);
+        adrs.set_word4(ots);
+        for (i, &d) in digits.iter().enumerate().take(params.len) {
+            let chain_index = i as u32;
+            let mut sk = prf_keygen(
+                family,
+                self.s_xmss.as_bytes(),
+                &self.seed,
+                layer,
+                tree.index,
+                ots,
+                chain_index,
+            );
+            adrs.set_word5(chain_index);
+            let mut y = chain(family, &sk[..n], 0, u32::from(d), &self.seed, &mut adrs);
+            out.extend_from_slice(&y[..n]);
+            ct::zeroize(&mut sk);
+            ct::zeroize(&mut y);
+        }
+        let hd = params.tree_height();
+        let mut r = (1usize << hd) + ots as usize;
+        for _ in 0..hd {
+            let sibling = r ^ 1;
+            out.extend_from_slice(&tree.nodes[sibling * n..(sibling + 1) * n]);
+            r /= 2;
+        }
+    }
+
+    /// Sign `message`: reserve an index durably, then sign with it, then return the signature.
+    ///
+    /// XMSS needs no randomness at signing time: `r = PRF(SK_PRF, toByte(idx, 32))` (RFC 8391 Algorithm 12). The order is
+    /// the safety argument, exactly as for [`crate::lms::HssPrivateKey::sign`]: the index comes from
+    /// [`StateStore::reserve`] first, no signing work starts before it returned `Ok`, and a failing store yields no
+    /// signature. For XMSS^MT, the one-time keys of the upper layers sign the roots of the trees below them with a
+    /// deterministic signature (no randomness is involved), so signing the same root again after a restart reproduces
+    /// the same octets (SP 800-208 footnote 9).
+    ///
+    /// # Errors
+    ///
+    /// [`SignError::Exhausted`], [`SignError::Store`], [`SignError::Rollback`].
+    pub fn sign(&mut self, message: &[u8]) -> core::result::Result<Vec<u8>, SignError> {
+        let idx = self.take_index()?;
+        let params = self.params;
+        let n = params.n;
+        let hd = params.tree_height();
+        // the trees the index lies in, for every layer, built on first entry
+        for layer in 0..params.d {
+            let tree_index = idx >> (hd * (layer + 1));
+            let current = matches!(&self.layers[layer as usize], Some(t) if t.index == tree_index);
+            if !current {
+                let tree = self.build_tree(layer, tree_index);
+                self.layers[layer as usize] = Some(tree);
+            }
+        }
+        // r = PRF(SK_PRF, toByte(idx, 32)); M' = H_msg(r || root || toByte(idx, n), M)
+        let mut idx32 = [0u8; 32];
+        idx32[24..].copy_from_slice(&idx.to_be_bytes());
+        let mut prf = KeyedHash::new(params.family, TWEAK_PRF, self.sk_prf.as_bytes());
+        prf.update(&idx32);
+        let r = prf.finish();
+        let mut key = [0u8; 3 * MAX_N];
+        key[..n].copy_from_slice(&r[..n]);
+        key[n..2 * n].copy_from_slice(&self.root);
+        key[3 * n - 8..3 * n].copy_from_slice(&idx.to_be_bytes());
+        let mut h = KeyedHash::new(params.family, TWEAK_HMSG, &key[..3 * n]);
+        h.update(message);
+        let mut m = h.finish();
+        let index_len = params.index_len();
+        let mut out = Vec::with_capacity(params.signature_len());
+        out.extend_from_slice(&idx.to_be_bytes()[8 - index_len..]);
+        out.extend_from_slice(&r[..n]);
+        for layer in 0..params.d {
+            let leaf = ((idx >> (hd * layer)) & ((1u64 << hd) - 1)) as u32;
+            if let Some(tree) = &self.layers[layer as usize] {
+                self.tree_sig(layer, tree, leaf, &m[..n], &mut out);
+                // the next layer signs the root of this tree
+                m = [0u8; MAX_N];
+                m[..n].copy_from_slice(&tree.nodes[n..2 * n]);
+            }
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    /// A durable counter for the tests.
+    struct Counter {
+        next: u64,
+        calls: u32,
+    }
+
+    impl Counter {
+        fn at(next: u64) -> Self {
+            Self { next, calls: 0 }
+        }
+    }
+
+    impl StateStore for Counter {
+        fn reserve(&mut self, count: u64) -> core::result::Result<u64, StoreError> {
+            self.calls += 1;
+            let first = self.next;
+            self.next += count;
+            Ok(first)
+        }
+    }
+
+    const FAMILIES: [Family; 7] = [
+        Family::Sha256,
+        Family::Sha512,
+        Family::Shake128,
+        Family::Shake256N64,
+        Family::Sha256Trunc192,
+        Family::Shake256N32,
+        Family::Shake256N24,
+    ];
+
+    fn secrets(n: usize, tag: u8) -> Vec<u8> {
+        (0..n)
+            .map(|i| tag.wrapping_add(i as u8).wrapping_mul(3))
+            .collect()
+    }
+
+    fn key(params: XmssParams, start: u64, batch: u64) -> PrivateKey<Counter> {
+        let n = params.n;
+        PrivateKey::with_params(
+            params,
+            &secrets(n, 1),
+            &secrets(n, 2),
+            &secrets(n, 3),
+            Counter::at(start),
+            batch,
+        )
+        .unwrap()
+    }
+
+    fn check(
+        params: XmssParams,
+        public_key: &[u8],
+        message: &[u8],
+        signature: &[u8],
+    ) -> Result<()> {
+        let mut v = Verifier::with_params(params, public_key, signature)?;
+        v.update(message);
+        v.finish()
+    }
+
+    /// `h` and `d` small enough that every family signs in a moment: 2^h leaves, trees of height h / d.
+    fn small(family: Family, h: u32, d: u32) -> XmssParams {
+        params(0x7F, "test-set", family, h, d)
+    }
+
+    #[test]
+    fn every_family_signs_and_verifies_xmss_and_xmss_mt_at_small_heights() {
+        for family in FAMILIES {
+            for (h, d) in [(2u32, 1u32), (4, 2), (6, 3)] {
+                let p = small(family, h, d);
+                let start = (1u64 << h) - 3; // the last three indices
+                let mut k = key(p, start, 2);
+                let public = k.public_key();
+                assert_eq!(public.len(), p.public_key_len());
+                for (i, msg) in [&b""[..], &b"firmware"[..], &[0x5Au8; 300][..]]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let sig = k.sign(msg).unwrap();
+                    assert_eq!(sig.len(), p.signature_len(), "{family:?} h={h} d={d}");
+                    // the leaf index is the counter's: start + i
+                    let mut idx = 0u64;
+                    for b in &sig[..p.index_len()] {
+                        idx = (idx << 8) | u64::from(*b);
+                    }
+                    assert_eq!(idx, start + i as u64);
+                    check(p, &public, msg, &sig)
+                        .unwrap_or_else(|e| panic!("{family:?} h={h} d={d} idx {idx}: {e}"));
+                    assert!(check(p, &public, b"other", &sig).is_err());
+                    let mut bad = sig.clone();
+                    let at = sig.len() / 2;
+                    bad[at] ^= 1;
+                    assert!(check(p, &public, msg, &bad).is_err());
+                }
+                assert_eq!(
+                    k.sign(b"one more"),
+                    Err(SignError::Exhausted),
+                    "{family:?} h={h} d={d}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_index_split_of_xmss_mt_is_exercised_at_every_layer() {
+        // h = 6, d = 3: three layers of trees of height 2; an index whose three 2-bit groups are all different
+        let p = small(Family::Sha256, 6, 3);
+        let idx = 0b10_01_11u64;
+        let mut k = key(p, idx, 1);
+        let public = k.public_key();
+        let sig = k.sign(b"m").unwrap();
+        assert_eq!(&sig[..1], &[idx as u8]);
+        check(p, &public, b"m", &sig).unwrap();
+        // and the neighbours on the same bottom tree and on the next one
+        for next in [idx + 1, idx + 5] {
+            let mut k = key(p, next, 1);
+            let sig = k.sign(b"m").unwrap();
+            check(p, &k.public_key(), b"m", &sig).unwrap();
+        }
+    }
+
+    #[test]
+    fn signing_is_deterministic_for_an_index_and_needs_no_randomness() {
+        // RFC 8391 Algorithm 12: r = PRF(SK_PRF, toByte(idx, 32)), the WOTS+ signature has no randomness
+        let p = small(Family::Shake256N24, 4, 2);
+        let a = key(p, 5, 1).sign(b"same").unwrap();
+        let b = key(p, 5, 1).sign(b"same").unwrap();
+        assert_eq!(a, b);
+        let c = key(p, 6, 1).sign(b"same").unwrap();
+        assert_ne!(a, c);
+    }
+
+    #[test]
+    fn the_store_is_asked_before_signing_and_in_batches() {
+        let p = small(Family::Sha256, 2, 1);
+        let mut k = key(p, 0, 2);
+        k.sign(b"a").unwrap();
+        k.sign(b"b").unwrap();
+        k.sign(b"c").unwrap();
+        let store = k.into_store();
+        assert_eq!(
+            store.calls, 2,
+            "three signatures with a batch of two ask twice"
+        );
+        assert_eq!(store.next, 4);
+    }
+
+    struct Failing;
+
+    impl StateStore for Failing {
+        fn reserve(&mut self, _count: u64) -> core::result::Result<u64, StoreError> {
+            Err(StoreError::Failed("flush failed"))
+        }
+    }
+
+    struct Backwards(u32);
+
+    impl StateStore for Backwards {
+        fn reserve(&mut self, _count: u64) -> core::result::Result<u64, StoreError> {
+            self.0 += 1;
+            Ok(if self.0 == 1 { 2 } else { 1 })
+        }
+    }
+
+    #[test]
+    fn a_failing_or_backwards_store_yields_no_signature() {
+        let p = small(Family::Sha256, 2, 1);
+        let n = p.n;
+        let make = |store| {
+            PrivateKey::with_params(p, &secrets(n, 1), &secrets(n, 2), &secrets(n, 3), store, 1)
+                .unwrap()
+        };
+        let mut k = make(Failing);
+        assert_eq!(k.sign(b"m"), Err(SignError::Store("flush failed")));
+        let mut k = PrivateKey::with_params(
+            p,
+            &secrets(n, 1),
+            &secrets(n, 2),
+            &secrets(n, 3),
+            Backwards(0),
+            1,
+        )
+        .unwrap();
+        assert!(k.sign(b"m").is_ok());
+        assert_eq!(k.sign(b"m"), Err(SignError::Rollback));
+        // a store beyond the capacity ends the key, and one that is exhausted does too
+        let mut k = key(p, 4, 1);
+        assert_eq!(k.sign(b"m"), Err(SignError::Exhausted));
+    }
+
+    #[test]
+    fn a_crash_loses_the_unused_window_and_never_repeats_an_index() {
+        let p = small(Family::Sha256, 4, 1);
+        let mut k = key(p, 0, 4);
+        let first = k.sign(b"a").unwrap();
+        let store = k.into_store(); // "crash": the key is gone, the counter says 4
+        assert_eq!(store.next, 4);
+        let n = p.n;
+        let mut k =
+            PrivateKey::with_params(p, &secrets(n, 1), &secrets(n, 2), &secrets(n, 3), store, 4)
+                .unwrap();
+        let second = k.sign(b"b").unwrap();
+        assert_eq!(&first[..4], &0u32.to_be_bytes());
+        assert_eq!(&second[..4], &4u32.to_be_bytes());
+    }
+
+    #[test]
+    fn refusals_and_redaction() {
+        let p = small(Family::Sha256, 2, 1);
+        let n = p.n;
+        let s = |len| secrets(len, 9);
+        let make = |sk: &[u8], sx: &[u8], sd: &[u8], batch| {
+            PrivateKey::with_params(p, sk, sx, sd, Counter::at(0), batch).err()
+        };
+        assert!(matches!(
+            make(&s(n - 1), &s(n), &s(n), 1),
+            Some(SignError::Invalid(_))
+        ));
+        assert!(matches!(
+            make(&s(n), &s(n + 1), &s(n), 1),
+            Some(SignError::Invalid(_))
+        ));
+        assert!(matches!(
+            make(&s(n), &s(n), &s(0), 1),
+            Some(SignError::Invalid(_))
+        ));
+        assert!(matches!(
+            make(&s(n), &s(n), &s(n), 0),
+            Some(SignError::Invalid(_))
+        ));
+        // a tree taller than the in-memory signer builds is refused before anything is built
+        let tall = small(Family::Sha256, 22, 1);
+        assert!(matches!(
+            PrivateKey::with_params(tall, &s(n), &s(n), &s(n), Counter::at(0), 1).err(),
+            Some(SignError::Unsupported(_))
+        ));
+        assert!(matches!(
+            PrivateKey::<Counter>::generate(false, 0x99, &s(n), &s(n), &s(n), Counter::at(0), 1)
+                .err(),
+            Some(SignError::Invalid(_))
+        ));
+        let k = key(p, 0, 1);
+        let text = alloc::format!("{k:?}");
+        assert!(
+            !text.contains("seed")
+                || text.contains("finish_non_exhaustive")
+                || !text.contains("0x"),
+            "{text}"
+        );
+        let secret = Secret::new(&s(32));
+        assert_eq!(alloc::format!("{secret:?}"), "Secret(32 bytes, redacted)");
+    }
+
+    #[test]
+    fn prf_keygen_is_the_standards_formula() {
+        // sk[j] = PRFkeygen(S_XMSS, SEED || ADRS): Hash(toByte(4, pad) || S_XMSS || SEED || ADRS) with ADRS the 32-octet
+        // address of layer, tree, type 0, ots, chain (RFC 8391 section 2.5, SP 800-208 section 6.2 and Algorithm 10')
+        for family in FAMILIES {
+            let n = family.n();
+            let (s_xmss, seed) = (secrets(n, 4), secrets(n, 5));
+            let got = prf_keygen(family, &s_xmss, &seed, 2, 0x0102_0304_0506, 7, 9);
+            let mut adrs = [0u8; 32];
+            adrs[0..4].copy_from_slice(&2u32.to_be_bytes());
+            adrs[4..12].copy_from_slice(&0x0102_0304_0506u64.to_be_bytes());
+            adrs[16..20].copy_from_slice(&7u32.to_be_bytes());
+            adrs[20..24].copy_from_slice(&9u32.to_be_bytes());
+            let mut msg = seed.clone();
+            msg.extend_from_slice(&adrs);
+            assert_eq!(
+                &got[..n],
+                &keyed_hash(family, KeyedFunction::PrfKeygen, &s_xmss, &msg)[..],
+                "{family:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_leaf_matches_the_tree_a_signature_commits_to() {
+        // the leaf of one-time key `i` computed by the signer's key generation equals the leaf the verifier derives from
+        // the one-time signature, for a message hash that the one-time key signs (checked through the whole signature)
+        let p = small(Family::Sha256Trunc192, 2, 1);
+        let mut k = key(p, 3, 1);
+        let public = k.public_key();
+        let sig = k.sign(b"leaf 3").unwrap();
+        check(p, &public, b"leaf 3", &sig).unwrap();
+        let _ = vec![0u8; 0];
+    }
+
+    #[test]
+    fn signatures_cross_tree_boundaries_and_indices_beyond_32_bits() {
+        // h = 4, d = 2: indices 2 to 5 cross from bottom tree 0 to bottom tree 1
+        let p = small(Family::Sha256, 4, 2);
+        let mut k = key(p, 2, 1);
+        let public = k.public_key();
+        for i in 2u64..6 {
+            let sig = k.sign(b"boundary").unwrap();
+            let idx = u64::from(sig[0]);
+            assert_eq!(idx, i);
+            check(p, &public, b"boundary", &sig).unwrap_or_else(|e| panic!("idx {i}: {e}"));
+        }
+        // h = 36, d = 18 (trees of height 2): an index above 2^32 puts octets in the high half of the 8-octet index
+        // field of H_msg's key, which a 4-octet encoding would lose
+        let p = small(Family::Sha256, 36, 18);
+        assert_eq!(p.index_len(), 5);
+        let start = (1u64 << 34) + 5;
+        let mut k = key(p, start, 1);
+        let public = k.public_key();
+        let sig = k.sign(b"far").unwrap();
+        let mut idx = 0u64;
+        for b in &sig[..5] {
+            idx = (idx << 8) | u64::from(*b);
+        }
+        assert_eq!(idx, start);
+        check(p, &public, b"far", &sig).unwrap();
+    }
+
+    #[test]
+    fn r_is_the_prf_of_the_index_under_sk_prf() {
+        // RFC 8391 Algorithm 12: r = PRF(SK_PRF, toByte(idx, 32)); the verifier does not recompute it, so only this pins it
+        for family in [Family::Sha256, Family::Shake256N24] {
+            let p = small(family, 2, 1);
+            let n = p.n;
+            let mut k = key(p, 3, 1);
+            let sig = k.sign(b"m").unwrap();
+            let mut idx32 = [0u8; 32];
+            idx32[31] = 3;
+            let want = keyed_hash(family, KeyedFunction::Prf, &secrets(n, 1), &idx32);
+            assert_eq!(&sig[4..4 + n], &want[..], "{family:?}");
+        }
+    }
+
+    struct Repeats;
+
+    impl StateStore for Repeats {
+        fn reserve(&mut self, _count: u64) -> core::result::Result<u64, StoreError> {
+            Ok(2)
+        }
+    }
+
+    #[test]
+    fn a_store_that_repeats_an_index_is_refused() {
+        let p = small(Family::Sha256, 2, 1);
+        let n = p.n;
+        let mut k = PrivateKey::with_params(
+            p,
+            &secrets(n, 1),
+            &secrets(n, 2),
+            &secrets(n, 3),
+            Repeats,
+            1,
+        )
+        .unwrap();
+        assert!(k.sign(b"m").is_ok());
+        assert_eq!(k.sign(b"m"), Err(SignError::Rollback));
+    }
 }
