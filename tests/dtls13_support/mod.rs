@@ -533,6 +533,9 @@ pub struct ServerOpts {
     pub fragment: usize,
     /// The ServerHello's `legacy_version`, when it is not {254,253}.
     pub server_version: Option<u16>,
+    /// Ask for a client certificate (a CertificateRequest after EncryptedExtensions, `signature_algorithms` =
+    /// ecdsa_secp256r1_sha256 only).
+    pub request_certificate: bool,
 }
 
 /// A message-level DTLS 1.3 server written for the tests: its own key schedule, its own transcript, the crate's
@@ -748,7 +751,11 @@ impl ScriptedServer {
         }
         cert.extend_from_slice(&(list.len() as u32).to_be_bytes()[1..]);
         cert.extend_from_slice(&list);
-        let mut msgs: Vec<(u8, Vec<u8>)> = vec![(8, ee), (11, cert)];
+        let mut msgs: Vec<(u8, Vec<u8>)> = vec![(8, ee)];
+        if self.opts.request_certificate {
+            msgs.push((13, vec![0, 0, 8, 0, 13, 0, 4, 0, 2, 4, 3]));
+        }
+        msgs.push((11, cert));
         for (t, b) in &msgs {
             self.transcript.extend_from_slice(&tls_msg(*t, b));
         }

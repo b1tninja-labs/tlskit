@@ -32,3 +32,30 @@ means a test failed. Run 2026-12-06 in the worktree `dtls13rest`.
 
 Survivor (documented): the client's check that `selected_identity` is 0 when the server supplies `early_data` (`psk_first`). The crate's own server
 never produces the failing case and no scripted server with early data exists; the rule is unverified by test.
+
+## 4. The association table
+
+| Mutant | Killed by |
+|---|---|
+| the newcomer is never promoted | `dtls13::association_table_for_epoch_0_client_hellos_on_a_known_address` |
+| the newcomer replaces the old association at its first ClientHello | same |
+| every ClientHello makes a new engine (no pending reuse) | same |
+| no capacity check | same |
+| the newcomer is not fed protected datagrams / the old engine is not fed them | same |
+
+## 2. Client certificates and post-handshake authentication
+
+| Mutant | Killed by |
+|---|---|
+| the client's CertificateVerify signs the server's label | `dtls13_rest::client_authentication_agrees_with_an_independent_transcript_and_key_schedule` (and two more) |
+| the client's Certificate is not hashed into its own transcript | same, `dtls13_rest::client_certificates_in_the_main_handshake` |
+| the post-handshake Finished leaves the request out of its Handshake Context | same, `dtls13_rest::post_handshake_authentication_with_several_requests_in_flight` |
+| the post-handshake Finished is keyed from the wrong secret | same |
+| the client answers a request without having offered `post_handshake_auth` | `dtls13_rest::client_authentication_agrees_with_an_independent_transcript_and_key_schedule` |
+| an empty Certificate is accepted when authentication is required | `dtls13_rest::client_certificates_in_the_main_handshake` |
+| the CertificateVerify is not judged | `dtls13_rest::client_certificates_in_the_main_handshake` |
+| the chain is exposed before the Finished verified | `dtls13_rest::client_certificates_in_the_main_handshake` |
+| a request context may be used twice | `dtls13_auth::tests::request_contexts_are_unique_and_bounded` |
+| the response is matched to a request without looking at the context | `dtls13_auth::tests::a_response_is_matched_by_context_and_must_run_to_its_finished` |
+| a CertificateVerify is accepted after an empty Certificate | `dtls13_auth::tests::out_of_order_messages_and_declines_follow_the_mode` |
+| another message may interrupt a response | `dtls13_handshake::tests::nothing_may_come_between_the_messages_of_a_response` |

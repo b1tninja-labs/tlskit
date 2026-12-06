@@ -536,6 +536,8 @@ see a new `==` on a secret in an `engine` file.
 | `src/ct.rs` | secret | 10 | 0 |
 | `src/dtls.rs` | engine | - | 0 |
 | `src/dtls13.rs` | engine | - | 0 |
+| `src/dtls13_assoc.rs` | engine | - | 0 |
+| `src/dtls13_auth.rs` | engine | - | 1 |
 | `src/dtls13_client.rs` | engine | - | 1 |
 | `src/dtls13_flight.rs` | engine | - | 0 |
 | `src/dtls13_handshake.rs` | engine | - | 0 |
@@ -656,6 +658,10 @@ Read against the questions below when `dtls13` and `dtls13_keys` were added:
   (wiped on drop) fed to HKDF and HMAC; no branch is taken on one except the two `ct::eq` calls on public-by-construction comparisons of MACs (the client's check of the server
   Finished, the server's check of the client Finished and the cookie tag, all constant time). The cookie MAC is compared for every key and bucket and the results are ORed. The flight
   layer branches on public header fields, message sequence numbers and record numbers only.
+* `dtls13_assoc.rs` (`engine`, no `ct::eq`; 2026-12-06): the caller-side association table. It holds engines and routes datagrams by the caller's address key and by the plaintext
+  header of a ClientHello (public fields); no secret is read, compared or branched on here.
+* `dtls13_auth.rs` (`engine`, one `ct::eq`; 2026-12-06): the client's signing goes through `ClientSigner::sign` (the caller's key, never read here); the one comparison of a secret-derived value is
+  the Finished of a post-handshake response (`ct::eq` over a MAC, then `decrypt_error`); request contexts and chains are public.
 * `dtls13_psk.rs` (`engine`, one `ct::eq`; 2026-12-06, `docs/notes/dtls13-rest.md`): the PSKs, the binder keys and the early traffic secret are `Secret` values or `resume::Secret`s
   (wiped on drop) fed to HKDF and HMAC. The one comparison of a secret-derived value is the PSK binder (`ct::eq` over the one selected identity, then `decrypt_error`); the
   identities are public labels and the loops over them branch on them. The ticket plaintext, which holds the PSK, is opened and wiped by `tls13_server_resume`.

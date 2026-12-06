@@ -17,6 +17,8 @@ src/chacha.rs	aead,audit_aead,audit_tls12,chacha,constant_time,noleak,perf_diff,
 src/ct.rs	audit_hash,constant_time,ct,timing
 src/dtls.rs	apigaps,audit_dtls,client_auth,compliance_dtls12,dtls,dtls_server,noleak,rdp_needs,review_dtls,send
 src/dtls13.rs	dtls13,dtls13_rest,noleak
+src/dtls13_assoc.rs	dtls13,noleak
+src/dtls13_auth.rs	=dtls13_client,dtls13_server
 src/dtls13_client.rs	dtls13,dtls13_rest,noleak
 src/dtls13_flight.rs	=dtls13_client,dtls13_server
 src/dtls13_handshake.rs	=dtls13_client,dtls13_server

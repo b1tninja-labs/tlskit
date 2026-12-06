@@ -181,7 +181,6 @@ impl Offer {
 pub(crate) struct Used {
     pub(crate) psk: Secret,
     /// The kind of PSK (a ticket or an external key).
-    #[allow(dead_code)] // reported with the handshake in a later change
     pub(crate) kind: PskKind,
     /// The position of the PSK in the identities the ClientHello offered (0 for the first).
     pub(crate) index: usize,

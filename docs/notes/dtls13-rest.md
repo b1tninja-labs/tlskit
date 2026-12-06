@@ -74,3 +74,61 @@ for a replayed ClientHello through a store shared by two server instances, refus
 shared ledger; twelve loss/reorder/duplicate seeds; an independent computation of the binder (label `ext binder`), `client_early_traffic_secret`
 and the epoch-1 record, and of the resumption PSK (a scripted server with its own transcript and schedule sends the ticket); sweeps of every octet of
 the resumption ClientHello, the early record and the server flight damaged three ways under `catch_unwind`.
+
+## 4. The caller-side association table (RFC 9147 section 5.11)
+
+Read through `primarysource`, 2026-12-06: RFC 9147 section 5.11 (RFC 9147 lines 1759-1785).
+
+`dtls13_assoc::AssociationTable<K, P: Peer>` is the helper the single-association engines leave to the caller. `Peer` is implemented for
+`dtls13_server::Server`; the table is generic so the DTLS 1.2 test-peer server (and the dual-stack server) can take it too. Rules, each tested in
+`dtls13::association_table_for_epoch_0_client_hellos_on_a_known_address`: an epoch-0 ClientHello (detected by parsing plaintext handshake records for
+`msg_type` 1) from an address with an established association starts a second engine and is reported as `Delivery::Challenger`; the old association keeps
+serving, in both directions, while the newcomer is in its cookie exchange or handshake; a repeated ClientHello goes to the newcomer; when the newcomer
+is established the old engine is retired (never fed again; kept until its alerts are sent); a newcomer that fails is dropped and the old association
+is untouched; datagrams that are not hellos go to both engines (trial decryption, section 5.11 paragraph 2: an engine drops what does not
+authenticate under its keys, silently); the table is bounded by `max_addresses`.
+
+Not done: the table reads no Connection ID, so two live associations at one address are told apart by trial decryption only; the DTLS 1.2 engines do not
+implement `Peer` (that row, RFC 6347 section 4.2.8, stays open). Mutants (`docs/notes/mutations-dtls13-rest.md`, section 4): never promoting the newcomer,
+promoting on the first hello, a hello that always makes an engine, no capacity check, the newcomer or the old engine not fed non-hello datagrams: all killed by
+the one test.
+
+## 2. Client certificates and post-handshake authentication (RFC 9147 sections 5.8.4 and 7.1)
+
+### Sources read (through `primarysource`, 2026-12-06)
+
+| Source | Cite line | What |
+|---|---|---|
+| RFC 9147 section 5.8.4 | RFC 9147 lines 1679-1731 | post-handshake categories; each its own state machine; several CertificateRequests may be outstanding; the response's category is found by `certificate_request_context` |
+| section 7.1 paragraphs 3 to 6 | RFC 9147 lines 2036-2075 | the server's post-handshake CertificateRequest is implicitly acknowledged by the next flight; an ACK may still be sent when generating the response takes long |
+| RFC 9846 section 4.3.6 | RFC 9846 lines 2054-2066 | `post_handshake_auth` (empty); a server must not send a post-handshake request to a client that did not offer it |
+| section 4.4.2 | RFC 9846 lines 2673-2721 | CertificateRequest: context empty except post-handshake and unpredictable there; `signature_algorithms` required; no request in the main handshake with a PSK |
+| section 4.5 (Table 2), 4.5.1 | RFC 9846 lines 2722-3011 | Handshake Context for server, client and post-handshake; Certificate rules, empty Certificate, extensions of a client entry |
+| section 4.7.2 | RFC 9846 lines 3315-3341 | the response is Certificate, CertificateVerify, Finished (or Certificate and Finished when declining), consecutively; unexpected_message without the extension; the response may come in another order |
+
+Not re-read: RFC 9846 sections 4.5.2 (CertificateVerify content, the TLS engines' reading is relied on) and 4.5.3 (Finished), and `oid_filters` (never sent, ignored).
+
+### Design
+
+`dtls13_auth.rs` holds what the two engines share: `read_request` (the choice of a credential by the rules of `auth::select_credential`), `answer` (the
+Certificate and CertificateVerify over a Handshake Context), `certificate_request_body`, `read_client_certificate`, `ServerAuthState::judge` (the caller's
+`Authenticator::authenticate_client`), and the post-handshake state: `PhaServer` (outstanding requests with their own transcript clones, one response in
+progress) and `PhaClient`. The Finished of a response is `finished_data(alg, current application secret, hash of the Handshake Context)`; a client keeps
+`base_transcript` (through its own Finished) for it, the server the same.
+
+* **Main handshake.** The client's final flight is `Certificate [CertificateVerify] Finished` in epoch 2; the server gained two states (waiting for the
+  Certificate and for the CertificateVerify) and computes the expected Finished at the moment it arrives (it covers the client's messages). The application
+  secrets still come from `ClientHello..server Finished`. The chain is exposed (`Server::client_certificates`) only after the Finished verified.
+* **Post-handshake.** A request is a `Kind::Auth` flight; its response is another, so the two are independent state machines (section 5.8.4). `Link::implicit_ack_seq`
+  ends the request's flight when the first message of its response arrives. `Conn::on_post_handshake` refuses anything but the next message of a response while
+  one is under way (RFC 9846 section 4.7.2 paragraph 1).
+* **PSK.** No request in the main handshake when a PSK was accepted; post-handshake authentication is allowed after a resumption but never after an external PSK
+  (RFC 9846 section 4.4.2 paragraph 6).
+
+### Decisions
+
+* A client does not use raw public keys here (`select_credential` with `raw = false`): the DTLS engines do not negotiate certificate types.
+* The `status_request` of a CertificateRequest is answered with the credential's OCSP response as in TLS; no other extension is sent in a client entry.
+* The request context of a post-handshake request is 16 random octets from the server's `Random`; a context is used once.
+
+Mutants: `docs/notes/mutations-dtls13-rest.md` section 2.

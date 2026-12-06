@@ -28,7 +28,7 @@ Members keep their own `src/` and `tests/`; their tests are named in `ROADMAP.md
 
 Every `pub mod` of `src/lib.rs` is in the table (`tests/docs_sync.rs` fails when one is missing, and likewise when a
 `docs/notes` file is not listed below). A few files are private modules of a public one and have no row of their own:
-`mont`, `weier`, `record_tls12`, `record_tls13`, `record_dtls`, `dtls13_keys`, `dtls13_flight`, `dtls13_handshake`, `record_tls10`, `tls10_msg`, `tls12_events`, `tls12_cbc`, `tls13_client`,
+`mont`, `weier`, `record_tls12`, `record_tls13`, `record_dtls`, `dtls13_keys`, `dtls13_flight`, `dtls13_handshake`, `dtls13_auth`, `record_tls10`, `tls10_msg`, `tls12_events`, `tls12_cbc`, `tls13_client`,
 `tls13_keys`, `tls13_msg`, `tls13_resume`, and `tls12_resume` (a child module of `tls12`).
 
 | Layer | Modules |
@@ -42,7 +42,7 @@ Every `pub mod` of `src/lib.rs` is in the table (`tests/docs_sync.rs` fails when
 | Handshake engines | `tls13` (client over messages and over records), `tls12` (client), `tls12_msg` (TLS 1.2 message codecs), `tls10` (deprecated TLS 1.0 and 1.1 client, opt-in only; with the private `tls10_msg` and `record_tls10`) |
 | Server test peers | `tls13_server`, `tls12_server`, `tls13_server_resume`, `tls12_server_resume`, `dtls_server` (not hardened for internet exposure, decision D3), `tls10_server` (the deprecated TLS 1.0 and 1.1 peer, same status), `signer` (ready-made RSA and ECDSA signers for them) |
 | DTLS 1.2 | `dtls` (client engine over datagrams), `dtls_server` (server test peer), `dtls_frag`, `dtls_cookie`, `dtls_timer` |
-| DTLS 1.3 | `dtls13` (the record layer: unified header, epochs and record numbers, record number encryption, AEAD protection, replay windows, usage limits), `dtls13_client` and `dtls13_server` (the handshake engines over datagrams: cookie exchange through a HelloRetryRequest, flights, ACK and retransmission, KeyUpdate, NewSessionTicket; the server is a test peer, decision D3), `dtls13_psk` (PSKs, resumption from tickets, 0-RTT early data and the server's ticket and replay policy, all opt-in; the private `dtls13_flight` is the flight layer and `dtls13_handshake` the shared hello codecs, key schedule and connection state) |
+| DTLS 1.3 | `dtls13` (the record layer: unified header, epochs and record numbers, record number encryption, AEAD protection, replay windows, usage limits), `dtls13_client` and `dtls13_server` (the handshake engines over datagrams: cookie exchange through a HelloRetryRequest, flights, ACK and retransmission, KeyUpdate, NewSessionTicket; the server is a test peer, decision D3), `dtls13_assoc` (the caller-side association table of RFC 9147 section 5.11), `dtls13_psk` (PSKs, resumption from tickets, 0-RTT early data and the server's ticket and replay policy, all opt-in; the private `dtls13_flight` is the flight layer and `dtls13_handshake` the shared hello codecs, key schedule and connection state) |
 | Policy and extras | `auth`, `resume`, `exporter` |
 
 Dependencies point down the table: an engine may use the record layer and the primitives; a primitive never uses an

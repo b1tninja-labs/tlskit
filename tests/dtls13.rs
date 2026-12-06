@@ -3466,9 +3466,142 @@ fn path_mtu_record_size_and_the_retransmission_back_off() {
 #[ignore = "not implemented: DTLS 1.3 engine options: dual-stack DTLS 1.2/1.3 client, PSK and resumption, 0-RTT, client certificates (RFC 9147, docs/compliance/rfc9147.tsv)"]
 fn engine_options_dual_stack_psk_zero_rtt_and_client_certificates() {}
 
+/// Runs the datagrams between one client and the table (the address key `"peer"`) until both are quiet.
+fn table_pump(
+    table: &mut tlskit::dtls13_assoc::AssociationTable<
+        &'static str,
+        tlskit::dtls13_server::Server<tlskit::signer::EcdsaSigner>,
+    >,
+    client: &mut tlskit::dtls13_client::Client<Auth>,
+    now: u64,
+    seed: u64,
+) -> Vec<tlskit::dtls13_server::Event> {
+    let mut events = Vec::new();
+    for _ in 0..40 {
+        let mut moved = false;
+        while let Some(d) = client.poll_transmit() {
+            moved = true;
+            let _ =
+                table.handle_datagram(&"peer", now, &d, || Ok(new_server(server_cfg(1200), seed)));
+        }
+        while let Some((k, d)) = table.poll_transmit() {
+            assert_eq!(k, "peer");
+            moved = true;
+            let _ = client.handle_datagram(now, &d);
+        }
+        while let Some((_, e)) = table.poll_event() {
+            events.push(e);
+        }
+        if !moved {
+            break;
+        }
+    }
+    events
+}
+
+/// RFC 9147 section 5.11: an epoch-0 ClientHello from an address that has an association starts a second engine; the
+/// old association is not destroyed until the newcomer's Finished verifies (a forged ClientHello cannot end it), and
+/// is abandoned after that.
 #[test]
-#[ignore = "not implemented: a caller-side association table for DTLS 1.3 epoch-0 ClientHellos on a known address (RFC 9147 section 5.11)"]
-fn association_table_for_epoch_0_client_hellos_on_a_known_address() {}
+fn association_table_for_epoch_0_client_hellos_on_a_known_address() {
+    use tlskit::dtls13_assoc::{AssociationTable, Delivery};
+    use tlskit::dtls13_server::Event;
+    let mut table = AssociationTable::new(4);
+    let mut c1 = new_client(client_cfg(1200), 1);
+    table_pump(&mut table, &mut c1, 0, 100);
+    assert!(c1.is_established() && table.active(&"peer").unwrap().is_established());
+    assert_eq!(table.len(), 1);
+    // Data from the first client reaches the server.
+    c1.send_application_data(10, b"one").unwrap();
+    let ev = table_pump(&mut table, &mut c1, 10, 100);
+    assert!(ev.contains(&Event::ApplicationData(b"one".to_vec())));
+
+    // A forged ClientHello (a client that never answers the cookie): a second engine is made, in its cookie exchange,
+    // and the association in service is untouched.
+    let mut forged = new_client(client_cfg(1200), 2);
+    let hello = forged.poll_transmit().unwrap();
+    let d = table
+        .handle_datagram(&"peer", 20, &hello, || {
+            Ok(new_server(server_cfg(1200), 101))
+        })
+        .unwrap();
+    assert_eq!(d, Delivery::Challenger);
+    assert!(table.has_pending(&"peer"));
+    // The same ClientHello again is the newcomer's own retransmission: no third engine, same verdict as before.
+    let d = table
+        .handle_datagram(&"peer", 21, &hello, || panic!("no third engine"))
+        .unwrap();
+    assert_eq!(d, Delivery::Existing);
+    // The old association still serves, in both directions.
+    c1.send_application_data(30, b"two").unwrap();
+    let ev = table_pump(&mut table, &mut c1, 30, 100);
+    assert!(
+        ev.contains(&Event::ApplicationData(b"two".to_vec())),
+        "{ev:?}"
+    );
+    table
+        .active_mut(&"peer")
+        .unwrap()
+        .send_application_data(31, b"from the server")
+        .unwrap();
+    table_pump(&mut table, &mut c1, 31, 100);
+    assert!(c1.poll_event().is_some());
+    assert!(
+        table.has_pending(&"peer"),
+        "the forged hello never completes, and is kept apart"
+    );
+
+    // A real new client (a reboot) completes its handshake through the pending engine; then the old one is abandoned.
+    // The pending slot still holds the forged newcomer, so the real one is its own retransmission: build a table
+    // without the forgery for this half.
+    let mut table = AssociationTable::new(4);
+    let mut c1 = new_client(client_cfg(1200), 3);
+    table_pump(&mut table, &mut c1, 0, 110);
+    assert!(table.active(&"peer").unwrap().is_established());
+    let mut c2 = new_client(client_cfg(1200), 4);
+    // The first datagram of the new client makes the challenger; the rest of the exchange goes through it.
+    let hello = c2.poll_transmit().unwrap();
+    let d = table
+        .handle_datagram(&"peer", 100, &hello, || {
+            Ok(new_server(server_cfg(1200), 111))
+        })
+        .unwrap();
+    assert_eq!(d, Delivery::Challenger);
+    // The newcomer's HelloRetryRequest goes to the new client; the handshake then waits for its second ClientHello.
+    while let Some((_, d)) = table.poll_transmit() {
+        c2.handle_datagram(100, &d).unwrap();
+    }
+    // While the newcomer is mid-handshake the old client still gets through.
+    c1.send_application_data(101, b"old still works").unwrap();
+    let ev = table_pump(&mut table, &mut c1, 101, 110);
+    assert!(ev.contains(&Event::ApplicationData(b"old still works".to_vec())));
+    let ev = table_pump(&mut table, &mut c2, 102, 111);
+    assert!(c2.is_established(), "{ev:?}");
+    assert!(
+        !table.has_pending(&"peer"),
+        "promoted after the Finished verified"
+    );
+    // After the Finished the previous association is gone: its data no longer arrives, the newcomer's does.
+    c1.send_application_data(200, b"old after").unwrap();
+    let ev = table_pump(&mut table, &mut c1, 200, 110);
+    assert!(!ev.contains(&Event::ApplicationData(b"old after".to_vec())));
+    c2.send_application_data(210, b"new").unwrap();
+    let ev = table_pump(&mut table, &mut c2, 210, 111);
+    assert!(
+        ev.contains(&Event::ApplicationData(b"new".to_vec())),
+        "{ev:?}"
+    );
+    // A full table refuses a new address.
+    let mut tiny = AssociationTable::new(1);
+    let mut cx = new_client(client_cfg(1200), 5);
+    let h = cx.poll_transmit().unwrap();
+    tiny.handle_datagram(&"a", 0, &h, || Ok(new_server(server_cfg(1200), 120)))
+        .unwrap();
+    assert!(
+        tiny.handle_datagram(&"b", 0, &h, || Ok(new_server(server_cfg(1200), 121)))
+            .is_err()
+    );
+}
 
 #[test]
 #[ignore = "not implemented: DTLS 1.3 Connection IDs (RFC 9147, docs/compliance/rfc9147.tsv)"]

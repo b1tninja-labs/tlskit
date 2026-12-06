@@ -1013,6 +1013,12 @@ const INVENTORY: &[(&str, &str, Class, &str)] = &[
         "a ticket and its nonce: a bearer credential",
     ),
     (
+        "dtls13_assoc.rs",
+        "AssociationTable",
+        Class::Secret,
+        "the DTLS 1.3 server engines of every peer address: their secrets and queued plaintext",
+    ),
+    (
         "dtls13_server.rs",
         "Config",
         Class::Secret,
@@ -2789,6 +2795,11 @@ const WIPES: &[(&str, &str, Wipe)] = &[
     ),
     ("dtls13_server.rs", "Server", Own),
     (
+        "dtls13_assoc.rs",
+        "AssociationTable",
+        ViaGeneric("dtls13_server.rs", "Server"),
+    ),
+    (
         "dtls_server.rs",
         "Config",
         No(
@@ -3847,6 +3858,15 @@ fn dtls13_peers(cov: &mut Coverage) {
     cov.hit("dtls13_client.rs", "Client");
     assert_debug_clean("dtls13_server::Server", &sim.server, &marks);
     cov.hit("dtls13_server.rs", "Server");
+    let table: tlskit::dtls13_assoc::AssociationTable<&str, _> =
+        tlskit::dtls13_assoc::AssociationTable::new(2);
+    assert_debug_clean("dtls13_assoc::AssociationTable", &table, &marks);
+    cov.hit("dtls13_assoc.rs", "AssociationTable");
+    let _ = &table
+        as &tlskit::dtls13_assoc::AssociationTable<
+            &str,
+            tlskit::dtls13_server::Server<tlskit::signer::EcdsaSigner>,
+        >;
     sim.send_client(&plain);
     let now = sim.now;
     sim.server

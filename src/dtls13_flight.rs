@@ -71,6 +71,9 @@ pub(crate) enum Kind {
     Ticket,
     /// A `KeyUpdate` (one at a time).
     KeyUpdate,
+    /// One step of post-handshake client authentication: a `CertificateRequest`, or the client's response to one
+    /// (section 5.8.4 paragraph 4: several may be outstanding).
+    Auth,
 }
 
 struct OutMsg {
@@ -272,6 +275,11 @@ impl Link {
         self.next_send_seq = seq;
     }
 
+    /// The `message_seq` the next message this side sends will carry.
+    pub(crate) const fn next_message_seq(&self) -> u16 {
+        self.next_send_seq
+    }
+
     pub(crate) fn take_completed(&mut self) -> Option<(Kind, u16)> {
         self.completed.pop_front()
     }
@@ -334,6 +342,20 @@ impl Link {
             self.sample_rtt(&f, now);
             let seq = f.msgs.first().map_or(0, |m| m.seq);
             self.completed.push_back((Kind::Main, seq));
+        }
+    }
+
+    /// Ends the flight of kind [`Kind::Auth`] whose first message has `message_seq` `seq`: the peer's response is its
+    /// implicit acknowledgement (RFC 9147 section 7.1 paragraph 4, the server's post-handshake CertificateRequest).
+    pub(crate) fn implicit_ack_seq(&mut self, seq: u16, now: u64) {
+        if let Some(i) = self
+            .flights
+            .iter()
+            .position(|f| f.kind == Kind::Auth && f.msgs.first().is_some_and(|m| m.seq == seq))
+        {
+            let f = self.flights.remove(i);
+            self.sample_rtt(&f, now);
+            self.completed.push_back((Kind::Auth, seq));
         }
     }
 

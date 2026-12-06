@@ -35,11 +35,14 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::auth::{Authenticator, ClientAuthConfig};
 use crate::ct;
 use crate::dtls_frag::{Fragment, Limits, Message, Reassembler};
 use crate::dtls_timer;
 use crate::dtls13::{ContentType13, Record13, split_datagram};
+use crate::dtls13_auth::{self, PhaServer, ServerAuthState};
 use crate::dtls13_flight::{self, Kind, Link, LinkConfig, Rx};
+use crate::dtls13_handshake::HT_CERTIFICATE_REQUEST;
 use crate::dtls13_handshake::{
     Conn, HT_CERTIFICATE, HT_CERTIFICATE_VERIFY, HT_CLIENT_HELLO, HT_ENCRYPTED_EXTENSIONS,
     HT_FINISHED, HT_NEW_SESSION_TICKET, HT_SERVER_HELLO, Phase, Schedule, TranscriptBuf, alg_of,
@@ -150,6 +153,8 @@ impl Config {
 enum St {
     /// No ClientHello accepted yet: no state.
     Start,
+    WaitClientCertificate,
+    WaitClientCertificateVerify,
     WaitFinished,
     Established,
 }
@@ -163,6 +168,7 @@ struct Choice<'a> {
 }
 
 /// The DTLS 1.3 test-peer server. See the module documentation.
+#[allow(clippy::struct_excessive_bools)] // independent protocol flags
 pub struct Server<S: Signer> {
     conn: Conn,
     signer: S,
@@ -172,7 +178,6 @@ pub struct Server<S: Signer> {
     st: St,
     scratch: Option<(u16, Reassembler)>,
     transcript: TranscriptBuf,
-    expected_finished: Vec<u8>,
     hold_until: Option<u64>,
     start_bytes: u64,
     sni: Option<String>,
@@ -185,6 +190,13 @@ pub struct Server<S: Signer> {
     psk_modes: Option<(bool, bool)>,
     psk_used: bool,
     early_accepted: bool,
+    client_auth: Option<ServerAuthState>,
+    client_pha_offered: bool,
+    client_chain: Vec<Vec<u8>>,
+    client_scheme_pending: Option<u16>,
+    client_scheme: Option<u16>,
+    client_hs: Option<crate::tls13_keys::Secret>,
+    psk_external: bool,
 }
 
 impl<S: Signer> core::fmt::Debug for Server<S> {
@@ -246,7 +258,6 @@ impl<S: Signer> Server<S> {
             st: St::Start,
             scratch: None,
             transcript: TranscriptBuf::new(),
-            expected_finished: Vec::new(),
             hold_until: None,
             start_bytes: 0,
             sni: None,
@@ -257,7 +268,89 @@ impl<S: Signer> Server<S> {
             psk_modes: None,
             psk_used: false,
             early_accepted: false,
+            client_auth: None,
+            client_pha_offered: false,
+            client_chain: Vec::new(),
+            client_scheme_pending: None,
+            client_scheme: None,
+            client_hs: None,
+            psk_external: false,
         })
+    }
+
+    /// Asks clients for a certificate: in the main handshake (a `CertificateRequest` after the EncryptedExtensions,
+    /// unless `config.post_handshake_only` or a PSK is used) and, with [`Server::request_client_authentication`], after
+    /// it (RFC 9846 sections 4.4.2 and 4.7.2). `auth` judges the chain and the CertificateVerify signature
+    /// ([`Authenticator::authenticate_client`]); an empty Certificate is the policy of `config.mode`.
+    #[must_use]
+    pub fn with_client_auth(
+        mut self,
+        config: ClientAuthConfig,
+        auth: Box<dyn Authenticator + Send>,
+    ) -> Self {
+        self.client_auth = Some(ServerAuthState {
+            config,
+            auth,
+            server_name: None,
+        });
+        self
+    }
+
+    /// The certificate chain the client authenticated with (leaf first), when it did.
+    #[must_use]
+    pub fn client_certificates(&self) -> &[Vec<u8>] {
+        // Only what a verified CertificateVerify and Finished confirmed counts as the client's identity.
+        if self.client_scheme.is_some() {
+            &self.client_chain
+        } else {
+            &[]
+        }
+    }
+
+    /// The scheme of the client's CertificateVerify, once its Finished verified.
+    #[must_use]
+    pub const fn client_signature_scheme(&self) -> Option<u16> {
+        self.client_scheme
+    }
+
+    /// Sends a post-handshake `CertificateRequest` (RFC 9846 section 4.7.2 over RFC 9147 section 5.8.4): several may be
+    /// outstanding, each answered by its own response. The client must have offered `post_handshake_auth`, and no
+    /// external PSK may have been used. The answer arrives as [`Event::PostHandshakeAuth`].
+    ///
+    /// # Errors
+    ///
+    /// `Error::Invalid` when the handshake is not complete, client authentication is not configured, the client did not
+    /// offer the extension, an external PSK was used, or too many requests are outstanding.
+    pub fn request_client_authentication(&mut self, now_ms: u64) -> Result<()> {
+        if self.conn.phase != Phase::Established {
+            return Err(Error::Invalid("the handshake is not complete"));
+        }
+        if !self.client_pha_offered || self.psk_external {
+            return Err(Error::Invalid(
+                "the client did not offer post_handshake_auth or an external PSK is in use",
+            ));
+        }
+        let context: [u8; 16] = draw(self.rng.as_mut())?;
+        let th = self
+            .conn
+            .base_transcript
+            .clone()
+            .ok_or(Error::Invalid("no transcript"))?;
+        let epoch = self.conn.link.active_tx;
+        let pha = self
+            .conn
+            .pha_server
+            .as_mut()
+            .ok_or(Error::Invalid("client authentication is not configured"))?;
+        let body = dtls13_auth::certificate_request_body(&context, &pha.state.config)?;
+        let seq = self.conn.link.next_message_seq();
+        pha.add_request(&context, th, &whole(HT_CERTIFICATE_REQUEST, &body)?, seq)?;
+        self.conn.link.start_flight(
+            Kind::Auth,
+            alloc::vec![(HT_CERTIFICATE_REQUEST, body, epoch)],
+            now_ms,
+        )?;
+        Ok(())
     }
 
     /// Serves PSK handshakes, resumption from the tickets it issues, and (only when `psk.early_data` is set) early
@@ -745,6 +838,10 @@ impl<S: Signer> Server<S> {
                 self.sni = core::str::from_utf8(name).ok().map(String::from);
             }
         }
+        self.client_pha_offered = find(&view.extensions, ext::POST_HANDSHAKE_AUTH).is_some();
+        if let Some(a) = self.client_auth.as_mut() {
+            a.server_name.clone_from(&self.sni);
+        }
         let suite = choice.suite;
         let alg = alg_of(suite);
         self.conn.suite = Some(suite);
@@ -831,7 +928,20 @@ impl<S: Signer> Server<S> {
             Ok(())
         };
         push(&mut self.transcript, HT_ENCRYPTED_EXTENSIONS, ee.into_vec())?;
-        // A PSK handshake has no Certificate or CertificateVerify (RFC 9846 appendix F.1).
+        // A PSK handshake has no Certificate, CertificateVerify or CertificateRequest (RFC 9846 appendix F.1 and
+        // section 4.4.2 paragraph 6); a client certificate is asked for here unless the caller asked later.
+        let ask = accepted.is_none()
+            && self
+                .client_auth
+                .as_ref()
+                .is_some_and(|a| !a.config.post_handshake_only);
+        if ask {
+            let cr = {
+                let a = self.client_auth.as_ref().ok_or(Error::Invalid("auth"))?;
+                dtls13_auth::certificate_request_body(&[], &a.config)?
+            };
+            push(&mut self.transcript, HT_CERTIFICATE_REQUEST, cr)?;
+        }
         if accepted.is_none() {
             push(
                 &mut self.transcript,
@@ -855,7 +965,7 @@ impl<S: Signer> Server<S> {
         push(&mut self.transcript, HT_FINISHED, verify)?;
         let th = self.transcript.current()?;
         let (c_ap, s_ap) = sched.application_secrets(&th)?;
-        self.expected_finished = sched.finished(c_hs.as_bytes(), &th)?;
+        let _ = th;
 
         self.conn.link.install_tx(2, suite, s_hs.as_bytes())?;
         self.conn.link.install_rx(2, suite, c_hs.as_bytes())?;
@@ -865,10 +975,16 @@ impl<S: Signer> Server<S> {
         self.group = key_share.is_some().then_some(NamedGroup(choice.group));
         self.alpn.clone_from(&choice.alpn);
         self.psk_used = accepted.is_some();
-        if self.psk.as_ref().is_some_and(|p| p.resumption.is_some()) {
-            self.schedule = Some(sched);
-        }
-        self.st = St::WaitFinished;
+        self.psk_external = accepted
+            .as_ref()
+            .is_some_and(|a| a.kind == crate::resume::PskKind::External);
+        self.client_hs = Some(c_hs);
+        self.schedule = Some(sched);
+        self.st = if ask {
+            St::WaitClientCertificate
+        } else {
+            St::WaitFinished
+        };
         Ok(())
     }
 
@@ -901,25 +1017,97 @@ impl<S: Signer> Server<S> {
         {
             self.conn.link.request_ack();
         }
-        if duplicate && self.st == St::WaitFinished {
+        if duplicate
+            && matches!(
+                self.st,
+                St::WaitClientCertificate | St::WaitClientCertificateVerify | St::WaitFinished
+            )
+        {
             self.conn.link.retransmit_main(now)?;
         }
         self.conn.after_receive(now)
     }
 
     fn on_message(&mut self, now: u64, msg: &Message, epoch: u64) -> Result<()> {
-        if self.st != St::WaitFinished || msg.msg_type != HT_FINISHED || epoch != 2 {
+        if epoch != 2 {
             return Err(Error::Alert(Alert::UnexpectedMessage));
         }
-        if !ct::eq(&self.expected_finished, &msg.body) {
+        match (self.st, msg.msg_type) {
+            (St::WaitClientCertificate, HT_CERTIFICATE) => self.on_client_certificate(msg),
+            (St::WaitClientCertificateVerify, HT_CERTIFICATE_VERIFY) => {
+                self.on_client_certificate_verify(msg)
+            }
+            (St::WaitFinished, HT_FINISHED) => self.on_client_finished(now, msg),
+            _ => Err(Error::Alert(Alert::UnexpectedMessage)),
+        }
+    }
+
+    /// The client's Certificate (RFC 9846 section 4.5.1): a chain to be proved by a CertificateVerify, or empty, which
+    /// the policy of [`ClientAuthConfig::mode`] accepts or answers with `certificate_required`.
+    fn on_client_certificate(&mut self, msg: &Message) -> Result<()> {
+        let mode = self
+            .client_auth
+            .as_ref()
+            .ok_or(Error::Alert(Alert::InternalError))?
+            .config
+            .mode;
+        let chain = dtls13_auth::read_client_certificate(&[], &msg.body, mode)?;
+        self.transcript.push(&whole(HT_CERTIFICATE, &msg.body)?);
+        match chain {
+            Some(c) => {
+                self.client_chain = c;
+                self.st = St::WaitClientCertificateVerify;
+            }
+            None => self.st = St::WaitFinished,
+        }
+        Ok(())
+    }
+
+    /// The client's CertificateVerify (RFC 9846 section 4.5.2) over the context through its Certificate, judged by the
+    /// caller's Authenticator.
+    fn on_client_certificate_verify(&mut self, msg: &Message) -> Result<()> {
+        let th = self.transcript.snapshot()?;
+        let chain = self.client_chain.clone();
+        let state = self
+            .client_auth
+            .as_mut()
+            .ok_or(Error::Alert(Alert::InternalError))?;
+        self.client_scheme_pending = Some(state.judge(&th, &chain, &msg.body)?);
+        self.transcript
+            .push(&whole(HT_CERTIFICATE_VERIFY, &msg.body)?);
+        self.st = St::WaitFinished;
+        Ok(())
+    }
+
+    fn on_client_finished(&mut self, now: u64, msg: &Message) -> Result<()> {
+        let expected = {
+            let sched = self
+                .schedule
+                .as_ref()
+                .ok_or(Error::Alert(Alert::InternalError))?;
+            let c_hs = self
+                .client_hs
+                .as_ref()
+                .ok_or(Error::Alert(Alert::InternalError))?;
+            sched.finished(c_hs.as_bytes(), &self.transcript.current()?)?
+        };
+        if !ct::eq(&expected, &msg.body) {
             return Err(Error::Alert(Alert::DecryptError));
         }
+        // What the CertificateVerify proved counts now that the Finished confirmed the handshake.
+        if let Some(s) = self.client_scheme_pending.take() {
+            self.client_scheme = Some(s);
+        } else {
+            self.client_chain.clear();
+        }
+        self.transcript.push(&whole(HT_FINISHED, &msg.body)?);
+        self.conn.base_transcript = Some(self.transcript.snapshot()?);
+        self.conn.pha_server = self.client_auth.take().map(PhaServer::new);
         // Tickets (RFC 9846 section 4.7.1): the resumption secret covers `ClientHello..client Finished`.
         let mut tickets = Vec::new();
         if let (Some(mut sched), Some(p), Some(suite)) =
             (self.schedule.take(), self.psk.as_mut(), self.conn.suite)
         {
-            self.transcript.push(&whole(HT_FINISHED, &msg.body)?);
             let res = sched.resumption_secret(&self.transcript.current()?)?;
             tickets = p.tickets(
                 res.as_bytes(),
@@ -937,7 +1125,7 @@ impl<S: Signer> Server<S> {
         // The ACK of the final client flight is sent by `process` (the record of the Finished is on the list).
         self.conn.link.retire_tx_before_when_idle(3);
         self.hold_until = Some(now.saturating_add(self.cfg.timer.hold_ms));
-        self.expected_finished.clear();
+        self.client_hs = None;
         self.st = St::Established;
         for body in tickets {
             let epoch = self.conn.link.active_tx;

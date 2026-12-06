@@ -26,15 +26,19 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::auth::{Authenticator, ProtocolVersion, ServerAuth, SignatureScheme, Verdict};
+use crate::auth::{
+    Authenticator, CertificateRequestPolicy, ClientCredential, ProtocolVersion, ServerAuth,
+    SignatureScheme, Verdict,
+};
 use crate::ct;
 use crate::dtls_frag::{Limits, Message};
 use crate::dtls_timer;
+use crate::dtls13_auth::{self, PhaClient, Request};
 use crate::dtls13_flight::{self, Kind, Link, LinkConfig};
 use crate::dtls13_handshake::{
     Conn, DTLS13_VERSION, HT_CERTIFICATE, HT_CERTIFICATE_REQUEST, HT_CERTIFICATE_VERIFY,
     HT_CLIENT_HELLO, HT_ENCRYPTED_EXTENSIONS, HT_FINISHED, HT_SERVER_HELLO, LEGACY_VERSION, Phase,
-    Schedule, TicketCtx, TranscriptBuf, alg_of, alpn_list, certificate_body, put_ext, whole,
+    Schedule, TicketCtx, TranscriptBuf, alg_of, alpn_list, put_ext, whole,
 };
 pub use crate::dtls13_handshake::{Event, SessionTicket};
 use crate::dtls13_psk::{ClientPsk, PskOffer};
@@ -73,6 +77,10 @@ pub struct Config {
     pub timer: dtls_timer::Config,
     /// Bounds on the memory the reassembly of the server's messages may use.
     pub reassembly: Limits,
+    /// Offer `post_handshake_auth` (RFC 9846 section 4.3.6): the server may then request a client certificate at any
+    /// time after the handshake, and the client answers from the credentials of [`Client::set_client_credentials`]
+    /// (an empty Certificate when none fits). Off by default; a PSK handshake with an external PSK never uses it.
+    pub post_handshake_auth: bool,
 }
 
 /// The smallest `pmtu` the engines accept: one octet of a handshake fragment in a protected record.
@@ -104,6 +112,7 @@ impl Default for Config {
             min_pmtu: 512,
             timer: dtls_timer::Config::default(),
             reassembly: Limits::default(),
+            post_handshake_auth: false,
         }
     }
 }
@@ -120,6 +129,7 @@ enum St {
 }
 
 /// The sans-I/O DTLS 1.3 client. See the module documentation.
+#[allow(clippy::struct_excessive_bools)] // independent protocol flags
 pub struct Client<A: Authenticator> {
     conn: Conn,
     auth: A,
@@ -139,7 +149,10 @@ pub struct Client<A: Authenticator> {
     s_hs: Option<Secret>,
     chain: Vec<Vec<u8>>,
     cert_th: Vec<u8>,
-    request_context: Option<Vec<u8>>,
+    request: Option<Request>,
+    credentials: Vec<ClientCredential>,
+    cert_policy: CertificateRequestPolicy,
+    psk_external: bool,
     alpn: Option<Vec<u8>>,
     group: Option<NamedGroup>,
     scheme: Option<SignatureScheme>,
@@ -252,7 +265,10 @@ impl<A: Authenticator> Client<A> {
             s_hs: None,
             chain: Vec::new(),
             cert_th: Vec::new(),
-            request_context: None,
+            request: None,
+            credentials: Vec::new(),
+            cert_policy: CertificateRequestPolicy::SendEmptyCertificate,
+            psk_external: false,
             alpn: None,
             group: None,
             scheme: None,
@@ -384,6 +400,9 @@ impl<A: Authenticator> Client<A> {
                         Ok(())
                     })
                 })?;
+            }
+            if self.cfg.post_handshake_auth {
+                put_ext(w, ext::POST_HANDSHAKE_AUTH, |_| Ok(()))?;
             }
             if let Some(c) = &self.cookie {
                 put_ext(w, ext::COOKIE, |w| {
@@ -626,14 +645,13 @@ impl<A: Authenticator> Client<A> {
             }
             (St::WaitCertificateOrRequest, HT_CERTIFICATE_REQUEST) => {
                 Self::need_epoch(epoch, 2)?;
-                let (ctx, exts) = tls13_msg::parse_certificate_request(&msg.body)?;
-                if exts
-                    .iter()
-                    .any(|e| !ext::IN_CERTIFICATE_REQUEST.contains(&e.typ))
-                {
+                let request =
+                    dtls13_auth::read_request(&msg.body, &self.credentials, self.cert_policy)?;
+                // RFC 9846 section 4.4.2: the context is zero length except for post-handshake authentication.
+                if !request.context.is_empty() {
                     return Err(Error::Alert(Alert::IllegalParameter));
                 }
-                self.request_context = Some(ctx.to_vec());
+                self.request = Some(request);
                 self.transcript.push(&whole_msg);
                 self.st = St::WaitCertificate;
                 Ok(())
@@ -754,6 +772,9 @@ impl<A: Authenticator> Client<A> {
             shared.as_bytes(),
         )?;
         self.psk_accepted = used.is_some();
+        self.psk_external = used
+            .as_ref()
+            .is_some_and(|u| u.kind == crate::resume::PskKind::External);
         self.psk_first = used.as_ref().is_some_and(|u| u.index == 0);
         let (c_hs, s_hs) = sched.handshake_secrets(&self.transcript.current()?)?;
         self.conn.link.install_tx(2, suite, c_hs.as_bytes())?;
@@ -947,17 +968,26 @@ impl<A: Authenticator> Client<A> {
         self.conn.install_application(c_ap, s_ap)?;
         // The client's final flight: an empty Certificate when asked, then Finished, both in epoch 2.
         let mut flight = Vec::new();
-        if let Some(ctx) = self.request_context.take() {
-            let b = certificate_body(&ctx, &[])?;
-            let w = whole(HT_CERTIFICATE, &b)?;
-            self.transcript.push(&w);
-            flight.push((HT_CERTIFICATE, b, 2));
+        if let Some(request) = self.request.take() {
+            // RFC 9846 section 4.5: Certificate and CertificateVerify over the context ending at the server's Finished.
+            let mut th = self.transcript.snapshot()?;
+            for (t, b) in dtls13_auth::answer(&request, &mut self.credentials, &mut th)? {
+                self.transcript.push(&whole(t, &b)?);
+                flight.push((t, b, 2));
+            }
         }
         let c_hs = self.c_hs.as_ref().ok_or(Error::Invalid("secret"))?;
         let verify = sched.finished(c_hs.as_bytes(), &self.transcript.current()?)?;
         let w = whole(HT_FINISHED, &verify)?;
         self.transcript.push(&w);
         flight.push((HT_FINISHED, verify, 2));
+        self.conn.base_transcript = Some(self.transcript.snapshot()?);
+        if self.cfg.post_handshake_auth && !self.psk_external {
+            self.conn.pha_client = Some(PhaClient {
+                credentials: core::mem::take(&mut self.credentials),
+                policy: self.cert_policy,
+            });
+        }
         if let (Some(name), Some(suite)) = (self.cfg.server_name.clone(), self.conn.suite) {
             let res = sched.resumption_secret(&self.transcript.current()?)?;
             self.conn.ticket_ctx = Some(TicketCtx {
@@ -985,6 +1015,21 @@ impl<A: Authenticator> Client<A> {
         self.early = EarlyState::Offered;
         self.early_max = max;
         Ok(())
+    }
+
+    /// Gives the engine the credentials it may answer a server's `CertificateRequest` with, in order of preference (the
+    /// first whose signer has a scheme the request lists; RFC 9846 sections 4.4.2 and 4.5.1). Without any, the answer
+    /// is an empty Certificate (or the alert of [`Client::set_certificate_request_policy`]). Call it before the
+    /// handshake reaches the request; they serve post-handshake requests too when
+    /// [`Config::post_handshake_auth`] is set.
+    pub fn set_client_credentials(&mut self, credentials: Vec<ClientCredential>) {
+        self.credentials = credentials;
+    }
+
+    /// What to do with a `CertificateRequest` no credential fits: answer with an empty Certificate (the default) or end
+    /// the handshake with an alert.
+    pub fn set_certificate_request_policy(&mut self, policy: CertificateRequestPolicy) {
+        self.cert_policy = policy;
     }
 
     /// What became of the early data this client offered.

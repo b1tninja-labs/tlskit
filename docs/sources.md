@@ -485,3 +485,10 @@ PSK and a zero-RTT handshake), section 5.9 (lines 1732-1740, the `dtls13` prefix
 (lines 2405-2432), the errata (`rfc_errata RFC9147 status=all`, 8107 on ACKs in epoch 1). RFC 9846 (PROPOSED STANDARD, 2026-07, current): section 4.3.10 (lines 2336-2458),
 sections 4.3.11 to 4.3.11.3 (lines 2459-2642), section 4.7.1 paragraph 11 (lines 3284-3296). Not re-read this session: RFC 9846 sections 4.2.9, 8 and appendix F.1
 (the TLS 1.3 engines' reading, `docs/notes/psk-early.md`, is relied on; unverified here). No third-party DTLS 1.3 peer exists (OpenSSL 3.5.6 has none).
+
+DTLS 1.3 caller-side association table (branch `dtls13rest`, 2026-12-06): RFC 9147 section 5.11 (RFC 9147 lines 1759-1785), read through `rfc_read`; section 5.1 paragraph 14 for the
+amplification limit (lines 1095-1125, above). `docs/notes/dtls13-rest.md` section 4.
+
+DTLS 1.3 client certificates and post-handshake authentication (branch `dtls13rest`, 2026-12-06): RFC 9147 section 5.8.4 (RFC 9147 lines 1679-1731) and section 7.1
+paragraphs 3 to 6 (lines 2036-2075); RFC 9846 sections 4.3.6 (lines 2054-2066), 4.4.2 (2673-2721), 4.5 and 4.5.1 (2722-3011) and 4.7.2 (3315-3341). Not re-read: RFC 9846
+4.5.2 and 4.5.3 (the TLS engines' reading is relied on). `docs/notes/dtls13-rest.md` section 2.

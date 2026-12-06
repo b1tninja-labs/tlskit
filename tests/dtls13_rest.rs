@@ -26,9 +26,11 @@ mod dtls13_support;
 use std::sync::{Arc, Mutex};
 
 use dtls13_support::*;
+use tlskit::dtls13::ContentType13;
 use tlskit::dtls13_client::{Client, EarlyState, Event};
 use tlskit::dtls13_psk::{PskOffer, ServerPsk};
 use tlskit::error::{Alert, Error};
+use tlskit::hash::Hash;
 use tlskit::resume::{EarlyDataParams, ExternalPsk, KdfHash, MemoryPskStore, Ticket13};
 use tlskit::sha2::Sha256;
 use tlskit::tls13_server_resume::{
@@ -1207,4 +1209,482 @@ fn single_use_tickets_defend_early_data_and_psk_ke_needs_both_sides_to_allow_it(
             "psk_ke has no key exchange, so no group ({client_ke} {server_ke})"
         );
     }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Client certificates and post-handshake authentication.
+
+const CLIENT_KEY: [u8; 32] = [0x24; 32];
+
+type Seen = Arc<Mutex<Vec<(Vec<Vec<u8>>, u16)>>>;
+
+/// The server-side trust decision of the tests: verifies the client's CertificateVerify with the known key.
+struct ClientJudge {
+    seen: Seen,
+    reject: Option<Alert>,
+}
+
+impl tlskit::auth::Authenticator for ClientJudge {
+    fn authenticate_server(&mut self, _: &tlskit::auth::ServerAuth<'_>) -> tlskit::auth::Verdict {
+        tlskit::auth::Verdict::Reject(Alert::InternalError)
+    }
+
+    fn authenticate_client(&mut self, a: &tlskit::auth::ClientAuth<'_>) -> tlskit::auth::Verdict {
+        use tlskit::auth::Verdict;
+        self.seen.lock().unwrap().push((
+            a.certificates.iter().map(|c| c.to_vec()).collect(),
+            a.scheme.0,
+        ));
+        if let Some(r) = self.reject {
+            return Verdict::Reject(r);
+        }
+        let pk = tlskit::p256::SecretKey::from_bytes(&CLIENT_KEY)
+            .unwrap()
+            .public_key();
+        let digest = Sha256::digest(a.signed_content);
+        if a.scheme.0 == 0x0403
+            && tlskit::ecdsa::p256::verify_der(&pk, digest.as_bytes(), a.signature).is_ok()
+        {
+            Verdict::Accept
+        } else {
+            Verdict::Reject(Alert::DecryptError)
+        }
+    }
+}
+
+fn client_credential() -> tlskit::auth::ClientCredential {
+    tlskit::auth::ClientCredential::new(
+        vec![b"client leaf".to_vec(), b"client issuer".to_vec()],
+        Box::new(tlskit::signer::EcdsaSigner::p256(
+            tlskit::p256::SecretKey::from_bytes(&CLIENT_KEY).unwrap(),
+        )),
+    )
+}
+
+/// A client and a test-peer server that asks for client certificates; `pha` makes the client offer
+/// `post_handshake_auth` and the server ask only after the handshake.
+fn auth_sim(
+    mode: tlskit::auth::ClientAuthMode,
+    pha: bool,
+    credential: bool,
+    reject: Option<Alert>,
+    pmtu: usize,
+    net: Net,
+    seed: u64,
+) -> (Sim, Seen) {
+    let seen: Seen = Arc::default();
+    let mut config = tlskit::auth::ClientAuthConfig::required();
+    config.mode = mode;
+    config.post_handshake_only = pha;
+    let mut c = client_cfg(pmtu);
+    c.post_handshake_auth = pha;
+    let mut client = new_client(c, seed);
+    if credential {
+        client.set_client_credentials(vec![client_credential()]);
+    }
+    let server = new_server(server_cfg(pmtu), seed + 100).with_client_auth(
+        config,
+        Box::new(ClientJudge {
+            seen: seen.clone(),
+            reject,
+        }),
+    );
+    (Sim::new(client, server, net, seed + 1000), seen)
+}
+
+#[test]
+fn client_certificates_in_the_main_handshake() {
+    use tlskit::auth::ClientAuthMode::{Optional, Required};
+    // Required, with a credential, over a clean network and over lossy, reordering, duplicating ones at small sizes.
+    for (pmtu, net, seed) in [
+        (1200, lossless(), 1u64),
+        (
+            200,
+            Net {
+                latency_ms: 9,
+                jitter_ms: 6,
+                loss_permille: 120,
+                dup_permille: 100,
+                ..Net::default()
+            },
+            2,
+        ),
+        (
+            120,
+            Net {
+                latency_ms: 4,
+                jitter_ms: 3,
+                loss_permille: 200,
+                dup_permille: 50,
+                ..Net::default()
+            },
+            3,
+        ),
+    ] {
+        let (mut sim, seen) = auth_sim(Required, false, true, None, pmtu, net, seed);
+        sim.run(300_000);
+        assert!(
+            sim.handshake_done(),
+            "pmtu {pmtu}: {:?} {:?}",
+            sim.cerr,
+            sim.serr
+        );
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "judged once");
+        assert_eq!(
+            seen[0].0,
+            vec![b"client leaf".to_vec(), b"client issuer".to_vec()]
+        );
+        assert_eq!(seen[0].1, 0x0403);
+        assert_eq!(sim.server.client_certificates(), seen[0].0.as_slice());
+        assert_eq!(sim.server.client_signature_scheme(), Some(0x0403));
+    }
+    // Required, nothing to send: the empty Certificate ends the handshake with certificate_required.
+    let (mut sim, seen) = auth_sim(Required, false, false, None, 1200, lossless(), 4);
+    sim.run(60_000);
+    assert_eq!(sim.serr, Some(Error::Alert(Alert::CertificateRequired)));
+    assert!(seen.lock().unwrap().is_empty());
+    // Optional: the handshake completes unauthenticated.
+    let (mut sim, seen) = auth_sim(Optional, false, false, None, 1200, lossless(), 5);
+    sim.run(60_000);
+    assert!(sim.handshake_done(), "{:?} {:?}", sim.cerr, sim.serr);
+    assert!(seen.lock().unwrap().is_empty());
+    assert!(sim.server.client_certificates().is_empty());
+    assert_eq!(sim.server.client_signature_scheme(), None);
+    // The Authenticator's refusal (a bad signature, say) is its alert, and nothing counts as authenticated.
+    let (mut sim, _) = auth_sim(
+        Required,
+        false,
+        true,
+        Some(Alert::BadCertificate),
+        1200,
+        lossless(),
+        6,
+    );
+    sim.run(60_000);
+    assert_eq!(sim.serr, Some(Error::Alert(Alert::BadCertificate)));
+    assert!(sim.server.client_certificates().is_empty());
+    // A policy that aborts when nothing fits ends the client's side with that alert.
+    let (mut sim, _) = auth_sim(Optional, false, false, None, 1200, lossless(), 7);
+    sim.client
+        .set_certificate_request_policy(tlskit::auth::CertificateRequestPolicy::Abort(
+            Alert::AccessDenied,
+        ));
+    sim.run(60_000);
+    assert_eq!(sim.cerr, Some(Error::Alert(Alert::AccessDenied)));
+}
+
+#[test]
+fn post_handshake_authentication_with_several_requests_in_flight() {
+    use tlskit::auth::ClientAuthMode::{Optional, Required};
+    // The client offers post_handshake_auth; the server asks nothing in the handshake and two things after it. Over a
+    // lossy network at a small size every response arrives, each matched to its request by context.
+    for (pmtu, net, seed) in [
+        (1200, lossless(), 11u64),
+        (
+            160,
+            Net {
+                latency_ms: 7,
+                jitter_ms: 5,
+                loss_permille: 150,
+                dup_permille: 100,
+                ..Net::default()
+            },
+            12,
+        ),
+    ] {
+        let (mut sim, seen) = auth_sim(Required, true, true, None, pmtu, net, seed);
+        sim.run(300_000);
+        assert!(sim.handshake_done(), "{:?} {:?}", sim.cerr, sim.serr);
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "no request in the handshake"
+        );
+        assert!(sim.server.client_certificates().is_empty());
+        let t = sim.now;
+        sim.server.request_client_authentication(t).unwrap();
+        sim.server.request_client_authentication(t).unwrap();
+        sim.flush();
+        sim.run(t + 300_000);
+        assert!(
+            sim.serr.is_none() && sim.cerr.is_none(),
+            "{:?} {:?}",
+            sim.serr,
+            sim.cerr
+        );
+        let answers = sim
+            .sevents
+            .iter()
+            .filter(|e| matches!(e, Event::PostHandshakeAuth { certificates, .. } if certificates.len() == 2))
+            .count();
+        assert_eq!(
+            answers, 2,
+            "pmtu {pmtu}: both requests answered: {:?}",
+            sim.sevents
+        );
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        // The association still works after the responses.
+        sim.send_client(b"after");
+        let t = sim.now + 100;
+        sim.run(t);
+    }
+    // Declining: an empty Certificate then Finished is accepted when the server's mode is Optional...
+    let (mut sim, seen) = auth_sim(Optional, true, false, None, 1200, lossless(), 13);
+    sim.run(60_000);
+    let t = sim.now;
+    sim.server.request_client_authentication(t).unwrap();
+    sim.flush();
+    sim.run(t + 60_000);
+    assert!(events_have(
+        &sim.sevents,
+        |e| matches!(e, Event::PostHandshakeAuth { certificates, .. } if certificates.is_empty())
+    ));
+    assert!(seen.lock().unwrap().is_empty());
+    // ...and refused with certificate_required when it is Required.
+    let (mut sim, _) = auth_sim(Required, true, false, None, 1200, lossless(), 14);
+    sim.run(60_000);
+    let t = sim.now;
+    sim.server.request_client_authentication(t).unwrap();
+    sim.flush();
+    sim.run(t + 60_000);
+    assert_eq!(sim.serr, Some(Error::Alert(Alert::CertificateRequired)));
+    // A server cannot ask a client that did not offer the extension.
+    let (mut sim, _) = auth_sim(Required, false, true, None, 1200, lossless(), 15);
+    sim.run(60_000);
+    assert!(sim.server.request_client_authentication(sim.now).is_err());
+}
+
+/// The client's flight in epoch 2 or 3 as `(type, body)` pairs of whole messages.
+fn client_messages(recs: &[(u64, u64, ContentType13, Vec<u8>)]) -> Vec<(u8, Vec<u8>)> {
+    let mut out = Vec::new();
+    for (epoch, _, ct, data) in recs {
+        if *epoch >= 2 && *ct == ContentType13::Handshake {
+            for f in parse_frags(data) {
+                assert!(
+                    f.off == 0 && f.len == f.body.len(),
+                    "unfragmented in this test"
+                );
+                out.push((f.typ, f.body));
+            }
+        }
+    }
+    out
+}
+
+fn cr_body(context: &[u8]) -> Vec<u8> {
+    // certificate_request_context, then extensions: signature_algorithms = [ecdsa_secp256r1_sha256].
+    let mut b = vec![context.len() as u8];
+    b.extend_from_slice(context);
+    b.extend_from_slice(&[0, 8, 0, 13, 0, 4, 0, 2, 4, 3]);
+    b
+}
+
+fn verify_client_cv(th: &[u8], cv_body: &[u8]) {
+    let mut content = vec![0x20u8; 64];
+    content.extend_from_slice(b"TLS 1.3, client CertificateVerify\0");
+    content.extend_from_slice(th);
+    assert_eq!(&cv_body[..2], &[0x04, 0x03]);
+    let len = usize::from(u16::from_be_bytes([cv_body[2], cv_body[3]]));
+    let sig = &cv_body[4..4 + len];
+    let pk = tlskit::p256::SecretKey::from_bytes(&CLIENT_KEY)
+        .unwrap()
+        .public_key();
+    assert!(
+        tlskit::ecdsa::p256::verify_der(&pk, &sha256(&content), sig).is_ok(),
+        "the CertificateVerify verifies over the independent transcript hash"
+    );
+}
+
+#[test]
+fn client_authentication_agrees_with_an_independent_transcript_and_key_schedule() {
+    // Main handshake: a scripted server (own schedule, own transcript) asks for a certificate; the client's
+    // Certificate, CertificateVerify and Finished are checked against an independent computation.
+    let mut c = new_client(client_cfg(1200), 21);
+    c.set_client_credentials(vec![client_credential()]);
+    let mut sv = ScriptedServer::new(ServerOpts {
+        request_certificate: true,
+        ..ServerOpts::default()
+    });
+    let mut now = 0;
+    let mut flights = Vec::new();
+    while let Some(d) = c.poll_transmit() {
+        flights.extend(sv.on_client_hello(&d));
+    }
+    for d in flights.drain(..) {
+        now += 1;
+        c.handle_datagram(now, &d).unwrap();
+    }
+    let mut got = Vec::new();
+    while let Some(d) = c.poll_transmit() {
+        got.extend(client_messages(&sv.on_client_datagram(&d)));
+    }
+    assert!(c.is_established());
+    let types: Vec<u8> = got.iter().map(|m| m.0).collect();
+    assert_eq!(
+        types,
+        vec![11, 15, 20],
+        "Certificate, CertificateVerify, Finished"
+    );
+    let hs = sv.hs.as_ref().unwrap();
+    // Certificate body: empty context, then the two certificates, no entry extensions.
+    let mut want = vec![0u8];
+    let list: Vec<u8> = [&b"client leaf"[..], &b"client issuer"[..]]
+        .iter()
+        .flat_map(|c| {
+            let mut e = (c.len() as u32).to_be_bytes()[1..].to_vec();
+            e.extend_from_slice(c);
+            e.extend_from_slice(&[0, 0]);
+            e
+        })
+        .collect();
+    want.extend_from_slice(&(list.len() as u32).to_be_bytes()[1..]);
+    want.extend_from_slice(&list);
+    assert_eq!(got[0].1, want);
+    let mut t = sv.transcript.clone();
+    t.extend_from_slice(&tls_msg(11, &got[0].1));
+    verify_client_cv(&sha256(&t), &got[1].1);
+    t.extend_from_slice(&tls_msg(15, &got[1].1));
+    assert_eq!(
+        got[2].1,
+        finished_mac::<Sha256>(DTLS, &hs.c_hs, &sha256(&t)),
+        "the client's Finished covers the Certificate and CertificateVerify"
+    );
+
+    // Post-handshake: the same scripted server asks again with its own context, after the handshake.
+    let mut c = new_client(
+        {
+            let mut cfg = client_cfg(1200);
+            cfg.post_handshake_auth = true;
+            cfg
+        },
+        22,
+    );
+    c.set_client_credentials(vec![client_credential()]);
+    let mut sv = ScriptedServer::new(ServerOpts::default());
+    let mut now = 0;
+    let mut flights = Vec::new();
+    while let Some(d) = c.poll_transmit() {
+        flights.extend(sv.on_client_hello(&d));
+    }
+    for d in flights.drain(..) {
+        now += 1;
+        c.handle_datagram(now, &d).unwrap();
+    }
+    while let Some(d) = c.poll_transmit() {
+        sv.on_client_datagram(&d);
+    }
+    assert!(c.is_established());
+    let hs_c = sv.hs.as_ref().unwrap().c_hs.clone();
+    let (c_ap, _) = sv.app.clone().unwrap();
+    let client_finished = finished_mac::<Sha256>(DTLS, &hs_c, &sv.th_sf);
+    let mut base = sv.transcript.clone();
+    base.extend_from_slice(&tls_msg(20, &client_finished));
+    let ctx = [9u8, 8, 7, 6];
+    let cr = cr_body(&ctx);
+    let seq = sv.next_seq;
+    let mut got = Vec::new();
+    for d in sv.send(3, 13, seq, &cr) {
+        now += 1;
+        c.handle_datagram(now, &d).unwrap();
+    }
+    while let Some(d) = c.poll_transmit() {
+        got.extend(client_messages(&sv.on_client_datagram(&d)));
+    }
+    let types: Vec<u8> = got.iter().map(|m| m.0).collect();
+    assert_eq!(
+        types,
+        vec![11, 15, 20],
+        "a response is Certificate, CertificateVerify, Finished"
+    );
+    assert_eq!(
+        &got[0].1[..5],
+        &[4, 9, 8, 7, 6],
+        "the context of the request is echoed"
+    );
+    let mut t = base.clone();
+    t.extend_from_slice(&tls_msg(13, &cr));
+    t.extend_from_slice(&tls_msg(11, &got[0].1));
+    verify_client_cv(&sha256(&t), &got[1].1);
+    t.extend_from_slice(&tls_msg(15, &got[1].1));
+    assert_eq!(
+        got[2].1,
+        finished_mac::<Sha256>(DTLS, &c_ap, &sha256(&t)),
+        "the Finished is keyed from the application traffic secret"
+    );
+
+    // A client that did not offer post_handshake_auth takes a CertificateRequest as unexpected_message.
+    let mut c = new_client(client_cfg(1200), 23);
+    c.set_client_credentials(vec![client_credential()]);
+    let mut sv = ScriptedServer::new(ServerOpts::default());
+    let mut flights = Vec::new();
+    while let Some(d) = c.poll_transmit() {
+        flights.extend(sv.on_client_hello(&d));
+    }
+    for d in flights.drain(..) {
+        c.handle_datagram(1, &d).unwrap();
+    }
+    while let Some(d) = c.poll_transmit() {
+        sv.on_client_datagram(&d);
+    }
+    let seq = sv.next_seq;
+    let mut err = None;
+    for d in sv.send(3, 13, seq, &cr_body(&[1])) {
+        if let Err(e) = c.handle_datagram(2, &d) {
+            err = Some(e);
+        }
+    }
+    assert_eq!(err, Some(Error::Alert(Alert::UnexpectedMessage)));
+}
+
+#[test]
+fn hostile_client_authentication_datagrams_never_panic_and_never_authenticate_a_forgery() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use tlskit::auth::ClientAuthMode::Required;
+    // One scenario: handshake, then a post-handshake request and its response; `corrupt` damages one datagram of the
+    // run by its global transmit index. The handshake itself has no client certificate (post-handshake only).
+    let run = |corrupt: Option<(usize, usize, u8)>| {
+        let net = Net {
+            latency_ms: 5,
+            corrupt,
+            ..Net::default()
+        };
+        let (mut sim, seen) = auth_sim(Required, true, true, None, 1200, net, 31);
+        sim.run(5_000);
+        let t = sim.now;
+        let _ = sim.server.request_client_authentication(t);
+        sim.flush();
+        sim.run(t + 20_000);
+        let authenticated: Vec<Vec<Vec<u8>>> = sim
+            .sevents
+            .iter()
+            .filter_map(|e| match e {
+                Event::PostHandshakeAuth { certificates, .. } => Some(certificates.clone()),
+                _ => None,
+            })
+            .collect();
+        let judged = seen.lock().unwrap().len();
+        (sim.log.clone(), authenticated, judged)
+    };
+    let (log, genuine, judged) = run(None);
+    assert_eq!(genuine.len(), 1);
+    assert_eq!(judged, 1);
+    // The datagrams after the handshake: the request, its response and their acknowledgements.
+    let first_late = log.iter().position(|l| l.3 >= 5_000).unwrap_or(log.len());
+    let mut runs = 0usize;
+    for (i, l) in log.iter().enumerate().skip(first_late) {
+        for at in 0..l.1.len() {
+            for x in [0x01u8, 0x80, 0xFF] {
+                let r = catch_unwind(AssertUnwindSafe(|| run(Some((i, at, x)))));
+                let (_, auth, _) = r.expect("no panic on a damaged datagram");
+                for chain in &auth {
+                    assert_eq!(
+                        chain, &genuine[0],
+                        "a damaged datagram authenticates nothing else"
+                    );
+                }
+                runs += 1;
+            }
+        }
+    }
+    assert!(runs > 100, "{runs}");
 }

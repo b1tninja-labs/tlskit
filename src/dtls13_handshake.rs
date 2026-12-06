@@ -146,9 +146,15 @@ impl Schedule {
 
     /// `verify_data` of a Finished (RFC 9846 section 4.5.3) with the DTLS prefix on `finished_key`.
     pub(crate) fn finished(&self, base: &[u8], th: &[u8]) -> Result<Vec<u8>> {
-        let fk = expand(self.alg, base, b"finished", b"", self.alg.len())?;
-        Ok(self.alg.hmac(fk.as_bytes(), th))
+        finished_data(self.alg, base, th)
     }
+}
+
+/// `verify_data` of a Finished (RFC 9846 section 4.5.3) over transcript hash `th` with the DTLS prefix on
+/// `finished_key`: also the key of a post-handshake authentication response, from the application traffic secret.
+pub(crate) fn finished_data(alg: HashAlg, base: &[u8], th: &[u8]) -> Result<Vec<u8>> {
+    let fk = expand(alg, base, b"finished", b"", alg.len())?;
+    Ok(alg.hmac(fk.as_bytes(), th))
 }
 
 /// `application_traffic_secret_N+1` (RFC 9846 section 7.2 with the DTLS prefix).
@@ -204,6 +210,13 @@ impl TranscriptBuf {
         self.hash = Some(t);
     }
 
+    /// A copy of the running hash (the Handshake Context a post-handshake authentication starts from).
+    pub(crate) fn snapshot(&self) -> Result<crate::tls13_keys::Transcript> {
+        self.hash
+            .clone()
+            .ok_or(Error::Invalid("transcript hash not fixed"))
+    }
+
     /// The hash of everything pushed.
     pub(crate) fn current(&self) -> Result<Vec<u8>> {
         self.hash
@@ -249,6 +262,14 @@ pub enum Event {
     HandshakeComplete,
     /// One application data record from the peer.
     ApplicationData(Vec<u8>),
+    /// A post-handshake authentication response arrived (server): the client's certificate chain, leaf first, or empty
+    /// when it declined with an empty Certificate (RFC 9846 section 4.7.2, over RFC 9147 section 5.8.4).
+    PostHandshakeAuth {
+        /// The chain as sent, one opaque DER string per entry.
+        certificates: Vec<Vec<u8>>,
+        /// The scheme of its CertificateVerify (`None` when it declined).
+        scheme: Option<u16>,
+    },
     /// One 0-RTT application data record (epoch 1) the server accepted: it can be replayed by an attacker unless the
     /// replay defence of [`crate::dtls13_psk::ServerPsk::early_data`] holds, and it arrives before the handshake is
     /// complete (RFC 9147 section 5.6, RFC 9846 section 8 and appendix F.5).
@@ -278,6 +299,9 @@ impl core::fmt::Debug for Event {
             Self::HandshakeComplete => f.write_str("HandshakeComplete"),
             Self::ApplicationData(d) => write!(f, "ApplicationData({} octets)", d.len()),
             Self::EarlyData(d) => write!(f, "EarlyData({} octets)", d.len()),
+            Self::PostHandshakeAuth { certificates, .. } => {
+                write!(f, "PostHandshakeAuth({} certificates)", certificates.len())
+            }
             Self::EarlyDataAccepted => f.write_str("EarlyDataAccepted"),
             Self::EarlyDataRejected => f.write_str("EarlyDataRejected"),
             Self::NewSessionTicket(t) => f.debug_tuple("NewSessionTicket").field(t).finish(),
@@ -539,8 +563,8 @@ pub(crate) struct Conn {
     pub(crate) suite: Option<Tls13Suite>,
     pub(crate) events: VecDeque<Event>,
     pub(crate) client: bool,
-    tx_secret: Option<Secret>,
-    rx_secret: Option<Secret>,
+    pub(crate) tx_secret: Option<Secret>,
+    pub(crate) rx_secret: Option<Secret>,
     /// The next sending secret, derived when a `KeyUpdate` was sent and used once it is acknowledged.
     pending_tx: Option<Secret>,
     /// An `update_requested` that arrived while our own `KeyUpdate` was unacknowledged.
@@ -563,6 +587,12 @@ pub(crate) struct Conn {
     pub(crate) tickets: Vec<Ticket13>,
     /// A server that accepted early data: `(octets received, octets allowed)`.
     pub(crate) early_budget: Option<(u64, u64)>,
+    /// The transcript through the client's Finished: the Handshake Context post-handshake authentication starts from.
+    pub(crate) base_transcript: Option<crate::tls13_keys::Transcript>,
+    /// A client that offered `post_handshake_auth`: what it answers a request with.
+    pub(crate) pha_client: Option<crate::dtls13_auth::PhaClient>,
+    /// A server that asks for client certificates: the requests it has made and the responses under way.
+    pub(crate) pha_server: Option<crate::dtls13_auth::PhaServer>,
 }
 
 /// What turns a received `NewSessionTicket` into a [`Ticket13`].
@@ -608,6 +638,9 @@ impl Conn {
             ticket_ctx: None,
             tickets: Vec::new(),
             early_budget: None,
+            base_transcript: None,
+            pha_client: None,
+            pha_server: None,
         }
     }
 
@@ -832,11 +865,82 @@ impl Conn {
         self.peer_alert = Some(a);
     }
 
+    /// A CertificateRequest after the handshake (RFC 9846 section 4.7.2): the client answers with Certificate,
+    /// CertificateVerify (when a credential fits) and Finished as one flight, or `unexpected_message` when it did not
+    /// offer `post_handshake_auth`.
+    fn on_pha_request(&mut self, now: u64, msg: &Message) -> Result<()> {
+        let unexpected = Error::Alert(Alert::UnexpectedMessage);
+        let alg = self.alg()?;
+        let base = self.base_transcript.clone().ok_or(unexpected)?;
+        let secret = self
+            .tx_secret
+            .as_ref()
+            .ok_or(Error::Invalid("no sending secret"))?
+            .clone();
+        let pha = self.pha_client.as_mut().ok_or(unexpected)?;
+        let messages = pha.respond(msg, base, alg, secret.as_bytes())?;
+        let epoch = self.link.active_tx;
+        self.link.start_flight(
+            Kind::Auth,
+            messages.into_iter().map(|(t, b)| (t, b, epoch)).collect(),
+            now,
+        )?;
+        Ok(())
+    }
+
+    /// One message of a client's response to a post-handshake CertificateRequest (server).
+    fn on_pha_response(&mut self, now: u64, msg: &Message) -> Result<()> {
+        let alg = self.alg()?;
+        let secret = self
+            .rx_secret
+            .as_ref()
+            .ok_or(Error::Invalid("no receiving secret"))?
+            .clone();
+        let pha = self
+            .pha_server
+            .as_mut()
+            .ok_or(Error::Alert(Alert::UnexpectedMessage))?;
+        let (outcome, began) = pha.on_message(msg, alg, secret.as_bytes())?;
+        if let Some(seq) = began {
+            // The response is the implicit acknowledgement of the request's flight (RFC 9147 section 7.1).
+            self.link.implicit_ack_seq(seq, now);
+        }
+        match outcome {
+            crate::dtls13_auth::Outcome::More => {}
+            crate::dtls13_auth::Outcome::Declined => {
+                self.events.push_back(Event::PostHandshakeAuth {
+                    certificates: Vec::new(),
+                    scheme: None,
+                });
+            }
+            crate::dtls13_auth::Outcome::Authenticated(certificates, scheme) => {
+                self.events.push_back(Event::PostHandshakeAuth {
+                    certificates,
+                    scheme: Some(scheme),
+                });
+            }
+        }
+        Ok(())
+    }
+
     fn on_post_handshake(&mut self, now: u64, msg: &Message, epoch: u64) -> Result<()> {
         if epoch < 3 {
             return Err(Error::Alert(Alert::UnexpectedMessage));
         }
+        // RFC 9846 section 4.7.2: the messages of one response appear consecutively, nothing else between them.
+        if self
+            .pha_server
+            .as_ref()
+            .is_some_and(crate::dtls13_auth::PhaServer::in_progress)
+            && !matches!(msg.msg_type, HT_CERTIFICATE_VERIFY | HT_FINISHED)
+        {
+            return Err(Error::Alert(Alert::UnexpectedMessage));
+        }
         match msg.msg_type {
+            HT_CERTIFICATE_REQUEST if self.client => self.on_pha_request(now, msg),
+            HT_CERTIFICATE | HT_CERTIFICATE_VERIFY | HT_FINISHED if !self.client => {
+                self.on_pha_response(now, msg)
+            }
             HT_KEY_UPDATE => {
                 let request = parse_key_update(&msg.body)?;
                 let alg = self.alg()?;
@@ -1001,6 +1105,70 @@ mod tests {
         c.link.active_tx = MAX_SENDER_EPOCH - 1;
         c.on_post_handshake(0, &ku, 3).unwrap();
         assert!(c.link.has_flight(Kind::KeyUpdate));
+    }
+
+    /// RFC 9846 section 4.7.2: the messages of one post-handshake response appear consecutively, so a KeyUpdate in the
+    /// middle of one is `unexpected_message`; a CertificateRequest at a server and a response at a client are refused.
+    #[test]
+    fn nothing_may_come_between_the_messages_of_a_response() {
+        use crate::auth::{Authenticator, ClientAuthConfig, ServerAuth, Verdict};
+        use crate::dtls13_auth::{PhaServer, ServerAuthState};
+        struct Judge;
+        impl Authenticator for Judge {
+            fn authenticate_server(&mut self, _: &ServerAuth<'_>) -> Verdict {
+                Verdict::Reject(Alert::InternalError)
+            }
+        }
+        let mut c = established();
+        c.client = false;
+        let mut pha = PhaServer::new(ServerAuthState {
+            config: ClientAuthConfig::required(),
+            auth: alloc::boxed::Box::new(Judge),
+            server_name: None,
+        });
+        let mut th = crate::tls13_keys::Transcript::new(HashAlg::Sha256);
+        th.update(b"context");
+        pha.add_request(b"ctx", th, b"request", 0).unwrap();
+        c.pha_server = Some(pha);
+        c.base_transcript = Some(crate::tls13_keys::Transcript::new(HashAlg::Sha256));
+        // The Certificate of a response: empty context length byte, the context, an empty list... one entry.
+        let mut body = alloc::vec![3u8];
+        body.extend_from_slice(b"ctx");
+        body.extend_from_slice(&[0, 0, 6, 0, 0, 1, 7, 0, 0]);
+        let cert = Message {
+            msg_type: HT_CERTIFICATE,
+            message_seq: 0,
+            body,
+        };
+        c.on_post_handshake(0, &cert, 3).unwrap();
+        let ku = Message {
+            msg_type: HT_KEY_UPDATE,
+            message_seq: 1,
+            body: alloc::vec![0],
+        };
+        assert_eq!(
+            c.on_post_handshake(0, &ku, 3),
+            Err(Error::Alert(Alert::UnexpectedMessage))
+        );
+        // A client with no `post_handshake_auth` takes a CertificateRequest as unexpected_message, and a server takes
+        // no CertificateRequest at all.
+        let req = Message {
+            msg_type: HT_CERTIFICATE_REQUEST,
+            message_seq: 2,
+            body: alloc::vec![0, 0, 0],
+        };
+        let mut client = established();
+        client.base_transcript = Some(crate::tls13_keys::Transcript::new(HashAlg::Sha256));
+        assert_eq!(
+            client.on_post_handshake(0, &req, 3),
+            Err(Error::Alert(Alert::UnexpectedMessage))
+        );
+        let mut server = established();
+        server.client = false;
+        assert_eq!(
+            server.on_post_handshake(0, &req, 3),
+            Err(Error::Alert(Alert::UnexpectedMessage))
+        );
     }
 
     /// RFC 9147 section 4.5.3 paragraph 1: a key update is started before the AEAD usage limit is reached.
