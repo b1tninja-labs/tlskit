@@ -46,3 +46,7 @@ first-hand; the build plan follows. Nothing here is from memory.
    once `draft-becker-cnsa2-tls-profile` is read.
 5. **PKI**: ML-DSA and ML-KEM keys and certificates in x509kit, pemkit (PKCS#8 seed and expanded forms, RFC 9881 section 8, RFC 9935),
    certpath (ML-DSA signature verification through the adapter, a CNSA 2.0 algorithm-profile check).
+
+## Status (2026-12-06, later)
+
+Step 1 of the plan above is half built: **ML-DSA** (FIPS 204, all three parameter sets, pure and HashML-DSA, hedged and deterministic, external mu) is `src/mldsa.rs` on branch `mldsa` with its verification reached through `sigverify` (`mldsa44` 0x0904, `mldsa65` 0x0905, `mldsa87` 0x0906, TLS 1.3 only, empty context) and through `certpath-tlskit`; the record is `docs/notes/mldsa.md`. The draft `draft-ietf-tls-mldsa-06` was read for the signature schemes (an Internet-Draft, cited as work in progress); `draft-becker-cnsa2-tls-profile` is still unread. HashML-DSA is implemented but is not permitted by the CNSA 2.0 profiles.

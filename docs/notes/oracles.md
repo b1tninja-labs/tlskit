@@ -195,7 +195,7 @@ FIPS 204 prints no example, so the evidence is three outside sources. None of th
   `TLSKIT_ACVP_FULL=D:/temp/claude/wt13/mldsa-acvp cargo test --release --test mldsa acvp`: 4 tests, all 1335 vectors, 0 failures (0.6 s).
 * **Project Wycheproof**, `C2SP/wycheproof` commit `c0cfeee0654850a5f407628a00381e6e685227cd` (the pinned checkout `D:\reference\c2sp\wycheproof`, which has the nine `mldsa_*` files; no newer commit was fetched):
   a subset in `tests/data/wycheproof_mldsa/` (script `subset_wycheproof_mldsa.py`, outside the repository). **The whole files were run once** with
-  `TLSKIT_WYCHEPROOF_FULL=D:/reference/c2sp/wycheproof/testvectors_v1 cargo test --release --test mldsa wycheproof`: 2 tests, all 1131 cases of the nine files, 0 failures. (Case counts per file are in
+  `TLSKIT_WYCHEPROOF_FULL=D:/reference/c2sp/wycheproof/testvectors_v1 cargo test --release --test mldsa wycheproof`: 2 tests, all 1138 cases of the nine files, 0 failures. (Case counts per file are in
   `tests/data/wycheproof_mldsa/README.md`; their total is 180 + 210 + 241 verification and 86 + 105 + 96 seed and 73 + 78 + 69 expanded-key signing cases.)
 * **OpenSSL 3.5.6** (7 Apr 2026, Git's build, `openssl list -public-key-algorithms` shows ML-DSA-44, -65, -87), run once on 2026-12-06 in `D:\temp\claude\wt13\mldsa-interop` (outside the repository), in both directions:
   see `docs/notes/interop.md` (section "ML-DSA, one-time differential against OpenSSL"). Nothing from that run is checked in; the harness is the test

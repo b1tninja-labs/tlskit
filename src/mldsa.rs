@@ -5,7 +5,7 @@
 //! the external functions of section 5 (`KeyGen`, `Sign`, `Verify`, `HashML-DSA.Sign` and `Verify`), the internal functions
 //! of section 6 (Algorithms 6, 7 and 8), the encodings of section 7 (Algorithms 9 to 28), the sampling of section 7.3,
 //! the rounding and hint functions of section 7.4, the NTT of section 7.5 and Appendix A (Montgomery arithmetic). The
-//! zetas are not typed in: [`ZETAS`] is evaluated at compile time from the definition `zeta^BitRev8(k) mod q` with the
+//! zetas are not typed in: the table `ZETAS` is evaluated at compile time from the definition `zeta^BitRev8(k) mod q` with the
 //! primitive 512th root `1753`, and a test compares entries with the table of Appendix B.
 //!
 //! # API
@@ -1790,7 +1790,9 @@ impl MlDsaKey {
         self.sign_internal(&m, rnd)
     }
 
-    /// `ML-DSA.Sign_internal` (Algorithm 7) over a formatted message `M'`.
+    /// `ML-DSA.Sign_internal` (Algorithm 7) over a formatted message `M'`. FIPS 204 section 6 says the internal
+    /// interfaces "should not be made available to applications" (they are the interface of the known-answer tests): an
+    /// application calls [`sign`](Self::sign), [`sign_deterministic`](Self::sign_deterministic) or [`sign_mu`](Self::sign_mu).
     ///
     /// # Errors
     ///
