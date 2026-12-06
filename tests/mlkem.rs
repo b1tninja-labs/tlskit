@@ -909,8 +909,20 @@ fn errors_convert_to_the_crate_error() {
 
 // ---- not built ---------------------------------------------------------------------------------------------------
 
-/// The pure ML-KEM groups (`MLKEM512`, `MLKEM768`, `MLKEM1024`) and the RFC 10024 hybrids in the TLS 1.3 key exchange; the TLS
-/// text is not read (`ROADMAP.md`, `docs/notes/mlkem.md`).
+/// The pure ML-KEM groups (`MLKEM512`, `MLKEM768`, `MLKEM1024`) and the RFC 10024 hybrids are in the TLS 1.3 key exchange
+/// (`tests/tls13_mlkem.rs`, `docs/notes/tls-mlkem.md`): this former stub now pins the code points the engines use.
 #[test]
-#[ignore = "not implemented: the ML-KEM and RFC 10024 hybrid TLS 1.3 groups are not in the engines"]
-fn tls13_mlkem_key_exchange_groups_are_not_built() {}
+fn tls13_mlkem_key_exchange_groups_are_not_built() {
+    use tlskit::tls13::NamedGroup;
+    assert_eq!(
+        [
+            NamedGroup::MLKEM512.0,
+            NamedGroup::MLKEM768.0,
+            NamedGroup::MLKEM1024.0,
+            NamedGroup::SECP256R1_MLKEM768.0,
+            NamedGroup::X25519_MLKEM768.0,
+            NamedGroup::SECP384R1_MLKEM1024.0
+        ],
+        [0x0200, 0x0201, 0x0202, 0x11EB, 0x11EC, 0x11ED]
+    );
+}

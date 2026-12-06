@@ -385,3 +385,7 @@ serve it): they are the crate's own client and server only (`smallfixes::dtls12_
 ## ML-KEM against OpenSSL 3.5.6 (one time, 2026-12-06, branch `mlkem`)
 
 Not a TLS handshake: the KEM alone, in both directions, for ML-KEM-512, 768 and 1024 (five keys each): key pair from OpenSSL's printed seed equals OpenSSL's `ek` and `dk`; this crate's ciphertext is decapsulated by `openssl pkeyutl -decap` to this crate's secret; OpenSSL's `pkeyutl -encap` ciphertext is decapsulated by this crate to OpenSSL's secret; a one-bit-flipped ciphertext gives the same implicit-rejection value in both. Procedure, scripts and hashes in `docs/notes/oracles.md`. No TLS group with ML-KEM exists in the engines yet, so no TLS interoperability is claimed (invariant 10: no third-party peer in the dev set).
+
+## ML-KEM groups in TLS 1.3 against OpenSSL 3.5.6 (one time, 2026-12-06, branch `tlsmlkem`)
+
+The full table is in `docs/notes/tls-mlkem.md` (section "One-time interop with OpenSSL 3.5.6"): `tlskit listen` and `tlskit connect` against `s_client` and `s_server` for MLKEM512, MLKEM768, MLKEM1024, X25519MLKEM768, SecP256r1MLKEM768 and SecP384r1MLKEM1024 in both directions (all six completed), HelloRetryRequest from x25519 to ML-KEM and from ML-KEM to x25519 in both directions, and the group preference cases. The scratch scripts were not committed. After the handshake `tlskit connect` waits for a reply that `s_server -www` does not send and ends with exit 4 (timed out): the key exchange is complete before that.

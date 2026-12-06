@@ -29,7 +29,7 @@ Members keep their own `src/` and `tests/`; their tests are named in `ROADMAP.md
 Every `pub mod` of `src/lib.rs` is in the table (`tests/docs_sync.rs` fails when one is missing, and likewise when a
 `docs/notes` file is not listed below). A few files are private modules of a public one and have no row of their own:
 `mont`, `weier`, `record_tls12`, `record_tls13`, `record_dtls`, `dtls13_keys`, `dtls13_flight`, `dtls13_handshake`, `record_tls10`, `tls10_msg`, `tls12_events`, `tls12_cbc`, `tls13_client`,
-`tls13_keys`, `tls13_msg`, `tls13_resume`, and `tls12_resume` (a child module of `tls12`).
+`tls13_kem` (the ML-KEM and hybrid key exchange halves), `tls13_keys`, `tls13_msg`, `tls13_resume`, and `tls12_resume` (a child module of `tls12`).
 
 | Layer | Modules |
 |---|---|
@@ -138,6 +138,8 @@ kept in step with the directory:
 - `constant-time.md`: the dudect-style timing harness (`tests/constant_time.rs`), its method, results, mutation checks and limits.
 - `sha3.md`: SHA-3 and SHAKE (FIPS 202, `sha3`): what was read, decisions, the oracle, constant-time statement.
 - `mlkem.md`: ML-KEM (FIPS 203, `mlkem`): what was read, decisions, the API the TLS key schedule uses, constant-time and secrets evidence, vectors.
+- `tls-mlkem.md`: the ML-KEM key exchange groups of TLS 1.3, pure (`draft-ietf-tls-mlkem-11`) and hybrid (RFC 10024): what was read, decisions, the secret layout, evidence and limits (`tls13_kem`, `tests/tls13_mlkem.rs`).
+- `mutations-tls-mlkem.md`: the mutation record of the TLS ML-KEM group logic, one mutant per rule (`tests/tls13_mlkem.rs`).
 - `mutations-mlkem.md`: the mutation record of `mlkem`, one mutant per rule and the test that kills it (`tests/mlkem.rs`, the unit tests of `src/mlkem.rs`).
 - `mutations-sha3.md`: the mutation record of `sha3`, one mutant per rule and the test that kills it (`tests/sha3.rs`).
 - `sigverify.md`: the signature helper for an Authenticator (`sigverify`).
