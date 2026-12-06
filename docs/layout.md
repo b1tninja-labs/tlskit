@@ -35,7 +35,7 @@ Every `pub mod` of `src/lib.rs` is in the table (`tests/docs_sync.rs` fails when
 |---|---|
 | Hashes and MACs | `hash`, `sha1`, `sha2`, `sha3` (FIPS 202: SHA3-224 to SHA3-512, SHAKE128, SHAKE256), `hmac`, `hkdf`, `prf`, `md5` (TLS 1.0 and 1.1 only, RFC 1321) |
 | Symmetric ciphers | `aes`, `cbc`, `gcm`, `chacha`, `aead` |
-| Public key | `bignum`, `rsa` (verify; PKCS#1 v1.5 encryption and decryption only for the flagged RSA key exchange), `x25519`, `ffdhe` (the RFC 7919 groups), `p256`, `p384`, `p521`, `ecdsa`, `sigverify` (signature check for an Authenticator) |
+| Public key | `bignum`, `rsa` (verify; PKCS#1 v1.5 encryption and decryption only for the flagged RSA key exchange), `x25519`, `ffdhe` (the RFC 7919 groups), `mlkem` (FIPS 203: ML-KEM-512, ML-KEM-768, ML-KEM-1024), `p256`, `p384`, `p521`, `ecdsa`, `sigverify` (signature check for an Authenticator) |
 | Support | `ct`, `error`, `wire` |
 | Record layer | `record` (TLS 1.2, TLS 1.3, DTLS 1.2) |
 | Client and server front ends | `tls` (one client and one test-peer server for TLS 1.3 and TLS 1.2) |
@@ -136,6 +136,8 @@ kept in step with the directory:
 - `secret-flow.md`: where a secret reaches a branch, an index or a variable-time operation (decision D6).
 - `constant-time.md`: the dudect-style timing harness (`tests/constant_time.rs`), its method, results, mutation checks and limits.
 - `sha3.md`: SHA-3 and SHAKE (FIPS 202, `sha3`): what was read, decisions, the oracle, constant-time statement.
+- `mlkem.md`: ML-KEM (FIPS 203, `mlkem`): what was read, decisions, the API the TLS key schedule uses, constant-time and secrets evidence, vectors.
+- `mutations-mlkem.md`: the mutation record of `mlkem`, one mutant per rule and the test that kills it (`tests/mlkem.rs`, the unit tests of `src/mlkem.rs`).
 - `mutations-sha3.md`: the mutation record of `sha3`, one mutant per rule and the test that kills it (`tests/sha3.rs`).
 - `sigverify.md`: the signature helper for an Authenticator (`sigverify`).
 - `tls-facade.md`: the combined TLS 1.3 and TLS 1.2 client front end (`tls`) and its M9 rows.

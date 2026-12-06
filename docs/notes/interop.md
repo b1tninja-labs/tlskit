@@ -350,3 +350,7 @@ Loopback, `target/debug/tlskit` of the branch, Git's `openssl.exe` 3.5.6, throwa
 
 Defect found by this run before it: the TLS 1.2 client refused `rsa_pss_pss_*` in a `ServerKeyExchange` (and the facade offered it), so an `id-RSASSA-PSS` server in TLS 1.2 failed with `illegal_parameter`: fixed in `tls12::scheme_is_rsa`
 (test `apigaps::a_tls12_handshake_with_a_pss_pss_signer_completes_and_reports_the_pss_pss_scheme`; `audit_tls12::every_scheme_the_engine_can_verify_may_be_offered` now lists 0x0809 to 0x080b as accepted).
+
+## ML-KEM against OpenSSL 3.5.6 (one time, 2026-12-06, branch `mlkem`)
+
+Not a TLS handshake: the KEM alone, in both directions, for ML-KEM-512, 768 and 1024 (five keys each): key pair from OpenSSL's printed seed equals OpenSSL's `ek` and `dk`; this crate's ciphertext is decapsulated by `openssl pkeyutl -decap` to this crate's secret; OpenSSL's `pkeyutl -encap` ciphertext is decapsulated by this crate to OpenSSL's secret; a one-bit-flipped ciphertext gives the same implicit-rejection value in both. Procedure, scripts and hashes in `docs/notes/oracles.md`. No TLS group with ML-KEM exists in the engines yet, so no TLS interoperability is claimed (invariant 10: no third-party peer in the dev set).

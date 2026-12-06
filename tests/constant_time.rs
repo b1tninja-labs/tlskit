@@ -1449,3 +1449,72 @@ fn measure_p521_and_ecdsa_nonce_inversion_classes() {
     );
     assert_no_leak(&o);
 }
+
+/// ML-KEM decapsulation, class A a valid ciphertext and class B the same ciphertext with one octet changed (at a
+/// random position, so the `u` and the `v` part and both ends are covered over the run): the re-encryption comparison
+/// and the implicit-rejection select must not show in the time. Then the secret message: ciphertexts of `m = 0` against
+/// random `m` (the decrypted message, the noise polynomials and `K` all differ), and encapsulation of the same two
+/// classes of `m`.
+#[test]
+#[ignore = "timing smoke test (dudect-style measurement): cargo test --release --test constant_time -- --ignored --nocapture --test-threads=1"]
+fn measure_mlkem_decapsulation_and_encapsulation_classes() {
+    use tlskit::mlkem::{ParameterSet, decapsulate, encapsulate_with_message, generate_from_seed};
+    assert_harness_sees_a_leak();
+    for p in [ParameterSet::MlKem768, ParameterSet::MlKem1024] {
+        let mut r = Rng(0x6d6c_6b65_6d00 + p.k() as u64);
+        let (ek, dk) = generate_from_seed(p, &r.bytes::<32>(), &r.bytes::<32>());
+        let o = run(
+            &format!(
+                "{} decapsulate, valid against corrupted ciphertext",
+                p.name()
+            ),
+            "A valid, B one octet changed",
+            Cfg { n: 4_000, reps: 1 },
+            |c, rng| {
+                let (mut ct, _) = encapsulate_with_message(&ek, &rng.bytes::<32>());
+                if c == Class::B {
+                    let at = rng.below(ct.len());
+                    ct[at] ^= 1 << rng.below(8);
+                }
+                ct
+            },
+            |ct| {
+                black_box(decapsulate(black_box(&dk), black_box(ct)).expect("decapsulate"));
+            },
+        );
+        assert_no_leak(&o);
+        let o = run(
+            &format!("{} decapsulate, message class", p.name()),
+            "A ciphertext of m = 0, B of random m",
+            Cfg { n: 4_000, reps: 1 },
+            |c, rng| {
+                let m = if c == Class::A {
+                    [0u8; 32]
+                } else {
+                    rng.bytes::<32>()
+                };
+                encapsulate_with_message(&ek, &m).0
+            },
+            |ct| {
+                black_box(decapsulate(black_box(&dk), black_box(ct)).expect("decapsulate"));
+            },
+        );
+        assert_no_leak(&o);
+        let o = run(
+            &format!("{} encapsulate_with_message, message class", p.name()),
+            "A m = 0, B random m",
+            Cfg { n: 4_000, reps: 1 },
+            |c, rng| {
+                if c == Class::A {
+                    [0u8; 32]
+                } else {
+                    rng.bytes::<32>()
+                }
+            },
+            |m| {
+                black_box(encapsulate_with_message(black_box(&ek), black_box(m)));
+            },
+        );
+        assert_no_leak(&o);
+    }
+}
