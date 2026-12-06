@@ -1518,3 +1518,83 @@ fn measure_mlkem_decapsulation_and_encapsulation_classes() {
         assert_no_leak(&o);
     }
 }
+
+/// ML-DSA signing: one attempt of the rejection loop. `sign_internal_bounded` with a bound of 1 runs the prologue (key
+/// decode, the NTTs of `s1`, `s2`, `t0`, `ExpandA`, `rho''`) and a single attempt; on acceptance it also packs the
+/// signature, otherwise it returns the error. Both outcomes occur with the same probability whatever the key (the
+/// standard treats the outcome as public), so a key-dependent cost of the attempt itself shows as a difference of
+/// means between the classes. The two classes of keys: one fixed key against a fresh random key each time.
+fn mldsa_key(set: tlskit::mldsa::ParameterSet, rng: &mut Rng) -> tlskit::mldsa::MlDsaKey {
+    let seed: [u8; 32] = rng.bytes();
+    tlskit::mldsa::MlDsaKey::from_seed(set, &seed)
+}
+
+#[test]
+#[ignore = "timing smoke test (dudect-style measurement): cargo test --release --test constant_time -- --ignored --nocapture --test-threads=1"]
+fn measure_mldsa_sign_attempt_key_message_and_rnd_classes() {
+    use tlskit::mldsa::ParameterSet;
+    assert_harness_sees_a_leak();
+    let mut r = Rng(0x0d5a);
+    for (set, n) in [
+        (ParameterSet::MlDsa44, 20_000),
+        (ParameterSet::MlDsa87, 8_000),
+    ] {
+        let fixed = mldsa_key(set, &mut r);
+        let name = set.name();
+        let o = run(
+            &format!("{name} sign_internal_bounded (one attempt), key"),
+            "A one fixed key, B a fresh random key each time",
+            Cfg { n, reps: 1 },
+            |c, rng| {
+                let key = if c == Class::A {
+                    None
+                } else {
+                    Some(mldsa_key(set, rng))
+                };
+                (key, rng.bytes::<64>())
+            },
+            |(key, m)| {
+                let k = key.as_ref().unwrap_or(&fixed);
+                let _ = black_box(k.sign_internal_bounded(black_box(m), &[0u8; 32], 1));
+            },
+        );
+        assert_no_leak(&o);
+        // The messages vary inside each class (a fixed message would fix the outcome of the attempt, and an accepted
+        // attempt also packs the signature: the cost of that is the same for both classes only if the outcomes vary).
+        let o = run(
+            &format!("{name} sign_internal_bounded (one attempt), message"),
+            "A message zero except 4 random octets, B message random",
+            Cfg { n, reps: 1 },
+            |c, rng| {
+                let mut m = [0u8; 64];
+                if c == Class::A {
+                    rng.fill(&mut m[60..]);
+                } else {
+                    rng.fill(&mut m);
+                }
+                m
+            },
+            |m| {
+                let _ = black_box(fixed.sign_internal_bounded(black_box(m), &[0u8; 32], 1));
+            },
+        );
+        assert_no_leak(&o);
+        let o = run(
+            &format!("{name} sign_internal_bounded (one attempt), rnd"),
+            "A rnd all zero (deterministic), B rnd random (hedged); random messages",
+            Cfg { n, reps: 1 },
+            |c, rng| {
+                let rnd = if c == Class::A {
+                    [0u8; 32]
+                } else {
+                    rng.bytes::<32>()
+                };
+                (rnd, rng.bytes::<64>())
+            },
+            |(rnd, m)| {
+                let _ = black_box(fixed.sign_internal_bounded(black_box(m), black_box(rnd), 1));
+            },
+        );
+        assert_no_leak(&o);
+    }
+}

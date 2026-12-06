@@ -85,6 +85,12 @@ impl SignatureScheme {
     pub const RSA_PSS_RSAE_SHA384: Self = Self(0x0805);
     /// `rsa_pss_rsae_sha512`.
     pub const RSA_PSS_RSAE_SHA512: Self = Self(0x0806);
+    /// `mldsa44` (IANA, `draft-ietf-tls-mldsa-06`, work in progress): ML-DSA-44.
+    pub const MLDSA44: Self = Self(0x0904);
+    /// `mldsa65`: ML-DSA-65.
+    pub const MLDSA65: Self = Self(0x0905);
+    /// `mldsa87`: ML-DSA-87, the CNSA 2.0 signature algorithm.
+    pub const MLDSA87: Self = Self(0x0906);
 }
 
 /// The protocol whose rules apply to a handshake. Ordered: `Tls10 < Tls11 < Tls12 < Tls13`. DTLS 1.2 is

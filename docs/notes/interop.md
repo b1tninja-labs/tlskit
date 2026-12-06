@@ -385,3 +385,37 @@ serve it): they are the crate's own client and server only (`smallfixes::dtls12_
 ## ML-KEM against OpenSSL 3.5.6 (one time, 2026-12-06, branch `mlkem`)
 
 Not a TLS handshake: the KEM alone, in both directions, for ML-KEM-512, 768 and 1024 (five keys each): key pair from OpenSSL's printed seed equals OpenSSL's `ek` and `dk`; this crate's ciphertext is decapsulated by `openssl pkeyutl -decap` to this crate's secret; OpenSSL's `pkeyutl -encap` ciphertext is decapsulated by this crate to OpenSSL's secret; a one-bit-flipped ciphertext gives the same implicit-rejection value in both. Procedure, scripts and hashes in `docs/notes/oracles.md`. No TLS group with ML-KEM exists in the engines yet, so no TLS interoperability is claimed (invariant 10: no third-party peer in the dev set).
+## ML-DSA, one-time differential against OpenSSL (2026-12-06, branch `mldsa`)
+
+OpenSSL 3.5.6 (7 Apr 2026, `C:\Program Files\Git\mingw64\bin\openssl.exe`) is not a peer of the TLS engines here (neither side negotiates ML-DSA yet); it is an independent implementation of FIPS 204
+that was run once against `src/mldsa.rs`, in both directions, over all three parameter sets, a message of 11, 111 and 211 octets and contexts of 0, 11 and 255 octets (nine keys). The files were
+made in `D:\temp\claude\wt13\mldsa-interop` by the script below (with `MSYS_NO_PATHCONV=1` for the `-subj`), and the harness test `mldsa::openssl_agrees_on_keys_and_signatures_in_both_directions`
+read them (`TLSKIT_MLDSA_INTEROP_DIR`).
+
+```text
+hexseed=<64 hex digits, distinct per case>
+openssl genpkey -algorithm ML-DSA-<n> -pkeyopt hexseed:$hexseed -out K.key.pem
+openssl pkey -in K.key.pem -pubout -outform DER -out K.spki.der ; openssl pkey -in K.key.pem -outform DER -out K.pkcs8.der
+openssl pkeyutl -sign -inkey K.key.pem -rawin -in K.msg -out K.sig_det    [-pkeyopt context-string:$ctx] -pkeyopt deterministic:1
+openssl pkeyutl -sign -inkey K.key.pem -rawin -in K.msg -out K.sig_hedged [-pkeyopt context-string:$ctx]
+# this crate's test writes K.mine_hedged (rnd = 0x77+i repeated) and K.mine_bad (one octet flipped), then:
+openssl pkeyutl -verify -pubin -inkey K.spki.der -keyform DER -rawin -in K.msg -sigfile K.mine_hedged [-pkeyopt context-string:$ctx]
+openssl req -x509 -new -key 87_0.key.pem -subj "/CN=mldsa-interop" -days 30 -out 87_0.cert.pem   # ML-DSA-87 self-signed
+openssl verify -check_ss_sig -CAfile C.pem C.pem
+```
+
+| Direction | Check | Result |
+|---|---|---|
+| OpenSSL to this crate | public key from `hexseed`: `genpkey`'s SPKI ends in the 1312/1952/2592 octets of `MlDsaKey::from_seed` | equal, nine of nine |
+| OpenSSL to this crate | the expanded private key of this crate is inside OpenSSL's PKCS #8 (which holds the seed and the expansion) | present, nine of nine |
+| OpenSSL to this crate | deterministic signature (`-pkeyopt deterministic:1`) against `sign_deterministic` | **byte for byte equal**, nine of nine, all three contexts |
+| OpenSSL to this crate | hedged signature verified by `PublicKey::verify` | verifies, nine of nine |
+| OpenSSL to this crate | the signature of an ML-DSA-87 certificate made by `req -x509` verified over its DER `TBSCertificate` with the empty context (RFC 9881 section 3) | verifies |
+| this crate to OpenSSL | hedged signature (`sign_with_rnd`) verified by `pkeyutl -verify -rawin`, with and without the context | "Signature Verified Successfully", nine of nine; verification with the wrong context fails |
+| this crate to OpenSSL | the same with one octet flipped | `provider signature failure`, nine of nine |
+| this crate to OpenSSL | a certificate: the TBS of OpenSSL's ML-DSA-87 certificate signed here, spliced back by a short script (DER `SEQUENCE { tbs, sigalg, BIT STRING }`) and given to `openssl verify -check_ss_sig` | `OK`; with one signature octet flipped: `certificate signature failure` |
+
+Observation: without `-check_ss_sig`, `openssl verify` does not check the signature of a self-signed certificate that is its own trust anchor; the first run of the last row said `OK` for the tampered
+certificate for that reason and is not counted.
+
+**Not run:** HashML-DSA against OpenSSL (`pkeyutl` has no pre-hash option for ML-DSA in 3.5.6; the pre-hash evidence is the ACVP vectors, all twelve functions); the external-mu interface against OpenSSL (the ACVP and Wycheproof `mu` vectors cover it); a TLS handshake (no engine here negotiates ML-DSA yet); other peers.
