@@ -613,6 +613,7 @@ see a new `==` on a secret in an `engine` file.
 | `src/tls12_server_resume.rs` | engine | - | 0 |
 | `src/tls13.rs` | engine | - | 1 |
 | `src/tls13_client.rs` | engine | - | 0 |
+| `src/tls13_kem.rs` | engine | - | 0 |
 | `src/tls13_keys.rs` | engine | - | 0 |
 | `src/tls13_msg.rs` | public | - | 0 |
 | `src/tls13_resume.rs` | engine | - | 0 |
@@ -757,3 +758,4 @@ the exhaustive arithmetic tests and the timing runs (`docs/notes/constant-time.m
 
 Residue, not timing (hygiene, as R4 above): the compiler's own copies of the `[i32; 256]` temporaries on the stack (`Signer::attempt` builds each `cs1`, `cs2`, `ct0` in a local array that it wipes by hand before the function returns, but a spill is not reached), the
 hash outputs `ctilde` and `w1e` (the first is public once the signature is released; `w1e` is held in a `Secret`), and the signature buffer, which is public.
+Read when the ML-KEM groups were added to TLS 1.3 (`docs/notes/tls-mlkem.md`): `tls13_kem.rs` (class `engine`) branches only on public values: the group (a `match` on the code point), share lengths, and the result of the validation steps (`EncapsulationKey::from_bytes`, the traditional key agreement), whose failure aborts the handshake. The secrets are the ML-KEM seed and the encapsulation message `m` (`KemServer::m` is zeroized on drop), the traditional private key (an `Ephemeral`, wiped as before), the decapsulation key (`DecapsulationKey` wipes itself) and the concatenated shared secret (a `Secret`; the temporary `Vec` that joins the two parts is zeroized). No comparison of a secret is made here (the `ct::eq` count is 0); the decapsulation's own constant-time argument is in the `mlkem` section above. The seed octets in `ExtraSecrets::kem_secrets` are wiped by `into_ephemerals` and by `Drop`.

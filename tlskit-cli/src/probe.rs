@@ -115,6 +115,8 @@ fn vname(v: ProtocolVersion) -> &'static str {
 /// The groups probed for TLS 1.2 (and for TLS 1.3, which adds the finite-field groups of RFC 7919).
 const GROUPS: [u16; 4] = [0x001d, 0x0017, 0x0018, 0x0019];
 const GROUPS_FFDHE: [u16; 5] = [0x0100, 0x0101, 0x0102, 0x0103, 0x0104];
+/// The ML-KEM groups (TLS 1.3 only): the pure ones of draft-ietf-tls-mlkem and the hybrids of RFC 10024.
+const GROUPS_MLKEM: [u16; 6] = [0x0200, 0x0201, 0x0202, 0x11ec, 0x11eb, 0x11ed];
 /// What the legacy engine can offer (it has no secp521r1).
 const GROUPS_LEGACY: [u16; 3] = [0x001d, 0x0017, 0x0018];
 /// The AES-CBC-SHA ECDHE suites of TLS 1.0 and 1.1.
@@ -324,7 +326,12 @@ pub fn run(args: &Args) -> i32 {
             ProtocolVersion::Tls10 | ProtocolVersion::Tls11 => (&SUITES_LEGACY, &[]),
         };
         let groups: Vec<u16> = match v {
-            ProtocolVersion::Tls13 => GROUPS.iter().chain(&GROUPS_FFDHE).copied().collect(),
+            ProtocolVersion::Tls13 => GROUPS
+                .iter()
+                .chain(&GROUPS_FFDHE)
+                .chain(&GROUPS_MLKEM)
+                .copied()
+                .collect(),
             ProtocolVersion::Tls12 => GROUPS.to_vec(),
             ProtocolVersion::Tls10 | ProtocolVersion::Tls11 => GROUPS_LEGACY.to_vec(),
         };

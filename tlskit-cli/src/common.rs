@@ -60,7 +60,7 @@ pub fn client_flags() -> Vec<Flag> {
         Flag {
             name: "groups",
             value: Some("a,b"),
-            help: "key exchange groups: x25519, secp256r1, secp384r1, secp521r1, ffdhe2048..ffdhe8192 (the ffdhe groups are for TLS 1.3 only; default: x25519, secp256r1, secp384r1)",
+            help: "key exchange groups: x25519, secp256r1, secp384r1, secp521r1, ffdhe2048..ffdhe8192, mlkem512, mlkem768, mlkem1024 (draft-ietf-tls-mlkem, a work in progress), x25519mlkem768, secp256r1mlkem768, secp384r1mlkem1024 (RFC 10024); the ffdhe and ML-KEM groups are for TLS 1.3 only and in no default (default: x25519, secp256r1, secp384r1)",
         },
         Flag {
             name: "sigalgs",
@@ -258,7 +258,7 @@ pub fn groups(args: &Args) -> Result<Option<Vec<u16>>, String> {
                 .iter()
                 .map(|n| {
                     names::group_from_name(n).ok_or_else(|| {
-                        format!("--groups: unknown group `{n}` (x25519, secp256r1, secp384r1, secp521r1, ffdhe2048, ffdhe3072, ffdhe4096, ffdhe6144, ffdhe8192)")
+                        format!("--groups: unknown group `{n}` (x25519, secp256r1, secp384r1, secp521r1, ffdhe2048 to ffdhe8192, mlkem512, mlkem768, mlkem1024, x25519mlkem768, secp256r1mlkem768, secp384r1mlkem1024)")
                     })
                 })
                 .collect()

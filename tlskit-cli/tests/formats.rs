@@ -641,7 +641,18 @@ fn real_world_code_points_are_named_from_their_rfcs_and_the_rest_stay_unknown() 
         assert!(!is_grease(v), "{v:#06x}");
     }
     // Not defined by any RFC read: stays unknown, and none of the new names can be asked for on a command line.
-    assert_eq!(group(0x11ec), "unknown_group(0x11ec)");
+    // The ML-KEM groups are named (draft-ietf-tls-mlkem-11 and RFC 10024, IANA spelling), case-insensitively on input.
+    assert_eq!(group(0x11ec), "X25519MLKEM768");
+    assert_eq!(group(0x0202), "MLKEM1024");
+    assert_eq!(
+        tlskit_cli::names::group_from_name("mlkem1024"),
+        Some(0x0202)
+    );
+    assert_eq!(
+        tlskit_cli::names::group_from_name("SecP384r1MLKEM1024"),
+        Some(0x11ed)
+    );
+    assert_eq!(group(0x11ee), "unknown_group(0x11ee)");
     assert_eq!(scheme(0x0904), "unknown_scheme(0x0904)");
     assert_eq!(tlskit_cli::names::group_from_name("brainpoolP256r1"), None);
     assert_eq!(tlskit_cli::names::group_from_name("curveSM2"), None);

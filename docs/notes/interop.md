@@ -419,3 +419,7 @@ Observation: without `-check_ss_sig`, `openssl verify` does not check the signat
 certificate for that reason and is not counted.
 
 **Not run:** HashML-DSA against OpenSSL (`pkeyutl` has no pre-hash option for ML-DSA in 3.5.6; the pre-hash evidence is the ACVP vectors, all twelve functions); the external-mu interface against OpenSSL (the ACVP and Wycheproof `mu` vectors cover it); a TLS handshake (no engine here negotiates ML-DSA yet); other peers.
+
+## ML-KEM groups in TLS 1.3 against OpenSSL 3.5.6 (one time, 2026-12-06, branch `tlsmlkem`)
+
+The full table is in `docs/notes/tls-mlkem.md` (section "One-time interop with OpenSSL 3.5.6"): `tlskit listen` and `tlskit connect` against `s_client` and `s_server` for MLKEM512, MLKEM768, MLKEM1024, X25519MLKEM768, SecP256r1MLKEM768 and SecP384r1MLKEM1024 in both directions (all six completed), HelloRetryRequest from x25519 to ML-KEM and from ML-KEM to x25519 in both directions, and the group preference cases. The scratch scripts were not committed. After the handshake `tlskit connect` waits for a reply that `s_server -www` does not send and ends with exit 4 (timed out): the key exchange is complete before that.

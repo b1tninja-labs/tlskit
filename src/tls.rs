@@ -131,6 +131,7 @@ use crate::tls10;
 use crate::tls12::{self, Offered, Resume12, ResumePlan, resume_plan};
 use crate::tls12_msg::{self as msg, KeyExchange, extension_type, handshake_type};
 use crate::tls13::{self, ClientExtension, ClientInputs, LegacyOffer};
+use crate::tls13_kem::KemGroup;
 use crate::wire::{Reader, Writer};
 use crate::{ct, ffdhe, p256, p384, p521};
 use crate::{tls12_server, tls13_server};
@@ -146,6 +147,12 @@ const X25519: u16 = 0x001d;
 const SECP256R1: u16 = 0x0017;
 const SECP384R1: u16 = 0x0018;
 const SECP521R1: u16 = 0x0019;
+
+/// A group only TLS 1.3 defines: an RFC 7919 finite-field group, or an ML-KEM group (pure, `draft-ietf-tls-mlkem`, or
+/// hybrid, RFC 10024). TLS 1.2 never offers one, and the facade never lists one unless the caller does.
+fn tls13_only_group(g: u16) -> bool {
+    ffdhe::Group::from_code_point(g).is_some() || KemGroup::from_code_point(g).is_some()
+}
 
 // ---- randomness -------------------------------------------------------------------------------------------------
 
@@ -199,6 +206,8 @@ pub(crate) enum GroupSecret {
     P384([u8; 48]),
     P521([u8; 66]),
     Ffdhe(ffdhe::Group, Vec<u8>),
+    /// An ML-KEM group (pure or hybrid): the traditional key, if any, then the ML-KEM seed.
+    Kem(u16, Vec<u8>),
 }
 
 /// The private scalar or secret of the group with this code point, drawn from `rng`.
@@ -214,6 +223,10 @@ pub(crate) fn draw_group_secret(rng: &mut dyn Random, group: u16) -> Result<Grou
         SECP521R1 => Ok(GroupSecret::P521(draw_scalar::<66>(rng, |b| {
             p521::SecretKey::from_random_octets(b).is_ok()
         })?)),
+        g if KemGroup::from_code_point(g).is_some() => {
+            let kg = KemGroup::from_code_point(g).ok_or(Error::Invalid("unsupported group"))?;
+            Ok(GroupSecret::Kem(g, crate::tls13_kem::draw_secret(rng, kg)?))
+        }
         g => {
             // RFC 7919 groups: a short exponent of `exponent_len` octets, every value usable (the top bit is forced).
             let group =
@@ -767,10 +780,9 @@ impl ConfigBuilder {
         Ok(())
     }
 
-    /// Whether every listed group is an RFC 7919 finite-field group, which TLS 1.2 cannot use.
-    fn only_finite_field_groups(&self) -> bool {
-        let ff = |g: &u16| ffdhe::Group::from_code_point(*g).is_some();
-        self.groups.iter().all(ff)
+    /// Whether every listed group is one TLS 1.2 cannot use: an RFC 7919 finite-field group or an ML-KEM group.
+    fn only_tls13_groups(&self) -> bool {
+        self.groups.iter().all(|g| tls13_only_group(*g))
     }
 
     /// Validates and freezes the settings.
@@ -837,13 +849,11 @@ impl ConfigBuilder {
             return Err(ConfigError::NoGroup);
         }
         // A client that stops at TLS 1.2 cannot use a list of finite-field groups alone (RFC 10015, decision D9).
-        if self.ceiling < ProtocolVersion::Tls13 && self.only_finite_field_groups() {
+        if self.ceiling < ProtocolVersion::Tls13 && self.only_tls13_groups() {
             return Err(ConfigError::NoGroup);
         }
         for (i, &g) in self.groups.iter().enumerate() {
-            if ![X25519, SECP256R1, SECP384R1, SECP521R1].contains(&g)
-                && ffdhe::Group::from_code_point(g).is_none()
-            {
+            if ![X25519, SECP256R1, SECP384R1, SECP521R1].contains(&g) && !tls13_only_group(g) {
                 return Err(ConfigError::UnsupportedGroup(g));
             }
             if self.groups[..i].contains(&g) {
@@ -1017,12 +1027,13 @@ impl Config {
         Some(w.into_vec())
     }
 
-    /// The groups TLS 1.2 may use: the list without the finite-field groups (RFC 10015, decision D9).
+    /// The groups TLS 1.2 may use: the list without the finite-field groups (RFC 10015, decision D9) and without the
+    /// ML-KEM groups, which are defined for TLS 1.3 only.
     fn groups_12(&self) -> impl Iterator<Item = u16> + '_ {
         self.groups
             .iter()
             .copied()
-            .filter(|g| ffdhe::Group::from_code_point(*g).is_none())
+            .filter(|g| !tls13_only_group(*g))
     }
 
     fn tls12_config(&self, session_id: &[u8]) -> tls12::Config {
@@ -1262,6 +1273,12 @@ pub const fn group_name(code: u16) -> Option<&'static str> {
         0x0102 => Some("ffdhe4096"),
         0x0103 => Some("ffdhe6144"),
         0x0104 => Some("ffdhe8192"),
+        0x0200 => Some("MLKEM512"),
+        0x0201 => Some("MLKEM768"),
+        0x0202 => Some("MLKEM1024"),
+        0x11EB => Some("SecP256r1MLKEM768"),
+        0x11EC => Some("X25519MLKEM768"),
+        0x11ED => Some("SecP384r1MLKEM1024"),
         _ => None,
     }
 }
@@ -1551,6 +1568,7 @@ impl<A: Authenticator> Client<A> {
                 GroupSecret::P384(k) => inputs.p384_secret = Some(k),
                 GroupSecret::P521(k) => extra.p521_secret = Some(k),
                 GroupSecret::Ffdhe(g, k) => extra.ffdhe_secrets.push((g, k)),
+                GroupSecret::Kem(g, k) => extra.kem_secrets.push((g, k)),
             }
         }
         Ok((inputs, extra))
@@ -2669,11 +2687,21 @@ impl<S: tls13_server::Signer> Server<S> {
         let has13 = tls13.is_some();
         let engine13 = match tls13 {
             Some(t) => {
-                let inputs = tls13_server::ServerInputs::from_random(&mut *rng, &t.config.groups)?;
+                // ServerInputs holds the three classical groups; ExtraSecrets everything else (P-521, FFDHE, ML-KEM).
+                let classical: Vec<tls13::NamedGroup> = t
+                    .config
+                    .groups
+                    .iter()
+                    .copied()
+                    .filter(|g| [X25519, SECP256R1, SECP384R1].contains(&g.0))
+                    .collect();
+                let inputs = tls13_server::ServerInputs::from_random(&mut *rng, &classical)?;
+                let group_codes: Vec<u16> = t.config.groups.iter().map(|g| g.0).collect();
+                let extra = tls13::ExtraSecrets::from_random(&mut *rng, &group_codes)?;
                 Some(Box::new(tls13_server::Server::new_with_credentials(
                     t.config,
                     inputs,
-                    tls13::ExtraSecrets::default(),
+                    extra,
                     t.credentials,
                 )?))
             }

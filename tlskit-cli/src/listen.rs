@@ -28,6 +28,11 @@ use tlskit_pki::key::PrivateKey;
 use crate::args::{Args, Flag, Spec};
 use crate::certs;
 use crate::common::{csv, groups, suites, timeout_secs, version_range};
+
+/// Groups TLS 1.2 cannot use: the RFC 7919 finite-field groups and the ML-KEM groups.
+fn is_tls13_only_group(g: u16) -> bool {
+    matches!(g, 0x0100..=0x0104 | 0x0200..=0x0202 | 0x11eb..=0x11ed)
+}
 use crate::hello::{Peek, peek_client_hello};
 use crate::json::Json;
 use crate::names;
@@ -84,7 +89,7 @@ pub fn spec() -> Spec {
             Flag {
                 name: "groups",
                 value: Some("a,b"),
-                help: "key exchange groups accepted: x25519, secp256r1, secp384r1, secp521r1, ffdhe2048..ffdhe8192 (the ffdhe groups are TLS 1.3 only); default: x25519, secp256r1, secp384r1",
+                help: "key exchange groups accepted: x25519, secp256r1, secp384r1, secp521r1, ffdhe2048..ffdhe8192, mlkem512, mlkem768, mlkem1024, x25519mlkem768, secp256r1mlkem768, secp384r1mlkem1024 (the ffdhe and ML-KEM groups are TLS 1.3 only and in no default); default: x25519, secp256r1, secp384r1",
             },
             Flag {
                 name: "request-client-cert",
@@ -295,7 +300,7 @@ fn build13(s: &Setup) -> Result<(Server13<Signer13Any>, SeenClient), String> {
         .groups
         .iter()
         .map(|g| g.0)
-        .filter(|g| matches!(g, 0x0019 | 0x0100..=0x0104))
+        .filter(|g| matches!(g, 0x0019 | 0x0100..=0x0104 | 0x0200..=0x0202 | 0x11eb..=0x11ed))
         .collect();
     let plain: Vec<Group13> = cfg
         .groups
@@ -355,12 +360,12 @@ fn build12(s: &Setup) -> Result<(Server12, SeenClient), String> {
         let g12: Vec<Group12> = s
             .groups
             .iter()
-            .filter(|g| !(0x0100..=0x0104).contains(*g))
+            .filter(|g| !is_tls13_only_group(**g))
             .map(|g| Group12(*g))
             .collect();
         if g12.is_empty() {
             return Err(
-                "--groups lists only finite-field groups, which TLS 1.2 may not use (RFC 10015)"
+                "--groups lists only finite-field and ML-KEM groups, which TLS 1.2 may not use (RFC 10015)"
                     .into(),
             );
         }
@@ -438,11 +443,11 @@ fn run_inner(args: &Args, out: &Out) -> Result<i32, (i32, String)> {
     let (floor, ceiling) = version_range(args).map_err(usage)?;
     let groups = groups(args).map_err(usage)?.unwrap_or_default();
     if !groups.is_empty()
-        && groups.iter().all(|g| (0x0100..=0x0104).contains(g))
+        && groups.iter().all(|g| is_tls13_only_group(*g))
         && ceiling < tlskit::tls::ProtocolVersion::Tls13
     {
         return Err(usage(
-            "--groups lists only finite-field groups, which are TLS 1.3 only (RFC 10015): raise --max-version to 1.3"
+            "--groups lists only finite-field and ML-KEM groups, which are TLS 1.3 only (RFC 10015): raise --max-version to 1.3"
                 .into(),
         ));
     }

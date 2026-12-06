@@ -214,3 +214,7 @@ FIPS 204 prints no example, so the evidence is three outside sources. None of th
   see `docs/notes/interop.md` (section "ML-DSA, one-time differential against OpenSSL"). Nothing from that run is checked in; the harness is the test
   `mldsa::openssl_agrees_on_keys_and_signatures_in_both_directions`, a no-op unless `TLSKIT_MLDSA_INTEROP_DIR` names the directory the script of `docs/notes/interop.md` fills.
 * The two Python scripts that subset the vector files, and the shell script of the OpenSSL run, are tools, not oracles: no expected value was computed by Python.
+
+## OpenSSL 3.5.6 as a TLS 1.3 peer for the ML-KEM groups (one time, 2026-12-06, branch `tlsmlkem`)
+
+OpenSSL 3.5.6 (Git for Windows `usr/bin/openssl.exe`) `s_server` and `s_client` as the third-party peer of `tlskit listen` and `tlskit connect` for the six ML-KEM groups, loopback only, not run at test time: `docs/notes/tls-mlkem.md` and `docs/notes/interop.md`. Nothing from OpenSSL is used as an expected value in a test; the tests use the scripted peer of `tests/common/tls13_peer.rs` and the layout written there from RFC 10024 and the draft.
