@@ -763,6 +763,24 @@ const INVENTORY: &[(&str, &str, Class, &str)] = &[
         Class::NoDebug,
         "the keyed inner and outer states",
     ),
+    (
+        "lms.rs",
+        "HssPublicKey",
+        Class::Public,
+        "an HSS public key: the level count, the typecodes, the identifier and the root, which are published",
+    ),
+    (
+        "lms.rs",
+        "LmsPublicKey",
+        Class::Public,
+        "an LMS public key: typecodes, identifier and root, which are published",
+    ),
+    (
+        "lms.rs",
+        "Verifier",
+        Class::Public,
+        "borrows a public key, a signature and the message hash state; verification handles public data only",
+    ),
     ("record.rs", "ContentType", Class::Public, "a code point"),
     (
         "record.rs",

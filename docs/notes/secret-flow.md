@@ -266,6 +266,7 @@ AArch64 application cores).
 | `chacha`, `poly1305` | CT | add, rotate, xor, 32x32 to 64 multiplies (platform); final reduction by a mask behind `black_box` |
 | `sha1`, `sha2`, `Block` | CT | indices are round numbers and lengths; the only tables are `K256`/`K512`, indexed by round number |
 | `sha3` (Keccak-f, the sponge) | CT | the 17 branch sites are loops and `min` over the rate position and the input and output lengths, which are public; the permutation indexes fixed lane positions and the constant tables by round and lane number; read 2026-12-06 with the module, not re-read against disassembly |
+| `lms` verification (`verify`, `verify_lms`, `Verifier`, `verify_lmots`) | VT, public only | handles the public key, the message and the signature only; the 70 branch sites are length checks, loops over the parameter set and the tree path, and the early exits of a refusal; the final root comparison is `ct::eq`; read 2026-12-06 with the module |
 | `hmac`, `hkdf`, `prf` | CT | key and output lengths public; `Hmac::verify` uses `ct::eq` |
 | `mont::Field` | CT | fixed loops, masks behind `black_box`; `pow` branches and indexes on its exponent, always a public modulus-derived constant |
 | `x25519` | CT | fixed 255-step ladder, `cswap` by mask |
@@ -554,6 +555,7 @@ see a new `==` on a secret in an `engine` file.
 | `src/hkdf.rs` | secret | 8 | 0 |
 | `src/hmac.rs` | secret | 1 | 1 |
 | `src/lib.rs` | plan | - | 0 |
+| `src/lms.rs` | public | - | 2 |
 | `src/md5.rs` | secret | 7 | 0 |
 | `src/mont.rs` | secret | 16 | 0 |
 | `src/p256.rs` | secret | 0 | 0 |
