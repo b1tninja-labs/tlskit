@@ -550,7 +550,7 @@ impl ServerInputs {
                 GroupSecret::X25519(k) => inputs.x25519_secret = Some(k),
                 GroupSecret::P256(k) => inputs.p256_secret = Some(k),
                 GroupSecret::P384(k) => inputs.p384_secret = Some(k),
-                GroupSecret::P521(_) | GroupSecret::Ffdhe(..) => {
+                GroupSecret::P521(_) | GroupSecret::Ffdhe(..) | GroupSecret::Kem(..) => {
                     return Err(Error::Invalid(
                         "secp521r1 and the finite-field groups take ExtraSecrets::from_random",
                     ));
@@ -1200,7 +1200,7 @@ impl<S: Signer> ServerHandshake<S> {
             ct::zeroize(&mut s);
             ephemerals.push((NamedGroup::SECP384R1.0, Ephemeral::P384(k?)));
         }
-        ephemerals.extend(extra.into_ephemerals()?);
+        ephemerals.extend(extra.into_ephemerals(true)?);
         Ok(Self {
             random: inputs.random,
             cfg,
@@ -1931,7 +1931,9 @@ impl<S: Signer> ServerHandshake<S> {
                 NamedGroup::X25519 => inputs.x25519_secret.is_some(),
                 NamedGroup::SECP256R1 => inputs.p256_secret.is_some(),
                 NamedGroup::SECP384R1 => inputs.p384_secret.is_some(),
-                NamedGroup(0x0019 | 0x0100..=0x0104) => extra.has(g.0),
+                NamedGroup(0x0019 | 0x0100..=0x0104 | 0x0200..=0x0202 | 0x11EB..=0x11ED) => {
+                    extra.has(g.0)
+                }
                 _ => return Err(Error::Unsupported("group")),
             };
             if !have {
@@ -2652,12 +2654,12 @@ impl<S: Signer> ServerHandshake<S> {
                 .iter()
                 .find(|(g, _)| *g == group.0)
                 .ok_or(alert(Alert::InternalError))?;
-            let shared = eph.agree(client_share)?;
+            let (server_share, shared) = eph.respond(client_share)?;
             exts.u16(ext::KEY_SHARE);
             exts.vec16(|w| {
                 w.u16(group.0);
                 w.vec16(|x| {
-                    x.bytes(&eph.public());
+                    x.bytes(&server_share);
                     Ok(())
                 })
             })?;

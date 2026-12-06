@@ -12,7 +12,7 @@ use tlskit::hash::Hash;
 use tlskit::hkdf;
 use tlskit::hmac::Hmac;
 use tlskit::sha2::{Sha256, Sha384};
-use tlskit::{p256, p384, x25519};
+use tlskit::{mlkem, p256, p384, x25519};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Alg {
@@ -209,6 +209,49 @@ pub enum KeyPair {
     X25519(x25519::SecretKey),
     P256(p256::SecretKey),
     P384(p384::SecretKey),
+    /// An ML-KEM group as the server (pure, or a hybrid with the traditional key): the share depends on the client's, so
+    /// use [`KeyPair::respond`]. The layout is written here from the text of `draft-ietf-tls-mlkem-11` section 4.2 and
+    /// RFC 10024 sections 4.1 to 4.3, not taken from the crate's engine.
+    Kem {
+        group: u16,
+        m: [u8; 32],
+        classical: Option<Box<KeyPair>>,
+    },
+}
+
+/// (ML-KEM parameter set, traditional group, traditional part first) of an ML-KEM group, from RFC 10024 4.1 to 4.3 and
+/// `draft-ietf-tls-mlkem-11` section 4.1.
+pub fn kem_layout(group: u16) -> (mlkem::ParameterSet, Option<u16>, bool) {
+    use mlkem::ParameterSet::{MlKem512, MlKem768, MlKem1024};
+    match group {
+        0x0200 => (MlKem512, None, false),
+        0x0201 => (MlKem768, None, false),
+        0x0202 => (MlKem1024, None, false),
+        0x11EC => (MlKem768, Some(0x001d), false),
+        0x11EB => (MlKem768, Some(0x0017), true),
+        0x11ED => (MlKem1024, Some(0x0018), true),
+        _ => panic!("not an ML-KEM group"),
+    }
+}
+
+/// Joins the traditional and the ML-KEM part in the order of the group.
+pub fn kem_join(group: u16, classical: &[u8], kem: &[u8]) -> Vec<u8> {
+    if kem_layout(group).2 {
+        [classical, kem].concat()
+    } else {
+        [kem, classical].concat()
+    }
+}
+
+/// Splits a client share (`ek_len` = true) or a server share into (traditional part, ML-KEM part).
+pub fn kem_split(group: u16, share: &[u8], kem_len: usize) -> (Vec<u8>, Vec<u8>) {
+    assert!(share.len() >= kem_len);
+    let c = share.len() - kem_len;
+    if kem_layout(group).2 {
+        (share[..c].to_vec(), share[c..].to_vec())
+    } else {
+        (share[kem_len..].to_vec(), share[..kem_len].to_vec())
+    }
 }
 
 impl KeyPair {
@@ -217,6 +260,13 @@ impl KeyPair {
             0x001d => Self::X25519(x25519::SecretKey::from_random_octets([seed; 32])),
             0x0017 => Self::P256(p256::SecretKey::from_random_octets(&[seed; 32]).unwrap()),
             0x0018 => Self::P384(p384::SecretKey::from_random_octets(&[seed; 48]).unwrap()),
+            0x0200..=0x0202 | 0x11EB..=0x11ED => Self::Kem {
+                group,
+                m: [seed ^ 0x5c; 32],
+                classical: kem_layout(group)
+                    .1
+                    .map(|g| Box::new(Self::new(g, seed.wrapping_add(3)))),
+            },
             _ => panic!("group"),
         }
     }
@@ -225,6 +275,31 @@ impl KeyPair {
             Self::X25519(k) => k.public_key().to_vec(),
             Self::P256(k) => k.public_key().to_sec1_uncompressed().to_vec(),
             Self::P384(k) => k.public_key().to_sec1_uncompressed().to_vec(),
+            Self::Kem { .. } => {
+                panic!("an ML-KEM server share depends on the client's: use respond")
+            }
+        }
+    }
+    /// The server's `key_exchange` and the shared secret for the client's share.
+    pub fn respond(&self, client_share: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        let Self::Kem {
+            group,
+            m,
+            classical,
+        } = self
+        else {
+            return (self.public(), self.agree(client_share));
+        };
+        let (set, _, _) = kem_layout(*group);
+        let (cl, ek) = kem_split(*group, client_share, set.encapsulation_key_len());
+        let ek = mlkem::EncapsulationKey::from_bytes(set, &ek).expect("a valid encapsulation key");
+        let (ct, ss) = mlkem::encapsulate_with_message(&ek, m);
+        match classical {
+            None => (ct, ss.as_bytes().to_vec()),
+            Some(k) => (
+                kem_join(*group, &k.public(), &ct),
+                kem_join(*group, &k.agree(&cl), ss.as_bytes()),
+            ),
         }
     }
     pub fn agree(&self, peer: &[u8]) -> Vec<u8> {
@@ -241,6 +316,7 @@ impl KeyPair {
                 let p = p384::PublicKey::from_sec1_uncompressed(peer).unwrap();
                 p384::ecdh(k, &p).unwrap().as_bytes().to_vec()
             }
+            Self::Kem { .. } => panic!("use respond"),
         }
     }
 }
@@ -330,9 +406,8 @@ impl Server {
             .into_iter()
             .find(|(g, _)| *g == self.group)
             .expect("the client offered a share for the group");
-        let _ = share;
         let mut kx = u16be(self.group).to_vec();
-        kx.extend_from_slice(&vec16(&self.key.public()));
+        kx.extend_from_slice(&vec16(&self.key.respond(&share).0));
         ShParams {
             legacy_version: 0x0303,
             random: [0x5a; 32],
@@ -395,7 +470,7 @@ impl Server {
             .into_iter()
             .find(|(g, _)| *g == self.group)
             .expect("share");
-        let z = self.key.agree(&share);
+        let z = self.key.respond(&share).1;
         let a = self.alg;
         let zeros = vec![0u8; a.len()];
         let early = a.extract(&[], &zeros);

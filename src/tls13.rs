@@ -51,6 +51,7 @@
 //! ephemeral secrets, and every ephemeral secret is used at most once.
 #![allow(clippy::doc_markdown)] // protocol message names such as ClientHello are not code
 
+use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -62,6 +63,7 @@ use crate::auth::{
 };
 use crate::ct;
 use crate::error::{Alert, Error, Result};
+use crate::tls13_kem::{KemClient, KemGroup, KemServer};
 pub use crate::tls13_keys::Secret;
 use crate::tls13_keys::{
     HashAlg, Transcript, certificate_verify_content, finished_verify_data, traffic_key_and_iv,
@@ -147,6 +149,18 @@ impl NamedGroup {
     pub const FFDHE6144: Self = Self(0x0103);
     /// `ffdhe8192`.
     pub const FFDHE8192: Self = Self(0x0104);
+    /// `MLKEM512` (`draft-ietf-tls-mlkem`, a work in progress: pure ML-KEM-512).
+    pub const MLKEM512: Self = Self(0x0200);
+    /// `MLKEM768` (`draft-ietf-tls-mlkem`: pure ML-KEM-768).
+    pub const MLKEM768: Self = Self(0x0201);
+    /// `MLKEM1024` (`draft-ietf-tls-mlkem`: pure ML-KEM-1024, the group of the CNSA 2.0 profile).
+    pub const MLKEM1024: Self = Self(0x0202);
+    /// `SecP256r1MLKEM768` (RFC 10024).
+    pub const SECP256R1_MLKEM768: Self = Self(0x11EB);
+    /// `X25519MLKEM768` (RFC 10024).
+    pub const X25519_MLKEM768: Self = Self(0x11EC);
+    /// `SecP384r1MLKEM1024` (RFC 10024).
+    pub const SECP384R1_MLKEM1024: Self = Self(0x11ED);
 }
 
 /// The protection a handshake message is sent under.
@@ -414,9 +428,9 @@ impl ClientInputs {
                 GroupSecret::X25519(k) => inputs.x25519_secret = Some(k),
                 GroupSecret::P256(k) => inputs.p256_secret = Some(k),
                 GroupSecret::P384(k) => inputs.p384_secret = Some(k),
-                GroupSecret::P521(_) | GroupSecret::Ffdhe(..) => {
+                GroupSecret::P521(_) | GroupSecret::Ffdhe(..) | GroupSecret::Kem(..) => {
                     return Err(Error::Invalid(
-                        "secp521r1 and the finite-field groups take ExtraSecrets::from_random",
+                        "secp521r1, the finite-field and the ML-KEM groups take ExtraSecrets::from_random",
                     ));
                 }
             }
@@ -440,6 +454,11 @@ pub struct ExtraSecrets {
     /// One private exponent per finite-field group: [`ffdhe::Group::exponent_len`] octets (the top bit is forced, see
     /// [`ffdhe::SecretKey::from_random_octets`]).
     pub ffdhe_secrets: Vec<(ffdhe::Group, Vec<u8>)>,
+    /// One secret per ML-KEM group (`MLKEM512`, `MLKEM768`, `MLKEM1024` and the three hybrids of RFC 10024): the
+    /// traditional private key of a hybrid (32 octets for X25519 and secp256r1, 48 for secp384r1; it is *not* the
+    /// secret of the same plain group), then 64 octets of ML-KEM seed (`d` then `z`; a server uses the first 32 as the
+    /// encapsulation message `m`). Drawn by [`ExtraSecrets::from_random`].
+    pub kem_secrets: Vec<(u16, Vec<u8>)>,
 }
 
 impl ExtraSecrets {
@@ -453,12 +472,13 @@ impl ExtraSecrets {
         use crate::tls::{GroupSecret, draw_group_secret};
         let mut out = Self::default();
         for &g in groups {
-            if !matches!(g, 0x0019 | 0x0100..=0x0104) {
+            if !matches!(g, 0x0019 | 0x0100..=0x0104) && KemGroup::from_code_point(g).is_none() {
                 continue;
             }
             match draw_group_secret(rng, g)? {
                 GroupSecret::P521(k) => out.p521_secret = Some(k),
                 GroupSecret::Ffdhe(group, k) => out.ffdhe_secrets.push((group, k)),
+                GroupSecret::Kem(g, k) => out.kem_secrets.push((g, k)),
                 _ => {}
             }
         }
@@ -469,12 +489,19 @@ impl ExtraSecrets {
         if group == NamedGroup::SECP521R1.0 {
             return self.p521_secret.is_some();
         }
+        if let Some(kg) = KemGroup::from_code_point(group) {
+            return self
+                .kem_secrets
+                .iter()
+                .any(|(g, s)| *g == group && s.len() == kg.secret_len());
+        }
         ffdhe::Group::from_code_point(group)
             .is_some_and(|g| self.ffdhe_secrets.iter().any(|(h, _)| *h == g))
     }
 
-    /// Moves the secrets into ephemeral keys (the octets are wiped).
-    pub(crate) fn into_ephemerals(mut self) -> Result<Vec<(u16, Ephemeral)>> {
+    /// Moves the secrets into ephemeral keys (the octets are wiped): the client halves of the ML-KEM groups when
+    /// `server` is false, the server halves when it is true.
+    pub(crate) fn into_ephemerals(mut self, server: bool) -> Result<Vec<(u16, Ephemeral)>> {
         let mut out = Vec::new();
         if let Some(mut s) = self.p521_secret.take() {
             let k = p521::SecretKey::from_random_octets(&s);
@@ -485,6 +512,18 @@ impl ExtraSecrets {
             let k = ffdhe::SecretKey::from_random_octets(g, &s);
             ct::zeroize(&mut s);
             out.push((g.code_point(), Ephemeral::Ffdhe(k?)));
+        }
+        for (g, mut s) in core::mem::take(&mut self.kem_secrets) {
+            let kg = KemGroup::from_code_point(g).ok_or(Error::Invalid("ML-KEM group"));
+            let e = kg.and_then(|kg| {
+                if server {
+                    KemServer::new(kg, &s).map(|k| Ephemeral::KemServer(Box::new(k)))
+                } else {
+                    KemClient::new(kg, &s).map(|k| Ephemeral::KemClient(Box::new(k)))
+                }
+            });
+            ct::zeroize(&mut s);
+            out.push((g, e?));
         }
         Ok(out)
     }
@@ -502,6 +541,9 @@ impl Drop for ExtraSecrets {
             ct::zeroize(s);
         }
         for (_, s) in &mut self.ffdhe_secrets {
+            ct::zeroize(s);
+        }
+        for (_, s) in &mut self.kem_secrets {
             ct::zeroize(s);
         }
     }
@@ -680,6 +722,10 @@ pub(crate) enum Ephemeral {
     P384(p384::SecretKey),
     P521(p521::SecretKey),
     Ffdhe(ffdhe::SecretKey),
+    /// An ML-KEM group as a client: the share is the encapsulation key, the server's share is a ciphertext.
+    KemClient(Box<KemClient>),
+    /// An ML-KEM group as a server: [`Ephemeral::respond`] answers the client's encapsulation key.
+    KemServer(Box<KemServer>),
 }
 
 impl Ephemeral {
@@ -690,6 +736,21 @@ impl Ephemeral {
             Self::P384(k) => k.public_key().to_sec1_uncompressed().to_vec(),
             Self::P521(k) => k.public_key().to_sec1_uncompressed().to_vec(),
             Self::Ffdhe(k) => k.public_key().as_bytes().to_vec(),
+            Self::KemClient(k) => k.public(),
+            // A server half has no share of its own before it has seen the client's: use `respond`.
+            Self::KemServer(_) => Vec::new(),
+        }
+    }
+
+    /// The server's side of the exchange: the `key_exchange` to send and the shared secret, for the client's share.
+    pub(crate) fn respond(&self, client_share: &[u8]) -> Result<(Vec<u8>, Secret)> {
+        match self {
+            Self::KemServer(k) => k.respond(client_share),
+            Self::KemClient(_) => Err(Error::Alert(Alert::InternalError)),
+            _ => {
+                let secret = self.agree(client_share)?;
+                Ok((self.public(), secret))
+            }
         }
     }
 
@@ -723,6 +784,8 @@ impl Ephemeral {
                 let z = ffdhe::agree(k, &peer).map_err(|_| bad)?;
                 Ok(Secret::from_slice(z.as_bytes()))
             }
+            Self::KemClient(k) => k.agree(share),
+            Self::KemServer(_) => Err(Error::Alert(Alert::InternalError)),
         }
     }
 }
@@ -1128,7 +1191,7 @@ impl<A: Authenticator> Handshake<A> {
             ct::zeroize(&mut s);
             ephemerals.push((NamedGroup::SECP384R1.0, Ephemeral::P384(k?)));
         }
-        ephemerals.extend(extra.into_ephemerals()?);
+        ephemerals.extend(extra.into_ephemerals(false)?);
         let mut h = Self {
             random: inputs.random,
             session_id: core::mem::take(&mut inputs.legacy_session_id),
@@ -1403,7 +1466,9 @@ impl<A: Authenticator> Handshake<A> {
                 NamedGroup::X25519 => inputs.x25519_secret.is_some(),
                 NamedGroup::SECP256R1 => inputs.p256_secret.is_some(),
                 NamedGroup::SECP384R1 => inputs.p384_secret.is_some(),
-                NamedGroup(0x0019 | 0x0100..=0x0104) => extra.has(g.0),
+                NamedGroup(0x0019 | 0x0100..=0x0104 | 0x0200..=0x0202 | 0x11EB..=0x11ED) => {
+                    extra.has(g.0)
+                }
                 _ => return Err(Error::Unsupported("key share group")),
             };
             if !have {

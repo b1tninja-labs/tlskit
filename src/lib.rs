@@ -117,6 +117,7 @@ pub mod tls12_server;
 pub mod tls12_server_resume;
 pub mod tls13;
 mod tls13_client;
+mod tls13_kem;
 mod tls13_keys;
 mod tls13_msg;
 mod tls13_resume;
