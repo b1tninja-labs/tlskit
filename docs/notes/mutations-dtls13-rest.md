@@ -89,3 +89,19 @@ never produces the failing case and no scripted server with early data exists; t
 Survivors (documented): the replay of the datagrams held before the version is known (it is needed only when the first answer is a fragmented ServerHello, which a
 lost datagram recovers from by retransmission anyway), and the `tls13_capable` flag that turns on the downgrade sentinel check of the adopted DTLS 1.2 engine (no
 peer that sends the sentinel exists in the test set).
+
+## 6. The return routability check
+
+| Mutant | Killed by |
+|---|---|
+| the answer echoes another cookie | `dtls13::a_scripted_peer_checks_the_return_routability_messages`, `dtls13::return_routability_check_of_rfc_9853` |
+| the preferred path answers `path_drop` | same |
+| the cookie of an answer is not compared | `dtls13::return_routability_check_of_rfc_9853` |
+| an unknown message type is an error | `dtls13::a_scripted_peer_checks_the_return_routability_messages` |
+| a known message of the wrong length is accepted | same |
+| the timer fires one tick late | `dtls13::return_routability_check_of_rfc_9853` |
+| a basic challenge goes on the current path / an enhanced one on the probe queue | same |
+| a server answers `rrc` without a negotiated CID, or unasked | same |
+| a client offers `rrc` without `connection_id` | same |
+| a `path_drop` validates a basic check | same |
+| a plaintext record of type 27 is written | `dtls13::a_scripted_peer_checks_the_return_routability_messages` |

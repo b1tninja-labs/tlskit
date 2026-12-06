@@ -13,6 +13,7 @@
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
+use crate::ct;
 use crate::dtls_frag::Message;
 use crate::dtls13_flight::{Kind, Link, Rx};
 use crate::error::{Alert, Error, Result};
@@ -44,6 +45,14 @@ pub(crate) const HT_REQUEST_CONNECTION_ID: u8 = 9;
 pub(crate) const HT_NEW_CONNECTION_ID: u8 = 10;
 /// The `connection_id` extension (RFC 9146 section 3).
 pub(crate) const EXT_CONNECTION_ID: u16 = 54;
+/// The `rrc` extension (RFC 9853 section 3).
+pub(crate) const EXT_RRC: u16 = 61;
+/// How long a return routability check waits for its answer when nothing says better (RFC 9853 section 5.5: 1 second).
+pub(crate) const RRC_DEFAULT_TIMER_MS: u64 = 1000;
+/// `rrc_msg_type` values (RFC 9853 section 4).
+const RRC_PATH_CHALLENGE: u8 = 0;
+const RRC_PATH_RESPONSE: u8 = 1;
+const RRC_PATH_DROP: u8 = 2;
 /// How many `RequestConnectionId` messages one association answers before it ends with `too_many_cids_requested`
 /// (RFC 9147 section 9 paragraph 9: a MAY; the number is this crate's).
 pub(crate) const MAX_CID_REQUESTS: u32 = 16;
@@ -266,6 +275,23 @@ impl core::fmt::Debug for SessionTicket {
     }
 }
 
+/// How a return routability check this side started ended (RFC 9853 section 5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PathOutcome {
+    /// A basic check (section 5.1): the `path_response` with our cookie arrived. The caller may bind the new address, if
+    /// the answer came from it.
+    Validated,
+    /// An enhanced check (section 5.2): the peer answered `path_response` on the old path, which is still the preferred
+    /// one: keep it, the address binding does not change.
+    KeepOldPath,
+    /// An enhanced check: the peer answered `path_drop`, the old path is no longer preferred. The caller starts a basic
+    /// check on the new address (section 5.2 paragraph 4).
+    OldPathDropped,
+    /// No answer within the timer (section 5.5): the address binding is not updated; after an enhanced check the caller
+    /// starts a basic one (section 5.2 paragraph 5).
+    TimedOut,
+}
+
 /// What a DTLS 1.3 engine reports to the caller.
 #[derive(PartialEq, Eq)]
 pub enum Event {
@@ -296,6 +322,8 @@ pub enum Event {
         /// The number of connection IDs wanted.
         num_cids: u8,
     },
+    /// A return routability check ended (RFC 9853 section 5): see [`PathOutcome`].
+    PathValidation(PathOutcome),
     /// One 0-RTT application data record (epoch 1) the server accepted: it can be replayed by an attacker unless the
     /// replay defence of [`crate::dtls13_psk::ServerPsk::early_data`] holds, and it arrives before the handshake is
     /// complete (RFC 9147 section 5.6, RFC 9846 section 8 and appendix F.5).
@@ -325,6 +353,7 @@ impl core::fmt::Debug for Event {
             Self::HandshakeComplete => f.write_str("HandshakeComplete"),
             Self::ApplicationData(d) => write!(f, "ApplicationData({} octets)", d.len()),
             Self::EarlyData(d) => write!(f, "EarlyData({} octets)", d.len()),
+            Self::PathValidation(o) => f.debug_tuple("PathValidation").field(o).finish(),
             Self::NewConnectionIds { cids, immediate } => f
                 .debug_struct("NewConnectionIds")
                 .field("count", &cids.len())
@@ -490,6 +519,7 @@ pub(crate) fn alpn_list(data: &[u8]) -> Result<Vec<&[u8]>> {
 }
 
 /// A ServerHello body (RFC 9147 section 5.4): `legacy_version` {254,253}, an empty `legacy_session_id_echo`.
+#[allow(clippy::too_many_arguments)] // one parameter per ServerHello field this crate can send
 pub(crate) fn server_hello_body(
     random: &[u8; 32],
     suite: u16,
@@ -498,6 +528,7 @@ pub(crate) fn server_hello_body(
     cookie: Option<&[u8]>,
     psk: Option<u16>,
     cid: Option<&[u8]>,
+    rrc: bool,
 ) -> Result<Vec<u8>> {
     let mut w = Writer::new();
     w.u16(LEGACY_VERSION);
@@ -546,6 +577,9 @@ pub(crate) fn server_hello_body(
                     Ok(())
                 })
             })?;
+        }
+        if rrc {
+            put_ext(w, EXT_RRC, |_| Ok(()))?;
         }
         Ok(())
     })?;
@@ -635,6 +669,8 @@ pub(crate) struct Conn {
     pub(crate) base_transcript: Option<crate::tls13_keys::Transcript>,
     /// A client that offered `post_handshake_auth`: what it answers a request with.
     pub(crate) pha_client: Option<crate::dtls13_auth::PhaClient>,
+    /// The return routability check (RFC 9853), when both sides exchanged `rrc` (and so `connection_id`).
+    pub(crate) rrc: Option<RrcState>,
     /// The negotiated Connection ID state (RFC 9146, RFC 9147 section 9), when `connection_id` was exchanged.
     pub(crate) cid: Option<CidState>,
     /// A server that asks for client certificates: the requests it has made and the responses under way.
@@ -653,6 +689,25 @@ pub(crate) struct CidState {
     request_unfulfilled: bool,
     /// `RequestConnectionId` messages received.
     requests_seen: u32,
+}
+
+/// Return routability check state (RFC 9853) once `rrc` was negotiated.
+pub(crate) struct RrcState {
+    /// The check this side started and has not seen answered.
+    challenge: Option<Challenge>,
+    /// Datagrams for the NEW address (the basic check's `path_challenge`).
+    pub(crate) probe_out: VecDeque<Vec<u8>>,
+    /// Datagrams that go back to the source address of the datagram that elicited them (`path_response`, `path_drop`).
+    pub(crate) reply_out: VecDeque<Vec<u8>>,
+    /// Whether the path a `path_challenge` arrives on is the preferred one (section 5.2): `path_response`, else `path_drop`.
+    pub(crate) prefer_current: bool,
+    pub(crate) timer_ms: u64,
+}
+
+struct Challenge {
+    cookie: [u8; 8],
+    enhanced: bool,
+    deadline: u64,
 }
 
 /// What turns a received `NewSessionTicket` into a [`Ticket13`].
@@ -698,6 +753,7 @@ impl Conn {
             ticket_ctx: None,
             tickets: Vec::new(),
             early_budget: None,
+            rrc: None,
             cid: None,
             base_transcript: None,
             pha_client: None,
@@ -848,6 +904,12 @@ impl Conn {
                 }
                 Ok(None)
             }
+            Rx::Rrc { data } => {
+                if self.phase == Phase::Established {
+                    self.on_rrc(&data)?;
+                }
+                Ok(None)
+            }
             Rx::Alert {
                 data,
                 protected,
@@ -924,6 +986,126 @@ impl Conn {
         self.link.clear();
         self.events.push_back(Event::Alert(a));
         self.peer_alert = Some(a);
+    }
+
+    /// `rrc` was exchanged: the check is available (RFC 9853 section 3).
+    pub(crate) fn enable_rrc(&mut self, timer_ms: u64) {
+        self.rrc = Some(RrcState {
+            challenge: None,
+            probe_out: VecDeque::new(),
+            reply_out: VecDeque::new(),
+            prefer_current: true,
+            timer_ms,
+        });
+    }
+
+    /// Starts a return routability check with `cookie`, fresh random octets (RFC 9853 section 4 paragraph 3 and section 8
+    /// paragraph 2). A basic check's `path_challenge` waits in `probe_out` for the new address, an enhanced one's goes out
+    /// on the current path with everything else.
+    ///
+    /// # Errors
+    ///
+    /// `Error::Invalid` when `rrc` was not negotiated, the handshake is not complete or a check is already under way (the
+    /// algorithms do not nest, section 5 paragraph 5).
+    pub(crate) fn rrc_begin(&mut self, now: u64, cookie: [u8; 8], enhanced: bool) -> Result<()> {
+        if self.phase != Phase::Established {
+            return Err(Error::Invalid("the handshake is not complete"));
+        }
+        let Some(r) = self.rrc.as_mut() else {
+            return Err(Error::Invalid("rrc was not negotiated"));
+        };
+        if r.challenge.is_some() {
+            return Err(Error::Invalid("a return routability check is under way"));
+        }
+        let mut m = alloc::vec![RRC_PATH_CHALLENGE];
+        m.extend_from_slice(&cookie);
+        let dg = self.link.seal_rrc(&m)?;
+        let deadline = now.saturating_add(r.timer_ms);
+        r.challenge = Some(Challenge {
+            cookie,
+            enhanced,
+            deadline,
+        });
+        if enhanced {
+            self.link.push_out(dg);
+        } else {
+            r.probe_out.push_back(dg);
+        }
+        Ok(())
+    }
+
+    /// The time the check in progress gives up, if one is.
+    pub(crate) fn rrc_deadline(&self) -> Option<u64> {
+        self.rrc.as_ref()?.challenge.as_ref().map(|c| c.deadline)
+    }
+
+    /// Ends a check whose timer ran out (RFC 9853 section 5.1 step 5, 5.2 step 5).
+    pub(crate) fn rrc_timeout(&mut self, now: u64) {
+        let Some(r) = self.rrc.as_mut() else {
+            return;
+        };
+        if r.challenge.as_ref().is_some_and(|c| now >= c.deadline) {
+            r.challenge = None;
+            self.events
+                .push_back(Event::PathValidation(PathOutcome::TimedOut));
+        }
+    }
+
+    /// One `return_routability_check` message (RFC 9853 section 4): the three types are understood, an unknown type is
+    /// ignored (paragraph 6), a known one of the wrong length is `decode_error`, and a record is ignored when `rrc` was not
+    /// negotiated ("MUST NOT use RRC unless both sides exchanged `rrc`", section 3).
+    fn on_rrc(&mut self, data: &[u8]) -> Result<()> {
+        let Some(r) = self.rrc.as_mut() else {
+            return Ok(());
+        };
+        let Some((&typ, rest)) = data.split_first() else {
+            return Err(Error::Alert(Alert::DecodeError));
+        };
+        if !matches!(typ, RRC_PATH_CHALLENGE | RRC_PATH_RESPONSE | RRC_PATH_DROP) {
+            return Ok(());
+        }
+        let cookie: [u8; 8] = rest
+            .try_into()
+            .map_err(|_| Error::Alert(Alert::DecodeError))?;
+        #[allow(clippy::single_match_else)]
+        // the two arms are the two roles: responder and initiator
+        match typ {
+            RRC_PATH_CHALLENGE => {
+                // Exactly one answer, at once, to the address the challenge came from (section 5.4).
+                let answer = if r.prefer_current {
+                    RRC_PATH_RESPONSE
+                } else {
+                    RRC_PATH_DROP
+                };
+                let mut m = alloc::vec![answer];
+                m.extend_from_slice(&cookie);
+                let dg = self.link.seal_rrc(&m)?;
+                if let Some(r) = self.rrc.as_mut() {
+                    r.reply_out.push_back(dg);
+                }
+            }
+            _ => {
+                // An answer: valid only when it carries the cookie of the check under way (section 5.4).
+                let Some((expected, enhanced)) =
+                    r.challenge.as_ref().map(|c| (c.cookie, c.enhanced))
+                else {
+                    return Ok(());
+                };
+                if !ct::eq(&expected, &cookie) {
+                    return Ok(());
+                }
+                let outcome = match (typ, enhanced) {
+                    (RRC_PATH_RESPONSE, false) => PathOutcome::Validated,
+                    (RRC_PATH_RESPONSE, true) => PathOutcome::KeepOldPath,
+                    (_, true) => PathOutcome::OldPathDropped,
+                    // A path_drop answers an enhanced check only: to a basic one it is not valid and is discarded.
+                    (_, false) => return Ok(()),
+                };
+                r.challenge = None;
+                self.events.push_back(Event::PathValidation(outcome));
+            }
+        }
+        Ok(())
     }
 
     /// Applies the negotiated connection IDs (RFC 9146 section 3): `own` is what this side receives with, `peer` what it

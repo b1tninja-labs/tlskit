@@ -204,3 +204,32 @@ DTLS 1.2 itself is RFC 6347 (obsoleted by RFC 9147, which restates no DTLS 1.2 t
 * The client's `Authenticator` and client credentials go to whichever engine runs.
 * A DTLS 1.3 HelloRetryRequest from a server that also speaks DTLS 1.2 is handled by the DTLS 1.3 client; the dual ClientHello is rebuilt with the cookie extension.
 * Events are unified (`dtls_dual::Event`, with `Dtls13(..)` for the DTLS 1.3 only ones).
+
+## 6. The return routability check (RFC 9853)
+
+### Sources read (through `primarysource`, 2026-12-06)
+
+| Source | Cite line | What |
+|---|---|---|
+| RFC 9853 (PROPOSED STANDARD, 2026-03, current, no errata; updates RFC 9146 and RFC 9147) sections 2 to 5 | RFC 9853 lines 131-410 | the `rrc` extension (61, empty; offered with `connection_id`; the server must not answer without it), the content type `return_routability_check` (27), `path_challenge`, `path_response`, `path_drop` with an 8-octet cookie, authenticated and encrypted; the basic and enhanced checks; requirements for the challenger and the responder; timer T |
+| section 6 | RFC 9853 lines 410-511 | the examples (extension negotiation in the handshake; the server's basic check after the client's address changed) |
+| section 8 (up to 8.1.2) | RFC 9853 lines 544-660 | cookies must be fresh random values; the amplification and off-path forwarding attacks the check defends against |
+
+Not read: section 7 (operational considerations), 8.1.2.1 to the end, 9 (privacy), 10 (IANA).
+
+### Design
+
+`rrc` is negotiated in the handshake beside `connection_id` (`Config::rrc` on both engines; a client that sets it without a CID is refused, a server answers only when
+the client offered both and the server negotiated a CID). `Client::begin_path_validation` / `Server::begin_path_validation` start a check with eight fresh random octets:
+a basic check's `path_challenge` goes to a separate queue (`poll_path_probe`), for the **new** address, an enhanced check's goes out on the current path. A
+`path_challenge` is answered with exactly one `path_response` (or `path_drop` when `set_current_path_preferred(false)`), queued for the **source address of the datagram
+that carried it** (`poll_path_response`). An answer with the cookie of the check under way ends it as `Event::PathValidation(Validated | KeepOldPath |
+OldPathDropped)`; a wrong cookie is discarded silently; the timer (`rrc_timer_ms`, one second by default) ends it as `TimedOut`. After `OldPathDropped` or an
+enhanced `TimedOut` the caller starts a basic check (section 5.2 paragraph 4 and 5). Unknown message types are ignored; a known type of the wrong length is
+`decode_error`; a record is ignored when `rrc` was not negotiated. The record is protected like any other (content type 27 inside the encryption, never plaintext).
+
+### Limits (the caller's side of the rules)
+
+The engines see no addresses. The caller notices a record with a known CID from another source address, calls `begin_path_validation`, sends the probe to the new
+address, binds the new address only on `Validated` (and only when the response came from it), and keeps data sent to an unvalidated address within three times
+what it received from there (section 5 paragraph 1). Cookie pacing and repetition (section 5.3, MAY) are not built: one challenge per check.

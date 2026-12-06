@@ -139,6 +139,8 @@ pub(crate) enum Rx {
     Handshake { msg: Message, epoch: u64 },
     /// One application data record, with the epoch it was protected in (1 is early data).
     Data { data: Vec<u8>, epoch: u64 },
+    /// A `return_routability_check` record (RFC 9853), protected.
+    Rrc { data: Vec<u8> },
     /// An alert record. `protected` is false for a plaintext (unauthenticated) one.
     Alert {
         data: Vec<u8>,
@@ -705,6 +707,25 @@ impl Link {
         self.send_app_in(self.active_tx, data)
     }
 
+    /// Seals `data` as a `return_routability_check` record in the active epoch and returns the datagram without queueing
+    /// it (the engine decides which path it goes to).
+    pub(crate) fn seal_rrc(&mut self, data: &[u8]) -> Result<Vec<u8>> {
+        let mut dg = Datagram::new();
+        self.tx.write(
+            self.active_tx,
+            ContentType13::ReturnRoutabilityCheck,
+            data,
+            SealOptions::default(),
+            &mut dg,
+        )?;
+        Ok(dg.into_vec())
+    }
+
+    /// Queues a datagram for the current path.
+    pub(crate) fn push_out(&mut self, d: Vec<u8>) {
+        self.out.push_back(d);
+    }
+
     /// Seals application data in `epoch` (1 for early data) as one record in one datagram.
     pub(crate) fn send_app_in(&mut self, epoch: u64, data: &[u8]) -> Result<()> {
         if data.len() + PROTECTED_OVERHEAD > self.pmtu {
@@ -778,6 +799,11 @@ impl Link {
                     self.dg_disruption |= disruption;
                 }
                 ContentType13::Ack => self.on_ack(now, &rec)?,
+                ContentType13::ReturnRoutabilityCheck => {
+                    if rec.protected {
+                        got.items.push(Rx::Rrc { data: rec.data });
+                    }
+                }
                 ContentType13::ApplicationData => {
                     if rec.protected {
                         got.items.push(Rx::Data {

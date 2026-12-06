@@ -26,11 +26,11 @@ summarises it; if they disagree, the matrix is right.
   deadline, over its parts `dtls_frag` (handshake framing and reassembly), `dtls_cookie` (the cookie exchange) and
   `dtls_timer` (the retransmission state machine, clock-free). AEAD ECDHE suites only; no resumption.
 - DTLS 1.3 (RFC 9147): the record layer (`dtls13`) and the handshake engines `dtls13_client` (client) and `dtls13_server` (test peer): the 1-RTT handshake, the stateless cookie exchange through a HelloRetryRequest, flights with `ACK`s and
-  selective retransmission, `KeyUpdate`, `NewSessionTicket` delivery, alerts and path-MTU back-off, and (`dtls13_psk`, opt-in) PSKs, resumption from tickets and 0-RTT early data. No third-party DTLS 1.3 peer exists in the dev set (OpenSSL 3.5 has none); the evidence is the crate's own roles under loss, scripted peers with an
+  selective retransmission, `KeyUpdate`, `NewSessionTicket` delivery, alerts and path-MTU back-off, and, each opt-in, PSKs, resumption from tickets and 0-RTT early data (`dtls13_psk`), client certificates and post-handshake authentication, Connection IDs (RFC 9146) and the return routability check (RFC 9853), a caller-side association table (`dtls13_assoc`) and a dual-stack 1.2/1.3 client and server (`dtls_dual`). No third-party DTLS 1.3 peer exists in the dev set (OpenSSL 3.5 has none); the evidence is the crate's own roles under loss, scripted peers with an
   independent key schedule and hostile-datagram sweeps (`docs/notes/dtls13-handshake.md`).
 **Backlog** (the `[open]` rows of `ROADMAP.md`; the 28 open when this was written)
 
-- DTLS 1.3 beyond the handshake engines: Connection IDs (RFC 9146), the return routability check (RFC 9853), client certificates.
+- DTLS 1.3 still open: the DTLS 1.2 Connection ID record format (RFC 9146 sections 4 and 5), the peer address update rule of RFC 9146 section 6 (the caller's), the loss shortcut and idle timer reset of RFC 9147 section 5.8, the keying material exporter.
 - DTLS 1.2 refinements: Connection ID (RFC 9146), path-MTU back-off on the server, a caller-side association table.
 - Extensions: raw public keys, `signature_algorithms_cert`, certificate status (`status_request`), `max_fragment_length`.
 - Servers: a combined TLS 1.3 and TLS 1.2 server, TLS 1.2 client authentication (both roles, rows still open), a server that requires `server_name`.

@@ -499,3 +499,6 @@ sections 7 to 9. `docs/notes/dtls13-rest.md` section 5.
 
 DTLS dual-stack client and server (branch `dtls13rest`, 2026-12-06): RFC 9147 section 5.2 paragraphs 4 to 8 (RFC 9147 lines 1182-1237) and section 5.3 (1238-1312), read through
 `rfc_read`; DTLS 1.2 is RFC 6347 (obsolete by RFC 9147, which restates none of it: the DTLS 1.2 engines' own notes are relied on). `docs/notes/dtls13-rest.md` section 3.
+
+DTLS 1.3 return routability check (branch `dtls13rest`, 2026-12-06): RFC 9853 (PROPOSED STANDARD, 2026-03, current, no errata, updates RFC 9146 and RFC 9147) sections 2 to 5 (RFC 9853 lines 131-410),
+section 6 (410-511) and section 8 up to 8.1.2 (544-660), through `rfc_info`, `rfc_errata` and `rfc_read`. Not read: sections 7, 8.1.2.1 onward, 9, 10. `docs/notes/dtls13-rest.md` section 6.

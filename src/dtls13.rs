@@ -64,6 +64,8 @@ pub enum ContentType13 {
     ApplicationData,
     /// `ack` (26).
     Ack,
+    /// `return_routability_check` (27, RFC 9853 section 4), protected records only.
+    ReturnRoutabilityCheck,
 }
 
 impl ContentType13 {
@@ -76,6 +78,7 @@ impl ContentType13 {
             22 => Some(Self::Handshake),
             23 => Some(Self::ApplicationData),
             26 => Some(Self::Ack),
+            27 => Some(Self::ReturnRoutabilityCheck),
             _ => None,
         }
     }
@@ -88,6 +91,7 @@ impl ContentType13 {
             Self::Handshake => 22,
             Self::ApplicationData => 23,
             Self::Ack => 26,
+            Self::ReturnRoutabilityCheck => 27,
         }
     }
 }
@@ -591,8 +595,11 @@ impl Dtls13Sender {
         out: &mut Datagram,
     ) -> Result<()> {
         out.open_for_append()?;
-        if content_type == ContentType13::ApplicationData {
-            return Err(Error::Invalid("application data is never plaintext"));
+        if matches!(
+            content_type,
+            ContentType13::ApplicationData | ContentType13::ReturnRoutabilityCheck
+        ) {
+            return Err(Error::Invalid("this content type is never plaintext"));
         }
         if data.is_empty() && content_type != ContentType13::Ack {
             return Err(Error::Invalid("empty handshake or alert fragment"));

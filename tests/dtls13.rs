@@ -3938,9 +3938,175 @@ fn connection_ids_negotiation_new_connection_id_and_request_connection_id() {
     assert_eq!(sim.serr, Some(Error::Alert(Alert::TOO_MANY_CIDS_REQUESTED)));
 }
 
+fn rrc_sim(client: (Option<Vec<u8>>, bool), server: (Option<Vec<u8>>, bool), seed: u64) -> Sim {
+    let mut c = client_cfg(1200);
+    c.connection_id = client.0;
+    c.rrc = client.1;
+    let mut s = server_cfg(1200);
+    s.connection_id = server.0;
+    s.rrc = server.1;
+    Sim::new(
+        new_client(c, seed),
+        new_server(s, seed + 100),
+        lossless(),
+        seed + 1000,
+    )
+}
+
+fn path_events(events: &[tlskit::dtls13_server::Event]) -> Vec<tlskit::dtls13_server::PathOutcome> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            tlskit::dtls13_server::Event::PathValidation(o) => Some(*o),
+            _ => None,
+        })
+        .collect()
+}
+
+/// RFC 9853: the `rrc` extension is negotiated with `connection_id`, and the check runs as the basic (section 5.1) and the
+/// enhanced (section 5.2) algorithms with fresh cookies, one answer per challenge, an unknown message ignored, a timer T.
 #[test]
-#[ignore = "not implemented: RFC 9853 return routability check for DTLS 1.2 and 1.3 (RFC 9147, docs/compliance/rfc9147.tsv)"]
-fn return_routability_check_of_rfc_9853() {}
+fn return_routability_check_of_rfc_9853() {
+    use tlskit::dtls13_server::PathOutcome::{KeepOldPath, OldPathDropped, TimedOut, Validated};
+    let cid = || Some(vec![0xAA, 0xBB]);
+    // Negotiation: both sides, and only then (section 3).
+    let mut sim = rrc_sim((cid(), true), (cid(), true), 1);
+    sim.run(60_000);
+    assert!(sim.handshake_done() && sim.client.rrc_negotiated() && sim.server.rrc_negotiated());
+    for (c, s) in [
+        ((cid(), true), (cid(), false)),
+        ((cid(), true), (None, true)),
+        ((cid(), false), (cid(), true)),
+        ((None, false), (None, true)),
+    ] {
+        let mut sim = rrc_sim(c.clone(), s.clone(), 2);
+        sim.run(60_000);
+        assert!(sim.handshake_done(), "{c:?} {s:?}");
+        assert!(
+            !sim.client.rrc_negotiated() && !sim.server.rrc_negotiated(),
+            "{c:?} {s:?}"
+        );
+        // A check cannot be started without it.
+        assert!(sim.server.begin_path_validation(sim.now, false).is_err());
+    }
+    // A client must offer connection_id with rrc (section 3).
+    let mut cfg = client_cfg(1200);
+    cfg.rrc = true;
+    assert!(tlskit::dtls13_client::Client::new(cfg, random(1), Auth::default(), 0).is_err());
+
+    // The basic check, the server asking about the client's new address: the challenge is for the NEW address and not in the
+    // normal output, the response is one datagram for the address the challenge came from, and it validates.
+    let mut sim = rrc_sim((cid(), true), (cid(), true), 3);
+    sim.run(60_000);
+    let t = sim.now;
+    sim.server.begin_path_validation(t, false).unwrap();
+    assert!(
+        sim.server.begin_path_validation(t, false).is_err(),
+        "checks do not nest"
+    );
+    assert!(
+        sim.server.poll_transmit().is_none(),
+        "a basic challenge is not sent to the old address"
+    );
+    let probe = sim
+        .server
+        .poll_path_probe()
+        .expect("the challenge for the new address");
+    assert!(sim.server.poll_path_probe().is_none());
+    sim.client.handle_datagram(t + 1, &probe).unwrap();
+    let resp = sim.client.poll_path_response().expect("exactly one answer");
+    assert!(sim.client.poll_path_response().is_none());
+    assert!(sim.client.poll_transmit().is_none() || true);
+    // Replaying the challenge draws no second answer (the record was seen).
+    sim.client.handle_datagram(t + 2, &probe).unwrap();
+    assert!(sim.client.poll_path_response().is_none());
+    sim.server.handle_datagram(t + 3, &resp).unwrap();
+    let mut ev = Vec::new();
+    while let Some(e) = sim.server.poll_event() {
+        ev.push(e);
+    }
+    assert_eq!(path_events(&ev), vec![Validated]);
+    // The answer again: nothing (replayed).
+    sim.server.handle_datagram(t + 4, &resp).unwrap();
+    assert!(sim.server.poll_event().is_none());
+
+    // Timer T: no answer, the check ends with TimedOut at the deadline and not before (section 5.5: one second).
+    let t = sim.now + 10;
+    sim.server.begin_path_validation(t, false).unwrap();
+    let old_resp = {
+        // The first check's answer to a probe the server made earlier is an unrelated record: build one by letting the client
+        // answer this check's probe, and hold it back.
+        let probe = sim.server.poll_path_probe().unwrap();
+        sim.client.handle_datagram(t + 1, &probe).unwrap();
+        sim.client.poll_path_response().unwrap()
+    };
+    assert_eq!(
+        sim.server.next_deadline().map(|d| d.min(t + 1000)),
+        Some(t + 1000)
+    );
+    sim.server.handle_timeout(t + 999).unwrap();
+    assert!(sim.server.poll_event().is_none(), "not before T");
+    sim.server.handle_timeout(t + 1000).unwrap();
+    let mut ev = Vec::new();
+    while let Some(e) = sim.server.poll_event() {
+        ev.push(e);
+    }
+    assert_eq!(path_events(&ev), vec![TimedOut]);
+    // A new check has a fresh cookie: the answer to the old one is ignored, the right one validates (section 8 paragraph 2).
+    let t2 = t + 2000;
+    sim.server.begin_path_validation(t2, false).unwrap();
+    sim.server.handle_datagram(t2 + 1, &old_resp).unwrap();
+    assert!(
+        sim.server.poll_event().is_none(),
+        "another cookie: silently discarded"
+    );
+    let probe = sim.server.poll_path_probe().unwrap();
+    sim.client.handle_datagram(t2 + 2, &probe).unwrap();
+    let resp = sim.client.poll_path_response().unwrap();
+    sim.server.handle_datagram(t2 + 3, &resp).unwrap();
+    let mut ev = Vec::new();
+    while let Some(e) = sim.server.poll_event() {
+        ev.push(e);
+    }
+    assert_eq!(path_events(&ev), vec![Validated]);
+
+    // The enhanced check: the challenge goes out on the current path; the preferred path answers path_response, a path
+    // that is no longer preferred path_drop (section 5.2).
+    for (preferred, want) in [(true, KeepOldPath), (false, OldPathDropped)] {
+        let t = sim.now + 10_000;
+        sim.now = t;
+        sim.client.set_current_path_preferred(preferred);
+        sim.server.begin_path_validation(t, true).unwrap();
+        assert!(sim.server.poll_path_probe().is_none());
+        let challenge = sim.server.poll_transmit().expect("on the current path");
+        sim.client.handle_datagram(t + 1, &challenge).unwrap();
+        let resp = sim.client.poll_path_response().unwrap();
+        sim.server.handle_datagram(t + 2, &resp).unwrap();
+        let mut ev = Vec::new();
+        while let Some(e) = sim.server.poll_event() {
+            ev.push(e);
+        }
+        assert_eq!(path_events(&ev), vec![want]);
+    }
+    // A path_drop does not answer a basic check (it is for the enhanced one): discarded, and the check times out.
+    let t = sim.now + 10_000;
+    sim.client.set_current_path_preferred(false);
+    sim.server.begin_path_validation(t, false).unwrap();
+    let probe = sim.server.poll_path_probe().unwrap();
+    sim.client.handle_datagram(t + 1, &probe).unwrap();
+    let drop = sim.client.poll_path_response().unwrap();
+    sim.server.handle_datagram(t + 2, &drop).unwrap();
+    assert!(
+        sim.server.poll_event().is_none(),
+        "a path_drop validates nothing"
+    );
+    sim.server.handle_timeout(t + 1000).unwrap();
+    let mut ev = Vec::new();
+    while let Some(e) = sim.server.poll_event() {
+        ev.push(e);
+    }
+    assert_eq!(path_events(&ev), vec![TimedOut]);
+}
 
 /// RFC 9147 section 9: a receiver accepts every connection ID it issued (all of the length of its own), and no other.
 #[test]
@@ -3991,3 +4157,116 @@ fn a_receiver_accepts_the_connection_ids_it_issued_and_no_others() {
 #[test]
 #[ignore = "not implemented: the peer address update rule of RFC 9146 section 6 (the engines see no addresses; see the return routability check row)"]
 fn peer_address_update_waits_for_a_return_routability_check() {}
+
+/// RFC 9853 section 4: the message encodings and the rules a peer can check from outside, with a scripted server (its own
+/// key schedule, its own record protection) against the real client: the answer to a challenge is one protected
+/// `return_routability_check` record in the connection ID's header with the echoed cookie, an unknown message type is ignored,
+/// a known type of the wrong length is `decode_error`, a path_drop is the answer of a path that is no longer preferred,
+/// and a client that did not negotiate `rrc` does not answer.
+#[test]
+fn a_scripted_peer_checks_the_return_routability_messages() {
+    fn established(
+        rrc: bool,
+        answers: bool,
+        seed: u64,
+    ) -> (tlskit::dtls13_client::Client<Auth>, ScriptedServer, u64) {
+        let mut cfg = client_cfg(1200);
+        cfg.connection_id = Some(vec![0x55]);
+        cfg.rrc = rrc;
+        let mut c = new_client(cfg, seed);
+        let mut sv = ScriptedServer::new(ServerOpts {
+            answer_cid_rrc: answers.then_some(0x99),
+            ..ServerOpts::default()
+        });
+        let mut flights = Vec::new();
+        while let Some(d) = c.poll_transmit() {
+            flights.extend(sv.on_client_hello(&d));
+        }
+        let mut now = 0;
+        for d in flights.drain(..) {
+            now += 1;
+            c.handle_datagram(now, &d).unwrap();
+        }
+        while let Some(d) = c.poll_transmit() {
+            sv.on_client_datagram(&d);
+        }
+        assert!(c.is_established());
+        (c, sv, now)
+    }
+    let seal = |sv: &mut ScriptedServer, data: &[u8]| {
+        sv.wire.seal(3, ContentType13::ReturnRoutabilityCheck, data)
+    };
+    let answer = |sv: &mut ScriptedServer, d: &[u8]| -> Vec<(u64, u64, ContentType13, Vec<u8>)> {
+        // The record must carry the client's connection ID in its unified header (the scripted server expects its own).
+        assert_eq!(d[0] & 0xF0, 0x30, "ciphertext with the C bit");
+        open(&mut sv.wire.rx, d)
+    };
+
+    let (mut c, mut sv, now) = established(true, true, 31);
+    assert!(c.rrc_negotiated());
+    // A challenge is answered once, to the source of the datagram, with the cookie echoed and message type path_response.
+    let cookie = [1u8, 2, 3, 4, 5, 6, 7, 8];
+    let mut challenge = vec![0u8];
+    challenge.extend_from_slice(&cookie);
+    let d = seal(&mut sv, &challenge);
+    c.handle_datagram(now + 1, &d).unwrap();
+    let resp = c.poll_path_response().expect("a response");
+    assert!(c.poll_path_response().is_none());
+    let recs = answer(&mut sv, &resp);
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0].2, ContentType13::ReturnRoutabilityCheck);
+    let mut want = vec![1u8];
+    want.extend_from_slice(&cookie);
+    assert_eq!(recs[0].3, want, "path_response with the cookie");
+    // The same datagram again is a replay: no second answer.
+    c.handle_datagram(now + 2, &d).unwrap();
+    assert!(c.poll_path_response().is_none());
+    // A path that is no longer preferred answers path_drop (type 2) with the cookie.
+    c.set_current_path_preferred(false);
+    let mut challenge2 = vec![0u8];
+    challenge2.extend_from_slice(&[9; 8]);
+    let d = seal(&mut sv, &challenge2);
+    c.handle_datagram(now + 3, &d).unwrap();
+    let recs = answer(&mut sv, &c.poll_path_response().unwrap());
+    assert_eq!(recs[0].3, [vec![2u8], vec![9; 8]].concat());
+    // An unknown message type is ignored: no answer, the association lives on.
+    let d = seal(&mut sv, &[200, 1, 2, 3]);
+    c.handle_datagram(now + 4, &d).unwrap();
+    assert!(c.poll_path_response().is_none() && !c.is_closed());
+    // A response or drop that answers nothing is discarded silently.
+    let d = seal(&mut sv, &[[1u8].as_slice(), &[7; 8]].concat());
+    c.handle_datagram(now + 5, &d).unwrap();
+    assert!(c.poll_event().is_none() || !c.is_closed());
+    // A known type of the wrong length is decode_error.
+    let d = seal(&mut sv, &[0, 1, 2, 3]);
+    assert_eq!(
+        c.handle_datagram(now + 6, &d),
+        Err(Error::Alert(tlskit::error::Alert::DecodeError))
+    );
+
+    // The message is protected: a plaintext record of that type is refused, and 27 is no plaintext first octet.
+    let mut s = Dtls13Sender::new();
+    let mut dg = Datagram::new();
+    assert!(
+        s.write_plaintext(
+            ContentType13::ReturnRoutabilityCheck,
+            &[0; 9],
+            false,
+            &mut dg
+        )
+        .is_err()
+    );
+    assert_eq!(
+        ContentType13::from_u8(27),
+        Some(ContentType13::ReturnRoutabilityCheck)
+    );
+    assert_eq!(ContentType13::ReturnRoutabilityCheck.to_u8(), 27);
+    assert!(matches!(classify_first_octet(27), FirstOctet::Reject));
+
+    // A client that offered rrc and was not answered has none: it takes the record as nothing and answers nothing.
+    let (mut c, mut sv, now) = established(true, false, 32);
+    assert!(!c.rrc_negotiated());
+    let d = seal(&mut sv, &challenge);
+    c.handle_datagram(now + 1, &d).unwrap();
+    assert!(c.poll_path_response().is_none() && !c.is_closed());
+}

@@ -48,8 +48,8 @@ use crate::dtls13_handshake::{
     alpn_list, certificate_body, client_shares, offers_dtls13, parse_client_hello, put_ext,
     server_hello_body, server_name_of, u16_list, whole,
 };
-use crate::dtls13_handshake::{EXT_CONNECTION_ID, HT_CERTIFICATE_REQUEST};
-pub use crate::dtls13_handshake::{Event, SessionTicket};
+use crate::dtls13_handshake::{EXT_CONNECTION_ID, EXT_RRC, HT_CERTIFICATE_REQUEST};
+pub use crate::dtls13_handshake::{Event, PathOutcome, SessionTicket};
 use crate::dtls13_psk::{self, AcceptInput, ServerPsk};
 use crate::error::{Alert, Error, Result};
 use crate::hmac::Hmac;
@@ -88,6 +88,11 @@ pub struct Config {
     /// the `connection_id` extension; `Some(vec![])` answers with an empty one (the client then sends with none). `None`
     /// (the default) never answers it. All connection IDs this server issues later have this length.
     pub connection_id: Option<Vec<u8>>,
+    /// Answer the `rrc` extension (RFC 9853 section 3) when the client offered it together with `connection_id` and this
+    /// server negotiated a connection ID too (the extension is never answered otherwise).
+    pub rrc: bool,
+    /// How long a return routability check waits for its answer, in milliseconds (the default is one second, section 5.5).
+    pub rrc_timer_ms: u64,
     /// The octets of the peer's transport address as the caller sees them; the cookie is bound to it (RFC 9147
     /// section 11 paragraph 4).
     pub client_address: Vec<u8>,
@@ -142,6 +147,8 @@ impl Config {
             certificate_chain,
             alpn: Vec::new(),
             connection_id: None,
+            rrc: false,
+            rrc_timer_ms: crate::dtls13_handshake::RRC_DEFAULT_TIMER_MS,
             client_address,
             cookie_secret,
             require_cookie: true,
@@ -316,6 +323,41 @@ impl<S: Signer> Server<S> {
     #[must_use]
     pub const fn client_signature_scheme(&self) -> Option<u16> {
         self.client_scheme
+    }
+
+    /// True when both sides exchanged `rrc` (RFC 9853 section 3).
+    #[must_use]
+    pub const fn rrc_negotiated(&self) -> bool {
+        self.conn.rrc.is_some()
+    }
+
+    /// Starts a return routability check; see [`crate::dtls13_client::Client::begin_path_validation`].
+    ///
+    /// # Errors
+    ///
+    /// As there.
+    pub fn begin_path_validation(&mut self, now_ms: u64, enhanced: bool) -> Result<()> {
+        let cookie: [u8; 8] = draw(self.rng.as_mut())?;
+        self.conn.rrc_begin(now_ms, cookie, enhanced)
+    }
+
+    /// The next datagram to send to the **new** address; see [`crate::dtls13_client::Client::poll_path_probe`].
+    pub fn poll_path_probe(&mut self) -> Option<Vec<u8>> {
+        self.conn.rrc.as_mut()?.probe_out.pop_front()
+    }
+
+    /// The next datagram answering a `path_challenge`, for the source address of the datagram that brought it; see
+    /// [`crate::dtls13_client::Client::poll_path_response`].
+    pub fn poll_path_response(&mut self) -> Option<Vec<u8>> {
+        self.conn.rrc.as_mut()?.reply_out.pop_front()
+    }
+
+    /// Whether the path a `path_challenge` arrives on is the preferred one; see
+    /// [`crate::dtls13_client::Client::set_current_path_preferred`].
+    pub fn set_current_path_preferred(&mut self, preferred: bool) {
+        if let Some(r) = self.conn.rrc.as_mut() {
+            r.prefer_current = preferred;
+        }
     }
 
     /// The connection IDs in use: `(received with, sent with)`, or `None` when none was negotiated.
@@ -509,10 +551,14 @@ impl<S: Signer> Server<S> {
         if self.is_closed() {
             return None;
         }
-        [self.conn.link.next_deadline(), self.hold_until]
-            .into_iter()
-            .flatten()
-            .min()
+        [
+            self.conn.link.next_deadline(),
+            self.hold_until,
+            self.conn.rrc_deadline(),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     /// The caller's clock reached [`Server::next_deadline`].
@@ -524,6 +570,7 @@ impl<S: Signer> Server<S> {
         if self.is_closed() {
             return Ok(());
         }
+        self.conn.rrc_timeout(now_ms);
         if self.hold_until.is_some_and(|t| now_ms >= t) {
             self.hold_until = None;
             self.conn.link.rx.retire_epochs_before(3);
@@ -773,6 +820,7 @@ impl<S: Signer> Server<S> {
                     Some(&cookie),
                     None,
                     None,
+                    false,
                 )?;
                 // Stateless: send it once, keep nothing but the record counter.
                 return self.conn.link.send_oneshot(HT_SERVER_HELLO, 0, &hrr);
@@ -809,6 +857,7 @@ impl<S: Signer> Server<S> {
             Some(cookie),
             None,
             None,
+            false,
         )?;
         let hrr_msg = whole(HT_SERVER_HELLO, &hrr)?;
         self.transcript.restart_with_hrr(alg, &first_hash, &hrr_msg);
@@ -890,6 +939,7 @@ impl<S: Signer> Server<S> {
             }
             _ => None,
         };
+        let rrc = self.cfg.rrc && cid.is_some() && find(&view.extensions, EXT_RRC).is_some();
         let share = match (&accepted, choice.share) {
             (Some(a), _) if a.ke => None,
             (_, Some(s)) => Some(s),
@@ -950,6 +1000,7 @@ impl<S: Signer> Server<S> {
             None,
             accepted.as_ref().map(|a| a.index),
             cid.as_ref().map(|(own, _)| own.as_slice()),
+            rrc,
         )?;
         let sh = whole(HT_SERVER_HELLO, &sh_body)?;
         self.transcript.push(&sh);
@@ -1038,6 +1089,9 @@ impl<S: Signer> Server<S> {
             // Our records carry the client's connection ID, and the client's carry ours, from epoch 2 on (the flight
             // below is sealed with it).
             self.conn.negotiate_cid(own, theirs)?;
+            if rrc {
+                self.conn.enable_rrc(self.cfg.rrc_timer_ms);
+            }
         }
         self.conn.link.start_flight(Kind::Main, messages, now)?;
         self.group = key_share.is_some().then_some(NamedGroup(choice.group));

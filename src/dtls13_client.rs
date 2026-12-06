@@ -16,10 +16,12 @@
 //! cookie exchange through a HelloRetryRequest (section 5.1), the flights, `ACK`s and retransmission (sections 5.8 and
 //! 7), the epochs 2 and 3, `KeyUpdate` (section 8), `NewSessionTicket` delivery and alerts (section 5.10).
 //!
-//! Not built, and refused rather than approximated: pre-shared keys and resumption (a received ticket is only handed
-//! to the caller), 0-RTT (epoch 1 is never used), client certificates (a `CertificateRequest` is answered with an
-//! empty `Certificate`), the Connection ID (RFC 9146) and the return routability check of RFC 9853. The `ROADMAP.md`
-//! rows say which. `docs/notes/dtls13-handshake.md` is the reading record.
+//! Beyond that, each opt-in: pre-shared keys, resumption from the tickets of [`Client::take_tickets`] and 0-RTT early data
+//! ([`crate::dtls13_psk`]), client certificates and post-handshake authentication ([`Client::set_client_credentials`]), the
+//! Connection ID ([`Config::connection_id`]) and the return routability check of RFC 9853 ([`Config::rrc`]); the
+//! dual-stack client is [`crate::dtls_dual`]. Not built: the keying material exporter, the loss shortcut of section 5.8.1
+//! and the idle timer reset of section 5.8.2 (the `ROADMAP.md` rows say which). `docs/notes/dtls13-handshake.md` is the
+//! reading record of the handshake and `docs/notes/dtls13-rest.md` of the rest.
 
 #![allow(clippy::doc_markdown)] // protocol message names such as ClientHello are not code
 use alloc::boxed::Box;
@@ -36,11 +38,11 @@ use crate::dtls_timer;
 use crate::dtls13_auth::{self, PhaClient, Request};
 use crate::dtls13_flight::{self, Kind, Link, LinkConfig};
 use crate::dtls13_handshake::{
-    Conn, DTLS13_VERSION, EXT_CONNECTION_ID, HT_CERTIFICATE, HT_CERTIFICATE_REQUEST,
+    Conn, DTLS13_VERSION, EXT_CONNECTION_ID, EXT_RRC, HT_CERTIFICATE, HT_CERTIFICATE_REQUEST,
     HT_CERTIFICATE_VERIFY, HT_CLIENT_HELLO, HT_ENCRYPTED_EXTENSIONS, HT_FINISHED, HT_SERVER_HELLO,
     LEGACY_VERSION, Phase, Schedule, TicketCtx, TranscriptBuf, alg_of, alpn_list, put_ext, whole,
 };
-pub use crate::dtls13_handshake::{Event, SessionTicket};
+pub use crate::dtls13_handshake::{Event, PathOutcome, SessionTicket};
 use crate::dtls13_psk::{ClientPsk, PskOffer};
 use crate::error::{Alert, Error, Result};
 use crate::record::Tls13Suite;
@@ -88,6 +90,12 @@ pub struct Config {
     /// beside 0xfefc, and the DTLS 1.2 extensions (`extended_master_secret`, `renegotiation_info`, `ec_point_formats`) are
     /// sent (RFC 9147 section 5.3).
     pub v12: Option<V12Offer>,
+    /// Offer the `rrc` extension (RFC 9853 section 3): the return routability check. It needs `connection_id` (the client
+    /// MUST offer both), so [`Client::new`] refuses `rrc` without it.
+    pub rrc: bool,
+    /// How long a return routability check waits for its answer, in milliseconds (RFC 9853 section 5.5: three round trips
+    /// of the active path when known, otherwise one second, which is the default).
+    pub rrc_timer_ms: u64,
     /// Offer `post_handshake_auth` (RFC 9846 section 4.3.6): the server may then request a client certificate at any
     /// time after the handshake, and the client answers from the credentials of [`Client::set_client_credentials`]
     /// (an empty Certificate when none fits). Off by default; a PSK handshake with an external PSK never uses it.
@@ -140,6 +148,8 @@ impl Default for Config {
             reassembly: Limits::default(),
             v12: None,
             connection_id: None,
+            rrc: false,
+            rrc_timer_ms: crate::dtls13_handshake::RRC_DEFAULT_TIMER_MS,
             post_handshake_auth: false,
         }
     }
@@ -248,6 +258,11 @@ impl<A: Authenticator> Client<A> {
         now_ms: u64,
         offer: PskOffer,
     ) -> Result<Self> {
+        if config.rrc && config.connection_id.is_none() {
+            return Err(Error::Invalid(
+                "rrc needs the connection_id extension (RFC 9853 section 3)",
+            ));
+        }
         if config.cipher_suites.is_empty()
             || config.cipher_suites.iter().any(|s| s.hash().is_none())
             || config.groups.is_empty()
@@ -474,6 +489,9 @@ impl<A: Authenticator> Client<A> {
                     })
                 })?;
             }
+            if self.cfg.rrc {
+                put_ext(w, EXT_RRC, |_| Ok(()))?;
+            }
             if self.cfg.post_handshake_auth {
                 put_ext(w, ext::POST_HANDSHAKE_AUTH, |_| Ok(()))?;
             }
@@ -619,7 +637,10 @@ impl<A: Authenticator> Client<A> {
         if self.is_closed() {
             None
         } else {
-            self.conn.link.next_deadline()
+            [self.conn.link.next_deadline(), self.conn.rrc_deadline()]
+                .into_iter()
+                .flatten()
+                .min()
         }
     }
 
@@ -633,6 +654,7 @@ impl<A: Authenticator> Client<A> {
         if self.is_closed() {
             return Ok(());
         }
+        self.conn.rrc_timeout(now_ms);
         match self.conn.link.handle_timeout(now_ms) {
             Ok(()) => Ok(()),
             Err(e) => {
@@ -779,6 +801,7 @@ impl<A: Authenticator> Client<A> {
         let mut versions = false;
         let mut selected: Option<u16> = None;
         let mut server_cid: Option<Vec<u8>> = None;
+        let mut server_rrc = false;
         for e in &sh.extensions {
             match e.typ {
                 ext::SUPPORTED_VERSIONS => {
@@ -794,6 +817,12 @@ impl<A: Authenticator> Client<A> {
                     let cid = r.vec8()?.rest();
                     r.finish()?;
                     server_cid = Some(cid.to_vec());
+                }
+                EXT_RRC if !hrr && self.cfg.rrc => {
+                    if !e.data.is_empty() {
+                        return Err(illegal);
+                    }
+                    server_rrc = true;
                 }
                 ext::PRE_SHARED_KEY if !hrr => {
                     let b: [u8; 2] = e.data.try_into().map_err(|_| illegal)?;
@@ -858,6 +887,13 @@ impl<A: Authenticator> Client<A> {
         // with the server's from the next record on.
         if let (Some(own), Some(peer)) = (self.cfg.connection_id.clone(), server_cid) {
             self.conn.negotiate_cid(own, peer)?;
+        }
+        if server_rrc {
+            // RFC 9853 section 3: rrc is used only with connection_id, which the server must have answered too.
+            if self.conn.cid.is_none() {
+                return Err(illegal);
+            }
+            self.conn.enable_rrc(self.cfg.rrc_timer_ms);
         }
         self.psk_accepted = used.is_some();
         self.psk_external = used
@@ -1186,6 +1222,45 @@ impl<A: Authenticator> Client<A> {
     /// hands them to the DTLS 1.2 engine).
     pub(crate) fn into_parts(self) -> (A, Vec<ClientCredential>, CertificateRequestPolicy) {
         (self.auth, self.credentials, self.cert_policy)
+    }
+
+    /// True when both sides exchanged `rrc` (RFC 9853 section 3).
+    #[must_use]
+    pub const fn rrc_negotiated(&self) -> bool {
+        self.conn.rrc.is_some()
+    }
+
+    /// Starts a return routability check of the peer's new address (RFC 9853 section 5): `enhanced` sends the
+    /// `path_challenge` on the current path with everything else (section 5.2), otherwise it is the datagram of
+    /// [`Client::poll_path_probe`], which the caller sends to the **new** address (section 5.1). The answer arrives as
+    /// [`Event::PathValidation`]; so does the timer's expiry. The cookie is eight fresh random octets.
+    ///
+    /// # Errors
+    ///
+    /// `Error::Invalid` when `rrc` was not negotiated, the handshake is not complete or a check is under way;
+    /// the random source's error.
+    pub fn begin_path_validation(&mut self, now_ms: u64, enhanced: bool) -> Result<()> {
+        let cookie: [u8; 8] = draw(self.rng.as_mut())?;
+        self.conn.rrc_begin(now_ms, cookie, enhanced)
+    }
+
+    /// The next datagram to send to the **new** address (a basic check's `path_challenge`).
+    pub fn poll_path_probe(&mut self) -> Option<Vec<u8>> {
+        self.conn.rrc.as_mut()?.probe_out.pop_front()
+    }
+
+    /// The next datagram answering a `path_challenge`: it goes to the **source address of the datagram that brought the
+    /// challenge** (RFC 9853 section 5.4), not to the address the association sends to.
+    pub fn poll_path_response(&mut self) -> Option<Vec<u8>> {
+        self.conn.rrc.as_mut()?.reply_out.pop_front()
+    }
+
+    /// Whether the path a `path_challenge` arrives on is the preferred one (the default): `path_response`, otherwise
+    /// `path_drop` (RFC 9853 section 5.2). A caller that migrated voluntarily sets it false for the old path.
+    pub fn set_current_path_preferred(&mut self, preferred: bool) {
+        if let Some(r) = self.conn.rrc.as_mut() {
+            r.prefer_current = preferred;
+        }
     }
 
     /// What became of the early data this client offered.
