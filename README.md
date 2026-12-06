@@ -19,7 +19,7 @@ summarises it; if they disagree, the matrix is right.
 - Record layer for TLS 1.2, TLS 1.3 and DTLS 1.2 records with a replay window (`record`).
 - Primitives: `hash`, `sha1`, `sha2`, `sha3`, `hmac`, `hkdf`, `prf`, `ct`, `aes`, `cbc`, `gcm`, `chacha`, `aead`, `bignum`,
   `rsa` (verify; PKCS#1 v1.5 encryption and decryption only for the flagged RSA key exchange), `x25519`, `ffdhe`, `mlkem` (ML-KEM-512, ML-KEM-768, ML-KEM-1024, FIPS 203), `p256`, `p384`, `p521`,
-  `ecdsa`, and `sigverify` (the signature check an `Authenticator` calls). Support: `wire`, `error`, `auth`.
+  `ecdsa`, and `sigverify` (the signature check an `Authenticator` calls), and the stateful hash-based signatures `lms` (RFC 8554 LM-OTS, LMS, HSS with the RFC 9858 and SP 800-208 parameter sets) and `xmss` (RFC 8391 XMSS and XMSS^MT), for firmware-signature verification. Support: `wire`, `error`, `auth`.
 - Server roles, as **test peers** and not hardened for internet exposure: `tls13_server`, `tls12_server`, with resumption (`tls13_server_resume`, `tls12_server_resume`).
 - **Deprecated, opt-in only:** a TLS 1.0 and TLS 1.1 client (`tls10`, with `md5`; RFC 8996 says MUST NOT be used, decision D12) that no default path reaches: `tls::Config::legacy_tls` is `Refused` unless the caller opts in, and a connection that does negotiate one reports `Event::LegacyProtocol` first. Its test-peer server is `tls10_server`.
 - DTLS 1.2 client (`dtls`): one datagram in, datagrams out, the caller's clock on every call, retransmission by
@@ -138,7 +138,7 @@ Exit codes: 0 ok, 1 handshake or peer failure, 2 usage, 3 trust failure, 4 I/O o
 |---|---|
 | Hashes and MACs | `hash`, `sha1`, `sha2`, `sha3` (FIPS 202), `hmac`, `hkdf`, `prf`, `md5` (TLS 1.0 and 1.1 only) |
 | Symmetric ciphers | `aes`, `cbc`, `gcm`, `chacha`, `aead` |
-| Public key | `bignum`, `rsa`, `x25519`, `ffdhe`, `mlkem` (FIPS 203), `p256`, `p384`, `p521`, `ecdsa`, `mldsa` (FIPS 204: ML-DSA-44, -65, -87), `sigverify` |
+| Public key | `bignum`, `rsa`, `x25519`, `ffdhe`, `mlkem` (FIPS 203), `p256`, `p384`, `p521`, `ecdsa`, `mldsa` (FIPS 204: ML-DSA-44, -65, -87), `sigverify`, `lms` (LM-OTS, LMS, HSS), `xmss` (XMSS, XMSS^MT) |
 | Support | `ct`, `error`, `wire` |
 | Record layer | `record` |
 | Client front end | `tls` |

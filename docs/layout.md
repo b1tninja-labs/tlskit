@@ -37,7 +37,7 @@ Every `pub mod` of `src/lib.rs` is in the table (`tests/docs_sync.rs` fails when
 |---|---|
 | Hashes and MACs | `hash`, `sha1`, `sha2`, `sha3` (FIPS 202: SHA3-224 to SHA3-512, SHAKE128, SHAKE256), `hmac`, `hkdf`, `prf`, `md5` (TLS 1.0 and 1.1 only, RFC 1321) |
 | Symmetric ciphers | `aes`, `cbc`, `gcm`, `chacha`, `aead` |
-| Public key | `bignum`, `rsa` (verify; PKCS#1 v1.5 encryption and decryption only for the flagged RSA key exchange), `x25519`, `ffdhe` (the RFC 7919 groups), `mlkem` (FIPS 203: ML-KEM-512, ML-KEM-768, ML-KEM-1024), `p256`, `p384`, `p521`, `ecdsa`, `mldsa` (FIPS 204: ML-DSA-44, `sigverify` (signature check for an Authenticator) |
+| Public key | `bignum`, `rsa` (verify; PKCS#1 v1.5 encryption and decryption only for the flagged RSA key exchange), `x25519`, `ffdhe` (the RFC 7919 groups), `mlkem` (FIPS 203: ML-KEM-512, ML-KEM-768, ML-KEM-1024), `p256`, `p384`, `p521`, `ecdsa`, `mldsa` (FIPS 204: ML-DSA-44, `sigverify` (signature check for an Authenticator), `lms` (RFC 8554 LM-OTS, LMS and HSS hash-based signatures), `xmss` (RFC 8391 XMSS and XMSS^MT) |
 | Support | `ct`, `error`, `wire` |
 | Record layer | `record` (TLS 1.2, TLS 1.3, DTLS 1.2) |
 | Client and server front ends | `tls` (one client and one test-peer server for TLS 1.3 and TLS 1.2) |
@@ -134,6 +134,8 @@ kept in step with the directory:
 - `resume.md`: resumption building blocks: tickets, PSK binders, sessions and the store (`resume`).
 - `review-dtls.md`: the independent review of the DTLS 1.2 client and the record layers: sources read, the RFC 6347 errata, the MUST/SHOULD matrix, the Lucky13 assessment and the mutation table (`tests/review_dtls.rs`).
 - `review-wave3.md`: the independent review of the 0-RTT and external PSK code, client authentication, the `Send` caches, P-521, FFDHE, legacy TLS, the DTLS 1.3 record layer and the CLI (2026-12-05): findings RW3-1 to RW3-4, what was checked and is not exploitable (`tests/review_wave3.rs`, `tlskit-cli/tests/review_wave3.rs`).
+- `lms-xmss.md`: stateful hash-based signatures (`lms`: LM-OTS, LMS, HSS; `xmss`: XMSS, XMSS^MT): what was read, the verification API for firmware, the state-store design for signing, constant-time statement, evidence and what is not independently verified.
+- `mutations-lms-xmss.md`: the mutation record of `lms` and `xmss`, one mutant per rule and the test that kills it (`tests/lms.rs`, `tests/xmss.rs`, `tests/lms_sign.rs`, `tests/xmss_sign.rs`).
 - `cnsa2.md`: CNSA 2.0 as read from the NSA advisory (ML-KEM-1024, ML-DSA-87, LMS and XMSS, AES-256, SHA-384 and SHA-512), the IANA TLS code points for ML-KEM and ML-DSA, and the post-quantum plan (2026-12-06).
 - `roadmap-rows.md`: the matrix check `tests/roadmap_rows.rs` and the rules it enforces.
 - `robustness.md`: panic freedom and fail-closed sweeps over decoders and engines (`tests/robustness.rs`).
