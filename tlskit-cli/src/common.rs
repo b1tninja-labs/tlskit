@@ -28,6 +28,11 @@ pub fn client_flags() -> Vec<Flag> {
             help: "ALPN protocols to offer, in order",
         },
         Flag {
+            name: "ocsp",
+            value: None,
+            help: "ask the server to staple an OCSP response (status_request, RFC 6066 section 8); its size is shown and it is NOT validated (the tool parses no OCSP response)",
+        },
+        Flag {
             name: "min-version",
             value: Some("1.2|1.3"),
             help: "lowest protocol version (default 1.2)",
@@ -368,6 +373,8 @@ pub struct ClientSettings {
     pub legacy_floor: Option<ProtocolVersion>,
     /// `--fallback-scsv`: add `TLS_FALLBACK_SCSV` (RFC 7507 section 4).
     pub fallback_scsv: bool,
+    /// `--ocsp`: send `status_request` (RFC 6066 section 8).
+    pub ocsp: bool,
 }
 
 impl ClientSettings {
@@ -411,6 +418,7 @@ impl ClientSettings {
             post_handshake_auth: args.flag("post-handshake-auth"),
             legacy_floor: legacy_floor(args)?,
             fallback_scsv: args.flag("fallback-scsv"),
+            ocsp: args.flag("ocsp"),
         })
     }
 
@@ -468,6 +476,7 @@ impl ClientSettings {
         b.record_version_policy = self.record_versions;
         b.post_handshake_auth = self.post_handshake_auth;
         b.fallback_scsv = self.fallback_scsv;
+        b.request_certificate_status = self.ocsp;
         b.build().map_err(|e: ConfigError| match e {
             ConfigError::NoSuiteForVersion(v) => format!(
                 "no cipher suite for {v:?} in --suites: add one, or narrow --min-version/--max-version"

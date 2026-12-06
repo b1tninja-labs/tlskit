@@ -179,3 +179,11 @@ rsa_keygen_bits:2048` (no parameters: `pss`) and with `-pkeyopt rsa_pss_keygen_m
 accepted `pss256-salt0` (saltLength 0); certificates with `req -x509 -new -key ... -sha256|-sha384|-sha512 [-sigopt rsa_padding_mode:pss]`; public keys with `pkey -pubout`.
 The scalar, point, moduli, SHA-256 fingerprint and SPKI pin constants in `tlskit-pki/tests/support/mod.rs` are what `openssl ec -text`, `pkey -text`, `x509 -fingerprint -sha256` and
 `pkey -pubin -outform DER | dgst -sha256 -binary | base64` printed. Nothing runs OpenSSL at test time.
+
+## OCSP stapling and the PSS/DTLS case (branch `smallfixes`, 2026-12-06; OpenSSL, oracle)
+
+Produced with Git's `openssl.exe` 3.5.6, outside the repository, nothing committed: a throwaway P-256 CA and server certificate (`ecparam`, `req -x509`, `x509 -req`), and one OCSP
+response, `ocsp -index (empty) -CA ca -rsigner ca -issuer ca -cert srv -ndays 7 -respout resp.der` (703 octets; status `unknown` because the index was empty; the crate parses nothing,
+so only its size and the transport matter). Used once, by hand, against the crate: `s_server -status_file resp.der` (TLS 1.2 and 1.3) with `tlskit connect --ocsp`, and `tlskit listen
+--ocsp-file resp.der` with `s_client -status` (both versions: `OCSP Response Status: successful`; without `-status` no response), `tlskit probe` against both
+(`docs/notes/interop.md` round five). The tests of the crate use their own scripted peers and a made-up byte string as the response; no vector from OpenSSL is in the suite.

@@ -14,7 +14,9 @@ use tlskit::tls12_msg::{CipherSuite as Suite12, NamedGroup as Group12};
 use tlskit::tls12_server::{Credential, Server as Server12, ServerConfig as Config12};
 use tlskit::tls12_server_resume::{Resumption12, SessionCache12};
 use tlskit::tls13::{CipherSuite as Suite13, ExtraSecrets, NamedGroup as Group13};
-use tlskit::tls13_server::{Server as Server13, ServerConfig as Config13, Signer as Signer13};
+use tlskit::tls13_server::{
+    Server as Server13, ServerConfig as Config13, ServerCredential, Signer as Signer13,
+};
 use tlskit::tls13_server_resume::{Resumption13, TicketKey, TicketLedger};
 use tlskit_io::clock::MonotonicClock;
 use tlskit_io::engine::StreamEngine;
@@ -48,6 +50,11 @@ pub fn spec() -> Spec {
                 name: "key",
                 value: Some("PEM"),
                 help: "private key of the leaf (PKCS#8, PKCS#1 or SEC1 PEM, unencrypted; RSA, RSASSA-PSS, P-256, P-384 or P-521) - required",
+            },
+            Flag {
+                name: "ocsp-file",
+                value: Some("PATH"),
+                help: "a DER OCSP response for the leaf, stapled to a client that sends status_request (RFC 6066 section 8; TLS 1.3 in the certificate entry, TLS 1.2 in a CertificateStatus message); the tool does not parse or refresh it",
             },
             Flag {
                 name: "bind",
@@ -250,6 +257,7 @@ struct Setup {
     ledger: TicketLedger,
     client_auth: Option<ClientAuthConfig>,
     client_pins: Vec<crate::trust::Pin>,
+    ocsp: Option<Vec<u8>>,
 }
 
 fn client_verifier(s: &Setup) -> (Box<dyn Authenticator + Send>, SeenClient) {
@@ -300,7 +308,15 @@ fn build13(s: &Setup) -> Result<(Server13<Signer13Any>, SeenClient), String> {
     let extra = ExtraSecrets::from_random(&mut random::OsRandom, &extra_codes)
         .map_err(|e| format!("cannot draw secrets: {e:?}"))?;
     let (verifier, seen) = client_verifier(s);
-    let mut server = Server13::new_with_groups(cfg, inputs, extra, signer13(key)?)
+    let signer = signer13(key)?;
+    let server = if let Some(ocsp) = &s.ocsp {
+        let chain = std::mem::take(&mut cfg.certificate_chain);
+        let credential = ServerCredential::new(chain, signer).with_ocsp_response(ocsp.clone());
+        Server13::new_with_credentials(cfg, inputs, extra, vec![credential])
+    } else {
+        Server13::new_with_groups(cfg, inputs, extra, signer)
+    };
+    let mut server = server
         .map_err(|e| format!("TLS 1.3 server: {e:?}"))?
         .with_client_authenticator(verifier);
     if s.resume {
@@ -321,10 +337,11 @@ fn build13(s: &Setup) -> Result<(Server13<Signer13Any>, SeenClient), String> {
 
 fn build12(s: &Setup) -> Result<(Server12, SeenClient), String> {
     let key = certs::load_private_key(&s.key_text)?;
-    let mut cfg = Config12::new(vec![Credential::ecdhe(
-        s.chain.clone(),
-        certs::server_signer12(key)?,
-    )]);
+    let mut credential = Credential::ecdhe(s.chain.clone(), certs::server_signer12(key)?);
+    if let Some(ocsp) = &s.ocsp {
+        credential = credential.with_ocsp_response(ocsp.clone());
+    }
+    let mut cfg = Config12::new(vec![credential]);
     if !s.suites.is_empty() {
         cfg.cipher_suites = s
             .suites
@@ -429,7 +446,15 @@ fn run_inner(args: &Args, out: &Out) -> Result<i32, (i32, String)> {
                 .into(),
         ));
     }
+    let ocsp = args
+        .value("ocsp-file")
+        .map(|p| std::fs::read(p).map_err(|e| usage(format!("--ocsp-file {p}: {e}"))))
+        .transpose()?;
+    if ocsp.as_ref().is_some_and(Vec::is_empty) {
+        return Err(usage("--ocsp-file: the file is empty".into()));
+    }
     let setup = Setup {
+        ocsp,
         chain,
         cert_text,
         key_text,

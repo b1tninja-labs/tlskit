@@ -10,7 +10,9 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use tlskit::Alert;
-use tlskit::auth::{Authenticator, ProtocolVersion, ServerAuth, SignatureScheme, Verdict};
+use tlskit::auth::{
+    Authenticator, CertificateStatus, ProtocolVersion, ServerAuth, SignatureScheme, Verdict,
+};
 use tlskit::ct;
 use tlskit::rsa::RsaVerifyPolicy;
 use tlskit_pki::spki;
@@ -86,6 +88,9 @@ pub struct AuthRecord {
     pub signature: Signature,
     /// Why trust was refused, if it was (exit code 3).
     pub trust_failure: Option<String>,
+    /// The OCSP responses the server stapled, as (index of the certificate, octets). Counted and never judged: the
+    /// tool parses no OCSP response.
+    pub ocsp: Vec<(usize, usize)>,
 }
 
 impl Default for AuthRecord {
@@ -96,6 +101,7 @@ impl Default for AuthRecord {
             chain: Vec::new(),
             signature: Signature::NotChecked,
             trust_failure: None,
+            ocsp: Vec::new(),
         }
     }
 }
@@ -144,6 +150,14 @@ impl CliAuth {
 }
 
 impl Authenticator for CliAuth {
+    fn on_certificate_status(&mut self, status: &CertificateStatus<'_>) -> Verdict {
+        self.record
+            .borrow_mut()
+            .ocsp
+            .push((status.entry, status.response.len()));
+        Verdict::Accept
+    }
+
     fn authenticate_server(&mut self, auth: &ServerAuth<'_>) -> Verdict {
         let mut rec = self.record.borrow_mut();
         rec.version = Some(auth.version);
@@ -217,6 +231,14 @@ impl AcceptAny {
 }
 
 impl Authenticator for AcceptAny {
+    fn on_certificate_status(&mut self, status: &CertificateStatus<'_>) -> Verdict {
+        self.record
+            .borrow_mut()
+            .ocsp
+            .push((status.entry, status.response.len()));
+        Verdict::Accept
+    }
+
     fn authenticate_server(&mut self, auth: &ServerAuth<'_>) -> Verdict {
         let mut rec = self.record.borrow_mut();
         rec.version = Some(auth.version);

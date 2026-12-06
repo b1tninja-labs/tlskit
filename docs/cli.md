@@ -49,6 +49,11 @@ An IPv6 target is `[::1]:443`. `--sni NAME` overrides the name (default the host
 range `--min-version`/`--max-version 1.2|1.3`, `--suites`, `--groups`, `--sigalgs`, `--ems`, `--record-versions`,
 `--timeout SECONDS` (10), `--idle MS` (1000), `--no-wait`, `--quiet`. Run `tlskit help connect` for every flag.
 
+`--ocsp` sends `status_request` (RFC 6066 section 8, OCSP, no responder IDs, no extensions): a response the server staples (TLS 1.3
+in the certificate entry, TLS 1.2 in a `CertificateStatus` message) is counted and shown as `ocsp [entry] N octets (NOT validated:
+the tool parses no OCSP response)`, and is the `ocsp` array of the `handshake` event (`entry`, `bytes`). `none stapled` says the
+server sent none. Nothing is checked against it: this tool has no OCSP parser, so the line is information, not a trust decision.
+
 **Trust.** No trust store exists yet: the default is to refuse (exit 3) and print the chain and the `--pin` lines that would
 admit it. `--pin sha256:<hex>` (the leaf certificate) or `--pin spki-sha256:<hex>` (its public key), comma separated;
 `--insecure` accepts any chain, always with a warning (also under `--quiet` and as a `warning` event in `--json`). Whatever
@@ -70,6 +75,7 @@ One object per line: `warning` (`--insecure`, a legacy version), `connected`, `c
 | `early_data` | always `"not_offered"`: this tool never offers 0-RTT |
 | `trust` | `pinned`, `insecure`, `resumed` or `refused` |
 | `client_signature_scheme` | when a client certificate was sent |
+| `ocsp` | the stapled OCSP responses, each `{entry, bytes}` (empty unless `--ocsp` was given and the server stapled) |
 | `connect_ms`, `handshake_ms` | timings |
 | `chain` | the certificates, each with `index`, `sha256`, `spki_sha256`, `subject`, `issuer`, `not_before`, `not_after`, `serial`, `public_key`, `sans` and `display_only: true` |
 
@@ -112,6 +118,10 @@ The crate's test-peer servers: they echo what they receive, or answer `--reply T
 127.0.0.1 unless `--bind`. **Lab use only, not hardened for an untrusted network.** `listen` prints `listening on ADDR:PORT`
 on stderr (`0` picks a free port).
 
+`listen --ocsp-file PATH` staples the DER OCSP response in `PATH` (not parsed, not refreshed, an empty file is a usage error)
+for the leaf, to a client that sent `status_request`: in the certificate entry in TLS 1.3 and in a `CertificateStatus` message in
+TLS 1.2 (`dtls listen` has no such flag; the DTLS 1.2 engines share the TLS 1.2 code and are tested through the library).
+
 ## `probe`
 
 ```text
@@ -119,8 +129,17 @@ tlskit probe lab:4433
 tlskit probe lab:4433 --json --concurrency 4 --legacy-tls
 ```
 
-One handshake attempt per candidate (version, suite, group, signature scheme), each offering only that candidate; no
-certificate is validated. `--timeout` per attempt (5), `--concurrency` (1, at most 16).
+One handshake attempt per candidate (version, suite, group, signature scheme, certificate status), each offering only that
+candidate; no certificate is validated. `--timeout` per attempt (5), `--concurrency` (1, at most 16).
+
+The output is bounded: one line per candidate. Against a server that speaks TLS 1.3 and 1.2 that is 47 attempts (2 versions;
+for TLS 1.3 3 suites, 9 groups with `secp521r1` and the five ffdhe groups, 9 signature schemes, 1 status; for TLS 1.2 6 suites,
+4 groups, 12 signature schemes, 1 status). `--legacy-tls` adds TLS 1.1 and 1.0 with their four AES-CBC-SHA suites and three groups
+(the legacy engine has no `secp521r1`, no `signature_algorithms` and no status request). The signature schemes include
+`ecdsa_secp521r1_sha512` and `rsa_pss_pss_sha256/384/512`, and every attempt other than the signature ones offers the whole
+list, so that a server with a P-521 or `id-RSASSA-PSS` key is found to speak the version at all. The `certificate status`
+attempt sends `status_request` and reports `stapled (N octets, not validated)` when the handshake completed with an OCSP
+response, or `rejected (no response stapled)`; the response is never parsed.
 
 ## `inspect` and `cert`
 
