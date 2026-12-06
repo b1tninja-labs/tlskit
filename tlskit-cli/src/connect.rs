@@ -135,6 +135,8 @@ struct Ctx<'a> {
     client_random: Option<[u8; 32]>,
     extra: Vec<(&'static str, Json)>,
     wants_tickets: bool,
+    /// `--ocsp`: a `status_request` was sent.
+    ocsp_asked: bool,
     connect_ms: f64,
     /// The name the `server_name` extension carries (`None` for an IP literal).
     sni: Option<String>,
@@ -275,6 +277,7 @@ fn run_inner(args: &Args, out: &Out, extra: &mut Vec<(&'static str, Json)>) -> R
         client_random: None,
         extra: Vec::new(),
         wants_tickets: args.value("session-file").is_some(),
+        ocsp_asked: args.flag("ocsp"),
         connect_ms,
         sni,
         max_receive,
@@ -473,6 +476,21 @@ fn report<E: View>(ctx: &mut Ctx<'_>, e: &E, hs_ms: f64) {
     ctx.out
         .info("  early data   not offered (0-RTT is off in this tool)");
     ctx.out.info(&format!("  trust        {trust_text}"));
+    let ocsp_text = if rec.ocsp.is_empty() {
+        ctx.ocsp_asked.then(|| "none stapled".to_owned())
+    } else {
+        Some(
+            rec.ocsp
+                .iter()
+                .map(|(i, n)| format!("[{i}] {n} octets"))
+                .collect::<Vec<_>>()
+                .join(", ")
+                + " (NOT validated: the tool parses no OCSP response)",
+        )
+    };
+    if let Some(t) = &ocsp_text {
+        ctx.out.info(&format!("  ocsp         {t}"));
+    }
     if let Some(s) = e.client_scheme() {
         ctx.out.info(&format!(
             "  client auth  certificate sent, CertificateVerify {}",
@@ -535,6 +553,20 @@ fn report<E: View>(ctx: &mut Ctx<'_>, e: &E, hs_ms: f64) {
         ("sni", Json::opt_str(ctx.sni.clone())),
         ("early_data", Json::str(EARLY_DATA)),
         ("trust", Json::str(trust_json)),
+        (
+            "ocsp",
+            Json::Arr(
+                rec.ocsp
+                    .iter()
+                    .map(|(i, n)| {
+                        Json::obj(vec![
+                            ("entry", Json::UInt(*i as u64)),
+                            ("bytes", Json::UInt(*n as u64)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
         (
             "client_signature_scheme",
             Json::opt_str(e.client_scheme().map(names::scheme)),

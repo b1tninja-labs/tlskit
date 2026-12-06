@@ -350,3 +350,35 @@ Loopback, `target/debug/tlskit` of the branch, Git's `openssl.exe` 3.5.6, throwa
 
 Defect found by this run before it: the TLS 1.2 client refused `rsa_pss_pss_*` in a `ServerKeyExchange` (and the facade offered it), so an `id-RSASSA-PSS` server in TLS 1.2 failed with `illegal_parameter`: fixed in `tls12::scheme_is_rsa`
 (test `apigaps::a_tls12_handshake_with_a_pss_pss_signer_completes_and_reports_the_pss_pss_scheme`; `audit_tls12::every_scheme_the_engine_can_verify_may_be_offered` now lists 0x0809 to 0x080b as accepted).
+
+## Round five (2026-12-06): case H explained, and the small fixes (branch `smallfixes`)
+
+Loopback, `target/debug/tlskit` of the branch, Git's `openssl.exe` 3.5.6, the throwaway fixtures of `tlskit-cli/tests/data`; scratch outside the repository.
+
+### Case H of round four: `dtls connect --sigalgs rsa_pss_pss_sha256` to `s_server -dtls1_2` with a PSS certificate
+
+**Not a defect of this crate; OpenSSL does not serve an `id-RSASSA-PSS`-only certificate over DTLS 1.2.** Evidence, each run once:
+
+* The two `ClientHello`s, printed by `s_server -msg` (the DTLS one over UDP, the TLS one over TCP with `connect --max-version 1.2 --sigalgs rsa_pss_pss_sha256`), are the same message apart from the version, the DTLS
+  header fields (`message_seq`, fragment offset and length) and the cookie: twelve octets of suites `c02b c02f cca9 cca8 c02c c030`, `extended_master_secret`, `renegotiation_info`, `supported_groups` x25519, secp256r1, secp384r1,
+  `ec_point_formats` uncompressed, `signature_algorithms` = `0x0809` only. So the cipher list holds the `ECDHE_RSA` suites and `signature_algorithms` lists `rsa_pss_pss_sha256`.
+* OpenSSL's **own** client does the same: `s_client -dtls1_2 -sigalgs rsa_pss_pss_sha256` to `s_server -dtls1_2` with the `pss256` certificate gets `alert handshake failure` with the server logging `no shared cipher`, while
+  `s_client -tls1_2` to `s_server -tls1_2` with the same files completes (`Peer signature type: rsa_pss_pss_sha256`).
+* The crate's own DTLS client and server complete with the scheme: `apigaps::a_dtls12_handshake_with_a_pss_pss_signer_completes_and_reports_the_pss_pss_scheme` (and the CLI test `connect_to_a_dtls_server_with_a_p521_or_pss_key`).
+
+The likely reason, from memory of OpenSSL's source and **unverified here** (the source is not on this host): `ssl_set_cert_masks` lets a certificate that has only a PSS key provide `RSA` authentication when the negotiated version
+is TLS 1.2, by a comparison against the TLS version number, which a DTLS version number never satisfies. The probe cannot say more; the three observations above are what was measured. No change to the crate.
+
+### The small fixes, one run each against OpenSSL 3.5.6 (branch `smallfixes`)
+
+Throwaway P-256 CA, server certificate and one OCSP response (703 octets) as in `docs/notes/oracles.md`; ports on 127.0.0.1; scratch outside the repository.
+
+| # | Case | Result |
+|---|---|---|
+| I | `tlskit connect --ocsp --insecure --min-version V --max-version V` to `s_server -www -status_file resp.der`, V = 1.2 and 1.3 | both: `ocsp [0] 703 octets`; the same without `--ocsp`: no line. The TLS 1.2 case is OpenSSL's `CertificateStatus` message read by this crate (the Finished verifies, so the message is in the transcript where RFC 6066 section 8 puts it) |
+| J | `s_client -status -tls1_2 / -tls1_3` to `tlskit listen --ocsp-file resp.der --once` (P-256 key) | both print `OCSP Response Status: successful` with the response; `s_client` without `-status`: none; the TLS 1.2 server flight is accepted by OpenSSL, so the extension answer and the message order are right |
+| K | `tlskit connect --alpn http/1.1,h2 --max-version 1.2` to `s_server -tls1_2 -alpn h2` | `alpn h2` reported; with `--alpn http/1.1` OpenSSL itself answers `no_application_protocol` before any answer outside the list can reach the check |
+| L | `tlskit probe` (concurrency 4) to `s_server` with the P-256 certificate and `-status_file`, and to `s_server` with the `pss256` certificate | P-256: `certificate status (TLS 1.3)` and `(TLS 1.2)` both `stapled (703 octets, not validated)`, `ecdsa_secp521r1_sha512` rejected in TLS 1.3 and accepted in TLS 1.2 (OpenSSL signs with the P-256 key under SHA-512 there; round four D saw the same); `pss256`: `rsa_pss_pss_sha256` accepted in both versions, `rsa_pss_pss_sha384` and `_sha512` rejected (the key's parameters name SHA-256), `no response stapled` |
+
+Case H of round four is explained above; DTLS stapling and DTLS ALPN were not run against a third-party peer (the CLI has no `--ocsp` for `dtls connect`; `s_server -dtls1_2 -status_file` would
+serve it): they are the crate's own client and server only (`smallfixes::dtls12_staples_through_the_same_messages`).

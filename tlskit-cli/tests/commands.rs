@@ -1514,3 +1514,189 @@ fn listen_serves_secp521r1_and_the_ffdhe_groups_only_when_asked() {
     assert_eq!(r.code, 2, "{}", r.stderr);
     assert!(r.stderr.contains("finite-field"), "{}", r.stderr);
 }
+
+/// `connect --ocsp` and `listen --ocsp-file` (RFC 6066 section 8): the stapled response of the listener reaches the
+/// client in TLS 1.2 (a `CertificateStatus` message) and in TLS 1.3 (the certificate entry); a client that did not ask
+/// gets none. Against OpenSSL 3.5.6 `s_server -status_file` and `s_client -status` in `docs/notes/interop.md`.
+#[test]
+fn ocsp_flag_and_ocsp_file_staple_in_both_versions() {
+    let dir = std::env::temp_dir().join(format!("tlskit-cli-ocsp-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("resp.der");
+    // The tool does not parse the response: any non-empty octets show the path.
+    std::fs::write(&file, vec![0x30u8; 61]).unwrap();
+    let f = file.to_str().unwrap();
+    for (v, name) in [("1.2", "TLS 1.2"), ("1.3", "TLS 1.3")] {
+        let l = Listener::p256(&["--ocsp-file", f, "--min-version", v, "--max-version", v]);
+        let r = connect(&l, &["--send", "x", "--ocsp"], b"");
+        assert_eq!(r.code, 0, "{name}: {}", r.stderr);
+        assert!(r.stderr.contains(name), "{}", r.stderr);
+        assert!(
+            r.stderr
+                .contains("ocsp         [0] 61 octets (NOT validated"),
+            "{name}: {}",
+            r.stderr
+        );
+        // Not asked: no stapling, no report line.
+        let r = connect(&l, &["--send", "x"], b"");
+        assert_eq!(r.code, 0, "{name}: {}", r.stderr);
+        assert!(!r.stderr.contains("ocsp"), "{name}: {}", r.stderr);
+        // Asked of a listener without a file: the line says so.
+        let l = Listener::p256(&["--min-version", v, "--max-version", v]);
+        let r = connect(&l, &["--send", "x", "--ocsp"], b"");
+        assert_eq!(r.code, 0, "{name}: {}", r.stderr);
+        assert!(
+            r.stderr.contains("ocsp         none stapled"),
+            "{}",
+            r.stderr
+        );
+    }
+    // An empty file is a usage error.
+    let empty = dir.join("empty.der");
+    std::fs::write(&empty, b"").unwrap();
+    let out = std::process::Command::new(support::BIN)
+        .args([
+            "listen",
+            "0",
+            "--once",
+            "--cert",
+            &data("p256.crt.pem"),
+            "--key",
+            &data("p256.pk8.pem"),
+            "--ocsp-file",
+            empty.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// What `probe --json` said about one candidate: `(outcome, detail)` of the line with this category, name and version.
+fn probed(
+    lines: &[support::J],
+    category: &str,
+    name: &str,
+    version: &str,
+) -> Option<(String, String)> {
+    lines
+        .iter()
+        .find(|j| {
+            j.get("event").and_then(|e| e.str()) == Some("probe")
+                && j.get("category").and_then(|e| e.str()) == Some(category)
+                && j.get("name").and_then(|e| e.str()) == Some(name)
+                && j.get("version").and_then(|e| e.str()) == Some(version)
+        })
+        .map(|j| {
+            (
+                j.get("outcome").and_then(|e| e.str()).unwrap().to_owned(),
+                j.get("detail").and_then(|e| e.str()).unwrap().to_owned(),
+            )
+        })
+}
+
+/// `probe` asks about `ecdsa_secp521r1_sha512` and the three `rsa_pss_pss_*` schemes, and whether the server staples an OCSP
+/// response, in TLS 1.3 and TLS 1.2 (the legacy engine does not read the message and is not asked). The output stays
+/// bounded: one line per candidate, 47 attempts against a server that speaks both versions.
+#[test]
+fn probe_reports_p521_and_pss_pss_schemes_and_certificate_status() {
+    let dir = std::env::temp_dir().join(format!("tlskit-cli-probe-ocsp-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("resp.der");
+    std::fs::write(&file, vec![0x30u8; 61]).unwrap();
+    let f = file.to_str().unwrap();
+
+    let l = Listener::with("p521", &["--ocsp-file", f]);
+    let r = run(&["probe", &l.target(), "--json", "--timeout", "5"], None);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let lines = json_lines(&r.stdout);
+    let attempts = lines
+        .iter()
+        .filter(|j| j.get("event").and_then(|e| e.str()) == Some("probe"))
+        .count();
+    assert_eq!(attempts, 47, "one line per candidate, bounded");
+    for v in ["TLS 1.3", "TLS 1.2"] {
+        assert_eq!(
+            probed(&lines, "sigalg", "ecdsa_secp521r1_sha512", v)
+                .map(|p| p.0)
+                .as_deref(),
+            Some("accepted"),
+            "{v}"
+        );
+        assert_eq!(
+            probed(&lines, "sigalg", "ecdsa_secp256r1_sha256", v)
+                .map(|p| p.0)
+                .as_deref(),
+            Some("rejected"),
+            "a P-521 key cannot sign with a P-256 scheme: {v}"
+        );
+        assert_eq!(
+            probed(&lines, "sigalg", "rsa_pss_pss_sha256", v)
+                .map(|p| p.0)
+                .as_deref(),
+            Some("rejected"),
+            "{v}"
+        );
+        let status = probed(&lines, "status", "certificate_status (OCSP)", v).unwrap();
+        assert_eq!(status.0, "accepted", "{v}");
+        assert_eq!(status.1, "stapled (61 octets, not validated)", "{v}");
+    }
+    assert!(
+        r.stdout.contains("\"certificate_status (OCSP)\""),
+        "{}",
+        r.stdout
+    );
+    // The text table has the heading once per version.
+    let r = run(&["probe", &l.target(), "--timeout", "5"], None);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    for h in [
+        "certificate status (TLS 1.3)",
+        "certificate status (TLS 1.2)",
+    ] {
+        assert_eq!(
+            r.stderr.matches(h).count(),
+            1,
+            "{h}
+{}",
+            r.stderr
+        );
+    }
+    assert!(
+        r.stderr.contains("stapled (61 octets, not validated)"),
+        "{}",
+        r.stderr
+    );
+
+    // An id-RSASSA-PSS key pinned to SHA-256 (fixture pss256): only that scheme works, and nothing is stapled.
+    let l = Listener::with("pss256", &[]);
+    let r = run(&["probe", &l.target(), "--json", "--timeout", "5"], None);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let lines = json_lines(&r.stdout);
+    for v in ["TLS 1.3", "TLS 1.2"] {
+        assert_eq!(
+            probed(&lines, "sigalg", "rsa_pss_pss_sha256", v)
+                .map(|p| p.0)
+                .as_deref(),
+            Some("accepted"),
+            "{v}"
+        );
+        assert_eq!(
+            probed(&lines, "sigalg", "rsa_pss_pss_sha384", v)
+                .map(|p| p.0)
+                .as_deref(),
+            Some("rejected"),
+            "the key's parameters name SHA-256: {v}"
+        );
+        assert_eq!(
+            probed(&lines, "sigalg", "ecdsa_secp521r1_sha512", v)
+                .map(|p| p.0)
+                .as_deref(),
+            Some("rejected"),
+            "{v}"
+        );
+        let status = probed(&lines, "status", "certificate_status (OCSP)", v).unwrap();
+        assert_eq!(status.0, "rejected", "{v}");
+        assert_eq!(status.1, "rejected (no response stapled)", "{v}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}

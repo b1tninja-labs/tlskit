@@ -69,11 +69,15 @@ struct Candidate {
     suites: Vec<u16>,
     groups: Vec<u16>,
     sigalgs: Vec<u16>,
+    /// Send `status_request` and report whether an OCSP response came back (category `status`).
+    ocsp: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Outcome {
     Accepted,
+    /// The handshake completed and the server stapled an OCSP response of this many octets (not validated).
+    Stapled(usize),
     Rejected(String),
     Failed(String),
     Timeout,
@@ -83,6 +87,7 @@ impl Outcome {
     fn text(&self) -> String {
         match self {
             Self::Accepted => "accepted".to_owned(),
+            Self::Stapled(n) => format!("stapled ({n} octets, not validated)"),
             Self::Rejected(a) => format!("rejected ({a})"),
             Self::Failed(m) => format!("failed ({m})"),
             Self::Timeout => "no answer (timeout)".to_owned(),
@@ -90,7 +95,7 @@ impl Outcome {
     }
     fn word(&self) -> &'static str {
         match self {
-            Self::Accepted => "accepted",
+            Self::Accepted | Self::Stapled(_) => "accepted",
             Self::Rejected(_) => "rejected",
             Self::Failed(_) => "failed",
             Self::Timeout => "timeout",
@@ -114,9 +119,13 @@ const GROUPS_FFDHE: [u16; 5] = [0x0100, 0x0101, 0x0102, 0x0103, 0x0104];
 const GROUPS_LEGACY: [u16; 3] = [0x001d, 0x0017, 0x0018];
 /// The AES-CBC-SHA ECDHE suites of TLS 1.0 and 1.1.
 const SUITES_LEGACY: [u16; 4] = [0xc009, 0xc00a, 0xc013, 0xc014];
-const SIGS_13: [u16; 5] = [0x0403, 0x0503, 0x0804, 0x0805, 0x0806];
-const SIGS_12: [u16; 8] = [
-    0x0403, 0x0503, 0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601,
+/// The signature schemes probed: the ECDSA schemes (with `ecdsa_secp521r1_sha512`), `rsa_pss_rsae_*` and the three
+/// `rsa_pss_pss_*` schemes of an `id-RSASSA-PSS` key; TLS 1.2 adds the PKCS#1 v1.5 schemes.
+const SIGS_13: [u16; 9] = [
+    0x0403, 0x0503, 0x0603, 0x0804, 0x0805, 0x0806, 0x0809, 0x080a, 0x080b,
+];
+const SIGS_12: [u16; 12] = [
+    0x0403, 0x0503, 0x0603, 0x0804, 0x0805, 0x0806, 0x0809, 0x080a, 0x080b, 0x0401, 0x0501, 0x0601,
 ];
 const SUITES_13: [u16; 3] = [0x1301, 0x1302, 0x1303];
 const SUITES_12: [u16; 6] = [0xc02b, 0xc02c, 0xc02f, 0xc030, 0xcca8, 0xcca9];
@@ -136,6 +145,7 @@ fn attempt(addr: std::net::SocketAddr, sni: &str, c: &Candidate, timeout: Durati
         legacy_floor: matches!(c.version, ProtocolVersion::Tls10 | ProtocolVersion::Tls11)
             .then_some(c.version),
         fallback_scsv: false,
+        ocsp: c.ocsp,
     };
     let config = match settings.config() {
         Ok(c) => c,
@@ -145,7 +155,7 @@ fn attempt(addr: std::net::SocketAddr, sni: &str, c: &Candidate, timeout: Durati
         Ok(s) => s,
         Err(e) => return Outcome::Failed(format!("connect: {e}")),
     };
-    let (auth, _rec) = AcceptAny::new();
+    let (auth, rec) = AcceptAny::new();
     let mut client = match tls::Client::new(config, random::boxed(), auth) {
         Ok(c) => c,
         Err(e) => return Outcome::Failed(format!("{e:?}")),
@@ -165,6 +175,13 @@ fn attempt(addr: std::net::SocketAddr, sni: &str, c: &Candidate, timeout: Durati
     match d.handshake(timeout) {
         Ok(()) => {
             let _ = d.close();
+            if c.ocsp {
+                // The Authenticator was told of every stapled response before the handshake completed.
+                return match rec.borrow().ocsp.first() {
+                    Some((_, n)) => Outcome::Stapled(*n),
+                    None => Outcome::Rejected("no response stapled".to_owned()),
+                };
+            }
             Outcome::Accepted
         }
         Err(DriveError::AlertReceived(a)) => Outcome::Rejected(names::alert_name(a)),
@@ -214,6 +231,7 @@ fn cand(category: &'static str, name: String, version: ProtocolVersion) -> Candi
         suites: Vec::new(),
         groups: Vec::new(),
         sigalgs: Vec::new(),
+        ocsp: false,
     }
 }
 
@@ -269,10 +287,13 @@ pub fn run(args: &Args) -> i32 {
     let workers = usize::try_from(conc).unwrap_or(1);
 
     // Stage 1: versions. The first attempt also tells whether the server is reachable at all.
-    let mut versions = vec![
-        cand("version", "TLS 1.3".into(), ProtocolVersion::Tls13),
-        cand("version", "TLS 1.2".into(), ProtocolVersion::Tls12),
-    ];
+    // The version attempts offer every scheme probed below, so that a server whose key needs `ecdsa_secp521r1_sha512` or
+    // an `rsa_pss_pss_*` scheme (which the default list lacks) is still found to speak the version.
+    let mut v13 = cand("version", "TLS 1.3".into(), ProtocolVersion::Tls13);
+    v13.sigalgs = SIGS_13.to_vec();
+    let mut v12 = cand("version", "TLS 1.2".into(), ProtocolVersion::Tls12);
+    v12.sigalgs = SIGS_12.to_vec();
+    let mut versions = vec![v13, v12];
     if args.flag("legacy-tls") {
         versions.push(cand("version", "TLS 1.1".into(), ProtocolVersion::Tls11));
         versions.push(cand("version", "TLS 1.0".into(), ProtocolVersion::Tls10));
@@ -310,16 +331,25 @@ pub fn run(args: &Args) -> i32 {
         for s in suites {
             let mut c = cand("suite", names::suite(*s), *v);
             c.suites = vec![*s];
+            c.sigalgs = sigs.to_vec();
             stage2.push(c);
         }
         for g in groups {
             let mut c = cand("group", names::group(g), *v);
             c.groups = vec![g];
+            c.sigalgs = sigs.to_vec();
             stage2.push(c);
         }
         for s in sigs {
             let mut c = cand("sigalg", names::scheme(*s), *v);
             c.sigalgs = vec![*s];
+            stage2.push(c);
+        }
+        // RFC 6066 section 8: asked of TLS 1.3 and TLS 1.2 only; the legacy engine does not read the message.
+        if matches!(v, ProtocolVersion::Tls13 | ProtocolVersion::Tls12) {
+            let mut c = cand("status", "certificate_status (OCSP)".into(), *v);
+            c.ocsp = true;
+            c.sigalgs = sigs.to_vec();
             stage2.push(c);
         }
     }
@@ -331,6 +361,7 @@ pub fn run(args: &Args) -> i32 {
             "version" => "protocol versions".to_owned(),
             "suite" => format!("cipher suites ({})", vname(c.version)),
             "group" => format!("key exchange groups ({})", vname(c.version)),
+            "status" => format!("certificate status ({})", vname(c.version)),
             _ => format!("signature schemes ({})", vname(c.version)),
         };
         if heading != last {

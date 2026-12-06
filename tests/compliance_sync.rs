@@ -323,7 +323,7 @@ fn the_checker_reports_each_kind_of_fault() {
         "1-p1-s1\tMUST\tboth\tr\tok\tcompliance_sync::the_checker_reports_each_kind_of_fault\t\n";
     assert_eq!(probe(good), "");
     // An open row may name a stub, and only a stub.
-    let stub = "1-p1-s1\tMUST\tboth\tr\topen\tcompliance_rfc9846::tls12_certificate_status_message_not_implemented\t\n";
+    let stub = "1-p1-s1\tMUST\tboth\tr\topen\tcompliance_rfc9846::server_supported_groups_and_certificate_authorities_not_implemented\t\n";
     assert_eq!(probe(stub), "");
     assert_eq!(probe("1-p1-s1\tMUST\tboth\tr\topen\t-\t\n"), "");
     for (rows, what) in [
@@ -337,11 +337,11 @@ fn the_checker_reports_each_kind_of_fault() {
             "no test file",
         ),
         (
-            "1-p1-s1\tMUST\tboth\tr\tok\tcompliance_rfc9846::tls12_certificate_status_message_not_implemented\t\n",
+            "1-p1-s1\tMUST\tboth\tr\tok\tcompliance_rfc9846::server_supported_groups_and_certificate_authorities_not_implemented\t\n",
             "#[ignore]d",
         ),
         (
-            "1-p1-s1\tMUST\tboth\tr\tpartial\tcompliance_rfc9846::tls12_certificate_status_message_not_implemented\t\n",
+            "1-p1-s1\tMUST\tboth\tr\tpartial\tcompliance_rfc9846::server_supported_groups_and_certificate_authorities_not_implemented\t\n",
             "#[ignore]d",
         ),
         (

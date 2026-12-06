@@ -476,3 +476,14 @@ RFC 4492 5.1.1 (L625-665, OBSOLETE: named curves 1 to 22 and 0xFF01, 0xFF02; RFC
 schemes 0x081A to 0x081C); RFC 9963 3 (rsa_pkcs1_*_legacy 0x0420, 0x0520, 0x0620, CertificateRequest only); RFC 8998 2 (sm2sig_sm3 0x0708, curveSM2 41, TLS_SM4_GCM_SM3 0x00C6, TLS_SM4_CCM_SM3 0x00C7); RFC 8701 2 (GREASE);
 cipher suites: RFC 5246 A.5 (L4245-4301), RFC 5288 3, RFC 4492 6 (OBSOLETE), RFC 5289 3.1 and 3.2, RFC 7905 2, RFC 9846 B.4 (CCM 0x1304, 0x1305). RFC 8870 7.3 (value 39) was already named. **Not named, because no RFC read defines the
 value:** X25519MLKEM768 (0x11EC) and the other hybrid groups (RFC 9794 gives terminology only), ML-DSA signature schemes, `application_settings`; the IANA registries themselves are not a tool here.
+
+## ALPN answers and the TLS 1.2 CertificateStatus (branch `smallfixes`, 2026-12-06; `docs/notes/smallfixes.md`)
+
+Through `rfc_info`, `rfc_errata`, `rfc_read`, `rfc_grep`. RFC 6066 (PROPOSED STANDARD, current, updated by RFC 8446, 8449, 9325 and 9846; errata 4817 verified and one reported, neither changes a
+rule used) section 8 (L765-877, all paragraphs) for the `status_request` extension, the `OCSPStatusRequest`, the server's empty answer, the `CertificateStatus` message (placed immediately after
+the `Certificate`, before a `ServerKeyExchange` or `CertificateRequest`), the "MAY skip", the "MUST NOT send unless both hellos carried the extension" and the client's duty to abort with
+`bad_certificate_status_response`; section 2 (L254, by `rfc_grep`) for `certificate_status(22)`. RFC 6961 (OBSOLETE, obsoleted by RFC 8446 and 9846): status only, `status_request_v2` is not built.
+RFC 7301 section 3.1 (L143-257, all paragraphs) for the `ProtocolNameList` and the exactly-one-name answer; it names no alert for an answer outside the client's list (the crate sends
+`illegal_parameter`, as the TLS 1.3 engine does; RFC 9325 3.8 paragraph 4, read in `docs/notes/review-wave3.md`, is the SHOULD). **Not read:** RFC 6960, RFC 7301 sections 3.2 and 4,
+RFC 6066 sections 3 to 7 again. **Unverified:** why OpenSSL does not serve a PSS-only certificate over DTLS 1.2 (case H; the OpenSSL source is not on this host, the three measured
+observations are in `docs/notes/interop.md` round five).

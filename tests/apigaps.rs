@@ -958,6 +958,48 @@ fn dtls_run(c: &mut DtlsClient<SigAuth>, s: &mut DtlsServer) -> Result<()> {
     first.map_or(Ok(()), Err)
 }
 
+/// Round four, case H (`docs/notes/interop.md`): `tlskit dtls connect --sigalgs rsa_pss_pss_sha256` to an OpenSSL
+/// `s_server -dtls1_2` with an `id-RSASSA-PSS` certificate ended in OpenSSL's "no shared cipher". The cause is not in
+/// this crate: the DTLS 1.2 `ClientHello` carries the same suites and `signature_algorithms` as the TLS 1.2 one (checked
+/// byte for byte in round five), OpenSSL's own `s_client -dtls1_2` fails against that `s_server` in the same way, and
+/// the crate's DTLS client and server complete with `rsa_pss_pss_sha256` as this test shows: the scheme is offered, chosen
+/// by the server, and verified by the client's Authenticator.
+#[test]
+fn a_dtls12_handshake_with_a_pss_pss_signer_completes_and_reports_the_pss_pss_scheme() {
+    let mut cfg = dtls_cfg();
+    cfg.tls = client12_cfg(ECDHE_RSA_GCM128, &[sigverify::RSA_PSS_PSS_SHA256]);
+    let mut c =
+        DtlsClient::new(cfg, tls12_support::random(140), SigAuth::new(rsa_pk()), 0).unwrap();
+    let server_cfg = DtlsServerConfig::new(
+        server12_cfg(
+            ECDHE_RSA_GCM128,
+            Box::new(RsaPssSigner::new_pss_pss(rsa_private(), rng(141))),
+        ),
+        b"198.51.100.7:50123".to_vec(),
+        [0x5a; 32],
+    );
+    let mut s = DtlsServer::new(server_cfg, tls12_support::random(142)).unwrap();
+    dtls_run(&mut c, &mut s).unwrap();
+    assert!(c.is_established() && s.is_established());
+    assert_eq!(c.authenticator().schemes, [sigverify::RSA_PSS_PSS_SHA256]);
+    // A server that signs with a scheme the client did not list is refused.
+    let mut cfg = dtls_cfg();
+    cfg.tls = client12_cfg(ECDHE_RSA_GCM128, &[SignatureScheme::RSA_PSS_RSAE_SHA256]);
+    let mut c =
+        DtlsClient::new(cfg, tls12_support::random(143), SigAuth::new(rsa_pk()), 0).unwrap();
+    let server_cfg = DtlsServerConfig::new(
+        server12_cfg(
+            ECDHE_RSA_GCM128,
+            Box::new(RsaPssSigner::new_pss_pss(rsa_private(), rng(144))),
+        ),
+        b"198.51.100.7:50123".to_vec(),
+        [0x5a; 32],
+    );
+    let mut s = DtlsServer::new(server_cfg, tls12_support::random(145)).unwrap();
+    assert!(dtls_run(&mut c, &mut s).is_err());
+    assert!(!c.is_established());
+}
+
 // ================================================================ (3) a received alert, in every engine
 
 /// A plaintext alert record as a TLS peer sends before any key exists.

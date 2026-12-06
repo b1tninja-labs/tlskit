@@ -136,6 +136,10 @@ pub struct Credential {
     pub signer: Option<Box<dyn Signer + Send>>,
     /// The RSA private key matching the leaf, used only when [`ServerConfig::allow_rsa_key_transport`] is set.
     pub rsa_decryption_key: Option<RsaPrivateKey>,
+    /// A complete DER OCSP response for the leaf, sent in a `CertificateStatus` message after the `Certificate` to a
+    /// client that sent `status_request` (RFC 6066 section 8). Never parsed here; the caller keeps it fresh. `None`:
+    /// nothing is stapled (the server then does not answer the extension).
+    pub ocsp_response: Option<Vec<u8>>,
 }
 
 impl Credential {
@@ -146,7 +150,15 @@ impl Credential {
             chain,
             signer: Some(signer),
             rsa_decryption_key: None,
+            ocsp_response: None,
         }
+    }
+
+    /// Sets [`Credential::ocsp_response`].
+    #[must_use]
+    pub fn with_ocsp_response(mut self, response: Vec<u8>) -> Self {
+        self.ocsp_response = Some(response);
+        self
     }
 
     /// Adds the RSA private key that makes this credential usable for RSA key transport.
@@ -305,6 +317,8 @@ struct Hello<'a> {
     renegotiation_info: bool,
     session_id: &'a [u8],
     ticket: Option<&'a [u8]>,
+    /// `status_request` with the status type `ocsp` (RFC 6066 section 8).
+    status_ocsp: bool,
 }
 
 /// What selection chose.
@@ -369,6 +383,7 @@ fn parse_client_hello(body: &[u8], dtls: bool) -> Step<Hello<'_>> {
         renegotiation_info: false,
         session_id: sid.peek_rest(),
         ticket: None,
+        status_ocsp: false,
     };
     // Extensions are present exactly when octets follow the compression methods (RFC 5246 section 7.4.1.2).
     if !r.is_empty() {
@@ -470,6 +485,9 @@ fn parse_extension<'a>(h: &mut Hello<'a>, t: u16, mut data: Reader<'a>) -> Step<
                 );
             }
             h.renegotiation_info = true;
+        }
+        extension_type::STATUS_REQUEST => {
+            h.status_ocsp = dec(crate::tls13_server::parse_status_request(data.peek_rest()))?;
         }
         // The ticket (empty: the client asks for one), RFC 5077 section 3.2.
         SESSION_TICKET_EXT => h.ticket = Some(data.peek_rest()),
@@ -1448,6 +1466,12 @@ impl ServerHandshake {
         self.server_random = random;
 
         let ecc = choice.params.kx != KeyExchange::Rsa;
+        // A stapled response, only for a client that asked (RFC 6066 section 8: a server MUST NOT send the message
+        // otherwise) and only when the caller supplied one.
+        let staple = self.credentials[choice.credential]
+            .ocsp_response
+            .clone()
+            .filter(|r| h.status_ocsp && !r.is_empty());
         let mut out = Vec::new();
         // ServerHello (RFC 5246 section 7.4.1.3): a session id only when a cache is configured and no ticket is issued.
         let mut w = Writer::new();
@@ -1470,6 +1494,11 @@ impl ServerHandshake {
             }
             if issue_ticket {
                 w.u16(SESSION_TICKET_EXT);
+                w.u16(0);
+            }
+            if staple.is_some() {
+                // RFC 6066 section 8: the CertificateStatus message needs this extension, with empty data.
+                w.u16(extension_type::STATUS_REQUEST);
                 w.u16(0);
             }
             if ecc && h.point_formats.is_some() {
@@ -1498,6 +1527,17 @@ impl ServerHandshake {
             Ok(())
         }))?;
         out.push(self.record_msg(handshake_type::CERTIFICATE, w.as_slice())?);
+        // CertificateStatus (RFC 6066 section 8): right after the Certificate, before any ServerKeyExchange or
+        // CertificateRequest; `status_type` ocsp(1) and an `OCSPResponse<1..2^24-1>`.
+        if let Some(response) = &staple {
+            let mut w = Writer::new();
+            w.u8(1);
+            dec(w.vec24(|w| {
+                w.bytes(response);
+                Ok(())
+            }))?;
+            out.push(self.record_msg(handshake_type::CERTIFICATE_STATUS, w.as_slice())?);
+        }
 
         if let (Some(group), Some(scheme)) = (choice.group, choice.scheme) {
             let ske = self.server_key_exchange(choice.credential, group, scheme)?;

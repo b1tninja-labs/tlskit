@@ -1027,10 +1027,78 @@ fn signature_algorithms_cert_is_not_interpreted() {
     }
 }
 
+/// RFC 6066 section 8 in TLS 1.2 (built 2026-12-06, branch `smallfixes`; the stub of this row is filled in here): the
+/// combined server's TLS 1.2 side staples the response of its credential in a `CertificateStatus` message to a facade
+/// client that asked (`request_certificate_status`) and whose ceiling is TLS 1.2, and the client reports it as an event
+/// before the handshake completes; a TLS 1.3 capable server answers a client that can do both in TLS 1.3. The message
+/// rules are `tests/smallfixes.rs`.
 #[test]
-#[ignore = "not implemented: the TLS 1.2 CertificateStatus handshake message (RFC 6066 section 8) in the TLS 1.2 engines; ROADMAP row M12 certificate status in TLS 1.2"]
 fn tls12_certificate_status_message_not_implemented() {
-    unimplemented!("the TLS 1.2 engines neither offer status_request nor answer it");
+    use tlskit::signer::EcdsaSigner;
+    use tlskit::tls::{self, Event, ProtocolVersion};
+    use tlskit::tls12_server::{Credential, ServerConfig as ServerConfig12};
+    use tlskit::tls13::ServerConfig as ServerConfig13;
+    let key = || tlskit::p256::SecretKey::from_random_octets(&[0x61; 32]).unwrap();
+    let response = vec![0x30u8, 0x03, 0x0a, 0x01, 0x00, 0xaa, 0xbb];
+    let run = |ceiling: ProtocolVersion, with13: bool| {
+        let mut cfg12 = ServerConfig12::new(vec![
+            Credential::ecdhe(vec![vec![1u8, 2, 3, 4]], Box::new(EcdsaSigner::p256(key())))
+                .with_ocsp_response(response.clone()),
+        ]);
+        cfg12.cipher_suites = vec![tlskit::tls12_msg::CipherSuite(0xc02b)];
+        let tls13 = with13.then(|| {
+            tls::ServerTls13::new(
+                ServerConfig13 {
+                    certificate_chain: vec![vec![1u8, 2, 3, 4]],
+                    ..ServerConfig13::default()
+                },
+                EcdsaSigner::p256(key()),
+            )
+        });
+        let mut s = tls::Server::new(tls13, Some(cfg12), Box::new(Seq(1, false))).unwrap();
+        let mut b = tls::Config::builder();
+        b.ceiling = ceiling;
+        b.request_certificate_status = true;
+        b.server_name = Some(NAME.to_owned());
+        b.cipher_suites.retain(|x| {
+            let is13 = (0x1301..=0x1303).contains(x);
+            !is13 || ceiling >= ProtocolVersion::Tls13
+        });
+        let mut c = tls::Client::new(b.build().unwrap(), Box::new(Seq(9, false)), Anyone).unwrap();
+        for _ in 0..40 {
+            let (co, so) = (c.take_output(), s.take_output());
+            if co.is_empty() && so.is_empty() {
+                break;
+            }
+            s.handle_input(&co).unwrap();
+            c.handle_input(&so).unwrap();
+        }
+        assert!(c.is_established() && s.is_established());
+        let mut events = Vec::new();
+        while let Some(e) = c.poll_event() {
+            events.push(e);
+        }
+        (c.version(), events)
+    };
+    let (version, events) = run(ProtocolVersion::Tls12, true);
+    assert_eq!(version, Some(ProtocolVersion::Tls12));
+    assert_eq!(
+        events,
+        vec![
+            Event::CertificateStatus {
+                entry: 0,
+                response: response.clone()
+            },
+            Event::HandshakeComplete
+        ]
+    );
+    // A server with only the TLS 1.2 engine does the same for a client that could also do TLS 1.3.
+    let (version, events) = run(ProtocolVersion::Tls13, false);
+    assert_eq!(version, Some(ProtocolVersion::Tls12));
+    assert!(matches!(
+        events[0],
+        Event::CertificateStatus { entry: 0, .. }
+    ));
 }
 
 #[test]

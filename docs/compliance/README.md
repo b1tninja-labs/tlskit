@@ -250,7 +250,7 @@ are working days for one engineer who has read the sections, including tests aga
 | B5 | Raw public keys and certificate-type negotiation in TLS 1.3: **built 2026-12-05**, rows `ok` (`compliance_rfc9846::raw_public_key_not_implemented`, `review13::client_certificate_type_rules`); TLS 1.2 and DTLS raw keys are not built | 4.5.1-p9 | built | built |
 | B6 | `signature_algorithms_cert`: **built 2026-12-05**, rows `ok` (`compliance_rfc9846::signature_algorithms_cert_is_not_interpreted`, `tests/client_auth.rs`); server `supported_groups` and `certificate_authorities` in a ClientHello remain | 4.3.3-p2, 4.3.7-p7, 9.2-p1 | 0.5 left | `server_supported_groups_and_certificate_authorities_not_implemented` |
 | B7 | ffdhe groups (RFC 7919, not read) and secp521r1 | 4.3.8.1, 4.3.8.2 | 4 | `finite_field_groups_not_implemented` |
-| B8 | OCSP stapling: `status_request` in a CertificateEntry in TLS 1.3: **built 2026-12-05**, rows `ok` (`compliance_rfc9846::certificate_status_not_implemented`, `review13::client_certificate_status_rules`); the TLS 1.2 `CertificateStatus` message remains | 4.5.1-p6, 4.5.1.1 | 1 left | `tls12_certificate_status_message_not_implemented` |
+| B8 | OCSP stapling: `status_request` in a CertificateEntry in TLS 1.3: **built 2026-12-05**, rows `ok` (`compliance_rfc9846::certificate_status_not_implemented`, `review13::client_certificate_status_rules`); the TLS 1.2 `CertificateStatus` message (`smallfixes`, 2026-12-06): rows `ok` (`compliance_rfc9846::tls12_certificate_status_message_not_implemented`, `smallfixes::*`, rows U6066-8-* of `rfc5246-updates.tsv`) | 4.5.1-p6, 4.5.1.1 | built | built |
 | B9 | One server that negotiates TLS 1.3 or TLS 1.2: **built 2026-12-05** (`tls::Server`), rows `ok` (`compliance_rfc9846::combined_server_negotiation_not_implemented`) | 4.3.1-p3, E.2 | built | built |
 | B10 | A server that requires `server_name` and chooses its certificate by it: **built 2026-12-05**, rows `ok` (`compliance_rfc9846::server_cannot_require_server_name`, `tests/tls13_server.rs`) | 4.5.1.2-p6, 9.2-p8 | 0.5 | built |
 
@@ -279,7 +279,7 @@ write (alignment before key changes, no empty Handshake or Alert record, one ale
 Appendix D and E. The normative view prints only paragraphs that contain a BCP 14 keyword, so a rule stated without one (a
 structure's bounds, a figure) has no row. `docs/notes/compliance-rfc9846.md` lists what was read, the mutations and what was not.
 | `rfc5246.tsv` | 131 | 77 | 8 | 10 | 34 | 2 |
-| `rfc5246-updates.tsv` | 196 | 105 | 5 | 10 | 67 | 9 |
+| `rfc5246-updates.tsv` | 196 | 109 | 5 | 7 | 66 | 9 |
 
 The summary lines above are checked by `tests/compliance_sync.rs`. Read them with care: `na` is mostly the SSL 2.0, finite-field,
 renegotiation, client-authentication-extension and certificate-content rows (`D8`: the core parses no X.509, the caller's

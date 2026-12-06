@@ -97,8 +97,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::auth::{
-    Authenticator, CertificateRequestPolicy, ClientCredential, ProtocolVersion, ServerAuth,
-    SignatureScheme, Verdict, select_credential,
+    Authenticator, CertificateRequestPolicy, CertificateStatus, ClientCredential, ProtocolVersion,
+    ServerAuth, SignatureScheme, Verdict, select_credential,
 };
 use crate::dtls_frag;
 use crate::error::{Alert, Error, Result};
@@ -148,6 +148,15 @@ pub struct Offered {
     /// Further extension types the `ClientHello` carried (ALPN, say). A server's answer to one of them is kept for
     /// [`Handshake::server_extensions`] and not interpreted.
     pub extensions: Vec<u16>,
+    /// The `extension_data` of the ALPN extension the `ClientHello` carried (a `ProtocolNameList`, RFC 7301 section
+    /// 3.1), when it carried one and the caller wants the answer checked: a server's ALPN answer that is not exactly
+    /// one name of this list ends the handshake with `illegal_parameter` (RFC 9325 section 3.8: a client SHOULD
+    /// abort). `None` keeps the answer unchecked, as before this field existed.
+    pub alpn: Option<Vec<u8>>,
+    /// Whether the `ClientHello` carried `status_request` for OCSP (RFC 6066 section 8). Only then may the server
+    /// answer it, with empty data, and send a `CertificateStatus`; the engine judges the response through
+    /// [`Authenticator::on_certificate_status`].
+    pub status_request: bool,
 }
 
 /// What the client offers and requires.
@@ -180,6 +189,15 @@ pub struct Config {
     /// What to do with a `CertificateRequest` when no credential of [`Handshake::set_client_credentials`] fits it:
     /// answer with an empty Certificate (the default) or end the handshake with an alert.
     pub certificate_request: CertificateRequestPolicy,
+    /// Application protocols to offer in ALPN (RFC 7301), in descending order of preference; empty sends no
+    /// extension. Used by [`Handshake::new`] and [`Handshake::new_dtls`], so by [`Client`] and
+    /// [`crate::dtls::Client`]; the combined client of the `tls` module builds its own hello. The server's answer must
+    /// be one of these names (RFC 9325 section 3.8) and is read with [`Handshake::alpn_protocol`].
+    pub alpn: Vec<Vec<u8>>,
+    /// Ask the server for a stapled OCSP response (`status_request`, RFC 6066 section 8, OCSP with no responder IDs
+    /// and no request extensions). A `CertificateStatus` that arrives goes to [`Authenticator::on_certificate_status`],
+    /// which must judge it (its default accepts), and is reported by [`Handshake::certificate_status`]. Default `false`.
+    pub request_certificate_status: bool,
 }
 
 impl Default for Config {
@@ -213,6 +231,8 @@ impl Default for Config {
             tls13_capable: false,
             fallback_scsv: false,
             certificate_request: CertificateRequestPolicy::SendEmptyCertificate,
+            alpn: Vec::new(),
+            request_certificate_status: false,
         }
     }
 }
@@ -373,6 +393,7 @@ struct Policy {
 }
 
 /// The TLS 1.2 client handshake. See the module documentation.
+#[allow(clippy::struct_excessive_bools)] // independent protocol facts, each read separately
 pub struct Handshake {
     state: State,
     suites: Vec<CipherSuite>,
@@ -382,6 +403,16 @@ pub struct Handshake {
     session_id: Vec<u8>,
     policy: Policy,
     extra_offered: Vec<u16>,
+    /// The ALPN `extension_data` this hello carried, for checking the server's answer.
+    offered_alpn: Option<Vec<u8>>,
+    /// The hello carried `status_request`.
+    offered_status: bool,
+    /// The server answered `status_request`: a `CertificateStatus` may follow its `Certificate`.
+    status_agreed: bool,
+    /// The next message may be a `CertificateStatus` (set by the `Certificate`, cleared by any later message).
+    status_slot: bool,
+    /// The OCSP response of the `CertificateStatus`, as sent, after the Authenticator accepted it.
+    certificate_status: Option<Vec<u8>>,
     server_extensions: Vec<(u16, Vec<u8>)>,
     rng: Box<dyn Random + Send>,
     client_random: [u8; 32],
@@ -583,6 +614,22 @@ impl Handshake {
             offer_tls13: config.tls13_capable,
             fallback_scsv: config.fallback_scsv,
         })?;
+        let mut extra: Vec<(u16, Vec<u8>)> = Vec::new();
+        let mut offered_types: Vec<u16> = Vec::new();
+        let mut alpn = None;
+        if !config.alpn.is_empty() {
+            let data = msg::alpn_extension_data(&config.alpn)?;
+            extra.push((extension_type::ALPN, data.clone()));
+            offered_types.push(extension_type::ALPN);
+            alpn = Some(data);
+        }
+        if config.request_certificate_status {
+            extra.push((
+                extension_type::STATUS_REQUEST,
+                msg::OCSP_STATUS_REQUEST.to_vec(),
+            ));
+        }
+        let hello = msg::append_client_hello_extensions(&hello, &extra)?;
         let (hello, session_id, resume) = resume12::start(
             resume,
             &mut *rng,
@@ -593,7 +640,9 @@ impl Handshake {
         )?;
         let offered = Offered {
             extended_master_secret: resume.as_ref().is_none_or(|r| r.sent_ems()),
-            extensions: Vec::new(),
+            extensions: offered_types,
+            alpn,
+            status_request: config.request_certificate_status,
         };
         let mut engine = Self::start(
             config,
@@ -718,6 +767,11 @@ impl Handshake {
                 any_ecdhe,
             },
             extra_offered: offered.extensions,
+            offered_alpn: offered.alpn,
+            offered_status: offered.status_request,
+            status_agreed: false,
+            status_slot: false,
+            certificate_status: None,
             server_extensions: Vec::new(),
             rng,
             client_random,
@@ -1153,6 +1207,12 @@ impl Handshake {
                 "handshake message while the authentication verdict is pending",
             );
         }
+        let status_slot = core::mem::take(&mut self.status_slot);
+        if t == handshake_type::CERTIFICATE_STATUS && status_slot {
+            self.transcript.extend_from_slice(message);
+            self.on_certificate_status(body, auth)?;
+            return Ok(Vec::new());
+        }
         match (self.state, t) {
             (State::WaitServerHello, handshake_type::SERVER_HELLO) => {
                 self.transcript.extend_from_slice(message);
@@ -1318,7 +1378,30 @@ impl Handshake {
                         ),
                     });
                 }
+                extension_type::STATUS_REQUEST => {
+                    // RFC 6066 section 8: the answer to `status_request` has empty `extension_data`, and a server
+                    // may send it only to a client that asked.
+                    if !self.offered_status {
+                        return fail(Alert::UnsupportedExtension, "unsolicited status_request");
+                    }
+                    if !data.is_empty() {
+                        return fail(Alert::IllegalParameter, "status_request data is not empty");
+                    }
+                    self.status_agreed = true;
+                }
                 other if self.extra_offered.contains(&other) => {
+                    // RFC 7301 section 3.1: the answer names exactly one protocol; RFC 9325 section 3.8: a client
+                    // SHOULD abort when it is not one it offered (ALPACA).
+                    if other == extension_type::ALPN {
+                        if let Some(offered) = &self.offered_alpn {
+                            if !crate::tls::alpn_answer_was_offered(offered, data) {
+                                return fail(
+                                    Alert::IllegalParameter,
+                                    "ALPN answer is not a protocol the client offered",
+                                );
+                            }
+                        }
+                    }
                     self.server_extensions.push((other, data.to_vec()));
                 }
                 _ => {
@@ -1355,7 +1438,44 @@ impl Handshake {
         } else {
             self.state = State::WaitServerKeyExchange;
         }
+        self.status_slot = self.status_agreed;
         Ok(())
+    }
+
+    /// A `CertificateStatus` (RFC 6066 section 8): sent immediately after the `Certificate` and before any
+    /// `ServerKeyExchange` or `CertificateRequest`, only by a server that answered `status_request`. The response is
+    /// judged by the Authenticator before the key exchange is verified.
+    fn on_certificate_status(&mut self, body: &[u8], auth: &mut dyn Authenticator) -> Step<()> {
+        let response = dec(msg::decode_certificate_status(body))?;
+        let verdict = auth.on_certificate_status(&CertificateStatus {
+            version: ProtocolVersion::Tls12,
+            server_name: self.server_name.as_deref(),
+            certificates: self.certificates.iter().map(Vec::as_slice).collect(),
+            entry: 0,
+            status_type: 1,
+            response,
+        });
+        match verdict {
+            Verdict::Accept => {}
+            Verdict::Reject(alert) => {
+                return Err(Fail {
+                    alert,
+                    error: Error::Alert(alert),
+                });
+            }
+            Verdict::Defer => {
+                return fail(Alert::InternalError, "certificate status verdict deferred");
+            }
+        }
+        self.certificate_status = Some(response.to_vec());
+        Ok(())
+    }
+
+    /// The OCSP response the server stapled to its certificate (RFC 6066 section 8), as the complete DER
+    /// `OCSPResponse` the Authenticator accepted; `None` when none was asked for or sent. The crate does not parse it.
+    #[must_use]
+    pub fn certificate_status(&self) -> Option<&[u8]> {
+        self.certificate_status.as_deref()
     }
 
     fn on_server_key_exchange(&mut self, body: &[u8], auth: &mut dyn Authenticator) -> Step<()> {
@@ -1727,6 +1847,16 @@ pub enum Event {
     AlertReceived(Alert),
     /// A fatal alert, or the `no_renegotiation` refusal of a `HelloRequest`, was queued for the server.
     AlertSent(Alert),
+    /// The server stapled an OCSP response (RFC 6066 section 8) and the Authenticator accepted it
+    /// ([`Authenticator::on_certificate_status`]). It comes before [`Event::HandshakeComplete`]. `entry` is the index
+    /// of the certificate the response is for (0, the leaf: TLS 1.2 staples one response only); `response` is the
+    /// complete DER `OCSPResponse`, never parsed by this crate.
+    CertificateStatus {
+        /// The index in the chain of the certificate the response is for.
+        entry: usize,
+        /// The OCSP response.
+        response: Vec<u8>,
+    },
 }
 
 impl core::fmt::Debug for Event {
@@ -1740,6 +1870,11 @@ impl core::fmt::Debug for Event {
             Self::TruncatedClose => f.write_str("TruncatedClose"),
             Self::AlertReceived(a) => f.debug_tuple("AlertReceived").field(a).finish(),
             Self::AlertSent(a) => f.debug_tuple("AlertSent").field(a).finish(),
+            Self::CertificateStatus { entry, response } => write!(
+                f,
+                "CertificateStatus {{ entry: {entry}, response: {} octets }}",
+                response.len()
+            ),
         }
     }
 }
@@ -2265,7 +2400,15 @@ impl<A: Authenticator> Client<A> {
                         self.events.push_back(Event::AlertSent(alert));
                     }
                 }
-                Output::Established => self.events.push_back(Event::HandshakeComplete),
+                Output::Established => {
+                    if let Some(response) = self.hs.certificate_status() {
+                        self.events.push_back(Event::CertificateStatus {
+                            entry: 0,
+                            response: response.to_vec(),
+                        });
+                    }
+                    self.events.push_back(Event::HandshakeComplete);
+                }
                 Output::Closed => {
                     self.peer_closed = true;
                     self.events.push_back(Event::Closed);

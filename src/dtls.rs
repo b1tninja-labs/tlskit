@@ -332,6 +332,20 @@ impl<A: Authenticator> Client<A> {
         self.engine.extended_master_secret()
     }
 
+    /// The application protocol the server selected in ALPN (RFC 7301 section 3.1), when [`tls12::Config::alpn`]
+    /// offered some and the server answered one of them; see [`tls12::Handshake::alpn_protocol`].
+    #[must_use]
+    pub fn alpn_protocol(&self) -> Option<Vec<u8>> {
+        self.engine.alpn_protocol()
+    }
+
+    /// The OCSP response the server stapled (RFC 6066 section 8) after [`tls12::Config::request_certificate_status`],
+    /// as the complete DER `OCSPResponse` the Authenticator accepted; see [`tls12::Handshake::certificate_status`].
+    #[must_use]
+    pub fn certificate_status(&self) -> Option<&[u8]> {
+        self.engine.certificate_status()
+    }
+
     /// How many `HelloVerifyRequest`s have been accepted.
     #[must_use]
     pub const fn hello_verify_requests(&self) -> u8 {
