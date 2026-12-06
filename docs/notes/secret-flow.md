@@ -265,6 +265,7 @@ AArch64 application cores).
 | `gcm` | CT | carry-less product by `u64` multiplies over bit-masked operands (no table, no per-bit mask); tag compare is `ct::eq`; plaintext released only after the tag check |
 | `chacha`, `poly1305` | CT | add, rotate, xor, 32x32 to 64 multiplies (platform); final reduction by a mask behind `black_box` |
 | `sha1`, `sha2`, `Block` | CT | indices are round numbers and lengths; the only tables are `K256`/`K512`, indexed by round number |
+| `sha3` (Keccak-f, the sponge) | CT | the 17 branch sites are loops and `min` over the rate position and the input and output lengths, which are public; the permutation indexes fixed lane positions and the constant tables by round and lane number; read 2026-12-06 with the module, not re-read against disassembly |
 | `hmac`, `hkdf`, `prf` | CT | key and output lengths public; `Hmac::verify` uses `ct::eq` |
 | `mont::Field` | CT | fixed loops, masks behind `black_box`; `pow` branches and indexes on its exponent, always a public modulus-derived constant |
 | `x25519` | CT | fixed 255-step ladder, `cswap` by mask |
@@ -439,6 +440,27 @@ candidate shift is straight-line code over all limbs.
 | `sign_deterministic` | `d`, RFC 6979 state `K`, `V` | HMAC calls through the caller's `Hmac`; `while t.len() < $len`; `if in_range(&k)` else regenerate | yes: the generation loop and the retry | trip counts are fixed by lengths; the retry reveals that a rejected candidate (never used) was out of range (about 2^-32 on P-256), which RFC 6979 accepts; `kk`, `v`, `t` wiped, the key copy `x` and `k` in guards |
 | `verify`, `verify_der`, `parse_der`, `take_integer`, `encode_der`, `x_matches_r` | none (public) | all VT, `mul_add_vartime` | yes | public; `x_matches_r` compares public field elements with `==` |
 
+### `mlkem` (FIPS 203, 2026-12-06, `docs/notes/mlkem.md`)
+
+Read in full with the module. The secrets are the decapsulation key (`s`, the hash and `z`), the seeds `d` and `z`, the message `m`, the noise
+polynomials `y`, `e`, `e1`, `e2`, `r`, the decrypted message `m'`, `K'` and `K-bar`, and the shared secret. The 43 branch sites of `src/mlkem.rs` are:
+
+| Function | Secret input | Operation | Branch, index, VT? | Why acceptable |
+|---|---|---|---|---|
+| `ParameterSet` accessors (the `match self` sites), `by_params!` | none | choose `K` and the sizes | branch on the public parameter set | the set is part of the key's type |
+| `pow_mod`, `bitrev7`, `ZETAS`, `GAMMAS` | none | the tables, evaluated at compile time from the definition | `while`, `if` | compile-time constants; compared with Appendix A by `computed_tables_equal_appendix_a` |
+| `div_q`, `reduce`, `compress`, `decompress` | coefficients (secret) | multiply by `ceil(2^40 / q)` and shift; no `%`, no `/` by a runtime value | no | range proof in the doc comment of `div_q`; boundary cases in `division_by_q_is_exact_at_every_boundary` and `compress_and_decompress_match_the_rational_definition` |
+| `csubq`, `add`, `sub`, `mul` | coefficients | mask from the borrow of a wrapping subtraction, behind `black_box` | no | no `if` on a value |
+| `ntt`, `inverse_ntt`, `multiply_ntts` | polynomials | the butterflies | `while len`, `while start` on public loop variables; indices `j`, `j + len`, `zeta` index `k` are loop counters | no index depends on a coefficient |
+| `byte_encode`, `byte_decode` | coefficients, key octets | bit packing with an accumulator | `while bits >= 8`, `while bits >= d`, `if idx < N`, `if d == 12` on the position and the public width | the values never reach a condition |
+| `sample_ntt` (`while count < N`, `d1 < Q && count < N`, `d2 < Q && count < N`) | none at the point of use: the stream is `SHAKE128(rho \|\| j \|\| i)` | rejection sampling | VT in the output of SHAKE128 over public input | `rho` is the public seed of `ek` (FIPS 203 Appendix B); in key generation `rho` is derived from the secret `d` but is published in `ek` at once, so the number of squeezes reveals nothing `ek` does not |
+| `sample_poly_cbd` | the PRF output | popcount of bit pairs by public positions, `x + q - y` through `csubq` | no | the bit index is a function of the coefficient number only |
+| `k_pke_keygen`, `k_pke_encrypt`, `k_pke_decrypt` | `s`, `y`, `e`, `m` | straight-line over `0..K` | loops on `K` | `Secret` wipes every intermediate on every exit |
+| `decaps_internal` | `dk`, `c` | re-encrypt, `ct::eq` of `c` and `c'`, `ct::select_bytes` of `K'` and `J(z \|\| c)` | no branch on the comparison | the flag is never returned or branched on; operation trace test `mlkem::tests::decapsulation_performs_the_same_operations_for_valid_and_corrupted_ciphertexts`; timing `constant_time::measure_mlkem_decapsulation_and_encapsulation_classes` |
+| `EncapsulationKey::from_bytes`, `DecapsulationKey::from_bytes`, `decapsulate` (length checks, `return Err`) | none (lengths, public `ek` and `H(ek)`) | the input checks of sections 7.2 and 7.3 | branch on public lengths and on the hash check of public values | an invalid key or ciphertext length is refused before any secret is touched; the hash check uses `ct::eq` |
+| `draw32`, `generate`, `encapsulate` (`?`) | the random octets | propagate a failed source | branch on the source's failure only | the failure does not depend on the value drawn |
+| `Wipe::is_zero` (`.all(`) | none | compiled in test builds only | n/a | used by the wipe-observing tests |
+
 ### `bignum` and `rsa`
 
 | Function | Secret input | Operation | Branch, index, VT? | Why acceptable |
@@ -554,6 +576,7 @@ see a new `==` on a secret in an `engine` file.
 | `src/hmac.rs` | secret | 1 | 1 |
 | `src/lib.rs` | plan | - | 0 |
 | `src/md5.rs` | secret | 7 | 0 |
+| `src/mlkem.rs` | secret | 43 | 3 |
 | `src/mont.rs` | secret | 16 | 0 |
 | `src/p256.rs` | secret | 0 | 0 |
 | `src/ffdhe.rs` | secret | 25 | 0 |
@@ -569,6 +592,7 @@ see a new `==` on a secret in an `engine` file.
 | `src/rsa.rs` | secret | 108 | 4 |
 | `src/sha1.rs` | secret | 1 | 0 |
 | `src/sha2.rs` | secret | 0 | 0 |
+| `src/sha3.rs` | secret | 17 | 0 |
 | `src/sigverify.rs` | public | - | 0 |
 | `src/signer.rs` | engine | - | 0 |
 | `src/tls.rs` | engine | - | 0 |

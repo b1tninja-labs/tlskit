@@ -444,6 +444,30 @@ const INVENTORY: &[(&str, &str, Class, &str)] = &[
         "a validated public value, which is on the wire",
     ),
     (
+        "mlkem.rs",
+        "DecapsulationKey",
+        Class::Secret,
+        "an ML-KEM decapsulation key: dk_PKE, ek, H(ek) and the implicit rejection value z",
+    ),
+    (
+        "mlkem.rs",
+        "SharedSecret",
+        Class::Secret,
+        "the ML-KEM shared secret key",
+    ),
+    (
+        "mlkem.rs",
+        "EncapsulationKey",
+        Class::Public,
+        "an ML-KEM encapsulation key, which is on the wire",
+    ),
+    (
+        "mlkem.rs",
+        "MlKemError",
+        Class::Public,
+        "a fixed message naming the failed check; no input octet",
+    ),
+    (
         "tls13.rs",
         "ExtraSecrets",
         Class::Secret,
@@ -1217,6 +1241,14 @@ const INVENTORY: &[(&str, &str, Class, &str)] = &[
     ),
 ];
 
+/// An encapsulation key whose first coefficient is 4095 (not below q): the modulus check refuses it.
+fn marks_ek_bad(ek: &tlskit::mlkem::EncapsulationKey) -> Vec<u8> {
+    let mut b = ek.as_bytes().to_vec();
+    b[0] = 0xff;
+    b[1] |= 0x0f;
+    b
+}
+
 fn id(file: &str, name: &str) -> String {
     format!("{file}::{name}")
 }
@@ -1452,6 +1484,52 @@ fn primitives(cov: &mut Coverage) {
     assert_debug_clean("ffdhe::SharedSecret", &ff_z, &marks);
     cov.hit("ffdhe.rs", "SecretKey");
     cov.hit("ffdhe.rs", "SharedSecret");
+    // ML-KEM: the decapsulation key (and the seeds it came from) and the shared secret, for every parameter set, in
+    // `{:?}` and `{:#?}`; the errors name a check and carry no input.
+    for p in [
+        tlskit::mlkem::ParameterSet::MlKem512,
+        tlskit::mlkem::ParameterSet::MlKem768,
+        tlskit::mlkem::ParameterSet::MlKem1024,
+    ] {
+        let d: [u8; 32] = marked(16, 32).try_into().unwrap();
+        let z: [u8; 32] = marked(17, 32).try_into().unwrap();
+        let m: [u8; 32] = marked(18, 32).try_into().unwrap();
+        let (ek, dk) = tlskit::mlkem::generate_from_seed(p, &d, &z);
+        let (ct, ss) = tlskit::mlkem::encapsulate_with_message(&ek, &m);
+        let dk_bytes = dk.as_bytes().to_vec();
+        let ss_bytes = ss.as_bytes().to_vec();
+        let marks: Marks = vec![
+            ("mlkem seed d", &d),
+            ("mlkem seed z", &z),
+            ("mlkem message m", &m),
+            ("mlkem dk_PKE", &dk_bytes[..64]),
+            ("mlkem dk tail", &dk_bytes[dk_bytes.len() - 64..]),
+            ("mlkem shared secret", &ss_bytes),
+        ];
+        assert_debug_clean("mlkem::DecapsulationKey", &dk, &marks);
+        assert_debug_clean("mlkem::SharedSecret", &ss, &marks);
+        assert_debug_clean("mlkem::EncapsulationKey", &ek, &marks);
+        let e = tlskit::mlkem::decapsulate(&dk, &ct[1..]).unwrap_err();
+        assert_debug_clean("mlkem ciphertext length", &e, &marks);
+        assert_no_leak("mlkem ciphertext length display", &e.to_string(), &marks);
+        assert_error_clean("mlkem ciphertext length", &Error::from(e), &marks);
+        let e = tlskit::mlkem::DecapsulationKey::from_bytes(p, &dk_bytes[1..]).unwrap_err();
+        assert_debug_clean("mlkem dk length", &e, &marks);
+        assert_no_leak("mlkem dk length display", &e.to_string(), &marks);
+        assert_error_clean("mlkem dk length", &Error::from(e), &marks);
+        let mut bad = dk_bytes.clone();
+        bad[384 * p.k() + 3] ^= 1;
+        let e = tlskit::mlkem::DecapsulationKey::from_bytes(p, &bad).unwrap_err();
+        assert_debug_clean("mlkem dk hash", &e, &marks);
+        assert_no_leak("mlkem dk hash display", &e.to_string(), &marks);
+        assert_error_clean("mlkem dk hash", &Error::from(e), &marks);
+        let e = tlskit::mlkem::EncapsulationKey::from_bytes(p, &marks_ek_bad(&ek)).unwrap_err();
+        assert_debug_clean("mlkem ek modulus", &e, &marks);
+        assert_no_leak("mlkem ek modulus display", &e.to_string(), &marks);
+        assert_error_clean("mlkem ek modulus", &Error::from(e), &marks);
+    }
+    cov.hit("mlkem.rs", "DecapsulationKey");
+    cov.hit("mlkem.rs", "SharedSecret");
     let mut extra = tlskit::tls13::ExtraSecrets::default();
     extra.p521_secret = Some(<[u8; 66]>::try_from(p521_bytes.clone()).unwrap());
     extra.ffdhe_secrets.push((g, exp.clone()));
@@ -2788,6 +2866,8 @@ const WIPES: &[(&str, &str, Wipe)] = &[
     ("tls13.rs", "ExtraSecrets", Own),
     ("ffdhe.rs", "SecretKey", Via("ct.rs", "Secret")),
     ("ffdhe.rs", "SharedSecret", Via("ct.rs", "Secret")),
+    ("mlkem.rs", "DecapsulationKey", Via("ct.rs", "Secret")),
+    ("mlkem.rs", "SharedSecret", Via("ct.rs", "Secret")),
     ("tls13.rs", "Handshake", Via("tls13_keys.rs", "Secret")),
     ("tls13.rs", "Secrets", Via("tls13_keys.rs", "Secret")),
     ("tls13.rs", "TrafficKeys", Via("tls13_keys.rs", "Secret")),
