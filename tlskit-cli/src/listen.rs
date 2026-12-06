@@ -9,13 +9,11 @@ use tlskit::Result as TlsResult;
 use tlskit::auth::{
     Authenticator, ClientAuth, ClientAuthConfig, ServerAuth, SignatureScheme, Verdict,
 };
-use tlskit::signer::{EcdsaSigner, RsaPkcs1Signer, RsaPssSigner};
+use tlskit::signer::{EcdsaSigner, RsaPssSigner};
 use tlskit::tls12_msg::{CipherSuite as Suite12, NamedGroup as Group12};
-use tlskit::tls12_server::{
-    Credential, Server as Server12, ServerConfig as Config12, Signer as Signer12,
-};
+use tlskit::tls12_server::{Credential, Server as Server12, ServerConfig as Config12};
 use tlskit::tls12_server_resume::{Resumption12, SessionCache12};
-use tlskit::tls13::{CipherSuite as Suite13, NamedGroup as Group13};
+use tlskit::tls13::{CipherSuite as Suite13, ExtraSecrets, NamedGroup as Group13};
 use tlskit::tls13_server::{Server as Server13, ServerConfig as Config13, Signer as Signer13};
 use tlskit::tls13_server_resume::{Resumption13, TicketKey, TicketLedger};
 use tlskit_io::clock::MonotonicClock;
@@ -49,7 +47,7 @@ pub fn spec() -> Spec {
             Flag {
                 name: "key",
                 value: Some("PEM"),
-                help: "private key of the leaf (PKCS#8, PKCS#1 or SEC1 PEM, unencrypted) - required",
+                help: "private key of the leaf (PKCS#8, PKCS#1 or SEC1 PEM, unencrypted; RSA, RSASSA-PSS, P-256, P-384 or P-521) - required",
             },
             Flag {
                 name: "bind",
@@ -79,7 +77,7 @@ pub fn spec() -> Spec {
             Flag {
                 name: "groups",
                 value: Some("a,b"),
-                help: "key exchange groups accepted (default: x25519, secp256r1, secp384r1)",
+                help: "key exchange groups accepted: x25519, secp256r1, secp384r1, secp521r1, ffdhe2048..ffdhe8192 (the ffdhe groups are TLS 1.3 only); default: x25519, secp256r1, secp384r1",
             },
             Flag {
                 name: "request-client-cert",
@@ -150,20 +148,14 @@ impl Signer13 for Signer13Any {
     }
 }
 
-fn signer13(key: PrivateKey) -> Signer13Any {
-    match key {
+fn signer13(key: PrivateKey) -> Result<Signer13Any, String> {
+    Ok(match key {
         PrivateKey::Rsa(k) => Signer13Any::Pss(RsaPssSigner::new(k, random::boxed())),
+        PrivateKey::RsaPss { key, hash } => Signer13Any::Pss(certs::pss_pss_signer(key, hash)?),
         PrivateKey::P256(k) => Signer13Any::Ec(EcdsaSigner::p256(k)),
         PrivateKey::P384(k) => Signer13Any::Ec(EcdsaSigner::p384(k)),
-    }
-}
-
-fn signer12(key: PrivateKey) -> Box<dyn Signer12 + Send> {
-    match key {
-        PrivateKey::Rsa(k) => Box::new(RsaPkcs1Signer::new(k)),
-        PrivateKey::P256(k) => Box::new(EcdsaSigner::p256(k)),
-        PrivateKey::P384(k) => Box::new(EcdsaSigner::p384(k)),
-    }
+        PrivateKey::P521(k) => Signer13Any::Ec(EcdsaSigner::p521(k)),
+    })
 }
 
 /// What the listener learned about the client's certificate, for the report.
@@ -209,6 +201,38 @@ impl Authenticator for ClientVerifier {
             certs::LeafCheck::Failed(a) => Verdict::Reject(a),
         }
     }
+}
+
+/// The request's scheme list: the library's usual one, with `ecdsa_secp521r1_sha512` after the other ECDSA schemes and
+/// the three `rsa_pss_pss_*` schemes after `rsa_pss_rsae_*`, so a client whose only key is P-521 or `id-RSASSA-PSS`
+/// (RFC 9846 section 4.3.3) can answer. Each is verified by `certs::verify_leaf`, which also checks that the scheme fits
+/// the key in the certificate.
+fn client_auth(mut c: ClientAuthConfig) -> ClientAuthConfig {
+    let ecdsa384 = SignatureScheme::ECDSA_SECP384R1_SHA384;
+    let at = c
+        .signature_algorithms
+        .iter()
+        .position(|s| *s == ecdsa384)
+        .map_or(c.signature_algorithms.len(), |i| i + 1);
+    c.signature_algorithms
+        .insert(at, tlskit::sigverify::ECDSA_SECP521R1_SHA512);
+    let rsae512 = SignatureScheme::RSA_PSS_RSAE_SHA512;
+    let at = c
+        .signature_algorithms
+        .iter()
+        .position(|s| *s == rsae512)
+        .map_or(c.signature_algorithms.len(), |i| i + 1);
+    for (i, s) in [
+        tlskit::sigverify::RSA_PSS_PSS_SHA256,
+        tlskit::sigverify::RSA_PSS_PSS_SHA384,
+        tlskit::sigverify::RSA_PSS_PSS_SHA512,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        c.signature_algorithms.insert(at + i, s);
+    }
+    c
 }
 
 struct Setup {
@@ -259,10 +283,24 @@ fn build13(s: &Setup) -> Result<(Server13<Signer13Any>, SeenClient), String> {
     if !s.groups.is_empty() {
         cfg.groups = s.groups.iter().map(|g| Group13(*g)).collect();
     }
+    let extra_codes: Vec<u16> = cfg
+        .groups
+        .iter()
+        .map(|g| g.0)
+        .filter(|g| matches!(g, 0x0019 | 0x0100..=0x0104))
+        .collect();
+    let plain: Vec<Group13> = cfg
+        .groups
+        .iter()
+        .filter(|g| !extra_codes.contains(&g.0))
+        .map(|g| Group13(g.0))
+        .collect();
     let inputs =
-        random::server_inputs(&cfg.groups).map_err(|e| format!("cannot draw secrets: {e:?}"))?;
+        random::server_inputs(&plain).map_err(|e| format!("cannot draw secrets: {e:?}"))?;
+    let extra = ExtraSecrets::from_random(&mut random::OsRandom, &extra_codes)
+        .map_err(|e| format!("cannot draw secrets: {e:?}"))?;
     let (verifier, seen) = client_verifier(s);
-    let mut server = Server13::new(cfg, inputs, signer13(key))
+    let mut server = Server13::new_with_groups(cfg, inputs, extra, signer13(key)?)
         .map_err(|e| format!("TLS 1.3 server: {e:?}"))?
         .with_client_authenticator(verifier);
     if s.resume {
@@ -283,7 +321,10 @@ fn build13(s: &Setup) -> Result<(Server13<Signer13Any>, SeenClient), String> {
 
 fn build12(s: &Setup) -> Result<(Server12, SeenClient), String> {
     let key = certs::load_private_key(&s.key_text)?;
-    let mut cfg = Config12::new(vec![Credential::ecdhe(s.chain.clone(), signer12(key))]);
+    let mut cfg = Config12::new(vec![Credential::ecdhe(
+        s.chain.clone(),
+        certs::server_signer12(key)?,
+    )]);
     if !s.suites.is_empty() {
         cfg.cipher_suites = s
             .suites
@@ -293,7 +334,20 @@ fn build12(s: &Setup) -> Result<(Server12, SeenClient), String> {
             .collect();
     }
     if !s.groups.is_empty() {
-        cfg.groups = s.groups.iter().map(|g| Group12(*g)).collect();
+        // The RFC 7919 groups are TLS 1.3 only (RFC 10015 forbids finite-field DH in TLS 1.2); secp521r1 serves both.
+        let g12: Vec<Group12> = s
+            .groups
+            .iter()
+            .filter(|g| !(0x0100..=0x0104).contains(*g))
+            .map(|g| Group12(*g))
+            .collect();
+        if g12.is_empty() {
+            return Err(
+                "--groups lists only finite-field groups, which TLS 1.2 may not use (RFC 10015)"
+                    .into(),
+            );
+        }
+        cfg.groups = g12;
     }
     cfg.tls13_capable = s.max13;
     cfg.client_auth = s.client_auth.clone();
@@ -365,6 +419,16 @@ fn run_inner(args: &Args, out: &Out) -> Result<i32, (i32, String)> {
         certs::load_chain(&cert_text).map_err(|e| usage(format!("--cert {cert_path}: {e}")))?;
     certs::load_private_key(&key_text).map_err(|e| usage(format!("--key {key_path}: {e}")))?;
     let (floor, ceiling) = version_range(args).map_err(usage)?;
+    let groups = groups(args).map_err(usage)?.unwrap_or_default();
+    if !groups.is_empty()
+        && groups.iter().all(|g| (0x0100..=0x0104).contains(g))
+        && ceiling < tlskit::tls::ProtocolVersion::Tls13
+    {
+        return Err(usage(
+            "--groups lists only finite-field groups, which are TLS 1.3 only (RFC 10015): raise --max-version to 1.3"
+                .into(),
+        ));
+    }
     let setup = Setup {
         chain,
         cert_text,
@@ -372,7 +436,7 @@ fn run_inner(args: &Args, out: &Out) -> Result<i32, (i32, String)> {
         min12: floor <= tlskit::tls::ProtocolVersion::Tls12,
         max13: ceiling >= tlskit::tls::ProtocolVersion::Tls13,
         suites: suites(args).map_err(usage)?.unwrap_or_default(),
-        groups: groups(args).map_err(usage)?.unwrap_or_default(),
+        groups,
         alpn: args
             .value("alpn")
             .map(|t| csv(t).map(|v| v.into_iter().map(String::into_bytes).collect::<Vec<_>>()))
@@ -391,8 +455,8 @@ fn run_inner(args: &Args, out: &Out) -> Result<i32, (i32, String)> {
             args.flag("require-client-cert"),
             args.flag("request-client-cert"),
         ) {
-            (true, _) => Some(ClientAuthConfig::required()),
-            (false, true) => Some(ClientAuthConfig::optional()),
+            (true, _) => Some(client_auth(ClientAuthConfig::required())),
+            (false, true) => Some(client_auth(ClientAuthConfig::optional())),
             (false, false) => None,
         },
         client_pins: args

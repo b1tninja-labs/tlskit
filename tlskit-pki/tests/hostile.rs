@@ -40,7 +40,14 @@ fn key_readers(der: &[u8]) {
 
 #[test]
 fn every_truncation_of_every_fixture_is_an_error_not_a_panic() {
-    for pem_text in [RSA_CRT, P256_CRT, P384_CRT, RFC7468_FIG16] {
+    for pem_text in [
+        RSA_CRT,
+        P256_CRT,
+        P384_CRT,
+        P521_CRT,
+        PSS256_CRT,
+        RFC7468_FIG16,
+    ] {
         let der = der_of(pem_text);
         for n in 0..der.len() {
             quiet(&format!("cert truncated to {n}"), || {
@@ -57,7 +64,8 @@ fn every_truncation_of_every_fixture_is_an_error_not_a_panic() {
         }
     }
     for pem_text in [
-        RSA_PK8, RSA_PK1, P256_PK8, P256_SEC1, P384_PK8, P384_SEC1, P256_ENC,
+        RSA_PK8, RSA_PK1, P256_PK8, P256_SEC1, P384_PK8, P384_SEC1, P521_PK8, P521_SEC1,
+        PSS256_PK8, P256_ENC,
     ] {
         let der = der_of(pem_text);
         for n in 0..der.len() {
@@ -104,9 +112,37 @@ fn every_single_bit_flip_in_the_certificates_and_ec_keys_is_survived() {
 }
 
 #[test]
+fn p521_and_rsa_pss_bit_flips_sampled() {
+    // A P-521 point check or key derivation costs far more than P-256's in a debug build, so sample every 5th octet
+    // with all eight bits instead of every octet.
+    for pem_text in [P521_CRT, PSS256_CRT] {
+        let der = der_of(pem_text);
+        for i in (0..der.len()).step_by(5) {
+            for bit in 0..8 {
+                let mut m = der.clone();
+                m[i] ^= 1 << bit;
+                quiet(&format!("cert byte {i} bit {bit}"), || {
+                    certificate_readers(&m)
+                });
+            }
+        }
+    }
+    for pem_text in [P521_PK8, P521_SEC1] {
+        let der = der_of(pem_text);
+        for i in (0..der.len()).step_by(5) {
+            for bit in 0..8 {
+                let mut m = der.clone();
+                m[i] ^= 1 << bit;
+                quiet(&format!("key byte {i} bit {bit}"), || key_readers(&m));
+            }
+        }
+    }
+}
+
+#[test]
 fn rsa_bit_flips_sampled() {
     // A flipped RSA key that still parses costs a modular exponentiation in `check_pair`, so sample.
-    for pem_text in [RSA_PK8, RSA_PK1] {
+    for pem_text in [RSA_PK8, RSA_PK1, PSS256_PK8] {
         let der = der_of(pem_text);
         for i in (0..der.len()).step_by(13) {
             let mut m = der.clone();

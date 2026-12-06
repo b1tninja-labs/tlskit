@@ -33,6 +33,18 @@ pub fn printable(bytes: &[u8]) -> String {
     s
 }
 
+/// A GREASE value (RFC 8701 section 2): `0x0A0A`, `0x1A1A` up to `0xFAFA`. The same sixteen 16-bit values are reserved for
+/// cipher suites, extensions, named groups, signature algorithms and versions, and the same pattern as octets for ALPN
+/// identifiers. A peer that sends one is exercising the extension points; it never means anything else.
+#[must_use]
+pub const fn is_grease(v: u16) -> bool {
+    (v >> 8) == (v & 0xff) && (v & 0x0f) == 0x0a
+}
+
+fn grease(v: u16) -> String {
+    format!("GREASE(0x{v:04x})")
+}
+
 /// Decodes hex (either case); `None` for an odd length or a non-hex character.
 #[must_use]
 pub fn unhex(text: &str) -> Option<Vec<u8>> {
@@ -100,7 +112,13 @@ pub fn handshake_type(t: u8) -> String {
 #[must_use]
 pub fn extension(t: u16) -> String {
     let n = match t {
+        _ if is_grease(t) => return grease(t),
         0 => "server_name",
+        // RFC 6066 section 1.1: the extension types of the original list.
+        1 => "max_fragment_length",
+        2 => "client_certificate_url",
+        3 => "trusted_ca_keys",
+        4 => "truncated_hmac",
         5 => "status_request",
         10 => "supported_groups",
         11 => "ec_point_formats",
@@ -108,9 +126,13 @@ pub fn extension(t: u16) -> String {
         14 => "use_srtp",
         15 => "heartbeat",
         16 => "application_layer_protocol_negotiation",
+        // RFC 6961 section 2.1 (obsolete), RFC 6962 section 6 (obsolete; RFC 9162 replaces it), RFC 7366 section 5.
+        17 => "status_request_v2",
+        18 => "signed_certificate_timestamp",
         19 => "client_certificate_type",
         20 => "server_certificate_type",
         21 => "padding",
+        22 => "encrypt_then_mac",
         23 => "extended_master_secret",
         35 => "session_ticket",
         27 => "compress_certificate",
@@ -144,6 +166,45 @@ pub fn extension(t: u16) -> String {
 #[must_use]
 pub fn group(g: u16) -> String {
     let n = match g {
+        _ if is_grease(g) => return grease(g),
+        // RFC 4492 section 5.1.1 (obsolete; RFC 8422 keeps 23 to 25, 29 and 30 and deprecates the rest).
+        0x0001..=0x0016 => {
+            const OLD: [&str; 22] = [
+                "sect163k1",
+                "sect163r1",
+                "sect163r2",
+                "sect193r1",
+                "sect193r2",
+                "sect233k1",
+                "sect233r1",
+                "sect239k1",
+                "sect283k1",
+                "sect283r1",
+                "sect409k1",
+                "sect409r1",
+                "sect571k1",
+                "sect571r1",
+                "secp160k1",
+                "secp160r1",
+                "secp160r2",
+                "secp192k1",
+                "secp192r1",
+                "secp224k1",
+                "secp224r1",
+                "secp256k1",
+            ];
+            OLD[usize::from(g) - 1]
+        }
+        0xff01 => "arbitrary_explicit_prime_curves",
+        0xff02 => "arbitrary_explicit_char2_curves",
+        // RFC 7027 section 2 (TLS 1.2), RFC 8734 section 3 (TLS 1.3), RFC 8998 section 2.
+        26 => "brainpoolP256r1",
+        27 => "brainpoolP384r1",
+        28 => "brainpoolP512r1",
+        31 => "brainpoolP256r1tls13",
+        32 => "brainpoolP384r1tls13",
+        33 => "brainpoolP512r1tls13",
+        41 => "curveSM2",
         0x0017 => "secp256r1",
         0x0018 => "secp384r1",
         0x0019 => "secp521r1",
@@ -173,6 +234,7 @@ pub fn group_from_name(n: &str) -> Option<u16> {
 #[must_use]
 pub fn scheme(s: u16) -> String {
     let n = match s {
+        _ if is_grease(s) => return grease(s),
         0x0401 => "rsa_pkcs1_sha256",
         0x0501 => "rsa_pkcs1_sha384",
         0x0601 => "rsa_pkcs1_sha512",
@@ -189,6 +251,15 @@ pub fn scheme(s: u16) -> String {
         0x080b => "rsa_pss_pss_sha512",
         0x0201 => "rsa_pkcs1_sha1",
         0x0203 => "ecdsa_sha1",
+        // RFC 8734 section 4, RFC 9963 section 3 (a server may ask for them in a CertificateRequest only), RFC 8998
+        // section 2.
+        0x081a => "ecdsa_brainpoolP256r1tls13_sha256",
+        0x081b => "ecdsa_brainpoolP384r1tls13_sha384",
+        0x081c => "ecdsa_brainpoolP512r1tls13_sha512",
+        0x0420 => "rsa_pkcs1_sha256_legacy",
+        0x0520 => "rsa_pkcs1_sha384_legacy",
+        0x0620 => "rsa_pkcs1_sha512_legacy",
+        0x0708 => "sm2sig_sm3",
         // Not an IANA code point: the crate's own value for the `MD5 || SHA-1` RSA signature of TLS 1.0 and 1.1
         // (`tlskit::sigverify::LEGACY_RSA_MD5_SHA1`), which the report shows for those versions.
         0xfe01 => "rsa_md5_sha1",
@@ -201,7 +272,8 @@ pub fn scheme(s: u16) -> String {
 #[must_use]
 pub fn scheme_from_name(n: &str) -> Option<u16> {
     [
-        0x0401, 0x0501, 0x0601, 0x0403, 0x0503, 0x0804, 0x0805, 0x0806, 0x0809, 0x080a, 0x080b,
+        0x0401, 0x0501, 0x0601, 0x0403, 0x0503, 0x0603, 0x0804, 0x0805, 0x0806, 0x0809, 0x080a,
+        0x080b,
     ]
     .into_iter()
     .find(|s| scheme(*s) == n)
@@ -237,15 +309,94 @@ pub const SUITES: &[(u16, &str)] = &[
 /// A cipher suite as `NAME (0xXXXX)`.
 #[must_use]
 pub fn suite(c: u16) -> String {
+    if is_grease(c) {
+        return grease(c);
+    }
     SUITES
         .iter()
         .chain(SIGNALLING_VALUES)
+        .chain(NAMED_ONLY_SUITES)
         .find(|(v, _)| *v == c)
         .map_or_else(
             || format!("unknown_suite(0x{c:04x})"),
             |(_, n)| format!("{n} (0x{c:04x})"),
         )
 }
+
+/// Cipher suites the crate does not implement but a `ClientHello` commonly lists: named by `inspect` and the report, never
+/// accepted by [`suite_from_text`] (a user cannot ask for a suite the crate cannot negotiate). Each value and name is the
+/// one the defining RFC gives: RFC 5246 appendix A.5, RFC 5288 section 3, RFC 4492 section 6 (obsolete; RFC 8422 no longer
+/// lists them), RFC 5289 sections 3.1 and 3.2, RFC 7905 section 2, RFC 9846 appendix B.4 and RFC 8998 section 2.
+const NAMED_ONLY_SUITES: &[(u16, &str)] = &[
+    (0x0001, "TLS_RSA_WITH_NULL_MD5"),
+    (0x0002, "TLS_RSA_WITH_NULL_SHA"),
+    (0x0004, "TLS_RSA_WITH_RC4_128_MD5"),
+    (0x0005, "TLS_RSA_WITH_RC4_128_SHA"),
+    (0x000a, "TLS_RSA_WITH_3DES_EDE_CBC_SHA"),
+    (0x0013, "TLS_DHE_DSS_WITH_3DES_EDE_CBC_SHA"),
+    (0x0016, "TLS_DHE_RSA_WITH_3DES_EDE_CBC_SHA"),
+    (0x0032, "TLS_DHE_DSS_WITH_AES_128_CBC_SHA"),
+    (0x0033, "TLS_DHE_RSA_WITH_AES_128_CBC_SHA"),
+    (0x0038, "TLS_DHE_DSS_WITH_AES_256_CBC_SHA"),
+    (0x0039, "TLS_DHE_RSA_WITH_AES_256_CBC_SHA"),
+    (0x003b, "TLS_RSA_WITH_NULL_SHA256"),
+    (0x003c, "TLS_RSA_WITH_AES_128_CBC_SHA256"),
+    (0x003d, "TLS_RSA_WITH_AES_256_CBC_SHA256"),
+    (0x0040, "TLS_DHE_DSS_WITH_AES_128_CBC_SHA256"),
+    (0x0067, "TLS_DHE_RSA_WITH_AES_128_CBC_SHA256"),
+    (0x006a, "TLS_DHE_DSS_WITH_AES_256_CBC_SHA256"),
+    (0x006b, "TLS_DHE_RSA_WITH_AES_256_CBC_SHA256"),
+    (0x009c, "TLS_RSA_WITH_AES_128_GCM_SHA256"),
+    (0x009d, "TLS_RSA_WITH_AES_256_GCM_SHA384"),
+    (0x009e, "TLS_DHE_RSA_WITH_AES_128_GCM_SHA256"),
+    (0x009f, "TLS_DHE_RSA_WITH_AES_256_GCM_SHA384"),
+    (0x00a0, "TLS_DH_RSA_WITH_AES_128_GCM_SHA256"),
+    (0x00a1, "TLS_DH_RSA_WITH_AES_256_GCM_SHA384"),
+    (0x00a2, "TLS_DHE_DSS_WITH_AES_128_GCM_SHA256"),
+    (0x00a3, "TLS_DHE_DSS_WITH_AES_256_GCM_SHA384"),
+    (0x00a4, "TLS_DH_DSS_WITH_AES_128_GCM_SHA256"),
+    (0x00a5, "TLS_DH_DSS_WITH_AES_256_GCM_SHA384"),
+    (0x00a6, "TLS_DH_anon_WITH_AES_128_GCM_SHA256"),
+    (0x00a7, "TLS_DH_anon_WITH_AES_256_GCM_SHA384"),
+    (0x00c6, "TLS_SM4_GCM_SM3"),
+    (0x00c7, "TLS_SM4_CCM_SM3"),
+    (0x1304, "TLS_AES_128_CCM_SHA256"),
+    (0x1305, "TLS_AES_128_CCM_8_SHA256"),
+    (0xc001, "TLS_ECDH_ECDSA_WITH_NULL_SHA"),
+    (0xc002, "TLS_ECDH_ECDSA_WITH_RC4_128_SHA"),
+    (0xc003, "TLS_ECDH_ECDSA_WITH_3DES_EDE_CBC_SHA"),
+    (0xc004, "TLS_ECDH_ECDSA_WITH_AES_128_CBC_SHA"),
+    (0xc005, "TLS_ECDH_ECDSA_WITH_AES_256_CBC_SHA"),
+    (0xc006, "TLS_ECDHE_ECDSA_WITH_NULL_SHA"),
+    (0xc007, "TLS_ECDHE_ECDSA_WITH_RC4_128_SHA"),
+    (0xc008, "TLS_ECDHE_ECDSA_WITH_3DES_EDE_CBC_SHA"),
+    (0xc00b, "TLS_ECDH_RSA_WITH_NULL_SHA"),
+    (0xc00c, "TLS_ECDH_RSA_WITH_RC4_128_SHA"),
+    (0xc00d, "TLS_ECDH_RSA_WITH_3DES_EDE_CBC_SHA"),
+    (0xc00e, "TLS_ECDH_RSA_WITH_AES_128_CBC_SHA"),
+    (0xc00f, "TLS_ECDH_RSA_WITH_AES_256_CBC_SHA"),
+    (0xc010, "TLS_ECDHE_RSA_WITH_NULL_SHA"),
+    (0xc011, "TLS_ECDHE_RSA_WITH_RC4_128_SHA"),
+    (0xc012, "TLS_ECDHE_RSA_WITH_3DES_EDE_CBC_SHA"),
+    (0xc015, "TLS_ECDH_anon_WITH_NULL_SHA"),
+    (0xc016, "TLS_ECDH_anon_WITH_RC4_128_SHA"),
+    (0xc017, "TLS_ECDH_anon_WITH_3DES_EDE_CBC_SHA"),
+    (0xc018, "TLS_ECDH_anon_WITH_AES_128_CBC_SHA"),
+    (0xc019, "TLS_ECDH_anon_WITH_AES_256_CBC_SHA"),
+    (0xc025, "TLS_ECDH_ECDSA_WITH_AES_128_CBC_SHA256"),
+    (0xc026, "TLS_ECDH_ECDSA_WITH_AES_256_CBC_SHA384"),
+    (0xc029, "TLS_ECDH_RSA_WITH_AES_128_CBC_SHA256"),
+    (0xc02a, "TLS_ECDH_RSA_WITH_AES_256_CBC_SHA384"),
+    (0xc02d, "TLS_ECDH_ECDSA_WITH_AES_128_GCM_SHA256"),
+    (0xc02e, "TLS_ECDH_ECDSA_WITH_AES_256_GCM_SHA384"),
+    (0xc031, "TLS_ECDH_RSA_WITH_AES_128_GCM_SHA256"),
+    (0xc032, "TLS_ECDH_RSA_WITH_AES_256_GCM_SHA384"),
+    (0xccaa, "TLS_DHE_RSA_WITH_CHACHA20_POLY1305_SHA256"),
+    (0xccab, "TLS_PSK_WITH_CHACHA20_POLY1305_SHA256"),
+    (0xccac, "TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256"),
+    (0xccad, "TLS_DHE_PSK_WITH_CHACHA20_POLY1305_SHA256"),
+    (0xccae, "TLS_RSA_PSK_WITH_CHACHA20_POLY1305_SHA256"),
+];
 
 /// The signalling cipher suite values a `ClientHello` may carry (they are not suites and never negotiated): named in
 /// `inspect` so that the hello of `connect --fallback-scsv` and of a client that sends the renegotiation SCSV does not
@@ -271,6 +422,7 @@ pub fn suite_from_text(t: &str) -> Option<u16> {
 #[must_use]
 pub fn version_field(v: u16) -> String {
     match v {
+        _ if is_grease(v) => grease(v),
         0x0300 => "SSL 3.0".to_owned(),
         0x0301 => "TLS 1.0".to_owned(),
         0x0302 => "TLS 1.1".to_owned(),

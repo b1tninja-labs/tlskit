@@ -148,6 +148,12 @@ pub fn verify_leaf_with(
         Ok(p) => p,
         Err(e) => return LeafCheck::KeyUnavailable(e.to_string()),
     };
+    // RFC 9846 section 4.3.3: the key in the certificate MUST be of the type the scheme needs. An `rsaEncryption` key
+    // with `rsa_pss_pss_*`, an `id-RSASSA-PSS` key with `rsa_pss_rsae_*` or PKCS#1 v1.5 (or with another hash than the
+    // one its parameters name), an EC key with an RSA scheme: refused before any arithmetic.
+    if !public.admits_scheme(scheme) {
+        return LeafCheck::Failed(tlskit::Alert::IllegalParameter);
+    }
     // The strict policy refuses a hash weaker than the curve in TLS 1.2 (SHA-256 on a P-384 key), which OpenSSL
     // servers choose with a P-384 certificate. The CLI admits that pairing (the key and the signature still have to
     // verify) but never a SHA-1 scheme, which `Policy::allow_legacy` would also admit.
@@ -210,6 +216,44 @@ pub fn load_chain(pem_text: &str) -> Result<Vec<Vec<u8>>, String> {
     certificates_from_bytes(pem_text.as_bytes())
 }
 
+/// The TLS 1.2 (and DTLS 1.2) server signer for a key: PKCS#1 v1.5 for an `rsaEncryption` key, ECDSA for an EC key, and
+/// for an `id-RSASSA-PSS` key RSASSA-PSS with the `rsa_pss_pss_*` schemes (only the hash its parameters name, if they
+/// name one; RFC 9846 section 4.3.3 says a TLS 1.2 peer that offers RSASSA-PSS accepts it).
+///
+/// # Errors
+///
+/// A scheme list the signer refuses (never for a loaded key).
+pub fn server_signer12(
+    key: key::PrivateKey,
+) -> Result<Box<dyn tlskit::tls12_server::Signer + Send>, String> {
+    use tlskit::signer::{EcdsaSigner, RsaPkcs1Signer};
+    Ok(match key {
+        key::PrivateKey::Rsa(k) => Box::new(RsaPkcs1Signer::new(k)),
+        key::PrivateKey::RsaPss { key, hash } => Box::new(pss_pss_signer(key, hash)?),
+        key::PrivateKey::P256(k) => Box::new(EcdsaSigner::p256(k)),
+        key::PrivateKey::P384(k) => Box::new(EcdsaSigner::p384(k)),
+        key::PrivateKey::P521(k) => Box::new(EcdsaSigner::p521(k)),
+    })
+}
+
+/// The `rsa_pss_pss_*` signer of an `id-RSASSA-PSS` key, restricted to the hash its parameters name.
+///
+/// # Errors
+///
+/// The signer refuses the scheme (never for the hashes of [`key::PssHash`]).
+pub fn pss_pss_signer(
+    key: tlskit::rsa::RsaPrivateKey,
+    hash: Option<key::PssHash>,
+) -> Result<tlskit::signer::RsaPssSigner, String> {
+    let signer = tlskit::signer::RsaPssSigner::new_pss_pss(key, tlskit_io::random::boxed());
+    match hash {
+        Some(h) => signer
+            .with_schemes(&[h.scheme()])
+            .map_err(|e| e.to_string()),
+        None => Ok(signer),
+    }
+}
+
 /// A signer for a client certificate whose key is RSA: `rsa_pss_rsae_*` first (the only RSA signatures TLS 1.3 may
 /// carry in a `CertificateVerify`, and what TLS 1.2 servers list first), then PKCS#1 v1.5 for TLS 1.2 peers that list
 /// nothing else. The engine picks the first of these the server's request lists.
@@ -257,8 +301,10 @@ pub fn client_credential(
                 SignatureScheme::RSA_PKCS1_SHA512,
             ],
         }),
+        key::PrivateKey::RsaPss { key, hash } => Box::new(pss_pss_signer(key, hash)?),
         key::PrivateKey::P256(k) => Box::new(EcdsaSigner::p256(k)),
         key::PrivateKey::P384(k) => Box::new(EcdsaSigner::p384(k)),
+        key::PrivateKey::P521(k) => Box::new(EcdsaSigner::p521(k)),
     };
     Ok(tlskit::auth::ClientCredential::new(chain, signer))
 }

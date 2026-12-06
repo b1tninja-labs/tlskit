@@ -60,7 +60,7 @@ pub fn client_flags() -> Vec<Flag> {
         Flag {
             name: "sigalgs",
             value: Some("a,b"),
-            help: "signature schemes to offer, by name (default: the crate's list)",
+            help: "signature schemes to offer, by name: rsa_pkcs1_sha256/384/512, ecdsa_secp256r1_sha256, ecdsa_secp384r1_sha384, ecdsa_secp521r1_sha512, rsa_pss_rsae_sha256/384/512, rsa_pss_pss_sha256/384/512 (default: the crate's list, which has no ecdsa_secp521r1_sha512 and no rsa_pss_pss_*)",
         },
         Flag {
             name: "ems",

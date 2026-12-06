@@ -1155,3 +1155,362 @@ fn connect_with_a_client_certificate() {
     let r = connect(&l, &["--cert", &p256_cert, "--key", &p256_cert], b"");
     assert_eq!(r.code, 2, "{}", r.stderr);
 }
+
+// ---- P-521 and id-RSASSA-PSS keys, and the groups the listener serves (branch clikeys, 2026-12-05) ----------------
+// Fixtures `p521`, `pss` (no parameters) and `pss256` (RSASSA-PSS-params pin SHA-256), made once with Git's
+// `openssl.exe` (`docs/notes/oracles.md`). The default `connect` hello offers neither `ecdsa_secp521r1_sha512` nor
+// `rsa_pss_pss_*`, so each test names the scheme with `--sigalgs`; the first test shows the default does not.
+
+fn dtls_listener(kind: &str) -> Listener {
+    let cert = data(&format!("{kind}.crt.pem"));
+    let key = data(&format!("{kind}.pk8.pem"));
+    Listener::start(&[
+        "dtls",
+        "listen",
+        "0",
+        "--cert",
+        &cert,
+        "--key",
+        &key,
+        "--timeout",
+        "10",
+    ])
+}
+
+#[test]
+fn the_default_hello_offers_no_p521_or_pss_pss_scheme_so_those_servers_refuse_it() {
+    for kind in ["p521", "pss"] {
+        let l = Listener::with(kind, &[]);
+        let r = connect(&l, &["--send", "x"], b"");
+        assert_eq!(r.code, 1, "{kind}: {}", r.stderr);
+    }
+}
+
+#[test]
+fn connect_verifies_a_p521_leaf_in_tls13_and_tls12() {
+    let l = Listener::with("p521", &[]);
+    let r = connect(
+        &l,
+        &[
+            "--sigalgs",
+            "ecdsa_secp521r1_sha512",
+            "--send",
+            "p521 over 1.3",
+        ],
+        b"",
+    );
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert_eq!(r.stdout, "p521 over 1.3");
+    assert!(
+        r.stderr
+            .contains("ecdsa_secp521r1_sha512 (verified under the leaf key)"),
+        "{}",
+        r.stderr
+    );
+    assert!(r.stderr.contains("EC P-521"), "{}", r.stderr);
+    // TLS 1.2: an ECDHE_ECDSA suite, the same scheme, and the leaf's curve among the client's groups.
+    let r = connect(
+        &l,
+        &[
+            "--max-version",
+            "1.2",
+            "--sigalgs",
+            "ecdsa_secp521r1_sha512",
+            "--groups",
+            "secp256r1,secp521r1",
+            "--send",
+            "p521 over 1.2",
+        ],
+        b"",
+    );
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert_eq!(r.stdout, "p521 over 1.2");
+    assert!(r.stderr.contains("TLS 1.2"), "{}", r.stderr);
+    assert!(
+        r.stderr
+            .contains("ecdsa_secp521r1_sha512 (verified under the leaf key)"),
+        "{}",
+        r.stderr
+    );
+    // A pin of the leaf works as for the other keys, and the signature is still checked.
+    let pin = pin_of("p521.crt.pem", false);
+    let target = l.target();
+    let r = run(
+        &[
+            "connect",
+            &target,
+            "--pin",
+            &pin,
+            "--sigalgs",
+            "ecdsa_secp521r1_sha512",
+            "--send",
+            "pinned",
+            "--idle",
+            "150",
+        ],
+        None,
+    );
+    assert_eq!(r.code, 0, "{}", r.stderr);
+}
+
+#[test]
+fn connect_verifies_an_rsa_pss_leaf_with_the_pss_pss_schemes() {
+    // `pss` has no parameters (any hash); `pss256` is pinned to SHA-256 by its RSASSA-PSS-params, so the listener signs
+    // only `rsa_pss_pss_sha256` with it.
+    for kind in ["pss", "pss256"] {
+        let l = Listener::with(kind, &[]);
+        let r = connect(
+            &l,
+            &["--sigalgs", "rsa_pss_pss_sha256", "--send", "pss over 1.3"],
+            b"",
+        );
+        assert_eq!(r.code, 0, "{kind}: {}", r.stderr);
+        assert_eq!(r.stdout, "pss over 1.3");
+        assert!(
+            r.stderr
+                .contains("rsa_pss_pss_sha256 (verified under the leaf key)"),
+            "{}",
+            r.stderr
+        );
+        assert!(r.stderr.contains("RSA-PSS 2048 bits"), "{}", r.stderr);
+        let r = connect(
+            &l,
+            &[
+                "--max-version",
+                "1.2",
+                "--sigalgs",
+                "rsa_pss_pss_sha256",
+                "--suites",
+                "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+                "--send",
+                "pss over 1.2",
+            ],
+            b"",
+        );
+        assert_eq!(r.code, 0, "{kind}: {}", r.stderr);
+        assert_eq!(r.stdout, "pss over 1.2");
+        assert!(
+            r.stderr
+                .contains("rsa_pss_pss_sha256 (verified under the leaf key)"),
+            "{}",
+            r.stderr
+        );
+    }
+    // The key's parameters name SHA-256: a client that offers only the SHA-384 scheme gets no signature.
+    let l = Listener::with("pss256", &[]);
+    let r = connect(&l, &["--sigalgs", "rsa_pss_pss_sha384", "--send", "x"], b"");
+    assert_ne!(r.code, 0, "{}", r.stderr);
+    // A client that offers the `rsae` schemes only is refused as well: an id-RSASSA-PSS key never signs them.
+    let r = connect(
+        &l,
+        &["--sigalgs", "rsa_pss_rsae_sha256", "--send", "x"],
+        b"",
+    );
+    assert_ne!(r.code, 0, "{}", r.stderr);
+}
+
+#[test]
+fn connect_to_a_dtls_server_with_a_p521_or_pss_key() {
+    let l = dtls_listener("p521");
+    let target = l.target();
+    let r = run(
+        &[
+            "dtls",
+            "connect",
+            &target,
+            INSECURE,
+            "--sigalgs",
+            "ecdsa_secp521r1_sha512",
+            "--send",
+            "dtls p521",
+            "--idle",
+            "200",
+            "--timeout",
+            "10",
+        ],
+        None,
+    );
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert_eq!(r.stdout, "dtls p521");
+    assert!(
+        r.stderr
+            .contains("ecdsa_secp521r1_sha512 (verified under the leaf key)"),
+        "{}",
+        r.stderr
+    );
+    let l = dtls_listener("pss");
+    let target = l.target();
+    let r = run(
+        &[
+            "dtls",
+            "connect",
+            &target,
+            INSECURE,
+            "--sigalgs",
+            "rsa_pss_pss_sha256",
+            "--send",
+            "dtls pss",
+            "--idle",
+            "200",
+            "--timeout",
+            "10",
+        ],
+        None,
+    );
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert_eq!(r.stdout, "dtls pss");
+    assert!(
+        r.stderr
+            .contains("rsa_pss_pss_sha256 (verified under the leaf key)"),
+        "{}",
+        r.stderr
+    );
+}
+
+#[test]
+fn client_certificates_with_p521_and_pss_keys_answer_the_default_request() {
+    // `listen --require-client-cert` asks over its default list, which now carries `ecdsa_secp521r1_sha512` and the
+    // `rsa_pss_pss_*` schemes; `connect --cert --key` signs with the key's only scheme. The listener verifies the
+    // CertificateVerify under the leaf it was sent (no chain is validated) and names the scheme.
+    let l = Listener::p256(&["--require-client-cert"]);
+    for (kind, scheme) in [
+        ("p521", "ecdsa_secp521r1_sha512"),
+        ("pss", "rsa_pss_pss_sha256"),
+        ("pss256", "rsa_pss_pss_sha256"),
+    ] {
+        let cert = data(&format!("{kind}.crt.pem"));
+        let key = data(&format!("{kind}.pk8.pem"));
+        for version in ["1.3", "1.2"] {
+            let r = connect(
+                &l,
+                &[
+                    "--cert",
+                    &cert,
+                    "--key",
+                    &key,
+                    "--max-version",
+                    version,
+                    "--min-version",
+                    version,
+                    "--send",
+                    "hi",
+                ],
+                b"",
+            );
+            assert_eq!(r.code, 0, "{kind} {version}: {}", r.stderr);
+            assert_eq!(r.stdout, "hi");
+            assert!(
+                r.stderr.contains(&format!(
+                    "client auth  certificate sent, CertificateVerify {scheme}"
+                )),
+                "{kind} {version}: {}",
+                r.stderr
+            );
+        }
+    }
+}
+
+#[test]
+fn the_listener_reports_the_scheme_of_a_p521_or_pss_client_certificate() {
+    let cert = data("pss.crt.pem");
+    let key = data("pss.pk8.pem");
+    let mut l = std::process::Command::new(support::BIN)
+        .args(["listen", "0", "--cert"])
+        .arg(data("p256.crt.pem"))
+        .arg("--key")
+        .arg(data("p256.pk8.pem"))
+        .args(["--require-client-cert", "--once"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn listener");
+    let mut lines = std::io::BufReader::new(l.stderr.take().unwrap());
+    let mut first = String::new();
+    std::io::BufRead::read_line(&mut lines, &mut first).unwrap();
+    let addr = first
+        .strip_prefix("listening on ")
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_owned();
+    let r = run(
+        &[
+            "connect", &addr, INSECURE, "--cert", &cert, "--key", &key, "--send", "x", "--idle",
+            "150",
+        ],
+        None,
+    );
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let mut rest = String::new();
+    while std::io::BufRead::read_line(&mut lines, &mut rest).unwrap_or(0) > 0 {}
+    let _ = l.wait();
+    assert!(
+        rest.contains("client certificate sha256:") && rest.contains("(rsa_pss_pss_sha256)"),
+        "{rest}"
+    );
+}
+
+#[test]
+fn listen_serves_secp521r1_and_the_ffdhe_groups_only_when_asked() {
+    // Explicit --groups: the group the client asked for is negotiated and reported, in TLS 1.3 for all of them and in
+    // TLS 1.2 for secp521r1 (RFC 10015 forbids the finite-field groups there).
+    for group in ["secp521r1", "ffdhe2048", "ffdhe3072"] {
+        let l = Listener::p256(&["--groups", &format!("{group},x25519")]);
+        let r = connect(&l, &["--groups", group, "--send", "g13"], b"");
+        assert_eq!(r.code, 0, "{group}: {}", r.stderr);
+        assert_eq!(r.stdout, "g13");
+        assert!(
+            r.stderr.contains(&format!("group        {group}")),
+            "{group}: {}",
+            r.stderr
+        );
+    }
+    let l = Listener::p256(&["--groups", "secp521r1,secp256r1"]);
+    let r = connect(
+        &l,
+        &[
+            "--max-version",
+            "1.2",
+            "--groups",
+            "secp521r1",
+            "--send",
+            "g12",
+        ],
+        b"",
+    );
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert!(
+        r.stderr.contains("TLS 1.2") && r.stderr.contains("secp521r1"),
+        "{}",
+        r.stderr
+    );
+    // The defaults are unchanged: without --groups the listener does not serve secp521r1 or ffdhe2048.
+    let l = Listener::p256(&[]);
+    for group in ["secp521r1", "ffdhe2048"] {
+        let r = connect(&l, &["--groups", group, "--send", "x"], b"");
+        assert_ne!(r.code, 0, "{group}: {}", r.stderr);
+    }
+    // Finite-field groups alone cannot serve TLS 1.2: a usage error when the ceiling is TLS 1.2, a refused TLS 1.2
+    // client (no TLS 1.2 group in common) otherwise.
+    let cert = data("p256.crt.pem");
+    let key = data("p256.pk8.pem");
+    let r = run(
+        &[
+            "listen",
+            "0",
+            "--cert",
+            &cert,
+            "--key",
+            &key,
+            "--max-version",
+            "1.2",
+            "--groups",
+            "ffdhe2048",
+        ],
+        None,
+    );
+    assert_eq!(r.code, 2, "{}", r.stderr);
+    assert!(r.stderr.contains("finite-field"), "{}", r.stderr);
+}

@@ -114,7 +114,7 @@ fn rfc7468_figure_12_is_a_secp256k1_key_and_is_refused_as_such() {
     // 1.3.132.0.10 in the AlgorithmIdentifier: well formed, a curve tlskit does not have.
     assert_eq!(
         key::from_pem(RFC7468_FIG12).unwrap_err(),
-        Error::Unsupported("elliptic curve other than secp256r1 and secp384r1")
+        Error::Unsupported("elliptic curve other than secp256r1, secp384r1 and secp521r1")
     );
 }
 
@@ -191,13 +191,13 @@ fn ec_conversion_refusals() {
         key::from_ec_sec1_der(&ec_private(1, &secret, Some(&P384_NAMED), None), None).unwrap_err(),
         Error::Invalid("EC private key has the wrong length")
     );
-    // A curve pemkit knows and tlskit has no arithmetic for (secp521r1), and one pemkit does not know.
-    let p521 = [0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x23];
+    // A curve pemkit knows and tlskit has no arithmetic for (secp224r1, 1.3.132.0.33), and one pemkit does not know.
+    let p224 = [0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x21];
     let unknown = [0x06, 0x03, 0x2a, 0x03, 0x04];
-    for oid in [&p521[..], &unknown[..]] {
+    for oid in [&p224[..], &unknown[..]] {
         assert_eq!(
             key::from_ec_sec1_der(&ec_private(1, &secret, Some(oid), None), None).unwrap_err(),
-            Error::Unsupported("elliptic curve other than secp256r1 and secp384r1")
+            Error::Unsupported("elliptic curve other than secp256r1, secp384r1 and secp521r1")
         );
     }
 }
@@ -329,4 +329,251 @@ fn debug_and_errors_show_nothing_secret() {
     // A PEM block holding a key shows only its length.
     let b = pem::parse_one(P256_PK8).unwrap();
     assert!(!format!("{b:?}").contains("MIG"));
+}
+
+// ---- secp521r1 and id-RSASSA-PSS (branch clikeys, 2026-12-05) -------------------------------------------------
+
+/// A deterministic `Random` for the PSS salt (the tests check the signature, not the salt).
+struct Counter(u8);
+
+impl tlskit::tls::Random for Counter {
+    fn fill(&mut self, buf: &mut [u8]) -> Result<(), tlskit::tls::RandomError> {
+        for b in buf {
+            self.0 = self.0.wrapping_add(1);
+            *b = self.0;
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn p521_loads_from_pkcs8_and_sec1_with_the_scalar_and_point_openssl_printed() {
+    assert_eq!(unhex(P521_PRIV).len(), 66);
+    for pem_text in [P521_PK8, P521_SEC1] {
+        let PrivateKey::P521(k) = key::from_pem(pem_text).unwrap() else {
+            panic!()
+        };
+        assert_eq!(k.expose_bytes().to_vec(), unhex(P521_PRIV));
+        assert_eq!(
+            k.public_key().to_sec1_uncompressed().to_vec(),
+            unhex(P521_PUB)
+        );
+    }
+    assert_eq!(
+        format!("{:?}", key::from_pem(P521_PK8).unwrap()),
+        "PrivateKey::P521(..)"
+    );
+    // The curve hint of an enclosing PKCS#8 names it for a bare SEC1 structure too.
+    let sec1 = der_of(P521_SEC1);
+    assert!(matches!(
+        key::from_ec_sec1_der(&sec1, Some(Curve::P521)).unwrap(),
+        PrivateKey::P521(_)
+    ));
+    // A hint that disagrees with the key's own parameters is refused, whichever way round.
+    assert!(key::from_ec_sec1_der(&sec1, Some(Curve::P384)).is_err());
+}
+
+/// A DER element with a definite length of up to 65535 octets.
+fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+    let mut v = vec![tag];
+    match content.len() {
+        n if n < 0x80 => v.push(n as u8),
+        n if n < 0x100 => v.extend([0x81, n as u8]),
+        n => v.extend([0x82, (n >> 8) as u8, n as u8]),
+    }
+    v.extend(content);
+    v
+}
+
+/// An `ECPrivateKey` (RFC 5915 section 3) with the P-521 curve parameters, for any scalar length.
+fn p521_private(secret: &[u8], public: Option<&[u8]>) -> Vec<u8> {
+    const P521_NAMED: [u8; 7] = [0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x23];
+    let mut body = tlv(0x02, &[1]);
+    body.extend(tlv(0x04, secret));
+    body.extend(tlv(0xa0, &P521_NAMED));
+    if let Some(p) = public {
+        let mut bits = vec![0u8];
+        bits.extend(p);
+        body.extend(tlv(0xa1, &tlv(0x03, &bits)));
+    }
+    tlv(0x30, &body)
+}
+
+#[test]
+fn p521_scalar_checks_are_the_curves_own() {
+    let secret = unhex(P521_PRIV);
+    let public = unhex(P521_PUB);
+    assert!(key::from_ec_sec1_der(&p521_private(&secret, Some(&public)), None).is_ok());
+    // Exactly 66 octets (RFC 5915 section 3): a P-256 or P-384 sized scalar and one octet either way are refused.
+    for len in [32usize, 48, 65, 67] {
+        assert_eq!(
+            key::from_ec_sec1_der(&p521_private(&vec![1u8; len], None), None).unwrap_err(),
+            Error::Invalid("EC private key has the wrong length"),
+            "{len}"
+        );
+    }
+    // Zero, and a 66-octet value above the group order, are refused by tlskit's range check.
+    for bad in [[0u8; 66], [0xffu8; 66]] {
+        assert_eq!(
+            key::from_ec_sec1_der(&p521_private(&bad, None), None).unwrap_err(),
+            Error::KeyRejected
+        );
+    }
+    // An embedded public key that is not the scalar's point.
+    let mut wrong = public.clone();
+    wrong[132] ^= 1;
+    assert_eq!(
+        key::from_ec_sec1_der(&p521_private(&secret, Some(&wrong)), None).unwrap_err(),
+        Error::Invalid("ECPrivateKey publicKey does not match the private key")
+    );
+}
+
+#[test]
+fn p521_key_signs_what_the_point_openssl_printed_verifies() {
+    use tlskit::auth::ProtocolVersion;
+    use tlskit::signer::EcdsaSigner;
+    use tlskit::sigverify::{self, PublicKeyMaterial};
+    use tlskit::tls13_server::Signer;
+    let PrivateKey::P521(sk) = key::from_pem(P521_PK8).unwrap() else {
+        panic!()
+    };
+    let mut signer = EcdsaSigner::p521(sk);
+    let content = b"the content a CertificateVerify would cover";
+    let sig = signer.sign(content).unwrap();
+    let point = unhex(P521_PUB);
+    let public = PublicKeyMaterial::Ec(&point);
+    for v in [ProtocolVersion::Tls13, ProtocolVersion::Tls12] {
+        sigverify::verify(signer.scheme(), &public, content, &sig, v).unwrap();
+    }
+    assert!(
+        sigverify::verify(
+            signer.scheme(),
+            &public,
+            b"another content",
+            &sig,
+            ProtocolVersion::Tls13
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn rsa_pss_keys_load_with_the_hash_their_parameters_pin() {
+    use key::PssHash;
+    for (text, modulus, hash) in [
+        (PSS_PK8, PSS_N, None),
+        (PSS256_PK8, PSS256_N, Some(PssHash::Sha256)),
+        (PSS384_PK8, PSS384_N, Some(PssHash::Sha384)),
+        // saltLength 0 is shorter than the digest: a signature's longer salt satisfies it (RFC 4055 section 3.3).
+        (PSS256_SALT0_PK8, "", Some(PssHash::Sha256)),
+    ] {
+        let PrivateKey::RsaPss { key: k, hash: h } = key::from_pem(text).unwrap() else {
+            panic!("not RsaPss")
+        };
+        assert_eq!(h, hash);
+        assert_eq!(k.public_key().modulus_bits(), 2048);
+        if !modulus.is_empty() {
+            // Sign and verify under the modulus openssl printed.
+            let digest = tlskit::sha2::sha256(b"message");
+            let public = RsaPublicKey::from_be_bytes(&unhex(modulus), &[1, 0, 1]).unwrap();
+            let salt = [7u8; 32];
+            let sig = k
+                .sign_pss(&Sha, HashAlg::Sha256, HashAlg::Sha256, &digest, &salt)
+                .unwrap();
+            public
+                .verify_pss(&Sha, HashAlg::Sha256, HashAlg::Sha256, 32, &digest, &sig)
+                .unwrap();
+        }
+    }
+    assert_eq!(
+        format!("{:?}", key::from_pem(PSS_PK8).unwrap()),
+        "PrivateKey::RsaPss(..)"
+    );
+    assert_eq!(PssHash::Sha384.scheme().0, 0x080a);
+    assert_eq!(PssHash::Sha512.scheme().0, 0x080b);
+    assert_eq!(PssHash::Sha256.scheme().0, 0x0809);
+    assert_eq!(
+        [PssHash::Sha256, PssHash::Sha384, PssHash::Sha512].map(PssHash::digest_len),
+        [32, 48, 64]
+    );
+}
+
+/// An `RsaHasher` for the test, over the crate's SHA-2.
+struct Sha;
+
+impl tlskit::rsa::RsaHasher for Sha {
+    fn digest(&self, alg: HashAlg, parts: &[&[u8]]) -> Vec<u8> {
+        let joined: Vec<u8> = parts.iter().flat_map(|p| p.iter().copied()).collect();
+        match alg {
+            HashAlg::Sha256 => tlskit::sha2::sha256(&joined).to_vec(),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+#[test]
+fn an_rsa_pss_key_signs_with_the_pss_pss_schemes_under_the_modulus_openssl_printed() {
+    use tlskit::auth::ProtocolVersion;
+    use tlskit::signer::RsaPssSigner;
+    use tlskit::sigverify::{self, PublicKeyMaterial};
+    use tlskit::tls13_server::Signer;
+    for (text, n, hash) in [
+        (PSS_PK8, PSS_N, None),
+        (PSS256_PK8, PSS256_N, Some(key::PssHash::Sha256)),
+        (PSS384_PK8, PSS384_N, Some(key::PssHash::Sha384)),
+    ] {
+        let PrivateKey::RsaPss { key: k, hash: h } = key::from_pem(text).unwrap() else {
+            panic!()
+        };
+        assert_eq!(h, hash);
+        let mut signer = RsaPssSigner::new_pss_pss(k, Box::new(Counter(0)));
+        if let Some(h) = h {
+            signer = signer.with_schemes(&[h.scheme()]).unwrap();
+        }
+        let content = b"CertificateVerify content";
+        let scheme = signer.scheme();
+        let sig = Signer::sign(&mut signer, content).unwrap();
+        let modulus = unhex(n);
+        let public = PublicKeyMaterial::Rsa {
+            modulus: &modulus,
+            exponent: &[1, 0, 1],
+        };
+        for v in [ProtocolVersion::Tls13, ProtocolVersion::Tls12] {
+            sigverify::verify(scheme, &public, content, &sig, v).unwrap();
+        }
+        assert!(
+            sigverify::verify(scheme, &public, b"other", &sig, ProtocolVersion::Tls13).is_err()
+        );
+    }
+}
+
+#[test]
+fn rsa_pss_parameters_tls_cannot_honour_are_refused_by_name() {
+    for (what, text, _) in BAD_PSS {
+        let want = match what {
+            "sha1" | "sha224" => "RSASSA-PSS key restricted to a hash with no rsa_pss_pss scheme",
+            "mgf" => "RSASSA-PSS key whose MGF1 hash differs from its message hash",
+            "salt" => "RSASSA-PSS key with a saltLength above the digest length",
+            _ => unreachable!(),
+        };
+        assert_eq!(
+            key::from_pem(text).unwrap_err(),
+            Error::Unsupported(want),
+            "{what}"
+        );
+    }
+}
+
+#[test]
+fn an_rsa_pss_key_whose_primes_do_not_multiply_to_the_modulus_is_refused() {
+    // The PKCS#8 structure is intact, the RSAPrivateKey inside is not: one octet of the modulus differs.
+    let mut der = der_of(PSS_PK8);
+    assert!(key::from_pkcs8_der(&der).is_ok());
+    let at = der
+        .windows(3)
+        .position(|w| w == [0x02, 0x82, 0x01])
+        .unwrap()
+        + 8;
+    der[at] ^= 0x40;
+    assert_eq!(key::from_pkcs8_der(&der).unwrap_err(), Error::KeyRejected);
 }

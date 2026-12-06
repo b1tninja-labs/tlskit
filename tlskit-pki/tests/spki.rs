@@ -189,12 +189,12 @@ fn refusals() {
     let good = unhex(P256_PUB);
     let ok = spki_of(EC_PUBLIC_KEY, Some(&p256_oid), &good);
     assert!(spki::public_key_of_certificate(&ok).is_ok());
-    // Another curve (secp521r1 = 1.3.132.0.35), compressed point, bad prefix, wrong length, off curve.
-    let p521 = [0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x23];
+    // Another curve (secp224r1 = 1.3.132.0.33), compressed point, bad prefix, wrong length, off curve.
+    let p224 = [0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x21];
     assert_eq!(
-        spki::public_key_of_certificate(&spki_of(EC_PUBLIC_KEY, Some(&p521), &good)),
+        spki::public_key_of_certificate(&spki_of(EC_PUBLIC_KEY, Some(&p224), &good)),
         Err(Error::Unsupported(
-            "elliptic curve other than secp256r1 and secp384r1"
+            "elliptic curve other than secp256r1, secp384r1 and secp521r1"
         ))
     );
     let mut compressed = good[..33].to_vec();
@@ -347,4 +347,268 @@ fn a_public_key_block_is_read_without_a_certificate() {
         spki::public_key_of_spki_der(&off),
         Err(Error::Invalid("EC point is not on the curve"))
     );
+}
+
+// ---- secp521r1 and id-RSASSA-PSS (branch clikeys, 2026-12-05) -------------------------------------------------
+
+#[test]
+fn a_p521_certificate_key_is_read_with_the_point_and_pin_openssl_printed() {
+    let der = cert(P521_CRT);
+    match key_of(&der) {
+        PublicKey::Ec {
+            curve: Curve::P521,
+            point,
+        } => assert_eq!(point, unhex(P521_PUB)),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(key_of(&der).describe(), "EC P-521");
+    assert!(matches!(
+        key_of(&der).material(),
+        PublicKeyMaterial::Ec(p) if p.len() == 133
+    ));
+    assert_eq!(spki::colon_hex(&spki::fingerprint_sha256(&der)), P521_FP);
+    assert_eq!(
+        b64(&spki::spki_fingerprint_of_certificate(&der).unwrap()),
+        P521_PIN
+    );
+}
+
+#[test]
+fn p521_point_refusals() {
+    let p521_oid = [0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x23];
+    let good = unhex(P521_PUB);
+    assert!(
+        spki::public_key_of_certificate(&spki_of(EC_PUBLIC_KEY, Some(&p521_oid), &good)).is_ok()
+    );
+    let mut off = good.clone();
+    off[132] ^= 1;
+    assert_eq!(
+        spki::public_key_of_certificate(&spki_of(EC_PUBLIC_KEY, Some(&p521_oid), &off)),
+        Err(Error::Invalid("EC point is not on the curve"))
+    );
+    // A P-384 sized point under the P-521 name.
+    assert_eq!(
+        spki::public_key_of_certificate(&spki_of(EC_PUBLIC_KEY, Some(&p521_oid), &unhex(P384_PUB))),
+        Err(Error::Invalid("EC point has the wrong length"))
+    );
+    let mut compressed = good[..67].to_vec();
+    compressed[0] = 3;
+    assert_eq!(
+        spki::public_key_of_certificate(&spki_of(EC_PUBLIC_KEY, Some(&p521_oid), &compressed)),
+        Err(Error::Unsupported("compressed EC point"))
+    );
+}
+
+#[test]
+fn an_rsa_pss_certificate_key_is_read_with_the_modulus_and_the_hash_it_is_pinned_to() {
+    for (pem, n, hash) in [
+        (PSS_CRT, PSS_N, None),
+        (PSS256_CRT, PSS256_N, Some(spki::PssHash::Sha256)),
+        (PSS384_CRT, PSS384_N, Some(spki::PssHash::Sha384)),
+    ] {
+        let der = cert(pem);
+        match key_of(&der) {
+            PublicKey::RsaPss {
+                modulus,
+                exponent,
+                hash: h,
+            } => {
+                assert_eq!(modulus, unhex(n));
+                assert_eq!(exponent, [1, 0, 1]);
+                assert_eq!(h, hash);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(key_of(&der).describe(), "RSA-PSS 2048 bits");
+        assert!(matches!(
+            key_of(&der).material(),
+            PublicKeyMaterial::Rsa { modulus, .. } if modulus == unhex(n)
+        ));
+    }
+    // The same through a stand-alone `PUBLIC KEY` block.
+    let pub_der = der_of(PSS256_PUB);
+    assert!(matches!(
+        spki::public_key_of_spki_der(&pub_der).unwrap(),
+        PublicKey::RsaPss {
+            hash: Some(spki::PssHash::Sha256),
+            ..
+        }
+    ));
+    assert!(matches!(
+        spki::public_key_of_spki_der(&der_of(PSS256_SALT0_PUB)).unwrap(),
+        PublicKey::RsaPss {
+            hash: Some(spki::PssHash::Sha256),
+            ..
+        }
+    ));
+    // The summary names the key.
+    assert_eq!(
+        tlskit_pki::summary::summarize(&cert(PSS256_CRT))
+            .unwrap()
+            .public_key,
+        "RSA-PSS 2048 bits"
+    );
+    assert_eq!(
+        tlskit_pki::summary::summarize(&cert(P521_CRT))
+            .unwrap()
+            .public_key,
+        "EC P-521"
+    );
+}
+
+#[test]
+fn rsa_pss_parameters_tls_cannot_honour_are_refused_in_the_public_key_too() {
+    for (what, _, public) in BAD_PSS {
+        let want = match what {
+            "sha1" | "sha224" => "RSASSA-PSS key restricted to a hash with no rsa_pss_pss scheme",
+            "mgf" => "RSASSA-PSS key whose MGF1 hash differs from its message hash",
+            "salt" => "RSASSA-PSS key with a saltLength above the digest length",
+            _ => unreachable!(),
+        };
+        assert_eq!(
+            spki::public_key_of_spki_der(&der_of(public)),
+            Err(Error::Unsupported(want)),
+            "{what}"
+        );
+    }
+    // Parameters that are not RSASSA-PSS-params at all: a NULL, then a context tag out of order.
+    let der = der_of(PSS256_PUB);
+    let params_at = der
+        .windows(2)
+        .position(|w| w == [0x30, 0x34])
+        .expect("RSASSA-PSS-params follow the OID");
+    let mut broken = der.clone();
+    broken[params_at + 2] = 0xa5; // `[0]` becomes `[5]`
+    assert_eq!(
+        spki::public_key_of_spki_der(&broken),
+        Err(Error::Invalid("RSASSA-PSS-params are malformed"))
+    );
+}
+
+#[test]
+fn a_key_admits_only_the_schemes_its_algorithm_identifier_allows() {
+    use tlskit::auth::SignatureScheme as S;
+    const RSAE: [u16; 3] = [0x0804, 0x0805, 0x0806];
+    const PKCS1: [u16; 4] = [0x0401, 0x0501, 0x0601, 0x0201];
+    const PSS: [u16; 3] = [0x0809, 0x080a, 0x080b];
+    const ECDSA: [u16; 4] = [0x0403, 0x0503, 0x0603, 0x0203];
+    let admits = |pem: &str, scheme: u16| key_of(&cert(pem)).admits_scheme(S(scheme));
+    // rsaEncryption: rsae and PKCS#1 v1.5, never the pss_pss schemes (RFC 9846 section 4.3.3).
+    for s in RSAE.into_iter().chain(PKCS1) {
+        assert!(admits(RSA_CRT, s), "{s:#06x}");
+    }
+    for s in PSS.into_iter().chain(ECDSA) {
+        assert!(!admits(RSA_CRT, s), "{s:#06x}");
+    }
+    // id-RSASSA-PSS without parameters: the three pss_pss schemes only.
+    for s in PSS {
+        assert!(admits(PSS_CRT, s), "{s:#06x}");
+    }
+    for s in RSAE.into_iter().chain(PKCS1).chain(ECDSA) {
+        assert!(!admits(PSS_CRT, s), "{s:#06x}");
+    }
+    // id-RSASSA-PSS pinned to SHA-256 (or SHA-384): that hash's scheme only (RFC 4055 section 1.2).
+    for (pem, only) in [(PSS256_CRT, 0x0809), (PSS384_CRT, 0x080a)] {
+        for s in PSS.into_iter().chain(RSAE).chain(PKCS1) {
+            assert_eq!(admits(pem, s), s == only, "{pem:.30} {s:#06x}");
+        }
+    }
+    // EC keys: the ECDSA schemes (the curve and hash pairing is sigverify's decision), nothing RSA.
+    for pem in [P256_CRT, P384_CRT, P521_CRT] {
+        for s in ECDSA {
+            assert!(admits(pem, s), "{s:#06x}");
+        }
+        for s in PSS.into_iter().chain(RSAE).chain(PKCS1) {
+            assert!(!admits(pem, s), "{s:#06x}");
+        }
+    }
+    // The pseudo-scheme of TLS 1.0 and 1.1 is an rsaEncryption signature and nothing else.
+    assert!(admits(RSA_CRT, 0xFE01));
+    assert!(!admits(PSS_CRT, 0xFE01) && !admits(P256_CRT, 0xFE01));
+}
+
+#[test]
+fn a_p521_certificate_key_verifies_a_signature_made_with_the_loaded_private_key() {
+    use tlskit::auth::ProtocolVersion;
+    use tlskit::signer::EcdsaSigner;
+    use tlskit::sigverify;
+    use tlskit::tls13_server::Signer;
+    use tlskit_pki::key::{self, PrivateKey};
+    let PrivateKey::P521(sk) = key::from_pem(P521_PK8).unwrap() else {
+        panic!()
+    };
+    let mut signer = EcdsaSigner::p521(sk);
+    let content = b"the content a CertificateVerify would cover";
+    let sig = signer.sign(content).unwrap();
+    let der = cert(P521_CRT);
+    for v in [ProtocolVersion::Tls13, ProtocolVersion::Tls12] {
+        sigverify::verify(signer.scheme(), &key_of(&der).material(), content, &sig, v).unwrap();
+    }
+    // A different curve's certificate refuses it.
+    let other = cert(P384_CRT);
+    assert!(
+        sigverify::verify(
+            signer.scheme(),
+            &key_of(&other).material(),
+            content,
+            &sig,
+            ProtocolVersion::Tls13
+        )
+        .is_err()
+    );
+}
+
+/// A deterministic `Random` for the PSS salt.
+struct Counter(u8);
+
+impl tlskit::tls::Random for Counter {
+    fn fill(&mut self, buf: &mut [u8]) -> Result<(), tlskit::tls::RandomError> {
+        for b in buf {
+            self.0 = self.0.wrapping_add(1);
+            *b = self.0;
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn an_rsa_pss_certificate_key_verifies_what_the_loaded_pss_key_signs_and_admits_its_scheme() {
+    use tlskit::auth::ProtocolVersion;
+    use tlskit::signer::RsaPssSigner;
+    use tlskit::sigverify;
+    use tlskit::tls13_server::Signer;
+    use tlskit_pki::key::{self, PrivateKey};
+    for (text, crt, hash) in [
+        (PSS_PK8, PSS_CRT, None),
+        (PSS256_PK8, PSS256_CRT, Some(key::PssHash::Sha256)),
+        (PSS384_PK8, PSS384_CRT, Some(key::PssHash::Sha384)),
+    ] {
+        let PrivateKey::RsaPss { key: k, hash: h } = key::from_pem(text).unwrap() else {
+            panic!()
+        };
+        assert_eq!(h, hash);
+        let mut signer = RsaPssSigner::new_pss_pss(k, Box::new(Counter(0)));
+        if let Some(h) = h {
+            signer = signer.with_schemes(&[h.scheme()]).unwrap();
+        }
+        let content = b"CertificateVerify content";
+        let scheme = signer.scheme();
+        let sig = Signer::sign(&mut signer, content).unwrap();
+        let der = cert(crt);
+        let public = key_of(&der);
+        assert!(public.admits_scheme(scheme));
+        for v in [ProtocolVersion::Tls13, ProtocolVersion::Tls12] {
+            sigverify::verify(scheme, &public.material(), content, &sig, v).unwrap();
+        }
+        assert!(
+            sigverify::verify(
+                scheme,
+                &public.material(),
+                b"other",
+                &sig,
+                ProtocolVersion::Tls13
+            )
+            .is_err()
+        );
+    }
 }

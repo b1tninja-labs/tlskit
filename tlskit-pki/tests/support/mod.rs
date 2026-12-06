@@ -141,3 +141,54 @@ pub fn cert_around(spki: &[u8]) -> Vec<u8> {
     );
     tlv(0x30, &[tbs, alg, tlv(0x03, &[0x00, 0x00])].concat())
 }
+
+// ---- secp521r1 and id-RSASSA-PSS keys (branch clikeys, 2026-12-05; docs/notes/oracles.md) ----------------------------
+// Produced once with Git's openssl.exe 3.5.6: `genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-521`, `genpkey -algorithm
+// RSA-PSS` (plain, and with `rsa_pss_keygen_md`, `_mgf1_md`, `_saltlen`), self-signed with `req -x509`. The values below
+// are what `openssl ec -text` and `openssl pkey -text` printed for those files.
+
+pub const P521_PK8: &str = include_str!("../data/p521.pk8.pem");
+pub const P521_SEC1: &str = include_str!("../data/p521.sec1.pem");
+pub const P521_CRT: &str = include_str!("../data/p521.crt.pem");
+pub const PSS_PK8: &str = include_str!("../data/pss.pk8.pem");
+pub const PSS_CRT: &str = include_str!("../data/pss.crt.pem");
+pub const PSS_PUB: &str = include_str!("../data/pss.pub.pem");
+pub const PSS256_PK8: &str = include_str!("../data/pss256.pk8.pem");
+pub const PSS256_CRT: &str = include_str!("../data/pss256.crt.pem");
+pub const PSS256_PUB: &str = include_str!("../data/pss256.pub.pem");
+pub const PSS256_SALT0_PUB: &str = include_str!("../data/pss256-salt0.pub.pem");
+pub const PSS256_SALT0_PK8: &str = include_str!("../data/pss256-salt0.pk8.pem");
+pub const PSS384_PK8: &str = include_str!("../data/pss384.pk8.pem");
+pub const PSS384_CRT: &str = include_str!("../data/pss384.crt.pem");
+/// RSA-PSS keys the TLS schemes cannot honour: SHA-1, SHA-224, an MGF1 hash that differs, a salt longer than the digest.
+pub const BAD_PSS: [(&str, &str, &str); 4] = [
+    (
+        "sha1",
+        include_str!("../data/bad-sha1.pk8.pem"),
+        include_str!("../data/bad-sha1.pub.pem"),
+    ),
+    (
+        "sha224",
+        include_str!("../data/bad-sha224.pk8.pem"),
+        include_str!("../data/bad-sha224.pub.pem"),
+    ),
+    (
+        "mgf",
+        include_str!("../data/bad-mgf.pk8.pem"),
+        include_str!("../data/bad-mgf.pub.pem"),
+    ),
+    (
+        "salt",
+        include_str!("../data/bad-salt.pk8.pem"),
+        include_str!("../data/bad-salt.pub.pem"),
+    ),
+];
+
+pub const P521_PRIV: &str = "006a820c0966294d63cf2f8b76043c67871a3ec70fbd36a7290799e1a4eda3b63081c4ad701c7e80e23487fec5a4458a533257ef35a6d97396037a2a6d12a8f881bc";
+pub const P521_PUB: &str = "0400df31acd6452166c4179ea67dd8d858d27b56b09bf514aadf21ad5a1b706d48ea22bda3a3813d9f784a0228fcb817d1c678e7c5b3c256d698d114b06e298f91ee8201a23ea7dcb9ac06fe2b6ea5363f435d73dd596188e0663a6361e75c81d36ffa913b1bfd5c541a220ab5ac7c06455618cc8d6ec9a18ad55a638f00ece9684d72f7be";
+pub const P521_FP: &str = "38:3B:18:99:77:35:53:BC:5C:89:82:6F:83:B8:19:E2:90:0B:66:E5:67:9E:18:03:C7:7E:BB:61:97:0C:6D:31";
+pub const P521_PIN: &str = "z778Mw2bHcxEyZ0DUGEZW1D1YU1naGSf2eBHPCQ/kLg=";
+/// Moduli with the leading zero octet `openssl pkey -text` prints removed.
+pub const PSS_N: &str = "c8428c1a4b68158ac9c4b10e33cead5ce1628a4735058156730214a7f8f24bf327549c85a26f83cf5425cbeb59891a266c758d50a6e198f9085bbde77e61c7faaa2f1f2e9ba6432090ee4505a062bc0a2edf69f2c366c944b3982e9faf32771e37c507764b863a07d4d4416703792e137a4ffdfd04907b8322320aa3b3d65f7ff212be2ea63035c84be1c8619c54a78ff7893566305a2a09ca39fbe4206849faa3a92f5b193722452927a28bcac1a71873bd963ecf2976e8f76783ecaac86c4dab5846d2fc55a7ed8ac1bc03ca7d7ef7d270304fb456d61f81e573da8892a85efff693589d530be5c31a1d7bc5cae9763840f37a3bf2797d93e20e6ffb47b383";
+pub const PSS256_N: &str = "d1e6e5ca8d9dcca7dc29d72519f2385d94248357cd07f13321bf0e3cc5edc8306b03b892f29e3f3bdd840206e7e9f86f72f3064faf9a6979d37aba691193e9ef631a35a7e28dc04f54c6bf93d16456ba943d4849486ec5f347098ca644cddefd35c82b21a7d1bbe6312a300ea4e6b9bd39884923ecd0892d9776b92318c39ba4e48843169b51952e78228381d5626bd8dbad1e7d3e2a74a2e7a9eb0ed37d1dec564eb9a32927dcff93d7b909f471c15584788cb2aacaab0c603decfb7a5981edd69fa61139d979e8b3e853051877d8de8fe4e58a26d501ca79b38e44e433b71e6748b69a5e9e06a1bc38bcbb600a72b19f219f00833855ef49e50a99f921b017";
+pub const PSS384_N: &str = "af217d70bc4134abb4443f024eef7db297d0daafca1746827e5a60228a85d0cc4858c7755918ecf9d0e44124ec18455249ce62278be54c46192e09e51309c7e33f9cdde0f0565a65b2975bfd8961c026020df6ab8e8dc746634d7699e1a2a424b777a07963a780c13c2c96c0903f01509a938224d1247480d1650d7d6a477b4f24c9414b6703f94d2192f4b0b3dcb527deb70143e937e9dd86e96d516335a642162285fc6542a60b877ae905f1e1cbb41c0b9eef341d91ec9907afd91db511fc2e22c91142c364c8ba552d26e23fb0a7b029331455d5bcf79302954896f8a31fbb727625ddffe11f68dbc50b7b58103ea71f9a9e76706aeb259eecdbf5d70d19";

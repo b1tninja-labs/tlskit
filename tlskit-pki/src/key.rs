@@ -7,6 +7,14 @@
 //! the range check of tlskit's `SecretKey`, and equality of an embedded `publicKey` with the point derived from
 //! the scalar. Any other curve or algorithm is [`Error::Unsupported`].
 //!
+//! `secp521r1` is read like the other two (66-octet scalar, RFC 5915 section 3). An `id-RSASSA-PSS` PKCS#8 key
+//! (RFC 4055 section 1.2: pemkit hands it over as an opaque algorithm whose `privateKey` is the same `RSAPrivateKey`)
+//! becomes [`PrivateKey::RsaPss`], with the hash its `RSASSA-PSS-params` pin it to, read by x509kit and checked for
+//! what a TLS `rsa_pss_pss_*` signature can honour: the hash in `hashAlgorithm` and in MGF1 equal and one of SHA-256,
+//! SHA-384 and SHA-512, `trailerField` 1, and a `saltLength` no longer than the digest (RFC 9846 section 4.3.3 fixes
+//! the salt of a signature at the digest length, and RFC 4055 section 3.3 makes the signature's salt at least the
+//! key's). Anything else is [`Error::Unsupported`].
+//!
 //! Encrypted keys are refused with [`Error::EncryptedKey`]. The containers are read as strict DER, where RFC 5958
 //! §2 says a receiver MUST support BER (a recorded deviation, `docs/notes/tlskit-pki.md`). Secret octets are
 //! wiped by pemkit's own types on drop, and the tlskit key types redact `Debug` and zeroize on drop.
@@ -14,17 +22,21 @@
 use crate::error::{Error, Result};
 use pemkit::oids::NamedCurve;
 use pemkit::{EcPrivate, Encoding, RsaPrivate};
+use tlskit::auth::SignatureScheme;
 use tlskit::bignum::Uint;
 use tlskit::rsa::RsaPrivateKey;
-use tlskit::{p256, p384};
+use tlskit::sigverify;
+use tlskit::{p256, p384, p521};
 
-/// The two curves tlskit can verify and sign on.
+/// The three curves tlskit can verify and sign on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Curve {
     /// `secp256r1` (NIST P-256).
     P256,
     /// `secp384r1` (NIST P-384).
     P384,
+    /// `secp521r1` (NIST P-521).
+    P521,
 }
 
 impl Curve {
@@ -32,8 +44,83 @@ impl Curve {
         match self {
             Self::P256 => NamedCurve::Secp256r1,
             Self::P384 => NamedCurve::Secp384r1,
+            Self::P521 => NamedCurve::Secp521r1,
         }
     }
+}
+
+/// The hash an `id-RSASSA-PSS` key is pinned to by its parameters, which is the hash of one `rsa_pss_pss_*` scheme.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PssHash {
+    /// SHA-256: `rsa_pss_pss_sha256` (0x0809).
+    Sha256,
+    /// SHA-384: `rsa_pss_pss_sha384` (0x080a).
+    Sha384,
+    /// SHA-512: `rsa_pss_pss_sha512` (0x080b).
+    Sha512,
+}
+
+impl PssHash {
+    /// The `rsa_pss_pss_*` scheme of this hash (RFC 9846 section 4.3.3).
+    #[must_use]
+    pub const fn scheme(self) -> SignatureScheme {
+        match self {
+            Self::Sha256 => sigverify::RSA_PSS_PSS_SHA256,
+            Self::Sha384 => sigverify::RSA_PSS_PSS_SHA384,
+            Self::Sha512 => sigverify::RSA_PSS_PSS_SHA512,
+        }
+    }
+
+    /// The digest length in octets, which is also the salt length of a TLS signature.
+    #[must_use]
+    pub const fn digest_len(self) -> usize {
+        match self {
+            Self::Sha256 => 32,
+            Self::Sha384 => 48,
+            Self::Sha512 => 64,
+        }
+    }
+}
+
+/// `id-RSASSA-PSS` (RFC 8017 appendix A.2.3: `{ pkcs-1 10 }`) as DER OBJECT IDENTIFIER contents octets; a test pins
+/// it to the dotted text 1.2.840.113549.1.1.10.
+const ID_RSASSA_PSS: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0a];
+
+/// What an `id-RSASSA-PSS` key's `RSASSA-PSS-params` allow for a TLS signature, `None` when the parameters are
+/// absent (RFC 4055 section 3.1 and 1.2: no restriction).
+///
+/// # Errors
+///
+/// [`Error::Unsupported`] for parameters TLS cannot satisfy (see the module documentation).
+pub(crate) fn pss_restriction(params: Option<&x509kit::PssParams<'_>>) -> Result<Option<PssHash>> {
+    use x509kit::{HashAlgorithm, MaskGen};
+    let Some(p) = params else { return Ok(None) };
+    p.check().map_err(|_| {
+        Error::Unsupported(
+            "RSASSA-PSS parameters outside RFC 8017 appendix A.2.3 (hash, MGF1, trailer)",
+        )
+    })?;
+    let hash = match p.hash {
+        HashAlgorithm::Sha256 => PssHash::Sha256,
+        HashAlgorithm::Sha384 => PssHash::Sha384,
+        HashAlgorithm::Sha512 => PssHash::Sha512,
+        _ => {
+            return Err(Error::Unsupported(
+                "RSASSA-PSS key restricted to a hash with no rsa_pss_pss scheme",
+            ));
+        }
+    };
+    if p.mask_gen != MaskGen::Mgf1(p.hash) {
+        return Err(Error::Unsupported(
+            "RSASSA-PSS key whose MGF1 hash differs from its message hash",
+        ));
+    }
+    if p.salt_length > hash.digest_len() as u64 {
+        return Err(Error::Unsupported(
+            "RSASSA-PSS key with a saltLength above the digest length",
+        ));
+    }
+    Ok(Some(hash))
 }
 
 /// A loaded private key. `Debug` prints the kind only.
@@ -44,6 +131,16 @@ pub enum PrivateKey {
     P256(p256::SecretKey),
     /// A P-384 key.
     P384(p384::SecretKey),
+    /// A P-521 key.
+    P521(p521::SecretKey),
+    /// An RSA key whose PKCS#8 algorithm is `id-RSASSA-PSS`: it may only sign with `rsa_pss_pss_*` schemes
+    /// (RFC 4055 section 1.2), and, if its parameters name a hash, only that hash's scheme.
+    RsaPss {
+        /// The key.
+        key: RsaPrivateKey,
+        /// The hash the parameters pin the key to; `None` when the parameters are absent.
+        hash: Option<PssHash>,
+    },
 }
 
 impl core::fmt::Debug for PrivateKey {
@@ -52,6 +149,8 @@ impl core::fmt::Debug for PrivateKey {
             Self::Rsa(_) => "PrivateKey::Rsa(..)",
             Self::P256(_) => "PrivateKey::P256(..)",
             Self::P384(_) => "PrivateKey::P384(..)",
+            Self::P521(_) => "PrivateKey::P521(..)",
+            Self::RsaPss { .. } => "PrivateKey::RsaPss(..)",
         })
     }
 }
@@ -115,12 +214,28 @@ fn convert(k: pemkit::PrivateKey) -> Result<PrivateKey> {
     match k {
         pemkit::PrivateKey::Rsa(k) => rsa(&k),
         pemkit::PrivateKey::Ec(k) => ec(&k),
+        pemkit::PrivateKey::Other(o) if o.algorithm_oid == ID_RSASSA_PSS => rsa_pss(&o),
         pemkit::PrivateKey::Other(_) => Err(Error::Unsupported(
             "private key algorithm other than RSA and EC",
         )),
         _ => Err(Error::Unsupported(
             "private key kind this adapter does not know",
         )),
+    }
+}
+
+/// An `id-RSASSA-PSS` `PrivateKeyInfo` pemkit left as an opaque algorithm: the parameters are read by x509kit, the
+/// `privateKey` is the same `RSAPrivateKey` as for `rsaEncryption`.
+fn rsa_pss(o: &pemkit::OtherPrivate) -> Result<PrivateKey> {
+    let params = match &o.parameters {
+        Some(p) => Some(x509kit::PssParams::decode(p)?),
+        None => None,
+    };
+    let hash = pss_restriction(params.as_ref())?;
+    let inner = pemkit::key::parse_rsa_pkcs1(&o.private_key, Encoding::Der)?;
+    match rsa(&inner)? {
+        PrivateKey::Rsa(key) => Ok(PrivateKey::RsaPss { key, hash }),
+        _ => Err(Error::Unsupported("private key algorithm")),
     }
 }
 
@@ -153,9 +268,15 @@ fn ec(k: &EcPrivate) -> Result<PrivateKey> {
             let point = s.public_key().to_sec1_uncompressed().to_vec();
             (PrivateKey::P384(s), point)
         }
+        Some(NamedCurve::Secp521r1) => {
+            let s = p521::SecretKey::from_bytes(exact(&k.scalar, p521::SCALAR_LEN)?)
+                .map_err(|_| Error::KeyRejected)?;
+            let point = s.public_key().to_sec1_uncompressed().to_vec();
+            (PrivateKey::P521(s), point)
+        }
         _ => {
             return Err(Error::Unsupported(
-                "elliptic curve other than secp256r1 and secp384r1",
+                "elliptic curve other than secp256r1, secp384r1 and secp521r1",
             ));
         }
     };

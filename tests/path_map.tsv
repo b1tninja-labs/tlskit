@@ -96,7 +96,7 @@ tlskit-pki/src/error.rs	tlskit-pki:audit,tlskit-pki:key,tlskit-pki:spki,tlskit-p
 tlskit-pki/src/key.rs	tlskit-pki:adapter,tlskit-pki:audit,tlskit-pki:hostile,tlskit-pki:key,tlskit-pki:spki
 tlskit-pki/src/lib.rs	-
 tlskit-pki/src/spki.rs	tlskit-pki:adapter,tlskit-pki:audit,tlskit-pki:hostile,tlskit-pki:spki,tlskit-pki:summary
-tlskit-pki/src/summary.rs	tlskit-pki:adapter,tlskit-pki:audit,tlskit-pki:hostile,tlskit-pki:summary
+tlskit-pki/src/summary.rs	tlskit-pki:adapter,tlskit-pki:audit,tlskit-pki:hostile,tlskit-pki:spki,tlskit-pki:summary
 tlskit-pki/*	-
 tlskit-io/src/clock.rs	tlskit-io:audit,tlskit-io:clock,tlskit-io:tcp,tlskit-io:udp
 tlskit-io/src/engine.rs	tlskit-io:audit,tlskit-io:tcp

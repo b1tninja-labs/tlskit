@@ -6,10 +6,11 @@
 //! certificate is never looked at.
 
 use crate::error::{Error, Result};
-pub use crate::key::Curve;
+pub use crate::key::{Curve, PssHash};
 use core::fmt::Write;
+use tlskit::auth::SignatureScheme;
 use tlskit::sigverify::PublicKeyMaterial;
-use tlskit::{p256, p384, sha2};
+use tlskit::{p256, p384, p521, sha2};
 use x509kit::{KeyKind, PointForm, SubjectPublicKeyInfo};
 
 /// A public key in the shape the verification helper takes.
@@ -21,6 +22,17 @@ pub enum PublicKey<'a> {
         modulus: &'a [u8],
         /// The public exponent `e`.
         exponent: &'a [u8],
+    },
+    /// RSA under the `id-RSASSA-PSS` OID (RFC 4055 section 1.2): the same `RSAPublicKey`, but the key may only
+    /// verify RSASSA-PSS, and, when its parameters name a hash, only with that hash (a TLS `rsa_pss_pss_*` scheme,
+    /// RFC 9846 section 4.3.3).
+    RsaPss {
+        /// The modulus `n`.
+        modulus: &'a [u8],
+        /// The public exponent `e`.
+        exponent: &'a [u8],
+        /// The hash the key's parameters pin it to; `None` when the parameters are absent.
+        hash: Option<PssHash>,
     },
     /// An uncompressed SEC1 point on `curve`, checked to lie on the curve.
     Ec {
@@ -36,8 +48,32 @@ impl<'a> PublicKey<'a> {
     #[must_use]
     pub const fn material(&self) -> PublicKeyMaterial<'a> {
         match *self {
-            Self::Rsa { modulus, exponent } => PublicKeyMaterial::Rsa { modulus, exponent },
+            Self::Rsa { modulus, exponent }
+            | Self::RsaPss {
+                modulus, exponent, ..
+            } => PublicKeyMaterial::Rsa { modulus, exponent },
             Self::Ec { point, .. } => PublicKeyMaterial::Ec(point),
+        }
+    }
+
+    /// Whether a handshake signature of `scheme` may be checked under this key at all, before any arithmetic.
+    ///
+    /// RFC 9846 section 4.3.3 says the keys in certificates MUST be of the type the scheme needs, "a particular
+    /// issue for RSA keys and PSS signatures": an `rsaEncryption` key goes with `rsa_pss_rsae_*` (and, in TLS 1.2,
+    /// `rsa_pkcs1_*`) and never with `rsa_pss_pss_*`; an `id-RSASSA-PSS` key goes with `rsa_pss_pss_*` only (RFC 4055
+    /// section 1.2: it MUST only be used for RSASSA-PSS), and with the one hash its parameters name, if they name
+    /// one. An EC key goes with an ECDSA scheme (which curve, and which hash, is [`tlskit::sigverify`]'s decision).
+    /// The legacy pseudo-scheme of TLS 1.0 and 1.1 (`LEGACY_RSA_MD5_SHA1`) is admitted for an `rsaEncryption` key.
+    #[must_use]
+    pub fn admits_scheme(&self, scheme: SignatureScheme) -> bool {
+        match *self {
+            Self::Rsa { .. } => matches!(
+                scheme.0,
+                0x0401 | 0x0501 | 0x0601 | 0x0201 | 0x0804..=0x0806 | 0xFE01
+            ),
+            Self::RsaPss { hash: None, .. } => matches!(scheme.0, 0x0809..=0x080b),
+            Self::RsaPss { hash: Some(h), .. } => scheme == h.scheme(),
+            Self::Ec { .. } => matches!(scheme.0, 0x0403 | 0x0503 | 0x0603 | 0x0203),
         }
     }
 
@@ -54,9 +90,17 @@ impl<'a> PublicKey<'a> {
             Self::Ec {
                 curve: Curve::P256, ..
             } => "EC P-256".to_owned(),
+            Self::RsaPss {
+                modulus, exponent, ..
+            } => Self::Rsa { modulus, exponent }
+                .describe()
+                .replacen("RSA", "RSA-PSS", 1),
             Self::Ec {
                 curve: Curve::P384, ..
             } => "EC P-384".to_owned(),
+            Self::Ec {
+                curve: Curve::P521, ..
+            } => "EC P-521".to_owned(),
         }
     }
 }
@@ -90,14 +134,42 @@ fn key_error(e: x509kit::Error, rsa: bool) -> Error {
     }
 }
 
+/// An `id-RSASSA-PSS` key: the parameters (absent, or `RSASSA-PSS-params` that a TLS signature can honour), then the
+/// `RSAPublicKey`. Any other algorithm identifier is unsupported.
+fn pss_public_key<'a>(spki: &SubjectPublicKeyInfo<'a>) -> Result<PublicKey<'a>> {
+    if !x509kit::oids::is(&spki.algorithm.oid, x509kit::oids::ID_RSASSA_PSS) {
+        return Err(Error::Unsupported(
+            "public key algorithm other than RSA and EC",
+        ));
+    }
+    let params = spki
+        .algorithm
+        .parameters
+        .map(|p| {
+            x509kit::PssParams::decode(p)
+                .map_err(|_| Error::Invalid("RSASSA-PSS-params are malformed"))
+        })
+        .transpose()?;
+    let hash = crate::key::pss_restriction(params.as_ref())?;
+    let k = spki.rsa_pss_public_key().map_err(|e| key_error(e, true))?;
+    Ok(PublicKey::RsaPss {
+        modulus: k.key.modulus_magnitude(),
+        exponent: k.key.exponent_magnitude(),
+        hash,
+    })
+}
+
 /// Interpret a `SubjectPublicKeyInfo` as a key tlskit can verify with.
 ///
 /// The structure is read by x509kit ([`SubjectPublicKeyInfo::rsa_public_key`] and
 /// [`SubjectPublicKeyInfo::ec_public_key`]); what is checked here is what tlskit needs and x509kit leaves to the
-/// caller. RSA needs `rsaEncryption` with NULL parameters (RFC 8017 A.1). An EC key needs `id-ecPublicKey` with a
-/// `namedCurve` of `secp256r1` or `secp384r1` (RFC 5480 §2.1.1) and an uncompressed point (RFC 5480 §2.2);
+/// caller. RSA needs `rsaEncryption` with NULL parameters (RFC 8017 A.1), or `id-RSASSA-PSS` with absent or
+/// well-formed `RSASSA-PSS-params` (RFC 4055 §1.2, §3.1) that name a hash with a `rsa_pss_pss_*` scheme (SHA-256,
+/// SHA-384, SHA-512), the same hash in MGF1, trailer 1 and a salt no longer than the digest (see
+/// [`crate::key`]). An EC key needs `id-ecPublicKey` with a `namedCurve` of `secp256r1`, `secp384r1` or
+/// `secp521r1` (RFC 5480 §2.1.1) and an uncompressed point (RFC 5480 §2.2);
 /// compressed points are refused as unsupported because [`PublicKeyMaterial::Ec`] takes the uncompressed form,
-/// and the point must have the curve's length and lie on the curve (tlskit's own `p256`/`p384`).
+/// and the point must have the curve's length and lie on the curve (tlskit's own `p256`, `p384` and `p521`).
 ///
 /// # Errors
 ///
@@ -117,9 +189,10 @@ pub fn public_key<'a>(spki: &SubjectPublicKeyInfo<'a>) -> Result<PublicKey<'a>> 
             let (curve, len) = match k.curve {
                 x509kit::Curve::Secp256r1 => (Curve::P256, p256::POINT_LEN),
                 x509kit::Curve::Secp384r1 => (Curve::P384, p384::POINT_LEN),
+                x509kit::Curve::Secp521r1 => (Curve::P521, p521::POINT_LEN),
                 _ => {
                     return Err(Error::Unsupported(
-                        "elliptic curve other than secp256r1 and secp384r1",
+                        "elliptic curve other than secp256r1, secp384r1 and secp521r1",
                     ));
                 }
             };
@@ -132,6 +205,7 @@ pub fn public_key<'a>(spki: &SubjectPublicKeyInfo<'a>) -> Result<PublicKey<'a>> 
             let on_curve = match curve {
                 Curve::P256 => p256::PublicKey::from_sec1_uncompressed(k.point).is_ok(),
                 Curve::P384 => p384::PublicKey::from_sec1_uncompressed(k.point).is_ok(),
+                Curve::P521 => p521::PublicKey::from_sec1_uncompressed(k.point).is_ok(),
             };
             if !on_curve {
                 return Err(Error::Invalid("EC point is not on the curve"));
@@ -141,9 +215,7 @@ pub fn public_key<'a>(spki: &SubjectPublicKeyInfo<'a>) -> Result<PublicKey<'a>> 
                 point: k.point,
             })
         }
-        _ => Err(Error::Unsupported(
-            "public key algorithm other than RSA and EC",
-        )),
+        _ => pss_public_key(spki),
     }
 }
 

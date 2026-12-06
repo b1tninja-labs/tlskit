@@ -547,12 +547,22 @@ fn inspect_names_the_cbc_suites_and_session_ticket_of_an_openssl_hello() {
         "TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA (0xc00a)",
         "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA (0xc013)",
         "session_ticket(35)",
+        // Round three left these unnamed (`unknown_extension(22)`, `unknown_suite(0x009f)`): RFC 7366 section 5 and RFC
+        // 5288 section 3 give them, and the DHE suites of RFC 5246 appendix A.5.
+        "encrypt_then_mac(22)",
+        "TLS_DHE_RSA_WITH_AES_256_GCM_SHA384 (0x009f)",
+        "TLS_DHE_RSA_WITH_AES_128_GCM_SHA256 (0x009e)",
+        "TLS_DHE_RSA_WITH_AES_256_CBC_SHA256 (0x006b)",
+        "TLS_DHE_RSA_WITH_AES_128_CBC_SHA256 (0x0067)",
+        "TLS_DHE_RSA_WITH_AES_256_CBC_SHA (0x0039)",
+        "TLS_DHE_RSA_WITH_AES_128_CBC_SHA (0x0033)",
+        "TLS_RSA_WITH_AES_256_GCM_SHA384 (0x009d)",
+        "TLS_RSA_WITH_AES_128_CBC_SHA256 (0x003c)",
     ] {
         assert!(text.contains(want), "missing {want} in:\n{text}");
     }
-    assert!(!text.contains("unknown_extension(35)"));
-    // 0x009f (a DHE suite the crate does not implement) stays unnamed.
-    assert!(text.contains("unknown_suite(0x009f)"));
+    assert!(!text.contains("unknown_extension(35)") && !text.contains("unknown_extension(22)"));
+    assert!(!text.contains("unknown_suite"), "{text}");
 }
 
 /// Found by the round-three interop run: `tlskit inspect` of the crate's own `--fallback-scsv` hello printed
@@ -575,5 +585,212 @@ fn the_signalling_values_and_the_legacy_rsa_scheme_are_named() {
     );
     assert_eq!(tlskit_cli::names::suite_from_text("0x5600"), Some(0x5600));
     // Unnamed code points still say so.
-    assert_eq!(suite(0x0067), "unknown_suite(0x0067)");
+    assert_eq!(suite(0x1234), "unknown_suite(0x1234)");
+}
+
+/// Interop round three listed real-world code points `inspect` left as `unknown_*`. Each name below is read from the RFC
+/// that defines the value (`docs/sources.md`, section "Code point names, branch clikeys"); a value no RFC in the corpus
+/// defines stays `unknown_*`: X25519MLKEM768 (0x11ec) and the ML-DSA schemes have no RFC yet.
+#[test]
+fn real_world_code_points_are_named_from_their_rfcs_and_the_rest_stay_unknown() {
+    use tlskit_cli::names::{extension, group, is_grease, scheme, suite, version_field};
+    // RFC 6066 1.1, 6961 2.1, 6962 6, 7366 5.
+    assert_eq!(extension(22), "encrypt_then_mac(22)");
+    assert_eq!(extension(1), "max_fragment_length(1)");
+    assert_eq!(extension(18), "signed_certificate_timestamp(18)");
+    assert_eq!(extension(17), "status_request_v2(17)");
+    // RFC 7027 2, RFC 8734 3, RFC 8998 2, RFC 4492 5.1.1.
+    assert_eq!(group(26), "brainpoolP256r1");
+    assert_eq!(group(33), "brainpoolP512r1tls13");
+    assert_eq!(group(41), "curveSM2");
+    assert_eq!(group(22), "secp256k1");
+    assert_eq!(group(0x0001), "sect163k1");
+    assert_eq!(group(0xff02), "arbitrary_explicit_char2_curves");
+    // RFC 8734 4, RFC 9963 3, RFC 8998 2.
+    assert_eq!(scheme(0x081a), "ecdsa_brainpoolP256r1tls13_sha256");
+    assert_eq!(scheme(0x081c), "ecdsa_brainpoolP512r1tls13_sha512");
+    assert_eq!(scheme(0x0420), "rsa_pkcs1_sha256_legacy");
+    assert_eq!(scheme(0x0708), "sm2sig_sm3");
+    assert_eq!(scheme(0x0807), "ed25519");
+    assert_eq!(scheme(0x0808), "ed448");
+    // RFC 5246 A.5, 5288, 5289, 4492, 7905, 9846 B.4, 8998.
+    assert_eq!(suite(0x000a), "TLS_RSA_WITH_3DES_EDE_CBC_SHA (0x000a)");
+    assert_eq!(
+        suite(0xc012),
+        "TLS_ECDHE_RSA_WITH_3DES_EDE_CBC_SHA (0xc012)"
+    );
+    assert_eq!(
+        suite(0xccaa),
+        "TLS_DHE_RSA_WITH_CHACHA20_POLY1305_SHA256 (0xccaa)"
+    );
+    assert_eq!(suite(0x1304), "TLS_AES_128_CCM_SHA256 (0x1304)");
+    assert_eq!(suite(0x00c6), "TLS_SM4_GCM_SM3 (0x00c6)");
+    // GREASE (RFC 8701 section 2): the sixteen values, in every field.
+    for hi in 0..16u16 {
+        let v = (hi << 12) | (0xa << 8) | (hi << 4) | 0xa;
+        assert!(is_grease(v), "{v:#06x}");
+        let want = format!("GREASE(0x{v:04x})");
+        assert_eq!(suite(v), want);
+        assert_eq!(group(v), want);
+        assert_eq!(scheme(v), want);
+        assert_eq!(extension(v), want);
+        assert_eq!(version_field(v), want);
+    }
+    // Neighbours of the pattern are not GREASE.
+    for v in [0x0a0b, 0x0b0a, 0x1a2a, 0x0a1a, 0x0000, 0xfafb, 0x1b1b] {
+        assert!(!is_grease(v), "{v:#06x}");
+    }
+    // Not defined by any RFC read: stays unknown, and none of the new names can be asked for on a command line.
+    assert_eq!(group(0x11ec), "unknown_group(0x11ec)");
+    assert_eq!(scheme(0x0904), "unknown_scheme(0x0904)");
+    assert_eq!(tlskit_cli::names::group_from_name("brainpoolP256r1"), None);
+    assert_eq!(tlskit_cli::names::group_from_name("curveSM2"), None);
+    assert_eq!(
+        tlskit_cli::names::suite_from_text("TLS_DHE_RSA_WITH_AES_128_GCM_SHA256"),
+        None
+    );
+    assert_eq!(
+        tlskit_cli::names::scheme_from_name("ecdsa_brainpoolP256r1tls13_sha256"),
+        None
+    );
+    // `--sigalgs` takes the P-521 and the pss_pss names (the P-521 one was missing from the parser).
+    for (name, code) in [
+        ("ecdsa_secp521r1_sha512", 0x0603),
+        ("rsa_pss_pss_sha256", 0x0809),
+        ("rsa_pss_pss_sha384", 0x080a),
+        ("rsa_pss_pss_sha512", 0x080b),
+    ] {
+        assert_eq!(tlskit_cli::names::scheme_from_name(name), Some(code));
+    }
+}
+
+/// RFC 9846 section 4.3.3: "the keys found in certificates MUST also be of appropriate type for the signature algorithms
+/// they are used with". `certs::verify_leaf` (the check `connect`, `dtls connect` and the listener's client check share)
+/// refuses a scheme the leaf key cannot carry before any arithmetic, and verifies the P-521 and RSASSA-PSS keys it could not
+/// read in round three.
+#[test]
+fn leaf_check_applies_the_key_type_rules_and_reads_p521_and_pss_keys() {
+    use tlskit::Alert;
+    use tlskit::auth::{ProtocolVersion, SignatureScheme};
+    use tlskit::signer::{EcdsaSigner, RsaPkcs1Signer, RsaPssSigner};
+    use tlskit_cli::certs::{LeafCheck, certificates_from_bytes, load_private_key, verify_leaf};
+    use tlskit_pki::key::PrivateKey;
+    let dir = format!("{}/tests/data", env!("CARGO_MANIFEST_DIR"));
+    let cert = |n: &str| {
+        certificates_from_bytes(&std::fs::read(format!("{dir}/{n}.crt.pem")).unwrap())
+            .unwrap()
+            .remove(0)
+    };
+    let key = |n: &str| {
+        load_private_key(&std::fs::read_to_string(format!("{dir}/{n}.pk8.pem")).unwrap()).unwrap()
+    };
+    let content = b"the content of a CertificateVerify";
+    let s = |c: u16| SignatureScheme(c);
+    let illegal = LeafCheck::Failed(Alert::IllegalParameter);
+    let bad_sig = LeafCheck::Failed(Alert::DecryptError);
+
+    // P-521: both versions, and the pairing rules of `sigverify` still apply behind the key reading.
+    let PrivateKey::P521(k) = key("p521") else {
+        panic!("a P-521 key")
+    };
+    let mut ec = EcdsaSigner::p521(k);
+    let sig = ec.sign_with(s(0x0603), content).unwrap();
+    let p521 = cert("p521");
+    for v in [ProtocolVersion::Tls13, ProtocolVersion::Tls12] {
+        assert_eq!(
+            verify_leaf(&p521, s(0x0603), content, &sig, v),
+            LeafCheck::Verified
+        );
+        assert_eq!(verify_leaf(&p521, s(0x0603), b"other", &sig, v), bad_sig);
+    }
+    // TLS 1.3 binds the curve to the scheme; an RSA scheme cannot be checked under an EC key.
+    assert_eq!(
+        verify_leaf(&p521, s(0x0503), content, &sig, ProtocolVersion::Tls13),
+        illegal
+    );
+    assert_eq!(
+        verify_leaf(&p521, s(0x0804), content, &sig, ProtocolVersion::Tls13),
+        illegal
+    );
+
+    // id-RSASSA-PSS without parameters: any pss_pss scheme, never rsae or PKCS#1 v1.5.
+    let PrivateKey::RsaPss { key: k, hash } = key("pss") else {
+        panic!("an RSASSA-PSS key")
+    };
+    assert_eq!(hash, None);
+    let mut pss = RsaPssSigner::new_pss_pss(k.clone(), tlskit_io::random::boxed());
+    let pss_cert = cert("pss");
+    for (code, v) in [
+        (0x0809, ProtocolVersion::Tls13),
+        (0x080a, ProtocolVersion::Tls13),
+        (0x080b, ProtocolVersion::Tls12),
+    ] {
+        let sig = pss.sign_with(s(code), content).unwrap();
+        assert_eq!(
+            verify_leaf(&pss_cert, s(code), content, &sig, v),
+            LeafCheck::Verified
+        );
+        assert_eq!(verify_leaf(&pss_cert, s(code), b"other", &sig, v), bad_sig);
+    }
+    // The same RSASSA-PSS signature labelled rsae, and a PKCS#1 v1.5 one: the key may only sign PSS (RFC 4055 1.2).
+    let sig = pss.sign_with(s(0x0809), content).unwrap();
+    assert_eq!(
+        verify_leaf(&pss_cert, s(0x0804), content, &sig, ProtocolVersion::Tls13),
+        illegal
+    );
+    let mut pkcs1 = RsaPkcs1Signer::new(k.clone());
+    let sig1 = pkcs1.sign_with(s(0x0401), content).unwrap();
+    assert_eq!(
+        verify_leaf(&pss_cert, s(0x0401), content, &sig1, ProtocolVersion::Tls12),
+        illegal
+    );
+
+    // id-RSASSA-PSS pinned to SHA-256 by its parameters: only `rsa_pss_pss_sha256`.
+    let PrivateKey::RsaPss { key: k256, hash } = key("pss256") else {
+        panic!("an RSASSA-PSS key")
+    };
+    assert_eq!(hash, Some(tlskit_pki::key::PssHash::Sha256));
+    let mut p256 = RsaPssSigner::new_pss_pss(k256, tlskit_io::random::boxed());
+    let pss256_cert = cert("pss256");
+    let sig = p256.sign_with(s(0x0809), content).unwrap();
+    assert_eq!(
+        verify_leaf(
+            &pss256_cert,
+            s(0x0809),
+            content,
+            &sig,
+            ProtocolVersion::Tls13
+        ),
+        LeafCheck::Verified
+    );
+    let sig384 = p256.sign_with(s(0x080a), content).unwrap();
+    assert_eq!(
+        verify_leaf(
+            &pss256_cert,
+            s(0x080a),
+            content,
+            &sig384,
+            ProtocolVersion::Tls13
+        ),
+        illegal
+    );
+
+    // rsaEncryption: rsae and PKCS#1 v1.5 as before, never pss_pss.
+    let PrivateKey::Rsa(rk) = key("rsa") else {
+        panic!("an RSA key")
+    };
+    let rsa_cert = cert("rsa");
+    let mut rsae = RsaPssSigner::new(rk.clone(), tlskit_io::random::boxed());
+    let sig = rsae.sign_with(s(0x0804), content).unwrap();
+    assert_eq!(
+        verify_leaf(&rsa_cert, s(0x0804), content, &sig, ProtocolVersion::Tls13),
+        LeafCheck::Verified
+    );
+    let mut as_pss_oid = RsaPssSigner::new_pss_pss(rk, tlskit_io::random::boxed());
+    let sig = as_pss_oid.sign_with(s(0x0809), content).unwrap();
+    assert_eq!(
+        verify_leaf(&rsa_cert, s(0x0809), content, &sig, ProtocolVersion::Tls13),
+        illegal,
+        "an rsaEncryption key does not go with rsa_pss_pss_*"
+    );
 }

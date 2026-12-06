@@ -6,15 +6,13 @@ use std::time::{Duration, Instant};
 
 use tlskit::dtls::{self, Config as DtlsConfig};
 use tlskit::dtls_server::{Config as DtlsServerConfig, Server as DtlsServer};
-use tlskit::signer::{EcdsaSigner, RsaPkcs1Signer};
 use tlskit::tls12::Config as Config12;
 use tlskit::tls12_msg::{CipherSuite as Suite12, NamedGroup as Group12};
-use tlskit::tls12_server::{Credential, ServerConfig as ServerConfig12, Signer as Signer12};
+use tlskit::tls12_server::{Credential, ServerConfig as ServerConfig12};
 use tlskit_io::clock::MonotonicClock;
 use tlskit_io::engine::DatagramEngine;
 use tlskit_io::udp::UdpDriver;
 use tlskit_io::{DriveError, random};
-use tlskit_pki::key::PrivateKey;
 
 use crate::args::{Args, Flag, Spec};
 use crate::certs;
@@ -51,7 +49,7 @@ pub fn connect_spec() -> Spec {
         Flag {
             name: "sigalgs",
             value: Some("a,b"),
-            help: "signature schemes to offer, by name",
+            help: "signature schemes to offer, by name (as for `connect --sigalgs`)",
         },
         Flag {
             name: "ems",
@@ -405,14 +403,6 @@ fn print_failed_chain(out: &Out, rec: &crate::trust::AuthRecord) {
     ]));
 }
 
-fn signer12(key: PrivateKey) -> Box<dyn Signer12 + Send> {
-    match key {
-        PrivateKey::Rsa(k) => Box::new(RsaPkcs1Signer::new(k)),
-        PrivateKey::P256(k) => Box::new(EcdsaSigner::p256(k)),
-        PrivateKey::P384(k) => Box::new(EcdsaSigner::p384(k)),
-    }
-}
-
 /// Runs `dtls listen`.
 #[must_use]
 pub fn run_listen(args: &Args) -> i32 {
@@ -479,7 +469,10 @@ fn listen_inner(args: &Args, out: &Out) -> Result<(), (i32, String)> {
         .map_err(|e| (exit::IO, format!("connect {peer}: {e}")))?;
     let mut secret = [0u8; 32];
     tlskit_io::os::fill_random(&mut secret).map_err(|e| (exit::IO, format!("{e}")))?;
-    let tls = ServerConfig12::new(vec![Credential::ecdhe(chain, signer12(key))]);
+    let tls = ServerConfig12::new(vec![Credential::ecdhe(
+        chain,
+        certs::server_signer12(key).map_err(usage)?,
+    )]);
     let mut cfg = DtlsServerConfig::new(tls, peer.to_string().into_bytes(), secret);
     cfg.pmtu = pmtu;
     let clock = MonotonicClock::new();
