@@ -51,7 +51,7 @@
 //! | Handshake engines | `tls13` (client, over handshake messages and over records), `tls12` (client), `tls12_msg` (TLS 1.2 message codecs), `tls10` (**deprecated** TLS 1.0 and 1.1 client, opt-in only, RFC 8996) |
 //! | Server test peers | `tls13_server`, `tls12_server`, `tls13_server_resume`, `tls12_server_resume`, `dtls_server` (the resume modules hold the resumption settings of the two TLS servers), `tls10_server` (the deprecated TLS 1.0 and 1.1 peer), `signer` (ready-made RSA and ECDSA signers for them) |
 //! | DTLS 1.2 | `dtls` (client engine over datagrams), `dtls_server` (server test peer), `dtls_frag`, `dtls_cookie`, `dtls_timer` |
-//! | DTLS 1.3 | `dtls13` (the record layer: unified header, epochs and record numbers, record number encryption, AEAD protection, replay windows, usage limits), `dtls13_client` and `dtls13_server` (handshake engines over datagrams: cookie exchange, flights, ACK and retransmission, `KeyUpdate`, `NewSessionTicket`; the private `dtls13_flight` and `dtls13_handshake` hold the flight layer and the shared state) |
+//! | DTLS 1.3 | `dtls13` (the record layer: unified header, epochs and record numbers, record number encryption, AEAD protection, replay windows, usage limits), `dtls13_client` and `dtls13_server` (handshake engines over datagrams: cookie exchange, flights, ACK and retransmission, `KeyUpdate`, `NewSessionTicket`), `dtls13_assoc` (the caller-side association table of RFC 9147 section 5.11), `dtls_dual` (the dual-stack DTLS 1.2 / 1.3 client and server), `dtls13_psk` (PSKs, resumption from tickets, 0-RTT early data and the server's ticket and replay policy over those engines, all opt-in; the private `dtls13_flight` and `dtls13_handshake` hold the flight layer and the shared state) |
 //! | Policy and extras | `auth` (the `Authenticator` trait, client credentials, the request for a client certificate), `resume` (tickets, sessions, the store), `exporter` |
 //!
 //! `Error`, `Alert` and `Result` are re-exported at the root.
@@ -69,12 +69,16 @@ pub mod chacha;
 pub mod ct;
 pub mod dtls;
 pub mod dtls13;
+pub mod dtls13_assoc;
+mod dtls13_auth;
 pub mod dtls13_client;
 mod dtls13_flight;
 mod dtls13_handshake;
 mod dtls13_keys;
+pub mod dtls13_psk;
 pub mod dtls13_server;
 pub mod dtls_cookie;
+pub mod dtls_dual;
 pub mod dtls_frag;
 pub mod dtls_server;
 pub mod dtls_timer;

@@ -533,6 +533,12 @@ pub struct ServerOpts {
     pub fragment: usize,
     /// The ServerHello's `legacy_version`, when it is not {254,253}.
     pub server_version: Option<u16>,
+    /// Answer a `connection_id` and an `rrc` extension in the ServerHello, with this one-octet connection ID (the
+    /// client's own is read from its ClientHello): records after the ServerHello carry the connection IDs.
+    pub answer_cid_rrc: Option<u8>,
+    /// Ask for a client certificate (a CertificateRequest after EncryptedExtensions, `signature_algorithms` =
+    /// ecdsa_secp256r1_sha256 only).
+    pub request_certificate: bool,
 }
 
 /// A message-level DTLS 1.3 server written for the tests: its own key schedule, its own transcript, the crate's
@@ -551,6 +557,8 @@ pub struct ScriptedServer {
     pub client_finished_ok: Option<bool>,
     pub chain: Vec<Vec<u8>>,
     pub got_client_hello: usize,
+    /// The connection ID the client asked the server to use, when it offered `connection_id`.
+    pub client_cid: Option<Vec<u8>>,
 }
 
 impl ScriptedServer {
@@ -569,6 +577,7 @@ impl ScriptedServer {
             client_finished_ok: None,
             chain: big_chain(),
             got_client_hello: 0,
+            client_cid: None,
         }
     }
 
@@ -642,6 +651,7 @@ impl ScriptedServer {
                         .collect()
                 }
                 44 => cookie = Some(d[2..].to_vec()),
+                54 => self.client_cid = Some(d[1..1 + usize::from(d[0])].to_vec()),
                 51 => {
                     // client_shares: list length, group, key length, key
                     let g = u16::from_be_bytes([d[2], d[3]]);
@@ -722,6 +732,9 @@ impl ScriptedServer {
         sh.extend_from_slice(&[0x13, 0x01, 0x00]);
         let mut e = vec![0, 43, 0, 2, 0xFE, 0xFC, 0, 51, 0, 36, 0, 0x1d, 0, 32];
         e.extend_from_slice(&public);
+        if let Some(b) = self.opts.answer_cid_rrc {
+            e.extend_from_slice(&[0, 54, 0, 2, 1, b, 0, 61, 0, 0]);
+        }
         sh.extend_from_slice(&(e.len() as u16).to_be_bytes());
         sh.extend_from_slice(&e);
         self.transcript.extend_from_slice(&tls_msg(2, &sh));
@@ -748,7 +761,11 @@ impl ScriptedServer {
         }
         cert.extend_from_slice(&(list.len() as u32).to_be_bytes()[1..]);
         cert.extend_from_slice(&list);
-        let mut msgs: Vec<(u8, Vec<u8>)> = vec![(8, ee), (11, cert)];
+        let mut msgs: Vec<(u8, Vec<u8>)> = vec![(8, ee)];
+        if self.opts.request_certificate {
+            msgs.push((13, vec![0, 0, 8, 0, 13, 0, 4, 0, 2, 4, 3]));
+        }
+        msgs.push((11, cert));
         for (t, b) in &msgs {
             self.transcript.extend_from_slice(&tls_msg(*t, b));
         }
@@ -781,6 +798,10 @@ impl ScriptedServer {
             .install_epoch(3, Tls13Suite::Aes128GcmSha256, &c_ap)
             .unwrap();
         self.hs = Some(hs);
+        if let (Some(b), Some(client)) = (self.opts.answer_cid_rrc, self.client_cid.clone()) {
+            self.wire.tx.set_connection_id(&client).unwrap();
+            self.wire.rx.set_connection_id(&[b]).unwrap();
+        }
         for (t, b) in msgs {
             let seq = self.next_seq;
             out.extend(self.send(2, t, seq, &b));

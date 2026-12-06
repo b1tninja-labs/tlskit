@@ -558,12 +558,16 @@ see a new `==` on a secret in an `engine` file.
 | `src/ct.rs` | secret | 10 | 0 |
 | `src/dtls.rs` | engine | - | 0 |
 | `src/dtls13.rs` | engine | - | 0 |
+| `src/dtls13_assoc.rs` | engine | - | 0 |
+| `src/dtls13_auth.rs` | engine | - | 1 |
 | `src/dtls13_client.rs` | engine | - | 1 |
 | `src/dtls13_flight.rs` | engine | - | 0 |
-| `src/dtls13_handshake.rs` | engine | - | 0 |
+| `src/dtls13_handshake.rs` | engine | - | 1 |
 | `src/dtls13_keys.rs` | secret | 14 | 0 |
+| `src/dtls13_psk.rs` | engine | - | 1 |
 | `src/dtls13_server.rs` | engine | - | 2 |
 | `src/dtls_cookie.rs` | engine | - | 1 |
+| `src/dtls_dual.rs` | engine | - | 0 |
 | `src/dtls_server.rs` | engine | - | 0 |
 | `src/dtls_frag.rs` | public | - | 0 |
 | `src/dtls_timer.rs` | public | - | 0 |
@@ -679,6 +683,17 @@ Read against the questions below when `dtls13` and `dtls13_keys` were added:
   (wiped on drop) fed to HKDF and HMAC; no branch is taken on one except the two `ct::eq` calls on public-by-construction comparisons of MACs (the client's check of the server
   Finished, the server's check of the client Finished and the cookie tag, all constant time). The cookie MAC is compared for every key and bucket and the results are ORed. The flight
   layer branches on public header fields, message sequence numbers and record numbers only.
+* `dtls_dual.rs` (`engine`, no `ct::eq`; 2026-12-06): the dual-stack client and server hold the two engines and choose between them from public plaintext fields (the record type,
+  handshake message types and the `supported_versions` of a hello); no secret is read, compared or branched on in this file.
+* `dtls13_handshake.rs` (`engine`, now one `ct::eq`; 2026-12-06): the one added comparison is the 8-octet cookie of a return routability answer against the one the check sent (RFC 9853
+  section 5.4: a public value, a wrong one is discarded silently, so the constant-time comparison is for uniformity and costs nothing).
+* `dtls13_assoc.rs` (`engine`, no `ct::eq`; 2026-12-06): the caller-side association table. It holds engines and routes datagrams by the caller's address key and by the plaintext
+  header of a ClientHello (public fields); no secret is read, compared or branched on here.
+* `dtls13_auth.rs` (`engine`, one `ct::eq`; 2026-12-06): the client's signing goes through `ClientSigner::sign` (the caller's key, never read here); the one comparison of a secret-derived value is
+  the Finished of a post-handshake response (`ct::eq` over a MAC, then `decrypt_error`); request contexts and chains are public.
+* `dtls13_psk.rs` (`engine`, one `ct::eq`; 2026-12-06, `docs/notes/dtls13-rest.md`): the PSKs, the binder keys and the early traffic secret are `Secret` values or `resume::Secret`s
+  (wiped on drop) fed to HKDF and HMAC. The one comparison of a secret-derived value is the PSK binder (`ct::eq` over the one selected identity, then `decrypt_error`); the
+  identities are public labels and the loops over them branch on them. The ticket plaintext, which holds the PSK, is opened and wiped by `tls13_server_resume`.
 * `dtls13.rs` (`engine`, no `ct::eq`): the framing branches on public header fields; the AEAD tag comparison is the one of `gcm` and `chacha`; the mask is applied by a zipped XOR. The
   reconstruction of the sequence number works on the decrypted (public after unmasking) low bits and the highest authenticated number. Where the receiver answers is public by
   design: a record that fails deprotection is discarded and counted, and the reason is the same for every cause of an authentication failure. The replay check follows the AEAD, as RFC 9147 section 4.5.1 says,

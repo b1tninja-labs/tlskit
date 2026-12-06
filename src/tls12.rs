@@ -855,6 +855,55 @@ impl Handshake {
         Ok(engine)
     }
 
+    /// DTLS: continues a handshake whose `ClientHello` was built outside this engine (the dual-stack client of
+    /// [`crate::dtls_dual`] offers DTLS 1.3 and DTLS 1.2 in one message, then hands the association to the engine the
+    /// server's answer selects). `hello_body` is the `ClientHello` **body in TLS form**: `legacy_version`, `random`,
+    /// `legacy_session_id`, then the suites, compression and extensions (the DTLS `legacy_cookie` field is taken out); the
+    /// engine rewrites version and cookie as [`Handshake::dtls_client_hello`] does for its own hello, so the message it
+    /// sends is the one the server has seen. `config` must describe what the message offered, `offered` what else it carried.
+    /// `Config::tls13_capable` is allowed here: it turns on the downgrade sentinel check (RFC 9147 section 5.3, `random`)
+    /// and nothing else, since the hello is not built here.
+    ///
+    /// # Errors
+    ///
+    /// As [`Handshake::new_dtls`] for `config` (a non-AEAD suite), and [`Error::Invalid`] for a body that is not a
+    /// `ClientHello` or a session id different from `config.session_id`.
+    pub fn continue_after_client_hello_dtls(
+        config: Config,
+        offered: Offered,
+        rng: Box<dyn Random + Send>,
+        hello_body: &[u8],
+    ) -> Result<Self> {
+        for suite in &config.cipher_suites {
+            if suite.params().is_some_and(|p| {
+                !matches!(
+                    p.bulk,
+                    Bulk::Aes128Gcm | Bulk::Aes256Gcm | Bulk::ChaCha20Poly1305
+                )
+            }) {
+                return Err(Error::Invalid("a DTLS 1.2 client offers AEAD suites only"));
+            }
+        }
+        let any_ecdhe = Self::validate(&config)?;
+        let mut r = crate::wire::Reader::new(hello_body);
+        r.u16()?;
+        let random: [u8; 32] = r
+            .take(32)?
+            .try_into()
+            .map_err(|_| Error::Invalid("ClientHello.random"))?;
+        let sid = r.vec8()?;
+        if sid.peek_rest() != config.session_id.as_slice() {
+            return Err(Error::Invalid("session id differs from the ClientHello"));
+        }
+        let mut engine = Self::start(config, offered, rng, random, Vec::new(), any_ecdhe);
+        engine.dtls = Some(DtlsMode {
+            hello_body: hello_body.to_vec(),
+            send_seq: 0,
+        });
+        engine.transcript.clear();
+        Ok(engine)
+    }
+
     /// DTLS: the `ClientHello` in DTLS form with `message_seq` and `cookie` (empty for the first). The random,
     /// session id, suites and extensions are the same every time, as RFC 6347 section 4.2.1 requires of the
     /// retransmission with a cookie. The transcript restarts with this message, which is the rule that the first

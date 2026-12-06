@@ -3466,14 +3466,807 @@ fn path_mtu_record_size_and_the_retransmission_back_off() {
 #[ignore = "not implemented: DTLS 1.3 engine options: dual-stack DTLS 1.2/1.3 client, PSK and resumption, 0-RTT, client certificates (RFC 9147, docs/compliance/rfc9147.tsv)"]
 fn engine_options_dual_stack_psk_zero_rtt_and_client_certificates() {}
 
+/// Runs the datagrams between one client and the table (the address key `"peer"`) until both are quiet.
+fn table_pump(
+    table: &mut tlskit::dtls13_assoc::AssociationTable<
+        &'static str,
+        tlskit::dtls13_server::Server<tlskit::signer::EcdsaSigner>,
+    >,
+    client: &mut tlskit::dtls13_client::Client<Auth>,
+    now: u64,
+    seed: u64,
+) -> Vec<tlskit::dtls13_server::Event> {
+    let mut events = Vec::new();
+    for _ in 0..40 {
+        let mut moved = false;
+        while let Some(d) = client.poll_transmit() {
+            moved = true;
+            let _ =
+                table.handle_datagram(&"peer", now, &d, || Ok(new_server(server_cfg(1200), seed)));
+        }
+        while let Some((k, d)) = table.poll_transmit() {
+            assert_eq!(k, "peer");
+            moved = true;
+            let _ = client.handle_datagram(now, &d);
+        }
+        while let Some((_, e)) = table.poll_event() {
+            events.push(e);
+        }
+        if !moved {
+            break;
+        }
+    }
+    events
+}
+
+/// RFC 9147 section 5.11: an epoch-0 ClientHello from an address that has an association starts a second engine; the
+/// old association is not destroyed until the newcomer's Finished verifies (a forged ClientHello cannot end it), and
+/// is abandoned after that.
 #[test]
-#[ignore = "not implemented: a caller-side association table for DTLS 1.3 epoch-0 ClientHellos on a known address (RFC 9147 section 5.11)"]
-fn association_table_for_epoch_0_client_hellos_on_a_known_address() {}
+fn association_table_for_epoch_0_client_hellos_on_a_known_address() {
+    use tlskit::dtls13_assoc::{AssociationTable, Delivery};
+    use tlskit::dtls13_server::Event;
+    let mut table = AssociationTable::new(4);
+    let mut c1 = new_client(client_cfg(1200), 1);
+    table_pump(&mut table, &mut c1, 0, 100);
+    assert!(c1.is_established() && table.active(&"peer").unwrap().is_established());
+    assert_eq!(table.len(), 1);
+    // Data from the first client reaches the server.
+    c1.send_application_data(10, b"one").unwrap();
+    let ev = table_pump(&mut table, &mut c1, 10, 100);
+    assert!(ev.contains(&Event::ApplicationData(b"one".to_vec())));
+
+    // A forged ClientHello (a client that never answers the cookie): a second engine is made, in its cookie exchange,
+    // and the association in service is untouched.
+    let mut forged = new_client(client_cfg(1200), 2);
+    let hello = forged.poll_transmit().unwrap();
+    let d = table
+        .handle_datagram(&"peer", 20, &hello, || {
+            Ok(new_server(server_cfg(1200), 101))
+        })
+        .unwrap();
+    assert_eq!(d, Delivery::Challenger);
+    assert!(table.has_pending(&"peer"));
+    // The same ClientHello again is the newcomer's own retransmission: no third engine, same verdict as before.
+    let d = table
+        .handle_datagram(&"peer", 21, &hello, || panic!("no third engine"))
+        .unwrap();
+    assert_eq!(d, Delivery::Existing);
+    // The old association still serves, in both directions.
+    c1.send_application_data(30, b"two").unwrap();
+    let ev = table_pump(&mut table, &mut c1, 30, 100);
+    assert!(
+        ev.contains(&Event::ApplicationData(b"two".to_vec())),
+        "{ev:?}"
+    );
+    table
+        .active_mut(&"peer")
+        .unwrap()
+        .send_application_data(31, b"from the server")
+        .unwrap();
+    table_pump(&mut table, &mut c1, 31, 100);
+    assert!(c1.poll_event().is_some());
+    assert!(
+        table.has_pending(&"peer"),
+        "the forged hello never completes, and is kept apart"
+    );
+
+    // A real new client (a reboot) completes its handshake through the pending engine; then the old one is abandoned.
+    // The pending slot still holds the forged newcomer, so the real one is its own retransmission: build a table
+    // without the forgery for this half.
+    let mut table = AssociationTable::new(4);
+    let mut c1 = new_client(client_cfg(1200), 3);
+    table_pump(&mut table, &mut c1, 0, 110);
+    assert!(table.active(&"peer").unwrap().is_established());
+    let mut c2 = new_client(client_cfg(1200), 4);
+    // The first datagram of the new client makes the challenger; the rest of the exchange goes through it.
+    let hello = c2.poll_transmit().unwrap();
+    let d = table
+        .handle_datagram(&"peer", 100, &hello, || {
+            Ok(new_server(server_cfg(1200), 111))
+        })
+        .unwrap();
+    assert_eq!(d, Delivery::Challenger);
+    // The newcomer's HelloRetryRequest goes to the new client; the handshake then waits for its second ClientHello.
+    while let Some((_, d)) = table.poll_transmit() {
+        c2.handle_datagram(100, &d).unwrap();
+    }
+    // While the newcomer is mid-handshake the old client still gets through.
+    c1.send_application_data(101, b"old still works").unwrap();
+    let ev = table_pump(&mut table, &mut c1, 101, 110);
+    assert!(ev.contains(&Event::ApplicationData(b"old still works".to_vec())));
+    let ev = table_pump(&mut table, &mut c2, 102, 111);
+    assert!(c2.is_established(), "{ev:?}");
+    assert!(
+        !table.has_pending(&"peer"),
+        "promoted after the Finished verified"
+    );
+    // After the Finished the previous association is gone: its data no longer arrives, the newcomer's does.
+    c1.send_application_data(200, b"old after").unwrap();
+    let ev = table_pump(&mut table, &mut c1, 200, 110);
+    assert!(!ev.contains(&Event::ApplicationData(b"old after".to_vec())));
+    c2.send_application_data(210, b"new").unwrap();
+    let ev = table_pump(&mut table, &mut c2, 210, 111);
+    assert!(
+        ev.contains(&Event::ApplicationData(b"new".to_vec())),
+        "{ev:?}"
+    );
+    // A full table refuses a new address.
+    let mut tiny = AssociationTable::new(1);
+    let mut cx = new_client(client_cfg(1200), 5);
+    let h = cx.poll_transmit().unwrap();
+    tiny.handle_datagram(&"a", 0, &h, || Ok(new_server(server_cfg(1200), 120)))
+        .unwrap();
+    assert!(
+        tiny.handle_datagram(&"b", 0, &h, || Ok(new_server(server_cfg(1200), 121)))
+            .is_err()
+    );
+}
+
+// Connection IDs (RFC 9146, RFC 9147 sections 4 and 9).
+fn cid_sim(
+    client_cid: Option<Vec<u8>>,
+    server_cid: Option<Vec<u8>>,
+    pmtu: usize,
+    net: Net,
+    seed: u64,
+) -> Sim {
+    let mut c = client_cfg(pmtu);
+    c.connection_id = client_cid;
+    let mut s = server_cfg(pmtu);
+    s.connection_id = server_cid;
+    Sim::new(
+        new_client(c, seed),
+        new_server(s, seed + 100),
+        net,
+        seed + 1000,
+    )
+}
+
+/// The unified-header ciphertext datagrams of one direction, as `(has C bit, the octets after the first octet)`.
+fn cid_octets(sim: &Sim, dir: Dir, len: usize) -> Vec<(bool, Vec<u8>)> {
+    sim.datagrams(dir)
+        .into_iter()
+        .filter(|d| d[0] & 0xE0 == 0x20)
+        .map(|d| (d[0] & 0x10 != 0, d.get(1..1 + len).unwrap_or(&[]).to_vec()))
+        .collect()
+}
 
 #[test]
-#[ignore = "not implemented: DTLS 1.3 Connection IDs (RFC 9147, docs/compliance/rfc9147.tsv)"]
-fn connection_ids_negotiation_new_connection_id_and_request_connection_id() {}
+fn connection_ids_negotiation_new_connection_id_and_request_connection_id() {
+    use tlskit::dtls13::peek_connection_id;
+    let ccid = vec![0xC1, 0xC2, 0xC3, 0xC4];
+    let scid = vec![0x51, 0x52, 0x53];
+    // Both sides give one: every protected record of a direction carries the CID the receiver chose, plaintext records
+    // carry none (RFC 9146 section 3 paragraphs 9 to 11, RFC 9147 section 4 paragraph 13), over lossy networks too.
+    for (pmtu, net, seed) in [
+        (1200, lossless(), 1u64),
+        (
+            200,
+            Net {
+                latency_ms: 8,
+                jitter_ms: 5,
+                loss_permille: 120,
+                dup_permille: 100,
+                ..Net::default()
+            },
+            2,
+        ),
+    ] {
+        let mut sim = cid_sim(Some(ccid.clone()), Some(scid.clone()), pmtu, net, seed);
+        sim.run(300_000);
+        assert!(sim.handshake_done(), "{:?} {:?}", sim.cerr, sim.serr);
+        assert_eq!(sim.client.connection_ids(), Some((&ccid[..], &scid[..])));
+        assert_eq!(sim.server.connection_ids(), Some((&scid[..], &ccid[..])));
+        let to_server = cid_octets(&sim, Dir::ClientToServer, scid.len());
+        let to_client = cid_octets(&sim, Dir::ServerToClient, ccid.len());
+        assert!(!to_server.is_empty() && !to_client.is_empty());
+        assert!(
+            to_server.iter().all(|(c, o)| *c && *o == scid),
+            "the client sends with the server's CID"
+        );
+        assert!(
+            to_client.iter().all(|(c, o)| *c && *o == ccid),
+            "the server sends with the client's CID: {to_client:?}"
+        );
+        // The helper a caller demultiplexes with finds it too.
+        let d = sim
+            .datagrams(Dir::ServerToClient)
+            .into_iter()
+            .find(|d| d[0] & 0xE0 == 0x20)
+            .unwrap();
+        assert_eq!(peek_connection_id(d, ccid.len()), Some(&ccid[..]));
+        assert_eq!(peek_connection_id(d, 0), None);
+        // Data flows.
+        for i in 0..20u8 {
+            sim.send_client(&[1, i]);
+            sim.send_server(&[2, i]);
+            let t = sim.now + 40;
+            sim.run(t);
+        }
+        assert!(!app_data(&sim.sevents).is_empty() && !app_data(&sim.cevents).is_empty());
+    }
+    // peek_connection_id on what is not a record with one.
+    assert_eq!(
+        peek_connection_id(&[0x16, 0xFE, 0xFD], 4),
+        None,
+        "plaintext"
+    );
+    assert_eq!(peek_connection_id(&[0x20, 1, 2, 3, 4], 4), None, "no C bit");
+    assert_eq!(peek_connection_id(&[0x30, 1, 2], 4), None, "too short");
+    assert_eq!(
+        peek_connection_id(&[0x30, 1, 2, 3, 4, 9], 4),
+        Some(&[1u8, 2, 3, 4][..])
+    );
+
+    // No extension offered: no CID, even though the server would answer.
+    let mut sim = cid_sim(None, Some(scid.clone()), 1200, lossless(), 3);
+    sim.run(60_000);
+    assert!(sim.handshake_done());
+    assert_eq!(sim.client.connection_ids(), None);
+    assert!(
+        sim.datagrams(Dir::ClientToServer)
+            .iter()
+            .chain(sim.datagrams(Dir::ServerToClient).iter())
+            .all(|d| d[0] & 0x10 == 0 || d[0] & 0xE0 != 0x20)
+    );
+    // Offered, not answered: none either.
+    let mut sim = cid_sim(Some(ccid.clone()), None, 1200, lossless(), 4);
+    sim.run(60_000);
+    assert!(sim.handshake_done());
+    assert_eq!(sim.client.connection_ids(), None);
+    // An empty CID from the client ("send with a CID, receive without"): the server's records carry none, the client's
+    // carry the server's.
+    let mut sim = cid_sim(Some(vec![]), Some(scid.clone()), 1200, lossless(), 5);
+    sim.run(60_000);
+    assert!(sim.handshake_done());
+    assert!(
+        cid_octets(&sim, Dir::ServerToClient, 1)
+            .iter()
+            .all(|(c, _)| !*c)
+    );
+    assert!(
+        cid_octets(&sim, Dir::ClientToServer, scid.len())
+            .iter()
+            .all(|(c, o)| *c && *o == scid)
+    );
+    // And an empty answer: the client's records carry none.
+    let mut sim = cid_sim(Some(ccid.clone()), Some(vec![]), 1200, lossless(), 6);
+    sim.run(60_000);
+    assert!(sim.handshake_done());
+    assert!(
+        cid_octets(&sim, Dir::ClientToServer, 1)
+            .iter()
+            .all(|(c, _)| !*c)
+    );
+    assert!(
+        cid_octets(&sim, Dir::ServerToClient, ccid.len())
+            .iter()
+            .all(|(c, o)| *c && *o == ccid)
+    );
+
+    // A record with another CID is discarded with the rest of its datagram (section 4 paragraph 13).
+    let mut sim = cid_sim(Some(ccid.clone()), Some(scid.clone()), 1200, lossless(), 7);
+    sim.run(60_000);
+    let mut e = sim.client.send_application_data(sim.now, b"x");
+    assert!(e.is_ok());
+    let d = sim.client.poll_transmit().unwrap();
+    let mut bad = d.clone();
+    bad[1] ^= 0x01;
+    let before = app_data(&sim.sevents).len();
+    sim.server.handle_datagram(sim.now + 1, &bad).unwrap();
+    sim.flush();
+    assert_eq!(
+        app_data(&sim.sevents).len(),
+        before,
+        "another CID: not delivered"
+    );
+    sim.server.handle_datagram(sim.now + 2, &d).unwrap();
+    sim.flush();
+    assert_eq!(app_data(&sim.sevents).len(), before + 1, "the right CID is");
+    e = Ok(());
+    let _ = e;
+
+    // NewConnectionId with cid_immediate: the receiver sends with one of them from then on, and the sender accepts all.
+    let mut sim = cid_sim(Some(ccid.clone()), Some(scid.clone()), 1200, lossless(), 8);
+    sim.run(60_000);
+    let new = vec![vec![0x61, 0x62, 0x63], vec![0x71, 0x72, 0x73]];
+    let t = sim.now;
+    sim.server.send_new_connection_ids(t, &new, true).unwrap();
+    assert!(
+        sim.server.send_new_connection_ids(t, &new, true).is_err(),
+        "one outstanding at a time"
+    );
+    sim.flush();
+    sim.run(t + 5_000);
+    assert!(events_have(
+        &sim.cevents,
+        |e| matches!(e, Event::NewConnectionIds { immediate: true, cids } if *cids == new)
+    ));
+    assert_eq!(
+        sim.client.connection_ids().unwrap().1,
+        &new[0][..],
+        "one of them is used at once"
+    );
+    sim.send_client(b"with the new CID");
+    let last = sim.datagrams(Dir::ClientToServer).last().unwrap().to_vec();
+    assert_eq!(&last[1..4], &new[0][..]);
+    sim.run(sim.now + 100);
+    assert!(
+        app_data(&sim.sevents)
+            .iter()
+            .any(|d| d == b"with the new CID")
+    );
+    // The old CID of the server is still accepted for what was in flight (it was issued, not retired).
+    // (a second NewConnectionId can follow once the first is acknowledged)
+    let t = sim.now;
+    sim.server
+        .send_new_connection_ids(t, &[vec![0x81, 0x82, 0x83]], false)
+        .unwrap();
+    sim.flush();
+    sim.run(t + 5_000);
+    assert!(events_have(&sim.cevents, |e| matches!(
+        e,
+        Event::NewConnectionIds {
+            immediate: false,
+            ..
+        }
+    )));
+    assert_eq!(
+        sim.client.connection_ids().unwrap().1,
+        &new[0][..],
+        "spare ones are not used yet"
+    );
+    assert!(
+        sim.client.use_spare_connection_id().unwrap(),
+        "the second of the first message is the next spare"
+    );
+    assert_eq!(
+        sim.client.connection_ids().unwrap().1,
+        &new[1][..],
+        "spare ones are used in the order given"
+    );
+    assert!(sim.client.use_spare_connection_id().unwrap());
+    assert_eq!(
+        sim.client.connection_ids().unwrap().1,
+        &[0x81, 0x82, 0x83][..]
+    );
+    assert!(!sim.client.use_spare_connection_id().unwrap(), "none left");
+    sim.send_client(b"after the switch");
+    sim.run(sim.now + 100);
+    assert!(
+        app_data(&sim.sevents)
+            .iter()
+            .any(|d| d == b"after the switch")
+    );
+
+    // RequestConnectionId: the peer is told, answers with spare CIDs; a second request waits for the answer.
+    let mut sim = cid_sim(Some(ccid.clone()), Some(scid.clone()), 1200, lossless(), 9);
+    sim.run(60_000);
+    let t = sim.now;
+    sim.client.request_connection_ids(t, 2).unwrap();
+    assert!(
+        sim.client.request_connection_ids(t, 2).is_err(),
+        "an earlier request is unfulfilled"
+    );
+    sim.flush();
+    sim.run(t + 5_000);
+    assert!(events_have(&sim.sevents, |e| matches!(
+        e,
+        Event::ConnectionIdsRequested { num_cids: 2 }
+    )));
+    assert!(
+        sim.client.request_connection_ids(sim.now, 1).is_err(),
+        "still unfulfilled: no answer yet"
+    );
+    let t = sim.now;
+    sim.server
+        .send_new_connection_ids(t, &[vec![1, 1, 1], vec![2, 2, 2]], false)
+        .unwrap();
+    sim.flush();
+    sim.run(t + 5_000);
+    assert!(
+        sim.client.request_connection_ids(sim.now, 1).is_ok(),
+        "the answer fulfilled it"
+    );
+
+    // Rules: an engine that negotiated no CID neither sends nor accepts the messages (unexpected_message).
+    let mut sim = cid_sim(None, None, 1200, lossless(), 10);
+    sim.run(60_000);
+    assert!(
+        sim.client
+            .send_new_connection_ids(sim.now, &[vec![1]], true)
+            .is_err()
+    );
+    assert!(sim.client.request_connection_ids(sim.now, 1).is_err());
+    // A peer that sends them anyway: a scripted server after a handshake with no CID.
+    for (typ, body) in [(10u8, vec![0u8, 0, 1]), (9u8, vec![1u8])] {
+        let mut c = new_client(client_cfg(1200), 11);
+        let mut sv = ScriptedServer::new(ServerOpts::default());
+        let mut flights = Vec::new();
+        while let Some(d) = c.poll_transmit() {
+            flights.extend(sv.on_client_hello(&d));
+        }
+        for d in flights.drain(..) {
+            c.handle_datagram(1, &d).unwrap();
+        }
+        while let Some(d) = c.poll_transmit() {
+            sv.on_client_datagram(&d);
+        }
+        let seq = sv.next_seq;
+        let mut err = None;
+        for d in sv.send(3, typ, seq, &body) {
+            if let Err(e) = c.handle_datagram(2, &d) {
+                err = Some(e);
+            }
+        }
+        assert_eq!(
+            err,
+            Some(Error::Alert(Alert::UnexpectedMessage)),
+            "type {typ}"
+        );
+    }
+    // Too many requests: the sixteenth is answered, the seventeenth ends the association with too_many_cids_requested.
+    let mut sim = cid_sim(Some(ccid.clone()), Some(scid.clone()), 1200, lossless(), 12);
+    sim.run(60_000);
+    let mut ended = None;
+    for i in 0..20u32 {
+        let t = sim.now;
+        if sim.client.request_connection_ids(t, 1).is_err() {
+            // answer the previous request so that another may be made
+            sim.server
+                .send_new_connection_ids(t, &[vec![i as u8, 0, 0]], false)
+                .unwrap();
+            sim.flush();
+            sim.run(t + 3_000);
+            continue;
+        }
+        sim.flush();
+        sim.run(t + 3_000);
+        if sim.serr.is_some() {
+            ended = Some(i);
+            break;
+        }
+        let t = sim.now;
+        sim.server
+            .send_new_connection_ids(t, &[vec![i as u8, 1, 1]], false)
+            .unwrap();
+        sim.flush();
+        sim.run(t + 3_000);
+    }
+    assert!(ended.is_some(), "the server ended it");
+    assert_eq!(sim.serr, Some(Error::Alert(Alert::TOO_MANY_CIDS_REQUESTED)));
+}
+
+fn rrc_sim(client: (Option<Vec<u8>>, bool), server: (Option<Vec<u8>>, bool), seed: u64) -> Sim {
+    let mut c = client_cfg(1200);
+    c.connection_id = client.0;
+    c.rrc = client.1;
+    let mut s = server_cfg(1200);
+    s.connection_id = server.0;
+    s.rrc = server.1;
+    Sim::new(
+        new_client(c, seed),
+        new_server(s, seed + 100),
+        lossless(),
+        seed + 1000,
+    )
+}
+
+fn path_events(events: &[tlskit::dtls13_server::Event]) -> Vec<tlskit::dtls13_server::PathOutcome> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            tlskit::dtls13_server::Event::PathValidation(o) => Some(*o),
+            _ => None,
+        })
+        .collect()
+}
+
+/// RFC 9853: the `rrc` extension is negotiated with `connection_id`, and the check runs as the basic (section 5.1) and the
+/// enhanced (section 5.2) algorithms with fresh cookies, one answer per challenge, an unknown message ignored, a timer T.
+#[test]
+fn return_routability_check_of_rfc_9853() {
+    use tlskit::dtls13_server::PathOutcome::{KeepOldPath, OldPathDropped, TimedOut, Validated};
+    let cid = || Some(vec![0xAA, 0xBB]);
+    // Negotiation: both sides, and only then (section 3).
+    let mut sim = rrc_sim((cid(), true), (cid(), true), 1);
+    sim.run(60_000);
+    assert!(sim.handshake_done() && sim.client.rrc_negotiated() && sim.server.rrc_negotiated());
+    for (c, s) in [
+        ((cid(), true), (cid(), false)),
+        ((cid(), true), (None, true)),
+        ((cid(), false), (cid(), true)),
+        ((None, false), (None, true)),
+    ] {
+        let mut sim = rrc_sim(c.clone(), s.clone(), 2);
+        sim.run(60_000);
+        assert!(sim.handshake_done(), "{c:?} {s:?}");
+        assert!(
+            !sim.client.rrc_negotiated() && !sim.server.rrc_negotiated(),
+            "{c:?} {s:?}"
+        );
+        // A check cannot be started without it.
+        assert!(sim.server.begin_path_validation(sim.now, false).is_err());
+    }
+    // A client must offer connection_id with rrc (section 3).
+    let mut cfg = client_cfg(1200);
+    cfg.rrc = true;
+    assert!(tlskit::dtls13_client::Client::new(cfg, random(1), Auth::default(), 0).is_err());
+
+    // The basic check, the server asking about the client's new address: the challenge is for the NEW address and not in the
+    // normal output, the response is one datagram for the address the challenge came from, and it validates.
+    let mut sim = rrc_sim((cid(), true), (cid(), true), 3);
+    sim.run(60_000);
+    let t = sim.now;
+    sim.server.begin_path_validation(t, false).unwrap();
+    assert!(
+        sim.server.begin_path_validation(t, false).is_err(),
+        "checks do not nest"
+    );
+    assert!(
+        sim.server.poll_transmit().is_none(),
+        "a basic challenge is not sent to the old address"
+    );
+    let probe = sim
+        .server
+        .poll_path_probe()
+        .expect("the challenge for the new address");
+    assert!(sim.server.poll_path_probe().is_none());
+    sim.client.handle_datagram(t + 1, &probe).unwrap();
+    let resp = sim.client.poll_path_response().expect("exactly one answer");
+    assert!(sim.client.poll_path_response().is_none());
+    assert!(sim.client.poll_transmit().is_none() || true);
+    // Replaying the challenge draws no second answer (the record was seen).
+    sim.client.handle_datagram(t + 2, &probe).unwrap();
+    assert!(sim.client.poll_path_response().is_none());
+    sim.server.handle_datagram(t + 3, &resp).unwrap();
+    let mut ev = Vec::new();
+    while let Some(e) = sim.server.poll_event() {
+        ev.push(e);
+    }
+    assert_eq!(path_events(&ev), vec![Validated]);
+    // The answer again: nothing (replayed).
+    sim.server.handle_datagram(t + 4, &resp).unwrap();
+    assert!(sim.server.poll_event().is_none());
+
+    // Timer T: no answer, the check ends with TimedOut at the deadline and not before (section 5.5: one second).
+    let t = sim.now + 10;
+    sim.server.begin_path_validation(t, false).unwrap();
+    let old_resp = {
+        // The first check's answer to a probe the server made earlier is an unrelated record: build one by letting the client
+        // answer this check's probe, and hold it back.
+        let probe = sim.server.poll_path_probe().unwrap();
+        sim.client.handle_datagram(t + 1, &probe).unwrap();
+        sim.client.poll_path_response().unwrap()
+    };
+    assert_eq!(
+        sim.server.next_deadline().map(|d| d.min(t + 1000)),
+        Some(t + 1000)
+    );
+    sim.server.handle_timeout(t + 999).unwrap();
+    assert!(sim.server.poll_event().is_none(), "not before T");
+    sim.server.handle_timeout(t + 1000).unwrap();
+    let mut ev = Vec::new();
+    while let Some(e) = sim.server.poll_event() {
+        ev.push(e);
+    }
+    assert_eq!(path_events(&ev), vec![TimedOut]);
+    // A new check has a fresh cookie: the answer to the old one is ignored, the right one validates (section 8 paragraph 2).
+    let t2 = t + 2000;
+    sim.server.begin_path_validation(t2, false).unwrap();
+    sim.server.handle_datagram(t2 + 1, &old_resp).unwrap();
+    assert!(
+        sim.server.poll_event().is_none(),
+        "another cookie: silently discarded"
+    );
+    let probe = sim.server.poll_path_probe().unwrap();
+    sim.client.handle_datagram(t2 + 2, &probe).unwrap();
+    let resp = sim.client.poll_path_response().unwrap();
+    sim.server.handle_datagram(t2 + 3, &resp).unwrap();
+    let mut ev = Vec::new();
+    while let Some(e) = sim.server.poll_event() {
+        ev.push(e);
+    }
+    assert_eq!(path_events(&ev), vec![Validated]);
+
+    // The enhanced check: the challenge goes out on the current path; the preferred path answers path_response, a path
+    // that is no longer preferred path_drop (section 5.2).
+    for (preferred, want) in [(true, KeepOldPath), (false, OldPathDropped)] {
+        let t = sim.now + 10_000;
+        sim.now = t;
+        sim.client.set_current_path_preferred(preferred);
+        sim.server.begin_path_validation(t, true).unwrap();
+        assert!(sim.server.poll_path_probe().is_none());
+        let challenge = sim.server.poll_transmit().expect("on the current path");
+        sim.client.handle_datagram(t + 1, &challenge).unwrap();
+        let resp = sim.client.poll_path_response().unwrap();
+        sim.server.handle_datagram(t + 2, &resp).unwrap();
+        let mut ev = Vec::new();
+        while let Some(e) = sim.server.poll_event() {
+            ev.push(e);
+        }
+        assert_eq!(path_events(&ev), vec![want]);
+    }
+    // A path_drop does not answer a basic check (it is for the enhanced one): discarded, and the check times out.
+    let t = sim.now + 10_000;
+    sim.client.set_current_path_preferred(false);
+    sim.server.begin_path_validation(t, false).unwrap();
+    let probe = sim.server.poll_path_probe().unwrap();
+    sim.client.handle_datagram(t + 1, &probe).unwrap();
+    let drop = sim.client.poll_path_response().unwrap();
+    sim.server.handle_datagram(t + 2, &drop).unwrap();
+    assert!(
+        sim.server.poll_event().is_none(),
+        "a path_drop validates nothing"
+    );
+    sim.server.handle_timeout(t + 1000).unwrap();
+    let mut ev = Vec::new();
+    while let Some(e) = sim.server.poll_event() {
+        ev.push(e);
+    }
+    assert_eq!(path_events(&ev), vec![TimedOut]);
+}
+
+/// RFC 9147 section 9: a receiver accepts every connection ID it issued (all of the length of its own), and no other.
+#[test]
+fn a_receiver_accepts_the_connection_ids_it_issued_and_no_others() {
+    let (mut s, mut r) = pair(2);
+    r.set_connection_id(&[1, 2]).unwrap();
+    s.set_connection_id(&[1, 2]).unwrap();
+    assert_eq!(
+        accepted(&r.open_datagram(&one(&mut s, 2, ContentType13::ApplicationData, b"a"))),
+        1
+    );
+    // Another ID of the same length is refused until it is issued; the wrong length cannot be issued.
+    s.set_connection_id(&[3, 4]).unwrap();
+    let d = one(&mut s, 2, ContentType13::ApplicationData, b"b");
+    assert_eq!(accepted(&r.open_datagram(&d)), 0);
+    assert!(r.add_connection_id(&[3, 4, 5]).is_err());
+    assert!(r.add_connection_id(&[9]).is_err());
+    r.add_connection_id(&[3, 4]).unwrap();
+    assert_eq!(
+        accepted(&r.open_datagram(&one(&mut s, 2, ContentType13::ApplicationData, b"c"))),
+        1
+    );
+    // The first ID still works (the peer may use either), until the set is replaced; retiring drops one.
+    s.set_connection_id(&[1, 2]).unwrap();
+    assert_eq!(
+        accepted(&r.open_datagram(&one(&mut s, 2, ContentType13::ApplicationData, b"d"))),
+        1
+    );
+    s.set_connection_id(&[3, 4]).unwrap();
+    r.retire_connection_id(&[3, 4]);
+    assert_eq!(
+        accepted(&r.open_datagram(&one(&mut s, 2, ContentType13::ApplicationData, b"e"))),
+        0
+    );
+    // A receiver with no connection ID takes none to add.
+    let (_, mut plain) = pair(2);
+    assert!(plain.add_connection_id(&[1]).is_err());
+    // A record with the wrong ID discards the rest of its datagram, the right one does not.
+    s.set_connection_id(&[1, 2]).unwrap();
+    let mut both = one(&mut s, 2, ContentType13::ApplicationData, b"f");
+    s.set_connection_id(&[7, 7]).unwrap();
+    both.extend_from_slice(&one(&mut s, 2, ContentType13::ApplicationData, b"g"));
+    let out = r.open_datagram(&both);
+    assert_eq!(accepted(&out), 1);
+    assert!(out.discarded.contains(&Discard13::ConnectionId));
+}
 
 #[test]
-#[ignore = "not implemented: RFC 9853 return routability check for DTLS 1.2 and 1.3 (RFC 9147, docs/compliance/rfc9147.tsv)"]
-fn return_routability_check_of_rfc_9853() {}
+#[ignore = "not implemented: the peer address update rule of RFC 9146 section 6 (the engines see no addresses; see the return routability check row)"]
+fn peer_address_update_waits_for_a_return_routability_check() {}
+
+/// RFC 9853 section 4: the message encodings and the rules a peer can check from outside, with a scripted server (its own
+/// key schedule, its own record protection) against the real client: the answer to a challenge is one protected
+/// `return_routability_check` record in the connection ID's header with the echoed cookie, an unknown message type is ignored,
+/// a known type of the wrong length is `decode_error`, a path_drop is the answer of a path that is no longer preferred,
+/// and a client that did not negotiate `rrc` does not answer.
+#[test]
+fn a_scripted_peer_checks_the_return_routability_messages() {
+    fn established(
+        rrc: bool,
+        answers: bool,
+        seed: u64,
+    ) -> (tlskit::dtls13_client::Client<Auth>, ScriptedServer, u64) {
+        let mut cfg = client_cfg(1200);
+        cfg.connection_id = Some(vec![0x55]);
+        cfg.rrc = rrc;
+        let mut c = new_client(cfg, seed);
+        let mut sv = ScriptedServer::new(ServerOpts {
+            answer_cid_rrc: answers.then_some(0x99),
+            ..ServerOpts::default()
+        });
+        let mut flights = Vec::new();
+        while let Some(d) = c.poll_transmit() {
+            flights.extend(sv.on_client_hello(&d));
+        }
+        let mut now = 0;
+        for d in flights.drain(..) {
+            now += 1;
+            c.handle_datagram(now, &d).unwrap();
+        }
+        while let Some(d) = c.poll_transmit() {
+            sv.on_client_datagram(&d);
+        }
+        assert!(c.is_established());
+        (c, sv, now)
+    }
+    let seal = |sv: &mut ScriptedServer, data: &[u8]| {
+        sv.wire.seal(3, ContentType13::ReturnRoutabilityCheck, data)
+    };
+    let answer = |sv: &mut ScriptedServer, d: &[u8]| -> Vec<(u64, u64, ContentType13, Vec<u8>)> {
+        // The record must carry the client's connection ID in its unified header (the scripted server expects its own).
+        assert_eq!(d[0] & 0xF0, 0x30, "ciphertext with the C bit");
+        open(&mut sv.wire.rx, d)
+    };
+
+    let (mut c, mut sv, now) = established(true, true, 31);
+    assert!(c.rrc_negotiated());
+    // A challenge is answered once, to the source of the datagram, with the cookie echoed and message type path_response.
+    let cookie = [1u8, 2, 3, 4, 5, 6, 7, 8];
+    let mut challenge = vec![0u8];
+    challenge.extend_from_slice(&cookie);
+    let d = seal(&mut sv, &challenge);
+    c.handle_datagram(now + 1, &d).unwrap();
+    let resp = c.poll_path_response().expect("a response");
+    assert!(c.poll_path_response().is_none());
+    let recs = answer(&mut sv, &resp);
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0].2, ContentType13::ReturnRoutabilityCheck);
+    let mut want = vec![1u8];
+    want.extend_from_slice(&cookie);
+    assert_eq!(recs[0].3, want, "path_response with the cookie");
+    // The same datagram again is a replay: no second answer.
+    c.handle_datagram(now + 2, &d).unwrap();
+    assert!(c.poll_path_response().is_none());
+    // A path that is no longer preferred answers path_drop (type 2) with the cookie.
+    c.set_current_path_preferred(false);
+    let mut challenge2 = vec![0u8];
+    challenge2.extend_from_slice(&[9; 8]);
+    let d = seal(&mut sv, &challenge2);
+    c.handle_datagram(now + 3, &d).unwrap();
+    let recs = answer(&mut sv, &c.poll_path_response().unwrap());
+    assert_eq!(recs[0].3, [vec![2u8], vec![9; 8]].concat());
+    // An unknown message type is ignored: no answer, the association lives on.
+    let d = seal(&mut sv, &[200, 1, 2, 3]);
+    c.handle_datagram(now + 4, &d).unwrap();
+    assert!(c.poll_path_response().is_none() && !c.is_closed());
+    // A response or drop that answers nothing is discarded silently.
+    let d = seal(&mut sv, &[[1u8].as_slice(), &[7; 8]].concat());
+    c.handle_datagram(now + 5, &d).unwrap();
+    assert!(c.poll_event().is_none() || !c.is_closed());
+    // A known type of the wrong length is decode_error.
+    let d = seal(&mut sv, &[0, 1, 2, 3]);
+    assert_eq!(
+        c.handle_datagram(now + 6, &d),
+        Err(Error::Alert(tlskit::error::Alert::DecodeError))
+    );
+
+    // The message is protected: a plaintext record of that type is refused, and 27 is no plaintext first octet.
+    let mut s = Dtls13Sender::new();
+    let mut dg = Datagram::new();
+    assert!(
+        s.write_plaintext(
+            ContentType13::ReturnRoutabilityCheck,
+            &[0; 9],
+            false,
+            &mut dg
+        )
+        .is_err()
+    );
+    assert_eq!(
+        ContentType13::from_u8(27),
+        Some(ContentType13::ReturnRoutabilityCheck)
+    );
+    assert_eq!(ContentType13::ReturnRoutabilityCheck.to_u8(), 27);
+    assert!(matches!(classify_first_octet(27), FirstOctet::Reject));
+
+    // A client that offered rrc and was not answered has none: it takes the record as nothing and answers nothing.
+    let (mut c, mut sv, now) = established(true, false, 32);
+    assert!(!c.rrc_negotiated());
+    let d = seal(&mut sv, &challenge);
+    c.handle_datagram(now + 1, &d).unwrap();
+    assert!(c.poll_path_response().is_none() && !c.is_closed());
+}

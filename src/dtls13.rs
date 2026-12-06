@@ -64,6 +64,8 @@ pub enum ContentType13 {
     ApplicationData,
     /// `ack` (26).
     Ack,
+    /// `return_routability_check` (27, RFC 9853 section 4), protected records only.
+    ReturnRoutabilityCheck,
 }
 
 impl ContentType13 {
@@ -76,6 +78,7 @@ impl ContentType13 {
             22 => Some(Self::Handshake),
             23 => Some(Self::ApplicationData),
             26 => Some(Self::Ack),
+            27 => Some(Self::ReturnRoutabilityCheck),
             _ => None,
         }
     }
@@ -88,6 +91,7 @@ impl ContentType13 {
             Self::Handshake => 22,
             Self::ApplicationData => 23,
             Self::Ack => 26,
+            Self::ReturnRoutabilityCheck => 27,
         }
     }
 }
@@ -247,6 +251,20 @@ fn parse_ciphertext(buf: &[u8], first: u8, cid_len: usize) -> Result<(Record13<'
         }),
         end,
     ))
+}
+
+/// The connection ID of the first record of `datagram`, when it is a ciphertext record that carries one: the octets
+/// after the first octet, `cid_len` of them (RFC 9147 section 4 and RFC 9146 section 3: the length is not in the record,
+/// the receiver knows the length of the connection IDs it issued). A caller that serves many associations on one socket
+/// uses this to find the association before any engine sees the datagram. `None` for a plaintext record, a record without
+/// the C bit and a datagram too short.
+#[must_use]
+pub fn peek_connection_id(datagram: &[u8], cid_len: usize) -> Option<&[u8]> {
+    let first = *datagram.first()?;
+    if first & 0xE0 != 0x20 || first & C_BIT == 0 || cid_len == 0 {
+        return None;
+    }
+    datagram.get(1..1 + cid_len)
 }
 
 /// The records of one datagram, in order (RFC 9147 section 4.3: encoded consecutively, the first octet of the datagram
@@ -577,8 +595,11 @@ impl Dtls13Sender {
         out: &mut Datagram,
     ) -> Result<()> {
         out.open_for_append()?;
-        if content_type == ContentType13::ApplicationData {
-            return Err(Error::Invalid("application data is never plaintext"));
+        if matches!(
+            content_type,
+            ContentType13::ApplicationData | ContentType13::ReturnRoutabilityCheck
+        ) {
+            return Err(Error::Invalid("this content type is never plaintext"));
         }
         if data.is_empty() && content_type != ContentType13::Ack {
             return Err(Error::Invalid("empty handshake or alert fragment"));
@@ -813,6 +834,9 @@ pub struct Dtls13Receiver {
     epochs: Vec<RxEpoch>,
     window_size: usize,
     cid: Vec<u8>,
+    /// Further connection IDs of the same length this receiver accepts (RFC 9147 section 9: the ones it issued with
+    /// `NewConnectionId`).
+    extra_cids: Vec<Vec<u8>>,
     forgery_limit: u64,
     closed: bool,
 }
@@ -839,6 +863,7 @@ impl Dtls13Receiver {
             epochs: Vec::new(),
             window_size: DEFAULT_WINDOW_SIZE,
             cid: Vec::new(),
+            extra_cids: Vec::new(),
             forgery_limit: FORGERY_LIMIT,
             closed: false,
         }
@@ -868,7 +893,30 @@ impl Dtls13Receiver {
             return Err(Error::TooLong("connection id"));
         }
         self.cid = cid.to_vec();
+        self.extra_cids.clear();
         Ok(())
+    }
+
+    /// Also accepts `cid` in the unified header (RFC 9147 section 9: a connection ID issued with `NewConnectionId`
+    /// is valid from then on, and the peer may start using it at once or later). It must have the length of the connection
+    /// ID set by [`Dtls13Receiver::set_connection_id`], because the length of a connection ID is not in the record.
+    ///
+    /// # Errors
+    ///
+    /// `Error::Invalid` for an empty receiver ID or another length.
+    pub fn add_connection_id(&mut self, cid: &[u8]) -> Result<()> {
+        if self.cid.is_empty() || cid.len() != self.cid.len() {
+            return Err(Error::Invalid("connection id of another length"));
+        }
+        if cid != self.cid.as_slice() && !self.extra_cids.iter().any(|c| c == cid) {
+            self.extra_cids.push(cid.to_vec());
+        }
+        Ok(())
+    }
+
+    /// Stops accepting `cid` (a connection ID the peer will not use again).
+    pub fn retire_connection_id(&mut self, cid: &[u8]) {
+        self.extra_cids.retain(|c| c != cid);
     }
 
     /// Lowers the number of authentication failures a key may see before the receiver closes. The RFC limit is 2^36
@@ -1013,7 +1061,10 @@ impl Dtls13Receiver {
                             protected: false,
                         }),
                         Record13::Ciphertext(c) => {
-                            if c.connection_id.is_some_and(|id| id != self.cid.as_slice()) {
+                            if c.connection_id.is_some_and(|id| {
+                                id != self.cid.as_slice()
+                                    && !self.extra_cids.iter().any(|e| e.as_slice() == id)
+                            }) {
                                 out.discarded.push(Discard13::ConnectionId);
                                 break;
                             }

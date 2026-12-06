@@ -490,3 +490,29 @@ observations are in `docs/notes/interop.md` round five).
 FIPS 202, SHA-3 Standard (2015-08, final; `nist_info fips202`, file `D:/reference/nist/corpus/fips202.txt`, sha256 `3b690db50b7bff483657b7c048e3fec25883268ff50ec549f61d8052c319f16a`) for `sha3` (`docs/notes/sha3.md`). **Read:** section 3.1.2 (lines 592-700), 3.2.1 to 3.2.5 and Algorithms 1 to 6 (723-881), 3.3 Algorithm 7 (883-906), 4 Algorithm 8 (925-977), 5.1 Algorithm 9 (990-1003), 6.1 and 6.2 (1031-1060), Appendix B.1 and B.2 with Table 6 (1290-1406). **Not read:** 3.4, Appendix A, section 7, Appendix C. No `cite:` lines (corpus text read directly). Round constants and rho offsets are generated from Algorithms 5, 6 and 2; Table 2 is compared in a test. Vectors are an oracle (hashlib), `docs/notes/oracles.md`; Wycheproof has no SHA-3 files.
 
 FIPS 203, Module-Lattice-Based Key-Encapsulation Mechanism Standard (2024-08, final; `nist_info fips203`, sha256 `fe1f12f32a7e44ec9fdebbf400cda843a40b506dee676725234dc6f7923b6cac`, text in `D:/reference/nist/corpus/fips203.txt`) for `mlkem` (`docs/notes/mlkem.md`). **Read:** section 4.1 (PRF, H, J, G, XOF), 4.2.1 and 4.2.2 with Algorithms 5 to 8, 4.3 with Algorithms 9 to 12, section 5 with Algorithms 13 to 15, section 6 with Algorithms 16 to 18, section 7 with Algorithms 19 to 21 and the input checks of 7.2 and 7.3, section 8 Tables 2 and 3, Appendix A (the two NTT tables, compared by a test). **Not read in full:** sections 1 to 3, Appendix B (cited for the public loop bound only), Appendix C. No `cite:` lines (corpus text read directly; `nist_cite fips203§7.3` gave the heading). The extracted text loses mathematical italics, so index conventions (`rho || j || i`, the counter `N`) are confirmed by the NIST ACVP and Wycheproof vectors and the OpenSSL differential, not by the glyphs. Vectors: `tests/data/acvp/README.md`, `tests/data/wycheproof_mlkem/README.md`, `docs/notes/oracles.md`. The TLS text for ML-KEM groups is a draft and not read here.
+## DTLS 1.3 PSK, resumption and 0-RTT (branch `dtls13rest`, 2026-12-06; `docs/notes/dtls13-rest.md`)
+
+Through `rfc_info`, `rfc_read`, `rfc_grep`, `rfc_errata`; cite lines are the `RFC a lines b-c` the tool returns. RFC 9147 (PROPOSED STANDARD, 2022-04, current, updated by
+RFC 9853): section 5.1 paragraphs 13 to 15 (RFC 9147 lines 1095-1125, cookie exchange and its skip for PSK), sections 5.2 paragraphs 4 to 8 through 5.6 (lines 1182-1346,
+transcript without DTLS fields, dual-stack MUST, ClientHello and ServerHello, EndOfEarlyData omitted), section 5.7 figures 7 to 10 (lines 1400-1500, the flights of a
+PSK and a zero-RTT handshake), section 5.9 (lines 1732-1740, the `dtls13` prefix), section 6.1 (lines 1853-1966, epoch 1 for early data), section 11 paragraphs 8 to 11
+(lines 2405-2432), the errata (`rfc_errata RFC9147 status=all`, 8107 on ACKs in epoch 1). RFC 9846 (PROPOSED STANDARD, 2026-07, current): section 4.3.10 (lines 2336-2458),
+sections 4.3.11 to 4.3.11.3 (lines 2459-2642), section 4.7.1 paragraph 11 (lines 3284-3296). Not re-read this session: RFC 9846 sections 4.2.9, 8 and appendix F.1
+(the TLS 1.3 engines' reading, `docs/notes/psk-early.md`, is relied on; unverified here). No third-party DTLS 1.3 peer exists (OpenSSL 3.5.6 has none).
+
+DTLS 1.3 caller-side association table (branch `dtls13rest`, 2026-12-06): RFC 9147 section 5.11 (RFC 9147 lines 1759-1785), read through `rfc_read`; section 5.1 paragraph 14 for the
+amplification limit (lines 1095-1125, above). `docs/notes/dtls13-rest.md` section 4.
+
+DTLS 1.3 client certificates and post-handshake authentication (branch `dtls13rest`, 2026-12-06): RFC 9147 section 5.8.4 (RFC 9147 lines 1679-1731) and section 7.1
+paragraphs 3 to 6 (lines 2036-2075); RFC 9846 sections 4.3.6 (lines 2054-2066), 4.4.2 (2673-2721), 4.5 and 4.5.1 (2722-3011) and 4.7.2 (3315-3341). Not re-read: RFC 9846
+4.5.2 and 4.5.3 (the TLS engines' reading is relied on). `docs/notes/dtls13-rest.md` section 2.
+
+DTLS 1.3 Connection IDs (branch `dtls13rest`, 2026-12-06): RFC 9146 (PROPOSED STANDARD, 2022-03, current, updated by RFC 9853, no errata) sections 1 to 6 (RFC 9146 lines 102-340 and 402-451,
+`rfc_info`, `rfc_errata`), RFC 9147 section 4 paragraph 13 (lines 505-520), section 5.1 paragraphs 16 and 17 (1126-1137), section 9 and 9.1 (2227-2343), appendix A.4 (2863-2879). Not read: RFC 9146
+sections 7 to 9. `docs/notes/dtls13-rest.md` section 5.
+
+DTLS dual-stack client and server (branch `dtls13rest`, 2026-12-06): RFC 9147 section 5.2 paragraphs 4 to 8 (RFC 9147 lines 1182-1237) and section 5.3 (1238-1312), read through
+`rfc_read`; DTLS 1.2 is RFC 6347 (obsolete by RFC 9147, which restates none of it: the DTLS 1.2 engines' own notes are relied on). `docs/notes/dtls13-rest.md` section 3.
+
+DTLS 1.3 return routability check (branch `dtls13rest`, 2026-12-06): RFC 9853 (PROPOSED STANDARD, 2026-03, current, no errata, updates RFC 9146 and RFC 9147) sections 2 to 5 (RFC 9853 lines 131-410),
+section 6 (410-511) and section 8 up to 8.1.2 (544-660), through `rfc_info`, `rfc_errata` and `rfc_read`. Not read: sections 7, 8.1.2.1 onward, 9, 10. `docs/notes/dtls13-rest.md` section 6.

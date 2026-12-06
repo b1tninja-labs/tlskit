@@ -58,6 +58,9 @@ use crate::wire::Writer;
 /// The context string bound into every TLS 1.3 ticket (the AEAD's additional data), so that a TLS 1.2 ticket of
 /// [`crate::tls12_server_resume`] sealed under the same key is not a TLS 1.3 ticket.
 const CONTEXT13: &[u8] = b"tlskit tls13 ticket v1";
+/// The context of a DTLS 1.3 ticket: a ticket of [`crate::dtls13_server`] holds a PSK derived under the `dtls13` label
+/// prefix, so it must not open as a TLS 1.3 ticket under the same key, nor the other way round.
+const CONTEXT_DTLS13: &[u8] = b"tlskit dtls13 ticket v1";
 /// The version octet of the sealed record.
 const RECORD_VERSION: u8 = 2;
 /// Length of the AEAD nonce, which leads the ticket.
@@ -334,7 +337,20 @@ impl Resumption13 {
     /// The PSK inside `identity` when it is one of ours and acceptable now (the same KDF hash, within its lifetime and
     /// the age window, not spent), else `None`.
     pub(crate) fn open(&self, identity: &[u8], obfuscated: u32, hash: KdfHash) -> Option<Opened> {
-        let mut plain = self.key.open(CONTEXT13, identity)?;
+        self.open_in(false, identity, obfuscated, hash)
+    }
+
+    /// [`Resumption13::open`] for a ticket of TLS 1.3 (`dtls` false) or of DTLS 1.3 (`dtls` true): each has its own
+    /// context, so one is never the other.
+    pub(crate) fn open_in(
+        &self,
+        dtls: bool,
+        identity: &[u8],
+        obfuscated: u32,
+        hash: KdfHash,
+    ) -> Option<Opened> {
+        let context = if dtls { CONTEXT_DTLS13 } else { CONTEXT13 };
+        let mut plain = self.key.open(context, identity)?;
         let rec = Record::decode(&plain);
         ct::zeroize(&mut plain);
         let mut rec = rec?;
@@ -400,12 +416,32 @@ impl Resumption13 {
         alpn: Option<&[u8]>,
         early_max: Option<u32>,
     ) -> Result<Vec<Vec<u8>>> {
+        self.issue_in(false, resumption_secret, alg, suite, alpn, early_max)
+    }
+
+    /// [`Resumption13::issue`] for TLS 1.3 (`dtls` false) or DTLS 1.3 (`dtls` true: the PSK is derived under the
+    /// `dtls13` prefix, RFC 9147 section 5.9, and the ticket is sealed under its own context).
+    pub(crate) fn issue_in(
+        &mut self,
+        dtls: bool,
+        resumption_secret: &[u8],
+        alg: HashAlg,
+        suite: CipherSuite,
+        alpn: Option<&[u8]>,
+        early_max: Option<u32>,
+    ) -> Result<Vec<Vec<u8>>> {
+        let context = if dtls { CONTEXT_DTLS13 } else { CONTEXT13 };
         let mut out = Vec::new();
         for n in 0..self.tickets {
             let nonce = [n];
-            let psk = match alg {
-                HashAlg::Sha256 => resumption_psk::<Sha256>(resumption_secret, &nonce)?,
-                HashAlg::Sha384 => resumption_psk::<Sha384>(resumption_secret, &nonce)?,
+            let psk = if dtls {
+                let p = crate::dtls13_psk::resumption_psk(alg, resumption_secret, &nonce)?;
+                Secret::new(p.as_bytes().to_vec())
+            } else {
+                match alg {
+                    HashAlg::Sha256 => resumption_psk::<Sha256>(resumption_secret, &nonce)?,
+                    HashAlg::Sha384 => resumption_psk::<Sha384>(resumption_secret, &nonce)?,
+                }
             };
             let mut age_add = [0u8; 4];
             self.rng.fill(&mut age_add);
@@ -422,7 +458,7 @@ impl Resumption13 {
                 alpn: alpn.map(<[u8]>::to_vec),
             };
             let mut plain = rec.encode()?;
-            let ticket = self.key.seal(CONTEXT13, seal_nonce, &plain);
+            let ticket = self.key.seal(context, seal_nonce, &plain);
             ct::zeroize(&mut plain);
             let ticket = ticket?;
             let mut w = Writer::new();
@@ -863,6 +899,43 @@ mod tests {
         assert!(!h.spend([4; NONCE_LEN], 150, 400), "full again");
         assert!(h.spend([4; NONCE_LEN], 200, 400));
         assert!(l.is_spent(&[4; NONCE_LEN]));
+    }
+
+    struct Counter(u8);
+
+    impl Random for Counter {
+        fn fill(&mut self, out: &mut [u8]) {
+            for b in out {
+                self.0 = self.0.wrapping_add(1);
+                *b = self.0;
+            }
+        }
+    }
+
+    /// RFC 9147 section 5.9: a DTLS 1.3 ticket holds a PSK derived under another label prefix, so it is sealed under
+    /// its own context and is not a TLS 1.3 ticket under the same key, nor the reverse.
+    #[test]
+    fn a_dtls_ticket_is_not_a_tls_ticket_and_the_other_way_round() {
+        let suite = CipherSuite::AES_128_GCM_SHA256;
+        let secret = [3u8; 32];
+        for dtls in [false, true] {
+            let mut r = Resumption13::new(TicketKey::new([5; 32]), Box::new(Counter(0)));
+            let msg = r
+                .issue_in(dtls, &secret, HashAlg::Sha256, suite, None, None)
+                .unwrap()
+                .remove(0);
+            // header(4) lifetime(4) age_add(4) nonce<1> ticket<2>
+            let age_add = u32::from_be_bytes([msg[8], msg[9], msg[10], msg[11]]);
+            let nonce_len = usize::from(msg[12]);
+            let at = 13 + nonce_len;
+            let n = usize::from(u16::from_be_bytes([msg[at], msg[at + 1]]));
+            let ticket = &msg[at + 2..at + 2 + n];
+            assert!(r.open_in(dtls, ticket, age_add, KdfHash::Sha256).is_some());
+            assert!(
+                r.open_in(!dtls, ticket, age_add, KdfHash::Sha256).is_none(),
+                "dtls {dtls}"
+            );
+        }
     }
 
     #[test]

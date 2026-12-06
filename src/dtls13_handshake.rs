@@ -13,11 +13,13 @@
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
+use crate::ct;
 use crate::dtls_frag::Message;
 use crate::dtls13_flight::{Kind, Link, Rx};
 use crate::error::{Alert, Error, Result};
 use crate::hkdf::{DTLS13_PREFIX, expand_label_with_prefix};
 use crate::record::Tls13Suite;
+use crate::resume::Ticket13;
 use crate::sha2::{Sha256, Sha384};
 use crate::tls13_keys::{HashAlg, Secret};
 use crate::tls13_msg::{self, Extension, ext, frame};
@@ -37,6 +39,25 @@ pub(crate) const HT_CERTIFICATE_REQUEST: u8 = 13;
 pub(crate) const HT_CERTIFICATE_VERIFY: u8 = 15;
 pub(crate) const HT_FINISHED: u8 = 20;
 pub(crate) const HT_KEY_UPDATE: u8 = 24;
+/// `request_connection_id` (RFC 9147 section 5.2, appendix A.4).
+pub(crate) const HT_REQUEST_CONNECTION_ID: u8 = 9;
+/// `new_connection_id` (RFC 9147 section 5.2, appendix A.4).
+pub(crate) const HT_NEW_CONNECTION_ID: u8 = 10;
+/// The `connection_id` extension (RFC 9146 section 3).
+pub(crate) const EXT_CONNECTION_ID: u16 = 54;
+/// The `rrc` extension (RFC 9853 section 3).
+pub(crate) const EXT_RRC: u16 = 61;
+/// How long a return routability check waits for its answer when nothing says better (RFC 9853 section 5.5: 1 second).
+pub(crate) const RRC_DEFAULT_TIMER_MS: u64 = 1000;
+/// `rrc_msg_type` values (RFC 9853 section 4).
+const RRC_PATH_CHALLENGE: u8 = 0;
+const RRC_PATH_RESPONSE: u8 = 1;
+const RRC_PATH_DROP: u8 = 2;
+/// How many `RequestConnectionId` messages one association answers before it ends with `too_many_cids_requested`
+/// (RFC 9147 section 9 paragraph 9: a MAY; the number is this crate's).
+pub(crate) const MAX_CID_REQUESTS: u32 = 16;
+/// How many spare connection IDs one association keeps (extra ones are discarded, section 9 paragraph 4).
+const MAX_SPARE_CIDS: usize = 16;
 
 /// The suite's hash.
 pub(crate) const fn alg_of(suite: Tls13Suite) -> HashAlg {
@@ -77,7 +98,7 @@ pub(crate) fn expand(
 }
 
 /// `Derive-Secret(secret, label, Messages)` from the transcript hash.
-fn derive(alg: HashAlg, secret: &[u8], label: &[u8], th: &[u8]) -> Result<Secret> {
+pub(crate) fn derive(alg: HashAlg, secret: &[u8], label: &[u8], th: &[u8]) -> Result<Secret> {
     expand(alg, secret, label, th, alg.len())
 }
 
@@ -89,10 +110,11 @@ pub(crate) struct Schedule {
 }
 
 impl Schedule {
-    /// Early secret, `derived`, and the handshake secret from the (EC)DHE output.
-    pub(crate) fn new(alg: HashAlg, ecdhe: &[u8]) -> Result<Self> {
+    /// Early secret (from the PSK, or `Hash.length` zero octets without one: RFC 9846 section 7.1), `derived`, and the
+    /// handshake secret from the (EC)DHE output; with `psk_ke` the caller passes `Hash.length` zero octets as `ecdhe`.
+    pub(crate) fn with_psk(alg: HashAlg, psk: Option<&[u8]>, ecdhe: &[u8]) -> Result<Self> {
         let zeros = Secret::zeros(alg.len());
-        let early = alg.extract(zeros.as_bytes(), zeros.as_bytes());
+        let early = alg.extract(zeros.as_bytes(), psk.unwrap_or(zeros.as_bytes()));
         let derived = derive(alg, early.as_bytes(), b"derived", &alg.digest(b""))?;
         let handshake = alg.extract(derived.as_bytes(), ecdhe);
         Ok(Self {
@@ -113,6 +135,15 @@ impl Schedule {
     /// `client_application_traffic_secret_0` and `server_application_traffic_secret_0` over
     /// `ClientHello..server Finished`.
     pub(crate) fn application_secrets(&mut self, th: &[u8]) -> Result<(Secret, Secret)> {
+        self.ensure_master()?;
+        let m = self.master.as_ref().ok_or(Error::Invalid("schedule"))?;
+        Ok((
+            derive(self.alg, m.as_bytes(), b"c ap traffic", th)?,
+            derive(self.alg, m.as_bytes(), b"s ap traffic", th)?,
+        ))
+    }
+
+    fn ensure_master(&mut self) -> Result<()> {
         if self.master.is_none() {
             let derived = derive(
                 self.alg,
@@ -123,18 +154,27 @@ impl Schedule {
             let zeros = Secret::zeros(self.alg.len());
             self.master = Some(self.alg.extract(derived.as_bytes(), zeros.as_bytes()));
         }
+        Ok(())
+    }
+
+    /// `resumption_secret` over `ClientHello..client Finished` (RFC 9846 section 7.1).
+    pub(crate) fn resumption_secret(&mut self, th: &[u8]) -> Result<Secret> {
+        self.ensure_master()?;
         let m = self.master.as_ref().ok_or(Error::Invalid("schedule"))?;
-        Ok((
-            derive(self.alg, m.as_bytes(), b"c ap traffic", th)?,
-            derive(self.alg, m.as_bytes(), b"s ap traffic", th)?,
-        ))
+        derive(self.alg, m.as_bytes(), b"res master", th)
     }
 
     /// `verify_data` of a Finished (RFC 9846 section 4.5.3) with the DTLS prefix on `finished_key`.
     pub(crate) fn finished(&self, base: &[u8], th: &[u8]) -> Result<Vec<u8>> {
-        let fk = expand(self.alg, base, b"finished", b"", self.alg.len())?;
-        Ok(self.alg.hmac(fk.as_bytes(), th))
+        finished_data(self.alg, base, th)
     }
+}
+
+/// `verify_data` of a Finished (RFC 9846 section 4.5.3) over transcript hash `th` with the DTLS prefix on
+/// `finished_key`: also the key of a post-handshake authentication response, from the application traffic secret.
+pub(crate) fn finished_data(alg: HashAlg, base: &[u8], th: &[u8]) -> Result<Vec<u8>> {
+    let fk = expand(alg, base, b"finished", b"", alg.len())?;
+    Ok(alg.hmac(fk.as_bytes(), th))
 }
 
 /// `application_traffic_secret_N+1` (RFC 9846 section 7.2 with the DTLS prefix).
@@ -190,6 +230,13 @@ impl TranscriptBuf {
         self.hash = Some(t);
     }
 
+    /// A copy of the running hash (the Handshake Context a post-handshake authentication starts from).
+    pub(crate) fn snapshot(&self) -> Result<crate::tls13_keys::Transcript> {
+        self.hash
+            .clone()
+            .ok_or(Error::Invalid("transcript hash not fixed"))
+    }
+
     /// The hash of everything pushed.
     pub(crate) fn current(&self) -> Result<Vec<u8>> {
         self.hash
@@ -228,6 +275,23 @@ impl core::fmt::Debug for SessionTicket {
     }
 }
 
+/// How a return routability check this side started ended (RFC 9853 section 5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PathOutcome {
+    /// A basic check (section 5.1): the `path_response` with our cookie arrived. The caller may bind the new address, if
+    /// the answer came from it.
+    Validated,
+    /// An enhanced check (section 5.2): the peer answered `path_response` on the old path, which is still the preferred
+    /// one: keep it, the address binding does not change.
+    KeepOldPath,
+    /// An enhanced check: the peer answered `path_drop`, the old path is no longer preferred. The caller starts a basic
+    /// check on the new address (section 5.2 paragraph 4).
+    OldPathDropped,
+    /// No answer within the timer (section 5.5): the address binding is not updated; after an enhanced check the caller
+    /// starts a basic one (section 5.2 paragraph 5).
+    TimedOut,
+}
+
 /// What a DTLS 1.3 engine reports to the caller.
 #[derive(PartialEq, Eq)]
 pub enum Event {
@@ -235,6 +299,40 @@ pub enum Event {
     HandshakeComplete,
     /// One application data record from the peer.
     ApplicationData(Vec<u8>),
+    /// A post-handshake authentication response arrived (server): the client's certificate chain, leaf first, or empty
+    /// when it declined with an empty Certificate (RFC 9846 section 4.7.2, over RFC 9147 section 5.8.4).
+    PostHandshakeAuth {
+        /// The chain as sent, one opaque DER string per entry.
+        certificates: Vec<Vec<u8>>,
+        /// The scheme of its CertificateVerify (`None` when it declined).
+        scheme: Option<u16>,
+    },
+    /// The peer sent `NewConnectionId` (RFC 9147 section 9): the connection IDs it wants this side to send with.
+    /// `immediate` says whether one is already in use (`cid_immediate`); the others wait for
+    /// [`crate::dtls13_client::Client::use_spare_connection_id`].
+    NewConnectionIds {
+        /// The connection IDs, in the order the peer gave them.
+        cids: Vec<Vec<u8>>,
+        /// `usage` was `cid_immediate`.
+        immediate: bool,
+    },
+    /// The peer sent `RequestConnectionId` (section 9): it wants `num_cids` more connection IDs of this side, which the
+    /// caller supplies with `send_new_connection_ids` (usage `cid_spare`, "as soon as possible", section 9 paragraph 9).
+    ConnectionIdsRequested {
+        /// The number of connection IDs wanted.
+        num_cids: u8,
+    },
+    /// A return routability check ended (RFC 9853 section 5): see [`PathOutcome`].
+    PathValidation(PathOutcome),
+    /// One 0-RTT application data record (epoch 1) the server accepted: it can be replayed by an attacker unless the
+    /// replay defence of [`crate::dtls13_psk::ServerPsk::early_data`] holds, and it arrives before the handshake is
+    /// complete (RFC 9147 section 5.6, RFC 9846 section 8 and appendix F.5).
+    EarlyData(Vec<u8>),
+    /// The client offered early data and the server accepted it (the `early_data` extension in EncryptedExtensions).
+    EarlyDataAccepted,
+    /// The client offered early data and it was not accepted: the server rejected it, or a HelloRetryRequest made it
+    /// moot (RFC 9846 section 4.2.10). What it sent in epoch 1 must be sent again if it still matters.
+    EarlyDataRejected,
     /// The peer sent a `NewSessionTicket` (acknowledged).
     NewSessionTicket(SessionTicket),
     /// A `KeyUpdate` of ours was acknowledged and we now send in `send_epoch` (RFC 9147 section 8).
@@ -254,6 +352,22 @@ impl core::fmt::Debug for Event {
         match self {
             Self::HandshakeComplete => f.write_str("HandshakeComplete"),
             Self::ApplicationData(d) => write!(f, "ApplicationData({} octets)", d.len()),
+            Self::EarlyData(d) => write!(f, "EarlyData({} octets)", d.len()),
+            Self::PathValidation(o) => f.debug_tuple("PathValidation").field(o).finish(),
+            Self::NewConnectionIds { cids, immediate } => f
+                .debug_struct("NewConnectionIds")
+                .field("count", &cids.len())
+                .field("immediate", immediate)
+                .finish(),
+            Self::ConnectionIdsRequested { num_cids } => f
+                .debug_struct("ConnectionIdsRequested")
+                .field("num_cids", num_cids)
+                .finish(),
+            Self::PostHandshakeAuth { certificates, .. } => {
+                write!(f, "PostHandshakeAuth({} certificates)", certificates.len())
+            }
+            Self::EarlyDataAccepted => f.write_str("EarlyDataAccepted"),
+            Self::EarlyDataRejected => f.write_str("EarlyDataRejected"),
             Self::NewSessionTicket(t) => f.debug_tuple("NewSessionTicket").field(t).finish(),
             Self::KeyUpdated { send_epoch } => f
                 .debug_struct("KeyUpdated")
@@ -405,12 +519,16 @@ pub(crate) fn alpn_list(data: &[u8]) -> Result<Vec<&[u8]>> {
 }
 
 /// A ServerHello body (RFC 9147 section 5.4): `legacy_version` {254,253}, an empty `legacy_session_id_echo`.
+#[allow(clippy::too_many_arguments)] // one parameter per ServerHello field this crate can send
 pub(crate) fn server_hello_body(
     random: &[u8; 32],
     suite: u16,
     share: Option<(u16, &[u8])>,
     hrr_group: Option<u16>,
     cookie: Option<&[u8]>,
+    psk: Option<u16>,
+    cid: Option<&[u8]>,
+    rrc: bool,
 ) -> Result<Vec<u8>> {
     let mut w = Writer::new();
     w.u16(LEGACY_VERSION);
@@ -445,6 +563,23 @@ pub(crate) fn server_hello_body(
                     Ok(())
                 })
             })?;
+        }
+        if let Some(i) = psk {
+            put_ext(w, ext::PRE_SHARED_KEY, |w| {
+                w.u16(i);
+                Ok(())
+            })?;
+        }
+        if let Some(c) = cid {
+            put_ext(w, EXT_CONNECTION_ID, |w| {
+                w.vec8(|w| {
+                    w.bytes(c);
+                    Ok(())
+                })
+            })?;
+        }
+        if rrc {
+            put_ext(w, EXT_RRC, |_| Ok(()))?;
         }
         Ok(())
     })?;
@@ -506,8 +641,8 @@ pub(crate) struct Conn {
     pub(crate) suite: Option<Tls13Suite>,
     pub(crate) events: VecDeque<Event>,
     pub(crate) client: bool,
-    tx_secret: Option<Secret>,
-    rx_secret: Option<Secret>,
+    pub(crate) tx_secret: Option<Secret>,
+    pub(crate) rx_secret: Option<Secret>,
     /// The next sending secret, derived when a `KeyUpdate` was sent and used once it is acknowledged.
     pending_tx: Option<Secret>,
     /// An `update_requested` that arrived while our own `KeyUpdate` was unacknowledged.
@@ -524,7 +659,68 @@ pub(crate) struct Conn {
     /// The fatal alert this side sent when it failed, repeated when the offending record arrives again.
     failed: Option<Alert>,
     repeats: u8,
+    /// A client that keeps the tickets it receives (RFC 9846 section 4.7.1): what a ticket needs to become a PSK.
+    pub(crate) ticket_ctx: Option<TicketCtx>,
+    /// The tickets kept (at most [`MAX_KEPT_TICKETS`]).
+    pub(crate) tickets: Vec<Ticket13>,
+    /// A server that accepted early data: `(octets received, octets allowed)`.
+    pub(crate) early_budget: Option<(u64, u64)>,
+    /// The transcript through the client's Finished: the Handshake Context post-handshake authentication starts from.
+    pub(crate) base_transcript: Option<crate::tls13_keys::Transcript>,
+    /// A client that offered `post_handshake_auth`: what it answers a request with.
+    pub(crate) pha_client: Option<crate::dtls13_auth::PhaClient>,
+    /// The return routability check (RFC 9853), when both sides exchanged `rrc` (and so `connection_id`).
+    pub(crate) rrc: Option<RrcState>,
+    /// The negotiated Connection ID state (RFC 9146, RFC 9147 section 9), when `connection_id` was exchanged.
+    pub(crate) cid: Option<CidState>,
+    /// A server that asks for client certificates: the requests it has made and the responses under way.
+    pub(crate) pha_server: Option<crate::dtls13_auth::PhaServer>,
 }
+
+/// Connection ID state of one association.
+pub(crate) struct CidState {
+    /// The connection ID this side receives with (possibly empty).
+    pub(crate) own: Vec<u8>,
+    /// The connection ID this side sends with now (possibly empty).
+    pub(crate) peer: Vec<u8>,
+    /// Spare connection IDs the peer supplied, in order.
+    spare: VecDeque<Vec<u8>>,
+    /// A `RequestConnectionId` of ours has not been answered.
+    request_unfulfilled: bool,
+    /// `RequestConnectionId` messages received.
+    requests_seen: u32,
+}
+
+/// Return routability check state (RFC 9853) once `rrc` was negotiated.
+pub(crate) struct RrcState {
+    /// The check this side started and has not seen answered.
+    challenge: Option<Challenge>,
+    /// Datagrams for the NEW address (the basic check's `path_challenge`).
+    pub(crate) probe_out: VecDeque<Vec<u8>>,
+    /// Datagrams that go back to the source address of the datagram that elicited them (`path_response`, `path_drop`).
+    pub(crate) reply_out: VecDeque<Vec<u8>>,
+    /// Whether the path a `path_challenge` arrives on is the preferred one (section 5.2): `path_response`, else `path_drop`.
+    pub(crate) prefer_current: bool,
+    pub(crate) timer_ms: u64,
+}
+
+struct Challenge {
+    cookie: [u8; 8],
+    enhanced: bool,
+    deadline: u64,
+}
+
+/// What turns a received `NewSessionTicket` into a [`Ticket13`].
+pub(crate) struct TicketCtx {
+    pub(crate) resumption_secret: Secret,
+    pub(crate) alg: HashAlg,
+    pub(crate) suite: u16,
+    pub(crate) server_name: alloc::string::String,
+    pub(crate) alpn: Option<Vec<u8>>,
+}
+
+/// How many received tickets one association keeps.
+const MAX_KEPT_TICKETS: usize = 8;
 
 /// How many times a fatal alert is sent again when a datagram arrives after the association failed (RFC 9147 section
 /// 5.10 paragraph 1: a new alert for a repeated offending record, and an end to a peer that persists).
@@ -554,6 +750,14 @@ impl Conn {
             main_done: false,
             failed: None,
             repeats: MAX_ALERT_REPEATS,
+            ticket_ctx: None,
+            tickets: Vec::new(),
+            early_budget: None,
+            rrc: None,
+            cid: None,
+            base_transcript: None,
+            pha_client: None,
+            pha_server: None,
         }
     }
 
@@ -680,11 +884,29 @@ impl Conn {
     /// the handshake is still running.
     pub(crate) fn dispatch(&mut self, now: u64, item: Rx) -> Result<Option<(Message, u64)>> {
         match item {
-            Rx::Data { data } => {
+            Rx::Data { data, epoch } => {
+                if epoch == 1 {
+                    // 0-RTT (RFC 9147 section 6.1): only a server that accepted early data has epoch 1 keys.
+                    if let Some((got, max)) = self.early_budget.as_mut() {
+                        *got += data.len() as u64;
+                        if *got > *max {
+                            // RFC 9846 section 4.7.1: more than `max_early_data_size` is unexpected_message.
+                            return Err(Error::Alert(Alert::UnexpectedMessage));
+                        }
+                        self.events.push_back(Event::EarlyData(data));
+                    }
+                    return Ok(None);
+                }
                 match self.phase {
                     Phase::Established => self.events.push_back(Event::ApplicationData(data)),
                     Phase::Handshaking => self.hold_early(data),
                     _ => {}
+                }
+                Ok(None)
+            }
+            Rx::Rrc { data } => {
+                if self.phase == Phase::Established {
+                    self.on_rrc(&data)?;
                 }
                 Ok(None)
             }
@@ -766,11 +988,394 @@ impl Conn {
         self.peer_alert = Some(a);
     }
 
+    /// `rrc` was exchanged: the check is available (RFC 9853 section 3).
+    pub(crate) fn enable_rrc(&mut self, timer_ms: u64) {
+        self.rrc = Some(RrcState {
+            challenge: None,
+            probe_out: VecDeque::new(),
+            reply_out: VecDeque::new(),
+            prefer_current: true,
+            timer_ms,
+        });
+    }
+
+    /// Starts a return routability check with `cookie`, fresh random octets (RFC 9853 section 4 paragraph 3 and section 8
+    /// paragraph 2). A basic check's `path_challenge` waits in `probe_out` for the new address, an enhanced one's goes out
+    /// on the current path with everything else.
+    ///
+    /// # Errors
+    ///
+    /// `Error::Invalid` when `rrc` was not negotiated, the handshake is not complete or a check is already under way (the
+    /// algorithms do not nest, section 5 paragraph 5).
+    pub(crate) fn rrc_begin(&mut self, now: u64, cookie: [u8; 8], enhanced: bool) -> Result<()> {
+        if self.phase != Phase::Established {
+            return Err(Error::Invalid("the handshake is not complete"));
+        }
+        let Some(r) = self.rrc.as_mut() else {
+            return Err(Error::Invalid("rrc was not negotiated"));
+        };
+        if r.challenge.is_some() {
+            return Err(Error::Invalid("a return routability check is under way"));
+        }
+        let mut m = alloc::vec![RRC_PATH_CHALLENGE];
+        m.extend_from_slice(&cookie);
+        let dg = self.link.seal_rrc(&m)?;
+        let deadline = now.saturating_add(r.timer_ms);
+        r.challenge = Some(Challenge {
+            cookie,
+            enhanced,
+            deadline,
+        });
+        if enhanced {
+            self.link.push_out(dg);
+        } else {
+            r.probe_out.push_back(dg);
+        }
+        Ok(())
+    }
+
+    /// The time the check in progress gives up, if one is.
+    pub(crate) fn rrc_deadline(&self) -> Option<u64> {
+        self.rrc.as_ref()?.challenge.as_ref().map(|c| c.deadline)
+    }
+
+    /// Ends a check whose timer ran out (RFC 9853 section 5.1 step 5, 5.2 step 5).
+    pub(crate) fn rrc_timeout(&mut self, now: u64) {
+        let Some(r) = self.rrc.as_mut() else {
+            return;
+        };
+        if r.challenge.as_ref().is_some_and(|c| now >= c.deadline) {
+            r.challenge = None;
+            self.events
+                .push_back(Event::PathValidation(PathOutcome::TimedOut));
+        }
+    }
+
+    /// One `return_routability_check` message (RFC 9853 section 4): the three types are understood, an unknown type is
+    /// ignored (paragraph 6), a known one of the wrong length is `decode_error`, and a record is ignored when `rrc` was not
+    /// negotiated ("MUST NOT use RRC unless both sides exchanged `rrc`", section 3).
+    fn on_rrc(&mut self, data: &[u8]) -> Result<()> {
+        let Some(r) = self.rrc.as_mut() else {
+            return Ok(());
+        };
+        let Some((&typ, rest)) = data.split_first() else {
+            return Err(Error::Alert(Alert::DecodeError));
+        };
+        if !matches!(typ, RRC_PATH_CHALLENGE | RRC_PATH_RESPONSE | RRC_PATH_DROP) {
+            return Ok(());
+        }
+        let cookie: [u8; 8] = rest
+            .try_into()
+            .map_err(|_| Error::Alert(Alert::DecodeError))?;
+        #[allow(clippy::single_match_else)]
+        // the two arms are the two roles: responder and initiator
+        match typ {
+            RRC_PATH_CHALLENGE => {
+                // Exactly one answer, at once, to the address the challenge came from (section 5.4).
+                let answer = if r.prefer_current {
+                    RRC_PATH_RESPONSE
+                } else {
+                    RRC_PATH_DROP
+                };
+                let mut m = alloc::vec![answer];
+                m.extend_from_slice(&cookie);
+                let dg = self.link.seal_rrc(&m)?;
+                if let Some(r) = self.rrc.as_mut() {
+                    r.reply_out.push_back(dg);
+                }
+            }
+            _ => {
+                // An answer: valid only when it carries the cookie of the check under way (section 5.4).
+                let Some((expected, enhanced)) =
+                    r.challenge.as_ref().map(|c| (c.cookie, c.enhanced))
+                else {
+                    return Ok(());
+                };
+                if !ct::eq(&expected, &cookie) {
+                    return Ok(());
+                }
+                let outcome = match (typ, enhanced) {
+                    (RRC_PATH_RESPONSE, false) => PathOutcome::Validated,
+                    (RRC_PATH_RESPONSE, true) => PathOutcome::KeepOldPath,
+                    (_, true) => PathOutcome::OldPathDropped,
+                    // A path_drop answers an enhanced check only: to a basic one it is not valid and is discarded.
+                    (_, false) => return Ok(()),
+                };
+                r.challenge = None;
+                self.events.push_back(Event::PathValidation(outcome));
+            }
+        }
+        Ok(())
+    }
+
+    /// Applies the negotiated connection IDs (RFC 9146 section 3): `own` is what this side receives with, `peer` what it
+    /// sends with; either may be empty, which means no connection ID in that direction.
+    pub(crate) fn negotiate_cid(&mut self, own: Vec<u8>, peer: Vec<u8>) -> Result<()> {
+        self.link.rx.set_connection_id(&own)?;
+        self.link.tx.set_connection_id(&peer)?;
+        self.cid = Some(CidState {
+            own,
+            peer,
+            spare: VecDeque::new(),
+            request_unfulfilled: false,
+            requests_seen: 0,
+        });
+        Ok(())
+    }
+
+    /// Sends `NewConnectionId` with `cids` (RFC 9147 section 9): the receiver is to send with one of them (`immediate`) or
+    /// keep them spare. They must have the length of this side's own connection ID, which is how the record parser knows
+    /// where one ends; they are accepted from now on.
+    ///
+    /// # Errors
+    ///
+    /// `Error::Invalid` when no connection ID was negotiated or this side receives with an empty one (section 9 paragraph
+    /// 5), while an earlier `NewConnectionId` is unacknowledged (paragraph 4), or for a connection ID of another length.
+    pub(crate) fn send_new_cids(
+        &mut self,
+        now: u64,
+        cids: &[Vec<u8>],
+        immediate: bool,
+    ) -> Result<()> {
+        let state = self
+            .cid
+            .as_ref()
+            .filter(|s| !s.own.is_empty())
+            .ok_or(Error::Invalid(
+                "no connection id was negotiated for receiving",
+            ))?;
+        if self.phase != Phase::Established {
+            return Err(Error::Invalid("the handshake is not complete"));
+        }
+        if self.link.has_flight(Kind::NewCid) {
+            return Err(Error::Invalid(
+                "a NewConnectionId is already unacknowledged",
+            ));
+        }
+        if cids.is_empty() && immediate {
+            return Err(Error::Invalid("cid_immediate without a connection id"));
+        }
+        if cids.iter().any(|c| c.len() != state.own.len()) {
+            return Err(Error::Invalid(
+                "connection ids are as long as this side's own",
+            ));
+        }
+        let mut w = Writer::new();
+        w.vec16(|w| {
+            for c in cids {
+                w.vec8(|w| {
+                    w.bytes(c);
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        })?;
+        w.u8(u8::from(!immediate));
+        for c in cids {
+            self.link.rx.add_connection_id(c)?;
+        }
+        let epoch = self.link.active_tx;
+        self.link.start_flight(
+            Kind::NewCid,
+            alloc::vec![(HT_NEW_CONNECTION_ID, w.into_vec(), epoch)],
+            now,
+        )?;
+        Ok(())
+    }
+
+    /// Sends `RequestConnectionId` for `num_cids` connection IDs (section 9 paragraph 9).
+    ///
+    /// # Errors
+    ///
+    /// `Error::Invalid` when no connection ID was negotiated or this side sends with an empty one (paragraph 5), while an
+    /// earlier request is unanswered or unacknowledged.
+    pub(crate) fn request_cids(&mut self, now: u64, num_cids: u8) -> Result<()> {
+        let state = self
+            .cid
+            .as_mut()
+            .filter(|s| !s.peer.is_empty())
+            .ok_or(Error::Invalid("no connection id is sent with"))?;
+        if self.phase != Phase::Established {
+            return Err(Error::Invalid("the handshake is not complete"));
+        }
+        if state.request_unfulfilled || self.link.has_flight(Kind::RequestCid) {
+            return Err(Error::Invalid("an earlier request is unfulfilled"));
+        }
+        state.request_unfulfilled = true;
+        let epoch = self.link.active_tx;
+        self.link.start_flight(
+            Kind::RequestCid,
+            alloc::vec![(HT_REQUEST_CONNECTION_ID, alloc::vec![num_cids], epoch)],
+            now,
+        )?;
+        Ok(())
+    }
+
+    /// Sends with the next spare connection ID the peer supplied (a new path, section 9 paragraph 6). Returns false when
+    /// there is none.
+    ///
+    /// # Errors
+    ///
+    /// `Error::Invalid` when no connection ID was negotiated.
+    pub(crate) fn use_spare_cid(&mut self) -> Result<bool> {
+        let state = self
+            .cid
+            .as_mut()
+            .ok_or(Error::Invalid("no connection id was negotiated"))?;
+        let Some(next) = state.spare.pop_front() else {
+            return Ok(false);
+        };
+        self.link.tx.set_connection_id(&next)?;
+        state.peer = next;
+        Ok(true)
+    }
+
+    fn on_new_cid(&mut self, msg: &Message) -> Result<()> {
+        let unexpected = Error::Alert(Alert::UnexpectedMessage);
+        // The peer must not send it when it receives with an empty connection ID, which is the one this side sends with.
+        let state = self
+            .cid
+            .as_mut()
+            .filter(|s| !s.peer.is_empty())
+            .ok_or(unexpected)?;
+        let mut r = Reader::new(&msg.body);
+        let mut list = r.vec16()?;
+        let usage = r.u8()?;
+        r.finish()?;
+        if usage > 1 {
+            return Err(Error::Alert(Alert::IllegalParameter));
+        }
+        let mut cids = Vec::new();
+        while !list.is_empty() {
+            let c = list.vec8()?.rest();
+            if c.is_empty() {
+                return Err(Error::Alert(Alert::IllegalParameter));
+            }
+            cids.push(c.to_vec());
+        }
+        if usage == 0 {
+            let first = cids.first().ok_or(Error::Alert(Alert::IllegalParameter))?;
+            self.link.tx.set_connection_id(first)?;
+            state.peer.clone_from(first);
+            for c in cids.iter().skip(1) {
+                if state.spare.len() < MAX_SPARE_CIDS {
+                    state.spare.push_back(c.clone());
+                }
+            }
+        } else {
+            for c in &cids {
+                if state.spare.len() < MAX_SPARE_CIDS {
+                    state.spare.push_back(c.clone());
+                }
+            }
+            state.request_unfulfilled = false;
+        }
+        self.events.push_back(Event::NewConnectionIds {
+            cids,
+            immediate: usage == 0,
+        });
+        Ok(())
+    }
+
+    fn on_request_cid(&mut self, msg: &Message) -> Result<()> {
+        let unexpected = Error::Alert(Alert::UnexpectedMessage);
+        // The peer must not request while sending an empty connection ID, which is the one this side receives with.
+        let state = self
+            .cid
+            .as_mut()
+            .filter(|s| !s.own.is_empty())
+            .ok_or(unexpected)?;
+        let [num_cids] = msg.body.as_slice() else {
+            return Err(Error::Alert(Alert::DecodeError));
+        };
+        state.requests_seen += 1;
+        if state.requests_seen > MAX_CID_REQUESTS {
+            return Err(Error::Alert(Alert::TOO_MANY_CIDS_REQUESTED));
+        }
+        self.events.push_back(Event::ConnectionIdsRequested {
+            num_cids: *num_cids,
+        });
+        Ok(())
+    }
+
+    /// A CertificateRequest after the handshake (RFC 9846 section 4.7.2): the client answers with Certificate,
+    /// CertificateVerify (when a credential fits) and Finished as one flight, or `unexpected_message` when it did not
+    /// offer `post_handshake_auth`.
+    fn on_pha_request(&mut self, now: u64, msg: &Message) -> Result<()> {
+        let unexpected = Error::Alert(Alert::UnexpectedMessage);
+        let alg = self.alg()?;
+        let base = self.base_transcript.clone().ok_or(unexpected)?;
+        let secret = self
+            .tx_secret
+            .as_ref()
+            .ok_or(Error::Invalid("no sending secret"))?
+            .clone();
+        let pha = self.pha_client.as_mut().ok_or(unexpected)?;
+        let messages = pha.respond(msg, base, alg, secret.as_bytes())?;
+        let epoch = self.link.active_tx;
+        self.link.start_flight(
+            Kind::Auth,
+            messages.into_iter().map(|(t, b)| (t, b, epoch)).collect(),
+            now,
+        )?;
+        Ok(())
+    }
+
+    /// One message of a client's response to a post-handshake CertificateRequest (server).
+    fn on_pha_response(&mut self, now: u64, msg: &Message) -> Result<()> {
+        let alg = self.alg()?;
+        let secret = self
+            .rx_secret
+            .as_ref()
+            .ok_or(Error::Invalid("no receiving secret"))?
+            .clone();
+        let pha = self
+            .pha_server
+            .as_mut()
+            .ok_or(Error::Alert(Alert::UnexpectedMessage))?;
+        let (outcome, began) = pha.on_message(msg, alg, secret.as_bytes())?;
+        if let Some(seq) = began {
+            // The response is the implicit acknowledgement of the request's flight (RFC 9147 section 7.1).
+            self.link.implicit_ack_seq(seq, now);
+        }
+        match outcome {
+            crate::dtls13_auth::Outcome::More => {}
+            crate::dtls13_auth::Outcome::Declined => {
+                self.events.push_back(Event::PostHandshakeAuth {
+                    certificates: Vec::new(),
+                    scheme: None,
+                });
+            }
+            crate::dtls13_auth::Outcome::Authenticated(certificates, scheme) => {
+                self.events.push_back(Event::PostHandshakeAuth {
+                    certificates,
+                    scheme: Some(scheme),
+                });
+            }
+        }
+        Ok(())
+    }
+
     fn on_post_handshake(&mut self, now: u64, msg: &Message, epoch: u64) -> Result<()> {
         if epoch < 3 {
             return Err(Error::Alert(Alert::UnexpectedMessage));
         }
+        // RFC 9846 section 4.7.2: the messages of one response appear consecutively, nothing else between them.
+        if self
+            .pha_server
+            .as_ref()
+            .is_some_and(crate::dtls13_auth::PhaServer::in_progress)
+            && !matches!(msg.msg_type, HT_CERTIFICATE_VERIFY | HT_FINISHED)
+        {
+            return Err(Error::Alert(Alert::UnexpectedMessage));
+        }
         match msg.msg_type {
+            HT_NEW_CONNECTION_ID => self.on_new_cid(msg),
+            HT_REQUEST_CONNECTION_ID => self.on_request_cid(msg),
+            HT_CERTIFICATE_REQUEST if self.client => self.on_pha_request(now, msg),
+            HT_CERTIFICATE | HT_CERTIFICATE_VERIFY | HT_FINISHED if !self.client => {
+                self.on_pha_response(now, msg)
+            }
             HT_KEY_UPDATE => {
                 let request = parse_key_update(&msg.body)?;
                 let alg = self.alg()?;
@@ -804,6 +1409,7 @@ impl Conn {
                 let age_add = r.u32()?;
                 let nonce = r.vec8()?.rest().to_vec();
                 let ticket = r.vec16()?.rest().to_vec();
+                self.keep_ticket(now, &msg.body)?;
                 self.events
                     .push_back(Event::NewSessionTicket(SessionTicket {
                         lifetime,
@@ -815,6 +1421,40 @@ impl Conn {
             }
             _ => Err(Error::Alert(Alert::UnexpectedMessage)),
         }
+    }
+
+    /// Turns a received `NewSessionTicket` into a resumable ticket when the caller asked to keep them.
+    fn keep_ticket(&mut self, now: u64, body: &[u8]) -> Result<()> {
+        let Some(ctx) = &self.ticket_ctx else {
+            return Ok(());
+        };
+        let (nst, max_early) = crate::resume::NewSessionTicket::decode_with_early_data(body)?;
+        if nst.lifetime == 0 {
+            return Ok(());
+        }
+        let psk = crate::dtls13_psk::resumption_psk(
+            ctx.alg,
+            ctx.resumption_secret.as_bytes(),
+            &nst.nonce,
+        )?;
+        let mut t = Ticket13::from_parts(
+            &nst.ticket,
+            psk.as_bytes(),
+            nst.lifetime,
+            nst.age_add,
+            now,
+            ctx.suite,
+            crate::dtls13_psk::kdf(ctx.alg),
+            &ctx.server_name,
+        )?;
+        if let Some(max) = max_early {
+            t = t.with_early_data(max, ctx.alpn.clone());
+        }
+        if self.tickets.len() >= MAX_KEPT_TICKETS {
+            self.tickets.remove(0);
+        }
+        self.tickets.push(t);
+        Ok(())
     }
 
     pub(crate) fn send_application_data(&mut self, now: u64, data: &[u8]) -> Result<()> {
@@ -900,6 +1540,180 @@ mod tests {
         c.link.active_tx = MAX_SENDER_EPOCH - 1;
         c.on_post_handshake(0, &ku, 3).unwrap();
         assert!(c.link.has_flight(Kind::KeyUpdate));
+    }
+
+    fn cid_conn(own: &[u8], peer: &[u8]) -> Conn {
+        let mut c = established();
+        c.client = false;
+        c.negotiate_cid(own.to_vec(), peer.to_vec()).unwrap();
+        c
+    }
+
+    fn msg(t: u8, body: &[u8]) -> Message {
+        Message {
+            msg_type: t,
+            message_seq: 0,
+            body: body.to_vec(),
+        }
+    }
+
+    /// RFC 9147 section 9 paragraphs 3 to 10: who may send and receive `NewConnectionId` and `RequestConnectionId`, and
+    /// what a violation costs (`unexpected_message`).
+    #[test]
+    fn connection_id_messages_follow_the_negotiated_directions() {
+        let unexpected = Err(Error::Alert(Alert::UnexpectedMessage));
+        let new_cid = |usage: u8, cids: &[&[u8]]| {
+            let mut w = Writer::new();
+            w.vec16(|w| {
+                for c in cids {
+                    w.vec8(|w| {
+                        w.bytes(c);
+                        Ok(())
+                    })?;
+                }
+                Ok(())
+            })
+            .unwrap();
+            w.u8(usage);
+            msg(HT_NEW_CONNECTION_ID, w.as_slice())
+        };
+        // Nothing negotiated: both are unexpected_message (paragraph 10).
+        let mut c = established();
+        assert_eq!(c.on_post_handshake(0, &new_cid(1, &[&[1]]), 3), unexpected);
+        assert_eq!(
+            c.on_post_handshake(0, &msg(HT_REQUEST_CONNECTION_ID, &[1]), 3),
+            unexpected
+        );
+        // This side sends with an empty ID (the peer receives with none): a NewConnectionId from the peer breaks paragraph 5.
+        let mut c = cid_conn(&[1, 2], &[]);
+        assert_eq!(
+            c.on_post_handshake(0, &new_cid(1, &[&[1, 1]]), 3),
+            unexpected
+        );
+        c.on_post_handshake(0, &msg(HT_REQUEST_CONNECTION_ID, &[2]), 3)
+            .unwrap();
+        // This side receives with an empty ID: a RequestConnectionId from the peer breaks paragraph 5.
+        let mut c = cid_conn(&[], &[3, 3]);
+        assert_eq!(
+            c.on_post_handshake(0, &msg(HT_REQUEST_CONNECTION_ID, &[2]), 3),
+            unexpected
+        );
+        c.on_post_handshake(0, &new_cid(1, &[&[4, 4]]), 3).unwrap();
+        assert!(
+            c.send_new_cids(0, &[alloc::vec![1]], false).is_err(),
+            "no NewConnectionId when receiving with an empty ID"
+        );
+        let mut c = cid_conn(&[1, 2], &[]);
+        assert!(
+            c.request_cids(0, 1).is_err(),
+            "no RequestConnectionId when sending an empty ID"
+        );
+        // Malformed or odd bodies of an acceptable peer.
+        let mut c = cid_conn(&[1, 2], &[3, 3]);
+        assert_eq!(
+            c.on_post_handshake(0, &new_cid(2, &[&[4, 4]]), 3),
+            Err(Error::Alert(Alert::IllegalParameter)),
+            "a usage that is not cid_immediate or cid_spare"
+        );
+        assert_eq!(
+            c.on_post_handshake(0, &new_cid(0, &[]), 3),
+            Err(Error::Alert(Alert::IllegalParameter)),
+            "cid_immediate names a connection ID to use"
+        );
+        assert_eq!(
+            c.on_post_handshake(0, &new_cid(1, &[&[]]), 3),
+            Err(Error::Alert(Alert::IllegalParameter)),
+            "an empty entry"
+        );
+        assert_eq!(
+            c.on_post_handshake(0, &msg(HT_REQUEST_CONNECTION_ID, &[1, 2]), 3),
+            Err(Error::Alert(Alert::DecodeError))
+        );
+        // Spare connection IDs beyond what is kept are discarded (paragraph 4), the first spare is the first used.
+        let mut c = cid_conn(&[1, 2], &[3, 3]);
+        let many: Vec<[u8; 2]> = (0..40u8).map(|i| [i, 9]).collect();
+        let refs: Vec<&[u8]> = many.iter().map(<[u8; 2]>::as_slice).collect();
+        c.on_post_handshake(0, &new_cid(1, &refs), 3).unwrap();
+        for i in 0..MAX_SPARE_CIDS {
+            assert!(c.use_spare_cid().unwrap());
+            assert_eq!(c.cid.as_ref().unwrap().peer, [u8::try_from(i).unwrap(), 9]);
+        }
+        assert!(!c.use_spare_cid().unwrap());
+        // The seventeenth request ends with too_many_cids_requested (alert 52).
+        let mut c = cid_conn(&[1, 2], &[3, 3]);
+        for _ in 0..MAX_CID_REQUESTS {
+            c.on_post_handshake(0, &msg(HT_REQUEST_CONNECTION_ID, &[1]), 3)
+                .unwrap();
+        }
+        assert_eq!(
+            c.on_post_handshake(0, &msg(HT_REQUEST_CONNECTION_ID, &[1]), 3),
+            Err(Error::Alert(Alert::TOO_MANY_CIDS_REQUESTED))
+        );
+        assert_eq!(Alert::TOO_MANY_CIDS_REQUESTED.to_u8(), 52);
+    }
+
+    /// RFC 9846 section 4.7.2: the messages of one post-handshake response appear consecutively, so a KeyUpdate in the
+    /// middle of one is `unexpected_message`; a CertificateRequest at a server and a response at a client are refused.
+    #[test]
+    fn nothing_may_come_between_the_messages_of_a_response() {
+        use crate::auth::{Authenticator, ClientAuthConfig, ServerAuth, Verdict};
+        use crate::dtls13_auth::{PhaServer, ServerAuthState};
+        struct Judge;
+        impl Authenticator for Judge {
+            fn authenticate_server(&mut self, _: &ServerAuth<'_>) -> Verdict {
+                Verdict::Reject(Alert::InternalError)
+            }
+        }
+        let mut c = established();
+        c.client = false;
+        let mut pha = PhaServer::new(ServerAuthState {
+            config: ClientAuthConfig::required(),
+            auth: alloc::boxed::Box::new(Judge),
+            server_name: None,
+        });
+        let mut th = crate::tls13_keys::Transcript::new(HashAlg::Sha256);
+        th.update(b"context");
+        pha.add_request(b"ctx", th, b"request", 0).unwrap();
+        c.pha_server = Some(pha);
+        c.base_transcript = Some(crate::tls13_keys::Transcript::new(HashAlg::Sha256));
+        // The Certificate of a response: empty context length byte, the context, an empty list... one entry.
+        let mut body = alloc::vec![3u8];
+        body.extend_from_slice(b"ctx");
+        body.extend_from_slice(&[0, 0, 6, 0, 0, 1, 7, 0, 0]);
+        let cert = Message {
+            msg_type: HT_CERTIFICATE,
+            message_seq: 0,
+            body,
+        };
+        c.on_post_handshake(0, &cert, 3).unwrap();
+        let ku = Message {
+            msg_type: HT_KEY_UPDATE,
+            message_seq: 1,
+            body: alloc::vec![0],
+        };
+        assert_eq!(
+            c.on_post_handshake(0, &ku, 3),
+            Err(Error::Alert(Alert::UnexpectedMessage))
+        );
+        // A client with no `post_handshake_auth` takes a CertificateRequest as unexpected_message, and a server takes
+        // no CertificateRequest at all.
+        let req = Message {
+            msg_type: HT_CERTIFICATE_REQUEST,
+            message_seq: 2,
+            body: alloc::vec![0, 0, 0],
+        };
+        let mut client = established();
+        client.base_transcript = Some(crate::tls13_keys::Transcript::new(HashAlg::Sha256));
+        assert_eq!(
+            client.on_post_handshake(0, &req, 3),
+            Err(Error::Alert(Alert::UnexpectedMessage))
+        );
+        let mut server = established();
+        server.client = false;
+        assert_eq!(
+            server.on_post_handshake(0, &req, 3),
+            Err(Error::Alert(Alert::UnexpectedMessage))
+        );
     }
 
     /// RFC 9147 section 4.5.3 paragraph 1: a key update is started before the AEAD usage limit is reached.

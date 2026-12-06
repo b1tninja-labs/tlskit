@@ -77,6 +77,10 @@ pub enum Alert {
 }
 
 impl Alert {
+    /// `too_many_cids_requested` (52, RFC 9147 section 14): a peer sent more `RequestConnectionId` messages than this
+    /// side answers. Carried as `Unknown(52)` like the other alerts the TLS 1.3 enumeration does not list.
+    pub const TOO_MANY_CIDS_REQUESTED: Self = Self::Unknown(52);
+
     /// The alert for a wire octet. Total: an unlisted value becomes `Unknown`.
     #[must_use]
     pub const fn from_u8(code: u8) -> Self {

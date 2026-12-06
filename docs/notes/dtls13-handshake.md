@@ -81,3 +81,9 @@ A client that also speaks DTLS 1.2 (5.2-8b); PSK, resumption and 0-RTT; client c
 answers a main-handshake request with an empty Certificate); the Connection ID (RFC 9146, rows 4-13, 5.1-17, 9-*, 11-7, 11-13); the return routability check
 (RFC 9853, rows U9853-*); the exporter; the loss shortcut of 5.8.1 paragraph 10 and the timer reset after idle (5.8.2 paragraph 5); the caller-side
 association table (5.11-1a, 5.11-1c). `ROADMAP.md` has a row and an ignored stub for each group.
+
+## Update (2026-12-06)
+
+The "Not built" list above is superseded by `docs/notes/dtls13-rest.md`: PSK, resumption and 0-RTT, client certificates and post-handshake authentication, the Connection
+ID, the return routability check, the caller-side association table and the dual-stack client and server are built there. Still not built: the keying material exporter, the
+loss shortcut of 5.8.1 paragraph 10, the timer reset after idle (5.8.2 paragraph 5), the DTLS 1.2 `tls12_cid` record format.

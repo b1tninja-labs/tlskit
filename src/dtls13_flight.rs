@@ -71,6 +71,13 @@ pub(crate) enum Kind {
     Ticket,
     /// A `KeyUpdate` (one at a time).
     KeyUpdate,
+    /// A `NewConnectionId` (one at a time, RFC 9147 section 9 paragraph 4).
+    NewCid,
+    /// A `RequestConnectionId` (one at a time, section 9 paragraph 9).
+    RequestCid,
+    /// One step of post-handshake client authentication: a `CertificateRequest`, or the client's response to one
+    /// (section 5.8.4 paragraph 4: several may be outstanding).
+    Auth,
 }
 
 struct OutMsg {
@@ -130,8 +137,10 @@ struct Flight {
 pub(crate) enum Rx {
     /// A complete handshake message in order, with the epoch of the record that completed it.
     Handshake { msg: Message, epoch: u64 },
-    /// One application data record.
-    Data { data: Vec<u8> },
+    /// One application data record, with the epoch it was protected in (1 is early data).
+    Data { data: Vec<u8>, epoch: u64 },
+    /// A `return_routability_check` record (RFC 9853), protected.
+    Rrc { data: Vec<u8> },
     /// An alert record. `protected` is false for a plaintext (unauthenticated) one.
     Alert {
         data: Vec<u8>,
@@ -272,6 +281,11 @@ impl Link {
         self.next_send_seq = seq;
     }
 
+    /// The `message_seq` the next message this side sends will carry.
+    pub(crate) const fn next_message_seq(&self) -> u16 {
+        self.next_send_seq
+    }
+
     pub(crate) fn take_completed(&mut self) -> Option<(Kind, u16)> {
         self.completed.pop_front()
     }
@@ -334,6 +348,20 @@ impl Link {
             self.sample_rtt(&f, now);
             let seq = f.msgs.first().map_or(0, |m| m.seq);
             self.completed.push_back((Kind::Main, seq));
+        }
+    }
+
+    /// Ends the flight of kind [`Kind::Auth`] whose first message has `message_seq` `seq`: the peer's response is its
+    /// implicit acknowledgement (RFC 9147 section 7.1 paragraph 4, the server's post-handshake CertificateRequest).
+    pub(crate) fn implicit_ack_seq(&mut self, seq: u16, now: u64) {
+        if let Some(i) = self
+            .flights
+            .iter()
+            .position(|f| f.kind == Kind::Auth && f.msgs.first().is_some_and(|m| m.seq == seq))
+        {
+            let f = self.flights.remove(i);
+            self.sample_rtt(&f, now);
+            self.completed.push_back((Kind::Auth, seq));
         }
     }
 
@@ -676,12 +704,36 @@ impl Link {
 
     /// Seals application data in the active epoch as one record in one datagram.
     pub(crate) fn send_app(&mut self, data: &[u8]) -> Result<()> {
+        self.send_app_in(self.active_tx, data)
+    }
+
+    /// Seals `data` as a `return_routability_check` record in the active epoch and returns the datagram without queueing
+    /// it (the engine decides which path it goes to).
+    pub(crate) fn seal_rrc(&mut self, data: &[u8]) -> Result<Vec<u8>> {
+        let mut dg = Datagram::new();
+        self.tx.write(
+            self.active_tx,
+            ContentType13::ReturnRoutabilityCheck,
+            data,
+            SealOptions::default(),
+            &mut dg,
+        )?;
+        Ok(dg.into_vec())
+    }
+
+    /// Queues a datagram for the current path.
+    pub(crate) fn push_out(&mut self, d: Vec<u8>) {
+        self.out.push_back(d);
+    }
+
+    /// Seals application data in `epoch` (1 for early data) as one record in one datagram.
+    pub(crate) fn send_app_in(&mut self, epoch: u64, data: &[u8]) -> Result<()> {
         if data.len() + PROTECTED_OVERHEAD > self.pmtu {
             return Err(Error::TooLong("application data does not fit one datagram"));
         }
         let mut dg = Datagram::new();
         self.tx.write(
-            self.active_tx,
+            epoch,
             ContentType13::ApplicationData,
             data,
             SealOptions::default(),
@@ -747,9 +799,17 @@ impl Link {
                     self.dg_disruption |= disruption;
                 }
                 ContentType13::Ack => self.on_ack(now, &rec)?,
+                ContentType13::ReturnRoutabilityCheck => {
+                    if rec.protected {
+                        got.items.push(Rx::Rrc { data: rec.data });
+                    }
+                }
                 ContentType13::ApplicationData => {
                     if rec.protected {
-                        got.items.push(Rx::Data { data: rec.data });
+                        got.items.push(Rx::Data {
+                            data: rec.data,
+                            epoch: rec.epoch,
+                        });
                     }
                 }
                 ContentType13::Alert => {

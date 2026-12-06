@@ -973,6 +973,18 @@ const INVENTORY: &[(&str, &str, Class, &str)] = &[
     ),
     ("resume.rs", "Ticket12", Class::Secret, "ticket"),
     ("resume.rs", "Ticket13", Class::Secret, "PSK and ticket"),
+    (
+        "dtls13_psk.rs",
+        "PskOffer",
+        Class::Secret,
+        "a ticket and external PSKs",
+    ),
+    (
+        "dtls13_psk.rs",
+        "ServerPsk",
+        Class::Secret,
+        "the ticket key and the external PSK store",
+    ),
     ("rsa.rs", "RsaPrivateKey", Class::Secret, "d"),
     ("rsa.rs", "RsaPublicKey", Class::Public, "n and e"),
     (
@@ -1000,6 +1012,13 @@ const INVENTORY: &[(&str, &str, Class, &str)] = &[
         "the DTLS engine over the record layer: master secret, keys, plaintext queued for the caller",
     ),
     ("dtls.rs", "Event", Class::Plaintext, "ApplicationData"),
+    ("dtls_dual.rs", "Event", Class::Plaintext, "ApplicationData"),
+    (
+        "dtls13_client.rs",
+        "V12Offer",
+        Class::Public,
+        "the DTLS 1.2 suites, groups and schemes of a dual-stack ClientHello",
+    ),
     (
         "dtls13_client.rs",
         "Client",
@@ -1023,6 +1042,12 @@ const INVENTORY: &[(&str, &str, Class, &str)] = &[
         "SessionTicket",
         Class::Secret,
         "a ticket and its nonce: a bearer credential",
+    ),
+    (
+        "dtls13_assoc.rs",
+        "AssociationTable",
+        Class::Secret,
+        "the DTLS 1.3 server engines of every peer address: their secrets and queued plaintext",
     ),
     (
         "dtls13_server.rs",
@@ -1658,6 +1683,23 @@ fn resumption(cov: &mut Coverage) {
         };
         assert_debug_clean("PskConfig", &pc, &emarks);
         cov.hit("tls13_resume.rs", "PskConfig");
+        // The DTLS 1.3 offer and the server's PSK settings (`dtls13_psk`).
+        let offer = tlskit::dtls13_psk::PskOffer {
+            external: vec![ExternalPsk::new(&ext_id, &ext_secret, KdfHash::Sha256).unwrap()],
+            ..tlskit::dtls13_psk::PskOffer::default()
+        };
+        assert_debug_clean("PskOffer", &offer, &emarks);
+        cov.hit("dtls13_psk.rs", "PskOffer");
+        let mut store = MemoryPskStore::new();
+        store.insert(ExternalPsk::new(&ext_id, &ext_secret, KdfHash::Sha256).unwrap());
+        let sp = tlskit::dtls13_psk::ServerPsk {
+            external: Some(tlskit::tls13_server_resume::ExternalPskConfig::new(
+                Box::new(store),
+            )),
+            ..tlskit::dtls13_psk::ServerPsk::default()
+        };
+        assert_debug_clean("ServerPsk", &sp, &emarks);
+        cov.hit("dtls13_psk.rs", "ServerPsk");
     }
 
     // TLS 1.2 ticket and session.
@@ -2588,6 +2630,18 @@ const WIPES: &[(&str, &str, Wipe)] = &[
         ViaGeneric("resume.rs", "ExternalPsk"),
     ),
     (
+        "dtls13_psk.rs",
+        "PskOffer",
+        ViaGeneric("resume.rs", "Ticket13"),
+    ),
+    (
+        "dtls13_psk.rs",
+        "ServerPsk",
+        No(
+            "the ticket key wipes itself (tls13_server_resume.rs TicketKey) and the store is the caller's",
+        ),
+    ),
+    (
         "tls13_server_resume.rs",
         "ExternalPskConfig",
         No("the store is the caller's, and it wipes the external PSKs it owns"),
@@ -2803,6 +2857,11 @@ const WIPES: &[(&str, &str, Wipe)] = &[
         No("plaintext handed to the caller, who owns it"),
     ),
     (
+        "dtls_dual.rs",
+        "Event",
+        No("plaintext handed to the caller, who owns it"),
+    ),
+    (
         "dtls13_client.rs",
         "Client",
         ViaGeneric("tls13_keys.rs", "Secret"),
@@ -2825,6 +2884,11 @@ const WIPES: &[(&str, &str, Wipe)] = &[
         ),
     ),
     ("dtls13_server.rs", "Server", Own),
+    (
+        "dtls13_assoc.rs",
+        "AssociationTable",
+        ViaGeneric("dtls13_server.rs", "Server"),
+    ),
     (
         "dtls_server.rs",
         "Config",
@@ -3843,6 +3907,9 @@ fn dtls_client(cov: &mut Coverage) {
         assert_eq!(ev, Event::ApplicationData(plain.clone()));
         assert_debug_clean("dtls::Event::ApplicationData", &ev, &marks);
         cov.hit("dtls.rs", "Event");
+        let dual = tlskit::dtls_dual::Event::ApplicationData(plain.clone());
+        assert_debug_clean("dtls_dual::Event::ApplicationData", &dual, &marks);
+        cov.hit("dtls_dual.rs", "Event");
         let mut forged = p.server.app_datagram(&plain);
         *forged.last_mut().unwrap() ^= 1;
         // A record that fails authentication is dropped (RFC 6347 section 4.1.2.7); whatever is returned is clean.
@@ -3886,6 +3953,15 @@ fn dtls13_peers(cov: &mut Coverage) {
     cov.hit("dtls13_client.rs", "Client");
     assert_debug_clean("dtls13_server::Server", &sim.server, &marks);
     cov.hit("dtls13_server.rs", "Server");
+    let table: tlskit::dtls13_assoc::AssociationTable<&str, _> =
+        tlskit::dtls13_assoc::AssociationTable::new(2);
+    assert_debug_clean("dtls13_assoc::AssociationTable", &table, &marks);
+    cov.hit("dtls13_assoc.rs", "AssociationTable");
+    let _ = &table
+        as &tlskit::dtls13_assoc::AssociationTable<
+            &str,
+            tlskit::dtls13_server::Server<tlskit::signer::EcdsaSigner>,
+        >;
     sim.send_client(&plain);
     let now = sim.now;
     sim.server
