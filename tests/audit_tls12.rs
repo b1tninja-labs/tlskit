@@ -125,13 +125,14 @@ fn every_scheme_the_engine_can_verify_may_be_offered() {
     };
     for s in [
         0x0401, 0x0501, 0x0601, 0x0403, 0x0503, 0x0603, 0x0804, 0x0805, 0x0806, 0x0807, 0x0808,
+        0x0809, 0x080a, 0x080b,
     ] {
         let ch = one(s).unwrap_or_else(|e| panic!("{s:#06x}: {e:?}"));
         let exts = hello_extensions(&ch);
         let (_, d) = exts.iter().find(|(t, _)| *t == 13).unwrap();
         assert_eq!(d.as_slice(), [0, 2, (s >> 8) as u8, s as u8]);
     }
-    for s in [0x0201u16, 0x0203, 0x0809, 0x0301, 0x0000] {
+    for s in [0x0201u16, 0x0203, 0x080c, 0x0301, 0x0000] {
         assert!(one(s).is_err(), "{s:#06x} would be refused by the engine");
     }
 }

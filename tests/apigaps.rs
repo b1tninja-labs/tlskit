@@ -1466,3 +1466,114 @@ fn legacy_tls_1_0_and_1_1_opt_in_is_an_owner_decision() {
         (LegacyTls::Allowed, ProtocolVersion::Tls11)
     );
 }
+
+// ================================================================ (7) RsaPssSigner for an id-RSASSA-PSS key (clikeys, 2026-12-05)
+
+// RFC 9846 section 4.3.3: `rsa_pss_pss_*` is the same RSASSA-PSS (MGF1 with the scheme's hash, a salt as long as the
+// digest) as `rsa_pss_rsae_*`; the difference is the OID of the certificate key. `RsaPssSigner::new_pss_pss` is the
+// signer of the first, `new` of the second, and neither signs the other's schemes.
+#[test]
+fn the_pss_pss_signer_signs_only_pss_pss_schemes_and_the_rsae_signer_only_rsae() {
+    for (scheme, version) in [
+        (sigverify::RSA_PSS_PSS_SHA256, ProtocolVersion::Tls13),
+        (sigverify::RSA_PSS_PSS_SHA384, ProtocolVersion::Tls13),
+        (sigverify::RSA_PSS_PSS_SHA512, ProtocolVersion::Tls12),
+    ] {
+        let mut s = RsaPssSigner::new_pss_pss(rsa_private(), rng(120))
+            .with_schemes(&[scheme])
+            .unwrap();
+        let sig = s.sign_with(scheme, b"content").unwrap();
+        let k = rsa_key();
+        sigverify::verify(
+            scheme,
+            &PublicKeyMaterial::Rsa {
+                modulus: &k.n,
+                exponent: &k.e,
+            },
+            b"content",
+            &sig,
+            version,
+        )
+        .unwrap();
+        // The other family is refused, by `with_schemes` and by `sign_with`.
+        assert!(
+            RsaPssSigner::new_pss_pss(rsa_private(), rng(121))
+                .with_schemes(&[SignatureScheme::RSA_PSS_RSAE_SHA256])
+                .is_err()
+        );
+        assert!(
+            s.sign_with(SignatureScheme::RSA_PSS_RSAE_SHA256, b"x")
+                .is_err()
+        );
+    }
+    assert!(
+        RsaPssSigner::new(rsa_private(), rng(122))
+            .with_schemes(&[sigverify::RSA_PSS_PSS_SHA256])
+            .is_err()
+    );
+    let mut rsae = pss(123);
+    assert!(rsae.sign_with(sigverify::RSA_PSS_PSS_SHA256, b"x").is_err());
+    // The default list of the pss_pss signer, and what each of the two traits offers first.
+    let p = RsaPssSigner::new_pss_pss(rsa_private(), rng(124));
+    assert_eq!(
+        tlskit::tls12_server::Signer::schemes(&p),
+        &[
+            sigverify::RSA_PSS_PSS_SHA256,
+            sigverify::RSA_PSS_PSS_SHA384,
+            sigverify::RSA_PSS_PSS_SHA512
+        ]
+    );
+    assert_eq!(
+        tlskit::tls13_server::Signer::scheme(&p),
+        sigverify::RSA_PSS_PSS_SHA256
+    );
+}
+
+#[test]
+fn a_tls13_handshake_with_a_pss_pss_signer_reports_the_pss_pss_scheme() {
+    let cfg = Config13 {
+        server_name: Some(NAME.into()),
+        signature_algorithms: vec![
+            sigverify::RSA_PSS_PSS_SHA256.0,
+            SignatureScheme::ECDSA_SECP256R1_SHA256.0,
+        ],
+        ..Config13::default()
+    };
+    let inputs = ClientInputs::from_random(&mut *rng(125), &cfg.key_share_groups, false).unwrap();
+    let mut c = Client13::new(cfg, inputs, SigAuth::new(rsa_pk())).unwrap();
+    let mut s = server13(RsaPssSigner::new_pss_pss(rsa_private(), rng(126)), 127);
+    run(&mut c, &mut s).unwrap();
+    assert!(c.is_connected() && s.is_connected());
+    assert_eq!(
+        c.handshake().authenticator().schemes,
+        [sigverify::RSA_PSS_PSS_SHA256]
+    );
+}
+
+#[test]
+fn a_tls12_handshake_with_a_pss_pss_signer_completes_and_reports_the_pss_pss_scheme() {
+    // RFC 9846 section 4.3.3: the scheme values are the same in TLS 1.2; a certificate that carries the id-RSASSA-PSS OID
+    // is signed with `rsa_pss_pss_*` there too (the Authenticator judges the key, as for every scheme).
+    let mut c = client12(
+        ECDHE_RSA_GCM128,
+        &[sigverify::RSA_PSS_PSS_SHA256],
+        SigAuth::new(rsa_pk()),
+        128,
+    );
+    let signer = RsaPssSigner::new_pss_pss(rsa_private(), rng(129));
+    let mut s = server12(ECDHE_RSA_GCM128, Box::new(signer), 130);
+    run(&mut c, &mut s).unwrap();
+    assert!(c.is_established());
+    assert_eq!(c.authenticator().schemes, [sigverify::RSA_PSS_PSS_SHA256]);
+    // A server that signs with a scheme the client did not list is still refused.
+    let mut c = client12(
+        ECDHE_RSA_GCM128,
+        &[SignatureScheme::RSA_PSS_RSAE_SHA256],
+        SigAuth::new(rsa_pk()),
+        131,
+    );
+    let signer = RsaPssSigner::new_pss_pss(rsa_private(), rng(132));
+    let mut s = server12(ECDHE_RSA_GCM128, Box::new(signer), 133);
+    assert!(run(&mut c, &mut s).is_err());
+    assert!(!c.is_established());
+}

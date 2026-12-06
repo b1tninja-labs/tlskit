@@ -528,8 +528,11 @@ pub fn finished_verify_data(
     out
 }
 
+/// The RSA schemes of this engine: PKCS#1 v1.5, `rsa_pss_rsae_*` (RSA cipher suites use RSASSA-PSS in TLS 1.2, RFC 9846
+/// section 4.3.3) and `rsa_pss_pss_*`, the schemes of a certificate whose key carries the `id-RSASSA-PSS` OID: the same
+/// signature arithmetic, and whether the key fits the scheme is the Authenticator's decision, as for the other schemes.
 fn scheme_is_rsa(s: SignatureScheme) -> bool {
-    matches!(s.0, 0x0401 | 0x0501 | 0x0601 | 0x0804..=0x0806)
+    matches!(s.0, 0x0401 | 0x0501 | 0x0601 | 0x0804..=0x0806 | 0x0809..=0x080b)
 }
 
 fn scheme_is_ecdsa_family(s: SignatureScheme) -> bool {

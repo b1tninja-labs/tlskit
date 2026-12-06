@@ -7,7 +7,7 @@
 //!
 //! | Type | Key | Schemes | TLS 1.2 | TLS 1.3 |
 //! |---|---|---|---|---|
-//! | [`RsaPssSigner`] | [`RsaPrivateKey`] | `rsa_pss_rsae_sha256`, `_sha384`, `_sha512` | yes | yes (the only RSA signatures a `CertificateVerify` may carry) |
+//! | [`RsaPssSigner`] | [`RsaPrivateKey`] | `rsa_pss_rsae_sha256`, `_sha384`, `_sha512` ([`RsaPssSigner::new`]); `rsa_pss_pss_sha256`, `_sha384`, `_sha512` for an `id-RSASSA-PSS` certificate key ([`RsaPssSigner::new_pss_pss`]) | yes | yes (the only RSA signatures a `CertificateVerify` may carry) |
 //! | [`RsaPkcs1Signer`] | [`RsaPrivateKey`] | `rsa_pkcs1_sha256`, `_sha384`, `_sha512` | yes | no: refused by the TLS 1.3 server, so the type does not implement its trait |
 //! | [`EcdsaSigner`] | P-256, P-384 or P-521 [`SecretKey`](crate::p256::SecretKey) | `ecdsa_secp256r1_sha256`, `ecdsa_secp384r1_sha384`, `ecdsa_secp521r1_sha512` | yes | yes |
 //!
@@ -73,18 +73,25 @@ const RSA_PSS_RSAE: [SignatureScheme; 3] = [
     SignatureScheme::RSA_PSS_RSAE_SHA384,
     SignatureScheme::RSA_PSS_RSAE_SHA512,
 ];
+const RSA_PSS_PSS: [SignatureScheme; 3] = [
+    crate::sigverify::RSA_PSS_PSS_SHA256,
+    crate::sigverify::RSA_PSS_PSS_SHA384,
+    crate::sigverify::RSA_PSS_PSS_SHA512,
+];
 const RSA_PKCS1: [SignatureScheme; 3] = [
     SignatureScheme::RSA_PKCS1_SHA256,
     SignatureScheme::RSA_PKCS1_SHA384,
     SignatureScheme::RSA_PKCS1_SHA512,
 ];
 
-/// The hash of an `rsa_pss_rsae_*` scheme.
+/// The hash of an `rsa_pss_rsae_*` or `rsa_pss_pss_*` scheme: the arithmetic is the same, the difference is the OID of
+/// the certificate key (RFC 9846 section 4.3.3).
 fn pss_hash(scheme: SignatureScheme) -> Option<HashAlg> {
+    use crate::sigverify::{RSA_PSS_PSS_SHA256, RSA_PSS_PSS_SHA384, RSA_PSS_PSS_SHA512};
     match scheme {
-        SignatureScheme::RSA_PSS_RSAE_SHA256 => Some(HashAlg::Sha256),
-        SignatureScheme::RSA_PSS_RSAE_SHA384 => Some(HashAlg::Sha384),
-        SignatureScheme::RSA_PSS_RSAE_SHA512 => Some(HashAlg::Sha512),
+        SignatureScheme::RSA_PSS_RSAE_SHA256 | RSA_PSS_PSS_SHA256 => Some(HashAlg::Sha256),
+        SignatureScheme::RSA_PSS_RSAE_SHA384 | RSA_PSS_PSS_SHA384 => Some(HashAlg::Sha384),
+        SignatureScheme::RSA_PSS_RSAE_SHA512 | RSA_PSS_PSS_SHA512 => Some(HashAlg::Sha512),
         _ => None,
     }
 }
@@ -122,6 +129,8 @@ pub struct RsaPssSigner {
     key: RsaPrivateKey,
     rng: Box<dyn Random + Send>,
     schemes: Vec<SignatureScheme>,
+    /// The certificate key is `id-RSASSA-PSS`: the schemes are `rsa_pss_pss_*`.
+    pss_oid: bool,
 }
 
 impl fmt::Debug for RsaPssSigner {
@@ -142,6 +151,21 @@ impl RsaPssSigner {
             key,
             rng,
             schemes: RSA_PSS_RSAE.to_vec(),
+            pss_oid: false,
+        }
+    }
+
+    /// A signer for a certificate whose key carries the `id-RSASSA-PSS` OID: the three `rsa_pss_pss_*` schemes
+    /// (RFC 9846 section 4.3.3), `rsa_pss_pss_sha256` first. The signature is the same RSASSA-PSS as the `rsae`
+    /// schemes make; only the scheme code point, and so what the peer expects of the certificate, differs. A key
+    /// restricted to one hash by its parameters wants [`Self::with_schemes`] with that hash's scheme.
+    #[must_use]
+    pub fn new_pss_pss(key: RsaPrivateKey, rng: Box<dyn Random + Send>) -> Self {
+        Self {
+            key,
+            rng,
+            schemes: RSA_PSS_PSS.to_vec(),
+            pss_oid: true,
         }
     }
 
@@ -149,10 +173,16 @@ impl RsaPssSigner {
     ///
     /// # Errors
     ///
-    /// [`Error::Unsupported`] for an empty list or a scheme that is not `rsa_pss_rsae_sha256`, `_sha384` or
-    /// `_sha512`.
+    /// [`Error::Unsupported`] for an empty list or a scheme that is not one of the signer's family:
+    /// `rsa_pss_rsae_sha256`, `_sha384` or `_sha512` from [`Self::new`], `rsa_pss_pss_sha256`, `_sha384` or
+    /// `_sha512` from [`Self::new_pss_pss`].
     pub fn with_schemes(mut self, schemes: &[SignatureScheme]) -> Result<Self> {
-        self.schemes = pick(schemes, &RSA_PSS_RSAE)?;
+        let allowed = if self.pss_oid {
+            &RSA_PSS_PSS
+        } else {
+            &RSA_PSS_RSAE
+        };
+        self.schemes = pick(schemes, allowed)?;
         Ok(self)
     }
 
