@@ -130,8 +130,8 @@ struct Flight {
 pub(crate) enum Rx {
     /// A complete handshake message in order, with the epoch of the record that completed it.
     Handshake { msg: Message, epoch: u64 },
-    /// One application data record.
-    Data { data: Vec<u8> },
+    /// One application data record, with the epoch it was protected in (1 is early data).
+    Data { data: Vec<u8>, epoch: u64 },
     /// An alert record. `protected` is false for a plaintext (unauthenticated) one.
     Alert {
         data: Vec<u8>,
@@ -676,12 +676,17 @@ impl Link {
 
     /// Seals application data in the active epoch as one record in one datagram.
     pub(crate) fn send_app(&mut self, data: &[u8]) -> Result<()> {
+        self.send_app_in(self.active_tx, data)
+    }
+
+    /// Seals application data in `epoch` (1 for early data) as one record in one datagram.
+    pub(crate) fn send_app_in(&mut self, epoch: u64, data: &[u8]) -> Result<()> {
         if data.len() + PROTECTED_OVERHEAD > self.pmtu {
             return Err(Error::TooLong("application data does not fit one datagram"));
         }
         let mut dg = Datagram::new();
         self.tx.write(
-            self.active_tx,
+            epoch,
             ContentType13::ApplicationData,
             data,
             SealOptions::default(),
@@ -749,7 +754,10 @@ impl Link {
                 ContentType13::Ack => self.on_ack(now, &rec)?,
                 ContentType13::ApplicationData => {
                     if rec.protected {
-                        got.items.push(Rx::Data { data: rec.data });
+                        got.items.push(Rx::Data {
+                            data: rec.data,
+                            epoch: rec.epoch,
+                        });
                     }
                 }
                 ContentType13::Alert => {

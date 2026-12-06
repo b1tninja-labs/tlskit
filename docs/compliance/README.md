@@ -42,7 +42,7 @@ documents that update the main one (`U9146-3-4`: RFC 9146 section 3 paragraph 4)
 | File | Rows | ok | partial | open | na | deviation |
 |---|---|---|---|---|---|---|
 | `rfc6347.tsv` (with the updates 7507, 7905, 8996, 9146, 10015) | 97 | 68 | 2 | 6 | 16 | 5 |
-| `rfc9147.tsv` (with RFC 9853) | 171 | 103 | 17 | 38 | 13 | 0 |
+| `rfc9147.tsv` (with RFC 9853) | 173 | 107 | 16 | 38 | 12 | 0 |
 
 ## What the RFC 6347 pass found
 

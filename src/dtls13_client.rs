@@ -34,11 +34,13 @@ use crate::dtls13_flight::{self, Kind, Link, LinkConfig};
 use crate::dtls13_handshake::{
     Conn, DTLS13_VERSION, HT_CERTIFICATE, HT_CERTIFICATE_REQUEST, HT_CERTIFICATE_VERIFY,
     HT_CLIENT_HELLO, HT_ENCRYPTED_EXTENSIONS, HT_FINISHED, HT_SERVER_HELLO, LEGACY_VERSION, Phase,
-    Schedule, TranscriptBuf, alg_of, alpn_list, certificate_body, put_ext, whole,
+    Schedule, TicketCtx, TranscriptBuf, alg_of, alpn_list, certificate_body, put_ext, whole,
 };
 pub use crate::dtls13_handshake::{Event, SessionTicket};
+use crate::dtls13_psk::{ClientPsk, PskOffer};
 use crate::error::{Alert, Error, Result};
 use crate::record::Tls13Suite;
+use crate::resume::{OfferedPsks, Ticket13};
 use crate::tls::{Random, draw, draw_group_secret};
 use crate::tls13::{CipherSuite, Ephemeral, NamedGroup};
 use crate::tls13_keys::{Secret, certificate_verify_content};
@@ -141,6 +143,28 @@ pub struct Client<A: Authenticator> {
     alpn: Option<Vec<u8>>,
     group: Option<NamedGroup>,
     scheme: Option<SignatureScheme>,
+    psk: Option<ClientPsk>,
+    /// A PSK handshake: no Certificate follows the EncryptedExtensions (RFC 9846 appendix F.1).
+    psk_accepted: bool,
+    early: EarlyState,
+    /// What the first PSK allows and how much of it was sent (plaintext octets).
+    early_max: u64,
+    early_sent: u64,
+    /// The server selected the first PSK (early data needs that).
+    psk_first: bool,
+}
+
+/// What became of the early data this client offered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EarlyState {
+    /// Not offered.
+    NotOffered,
+    /// Offered, the server has not answered (data may be sent).
+    Offered,
+    /// The server accepted it.
+    Accepted,
+    /// The server rejected it, or a HelloRetryRequest made it moot: nothing more is sent in epoch 1.
+    Rejected,
 }
 
 impl<A: Authenticator> core::fmt::Debug for Client<A> {
@@ -160,11 +184,26 @@ impl<A: Authenticator> Client<A> {
     ///
     /// `Error::Invalid` for a configuration this engine refuses (no suite, no group, a suite or group it does not
     /// implement, a `pmtu` below [`MIN_PMTU`], zero timer values) or a failing random source.
-    pub fn new(
+    pub fn new(config: Config, rng: Box<dyn Random + Send>, auth: A, now_ms: u64) -> Result<Self> {
+        Self::new_with_psks(config, rng, auth, now_ms, PskOffer::default())
+    }
+
+    /// As [`Client::new`], offering the PSKs of `offer`: a ticket from [`Client::take_tickets`] of an earlier
+    /// association, external PSKs, and (only when `offer.early_data` is set) early data with the first of them (RFC
+    /// 9147 sections 5.6 and 6.1 with RFC 9846 sections 4.3.9 to 4.3.11). A server that declines them runs a full
+    /// handshake and the certificate is judged by the [`Authenticator`] as usual.
+    ///
+    /// # Errors
+    ///
+    /// As [`Client::new`], and `Error::Invalid` for an offer the configuration cannot carry (a ticket for another
+    /// server name, an external PSK whose hash no offered suite has, early data parameters that name an unoffered
+    /// suite).
+    pub fn new_with_psks(
         config: Config,
         mut rng: Box<dyn Random + Send>,
         auth: A,
         now_ms: u64,
+        offer: PskOffer,
     ) -> Result<Self> {
         if config.cipher_suites.is_empty()
             || config.cipher_suites.iter().any(|s| s.hash().is_none())
@@ -188,6 +227,12 @@ impl<A: Authenticator> Client<A> {
         conn.link.ack_without_keys = true;
         conn.link.hellos_expected = true;
         let random: [u8; 32] = draw(rng.as_mut())?;
+        let psk = ClientPsk::new(
+            offer,
+            &config.cipher_suites,
+            config.server_name.as_deref(),
+            now_ms,
+        )?;
         let mut c = Self {
             conn,
             auth,
@@ -211,6 +256,12 @@ impl<A: Authenticator> Client<A> {
             alpn: None,
             group: None,
             scheme: None,
+            psk,
+            psk_accepted: false,
+            early: EarlyState::NotOffered,
+            early_max: 0,
+            early_sent: 0,
+            psk_first: false,
         };
         let first = c.cfg.groups[0].0;
         c.add_share(first)?;
@@ -238,7 +289,25 @@ impl<A: Authenticator> Client<A> {
         Ok(())
     }
 
-    fn client_hello_body(&self, group: u16) -> Result<Vec<u8>> {
+    #[allow(clippy::too_many_lines)] // one ClientHello, field by field
+    fn client_hello_body(&mut self, group: u16) -> Result<(Vec<u8>, Option<OfferedPsks>, bool)> {
+        let retry_hash = if self.hrr_seen {
+            self.conn.suite.map(alg_of)
+        } else {
+            None
+        };
+        let offered = match self.psk.as_mut() {
+            Some(p) => p.offered(retry_hash)?,
+            None => None,
+        };
+        // Early data only in the first ClientHello and only with the first PSK (RFC 9846 section 4.2.10).
+        let early = !self.hrr_seen
+            && offered.is_some()
+            && self
+                .psk
+                .as_ref()
+                .is_some_and(|p| p.first_is_offered() && p.early_candidate().is_some());
+        let modes = self.psk.as_ref().map(ClientPsk::modes);
         let share = self
             .ephemerals
             .iter()
@@ -324,15 +393,42 @@ impl<A: Authenticator> Client<A> {
                     })
                 })?;
             }
+            // RFC 9846 section 4.3.11: pre_shared_key is the last extension.
+            if let Some(modes) = &modes {
+                put_ext(w, ext::PSK_KEY_EXCHANGE_MODES, |w| {
+                    w.bytes(modes);
+                    Ok(())
+                })?;
+            }
+            if early {
+                put_ext(w, ext::EARLY_DATA, |_| Ok(()))?;
+            }
+            if let Some(offer) = &offered {
+                put_ext(w, ext::PRE_SHARED_KEY, |w| {
+                    w.bytes(offer.as_bytes());
+                    Ok(())
+                })?;
+            }
             Ok(())
         })?;
-        Ok(w.into_vec())
+        Ok((w.into_vec(), offered, early))
     }
 
     fn send_client_hello(&mut self, now: u64) -> Result<()> {
+        if let Some(p) = self.psk.as_mut() {
+            p.set_time(now);
+        }
         let group = self.hrr_group.unwrap_or(self.cfg.groups[0].0);
-        let body = self.client_hello_body(group)?;
+        let (mut body, offered, early) = self.client_hello_body(group)?;
+        if let (Some(offer), Some(p)) = (offered, self.psk.as_ref()) {
+            let mut m = whole(HT_CLIENT_HELLO, &body)?;
+            p.finish_binders(&mut m, offer)?;
+            body = m[4..].to_vec();
+        }
         let msg = whole(HT_CLIENT_HELLO, &body)?;
+        if early {
+            self.start_early_data(&msg)?;
+        }
         self.transcript.push(&msg);
         self.sent_groups.push(group);
         self.conn
@@ -566,6 +662,7 @@ impl<A: Authenticator> Client<A> {
         }
     }
 
+    #[allow(clippy::too_many_lines)] // the ServerHello checks, in the order of the RFC
     fn on_server_hello(&mut self, now: u64, body: &[u8], whole_msg: &[u8]) -> Result<()> {
         let illegal = Error::Alert(Alert::IllegalParameter);
         let sh = tls13_msg::parse_server_hello(body)?;
@@ -586,6 +683,7 @@ impl<A: Authenticator> Client<A> {
             .ok_or(illegal)?;
         let hrr = sh.random == HELLO_RETRY_REQUEST_RANDOM;
         let mut versions = false;
+        let mut selected: Option<u16> = None;
         for e in &sh.extensions {
             match e.typ {
                 ext::SUPPORTED_VERSIONS => {
@@ -596,6 +694,10 @@ impl<A: Authenticator> Client<A> {
                 }
                 ext::KEY_SHARE => {}
                 ext::COOKIE if hrr => {}
+                ext::PRE_SHARED_KEY if !hrr => {
+                    let b: [u8; 2] = e.data.try_into().map_err(|_| illegal)?;
+                    selected = Some(u16::from_be_bytes(b));
+                }
                 _ if ext::KNOWN.contains(&e.typ) => return Err(illegal),
                 _ => return Err(Error::Alert(Alert::UnsupportedExtension)),
             }
@@ -614,30 +716,45 @@ impl<A: Authenticator> Client<A> {
         if self.hrr_seen && self.hrr_suite != Some(sh.cipher_suite) {
             return Err(illegal);
         }
-        let share = sh
-            .extensions
-            .iter()
-            .find(|e| e.typ == ext::KEY_SHARE)
-            .ok_or(Error::Alert(Alert::MissingExtension))?;
-        let mut r = crate::wire::Reader::new(share.data);
-        let group = r.u16()?;
-        let key = r.vec16()?.rest();
-        r.finish()?;
-        if self.sent_groups.last() != Some(&group) {
-            return Err(illegal);
-        }
-        let eph = self
-            .ephemerals
-            .iter()
-            .find(|(g, _)| *g == group)
-            .map(|(_, e)| e)
-            .ok_or(illegal)?;
-        let shared = eph.agree(key)?;
         let alg = alg_of(suite);
+        let share = sh.extensions.iter().find(|e| e.typ == ext::KEY_SHARE);
+        // RFC 9846 section 4.3.11: the PSK the server selected (and that it suits the offered modes).
+        let used = match self.psk.as_mut() {
+            Some(p) => p.on_server_hello(selected, alg, share.is_some())?,
+            None if selected.is_some() => return Err(illegal),
+            None => None,
+        };
+        let (shared, group) = match share {
+            Some(share) => {
+                let mut r = crate::wire::Reader::new(share.data);
+                let group = r.u16()?;
+                let key = r.vec16()?.rest();
+                r.finish()?;
+                if self.sent_groups.last() != Some(&group) {
+                    return Err(illegal);
+                }
+                let eph = self
+                    .ephemerals
+                    .iter()
+                    .find(|(g, _)| *g == group)
+                    .map(|(_, e)| e)
+                    .ok_or(illegal)?;
+                (Secret::from_slice(eph.agree(key)?.as_bytes()), Some(group))
+            }
+            // psk_ke: no key exchange, `Hash.length` zero octets in its place (RFC 9846 section 7.1).
+            None if used.is_some() => (Secret::zeros(alg.len()), None),
+            None => return Err(Error::Alert(Alert::MissingExtension)),
+        };
         self.conn.suite = Some(suite);
         self.transcript.set_hash(alg);
         self.transcript.push(whole_msg);
-        let sched = Schedule::new(alg, shared.as_bytes())?;
+        let sched = Schedule::with_psk(
+            alg,
+            used.as_ref().map(|u| u.psk.as_bytes()),
+            shared.as_bytes(),
+        )?;
+        self.psk_accepted = used.is_some();
+        self.psk_first = used.as_ref().is_some_and(|u| u.index == 0);
         let (c_hs, s_hs) = sched.handshake_secrets(&self.transcript.current()?)?;
         self.conn.link.install_tx(2, suite, c_hs.as_bytes())?;
         self.conn.link.install_rx(2, suite, s_hs.as_bytes())?;
@@ -648,7 +765,7 @@ impl<A: Authenticator> Client<A> {
         self.schedule = Some(sched);
         self.c_hs = Some(c_hs);
         self.s_hs = Some(s_hs);
-        self.group = Some(NamedGroup(group));
+        self.group = group.map(NamedGroup);
         self.ephemerals.clear();
         self.st = St::WaitEncryptedExtensions;
         Ok(())
@@ -700,6 +817,14 @@ impl<A: Authenticator> Client<A> {
         let first_hash = self.transcript.hash_of_raw(alg);
         self.transcript
             .restart_with_hrr(alg, &first_hash, whole_msg);
+        if let Some(p) = self.psk.as_mut() {
+            p.set_retry_prefix(&first_hash, whole_msg)?;
+        }
+        // RFC 9846 section 4.2.10: no early data after a HelloRetryRequest; the server ignores what was sent.
+        if self.early == EarlyState::Offered {
+            self.early = EarlyState::Rejected;
+            self.conn.events.push_back(Event::EarlyDataRejected);
+        }
         self.conn.suite = Some(suite);
         self.hrr_seen = true;
         self.hrr_suite = Some(sh.cipher_suite);
@@ -714,7 +839,14 @@ impl<A: Authenticator> Client<A> {
         let mut r = crate::wire::Reader::new(body);
         let exts = tls13_msg::parse_extensions(&mut r)?;
         r.finish()?;
+        let mut early_ext = false;
         for e in &exts {
+            if e.typ == ext::EARLY_DATA {
+                if !e.data.is_empty() {
+                    return Err(Error::Alert(Alert::DecodeError));
+                }
+                early_ext = true;
+            }
             if !ext::IN_ENCRYPTED_EXTENSIONS.contains(&e.typ) {
                 return Err(Error::Alert(if ext::KNOWN.contains(&e.typ) {
                     Alert::IllegalParameter
@@ -732,8 +864,29 @@ impl<A: Authenticator> Client<A> {
                 }
             }
         }
+        match (self.early, early_ext) {
+            (EarlyState::Offered, true) => {
+                // RFC 9846 section 4.2.10: accepted only with the first PSK, which the server must have selected.
+                if !self.psk_accepted || !self.psk_first {
+                    return Err(Error::Alert(Alert::IllegalParameter));
+                }
+                self.early = EarlyState::Accepted;
+                self.conn.events.push_back(Event::EarlyDataAccepted);
+            }
+            (EarlyState::Offered, false) => {
+                self.early = EarlyState::Rejected;
+                self.conn.events.push_back(Event::EarlyDataRejected);
+            }
+            (_, true) => return Err(Error::Alert(Alert::IllegalParameter)),
+            _ => {}
+        }
         self.transcript.push(whole_msg);
-        self.st = St::WaitCertificateOrRequest;
+        // A PSK handshake has no Certificate (RFC 9846 appendix F.1): the server's Finished is next.
+        self.st = if self.psk_accepted {
+            St::WaitFinished
+        } else {
+            St::WaitCertificateOrRequest
+        };
         Ok(())
     }
 
@@ -805,11 +958,77 @@ impl<A: Authenticator> Client<A> {
         let w = whole(HT_FINISHED, &verify)?;
         self.transcript.push(&w);
         flight.push((HT_FINISHED, verify, 2));
+        if let (Some(name), Some(suite)) = (self.cfg.server_name.clone(), self.conn.suite) {
+            let res = sched.resumption_secret(&self.transcript.current()?)?;
+            self.conn.ticket_ctx = Some(TicketCtx {
+                resumption_secret: res,
+                alg: alg_of(suite),
+                suite: suite.code(),
+                server_name: name,
+                alpn: self.alpn.clone(),
+            });
+        }
         self.conn.link.start_flight(Kind::Main, flight, now)?;
         self.conn.link.active_tx = 3;
         self.st = St::Connected;
         self.conn.establish();
         Ok(())
+    }
+
+    fn start_early_data(&mut self, client_hello: &[u8]) -> Result<()> {
+        let p = self.psk.as_ref().ok_or(Error::Invalid("no PSK"))?;
+        let params = p.early_candidate().ok_or(Error::Invalid("no early data"))?;
+        let suite = Tls13Suite::from_code(params.suite).ok_or(Error::Invalid("early suite"))?;
+        let max = u64::from(params.max_early_data_size);
+        let (secret, _) = p.early_secret_of(client_hello)?;
+        self.conn.link.install_tx(1, suite, secret.as_bytes())?;
+        self.early = EarlyState::Offered;
+        self.early_max = max;
+        Ok(())
+    }
+
+    /// What became of the early data this client offered.
+    #[must_use]
+    pub const fn early_data_state(&self) -> EarlyState {
+        self.early
+    }
+
+    /// True when the server accepted a PSK (a resumed or externally keyed handshake: no certificate was used).
+    #[must_use]
+    pub const fn psk_accepted(&self) -> bool {
+        self.psk_accepted
+    }
+
+    /// Sends early data (0-RTT) as one record in epoch 1 (RFC 9147 sections 5.6 and 6.1), while the server has not
+    /// rejected it and the handshake is not complete. The data is not retransmitted (it is application data) and can
+    /// be replayed: use it only for what is safe to be seen twice. EndOfEarlyData does not exist in DTLS 1.3.
+    ///
+    /// # Errors
+    ///
+    /// `Error::Invalid` when early data was not offered or was rejected, or the handshake is over;
+    /// `Error::TooLong` beyond the `max_early_data_size` of the PSK or for data that does not fit one datagram
+    /// (nothing is sent in those cases).
+    pub fn send_early_data(&mut self, data: &[u8]) -> Result<()> {
+        if !matches!(self.early, EarlyState::Offered | EarlyState::Accepted)
+            || self.conn.phase != Phase::Handshaking
+            || self.st == St::Connected
+        {
+            return Err(Error::Invalid("early data is not being offered"));
+        }
+        let total = self.early_sent.saturating_add(data.len() as u64);
+        if total > self.early_max {
+            return Err(Error::TooLong("more early data than the PSK allows"));
+        }
+        self.conn.link.send_app_in(1, data)?;
+        self.early_sent = total;
+        Ok(())
+    }
+
+    /// The tickets received on this association, turned into PSKs under the DTLS 1.3 labels (RFC 9846 section 4.7.1
+    /// with RFC 9147 section 5.9), ready for [`PskOffer::ticket`] of a later association. Needs
+    /// [`Config::server_name`]. At most eight are kept; calling this empties the list.
+    pub fn take_tickets(&mut self) -> Vec<Ticket13> {
+        core::mem::take(&mut self.conn.tickets)
     }
 
     /// Sends application data as one record in one datagram.

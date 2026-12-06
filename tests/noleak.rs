@@ -949,6 +949,18 @@ const INVENTORY: &[(&str, &str, Class, &str)] = &[
     ),
     ("resume.rs", "Ticket12", Class::Secret, "ticket"),
     ("resume.rs", "Ticket13", Class::Secret, "PSK and ticket"),
+    (
+        "dtls13_psk.rs",
+        "PskOffer",
+        Class::Secret,
+        "a ticket and external PSKs",
+    ),
+    (
+        "dtls13_psk.rs",
+        "ServerPsk",
+        Class::Secret,
+        "the ticket key and the external PSK store",
+    ),
     ("rsa.rs", "RsaPrivateKey", Class::Secret, "d"),
     ("rsa.rs", "RsaPublicKey", Class::Public, "n and e"),
     (
@@ -1580,6 +1592,23 @@ fn resumption(cov: &mut Coverage) {
         };
         assert_debug_clean("PskConfig", &pc, &emarks);
         cov.hit("tls13_resume.rs", "PskConfig");
+        // The DTLS 1.3 offer and the server's PSK settings (`dtls13_psk`).
+        let offer = tlskit::dtls13_psk::PskOffer {
+            external: vec![ExternalPsk::new(&ext_id, &ext_secret, KdfHash::Sha256).unwrap()],
+            ..tlskit::dtls13_psk::PskOffer::default()
+        };
+        assert_debug_clean("PskOffer", &offer, &emarks);
+        cov.hit("dtls13_psk.rs", "PskOffer");
+        let mut store = MemoryPskStore::new();
+        store.insert(ExternalPsk::new(&ext_id, &ext_secret, KdfHash::Sha256).unwrap());
+        let sp = tlskit::dtls13_psk::ServerPsk {
+            external: Some(tlskit::tls13_server_resume::ExternalPskConfig::new(
+                Box::new(store),
+            )),
+            ..tlskit::dtls13_psk::ServerPsk::default()
+        };
+        assert_debug_clean("ServerPsk", &sp, &emarks);
+        cov.hit("dtls13_psk.rs", "ServerPsk");
     }
 
     // TLS 1.2 ticket and session.
@@ -2508,6 +2537,18 @@ const WIPES: &[(&str, &str, Wipe)] = &[
         "tls13_resume.rs",
         "PskConfig",
         ViaGeneric("resume.rs", "ExternalPsk"),
+    ),
+    (
+        "dtls13_psk.rs",
+        "PskOffer",
+        ViaGeneric("resume.rs", "Ticket13"),
+    ),
+    (
+        "dtls13_psk.rs",
+        "ServerPsk",
+        No(
+            "the ticket key wipes itself (tls13_server_resume.rs TicketKey) and the store is the caller's",
+        ),
     ),
     (
         "tls13_server_resume.rs",

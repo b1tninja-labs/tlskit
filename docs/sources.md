@@ -476,3 +476,12 @@ RFC 4492 5.1.1 (L625-665, OBSOLETE: named curves 1 to 22 and 0xFF01, 0xFF02; RFC
 schemes 0x081A to 0x081C); RFC 9963 3 (rsa_pkcs1_*_legacy 0x0420, 0x0520, 0x0620, CertificateRequest only); RFC 8998 2 (sm2sig_sm3 0x0708, curveSM2 41, TLS_SM4_GCM_SM3 0x00C6, TLS_SM4_CCM_SM3 0x00C7); RFC 8701 2 (GREASE);
 cipher suites: RFC 5246 A.5 (L4245-4301), RFC 5288 3, RFC 4492 6 (OBSOLETE), RFC 5289 3.1 and 3.2, RFC 7905 2, RFC 9846 B.4 (CCM 0x1304, 0x1305). RFC 8870 7.3 (value 39) was already named. **Not named, because no RFC read defines the
 value:** X25519MLKEM768 (0x11EC) and the other hybrid groups (RFC 9794 gives terminology only), ML-DSA signature schemes, `application_settings`; the IANA registries themselves are not a tool here.
+## DTLS 1.3 PSK, resumption and 0-RTT (branch `dtls13rest`, 2026-12-06; `docs/notes/dtls13-rest.md`)
+
+Through `rfc_info`, `rfc_read`, `rfc_grep`, `rfc_errata`; cite lines are the `RFC a lines b-c` the tool returns. RFC 9147 (PROPOSED STANDARD, 2022-04, current, updated by
+RFC 9853): section 5.1 paragraphs 13 to 15 (RFC 9147 lines 1095-1125, cookie exchange and its skip for PSK), sections 5.2 paragraphs 4 to 8 through 5.6 (lines 1182-1346,
+transcript without DTLS fields, dual-stack MUST, ClientHello and ServerHello, EndOfEarlyData omitted), section 5.7 figures 7 to 10 (lines 1400-1500, the flights of a
+PSK and a zero-RTT handshake), section 5.9 (lines 1732-1740, the `dtls13` prefix), section 6.1 (lines 1853-1966, epoch 1 for early data), section 11 paragraphs 8 to 11
+(lines 2405-2432), the errata (`rfc_errata RFC9147 status=all`, 8107 on ACKs in epoch 1). RFC 9846 (PROPOSED STANDARD, 2026-07, current): section 4.3.10 (lines 2336-2458),
+sections 4.3.11 to 4.3.11.3 (lines 2459-2642), section 4.7.1 paragraph 11 (lines 3284-3296). Not re-read this session: RFC 9846 sections 4.2.9, 8 and appendix F.1
+(the TLS 1.3 engines' reading, `docs/notes/psk-early.md`, is relied on; unverified here). No third-party DTLS 1.3 peer exists (OpenSSL 3.5.6 has none).

@@ -47,6 +47,7 @@ use crate::dtls13_handshake::{
     server_hello_body, server_name_of, u16_list, whole,
 };
 pub use crate::dtls13_handshake::{Event, SessionTicket};
+use crate::dtls13_psk::{self, AcceptInput, ServerPsk};
 use crate::error::{Alert, Error, Result};
 use crate::hmac::Hmac;
 use crate::record::Tls13Suite;
@@ -56,6 +57,7 @@ use crate::tls13::{CipherSuite, Ephemeral, NamedGroup};
 use crate::tls13_keys::certificate_verify_content;
 use crate::tls13_msg::{HELLO_RETRY_REQUEST_RANDOM, ext, find};
 pub use crate::tls13_server::Signer;
+use crate::tls13_server_resume::{Accepted, parse_modes};
 use crate::wire::Writer;
 
 /// The smallest `pmtu` the engines accept.
@@ -176,6 +178,13 @@ pub struct Server<S: Signer> {
     sni: Option<String>,
     group: Option<NamedGroup>,
     alpn: Option<Vec<u8>>,
+    psk: Option<ServerPsk>,
+    /// The key schedule, kept until the client's Finished verified when tickets may follow.
+    schedule: Option<Schedule>,
+    /// What the client's `psk_key_exchange_modes` listed `(psk_ke, psk_dhe_ke)`.
+    psk_modes: Option<(bool, bool)>,
+    psk_used: bool,
+    early_accepted: bool,
 }
 
 impl<S: Signer> core::fmt::Debug for Server<S> {
@@ -243,7 +252,33 @@ impl<S: Signer> Server<S> {
             sni: None,
             group: None,
             alpn: None,
+            psk: None,
+            schedule: None,
+            psk_modes: None,
+            psk_used: false,
+            early_accepted: false,
         })
+    }
+
+    /// Serves PSK handshakes, resumption from the tickets it issues, and (only when `psk.early_data` is set) early
+    /// data (RFC 9147 sections 5.1, 5.6 and 6.1 with RFC 9846 sections 4.3.9 to 4.3.11, 4.7.1 and 8). Without this a
+    /// `pre_shared_key` is ignored and no `NewSessionTicket` is sent.
+    #[must_use]
+    pub fn with_psks(mut self, psk: ServerPsk) -> Self {
+        self.psk = Some(psk);
+        self
+    }
+
+    /// True when the handshake used a PSK (a resumption or an external key) and so no certificate.
+    #[must_use]
+    pub const fn psk_used(&self) -> bool {
+        self.psk_used
+    }
+
+    /// True when this server accepted the client's early data (0-RTT).
+    #[must_use]
+    pub const fn early_data_accepted(&self) -> bool {
+        self.early_accepted
     }
 
     /// Installs a new cookie secret; the one it replaces still verifies cookies already handed out (RFC 9147 section
@@ -571,7 +606,19 @@ impl<S: Signer> Server<S> {
                 // A second ClientHello without the cookie it was sent: not a message of this exchange.
                 return Ok(());
             }
-            if self.cfg.require_cookie || choice.share.is_none() {
+            // RFC 9147 section 5.1 paragraph 14: a ClientHello whose PSK binder verifies may skip the cookie exchange
+            // when the caller allows it, and a `psk_ke` one needs no key share. Looking spends nothing.
+            let peek = if self.psk.is_some()
+                && (self.cfg.require_cookie || choice.share.is_none())
+                && find(&view.extensions, ext::PRE_SHARED_KEY).is_some()
+            {
+                self.peek_psk(now, &view, &ch, alg, choice.share.is_some())?
+            } else {
+                None
+            };
+            let skip = peek.is_some() && self.psk.as_ref().is_some_and(|p| p.skip_cookie_for_psk);
+            let needs_share = !peek.as_ref().is_some_and(|a| a.ke);
+            if (self.cfg.require_cookie && !skip) || (choice.share.is_none() && needs_share) {
                 let group = if choice.share.is_none() {
                     choice.group
                 } else {
@@ -584,6 +631,7 @@ impl<S: Signer> Server<S> {
                     None,
                     (group != 0).then_some(group),
                     Some(&cookie),
+                    None,
                 )?;
                 // Stateless: send it once, keep nothing but the record counter.
                 return self.conn.link.send_oneshot(HT_SERVER_HELLO, 0, &hrr);
@@ -595,7 +643,7 @@ impl<S: Signer> Server<S> {
             self.conn
                 .link
                 .set_amplification_limit(true, self.start_bytes);
-            return self.accept_hello(now, 0, &view, &choice);
+            return self.accept_hello(now, 0, &view, &choice, &ch, &[]);
         };
 
         // A ClientHello with a cookie: the second one of the exchange.
@@ -618,22 +666,80 @@ impl<S: Signer> Server<S> {
             None,
             (group != 0).then_some(group),
             Some(cookie),
+            None,
         )?;
         let hrr_msg = whole(HT_SERVER_HELLO, &hrr)?;
         self.transcript.restart_with_hrr(alg, &first_hash, &hrr_msg);
         self.transcript.push(&ch);
-        self.accept_hello(now, 1, &view, &choice)
+        // The binder transcript of ClientHello2 starts with `message_hash(ClientHello1) || HelloRetryRequest`
+        // (RFC 9846 section 4.3.11.2).
+        let mut prefix = alloc::vec![
+            crate::tls13_msg::ht::MESSAGE_HASH,
+            0,
+            0,
+            u8::try_from(first_hash.len()).unwrap_or(u8::MAX)
+        ];
+        prefix.extend_from_slice(&first_hash);
+        prefix.extend_from_slice(&hrr_msg);
+        self.accept_hello(now, 1, &view, &choice, &ch, &prefix)
+    }
+
+    /// Looks at the PSK offer of a ClientHello without spending a ticket or recording anything.
+    fn peek_psk(
+        &mut self,
+        now: u64,
+        view: &crate::dtls13_handshake::ClientHelloView<'_>,
+        ch: &[u8],
+        alg: crate::tls13_keys::HashAlg,
+        dhe_ok: bool,
+    ) -> Result<Option<Accepted>> {
+        let Some(p) = self.psk.as_mut() else {
+            return Ok(None);
+        };
+        p.set_time(now);
+        p.accept(&AcceptInput {
+            raw: ch,
+            extensions: &view.extensions,
+            alg,
+            prefix: &[],
+            dhe_ok,
+            commit: false,
+        })
     }
 
     /// The ClientHello is accepted: the server's first flight.
+    #[allow(clippy::too_many_lines)] // the server's whole first flight, in order
     fn accept_hello(
         &mut self,
         now: u64,
         ch_seq: u16,
         view: &crate::dtls13_handshake::ClientHelloView<'_>,
         choice: &Choice<'_>,
+        ch: &[u8],
+        prefix: &[u8],
     ) -> Result<()> {
-        let share = choice.share.ok_or(Error::Alert(Alert::IllegalParameter))?;
+        let alg = alg_of(choice.suite);
+        let accepted = match self.psk.as_mut() {
+            Some(p) => {
+                p.set_time(now);
+                p.accept(&AcceptInput {
+                    raw: ch,
+                    extensions: &view.extensions,
+                    alg,
+                    prefix,
+                    dhe_ok: choice.share.is_some(),
+                    commit: true,
+                })?
+            }
+            None => None,
+        };
+        self.psk_modes =
+            find(&view.extensions, ext::PSK_KEY_EXCHANGE_MODES).and_then(|m| parse_modes(m).ok());
+        let share = match (&accepted, choice.share) {
+            (Some(a), _) if a.ke => None,
+            (_, Some(s)) => Some(s),
+            _ => return Err(Error::Alert(Alert::IllegalParameter)),
+        };
         if let Some(n) = find(&view.extensions, ext::SERVER_NAME) {
             if let Some(name) = server_name_of(n)? {
                 self.sni = core::str::from_utf8(name).ok().map(String::from);
@@ -645,35 +751,68 @@ impl<S: Signer> Server<S> {
         self.conn.link.skip_receive_to(ch_seq + 1)?;
         self.conn.link.set_next_message_seq(ch_seq);
 
-        let eph = match draw_group_secret(self.rng.as_mut(), choice.group)? {
-            GroupSecret::X25519(s) => {
-                Ephemeral::X25519(crate::x25519::SecretKey::from_random_octets(s))
-            }
-            GroupSecret::P256(s) => {
-                Ephemeral::P256(crate::p256::SecretKey::from_random_octets(&s)?)
-            }
-            GroupSecret::P384(s) => {
-                Ephemeral::P384(crate::p384::SecretKey::from_random_octets(&s)?)
-            }
-            _ => return Err(Error::Alert(Alert::InternalError)),
+        let (shared, key_share) = if let Some(share) = share {
+            let eph = match draw_group_secret(self.rng.as_mut(), choice.group)? {
+                GroupSecret::X25519(s) => {
+                    Ephemeral::X25519(crate::x25519::SecretKey::from_random_octets(s))
+                }
+                GroupSecret::P256(s) => {
+                    Ephemeral::P256(crate::p256::SecretKey::from_random_octets(&s)?)
+                }
+                GroupSecret::P384(s) => {
+                    Ephemeral::P384(crate::p384::SecretKey::from_random_octets(&s)?)
+                }
+                _ => return Err(Error::Alert(Alert::InternalError)),
+            };
+            let s = crate::tls13_keys::Secret::from_slice(eph.agree(share)?.as_bytes());
+            (s, Some((choice.group, eph.public())))
+        } else {
+            // psk_ke: `Hash.length` zero octets in place of the (EC)DHE output (RFC 9846 section 7.1).
+            (crate::tls13_keys::Secret::zeros(alg.len()), None)
         };
-        let shared = eph.agree(share)?;
+        // 0-RTT (RFC 9147 section 5.6): decided with the replay defence asked last; never after a retry.
+        let early_limit = match (self.psk.as_mut(), accepted.as_ref()) {
+            (Some(p), Some(a)) => p.early_decision(
+                find(&view.extensions, ext::EARLY_DATA).is_some(),
+                ch_seq != 0,
+                a,
+                CipherSuite(suite.code()),
+                choice.alpn.as_deref(),
+                now,
+            ),
+            _ => None,
+        };
         let random: [u8; 32] = draw(self.rng.as_mut())?;
         let sh_body = server_hello_body(
             &random,
             suite.code(),
-            Some((choice.group, &eph.public())),
+            key_share.as_ref().map(|(g, k)| (*g, k.as_slice())),
             None,
             None,
+            accepted.as_ref().map(|a| a.index),
         )?;
         let sh = whole(HT_SERVER_HELLO, &sh_body)?;
         self.transcript.push(&sh);
-        let mut sched = Schedule::new(alg, shared.as_bytes())?;
+        let mut sched = Schedule::with_psk(
+            alg,
+            accepted.as_ref().map(|a| a.psk.as_bytes()),
+            shared.as_bytes(),
+        )?;
         let (c_hs, s_hs) = sched.handshake_secrets(&self.transcript.current()?)?;
+        if let (Some(limit), Some(a)) = (early_limit, accepted.as_ref()) {
+            // Epoch 1 receive keys, installed before epochs 2 and 3 (they only increase).
+            let secret = dtls13_psk::early_traffic_secret(alg, a.psk.as_bytes(), ch)?;
+            self.conn.link.install_rx(1, suite, secret.as_bytes())?;
+            self.conn.early_budget = Some((0, u64::from(limit)));
+            self.early_accepted = true;
+        }
 
         let mut messages: Vec<(u8, Vec<u8>, u64)> = alloc::vec![(HT_SERVER_HELLO, sh_body, 0)];
         let mut ee = Writer::new();
         ee.vec16(|w| {
+            if self.early_accepted {
+                put_ext(w, ext::EARLY_DATA, |_| Ok(()))?;
+            }
             if let Some(p) = &choice.alpn {
                 put_ext(w, ext::ALPN, |w| {
                     w.vec16(|w| {
@@ -692,23 +831,26 @@ impl<S: Signer> Server<S> {
             Ok(())
         };
         push(&mut self.transcript, HT_ENCRYPTED_EXTENSIONS, ee.into_vec())?;
-        push(
-            &mut self.transcript,
-            HT_CERTIFICATE,
-            certificate_body(&[], &self.cfg.certificate_chain)?,
-        )?;
-        let content = certificate_verify_content(true, &self.transcript.current()?);
-        let sig = self
-            .signer
-            .sign(&content)
-            .map_err(|_| Error::Alert(Alert::InternalError))?;
-        let mut cv = Writer::new();
-        cv.u16(self.signer.scheme().0);
-        cv.vec16(|w| {
-            w.bytes(&sig);
-            Ok(())
-        })?;
-        push(&mut self.transcript, HT_CERTIFICATE_VERIFY, cv.into_vec())?;
+        // A PSK handshake has no Certificate or CertificateVerify (RFC 9846 appendix F.1).
+        if accepted.is_none() {
+            push(
+                &mut self.transcript,
+                HT_CERTIFICATE,
+                certificate_body(&[], &self.cfg.certificate_chain)?,
+            )?;
+            let content = certificate_verify_content(true, &self.transcript.current()?);
+            let sig = self
+                .signer
+                .sign(&content)
+                .map_err(|_| Error::Alert(Alert::InternalError))?;
+            let mut cv = Writer::new();
+            cv.u16(self.signer.scheme().0);
+            cv.vec16(|w| {
+                w.bytes(&sig);
+                Ok(())
+            })?;
+            push(&mut self.transcript, HT_CERTIFICATE_VERIFY, cv.into_vec())?;
+        }
         let verify = sched.finished(s_hs.as_bytes(), &self.transcript.current()?)?;
         push(&mut self.transcript, HT_FINISHED, verify)?;
         let th = self.transcript.current()?;
@@ -720,8 +862,12 @@ impl<S: Signer> Server<S> {
         self.conn.install_application(s_ap, c_ap)?;
         self.conn.link.active_tx = 2;
         self.conn.link.start_flight(Kind::Main, messages, now)?;
-        self.group = Some(NamedGroup(choice.group));
+        self.group = key_share.is_some().then_some(NamedGroup(choice.group));
         self.alpn.clone_from(&choice.alpn);
+        self.psk_used = accepted.is_some();
+        if self.psk.as_ref().is_some_and(|p| p.resumption.is_some()) {
+            self.schedule = Some(sched);
+        }
         self.st = St::WaitFinished;
         Ok(())
     }
@@ -768,6 +914,21 @@ impl<S: Signer> Server<S> {
         if !ct::eq(&self.expected_finished, &msg.body) {
             return Err(Error::Alert(Alert::DecryptError));
         }
+        // Tickets (RFC 9846 section 4.7.1): the resumption secret covers `ClientHello..client Finished`.
+        let mut tickets = Vec::new();
+        if let (Some(mut sched), Some(p), Some(suite)) =
+            (self.schedule.take(), self.psk.as_mut(), self.conn.suite)
+        {
+            self.transcript.push(&whole(HT_FINISHED, &msg.body)?);
+            let res = sched.resumption_secret(&self.transcript.current()?)?;
+            tickets = p.tickets(
+                res.as_bytes(),
+                alg_of(suite),
+                CipherSuite(suite.code()),
+                self.alpn.as_deref(),
+                self.psk_modes,
+            )?;
+        }
         // The client's flight answers ours: the implicit acknowledgement (RFC 9147 section 7.2).
         self.conn.link.implicit_ack_main(now);
         self.conn.link.set_amplification_limit(false, 0);
@@ -778,6 +939,14 @@ impl<S: Signer> Server<S> {
         self.hold_until = Some(now.saturating_add(self.cfg.timer.hold_ms));
         self.expected_finished.clear();
         self.st = St::Established;
+        for body in tickets {
+            let epoch = self.conn.link.active_tx;
+            self.conn.link.start_flight(
+                Kind::Ticket,
+                alloc::vec![(HT_NEW_SESSION_TICKET, body, epoch)],
+                now,
+            )?;
+        }
         Ok(())
     }
 

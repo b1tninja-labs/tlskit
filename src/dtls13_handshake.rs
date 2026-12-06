@@ -18,6 +18,7 @@ use crate::dtls13_flight::{Kind, Link, Rx};
 use crate::error::{Alert, Error, Result};
 use crate::hkdf::{DTLS13_PREFIX, expand_label_with_prefix};
 use crate::record::Tls13Suite;
+use crate::resume::Ticket13;
 use crate::sha2::{Sha256, Sha384};
 use crate::tls13_keys::{HashAlg, Secret};
 use crate::tls13_msg::{self, Extension, ext, frame};
@@ -77,7 +78,7 @@ pub(crate) fn expand(
 }
 
 /// `Derive-Secret(secret, label, Messages)` from the transcript hash.
-fn derive(alg: HashAlg, secret: &[u8], label: &[u8], th: &[u8]) -> Result<Secret> {
+pub(crate) fn derive(alg: HashAlg, secret: &[u8], label: &[u8], th: &[u8]) -> Result<Secret> {
     expand(alg, secret, label, th, alg.len())
 }
 
@@ -89,10 +90,11 @@ pub(crate) struct Schedule {
 }
 
 impl Schedule {
-    /// Early secret, `derived`, and the handshake secret from the (EC)DHE output.
-    pub(crate) fn new(alg: HashAlg, ecdhe: &[u8]) -> Result<Self> {
+    /// Early secret (from the PSK, or `Hash.length` zero octets without one: RFC 9846 section 7.1), `derived`, and the
+    /// handshake secret from the (EC)DHE output; with `psk_ke` the caller passes `Hash.length` zero octets as `ecdhe`.
+    pub(crate) fn with_psk(alg: HashAlg, psk: Option<&[u8]>, ecdhe: &[u8]) -> Result<Self> {
         let zeros = Secret::zeros(alg.len());
-        let early = alg.extract(zeros.as_bytes(), zeros.as_bytes());
+        let early = alg.extract(zeros.as_bytes(), psk.unwrap_or(zeros.as_bytes()));
         let derived = derive(alg, early.as_bytes(), b"derived", &alg.digest(b""))?;
         let handshake = alg.extract(derived.as_bytes(), ecdhe);
         Ok(Self {
@@ -113,6 +115,15 @@ impl Schedule {
     /// `client_application_traffic_secret_0` and `server_application_traffic_secret_0` over
     /// `ClientHello..server Finished`.
     pub(crate) fn application_secrets(&mut self, th: &[u8]) -> Result<(Secret, Secret)> {
+        self.ensure_master()?;
+        let m = self.master.as_ref().ok_or(Error::Invalid("schedule"))?;
+        Ok((
+            derive(self.alg, m.as_bytes(), b"c ap traffic", th)?,
+            derive(self.alg, m.as_bytes(), b"s ap traffic", th)?,
+        ))
+    }
+
+    fn ensure_master(&mut self) -> Result<()> {
         if self.master.is_none() {
             let derived = derive(
                 self.alg,
@@ -123,11 +134,14 @@ impl Schedule {
             let zeros = Secret::zeros(self.alg.len());
             self.master = Some(self.alg.extract(derived.as_bytes(), zeros.as_bytes()));
         }
+        Ok(())
+    }
+
+    /// `resumption_secret` over `ClientHello..client Finished` (RFC 9846 section 7.1).
+    pub(crate) fn resumption_secret(&mut self, th: &[u8]) -> Result<Secret> {
+        self.ensure_master()?;
         let m = self.master.as_ref().ok_or(Error::Invalid("schedule"))?;
-        Ok((
-            derive(self.alg, m.as_bytes(), b"c ap traffic", th)?,
-            derive(self.alg, m.as_bytes(), b"s ap traffic", th)?,
-        ))
+        derive(self.alg, m.as_bytes(), b"res master", th)
     }
 
     /// `verify_data` of a Finished (RFC 9846 section 4.5.3) with the DTLS prefix on `finished_key`.
@@ -235,6 +249,15 @@ pub enum Event {
     HandshakeComplete,
     /// One application data record from the peer.
     ApplicationData(Vec<u8>),
+    /// One 0-RTT application data record (epoch 1) the server accepted: it can be replayed by an attacker unless the
+    /// replay defence of [`crate::dtls13_psk::ServerPsk::early_data`] holds, and it arrives before the handshake is
+    /// complete (RFC 9147 section 5.6, RFC 9846 section 8 and appendix F.5).
+    EarlyData(Vec<u8>),
+    /// The client offered early data and the server accepted it (the `early_data` extension in EncryptedExtensions).
+    EarlyDataAccepted,
+    /// The client offered early data and it was not accepted: the server rejected it, or a HelloRetryRequest made it
+    /// moot (RFC 9846 section 4.2.10). What it sent in epoch 1 must be sent again if it still matters.
+    EarlyDataRejected,
     /// The peer sent a `NewSessionTicket` (acknowledged).
     NewSessionTicket(SessionTicket),
     /// A `KeyUpdate` of ours was acknowledged and we now send in `send_epoch` (RFC 9147 section 8).
@@ -254,6 +277,9 @@ impl core::fmt::Debug for Event {
         match self {
             Self::HandshakeComplete => f.write_str("HandshakeComplete"),
             Self::ApplicationData(d) => write!(f, "ApplicationData({} octets)", d.len()),
+            Self::EarlyData(d) => write!(f, "EarlyData({} octets)", d.len()),
+            Self::EarlyDataAccepted => f.write_str("EarlyDataAccepted"),
+            Self::EarlyDataRejected => f.write_str("EarlyDataRejected"),
             Self::NewSessionTicket(t) => f.debug_tuple("NewSessionTicket").field(t).finish(),
             Self::KeyUpdated { send_epoch } => f
                 .debug_struct("KeyUpdated")
@@ -411,6 +437,7 @@ pub(crate) fn server_hello_body(
     share: Option<(u16, &[u8])>,
     hrr_group: Option<u16>,
     cookie: Option<&[u8]>,
+    psk: Option<u16>,
 ) -> Result<Vec<u8>> {
     let mut w = Writer::new();
     w.u16(LEGACY_VERSION);
@@ -444,6 +471,12 @@ pub(crate) fn server_hello_body(
                     w.bytes(c);
                     Ok(())
                 })
+            })?;
+        }
+        if let Some(i) = psk {
+            put_ext(w, ext::PRE_SHARED_KEY, |w| {
+                w.u16(i);
+                Ok(())
             })?;
         }
         Ok(())
@@ -524,7 +557,25 @@ pub(crate) struct Conn {
     /// The fatal alert this side sent when it failed, repeated when the offending record arrives again.
     failed: Option<Alert>,
     repeats: u8,
+    /// A client that keeps the tickets it receives (RFC 9846 section 4.7.1): what a ticket needs to become a PSK.
+    pub(crate) ticket_ctx: Option<TicketCtx>,
+    /// The tickets kept (at most [`MAX_KEPT_TICKETS`]).
+    pub(crate) tickets: Vec<Ticket13>,
+    /// A server that accepted early data: `(octets received, octets allowed)`.
+    pub(crate) early_budget: Option<(u64, u64)>,
 }
+
+/// What turns a received `NewSessionTicket` into a [`Ticket13`].
+pub(crate) struct TicketCtx {
+    pub(crate) resumption_secret: Secret,
+    pub(crate) alg: HashAlg,
+    pub(crate) suite: u16,
+    pub(crate) server_name: alloc::string::String,
+    pub(crate) alpn: Option<Vec<u8>>,
+}
+
+/// How many received tickets one association keeps.
+const MAX_KEPT_TICKETS: usize = 8;
 
 /// How many times a fatal alert is sent again when a datagram arrives after the association failed (RFC 9147 section
 /// 5.10 paragraph 1: a new alert for a repeated offending record, and an end to a peer that persists).
@@ -554,6 +605,9 @@ impl Conn {
             main_done: false,
             failed: None,
             repeats: MAX_ALERT_REPEATS,
+            ticket_ctx: None,
+            tickets: Vec::new(),
+            early_budget: None,
         }
     }
 
@@ -680,7 +734,19 @@ impl Conn {
     /// the handshake is still running.
     pub(crate) fn dispatch(&mut self, now: u64, item: Rx) -> Result<Option<(Message, u64)>> {
         match item {
-            Rx::Data { data } => {
+            Rx::Data { data, epoch } => {
+                if epoch == 1 {
+                    // 0-RTT (RFC 9147 section 6.1): only a server that accepted early data has epoch 1 keys.
+                    if let Some((got, max)) = self.early_budget.as_mut() {
+                        *got += data.len() as u64;
+                        if *got > *max {
+                            // RFC 9846 section 4.7.1: more than `max_early_data_size` is unexpected_message.
+                            return Err(Error::Alert(Alert::UnexpectedMessage));
+                        }
+                        self.events.push_back(Event::EarlyData(data));
+                    }
+                    return Ok(None);
+                }
                 match self.phase {
                     Phase::Established => self.events.push_back(Event::ApplicationData(data)),
                     Phase::Handshaking => self.hold_early(data),
@@ -804,6 +870,7 @@ impl Conn {
                 let age_add = r.u32()?;
                 let nonce = r.vec8()?.rest().to_vec();
                 let ticket = r.vec16()?.rest().to_vec();
+                self.keep_ticket(now, &msg.body)?;
                 self.events
                     .push_back(Event::NewSessionTicket(SessionTicket {
                         lifetime,
@@ -815,6 +882,40 @@ impl Conn {
             }
             _ => Err(Error::Alert(Alert::UnexpectedMessage)),
         }
+    }
+
+    /// Turns a received `NewSessionTicket` into a resumable ticket when the caller asked to keep them.
+    fn keep_ticket(&mut self, now: u64, body: &[u8]) -> Result<()> {
+        let Some(ctx) = &self.ticket_ctx else {
+            return Ok(());
+        };
+        let (nst, max_early) = crate::resume::NewSessionTicket::decode_with_early_data(body)?;
+        if nst.lifetime == 0 {
+            return Ok(());
+        }
+        let psk = crate::dtls13_psk::resumption_psk(
+            ctx.alg,
+            ctx.resumption_secret.as_bytes(),
+            &nst.nonce,
+        )?;
+        let mut t = Ticket13::from_parts(
+            &nst.ticket,
+            psk.as_bytes(),
+            nst.lifetime,
+            nst.age_add,
+            now,
+            ctx.suite,
+            crate::dtls13_psk::kdf(ctx.alg),
+            &ctx.server_name,
+        )?;
+        if let Some(max) = max_early {
+            t = t.with_early_data(max, ctx.alpn.clone());
+        }
+        if self.tickets.len() >= MAX_KEPT_TICKETS {
+            self.tickets.remove(0);
+        }
+        self.tickets.push(t);
+        Ok(())
     }
 
     pub(crate) fn send_application_data(&mut self, now: u64, data: &[u8]) -> Result<()> {

@@ -540,6 +540,7 @@ see a new `==` on a secret in an `engine` file.
 | `src/dtls13_flight.rs` | engine | - | 0 |
 | `src/dtls13_handshake.rs` | engine | - | 0 |
 | `src/dtls13_keys.rs` | secret | 14 | 0 |
+| `src/dtls13_psk.rs` | engine | - | 1 |
 | `src/dtls13_server.rs` | engine | - | 2 |
 | `src/dtls_cookie.rs` | engine | - | 1 |
 | `src/dtls_server.rs` | engine | - | 0 |
@@ -655,6 +656,9 @@ Read against the questions below when `dtls13` and `dtls13_keys` were added:
   (wiped on drop) fed to HKDF and HMAC; no branch is taken on one except the two `ct::eq` calls on public-by-construction comparisons of MACs (the client's check of the server
   Finished, the server's check of the client Finished and the cookie tag, all constant time). The cookie MAC is compared for every key and bucket and the results are ORed. The flight
   layer branches on public header fields, message sequence numbers and record numbers only.
+* `dtls13_psk.rs` (`engine`, one `ct::eq`; 2026-12-06, `docs/notes/dtls13-rest.md`): the PSKs, the binder keys and the early traffic secret are `Secret` values or `resume::Secret`s
+  (wiped on drop) fed to HKDF and HMAC. The one comparison of a secret-derived value is the PSK binder (`ct::eq` over the one selected identity, then `decrypt_error`); the
+  identities are public labels and the loops over them branch on them. The ticket plaintext, which holds the PSK, is opened and wiped by `tls13_server_resume`.
 * `dtls13.rs` (`engine`, no `ct::eq`): the framing branches on public header fields; the AEAD tag comparison is the one of `gcm` and `chacha`; the mask is applied by a zipped XOR. The
   reconstruction of the sequence number works on the decrypted (public after unmasking) low bits and the highest authenticated number. Where the receiver answers is public by
   design: a record that fails deprotection is discarded and counted, and the reason is the same for every cause of an authentication failure. The replay check follows the AEAD, as RFC 9147 section 4.5.1 says,
