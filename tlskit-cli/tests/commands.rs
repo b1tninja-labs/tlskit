@@ -1515,6 +1515,73 @@ fn listen_serves_secp521r1_and_the_ffdhe_groups_only_when_asked() {
     assert!(r.stderr.contains("finite-field"), "{}", r.stderr);
 }
 
+#[test]
+fn listen_serves_the_ml_kem_groups_only_when_asked_and_only_in_tls13() {
+    // Pure groups (draft-ietf-tls-mlkem, a work in progress) and the hybrids of RFC 10024, named in lower case on the
+    // command line and in the IANA spelling in the report.
+    for (flag, name) in [
+        ("mlkem512", "MLKEM512"),
+        ("mlkem1024", "MLKEM1024"),
+        ("x25519mlkem768", "X25519MLKEM768"),
+        ("secp256r1mlkem768", "SecP256r1MLKEM768"),
+        ("secp384r1mlkem1024", "SecP384r1MLKEM1024"),
+    ] {
+        let l = Listener::p256(&["--groups", &format!("{flag},x25519")]);
+        let r = connect(&l, &["--groups", flag, "--send", "kem"], b"");
+        assert_eq!(r.code, 0, "{flag}: {}", r.stderr);
+        assert_eq!(r.stdout, "kem");
+        assert!(
+            r.stderr.contains(&format!("group        {name}")),
+            "{flag}: {}",
+            r.stderr
+        );
+    }
+    // A client that sends a share for x25519 only is sent a HelloRetryRequest for the listener's one group.
+    let l = Listener::p256(&["--groups", "mlkem768"]);
+    let r = connect(&l, &["--groups", "x25519,mlkem768", "--send", "hrr"], b"");
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert!(r.stderr.contains("group        MLKEM768"), "{}", r.stderr);
+    // The defaults are unchanged: a default listener does not serve them.
+    let l = Listener::p256(&[]);
+    for group in ["mlkem1024", "x25519mlkem768"] {
+        let r = connect(&l, &["--groups", group, "--send", "x"], b"");
+        assert_ne!(r.code, 0, "{group}: {}", r.stderr);
+    }
+    // TLS 1.3 only: a usage error when the ceiling is TLS 1.2.
+    let cert = data("p256.crt.pem");
+    let key = data("p256.pk8.pem");
+    let r = run(
+        &[
+            "listen",
+            "0",
+            "--cert",
+            &cert,
+            "--key",
+            &key,
+            "--max-version",
+            "1.2",
+            "--groups",
+            "mlkem1024",
+        ],
+        None,
+    );
+    assert_eq!(r.code, 2, "{}", r.stderr);
+    let r = run(
+        &[
+            "listen",
+            "0",
+            "--cert",
+            &cert,
+            "--key",
+            &key,
+            "--groups",
+            "mlkem2048",
+        ],
+        None,
+    );
+    assert_eq!(r.code, 2, "{}", r.stderr);
+}
+
 /// `connect --ocsp` and `listen --ocsp-file` (RFC 6066 section 8): the stapled response of the listener reaches the
 /// client in TLS 1.2 (a `CertificateStatus` message) and in TLS 1.3 (the certificate entry); a client that did not ask
 /// gets none. Against OpenSSL 3.5.6 `s_server -status_file` and `s_client -status` in `docs/notes/interop.md`.
@@ -1614,7 +1681,8 @@ fn probe_reports_p521_and_pss_pss_schemes_and_certificate_status() {
         .iter()
         .filter(|j| j.get("event").and_then(|e| e.str()) == Some("probe"))
         .count();
-    assert_eq!(attempts, 47, "one line per candidate, bounded");
+    // 47 before the six ML-KEM groups were added to the TLS 1.3 group candidates.
+    assert_eq!(attempts, 53, "one line per candidate, bounded");
     for v in ["TLS 1.3", "TLS 1.2"] {
         assert_eq!(
             probed(&lines, "sigalg", "ecdsa_secp521r1_sha512", v)

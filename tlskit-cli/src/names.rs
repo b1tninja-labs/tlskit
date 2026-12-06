@@ -215,19 +215,27 @@ pub fn group(g: u16) -> String {
         0x0102 => "ffdhe4096",
         0x0103 => "ffdhe6144",
         0x0104 => "ffdhe8192",
+        // draft-ietf-tls-mlkem-11 (an Internet-Draft) and RFC 10024; the names of the IANA registry.
+        0x0200 => "MLKEM512",
+        0x0201 => "MLKEM768",
+        0x0202 => "MLKEM1024",
+        0x11eb => "SecP256r1MLKEM768",
+        0x11ec => "X25519MLKEM768",
+        0x11ed => "SecP384r1MLKEM1024",
         _ => return format!("unknown_group(0x{g:04x})"),
     };
     n.to_owned()
 }
 
-/// The group named on the command line, or `None`.
+/// The group named on the command line (case does not matter), or `None`.
 #[must_use]
 pub fn group_from_name(n: &str) -> Option<u16> {
     [
-        0x0017, 0x0018, 0x0019, 0x001d, 0x001e, 0x0100, 0x0101, 0x0102, 0x0103, 0x0104,
+        0x0017, 0x0018, 0x0019, 0x001d, 0x001e, 0x0100, 0x0101, 0x0102, 0x0103, 0x0104, 0x0200,
+        0x0201, 0x0202, 0x11eb, 0x11ec, 0x11ed,
     ]
     .into_iter()
-    .find(|g| group(*g) == n)
+    .find(|g| group(*g).eq_ignore_ascii_case(n))
 }
 
 /// `SignatureScheme` (RFC 9846 B.3.1.3).
