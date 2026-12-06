@@ -183,3 +183,21 @@ The scalar, point, moduli, SHA-256 fingerprint and SPKI pin constants in `tlskit
 ## SHA-3 and SHAKE (`tests/data/sha3_oracle.txt`, branch `sha3`, 2026-12-06; Python hashlib, oracle)
 
 Produced once with Python 3.14.3 `hashlib.sha3_224/256/384/512` and `shake_128/256` (OpenSSL-backed), by a generator script kept outside the repository (the file's header lines name the formats). Input of length n is byte i = (7i + 3) mod 256 (as for MD5), except the ASCII message "abc" and the empty message. Contents: digests of every SHA-3 hash at 0, 1, 2, 3, 7, 8, 9, rate-1, rate, rate+1, 2 rate-1, 2 rate, 2 rate+1, 3 rate, 300, 1000, 4096 and 100000 octets; for each of the six functions the SHA-256 of the concatenated outputs for every input length 0..=300 (SHAKE with 200 output octets, which crosses the SHAKE128 rate); SHA-256 of SHAKE outputs of 1, 32, rate-1, rate, rate+1, 2 rate and 10000 octets for inputs at the rate boundaries and 5000 octets; the 64-octet SHAKE output for the empty message and "abc" in full. The sweeps are checked with this crate's `sha2`. FIPS 202 prints no vectors and the NIST example files are not in the corpus; Wycheproof has no SHA-3 files.
+
+## ML-DSA (`tests/data/acvp/`, `tests/data/wycheproof_mldsa/`, a one-time OpenSSL differential; branch `mldsa`, 2026-12-06)
+
+FIPS 204 prints no example, so the evidence is three outside sources. None of them is run at test time.
+
+* **NIST ACVP**, `usnistgov/ACVP-Server`, commit `c719d09ba78c58c8a2083f0967c23fafb2e088bc`, downloaded with `curl` from `raw.githubusercontent.com` on 2026-12-06 into the empty directory
+  `D:\temp\claude\wt13\mldsa-acvp` (outside the repository). The URL pattern, the SHA-256 of each of the eight files downloaded and the licence notice are in `tests/data/acvp/README.md`
+  and `tests/data/acvp/LICENSE-NIST-ACVP-Server.txt`. Sets: `ML-DSA-keyGen-FIPS204` (75 tests), `ML-DSA-sigGen-FIPS204` (360), `ML-DSA-sigGen-FIPS204-tr1` (720), `ML-DSA-sigVer-FIPS204` (180).
+  Checked in: a subset of 312 tests (script `subset_acvp.py` outside the repository; the schema and every value are unchanged). **The whole set was run once** with
+  `TLSKIT_ACVP_FULL=D:/temp/claude/wt13/mldsa-acvp cargo test --release --test mldsa acvp`: 4 tests, all 1335 vectors, 0 failures (0.6 s).
+* **Project Wycheproof**, `C2SP/wycheproof` commit `c0cfeee0654850a5f407628a00381e6e685227cd` (the pinned checkout `D:\reference\c2sp\wycheproof`, which has the nine `mldsa_*` files; no newer commit was fetched):
+  a subset in `tests/data/wycheproof_mldsa/` (script `subset_wycheproof_mldsa.py`, outside the repository). **The whole files were run once** with
+  `TLSKIT_WYCHEPROOF_FULL=D:/reference/c2sp/wycheproof/testvectors_v1 cargo test --release --test mldsa wycheproof`: 2 tests, all 1131 cases of the nine files, 0 failures. (Case counts per file are in
+  `tests/data/wycheproof_mldsa/README.md`; their total is 180 + 210 + 241 verification and 86 + 105 + 96 seed and 73 + 78 + 69 expanded-key signing cases.)
+* **OpenSSL 3.5.6** (7 Apr 2026, Git's build, `openssl list -public-key-algorithms` shows ML-DSA-44, -65, -87), run once on 2026-12-06 in `D:\temp\claude\wt13\mldsa-interop` (outside the repository), in both directions:
+  see `docs/notes/interop.md` (section "ML-DSA, one-time differential against OpenSSL"). Nothing from that run is checked in; the harness is the test
+  `mldsa::openssl_agrees_on_keys_and_signatures_in_both_directions`, a no-op unless `TLSKIT_MLDSA_INTEROP_DIR` names the directory the script of `docs/notes/interop.md` fills.
+* The two Python scripts that subset the vector files, and the shell script of the OpenSSL run, are tools, not oracles: no expected value was computed by Python.

@@ -8,17 +8,26 @@
 //! of a Wycheproof checkout, to run every vector (`docs/notes/oracles.md`).
 #![allow(clippy::pedantic, clippy::too_many_lines)]
 
-mod common;
 mod json_support;
 
-use common::hex;
 use json_support::{Json, parse_file, unhex};
 use std::collections::BTreeMap;
-use tlskit::error::Error;
+use tlskit::auth::SignatureScheme;
+use tlskit::error::{Alert, Error};
 use tlskit::mldsa::{
     MAX_SIGN_ATTEMPTS, MlDsaKey, ParameterSet, PreHash, PublicKey, compute_mu, compute_mu_prehash,
     verify,
 };
+use tlskit::sigverify::{self, ProtocolVersion, PublicKeyMaterial};
+
+/// Lower-case hex.
+fn hex(b: &[u8]) -> String {
+    use std::fmt::Write;
+    b.iter().fold(String::new(), |mut s, x| {
+        write!(s, "{x:02x}").unwrap();
+        s
+    })
+}
 
 fn set_of(name: &str) -> ParameterSet {
     match name {
@@ -797,6 +806,60 @@ fn debug_prints_no_key_octet() {
     }
 }
 
+/// A public key and a signature of the right lengths made of random, all-zero and all-one octets are refused without a
+/// panic (the debug build checks every overflow): the decoders and the arithmetic see attacker-chosen values (a
+/// coefficient of `z` at the edge of its range, `t1` at 1023, hint positions in any order).
+#[test]
+fn random_inputs_of_the_right_length_are_refused_without_a_panic() {
+    let mut x = 0x2545_f491_4f6c_dd1du64;
+    let mut fill = |n: usize, mode: u8| -> Vec<u8> {
+        (0..n)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                match mode {
+                    0 => (x >> 24) as u8,
+                    1 => 0x00,
+                    _ => 0xff,
+                }
+            })
+            .collect()
+    };
+    for set in SETS {
+        let good = key(set);
+        let sig = good.sign_deterministic(b"m", b"").unwrap();
+        for mode in [0u8, 1, 2] {
+            for _ in 0..if mode == 0 { 12 } else { 1 } {
+                let pk = fill(set.public_key_len(), mode);
+                let bad_sig = fill(set.signature_len(), mode);
+                assert!(
+                    verify(&pk, b"m", b"", &bad_sig).is_err(),
+                    "{set:?} mode {mode}"
+                );
+                // A random key with a good signature, a good key with a random signature.
+                assert!(verify(&pk, b"m", b"", &sig).is_err());
+                assert!(good.public_key().verify(b"m", b"", &bad_sig).is_err());
+                // A good signature whose z, hints or c-tilde are replaced by random octets in turn.
+                for (from, to) in [
+                    (0, 8),
+                    (8, 200),
+                    (set.signature_len() - 40, set.signature_len()),
+                ] {
+                    let mut mixed = sig.clone();
+                    mixed[from..to].copy_from_slice(&fill(to - from, mode));
+                    assert!(good.public_key().verify(b"m", b"", &mixed).is_err());
+                }
+            }
+        }
+        // A random expanded private key is refused by import (range or consistency), never accepted.
+        for _ in 0..3 {
+            let sk = fill(set.private_key_len(), 0);
+            assert!(MlDsaKey::from_private_key_bytes(set, &sk).is_err());
+        }
+    }
+}
+
 // ------------------------------------------------------------------------------------------------ OpenSSL, one time
 
 /// The one-time differential against OpenSSL 3.5.6 (`docs/notes/interop.md`, `docs/notes/oracles.md`): OpenSSL made
@@ -888,125 +951,215 @@ fn openssl_agrees_on_keys_and_signatures_in_both_directions() {
 
 // ------------------------------------------------------------------------------------------------ sigverify
 
-mod through_sigverify {
-    use super::{SETS, key};
-    use tlskit::auth::SignatureScheme;
-    use tlskit::error::{Alert, Error};
-    use tlskit::mldsa::ParameterSet;
-    use tlskit::sigverify::{self, ProtocolVersion, PublicKeyMaterial};
+const ILLEGAL: Error = Error::Alert(Alert::IllegalParameter);
+const DECRYPT: Error = Error::Alert(Alert::DecryptError);
+const BAD_KEY: Error = Error::Alert(Alert::BadCertificate);
 
-    const ILLEGAL: Error = Error::Alert(Alert::IllegalParameter);
-    const DECRYPT: Error = Error::Alert(Alert::DecryptError);
-    const BAD_KEY: Error = Error::Alert(Alert::BadCertificate);
-
-    fn scheme(set: ParameterSet) -> SignatureScheme {
-        match set {
-            ParameterSet::MlDsa44 => sigverify::MLDSA44,
-            ParameterSet::MlDsa65 => sigverify::MLDSA65,
-            ParameterSet::MlDsa87 => sigverify::MLDSA87,
-        }
+fn scheme_of(set: ParameterSet) -> SignatureScheme {
+    match set {
+        ParameterSet::MlDsa44 => sigverify::MLDSA44,
+        ParameterSet::MlDsa65 => sigverify::MLDSA65,
+        ParameterSet::MlDsa87 => sigverify::MLDSA87,
     }
+}
 
-    #[test]
-    fn the_scheme_code_points_are_the_iana_values() {
-        // IANA TLS SignatureScheme registry, `draft-ietf-tls-mldsa-06` (0x0904 to 0x0906).
-        assert_eq!(sigverify::MLDSA44, SignatureScheme(0x0904));
-        assert_eq!(sigverify::MLDSA65, SignatureScheme(0x0905));
-        assert_eq!(sigverify::MLDSA87, SignatureScheme(0x0906));
-        assert_eq!(SignatureScheme::MLDSA44, SignatureScheme(0x0904));
-        assert_eq!(SignatureScheme::MLDSA65, SignatureScheme(0x0905));
-        assert_eq!(SignatureScheme::MLDSA87, SignatureScheme(0x0906));
+#[test]
+fn the_scheme_code_points_are_the_iana_values() {
+    // IANA TLS SignatureScheme registry, `draft-ietf-tls-mldsa-06` (0x0904 to 0x0906).
+    assert_eq!(sigverify::MLDSA44, SignatureScheme(0x0904));
+    assert_eq!(sigverify::MLDSA65, SignatureScheme(0x0905));
+    assert_eq!(sigverify::MLDSA87, SignatureScheme(0x0906));
+    assert_eq!(SignatureScheme::MLDSA44, SignatureScheme(0x0904));
+    assert_eq!(SignatureScheme::MLDSA65, SignatureScheme(0x0905));
+    assert_eq!(SignatureScheme::MLDSA87, SignatureScheme(0x0906));
+}
+
+#[test]
+fn a_certificate_verify_signature_is_pure_ml_dsa_with_the_empty_context() {
+    let content = b"64 spaces, a context string, a zero octet and a transcript hash";
+    for set in SETS {
+        let k = key(set);
+        let pk = k.public_key().as_bytes();
+        let public = PublicKeyMaterial::MlDsa(pk);
+        let sig = k.sign_deterministic(content, b"").unwrap();
+        sigverify::verify(
+            scheme_of(set),
+            &public,
+            content,
+            &sig,
+            ProtocolVersion::Tls13,
+        )
+        .unwrap();
+        // The draft says the context MUST be empty: a signature under any other context is refused.
+        let with_ctx = k
+            .sign_deterministic(content, b"TLS 1.3, server CertificateVerify")
+            .unwrap();
+        assert_eq!(
+            sigverify::verify(
+                scheme_of(set),
+                &public,
+                content,
+                &with_ctx,
+                ProtocolVersion::Tls13
+            ),
+            Err(DECRYPT)
+        );
+        // HashML-DSA is not what the scheme names.
+        let ph = k
+            .sign_prehash(content, b"", tlskit::mldsa::PreHash::Sha512, &[0; 32])
+            .unwrap();
+        assert_eq!(
+            sigverify::verify(
+                scheme_of(set),
+                &public,
+                content,
+                &ph,
+                ProtocolVersion::Tls13
+            ),
+            Err(DECRYPT)
+        );
+        // A bad signature, a short one and another content are decrypt_error.
+        let mut bad = sig.clone();
+        bad[sig.len() / 2] ^= 1;
+        assert_eq!(
+            sigverify::verify(
+                scheme_of(set),
+                &public,
+                content,
+                &bad,
+                ProtocolVersion::Tls13
+            ),
+            Err(DECRYPT)
+        );
+        assert_eq!(
+            sigverify::verify(
+                scheme_of(set),
+                &public,
+                content,
+                &sig[1..],
+                ProtocolVersion::Tls13
+            ),
+            Err(DECRYPT)
+        );
+        assert_eq!(
+            sigverify::verify(
+                scheme_of(set),
+                &public,
+                b"other",
+                &sig,
+                ProtocolVersion::Tls13
+            ),
+            Err(DECRYPT)
+        );
     }
+}
 
-    #[test]
-    fn a_certificate_verify_signature_is_pure_ml_dsa_with_the_empty_context() {
-        let content = b"64 spaces, a context string, a zero octet and a transcript hash";
-        for set in SETS {
-            let k = key(set);
-            let pk = k.public_key().as_bytes();
-            let public = PublicKeyMaterial::MlDsa(pk);
-            let sig = k.sign_deterministic(content, b"").unwrap();
-            sigverify::verify(scheme(set), &public, content, &sig, ProtocolVersion::Tls13).unwrap();
-            // The draft says the context MUST be empty: a signature under any other context is refused.
-            let with_ctx = k
-                .sign_deterministic(content, b"TLS 1.3, server CertificateVerify")
-                .unwrap();
-            assert_eq!(
-                sigverify::verify(
-                    scheme(set),
-                    &public,
-                    content,
-                    &with_ctx,
-                    ProtocolVersion::Tls13
-                ),
-                Err(DECRYPT)
-            );
-            // HashML-DSA is not what the scheme names.
-            let ph = k
-                .sign_prehash(content, b"", tlskit::mldsa::PreHash::Sha512, &[0; 32])
-                .unwrap();
-            assert_eq!(
-                sigverify::verify(scheme(set), &public, content, &ph, ProtocolVersion::Tls13),
-                Err(DECRYPT)
-            );
-            // A bad signature, a short one and another content are decrypt_error.
-            let mut bad = sig.clone();
-            bad[sig.len() / 2] ^= 1;
-            assert_eq!(
-                sigverify::verify(scheme(set), &public, content, &bad, ProtocolVersion::Tls13),
-                Err(DECRYPT)
-            );
-            assert_eq!(
-                sigverify::verify(
-                    scheme(set),
-                    &public,
-                    content,
-                    &sig[1..],
-                    ProtocolVersion::Tls13
-                ),
-                Err(DECRYPT)
-            );
-            assert_eq!(
-                sigverify::verify(scheme(set), &public, b"other", &sig, ProtocolVersion::Tls13),
-                Err(DECRYPT)
-            );
-        }
+#[test]
+fn the_scheme_must_fit_the_version_and_the_key() {
+    let content = b"content";
+    let k44 = key(ParameterSet::MlDsa44);
+    let k87 = key(ParameterSet::MlDsa87);
+    let sig44 = k44.sign_deterministic(content, b"").unwrap();
+    let pk44 = PublicKeyMaterial::MlDsa(k44.public_key().as_bytes());
+    let pk87 = PublicKeyMaterial::MlDsa(k87.public_key().as_bytes());
+    // The draft is for TLS 1.3: TLS 1.2 and the legacy versions refuse the scheme before any key is looked at.
+    for v in [
+        ProtocolVersion::Tls12,
+        ProtocolVersion::Tls11,
+        ProtocolVersion::Tls10,
+    ] {
+        assert_eq!(
+            sigverify::verify(sigverify::MLDSA44, &pk44, content, &sig44, v),
+            Err(ILLEGAL),
+            "{v:?}"
+        );
     }
-
-    #[test]
-    fn the_scheme_must_fit_the_version_and_the_key() {
-        let content = b"content";
-        let k44 = key(ParameterSet::MlDsa44);
-        let k87 = key(ParameterSet::MlDsa87);
-        let sig44 = k44.sign_deterministic(content, b"").unwrap();
-        let pk44 = PublicKeyMaterial::MlDsa(k44.public_key().as_bytes());
-        let pk87 = PublicKeyMaterial::MlDsa(k87.public_key().as_bytes());
-        // The draft is for TLS 1.3: TLS 1.2 and the legacy versions refuse the scheme before any key is looked at.
-        for v in [
-            ProtocolVersion::Tls12,
-            ProtocolVersion::Tls11,
-            ProtocolVersion::Tls10,
-        ] {
-            assert_eq!(
-                sigverify::verify(sigverify::MLDSA44, &pk44, content, &sig44, v),
-                Err(ILLEGAL),
-                "{v:?}"
-            );
-        }
-        // A key of another parameter set than the scheme names, as for a curve: illegal_parameter.
+    // A key of another parameter set than the scheme names, as for a curve: illegal_parameter.
+    assert_eq!(
+        sigverify::verify(
+            sigverify::MLDSA44,
+            &pk87,
+            content,
+            &sig44,
+            ProtocolVersion::Tls13
+        ),
+        Err(ILLEGAL)
+    );
+    assert_eq!(
+        sigverify::verify(
+            sigverify::MLDSA87,
+            &pk44,
+            content,
+            &sig44,
+            ProtocolVersion::Tls13
+        ),
+        Err(ILLEGAL)
+    );
+    // A key that is no ML-DSA key (no parameter set has this length) is a bad certificate.
+    let pk = k44.public_key().as_bytes();
+    for bad in [&pk[1..], &[pk.to_vec(), vec![0]].concat()[..], &[][..]] {
         assert_eq!(
             sigverify::verify(
                 sigverify::MLDSA44,
-                &pk87,
+                &PublicKeyMaterial::MlDsa(bad),
                 content,
                 &sig44,
                 ProtocolVersion::Tls13
             ),
-            Err(ILLEGAL)
+            Err(BAD_KEY)
         );
+    }
+    // An ML-DSA key with a classical scheme, and an EC or RSA key with the ML-DSA scheme, do not fit.
+    assert_eq!(
+        sigverify::verify(
+            SignatureScheme::ECDSA_SECP256R1_SHA256,
+            &pk44,
+            content,
+            &sig44,
+            ProtocolVersion::Tls13
+        ),
+        Err(ILLEGAL)
+    );
+    assert_eq!(
+        sigverify::verify(
+            SignatureScheme::RSA_PSS_RSAE_SHA256,
+            &pk44,
+            content,
+            &sig44,
+            ProtocolVersion::Tls13
+        ),
+        Err(ILLEGAL)
+    );
+    let ec = PublicKeyMaterial::Ec(&[4u8; 65]);
+    assert_eq!(
+        sigverify::verify(
+            sigverify::MLDSA44,
+            &ec,
+            content,
+            &sig44,
+            ProtocolVersion::Tls13
+        ),
+        Err(ILLEGAL)
+    );
+    let rsa = PublicKeyMaterial::Rsa {
+        modulus: &[1; 128],
+        exponent: &[1, 0, 1],
+    };
+    assert_eq!(
+        sigverify::verify(
+            sigverify::MLDSA44,
+            &rsa,
+            content,
+            &sig44,
+            ProtocolVersion::Tls13
+        ),
+        Err(ILLEGAL)
+    );
+    // The three code points and nothing between: 0x0903 and 0x0907 are unknown schemes.
+    for code in [0x0903u16, 0x0907] {
         assert_eq!(
             sigverify::verify(
-                sigverify::MLDSA87,
+                SignatureScheme(code),
                 &pk44,
                 content,
                 &sig44,
@@ -1014,78 +1167,65 @@ mod through_sigverify {
             ),
             Err(ILLEGAL)
         );
-        // A key that is no ML-DSA key (no parameter set has this length) is a bad certificate.
-        let pk = k44.public_key().as_bytes();
-        for bad in [&pk[1..], &[pk.to_vec(), vec![0]].concat()[..], &[][..]] {
-            assert_eq!(
-                sigverify::verify(
-                    sigverify::MLDSA44,
-                    &PublicKeyMaterial::MlDsa(bad),
-                    content,
-                    &sig44,
-                    ProtocolVersion::Tls13
-                ),
-                Err(BAD_KEY)
-            );
-        }
-        // An ML-DSA key with a classical scheme, and an EC or RSA key with the ML-DSA scheme, do not fit.
-        assert_eq!(
-            sigverify::verify(
-                SignatureScheme::ECDSA_SECP256R1_SHA256,
-                &pk44,
-                content,
-                &sig44,
-                ProtocolVersion::Tls13
-            ),
-            Err(ILLEGAL)
-        );
-        assert_eq!(
-            sigverify::verify(
-                SignatureScheme::RSA_PSS_RSAE_SHA256,
-                &pk44,
-                content,
-                &sig44,
-                ProtocolVersion::Tls13
-            ),
-            Err(ILLEGAL)
-        );
-        let ec = PublicKeyMaterial::Ec(&[4u8; 65]);
-        assert_eq!(
-            sigverify::verify(
-                sigverify::MLDSA44,
-                &ec,
-                content,
-                &sig44,
-                ProtocolVersion::Tls13
-            ),
-            Err(ILLEGAL)
-        );
-        let rsa = PublicKeyMaterial::Rsa {
-            modulus: &[1; 128],
-            exponent: &[1, 0, 1],
-        };
-        assert_eq!(
-            sigverify::verify(
-                sigverify::MLDSA44,
-                &rsa,
-                content,
-                &sig44,
-                ProtocolVersion::Tls13
-            ),
-            Err(ILLEGAL)
-        );
-        // The three code points and nothing between: 0x0903 and 0x0907 are unknown schemes.
-        for code in [0x0903u16, 0x0907] {
-            assert_eq!(
-                sigverify::verify(
-                    SignatureScheme(code),
-                    &pk44,
-                    content,
-                    &sig44,
-                    ProtocolVersion::Tls13
-                ),
-                Err(ILLEGAL)
-            );
-        }
     }
+}
+
+// ------------------------------------------------------------------------------------------------ the review
+
+/// The constant-time evidence is in three places that this file cannot run (`cargo test --lib` runs the unit tests, the
+/// timing run is `#[ignore]`d); this test checks that each still exists and that the review note and the file inventory
+/// carry the module, so that a deleted trace test or a dropped review row fails here (the pattern of
+/// `groups::the_secret_paths_of_p521_and_ffdhe_have_their_unit_tests_and_review_rows`).
+#[test]
+fn the_constant_time_evidence_and_its_review_rows_exist() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let read = |p: &str| {
+        std::fs::read_to_string(root.join(p))
+            .unwrap()
+            .replace('\r', "")
+    };
+    let src = read("src/mldsa.rs");
+    for name in [
+        "every_attempt_of_the_signing_loop_performs_the_same_operations_for_every_secret",
+        "the_recorder_sees_data_dependent_work_when_there_is_some",
+        "decompose_matches_the_definition_for_every_input",
+        "power2round_matches_the_definition_for_every_input",
+        "reductions_stay_in_range",
+        "mod_five_by_multiplication_is_exact",
+        "wipe_zeroes_a_vector_and_a_vector_is_wiped_by_drop",
+    ] {
+        assert!(
+            src.contains(&format!("fn {name}()")),
+            "unit test {name} is gone"
+        );
+    }
+    // The four checks of the rejection loop are all evaluated on every attempt: no `return` (and no `?`) between the first
+    // norm step and the one decision, which is made from the three norms and the hint count together.
+    let attempt = &src[src.find("fn attempt(").unwrap()..];
+    let first = attempt.find("norm_max(").unwrap();
+    let last = attempt.find("if attempt_rejected(").unwrap();
+    assert!(
+        !attempt[first..last].contains("return"),
+        "an early exit between the norm checks"
+    );
+    assert!(
+        !attempt[first..last].contains(")?"),
+        "an early exit between the norm checks"
+    );
+    assert_eq!(attempt[first..last].matches("norm_max(").count(), 3);
+    let flow = read("docs/notes/secret-flow.md");
+    assert!(flow.contains("## ML-DSA"), "the review section is gone");
+    assert!(
+        flow.contains("| `src/mldsa.rs` | secret |"),
+        "the file inventory has no row for mldsa"
+    );
+    let ct = read("tests/constant_time.rs");
+    assert!(ct.contains("fn measure_mldsa_sign_attempt_key_message_and_rnd_classes()"));
+    assert!(read("docs/notes/constant-time.md").contains("## ML-DSA"));
+    let noleak = read("tests/noleak.rs");
+    assert!(noleak.contains(
+        "\"mldsa.rs\",
+        \"MlDsaKey\",
+        Class::Secret"
+    ));
 }

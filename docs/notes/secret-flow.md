@@ -555,6 +555,7 @@ see a new `==` on a secret in an `engine` file.
 | `src/hmac.rs` | secret | 1 | 1 |
 | `src/lib.rs` | plan | - | 0 |
 | `src/md5.rs` | secret | 7 | 0 |
+| `src/mldsa.rs` | secret | 102 | 2 |
 | `src/mont.rs` | secret | 16 | 0 |
 | `src/p256.rs` | secret | 0 | 0 |
 | `src/ffdhe.rs` | secret | 25 | 0 |
@@ -700,3 +701,22 @@ Mutations (each run, each failed the named test, each reverted): `Curve::mul` sk
 curves, `ecdh` shape); `secret_pow` skips the select and multiplication on a zero digit; `Field::inv` returns early
 when the input is one (both curves); `rsa_private_block` returns before the re-check when the result's low bit is
 clear (the block that ends in a zero octet).
+
+## ML-DSA (2026-12-06, `docs/notes/mldsa.md`)
+
+Read in full for `src/mldsa.rs` at the commit of branch `mldsa` that adds it, and the ML-DSA arm of `src/sigverify.rs`. Decision D6 for a lattice signature: no `%` or `/` by a non-power-of-two on a secret, no branch or index on a secret
+coefficient except the accept decisions below. Not disassembled; one compiler. The evidence for each row is the operation trace test (`mldsa::tests::every_attempt_of_the_signing_loop_performs_the_same_operations_for_every_secret`),
+the exhaustive arithmetic tests and the timing runs (`docs/notes/constant-time.md`).
+
+| Public entry | Secret | Reaches | Verdict | Evidence |
+|---|---|---|---|---|
+| `MlDsaKey::from_seed`, `generate`, `try_from_seed` | the seed `xi`, `rho'`, `K`, then `s1`, `s2`, `t0` | `H = SHAKE256` (fixed-index permutation); `RejBoundedPoly` (rejects half-octets of the output on `rho'`: a branch on whether each half-octet is accepted, with a value computed without a branch: `z - 5 ((13 z) >> 6)` or `4 - z`); `compute_t` (Montgomery products, `reduce32`, `freeze`); `Power2Round` (shift and subtract) | CT except the rejection pattern of the sampler: the pattern depends on discarded half-octets only, the accepted ones are uniform whatever was rejected | trace test with a control (`the_recorder_sees_data_dependent_work_when_there_is_some`: the half-octet count differs by seed, everything else is equal); exhaustive `Power2Round` test |
+| `MlDsaKey::from_private_key_bytes` | the private key | `skDecode` (shifts and subtraction), a range check of `s1` and `s2` accumulated by mask and branched on once, the recomputed `t`, `t0` compared by XOR-accumulation, `tr` by `ct::eq` | CT up to the one accept decision (the key is refused or not) | `private_key_import_checks_everything_it_can` |
+| `MlDsaKey::sign*`, `sign_internal*`, `sign_mu` | `K`, `s1`, `s2`, `t0`, `rho''`, `y`, the attempt's `z`, `w`, `cs1`, `cs2`, `ct0`, `r0` | `ExpandMask` (fixed amount of output, `BitUnpack`), `NTT`, `NTT^-1`, pointwise Montgomery products, `Decompose` (shifts, multiplications by constants, masks), `MakeHint`, `center`, `freeze`, and the infinity norms of `z`, `r0` and `ct0` as running maxima (`norm_max`, arithmetic) compared in `attempt_rejected` (four arithmetic comparisons giving 0 or 1, OR-ed together, one of them the hint count); **one branch on the result**, after all four are computed. `HintBitPack` branches on `h` after acceptance (it is in the signature); `bit_pack` of `z` after acceptance. The loop count is visible in the time | CT per attempt; the accept or reject outcome and the number of attempts are public by FIPS 204 section 6.2 | trace test (six shapes of `s1`, `s2`, `t0` extremes, three messages, three parameter sets, attempts that rejected and attempts that accepted all have one trace); timing (fixed against random key, message class, `rnd` class) |
+| `Signer::new` | `s1`, `s2`, `t0` | `ntt_all` (the NTT of each polynomial), `ExpandA` from the public `rho`, `rho'' = H(K \|\| rnd \|\| mu)` | CT | trace test (the prologue is the same for every shape) |
+| `PublicKey::verify*`, `verify_core`, `mldsa::verify` | none (public key, message, signature) | `ExpandA`, `SampleInBall` on the public `c~`, the hint decode (branches on the signature), the norm check, the final `c~` comparison by `ct::eq` | VT by design (public data, section 3.6.3) | Wycheproof and ACVP vectors |
+| `sigverify::verify` (ML-DSA arm) | none | key length, scheme and version checks on public values, `mldsa::verify` | VT by design | `mldsa::through_sigverify_*` |
+| `MlDsaKey` `Drop`, `Vector` `Drop`, `Secret` guards | every secret above | `fill(0)` and `black_box` (`ct::zeroize` or `wipe_i32`) | best effort, as the rest of the crate | `noleak::every_type_that_owns_key_material_is_wiped_on_drop`, `mldsa::tests::wipe_zeroes_a_vector_and_a_vector_is_wiped_by_drop` |
+
+Residue, not timing (hygiene, as R4 above): the compiler's own copies of the `[i32; 256]` temporaries on the stack (`Signer::attempt` builds each `cs1`, `cs2`, `ct0` in a local array that it wipes by hand before the function returns, but a spill is not reached), the
+hash outputs `ctilde` and `w1e` (the first is public once the signature is released; `w1e` is held in a `Secret`), and the signature buffer, which is public.

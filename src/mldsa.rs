@@ -328,95 +328,6 @@ impl ParameterSet {
 
 type Poly = [i32; N];
 
-/// The operation trace of the tests: in a test build every ring operation and every rounding, norm and hint step records
-/// its kind, so that a test can assert that the sequence of operations of an attempt of the rejection loop is the same
-/// for every key and message (`docs/notes/constant-time.md`, "Operation traces"). In a normal build the functions are
-/// empty.
-mod trace {
-    pub(crate) const NTT: usize = 0;
-    pub(crate) const INV_NTT: usize = 1;
-    pub(crate) const POINTWISE: usize = 2;
-    pub(crate) const POINTWISE_ACC: usize = 3;
-    pub(crate) const DECOMPOSE: usize = 4;
-    pub(crate) const POWER2ROUND: usize = 5;
-    pub(crate) const MAKE_HINT: usize = 6;
-    pub(crate) const NORM_CHECK: usize = 7;
-    pub(crate) const FREEZE: usize = 8;
-    pub(crate) const CENTER: usize = 9;
-    pub(crate) const EXPAND_MASK: usize = 10;
-    /// A half-octet drawn by `RejBoundedPoly`: data dependent by design (the rejection sampler).
-    pub(crate) const HALF_BYTE: usize = 11;
-    #[cfg(test)]
-    pub(crate) const KINDS: usize = 12;
-
-    #[cfg(not(test))]
-    #[inline(always)]
-    pub(crate) fn record(_kind: usize) {}
-    #[cfg(not(test))]
-    #[inline(always)]
-    pub(crate) fn start_attempt() {}
-
-    #[cfg(test)]
-    pub(crate) use recorder::{Snapshot, record, start_attempt, take};
-
-    #[cfg(test)]
-    mod recorder {
-        extern crate std;
-        use super::KINDS;
-        use std::cell::RefCell;
-        use std::vec::Vec;
-
-        /// The counts of each kind and an FNV-1a hash of the order, since the last mark.
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-        pub(crate) struct Snapshot {
-            pub(crate) counts: [u64; KINDS],
-            pub(crate) order: u64,
-        }
-
-        const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-        const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
-
-        const EMPTY: Snapshot = Snapshot {
-            counts: [0; KINDS],
-            order: FNV_OFFSET,
-        };
-
-        std::thread_local! {
-            static STATE: RefCell<(Snapshot, Vec<Snapshot>)> = const { RefCell::new((EMPTY, Vec::new())) };
-        }
-
-        pub(crate) fn record(kind: usize) {
-            STATE.with(|s| {
-                let mut s = s.borrow_mut();
-                s.0.counts[kind] += 1;
-                s.0.order = (s.0.order ^ kind as u64).wrapping_mul(FNV_PRIME);
-            });
-        }
-
-        /// Closes the segment recorded so far (the prologue, or the previous attempt) and starts a new one.
-        pub(crate) fn start_attempt() {
-            STATE.with(|s| {
-                let mut s = s.borrow_mut();
-                let done = s.0;
-                s.1.push(done);
-                s.0 = EMPTY;
-            });
-        }
-
-        /// The closed segments and the open one, and resets the recorder.
-        pub(crate) fn take() -> Vec<Snapshot> {
-            STATE.with(|s| {
-                let mut s = s.borrow_mut();
-                let open = s.0;
-                let mut all = core::mem::take(&mut s.1);
-                all.push(open);
-                s.0 = EMPTY;
-                all
-            })
-        }
-    }
-}
-
 /// Overwrites `buf` with zeros, best effort (as `ct::zeroize`).
 fn wipe_i32(buf: &mut [i32]) {
     buf.fill(0);
@@ -501,6 +412,27 @@ fn norm_violation(a: i32, bound: i32) -> u32 {
     trace::record(trace::NORM_CHECK);
     // (bound - 1 - |a|) is negative exactly when |a| >= bound.
     ((bound - 1 - abs(a)) >> 31) as u32 & 1
+}
+
+/// `max(acc, |a|)` without a branch, for `|a| < 2^30` and `0 <= acc < 2^30`: one step of a running infinity norm.
+#[inline]
+fn norm_max(acc: i32, a: i32) -> i32 {
+    trace::record(trace::NORM_CHECK);
+    let d = abs(a) - acc;
+    // d is positive exactly when |a| is the new maximum; the mask keeps d then and drops it otherwise.
+    acc + (d & !(d >> 31))
+}
+
+/// Whether an attempt of the rejection loop is rejected (Algorithm 7, steps 23 and 28), from the infinity norms of
+/// `z`, of `r0 = LowBits(w - cs2)` and of `ct0` and from the number of ones in the hint: `||z|| >= gamma1 - beta`,
+/// `||r0|| >= gamma2 - beta`, `||ct0|| >= gamma2` or more than `omega` hints. All four are evaluated, then combined.
+#[inline]
+fn attempt_rejected(p: &Params, z_norm: i32, r0_norm: i32, ct0_norm: i32, hints: u32) -> bool {
+    let bad = norm_violation(z_norm, p.gamma1() - p.beta)
+        | norm_violation(r0_norm, p.gamma2 - p.beta)
+        | norm_violation(ct0_norm, p.gamma2)
+        | u32::from(hints > p.omega as u32);
+    bad != 0
 }
 
 /// Algorithm 41, `NTT`, in place. Input `|a| < q`; output `|a| < 9q`, then reduced to `[-6283009, 6283008]`.
@@ -1185,7 +1117,7 @@ impl<'a> Signer<'a> {
         let mut ch = sample_in_ball(&ctilde, p.tau)?;
         ntt(&mut ch);
 
-        let mut violations = 0u32;
+        let mut z_norm = 0i32;
         let mut z = Vector::zero(l);
         for s in 0..l {
             let mut cs1 = [0i32; N];
@@ -1194,12 +1126,12 @@ impl<'a> Signer<'a> {
             for i in 0..N {
                 let zi = center(freeze(y.0[s][i] + cs1[i]));
                 z.0[s][i] = zi;
-                violations |= norm_violation(zi, gamma1 - p.beta);
+                z_norm = norm_max(z_norm, zi);
             }
             wipe_i32(&mut cs1);
         }
         let mut h = Vector::zero(k);
-        let mut hint_count = 0u32;
+        let (mut r0_norm, mut ct0_norm, mut hint_count) = (0i32, 0i32, 0u32);
         for r in 0..k {
             let mut cs2 = [0i32; N];
             pointwise(&ch, &self.s2h.0[r], &mut cs2);
@@ -1211,10 +1143,10 @@ impl<'a> Signer<'a> {
                 // r_i = w - cs2 (mod q); r0 = LowBits(r_i) must be below gamma2 - beta.
                 let ri = freeze(w.0[r][i] - cs2[i]);
                 let r0 = decompose(ri, gamma2).1;
-                violations |= norm_violation(r0, gamma2 - p.beta);
+                r0_norm = norm_max(r0_norm, r0);
                 // ct0 as a centred integer must be below gamma2.
                 let ct0i = center(freeze(ct0[i]));
-                violations |= norm_violation(ct0i, gamma2);
+                ct0_norm = norm_max(ct0_norm, ct0i);
                 // h = MakeHint(-ct0, w - cs2 + ct0).
                 let hi = make_hint(-ct0i, ri + ct0i, gamma2);
                 h.0[r][i] = hi;
@@ -1223,8 +1155,7 @@ impl<'a> Signer<'a> {
             wipe_i32(&mut cs2);
             wipe_i32(&mut ct0);
         }
-        violations |= u32::from(hint_count > p.omega as u32);
-        if violations != 0 {
+        if attempt_rejected(p, z_norm, r0_norm, ct0_norm, hint_count) {
             return Ok(None);
         }
         // Step 33: sigEncode(c~, z mod+- q, h).
@@ -1895,6 +1826,95 @@ impl MlDsaKey {
     }
 }
 
+/// The operation trace of the tests: in a test build every ring operation and every rounding, norm and hint step records
+/// its kind, so that a test can assert that the sequence of operations of an attempt of the rejection loop is the same
+/// for every key and message (`docs/notes/constant-time.md`, "Operation traces"). In a normal build the functions are
+/// empty.
+mod trace {
+    pub(crate) const NTT: usize = 0;
+    pub(crate) const INV_NTT: usize = 1;
+    pub(crate) const POINTWISE: usize = 2;
+    pub(crate) const POINTWISE_ACC: usize = 3;
+    pub(crate) const DECOMPOSE: usize = 4;
+    pub(crate) const POWER2ROUND: usize = 5;
+    pub(crate) const MAKE_HINT: usize = 6;
+    pub(crate) const NORM_CHECK: usize = 7;
+    pub(crate) const FREEZE: usize = 8;
+    pub(crate) const CENTER: usize = 9;
+    pub(crate) const EXPAND_MASK: usize = 10;
+    /// A half-octet drawn by `RejBoundedPoly`: data dependent by design (the rejection sampler).
+    pub(crate) const HALF_BYTE: usize = 11;
+    #[cfg(test)]
+    pub(crate) const KINDS: usize = 12;
+
+    #[cfg(not(test))]
+    #[inline(always)]
+    pub(crate) fn record(_kind: usize) {}
+    #[cfg(not(test))]
+    #[inline(always)]
+    pub(crate) fn start_attempt() {}
+
+    #[cfg(test)]
+    pub(crate) use recorder::{Snapshot, record, start_attempt, take};
+
+    #[cfg(test)]
+    mod recorder {
+        extern crate std;
+        use super::KINDS;
+        use std::cell::RefCell;
+        use std::vec::Vec;
+
+        /// The counts of each kind and an FNV-1a hash of the order, since the last mark.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub(crate) struct Snapshot {
+            pub(crate) counts: [u64; KINDS],
+            pub(crate) order: u64,
+        }
+
+        const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+        const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+        const EMPTY: Snapshot = Snapshot {
+            counts: [0; KINDS],
+            order: FNV_OFFSET,
+        };
+
+        std::thread_local! {
+            static STATE: RefCell<(Snapshot, Vec<Snapshot>)> = const { RefCell::new((EMPTY, Vec::new())) };
+        }
+
+        pub(crate) fn record(kind: usize) {
+            STATE.with(|s| {
+                let mut s = s.borrow_mut();
+                s.0.counts[kind] += 1;
+                s.0.order = (s.0.order ^ kind as u64).wrapping_mul(FNV_PRIME);
+            });
+        }
+
+        /// Closes the segment recorded so far (the prologue, or the previous attempt) and starts a new one.
+        pub(crate) fn start_attempt() {
+            STATE.with(|s| {
+                let mut s = s.borrow_mut();
+                let done = s.0;
+                s.1.push(done);
+                s.0 = EMPTY;
+            });
+        }
+
+        /// The closed segments and the open one, and resets the recorder.
+        pub(crate) fn take() -> Vec<Snapshot> {
+            STATE.with(|s| {
+                let mut s = s.borrow_mut();
+                let open = s.0;
+                let mut all = core::mem::take(&mut s.1);
+                all.push(open);
+                s.0 = EMPTY;
+                all
+            })
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // Unit tests
 // ---------------------------------------------------------------------------------------------------------------------
@@ -2186,8 +2206,12 @@ mod tests {
                 "NTT(y) per component and NTT(c)"
             );
             assert_eq!(a.counts[trace::EXPAND_MASK], 1);
-            // Every one of the four rejection checks is evaluated on every attempt: l*256 for z, k*256 each for r0 and ct0.
-            assert_eq!(a.counts[trace::NORM_CHECK], ((p.l + 2 * p.k) * N) as u64);
+            // Every one of the four rejection checks is evaluated on every attempt: a norm step per coefficient (l * 256 for
+            // z, k * 256 each for r0 and ct0) and the three comparisons of `attempt_rejected`.
+            assert_eq!(
+                a.counts[trace::NORM_CHECK],
+                ((p.l + 2 * p.k) * N + 3) as u64
+            );
         }
     }
 
@@ -2275,6 +2299,17 @@ mod tests {
         let mut y = valid(&[&[], &[], &[], &[]]);
         y[omega] = (omega + 1) as u8;
         assert!(hint_bit_unpack(&y, k, omega).is_none());
+        // A count above omega is refused even when the octets it makes the decoder read (past the position octets, into the
+        // counts) happen to be strictly increasing: positions 0 to 79, then the count 81 itself.
+        let mut y = vec![0u8; omega + k];
+        for (i, b) in y[..omega].iter_mut().enumerate() {
+            *b = i as u8;
+        }
+        y[omega] = (omega + 1) as u8;
+        for c in &mut y[omega + 1..] {
+            *c = (omega + 1) as u8;
+        }
+        assert!(hint_bit_unpack(&y, k, omega).is_none());
         // Exactly omega hints are fine; octets after the last used position must be zero.
         let all: Vec<u8> = (0..omega as u8).collect();
         assert!(hint_bit_unpack(&valid(&[&all, &[], &[], &[]]), k, omega).is_some());
@@ -2321,6 +2356,53 @@ mod tests {
         let at = src.find("impl Drop for Vector").unwrap();
         let body = &src[at..at + 200];
         assert!(body.contains("wipe_i32(p)"), "{body}");
+    }
+
+    #[test]
+    fn an_attempt_is_rejected_exactly_at_the_bounds_of_algorithm_7() {
+        for set in [
+            ParameterSet::MlDsa44,
+            ParameterSet::MlDsa65,
+            ParameterSet::MlDsa87,
+        ] {
+            let p = set.params();
+            let (z_ok, r0_ok, ct0_ok) =
+                (p.gamma1() - p.beta - 1, p.gamma2 - p.beta - 1, p.gamma2 - 1);
+            let omega = p.omega as u32;
+            assert!(
+                !attempt_rejected(p, z_ok, r0_ok, ct0_ok, omega),
+                "{set:?}: the largest accepted values"
+            );
+            assert!(!attempt_rejected(p, 0, 0, 0, 0));
+            // Each check alone, at its bound.
+            assert!(
+                attempt_rejected(p, z_ok + 1, r0_ok, ct0_ok, omega),
+                "{set:?}: ||z|| = gamma1 - beta"
+            );
+            assert!(
+                attempt_rejected(p, z_ok, r0_ok + 1, ct0_ok, omega),
+                "{set:?}: ||r0|| = gamma2 - beta"
+            );
+            assert!(
+                attempt_rejected(p, z_ok, r0_ok, ct0_ok + 1, omega),
+                "{set:?}: ||ct0|| = gamma2"
+            );
+            assert!(
+                attempt_rejected(p, z_ok, r0_ok, ct0_ok, omega + 1),
+                "{set:?}: omega + 1 hints"
+            );
+            // Far outside, too.
+            assert!(attempt_rejected(p, p.gamma1(), 0, 0, 0));
+            assert!(attempt_rejected(p, 0, p.gamma2, 0, 0));
+            assert!(attempt_rejected(p, 0, 0, p.gamma2 + 5, 0));
+        }
+        // The running norm is the maximum of absolute values.
+        let mut m = 0;
+        for a in [3i32, -7, 5, 0, -7, 2, 100, -99] {
+            let want = a.abs().max(m);
+            m = norm_max(m, a);
+            assert_eq!(m, want);
+        }
     }
 
     #[test]

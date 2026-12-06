@@ -215,3 +215,27 @@ Those are the contents of the open row `constant_time::generated_code_has_no_sec
   ladder; the control is the public-exponent `Uint::mod_exp`.
 * `constant_time::measure_p521_and_ecdsa_nonce_inversion_classes` (`#[ignore]`d, run in release): P-521 ECDH scalar size, the nonce
   1 against uniform, the deterministic signing key size. See the run record in `docs/notes/mutations-groups.md` if one was made.
+
+## ML-DSA (branch `mldsa`, 2026-12-06)
+
+* **Operation trace** (deterministic, in the default test run; `src/mldsa.rs`, `cfg(test)` module `trace`, in the manner of `mont::trace`): the kind of every NTT, inverse NTT, pointwise product, `Decompose`, `Power2Round`, `MakeHint`, norm check,
+  `freeze`, `center` and `ExpandMask`, as a count and an FNV hash of the order, per segment (the prologue of the signer, then one segment per attempt of the rejection loop).
+  `mldsa::tests::every_attempt_of_the_signing_loop_performs_the_same_operations_for_every_secret` runs the signing core for each of the three parameter sets over six shapes of the secret vectors (`s1 = s2 = 0`; all `+eta` with `t0` at `2^12`; all `-eta` with `t0` at `-(2^12-1)`;
+  alternating `+-1`; `+eta` with `t0 = 0`; zero with `t0 = 2^12`) and three messages each, requires that some signature needed a second attempt, and asserts that the prologue and every attempt, whether it rejected or accepted, has the same
+  segment, with the closed-form counts (`l + 1` forward NTTs, `(l + 2k) 256` norm checks, one `ExpandMask`). Control: `the_recorder_sees_data_dependent_work_when_there_is_some` (the sampler of the secret vectors draws a seed-dependent number of half-octets while every other count of key generation is seed independent; verification of a signature with an out-of-range `z`
+  has a different trace from a valid one). Mutations (each applied, the named test seen to fail, each reverted; the whole record is `docs/notes/mutations-mldsa.md`): the `ct0` and hint work skipped when `z` failed (the early exit of the standard's pseudocode), and a `return` on the first `z` violation.
+* **Timing** (`constant_time::measure_mldsa_sign_attempt_key_message_and_rnd_classes`, `#[ignore]`d, release, one thread, the machine of the table above, 2026-12-06): one attempt is measured with `sign_internal_bounded(.., 1)`, which does the prologue and one attempt and, on acceptance, packs the signature; both outcomes
+  occur with the same probability whatever the key. The classes must vary the outcome inside each class: **the first design had a fixed message in one class, which fixed the outcome of that class (the packing of an accepted attempt costs about 0.4 microseconds), and the harness saw it (`max |t|` 32.0, ML-DSA-44, message class)**; the
+  message classes are now "zero except four random octets" against "random", and every row has random messages.
+
+| Target | Classes | n | reps | diff | null | real | sd (ns) | res (ns) |
+|---|---|---|---|---|---|---|---|---|
+| ML-DSA-44 sign_internal_bounded (one attempt), key | A one fixed key, B a fresh random key each time | 20000 | 1 | +0.199% | 1.8 | 1.2 | 10902.0 | 1541.78 |
+| ML-DSA-44 sign_internal_bounded (one attempt), message | A message zero except 4 random octets, B message random | 20000 | 1 | +0.031% | 1.4 | 1.4 | 1159.7 | 164.01 |
+| ML-DSA-44 sign_internal_bounded (one attempt), rnd | A rnd all zero (deterministic), B rnd random (hedged); random messages | 20000 | 1 | -0.106% | 1.1 | 1.5 | 8476.5 | 1198.75 |
+| ML-DSA-87 sign_internal_bounded (one attempt), key | A one fixed key, B a fresh random key each time | 8000 | 1 | -0.054% | 0.3 | 2.1 | 2856.5 | 638.72 |
+| ML-DSA-87 sign_internal_bounded (one attempt), message | A message zero except 4 random octets, B message random | 8000 | 1 | -0.046% | 0.8 | 1.0 | 19473.9 | 4354.51 |
+| ML-DSA-87 sign_internal_bounded (one attempt), rnd | A rnd all zero (deterministic), B rnd random (hedged); random messages | 8000 | 1 | +0.003% | 1.7 | 1.5 | 1627.4 | 363.90 |
+
+All six: no leak seen (largest real `max |t|` 2.1 against a threshold of 10; positive control 2695). An attempt costs about 80 microseconds for ML-DSA-44 and 190 for ML-DSA-87 on this machine in release. The resolution is a few hundred nanoseconds to a few microseconds, so this is a regression guard
+against a gross key-dependent cost (an early exit, a secret-indexed table), not evidence about one cache line; the argument is the source review (`docs/notes/secret-flow.md`, "ML-DSA") and the trace.
