@@ -168,3 +168,14 @@ scratch integration test that was deleted before the commit (it started `openssl
 `openssl req -new -x509` from a P-256 key the scratch test wrote as SEC1 DER; the server signed with `tlskit::signer::EcdsaSigner`. Results are in
 `docs/notes/tls13-ext.md` (B9): both versions, the two mismatched pairs refused with `protocol_version`; `-tls1_1` not runnable. The committed evidence is
 the crate's own clients and the hand-built hellos of `compliance_rfc9846::combined_server_negotiation_not_implemented`, not OpenSSL.
+
+## P-521 and RSASSA-PSS fixtures (branch `clikeys`, 2026-12-05; OpenSSL, oracle)
+
+Produced once with Git's `C:\Program Files\Git\usr\bin\openssl.exe` (OpenSSL 3.5.6, 7 Apr 2026), outside the repository, pasted in as data under
+`tlskit-pki/tests/data/` and `tlskit-cli/tests/data/` (`p521`, `pss`, `pss256`, `pss384`; the `bad-*` and `pss256-salt0` keys only in `tlskit-pki`). Throwaway, self-signed,
+ten years. Commands (abridged): `genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-521` (and `openssl ec` for the SEC1 form); `genpkey -algorithm RSA-PSS -pkeyopt
+rsa_keygen_bits:2048` (no parameters: `pss`) and with `-pkeyopt rsa_pss_keygen_md:sha256|sha384 -pkeyopt rsa_pss_keygen_mgf1_md:<same> -pkeyopt rsa_pss_keygen_saltlen:32|48`
+(`pss256`, `pss384`); the rejected ones `bad-sha1`, `bad-sha224` (hash with no `rsa_pss_pss_*` scheme), `bad-mgf` (MGF1 SHA-384 under SHA-256), `bad-salt` (saltLength 64 under SHA-256) and the
+accepted `pss256-salt0` (saltLength 0); certificates with `req -x509 -new -key ... -sha256|-sha384|-sha512 [-sigopt rsa_padding_mode:pss]`; public keys with `pkey -pubout`.
+The scalar, point, moduli, SHA-256 fingerprint and SPKI pin constants in `tlskit-pki/tests/support/mod.rs` are what `openssl ec -text`, `pkey -text`, `x509 -fingerprint -sha256` and
+`pkey -pubin -outform DER | dgst -sha256 -binary | base64` printed. Nothing runs OpenSSL at test time.

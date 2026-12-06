@@ -463,3 +463,16 @@ B6: RFC 9846 4.3.3 (L1799-1967, paragraphs 1, 2, 6 to 10) and 4.5.1.2 (inside L2
 B8: RFC 9846 4.5.1 and 4.5.1.1 (L2783-3009), RFC 6066 8 and 9 (L765-934) and the verified errata 3283 and 4817; RFC 6961 (OBSOLETE, status only) and RFC 6960 not read.
 B5: RFC 7250 (PROPOSED STANDARD, current; one erratum held for document update, 5013, on the IANA text) sections 1 to 7 (L121-766: structure, client and server behaviour, the three examples, security considerations and IANA); RFC 9846 4.3 (L1504-1704, table 1) and 4.5.1 (L2783-3009). Not read: RFC 7250 Appendix A (L919-975) and RFC 6091.
 B9: RFC 9846 4.3.1 (L1705-1764), 4.2.3 (L1329-1443) and Appendix E.2 (L6332-6351), `rfc_errata` RFC 9846 (4 reported, 1 verified: 9040; reported 9042 and 9043 on the TLS 1.1 sentinel, 9157 and 9161 not touched). RFC 8446 `rfc_errata` read in full (not applicable).
+
+## Private keys and certificate keys for P-521 and RSASSA-PSS, and code point names (branch `clikeys`, 2026-12-05; `docs/notes/mutations-cli-keys.md`)
+
+Through `rfc_read`, `rfc_grep`, `rfc_search`, `rfc_info`. RFC 9846 4.3.3 (L1799-1967; status PROPOSED STANDARD, current): the `SignatureScheme` enum and the paragraphs on RSASSA-PSS RSAE and PSS algorithms (a PSS
+scheme's certificate key MUST use the RSASSA-PSS OID, an rsae scheme's `rsaEncryption`; "the keys found in certificates MUST also be of appropriate type"), and the TLS 1.2 bullets (RSASSA-PSS MUST be accepted when TLS 1.2 is negotiated).
+RFC 4055 1.2 (L127-252: an `id-RSASSA-PSS` key MUST only be used for RSASSA-PSS and, if its parameters are present, with the hash, MGF and trailer they name) and 3.3 (L536-555: a signature's parameters must match the key's except
+`saltLength`, which must be at least the key's); RFC 8017 A.2.3 and RFC 5756 not re-read here (x509kit's `PssParams::check` applies them). RFC 5915 3 and RFC 5480 2.1.1 (as in `docs/notes/tlskit-pki.md`) for the 66-octet P-521 scalar and
+the `secp521r1` OID. **Not read:** RFC 8017 itself for the `RSAPrivateKey` of a PSS key (pemkit's walk, the same structure as for `rsaEncryption`), RFC 4055 3.1 beyond what x509kit cites.
+Code point names, each from the RFC that defines it: RFC 7366 5 (encrypt_then_mac 22); RFC 6066 1.1 (L145-147: 1 to 4); RFC 6961 2.1 (status_request_v2 17); RFC 6962 6 (signed_certificate_timestamp 18, OBSOLETE, replaced by RFC 9162);
+RFC 4492 5.1.1 (L625-665, OBSOLETE: named curves 1 to 22 and 0xFF01, 0xFF02; RFC 8422 5.1.1 keeps 23 to 25, 29, 30); RFC 7027 2 (brainpoolP256r1 26, 384r1 27, 512r1 28); RFC 8734 3 and 4 (the tls13 curves 31 to 33 and the
+schemes 0x081A to 0x081C); RFC 9963 3 (rsa_pkcs1_*_legacy 0x0420, 0x0520, 0x0620, CertificateRequest only); RFC 8998 2 (sm2sig_sm3 0x0708, curveSM2 41, TLS_SM4_GCM_SM3 0x00C6, TLS_SM4_CCM_SM3 0x00C7); RFC 8701 2 (GREASE);
+cipher suites: RFC 5246 A.5 (L4245-4301), RFC 5288 3, RFC 4492 6 (OBSOLETE), RFC 5289 3.1 and 3.2, RFC 7905 2, RFC 9846 B.4 (CCM 0x1304, 0x1305). RFC 8870 7.3 (value 39) was already named. **Not named, because no RFC read defines the
+value:** X25519MLKEM768 (0x11EC) and the other hybrid groups (RFC 9794 gives terminology only), ML-DSA signature schemes, `application_settings`; the IANA registries themselves are not a tool here.

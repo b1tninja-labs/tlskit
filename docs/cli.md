@@ -143,7 +143,16 @@ suites and groups. Externally provisioned PSKs are library-only.
 * **No trust store** (no chain validation): pin or `--insecure`. The certificate-path crate is `certpath`, not published.
 * Encrypted private keys are refused (above); no password input path exists.
 * `listen` serves one connection at a time and is a test peer; `dtls listen` serves one association; the TLS 1.2 test
-  server has no ALPN; `listen --groups` cannot serve the ffdhe groups.
+  server has no ALPN; `listen --groups` serves `secp521r1` (TLS 1.3 and 1.2) and the ffdhe groups (TLS 1.3 only, RFC 10015),
+  each only when named (the defaults are unchanged).
+* Keys: `--key` of `listen`, `dtls listen` and `connect --cert` reads RSA, **RSASSA-PSS** (`id-RSASSA-PSS` PKCS#8, signed with
+  `rsa_pss_pss_*`, and only with the hash its parameters name), P-256, P-384 and **P-521** keys. A leaf with such a key is
+  verified by `connect` and `dtls connect` (strictly: an `rsaEncryption` key never goes with `rsa_pss_pss_*`, an `id-RSASSA-PSS`
+  key only with them). The default hello does not offer `ecdsa_secp521r1_sha512` or `rsa_pss_pss_*`: name them with `--sigalgs`.
+  `listen --require-client-cert` asks over a list that includes both. TLS 1.2 with an `id-RSASSA-PSS` key uses the same
+  `rsa_pss_pss_*` values (OpenSSL does too).
+* `inspect` names code points only from the RFC that defines them; GREASE values (RFC 8701) are shown as `GREASE(0x0a0a)`; the
+  hybrid ML-KEM groups (0x11ec) and the ML-DSA schemes have no RFC in the corpus and stay `unknown_*`.
 * `--version` prints the package version only (a commit hash would need a build script).
 * No `tlskit connect` reuse of one connection for several requests, no HTTP layer, no client-side `--cert` for DTLS.
 * Interop evidence is the hand runs in `docs/notes/cli.md` against OpenSSL, Python `ssl`, Schannel and curl; the polish of

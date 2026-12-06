@@ -80,6 +80,7 @@ kept in step with the directory:
 - `audit-ec.md`: the mutation audit of the EC modules (`x25519`, `p256`, `p384`, `ecdsa`; `tests/audit_ec.rs`).
 - `clientauth.md`: client certificate authentication (backlog B1 and B4, TLS 1.2, DTLS open): the types, the rules read, the decisions, the OpenSSL interop runs (`tests/client_auth.rs`).
 - `mutations-cli-polish.md`: the mutation record of the `connect --json` fields, `serve`, `help <command>`, the send and receive bounds and the hostile-server test (`tlskit-cli/tests/mvp.rs`).
+- `mutations-cli-keys.md`: the mutation record of the P-521 and RSASSA-PSS key loading and certificate keys, the `rsa_pss_pss_*` signer and TLS 1.2 scheme, the listener's client-auth list and groups, and the code point names (branch `clikeys`).
 - `mutations-clientauth.md`: the mutation record of client authentication, one mutant per rule, and the test that killed it (`tests/client_auth.rs`).
 - `audit-members.md`: the mutation audit of the member crates `tlskit-io`, `tlskit-pki` and `tlskit-cli` (`tlskit-io/tests/audit.rs`, `tlskit-pki/tests/audit.rs`, `tlskit-cli/tests/audit.rs`).
 - `audit-hash.md`: the mutation audit of `hash`, `sha1`, `sha2`, `hmac`, `hkdf`, `prf` and `ct` (`tests/audit_hash.rs`).

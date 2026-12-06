@@ -332,3 +332,21 @@ No protocol defect in any engine. Observations that are not defects: `tlskit-cli
 * TLS 1.0/1.1 against Windows 7 / Server 2008 R2 and the other SChannel versions; the SChannel server with client authentication (needs a trust path or a key in the store); SChannel as 0-RTT or PSK peer (no API); Python `ssl` as PSK or 0-RTT peer (no early-data API; PSK callbacks exist but were not driven).
 * 0-RTT with an **external** PSK (the single-use ledger defence refuses it by design: `ReplayDefence::SingleUseTickets`); `ClientHelloRecording` against a third-party replay (the shared store is the caller's); a TLS 1.3 server asking for a P-521 client certificate through the CLI; RSA keys (`id-RSASSA-PSS`, `rsa_pss_pss_*`) end to end; DTLS client authentication with an RSA key (the CLI has no `--cert` for `dtls connect`).
 * `certpath` revocation (no CRL or OCSP data on the host), real leaf certificates (none on the host without contacting a server), `x509kit crl`.
+
+## Round four (2026-12-05): P-521 and RSASSA-PSS keys, the groups of `listen`, against OpenSSL 3.5.6 (branch `clikeys`)
+
+Loopback, `target/debug/tlskit` of the branch, Git's `openssl.exe` 3.5.6, throwaway fixtures of `tlskit-cli/tests/data` (`docs/notes/oracles.md`); script `D:/temp/claude/wt11/ck/ic/run*.sh` (not committed).
+
+| # | Case | Result |
+|---|---|---|
+| A | `tlskit connect --sigalgs ecdsa_secp521r1_sha512` to `s_server` with a P-521 certificate, TLS 1.3 and TLS 1.2 (`--groups secp256r1,secp521r1`) | both pass, `ecdsa_secp521r1_sha512 (verified under the leaf key)` (round three: "NOT verified") |
+| B | `connect --sigalgs rsa_pss_pss_*` to `s_server` with `id-RSASSA-PSS` certificates `pss`, `pss256`, `pss384`, TLS 1.3 and 1.2 | all pass; `pss256` verified with `rsa_pss_pss_sha256`, `pss384` (key pinned to SHA-384) only with `rsa_pss_pss_sha384`, in both versions |
+| C | `s_client` (TLS 1.3 and 1.2) to `tlskit listen` with the P-521, `pss256` and `pss` keys | all pass; OpenSSL reports `Peer signature type: ecdsa_secp521r1_sha512` / `rsa_pss_pss_sha256` |
+| D | `s_client -cert/-key` with P-521, `pss256`, `pss` certificates to `listen --require-client-cert`, TLS 1.3 and 1.2 | all pass; the listener names `ecdsa_secp521r1_sha512` (TLS 1.3; OpenSSL chose SHA-256 on the P-521 key in TLS 1.2, admitted by the TLS 1.2 policy) and `rsa_pss_pss_sha256` |
+| E | `listen --groups secp521r1` / `ffdhe2048` / `ffdhe3072` with `s_client -groups`, TLS 1.3; `--groups secp521r1` with a P-521 certificate in TLS 1.2 | all pass |
+| F | `connect --cert/--key` P-521 and `pss256` to `s_server -Verify 1`, TLS 1.3 and 1.2 | pass (P-521 in TLS 1.2 only with `--groups secp256r1,secp521r1`: the peer wants the curve listed, as in round three, 1c) |
+| G | `dtls connect` to `s_server -dtls1_2`, P-521 leaf (`--groups secp256r1,secp521r1`) | handshake, verified, data reached the server |
+| H | `dtls connect --sigalgs rsa_pss_pss_sha256` to `s_server -dtls1_2` with a `pss256` certificate | **fails**: OpenSSL `no shared cipher` (with and without `--suites`). The same key over TCP TLS 1.2 passes (B), and `tlskit dtls listen` with a PSS key is served by the crate's own client. Cause not determined; not investigated further. |
+
+Defect found by this run before it: the TLS 1.2 client refused `rsa_pss_pss_*` in a `ServerKeyExchange` (and the facade offered it), so an `id-RSASSA-PSS` server in TLS 1.2 failed with `illegal_parameter`: fixed in `tls12::scheme_is_rsa`
+(test `apigaps::a_tls12_handshake_with_a_pss_pss_signer_completes_and_reports_the_pss_pss_scheme`; `audit_tls12::every_scheme_the_engine_can_verify_may_be_offered` now lists 0x0809 to 0x080b as accepted).
