@@ -35,7 +35,7 @@ Every `pub mod` of `src/lib.rs` is in the table (`tests/docs_sync.rs` fails when
 |---|---|
 | Hashes and MACs | `hash`, `sha1`, `sha2`, `sha3` (FIPS 202: SHA3-224 to SHA3-512, SHAKE128, SHAKE256), `hmac`, `hkdf`, `prf`, `md5` (TLS 1.0 and 1.1 only, RFC 1321) |
 | Symmetric ciphers | `aes`, `cbc`, `gcm`, `chacha`, `aead` |
-| Public key | `bignum`, `rsa` (verify; PKCS#1 v1.5 encryption and decryption only for the flagged RSA key exchange), `x25519`, `ffdhe` (the RFC 7919 groups), `p256`, `p384`, `p521`, `ecdsa`, `sigverify` (signature check for an Authenticator) |
+| Public key | `bignum`, `rsa` (verify; PKCS#1 v1.5 encryption and decryption only for the flagged RSA key exchange), `x25519`, `ffdhe` (the RFC 7919 groups), `p256`, `p384`, `p521`, `ecdsa`, `mldsa` (FIPS 204: ML-DSA-44, ML-DSA-65, ML-DSA-87; key generation, pure and HashML-DSA signing, external mu, verification), `sigverify` (signature check for an Authenticator) |
 | Support | `ct`, `error`, `wire` |
 | Record layer | `record` (TLS 1.2, TLS 1.3, DTLS 1.2) |
 | Client and server front ends | `tls` (one client and one test-peer server for TLS 1.3 and TLS 1.2) |
@@ -114,6 +114,8 @@ kept in step with the directory:
 - `interop.md`: the one-off loopback interop run against OpenSSL, Python ssl, .NET SChannel and curl: peers, matrix, quirks, what was not run.
 - `nist-a.md`: the NIST reading note for FIPS 180-4 and FIPS 197 (corpus text, no `cite:` lines).
 - `nist-b.md`: the NIST reading record for SP 800-38A and D, FIPS 186-5 and SP 800-186, with RFC 7748 and RFC 6979 sections.
+- `mldsa.md`: ML-DSA (FIPS 204, `mldsa`): what was read, the API for the TLS layer, decisions, the constant-time argument, the evidence and what was not built (`tests/mldsa.rs`).
+- `mutations-mldsa.md`: the mutation record of `mldsa`, one mutant per rule and the test that kills it (`tests/mldsa.rs`, the unit tests of `src/mldsa.rs`).
 - `noleak.md`: the check that no key, secret, ticket or plaintext octet reaches `Debug`, `Display` or an `Error` (`tests/noleak.rs`).
 - `oracles.md`: every vector that is not a published vector, with how it was produced.
 - `psk-early.md`: externally provisioned PSKs, `psk_ke` and opt-in 0-RTT early data (ROADMAP backlog B3 and B2): rules read, decisions, what is not built, the OpenSSL runs (`tests/psk_early.rs`, `tests/traces.rs`).

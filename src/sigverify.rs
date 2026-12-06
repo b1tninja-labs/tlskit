@@ -18,6 +18,13 @@
 //!   unless [`Policy::allow_legacy`] is set. So is an ECDSA pair where the hash is weaker than the key's curve
 //!   (SHA-256 on P-384); this is a policy choice of this helper, not a rule of the RFC.
 //!   MD5 and SHA-224 pairs are not implemented and not recognised (RFC 9846 section 4.3.3: MUST NOT be used).
+//! * `mldsa44`, `mldsa65` and `mldsa87` (`0x0904` to `0x0906`, Internet-Draft `draft-ietf-tls-mldsa-06`, work in
+//!   progress) are valid in a TLS 1.3 `CertificateVerify` only, verified with pure `ML-DSA.Verify` (FIPS 204 Algorithm
+//!   3) over the signed content with the **empty** context string, as the draft requires; the key is the raw FIPS 204
+//!   public key ([`PublicKeyMaterial::MlDsa`]) and its length must be that of the scheme's parameter set
+//!   (1312, 1952 or 2592 octets). The pre-hash variant `HashML-DSA` is not used (RFC 9881 section 8.3). A certificate
+//!   signature uses the same empty context (RFC 9881 section 3). ML-DSA under TLS 1.2 is `illegal_parameter`: the draft
+//!   covers TLS 1.3 only.
 //! * `ecdsa_secp521r1_sha512` is verified over P-521 (a 133-octet point) with SHA-512; with SHA-256 or SHA-384 on a P-521
 //!   key, TLS 1.2 refuses the pair unless [`Policy::allow_legacy`] is set, as for P-384. The `EdDSA` schemes are
 //!   recognised and refused with [`Error::Unsupported`]: the crate has no Edwards arithmetic.
@@ -90,6 +97,7 @@ use crate::ecdsa;
 use crate::error::{Alert, Error};
 use crate::hash::Hash;
 use crate::md5::Md5;
+use crate::mldsa::{self, ParameterSet};
 use crate::rsa::{HashAlg, RsaHasher, RsaPublicKey, RsaVerifyPolicy};
 use crate::sha1::Sha1;
 use crate::sha2::{Sha256, Sha384, Sha512};
@@ -103,6 +111,12 @@ pub const RSA_PSS_PSS_SHA384: SignatureScheme = SignatureScheme(0x080a);
 pub const RSA_PSS_PSS_SHA512: SignatureScheme = SignatureScheme(0x080b);
 /// `ecdsa_secp521r1_sha512`.
 pub const ECDSA_SECP521R1_SHA512: SignatureScheme = SignatureScheme(0x0603);
+/// `mldsa44` (`draft-ietf-tls-mldsa-06`): ML-DSA-44, FIPS 204.
+pub const MLDSA44: SignatureScheme = SignatureScheme::MLDSA44;
+/// `mldsa65` (`draft-ietf-tls-mldsa-06`): ML-DSA-65, FIPS 204.
+pub const MLDSA65: SignatureScheme = SignatureScheme::MLDSA65;
+/// `mldsa87` (`draft-ietf-tls-mldsa-06`): ML-DSA-87, FIPS 204, the CNSA 2.0 signature algorithm.
+pub const MLDSA87: SignatureScheme = SignatureScheme::MLDSA87;
 /// `ed25519`; recognised, not supported.
 pub const ED25519: SignatureScheme = SignatureScheme(0x0807);
 /// `ed448`; recognised, not supported.
@@ -133,6 +147,9 @@ pub enum PublicKeyMaterial<'a> {
     },
     /// An uncompressed SEC1 point (`04 || X || Y`), 65 octets for P-256 and 97 for P-384.
     Ec(&'a [u8]),
+    /// An ML-DSA public key as FIPS 204 Algorithm 22 encodes it (the `subjectPublicKey` octets of RFC 9881 section 4):
+    /// 1312, 1952 or 2592 octets for ML-DSA-44, ML-DSA-65 and ML-DSA-87.
+    MlDsa(&'a [u8]),
 }
 
 /// What the helper tolerates beyond the defaults.
@@ -152,6 +169,7 @@ enum Kind {
     Pkcs1,
     Pss,
     Ecdsa(Curve),
+    MlDsa(ParameterSet),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -185,6 +203,9 @@ fn classify(scheme: SignatureScheme) -> Result<Spec, Error> {
         0x0804 | 0x0809 => (Kind::Pss, HashAlg::Sha256, true),
         0x0805 | 0x080a => (Kind::Pss, HashAlg::Sha384, true),
         0x0806 | 0x080b => (Kind::Pss, HashAlg::Sha512, true),
+        0x0904 => (Kind::MlDsa(ParameterSet::MlDsa44), HashAlg::Sha256, true),
+        0x0905 => (Kind::MlDsa(ParameterSet::MlDsa65), HashAlg::Sha256, true),
+        0x0906 => (Kind::MlDsa(ParameterSet::MlDsa87), HashAlg::Sha256, true),
         0x0807 | 0x0808 => return Err(Error::Unsupported("signature scheme")),
         _ => return Err(ILLEGAL),
     };
@@ -257,6 +278,25 @@ fn verify_legacy(
     }
 }
 
+/// `ML-DSA.Verify` of `content` with the empty context (`draft-ietf-tls-mldsa-06` section 3.2, RFC 9881 section 3).
+fn verify_mldsa(
+    set: ParameterSet,
+    key: &PublicKeyMaterial<'_>,
+    content: &[u8],
+    sig: &[u8],
+) -> Result<(), Error> {
+    let PublicKeyMaterial::MlDsa(pk) = key else {
+        return Err(ILLEGAL);
+    };
+    // A key that is no ML-DSA key at all is a bad certificate; one of another parameter set than the scheme names is
+    // a scheme that does not fit the key, as for a curve.
+    let have = ParameterSet::from_public_key_len(pk.len()).ok_or(BAD_KEY)?;
+    if have != set {
+        return Err(ILLEGAL);
+    }
+    mldsa::verify(pk, content, &[], sig).map_err(|_| DECRYPT)
+}
+
 /// Verifies `sig` over `content` with the strict [`Policy`].
 ///
 /// # Errors
@@ -294,6 +334,13 @@ pub fn verify_with_policy(
         ProtocolVersion::Tls13 if !spec.tls13 => return Err(ILLEGAL),
         ProtocolVersion::Tls12 if legacy_hash && !policy.allow_legacy => return Err(ILLEGAL),
         _ => {}
+    }
+    if let Kind::MlDsa(set) = spec.kind {
+        // ML-DSA hashes the message itself (the `hash` of the spec is unused); the draft covers TLS 1.3 only.
+        if version != ProtocolVersion::Tls13 {
+            return Err(ILLEGAL);
+        }
+        return verify_mldsa(set, key, content, sig);
     }
     let hasher = Hasher;
     let digest = hasher.digest(spec.hash, &[content]);

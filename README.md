@@ -138,7 +138,7 @@ Exit codes: 0 ok, 1 handshake or peer failure, 2 usage, 3 trust failure, 4 I/O o
 |---|---|
 | Hashes and MACs | `hash`, `sha1`, `sha2`, `sha3` (FIPS 202), `hmac`, `hkdf`, `prf`, `md5` (TLS 1.0 and 1.1 only) |
 | Symmetric ciphers | `aes`, `cbc`, `gcm`, `chacha`, `aead` |
-| Public key | `bignum`, `rsa`, `x25519`, `ffdhe`, `p256`, `p384`, `p521`, `ecdsa`, `sigverify` |
+| Public key | `bignum`, `rsa`, `x25519`, `ffdhe`, `p256`, `p384`, `p521`, `ecdsa`, `mldsa` (FIPS 204: ML-DSA-44, -65, -87), `sigverify` |
 | Support | `ct`, `error`, `wire` |
 | Record layer | `record` |
 | Client front end | `tls` |

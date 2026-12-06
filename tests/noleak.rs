@@ -444,6 +444,18 @@ const INVENTORY: &[(&str, &str, Class, &str)] = &[
         "a validated public value, which is on the wire",
     ),
     (
+        "mldsa.rs",
+        "MlDsaKey",
+        Class::Secret,
+        "an ML-DSA private key (the expanded FIPS 204 encoding: K, s1, s2, t0) and the seed it was made from",
+    ),
+    (
+        "mldsa.rs",
+        "PublicKey",
+        Class::Public,
+        "an ML-DSA public key, which is in the certificate",
+    ),
+    (
         "tls13.rs",
         "ExtraSecrets",
         Class::Secret,
@@ -2452,6 +2464,7 @@ fn no_secret_in_debug_or_error() {
     dtls_server_peer(&mut cov);
     dtls13_peers(&mut cov);
     signers(&mut cov);
+    mldsa_keys(&mut cov);
 
     // Every entry that holds a secret or plaintext was built and looked at.
     let mut unexercised = Vec::new();
@@ -2788,6 +2801,7 @@ const WIPES: &[(&str, &str, Wipe)] = &[
     ("tls13.rs", "ExtraSecrets", Own),
     ("ffdhe.rs", "SecretKey", Via("ct.rs", "Secret")),
     ("ffdhe.rs", "SharedSecret", Via("ct.rs", "Secret")),
+    ("mldsa.rs", "MlDsaKey", Via("ct.rs", "Secret")),
     ("tls13.rs", "Handshake", Via("tls13_keys.rs", "Secret")),
     ("tls13.rs", "Secrets", Via("tls13_keys.rs", "Secret")),
     ("tls13.rs", "TrafficKeys", Via("tls13_keys.rs", "Secret")),
@@ -3454,6 +3468,48 @@ fn tls13_server_and_resumption(cov: &mut Coverage) {
 // ------------------------------------------------------------------ the ready-made signers
 
 /// The signers print no key, and a signing error is a fixed string.
+/// ML-DSA: the private key, the seed, an error from a refused operation, and the public key (public, so only its
+/// `Debug` is looked at for the private octets).
+fn mldsa_keys(cov: &mut Coverage) {
+    use tlskit::mldsa::{MlDsaKey, ParameterSet};
+    for set in [
+        ParameterSet::MlDsa44,
+        ParameterSet::MlDsa65,
+        ParameterSet::MlDsa87,
+    ] {
+        let seed: [u8; 32] = arr(111);
+        let key = MlDsaKey::from_seed(set, &seed);
+        let sk = key.private_key_bytes().to_vec();
+        // K (octets 32..64), a stretch of s1 and s2, and t0 are the secret parts of the encoding.
+        let marks: Marks = vec![
+            ("mldsa seed", &seed),
+            ("mldsa K", &sk[32..64]),
+            ("mldsa s1 and s2", &sk[200..300]),
+            ("mldsa t0", &sk[sk.len() - 100..]),
+        ];
+        assert_debug_clean("mldsa::MlDsaKey", &key, &marks);
+        assert_debug_clean(
+            "mldsa::MlDsaKey (from octets)",
+            &MlDsaKey::from_private_key_bytes(set, &sk).unwrap(),
+            &marks,
+        );
+        assert_debug_clean("mldsa::PublicKey", key.public_key(), &marks);
+        cov.hit("mldsa.rs", "MlDsaKey");
+        cov.hit("mldsa.rs", "PublicKey");
+        // A signature is public, but the errors of a refused sign, verify or import carry no input.
+        let e = key.sign_deterministic(b"m", &[0u8; 256]).unwrap_err();
+        assert_error_clean("mldsa context too long", &e, &marks);
+        let e = MlDsaKey::from_private_key_bytes(set, &sk[1..]).unwrap_err();
+        assert_error_clean("mldsa private key length", &e, &marks);
+        let mut bad = sk.clone();
+        bad[0] ^= 1;
+        let e = MlDsaKey::from_private_key_bytes(set, &bad).unwrap_err();
+        assert_error_clean("mldsa inconsistent key", &e, &marks);
+        let e = key.public_key().verify(b"m", b"", &[0u8; 10]).unwrap_err();
+        assert_error_clean("mldsa signature length", &e, &marks);
+    }
+}
+
 fn signers(cov: &mut Coverage) {
     use tlskit::signer::{EcdsaSigner, RsaPkcs1Signer, RsaPssSigner};
     let key = tls12_support::rsa_key();
