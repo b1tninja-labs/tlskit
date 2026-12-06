@@ -42,7 +42,7 @@
 //!
 //! | Layer | Modules |
 //! |---|---|
-//! | Hashes and MACs | `hash`, `sha1`, `sha2`, `hmac`, `hkdf`, `prf`, `md5` (for TLS 1.0 and 1.1 only) |
+//! | Hashes and MACs | `hash`, `sha1`, `sha2`, `sha3` (FIPS 202: SHA3-224 to SHA3-512, SHAKE128, SHAKE256), `hmac`, `hkdf`, `prf`, `md5` (for TLS 1.0 and 1.1 only) |
 //! | Symmetric ciphers | `aes`, `cbc`, `gcm`, `chacha`, `aead` |
 //! | Public key | `bignum`, `rsa` (verify; PKCS#1 v1.5 encryption and decryption only for the flagged RSA key exchange), `x25519`, `ffdhe` (RFC 7919 groups), `p256`, `p384`, `p521`, `ecdsa`, `sigverify` (signature check for an Authenticator) |
 //! | Support | `ct` (constant time, zeroise), `error`, `wire` (bounds-checked reader and writer) |
@@ -101,6 +101,7 @@ pub mod resume;
 pub mod rsa;
 pub mod sha1;
 pub mod sha2;
+pub mod sha3;
 pub mod signer;
 pub mod sigverify;
 pub mod tls;

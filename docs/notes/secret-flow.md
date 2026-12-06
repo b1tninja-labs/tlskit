@@ -265,6 +265,7 @@ AArch64 application cores).
 | `gcm` | CT | carry-less product by `u64` multiplies over bit-masked operands (no table, no per-bit mask); tag compare is `ct::eq`; plaintext released only after the tag check |
 | `chacha`, `poly1305` | CT | add, rotate, xor, 32x32 to 64 multiplies (platform); final reduction by a mask behind `black_box` |
 | `sha1`, `sha2`, `Block` | CT | indices are round numbers and lengths; the only tables are `K256`/`K512`, indexed by round number |
+| `sha3` (Keccak-f, the sponge) | CT | the 17 branch sites are loops and `min` over the rate position and the input and output lengths, which are public; the permutation indexes fixed lane positions and the constant tables by round and lane number; read 2026-12-06 with the module, not re-read against disassembly |
 | `hmac`, `hkdf`, `prf` | CT | key and output lengths public; `Hmac::verify` uses `ct::eq` |
 | `mont::Field` | CT | fixed loops, masks behind `black_box`; `pow` branches and indexes on its exponent, always a public modulus-derived constant |
 | `x25519` | CT | fixed 255-step ladder, `cswap` by mask |
@@ -569,6 +570,7 @@ see a new `==` on a secret in an `engine` file.
 | `src/rsa.rs` | secret | 108 | 4 |
 | `src/sha1.rs` | secret | 1 | 0 |
 | `src/sha2.rs` | secret | 0 | 0 |
+| `src/sha3.rs` | secret | 17 | 0 |
 | `src/sigverify.rs` | public | - | 0 |
 | `src/signer.rs` | engine | - | 0 |
 | `src/tls.rs` | engine | - | 0 |

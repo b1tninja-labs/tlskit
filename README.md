@@ -17,7 +17,7 @@ summarises it; if they disagree, the matrix is right.
   keying material exporter and channel bindings (`exporter`), KeyUpdate, HelloRetryRequest, the extended main secret
   policy, deferred authentication verdicts, one-record-per-write, and the RFC 8448 traces byte for byte.
 - Record layer for TLS 1.2, TLS 1.3 and DTLS 1.2 records with a replay window (`record`).
-- Primitives: `hash`, `sha1`, `sha2`, `hmac`, `hkdf`, `prf`, `ct`, `aes`, `cbc`, `gcm`, `chacha`, `aead`, `bignum`,
+- Primitives: `hash`, `sha1`, `sha2`, `sha3`, `hmac`, `hkdf`, `prf`, `ct`, `aes`, `cbc`, `gcm`, `chacha`, `aead`, `bignum`,
   `rsa` (verify; PKCS#1 v1.5 encryption and decryption only for the flagged RSA key exchange), `x25519`, `ffdhe`, `p256`, `p384`, `p521`,
   `ecdsa`, and `sigverify` (the signature check an `Authenticator` calls). Support: `wire`, `error`, `auth`.
 - Server roles, as **test peers** and not hardened for internet exposure: `tls13_server`, `tls12_server`, with resumption (`tls13_server_resume`, `tls12_server_resume`).
@@ -136,7 +136,7 @@ Exit codes: 0 ok, 1 handshake or peer failure, 2 usage, 3 trust failure, 4 I/O o
 
 | Layer | Modules |
 |---|---|
-| Hashes and MACs | `hash`, `sha1`, `sha2`, `hmac`, `hkdf`, `prf`, `md5` (TLS 1.0 and 1.1 only) |
+| Hashes and MACs | `hash`, `sha1`, `sha2`, `sha3` (FIPS 202), `hmac`, `hkdf`, `prf`, `md5` (TLS 1.0 and 1.1 only) |
 | Symmetric ciphers | `aes`, `cbc`, `gcm`, `chacha`, `aead` |
 | Public key | `bignum`, `rsa`, `x25519`, `ffdhe`, `p256`, `p384`, `p521`, `ecdsa`, `sigverify` |
 | Support | `ct`, `error`, `wire` |
