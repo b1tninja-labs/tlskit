@@ -83,11 +83,31 @@ pub struct Config {
     /// unchanged for a caller that never heard of connection IDs) offers nothing. A non-empty value must be 1 to 255
     /// octets, and all the connection IDs this client issues later have its length.
     pub connection_id: Option<Vec<u8>>,
+    /// Also offer DTLS 1.2 in the same ClientHello (set by [`crate::dtls_dual::Client`]; a caller of this engine alone
+    /// leaves it `None`): the DTLS 1.2 suites, groups and signature schemes join the lists, `supported_versions` names 0xfefd
+    /// beside 0xfefc, and the DTLS 1.2 extensions (`extended_master_secret`, `renegotiation_info`, `ec_point_formats`) are
+    /// sent (RFC 9147 section 5.3).
+    pub v12: Option<V12Offer>,
     /// Offer `post_handshake_auth` (RFC 9846 section 4.3.6): the server may then request a client certificate at any
     /// time after the handshake, and the client answers from the credentials of [`Client::set_client_credentials`]
     /// (an empty Certificate when none fits). Off by default; a PSK handshake with an external PSK never uses it.
     pub post_handshake_auth: bool,
 }
+
+/// What a dual-stack ClientHello adds for DTLS 1.2 (see [`Config::v12`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct V12Offer {
+    /// The DTLS 1.2 cipher suite code points, most preferred first.
+    pub cipher_suites: Vec<u16>,
+    /// The DTLS 1.2 `supported_groups` not already listed for DTLS 1.3.
+    pub groups: Vec<u16>,
+    /// The DTLS 1.2 `signature_algorithms` not already listed for DTLS 1.3.
+    pub signature_schemes: Vec<u16>,
+}
+
+const EXTENDED_MASTER_SECRET: u16 = 23;
+const RENEGOTIATION_INFO: u16 = 0xFF01;
+const EC_POINT_FORMATS: u16 = 11;
 
 /// The smallest `pmtu` the engines accept: one octet of a handshake fragment in a protected record.
 pub const MIN_PMTU: usize = dtls13_flight::MIN_PMTU;
@@ -118,6 +138,7 @@ impl Default for Config {
             min_pmtu: 512,
             timer: dtls_timer::Config::default(),
             reassembly: Limits::default(),
+            v12: None,
             connection_id: None,
             post_handshake_auth: false,
         }
@@ -172,6 +193,8 @@ pub struct Client<A: Authenticator> {
     early_sent: u64,
     /// The server selected the first PSK (early data needs that).
     psk_first: bool,
+    /// The body of the first ClientHello (the one a dual-stack client's DTLS 1.2 engine adopts).
+    first_hello: Vec<u8>,
 }
 
 /// What became of the early data this client offered.
@@ -285,6 +308,7 @@ impl<A: Authenticator> Client<A> {
             early_max: 0,
             early_sent: 0,
             psk_first: false,
+            first_hello: Vec::new(),
         };
         let first = c.cfg.groups[0].0;
         c.add_share(first)?;
@@ -346,6 +370,11 @@ impl<A: Authenticator> Client<A> {
             for s in &self.cfg.cipher_suites {
                 w.u16(s.0);
             }
+            if let Some(o) = &self.cfg.v12 {
+                for s in &o.cipher_suites {
+                    w.u16(*s);
+                }
+            }
             Ok(())
         })?;
         w.vec8(|w| {
@@ -356,6 +385,9 @@ impl<A: Authenticator> Client<A> {
             put_ext(w, ext::SUPPORTED_VERSIONS, |w| {
                 w.vec8(|w| {
                     w.u16(DTLS13_VERSION);
+                    if self.cfg.v12.is_some() {
+                        w.u16(LEGACY_VERSION);
+                    }
                     Ok(())
                 })
             })?;
@@ -364,6 +396,13 @@ impl<A: Authenticator> Client<A> {
                     for g in &self.cfg.groups {
                         w.u16(g.0);
                     }
+                    if let Some(o) = &self.cfg.v12 {
+                        for g in &o.groups {
+                            if !self.cfg.groups.iter().any(|x| x.0 == *g) {
+                                w.u16(*g);
+                            }
+                        }
+                    }
                     Ok(())
                 })
             })?;
@@ -371,6 +410,13 @@ impl<A: Authenticator> Client<A> {
                 w.vec16(|w| {
                     for s in &self.cfg.signature_algorithms {
                         w.u16(*s);
+                    }
+                    if let Some(o) = &self.cfg.v12 {
+                        for s in &o.signature_schemes {
+                            if !self.cfg.signature_algorithms.contains(s) {
+                                w.u16(*s);
+                            }
+                        }
                     }
                     Ok(())
                 })
@@ -412,6 +458,18 @@ impl<A: Authenticator> Client<A> {
                 put_ext(w, EXT_CONNECTION_ID, |w| {
                     w.vec8(|w| {
                         w.bytes(cid);
+                        Ok(())
+                    })
+                })?;
+            }
+            if self.cfg.v12.is_some() {
+                // What a DTLS 1.2 server expects of a client (RFC 7627 section 5.1, RFC 5746 section 3.2, RFC 8422
+                // section 5.1.2); a DTLS 1.3 server ignores them.
+                put_ext(w, EXTENDED_MASTER_SECRET, |_| Ok(()))?;
+                put_ext(w, RENEGOTIATION_INFO, |w| w.vec8(|_| Ok(())))?;
+                put_ext(w, EC_POINT_FORMATS, |w| {
+                    w.vec8(|w| {
+                        w.u8(0);
                         Ok(())
                     })
                 })?;
@@ -458,6 +516,9 @@ impl<A: Authenticator> Client<A> {
             let mut m = whole(HT_CLIENT_HELLO, &body)?;
             p.finish_binders(&mut m, offer)?;
             body = m[4..].to_vec();
+        }
+        if !self.hrr_seen && self.first_hello.is_empty() {
+            self.first_hello.clone_from(&body);
         }
         let msg = whole(HT_CLIENT_HELLO, &body)?;
         if early {
@@ -1101,6 +1162,30 @@ impl<A: Authenticator> Client<A> {
     /// `Error::Invalid` when no connection ID was negotiated.
     pub fn use_spare_connection_id(&mut self) -> Result<bool> {
         self.conn.use_spare_cid()
+    }
+
+    /// The first ClientHello's body with the empty `legacy_cookie` taken out: the TLS form a DTLS 1.2 engine adopts
+    /// ([`crate::dtls::Client::continue_after_client_hello`]).
+    ///
+    /// # Errors
+    ///
+    /// `Error::Invalid` before a ClientHello was built or when it does not parse.
+    pub(crate) fn first_hello_tls_form(&self) -> Result<Vec<u8>> {
+        let b = &self.first_hello;
+        let sid = usize::from(*b.get(34).ok_or(Error::Invalid("ClientHello"))?);
+        let at = 35 + sid;
+        if b.get(at) != Some(&0) {
+            return Err(Error::Invalid("ClientHello legacy_cookie"));
+        }
+        let mut out = b[..at].to_vec();
+        out.extend_from_slice(&b[at + 1..]);
+        Ok(out)
+    }
+
+    /// Takes the engine apart: the Authenticator, the credentials and the policy the caller gave (a dual-stack client
+    /// hands them to the DTLS 1.2 engine).
+    pub(crate) fn into_parts(self) -> (A, Vec<ClientCredential>, CertificateRequestPolicy) {
+        (self.auth, self.credentials, self.cert_policy)
     }
 
     /// What became of the early data this client offered.

@@ -285,6 +285,60 @@ impl<A: Authenticator> Client<A> {
         Ok(client)
     }
 
+    /// Starts an association whose `ClientHello` was built and sent elsewhere: the dual-stack client of
+    /// [`crate::dtls_dual`] offers DTLS 1.3 and DTLS 1.2 in one message and hands the association to this engine when the
+    /// server answers as a DTLS 1.2 server. `hello_body` is that message's body in TLS form (see
+    /// [`tls12::Handshake::continue_after_client_hello_dtls`]); the engine takes it as its own first flight (the datagrams
+    /// it queues are a repeat of what is on the wire, the timer starts at `now_ms`).
+    ///
+    /// # Errors
+    ///
+    /// As [`Client::new`], and the errors of [`tls12::Handshake::continue_after_client_hello_dtls`].
+    pub fn continue_after_client_hello(
+        config: Config,
+        offered: tls12::Offered,
+        rng: Box<dyn Random + Send>,
+        auth: A,
+        now_ms: u64,
+        hello_body: &[u8],
+    ) -> Result<Self> {
+        if config.pmtu < MIN_PMTU {
+            return Err(Error::Invalid("path MTU below the DTLS minimum"));
+        }
+        if config.min_pmtu < MIN_PMTU {
+            return Err(Error::Invalid("minimum path MTU below the DTLS minimum"));
+        }
+        validate_timer(&config.timer)?;
+        let engine =
+            Handshake::continue_after_client_hello_dtls(config.tls, offered, rng, hello_body)?;
+        let mut tx = DtlsSender::new();
+        tx.set_pmtu(Some(config.pmtu));
+        let mut client = Self {
+            engine,
+            auth,
+            tx,
+            rx: DtlsReceiver::new(),
+            reassembly: Reassembler::new(config.reassembly)?,
+            timer: Retransmitter::new(Role::Client, config.timer),
+            cookie: CookieExchange::new(config.max_hello_verify_requests),
+            pmtu: config.pmtu,
+            min_pmtu: config.min_pmtu.min(config.pmtu),
+            phase: Phase::Hello,
+            hello_seq: 0,
+            server_replied: false,
+            flight: Vec::new(),
+            out: VecDeque::new(),
+            events: VecDeque::new(),
+            future: VecDeque::new(),
+            early: VecDeque::new(),
+            peer_duplicate: false,
+            peer_alert: None,
+            epoch_advanced: false,
+        };
+        client.send_hello(now_ms)?;
+        Ok(client)
+    }
+
     /// True once the handshake is complete and until the association ends.
     #[must_use]
     pub fn is_established(&self) -> bool {

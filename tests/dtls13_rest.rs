@@ -8,6 +8,7 @@
 //! reordering, small datagrams), an independent computation of the PSK binder and the early traffic keys written in this
 //! file from the RFC text, and hostile-datagram sweeps under `catch_unwind`. Notes: `docs/notes/dtls13-rest.md`;
 //! mutation record: `docs/notes/mutations-dtls13-rest.md`.
+#![allow(missing_docs, dead_code)]
 #![allow(
     clippy::pedantic,
     clippy::type_complexity,
@@ -1687,4 +1688,569 @@ fn hostile_client_authentication_datagrams_never_panic_and_never_authenticate_a_
         }
     }
     assert!(runs > 100, "{runs}");
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The dual-stack DTLS 1.2 / 1.3 client and server.
+
+use tlskit::auth::Authenticator;
+use tlskit::dtls_dual::{
+    Client as DualClient, Config as DualConfig, Event as DualEvent, Server as DualServer, Version,
+};
+use tlskit::dtls_server::{Config as Server12Config, Server as Server12};
+use tlskit::tls12_server::{Credential, ServerConfig};
+
+/// An `Authenticator` for the DTLS 1.3 CertificateVerify and the DTLS 1.2 ServerKeyExchange alike: it verifies
+/// `signed_content` with the known key (the chain is opaque to the engines and to this test).
+#[derive(Default)]
+pub struct DualAuth {
+    pub versions: Vec<tlskit::auth::ProtocolVersion>,
+}
+
+impl Authenticator for DualAuth {
+    fn authenticate_server(&mut self, a: &tlskit::auth::ServerAuth<'_>) -> Verdict {
+        self.versions.push(a.version);
+        let pk = tlskit::p256::SecretKey::from_bytes(&ECDSA256_SECRET)
+            .unwrap()
+            .public_key();
+        let digest = Sha256::digest(a.signed_content);
+        if a.scheme.0 == 0x0403
+            && tlskit::ecdsa::p256::verify_der(&pk, digest.as_bytes(), a.signature).is_ok()
+        {
+            Verdict::Accept
+        } else {
+            Verdict::Reject(Alert::DecryptError)
+        }
+    }
+}
+
+use tlskit::auth::Verdict;
+
+fn tls12_random(seed: u64) -> Box<dyn tlskit::tls12::Random + Send> {
+    Box::new(IssuerRandom(common::Rng(seed)))
+}
+
+pub fn dual_config(pmtu: usize) -> DualConfig {
+    let mut v13 = client_cfg(pmtu);
+    v13.server_name = Some("example.test".to_owned());
+    let mut v12 = tlskit::dtls::Config::default();
+    v12.tls.server_name = Some("example.test".to_owned());
+    v12.tls.signature_schemes = vec![tlskit::auth::SignatureScheme::ECDSA_SECP256R1_SHA256];
+    v12.pmtu = pmtu;
+    DualConfig { v13, v12 }
+}
+
+fn server12(pmtu: usize, seed: u64) -> Server12 {
+    server12_with(pmtu, seed, true)
+}
+
+fn server12_with(pmtu: usize, seed: u64, require_cookie: bool) -> Server12 {
+    let mut tls = ServerConfig::new(vec![Credential::ecdhe(big_chain(), Box::new(signer()))]);
+    tls.cipher_suites = vec![tlskit::tls12_msg::CipherSuite::ECDHE_ECDSA_AES_128_GCM_SHA256];
+    let mut c = Server12Config::new(tls, ADDRESS.to_vec(), SECRET);
+    c.pmtu = pmtu;
+    c.require_cookie = require_cookie;
+    Server12::new(c, tls12_random(seed)).unwrap()
+}
+
+fn server13(pmtu: usize, seed: u64) -> tlskit::dtls13_server::Server<tlskit::signer::EcdsaSigner> {
+    new_server(server_cfg(pmtu), seed)
+}
+
+/// One end of a duel: what the little network below needs of an engine.
+pub trait End {
+    fn tx(&mut self) -> Option<Vec<u8>>;
+    fn rx(&mut self, now: u64, d: &[u8]);
+    fn deadline(&self) -> Option<u64>;
+    fn timeout(&mut self, now: u64);
+    fn established(&self) -> bool;
+    fn data(&mut self, now: u64, d: &[u8]);
+    fn events(&mut self) -> Vec<DualEvent>;
+}
+
+impl End for DualClient<DualAuth> {
+    fn tx(&mut self) -> Option<Vec<u8>> {
+        self.poll_transmit()
+    }
+    fn rx(&mut self, now: u64, d: &[u8]) {
+        let _ = self.handle_datagram(now, d);
+    }
+    fn deadline(&self) -> Option<u64> {
+        self.next_deadline()
+    }
+    fn timeout(&mut self, now: u64) {
+        let _ = self.handle_timeout(now);
+    }
+    fn established(&self) -> bool {
+        self.is_established()
+    }
+    fn data(&mut self, now: u64, d: &[u8]) {
+        let _ = self.send_application_data(now, d);
+    }
+    fn events(&mut self) -> Vec<DualEvent> {
+        std::iter::from_fn(|| self.poll_event()).collect()
+    }
+}
+
+impl End for DualServer<tlskit::signer::EcdsaSigner> {
+    fn tx(&mut self) -> Option<Vec<u8>> {
+        self.poll_transmit()
+    }
+    fn rx(&mut self, now: u64, d: &[u8]) {
+        let _ = self.handle_datagram(now, d);
+    }
+    fn deadline(&self) -> Option<u64> {
+        self.next_deadline()
+    }
+    fn timeout(&mut self, now: u64) {
+        let _ = self.handle_timeout(now);
+    }
+    fn established(&self) -> bool {
+        self.is_established()
+    }
+    fn data(&mut self, now: u64, d: &[u8]) {
+        let _ = self.send_application_data(now, d);
+    }
+    fn events(&mut self) -> Vec<DualEvent> {
+        std::iter::from_fn(|| self.poll_event()).collect()
+    }
+}
+
+/// A plain DTLS 1.2 server or client, or a plain DTLS 1.3 one, behind the same face.
+pub struct Plain12Server(pub Server12);
+pub struct Plain13Client(pub Client<Auth>);
+pub struct Plain12Client(pub tlskit::dtls::Client<DualAuth>);
+
+impl End for Plain12Server {
+    fn tx(&mut self) -> Option<Vec<u8>> {
+        self.0.poll_transmit()
+    }
+    fn rx(&mut self, now: u64, d: &[u8]) {
+        let _ = self.0.handle_datagram(now, d);
+    }
+    fn deadline(&self) -> Option<u64> {
+        self.0.next_deadline()
+    }
+    fn timeout(&mut self, now: u64) {
+        let _ = self.0.handle_timeout(now);
+    }
+    fn established(&self) -> bool {
+        self.0.is_established()
+    }
+    fn data(&mut self, _now: u64, d: &[u8]) {
+        let _ = self.0.send_application_data(d);
+    }
+    fn events(&mut self) -> Vec<DualEvent> {
+        std::iter::from_fn(|| self.0.poll_event())
+            .map(|e| match e {
+                tlskit::dtls::Event::HandshakeComplete => DualEvent::HandshakeComplete {
+                    version: Version::Dtls12,
+                },
+                tlskit::dtls::Event::ApplicationData(d) => DualEvent::ApplicationData(d),
+                tlskit::dtls::Event::Alert(a) => DualEvent::Alert(a),
+                tlskit::dtls::Event::Closed => DualEvent::Closed,
+            })
+            .collect()
+    }
+}
+
+impl End for Plain13Client {
+    fn tx(&mut self) -> Option<Vec<u8>> {
+        self.0.poll_transmit()
+    }
+    fn rx(&mut self, now: u64, d: &[u8]) {
+        let _ = self.0.handle_datagram(now, d);
+    }
+    fn deadline(&self) -> Option<u64> {
+        self.0.next_deadline()
+    }
+    fn timeout(&mut self, now: u64) {
+        let _ = self.0.handle_timeout(now);
+    }
+    fn established(&self) -> bool {
+        self.0.is_established()
+    }
+    fn data(&mut self, now: u64, d: &[u8]) {
+        let _ = self.0.send_application_data(now, d);
+    }
+    fn events(&mut self) -> Vec<DualEvent> {
+        std::iter::from_fn(|| self.0.poll_event())
+            .map(|e| match e {
+                Event::HandshakeComplete => DualEvent::HandshakeComplete {
+                    version: Version::Dtls13,
+                },
+                Event::ApplicationData(d) => DualEvent::ApplicationData(d),
+                Event::Alert(a) => DualEvent::Alert(a),
+                Event::Closed => DualEvent::Closed,
+                other => DualEvent::Dtls13(other),
+            })
+            .collect()
+    }
+}
+
+impl End for Plain12Client {
+    fn tx(&mut self) -> Option<Vec<u8>> {
+        self.0.poll_transmit()
+    }
+    fn rx(&mut self, now: u64, d: &[u8]) {
+        let _ = self.0.handle_datagram(now, d);
+    }
+    fn deadline(&self) -> Option<u64> {
+        self.0.next_deadline()
+    }
+    fn timeout(&mut self, now: u64) {
+        let _ = self.0.handle_timeout(now);
+    }
+    fn established(&self) -> bool {
+        self.0.is_established()
+    }
+    fn data(&mut self, _now: u64, d: &[u8]) {
+        let _ = self.0.send_application_data(d);
+    }
+    fn events(&mut self) -> Vec<DualEvent> {
+        std::iter::from_fn(|| self.0.poll_event())
+            .map(|e| match e {
+                tlskit::dtls::Event::HandshakeComplete => DualEvent::HandshakeComplete {
+                    version: Version::Dtls12,
+                },
+                tlskit::dtls::Event::ApplicationData(d) => DualEvent::ApplicationData(d),
+                tlskit::dtls::Event::Alert(a) => DualEvent::Alert(a),
+                tlskit::dtls::Event::Closed => DualEvent::Closed,
+            })
+            .collect()
+    }
+}
+
+impl End for tlskit::dtls13_server::Server<tlskit::signer::EcdsaSigner> {
+    fn tx(&mut self) -> Option<Vec<u8>> {
+        self.poll_transmit()
+    }
+    fn rx(&mut self, now: u64, d: &[u8]) {
+        let _ = self.handle_datagram(now, d);
+    }
+    fn deadline(&self) -> Option<u64> {
+        self.next_deadline()
+    }
+    fn timeout(&mut self, now: u64) {
+        let _ = self.handle_timeout(now);
+    }
+    fn established(&self) -> bool {
+        self.is_established()
+    }
+    fn data(&mut self, now: u64, d: &[u8]) {
+        let _ = self.send_application_data(now, d);
+    }
+    fn events(&mut self) -> Vec<DualEvent> {
+        std::iter::from_fn(|| self.poll_event())
+            .map(|e| match e {
+                Event::HandshakeComplete => DualEvent::HandshakeComplete {
+                    version: Version::Dtls13,
+                },
+                Event::ApplicationData(d) => DualEvent::ApplicationData(d),
+                Event::Alert(a) => DualEvent::Alert(a),
+                Event::Closed => DualEvent::Closed,
+                other => DualEvent::Dtls13(other),
+            })
+            .collect()
+    }
+}
+
+/// A small deterministic network between a client end and a server end.
+pub fn duel(
+    c: &mut dyn End,
+    s: &mut dyn End,
+    net: &Net,
+    seed: u64,
+    until: u64,
+) -> (Vec<DualEvent>, Vec<DualEvent>) {
+    let mut rng = common::Rng(seed);
+    let mut queue: Vec<(u64, u64, bool, Vec<u8>)> = Vec::new(); // (at, order, to_server, datagram)
+    let (mut cev, mut sev) = (Vec::new(), Vec::new());
+    let mut now = 0u64;
+    let mut order = 0u64;
+    let mut counter = 0usize;
+    let mut send = |queue: &mut Vec<(u64, u64, bool, Vec<u8>)>,
+                    rng: &mut common::Rng,
+                    now: u64,
+                    to_server: bool,
+                    d: Vec<u8>| {
+        let idx = counter;
+        counter += 1;
+        if net.drop.contains(&idx)
+            || (net.loss_permille > 0 && rng.next_u64() % 1000 < net.loss_permille)
+        {
+            return;
+        }
+        let copies = if net.dup_permille > 0 && rng.next_u64() % 1000 < net.dup_permille {
+            2
+        } else {
+            1
+        };
+        for _ in 0..copies {
+            let jitter = if net.jitter_ms > 0 {
+                rng.next_u64() % net.jitter_ms
+            } else {
+                0
+            };
+            order += 1;
+            queue.push((now + net.latency_ms + jitter, order, to_server, d.clone()));
+        }
+    };
+    loop {
+        while let Some(d) = c.tx() {
+            send(&mut queue, &mut rng, now, true, d);
+        }
+        while let Some(d) = s.tx() {
+            send(&mut queue, &mut rng, now, false, d);
+        }
+        cev.extend(c.events());
+        sev.extend(s.events());
+        let next_delivery = queue.iter().map(|q| (q.0, q.1)).min();
+        let next_timer = [c.deadline(), s.deadline()].into_iter().flatten().min();
+        let t = match (next_delivery.map(|d| d.0), next_timer) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => break,
+        };
+        if t > until {
+            break;
+        }
+        now = now.max(t);
+        if let Some((at, ord)) = next_delivery {
+            if at <= now {
+                let i = queue.iter().position(|q| q.0 == at && q.1 == ord).unwrap();
+                let (_, _, to_server, d) = queue.remove(i);
+                if to_server {
+                    s.rx(now, &d);
+                } else {
+                    c.rx(now, &d);
+                }
+                continue;
+            }
+        }
+        if c.deadline().is_some_and(|d| d <= now) {
+            c.timeout(now);
+        }
+        if s.deadline().is_some_and(|d| d <= now) {
+            s.timeout(now);
+        }
+    }
+    (cev, sev)
+}
+
+fn complete_version(events: &[DualEvent]) -> Option<Version> {
+    events.iter().find_map(|e| match e {
+        DualEvent::HandshakeComplete { version } => Some(*version),
+        _ => None,
+    })
+}
+
+fn lossy(seed_loss: u64) -> Net {
+    Net {
+        latency_ms: 8,
+        jitter_ms: 5,
+        loss_permille: seed_loss,
+        dup_permille: 80,
+        ..Net::default()
+    }
+}
+
+#[test]
+fn a_dual_stack_client_runs_the_version_the_server_speaks() {
+    for (pmtu, net, seed) in [
+        (1200usize, lossless(), 1u64),
+        (1200, lossy(150), 2),
+        (160, lossy(150), 3),
+    ] {
+        // Against a DTLS 1.3 server.
+        let mut c = DualClient::new(
+            dual_config(pmtu),
+            random(seed),
+            tls12_random(seed),
+            DualAuth::default(),
+            0,
+        )
+        .unwrap();
+        let mut s = server13(pmtu, seed + 50);
+        let (cev, sev) = duel(&mut c, &mut s, &net, seed, 300_000);
+        assert_eq!(
+            complete_version(&cev),
+            Some(Version::Dtls13),
+            "pmtu {pmtu}: {cev:?}"
+        );
+        assert_eq!(complete_version(&sev), Some(Version::Dtls13));
+        assert_eq!(c.version(), Some(Version::Dtls13));
+        // Against a DTLS 1.2 server (with the cookie exchange: the HelloVerifyRequest is answered by the adopted
+        // DTLS 1.2 engine).
+        let mut c = DualClient::new(
+            dual_config(pmtu),
+            random(seed),
+            tls12_random(seed),
+            DualAuth::default(),
+            0,
+        )
+        .unwrap();
+        let mut s = Plain12Server(server12(pmtu, seed + 60));
+        let (cev, sev) = duel(&mut c, &mut s, &net, seed, 300_000);
+        assert_eq!(
+            complete_version(&cev),
+            Some(Version::Dtls12),
+            "pmtu {pmtu}: {cev:?}"
+        );
+        assert_eq!(complete_version(&sev), Some(Version::Dtls12));
+        assert_eq!(c.version(), Some(Version::Dtls12));
+        // Application data flows in the version that was chosen.
+        c.send_application_data(500_000, b"from the dual client")
+            .unwrap();
+        let (_, sev) = duel(&mut c, &mut s, &lossless(), 9, 600_000);
+        assert!(
+            sev.iter().any(
+                |e| matches!(e, DualEvent::ApplicationData(d) if d == b"from the dual client")
+            )
+        );
+    }
+}
+
+/// RFC 9147 section 5.3: the dual ClientHello, field by field.
+#[test]
+fn the_dual_client_hello_is_one_message_both_protocols_can_answer() {
+    let mut c = DualClient::new(
+        dual_config(1200),
+        random(1),
+        tls12_random(1),
+        DualAuth::default(),
+        0,
+    )
+    .unwrap();
+    let datagram = c.poll_transmit().unwrap();
+    let ch = client_hello_of(&datagram);
+    let body = &ch[4..];
+    assert_eq!(&body[..2], &[0xFE, 0xFD], "legacy_version is DTLS 1.2");
+    let sid = usize::from(body[34]);
+    assert_eq!(sid, 0, "no legacy_session_id");
+    assert_eq!(body[35], 0, "legacy_cookie empty (RFC 9147 section 5.3)");
+    let mut r = tlskit::wire::Reader::new(&body[36..]);
+    let mut suites = r.vec16().unwrap();
+    let mut codes = Vec::new();
+    while !suites.is_empty() {
+        codes.push(suites.u16().unwrap());
+    }
+    assert!(codes.contains(&0x1301), "a DTLS 1.3 suite");
+    assert!(
+        codes.contains(&0xC02B),
+        "a DTLS 1.2 suite (ECDHE-ECDSA-AES128-GCM)"
+    );
+    r.vec8().unwrap();
+    let mut exts = r.vec16().unwrap();
+    let mut seen = Vec::new();
+    while !exts.is_empty() {
+        let t = exts.u16().unwrap();
+        let d = exts.vec16().unwrap().rest().to_vec();
+        if t == 43 {
+            assert_eq!(
+                d,
+                vec![4, 0xFE, 0xFC, 0xFE, 0xFD],
+                "supported_versions: DTLS 1.3 then DTLS 1.2"
+            );
+        }
+        seen.push(t);
+    }
+    for t in [0u16, 10, 11, 13, 23, 43, 51, 0xFF01] {
+        assert!(seen.contains(&t), "extension {t}");
+    }
+}
+
+#[test]
+fn a_dual_stack_client_with_a_server_that_asks_for_no_cookie() {
+    // Without a HelloVerifyRequest the first answer is a ServerHello and the rest of the DTLS 1.2 flight, in
+    // plaintext, which decides it (the ServerHello has no supported_versions naming 0xfefc).
+    for pmtu in [1200usize, 400] {
+        let mut c = DualClient::new(
+            dual_config(pmtu),
+            random(3),
+            tls12_random(3),
+            DualAuth::default(),
+            0,
+        )
+        .unwrap();
+        let mut s = Plain12Server(server12_with(pmtu, 4, false));
+        let (cev, _) = duel(&mut c, &mut s, &lossless(), 3, 60_000);
+        assert_eq!(
+            complete_version(&cev),
+            Some(Version::Dtls12),
+            "pmtu {pmtu}: {cev:?}"
+        );
+    }
+}
+
+#[test]
+fn a_dual_stack_server_serves_whichever_version_the_client_speaks() {
+    for (pmtu, net, seed) in [(1200usize, lossless(), 11u64), (160, lossy(120), 12)] {
+        for kind in 0..3 {
+            let mut s = DualServer::new(
+                Some(server13(pmtu, seed + 50)),
+                Some(server12(pmtu, seed + 60)),
+            )
+            .unwrap();
+            assert_eq!(
+                s.version(),
+                None,
+                "undecided until a ClientHello is read whole"
+            );
+            let (want, cev) = match kind {
+                0 => {
+                    let mut c = Plain13Client(new_client(client_cfg(pmtu), seed));
+                    (Version::Dtls13, duel(&mut c, &mut s, &net, seed, 300_000).0)
+                }
+                1 => {
+                    let mut c = Plain12Client(
+                        tlskit::dtls::Client::new(
+                            dual_config(pmtu).v12,
+                            tls12_random(seed),
+                            DualAuth::default(),
+                            0,
+                        )
+                        .unwrap(),
+                    );
+                    (Version::Dtls12, duel(&mut c, &mut s, &net, seed, 300_000).0)
+                }
+                _ => {
+                    let mut c = DualClient::new(
+                        dual_config(pmtu),
+                        random(seed),
+                        tls12_random(seed),
+                        DualAuth::default(),
+                        0,
+                    )
+                    .unwrap();
+                    (Version::Dtls13, duel(&mut c, &mut s, &net, seed, 300_000).0)
+                }
+            };
+            assert_eq!(
+                complete_version(&cev),
+                Some(want),
+                "pmtu {pmtu} kind {kind}: {cev:?}"
+            );
+            assert_eq!(s.version(), Some(want), "pmtu {pmtu} kind {kind}");
+            assert!(s.is_established());
+        }
+    }
+    // A server with only one engine serves only that version: a DTLS 1.2 client of a DTLS 1.3 only server gets
+    // no association (the DTLS 1.3 engine answers protocol_version), and a DTLS 1.3 client of a DTLS 1.2 only server
+    // gets none either.
+    let mut s = DualServer::new(Some(server13(1200, 70)), None).unwrap();
+    let mut c = Plain12Client(
+        tlskit::dtls::Client::new(
+            dual_config(1200).v12,
+            tls12_random(5),
+            DualAuth::default(),
+            0,
+        )
+        .unwrap(),
+    );
+    let (cev, _) = duel(&mut c, &mut s, &lossless(), 5, 20_000);
+    assert_eq!(complete_version(&cev), None);
+    assert_eq!(s.version(), Some(Version::Dtls13));
+    assert!(!s.is_established());
 }

@@ -988,6 +988,13 @@ const INVENTORY: &[(&str, &str, Class, &str)] = &[
         "the DTLS engine over the record layer: master secret, keys, plaintext queued for the caller",
     ),
     ("dtls.rs", "Event", Class::Plaintext, "ApplicationData"),
+    ("dtls_dual.rs", "Event", Class::Plaintext, "ApplicationData"),
+    (
+        "dtls13_client.rs",
+        "V12Offer",
+        Class::Public,
+        "the DTLS 1.2 suites, groups and schemes of a dual-stack ClientHello",
+    ),
     (
         "dtls13_client.rs",
         "Client",
@@ -2772,6 +2779,11 @@ const WIPES: &[(&str, &str, Wipe)] = &[
         No("plaintext handed to the caller, who owns it"),
     ),
     (
+        "dtls_dual.rs",
+        "Event",
+        No("plaintext handed to the caller, who owns it"),
+    ),
+    (
         "dtls13_client.rs",
         "Client",
         ViaGeneric("tls13_keys.rs", "Secret"),
@@ -3815,6 +3827,9 @@ fn dtls_client(cov: &mut Coverage) {
         assert_eq!(ev, Event::ApplicationData(plain.clone()));
         assert_debug_clean("dtls::Event::ApplicationData", &ev, &marks);
         cov.hit("dtls.rs", "Event");
+        let dual = tlskit::dtls_dual::Event::ApplicationData(plain.clone());
+        assert_debug_clean("dtls_dual::Event::ApplicationData", &dual, &marks);
+        cov.hit("dtls_dual.rs", "Event");
         let mut forged = p.server.app_datagram(&plain);
         *forged.last_mut().unwrap() ^= 1;
         // A record that fails authentication is dropped (RFC 6347 section 4.1.2.7); whatever is returned is clean.

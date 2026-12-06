@@ -496,3 +496,6 @@ paragraphs 3 to 6 (lines 2036-2075); RFC 9846 sections 4.3.6 (lines 2054-2066), 
 DTLS 1.3 Connection IDs (branch `dtls13rest`, 2026-12-06): RFC 9146 (PROPOSED STANDARD, 2022-03, current, updated by RFC 9853, no errata) sections 1 to 6 (RFC 9146 lines 102-340 and 402-451,
 `rfc_info`, `rfc_errata`), RFC 9147 section 4 paragraph 13 (lines 505-520), section 5.1 paragraphs 16 and 17 (1126-1137), section 9 and 9.1 (2227-2343), appendix A.4 (2863-2879). Not read: RFC 9146
 sections 7 to 9. `docs/notes/dtls13-rest.md` section 5.
+
+DTLS dual-stack client and server (branch `dtls13rest`, 2026-12-06): RFC 9147 section 5.2 paragraphs 4 to 8 (RFC 9147 lines 1182-1237) and section 5.3 (1238-1312), read through
+`rfc_read`; DTLS 1.2 is RFC 6347 (obsolete by RFC 9147, which restates none of it: the DTLS 1.2 engines' own notes are relied on). `docs/notes/dtls13-rest.md` section 3.

@@ -171,3 +171,36 @@ shared socket (the `AssociationTable` of section 4 could take it as its key).
 * The address rules (RFC 9146 section 6, RFC 9147 section 11 paragraph 7) are the caller's; see the ROADMAP row about the peer address update.
 
 Mutants: `docs/notes/mutations-dtls13-rest.md` section 5.
+
+## 3. The dual-stack DTLS 1.2 / 1.3 client and server (RFC 9147 sections 5.2 and 5.3)
+
+### Sources read (through `primarysource`, 2026-12-06)
+
+| Source | Cite line | What |
+|---|---|---|
+| RFC 9147 section 5.2 paragraphs 4 to 8 | RFC 9147 lines 1182-1237 | HelloVerifyRequest is not used by DTLS 1.3; a dual-stack client MUST be ready to interact with a DTLS 1.2 server |
+| section 5.3 | RFC 9147 lines 1238-1312 | ClientHello: `legacy_version` {254,253}; `supported_versions` lists 0xfefc (DTLS 1.3), 0xfefd and 0xfeff; the downgrade sentinels apply to DTLS 1.2 and 1.0; `legacy_session_id` and `legacy_cookie` rules; `legacy_cookie` non-empty in a DTLS 1.3 ClientHello is illegal_parameter |
+
+DTLS 1.2 itself is RFC 6347 (obsoleted by RFC 9147, which restates no DTLS 1.2 text): the DTLS 1.2 engines' own reading (`docs/notes/dtls.md`) is relied on.
+
+### Design
+
+* **One ClientHello for both.** `dtls13_client::Config::v12` (set by `dtls_dual::Client::new`) appends the DTLS 1.2 suites, groups and signature schemes to the
+  DTLS 1.3 lists, names 0xfefd beside 0xfefc in `supported_versions`, and adds `extended_master_secret`, `renegotiation_info` and `ec_point_formats`, the
+  extensions a DTLS 1.2 server expects (the DTLS 1.3 server ignores them).
+* **The decision** is read from the first datagram(s): a protected record or a ServerHello/HelloRetryRequest whose `supported_versions` is 0xfefc is DTLS 1.3;
+  a `HelloVerifyRequest`, a plaintext Certificate, ServerKeyExchange, CertificateRequest or ServerHelloDone, or a ServerHello without that extension (it may not
+  parse as a DTLS 1.3 one at all) is DTLS 1.2. A fragmented ServerHello is reassembled (bounded) first.
+* **The DTLS 1.2 engine adopts the ClientHello** already sent: `Handshake::continue_after_client_hello_dtls` takes the body in TLS form (the empty
+  `legacy_cookie` taken out), so `dtls_client_hello(cookie, seq)` regenerates the same message and then the cookie one; the transcript of the DTLS 1.2 handshake is
+  exactly what the server saw. `tls13_capable` is allowed there: it enables the downgrade sentinel check and builds nothing.
+* **The server** reassembles the first ClientHello out of its fragments, reads `supported_versions` and replays the held datagrams to the chosen engine; both
+  engines are stateless until then.
+
+### Decisions and limits
+
+* The DTLS 1.2 `Config` is validated when the fallback happens (the DTLS 1.2 engine is built then), not at `Client::new`; a DTLS 1.3 only configuration problem is still
+  found at once.
+* The client's `Authenticator` and client credentials go to whichever engine runs.
+* A DTLS 1.3 HelloRetryRequest from a server that also speaks DTLS 1.2 is handled by the DTLS 1.3 client; the dual ClientHello is rebuilt with the cookie extension.
+* Events are unified (`dtls_dual::Event`, with `Dtls13(..)` for the DTLS 1.3 only ones).

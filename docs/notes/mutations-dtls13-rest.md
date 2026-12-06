@@ -74,3 +74,18 @@ never produces the failing case and no scripted server with early data exists; t
 | `peek_connection_id` ignores the C bit | `dtls13::connection_ids_negotiation_new_connection_id_and_request_connection_id` |
 | `RequestConnectionId` accepted by a side that receives with an empty ID / `NewConnectionId` by one that sends with an empty ID | `dtls13_handshake::tests::connection_id_messages_follow_the_negotiated_directions` |
 | no limit on requests; a usage of 2 accepted | same |
+
+## 3. The dual-stack client and server
+
+| Mutant | Killed by |
+|---|---|
+| a HelloVerifyRequest or a plaintext DTLS 1.2 flight is not taken for DTLS 1.2 | `dtls13_rest::a_dual_stack_client_runs_the_version_the_server_speaks` |
+| a ServerHello without `supported_versions` naming 0xfefc is taken for DTLS 1.3 | `dtls13_rest::a_dual_stack_client_with_a_server_that_asks_for_no_cookie` |
+| the server always chooses DTLS 1.3 | `dtls13_rest::a_dual_stack_server_serves_whichever_version_the_client_speaks` |
+| the ClientHello carries no DTLS 1.2 suites | `dtls13_rest::a_dual_stack_client_runs_the_version_the_server_speaks` |
+| the cookie byte is not taken out of the adopted ClientHello | same |
+| `extended_master_secret`, `renegotiation_info` or 0xfefd missing from the dual ClientHello | `dtls13_rest::the_dual_client_hello_is_one_message_both_protocols_can_answer` (and the first) |
+
+Survivors (documented): the replay of the datagrams held before the version is known (it is needed only when the first answer is a fragmented ServerHello, which a
+lost datagram recovers from by retransmission anyway), and the `tls13_capable` flag that turns on the downgrade sentinel check of the adopted DTLS 1.2 engine (no
+peer that sends the sentinel exists in the test set).
