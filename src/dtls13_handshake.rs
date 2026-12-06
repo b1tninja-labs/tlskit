@@ -38,6 +38,17 @@ pub(crate) const HT_CERTIFICATE_REQUEST: u8 = 13;
 pub(crate) const HT_CERTIFICATE_VERIFY: u8 = 15;
 pub(crate) const HT_FINISHED: u8 = 20;
 pub(crate) const HT_KEY_UPDATE: u8 = 24;
+/// `request_connection_id` (RFC 9147 section 5.2, appendix A.4).
+pub(crate) const HT_REQUEST_CONNECTION_ID: u8 = 9;
+/// `new_connection_id` (RFC 9147 section 5.2, appendix A.4).
+pub(crate) const HT_NEW_CONNECTION_ID: u8 = 10;
+/// The `connection_id` extension (RFC 9146 section 3).
+pub(crate) const EXT_CONNECTION_ID: u16 = 54;
+/// How many `RequestConnectionId` messages one association answers before it ends with `too_many_cids_requested`
+/// (RFC 9147 section 9 paragraph 9: a MAY; the number is this crate's).
+pub(crate) const MAX_CID_REQUESTS: u32 = 16;
+/// How many spare connection IDs one association keeps (extra ones are discarded, section 9 paragraph 4).
+const MAX_SPARE_CIDS: usize = 16;
 
 /// The suite's hash.
 pub(crate) const fn alg_of(suite: Tls13Suite) -> HashAlg {
@@ -270,6 +281,21 @@ pub enum Event {
         /// The scheme of its CertificateVerify (`None` when it declined).
         scheme: Option<u16>,
     },
+    /// The peer sent `NewConnectionId` (RFC 9147 section 9): the connection IDs it wants this side to send with.
+    /// `immediate` says whether one is already in use (`cid_immediate`); the others wait for
+    /// [`crate::dtls13_client::Client::use_spare_connection_id`].
+    NewConnectionIds {
+        /// The connection IDs, in the order the peer gave them.
+        cids: Vec<Vec<u8>>,
+        /// `usage` was `cid_immediate`.
+        immediate: bool,
+    },
+    /// The peer sent `RequestConnectionId` (section 9): it wants `num_cids` more connection IDs of this side, which the
+    /// caller supplies with `send_new_connection_ids` (usage `cid_spare`, "as soon as possible", section 9 paragraph 9).
+    ConnectionIdsRequested {
+        /// The number of connection IDs wanted.
+        num_cids: u8,
+    },
     /// One 0-RTT application data record (epoch 1) the server accepted: it can be replayed by an attacker unless the
     /// replay defence of [`crate::dtls13_psk::ServerPsk::early_data`] holds, and it arrives before the handshake is
     /// complete (RFC 9147 section 5.6, RFC 9846 section 8 and appendix F.5).
@@ -299,6 +325,15 @@ impl core::fmt::Debug for Event {
             Self::HandshakeComplete => f.write_str("HandshakeComplete"),
             Self::ApplicationData(d) => write!(f, "ApplicationData({} octets)", d.len()),
             Self::EarlyData(d) => write!(f, "EarlyData({} octets)", d.len()),
+            Self::NewConnectionIds { cids, immediate } => f
+                .debug_struct("NewConnectionIds")
+                .field("count", &cids.len())
+                .field("immediate", immediate)
+                .finish(),
+            Self::ConnectionIdsRequested { num_cids } => f
+                .debug_struct("ConnectionIdsRequested")
+                .field("num_cids", num_cids)
+                .finish(),
             Self::PostHandshakeAuth { certificates, .. } => {
                 write!(f, "PostHandshakeAuth({} certificates)", certificates.len())
             }
@@ -462,6 +497,7 @@ pub(crate) fn server_hello_body(
     hrr_group: Option<u16>,
     cookie: Option<&[u8]>,
     psk: Option<u16>,
+    cid: Option<&[u8]>,
 ) -> Result<Vec<u8>> {
     let mut w = Writer::new();
     w.u16(LEGACY_VERSION);
@@ -501,6 +537,14 @@ pub(crate) fn server_hello_body(
             put_ext(w, ext::PRE_SHARED_KEY, |w| {
                 w.u16(i);
                 Ok(())
+            })?;
+        }
+        if let Some(c) = cid {
+            put_ext(w, EXT_CONNECTION_ID, |w| {
+                w.vec8(|w| {
+                    w.bytes(c);
+                    Ok(())
+                })
             })?;
         }
         Ok(())
@@ -591,8 +635,24 @@ pub(crate) struct Conn {
     pub(crate) base_transcript: Option<crate::tls13_keys::Transcript>,
     /// A client that offered `post_handshake_auth`: what it answers a request with.
     pub(crate) pha_client: Option<crate::dtls13_auth::PhaClient>,
+    /// The negotiated Connection ID state (RFC 9146, RFC 9147 section 9), when `connection_id` was exchanged.
+    pub(crate) cid: Option<CidState>,
     /// A server that asks for client certificates: the requests it has made and the responses under way.
     pub(crate) pha_server: Option<crate::dtls13_auth::PhaServer>,
+}
+
+/// Connection ID state of one association.
+pub(crate) struct CidState {
+    /// The connection ID this side receives with (possibly empty).
+    pub(crate) own: Vec<u8>,
+    /// The connection ID this side sends with now (possibly empty).
+    pub(crate) peer: Vec<u8>,
+    /// Spare connection IDs the peer supplied, in order.
+    spare: VecDeque<Vec<u8>>,
+    /// A `RequestConnectionId` of ours has not been answered.
+    request_unfulfilled: bool,
+    /// `RequestConnectionId` messages received.
+    requests_seen: u32,
 }
 
 /// What turns a received `NewSessionTicket` into a [`Ticket13`].
@@ -638,6 +698,7 @@ impl Conn {
             ticket_ctx: None,
             tickets: Vec::new(),
             early_budget: None,
+            cid: None,
             base_transcript: None,
             pha_client: None,
             pha_server: None,
@@ -865,6 +926,196 @@ impl Conn {
         self.peer_alert = Some(a);
     }
 
+    /// Applies the negotiated connection IDs (RFC 9146 section 3): `own` is what this side receives with, `peer` what it
+    /// sends with; either may be empty, which means no connection ID in that direction.
+    pub(crate) fn negotiate_cid(&mut self, own: Vec<u8>, peer: Vec<u8>) -> Result<()> {
+        self.link.rx.set_connection_id(&own)?;
+        self.link.tx.set_connection_id(&peer)?;
+        self.cid = Some(CidState {
+            own,
+            peer,
+            spare: VecDeque::new(),
+            request_unfulfilled: false,
+            requests_seen: 0,
+        });
+        Ok(())
+    }
+
+    /// Sends `NewConnectionId` with `cids` (RFC 9147 section 9): the receiver is to send with one of them (`immediate`) or
+    /// keep them spare. They must have the length of this side's own connection ID, which is how the record parser knows
+    /// where one ends; they are accepted from now on.
+    ///
+    /// # Errors
+    ///
+    /// `Error::Invalid` when no connection ID was negotiated or this side receives with an empty one (section 9 paragraph
+    /// 5), while an earlier `NewConnectionId` is unacknowledged (paragraph 4), or for a connection ID of another length.
+    pub(crate) fn send_new_cids(
+        &mut self,
+        now: u64,
+        cids: &[Vec<u8>],
+        immediate: bool,
+    ) -> Result<()> {
+        let state = self
+            .cid
+            .as_ref()
+            .filter(|s| !s.own.is_empty())
+            .ok_or(Error::Invalid(
+                "no connection id was negotiated for receiving",
+            ))?;
+        if self.phase != Phase::Established {
+            return Err(Error::Invalid("the handshake is not complete"));
+        }
+        if self.link.has_flight(Kind::NewCid) {
+            return Err(Error::Invalid(
+                "a NewConnectionId is already unacknowledged",
+            ));
+        }
+        if cids.is_empty() && immediate {
+            return Err(Error::Invalid("cid_immediate without a connection id"));
+        }
+        if cids.iter().any(|c| c.len() != state.own.len()) {
+            return Err(Error::Invalid(
+                "connection ids are as long as this side's own",
+            ));
+        }
+        let mut w = Writer::new();
+        w.vec16(|w| {
+            for c in cids {
+                w.vec8(|w| {
+                    w.bytes(c);
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        })?;
+        w.u8(u8::from(!immediate));
+        for c in cids {
+            self.link.rx.add_connection_id(c)?;
+        }
+        let epoch = self.link.active_tx;
+        self.link.start_flight(
+            Kind::NewCid,
+            alloc::vec![(HT_NEW_CONNECTION_ID, w.into_vec(), epoch)],
+            now,
+        )?;
+        Ok(())
+    }
+
+    /// Sends `RequestConnectionId` for `num_cids` connection IDs (section 9 paragraph 9).
+    ///
+    /// # Errors
+    ///
+    /// `Error::Invalid` when no connection ID was negotiated or this side sends with an empty one (paragraph 5), while an
+    /// earlier request is unanswered or unacknowledged.
+    pub(crate) fn request_cids(&mut self, now: u64, num_cids: u8) -> Result<()> {
+        let state = self
+            .cid
+            .as_mut()
+            .filter(|s| !s.peer.is_empty())
+            .ok_or(Error::Invalid("no connection id is sent with"))?;
+        if self.phase != Phase::Established {
+            return Err(Error::Invalid("the handshake is not complete"));
+        }
+        if state.request_unfulfilled || self.link.has_flight(Kind::RequestCid) {
+            return Err(Error::Invalid("an earlier request is unfulfilled"));
+        }
+        state.request_unfulfilled = true;
+        let epoch = self.link.active_tx;
+        self.link.start_flight(
+            Kind::RequestCid,
+            alloc::vec![(HT_REQUEST_CONNECTION_ID, alloc::vec![num_cids], epoch)],
+            now,
+        )?;
+        Ok(())
+    }
+
+    /// Sends with the next spare connection ID the peer supplied (a new path, section 9 paragraph 6). Returns false when
+    /// there is none.
+    ///
+    /// # Errors
+    ///
+    /// `Error::Invalid` when no connection ID was negotiated.
+    pub(crate) fn use_spare_cid(&mut self) -> Result<bool> {
+        let state = self
+            .cid
+            .as_mut()
+            .ok_or(Error::Invalid("no connection id was negotiated"))?;
+        let Some(next) = state.spare.pop_front() else {
+            return Ok(false);
+        };
+        self.link.tx.set_connection_id(&next)?;
+        state.peer = next;
+        Ok(true)
+    }
+
+    fn on_new_cid(&mut self, msg: &Message) -> Result<()> {
+        let unexpected = Error::Alert(Alert::UnexpectedMessage);
+        // The peer must not send it when it receives with an empty connection ID, which is the one this side sends with.
+        let state = self
+            .cid
+            .as_mut()
+            .filter(|s| !s.peer.is_empty())
+            .ok_or(unexpected)?;
+        let mut r = Reader::new(&msg.body);
+        let mut list = r.vec16()?;
+        let usage = r.u8()?;
+        r.finish()?;
+        if usage > 1 {
+            return Err(Error::Alert(Alert::IllegalParameter));
+        }
+        let mut cids = Vec::new();
+        while !list.is_empty() {
+            let c = list.vec8()?.rest();
+            if c.is_empty() {
+                return Err(Error::Alert(Alert::IllegalParameter));
+            }
+            cids.push(c.to_vec());
+        }
+        if usage == 0 {
+            let first = cids.first().ok_or(Error::Alert(Alert::IllegalParameter))?;
+            self.link.tx.set_connection_id(first)?;
+            state.peer.clone_from(first);
+            for c in cids.iter().skip(1) {
+                if state.spare.len() < MAX_SPARE_CIDS {
+                    state.spare.push_back(c.clone());
+                }
+            }
+        } else {
+            for c in &cids {
+                if state.spare.len() < MAX_SPARE_CIDS {
+                    state.spare.push_back(c.clone());
+                }
+            }
+            state.request_unfulfilled = false;
+        }
+        self.events.push_back(Event::NewConnectionIds {
+            cids,
+            immediate: usage == 0,
+        });
+        Ok(())
+    }
+
+    fn on_request_cid(&mut self, msg: &Message) -> Result<()> {
+        let unexpected = Error::Alert(Alert::UnexpectedMessage);
+        // The peer must not request while sending an empty connection ID, which is the one this side receives with.
+        let state = self
+            .cid
+            .as_mut()
+            .filter(|s| !s.own.is_empty())
+            .ok_or(unexpected)?;
+        let [num_cids] = msg.body.as_slice() else {
+            return Err(Error::Alert(Alert::DecodeError));
+        };
+        state.requests_seen += 1;
+        if state.requests_seen > MAX_CID_REQUESTS {
+            return Err(Error::Alert(Alert::TOO_MANY_CIDS_REQUESTED));
+        }
+        self.events.push_back(Event::ConnectionIdsRequested {
+            num_cids: *num_cids,
+        });
+        Ok(())
+    }
+
     /// A CertificateRequest after the handshake (RFC 9846 section 4.7.2): the client answers with Certificate,
     /// CertificateVerify (when a credential fits) and Finished as one flight, or `unexpected_message` when it did not
     /// offer `post_handshake_auth`.
@@ -937,6 +1188,8 @@ impl Conn {
             return Err(Error::Alert(Alert::UnexpectedMessage));
         }
         match msg.msg_type {
+            HT_NEW_CONNECTION_ID => self.on_new_cid(msg),
+            HT_REQUEST_CONNECTION_ID => self.on_request_cid(msg),
             HT_CERTIFICATE_REQUEST if self.client => self.on_pha_request(now, msg),
             HT_CERTIFICATE | HT_CERTIFICATE_VERIFY | HT_FINISHED if !self.client => {
                 self.on_pha_response(now, msg)
@@ -1105,6 +1358,116 @@ mod tests {
         c.link.active_tx = MAX_SENDER_EPOCH - 1;
         c.on_post_handshake(0, &ku, 3).unwrap();
         assert!(c.link.has_flight(Kind::KeyUpdate));
+    }
+
+    fn cid_conn(own: &[u8], peer: &[u8]) -> Conn {
+        let mut c = established();
+        c.client = false;
+        c.negotiate_cid(own.to_vec(), peer.to_vec()).unwrap();
+        c
+    }
+
+    fn msg(t: u8, body: &[u8]) -> Message {
+        Message {
+            msg_type: t,
+            message_seq: 0,
+            body: body.to_vec(),
+        }
+    }
+
+    /// RFC 9147 section 9 paragraphs 3 to 10: who may send and receive `NewConnectionId` and `RequestConnectionId`, and
+    /// what a violation costs (`unexpected_message`).
+    #[test]
+    fn connection_id_messages_follow_the_negotiated_directions() {
+        let unexpected = Err(Error::Alert(Alert::UnexpectedMessage));
+        let new_cid = |usage: u8, cids: &[&[u8]]| {
+            let mut w = Writer::new();
+            w.vec16(|w| {
+                for c in cids {
+                    w.vec8(|w| {
+                        w.bytes(c);
+                        Ok(())
+                    })?;
+                }
+                Ok(())
+            })
+            .unwrap();
+            w.u8(usage);
+            msg(HT_NEW_CONNECTION_ID, w.as_slice())
+        };
+        // Nothing negotiated: both are unexpected_message (paragraph 10).
+        let mut c = established();
+        assert_eq!(c.on_post_handshake(0, &new_cid(1, &[&[1]]), 3), unexpected);
+        assert_eq!(
+            c.on_post_handshake(0, &msg(HT_REQUEST_CONNECTION_ID, &[1]), 3),
+            unexpected
+        );
+        // This side sends with an empty ID (the peer receives with none): a NewConnectionId from the peer breaks paragraph 5.
+        let mut c = cid_conn(&[1, 2], &[]);
+        assert_eq!(
+            c.on_post_handshake(0, &new_cid(1, &[&[1, 1]]), 3),
+            unexpected
+        );
+        c.on_post_handshake(0, &msg(HT_REQUEST_CONNECTION_ID, &[2]), 3)
+            .unwrap();
+        // This side receives with an empty ID: a RequestConnectionId from the peer breaks paragraph 5.
+        let mut c = cid_conn(&[], &[3, 3]);
+        assert_eq!(
+            c.on_post_handshake(0, &msg(HT_REQUEST_CONNECTION_ID, &[2]), 3),
+            unexpected
+        );
+        c.on_post_handshake(0, &new_cid(1, &[&[4, 4]]), 3).unwrap();
+        assert!(
+            c.send_new_cids(0, &[alloc::vec![1]], false).is_err(),
+            "no NewConnectionId when receiving with an empty ID"
+        );
+        let mut c = cid_conn(&[1, 2], &[]);
+        assert!(
+            c.request_cids(0, 1).is_err(),
+            "no RequestConnectionId when sending an empty ID"
+        );
+        // Malformed or odd bodies of an acceptable peer.
+        let mut c = cid_conn(&[1, 2], &[3, 3]);
+        assert_eq!(
+            c.on_post_handshake(0, &new_cid(2, &[&[4, 4]]), 3),
+            Err(Error::Alert(Alert::IllegalParameter)),
+            "a usage that is not cid_immediate or cid_spare"
+        );
+        assert_eq!(
+            c.on_post_handshake(0, &new_cid(0, &[]), 3),
+            Err(Error::Alert(Alert::IllegalParameter)),
+            "cid_immediate names a connection ID to use"
+        );
+        assert_eq!(
+            c.on_post_handshake(0, &new_cid(1, &[&[]]), 3),
+            Err(Error::Alert(Alert::IllegalParameter)),
+            "an empty entry"
+        );
+        assert_eq!(
+            c.on_post_handshake(0, &msg(HT_REQUEST_CONNECTION_ID, &[1, 2]), 3),
+            Err(Error::Alert(Alert::DecodeError))
+        );
+        // Spare connection IDs beyond what is kept are discarded (paragraph 4), the first spare is the first used.
+        let mut c = cid_conn(&[1, 2], &[3, 3]);
+        let many: Vec<[u8; 2]> = (0..40u8).map(|i| [i, 9]).collect();
+        let refs: Vec<&[u8]> = many.iter().map(<[u8; 2]>::as_slice).collect();
+        c.on_post_handshake(0, &new_cid(1, &refs), 3).unwrap();
+        for i in 0..MAX_SPARE_CIDS {
+            assert!(c.use_spare_cid().unwrap());
+            assert_eq!(c.cid.as_ref().unwrap().peer, [u8::try_from(i).unwrap(), 9]);
+        }
+        assert!(!c.use_spare_cid().unwrap());
+        // The seventeenth request ends with too_many_cids_requested (alert 52).
+        let mut c = cid_conn(&[1, 2], &[3, 3]);
+        for _ in 0..MAX_CID_REQUESTS {
+            c.on_post_handshake(0, &msg(HT_REQUEST_CONNECTION_ID, &[1]), 3)
+                .unwrap();
+        }
+        assert_eq!(
+            c.on_post_handshake(0, &msg(HT_REQUEST_CONNECTION_ID, &[1]), 3),
+            Err(Error::Alert(Alert::TOO_MANY_CIDS_REQUESTED))
+        );
+        assert_eq!(Alert::TOO_MANY_CIDS_REQUESTED.to_u8(), 52);
     }
 
     /// RFC 9846 section 4.7.2: the messages of one post-handshake response appear consecutively, so a KeyUpdate in the

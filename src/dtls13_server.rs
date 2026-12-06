@@ -42,13 +42,13 @@ use crate::dtls_timer;
 use crate::dtls13::{ContentType13, Record13, split_datagram};
 use crate::dtls13_auth::{self, PhaServer, ServerAuthState};
 use crate::dtls13_flight::{self, Kind, Link, LinkConfig, Rx};
-use crate::dtls13_handshake::HT_CERTIFICATE_REQUEST;
 use crate::dtls13_handshake::{
     Conn, HT_CERTIFICATE, HT_CERTIFICATE_VERIFY, HT_CLIENT_HELLO, HT_ENCRYPTED_EXTENSIONS,
     HT_FINISHED, HT_NEW_SESSION_TICKET, HT_SERVER_HELLO, Phase, Schedule, TranscriptBuf, alg_of,
     alpn_list, certificate_body, client_shares, offers_dtls13, parse_client_hello, put_ext,
     server_hello_body, server_name_of, u16_list, whole,
 };
+use crate::dtls13_handshake::{EXT_CONNECTION_ID, HT_CERTIFICATE_REQUEST};
 pub use crate::dtls13_handshake::{Event, SessionTicket};
 use crate::dtls13_psk::{self, AcceptInput, ServerPsk};
 use crate::error::{Alert, Error, Result};
@@ -84,6 +84,10 @@ pub struct Config {
     /// The ALPN protocols the server speaks, most preferred first (empty: ALPN is not used). When the client offers
     /// ALPN and none matches, the handshake fails with `no_application_protocol`.
     pub alpn: Vec<Vec<u8>>,
+    /// The connection ID this server wants the client to send with (RFC 9146 section 3), used only when the client offers
+    /// the `connection_id` extension; `Some(vec![])` answers with an empty one (the client then sends with none). `None`
+    /// (the default) never answers it. All connection IDs this server issues later have this length.
+    pub connection_id: Option<Vec<u8>>,
     /// The octets of the peer's transport address as the caller sees them; the cookie is bound to it (RFC 9147
     /// section 11 paragraph 4).
     pub client_address: Vec<u8>,
@@ -137,6 +141,7 @@ impl Config {
             ],
             certificate_chain,
             alpn: Vec::new(),
+            connection_id: None,
             client_address,
             cookie_secret,
             require_cookie: true,
@@ -311,6 +316,48 @@ impl<S: Signer> Server<S> {
     #[must_use]
     pub const fn client_signature_scheme(&self) -> Option<u16> {
         self.client_scheme
+    }
+
+    /// The connection IDs in use: `(received with, sent with)`, or `None` when none was negotiated.
+    #[must_use]
+    pub fn connection_ids(&self) -> Option<(&[u8], &[u8])> {
+        self.conn
+            .cid
+            .as_ref()
+            .map(|s| (s.own.as_slice(), s.peer.as_slice()))
+    }
+
+    /// Sends `NewConnectionId` (RFC 9147 section 9); see [`crate::dtls13_client::Client::send_new_connection_ids`].
+    ///
+    /// # Errors
+    ///
+    /// As there.
+    pub fn send_new_connection_ids(
+        &mut self,
+        now_ms: u64,
+        cids: &[Vec<u8>],
+        immediate: bool,
+    ) -> Result<()> {
+        self.conn.send_new_cids(now_ms, cids, immediate)
+    }
+
+    /// Sends `RequestConnectionId`; see [`crate::dtls13_client::Client::request_connection_ids`].
+    ///
+    /// # Errors
+    ///
+    /// As there.
+    pub fn request_connection_ids(&mut self, now_ms: u64, num_cids: u8) -> Result<()> {
+        self.conn.request_cids(now_ms, num_cids)
+    }
+
+    /// Sends with the next spare connection ID the client supplied; see
+    /// [`crate::dtls13_client::Client::use_spare_connection_id`].
+    ///
+    /// # Errors
+    ///
+    /// As there.
+    pub fn use_spare_connection_id(&mut self) -> Result<bool> {
+        self.conn.use_spare_cid()
     }
 
     /// Sends a post-handshake `CertificateRequest` (RFC 9846 section 4.7.2 over RFC 9147 section 5.8.4): several may be
@@ -725,6 +772,7 @@ impl<S: Signer> Server<S> {
                     (group != 0).then_some(group),
                     Some(&cookie),
                     None,
+                    None,
                 )?;
                 // Stateless: send it once, keep nothing but the record counter.
                 return self.conn.link.send_oneshot(HT_SERVER_HELLO, 0, &hrr);
@@ -759,6 +807,7 @@ impl<S: Signer> Server<S> {
             None,
             (group != 0).then_some(group),
             Some(cookie),
+            None,
             None,
         )?;
         let hrr_msg = whole(HT_SERVER_HELLO, &hrr)?;
@@ -828,6 +877,19 @@ impl<S: Signer> Server<S> {
         };
         self.psk_modes =
             find(&view.extensions, ext::PSK_KEY_EXCHANGE_MODES).and_then(|m| parse_modes(m).ok());
+        // RFC 9146 section 3: answer a connection_id the client offered with this server's own.
+        let cid = match (
+            find(&view.extensions, EXT_CONNECTION_ID),
+            &self.cfg.connection_id,
+        ) {
+            (Some(d), Some(own)) => {
+                let mut r = crate::wire::Reader::new(d);
+                let theirs = r.vec8()?.rest().to_vec();
+                r.finish()?;
+                Some((own.clone(), theirs))
+            }
+            _ => None,
+        };
         let share = match (&accepted, choice.share) {
             (Some(a), _) if a.ke => None,
             (_, Some(s)) => Some(s),
@@ -887,6 +949,7 @@ impl<S: Signer> Server<S> {
             None,
             None,
             accepted.as_ref().map(|a| a.index),
+            cid.as_ref().map(|(own, _)| own.as_slice()),
         )?;
         let sh = whole(HT_SERVER_HELLO, &sh_body)?;
         self.transcript.push(&sh);
@@ -971,6 +1034,11 @@ impl<S: Signer> Server<S> {
         self.conn.link.install_rx(2, suite, c_hs.as_bytes())?;
         self.conn.install_application(s_ap, c_ap)?;
         self.conn.link.active_tx = 2;
+        if let Some((own, theirs)) = cid {
+            // Our records carry the client's connection ID, and the client's carry ours, from epoch 2 on (the flight
+            // below is sealed with it).
+            self.conn.negotiate_cid(own, theirs)?;
+        }
         self.conn.link.start_flight(Kind::Main, messages, now)?;
         self.group = key_share.is_some().then_some(NamedGroup(choice.group));
         self.alpn.clone_from(&choice.alpn);

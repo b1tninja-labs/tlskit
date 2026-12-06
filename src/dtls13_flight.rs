@@ -71,6 +71,10 @@ pub(crate) enum Kind {
     Ticket,
     /// A `KeyUpdate` (one at a time).
     KeyUpdate,
+    /// A `NewConnectionId` (one at a time, RFC 9147 section 9 paragraph 4).
+    NewCid,
+    /// A `RequestConnectionId` (one at a time, section 9 paragraph 9).
+    RequestCid,
     /// One step of post-handshake client authentication: a `CertificateRequest`, or the client's response to one
     /// (section 5.8.4 paragraph 4: several may be outstanding).
     Auth,

@@ -59,3 +59,18 @@ never produces the failing case and no scripted server with early data exists; t
 | the response is matched to a request without looking at the context | `dtls13_auth::tests::a_response_is_matched_by_context_and_must_run_to_its_finished` |
 | a CertificateVerify is accepted after an empty Certificate | `dtls13_auth::tests::out_of_order_messages_and_declines_follow_the_mode` |
 | another message may interrupt a response | `dtls13_handshake::tests::nothing_may_come_between_the_messages_of_a_response` |
+
+## 5. Connection IDs
+
+| Mutant | Killed by |
+|---|---|
+| the server installs the two connection IDs the wrong way round | `dtls13::connection_ids_negotiation_new_connection_id_and_request_connection_id` |
+| the client does not send with the server's connection ID | same |
+| `cid_immediate` does not switch the sending ID | same |
+| spare IDs are used last first | same |
+| the IDs a side issued are not accepted | same |
+| a spare `NewConnectionId` does not fulfil a request | same |
+| the receiver ignores the extra IDs | `dtls13::a_receiver_accepts_the_connection_ids_it_issued_and_no_others` and the one above |
+| `peek_connection_id` ignores the C bit | `dtls13::connection_ids_negotiation_new_connection_id_and_request_connection_id` |
+| `RequestConnectionId` accepted by a side that receives with an empty ID / `NewConnectionId` by one that sends with an empty ID | `dtls13_handshake::tests::connection_id_messages_follow_the_negotiated_directions` |
+| no limit on requests; a usage of 2 accepted | same |

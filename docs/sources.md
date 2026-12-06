@@ -492,3 +492,7 @@ amplification limit (lines 1095-1125, above). `docs/notes/dtls13-rest.md` sectio
 DTLS 1.3 client certificates and post-handshake authentication (branch `dtls13rest`, 2026-12-06): RFC 9147 section 5.8.4 (RFC 9147 lines 1679-1731) and section 7.1
 paragraphs 3 to 6 (lines 2036-2075); RFC 9846 sections 4.3.6 (lines 2054-2066), 4.4.2 (2673-2721), 4.5 and 4.5.1 (2722-3011) and 4.7.2 (3315-3341). Not re-read: RFC 9846
 4.5.2 and 4.5.3 (the TLS engines' reading is relied on). `docs/notes/dtls13-rest.md` section 2.
+
+DTLS 1.3 Connection IDs (branch `dtls13rest`, 2026-12-06): RFC 9146 (PROPOSED STANDARD, 2022-03, current, updated by RFC 9853, no errata) sections 1 to 6 (RFC 9146 lines 102-340 and 402-451,
+`rfc_info`, `rfc_errata`), RFC 9147 section 4 paragraph 13 (lines 505-520), section 5.1 paragraphs 16 and 17 (1126-1137), section 9 and 9.1 (2227-2343), appendix A.4 (2863-2879). Not read: RFC 9146
+sections 7 to 9. `docs/notes/dtls13-rest.md` section 5.

@@ -132,3 +132,42 @@ progress) and `PhaClient`. The Finished of a response is `finished_data(alg, cur
 * The request context of a post-handshake request is 16 random octets from the server's `Random`; a context is used once.
 
 Mutants: `docs/notes/mutations-dtls13-rest.md` section 2.
+
+## 5. Connection IDs (RFC 9146, RFC 9147 sections 4 and 9)
+
+### Sources read (through `primarysource`, 2026-12-06)
+
+| Source | Cite line | What |
+|---|---|---|
+| RFC 9146 (PROPOSED STANDARD, current, updated by RFC 9853; no errata) sections 1 to 5 | RFC 9146 lines 102-340 | the `connection_id` extension (type 54) in ClientHello and ServerHello, each side states the CID it wants to receive, a zero-length value means "no CID in that direction", `tls12_cid` (25) and the DTLS 1.2 record and MAC changes (not built) |
+| section 6 | RFC 9146 lines 402-451 | peer address update: only for a verified, newer record and a reachable new address |
+| RFC 9147 section 4 paragraph 13 | RFC 9147 lines 505-520 | with a CID negotiated it is in every datagram; no mixing of associations in a datagram; a record with another CID discards the rest |
+| section 5.1 paragraphs 16, 17 | RFC 9147 lines 1126-1137 | a client that wants no CID still offers `connection_id` |
+| section 9, 9.1 | RFC 9147 lines 2227-2343 | `NewConnectionId`, `RequestConnectionId`, `cid_immediate` and `cid_spare`, the rules and `too_many_cids_requested` (52), the example (the server's `connection_id` is in its ServerHello) |
+| appendix A.4 | RFC 9147 lines 2863-2879 | the wire structures; `request_connection_id(9)` and `new_connection_id(10)` from section 5.2 |
+
+Not built: the DTLS 1.2 `tls12_cid` record format (RFC 9146 sections 4 and 5: a different record header and MAC input in `record_dtls`, a change to the
+DTLS 1.2 engines: the separate ROADMAP row stays open); RFC 9146 section 7 to 9 (example, privacy, security) were not read.
+
+### Design
+
+`Config::connection_id` on both engines (default `None`: the ClientHello and the ServerHello of a caller who never set it are unchanged). The client's
+value goes in its ClientHello; a server that has one answers a client that offered the extension, in its ServerHello (not the EncryptedExtensions: RFC 9147
+section 9.1, Figure 15). Both then call `Conn::negotiate_cid(own, peer)`: the receiver expects `own` in every protected record from epoch 2 on and the
+sender writes `peer`. The server does this before its first flight is sealed, the client when it reads the ServerHello, so the unified header carries the CID from
+the first protected record. `Dtls13Receiver` accepts further IDs of the same length (`add_connection_id`), which is what `send_new_connection_ids` issues; the
+length restriction exists because the record does not say how long its CID is (RFC 9146 section 4).
+
+`peek_connection_id(datagram, cid_len)` returns the CID of the first record of a datagram without any state, for a caller that keeps one engine per association on a
+shared socket (the `AssociationTable` of section 4 could take it as its key).
+
+### Decisions and limits
+
+* Early data (epoch 1) cannot carry a CID the client does not know yet, so a server that negotiates a CID drops 0-RTT records (parse: "negotiated but absent").
+* `RequestConnectionId` is an event, not answered by the engine: the engine has no source of connection IDs. `ConnectionIdsRequested` then
+  `send_new_connection_ids(.., immediate = false)` is the answer; the number of requests one association accepts is bounded (sixteen, then
+  `too_many_cids_requested`).
+* A CID may not be empty inside `NewConnectionId` (illegal_parameter): an empty one would end the CID in that direction, which only the handshake may decide.
+* The address rules (RFC 9146 section 6, RFC 9147 section 11 paragraph 7) are the caller's; see the ROADMAP row about the peer address update.
+
+Mutants: `docs/notes/mutations-dtls13-rest.md` section 5.

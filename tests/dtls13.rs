@@ -3603,10 +3603,391 @@ fn association_table_for_epoch_0_client_hellos_on_a_known_address() {
     );
 }
 
+// Connection IDs (RFC 9146, RFC 9147 sections 4 and 9).
+fn cid_sim(
+    client_cid: Option<Vec<u8>>,
+    server_cid: Option<Vec<u8>>,
+    pmtu: usize,
+    net: Net,
+    seed: u64,
+) -> Sim {
+    let mut c = client_cfg(pmtu);
+    c.connection_id = client_cid;
+    let mut s = server_cfg(pmtu);
+    s.connection_id = server_cid;
+    Sim::new(
+        new_client(c, seed),
+        new_server(s, seed + 100),
+        net,
+        seed + 1000,
+    )
+}
+
+/// The unified-header ciphertext datagrams of one direction, as `(has C bit, the octets after the first octet)`.
+fn cid_octets(sim: &Sim, dir: Dir, len: usize) -> Vec<(bool, Vec<u8>)> {
+    sim.datagrams(dir)
+        .into_iter()
+        .filter(|d| d[0] & 0xE0 == 0x20)
+        .map(|d| (d[0] & 0x10 != 0, d.get(1..1 + len).unwrap_or(&[]).to_vec()))
+        .collect()
+}
+
 #[test]
-#[ignore = "not implemented: DTLS 1.3 Connection IDs (RFC 9147, docs/compliance/rfc9147.tsv)"]
-fn connection_ids_negotiation_new_connection_id_and_request_connection_id() {}
+fn connection_ids_negotiation_new_connection_id_and_request_connection_id() {
+    use tlskit::dtls13::peek_connection_id;
+    let ccid = vec![0xC1, 0xC2, 0xC3, 0xC4];
+    let scid = vec![0x51, 0x52, 0x53];
+    // Both sides give one: every protected record of a direction carries the CID the receiver chose, plaintext records
+    // carry none (RFC 9146 section 3 paragraphs 9 to 11, RFC 9147 section 4 paragraph 13), over lossy networks too.
+    for (pmtu, net, seed) in [
+        (1200, lossless(), 1u64),
+        (
+            200,
+            Net {
+                latency_ms: 8,
+                jitter_ms: 5,
+                loss_permille: 120,
+                dup_permille: 100,
+                ..Net::default()
+            },
+            2,
+        ),
+    ] {
+        let mut sim = cid_sim(Some(ccid.clone()), Some(scid.clone()), pmtu, net, seed);
+        sim.run(300_000);
+        assert!(sim.handshake_done(), "{:?} {:?}", sim.cerr, sim.serr);
+        assert_eq!(sim.client.connection_ids(), Some((&ccid[..], &scid[..])));
+        assert_eq!(sim.server.connection_ids(), Some((&scid[..], &ccid[..])));
+        let to_server = cid_octets(&sim, Dir::ClientToServer, scid.len());
+        let to_client = cid_octets(&sim, Dir::ServerToClient, ccid.len());
+        assert!(!to_server.is_empty() && !to_client.is_empty());
+        assert!(
+            to_server.iter().all(|(c, o)| *c && *o == scid),
+            "the client sends with the server's CID"
+        );
+        assert!(
+            to_client.iter().all(|(c, o)| *c && *o == ccid),
+            "the server sends with the client's CID: {to_client:?}"
+        );
+        // The helper a caller demultiplexes with finds it too.
+        let d = sim
+            .datagrams(Dir::ServerToClient)
+            .into_iter()
+            .find(|d| d[0] & 0xE0 == 0x20)
+            .unwrap();
+        assert_eq!(peek_connection_id(d, ccid.len()), Some(&ccid[..]));
+        assert_eq!(peek_connection_id(d, 0), None);
+        // Data flows.
+        for i in 0..20u8 {
+            sim.send_client(&[1, i]);
+            sim.send_server(&[2, i]);
+            let t = sim.now + 40;
+            sim.run(t);
+        }
+        assert!(!app_data(&sim.sevents).is_empty() && !app_data(&sim.cevents).is_empty());
+    }
+    // peek_connection_id on what is not a record with one.
+    assert_eq!(
+        peek_connection_id(&[0x16, 0xFE, 0xFD], 4),
+        None,
+        "plaintext"
+    );
+    assert_eq!(peek_connection_id(&[0x20, 1, 2, 3, 4], 4), None, "no C bit");
+    assert_eq!(peek_connection_id(&[0x30, 1, 2], 4), None, "too short");
+    assert_eq!(
+        peek_connection_id(&[0x30, 1, 2, 3, 4, 9], 4),
+        Some(&[1u8, 2, 3, 4][..])
+    );
+
+    // No extension offered: no CID, even though the server would answer.
+    let mut sim = cid_sim(None, Some(scid.clone()), 1200, lossless(), 3);
+    sim.run(60_000);
+    assert!(sim.handshake_done());
+    assert_eq!(sim.client.connection_ids(), None);
+    assert!(
+        sim.datagrams(Dir::ClientToServer)
+            .iter()
+            .chain(sim.datagrams(Dir::ServerToClient).iter())
+            .all(|d| d[0] & 0x10 == 0 || d[0] & 0xE0 != 0x20)
+    );
+    // Offered, not answered: none either.
+    let mut sim = cid_sim(Some(ccid.clone()), None, 1200, lossless(), 4);
+    sim.run(60_000);
+    assert!(sim.handshake_done());
+    assert_eq!(sim.client.connection_ids(), None);
+    // An empty CID from the client ("send with a CID, receive without"): the server's records carry none, the client's
+    // carry the server's.
+    let mut sim = cid_sim(Some(vec![]), Some(scid.clone()), 1200, lossless(), 5);
+    sim.run(60_000);
+    assert!(sim.handshake_done());
+    assert!(
+        cid_octets(&sim, Dir::ServerToClient, 1)
+            .iter()
+            .all(|(c, _)| !*c)
+    );
+    assert!(
+        cid_octets(&sim, Dir::ClientToServer, scid.len())
+            .iter()
+            .all(|(c, o)| *c && *o == scid)
+    );
+    // And an empty answer: the client's records carry none.
+    let mut sim = cid_sim(Some(ccid.clone()), Some(vec![]), 1200, lossless(), 6);
+    sim.run(60_000);
+    assert!(sim.handshake_done());
+    assert!(
+        cid_octets(&sim, Dir::ClientToServer, 1)
+            .iter()
+            .all(|(c, _)| !*c)
+    );
+    assert!(
+        cid_octets(&sim, Dir::ServerToClient, ccid.len())
+            .iter()
+            .all(|(c, o)| *c && *o == ccid)
+    );
+
+    // A record with another CID is discarded with the rest of its datagram (section 4 paragraph 13).
+    let mut sim = cid_sim(Some(ccid.clone()), Some(scid.clone()), 1200, lossless(), 7);
+    sim.run(60_000);
+    let mut e = sim.client.send_application_data(sim.now, b"x");
+    assert!(e.is_ok());
+    let d = sim.client.poll_transmit().unwrap();
+    let mut bad = d.clone();
+    bad[1] ^= 0x01;
+    let before = app_data(&sim.sevents).len();
+    sim.server.handle_datagram(sim.now + 1, &bad).unwrap();
+    sim.flush();
+    assert_eq!(
+        app_data(&sim.sevents).len(),
+        before,
+        "another CID: not delivered"
+    );
+    sim.server.handle_datagram(sim.now + 2, &d).unwrap();
+    sim.flush();
+    assert_eq!(app_data(&sim.sevents).len(), before + 1, "the right CID is");
+    e = Ok(());
+    let _ = e;
+
+    // NewConnectionId with cid_immediate: the receiver sends with one of them from then on, and the sender accepts all.
+    let mut sim = cid_sim(Some(ccid.clone()), Some(scid.clone()), 1200, lossless(), 8);
+    sim.run(60_000);
+    let new = vec![vec![0x61, 0x62, 0x63], vec![0x71, 0x72, 0x73]];
+    let t = sim.now;
+    sim.server.send_new_connection_ids(t, &new, true).unwrap();
+    assert!(
+        sim.server.send_new_connection_ids(t, &new, true).is_err(),
+        "one outstanding at a time"
+    );
+    sim.flush();
+    sim.run(t + 5_000);
+    assert!(events_have(
+        &sim.cevents,
+        |e| matches!(e, Event::NewConnectionIds { immediate: true, cids } if *cids == new)
+    ));
+    assert_eq!(
+        sim.client.connection_ids().unwrap().1,
+        &new[0][..],
+        "one of them is used at once"
+    );
+    sim.send_client(b"with the new CID");
+    let last = sim.datagrams(Dir::ClientToServer).last().unwrap().to_vec();
+    assert_eq!(&last[1..4], &new[0][..]);
+    sim.run(sim.now + 100);
+    assert!(
+        app_data(&sim.sevents)
+            .iter()
+            .any(|d| d == b"with the new CID")
+    );
+    // The old CID of the server is still accepted for what was in flight (it was issued, not retired).
+    // (a second NewConnectionId can follow once the first is acknowledged)
+    let t = sim.now;
+    sim.server
+        .send_new_connection_ids(t, &[vec![0x81, 0x82, 0x83]], false)
+        .unwrap();
+    sim.flush();
+    sim.run(t + 5_000);
+    assert!(events_have(&sim.cevents, |e| matches!(
+        e,
+        Event::NewConnectionIds {
+            immediate: false,
+            ..
+        }
+    )));
+    assert_eq!(
+        sim.client.connection_ids().unwrap().1,
+        &new[0][..],
+        "spare ones are not used yet"
+    );
+    assert!(
+        sim.client.use_spare_connection_id().unwrap(),
+        "the second of the first message is the next spare"
+    );
+    assert_eq!(
+        sim.client.connection_ids().unwrap().1,
+        &new[1][..],
+        "spare ones are used in the order given"
+    );
+    assert!(sim.client.use_spare_connection_id().unwrap());
+    assert_eq!(
+        sim.client.connection_ids().unwrap().1,
+        &[0x81, 0x82, 0x83][..]
+    );
+    assert!(!sim.client.use_spare_connection_id().unwrap(), "none left");
+    sim.send_client(b"after the switch");
+    sim.run(sim.now + 100);
+    assert!(
+        app_data(&sim.sevents)
+            .iter()
+            .any(|d| d == b"after the switch")
+    );
+
+    // RequestConnectionId: the peer is told, answers with spare CIDs; a second request waits for the answer.
+    let mut sim = cid_sim(Some(ccid.clone()), Some(scid.clone()), 1200, lossless(), 9);
+    sim.run(60_000);
+    let t = sim.now;
+    sim.client.request_connection_ids(t, 2).unwrap();
+    assert!(
+        sim.client.request_connection_ids(t, 2).is_err(),
+        "an earlier request is unfulfilled"
+    );
+    sim.flush();
+    sim.run(t + 5_000);
+    assert!(events_have(&sim.sevents, |e| matches!(
+        e,
+        Event::ConnectionIdsRequested { num_cids: 2 }
+    )));
+    assert!(
+        sim.client.request_connection_ids(sim.now, 1).is_err(),
+        "still unfulfilled: no answer yet"
+    );
+    let t = sim.now;
+    sim.server
+        .send_new_connection_ids(t, &[vec![1, 1, 1], vec![2, 2, 2]], false)
+        .unwrap();
+    sim.flush();
+    sim.run(t + 5_000);
+    assert!(
+        sim.client.request_connection_ids(sim.now, 1).is_ok(),
+        "the answer fulfilled it"
+    );
+
+    // Rules: an engine that negotiated no CID neither sends nor accepts the messages (unexpected_message).
+    let mut sim = cid_sim(None, None, 1200, lossless(), 10);
+    sim.run(60_000);
+    assert!(
+        sim.client
+            .send_new_connection_ids(sim.now, &[vec![1]], true)
+            .is_err()
+    );
+    assert!(sim.client.request_connection_ids(sim.now, 1).is_err());
+    // A peer that sends them anyway: a scripted server after a handshake with no CID.
+    for (typ, body) in [(10u8, vec![0u8, 0, 1]), (9u8, vec![1u8])] {
+        let mut c = new_client(client_cfg(1200), 11);
+        let mut sv = ScriptedServer::new(ServerOpts::default());
+        let mut flights = Vec::new();
+        while let Some(d) = c.poll_transmit() {
+            flights.extend(sv.on_client_hello(&d));
+        }
+        for d in flights.drain(..) {
+            c.handle_datagram(1, &d).unwrap();
+        }
+        while let Some(d) = c.poll_transmit() {
+            sv.on_client_datagram(&d);
+        }
+        let seq = sv.next_seq;
+        let mut err = None;
+        for d in sv.send(3, typ, seq, &body) {
+            if let Err(e) = c.handle_datagram(2, &d) {
+                err = Some(e);
+            }
+        }
+        assert_eq!(
+            err,
+            Some(Error::Alert(Alert::UnexpectedMessage)),
+            "type {typ}"
+        );
+    }
+    // Too many requests: the sixteenth is answered, the seventeenth ends the association with too_many_cids_requested.
+    let mut sim = cid_sim(Some(ccid.clone()), Some(scid.clone()), 1200, lossless(), 12);
+    sim.run(60_000);
+    let mut ended = None;
+    for i in 0..20u32 {
+        let t = sim.now;
+        if sim.client.request_connection_ids(t, 1).is_err() {
+            // answer the previous request so that another may be made
+            sim.server
+                .send_new_connection_ids(t, &[vec![i as u8, 0, 0]], false)
+                .unwrap();
+            sim.flush();
+            sim.run(t + 3_000);
+            continue;
+        }
+        sim.flush();
+        sim.run(t + 3_000);
+        if sim.serr.is_some() {
+            ended = Some(i);
+            break;
+        }
+        let t = sim.now;
+        sim.server
+            .send_new_connection_ids(t, &[vec![i as u8, 1, 1]], false)
+            .unwrap();
+        sim.flush();
+        sim.run(t + 3_000);
+    }
+    assert!(ended.is_some(), "the server ended it");
+    assert_eq!(sim.serr, Some(Error::Alert(Alert::TOO_MANY_CIDS_REQUESTED)));
+}
 
 #[test]
 #[ignore = "not implemented: RFC 9853 return routability check for DTLS 1.2 and 1.3 (RFC 9147, docs/compliance/rfc9147.tsv)"]
 fn return_routability_check_of_rfc_9853() {}
+
+/// RFC 9147 section 9: a receiver accepts every connection ID it issued (all of the length of its own), and no other.
+#[test]
+fn a_receiver_accepts_the_connection_ids_it_issued_and_no_others() {
+    let (mut s, mut r) = pair(2);
+    r.set_connection_id(&[1, 2]).unwrap();
+    s.set_connection_id(&[1, 2]).unwrap();
+    assert_eq!(
+        accepted(&r.open_datagram(&one(&mut s, 2, ContentType13::ApplicationData, b"a"))),
+        1
+    );
+    // Another ID of the same length is refused until it is issued; the wrong length cannot be issued.
+    s.set_connection_id(&[3, 4]).unwrap();
+    let d = one(&mut s, 2, ContentType13::ApplicationData, b"b");
+    assert_eq!(accepted(&r.open_datagram(&d)), 0);
+    assert!(r.add_connection_id(&[3, 4, 5]).is_err());
+    assert!(r.add_connection_id(&[9]).is_err());
+    r.add_connection_id(&[3, 4]).unwrap();
+    assert_eq!(
+        accepted(&r.open_datagram(&one(&mut s, 2, ContentType13::ApplicationData, b"c"))),
+        1
+    );
+    // The first ID still works (the peer may use either), until the set is replaced; retiring drops one.
+    s.set_connection_id(&[1, 2]).unwrap();
+    assert_eq!(
+        accepted(&r.open_datagram(&one(&mut s, 2, ContentType13::ApplicationData, b"d"))),
+        1
+    );
+    s.set_connection_id(&[3, 4]).unwrap();
+    r.retire_connection_id(&[3, 4]);
+    assert_eq!(
+        accepted(&r.open_datagram(&one(&mut s, 2, ContentType13::ApplicationData, b"e"))),
+        0
+    );
+    // A receiver with no connection ID takes none to add.
+    let (_, mut plain) = pair(2);
+    assert!(plain.add_connection_id(&[1]).is_err());
+    // A record with the wrong ID discards the rest of its datagram, the right one does not.
+    s.set_connection_id(&[1, 2]).unwrap();
+    let mut both = one(&mut s, 2, ContentType13::ApplicationData, b"f");
+    s.set_connection_id(&[7, 7]).unwrap();
+    both.extend_from_slice(&one(&mut s, 2, ContentType13::ApplicationData, b"g"));
+    let out = r.open_datagram(&both);
+    assert_eq!(accepted(&out), 1);
+    assert!(out.discarded.contains(&Discard13::ConnectionId));
+}
+
+#[test]
+#[ignore = "not implemented: the peer address update rule of RFC 9146 section 6 (the engines see no addresses; see the return routability check row)"]
+fn peer_address_update_waits_for_a_return_routability_check() {}

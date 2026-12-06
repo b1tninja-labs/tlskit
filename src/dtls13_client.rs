@@ -36,9 +36,9 @@ use crate::dtls_timer;
 use crate::dtls13_auth::{self, PhaClient, Request};
 use crate::dtls13_flight::{self, Kind, Link, LinkConfig};
 use crate::dtls13_handshake::{
-    Conn, DTLS13_VERSION, HT_CERTIFICATE, HT_CERTIFICATE_REQUEST, HT_CERTIFICATE_VERIFY,
-    HT_CLIENT_HELLO, HT_ENCRYPTED_EXTENSIONS, HT_FINISHED, HT_SERVER_HELLO, LEGACY_VERSION, Phase,
-    Schedule, TicketCtx, TranscriptBuf, alg_of, alpn_list, put_ext, whole,
+    Conn, DTLS13_VERSION, EXT_CONNECTION_ID, HT_CERTIFICATE, HT_CERTIFICATE_REQUEST,
+    HT_CERTIFICATE_VERIFY, HT_CLIENT_HELLO, HT_ENCRYPTED_EXTENSIONS, HT_FINISHED, HT_SERVER_HELLO,
+    LEGACY_VERSION, Phase, Schedule, TicketCtx, TranscriptBuf, alg_of, alpn_list, put_ext, whole,
 };
 pub use crate::dtls13_handshake::{Event, SessionTicket};
 use crate::dtls13_psk::{ClientPsk, PskOffer};
@@ -77,6 +77,12 @@ pub struct Config {
     pub timer: dtls_timer::Config,
     /// Bounds on the memory the reassembly of the server's messages may use.
     pub reassembly: Limits,
+    /// Offer the `connection_id` extension (RFC 9146 section 3, RFC 9147 section 5.1 paragraph 17) with this value: the
+    /// connection ID the server is to send with. `Some(vec![])` says "prepared to send with a connection ID, but wants
+    /// none back", which RFC 9147 asks a client that wants none to do; `None` (the default, so that a ClientHello is
+    /// unchanged for a caller that never heard of connection IDs) offers nothing. A non-empty value must be 1 to 255
+    /// octets, and all the connection IDs this client issues later have its length.
+    pub connection_id: Option<Vec<u8>>,
     /// Offer `post_handshake_auth` (RFC 9846 section 4.3.6): the server may then request a client certificate at any
     /// time after the handshake, and the client answers from the credentials of [`Client::set_client_credentials`]
     /// (an empty Certificate when none fits). Off by default; a PSK handshake with an external PSK never uses it.
@@ -112,6 +118,7 @@ impl Default for Config {
             min_pmtu: 512,
             timer: dtls_timer::Config::default(),
             reassembly: Limits::default(),
+            connection_id: None,
             post_handshake_auth: false,
         }
     }
@@ -397,6 +404,14 @@ impl<A: Authenticator> Client<A> {
                                 Ok(())
                             })?;
                         }
+                        Ok(())
+                    })
+                })?;
+            }
+            if let Some(cid) = &self.cfg.connection_id {
+                put_ext(w, EXT_CONNECTION_ID, |w| {
+                    w.vec8(|w| {
+                        w.bytes(cid);
                         Ok(())
                     })
                 })?;
@@ -702,6 +717,7 @@ impl<A: Authenticator> Client<A> {
         let hrr = sh.random == HELLO_RETRY_REQUEST_RANDOM;
         let mut versions = false;
         let mut selected: Option<u16> = None;
+        let mut server_cid: Option<Vec<u8>> = None;
         for e in &sh.extensions {
             match e.typ {
                 ext::SUPPORTED_VERSIONS => {
@@ -712,6 +728,12 @@ impl<A: Authenticator> Client<A> {
                 }
                 ext::KEY_SHARE => {}
                 ext::COOKIE if hrr => {}
+                EXT_CONNECTION_ID if !hrr && self.cfg.connection_id.is_some() => {
+                    let mut r = crate::wire::Reader::new(e.data);
+                    let cid = r.vec8()?.rest();
+                    r.finish()?;
+                    server_cid = Some(cid.to_vec());
+                }
                 ext::PRE_SHARED_KEY if !hrr => {
                     let b: [u8; 2] = e.data.try_into().map_err(|_| illegal)?;
                     selected = Some(u16::from_be_bytes(b));
@@ -771,6 +793,11 @@ impl<A: Authenticator> Client<A> {
             used.as_ref().map(|u| u.psk.as_bytes()),
             shared.as_bytes(),
         )?;
+        // RFC 9146 section 3: the server's connection_id answers ours; this side receives with its own value and sends
+        // with the server's from the next record on.
+        if let (Some(own), Some(peer)) = (self.cfg.connection_id.clone(), server_cid) {
+            self.conn.negotiate_cid(own, peer)?;
+        }
         self.psk_accepted = used.is_some();
         self.psk_external = used
             .as_ref()
@@ -1030,6 +1057,50 @@ impl<A: Authenticator> Client<A> {
     /// the handshake with an alert.
     pub fn set_certificate_request_policy(&mut self, policy: CertificateRequestPolicy) {
         self.cert_policy = policy;
+    }
+
+    /// The connection IDs in use: `(received with, sent with)`, or `None` when none was negotiated.
+    #[must_use]
+    pub fn connection_ids(&self) -> Option<(&[u8], &[u8])> {
+        self.conn
+            .cid
+            .as_ref()
+            .map(|s| (s.own.as_slice(), s.peer.as_slice()))
+    }
+
+    /// Sends `NewConnectionId` (RFC 9147 section 9): the connection IDs the server is to send with, all as long as this
+    /// client's own. With `immediate` (`cid_immediate`) the server uses one at once; otherwise they are spare. They are
+    /// accepted from now on.
+    ///
+    /// # Errors
+    ///
+    /// `Error::Invalid` when no connection ID was negotiated for receiving, one is already unacknowledged or a connection ID
+    /// has the wrong length.
+    pub fn send_new_connection_ids(
+        &mut self,
+        now_ms: u64,
+        cids: &[Vec<u8>],
+        immediate: bool,
+    ) -> Result<()> {
+        self.conn.send_new_cids(now_ms, cids, immediate)
+    }
+
+    /// Sends `RequestConnectionId` for `num_cids` more connection IDs of the server (section 9 paragraph 9).
+    ///
+    /// # Errors
+    ///
+    /// `Error::Invalid` when no connection ID is sent with or an earlier request is unfulfilled.
+    pub fn request_connection_ids(&mut self, now_ms: u64, num_cids: u8) -> Result<()> {
+        self.conn.request_cids(now_ms, num_cids)
+    }
+
+    /// Sends with the next spare connection ID the server supplied (a new path; section 9 paragraph 6). False when none.
+    ///
+    /// # Errors
+    ///
+    /// `Error::Invalid` when no connection ID was negotiated.
+    pub fn use_spare_connection_id(&mut self) -> Result<bool> {
+        self.conn.use_spare_cid()
     }
 
     /// What became of the early data this client offered.
