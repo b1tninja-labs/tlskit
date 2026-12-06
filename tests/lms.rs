@@ -417,6 +417,30 @@ fn parsed_public_keys_expose_their_parameter_sets_and_reencode() {
     assert_eq!(key.top().lmots_params().name, "LMOTS_SHAKE_N24_W8");
 }
 
+#[test]
+fn rfc9802_appendix_a_hss_certificate_signature_verifies() {
+    // the self-signed certificate of RFC 9802 Appendix A: HSS with one level, LMS_SHA256_M32_H5 and LMOTS_SHA256_N32_W8
+    // (cut out of the RFC text, `tests/data/xmss/README.md`); the signed message is the tbsCertificate
+    let data: HashMap<String, Vec<u8>> = include_str!("data/xmss/rfc9802_certs.txt")
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+        .map(|l| {
+            let (k, v) = l.split_once('\t').unwrap();
+            (k.to_string(), unhex(v))
+        })
+        .collect();
+    let (tbs, key, sig) = (&data["hss_tbs"], &data["hss_pub"], &data["hss_sig"]);
+    let parsed = HssPublicKey::parse(key).unwrap();
+    assert_eq!(parsed.levels(), 1);
+    assert_eq!(parsed.top().lms_params().name, "LMS_SHA256_M32_H5");
+    assert_eq!(parsed.top().lmots_params().name, "LMOTS_SHA256_N32_W8");
+    assert_eq!(sig.len(), 1296);
+    lms::verify(key, tbs, sig).unwrap();
+    let mut other = tbs.clone();
+    other[100] ^= 1;
+    assert!(lms::verify(key, &other, sig).is_err());
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // ACVP
 

@@ -35,7 +35,7 @@ Every `pub mod` of `src/lib.rs` is in the table (`tests/docs_sync.rs` fails when
 |---|---|
 | Hashes and MACs | `hash`, `sha1`, `sha2`, `sha3` (FIPS 202: SHA3-224 to SHA3-512, SHAKE128, SHAKE256), `hmac`, `hkdf`, `prf`, `md5` (TLS 1.0 and 1.1 only, RFC 1321) |
 | Symmetric ciphers | `aes`, `cbc`, `gcm`, `chacha`, `aead` |
-| Public key | `bignum`, `rsa` (verify; PKCS#1 v1.5 encryption and decryption only for the flagged RSA key exchange), `x25519`, `ffdhe` (the RFC 7919 groups), `p256`, `p384`, `p521`, `ecdsa`, `sigverify` (signature check for an Authenticator), `lms` (RFC 8554 LM-OTS, LMS and HSS, RFC 9858 and SP 800-208 parameter sets) |
+| Public key | `bignum`, `rsa` (verify; PKCS#1 v1.5 encryption and decryption only for the flagged RSA key exchange), `x25519`, `ffdhe` (the RFC 7919 groups), `p256`, `p384`, `p521`, `ecdsa`, `sigverify` (signature check for an Authenticator), `lms` (RFC 8554 LM-OTS, LMS and HSS, RFC 9858 and SP 800-208 parameter sets), `xmss` (RFC 8391 XMSS and XMSS^MT, SP 800-208 parameter sets) |
 | Support | `ct`, `error`, `wire` |
 | Record layer | `record` (TLS 1.2, TLS 1.3, DTLS 1.2) |
 | Client and server front ends | `tls` (one client and one test-peer server for TLS 1.3 and TLS 1.2) |

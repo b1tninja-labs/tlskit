@@ -781,6 +781,18 @@ const INVENTORY: &[(&str, &str, Class, &str)] = &[
         Class::Public,
         "borrows a public key, a signature and the message hash state; verification handles public data only",
     ),
+    (
+        "xmss.rs",
+        "KeyedFunction",
+        Class::Public,
+        "the number of a keyed hash function (F, H, H_msg, PRF, PRFkeygen), a code point",
+    ),
+    (
+        "xmss.rs",
+        "Verifier",
+        Class::Public,
+        "borrows a public key, a signature and the message hash state; verification handles public data only",
+    ),
     ("record.rs", "ContentType", Class::Public, "a code point"),
     (
         "record.rs",

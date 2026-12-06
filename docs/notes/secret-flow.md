@@ -267,6 +267,7 @@ AArch64 application cores).
 | `sha1`, `sha2`, `Block` | CT | indices are round numbers and lengths; the only tables are `K256`/`K512`, indexed by round number |
 | `sha3` (Keccak-f, the sponge) | CT | the 17 branch sites are loops and `min` over the rate position and the input and output lengths, which are public; the permutation indexes fixed lane positions and the constant tables by round and lane number; read 2026-12-06 with the module, not re-read against disassembly |
 | `lms` verification (`verify`, `verify_lms`, `Verifier`, `verify_lmots`) | VT, public only | handles the public key, the message and the signature only; the 70 branch sites are length checks, loops over the parameter set and the tree path, and the early exits of a refusal; the final root comparison is `ct::eq`; read 2026-12-06 with the module |
+| `xmss` verification (`verify`, `verify_mt`, `Verifier`, `keyed_hash`) | VT, public only | handles the public key, the message and the signature only; the 29 branch sites are length checks, loops over the parameter set and the tree, the parity of the leaf index at each level of the path and the early exits of a refusal; the final comparison is `ct::eq`; read 2026-12-06 with the module |
 | `hmac`, `hkdf`, `prf` | CT | key and output lengths public; `Hmac::verify` uses `ct::eq` |
 | `mont::Field` | CT | fixed loops, masks behind `black_box`; `pow` branches and indexes on its exponent, always a public modulus-derived constant |
 | `x25519` | CT | fixed 255-step ladder, `cswap` by mask |
@@ -596,6 +597,7 @@ see a new `==` on a secret in an `engine` file.
 | `src/weier.rs` | secret | 29 | 0 |
 | `src/wire.rs` | public | - | 0 |
 | `src/x25519.rs` | secret | 2 | 0 |
+| `src/xmss.rs` | public | - | 1 |
 
 ## What `tests/timing.rs` and `tests/constant_time.rs` do and do not show
 
