@@ -1561,7 +1561,9 @@ mod tests {
         // lifetime 100, age_add 0, a one-octet nonce and ticket, early_data with max_early_data_size 1.
         let ticket = msg(
             HT_NEW_SESSION_TICKET,
-            &[0, 0, 0, 100, 0, 0, 0, 0, 1, 0, 0, 1, 7, 0, 8, 0, 42, 0, 4, 0, 0, 0, 1],
+            &[
+                0, 0, 0, 100, 0, 0, 0, 0, 1, 0, 0, 1, 7, 0, 8, 0, 42, 0, 4, 0, 0, 0, 1,
+            ],
         );
         let mut c = established();
         c.on_post_handshake(0, &ticket, 3).unwrap();
