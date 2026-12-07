@@ -52,8 +52,7 @@ This is the evidence that the share layouts, the secret orders and the key sched
 
 ## Not built or not verified
 
-* A `Config::cnsa2()` preset (a later change, after ML-DSA); `draft-becker-cnsa2-tls-profile` rules (first and only group, first key share, `early_data` off) are not enforced by any new code here.
-* DTLS 1.3 (the group codes are DTLS-OK in the registry; the DTLS 1.3 engines do not build ML-KEM variants: a separate change).
+* (Built since, `docs/notes/tls-cnsa2.md`: the CNSA 2.0 preset, and the ML-KEM groups in the DTLS 1.3 engines.)
 * The draft is not an RFC yet: if it changes (the section numbers, a rule) this note and `docs/sources.md` need a re-read.
 * Timing: the ML-KEM primitives have their own evidence (`docs/notes/mlkem.md`); nothing new was measured for the TLS wrapper, which holds the decapsulation key and `m` only as long as the handshake and branches on public lengths only.
 * A hybrid reusing one component share across groups (RFC 9954 3.2 allows it) is not done.

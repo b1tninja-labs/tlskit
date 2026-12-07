@@ -42,10 +42,10 @@ Every `pub mod` of `src/lib.rs` is in the table (`tests/docs_sync.rs` fails when
 | Record layer | `record` (TLS 1.2, TLS 1.3, DTLS 1.2) |
 | Client and server front ends | `tls` (one client and one test-peer server for TLS 1.3 and TLS 1.2) |
 | Handshake engines | `tls13` (client over messages and over records), `tls12` (client), `tls12_msg` (TLS 1.2 message codecs), `tls10` (deprecated TLS 1.0 and 1.1 client, opt-in only; with the private `tls10_msg` and `record_tls10`) |
-| Server test peers | `tls13_server`, `tls12_server`, `tls13_server_resume`, `tls12_server_resume`, `dtls_server` (not hardened for internet exposure, decision D3), `tls10_server` (the deprecated TLS 1.0 and 1.1 peer, same status), `signer` (ready-made RSA and ECDSA signers for them) |
+| Server test peers | `tls13_server`, `tls12_server`, `tls13_server_resume`, `tls12_server_resume`, `dtls_server` (not hardened for internet exposure, decision D3), `tls10_server` (the deprecated TLS 1.0 and 1.1 peer, same status), `signer` (ready-made RSA, ECDSA and ML-DSA signers for them) |
 | DTLS 1.2 | `dtls` (client engine over datagrams), `dtls_server` (server test peer), `dtls_frag`, `dtls_cookie`, `dtls_timer` |
 | DTLS 1.3 | `dtls13` (the record layer: unified header, epochs and record numbers, record number encryption, AEAD protection, replay windows, usage limits), `dtls13_client` and `dtls13_server` (the handshake engines over datagrams: cookie exchange through a HelloRetryRequest, flights, ACK and retransmission, KeyUpdate, NewSessionTicket; the server is a test peer, decision D3), `dtls13_assoc` (the caller-side association table of RFC 9147 section 5.11), `dtls_dual` (the dual-stack DTLS 1.2 / 1.3 client and server), `dtls13_psk` (PSKs, resumption from tickets, 0-RTT early data and the server's ticket and replay policy, all opt-in; the private `dtls13_flight` is the flight layer and `dtls13_handshake` the shared hello codecs, key schedule and connection state) |
-| Policy and extras | `auth`, `resume`, `exporter` |
+| Policy and extras | `auth`, `resume`, `exporter`, `cnsa2` (the CNSA 2.0 constants, and what the presets enforce and cannot) |
 
 Dependencies point down the table: an engine may use the record layer and the primitives; a primitive never uses an
 engine. `ct` and `error` are used by everything. The front end `tls` sits over `tls13` and `tls12`.
@@ -136,6 +136,8 @@ kept in step with the directory:
 - `review-wave3.md`: the independent review of the 0-RTT and external PSK code, client authentication, the `Send` caches, P-521, FFDHE, legacy TLS, the DTLS 1.3 record layer and the CLI (2026-12-05): findings RW3-1 to RW3-4, what was checked and is not exploitable (`tests/review_wave3.rs`, `tlskit-cli/tests/review_wave3.rs`).
 - `lms-xmss.md`: stateful hash-based signatures (`lms`: LM-OTS, LMS, HSS; `xmss`: XMSS, XMSS^MT): what was read, the verification API for firmware, the state-store design for signing, constant-time statement, evidence and what is not independently verified.
 - `mutations-lms-xmss.md`: the mutation record of `lms` and `xmss`, one mutant per rule and the test that kills it (`tests/lms.rs`, `tests/xmss.rs`, `tests/lms_sign.rs`, `tests/xmss_sign.rs`).
+- `tls-cnsa2.md`: ML-DSA as a TLS 1.3 and DTLS 1.3 handshake signature and the CNSA 2.0 presets: what was read, decisions, the DTLS 1.3 defects found, what is not built (`cnsa2`, `tests/cnsa2.rs`, `tests/tls13_mldsa.rs`).
+- `mutations-cnsa2.md`: the mutation record of `tls-cnsa2.md`, one mutant per behaviour, and the public API changes.
 - `cnsa2.md`: CNSA 2.0 as read from the NSA advisory (ML-KEM-1024, ML-DSA-87, LMS and XMSS, AES-256, SHA-384 and SHA-512), the IANA TLS code points for ML-KEM and ML-DSA, and the post-quantum plan (2026-12-06).
 - `roadmap-rows.md`: the matrix check `tests/roadmap_rows.rs` and the rules it enforces.
 - `robustness.md`: panic freedom and fail-closed sweeps over decoders and engines (`tests/robustness.rs`).

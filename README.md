@@ -146,7 +146,7 @@ Exit codes: 0 ok, 1 handshake or peer failure, 2 usage, 3 trust failure, 4 I/O o
 | Server test peers | `tls13_server`, `tls12_server`, `tls13_server_resume`, `tls12_server_resume`, `dtls_server`, `tls10_server`, `signer` |
 | DTLS 1.2 | `dtls` (client), `dtls_server` (test peer), `dtls_frag`, `dtls_cookie`, `dtls_timer` |
 | DTLS 1.3 | `dtls13` (record layer), `dtls13_client` and `dtls13_server` (handshake engines: cookie exchange, flights, ACK and retransmission, `KeyUpdate`), `dtls13_psk` (PSKs, resumption, 0-RTT), `dtls13_assoc` (association table), `dtls_dual` (dual-stack client and server) |
-| Policy and extras | `auth`, `resume`, `exporter` |
+| Policy and extras | `auth`, `resume`, `exporter`, `cnsa2` (CNSA 2.0 presets) |
 
 ## Develop
 

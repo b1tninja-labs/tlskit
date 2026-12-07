@@ -559,6 +559,7 @@ see a new `==` on a secret in an `engine` file.
 | `src/bignum.rs` | secret | 84 | 1 |
 | `src/cbc.rs` | secret | 16 | 0 |
 | `src/chacha.rs` | secret | 23 | 1 |
+| `src/cnsa2.rs` | public | - | 0 |
 | `src/ct.rs` | secret | 10 | 0 |
 | `src/dtls.rs` | engine | - | 0 |
 | `src/dtls13.rs` | engine | - | 0 |
@@ -765,6 +766,10 @@ the exhaustive arithmetic tests and the timing runs (`docs/notes/constant-time.m
 Residue, not timing (hygiene, as R4 above): the compiler's own copies of the `[i32; 256]` temporaries on the stack (`Signer::attempt` builds each `cs1`, `cs2`, `ct0` in a local array that it wipes by hand before the function returns, but a spill is not reached), the
 hash outputs `ctilde` and `w1e` (the first is public once the signature is released; `w1e` is held in a `Secret`), and the signature buffer, which is public.
 Read when the ML-KEM groups were added to TLS 1.3 (`docs/notes/tls-mlkem.md`): `tls13_kem.rs` (class `engine`) branches only on public values: the group (a `match` on the code point), share lengths, and the result of the validation steps (`EncapsulationKey::from_bytes`, the traditional key agreement), whose failure aborts the handshake. The secrets are the ML-KEM seed and the encapsulation message `m` (`KemServer::m` is zeroized on drop), the traditional private key (an `Ephemeral`, wiped as before), the decapsulation key (`DecapsulationKey` wipes itself) and the concatenated shared secret (a `Secret`; the temporary `Vec` that joins the two parts is zeroized). No comparison of a secret is made here (the `ct::eq` count is 0); the decapsulation's own constant-time argument is in the `mlkem` section above. The seed octets in `ExtraSecrets::kem_secrets` are wiped by `into_ephemerals` and by `Drop`.
+## ML-DSA in the handshake and the CNSA 2.0 presets (2026-12-06, `docs/notes/tls-cnsa2.md`)
+
+Read against the questions above. `signer::MlDsaSigner` branches on the scheme code point and on whether it was built hedged or deterministic, both public, and hands the key to `mldsa` (argument above); its `Debug` prints the scheme only; the key wipes itself and the random source is the caller's. `tlskit-pki` loads a key: it branches on the algorithm and on which form the file has (public), compares the expansion of a seed with the `expandedKey` beside it with `ct::eq` (one secret comparison, constant time in the contents), and compares a `publicKey` with the derived one with `!=` (both public). The preset flags are public configuration; `cnsa2.rs` holds constants and checks of configuration values. The CNSA 2.0 DTLS server settings hold the cookie secret, wiped on drop. No new comparison of a MAC, tag or Finished value. Nothing was timed.
+
 ## Stateful hash-based signatures (2026-12-06, `docs/notes/lms-xmss.md`)
 
 Read against the questions above when the signing half of `lms` (and, with it, of `xmss`) was added.

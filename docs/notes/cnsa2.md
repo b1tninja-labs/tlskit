@@ -92,3 +92,5 @@ as work in progress. The CNSA 2.0 FAQ they reference was not read.
 ## Status (2026-12-06, later)
 
 Step 1 of the plan above is half built: **ML-DSA** (FIPS 204, all three parameter sets, pure and HashML-DSA, hedged and deterministic, external mu) is `src/mldsa.rs` on branch `mldsa` with its verification reached through `sigverify` (`mldsa44` 0x0904, `mldsa65` 0x0905, `mldsa87` 0x0906, TLS 1.3 only, empty context) and through `certpath-tlskit`; the record is `docs/notes/mldsa.md`. The draft `draft-ietf-tls-mldsa-06` was read for the signature schemes (an Internet-Draft, cited as work in progress); `draft-becker-cnsa2-tls-profile` is still unread. HashML-DSA is implemented but is not permitted by the CNSA 2.0 profiles.
+
+**Later (2026-12-06, branch `cnsa2`):** ML-DSA in the handshake and the CNSA 2.0 presets are built (`docs/notes/tls-cnsa2.md`). The TLS profile was re-read at revision -07; the rules above, written from -06, still hold.
