@@ -423,3 +423,26 @@ certificate for that reason and is not counted.
 ## ML-KEM groups in TLS 1.3 against OpenSSL 3.5.6 (one time, 2026-12-06, branch `tlsmlkem`)
 
 The full table is in `docs/notes/tls-mlkem.md` (section "One-time interop with OpenSSL 3.5.6"): `tlskit listen` and `tlskit connect` against `s_client` and `s_server` for MLKEM512, MLKEM768, MLKEM1024, X25519MLKEM768, SecP256r1MLKEM768 and SecP384r1MLKEM1024 in both directions (all six completed), HelloRetryRequest from x25519 to ML-KEM and from ML-KEM to x25519 in both directions, and the group preference cases. The scratch scripts were not committed. After the handshake `tlskit connect` waits for a reply that `s_server -www` does not send and ends with exit 4 (timed out): the key exchange is complete before that.
+
+## ML-DSA handshakes and the CNSA 2.0 preset against OpenSSL 3.5.6 (one time, 2026-12-06, branch `cnsa2`, loopback only, outside `cargo test`)
+
+This is **agreement** between two implementations, not conformance to the drafts. Peer: `C:/Program Files/Git/mingw64/bin/openssl.exe`, OpenSSL 3.5.6 (7 Apr 2026). Harness: a script outside the repository (not committed) driving the debug `tlskit` binary (`listen --once --reply`, `connect --pin`) against `s_client -brief -ign_eof` and `s_server -rev -brief`. Certificates made for the run with OpenSSL: an ML-DSA-87 root, intermediate and leaves (server chain about 20 KB in PEM), and self-signed ML-DSA-44 and -65. OpenSSL verified the tlskit side's chain where a CA file is named; tlskit checks the handshake signature under the leaf and a pin, never the chain.
+
+| # | Case | Result |
+|---|---|---|
+| 1 | `listen --cnsa2`, `s_client` restricted to `MLKEM1024`, `mldsa87`, `TLS_AES_256_GCM_SHA384`, verifying to the root | both exit 0: TLS 1.3, that suite, group and signature, `Verification: OK`, reply read |
+| 2 | the same with `--require-client-cert`, `s_client` with an ML-DSA-87 chain | both exit 0; the listener reports the client certificate with `mldsa87` |
+| 3 | `listen --cnsa2`, `s_client -groups X25519:MLKEM1024` | HelloRetryRequest (two ClientHello and two ServerHello messages in `-msg`), then `MLKEM1024`, exit 0 |
+| 4 | `listen --cnsa2`, `s_client` with its default groups and signature algorithms | refused, `handshake_failure` |
+| 5 | `listen --cnsa2`, `s_client -tls1_2` | refused, `protocol_version` |
+| 6 | `listen --cnsa2 --require-client-cert`, `s_client` without a certificate | `certificate_required` |
+| 7 | `connect --cnsa2`, `s_server -groups MLKEM1024 -ciphersuites TLS_AES_256_GCM_SHA384` with the ML-DSA-87 chain | both exit 0: `MLKEM1024`, `mldsa87` verified under the leaf, data echoed; OpenSSL reports the client's `signature_algorithms` as `id-ml-dsa-87` alone |
+| 8 | the same with `--cert`/`--key` and `s_server -Verify -client_sigalgs mldsa87` | both exit 0; OpenSSL: `Peer certificate: CN=cli`, `mldsa87`, `Verification: OK` |
+| 9 | `connect --cnsa2` without a certificate against `s_server -verify` (an optional request) | tlskit aborts with `handshake_failure` and sends no empty Certificate |
+| 10 | `connect --cnsa2` against `s_server -groups X25519` | no connection (`handshake_failure` from OpenSSL) |
+| 11, 12 | ML-DSA-44 and ML-DSA-65 server keys without the preset, both directions (`s_client -sigalgs`, `connect --sigalgs`) | all four complete, the signature verified by the receiver |
+| 13 | `listen --require-client-cert` with an ML-DSA key, `s_client` with an ML-DSA-65 certificate | exit 0, `mldsa65` accepted |
+| 14 | `connect` with an ML-DSA-44 certificate against `s_server -Verify` | exit 0; OpenSSL: `Signature type: mldsa44`, `Verification: OK` |
+| 15 | `listen --cnsa2`: `s_client -sess_out`, then `-sess_in` | both complete; the second has no Certificate message (resumed) |
+
+**Not run:** DTLS 1.3 against any other implementation (OpenSSL 3.5.6 has no DTLS 1.3: `s_client` offers `-dtls1` and `-dtls1_2` only), so the DTLS presets, ML-DSA and ML-KEM over DTLS 1.3 have this crate's own two roles as their only evidence. The preset client's resumption against OpenSSL (the CLI refuses `--session-file` with `--cnsa2`). Encrypted private keys. Nothing in `cargo test` runs OpenSSL.

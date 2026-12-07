@@ -54,4 +54,4 @@ Not read: `draft-jenkins-cnsa2-pkix-profile` again (read for `cnsa2.md` at -08),
 * Resumption in the DTLS presets; a `--cnsa2` flag on the `dtls` commands; DTLS 1.3 interoperation with any other implementation.
 * Large DTLS flights under loss finish, but with many redundant retransmissions (each ACK that brings news resends up to ten records of what is still missing): in the simulated network about ten times the datagrams of a lossless run. Not tuned.
 * Nothing new was measured for timing. Signing through `MlDsaSigner` is the `mldsa` code whose argument is in `docs/notes/mldsa.md`.
-* The public API changed incompatibly against 0.1.0 (see `docs/notes/mutations-cnsa2.md`, "API"): a release needs a minor version.
+* `tlskit-pki` and `tlskit-cli` changed incompatibly against 0.1.0 (`docs/notes/mutations-cnsa2.md`, "API changes"): a release needs a minor version.
