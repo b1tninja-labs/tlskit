@@ -93,6 +93,12 @@ impl SignatureScheme {
     pub const MLDSA87: Self = Self(0x0906);
 }
 
+/// A signature scheme that exists for TLS 1.3 and DTLS 1.3 only, never to be negotiated under an earlier version:
+/// `mldsa44`, `mldsa65`, `mldsa87` (`draft-ietf-tls-mldsa-06` section 1: authentication in TLS 1.3).
+pub(crate) const fn tls13_only_scheme(scheme: u16) -> bool {
+    matches!(scheme, 0x0904..=0x0906)
+}
+
 /// The protocol whose rules apply to a handshake. Ordered: `Tls10 < Tls11 < Tls12 < Tls13`. DTLS 1.2 is
 /// [`ProtocolVersion::Tls12`] (the signature rules are the same). It is defined here so that [`ServerAuth::version`]
 /// and [`crate::sigverify::verify`] share one type; it is re-exported as `sigverify::ProtocolVersion` and

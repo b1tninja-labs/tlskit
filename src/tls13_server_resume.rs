@@ -61,6 +61,10 @@ const CONTEXT13: &[u8] = b"tlskit tls13 ticket v1";
 /// The context of a DTLS 1.3 ticket: a ticket of [`crate::dtls13_server`] holds a PSK derived under the `dtls13` label
 /// prefix, so it must not open as a TLS 1.3 ticket under the same key, nor the other way round.
 const CONTEXT_DTLS13: &[u8] = b"tlskit dtls13 ticket v1";
+/// The contexts of the tickets of a CNSA 2.0 preset server (without and with a required client certificate): such a
+/// server opens no ticket any other server sealed, even under the same key.
+const CONTEXT_CNSA2: &[u8] = b"tlskit tls13 cnsa2 ticket v1";
+const CONTEXT_CNSA2_CLIENT_AUTH: &[u8] = b"tlskit tls13 cnsa2 client-auth ticket v1";
 /// The version octet of the sealed record.
 const RECORD_VERSION: u8 = 2;
 /// Length of the AEAD nonce, which leads the ticket.
@@ -287,6 +291,8 @@ pub struct Resumption13 {
     /// ticket when the client lists it. Off by default: a ticket resumes with `psk_dhe_ke` only.
     pub allow_psk_ke: bool,
     rng: Box<dyn Random + Send>,
+    /// Replaces the protocol's ticket context (a CNSA 2.0 preset server).
+    context: Option<&'static [u8]>,
 }
 
 /// What a ticket that opened allows (its record, checked).
@@ -322,7 +328,22 @@ impl Resumption13 {
             ledger: None,
             allow_psk_ke: false,
             rng,
+            context: None,
         }
+    }
+
+    /// Seals and opens under the context of a CNSA 2.0 preset server.
+    pub(crate) fn bind_cnsa2(&mut self, client_certificate_required: bool) {
+        self.context = Some(if client_certificate_required {
+            CONTEXT_CNSA2_CLIENT_AUTH
+        } else {
+            CONTEXT_CNSA2
+        });
+    }
+
+    fn context_of(&self, dtls: bool) -> &'static [u8] {
+        self.context
+            .unwrap_or(if dtls { CONTEXT_DTLS13 } else { CONTEXT13 })
     }
 
     pub(crate) fn validate(&self) -> Result<()> {
@@ -349,7 +370,7 @@ impl Resumption13 {
         obfuscated: u32,
         hash: KdfHash,
     ) -> Option<Opened> {
-        let context = if dtls { CONTEXT_DTLS13 } else { CONTEXT13 };
+        let context = self.context_of(dtls);
         let mut plain = self.key.open(context, identity)?;
         let rec = Record::decode(&plain);
         ct::zeroize(&mut plain);
@@ -430,7 +451,7 @@ impl Resumption13 {
         alpn: Option<&[u8]>,
         early_max: Option<u32>,
     ) -> Result<Vec<Vec<u8>>> {
-        let context = if dtls { CONTEXT_DTLS13 } else { CONTEXT13 };
+        let context = self.context_of(dtls);
         let mut out = Vec::new();
         for n in 0..self.tickets {
             let nonce = [n];

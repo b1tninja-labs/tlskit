@@ -52,7 +52,7 @@ use alloc::vec::Vec;
 
 use crate::auth::{
     Authenticator, ClientAuth, ClientAuthConfig, ClientAuthMode, ProtocolVersion, SignatureScheme,
-    Verdict,
+    Verdict, tls13_only_scheme,
 };
 use crate::dtls_frag;
 use crate::error::{Alert, Error, Result};
@@ -588,7 +588,11 @@ impl ServerHandshake {
         }
         if let Some(ca) = &config.client_auth {
             let total: usize = ca.certificate_authorities.iter().map(|n| n.len() + 2).sum();
-            if ca.signature_algorithms.is_empty()
+            // A request must name a scheme TLS 1.2 may carry (the ML-DSA schemes are TLS 1.3 only).
+            if !ca
+                .signature_algorithms
+                .iter()
+                .any(|s| !tls13_only_scheme(s.0))
                 || ca.post_handshake_only
                 || ca.signature_algorithms.len() > 0x7ff0
                 || ca.certificate_authorities.iter().any(Vec::is_empty)
@@ -736,7 +740,7 @@ impl ServerHandshake {
             .client_auth
             .as_ref()
             .is_some_and(|a| a.signature_algorithms.iter().any(|s| s.0 == scheme));
-        if !listed {
+        if !listed || tls13_only_scheme(scheme) {
             return fail(
                 Alert::IllegalParameter,
                 "CertificateVerify scheme was not requested",
@@ -1304,7 +1308,7 @@ impl ServerHandshake {
                     .schemes()
                     .iter()
                     .copied()
-                    .find(|s| scheme_in(sig_list, *s, default))
+                    .find(|s| !tls13_only_scheme(s.0) && scheme_in(sig_list, *s, default))
                 {
                     return Ok(Choice {
                         suite,
@@ -1551,7 +1555,12 @@ impl ServerHandshake {
             // and CAs the caller configured.
             let body = dec(msg::encode_certificate_request(&msg::CertificateRequest {
                 certificate_types: vec![msg::CERT_TYPE_RSA_SIGN, msg::CERT_TYPE_ECDSA_SIGN],
-                signature_algorithms: ca.signature_algorithms.iter().map(|s| s.0).collect(),
+                signature_algorithms: ca
+                    .signature_algorithms
+                    .iter()
+                    .map(|s| s.0)
+                    .filter(|s| !tls13_only_scheme(*s))
+                    .collect(),
                 certificate_authorities: ca.certificate_authorities.clone(),
             }))?;
             out.push(self.record_msg(handshake_type::CERTIFICATE_REQUEST, &body)?);

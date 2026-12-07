@@ -151,6 +151,18 @@ impl KemGroup {
     }
 }
 
+/// The [`Ephemeral`] of an ML-KEM group made from its drawn secret (which is wiped), for the engines that draw one
+/// group at a time (DTLS 1.3).
+pub(crate) fn ephemeral(group: u16, secret: Vec<u8>, server: bool) -> Result<Ephemeral> {
+    let mut extra = crate::tls13::ExtraSecrets::default();
+    extra.kem_secrets.push((group, secret));
+    extra
+        .into_ephemerals(server)?
+        .pop()
+        .map(|(_, e)| e)
+        .ok_or(Error::Alert(Alert::InternalError))
+}
+
 /// Draws the random octets of [`KemGroup::secret_len`]: a valid traditional private key, then the ML-KEM seed.
 pub(crate) fn draw_secret(rng: &mut dyn crate::tls::Random, group: KemGroup) -> Result<Vec<u8>> {
     use crate::tls::{RandomError, draw, draw_scalar};

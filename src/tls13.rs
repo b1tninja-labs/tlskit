@@ -887,6 +887,8 @@ pub struct Handshake<A: Authenticator> {
     /// The CertificateRequest of the main handshake, kept until the client's flight is built.
     request: Option<Request>,
     credentials: Vec<ClientCredential>,
+    /// A CNSA 2.0 preset connection: a client certificate answers only with `mldsa87` (see [`crate::cnsa2`]).
+    cnsa2: bool,
     /// `post_handshake_auth` was offered.
     pha: bool,
     /// The transcript through the client Finished: the start of the Handshake Context of every post-handshake
@@ -945,7 +947,10 @@ const fn alert(a: Alert) -> Error {
 /// Signature schemes that may appear in a CertificateVerify (RFC 9846, section 4.3.3: the PKCS#1 v1.5 and SHA-1
 /// values are for certificates only).
 const fn valid_in_certificate_verify(scheme: u16) -> bool {
-    matches!(scheme, 0x0403 | 0x0503 | 0x0603 | 0x0804..=0x080b)
+    matches!(
+        scheme,
+        0x0403 | 0x0503 | 0x0603 | 0x0804..=0x080b | 0x0904..=0x0906
+    )
 }
 
 /// `NamedGroup` code points in the `obsolete_RESERVED` ranges, which a TLS 1.3 implementation must not offer (RFC 9846,
@@ -1215,6 +1220,7 @@ impl<A: Authenticator> Handshake<A> {
             chain: Vec::new(),
             request: None,
             credentials: Vec::new(),
+            cnsa2: false,
             pha: false,
             pha_transcript: None,
             client_scheme: None,
@@ -2510,7 +2516,10 @@ impl<A: Authenticator> Handshake<A> {
             &cas,
             Some(&cert_schemes),
             self.client_cert_type == CertificateType::RAW_PUBLIC_KEY,
-            |s| valid_in_certificate_verify(s.0),
+            |s| {
+                valid_in_certificate_verify(s.0)
+                    && (!self.cnsa2 || s == crate::cnsa2::SIGNATURE_SCHEME)
+            },
         );
         if chosen.is_none() {
             if let CertificateRequestPolicy::Abort(a) = self.cfg.certificate_request {
@@ -2651,6 +2660,12 @@ impl<A: Authenticator> Handshake<A> {
     /// default) every request is answered by [`Config::certificate_request`].
     pub fn set_client_credentials(&mut self, credentials: Vec<ClientCredential>) {
         self.credentials = credentials;
+    }
+
+    /// Makes this a CNSA 2.0 preset connection, for the facade, which fixes the rest in the configuration.
+    pub(crate) fn set_cnsa2(&mut self) {
+        self.cnsa2 = true;
+        self.resume.set_cnsa2();
     }
 
     /// The signature scheme of the client's most recent `CertificateVerify`, `None` while the client has sent none

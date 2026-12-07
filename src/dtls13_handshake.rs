@@ -641,6 +641,8 @@ pub(crate) struct Conn {
     pub(crate) suite: Option<Tls13Suite>,
     pub(crate) events: VecDeque<Event>,
     pub(crate) client: bool,
+    /// A CNSA 2.0 preset association (see [`crate::cnsa2`]).
+    pub(crate) cnsa2: bool,
     pub(crate) tx_secret: Option<Secret>,
     pub(crate) rx_secret: Option<Secret>,
     /// The next sending secret, derived when a `KeyUpdate` was sent and used once it is acknowledged.
@@ -733,6 +735,7 @@ const EARLY_HOLD: usize = 16;
 impl Conn {
     pub(crate) fn new(link: Link, client: bool) -> Self {
         Self {
+            cnsa2: false,
             link,
             phase: Phase::Handshaking,
             suite: None,
@@ -1404,6 +1407,14 @@ impl Conn {
             }
             HT_NEW_SESSION_TICKET if self.client => {
                 tls13_msg::check_new_session_ticket(&msg.body)?;
+                // CNSA 2.0 (`draft-becker-cnsa2-tls-profile-07` section 12): neither side includes `early_data`.
+                if self.cnsa2
+                    && crate::resume::NewSessionTicket::decode_with_early_data(&msg.body)?
+                        .1
+                        .is_some()
+                {
+                    return Err(Error::Alert(Alert::IllegalParameter));
+                }
                 let mut r = Reader::new(&msg.body);
                 let lifetime = r.u32()?;
                 let age_add = r.u32()?;

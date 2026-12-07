@@ -775,7 +775,10 @@ fn alert_of(e: Error) -> Alert {
 /// Signature schemes that may appear in a CertificateVerify (RFC 9846, 4.3.3: the PKCS#1 v1.5 and SHA-1 values
 /// are for certificates only).
 const fn valid_in_certificate_verify(scheme: u16) -> bool {
-    matches!(scheme, 0x0403 | 0x0503 | 0x0603 | 0x0804..=0x080b)
+    matches!(
+        scheme,
+        0x0403 | 0x0503 | 0x0603 | 0x0804..=0x080b | 0x0904..=0x0906
+    )
 }
 
 fn u16_list(data: &[u8]) -> Result<Vec<u16>> {
@@ -1090,6 +1093,9 @@ pub struct ServerHandshake<S: Signer> {
     early_limit: u32,
     /// The client's handshake traffic keys, installed for reading once `EndOfEarlyData` arrived.
     pending_read: Option<TrafficKeys>,
+    /// A CNSA 2.0 preset server, and whether a later call asked it for something the profile forbids.
+    cnsa2: bool,
+    refused: bool,
 }
 
 /// How many post-handshake CertificateRequests may be unanswered at once.
@@ -1249,6 +1255,8 @@ impl<S: Signer> ServerHandshake<S> {
             external: None,
             early_policy: None,
             now_ms: 0,
+            cnsa2: false,
+            refused: false,
             psk_kind: None,
             early_accepted: false,
             early_limit: 0,
@@ -1602,8 +1610,19 @@ impl<S: Signer> ServerHandshake<S> {
     /// # Errors
     ///
     /// `Error::Invalid` for a ticket lifetime outside 1 to 604800 seconds.
-    pub fn with_resumption(mut self, resumption: Resumption13) -> Result<Self> {
+    pub fn with_resumption(mut self, mut resumption: Resumption13) -> Result<Self> {
         resumption.validate()?;
+        if self.cnsa2 {
+            if resumption.allow_psk_ke {
+                return Err(Error::Invalid("CNSA 2.0: resumption is psk_dhe_ke only"));
+            }
+            resumption.bind_cnsa2(
+                self.cfg
+                    .client_auth
+                    .as_ref()
+                    .is_some_and(|a| !a.post_handshake_only),
+            );
+        }
         self.resume = Some(Box::new(resumption));
         Ok(self)
     }
@@ -1614,7 +1633,12 @@ impl<S: Signer> ServerHandshake<S> {
     /// possible. Without this call an external identity is just an unknown identity.
     #[must_use]
     pub fn with_external_psks(mut self, external: ExternalPskConfig) -> Self {
-        self.external = Some(external);
+        if self.cnsa2 {
+            // No external PSK on a CNSA 2.0 preset server (see `crate::cnsa2`): the first input fails.
+            self.refused = true;
+        } else {
+            self.external = Some(external);
+        }
         self
     }
 
@@ -1631,6 +1655,9 @@ impl<S: Signer> ServerHandshake<S> {
     ///
     /// `Error::Invalid` when `max_early_data_size` is zero or the freshness window is zero.
     pub fn with_early_data(mut self, policy: EarlyDataPolicy) -> Result<Self> {
+        if self.cnsa2 {
+            return Err(Error::Invalid("CNSA 2.0: no early data"));
+        }
         if policy.max_early_data_size == 0 || policy.freshness_window_ms == 0 {
             return Err(Error::Invalid(
                 "early data policy needs a size and a window",
@@ -2016,6 +2043,33 @@ impl<S: Signer> ServerHandshake<S> {
         Ok(())
     }
 
+    /// Makes this a CNSA 2.0 preset server (see [`crate::cnsa2`]), after checking that nothing in the configuration or
+    /// the credentials is outside the profile. Called by [`crate::tls::ServerTls13::into_server`], before any input.
+    pub(crate) fn enable_cnsa2(&mut self) -> Result<()> {
+        if self.cfg.cipher_suites != [CipherSuite(crate::cnsa2::CIPHER_SUITE)]
+            || self.cfg.groups != [NamedGroup(crate::cnsa2::GROUP)]
+        {
+            return Err(Error::Invalid("CNSA 2.0: cipher suite or group"));
+        }
+        if self.credentials.iter().any(|c| {
+            c.signer.scheme() != crate::cnsa2::SIGNATURE_SCHEME
+                || c.raw_public_key.is_some()
+                || c.chain.is_empty()
+        }) {
+            return Err(Error::Invalid(
+                "CNSA 2.0: every credential is a certificate chain with an mldsa87 signer",
+            ));
+        }
+        if self.cfg.client_certificate_types != [CertificateType::X509] {
+            return Err(Error::Invalid("CNSA 2.0: client certificates are X.509"));
+        }
+        if let Some(c) = &self.cfg.client_auth {
+            crate::cnsa2::check_client_auth(c)?;
+        }
+        self.cnsa2 = true;
+        Ok(())
+    }
+
     /// Takes the next requested action, or `None` when there is none.
     pub fn poll(&mut self) -> Option<Action> {
         self.out.pop_front()
@@ -2158,6 +2212,10 @@ impl<S: Signer> ServerHandshake<S> {
     pub fn handle_message(&mut self, msg: &[u8]) -> Result<()> {
         if matches!(self.state, State::Failed | State::Closed) {
             return Err(alert(Alert::UnexpectedMessage));
+        }
+        if self.refused {
+            self.fail(Alert::InternalError);
+            return Err(alert(Alert::InternalError));
         }
         match self.dispatch(msg) {
             Ok(()) => Ok(()),
@@ -2384,6 +2442,10 @@ impl<S: Signer> ServerHandshake<S> {
         let h = parse_hello(body)?;
         // A cookie in a first ClientHello is one this server never issued (4.3.2).
         if h.cookie.is_some() {
+            return Err(alert(Alert::IllegalParameter));
+        }
+        // CNSA 2.0 (`draft-becker-cnsa2-tls-profile-07` section 12): a client does not include `early_data`.
+        if self.cnsa2 && h.early_data {
             return Err(alert(Alert::IllegalParameter));
         }
         let (suite, selection) = self.select(&h)?;
@@ -3322,6 +3384,10 @@ impl<S: Signer> Server<S> {
     ) -> Self {
         self.hs = self.hs.with_credential_selector(selector);
         self
+    }
+
+    pub(crate) fn enable_cnsa2(&mut self) -> Result<()> {
+        self.hs.enable_cnsa2()
     }
 
     fn over(hs: ServerHandshake<S>) -> Self {

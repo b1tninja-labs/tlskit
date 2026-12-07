@@ -491,6 +491,9 @@ pub struct Ticket13 {
     hash: KdfHash,
     server_name: String,
     early: Option<EarlyDataParams>,
+    /// Received by a CNSA 2.0 preset connection: the only tickets such a connection offers. A ticket rebuilt with
+    /// [`Ticket13::from_parts`] does not carry the mark.
+    cnsa2: bool,
 }
 
 impl fmt::Debug for Ticket13 {
@@ -561,6 +564,7 @@ impl Ticket13 {
             hash,
             server_name: String::from(server_name),
             early: None,
+            cnsa2: false,
         }))
     }
 
@@ -599,7 +603,18 @@ impl Ticket13 {
             hash,
             server_name: String::from(server_name),
             early: None,
+            cnsa2: false,
         })
+    }
+
+    /// Marks the ticket as one a CNSA 2.0 preset connection received.
+    pub(crate) fn mark_cnsa2(&mut self) {
+        self.cnsa2 = true;
+    }
+
+    /// Whether a CNSA 2.0 preset connection received this ticket.
+    pub(crate) const fn is_cnsa2(&self) -> bool {
+        self.cnsa2
     }
 
     /// Records that the server allows early data with this ticket (the `early_data` extension of its

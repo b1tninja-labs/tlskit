@@ -159,6 +159,7 @@ pub(crate) struct Used {
 
 /// The resumption state of one client connection.
 #[derive(Default)]
+#[allow(clippy::struct_excessive_bools)] // independent facts, each read separately
 pub(crate) struct ResumeState {
     store_tickets: bool,
     now_ms: u64,
@@ -173,6 +174,8 @@ pub(crate) struct ResumeState {
     psk_only: bool,
     early_wanted: bool,
     tickets: Vec<Ticket13>,
+    /// The connection is a CNSA 2.0 preset one: see [`crate::cnsa2`].
+    cnsa2: bool,
 }
 
 const fn kdf(alg: HashAlg) -> KdfHash {
@@ -481,6 +484,11 @@ impl ResumeState {
         Ok(Some(used))
     }
 
+    /// Makes the connection a CNSA 2.0 preset one: a ticket with `early_data` aborts and the kept ones are marked.
+    pub(crate) fn set_cnsa2(&mut self) {
+        self.cnsa2 = true;
+    }
+
     /// Handles a `NewSessionTicket` received on an established connection.
     ///
     /// The message is always decoded (malformed is `decode_error`); the ticket is kept only when the caller asked for
@@ -496,6 +504,10 @@ impl ResumeState {
         alpn: Option<Vec<u8>>,
     ) -> Result<()> {
         let (nst, max_early) = NewSessionTicket::decode_with_early_data(body)?;
+        // CNSA 2.0 (`draft-becker-cnsa2-tls-profile-07` section 12): neither side includes `early_data`.
+        if self.cnsa2 && max_early.is_some() {
+            return Err(Error::Alert(Alert::IllegalParameter));
+        }
         let (true, Some(secret), Some(alg), Some(suite), Some(name)) = (
             self.store_tickets,
             resumption_secret,
@@ -508,6 +520,9 @@ impl ResumeState {
         if let Some(mut t) = Ticket13::new(&nst, secret, kdf(alg), suite.0, name, self.now_ms)? {
             if let Some(max) = max_early {
                 t = t.with_early_data(max, alpn);
+            }
+            if self.cnsa2 {
+                t.mark_cnsa2();
             }
             if self.tickets.len() >= MAX_KEPT_TICKETS {
                 self.tickets.remove(0);

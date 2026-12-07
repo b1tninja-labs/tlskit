@@ -102,6 +102,56 @@ pub struct Config {
     pub post_handshake_auth: bool,
 }
 
+/// The settings of a CNSA 2.0 DTLS 1.3 client (see [`crate::cnsa2`]), made by [`Config::cnsa2`] and used with
+/// [`Client::new_cnsa2`]. It has the settings that cannot weaken the profile and no other: the version (DTLS 1.3), the
+/// cipher suite, the group, the signature scheme, the X.509 authentication and the absence of PSKs and early data are
+/// fixed.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct Cnsa2Config {
+    /// As [`Config::server_name`].
+    pub server_name: Option<String>,
+    /// As [`Config::alpn`].
+    pub alpn: Vec<Vec<u8>>,
+    /// As [`Config::pmtu`].
+    pub pmtu: usize,
+    /// As [`Config::min_pmtu`].
+    pub min_pmtu: usize,
+    /// As [`Config::timer`].
+    pub timer: dtls_timer::Config,
+    /// As [`Config::reassembly`].
+    pub reassembly: Limits,
+    /// As [`Config::connection_id`].
+    pub connection_id: Option<Vec<u8>>,
+    /// As [`Config::rrc`].
+    pub rrc: bool,
+    /// As [`Config::rrc_timer_ms`].
+    pub rrc_timer_ms: u64,
+    /// As [`Config::post_handshake_auth`].
+    pub post_handshake_auth: bool,
+}
+
+impl Config {
+    /// The CNSA 2.0 preset (`draft-becker-cnsa2-tls-profile-07` section 13, work in progress): see [`crate::cnsa2`] for
+    /// what it enforces and what it leaves to the Authenticator.
+    #[must_use]
+    pub fn cnsa2() -> Cnsa2Config {
+        let d = Self::default();
+        Cnsa2Config {
+            server_name: None,
+            alpn: Vec::new(),
+            pmtu: d.pmtu,
+            min_pmtu: d.min_pmtu,
+            timer: d.timer,
+            reassembly: d.reassembly,
+            connection_id: None,
+            rrc: false,
+            rrc_timer_ms: d.rrc_timer_ms,
+            post_handshake_auth: false,
+        }
+    }
+}
+
 /// What a dual-stack ClientHello adds for DTLS 1.2 (see [`Config::v12`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct V12Offer {
@@ -116,6 +166,12 @@ pub struct V12Offer {
 const EXTENDED_MASTER_SECRET: u16 = 23;
 const RENEGOTIATION_INFO: u16 = 0xFF01;
 const EC_POINT_FORMATS: u16 = 11;
+
+/// The groups the DTLS 1.3 engines implement: X25519, secp256r1, secp384r1 and the ML-KEM groups (pure and hybrid).
+pub(crate) fn dtls13_group(g: u16) -> bool {
+    matches!(g, 0x001D | 0x0017 | 0x0018)
+        || crate::tls13_kem::KemGroup::from_code_point(g).is_some()
+}
 
 /// The smallest `pmtu` the engines accept: one octet of a handshake fragment in a protected record.
 pub const MIN_PMTU: usize = dtls13_flight::MIN_PMTU;
@@ -191,6 +247,8 @@ pub struct Client<A: Authenticator> {
     credentials: Vec<ClientCredential>,
     cert_policy: CertificateRequestPolicy,
     psk_external: bool,
+    /// A later call asked a CNSA 2.0 client for something the profile forbids.
+    refused: bool,
     alpn: Option<Vec<u8>>,
     group: Option<NamedGroup>,
     scheme: Option<SignatureScheme>,
@@ -241,6 +299,41 @@ impl<A: Authenticator> Client<A> {
         Self::new_with_psks(config, rng, auth, now_ms, PskOffer::default())
     }
 
+    /// Starts a CNSA 2.0 association (see [`crate::cnsa2`]). A `CertificateRequest` that no `mldsa87` credential
+    /// answers ends the handshake with `handshake_failure`, no PSK is offered, and
+    /// [`Client::set_certificate_request_policy`] with anything but an alert makes the next datagram fail.
+    ///
+    /// # Errors
+    ///
+    /// As [`Client::new`].
+    pub fn new_cnsa2(
+        config: Cnsa2Config,
+        rng: Box<dyn Random + Send>,
+        auth: A,
+        now_ms: u64,
+    ) -> Result<Self> {
+        let config = Config {
+            server_name: config.server_name,
+            cipher_suites: alloc::vec![CipherSuite(crate::cnsa2::CIPHER_SUITE)],
+            groups: alloc::vec![NamedGroup(crate::cnsa2::GROUP)],
+            signature_algorithms: alloc::vec![crate::cnsa2::SIGNATURE_SCHEME.0],
+            alpn: config.alpn,
+            pmtu: config.pmtu,
+            min_pmtu: config.min_pmtu,
+            timer: config.timer,
+            reassembly: config.reassembly,
+            connection_id: config.connection_id,
+            v12: None,
+            rrc: config.rrc,
+            rrc_timer_ms: config.rrc_timer_ms,
+            post_handshake_auth: config.post_handshake_auth,
+        };
+        let mut c = Self::new(config, rng, auth, now_ms)?;
+        c.conn.cnsa2 = true;
+        c.cert_policy = CertificateRequestPolicy::Abort(Alert::HandshakeFailure);
+        Ok(c)
+    }
+
     /// As [`Client::new`], offering the PSKs of `offer`: a ticket from [`Client::take_tickets`] of an earlier
     /// association, external PSKs, and (only when `offer.early_data` is set) early data with the first of them (RFC
     /// 9147 sections 5.6 and 6.1 with RFC 9846 sections 4.3.9 to 4.3.11). A server that declines them runs a full
@@ -266,10 +359,7 @@ impl<A: Authenticator> Client<A> {
         if config.cipher_suites.is_empty()
             || config.cipher_suites.iter().any(|s| s.hash().is_none())
             || config.groups.is_empty()
-            || config
-                .groups
-                .iter()
-                .any(|g| !matches!(g.0, 0x001D | 0x0017 | 0x0018))
+            || config.groups.iter().any(|g| !dtls13_group(g.0))
             || config.signature_algorithms.is_empty()
         {
             return Err(Error::Invalid("DTLS 1.3 client configuration"));
@@ -315,6 +405,7 @@ impl<A: Authenticator> Client<A> {
             credentials: Vec::new(),
             cert_policy: CertificateRequestPolicy::SendEmptyCertificate,
             psk_external: false,
+            refused: false,
             alpn: None,
             group: None,
             scheme: None,
@@ -346,6 +437,7 @@ impl<A: Authenticator> Client<A> {
             crate::tls::GroupSecret::P384(s) => {
                 Ephemeral::P384(crate::p384::SecretKey::from_random_octets(&s)?)
             }
+            crate::tls::GroupSecret::Kem(g, s) => crate::tls13_kem::ephemeral(g, s, false)?,
             _ => return Err(Error::Invalid("group not implemented for DTLS 1.3")),
         };
         self.ephemerals.push((group, e));
@@ -678,6 +770,9 @@ impl<A: Authenticator> Client<A> {
             self.conn.repeat_alert();
             return Ok(());
         }
+        if self.refused {
+            return Err(self.conn.fail(Error::Alert(Alert::InternalError)));
+        }
         match self.process(now_ms, datagram) {
             Ok(()) => match self.conn.peer_alert.take() {
                 Some(a) => Err(Error::Alert(a)),
@@ -748,8 +843,12 @@ impl<A: Authenticator> Client<A> {
             }
             (St::WaitCertificateOrRequest, HT_CERTIFICATE_REQUEST) => {
                 Self::need_epoch(epoch, 2)?;
-                let request =
-                    dtls13_auth::read_request(&msg.body, &self.credentials, self.cert_policy)?;
+                let request = dtls13_auth::read_request(
+                    &msg.body,
+                    &self.credentials,
+                    self.cert_policy,
+                    self.conn.cnsa2,
+                )?;
                 // RFC 9846 section 4.4.2: the context is zero length except for post-handshake authentication.
                 if !request.context.is_empty() {
                     return Err(Error::Alert(Alert::IllegalParameter));
@@ -1117,6 +1216,7 @@ impl<A: Authenticator> Client<A> {
             self.conn.pha_client = Some(PhaClient {
                 credentials: core::mem::take(&mut self.credentials),
                 policy: self.cert_policy,
+                cnsa2: self.conn.cnsa2,
             });
         }
         if let (Some(name), Some(suite)) = (self.cfg.server_name.clone(), self.conn.suite) {
@@ -1160,6 +1260,11 @@ impl<A: Authenticator> Client<A> {
     /// What to do with a `CertificateRequest` no credential fits: answer with an empty Certificate (the default) or end
     /// the handshake with an alert.
     pub fn set_certificate_request_policy(&mut self, policy: CertificateRequestPolicy) {
+        if self.conn.cnsa2 && !matches!(policy, CertificateRequestPolicy::Abort(_)) {
+            // An empty client Certificate is outside CNSA 2.0 (see `crate::cnsa2`).
+            self.refused = true;
+            return;
+        }
         self.cert_policy = policy;
     }
 

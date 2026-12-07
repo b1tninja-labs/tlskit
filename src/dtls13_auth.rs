@@ -43,7 +43,10 @@ pub(crate) const MAX_OUTSTANDING_REQUESTS: usize = 8;
 /// Signature schemes a CertificateVerify may carry (RFC 9846 section 4.3.3: the PKCS#1 v1.5 and SHA-1 values are for
 /// certificates only).
 pub(crate) const fn valid_in_certificate_verify(scheme: u16) -> bool {
-    matches!(scheme, 0x0403 | 0x0503 | 0x0603 | 0x0804..=0x080b)
+    matches!(
+        scheme,
+        0x0403 | 0x0503 | 0x0603 | 0x0804..=0x080b | 0x0904..=0x0906
+    )
 }
 
 /// A CertificateRequest as the client reads it (RFC 9846 section 4.4.2).
@@ -81,6 +84,7 @@ pub(crate) fn read_request(
     body: &[u8],
     credentials: &[ClientCredential],
     policy: CertificateRequestPolicy,
+    cnsa2: bool,
 ) -> Result<Request> {
     let (ctx, exts) = tls13_msg::parse_certificate_request(body)?;
     for e in &exts {
@@ -125,7 +129,7 @@ pub(crate) fn read_request(
         &cas,
         Some(&cert_schemes),
         false,
-        |s| valid_in_certificate_verify(s.0),
+        |s| valid_in_certificate_verify(s.0) && (!cnsa2 || s == crate::cnsa2::SIGNATURE_SCHEME),
     );
     if chosen.is_none() {
         if let CertificateRequestPolicy::Abort(a) = policy {
@@ -493,6 +497,8 @@ impl PhaServer {
 pub(crate) struct PhaClient {
     pub(crate) credentials: Vec<ClientCredential>,
     pub(crate) policy: CertificateRequestPolicy,
+    /// A CNSA 2.0 preset client: only `mldsa87` answers.
+    pub(crate) cnsa2: bool,
 }
 
 impl PhaClient {
@@ -511,7 +517,7 @@ impl PhaClient {
         secret: &[u8],
     ) -> Result<Vec<(u8, Vec<u8>)>> {
         debug_assert_eq!(message.msg_type, HT_CERTIFICATE_REQUEST);
-        let request = read_request(&message.body, &self.credentials, self.policy)?;
+        let request = read_request(&message.body, &self.credentials, self.policy, self.cnsa2)?;
         base.update(&whole(HT_CERTIFICATE_REQUEST, &message.body)?);
         let mut out = answer(&request, &mut self.credentials, &mut base)?;
         let verify = finished_data(alg, secret, &base.current())?;

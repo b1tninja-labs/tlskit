@@ -1134,6 +1134,30 @@ const INVENTORY: &[(&str, &str, Class, &str)] = &[
         "the DTLS 1.3 test peer: handshake and traffic secrets, cookie secrets, plaintext queued for the caller",
     ),
     (
+        "dtls13_server.rs",
+        "Cnsa2Config",
+        Class::Secret,
+        "the cookie HMAC secret and the certificate chain, as Config",
+    ),
+    (
+        "dtls13_client.rs",
+        "Cnsa2Config",
+        Class::Public,
+        "names, ALPN, path size and timers of the CNSA 2.0 preset",
+    ),
+    (
+        "tls.rs",
+        "Cnsa2Builder",
+        Class::Public,
+        "caller configuration of the CNSA 2.0 preset: names, ALPN and the (redacting) session store handle",
+    ),
+    (
+        "signer.rs",
+        "MlDsaSigner",
+        Class::Secret,
+        "an ML-DSA private key and a random source",
+    ),
+    (
         "dtls_server.rs",
         "Config",
         Class::Secret,
@@ -3037,6 +3061,12 @@ const WIPES: &[(&str, &str, Wipe)] = &[
         ),
     ),
     ("dtls13_server.rs", "Server", Own),
+    ("dtls13_server.rs", "Cnsa2Config", Own),
+    (
+        "signer.rs",
+        "MlDsaSigner",
+        No("holds the caller's MlDsaKey, which wipes itself (mldsa.rs MlDsaKey row)"),
+    ),
     (
         "dtls13_assoc.rs",
         "AssociationTable",
@@ -3815,6 +3845,17 @@ fn signers(cov: &mut Coverage) {
     cov.hit("signer.rs", "RsaPssSigner");
     cov.hit("signer.rs", "RsaPkcs1Signer");
     cov.hit("signer.rs", "EcdsaSigner");
+    let seed: [u8; 32] = arr(113);
+    let key = tlskit::mldsa::MlDsaKey::from_seed(tlskit::mldsa::ParameterSet::MlDsa87, &seed);
+    let sk = key.private_key_bytes().to_vec();
+    let mldsa_marks: Marks = vec![("mldsa seed", &seed), ("mldsa K", &sk[32..64])];
+    let mut mldsa = tlskit::signer::MlDsaSigner::new(key, Box::new(FailingRng));
+    assert_debug_clean("MlDsaSigner", &mldsa, &mldsa_marks);
+    cov.hit("signer.rs", "MlDsaSigner");
+    let e = mldsa
+        .sign_with(tlskit::auth::SignatureScheme::MLDSA87, b"content")
+        .unwrap_err();
+    assert_error_clean("MlDsaSigner failing rng", &e, &mldsa_marks);
     // A failing source: a fixed-string error and no signature.
     let mut failing = RsaPssSigner::new(rsa, Box::new(FailingRng));
     let e = failing
@@ -4138,6 +4179,9 @@ fn dtls13_peers(cov: &mut Coverage) {
     let ccfg = client_cfg(1200);
     assert_debug_clean("dtls13_client::Config", &ccfg, &marks);
     cov.hit("dtls13_client.rs", "Config");
+    let preset = tlskit::dtls13_server::Config::cnsa2(Vec::new(), Vec::new(), SECRET);
+    assert_debug_clean("dtls13_server::Cnsa2Config", &preset, &marks);
+    cov.hit("dtls13_server.rs", "Cnsa2Config");
     let net = Net {
         latency_ms: 5,
         ..Net::default()

@@ -2,7 +2,7 @@
 //!
 //! [`crate::tls12_server::Signer`] signs the `ServerKeyExchange` content and [`crate::tls13_server::Signer`] the
 //! `CertificateVerify` content; the crate holds no private-key parser and no random source, so the caller supplies the
-//! key and, where a scheme needs it, the randomness. The three types here implement both traits over this crate's own
+//! key and, where a scheme needs it, the randomness. The types here implement those traits over this crate's own
 //! primitives:
 //!
 //! | Type | Key | Schemes | TLS 1.2 | TLS 1.3 |
@@ -10,13 +10,16 @@
 //! | [`RsaPssSigner`] | [`RsaPrivateKey`] | `rsa_pss_rsae_sha256`, `_sha384`, `_sha512` ([`RsaPssSigner::new`]); `rsa_pss_pss_sha256`, `_sha384`, `_sha512` for an `id-RSASSA-PSS` certificate key ([`RsaPssSigner::new_pss_pss`]) | yes | yes (the only RSA signatures a `CertificateVerify` may carry) |
 //! | [`RsaPkcs1Signer`] | [`RsaPrivateKey`] | `rsa_pkcs1_sha256`, `_sha384`, `_sha512` | yes | no: refused by the TLS 1.3 server, so the type does not implement its trait |
 //! | [`EcdsaSigner`] | P-256, P-384 or P-521 [`SecretKey`](crate::p256::SecretKey) | `ecdsa_secp256r1_sha256`, `ecdsa_secp384r1_sha384`, `ecdsa_secp521r1_sha512` | yes | yes |
+//! | [`MlDsaSigner`] | [`MlDsaKey`] | `mldsa44`, `mldsa65` or `mldsa87`, the one of the key's parameter set (`draft-ietf-tls-mldsa-06`, work in progress) | no: the draft defines the schemes for TLS 1.3 only, so the type does not implement the TLS 1.2 trait | yes, and as a [`ClientSigner`] |
 //!
 //! # Randomness
 //!
 //! The PSS salt (as long as the digest, the length the verifier in [`crate::sigverify`] expects) is drawn from the
 //! caller's [`Random`] at every signature; a failing source is an error and no signature is produced. ECDSA is
 //! deterministic (RFC 6979, with the HMAC of [`crate::hmac`]) and PKCS#1 v1.5 has no randomness, so neither takes
-//! a `Random`. No type here reads an operating-system source.
+//! a `Random`. ML-DSA signs hedged (FIPS 204 section 3.4, the default of the standard) with 32 octets from the caller's
+//! [`Random`] per signature ([`MlDsaSigner::new`]), or deterministically ([`MlDsaSigner::deterministic`], which FIPS 204
+//! section 3.4 warns lets the signing time depend on the message). No type here reads an operating-system source.
 //!
 //! # Why two traits, not one
 //!
@@ -55,11 +58,12 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::fmt;
 
-use crate::auth::SignatureScheme;
+use crate::auth::{ClientSigner, SignatureScheme};
 use crate::ecdsa;
 use crate::error::{Error, Result};
 use crate::hash::Hash;
 use crate::hmac::Hmac as HmacOf;
+use crate::mldsa::{MlDsaKey, ParameterSet};
 use crate::rsa::{HashAlg, RsaHasher, RsaPrivateKey};
 use crate::sha2::{Sha256, Sha384, Sha512};
 use crate::sigverify::Hasher;
@@ -431,6 +435,101 @@ impl Signer13 for EcdsaSigner {
     }
     fn sign(&mut self, content: &[u8]) -> Result<Vec<u8>> {
         let scheme = self.schemes[0];
+        self.sign_with(scheme, content)
+    }
+}
+
+// ---- ML-DSA -------------------------------------------------------------------------------------------------------
+
+/// The TLS scheme of an ML-DSA parameter set (`draft-ietf-tls-mldsa-06` section 3, work in progress).
+const fn mldsa_scheme(set: ParameterSet) -> SignatureScheme {
+    match set {
+        ParameterSet::MlDsa44 => SignatureScheme::MLDSA44,
+        ParameterSet::MlDsa65 => SignatureScheme::MLDSA65,
+        ParameterSet::MlDsa87 => SignatureScheme::MLDSA87,
+    }
+}
+
+/// ML-DSA (FIPS 204 Algorithm 2, `ML-DSA.Sign`, pure, with the empty context string) over an [`MlDsaKey`], for a TLS 1.3
+/// or DTLS 1.3 `CertificateVerify` (`draft-ietf-tls-mldsa-06` section 3.2, work in progress). HashML-DSA is never used.
+///
+/// Implements [`crate::tls13_server::Signer`] (a server credential) and [`ClientSigner`] (a client certificate). It has
+/// no [`crate::tls12_server::Signer`]: the schemes are not defined for TLS 1.2. The certificate's key must be the
+/// public key of this key; the crate cannot check that.
+pub struct MlDsaSigner {
+    key: MlDsaKey,
+    /// `None` for the deterministic variant.
+    rng: Option<Box<dyn Random + Send>>,
+    schemes: [SignatureScheme; 1],
+}
+
+impl fmt::Debug for MlDsaSigner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "MlDsaSigner(scheme {:#06x}, key redacted)",
+            self.schemes[0].0
+        )
+    }
+}
+
+impl MlDsaSigner {
+    /// A hedged signer: each signature draws fresh randomness from `rng`, and a failing source is an error.
+    #[must_use]
+    pub fn new(key: MlDsaKey, rng: Box<dyn Random + Send>) -> Self {
+        let schemes = [mldsa_scheme(key.parameter_set())];
+        Self {
+            key,
+            rng: Some(rng),
+            schemes,
+        }
+    }
+
+    /// The deterministic variant (FIPS 204 section 3.4), which needs no random source.
+    #[must_use]
+    pub fn deterministic(key: MlDsaKey) -> Self {
+        let schemes = [mldsa_scheme(key.parameter_set())];
+        Self {
+            key,
+            rng: None,
+            schemes,
+        }
+    }
+
+    /// Signs `content` with `scheme`, which must be the one of the key's parameter set.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unsupported`] for any other scheme, [`Error::Invalid`] when the random source fails.
+    pub fn sign_with(&mut self, scheme: SignatureScheme, content: &[u8]) -> Result<Vec<u8>> {
+        if scheme != self.schemes[0] {
+            return Err(Error::Unsupported("signature scheme for this signer"));
+        }
+        match self.rng.as_mut() {
+            Some(rng) => self.key.sign(content, b"", &mut |out: &mut [u8]| {
+                rng.fill(out)
+                    .map_err(|_| Error::Invalid("random source failed"))
+            }),
+            None => self.key.sign_deterministic(content, b""),
+        }
+    }
+}
+
+impl Signer13 for MlDsaSigner {
+    fn scheme(&self) -> SignatureScheme {
+        self.schemes[0]
+    }
+    fn sign(&mut self, content: &[u8]) -> Result<Vec<u8>> {
+        let scheme = self.schemes[0];
+        self.sign_with(scheme, content)
+    }
+}
+
+impl ClientSigner for MlDsaSigner {
+    fn schemes(&self) -> &[SignatureScheme] {
+        &self.schemes
+    }
+    fn sign(&mut self, scheme: SignatureScheme, content: &[u8]) -> Result<Vec<u8>> {
         self.sign_with(scheme, content)
     }
 }

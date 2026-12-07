@@ -121,7 +121,9 @@ use core::fmt;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 pub use crate::auth::CertificateRequestPolicy;
-use crate::auth::{Authenticator, CertificateType, ClientCredential, SignatureScheme};
+use crate::auth::{
+    Authenticator, CertificateType, ClientCredential, SignatureScheme, tls13_only_scheme,
+};
 use crate::error::{Alert, Error, Result};
 use crate::exporter::{self, CertSignatureHash};
 use crate::hash::Digest;
@@ -573,6 +575,8 @@ pub struct Config {
     certificate_request: CertificateRequestPolicy,
     fallback_scsv: bool,
     legacy_ems: ExtendedMainSecret,
+    /// Made by [`Cnsa2Builder::build`] (see [`crate::cnsa2`]); no setter exists.
+    cnsa2: bool,
 }
 
 /// The settings of a [`Config`] before validation. [`ConfigBuilder::default`] is the safe default: TLS 1.2 to TLS 1.3,
@@ -785,6 +789,14 @@ impl ConfigBuilder {
         self.groups.iter().all(|g| tls13_only_group(*g))
     }
 
+    /// A scheme is listed, and one the highest version can use: the ML-DSA schemes are TLS 1.3 only, so a client that
+    /// stops at TLS 1.2 needs another one.
+    fn has_scheme_for_the_ceiling(&self) -> bool {
+        self.signature_schemes
+            .iter()
+            .any(|s| self.ceiling >= ProtocolVersion::Tls13 || !tls13_only_scheme(s.0))
+    }
+
     /// Validates and freezes the settings.
     ///
     /// # Errors
@@ -860,7 +872,7 @@ impl ConfigBuilder {
                 return Err(ConfigError::DuplicateGroup(g));
             }
         }
-        if self.signature_schemes.is_empty() {
+        if !self.has_scheme_for_the_ceiling() {
             return Err(ConfigError::NoSignatureScheme);
         }
         self.check_names_and_resumption()?;
@@ -890,7 +902,74 @@ impl ConfigBuilder {
             certificate_request: self.certificate_request,
             fallback_scsv: self.fallback_scsv,
             legacy_ems: self.legacy_extended_main_secret,
+            cnsa2: false,
         })
+    }
+}
+
+/// The settings of the CNSA 2.0 client preset (see [`crate::cnsa2`] for what it enforces and what it leaves to the
+/// [`Authenticator`]), made by [`Config::cnsa2`]. It holds only the settings that cannot weaken the profile: TLS 1.3,
+/// `TLS_AES_256_GCM_SHA384`, `MLKEM1024` as the only group and key share, `mldsa87`, X.509, no early data, no external
+/// PSK, and an abort when a requested client certificate cannot be answered with ML-DSA-87 are fixed.
+///
+/// ```
+/// use tlskit::tls::{Config, ProtocolVersion};
+///
+/// let mut preset = Config::cnsa2();
+/// preset.server_name = Some("example.test".to_owned());
+/// let config = preset.build().unwrap();
+/// assert_eq!((config.floor(), config.ceiling()), (ProtocolVersion::Tls13, ProtocolVersion::Tls13));
+/// assert_eq!(config.cipher_suites(), [0x1302]);
+/// assert!(config.is_cnsa2());
+/// ```
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct Cnsa2Builder {
+    /// As [`ConfigBuilder::server_name`].
+    pub server_name: Option<String>,
+    /// As [`ConfigBuilder::alpn`].
+    pub alpn: Vec<Vec<u8>>,
+    /// Where tickets are found and kept: `Some` turns resumption on (it needs a server name and
+    /// [`Client::new_at`]). Only a ticket that a preset connection received is offered, with `psk_dhe_ke` and
+    /// ML-KEM-1024.
+    pub session_store: Option<SessionStoreHandle>,
+    /// As [`ConfigBuilder::middlebox_compatibility`].
+    pub middlebox_compatibility: bool,
+    /// As [`ConfigBuilder::record_version_policy`].
+    pub record_version_policy: RecordVersionPolicy,
+    /// As [`ConfigBuilder::request_certificate_status`].
+    pub request_certificate_status: bool,
+    /// As [`ConfigBuilder::post_handshake_auth`].
+    pub post_handshake_auth: bool,
+}
+
+impl Cnsa2Builder {
+    /// Validates and freezes the settings.
+    ///
+    /// # Errors
+    ///
+    /// As [`ConfigBuilder::build`] for the server name, the ALPN list and resumption without a name.
+    pub fn build(self) -> core::result::Result<Config, ConfigError> {
+        let b = ConfigBuilder {
+            floor: ProtocolVersion::Tls13,
+            ceiling: ProtocolVersion::Tls13,
+            cipher_suites: vec![crate::cnsa2::CIPHER_SUITE],
+            groups: vec![crate::cnsa2::GROUP],
+            signature_schemes: vec![crate::cnsa2::SIGNATURE_SCHEME],
+            certificate_request: CertificateRequestPolicy::Abort(Alert::HandshakeFailure),
+            server_name: self.server_name,
+            alpn: self.alpn,
+            resumption: self.session_store.is_some(),
+            session_store: self.session_store,
+            middlebox_compatibility: self.middlebox_compatibility,
+            record_version_policy: self.record_version_policy,
+            request_certificate_status: self.request_certificate_status,
+            post_handshake_auth: self.post_handshake_auth,
+            ..ConfigBuilder::default()
+        };
+        let mut config = b.build()?;
+        config.cnsa2 = true;
+        Ok(config)
     }
 }
 
@@ -899,6 +978,27 @@ impl Config {
     #[must_use]
     pub fn builder() -> ConfigBuilder {
         ConfigBuilder::default()
+    }
+
+    /// The CNSA 2.0 preset (`draft-becker-cnsa2-tls-profile-07`, work in progress), to be filled in and built: see
+    /// [`Cnsa2Builder`] and [`crate::cnsa2`].
+    #[must_use]
+    pub fn cnsa2() -> Cnsa2Builder {
+        Cnsa2Builder {
+            server_name: None,
+            alpn: Vec::new(),
+            session_store: None,
+            middlebox_compatibility: false,
+            record_version_policy: RecordVersionPolicy::Strict,
+            request_certificate_status: false,
+            post_handshake_auth: false,
+        }
+    }
+
+    /// Whether this is the CNSA 2.0 preset.
+    #[must_use]
+    pub const fn is_cnsa2(&self) -> bool {
+        self.cnsa2
     }
 
     /// The lowest version accepted.
@@ -1036,16 +1136,20 @@ impl Config {
             .filter(|g| !tls13_only_group(*g))
     }
 
+    /// The signature schemes TLS 1.2 may use: the list without the TLS 1.3 only ones (ML-DSA).
+    fn schemes_12(&self) -> impl Iterator<Item = u16> + '_ {
+        self.signature_schemes
+            .iter()
+            .copied()
+            .filter(|s| !tls13_only_scheme(*s))
+    }
+
     fn tls12_config(&self, session_id: &[u8]) -> tls12::Config {
         tls12::Config {
             server_name: self.server_name.clone(),
             cipher_suites: self.suites_12(),
             groups: self.groups_12().map(msg::NamedGroup).collect(),
-            signature_schemes: self
-                .signature_schemes
-                .iter()
-                .map(|s| SignatureScheme(*s))
-                .collect(),
+            signature_schemes: self.schemes_12().map(SignatureScheme).collect(),
             session_id: session_id.to_vec(),
             allow_rsa_key_transport: self.allow_rsa_key_transport,
             require_extended_master_secret: self.ems == ExtendedMainSecret::Required,
@@ -1301,6 +1405,9 @@ pub const fn signature_scheme_name(code: u16) -> Option<&'static str> {
         0x0809 => Some("rsa_pss_pss_sha256"),
         0x080a => Some("rsa_pss_pss_sha384"),
         0x080b => Some("rsa_pss_pss_sha512"),
+        0x0904 => Some("mldsa44"),
+        0x0905 => Some("mldsa65"),
+        0x0906 => Some("mldsa87"),
         0x0201 => Some("rsa_pkcs1_sha1"),
         0x0203 => Some("ecdsa_sha1"),
         _ => None,
@@ -1413,7 +1520,10 @@ impl<A: Authenticator> Client<A> {
         };
         let resume = match (&store, config.server_name.as_deref()) {
             (Some(handle), Some(name)) => tls13::ResumeConfig {
-                ticket: handle.with(|store| store.take(name, now_ms))?,
+                // A CNSA 2.0 connection resumes only what a CNSA 2.0 connection received.
+                ticket: handle
+                    .with(|store| store.take(name, now_ms))?
+                    .filter(|t| !config.cnsa2 || t.is_cnsa2()),
                 now_ms,
                 store_tickets: true,
             },
@@ -1423,6 +1533,9 @@ impl<A: Authenticator> Client<A> {
             cfg13, inputs, extra, auth, legacy, resume,
         )?;
         c13.set_record_version_policy(config.record_version_policy);
+        if config.cnsa2 {
+            c13.set_cnsa2();
+        }
         let out = c13.take_output();
         let undecided = if config.floor <= ProtocolVersion::Tls12 {
             Some(Box::new(Undecided {
@@ -1748,8 +1861,8 @@ impl<A: Authenticator> Client<A> {
             w.u16(extension_type::SIGNATURE_ALGORITHMS);
             w.vec16(|w| {
                 w.vec16(|w| {
-                    for s in &config.signature_schemes {
-                        w.u16(*s);
+                    for s in config.schemes_12() {
+                        w.u16(s);
                     }
                     Ok(())
                 })
@@ -2475,6 +2588,8 @@ impl<A: Authenticator> Client<A> {
 pub struct ServerTls13<S: tls13_server::Signer> {
     config: tls13_server::ServerConfig,
     credentials: Vec<tls13_server::ServerCredential<S>>,
+    /// The CNSA 2.0 preset: see [`crate::cnsa2`].
+    cnsa2: bool,
 }
 
 impl<S: tls13_server::Signer> ServerTls13<S> {
@@ -2488,6 +2603,7 @@ impl<S: tls13_server::Signer> ServerTls13<S> {
         Self {
             config,
             credentials: vec![credential],
+            cnsa2: false,
         }
     }
 
@@ -2501,7 +2617,103 @@ impl<S: tls13_server::Signer> ServerTls13<S> {
         Self {
             config,
             credentials,
+            cnsa2: false,
         }
+    }
+
+    /// The CNSA 2.0 server preset (see [`crate::cnsa2`]; a **test peer**, like every server here): TLS 1.3,
+    /// `TLS_AES_256_GCM_SHA384`, `MLKEM1024`, the chain and an `mldsa87` signer, no early data, no external PSK.
+    /// Nothing about those can be changed afterwards.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] when the signer's scheme is not `mldsa87` or the chain is empty.
+    pub fn cnsa2(chain: Vec<Vec<u8>>, signer: S) -> Result<Self> {
+        Self::cnsa2_with_credentials(vec![tls13_server::ServerCredential::new(chain, signer)])
+    }
+
+    /// As [`ServerTls13::cnsa2`] with several credentials (for names or a stapled OCSP response).
+    ///
+    /// # Errors
+    ///
+    /// As [`ServerTls13::cnsa2`], for any credential; a raw public key is refused.
+    pub fn cnsa2_with_credentials(
+        credentials: Vec<tls13_server::ServerCredential<S>>,
+    ) -> Result<Self> {
+        if credentials.is_empty()
+            || credentials.iter().any(|c| {
+                c.signer.scheme() != crate::cnsa2::SIGNATURE_SCHEME
+                    || c.raw_public_key.is_some()
+                    || c.chain.is_empty()
+            })
+        {
+            return Err(Error::Invalid(
+                "CNSA 2.0: every credential is a certificate chain with an mldsa87 signer",
+            ));
+        }
+        let config = tls13_server::ServerConfig {
+            cipher_suites: vec![tls13::CipherSuite(crate::cnsa2::CIPHER_SUITE)],
+            groups: vec![tls13::NamedGroup(crate::cnsa2::GROUP)],
+            ..tls13_server::ServerConfig::default()
+        };
+        Ok(Self {
+            config,
+            credentials,
+            cnsa2: true,
+        })
+    }
+
+    /// Requires a client certificate (give [`Server::with_client_authenticator`] the judge), naming the acceptable CAs
+    /// (empty: no guidance). On the CNSA 2.0 preset the request lists `mldsa87` alone.
+    #[must_use]
+    pub fn require_client_certificate(mut self, certificate_authorities: Vec<Vec<u8>>) -> Self {
+        let mut request = if self.cnsa2 {
+            crate::cnsa2::client_auth_request()
+        } else {
+            crate::auth::ClientAuthConfig::required()
+        };
+        request.certificate_authorities = certificate_authorities;
+        self.config.client_auth = Some(request);
+        self
+    }
+
+    /// Sets the ALPN protocols accepted ([`tls13_server::ServerConfig::alpn`]).
+    #[must_use]
+    pub fn with_alpn(mut self, protocols: Vec<Vec<u8>>) -> Self {
+        self.config.alpn = protocols;
+        self
+    }
+
+    /// The record-level engine for one connection, with its ephemeral secrets drawn from `rng`. On the CNSA 2.0 preset
+    /// the engine stays a preset one: [`tls13_server::Server::with_resumption`] then seals tickets no other server
+    /// opens (and refuses `psk_ke`), [`tls13_server::Server::with_early_data`] is an error and
+    /// [`tls13_server::Server::with_external_psks`] makes the connection fail.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`tls13_server::Server::new_with_credentials`], or a failing random source.
+    pub fn into_server(self, rng: &mut dyn Random) -> Result<tls13_server::Server<S>> {
+        // ServerInputs holds the three classical groups; ExtraSecrets everything else (P-521, FFDHE, ML-KEM).
+        let classical: Vec<tls13::NamedGroup> = self
+            .config
+            .groups
+            .iter()
+            .copied()
+            .filter(|g| [X25519, SECP256R1, SECP384R1].contains(&g.0))
+            .collect();
+        let inputs = tls13_server::ServerInputs::from_random(rng, &classical)?;
+        let group_codes: Vec<u16> = self.config.groups.iter().map(|g| g.0).collect();
+        let extra = tls13::ExtraSecrets::from_random(rng, &group_codes)?;
+        let mut server = tls13_server::Server::new_with_credentials(
+            self.config,
+            inputs,
+            extra,
+            self.credentials,
+        )?;
+        if self.cnsa2 {
+            server.enable_cnsa2()?;
+        }
+        Ok(server)
     }
 }
 
@@ -2685,26 +2897,11 @@ impl<S: tls13_server::Signer> Server<S> {
             return Err(Error::Invalid("no protocol version"));
         }
         let has13 = tls13.is_some();
+        if tls12.is_some() && tls13.as_ref().is_some_and(|t| t.cnsa2) {
+            return Err(Error::Invalid("CNSA 2.0 is TLS 1.3 only"));
+        }
         let engine13 = match tls13 {
-            Some(t) => {
-                // ServerInputs holds the three classical groups; ExtraSecrets everything else (P-521, FFDHE, ML-KEM).
-                let classical: Vec<tls13::NamedGroup> = t
-                    .config
-                    .groups
-                    .iter()
-                    .copied()
-                    .filter(|g| [X25519, SECP256R1, SECP384R1].contains(&g.0))
-                    .collect();
-                let inputs = tls13_server::ServerInputs::from_random(&mut *rng, &classical)?;
-                let group_codes: Vec<u16> = t.config.groups.iter().map(|g| g.0).collect();
-                let extra = tls13::ExtraSecrets::from_random(&mut *rng, &group_codes)?;
-                Some(Box::new(tls13_server::Server::new_with_credentials(
-                    t.config,
-                    inputs,
-                    extra,
-                    t.credentials,
-                )?))
-            }
+            Some(t) => Some(Box::new(t.into_server(&mut *rng)?)),
             None => None,
         };
         let rng_failed = Arc::new(AtomicBool::new(false));

@@ -125,6 +125,32 @@ impl core::fmt::Debug for Config {
 }
 
 impl Config {
+    /// The CNSA 2.0 preset (`draft-becker-cnsa2-tls-profile-07` section 13, work in progress): see [`crate::cnsa2`]. The
+    /// other settings start as in [`Config::new`].
+    #[must_use]
+    pub fn cnsa2(
+        certificate_chain: Vec<Vec<u8>>,
+        client_address: Vec<u8>,
+        cookie_secret: [u8; 32],
+    ) -> Cnsa2Config {
+        let d = Self::new(Vec::new(), Vec::new(), [0; 32]);
+        Cnsa2Config {
+            certificate_chain,
+            client_address,
+            cookie_secret,
+            alpn: Vec::new(),
+            connection_id: None,
+            rrc: false,
+            rrc_timer_ms: d.rrc_timer_ms,
+            require_cookie: d.require_cookie,
+            cookie_period_ms: d.cookie_period_ms,
+            pmtu: d.pmtu,
+            min_pmtu: d.min_pmtu,
+            timer: d.timer,
+            reassembly: d.reassembly,
+        }
+    }
+
     /// A configuration with the defaults: the three suites, X25519, secp256r1 and secp384r1, a cookie exchange for
     /// every handshake with 60 s buckets, a 1200 octet datagram.
     #[must_use]
@@ -158,6 +184,56 @@ impl Config {
             timer: dtls_timer::Config::default(),
             reassembly: Limits::default(),
         }
+    }
+}
+
+/// The settings of a CNSA 2.0 DTLS 1.3 server (see [`crate::cnsa2`]), made by [`Config::cnsa2`] and used with
+/// [`Server::new_cnsa2`]. The version, cipher suite, group, signature scheme and the absence of PSKs and early data are
+/// fixed.
+#[derive(Clone)]
+#[non_exhaustive]
+pub struct Cnsa2Config {
+    /// As [`Config::certificate_chain`].
+    pub certificate_chain: Vec<Vec<u8>>,
+    /// As [`Config::client_address`].
+    pub client_address: Vec<u8>,
+    /// As [`Config::cookie_secret`].
+    pub cookie_secret: [u8; 32],
+    /// As [`Config::alpn`].
+    pub alpn: Vec<Vec<u8>>,
+    /// As [`Config::connection_id`].
+    pub connection_id: Option<Vec<u8>>,
+    /// As [`Config::rrc`].
+    pub rrc: bool,
+    /// As [`Config::rrc_timer_ms`].
+    pub rrc_timer_ms: u64,
+    /// As [`Config::require_cookie`].
+    pub require_cookie: bool,
+    /// As [`Config::cookie_period_ms`].
+    pub cookie_period_ms: u64,
+    /// As [`Config::pmtu`].
+    pub pmtu: usize,
+    /// As [`Config::min_pmtu`].
+    pub min_pmtu: usize,
+    /// As [`Config::timer`].
+    pub timer: dtls_timer::Config,
+    /// As [`Config::reassembly`].
+    pub reassembly: Limits,
+}
+
+impl core::fmt::Debug for Cnsa2Config {
+    /// The cookie secret and the chain are not printed.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Cnsa2Config")
+            .field("require_cookie", &self.require_cookie)
+            .field("pmtu", &self.pmtu)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for Cnsa2Config {
+    fn drop(&mut self) {
+        ct::zeroize(&mut self.cookie_secret);
     }
 }
 
@@ -209,6 +285,8 @@ pub struct Server<S: Signer> {
     client_scheme: Option<u16>,
     client_hs: Option<crate::tls13_keys::Secret>,
     psk_external: bool,
+    /// A later call asked a CNSA 2.0 server for something the profile forbids.
+    refused: bool,
 }
 
 impl<S: Signer> core::fmt::Debug for Server<S> {
@@ -245,7 +323,7 @@ impl<S: Signer> Server<S> {
             || config
                 .groups
                 .iter()
-                .any(|g| !matches!(g.0, 0x001D | 0x0017 | 0x0018))
+                .any(|g| !crate::dtls13_client::dtls13_group(g.0))
             || config.certificate_chain.is_empty()
             || config.cookie_period_ms == 0
             || matches!(
@@ -287,7 +365,45 @@ impl<S: Signer> Server<S> {
             client_scheme: None,
             client_hs: None,
             psk_external: false,
+            refused: false,
         })
+    }
+
+    /// A CNSA 2.0 server (see [`crate::cnsa2`]). On it [`Server::with_psks`], and [`Server::with_client_auth`] with a
+    /// request that is not [`crate::cnsa2::client_auth_request`]'s (optional, or another scheme), make the next
+    /// datagram fail.
+    ///
+    /// # Errors
+    ///
+    /// As [`Server::new`], and `Error::Invalid` for a signer whose scheme is not `mldsa87`.
+    pub fn new_cnsa2(
+        mut config: Cnsa2Config,
+        rng: Box<dyn Random + Send>,
+        signer: S,
+    ) -> Result<Self> {
+        if signer.scheme() != crate::cnsa2::SIGNATURE_SCHEME {
+            return Err(Error::Invalid("CNSA 2.0: the signer's scheme is mldsa87"));
+        }
+        let mut c = Config::new(
+            core::mem::take(&mut config.certificate_chain),
+            core::mem::take(&mut config.client_address),
+            config.cookie_secret,
+        );
+        c.cipher_suites = alloc::vec![CipherSuite(crate::cnsa2::CIPHER_SUITE)];
+        c.groups = alloc::vec![NamedGroup(crate::cnsa2::GROUP)];
+        c.alpn = core::mem::take(&mut config.alpn);
+        c.connection_id = config.connection_id.take();
+        c.rrc = config.rrc;
+        c.rrc_timer_ms = config.rrc_timer_ms;
+        c.require_cookie = config.require_cookie;
+        c.cookie_period_ms = config.cookie_period_ms;
+        c.pmtu = config.pmtu;
+        c.min_pmtu = config.min_pmtu;
+        c.timer = config.timer;
+        c.reassembly = config.reassembly;
+        let mut s = Self::new(c, rng, signer)?;
+        s.conn.cnsa2 = true;
+        Ok(s)
     }
 
     /// Asks clients for a certificate: in the main handshake (a `CertificateRequest` after the EncryptedExtensions,
@@ -300,6 +416,9 @@ impl<S: Signer> Server<S> {
         config: ClientAuthConfig,
         auth: Box<dyn Authenticator + Send>,
     ) -> Self {
+        if self.conn.cnsa2 && crate::cnsa2::check_client_auth(&config).is_err() {
+            self.refused = true;
+        }
         self.client_auth = Some(ServerAuthState {
             config,
             auth,
@@ -447,7 +566,12 @@ impl<S: Signer> Server<S> {
     /// `pre_shared_key` is ignored and no `NewSessionTicket` is sent.
     #[must_use]
     pub fn with_psks(mut self, psk: ServerPsk) -> Self {
-        self.psk = Some(psk);
+        if self.conn.cnsa2 {
+            // A CNSA 2.0 DTLS server accepts no PSK and no early data (see `crate::cnsa2`).
+            self.refused = true;
+        } else {
+            self.psk = Some(psk);
+        }
         self
     }
 
@@ -595,6 +719,9 @@ impl<S: Signer> Server<S> {
         if self.is_closed() {
             self.conn.repeat_alert();
             return Ok(());
+        }
+        if self.refused {
+            return Err(self.conn.fail(Error::Alert(Alert::InternalError)));
         }
         let r = if self.st == St::Start {
             self.start(now_ms, datagram)
@@ -781,6 +908,10 @@ impl<S: Signer> Server<S> {
         }
         // RFC 9147 section 5.3: any other value in legacy_cookie ends the handshake with illegal_parameter.
         if !view.cookie.is_empty() {
+            return Err(Error::Alert(Alert::IllegalParameter));
+        }
+        // CNSA 2.0 (`draft-becker-cnsa2-tls-profile-07` section 12): a client does not include `early_data`.
+        if self.conn.cnsa2 && find(&view.extensions, ext::EARLY_DATA).is_some() {
             return Err(Error::Alert(Alert::IllegalParameter));
         }
         let choice = self.choose(&view)?;
@@ -971,10 +1102,12 @@ impl<S: Signer> Server<S> {
                 GroupSecret::P384(s) => {
                     Ephemeral::P384(crate::p384::SecretKey::from_random_octets(&s)?)
                 }
+                GroupSecret::Kem(g, s) => crate::tls13_kem::ephemeral(g, s, true)?,
                 _ => return Err(Error::Alert(Alert::InternalError)),
             };
-            let s = crate::tls13_keys::Secret::from_slice(eph.agree(share)?.as_bytes());
-            (s, Some((choice.group, eph.public())))
+            // For a KEM the server's share (the ciphertext) exists only once the client's key is in hand.
+            let (public, s) = eph.respond(share)?;
+            (s, Some((choice.group, public)))
         } else {
             // psk_ke: `Hash.length` zero octets in place of the (EC)DHE output (RFC 9846 section 7.1).
             (crate::tls13_keys::Secret::zeros(alg.len()), None)
