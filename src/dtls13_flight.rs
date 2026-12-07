@@ -127,7 +127,9 @@ struct Flight {
     retransmits: u32,
     started: u64,
     retransmitted: bool,
-    cursor: usize,
+    /// Where the next timer transmission starts: `(message, octet)`, so that a message longer than one transmission
+    /// is walked through even when no `ACK` arrives.
+    cursor: (usize, usize),
     last_ack_emit: Option<u64>,
     last_dup_emit: Option<u64>,
     any_acked: bool,
@@ -193,6 +195,12 @@ pub(crate) struct Link {
     out: VecDeque<Vec<u8>>,
     /// Send an empty `ACK` when records arrive for an epoch that has no keys yet (section 7.1 paragraph 8).
     pub(crate) ack_without_keys: bool,
+    /// Repeat the `ACK`, backing off, while the peer's flight is incomplete and this side has nothing to retransmit (a
+    /// client after the ServerHello). Without it a server held by the three-times limit of section 5.1 and a lost
+    /// datagram leave both sides waiting: the server may not send, and the client has no reason to.
+    pub(crate) repeat_ack: bool,
+    repeat_due: Option<u64>,
+    repeats: u32,
     /// The highest epoch of a protected record that authenticated.
     pub(crate) rx_seen: u64,
     retire_tx: Option<u64>,
@@ -244,6 +252,9 @@ impl Link {
             closed_at: None,
             out: VecDeque::new(),
             ack_without_keys: false,
+            repeat_ack: false,
+            repeat_due: None,
+            repeats: 0,
             rx_seen: 0,
             retire_tx: None,
             last_nokey_ack: None,
@@ -422,7 +433,7 @@ impl Link {
             retransmits: 0,
             started: now,
             retransmitted: false,
-            cursor: 0,
+            cursor: (0, 0),
             last_ack_emit: None,
             last_dup_emit: None,
             any_acked: false,
@@ -445,20 +456,20 @@ impl Link {
                 pending.push((mi, s, e));
             }
         }
-        let n = pending.len();
-        if n == 0 {
+        if pending.is_empty() {
             self.flights[i].deadline = None;
             return Ok(());
         }
         let start = if from_start {
             0
         } else {
-            self.flights[i].cursor % n
+            rotate_to(&mut pending, self.flights[i].cursor)
         };
+        let n = pending.len();
         let mut records = 0usize;
         let mut dg = Datagram::new();
         let mut visited = 0usize;
-        let mut next_cursor = start;
+        let mut next_cursor = (0, 0);
         let mut blocked = false;
         'outer: while visited < n {
             let idx = (start + visited) % n;
@@ -470,7 +481,7 @@ impl Link {
             let mut at = s;
             while at < e {
                 if records >= MAX_RECORDS_PER_TRANSMISSION {
-                    next_cursor = idx;
+                    next_cursor = (mi, at);
                     break 'outer;
                 }
                 let mut room = self.datagram_cap().saturating_sub(dg.len());
@@ -526,14 +537,13 @@ impl Link {
                 at += take;
             }
             visited += 1;
-            next_cursor = (start + visited) % n;
         }
         if !blocked && !dg.is_empty() && !self.try_out(dg.into_vec()) {
             blocked = true;
         }
         let f = &mut self.flights[i];
         f.cursor = if blocked || visited >= n {
-            0
+            (0, 0)
         } else {
             next_cursor
         };
@@ -571,12 +581,18 @@ impl Link {
         self.amp_limited = on;
     }
 
+    /// Mid-handshake with the peer's keys in use and nothing of ours outstanding.
+    fn awaiting_rest(&self) -> bool {
+        !self.handshake_over && self.active_tx >= 2 && self.flights.is_empty()
+    }
+
     /// When the layer next needs [`Link::handle_timeout`].
     pub(crate) fn next_deadline(&self) -> Option<u64> {
         self.flights
             .iter()
             .filter_map(|f| f.deadline)
             .chain(self.ack_due)
+            .chain(self.repeat_due.filter(|_| self.awaiting_rest()))
             .min()
     }
 
@@ -611,6 +627,10 @@ impl Link {
             self.ack_due = None;
             self.ack_flag = true;
         }
+        if self.repeat_due.is_some_and(|d| now >= d) {
+            self.repeat_due = None;
+            self.ack_flag |= self.awaiting_rest();
+        }
         self.finish_receive(now)
     }
 
@@ -638,11 +658,23 @@ impl Link {
     }
 
     /// Sends the `ACK` that was asked for, if any.
-    pub(crate) fn finish_receive(&mut self, _now: u64) -> Result<()> {
+    pub(crate) fn finish_receive(&mut self, now: u64) -> Result<()> {
         if !core::mem::take(&mut self.ack_flag) {
             return Ok(());
         }
         self.ack_due = None;
+        if self.repeat_ack
+            && self.repeat_due.is_none()
+            && self.awaiting_rest()
+            && self.repeats < self.cfg.timer.max_retransmits
+        {
+            let wait = self
+                .base_interval
+                .saturating_mul(1 << self.repeats.min(16))
+                .min(self.cfg.timer.max_ms);
+            self.repeat_due = Some(now + wait);
+            self.repeats += 1;
+        }
         self.send_ack()
     }
 
@@ -830,6 +862,10 @@ impl Link {
     /// Ends a datagram: decides whether an `ACK` is due now (a disruption, or records that could not be read for lack
     /// of keys) or after a quarter of the retransmit timer (section 7.1 paragraph 2).
     pub(crate) fn end_datagram(&mut self, now: u64) {
+        if self.dg_new_flight {
+            self.repeats = 0;
+            self.repeat_due = None;
+        }
         if self.dg_disruption {
             self.ack_flag = true;
         } else if self.dg_new_flight && !self.handshake_over && self.ack_due.is_none() {
@@ -1059,12 +1095,29 @@ impl Link {
     pub(crate) fn clear(&mut self) {
         self.flights.clear();
         self.ack_due = None;
+        self.repeat_due = None;
         self.ack_flag = false;
     }
 
     pub(crate) fn pending_acks(&self) -> usize {
         self.ack_list.len()
     }
+}
+
+/// The index in `pending` (sorted `(message, from, to)` gaps) at which a transmission that continues at `cursor`
+/// starts; a gap the cursor falls inside is split, the part before it going to the end of the round.
+fn rotate_to(pending: &mut Vec<(usize, usize, usize)>, cursor: (usize, usize)) -> usize {
+    let (cm, co) = cursor;
+    let Some(k) = pending.iter().position(|&(m, _, e)| (m, e) > (cm, co)) else {
+        return 0;
+    };
+    let (m, s, e) = pending[k];
+    if m == cm && s < co {
+        pending[k] = (m, co, e);
+        pending.insert(k, (m, s, co));
+        return k + 1;
+    }
+    k
 }
 
 fn merge(ranges: &[(usize, usize)], a: usize, b: usize) -> Vec<(usize, usize)> {

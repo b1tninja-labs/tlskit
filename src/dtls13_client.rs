@@ -283,6 +283,7 @@ impl<A: Authenticator> Client<A> {
         let mut conn = Conn::new(link, true);
         conn.plaintext_alerts = true;
         conn.link.ack_without_keys = true;
+        conn.link.repeat_ack = true;
         conn.link.hellos_expected = true;
         let random: [u8; 32] = draw(rng.as_mut())?;
         let psk = ClientPsk::new(
@@ -719,7 +720,11 @@ impl<A: Authenticator> Client<A> {
             self.conn.link.retransmit_main(now)?;
         }
         self.conn.after_receive(now)?;
-        if self.conn.main_done && self.st == St::Connected {
+        // `main_done` is also set by the implicit acknowledgement of the ClientHello: the handshake keys stay until the
+        // final flight itself is acknowledged, or its ACKs (epoch 2) could not be read and a flight longer than one
+        // transmission would never complete.
+        if self.conn.main_done && self.st == St::Connected && !self.conn.link.has_flight(Kind::Main)
+        {
             self.conn.main_done = false;
             self.conn.link.rx.retire_epochs_before(3);
             self.conn.link.retire_tx_before_when_idle(3);
@@ -1056,7 +1061,9 @@ impl<A: Authenticator> Client<A> {
 
     fn on_certificate_verify(&mut self, body: &[u8], whole_msg: &[u8]) -> Result<()> {
         let (scheme, sig) = tls13_msg::parse_certificate_verify(body)?;
-        if !self.cfg.signature_algorithms.contains(&scheme) {
+        if !dtls13_auth::valid_in_certificate_verify(scheme)
+            || !self.cfg.signature_algorithms.contains(&scheme)
+        {
             return Err(Error::Alert(Alert::IllegalParameter));
         }
         let content = certificate_verify_content(true, &self.cert_th);
