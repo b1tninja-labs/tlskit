@@ -113,7 +113,7 @@ mode 0600. `--keylog PATH` and `--session-file PATH` write secrets to the file y
 * `connect --cnsa2` refuses (exit 2) `--min-version`, `--max-version`, `--legacy-tls`, `--fallback-scsv`, `--suites`, `--groups`, `--sigalgs`, `--ems`, `--insecure`, `--allow-missing-digest-null` and `--session-file`. A `--cert`/`--key` must be ML-DSA-87. A certificate request that cannot be answered with it fails the handshake.
 * `listen --cnsa2` needs an ML-DSA-87 `--key` and refuses `--min-version`, `--max-version`, `--suites`, `--groups` and `--request-client-cert` (a requested certificate is required: use `--require-client-cert`).
 
-ML-DSA keys are PKCS #8 PEM files (`seed`, `expandedKey` or both, RFC 9881), named by path, never given on the command line. Without the preset a client must list the schemes (`--sigalgs mldsa87`), and a listener with an ML-DSA key serves TLS 1.3 only. The `dtls` commands have no preset and refuse an ML-DSA key (DTLS 1.2 has no such scheme).
+ML-DSA keys are PKCS #8 PEM files (`seed`, `expandedKey` or both, RFC 9881), named by path, never given on the command line. Without the preset a client must list the schemes (`--sigalgs mldsa87`), and a listener with an ML-DSA key serves TLS 1.3 only. The `dtls` commands speak DTLS 1.2 only: they have no preset, and `dtls listen` refuses an ML-DSA key (DTLS 1.2 has no such scheme).
 
 ## `listen` (alias `serve`) and `dtls listen`
 

@@ -42,7 +42,7 @@ Not read: `draft-jenkins-cnsa2-pkix-profile` again (read for `cnsa2.md` at -08),
 
 ## The command line and keys
 
-`connect --cnsa2` and `listen --cnsa2` build the library presets and refuse the flags that would change them (`--insecure` among them: pin the server). `tlskit-pki` loads ML-DSA PKCS #8 keys in all three forms with the RFC 9881 section 8.2 check, and ML-DSA certificate keys; both needed only what `pemkit` and `x509kit` already have on their `main`. **Neither is released with it**: the published `pemkit` 0.1.0 and `x509kit` 0.1.0 do not have the post-quantum types this uses, so `tlskit-pki` cannot be published until both are, with a version bump here to require them. A listener with an ML-DSA key serves TLS 1.3 only and lists the ML-DSA schemes in its certificate request. The `dtls` commands have no preset flag.
+`connect --cnsa2` and `listen --cnsa2` build the library presets and refuse the flags that would change them (`--insecure` among them: pin the server). `tlskit-pki` loads ML-DSA PKCS #8 keys in all three forms with the RFC 9881 section 8.2 check, and ML-DSA certificate keys; both needed only what `pemkit` and `x509kit` already have on their `main`. **Neither is released with it**: the published `pemkit` 0.1.0 and `x509kit` 0.1.0 do not have the post-quantum types this uses, so `tlskit-pki` cannot be published until both are, with a version bump here to require them. A listener with an ML-DSA key serves TLS 1.3 only and lists the ML-DSA schemes in its certificate request. The `dtls` commands speak DTLS 1.2 only and have no preset flag.
 
 ## Evidence
 
@@ -51,7 +51,7 @@ Not read: `draft-jenkins-cnsa2-pkix-profile` again (read for `cnsa2.md` at -08),
 ## Not built or not verified
 
 * RFC 9973 (certificates with an external PSK).
-* Resumption in the DTLS presets; a `--cnsa2` flag on the `dtls` commands; DTLS 1.3 interoperation with any other implementation.
+* Resumption in the DTLS presets; DTLS 1.3 (and so a `--cnsa2` flag) in the `dtls` commands; DTLS 1.3 interoperation with any other implementation.
 * Large DTLS flights under loss finish, but with many redundant retransmissions (each ACK that brings news resends up to ten records of what is still missing): in the simulated network about ten times the datagrams of a lossless run. Not tuned.
 * Nothing new was measured for timing. Signing through `MlDsaSigner` is the `mldsa` code whose argument is in `docs/notes/mldsa.md`.
 * `tlskit-pki` and `tlskit-cli` changed incompatibly against 0.1.0 (`docs/notes/mutations-cnsa2.md`, "API changes"): a release needs a minor version.
