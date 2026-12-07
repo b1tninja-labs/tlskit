@@ -112,6 +112,31 @@ pub fn trust_flags() -> Vec<Flag> {
     ]
 }
 
+/// The help of `--cnsa2`.
+pub const CNSA2_FLAG: Flag = Flag {
+    name: "cnsa2",
+    value: None,
+    help: "the CNSA 2.0 profile (draft-becker-cnsa2-tls-profile, a work in progress): TLS 1.3, TLS_AES_256_GCM_SHA384, MLKEM1024 and mldsa87 only, ML-DSA-87 keys, no early data; excludes the flags that would change any of that. The certificate chain and revocation status are NOT checked against the profile",
+};
+
+/// Refuses the flags that `--cnsa2` fixes or that would weaken it.
+///
+/// # Errors
+///
+/// `--cnsa2` with one of `excluded`.
+pub fn cnsa2_excludes(args: &Args, excluded: &[&str]) -> Result<(), String> {
+    if !args.flag("cnsa2") {
+        return Ok(());
+    }
+    match excluded
+        .iter()
+        .find(|n| args.flag(n) || args.value(n).is_some())
+    {
+        Some(n) => Err(format!("--cnsa2 and --{n} exclude each other")),
+        None => Ok(()),
+    }
+}
+
 /// `HOST:PORT`, `[v6]:PORT` or `v4:PORT` split into host and port. An IPv6 address must be in brackets: without them
 /// the colons cannot be told from the port's (`fe80::1` is not a host `fe80:` and a port `1`).
 ///
@@ -375,6 +400,9 @@ pub struct ClientSettings {
     pub fallback_scsv: bool,
     /// `--ocsp`: send `status_request` (RFC 6066 section 8).
     pub ocsp: bool,
+    /// `--cnsa2`: the preset of [`tlskit::tls::Config::cnsa2`]; the version, suite, group and scheme settings above are
+    /// then not used.
+    pub cnsa2: bool,
 }
 
 impl ClientSettings {
@@ -419,6 +447,7 @@ impl ClientSettings {
             legacy_floor: legacy_floor(args)?,
             fallback_scsv: args.flag("fallback-scsv"),
             ocsp: args.flag("ocsp"),
+            cnsa2: args.flag("cnsa2"),
         })
     }
 
@@ -441,6 +470,18 @@ impl ClientSettings {
     }
 
     fn build_config(&self, store: Option<SessionStoreHandle>) -> Result<Config, String> {
+        if self.cnsa2 {
+            let mut p = Config::cnsa2();
+            p.server_name = Some(self.server_name.clone());
+            p.alpn.clone_from(&self.alpn);
+            p.session_store = store;
+            p.record_version_policy = self.record_versions;
+            p.post_handshake_auth = self.post_handshake_auth;
+            p.request_certificate_status = self.ocsp;
+            return p
+                .build()
+                .map_err(|e| format!("the offer is not valid: {e}"));
+        }
         let mut b = Config::builder();
         // The legacy opt-in first: it appends the CBC suites to the default list and sets the legacy extended main
         // secret policy; an explicit `--suites` list below replaces the list as a whole.

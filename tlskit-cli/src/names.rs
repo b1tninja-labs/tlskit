@@ -243,6 +243,9 @@ pub fn group_from_name(n: &str) -> Option<u16> {
 pub fn scheme(s: u16) -> String {
     let n = match s {
         _ if is_grease(s) => return grease(s),
+        0x0904 => "mldsa44",
+        0x0905 => "mldsa65",
+        0x0906 => "mldsa87",
         0x0401 => "rsa_pkcs1_sha256",
         0x0501 => "rsa_pkcs1_sha384",
         0x0601 => "rsa_pkcs1_sha512",
@@ -281,7 +284,7 @@ pub fn scheme(s: u16) -> String {
 pub fn scheme_from_name(n: &str) -> Option<u16> {
     [
         0x0401, 0x0501, 0x0601, 0x0403, 0x0503, 0x0603, 0x0804, 0x0805, 0x0806, 0x0809, 0x080a,
-        0x080b,
+        0x080b, 0x0904, 0x0905, 0x0906,
     ]
     .into_iter()
     .find(|s| scheme(*s) == n)

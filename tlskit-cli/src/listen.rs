@@ -9,7 +9,8 @@ use tlskit::Result as TlsResult;
 use tlskit::auth::{
     Authenticator, ClientAuth, ClientAuthConfig, ServerAuth, SignatureScheme, Verdict,
 };
-use tlskit::signer::{EcdsaSigner, RsaPssSigner};
+use tlskit::signer::{EcdsaSigner, MlDsaSigner, RsaPssSigner};
+use tlskit::tls::ServerTls13;
 use tlskit::tls12_msg::{CipherSuite as Suite12, NamedGroup as Group12};
 use tlskit::tls12_server::{Credential, Server as Server12, ServerConfig as Config12};
 use tlskit::tls12_server_resume::{Resumption12, SessionCache12};
@@ -27,7 +28,7 @@ use tlskit_pki::key::PrivateKey;
 
 use crate::args::{Args, Flag, Spec};
 use crate::certs;
-use crate::common::{csv, groups, suites, timeout_secs, version_range};
+use crate::common::{CNSA2_FLAG, cnsa2_excludes, csv, groups, suites, timeout_secs, version_range};
 
 /// Groups TLS 1.2 cannot use: the RFC 7919 finite-field groups and the ML-KEM groups.
 fn is_tls13_only_group(g: u16) -> bool {
@@ -46,6 +47,7 @@ pub fn spec() -> Spec {
         summary: "Serve TLS 1.3 and TLS 1.2 with the crate's test-peer server (LAB USE ONLY: not hardened for an untrusted network).\nEach connection echoes what it receives, or sends --reply TEXT once and closes.\nThe listener prints `listening on ADDR:PORT` on stderr (use PORT 0 for a free port).",
         positionals: &["PORT"],
         flags: vec![
+            CNSA2_FLAG,
             Flag {
                 name: "cert",
                 value: Some("PEM"),
@@ -54,7 +56,7 @@ pub fn spec() -> Spec {
             Flag {
                 name: "key",
                 value: Some("PEM"),
-                help: "private key of the leaf (PKCS#8, PKCS#1 or SEC1 PEM, unencrypted; RSA, RSASSA-PSS, P-256, P-384 or P-521) - required",
+                help: "private key of the leaf (PKCS#8, PKCS#1 or SEC1 PEM, unencrypted; RSA, RSASSA-PSS, P-256, P-384, P-521 or ML-DSA, which serves TLS 1.3 only) - required",
             },
             Flag {
                 name: "ocsp-file",
@@ -143,6 +145,7 @@ pub fn spec() -> Spec {
 enum Signer13Any {
     Pss(RsaPssSigner),
     Ec(EcdsaSigner),
+    MlDsa(MlDsaSigner),
 }
 
 impl Signer13 for Signer13Any {
@@ -150,12 +153,14 @@ impl Signer13 for Signer13Any {
         match self {
             Self::Pss(s) => Signer13::scheme(s),
             Self::Ec(s) => Signer13::scheme(s),
+            Self::MlDsa(s) => Signer13::scheme(s),
         }
     }
     fn sign(&mut self, content: &[u8]) -> TlsResult<Vec<u8>> {
         match self {
             Self::Pss(s) => Signer13::sign(s, content),
             Self::Ec(s) => Signer13::sign(s, content),
+            Self::MlDsa(s) => Signer13::sign(s, content),
         }
     }
 }
@@ -167,6 +172,7 @@ fn signer13(key: PrivateKey) -> Result<Signer13Any, String> {
         PrivateKey::P256(k) => Signer13Any::Ec(EcdsaSigner::p256(k)),
         PrivateKey::P384(k) => Signer13Any::Ec(EcdsaSigner::p384(k)),
         PrivateKey::P521(k) => Signer13Any::Ec(EcdsaSigner::p521(k)),
+        PrivateKey::MlDsa(k) => Signer13Any::MlDsa(MlDsaSigner::new(*k, random::boxed())),
     })
 }
 
@@ -263,6 +269,7 @@ struct Setup {
     client_auth: Option<ClientAuthConfig>,
     client_pins: Vec<crate::trust::Pin>,
     ocsp: Option<Vec<u8>>,
+    cnsa2: bool,
 }
 
 fn client_verifier(s: &Setup) -> (Box<dyn Authenticator + Send>, SeenClient) {
@@ -276,7 +283,51 @@ fn client_verifier(s: &Setup) -> (Box<dyn Authenticator + Send>, SeenClient) {
     )
 }
 
+/// The CNSA 2.0 preset server of the library: nothing of the profile is configured here.
+fn build_cnsa2(s: &Setup) -> Result<(Server13<Signer13Any>, SeenClient), String> {
+    let signer = signer13(certs::load_private_key(&s.key_text)?)?;
+    let mut credential = ServerCredential::new(s.chain.clone(), signer);
+    if let Some(ocsp) = &s.ocsp {
+        credential = credential.with_ocsp_response(ocsp.clone());
+    }
+    let mut preset = ServerTls13::cnsa2_with_credentials(vec![credential])
+        .map_err(|e| format!("CNSA 2.0 server: {e:?}"))?
+        .with_alpn(s.alpn.clone());
+    if s.client_auth.is_some() {
+        preset = preset.require_client_certificate(Vec::new());
+    }
+    let (verifier, seen) = client_verifier(s);
+    let server = preset
+        .into_server(&mut random::OsRandom)
+        .map_err(|e| format!("CNSA 2.0 server: {e:?}"))?
+        .with_client_authenticator(verifier);
+    Ok((resumption13(server, s)?, seen))
+}
+
+fn resumption13(
+    mut server: Server13<Signer13Any>,
+    s: &Setup,
+) -> Result<Server13<Signer13Any>, String> {
+    if s.resume {
+        let mut r = Resumption13::new(
+            TicketKey::new(s.ticket_key),
+            Box::new(random::fail_closed().0),
+        );
+        r.ledger = Some(s.ledger.clone());
+        let now = crate::common::now_unix_ms();
+        r.now_ms = now;
+        server = server
+            .with_resumption(r)
+            .map_err(|e| format!("TLS 1.3 resumption: {e:?}"))?;
+        server.set_time(now);
+    }
+    Ok(server)
+}
+
 fn build13(s: &Setup) -> Result<(Server13<Signer13Any>, SeenClient), String> {
+    if s.cnsa2 {
+        return build_cnsa2(s);
+    }
     let key = certs::load_private_key(&s.key_text)?;
     let mut cfg = Config13 {
         certificate_chain: s.chain.clone(),
@@ -321,23 +372,10 @@ fn build13(s: &Setup) -> Result<(Server13<Signer13Any>, SeenClient), String> {
     } else {
         Server13::new_with_groups(cfg, inputs, extra, signer)
     };
-    let mut server = server
+    let server = server
         .map_err(|e| format!("TLS 1.3 server: {e:?}"))?
         .with_client_authenticator(verifier);
-    if s.resume {
-        let mut r = Resumption13::new(
-            TicketKey::new(s.ticket_key),
-            Box::new(random::fail_closed().0),
-        );
-        r.ledger = Some(s.ledger.clone());
-        let now = crate::common::now_unix_ms();
-        r.now_ms = now;
-        server = server
-            .with_resumption(r)
-            .map_err(|e| format!("TLS 1.3 resumption: {e:?}"))?;
-        server.set_time(now);
-    }
-    Ok((server, seen))
+    Ok((resumption13(server, s)?, seen))
 }
 
 fn build12(s: &Setup) -> Result<(Server12, SeenClient), String> {
@@ -440,7 +478,33 @@ fn run_inner(args: &Args, out: &Out) -> Result<i32, (i32, String)> {
     let chain =
         certs::load_chain(&cert_text).map_err(|e| usage(format!("--cert {cert_path}: {e}")))?;
     certs::load_private_key(&key_text).map_err(|e| usage(format!("--key {key_path}: {e}")))?;
-    let (floor, ceiling) = version_range(args).map_err(usage)?;
+    // An optional client certificate is outside the profile; the rest the preset fixes.
+    cnsa2_excludes(
+        args,
+        &[
+            "min-version",
+            "max-version",
+            "suites",
+            "groups",
+            "request-client-cert",
+        ],
+    )
+    .map_err(usage)?;
+    let cnsa2 = args.flag("cnsa2");
+    let mldsa = certs::mldsa_set(&key_text);
+    if cnsa2 && mldsa != Some(tlskit::mldsa::ParameterSet::MlDsa87) {
+        return Err(usage("--cnsa2 needs an ML-DSA-87 --key".into()));
+    }
+    let (mut floor, ceiling) = version_range(args).map_err(usage)?;
+    // ML-DSA signs TLS 1.3 only: without a version flag that narrows the range, with one it is a contradiction.
+    if cnsa2 || mldsa.is_some() {
+        if ceiling < tlskit::tls::ProtocolVersion::Tls13
+            || (args.value("min-version").is_some() && floor < tlskit::tls::ProtocolVersion::Tls13)
+        {
+            return Err(usage("an ML-DSA --key serves TLS 1.3 only".into()));
+        }
+        floor = tlskit::tls::ProtocolVersion::Tls13;
+    }
     let groups = groups(args).map_err(usage)?.unwrap_or_default();
     if !groups.is_empty()
         && groups.iter().all(|g| is_tls13_only_group(*g))
@@ -458,7 +522,23 @@ fn run_inner(args: &Args, out: &Out) -> Result<i32, (i32, String)> {
     if ocsp.as_ref().is_some_and(Vec::is_empty) {
         return Err(usage("--ocsp-file: the file is empty".into()));
     }
+    // A server with an ML-DSA key also verifies ML-DSA client certificates; no other listener asks for them.
+    let request = |c: ClientAuthConfig| {
+        let mut c = client_auth(c);
+        if mldsa.is_some() {
+            c.signature_algorithms.splice(
+                0..0,
+                [
+                    SignatureScheme::MLDSA87,
+                    SignatureScheme::MLDSA65,
+                    SignatureScheme::MLDSA44,
+                ],
+            );
+        }
+        c
+    };
     let setup = Setup {
+        cnsa2,
         ocsp,
         chain,
         cert_text,
@@ -485,8 +565,8 @@ fn run_inner(args: &Args, out: &Out) -> Result<i32, (i32, String)> {
             args.flag("require-client-cert"),
             args.flag("request-client-cert"),
         ) {
-            (true, _) => Some(client_auth(ClientAuthConfig::required())),
-            (false, true) => Some(client_auth(ClientAuthConfig::optional())),
+            (true, _) => Some(request(ClientAuthConfig::required())),
+            (false, true) => Some(request(ClientAuthConfig::optional())),
             (false, false) => None,
         },
         client_pins: args

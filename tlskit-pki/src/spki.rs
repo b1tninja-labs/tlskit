@@ -9,9 +9,10 @@ use crate::error::{Error, Result};
 pub use crate::key::{Curve, PssHash};
 use core::fmt::Write;
 use tlskit::auth::SignatureScheme;
+use tlskit::mldsa::ParameterSet;
 use tlskit::sigverify::PublicKeyMaterial;
 use tlskit::{p256, p384, p521, sha2};
-use x509kit::{KeyKind, PointForm, SubjectPublicKeyInfo};
+use x509kit::{KeyKind, MlDsaLevel, PointForm, PqAlgorithm, SubjectPublicKeyInfo};
 
 /// A public key in the shape the verification helper takes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,6 +42,13 @@ pub enum PublicKey<'a> {
         /// `04 || X || Y`.
         point: &'a [u8],
     },
+    /// An ML-DSA public key (RFC 9881 section 4: the FIPS 204 encoding, parameters absent).
+    MlDsa {
+        /// The parameter set the algorithm identifier names.
+        set: ParameterSet,
+        /// The encoded public key, of the set's length.
+        key: &'a [u8],
+    },
 }
 
 impl<'a> PublicKey<'a> {
@@ -53,6 +61,7 @@ impl<'a> PublicKey<'a> {
                 modulus, exponent, ..
             } => PublicKeyMaterial::Rsa { modulus, exponent },
             Self::Ec { point, .. } => PublicKeyMaterial::Ec(point),
+            Self::MlDsa { key, .. } => PublicKeyMaterial::MlDsa(key),
         }
     }
 
@@ -74,6 +83,15 @@ impl<'a> PublicKey<'a> {
             Self::RsaPss { hash: None, .. } => matches!(scheme.0, 0x0809..=0x080b),
             Self::RsaPss { hash: Some(h), .. } => scheme == h.scheme(),
             Self::Ec { .. } => matches!(scheme.0, 0x0403 | 0x0503 | 0x0603 | 0x0203),
+            // `draft-ietf-tls-mldsa` section 3.2: the certificate's AlgorithmIdentifier is the scheme's.
+            Self::MlDsa { set, .. } => {
+                scheme
+                    == match set {
+                        ParameterSet::MlDsa44 => SignatureScheme::MLDSA44,
+                        ParameterSet::MlDsa65 => SignatureScheme::MLDSA65,
+                        ParameterSet::MlDsa87 => SignatureScheme::MLDSA87,
+                    }
+            }
         }
     }
 
@@ -101,6 +119,7 @@ impl<'a> PublicKey<'a> {
             Self::Ec {
                 curve: Curve::P521, ..
             } => "EC P-521".to_owned(),
+            Self::MlDsa { set, .. } => set.name().to_owned(),
         }
     }
 }
@@ -168,6 +187,8 @@ fn pss_public_key<'a>(spki: &SubjectPublicKeyInfo<'a>) -> Result<PublicKey<'a>> 
 /// SHA-384, SHA-512), the same hash in MGF1, trailer 1 and a salt no longer than the digest (see
 /// [`crate::key`]). An EC key needs `id-ecPublicKey` with a `namedCurve` of `secp256r1`, `secp384r1` or
 /// `secp521r1` (RFC 5480 §2.1.1) and an uncompressed point (RFC 5480 §2.2);
+/// an ML-DSA key needs one of the three `id-ml-dsa-*` identifiers with absent parameters and a key of its length
+/// (RFC 9881 sections 2 and 4);
 /// compressed points are refused as unsupported because [`PublicKeyMaterial::Ec`] takes the uncompressed form,
 /// and the point must have the curve's length and lie on the curve (tlskit's own `p256`, `p384` and `p521`).
 ///
@@ -215,7 +236,20 @@ pub fn public_key<'a>(spki: &SubjectPublicKeyInfo<'a>) -> Result<PublicKey<'a>> 
                 point: k.point,
             })
         }
-        _ => pss_public_key(spki),
+        _ => match PqAlgorithm::from_oid(&spki.algorithm.oid) {
+            Some(PqAlgorithm::MlDsa(level)) => {
+                let k = spki
+                    .pq_public_key()
+                    .map_err(|_| Error::Invalid("ML-DSA public key"))?;
+                let set = match level {
+                    MlDsaLevel::L44 => ParameterSet::MlDsa44,
+                    MlDsaLevel::L65 => ParameterSet::MlDsa65,
+                    MlDsaLevel::L87 => ParameterSet::MlDsa87,
+                };
+                Ok(PublicKey::MlDsa { set, key: k.bytes })
+            }
+            _ => pss_public_key(spki),
+        },
     }
 }
 

@@ -15,6 +15,13 @@
 //! the salt of a signature at the digest length, and RFC 4055 section 3.3 makes the signature's salt at least the
 //! key's). Anything else is [`Error::Unsupported`].
 //!
+//! An ML-DSA PKCS#8 key (`id-ml-dsa-44`, `-65`, `-87`; RFC 9881 section 6, read) becomes [`PrivateKey::MlDsa`] from any
+//! of the three forms of its `privateKey`: `seed` (expanded by tlskit, FIPS 204 `ML-DSA.KeyGen_internal`),
+//! `expandedKey` (tlskit recomputes the public key and refuses a key that does not hang together) and `both`, where the
+//! seed consistency check of RFC 9881 section 8.2 is made (the expansion of the seed must equal `expandedKey`
+//! octet for octet, compared in constant time). A `publicKey` beside any of them must be the key's own. ML-KEM and
+//! SLH-DSA keys are [`Error::Unsupported`]: no TLS signature uses them here.
+//!
 //! Encrypted keys are refused with [`Error::EncryptedKey`]. The containers are read as strict DER, where RFC 5958
 //! §2 says a receiver MUST support BER (a recorded deviation, `docs/notes/tlskit-pki.md`). Secret octets are
 //! wiped by pemkit's own types on drop, and the tlskit key types redact `Debug` and zeroize on drop.
@@ -24,9 +31,10 @@ use pemkit::oids::NamedCurve;
 use pemkit::{EcPrivate, Encoding, RsaPrivate};
 use tlskit::auth::SignatureScheme;
 use tlskit::bignum::Uint;
+use tlskit::mldsa::{MlDsaKey, ParameterSet};
 use tlskit::rsa::RsaPrivateKey;
 use tlskit::sigverify;
-use tlskit::{p256, p384, p521};
+use tlskit::{ct, p256, p384, p521};
 
 /// The three curves tlskit can verify and sign on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -141,6 +149,8 @@ pub enum PrivateKey {
         /// The hash the parameters pin the key to; `None` when the parameters are absent.
         hash: Option<PssHash>,
     },
+    /// An ML-DSA-44, -65 or -87 key: TLS 1.3 and DTLS 1.3 signatures only (`mldsa44`, `mldsa65`, `mldsa87`).
+    MlDsa(Box<MlDsaKey>),
 }
 
 impl core::fmt::Debug for PrivateKey {
@@ -151,6 +161,7 @@ impl core::fmt::Debug for PrivateKey {
             Self::P384(_) => "PrivateKey::P384(..)",
             Self::P521(_) => "PrivateKey::P521(..)",
             Self::RsaPss { .. } => "PrivateKey::RsaPss(..)",
+            Self::MlDsa(_) => "PrivateKey::MlDsa(..)",
         })
     }
 }
@@ -214,6 +225,7 @@ fn convert(k: pemkit::PrivateKey) -> Result<PrivateKey> {
     match k {
         pemkit::PrivateKey::Rsa(k) => rsa(&k),
         pemkit::PrivateKey::Ec(k) => ec(&k),
+        pemkit::PrivateKey::Pq(k) => mldsa(&k),
         pemkit::PrivateKey::Other(o) if o.algorithm_oid == ID_RSASSA_PSS => rsa_pss(&o),
         pemkit::PrivateKey::Other(_) => Err(Error::Unsupported(
             "private key algorithm other than RSA and EC",
@@ -222,6 +234,50 @@ fn convert(k: pemkit::PrivateKey) -> Result<PrivateKey> {
             "private key kind this adapter does not know",
         )),
     }
+}
+
+/// An ML-DSA key from whichever of the RFC 9881 section 6 forms pemkit read (it has checked the lengths).
+fn mldsa(k: &pemkit::pq::PqPrivate) -> Result<PrivateKey> {
+    use pemkit::pq::{PqKind, PqSecret};
+    let set = match k.kind {
+        PqKind::MlDsa44 => ParameterSet::MlDsa44,
+        PqKind::MlDsa65 => ParameterSet::MlDsa65,
+        PqKind::MlDsa87 => ParameterSet::MlDsa87,
+        _ => {
+            return Err(Error::Unsupported(
+                "post-quantum private key other than ML-DSA",
+            ));
+        }
+    };
+    let from_seed = |seed: &[u8]| -> Result<MlDsaKey> {
+        let xi: &[u8; 32] = seed.try_into().map_err(|_| Error::KeyRejected)?;
+        MlDsaKey::try_from_seed(set, xi).map_err(|_| Error::KeyRejected)
+    };
+    let key = match &k.secret {
+        PqSecret::Seed(seed) => from_seed(seed)?,
+        PqSecret::Expanded(e) => {
+            MlDsaKey::from_private_key_bytes(set, e).map_err(|_| Error::KeyRejected)?
+        }
+        PqSecret::Both { seed, expanded } => {
+            let key = from_seed(seed)?;
+            if !ct::eq(key.private_key_bytes(), expanded) {
+                return Err(Error::Invalid(
+                    "ML-DSA seed and expandedKey do not match (RFC 9881 section 8.2)",
+                ));
+            }
+            key
+        }
+        _ => return Err(Error::Unsupported("ML-DSA private key form")),
+    };
+    if k.public_key
+        .as_deref()
+        .is_some_and(|p| p != key.public_key().as_bytes())
+    {
+        return Err(Error::Invalid(
+            "ML-DSA publicKey does not match the private key",
+        ));
+    }
+    Ok(PrivateKey::MlDsa(Box::new(key)))
 }
 
 /// An `id-RSASSA-PSS` `PrivateKeyInfo` pemkit left as an opaque algorithm: the parameters are read by x509kit, the

@@ -207,6 +207,15 @@ pub fn load_private_key(pem_text: &str) -> Result<key::PrivateKey, String> {
     key::from_pem(pem_text).map_err(|e| e.to_string())
 }
 
+/// Whether the key text holds an ML-DSA key, and whether it is ML-DSA-87.
+#[must_use]
+pub fn mldsa_set(pem_text: &str) -> Option<tlskit::mldsa::ParameterSet> {
+    match key::from_pem(pem_text) {
+        Ok(key::PrivateKey::MlDsa(k)) => Some(k.parameter_set()),
+        _ => None,
+    }
+}
+
 /// The certificate chain of a PEM file, leaf first, as DER.
 ///
 /// # Errors
@@ -233,6 +242,9 @@ pub fn server_signer12(
         key::PrivateKey::P256(k) => Box::new(EcdsaSigner::p256(k)),
         key::PrivateKey::P384(k) => Box::new(EcdsaSigner::p384(k)),
         key::PrivateKey::P521(k) => Box::new(EcdsaSigner::p521(k)),
+        key::PrivateKey::MlDsa(_) => {
+            return Err("an ML-DSA key signs TLS 1.3 only, not TLS 1.2 or DTLS 1.2".to_owned());
+        }
     })
 }
 
@@ -305,6 +317,10 @@ pub fn client_credential(
         key::PrivateKey::P256(k) => Box::new(EcdsaSigner::p256(k)),
         key::PrivateKey::P384(k) => Box::new(EcdsaSigner::p384(k)),
         key::PrivateKey::P521(k) => Box::new(EcdsaSigner::p521(k)),
+        key::PrivateKey::MlDsa(k) => Box::new(tlskit::signer::MlDsaSigner::new(
+            *k,
+            tlskit_io::random::boxed(),
+        )),
     };
     Ok(tlskit::auth::ClientCredential::new(chain, signer))
 }

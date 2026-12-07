@@ -19,8 +19,8 @@ use tlskit_io::tcp::TcpDriver;
 
 use crate::args::{Args, Flag, Spec};
 use crate::common::{
-    ClientSettings, Failure, chain_json, classify, client_flags, now_unix_ms, result_json,
-    split_host_port, timeout_secs, trust_flags, trust_mode,
+    CNSA2_FLAG, ClientSettings, Failure, chain_json, classify, client_flags, cnsa2_excludes,
+    now_unix_ms, result_json, split_host_port, timeout_secs, trust_flags, trust_mode,
 };
 use crate::json::Json;
 use crate::keylog::{self, Tls13Secrets};
@@ -34,6 +34,7 @@ use crate::trust::{CliAuth, SharedRecord, Signature, Trust};
 pub fn spec() -> Spec {
     let mut flags = client_flags();
     flags.extend(trust_flags());
+    flags.push(CNSA2_FLAG);
     flags.extend([
         Flag { name: "send", value: Some("TEXT"), help: "send TEXT after the handshake (default: pipe stdin when it is not a terminal)" },
         Flag { name: "send-file", value: Some("PATH"), help: "send the contents of a file after the handshake" },
@@ -209,6 +210,24 @@ pub fn run(args: &Args) -> i32 {
 fn run_inner(args: &Args, out: &Out, extra: &mut Vec<(&'static str, Json)>) -> Result<(), Failure> {
     let target = &args.positionals[0];
     let (host, port) = split_host_port(target).map_err(Failure::usage)?;
+    // --insecure would drop server authentication, and the session file cannot say that a ticket was a CNSA 2.0 one.
+    cnsa2_excludes(
+        args,
+        &[
+            "min-version",
+            "max-version",
+            "legacy-tls",
+            "fallback-scsv",
+            "suites",
+            "groups",
+            "sigalgs",
+            "ems",
+            "insecure",
+            "allow-missing-digest-null",
+            "session-file",
+        ],
+    )
+    .map_err(Failure::usage)?;
     let settings = ClientSettings::from_args(args, &host).map_err(Failure::usage)?;
     let trust = trust_mode(args).map_err(Failure::usage)?;
     let timeout = Duration::from_secs(timeout_secs(args).map_err(Failure::usage)?);
@@ -231,6 +250,13 @@ fn run_inner(args: &Args, out: &Out, extra: &mut Vec<(&'static str, Json)>) -> R
         .map_err(|e| Failure::usage(e.0))?
         .unwrap_or(DEFAULT_MAX_RECEIVE);
     let client_cert = load_client_cert(args)?;
+    if settings.cnsa2
+        && client_cert.as_ref().is_some_and(|(_, key)| {
+            crate::certs::mldsa_set(key) != Some(tlskit::mldsa::ParameterSet::MlDsa87)
+        })
+    {
+        return Err(Failure::usage("--cnsa2 needs an ML-DSA-87 --key"));
+    }
     let payload = read_payload(args)?;
     let stored = match args.value("session-file") {
         Some(p) => session::read(Path::new(p)).map_err(Failure::usage)?,
@@ -284,6 +310,9 @@ fn run_inner(args: &Args, out: &Out, extra: &mut Vec<(&'static str, Json)>) -> R
         client_cert,
     };
     out.info(&format!("tlskit connect {target}  (peer {addr})"));
+    if settings.cnsa2 {
+        out.info("  profile      CNSA 2.0 (draft); the certificate chain and revocation status are NOT checked against it");
+    }
     let result = if let Some(path) = args.value("session-file") {
         run_resumable(&settings, auth, stream, &mut ctx, Path::new(path), stored)
     } else {

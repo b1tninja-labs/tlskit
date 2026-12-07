@@ -653,7 +653,16 @@ fn real_world_code_points_are_named_from_their_rfcs_and_the_rest_stay_unknown() 
         Some(0x11ed)
     );
     assert_eq!(group(0x11ee), "unknown_group(0x11ee)");
-    assert_eq!(scheme(0x0904), "unknown_scheme(0x0904)");
+    // The ML-DSA schemes are named (draft-ietf-tls-mldsa-06, work in progress), and `--sigalgs` takes them.
+    for (code, name) in [
+        (0x0904, "mldsa44"),
+        (0x0905, "mldsa65"),
+        (0x0906, "mldsa87"),
+    ] {
+        assert_eq!(scheme(code), name);
+        assert_eq!(tlskit_cli::names::scheme_from_name(name), Some(code));
+    }
+    assert_eq!(scheme(0x0907), "unknown_scheme(0x0907)");
     assert_eq!(tlskit_cli::names::group_from_name("brainpoolP256r1"), None);
     assert_eq!(tlskit_cli::names::group_from_name("curveSM2"), None);
     assert_eq!(

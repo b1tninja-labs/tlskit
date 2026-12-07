@@ -148,6 +148,7 @@ fn attempt(addr: std::net::SocketAddr, sni: &str, c: &Candidate, timeout: Durati
             .then_some(c.version),
         fallback_scsv: false,
         ocsp: c.ocsp,
+        cnsa2: false,
     };
     let config = match settings.config() {
         Ok(c) => c,
