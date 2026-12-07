@@ -1553,6 +1553,26 @@ mod tests {
         assert!(c.link.has_flight(Kind::KeyUpdate));
     }
 
+    /// A CNSA 2.0 preset client aborts a `NewSessionTicket` that carries `early_data`
+    /// (`draft-becker-cnsa2-tls-profile-07` section 12). The preset lists no PSK mode, so a conforming server sends it no
+    /// ticket at all: this is the answer to one that does.
+    #[test]
+    fn a_cnsa2_client_aborts_a_ticket_that_offers_early_data() {
+        // lifetime 100, age_add 0, a one-octet nonce and ticket, early_data with max_early_data_size 1.
+        let ticket = msg(
+            HT_NEW_SESSION_TICKET,
+            &[0, 0, 0, 100, 0, 0, 0, 0, 1, 0, 0, 1, 7, 0, 8, 0, 42, 0, 4, 0, 0, 0, 1],
+        );
+        let mut c = established();
+        c.on_post_handshake(0, &ticket, 3).unwrap();
+        let mut c = established();
+        c.cnsa2 = true;
+        assert_eq!(
+            c.on_post_handshake(0, &ticket, 3),
+            Err(Error::Alert(Alert::IllegalParameter))
+        );
+    }
+
     fn cid_conn(own: &[u8], peer: &[u8]) -> Conn {
         let mut c = established();
         c.client = false;
