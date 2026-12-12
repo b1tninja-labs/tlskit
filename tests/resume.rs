@@ -407,6 +407,10 @@ fn tls13_psk_resumption() {
     let (mut h, mut s) = accepted();
     let ee = s.encrypted_extensions(&[(42, vec![])]);
     assert_eq!(alert_of(h.handle_message(&ee)), Alert::UnsupportedExtension);
+    // RFC 9973 section 5: `tls_cert_with_extern_psk` belongs in the hellos only.
+    let (mut h, mut s) = accepted();
+    let ee = s.encrypted_extensions(&[(33, vec![])]);
+    assert_eq!(alert_of(h.handle_message(&ee)), Alert::IllegalParameter);
     let (mut h, mut s) = accepted();
     h.handle_message(&s.encrypted_extensions(&[])).unwrap();
     let mut fin = s.finished();

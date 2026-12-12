@@ -349,7 +349,20 @@ pub fn drive(
     server: &mut impl Datagrams,
     lose_every: usize,
 ) -> DatagramRun {
-    let mut run = DatagramRun::default();
+    drive_at(client, server, lose_every, 0)
+}
+
+/// As [`drive`] with the clock starting at `start`.
+pub fn drive_at(
+    client: &mut impl Datagrams,
+    server: &mut impl Datagrams,
+    lose_every: usize,
+    start: u64,
+) -> DatagramRun {
+    let mut run = DatagramRun {
+        now: start,
+        ..DatagramRun::default()
+    };
     for _ in 0..2000 {
         let mut moved = false;
         while let Some(d) = client.transmit() {
@@ -386,7 +399,7 @@ pub fn drive(
             return run;
         };
         run.now = run.now.max(next);
-        if run.now > 600_000 {
+        if run.now > start + 600_000 {
             return run;
         }
         run.client = client.timeout(run.now).err();

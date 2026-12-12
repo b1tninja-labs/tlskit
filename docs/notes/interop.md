@@ -446,3 +446,14 @@ This is **agreement** between two implementations, not conformance to the drafts
 | 15 | `listen --cnsa2`: `s_client -sess_out`, then `-sess_in` | both complete; the second has no Certificate message (resumed) |
 
 **Not run:** DTLS 1.3 against any other implementation (OpenSSL 3.5.6 has no DTLS 1.3: `s_client` offers `-dtls1` and `-dtls1_2` only), so the DTLS presets, ML-DSA and ML-KEM over DTLS 1.3 have this crate's own two roles as their only evidence. The preset client's resumption against OpenSSL (the CLI refuses `--session-file` with `--cnsa2`). Encrypted private keys. Nothing in `cargo test` runs OpenSSL.
+
+## RFC 9973 and DTLS preset resumption: no peer (2026-12-12, branch `cnsa-psk`, loopback only, outside `cargo test`)
+
+OpenSSL 3.5.6 (the same build) **cannot act as a peer** for either feature: `s_client` and `s_server` have no option for `tls_cert_with_extern_psk` (only `-psk`, `-psk_identity`, `-psk_session`), and no DTLS 1.3. There is no agreement to record for RFC 9973 or for DTLS resumption; the evidence is this crate against itself (`tests/rfc9973.rs`, `tests/cnsa2.rs`).
+
+What was run, as a check of failing closed against an implementation without the extension (TLS 1.3, an ML-DSA-87 server key, the same 32-octet PSK and identity on both sides):
+
+| Case | Result |
+|---|---|
+| `tlskit connect --external-psk-file` against `s_server -cert ... -psk` | tlskit aborts with `handshake_failure` (no extension in the ServerHello); nothing is exchanged |
+| `s_client -psk` against `tlskit listen --external-psk-file` | tlskit refuses the ClientHello with `handshake_failure` (no extension) |

@@ -1582,6 +1582,12 @@ fn a_new_session_ticket_early_data_extension_is_four_octets_and_not_repeated() {
         &[(42, 2u32.to_be_bytes().to_vec())],
     );
     assert!(NewSessionTicket::decode_with_early_data(&dup).is_err());
+
+    // RFC 9973 section 5: `tls_cert_with_extern_psk` in a NewSessionTicket is `illegal_parameter`.
+    assert_eq!(
+        NewSessionTicket::decode_with_early_data(&nst_body(None, &[(33, Vec::new())])).err(),
+        Some(Error::Alert(Alert::IllegalParameter))
+    );
     // A ticket remembers the permission and the protocol; zero removes it.
     let t = Ticket13::new(&n, &[1u8; 32], KdfHash::Sha256, SUITE, NAME, T0)
         .unwrap()

@@ -184,3 +184,83 @@ fn ml_dsa_keys_serve_and_authenticate_without_the_preset() {
         assert!(r.stderr.contains("TLS 1.3 only"), "{}", r.stderr);
     }
 }
+
+/// `--external-psk-file` on both (RFC 9973): the PSK goes beside the certificate, under the preset and outside it; a
+/// client without it is refused; and the key file's rules.
+#[test]
+fn connect_and_listen_use_an_external_psk_beside_the_certificate() {
+    let dir = std::env::temp_dir().join(format!("tlskit-psk-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = |name: &str, line: &str| {
+        let p = dir.join(name);
+        std::fs::write(&p, format!("# a test key\n{line}\n")).unwrap();
+        p.to_str().unwrap().to_owned()
+    };
+    let key = "0b".repeat(32);
+    let good = file("good", &format!("gateway-7 {key} sha384"));
+    let pin = leaf_pin();
+    // The profile, and outside it a client told to accept the ML-DSA-87 key.
+    for (profile, offer) in [
+        (&["--cnsa2"][..], &["--cnsa2"][..]),
+        (&[], &["--sigalgs", "mldsa87"]),
+    ] {
+        let mut server = vec!["--external-psk-file", &good];
+        server.extend_from_slice(profile);
+        let l = Listener::with("mldsa87", &server);
+        let mut client = vec!["--pin", &pin, "--external-psk-file", &good];
+        client.extend_from_slice(offer);
+        let r = connect(&l.target(), &client);
+        assert_eq!(r.code, 0, "{profile:?}: {}", r.stderr);
+        assert_eq!(r.stdout, "ping", "{}", r.stderr);
+        assert!(r.stderr.contains("RFC 9973"), "{}", r.stderr);
+        assert!(!r.stderr.contains(&key), "the key is not printed");
+
+        let mut without = vec!["--pin", &pin];
+        without.extend_from_slice(offer);
+        let r = connect(&l.target(), &without);
+        assert_eq!(r.code, 1, "{}", r.stderr);
+        assert_eq!(r.stdout, "");
+    }
+    // The file's rules, refused before the network is touched.
+    let short = file("short", &format!("a {}", "0b".repeat(15)));
+    let short_for_cnsa2 = file("short31", &format!("a {}", "0b".repeat(31)));
+    let sha256 = file("sha256", &format!("a {key} sha256"));
+    let odd = file("odd", &format!("a {key}0"));
+    let two = file("two", &format!("a {key}\nb {key}"));
+    let target = "127.0.0.1:9";
+    for (path, extra) in [
+        (&short, &[][..]),
+        (&short_for_cnsa2, &["--cnsa2"]),
+        (&sha256, &["--cnsa2"]),
+        (&odd, &[]),
+        (&two, &[]),
+        (&good, &["--session-file", "unused"]),
+        (&good, &["--max-version", "1.2"]),
+    ] {
+        let mut args = vec!["--pin", &pin, "--external-psk-file", path];
+        args.extend_from_slice(extra);
+        let r = connect(target, &args);
+        assert_eq!(r.code, 2, "{path} {extra:?}: {}", r.stderr);
+        assert!(!r.stderr.contains(&"0b".repeat(15)), "{}", r.stderr);
+    }
+    // The listener holds the file to the profile's length too, before it binds: the port is taken, so one that accepted
+    // the file would fail to bind (another exit code) rather than serve.
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().port().to_string();
+    let cert = data("mldsa87.crt.pem");
+    let key_file = data("mldsa87.pk8.pem");
+    let args = [
+        "listen",
+        &port,
+        "--cnsa2",
+        "--cert",
+        &cert,
+        "--key",
+        &key_file,
+        "--external-psk-file",
+        &short_for_cnsa2,
+    ];
+    let r = run(&args, None);
+    assert_eq!(r.code, 2, "{}", r.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+}

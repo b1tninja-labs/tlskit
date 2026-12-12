@@ -285,6 +285,19 @@ impl<A: Authenticator> Client<A> {
         Self::build(cfg, inputs, extra, auth, resume, legacy)
     }
 
+    /// The facade's constructor: a ticket and the external PSKs of `psk`, in one hello that may also offer TLS 1.2.
+    pub(crate) fn new_facade(
+        cfg: Config,
+        inputs: ClientInputs,
+        extra: ExtraSecrets,
+        auth: A,
+        legacy: LegacyOffer,
+        resume: ResumeConfig,
+        psk: PskConfig,
+    ) -> Result<Self> {
+        Self::build_psk(cfg, inputs, extra, auth, resume, psk, legacy)
+    }
+
     fn build(
         cfg: Config,
         inputs: ClientInputs,
@@ -359,6 +372,12 @@ impl<A: Authenticator> Client<A> {
     #[must_use]
     pub fn handshake(&self) -> &Handshake<A> {
         &self.hs
+    }
+
+    /// True once the server took up `tls_cert_with_extern_psk` (RFC 9973): see [`PskConfig::with_certificate`].
+    #[must_use]
+    pub const fn external_psk_with_certificate(&self) -> bool {
+        self.hs.external_psk_with_certificate()
     }
 
     /// True when the server accepted the offered ticket (a resumed handshake).

@@ -1448,6 +1448,21 @@ fn tls13_a_certificate_entry_extension_nobody_asked_for_is_unsupported_extension
     assert_eq!(alert, Some(Alert::UnsupportedExtension));
 }
 
+/// RFC 9973 section 5: `tls_cert_with_extern_psk` (33) anywhere but in the two hellos is `illegal_parameter`.
+#[test]
+fn tls13_a_certificate_entry_with_the_external_psk_extension_is_illegal_parameter() {
+    let mut p = pair(required());
+    let mut list = Vec::new();
+    for c in client_chain() {
+        list.extend_from_slice(&tls13_peer::vec24(&c));
+        list.extend_from_slice(&tls13_peer::vec16(&tls13_peer::ext(33, &[])));
+    }
+    let mut body = tls13_peer::vec8(&[]);
+    body.extend_from_slice(&tls13_peer::vec24(&list));
+    let alert = deliver(&mut p.s, &[tls13_peer::frame(11, &body)]);
+    assert_eq!(alert, Some(Alert::IllegalParameter));
+}
+
 #[test]
 fn tls13_a_wrong_finished_after_client_authentication_is_decrypt_error() {
     let mut p = pair(required());

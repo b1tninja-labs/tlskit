@@ -71,3 +71,90 @@ The `Debug` redaction of the new types (checked by `tests/noleak.rs`), the names
 * `tlskit`: additions only in this change (`cnsa2`, `tls::Cnsa2Builder`, `Config::cnsa2` and `is_cnsa2`, three methods and two constructors of `tls::ServerTls13`, `signer::MlDsaSigner`, the DTLS `Cnsa2Config` types and constructors). `main` already carries an incompatible one from the ML-DSA primitive (`PublicKeyMaterial::MlDsa`). Behaviour is stricter in two places: the DTLS 1.3 client refuses certificate-only schemes in a `CertificateVerify`, and a TLS 1.2 server refuses a client certificate request that only ML-DSA could answer.
 * `tlskit-pki`: **incompatible**, new variants `key::PrivateKey::MlDsa` and `spki::PublicKey::MlDsa` of exhaustive enums.
 * `tlskit-cli` (library): **incompatible**, new public field `common::ClientSettings::cnsa2`.
+
+# Mutation record: RFC 9973 and DTLS 1.3 preset resumption (2026-12-12, branch `cnsa-psk`)
+
+One mutant at a time against the working tree, one test target run with a 120 s cap, the file restored after each; the diff of the tree was the same before and after the run. 76 mutants, all killed, none timed out. The first run left two alive: the transport of a ticket was not tested (`cnsa2::a_preset_ticket_stays_with_its_transport` added), and the command line's 256-bit rule was tested on `connect` only, where the library refuses too (a `listen` case added). Its two unusable patterns were corrected and rerun.
+
+| # | Mutant | Killed by |
+|---|---|---|
+| W1 | a body in the ClientHello extension is accepted (`src/tls13_msg.rs`) | `the_server_checks_the_client_hello_that_carries_the_extension` |
+| W2 | the companion extensions are not required (`src/tls13_msg.rs`) | `the_server_checks_the_client_hello_that_carries_the_extension` |
+| W3 | `early_data` beside the extension is accepted (`src/tls13_msg.rs`) | `the_server_checks_the_client_hello_that_carries_the_extension` |
+| W4 | `psk_dhe_ke` is not required (`src/tls13_msg.rs`) | `the_server_checks_the_client_hello_that_carries_the_extension` |
+| W5 | code point 33 is not known (accepted in any message) (`src/tls13_msg.rs`) | `tls13_psk_resumption` |
+| W6 | 33 in a client Certificate entry is accepted (`src/tls13_msg.rs`) | `tls13_a_certificate_entry_with_the_external_psk_extension_is_illegal_parameter` |
+| W7 | the same, seen by the DTLS unit tests (`src/tls13_msg.rs`) | `dtls13_auth::tests::a_client_certificate_entry_with_the_external_psk_extension_is_illegal_parameter` and 1 more |
+| W8 | 33 in a NewSessionTicket is accepted by the message check (`src/tls13_msg.rs`) | `tls13_msg::tests::a_new_session_ticket_with_the_external_psk_extension_is_illegal_parameter` |
+| W9 | the same in the ticket decoder (`src/resume.rs`) | `a_new_session_ticket_early_data_extension_is_four_octets_and_not_repeated` |
+| C1 | TLS client does not send the extension (`src/tls13.rs`) | `a_certificate_and_an_external_psk_authenticate_together` and 8 more |
+| C2 | TLS client does not require the answer (`src/tls13_resume.rs`) | `the_client_checks_the_extension_in_the_server_hello` and 1 more |
+| C3 | TLS client accepts the answer without `pre_shared_key` (`src/tls13_resume.rs`) | `the_client_checks_the_extension_in_the_server_hello` |
+| C4 | TLS client accepts a body in the ServerHello extension (`src/tls13.rs`) | `the_client_checks_the_extension_in_the_server_hello` |
+| C5 | TLS client skips the certificate flight (`src/tls13.rs`) | `a_certificate_and_an_external_psk_authenticate_together` and 4 more |
+| C6 | TLS client refuses a post-handshake request (`src/tls13.rs`) | `post_handshake_authentication_is_allowed_beside_the_psk` |
+| C7 | TLS client keeps the tickets (`src/tls13_resume.rs`) | `no_ticket_of_such_a_connection_is_issued_or_kept` |
+| C8 | TLS client takes a short PSK (`src/tls13_resume.rs`) | `the_client_refuses_what_the_extension_excludes` |
+| C9 | TLS client offers a ticket beside it (`src/tls13_resume.rs`) | `the_client_refuses_what_the_extension_excludes` |
+| C10 | TLS client allows early data (`src/tls13_resume.rs`) | `the_client_refuses_what_the_extension_excludes` |
+| C11 | TLS client allows PSK only (`src/tls13_resume.rs`) | `the_client_refuses_what_the_extension_excludes` |
+| C12 | TLS client takes an empty PSK list (`src/tls13_resume.rs`) | `the_client_refuses_what_the_extension_excludes` |
+| C13 | TLS client takes other modes (`src/tls13_resume.rs`) | `the_client_refuses_what_the_extension_excludes` |
+| C14 | TLS client goes on after a retry that left no PSK (`src/tls13_resume.rs`) | `a_retry_that_drops_every_psk_aborts` |
+| S1 | TLS server does not require the extension (`src/tls13_server.rs`) | `a_server_that_requires_both_takes_nothing_less` |
+| S2 | its own ticket beside the extension does not abort (`src/tls13_server.rs`) | `a_resumption_psk_beside_the_extension_aborts` |
+| S3 | a certificate PSK is used without a certificate (`src/tls13_server.rs`) | `a_server_that_prefers_both_never_uses_the_psk_without_a_certificate` |
+| S4 | TLS server takes a short PSK (`src/tls13_server.rs`) | `a_server_that_requires_both_takes_nothing_less` |
+| S5 | TLS preset server takes a 16-octet PSK (`src/tls13_server.rs`) | `an_external_psk_beside_certificates_rfc_9973` |
+| S6 | a bad binder gets `decrypt_error` (`src/tls13_server.rs`) | `a_server_that_requires_both_takes_nothing_less` |
+| S7 | ServerHello lacks the extension (`src/tls13_server.rs`) | `a_certificate_and_an_external_psk_authenticate_together` and 5 more |
+| S8 | the connection counts as resumed (no certificate flight) (`src/tls13_server.rs`) | `a_certificate_and_an_external_psk_authenticate_together` and 4 more |
+| S9 | no post-handshake authentication beside the PSK (`src/tls13_server.rs`) | `post_handshake_authentication_is_allowed_beside_the_psk` |
+| S10 | a requiring server sends tickets (`src/tls13_server.rs`) | `no_ticket_of_such_a_connection_is_issued_or_kept` |
+| S11 | TLS preset server takes PSKs without certificates (`src/tls13_server.rs`) | `a_later_call_cannot_weaken_the_preset_server` |
+| F1 | facade allows a TLS 1.2 floor (`src/tls.rs`) | `the_client_refuses_what_the_extension_excludes` |
+| F2 | facade allows resumption beside it (`src/tls.rs`) | `the_client_refuses_what_the_extension_excludes` |
+| F3 | facade takes a short PSK (`src/tls.rs`) | `the_client_refuses_what_the_extension_excludes` |
+| F4 | the preset builder drops its length and hash terms (`src/tls.rs`) | `an_external_psk_beside_certificates_rfc_9973` |
+| D1 | DTLS client does not send the extension (`src/dtls13_client.rs`) | `dtls13_aborts_a_resumption_psk_beside_the_extension` and 4 more |
+| D2 | DTLS client does not require the answer (`src/dtls13_client.rs`) | `dtls13_checks_the_extension_in_the_server_hello` and 1 more |
+| D3 | DTLS client accepts the answer without `pre_shared_key` (`src/dtls13_client.rs`) | `dtls13_checks_the_extension_in_the_server_hello` |
+| D4 | DTLS client accepts a body (`src/dtls13_client.rs`) | `dtls13_checks_the_extension_in_the_server_hello` |
+| D5 | DTLS client skips the certificate flight (`src/dtls13_client.rs`) | `dtls13_authenticates_with_a_certificate_and_an_external_psk` and 1 more |
+| D6 | DTLS client offers DTLS 1.2 beside it (`src/dtls13_client.rs`) | `dtls13_fails_closed_on_either_side` |
+| D7 | DTLS client takes an empty PSK list (`src/dtls13_psk.rs`) | `dtls13_fails_closed_on_either_side` |
+| D8 | DTLS client takes a ticket beside it (`src/dtls13_psk.rs`) | `dtls13_fails_closed_on_either_side` |
+| D9 | DTLS client asks for tickets (`src/dtls13_psk.rs`) | `dtls13_fails_closed_on_either_side` |
+| D10 | DTLS client allows early data (`src/dtls13_psk.rs`) | `dtls13_fails_closed_on_either_side` |
+| D11 | DTLS client allows `psk_ke` (`src/dtls13_psk.rs`) | `dtls13_fails_closed_on_either_side` |
+| D12 | DTLS client takes a short PSK (`src/dtls13_psk.rs`) | `dtls13_fails_closed_on_either_side` |
+| D13 | DTLS client goes on after a retry that left no PSK (`src/dtls13_client.rs`) | `dtls13_a_retry_that_drops_every_psk_aborts` |
+| E1 | DTLS server does not require the extension (`src/dtls13_psk.rs`) | `dtls13_fails_closed_on_either_side` |
+| E2 | its own ticket beside the extension does not abort (`src/dtls13_psk.rs`) | `dtls13_aborts_a_resumption_psk_beside_the_extension` |
+| E3 | a certificate PSK is used without a certificate (`src/dtls13_psk.rs`) | `dtls13_fails_closed_on_either_side` |
+| E4 | DTLS server takes a short PSK (`src/dtls13_psk.rs`) | `dtls13_fails_closed_on_either_side` |
+| E5 | DTLS preset server takes a 16-octet PSK (`src/dtls13_server.rs`) | `an_external_psk_beside_certificates_rfc_9973` |
+| E6 | a bad binder gets `decrypt_error` (`src/dtls13_psk.rs`) | `dtls13_fails_closed_on_either_side` |
+| E7 | DTLS ServerHello lacks the extension (`src/dtls13_handshake.rs`) | `dtls13_authenticates_with_a_certificate_and_an_external_psk` and 2 more |
+| E8 | DTLS server sends no certificate (`src/dtls13_server.rs`) | `dtls13_authenticates_with_a_certificate_and_an_external_psk` and 1 more |
+| E9 | a requiring server goes on with no PSK (`src/dtls13_server.rs`) | `dtls13_fails_closed_on_either_side` |
+| E10 | a requiring DTLS server sends tickets (`src/dtls13_psk.rs`) | `dtls13_issues_no_ticket_where_it_requires_both` |
+| E11 | DTLS preset server takes PSKs without certificates (`src/dtls13_server.rs`) | `the_dtls13_presets_fail_closed` |
+| E12 | DTLS preset server takes `psk_ke` (`src/dtls13_server.rs`) | `the_dtls13_presets_fail_closed` |
+| E13 | DTLS preset server takes early data (`src/dtls13_server.rs`) | `the_dtls13_presets_fail_closed` |
+| P1 | DTLS preset tickets are not marked (`src/dtls13_handshake.rs`) | `a_dtls13_preset_session_resumes` |
+| P2 | the DTLS preset client offers any ticket (`src/dtls13_client.rs`) | `a_dtls13_preset_session_resumes` |
+| P3 | a ticket's transport is ignored (TLS ticket offered over DTLS) (`src/resume.rs`) | `a_preset_ticket_stays_with_its_transport` |
+| P3b | a DTLS ticket is offered over TLS (`src/resume.rs`) | `a_preset_ticket_stays_with_its_transport` |
+| P4 | DTLS preset tickets are not sealed under the preset's context (`src/dtls13_server.rs`) | `a_dtls13_preset_session_resumes` |
+| P5 | one DTLS context with and without client certificates (`src/dtls13_server.rs`) | `a_dtls13_preset_session_resumes` |
+| P6 | `new_cnsa2_with_psks` takes early data (`src/dtls13_client.rs`) | `a_dtls13_preset_session_resumes` |
+| P7 | `new_cnsa2_with_psks` takes `psk_ke` (`src/dtls13_client.rs`) | `a_dtls13_preset_session_resumes` |
+| P8 | `new_cnsa2_with_psks` takes a PSK without certificates (`src/dtls13_client.rs`) | `an_external_psk_beside_certificates_rfc_9973` |
+| P9 | `new_cnsa2_with_psks` takes a short PSK (`src/dtls13_client.rs`) | `an_external_psk_beside_certificates_rfc_9973` |
+| L1 | `listen` prefers the PSK instead of requiring it (`tlskit-cli/src/listen.rs`) | `connect_and_listen_use_an_external_psk_beside_the_certificate` |
+| L2 | the CLI takes a 16-octet PSK with `--cnsa2` (`tlskit-cli/src/common.rs`) | `connect_and_listen_use_an_external_psk_beside_the_certificate` |
+
+Not mutated: `Debug` redaction, help texts, names, the report lines of `connect` and `listen`, the refusal of `--session-file` beside `--external-psk-file`.
+
+API changes against the published 0.1.0: `tlskit` new public fields on structs that are not `non_exhaustive` (`PskConfig::with_certificate`, `PskOffer::with_certificate`, `ExternalPskConfig::certificate`, `external_psks_with_certificate` on `ConfigBuilder` and `Config`) and a variant of `ConfigError`; `tlskit-cli` (library) a new public field of `ClientSettings`. All are **incompatible** changes.

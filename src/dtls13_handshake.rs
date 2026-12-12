@@ -527,6 +527,7 @@ pub(crate) fn server_hello_body(
     hrr_group: Option<u16>,
     cookie: Option<&[u8]>,
     psk: Option<u16>,
+    cert_with_psk: bool,
     cid: Option<&[u8]>,
     rrc: bool,
 ) -> Result<Vec<u8>> {
@@ -569,6 +570,10 @@ pub(crate) fn server_hello_body(
                 w.u16(i);
                 Ok(())
             })?;
+        }
+        if cert_with_psk {
+            // RFC 9973 section 4.
+            put_ext(w, ext::CERT_WITH_EXTERN_PSK, |_| Ok(()))?;
         }
         if let Some(c) = cid {
             put_ext(w, EXT_CONNECTION_ID, |w| {
@@ -1460,6 +1465,9 @@ impl Conn {
         )?;
         if let Some(max) = max_early {
             t = t.with_early_data(max, ctx.alpn.clone());
+        }
+        if self.cnsa2 {
+            t.mark_cnsa2(crate::resume::Transport::Dtls);
         }
         if self.tickets.len() >= MAX_KEPT_TICKETS {
             self.tickets.remove(0);

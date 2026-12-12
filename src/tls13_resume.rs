@@ -11,6 +11,8 @@
 //!   ClientHello. `psk_key_exchange_modes` is `psk_dhe_ke` unless the caller lists others in
 //!   [`crate::tls13::ClientExtension::PskKeyExchangeModes`]; with `psk_ke` listed a server may answer with no `key_share`;
 //! * `early_data` is offered only when [`PskConfig::early_data`] is set and the first PSK allows it (section 4.3.10);
+//! * with [`PskConfig::with_certificate`] the external PSKs go beside certificate authentication
+//!   (`tls_cert_with_extern_psk`, RFC 9973): no ticket is offered or kept, and only `psk_dhe_ke` is used;
 //! * after a HelloRetryRequest the binders are recomputed over
 //!   `ClientHello1 (as message_hash), HelloRetryRequest, Truncate(ClientHello2)` (section 4.3.11.2), the ticket age is
 //!   recomputed, `early_data` is dropped and a PSK whose hash differs from the one the server chose is dropped
@@ -94,6 +96,13 @@ pub struct PskConfig {
     /// [`crate::tls13::Client::send_early_data`] and is only as safe as the application makes it (section 8, appendix
     /// F.5: it can be replayed).
     pub early_data: bool,
+    /// Use the external PSKs **together with certificates** (`tls_cert_with_extern_psk`, RFC 9973): the server still
+    /// authenticates with its certificate (and may ask for the client's), and the PSK goes into the key schedule beside
+    /// the (EC)DHE secret. It is required, not offered: a ServerHello that does not take it up ends the handshake with
+    /// `handshake_failure`. It excludes a ticket, `early_data`, `psk_only`, `psk_ke` and TLS 1.2, and each PSK is at
+    /// least 16 octets (section 7; entropy is the caller's). No ticket of such a connection is kept: a resumption
+    /// PSK is never listed beside the extension (section 5.1) and every connection here uses the external PSK.
+    pub with_certificate: bool,
 }
 
 /// One PSK the client may offer.
@@ -173,6 +182,8 @@ pub(crate) struct ResumeState {
     accepted: Option<PskKind>,
     psk_only: bool,
     early_wanted: bool,
+    /// [`PskConfig::with_certificate`].
+    with_certificate: bool,
     tickets: Vec<Ticket13>,
     /// The connection is a CNSA 2.0 preset one: see [`crate::cnsa2`].
     cnsa2: bool,
@@ -208,8 +219,13 @@ impl ResumeState {
             store_tickets: rc.store_tickets,
             now_ms: rc.now_ms,
             psk_only: psk.psk_only,
+            with_certificate: psk.with_certificate,
             ..Self::default()
         };
+        if psk.with_certificate {
+            Self::check_with_certificate(&rc, &psk, cfg)?;
+            st.store_tickets = false;
+        }
         let hash_offered = |h: KdfHash| {
             cfg.cipher_suites
                 .iter()
@@ -278,6 +294,49 @@ impl ResumeState {
         }
         st.early_wanted = psk.early_data;
         Ok(st)
+    }
+
+    /// What [`PskConfig::with_certificate`] excludes (RFC 9973 sections 4, 5.1 and 7).
+    fn check_with_certificate(rc: &ResumeConfig, psk: &PskConfig, cfg: &Config) -> Result<()> {
+        if psk.external.is_empty() {
+            return Err(Error::Invalid(
+                "a certificate with an external PSK needs an external PSK",
+            ));
+        }
+        if rc.ticket.is_some() {
+            return Err(Error::Invalid(
+                "a ticket is never offered beside tls_cert_with_extern_psk (RFC 9973 section 5.1)",
+            ));
+        }
+        if psk.early_data || psk.psk_only {
+            return Err(Error::Invalid(
+                "a certificate with an external PSK excludes early data and psk_only",
+            ));
+        }
+        if psk
+            .external
+            .iter()
+            .any(|e| e.secret().len() < crate::resume::MIN_CERTIFICATE_PSK_LEN)
+        {
+            return Err(Error::Invalid(
+                "an external PSK used with certificates is at least 16 octets (RFC 9973 section 7)",
+            ));
+        }
+        if cfg
+            .extensions
+            .iter()
+            .any(|e| matches!(e, ClientExtension::PskKeyExchangeModes(m) if m.as_slice() != [1]))
+        {
+            return Err(Error::Invalid(
+                "a certificate with an external PSK lists psk_dhe_ke alone",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether the external PSKs are offered beside certificate authentication.
+    pub(crate) const fn with_certificate(&self) -> bool {
+        self.with_certificate
     }
 
     /// True when the configuration needs a `psk_key_exchange_modes` entry added (a PSK is offered and the caller
@@ -373,7 +432,7 @@ impl ResumeState {
             Some(OfferedPsks::encode(&ids, &lens)?)
         };
         self.sent = sent;
-        if offer.is_none() && self.psk_only {
+        if offer.is_none() && (self.psk_only || self.with_certificate) {
             return Err(Error::Alert(Alert::HandshakeFailure));
         }
         Ok(offer)
@@ -484,6 +543,27 @@ impl ResumeState {
         Ok(Some(used))
     }
 
+    /// Checks the server's answer to `tls_cert_with_extern_psk` (RFC 9973 section 4), when it was offered: the
+    /// extension must be there (`handshake_failure`, the server does not do it), with a selected PSK and a
+    /// `key_share` (`missing_extension`).
+    pub(crate) fn check_certificate_answer(
+        &self,
+        answered: bool,
+        selected: bool,
+        key_share: bool,
+    ) -> Result<()> {
+        if !self.with_certificate {
+            return Ok(());
+        }
+        if !answered {
+            return Err(Error::Alert(Alert::HandshakeFailure));
+        }
+        if !selected || !key_share {
+            return Err(Error::Alert(Alert::MissingExtension));
+        }
+        Ok(())
+    }
+
     /// Makes the connection a CNSA 2.0 preset one: a ticket with `early_data` aborts and the kept ones are marked.
     pub(crate) fn set_cnsa2(&mut self) {
         self.cnsa2 = true;
@@ -522,7 +602,7 @@ impl ResumeState {
                 t = t.with_early_data(max, alpn);
             }
             if self.cnsa2 {
-                t.mark_cnsa2();
+                t.mark_cnsa2(crate::resume::Transport::Tls);
             }
             if self.tickets.len() >= MAX_KEPT_TICKETS {
                 self.tickets.remove(0);

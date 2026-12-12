@@ -971,6 +971,12 @@ const INVENTORY: &[(&str, &str, Class, &str)] = &[
     ),
     ("resume.rs", "PskKind", Class::Public, "a label choice"),
     (
+        "tls13_server_resume.rs",
+        "CertificatePsk",
+        Class::Public,
+        "how external PSKs go with certificates: a mode, no octets",
+    ),
+    (
         "tls13_resume.rs",
         "PskConfig",
         Class::Secret,
@@ -1149,7 +1155,7 @@ const INVENTORY: &[(&str, &str, Class, &str)] = &[
         "tls.rs",
         "Cnsa2Builder",
         Class::Public,
-        "caller configuration of the CNSA 2.0 preset: names, ALPN and the (redacting) session store handle",
+        "caller configuration of the CNSA 2.0 preset: names, ALPN, the (redacting) session store handle and external PSKs",
     ),
     (
         "signer.rs",
@@ -1796,6 +1802,23 @@ fn resumption(cov: &mut Coverage) {
         };
         assert_debug_clean("ServerPsk", &sp, &emarks);
         cov.hit("dtls13_psk.rs", "ServerPsk");
+        // The facade's configurations with an external PSK beside certificates (RFC 9973).
+        let with = || vec![ExternalPsk::new(&ext_id, &ext_secret, KdfHash::Sha384).unwrap()];
+        let facade = tlskit::tls::ConfigBuilder {
+            floor: tlskit::tls::ProtocolVersion::Tls13,
+            cipher_suites: vec![0x1302],
+            external_psks_with_certificate: with(),
+            ..tlskit::tls::ConfigBuilder::default()
+        };
+        assert_debug_clean("tls::ConfigBuilder with an external PSK", &facade, &emarks);
+        assert_debug_clean(
+            "tls::Config with an external PSK",
+            &facade.build().unwrap(),
+            &emarks,
+        );
+        let mut preset = tlskit::tls::Config::cnsa2();
+        preset.external_psks_with_certificate = with();
+        assert_debug_clean("tls::Cnsa2Builder with an external PSK", &preset, &emarks);
     }
 
     // TLS 1.2 ticket and session.

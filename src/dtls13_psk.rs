@@ -30,8 +30,8 @@ use crate::tls13_keys::{HashAlg, Secret};
 use crate::tls13_msg::{Extension, ext, find};
 use crate::tls13_resume::alg_of;
 use crate::tls13_server_resume::{
-    Accepted, EarlyDataPolicy, EarlyOffer, ExternalPskConfig, ReplayDefence, ReplayQuery,
-    Resumption13, parse_modes,
+    Accepted, CertificatePsk, EarlyDataPolicy, EarlyOffer, ExternalPskConfig, ReplayDefence,
+    ReplayQuery, Resumption13, parse_modes,
 };
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -107,6 +107,8 @@ pub(crate) fn early_traffic_secret(
 
 /// The PSKs a DTLS 1.3 client offers (nothing unless this is given). Pass it to
 /// [`crate::dtls13_client::Client::new_with_psks`].
+// Each flag is one independent choice about the offer.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Default)]
 pub struct PskOffer {
     /// The ticket to offer, taken out of a [`crate::resume::SessionStore`] (one use, as in TLS 1.3). It must come from
@@ -126,6 +128,12 @@ pub struct PskOffer {
     /// later (RFC 9846 section 4.2.9: a server sends none to a client that listed no mode). Off by default, which
     /// leaves the ClientHello of a client that does not resume as it was. Implied by offering any PSK.
     pub request_tickets: bool,
+    /// Use the external PSKs **together with certificates** (`tls_cert_with_extern_psk`, RFC 9973): the server still
+    /// authenticates with its certificate, and the PSK goes into the key schedule beside the (EC)DHE secret. It is
+    /// required, not offered: a ServerHello that does not take it up ends the handshake with `handshake_failure`. It
+    /// excludes a ticket, `request_tickets`, `early_data`, `allow_psk_ke` and the DTLS 1.2 offer of a dual-stack
+    /// client, and each PSK is at least 16 octets (section 7; entropy is the caller's).
+    pub with_certificate: bool,
 }
 
 enum Offer {
@@ -195,6 +203,8 @@ pub(crate) struct ClientPsk {
     prefix: Vec<u8>,
     early_wanted: bool,
     allow_ke: bool,
+    /// [`PskOffer::with_certificate`].
+    with_certificate: bool,
     now_ms: u64,
 }
 
@@ -211,6 +221,32 @@ impl ClientPsk {
         server_name: Option<&str>,
         now_ms: u64,
     ) -> Result<Option<Self>> {
+        if offer.with_certificate {
+            if offer.external.is_empty() {
+                return Err(Error::Invalid(
+                    "a certificate with an external PSK needs an external PSK",
+                ));
+            }
+            if offer.ticket.is_some() || offer.request_tickets {
+                return Err(Error::Invalid(
+                    "a ticket is never used beside tls_cert_with_extern_psk (RFC 9973 section 5.1)",
+                ));
+            }
+            if offer.early_data || offer.allow_psk_ke {
+                return Err(Error::Invalid(
+                    "a certificate with an external PSK excludes early data and psk_ke",
+                ));
+            }
+            if offer
+                .external
+                .iter()
+                .any(|e| e.secret().len() < crate::resume::MIN_CERTIFICATE_PSK_LEN)
+            {
+                return Err(Error::Invalid(
+                    "an external PSK used with certificates is at least 16 octets (RFC 9973 section 7)",
+                ));
+            }
+        }
         let hash_offered = |h: KdfHash| suites.iter().filter_map(|s| s.hash()).any(|a| kdf(a) == h);
         let mut offers = Vec::new();
         if let Some(t) = offer.ticket {
@@ -240,6 +276,7 @@ impl ClientPsk {
                 prefix: Vec::new(),
                 early_wanted: false,
                 allow_ke: offer.allow_psk_ke,
+                with_certificate: false,
                 now_ms,
             }));
         }
@@ -262,8 +299,14 @@ impl ClientPsk {
             prefix: Vec::new(),
             early_wanted: offer.early_data,
             allow_ke: offer.allow_psk_ke,
+            with_certificate: offer.with_certificate,
             now_ms,
         }))
+    }
+
+    /// Whether the external PSKs are offered beside certificate authentication.
+    pub(crate) const fn with_certificate(&self) -> bool {
+        self.with_certificate
     }
 
     /// The caller's clock: a ticket's age is measured against it when a ClientHello is built (the second
@@ -465,6 +508,10 @@ pub(crate) struct AcceptInput<'a> {
     pub(crate) dhe_ok: bool,
     /// Spend the ticket now (false: only look, for the decision to skip the cookie exchange).
     pub(crate) commit: bool,
+    /// The ClientHello carries `tls_cert_with_extern_psk`, its companion rules checked.
+    pub(crate) offered_certificate: bool,
+    /// The shortest external PSK taken beside a certificate.
+    pub(crate) min_certificate_psk: usize,
 }
 
 impl ServerPsk {
@@ -480,7 +527,21 @@ impl ServerPsk {
         }
     }
 
-    fn candidate(&mut self, identity: &[u8], obfuscated: u32, hash: KdfHash) -> Option<Candidate> {
+    /// How the external PSKs are used with certificates.
+    pub(crate) fn certificate_psk(&self) -> CertificatePsk {
+        self.external
+            .as_ref()
+            .map_or(CertificatePsk::Off, |x| x.certificate)
+    }
+
+    fn candidate(
+        &mut self,
+        identity: &[u8],
+        obfuscated: u32,
+        hash: KdfHash,
+        offered: bool,
+        min: usize,
+    ) -> Option<Candidate> {
         if let Some(r) = &self.resumption {
             if let Some(o) = r.open_in(true, identity, obfuscated, hash) {
                 return Some(Candidate {
@@ -494,7 +555,15 @@ impl ServerPsk {
             }
         }
         let x = self.external.as_mut()?;
+        let beside_certificate = x.certificate != CertificatePsk::Off;
+        // PSKs for use beside certificates are never used without one (fail closed).
+        if beside_certificate && !offered {
+            return None;
+        }
         let p = x.store.lookup(identity)?;
+        if beside_certificate && p.secret().len() < min {
+            return None;
+        }
         if p.hash() != hash {
             return None;
         }
@@ -507,8 +576,8 @@ impl ServerPsk {
                 max: e.max_early_data_size,
             }),
             age: None,
-            ke: x.psk_ke,
-            dhe: x.psk_dhe_ke,
+            ke: x.psk_ke && !beside_certificate,
+            dhe: x.psk_dhe_ke || beside_certificate,
         })
     }
 
@@ -522,6 +591,11 @@ impl ServerPsk {
     /// `illegal_parameter` when `pre_shared_key` is not the last extension, `missing_extension` without
     /// `psk_key_exchange_modes`, `decode_error` for malformed bodies, `decrypt_error` for a wrong binder.
     pub(crate) fn accept(&mut self, i: &AcceptInput<'_>) -> Result<Option<Accepted>> {
+        if self.certificate_psk() == CertificatePsk::Required && !i.offered_certificate {
+            return Err(Error::Alert(Alert::HandshakeFailure));
+        }
+        let with_certificate =
+            i.offered_certificate && self.certificate_psk() != CertificatePsk::Off;
         if self.is_off() {
             return Ok(None);
         }
@@ -545,8 +619,25 @@ impl ServerPsk {
             .len()
             .checked_sub(offer.len() - offered.binders_offset)
             .ok_or(Error::Alert(Alert::DecodeError))?;
+        // RFC 9973 section 5.1: every PSK beside the extension is external; a ticket of ours among them aborts.
+        if i.offered_certificate
+            && self.resumption.as_ref().is_some_and(|r| {
+                offered
+                    .identities
+                    .iter()
+                    .any(|(id, _)| r.is_own_ticket(true, id))
+            })
+        {
+            return Err(Error::Alert(Alert::IllegalParameter));
+        }
         for (n, (identity, obfuscated)) in offered.identities.iter().enumerate() {
-            let Some(c) = self.candidate(identity, *obfuscated, hash) else {
+            let Some(c) = self.candidate(
+                identity,
+                *obfuscated,
+                hash,
+                i.offered_certificate,
+                i.min_certificate_psk,
+            ) else {
                 continue;
             };
             let dhe = i.dhe_ok && client_dhe && c.dhe;
@@ -557,7 +648,12 @@ impl ServerPsk {
             let given = &offered.binders[n];
             let expected = binder(i.alg, c.kind, c.psk.as_bytes(), i.prefix, &i.raw[..cut])?;
             if !ct::eq(&expected, given) {
-                return Err(Error::Alert(Alert::DecryptError));
+                // RFC 9973 section 5.1 asks for `illegal_parameter` where RFC 9846 leaves `decrypt_error`.
+                return Err(Error::Alert(if with_certificate {
+                    Alert::IllegalParameter
+                } else {
+                    Alert::DecryptError
+                }));
             }
             if i.commit
                 && c.kind == PskKind::Resumption
@@ -567,6 +663,7 @@ impl ServerPsk {
             }
             let index = u16::try_from(n).map_err(|_| Error::Alert(Alert::IllegalParameter))?;
             return Ok(Some(Accepted {
+                with_certificate: with_certificate && c.kind == PskKind::External,
                 index,
                 psk: c.psk,
                 kind: c.kind,
@@ -643,7 +740,8 @@ impl ServerPsk {
             (Some((ke, dhe)), Some(r)) => dhe || (ke && r.allow_psk_ke),
             _ => false,
         };
-        if !wants {
+        // A server that requires the external PSK beside the certificate could not take a ticket back.
+        if !wants || self.certificate_psk() == CertificatePsk::Required {
             return Ok(Vec::new());
         }
         let early_max = self.early_data.as_ref().and_then(|p| {
@@ -682,6 +780,7 @@ mod tests {
 
     fn accepted(index: u16, age: Option<(u64, u64)>, early: Option<EarlyOffer>) -> Accepted {
         Accepted {
+            with_certificate: false,
             index,
             psk: PskSecret::new(alloc::vec![1; 32]),
             kind: PskKind::Resumption,
@@ -819,6 +918,8 @@ mod tests {
                 prefix: &[],
                 dhe_ok: true,
                 commit: false,
+                offered_certificate: false,
+                min_certificate_psk: 16,
             })
             .map(|o| o.is_some())
         };

@@ -1148,6 +1148,11 @@ impl<A: Authenticator> Handshake<A> {
         {
             return Err(Error::Invalid("legacy cipher suite is a TLS 1.3 suite"));
         }
+        if psk.with_certificate && !legacy.cipher_suites.is_empty() {
+            return Err(Error::Unsupported(
+                "a certificate with an external PSK from a client that also offers TLS 1.2",
+            ));
+        }
         let resume = ResumeState::new(resume, psk, &cfg)?;
         let before_padding = |cfg: &Config| {
             cfg.extensions.len()
@@ -1373,6 +1378,13 @@ impl<A: Authenticator> Handshake<A> {
         self.resume.accepted()
     }
 
+    /// True once the server took up `tls_cert_with_extern_psk` (RFC 9973): the external PSK is in the key schedule and
+    /// the server authenticates with its certificate. See [`PskConfig::with_certificate`].
+    #[must_use]
+    pub const fn external_psk_with_certificate(&self) -> bool {
+        self.resume.with_certificate() && self.resume.resumed()
+    }
+
     /// The rules of RFC 9846 about what a ClientHello may offer: no duplicate or obsolete `supported_groups` entry
     /// (4.3.7, B.3.1.4), no obsolete signature scheme and the legacy SHA-1 schemes last (4.3.3, B.3.1.3), the key shares in
     /// the order of `supported_groups` (4.3.8).
@@ -1533,7 +1545,10 @@ impl<A: Authenticator> Handshake<A> {
             if matches!(e, ClientExtension::Raw { .. })
                 && matches!(
                     typ,
-                    ext::PRE_SHARED_KEY | ext::EARLY_DATA | ext::POST_HANDSHAKE_AUTH
+                    ext::PRE_SHARED_KEY
+                        | ext::EARLY_DATA
+                        | ext::POST_HANDSHAKE_AUTH
+                        | ext::CERT_WITH_EXTERN_PSK
                 )
             {
                 return Err(Error::Unsupported(
@@ -1796,6 +1811,12 @@ impl<A: Authenticator> Handshake<A> {
                 Ok(())
             })?;
             offered.push(typ);
+        }
+        // RFC 9973 section 4: the flag, repeated in a second ClientHello (section 5).
+        if self.resume.with_certificate() {
+            exts.u16(ext::CERT_WITH_EXTERN_PSK);
+            exts.vec16(|_| Ok(()))?;
+            offered.push(ext::CERT_WITH_EXTERN_PSK);
         }
         // pre_shared_key is the last extension (RFC 9846, section 4.3.11); its binder is filled in below.
         if let Some(p) = &psk {
@@ -2203,12 +2224,25 @@ impl<A: Authenticator> Handshake<A> {
         let alg = suite.hash().ok_or(alert(Alert::IllegalParameter))?;
         let mut share = None;
         let mut selected = None;
+        let mut cert_with_psk = false;
         for e in &sh.extensions {
             self.classify(
                 e,
-                &[ext::SUPPORTED_VERSIONS, ext::KEY_SHARE, ext::PRE_SHARED_KEY],
+                &[
+                    ext::SUPPORTED_VERSIONS,
+                    ext::KEY_SHARE,
+                    ext::PRE_SHARED_KEY,
+                    ext::CERT_WITH_EXTERN_PSK,
+                ],
                 &[],
             )?;
+            if e.typ == ext::CERT_WITH_EXTERN_PSK {
+                // RFC 9973 section 5: `Empty`.
+                if !e.data.is_empty() {
+                    return Err(alert(Alert::DecodeError));
+                }
+                cert_with_psk = true;
+            }
             if e.typ == ext::PRE_SHARED_KEY {
                 let mut r = Reader::new(e.data);
                 selected = Some(r.u16()?);
@@ -2231,6 +2265,8 @@ impl<A: Authenticator> Handshake<A> {
                 _ => None,
             })
             .unwrap_or_default();
+        self.resume
+            .check_certificate_answer(cert_with_psk, selected.is_some(), share.is_some())?;
         let psk = self
             .resume
             .on_server_hello(selected, alg, share.is_some(), &modes)?;
@@ -2415,8 +2451,9 @@ impl<A: Authenticator> Handshake<A> {
             }
         }
         self.transcript_mut()?.update(raw);
-        // A resumed handshake has no Certificate or CertificateVerify (section 2.2).
-        self.state = if self.resume.resumed() {
+        // A resumed handshake has no Certificate or CertificateVerify (section 2.2); with a certificate beside an
+        // external PSK they follow as in a full handshake (RFC 9973 section 5.2).
+        self.state = if self.resume.resumed() && !self.resume.with_certificate() {
             State::WaitFinished
         } else {
             State::WaitCertificateOrRequest
@@ -2627,7 +2664,11 @@ impl<A: Authenticator> Handshake<A> {
     fn on_post_handshake_request(&mut self, raw: &[u8], body: &[u8]) -> Result<()> {
         // An external PSK is never combined with certificate-based authentication, neither in the handshake nor after
         // it (RFC 9846 section 4.4.2 and appendix F.1).
-        if !self.pha || self.resume.accepted() == Some(crate::resume::PskKind::External) {
+        // RFC 9973 section 5.2 lifts that for an external PSK negotiated with `tls_cert_with_extern_psk`.
+        if !self.pha
+            || (self.resume.accepted() == Some(crate::resume::PskKind::External)
+                && !self.resume.with_certificate())
+        {
             return Err(alert(Alert::UnexpectedMessage));
         }
         let alg = self.alg.ok_or(Error::Invalid("no hash"))?;

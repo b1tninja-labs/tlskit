@@ -137,6 +137,7 @@ pub fn extension(t: u16) -> String {
         35 => "session_ticket",
         27 => "compress_certificate",
         28 => "record_size_limit",
+        33 => "tls_cert_with_extern_psk",
         34 => "delegated_credential",
         39 => "supported_ekt_ciphers",
         41 => "pre_shared_key",

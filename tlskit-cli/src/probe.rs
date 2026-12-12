@@ -149,6 +149,7 @@ fn attempt(addr: std::net::SocketAddr, sni: &str, c: &Candidate, timeout: Durati
         fallback_scsv: false,
         ocsp: c.ocsp,
         cnsa2: false,
+        external_psk: None,
     };
     let config = match settings.config() {
         Ok(c) => c,

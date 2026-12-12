@@ -10,7 +10,7 @@ Fourth step of the plan of `docs/notes/cnsa2.md`: ML-DSA as a handshake signatur
 | `draft-ietf-tls-mldsa-06` (2026-09-11; RFC Editor queue, "blocked: Stream Hold"), read again in the browser pane, same revision as in `docs/notes/mldsa.md` | **Internet-Draft, work in progress**; read in full | section 3: the code points and AlgorithmIdentifiers; 3.2: `CertificateVerify` by FIPS 204 Algorithm 2 with the empty context, the end-entity certificate's key MUST have the matching identifier. Defined for TLS 1.3; it says nothing that would allow TLS 1.2 |
 | RFC 9881 (PROPOSED STANDARD, current) `rfc_read` sections 5, 6, 8.2 | read | the three private key forms (`seed`, `expandedKey`, `both`), the seed consistency check and the MUST reject of a mismatch; key usage bits (not checked by this crate) |
 | RFC 9147 (current) `rfc_read` sections 5.1, 7.1 | read for the DTLS findings below | the three-times limit (SHOULD) and the cookie default; when to send an ACK; the client's final flight is the one that must be acknowledged |
-| RFC 9973 (PROPOSED STANDARD, 2026-07, current) | **outline only** (`rfc_read RFC9973`); not implemented | the extension the draft requires for an external PSK |
+| RFC 9973 (PROPOSED STANDARD, 2026-07, current; obsoletes RFC 8773) | outline only in the first step; **read in full for the section "An external PSK beside certificates" below** | the extension the draft requires for an external PSK |
 
 Not read: `draft-jenkins-cnsa2-pkix-profile` again (read for `cnsa2.md` at -08), the CNSA 2.0 FAQ, NIST SP 800-90C.
 
@@ -36,9 +36,37 @@ Not read: `draft-jenkins-cnsa2-pkix-profile` again (read for `cnsa2.md` at -08),
 * **Engine methods that could weaken** return an error (`with_early_data`, `with_resumption` with `allow_psk_ke`) or, where they return no `Result` (`with_external_psks`, `with_psks`, `with_client_auth`, `set_certificate_request_policy`), make the connection's next input fail with `internal_error`.
 * **A peer** that offers more than the profile is negotiated down to it (a server selects only the profile; section 7 words it so). A peer that lacks any part of it gets no connection. A client's `early_data` and a server's ticket with `early_data` abort with `illegal_parameter` (the draft names no alert).
 * **Order of the peer's lists is not checked** (the draft's "MUST be first" binds a compliant peer; a connection that ends on the profile's algorithms has them whatever the order).
-* **No external PSK**, because RFC 9973 is not implemented. This is conformant (the draft makes the PSK optional) but it is a gap.
-* **Resumption** in TLS only. A `Ticket13` is marked when a preset connection receives it, and the preset client offers only marked ones; a ticket stored through `from_parts` (the CLI session file, a caller's own persistent store) loses the mark and is not offered. The preset server seals under its own context, and a different one when it requires a client certificate, so a ticket of another server under the same key does not open. DTLS presets neither offer nor accept tickets.
+* **External PSK** only beside certificates (below).
+* **Resumption** over TLS (below for DTLS). A `Ticket13` is marked when a preset connection receives it, and the preset client offers only marked ones; a ticket stored through `from_parts` (the CLI session file, a caller's own persistent store) loses the mark and is not offered. The preset server seals under its own context, and a different one when it requires a client certificate, so a ticket of another server under the same key does not open.
 * **Not enforced** is anything about certificates: see the module documentation. `certpath` has `AlgorithmProfile::Cnsa2`.
+
+## An external PSK beside certificates (RFC 9973, branch `cnsa-psk`, 2026-12-12)
+
+Read with `rfc_read` (sections 1 to 8), `rfc_info` (current, obsoletes RFC 8773) and `rfc_errata` (none). IANA TLS ExtensionType Values (`iana_lookup tls-extensiontype-values 33`, registry file updated 2026-11-30): 33 `tls_cert_with_extern_psk`, ClientHello and ServerHello, reference RFC 9973. The draft was checked again: revision -07 is still the latest (dated 2026-12-06, expires 2027-06-09, "Awaiting Reference Checker"), read first-hand by a web fetch of `https://www.ietf.org/archive/id/draft-becker-cnsa2-tls-profile-07.txt` (`primarysource` holds no copy of it); it is **work in progress**.
+
+What the RFC asks and where it is:
+
+| RFC 9973 | Behaviour here |
+|---|---|
+| section 4: with `key_share`, `supported_groups`, `psk_key_exchange_modes`, `pre_shared_key`; never with `early_data` (`illegal_parameter`) | every server, whether or not it uses external PSKs: `missing_extension`, `illegal_parameter`. A client that opted in cannot offer early data |
+| section 4: the server answers with the extension, `key_share` and `pre_shared_key` | the client requires all three: no extension is `handshake_failure`, one without the other two `missing_extension` |
+| section 5: `Empty`, in the two hellos only, repeated after a HelloRetryRequest | a body is `decode_error`; in EncryptedExtensions, CertificateRequest, Certificate entries or NewSessionTicket `illegal_parameter` |
+| section 5.1: `psk_dhe_ke` listed and selected; every PSK external, a resumption PSK is `illegal_parameter`; a bad binder `illegal_parameter` | the client lists `psk_dhe_ke` alone and no ticket; the server aborts when an identity opens as a ticket of its own, and maps the binder failure (without the extension it stays `decrypt_error`) |
+| section 5.2: certificate authentication as usual | Certificate, CertificateVerify, CertificateRequest and post-handshake authentication, which an external PSK alone excludes |
+| section 7: at least 128 bits; never the sole basis of authentication | 16 octets on both sides (32 in a preset); a server's certificate PSKs are never used without the extension |
+
+Decisions:
+
+* **Required, not offered, on the client.** `PskConfig::with_certificate`, `PskOffer::with_certificate`, `ConfigBuilder::external_psks_with_certificate`: a server that does not take the PSK up ends the handshake. A client that configured the PSK as a second factor is not downgraded to the certificate alone.
+* **The server chooses.** `ExternalPskConfig::certificate` is `Off` (the old behaviour: PSK instead of a certificate), `Preferred` (both when offered, certificate alone otherwise) or `Required` (`ExternalPskConfig::with_certificate`).
+* **No resumption with it.** The RFC forbids a resumption PSK in the same ClientHello and allows one in a later connection; the client here keeps no ticket of such a connection and refuses a store beside the PSK, so that every connection uses the external PSK. A server that requires the PSK issues none.
+* **TLS 1.3 and DTLS 1.3 only**: the client refuses to offer TLS 1.2 or DTLS 1.2 beside it.
+* **Which PSK.** The first identity, in the client's order, that the store knows, has the suite's hash and is long enough. The suite is chosen before the PSK, as before: a server with SHA-384 PSKs should list SHA-384 suites first.
+* **Not built:** the importer of RFC 9258; a PSK that stands in for one side's certificate only; raw public keys beside a PSK are allowed by section 5.2 and follow from the code, but no test combines them.
+
+## Resumption in the DTLS 1.3 presets (the same branch)
+
+`Client::new_cnsa2_with_psks` takes a `PskOffer`: it refuses `early_data`, `psk_ke` and an external PSK without certificates, drops a ticket that no DTLS preset client received, and asks for tickets. `Client::new_cnsa2` is unchanged (no PSK, no ticket). The mark on a `Ticket13` now names the transport, so a ticket of a TLS preset connection is not offered over DTLS or the reverse (their PSKs are derived under different label prefixes). `Server::with_psks` on a preset takes resumption without `psk_ke` and external PSKs beside certificates; anything else makes the first datagram fail. Its tickets have ticket contexts of their own (with and without a required client certificate), bound when the first datagram arrives so that the order of the builder calls does not matter. The draft's section 10 and section 13 are the rules; it has no DTLS-specific one.
 
 ## The command line and keys
 
@@ -46,12 +74,12 @@ Not read: `draft-jenkins-cnsa2-pkix-profile` again (read for `cnsa2.md` at -08),
 
 ## Evidence
 
-`tests/tls13_mldsa.rs`, `tests/cnsa2.rs` (with `tests/mldsa_support`), `tlskit-pki/tests/mldsa.rs`, `tlskit-cli/tests/cnsa2.rs`; mutation record `docs/notes/mutations-cnsa2.md`; the one-off OpenSSL 3.5.6 runs in `docs/notes/interop.md`. The ACVP and Wycheproof evidence for ML-DSA itself is `docs/notes/mldsa.md`.
+`tests/rfc9973.rs` (the extension outside the presets), `tests/tls13_mldsa.rs`, `tests/cnsa2.rs` (with `tests/mldsa_support`), `tlskit-pki/tests/mldsa.rs`, `tlskit-cli/tests/cnsa2.rs`; mutation record `docs/notes/mutations-cnsa2.md`; the one-off OpenSSL 3.5.6 runs in `docs/notes/interop.md`. The ACVP and Wycheproof evidence for ML-DSA itself is `docs/notes/mldsa.md`.
 
 ## Not built or not verified
 
-* RFC 9973 (certificates with an external PSK).
-* Resumption in the DTLS presets; DTLS 1.3 (and so a `--cnsa2` flag) in the `dtls` commands; DTLS 1.3 interoperation with any other implementation.
+* Any interoperation for RFC 9973 or the DTLS preset resumption: no implementation to hand has either (`docs/notes/interop.md`).
+* DTLS 1.3 (and so a `--cnsa2` flag) in the `dtls` commands; DTLS 1.3 interoperation with any other implementation.
 * Large DTLS flights under loss finish, but with many redundant retransmissions (each ACK that brings news resends up to ten records of what is still missing): in the simulated network about ten times the datagrams of a lossless run. Not tuned.
 * Nothing new was measured for timing. Signing through `MlDsaSigner` is the `mldsa` code whose argument is in `docs/notes/mldsa.md`.
 * `tlskit-pki` and `tlskit-cli` changed incompatibly against 0.1.0 (`docs/notes/mutations-cnsa2.md`, "API changes"): a release needs a minor version.

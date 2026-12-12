@@ -288,6 +288,7 @@ pub(crate) fn read_client_certificate(
     if c.context != context {
         return Err(Error::Alert(Alert::IllegalParameter));
     }
+    tls13_msg::refuse_cert_with_extern_psk(&c.entries)?;
     if c.entries.iter().any(|(_, exts)| !exts.is_empty()) {
         return Err(Error::Alert(Alert::UnsupportedExtension));
     }
@@ -550,6 +551,16 @@ mod tests {
             auth: Box::new(Accepting),
             server_name: None,
         })
+    }
+
+    /// RFC 9973 section 5: `tls_cert_with_extern_psk` in a Certificate entry is `illegal_parameter`, where another
+    /// extension nobody asked for is `unsupported_extension`.
+    #[test]
+    fn a_client_certificate_entry_with_the_external_psk_extension_is_illegal_parameter() {
+        let body = |typ: u8| [0, 0, 0, 10, 0, 0, 1, 0xaa, 0, 4, 0, typ, 0, 0];
+        let alert = |typ| read_client_certificate(&[], &body(typ), ClientAuthMode::Required).err();
+        assert_eq!(alert(33), Some(Error::Alert(Alert::IllegalParameter)));
+        assert_eq!(alert(5), Some(Error::Alert(Alert::UnsupportedExtension)));
     }
 
     fn base() -> Transcript {

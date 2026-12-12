@@ -65,6 +65,9 @@ const CONTEXT_DTLS13: &[u8] = b"tlskit dtls13 ticket v1";
 /// server opens no ticket any other server sealed, even under the same key.
 const CONTEXT_CNSA2: &[u8] = b"tlskit tls13 cnsa2 ticket v1";
 const CONTEXT_CNSA2_CLIENT_AUTH: &[u8] = b"tlskit tls13 cnsa2 client-auth ticket v1";
+/// The same for a CNSA 2.0 preset DTLS 1.3 server.
+const CONTEXT_DTLS13_CNSA2: &[u8] = b"tlskit dtls13 cnsa2 ticket v1";
+const CONTEXT_DTLS13_CNSA2_CLIENT_AUTH: &[u8] = b"tlskit dtls13 cnsa2 client-auth ticket v1";
 /// The version octet of the sealed record.
 const RECORD_VERSION: u8 = 2;
 /// Length of the AEAD nonce, which leads the ticket.
@@ -291,8 +294,8 @@ pub struct Resumption13 {
     /// ticket when the client lists it. Off by default: a ticket resumes with `psk_dhe_ke` only.
     pub allow_psk_ke: bool,
     rng: Box<dyn Random + Send>,
-    /// Replaces the protocol's ticket context (a CNSA 2.0 preset server).
-    context: Option<&'static [u8]>,
+    /// A CNSA 2.0 preset server, and whether it requires a client certificate: it has ticket contexts of its own.
+    cnsa2: Option<bool>,
 }
 
 /// What a ticket that opened allows (its record, checked).
@@ -328,22 +331,36 @@ impl Resumption13 {
             ledger: None,
             allow_psk_ke: false,
             rng,
-            context: None,
+            cnsa2: None,
         }
     }
 
     /// Seals and opens under the context of a CNSA 2.0 preset server.
     pub(crate) fn bind_cnsa2(&mut self, client_certificate_required: bool) {
-        self.context = Some(if client_certificate_required {
-            CONTEXT_CNSA2_CLIENT_AUTH
-        } else {
-            CONTEXT_CNSA2
-        });
+        self.cnsa2 = Some(client_certificate_required);
     }
 
     fn context_of(&self, dtls: bool) -> &'static [u8] {
-        self.context
-            .unwrap_or(if dtls { CONTEXT_DTLS13 } else { CONTEXT13 })
+        match (self.cnsa2, dtls) {
+            (None, false) => CONTEXT13,
+            (None, true) => CONTEXT_DTLS13,
+            (Some(false), false) => CONTEXT_CNSA2,
+            (Some(true), false) => CONTEXT_CNSA2_CLIENT_AUTH,
+            (Some(false), true) => CONTEXT_DTLS13_CNSA2,
+            (Some(true), true) => CONTEXT_DTLS13_CNSA2_CLIENT_AUTH,
+        }
+    }
+
+    /// Whether `identity` is a ticket this server sealed, whatever its age or hash: a resumption PSK, which is never
+    /// listed beside `tls_cert_with_extern_psk` (RFC 9973 section 5.1).
+    pub(crate) fn is_own_ticket(&self, dtls: bool, identity: &[u8]) -> bool {
+        match self.key.open(self.context_of(dtls), identity) {
+            Some(mut plain) => {
+                ct::zeroize(&mut plain);
+                true
+            }
+            None => false,
+        }
     }
 
     pub(crate) fn validate(&self) -> Result<()> {
@@ -535,6 +552,8 @@ fn ticket_id(identity: &[u8]) -> Option<[u8; NONCE_LEN]> {
 
 /// A PSK the server selected.
 pub(crate) struct Accepted {
+    /// Selected beside a certificate (`tls_cert_with_extern_psk`).
+    pub(crate) with_certificate: bool,
     /// `selected_identity`.
     pub(crate) index: u16,
     /// The PSK that goes into the Early Secret.
@@ -648,6 +667,19 @@ pub(crate) fn parse_modes(data: &[u8]) -> Result<(bool, bool)> {
 // ---------------------------------------------------------------------------------------------------------------
 // External PSKs.
 
+/// How a server uses its external PSKs with certificates (RFC 9973); see [`ExternalPskConfig::certificate`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CertificatePsk {
+    /// Not at all: an external PSK replaces the certificate (RFC 9846).
+    #[default]
+    Off,
+    /// A client that offers the extension with a known PSK gets certificate and PSK; any other client gets a
+    /// certificate handshake without it.
+    Preferred,
+    /// Certificate and PSK, or no connection.
+    Required,
+}
+
 /// The externally provisioned PSKs a server accepts, and with which key exchange modes (RFC 9846 sections 2.2, 4.3.9
 /// and 4.3.11). Pass it to
 /// [`ServerHandshake::with_external_psks`](crate::tls13_server::ServerHandshake::with_external_psks).
@@ -658,6 +690,12 @@ pub(crate) fn parse_modes(data: &[u8]) -> Result<(bool, bool)> {
 /// (section 4.4.2 and appendix F.1), so a server that wants nothing else sets [`ExternalPskConfig::psk_only`].
 pub struct ExternalPskConfig {
     pub(crate) store: Box<dyn PskStore + Send>,
+    /// Whether the PSKs are for use **beside certificates** (`tls_cert_with_extern_psk`, RFC 9973). Default
+    /// [`CertificatePsk::Off`]. In the other two modes the PSKs of the store are never used without a certificate, and
+    /// [`ExternalPskConfig::psk_ke`], [`ExternalPskConfig::psk_dhe_ke`] and [`ExternalPskConfig::psk_only`] are not
+    /// read: the exchange is `psk_dhe_ke` (section 5.1) and the server authenticates with its certificate, asking for
+    /// the client's when so configured (section 5.2). A PSK shorter than 16 octets (section 7) is not selected.
+    pub certificate: CertificatePsk,
     /// Accept `psk_ke` (no key exchange: no forward secrecy, appendix F.1). Default true.
     pub psk_ke: bool,
     /// Accept `psk_dhe_ke`. Default true. When the client lists both and sent a usable `key_share`, this is preferred.
@@ -676,6 +714,19 @@ impl ExternalPskConfig {
             psk_ke: true,
             psk_dhe_ke: true,
             psk_only: false,
+            certificate: CertificatePsk::Off,
+        }
+    }
+
+    /// The PSKs of `store` used beside certificates, **required**: a ClientHello without
+    /// `tls_cert_with_extern_psk` is `handshake_failure`, one without a usable PSK is `unknown_psk_identity`, and no
+    /// ticket is issued. Set [`ExternalPskConfig::certificate`] to [`CertificatePsk::Preferred`] to serve other
+    /// clients too.
+    #[must_use]
+    pub fn with_certificate(store: Box<dyn PskStore + Send>) -> Self {
+        Self {
+            certificate: CertificatePsk::Required,
+            ..Self::new(store)
         }
     }
 }
@@ -686,6 +737,7 @@ impl fmt::Debug for ExternalPskConfig {
             .field("psk_ke", &self.psk_ke)
             .field("psk_dhe_ke", &self.psk_dhe_ke)
             .field("psk_only", &self.psk_only)
+            .field("certificate", &self.certificate)
             .finish_non_exhaustive()
     }
 }

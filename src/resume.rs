@@ -453,6 +453,10 @@ impl NewSessionTicket {
                 return Err(Error::Invalid("repeated extension in NewSessionTicket"));
             }
             seen.push(extension_type);
+            // RFC 9973 section 5: `tls_cert_with_extern_psk` in any other message is `illegal_parameter`.
+            if extension_type == crate::tls13_msg::ext::CERT_WITH_EXTERN_PSK {
+                return Err(Error::Alert(crate::error::Alert::IllegalParameter));
+            }
             // `early_data` (42) is the one extension this message defines.
             if extension_type == 42 {
                 let size = data.u32()?;
@@ -475,6 +479,16 @@ impl NewSessionTicket {
 // ---------------------------------------------------------------------------------------------------------------
 // The caller-held TLS 1.3 ticket.
 
+/// The transport of the connection a ticket came from: their PSKs are derived under different label prefixes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Transport {
+    Tls,
+    Dtls,
+}
+
+/// The least an external PSK used beside certificates may be (RFC 9973 section 7 asks for at least 128 bits).
+pub(crate) const MIN_CERTIFICATE_PSK_LEN: usize = 16;
+
 /// A TLS 1.3 resumption ticket as the client keeps it: the PSK identity, the PSK itself, and what is needed to
 /// decide whether and how it may be offered.
 ///
@@ -491,9 +505,9 @@ pub struct Ticket13 {
     hash: KdfHash,
     server_name: String,
     early: Option<EarlyDataParams>,
-    /// Received by a CNSA 2.0 preset connection: the only tickets such a connection offers. A ticket rebuilt with
-    /// [`Ticket13::from_parts`] does not carry the mark.
-    cnsa2: bool,
+    /// Received by a CNSA 2.0 preset connection (over TLS or DTLS): the only tickets such a connection of the same
+    /// transport offers. A ticket rebuilt with [`Ticket13::from_parts`] does not carry the mark.
+    cnsa2: Option<Transport>,
 }
 
 impl fmt::Debug for Ticket13 {
@@ -564,7 +578,7 @@ impl Ticket13 {
             hash,
             server_name: String::from(server_name),
             early: None,
-            cnsa2: false,
+            cnsa2: None,
         }))
     }
 
@@ -603,18 +617,18 @@ impl Ticket13 {
             hash,
             server_name: String::from(server_name),
             early: None,
-            cnsa2: false,
+            cnsa2: None,
         })
     }
 
     /// Marks the ticket as one a CNSA 2.0 preset connection received.
-    pub(crate) fn mark_cnsa2(&mut self) {
-        self.cnsa2 = true;
+    pub(crate) fn mark_cnsa2(&mut self, transport: Transport) {
+        self.cnsa2 = Some(transport);
     }
 
     /// Whether a CNSA 2.0 preset connection received this ticket.
-    pub(crate) const fn is_cnsa2(&self) -> bool {
-        self.cnsa2
+    pub(crate) fn is_cnsa2(&self, transport: Transport) -> bool {
+        self.cnsa2 == Some(transport)
     }
 
     /// Records that the server allows early data with this ticket (the `early_data` extension of its

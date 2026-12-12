@@ -128,7 +128,7 @@ use crate::error::{Alert, Error, Result};
 use crate::exporter::{self, CertSignatureHash};
 use crate::hash::Digest;
 use crate::record::RecordVersionPolicy;
-use crate::resume::{Policy12, SessionStore};
+use crate::resume::{ExternalPsk, Policy12, SessionStore};
 use crate::tls10;
 use crate::tls12::{self, Offered, Resume12, ResumePlan, resume_plan};
 use crate::tls12_msg::{self as msg, KeyExchange, extension_type, handshake_type};
@@ -397,6 +397,9 @@ pub enum ConfigError {
     ResumptionWithoutStore,
     /// [`ConfigBuilder::resumption`] is set but there is no [`ConfigBuilder::server_name`]: a session is kept per name.
     ResumptionWithoutServerName,
+    /// External PSKs beside certificates ([`ConfigBuilder::external_psks_with_certificate`]) that cannot be offered;
+    /// the reason says why.
+    ExternalPsk(&'static str),
     /// [`ConfigBuilder::fallback_scsv`] is set with a TLS 1.3 ceiling: a hello that offers the client's highest
     /// version MUST NOT carry `TLS_FALLBACK_SCSV` (RFC 7507 section 4). A retry lowers the ceiling first.
     FallbackScsvAtHighestVersion,
@@ -438,6 +441,7 @@ impl ConfigError {
             Self::InvalidAlpnProtocol => "invalid ALPN protocol name",
             Self::ResumptionWithoutStore => "resumption is on but no session store was supplied",
             Self::ResumptionWithoutServerName => "resumption is on but no server name was set",
+            Self::ExternalPsk(why) => why,
             Self::FallbackScsvAtHighestVersion => {
                 "TLS_FALLBACK_SCSV with a TLS 1.3 ceiling (RFC 7507 section 4: not in a first attempt)"
             }
@@ -577,6 +581,7 @@ pub struct Config {
     legacy_ems: ExtendedMainSecret,
     /// Made by [`Cnsa2Builder::build`] (see [`crate::cnsa2`]); no setter exists.
     cnsa2: bool,
+    external_psks_with_certificate: Vec<ExternalPsk>,
 }
 
 /// The settings of a [`Config`] before validation. [`ConfigBuilder::default`] is the safe default: TLS 1.2 to TLS 1.3,
@@ -669,6 +674,12 @@ pub struct ConfigBuilder {
     /// because the peers that need those versions do not know the extension). It does not touch
     /// [`ConfigBuilder::extended_main_secret`], so a TLS 1.2 handshake of the same connection keeps its own policy.
     pub legacy_extended_main_secret: ExtendedMainSecret,
+    /// External PSKs to use **together with certificates** (`tls_cert_with_extern_psk`, RFC 9973); empty, the default,
+    /// is off. The server still authenticates with its certificate chain, the PSK goes into the key schedule beside the
+    /// (EC)DHE secret, and a server that does not take it up is refused with `handshake_failure`. It needs the floor at
+    /// TLS 1.3, excludes [`ConfigBuilder::resumption`], and each PSK is at least 16 octets of a key with that much
+    /// entropy (section 7). [`Client::external_psk_with_certificate`] says it took.
+    pub external_psks_with_certificate: Vec<ExternalPsk>,
 }
 
 impl Default for ConfigBuilder {
@@ -704,6 +715,7 @@ impl Default for ConfigBuilder {
             certificate_request: CertificateRequestPolicy::SendEmptyCertificate,
             fallback_scsv: false,
             legacy_extended_main_secret: ExtendedMainSecret::Required,
+            external_psks_with_certificate: Vec::new(),
         }
     }
 }
@@ -782,6 +794,27 @@ impl ConfigBuilder {
             }
         }
         Ok(())
+    }
+
+    /// What [`ConfigBuilder::external_psks_with_certificate`] needs.
+    fn check_external_psks(&self) -> core::result::Result<(), ConfigError> {
+        let psks = &self.external_psks_with_certificate;
+        if psks.is_empty() {
+            return Ok(());
+        }
+        let why = if self.floor < ProtocolVersion::Tls13 {
+            "an external PSK with certificates needs the floor at TLS 1.3"
+        } else if self.resumption {
+            "an external PSK with certificates excludes resumption (RFC 9973 section 5.1)"
+        } else if psks
+            .iter()
+            .any(|p| p.secret().len() < crate::resume::MIN_CERTIFICATE_PSK_LEN)
+        {
+            "an external PSK used with certificates is at least 16 octets (RFC 9973 section 7)"
+        } else {
+            return Ok(());
+        };
+        Err(ConfigError::ExternalPsk(why))
     }
 
     /// Whether every listed group is one TLS 1.2 cannot use: an RFC 7919 finite-field group or an ML-KEM group.
@@ -876,6 +909,7 @@ impl ConfigBuilder {
             return Err(ConfigError::NoSignatureScheme);
         }
         self.check_names_and_resumption()?;
+        self.check_external_psks()?;
         Ok(Config {
             floor: self.floor,
             ceiling: self.ceiling,
@@ -902,6 +936,7 @@ impl ConfigBuilder {
             certificate_request: self.certificate_request,
             fallback_scsv: self.fallback_scsv,
             legacy_ems: self.legacy_extended_main_secret,
+            external_psks_with_certificate: self.external_psks_with_certificate,
             cnsa2: false,
         })
     }
@@ -910,7 +945,7 @@ impl ConfigBuilder {
 /// The settings of the CNSA 2.0 client preset (see [`crate::cnsa2`] for what it enforces and what it leaves to the
 /// [`Authenticator`]), made by [`Config::cnsa2`]. It holds only the settings that cannot weaken the profile: TLS 1.3,
 /// `TLS_AES_256_GCM_SHA384`, `MLKEM1024` as the only group and key share, `mldsa87`, X.509, no early data, no external
-/// PSK, and an abort when a requested client certificate cannot be answered with ML-DSA-87 are fixed.
+/// PSK without certificates, and an abort when a requested client certificate cannot be answered with ML-DSA-87 are fixed.
 ///
 /// ```
 /// use tlskit::tls::{Config, ProtocolVersion};
@@ -941,6 +976,10 @@ pub struct Cnsa2Builder {
     pub request_certificate_status: bool,
     /// As [`ConfigBuilder::post_handshake_auth`].
     pub post_handshake_auth: bool,
+    /// As [`ConfigBuilder::external_psks_with_certificate`], on the profile's terms (draft section 9): each is at
+    /// least [`crate::cnsa2::MIN_EXTERNAL_PSK_LEN`] octets and made with SHA-384, the key exchange stays
+    /// ML-KEM-1024, and the certificates stay required. Excludes [`Cnsa2Builder::session_store`].
+    pub external_psks_with_certificate: Vec<ExternalPsk>,
 }
 
 impl Cnsa2Builder {
@@ -948,8 +987,17 @@ impl Cnsa2Builder {
     ///
     /// # Errors
     ///
-    /// As [`ConfigBuilder::build`] for the server name, the ALPN list and resumption without a name.
+    /// As [`ConfigBuilder::build`] for the server name, the ALPN list, resumption without a name and external PSKs
+    /// with certificates; [`ConfigError::ExternalPsk`] also for one the profile does not admit.
     pub fn build(self) -> core::result::Result<Config, ConfigError> {
+        if self.external_psks_with_certificate.iter().any(|p| {
+            p.secret().len() < crate::cnsa2::MIN_EXTERNAL_PSK_LEN
+                || p.hash() != crate::resume::KdfHash::Sha384
+        }) {
+            return Err(ConfigError::ExternalPsk(
+                "CNSA 2.0: an external PSK is at least 256 bits and uses SHA-384",
+            ));
+        }
         let b = ConfigBuilder {
             floor: ProtocolVersion::Tls13,
             ceiling: ProtocolVersion::Tls13,
@@ -965,6 +1013,7 @@ impl Cnsa2Builder {
             record_version_policy: self.record_version_policy,
             request_certificate_status: self.request_certificate_status,
             post_handshake_auth: self.post_handshake_auth,
+            external_psks_with_certificate: self.external_psks_with_certificate,
             ..ConfigBuilder::default()
         };
         let mut config = b.build()?;
@@ -992,6 +1041,7 @@ impl Config {
             record_version_policy: RecordVersionPolicy::Strict,
             request_certificate_status: false,
             post_handshake_auth: false,
+            external_psks_with_certificate: Vec::new(),
         }
     }
 
@@ -1523,14 +1573,24 @@ impl<A: Authenticator> Client<A> {
                 // A CNSA 2.0 connection resumes only what a CNSA 2.0 connection received.
                 ticket: handle
                     .with(|store| store.take(name, now_ms))?
-                    .filter(|t| !config.cnsa2 || t.is_cnsa2()),
+                    .filter(|t| !config.cnsa2 || t.is_cnsa2(crate::resume::Transport::Tls)),
                 now_ms,
                 store_tickets: true,
             },
             _ => tls13::ResumeConfig::off(),
         };
-        let mut c13 = tls13::Client::new_combined_resuming_with_groups(
-            cfg13, inputs, extra, auth, legacy, resume,
+        let mut c13 = tls13::Client::new_facade(
+            cfg13,
+            inputs,
+            extra,
+            auth,
+            legacy,
+            resume,
+            tls13::PskConfig {
+                external: config.external_psks_with_certificate.clone(),
+                with_certificate: !config.external_psks_with_certificate.is_empty(),
+                ..tls13::PskConfig::default()
+            },
         )?;
         c13.set_record_version_policy(config.record_version_policy);
         if config.cnsa2 {
@@ -2334,6 +2394,16 @@ impl<A: Authenticator> Client<A> {
             Inner::Failed | Inner::Pending(_) => return None,
         };
         alpn_answer(list)
+    }
+
+    /// True when the server took up `tls_cert_with_extern_psk` (RFC 9973): see
+    /// [`ConfigBuilder::external_psks_with_certificate`].
+    #[must_use]
+    pub fn external_psk_with_certificate(&self) -> bool {
+        match &self.inner {
+            Inner::Tls13(c) => c.external_psk_with_certificate(),
+            Inner::Tls12(_) | Inner::Legacy(_) | Inner::Failed | Inner::Pending(_) => false,
+        }
     }
 
     /// True when the server resumed: a TLS 1.3 handshake whose `ServerHello` accepted the offered ticket (no

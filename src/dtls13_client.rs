@@ -104,8 +104,9 @@ pub struct Config {
 
 /// The settings of a CNSA 2.0 DTLS 1.3 client (see [`crate::cnsa2`]), made by [`Config::cnsa2`] and used with
 /// [`Client::new_cnsa2`]. It has the settings that cannot weaken the profile and no other: the version (DTLS 1.3), the
-/// cipher suite, the group, the signature scheme, the X.509 authentication and the absence of PSKs and early data are
-/// fixed.
+/// cipher suite, the group, the signature scheme, the X.509 authentication and the absence of early data are fixed.
+/// [`Client::new_cnsa2`] offers no PSK; [`Client::new_cnsa2_with_psks`] resumes, or adds an external PSK beside the
+/// certificates.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct Cnsa2Config {
@@ -247,6 +248,8 @@ pub struct Client<A: Authenticator> {
     credentials: Vec<ClientCredential>,
     cert_policy: CertificateRequestPolicy,
     psk_external: bool,
+    /// The handshake took up `tls_cert_with_extern_psk` (RFC 9973).
+    cert_with_psk: bool,
     /// A later call asked a CNSA 2.0 client for something the profile forbids.
     refused: bool,
     alpn: Option<Vec<u8>>,
@@ -300,7 +303,7 @@ impl<A: Authenticator> Client<A> {
     }
 
     /// Starts a CNSA 2.0 association (see [`crate::cnsa2`]). A `CertificateRequest` that no `mldsa87` credential
-    /// answers ends the handshake with `handshake_failure`, no PSK is offered, and
+    /// answers ends the handshake with `handshake_failure`, no PSK is offered and no ticket asked for, and
     /// [`Client::set_certificate_request_policy`] with anything but an alert makes the next datagram fail.
     ///
     /// # Errors
@@ -311,6 +314,59 @@ impl<A: Authenticator> Client<A> {
         rng: Box<dyn Random + Send>,
         auth: A,
         now_ms: u64,
+    ) -> Result<Self> {
+        Self::start_cnsa2(config, rng, auth, now_ms, PskOffer::default())
+    }
+
+    /// As [`Client::new_cnsa2`], with what the profile admits of `offer`:
+    ///
+    /// * **resumption**: tickets are asked for (with `psk_dhe_ke` alone, and ML-KEM-1024), and `offer.ticket` is
+    ///   offered when a CNSA 2.0 DTLS client received it ([`Client::take_tickets`]); any other ticket, one rebuilt with
+    ///   [`Ticket13::from_parts`] included, is dropped and the handshake is a full one;
+    /// * **an external PSK beside certificates** ([`PskOffer::with_certificate`], RFC 9973): at least
+    ///   [`crate::cnsa2::MIN_EXTERNAL_PSK_LEN`] octets, with SHA-384. No ticket goes with it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Client::new_with_psks`], and `Error::Invalid` for early data, `psk_ke`, an external PSK without
+    /// `with_certificate` or a short one.
+    pub fn new_cnsa2_with_psks(
+        config: Cnsa2Config,
+        rng: Box<dyn Random + Send>,
+        auth: A,
+        now_ms: u64,
+        mut offer: PskOffer,
+    ) -> Result<Self> {
+        if offer.early_data || offer.allow_psk_ke {
+            return Err(Error::Invalid("CNSA 2.0: no early data and no psk_ke"));
+        }
+        if !offer.external.is_empty() && !offer.with_certificate {
+            return Err(Error::Invalid(
+                "CNSA 2.0: an external PSK only together with certificates",
+            ));
+        }
+        if offer
+            .external
+            .iter()
+            .any(|e| e.secret().len() < crate::cnsa2::MIN_EXTERNAL_PSK_LEN)
+        {
+            return Err(Error::Invalid(
+                "CNSA 2.0: an external PSK is at least 256 bits",
+            ));
+        }
+        offer.ticket = offer
+            .ticket
+            .filter(|t| t.is_cnsa2(crate::resume::Transport::Dtls));
+        offer.request_tickets = !offer.with_certificate;
+        Self::start_cnsa2(config, rng, auth, now_ms, offer)
+    }
+
+    fn start_cnsa2(
+        config: Cnsa2Config,
+        rng: Box<dyn Random + Send>,
+        auth: A,
+        now_ms: u64,
+        offer: PskOffer,
     ) -> Result<Self> {
         let config = Config {
             server_name: config.server_name,
@@ -328,7 +384,7 @@ impl<A: Authenticator> Client<A> {
             rrc_timer_ms: config.rrc_timer_ms,
             post_handshake_auth: config.post_handshake_auth,
         };
-        let mut c = Self::new(config, rng, auth, now_ms)?;
+        let mut c = Self::new_with_psks(config, rng, auth, now_ms, offer)?;
         c.conn.cnsa2 = true;
         c.cert_policy = CertificateRequestPolicy::Abort(Alert::HandshakeFailure);
         Ok(c)
@@ -363,6 +419,11 @@ impl<A: Authenticator> Client<A> {
             || config.signature_algorithms.is_empty()
         {
             return Err(Error::Invalid("DTLS 1.3 client configuration"));
+        }
+        if offer.with_certificate && config.v12.is_some() {
+            return Err(Error::Invalid(
+                "a certificate with an external PSK is not offered beside DTLS 1.2",
+            ));
         }
         let link = Link::new(LinkConfig {
             pmtu: config.pmtu,
@@ -405,6 +466,7 @@ impl<A: Authenticator> Client<A> {
             credentials: Vec::new(),
             cert_policy: CertificateRequestPolicy::SendEmptyCertificate,
             psk_external: false,
+            cert_with_psk: false,
             refused: false,
             alpn: None,
             group: None,
@@ -455,6 +517,11 @@ impl<A: Authenticator> Client<A> {
             Some(p) => p.offered(retry_hash)?,
             None => None,
         };
+        let cert_with_psk = self.psk.as_ref().is_some_and(ClientPsk::with_certificate);
+        // A HelloRetryRequest that leaves no PSK of its hash leaves nothing to put beside the certificate.
+        if cert_with_psk && offered.is_none() {
+            return Err(Error::Alert(Alert::HandshakeFailure));
+        }
         // Early data only in the first ClientHello and only with the first PSK (RFC 9846 section 4.2.10).
         let early = !self.hrr_seen
             && offered.is_some()
@@ -595,6 +662,10 @@ impl<A: Authenticator> Client<A> {
                         Ok(())
                     })
                 })?;
+            }
+            if cert_with_psk {
+                // RFC 9973 section 4: the flag, repeated in a second ClientHello (section 5).
+                put_ext(w, ext::CERT_WITH_EXTERN_PSK, |_| Ok(()))?;
             }
             // RFC 9846 section 4.3.11: pre_shared_key is the last extension.
             if let Some(modes) = &modes {
@@ -906,6 +977,7 @@ impl<A: Authenticator> Client<A> {
         let mut selected: Option<u16> = None;
         let mut server_cid: Option<Vec<u8>> = None;
         let mut server_rrc = false;
+        let mut cert_answered = false;
         for e in &sh.extensions {
             match e.typ {
                 ext::SUPPORTED_VERSIONS => {
@@ -927,6 +999,14 @@ impl<A: Authenticator> Client<A> {
                         return Err(illegal);
                     }
                     server_rrc = true;
+                }
+                ext::CERT_WITH_EXTERN_PSK
+                    if !hrr && self.psk.as_ref().is_some_and(ClientPsk::with_certificate) =>
+                {
+                    if !e.data.is_empty() {
+                        return Err(Error::Alert(Alert::DecodeError));
+                    }
+                    cert_answered = true;
                 }
                 ext::PRE_SHARED_KEY if !hrr => {
                     let b: [u8; 2] = e.data.try_into().map_err(|_| illegal)?;
@@ -952,6 +1032,16 @@ impl<A: Authenticator> Client<A> {
         }
         let alg = alg_of(suite);
         let share = sh.extensions.iter().find(|e| e.typ == ext::KEY_SHARE);
+        // RFC 9973 section 4: asked for, it must be taken up, with a PSK and a key share.
+        let cert_with_psk = self.psk.as_ref().is_some_and(ClientPsk::with_certificate);
+        if cert_with_psk {
+            if !cert_answered {
+                return Err(Error::Alert(Alert::HandshakeFailure));
+            }
+            if selected.is_none() || share.is_none() {
+                return Err(Error::Alert(Alert::MissingExtension));
+            }
+        }
         // RFC 9846 section 4.3.11: the PSK the server selected (and that it suits the offered modes).
         let used = match self.psk.as_mut() {
             Some(p) => p.on_server_hello(selected, alg, share.is_some())?,
@@ -1000,9 +1090,12 @@ impl<A: Authenticator> Client<A> {
             self.conn.enable_rrc(self.cfg.rrc_timer_ms);
         }
         self.psk_accepted = used.is_some();
-        self.psk_external = used
-            .as_ref()
-            .is_some_and(|u| u.kind == crate::resume::PskKind::External);
+        self.cert_with_psk = cert_with_psk && used.is_some();
+        // An external PSK standing alone, which no certificate authentication may follow.
+        self.psk_external = !cert_with_psk
+            && used
+                .as_ref()
+                .is_some_and(|u| u.kind == crate::resume::PskKind::External);
         self.psk_first = used.as_ref().is_some_and(|u| u.index == 0);
         let (c_hs, s_hs) = sched.handshake_secrets(&self.transcript.current()?)?;
         self.conn.link.install_tx(2, suite, c_hs.as_bytes())?;
@@ -1131,7 +1224,8 @@ impl<A: Authenticator> Client<A> {
         }
         self.transcript.push(whole_msg);
         // A PSK handshake has no Certificate (RFC 9846 appendix F.1): the server's Finished is next.
-        self.st = if self.psk_accepted {
+        // RFC 9973 section 5.2: a certificate beside an external PSK comes as in a full handshake.
+        self.st = if self.psk_accepted && !self.cert_with_psk {
             St::WaitFinished
         } else {
             St::WaitCertificateOrRequest
@@ -1147,6 +1241,7 @@ impl<A: Authenticator> Client<A> {
         if m.entries.is_empty() {
             return Err(Error::Alert(Alert::DecodeError));
         }
+        tls13_msg::refuse_cert_with_extern_psk(&m.entries)?;
         if m.entries.iter().any(|(_, x)| !x.is_empty()) {
             // Nothing that belongs in a Certificate entry (status_request, SCTs) was requested.
             return Err(Error::Alert(Alert::UnsupportedExtension));
@@ -1219,7 +1314,12 @@ impl<A: Authenticator> Client<A> {
                 cnsa2: self.conn.cnsa2,
             });
         }
-        if let (Some(name), Some(suite)) = (self.cfg.server_name.clone(), self.conn.suite) {
+        // No ticket of a connection with a certificate beside an external PSK is kept.
+        if let (false, Some(name), Some(suite)) = (
+            self.cert_with_psk,
+            self.cfg.server_name.clone(),
+            self.conn.suite,
+        ) {
             let res = sched.resumption_secret(&self.transcript.current()?)?;
             self.conn.ticket_ctx = Some(TicketCtx {
                 resumption_secret: res,
@@ -1381,7 +1481,15 @@ impl<A: Authenticator> Client<A> {
         self.early
     }
 
-    /// True when the server accepted a PSK (a resumed or externally keyed handshake: no certificate was used).
+    /// True when the server took up `tls_cert_with_extern_psk` (RFC 9973): the external PSK is in the key schedule and
+    /// the server authenticates with its certificate. See [`PskOffer::with_certificate`].
+    #[must_use]
+    pub const fn external_psk_with_certificate(&self) -> bool {
+        self.cert_with_psk
+    }
+
+    /// True when the server accepted a PSK: a resumed or externally keyed handshake, and then no certificate is used,
+    /// unless [`Client::external_psk_with_certificate`].
     #[must_use]
     pub const fn psk_accepted(&self) -> bool {
         self.psk_accepted
@@ -1452,5 +1560,42 @@ impl<A: Authenticator> Client<A> {
     #[must_use]
     pub const fn authenticator(&self) -> &A {
         &self.auth
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::{ServerAuth, Verdict};
+
+    struct Accept;
+
+    impl Authenticator for Accept {
+        fn authenticate_server(&mut self, _: &ServerAuth<'_>) -> Verdict {
+            Verdict::Accept
+        }
+    }
+
+    struct Zero;
+
+    impl Random for Zero {
+        fn fill(&mut self, out: &mut [u8]) -> core::result::Result<(), crate::tls::RandomError> {
+            out.fill(7);
+            Ok(())
+        }
+    }
+
+    /// RFC 9973 section 5: `tls_cert_with_extern_psk` in an entry of the server's Certificate is `illegal_parameter`,
+    /// where another extension nobody asked for is `unsupported_extension`.
+    #[test]
+    fn a_server_certificate_entry_with_the_external_psk_extension_is_illegal_parameter() {
+        let mut c = Client::new(Config::default(), Box::new(Zero), Accept, 0).unwrap();
+        let body = |typ: u8| [0, 0, 0, 10, 0, 0, 1, 0xaa, 0, 4, 0, typ, 0, 0];
+        for (typ, alert) in [
+            (33, Alert::IllegalParameter),
+            (5, Alert::UnsupportedExtension),
+        ] {
+            assert_eq!(c.on_certificate(&body(typ), &[]), Err(Error::Alert(alert)));
+        }
     }
 }

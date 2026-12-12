@@ -37,6 +37,8 @@ pub(crate) mod ext {
     pub(crate) const CLIENT_CERTIFICATE_TYPE: u16 = 19;
     pub(crate) const SERVER_CERTIFICATE_TYPE: u16 = 20;
     pub(crate) const PADDING: u16 = 21;
+    /// `tls_cert_with_extern_psk` (RFC 9973 section 5; IANA TLS ExtensionType Values, 33: ClientHello and ServerHello).
+    pub(crate) const CERT_WITH_EXTERN_PSK: u16 = 33;
     pub(crate) const COMPRESS_CERTIFICATE: u16 = 27;
     pub(crate) const RECORD_SIZE_LIMIT: u16 = 28;
     pub(crate) const DELEGATED_CREDENTIAL: u16 = 34;
@@ -59,7 +61,7 @@ pub(crate) mod ext {
     pub(crate) const ECH_OUTER_EXTENSIONS: u16 = 64768;
     pub(crate) const ENCRYPTED_CLIENT_HELLO: u16 = 65037;
 
-    /// Every extension the table in RFC 9846, section 4.3 lists.
+    /// Every extension the table in RFC 9846, section 4.3 lists, and `tls_cert_with_extern_psk` of RFC 9973.
     pub(crate) const KNOWN: &[u16] = &[
         SERVER_NAME,
         STATUS_REQUEST,
@@ -71,6 +73,7 @@ pub(crate) mod ext {
         CLIENT_CERTIFICATE_TYPE,
         SERVER_CERTIFICATE_TYPE,
         PADDING,
+        CERT_WITH_EXTERN_PSK,
         COMPRESS_CERTIFICATE,
         RECORD_SIZE_LIMIT,
         DELEGATED_CREDENTIAL,
@@ -249,6 +252,50 @@ pub(crate) fn parse_certificate(body: &[u8]) -> Result<CertificateMsg<'_>> {
     Ok(CertificateMsg { context, entries })
 }
 
+/// Whether a ClientHello carries `tls_cert_with_extern_psk` (RFC 9973), after the rules that need no configuration:
+/// its `extension_data` is empty (section 5); `supported_groups`, `key_share`, `psk_key_exchange_modes` and
+/// `pre_shared_key` go with it (section 4, else `missing_extension`); `early_data` does not (section 4,
+/// `illegal_parameter`); and the modes include `psk_dhe_ke` (section 5.1, `illegal_parameter`).
+pub(crate) fn client_cert_with_extern_psk(extensions: &[Extension<'_>]) -> Result<bool> {
+    let Some(data) = find(extensions, ext::CERT_WITH_EXTERN_PSK) else {
+        return Ok(false);
+    };
+    if !data.is_empty() {
+        return Err(Error::Alert(Alert::DecodeError));
+    }
+    for typ in [
+        ext::SUPPORTED_GROUPS,
+        ext::KEY_SHARE,
+        ext::PSK_KEY_EXCHANGE_MODES,
+        ext::PRE_SHARED_KEY,
+    ] {
+        if find(extensions, typ).is_none() {
+            return Err(Error::Alert(Alert::MissingExtension));
+        }
+    }
+    if find(extensions, ext::EARLY_DATA).is_some() {
+        return Err(Error::Alert(Alert::IllegalParameter));
+    }
+    let modes = find(extensions, ext::PSK_KEY_EXCHANGE_MODES).unwrap_or_default();
+    let (_, dhe) = crate::tls13_server_resume::parse_modes(modes)?;
+    if !dhe {
+        return Err(Error::Alert(Alert::IllegalParameter));
+    }
+    Ok(true)
+}
+
+/// RFC 9973 section 5: `tls_cert_with_extern_psk` in any message but the two hellos is `illegal_parameter`; here in a
+/// Certificate's entries, ahead of the refusal of entry extensions nobody asked for.
+pub(crate) fn refuse_cert_with_extern_psk(entries: &[(&[u8], Vec<Extension<'_>>)]) -> Result<()> {
+    if entries
+        .iter()
+        .any(|(_, x)| find(x, ext::CERT_WITH_EXTERN_PSK).is_some())
+    {
+        return Err(Error::Alert(Alert::IllegalParameter));
+    }
+    Ok(())
+}
+
 /// A CertificateVerify body: the scheme and the signature.
 pub(crate) fn parse_certificate_verify(body: &[u8]) -> Result<(u16, &[u8])> {
     let mut r = Reader::new(body);
@@ -277,7 +324,10 @@ pub(crate) fn check_new_session_ticket(body: &[u8]) -> Result<()> {
     if ticket.is_empty() {
         return Err(Error::Invalid("empty ticket"));
     }
-    let _exts = parse_extensions(&mut r)?;
+    // RFC 9973 section 5: `tls_cert_with_extern_psk` in any other message is `illegal_parameter`.
+    if find(&parse_extensions(&mut r)?, ext::CERT_WITH_EXTERN_PSK).is_some() {
+        return Err(Error::Alert(Alert::IllegalParameter));
+    }
     r.finish()
 }
 
@@ -333,5 +383,21 @@ impl MessageBuffer {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.buf.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// RFC 9973 section 5: the NewSessionTicket check of a connection that keeps no tickets refuses the extension too.
+    #[test]
+    fn a_new_session_ticket_with_the_external_psk_extension_is_illegal_parameter() {
+        let body = |typ: u8| [0, 0, 14, 16, 0, 0, 0, 0, 0, 0, 1, 0xaa, 0, 4, 0, typ, 0, 0];
+        assert_eq!(check_new_session_ticket(&body(5)), Ok(()));
+        assert_eq!(
+            check_new_session_ticket(&body(33)),
+            Err(Error::Alert(Alert::IllegalParameter))
+        );
     }
 }

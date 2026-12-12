@@ -98,8 +98,8 @@ The `result` line repeats `version`, `suite`, `group`, `signature_scheme`, `alpn
 ### Keys and passwords
 
 Nothing secret is ever given on the command line. `--key PATH` names a PEM **file** (PKCS#8, PKCS#1 or SEC1,
-**unencrypted**); there is no password, passphrase, token or PSK flag in any command, and a test enumerates every flag of every
-command to keep it so. An encrypted key (`ENCRYPTED PRIVATE KEY`, or a legacy `Proc-Type: 4,ENCRYPTED` block) is refused
+**unencrypted**); there is no password, passphrase, token or key-value flag in any command, and a test enumerates every flag of every
+command to keep it so (an external PSK is named by file, `--external-psk-file`, below). An encrypted key (`ENCRYPTED PRIVATE KEY`, or a legacy `Proc-Type: 4,ENCRYPTED` block) is refused
 with a usage error that does not print the file. Reading a password from a file, an environment variable or standard input
 would be the way to add decryption; it is **not built**: the decryption extra `pemkit-crypt` could be used by `tlskit-pki`
 without a crate cycle, but that is a new dependency edge awaiting the owner's decision (`docs/notes/packaging.md`).
@@ -114,6 +114,17 @@ mode 0600. `--keylog PATH` and `--session-file PATH` write secrets to the file y
 * `listen --cnsa2` needs an ML-DSA-87 `--key` and refuses `--min-version`, `--max-version`, `--suites`, `--groups` and `--request-client-cert` (a requested certificate is required: use `--require-client-cert`).
 
 ML-DSA keys are PKCS #8 PEM files (`seed`, `expandedKey` or both, RFC 9881), named by path, never given on the command line. Without the preset a client must list the schemes (`--sigalgs mldsa87`), and a listener with an ML-DSA key serves TLS 1.3 only. The `dtls` commands speak DTLS 1.2 only: they have no preset, and `dtls listen` refuses an ML-DSA key (DTLS 1.2 has no such scheme).
+
+## An external PSK beside certificates (RFC 9973)
+
+`connect --external-psk-file PATH` and `listen --external-psk-file PATH` use the key in `PATH` **together with**
+certificate authentication (`tls_cert_with_extern_psk`): the server still proves its certificate, and the PSK is mixed into
+the key schedule beside the ephemeral exchange. It is required on both: no handshake without it, TLS 1.3 only, and no
+ticket is issued or kept (`--session-file` is refused). The file has one line `IDENTITY HEXKEY [sha256|sha384]` (blank and
+`#` lines aside); the key is at least 16 octets, with `--cnsa2` at least 32 and SHA-384. Give the file the same protection
+as a private key. Make the key with a cryptographic generator, one per pair of peers, for example
+`openssl rand -hex 32`. The identity goes on the wire in clear. `listen` serves only the cipher suites of the key's hash.
+These commands are the only external-PSK options; there is no PSK-only mode in the tool.
 
 ## `listen` (alias `serve`) and `dtls listen`
 

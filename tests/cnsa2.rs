@@ -650,7 +650,30 @@ fn the_dtls13_presets_fail_closed() {
         assert!(!client.is_established() && !server.is_established());
         assert_eq!(run.server, Some(Error::Alert(Alert::InternalError)));
     };
-    refused(dtls_server().with_psks(ServerPsk::default()));
+    // PSKs that would replace the certificate, `psk_ke` and early data.
+    let external = |edit: fn(&mut ExternalPskConfig)| {
+        let mut x = ExternalPskConfig::new(Box::new(psk_store(&[9; 48])));
+        edit(&mut x);
+        ServerPsk {
+            external: Some(x),
+            ..ServerPsk::default()
+        }
+    };
+    refused(dtls_server().with_psks(external(|_| {})));
+    refused(dtls_server().with_psks(external(|x| x.psk_only = true)));
+    let mut ke = tickets(1);
+    ke.allow_psk_ke = true;
+    refused(dtls_server().with_psks(ServerPsk {
+        resumption: Some(ke),
+        ..ServerPsk::default()
+    }));
+    refused(dtls_server().with_psks(ServerPsk {
+        early_data: Some(EarlyDataPolicy::new(
+            100,
+            ReplayDefence::ClientHelloRecording(Box::new(Replays(ReplayState::new(1000, 8, 0)))),
+        )),
+        ..ServerPsk::default()
+    }));
     let mut optional = tlskit::cnsa2::client_auth_request();
     optional.mode = ClientAuthMode::Optional;
     refused(dtls_server().with_client_auth(optional, Box::new(Accept)));
@@ -721,10 +744,371 @@ fn the_dtls13_preset_server_aborts_a_client_hello_with_early_data() {
     assert_eq!(run.server, Some(Error::Alert(Alert::IllegalParameter)));
 }
 
-#[test]
-#[ignore = "not implemented: RFC 9973, certificates with an external PSK"]
-fn an_external_psk_beside_certificates_rfc_9973() {}
+// ---- an external PSK beside certificates (RFC 9973) ----------------------------------------------------------------
 
+fn psk_store(secret: &[u8]) -> MemoryPskStore {
+    let mut store = MemoryPskStore::new();
+    store.insert(ExternalPsk::new(b"gateway-7", secret, KdfHash::Sha384).unwrap());
+    store
+}
+
+fn beside_certificates(secret: &[u8]) -> ExternalPskConfig {
+    ExternalPskConfig::with_certificate(Box::new(psk_store(secret)))
+}
+
+fn preset_with_psk(secret: &[u8]) -> Config {
+    let mut p = Config::cnsa2();
+    p.server_name = Some("example.test".to_owned());
+    p.external_psks_with_certificate =
+        vec![ExternalPsk::new(b"gateway-7", secret, KdfHash::Sha384).unwrap()];
+    p.build().unwrap()
+}
+
+/// The presets with an external PSK: certificates both ways, ML-KEM-1024 with `psk_dhe_ke` alone, and the profile's
+/// terms for the PSK (draft section 9) held on both sides, over TLS 1.3 and DTLS 1.3.
 #[test]
-#[ignore = "not implemented: resumption in the CNSA 2.0 DTLS 1.3 presets"]
-fn a_dtls13_preset_session_resumes() {}
+fn an_external_psk_beside_certificates_rfc_9973() {
+    let mut client = Client::new(
+        preset_with_psk(&[9; 32]),
+        rng(1),
+        Check::new(SET, SERVER_SEED).0,
+    )
+    .unwrap();
+    client.set_client_credentials(vec![credential(SET, CLIENT_SEED)]);
+    let (judge, seen) = Check::new(SET, CLIENT_SEED);
+    let mut server = preset_server()
+        .require_client_certificate(Vec::new())
+        .into_server(&mut *rng(2))
+        .unwrap()
+        .with_client_authenticator(Box::new(judge))
+        .with_external_psks(beside_certificates(&[9; 32]));
+    let run = pump(&mut client, &mut server);
+    run.ok();
+    assert!(client.is_established() && server.handshake().is_connected());
+    assert!(client.external_psk_with_certificate());
+    assert!(server.handshake().external_psk_with_certificate());
+    assert!(!client.resumed() && !server.handshake().is_resumed());
+    assert_eq!(client.named_group(), Some(0x0202));
+    assert_eq!(client.signature_scheme(), Some(SignatureScheme::MLDSA87));
+    assert_eq!(seen.lock().unwrap().len(), 1, "the client certificate");
+    let (_, exts) = client_hello(&run.from_client);
+    assert_eq!(extension(&exts, 33), Some(&[][..]));
+    assert_eq!(extension(&exts, 45), Some(&[1, 1][..]), "psk_dhe_ke alone");
+    assert_eq!(exts.last().unwrap().0, 41);
+
+    // The client: a PSK below 256 bits or with SHA-256 is not a configuration.
+    for (secret, hash) in [(&[9; 31][..], KdfHash::Sha384), (&[9; 48], KdfHash::Sha256)] {
+        let mut p = Config::cnsa2();
+        p.server_name = Some("example.test".to_owned());
+        p.external_psks_with_certificate = vec![ExternalPsk::new(b"a", secret, hash).unwrap()];
+        assert!(matches!(
+            p.build(),
+            Err(tlskit::tls::ConfigError::ExternalPsk(_))
+        ));
+    }
+    // The server: it does not select a short one, which a lax client can offer.
+    let lax = |secret: &[u8]| {
+        let secret = secret.to_vec();
+        lists(|b| {
+            b.external_psks_with_certificate =
+                vec![ExternalPsk::new(b"gateway-7", &secret, KdfHash::Sha384).unwrap()];
+        })
+    };
+    for (secret, ok) in [(&[9; 32][..], true), (&[9; 31], false)] {
+        let mut client = Client::new(lax(secret), rng(1), Accept).unwrap();
+        let mut server = preset_server()
+            .into_server(&mut *rng(2))
+            .unwrap()
+            .with_external_psks(beside_certificates(secret));
+        let run = pump(&mut client, &mut server);
+        assert_eq!(client.is_established(), ok);
+        assert_eq!(
+            run.server,
+            (!ok).then_some(Error::Alert(Alert::UnknownPskIdentity))
+        );
+    }
+    // A preset server that requires the PSK takes no connection without it.
+    let mut client = preset_client();
+    let mut server = preset_server()
+        .into_server(&mut *rng(2))
+        .unwrap()
+        .with_external_psks(beside_certificates(&[9; 32]));
+    assert_eq!(
+        pump(&mut client, &mut server).server,
+        Some(Error::Alert(Alert::HandshakeFailure))
+    );
+
+    // DTLS 1.3.
+    let offer = |secret: &[u8]| PskOffer {
+        external: vec![ExternalPsk::new(b"gateway-7", secret, KdfHash::Sha384).unwrap()],
+        with_certificate: true,
+        ..PskOffer::default()
+    };
+    let start = |offer| {
+        let mut c = DtlsClientConfig::cnsa2();
+        c.server_name = Some("example.test".to_owned());
+        DtlsClient::new_cnsa2_with_psks(c, rng(31), Check::new(SET, SERVER_SEED).0, 0, offer)
+    };
+    let server_psk = |secret: &[u8]| ServerPsk {
+        external: Some(beside_certificates(secret)),
+        ..ServerPsk::default()
+    };
+    let mut client = start(offer(&[9; 32])).unwrap();
+    client.set_client_credentials(vec![credential(SET, CLIENT_SEED)]);
+    let (judge, seen) = Check::new(SET, CLIENT_SEED);
+    let mut server = dtls_server()
+        .with_psks(server_psk(&[9; 32]))
+        .with_client_auth(tlskit::cnsa2::client_auth_request(), Box::new(judge));
+    let run = drive(&mut client, &mut server, 0);
+    assert!(
+        client.is_established() && server.is_established(),
+        "{:?} {:?}",
+        run.client,
+        run.server
+    );
+    assert!(client.external_psk_with_certificate() && server.external_psk_with_certificate());
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    assert!(client.take_tickets().is_empty());
+
+    assert!(start(offer(&[9; 31])).is_err());
+    let mut alone = offer(&[9; 32]);
+    alone.with_certificate = false;
+    assert!(
+        start(alone).is_err(),
+        "an external PSK without certificates"
+    );
+    let mut client = dtls_client();
+    let mut server = dtls_server().with_psks(server_psk(&[9; 32]));
+    assert_eq!(
+        drive(&mut client, &mut server, 0).server,
+        Some(Error::Alert(Alert::HandshakeFailure))
+    );
+    // The preset server's own floor, against a client outside the preset.
+    let cc = DtlsClientConfig {
+        cipher_suites: vec![tlskit::tls13::CipherSuite(0x1302)],
+        groups: vec![tlskit::tls13::NamedGroup(0x0202)],
+        signature_algorithms: vec![0x0906],
+        ..DtlsClientConfig::default()
+    };
+    let mut client = DtlsClient::new_with_psks(cc, rng(3), Accept, 0, offer(&[9; 31])).unwrap();
+    let mut server = dtls_server().with_psks(server_psk(&[9; 31]));
+    assert_eq!(
+        drive(&mut client, &mut server, 0).server,
+        Some(Error::Alert(Alert::UnknownPskIdentity))
+    );
+}
+
+// ---- resumption over DTLS 1.3 --------------------------------------------------------------------------------------
+
+/// A connection that offers a ticket happens some seconds after the one that received it.
+const LATER: u64 = NOW + 10_000;
+
+fn dtls_resuming(offer: PskOffer) -> DtlsClient<Check> {
+    let now = if offer.ticket.is_some() { LATER } else { NOW };
+    let mut c = DtlsClientConfig::cnsa2();
+    c.server_name = Some("example.test".to_owned());
+    DtlsClient::new_cnsa2_with_psks(c, rng(31), Check::new(SET, SERVER_SEED).0, now, offer).unwrap()
+}
+
+fn offering(ticket: Option<tlskit::resume::Ticket13>) -> PskOffer {
+    PskOffer {
+        ticket,
+        request_tickets: true,
+        ..PskOffer::default()
+    }
+}
+
+fn dtls_ticket_server(key: u8) -> DtlsServer<MlDsaSigner> {
+    dtls_server().with_psks(ServerPsk {
+        resumption: Some(tickets(key)),
+        ..ServerPsk::default()
+    })
+}
+
+/// A server outside the preset with the profile's lists and tickets.
+fn dtls_plain_ticket_server(key: u8) -> DtlsServer<MlDsaSigner> {
+    let mut sc = DtlsServerConfig::new(chain(1), b"192.0.2.1:4433".to_vec(), [7; 32]);
+    sc.cipher_suites = vec![tlskit::tls13::CipherSuite(0x1302)];
+    sc.groups = vec![tlskit::tls13::NamedGroup(0x0202)];
+    DtlsServer::new(sc, rng(32), signer(SET, SERVER_SEED))
+        .unwrap()
+        .with_psks(ServerPsk {
+            resumption: Some(tickets(key)),
+            ..ServerPsk::default()
+        })
+}
+
+/// A client outside the preset with the profile's lists.
+fn dtls_lists_client(offer: PskOffer) -> DtlsClient<Accept> {
+    let now = if offer.ticket.is_some() { LATER } else { NOW };
+    let cc = DtlsClientConfig {
+        cipher_suites: vec![tlskit::tls13::CipherSuite(0x1302)],
+        groups: vec![tlskit::tls13::NamedGroup(0x0202)],
+        signature_algorithms: vec![0x0906],
+        server_name: Some("example.test".to_owned()),
+        ..DtlsClientConfig::default()
+    };
+    DtlsClient::new_with_psks(cc, rng(3), Accept, now, offer).unwrap()
+}
+
+/// Connects and returns (resumed, the first ticket).
+fn dtls_connect<A: tlskit::auth::Authenticator>(
+    mut client: DtlsClient<A>,
+    mut server: DtlsServer<MlDsaSigner>,
+    now: u64,
+) -> (bool, Option<tlskit::resume::Ticket13>) {
+    let run = drive_at(&mut client, &mut server, 0, now);
+    assert!(
+        client.is_established() && server.is_established(),
+        "{:?} {:?}",
+        run.client,
+        run.server
+    );
+    // The ticket follows the handshake.
+    drive_at(&mut client, &mut server, 0, run.now);
+    assert_eq!(client.psk_accepted(), server.psk_used());
+    (
+        client.psk_accepted(),
+        client.take_tickets().into_iter().next(),
+    )
+}
+
+/// A preset ticket stays with the transport it was received on: a DTLS preset client offers no ticket a TLS preset
+/// connection received, and the other way round.
+#[test]
+fn a_preset_ticket_stays_with_its_transport() {
+    // TLS to DTLS.
+    let (kept, handle) = store();
+    connect(preset_resuming(handle), preset_engine(1));
+    let over_tls = kept
+        .0
+        .lock()
+        .unwrap()
+        .take("example.test", NOW)
+        .expect("a ticket");
+    // The ClientHello spans datagrams: all of them are counted.
+    let hello = |offer| {
+        let mut c = dtls_resuming(offer);
+        std::iter::from_fn(|| c.transmit())
+            .map(|d| d.len())
+            .sum::<usize>()
+    };
+    assert_eq!(
+        hello(offering(Some(over_tls))),
+        hello(offering(None)),
+        "no pre_shared_key"
+    );
+    // DTLS to TLS.
+    let (_, over_dtls) = dtls_connect(dtls_resuming(offering(None)), dtls_ticket_server(1), NOW);
+    let (kept, handle) = store();
+    kept.0
+        .lock()
+        .unwrap()
+        .insert(over_dtls.expect("a ticket"), NOW);
+    // Read after it was received: an age below zero would drop it for another reason.
+    let mut client = Client::new_at(preset_resuming(handle), rng(1), Accept, LATER).unwrap();
+    let mut server = preset_engine(1);
+    server.set_time(LATER);
+    let run = pump(&mut client, &mut server);
+    run.ok();
+    assert!(extension(&client_hello(&run.from_client).1, 41).is_none());
+}
+
+/// The DTLS presets resume their own tickets with a fresh ML-KEM-1024 exchange, offer no ticket anything else received,
+/// open no ticket anything else sealed, and take neither early data nor `psk_ke`.
+#[test]
+fn a_dtls13_preset_session_resumes() {
+    let (resumed, ticket) = dtls_connect(dtls_resuming(offering(None)), dtls_ticket_server(1), NOW);
+    assert!(!resumed);
+    let ticket = ticket.expect("a ticket");
+    let mut client = dtls_resuming(offering(Some(ticket)));
+    let mut server = dtls_ticket_server(1);
+    let run = drive_at(&mut client, &mut server, 0, LATER);
+    assert!(
+        client.is_established() && server.is_established(),
+        "{run:?}"
+    );
+    assert!(client.psk_accepted() && server.psk_used());
+    assert!(!client.external_psk_with_certificate());
+    assert_eq!(client.cipher_suite().map(|s| s.0), Some(0x1302));
+    assert!(
+        run.octets(true) > 1568 && run.octets(false) > 1568,
+        "ML-KEM"
+    );
+
+    // A ticket a connection outside the preset received, although all it negotiated was in the profile: not offered.
+    let (_, plain) = dtls_connect(
+        dtls_lists_client(offering(None)),
+        dtls_plain_ticket_server(1),
+        NOW,
+    );
+    // The control: it resumes outside the preset.
+    let (resumed, again) = dtls_connect(
+        dtls_lists_client(offering(plain)),
+        dtls_plain_ticket_server(1),
+        LATER,
+    );
+    assert!(resumed);
+    let (resumed, _) = dtls_connect(
+        dtls_resuming(offering(again)),
+        dtls_plain_ticket_server(1),
+        LATER,
+    );
+    assert!(!resumed);
+    // Nor a ticket of a TLS preset connection.
+    let (s, handle) = store();
+    connect(preset_resuming(handle), preset_engine(1));
+    let tls_ticket =
+        s.0.lock()
+            .unwrap()
+            .take("example.test", NOW)
+            .expect("stored");
+    let (resumed, _) = dtls_connect(
+        dtls_resuming(offering(Some(tls_ticket))),
+        dtls_ticket_server(1),
+        LATER,
+    );
+    assert!(!resumed);
+
+    // A preset server opens no ticket another server sealed under its key.
+    let (_, plain) = dtls_connect(
+        dtls_lists_client(offering(None)),
+        dtls_plain_ticket_server(1),
+        NOW,
+    );
+    let (resumed, _) = dtls_connect(
+        dtls_lists_client(offering(plain)),
+        dtls_ticket_server(1),
+        LATER,
+    );
+    assert!(!resumed);
+    // One that requires a client certificate opens none of a preset server that did not.
+    let (_, anonymous) = dtls_connect(dtls_resuming(offering(None)), dtls_ticket_server(1), NOW);
+    let mut client = dtls_resuming(offering(anonymous));
+    client.set_client_credentials(vec![credential(SET, CLIENT_SEED)]);
+    let mut server = dtls_ticket_server(1)
+        .with_client_auth(tlskit::cnsa2::client_auth_request(), Box::new(Accept));
+    let run = drive_at(&mut client, &mut server, 0, LATER);
+    assert!(
+        client.is_established() && server.is_established(),
+        "{run:?}"
+    );
+    assert!(!server.psk_used());
+    assert_eq!(server.client_signature_scheme(), Some(0x0906));
+
+    // What the client refuses to offer.
+    for offer in [
+        PskOffer {
+            early_data: true,
+            ..PskOffer::default()
+        },
+        PskOffer {
+            allow_psk_ke: true,
+            ..PskOffer::default()
+        },
+    ] {
+        let mut c = DtlsClientConfig::cnsa2();
+        c.server_name = Some("example.test".to_owned());
+        assert!(DtlsClient::new_cnsa2_with_psks(c, rng(31), Accept, NOW, offer).is_err());
+    }
+}

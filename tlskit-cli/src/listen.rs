@@ -9,6 +9,7 @@ use tlskit::Result as TlsResult;
 use tlskit::auth::{
     Authenticator, ClientAuth, ClientAuthConfig, ServerAuth, SignatureScheme, Verdict,
 };
+use tlskit::resume::{ExternalPsk, KdfHash, MemoryPskStore};
 use tlskit::signer::{EcdsaSigner, MlDsaSigner, RsaPssSigner};
 use tlskit::tls::ServerTls13;
 use tlskit::tls12_msg::{CipherSuite as Suite12, NamedGroup as Group12};
@@ -18,7 +19,7 @@ use tlskit::tls13::{CipherSuite as Suite13, ExtraSecrets, NamedGroup as Group13}
 use tlskit::tls13_server::{
     Server as Server13, ServerConfig as Config13, ServerCredential, Signer as Signer13,
 };
-use tlskit::tls13_server_resume::{Resumption13, TicketKey, TicketLedger};
+use tlskit::tls13_server_resume::{ExternalPskConfig, Resumption13, TicketKey, TicketLedger};
 use tlskit_io::clock::MonotonicClock;
 use tlskit_io::engine::StreamEngine;
 use tlskit_io::random;
@@ -28,7 +29,10 @@ use tlskit_pki::key::PrivateKey;
 
 use crate::args::{Args, Flag, Spec};
 use crate::certs;
-use crate::common::{CNSA2_FLAG, cnsa2_excludes, csv, groups, suites, timeout_secs, version_range};
+use crate::common::{
+    CNSA2_FLAG, EXTERNAL_PSK_FLAG, cnsa2_excludes, csv, groups, load_external_psk, suites,
+    timeout_secs, version_range,
+};
 
 /// Groups TLS 1.2 cannot use: the RFC 7919 finite-field groups and the ML-KEM groups.
 fn is_tls13_only_group(g: u16) -> bool {
@@ -48,6 +52,7 @@ pub fn spec() -> Spec {
         positionals: &["PORT"],
         flags: vec![
             CNSA2_FLAG,
+            EXTERNAL_PSK_FLAG,
             Flag {
                 name: "cert",
                 value: Some("PEM"),
@@ -270,6 +275,8 @@ struct Setup {
     client_pins: Vec<crate::trust::Pin>,
     ocsp: Option<Vec<u8>>,
     cnsa2: bool,
+    /// `--external-psk-file`: required of every client, beside the certificate.
+    external_psk: Option<ExternalPsk>,
 }
 
 fn client_verifier(s: &Setup) -> (Box<dyn Authenticator + Send>, SeenClient) {
@@ -301,7 +308,19 @@ fn build_cnsa2(s: &Setup) -> Result<(Server13<Signer13Any>, SeenClient), String>
         .into_server(&mut random::OsRandom)
         .map_err(|e| format!("CNSA 2.0 server: {e:?}"))?
         .with_client_authenticator(verifier);
-    Ok((resumption13(server, s)?, seen))
+    Ok((external13(resumption13(server, s)?, s), seen))
+}
+
+/// The external PSK of `--external-psk-file`, required beside the certificate.
+fn external13(server: Server13<Signer13Any>, s: &Setup) -> Server13<Signer13Any> {
+    match &s.external_psk {
+        Some(psk) => {
+            let mut store = MemoryPskStore::new();
+            store.insert(psk.clone());
+            server.with_external_psks(ExternalPskConfig::with_certificate(Box::new(store)))
+        }
+        None => server,
+    }
 }
 
 fn resumption13(
@@ -344,6 +363,14 @@ fn build13(s: &Setup) -> Result<(Server13<Signer13Any>, SeenClient), String> {
     if !s.suites.is_empty() {
         cfg.cipher_suites = su;
     }
+    // A PSK works with the suites of its hash only, and the suite is chosen before the PSK.
+    if let Some(psk) = &s.external_psk {
+        cfg.cipher_suites
+            .retain(|c| (c.0 == 0x1302) == (psk.hash() == KdfHash::Sha384));
+        if cfg.cipher_suites.is_empty() {
+            return Err("--suites lists no suite with the hash of the external PSK".into());
+        }
+    }
     if !s.groups.is_empty() {
         cfg.groups = s.groups.iter().map(|g| Group13(*g)).collect();
     }
@@ -375,7 +402,7 @@ fn build13(s: &Setup) -> Result<(Server13<Signer13Any>, SeenClient), String> {
     let server = server
         .map_err(|e| format!("TLS 1.3 server: {e:?}"))?
         .with_client_authenticator(verifier);
-    Ok((resumption13(server, s)?, seen))
+    Ok((external13(resumption13(server, s)?, s), seen))
 }
 
 fn build12(s: &Setup) -> Result<(Server12, SeenClient), String> {
@@ -497,6 +524,19 @@ fn run_inner(args: &Args, out: &Out) -> Result<i32, (i32, String)> {
     }
     let (mut floor, ceiling) = version_range(args).map_err(usage)?;
     // ML-DSA signs TLS 1.3 only: without a version flag that narrows the range, with one it is a contradiction.
+    let external_psk = args
+        .value("external-psk-file")
+        .map(|p| load_external_psk(p, cnsa2))
+        .transpose()
+        .map_err(usage)?;
+    if external_psk.is_some() {
+        if ceiling < tlskit::tls::ProtocolVersion::Tls13
+            || (args.value("min-version").is_some() && floor < tlskit::tls::ProtocolVersion::Tls13)
+        {
+            return Err(usage("--external-psk-file serves TLS 1.3 only".into()));
+        }
+        floor = tlskit::tls::ProtocolVersion::Tls13;
+    }
     if cnsa2 || mldsa.is_some() {
         if ceiling < tlskit::tls::ProtocolVersion::Tls13
             || (args.value("min-version").is_some() && floor < tlskit::tls::ProtocolVersion::Tls13)
@@ -538,6 +578,7 @@ fn run_inner(args: &Args, out: &Out) -> Result<i32, (i32, String)> {
         c
     };
     let setup = Setup {
+        external_psk,
         cnsa2,
         ocsp,
         chain,
@@ -592,6 +633,11 @@ fn run_inner(args: &Args, out: &Out) -> Result<i32, (i32, String)> {
     out.always(&format!(
         "listening on {local}  (test peer, not hardened: lab use only)"
     ));
+    if setup.external_psk.is_some() {
+        out.info(
+            "  every client must use the external PSK together with the certificate (RFC 9973)",
+        );
+    }
     out.event(&Json::obj(vec![
         ("event", Json::str("listening")),
         ("address", Json::str(local.to_string())),

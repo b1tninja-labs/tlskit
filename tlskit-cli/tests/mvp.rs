@@ -297,10 +297,21 @@ fn all_specs() -> Vec<tlskit_cli::args::Spec> {
 
 #[test]
 fn no_command_takes_a_key_or_a_password_as_a_value() {
-    let mut keys = 0;
+    let (mut keys, mut psk_files) = (0, 0);
     for spec in all_specs() {
         for f in &spec.flags {
             let n = f.name;
+            // As `--key`: the value is a path, and the key is read from the file.
+            if n == "external-psk-file" {
+                assert_eq!(f.value, Some("PATH"), "{}: --{n} names a file", spec.name);
+                assert!(
+                    f.help.contains("never taken from the command line"),
+                    "{}",
+                    f.help
+                );
+                psk_files += 1;
+                continue;
+            }
             for bad in [
                 "password",
                 "passphrase",
@@ -320,6 +331,7 @@ fn no_command_takes_a_key_or_a_password_as_a_value() {
         }
     }
     assert_eq!(keys, 3, "connect, listen and dtls listen have --key");
+    assert_eq!(psk_files, 2, "connect and listen");
 }
 
 #[test]

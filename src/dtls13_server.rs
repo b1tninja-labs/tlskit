@@ -58,9 +58,9 @@ use crate::sha2::Sha256;
 use crate::tls::{GroupSecret, Random, draw, draw_group_secret};
 use crate::tls13::{CipherSuite, Ephemeral, NamedGroup};
 use crate::tls13_keys::certificate_verify_content;
-use crate::tls13_msg::{HELLO_RETRY_REQUEST_RANDOM, ext, find};
+use crate::tls13_msg::{HELLO_RETRY_REQUEST_RANDOM, client_cert_with_extern_psk, ext, find};
 pub use crate::tls13_server::Signer;
-use crate::tls13_server_resume::{Accepted, parse_modes};
+use crate::tls13_server_resume::{Accepted, CertificatePsk, parse_modes};
 use crate::wire::Writer;
 
 /// The smallest `pmtu` the engines accept.
@@ -188,8 +188,8 @@ impl Config {
 }
 
 /// The settings of a CNSA 2.0 DTLS 1.3 server (see [`crate::cnsa2`]), made by [`Config::cnsa2`] and used with
-/// [`Server::new_cnsa2`]. The version, cipher suite, group, signature scheme and the absence of PSKs and early data are
-/// fixed.
+/// [`Server::new_cnsa2`]. The version, cipher suite, group, signature scheme and the absence of early data are fixed;
+/// see [`Server::with_psks`] for the PSKs it takes.
 #[derive(Clone)]
 #[non_exhaustive]
 pub struct Cnsa2Config {
@@ -285,6 +285,8 @@ pub struct Server<S: Signer> {
     client_scheme: Option<u16>,
     client_hs: Option<crate::tls13_keys::Secret>,
     psk_external: bool,
+    /// The handshake took up `tls_cert_with_extern_psk` (RFC 9973).
+    cert_with_psk: bool,
     /// A later call asked a CNSA 2.0 server for something the profile forbids.
     refused: bool,
 }
@@ -365,11 +367,13 @@ impl<S: Signer> Server<S> {
             client_scheme: None,
             client_hs: None,
             psk_external: false,
+            cert_with_psk: false,
             refused: false,
         })
     }
 
-    /// A CNSA 2.0 server (see [`crate::cnsa2`]). On it [`Server::with_psks`], and [`Server::with_client_auth`] with a
+    /// A CNSA 2.0 server (see [`crate::cnsa2`]). On it [`Server::with_psks`] with anything that weakens the profile,
+    /// and [`Server::with_client_auth`] with a
     /// request that is not [`crate::cnsa2::client_auth_request`]'s (optional, or another scheme), make the next
     /// datagram fail.
     ///
@@ -564,10 +568,19 @@ impl<S: Signer> Server<S> {
     /// Serves PSK handshakes, resumption from the tickets it issues, and (only when `psk.early_data` is set) early
     /// data (RFC 9147 sections 5.1, 5.6 and 6.1 with RFC 9846 sections 4.3.9 to 4.3.11, 4.7.1 and 8). Without this a
     /// `pre_shared_key` is ignored and no `NewSessionTicket` is sent.
+    ///
+    /// On a CNSA 2.0 server (see [`crate::cnsa2`]) only resumption without `psk_ke` and external PSKs used beside
+    /// certificates are taken: early data, `psk_ke` or PSKs that would replace the certificate make the first datagram
+    /// fail, and the tickets are sealed under contexts no other server opens.
     #[must_use]
     pub fn with_psks(mut self, psk: ServerPsk) -> Self {
-        if self.conn.cnsa2 {
-            // A CNSA 2.0 DTLS server accepts no PSK and no early data (see `crate::cnsa2`).
+        let weakens = psk.early_data.is_some()
+            || psk.resumption.as_ref().is_some_and(|r| r.allow_psk_ke)
+            || psk
+                .external
+                .as_ref()
+                .is_some_and(|x| x.certificate == CertificatePsk::Off);
+        if self.conn.cnsa2 && weakens {
             self.refused = true;
         } else {
             self.psk = Some(psk);
@@ -575,7 +588,15 @@ impl<S: Signer> Server<S> {
         self
     }
 
-    /// True when the handshake used a PSK (a resumption or an external key) and so no certificate.
+    /// True when the handshake took up `tls_cert_with_extern_psk` (RFC 9973): the external PSK is in the key schedule
+    /// and the server authenticated with its certificate.
+    #[must_use]
+    pub const fn external_psk_with_certificate(&self) -> bool {
+        self.cert_with_psk
+    }
+
+    /// True when the handshake used a PSK: a resumption or an external key, and then no certificate, unless
+    /// [`Server::external_psk_with_certificate`].
     #[must_use]
     pub const fn psk_used(&self) -> bool {
         self.psk_used
@@ -739,6 +760,17 @@ impl<S: Signer> Server<S> {
 
     /// The stateless phase: epoch-0 ClientHello fragments only.
     fn start(&mut self, now: u64, datagram: &[u8]) -> Result<()> {
+        // A preset server's tickets are its own, and those of a server that requires a client certificate apart. Bound
+        // here, when every builder call is made.
+        if self.conn.cnsa2 {
+            let required = self
+                .client_auth
+                .as_ref()
+                .is_some_and(|a| !a.config.post_handshake_only);
+            if let Some(r) = self.psk.as_mut().and_then(|p| p.resumption.as_mut()) {
+                r.bind_cnsa2(required);
+            }
+        }
         self.start_bytes = self.start_bytes.saturating_add(datagram.len() as u64);
         for rec in split_datagram(datagram, 0) {
             let Ok(Record13::Plaintext(p)) = rec else {
@@ -950,6 +982,7 @@ impl<S: Signer> Server<S> {
                     (group != 0).then_some(group),
                     Some(&cookie),
                     None,
+                    false,
                     None,
                     false,
                 )?;
@@ -987,6 +1020,7 @@ impl<S: Signer> Server<S> {
             (group != 0).then_some(group),
             Some(cookie),
             None,
+            false,
             None,
             false,
         )?;
@@ -1015,10 +1049,12 @@ impl<S: Signer> Server<S> {
         alg: crate::tls13_keys::HashAlg,
         dhe_ok: bool,
     ) -> Result<Option<Accepted>> {
+        let min = self.min_certificate_psk();
         let Some(p) = self.psk.as_mut() else {
             return Ok(None);
         };
         p.set_time(now);
+        let offered_certificate = client_cert_with_extern_psk(&view.extensions)?;
         p.accept(&AcceptInput {
             raw: ch,
             extensions: &view.extensions,
@@ -1026,7 +1062,19 @@ impl<S: Signer> Server<S> {
             prefix: &[],
             dhe_ok,
             commit: false,
+            offered_certificate,
+            min_certificate_psk: min,
         })
+    }
+
+    /// The shortest external PSK taken beside a certificate (RFC 9973 section 7; the CNSA 2.0 profile asks for 256
+    /// bits).
+    const fn min_certificate_psk(&self) -> usize {
+        if self.conn.cnsa2 {
+            crate::cnsa2::MIN_EXTERNAL_PSK_LEN
+        } else {
+            crate::resume::MIN_CERTIFICATE_PSK_LEN
+        }
     }
 
     /// The ClientHello is accepted: the server's first flight.
@@ -1041,6 +1089,8 @@ impl<S: Signer> Server<S> {
         prefix: &[u8],
     ) -> Result<()> {
         let alg = alg_of(choice.suite);
+        let offered_certificate = client_cert_with_extern_psk(&view.extensions)?;
+        let min = self.min_certificate_psk();
         let accepted = match self.psk.as_mut() {
             Some(p) => {
                 p.set_time(now);
@@ -1051,10 +1101,24 @@ impl<S: Signer> Server<S> {
                     prefix,
                     dhe_ok: choice.share.is_some(),
                     commit: true,
+                    offered_certificate,
+                    min_certificate_psk: min,
                 })?
             }
             None => None,
         };
+        // A required external PSK beside the certificate: no connection without one.
+        if accepted.is_none()
+            && self
+                .psk
+                .as_ref()
+                .is_some_and(|p| p.certificate_psk() == CertificatePsk::Required)
+        {
+            return Err(Error::Alert(Alert::UnknownPskIdentity));
+        }
+        let cert_with_psk = accepted.as_ref().is_some_and(|a| a.with_certificate);
+        // A Certificate follows unless a PSK stands in for it.
+        let by_certificate = accepted.is_none() || cert_with_psk;
         self.psk_modes =
             find(&view.extensions, ext::PSK_KEY_EXCHANGE_MODES).and_then(|m| parse_modes(m).ok());
         // RFC 9146 section 3: answer a connection_id the client offered with this server's own.
@@ -1132,6 +1196,7 @@ impl<S: Signer> Server<S> {
             None,
             None,
             accepted.as_ref().map(|a| a.index),
+            cert_with_psk,
             cid.as_ref().map(|(own, _)| own.as_slice()),
             rrc,
         )?;
@@ -1177,7 +1242,8 @@ impl<S: Signer> Server<S> {
         push(&mut self.transcript, HT_ENCRYPTED_EXTENSIONS, ee.into_vec())?;
         // A PSK handshake has no Certificate, CertificateVerify or CertificateRequest (RFC 9846 appendix F.1 and
         // section 4.4.2 paragraph 6); a client certificate is asked for here unless the caller asked later.
-        let ask = accepted.is_none()
+        // RFC 9973 section 5.2: with a certificate beside an external PSK all three are sent as usual.
+        let ask = by_certificate
             && self
                 .client_auth
                 .as_ref()
@@ -1189,7 +1255,7 @@ impl<S: Signer> Server<S> {
             };
             push(&mut self.transcript, HT_CERTIFICATE_REQUEST, cr)?;
         }
-        if accepted.is_none() {
+        if by_certificate {
             push(
                 &mut self.transcript,
                 HT_CERTIFICATE,
@@ -1230,9 +1296,12 @@ impl<S: Signer> Server<S> {
         self.group = key_share.is_some().then_some(NamedGroup(choice.group));
         self.alpn.clone_from(&choice.alpn);
         self.psk_used = accepted.is_some();
-        self.psk_external = accepted
-            .as_ref()
-            .is_some_and(|a| a.kind == crate::resume::PskKind::External);
+        self.cert_with_psk = cert_with_psk;
+        // An external PSK standing alone, which no certificate authentication may follow.
+        self.psk_external = !cert_with_psk
+            && accepted
+                .as_ref()
+                .is_some_and(|a| a.kind == crate::resume::PskKind::External);
         self.client_hs = Some(c_hs);
         self.schedule = Some(sched);
         self.st = if ask {

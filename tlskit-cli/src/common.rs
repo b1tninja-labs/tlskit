@@ -4,6 +4,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use tlskit::record::RecordVersionPolicy;
+use tlskit::resume::{ExternalPsk, KdfHash};
 use tlskit::tls::{Config, ConfigError, ExtendedMainSecret, ProtocolVersion, SessionStoreHandle};
 use tlskit_io::DriveError;
 
@@ -118,6 +119,70 @@ pub const CNSA2_FLAG: Flag = Flag {
     value: None,
     help: "the CNSA 2.0 profile (draft-becker-cnsa2-tls-profile, a work in progress): TLS 1.3, TLS_AES_256_GCM_SHA384, MLKEM1024 and mldsa87 only, ML-DSA-87 keys, no early data; excludes the flags that would change any of that. The certificate chain and revocation status are NOT checked against the profile",
 };
+
+/// The help of `--external-psk-file`.
+pub const EXTERNAL_PSK_FLAG: Flag = Flag {
+    name: "external-psk-file",
+    value: Some("PATH"),
+    help: "use the external PSK in PATH together with certificates (RFC 9973, TLS 1.3 only), required: no handshake without it. The file has one line `IDENTITY HEXKEY [sha256|sha384]`, blank and `#` lines aside (default sha256, with --cnsa2 sha384); the key is at least 16 octets (32 with --cnsa2) and is never taken from the command line",
+};
+
+/// Reads the file of `--external-psk-file`.
+///
+/// # Errors
+///
+/// A file that cannot be read or is not one PSK line; a key that is not hex or is too short; under `cnsa2` another hash
+/// than SHA-384. The message never carries the key.
+pub fn load_external_psk(path: &str, cnsa2: bool) -> Result<ExternalPsk, String> {
+    let bad = |why: &str| format!("--external-psk-file {path}: {why}");
+    let text = std::fs::read_to_string(path).map_err(|e| bad(&e.to_string()))?;
+    let mut lines = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'));
+    let (Some(line), None) = (lines.next(), lines.next()) else {
+        return Err(bad(
+            "expected exactly one line `IDENTITY HEXKEY [sha256|sha384]`",
+        ));
+    };
+    let fields: Vec<&str> = line.split_whitespace().collect();
+    let (identity, hex, hash) = match fields.as_slice() {
+        [i, k] => (*i, *k, None),
+        [i, k, h] => (*i, *k, Some(*h)),
+        _ => return Err(bad("expected `IDENTITY HEXKEY [sha256|sha384]`")),
+    };
+    let hash = match hash {
+        None if cnsa2 => KdfHash::Sha384,
+        None => KdfHash::Sha256,
+        Some("sha256") => KdfHash::Sha256,
+        Some("sha384") => KdfHash::Sha384,
+        Some(_) => return Err(bad("the hash is sha256 or sha384")),
+    };
+    if cnsa2 && hash != KdfHash::Sha384 {
+        return Err(bad("--cnsa2 needs a sha384 key"));
+    }
+    let digit = |b: u8| (b as char).to_digit(16);
+    let key: Option<Vec<u8>> = if hex.len() % 2 == 0 {
+        hex.as_bytes()
+            .chunks(2)
+            .map(|p| Some((digit(p[0])? * 16 + digit(p[1])?) as u8))
+            .collect()
+    } else {
+        None
+    };
+    let Some(key) = key else {
+        return Err(bad("the key is not an even number of hex digits"));
+    };
+    let least = if cnsa2 {
+        tlskit::cnsa2::MIN_EXTERNAL_PSK_LEN
+    } else {
+        16
+    };
+    if key.len() < least {
+        return Err(bad(&format!("the key is at least {least} octets")));
+    }
+    ExternalPsk::new(identity.as_bytes(), &key, hash).map_err(|_| bad("unusable identity or key"))
+}
 
 /// Refuses the flags that `--cnsa2` fixes or that would weaken it.
 ///
@@ -403,6 +468,8 @@ pub struct ClientSettings {
     /// `--cnsa2`: the preset of [`tlskit::tls::Config::cnsa2`]; the version, suite, group and scheme settings above are
     /// then not used.
     pub cnsa2: bool,
+    /// `--external-psk-file`: used together with certificates (RFC 9973).
+    pub external_psk: Option<ExternalPsk>,
 }
 
 impl ClientSettings {
@@ -429,7 +496,19 @@ impl ClientSettings {
                 ceiling = ProtocolVersion::Tls12;
             }
         }
+        let external_psk = args
+            .value("external-psk-file")
+            .map(|p| load_external_psk(p, args.flag("cnsa2")))
+            .transpose()?;
+        // RFC 9973 is TLS 1.3 only: the range narrows unless the user chose one.
+        if external_psk.is_some()
+            && args.value("min-version").is_none()
+            && args.value("legacy-tls").is_none()
+        {
+            floor = ProtocolVersion::Tls13;
+        }
         Ok(Self {
+            external_psk,
             server_name: args.value("sni").unwrap_or(host).to_owned(),
             alpn: args
                 .value("alpn")
@@ -478,6 +557,7 @@ impl ClientSettings {
             p.record_version_policy = self.record_versions;
             p.post_handshake_auth = self.post_handshake_auth;
             p.request_certificate_status = self.ocsp;
+            p.external_psks_with_certificate = self.external_psk.iter().cloned().collect();
             return p
                 .build()
                 .map_err(|e| format!("the offer is not valid: {e}"));
@@ -518,6 +598,7 @@ impl ClientSettings {
         b.post_handshake_auth = self.post_handshake_auth;
         b.fallback_scsv = self.fallback_scsv;
         b.request_certificate_status = self.ocsp;
+        b.external_psks_with_certificate = self.external_psk.iter().cloned().collect();
         b.build().map_err(|e: ConfigError| match e {
             ConfigError::NoSuiteForVersion(v) => format!(
                 "no cipher suite for {v:?} in --suites: add one, or narrow --min-version/--max-version"

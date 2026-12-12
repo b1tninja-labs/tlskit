@@ -100,8 +100,8 @@ use crate::tls13_msg::{
     parse_extensions, split,
 };
 use crate::tls13_server_resume::{
-    Accepted, EarlyDataPolicy, EarlyOffer, ExternalPskConfig, ReplayDefence, ReplayQuery,
-    Resumption13, parse_modes,
+    Accepted, CertificatePsk, EarlyDataPolicy, EarlyOffer, ExternalPskConfig, ReplayDefence,
+    ReplayQuery, Resumption13, parse_modes,
 };
 use crate::wire::{Reader, Writer};
 use crate::{p256, p384, x25519};
@@ -719,6 +719,8 @@ struct Hello {
     server_name: Option<String>,
     alpn: Vec<Vec<u8>>,
     early_data: bool,
+    /// `tls_cert_with_extern_psk` (RFC 9973), with its companion rules checked.
+    cert_with_psk: bool,
     cookie: Option<Vec<u8>>,
 }
 
@@ -938,6 +940,7 @@ fn parse_hello(body: &[u8]) -> Result<Hello> {
     if find(&exts, ext::POST_HANDSHAKE_AUTH).is_some_and(|d| !d.is_empty()) {
         return Err(Error::Invalid("post_handshake_auth"));
     }
+    let cert_with_psk = crate::tls13_msg::client_cert_with_extern_psk(&exts)?;
     let early_data = match find(&exts, ext::EARLY_DATA) {
         None => false,
         Some([]) => true,
@@ -975,6 +978,7 @@ fn parse_hello(body: &[u8]) -> Result<Hello> {
         server_name,
         alpn,
         early_data,
+        cert_with_psk,
         cookie,
     })
 }
@@ -1096,6 +1100,8 @@ pub struct ServerHandshake<S: Signer> {
     /// A CNSA 2.0 preset server, and whether a later call asked it for something the profile forbids.
     cnsa2: bool,
     refused: bool,
+    /// The handshake took up `tls_cert_with_extern_psk` (RFC 9973).
+    cert_with_psk: bool,
 }
 
 /// How many post-handshake CertificateRequests may be unanswered at once.
@@ -1257,6 +1263,7 @@ impl<S: Signer> ServerHandshake<S> {
             now_ms: 0,
             cnsa2: false,
             refused: false,
+            cert_with_psk: false,
             psk_kind: None,
             early_accepted: false,
             early_limit: 0,
@@ -1320,7 +1327,9 @@ impl<S: Signer> ServerHandshake<S> {
             return Err(Error::Invalid("client authentication is not configured"));
         }
         // 4.4.2: a server authenticating with an external PSK MUST NOT request post-handshake authentication either.
-        if self.psk_kind == Some(PskKind::External) {
+        // An external PSK alone is never followed by certificate authentication (RFC 9846 appendix F.1); RFC 9973
+        // section 5.2 lifts that for one used beside certificates.
+        if self.psk_kind == Some(PskKind::External) && !self.cert_with_psk {
             return Err(Error::Invalid(
                 "an external PSK is not combined with certificate authentication",
             ));
@@ -1432,6 +1441,7 @@ impl<S: Signer> ServerHandshake<S> {
         if c.context != context {
             return Err(alert(Alert::IllegalParameter));
         }
+        crate::tls13_msg::refuse_cert_with_extern_psk(&c.entries)?;
         // 4.5.1: extensions in the client's Certificate must correspond to ones of the CertificateRequest, which
         // carries no `status_request`: any entry extension is unsolicited.
         if c.entries.iter().any(|(_, exts)| !exts.is_empty()) {
@@ -1633,8 +1643,9 @@ impl<S: Signer> ServerHandshake<S> {
     /// possible. Without this call an external identity is just an unknown identity.
     #[must_use]
     pub fn with_external_psks(mut self, external: ExternalPskConfig) -> Self {
-        if self.cnsa2 {
-            // No external PSK on a CNSA 2.0 preset server (see `crate::cnsa2`): the first input fails.
+        if self.cnsa2 && external.certificate == CertificatePsk::Off {
+            // A CNSA 2.0 preset server takes external PSKs only beside certificates (see `crate::cnsa2`): else the
+            // first input fails.
             self.refused = true;
         } else {
             self.external = Some(external);
@@ -1689,6 +1700,13 @@ impl<S: Signer> ServerHandshake<S> {
         self.psk_kind
     }
 
+    /// True when the handshake took up `tls_cert_with_extern_psk` (RFC 9973): the external PSK is in the key schedule
+    /// and the server authenticated with its certificate.
+    #[must_use]
+    pub const fn external_psk_with_certificate(&self) -> bool {
+        self.cert_with_psk
+    }
+
     /// True when the server accepted early data: the client's 0-RTT records are read under the early keys until its
     /// `EndOfEarlyData`.
     #[must_use]
@@ -1736,7 +1754,31 @@ impl<S: Signer> ServerHandshake<S> {
 
     /// A PSK that can be selected: the secret, its kind, what it allows for 0-RTT, and the key exchange modes this
     /// server accepts with it.
-    fn candidate(&mut self, identity: &[u8], obfuscated: u32, hash: KdfHash) -> Option<Candidate> {
+    /// How the external PSKs are used with certificates.
+    fn certificate_psk(&self) -> CertificatePsk {
+        self.external
+            .as_ref()
+            .map_or(CertificatePsk::Off, |x| x.certificate)
+    }
+
+    /// The shortest external PSK taken beside a certificate (RFC 9973 section 7; the CNSA 2.0 profile asks for 256
+    /// bits).
+    const fn min_certificate_psk(&self) -> usize {
+        if self.cnsa2 {
+            crate::cnsa2::MIN_EXTERNAL_PSK_LEN
+        } else {
+            crate::resume::MIN_CERTIFICATE_PSK_LEN
+        }
+    }
+
+    /// `offered` says whether the ClientHello carries `tls_cert_with_extern_psk`.
+    fn candidate(
+        &mut self,
+        identity: &[u8],
+        obfuscated: u32,
+        hash: KdfHash,
+        offered: bool,
+    ) -> Option<Candidate> {
         if let Some(r) = &self.resume {
             if let Some(o) = r.open(identity, obfuscated, hash) {
                 return Some(Candidate {
@@ -1749,8 +1791,17 @@ impl<S: Signer> ServerHandshake<S> {
                 });
             }
         }
+        let min = self.min_certificate_psk();
         let x = self.external.as_mut()?;
+        let beside_certificate = x.certificate != CertificatePsk::Off;
+        // PSKs for use beside certificates are never used without one (fail closed).
+        if beside_certificate && !offered {
+            return None;
+        }
         let p = x.store.lookup(identity)?;
+        if beside_certificate && p.secret().len() < min {
+            return None;
+        }
         // A PSK is bound to one hash and the cipher suite is chosen already (4.3.11): another hash is not selectable.
         if p.hash() != hash {
             return None;
@@ -1764,8 +1815,8 @@ impl<S: Signer> ServerHandshake<S> {
                 max: e.max_early_data_size,
             }),
             age: None,
-            ke: x.psk_ke,
-            dhe: x.psk_dhe_ke,
+            ke: x.psk_ke && !beside_certificate,
+            dhe: x.psk_dhe_ke || beside_certificate,
         })
     }
 
@@ -1786,6 +1837,10 @@ impl<S: Signer> ServerHandshake<S> {
         after_retry: bool,
         dhe_ok: bool,
     ) -> Result<Option<Accepted>> {
+        if self.certificate_psk() == CertificatePsk::Required && !h.cert_with_psk {
+            return Err(alert(Alert::HandshakeFailure));
+        }
+        let with_certificate = h.cert_with_psk && self.certificate_psk() != CertificatePsk::Off;
         // Without resumption or external PSK settings the offer is ignored, unparsed (a full handshake follows).
         if self.resume.is_none() && self.external.is_none() {
             return Ok(None);
@@ -1819,8 +1874,19 @@ impl<S: Signer> ServerHandshake<S> {
             .len()
             .checked_sub(offer.len() - offered.binders_offset)
             .ok_or(Error::Alert(Alert::DecodeError))?;
+        // RFC 9973 section 5.1: every PSK beside the extension is external; a ticket of ours among them aborts.
+        if h.cert_with_psk
+            && self.resume.as_ref().is_some_and(|r| {
+                offered
+                    .identities
+                    .iter()
+                    .any(|(id, _)| r.is_own_ticket(false, id))
+            })
+        {
+            return Err(alert(Alert::IllegalParameter));
+        }
         for (i, (identity, obfuscated)) in offered.identities.iter().enumerate() {
-            let Some(c) = self.candidate(identity, *obfuscated, hash) else {
+            let Some(c) = self.candidate(identity, *obfuscated, hash, h.cert_with_psk) else {
                 continue;
             };
             let dhe = dhe_ok && client_dhe && c.dhe;
@@ -1829,22 +1895,29 @@ impl<S: Signer> ServerHandshake<S> {
                 continue;
             }
             let binder = &offered.binders[i];
-            match hash {
+            let verified = match hash {
                 KdfHash::Sha256 => verify_psk_binder_for::<Sha256>(
                     c.kind,
                     c.psk.as_bytes(),
                     &prefix,
                     &raw[..cut],
                     binder,
-                )?,
+                ),
                 KdfHash::Sha384 => verify_psk_binder_for::<Sha384>(
                     c.kind,
                     c.psk.as_bytes(),
                     &prefix,
                     &raw[..cut],
                     binder,
-                )?,
-            }
+                ),
+            };
+            // RFC 9973 section 5.1 asks for `illegal_parameter` where RFC 9846 leaves `decrypt_error`.
+            verified.map_err(|e| match e {
+                Error::Alert(Alert::DecryptError) if with_certificate => {
+                    alert(Alert::IllegalParameter)
+                }
+                e => e,
+            })?;
             // The check in `open` and this spend are two steps; the spend is the one that decides, so a ticket
             // presented on two connections at once resumes on only one of them (8.1).
             if c.kind == PskKind::Resumption
@@ -1854,6 +1927,7 @@ impl<S: Signer> ServerHandshake<S> {
             }
             let index = u16::try_from(i).map_err(|_| Error::Alert(Alert::IllegalParameter))?;
             return Ok(Some(Accepted {
+                with_certificate: with_certificate && c.kind == PskKind::External,
                 index,
                 psk: c.psk,
                 kind: c.kind,
@@ -2482,6 +2556,8 @@ impl<S: Signer> ServerHandshake<S> {
         };
         if psk.is_none() {
             self.require_psk_free_handshake()?;
+        }
+        if psk.as_ref().is_none_or(|p| p.with_certificate) {
             self.require_signature_algorithms(&h)?;
         }
         self.send_server_hello(th, &h, suite, alg, group, psk)?;
@@ -2491,16 +2567,25 @@ impl<S: Signer> ServerHandshake<S> {
 
     /// The alert for a ClientHello that offered no PSK this server accepts and gave no other way to go on.
     fn no_psk_alert(&self) -> Error {
-        alert(if self.external.as_ref().is_some_and(|x| x.psk_only) {
+        alert(if self.needs_psk() {
             Alert::UnknownPskIdentity
         } else {
             Alert::HandshakeFailure
         })
     }
 
+    /// No connection without a PSK: PSK only, or a certificate with a required external PSK.
+    fn needs_psk(&self) -> bool {
+        self.external.as_ref().is_some_and(|x| match x.certificate {
+            CertificatePsk::Off => x.psk_only,
+            CertificatePsk::Preferred => false,
+            CertificatePsk::Required => true,
+        })
+    }
+
     /// A server configured to use PSKs only refuses a handshake with a certificate (4.3.11, 6.2: `unknown_psk_identity`).
     fn require_psk_free_handshake(&self) -> Result<()> {
-        if self.external.as_ref().is_some_and(|x| x.psk_only) {
+        if self.needs_psk() {
             return Err(alert(Alert::UnknownPskIdentity));
         }
         Ok(())
@@ -2668,6 +2753,8 @@ impl<S: Signer> ServerHandshake<S> {
                 return Err(self.no_psk_alert());
             }
             self.require_psk_free_handshake()?;
+        }
+        if psk.as_ref().is_none_or(|p| p.with_certificate) {
             self.require_signature_algorithms(&h)?;
         }
         self.send_server_hello(th, &h, suite, alg, group, psk)?;
@@ -2738,6 +2825,11 @@ impl<S: Signer> ServerHandshake<S> {
                 w.u16(p.index);
                 Ok(())
             })?;
+            if p.with_certificate {
+                // RFC 9973 section 4.
+                exts.u16(ext::CERT_WITH_EXTERN_PSK);
+                exts.vec16(|_| Ok(()))?;
+            }
         }
         exts.u16(ext::SUPPORTED_VERSIONS);
         exts.vec16(|w| {
@@ -2755,7 +2847,9 @@ impl<S: Signer> ServerHandshake<S> {
             &[],
             psk.as_ref().map_or(zeros.as_bytes(), |p| p.psk.as_bytes()),
         );
-        self.resumed = psk.is_some();
+        self.cert_with_psk = psk.as_ref().is_some_and(|p| p.with_certificate);
+        // `resumed` is "no Certificate": not so for a certificate beside an external PSK.
+        self.resumed = psk.is_some() && !self.cert_with_psk;
         self.psk_kind = psk.as_ref().map(|p| p.kind);
         drop(psk);
         let early_keys = if early_on {
@@ -3111,6 +3205,8 @@ impl<S: Signer> ServerHandshake<S> {
             (Some((ke, dhe)), Some(r)) => dhe || (ke && r.allow_psk_ke),
             _ => false,
         };
+        // A server that requires the external PSK beside the certificate could not take a ticket back: it sends none.
+        let wants = wants && self.certificate_psk() != CertificatePsk::Required;
         // 0-RTT is announced only by a server that can defend it (8): a policy, and a defence that works with tickets.
         let early_max = self.early_policy.as_ref().and_then(|p| {
             let works = match &p.replay {

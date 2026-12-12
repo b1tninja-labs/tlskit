@@ -19,8 +19,9 @@ use tlskit_io::tcp::TcpDriver;
 
 use crate::args::{Args, Flag, Spec};
 use crate::common::{
-    CNSA2_FLAG, ClientSettings, Failure, chain_json, classify, client_flags, cnsa2_excludes,
-    now_unix_ms, result_json, split_host_port, timeout_secs, trust_flags, trust_mode,
+    CNSA2_FLAG, ClientSettings, EXTERNAL_PSK_FLAG, Failure, chain_json, classify, client_flags,
+    cnsa2_excludes, now_unix_ms, result_json, split_host_port, timeout_secs, trust_flags,
+    trust_mode,
 };
 use crate::json::Json;
 use crate::keylog::{self, Tls13Secrets};
@@ -35,6 +36,7 @@ pub fn spec() -> Spec {
     let mut flags = client_flags();
     flags.extend(trust_flags());
     flags.push(CNSA2_FLAG);
+    flags.push(EXTERNAL_PSK_FLAG);
     flags.extend([
         Flag { name: "send", value: Some("TEXT"), help: "send TEXT after the handshake (default: pipe stdin when it is not a terminal)" },
         Flag { name: "send-file", value: Some("PATH"), help: "send the contents of a file after the handshake" },
@@ -70,6 +72,8 @@ pub trait View: StreamEngine {
     fn alpn(&self) -> Option<Vec<u8>>;
     /// Whether the handshake resumed a session.
     fn resumed(&self) -> bool;
+    /// Whether an external PSK went beside the certificate (RFC 9973).
+    fn external_psk(&self) -> bool;
     /// The key-log lines for this connection.
     fn key_log(&self, random: &[u8; 32]) -> Vec<String>;
     /// The scheme of the client's `CertificateVerify`, when a client certificate was sent.
@@ -107,6 +111,9 @@ impl<A: Authenticator> View for tls::Client<A> {
     }
     fn resumed(&self) -> bool {
         tls::Client::resumed(self)
+    }
+    fn external_psk(&self) -> bool {
+        self.external_psk_with_certificate()
     }
     fn client_scheme(&self) -> Option<u16> {
         self.client_signature_scheme().map(|s| s.0)
@@ -238,6 +245,11 @@ fn run_inner(args: &Args, out: &Out, extra: &mut Vec<(&'static str, Json)>) -> R
     );
     if args.value("send").is_some() && args.value("send-file").is_some() {
         return Err(Failure::usage("--send and --send-file exclude each other"));
+    }
+    if settings.external_psk.is_some() && args.value("session-file").is_some() {
+        return Err(Failure::usage(
+            "--external-psk-file and --session-file exclude each other (RFC 9973 section 5.1: no resumption PSK beside it)",
+        ));
     }
     // Validate the offer before touching the network.
     let sni = settings
@@ -616,6 +628,12 @@ fn report<E: View>(ctx: &mut Ctx<'_>, e: &E, hs_ms: f64) {
     ctx.extra.push(("sni", Json::opt_str(ctx.sni.clone())));
     ctx.extra.push(("early_data", Json::str(EARLY_DATA)));
     ctx.extra.push(("resumed", Json::Bool(e.resumed())));
+    if e.external_psk() {
+        ctx.out
+            .info("  external PSK used together with the certificate (RFC 9973)");
+        ctx.extra
+            .push(("external_psk_with_certificate", Json::Bool(true)));
+    }
     ctx.extra.push(("trust", Json::str(trust_json)));
     ctx.extra.push(("certificates", chain_json(&rec.chain)));
 }
@@ -809,6 +827,9 @@ impl<E: View> View for Biased<E> {
     }
     fn resumed(&self) -> bool {
         self.0.resumed()
+    }
+    fn external_psk(&self) -> bool {
+        self.0.external_psk()
     }
     fn key_log(&self, random: &[u8; 32]) -> Vec<String> {
         self.0.key_log(random)
