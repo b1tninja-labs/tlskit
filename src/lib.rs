@@ -1,5 +1,6 @@
 //! A native, sans-I/O TLS and DTLS library: record layer and handshake engines with no I/O in the core, no
-//! third-party dependency.
+//! third-party dependency. The cryptographic primitives are those of `cryptokit`, the first-party crate beside this
+//! one, re-exported under the module names below.
 //!
 //! The crate is `no_std` with `alloc`. The caller moves octets, supplies the time and the randomness, and decides
 //! trust through an `Authenticator` it implements; the crate parses no X.509. `PLAN.md` holds the design and the
@@ -20,7 +21,7 @@
 //! *Sans-I/O:* an engine owns no socket, clock or entropy source. The caller feeds it octets (`handle_input`), writes
 //! what it queued (`take_output`), reads its events (`poll_event`), passes the time where a call needs it and supplies
 //! the randomness through the `tls::Random` trait; the sibling crate `tlskit-io` does all three with `std`. *`no_std`:*
-//! this crate needs `alloc` only and has no dependency of any kind. *MSRV:* Rust 1.85 (edition 2024).
+//! this crate needs `alloc` only and depends on `cryptokit` and nothing else. *MSRV:* Rust 1.85 (edition 2024).
 //!
 //! *Evidence:* the RFC 8448 traces byte for byte, the published vectors of every primitive, tests against the
 //! specifications and against the crate's own client and server roles, and the conformance matrices of
@@ -54,20 +55,23 @@
 //! | DTLS 1.3 | `dtls13` (the record layer: unified header, epochs and record numbers, record number encryption, AEAD protection, replay windows, usage limits), `dtls13_client` and `dtls13_server` (handshake engines over datagrams: cookie exchange, flights, ACK and retransmission, `KeyUpdate`, `NewSessionTicket`), `dtls13_assoc` (the caller-side association table of RFC 9147 section 5.11), `dtls_dual` (the dual-stack DTLS 1.2 / 1.3 client and server), `dtls13_psk` (PSKs, resumption from tickets, 0-RTT early data and the server's ticket and replay policy over those engines, all opt-in; the private `dtls13_flight` and `dtls13_handshake` hold the flight layer and the shared state) |
 //! | Policy and extras | `auth` (the `Authenticator` trait, client credentials, the request for a client certificate), `resume` (tickets, sessions, the store), `exporter`, `cnsa2` (CNSA 2.0 for the TLS 1.3 and DTLS 1.3 handshake: what the presets enforce and what they cannot) |
 //!
-//! `Error`, `Alert` and `Result` are re-exported at the root.
+//! `Error`, `Alert` and `Result` are re-exported at the root. The primitives return `cryptokit::Error`, which `?`
+//! turns into [`Error`].
 
 #![no_std]
 
 extern crate alloc;
 
-pub mod aead;
-pub mod aes;
+// The cryptographic primitives, from `cryptokit`, under the paths this crate has always had. `cbc` and `hkdf` are
+// modules of their own below: they re-export the primitive and add what is TLS's.
+pub use cryptokit::{
+    aead, aes, bignum, chacha, ct, ecdsa, ffdhe, gcm, hash, hmac, lms, md5, mldsa, mlkem, p256,
+    p384, p521, rsa, sha1, sha2, sha3, x25519, xmss,
+};
+
 pub mod auth;
-pub mod bignum;
 pub mod cbc;
-pub mod chacha;
 pub mod cnsa2;
-pub mod ct;
 pub mod dtls;
 pub mod dtls13;
 pub mod dtls13_assoc;
@@ -83,22 +87,9 @@ pub mod dtls_dual;
 pub mod dtls_frag;
 pub mod dtls_server;
 pub mod dtls_timer;
-pub mod ecdsa;
 pub mod error;
 pub mod exporter;
-pub mod ffdhe;
-pub mod gcm;
-pub mod hash;
 pub mod hkdf;
-pub mod hmac;
-pub mod lms;
-pub mod md5;
-pub mod mldsa;
-pub mod mlkem;
-mod mont;
-pub mod p256;
-pub mod p384;
-pub mod p521;
 pub mod prf;
 pub mod record;
 mod record_dtls;
@@ -106,10 +97,6 @@ mod record_tls10;
 mod record_tls12;
 mod record_tls13;
 pub mod resume;
-pub mod rsa;
-pub mod sha1;
-pub mod sha2;
-pub mod sha3;
 pub mod signer;
 pub mod sigverify;
 pub mod tls;
@@ -130,10 +117,7 @@ mod tls13_msg;
 mod tls13_resume;
 pub mod tls13_server;
 pub mod tls13_server_resume;
-mod weier;
 pub mod wire;
-pub mod x25519;
-pub mod xmss;
 
 pub use error::{Alert, Error, Result};
 

@@ -346,7 +346,8 @@ fn problems() -> Vec<String> {
             ));
         }
         for p in anchor_paths(&row.anchor) {
-            if !root.join(&p).exists() {
+            // A primitive's source is in `cryptokit`, the sibling checkout this crate is built from (2026-12-12).
+            if !root.join(&p).exists() && !root.join("../cryptokit").join(&p).exists() {
                 out.push(format!("anchor path: {who} names missing {p}"));
             }
         }

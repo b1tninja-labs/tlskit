@@ -3,8 +3,8 @@
 
 #![allow(clippy::pedantic)]
 
+use cryptokit::Error;
 use tlskit::bignum::Uint;
-use tlskit::error::Error;
 use tlskit::ffdhe::{self, Group, PublicKey, SecretKey};
 
 /// `q` of each group as printed in RFC 7919 Appendix A, extracted by a script from the same text as `p`.

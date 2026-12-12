@@ -663,7 +663,7 @@ impl tlskit::tls12_server::Signer for NoNullSigner {
             0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x04, 0x20,
         ]);
         info.extend_from_slice(digest.as_bytes());
-        self.key.sign_pkcs1_v15_raw(&info)
+        Ok(self.key.sign_pkcs1_v15_raw(&info)?)
     }
 }
 

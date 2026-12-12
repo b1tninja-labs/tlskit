@@ -13,7 +13,7 @@ note records a design decision and how it fails safe. The selection logic is a s
    a `mod` with no file, a test that names no module of the crate, a data file no test names, any error in the script
    itself (`trap ... ERR`): `mode=all`.
 2. **`workflow_dispatch` runs everything.** So does a change to `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`,
-   `clippy.toml`, `rustfmt.toml`, `.github/workflows/ci.yml`, `src/lib.rs`, `src/error.rs`, `src/ct.rs`, `src/wire.rs`.
+   `clippy.toml`, `rustfmt.toml`, `.github/workflows/ci.yml`, `src/lib.rs`, `src/error.rs`, `src/wire.rs`.
 3. **A push to `main` runs everything** (`SELECT_ON_PUSH: "false"` in the workflow). The selector is a pull-request
    saving; the line every release comes from is always checked in full, so a wrong selection cannot reach it
    unchecked. Setting the variable to `"true"` makes a push use `github.event.before` as the base, with the same
@@ -65,7 +65,7 @@ the format, lint, doc, build, `no_std` or MSRV work.
 | Symmetric (`aes`, `gcm`, `chacha`, `cbc`, `aead`) | yes | same rule | yes | yes | only if reached |
 | Public key (`bignum`, `mont`, `weier`, `p256`, `p384`, `ecdsa`, `rsa`, `x25519`) | yes | same rule | yes | yes | yes for `x25519`, `bignum`, `mont` (reached by `ec_x25519`) |
 | `record*`, `tls12*`, `tls13*`, `dtls*`, `tls`, `auth`, `resume`, `exporter`, `sigverify` | yes | same rule | yes | yes | no |
-| `src/lib.rs`, `error.rs`, `ct.rs`, `wire.rs` | yes | all | yes | yes | yes |
+| `src/lib.rs`, `error.rs`, `wire.rs` | yes | all | yes | yes | yes |
 | `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `clippy.toml`, `rustfmt.toml`, `ci.yml` | yes | all | yes | yes | yes |
 | Unknown file, unknown base, error, dispatch, push to `main` | yes | all | yes | yes | yes |
 

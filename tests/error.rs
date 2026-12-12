@@ -77,3 +77,19 @@ fn error_text_names_the_rule_and_nothing_else() {
         "alert DecodeError (50)"
     );
 }
+
+#[test]
+fn a_primitive_error_converts_variant_for_variant() {
+    use cryptokit::Error as Primitive;
+    for (from, to) in [
+        (Primitive::Truncated, Error::Truncated),
+        (Primitive::Invalid("a"), Error::Invalid("a")),
+        (Primitive::Unsupported("b"), Error::Unsupported("b")),
+        (Primitive::TooLong("c"), Error::TooLong("c")),
+    ] {
+        assert_eq!(Error::from(from), to);
+    }
+    let kem = tlskit::mlkem::MlKemError::CiphertextLength;
+    assert_eq!(Error::from(kem), Error::from(Primitive::from(kem)));
+    assert!(matches!(Error::from(kem), Error::Invalid(_)));
+}

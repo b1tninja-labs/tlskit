@@ -14,12 +14,12 @@ mod ec_support;
 use std::cell::Cell;
 use std::cmp::Ordering;
 
+use cryptokit::Error;
 use ec_support::{
     B, Ec, HmacSha, Rng, add, b_from_be, b_hex, b_to_be, cmp, hex, mulmod, p256, p384, powmod,
     sha256, sub, submod, x25519_ref,
 };
 use tlskit::ecdsa::Hmac;
-use tlskit::error::Error;
 use tlskit::x25519::{BASEPOINT, x25519};
 
 const X256: &str = "C9AFA9D845BA75166B5C215767B1D6934E50C3DB36E89B127B8A622B120F6721";

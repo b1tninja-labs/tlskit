@@ -1,6 +1,6 @@
 //! `ChaCha20`, `Poly1305` and `ChaCha20Poly1305` against RFC 8439.
 
-use tlskit::Error;
+use cryptokit::Error;
 use tlskit::aead::Aead;
 use tlskit::chacha::{
     self, ChaCha20Poly1305, Poly1305, chacha20_block, chacha20_xor, poly1305, poly1305_key_gen,

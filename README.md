@@ -1,9 +1,9 @@
 # tlskit
 
 A native, sans-I/O TLS and DTLS library in Rust: the caller moves octets, supplies the time and the randomness, and
-decides trust through an `Authenticator` it implements. The core crate is `no_std` with `alloc`, forbids `unsafe`, and has no
-dependency of any kind (a test checks the manifest). It sits in a Cargo workspace with first-party member crates for the operating
-system entropy, a clock and blocking socket drivers (`tlskit-io`), the adapter over the first-party `pemkit` and `x509kit` (`tlskit-pki`: private keys, certificate keys, pins, a display summary) and a command line (`tlskit-cli`); none has a third-party dependency. The core parses no X.509. The member crates need sibling checkouts of `pemkit` and `x509kit` beside this repository, and `berkit` too because their manifests name it (`docs/notes/workspace.md`).
+decides trust through an `Authenticator` it implements. The core crate is `no_std` with `alloc`, forbids `unsafe`, and has one
+dependency, the first-party `cryptokit`, which holds the cryptographic primitives (a test checks the manifest). It sits in a Cargo workspace with first-party member crates for the operating
+system entropy, a clock and blocking socket drivers (`tlskit-io`), the adapter over the first-party `pemkit` and `x509kit` (`tlskit-pki`: private keys, certificate keys, pins, a display summary) and a command line (`tlskit-cli`); none has a third-party dependency. The core parses no X.509. Building needs a sibling checkout of `cryptokit` beside this repository; the member crates need `pemkit` and `x509kit` there too, and `berkit` because their manifests name it (`docs/notes/workspace.md`).
 
 ## Status
 

@@ -7,6 +7,10 @@ name = "berkit"
 version = "0.1.0"
 
 [[package]]
+name = "cryptokit"
+version = "0.1.0"
+
+[[package]]
 name = "pemkit"
 version = "0.1.0"
 dependencies = [
@@ -16,6 +20,9 @@ dependencies = [
 [[package]]
 name = "tlskit"
 version = "0.2.0"
+dependencies = [
+ "cryptokit",
+]
 
 [[package]]
 name = "tlskit-cli"

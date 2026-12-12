@@ -14,9 +14,9 @@
     reason = "test patterns and the sizes as the RFC tables print them"
 )]
 
+use cryptokit::Error;
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use tlskit::Error;
 use tlskit::xmss::{
     self, Family, Verifier, XMSS_PARAMS, XMSSMT_PARAMS, xmss_params, xmssmt_params,
 };

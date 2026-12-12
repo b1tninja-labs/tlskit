@@ -72,7 +72,7 @@ next to the `path`** (the path keeps local builds and CI working):
 | `tlskit-pki/Cargo.toml` | `x509kit = { path = "../../x509kit" }` | `x509kit = { path = "../../x509kit", version = "0.1.0" }` |
 | `tlskit-cli/Cargo.toml` | `tlskit`, `tlskit-io`, `tlskit-pki` by `path` | each with `version = "0.1.0"` |
 
-The core has no dependency and needs no change. Two guards must be changed in the same commit: `tests/smoke.rs`
+The core's one dependency, `cryptokit`, already carries its `version`. Two guards must be changed in the same commit: `tests/smoke.rs`
 (`workspace_members_depend_only_on_members_by_path` refuses a `version` key, and the sibling rule refuses anything but
 a path) and the statement in `AGENTS.md` invariant 1 / `docs/notes/workspace.md`. `pemkit` and `x509kit` in turn name
 `berkit` by path (`../berkit/crates/berkit`) and must gain a version there before they can be packaged; berkit is not named
@@ -83,9 +83,10 @@ by any tlskit member. Also to decide before a release: `publish.workspace` (`fal
 
 Proposed (no change made; nothing here is verified against crates.io):
 
-1. `berkit` (package `berkit`; `berkit-cli` is `publish = false`, a tool of that repository).
+1. `cryptokit` (no dependency; the core needs it on crates.io first), and `berkit` (package `berkit`; `berkit-cli` is
+   `publish = false`, a tool of that repository).
 2. `pemkit` and `x509kit` (each depends on berkit only; either order).
-3. `tlskit` (the core: no dependency at all, so it may go first, before or with step 1).
+3. `tlskit` (the core: after `cryptokit`).
 4. `tlskit-io` (needs `tlskit`).
 5. `tlskit-pki` (needs `tlskit`, `pemkit`, `x509kit`).
 6. `tlskit-cli` (needs `tlskit`, `tlskit-io`, `tlskit-pki`).

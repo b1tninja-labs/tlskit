@@ -158,26 +158,7 @@ fn tls13_only_group(g: u16) -> bool {
 
 // ---- randomness -------------------------------------------------------------------------------------------------
 
-/// The random source failed. Carries no detail: the caller knows its own source.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RandomError;
-
-impl fmt::Display for RandomError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("the random source failed")
-    }
-}
-
-/// The one place randomness enters the crate's clients: cryptographically secure octets, supplied by the caller.
-pub trait Random {
-    /// Fills `out` completely with random octets, or reports that it could not. A source that fails must not fill
-    /// `out` with a value it would also give later.
-    ///
-    /// # Errors
-    ///
-    /// [`RandomError`] when the source cannot deliver.
-    fn fill(&mut self, out: &mut [u8]) -> core::result::Result<(), RandomError>;
-}
+pub use cryptokit::random::{Random, RandomError};
 
 pub(crate) fn draw<const N: usize>(rng: &mut dyn Random) -> Result<[u8; N]> {
     let mut b = [0u8; N];

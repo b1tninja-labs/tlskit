@@ -16,7 +16,11 @@ include = ["/src/**/*", "/docs/usage.md", "/README.md", "/CHANGELOG.md", "/LICEN
 [lints]
 workspace = true
 
-# The first-party members. `tlskit` (this package) is the core: no_std + alloc, no dependency of any kind. The others
+# The primitives: the one dependency of the core, first-party, a sibling checkout (docs/notes/workspace.md).
+[dependencies]
+cryptokit = { version = "0.1.0", path = "../cryptokit", features = ["full"] }
+
+# The first-party members. `tlskit` (this package) is the core: no_std + alloc, whose only dependency is cryptokit. The others
 # may depend on each other and on the core by `path` only; tests/smoke.rs enforces that. See docs/notes/workspace.md.
 [workspace]
 members = ["tlskit-io", "tlskit-cli", "tlskit-pki"]

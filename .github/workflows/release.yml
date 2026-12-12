@@ -13,8 +13,9 @@ permissions:
   contents: read
 env:
   CARGO_TERM_COLOR: always
+# The core depends on the first-party cryptokit repository by relative path.
 # Sibling layout: see ci.yml. tlskit-pki names pemkit and x509kit by relative path (and cargo loads berkit through them),
-# so every job that runs cargo checks the four repositories out side by side (public repositories, no token). tests/smoke.rs
+# so every job that runs cargo checks the five repositories out side by side (public repositories, no token). tests/smoke.rs
 # reads this file like every other workflow.
 defaults:
   run:
@@ -30,6 +31,10 @@ jobs:
         with:
           repository: b1tninja-labs/berkit
           path: berkit
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: b1tninja-labs/cryptokit
+          path: cryptokit
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: b1tninja-labs/pemkit
@@ -73,6 +78,10 @@ jobs:
         with:
           repository: b1tninja-labs/berkit
           path: berkit
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: b1tninja-labs/cryptokit
+          path: cryptokit
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: b1tninja-labs/pemkit

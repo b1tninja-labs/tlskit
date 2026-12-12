@@ -4,6 +4,10 @@ A Cargo workspace whose root package is the core crate `tlskit`: `Cargo.toml`, `
 root, so every path in `ROADMAP.md`, the notes and the tests is unchanged. The `[workspace]` section of the root manifest
 lists the first-party member crates; there is no third-party dependency anywhere (`docs/notes/workspace.md`).
 
+The cryptographic primitives are `cryptokit`'s (2026-12-12). `src/lib.rs` re-exports its modules under the names they
+had here, and `cbc` and `hkdf` keep only what is TLS's. A new primitive is written there, not here; the module table
+below still lists every name a user of this crate sees.
+
 | Member | Directory | What it is | `std`? | `unsafe`? |
 |---|---|---|---|---|
 | `tlskit` | `.` (root: `src/`, `tests/`) | the sans-I/O core described below | no (`no_std` + `alloc`) | forbidden |

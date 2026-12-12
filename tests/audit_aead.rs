@@ -5,7 +5,7 @@
 //! The references below are written from the specifications' definitions and share no code with the crate except
 //! the AES block function, `ChaCha20` block function and `bignum`, which have their own published vectors.
 
-use tlskit::Error;
+use cryptokit::Error;
 use tlskit::aead::Aead;
 use tlskit::aes::Aes;
 use tlskit::bignum::Uint;
@@ -719,7 +719,10 @@ fn tls12_write_padding_every_length_and_its_bounds() {
     for n in [0usize, 257, 258, 1000] {
         let mut tail = vec![0xeeu8; n];
         assert!(
-            matches!(cbc::write_tls12_padding(&mut tail), Err(Error::Invalid(_))),
+            matches!(
+                cbc::write_tls12_padding(&mut tail),
+                Err(tlskit::Error::Invalid(_))
+            ),
             "n {n}"
         );
         assert!(tail.iter().all(|b| *b == 0xee), "untouched {n}");

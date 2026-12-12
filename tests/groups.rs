@@ -568,14 +568,17 @@ fn the_random_helpers_draw_for_the_new_groups_and_the_old_constructors_refuse_th
     assert!(ServerInputs::from_random(&mut Ctr(1), &[NamedGroup::SECP521R1]).is_err());
 }
 
-/// The trace, wipe and review evidence for the new secret paths lives in unit tests (`cargo test --lib`, they need the
-/// crate-private `mont::trace`) and in `docs/notes/secret-flow.md`; this test fails when any of them is removed or
+/// The trace, wipe and review evidence for the new secret paths lives in cryptokit's unit tests (they need its
+/// crate-private `mont::trace`) and in its `docs/notes/secret-flow.md`; this test fails when any of them is removed or
 /// renamed, so the ROADMAP row that cites them cannot go stale unnoticed.
 #[test]
 fn the_constant_time_evidence_for_the_new_groups_is_in_the_tree() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let read = |p: &str| std::fs::read_to_string(root.join(p)).unwrap();
-    let ecdsa = read("src/ecdsa.rs");
+    // The primitives, their unit tests and their review rows are cryptokit's (the sibling checkout this crate is
+    // built from); the timing run stays here.
+    let prim = |p: &str| read(&format!("../cryptokit/{p}"));
+    let ecdsa = prim("src/ecdsa.rs");
     for name in [
         "secret_scalar_operations_perform_the_same_operations_for_every_secret",
         "deterministic_signing_wipes_key_nonce_and_inverse",
@@ -588,13 +591,13 @@ fn the_constant_time_evidence_for_the_new_groups_is_in_the_tree() {
         ecdsa.contains("ecdsa_curve!(p521, p521, 9, 66, 521, 0x01);"),
         "P-521 is instantiated with the shared tests"
     );
-    assert!(read("src/p521.rs").contains("nist_curve_api!(9, 66, 133, \"P-521\", 0x01)"));
-    let ffdhe = read("src/ffdhe.rs");
+    assert!(prim("src/p521.rs").contains("nist_curve_api!(9, 66, 133, \"P-521\", 0x01)"));
+    let ffdhe = prim("src/ffdhe.rs");
     assert!(ffdhe.contains(
         "fn secret_exponentiation_performs_the_same_operations_for_every_exponent_and_peer"
     ));
     assert!(ffdhe.contains("mod_exp_secret_bits") && ffdhe.contains("mod_exp_secret_block"));
-    let note = read("docs/notes/secret-flow.md").replace("\r\n", "\n");
+    let note = prim("docs/notes/secret-flow.md").replace("\r\n", "\n");
     assert!(note.contains("| `src/ffdhe.rs` | secret |"));
     assert!(note.contains("| `src/p521.rs` | secret |"));
     assert!(note.contains("### `ffdhe` (RFC 7919 groups)"));

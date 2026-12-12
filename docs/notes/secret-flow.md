@@ -539,6 +539,13 @@ polynomials `y`, `e`, `e1`, `e2`, `r`, the decrypted message `m'`, `K'` and `K-b
 
 ## File inventory
 
+The primitives moved to `cryptokit` (2026-12-12): their files have no row here, and their fingerprint is kept by
+`cryptokit`'s `tests/secret_flow.rs` against its own copy of this note. The findings and the function by function
+review above name them as they were read, in this repository. What stays of `cbc` is the TLS 1.2 padding, and of
+`hkdf` the TLS labels; `hkdf::derive_secret` now takes HKDF-Expand's one block from the HMAC itself, with the PRK
+length (public) as its only new branch. The two branch sites `record_tls12.rs` gained are `?` on the sealing
+result, which fails only on a length.
+
 The fingerprint that ties this review to the source. `tests/robustness.rs::secret_dependent_branches_reviewed` recomputes
 the last two columns from `src/` and fails on a difference, on a source file missing from the table and on a table row
 with no file. Class: `secret` (reads or computes on secret values; a branch-site count is pinned), `engine` (handles
@@ -553,14 +560,9 @@ see a new `==` on a secret in an `engine` file.
 | File | Class | Branch sites | `ct::eq` sites |
 |---|---|---|---|
 
-| `src/aead.rs` | public | - | 0 |
-| `src/aes.rs` | secret | 11 | 0 |
 | `src/auth.rs` | public | - | 0 |
-| `src/bignum.rs` | secret | 84 | 1 |
-| `src/cbc.rs` | secret | 16 | 0 |
-| `src/chacha.rs` | secret | 23 | 1 |
+| `src/cbc.rs` | secret | 11 | 0 |
 | `src/cnsa2.rs` | public | - | 0 |
-| `src/ct.rs` | secret | 10 | 0 |
 | `src/dtls.rs` | engine | - | 0 |
 | `src/dtls13.rs` | engine | - | 0 |
 | `src/dtls13_assoc.rs` | engine | - | 0 |
@@ -576,34 +578,17 @@ see a new `==` on a secret in an `engine` file.
 | `src/dtls_server.rs` | engine | - | 0 |
 | `src/dtls_frag.rs` | public | - | 0 |
 | `src/dtls_timer.rs` | public | - | 0 |
-| `src/ecdsa.rs` | secret | 39 | 0 |
 | `src/error.rs` | public | - | 0 |
 | `src/exporter.rs` | engine | - | 0 |
-| `src/gcm.rs` | secret | 23 | 1 |
-| `src/hash.rs` | secret | 6 | 1 |
 | `src/hkdf.rs` | secret | 8 | 0 |
-| `src/hmac.rs` | secret | 1 | 1 |
 | `src/lib.rs` | plan | - | 0 |
-| `src/lms.rs` | secret | 127 | 2 |
-| `src/md5.rs` | secret | 7 | 0 |
-| `src/mlkem.rs` | secret | 43 | 3 |
-| `src/mldsa.rs` | secret | 102 | 2 |
-| `src/mont.rs` | secret | 16 | 0 |
-| `src/p256.rs` | secret | 0 | 0 |
-| `src/ffdhe.rs` | secret | 25 | 0 |
-| `src/p384.rs` | secret | 0 | 0 |
-| `src/p521.rs` | secret | 0 | 0 |
 | `src/prf.rs` | secret | 4 | 0 |
 | `src/record.rs` | engine | - | 0 |
 | `src/record_dtls.rs` | engine | - | 0 |
 | `src/record_tls10.rs` | secret | 56 | 0 |
-| `src/record_tls12.rs` | secret | 107 | 1 |
+| `src/record_tls12.rs` | secret | 109 | 1 |
 | `src/record_tls13.rs` | engine | - | 0 |
 | `src/resume.rs` | engine | - | 1 |
-| `src/rsa.rs` | secret | 108 | 4 |
-| `src/sha1.rs` | secret | 1 | 0 |
-| `src/sha2.rs` | secret | 0 | 0 |
-| `src/sha3.rs` | secret | 17 | 0 |
 | `src/sigverify.rs` | public | - | 0 |
 | `src/signer.rs` | engine | - | 0 |
 | `src/tls.rs` | engine | - | 0 |
@@ -625,10 +610,7 @@ see a new `==` on a secret in an `engine` file.
 | `src/tls13_resume.rs` | engine | - | 0 |
 | `src/tls13_server.rs` | engine | - | 3 |
 | `src/tls13_server_resume.rs` | engine | - | 0 |
-| `src/weier.rs` | secret | 29 | 0 |
 | `src/wire.rs` | public | - | 0 |
-| `src/x25519.rs` | secret | 2 | 0 |
-| `src/xmss.rs` | secret | 54 | 1 |
 
 ## What `tests/timing.rs` and `tests/constant_time.rs` do and do not show
 

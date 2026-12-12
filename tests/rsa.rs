@@ -9,10 +9,10 @@ use common::rfc8448::*;
 use common::{
     ALL_HASHES, Rng, TestHasher, TestKey, digest, gen_key, sha1, sha256, sha384, sha512, unhex,
 };
+use cryptokit::Error;
 use std::fmt::Write as _;
 use std::sync::OnceLock;
 use tlskit::bignum::Uint;
-use tlskit::error::Error;
 use tlskit::rsa::{HashAlg, RsaHasher, RsaPrivateKey, RsaPublicKey, RsaVerifyPolicy};
 
 const BAD_SIG: Error = Error::Invalid("rsa signature invalid");

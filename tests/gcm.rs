@@ -1,6 +1,6 @@
 //! AES-GCM seal and open.
 
-use tlskit::Error;
+use cryptokit::Error;
 use tlskit::aead::Aead;
 use tlskit::gcm::{Aes128Gcm, Aes256Gcm};
 

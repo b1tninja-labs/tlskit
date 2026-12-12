@@ -7,8 +7,8 @@
 
 mod common;
 use common::hex;
+use cryptokit::Error;
 use tlskit::ct;
-use tlskit::error::Error;
 use tlskit::hash::{Digest, Hash};
 use tlskit::hkdf::{
     DTLS13_PREFIX, TLS13_PREFIX, derive_secret, derive_secret_from_messages, expand, expand_label,
@@ -554,28 +554,28 @@ fn expand_label_label_length_bounds() {
     assert!(expand_label::<Sha256>(&secret, b"x", b"", &mut out).is_ok());
     assert!(matches!(
         expand_label::<Sha256>(&secret, b"", b"", &mut out),
-        Err(Error::Invalid(_))
+        Err(tlskit::Error::Invalid(_))
     ));
     // The prefix is a parameter: a 6-octet prefix alone is too short, 7 is enough.
     assert!(matches!(
         expand_label_with_prefix::<Sha256>(&secret, b"123456", b"", b"", &mut out),
-        Err(Error::Invalid(_))
+        Err(tlskit::Error::Invalid(_))
     ));
     assert!(expand_label_with_prefix::<Sha256>(&secret, b"1234567", b"", b"", &mut out).is_ok());
     assert!(expand_label_with_prefix::<Sha256>(&secret, b"", b"1234567", b"", &mut out).is_ok());
     assert!(matches!(
         expand_label_with_prefix::<Sha256>(&secret, b"", b"123456", b"", &mut out),
-        Err(Error::Invalid(_))
+        Err(tlskit::Error::Invalid(_))
     ));
     assert!(expand_label_with_prefix::<Sha256>(&secret, b"", &[b'a'; 255], b"", &mut out).is_ok());
     assert!(matches!(
         expand_label_with_prefix::<Sha256>(&secret, b"", &[b'a'; 256], b"", &mut out),
-        Err(Error::TooLong(_))
+        Err(tlskit::Error::TooLong(_))
     ));
     // Label length is checked as a sum of prefix and label.
     assert!(matches!(
         expand_label_with_prefix::<Sha256>(&secret, &[b'p'; 200], &[b'a'; 56], b"", &mut out),
-        Err(Error::TooLong(_))
+        Err(tlskit::Error::TooLong(_))
     ));
     assert!(
         expand_label_with_prefix::<Sha256>(&secret, &[b'p'; 200], &[b'a'; 55], b"", &mut out)
@@ -585,17 +585,17 @@ fn expand_label_label_length_bounds() {
     assert!(expand_label::<Sha256>(&secret, b"x", &[0; 255], &mut out).is_ok());
     assert!(matches!(
         expand_label::<Sha256>(&secret, b"x", &[0; 256], &mut out),
-        Err(Error::TooLong(_))
+        Err(tlskit::Error::TooLong(_))
     ));
     assert!(matches!(
         expand_label::<Sha256>(&secret, b"x", &[0; 510], &mut out),
-        Err(Error::TooLong(_))
+        Err(tlskit::Error::TooLong(_))
     ));
     // Output length: the HKDF 255-block limit is the binding one for every hash here.
     let mut big = vec![0u8; 255 * 32 + 1];
     assert!(matches!(
         expand_label::<Sha256>(&secret, b"x", b"", &mut big),
-        Err(Error::TooLong(_))
+        Err(tlskit::Error::TooLong(_))
     ));
     let mut ok = vec![0u8; 255 * 32];
     assert!(expand_label::<Sha256>(&secret, b"x", b"", &mut ok).is_ok());

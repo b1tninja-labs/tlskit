@@ -303,7 +303,7 @@ impl Signer13 for Sig13 {
     fn sign(&mut self, content: &[u8]) -> Result<Vec<u8>> {
         let sig =
             ecdsa::p256::sign_deterministic(&signing_key(), &sha256(content), &HmacFor(Alg::S256))?;
-        ecdsa::p256::encode_der(&sig)
+        Ok(ecdsa::p256::encode_der(&sig)?)
     }
 }
 

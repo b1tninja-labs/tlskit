@@ -12,9 +12,9 @@
 
 mod ec_support;
 
+use cryptokit::Error;
 use ec_support::{B, Ec, HmacSha, Rng, b_from_be, b_to_be, hex, p256, p384, sha256, sha384};
 use tlskit::ecdsa::{p256 as e256, p384 as e384};
-use tlskit::error::Error;
 use tlskit::{p256 as k256, p384 as k384};
 
 const X256: &str = "C9AFA9D845BA75166B5C215767B1D6934E50C3DB36E89B127B8A622B120F6721";

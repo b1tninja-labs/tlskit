@@ -9,8 +9,8 @@
     clippy::format_collect
 )]
 
+use cryptokit::Error;
 use tlskit::ecdsa::p521 as e521;
-use tlskit::error::Error;
 use tlskit::hash::Hash;
 use tlskit::hmac::Hmac;
 use tlskit::p521;

@@ -5,8 +5,8 @@ No protocol fact was needed; no `primarysource` document was read for this chang
 
 ## Decisions (owner, 2026-12-04)
 
-- (a) The core crate `tlskit` stays `no_std` + `alloc`, `unsafe_code = "forbid"`, with **no dependency**. The workspace
-  adds members around it.
+- (a) The core crate `tlskit` stays `no_std` + `alloc`, `unsafe_code = "forbid"`, with **no dependency** (amended 2026-12-12: one,
+  the first-party `cryptokit`). The workspace adds members around it.
 - (b) One small isolated `unsafe` module is acceptable only in the sibling crate `tlskit-io`, for the operating-system
   entropy source: `tlskit-io/src/os.rs`.
 - (c) No third-party dependency anywhere in the workspace. Path dependencies between our own members are fine.
@@ -33,7 +33,8 @@ any other `.rs` file in the tree contains `unsafe {`, `unsafe fn`, `unsafe impl`
 
 ## What the guards check (`tests/smoke.rs`)
 
-- `manifest_declares_no_dependencies` (unchanged): the root manifest has no dependency table of any kind.
+- `manifest_declares_only_cryptokit`: the root manifest has one dependency, `cryptokit` by `version` and `path` with
+  every feature, and no dev, build or target-specific table.
 - `workspace_members_depend_only_on_members_by_path`: every member's dependency entry is a one-line inline table with a
   `path`, none of `version`, `git`, `registry`, `branch`, `tag`, `rev`, `package`, `workspace`, named as a workspace
   member (the core included) whose directory holds the package of that name. `[dependencies.foo]` tables, dotted keys and
@@ -93,20 +94,20 @@ accessors and names DER errors as `pemkit::DerError`. It is still checked out be
 `../berkit/crates/berkit` and cargo loads it (`tests/smoke.rs::CI_CHECKOUTS` lists berkit, pemkit and x509kit; `SIBLINGS` lists only the two the member names).
 
 The untracked `D:\code\berkit\crates\x509read` is no longer used by anything here; the previous `x509read` entry of `SIBLINGS` is gone.
-Layout on disk: `tlskit`, `berkit`, `pemkit` and `x509kit` are sibling directories (locally `D:\code`). A git worktree of tlskit
+Layout on disk: `tlskit`, `berkit`, `cryptokit`, `pemkit` and `x509kit` are sibling directories (locally `D:\code`). A git worktree of tlskit
 outside that directory resolves the same paths only if the siblings sit beside it (the wave worktrees under `D:/temp/claude/wt/`
 have `berkit`, `pemkit` and `x509kit` clones next to them).
 
 ### CI
 
 `actions/checkout` refuses a `path` outside `$GITHUB_WORKSPACE`, so every job of `.github/workflows/ci.yml` checks this repository out
-into `$GITHUB_WORKSPACE/tlskit` and the three siblings into `$GITHUB_WORKSPACE/berkit`, `/pemkit` and `/x509kit` (the layout above, one level
-down), and `defaults.run.working-directory: tlskit` makes every cargo and grep step run in the repository. Every job that runs cargo needs all four
+into `$GITHUB_WORKSPACE/tlskit` and the four siblings into `$GITHUB_WORKSPACE/berkit`, `/cryptokit`, `/pemkit` and `/x509kit` (the layout above, one level
+down), and `defaults.run.working-directory: tlskit` makes every cargo and grep step run in the repository. Every job that runs cargo needs all five
 checkouts, including `release_vectors` and `no_std`, because cargo loads the manifest of every member and path dependency even for
 `-p tlskit`. This is the approach pemkit and x509kit use for berkit. `tests/smoke.rs::every_workflow_that_runs_cargo_checks_out_the_siblings_beside_the_repository`
 reads the workflow and fails if a job lacks a checkout, the directory names or the working directory.
 
-**CI credentials: none.** The sibling repositories berkit, pemkit and x509kit are public (pemkit and x509kit were made public on 2026-12-04 at the owner's instruction), so `actions/checkout` needs no token and no repository secret; the earlier `SIBLINGS_TOKEN` requirement is gone. The private repositories (tlskit, certpath) have their Actions access level set to organization.
+**CI credentials: none.** The sibling repositories berkit, cryptokit, pemkit and x509kit are public (pemkit and x509kit were made public on 2026-12-04 at the owner's instruction), so `actions/checkout` needs no token and no repository secret; the earlier `SIBLINGS_TOKEN` requirement is gone. The private repositories (tlskit, certpath) have their Actions access level set to organization.
 
 Verified locally on 2026-12-04 by simulating the layout in a directory outside the repository (a fresh clone of the branch as `tlskit/`
 with clones of the three siblings beside it): `cargo metadata`, `cargo build --workspace` and the smoke tests from `tlskit/` (see the report in

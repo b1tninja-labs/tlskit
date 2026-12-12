@@ -3,7 +3,8 @@
 `tlskit` is a Cargo workspace (edition 2024, MSRV 1.85). Its core, the root package `tlskit`, is a native, sans-I/O TLS and
 DTLS library built from the published specifications; the first-party member crates around it (`tlskit-io`,
 `tlskit-pki`, `tlskit-cli`) carry the I/O, the adapter over `pemkit` and `x509kit` and the command line. **No crate in the workspace has a
-third-party dependency of any kind, dev-dependencies included**; members depend on one another by `path` only, and the non-core member `tlskit-pki` also on the first-party sibling repositories `pemkit` and `x509kit` by relative `path` (checked out beside this repository, together with `berkit`, which they need and `tlskit-pki` does not name; `docs/notes/workspace.md`, enforced by `tests/smoke.rs`). `PLAN.md` is the
+third-party dependency of any kind, dev-dependencies included**; the core depends on one first-party crate, `cryptokit`
+(the cryptographic primitives, a sibling repository), and members depend on one another by `path` only, and the non-core member `tlskit-pki` also on the first-party sibling repositories `pemkit` and `x509kit` by relative `path` (checked out beside this repository, together with `berkit`, which they need and `tlskit-pki` does not name; `docs/notes/workspace.md`, enforced by `tests/smoke.rs`). `PLAN.md` is the
 design and the ladder, `ROADMAP.md` the obligation matrix and the open owner decisions, `docs/sources.md` the
 specification spine. This file takes precedence over `D:\code\AGENTS.md` for work in this project. Read
 `docs/layout.md` before adding modules.
@@ -32,9 +33,10 @@ run `-p <member>` while working, but all of the above must pass before it is don
 ## Invariants
 
 1. **First-party only (owner, 2026-12-04).** No crate of the workspace takes a third-party dependency. The core
-   `tlskit` has no `[dependencies]`, `[dev-dependencies]` or `[build-dependencies]` at all; a member may list only
+   `tlskit` has exactly one dependency, `cryptokit`, by `version` and `path` with `features = ["full"]`, and no
+   `[dev-dependencies]` or `[build-dependencies]`; a member may list only
    `path` dependencies on other members (`tests/smoke.rs` checks every manifest). A primitive a crate needs is
-   written here, from its specification, with the specification's vectors as tests. A test helper that needs
+   written in `cryptokit`, from its specification, with the specification's vectors as tests. A test helper that needs
    `unsafe` has no home here; write the test without it.
 2. **The matrix and the code agree.** `ROADMAP.md` rows are `Status | Obligation | Anchor | Test`. A row is `[ok]` only
    when the test it names exists and would fail if the behaviour regressed. Tests for unbuilt rows are
@@ -66,8 +68,9 @@ run `-p <member>` while working, but all of the above must pass before it is don
 - Do not add a dependency. Not even for tests. Adding a workspace member is an owner decision: `tests/smoke.rs`
   fails when a crate directory is not in `members`.
 - `ROADMAP.md` carries the matrix; keep the owner decisions below it as prose, not as table rows.
-- Other agents own the module files (`hash`, `hmac`, ...). Add a module with the procedure in `docs/layout.md`, and
-  touch another module's file only to fix a failing gate.
+- Other agents own the module files (`record`, `tls13`, ...); the primitives (`hash`, `hmac`, ...) are `cryptokit`'s and
+  are changed there. Add a module with the procedure in `docs/layout.md`, and touch another module's file only to fix
+  a failing gate.
 - Write scratch output outside the repository; `git add -A` will commit it.
 - A test that cannot fail is not a test: break the code once, watch it fail, revert.
 - Commit messages carry no AI attribution trailer.

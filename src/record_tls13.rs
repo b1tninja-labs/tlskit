@@ -167,10 +167,15 @@ impl Keys {
         let key = &mut key[..suite.key_len()];
         let r =
             expand(suite, secret, b"key", key).and_then(|()| expand(suite, secret, b"iv", &mut iv));
-        let aead = r.and_then(|()| match suite {
-            Tls13Suite::Aes128GcmSha256 => Aes128Gcm::new(key).map(AeadKey::Gcm128),
-            Tls13Suite::Aes256GcmSha384 => Aes256Gcm::new(key).map(AeadKey::Gcm256),
-            Tls13Suite::ChaCha20Poly1305Sha256 => ChaCha20Poly1305::new(key).map(AeadKey::ChaCha),
+        let aead = r.and_then(|()| {
+            match suite {
+                Tls13Suite::Aes128GcmSha256 => Aes128Gcm::new(key).map(AeadKey::Gcm128),
+                Tls13Suite::Aes256GcmSha384 => Aes256Gcm::new(key).map(AeadKey::Gcm256),
+                Tls13Suite::ChaCha20Poly1305Sha256 => {
+                    ChaCha20Poly1305::new(key).map(AeadKey::ChaCha)
+                }
+            }
+            .map_err(Into::into)
         });
         ct::zeroize(key);
         aead.map(|a| (a, iv))
@@ -441,7 +446,7 @@ impl Tls13Sender {
         let sealed = aead.seal_detached(&k.nonce(), &header, body, tag);
         if sealed.is_err() {
             out.truncate(start);
-            return sealed;
+            return sealed.map_err(Into::into);
         }
         k.seq += 1;
         Ok(())

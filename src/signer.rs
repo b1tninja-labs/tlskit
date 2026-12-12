@@ -209,7 +209,7 @@ impl RsaPssSigner {
         let digest = digest_of(alg, content);
         let out = self.key.sign_pss(&Hasher, alg, alg, &digest, &salt);
         crate::ct::zeroize(&mut salt);
-        out
+        Ok(out?)
     }
 }
 
@@ -285,7 +285,7 @@ impl RsaPkcs1Signer {
     pub fn sign_with(&mut self, scheme: SignatureScheme, content: &[u8]) -> Result<Vec<u8>> {
         match pkcs1_hash(scheme) {
             Some(alg) if self.schemes.contains(&scheme) => {
-                self.key.sign_pkcs1_v15(alg, &digest_of(alg, content))
+                Ok(self.key.sign_pkcs1_v15(alg, &digest_of(alg, content))?)
             }
             _ => Err(Error::Unsupported("signature scheme for this signer")),
         }
@@ -393,7 +393,7 @@ impl EcdsaSigner {
                     digest.as_bytes(),
                     &HmacFor::<Sha256>(core::marker::PhantomData),
                 )?;
-                ecdsa::p256::encode_der(&raw)
+                ecdsa::p256::encode_der(&raw).map_err(Into::into)
             }
             EcKey::P384(k) => {
                 let digest = Sha384::digest(content);
@@ -402,7 +402,7 @@ impl EcdsaSigner {
                     digest.as_bytes(),
                     &HmacFor::<Sha384>(core::marker::PhantomData),
                 )?;
-                ecdsa::p384::encode_der(&raw)
+                ecdsa::p384::encode_der(&raw).map_err(Into::into)
             }
             EcKey::P521(k) => {
                 let digest = Sha512::digest(content);
@@ -411,7 +411,7 @@ impl EcdsaSigner {
                     digest.as_bytes(),
                     &HmacFor::<Sha512>(core::marker::PhantomData),
                 )?;
-                ecdsa::p521::encode_der(&raw)
+                ecdsa::p521::encode_der(&raw).map_err(Into::into)
             }
         }
     }
@@ -505,13 +505,14 @@ impl MlDsaSigner {
         if scheme != self.schemes[0] {
             return Err(Error::Unsupported("signature scheme for this signer"));
         }
-        match self.rng.as_mut() {
+        let signature = match self.rng.as_mut() {
             Some(rng) => self.key.sign(content, b"", &mut |out: &mut [u8]| {
                 rng.fill(out)
-                    .map_err(|_| Error::Invalid("random source failed"))
+                    .map_err(|_| cryptokit::Error::Invalid("random source failed"))
             }),
             None => self.key.sign_deterministic(content, b""),
-        }
+        };
+        Ok(signature?)
     }
 }
 

@@ -892,15 +892,19 @@ impl tlskit::tls12_server::Signer for TestSigner {
             ECDSA_P256_SHA256 => {
                 let sk = p256::SecretKey::from_bytes(&ECDSA256_SECRET).unwrap();
                 let raw = ecdsa::p256::sign_deterministic(&sk, &sha256(content), &SignerHmac(256))?;
-                ecdsa::p256::encode_der(&raw)
+                Ok(ecdsa::p256::encode_der(&raw)?)
             }
             ECDSA_P384_SHA384 => {
                 let sk = p384::SecretKey::from_bytes(&ECDSA384_SECRET).unwrap();
                 let raw = ecdsa::p384::sign_deterministic(&sk, &sha384(content), &SignerHmac(384))?;
-                ecdsa::p384::encode_der(&raw)
+                Ok(ecdsa::p384::encode_der(&raw)?)
             }
-            RSA_PKCS1_SHA256 => rsa_private().sign_pkcs1_v15(HashAlg::Sha256, &sha256(content)),
-            RSA_PKCS1_SHA384 => rsa_private().sign_pkcs1_v15(HashAlg::Sha384, &sha384(content)),
+            RSA_PKCS1_SHA256 => {
+                Ok(rsa_private().sign_pkcs1_v15(HashAlg::Sha256, &sha256(content))?)
+            }
+            RSA_PKCS1_SHA384 => {
+                Ok(rsa_private().sign_pkcs1_v15(HashAlg::Sha384, &sha384(content))?)
+            }
             _ => Err(Error::Unsupported("scheme")),
         }
     }
