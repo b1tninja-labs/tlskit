@@ -127,7 +127,7 @@ use crate::auth::{
 use crate::error::{Alert, Error, Result};
 use crate::exporter::{self, CertSignatureHash};
 use crate::hash::Digest;
-use crate::record::RecordVersionPolicy;
+use crate::record::{MAX_PLAINTEXT_LEN, RecordVersionPolicy};
 use crate::resume::{ExternalPsk, Policy12, SessionStore};
 use crate::tls10;
 use crate::tls12::{self, Offered, Resume12, ResumePlan, resume_plan};
@@ -2792,6 +2792,16 @@ enum HelloDecision {
 /// The largest handshake message the server buffers to read the first ClientHello.
 const MAX_FIRST_HELLO: usize = 1 << 17;
 
+/// How far the records of the first ClientHello have been read, so that each octet is looked at once however the
+/// client cuts its records and the transport cuts the stream.
+#[derive(Default)]
+struct FirstHello {
+    /// The handshake octets of the records read so far.
+    message: Vec<u8>,
+    /// Where the next record starts in the buffered input.
+    pos: usize,
+}
+
 /// Reads the first ClientHello out of the plaintext records in `buf` (without consuming them) and decides, by RFC 9846
 /// section 4.3.1 and appendix E.2 with erratum 9040 (read), which engine serves it:
 ///
@@ -2802,23 +2812,29 @@ const MAX_FIRST_HELLO: usize = 1 << 17;
 ///   (erratum 9040: TLS 1.2 or abort; RFC 9846 4.3.1 paragraph 3 lets a server abort a hello of 0x0304 or later).
 /// * A hello that cannot be read goes to the TLS 1.3 engine when there is one, else the TLS 1.2 engine: their own
 ///   checks give the right alert.
-fn decide_engine(buf: &[u8], has13: bool, has12: bool) -> HelloDecision {
+///
+/// A record of the hello that is empty or longer than 2^14 is refused here (RFC 9846 section 5.1; RFC 5246 section
+/// 6.2.1): empty records would otherwise be buffered for ever, adding nothing to the message whose size is limited.
+/// `buf` only grows from one call to the next, and `seen` says how much of it has been read.
+fn decide_engine(buf: &[u8], seen: &mut FirstHello, has13: bool, has12: bool) -> HelloDecision {
     // The handshake message, across as many handshake records as it takes.
-    let mut message: Vec<u8> = Vec::new();
-    let mut pos = 0;
+    let FirstHello { message, pos } = seen;
     loop {
-        if buf.len() < pos + 5 {
+        let Some(header) = buf.get(*pos..*pos + 5) else {
             return HelloDecision::NeedMore;
-        }
-        let len = usize::from(u16::from_be_bytes([buf[pos + 3], buf[pos + 4]]));
-        if buf[pos] != 22 {
+        };
+        let len = usize::from(u16::from_be_bytes([header[3], header[4]]));
+        if header[0] != 22 || len == 0 {
             return HelloDecision::Refuse(Alert::UnexpectedMessage);
         }
-        if buf.len() < pos + 5 + len {
-            return HelloDecision::NeedMore;
+        if len > MAX_PLAINTEXT_LEN {
+            return HelloDecision::Refuse(Alert::RecordOverflow);
         }
-        message.extend_from_slice(&buf[pos + 5..pos + 5 + len]);
-        pos += 5 + len;
+        let Some(fragment) = buf.get(*pos + 5..*pos + 5 + len) else {
+            return HelloDecision::NeedMore;
+        };
+        message.extend_from_slice(fragment);
+        *pos += 5 + len;
         if message.len() >= 4 {
             if message[0] != 1 {
                 return HelloDecision::Refuse(Alert::UnexpectedMessage);
@@ -2834,9 +2850,6 @@ fn decide_engine(buf: &[u8], has13: bool, has12: bool) -> HelloDecision {
                 message.truncate(need);
                 break;
             }
-        }
-        if message.len() > MAX_FIRST_HELLO {
-            return HelloDecision::Refuse(Alert::IllegalParameter);
         }
     }
     let unreadable = if has13 {
@@ -2905,6 +2918,8 @@ pub struct Server<S: tls13_server::Signer> {
     state: ServerState<S>,
     /// Octets received before the version was decided.
     input: Vec<u8>,
+    /// How much of them has been read.
+    first_hello: FirstHello,
     /// Octets queued here: the alert of a refusal made before an engine took over.
     out: Vec<u8>,
     events: VecDeque<Event>,
@@ -2970,6 +2985,7 @@ impl<S: tls13_server::Signer> Server<S> {
                 tls12: engine12,
             },
             input: Vec::new(),
+            first_hello: FirstHello::default(),
             out: Vec::new(),
             events: VecDeque::new(),
             rng_failed,
@@ -3016,7 +3032,8 @@ impl<S: tls13_server::Signer> Server<S> {
     /// Any protocol, record or Authenticator failure, as the engine reports it; the fatal alert, if one is to be sent,
     /// is already in [`Server::take_output`]. A first flight that fits neither version is `protocol_version`
     /// (RFC 9846 appendix E.2), one that does not start with a ClientHello record is `unexpected_message`, one longer
-    /// than the first ClientHello may be is `illegal_parameter`: each ends the connection with that alert, unprotected.
+    /// than the first ClientHello may be is `illegal_parameter`, an empty record of it `unexpected_message`, a record
+    /// over 2^14 `record_overflow`: each ends the connection with that alert, unprotected.
     pub fn handle_input(&mut self, data: &[u8]) -> Result<()> {
         if matches!(self.state, ServerState::Failed) {
             return Err(Error::Invalid("connection is closed"));
@@ -3029,11 +3046,12 @@ impl<S: tls13_server::Signer> Server<S> {
             ServerState::Undecided { tls13, tls12 } => (tls13.is_some(), tls12.is_some()),
             _ => (false, false),
         };
-        match decide_engine(&self.input, has13, has12) {
+        match decide_engine(&self.input, &mut self.first_hello, has13, has12) {
             HelloDecision::NeedMore => Ok(()),
             HelloDecision::Refuse(a) => Err(self.refuse(a)),
-            HelloDecision::Tls13 | HelloDecision::Tls12 => {
-                let want13 = decide_engine(&self.input, has13, has12) == HelloDecision::Tls13;
+            decision @ (HelloDecision::Tls13 | HelloDecision::Tls12) => {
+                let want13 = decision == HelloDecision::Tls13;
+                self.first_hello = FirstHello::default();
                 let ServerState::Undecided { tls13, tls12 } =
                     core::mem::replace(&mut self.state, ServerState::Failed)
                 else {
@@ -3085,7 +3103,8 @@ impl<S: tls13_server::Signer> Server<S> {
     /// Ends the connection with `a` before any engine took over: the alert goes out in the clear.
     fn refuse(&mut self, a: Alert) -> Error {
         self.state = ServerState::Failed;
-        self.input.clear();
+        self.input = Vec::new();
+        self.first_hello = FirstHello::default();
         self.out.extend_from_slice(&plaintext_alert(a));
         self.events.push_back(Event::AlertSent(a));
         Error::Alert(a)

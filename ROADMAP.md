@@ -540,6 +540,27 @@ Owner goal 2026-12-06. `docs/notes/tls-cnsa2.md` has the reading record and deci
 | [ok] | The CNSA 2.0 presets take an external PSK only beside certificates, of at least 256 bits with SHA-384 and ML-KEM-1024, client and server, TLS 1.3 and DTLS 1.3. | `draft-becker-cnsa2-tls-profile-07` (work in progress) section 9 | `cnsa2::an_external_psk_beside_certificates_rfc_9973` |
 | [ok] | Resumption in the CNSA 2.0 DTLS 1.3 presets (`new_cnsa2_with_psks`, `with_psks`): `psk_dhe_ke` with `MLKEM1024`, only tickets a DTLS preset client received or a DTLS preset server with the same client certificate requirement sealed, no early data, no `psk_ke`. | `draft-becker-cnsa2-tls-profile-07` (work in progress) sections 10 and 13 | `cnsa2::a_dtls13_preset_session_resumes`; `cnsa2::a_preset_ticket_stays_with_its_transport` |
 
+### M14 Server hardening for internet SMTP (smtpkit)
+
+One review of each TLS server engine against hostile input, 2026-12-12 (`docs/notes/server-hardening.md`). It is not an
+external audit and does not change D3: the server roles are still documented as test peers.
+
+| Status | Obligation | Anchor | Test |
+|---|---|---|---|
+| [ok] | `tls::Server` refuses an empty handshake record before the version is decided (unexpected_message), so a client cannot grow the buffer for the first ClientHello without growing the message whose size is limited. | RFC 5246 §6.2.1; RFC 9846 §5.1; `src/tls.rs` | `server_hardening12::empty_handshake_records_before_the_hello_end_the_connection` |
+| [ok] | `tls::Server` answers a record of the first ClientHello longer than 2^14 with record_overflow at its header, without waiting for the body. | RFC 9846 §5.1; RFC 5246 §6.2.1; `src/tls.rs` | `server_hardening12::an_oversize_record_before_the_hello_is_record_overflow` |
+| [ok] | `tls::Server` reads each record of the first ClientHello once, however the client cuts its records and the transport cuts the stream (no rescan of the buffer at every delivery). | `src/tls.rs` | `server_hardening12::a_hello_in_tiny_records_is_not_read_again_at_every_delivery` |
+| [ok] | The TLS 1.2 server consumes many small records delivered in one call in linear work. | `src/tls12_server.rs` | `server_hardening12::many_records_in_one_call_cost_linear_work` |
+| [ok] | The TLS 1.2 server finds a duplicate ClientHello extension in less than quadratic work (a hello has room for 16000 extensions). | RFC 5246 §7.4.1.4; `src/tls12_server.rs` | `server_hardening12::many_extensions_cost_linear_work` |
+| [ok] | The TLS 1.2 server refuses a `server_name` host name that is not printable ASCII (illegal_parameter): controls, spaces and non-ASCII octets never reach the application. | RFC 6066 §3; `src/tls12_server.rs` | `server_hardening12::a_server_name_that_is_not_printable_ascii_is_refused` |
+| [ok] | Over TLS the server answers one renegotiating ClientHello with the warning no_renegotiation and ends the connection with unexpected_message at the next one; nothing is signed again. | RFC 5246 §7.2.2; `src/tls12_server.rs` | `server_hardening12::a_second_renegotiation_attempt_is_fatal_and_nothing_is_signed_again` |
+| [ok] | A second ClientHello during the handshake ends it and the ServerKeyExchange is signed once per connection. | RFC 5246 §7.4; `src/tls12_server.rs` | `server_hardening12::a_second_hello_during_the_handshake_signs_nothing` |
+| [ok] | A first flight damaged in any one octet, or cut at any length, never panics `tls::Server`. | `src/tls.rs`; `src/tls12_server.rs` | `server_hardening12::a_damaged_first_flight_never_panics` |
+| [ok] | The TLS 1.3 server answers several `KeyUpdate` requests received while it writes nothing with one `KeyUpdate`, sent before its next application data (or at the next `take_output`), so a peer cannot queue one record per request. | RFC 9846 §4.7.3 | `server_hardening13::key_update_requests_while_the_server_is_silent_are_answered_once` |
+| [ok] | Nothing is written by the TLS 1.3 server after its `close_notify`: no `KeyUpdate` answer, ticket, handshake flight or error alert. | RFC 9846 §6.1 | `server_hardening13::nothing_is_written_after_close_notify`; `server_hardening13::close_before_the_client_finished_is_the_last_thing_written` |
+| [ok] | A TLS 1.3 server that finds handshake octets after a message that precedes a key change carries out nothing that was still pending (no HandshakeComplete, no tickets, no further flight) and sends `unexpected_message`. | RFC 9846 §5.1 | `server_hardening13::a_finished_followed_by_octets_in_its_record_completes_nothing`; `server_hardening13::a_client_hello_followed_by_octets_in_its_record_stops_the_flight` |
+| [ok] | The work of the TLS 1.3 server grows linearly with its input: many small records in one call, and ClientHellos (first and second) with thousands of extensions or key shares. | RFC 9846 §4.2.2, §4.3, §5 | `server_hardening13::many_small_records_in_one_input_cost_linear_time`; `server_hardening13::a_client_hello_with_thousands_of_extensions_costs_linear_time`; `server_hardening13::a_client_hello_with_thousands_of_key_shares_costs_linear_time`; `server_hardening13::a_second_client_hello_with_thousands_of_extensions_costs_linear_time` |
+
 ## Decisions
 
 **Decided (owner, 2026-12-04):**
