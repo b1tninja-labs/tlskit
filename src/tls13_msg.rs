@@ -5,6 +5,7 @@
 //! `decode_error`); a message that parses but breaks a rule that has its own alert is `Error::Alert`.
 #![allow(clippy::doc_markdown)] // protocol message names such as ClientHello are not code
 
+use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 
 use crate::error::{Alert, Error, Result};
@@ -160,10 +161,12 @@ pub(crate) struct Extension<'a> {
 pub(crate) fn parse_extensions<'a>(r: &mut Reader<'a>) -> Result<Vec<Extension<'a>>> {
     let mut block = r.vec16()?;
     let mut out: Vec<Extension<'a>> = Vec::new();
+    // A set, not a scan of `out`: a peer may send 16,000 extensions in one block.
+    let mut seen = BTreeSet::new();
     while !block.is_empty() {
         let typ = block.u16()?;
         let data = block.vec16()?.rest();
-        if out.iter().any(|e| e.typ == typ) {
+        if !seen.insert(typ) {
             return Err(Error::Alert(Alert::IllegalParameter));
         }
         out.push(Extension { typ, data });
