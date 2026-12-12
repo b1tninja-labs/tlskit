@@ -1,0 +1,65 @@
+# Changelog
+
+The four crates of this repository (`tlskit`, `tlskit-io`, `tlskit-pki`, `tlskit-cli`) share one version number.
+
+## 0.2.0 (not yet released)
+
+Compared with 0.1.0 (published 2026-12-05). `ROADMAP.md` names the test behind each behaviour; `docs/sources.md` cites the
+specifications. Several of them are Internet-Drafts (the ML-KEM and ML-DSA uses in TLS, the CNSA 2.0 profile) and may change.
+
+### Security
+
+These are defects of 0.1.0, fixed here.
+
+* A full single-use ticket ledger forgot its oldest entry, so a recorded 0-RTT ClientHello could be accepted a second time. A
+  full ledger now refuses.
+* The 0-RTT replay store dropped an entry one tick before the last instant a replay could still look fresh.
+* The clients accepted an ALPN answer naming a protocol they had not offered. They now abort.
+* `tlskit connect` printed the peer's ALPN protocol without escaping control characters.
+
+### Breaking changes
+
+New public fields on structs that are not `non_exhaustive` (a struct literal that lists every field no longer compiles):
+
+| Crate | Struct | Fields |
+|---|---|---|
+| `tlskit` | `auth::ClientCredential` | `chain_signature_schemes`, `raw_public_key` |
+| `tlskit` | `tls::ConfigBuilder` | `certificate_signature_schemes`, `client_certificate_types`, `external_psks_with_certificate`, `request_certificate_status`, `server_certificate_types` |
+| `tlskit` | `tls10::Offered` | `alpn` |
+| `tlskit` | `tls12::Config` | `alpn`, `request_certificate_status` |
+| `tlskit` | `tls12::Offered` | `alpn`, `status_request` |
+| `tlskit` | `tls12_server::Credential` | `ocsp_response` |
+| `tlskit` | `tls12_server::ServerConfig` | `require_server_name` |
+| `tlskit` | `tls13::Config` | `client_certificate_types`, `server_certificate_types`, `signature_algorithms_cert` |
+| `tlskit` | `tls13::ExtraSecrets` | `kem_secrets` |
+| `tlskit` | `tls13_resume::PskConfig` | `with_certificate` |
+| `tlskit` | `tls13_server::ServerConfig` | `client_certificate_types`, `unrecognized_name` |
+| `tlskit-cli` | `common::ClientSettings` | `cnsa2`, `external_psk`, `ocsp` |
+| `tlskit-cli` | `trust::AuthRecord` | `ocsp` |
+
+New variants of enums that are not `non_exhaustive` (an exhaustive `match` needs new arms):
+
+| Crate | Enum | Variants |
+|---|---|---|
+| `tlskit` | `dtls13::ContentType13` | `ReturnRoutabilityCheck` |
+| `tlskit` | `sigverify::PublicKeyMaterial` | `MlDsa` |
+| `tlskit` | `tls::ConfigError` | `ExternalPsk` |
+| `tlskit` | `tls::Event`, `tls12::Event`, `tls13_client::Event` | `CertificateStatus` |
+| `tlskit` | `tls13::ClientExtension` | `ClientCertificateType`, `ServerCertificateType`, `SignatureAlgorithmsCert`, `StatusRequest` |
+| `tlskit-pki` | `key::Curve` | `P521` |
+| `tlskit-pki` | `key::PrivateKey` | `MlDsa`, `P521`, `RsaPss` |
+| `tlskit-pki` | `spki::PublicKey` | `MlDsa`, `RsaPss` |
+
+Also: the trait `tlskit_cli::connect::View` has a new required method, `external_psk`.
+
+### Added
+
+* DTLS 1.3 handshake engines, client and server (0.1.0 had the record layer only): cookie exchange, `KeyUpdate`, PSKs,
+  resumption, 0-RTT, client certificates, Connection IDs, the return routability check, and the dual-stack DTLS 1.2 / 1.3 pair.
+* ML-KEM (FIPS 203) and ML-DSA (FIPS 204), and their use in TLS 1.3 and DTLS 1.3, including the hybrid groups of RFC 10024.
+* CNSA 2.0 presets for TLS and DTLS 1.3, client and server; `--cnsa2` on `connect` and `listen`.
+* External PSKs together with certificates (RFC 9973); `--external-psk-file`.
+* SHA-3 and SHAKE (FIPS 202); LMS, HSS, XMSS and XMSS^MT, verification and signing behind a `StateStore`.
+* Raw public keys (RFC 7250), OCSP stapling, `signature_algorithms_cert`, several server credentials chosen by
+  `server_name`, ALPN offering in the TLS 1.2 and DTLS 1.2 clients, a test-peer server for TLS 1.3 and TLS 1.2 together.
+* P-521 and RSASSA-PSS keys in `tlskit-pki` and `tlskit-cli`, and ML-DSA keys.
