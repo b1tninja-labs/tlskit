@@ -47,7 +47,8 @@
 //! [`Handshake::set_client_credentials`]: the first one whose signer has a scheme the request's
 //! `supported_signature_algorithms` lists and whose key kind (`rsa_sign` for the RSA schemes, `ecdsa_sign` for the
 //! ECDSA ones, RFC 8422 section 5.5) the request's `certificate_types` lists, and whose issuers fit its
-//! `certificate_authorities` (matched as octets), is sent as the Certificate (7.4.6) and followed by a
+//! `certificate_authorities` (matched as octets) and whose declared
+//! [`ClientCredential::chain_signature_schemes`] are all listed (7.4.4), is sent as the Certificate (7.4.6) and followed by a
 //! `CertificateVerify` over every handshake message so far (7.4.8). With none, [`Config::certificate_request`]
 //! decides: an empty Certificate (the default) or an alert.
 //!
@@ -97,8 +98,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::auth::{
-    Authenticator, CertificateRequestPolicy, CertificateStatus, ClientCredential, ProtocolVersion,
-    ServerAuth, SignatureScheme, Verdict, select_credential,
+    Authenticator, CertificateRequestPolicy, CertificateStatus, ChainFit, ClientCredential,
+    ProtocolVersion, ServerAuth, SignatureScheme, Verdict, chain_fit, select_credential,
 };
 use crate::dtls_frag;
 use crate::error::{Alert, Error, Result};
@@ -1766,6 +1767,38 @@ impl Handshake {
         Ok((w.into_vec(), pms))
     }
 
+    /// The first credential that fits the `CertificateRequest`, with the scheme to sign with (RFC 5246 sections
+    /// 7.4.4, 7.4.6, 7.4.8; RFC 8422 sections 3 and 5.5); `None` answers with an empty Certificate.
+    fn choose_credential(&self, req: &msg::CertificateRequest) -> Option<(usize, SignatureScheme)> {
+        let cas: Vec<&[u8]> = req
+            .certificate_authorities
+            .iter()
+            .map(Vec::as_slice)
+            .collect();
+        let types = &req.certificate_types;
+        // RFC 5246 section 7.4.4: certificates the client provides MUST be signed with a listed pair, so a chain the
+        // caller declares as signed otherwise is not sent (no fallback chain, unlike TLS 1.3).
+        let listed: Vec<SignatureScheme> = req
+            .signature_algorithms
+            .iter()
+            .map(|s| SignatureScheme(*s))
+            .collect();
+        select_credential(
+            &self.credentials,
+            &req.signature_algorithms,
+            &cas,
+            Some(&listed),
+            false,
+            |s| {
+                (scheme_is_rsa(s) && types.contains(&msg::CERT_TYPE_RSA_SIGN))
+                    || (scheme_is_ecdsa_family(s) && types.contains(&msg::CERT_TYPE_ECDSA_SIGN))
+            },
+        )
+        .filter(|(i, _)| {
+            chain_fit(&self.credentials[*i].chain_signature_schemes, &listed) == ChainFit::Fits
+        })
+    }
+
     fn on_server_hello_done(&mut self) -> Step<Vec<Output>> {
         let Some((suite, params)) = self.suite else {
             return fail(Alert::InternalError, "no suite");
@@ -1773,24 +1806,7 @@ impl Handshake {
         let mut out = Vec::new();
         let mut chosen = None;
         if let Some(req) = self.request.take() {
-            // RFC 5246 section 7.4.6: a certificate the request fits, else a Certificate with no certificates.
-            let cas: Vec<&[u8]> = req
-                .certificate_authorities
-                .iter()
-                .map(Vec::as_slice)
-                .collect();
-            let types = &req.certificate_types;
-            chosen = select_credential(
-                &self.credentials,
-                &req.signature_algorithms,
-                &cas,
-                None,
-                false,
-                |s| {
-                    (scheme_is_rsa(s) && types.contains(&msg::CERT_TYPE_RSA_SIGN))
-                        || (scheme_is_ecdsa_family(s) && types.contains(&msg::CERT_TYPE_ECDSA_SIGN))
-                },
-            );
+            chosen = self.choose_credential(&req);
             if chosen.is_none() {
                 if let CertificateRequestPolicy::Abort(a) = self.request_policy {
                     return fail(a, "no client certificate fits the CertificateRequest");
