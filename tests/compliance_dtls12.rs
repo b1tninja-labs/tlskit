@@ -692,6 +692,145 @@ fn the_association_table_is_bounded() {
     assert!(t.is_empty());
 }
 
+// ---- RFC 6347 sections 4.1 and 4.1.2.7: unprotected records after the handshake --------------------------------
+
+/// One epoch-0 record, numbered far from anything the engines have used.
+fn plaintext(content_type: ContentType, body: &[u8], number: u64) -> Vec<u8> {
+    let mut d = Vec::new();
+    let mut tx = DtlsSender::new();
+    tx.fast_forward_sequence(0, 1000 + number).unwrap();
+    tx.write(0, content_type, body, &mut d).unwrap();
+    d
+}
+
+/// The records of `datagram`, each as a datagram of its own.
+fn each_record(datagram: &[u8]) -> Vec<Vec<u8>> {
+    let mut at = 0;
+    split_datagram(datagram)
+        .map(|r| {
+            let end = at + 13 + r.unwrap().1.len();
+            let record = datagram[at..end].to_vec();
+            at = end;
+            record
+        })
+        .collect()
+}
+
+/// Two clients' worth of a handshake up to the last flight of `c`, record by record.
+fn to_flight5(seed: u64) -> (Client<TestAuth>, Server, Vec<Vec<u8>>) {
+    let mut s = server();
+    let mut c = client_with(dtls_config(SUITE, P256, 1200), seed);
+    for _ in 0..2 {
+        for d in take_client(&mut c) {
+            s.handle_datagram(0, &d).unwrap();
+        }
+        for d in take_server(&mut s) {
+            c.handle_datagram(0, &d).unwrap();
+        }
+    }
+    let flight5 = take_client(&mut c)
+        .iter()
+        .flat_map(|d| each_record(d))
+        .collect();
+    (c, s, flight5)
+}
+
+#[test]
+fn unprotected_records_cannot_end_or_change_an_established_association() {
+    let alerts: [&[u8]; 4] = [&[2, 40], &[1, 0], &[1, 40], &[3, 0]];
+    let hello = client_with(dtls_config(SUITE, P256, 1200), 99)
+        .poll_transmit()
+        .unwrap();
+    // Both ends, during the server's hold after its last flight and long after it.
+    for at in [1_000u64, 10_000_000] {
+        let (mut c, mut s) = established_pair();
+        let mut records: Vec<Vec<u8>> = alerts
+            .iter()
+            .zip(0..)
+            .map(|(a, n)| plaintext(ContentType::Alert, a, n))
+            .collect();
+        records.push(plaintext(ContentType::ChangeCipherSpec, &[1], 4));
+        for (i, d) in records.iter().enumerate() {
+            assert_eq!(s.handle_datagram(at, d), Ok(()), "server, record {i}");
+            assert_eq!(c.handle_datagram(at, d), Ok(()), "client, record {i}");
+            assert!(s.is_established() && c.is_established(), "record {i}");
+            assert!(s.poll_event().is_none() && c.poll_event().is_none());
+            assert!(s.poll_transmit().is_none(), "server answered record {i}");
+            assert!(c.poll_transmit().is_none(), "client answered record {i}");
+        }
+        // An unprotected handshake record may at most have the held last flight said again: nothing else changes.
+        for (n, body) in [(5u64, &[0xff; 5][..]), (6, &hello[13..])] {
+            let d = plaintext(ContentType::Handshake, body, n);
+            assert_eq!(s.handle_datagram(at + 1_000 * n, &d), Ok(()));
+            assert_eq!(c.handle_datagram(at + 1_000 * n, &d), Ok(()));
+            for out in take_server(&mut s) {
+                assert_eq!(c.handle_datagram(at, &out), Ok(()));
+            }
+            assert!(c.poll_transmit().is_none());
+            assert!(s.is_established() && c.is_established());
+            assert!(s.poll_event().is_none() && c.poll_event().is_none());
+        }
+        c.send_application_data(b"up").unwrap();
+        s.send_application_data(b"down").unwrap();
+        pump(&mut c, &mut s, at + 100_000);
+        assert_eq!(s.poll_event(), Some(Event::ApplicationData(b"up".to_vec())));
+        assert_eq!(
+            c.poll_event(),
+            Some(Event::ApplicationData(b"down".to_vec()))
+        );
+    }
+
+    // In one datagram behind the Finished, which is opened before the Finished is checked: both ends. Flight 5 is
+    // ClientKeyExchange, ChangeCipherSpec, Finished; flight 6 is ChangeCipherSpec, Finished.
+    let forged = plaintext(ContentType::Alert, &[2, 40], 0);
+    let (mut c, mut s, flight5) = to_flight5(7);
+    assert_eq!(flight5.len(), 3);
+    s.handle_datagram(0, &flight5[0]).unwrap();
+    s.handle_datagram(0, &flight5[1]).unwrap();
+    let both = [flight5[2].clone(), forged.clone()].concat();
+    assert_eq!(s.handle_datagram(0, &both), Ok(()));
+    assert!(s.is_established(), "{s:?}");
+    let flight6: Vec<Vec<u8>> = take_server(&mut s)
+        .iter()
+        .flat_map(|d| each_record(d))
+        .collect();
+    assert_eq!(flight6.len(), 2);
+    c.handle_datagram(0, &flight6[0]).unwrap();
+    let both = [flight6[1].clone(), forged.clone()].concat();
+    assert_eq!(c.handle_datagram(0, &both), Ok(()));
+    assert!(c.is_established(), "{c:?}");
+    assert_eq!(s.poll_event(), Some(Event::HandshakeComplete));
+    assert_eq!(c.poll_event(), Some(Event::HandshakeComplete));
+    assert!(s.poll_event().is_none() && c.poll_event().is_none());
+
+    // Before the Finished a plaintext fatal alert still ends the handshake, on both ends.
+    let (mut c, mut s, flight5) = to_flight5(8);
+    s.handle_datagram(0, &flight5[0]).unwrap();
+    for end in [s.handle_datagram(1, &forged), c.handle_datagram(1, &forged)] {
+        assert_eq!(
+            end,
+            Err(Error::Alert(tlskit::error::Alert::HandshakeFailure))
+        );
+    }
+    assert!(s.is_closed() && c.is_closed());
+
+    // The dual-stack server serves DTLS 1.2 with the same engine.
+    let mut s: tlskit::dtls_dual::Server<tlskit::signer::EcdsaSigner> =
+        tlskit::dtls_dual::Server::new(None, Some(server())).unwrap();
+    let mut c = client_with(dtls_config(SUITE, P256, 1200), 7);
+    for _ in 0..8 {
+        for d in take_client(&mut c) {
+            s.handle_datagram(0, &d).unwrap();
+        }
+        while let Some(d) = s.poll_transmit() {
+            c.handle_datagram(0, &d).unwrap();
+        }
+    }
+    assert!(c.is_established() && s.is_established());
+    assert_eq!(s.handle_datagram(1_000, &forged), Ok(()));
+    assert!(s.is_established() && !s.is_closed());
+}
+
 // ---- stubs of the rows that stay open (ROADMAP.md, M-DTLS) -------------------------------------------------------
 
 #[test]

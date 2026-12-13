@@ -215,6 +215,8 @@ struct Item {
 }
 
 /// The sans-I/O DTLS 1.2 client. See the module documentation.
+// Independent facts about the peer and the datagram in hand; an enum for each would only rename them.
+#[allow(clippy::struct_excessive_bools)]
 pub struct Client<A: Authenticator> {
     engine: Handshake,
     auth: A,
@@ -232,6 +234,8 @@ pub struct Client<A: Authenticator> {
     hello_seq: u16,
     /// The server has sent something other than a `HelloVerifyRequest`.
     server_replied: bool,
+    /// The server's `Finished` has verified.
+    finished: bool,
     flight: Vec<Item>,
     out: VecDeque<Vec<u8>>,
     events: VecDeque<Event>,
@@ -286,6 +290,7 @@ impl<A: Authenticator> Client<A> {
             phase: Phase::Hello,
             hello_seq: 0,
             server_replied: false,
+            finished: false,
             flight: Vec::new(),
             out: VecDeque::new(),
             events: VecDeque::new(),
@@ -340,6 +345,7 @@ impl<A: Authenticator> Client<A> {
             phase: Phase::Hello,
             hello_seq: 0,
             server_replied: false,
+            finished: false,
             flight: Vec::new(),
             out: VecDeque::new(),
             events: VecDeque::new(),
@@ -858,6 +864,11 @@ impl<A: Authenticator> Client<A> {
     }
 
     fn on_alert(&mut self, now_ms: u64, record: &DtlsReceived) -> Result<()> {
+        // The epoch 0 keys are retired once the server's Finished has verified, but a datagram is opened whole before
+        // its records are handled, so a plaintext alert behind the Finished is still here: it may be anyone's.
+        if self.finished && record.epoch == 0 {
+            return Ok(());
+        }
         let [level, _] = *record.data.as_slice() else {
             return Ok(()); // malformed: discarded
         };
@@ -928,6 +939,7 @@ impl<A: Authenticator> Client<A> {
                     self.write_alert(fatal, alert);
                 }
                 Output::Established => {
+                    self.finished = true;
                     self.phase = Phase::Established;
                     self.events.push_back(Event::HandshakeComplete);
                     // The old epoch is no longer needed in either direction.

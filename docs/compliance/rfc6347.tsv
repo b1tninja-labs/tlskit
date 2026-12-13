@@ -1,6 +1,6 @@
 id	level	role	requirement	status	test	note
 4.1-10	MUST NOT	both	Do not reuse an epoch value inside twice the TCP MSL, so that no (epoch, sequence) pair repeats (erratum 4104 would delete this sentence as weaker than the no-wrap rule).	ok	review_dtls::epoch_never_wraps	
-4.1-11a	SHOULD	both	Discard records of an earlier epoch once a later one has begun.	ok	review_dtls::epoch_rules_old_epoch_until_retired_future_epoch_discarded	
+4.1-11a	SHOULD	both	Discard records of an earlier epoch once a later one has begun.	ok	review_dtls::epoch_rules_old_epoch_until_retired_future_epoch_discarded;compliance_dtls12::unprotected_records_cannot_end_or_change_an_established_association	
 4.1-11b	MAY	both	Keep earlier-epoch keys for up to the MSL to absorb reordering (choice: the engines keep the previous epoch only until the handshake is done, then retire it).	ok	audit_dtls::retiring_epochs_keeps_the_named_epoch_and_the_newest	
 4.1-11c	MUST	both	Until the handshake has completed, accept records of the old epoch.	ok	review_dtls::epoch_rules_old_epoch_until_retired_future_epoch_discarded	
 4.1-12a	MAY	both	Buffer or discard records of the new epoch that arrive before the handshake completes (choice: the client holds up to 16, the server holds until its keys exist).	ok	dtls::epoch_and_replay_discipline;dtls_server::scripted_client_completes_and_in_any_order	

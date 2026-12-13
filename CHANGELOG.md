@@ -16,6 +16,9 @@ These are defects of 0.1.0, fixed here.
 * The 0-RTT replay store dropped an entry one tick before the last instant a replay could still look fresh.
 * The clients accepted an ALPN answer naming a protocol they had not offered. They now abort.
 * `tlskit connect` printed the peer's ALPN protocol without escaping control characters.
+* The DTLS 1.2 server took an unprotected fatal alert after the handshake, during the hold after its last flight, and
+  ended the association: anyone who could send from the client's address could close it. Unprotected alerts are now
+  dropped once the peer's Finished has verified.
 
 ### Breaking changes
 

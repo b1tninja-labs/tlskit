@@ -538,3 +538,5 @@ RFC 9973 beside certificates and DTLS 1.3 preset resumption (branch `cnsa-psk`, 
 - Not read: RFC 9257, RFC 9258 (importers are not built), NIST SP 800-90C.
 
 DTLS 1.2 PMTU and new associations (branch `w18-dtls12`, 2026-12-13): RFC 6347 sections 4.1.1.1 (record size, `set_pmtu`, the back-off of paragraph 17) and 4.2.8 (the association table), `rfc_read`; `rfc_info`: PROPOSED STANDARD, state OBSOLETE, obsoleted by RFC 9147 (DTLS 1.3 only); `rfc_errata status=all`: nine reported, none verified, none on either section. The documents that update RFC 6347 were not re-read for this.
+
+Unprotected records after a DTLS 1.2 handshake (2026-12-13): RFC 6347 section 4.1 (paragraph 11 and section 4.1.2.7), section 4.2.4 (paragraph 27, `rfc_grep`) and section 4.2.7, `rfc_read`; RFC 5246 section 7.2 (obsolete, the text DTLS 1.2 builds on); RFC 9147 section 5.10 (current, DTLS 1.3 only: no rule for DTLS 1.2 taken from it).

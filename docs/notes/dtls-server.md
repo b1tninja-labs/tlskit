@@ -34,15 +34,29 @@ gained a DTLS mode (`new_dtls`): messages in DTLS form with `message_seq`, the c
 - `dtls_assoc::AssociationTable` (§4.2.8, read 2026-12-13): one engine per address, a second one for a `ClientHello` on
   an established association, swapped in when its `Finished` verifies. An engine that keeps no state is dropped, so the
   cookie secret and address must be the same for every engine of an address. An established association is handed
-  only its records of epoch 1 and later.
-- Open: the engine by itself still takes a plaintext epoch-0 fatal alert during the hold after its last flight and ends
-  the association (the table does not pass one on). A newcomer that stops half way holds its address's second place
-  until its retransmissions are spent.
+  only its records of epoch 1 and later, so a newcomer's plaintext does not make it resend its last flight.
+- Open: a newcomer that stops half way holds its address's second place until its retransmissions are spent.
 - Mutation checks, `tests/compliance_dtls12.rs`, all killed: no server back-off, back-off at once, floor ignored or
   unchecked, `set_pmtu` keeping the floor, not reaching the record sender or unchecked (both roles), no second engine,
   swap before the `Finished`, never swapping, plaintext records reaching the old association or protected ones withheld,
   stateless engines kept, partial hellos dropped, no eviction, either bound removed, a closed association not replaced,
   `collect` dropping unread events.
+
+## Unprotected records after the handshake (2026-12-13)
+
+- Defect (also in 0.1.0): epoch 0 stays readable during the hold, and a forged epoch-0 fatal alert ended the
+  established association. Now, once the peer's `Finished` has verified, both engines drop every epoch-0 alert. The
+  client retires epoch 0 then anyway; the check covers an alert behind the `Finished` in the same datagram.
+- What permits it: RFC 6347 §4.1 ¶11 (discard earlier epochs, keys MAY be retained for reordering, old epoch MUST be
+  accepted until the handshake has completed), §4.1.2.7 ¶1 (invalid records silently discarded, preserving the
+  association), RFC 5246 §7.2 ¶1 (alerts are protected under the current connection state). No sentence says in so
+  many words that a plaintext alert is ignored. RFC 9147 does not govern DTLS 1.2.
+- Kept: an epoch-0 handshake record on an established server (a repeated `ClientKeyExchange`, a stray `ClientHello`)
+  still has the held last flight sent again, rate limited (§4.2.4 ¶27); it cannot end or change the association. An
+  epoch-0 `ChangeCipherSpec` is ignored and epoch-0 application data is refused by the record layer.
+- A peer that lost its keys cannot end the old association by alert; it starts again with a `ClientHello`
+  (`dtls_assoc`).
+- Mutation checks: the alert check removed from either engine, and applied before the `Finished`: all killed.
 
 ## Mutation checks (one mutant at a time, `CARGO_TARGET_DIR=D:/temp/dtlsserver-mut`, 120 s each, tests: dtls_server, dtls, noleak)
 
