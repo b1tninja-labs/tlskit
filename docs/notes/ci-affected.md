@@ -39,9 +39,10 @@ note records a design decision and how it fails safe. The selection logic is a s
 - **Changed test files** run themselves. A changed support directory runs every test that declares it. A changed file
   under `tests/data/` runs every test whose text names `data/<first path component>` (for `wycheproof`, the
   Wycheproof test).
-- `cargo test` is always given `--lib` (unit tests). It gets `--doc` when a source file or `docs/usage.md` changed,
-  since `src/lib.rs` compiles `docs/usage.md` as a doctest. If the selection covers every test file the step is plain
-  `cargo test`.
+- `cargo test` is always given `--lib` (unit tests). The core's doc tests run too when a source file (the core's or
+  a member's) or `docs/usage.md` changed, since `src/lib.rs` compiles `docs/usage.md` as a doctest. They are a second
+  command, `cargo test -p tlskit --doc` (output `test_doc`), because cargo refuses `--doc` beside `--lib` or `--test`.
+  If the selection covers every test file the step is one plain `cargo test`.
 
 What the tests read, checked by reading them: `tests/roadmap_rows.rs` includes `ROADMAP.md` and reads `tests/*.rs` and
 checks that `src/`, `docs/` and `tests/` anchors exist; `tests/docs_sync.rs` reads `src/lib.rs`, `docs/layout.md`,
@@ -56,12 +57,12 @@ the format, lint, doc, build, `no_std` or MSRV work.
 | Change | fmt, clippy | `cargo test` | doc, build, no_std | msrv | release_vectors |
 |---|---|---|---|---|---|
 | Only markdown or `docs/**` (not `usage.md`) | no | `--lib` + meta | no | no | no |
-| `docs/usage.md` | no | `--lib --doc` + meta | no | no | no |
+| `docs/usage.md` | no | `--lib` + meta, then `--doc` | no | no | no |
 | Only `tests/data/**` | no | `--lib` + the tests naming that data | no | no | only if `ec_x25519` is selected |
 | Only `.github/**` other than `ci.yml`, `LICENSE`, `.gitignore` | no | no | no | no | no (`mode=none`) |
 | A test file `tests/x.rs` | yes | `--lib` + `x` + meta | no | yes, same tests | only if `ec_x25519` selected |
 | `tests/<support dir>/**` | yes | `--lib` + tests declaring it + meta | no | yes, same tests | only if selected |
-| Hash, MAC, KDF source (`hash`, `sha*`, `hmac`, `hkdf`, `prf`) | yes | `--lib --doc` + tests reaching it + meta | yes | yes | only if `ec_x25519` reaches it |
+| Hash, MAC, KDF source (`hash`, `sha*`, `hmac`, `hkdf`, `prf`) | yes | `--lib` + tests reaching it + meta, then `--doc` | yes | yes | only if `ec_x25519` reaches it |
 | Symmetric (`aes`, `gcm`, `chacha`, `cbc`, `aead`) | yes | same rule | yes | yes | only if reached |
 | Public key (`bignum`, `mont`, `weier`, `p256`, `p384`, `ecdsa`, `rsa`, `x25519`) | yes | same rule | yes | yes | yes for `x25519`, `bignum`, `mont` (reached by `ec_x25519`) |
 | `record*`, `tls12*`, `tls13*`, `dtls*`, `tls`, `auth`, `resume`, `exporter`, `sigverify` | yes | same rule | yes | yes | no |

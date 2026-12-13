@@ -14,9 +14,8 @@
 mod support;
 
 use std::net::TcpListener;
-use std::time::Duration;
 
-use support::{J, Listener, data, json_lines, parse_json, pin_of, run};
+use support::{HANG, HANG_SECS, J, Listener, data, json_lines, parse_json, pin_of, run};
 
 fn target(l: &Listener) -> String {
     l.target()
@@ -311,9 +310,10 @@ fn exit_codes() {
     let mute = TcpListener::bind("127.0.0.1:0").unwrap();
     let ma = mute.local_addr().unwrap().to_string();
     let hold = std::thread::spawn(move || {
-        let (s, _) = mute.accept().unwrap();
-        std::thread::sleep(Duration::from_secs(4));
-        drop(s);
+        // Silent until the client gives up by itself.
+        let (mut s, _) = mute.accept().unwrap();
+        s.set_read_timeout(Some(HANG)).unwrap();
+        let _ = std::io::copy(&mut s, &mut std::io::sink());
     });
     let r = run(&["connect", &ma, "--insecure", "--timeout", "1"], None);
     assert_eq!(r.code, 4, "{}", r.stderr);
@@ -341,8 +341,8 @@ fn exit_codes() {
             MonotonicClock::new(),
         )
         .unwrap();
-        d.handshake(Duration::from_secs(5)).unwrap();
-        let _ = d.recv(Duration::from_secs(5));
+        d.handshake(HANG).unwrap();
+        let _ = d.recv(HANG);
         d.send(b"partial").unwrap();
         // Dropped here: the TCP connection ends with no close_notify.
     });
@@ -354,7 +354,7 @@ fn exit_codes() {
             "--send",
             "q",
             "--timeout",
-            "5",
+            HANG_SECS,
         ],
         None,
     );

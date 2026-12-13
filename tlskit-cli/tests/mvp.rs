@@ -14,7 +14,7 @@ use std::io::{Cursor, Read, Write};
 use std::net::TcpListener;
 use std::time::{Duration, Instant};
 
-use support::{J, Listener, data, json_lines, run};
+use support::{HANG, J, Listener, data, json_lines, run};
 
 fn handshake_of(lines: &[J]) -> &J {
     lines
@@ -385,7 +385,7 @@ fn scripted(script: Vec<u8>, hold: Duration) -> (String, std::thread::JoinHandle
     let addr = l.local_addr().unwrap().to_string();
     let h = std::thread::spawn(move || {
         let (mut s, _) = l.accept().unwrap();
-        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.set_read_timeout(Some(HANG)).unwrap();
         let mut hello = [0u8; 4096];
         let _ = s.read(&mut hello);
         let _ = s.write_all(&script);
@@ -477,11 +477,7 @@ fn the_binary_survives_hostile_servers_with_a_defined_exit_code() {
             r.stderr
         );
         assert!(!r.stderr.contains("panicked"), "{name}: {}", r.stderr);
-        assert!(
-            t.elapsed() < Duration::from_secs(12),
-            "{name}: took {:?}",
-            t.elapsed()
-        );
+        assert!(t.elapsed() < HANG / 2, "{name}: took {:?}", t.elapsed());
         let lines = json_lines(&r.stdout);
         let last = lines
             .last()
