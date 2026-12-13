@@ -50,6 +50,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
+use crate::tls12_msg::MaxFragmentLength;
+
 use crate::ct;
 use crate::error::{Alert, Error, Result};
 use crate::hash::{Digest, Hash, MAX_OUTPUT_LEN};
@@ -1302,6 +1304,9 @@ pub struct Session12 {
     pub server_name: String,
     /// The ticket for resumption by ticket, when the server issued one.
     pub ticket: Option<Ticket12>,
+    /// The `max_fragment_length` negotiated when the session was made; it applies to every connection that resumes
+    /// the session (RFC 6066 section 4).
+    pub max_fragment_length: Option<MaxFragmentLength>,
 }
 
 impl fmt::Debug for Session12 {
@@ -1344,6 +1349,7 @@ impl Session12 {
             created_at_ms,
             server_name: String::from(server_name),
             ticket: None,
+            max_fragment_length: None,
         })
     }
 

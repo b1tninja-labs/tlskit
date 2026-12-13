@@ -278,8 +278,8 @@ write (alignment before key changes, no empty Handshake or Alert record, one ale
 `rfc_read view=normative` over sections 1 to 9 and 11 and Appendices B to F, and the plain text of 9.2, B.3.1.3, B.3.1.4 and
 Appendix D and E. The normative view prints only paragraphs that contain a BCP 14 keyword, so a rule stated without one (a
 structure's bounds, a figure) has no row. `docs/notes/compliance-rfc9846.md` lists what was read, the mutations and what was not.
-| `rfc5246.tsv` | 131 | 77 | 8 | 10 | 34 | 2 |
-| `rfc5246-updates.tsv` | 196 | 109 | 5 | 7 | 66 | 9 |
+| `rfc5246.tsv` | 131 | 87 | 8 | 0 | 34 | 2 |
+| `rfc5246-updates.tsv` | 196 | 116 | 5 | 0 | 66 | 9 |
 
 The summary lines above are checked by `tests/compliance_sync.rs`. Read them with care: `na` is mostly the SSL 2.0, finite-field,
 renegotiation, client-authentication-extension and certificate-content rows (`D8`: the core parses no X.509, the caller's
@@ -322,9 +322,9 @@ covers a rule, the row is `partial` and says so (6.1-26, 6.2.3.2-10).
 
 | Id | Item | Rows | Effort |
 |---|---|---|---|
-| B1 | TLS 1.2 client authentication, client role: client Certificate, CertificateVerify, a `Signer` for the client key, a caller hook that picks the chain from the request | 7.4.4-11, 7.4.4-12, 7.4.6-5, -7, -12, -15, -16, 7.4.8-2, -6, U8422-3.1-1, U8422-5.6-4 | L, 3 to 5 days |
-| B2 | The same, server role: send CertificateRequest, hand the chain and CertificateVerify to the Authenticator | 7.4.6-2b | M, 2 days after B1 |
-| B3 | `max_fragment_length` negotiation (the record layer already has `set_max_fragment`) | U6066-4-* | S, 1 day |
+| B1 | TLS 1.2 client authentication, client role: client Certificate, CertificateVerify, a `Signer` for the client key, a choice of chain from the request: **built**, rows `ok` | 7.4.4-11, 7.4.4-12, 7.4.6-5, -7, -12, -15, -16, 7.4.8-2, -6, U8422-3.1-1, U8422-5.6-4 | built |
+| B2 | The same, server role: send CertificateRequest, hand the chain and CertificateVerify to the Authenticator: **built**, row `ok` | 7.4.6-2b | built |
+| B3 | `max_fragment_length` negotiation (client option, server agreement, records bounded both ways, carried by sessions): **built 2026-12-13**, rows `ok`; not in the `tls` facade or DTLS 1.2 | U6066-4-* | built |
 | B4 | `status_request` client side: the extension, the CertificateStatus codec, a hook to the Authenticator (no OCSP parsing in the core) | U6066-8-2, -9, -17 | M, 2 days |
 | B5 | `TLS_FALLBACK_SCSV` option on the `tls` facade (its ClientHello is built outside `tls12`): **built 2026-12-05**, row `ok` | U7507-4-2 | built |
 | B6 | DigestInfo without NULL: the opt-in is **built 2026-12-05** (`RsaVerifyPolicy::AcceptMissingNullParameters`); flipping the default is the owner's decision | 4.7-5b | built; decision pending |

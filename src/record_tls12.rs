@@ -796,6 +796,10 @@ pub struct Tls12Receiver {
     policy: RecordVersionPolicy,
     endpoint: Endpoint,
     negotiated: bool,
+    /// The protection installed, for the bound on a protected record under a negotiated maximum.
+    protection: Option<Tls12Protection>,
+    /// The negotiated maximum plaintext fragment (RFC 6066 section 4), if any.
+    max_fragment: Option<usize>,
 }
 
 impl core::fmt::Debug for Tls12Receiver {
@@ -824,7 +828,43 @@ impl Tls12Receiver {
             policy: RecordVersionPolicy::Strict,
             endpoint: Endpoint::Client,
             negotiated: false,
+            protection: None,
+            max_fragment: None,
         }
+    }
+
+    /// Limits what the peer may send to plaintext fragments of `n` octets (RFC 6066 section 4): a longer
+    /// unprotected record, or a protected one longer than any protection of `n` octets can be (for CBC the padding
+    /// may be up to 256 octets), is `record_overflow` before decryption, and so is a record that decrypts to more.
+    ///
+    /// # Errors
+    ///
+    /// `Error::Invalid` unless `n` is between 1 and 2^14.
+    pub fn set_max_fragment(&mut self, n: usize) -> Result<()> {
+        if !(1..=MAX_PLAINTEXT_LEN).contains(&n) {
+            return Err(Error::Invalid("maximum fragment length"));
+        }
+        self.max_fragment = Some(n);
+        Ok(())
+    }
+
+    /// The longest record body accepted from the header alone.
+    fn record_limit(&self) -> usize {
+        let protected = if self.cipher.is_some() {
+            TLS12_MAX_CIPHERTEXT_LEN
+        } else {
+            MAX_PLAINTEXT_LEN
+        };
+        let Some(n) = self.max_fragment else {
+            return protected;
+        };
+        let negotiated = match self.protection.filter(|_| self.cipher.is_some()) {
+            // RFC 5246 section 6.2.3.2: IV, then content, MAC and up to 256 octets of padding in whole blocks.
+            Some(Tls12Protection::AesCbcHmac { mac, .. }) => 16 + (n + mac.len() + 256) / 16 * 16,
+            Some(p) => p.fragment_len(n),
+            None => n,
+        };
+        negotiated.min(protected)
     }
 
     /// Chooses how the record version field is checked (default [`RecordVersionPolicy::Strict`]).
@@ -856,6 +896,7 @@ impl Tls12Receiver {
     /// `Error::Invalid` or `Error::Unsupported` when the keys cannot build a cipher.
     pub fn install(&mut self, keys: &Tls12WriteKeys) -> Result<()> {
         self.cipher = Some(Tls12Cipher::new(keys)?);
+        self.protection = Some(keys.protection);
         self.seq = 0;
         Ok(())
     }
@@ -901,12 +942,7 @@ impl Tls12Receiver {
             return Err(Error::Alert(Alert::ProtocolVersion));
         }
         let len = usize::from(h.length);
-        let limit = if self.cipher.is_some() {
-            TLS12_MAX_CIPHERTEXT_LEN
-        } else {
-            MAX_PLAINTEXT_LEN
-        };
-        if len > limit {
+        if len > self.record_limit() {
             return Err(Error::Alert(Alert::RecordOverflow));
         }
         // Plaintext application data is refused as soon as the header is in: the receiver never takes data that is
@@ -926,6 +962,9 @@ impl Tls12Receiver {
         } else {
             fragment.to_vec()
         };
+        if self.max_fragment.is_some_and(|n| data.len() > n) {
+            return Err(Error::Alert(Alert::RecordOverflow));
+        }
         // RFC 5246 section 6.2.1: zero-length Handshake, Alert and ChangeCipherSpec fragments MUST NOT be sent.
         if data.is_empty() && h.content_type != ContentType::ApplicationData {
             return Err(Error::Alert(Alert::UnexpectedMessage));

@@ -172,7 +172,7 @@ request to resume if the server_name extension "contains a different name" and "
 HostName is ASCII, A-labels for internationalized names, "DNS hostnames are case-insensitive", comparison algorithm in RFC 5890
 section 2.3.2.4.
 
-Implemented: the session id cache entry and the ticket plaintext (record version 2) both carry the name the session was
+Implemented: the session id cache entry and the ticket plaintext (record version 3, which adds the `max_fragment_length` of the session) both carry the name the session was
 created for (`Option<String>`, absent when the original hello had no server_name). `ServerHandshake::find_session` compares it
 with the resuming hello's name through `tls12_server_resume::server_names_match` (ASCII case-insensitive equality) and, on any
 difference, returns no session: a full handshake, never an alert, and the cached session stays for the right name. Both id and

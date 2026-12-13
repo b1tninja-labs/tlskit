@@ -905,6 +905,8 @@ fn load_store(
                     created_at_ms: created,
                     server_name: server,
                     ticket,
+                    // The facade this command drives never asks for `max_fragment_length`.
+                    max_fragment_length: None,
                 },
                 cfg_now,
             );

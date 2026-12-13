@@ -1190,6 +1190,7 @@ impl Config {
             certificate_request: self.certificate_request,
             alpn: self.alpn.clone(),
             request_certificate_status: self.certificate_status,
+            max_fragment_length: None,
         }
     }
 

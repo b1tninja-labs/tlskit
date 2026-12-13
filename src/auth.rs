@@ -423,8 +423,9 @@ pub struct ClientCredential {
     /// The signature schemes the certificates of `chain` are signed with (the crate parses no certificate, so the
     /// caller says): each of them is a scheme the request must accept for certificates, its `signature_algorithms_cert`
     /// or else its `signature_algorithms`, for the chain to be preferred (RFC 9846 section 4.5.1.2). A chain that
-    /// does not fit is the fallback, used only when no chain fits and never when it involves SHA-1 the request does
-    /// not accept. Empty: not stated, the chain always fits.
+    /// does not fit is the TLS 1.3 fallback, used only when no chain fits and never when it involves SHA-1 the request
+    /// does not accept; the TLS 1.2 and DTLS 1.2 client never sends it (RFC 5246 section 7.4.4). Empty: not stated,
+    /// the chain always fits.
     pub chain_signature_schemes: Vec<SignatureScheme>,
     /// The DER `SubjectPublicKeyInfo` of the signer's key, sent as the single entry of the Certificate when the server
     /// selected the raw public key type for the client (RFC 7250: [`CertificateType::RAW_PUBLIC_KEY`]). A credential
