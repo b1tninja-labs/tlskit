@@ -999,6 +999,12 @@ const INVENTORY: &[(&str, &str, Class, &str)] = &[
         "the DTLS 1.3 server engines of every peer address: their secrets and queued plaintext",
     ),
     (
+        "dtls_assoc.rs",
+        "AssociationTable",
+        Class::Secret,
+        "the DTLS 1.2 server engines of every peer address: their secrets and queued plaintext",
+    ),
+    (
         "dtls13_server.rs",
         "Config",
         Class::Secret,
@@ -2925,6 +2931,11 @@ const WIPES: &[(&str, &str, Wipe)] = &[
         ViaGeneric("dtls13_server.rs", "Server"),
     ),
     (
+        "dtls_assoc.rs",
+        "AssociationTable",
+        ViaGeneric("tls12_server.rs", "Secret"),
+    ),
+    (
         "dtls_server.rs",
         "Config",
         No(
@@ -4171,6 +4182,10 @@ fn dtls_server_peer(cov: &mut Coverage) {
     assert!(server.is_established() && client.is_established());
     assert_debug_clean("dtls_server::Server", &server, &marks);
     cov.hit("dtls_server.rs", "Server");
+    let table: tlskit::dtls_assoc::AssociationTable<&str> =
+        tlskit::dtls_assoc::AssociationTable::new(2);
+    assert_debug_clean("dtls_assoc::AssociationTable", &table, &marks);
+    cov.hit("dtls_assoc.rs", "AssociationTable");
     client.send_application_data(&plain).unwrap();
     let d = client.poll_transmit().unwrap();
     server.handle_datagram(50, &d).unwrap();

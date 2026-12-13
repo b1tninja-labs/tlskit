@@ -67,7 +67,8 @@ Section numbers quoted in the source comments for these were taken from the firs
 - `MIN_PMTU` = 13 (record header) + 24 (explicit nonce and tag) + 12 (handshake header) + 1 octet of data.
 - Record-size back-off (RFC 6347 §4.1.1.1 ¶15-17, read 2026-12-04): `BACKOFF_AFTER` 2 unanswered timer-driven retransmissions
   (the RFC says "2-3" seems appropriate), then halving at every further 2 down to `Config::min_pmtu` (default 512, this crate's
-  choice). No connection ids, no
+  choice). The server applies the same rule (`Config::min_pmtu` there too, 2026-12-13), and `set_pmtu` on either engine
+  takes a size the transport reported, for the next record sealed (§4.1.1.1 ¶7, read 2026-12-13). No connection ids, no
   resumption, no renegotiation, no client certificates, no server role (`dtls::server_handshake_with_cookie` is an
   open, ignored stub in `tests/dtls.rs`).
 - An unauthenticated record never causes an alert (§4.1.2.7, read).

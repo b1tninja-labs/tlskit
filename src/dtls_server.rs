@@ -15,7 +15,8 @@
 //!
 //! - [`Server::handle_datagram`] takes exactly one received datagram. Invalid records are discarded silently (RFC 6347
 //!   section 4.1.2.7); an `Err` is fatal and the alert, if one is due, is already queued.
-//! - [`Server::poll_transmit`] returns one datagram at a time, each at most [`Config::pmtu`] octets.
+//! - [`Server::poll_transmit`] returns one datagram at a time, each at most [`Config::pmtu`] octets
+//!   ([`Server::set_pmtu`] changes the size of a running server).
 //! - [`Server::next_deadline`] says when [`Server::handle_timeout`] must be called; it retransmits the server's last
 //!   flight with the back-off of [`crate::dtls_timer`].
 //! - [`Server::poll_event`] yields the [`crate::dtls::Event`]s; [`Server::send_application_data`] sends one record.
@@ -44,12 +45,16 @@
 //!
 //! Flight 2 is `ServerHello`, `Certificate`, `ServerKeyExchange`, `ServerHelloDone` (epoch 0). Flight 4 is
 //! `ChangeCipherSpec` (epoch 0) and `Finished` (epoch 1). Each is kept as a list of record payloads with their
-//! epochs and sealed afresh at every retransmission (new record sequence numbers, the same `message_seq`, sections
-//! 4.1 and 4.2.2). A flight is repeated when the timer expires and when a repeat of the client's previous flight
+//! epochs, handshake messages whole, and cut into fragments and sealed afresh at every retransmission (new record
+//! sequence numbers, the same `message_seq`, sections 4.1 and 4.2.2). When timer-driven retransmissions of a flight
+//! get no answer the server backs off to a smaller datagram size, as the client does (section 4.1.1.1;
+//! [`Config::min_pmtu`]). A flight is repeated when the timer expires and when a repeat of the client's previous flight
 //! arrives (section 4.2.4), the latter at most once per [`dtls_timer::Config::dup_min_interval_ms`]. Flight 4 is the
 //! last flight: after the handshake is complete it is held for [`dtls_timer::Config::hold_ms`], and a repeat of the
 //! client's flight 3 (its `Finished` did not reach us, or ours did not reach it) still answers it. The old epoch is
-//! kept for that period on both sides and then retired. Records of epoch 1 that arrive before the client's
+//! kept for that period on both sides and then retired. From the moment the client's `Finished` verifies, an alert of
+//! epoch 0 is dropped: an unprotected record can no longer end the association (RFC 6347 sections 4.1 paragraph 11 and
+//! 4.1.2.7). Records of epoch 1 that arrive before the client's
 //! `ChangeCipherSpec` are held (a few datagrams) and read once it has been processed, and a `ChangeCipherSpec` that
 //! arrives before the `ClientKeyExchange` is remembered until that message has been processed.
 
@@ -57,7 +62,7 @@ use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
-use crate::dtls::Event;
+use crate::dtls::{DEFAULT_MIN_PMTU, Event, backed_off};
 use crate::dtls_cookie::{CookieGenerator, Verdict};
 use crate::dtls_frag::{self, Accepted, Fragment, Limits, Reassembler};
 use crate::dtls_timer::{self, Action, Retransmitter, Role};
@@ -97,6 +102,11 @@ pub struct Config {
     /// The largest datagram payload the caller can send (the path MTU less the IP and UDP headers, RFC 6347 section
     /// 4.1.1.1). Handshake messages are fragmented and records packed to fit it. At least [`MIN_PMTU`].
     pub pmtu: usize,
+    /// The smallest datagram size the record size may back off to (RFC 6347 section 4.1.1.1): the rule of
+    /// [`crate::dtls::Config::min_pmtu`], halving after every [`crate::dtls::BACKOFF_AFTER`] unanswered timer-driven
+    /// retransmissions. A value of at least [`Config::pmtu`] turns the back-off off. At least [`MIN_PMTU`]; the default
+    /// is [`crate::dtls::DEFAULT_MIN_PMTU`].
+    pub min_pmtu: usize,
     /// Retransmission timer values and budget (RFC 6347 section 4.2.4.1; the budget and the hold are this crate's
     /// policy).
     pub timer: dtls_timer::Config,
@@ -122,6 +132,7 @@ impl Config {
         Self {
             tls,
             pmtu: 1200,
+            min_pmtu: DEFAULT_MIN_PMTU,
             timer: dtls_timer::Config::default(),
             reassembly: Limits::default(),
             require_cookie: true,
@@ -138,6 +149,7 @@ impl core::fmt::Debug for Config {
         f.debug_struct("dtls_server::Config")
             .field("tls", &self.tls)
             .field("pmtu", &self.pmtu)
+            .field("min_pmtu", &self.min_pmtu)
             .field("require_cookie", &self.require_cookie)
             .field("cookie_period_ms", &self.cookie_period_ms)
             .finish_non_exhaustive()
@@ -165,6 +177,9 @@ enum Phase {
 }
 
 /// One record payload of a flight, with the epoch it is sent in.
+///
+/// A handshake item holds a whole message in DTLS form (offset 0, fragment length = length): it is cut into fragments
+/// when the flight is sealed, so that a retransmission can use a smaller datagram size.
 struct Item {
     epoch: u16,
     content_type: ContentType,
@@ -186,7 +201,10 @@ pub struct Server {
     require_cookie: bool,
     cookie_period_ms: u64,
     address: Vec<u8>,
+    /// The datagram size records are packed to now: [`Config::pmtu`], smaller after back-off.
     pmtu: usize,
+    /// The floor of the back-off ([`Config::min_pmtu`], at most the current size).
+    min_pmtu: usize,
     timer: Retransmitter,
     phase: Phase,
     /// The scratch buffer for a fragmented `ClientHello` before the cookie is valid, with its `message_seq`.
@@ -210,6 +228,8 @@ pub struct Server {
     peer_alert: Option<Alert>,
     /// Set when the receive side moved to a new epoch.
     epoch_advanced: bool,
+    /// The client's `Finished` has verified; stays set when the association ends.
+    finished: bool,
 }
 
 impl core::fmt::Debug for Server {
@@ -228,10 +248,13 @@ impl Server {
     /// # Errors
     ///
     /// [`Error::Invalid`] for a configuration the engine refuses (see [`ServerHandshake::new_dtls`]), a `pmtu`
-    /// below [`MIN_PMTU`], a zero `cookie_period_ms`, or unusable reassembly limits.
+    /// or `min_pmtu` below [`MIN_PMTU`], a zero `cookie_period_ms`, or unusable reassembly limits.
     pub fn new(config: Config, rng: Box<dyn Random + Send>) -> Result<Self> {
         if config.pmtu < MIN_PMTU {
             return Err(Error::Invalid("path MTU below the DTLS minimum"));
+        }
+        if config.min_pmtu < MIN_PMTU {
+            return Err(Error::Invalid("minimum path MTU below the DTLS minimum"));
         }
         if config.cookie_period_ms == 0 {
             return Err(Error::Invalid("cookie period is zero"));
@@ -250,6 +273,7 @@ impl Server {
             cookie_period_ms: config.cookie_period_ms,
             address: config.client_address,
             pmtu: config.pmtu,
+            min_pmtu: config.min_pmtu.min(config.pmtu),
             timer: Retransmitter::new(Role::Server, config.timer),
             phase: Phase::Listen,
             hello_buffer: None,
@@ -264,6 +288,7 @@ impl Server {
             peer_duplicate: false,
             peer_alert: None,
             epoch_advanced: false,
+            finished: false,
         })
     }
 
@@ -283,6 +308,21 @@ impl Server {
     #[must_use]
     pub fn is_stateless(&self) -> bool {
         self.phase == Phase::Listen
+    }
+
+    /// True from the moment the client's `Finished` verified, whatever happened afterwards.
+    pub(crate) const fn finished_verified(&self) -> bool {
+        self.finished
+    }
+
+    /// True while part of a `ClientHello` whose cookie has not been looked at yet is buffered.
+    pub(crate) const fn holds_partial_hello(&self) -> bool {
+        self.hello_buffer.is_some()
+    }
+
+    /// True when [`Server::poll_event`] has something to yield.
+    pub(crate) fn has_events(&self) -> bool {
+        !self.events.is_empty()
     }
 
     /// The negotiated cipher suite, once a `ClientHello` has been accepted.
@@ -334,7 +374,33 @@ impl Server {
         self.engine.client_server_name()
     }
 
-    /// The next datagram to send, if any. Each is at most [`Config::pmtu`] octets.
+    /// The datagram size the server packs to now: [`Config::pmtu`] or the last [`Server::set_pmtu`], smaller once
+    /// retransmissions get no answer (see [`Config::min_pmtu`]).
+    #[must_use]
+    pub const fn current_pmtu(&self) -> usize {
+        self.pmtu
+    }
+
+    /// Tells the engine the path MTU, as the datagram payload size, when the transport reports one (RFC 6347 section
+    /// 4.1.1.1). Every record sealed from now on fits it: the next transmission of a flight is cut afresh and
+    /// application data that does not fit is refused. Datagrams already queued for [`Server::poll_transmit`] are not
+    /// changed. The back-off floor [`Config::min_pmtu`] is lowered to `pmtu` when it is above it.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] below [`MIN_PMTU`]; nothing changes.
+    pub fn set_pmtu(&mut self, pmtu: usize) -> Result<()> {
+        if pmtu < MIN_PMTU {
+            return Err(Error::Invalid("path MTU below the DTLS minimum"));
+        }
+        self.pmtu = pmtu;
+        self.min_pmtu = self.min_pmtu.min(pmtu);
+        self.tx.set_pmtu(Some(pmtu));
+        Ok(())
+    }
+
+    /// The next datagram to send, if any. Each is at most [`Config::pmtu`] octets (or the size last given to
+    /// [`Server::set_pmtu`], for those queued after it).
     pub fn poll_transmit(&mut self) -> Option<Vec<u8>> {
         self.out.pop_front()
     }
@@ -368,6 +434,10 @@ impl Server {
             return Ok(());
         }
         let action = self.timer.handle_timeout(now_ms);
+        if action == Action::Retransmit {
+            self.pmtu = backed_off(self.pmtu, self.min_pmtu, self.timer.retransmits());
+            self.tx.set_pmtu(Some(self.pmtu));
+        }
         match self.run_action(now_ms, action) {
             Ok(()) => Ok(()),
             Err(e) => Err(self.fail(e)),
@@ -504,17 +574,14 @@ impl Server {
         }
     }
 
-    /// Fragments one DTLS-form message into record payloads of `epoch`.
-    fn push_message(&self, flight: &mut Vec<Item>, epoch: u16, message: &[u8]) -> Result<()> {
-        let f = Fragment::parse(message)?;
-        let max = self.max_plaintext_len(epoch)?;
-        for data in dtls_frag::fragment_message(f.msg_type, f.message_seq, f.body, max)? {
-            flight.push(Item {
-                epoch,
-                content_type: ContentType::Handshake,
-                data,
-            });
-        }
+    /// Adds one DTLS-form message to a flight; it is fragmented when the flight is sealed.
+    fn push_message(flight: &mut Vec<Item>, epoch: u16, message: &[u8]) -> Result<()> {
+        Fragment::parse(message)?;
+        flight.push(Item {
+            epoch,
+            content_type: ContentType::Handshake,
+            data: message.to_vec(),
+        });
         Ok(())
     }
 
@@ -528,31 +595,59 @@ impl Server {
         self.run_action(now_ms, action)
     }
 
-    /// Seals the held flight and queues it as datagrams: records are packed until the next would pass the PMTU.
+    /// Seals the held flight and queues it as datagrams: handshake messages are cut to fit the current datagram size
+    /// and records are packed until the next would pass it.
     fn emit_flight(&mut self) -> Result<()> {
         let flight = core::mem::take(&mut self.flight);
-        let mut result = Ok(());
+        let result = self.seal_flight(&flight);
+        self.flight = flight;
+        result
+    }
+
+    fn seal_flight(&mut self, flight: &[Item]) -> Result<()> {
         let mut datagram = Vec::new();
-        for item in &flight {
-            let len = match self.record_len(item.epoch, item.data.len()) {
-                Ok(len) => len,
-                Err(e) => {
-                    result = Err(e);
-                    break;
+        let mut result = Ok(());
+        'items: for item in flight {
+            let payloads = if item.content_type == ContentType::Handshake {
+                let max = match self.max_plaintext_len(item.epoch) {
+                    Ok(max) => max,
+                    Err(e) => {
+                        result = Err(e);
+                        break;
+                    }
+                };
+                match Fragment::parse(&item.data).and_then(|f| {
+                    dtls_frag::fragment_message(f.msg_type, f.message_seq, f.body, max)
+                }) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        result = Err(e);
+                        break;
+                    }
                 }
+            } else {
+                alloc::vec![item.data.clone()]
             };
-            if !datagram.is_empty() && datagram.len() + len > self.pmtu {
-                self.out.push_back(core::mem::take(&mut datagram));
-            }
-            if let Err(e) = self.seal(item.epoch, item.content_type, &item.data, &mut datagram) {
-                result = Err(e);
-                break;
+            for data in &payloads {
+                let len = match self.record_len(item.epoch, data.len()) {
+                    Ok(len) => len,
+                    Err(e) => {
+                        result = Err(e);
+                        break 'items;
+                    }
+                };
+                if !datagram.is_empty() && datagram.len() + len > self.pmtu {
+                    self.out.push_back(core::mem::take(&mut datagram));
+                }
+                if let Err(e) = self.seal(item.epoch, item.content_type, data, &mut datagram) {
+                    result = Err(e);
+                    break 'items;
+                }
             }
         }
         if !datagram.is_empty() {
             self.out.push_back(datagram);
         }
-        self.flight = flight;
         result
     }
 
@@ -857,6 +952,12 @@ impl Server {
     }
 
     fn on_alert(&mut self, now_ms: u64, record: &DtlsReceived) -> Result<()> {
+        // Once the client's Finished has verified, its alerts are protected: a plaintext one may be anyone's. (The
+        // other unprotected records cannot end or change the association: at most a repeated handshake record has the
+        // held last flight sent again.)
+        if self.finished && record.epoch == 0 {
+            return Ok(());
+        }
         let [level, _] = *record.data.as_slice() else {
             return Ok(()); // malformed: discarded
         };
@@ -887,7 +988,7 @@ impl Server {
                 Output::Handshake(message) => {
                     let epoch = self.tx.current_epoch();
                     let mut items = flight.take().unwrap_or_default();
-                    self.push_message(&mut items, epoch, &message)?;
+                    Self::push_message(&mut items, epoch, &message)?;
                     flight = Some(items);
                 }
                 Output::ChangeCipherSpec => {
@@ -911,6 +1012,7 @@ impl Server {
                 }
                 Output::Established => {
                     self.phase = Phase::Established;
+                    self.finished = true;
                     self.events.push_back(Event::HandshakeComplete);
                     self.future.clear();
                     // Epoch 0 stays in both directions, and the flight stays held, for a repeat of the client's

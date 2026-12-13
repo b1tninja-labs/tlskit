@@ -18,6 +18,7 @@ src/dtls13_flight.rs	=dtls13_client,dtls13_server
 src/dtls13_handshake.rs	=dtls13_client,dtls13_server
 src/dtls13_keys.rs	=dtls13
 src/dtls13_server.rs	cnsa2,dtls13,dtls13_rest,noleak,rfc9973,tls13_mldsa
+src/dtls_assoc.rs	compliance_dtls12,noleak
 src/dtls_cookie.rs	apigaps,audit_dtls,compliance_dtls12,dtls,dtls_cookie,dtls_server,fuzz_sweep,noleak,rdp_needs,review_dtls,robustness,send,smallfixes
 src/dtls_frag.rs	apigaps,audit_dtls,compliance_dtls12,compliance_rfc5246,dtls,dtls_frag,dtls_server,fuzz_sweep,noleak,rdp_needs,review_dtls,robustness,smallfixes
 src/dtls_server.rs	apigaps,client_auth,compliance_dtls12,dtls,dtls13_rest,dtls_server,noleak,send,smallfixes
@@ -30,13 +31,13 @@ src/record.rs	apigaps,audit_dtls,audit_hash,audit_record,audit_rsa,audit_tls12,a
 src/dtls13_assoc.rs	dtls13,noleak
 src/dtls13_auth.rs	=dtls13_client,dtls13_server
 src/dtls13_psk.rs	cnsa2,dtls13_rest,noleak,rfc9973
-src/dtls_dual.rs	dtls13_rest,noleak
+src/dtls_dual.rs	compliance_dtls12,dtls13_rest,noleak
 src/record_dtls.rs	=record
 src/record_tls10.rs	=tls10,tls10_server
 src/record_tls12.rs	=record
 src/record_tls13.rs	=record
 src/resume.rs	apigaps,audit_dtls,audit_hash,audit_record,audit_rsa,audit_tls12,audit_tls13,auth,bignum,client_auth,cnsa2,compliance_dtls12,compliance_rfc5246,compliance_rfc9846,constant_time,dtls,dtls13,dtls13_rest,dtls_frag,dtls_server,exporter,facade_options,facade_resume,fuzz_sweep,groups,hash,hkdf,hmac,legacy_tls,legacy_tls_facade,loopback,md5,noleak,pk_speed,prf,psk_early,rdp_needs,record,record_version,resume,review12,review13,review_dtls,review_wave3,rfc9973,robustness,robustness_servers,rsa,send,server_hardening12,sigverify,smallfixes,tls12,tls12_cbc,tls12_resume,tls12_server,tls13,tls13_mldsa,tls13_mlkem,tls13_server,tls_facade,traces,wipe,wycheproof,wycheproof_extra
-src/signer.rs	apigaps,audit_tls13,client_auth,cnsa2,compliance_rfc5246,compliance_rfc9846,dtls13,dtls13_rest,facade_options,groups,legacy_tls_facade,noleak,rfc9973,send,server_hardening12,smallfixes,tls13_mldsa,tls13_mlkem,tls_facade
+src/signer.rs	apigaps,audit_tls13,client_auth,cnsa2,compliance_dtls12,compliance_rfc5246,compliance_rfc9846,dtls13,dtls13_rest,facade_options,groups,legacy_tls_facade,noleak,rfc9973,send,server_hardening12,smallfixes,tls13_mldsa,tls13_mlkem,tls_facade
 src/sigverify.rs	apigaps,audit_tls13,client_auth,cnsa2,compliance_rfc5246,compliance_rfc9846,facade_options,fuzz_sweep,groups,legacy_tls,legacy_tls_facade,mldsa,noleak,review13,rfc9973,robustness,sigverify,tls13_mldsa
 src/tls.rs	apigaps,audit_dtls,audit_hash,audit_record,audit_rsa,audit_tls12,audit_tls13,auth,bignum,client_auth,cnsa2,compliance_dtls12,compliance_rfc5246,compliance_rfc9846,constant_time,dtls,dtls13,dtls13_rest,dtls_frag,dtls_server,exporter,facade_options,facade_resume,fuzz_sweep,groups,hash,hkdf,hmac,legacy_tls,legacy_tls_facade,lms_sign,loopback,md5,mlkem,noleak,pk_speed,prf,psk_early,rdp_needs,record,record_version,resume,review_dtls,review_wave3,rfc9973,robustness,robustness_servers,rsa,send,server_hardening12,server_hardening13,sigverify,smallfixes,tls12,tls12_cbc,tls12_resume,tls12_server,tls13,tls13_mldsa,tls13_mlkem,tls13_server,tls_facade,traces,wipe,wycheproof,wycheproof_extra
 src/tls12.rs	apigaps,audit_dtls,audit_tls12,audit_tls13,auth,client_auth,compliance_dtls12,compliance_rfc5246,compliance_rfc9846,dtls,dtls13_rest,dtls_server,exporter,facade_options,facade_resume,fuzz_sweep,groups,legacy_tls,legacy_tls_facade,loopback,noleak,psk_early,rdp_needs,record_version,resume,review12,review13,review_dtls,review_wave3,robustness,robustness_servers,second_reader,send,server_hardening12,smallfixes,tls12,tls12_cbc,tls12_resume,tls12_server,tls13_mldsa,tls13_mlkem,tls_facade

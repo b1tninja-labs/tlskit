@@ -567,6 +567,7 @@ see a new `==` on a secret in an `engine` file.
 | `src/cnsa2.rs` | public | - | 0 |
 | `src/dtls.rs` | engine | - | 0 |
 | `src/dtls13.rs` | engine | - | 0 |
+| `src/dtls_assoc.rs` | engine | - | 0 |
 | `src/dtls13_assoc.rs` | engine | - | 0 |
 | `src/dtls13_auth.rs` | engine | - | 1 |
 | `src/dtls13_client.rs` | engine | - | 1 |

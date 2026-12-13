@@ -56,7 +56,8 @@
 //! after every further 2, the client halves the size it packs to, never below [`Config::min_pmtu`]; the flight is
 //! kept as whole messages and cut afresh each time it is sealed. A flight answered by the peer, and a retransmission
 //! caused by a repeated peer flight rather than the timer, change nothing. The size stays down for the rest of the
-//! handshake (the handshake is short, and the RFC gives no way up).
+//! handshake (the handshake is short, and the RFC gives no way up). A caller whose transport reports the path MTU says
+//! so with [`Client::set_pmtu`].
 
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
@@ -131,6 +132,19 @@ impl Default for Config {
     }
 }
 
+/// RFC 6347 section 4.1.1.1: when repeated retransmissions of a flight get no response the path MTU may be the cause,
+/// so the next ones use a smaller datagram size; the rule of both DTLS 1.2 roles. `retransmission` is the number of
+/// the timer-driven retransmission about to be sent (1 for the first): after [`BACKOFF_AFTER`] of them have gone
+/// unanswered, and after every further [`BACKOFF_AFTER`], the size is halved, never below `min_pmtu` (which is at most
+/// `pmtu`).
+pub(crate) fn backed_off(pmtu: usize, min_pmtu: usize, retransmission: u32) -> usize {
+    if retransmission > BACKOFF_AFTER && (retransmission - 1) % BACKOFF_AFTER == 0 {
+        (pmtu / 2).max(min_pmtu)
+    } else {
+        pmtu
+    }
+}
+
 /// The timer settings the caller may choose: all three must make a schedule that can run.
 fn validate_timer(t: &dtls_timer::Config) -> Result<()> {
     if t.initial_ms == 0 {
@@ -201,6 +215,8 @@ struct Item {
 }
 
 /// The sans-I/O DTLS 1.2 client. See the module documentation.
+// Independent facts about the peer and the datagram in hand; an enum for each would only rename them.
+#[allow(clippy::struct_excessive_bools)]
 pub struct Client<A: Authenticator> {
     engine: Handshake,
     auth: A,
@@ -218,6 +234,8 @@ pub struct Client<A: Authenticator> {
     hello_seq: u16,
     /// The server has sent something other than a `HelloVerifyRequest`.
     server_replied: bool,
+    /// The server's `Finished` has verified.
+    finished: bool,
     flight: Vec<Item>,
     out: VecDeque<Vec<u8>>,
     events: VecDeque<Event>,
@@ -272,6 +290,7 @@ impl<A: Authenticator> Client<A> {
             phase: Phase::Hello,
             hello_seq: 0,
             server_replied: false,
+            finished: false,
             flight: Vec::new(),
             out: VecDeque::new(),
             events: VecDeque::new(),
@@ -326,6 +345,7 @@ impl<A: Authenticator> Client<A> {
             phase: Phase::Hello,
             hello_seq: 0,
             server_replied: false,
+            finished: false,
             flight: Vec::new(),
             out: VecDeque::new(),
             events: VecDeque::new(),
@@ -406,14 +426,33 @@ impl<A: Authenticator> Client<A> {
         self.cookie.received()
     }
 
-    /// The datagram size the client packs to now: [`Config::pmtu`] until retransmissions get no answer, then smaller
-    /// (see [`Config::min_pmtu`]).
+    /// The datagram size the client packs to now: [`Config::pmtu`] or the last [`Client::set_pmtu`], smaller once
+    /// retransmissions get no answer (see [`Config::min_pmtu`]).
     #[must_use]
     pub const fn current_pmtu(&self) -> usize {
         self.pmtu
     }
 
-    /// The next datagram to send, if any. Each is at most [`Config::pmtu`] octets.
+    /// Tells the engine the path MTU, as the datagram payload size, when the transport reports one (RFC 6347 section
+    /// 4.1.1.1). Every record sealed from now on fits it: the next retransmission of a flight is cut afresh and
+    /// application data that does not fit is refused. Datagrams already queued for [`Client::poll_transmit`] are not
+    /// changed. The back-off floor [`Config::min_pmtu`] is lowered to `pmtu` when it is above it.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] below [`MIN_PMTU`]; nothing changes.
+    pub fn set_pmtu(&mut self, pmtu: usize) -> Result<()> {
+        if pmtu < MIN_PMTU {
+            return Err(Error::Invalid("path MTU below the DTLS minimum"));
+        }
+        self.pmtu = pmtu;
+        self.min_pmtu = self.min_pmtu.min(pmtu);
+        self.tx.set_pmtu(Some(pmtu));
+        Ok(())
+    }
+
+    /// The next datagram to send, if any. Each is at most [`Config::pmtu`] octets (or the size last given to
+    /// [`Client::set_pmtu`], for those queued after it).
     pub fn poll_transmit(&mut self) -> Option<Vec<u8>> {
         self.out.pop_front()
     }
@@ -632,16 +671,10 @@ impl<A: Authenticator> Client<A> {
         result
     }
 
-    /// RFC 6347 section 4.1.1.1: when repeated retransmissions of a flight get no response the path MTU may be
-    /// the cause, so the next ones use a smaller datagram size. Called with the number of the timer-driven
-    /// retransmission about to be sent (1 for the first): after [`BACKOFF_AFTER`] of them have gone unanswered,
-    /// and after every further [`BACKOFF_AFTER`], the size is halved, never below [`Config::min_pmtu`].
+    /// Applies [`backed_off`] before the timer-driven retransmission number `retransmission` is sealed.
     fn back_off(&mut self, retransmission: u32) {
-        if retransmission > BACKOFF_AFTER && (retransmission - 1) % BACKOFF_AFTER == 0 {
-            let smaller = (self.pmtu / 2).max(self.min_pmtu);
-            self.pmtu = smaller;
-            self.tx.set_pmtu(Some(smaller));
-        }
+        self.pmtu = backed_off(self.pmtu, self.min_pmtu, retransmission);
+        self.tx.set_pmtu(Some(self.pmtu));
     }
 
     fn run_action(&mut self, now_ms: u64, action: Action) -> Result<()> {
@@ -831,6 +864,11 @@ impl<A: Authenticator> Client<A> {
     }
 
     fn on_alert(&mut self, now_ms: u64, record: &DtlsReceived) -> Result<()> {
+        // The epoch 0 keys are retired once the server's Finished has verified, but a datagram is opened whole before
+        // its records are handled, so a plaintext alert behind the Finished is still here: it may be anyone's.
+        if self.finished && record.epoch == 0 {
+            return Ok(());
+        }
         let [level, _] = *record.data.as_slice() else {
             return Ok(()); // malformed: discarded
         };
@@ -901,6 +939,7 @@ impl<A: Authenticator> Client<A> {
                     self.write_alert(fatal, alert);
                 }
                 Output::Established => {
+                    self.finished = true;
                     self.phase = Phase::Established;
                     self.events.push_back(Event::HandshakeComplete);
                     // The old epoch is no longer needed in either direction.
