@@ -19,9 +19,9 @@
 //! Beyond that, each opt-in: pre-shared keys, resumption from the tickets of [`Client::take_tickets`] and 0-RTT early data
 //! ([`crate::dtls13_psk`]), client certificates and post-handshake authentication ([`Client::set_client_credentials`]), the
 //! Connection ID ([`Config::connection_id`]) and the return routability check of RFC 9853 ([`Config::rrc`]); the
-//! dual-stack client is [`crate::dtls_dual`]. Not built: the keying material exporter, the loss shortcut of section 5.8.1
-//! and the idle timer reset of section 5.8.2 (the `ROADMAP.md` rows say which). `docs/notes/dtls13-handshake.md` is the
-//! reading record of the handshake and `docs/notes/dtls13-rest.md` of the rest.
+//! dual-stack client is [`crate::dtls_dual`]. The keying material exporter is [`Client::export_keying_material`]; the
+//! rule for a peer whose address changes is [`crate::dtls13_assoc::PeerAddress`]. `docs/notes/dtls13-handshake.md` is
+//! the reading record of the handshake and `docs/notes/dtls13-rest.md` of the rest.
 
 #![allow(clippy::doc_markdown)] // protocol message names such as ClientHello are not code
 use alloc::boxed::Box;
@@ -837,6 +837,7 @@ impl<A: Authenticator> Client<A> {
     /// from the server as `Error::Alert` (with [`Event::Alert`] queued and nothing sent back). A `close_notify` is
     /// not an error: it is [`Event::Closed`].
     pub fn handle_datagram(&mut self, now_ms: u64, datagram: &[u8]) -> Result<()> {
+        self.conn.link.clear_newest();
         if self.is_closed() {
             self.conn.repeat_alert();
             return Ok(());
@@ -1290,6 +1291,7 @@ impl<A: Authenticator> Client<A> {
         }
         self.transcript.push(whole_msg);
         let (c_ap, s_ap) = sched.application_secrets(&self.transcript.current()?)?;
+        self.conn.exporter_secret = Some(sched.exporter_secret(&self.transcript.current()?)?);
         self.conn.install_application(c_ap, s_ap)?;
         // The client's final flight: an empty Certificate when asked, then Finished, both in epoch 2.
         let mut flight = Vec::new();
@@ -1535,6 +1537,38 @@ impl<A: Authenticator> Client<A> {
     /// data does not fit one datagram (see [`Client::record_expansion`]).
     pub fn send_application_data(&mut self, now_ms: u64, data: &[u8]) -> Result<()> {
         self.conn.send_application_data(now_ms, data)
+    }
+
+    /// The keying material exporter (RFC 9846 section 7.5 under the `dtls13` labels of RFC 9147 section 5.9): `length`
+    /// octets for `label` and `context`, an absent context being the empty one. Both ends of an association get the
+    /// same octets. It uses the `exporter_secret`; there is no early exporter.
+    ///
+    /// # Errors
+    ///
+    /// `Error::Invalid` before the handshake is complete or after a failure, and the errors of
+    /// [`Tls13Exporter::export`](crate::exporter::Tls13Exporter::export) for a reserved or oversize label, context or
+    /// length.
+    pub fn export_keying_material(
+        &self,
+        label: &[u8],
+        context: &[u8],
+        length: usize,
+    ) -> Result<Vec<u8>> {
+        self.conn.export_keying_material(label, context, length)
+    }
+
+    /// Whether the datagram of the last [`Client::handle_datagram`] carried a record that authenticated and is newer,
+    /// by epoch and sequence number, than every record before it: the first two conditions of RFC 9146 section 6 for
+    /// sending to a new source address. The third, that the address receives, is a return routability check or the
+    /// application's own; [`crate::dtls13_assoc::PeerAddress`] applies the whole rule.
+    #[must_use]
+    pub const fn received_newest_record(&self) -> bool {
+        self.conn.link.newest_in_datagram()
+    }
+
+    /// How the last return routability check ended, once.
+    pub(crate) fn take_path_outcome(&mut self) -> Option<PathOutcome> {
+        self.conn.path_result.take()
     }
 
     /// Starts a `KeyUpdate` (RFC 9147 section 8); `request_peer` asks the server to update as well. Records go out

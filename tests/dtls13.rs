@@ -3462,9 +3462,216 @@ fn path_mtu_record_size_and_the_retransmission_back_off() {
     assert!(!sim.handshake_done());
 }
 
+/// The engine options of RFC 9147 sections 5.8.1 and 5.8.2 and the keying material exporter. (The options the test is
+/// named after, the dual stack, PSK and 0-RTT and client certificates, have their own tests in `dtls13_rest`.)
 #[test]
-#[ignore = "not implemented: DTLS 1.3 engine options: dual-stack DTLS 1.2/1.3 client, PSK and resumption, 0-RTT, client certificates (RFC 9147, docs/compliance/rfc9147.tsv)"]
-fn engine_options_dual_stack_psk_zero_rtt_and_client_certificates() {}
+fn engine_options_dual_stack_psk_zero_rtt_and_client_certificates() {
+    the_exporter_of_both_roles();
+    data_that_overtakes_the_clients_finished_brings_the_server_flight_again();
+    a_long_idle_time_returns_the_timer_to_its_initial_value();
+}
+
+/// `TLS-Exporter` (RFC 9846 section 7.5) with the `dtls13` prefix, written out from the handshake secret of a scripted
+/// peer and the transcript through the server's Finished.
+fn exporter_oracle(
+    handshake_secret: &[u8],
+    th_sf: &[u8],
+    label: &str,
+    ctx: &[u8],
+    n: usize,
+) -> Vec<u8> {
+    let empty = sha256(b"");
+    let derived = xl::<Sha256>(DTLS, handshake_secret, "derived", &empty, 32);
+    let master = tlskit::hkdf::extract::<Sha256>(&derived, &[0; 32]);
+    let secret = xl::<Sha256>(DTLS, master.as_bytes(), "exp master", th_sf, 32);
+    let inner = xl::<Sha256>(DTLS, &secret, label, &empty, 32);
+    xl::<Sha256>(DTLS, &inner, "exporter", &sha256(ctx), n)
+}
+
+fn the_exporter_of_both_roles() {
+    const LABEL: &[u8] = b"EXPERIMENTAL tlskit";
+    // The client against an independent server: no value before the handshake is complete, then the value of the
+    // RFC's formula under the DTLS labels.
+    let mut c = new_client(client_cfg(1200), 31);
+    let mut sv = ScriptedServer::new(ServerOpts::default());
+    let mut flight = Vec::new();
+    while let Some(d) = c.poll_transmit() {
+        flight.extend(sv.on_client_hello(&d));
+    }
+    let not_yet = Err(Error::Invalid("the handshake is not complete"));
+    assert_eq!(c.export_keying_material(LABEL, b"", 32), not_yet);
+    for d in &flight {
+        c.handle_datagram(1, d).unwrap();
+    }
+    assert!(c.is_established());
+    let hs = &sv.hs.as_ref().unwrap().handshake_secret;
+    for (ctx, n) in [(&b""[..], 32), (b"context", 32), (b"context", 77)] {
+        let want = exporter_oracle(hs, &sv.th_sf, "EXPERIMENTAL tlskit", ctx, n);
+        assert_eq!(c.export_keying_material(LABEL, ctx, n).unwrap(), want);
+    }
+    assert!(c.export_keying_material(b"master secret", b"", 32).is_err());
+    assert!(c.export_keying_material(LABEL, b"", 0).is_err());
+    // A clean closure keeps the value, a fatal alert takes it away.
+    let mut closed = Sim::new(
+        new_client(client_cfg(1200), 32),
+        new_server(server_cfg(1200), 33),
+        lossless(),
+        34,
+    );
+    closed.run(5_000);
+    closed.client.close().unwrap();
+    assert!(closed.client.export_keying_material(LABEL, b"", 32).is_ok());
+    let fatal = sv.wire.seal(3, ContentType13::Alert, &[2, 80]);
+    assert!(c.handle_datagram(2, &fatal).is_err());
+    assert_eq!(c.export_keying_material(LABEL, b"", 32), not_yet);
+
+    // Both roles agree, for either hash of the suites; the server has nothing until the client's Finished verified.
+    for (suite, seed) in [
+        (tlskit::tls13::CipherSuite::AES_128_GCM_SHA256, 41),
+        (tlskit::tls13::CipherSuite::AES_256_GCM_SHA384, 42),
+    ] {
+        let mut c = client_cfg(1200);
+        c.cipher_suites = vec![suite];
+        let mut client = new_client(c, seed);
+        let mut server = new_server(server_cfg(1200), seed + 100);
+        let finished = until_the_client_is_established(&mut client, &mut server);
+        assert_eq!(client.cipher_suite(), Some(suite));
+        assert_eq!(server.export_keying_material(LABEL, b"x", 48), not_yet);
+        for d in &finished {
+            server.handle_datagram(30, d).unwrap();
+        }
+        let got = client.export_keying_material(LABEL, b"x", 48).unwrap();
+        assert_eq!(server.export_keying_material(LABEL, b"x", 48).unwrap(), got);
+        assert_ne!(client.export_keying_material(LABEL, b"y", 48).unwrap(), got);
+    }
+}
+
+/// Runs the two engines until the client has completed, and returns its final flight, not yet delivered.
+fn until_the_client_is_established(
+    client: &mut tlskit::dtls13_client::Client<Auth>,
+    server: &mut tlskit::dtls13_server::Server<tlskit::signer::EcdsaSigner>,
+) -> Vec<Vec<u8>> {
+    for now in 0..10 {
+        let mut up = Vec::new();
+        while let Some(d) = client.poll_transmit() {
+            up.push(d);
+        }
+        if client.is_established() {
+            return up;
+        }
+        for d in &up {
+            server.handle_datagram(now, d).unwrap();
+        }
+        while let Some(d) = server.poll_transmit() {
+            client.handle_datagram(now, &d).unwrap();
+        }
+    }
+    panic!("the client did not complete");
+}
+
+fn drain(next: impl FnMut() -> Option<Vec<u8>>) -> Vec<Vec<u8>> {
+    std::iter::from_fn(next).collect()
+}
+
+/// A plaintext handshake record: the server's flight starts with its ServerHello.
+fn is_server_hello(d: &[u8]) -> bool {
+    d.first() == Some(&22)
+}
+
+/// RFC 9147 section 5.8.1 paragraph 10: the client's Finished is lost and its application data arrives.
+fn data_that_overtakes_the_clients_finished_brings_the_server_flight_again() {
+    let mut client = new_client(client_cfg(1200), 51);
+    let mut server = new_server(server_cfg(1200), 52);
+    let lost = until_the_client_is_established(&mut client, &mut server);
+    assert!(!lost.is_empty() && !server.is_established());
+    client.send_application_data(20, b"first").unwrap();
+    client.send_application_data(20, b"second").unwrap();
+    let data = drain(|| client.poll_transmit());
+    // Long before any timer of the server is due.
+    assert!(server.next_deadline().unwrap() > 100);
+    server.handle_datagram(20, &data[0]).unwrap();
+    let again = drain(|| server.poll_transmit());
+    assert!(
+        again.iter().any(|d| is_server_hello(d)),
+        "the flight goes again at once"
+    );
+    // Once for a flight: more data brings nothing.
+    server.handle_datagram(21, &data[1]).unwrap();
+    assert!(drain(|| server.poll_transmit()).is_empty());
+    // The client, too, is far from its own timer: it sends its Finished again because of what it just received.
+    for d in &again {
+        client.handle_datagram(40, d).unwrap();
+    }
+    for d in drain(|| client.poll_transmit()) {
+        server.handle_datagram(60, &d).unwrap();
+    }
+    assert!(server.is_established());
+    let events: Vec<_> = std::iter::from_fn(|| server.poll_event()).collect();
+    assert_eq!(app_data(&events), [b"first".to_vec(), b"second".to_vec()]);
+
+    // In order (the Finished first), the data brings no flight.
+    let mut client = new_client(client_cfg(1200), 53);
+    let mut server = new_server(server_cfg(1200), 54);
+    for d in until_the_client_is_established(&mut client, &mut server) {
+        server.handle_datagram(10, &d).unwrap();
+    }
+    drain(|| server.poll_transmit());
+    client.send_application_data(20, b"first").unwrap();
+    for d in drain(|| client.poll_transmit()) {
+        server.handle_datagram(20, &d).unwrap();
+    }
+    assert!(drain(|| server.poll_transmit()).is_empty());
+}
+
+/// RFC 9147 section 5.8.2 paragraph 5: after ten times the current timer value without traffic, the timer is the
+/// initial one again.
+fn a_long_idle_time_returns_the_timer_to_its_initial_value() {
+    // 200 ms each way: a round trip of 400 ms, so the measured timer is 600 ms.
+    let net = Net {
+        latency_ms: 200,
+        ..Net::default()
+    };
+    let mut sim = new_pair(1200, |_| {}, |_| {}, net, 61);
+    sim.run(5_000);
+    assert!(sim.handshake_done());
+    // The last thing the client heard.
+    let heard = |sim: &Sim| {
+        let l = sim.log.iter().rev().find(|l| l.0 == Dir::ServerToClient);
+        l.unwrap().3 + 200
+    };
+    // The timer of a KeyUpdate started `idle` ms after `last`; the update then completes.
+    let timer_after = |sim: &mut Sim, last: u64, idle: u64| {
+        sim.now = last + idle;
+        sim.client.key_update(sim.now, false).unwrap();
+        let timer = sim.client.next_deadline().unwrap() - sim.now;
+        sim.run(sim.now + 2_000);
+        assert!(
+            !sim.client.is_closed(),
+            "{idle} {:?} {:?}",
+            sim.cerr,
+            sim.serr
+        );
+        timer
+    };
+    let last = heard(&sim);
+    assert_eq!(timer_after(&mut sim, last, 5_999), 600);
+    let last = heard(&sim);
+    assert_eq!(timer_after(&mut sim, last, 6_000), 1_000);
+    // It is measured again, and traffic in either direction is not idleness.
+    let last = heard(&sim);
+    assert_eq!(timer_after(&mut sim, last, 3_000), 600);
+    for round in 0..4 {
+        sim.run(sim.now + 4_000);
+        if round % 2 == 0 {
+            sim.send_client(b"up");
+        } else {
+            sim.send_server(b"down");
+        }
+    }
+    sim.run(sim.now + 500);
+    let now = sim.now;
+    assert_eq!(timer_after(&mut sim, now, 4_000), 600);
+}
 
 /// Runs the datagrams between one client and the table (the address key `"peer"`) until both are quiet.
 fn table_pump(
@@ -4154,9 +4361,266 @@ fn a_receiver_accepts_the_connection_ids_it_issued_and_no_others() {
     assert!(out.discarded.contains(&Discard13::ConnectionId));
 }
 
+type EcdsaServer = tlskit::dtls13_server::Server<tlskit::signer::EcdsaSigner>;
+type Address = tlskit::dtls13_assoc::PeerAddress<&'static str>;
+
+/// An established pair with a connection ID each way.
+fn cid_pair(
+    client_cid: usize,
+    rrc: bool,
+    seed: u64,
+) -> (tlskit::dtls13_client::Client<Auth>, EcdsaServer) {
+    let mut c = client_cfg(1200);
+    c.connection_id = Some(vec![0xC1; client_cid]);
+    c.rrc = rrc;
+    let mut s = server_cfg(1200);
+    s.connection_id = Some(vec![0x51]);
+    s.rrc = rrc;
+    let mut sim = Sim::new(
+        new_client(c, seed),
+        new_server(s, seed + 1),
+        lossless(),
+        seed + 2,
+    );
+    sim.run(5_000);
+    assert!(sim.handshake_done());
+    let (mut client, mut server) = (sim.client, sim.server);
+    while client.poll_event().is_some() {}
+    while server.poll_event().is_some() {}
+    (client, server)
+}
+
+/// One application data datagram of the client.
+fn datagram(client: &mut tlskit::dtls13_client::Client<Auth>, data: &[u8]) -> Vec<u8> {
+    client.send_application_data(6_000, data).unwrap();
+    let d = client.poll_transmit().unwrap();
+    assert_eq!(client.poll_transmit(), None);
+    d
+}
+
+/// What `path` has to send, with destinations.
+fn sends<P: tlskit::dtls13_assoc::PathPeer>(
+    path: &mut Address,
+    peer: &mut P,
+) -> Vec<(&'static str, Vec<u8>)> {
+    std::iter::from_fn(|| path.poll_transmit(peer)).collect()
+}
+
+/// The client answers a challenge: its one `path_response` or `path_drop`.
+fn answer(client: &mut tlskit::dtls13_client::Client<Auth>, challenge: &[u8]) -> Vec<u8> {
+    client.handle_datagram(6_000, challenge).unwrap();
+    let d = client.poll_path_response().unwrap();
+    assert_eq!(client.poll_path_response(), None);
+    d
+}
+
+/// RFC 9146 section 6 and RFC 9147 section 11 paragraph 7: the address a peer is sent to changes only for a datagram
+/// that authenticated, is newer than any before it, and whose source has been shown to receive (here by the return
+/// routability check of RFC 9853, sections 5.1 and 5.2, or by the application).
 #[test]
-#[ignore = "not implemented: the peer address update rule of RFC 9146 section 6 (the engines see no addresses; see the return routability check row)"]
-fn peer_address_update_waits_for_a_return_routability_check() {}
+fn peer_address_update_waits_for_a_return_routability_check() {
+    let (mut client, mut server) = cid_pair(4, true, 71);
+    let mut path = Address::new("A");
+    let feed = |path: &mut Address, server: &mut EcdsaServer, from, d: &[u8]| {
+        path.handle_datagram(server, 6_000, from, d).unwrap();
+    };
+
+    // Not verified: a damaged datagram moves nothing and starts nothing.
+    let old = datagram(&mut client, b"old");
+    let new = datagram(&mut client, b"new");
+    let mut bent = new.clone();
+    *bent.last_mut().unwrap() ^= 1;
+    feed(&mut path, &mut server, "B", &bent);
+    assert!(!server.received_newest_record());
+    assert!(sends(&mut path, &mut server).is_empty() && path.candidate().is_none());
+    // Not newer: a datagram from before the newest one, delayed or replayed, neither.
+    feed(&mut path, &mut server, "A", &new);
+    assert!(server.received_newest_record());
+    for d in [&old, &new] {
+        feed(&mut path, &mut server, "B", d);
+        assert!(!server.received_newest_record());
+        assert!(sends(&mut path, &mut server).is_empty() && path.candidate().is_none());
+    }
+    // Both are data all the same (section 6 paragraph 4).
+    let events: Vec<_> = std::iter::from_fn(|| server.poll_event()).collect();
+    assert_eq!(events.len(), 2, "{events:?}");
+
+    // Verified and newer, from another address: the address does not move yet. The challenge goes there, and what the
+    // server has to say still goes to the old one.
+    let d = datagram(&mut client, b"from B");
+    feed(&mut path, &mut server, "B", &d);
+    assert_eq!((*path.current(), path.candidate()), ("A", Some(&"B")));
+    server.send_application_data(6_000, b"reply").unwrap();
+    let out = sends(&mut path, &mut server);
+    assert_eq!(out.iter().map(|o| o.0).collect::<Vec<_>>(), ["B", "A"]);
+    // The response from somewhere else does not move it either; newer data from B asks again.
+    let response = answer(&mut client, &out[0].1);
+    feed(&mut path, &mut server, "C", &response);
+    assert_eq!(*path.current(), "A");
+    let d = datagram(&mut client, b"from B again");
+    feed(&mut path, &mut server, "B", &d);
+    let out = sends(&mut path, &mut server);
+    assert_eq!(out.iter().map(|o| o.0).collect::<Vec<_>>(), ["B"]);
+    let response = answer(&mut client, &out[0].1);
+    feed(&mut path, &mut server, "B", &response);
+    assert_eq!((*path.current(), path.candidate()), ("B", None));
+
+    // Unanswered: the timer ends the check and a late response changes nothing.
+    let d = datagram(&mut client, b"from D");
+    feed(&mut path, &mut server, "D", &d);
+    let out = sends(&mut path, &mut server);
+    let late = answer(&mut client, &out[0].1);
+    let due = server.next_deadline().unwrap();
+    assert_eq!(due, 7_000);
+    path.handle_timeout(&mut server, due).unwrap();
+    assert_eq!((*path.current(), path.candidate()), ("B", None));
+    feed(&mut path, &mut server, "D", &late);
+    assert_eq!(*path.current(), "B");
+
+    // A second change during a check: the answer of the first address binds nothing.
+    let (mut client, mut server) = cid_pair(4, true, 72);
+    let mut path = Address::new("A");
+    let d = datagram(&mut client, b"1");
+    feed(&mut path, &mut server, "B", &d);
+    let out = sends(&mut path, &mut server);
+    let response = answer(&mut client, &out[0].1);
+    let d = datagram(&mut client, b"2");
+    feed(&mut path, &mut server, "C", &d);
+    feed(&mut path, &mut server, "B", &response);
+    assert_eq!(*path.current(), "A");
+    // Newer data from the current address withdraws a claim.
+    let (mut client, mut server) = cid_pair(4, true, 73);
+    let mut path = Address::new("A");
+    let d = datagram(&mut client, b"1");
+    feed(&mut path, &mut server, "B", &d);
+    let out = sends(&mut path, &mut server);
+    let d = datagram(&mut client, b"2");
+    feed(&mut path, &mut server, "A", &d);
+    assert_eq!(path.candidate(), None);
+    let response = answer(&mut client, &out[0].1);
+    feed(&mut path, &mut server, "B", &response);
+    assert_eq!(*path.current(), "A");
+
+    // A newer epoch is newer, although its sequence numbers start again.
+    let (mut client, mut server) = cid_pair(4, true, 74);
+    let mut path = Address::new("A");
+    for i in 0..5 {
+        let d = datagram(&mut client, &[i]);
+        feed(&mut path, &mut server, "A", &d);
+    }
+    client.key_update(6_000, false).unwrap();
+    let update = client.poll_transmit().unwrap();
+    feed(&mut path, &mut server, "A", &update);
+    for (_, d) in sends(&mut path, &mut server) {
+        client.handle_datagram(6_000, &d).unwrap();
+    }
+    assert_eq!(client.send_epoch(), 4);
+    let d = datagram(&mut client, b"epoch 4");
+    feed(&mut path, &mut server, "B", &d);
+    assert_eq!(path.candidate(), Some(&"B"));
+
+    // The anti-amplification limit (RFC 9853 section 5 paragraph 1): the challenge carries the client's long
+    // connection ID, the datagram that claimed the address did not.
+    let (mut client, mut server) = cid_pair(200, true, 75);
+    let mut path = Address::new("A");
+    let d = datagram(&mut client, b"tiny");
+    feed(&mut path, &mut server, "B", &d);
+    assert!(sends(&mut path, &mut server).is_empty());
+    path.handle_timeout(&mut server, 7_000).unwrap();
+    let d = datagram(&mut client, &[7; 100]);
+    feed(&mut path, &mut server, "B", &d);
+    let out = sends(&mut path, &mut server);
+    assert!(out.len() == 1 && out[0].0 == "B" && out[0].1.len() <= 3 * d.len());
+
+    enhanced_check();
+    application_check_and_the_client_role();
+}
+
+/// RFC 9853 section 5.2: the old path is asked first.
+fn enhanced_check() {
+    let (mut client, mut server) = cid_pair(4, true, 81);
+    let mut path = Address::new("A").with_enhanced_check();
+    let feed = |path: &mut Address, server: &mut EcdsaServer, from, d: &[u8]| {
+        path.handle_datagram(server, 6_000, from, d).unwrap();
+    };
+    // The client still prefers the old path: path_response, and nothing moves.
+    let d = datagram(&mut client, b"1");
+    feed(&mut path, &mut server, "B", &d);
+    let out = sends(&mut path, &mut server);
+    assert_eq!(out.iter().map(|o| o.0).collect::<Vec<_>>(), ["A"]);
+    let response = answer(&mut client, &out[0].1);
+    feed(&mut path, &mut server, "A", &response);
+    assert_eq!((*path.current(), path.candidate()), ("A", None));
+    // It no longer does: path_drop, then the basic check of the new address.
+    let d = datagram(&mut client, b"2");
+    feed(&mut path, &mut server, "B", &d);
+    let out = sends(&mut path, &mut server);
+    client.set_current_path_preferred(false);
+    let dropped = answer(&mut client, &out[0].1);
+    feed(&mut path, &mut server, "A", &dropped);
+    assert_eq!(*path.current(), "A");
+    let out = sends(&mut path, &mut server);
+    assert_eq!(out.iter().map(|o| o.0).collect::<Vec<_>>(), ["B"]);
+    client.set_current_path_preferred(true);
+    let response = answer(&mut client, &out[0].1);
+    feed(&mut path, &mut server, "B", &response);
+    assert_eq!(*path.current(), "B");
+    // No answer on the old path: the basic check follows.
+    let d = datagram(&mut client, b"3");
+    feed(&mut path, &mut server, "C", &d);
+    assert_eq!(sends(&mut path, &mut server)[0].0, "B");
+    path.handle_timeout(&mut server, 7_000).unwrap();
+    let out = sends(&mut path, &mut server);
+    assert_eq!(out.iter().map(|o| o.0).collect::<Vec<_>>(), ["C"]);
+    let response = answer(&mut client, &out[0].1);
+    feed(&mut path, &mut server, "C", &response);
+    assert_eq!(*path.current(), "C");
+}
+
+/// Without `rrc` the application is the test of the new address; and the client applies the same rule to its server.
+fn application_check_and_the_client_role() {
+    let (mut client, mut server) = cid_pair(4, false, 91);
+    let mut path = Address::new("A");
+    let d = datagram(&mut client, b"1");
+    path.handle_datagram(&mut server, 6_000, "B", &d).unwrap();
+    assert!(sends(&mut path, &mut server).is_empty());
+    assert_eq!((*path.current(), path.candidate()), ("A", Some(&"B")));
+    assert!(!path.confirm(&"C"));
+    assert_eq!(*path.current(), "A");
+    assert!(path.confirm(&"B"));
+    assert_eq!((*path.current(), path.candidate()), ("B", None));
+    assert!(!path.confirm(&"A"), "an address that sent nothing newer");
+
+    let (mut client, mut server) = cid_pair(4, true, 92);
+    let mut path = Address::new("S");
+    server.send_application_data(6_000, b"moved").unwrap();
+    let d = server.poll_transmit().unwrap();
+    path.handle_datagram(&mut client, 6_000, "T", &d).unwrap();
+    let out = sends(&mut path, &mut client);
+    assert_eq!(out.iter().map(|o| o.0).collect::<Vec<_>>(), ["T"]);
+    server.handle_datagram(6_000, &out[0].1).unwrap();
+    let response = server.poll_path_response().unwrap();
+    path.handle_datagram(&mut client, 6_000, "T", &response)
+        .unwrap();
+    assert_eq!(*path.current(), "T");
+
+    // As the responder: the answer to a challenge goes to where the challenge came from.
+    let (mut client, mut server) = cid_pair(4, true, 93);
+    let mut path = Address::new("A");
+    client.begin_path_validation(6_000, false).unwrap();
+    let challenge = client.poll_path_probe().unwrap();
+    path.handle_datagram(&mut server, 6_000, "N", &challenge)
+        .unwrap();
+    let out = sends(&mut path, &mut server);
+    assert_eq!(out[0].0, "N");
+    client.handle_datagram(6_000, &out[0].1).unwrap();
+    assert_eq!(
+        client.poll_event(),
+        Some(Event::PathValidation(
+            tlskit::dtls13_server::PathOutcome::Validated
+        ))
+    );
+}
 
 /// RFC 9853 section 4: the message encodings and the rules a peer can check from outside, with a scripted server (its own
 /// key schedule, its own record protection) against the real client: the answer to a challenge is one protected

@@ -17,6 +17,7 @@ use crate::ct;
 use crate::dtls_frag::Message;
 use crate::dtls13_flight::{Kind, Link, Rx};
 use crate::error::{Alert, Error, Result};
+use crate::exporter::Tls13Exporter;
 use crate::hkdf::{DTLS13_PREFIX, expand_label_with_prefix};
 use crate::record::Tls13Suite;
 use crate::resume::Ticket13;
@@ -162,6 +163,13 @@ impl Schedule {
         self.ensure_master()?;
         let m = self.master.as_ref().ok_or(Error::Invalid("schedule"))?;
         derive(self.alg, m.as_bytes(), b"res master", th)
+    }
+
+    /// `exporter_secret` over `ClientHello..server Finished` (RFC 9846 section 7.1).
+    pub(crate) fn exporter_secret(&mut self, th: &[u8]) -> Result<Secret> {
+        self.ensure_master()?;
+        let m = self.master.as_ref().ok_or(Error::Invalid("schedule"))?;
+        derive(self.alg, m.as_bytes(), b"exp master", th)
     }
 
     /// `verify_data` of a Finished (RFC 9846 section 4.5.3) with the DTLS prefix on `finished_key`.
@@ -648,6 +656,10 @@ pub(crate) struct Conn {
     pub(crate) client: bool,
     /// A CNSA 2.0 preset association (see [`crate::cnsa2`]).
     pub(crate) cnsa2: bool,
+    /// The `exporter_secret`, until the association fails.
+    pub(crate) exporter_secret: Option<Secret>,
+    /// How the last return routability check ended, for the caller-side address rule.
+    pub(crate) path_result: Option<PathOutcome>,
     pub(crate) tx_secret: Option<Secret>,
     pub(crate) rx_secret: Option<Secret>,
     /// The next sending secret, derived when a `KeyUpdate` was sent and used once it is acknowledged.
@@ -746,6 +758,8 @@ impl Conn {
             suite: None,
             events: VecDeque::new(),
             client,
+            exporter_secret: None,
+            path_result: None,
             tx_secret: None,
             rx_secret: None,
             pending_tx: None,
@@ -797,6 +811,7 @@ impl Conn {
             self.failed = Some(a);
         }
         self.phase = Phase::Dead;
+        self.exporter_secret = None;
         self.link.clear();
         match e {
             Error::Alert(_) => e,
@@ -991,6 +1006,7 @@ impl Conn {
         // Every other alert is fatal in TLS 1.3 whatever its level.
         self.link.note_closure(epoch, seq);
         self.phase = Phase::Dead;
+        self.exporter_secret = None;
         self.link.clear();
         self.events.push_back(Event::Alert(a));
         self.peer_alert = Some(a);
@@ -1027,6 +1043,7 @@ impl Conn {
         }
         let mut m = alloc::vec![RRC_PATH_CHALLENGE];
         m.extend_from_slice(&cookie);
+        self.link.touch(now);
         let dg = self.link.seal_rrc(&m)?;
         let deadline = now.saturating_add(r.timer_ms);
         r.challenge = Some(Challenge {
@@ -1054,6 +1071,7 @@ impl Conn {
         };
         if r.challenge.as_ref().is_some_and(|c| now >= c.deadline) {
             r.challenge = None;
+            self.path_result = Some(PathOutcome::TimedOut);
             self.events
                 .push_back(Event::PathValidation(PathOutcome::TimedOut));
         }
@@ -1110,6 +1128,7 @@ impl Conn {
                     (_, false) => return Ok(()),
                 };
                 r.challenge = None;
+                self.path_result = Some(outcome);
                 self.events.push_back(Event::PathValidation(outcome));
             }
         }
@@ -1488,7 +1507,29 @@ impl Conn {
         {
             self.key_update(now, false)?;
         }
+        self.link.touch(now);
         self.link.send_app(data)
+    }
+
+    /// The keying material exporter (RFC 9846 section 7.5 under the `dtls13` labels, RFC 9147 section 5.9), once the
+    /// handshake is complete.
+    pub(crate) fn export_keying_material(
+        &self,
+        label: &[u8],
+        context: &[u8],
+        length: usize,
+    ) -> Result<Vec<u8>> {
+        let secret = self
+            .exporter_secret
+            .as_ref()
+            .filter(|_| self.link.handshake_over && self.phase != Phase::Dead)
+            .ok_or(Error::Invalid("the handshake is not complete"))?;
+        match self.alg()? {
+            HashAlg::Sha256 => Tls13Exporter::<Sha256>::new_dtls13(secret.as_bytes())?
+                .export(label, context, length),
+            HashAlg::Sha384 => Tls13Exporter::<Sha384>::new_dtls13(secret.as_bytes())?
+                .export(label, context, length),
+        }
     }
 
     pub(crate) fn close(&mut self) -> Result<()> {

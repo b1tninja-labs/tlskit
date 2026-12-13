@@ -232,8 +232,10 @@ impl<H: Hash> fmt::Debug for Tls12Exporter<H> {
 }
 
 /// The TLS 1.3 exporter of one connection, over its `exporter_secret`. `H` is the hash of the cipher suite.
+/// [`new_dtls13`](Self::new_dtls13) gives the DTLS 1.3 one, which differs only in the label prefix.
 pub struct Tls13Exporter<H: Hash> {
     exporter_secret: Vec<u8>,
+    prefix: &'static [u8],
     _hash: PhantomData<fn() -> H>,
 }
 
@@ -249,8 +251,21 @@ impl<H: Hash> Tls13Exporter<H> {
         }
         Ok(Self {
             exporter_secret: exporter_secret.to_vec(),
+            prefix: b"tls13 ",
             _hash: PhantomData,
         })
+    }
+
+    /// The exporter of a DTLS 1.3 connection: every `HKDF-Expand-Label` uses the prefix `dtls13` (RFC 9147 section
+    /// 5.9), which is as long as `tls13 `, so the limits are the same.
+    ///
+    /// # Errors
+    ///
+    /// As [`new`](Self::new).
+    pub fn new_dtls13(exporter_secret: &[u8]) -> Result<Self, Error> {
+        let mut e = Self::new(exporter_secret)?;
+        e.prefix = hkdf::DTLS13_PREFIX;
+        Ok(e)
     }
 
     /// Fill `out` with `TLS-Exporter(label, context, out.len())`; an absent context is the empty one.
@@ -261,9 +276,28 @@ impl<H: Hash> Tls13Exporter<H> {
     /// label, context or `out` (also beyond 255 times the hash length).
     pub fn export_into(&self, label: &[u8], context: &[u8], out: &mut [u8]) -> Result<(), Error> {
         check(label, context, out.len())?;
-        let inner = hkdf::derive_secret_from_messages::<H>(&self.exporter_secret, label, b"")?;
+        // `Derive-Secret(exporter_secret, label, "")`: an expansion over the hash of no messages.
+        let mut inner = alloc::vec![0u8; H::OUTPUT_LEN];
+        let empty = H::digest(b"");
         let hashed = H::digest(context);
-        hkdf::expand_label::<H>(inner.as_bytes(), b"exporter", hashed.as_bytes(), out)
+        let done = hkdf::expand_label_with_prefix::<H>(
+            &self.exporter_secret,
+            self.prefix,
+            label,
+            empty.as_bytes(),
+            &mut inner,
+        )
+        .and_then(|()| {
+            hkdf::expand_label_with_prefix::<H>(
+                &inner,
+                self.prefix,
+                b"exporter",
+                hashed.as_bytes(),
+                out,
+            )
+        });
+        ct::zeroize(&mut inner);
+        done
     }
 
     /// As [`export_into`](Self::export_into), returning `length` octets.
