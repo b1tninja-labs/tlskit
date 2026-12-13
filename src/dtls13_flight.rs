@@ -133,6 +133,8 @@ struct Flight {
     last_ack_emit: Option<u64>,
     last_dup_emit: Option<u64>,
     any_acked: bool,
+    /// The loss shortcut of section 5.8.1 paragraph 10 was used for this flight.
+    shortcut: bool,
 }
 
 /// One item the layer hands to the engine.
@@ -206,6 +208,12 @@ pub(crate) struct Link {
     retire_tx: Option<u64>,
     last_nokey_ack: Option<u64>,
     amp_limited: bool,
+    /// When a protected record was last received, or a message or application data last sent.
+    last_activity: u64,
+    /// The highest `(epoch, sequence)` of the protected records accepted so far.
+    newest: Option<(u64, u64)>,
+    /// The datagram being read carried a record newer than every one before it.
+    dg_newest: bool,
     rx_bytes: u64,
     tx_bytes: u64,
     dg_disruption: bool,
@@ -259,6 +267,9 @@ impl Link {
             retire_tx: None,
             last_nokey_ack: None,
             amp_limited: false,
+            last_activity: 0,
+            newest: None,
+            dg_newest: false,
             rx_bytes: 0,
             tx_bytes: 0,
             dg_disruption: false,
@@ -388,6 +399,48 @@ impl Link {
         }
     }
 
+    /// The association is in use at `now`. After an idle time of ten times the current retransmit timer, with nothing
+    /// outstanding, the timer returns to its initial value (RFC 9147 section 5.8.2 paragraph 5).
+    pub(crate) fn touch(&mut self, now: u64) {
+        if self.flights.is_empty()
+            && now.saturating_sub(self.last_activity) >= self.base_interval.saturating_mul(10)
+        {
+            self.base_interval = self.cfg.timer.initial_ms;
+        }
+        self.last_activity = self.last_activity.max(now);
+    }
+
+    /// Whether the last datagram read carried a protected record that authenticated, passed the replay window and is
+    /// newer by epoch and sequence number than every record before it (RFC 9146 section 6).
+    pub(crate) const fn newest_in_datagram(&self) -> bool {
+        self.dg_newest
+    }
+
+    /// Forgets [`Link::newest_in_datagram`] before a datagram that may not be read at all.
+    pub(crate) fn clear_newest(&mut self) {
+        self.dg_newest = false;
+    }
+
+    /// Sends the main flight again at once, because application data from the peer overtook its Finished (RFC 9147
+    /// section 5.8.1 paragraph 10): once for each flight. True when it was sent.
+    ///
+    /// # Errors
+    ///
+    /// The errors of the record layer.
+    pub(crate) fn shortcut_main(&mut self, now: u64) -> Result<bool> {
+        let Some(i) = self.flights.iter().position(|f| f.kind == Kind::Main) else {
+            return Ok(false);
+        };
+        let f = &mut self.flights[i];
+        if core::mem::replace(&mut f.shortcut, true) {
+            return Ok(false);
+        }
+        // Its round trip can no longer be measured (section 5.8.2 paragraph 5).
+        f.retransmitted = true;
+        self.emit_from(i, now, true)?;
+        Ok(true)
+    }
+
     /// Queues the messages as a new flight of `kind` and sends it. A new main flight replaces the previous one (its
     /// response arrived) and clears the pending acknowledgements, which covered the flight it answers.
     ///
@@ -407,6 +460,7 @@ impl Link {
             self.ack_flag = false;
             self.ack_due = None;
         }
+        self.touch(now);
         let first = self.next_send_seq;
         let mut msgs = Vec::new();
         for (typ, body, epoch) in messages {
@@ -437,6 +491,7 @@ impl Link {
             last_ack_emit: None,
             last_dup_emit: None,
             any_acked: false,
+            shortcut: false,
         });
         let i = self.flights.len() - 1;
         self.emit(i, now)?;
@@ -785,6 +840,7 @@ impl Link {
     /// closed with [`Link::end_datagram`].
     pub(crate) fn begin_datagram(&mut self, len: usize) {
         self.rx_bytes += len as u64;
+        self.dg_newest = false;
         self.dg_disruption = false;
         self.dg_new_flight = false;
         self.dg_no_keys = 0;
@@ -822,6 +878,12 @@ impl Link {
             }
             if rec.protected {
                 self.rx_seen = self.rx_seen.max(rec.epoch);
+                self.touch(now);
+                let number = (rec.epoch, rec.sequence);
+                if self.newest.is_none_or(|n| number > n) {
+                    self.newest = Some(number);
+                    self.dg_newest = true;
+                }
             }
             match rec.content_type {
                 ContentType13::Handshake => {
@@ -985,7 +1047,15 @@ impl Link {
             .collect();
         // Erratum 8108: an ACK may not name an epoch above its own. A protected ACK that does is fatal; a plaintext
         // one is unauthenticated and is ignored whole instead of letting a forged record end the association.
-        if numbers.iter().any(|&(e, _)| e > rec.epoch) {
+        // After the handshake an ACK goes out in its sender's highest epoch (section 7 paragraph 7), and the two
+        // directions update their keys independently: a peer that never sent a KeyUpdate acknowledges, from epoch 3,
+        // records this side sent in epoch 4 and later. There the bound is the highest epoch this side has sent in.
+        let bound = if rec.epoch < 3 {
+            rec.epoch
+        } else {
+            rec.epoch.max(self.active_tx)
+        };
+        if numbers.iter().any(|&(e, _)| e > bound) {
             return if rec.protected {
                 Err(Error::Alert(Alert::IllegalParameter))
             } else {

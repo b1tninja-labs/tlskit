@@ -105,3 +105,20 @@ peer that sends the sentinel exists in the test set).
 | a client offers `rrc` without `connection_id` | same |
 | a `path_drop` validates a basic check | same |
 | a plaintext record of type 27 is written | `dtls13::a_scripted_peer_checks_the_return_routability_messages` |
+
+## 7. Loss shortcut, idle timer, exporter, peer address (2026-12-13)
+
+Run with `cargo test -p tlskit --test dtls13`; every mutant below failed the named test and was reverted.
+
+| Mutant | Killed by |
+|---|---|
+| exporter under `tls13 `; another label than `exp master`; a value before the client's Finished; a value kept after a fatal alert | `dtls13::engine_options_dual_stack_psk_zero_rtt_and_client_certificates` |
+| no shortcut; a shortcut for every data record; the flight without the ACK | same |
+| no idle reset; the threshold `>` or nine times; sent data or received records not counted as traffic | same |
+| every record is the newest; newest by sequence number without the epoch | `dtls13::peer_address_update_waits_for_a_return_routability_check` |
+| the address moves with the datagram; a response from any source binds; a second change during a check ignored; newer data from the current address does not withdraw | same |
+| no three-times limit; the answer to a challenge sent to the current address; no basic check after `path_drop` or after the enhanced timeout; the enhanced check run as a basic one; `confirm` accepts any address | same |
+| erratum 8108's bound again the ACK's own epoch after the handshake | `dtls13::a_second_key_update_is_acknowledged_from_the_lower_epoch` |
+| no bound after the handshake | `dtls13::ack_message_flights_and_the_retransmission_state_machine` |
+
+Not tested: an idle reset is also held back while a flight is outstanding.

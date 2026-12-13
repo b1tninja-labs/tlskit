@@ -384,6 +384,12 @@ enum Class {
 /// `the_inventory_covers_every_public_type_that_holds_octets` until it is added here with a class.
 const INVENTORY: &[(&str, &str, Class, &str)] = &[
     (
+        "dtls13_assoc.rs",
+        "PeerAddress",
+        Class::Public,
+        "datagrams as they go on the wire and the caller's addresses; Debug shows two flags",
+    ),
+    (
         "dtls13.rs",
         "CiphertextRecord",
         Class::Public,
