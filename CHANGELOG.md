@@ -33,6 +33,7 @@ New public fields on structs that are not `non_exhaustive` (a struct literal tha
 | Crate | Struct | Fields |
 |---|---|---|
 | `tlskit` | `auth::ClientCredential` | `chain_signature_schemes`, `raw_public_key` |
+| `tlskit` | `dtls_server::Config` | `min_pmtu` |
 | `tlskit` | `tls::ConfigBuilder` | `certificate_signature_schemes`, `client_certificate_types`, `external_psks_with_certificate`, `request_certificate_status`, `server_certificate_types` |
 | `tlskit` | `tls10::Offered` | `alpn` |
 | `tlskit` | `tls12::Config` | `alpn`, `request_certificate_status` |
@@ -63,6 +64,7 @@ Also: the trait `tlskit_cli::connect::View` has a new required method, `external
 
 ### Added
 
+* DTLS 1.2: `set_pmtu` on the running client and server, and the server's record-size back-off.
 * DTLS 1.3 handshake engines, client and server (0.1.0 had the record layer only): cookie exchange, `KeyUpdate`, PSKs,
   resumption, 0-RTT, client certificates, Connection IDs, the return routability check, and the dual-stack DTLS 1.2 / 1.3 pair.
 * ML-KEM (FIPS 203) and ML-DSA (FIPS 204), and their use in TLS 1.3 and DTLS 1.3, including the hybrid groups of RFC 10024.

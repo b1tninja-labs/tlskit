@@ -10,16 +10,16 @@ id	level	role	requirement	status	test	note
 4.1-15	MUST NOT	both	Never let the epoch wrap; set up a new association instead.	ok	review_dtls::epoch_never_wraps	
 4.1.1-1a	MUST	both	Each DTLS record fits in one datagram.	ok	dtls::path_mtu_and_record_size	
 4.1.1-1b	SHOULD	both	Size records to fit the PMTU estimate to avoid IP fragmentation.	ok	dtls::path_mtu_and_record_size	
-4.1.1.1-7	SHOULD	both	Let the upper layer obtain the IP layer's PMTU estimate (UDP).	partial	dtls::path_mtu_and_record_size	
+4.1.1.1-7	SHOULD	both	Let the upper layer obtain the IP layer's PMTU estimate (UDP).	ok	compliance_dtls12::the_caller_can_lower_the_path_mtu_of_a_running_engine;dtls::path_mtu_and_record_size	
 4.1.1.1-8	SHOULD	both	The same for DCCP.	na		no DCCP transport
 4.1.1.1-9	MUST NOT	both	Over a reliable transport never write a record larger than 2^14 octets.	ok	review_dtls::dtls_record_length_limits	
 4.1.1.1-10	SHOULD	both	Let the upper layer learn the record expansion (an estimate).	ok	audit_record::dtls_path_mtu_leaves_room_for_the_header_and_at_least_one_octet	
-4.1.1.1-11	MUST	both	Tell the upper layer about a transport indication that the PMTU was exceeded (ICMP, DCCP refusal).	na		the crate never sees ICMP; the caller owns the socket (a later PMTU is the open row 4.1.1.1-7)
+4.1.1.1-11	MUST	both	Tell the upper layer about a transport indication that the PMTU was exceeded (ICMP, DCCP refusal).	na		the crate never sees ICMP; the caller owns the socket and passes a smaller PMTU with set_pmtu
 4.1.1.1-12	SHOULD NOT	both	Do not interfere with the upper layer's own PMTU discovery.	na		sans-I/O, no packets of its own beyond the datagrams it returns
 4.1.1.1-13	SHOULD	both	Let the upper layer set the DF bit or forbid local fragmentation.	na		sans-I/O, the caller owns the socket options
 4.1.1.1-16	SHOULD	both	When a handshake message is too big, fragment it at once with what is known about the PMTU.	ok	dtls_frag::fragments_fit_and_cover_for_every_size;dtls::path_mtu_and_record_size	
 4.1.1.1-17a	SHOULD	client	After repeated unanswered retransmissions with unknown PMTU, retransmit with a smaller record size (2 to 3 retransmissions is the suggested trigger).	ok	review_dtls::known_gap_retransmissions_back_off_to_smaller_records	
-4.1.1.1-17b	SHOULD	server	The same back-off for the server's flights.	open	compliance_dtls12::server_backs_off_to_smaller_records_when_retransmissions_go_unanswered	
+4.1.1.1-17b	SHOULD	server	The same back-off for the server's flights.	ok	compliance_dtls12::server_backs_off_to_smaller_records_when_retransmissions_go_unanswered	
 4.1.2.1-3	MAY	both	Discard an invalid record and continue instead of ending the connection.	ok	audit_dtls::hostile_datagrams_are_dropped_or_fail_closed;dtls_server::every_bit_flip_of_every_client_datagram_never_panics_or_establishes_wrongly	
 4.1.2.1-4a	SHOULD	both	Silently discard records with a bad MAC or otherwise invalid.	ok	dtls::epoch_and_replay_discipline;dtls_server::application_data_replay_and_tampering_are_dropped_silently	
 4.1.2.1-4b	MAY	both	Log an error for a discarded record (choice: nothing is logged; errors carry static text only).	na		no logging facility by design
