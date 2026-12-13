@@ -92,3 +92,18 @@ regression, and the table above says which one was seen to.
 and ffdhe2048 with one ECDHE suite. RFC 7919 section 4 (read) says that when the list holds a finite-field group and
 nothing proposed is acceptable the server MUST end with `insufficient_security`; the assertion now says so, and the
 same hello without the finite-field group still gives `handshake_failure`.
+
+## TLS 1.2 client authentication and `max_fragment_length` (branch `w18-tls12-auth`, 2026-12-13)
+
+Client authentication was already built (ROADMAP's client authentication rows) while the matrix still said `open`. The
+audit found one gap: the client passed no certificate signature list to the credential choice, so a chain declared as
+signed with a pair the request did not list was sent (RFC 5246 7.4.4, MUST); fixed in `src/tls12.rs`.
+`review12::extensions_the_server_does_not_implement_are_ignored_and_never_echoed` no longer lists type 1, which the
+server now answers.
+
+Mutations, one at a time against the three tests of these rows, all killed: chain filter removed; `certificate_types`
+ignored; `certificate_authorities` ignored; CertificateVerify over one octet less; request types or authorities changed;
+`Required` not enforced; Authenticator rejection ignored; hello without the extension; server not echoing; server taking
+any code; client taking any answer or an unasked one; each of the four record limits not set; no plaintext header
+bound; no check after decryption; CBC bound without the padding; resumed client or server dropping the length; session,
+ticket or cache not carrying it; resumed echo accepted; DTLS client asking; DTLS server agreeing.

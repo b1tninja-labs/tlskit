@@ -16,6 +16,9 @@ These are defects of 0.1.0, fixed here.
 * The 0-RTT replay store dropped an entry one tick before the last instant a replay could still look fresh.
 * The clients accepted an ALPN answer naming a protocol they had not offered. They now abort.
 * `tlskit connect` printed the peer's ALPN protocol without escaping control characters.
+* The DTLS 1.2 server took an unprotected fatal alert after the handshake, during the hold after its last flight, and
+  ended the association: anyone who could send from the client's address could close it. Unprotected alerts are now
+  dropped once the peer's Finished has verified.
 
 ### Breaking changes
 
@@ -33,6 +36,7 @@ New public fields on structs that are not `non_exhaustive` (a struct literal tha
 | Crate | Struct | Fields |
 |---|---|---|
 | `tlskit` | `auth::ClientCredential` | `chain_signature_schemes`, `raw_public_key` |
+| `tlskit` | `dtls_server::Config` | `min_pmtu` |
 | `tlskit` | `tls::ConfigBuilder` | `certificate_signature_schemes`, `client_certificate_types`, `external_psks_with_certificate`, `request_certificate_status`, `server_certificate_types` |
 | `tlskit` | `tls10::Offered` | `alpn` |
 | `tlskit` | `tls12::Config` | `alpn`, `request_certificate_status` |
@@ -63,8 +67,15 @@ Also: the trait `tlskit_cli::connect::View` has a new required method, `external
 
 ### Added
 
+* Legacy TLS 1.0 and 1.1 (still opt-in): resumption by session id, client certificates and keying material exporters.
+  `tls10::Config` gains `certificate_request` and `tls10_server::ServerConfig` gains `client_auth` and
+  `resume_without_extended_master_secret`, so struct literals of either need the new fields.
+* DTLS 1.2: `set_pmtu` on the running client and server, the server's record-size back-off, and `dtls_assoc`, the
+  association table of RFC 6347 section 4.2.8.
 * DTLS 1.3 handshake engines, client and server (0.1.0 had the record layer only): cookie exchange, `KeyUpdate`, PSKs,
   resumption, 0-RTT, client certificates, Connection IDs, the return routability check, and the dual-stack DTLS 1.2 / 1.3 pair.
+* DTLS 1.3: the keying material exporter (and `exporter::Tls13Exporter::new_dtls13`), the loss shortcut and idle timer
+  reset of RFC 9147 section 5.8, and `dtls13_assoc::PeerAddress`, the peer address update rule of RFC 9146 section 6.
 * ML-KEM (FIPS 203) and ML-DSA (FIPS 204), and their use in TLS 1.3 and DTLS 1.3, including the hybrid groups of RFC 10024.
 * CNSA 2.0 presets for TLS and DTLS 1.3, client and server; `--cnsa2` on `connect` and `listen`.
 * External PSKs together with certificates (RFC 9973); `--external-psk-file`.

@@ -168,7 +168,7 @@ shared socket (the `AssociationTable` of section 4 could take it as its key).
   `send_new_connection_ids(.., immediate = false)` is the answer; the number of requests one association accepts is bounded (sixteen, then
   `too_many_cids_requested`).
 * A CID may not be empty inside `NewConnectionId` (illegal_parameter): an empty one would end the CID in that direction, which only the handshake may decide.
-* The address rules (RFC 9146 section 6, RFC 9147 section 11 paragraph 7) are the caller's; see the ROADMAP row about the peer address update.
+* The address rules (RFC 9146 section 6, RFC 9147 section 11 paragraph 7) are applied by `PeerAddress` (section 8).
 
 Mutants: `docs/notes/mutations-dtls13-rest.md` section 5.
 
@@ -230,6 +230,56 @@ enhanced `TimedOut` the caller starts a basic check (section 5.2 paragraph 4 and
 
 ### Limits (the caller's side of the rules)
 
-The engines see no addresses. The caller notices a record with a known CID from another source address, calls `begin_path_validation`, sends the probe to the new
+The engines see no addresses. Either `PeerAddress` (section 8) does what follows, or the caller does: it notices a record with a known CID from another source address, calls `begin_path_validation`, sends the probe to the new
 address, binds the new address only on `Validated` (and only when the response came from it), and keeps data sent to an unvalidated address within three times
 what it received from there (section 5 paragraph 1). Cookie pacing and repetition (section 5.3, MAY) are not built: one challenge per check.
+
+## 7. The loss shortcut, the idle timer and the exporter (RFC 9147 sections 5.8 and 5.9)
+
+### Sources read (through `primarysource`, 2026-12-13)
+
+| Source | Cite line | What |
+|---|---|---|
+| RFC 9147 sections 5.8.1 to 5.8.4 | RFC 9147 lines 1493-1731 | paragraph 10: application data of a new epoch before the Finished MAY be taken as loss, "retransmit their final flight immediately"; 5.8.2 paragraph 5: after idleness of at least ten times the timer value the initial value MAY be restored |
+| section 5.9 | RFC 9147 lines 1732-1740 | every `HKDF-Expand-Label` uses `dtls13` |
+| sections 7, 7.1, 7.2 | RFC 9147 lines 1967-2131 | an empty ACK is allowed; after the handshake an ACK MUST use the highest sending epoch |
+| `rfc_errata RFC9147 status=all` | | 8108 (reported): an ACK naming a higher epoch than its own is `illegal_parameter` |
+| RFC 9846 section 7.5 | RFC 9846 lines 4299-4333 | the exporter; `exporter_secret` unless the application asks for the early one |
+| RFC 9846 section 7.1, Figure 5 | RFC 9846 lines 4135-4170 | `exporter_secret` is `Derive-Secret(Main Secret, "exp master", ClientHello...server Finished)` |
+
+### Decisions
+
+* **Who has the shortcut.** Only a server: it has the application keys when its flight goes out, so it can read a client's data whose Finished is
+  missing. A client has no keys for the server's data before the server's Finished, and no flight of its own then; it already answers records it
+  cannot read with an ACK.
+* **The ACK beside the flight.** The client suppresses a retransmission prompted by a repeated flight for 500 ms after sending
+  (`dup_min_interval_ms`), so the flight alone would not shorten a short round trip. The ACK (empty, or of what arrived) does. Both once per flight.
+* **Idle** means no protected record received and nothing sent, for ten times the current value, with no flight outstanding.
+* **Exporter**: available from completion, also after a clean closure; dropped on a fatal alert in either direction. No early exporter. The
+  channel binding of RFC 9266 is that call with its label; no separate method on these engines.
+* **Erratum 8108 and `KeyUpdate` (defect found and fixed).** The engine applied the erratum's rule to every ACK. After a client's first
+  `KeyUpdate` the server, still in epoch 3, acknowledges the next post-handshake message naming epoch 4, and the client ended the
+  association with `illegal_parameter`. Section 7 paragraph 7 requires the server to send that ACK in epoch 3. The erratum's rule now
+  applies to the handshake epochs; afterwards the bound is the highest epoch this side has sent in.
+
+## 8. The peer address update (RFC 9146 section 6)
+
+### Sources read (through `primarysource`, 2026-12-13)
+
+| Source | Cite line | What |
+|---|---|---|
+| RFC 9146 section 6 (current, updated by RFC 9853; no errata) | RFC 9146 lines 402-451 | verified, newer in epoch and sequence number, and a strategy showing that the address receives; data is delivered all the same |
+| RFC 9147 section 11 paragraph 7 | RFC 9147 lines 2396-2410 | MUST NOT update the address without a reachability test |
+| RFC 9853 section 5 (current; no errata) | RFC 9853 lines 241-409 | no data beyond the anti-amplification limit to the new address; basic and enhanced checks; the response goes to the challenge's source; no nested rebindings; timer |
+
+### Design
+
+`Link` keeps the highest `(epoch, sequence)` of the protected records it accepted; `received_newest_record` is true when the last datagram
+raised it. `PeerAddress<A>` drives either engine through the `PathPeer` trait and is the only thing that picks destinations. It binds a new
+address when the basic check's answer comes from the address that was probed and that address is still the one of the newest record; a newer
+record from the current address withdraws the claim, one from a third address replaces it. A probe that would exceed three times the authentic
+octets received from the new address is not sent (the check times out and newer data starts another). Data keeps going to the current address
+during a check. Not built: repeated probes and padding (RFC 9853 section 5.3, MAY), Connection ID rotation on a path change (the caller's
+`use_spare_connection_id`), `dtls_dual`, and DTLS 1.2.
+
+Mutants of sections 7 and 8: `docs/notes/mutations-dtls13-rest.md` section 7.

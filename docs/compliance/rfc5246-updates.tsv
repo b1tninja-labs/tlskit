@@ -69,7 +69,7 @@ U8422-2.3-2	MUST NOT	server	ECDH_anon sends no Certificate, CertificateRequest o
 U8422-2.3-3	MUST	server	ECDH_anon sends an unsigned ephemeral key.	na	-	ECDH_anon is not built.
 U8422-3-4a	SHOULD	client	A client with no suitable certificate sends an empty Certificate.	ok	tls12::client_authentication_is_answered_with_an_empty_certificate	
 U8422-3-4b	MUST	client	Then ClientKeyExchange is sent and CertificateVerify is not.	ok	tls12::client_authentication_is_answered_with_an_empty_certificate;review12::certificate_request_is_answered_with_an_empty_certificate_before_client_key_exchange	
-U8422-3.1-1	MUST	client	To authenticate with ECDSA the client has a certificate with an ECDSA or EdDSA key.	open	compliance_rfc5246::tls12_client_authentication_client_role	
+U8422-3.1-1	MUST	client	To authenticate with ECDSA the client has a certificate with an ECDSA or EdDSA key.	ok	compliance_rfc5246::tls12_client_authentication_client_role	An `ecdsa_sign` request is answered only with an ECDSA or EdDSA scheme.
 U8422-4-2a	SHOULD	client	A client that offers ECC suites includes supported_groups and ec_point_formats.	ok	review12::client_hello_rfc8422_example_curve_list;review12::client_hello_exact_layout	
 U8422-4-2b	MUST	server	A server with ECC suites supports the extensions and picks an ECC suite only if it can finish with the client's curves.	ok	review12::server_curve_and_point_format_rules;tls12_server::selection_rules	An ECC suite without supported_groups is refused (stricter than RFC 4492's old rule, docs/notes/review12.md).
 U8422-4-3	MUST NOT	client	A client with no ECC suite does not send the extensions.	ok	review12::client_hello_without_server_name_and_ecdhe_only_rsa_kx;audit_tls12::an_rsa_only_hello_needs_no_groups	
@@ -86,7 +86,7 @@ U8422-5.2-9	MUST	server	The server's point format list holds 0.	ok	review12::ec_
 U8422-5.2-11	MUST	client	A client respects the server's point formats; no extension means uncompressed only.	ok	review12::ec_point_formats_in_server_hello;review12::server_hello_without_renegotiation_info_and_point_formats_is_accepted	
 U8422-5.3-4	MUST	server	ECC keys in certificates are encoded as section 5.9 says.	na	-	The core reads no certificate (D8).
 U8422-5.4-13	MUST NOT	both	Points are uncompressed octet strings (X25519: 32 octets); the structure is not used for Ed25519 keys.	ok	review12::ske_curve_and_point_validation;tls12::server_key_exchange_ecdhe	
-U8422-5.6-4	MUST	client	A client's static ECDH certificate holds an ECDSA or EdDSA key.	open	compliance_rfc5246::tls12_client_authentication_client_role	
+U8422-5.6-4	MUST	client	A client's static ECDH certificate holds an ECDSA or EdDSA key.	ok	compliance_rfc5246::tls12_client_authentication_client_role	The client offers no static ECDH type; the certificate it sends for `ecdsa_sign` signs.
 U8422-5.9-1	MUST	both	Certificates with ECC keys follow RFC 3279 or RFC 8410.	na	-	The core reads no certificate (D8; tlskit-pki and x509kit do).
 U8422-5.9-2	MUST	both	EdDSA keys use the matching EdDSA algorithm, never ECDSA.	na	-	EdDSA is not built (D7).
 U8422-5.10-1	MUST NOT	both	Leading zero octets of the ECDH shared secret are kept.	ok	ec_nist::shared_secret_is_fixed_length_with_leading_zeros;review12::full_handshake_p256_every_suite	
@@ -143,7 +143,7 @@ U7685-3-5	MUST	client	The padding extension body is all zero octets.	na	-	The cl
 U7685-3-6	MUST NOT	server	A server does not echo the padding extension.	ok	review12::extensions_the_server_does_not_implement_are_ignored_and_never_echoed	
 U6066-1.1-12	MUST	both	Messages of these extensions that are sent in the handshake are part of the Finished hashes.	ok	review12::client_hello_exact_layout;tls12::transcript_covers_the_right_messages	RFC 6066 (PROPOSED STANDARD, current; updated by RFC 9846). The only extension this engine sends is server_name, inside the ClientHello, which is hashed whole.
 U6066-1.1-13	SHOULD	client	A client asking to resume sends the same extensions as for a new session.	partial	tls12_resume::legacy_session_resumption_needs_the_policy	As row 7.4.1.4-11.
-U6066-1.1-16	MUST	server	A server that resumes ignores the extensions and its ServerHello holds none of them.	ok	review12::server_resumes_by_id_and_the_abbreviated_flight_matches_the_rfc;review12::server_does_not_resume_a_session_for_a_different_server_name	
+U6066-1.1-16	MUST	server	A server that resumes ignores the extensions and its ServerHello holds none of them.	ok	review12::server_resumes_by_id_and_the_abbreviated_flight_matches_the_rfc;review12::server_does_not_resume_a_session_for_a_different_server_name;compliance_rfc5246::tls12_max_fragment_length_negotiation	
 U6066-3-2	MAY	client	A client may send server_name; its data is a ServerNameList.	ok	review12::client_hello_exact_layout;review12::sni_never_carries_an_ip_literal_or_a_trailing_dot	
 U6066-3-7a	MUST NOT	both	A ServerNameList has at most one name of a type.	ok	tls12_server::client_hello_validation	The server refuses two host names; the client sends one.
 U6066-3-7b	SHOULD	server	A server that does not know the name aborts with unrecognized_name or continues; it does not send the warning-level alert.	ok	review12::server_extension_handling	It continues: the name never selects anything in the server engine, and no unrecognized_name is sent.
@@ -154,11 +154,11 @@ U6066-3-14a	MUST NOT	server	A server does not resume a session whose server_name
 U6066-3-14b	SHOULD	client	A client sends the same server_name when it resumes.	ok	tls12_resume::a_session_is_offered_only_where_it_fits	A session is offered only to the name it was made for.
 U6066-3-14c	MUST NOT	server	A resuming server's ServerHello carries no server_name.	ok	review12::server_resumes_by_id_and_the_abbreviated_flight_matches_the_rfc	
 U6066-3-15	SHOULD	client	A name negotiated by an application protocol is the one sent in server_name.	na	-	Application layer; the caller supplies the name.
-U6066-4-2	MAY	client	A client may ask for a smaller maximum fragment length.	open	compliance_rfc5246::tls12_max_fragment_length_negotiation	Not sent; the record layer can already fragment to a configured size.
-U6066-4-5	MAY	server	A server may accept a requested maximum fragment length by echoing it.	open	compliance_rfc5246::tls12_max_fragment_length_negotiation	An unknown extension is ignored today.
-U6066-4-6	MUST	both	An illegal length request, or a response that differs from the request, aborts with illegal_parameter.	open	compliance_rfc5246::tls12_max_fragment_length_negotiation	
-U6066-4-7	MUST	both	After agreeing a length both sides fragment to it, handshake messages included.	open	compliance_rfc5246::tls12_max_fragment_length_negotiation	
-U6066-4-9	MUST	both	A record longer than the length allows is discarded with record_overflow before decrypting.	open	compliance_rfc5246::tls12_max_fragment_length_negotiation	
+U6066-4-2	MAY	client	A client may ask for a smaller maximum fragment length.	ok	compliance_rfc5246::tls12_max_fragment_length_negotiation	`tls12::Config::max_fragment_length`, opt in; not over DTLS, not through the `tls` facade.
+U6066-4-5	MAY	server	A server may accept a requested maximum fragment length by echoing it.	ok	compliance_rfc5246::tls12_max_fragment_length_negotiation	The test-peer server agrees to every legal value over TLS, never over DTLS.
+U6066-4-6	MUST	both	An illegal length request, or a response that differs from the request, aborts with illegal_parameter.	ok	compliance_rfc5246::tls12_max_fragment_length_negotiation	
+U6066-4-7	MUST	both	After agreeing a length both sides fragment to it, handshake messages included.	ok	compliance_rfc5246::tls12_max_fragment_length_negotiation	
+U6066-4-9	MUST	both	A record longer than the length allows is discarded with record_overflow before decrypting.	ok	compliance_rfc5246::tls12_max_fragment_length_negotiation	
 U6066-5-2	MAY	client	A client may send client_certificate_url.	na	-	Not built, deprecated in practice: it makes a server fetch URLs. Ignored when a client sends it (review12::extensions_the_server_does_not_implement_are_ignored_and_never_echoed).
 U6066-5-4	MAY	server	A server may agree to client_certificate_url.	na	-	Not built.
 U6066-5-5	MAY	client	A client may send a CertificateURL message.	na	-	Not built.

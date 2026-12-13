@@ -359,8 +359,13 @@ Read through `rfc_read` (ranges are the tool's line ranges): RFC 2246 sections 4
 (4424-4470); RFC 8996 sections 4 and 5; RFC 3268 and RFC 4492 code points by `rfc_grep`; RFC 4492 sections 5.4 (1060-1140) and 5.10 (1455-1490); RFC 5746 sections 3.2 to 3.4 (246-361) and 4.1
 (482-519); RFC 7627 sections 3, 4 and 6.2 (260-312, 595-608); RFC 7457 section 2.3; RFC 5246 section 9; RFC 1321 sections 3.1 to 3.5 (134-300), the reference constants (726-800 and the
 `rfc_grep` list for 710-725) and A.5 (1150-1170). Errata read through `rfc_errata`: RFC 4346 (116, 117 held; 1075, 1896 verified), RFC 2246 (3481 rejected, 3482 held), RFC 1321 (550 to
-553 and 585 verified, editorial or about the reference driver). Not read: RFC 2246 sections 6.1, 7.2, 7.3, 7.4.2, appendix E.1 and F; RFC 4346 sections 7.2.2 (beyond erratum 1896) and
-7.4; RFC 4492 sections 5.1 to 5.3 and 5.7; RFC 5746 sections 3.5 on; RFC 7627 section 5.3; RFC 7465; RFC 5705; FIPS 46-3 and SP 800-67; [MS-RDPBCGR].
+553 and 585 verified, editorial or about the reference driver). Not read: RFC 2246 sections 6.1, 7.2 beyond 7.2.1, 7.4.2, appendix E.1 and F; RFC 4346 section 7.4
+beyond the parts named below; RFC 4492 sections 5.1 to 5.3 and 5.7; RFC 5746 sections 3.5 on; RFC 7465; FIPS 46-3 and SP 800-67; [MS-RDPBCGR].
+
+Added for resumption, client certificates and exporters (2026-12-13): RFC 2246 sections 7.2.1, 7.3, 7.4.4, 7.4.6, 7.4.8; RFC 4346 sections
+7.2 (with 7.2.1 and 7.2.2), 7.4.1.2, 7.4.1.3, 7.4.6, 7.4.8, and appendix D.3 by `rfc_grep`; RFC 7627 sections 5.3 and 5.4; RFC 4492 sections 3.1,
+5.5 and 5.8; RFC 5705 sections 1, 4 and 5; RFC 9266 section 2. Errata through `rfc_errata`: RFC 4492 (2389, 3652, 4783 verified, none touches
+the client signature), RFC 5705 (4395, notation), RFC 7627 (none).
 
 ## secp521r1 and the RFC 7919 groups (branch `groups`, 2026-12-05; reading record `docs/notes/groups.md`)
 
@@ -537,6 +542,25 @@ RFC 9973 beside certificates and DTLS 1.3 preset resumption (branch `cnsa-psk`, 
 - `draft-becker-cnsa2-tls-profile-07` (Internet-Draft; **work in progress**, no IETF consensus): sections 7 to 10, 12 and 13 read again, first-hand by a web fetch of `https://www.ietf.org/archive/id/draft-becker-cnsa2-tls-profile-07.txt` and the datatracker page (`primarysource` holds no copy); -07 is still the latest revision.
 - 2026-12-12, second pass through `primarysource`: `draft-becker-cnsa2-tls-profile-07` sections 4 to 13 (`draft_read`; `draft_info`: active, latest revision; **work in progress**). Cite: A. Becker and M. J. Jenkins, "Commercial National Security Algorithm (CNSA) Suite 2.0 Profile for TLS 1.3", Work in Progress, Internet-Draft, draft-becker-cnsa2-tls-profile-07, 6 December 2026. The requirement table is in `docs/notes/tls-cnsa2.md`.
 - Not read: RFC 9257, RFC 9258 (importers are not built), NIST SP 800-90C.
+
+## TLS 1.2 client authentication audit and `max_fragment_length` (branch `w18-tls12-auth`, 2026-12-13)
+
+- Read through `rfc_read`: RFC 5246 §6.2.1, §7.4.1.4 (with §7.4.1.4.1), §7.4.4, §7.4.6, §7.4.8 (OBSOLETE, RFC 9846);
+  RFC 8422 §3, §5.6 (OBSOLETE, RFC 9846); RFC 6066 §1.1, §4 (current); RFC 8449 §5 (current).
+- `rfc_errata`: RFC 5246 §7.4.4 (2865, verified, the signature-list bounds, already applied by the codec); RFC 6066 (two
+  verified, 3283 and 4817, neither on §1.1 or §4; one reported, on server_name).
+- `iana_lookup tls-extensiontype-values 1`: `max_fragment_length` is extension type 1 (file updated 2026-11-30).
+- RFC 6066 §4 gives 805 octets as the longest record at 2^9 and does not count the explicit CBC IV of TLS 1.1 and 1.2;
+  the receiver here counts it (IV, then content, MAC and up to 256 octets of padding in whole blocks).
+- Not read: RFC 8449 beyond §5 (`record_size_limit` is not built here).
+DTLS 1.3 engine options and the peer address update (branch `w18-dtls13`, 2026-12-13; details and `cite:` line ranges in `docs/notes/dtls13-rest.md`
+sections 7 and 8), through `rfc_read`, `rfc_grep`, `rfc_info` and `rfc_errata`: RFC 9147 sections 5.8, 5.9, 7 and 11 paragraph 7 (errata 8100 verified;
+8047, 8048, 8050, 8051, 8066, 8067, 8107, 8108, 8141 reported); RFC 9846 sections 7.1 (Figure 5) and 7.5; RFC 9146 section 6 (current, updated by
+RFC 9853, no errata); RFC 9853 section 5 (current, no errata).
+
+DTLS 1.2 PMTU and new associations (branch `w18-dtls12`, 2026-12-13): RFC 6347 sections 4.1.1.1 (record size, `set_pmtu`, the back-off of paragraph 17) and 4.2.8 (the association table), `rfc_read`; `rfc_info`: PROPOSED STANDARD, state OBSOLETE, obsoleted by RFC 9147 (DTLS 1.3 only); `rfc_errata status=all`: nine reported, none verified, none on either section. The documents that update RFC 6347 were not re-read for this.
+
+Unprotected records after a DTLS 1.2 handshake (2026-12-13): RFC 6347 section 4.1 (paragraph 11 and section 4.1.2.7), section 4.2.4 (paragraph 27, `rfc_grep`) and section 4.2.7, `rfc_read`; RFC 5246 section 7.2 (obsolete, the text DTLS 1.2 builds on); RFC 9147 section 5.10 (current, DTLS 1.3 only: no rule for DTLS 1.2 taken from it).
 
 ## Platform capabilities (ROADMAP M15; `docs/notes/platform.md`)
 

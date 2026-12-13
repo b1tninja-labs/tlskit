@@ -16,7 +16,9 @@ use common::Rng;
 use legacy_support::*;
 use tlskit::auth::ProtocolVersion;
 use tlskit::error::{Alert, Error};
+use tlskit::exporter::CertSignatureHash;
 use tlskit::p256;
+use tlskit::resume::{MemorySessionStore, Policy12};
 use tlskit::sigverify;
 use tlskit::tls::{
     self, Client as Facade, ConfigError, Event as FEvent, ExtendedMainSecret, LegacyTls,
@@ -314,10 +316,12 @@ fn an_opted_in_client_negotiates_tls10_and_tls11_with_a_warning_first() {
                 .flatten()
                 .collect();
             assert_eq!(got, b"reply");
-            assert!(matches!(
-                c.export_keying_material(b"EXPERIMENTAL x", None, 8),
-                Err(Error::Unsupported(_))
-            ));
+            assert_eq!(
+                c.export_keying_material(b"EXPERIMENTAL x", None, 8)
+                    .unwrap()
+                    .len(),
+                8
+            );
             assert!(matches!(c.key_update(true), Err(Error::Unsupported(_))));
             c.close().unwrap();
             s.handle_input(&c.take_output()).unwrap();
@@ -427,4 +431,181 @@ fn the_extended_main_secret_policy_reaches_the_legacy_engine() {
             assert_eq!(Alert::from_u8(alert.2[1]), Alert::HandshakeFailure);
         }
     }
+}
+
+// ---- resumption, client certificates and exporters through the facade ----------------------------------------------
+
+/// The facade's three ways to a legacy engine: the legacy-only client, the TLS 1.2 ceiling and the combined hello.
+const CEILINGS: [ProtocolVersion; 3] = [
+    ProtocolVersion::Tls11,
+    ProtocolVersion::Tls12,
+    ProtocolVersion::Tls13,
+];
+
+fn legacy_builder(ceiling: ProtocolVersion) -> tls::ConfigBuilder {
+    let mut b = builder(ceiling);
+    if ceiling < ProtocolVersion::Tls12 {
+        b.cipher_suites.clear();
+    }
+    b.with_legacy_tls(ProtocolVersion::Tls10)
+}
+
+fn resuming_config(ceiling: ProtocolVersion, store: &tls::SessionStoreHandle) -> tls::Config {
+    let mut b = legacy_builder(ceiling);
+    b.resumption = true;
+    b.session_store = Some(store.clone());
+    b.build().unwrap()
+}
+
+#[test]
+fn the_facade_resumes_a_legacy_session() {
+    for ceiling in CEILINGS {
+        for version in [LegacyVersion::Tls10, LegacyVersion::Tls11] {
+            let store =
+                common::Locked::new(MemorySessionStore::new(4, Policy12::default())).handle();
+            let server = || Server::new(server_config(true, version, version), random(51)).unwrap();
+            let cfg = resuming_config(ceiling, &store);
+            let mut c = Facade::new_at(cfg.clone(), frandom(50), Auth::default(), 1_000).unwrap();
+            let mut s = server();
+            run(&mut c, &mut s).unwrap();
+            assert!(
+                c.is_established() && !c.resumed(),
+                "{ceiling:?} {version:?}"
+            );
+            let session = s.session().unwrap();
+
+            let mut c = Facade::new_at(cfg.clone(), frandom(52), Auth::default(), 2_000).unwrap();
+            let mut s = server().with_session(session);
+            run(&mut c, &mut s).unwrap();
+            assert!(c.is_established() && s.is_established());
+            assert!(c.resumed() && s.resumed(), "{ceiling:?} {version:?}");
+            assert_eq!(c.version(), Some(version.protocol()));
+            assert!(matches!(
+                events(&mut c).first(),
+                Some(FEvent::LegacyProtocol(_))
+            ));
+            let session = s.session().unwrap();
+            // A fatal alert of the caller's takes the session out of the store.
+            c.abort_with_alert(Alert::InternalError).unwrap();
+            let mut c = Facade::new_at(cfg, frandom(53), Auth::default(), 3_000).unwrap();
+            let mut s = server().with_session(session);
+            run(&mut c, &mut s).unwrap();
+            assert!(
+                c.is_established() && !c.resumed(),
+                "{ceiling:?} {version:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_legacy_session_without_the_extension_stays_out_of_a_combined_hello() {
+    let store = common::Locked::new(MemorySessionStore::new(4, Policy12::default())).handle();
+    let server = || {
+        let mut sc = server_config(true, LegacyVersion::Tls10, LegacyVersion::Tls10);
+        sc.extended_master_secret = false;
+        sc.resume_without_extended_master_secret = true;
+        Server::new(sc, random(61)).unwrap()
+    };
+    let config = |ceiling| {
+        let mut b = legacy_builder(ceiling);
+        b.resumption = true;
+        b.session_store = Some(store.clone());
+        b.session_policy = Policy12 {
+            allow_legacy_without_ems: true,
+            ..Policy12::default()
+        };
+        b.build().unwrap()
+    };
+    let legacy_only = config(ProtocolVersion::Tls11);
+    let mut c = Facade::new_at(legacy_only.clone(), frandom(60), Auth::default(), 0).unwrap();
+    let mut s = server();
+    run(&mut c, &mut s).unwrap();
+    let session = s.session().unwrap();
+    // The combined hello carries `extended_master_secret` for TLS 1.2, so it must not name this session.
+    let mut c = Facade::new_at(
+        config(ProtocolVersion::Tls12),
+        frandom(62),
+        Auth::default(),
+        0,
+    )
+    .unwrap();
+    assert_eq!(c.take_output()[5 + 4 + 34], 0, "no session id");
+    // The legacy-only client resumes it.
+    let mut c = Facade::new_at(legacy_only, frandom(63), Auth::default(), 0).unwrap();
+    let mut s = server().with_session(session);
+    run(&mut c, &mut s).unwrap();
+    assert!(c.resumed());
+}
+
+#[test]
+fn the_facade_answers_a_legacy_certificate_request() {
+    for ceiling in CEILINGS {
+        let version = LegacyVersion::Tls11;
+        let server = || {
+            let mut sc = server_config(true, version, version);
+            sc.client_auth = Some(client_auth_request(
+                sigverify::LEGACY_RSA_MD5_SHA1,
+                tlskit::auth::ClientAuthMode::Required,
+            ));
+            let (judge, judged) = judge();
+            let s = Server::new(sc, random(71))
+                .unwrap()
+                .with_client_authenticator(judge);
+            (s, judged)
+        };
+        let cfg = legacy_builder(ceiling).build().unwrap();
+        let mut c = Facade::new(cfg, frandom(70), Auth::default()).unwrap();
+        c.set_client_credentials(vec![client_credential(true)]);
+        let (mut s, judged) = server();
+        run(&mut c, &mut s).unwrap();
+        assert!(c.is_established(), "{ceiling:?}");
+        assert_eq!(
+            c.client_signature_scheme(),
+            Some(sigverify::LEGACY_RSA_MD5_SHA1)
+        );
+        assert_eq!(judged.lock().unwrap().len(), 1);
+        // The configured policy reaches the legacy engine.
+        let mut b = legacy_builder(ceiling);
+        b.certificate_request = tlskit::auth::CertificateRequestPolicy::Abort(Alert::AccessDenied);
+        let mut c = Facade::new(b.build().unwrap(), frandom(72), Auth::default()).unwrap();
+        let (mut s, _) = server();
+        assert!(run(&mut c, &mut s).is_err(), "{ceiling:?}");
+        let out = c.take_output();
+        let alert = records(&out).into_iter().find(|r| r.0 == 21).unwrap();
+        assert_eq!(Alert::from_u8(alert.2[1]), Alert::AccessDenied);
+    }
+}
+
+#[test]
+fn the_facade_exports_from_a_legacy_connection() {
+    for ceiling in CEILINGS {
+        for version in [LegacyVersion::Tls10, LegacyVersion::Tls11] {
+            let cfg = legacy_builder(ceiling).build().unwrap();
+            let mut c = Facade::new(cfg, frandom(80), Auth::default()).unwrap();
+            let mut s = Server::new(server_config(true, version, version), random(81)).unwrap();
+            run(&mut c, &mut s).unwrap();
+            let v = c
+                .export_keying_material(b"EXPORTER-Channel-Binding", Some(b""), 32)
+                .unwrap();
+            assert_eq!(c.tls_exporter_channel_binding().unwrap()[..], v[..]);
+            assert!(c.tls_server_end_point(CertSignatureHash::Sha256).is_some());
+        }
+    }
+    // Without the extended master secret there is no binding.
+    let version = LegacyVersion::Tls10;
+    let mut sc = server_config(true, version, version);
+    sc.extended_master_secret = false;
+    let cfg = legacy_builder(ProtocolVersion::Tls13).build().unwrap();
+    let mut c = Facade::new(cfg, frandom(82), Auth::default()).unwrap();
+    let mut s = Server::new(sc, random(83)).unwrap();
+    run(&mut c, &mut s).unwrap();
+    assert!(matches!(
+        c.tls_exporter_channel_binding(),
+        Err(Error::Unsupported(_))
+    ));
+    assert!(
+        c.export_keying_material_without_ems(b"EXPERIMENTAL x", None, 8)
+            .is_ok()
+    );
 }

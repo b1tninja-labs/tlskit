@@ -169,7 +169,7 @@ certificate parser, a trust store, channel-binding accessors beyond the leaf.
   today decided against both (D2). Which servers must `rdpkit` reach? Not derivable from the specifications. RFC 8996 says
   TLS 1.0 and 1.1 MUST NOT be negotiated. **Decided and built 2026-12-05 (D12):** an explicit, off-by-default opt-in
   (`tls::Config::legacy_tls`, `ConfigBuilder::with_legacy_tls`; a connection that negotiates one reports
-  `Event::LegacyProtocol` first); AES-CBC-SHA suites only, no resumption, no client certificates; `docs/notes/legacy-tls.md`.
+  `Event::LegacyProtocol` first); AES-CBC-SHA suites only; session-id resumption, client certificates and exporters work as for TLS 1.2; `docs/notes/legacy-tls.md`.
   What the owner still has to say: which real servers it must reach (one-time interop was against OpenSSL only).
 - **O2, extended main secret default.** Windows through Server 2012 R2 lacks it ([MS-TLSP] note 5). `required` refuses
   those servers; `offered and tolerated` connects and accepts the weaker binding. Default for RDP?

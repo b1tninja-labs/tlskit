@@ -50,12 +50,15 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
+use crate::tls12_msg::MaxFragmentLength;
+
 use crate::ct;
 use crate::error::{Alert, Error, Result};
 use crate::hash::{Digest, Hash, MAX_OUTPUT_LEN};
 use crate::hkdf;
 use crate::hmac::Hmac;
 use crate::sha2::{Sha256, Sha384};
+use crate::tls10;
 use crate::wire::{Reader, Writer};
 
 /// The longest lifetime a TLS 1.3 ticket may be used for: 7 days in seconds (RFC 9846 section 4.7.1).
@@ -1302,6 +1305,9 @@ pub struct Session12 {
     pub server_name: String,
     /// The ticket for resumption by ticket, when the server issued one.
     pub ticket: Option<Ticket12>,
+    /// The `max_fragment_length` negotiated when the session was made; it applies to every connection that resumes
+    /// the session (RFC 6066 section 4).
+    pub max_fragment_length: Option<MaxFragmentLength>,
 }
 
 impl fmt::Debug for Session12 {
@@ -1344,6 +1350,7 @@ impl Session12 {
             created_at_ms,
             server_name: String::from(server_name),
             ticket: None,
+            max_fragment_length: None,
         })
     }
 
@@ -1468,6 +1475,24 @@ pub trait SessionStore {
 
     /// Forget the TLS 1.2 session with this id (after a fatal alert on a connection that used it, or a refusal).
     fn remove12(&mut self, server_name: &str, session_id: &[u8]);
+
+    /// Keep a TLS 1.0 or 1.1 session ([`crate::tls10`], deprecated and opt-in), replacing one with the same server
+    /// name and session id. The default keeps nothing: a store written without these three methods never resumes
+    /// the legacy versions.
+    fn insert_legacy(&mut self, session: tls10::Session, now_ms: u64) {
+        let _ = (session, now_ms);
+    }
+
+    /// A copy of one unexpired TLS 1.0 or 1.1 session for `server_name`, or `None`.
+    fn get_legacy(&mut self, server_name: &str, now_ms: u64) -> Option<tls10::Session> {
+        let _ = (server_name, now_ms);
+        None
+    }
+
+    /// Forget the TLS 1.0 or 1.1 session with this id.
+    fn remove_legacy(&mut self, server_name: &str, session_id: &[u8]) {
+        let _ = (server_name, session_id);
+    }
 }
 
 /// A bounded in-memory [`SessionStore`]. When full, the entry that was stored earliest is dropped.
@@ -1476,6 +1501,7 @@ pub struct MemorySessionStore {
     policy: Policy12,
     tickets: Vec<Ticket13>,
     sessions: Vec<Session12>,
+    legacy: Vec<tls10::Session>,
 }
 
 impl fmt::Debug for MemorySessionStore {
@@ -1484,6 +1510,7 @@ impl fmt::Debug for MemorySessionStore {
             .field("max_entries", &self.max_entries)
             .field("tickets", &self.tickets.len())
             .field("sessions", &self.sessions.len())
+            .field("legacy_sessions", &self.legacy.len())
             .finish_non_exhaustive()
     }
 }
@@ -1498,6 +1525,7 @@ impl MemorySessionStore {
             policy,
             tickets: Vec::new(),
             sessions: Vec::new(),
+            legacy: Vec::new(),
         }
     }
 
@@ -1565,6 +1593,42 @@ impl SessionStore for MemorySessionStore {
     fn remove12(&mut self, server_name: &str, session_id: &[u8]) {
         self.sessions.retain(|s| {
             !(s.server_name.eq_ignore_ascii_case(server_name) && s.session_id == session_id)
+        });
+    }
+
+    fn insert_legacy(&mut self, session: tls10::Session, now_ms: u64) {
+        let policy = self.policy;
+        self.legacy.retain(|s| {
+            let same = s
+                .state
+                .server_name
+                .eq_ignore_ascii_case(&session.state.server_name)
+                && s.state.session_id == session.state.session_id;
+            !(s.state.is_expired(now_ms, &policy) || same)
+        });
+        if self.max_entries == 0 {
+            return;
+        }
+        while self.legacy.len() >= self.max_entries {
+            self.legacy.remove(0);
+        }
+        self.legacy.push(session);
+    }
+
+    fn get_legacy(&mut self, server_name: &str, now_ms: u64) -> Option<tls10::Session> {
+        let policy = self.policy;
+        self.legacy.retain(|s| !s.state.is_expired(now_ms, &policy));
+        self.legacy
+            .iter()
+            .rev()
+            .find(|s| s.state.server_name.eq_ignore_ascii_case(server_name))
+            .cloned()
+    }
+
+    fn remove_legacy(&mut self, server_name: &str, session_id: &[u8]) {
+        self.legacy.retain(|s| {
+            !(s.state.server_name.eq_ignore_ascii_case(server_name)
+                && s.state.session_id == session_id)
         });
     }
 }

@@ -41,8 +41,8 @@ documents that update the main one (`U9146-3-4`: RFC 9146 section 3 paragraph 4)
 
 | File | Rows | ok | partial | open | na | deviation |
 |---|---|---|---|---|---|---|
-| `rfc6347.tsv` (with the updates 7507, 7905, 8996, 9146, 10015) | 97 | 68 | 2 | 6 | 16 | 5 |
-| `rfc9147.tsv` (with RFC 9853) | 176 | 136 | 25 | 3 | 12 | 0 |
+| `rfc6347.tsv` (with the updates 7507, 7905, 8996, 9146, 10015) | 97 | 72 | 0 | 4 | 16 | 5 |
+| `rfc9147.tsv` (with RFC 9853) | 176 | 141 | 23 | 0 | 12 | 0 |
 
 ## What the RFC 6347 pass found
 
@@ -52,9 +52,11 @@ and never wrapped (`compliance_dtls12::sequence_number_is_used_up_and_not_wrappe
 no row can name it), an unproven epoch-0 `ClientHello` does not destroy an established association (section 4.2.8, MUST
 NOT; `compliance_dtls12::an_unproven_client_hello_does_not_destroy_an_established_association`), and application data of
 the new epoch that overtakes the client's Finished never reaches the server's caller (section 4.2.4 paragraph 28;
-`dtls_server::epoch_one_application_data_before_the_finished_is_not_delivered`). One observation, no change: inside the
+`dtls_server::epoch_one_application_data_before_the_finished_is_not_delivered`). One observation, unchanged: inside the
 two-MSL hold a stray epoch-0 `ClientHello` is taken for a repeat of the client's last flight and makes the server resend
-its own last flight to the sender, about 100 octets in answer to 200 or more, so it is no amplifier.
+its own last flight to the sender, about 100 octets in answer to 200 or more, so it is no amplifier. A stray epoch-0
+alert ended the association there until 2026-12-13
+(`compliance_dtls12::unprotected_records_cannot_end_or_change_an_established_association`).
 
 ## Backlog (effort guesses, one person; every row is in `ROADMAP.md` with an ignored stub)
 
@@ -62,9 +64,9 @@ DTLS 1.2 (RFC 6347 and its updates):
 
 | Order | Work | Effort | Row |
 |---|---|---|---|
-| 1 | server back-off to smaller records on unanswered retransmissions (4.1.1.1-17b) | S, half a day | `compliance_dtls12::server_backs_off_to_smaller_records_when_retransmissions_go_unanswered` |
-| 2 | `set_pmtu` on a running engine for a caller who learns the PMTU later (4.1.1.1-7) | S, half a day | `compliance_dtls12::the_caller_can_lower_the_path_mtu_of_a_running_engine` |
-| 3 | a caller-side association table for section 4.2.8 | M, 2 days | `compliance_dtls12::a_listener_swaps_an_association_only_after_the_newcomer_proves_reachability` |
+| 1 | built 2026-12-13: server back-off to smaller records on unanswered retransmissions (4.1.1.1-17b) | S, half a day | `compliance_dtls12::server_backs_off_to_smaller_records_when_retransmissions_go_unanswered` |
+| 2 | built 2026-12-13: `set_pmtu` on a running engine for a caller who learns the PMTU later (4.1.1.1-7) | S, half a day | `compliance_dtls12::the_caller_can_lower_the_path_mtu_of_a_running_engine` |
+| 3 | built 2026-12-13: a caller-side association table for section 4.2.8 | M, 2 days | `compliance_dtls12::a_listener_swaps_an_association_only_after_the_newcomer_proves_reachability` |
 | 4 | Connection ID for DTLS 1.2, RFC 9146 | M, 3 days | `compliance_dtls12::connection_id_for_dtls12_is_negotiated_and_carried_in_tls12_cid_records` |
 
 DTLS 1.3 (RFC 9147, owner goal 2026-12-05, D4b). The order is dependency first, then risk: the pieces that need no
@@ -278,8 +280,8 @@ write (alignment before key changes, no empty Handshake or Alert record, one ale
 `rfc_read view=normative` over sections 1 to 9 and 11 and Appendices B to F, and the plain text of 9.2, B.3.1.3, B.3.1.4 and
 Appendix D and E. The normative view prints only paragraphs that contain a BCP 14 keyword, so a rule stated without one (a
 structure's bounds, a figure) has no row. `docs/notes/compliance-rfc9846.md` lists what was read, the mutations and what was not.
-| `rfc5246.tsv` | 131 | 77 | 8 | 10 | 34 | 2 |
-| `rfc5246-updates.tsv` | 196 | 109 | 5 | 7 | 66 | 9 |
+| `rfc5246.tsv` | 131 | 87 | 8 | 0 | 34 | 2 |
+| `rfc5246-updates.tsv` | 196 | 116 | 5 | 0 | 66 | 9 |
 
 The summary lines above are checked by `tests/compliance_sync.rs`. Read them with care: `na` is mostly the SSL 2.0, finite-field,
 renegotiation, client-authentication-extension and certificate-content rows (`D8`: the core parses no X.509, the caller's
@@ -322,9 +324,9 @@ covers a rule, the row is `partial` and says so (6.1-26, 6.2.3.2-10).
 
 | Id | Item | Rows | Effort |
 |---|---|---|---|
-| B1 | TLS 1.2 client authentication, client role: client Certificate, CertificateVerify, a `Signer` for the client key, a caller hook that picks the chain from the request | 7.4.4-11, 7.4.4-12, 7.4.6-5, -7, -12, -15, -16, 7.4.8-2, -6, U8422-3.1-1, U8422-5.6-4 | L, 3 to 5 days |
-| B2 | The same, server role: send CertificateRequest, hand the chain and CertificateVerify to the Authenticator | 7.4.6-2b | M, 2 days after B1 |
-| B3 | `max_fragment_length` negotiation (the record layer already has `set_max_fragment`) | U6066-4-* | S, 1 day |
+| B1 | TLS 1.2 client authentication, client role: client Certificate, CertificateVerify, a `Signer` for the client key, a choice of chain from the request: **built**, rows `ok` | 7.4.4-11, 7.4.4-12, 7.4.6-5, -7, -12, -15, -16, 7.4.8-2, -6, U8422-3.1-1, U8422-5.6-4 | built |
+| B2 | The same, server role: send CertificateRequest, hand the chain and CertificateVerify to the Authenticator: **built**, row `ok` | 7.4.6-2b | built |
+| B3 | `max_fragment_length` negotiation (client option, server agreement, records bounded both ways, carried by sessions): **built 2026-12-13**, rows `ok`; not in the `tls` facade or DTLS 1.2 | U6066-4-* | built |
 | B4 | `status_request` client side: the extension, the CertificateStatus codec, a hook to the Authenticator (no OCSP parsing in the core) | U6066-8-2, -9, -17 | M, 2 days |
 | B5 | `TLS_FALLBACK_SCSV` option on the `tls` facade (its ClientHello is built outside `tls12`): **built 2026-12-05**, row `ok` | U7507-4-2 | built |
 | B6 | DigestInfo without NULL: the opt-in is **built 2026-12-05** (`RsaVerifyPolicy::AcceptMissingNullParameters`); flipping the default is the owner's decision | 4.7-5b | built; decision pending |

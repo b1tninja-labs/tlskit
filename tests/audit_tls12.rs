@@ -476,7 +476,8 @@ fn seal_ticket(plain: &[u8]) -> Vec<u8> {
     [nonce.as_slice(), &buf].concat()
 }
 
-/// version 2, suite, ems flag, master secret, creation time, server name flag (0: none).
+/// version 3, suite, ems flag, master secret, creation time, server name flag (0: none), `max_fragment_length` code
+/// (0: none).
 fn ticket_record(version: u8, suite: u16, ems: u8, time: u64, name: &[u8]) -> Vec<u8> {
     let mut r = vec![version];
     r.extend_from_slice(&suite.to_be_bytes());
@@ -484,6 +485,7 @@ fn ticket_record(version: u8, suite: u16, ems: u8, time: u64, name: &[u8]) -> Ve
     r.extend_from_slice(&[9; 48]);
     r.extend_from_slice(&time.to_be_bytes());
     r.extend_from_slice(name);
+    r.push(0);
     r
 }
 
@@ -515,52 +517,59 @@ fn a_ticket_record_is_read_exactly_or_not_at_all() {
         (s.resumed(), server_hello_of(&outs))
     };
     // The control: a good record resumes, with the extension echoed and the session id (empty) echoed.
-    let good = ticket_record(2, 0xc02b, 1, NOW, &[0]);
+    let good = ticket_record(3, 0xc02b, 1, NOW, &[0]);
     let (resumed, sh) = run(&good);
     assert!(resumed);
     assert_eq!(sh.suite, 0xc02b);
     assert!(sh.exts.iter().any(|(t, _)| *t == 0x0017), "ems echoed");
     // The same with a server name (flag 1, vec16) does not resume a hello without one; with the name it would.
-    let named = ticket_record(2, 0xc02b, 1, NOW, &[1, 0, 3, b'a', b'.', b'b']);
+    let named = ticket_record(3, 0xc02b, 1, NOW, &[1, 0, 3, b'a', b'.', b'b']);
     assert!(!run(&named).0, "a different name is a full handshake");
     // Every defect of the record is a full handshake.
     let defects: Vec<(&str, Vec<u8>)> = vec![
         ("version 1", ticket_record(1, 0xc02b, 1, NOW, &[0])),
-        ("version 3", ticket_record(3, 0xc02b, 1, NOW, &[0])),
-        ("ems flag 2", ticket_record(2, 0xc02b, 2, NOW, &[0])),
-        ("name flag 2", ticket_record(2, 0xc02b, 1, NOW, &[2])),
-        ("trailing octet", ticket_record(2, 0xc02b, 1, NOW, &[0, 0])),
-        ("no name flag", ticket_record(2, 0xc02b, 1, NOW, &[])),
+        ("version 2", ticket_record(2, 0xc02b, 1, NOW, &[0])),
+        ("ems flag 2", ticket_record(3, 0xc02b, 2, NOW, &[0])),
+        ("name flag 2", ticket_record(3, 0xc02b, 1, NOW, &[2])),
+        ("trailing octet", ticket_record(3, 0xc02b, 1, NOW, &[0, 0])),
+        ("no name flag", ticket_record(3, 0xc02b, 1, NOW, &[])),
         (
             "short name",
-            ticket_record(2, 0xc02b, 1, NOW, &[1, 0, 3, b'a']),
+            ticket_record(3, 0xc02b, 1, NOW, &[1, 0, 3, b'a']),
         ),
         (
             "bad utf-8 name",
-            ticket_record(2, 0xc02b, 1, NOW, &[1, 0, 1, 0xff]),
+            ticket_record(3, 0xc02b, 1, NOW, &[1, 0, 1, 0xff]),
         ),
         (
             "created in the future by 2^32 ms",
-            ticket_record(2, 0xc02b, 1, NOW + (1 << 32), &[0]),
+            ticket_record(3, 0xc02b, 1, NOW + (1 << 32), &[0]),
         ),
         (
             "created in the future",
-            ticket_record(2, 0xc02b, 1, NOW + 1, &[0]),
+            ticket_record(3, 0xc02b, 1, NOW + 1, &[0]),
         ),
         (
             "expired",
-            ticket_record(2, 0xc02b, 1, NOW - 3_600_000, &[0]),
+            ticket_record(3, 0xc02b, 1, NOW - 3_600_000, &[0]),
         ),
         (
             "suite the server does not offer",
-            ticket_record(2, 0xc009, 1, NOW, &[0]),
+            ticket_record(3, 0xc009, 1, NOW, &[0]),
         ),
         (
             "no ems but the hello has it",
-            ticket_record(2, 0xc02b, 0, NOW, &[0]),
+            ticket_record(3, 0xc02b, 0, NOW, &[0]),
         ),
     ];
-    for (what, rec) in defects {
+    let mut unknown_length = good.clone();
+    *unknown_length.last_mut().unwrap() = 5;
+    let without_length = good[..good.len() - 1].to_vec();
+    let lengths = [
+        ("unknown fragment length code", unknown_length),
+        ("no fragment length octet", without_length),
+    ];
+    for (what, rec) in defects.into_iter().chain(lengths) {
         let (resumed, sh) = run(&rec);
         assert!(!resumed, "{what}");
         assert_ne!(
@@ -570,7 +579,7 @@ fn a_ticket_record_is_read_exactly_or_not_at_all() {
         );
     }
     // The age limit: the last millisecond that is still fresh.
-    assert!(run(&ticket_record(2, 0xc02b, 1, NOW - 3_599_999, &[0])).0);
+    assert!(run(&ticket_record(3, 0xc02b, 1, NOW - 3_599_999, &[0])).0);
     // A ticket sealed under another key or another context is not ours.
     let mut other = seal_ticket(&good);
     other[20] ^= 1;

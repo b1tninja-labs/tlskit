@@ -680,6 +680,31 @@ impl<S: Signer> Server<S> {
         self.conn.link.set_pmtu(pmtu)
     }
 
+    /// The keying material exporter; see [`crate::dtls13_client::Client::export_keying_material`].
+    ///
+    /// # Errors
+    ///
+    /// As there: in particular, `Error::Invalid` until the client's Finished verified.
+    pub fn export_keying_material(
+        &self,
+        label: &[u8],
+        context: &[u8],
+        length: usize,
+    ) -> Result<Vec<u8>> {
+        self.conn.export_keying_material(label, context, length)
+    }
+
+    /// See [`crate::dtls13_client::Client::received_newest_record`].
+    #[must_use]
+    pub const fn received_newest_record(&self) -> bool {
+        self.conn.link.newest_in_datagram()
+    }
+
+    /// How the last return routability check ended, once.
+    pub(crate) fn take_path_outcome(&mut self) -> Option<PathOutcome> {
+        self.conn.path_result.take()
+    }
+
     /// The next datagram to send, if any.
     pub fn poll_transmit(&mut self) -> Option<Vec<u8>> {
         self.conn.link.poll_transmit()
@@ -737,6 +762,7 @@ impl<S: Signer> Server<S> {
     /// A protocol violation by the peer or a refused parameter (fatal; the alert is already queued); a fatal alert
     /// from the client as `Error::Alert` with [`Event::Alert`] queued.
     pub fn handle_datagram(&mut self, now_ms: u64, datagram: &[u8]) -> Result<()> {
+        self.conn.link.clear_newest();
         if self.is_closed() {
             self.conn.repeat_alert();
             return Ok(());
@@ -1278,7 +1304,7 @@ impl<S: Signer> Server<S> {
         push(&mut self.transcript, HT_FINISHED, verify)?;
         let th = self.transcript.current()?;
         let (c_ap, s_ap) = sched.application_secrets(&th)?;
-        let _ = th;
+        self.conn.exporter_secret = Some(sched.exporter_secret(&th)?);
 
         self.conn.link.install_tx(2, suite, s_hs.as_bytes())?;
         self.conn.link.install_rx(2, suite, c_hs.as_bytes())?;
@@ -1316,6 +1342,7 @@ impl<S: Signer> Server<S> {
         self.conn.link.begin_datagram(datagram.len());
         let mut duplicate = false;
         let mut handshake_seen = false;
+        let mut overtaken = false;
         let mut rest = datagram;
         while !rest.is_empty() {
             let (got, used) = self.conn.link.receive_record(now, rest)?;
@@ -1326,6 +1353,8 @@ impl<S: Signer> Server<S> {
                 if matches!(item, Rx::Handshake { .. }) {
                     handshake_seen = true;
                 }
+                // Application data under the application keys while the client's Finished is still missing.
+                overtaken |= matches!(item, Rx::Data { epoch, .. } if epoch >= 3);
                 if let Some((msg, epoch)) = self.conn.dispatch(now, item)? {
                     self.on_message(now, &msg, epoch)?;
                 }
@@ -1341,13 +1370,17 @@ impl<S: Signer> Server<S> {
         {
             self.conn.link.request_ack();
         }
-        if duplicate
-            && matches!(
-                self.st,
-                St::WaitClientCertificate | St::WaitClientCertificateVerify | St::WaitFinished
-            )
-        {
+        let awaiting_finished = matches!(
+            self.st,
+            St::WaitClientCertificate | St::WaitClientCertificateVerify | St::WaitFinished
+        );
+        if duplicate && awaiting_finished {
             self.conn.link.retransmit_main(now)?;
+        }
+        // RFC 9147 section 5.8.1 paragraph 10: that data is evidence of loss. The flight goes again at once, with an ACK
+        // (empty, or of the part of the client's flight that arrived) so that the client does not wait for its timer.
+        if overtaken && awaiting_finished && self.conn.link.shortcut_main(now)? {
+            self.conn.link.request_ack();
         }
         self.conn.after_receive(now)
     }

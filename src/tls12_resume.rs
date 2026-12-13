@@ -400,6 +400,17 @@ impl Handshake {
         if sh.compression_method != 0 {
             return fail(Alert::IllegalParameter, "compression method is not null");
         }
+        // RFC 6066 section 1.1: a resumed ServerHello carries none of its extensions; the session's length applies.
+        if sh
+            .extensions
+            .iter()
+            .any(|(t, _)| *t == extension_type::MAX_FRAGMENT_LENGTH)
+        {
+            return fail(
+                Alert::IllegalParameter,
+                "max_fragment_length in a resumed ServerHello",
+            );
+        }
         let ems = self.check_server_extensions(&sh.extensions)?;
         if let Err(Error::Invalid(why)) = session.check_resumed(suite.0, ems, &policy) {
             let alert = if !session.extended_main_secret && ems {
@@ -425,6 +436,7 @@ impl Handshake {
         ct::zeroize(&mut master);
         self.suite = Some((suite, params));
         self.ems = ems;
+        self.fragment = session.max_fragment_length;
         self.read_keys = Some(server_keys);
         let Some(r) = self.resume.as_mut() else {
             return fail(Alert::InternalError, "no resumption state");
@@ -545,6 +557,7 @@ impl Handshake {
             r.now_ms,
         ) {
             s.ticket = ticket;
+            s.max_fragment_length = self.fragment;
             r.used_key = Some((s.server_name.clone(), s.session_id.clone()));
             r.completed = Some(s);
         }
