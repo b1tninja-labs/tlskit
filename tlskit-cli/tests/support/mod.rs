@@ -1,5 +1,9 @@
 //! Shared helpers for the integration tests: run the built `tlskit` binary, start a `tlskit listen` peer on loopback,
 //! and a tiny JSON parser (the tool writes JSON; the tests check it parses with a parser that is not the encoder).
+//!
+//! Starting a process on a loaded machine can take many seconds, so no test lets that time run out a deadline: a test
+//! peer lives until the tool has exited, a limit that is not the thing under test is [`HANG`], and a timeout that is
+//! the thing under test is timed by the peer, from the connection on.
 #![allow(
     dead_code,
     clippy::many_single_char_names,
@@ -7,11 +11,18 @@
 )]
 
 use std::io::{BufRead, BufReader, Write};
-use std::net::SocketAddr;
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 pub const BIN: &str = env!("CARGO_BIN_EXE_tlskit");
+
+/// A limit that only ends a hung test, far above anything a loaded machine needs.
+pub const HANG: Duration = Duration::from_secs(120);
+/// [`HANG`] as a `--timeout` value.
+pub const HANG_SECS: &str = "120";
 
 /// A fixture from `tests/data`.
 pub fn data(name: &str) -> String {
@@ -53,6 +64,47 @@ pub fn run(args: &[&str], stdin: Option<&[u8]>) -> Run {
     }
 }
 
+/// A test peer for the tool: accepts on `l` for as long as `client` runs, and hands each connection to `serve` on a
+/// thread of its own. There is no deadline: accepting ends when `client` has returned and nothing is left to accept,
+/// which includes connections the tool made and closed before the peer got round to them.
+pub fn serve_while<T: Send + 'static, R>(
+    l: TcpListener,
+    serve: fn(TcpStream) -> T,
+    client: impl FnOnce() -> R,
+) -> (R, Vec<T>) {
+    l.set_nonblocking(true).expect("nonblocking listener");
+    let done = std::sync::Arc::new(AtomicBool::new(false));
+    let stop = done.clone();
+    let accepting = std::thread::spawn(move || {
+        let mut served = Vec::new();
+        loop {
+            // Read before `accept`: if it was set then, an empty backlog now is final.
+            let last = stop.load(Ordering::SeqCst);
+            match l.accept() {
+                Ok((s, _)) => {
+                    s.set_nonblocking(false).expect("blocking stream");
+                    s.set_read_timeout(Some(HANG)).expect("read timeout");
+                    served.push(std::thread::spawn(move || serve(s)));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if last {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => panic!("accept: {e}"),
+            }
+        }
+        served
+            .into_iter()
+            .map(|t| t.join().expect("test peer"))
+            .collect::<Vec<_>>()
+    });
+    let r = client();
+    done.store(true, Ordering::SeqCst);
+    (r, accepting.join().expect("accepting thread"))
+}
+
 /// A running `tlskit listen` (or `dtls listen`), killed on drop.
 pub struct Listener {
     child: Child,
@@ -60,9 +112,15 @@ pub struct Listener {
 }
 
 impl Listener {
+    /// Starts it. Unless `args` name a `--timeout`, it gets [`HANG`]: the default of 10 s would run while a loaded
+    /// machine is still starting the client, and would end a test that waits for the client to give up by itself.
     pub fn start(args: &[&str]) -> Self {
+        let mut args = args.to_vec();
+        if !args.contains(&"--timeout") {
+            args.extend(["--timeout", HANG_SECS]);
+        }
         let mut child = Command::new(BIN)
-            .args(args)
+            .args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())

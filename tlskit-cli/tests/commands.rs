@@ -17,8 +17,10 @@ mod support;
 
 use std::io::Write;
 use std::net::TcpListener;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use support::{Listener, data, json_lines, parse_json, pin_of, run};
+use support::{HANG, HANG_SECS, Listener, data, json_lines, parse_json, pin_of, run};
 
 const INSECURE: &str = "--insecure";
 
@@ -31,7 +33,7 @@ fn connect(l: &Listener, extra: &[&str], stdin: &[u8]) -> support::Run {
         "--idle",
         "150",
         "--timeout",
-        "10",
+        HANG_SECS,
     ];
     args.extend_from_slice(extra);
     run(&args, Some(stdin))
@@ -168,6 +170,8 @@ fn listen_command() {
             &data("p256.crt.pem"),
             "--key",
             &data("p256.pk8.pem"),
+            "--timeout",
+            HANG_SECS,
         ])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -230,7 +234,7 @@ fn dtls_command() {
         "--mtu",
         "300",
         "--timeout",
-        "10",
+        HANG_SECS,
     ]);
     let target = l.target();
     let r = run(
@@ -246,7 +250,7 @@ fn dtls_command() {
             "--idle",
             "200",
             "--timeout",
-            "10",
+            HANG_SECS,
         ],
         None,
     );
@@ -276,34 +280,56 @@ fn dtls_command() {
         "--mtu",
         "300",
         "--timeout",
-        "10",
+        HANG_SECS,
     ]);
     let relay = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     let relay_addr = relay.local_addr().unwrap().to_string();
     let upstream = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     upstream.connect(l3.addr).unwrap();
+    // One thread per direction, each blocked on its own socket, so that neither waits for the other. They forward
+    // until the client has exited and their socket is empty; the read timeout is only how often they look for that.
     for sock in [&relay, &upstream] {
         sock.set_read_timeout(Some(std::time::Duration::from_millis(20)))
             .unwrap();
     }
-    let sizes = std::thread::spawn(move || {
-        let mut client = None;
-        let (mut from_server, mut buf) = (Vec::new(), vec![0u8; 65_536]);
-        let end = std::time::Instant::now() + std::time::Duration::from_secs(6);
-        while std::time::Instant::now() < end {
-            if let Ok((n, a)) = relay.recv_from(&mut buf) {
-                client = Some(a);
-                let _ = upstream.send(&buf[..n]);
-            }
-            if let Ok(n) = upstream.recv(&mut buf) {
-                from_server.push(n);
-                if let Some(c) = client {
-                    let _ = relay.send_to(&buf[..n], c);
+    let done = std::sync::Arc::new(AtomicBool::new(false));
+    let client = std::sync::Arc::new(Mutex::new(None));
+    let up = {
+        let (relay, upstream) = (relay.try_clone().unwrap(), upstream.try_clone().unwrap());
+        let (done, client) = (done.clone(), client.clone());
+        std::thread::spawn(move || {
+            let mut buf = vec![0u8; 65_536];
+            loop {
+                match relay.recv_from(&mut buf) {
+                    Ok((n, a)) => {
+                        *client.lock().unwrap() = Some(a);
+                        let _ = upstream.send(&buf[..n]);
+                    }
+                    Err(_) if done.load(Ordering::SeqCst) => break,
+                    Err(_) => {}
                 }
             }
-        }
-        from_server
-    });
+        })
+    };
+    let down = {
+        let done = done.clone();
+        std::thread::spawn(move || {
+            let (mut from_server, mut buf) = (Vec::new(), vec![0u8; 65_536]);
+            loop {
+                match upstream.recv(&mut buf) {
+                    Ok(n) => {
+                        from_server.push(n);
+                        if let Some(c) = *client.lock().unwrap() {
+                            let _ = relay.send_to(&buf[..n], c);
+                        }
+                    }
+                    Err(_) if done.load(Ordering::SeqCst) => break,
+                    Err(_) => {}
+                }
+            }
+            from_server
+        })
+    };
     let r = run(
         &[
             "dtls",
@@ -317,7 +343,7 @@ fn dtls_command() {
             "--idle",
             "200",
             "--timeout",
-            "5",
+            HANG_SECS,
         ],
         None,
     );
@@ -327,7 +353,9 @@ fn dtls_command() {
         "{}",
         r.stderr
     );
-    let sizes = sizes.join().unwrap();
+    done.store(true, Ordering::SeqCst);
+    up.join().unwrap();
+    let sizes = down.join().unwrap();
     assert!(
         sizes.len() >= 5,
         "an RSA chain needs several datagrams at this MTU: {sizes:?}"
@@ -346,10 +374,10 @@ fn dtls_command() {
         "--key",
         &data("p256.pk8.pem"),
         "--timeout",
-        "5",
+        HANG_SECS,
     ]);
     let t2 = l2.target();
-    let r = run(&["dtls", "connect", &t2, "--timeout", "5"], None);
+    let r = run(&["dtls", "connect", &t2, "--timeout", HANG_SECS], None);
     assert_eq!(r.code, 3, "{}", r.stderr);
     assert!(r.stderr.contains("--pin sha256:"), "{}", r.stderr);
     // An MTU below the DTLS minimum is a usage error.
@@ -375,7 +403,7 @@ fn probe_command() {
     // A listener restricted to TLS 1.2 and to one group.
     let l = Listener::p256(&["--max-version", "1.2", "--groups", "secp256r1"]);
     let t = l.target();
-    let r = run(&["probe", &t, "--json", "--timeout", "5"], None);
+    let r = run(&["probe", &t, "--json", "--timeout", HANG_SECS], None);
     assert_eq!(r.code, 0, "{}", r.stderr);
     let lines = json_lines(&r.stdout);
     assert_eq!(
@@ -418,7 +446,10 @@ fn probe_command() {
     let last = lines.last().unwrap();
     assert_eq!(last.get("event").and_then(|e| e.str()), Some("result"));
     // The table form, with two workers, says the same.
-    let r = run(&["probe", &t, "--concurrency", "2", "--timeout", "5"], None);
+    let r = run(
+        &["probe", &t, "--concurrency", "2", "--timeout", HANG_SECS],
+        None,
+    );
     assert_eq!(r.code, 0, "{}", r.stderr);
     assert!(
         r.stderr.contains("TLS 1.2") && r.stderr.contains("accepted"),
@@ -428,7 +459,7 @@ fn probe_command() {
     // A TLS 1.3 listener limited to one suite.
     let l13 = Listener::p256(&["--min-version", "1.3", "--suites", "TLS_AES_256_GCM_SHA384"]);
     let t13 = l13.target();
-    let r = run(&["probe", &t13, "--json", "--timeout", "5"], None);
+    let r = run(&["probe", &t13, "--json", "--timeout", HANG_SECS], None);
     assert_eq!(r.code, 0, "{}", r.stderr);
     let lines = json_lines(&r.stdout);
     assert_eq!(
@@ -908,7 +939,6 @@ fn connect_over_ipv6_loopback() {
 #[test]
 fn a_reset_is_a_truncation_not_a_clean_close() {
     use std::io::Read;
-    use std::time::Duration;
     use tlskit::signer::EcdsaSigner;
     use tlskit::tls13_server::{Server, ServerConfig};
 
@@ -918,7 +948,7 @@ fn a_reset_is_a_truncation_not_a_clean_close() {
         let addr = listener.local_addr().unwrap();
         let h = std::thread::spawn(move || {
             let (mut s, _) = listener.accept().unwrap();
-            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            s.set_read_timeout(Some(HANG)).unwrap();
             if handshake {
                 let cert = std::fs::read_to_string(data("p256.crt.pem")).unwrap();
                 let key = std::fs::read_to_string(data("p256.pk8.pem")).unwrap();
@@ -934,11 +964,17 @@ fn a_reset_is_a_truncation_not_a_clean_close() {
                 };
                 let inputs = tlskit_io::random::server_inputs(&cfg.groups).unwrap();
                 let mut srv = Server::new(cfg, inputs, EcdsaSigner::p256(k)).unwrap();
-                let mut buf = [0u8; 4096];
+                // One record at a time, so that nothing the client sends after its Finished is read.
                 while !srv.is_connected() {
-                    let n = s.read(&mut buf).unwrap();
-                    assert!(n > 0, "the client left during the handshake");
-                    srv.handle_input(&buf[..n]).unwrap();
+                    let mut record = vec![0u8; 5];
+                    s.read_exact(&mut record)
+                        .expect("the client left during the handshake");
+                    record.resize(
+                        5 + usize::from(u16::from_be_bytes([record[3], record[4]])),
+                        0,
+                    );
+                    s.read_exact(&mut record[5..]).unwrap();
+                    srv.handle_input(&record).unwrap();
                     let out = srv.take_output();
                     if !out.is_empty() {
                         s.write_all(&out).unwrap();
@@ -949,8 +985,9 @@ fn a_reset_is_a_truncation_not_a_clean_close() {
                     s.write_all(&out).unwrap();
                 }
             }
-            // The client's next octets stay unread in the receive buffer; closing now sends a reset, not a FIN.
-            std::thread::sleep(Duration::from_millis(600));
+            // Wait until the client's next octets have arrived and leave them unread: closing with them in the receive
+            // buffer sends a reset, not a FIN.
+            assert!(s.peek(&mut [0u8]).unwrap() > 0, "the client sent nothing");
             drop(s);
         });
         (addr, h)
@@ -966,7 +1003,7 @@ fn a_reset_is_a_truncation_not_a_clean_close() {
             "--send",
             "unread",
             "--timeout",
-            "10",
+            HANG_SECS,
             "--json",
         ],
         None,
@@ -1002,7 +1039,7 @@ fn a_reset_is_a_truncation_not_a_clean_close() {
             &addr.to_string(),
             INSECURE,
             "--timeout",
-            "10",
+            HANG_SECS,
             "--json",
         ],
         None,
@@ -1173,7 +1210,7 @@ fn dtls_listener(kind: &str) -> Listener {
         "--key",
         &key,
         "--timeout",
-        "10",
+        HANG_SECS,
     ])
 }
 
@@ -1326,7 +1363,7 @@ fn connect_to_a_dtls_server_with_a_p521_or_pss_key() {
             "--idle",
             "200",
             "--timeout",
-            "10",
+            HANG_SECS,
         ],
         None,
     );
@@ -1353,7 +1390,7 @@ fn connect_to_a_dtls_server_with_a_p521_or_pss_key() {
             "--idle",
             "200",
             "--timeout",
-            "10",
+            HANG_SECS,
         ],
         None,
     );
@@ -1674,7 +1711,10 @@ fn probe_reports_p521_and_pss_pss_schemes_and_certificate_status() {
     let f = file.to_str().unwrap();
 
     let l = Listener::with("p521", &["--ocsp-file", f]);
-    let r = run(&["probe", &l.target(), "--json", "--timeout", "5"], None);
+    let r = run(
+        &["probe", &l.target(), "--json", "--timeout", HANG_SECS],
+        None,
+    );
     assert_eq!(r.code, 0, "{}", r.stderr);
     let lines = json_lines(&r.stdout);
     let attempts = lines
@@ -1715,7 +1755,7 @@ fn probe_reports_p521_and_pss_pss_schemes_and_certificate_status() {
         r.stdout
     );
     // The text table has the heading once per version.
-    let r = run(&["probe", &l.target(), "--timeout", "5"], None);
+    let r = run(&["probe", &l.target(), "--timeout", HANG_SECS], None);
     assert_eq!(r.code, 0, "{}", r.stderr);
     for h in [
         "certificate status (TLS 1.3)",
@@ -1737,7 +1777,10 @@ fn probe_reports_p521_and_pss_pss_schemes_and_certificate_status() {
 
     // An id-RSASSA-PSS key pinned to SHA-256 (fixture pss256): only that scheme works, and nothing is stapled.
     let l = Listener::with("pss256", &[]);
-    let r = run(&["probe", &l.target(), "--json", "--timeout", "5"], None);
+    let r = run(
+        &["probe", &l.target(), "--json", "--timeout", HANG_SECS],
+        None,
+    );
     assert_eq!(r.code, 0, "{}", r.stderr);
     let lines = json_lines(&r.stdout);
     for v in ["TLS 1.3", "TLS 1.2"] {

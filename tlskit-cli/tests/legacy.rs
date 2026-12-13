@@ -17,9 +17,8 @@ mod support;
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::time::Duration;
 
-use support::{Listener, data, json_lines, run};
+use support::{HANG, HANG_SECS, Listener, data, json_lines, run, serve_while};
 use tlskit::tls10_server::{Credential, Server, ServerConfig, ServerKey};
 use tlskit::tls12::Random as Random12;
 use tlskit_cli::certs;
@@ -80,9 +79,7 @@ impl LegacyServer {
 }
 
 fn serve(s: &mut Server, mut stream: TcpStream) {
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
+    stream.set_read_timeout(Some(HANG)).unwrap();
     let mut buf = [0u8; 4096];
     loop {
         let n = match stream.read(&mut buf) {
@@ -117,7 +114,7 @@ fn connect(addr: SocketAddr, extra: &[&str]) -> support::Run {
         "--idle",
         "150",
         "--timeout",
-        "10",
+        HANG_SECS,
         "--send",
         "legacy hello",
     ];
@@ -256,51 +253,35 @@ fn connect_legacy_only_ceiling_and_a_suite_list() {
 /// What the first flight of `connect` carries: the first TLS record the client sends, read by a bare listener.
 fn first_flight(extra: &[&str]) -> (support::Run, Vec<u8>) {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    l.set_nonblocking(true).unwrap();
-    let addr = l.local_addr().unwrap();
-    let t = std::thread::spawn(move || {
-        // A client that never connects (a usage error, say) must not hang the test: give up after a few seconds.
-        let deadline = std::time::Instant::now() + Duration::from_secs(8);
-        let mut s = loop {
-            match l.accept() {
-                Ok((s, _)) => break s,
-                Err(_) if std::time::Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                Err(_) => return Vec::new(),
-            }
-        };
-        s.set_nonblocking(false).unwrap();
-        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        let mut buf = vec![0u8; 8192];
-        let mut got = 0;
-        // The record header, then the rest of the record.
-        while got < 5 {
-            let n = s.read(&mut buf[got..]).unwrap_or(0);
-            if n == 0 {
-                break;
-            }
-            got += n;
-        }
-        if got < 5 {
+    let target = l.local_addr().unwrap().to_string();
+    let mut args = vec!["connect", &target, "--insecure", "--timeout", HANG_SECS];
+    args.extend_from_slice(extra);
+    // The server drops the connection once it has the record, which ends the client.
+    let (r, mut got) = serve_while(l, first_record, || run(&args, Some(b"")));
+    (r, got.pop().unwrap_or_default())
+}
+
+/// The first record on `s`: the header, then the rest of it. Empty if not even the header came.
+fn first_record(mut s: TcpStream) -> Vec<u8> {
+    let mut buf = vec![0u8; 8192];
+    let mut got = 0;
+    while got < 5 {
+        let n = s.read(&mut buf[got..]).unwrap_or(0);
+        if n == 0 {
             return Vec::new();
         }
-        let want = 5 + usize::from(u16::from_be_bytes([buf[3], buf[4]]));
-        while got < want {
-            let n = s.read(&mut buf[got..]).unwrap_or(0);
-            if n == 0 {
-                break;
-            }
-            got += n;
+        got += n;
+    }
+    let want = 5 + usize::from(u16::from_be_bytes([buf[3], buf[4]]));
+    while got < want {
+        let n = s.read(&mut buf[got..]).unwrap_or(0);
+        if n == 0 {
+            break;
         }
-        buf.truncate(got);
-        buf
-    });
-    let target = addr.to_string();
-    let mut args = vec!["connect", &target, "--insecure", "--timeout", "3"];
-    args.extend_from_slice(extra);
-    let r = run(&args, Some(b""));
-    (r, t.join().unwrap())
+        got += n;
+    }
+    buf.truncate(got);
+    buf
 }
 
 fn hello_suites(record: &[u8]) -> Vec<u16> {
@@ -463,7 +444,14 @@ fn probe_legacy_tls_names_the_old_versions_and_the_new_groups() {
     let s = LegacyServer::start(Tls11);
     let t = s.addr.to_string();
     let r = run(
-        &["probe", &t, "--json", "--timeout", "5", "--legacy-tls"],
+        &[
+            "probe",
+            &t,
+            "--json",
+            "--timeout",
+            HANG_SECS,
+            "--legacy-tls",
+        ],
         None,
     );
     assert_eq!(r.code, 0, "{}", r.stderr);
@@ -512,7 +500,7 @@ fn probe_legacy_tls_names_the_old_versions_and_the_new_groups() {
         Some("accepted")
     );
     // Without the switch the old versions are not probed at all.
-    let r = run(&["probe", &t, "--json", "--timeout", "5"], None);
+    let r = run(&["probe", &t, "--json", "--timeout", HANG_SECS], None);
     assert!(
         !json_lines(&r.stdout).iter().any(|j| {
             j.get("version")
@@ -524,7 +512,10 @@ fn probe_legacy_tls_names_the_old_versions_and_the_new_groups() {
     );
     // The new groups are probed by name against a TLS 1.3 listener that serves only secp256r1: it refuses them.
     let l = Listener::p256(&["--min-version", "1.3", "--groups", "secp256r1"]);
-    let r = run(&["probe", &l.target(), "--json", "--timeout", "5"], None);
+    let r = run(
+        &["probe", &l.target(), "--json", "--timeout", HANG_SECS],
+        None,
+    );
     assert_eq!(r.code, 0, "{}", r.stderr);
     let lines = json_lines(&r.stdout);
     let g = |n: &str| {
@@ -693,9 +684,7 @@ impl NoNullServer {
                     let cfg = tlskit::tls12_server::ServerConfig::new(vec![cred]);
                     let mut s =
                         tlskit::tls12_server::Server::new(cfg, Box::new(Rng(seed))).unwrap();
-                    stream
-                        .set_read_timeout(Some(Duration::from_secs(5)))
-                        .unwrap();
+                    stream.set_read_timeout(Some(HANG)).unwrap();
                     let mut buf = [0u8; 4096];
                     loop {
                         let k = match stream.read(&mut buf) {

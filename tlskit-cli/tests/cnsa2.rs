@@ -17,7 +17,7 @@ fn connect(target: &str, extra: &[&str]) -> Run {
         "--idle",
         "200",
         "--timeout",
-        "20",
+        HANG_SECS,
     ];
     args.extend_from_slice(extra);
     run(&args, None)

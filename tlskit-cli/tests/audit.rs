@@ -9,9 +9,9 @@
 
 mod support;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use support::{Listener, run};
+use support::{HANG, HANG_SECS, Listener, run, serve_while};
 use tlskit::record::RecordVersionPolicy;
 use tlskit::tls::{ExtendedMainSecret, ProtocolVersion};
 use tlskit_cli::args::{Args, Flag, Parsed, Spec, help_text, parse};
@@ -390,11 +390,22 @@ fn json_runs_keep_stderr_quiet_and_plain_runs_say_what_failed() {
     let l = Listener::p256(&[]);
     let t = l.target();
     // Refused trust: plain run names the error on stderr, a JSON run only on stdout.
-    let r = run(&["connect", &t, "--send", "x", "--timeout", "5"], None);
+    let r = run(
+        &["connect", &t, "--send", "x", "--timeout", HANG_SECS],
+        None,
+    );
     assert_eq!(r.code, 3, "{}", r.stderr);
     assert!(r.stderr.contains("tlskit: "), "{}", r.stderr);
     let r = run(
-        &["connect", &t, "--send", "x", "--timeout", "5", "--json"],
+        &[
+            "connect",
+            &t,
+            "--send",
+            "x",
+            "--timeout",
+            HANG_SECS,
+            "--json",
+        ],
         None,
     );
     assert_eq!(r.code, 3, "{}", r.stderr);
@@ -415,7 +426,7 @@ fn json_runs_keep_stderr_quiet_and_plain_runs_say_what_failed() {
             "--send",
             "x",
             "--timeout",
-            "5",
+            HANG_SECS,
             "--json",
         ],
         None,
@@ -1282,7 +1293,7 @@ fn probe_checks_its_numbers_and_reports_each_heading_once() {
             "probe",
             &l.target(),
             "--timeout",
-            "10",
+            HANG_SECS,
             "--concurrency",
             "4",
         ],
@@ -1318,7 +1329,7 @@ fn dtls_connect_warns_about_insecure_only_when_asked_for_it() {
         "--key",
         &key,
         "--timeout",
-        "10",
+        HANG_SECS,
     ]);
     let t = l.target();
     let start = std::time::Instant::now();
@@ -1329,7 +1340,7 @@ fn dtls_connect_warns_about_insecure_only_when_asked_for_it() {
             &t,
             "--insecure",
             "--timeout",
-            "10",
+            HANG_SECS,
             "--send",
             "x",
             "--idle",
@@ -1338,12 +1349,9 @@ fn dtls_connect_warns_about_insecure_only_when_asked_for_it() {
         None,
     );
     assert_eq!(r.code, 0, "{}", r.stderr);
-    // The first answer is waited for under --timeout, the quiet after it only under --idle.
-    assert!(
-        start.elapsed() < Duration::from_secs(8),
-        "{:?}",
-        start.elapsed()
-    );
+    // The first answer is waited for under --timeout, the quiet after it only under --idle. Waiting out --timeout
+    // instead would take all of HANG; half of it leaves a loaded machine room to start the tool.
+    assert!(start.elapsed() < HANG / 2, "{:?}", start.elapsed());
     assert!(r.stderr.contains(INSECURE_WARNING), "{}", r.stderr);
     assert!(r.stderr.contains("WARNING: [0] sha256:"), "{}", r.stderr);
     let pin = support::pin_of("p256.crt.pem", false);
@@ -1356,7 +1364,7 @@ fn dtls_connect_warns_about_insecure_only_when_asked_for_it() {
         "--key",
         &key,
         "--timeout",
-        "10",
+        HANG_SECS,
     ]);
     let t = l.target();
     let r = run(
@@ -1367,7 +1375,7 @@ fn dtls_connect_warns_about_insecure_only_when_asked_for_it() {
             "--pin",
             &pin,
             "--timeout",
-            "10",
+            HANG_SECS,
             "--send",
             "x",
             "--idle",
@@ -1387,7 +1395,7 @@ fn dtls_connect_warns_about_insecure_only_when_asked_for_it() {
             "--pin",
             &pin,
             "--timeout",
-            "10",
+            HANG_SECS,
             "--send",
             "x",
             "--idle",
@@ -1404,7 +1412,7 @@ fn dtls_connect_warns_about_insecure_only_when_asked_for_it() {
             &l.target(),
             "--insecure",
             "--timeout",
-            "10",
+            HANG_SECS,
             "--send",
             "x",
             "--idle",
@@ -1412,11 +1420,7 @@ fn dtls_connect_warns_about_insecure_only_when_asked_for_it() {
         ],
         None,
     );
-    assert!(
-        start.elapsed() < Duration::from_secs(8),
-        "{:?}",
-        start.elapsed()
-    );
+    assert!(start.elapsed() < HANG / 2, "{:?}", start.elapsed());
     assert!(r.stderr.contains(INSECURE_WARNING), "{}", r.stderr);
 }
 
@@ -1439,7 +1443,7 @@ fn dtls_connect_defaults_to_an_mtu_of_1200() {
         "--key",
         &key,
         "--timeout",
-        "10",
+        HANG_SECS,
     ]);
     let r = run(
         &[
@@ -1448,7 +1452,7 @@ fn dtls_connect_defaults_to_an_mtu_of_1200() {
             &l.target(),
             "--insecure",
             "--timeout",
-            "10",
+            HANG_SECS,
             "--send",
             "x",
             "--idle",
@@ -1544,25 +1548,54 @@ fn the_names_and_the_notes_of_a_certificate_are_listed() {
 
 #[test]
 fn probe_waits_five_seconds_by_default_for_each_attempt() {
-    // A server that accepts and says nothing: every attempt runs into the timeout, concurrently.
+    // A server that accepts and says nothing: every attempt runs into the timeout, concurrently. It times each
+    // connection itself, from accept to the client closing it, so the time the tool takes to start does not count.
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = l.local_addr().unwrap().to_string();
-    let hold = std::thread::spawn(move || {
-        let mut kept = Vec::new();
-        l.set_nonblocking(true).unwrap();
-        let end = std::time::Instant::now() + Duration::from_secs(9);
-        while std::time::Instant::now() < end {
-            if let Ok((s, _)) = l.accept() {
-                kept.push(s);
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
+    let start = Instant::now();
+    let ((r, spent), connections) = serve_while(l, mute_until_closed, || {
+        let r = run(&["probe", &addr, "--concurrency", "2"], None);
+        (r, start.elapsed())
     });
-    let start = std::time::Instant::now();
-    let r = run(&["probe", &addr, "--concurrency", "2"], None);
-    let spent = start.elapsed();
     assert_eq!(r.code, 1, "{}", r.stderr);
+    assert_eq!(
+        r.stderr.matches("no answer (timeout)").count(),
+        2,
+        "{}",
+        r.stderr
+    );
     assert!(spent >= Duration::from_millis(4900), "{spent:?}");
-    assert!(spent < Duration::from_secs(9), "{spent:?}");
-    hold.join().unwrap();
+    // The attempts are the connections that carried a ClientHello; the reachability check says nothing.
+    let attempts: Vec<_> = connections.iter().filter(|c| c.octets > 0).collect();
+    assert_eq!(attempts.len(), 2);
+    // Under 9 s, so not the 10 s that the other commands default to.
+    for c in &attempts {
+        let held = c.closed - c.opened;
+        assert!(held < Duration::from_secs(9), "{held:?}");
+    }
+    // Both were open at once. One at a time, the second would open only after the first had closed.
+    assert!(
+        attempts[0].opened < attempts[1].closed && attempts[1].opened < attempts[0].closed,
+        "the attempts did not overlap"
+    );
+}
+
+/// What a silent server saw of one connection.
+struct Mute {
+    octets: usize,
+    opened: Instant,
+    closed: Instant,
+}
+
+fn mute_until_closed(mut s: std::net::TcpStream) -> Mute {
+    let opened = Instant::now();
+    let (mut octets, mut buf) = (0, [0u8; 4096]);
+    while let Ok(n @ 1..) = std::io::Read::read(&mut s, &mut buf) {
+        octets += n;
+    }
+    Mute {
+        octets,
+        opened,
+        closed: Instant::now(),
+    }
 }
