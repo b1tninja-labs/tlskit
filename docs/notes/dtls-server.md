@@ -27,6 +27,23 @@ gained a DTLS mode (`new_dtls`): messages in DTLS form with `message_seq`, the c
 - Early ChangeCipherSpec (before the ClientKeyExchange) and early epoch-1 datagrams are held.
 - Not built: resumption, renegotiation (answered `no_renegotiation`), client auth, CBC, connection ids, multi-client.
 
+## PMTU and the association table (2026-12-13)
+
+- The flight is kept as whole messages and cut when it is sealed, so the back-off of §4.1.1.1 ¶17 and `set_pmtu` apply
+  to retransmissions. Only timer-driven retransmissions count towards the back-off.
+- `dtls_assoc::AssociationTable` (§4.2.8, read 2026-12-13): one engine per address, a second one for a `ClientHello` on
+  an established association, swapped in when its `Finished` verifies. An engine that keeps no state is dropped, so the
+  cookie secret and address must be the same for every engine of an address. An established association is handed
+  only its records of epoch 1 and later.
+- Open: the engine by itself still takes a plaintext epoch-0 fatal alert during the hold after its last flight and ends
+  the association (the table does not pass one on). A newcomer that stops half way holds its address's second place
+  until its retransmissions are spent.
+- Mutation checks, `tests/compliance_dtls12.rs`, all killed: no server back-off, back-off at once, floor ignored or
+  unchecked, `set_pmtu` keeping the floor, not reaching the record sender or unchecked (both roles), no second engine,
+  swap before the `Finished`, never swapping, plaintext records reaching the old association or protected ones withheld,
+  stateless engines kept, partial hellos dropped, no eviction, either bound removed, a closed association not replaced,
+  `collect` dropping unread events.
+
 ## Mutation checks (one mutant at a time, `CARGO_TARGET_DIR=D:/temp/dtlsserver-mut`, 120 s each, tests: dtls_server, dtls, noleak)
 
 | Mutant | Result |

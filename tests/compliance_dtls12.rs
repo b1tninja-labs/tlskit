@@ -11,9 +11,10 @@ mod tls12_support;
 use dtls_support::{big_chain, client_with, dtls_config};
 use tls12_support::{P256, TestAuth, TestSigner, random};
 use tlskit::dtls::{Client, DEFAULT_MIN_PMTU, Event};
+use tlskit::dtls_assoc::{AssociationTable, Delivery, UNSENT_LIMIT};
 use tlskit::dtls_server::{Config as ServerCfg, Server};
 use tlskit::error::Error;
-use tlskit::record::{ContentType, DtlsReceiver, DtlsSender};
+use tlskit::record::{ContentType, DtlsReceiver, DtlsSender, split_datagram};
 use tlskit::tls12_msg::{CipherSuite, NamedGroup};
 use tlskit::tls12_server::{Credential, ServerConfig};
 
@@ -395,11 +396,303 @@ fn the_caller_can_lower_the_path_mtu_of_a_running_engine() {
     s.set_pmtu(tlskit::dtls_server::MIN_PMTU).unwrap();
 }
 
-// ---- stubs of the rows that stay open (ROADMAP.md, M-DTLS) -------------------------------------------------------
+// ---- RFC 6347 section 4.2.8: the association table -----------------------------------------------------------------
+
+type Table = AssociationTable<&'static str>;
+
+const PEER: &str = "198.51.100.7:50123";
+const OTHER: &str = "203.0.113.9:4433";
+
+fn give(t: &mut Table, key: &'static str, now: u64, d: &[u8]) -> Delivery {
+    t.handle_datagram(&key, now, d, || {
+        Ok(server_from(server_config(key.as_bytes()), 0x5e57 + now))
+    })
+    .unwrap()
+}
+
+/// Everything the table wants to send; every datagram must be for `key`.
+fn sent_to(t: &mut Table, key: &str) -> Vec<Vec<u8>> {
+    std::iter::from_fn(|| t.poll_transmit())
+        .map(|(k, d)| {
+            assert_eq!(k, key);
+            d
+        })
+        .collect()
+}
+
+/// Moves datagrams between a client at `key` and the table until both are quiet.
+fn exchange(t: &mut Table, key: &'static str, c: &mut Client<TestAuth>, now: u64) -> Vec<Delivery> {
+    let mut deliveries = Vec::new();
+    for _ in 0..64 {
+        let up = take_client(c);
+        for d in &up {
+            deliveries.push(give(t, key, now, d));
+        }
+        let down = sent_to(t, key);
+        for d in &down {
+            c.handle_datagram(now, d).unwrap();
+        }
+        if up.is_empty() && down.is_empty() {
+            return deliveries;
+        }
+    }
+    panic!("the exchange does not settle");
+}
+
+fn events(t: &mut Table) -> Vec<(&'static str, Event)> {
+    std::iter::from_fn(|| t.poll_event()).collect()
+}
+
+/// Data both ways between a client and the association in service at `key`.
+fn serves(t: &mut Table, key: &'static str, c: &mut Client<TestAuth>, now: u64) {
+    c.send_application_data(b"up").unwrap();
+    t.active_mut(&key)
+        .unwrap()
+        .send_application_data(b"down")
+        .unwrap();
+    exchange(t, key, c, now);
+    assert_eq!(
+        events(t),
+        [(key, Event::ApplicationData(b"up".to_vec()))],
+        "to the server"
+    );
+    assert_eq!(
+        c.poll_event(),
+        Some(Event::ApplicationData(b"down".to_vec())),
+        "to the client"
+    );
+}
+
+fn connected(t: &mut Table, key: &'static str, seed: u64) -> Client<TestAuth> {
+    let mut c = client_with(dtls_config(SUITE, P256, 1200), seed);
+    exchange(t, key, &mut c, 0);
+    assert!(c.is_established() && t.active(&key).unwrap().is_established());
+    assert_eq!(events(t), [(key, Event::HandshakeComplete)]);
+    while c.poll_event().is_some() {}
+    c
+}
+
+/// An epoch-0 record with a fatal `handshake_failure` alert, which anyone can send from any address.
+fn forged_alert() -> Vec<u8> {
+    let mut d = Vec::new();
+    let mut tx = DtlsSender::new();
+    tx.fast_forward_sequence(0, 1000).unwrap();
+    tx.write(0, ContentType::Alert, &[2, 40], &mut d).unwrap();
+    d
+}
+
+/// A second client on the same address, up to the point where only the server's last word is missing: the cookie
+/// exchange is over and flight 5 is in its hands.
+fn newcomer_flight5(t: &mut Table, seed: u64, now: u64) -> (Client<TestAuth>, Vec<Vec<u8>>) {
+    let mut c = client_with(dtls_config(SUITE, P256, 1200), seed);
+    for d in take_client(&mut c) {
+        assert_eq!(give(t, PEER, now, &d), Delivery::Stateless);
+    }
+    for d in sent_to(t, PEER) {
+        c.handle_datagram(now, &d).unwrap();
+    }
+    assert!(!t.has_pending(&PEER), "the cookie request keeps nothing");
+    for d in take_client(&mut c) {
+        assert_eq!(give(t, PEER, now, &d), Delivery::Challenger);
+    }
+    assert!(t.has_pending(&PEER));
+    for d in sent_to(t, PEER) {
+        c.handle_datagram(now, &d).unwrap();
+    }
+    let flight5 = take_client(&mut c);
+    assert!(!flight5.is_empty());
+    (c, flight5)
+}
+
+/// The datagram's records of epoch 0 alone.
+fn plaintext_records(d: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    for (h, p) in split_datagram(d).map(Result::unwrap) {
+        let end = at + 13 + p.len();
+        if h.epoch == 0 {
+            out.extend_from_slice(&d[at..end]);
+        }
+        at = end;
+    }
+    out
+}
 
 #[test]
-#[ignore = "not implemented: a caller-side association table that applies RFC 6347 section 4.2.8 (a new epoch-0 ClientHello on a known address and port starts a second server engine, and the old association is abandoned only after the newcomer's Finished verifies)"]
-fn a_listener_swaps_an_association_only_after_the_newcomer_proves_reachability() {}
+fn a_listener_swaps_an_association_only_after_the_newcomer_proves_reachability() {
+    let mut t = Table::new(4);
+
+    // A first association. Its cookie exchange keeps no state.
+    let mut old = client_with(dtls_config(SUITE, P256, 1200), 7);
+    let hello = old.poll_transmit().unwrap();
+    assert_eq!(give(&mut t, PEER, 0, &hello), Delivery::Stateless);
+    assert!(t.is_empty());
+    for d in sent_to(&mut t, PEER) {
+        old.handle_datagram(0, &d).unwrap();
+    }
+    assert_eq!(exchange(&mut t, PEER, &mut old, 0)[0], Delivery::Existing);
+    assert_eq!(events(&mut t), [(PEER, Event::HandshakeComplete)]);
+    while old.poll_event().is_some() {}
+    assert_eq!(t.len(), 1);
+
+    // A forged ClientHello (the source never answers) starts nothing.
+    let mut stranger = client_with(dtls_config(SUITE, P256, 1200), 99);
+    let forged = stranger.poll_transmit().unwrap();
+    assert_eq!(give(&mut t, PEER, 100, &forged), Delivery::Stateless);
+    assert!(!t.has_pending(&PEER));
+    assert!(!sent_to(&mut t, PEER).is_empty(), "the cookie request");
+    // Neither does a forged plaintext alert, and the association goes on.
+    assert_eq!(give(&mut t, PEER, 101, &forged_alert()), Delivery::Ignored);
+    serves(&mut t, PEER, &mut old, 102);
+
+    // A newcomer that passes the cookie exchange gets an engine of its own; until its Finished verifies, the old
+    // association is in service, also when everything but the Finished has arrived, and when the Finished is wrong.
+    let (mut new, flight5) = newcomer_flight5(&mut t, 11, 1000);
+    serves(&mut t, PEER, &mut old, 1001);
+    for d in &flight5 {
+        let plain = plaintext_records(d);
+        if !plain.is_empty() {
+            give(&mut t, PEER, 1002, &plain);
+        }
+    }
+    serves(&mut t, PEER, &mut old, 1003);
+    for d in &flight5 {
+        let mut wrong = d.clone();
+        *wrong.last_mut().unwrap() ^= 1;
+        assert_eq!(give(&mut t, PEER, 1004, &wrong), Delivery::Existing);
+    }
+    assert!(t.has_pending(&PEER));
+    // The newcomer is given plaintext records, so a forged alert can end its handshake, never the association.
+    assert_eq!(
+        t.handle_datagram(&PEER, 1005, &forged_alert(), || panic!("no new engine")),
+        Err(Error::Alert(tlskit::error::Alert::HandshakeFailure))
+    );
+    assert!(
+        !t.active(&PEER).unwrap().is_closed(),
+        "a plaintext alert reached the old one"
+    );
+    let _ = sent_to(&mut t, PEER);
+    assert_eq!(events(&mut t), []);
+
+    // The forged alert ended the newcomer, not the old association.
+    assert!(!t.has_pending(&PEER));
+    serves(&mut t, PEER, &mut old, 1006);
+
+    // Again, and this time the Finished arrives: the old association is abandoned.
+    let (mut newer, flight5) = newcomer_flight5(&mut t, 12, 2000);
+    let replaced: Vec<_> = flight5
+        .iter()
+        .map(|d| give(&mut t, PEER, 2001, d))
+        .collect();
+    assert_eq!(replaced.last(), Some(&Delivery::Replaced));
+    assert!(!t.has_pending(&PEER) && t.len() == 1);
+    assert_eq!(events(&mut t), [(PEER, Event::HandshakeComplete)]);
+    for d in sent_to(&mut t, PEER) {
+        newer.handle_datagram(2002, &d).unwrap();
+    }
+    assert!(newer.is_established());
+    while newer.poll_event().is_some() {}
+    serves(&mut t, PEER, &mut newer, 2003);
+    old.send_application_data(b"gone").unwrap();
+    for d in take_client(&mut old) {
+        give(&mut t, PEER, 2004, &d);
+    }
+    assert_eq!(events(&mut t), [], "the old keys are gone");
+    assert!(!new.is_established());
+    assert!(new.close().is_ok());
+
+    // A newcomer that stops half way is dropped when its retransmission budget is spent; the association stays.
+    let _abandoned = newcomer_flight5(&mut t, 13, 3000);
+    for _ in 0..32 {
+        let Some(at) = t.next_deadline() else { break };
+        t.handle_timeout(at);
+        let _ = sent_to(&mut t, PEER);
+        if !t.has_pending(&PEER) {
+            break;
+        }
+    }
+    assert!(!t.has_pending(&PEER));
+    serves(&mut t, PEER, &mut newer, 4_000_000);
+
+    // A datagram with no ClientHello from an unknown address builds no engine.
+    let d = forged_alert();
+    assert_eq!(
+        t.handle_datagram(&OTHER, 0, &d, || panic!("no engine for this")),
+        Ok(Delivery::Ignored)
+    );
+
+    // The caller ends an association; a closed one is forgotten once its events are read, and a hello on it needs no
+    // second engine.
+    assert!(t.remove(&PEER).is_some_and(|s| s.is_established()));
+    assert!(t.is_empty());
+    let mut a = connected(&mut t, PEER, 21);
+    a.close().unwrap();
+    for d in take_client(&mut a) {
+        give(&mut t, PEER, 5000, &d);
+    }
+    t.collect();
+    assert_eq!(t.len(), 1, "an unread event keeps the entry");
+    assert_eq!(events(&mut t), [(PEER, Event::Closed)]);
+    let mut again = client_with(dtls_config(SUITE, P256, 1200), 22);
+    let deliveries = exchange(&mut t, PEER, &mut again, 6000);
+    assert!(
+        !deliveries.contains(&Delivery::Challenger),
+        "{deliveries:?}"
+    );
+    assert!(again.is_established());
+    again.close().unwrap();
+    for d in take_client(&mut again) {
+        give(&mut t, PEER, 6001, &d);
+    }
+    let _ = events(&mut t);
+    t.collect();
+    assert!(t.is_empty());
+    assert!(
+        !sent_to(&mut t, PEER).is_empty(),
+        "the answering close_notify"
+    );
+}
+
+#[test]
+fn the_association_table_is_bounded() {
+    // An address that has sent only part of a ClientHello gives up its place; an association does not.
+    let mut t = Table::new(1);
+    let mut small = client_with(dtls_config(SUITE, P256, 80), 5);
+    let part = small.poll_transmit().unwrap();
+    assert_eq!(give(&mut t, OTHER, 0, &part), Delivery::Existing);
+    assert_eq!(t.len(), 1);
+    let _a = connected(&mut t, PEER, 7);
+    assert!(t.active(&PEER).is_some() && t.active(&OTHER).is_none());
+
+    // The table is full: the cookie exchange still works (it keeps nothing), the handshake is refused.
+    let mut b = client_with(dtls_config(SUITE, P256, 1200), 8);
+    let hello = b.poll_transmit().unwrap();
+    assert_eq!(give(&mut t, OTHER, 0, &hello), Delivery::Stateless);
+    for d in sent_to(&mut t, OTHER) {
+        b.handle_datagram(0, &d).unwrap();
+    }
+    let hello = b.poll_transmit().unwrap();
+    assert!(matches!(
+        t.handle_datagram(&OTHER, 0, &hello, || Ok(server_from(
+            server_config(OTHER.as_bytes()),
+            1
+        ))),
+        Err(Error::Invalid(_))
+    ));
+    assert_eq!(t.len(), 1);
+
+    // What the engines that were not kept have to say is bounded too.
+    let mut t = Table::new(1);
+    let mut c = client_with(dtls_config(SUITE, P256, 1200), 9);
+    let hello = c.poll_transmit().unwrap();
+    for _ in 0..3 * UNSENT_LIMIT {
+        assert_eq!(give(&mut t, PEER, 0, &hello), Delivery::Stateless);
+    }
+    assert_eq!(sent_to(&mut t, PEER).len(), UNSENT_LIMIT);
+    assert!(t.is_empty());
+}
+
+// ---- stubs of the rows that stay open (ROADMAP.md, M-DTLS) -------------------------------------------------------
 
 #[test]
 #[ignore = "not implemented: Connection ID for DTLS 1.2 (RFC 9146): the connection_id extension, the tls12_cid record format with its MAC and additional data, lookup by CID"]

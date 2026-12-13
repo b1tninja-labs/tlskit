@@ -457,7 +457,8 @@ the crate: pass `now_ms`, a monotonic count of milliseconds, to `new` and to eve
 
 * `poll_transmit()` returns one datagram at a time, each at most `Config::pmtu` octets (default 1200; at least
   `dtls::MIN_PMTU`), until `None`. Send each as one UDP datagram. Handshake messages are fragmented to fit.
-  `set_pmtu` changes the size of a running client (or `dtls_server::Server`) when the transport reports the path MTU.
+  `set_pmtu` changes the size of a running client (or `dtls_server::Server`) when the transport reports the path MTU;
+  a server that keeps one engine per peer address can use `dtls_assoc::AssociationTable`.
 * `handle_datagram(now_ms, datagram)` takes **exactly one** received datagram. Records that do not authenticate, are
   replays, or belong to an epoch that is gone are discarded silently (they are not errors, so an attacker cannot end
   the handshake with junk); an `Err` means the association failed, with its fatal alert already queued.

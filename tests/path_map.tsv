@@ -18,6 +18,7 @@ src/dtls13_flight.rs	=dtls13_client,dtls13_server
 src/dtls13_handshake.rs	=dtls13_client,dtls13_server
 src/dtls13_keys.rs	=dtls13
 src/dtls13_server.rs	cnsa2,dtls13,dtls13_rest,noleak,rfc9973,tls13_mldsa
+src/dtls_assoc.rs	compliance_dtls12,noleak
 src/dtls_cookie.rs	apigaps,audit_dtls,compliance_dtls12,dtls,dtls_cookie,dtls_server,fuzz_sweep,noleak,rdp_needs,review_dtls,robustness,send,smallfixes
 src/dtls_frag.rs	apigaps,audit_dtls,compliance_dtls12,dtls,dtls_frag,dtls_server,fuzz_sweep,noleak,rdp_needs,review_dtls,robustness,smallfixes
 src/dtls_server.rs	apigaps,client_auth,compliance_dtls12,dtls,dtls13_rest,dtls_server,noleak,send,smallfixes

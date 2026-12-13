@@ -226,6 +226,8 @@ pub struct Server {
     peer_alert: Option<Alert>,
     /// Set when the receive side moved to a new epoch.
     epoch_advanced: bool,
+    /// The client's `Finished` has verified; stays set when the association ends.
+    finished: bool,
 }
 
 impl core::fmt::Debug for Server {
@@ -284,6 +286,7 @@ impl Server {
             peer_duplicate: false,
             peer_alert: None,
             epoch_advanced: false,
+            finished: false,
         })
     }
 
@@ -303,6 +306,21 @@ impl Server {
     #[must_use]
     pub fn is_stateless(&self) -> bool {
         self.phase == Phase::Listen
+    }
+
+    /// True from the moment the client's `Finished` verified, whatever happened afterwards.
+    pub(crate) const fn finished_verified(&self) -> bool {
+        self.finished
+    }
+
+    /// True while part of a `ClientHello` whose cookie has not been looked at yet is buffered.
+    pub(crate) const fn holds_partial_hello(&self) -> bool {
+        self.hello_buffer.is_some()
+    }
+
+    /// True when [`Server::poll_event`] has something to yield.
+    pub(crate) fn has_events(&self) -> bool {
+        !self.events.is_empty()
     }
 
     /// The negotiated cipher suite, once a `ClientHello` has been accepted.
@@ -986,6 +1004,7 @@ impl Server {
                 }
                 Output::Established => {
                     self.phase = Phase::Established;
+                    self.finished = true;
                     self.events.push_back(Event::HandshakeComplete);
                     self.future.clear();
                     // Epoch 0 stays in both directions, and the flight stays held, for a repeat of the client's
