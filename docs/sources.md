@@ -536,3 +536,14 @@ RFC 9973 beside certificates and DTLS 1.3 preset resumption (branch `cnsa-psk`, 
 - RFC 9846 section 4.3.11 paragraphs 8 to 11 (`rfc_read`), again.
 - `draft-becker-cnsa2-tls-profile-07` (Internet-Draft; **work in progress**, no IETF consensus): sections 7 to 10, 12 and 13 read again, first-hand by a web fetch of `https://www.ietf.org/archive/id/draft-becker-cnsa2-tls-profile-07.txt` and the datatracker page (`primarysource` holds no copy); -07 is still the latest revision.
 - Not read: RFC 9257, RFC 9258 (importers are not built), NIST SP 800-90C.
+
+## TLS 1.2 client authentication audit and `max_fragment_length` (branch `w18-tls12-auth`, 2026-12-13)
+
+- Read through `rfc_read`: RFC 5246 §6.2.1, §7.4.1.4 (with §7.4.1.4.1), §7.4.4, §7.4.6, §7.4.8 (OBSOLETE, RFC 9846);
+  RFC 8422 §3, §5.6 (OBSOLETE, RFC 9846); RFC 6066 §1.1, §4 (current); RFC 8449 §5 (current).
+- `rfc_errata`: RFC 5246 §7.4.4 (2865, verified, the signature-list bounds, already applied by the codec); RFC 6066 (two
+  verified, 3283 and 4817, neither on §1.1 or §4; one reported, on server_name).
+- `iana_lookup tls-extensiontype-values 1`: `max_fragment_length` is extension type 1 (file updated 2026-11-30).
+- RFC 6066 §4 gives 805 octets as the longest record at 2^9 and does not count the explicit CBC IV of TLS 1.1 and 1.2;
+  the receiver here counts it (IV, then content, MAC and up to 256 octets of padding in whole blocks).
+- Not read: RFC 8449 beyond §5 (`record_size_limit` is not built here).
