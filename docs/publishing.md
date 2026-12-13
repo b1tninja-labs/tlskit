@@ -27,7 +27,7 @@ repository owner, the repository name, the workflow file name and, optionally, a
 
 1. Decide the names (D1). A public lookup answers 404 for a free name (`https://crates.io/api/v1/crates/<name>`); this
    session made no such lookup and claims nothing about the four names `tlskit`, `tlskit-io`, `tlskit-pki`, `tlskit-cli`.
-2. Publish the repositories this one depends on first (`cryptokit`, `berkit`, `pemkit`, `x509kit`; `docs/notes/packaging.md`), then
+2. Publish the repositories this one depends on first (`berkit`, `pemkit`, `x509kit`; `cryptokit` 0.1.0 is already on crates.io; `docs/notes/packaging.md`), then
    make the four manifests publishable: add `version = "0.1.0"` next to each `path` dependency (the table in
    `packaging.md`), change the guards in `tests/smoke.rs` that forbid it, and remove `publish = false` from
    `[workspace.package]` **only when you say to publish**. The other fields (`description`, `license`, `repository`,

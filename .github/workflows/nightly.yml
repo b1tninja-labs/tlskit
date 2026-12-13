@@ -14,8 +14,7 @@ permissions:
   contents: read
 env:
   CARGO_TERM_COLOR: always
-# The core depends on the first-party cryptokit repository by relative path.
-# Sibling layout (docs/notes/workspace.md, "CI"): the same five-repository checkout as ci.yml, because cargo loads every
+# Sibling layout (docs/notes/workspace.md, "CI"): the same four-repository checkout as ci.yml, because cargo loads every
 # member's path dependencies. The siblings are public repositories, so checkout needs no token and no secret.
 # tests/smoke.rs reads every workflow.
 defaults:
@@ -33,10 +32,6 @@ jobs:
         with:
           repository: b1tninja-labs/berkit
           path: berkit
-      - uses: actions/checkout@v4
-        with:
-          repository: b1tninja-labs/cryptokit
-          path: cryptokit
       - uses: actions/checkout@v4
         with:
           repository: b1tninja-labs/pemkit

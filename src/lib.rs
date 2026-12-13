@@ -1,6 +1,6 @@
 //! A native, sans-I/O TLS and DTLS library: record layer and handshake engines with no I/O in the core, no
-//! third-party dependency. The cryptographic primitives are those of `cryptokit`, the first-party crate beside this
-//! one, re-exported under the module names below.
+//! third-party dependency. The cryptographic primitives are those of `cryptokit`, the first-party crate published on
+//! crates.io, re-exported under the module names below.
 //!
 //! The crate is `no_std` with `alloc`. The caller moves octets, supplies the time and the randomness, and decides
 //! trust through an `Authenticator` it implements; the crate parses no X.509. `PLAN.md` holds the design and the

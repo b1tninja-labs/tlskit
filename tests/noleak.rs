@@ -16,6 +16,7 @@
 
 mod cache_support;
 mod common;
+mod cryptokit_src;
 mod dtls13_support;
 mod dtls_support;
 mod legacy_support;
@@ -2972,12 +2973,12 @@ const WIPES: &[(&str, &str, Wipe)] = &[
 ];
 
 fn read_src(file: &str) -> String {
-    // A holder that is one of cryptokit's types (`bignum::Uint`) is read in the sibling checkout, which is the very
-    // source this crate is built from.
+    // A holder that is one of cryptokit's types (`bignum::Uint`) is read in the copy of cryptokit this crate is built
+    // against.
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut p = root.join("src").join(file);
     if !p.is_file() {
-        p = root.join("../cryptokit/src").join(file);
+        p = cryptokit_src::dir().join("src").join(file);
     }
     strip_comments(&std::fs::read_to_string(p).unwrap())
 }
