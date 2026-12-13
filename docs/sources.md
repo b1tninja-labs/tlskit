@@ -535,6 +535,7 @@ RFC 9973 beside certificates and DTLS 1.3 preset resumption (branch `cnsa-psk`, 
 - IANA TLS ExtensionType Values (`iana_lookup tls-extensiontype-values 33`, registry file updated 2026-11-30): 33, ClientHello and ServerHello, RFC 9973.
 - RFC 9846 section 4.3.11 paragraphs 8 to 11 (`rfc_read`), again.
 - `draft-becker-cnsa2-tls-profile-07` (Internet-Draft; **work in progress**, no IETF consensus): sections 7 to 10, 12 and 13 read again, first-hand by a web fetch of `https://www.ietf.org/archive/id/draft-becker-cnsa2-tls-profile-07.txt` and the datatracker page (`primarysource` holds no copy); -07 is still the latest revision.
+- 2026-12-12, second pass through `primarysource`: `draft-becker-cnsa2-tls-profile-07` sections 4 to 13 (`draft_read`; `draft_info`: active, latest revision; **work in progress**). Cite: A. Becker and M. J. Jenkins, "Commercial National Security Algorithm (CNSA) Suite 2.0 Profile for TLS 1.3", Work in Progress, Internet-Draft, draft-becker-cnsa2-tls-profile-07, 6 December 2026. The requirement table is in `docs/notes/tls-cnsa2.md`.
 - Not read: RFC 9257, RFC 9258 (importers are not built), NIST SP 800-90C.
 
 ## Platform capabilities (ROADMAP M15; `docs/notes/platform.md`)

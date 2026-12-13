@@ -1112,3 +1112,51 @@ fn a_dtls13_preset_session_resumes() {
         assert!(DtlsClient::new_cnsa2_with_psks(c, rng(31), Accept, NOW, offer).is_err());
     }
 }
+
+/// Section 5 of the profile: an implementation that must also reach peers outside it still lists the profile's
+/// algorithms first and uses them when the peer can. No preset does that; an ordinary configuration does, by its order.
+#[test]
+fn a_configuration_that_lists_the_profile_first_prefers_it_and_still_reaches_others() {
+    let preferring = || {
+        lists(|b| {
+            b.cipher_suites = vec![0x1302, 0x1301];
+            b.groups = vec![0x0202, 0x001d];
+            b.signature_schemes = vec![
+                SignatureScheme::MLDSA87,
+                SignatureScheme::ECDSA_SECP256R1_SHA256,
+            ];
+        })
+    };
+    let hello = Client::new(preferring(), rng(1), Accept)
+        .unwrap()
+        .take_output();
+    let (suites, exts) = client_hello(&hello);
+    assert_eq!(suites[0], 0x1302);
+    assert_eq!(list16(extension(&exts, 10).unwrap())[0], 0x0202);
+    assert_eq!(list16(extension(&exts, 13).unwrap())[0], 0x0906);
+    assert_eq!(&extension(&exts, 51).unwrap()[2..4], &[0x02, 0x02]);
+
+    // With a CNSA 2.0 peer the connection is the profile's.
+    let mut client = Client::new(preferring(), rng(1), Accept).unwrap();
+    let mut server = Server::new(Some(preset_server()), None, rng(2)).unwrap();
+    pump(&mut client, &mut server).ok();
+    assert_eq!(client.cipher_suite(), Some(0x1302));
+    assert_eq!(client.named_group(), Some(0x0202));
+    assert_eq!(client.signature_scheme(), Some(SignatureScheme::MLDSA87));
+
+    // With a peer that has none of it the connection still comes up, on what that peer can do.
+    let mut client = Client::new(preferring(), rng(1), Accept).unwrap();
+    let classical = ServerConfig {
+        certificate_chain: chain(1),
+        cipher_suites: vec![tlskit::tls13::CipherSuite(0x1301)],
+        groups: vec![tlskit::tls13::NamedGroup(0x001d)],
+        ..ServerConfig::default()
+    };
+    let mut server = ServerTls13::new(classical, ecdsa())
+        .into_server(&mut *rng(2))
+        .unwrap();
+    pump(&mut client, &mut server).ok();
+    assert!(client.is_established());
+    assert_eq!(client.cipher_suite(), Some(0x1301));
+    assert_eq!(client.named_group(), Some(0x001d));
+}
