@@ -34,7 +34,7 @@ summarises it; if they disagree, the matrix is right.
 - DTLS 1.2 refinements: Connection ID (RFC 9146), path-MTU back-off on the server, a caller-side association table.
 - Extensions: raw public keys, `signature_algorithms_cert`, certificate status (`status_request`), `max_fragment_length`.
 - Servers: a combined TLS 1.3 and TLS 1.2 server, TLS 1.2 client authentication (both roles, rows still open), a server that requires `server_name`.
-- Legacy TLS 1.0 and 1.1 extras (3DES, session-id resumption, client certificates, exporters).
+- Legacy TLS 1.0 and 1.1: 3DES.
 - The compiled-code check of the secret operations and the standing timing measurements (D6).
 
 The DTLS 1.2 client and the test-peer server with their lossy-channel loopback are built.

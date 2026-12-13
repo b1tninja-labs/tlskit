@@ -63,16 +63,16 @@ How it is kept from happening by accident:
   `0xC009`, `0xC00A`, `0xC013`, `0xC014`). Not read: 5.1 to 5.3 (extension layouts: the extensions are the TLS 1.2 ones the engine already sends), 5.7.
 - RFC 5746 (current): sections 3.2 to 3.4 (L246-361) and 4.1 (L482-519): the extension, the SCSV `0x00FF`, the client's initial-handshake rules. Section 3.5
   onward (renegotiation) not read: this client never renegotiates.
-- RFC 7627 (obsolete by RFC 9846): section 3 (the session hash is `MD5 || SHA-1` for all versions before TLS 1.2), 4, 6.2. Section 5.3 (resumption) not read.
+- RFC 7627 (obsolete by RFC 9846): section 3 (the session hash is `MD5 || SHA-1` for all versions before TLS 1.2), 4, 6.2. Section 5.3 and 5.4 are read below (resumption and exporters).
 - RFC 7457 section 2.3: BEAST is named, with its cause (the predictable IV); it does not describe the 1/n-1 split, so **the split is not from any RFC
   read here** (see decisions).
 - RFC 7507: status only (`rfc_info`: obsoleted by RFC 8996). RFC 8996 sections 4 and 5 (read), 3 and 6 onward not read.
 - RFC 1321: sections 3.1 to 3.5 and A.5 (the test suite) and the `FF`, `GG`, `HH`, `II` constants of the reference implementation (L710-800), erratum list
   (550 to 553 and 585 are editorial or about the reference driver's `printf`).
 
-Not read: RFC 2246 sections 6.1 (connection states), 7.2 (alerts: the engine uses the TLS 1.2 alert mapping, `decryption_failed` is never sent), 7.3, 7.4.2,
-appendix E.1 (SSL 2.0 hello), F; RFC 4346 7.2.2 (alerts) beyond erratum 1896, 7.4.x (assumed identical to 2246 where used: unverified except by the
-interop run below); FIPS 46-3 and SP 800-67 (3DES not built); RFC 5705; [MS-RDPBCGR] 2.2.1.1.1 (the RDP peer class is the owner's statement).
+Not read: RFC 2246 sections 6.1 (connection states), 7.2 beyond 7.2.1 (alerts: the engine uses the TLS 1.2 alert mapping, `decryption_failed` is never sent), 7.4.2,
+appendix E.1 (SSL 2.0 hello), F; RFC 4346 7.4.x beyond the sections named under "Resumption, client certificates and exporters" (assumed identical to 2246 where used: unverified except by the
+interop run below); FIPS 46-3 and SP 800-67 (3DES not built); [MS-RDPBCGR] 2.2.1.1.1 (the RDP peer class is the owner's statement).
 
 ## Decisions
 
@@ -103,6 +103,40 @@ interop run below); FIPS 46-3 and SP 800-67 (3DES not built); RFC 5705; [MS-RDPB
   gives. The CBC path is the shared one of `record_tls12` (the equal-work argument and its measurement limits are `docs/notes/record.md`); `tests/constant_time.rs` was not
   extended to the legacy receiver.
 
+## Resumption, client certificates and exporters
+
+Read for these (`rfc_read`; status by `rfc_info`): RFC 2246 sections 7.2.1, 7.3, 7.4.4, 7.4.6, 7.4.8; RFC 4346 sections 7.2, 7.4.1.2,
+7.4.1.3, 7.4.6, 7.4.8 (appendix D.3 by `rfc_grep`); RFC 7627 sections 5.3 and 5.4; RFC 4492 sections 3.1, 5.5, 5.8; RFC 5705 sections 1, 4,
+5; RFC 9266 section 2. Errata read: RFC 2246 (none verified), RFC 4492 (2389, 3652, 4783 verified, none touches these), RFC 5705 (4395,
+notation), RFC 7627 (none).
+
+- **Resumption is by session id only** (no RFC 5077 ticket). The session is `tls10::Session { version, state: resume::Session12 }`; the store
+  is `resume::SessionStore` (`insert_legacy`, `get_legacy`, `remove_legacy`, no-ops by default). A facade with `resumption` and a store does it
+  in all three hello shapes. A hello has one session id: a TLS 1.2 session takes precedence over a legacy one.
+- **RFC 7627 section 5.3.** A session without the extended master secret is offered only with `Policy12::allow_legacy_without_ems`, never by
+  a client that requires the extension, and never in a combined hello (which carries `extended_master_secret` for TLS 1.2). The test peer
+  resumes such a session only with `resume_without_extended_master_secret`.
+- **Choices of this library**, not rules read: a server that echoes the id at another version is refused with `illegal_parameter`; the hello of
+  a resuming client keeps `client_version` at the ceiling (RFC 4346 appendix D.3 says a client SHOULD use the session's version).
+- **A session ends** with any fatal alert, sent or received (RFC 4346 section 7.2.2), and in TLS 1.0 also when the transport ends without
+  `close_notify` (RFC 2246 section 7.2.1; TLS 1.1 dropped that rule).
+- **Client certificates.** The signer is the caller's: `rsa_sign` is `LEGACY_RSA_MD5_SHA1` over the handshake messages from `ClientHello` through
+  `ClientKeyExchange`, `ecdsa_sign` is `ECDSA_SHA1`. The ready-made signers of `signer` do not sign SHA-1. The fixed Diffie-Hellman types and
+  `dss_sign` are not offered for. The test peer asks for exactly one of the two signature types.
+- **Exporters.** `PRF(master_secret, label, client_random + server_random [+ context_length + context])` over the MD5 + SHA-1 PRF, refused on a
+  session without the extended master secret unless `export_keying_material_without_ems` is called.
+
+### Mutations
+
+Each applied alone, `cargo test -p tlskit --test legacy_tls --test legacy_tls_facade` run, the file restored; all 42 are killed: the offered
+id dropped; no resumed flight; resumed version, suite, compression or RFC 7627 check removed; offer ignoring name, version floor, ceiling,
+suites, age or the extension requirement; the extension always sent; fallback with a session allowed; session not kept; kept after a fatal
+error, a peer alert or a TLS 1.0 truncation; dropped after a TLS 1.1 truncation; the server resuming against section 5.3; the store not
+expiring, unbounded or ignoring the id; a non-extension session in a combined hello; no legacy session in one; `abort_with_alert` not syncing;
+no `CertificateVerify`; its content short of `ClientKeyExchange`; `certificate_types` or authorities ignored; the abort policy ignored; the
+server skipping `CertificateVerify`, accepting an empty list when one is required or any signature list; the facade dropping credentials or
+policy; the exporter's extension gate (engine and facade), random order, context length or connected check removed.
+
 ## Evidence
 
 - Vectors: RFC 1321 A.5 (published), everything else from the independent Python implementation (`docs/notes/oracles.md`): PRF, master secret, extended master secret,
@@ -112,11 +146,14 @@ interop run below); FIPS 46-3 and SP 800-67 (3DES not built); RFC 5705; [MS-RDPB
   with `-cipher '<suite>@SECLEVEL=0'` accept the engine for all six suites in both versions (RSA and EC certificates), the facade with ceilings 1.3, 1.2 and 1.1, and
   `s_client -tls1`/`-tls1_1` completes against `tls10_server` for five suite/version/key combinations. TLS 1.0 and 1.1 are available in this build with seclevel 0 and no legacy
   provider.
-- Mutation checks: `docs/notes/audit-legacy-tls.md`.
+- **Interop for the three additions (one time, 2026-12-13, not part of `cargo test`)**: OpenSSL 3.5.6 `s_server -tls1` and `-tls1_1`
+  against `tls10::Client`, with no client certificate, an RSA one and a P-256 one (`-Verify 1`): a full handshake then a resumed one
+  (`Reused session-id`), and the 20 octets of `-keymatexport` equal to the client's in all twelve. Not run: `s_client` against `tls10_server`
+  for these, the facade, a session without the extended master secret.
+- Mutation checks: `docs/notes/audit-legacy-tls.md` and above.
 
 ## What was not built
 
-3DES, resumption (by id or ticket; a server that echoes the offered id is refused), client certificates (the `CertificateRequest` is answered with an empty `Certificate`),
-exporters and channel bindings over the MD5 + SHA-1 PRF (`export_keying_material` is `Unsupported`; `tls-server-end-point` works), DTLS 1.0 (decision D4), SSL 3.0, the
+3DES, resumption by ticket, `tls-unique`, DTLS 1.0 (decision D4), SSL 3.0, the
 SSL 2.0 compatible hello, compression, RC4, finite-field DH. Each is an open row with a stub or a named decision. `tlskit-cli` and `tlskit-io` have no flag for the opt-in
 (only arms for the new enum values): the one-time interop used a scratch tool outside the repository.

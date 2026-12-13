@@ -18,11 +18,14 @@ mod common;
 mod legacy_support;
 use common::{Rng, hex, unhex};
 use legacy_support::*;
-use tlskit::auth::ProtocolVersion;
+use tlskit::auth::{
+    CertificateRequestPolicy, ClientAuthMode, ClientCredential, ProtocolVersion, SignatureScheme,
+};
 use tlskit::error::{Alert, Error};
+use tlskit::resume::{MemorySessionStore, Policy12, Session12, SessionStore};
 use tlskit::sigverify::{self, PublicKeyMaterial};
-use tlskit::tls10::{self, Client, Config, Event, LegacyVersion};
-use tlskit::tls10_server::Server;
+use tlskit::tls10::{self, Client, Config, Event, LegacyVersion, Resume};
+use tlskit::tls10_server::{Server, ServerSession};
 use tlskit::{p256, tls12_msg::CipherSuite};
 
 // ---- the PRF and the derivations ---------------------------------------------------------------------------------
@@ -649,8 +652,8 @@ fn the_downgrade_sentinel_is_refused_when_a_newer_version_was_offered() {
 
 #[test]
 fn a_server_that_resumes_the_offered_session_id_is_refused() {
-    // The engine takes an externally built ClientHello (the combined client's) that carries a session id; it has no
-    // resumption, so a server that echoes the id is refused rather than followed into an abbreviated handshake.
+    // The engine takes an externally built ClientHello (the combined client's) that carries a session id; no session
+    // is offered with it, so a server that echoes the id is refused rather than followed into an abbreviated handshake.
     use tlskit::tls12_msg::{ClientHelloParams, NamedGroup, encode_client_hello};
     let sid = [0x5au8; 32];
     let random32 = [1u8; 32];
@@ -1088,24 +1091,6 @@ fn three_des_suites_are_not_built() {
 }
 
 #[test]
-#[ignore = "not implemented: TLS 1.0 and 1.1 session resumption by id or ticket; a server that echoes the offered id is refused"]
-fn legacy_session_resumption_is_not_built() {
-    unimplemented!("the abbreviated handshake of RFC 2246 section 7.3 over the MD5 + SHA-1 PRF");
-}
-
-#[test]
-#[ignore = "not implemented: client certificates and the MD5 + SHA-1 CertificateVerify of TLS 1.0 and 1.1; a CertificateRequest is answered with an empty Certificate"]
-fn legacy_client_authentication_is_not_built() {
-    unimplemented!("RFC 2246 section 7.4.6 and 7.4.8 with a caller-supplied signer");
-}
-
-#[test]
-#[ignore = "not implemented: keying material exporters (RFC 5705) and channel bindings over the TLS 1.0 and 1.1 PRF"]
-fn legacy_exporter_is_not_built() {
-    unimplemented!("tls::Client::export_keying_material answers Unsupported for TLS 1.0 and 1.1");
-}
-
-#[test]
 fn the_raw_rsa_block_is_block_type_1_with_no_digest_info() {
     // Recover the encoded message of a signature with the public key (m = s^e mod n) and read it: `00 01 FF.. 00` then the
     // 36 octets, so a signer and a verifier that agreed on a different layout would still pass their own loopback.
@@ -1270,4 +1255,795 @@ fn the_server_finished_is_checked_and_an_independent_server_end_is_accepted() {
             }
         }
     }
+}
+
+// ---- session resumption (RFC 2246 section 7.3, RFC 7627 section 5.3) ------------------------------------------------
+
+const NAME: &str = "legacy.test";
+const SUITE: CipherSuite = CipherSuite::ECDHE_RSA_AES_128_CBC_SHA;
+
+fn store() -> MemorySessionStore {
+    MemorySessionStore::new(4, Policy12::default())
+}
+
+fn resume_from(st: &mut MemorySessionStore, policy: Policy12, now_ms: u64) -> Resume {
+    Resume::from_store(st, NAME, policy, now_ms)
+}
+
+fn resuming_client(cc: Config, resume: Resume, seed: u64) -> Client<Auth> {
+    Client::new_resuming(cc, random(seed), Auth::default(), resume).unwrap()
+}
+
+/// A full handshake that leaves its session in `st`; returns the server's half of it and the two ends.
+fn establish(
+    st: &mut MemorySessionStore,
+    version: LegacyVersion,
+    seed: u64,
+    ems: bool,
+) -> (ServerSession, Client<Auth>, Server) {
+    let policy = Policy12 {
+        allow_legacy_without_ems: true,
+        ..Policy12::default()
+    };
+    let mut sc = server_config(true, version, version);
+    sc.extended_master_secret = ems;
+    let mut c = resuming_client(
+        client_config(version, version),
+        Resume::new(policy, 1_000),
+        seed,
+    );
+    let mut s = Server::new(sc, random(seed + 1)).unwrap();
+    pump(&mut c, &mut s).unwrap();
+    assert!(c.is_established() && s.is_established() && !c.resumed() && !s.resumed());
+    c.update_store(st, 1_000);
+    (s.session().expect("a server session"), c, s)
+}
+
+/// The alert in the first alert record of `wire`, which must be in the clear.
+fn plain_alert(wire: &[u8]) -> Alert {
+    let r = records(wire)
+        .into_iter()
+        .find(|r| r.0 == 21)
+        .expect("alert");
+    Alert::from_u8(r.2[1])
+}
+
+/// The `session_id` and the extension types of the `ClientHello` record in `wire`.
+fn hello_id_and_extensions(wire: &[u8]) -> (Vec<u8>, Vec<u16>) {
+    let body = &records(wire)[0].2[4..];
+    let mut r = 34;
+    let n = usize::from(body[r]);
+    let sid = body[r + 1..r + 1 + n].to_vec();
+    r += 1 + n;
+    r += 2 + usize::from(u16::from_be_bytes([body[r], body[r + 1]]));
+    r += 1 + usize::from(body[r]);
+    let mut ext = &body[r + 2..];
+    let mut types = Vec::new();
+    while !ext.is_empty() {
+        types.push(u16::from_be_bytes([ext[0], ext[1]]));
+        ext = &ext[4 + usize::from(u16::from_be_bytes([ext[2], ext[3]]))..];
+    }
+    (sid, types)
+}
+
+#[test]
+fn legacy_session_resumption() {
+    for version in [LegacyVersion::Tls10, LegacyVersion::Tls11] {
+        let mut st = store();
+        let (session, first, _) = establish(&mut st, version, 100, true);
+        let kept = first.session().unwrap();
+        assert_eq!(kept.version, version);
+        assert!(kept.state.extended_main_secret);
+
+        let mut c = resuming_client(
+            client_config(version, version),
+            resume_from(&mut st, Policy12::default(), 2_000),
+            200,
+        );
+        let mut s = Server::new(server_config(true, version, version), random(201))
+            .unwrap()
+            .with_session(session);
+        let hello = c.take_output();
+        let (sid, types) = hello_id_and_extensions(&hello);
+        assert_eq!(sid, kept.state.session_id);
+        assert!(types.contains(&23), "extended_master_secret is offered");
+        s.handle_input(&hello).unwrap();
+        let flight = s.take_output();
+        // The abbreviated handshake of figure 2: ServerHello, ChangeCipherSpec, Finished, nothing else.
+        let kinds: Vec<u8> = records(&flight).iter().map(|r| r.0).collect();
+        assert_eq!(kinds, [22, 20, 22], "{version:?}");
+        assert_eq!(records(&flight)[0].2[0], 2, "a ServerHello alone");
+        c.handle_input(&flight).unwrap();
+        assert!(c.is_established() && c.resumed() && s.resumed());
+        let reply = c.take_output();
+        assert_eq!(
+            records(&reply).iter().map(|r| r.0).collect::<Vec<_>>(),
+            [20, 22]
+        );
+        s.handle_input(&reply).unwrap();
+        assert!(s.is_established());
+        assert_eq!(
+            drain(&mut c),
+            [Event::LegacyProtocol(version), Event::HandshakeComplete]
+        );
+        // Nothing was authenticated and no certificate was seen; the secret is the first session's.
+        assert!(c.authenticator().seen.is_empty());
+        assert!(c.peer_certificates().is_empty());
+        assert_eq!(c.main_secret(), first.main_secret());
+        assert_eq!(c.cipher_suite(), first.cipher_suite());
+        // Application data both ways under the keys of the new randoms.
+        c.send_application_data(b"ping").unwrap();
+        s.handle_input(&c.take_output()).unwrap();
+        s.send_application_data(b"pong").unwrap();
+        c.handle_input(&s.take_output()).unwrap();
+        assert_eq!(data_of(drain(&mut c).into_iter()), b"pong");
+        assert_eq!(data_of(std::iter::from_fn(|| s.poll_event())), b"ping");
+    }
+}
+
+#[test]
+fn a_legacy_server_that_does_not_resume_gets_a_full_handshake() {
+    let mut st = store();
+    let _ = establish(&mut st, LegacyVersion::Tls11, 110, true);
+    let old = st.get_legacy(NAME, 1_000).unwrap().state.session_id;
+    let mut c = resuming_client(
+        client_config(LegacyVersion::Tls10, LegacyVersion::Tls11),
+        resume_from(&mut st, Policy12::default(), 2_000),
+        210,
+    );
+    // No session on this server.
+    let mut s = Server::new(
+        server_config(true, LegacyVersion::Tls11, LegacyVersion::Tls11),
+        random(211),
+    )
+    .unwrap();
+    pump(&mut c, &mut s).unwrap();
+    assert!(c.is_established() && !c.resumed());
+    assert_eq!(c.authenticator().seen.len(), 1);
+    assert_ne!(c.session().unwrap().state.session_id, old);
+    c.update_store(&mut st, 2_000);
+    assert_eq!(
+        st.get_legacy(NAME, 2_000).unwrap().state.session_id,
+        c.session().unwrap().state.session_id
+    );
+}
+
+#[test]
+fn the_legacy_resumption_offer_has_to_fit_the_connection() {
+    let mut st = store();
+    let _ = establish(&mut st, LegacyVersion::Tls11, 120, true);
+    let good = st.get_legacy(NAME, 1_000).unwrap();
+    let offered = |cc: Config, resume: Resume| -> Vec<u8> {
+        let mut c = resuming_client(cc, resume, 220);
+        hello_id_and_extensions(&c.take_output()).0
+    };
+    let cc = || client_config(LegacyVersion::Tls10, LegacyVersion::Tls11);
+    let at = |now| Resume::new(Policy12::default(), now).with_session(good.clone());
+    assert_eq!(offered(cc(), at(1_000)), good.state.session_id);
+    // Another name, or none.
+    let mut other = cc();
+    other.server_name = Some("elsewhere.test".to_owned());
+    assert!(offered(other, at(1_000)).is_empty());
+    let mut unnamed = cc();
+    unnamed.server_name = None;
+    assert!(offered(unnamed, at(1_000)).is_empty());
+    // Past the age limit.
+    assert!(offered(cc(), at(1_000 + 86_400 * 1_000)).is_empty());
+    // A version or a suite this connection does not offer.
+    let low = client_config(LegacyVersion::Tls10, LegacyVersion::Tls10);
+    assert!(offered(low, at(1_000)).is_empty());
+    let mut old = good.clone();
+    old.version = LegacyVersion::Tls10;
+    let high = client_config(LegacyVersion::Tls11, LegacyVersion::Tls11);
+    assert!(
+        offered(
+            high,
+            Resume::new(Policy12::default(), 1_000).with_session(old)
+        )
+        .is_empty()
+    );
+    let mut suites = cc();
+    suites.cipher_suites.retain(|s| s.0 != good.state.suite);
+    assert!(offered(suites, at(1_000)).is_empty());
+    // Nothing is offered without asking.
+    let mut plain = Client::new(cc(), random(221), Auth::default()).unwrap();
+    assert!(hello_id_and_extensions(&plain.take_output()).0.is_empty());
+    // A fallback hello does not resume (RFC 7507 section 4).
+    let mut fallback = cc();
+    fallback.fallback_scsv = true;
+    assert!(Client::new_resuming(fallback, random(222), Auth::default(), at(1_000)).is_err());
+}
+
+#[test]
+fn a_session_without_the_extended_master_secret_resumes_only_by_policy() {
+    let allow = Policy12 {
+        allow_legacy_without_ems: true,
+        ..Policy12::default()
+    };
+    let mut st = store();
+    let (session, first, _) = establish(&mut st, LegacyVersion::Tls10, 130, false);
+    assert!(!first.extended_master_secret());
+    let cc = || client_config(LegacyVersion::Tls10, LegacyVersion::Tls10);
+
+    // Default policy: not offered (RFC 7627 section 5.3, SHOULD NOT).
+    let mut c = resuming_client(cc(), resume_from(&mut st, Policy12::default(), 2_000), 230);
+    assert!(hello_id_and_extensions(&c.take_output()).0.is_empty());
+    // A client that requires the extension never offers it, whatever the policy.
+    let mut strict = cc();
+    strict.require_extended_master_secret = true;
+    let mut c = resuming_client(strict, resume_from(&mut st, allow, 2_000), 231);
+    assert!(hello_id_and_extensions(&c.take_output()).0.is_empty());
+    // Allowed: offered without the extension, and resumed by a server that allows it too.
+    let mut c = resuming_client(cc(), resume_from(&mut st, allow, 2_000), 232);
+    let mut sc = server_config(true, LegacyVersion::Tls10, LegacyVersion::Tls10);
+    sc.resume_without_extended_master_secret = true;
+    let mut s = Server::new(sc, random(233)).unwrap().with_session(session);
+    let hello = c.take_output();
+    let (sid, types) = hello_id_and_extensions(&hello);
+    assert!(!sid.is_empty() && !types.contains(&23));
+    s.handle_input(&hello).unwrap();
+    c.handle_input(&s.take_output()).unwrap();
+    s.handle_input(&c.take_output()).unwrap();
+    assert!(c.resumed() && s.is_established() && !c.extended_master_secret());
+}
+
+#[test]
+fn the_legacy_server_follows_the_resumption_rules_of_rfc_7627() {
+    let v = LegacyVersion::Tls11;
+    let allow = Policy12 {
+        allow_legacy_without_ems: true,
+        ..Policy12::default()
+    };
+    // The session had the extension and the hello does not carry it: abort.
+    let mut st = store();
+    let (session, _, _) = establish(&mut st, v, 140, true);
+    let mut s = Server::new(server_config(true, v, v), random(240))
+        .unwrap()
+        .with_session(session);
+    let mut forged = st.get_legacy(NAME, 1_000).unwrap();
+    forged.state.extended_main_secret = false;
+    let mut c = resuming_client(
+        client_config(v, v),
+        Resume::new(allow, 2_000).with_session(forged),
+        241,
+    );
+    assert!(s.handle_input(&c.take_output()).is_err());
+    assert_eq!(plain_alert(&s.take_output()), Alert::HandshakeFailure);
+    // The session did not have it and the hello does: a full handshake.
+    let mut st = store();
+    let (session, _, _) = establish(&mut st, v, 141, false);
+    let mut forged = st.get_legacy(NAME, 1_000).unwrap();
+    forged.state.extended_main_secret = true;
+    let mut c = resuming_client(
+        client_config(v, v),
+        Resume::new(Policy12::default(), 2_000).with_session(forged),
+        242,
+    );
+    let mut s = Server::new(server_config(true, v, v), random(243))
+        .unwrap()
+        .with_session(session);
+    pump(&mut c, &mut s).unwrap();
+    assert!(c.is_established() && !c.resumed() && !s.resumed());
+    assert!(c.extended_master_secret());
+    // Neither: abort unless the server opted in.
+    let mut st = store();
+    let (session, _, _) = establish(&mut st, v, 142, false);
+    let mut c = resuming_client(client_config(v, v), resume_from(&mut st, allow, 2_000), 244);
+    let mut s = Server::new(server_config(true, v, v), random(245))
+        .unwrap()
+        .with_session(session);
+    assert!(s.handle_input(&c.take_output()).is_err());
+    assert_eq!(plain_alert(&s.take_output()), Alert::HandshakeFailure);
+}
+
+/// A `ServerHello` record (nothing else) with these fields.
+fn server_hello_record(
+    version: u16,
+    session_id: &[u8],
+    suite: u16,
+    compression: u8,
+    ems: bool,
+) -> Vec<u8> {
+    let mut sh = version.to_be_bytes().to_vec();
+    sh.extend_from_slice(&[9u8; 32]);
+    sh.push(u8::try_from(session_id.len()).unwrap());
+    sh.extend_from_slice(session_id);
+    sh.extend_from_slice(&suite.to_be_bytes());
+    sh.push(compression);
+    if ems {
+        sh.extend_from_slice(&[0, 4, 0, 23, 0, 0]);
+    }
+    let mut hs = vec![2u8, 0, 0, u8::try_from(sh.len()).unwrap()];
+    hs.extend_from_slice(&sh);
+    let mut wire = vec![22];
+    wire.extend_from_slice(&version.to_be_bytes());
+    wire.extend_from_slice(&u16::try_from(hs.len()).unwrap().to_be_bytes());
+    wire.extend_from_slice(&hs);
+    wire
+}
+
+#[test]
+fn a_resumed_server_hello_must_repeat_the_session() {
+    let allow = Policy12 {
+        allow_legacy_without_ems: true,
+        ..Policy12::default()
+    };
+    let id = [0x5au8; 32];
+    let session = |ems| tls10::Session {
+        version: LegacyVersion::Tls10,
+        state: Session12::new(&id, &[7u8; 48], SUITE.0, ems, NAME, 1_000).unwrap(),
+    };
+    let other = CipherSuite::ECDHE_RSA_AES_256_CBC_SHA.0;
+    // (session has EMS, ServerHello version, suite, compression, extension) -> alert
+    let cases = [
+        (true, 0x0302, SUITE.0, 0, true, Alert::IllegalParameter),
+        (true, 0x0301, other, 0, true, Alert::IllegalParameter),
+        (true, 0x0301, SUITE.0, 1, true, Alert::IllegalParameter),
+        (true, 0x0301, SUITE.0, 0, false, Alert::HandshakeFailure),
+        (false, 0x0301, SUITE.0, 0, true, Alert::UnsupportedExtension),
+    ];
+    for (i, (had, version, suite, compression, ems, alert)) in cases.into_iter().enumerate() {
+        let mut c = resuming_client(
+            client_config(LegacyVersion::Tls10, LegacyVersion::Tls11),
+            Resume::new(allow, 1_000).with_session(session(had)),
+            250,
+        );
+        let _ = c.take_output();
+        let sh = server_hello_record(version, &id, suite, compression, ems);
+        assert!(c.handle_input(&sh).is_err(), "case {i}");
+        assert_eq!(plain_alert(&c.take_output()), alert, "case {i}");
+        assert!(!c.resumed() && c.session().is_none());
+    }
+    // The control: the same session, repeated faithfully, is accepted.
+    let mut c = resuming_client(
+        client_config(LegacyVersion::Tls10, LegacyVersion::Tls11),
+        Resume::new(allow, 1_000).with_session(session(true)),
+        250,
+    );
+    let _ = c.take_output();
+    c.handle_input(&server_hello_record(0x0301, &id, SUITE.0, 0, true))
+        .unwrap();
+    assert!(c.resumed() && !c.is_established());
+}
+
+#[test]
+fn a_failed_legacy_connection_forgets_its_session() {
+    for version in [LegacyVersion::Tls10, LegacyVersion::Tls11] {
+        // A resumed connection that meets a bad record.
+        let mut st = store();
+        let (session, _, _) = establish(&mut st, version, 150, true);
+        let mut c = resuming_client(
+            client_config(version, version),
+            resume_from(&mut st, Policy12::default(), 2_000),
+            260,
+        );
+        let mut s = Server::new(server_config(true, version, version), random(261))
+            .unwrap()
+            .with_session(session);
+        pump(&mut c, &mut s).unwrap();
+        assert!(c.resumed());
+        s.send_application_data(b"data").unwrap();
+        let mut wire = s.take_output();
+        *wire.last_mut().unwrap() ^= 1;
+        c.update_store(&mut st, 2_000);
+        assert!(st.get_legacy(NAME, 2_000).is_some());
+        assert!(c.handle_input(&wire).is_err());
+        c.update_store(&mut st, 2_000);
+        assert!(st.get_legacy(NAME, 2_000).is_none(), "{version:?}");
+
+        // The full handshake's own session, when that connection then fails.
+        let mut st = store();
+        let (_, mut c, _) = establish(&mut st, version, 151, true);
+        assert!(c.handle_input(&[23, 3, 1, 0, 1, 0]).is_err());
+        c.update_store(&mut st, 2_000);
+        assert!(st.get_legacy(NAME, 2_000).is_none());
+
+        // The peer's fatal alert takes it out as well.
+        let mut st = store();
+        let (_, mut c, mut s) = establish(&mut st, version, 155, true);
+        assert!(s.handle_input(&[23, 3, 1, 0, 1, 0]).is_err());
+        assert!(c.handle_input(&s.take_output()).is_err());
+        assert!(
+            drain(&mut c)
+                .iter()
+                .any(|e| matches!(e, Event::AlertReceived(_)))
+        );
+        c.update_store(&mut st, 2_000);
+        assert!(st.get_legacy(NAME, 2_000).is_none());
+
+        // A server that does not hold the secret: the Finished does not open, and the session goes.
+        let mut st = store();
+        let (session, _, _) = establish(&mut st, version, 152, true);
+        let mut stale = st.get_legacy(NAME, 1_000).unwrap();
+        stale.state.main_secret = Session12::new(&[1], &[0; 48], SUITE.0, true, NAME, 0)
+            .unwrap()
+            .main_secret;
+        let mut c = resuming_client(
+            client_config(version, version),
+            Resume::new(Policy12::default(), 2_000).with_session(stale),
+            262,
+        );
+        let mut s = Server::new(server_config(true, version, version), random(263))
+            .unwrap()
+            .with_session(session);
+        assert!(pump(&mut c, &mut s).is_err());
+        assert!(!c.is_established() && c.session().is_none());
+        c.update_store(&mut st, 2_000);
+        assert!(st.get_legacy(NAME, 2_000).is_none());
+
+        // The transport ending without close_notify: TLS 1.0 forgets the session, TLS 1.1 keeps it.
+        let mut st = store();
+        let (_, mut c, _) = establish(&mut st, version, 153, true);
+        c.transport_closed();
+        c.update_store(&mut st, 2_000);
+        assert_eq!(
+            st.get_legacy(NAME, 2_000).is_some(),
+            version == LegacyVersion::Tls11
+        );
+        // A clean close keeps it.
+        let mut st = store();
+        let (_, mut c, mut s) = establish(&mut st, version, 154, true);
+        c.close().unwrap();
+        s.handle_input(&c.take_output()).unwrap();
+        c.handle_input(&s.take_output()).unwrap();
+        c.transport_closed();
+        c.update_store(&mut st, 2_000);
+        assert!(st.get_legacy(NAME, 2_000).is_some(), "{version:?}");
+    }
+}
+
+#[test]
+fn the_memory_store_bounds_and_expires_legacy_sessions() {
+    let make = |id: u8, name: &str| tls10::Session {
+        version: LegacyVersion::Tls10,
+        state: Session12::new(&[id], &[id; 48], SUITE.0, true, name, 0).unwrap(),
+    };
+    let mut st = MemorySessionStore::new(2, Policy12::default());
+    st.insert_legacy(make(1, "a"), 0);
+    st.insert_legacy(make(2, "b"), 0);
+    st.insert_legacy(make(3, "c"), 0);
+    assert!(st.get_legacy("a", 0).is_none(), "the oldest made room");
+    assert_eq!(st.get_legacy("B", 0).unwrap().state.session_id, [2]);
+    st.remove_legacy("b", &[9]);
+    assert!(st.get_legacy("b", 0).is_some(), "another id");
+    st.remove_legacy("b", &[2]);
+    assert!(st.get_legacy("b", 0).is_none());
+    assert!(st.get_legacy("c", 86_400_000).is_none(), "expired");
+    let mut none = MemorySessionStore::new(0, Policy12::default());
+    none.insert_legacy(make(1, "a"), 0);
+    assert!(none.get_legacy("a", 0).is_none());
+}
+
+// ---- client certificates (RFC 2246 sections 7.4.4, 7.4.6, 7.4.8) ----------------------------------------------------
+
+/// A handshake with a server that asks for a certificate signed with `scheme`; returns the ends and both streams.
+fn client_auth_run(
+    version: LegacyVersion,
+    scheme: SignatureScheme,
+    mode: ClientAuthMode,
+    credentials: Vec<ClientCredential>,
+    policy: CertificateRequestPolicy,
+    seed: u64,
+) -> (
+    Result<(), Error>,
+    Client<Auth>,
+    Server,
+    Judged,
+    (Vec<u8>, Vec<u8>),
+) {
+    let mut sc = server_config(true, version, version);
+    sc.client_auth = Some(client_auth_request(scheme, mode));
+    let (judge, judged) = judge();
+    let mut s = Server::new(sc, random(seed + 1))
+        .unwrap()
+        .with_client_authenticator(judge);
+    let mut cc = client_config(version, version);
+    cc.certificate_request = policy;
+    let mut c = Client::new(cc, random(seed), Auth::default()).unwrap();
+    c.set_client_credentials(credentials);
+    let (mut cs, mut sent) = (Vec::new(), Vec::new());
+    let mut result = Ok(());
+    for _ in 0..40 {
+        let from_c = c.take_output();
+        let from_s = s.take_output();
+        if from_c.is_empty() && from_s.is_empty() {
+            break;
+        }
+        cs.extend_from_slice(&from_c);
+        sent.extend_from_slice(&from_s);
+        result = s
+            .handle_input(&from_c)
+            .and_then(|()| c.handle_input(&from_s));
+        if result.is_err() {
+            break;
+        }
+    }
+    (result, c, s, judged, (cs, sent))
+}
+
+/// The handshake octets of a stream before its `ChangeCipherSpec`.
+fn clear_handshake(stream: &[u8]) -> Vec<u8> {
+    records(stream)
+        .into_iter()
+        .take_while(|r| r.0 != 20)
+        .filter(|r| r.0 == 22)
+        .flat_map(|r| r.2)
+        .collect()
+}
+
+/// Splits concatenated handshake messages.
+fn messages(mut bytes: &[u8]) -> Vec<Vec<u8>> {
+    let mut v = Vec::new();
+    while !bytes.is_empty() {
+        let n = 4 + usize::from(bytes[2]) * 256 + usize::from(bytes[3]);
+        v.push(bytes[..n].to_vec());
+        bytes = &bytes[n..];
+    }
+    v
+}
+
+#[test]
+fn legacy_client_authentication() {
+    let cases = [
+        (sigverify::LEGACY_RSA_MD5_SHA1, true, 1u8),
+        (sigverify::ECDSA_SHA1, false, 64),
+    ];
+    for version in [LegacyVersion::Tls10, LegacyVersion::Tls11] {
+        for (scheme, rsa, cert_type) in cases {
+            let (r, c, s, judged, (cs, sc)) = client_auth_run(
+                version,
+                scheme,
+                ClientAuthMode::Required,
+                vec![client_credential(rsa)],
+                CertificateRequestPolicy::SendEmptyCertificate,
+                300,
+            );
+            r.unwrap_or_else(|e| panic!("{version:?} {scheme:?}: {e:?}"));
+            assert!(c.is_established() && s.is_established());
+            assert_eq!(c.client_signature_scheme(), Some(scheme));
+            assert_eq!(s.peer_certificates(), client_chain());
+            let client = messages(&clear_handshake(&cs));
+            let server = messages(&clear_handshake(&sc));
+            let types = |m: &[Vec<u8>]| m.iter().map(|m| m[0]).collect::<Vec<_>>();
+            assert_eq!(types(&server), [2, 11, 12, 13, 14]);
+            assert_eq!(types(&client), [1, 11, 16, 15]);
+            assert_eq!(server[3][5], cert_type, "certificate_types");
+            // The signature covers every message from ClientHello through ClientKeyExchange (section 7.4.8).
+            let mut content = client[0].clone();
+            content.extend(server.concat());
+            content.extend_from_slice(&client[1]);
+            content.extend_from_slice(&client[2]);
+            let judged = judged.lock().unwrap();
+            assert_eq!(judged.len(), 1);
+            assert_eq!(judged[0].version, version.protocol());
+            assert_eq!(judged[0].scheme, scheme);
+            assert_eq!(judged[0].content, content);
+            assert_eq!(judged[0].chain, client_chain());
+        }
+    }
+}
+
+#[test]
+fn a_legacy_client_with_no_fitting_certificate_sends_an_empty_one_or_aborts() {
+    let v = LegacyVersion::Tls10;
+    let rsa = sigverify::LEGACY_RSA_MD5_SHA1;
+    let send = CertificateRequestPolicy::SendEmptyCertificate;
+    // No credential; a key of the wrong type; an issuer the server did not name (the server names "dn").
+    let none: [fn() -> Vec<ClientCredential>; 3] = [
+        Vec::new,
+        || vec![client_credential(false)],
+        || vec![client_credential(true).with_issuers(vec![b"another".to_vec()])],
+    ];
+    for (i, credentials) in none.into_iter().enumerate() {
+        let (r, c, s, judged, _) =
+            client_auth_run(v, rsa, ClientAuthMode::Optional, credentials(), send, 310);
+        r.unwrap();
+        assert!(
+            c.is_established() && s.peer_certificates().is_empty(),
+            "{i}"
+        );
+        assert_eq!(c.client_signature_scheme(), None);
+        assert!(judged.lock().unwrap().is_empty());
+        // A server that requires one refuses the empty list.
+        let (r, _, mut s, _, _) =
+            client_auth_run(v, rsa, ClientAuthMode::Required, credentials(), send, 311);
+        assert!(r.is_err());
+        assert_eq!(plain_alert(&s.take_output()), Alert::HandshakeFailure);
+        // A client told to abort does so before sending anything.
+        let abort = CertificateRequestPolicy::Abort(Alert::AccessDenied);
+        let (r, mut c, _, _, _) =
+            client_auth_run(v, rsa, ClientAuthMode::Optional, credentials(), abort, 312);
+        assert!(r.is_err());
+        assert_eq!(plain_alert(&c.take_output()), Alert::AccessDenied);
+    }
+    // The server asks for an ECDSA certificate: an RSA key does not fit it.
+    let (r, c, s, judged, _) = client_auth_run(
+        v,
+        sigverify::ECDSA_SHA1,
+        ClientAuthMode::Optional,
+        vec![client_credential(true)],
+        send,
+        314,
+    );
+    r.unwrap();
+    assert!(c.is_established() && s.peer_certificates().is_empty());
+    assert!(judged.lock().unwrap().is_empty());
+    // The issuer the server names does fit.
+    let named = vec![client_credential(true).with_issuers(vec![b"dn".to_vec()])];
+    let (r, c, _, _, _) = client_auth_run(v, rsa, ClientAuthMode::Required, named, send, 313);
+    r.unwrap();
+    assert_eq!(c.client_signature_scheme(), Some(rsa));
+}
+
+#[test]
+fn a_bad_legacy_certificate_verify_or_signer_ends_the_handshake() {
+    let v = LegacyVersion::Tls11;
+    let rsa = sigverify::LEGACY_RSA_MD5_SHA1;
+    let send = CertificateRequestPolicy::SendEmptyCertificate;
+    // A signature over something else: the server's judge says decrypt_error.
+    let (r, _, mut s, _, _) = client_auth_run(
+        v,
+        rsa,
+        ClientAuthMode::Required,
+        vec![faulty_credential(Fault::WrongContent)],
+        send,
+        320,
+    );
+    assert!(r.is_err());
+    assert_eq!(plain_alert(&s.take_output()), Alert::DecryptError);
+    // A signer that fails: internal_error, and no CertificateVerify or Finished leaves.
+    let (r, mut c, _, _, _) = client_auth_run(
+        v,
+        rsa,
+        ClientAuthMode::Required,
+        vec![faulty_credential(Fault::Error)],
+        send,
+        321,
+    );
+    assert!(r.is_err());
+    let out = c.take_output();
+    assert_eq!(plain_alert(&out), Alert::InternalError);
+    assert!(!records(&out).iter().any(|r| r.0 == 20));
+}
+
+#[test]
+fn a_legacy_server_does_not_skip_the_certificate_verify() {
+    let v = LegacyVersion::Tls10;
+    let mut sc = server_config(true, v, v);
+    sc.client_auth = Some(client_auth_request(
+        sigverify::LEGACY_RSA_MD5_SHA1,
+        ClientAuthMode::Required,
+    ));
+    let (judge, _) = judge();
+    let mut s = Server::new(sc, random(330))
+        .unwrap()
+        .with_client_authenticator(judge);
+    let mut c = Client::new(client_config(v, v), random(331), Auth::default()).unwrap();
+    c.set_client_credentials(vec![client_credential(true)]);
+    s.handle_input(&c.take_output()).unwrap();
+    c.handle_input(&s.take_output()).unwrap();
+    // The client's flight without the CertificateVerify record.
+    let mut wire = Vec::new();
+    for (typ, ver, frag) in records(&c.take_output()) {
+        if typ == 22 && frag[0] == 15 {
+            continue;
+        }
+        wire.push(typ);
+        wire.extend_from_slice(&ver.to_be_bytes());
+        wire.extend_from_slice(&u16::try_from(frag.len()).unwrap().to_be_bytes());
+        wire.extend_from_slice(&frag);
+    }
+    assert!(s.handle_input(&wire).is_err());
+    assert_eq!(plain_alert(&s.take_output()), Alert::UnexpectedMessage);
+    // The server needs to know which signature it verifies.
+    let mut sc = server_config(true, v, v);
+    sc.client_auth = Some(tlskit::auth::ClientAuthConfig::required());
+    assert!(Server::new(sc, random(332)).is_err());
+}
+
+// ---- exporters (RFC 5705 over the PRF of RFC 2246 section 5) --------------------------------------------------------
+
+/// The PRF written again from section 5, over `hmac` alone.
+fn oracle_prf(secret: &[u8], label: &[u8], seed: &[u8], n: usize) -> Vec<u8> {
+    fn p_hash<H: tlskit::hash::Hash>(secret: &[u8], seed: &[u8], n: usize) -> Vec<u8> {
+        let mac = |parts: &[&[u8]]| {
+            let mut m = tlskit::hmac::Hmac::<H>::new(secret);
+            for p in parts {
+                m.update(p);
+            }
+            m.finalize().as_bytes().to_vec()
+        };
+        let mut a = mac(&[seed]);
+        let mut out = Vec::new();
+        while out.len() < n {
+            out.extend(mac(&[&a, seed]));
+            a = mac(&[&a]);
+        }
+        out.truncate(n);
+        out
+    }
+    let half = secret.len().div_ceil(2);
+    let seed = [label, seed].concat();
+    let md5 = p_hash::<tlskit::md5::Md5>(&secret[..half], &seed, n);
+    let sha = p_hash::<tlskit::sha1::Sha1>(&secret[secret.len() - half..], &seed, n);
+    md5.iter().zip(sha).map(|(a, b)| a ^ b).collect()
+}
+
+#[test]
+fn legacy_exporter() {
+    for version in [LegacyVersion::Tls10, LegacyVersion::Tls11] {
+        let cc = client_config(version, version);
+        let mut c = Client::new(cc, random(400), Auth::default()).unwrap();
+        let mut s = Server::new(server_config(true, version, version), random(401)).unwrap();
+        assert!(matches!(
+            c.export_keying_material(b"EXPERIMENTAL x", None, 16),
+            Err(Error::Invalid(_))
+        ));
+        // Not before the server's Finished has verified, although the keys exist by then.
+        s.handle_input(&c.take_output()).unwrap();
+        let first = s.take_output();
+        c.handle_input(&first).unwrap();
+        assert!(c.main_secret().is_some() && !c.is_established());
+        assert!(
+            c.export_keying_material(b"EXPERIMENTAL x", None, 16)
+                .is_err()
+        );
+        let mut c = Client::new(
+            client_config(version, version),
+            random(400),
+            Auth::default(),
+        )
+        .unwrap();
+        let mut s = Server::new(server_config(true, version, version), random(401)).unwrap();
+        let (cs, sc) = pump_recording(&mut c, &mut s);
+        let cr = records(&cs)[0].2[6..38].to_vec();
+        let sr = records(&sc)[0].2[6..38].to_vec();
+        let master = c.main_secret().unwrap().to_vec();
+        let label = b"EXPERIMENTAL legacy";
+        let randoms = [cr, sr].concat();
+        let none = c.export_keying_material(label, None, 40).unwrap();
+        assert_eq!(
+            none,
+            oracle_prf(&master, label, &randoms, 40),
+            "{version:?}"
+        );
+        let empty = c.export_keying_material(label, Some(b""), 40).unwrap();
+        let mut seed = randoms.clone();
+        seed.extend_from_slice(&[0, 0]);
+        assert_eq!(empty, oracle_prf(&master, label, &seed, 40));
+        let with = c
+            .export_keying_material(label, Some(b"context"), 40)
+            .unwrap();
+        let mut seed = randoms.clone();
+        seed.extend_from_slice(&[0, 7]);
+        seed.extend_from_slice(b"context");
+        assert_eq!(with, oracle_prf(&master, label, &seed, 40));
+        assert!(none != empty && empty != with);
+        // The exporter's own checks still apply, and a closed connection exports nothing.
+        assert!(
+            c.export_keying_material(b"key expansion", None, 16)
+                .is_err()
+        );
+        assert!(c.export_keying_material(label, None, 0).is_err());
+        c.close().unwrap();
+        assert!(c.export_keying_material(label, None, 16).is_err());
+    }
+}
+
+#[test]
+fn legacy_exporter_needs_the_extended_master_secret() {
+    let v = LegacyVersion::Tls10;
+    let mut sc = server_config(true, v, v);
+    sc.extended_master_secret = false;
+    let (c, _) = connect(client_config(v, v), sc, 410).unwrap_or_else(|(_, _, e)| panic!("{e:?}"));
+    assert!(matches!(
+        c.export_keying_material(b"EXPERIMENTAL x", None, 16),
+        Err(Error::Unsupported(_))
+    ));
+    assert_eq!(
+        c.export_keying_material_without_ems(b"EXPERIMENTAL x", None, 16)
+            .unwrap()
+            .len(),
+        16
+    );
 }
