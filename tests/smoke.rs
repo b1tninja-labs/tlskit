@@ -5,10 +5,9 @@ fn public_api_names_the_crate() {
     assert_eq!(tlskit::name(), "tlskit");
 }
 
-/// The core crate's one dependency: the first-party primitives, a sibling checkout, asked for with every feature
+/// The core crate's one dependency: the first-party primitives, from crates.io, asked for with every feature
 /// (`sha1` and `md5` are not on by default, and TLS 1.0 to 1.2 need both).
-const CRYPTOKIT: &str =
-    r#"cryptokit = { version = "0.1.0", path = "../cryptokit", features = ["full"] }"#;
+const CRYPTOKIT: &str = r#"cryptokit = { version = "0.1.0", features = ["full"] }"#;
 
 /// The core crate depends on `cryptokit` and nothing else: no other entry, no dev or build dependencies, no
 /// target-specific table. The manifest is read as text with `std` only.
@@ -49,6 +48,7 @@ fn the_core_dependency_check_refuses_anything_else() {
         format!("[dependencies]\n{CRYPTOKIT}\nserde = \"1\"\n"),
         format!("{good}[dev-dependencies]\n"),
         "[dependencies]\ncryptokit = \"0.1.0\"\n".to_owned(),
+        "[dependencies]\ncryptokit = { path = \"../cryptokit\" }\n".to_owned(),
         "[dependencies]\ncryptokit = { git = \"https://x\" }\n".to_owned(),
         "[dependencies.cryptokit]\nversion = \"1\"\n".to_owned(),
     ] {
@@ -78,10 +78,9 @@ fn member_names(root_manifest: &str) -> Vec<String> {
 /// this one); nothing else outside the workspace is allowed, and the core `tlskit` never may.
 const SIBLINGS: [(&str, &str); 2] = [("pemkit", "../../pemkit"), ("x509kit", "../../x509kit")];
 
-/// The repositories every cargo job of CI checks out beside this one: the `SIBLINGS`, `cryptokit` (the core's one
-/// dependency), plus `berkit`, which no member names but which `pemkit` and `x509kit` do, by `../berkit/crates/berkit` from their own directories. Cargo loads
+/// The repositories every cargo job of CI checks out beside this one: the `SIBLINGS`, plus `berkit`, which no member names but which `pemkit` and `x509kit` do, by `../berkit/crates/berkit` from their own directories. Cargo loads
 /// that manifest, so the checkout is needed although this workspace has no dependency on it.
-const CI_CHECKOUTS: [&str; 4] = ["berkit", "cryptokit", "pemkit", "x509kit"];
+const CI_CHECKOUTS: [&str; 3] = ["berkit", "pemkit", "x509kit"];
 
 /// The workspace members are first-party only: a member's dependency entry must be a one-line inline table with a
 /// `path` to another workspace member (the core `tlskit` included) and none of `version`, `git`, `registry`, `branch`,

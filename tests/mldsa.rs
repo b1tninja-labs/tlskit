@@ -8,6 +8,7 @@
 //! of a Wycheproof checkout, to run every vector (`docs/notes/oracles.md`).
 #![allow(clippy::pedantic, clippy::too_many_lines)]
 
+mod cryptokit_src;
 mod json_support;
 
 use json_support::{Json, parse_file, unhex};
@@ -1184,9 +1185,13 @@ fn the_constant_time_evidence_and_its_review_rows_exist() {
             .unwrap()
             .replace('\r', "")
     };
-    // The primitive, its unit tests, its review rows and its leak row are cryptokit's (the sibling checkout this crate
-    // is built from); the timing run stays here.
-    let prim = |p: &str| read(&format!("../cryptokit/{p}"));
+    // The primitive and its unit tests are cryptokit's, read from the copy this crate is built against; its review rows
+    // and its leak row are in files the package does not carry, and its repository checks them. The timing run stays here.
+    let prim = |p: &str| {
+        std::fs::read_to_string(cryptokit_src::dir().join(p))
+            .unwrap()
+            .replace('\r', "")
+    };
     let src = prim("src/mldsa.rs");
     for name in [
         "every_attempt_of_the_signing_loop_performs_the_same_operations_for_every_secret",
@@ -1216,19 +1221,7 @@ fn the_constant_time_evidence_and_its_review_rows_exist() {
         "an early exit between the norm checks"
     );
     assert_eq!(attempt[first..last].matches("norm_max(").count(), 3);
-    let flow = prim("docs/notes/secret-flow.md");
-    assert!(flow.contains("## ML-DSA"), "the review section is gone");
-    assert!(
-        flow.contains("| `src/mldsa.rs` | secret |"),
-        "the file inventory has no row for mldsa"
-    );
     let ct = read("tests/constant_time.rs");
     assert!(ct.contains("fn measure_mldsa_sign_attempt_key_message_and_rnd_classes()"));
     assert!(read("docs/notes/constant-time.md").contains("## ML-DSA"));
-    let noleak = prim("tests/noleak.rs");
-    assert!(noleak.contains(
-        "\"mldsa.rs\",
-        \"MlDsaKey\",
-        Class::Secret"
-    ));
 }

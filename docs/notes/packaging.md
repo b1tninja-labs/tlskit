@@ -83,7 +83,7 @@ by any tlskit member. Also to decide before a release: `publish.workspace` (`fal
 
 Proposed (no change made; nothing here is verified against crates.io):
 
-1. `cryptokit` (no dependency; the core needs it on crates.io first), and `berkit` (package `berkit`; `berkit-cli` is
+1. `cryptokit` (no dependency; 0.1.0 is on crates.io and the core takes it from there), and `berkit` (package `berkit`; `berkit-cli` is
    `publish = false`, a tool of that repository).
 2. `pemkit` and `x509kit` (each depends on berkit only; either order).
 3. `tlskit` (the core: after `cryptokit`).

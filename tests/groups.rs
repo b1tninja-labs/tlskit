@@ -11,6 +11,7 @@
 )]
 
 mod common;
+mod cryptokit_src;
 mod facade_support;
 mod tls12_support;
 
@@ -568,16 +569,16 @@ fn the_random_helpers_draw_for_the_new_groups_and_the_old_constructors_refuse_th
     assert!(ServerInputs::from_random(&mut Ctr(1), &[NamedGroup::SECP521R1]).is_err());
 }
 
-/// The trace, wipe and review evidence for the new secret paths lives in cryptokit's unit tests (they need its
-/// crate-private `mont::trace`) and in its `docs/notes/secret-flow.md`; this test fails when any of them is removed or
-/// renamed, so the ROADMAP row that cites them cannot go stale unnoticed.
+/// The trace and wipe evidence for the new secret paths lives in cryptokit's unit tests (they need its crate-private
+/// `mont::trace`); this test fails when any of them is gone from the `cryptokit` this crate is built against, so the
+/// ROADMAP row that cites them cannot go stale unnoticed. The review rows are in `cryptokit`'s own note, which its
+/// package does not carry: its repository checks them.
 #[test]
 fn the_constant_time_evidence_for_the_new_groups_is_in_the_tree() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let read = |p: &str| std::fs::read_to_string(root.join(p)).unwrap();
-    // The primitives, their unit tests and their review rows are cryptokit's (the sibling checkout this crate is
-    // built from); the timing run stays here.
-    let prim = |p: &str| read(&format!("../cryptokit/{p}"));
+    // The primitives and their unit tests are cryptokit's; the timing run stays here.
+    let prim = |p: &str| std::fs::read_to_string(cryptokit_src::dir().join(p)).unwrap();
     let ecdsa = prim("src/ecdsa.rs");
     for name in [
         "secret_scalar_operations_perform_the_same_operations_for_every_secret",
@@ -597,10 +598,6 @@ fn the_constant_time_evidence_for_the_new_groups_is_in_the_tree() {
         "fn secret_exponentiation_performs_the_same_operations_for_every_exponent_and_peer"
     ));
     assert!(ffdhe.contains("mod_exp_secret_bits") && ffdhe.contains("mod_exp_secret_block"));
-    let note = prim("docs/notes/secret-flow.md").replace("\r\n", "\n");
-    assert!(note.contains("| `src/ffdhe.rs` | secret |"));
-    assert!(note.contains("| `src/p521.rs` | secret |"));
-    assert!(note.contains("### `ffdhe` (RFC 7919 groups)"));
     let ct = read("tests/constant_time.rs");
     assert!(ct.contains("fn measure_p521_and_ecdsa_nonce_inversion_classes"));
 }
