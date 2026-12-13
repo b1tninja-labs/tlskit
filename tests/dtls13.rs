@@ -4270,3 +4270,21 @@ fn a_scripted_peer_checks_the_return_routability_messages() {
     c.handle_datagram(now + 1, &d).unwrap();
     assert!(c.poll_path_response().is_none() && !c.is_closed());
 }
+
+/// RFC 9147 section 7 paragraph 7: after the handshake an ACK is sent in the highest sending epoch of its sender, which
+/// is lower than the epoch of the record it acknowledges when only the other direction has updated its keys. Erratum
+/// 8108's rule against naming a higher epoch is for the handshake: applied here it ended the association.
+#[test]
+fn a_second_key_update_is_acknowledged_from_the_lower_epoch() {
+    let mut sim = new_pair(1200, |_| {}, |_| {}, lossless(), 7);
+    sim.run(5_000);
+    for epoch in [4, 5, 6] {
+        sim.client.key_update(sim.now, false).unwrap();
+        sim.run(sim.now + 2_000);
+        assert!(!sim.client.is_closed(), "{:?} {:?}", sim.cerr, sim.serr);
+        assert_eq!(
+            (sim.client.send_epoch(), sim.server.send_epoch()),
+            (epoch, 3)
+        );
+    }
+}

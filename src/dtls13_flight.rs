@@ -985,7 +985,15 @@ impl Link {
             .collect();
         // Erratum 8108: an ACK may not name an epoch above its own. A protected ACK that does is fatal; a plaintext
         // one is unauthenticated and is ignored whole instead of letting a forged record end the association.
-        if numbers.iter().any(|&(e, _)| e > rec.epoch) {
+        // After the handshake an ACK goes out in its sender's highest epoch (section 7 paragraph 7), and the two
+        // directions update their keys independently: a peer that never sent a KeyUpdate acknowledges, from epoch 3,
+        // records this side sent in epoch 4 and later. There the bound is the highest epoch this side has sent in.
+        let bound = if rec.epoch < 3 {
+            rec.epoch
+        } else {
+            rec.epoch.max(self.active_tx)
+        };
+        if numbers.iter().any(|&(e, _)| e > bound) {
             return if rec.protected {
                 Err(Error::Alert(Alert::IllegalParameter))
             } else {
