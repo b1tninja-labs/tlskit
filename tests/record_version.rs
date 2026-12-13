@@ -671,7 +671,7 @@ impl Signer for P256Signer {
     fn sign(&mut self, _scheme: SignatureScheme, content: &[u8]) -> tlskit::Result<Vec<u8>> {
         let sk = p256::SecretKey::from_bytes(&ECDSA256_SECRET).unwrap();
         let raw = ecdsa::p256::sign_deterministic(&sk, &sha256(content), &HmacT)?;
-        ecdsa::p256::encode_der(&raw)
+        Ok(ecdsa::p256::encode_der(&raw)?)
     }
 }
 
@@ -897,7 +897,7 @@ impl Signer13 for Sign13 {
     fn sign(&mut self, content: &[u8]) -> tlskit::Result<Vec<u8>> {
         let k = p256::SecretKey::from_random_octets(&[0x42; 32])?;
         let sig = ecdsa::p256::sign_deterministic(&k, &sha256(content), &HmacT)?;
-        ecdsa::p256::encode_der(&sig)
+        Ok(ecdsa::p256::encode_der(&sig)?)
     }
 }
 

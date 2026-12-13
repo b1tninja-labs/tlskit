@@ -12,8 +12,8 @@
 
 mod ec_support;
 
+use cryptokit::Error;
 use ec_support::{B, Ec, Pt, Rng, b_from_be, b_hex, hex, p256, p384};
-use tlskit::error::Error;
 use tlskit::{p256 as lib256, p384 as lib384};
 
 /// One curve's API behind a common shape so each test body is written once.

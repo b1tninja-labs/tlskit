@@ -8,9 +8,9 @@
 mod common;
 
 use common::{ALL_HASHES, Rng, TestHasher, TestKey, digest, gen_key, sha256};
+use cryptokit::Error;
 use std::sync::OnceLock;
 use tlskit::bignum::Uint;
-use tlskit::error::Error;
 use tlskit::rsa::{HashAlg, RsaPrivateKey, RsaPublicKey};
 
 const BAD_SIG: Error = Error::Invalid("rsa signature invalid");

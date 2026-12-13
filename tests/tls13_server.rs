@@ -90,24 +90,24 @@ impl Signer for AnySigner {
                 let k = p256::SecretKey::from_random_octets(&[0x42; 32])?;
                 let sig =
                     ecdsa::p256::sign_deterministic(&k, &sha256(content), &HmacFor(Alg::S256))?;
-                ecdsa::p256::encode_der(&sig)
+                Ok(ecdsa::p256::encode_der(&sig)?)
             }
             Kind::P384 => {
                 let k = p384::SecretKey::from_random_octets(&[0x43; 48])?;
                 let sig =
                     ecdsa::p384::sign_deterministic(&k, &sha384(content), &HmacFor(Alg::S384))?;
-                ecdsa::p384::encode_der(&sig)
+                Ok(ecdsa::p384::encode_der(&sig)?)
             }
             Kind::Rsa => {
                 let t = rsa_key();
                 let k = RsaPrivateKey::from_be_bytes(&t.n, &t.e, &t.d)?;
-                k.sign_pss(
+                Ok(k.sign_pss(
                     &TestHasher,
                     HashAlg::Sha256,
                     HashAlg::Sha256,
                     &sha256(content),
                     &self.salt,
-                )
+                )?)
             }
         }
     }
@@ -2415,13 +2415,13 @@ impl Signer for TraceSigner {
     }
     fn sign(&mut self, content: &[u8]) -> Result<Vec<u8>> {
         self.signed = content.to_vec();
-        self.key.sign_pss(
+        Ok(self.key.sign_pss(
             &TestHasher,
             HashAlg::Sha256,
             HashAlg::Sha256,
             &sha256(content),
             &self.salt,
-        )
+        )?)
     }
 }
 

@@ -5,19 +5,55 @@ fn public_api_names_the_crate() {
     assert_eq!(tlskit::name(), "tlskit");
 }
 
-/// The core crate takes no dependency of any kind, not even for tests. The manifest is read as text with `std` only: a
-/// table header whose name is `dependencies`, `dev-dependencies` or `build-dependencies` (bare, `target.<cfg>.`
-/// prefixed, or `workspace.dependencies`, with the quoted or dotted forms of an entry) fails, and so does a dotted key
-/// such as `dependencies.foo = "1"` or `[dependencies.foo]` under any of them.
+/// The core crate's one dependency: the first-party primitives, a sibling checkout, asked for with every feature
+/// (`sha1` and `md5` are not on by default, and TLS 1.0 to 1.2 need both).
+const CRYPTOKIT: &str =
+    r#"cryptokit = { version = "0.1.0", path = "../cryptokit", features = ["full"] }"#;
+
+/// The core crate depends on `cryptokit` and nothing else: no other entry, no dev or build dependencies, no
+/// target-specific table. The manifest is read as text with `std` only.
 #[test]
-fn manifest_declares_no_dependencies() {
+fn manifest_declares_only_cryptokit() {
     let manifest =
         std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")).unwrap();
-    let offenders = dependency_lines(&manifest);
+    assert_eq!(core_dependency_offenders(&manifest), Vec::<String>::new());
     assert!(
-        offenders.is_empty(),
-        "tlskit takes no dependency of any kind; Cargo.toml has: {offenders:?}"
+        manifest.lines().any(|l| l.trim() == CRYPTOKIT),
+        "the core takes cryptokit as `{CRYPTOKIT}`"
     );
+}
+
+/// The dependency lines of the core manifest other than the one `[dependencies]` table holding `CRYPTOKIT`.
+fn core_dependency_offenders(manifest: &str) -> Vec<String> {
+    let mut found: Vec<String> = dependency_lines(manifest)
+        .into_iter()
+        .filter(|l| l != "[dependencies]")
+        .collect();
+    let mut in_deps = false;
+    for line in manifest.lines().map(str::trim) {
+        if line.starts_with('[') {
+            in_deps = line == "[dependencies]";
+        } else if in_deps && !line.is_empty() && !line.starts_with('#') && line != CRYPTOKIT {
+            found.push(line.to_owned());
+        }
+    }
+    found
+}
+
+#[test]
+fn the_core_dependency_check_refuses_anything_else() {
+    let good = format!("[dependencies]\n# why\n{CRYPTOKIT}\n[lints]\nworkspace = true\n");
+    assert_eq!(core_dependency_offenders(&good), Vec::<String>::new());
+    for bad in [
+        format!("{good}[dependencies]\nserde = \"1\"\n"),
+        format!("[dependencies]\n{CRYPTOKIT}\nserde = \"1\"\n"),
+        format!("{good}[dev-dependencies]\n"),
+        "[dependencies]\ncryptokit = \"0.1.0\"\n".to_owned(),
+        "[dependencies]\ncryptokit = { git = \"https://x\" }\n".to_owned(),
+        "[dependencies.cryptokit]\nversion = \"1\"\n".to_owned(),
+    ] {
+        assert!(!core_dependency_offenders(&bad).is_empty(), "missed: {bad}");
+    }
 }
 
 fn root() -> std::path::PathBuf {
@@ -42,10 +78,10 @@ fn member_names(root_manifest: &str) -> Vec<String> {
 /// this one); nothing else outside the workspace is allowed, and the core `tlskit` never may.
 const SIBLINGS: [(&str, &str); 2] = [("pemkit", "../../pemkit"), ("x509kit", "../../x509kit")];
 
-/// The repositories every cargo job of CI checks out beside this one: the `SIBLINGS`, plus `berkit`, which no member
-/// names but which `pemkit` and `x509kit` do, by `../berkit/crates/berkit` from their own directories. Cargo loads
+/// The repositories every cargo job of CI checks out beside this one: the `SIBLINGS`, `cryptokit` (the core's one
+/// dependency), plus `berkit`, which no member names but which `pemkit` and `x509kit` do, by `../berkit/crates/berkit` from their own directories. Cargo loads
 /// that manifest, so the checkout is needed although this workspace has no dependency on it.
-const CI_CHECKOUTS: [&str; 3] = ["berkit", "pemkit", "x509kit"];
+const CI_CHECKOUTS: [&str; 4] = ["berkit", "cryptokit", "pemkit", "x509kit"];
 
 /// The workspace members are first-party only: a member's dependency entry must be a one-line inline table with a
 /// `path` to another workspace member (the core `tlskit` included) and none of `version`, `git`, `registry`, `branch`,
@@ -160,7 +196,7 @@ fn workspace_members_depend_only_on_members_by_path() {
         packages.push(name.to_owned());
     }
     // Declared first-party siblings outside this repository (see `SIBLINGS`): allowed for the non-core members only,
-    // because the core is checked by `manifest_declares_no_dependencies` and never reaches this list.
+    // because the core is checked by `manifest_declares_only_cryptokit` and never reaches this list.
     packages.extend(SIBLINGS.iter().map(|(n, _)| (*n).to_owned()));
     let allowed: Vec<&str> = packages.iter().map(String::as_str).collect();
     for m in &members {

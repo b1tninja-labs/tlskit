@@ -4,8 +4,8 @@
 // Test code: narrowing casts on small test values and short names from the specifications.
 #![allow(clippy::pedantic, clippy::type_complexity)]
 
+use cryptokit::Error;
 use tlskit::ecdsa::{p256 as e256, p384 as e384};
-use tlskit::error::Error;
 use tlskit::{p256 as k256, p384 as k384};
 
 type Parse = fn(&[u8]) -> Result<Vec<u8>, Error>;

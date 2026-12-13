@@ -13,9 +13,9 @@
     reason = "test code mirrors the notation of the RFCs"
 )]
 
+use cryptokit::Error;
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use tlskit::Error;
 use tlskit::hash::Hash;
 use tlskit::lms::{
     self, HashFunction, HssPublicKey, LMOTS_PARAMS, LMS_PARAMS, LmsPublicKey, Verifier,

@@ -432,7 +432,7 @@ impl Tls12Cipher {
             let start = out.len();
             out.extend_from_slice(plaintext);
             out.resize(start + plaintext.len() + aead.tag_len(), 0);
-            return aead.seal(&nonce, &header, &mut out[start..]);
+            return Ok(aead.seal(&nonce, &header, &mut out[start..])?);
         }
         let Kind::Cbc { aes, mac } = &self.kind else {
             return Err(Error::Invalid("record protection"));
@@ -451,7 +451,8 @@ impl Tls12Cipher {
         let at = out.len();
         out.resize(at + pad + 1, 0);
         cbc::write_tls12_padding(&mut out[at..])?;
-        cbc::encrypt_in_place(aes, &iv, &mut out[start..])
+        cbc::encrypt_in_place(aes, &iv, &mut out[start..])?;
+        Ok(())
     }
 
     /// Verifies and decrypts a fragment. Every authentication failure is [`BAD_MAC`]; a verified plaintext longer

@@ -18,14 +18,22 @@ fn read(rel: &str) -> String {
     fs::read_to_string(root().join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"))
 }
 
-/// The names declared with `pub mod name;` in `src/lib.rs`.
+/// The public module names of `src/lib.rs`: each `pub mod name;`, and each module of `cryptokit` it re-exports in
+/// its `pub use cryptokit::{...};` list.
 fn pub_mods() -> BTreeSet<String> {
-    read("src/lib.rs")
+    let lib = read("src/lib.rs");
+    let declared = lib
         .lines()
         .filter_map(|l| l.strip_prefix("pub mod "))
-        .filter_map(|l| l.strip_suffix(';'))
-        .map(str::to_owned)
-        .collect()
+        .filter_map(|l| l.strip_suffix(';'));
+    let reexported = lib
+        .split_once("pub use cryptokit::{")
+        .and_then(|(_, rest)| rest.split_once("};"))
+        .map_or("", |(list, _)| list)
+        .split(',')
+        .map(str::trim)
+        .filter(|n| !n.is_empty());
+    declared.chain(reexported).map(str::to_owned).collect()
 }
 
 /// The text of the module tables: Markdown table rows (`| ... |`), with a leading `//!` removed.

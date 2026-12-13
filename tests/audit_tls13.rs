@@ -39,7 +39,7 @@ impl Signer for EcSigner {
     fn sign(&mut self, content: &[u8]) -> Result<Vec<u8>> {
         let k = common::tls13_peer::signing_key();
         let sig = ecdsa::p256::sign_deterministic(&k, &sha256(content), &HmacFor(Alg::S256))?;
-        ecdsa::p256::encode_der(&sig)
+        Ok(ecdsa::p256::encode_der(&sig)?)
     }
 }
 

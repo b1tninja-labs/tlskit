@@ -193,5 +193,26 @@ impl fmt::Display for Error {
 
 impl core::error::Error for Error {}
 
+/// The primitives report their own error type; `?` carries it into this one, variant for variant.
+impl From<cryptokit::Error> for Error {
+    fn from(e: cryptokit::Error) -> Self {
+        match e {
+            cryptokit::Error::Truncated => Self::Truncated,
+            cryptokit::Error::Invalid(why) => Self::Invalid(why),
+            cryptokit::Error::Unsupported(what) => Self::Unsupported(what),
+            cryptokit::Error::TooLong(what) => Self::TooLong(what),
+            // `cryptokit::Error` is non-exhaustive: a variant added later still fails closed.
+            _ => Self::Invalid("cryptographic operation failed"),
+        }
+    }
+}
+
+/// ML-KEM's own error converts as it did when the module lived here.
+impl From<cryptokit::mlkem::MlKemError> for Error {
+    fn from(e: cryptokit::mlkem::MlKemError) -> Self {
+        Self::from(cryptokit::Error::from(e))
+    }
+}
+
 /// The result type of this crate.
 pub type Result<T> = core::result::Result<T, Error>;

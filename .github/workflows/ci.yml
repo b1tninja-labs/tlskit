@@ -13,11 +13,12 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 env:
   CARGO_TERM_COLOR: always
+# The core depends on the first-party cryptokit repository by relative path.
 # Sibling layout (docs/notes/workspace.md, "CI"): `tlskit-pki` depends on the public first-party repositories pemkit and
 # x509kit by relative path (and they on berkit, which is therefore checked out too), and cargo loads every member's path dependencies
 # even for `-p tlskit`, so EVERY job that runs cargo
-# checks the four repositories out side by side (actions/checkout refuses a `path` outside $GITHUB_WORKSPACE): this repository into
-# $GITHUB_WORKSPACE/tlskit, the siblings into /berkit, /pemkit and /x509kit, and `defaults.run.working-directory` is tlskit. The
+# checks the five repositories out side by side (actions/checkout refuses a `path` outside $GITHUB_WORKSPACE): this repository into
+# $GITHUB_WORKSPACE/tlskit, the siblings into /berkit, /cryptokit, /pemkit and /x509kit, and `defaults.run.working-directory` is tlskit. The
 # siblings are public repositories (2026-12-04), so checkout needs no token and no secret. The `changes` selector runs no cargo and needs only this repository. tests/smoke.rs reads every workflow.
 defaults:
   run:
@@ -261,7 +262,7 @@ jobs:
               Cargo.toml | Cargo.lock | rust-toolchain.toml | clippy.toml | rustfmt.toml | build.rs | .cargo/* | .github/workflows/ci.yml)
                 core=1 ;;
               LICENSE | .gitignore | .github/*) : ;;
-              src/lib.rs | src/error.rs | src/ct.rs | src/wire.rs) core=1; rust=1; src=1; corechg=1 ;;
+              src/lib.rs | src/error.rs | src/wire.rs) core=1; rust=1; src=1; corechg=1 ;;
               src/*.rs)
                 b=${p#src/}; b=${b%.rs}
                 if [[ "$b" != */* && -n "${owner[$b]:-}" ]]; then
@@ -424,6 +425,10 @@ jobs:
           path: berkit
       - uses: actions/checkout@v4
         with:
+          repository: b1tninja-labs/cryptokit
+          path: cryptokit
+      - uses: actions/checkout@v4
+        with:
           repository: b1tninja-labs/pemkit
           path: pemkit
       - uses: actions/checkout@v4
@@ -472,6 +477,10 @@ jobs:
           path: berkit
       - uses: actions/checkout@v4
         with:
+          repository: b1tninja-labs/cryptokit
+          path: cryptokit
+      - uses: actions/checkout@v4
+        with:
           repository: b1tninja-labs/pemkit
           path: pemkit
       - uses: actions/checkout@v4
@@ -482,7 +491,7 @@ jobs:
       - run: cargo test --release -p tlskit --test ec_x25519 rfc7748_5_2_iterated_1000000 -- --exact --nocapture
   # The library must build for a target with no operating system, so an accidental `std` use fails here. This build
   # is the whole check: the former `grep` of src for `std::` also matched the `extern crate std` and `std::thread_local!` of the
-  # `#[cfg(test)]` modules in src/ct.rs and src/record_tls12.rs, and `cargo build` does not compile test code, so a `std` use in
+  # `#[cfg(test)]` module in src/record_tls12.rs, and `cargo build` does not compile test code, so a `std` use in
   # non-test code cannot get past the bare-metal target (docs/notes/workspace.md).
   no_std:
     needs: changes
@@ -496,6 +505,10 @@ jobs:
         with:
           repository: b1tninja-labs/berkit
           path: berkit
+      - uses: actions/checkout@v4
+        with:
+          repository: b1tninja-labs/cryptokit
+          path: cryptokit
       - uses: actions/checkout@v4
         with:
           repository: b1tninja-labs/pemkit
@@ -523,6 +536,10 @@ jobs:
         with:
           repository: b1tninja-labs/berkit
           path: berkit
+      - uses: actions/checkout@v4
+        with:
+          repository: b1tninja-labs/cryptokit
+          path: cryptokit
       - uses: actions/checkout@v4
         with:
           repository: b1tninja-labs/pemkit
@@ -555,6 +572,10 @@ jobs:
         with:
           repository: b1tninja-labs/berkit
           path: berkit
+      - uses: actions/checkout@v4
+        with:
+          repository: b1tninja-labs/cryptokit
+          path: cryptokit
       - uses: actions/checkout@v4
         with:
           repository: b1tninja-labs/pemkit

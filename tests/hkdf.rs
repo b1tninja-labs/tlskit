@@ -115,11 +115,11 @@ fn expand_limits() {
     let mut over = vec![0u8; 255 * 32 + 1];
     assert!(matches!(
         expand::<Sha256>(&prk, b"", &mut over),
-        Err(Error::TooLong(_))
+        Err(cryptokit::Error::TooLong(_))
     ));
     assert!(matches!(
         expand::<Sha256>(&prk[..31], b"", &mut [0; 8]),
-        Err(Error::Invalid(_))
+        Err(cryptokit::Error::Invalid(_))
     ));
     // Zero-length output is allowed and writes nothing.
     assert!(expand::<Sha256>(&prk, b"", &mut []).is_ok());
@@ -231,4 +231,23 @@ fn expand_label_encoding_and_limits() {
 fn derive_secret_sha384_has_hash_length() {
     let d = derive_secret_from_messages::<Sha384>(&[1u8; 48], b"derived", b"").unwrap();
     assert_eq!(d.len(), 48);
+}
+
+/// `derive_secret` takes HKDF-Expand's one block from the HMAC itself: it must give what `expand_label` gives for the
+/// same length, and refuse the same short secret.
+#[test]
+fn derive_secret_is_expand_label_of_one_hash_length() {
+    let secret = seq(1, 48);
+    let th = seq(9, 32);
+    let mut long = [0u8; 32];
+    expand_label::<Sha256>(&secret, b"c hs traffic", &th, &mut long).unwrap();
+    let got = derive_secret::<Sha256>(&secret, b"c hs traffic", &th).unwrap();
+    assert_eq!(got.as_bytes(), long);
+    assert_eq!(
+        derive_secret::<Sha256>(&secret[..31], b"c hs traffic", &th),
+        Err(tlskit::Error::Invalid(
+            "HKDF PRK shorter than the hash output"
+        ))
+    );
+    assert!(derive_secret::<Sha256>(&secret[..32], b"c hs traffic", &th).is_ok());
 }

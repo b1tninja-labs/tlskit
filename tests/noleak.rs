@@ -372,6 +372,8 @@ enum Class {
     /// Owns application or decrypted record plaintext. Built with a marked value and checked.
     Plaintext,
     /// Owns a secret and has no `Debug` at all; the probe fails if one is ever added.
+    // No type of this crate is in the class since the primitives left; the class stays for the next one.
+    #[allow(dead_code)]
     NoDebug,
     /// Holds wire data or configuration an observer of the connection sees; `Debug` may print it.
     Public,
@@ -424,60 +426,6 @@ const INVENTORY: &[(&str, &str, Class, &str)] = &[
         "Record13",
         Class::Public,
         "a record as it is on the wire",
-    ),
-    (
-        "ffdhe.rs",
-        "SecretKey",
-        Class::Secret,
-        "an RFC 7919 private exponent",
-    ),
-    (
-        "ffdhe.rs",
-        "SharedSecret",
-        Class::Secret,
-        "the finite-field Diffie-Hellman output",
-    ),
-    (
-        "ffdhe.rs",
-        "PublicKey",
-        Class::Public,
-        "a validated public value, which is on the wire",
-    ),
-    (
-        "mlkem.rs",
-        "DecapsulationKey",
-        Class::Secret,
-        "an ML-KEM decapsulation key: dk_PKE, ek, H(ek) and the implicit rejection value z",
-    ),
-    (
-        "mlkem.rs",
-        "SharedSecret",
-        Class::Secret,
-        "the ML-KEM shared secret key",
-    ),
-    (
-        "mlkem.rs",
-        "EncapsulationKey",
-        Class::Public,
-        "an ML-KEM encapsulation key, which is on the wire",
-    ),
-    (
-        "mlkem.rs",
-        "MlKemError",
-        Class::Public,
-        "a fixed message naming the failed check; no input octet",
-    ),
-    (
-        "mldsa.rs",
-        "MlDsaKey",
-        Class::Secret,
-        "an ML-DSA private key (the expanded FIPS 204 encoding: K, s1, s2, t0) and the seed it was made from",
-    ),
-    (
-        "mldsa.rs",
-        "PublicKey",
-        Class::Public,
-        "an ML-DSA public key, which is in the certificate",
     ),
     (
         "tls13.rs",
@@ -559,7 +507,6 @@ const INVENTORY: &[(&str, &str, Class, &str)] = &[
         Class::Public,
         "a policy name",
     ),
-    ("tls.rs", "RandomError", Class::Public, "a unit error"),
     (
         "tls.rs",
         "FailClosedRandom",
@@ -595,12 +542,6 @@ const INVENTORY: &[(&str, &str, Class, &str)] = &[
         "EcdsaSigner",
         Class::Secret,
         "a P-256 or P-384 secret scalar",
-    ),
-    (
-        "md5.rs",
-        "Md5",
-        Class::NoDebug,
-        "a hash state: absorbs the HMAC key pads and secrets of the TLS 1.0 PRF",
     ),
     (
         "tls10.rs",
@@ -705,15 +646,6 @@ const INVENTORY: &[(&str, &str, Class, &str)] = &[
         Class::Secret,
         "every traffic secret",
     ),
-    ("aes.rs", "Aes", Class::Secret, "expanded round keys"),
-    (
-        "bignum.rs",
-        "Uint",
-        Class::Secret,
-        "RSA private exponent, ECDSA scalars",
-    ),
-    ("chacha.rs", "ChaCha20Poly1305", Class::Secret, "key"),
-    ("chacha.rs", "Poly1305", Class::Secret, "one-time key"),
     (
         "dtls_cookie.rs",
         "CookieGenerator",
@@ -780,84 +712,6 @@ const INVENTORY: &[(&str, &str, Class, &str)] = &[
         "Tls13Exporter",
         Class::Secret,
         "exporter_secret",
-    ),
-    (
-        "gcm.rs",
-        "$name",
-        Class::Secret,
-        "Aes128Gcm and Aes256Gcm: round keys and hash subkey",
-    ),
-    (
-        "hash.rs",
-        "Digest",
-        Class::Secret,
-        "a hash or MAC output, which may be a binder or a verify_data",
-    ),
-    (
-        "hmac.rs",
-        "Hmac",
-        Class::NoDebug,
-        "the keyed inner and outer states",
-    ),
-    (
-        "lms.rs",
-        "HssPrivateKey",
-        Class::Secret,
-        "the seeds and identifiers of every level, the trees' seeds and the state store: Debug prints the level count and the index bits only",
-    ),
-    (
-        "lms.rs",
-        "LevelSeed",
-        Class::Secret,
-        "the seed of a tree, a pseudorandom key derivation root, and its identifier: Debug prints only the redacted seed",
-    ),
-    (
-        "lms.rs",
-        "SignError",
-        Class::Public,
-        "static texts naming a refusal; no input and no key material",
-    ),
-    (
-        "lms.rs",
-        "StoreError",
-        Class::Public,
-        "static texts naming why a store could not reserve",
-    ),
-    (
-        "lms.rs",
-        "HssPublicKey",
-        Class::Public,
-        "an HSS public key: the level count, the typecodes, the identifier and the root, which are published",
-    ),
-    (
-        "lms.rs",
-        "LmsPublicKey",
-        Class::Public,
-        "an LMS public key: typecodes, identifier and root, which are published",
-    ),
-    (
-        "lms.rs",
-        "Verifier",
-        Class::Public,
-        "borrows a public key, a signature and the message hash state; verification handles public data only",
-    ),
-    (
-        "xmss.rs",
-        "PrivateKey",
-        Class::Secret,
-        "SK_PRF, S_XMSS and SEED, the trees and the state store: Debug prints the parameter set name only",
-    ),
-    (
-        "xmss.rs",
-        "KeyedFunction",
-        Class::Public,
-        "the number of a keyed hash function (F, H, H_msg, PRF, PRFkeygen), a code point",
-    ),
-    (
-        "xmss.rs",
-        "Verifier",
-        Class::Public,
-        "borrows a public key, a signature and the message hash state; verification handles public data only",
     ),
     ("record.rs", "ContentType", Class::Public, "a code point"),
     (
@@ -1062,20 +916,6 @@ const INVENTORY: &[(&str, &str, Class, &str)] = &[
         "ServerPsk",
         Class::Secret,
         "the ticket key and the external PSK store",
-    ),
-    ("rsa.rs", "RsaPrivateKey", Class::Secret, "d"),
-    ("rsa.rs", "RsaPublicKey", Class::Public, "n and e"),
-    (
-        "sha1.rs",
-        "Sha1",
-        Class::NoDebug,
-        "a hash state: absorbs the HMAC key pads and secret inputs",
-    ),
-    (
-        "sha2.rs",
-        "$name",
-        Class::NoDebug,
-        "Sha224 to Sha512_256: hash states",
     ),
     (
         "sigverify.rs",
@@ -1340,31 +1180,11 @@ const INVENTORY: &[(&str, &str, Class, &str)] = &[
         Class::Plaintext,
         "decrypted handshake records",
     ),
-    ("weier.rs", "PublicKey", Class::Public, "a curve point"),
-    (
-        "weier.rs",
-        "SecretKey",
-        Class::Secret,
-        "the P-256 and P-384 private scalars",
-    ),
-    ("weier.rs", "SharedSecret", Class::Secret, "the ECDH output"),
     (
         "wire.rs",
         "Writer",
         Class::Public,
         "a generic octet builder; the crate never writes a secret into one",
-    ),
-    (
-        "x25519.rs",
-        "SecretKey",
-        Class::Secret,
-        "the X25519 private key",
-    ),
-    (
-        "x25519.rs",
-        "SharedSecret",
-        Class::Secret,
-        "the X25519 output",
     ),
 ];
 
@@ -1498,7 +1318,11 @@ type Marks<'a> = Vec<(&'a str, &'a [u8])>;
 
 /// Every error a test provoked: `Display` and `Debug` must carry none of the secrets, and the payloads are
 /// `&'static str` by type (see `error_payloads_are_static_by_type`).
-fn assert_error_clean(what: &str, e: &Error, secrets: &[(&str, &[u8])]) {
+fn assert_error_clean(
+    what: &str,
+    e: &(impl std::fmt::Display + std::fmt::Debug),
+    secrets: &[(&str, &[u8])],
+) {
     assert_no_leak(&format!("{what} Display"), &e.to_string(), secrets);
     assert_debug_clean(&format!("{what} Debug"), e, secrets);
 }
@@ -1516,19 +1340,15 @@ fn primitives(cov: &mut Coverage) {
     assert_debug_clean("Aes-128", &Aes::new(&k16).unwrap(), &s16);
     assert_debug_clean("Aes-256", &Aes::new(&k32).unwrap(), &s32);
     assert_debug_clean("Aes-192", &Aes::new(&k24).unwrap(), &[("key24", &k24)]);
-    cov.hit("aes.rs", "Aes");
     assert_debug_clean("Aes128Gcm", &Aes128Gcm::new(&k16).unwrap(), &s16);
     assert_debug_clean("Aes256Gcm", &Aes256Gcm::new(&k32).unwrap(), &s32);
-    cov.hit("gcm.rs", "$name");
     assert_debug_clean(
         "ChaCha20Poly1305",
         &ChaCha20Poly1305::new(&k32).unwrap(),
         &s32,
     );
-    cov.hit("chacha.rs", "ChaCha20Poly1305");
     let pk: [u8; 32] = arr(4);
     assert_debug_clean("Poly1305", &Poly1305::new(&pk), &[("poly key", &pk)]);
-    cov.hit("chacha.rs", "Poly1305");
 
     // Bad key lengths give a fixed-string error.
     let e = Aes::new(&k24[..7]).unwrap_err();
@@ -1547,8 +1367,6 @@ fn primitives(cov: &mut Coverage) {
     ];
     assert_debug_clean("x25519::SecretKey", &sk, &marks);
     assert_debug_clean("x25519::SharedSecret", &shared, &marks);
-    cov.hit("x25519.rs", "SecretKey");
-    cov.hit("x25519.rs", "SharedSecret");
     // The all-zero peer point is refused with a fixed string.
     let e = tlskit::x25519::diffie_hellman(&sk, &[0u8; 32]).unwrap_err();
     assert_error_clean("x25519 zero point", &e, &marks);
@@ -1574,8 +1392,6 @@ fn primitives(cov: &mut Coverage) {
     let marks: Marks = vec![("p384 scalar", &p384_bytes), ("p384 shared", &p384_z_bytes)];
     assert_debug_clean("p384::SecretKey", &p384_sk, &marks);
     assert_debug_clean("p384::SharedSecret", &p384_z, &marks);
-    cov.hit("weier.rs", "SecretKey");
-    cov.hit("weier.rs", "SharedSecret");
     // P-521 shares the macro (and the row) of the other curves; the 66-octet scalar has seven discarded bits.
     let mut p521_bytes = marked(12, 66);
     p521_bytes[0] = 0;
@@ -1609,8 +1425,6 @@ fn primitives(cov: &mut Coverage) {
     let marks: Marks = vec![("ffdhe exponent", &exp), ("ffdhe shared", &ff_z_bytes)];
     assert_debug_clean("ffdhe::SecretKey", &ff_sk, &marks);
     assert_debug_clean("ffdhe::SharedSecret", &ff_z, &marks);
-    cov.hit("ffdhe.rs", "SecretKey");
-    cov.hit("ffdhe.rs", "SharedSecret");
     // ML-KEM: the decapsulation key (and the seeds it came from) and the shared secret, for every parameter set, in
     // `{:?}` and `{:#?}`; the errors name a check and carry no input.
     for p in [
@@ -1655,8 +1469,6 @@ fn primitives(cov: &mut Coverage) {
         assert_no_leak("mlkem ek modulus display", &e.to_string(), &marks);
         assert_error_clean("mlkem ek modulus", &Error::from(e), &marks);
     }
-    cov.hit("mlkem.rs", "DecapsulationKey");
-    cov.hit("mlkem.rs", "SharedSecret");
     let mut extra = tlskit::tls13::ExtraSecrets::default();
     extra.p521_secret = Some(<[u8; 66]>::try_from(p521_bytes.clone()).unwrap());
     extra.ffdhe_secrets.push((g, exp.clone()));
@@ -1677,18 +1489,15 @@ fn primitives(cov: &mut Coverage) {
     let key = tls12_support::rsa_key();
     let rsa = tlskit::rsa::RsaPrivateKey::from_be_bytes(&key.n, &key.e, &key.d).unwrap();
     assert_debug_clean("RsaPrivateKey", &rsa, &[("d", &key.d)]);
-    cov.hit("rsa.rs", "RsaPrivateKey");
     let big = marked(11, 32);
     let uint = tlskit::bignum::Uint::from_be_bytes(&big).unwrap();
     assert_debug_clean("Uint", &uint, &[("uint", &big)]);
-    cov.hit("bignum.rs", "Uint");
 
     // A digest never shows itself.
     let input = marked(12, 40);
     let d = Sha256::digest(&input);
     let marks: Marks = vec![("digest", d.as_bytes()), ("digest input", &input)];
     assert_debug_clean("Digest", &d, &marks);
-    cov.hit("hash.rs", "Digest");
 
     // These hold keyed or absorbed secret state and have no Debug at all.
     assert!(
@@ -2681,7 +2490,7 @@ impl tlskit::lms::StateStore for CountingStore {
     }
 }
 
-fn stateful_signature_keys(cov: &mut Coverage) {
+fn stateful_signature_keys(_cov: &mut Coverage) {
     use tlskit::lms::{HssPrivateKey, LevelParams, LevelSeed, SignError, StoreError};
     let seed: [u8; 24] = arr(120);
     let master: [u8; 24] = arr(121);
@@ -2693,14 +2502,12 @@ fn stateful_signature_keys(cov: &mut Coverage) {
     ];
     let level = LevelSeed::new(&seed, id);
     assert_debug_clean("LevelSeed", &level, &marks[..1]);
-    cov.hit("lms.rs", "LevelSeed");
     let params = LevelParams {
         lms_type: 0x0A,
         lmots_type: 0x06,
     };
     let key = HssPrivateKey::generate(&[params], &master, CountingStore(0), 1).unwrap();
     assert_debug_clean("HssPrivateKey", &key, &marks);
-    cov.hit("lms.rs", "HssPrivateKey");
     let key = HssPrivateKey::from_level_seeds(&[params], vec![level], CountingStore(0), 1).unwrap();
     assert_debug_clean("HssPrivateKey from seeds", &key, &marks);
     // the errors carry static texts only
@@ -2718,8 +2525,6 @@ fn stateful_signature_keys(cov: &mut Coverage) {
     for e in [StoreError::Failed("flush failed"), StoreError::Exhausted] {
         assert_debug_clean("StoreError", &e, &marks);
     }
-    cov.hit("lms.rs", "SignError");
-    cov.hit("lms.rs", "StoreError");
     // XMSS: the three secrets of a key
     let sk_prf: [u8; 32] = arr(130);
     let s_xmss: [u8; 32] = arr(131);
@@ -2741,7 +2546,6 @@ fn stateful_signature_keys(cov: &mut Coverage) {
     .unwrap();
     // SEED is public, but nothing in a key's Debug should be octets at all
     assert_debug_clean("xmss PrivateKey", &key, &marks);
-    cov.hit("xmss.rs", "PrivateKey");
 }
 
 // ------------------------------------------------------------------ the row
@@ -2803,9 +2607,6 @@ enum Wipe {
 use Wipe::{Drop as Own, No, Via, ViaGeneric};
 
 const WIPES: &[(&str, &str, Wipe)] = &[
-    ("xmss.rs", "PrivateKey", ViaGeneric("xmss.rs", "Secret")),
-    ("lms.rs", "LevelSeed", Via("lms.rs", "Secret")),
-    ("lms.rs", "HssPrivateKey", ViaGeneric("lms.rs", "Secret")),
     (
         "auth.rs",
         "ClientCredential",
@@ -2921,16 +2722,9 @@ const WIPES: &[(&str, &str, Wipe)] = &[
         "ServerSecrets",
         Via("tls13_keys.rs", "Secret"),
     ),
-    ("aes.rs", "Aes", Own),
-    ("bignum.rs", "Uint", Own),
-    ("chacha.rs", "ChaCha20Poly1305", Own),
-    ("chacha.rs", "Poly1305", Own),
     ("dtls_cookie.rs", "CookieGenerator", Own),
     ("exporter.rs", "Tls12Exporter", Own),
     ("exporter.rs", "Tls13Exporter", Own),
-    ("gcm.rs", "$name", Via("gcm.rs", "Gcm")),
-    ("hash.rs", "Digest", Own),
-    ("hmac.rs", "Hmac", ViaGeneric("hash.rs", "Block")),
     (
         "dtls13.rs",
         "Dtls13Received",
@@ -3020,8 +2814,6 @@ const WIPES: &[(&str, &str, Wipe)] = &[
         No("a ticket is a wire value; the session's main secret is a Session12 field"),
     ),
     ("resume.rs", "Ticket13", Own),
-    ("rsa.rs", "RsaPrivateKey", Via("bignum.rs", "Uint")),
-    ("md5.rs", "Md5", Own),
     ("tls10.rs", "Client", ViaGeneric("tls10.rs", "Secret")),
     (
         "tls10.rs",
@@ -3048,8 +2840,6 @@ const WIPES: &[(&str, &str, Wipe)] = &[
         "ServerKey",
         ViaGeneric("bignum.rs", "Uint"),
     ),
-    ("sha1.rs", "Sha1", Own),
-    ("sha2.rs", "$name", ViaGeneric("sha2.rs", "Core256")),
     ("dtls.rs", "Client", ViaGeneric("tls12.rs", "Secret")),
     (
         "dtls.rs",
@@ -3134,11 +2924,6 @@ const WIPES: &[(&str, &str, Wipe)] = &[
     ("tls13.rs", "Action", ViaGeneric("tls13_keys.rs", "Secret")),
     ("tls13.rs", "ClientInputs", Own),
     ("tls13.rs", "ExtraSecrets", Own),
-    ("ffdhe.rs", "SecretKey", Via("ct.rs", "Secret")),
-    ("ffdhe.rs", "SharedSecret", Via("ct.rs", "Secret")),
-    ("mlkem.rs", "DecapsulationKey", Via("ct.rs", "Secret")),
-    ("mlkem.rs", "SharedSecret", Via("ct.rs", "Secret")),
-    ("mldsa.rs", "MlDsaKey", Via("ct.rs", "Secret")),
     ("tls13.rs", "Handshake", Via("tls13_keys.rs", "Secret")),
     ("tls13.rs", "Secrets", Via("tls13_keys.rs", "Secret")),
     ("tls13.rs", "TrafficKeys", Via("tls13_keys.rs", "Secret")),
@@ -3148,10 +2933,6 @@ const WIPES: &[(&str, &str, Wipe)] = &[
         ViaGeneric("tls13_keys.rs", "Secret"),
     ),
     ("tls13_keys.rs", "Secret", Own),
-    ("weier.rs", "SecretKey", Own),
-    ("weier.rs", "SharedSecret", Own),
-    ("x25519.rs", "SecretKey", Own),
-    ("x25519.rs", "SharedSecret", Own),
     // Plaintext handed to the caller as an owned Vec: the caller owns and wipes it.
     (
         "record.rs",
@@ -3191,7 +2972,13 @@ const WIPES: &[(&str, &str, Wipe)] = &[
 ];
 
 fn read_src(file: &str) -> String {
-    let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join(file);
+    // A holder that is one of cryptokit's types (`bignum::Uint`) is read in the sibling checkout, which is the very
+    // source this crate is built from.
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut p = root.join("src").join(file);
+    if !p.is_file() {
+        p = root.join("../cryptokit/src").join(file);
+    }
     strip_comments(&std::fs::read_to_string(p).unwrap())
 }
 
@@ -3271,12 +3058,12 @@ fn every_type_that_owns_key_material_is_wiped_on_drop() {
 /// The structural check can fail: a `Drop` that does not wipe is not accepted.
 #[test]
 fn the_drop_check_rejects_a_drop_that_does_not_wipe() {
-    // `Core256` wipes; `Probe`'s own Drop does not exist in any file; both must be told apart.
-    assert!(has_wiping_drop("sha2.rs", "Core256"));
-    assert!(!has_wiping_drop("sha2.rs", "NoSuchType"));
+    // `resume::Secret` wipes; `NoSuchType` exists in no file; `MemoryPskStore` has no `Drop` of its own.
+    assert!(has_wiping_drop("resume.rs", "Secret"));
+    assert!(!has_wiping_drop("resume.rs", "NoSuchType"));
     assert!(
-        !has_wiping_drop("hmac.rs", "Hmac"),
-        "Hmac has no Drop of its own"
+        !has_wiping_drop("resume.rs", "MemoryPskStore"),
+        "MemoryPskStore has no Drop of its own"
     );
 }
 
@@ -3375,7 +3162,7 @@ impl Signer for P256Signer {
         let sk = tlskit::p256::SecretKey::from_bytes(&tls12_support::ECDSA256_SECRET)?;
         let digest = Sha256::digest(content);
         let raw = tlskit::ecdsa::p256::sign_deterministic(&sk, digest.as_bytes(), &HmacP256)?;
-        tlskit::ecdsa::p256::encode_der(&raw)
+        Ok(tlskit::ecdsa::p256::encode_der(&raw)?)
     }
 }
 
@@ -3807,7 +3594,7 @@ fn tls13_server_and_resumption(cov: &mut Coverage) {
 /// The signers print no key, and a signing error is a fixed string.
 /// ML-DSA: the private key, the seed, an error from a refused operation, and the public key (public, so only its
 /// `Debug` is looked at for the private octets).
-fn mldsa_keys(cov: &mut Coverage) {
+fn mldsa_keys(_cov: &mut Coverage) {
     use tlskit::mldsa::{MlDsaKey, ParameterSet};
     for set in [
         ParameterSet::MlDsa44,
@@ -3831,8 +3618,6 @@ fn mldsa_keys(cov: &mut Coverage) {
             &marks,
         );
         assert_debug_clean("mldsa::PublicKey", key.public_key(), &marks);
-        cov.hit("mldsa.rs", "MlDsaKey");
-        cov.hit("mldsa.rs", "PublicKey");
         // A signature is public, but the errors of a refused sign, verify or import carry no input.
         let e = key.sign_deterministic(b"m", &[0u8; 256]).unwrap_err();
         assert_error_clean("mldsa context too long", &e, &marks);

@@ -82,7 +82,7 @@ impl Signer for DemoSigner {
     fn sign(&mut self, content: &[u8]) -> tlskit::Result<Vec<u8>> {
         let digest = Sha256::digest(content);
         let sig = ecdsa::p256::sign_with_nonce(&self.0, digest.as_bytes(), &[0x33; 32])?;
-        ecdsa::p256::encode_der(&sig)
+        Ok(ecdsa::p256::encode_der(&sig)?)
     }
 }
 
@@ -286,7 +286,7 @@ impl Signer for DemoSigner {
     fn sign(&mut self, _scheme: SignatureScheme, content: &[u8]) -> tlskit::Result<Vec<u8>> {
         let digest = Sha256::digest(content);
         let sig = ecdsa::p256::sign_with_nonce(&self.key, digest.as_bytes(), &[0x33; 32])?;
-        ecdsa::p256::encode_der(&sig)
+        Ok(ecdsa::p256::encode_der(&sig)?)
     }
 }
 

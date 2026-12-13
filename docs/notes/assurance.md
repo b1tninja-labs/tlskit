@@ -34,8 +34,9 @@ may be the toolchain, not the crate: rerun with an earlier nightly before conclu
 
 ### `assurance-mutation.yml` (weekly, Sunday)
 
-`cargo mutants --file src/<module>.rs --timeout 300 --no-shuffle -j 2`, one matrix job per module: `gcm`, `chacha`,
-`hmac`, `hkdf`, `x25519`, `p256`, `p384`, `weier`, `ecdsa`, `rsa`, `bignum`, `ct`. Each mutant is a small change to the
+`cargo mutants --file src/<module>.rs --timeout 300 --no-shuffle -j 2`, one matrix job per module: `cbc` (the TLS 1.2
+padding) and `hkdf` (the TLS labels). The primitives moved to `cryptokit` on 2026-12-12, which has no mutation
+workflow yet. Each mutant is a small change to the
 code (an operator flipped, a body replaced); the whole test suite runs against it, and a mutant that the suite does not
 fail is a "survivor". Survivors are listed in the job summary (nothing is uploaded).
 

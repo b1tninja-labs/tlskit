@@ -213,7 +213,7 @@ fn acvp_sigver_accepts_and_refuses_as_expected() {
             let pk = t.hex("pk");
             let sig = t.hex("signature");
             let got = match PublicKey::from_bytes(&pk) {
-                Err(_) => Err(Error::Invalid("pk")),
+                Err(_) => Err(cryptokit::Error::Invalid("pk")),
                 Ok(public) => {
                     if interface == "external" {
                         let (msg, ctx) = (t.hex("message"), t.hex("context"));
@@ -478,7 +478,7 @@ fn sign_and_verify_round_trip_deterministic_and_hedged() {
         assert_eq!(det, k.sign_deterministic(b"hello", b"ctx").unwrap());
         // Hedged: the randomness enters, so a different rnd gives a different signature; both verify.
         let mut counter = 0u8;
-        let mut rng = |out: &mut [u8]| -> tlskit::Result<()> {
+        let mut rng = |out: &mut [u8]| -> cryptokit::Result<()> {
             counter += 1;
             out.fill(counter);
             Ok(())
@@ -496,18 +496,18 @@ fn sign_and_verify_round_trip_deterministic_and_hedged() {
 
 #[test]
 fn a_failing_random_source_is_an_error_and_no_key_or_signature() {
-    let mut bad = |_: &mut [u8]| -> tlskit::Result<()> { Err(Error::Invalid("rng")) };
+    let mut bad = |_: &mut [u8]| -> cryptokit::Result<()> { Err(cryptokit::Error::Invalid("rng")) };
     assert_eq!(
         MlDsaKey::generate(ParameterSet::MlDsa44, &mut bad).unwrap_err(),
-        Error::Invalid("rng")
+        cryptokit::Error::Invalid("rng")
     );
     let k = key(ParameterSet::MlDsa44);
     assert_eq!(
         k.sign(b"m", b"", &mut bad).unwrap_err(),
-        Error::Invalid("rng")
+        cryptokit::Error::Invalid("rng")
     );
     // generate draws exactly the 32 octets of the seed and gives the key of from_seed.
-    let mut fill = |out: &mut [u8]| -> tlskit::Result<()> {
+    let mut fill = |out: &mut [u8]| -> cryptokit::Result<()> {
         assert_eq!(out.len(), 32);
         out.fill(0x5a);
         Ok(())
@@ -530,11 +530,11 @@ fn the_context_is_at_most_255_octets_and_is_part_of_the_signature() {
         public.verify(b"m", &ctx255, &sig).unwrap();
         assert_eq!(
             k.sign_deterministic(b"m", &ctx256).unwrap_err(),
-            Error::TooLong("ML-DSA context string")
+            cryptokit::Error::TooLong("ML-DSA context string")
         );
         assert_eq!(
             public.verify(b"m", &ctx256, &sig).unwrap_err(),
-            Error::TooLong("ML-DSA context string")
+            cryptokit::Error::TooLong("ML-DSA context string")
         );
         assert!(
             k.sign_prehash(b"m", &ctx256, PreHash::Sha512, &[0; 32])
@@ -592,13 +592,13 @@ fn every_modified_signature_octet_group_is_refused() {
         // Wrong lengths, including one octet short and long (section 3.6.2).
         assert_eq!(
             public.verify(b"tamper", b"", &sig[1..]).unwrap_err(),
-            Error::Invalid("ML-DSA signature length")
+            cryptokit::Error::Invalid("ML-DSA signature length")
         );
         let mut long = sig.clone();
         long.push(0);
         assert_eq!(
             public.verify(b"tamper", b"", &long).unwrap_err(),
-            Error::Invalid("ML-DSA signature length")
+            cryptokit::Error::Invalid("ML-DSA signature length")
         );
         assert!(public.verify(b"tamper", b"", &[]).is_err());
         assert!(public.verify(b"tampeR", b"", &sig).is_err());
@@ -625,7 +625,7 @@ fn public_keys_of_the_wrong_length_are_refused() {
     ] {
         assert_eq!(
             PublicKey::from_bytes(bad).unwrap_err(),
-            Error::Invalid("ML-DSA public key length")
+            cryptokit::Error::Invalid("ML-DSA public key length")
         );
         assert!(verify(bad, b"m", b"", &sig).is_err());
     }
@@ -734,11 +734,11 @@ fn the_rejection_loop_has_a_bound_that_returns_an_error() {
     let m = found.expect("a message that needs more than one attempt");
     assert_eq!(
         k.sign_internal_bounded(&m, &[0; 32], 1).unwrap_err(),
-        Error::Invalid("ML-DSA signing attempt bound")
+        cryptokit::Error::Invalid("ML-DSA signing attempt bound")
     );
     assert_eq!(
         k.sign_internal_bounded(&m, &[0; 32], 0).unwrap_err(),
-        Error::Invalid("ML-DSA signing attempt bound")
+        cryptokit::Error::Invalid("ML-DSA signing attempt bound")
     );
     let sig = k.sign_internal(&m, &[0; 32]).unwrap();
     assert_eq!(
@@ -1184,7 +1184,10 @@ fn the_constant_time_evidence_and_its_review_rows_exist() {
             .unwrap()
             .replace('\r', "")
     };
-    let src = read("src/mldsa.rs");
+    // The primitive, its unit tests, its review rows and its leak row are cryptokit's (the sibling checkout this crate
+    // is built from); the timing run stays here.
+    let prim = |p: &str| read(&format!("../cryptokit/{p}"));
+    let src = prim("src/mldsa.rs");
     for name in [
         "every_attempt_of_the_signing_loop_performs_the_same_operations_for_every_secret",
         "the_recorder_sees_data_dependent_work_when_there_is_some",
@@ -1213,7 +1216,7 @@ fn the_constant_time_evidence_and_its_review_rows_exist() {
         "an early exit between the norm checks"
     );
     assert_eq!(attempt[first..last].matches("norm_max(").count(), 3);
-    let flow = read("docs/notes/secret-flow.md");
+    let flow = prim("docs/notes/secret-flow.md");
     assert!(flow.contains("## ML-DSA"), "the review section is gone");
     assert!(
         flow.contains("| `src/mldsa.rs` | secret |"),
@@ -1222,7 +1225,7 @@ fn the_constant_time_evidence_and_its_review_rows_exist() {
     let ct = read("tests/constant_time.rs");
     assert!(ct.contains("fn measure_mldsa_sign_attempt_key_message_and_rnd_classes()"));
     assert!(read("docs/notes/constant-time.md").contains("## ML-DSA"));
-    let noleak = read("tests/noleak.rs");
+    let noleak = prim("tests/noleak.rs");
     assert!(noleak.contains(
         "\"mldsa.rs\",
         \"MlDsaKey\",

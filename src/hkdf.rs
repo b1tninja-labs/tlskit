@@ -4,54 +4,17 @@
 //! RFC 8446, where the same text is section 7.1). DTLS 1.3 uses the same construction with the label
 //! prefix `dtls13` (RFC 9147, section 5.9); both prefixes are provided.
 
-use crate::ct;
 use crate::error::Error;
-use crate::hash::{Digest, Hash, MAX_OUTPUT_LEN};
+use crate::hash::{Digest, Hash};
 use crate::hmac::Hmac;
+
+pub use cryptokit::hkdf::{expand, extract};
 
 /// The `HkdfLabel` prefix for TLS 1.3 (RFC 9846, section 7.1): `tls13` and a trailing space.
 pub const TLS13_PREFIX: &[u8] = b"tls13 ";
 
 /// The `HkdfLabel` prefix for DTLS 1.3 (RFC 9147, section 5.9): `dtls13`, with no trailing space.
 pub const DTLS13_PREFIX: &[u8] = b"dtls13";
-
-/// HKDF-Extract (RFC 5869, section 2.2): `PRK = HMAC-Hash(salt, IKM)`.
-///
-/// An empty salt is the same as a salt of `Hash::OUTPUT_LEN` zero octets, because HMAC zero-pads
-/// its key; this is the behaviour RFC 5869 asks for when no salt is provided.
-#[must_use]
-pub fn extract<H: Hash>(salt: &[u8], ikm: &[u8]) -> Digest {
-    Hmac::<H>::mac(salt, ikm)
-}
-
-/// HKDF-Expand (RFC 5869, section 2.3): fill `okm` with output keying material.
-///
-/// # Errors
-///
-/// [`Error::Invalid`] when `prk` is shorter than the hash output, and [`Error::TooLong`] when `okm`
-/// is longer than 255 times the hash output.
-pub fn expand<H: Hash>(prk: &[u8], info: &[u8], okm: &mut [u8]) -> Result<(), Error> {
-    if prk.len() < H::OUTPUT_LEN {
-        return Err(Error::Invalid("HKDF PRK shorter than the hash output"));
-    }
-    if okm.len() > 255 * H::OUTPUT_LEN {
-        return Err(Error::TooLong("HKDF output exceeds 255 hash blocks"));
-    }
-    let keyed = Hmac::<H>::new(prk);
-    let mut prev: Option<Digest> = None;
-    for (counter, chunk) in (1u8..=255).zip(okm.chunks_mut(H::OUTPUT_LEN)) {
-        let mut m = keyed.clone();
-        if let Some(t) = &prev {
-            m.update(t.as_bytes());
-        }
-        m.update(info);
-        m.update(&[counter]);
-        let t = m.finalize();
-        chunk.copy_from_slice(&t.as_bytes()[..chunk.len()]);
-        prev = Some(t);
-    }
-    Ok(())
-}
 
 /// The largest encoded `HkdfLabel`: length (2), label length (1) and label (255), context length (1)
 /// and context (255).
@@ -72,6 +35,20 @@ pub fn expand_label_with_prefix<H: Hash>(
     context: &[u8],
     out: &mut [u8],
 ) -> Result<(), Error> {
+    let mut info = [0u8; MAX_INFO];
+    let len = hkdf_label(prefix, label, context, out.len(), &mut info)?;
+    expand::<H>(secret, &info[..len], out)?;
+    Ok(())
+}
+
+/// Encodes the `HkdfLabel` of RFC 9846 section 7.1 into `info` and returns its length.
+fn hkdf_label(
+    prefix: &[u8],
+    label: &[u8],
+    context: &[u8],
+    length: usize,
+    info: &mut [u8; MAX_INFO],
+) -> Result<usize, Error> {
     let full = prefix.len() + label.len();
     if full < 7 {
         return Err(Error::Invalid("HkdfLabel label shorter than 7 octets"));
@@ -79,11 +56,10 @@ pub fn expand_label_with_prefix<H: Hash>(
     let (Ok(full_len), Ok(ctx_len), Ok(out_len)) = (
         u8::try_from(full),
         u8::try_from(context.len()),
-        u16::try_from(out.len()),
+        u16::try_from(length),
     ) else {
         return Err(Error::TooLong("HkdfLabel field"));
     };
-    let mut info = [0u8; MAX_INFO];
     info[..2].copy_from_slice(&out_len.to_be_bytes());
     info[2] = full_len;
     let mut at = 3;
@@ -95,7 +71,7 @@ pub fn expand_label_with_prefix<H: Hash>(
     at += 1;
     info[at..at + context.len()].copy_from_slice(context);
     at += context.len();
-    expand::<H>(secret, &info[..at], out)
+    Ok(at)
 }
 
 /// `HKDF-Expand-Label` for TLS 1.3 (prefix `tls13 `).
@@ -123,12 +99,23 @@ pub fn derive_secret<H: Hash>(
     label: &[u8],
     transcript_hash: &[u8],
 ) -> Result<Digest, Error> {
-    let mut out = [0u8; MAX_OUTPUT_LEN];
-    let out = &mut out[..H::OUTPUT_LEN];
-    let r = expand_label::<H>(secret, label, transcript_hash, out);
-    let d = Digest::from_bytes(out);
-    ct::zeroize(out);
-    r.map(|()| d)
+    if secret.len() < H::OUTPUT_LEN {
+        return Err(Error::Invalid("HKDF PRK shorter than the hash output"));
+    }
+    let mut info = [0u8; MAX_INFO];
+    let len = hkdf_label(
+        TLS13_PREFIX,
+        label,
+        transcript_hash,
+        H::OUTPUT_LEN,
+        &mut info,
+    )?;
+    // The output is one hash block long, so it is HKDF-Expand's T(1) alone (RFC 5869 section 2.3), which the
+    // HMAC hands back as a `Digest`.
+    let mut t1 = Hmac::<H>::new(secret);
+    t1.update(&info[..len]);
+    t1.update(&[1]);
+    Ok(t1.finalize())
 }
 
 /// `Derive-Secret` hashing the concatenated handshake `messages` itself (use an empty slice for the

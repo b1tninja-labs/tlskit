@@ -19,6 +19,15 @@ These are defects of 0.1.0, fixed here.
 
 ### Breaking changes
 
+**The primitives are now `cryptokit`'s**, the first-party crate `tlskit` depends on. Every module path of 0.1.0 still
+resolves (`tlskit::aes`, `tlskit::hkdf::expand`, `tlskit::tls::Random` and the rest), but the error type does not:
+
+* The public functions of `aead`, `bignum`, `cbc`, `chacha`, `ecdsa`, `ffdhe`, `gcm`, `hkdf` (`extract`, `expand`),
+  `lms`, `p256`, `p384`, `p521`, `rsa`, `x25519` and `xmss`, and the `Aead` trait, return `cryptokit::Error`, not
+  `tlskit::Error`. `?` still converts it (`From<cryptokit::Error> for tlskit::Error`); code that names the type, such
+  as a `match` on the result, an `Aead` implementation or a callback's return type, has to change.
+* The closure `mldsa`'s signing takes for randomness returns `cryptokit::Result`.
+
 New public fields on structs that are not `non_exhaustive` (a struct literal that lists every field no longer compiles):
 
 | Crate | Struct | Fields |
