@@ -540,6 +540,7 @@ RFC 9973 beside certificates and DTLS 1.3 preset resumption (branch `cnsa-psk`, 
 - IANA TLS ExtensionType Values (`iana_lookup tls-extensiontype-values 33`, registry file updated 2026-11-30): 33, ClientHello and ServerHello, RFC 9973.
 - RFC 9846 section 4.3.11 paragraphs 8 to 11 (`rfc_read`), again.
 - `draft-becker-cnsa2-tls-profile-07` (Internet-Draft; **work in progress**, no IETF consensus): sections 7 to 10, 12 and 13 read again, first-hand by a web fetch of `https://www.ietf.org/archive/id/draft-becker-cnsa2-tls-profile-07.txt` and the datatracker page (`primarysource` holds no copy); -07 is still the latest revision.
+- 2026-12-12, second pass through `primarysource`: `draft-becker-cnsa2-tls-profile-07` sections 4 to 13 (`draft_read`; `draft_info`: active, latest revision; **work in progress**). Cite: A. Becker and M. J. Jenkins, "Commercial National Security Algorithm (CNSA) Suite 2.0 Profile for TLS 1.3", Work in Progress, Internet-Draft, draft-becker-cnsa2-tls-profile-07, 6 December 2026. The requirement table is in `docs/notes/tls-cnsa2.md`.
 - Not read: RFC 9257, RFC 9258 (importers are not built), NIST SP 800-90C.
 
 ## TLS 1.2 client authentication audit and `max_fragment_length` (branch `w18-tls12-auth`, 2026-12-13)
@@ -560,3 +561,26 @@ RFC 9853, no errata); RFC 9853 section 5 (current, no errata).
 DTLS 1.2 PMTU and new associations (branch `w18-dtls12`, 2026-12-13): RFC 6347 sections 4.1.1.1 (record size, `set_pmtu`, the back-off of paragraph 17) and 4.2.8 (the association table), `rfc_read`; `rfc_info`: PROPOSED STANDARD, state OBSOLETE, obsoleted by RFC 9147 (DTLS 1.3 only); `rfc_errata status=all`: nine reported, none verified, none on either section. The documents that update RFC 6347 were not re-read for this.
 
 Unprotected records after a DTLS 1.2 handshake (2026-12-13): RFC 6347 section 4.1 (paragraph 11 and section 4.1.2.7), section 4.2.4 (paragraph 27, `rfc_grep`) and section 4.2.7, `rfc_read`; RFC 5246 section 7.2 (obsolete, the text DTLS 1.2 builds on); RFC 9147 section 5.10 (current, DTLS 1.3 only: no rule for DTLS 1.2 taken from it).
+
+## Platform capabilities (ROADMAP M15; `docs/notes/platform.md`)
+
+Microsoft pages through `primarysource` (`msdocs`, retrieved 2026-12-13). The hash is the document's.
+
+| Ref | Used for | State |
+|---|---|---|
+| `msdocs:nf-wincrypt-certopensystemstorew` (sha256:b13605048c16606e) | the `ROOT` and `CA` system stores; "current user" only | read |
+| `msdocs:local-machine-and-current-user-certificate-stores` (sha256:c8e91942a9f49f5a) | current user stores inherit the machine's, except Personal | read |
+| `msdocs:nf-wincrypt-certopenstore` (sha256:676c7b10a78f5635) | the general way to open a store | first paragraphs read; the location flags are not |
+| `msdocs:certificate-trust` (sha256:6da2b5b1fe84dc69) | trusted and untrusted certificate trust lists | first section read |
+| `msdocs:automatic-root-certificates-update` (sha256:ba1f34362020de4b) | a missing root is added on demand | read; **historical** (Windows Server 2008 R2) |
+| `msdocs:ns-schannel-sch_credentials` (sha256:f4b4b083b3cfafb4) | `SCH_CRED_MANUAL_CRED_VALIDATION`, client only | the flag's entry read |
+
+Read from the vendor pages on 2026-12-12, not through `primarysource` (no `cite:` line, no hash):
+
+| Page | Used for | State |
+|---|---|---|
+| Microsoft Learn, `win32/api/wincrypt/nf-wincrypt-certenumcertificatesinstore` | enumeration frees the previous context | read; now also `msdocs:nf-wincrypt-certenumcertificatesinstore` |
+| Microsoft Learn, `win32/secauthn/creating-an-schannel-security-context` | the client and server token exchange | read |
+| Microsoft Learn, `win32/api/ncrypt/nf-ncrypt-ncryptsignhash` | signing with a key handle | read; now also `msdocs:nf-ncrypt-ncryptsignhash` |
+| Apple, `documentation/security/sectrustcopyanchorcertificates(_:)` | the macOS anchor certificates, macOS 10.3+ | read |
+| Unix trust store locations | the bundle paths | **unverified** here |

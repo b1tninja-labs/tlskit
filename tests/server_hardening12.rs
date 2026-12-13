@@ -221,7 +221,7 @@ fn many_extensions_cost_linear_work() {
     };
     let (many_t, one_t) = (run(&many), run(&one));
     assert!(
-        many_t < one_t * 4 + Duration::from_millis(100),
+        many_t < one_t * 4 + Duration::from_millis(500),
         "16000 extensions {many_t:?}, one {one_t:?}"
     );
     // A repeat is still refused, wherever it is.

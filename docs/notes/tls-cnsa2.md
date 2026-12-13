@@ -76,6 +76,38 @@ Decisions:
 
 `tests/rfc9973.rs` (the extension outside the presets), `tests/tls13_mldsa.rs`, `tests/cnsa2.rs` (with `tests/mldsa_support`), `tlskit-pki/tests/mldsa.rs`, `tlskit-cli/tests/cnsa2.rs`; mutation record `docs/notes/mutations-cnsa2.md`; the one-off OpenSSL 3.5.6 runs in `docs/notes/interop.md`. The ACVP and Wycheproof evidence for ML-DSA itself is `docs/notes/mldsa.md`.
 
+## Requirement by requirement (2026-12-12)
+
+A second pass over revision -07, read through `primarysource` (`draft_read`; `draft_info` on 2026-12-13: active, latest,
+expires 2027-06-09, work in progress). "Met" means the presets do it; the evidence is the named test or the code. No
+gap in the presets was found.
+
+| Section | Requirement, in short | State | Evidence |
+|---|---|---|---|
+| 4 | AES-256-GCM, SHA-384 for HKDF, ML-KEM-1024, ML-DSA-87 with the empty context, no HashML-DSA | met | `cnsa2::the_presets_interoperate_with_mutual_authentication`; `tls13_mldsa` |
+| 5 | When also serving peers outside the profile, list its algorithms first and use them when the peer can | met by configuration (no preset does it) | `cnsa2::a_configuration_that_lists_the_profile_first_prefers_it_and_still_reaches_others` |
+| 5 | When interoperation is not intended, fail if any aspect is missing | met | `cnsa2::the_preset_client_fails_against_any_weaker_server`; `cnsa2::the_preset_server_accepts_only_the_profile` |
+| 5 | FIPS 203 checks, `illegal_parameter`; other decapsulation failures, `internal_error` | met | `tls13_mlkem::the_server_runs_the_fips_203_modulus_check_on_the_encapsulation_key`; `tls13_kem::KemClient::agree` |
+| 6 | TLS 1.3 only; `supported_versions` lists 0x0304 | met | `cnsa2::the_preset_client_hello_offers_the_profile_and_nothing_else` |
+| 7.1, 7.2.1 | The client offers the suite and group first; the server selects them and accepts no other | met | the same test; `cnsa2::the_preset_server_accepts_only_the_profile` |
+| 7.2.2 | The ML-KEM-1024 key share is in the first ClientHello, first; the server answers it | met | the client hello test; a client that shares something else is moved by a HelloRetryRequest |
+| 8 | The client requires X.509 server authentication; client authentication is X.509 or resumption | met | `cnsa2::a_later_call_cannot_weaken_the_preset_server`; section 9 rows |
+| 8.1, 8.5 | `signature_algorithms` and `CertificateVerify` are ML-DSA-87 only | met | `cnsa2::the_preset_client_hello_offers_the_profile_and_nothing_else`; `cnsa2::the_preset_server_accepts_only_the_profile` |
+| 8.2 | `signature_algorithms_cert`, if sent, lists ML-DSA-87 first | met: a preset never sends it | the client hello test; `cnsa2::check_client_auth` holds the request to `mldsa87` alone |
+| 8.3 | The server's CertificateRequest lists ML-DSA-87 first | met | `cnsa2::check_client_auth` |
+| 8.4 | Certificates are ML-DSA-87 signed and follow the certificate profile; an unacceptable chain aborts | the caller's `Authenticator` | `src/cnsa2.rs` module documentation |
+| 8.4 | A requested client certificate is supplied; a server aborts an empty Certificate | met | `cnsa2::the_preset_client_answers_a_certificate_request_with_ml_dsa_87_or_not_at_all`; `cnsa2::the_dtls13_presets_fail_closed` |
+| 9 | External PSKs only beside certificates (RFC 9973), `psk_dhe_ke` with ML-KEM-1024, 256 bits | met | `cnsa2::an_external_psk_beside_certificates_rfc_9973` |
+| 9 | The PSK comes from an approved generator | the caller's | only the length is checked |
+| 10 | Resumption with `psk_dhe_ke` and the profile's group | met | `cnsa2::a_preset_session_resumes_with_ml_kem_1024`; `cnsa2::a_dtls13_preset_session_resumes` |
+| 11 | Certificate status by CRL distribution points or OCSP | the caller's certificates and `Authenticator` | `src/cnsa2.rs` module documentation |
+| 12 | No `early_data` | met | `cnsa2::the_preset_server_aborts_a_client_hello_with_early_data`; `cnsa2::the_preset_client_aborts_a_ticket_that_offers_early_data` |
+| 13 | DTLS 1.3 only, 0xfefc listed first, the same suite, group and scheme | met | `cnsa2::the_dtls13_presets_interoperate_and_offer_only_the_profile` |
+
+Open, for the owner: whether to offer a ready-made "CNSA preferred" configuration for the first section 5 case. It is
+not required; a caller can build it, and a preset that accepts other algorithms could be mistaken for a compliant one.
+Recommended: no preset, document the ordering.
+
 ## Not built or not verified
 
 * Any interoperation for RFC 9973 or the DTLS preset resumption: no implementation to hand has either (`docs/notes/interop.md`).

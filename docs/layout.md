@@ -78,6 +78,7 @@ kept in step with the directory:
 
 - `aead.md`: AES, CBC, GCM, ChaCha20-Poly1305 and the `Aead` trait (`aes`, `cbc`, `gcm`, `chacha`, `aead`).
 - `ci-affected.md`: how `.github/workflows/ci.yml` runs only the checks a change can affect, its fail-safes and the `ci-ok` aggregator (no module).
+- `platform.md`: the optional platform capabilities planned in ROADMAP M15 (system trust anchors, OS-held keys, CNG, Schannel), what was read about them and the open points (no module).
 - `assurance.md`: the scheduled mutation, coverage, Miri and release/timing workflows (`.github/workflows/assurance-*.yml`); no code.
 - `audit-aead.md`: the mutation audit of `aes`, `cbc`, `gcm`, `chacha` and `aead`, mutant to test (`tests/audit_aead.rs`).
 - `smallfixes.md`: the ALPN answer check in the TLS 1.2, DTLS 1.2 and legacy client engines (RW3-3), the TLS 1.2 `CertificateStatus` message (RFC 6066 section 8) in the client and server engines, the `probe` additions, mutations and the API changes (`tests/smallfixes.rs`).
