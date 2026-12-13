@@ -561,6 +561,30 @@ external audit and does not change D3: the server roles are still documented as 
 | [ok] | A TLS 1.3 server that finds handshake octets after a message that precedes a key change carries out nothing that was still pending (no HandshakeComplete, no tickets, no further flight) and sends `unexpected_message`. | RFC 9846 §5.1 | `server_hardening13::a_finished_followed_by_octets_in_its_record_completes_nothing`; `server_hardening13::a_client_hello_followed_by_octets_in_its_record_stops_the_flight` |
 | [ok] | The work of the TLS 1.3 server grows linearly with its input: many small records in one call, and ClientHellos (first and second) with thousands of extensions or key shares. | RFC 9846 §4.2.2, §4.3, §5 | `server_hardening13::many_small_records_in_one_input_cost_linear_time`; `server_hardening13::a_client_hello_with_thousands_of_extensions_costs_linear_time`; `server_hardening13::a_client_hello_with_thousands_of_key_shares_costs_linear_time`; `server_hardening13::a_second_client_hello_with_thousands_of_extensions_costs_linear_time` |
 
+### M15 Platform capabilities (optional)
+
+What the operating system can do for a caller who asks (owner, 2026-12-12): its certificate authorities, its key stores, its cryptography and its own TLS engine. The native, first-party code stays the default and needs none of this; a platform capability is a separate crate a consumer names (`docs/notes/platform.md`, decisions D24 to D26). Nothing in this milestone is built.
+
+Trust anchors:
+
+| Status | Obligation | Anchor | Test |
+|---|---|---|---|
+| [open] | Trust anchors of the operating system are loaded only when the caller asks for them by name: nothing reads a system store by default, the core `tlskit` gains no dependency and no platform code, and what is loaded is plain DER certificates that a path validator takes as anchors (`certpath::anchor::TrustAnchor::from_certificate`). The core validates no chain. | `docs/notes/platform.md` | `platform::system_anchors_are_loaded_only_when_asked_for` |
+| [open] | Loading the system anchors fails closed: a store that is missing, unreadable, empty or holds an entry that is not a certificate is an error the caller sees, never a smaller or empty trust set that reads as success. Depends on: system_anchors_are_loaded_only_when_asked_for. | `docs/notes/platform.md` | `platform::a_missing_or_empty_system_store_is_an_error` |
+| [open] | On Windows the anchors come from the `ROOT` system store, naming the store location: the caller says whether the current user's view or the local machine store is read. Depends on: a_missing_or_empty_system_store_is_an_error. | Microsoft Learn `CertOpenSystemStoreW`, `CertEnumCertificatesInStore`; `docs/notes/platform.md` | `platform::windows_anchors_come_from_the_named_root_store` |
+| [open] | A certificate the platform marks untrusted or restricts to other uses is never returned as a TLS server or client anchor: Windows carries an untrusted certificate trust list beside the trusted one, and reading the `ROOT` store alone does not apply it. Depends on: windows_anchors_come_from_the_named_root_store. | Microsoft Learn `certificate-trust`; `docs/notes/platform.md` | `platform::distrusted_certificates_are_never_anchors` |
+| [open] | On Linux and other Unix systems the anchors come from a PEM bundle or directory the caller names, or from a documented list of distribution defaults tried in order, and the result says which one was read. Depends on: a_missing_or_empty_system_store_is_an_error. | unverified: no standard names the locations; `docs/notes/platform.md` | `platform::unix_anchors_say_which_bundle_they_came_from` |
+| [open] | On macOS the anchors come from `SecTrustCopyAnchorCertificates` (macOS 10.3 and later), and user or administrator trust settings that distrust one are applied. Depends on: a_missing_or_empty_system_store_is_an_error. | Apple `SecTrustCopyAnchorCertificates`; `docs/notes/platform.md` | `platform::macos_anchors_apply_the_trust_settings` |
+
+Keys, cryptography and engines:
+
+| Status | Obligation | Anchor | Test |
+|---|---|---|---|
+| [open] | A private key the operating system holds signs the handshake without leaving it: a `Signer` over a Windows CNG key handle (`NCryptSignHash`), for client and server roles, through the existing trait and with no change to the core. | Microsoft Learn `NCryptSignHash`; `src/signer.rs`; `docs/notes/platform.md` | `platform::a_key_held_by_cng_signs_the_handshake` |
+| [open] | The cryptography behind the engines is a provider value the caller may replace: the native `cryptokit` implementation is the default with no configuration, a named backend does every operation it claims, and one it lacks is an error, never a silent fall back to native code. Depends on: `cryptokit`'s provider traits (its decision D9). | `cryptokit`'s backend sketch (in its repository); `docs/notes/platform.md` | `platform::a_named_backend_is_used_and_nothing_falls_back` |
+| [open] | A Schannel engine backend for Windows: a TLS client and server that the platform runs (`AcquireCredentialsHandle`, `InitializeSecurityContext`, `AcceptSecurityContext`), chosen explicitly, moving octets as the native engines do, with the caller still deciding trust. A feature Schannel does not offer is an error at configuration. | Microsoft Learn, "Creating an Schannel Security Context"; `docs/notes/platform.md` | `platform::the_schannel_backend_completes_a_handshake_both_ways` |
+| [open] | The native engines interoperate with the platform engine in both directions on Windows: native client with Schannel server and Schannel client with native server, over TLS 1.2 and, where the Windows build offers it, TLS 1.3. Depends on: the_schannel_backend_completes_a_handshake_both_ways. | `docs/notes/platform.md` | `platform::native_and_schannel_engines_interoperate` |
+
 ## Decisions
 
 **Decided (owner, 2026-12-04):**
@@ -664,6 +688,9 @@ external audit and does not change D3: the server roles are still documented as 
   the backlog rows in M12 and M-DTLS. D10 (strict record versions) stays a documented deviation until a compatible
   strict-but-conforming policy replaces it (RFC 9846 appendix E: plaintext versions MUST be ignored; protected record
   versions MAY be validated).
+- **D24, platform code is opt-in and native stays the default (owner, 2026-12-12).** Platform capabilities (system trust anchors, OS key stores, CNG, Schannel) are wanted as optional features, on the principle `cryptokit` follows for backends: flexibility in the engine, native first. An operating-system API adds no crate, so it is not a third-party dependency (recommendation; the owner may veto).
+- **D25, where the platform code and its `unsafe` live (open).** Invariant 6 allows `unsafe` only in `tlskit-io/src/os.rs`, and the foreign calls need it. Recommended: new members, `tlskit-trust` (system anchors) and `tlskit-schannel` (the engine backend), each with its `unsafe` confined to one module with a SAFETY argument per block, and hand-written declarations; a CNG crypto backend lives beside `cryptokit`. Adding a member and widening invariant 6 are the owner's decisions. Recommended order: system anchors, then CNG-held keys, then the Schannel engine.
+- **D26, what `tlskit-cli` does with system anchors (open).** Path validation is `certpath`'s, which depends on `tlskit`; a command-line `--system-roots` that validates a chain would need `certpath` in `tlskit-cli` or a command in `certpath`. Recommended: in `certpath`.
 
 ## Follow-ups
 

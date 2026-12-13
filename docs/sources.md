@@ -536,3 +536,26 @@ RFC 9973 beside certificates and DTLS 1.3 preset resumption (branch `cnsa-psk`, 
 - RFC 9846 section 4.3.11 paragraphs 8 to 11 (`rfc_read`), again.
 - `draft-becker-cnsa2-tls-profile-07` (Internet-Draft; **work in progress**, no IETF consensus): sections 7 to 10, 12 and 13 read again, first-hand by a web fetch of `https://www.ietf.org/archive/id/draft-becker-cnsa2-tls-profile-07.txt` and the datatracker page (`primarysource` holds no copy); -07 is still the latest revision.
 - Not read: RFC 9257, RFC 9258 (importers are not built), NIST SP 800-90C.
+
+## Platform capabilities (ROADMAP M15; `docs/notes/platform.md`)
+
+Microsoft pages through `primarysource` (`msdocs`, retrieved 2026-12-13). The hash is the document's.
+
+| Ref | Used for | State |
+|---|---|---|
+| `msdocs:nf-wincrypt-certopensystemstorew` (sha256:b13605048c16606e) | the `ROOT` and `CA` system stores; "current user" only | read |
+| `msdocs:local-machine-and-current-user-certificate-stores` (sha256:c8e91942a9f49f5a) | current user stores inherit the machine's, except Personal | read |
+| `msdocs:nf-wincrypt-certopenstore` (sha256:676c7b10a78f5635) | the general way to open a store | first paragraphs read; the location flags are not |
+| `msdocs:certificate-trust` (sha256:6da2b5b1fe84dc69) | trusted and untrusted certificate trust lists | first section read |
+| `msdocs:automatic-root-certificates-update` (sha256:ba1f34362020de4b) | a missing root is added on demand | read; **historical** (Windows Server 2008 R2) |
+| `msdocs:ns-schannel-sch_credentials` (sha256:f4b4b083b3cfafb4) | `SCH_CRED_MANUAL_CRED_VALIDATION`, client only | the flag's entry read |
+
+Read from the vendor pages on 2026-12-12, not through `primarysource` (no `cite:` line, no hash):
+
+| Page | Used for | State |
+|---|---|---|
+| Microsoft Learn, `win32/api/wincrypt/nf-wincrypt-certenumcertificatesinstore` | enumeration frees the previous context | read; now also `msdocs:nf-wincrypt-certenumcertificatesinstore` |
+| Microsoft Learn, `win32/secauthn/creating-an-schannel-security-context` | the client and server token exchange | read |
+| Microsoft Learn, `win32/api/ncrypt/nf-ncrypt-ncryptsignhash` | signing with a key handle | read; now also `msdocs:nf-ncrypt-ncryptsignhash` |
+| Apple, `documentation/security/sectrustcopyanchorcertificates(_:)` | the macOS anchor certificates, macOS 10.3+ | read |
+| Unix trust store locations | the bundle paths | **unverified** here |
