@@ -49,7 +49,9 @@
 //! arrives (section 4.2.4), the latter at most once per [`dtls_timer::Config::dup_min_interval_ms`]. Flight 4 is the
 //! last flight: after the handshake is complete it is held for [`dtls_timer::Config::hold_ms`], and a repeat of the
 //! client's flight 3 (its `Finished` did not reach us, or ours did not reach it) still answers it. The old epoch is
-//! kept for that period on both sides and then retired. Records of epoch 1 that arrive before the client's
+//! kept for that period on both sides and then retired. From the moment the client's `Finished` verifies, an alert of
+//! epoch 0 is dropped: an unprotected record can no longer end the association (RFC 6347 sections 4.1 paragraph 11 and
+//! 4.1.2.7). Records of epoch 1 that arrive before the client's
 //! `ChangeCipherSpec` are held (a few datagrams) and read once it has been processed, and a `ChangeCipherSpec` that
 //! arrives before the `ClientKeyExchange` is remembered until that message has been processed.
 
@@ -189,6 +191,8 @@ pub struct Server {
     pmtu: usize,
     timer: Retransmitter,
     phase: Phase,
+    /// The client's `Finished` has verified; stays set when the association ends.
+    finished: bool,
     /// The scratch buffer for a fragmented `ClientHello` before the cookie is valid, with its `message_seq`.
     hello_buffer: Option<(u16, Reassembler)>,
     /// The client's messages after its `ClientHello`, numbered from 0 here (see `base`).
@@ -252,6 +256,7 @@ impl Server {
             pmtu: config.pmtu,
             timer: Retransmitter::new(Role::Server, config.timer),
             phase: Phase::Listen,
+            finished: false,
             hello_buffer: None,
             reassembly: Reassembler::new(config.reassembly)?,
             hello_seq: 0,
@@ -857,6 +862,12 @@ impl Server {
     }
 
     fn on_alert(&mut self, now_ms: u64, record: &DtlsReceived) -> Result<()> {
+        // Once the client's Finished has verified, its alerts are protected: a plaintext one may be anyone's. (The
+        // other unprotected records cannot end or change the association: at most a repeated handshake record has the
+        // held last flight sent again.)
+        if self.finished && record.epoch == 0 {
+            return Ok(());
+        }
         let [level, _] = *record.data.as_slice() else {
             return Ok(()); // malformed: discarded
         };
@@ -911,6 +922,7 @@ impl Server {
                 }
                 Output::Established => {
                     self.phase = Phase::Established;
+                    self.finished = true;
                     self.events.push_back(Event::HandshakeComplete);
                     self.future.clear();
                     // Epoch 0 stays in both directions, and the flight stays held, for a repeat of the client's
