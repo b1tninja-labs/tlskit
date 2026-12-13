@@ -539,15 +539,23 @@ RFC 9973 beside certificates and DTLS 1.3 preset resumption (branch `cnsa-psk`, 
 
 ## Platform capabilities (ROADMAP M15; `docs/notes/platform.md`)
 
-Read from the vendor pages on 2026-12-12, **not through `primarysource`** (its `msdocs` collection had no such pages).
-No `cite:` line and no hash; a row's implementer re-reads through `primarysource` before relying on a detail.
+Microsoft pages through `primarysource` (`msdocs`, retrieved 2026-12-13). The hash is the document's.
+
+| Ref | Used for | State |
+|---|---|---|
+| `msdocs:nf-wincrypt-certopensystemstorew` (sha256:b13605048c16606e) | the `ROOT` and `CA` system stores; "current user" only | read |
+| `msdocs:local-machine-and-current-user-certificate-stores` (sha256:c8e91942a9f49f5a) | current user stores inherit the machine's, except Personal | read |
+| `msdocs:nf-wincrypt-certopenstore` (sha256:676c7b10a78f5635) | the general way to open a store | first paragraphs read; the location flags are not |
+| `msdocs:certificate-trust` (sha256:6da2b5b1fe84dc69) | trusted and untrusted certificate trust lists | first section read |
+| `msdocs:automatic-root-certificates-update` (sha256:ba1f34362020de4b) | a missing root is added on demand | read; **historical** (Windows Server 2008 R2) |
+| `msdocs:ns-schannel-sch_credentials` (sha256:f4b4b083b3cfafb4) | `SCH_CRED_MANUAL_CRED_VALIDATION`, client only | the flag's entry read |
+
+Read from the vendor pages on 2026-12-12, not through `primarysource` (no `cite:` line, no hash):
 
 | Page | Used for | State |
 |---|---|---|
-| Microsoft Learn, `win32/api/wincrypt/nf-wincrypt-certopensystemstorew` | the `ROOT` and `CA` system stores; current-user only | read |
-| Microsoft Learn, `win32/api/wincrypt/nf-wincrypt-certenumcertificatesinstore` | enumeration frees the previous context | read |
-| Microsoft Learn, `windows-server/identity/ad-cs/certificate-trust` | trusted and untrusted certificate trust lists, updated automatically | read; does not say the local store is complete |
+| Microsoft Learn, `win32/api/wincrypt/nf-wincrypt-certenumcertificatesinstore` | enumeration frees the previous context | read; now also `msdocs:nf-wincrypt-certenumcertificatesinstore` |
 | Microsoft Learn, `win32/secauthn/creating-an-schannel-security-context` | the client and server token exchange | read |
-| Microsoft Learn, `win32/api/ncrypt/nf-ncrypt-ncryptsignhash` | signing with a key handle | read |
+| Microsoft Learn, `win32/api/ncrypt/nf-ncrypt-ncryptsignhash` | signing with a key handle | read; now also `msdocs:nf-ncrypt-ncryptsignhash` |
 | Apple, `documentation/security/sectrustcopyanchorcertificates(_:)` | the macOS anchor certificates, macOS 10.3+ | read |
-| Unix trust store locations | the bundle paths | **unverified**, nothing read |
+| Unix trust store locations | the bundle paths | **unverified** here |
