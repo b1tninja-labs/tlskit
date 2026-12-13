@@ -29,10 +29,35 @@
 //! Secure renegotiation (RFC 5746) is signalled with the SCSV; a server that answers the extension must answer the
 //! empty value.
 //!
+//! # Resumption
+//!
+//! Off unless the caller asks with [`Client::new_resuming`] (or [`Client::continue_resuming`]): resumption by session
+//! id only (RFC 2246 section 7.3; RFC 5077 tickets are not offered). A [`Session`] is offered to the server name it was
+//! made for, within the offered version range and suite list, until the [`Policy12`] age limit; a server that echoes
+//! the id resumes, and must then answer the session's version and suite. The extended master secret rules are RFC 7627
+//! section 5.3: a session without it is offered only with [`Policy12::allow_legacy_without_ems`] (and then the hello
+//! omits the extension), and a resumed `ServerHello` that changes the extension's presence is refused. After a fatal
+//! failure the session is removed from the store ([`Client::update_store`]; RFC 4346 section 7.2.2); TLS 1.0 also
+//! drops it when the transport ends without `close_notify` (RFC 2246 section 7.2.1).
+//!
+//! # Client certificates
+//!
+//! A `CertificateRequest` is answered from [`Client::set_client_credentials`]: the first credential that fits the
+//! requested authorities and whose signer offers the scheme of a requested certificate type
+//! (`sigverify::LEGACY_RSA_MD5_SHA1` for `rsa_sign`, `sigverify::ECDSA_SHA1` for `ecdsa_sign`; these versions send no
+//! algorithm field). The signer is given every handshake message up to the `CertificateVerify` and hashes them as the
+//! scheme says (`MD5 || SHA-1` in a block of type 1 without a `DigestInfo`, or SHA-1 for ECDSA). The ready-made
+//! signers of `signer` never produce SHA-1, so the caller supplies one. With no credential that fits,
+//! [`Config::certificate_request`] decides (default: an empty `Certificate`).
+//!
+//! # Exporters
+//!
+//! [`Client::export_keying_material`] is RFC 5705 over the MD5 + SHA-1 PRF, refused without the extended master secret
+//! (RFC 7627 section 5.4) unless [`Client::export_keying_material_without_ems`] is used.
+//!
 //! # Not built
 //!
-//! Resumption, client certificates (a `CertificateRequest` is answered with an empty `Certificate`), renegotiation (a
-//! `HelloRequest` is refused with `no_renegotiation` by policy), 3DES (optional, not built: DES-EDE3 is not a
+//! Renegotiation (a `HelloRequest` is refused with `no_renegotiation` by policy), session tickets, 3DES (optional, not built: DES-EDE3 is not a
 //! first-party primitive here), compression, the SSL 2.0 compatible hello, and every automatic fallback: this client
 //! never retries with a lower version by itself, so RFC 7507's SCSV (obsoleted by RFC 8996) is sent only when the
 //! caller that retries sets [`Config::fallback_scsv`].
@@ -49,13 +74,18 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::auth::{Authenticator, ProtocolVersion, ServerAuth, SignatureScheme, Verdict};
+use crate::auth::{
+    Authenticator, CertificateRequestPolicy, ClientCredential, ProtocolVersion, ServerAuth,
+    SignatureScheme, Verdict, select_credential,
+};
 use crate::error::{Alert, Error, Result};
+use crate::exporter::Tls10Exporter;
 use crate::hash::Hash;
 use crate::md5::Md5;
 use crate::prf::prf_parts;
 use crate::record::{ContentType, HandshakeBuffer, Received};
 use crate::record_tls10::{IvMode, LegacyKeys, LegacyReceiver, LegacySender};
+use crate::resume::{Policy12, Session12, SessionStore};
 use crate::rsa::RsaPublicKey;
 use crate::sha1::Sha1;
 use crate::sigverify::{ECDSA_SHA1, LEGACY_RSA_MD5_SHA1};
@@ -188,6 +218,9 @@ pub struct Config {
     /// version after a failed attempt at a higher one). The caller that retries sets it; this client keeps no record
     /// of earlier attempts. Default `false`.
     pub fallback_scsv: bool,
+    /// What to do with a `CertificateRequest` when no credential of [`Client::set_client_credentials`] fits it. Default:
+    /// answer with an empty `Certificate`.
+    pub certificate_request: CertificateRequestPolicy,
 }
 
 impl Config {
@@ -210,6 +243,7 @@ impl Config {
             require_extended_master_secret: false,
             offered_tls12_or_later: false,
             fallback_scsv: false,
+            certificate_request: CertificateRequestPolicy::SendEmptyCertificate,
         }
     }
 
@@ -374,6 +408,109 @@ impl Drop for Secret {
     }
 }
 
+// ---- resumption ------------------------------------------------------------------------------------------------------
+
+/// A cached TLS 1.0 or 1.1 session: the version it was made with and what a resumption needs (the id, the master
+/// secret, the suite, whether the extended master secret was used, the server name and the creation time; no ticket).
+/// The secret is wiped on drop and `Debug` redacts it.
+#[derive(Clone, Debug)]
+pub struct Session {
+    /// The version of the original handshake; a resumption must be at the same one.
+    pub version: LegacyVersion,
+    /// The session state, in the shape of the TLS 1.2 record.
+    pub state: Session12,
+}
+
+/// What the caller supplies to resume: the cached session, the policy and the clock. Without it
+/// ([`Client::new`]) nothing is offered and nothing is kept.
+#[derive(Debug)]
+pub struct Resume {
+    policy: Policy12,
+    now_ms: u64,
+    session: Option<Session>,
+}
+
+impl Resume {
+    /// No cached session yet: a full handshake whose session [`Client::update_store`] can keep. `now_ms` is the
+    /// caller's clock.
+    #[must_use]
+    pub const fn new(policy: Policy12, now_ms: u64) -> Self {
+        Self {
+            policy,
+            now_ms,
+            session: None,
+        }
+    }
+
+    /// Offers `session`, when it fits the connection (see the module documentation).
+    #[must_use]
+    pub fn with_session(mut self, session: Session) -> Self {
+        self.session = Some(session);
+        self
+    }
+
+    /// Looks `server_name` up in `store` at `now_ms`.
+    #[must_use]
+    pub fn from_store(
+        store: &mut dyn SessionStore,
+        server_name: &str,
+        policy: Policy12,
+        now_ms: u64,
+    ) -> Self {
+        let mut r = Self::new(policy, now_ms);
+        r.session = store.get_legacy(server_name, now_ms);
+        r
+    }
+}
+
+/// Whether `s` may be offered by a connection configured as `cfg` at `now_ms`.
+pub(crate) fn may_offer(cfg: &Config, s: &Session, policy: Policy12, now_ms: u64) -> bool {
+    let st = &s.state;
+    cfg.server_name
+        .as_deref()
+        .is_some_and(|n| n.eq_ignore_ascii_case(&st.server_name))
+        && s.version >= cfg.min_version
+        && s.version <= cfg.max_version
+        && cfg.cipher_suites.contains(&CipherSuite(st.suite))
+        && !st.session_id.is_empty()
+        && st.session_id.len() <= 32
+        && st.offer(now_ms, &policy).is_some()
+        && (st.extended_main_secret || !cfg.require_extended_master_secret)
+}
+
+/// The engine's resumption state.
+struct ResumeState {
+    policy: Policy12,
+    now_ms: u64,
+    /// The session offered and not yet accepted or declined.
+    offered: Option<Session>,
+    /// The `session_id` of a full handshake's `ServerHello`.
+    server_session_id: Vec<u8>,
+    /// The session this connection established or resumed, once the handshake completed.
+    current: Option<Session>,
+    /// `current` is new and the store has not had it yet.
+    unsaved: bool,
+    /// The name and id of the session this connection used or made.
+    used: Option<(String, Vec<u8>)>,
+    /// Set by a failure: the session to forget.
+    remove: Option<(String, Vec<u8>)>,
+}
+
+impl ResumeState {
+    fn new(resume: Resume) -> Self {
+        Self {
+            policy: resume.policy,
+            now_ms: resume.now_ms,
+            offered: resume.session,
+            server_session_id: Vec::new(),
+            current: None,
+            unsaved: false,
+            used: None,
+            remove: None,
+        }
+    }
+}
+
 // ---- events ---------------------------------------------------------------------------------------------------------
 
 /// What a [`Client`] reports to the caller.
@@ -508,7 +645,13 @@ pub struct Client<A: Authenticator> {
     share: Option<ServerShare>,
     kex_group: Option<NamedGroup>,
     server_scheme: Option<SignatureScheme>,
-    cert_requested: bool,
+    request: Option<m10::CertificateRequest>,
+    credentials: Vec<ClientCredential>,
+    client_scheme: Option<SignatureScheme>,
+    resume: Option<Box<ResumeState>>,
+    resumed: bool,
+    /// The write keys of a resumed handshake, installed after the server's `Finished`.
+    pending_write: Option<LegacyKeys>,
     master: Secret,
     read_keys: Option<LegacyKeys>,
     expected_server_finished: Vec<u8>,
@@ -541,27 +684,67 @@ impl<A: Authenticator> Client<A> {
     /// [`Error::Invalid`] for an unknown suite, an RSA key transport suite without
     /// [`Config::allow_rsa_key_transport`], an unsupported group, an empty suite list, a minimum above the
     /// maximum or an unusable host name.
-    pub fn new(config: Config, mut rng: Box<dyn Random + Send>, auth: A) -> Result<Self> {
+    pub fn new(config: Config, rng: Box<dyn Random + Send>, auth: A) -> Result<Self> {
+        Self::build(config, rng, auth, None)
+    }
+
+    /// As [`Client::new`] with resumption: the `ClientHello` carries the session of `resume` when it fits (see the
+    /// module documentation), and the session of the handshake can be kept with [`Client::update_store`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Client::new`]; [`Error::Invalid`] for [`Config::fallback_scsv`] with a session to offer (RFC 7507
+    /// section 4).
+    pub fn new_resuming(
+        config: Config,
+        rng: Box<dyn Random + Send>,
+        auth: A,
+        resume: Resume,
+    ) -> Result<Self> {
+        Self::build(config, rng, auth, Some(resume))
+    }
+
+    fn build(
+        config: Config,
+        mut rng: Box<dyn Random + Send>,
+        auth: A,
+        mut resume: Option<Resume>,
+    ) -> Result<Self> {
         let any_ecdhe = config.validate()?;
+        if let Some(r) = resume.as_mut() {
+            r.session = r
+                .session
+                .take()
+                .filter(|s| may_offer(&config, s, r.policy, r.now_ms));
+        }
+        let offer = resume.as_ref().and_then(|r| r.session.as_ref());
+        if offer.is_some() && config.fallback_scsv {
+            return Err(Error::Invalid("TLS_FALLBACK_SCSV with a resumption"));
+        }
+        let session_id = offer.map_or_else(Vec::new, |s| s.state.session_id.clone());
+        let extended_master_secret = offer.is_none_or(|s| s.state.extended_main_secret);
         let mut random = [0u8; 32];
         rng.fill(&mut random);
         let version = config.max_version.wire();
         let hello = m10::encode_client_hello(&HelloParams {
             version,
             random: &random,
-            session_id: &[],
+            session_id: &session_id,
             suites: &config.cipher_suites,
             server_name: config.server_name.as_deref(),
             groups: &config.groups,
             any_ecdhe,
             fallback_scsv: config.fallback_scsv,
+            extended_master_secret,
         })?;
         let offered = Offered {
-            extended_master_secret: true,
+            extended_master_secret,
             extensions: Vec::new(),
             alpn: None,
         };
         let mut c = Self::start(config, offered, rng, auth, random, hello.clone(), any_ecdhe);
+        c.hello_session_id = session_id;
+        c.resume = resume.map(|r| Box::new(ResumeState::new(r)));
         c.write_record(ContentType::Handshake, &hello)?;
         c.end_flight();
         Ok(c)
@@ -606,6 +789,31 @@ impl<A: Authenticator> Client<A> {
         Ok(c)
     }
 
+    /// As [`Client::continue_after_client_hello`] for a hello that may offer the session of `resume`: it counts as
+    /// offered only when the hello carries its id (and `extended_master_secret`, if the session used it).
+    ///
+    /// # Errors
+    ///
+    /// As [`Client::continue_after_client_hello`].
+    pub fn continue_resuming(
+        config: Config,
+        offered: Offered,
+        rng: Box<dyn Random + Send>,
+        auth: A,
+        client_hello: &[u8],
+        mut resume: Resume,
+    ) -> Result<Self> {
+        let sent_ems = offered.extended_master_secret;
+        let mut c = Self::continue_after_client_hello(config, offered, rng, auth, client_hello)?;
+        resume.session = resume.session.filter(|s| {
+            s.state.session_id == c.hello_session_id
+                && (sent_ems || !s.state.extended_main_secret)
+                && may_offer(&c.cfg, s, resume.policy, resume.now_ms)
+        });
+        c.resume = Some(Box::new(ResumeState::new(resume)));
+        Ok(c)
+    }
+
     fn start(
         config: Config,
         offered: Offered,
@@ -637,7 +845,12 @@ impl<A: Authenticator> Client<A> {
             share: None,
             kex_group: None,
             server_scheme: None,
-            cert_requested: false,
+            request: None,
+            credentials: Vec::new(),
+            client_scheme: None,
+            resume: None,
+            resumed: false,
+            pending_write: None,
             master: Secret(Vec::new()),
             read_keys: None,
             expected_server_finished: Vec::new(),
@@ -720,6 +933,101 @@ impl<A: Authenticator> Client<A> {
     #[must_use]
     pub fn peer_certificates(&self) -> &[Vec<u8>] {
         &self.certificates
+    }
+
+    /// Gives the client the credentials it may answer a `CertificateRequest` with, in order of preference. Call it
+    /// before the server's `ServerHelloDone` arrives.
+    pub fn set_client_credentials(&mut self, credentials: Vec<ClientCredential>) {
+        self.credentials = credentials;
+    }
+
+    /// The scheme of the client's `CertificateVerify`, `None` while it has sent none.
+    #[must_use]
+    pub const fn client_signature_scheme(&self) -> Option<SignatureScheme> {
+        self.client_scheme
+    }
+
+    /// True when the server resumed the offered session (no `Certificate` and no key exchange happened).
+    #[must_use]
+    pub const fn resumed(&self) -> bool {
+        self.resumed
+    }
+
+    /// The session this connection established or resumed, once the handshake completed and unless the connection
+    /// failed; `None` without [`Client::new_resuming`] or when the server issued no session id. It holds the master
+    /// secret.
+    #[must_use]
+    pub fn session(&self) -> Option<Session> {
+        self.resume.as_ref()?.current.clone()
+    }
+
+    /// Tells the client the time (the clock of [`Resume`]): a session established from now on is stamped with it.
+    pub fn set_time(&mut self, now_ms: u64) {
+        if let Some(r) = self.resume.as_mut() {
+            r.now_ms = now_ms;
+        }
+    }
+
+    /// Keeps a new session in `store`, or removes the one a failed connection used or made (RFC 4346 section 7.2.2).
+    /// Call it after [`Client::handle_input`], [`Client::transport_closed`] and [`Client::abort_with_alert`].
+    pub fn update_store(&mut self, store: &mut dyn SessionStore, now_ms: u64) {
+        self.set_time(now_ms);
+        let Some(r) = self.resume.as_mut() else {
+            return;
+        };
+        if let Some((name, id)) = r.remove.take() {
+            store.remove_legacy(&name, &id);
+        }
+        if r.unsaved {
+            r.unsaved = false;
+            if let Some(s) = r.current.clone() {
+                store.insert_legacy(s, now_ms);
+            }
+        }
+    }
+
+    /// Keying material bound to this connection (RFC 5705 over the MD5 + SHA-1 PRF of RFC 2246 section 5): `length`
+    /// octets for `label` and `context`, where an absent context and an empty one differ.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] before the handshake is complete or after the connection ended, [`Error::Unsupported`]
+    /// without the extended master secret (RFC 7627 section 5.4), and the exporter's own checks.
+    pub fn export_keying_material(
+        &self,
+        label: &[u8],
+        context: Option<&[u8]>,
+        length: usize,
+    ) -> Result<Vec<u8>> {
+        self.exporter()?.export(label, context, length)
+    }
+
+    /// As [`Client::export_keying_material`] without the extended master secret gate.
+    ///
+    /// # Errors
+    ///
+    /// As [`Client::export_keying_material`] except for the gate.
+    pub fn export_keying_material_without_ems(
+        &self,
+        label: &[u8],
+        context: Option<&[u8]>,
+        length: usize,
+    ) -> Result<Vec<u8>> {
+        self.exporter()?
+            .allow_without_extended_master_secret()
+            .export(label, context, length)
+    }
+
+    fn exporter(&self) -> Result<Tls10Exporter> {
+        if !self.is_established() || self.master.0.len() != 48 {
+            return Err(Error::Invalid("the handshake is not complete"));
+        }
+        Ok(Tls10Exporter::new(
+            &self.master.0,
+            self.client_random,
+            self.server_random,
+            self.ems,
+        ))
     }
 
     /// True once the handshake is complete and until the connection ends.
@@ -898,6 +1206,11 @@ impl<A: Authenticator> Client<A> {
             return;
         }
         self.transport_ended = true;
+        // TLS 1.0: a connection terminated without close_notify makes its session unresumable (RFC 2246 section
+        // 7.2.1); TLS 1.1 dropped that rule (RFC 4346 section 7.2.1).
+        if self.version == Some(LegacyVersion::Tls10) {
+            self.invalidate_session();
+        }
         self.state = State::Failed;
         self.forget();
         self.dead = true;
@@ -919,10 +1232,21 @@ impl<A: Authenticator> Client<A> {
     fn forget(&mut self) {
         self.master = Secret(Vec::new());
         self.read_keys = None;
+        self.pending_write = None;
         ct::zeroize(&mut self.expected_server_finished);
         self.expected_server_finished.clear();
         self.share = None;
         self.rsa_key = None;
+    }
+
+    /// A fatal failure: the session this connection used or made must not be resumed (RFC 4346 section 7.2.2).
+    fn invalidate_session(&mut self) {
+        if let Some(r) = self.resume.as_mut() {
+            r.offered = None;
+            r.current = None;
+            r.unsaved = false;
+            r.remove.clone_from(&r.used);
+        }
     }
 
     fn fail_connection(&mut self, e: Error, engine_alert: Option<Alert>) -> Error {
@@ -936,6 +1260,7 @@ impl<A: Authenticator> Client<A> {
                 });
             self.state = State::Failed;
             self.forget();
+            self.invalidate_session();
             let _ = self.write_record(ContentType::Alert, &alert_body(true, alert));
             self.events.push_back(Event::AlertSent(alert));
         }
@@ -1027,6 +1352,7 @@ impl<A: Authenticator> Client<A> {
     fn peer_fatal(&mut self, alert: Alert) -> Error {
         self.state = State::Failed;
         self.forget();
+        self.invalidate_session();
         self.dead = true;
         self.input.clear();
         self.events.push_back(Event::AlertReceived(alert));
@@ -1089,8 +1415,7 @@ impl<A: Authenticator> Client<A> {
             }
             (State::WaitCertificateRequestOrDone, handshake_type::CERTIFICATE_REQUEST) => {
                 self.transcript.extend_from_slice(message);
-                dec(m10::check_certificate_request(body))?;
-                self.cert_requested = true;
+                self.request = Some(dec(m10::decode_certificate_request(body))?);
                 self.state = State::WaitServerHelloDone;
                 Ok(())
             }
@@ -1112,8 +1437,12 @@ impl<A: Authenticator> Client<A> {
                     return fail(Alert::DecryptError, "server Finished does not verify");
                 }
                 self.transcript.extend_from_slice(message);
+                if self.resumed {
+                    self.send_resumed_flight()?;
+                }
                 self.state = State::Established;
                 self.forget_expected();
+                self.keep_session()?;
                 self.events.push_back(Event::HandshakeComplete);
                 Ok(())
             }
@@ -1152,11 +1481,19 @@ impl<A: Authenticator> Client<A> {
             );
         }
         if !self.hello_session_id.is_empty() && sh.session_id == self.hello_session_id {
-            // The server resumes the session the hello offered: this engine has no resumption (see "Not built").
-            return fail(
-                Alert::HandshakeFailure,
-                "session resumption is not supported",
-            );
+            // The server resumes the session the hello named (RFC 2246 section 7.3).
+            let Some(session) = self.resume.as_mut().and_then(|r| r.offered.take()) else {
+                return fail(
+                    Alert::HandshakeFailure,
+                    "the server resumed a session that was not offered",
+                );
+            };
+            return self.on_resumed_server_hello(&sh, version, session);
+        }
+        if let Some(r) = self.resume.as_mut() {
+            // A full handshake: the offered session plays no part.
+            r.offered = None;
+            r.server_session_id = sh.session_id.to_vec();
         }
         let Some((kx, key_len)) = suite_params(sh.cipher_suite)
             .filter(|_| self.cfg.cipher_suites.contains(&sh.cipher_suite))
@@ -1182,6 +1519,133 @@ impl<A: Authenticator> Client<A> {
         self.rx.set_negotiated(version.wire(), version.iv_mode());
         self.events.push_back(Event::LegacyProtocol(version));
         self.state = State::WaitCertificate;
+        Ok(())
+    }
+
+    /// A `ServerHello` that echoed the offered session id: the abbreviated handshake, in which the server's
+    /// `ChangeCipherSpec` and `Finished` come first. The key block is the old master secret over the new randoms.
+    fn on_resumed_server_hello(
+        &mut self,
+        sh: &msg::ServerHello<'_>,
+        version: LegacyVersion,
+        session: Session,
+    ) -> Step<()> {
+        if version != session.version {
+            return fail(
+                Alert::IllegalParameter,
+                "resumed session changed the protocol version",
+            );
+        }
+        let Some((kx, key_len)) = suite_params(sh.cipher_suite).filter(|_| {
+            sh.cipher_suite.0 == session.state.suite
+                && self.cfg.cipher_suites.contains(&sh.cipher_suite)
+        }) else {
+            return fail(
+                Alert::IllegalParameter,
+                "resumed session changed the cipher suite",
+            );
+        };
+        if sh.compression_method != 0 {
+            return fail(Alert::IllegalParameter, "compression method is not null");
+        }
+        let (ems, secure_reneg) = self.check_server_extensions(&sh.extensions)?;
+        let Some(policy) = self.resume.as_ref().map(|r| r.policy) else {
+            return fail(Alert::InternalError, "no resumption state");
+        };
+        // RFC 7627 section 5.3: the extension's presence must be what it was.
+        if session
+            .state
+            .check_resumed(sh.cipher_suite.0, ems, &policy)
+            .is_err()
+        {
+            return fail(
+                Alert::HandshakeFailure,
+                "resumption does not match the session's extended master secret",
+            );
+        }
+        let Ok(mut master) = <[u8; 48]>::try_from(session.state.main_secret.as_bytes()) else {
+            return fail(
+                Alert::InternalError,
+                "stored master secret is not 48 octets",
+            );
+        };
+        self.server_random = *sh.random;
+        self.suite = Some((sh.cipher_suite, kx, key_len));
+        self.ems = ems;
+        self.secure_renegotiation = secure_reneg;
+        self.version = Some(version);
+        self.tx.negotiate(version.wire(), version.iv_mode());
+        self.rx.set_negotiated(version.wire(), version.iv_mode());
+        let (client_keys, server_keys) = key_block(
+            version,
+            key_len,
+            &master,
+            &self.client_random,
+            &self.server_random,
+        );
+        self.read_keys = Some(server_keys);
+        self.pending_write = Some(client_keys);
+        self.master = Secret(master.to_vec());
+        self.expected_server_finished =
+            finished_verify_data(&master, false, &self.transcript).to_vec();
+        ct::zeroize(&mut master);
+        if let Some(r) = self.resume.as_mut() {
+            r.used = Some((
+                session.state.server_name.clone(),
+                session.state.session_id.clone(),
+            ));
+            r.current = Some(session);
+        }
+        self.resumed = true;
+        self.events.push_back(Event::LegacyProtocol(version));
+        self.state = State::WaitChangeCipherSpec;
+        Ok(())
+    }
+
+    /// The client's `ChangeCipherSpec` and `Finished` of an abbreviated handshake, after the server's.
+    fn send_resumed_flight(&mut self) -> Step<()> {
+        let Ok(mut master) = <[u8; 48]>::try_from(self.master.0.as_slice()) else {
+            return fail(Alert::InternalError, "no master secret");
+        };
+        let verify = finished_verify_data(&master, true, &self.transcript);
+        ct::zeroize(&mut master);
+        let finished = dec(msg::encode_handshake(handshake_type::FINISHED, &verify))?;
+        self.transcript.extend_from_slice(&finished);
+        self.queue(ContentType::ChangeCipherSpec, &[1])?;
+        let Some(keys) = self.pending_write.take() else {
+            return fail(Alert::InternalError, "no write keys");
+        };
+        if self.tx.install(&keys).is_err() {
+            return fail(Alert::InternalError, "write keys");
+        }
+        self.queue(ContentType::Handshake, &finished)
+    }
+
+    /// After a full handshake with resumption on: the session to keep, when the server gave it an id.
+    fn keep_session(&mut self) -> Step<()> {
+        if self.resumed {
+            return Ok(());
+        }
+        let (Some(version), Some((suite, _, _))) = (self.version, self.suite) else {
+            return fail(Alert::InternalError, "no suite");
+        };
+        let (Some(name), Some(r)) = (self.cfg.server_name.as_deref(), self.resume.as_mut()) else {
+            return Ok(());
+        };
+        if r.server_session_id.is_empty() {
+            return Ok(());
+        }
+        let state = dec(Session12::new(
+            &r.server_session_id,
+            &self.master.0,
+            suite.0,
+            self.ems,
+            name,
+            r.now_ms,
+        ))?;
+        r.used = Some((state.server_name.clone(), state.session_id.clone()));
+        r.current = Some(Session { version, state });
+        r.unsaved = true;
         Ok(())
     }
 
@@ -1498,15 +1962,7 @@ impl<A: Authenticator> Client<A> {
         let (Some((_, kx, key_len)), Some(version)) = (self.suite, self.version) else {
             return fail(Alert::InternalError, "no suite");
         };
-        if self.cert_requested {
-            // No client certificate: an empty Certificate (RFC 2246 section 7.4.6).
-            let m = dec(msg::encode_handshake(
-                handshake_type::CERTIFICATE,
-                &[0, 0, 0],
-            ))?;
-            self.transcript.extend_from_slice(&m);
-            self.queue(ContentType::Handshake, &m)?;
-        }
+        let chosen = self.send_client_certificate()?;
         let (cke_body, pms) = self.client_key_exchange(kx)?;
         let cke = dec(msg::encode_handshake(
             handshake_type::CLIENT_KEY_EXCHANGE,
@@ -1517,6 +1973,9 @@ impl<A: Authenticator> Client<A> {
 
         // The session hash covers the messages up to and including ClientKeyExchange (RFC 7627 section 3).
         let session_hash = handshake_hash(&self.transcript);
+        if let Some((i, scheme)) = chosen {
+            self.send_certificate_verify(i, scheme)?;
+        }
         let mut master = derive_master_secret(
             &pms.0,
             &self.client_random,
@@ -1547,6 +2006,82 @@ impl<A: Authenticator> Client<A> {
         }
         self.queue(ContentType::Handshake, &finished)?;
         self.state = State::WaitChangeCipherSpec;
+        Ok(())
+    }
+
+    /// Answers a `CertificateRequest` (RFC 2246 section 7.4.6): the chain of the first credential that fits it, else
+    /// an empty list or the alert of [`Config::certificate_request`]. Returns the credential and scheme to sign with.
+    fn send_client_certificate(&mut self) -> Step<Option<(usize, SignatureScheme)>> {
+        let Some(req) = self.request.take() else {
+            return Ok(None);
+        };
+        // These versions carry no scheme list: the certificate types name what the server can verify.
+        let mut offered = Vec::new();
+        if req.certificate_types.contains(&m10::CERT_TYPE_RSA_SIGN) {
+            offered.push(LEGACY_RSA_MD5_SHA1.0);
+        }
+        if req.certificate_types.contains(&m10::CERT_TYPE_ECDSA_SIGN) {
+            offered.push(ECDSA_SHA1.0);
+        }
+        let authorities: Vec<&[u8]> = req
+            .certificate_authorities
+            .iter()
+            .map(Vec::as_slice)
+            .collect();
+        let chosen = select_credential(
+            &self.credentials,
+            &offered,
+            &authorities,
+            None,
+            false,
+            |_| true,
+        );
+        if chosen.is_none() {
+            if let CertificateRequestPolicy::Abort(alert) = self.cfg.certificate_request {
+                return fail(alert, "no client certificate fits the CertificateRequest");
+            }
+        }
+        let mut w = crate::wire::Writer::new();
+        dec(w.vec24(|list| {
+            for c in chosen.map_or(&[][..], |(i, _)| self.credentials[i].chain.as_slice()) {
+                list.vec24(|e| {
+                    e.bytes(c);
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        }))?;
+        let m = dec(msg::encode_handshake(
+            handshake_type::CERTIFICATE,
+            w.as_slice(),
+        ))?;
+        self.transcript.extend_from_slice(&m);
+        self.queue(ContentType::Handshake, &m)?;
+        Ok(chosen)
+    }
+
+    /// `CertificateVerify` right after `ClientKeyExchange` (RFC 2246 section 7.4.8): the signature covers every
+    /// handshake message so far.
+    fn send_certificate_verify(&mut self, i: usize, scheme: SignatureScheme) -> Step<()> {
+        let signature = self.credentials[i]
+            .signer
+            .sign(scheme, &self.transcript)
+            .map_err(|error| Fail {
+                alert: Alert::InternalError,
+                error,
+            })?;
+        let mut w = crate::wire::Writer::new();
+        dec(w.vec16(|w| {
+            w.bytes(&signature);
+            Ok(())
+        }))?;
+        let cv = dec(msg::encode_handshake(
+            handshake_type::CERTIFICATE_VERIFY,
+            w.as_slice(),
+        ))?;
+        self.transcript.extend_from_slice(&cv);
+        self.queue(ContentType::Handshake, &cv)?;
+        self.client_scheme = Some(scheme);
         Ok(())
     }
 

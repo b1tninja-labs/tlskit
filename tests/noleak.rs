@@ -559,6 +559,24 @@ const INVENTORY: &[(&str, &str, Class, &str)] = &[
     ("tls10.rs", "Event", Class::Plaintext, "ApplicationData"),
     (
         "tls10.rs",
+        "Resume",
+        Class::Secret,
+        "the cached session to offer",
+    ),
+    (
+        "tls10.rs",
+        "Session",
+        Class::Secret,
+        "a cached legacy session: main secret",
+    ),
+    (
+        "tls10_server.rs",
+        "ServerSession",
+        Class::Secret,
+        "the test peer's copy of the main secret",
+    ),
+    (
+        "tls10.rs",
         "Offered",
         Class::Public,
         "what an externally built ClientHello offered: extension types",
@@ -702,6 +720,12 @@ const INVENTORY: &[(&str, &str, Class, &str)] = &[
         "DTLS handshake fragments (owner decision, see the note)",
     ),
     ("error.rs", "Alert", Class::Public, "a one-octet code point"),
+    (
+        "exporter.rs",
+        "Tls10Exporter",
+        Class::Secret,
+        "master secret",
+    ),
     (
         "exporter.rs",
         "Tls12Exporter",
@@ -2724,7 +2748,15 @@ const WIPES: &[(&str, &str, Wipe)] = &[
         Via("tls13_keys.rs", "Secret"),
     ),
     ("dtls_cookie.rs", "CookieGenerator", Own),
+    ("exporter.rs", "Tls10Exporter", Own),
     ("exporter.rs", "Tls12Exporter", Own),
+    ("tls10.rs", "Resume", ViaGeneric("resume.rs", "Secret")),
+    ("tls10.rs", "Session", ViaGeneric("resume.rs", "Secret")),
+    (
+        "tls10_server.rs",
+        "ServerSession",
+        Via("tls10_server.rs", "Secret"),
+    ),
     ("exporter.rs", "Tls13Exporter", Own),
     (
         "dtls13.rs",
@@ -3124,6 +3156,58 @@ fn tls10_family(cov: &mut Coverage) {
         assert_error_clean("tls10_server bad record", &e, &m);
         assert_debug_clean("tls10_server::Server after a failure", &s, &m);
     }
+    tls10_sessions(cov, &base);
+}
+
+/// The legacy sessions, the store that holds them and the legacy exporter.
+fn tls10_sessions(cov: &mut Coverage, base: &[(&'static str, Vec<u8>)]) {
+    use legacy_support::{Auth, client_config, pump, random, server_config};
+    use tlskit::exporter::Tls10Exporter;
+    use tlskit::resume::{MemorySessionStore, Policy12, SessionStore};
+    use tlskit::tls10::{Client, LegacyVersion, Resume};
+    use tlskit::tls10_server::Server;
+
+    let v = LegacyVersion::Tls11;
+    let mut c = Client::new_resuming(
+        client_config(v, v),
+        random(63),
+        Auth::default(),
+        Resume::new(Policy12::default(), 0),
+    )
+    .unwrap();
+    let mut s = Server::new(server_config(true, v, v), random(64)).unwrap();
+    pump(&mut c, &mut s).unwrap();
+    let master = c.main_secret().unwrap().to_vec();
+    let mut marks = base.to_vec();
+    marks.push(("master secret", master.clone()));
+    let session = c.session().unwrap();
+    marks.push(("session id", session.state.session_id.clone()));
+    let m = as_marks(&marks);
+    assert_debug_clean("tls10::Session", &session, &m);
+    cov.hit("tls10.rs", "Session");
+    let resume = Resume::new(Policy12::default(), 0).with_session(session);
+    assert_debug_clean("tls10::Resume", &resume, &m);
+    cov.hit("tls10.rs", "Resume");
+    let server_session = s.session().unwrap();
+    assert_debug_clean("tls10_server::ServerSession", &server_session, &m);
+    cov.hit("tls10_server.rs", "ServerSession");
+    let mut store = MemorySessionStore::new(2, Policy12::default());
+    c.update_store(&mut store, 0);
+    assert!(store.get_legacy("legacy.test", 0).is_some());
+    assert_debug_clean("MemorySessionStore with a legacy session", &store, &m);
+
+    let ex = Tls10Exporter::new(&master, arr(65), arr(66), true);
+    assert_debug_clean("Tls10Exporter", &ex, &m);
+    cov.hit("exporter.rs", "Tls10Exporter");
+    let out = ex.export(b"EXPERIMENTAL test", Some(b"ctx"), 32).unwrap();
+    assert_debug_clean("Tls10Exporter after export", &ex, &m);
+    marks.push(("exported", out));
+    let m = as_marks(&marks);
+    let no_ems = Tls10Exporter::new(&master, arr(65), arr(66), false);
+    let e = no_ems.export(b"EXPERIMENTAL test", None, 16).unwrap_err();
+    assert_error_clean("legacy export without EMS", &e, &m);
+    let e = ex.export(b"", None, 16).unwrap_err();
+    assert_error_clean("legacy export empty label", &e, &m);
 }
 
 // ------------------------------------------------------------------ the TLS 1.2 server

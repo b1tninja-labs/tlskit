@@ -29,9 +29,12 @@ pub(crate) struct HelloParams<'a> {
     pub any_ecdhe: bool,
     /// Append `TLS_FALLBACK_SCSV` after the suites (RFC 7507 section 4).
     pub fallback_scsv: bool,
+    /// Send `extended_master_secret`. False only when a session that never had it is offered for resumption
+    /// (RFC 7627 section 5.3: a server must not resume such a session for a hello that carries it).
+    pub extended_master_secret: bool,
 }
 
-/// Encodes the `ClientHello`: `server_name` when a name is given, `extended_master_secret` (RFC 7627 section 5.1),
+/// Encodes the `ClientHello`: `server_name` when a name is given, `extended_master_secret` (RFC 7627 section 5.1, when asked),
 /// `supported_groups` and `ec_point_formats` when an ECDHE suite is offered (RFC 4492 section 5.1), and the
 /// renegotiation SCSV appended to the suite list.
 pub(crate) fn encode_client_hello(p: &HelloParams<'_>) -> Result<Vec<u8>> {
@@ -83,8 +86,10 @@ pub(crate) fn encode_client_hello(p: &HelloParams<'_>) -> Result<Vec<u8>> {
                 })
             })?;
         }
-        w.u16(extension_type::EXTENDED_MASTER_SECRET);
-        w.u16(0);
+        if p.extended_master_secret {
+            w.u16(extension_type::EXTENDED_MASTER_SECRET);
+            w.u16(0);
+        }
         if p.any_ecdhe {
             w.u16(extension_type::SUPPORTED_GROUPS);
             w.vec16(|w| {
@@ -142,9 +147,21 @@ pub(crate) fn decode_ske(body: &[u8]) -> Result<Ske<'_>> {
     })
 }
 
-/// Checks a TLS 1.0 or 1.1 `CertificateRequest`: certificate types, then distinguished names (RFC 2246 section 7.4.4);
-/// there is no scheme list. An empty authority list is accepted.
-pub(crate) fn check_certificate_request(body: &[u8]) -> Result<()> {
+/// `ClientCertificateType` `rsa_sign` (RFC 2246 section 7.4.4).
+pub(crate) const CERT_TYPE_RSA_SIGN: u8 = 1;
+/// `ClientCertificateType` `ecdsa_sign` (RFC 4492 section 5.5).
+pub(crate) const CERT_TYPE_ECDSA_SIGN: u8 = 64;
+
+/// A TLS 1.0 or 1.1 `CertificateRequest`: what it asks for.
+#[derive(Debug)]
+pub(crate) struct CertificateRequest {
+    pub certificate_types: Vec<u8>,
+    pub certificate_authorities: Vec<Vec<u8>>,
+}
+
+/// Decodes a `CertificateRequest`: certificate types, then distinguished names (RFC 2246 section 7.4.4); there is no
+/// scheme list. An empty authority list is accepted.
+pub(crate) fn decode_certificate_request(body: &[u8]) -> Result<CertificateRequest> {
     let mut r = Reader::new(body);
     let types = r.vec8()?;
     if types.is_empty() {
@@ -152,11 +169,38 @@ pub(crate) fn check_certificate_request(body: &[u8]) -> Result<()> {
     }
     let mut cas = r.vec16()?;
     r.finish()?;
+    let mut certificate_authorities = Vec::new();
     while !cas.is_empty() {
         let dn = cas.vec16()?;
         if dn.is_empty() {
             return Err(Error::Invalid("empty distinguished name"));
         }
+        certificate_authorities.push(dn.peek_rest().to_vec());
     }
-    Ok(())
+    Ok(CertificateRequest {
+        certificate_types: types.peek_rest().to_vec(),
+        certificate_authorities,
+    })
+}
+
+/// Encodes the `CertificateRequest` handshake message (the test peer's).
+pub(crate) fn encode_certificate_request(
+    certificate_types: &[u8],
+    certificate_authorities: &[Vec<u8>],
+) -> Result<Vec<u8>> {
+    let mut w = Writer::new();
+    w.vec8(|w| {
+        w.bytes(certificate_types);
+        Ok(())
+    })?;
+    w.vec16(|w| {
+        for dn in certificate_authorities {
+            w.vec16(|w| {
+                w.bytes(dn);
+                Ok(())
+            })?;
+        }
+        Ok(())
+    })?;
+    encode_handshake(handshake_type::CERTIFICATE_REQUEST, w.as_slice())
 }

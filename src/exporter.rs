@@ -2,6 +2,7 @@
 //!
 //! - [`Tls12Exporter`]: RFC 5705 section 4, `PRF(master_secret, label, client_random + server_random
 //!   [+ context_length + context])[length]`. An absent context and an empty context differ.
+//! - [`Tls10Exporter`]: the same over the TLS 1.0 and 1.1 PRF (RFC 2246 section 5).
 //! - [`Tls13Exporter`]: RFC 9846 section 7.5, `HKDF-Expand-Label(Derive-Secret(exporter_secret, label, ""),
 //!   "exporter", Hash(context), length)`. An absent context and an empty context are the same value. Only the
 //!   regular `exporter_secret` is accepted: the early exporter is deliberately not exposed.
@@ -228,6 +229,91 @@ impl<H: Hash> Drop for Tls12Exporter<H> {
 impl<H: Hash> fmt::Debug for Tls12Exporter<H> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Tls12Exporter(..)")
+    }
+}
+
+/// The TLS 1.0 and TLS 1.1 exporter of one session: RFC 5705 section 4 over the `MD5`/`SHA-1` PRF of RFC 2246 section
+/// 5 ([`crate::tls10::prf`]). Deprecated protocols (RFC 8996); the gate for the extended master secret is the same as
+/// [`Tls12Exporter`]'s.
+pub struct Tls10Exporter {
+    master_secret: Vec<u8>,
+    client_random: [u8; 32],
+    server_random: [u8; 32],
+    extended_master_secret: bool,
+    legacy_ok: bool,
+}
+
+impl Tls10Exporter {
+    /// Build the exporter. `extended_master_secret` says whether the session used RFC 7627.
+    #[must_use]
+    pub fn new(
+        master_secret: &[u8],
+        client_random: [u8; 32],
+        server_random: [u8; 32],
+        extended_master_secret: bool,
+    ) -> Self {
+        Self {
+            master_secret: master_secret.to_vec(),
+            client_random,
+            server_random,
+            extended_master_secret,
+            legacy_ok: false,
+        }
+    }
+
+    /// Allow exporting although the session lacks the extended master secret; see
+    /// [`Tls12Exporter::allow_without_extended_master_secret`].
+    #[must_use]
+    pub fn allow_without_extended_master_secret(mut self) -> Self {
+        self.legacy_ok = true;
+        self
+    }
+
+    /// Returns `length` octets. `context` `None` and `Some(&[])` differ, as in [`Tls12Exporter::export_into`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Tls12Exporter::export_into`].
+    pub fn export(
+        &self,
+        label: &[u8],
+        context: Option<&[u8]>,
+        length: usize,
+    ) -> Result<Vec<u8>, Error> {
+        if !self.extended_master_secret && !self.legacy_ok {
+            return Err(Error::Unsupported(
+                "exporter on a session without extended master secret",
+            ));
+        }
+        check(label, context.unwrap_or(&[]), length)?;
+        let mut out = alloc::vec![0u8; length];
+        let (cr, sr) = (&self.client_random, &self.server_random);
+        match context {
+            None => crate::tls10::prf(&self.master_secret, label, &[cr, sr], &mut out),
+            Some(c) => {
+                // check() bounded the length by 65535.
+                let len = u16::try_from(c.len()).map_err(|_| Error::TooLong("exporter context"))?;
+                crate::tls10::prf(
+                    &self.master_secret,
+                    label,
+                    &[cr, sr, &len.to_be_bytes(), c],
+                    &mut out,
+                );
+            }
+        }
+        Ok(out)
+    }
+}
+
+impl Drop for Tls10Exporter {
+    fn drop(&mut self) {
+        ct::zeroize(&mut self.master_secret);
+    }
+}
+
+impl fmt::Debug for Tls10Exporter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Tls10Exporter(..)")
     }
 }
 
