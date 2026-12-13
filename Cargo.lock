@@ -9,6 +9,8 @@ version = "0.1.0"
 [[package]]
 name = "cryptokit"
 version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "205376fa61e9ffa0d7efa4720f45e0613192733aff098e3afe26f741f631819e"
 
 [[package]]
 name = "pemkit"

@@ -16,9 +16,10 @@ include = ["/src/**/*", "/docs/usage.md", "/README.md", "/CHANGELOG.md", "/LICEN
 [lints]
 workspace = true
 
-# The primitives: the one dependency of the core, first-party, a sibling checkout (docs/notes/workspace.md).
+# The primitives: the one dependency of the core, first-party, from crates.io (docs/notes/workspace.md says how to build
+# against a local checkout).
 [dependencies]
-cryptokit = { version = "0.1.0", path = "../cryptokit", features = ["full"] }
+cryptokit = { version = "0.1.0", features = ["full"] }
 
 # The first-party members. `tlskit` (this package) is the core: no_std + alloc, whose only dependency is cryptokit. The others
 # may depend on each other and on the core by `path` only; tests/smoke.rs enforces that. See docs/notes/workspace.md.

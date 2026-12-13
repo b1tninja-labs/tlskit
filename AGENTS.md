@@ -4,7 +4,7 @@
 DTLS library built from the published specifications; the first-party member crates around it (`tlskit-io`,
 `tlskit-pki`, `tlskit-cli`) carry the I/O, the adapter over `pemkit` and `x509kit` and the command line. **No crate in the workspace has a
 third-party dependency of any kind, dev-dependencies included**; the core depends on one first-party crate, `cryptokit`
-(the cryptographic primitives, a sibling repository), and members depend on one another by `path` only, and the non-core member `tlskit-pki` also on the first-party sibling repositories `pemkit` and `x509kit` by relative `path` (checked out beside this repository, together with `berkit`, which they need and `tlskit-pki` does not name; `docs/notes/workspace.md`, enforced by `tests/smoke.rs`). `PLAN.md` is the
+(the cryptographic primitives, taken from crates.io), and members depend on one another by `path` only, and the non-core member `tlskit-pki` also on the first-party sibling repositories `pemkit` and `x509kit` by relative `path` (checked out beside this repository, together with `berkit`, which they need and `tlskit-pki` does not name; `docs/notes/workspace.md`, enforced by `tests/smoke.rs`). `PLAN.md` is the
 design and the ladder, `ROADMAP.md` the obligation matrix and the open owner decisions, `docs/sources.md` the
 specification spine. This file takes precedence over `D:\code\AGENTS.md` for work in this project. Read
 `docs/layout.md` before adding modules.
@@ -33,7 +33,7 @@ run `-p <member>` while working, but all of the above must pass before it is don
 ## Invariants
 
 1. **First-party only (owner, 2026-12-04).** No crate of the workspace takes a third-party dependency. The core
-   `tlskit` has exactly one dependency, `cryptokit`, by `version` and `path` with `features = ["full"]`, and no
+   `tlskit` has exactly one dependency, `cryptokit`, by `version` from crates.io with `features = ["full"]`, and no
    `[dev-dependencies]` or `[build-dependencies]`; a member may list only
    `path` dependencies on other members (`tests/smoke.rs` checks every manifest). A primitive a crate needs is
    written in `cryptokit`, from its specification, with the specification's vectors as tests. A test helper that needs

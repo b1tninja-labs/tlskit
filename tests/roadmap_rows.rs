@@ -14,6 +14,8 @@
 //! that no longer matches anything, so the table cannot go stale. Rows named here are the parent's to fix;
 //! `docs/notes/roadmap-rows.md` explains the rules.
 
+mod cryptokit_src;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -346,8 +348,8 @@ fn problems() -> Vec<String> {
             ));
         }
         for p in anchor_paths(&row.anchor) {
-            // A primitive's source is in `cryptokit`, the sibling checkout this crate is built from (2026-12-12).
-            if !root.join(&p).exists() && !root.join("../cryptokit").join(&p).exists() {
+            // A primitive's source is in `cryptokit`, the crate this one is built against (2026-12-12).
+            if !root.join(&p).exists() && !cryptokit_src::dir().join(&p).exists() {
                 out.push(format!("anchor path: {who} names missing {p}"));
             }
         }
