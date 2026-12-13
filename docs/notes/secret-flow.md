@@ -544,7 +544,9 @@ The primitives moved to `cryptokit` (2026-12-12): their files have no row here, 
 review above name them as they were read, in this repository. What stays of `cbc` is the TLS 1.2 padding, and of
 `hkdf` the TLS labels; `hkdf::derive_secret` now takes HKDF-Expand's one block from the HMAC itself, with the PRK
 length (public) as its only new branch. The two branch sites `record_tls12.rs` gained are `?` on the sealing
-result, which fails only on a length.
+result, which fails only on a length. Eight more came with `max_fragment_length` (2026-12-13): the range check of
+`set_max_fragment`, the choices of `record_limit` (all on negotiated public values) and one check of the plaintext
+length against the negotiated maximum, made only after the record has authenticated; `open_cbc` is unchanged.
 
 The fingerprint that ties this review to the source. `tests/robustness.rs::secret_dependent_branches_reviewed` recomputes
 the last two columns from `src/` and fails on a difference, on a source file missing from the table and on a table row
@@ -586,7 +588,7 @@ see a new `==` on a secret in an `engine` file.
 | `src/record.rs` | engine | - | 0 |
 | `src/record_dtls.rs` | engine | - | 0 |
 | `src/record_tls10.rs` | secret | 56 | 0 |
-| `src/record_tls12.rs` | secret | 109 | 1 |
+| `src/record_tls12.rs` | secret | 117 | 1 |
 | `src/record_tls13.rs` | engine | - | 0 |
 | `src/resume.rs` | engine | - | 1 |
 | `src/sigverify.rs` | public | - | 0 |

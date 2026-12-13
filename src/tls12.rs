@@ -112,8 +112,8 @@ use crate::rsa::RsaPublicKey;
 use crate::sha2::{Sha256, Sha384};
 pub use crate::tls12_events::HelloRequestPolicy;
 use crate::tls12_msg::{
-    self as msg, Bulk, CipherSuite, ClientHelloParams, KeyExchange, NamedGroup, PrfHash,
-    SuiteParams, extension_type, handshake_type,
+    self as msg, Bulk, CipherSuite, ClientHelloParams, KeyExchange, MaxFragmentLength, NamedGroup,
+    PrfHash, SuiteParams, extension_type, handshake_type,
 };
 use crate::wire::Writer;
 use crate::{ct, p256, p384, p521, prf, x25519};
@@ -199,6 +199,11 @@ pub struct Config {
     /// and no request extensions). A `CertificateStatus` that arrives goes to [`Authenticator::on_certificate_status`],
     /// which must judge it (its default accepts), and is reported by [`Handshake::certificate_status`]. Default `false`.
     pub request_certificate_status: bool,
+    /// Ask the server to limit plaintext record fragments, both ways, to this length (`max_fragment_length`,
+    /// RFC 6066 section 4). A server may decline, and [`Handshake::max_fragment_length`] tells. An answer other than
+    /// the value asked for ends the handshake with `illegal_parameter`. TLS only: a DTLS handshake refuses it. A
+    /// resumed session keeps the length it was made with, whatever is set here. Default `None`.
+    pub max_fragment_length: Option<MaxFragmentLength>,
 }
 
 impl Default for Config {
@@ -234,6 +239,7 @@ impl Default for Config {
             certificate_request: CertificateRequestPolicy::SendEmptyCertificate,
             alpn: Vec::new(),
             request_certificate_status: false,
+            max_fragment_length: None,
         }
     }
 }
@@ -412,6 +418,9 @@ pub struct Handshake {
     status_agreed: bool,
     /// The next message may be a `CertificateStatus` (set by the `Certificate`, cleared by any later message).
     status_slot: bool,
+    /// The `max_fragment_length` the hello asked for, and the one in effect (negotiated, or the resumed session's).
+    offered_fragment: Option<MaxFragmentLength>,
+    fragment: Option<MaxFragmentLength>,
     /// The OCSP response of the `CertificateStatus`, as sent, after the Authenticator accepted it.
     certificate_status: Option<Vec<u8>>,
     server_extensions: Vec<(u16, Vec<u8>)>,
@@ -624,6 +633,9 @@ impl Handshake {
             offered_types.push(extension_type::ALPN);
             alpn = Some(data);
         }
+        if let Some(length) = config.max_fragment_length {
+            extra.push((extension_type::MAX_FRAGMENT_LENGTH, vec![length.code()]));
+        }
         if config.request_certificate_status {
             extra.push((
                 extension_type::STATUS_REQUEST,
@@ -770,6 +782,8 @@ impl Handshake {
             extra_offered: offered.extensions,
             offered_alpn: offered.alpn,
             offered_status: offered.status_request,
+            offered_fragment: config.max_fragment_length,
+            fragment: None,
             status_agreed: false,
             status_slot: false,
             certificate_status: None,
@@ -798,6 +812,14 @@ impl Handshake {
             resume: None,
             dtls: None,
         }
+    }
+
+    /// The `max_fragment_length` in effect once the `ServerHello` is accepted: negotiated, or carried by the resumed
+    /// session. [`Client`] applies it to its records; a caller that frames the engine's messages itself must send
+    /// no fragment longer than this, and refuse a longer one with `record_overflow` (RFC 6066 section 4).
+    #[must_use]
+    pub const fn max_fragment_length(&self) -> Option<MaxFragmentLength> {
+        self.fragment
     }
 
     /// Gives the engine the credentials it may answer a `CertificateRequest` with, in order of preference (see the
@@ -835,6 +857,7 @@ impl Handshake {
         if config.tls13_capable {
             return Err(Error::Invalid("a DTLS 1.2 client cannot offer TLS 1.3"));
         }
+        Self::no_fragment_limit_over_dtls(&config)?;
         for suite in &config.cipher_suites {
             // The DTLS record layer protects with AEAD only; a CBC suite (opt in for TLS) is not built for it.
             if suite.params().is_some_and(|p| {
@@ -875,6 +898,7 @@ impl Handshake {
         rng: Box<dyn Random + Send>,
         hello_body: &[u8],
     ) -> Result<Self> {
+        Self::no_fragment_limit_over_dtls(&config)?;
         for suite in &config.cipher_suites {
             if suite.params().is_some_and(|p| {
                 !matches!(
@@ -903,6 +927,16 @@ impl Handshake {
         });
         engine.transcript.clear();
         Ok(engine)
+    }
+
+    /// The DTLS record layer and flight fragmentation here do not apply a negotiated `max_fragment_length`.
+    fn no_fragment_limit_over_dtls(config: &Config) -> Result<()> {
+        if config.max_fragment_length.is_some() {
+            return Err(Error::Invalid(
+                "max_fragment_length is not built for DTLS 1.2",
+            ));
+        }
+        Ok(())
     }
 
     /// DTLS: the `ClientHello` in DTLS form with `message_seq` and `cookie` (empty for the first). The random,
@@ -1428,6 +1462,7 @@ impl Handshake {
                         ),
                     });
                 }
+                extension_type::MAX_FRAGMENT_LENGTH => self.on_fragment_length_answer(data)?,
                 extension_type::STATUS_REQUEST => {
                     // RFC 6066 section 8: the answer to `status_request` has empty `extension_data`, and a server
                     // may send it only to a client that asked.
@@ -1463,6 +1498,25 @@ impl Handshake {
             }
         }
         Ok(ems)
+    }
+
+    /// The `ServerHello`'s `max_fragment_length`: not unless asked (RFC 5246 section 7.4.1.4), and exactly the value
+    /// asked for, or `illegal_parameter` (RFC 6066 section 4).
+    fn on_fragment_length_answer(&mut self, data: &[u8]) -> Step<()> {
+        let Some(asked) = self.offered_fragment else {
+            return fail(
+                Alert::UnsupportedExtension,
+                "unsolicited max_fragment_length",
+            );
+        };
+        if data != [asked.code()] {
+            return fail(
+                Alert::IllegalParameter,
+                "max_fragment_length differs from the one asked for",
+            );
+        }
+        self.fragment = Some(asked);
+        Ok(())
     }
 
     fn on_certificate(&mut self, body: &[u8], auth: &mut dyn Authenticator) -> Step<()> {
@@ -2244,9 +2298,9 @@ impl<A: Authenticator> Client<A> {
         }
     }
 
-    /// Sends application data. A write of at most [`crate::record::MAX_PLAINTEXT_LEN`] (2^14) octets is exactly
-    /// one record: no 1/n-1 split, no padding, no coalescing with an earlier write. A longer write is cut into
-    /// records of that size, the last one shorter. An empty write queues nothing (RFC 5246 section 6.2.1 only
+    /// Sends application data. A write of at most [`crate::record::MAX_PLAINTEXT_LEN`] (2^14) octets, or of the
+    /// negotiated [`Handshake::max_fragment_length`], is exactly one record: no 1/n-1 split, no padding, no
+    /// coalescing with an earlier write. A longer write is cut into records of that size, the last one shorter. An empty write queues nothing (RFC 5246 section 6.2.1 only
     /// permits zero-length application data records). Each call is one flight for [`Client::take_flight`].
     ///
     /// # Errors
@@ -2413,6 +2467,10 @@ impl<A: Authenticator> Client<A> {
             if m.msg_type == handshake_type::SERVER_HELLO {
                 // The version is known: Strict now wants exactly 0x0303 on every record (RFC 5246 section 6.2.1).
                 self.rx.set_version_negotiated();
+                if let Some(length) = self.hs.max_fragment_length() {
+                    self.tx.set_max_fragment(length.octets())?;
+                    self.rx.set_max_fragment(length.octets())?;
+                }
             }
             self.apply(outs)?;
             if self.hs.awaiting_authentication() {

@@ -39,12 +39,13 @@ use core::fmt;
 use crate::ct;
 use crate::error::{Error, Result};
 use crate::tls12::Random;
+use crate::tls12_msg::MaxFragmentLength;
 use crate::tls13_server_resume::{NONCE_LEN, TicketKey};
 use crate::wire::{Reader, Writer};
 
 /// The additional data bound into a TLS 1.2 ticket, distinct from the TLS 1.3 one.
 const CONTEXT12: &[u8] = b"tlskit tls12 ticket v1";
-const RECORD_VERSION: u8 = 2;
+const RECORD_VERSION: u8 = 3;
 
 /// The sessions of a [`SessionCache12`]: a bounded queue the caller's lock protects. Build one with
 /// [`CacheState12::new`], put it behind a lock and implement [`SharedCache12`] over that lock (`tlskit-io` has
@@ -78,6 +79,7 @@ struct Entry {
     ems: bool,
     created_ms: u64,
     server_name: Option<String>,
+    max_fragment: Option<MaxFragmentLength>,
 }
 
 impl Drop for Entry {
@@ -131,6 +133,7 @@ impl CacheState12 {
             created_ms: e.created_ms,
             by_ticket: false,
             server_name: e.server_name.clone(),
+            max_fragment: e.max_fragment,
         })
     }
 
@@ -200,6 +203,21 @@ impl SessionCache12 {
         now_ms: u64,
         server_name: Option<&str>,
     ) {
+        self.insert_limited(id, master, suite, ems, now_ms, server_name, None);
+    }
+
+    /// As [`SessionCache12::insert`] for a session that negotiated `max_fragment_length`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn insert_limited(
+        &self,
+        id: &[u8],
+        master: &[u8; 48],
+        suite: u16,
+        ems: bool,
+        now_ms: u64,
+        server_name: Option<&str>,
+        max_fragment: Option<MaxFragmentLength>,
+    ) {
         let entry = Entry {
             id: id.to_vec(),
             master: *master,
@@ -207,6 +225,7 @@ impl SessionCache12 {
             ems,
             created_ms: now_ms,
             server_name: server_name.map(String::from),
+            max_fragment,
         };
         self.run(|s| s.insert(entry));
     }
@@ -249,6 +268,8 @@ pub(crate) struct Found {
     pub(crate) by_ticket: bool,
     /// The `server_name` host name the session was created for, if the original hello had one.
     pub(crate) server_name: Option<String>,
+    /// The negotiated `max_fragment_length`, which the resumed connection keeps (RFC 6066 section 4).
+    pub(crate) max_fragment: Option<MaxFragmentLength>,
 }
 
 /// Whether a session created for `stored` may be resumed by a hello carrying `offered` (RFC 6066 section 3: the
@@ -349,6 +370,7 @@ impl Resumption12 {
         suite: u16,
         ems: bool,
         server_name: Option<&str>,
+        max_fragment: Option<MaxFragmentLength>,
     ) -> Result<Vec<u8>> {
         let key = self
             .ticket_key
@@ -372,6 +394,7 @@ impl Resumption12 {
                 })?;
             }
         }
+        w.u8(max_fragment.map_or(0, MaxFragmentLength::code));
         let ticket = key.seal(CONTEXT12, nonce, w.as_slice());
         let mut plain = w.into_vec();
         ct::zeroize(&mut plain);
@@ -406,6 +429,10 @@ impl Found {
             1 => Some(String::from_utf8(r.vec16().ok()?.peek_rest().to_vec()).ok()?),
             _ => return None,
         };
+        let max_fragment = match r.u8().ok()? {
+            0 => None,
+            code => Some(MaxFragmentLength::from_code(code)?),
+        };
         r.finish().ok()?;
         Some(Self {
             master,
@@ -414,6 +441,7 @@ impl Found {
             created_ms: (u64::from(hi) << 32) | u64::from(lo),
             by_ticket: false,
             server_name,
+            max_fragment,
         })
     }
 }
@@ -493,7 +521,14 @@ mod tests {
     fn a_ticket_round_trips_and_expires() {
         let r = settings(1_000);
         let body = r
-            .issue(&mut Counter(0), &[7; 48], 0xcca9, true, Some("t.example"))
+            .issue(
+                &mut Counter(0),
+                &[7; 48],
+                0xcca9,
+                true,
+                Some("t.example"),
+                Some(MaxFragmentLength::Octets1024),
+            )
             .unwrap();
         // lifetime_hint, then the ticket as a vector.
         let ticket = &body[6..];
@@ -508,10 +543,15 @@ mod tests {
             ([7; 48], 0xcca9, true, 1_000, true)
         );
         assert_eq!(f.server_name.as_deref(), Some("t.example"));
+        assert_eq!(f.max_fragment, Some(MaxFragmentLength::Octets1024));
         let none = r
-            .issue(&mut Counter(0), &[7; 48], 0xcca9, true, None)
+            .issue(&mut Counter(0), &[7; 48], 0xcca9, true, None, None)
             .unwrap();
-        assert_eq!(r.find(Some(&none[6..]), b"").unwrap().server_name, None);
+        let none = r.find(Some(&none[6..]), b"").unwrap();
+        assert_eq!(
+            (none.server_name.as_deref(), none.max_fragment),
+            (None, None)
+        );
         // Fresh strictly inside the age limit, in the caller's clock, and never from the future.
         assert!(settings(1_000 + 99_999).find(Some(ticket), b"").is_some());
         assert!(settings(1_000 + 100_000).find(Some(ticket), b"").is_none());
@@ -526,7 +566,7 @@ mod tests {
         let mut sealed_record = alloc::vec![RECORD_VERSION, 0xc0, 0x2b, 1];
         sealed_record.extend_from_slice(&[1; 48]);
         sealed_record.extend_from_slice(&1_000u64.to_be_bytes());
-        sealed_record.push(0);
+        sealed_record.extend_from_slice(&[0, 0]);
         let sealed13 = TicketKey::new([5; 32])
             .seal(b"tlskit tls13 ticket v1", [1; NONCE_LEN], &sealed_record)
             .unwrap();

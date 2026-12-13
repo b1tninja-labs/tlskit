@@ -68,8 +68,8 @@ use crate::tls12::{
     derive_master_secret, finished_verify_data,
 };
 use crate::tls12_msg::{
-    self as msg, Bulk, CipherSuite, KeyExchange, NamedGroup, PrfHash, SuiteParams, extension_type,
-    handshake_type,
+    self as msg, Bulk, CipherSuite, KeyExchange, MaxFragmentLength, NamedGroup, PrfHash,
+    SuiteParams, extension_type, handshake_type,
 };
 use crate::tls12_server_resume::{Found, Resumption12, server_names_match};
 use crate::wire::{Reader, Writer};
@@ -319,6 +319,8 @@ struct Hello<'a> {
     ticket: Option<&'a [u8]>,
     /// `status_request` with the status type `ocsp` (RFC 6066 section 8).
     status_ocsp: bool,
+    /// `max_fragment_length` (RFC 6066 section 4).
+    max_fragment: Option<MaxFragmentLength>,
 }
 
 /// What selection chose.
@@ -384,6 +386,7 @@ fn parse_client_hello(body: &[u8], dtls: bool) -> Step<Hello<'_>> {
         session_id: sid.peek_rest(),
         ticket: None,
         status_ocsp: false,
+        max_fragment: None,
     };
     // Extensions are present exactly when octets follow the compression methods (RFC 5246 section 7.4.1.2).
     if !r.is_empty() {
@@ -405,6 +408,15 @@ fn parse_client_hello(body: &[u8], dtls: bool) -> Step<Hello<'_>> {
 
 fn parse_extension<'a>(h: &mut Hello<'a>, t: u16, mut data: Reader<'a>) -> Step<()> {
     match t {
+        extension_type::MAX_FRAGMENT_LENGTH => {
+            // RFC 6066 section 4: any value but the four defined MUST be illegal_parameter.
+            let code = dec(data.u8())?;
+            dec(data.finish())?;
+            let Some(length) = MaxFragmentLength::from_code(code) else {
+                return fail(Alert::IllegalParameter, "max_fragment_length value");
+            };
+            h.max_fragment = Some(length);
+        }
         extension_type::SERVER_NAME => {
             let mut list = dec(data.vec16())?;
             dec(data.finish())?;
@@ -549,6 +561,8 @@ pub struct ServerHandshake {
     client_chain: Vec<Vec<u8>>,
     client_scheme: Option<SignatureScheme>,
     client_authenticated: bool,
+    /// The `max_fragment_length` in effect: agreed to in this handshake, or the resumed session's.
+    fragment: Option<MaxFragmentLength>,
 }
 
 /// What the engine needs to speak DTLS 1.2 instead of TLS 1.2 (see [`ServerHandshake::new_dtls`]).
@@ -668,6 +682,7 @@ impl ServerHandshake {
             client_chain: Vec::new(),
             client_scheme: None,
             client_authenticated: false,
+            fragment: None,
         })
     }
 
@@ -677,6 +692,15 @@ impl ServerHandshake {
     pub fn with_client_authenticator(mut self, auth: Box<dyn Authenticator + Send>) -> Self {
         self.authenticator = Some(auth);
         self
+    }
+
+    /// The `max_fragment_length` in effect once the `ClientHello` is accepted: the server agrees to every legal
+    /// request over TLS (never over DTLS), and a resumed session keeps the length it was made with. [`Server`]
+    /// applies it to its records; a caller that frames the engine's messages itself must honour it (RFC 6066
+    /// section 4).
+    #[must_use]
+    pub const fn max_fragment_length(&self) -> Option<MaxFragmentLength> {
+        self.fragment
     }
 
     /// The client's chain exactly as the Authenticator saw it (opaque DER, leaf first); empty when the client
@@ -923,6 +947,8 @@ impl ServerHandshake {
             random[24..].copy_from_slice(&DOWNGRADE_TLS12);
         }
         self.server_random = random;
+        // RFC 6066 section 1.1: the hello's extension is ignored and not echoed; the session's length applies.
+        self.fragment = found.max_fragment;
         let renew = found.by_ticket
             && self
                 .resumption
@@ -965,6 +991,7 @@ impl ServerHandshake {
                 found.suite,
                 ems,
                 found.server_name.as_deref(),
+                found.max_fragment,
             ))?;
             out.push(self.record_msg(NEW_SESSION_TICKET, &body)?);
         }
@@ -1478,6 +1505,7 @@ impl ServerHandshake {
             random[24..].copy_from_slice(&DOWNGRADE_TLS12);
         }
         self.server_random = random;
+        self.fragment = h.max_fragment.filter(|_| self.dtls.is_none());
 
         let ecc = choice.params.kx != KeyExchange::Rsa;
         // A stapled response, only for a client that asked (RFC 6066 section 8: a server MUST NOT send the message
@@ -1501,6 +1529,13 @@ impl ServerHandshake {
             if self.secure_renegotiation {
                 w.u16(extension_type::RENEGOTIATION_INFO);
                 w.vec16(|w| w.vec8(|_| Ok(())))?;
+            }
+            if let Some(length) = self.fragment {
+                w.u16(extension_type::MAX_FRAGMENT_LENGTH);
+                w.vec16(|w| {
+                    w.u8(length.code());
+                    Ok(())
+                })?;
             }
             if ems {
                 w.u16(extension_type::EXTENDED_MASTER_SECRET);
@@ -1822,6 +1857,7 @@ impl ServerHandshake {
                     suite.0,
                     ems,
                     self.client_server_name.as_deref(),
+                    self.fragment,
                 );
                 match body {
                     Ok(body) => out.push(self.record_msg(NEW_SESSION_TICKET, &body)?),
@@ -1838,13 +1874,14 @@ impl ServerHandshake {
         if !self.new_session_id.is_empty() {
             if let Some(r) = self.resumption.as_deref() {
                 if let Some(c) = &r.cache {
-                    c.insert(
+                    c.insert_limited(
                         &self.new_session_id,
                         &master,
                         suite.0,
                         ems,
                         r.now_ms,
                         self.client_server_name.as_deref(),
+                        self.fragment,
                     );
                 }
             }
@@ -2086,6 +2123,11 @@ impl Server {
                     if m.msg_type == handshake_type::CLIENT_HELLO {
                         // The ClientHello record may carry any {3,XX} (RFC 5246 appendix E.1); the rest 0x0303.
                         self.rx.set_version_negotiated();
+                        // Before the flight goes out: the ServerHello's answer is fragmented to the new length.
+                        if let Some(length) = self.hs.max_fragment_length() {
+                            self.tx.set_max_fragment(length.octets())?;
+                            self.rx.set_max_fragment(length.octets())?;
+                        }
                     }
                     self.apply(outs)?;
                 }

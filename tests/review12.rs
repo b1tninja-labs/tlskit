@@ -3507,7 +3507,6 @@ fn extensions_the_server_does_not_implement_are_ignored_and_never_echoed() {
     for (name, e) in [
         ("padding(21), zero filled", ext(21, &[0; 40])),
         ("padding(21), empty", ext(21, &[])),
-        ("max_fragment_length(1)", ext(1, &[1])),
         ("client_certificate_url(2)", ext(2, &[])),
         ("trusted_ca_keys(3)", ext(3, &v16(&[]))),
         ("truncated_hmac(4)", ext(4, &[])),

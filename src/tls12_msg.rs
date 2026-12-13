@@ -47,6 +47,8 @@ pub mod handshake_type {
 pub mod extension_type {
     /// `server_name` (RFC 6066 section 3, code point from RFC 9846 section 4.3).
     pub const SERVER_NAME: u16 = 0;
+    /// `max_fragment_length` (RFC 6066 section 4; code point 1 in the IANA registry).
+    pub const MAX_FRAGMENT_LENGTH: u16 = 1;
     /// `status_request` (RFC 6066 section 8; code point 5 as the TLS 1.3 engine lists it).
     pub const STATUS_REQUEST: u16 = 5;
     /// `supported_groups`, the `elliptic_curves` of RFC 8422 section 5.1.
@@ -63,6 +65,50 @@ pub mod extension_type {
     pub const EXTENDED_MASTER_SECRET: u16 = 0x0017;
     /// `renegotiation_info` (RFC 5746 section 3.2).
     pub const RENEGOTIATION_INFO: u16 = 0xff01;
+}
+
+/// The `MaxFragmentLength` values of RFC 6066 section 4: the only plaintext record limits a client may ask for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MaxFragmentLength {
+    /// 2^9 octets, code 1.
+    Octets512,
+    /// 2^10 octets, code 2.
+    Octets1024,
+    /// 2^11 octets, code 3.
+    Octets2048,
+    /// 2^12 octets, code 4.
+    Octets4096,
+}
+
+impl MaxFragmentLength {
+    /// The one-octet `extension_data`.
+    #[must_use]
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::Octets512 => 1,
+            Self::Octets1024 => 2,
+            Self::Octets2048 => 3,
+            Self::Octets4096 => 4,
+        }
+    }
+
+    /// The value for a code, `None` for any other (a server answers that with `illegal_parameter`).
+    #[must_use]
+    pub const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(Self::Octets512),
+            2 => Some(Self::Octets1024),
+            3 => Some(Self::Octets2048),
+            4 => Some(Self::Octets4096),
+            _ => None,
+        }
+    }
+
+    /// The longest plaintext fragment either side may send.
+    #[must_use]
+    pub const fn octets(self) -> usize {
+        256 << self.code()
+    }
 }
 
 /// The key exchange a cipher suite uses.
