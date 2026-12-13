@@ -359,8 +359,13 @@ Read through `rfc_read` (ranges are the tool's line ranges): RFC 2246 sections 4
 (4424-4470); RFC 8996 sections 4 and 5; RFC 3268 and RFC 4492 code points by `rfc_grep`; RFC 4492 sections 5.4 (1060-1140) and 5.10 (1455-1490); RFC 5746 sections 3.2 to 3.4 (246-361) and 4.1
 (482-519); RFC 7627 sections 3, 4 and 6.2 (260-312, 595-608); RFC 7457 section 2.3; RFC 5246 section 9; RFC 1321 sections 3.1 to 3.5 (134-300), the reference constants (726-800 and the
 `rfc_grep` list for 710-725) and A.5 (1150-1170). Errata read through `rfc_errata`: RFC 4346 (116, 117 held; 1075, 1896 verified), RFC 2246 (3481 rejected, 3482 held), RFC 1321 (550 to
-553 and 585 verified, editorial or about the reference driver). Not read: RFC 2246 sections 6.1, 7.2, 7.3, 7.4.2, appendix E.1 and F; RFC 4346 sections 7.2.2 (beyond erratum 1896) and
-7.4; RFC 4492 sections 5.1 to 5.3 and 5.7; RFC 5746 sections 3.5 on; RFC 7627 section 5.3; RFC 7465; RFC 5705; FIPS 46-3 and SP 800-67; [MS-RDPBCGR].
+553 and 585 verified, editorial or about the reference driver). Not read: RFC 2246 sections 6.1, 7.2 beyond 7.2.1, 7.4.2, appendix E.1 and F; RFC 4346 section 7.4
+beyond the parts named below; RFC 4492 sections 5.1 to 5.3 and 5.7; RFC 5746 sections 3.5 on; RFC 7465; FIPS 46-3 and SP 800-67; [MS-RDPBCGR].
+
+Added for resumption, client certificates and exporters (2026-12-13): RFC 2246 sections 7.2.1, 7.3, 7.4.4, 7.4.6, 7.4.8; RFC 4346 sections
+7.2 (with 7.2.1 and 7.2.2), 7.4.1.2, 7.4.1.3, 7.4.6, 7.4.8, and appendix D.3 by `rfc_grep`; RFC 7627 sections 5.3 and 5.4; RFC 4492 sections 3.1,
+5.5 and 5.8; RFC 5705 sections 1, 4 and 5; RFC 9266 section 2. Errata through `rfc_errata`: RFC 4492 (2389, 3652, 4783 verified, none touches
+the client signature), RFC 5705 (4395, notation), RFC 7627 (none).
 
 ## secp521r1 and the RFC 7919 groups (branch `groups`, 2026-12-05; reading record `docs/notes/groups.md`)
 
