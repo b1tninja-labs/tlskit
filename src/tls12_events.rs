@@ -9,7 +9,9 @@
 /// The message is never part of the handshake hashes and is never answered with a `ClientHello`: the crate does not
 /// renegotiate. RFC 5246 section 7.4.1.1 lets a client ignore it or answer with a `no_renegotiation` alert; the
 /// policy picks one for every state of the connection, the middle of a handshake included (a peer such as Windows
-/// does not ignore a `HelloRequest`, so a client that wants to be seen refusing must refuse then too).
+/// does not ignore a `HelloRequest`, so a client that wants to be seen refusing must refuse then too). In the middle
+/// of a handshake only the first one is answered and the rest are ignored, so that a peer that has not authenticated
+/// cannot make the client queue output without end.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum HelloRequestPolicy {
     /// Say nothing and carry on.

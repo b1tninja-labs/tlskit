@@ -445,6 +445,8 @@ pub struct Handshake {
     expected_server_finished: Vec<u8>,
     pending_alert: Option<Alert>,
     hello_request: HelloRequestPolicy,
+    /// A `HelloRequest` of the handshake under way has been refused; later ones of it are ignored.
+    hello_refused: bool,
     auth_pending: bool,
     /// Resumption state; `None` unless the caller asked for resumption (off by default).
     resume: Option<Box<resume12::ResumeState>>,
@@ -808,6 +810,7 @@ impl Handshake {
             expected_server_finished: Vec::new(),
             pending_alert: None,
             hello_request: HelloRequestPolicy::default(),
+            hello_refused: false,
             auth_pending: false,
             resume: None,
             dtls: None,
@@ -1272,12 +1275,18 @@ impl Handshake {
     fn on_handshake(&mut self, message: &[u8], auth: &mut dyn Authenticator) -> Step<Vec<Output>> {
         let (t, body) = dec(self.split_message(message))?;
         if t == handshake_type::HELLO_REQUEST {
-            // Never hashed, never renegotiated; answered by policy in every state (RFC 5246 section 7.4.1.1).
+            // Never hashed, never renegotiated; answered by policy (RFC 5246 section 7.4.1.1).
             if !body.is_empty() {
                 return fail(Alert::DecodeError, "HelloRequest has a body");
             }
             let live = !matches!(self.state, State::Closing | State::Closed | State::Failed);
-            if live && self.hello_request == HelloRequestPolicy::RefuseWithNoRenegotiation {
+            // Mid-handshake only the first is answered: an unauthenticated peer must not be able to make the client
+            // queue output without end.
+            if live
+                && self.hello_request == HelloRequestPolicy::RefuseWithNoRenegotiation
+                && (self.state == State::Established
+                    || !core::mem::replace(&mut self.hello_refused, true))
+            {
                 return Ok(vec![Output::Alert {
                     fatal: false,
                     alert: Alert::NoRenegotiation,

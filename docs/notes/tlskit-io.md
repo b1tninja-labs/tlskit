@@ -38,7 +38,7 @@ workspace (owner decision 2026-12-04; `docs/notes/workspace.md`).
   `dtls_server::Server`; every engine reports `tls::Event` (`tls12::Event::Closed` is `PeerClosed`, `dtls::Event::Alert` is
   `AlertReceived`). The test-peer servers have no `transport_closed`, so the driver itself queues `TruncatedClose` for an
   end of stream without `close_notify`.
-- `tcp::TcpDriver`: blocking reads with the time left as the read timeout, a write timeout of 30 s, `TCP_NODELAY`. A
+- `tcp::TcpDriver`: blocking reads with the time left as the read timeout, writes bounded by the same deadline (30 s for `send` and `close`, which take none; after a write times out nothing more is written), `TCP_NODELAY`. A
   reset or an abort on read is treated as the end of the stream (a truncation), not an I/O error. On an engine error the
   alert the engine queued is written before the error is returned; an alert received is reported as
   `DriveError::AlertReceived` and not as `Tls`.

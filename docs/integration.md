@@ -66,7 +66,7 @@ single `write`; the Windows server needs each in one unfragmented TLS record ([M
   (`eof_without_close_notify_is_reported`). A HelloRequest is refused, not ignored
   (`hello_request_is_refused_not_ignored`): `tls12::Client::set_hello_request_policy(HelloRequestPolicy::Ignore |
   RefuseWithNoRenegotiation)`, default refuse (a warning `no_renegotiation`, 100), applied in every state including
-  the middle of a handshake; the message is never hashed. TLS 1.3 has no HelloRequest (renegotiation is gone), so
+  the middle of a handshake, where only the first is answered; the message is never hashed. TLS 1.3 has no HelloRequest (renegotiation is gone), so
   there is no policy there and a handshake message of type 0 is `unexpected_message`.
 - Alerts and endings, both versions: `abort_with_alert(Alert)` (fatal alerts only; closure alerts are `close()`),
   `Event::AlertSent` / `Event::AlertReceived` (TLS 1.2 gained the latter), and `transport_closed()`, which raises
