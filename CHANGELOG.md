@@ -67,7 +67,11 @@ Also: the trait `tlskit_cli::connect::View` has a new required method, `external
 
 ### Added
 
-* `tlskit_pki::pin`: `SpkiPin` (read from `spki-sha256:<hex>` or base64) and `SpkiPinAuthenticator`, a ready-made
+* `tlskit` has a feature `pki`, off by default: the modules `tlskit::spki` (a certificate's public key, SHA-256
+  fingerprints and pins) and `tlskit::pin`, and the optional first-party dependency `x509kit`. `tlskit-pki` turns it on
+  and re-exports both; its `spki` functions keep their signatures and error type. **Releasing it needs an `x509kit`
+  newer than 0.1.0 on crates.io** (`docs/notes/packaging.md`).
+* `tlskit::pin` (also `tlskit_pki::pin`): `SpkiPin` (read from `spki-sha256:<hex>` or base64) and `SpkiPinAuthenticator`, a ready-made
   `Authenticator` that accepts a server (or, on a server, a client) only when the SHA-256 of the leaf's
   `SubjectPublicKeyInfo` is a configured pin and the handshake signature verifies under that key. It checks no name,
   validity date, revocation or chain. `tlskit connect --pin spki-sha256:` reads and matches pins through it.

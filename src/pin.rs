@@ -1,10 +1,10 @@
-//! SPKI pinning: an [`Authenticator`] that trusts a peer because its public key is one the caller listed.
+//! Behind the `pki` feature. SPKI pinning: an [`Authenticator`] that trusts a peer because its public key is one the caller listed.
 //!
 //! A pin is the SHA-256 of a `SubjectPublicKeyInfo` encoding (RFC 7469 section 2.4; RFC 7858 section 4.2 uses the same
 //! fingerprint for DNS over TLS). [`SpkiPinAuthenticator`] accepts a peer only when **both** hold:
 //!
 //! 1. the SPKI of the **leaf**, the first certificate sent, hashes to one of the pins, and
-//! 2. the handshake signature verifies under that same key, through [`tlskit::sigverify::verify`] with the `scheme`,
+//! 2. the handshake signature verifies under that same key, through [`crate::sigverify::verify`] with the `scheme`,
 //!    `signed_content`, `signature` and `version` the engine handed over.
 //!
 //! The second is what makes the first mean anything: certificates are public, and a server that copies one but does not
@@ -26,7 +26,7 @@
 //!
 //! # Limits
 //!
-//! * [`tlskit::sigverify::verify`] is the strict form. In TLS 1.2 it refuses SHA-1 schemes and an ECDSA hash weaker
+//! * [`crate::sigverify::verify`] is the strict form. In TLS 1.2 it refuses SHA-1 schemes and an ECDSA hash weaker
 //!   than the key's curve: a TLS 1.2 server that signs with SHA-256 under a P-384 or P-521 key is rejected with
 //!   `illegal_parameter`. TLS 1.3 ties the hash to the curve and is not affected.
 //! * Raw public keys (RFC 7250) and TLS 1.2 RSA key transport are refused (the trait's defaults).
@@ -48,7 +48,7 @@
 //!
 //! ```no_run
 //! use tlskit::tls::{Client, ConfigBuilder, Random};
-//! use tlskit_pki::pin::{SpkiPin, SpkiPinAuthenticator};
+//! use tlskit::pin::{SpkiPin, SpkiPinAuthenticator};
 //!
 //! # fn connect(rng: Box<dyn Random + Send>) -> Result<(), Box<dyn std::error::Error>> {
 //! // The key in use and the next one, so that the server can change keys.
@@ -68,17 +68,17 @@
 //! # }
 //! ```
 
-use std::fmt;
-use std::str::FromStr;
+use alloc::vec::Vec;
+use core::fmt;
+use core::str::FromStr;
 
-use tlskit::Alert;
-use tlskit::auth::{
+use crate::Alert;
+use crate::auth::{
     Authenticator, ClientAuth, ProtocolVersion, ServerAuth, SignatureScheme, Verdict,
 };
-use tlskit::sigverify;
-
-use crate::error::{Error, Result};
-use crate::spki;
+use crate::base64;
+use crate::sigverify;
+use crate::spki::{self, Error, Result};
 
 /// The prefix of the hexadecimal pin text, as `tlskit connect --pin` takes it.
 const PREFIX: &str = "spki-sha256:";
@@ -130,9 +130,7 @@ impl FromStr for SpkiPin {
     fn from_str(text: &str) -> Result<Self> {
         let digest = match text.strip_prefix(PREFIX) {
             Some(hex) => unhex(hex),
-            None => pemkit::base64::decode(text.as_bytes())
-                .ok()
-                .and_then(|v| v.try_into().ok()),
+            None => base64::decode(text.as_bytes()).and_then(|v| v.try_into().ok()),
         };
         digest.map(Self).ok_or(Error::Invalid(
             "a pin is `spki-sha256:<64 hex digits>` or the 44 characters of base64 of a SHA-256 digest",
@@ -167,8 +165,8 @@ impl fmt::Display for SpkiPin {
 /// An [`Authenticator`] that accepts a peer only for a pinned leaf public key and a handshake signature made with it.
 /// See the [module documentation](self) for what it does not check and for the alerts.
 ///
-/// A client gives it to [`tlskit::tls::Client`] (or any client engine) to judge the server. A server that requests
-/// client certificates can give it to [`tlskit::tls::Server::with_client_authenticator`] to admit pinned client keys
+/// A client gives it to [`crate::tls::Client`] (or any client engine) to judge the server. A server that requests
+/// client certificates can give it to [`crate::tls::Server::with_client_authenticator`] to admit pinned client keys
 /// by the same rules. Use one value for each role: the pins of servers and of clients are different lists.
 #[derive(Clone, Debug)]
 pub struct SpkiPinAuthenticator {
@@ -225,7 +223,7 @@ impl SpkiPinAuthenticator {
             version,
         ) {
             Ok(()) => Verdict::Accept,
-            Err(tlskit::Error::Alert(alert)) => Verdict::Reject(alert),
+            Err(crate::Error::Alert(alert)) => Verdict::Reject(alert),
             Err(_) => Verdict::Reject(Alert::IllegalParameter),
         }
     }

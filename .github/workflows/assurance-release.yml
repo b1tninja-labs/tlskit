@@ -44,13 +44,13 @@ jobs:
           path: x509kit
       - uses: dtolnay/rust-toolchain@stable
       - name: cargo test --release
-        run: cargo test --release
+        run: cargo test --release --features pki
       # Release builds drop overflow checks by default; turning them back on finds arithmetic that silently
       # relies on wrapping, on the larger inputs a release build can afford.
       - name: cargo test --release with overflow checks
         env:
           RUSTFLAGS: -C overflow-checks=on
-        run: cargo test --release
+        run: cargo test --release --features pki
   timing:
     runs-on: ubuntu-latest
     timeout-minutes: 30

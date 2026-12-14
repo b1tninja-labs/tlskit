@@ -2601,7 +2601,7 @@ impl<A: Authenticator> Client<A> {
     }
 
     /// The `tls-server-end-point` channel binding (RFC 5929 section 4.1): the digest of the server's leaf certificate
-    /// as received. The crate parses no certificate, so the caller says which hash the certificate's signature
+    /// as received. The engines parse no certificate, so the caller says which hash the certificate's signature
     /// algorithm uses ([`CertSignatureHash`]). `None` when there is no certificate (before the `Certificate`
     /// message, or in a resumed handshake).
     #[must_use]

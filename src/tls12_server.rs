@@ -19,7 +19,7 @@
 //!
 //! # Trust and keys
 //!
-//! The crate parses no X.509. The caller supplies each [`Credential`]: the certificate chain as opaque octets, a
+//! The engines parse no X.509. The caller supplies each [`Credential`]: the certificate chain as opaque octets, a
 //! [`Signer`] that signs the `ServerKeyExchange` content, and, only for the opt-in RSA key transport, the RSA
 //! private key that decrypts the premaster secret. The engine never looks inside the chain.
 //!

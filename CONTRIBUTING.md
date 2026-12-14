@@ -35,6 +35,9 @@ Run these in the workspace root before a change is done; CI runs them too.
     cargo build --workspace
     cargo +1.85 build --workspace
 
+The workspace builds the core with its `pki` feature on, so CI also runs clippy, the tests, doc and the builds for
+`-p tlskit` without and with `--features pki` (`AGENTS.md`, Commands).
+
 CI also builds the core package (`-p tlskit`) for `thumbv7em-none-eabi` and `x86_64-unknown-none` and runs the one-million-iteration X25519 vector in a release
 build (`cargo test --release --test ec_x25519 rfc7748_5_2_iterated_1000000`); that test is ignored in debug builds.
 The `--ignored` tests are `not implemented` stubs and are not part of CI.

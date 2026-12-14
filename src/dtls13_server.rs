@@ -79,7 +79,7 @@ pub struct Config {
     pub cipher_suites: Vec<CipherSuite>,
     /// The groups the server accepts, most preferred first.
     pub groups: Vec<NamedGroup>,
-    /// The certificate chain, leaf first, as opaque DER (the crate parses no X.509).
+    /// The certificate chain, leaf first, as opaque DER (the engines parse no X.509).
     pub certificate_chain: Vec<Vec<u8>>,
     /// The ALPN protocols the server speaks, most preferred first (empty: ALPN is not used). When the client offers
     /// ALPN and none matches, the handshake fails with `no_application_protocol`.

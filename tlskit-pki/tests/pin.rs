@@ -14,10 +14,10 @@ use tlskit::auth::{
     ServerAuth, SignatureScheme, Verdict,
 };
 use tlskit::signer::{EcdsaSigner, RsaPkcs1Signer, RsaPssSigner};
+use tlskit::spki::Error;
 use tlskit::tls::{Client, Config, ConfigBuilder, Random, RandomError, Server, ServerTls13};
 use tlskit::tls12_server::{Credential, ServerConfig as Config12, Signer as Signer12};
 use tlskit::tls13_server::ServerConfig as Config13;
-use tlskit_pki::Error;
 use tlskit_pki::key::{self, PrivateKey};
 use tlskit_pki::pin::{SpkiPin, SpkiPinAuthenticator};
 

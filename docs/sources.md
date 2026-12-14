@@ -601,3 +601,9 @@ Read from the vendor pages on 2026-12-12, not through `primarysource` (no `cite:
 - `iana_search` and `iana_cite`, "TLS Application-Layer Protocol Negotiation (ALPN) Protocol IDs" (file updated
   2026-11-30): `dot` (RFC 7858; span sha256:7f29804f4b69b8f6), `http/1.1` (RFC 9112; span sha256:b65061cd250277b0),
   `h2` (RFC 9113; span sha256:98679e284ec6cd9e).
+
+## The pin's base64 in the core (feature `pki`, 2026-12-13)
+
+- `rfc_read`: RFC 4648 (PROPOSED STANDARD, current) §4: the base 64 alphabet (table 1) and padding; §3.5 ¶1-2: encoders
+  MUST set the pad bits to zero and a decoder MAY reject others (`src/base64.rs` rejects them); §10: the test vectors.
+  `rfc_errata` for §3.5: one verified editorial erratum (grammar), no effect.

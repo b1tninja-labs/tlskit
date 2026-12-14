@@ -30,10 +30,12 @@ handshake engines (`tls12`, `tls13`, `dtls`), with `resume`, `exporter` and `aut
 `docs/layout.md`.
 
 **Trust is the caller's.** The engine hands an `Authenticator` the certificate chain as opaque octets together with the
-signature scheme, the signed content and the signature, and gets accept or reject (with the alert to send). The crate
-parses no X.509 and does not verify a certificate's signature; the caller does, with whatever X.509 library it has
+signature scheme, the signed content and the signature, and gets accept or reject (with the alert to send). The engines
+parse no X.509 and do not verify a certificate's signature; the caller does, with whatever X.509 library it has
 (`rdpkit` has one), and may use this crate's `rsa` and `ecdsa` verify primitives for the check. This is the model
 `tlswire` and `rdpkit`'s `X509Trust` already use. An engine never proceeds to application data after a reject.
+Since 2026-12-13 (D27) the optional feature `pki`, off by default, gives the caller a ready-made `Authenticator` that
+pins a certificate's public key (`spki`, `pin`); it validates no path.
 
 **Scope of the first ladder.**
 
@@ -45,7 +47,7 @@ parses no X.509 and does not verify a certificate's signature; the caller does, 
 - Session resumption, the keying material exporter, and the typed `Alert`.
 - Server roles after the clients, first as the test peer for the loopback rows.
 - **Not built by default:** finite-field Diffie-Hellman for TLS 1.2 (never; RFC 10015 deprecates it) and RSA key transport (refused unless the caller sets an explicit flag; D9),
-  renegotiation, compression, 0-RTT (D5), TLS 1.0 and 1.1 (RFC 8996), any X.509 parsing, any I/O. (Client certificates were
+  renegotiation, compression, 0-RTT (D5), TLS 1.0 and 1.1 (RFC 8996), any X.509 parsing (the `pki` feature of D27 excepted), any I/O. (Client certificates were
   built on 2026-12-05 with caller-supplied credentials: `docs/notes/clientauth.md`.)
 
 **RSA encryption.** RSAES-OAEP does not belong here. RSAES-PKCS1-v1_5 exists only for the flagged TLS 1.2 RSA key
@@ -117,6 +119,7 @@ API or stay test peers).
 
 ## Non-goals
 
-In the core crate: I/O, sockets, a certificate parser or path validator, OCSP and CRL processing, a certificate store, a
-CLI, QUIC (`tlswire` explores it), TLS before 1.2, and any dependency. Since 2026-12-04 the I/O, the clock, the operating-system entropy, the DER
+In the core crate: I/O, sockets, a certificate parser (but for reading the public key, behind `pki`, D27) or a path
+validator, private-key loading, OCSP and CRL processing, a certificate store, a CLI, QUIC (`tlswire` explores it), TLS
+before 1.2, and any dependency other than `cryptokit` and, behind `pki`, `x509kit`. Since 2026-12-04 the I/O, the clock, the operating-system entropy, the DER
 codecs and the command line exist as first-party member crates of the workspace (M11), never in the core.

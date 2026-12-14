@@ -193,7 +193,7 @@ let client = tlskit::tls::Client::new(config, Box::new(SystemRandom), authentica
 
 ## 3. The Authenticator contract
 
-The crate parses no X.509 and never decides trust. When the server's authentication arrives, the engine calls
+The engines parse no X.509 and never decide trust. When the server's authentication arrives, the engine calls
 `Authenticator::authenticate_server(&mut self, &ServerAuth) -> Verdict` once:
 
 * `ServerAuth::version` is the protocol version the handshake negotiated (`auth::ProtocolVersion`: `Tls12`, which
@@ -230,14 +230,14 @@ caller sets `allow_rsa_key_transport` (RFC 10015 deprecates it), and the default
 
 ### Pinning a server's public key
 
-`tlskit-pki` (a workspace member; the core parses no certificate) has a ready-made Authenticator for a client that knows
+With the feature `pki` (off by default) the core has a ready-made Authenticator for a client that knows
 its server's key, such as a DNS over TLS or DNS over HTTPS client with a configured pin set (RFC 7858 section 4.2). It
 accepts only when the SHA-256 of the **leaf** certificate's `SubjectPublicKeyInfo` is one of the pins **and** the
 handshake signature verifies under that key. List the next key beside the current one, so the server can change it.
 
 ```rust,ignore
 use tlskit::tls::{Client, ConfigBuilder};
-use tlskit_pki::pin::{SpkiPin, SpkiPinAuthenticator};
+use tlskit::pin::{SpkiPin, SpkiPinAuthenticator};
 
 // `spki-sha256:<hex>`, the text of `tlskit connect --pin`, or the base64 form.
 let pins: [SpkiPin; 2] = [
@@ -255,7 +255,7 @@ let client = Client::new(config.build().map_err(tlskit::Error::from)?, rng, Spki
 
 Pinning does **not** check the name, the validity dates, revocation or the chain, and a pin of a CA or intermediate key
 never matches. A resumed handshake does not call the Authenticator again. The module documentation of
-`tlskit_pki::pin` lists the alerts and the limits.
+`tlskit::pin` lists the alerts and the limits. `tlskit-pki` re-exports the module as `tlskit_pki::pin`.
 
 ### Deferring the verdict
 
@@ -549,7 +549,8 @@ fn main() -> tlskit::Result<()> {
 
 ## 9. What is not provided
 
-* **No X.509.** No certificate parser, path validation, name matching, revocation or trust store. That is your
+* **No X.509 validation.** No path validation, name matching, revocation or trust store, and no certificate parser
+  unless `pki` is on, which reads the public key only. That is your
   Authenticator.
 * **No I/O.** No sockets, no threads, no async runtime, no timers.
 * **No randomness source and no clock.** Both are supplied by the caller (section 2).

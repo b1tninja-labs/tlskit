@@ -11,7 +11,7 @@ decrypt them first.
 
 ## Pin a server
 
-`pin::SpkiPinAuthenticator` is an `Authenticator` that accepts only the server whose leaf public key matches one of the
+`pin::SpkiPinAuthenticator` (the core's `tlskit::pin`, behind its `pki` feature, re-exported here) is an `Authenticator` that accepts only the server whose leaf public key matches one of the
 configured pins and that proves possession of it. It does not check the name, validity dates, revocation or the chain
 (the module documentation says what that means). The example is compiled but not run (it reads files).
 

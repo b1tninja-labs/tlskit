@@ -17,7 +17,7 @@
 //! * The key schedule (7.1), traffic keys (7.3), KeyUpdate (4.7.3, 7.2), the exporter and resumption secrets
 //!   (derived and kept; the exporter and resumption APIs belong to milestone M6).
 //! * EncryptedExtensions (4.4.1), CertificateRequest (4.4.2), Certificate (4.5.1) and CertificateVerify (4.5.2),
-//!   handed to the caller's [`Authenticator`]; the crate parses no certificate and verifies no signature itself.
+//!   handed to the caller's [`Authenticator`]; the engines parse no certificate and verify no signature themselves.
 //! * Finished (4.5.3) with a constant-time comparison; NewSessionTicket (4.7.1) is checked and ignored.
 //! * Alerts (6): every error alert is fatal, `close_notify` closes.
 //!
@@ -40,7 +40,7 @@
 //! A CertificateRequest (4.4.2) is answered from the credentials the caller gave with
 //! [`Handshake::set_client_credentials`]: the first one whose signer has a scheme the request's
 //! `signature_algorithms` lists (and a `CertificateVerify` may carry) and whose issuers fit the request's
-//! `certificate_authorities` (matched as octets; the crate parses no certificate, decision D8) is sent as Certificate
+//! `certificate_authorities` (matched as octets; the engines parse no certificate, decision D8) is sent as Certificate
 //! and CertificateVerify (4.5.1, 4.5.2, context string `TLS 1.3, client CertificateVerify`). With none, the
 //! [`CertificateRequestPolicy`] decides: an empty Certificate (the default) or an alert. `post_handshake_auth` is
 //! offered only when the caller lists [`ClientExtension::PostHandshakeAuth`]; a post-handshake CertificateRequest
@@ -2841,7 +2841,7 @@ impl<A: Authenticator> Handshake<A> {
     }
 
     /// The server's certificate chain exactly as the Authenticator saw it (opaque DER, leaf first); empty before
-    /// the Certificate message (a failure clears it). The crate parses none of it.
+    /// the Certificate message (a failure clears it). The engines parse none of it.
     #[must_use]
     pub fn peer_certificates(&self) -> &[Vec<u8>] {
         &self.chain

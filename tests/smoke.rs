@@ -9,31 +9,87 @@ fn public_api_names_the_crate() {
 /// (`sha1` and `md5` are not on by default, and TLS 1.0 to 1.2 need both).
 const CRYPTOKIT: &str = r#"cryptokit = { version = "0.1.0", features = ["full"] }"#;
 
-/// The core crate depends on `cryptokit` and nothing else: no other entry, no dev or build dependencies, no
-/// target-specific table. The manifest is read as text with `std` only.
+/// The core crate's one optional dependency: the first-party X.509 reader, from the sibling checkout, with the version
+/// crates.io will ask for once packaged.
+const X509KIT: &str = r#"x509kit = { version = "0.1.0", path = "../x509kit", optional = true }"#;
+
+/// The whole of the core's `[features]` table: `pki`, off by default, is the only way to `x509kit`.
+const FEATURES: [&str; 2] = ["default = []", r#"pki = ["dep:x509kit"]"#];
+
+/// Without features the core crate depends on `cryptokit` and nothing else; with `pki` also on `x509kit`: no other
+/// entry, no other feature, no dev or build dependencies, no target-specific table. The manifest is read as text with
+/// `std` only.
 #[test]
-fn manifest_declares_only_cryptokit() {
+fn manifest_declares_cryptokit_and_x509kit_behind_pki_only() {
     let manifest =
         std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")).unwrap();
     assert_eq!(core_dependency_offenders(&manifest), Vec::<String>::new());
-    assert!(
-        manifest.lines().any(|l| l.trim() == CRYPTOKIT),
-        "the core takes cryptokit as `{CRYPTOKIT}`"
-    );
+    assert_eq!(feature_offenders(&manifest), Vec::<String>::new());
+    for want in [CRYPTOKIT, X509KIT] {
+        assert!(
+            manifest.lines().any(|l| l.trim() == want),
+            "the core declares `{want}`"
+        );
+    }
+    let features: Vec<&str> = table_lines(&manifest, "[features]");
+    assert_eq!(features, FEATURES);
 }
 
-/// The dependency lines of the core manifest other than the one `[dependencies]` table holding `CRYPTOKIT`.
+/// The entry lines of the table whose header is exactly `header`.
+fn table_lines<'a>(manifest: &'a str, header: &str) -> Vec<&'a str> {
+    let mut inside = false;
+    let mut found = Vec::new();
+    for line in manifest.lines().map(str::trim) {
+        if line.starts_with('[') {
+            inside = line == header;
+        } else if inside && !line.is_empty() && !line.starts_with('#') {
+            found.push(line);
+        }
+    }
+    found
+}
+
+/// The dependency lines of the core manifest other than the `[dependencies]` table holding `CRYPTOKIT` and `X509KIT`.
 fn core_dependency_offenders(manifest: &str) -> Vec<String> {
     let mut found: Vec<String> = dependency_lines(manifest)
         .into_iter()
         .filter(|l| l != "[dependencies]")
         .collect();
-    let mut in_deps = false;
+    found.extend(
+        table_lines(manifest, "[dependencies]")
+            .into_iter()
+            .filter(|l| *l != CRYPTOKIT && *l != X509KIT)
+            .map(str::to_owned),
+    );
+    found
+}
+
+/// What in the manifest defines a feature other than the two lines of `FEATURES`, in any spelling.
+fn feature_offenders(manifest: &str) -> Vec<String> {
+    let names_features = |path: &str| {
+        path.split('.')
+            .any(|s| s.trim().trim_matches(|c| c == '"' || c == '\'') == "features")
+    };
+    let mut found: Vec<String> = table_lines(manifest, "[features]")
+        .into_iter()
+        .filter(|l| !FEATURES.contains(l))
+        .map(str::to_owned)
+        .collect();
     for line in manifest.lines().map(str::trim) {
-        if line.starts_with('[') {
-            in_deps = line == "[dependencies]";
-        } else if in_deps && !line.is_empty() && !line.starts_with('#') && line != CRYPTOKIT {
-            found.push(line.to_owned());
+        if let Some(header) = line.strip_prefix('[') {
+            let header = header.trim_start_matches('[');
+            let end = header.find(']').unwrap_or(header.len());
+            if line != "[features]" && names_features(&header[..end]) {
+                found.push(line.to_owned());
+            }
+        } else if !line.starts_with('#') {
+            // A dotted or inline top-level key: `features.x = []`, `features = { }`.
+            if line
+                .split_once('=')
+                .is_some_and(|(key, _)| names_features(key))
+            {
+                found.push(line.to_owned());
+            }
         }
     }
     found
@@ -41,8 +97,12 @@ fn core_dependency_offenders(manifest: &str) -> Vec<String> {
 
 #[test]
 fn the_core_dependency_check_refuses_anything_else() {
-    let good = format!("[dependencies]\n# why\n{CRYPTOKIT}\n[lints]\nworkspace = true\n");
+    let good = format!(
+        "[features]\n{}\n{}\n[dependencies]\n# why\n{CRYPTOKIT}\n{X509KIT}\n[lints]\nworkspace = true\n",
+        FEATURES[0], FEATURES[1]
+    );
     assert_eq!(core_dependency_offenders(&good), Vec::<String>::new());
+    assert_eq!(feature_offenders(&good), Vec::<String>::new());
     for bad in [
         format!("{good}[dependencies]\nserde = \"1\"\n"),
         format!("[dependencies]\n{CRYPTOKIT}\nserde = \"1\"\n"),
@@ -51,8 +111,25 @@ fn the_core_dependency_check_refuses_anything_else() {
         "[dependencies]\ncryptokit = { path = \"../cryptokit\" }\n".to_owned(),
         "[dependencies]\ncryptokit = { git = \"https://x\" }\n".to_owned(),
         "[dependencies.cryptokit]\nversion = \"1\"\n".to_owned(),
+        // x509kit in any other shape: not optional, without a version or a path, from git, another sibling.
+        "[dependencies]\nx509kit = { version = \"0.1.0\", path = \"../x509kit\" }\n".to_owned(),
+        "[dependencies]\nx509kit = { path = \"../x509kit\", optional = true }\n".to_owned(),
+        "[dependencies]\nx509kit = { version = \"0.1.0\", optional = true }\n".to_owned(),
+        "[dependencies]\nx509kit = { git = \"https://x\", optional = true }\n".to_owned(),
+        "[dependencies]\npemkit = { version = \"0.1.0\", path = \"../pemkit\", optional = true }\n"
+            .to_owned(),
     ] {
         assert!(!core_dependency_offenders(&bad).is_empty(), "missed: {bad}");
+    }
+    for bad in [
+        "[features]\ndefault = [\"pki\"]\n",
+        "[features]\nx509 = [\"dep:x509kit\"]\n",
+        "[features]\npki = [\"dep:x509kit\", \"cryptokit/x\"]\n",
+        "[features.pki]\n",
+        "features.all = [\"pki\"]\n",
+        "features = { default = [\"pki\"] }\n",
+    ] {
+        assert!(!feature_offenders(bad).is_empty(), "missed: {bad}");
     }
 }
 
@@ -75,7 +152,8 @@ fn member_names(root_manifest: &str) -> Vec<String> {
 
 /// First-party crates of the portfolio that live outside this repository, as `(package, path from a member directory)`.
 /// A non-core member may depend on them by `path` (the portfolio convention for sibling projects: a checkout next to
-/// this one); nothing else outside the workspace is allowed, and the core `tlskit` never may.
+/// this one); nothing else outside the workspace is allowed. The core `tlskit` may name only `x509kit`, and only as
+/// `X509KIT` above.
 const SIBLINGS: [(&str, &str); 2] = [("pemkit", "../../pemkit"), ("x509kit", "../../x509kit")];
 
 /// The repositories every cargo job of CI checks out beside this one: the `SIBLINGS`, plus `berkit`, which no member names but which `pemkit` and `x509kit` do, by `../berkit/crates/berkit` from their own directories. Cargo loads
@@ -195,7 +273,7 @@ fn workspace_members_depend_only_on_members_by_path() {
         packages.push(name.to_owned());
     }
     // Declared first-party siblings outside this repository (see `SIBLINGS`): allowed for the non-core members only,
-    // because the core is checked by `manifest_declares_only_cryptokit` and never reaches this list.
+    // because the core is checked by `manifest_declares_cryptokit_and_x509kit_behind_pki_only` and never reaches this list.
     packages.extend(SIBLINGS.iter().map(|(n, _)| (*n).to_owned()));
     let allowed: Vec<&str> = packages.iter().map(String::as_str).collect();
     for m in &members {
