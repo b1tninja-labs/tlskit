@@ -49,7 +49,7 @@ jobs:
       - run: rustc +nightly --version
       - run: cargo +nightly miri setup
       - name: library unit tests
-        run: cargo +nightly miri test --lib
+        run: cargo +nightly miri test --lib --features pki
       - name: fast integration tests (small primitives and codecs; no big-number, curve, RSA or handshake tests)
         run: >
           cargo +nightly miri test

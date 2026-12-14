@@ -6,7 +6,8 @@ No protocol fact was needed; no `primarysource` document was read for this chang
 ## Decisions (owner, 2026-12-04)
 
 - (a) The core crate `tlskit` stays `no_std` + `alloc`, `unsafe_code = "forbid"`, with **no dependency** (amended 2026-12-12: one,
-  the first-party `cryptokit`). The workspace adds members around it.
+  the first-party `cryptokit`; amended 2026-12-13, D27: a second, the first-party `x509kit`, only behind the feature `pki`,
+  off by default). The workspace adds members around it.
 - (b) One small isolated `unsafe` module is acceptable only in the sibling crate `tlskit-io`, for the operating-system
   entropy source: `tlskit-io/src/os.rs`.
 - (c) No third-party dependency anywhere in the workspace. Path dependencies between our own members are fine.
@@ -33,8 +34,10 @@ any other `.rs` file in the tree contains `unsafe {`, `unsafe fn`, `unsafe impl`
 
 ## What the guards check (`tests/smoke.rs`)
 
-- `manifest_declares_only_cryptokit`: the root manifest has one dependency, `cryptokit` by `version` alone (crates.io) with
-  every feature, and no dev, build or target-specific table.
+- `manifest_declares_cryptokit_and_x509kit_behind_pki_only`: without features the root manifest has one dependency,
+  `cryptokit` by `version` alone (crates.io) with every feature; the one other entry is `x509kit`, optional, by `path` and
+  `version`; `[features]` is exactly `default = []` and `pki = ["dep:x509kit"]`; no dev, build or target-specific table.
+  Mutations (2026-12-13): `default = ["pki"]` fails; `x509kit` without `optional` and `pki = []` fails.
 - `workspace_members_depend_only_on_members_by_path`: every member's dependency entry is a one-line inline table with a
   `path`, none of `version`, `git`, `registry`, `branch`, `tag`, `rev`, `package`, `workspace`, named as a workspace
   member (the core included) whose directory holds the package of that name. `[dependencies.foo]` tables, dotted keys and
@@ -148,3 +151,10 @@ mutation, release) have the sibling checkouts and the working-directory default 
 `tests/smoke.rs::every_workflow_that_runs_cargo_checks_out_the_siblings_beside_the_repository` reads every workflow file, splits it into jobs, and fails
 for a job that runs cargo without all four checkouts (with the token) or a workflow with such a job and no `tlskit` working-directory default
 (mutation: removing one token line in `assurance-miri.yml` fails it). `tests/path_map.tsv` has `tlskit-pki` rows for the five source files.
+
+## The core's `pki` feature (owner, 2026-12-13, D27)
+
+`cargo build --workspace` and `cargo test --workspace` build the core **with** `pki`, because `tlskit-pki` asks for it and
+cargo unifies features. The core without it is what `-p tlskit` builds, so CI runs clippy, the tests, doc and the builds
+(stable, 1.85, both bare-metal targets) for `-p tlskit` with and without the feature. The assurance workflows that test
+the core pass `--features pki`.

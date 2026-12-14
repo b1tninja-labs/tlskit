@@ -193,7 +193,7 @@ pub enum UnrecognizedNamePolicy {
 
 /// A certificate chain with the key that signs for it, one of the choices of a [`CredentialSelector`].
 ///
-/// The chain is opaque (the crate parses no X.509, decision D8), so what a credential is *for* is stated by the caller
+/// The chain is opaque (the engines parse no X.509, decision D8), so what a credential is *for* is stated by the caller
 /// in the fields below.
 pub struct ServerCredential<S> {
     /// The chain, leaf first, as opaque DER octets.
@@ -204,7 +204,7 @@ pub struct ServerCredential<S> {
     /// `*.example.test` serves `a.example.test` and not `example.test` or `a.b.example.test`). Empty: a catch-all
     /// credential, which serves any name that no named credential serves, and a client that sent none.
     pub server_names: Vec<String>,
-    /// The signature schemes the certificates of `chain` are signed with (the crate parses no certificate, so the
+    /// The signature schemes the certificates of `chain` are signed with (the engines parse no certificate, so the
     /// caller says; a self-signed or trust-anchor certificate at the end need not be listed, RFC 9846 section 4.3.3
     /// paragraph 8). [`NameSelector`] prefers a chain all of whose schemes the client accepts for certificates (its
     /// `signature_algorithms_cert`, else its `signature_algorithms`), falls back to another chain when none fits
@@ -451,7 +451,7 @@ pub struct ServerConfig {
     /// The key exchange groups the server accepts, most preferred first. Each needs its secret in
     /// [`ServerInputs`].
     pub groups: Vec<NamedGroup>,
-    /// The certificate chain, leaf first, as opaque DER octets (the crate parses no X.509).
+    /// The certificate chain, leaf first, as opaque DER octets (the engines parse no X.509).
     pub certificate_chain: Vec<Vec<u8>>,
     /// The server names the certificate is for (case-insensitive). Empty: any name, or none, is accepted. A name
     /// the client sends that is not listed is `unrecognized_name`.

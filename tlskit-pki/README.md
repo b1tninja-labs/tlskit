@@ -11,42 +11,24 @@ decrypt them first.
 
 ## Pin a server
 
-An `Authenticator` that accepts only the server whose leaf public key matches a pin and that proves possession of it.
-The example is compiled but not run (it reads files).
+`pin::SpkiPinAuthenticator` (the core's `tlskit::pin`, behind its `pki` feature, re-exported here) is an `Authenticator` that accepts only the server whose leaf public key matches one of the
+configured pins and that proves possession of it. It does not check the name, validity dates, revocation or the chain
+(the module documentation says what that means). The example is compiled but not run (it reads files).
 
 ```rust,no_run
-use tlskit::auth::{Authenticator, ServerAuth, Verdict};
-use tlskit::{Alert, ct, sigverify};
-use tlskit_pki::{key, pem, spki};
-
-struct SpkiPin([u8; 32]);
-
-impl Authenticator for SpkiPin {
-    fn authenticate_server(&mut self, a: &ServerAuth<'_>) -> Verdict {
-        let Some(leaf) = a.certificates.first() else {
-            return Verdict::Reject(Alert::BadCertificate);
-        };
-        match spki::spki_fingerprint_of_certificate(leaf) {
-            Ok(digest) if ct::eq(&digest, &self.0) => {}
-            _ => return Verdict::Reject(Alert::BadCertificate),
-        }
-        let Ok(public) = spki::public_key_of_certificate(leaf) else {
-            return Verdict::Reject(Alert::BadCertificate);
-        };
-        match sigverify::verify(a.scheme, &public.material(), a.signed_content, a.signature, a.version) {
-            Ok(()) => Verdict::Accept,
-            Err(_) => Verdict::Reject(Alert::DecryptError),
-        }
-    }
-}
+use tlskit_pki::pin::{SpkiPin, SpkiPinAuthenticator};
+use tlskit_pki::{key, pem};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // A private key (PKCS#8, PKCS#1 or SEC1 PEM) into tlskit's key types, e.g. for a test-peer server.
     let _key = key::from_pem(&std::fs::read_to_string("key.pem")?)?;
-    // The pin of a certificate: print it, then hand its digest to `SpkiPin`.
+    // The pin of a certificate, to print, and a second one for the key that will replace it.
     let cert = pem::parse_one(&std::fs::read_to_string("cert.pem")?)?;
-    println!("spki pin: {}", spki::pin_text(&spki::spki_fingerprint_of_certificate(&cert.data)?));
-    let _auth = SpkiPin(spki::spki_fingerprint_of_certificate(&cert.data)?);
+    let current = SpkiPin::of_certificate(&cert.data)?;
+    println!("{current}");
+    let next: SpkiPin = std::fs::read_to_string("next.pin")?.trim().parse()?;
+    // Hand this to `tlskit::tls::Client::new`.
+    let _auth = SpkiPinAuthenticator::new([current, next])?;
     Ok(())
 }
 ```

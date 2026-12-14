@@ -442,26 +442,45 @@ jobs:
         run: cargo fmt --all --check
       - if: needs.changes.outputs.rust == 'true'
         run: cargo clippy --workspace --all-targets -- -D warnings
+      # The workspace turns the core's `pki` feature on; `-p tlskit` checks the core in both states.
+      - if: needs.changes.outputs.rust == 'true'
+        run: cargo clippy -p tlskit --all-targets -- -D warnings
+      - if: needs.changes.outputs.rust == 'true'
+        run: cargo clippy -p tlskit --all-targets --features pki -- -D warnings
       - if: needs.changes.outputs.test_run == 'true'
         run: |
           # The selected test files belong to the core package; the members run when the diff reaches them.
           if [ -n "$TEST_ARGS" ]; then
             cargo test -p tlskit $TEST_ARGS
-            if [ "$TEST_DOC" = true ]; then cargo test -p tlskit --doc; fi
+            cargo test -p tlskit --features pki $TEST_ARGS
+            if [ "$TEST_DOC" = true ]; then
+              cargo test -p tlskit --doc
+              cargo test -p tlskit --features pki --doc
+            fi
             case "$MEMBERS" in
               all) cargo test --workspace --exclude tlskit ;;
               "") ;;
               *) cargo test $MEMBERS ;;
             esac
           else
+            # `--workspace` turns the core's `pki` on (tlskit-pki asks for it); `-p tlskit` is the core without it.
             cargo test --workspace
+            cargo test -p tlskit
           fi
       - if: needs.changes.outputs.src == 'true'
         run: cargo doc --workspace --no-deps
         env:
           RUSTDOCFLAGS: -D warnings
       - if: needs.changes.outputs.src == 'true'
+        run: cargo doc -p tlskit --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
+      - if: needs.changes.outputs.src == 'true'
         run: cargo build --workspace
+      - if: needs.changes.outputs.src == 'true'
+        run: cargo build -p tlskit
+      - if: needs.changes.outputs.src == 'true'
+        run: cargo build -p tlskit --features pki
   # The RFC 7748 section 5.2 one-million-iteration X25519 vector is skipped in debug builds
   # (#[cfg_attr(debug_assertions, ignore)]), so only a release build runs it. The ignored
   # timing smoke test is deliberately not run in CI.
@@ -515,7 +534,9 @@ jobs:
           rustup toolchain install stable --profile minimal --no-self-update
           --target thumbv7em-none-eabi --target x86_64-unknown-none && rustup default stable
       - run: cargo build -p tlskit --lib --target thumbv7em-none-eabi
+      - run: cargo build -p tlskit --lib --target thumbv7em-none-eabi --features pki
       - run: cargo build -p tlskit --target x86_64-unknown-none
+      - run: cargo build -p tlskit --target x86_64-unknown-none --features pki
   # Third-party vectors (Project Wycheproof) in release mode, as a status of their own; also run by `check` and `msrv`
   # through `cargo test`. Data is committed, no network. `wycheproof-drift` looks for upstream changes weekly.
   vectors:
@@ -575,19 +596,29 @@ jobs:
       - run: rustc --version | grep -q '^rustc 1\.85\.'
       - if: needs.changes.outputs.src == 'true'
         run: cargo build --workspace
+      - if: needs.changes.outputs.src == 'true'
+        run: cargo build -p tlskit
+      - if: needs.changes.outputs.src == 'true'
+        run: cargo build -p tlskit --features pki
       - if: needs.changes.outputs.test_run == 'true'
         run: |
           # The selected test files belong to the core package; the members run when the diff reaches them.
           if [ -n "$TEST_ARGS" ]; then
             cargo test -p tlskit $TEST_ARGS
-            if [ "$TEST_DOC" = true ]; then cargo test -p tlskit --doc; fi
+            cargo test -p tlskit --features pki $TEST_ARGS
+            if [ "$TEST_DOC" = true ]; then
+              cargo test -p tlskit --doc
+              cargo test -p tlskit --features pki --doc
+            fi
             case "$MEMBERS" in
               all) cargo test --workspace --exclude tlskit ;;
               "") ;;
               *) cargo test $MEMBERS ;;
             esac
           else
+            # `--workspace` turns the core's `pki` on (tlskit-pki asks for it); `-p tlskit` is the core without it.
             cargo test --workspace
+            cargo test -p tlskit
           fi
   # The one required status check. A job skipped by the selection counts as passing here; a failed or cancelled
   # job, or a failed `changes` job (whose dependents are then skipped), does not.

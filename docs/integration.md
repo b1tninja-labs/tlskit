@@ -75,7 +75,7 @@ single `write`; the Windows server needs each in one unfragmented TLS record ([M
 ## 4. The Authenticator contract for RDP
 
 `Authenticator::authenticate_server(&ServerAuth)` already gives the chain (opaque DER, leaf first), the scheme, the
-signed content and the signature; the crate parses no X.509 (D8). What RDP needs on top:
+signed content and the signature; the engines parse no X.509 (D8). What RDP needs on top:
 
 1. **Windows RDP certificates are usually self-signed or from a private CA** ([MS-CSSP] 3.1.5 and note 24: trusted-CA or
    self-signed). `rdpkit`'s `X509Trust` (`Refuse`, `AcceptUnverified`, `Anchors`) therefore becomes the Authenticator.
@@ -95,7 +95,7 @@ signed content and the signature; the crate parses no X.509 (D8). What RDP needs
    used in the handshake with a 32-octet nonce and a magic string; v2 to v4 compare and echo the key
    ([MS-CSSP] 3.1.5). `tlskit` exposes the chain it authenticated (`Client::peer_certificates() -> &[Vec<u8>]` on the front end and on both engines, `peer_certificate_chain_after_handshake`); `rdpkit`
    already has DER reading in `x509.rs` and `credssp.rs` and extracts the key and computes `client_binding_hash` itself.
-   `tlskit` returns octets, not a parsed key, so no X.509 enters the crate.
+   `tlskit` returns octets, not a parsed key, so no X.509 enters the crate (without the `pki` feature).
 4. **RDSTLS**: the Authenticator compares the leaf octets with the redirection packet's TargetCertificate, and the
    client SHOULD NOT continue on a mismatch ([MS-RDPBCGR] 5.4.5.3.1). A byte compare in the caller's Authenticator,
    (public data, no constant-time compare needed).

@@ -1,6 +1,6 @@
 //! Trust, left to the caller.
 //!
-//! The crate parses no X.509 and knows no trust anchor. When a server's authentication arrives, the engine hands the
+//! The engines parse no X.509 and know no trust anchor. When a server's authentication arrives, the engine hands the
 //! raw octets to an [`Authenticator`] the caller wrote and acts on its [`Verdict`]: the caller parses the
 //! certificates, checks the chain, the name and the validity period, takes the public key out of the leaf, and
 //! verifies the signature over `signed_content` (the primitives in [`crate::rsa`] and [`crate::ecdsa`] are there to
@@ -405,7 +405,7 @@ pub trait ClientSigner {
 
 /// A client certificate chain with the key that signs for it.
 ///
-/// The chain is opaque: the crate parses no certificate (decision D8), so it cannot tell which CA issued a
+/// The chain is opaque: the engines parse no certificate (decision D8), so it cannot tell which CA issued a
 /// certificate or what a key is for. Choosing a credential that fits a request is therefore done on what the
 /// caller states here: the signer's schemes and, optionally, the distinguished names of the issuers.
 pub struct ClientCredential {
@@ -420,7 +420,7 @@ pub struct ClientCredential {
     /// A complete DER OCSP response for the leaf, sent in the leaf's `status_request` extension when the server's
     /// TLS 1.3 `CertificateRequest` asks for one (RFC 9846 section 4.5.1.1). Never parsed here.
     pub ocsp_response: Option<Vec<u8>>,
-    /// The signature schemes the certificates of `chain` are signed with (the crate parses no certificate, so the
+    /// The signature schemes the certificates of `chain` are signed with (the engines parse no certificate, so the
     /// caller says): each of them is a scheme the request must accept for certificates, its `signature_algorithms_cert`
     /// or else its `signature_algorithms`, for the chain to be preferred (RFC 9846 section 4.5.1.2). A chain that
     /// does not fit is the TLS 1.3 fallback, used only when no chain fits and never when it involves SHA-1 the request
@@ -499,7 +499,7 @@ impl core::fmt::Debug for ClientCredential {
 
 /// How a chain whose certificates are signed with `chain` suits a peer that accepts `accepted` for certificate
 /// signatures (RFC 9846 section 4.5.1.2 paragraphs 7 and 8, read; the schemes are the ones the caller states for
-/// the chain, the crate parses no certificate).
+/// the chain, the engines parse no certificate).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ChainFit {
     /// Every signature is by an accepted scheme, or the caller stated none: the chain is signed only by what the peer

@@ -7,6 +7,11 @@ crate no longer holds a DER codec; the name says what it is for). It is **not a 
 X.509 (D8), a later separate `tlskit-x509` crate is planned for path validation, and everything here that looks at a
 certificate says DISPLAY ONLY and takes no trust decision.
 
+**Since 2026-12-13 (D27)** `spki` and `pin` are the core's (`src/spki.rs`, `src/pin.rs`, feature `pki`, which this crate
+turns on). `tlskit_pki::pin` is a re-export; `tlskit_pki::spki` re-exports the types and wraps the functions so that they
+still return this crate's `Error` (`From<tlskit::spki::Error>`). The `spki` row below describes what the core does. The
+base64 of a pin is the core's own small codec, so the core does not take `pemkit`.
+
 ## Who does what
 
 | Repository (sibling checkout, path dependency) | Owns | Used here through |

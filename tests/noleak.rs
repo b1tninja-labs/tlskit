@@ -727,6 +727,24 @@ const INVENTORY: &[(&str, &str, Class, &str)] = &[
     ),
     ("error.rs", "Alert", Class::Public, "a one-octet code point"),
     (
+        "pin.rs",
+        "SpkiPin",
+        Class::Public,
+        "the SHA-256 of a public key; feature pki",
+    ),
+    (
+        "spki.rs",
+        "Error",
+        Class::Public,
+        "static messages and x509kit's error kind and offset, never input octets; feature pki",
+    ),
+    (
+        "spki.rs",
+        "PublicKey",
+        Class::Public,
+        "a certificate's public key, borrowed from it; feature pki",
+    ),
+    (
         "exporter.rs",
         "Tls10Exporter",
         Class::Secret,

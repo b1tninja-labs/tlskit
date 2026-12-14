@@ -1306,3 +1306,25 @@ fn tls12_fallback_scsv_is_never_sent_with_a_resumption() {
     let mut c3 = client(b(&st), 4, T0 + 1);
     assert!(!hello_of(&c3.take_output()).suites.contains(&0x5600));
 }
+
+// ---------------------------------------------------------------------------------------------------- ALPN
+
+#[test]
+fn tls13_the_server_picks_dot_http11_or_h2_and_the_client_reports_it() {
+    let offered: [&[u8]; 3] = [b"dot", b"http/1.1", b"h2"];
+    for (accepted, chosen) in [
+        (&["dot"][..], "dot"),
+        (&["http/1.1"], "http/1.1"),
+        (&["h2"], "h2"),
+        // The server's preference decides between two the client offers.
+        (&["h2", "http/1.1"], "h2"),
+    ] {
+        let mut b = builder(None, false);
+        b.alpn = offered.iter().map(|n| n.to_vec()).collect();
+        let mut c = client(b, 1, 0);
+        let mut s = server13(&[X25519], accepted, None, 1);
+        run(&mut c, &mut s, usize::MAX).unwrap();
+        assert!(c.is_established(), "{chosen}");
+        assert_eq!(c.alpn_protocol().as_deref(), Some(chosen.as_bytes()));
+    }
+}

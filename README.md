@@ -2,8 +2,8 @@
 
 A native, sans-I/O TLS and DTLS library in Rust: the caller moves octets, supplies the time and the randomness, and
 decides trust through an `Authenticator` it implements. The core crate is `no_std` with `alloc`, forbids `unsafe`, and has one
-dependency, the first-party `cryptokit`, which holds the cryptographic primitives (a test checks the manifest). It sits in a Cargo workspace with first-party member crates for the operating
-system entropy, a clock and blocking socket drivers (`tlskit-io`), the adapter over the first-party `pemkit` and `x509kit` (`tlskit-pki`: private keys, certificate keys, pins, a display summary) and a command line (`tlskit-cli`); none has a third-party dependency. The core parses no X.509. `cryptokit` comes from crates.io; building the member crates needs sibling checkouts of `pemkit` and `x509kit` beside this repository, and `berkit` because their manifests name it (cargo loads them for the core too, since it shares their workspace) (`docs/notes/workspace.md`).
+dependency (two with the optional `pki` feature), the first-party `cryptokit`, which holds the cryptographic primitives (a test checks the manifest). It sits in a Cargo workspace with first-party member crates for the operating
+system entropy, a clock and blocking socket drivers (`tlskit-io`), the adapter over the first-party `pemkit` and `x509kit` (`tlskit-pki`: private keys, certificate keys, pins, a display summary) and a command line (`tlskit-cli`); none has a third-party dependency. The core parses no X.509 unless the `pki` feature is on. `cryptokit` comes from crates.io; building the member crates needs sibling checkouts of `pemkit` and `x509kit` beside this repository, and `berkit` because their manifests name it (cargo loads them for the core too, since it shares their workspace) (`docs/notes/workspace.md`).
 
 ## Status
 
@@ -39,7 +39,8 @@ summarises it; if they disagree, the matrix is right.
 
 The DTLS 1.2 client and the test-peer server with their lossy-channel loopback are built.
 
-**Not provided, by design:** X.509 (certificate parsing and validation belong to the caller's `Authenticator`), I/O,
+**Not provided, by design:** X.509 path validation and private-key loading in the core (trust belongs to the caller's
+`Authenticator`; the `pki` feature adds public key pinning only), I/O,
 randomness, a clock, renegotiation, TLS 1.0 and 1.1, DTLS 1.0 and 1.3 (0-RTT early data and externally provisioned PSKs are built and off unless the caller opts in, `docs/notes/psk-early.md`). Interoperability was checked once, by hand, on loopback against OpenSSL 3.5, Python's ssl, Windows Schannel (.NET `SslStream`) and curl (`docs/notes/interop.md`); that harness is not part of the test suite, which still tests against the specifications and against itself.
 
 `docs/usage.md` shows how to drive a client, with examples that `cargo test` compiles and runs. `PLAN.md` holds the
@@ -103,7 +104,18 @@ These are built, tested and **off**. A default `Config`, the facade, the command
 | An RSA PKCS#1 v1.5 signature whose DigestInfo lacks the NULL parameters | RFC 5246 section 4.7 says to accept it, the default refuses it (D23) | `rsa::RsaVerifyPolicy::AcceptMissingNullParameters`; CLI `--allow-missing-digest-null` |
 | CBC-HMAC suites, finite-field groups, `secp521r1` | not in the default lists | `ConfigBuilder::suites` / `groups`; CLI `--suites`, `--groups` |
 
-There is no Cargo feature in any crate of the workspace: nothing is selected at build time, so no default feature set can switch one on.
+The one Cargo feature of the workspace is `pki` on `tlskit`, off by default (see [Certificate key pinning](#certificate-key-pinning-the-pki-feature)). It adds two modules and switches none of the above on.
+
+## Certificate key pinning (the `pki` feature)
+
+`tlskit` with `features = ["pki"]` adds `tlskit::spki` (the public key of a certificate in the shape `sigverify` takes,
+SHA-256 fingerprints and pins) and `tlskit::pin` (`SpkiPin`, `SpkiPinAuthenticator`, an `Authenticator` that trusts a
+peer whose leaf public key is pinned and that proves it holds the private key). It takes one more first-party
+dependency, `x509kit`, and stays `no_std`. It validates no path and checks no name, date or revocation.
+
+Two limits of this version. A release with `pki` needs an `x509kit` newer than the 0.1.0 on crates.io (no post-quantum
+key accessors there). And a **git** dependency on this repository builds with the feature off, but not with it on, unless
+the consumer patches `x509kit`: `docs/notes/packaging.md`, "The `pki` feature".
 
 ## Compliance and evidence
 
@@ -139,6 +151,7 @@ Exit codes: 0 ok, 1 handshake or peer failure, 2 usage, 3 trust failure, 4 I/O o
 | Hashes and MACs | `hash`, `sha1`, `sha2`, `sha3` (FIPS 202), `hmac`, `hkdf`, `prf`, `md5` (TLS 1.0 and 1.1 only) |
 | Symmetric ciphers | `aes`, `cbc`, `gcm`, `chacha`, `aead` |
 | Public key | `bignum`, `rsa`, `x25519`, `ffdhe`, `mlkem` (FIPS 203), `p256`, `p384`, `p521`, `ecdsa`, `mldsa` (FIPS 204: ML-DSA-44, -65, -87), `sigverify`, `lms` (LM-OTS, LMS, HSS), `xmss` (XMSS, XMSS^MT) |
+| Certificate keys and pins (feature `pki`, off by default) | `spki` (a certificate's public key, SHA-256 pins), `pin` (`SpkiPinAuthenticator`) |
 | Support | `ct`, `error`, `wire` |
 | Record layer | `record` |
 | Client front end | `tls` |

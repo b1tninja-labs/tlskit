@@ -55,6 +55,21 @@ impl From<x509kit::Error> for Error {
         Self::Certificate(e)
     }
 }
+impl From<tlskit::spki::Error> for Error {
+    /// What the core's certificate and pin code refused, in this crate's terms.
+    fn from(e: tlskit::spki::Error) -> Self {
+        use tlskit::spki::Error as Core;
+        match e {
+            Core::Certificate(e) | Core::KeyEncoding(e @ x509kit::Error::Structure(_)) => {
+                Self::Certificate(e)
+            }
+            Core::KeyEncoding(x509kit::Error::Der(e)) => Self::Der(e),
+            Core::Invalid(s) => Self::Invalid(s),
+            Core::Unsupported(s) => Self::Unsupported(s),
+            _ => Self::Unsupported("key error this adapter does not know"),
+        }
+    }
+}
 impl From<pemkit::KeyError> for Error {
     /// The mapping of `docs/notes/tlskit-pki.md`: each pemkit failure keeps its meaning;
     /// `NoKey` is an invalid-structure error, as it was before the split.

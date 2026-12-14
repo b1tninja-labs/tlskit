@@ -17,7 +17,7 @@
 //!
 //! # Trust
 //!
-//! The crate parses no X.509. The server's certificate chain, the signature scheme, the signed content and the
+//! The engines parse no X.509. The server's certificate chain, the signature scheme, the signed content and the
 //! signature of the `ServerKeyExchange` go to the caller's [`Authenticator`]; a [`Verdict::Reject`] ends the
 //! handshake with that alert. For RSA key transport (off by default) the Authenticator additionally hands back the
 //! server's RSA public key through [`Authenticator::authenticate_rsa_key_transport`].
@@ -1088,7 +1088,7 @@ impl Handshake {
     }
 
     /// The server's certificate chain as the Authenticator saw it (opaque DER, leaf first); empty until the
-    /// `Certificate` message was accepted. The crate parses none of it.
+    /// `Certificate` message was accepted. The engines parse none of it.
     #[must_use]
     pub fn peer_certificates(&self) -> &[Vec<u8>] {
         &self.certificates

@@ -24,6 +24,7 @@ name = "tlskit"
 version = "0.2.0"
 dependencies = [
  "cryptokit",
+ "x509kit",
 ]
 
 [[package]]

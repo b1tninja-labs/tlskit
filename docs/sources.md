@@ -584,3 +584,26 @@ Read from the vendor pages on 2026-12-12, not through `primarysource` (no `cite:
 | Microsoft Learn, `win32/api/ncrypt/nf-ncrypt-ncryptsignhash` | signing with a key handle | read; now also `msdocs:nf-ncrypt-ncryptsignhash` |
 | Apple, `documentation/security/sectrustcopyanchorcertificates(_:)` | the macOS anchor certificates, macOS 10.3+ | read |
 | Unix trust store locations | the bundle paths | **unverified** here |
+
+## SPKI pinning and the ALPN names of DNS clients (branch `spki-pin`, 2026-12-13)
+
+- `rfc_read`: RFC 7858 §4.2 (PROPOSED STANDARD, current, updated by RFC 8310): the pin is the SHA-256 of the DER SPKI,
+  base64 MUST be supported, a backup pin SHOULD be deployed. It matches pins against the keys of the *validated* chain or
+  a raw public key; `SpkiPinAuthenticator` validates no chain and so matches the leaf only, and refuses raw keys.
+- `rfc_grep`: RFC 8310 (current) hits on `pin set`, §6.4 paragraph 2: with both a name and a pin set a client SHOULD
+  match both. The authenticator checks the pin only. The rest of RFC 8310 was not read.
+- `rfc_read`: RFC 7469 §2.4 (current; `cite: RFC 7469 §2.4 "Semantics of Pins"`): the SPKI fingerprint.
+- `rfc_read`: RFC 9846 §6.2 for the alerts (`bad_certificate`, `unsupported_certificate`, `certificate_unknown`,
+  `illegal_parameter`, `decrypt_error`). No document read names the alert for a pin that does not match;
+  `certificate_unknown` is this crate's choice (`tlskit connect` sends `bad_certificate`).
+- `rfc_read`: RFC 7301 §3.2 (`cite:` span sha256:4af984a923016b9a): the server SHOULD choose its most preferred
+  protocol the client offers, and answers `no_application_protocol` when there is none.
+- `iana_search` and `iana_cite`, "TLS Application-Layer Protocol Negotiation (ALPN) Protocol IDs" (file updated
+  2026-11-30): `dot` (RFC 7858; span sha256:7f29804f4b69b8f6), `http/1.1` (RFC 9112; span sha256:b65061cd250277b0),
+  `h2` (RFC 9113; span sha256:98679e284ec6cd9e).
+
+## The pin's base64 in the core (feature `pki`, 2026-12-13)
+
+- `rfc_read`: RFC 4648 (PROPOSED STANDARD, current) §4: the base 64 alphabet (table 1) and padding; §3.5 ¶1-2: encoders
+  MUST set the pad bits to zero and a decoder MAY reject others (`src/base64.rs` rejects them); §10: the test vectors.
+  `rfc_errata` for §3.5: one verified editorial erratum (grammar), no effect.

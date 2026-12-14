@@ -3,8 +3,9 @@
 //! crates.io, re-exported under the module names below.
 //!
 //! The crate is `no_std` with `alloc`. The caller moves octets, supplies the time and the randomness, and decides
-//! trust through an `Authenticator` it implements; the crate parses no X.509. `PLAN.md` holds the design and the
-//! ladder, `ROADMAP.md` the obligation matrix, `docs/sources.md` the specification spine.
+//! trust through an `Authenticator` it implements; the engines parse no X.509 (the optional `pki` feature, off by
+//! default, adds `spki` and `pin` for an `Authenticator` that pins a certificate's public key). `PLAN.md` holds the
+//! design and the ladder, `ROADMAP.md` the obligation matrix, `docs/sources.md` the specification spine.
 //!
 //! # What is built
 //!
@@ -21,7 +22,7 @@
 //! *Sans-I/O:* an engine owns no socket, clock or entropy source. The caller feeds it octets (`handle_input`), writes
 //! what it queued (`take_output`), reads its events (`poll_event`), passes the time where a call needs it and supplies
 //! the randomness through the `tls::Random` trait; the sibling crate `tlskit-io` does all three with `std`. *`no_std`:*
-//! this crate needs `alloc` only and depends on `cryptokit` and nothing else. *MSRV:* Rust 1.85 (edition 2024).
+//! this crate needs `alloc` only and depends on `cryptokit` and nothing else (`pki` adds the first-party `x509kit`). *MSRV:* Rust 1.85 (edition 2024).
 //!
 //! *Evidence:* the RFC 8448 traces byte for byte, the published vectors of every primitive, tests against the
 //! specifications and against the crate's own client and server roles, and the conformance matrices of
@@ -33,7 +34,7 @@
 //! Also built, **off by default and never reached by accident**: a TLS 1.0 and TLS 1.1 client (`tls10`; RFC 8996 says
 //! both MUST NOT be used) for the one peer class that still speaks nothing newer, behind `tls::Config::legacy_tls`.
 //!
-//! Not provided: X.509, I/O, randomness, a clock, renegotiation. Client certificates, externally provisioned PSKs (with `psk_ke`) and 0-RTT early data
+//! Not provided: X.509 path validation, private-key loading, I/O, randomness, a clock, renegotiation. Client certificates, externally provisioned PSKs (with `psk_ke`) and 0-RTT early data
 //! are built and off unless the caller asks (`tls13::PskConfig`, `tls13_server_resume::EarlyDataPolicy`; 0-RTT is replayable by nature).
 //!
 //! # Modules
@@ -46,6 +47,7 @@
 //! | Hashes and MACs | `hash`, `sha1`, `sha2`, `sha3` (FIPS 202: SHA3-224 to SHA3-512, SHAKE128, SHAKE256), `hmac`, `hkdf`, `prf`, `md5` (for TLS 1.0 and 1.1 only) |
 //! | Symmetric ciphers | `aes`, `cbc`, `gcm`, `chacha`, `aead` |
 //! | Public key | `bignum`, `rsa` (verify; PKCS#1 v1.5 encryption and decryption only for the flagged RSA key exchange), `x25519`, `ffdhe` (RFC 7919 groups), `mlkem` (FIPS 203: ML-KEM-512, ML-KEM-768, ML-KEM-1024), `p256`, `p384`, `p521`, `ecdsa`, `mldsa` (FIPS 204: ML-DSA-44, ML-DSA-65, ML-DSA-87), `sigverify` (signature check for an Authenticator), `lms` (RFC 8554 LM-OTS, LMS and HSS hash-based signatures), `xmss` (RFC 8391 XMSS and XMSS^MT) |
+//! | Certificate keys and pins (feature `pki`) | `spki` (a certificate's public key in the `sigverify` shape, SHA-256 fingerprints and pins), `pin` (`SpkiPinAuthenticator`) |
 //! | Support | `ct` (constant time, zeroise), `error`, `wire` (bounds-checked reader and writer) |
 //! | Record layer | `record` (TLS 1.2, TLS 1.3 and DTLS 1.2 records, replay window, handshake reassembly) |
 //! | Client front end | `tls` (one client for TLS 1.3 and TLS 1.2, one validated `Config`, one fallible `Random`) |
@@ -70,6 +72,8 @@ pub use cryptokit::{
 };
 
 pub mod auth;
+#[cfg(feature = "pki")]
+mod base64;
 pub mod cbc;
 pub mod cnsa2;
 pub mod dtls;
@@ -91,6 +95,8 @@ pub mod dtls_timer;
 pub mod error;
 pub mod exporter;
 pub mod hkdf;
+#[cfg(feature = "pki")]
+pub mod pin;
 pub mod prf;
 pub mod record;
 mod record_dtls;
@@ -100,6 +106,8 @@ mod record_tls13;
 pub mod resume;
 pub mod signer;
 pub mod sigverify;
+#[cfg(feature = "pki")]
+pub mod spki;
 pub mod tls;
 pub mod tls10;
 mod tls10_msg;
