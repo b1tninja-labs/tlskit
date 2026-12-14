@@ -128,6 +128,13 @@ would otherwise look green). Mark only `ci-ok` as required in the branch protect
 
 A separate status for the Project Wycheproof suites in release mode (`wycheproof`, `wycheproof_extra`) and a check that every transcribed file names the same upstream commit. It runs whenever the selector runs any test, and is one of the jobs `ci-ok` waits on. The weekly `wycheproof-drift` workflow is separate and not part of selection.
 
+## The core's `pki` feature
+
+The `cargo test` step runs the core's selected tests twice, without and with `--features pki` (`tests/pki.rs` and the
+base64 unit tests exist only with it), and in a full run adds `cargo test -p tlskit` to the workspace run, which has the
+feature on through `tlskit-pki`. `src/spki.rs`, `src/pin.rs` and `src/base64.rs` are nodes of the module graph like any
+other source file.
+
 ## Workspace members
 
 A path in a member directory (a directory with its own `Cargo.toml`, `tlskit-io`, `tlskit-cli`, `tlskit-pki`) no longer

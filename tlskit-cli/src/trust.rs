@@ -15,6 +15,7 @@ use tlskit::auth::{
 };
 use tlskit::ct;
 use tlskit::rsa::RsaVerifyPolicy;
+use tlskit_pki::pin::SpkiPin;
 use tlskit_pki::spki;
 
 use crate::certs::{LeafCheck, verify_leaf_with};
@@ -41,12 +42,16 @@ pub fn parse_pin(text: &str) -> Result<Pin, String> {
         )
     };
     let (kind, hex) = text.split_once(':').ok_or_else(bad)?;
+    if kind == "spki-sha256" {
+        // The library's pin text (`tlskit_pki::pin`).
+        let pin: SpkiPin = text.parse().map_err(|_| bad())?;
+        return Ok(Pin::Spki(pin.digest()));
+    }
     let compact: String = hex.chars().filter(|c| *c != ':').collect();
     let bytes = unhex(&compact).ok_or_else(bad)?;
     let digest: [u8; 32] = bytes.try_into().map_err(|_| bad())?;
     match kind {
         "sha256" => Ok(Pin::Certificate(digest)),
-        "spki-sha256" => Ok(Pin::Spki(digest)),
         _ => Err(bad()),
     }
 }
@@ -141,10 +146,9 @@ impl CliAuth {
 
     pub(crate) fn pinned(pins: &[Pin], leaf: &[u8]) -> bool {
         let cert = spki::fingerprint_sha256(leaf);
-        let key = spki::spki_fingerprint_of_certificate(leaf).ok();
         pins.iter().any(|p| match p {
             Pin::Certificate(d) => ct::eq(d, &cert),
-            Pin::Spki(d) => key.is_some_and(|k| ct::eq(d, &k)),
+            Pin::Spki(d) => SpkiPin::new(*d).matches_certificate(leaf),
         })
     }
 }

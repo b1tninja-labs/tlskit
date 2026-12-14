@@ -45,7 +45,7 @@ jobs:
       - name: install cargo-llvm-cov
         run: cargo install --locked cargo-llvm-cov --version 0.9.3
       - name: run the tests under instrumentation
-        run: cargo llvm-cov --no-report
+        run: cargo llvm-cov --no-report --features pki
       - name: text summary
         run: cargo llvm-cov report | tee coverage.txt
       - name: lcov

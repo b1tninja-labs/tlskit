@@ -4,14 +4,16 @@
 DTLS library built from the published specifications; the first-party member crates around it (`tlskit-io`,
 `tlskit-pki`, `tlskit-cli`) carry the I/O, the adapter over `pemkit` and `x509kit` and the command line. **No crate in the workspace has a
 third-party dependency of any kind, dev-dependencies included**; the core depends on one first-party crate, `cryptokit`
-(the cryptographic primitives, taken from crates.io), and members depend on one another by `path` only, and the non-core member `tlskit-pki` also on the first-party sibling repositories `pemkit` and `x509kit` by relative `path` (checked out beside this repository, together with `berkit`, which they need and `tlskit-pki` does not name; `docs/notes/workspace.md`, enforced by `tests/smoke.rs`). `PLAN.md` is the
+(the cryptographic primitives, taken from crates.io; its `pki` feature, off by default, adds the first-party `x509kit`), and members depend on one another by `path` only, and the non-core member `tlskit-pki` also on the first-party sibling repositories `pemkit` and `x509kit` by relative `path` (checked out beside this repository, together with `berkit`, which they need and `tlskit-pki` does not name; `docs/notes/workspace.md`, enforced by `tests/smoke.rs`). `PLAN.md` is the
 design and the ladder, `ROADMAP.md` the obligation matrix and the open owner decisions, `docs/sources.md` the
 specification spine. This file takes precedence over `D:\code\AGENTS.md` for work in this project. Read
 `docs/layout.md` before adding modules.
 
 The core is a no-I/O crate. The caller moves octets, supplies the time and the randomness, and decides trust through
-an `Authenticator` it implements. Sockets, timers, clocks, files and certificate parsing stay out of the core: they
-live in the members (`docs/notes/workspace.md`, `docs/notes/tlskit-io.md`).
+an `Authenticator` it implements. Sockets, timers, clocks and files stay out of the core: they live in the members
+(`docs/notes/workspace.md`, `docs/notes/tlskit-io.md`). So do certificate path validation and private-key loading. The
+one piece of certificate parsing in the core is behind the `pki` feature, off by default (owner, 2026-12-13,
+`ROADMAP.md` D27): the modules `spki` (a certificate's public key, SHA-256 pins) and `pin` (`SpkiPinAuthenticator`).
 
 ## Commands
 
@@ -19,11 +21,18 @@ Run from this directory, never from `D:\code`:
 
     cargo fmt --all --check
     cargo clippy --workspace --all-targets -- -D warnings
-    cargo test --workspace
+    cargo clippy -p tlskit --all-targets -- -D warnings                  # the core without `pki`
+    cargo clippy -p tlskit --all-targets --features pki -- -D warnings
+    cargo test --workspace              # turns `pki` on in the core (tlskit-pki asks for it)
+    cargo test -p tlskit                # the core without `pki`
+    cargo test -p tlskit --features pki
     cargo doc --workspace --no-deps     # with RUSTDOCFLAGS=-D warnings
     cargo build --workspace
     cargo +1.85 build --workspace       # the MSRV build
     cargo build -p tlskit --target x86_64-unknown-none   # the core stays no_std (CI; needs the target installed)
+    cargo build -p tlskit --target x86_64-unknown-none --features pki
+
+The `build` and MSRV commands are run for `-p tlskit` in both feature states too.
 
 `cargo test` at the root without `--workspace` runs the core package's tests only. A change inside one member may
 run `-p <member>` while working, but all of the above must pass before it is done.
@@ -33,8 +42,10 @@ run `-p <member>` while working, but all of the above must pass before it is don
 ## Invariants
 
 1. **First-party only (owner, 2026-12-04).** No crate of the workspace takes a third-party dependency. The core
-   `tlskit` has exactly one dependency, `cryptokit`, by `version` from crates.io with `features = ["full"]`, and no
-   `[dev-dependencies]` or `[build-dependencies]`; a member may list only
+   `tlskit` has exactly one dependency without features, `cryptokit`, by `version` from crates.io with
+   `features = ["full"]`, and one optional dependency, the first-party `x509kit` by `path` and `version`, reachable only
+   through the feature `pki` (`default` is empty; owner, 2026-12-13, D27); it has no `[dev-dependencies]` or
+   `[build-dependencies]`. A member may list only
    `path` dependencies on other members (`tests/smoke.rs` checks every manifest). A primitive a crate needs is
    written in `cryptokit`, from its specification, with the specification's vectors as tests. A test helper that needs
    `unsafe` has no home here; write the test without it.

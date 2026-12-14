@@ -39,7 +39,7 @@
 //!
 //! # What a preset cannot enforce
 //!
-//! The crate parses no X.509 (decision D8), so all of this is the caller's [`crate::auth::Authenticator`]'s and the
+//! The engines parse no X.509 (decision D8), so all of this is the caller's [`crate::auth::Authenticator`]'s and the
 //! caller's credentials':
 //!
 //! * that the peer's chain is trusted, names the peer, and is within its validity period;

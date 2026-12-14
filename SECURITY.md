@@ -23,8 +23,8 @@ in a log, `Debug`, `Display` or error; a command-line option that takes a secret
   output on every target, caches, hardware or fault attacks, and no third-party audit.
 * The test-peer servers (`tls13_server`, `tls12_server`, `dtls_server`, `tlskit listen`) used as an internet-facing service:
   they are for tests and labs, not hardened.
-* Certificate path validation, revocation and name checking: the crate does none; `tlskit-pki` is display-only and
-  pinning (D3). A server that is trusted because the `Authenticator` you wrote said so is your decision.
+* Certificate path validation, revocation and name checking: the crates do none; the certificate summary of `tlskit-pki`
+  is display-only and what trusts is public key pinning (`tlskit::pin`, feature `pki`, D27). A server that is trusted because the `Authenticator` you wrote said so is your decision.
 * The opt-in legacy and compatibility modes (TLS 1.0 and 1.1, 0-RTT early data, an RSA signature without the NULL
   parameters, externally provisioned PSKs): they are off by default and weaker by design (`README.md`, "Off by default").
 * Interoperability gaps: there is no third-party peer in the test suite (`docs/notes/interop.md`).

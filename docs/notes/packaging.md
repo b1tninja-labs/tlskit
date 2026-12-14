@@ -121,3 +121,28 @@ error that does not echo the file), and the limit is documented in `docs/cli.md`
 * That the crate names, categories and keywords are accepted by crates.io (no network call was made); D1 is the owner's.
 * That `cargo publish` of a later member waits for the earlier one to appear in the index (see `docs/publishing.md`).
 * The compressed sizes of the three members, which cannot be packaged until the versions are added.
+
+## The `pki` feature (2026-12-13)
+
+**Release order.** `tlskit` names `x509kit = { version = "0.1.0", path = "../x509kit", optional = true }`. The `spki`
+module uses `x509kit::PqAlgorithm` and `SubjectPublicKeyInfo::pq_public_key` (ML-DSA keys), which are **not** in the
+`x509kit` 0.1.0 on crates.io (published from commit 228ac9a; they arrived in 4647100, 2026-12-06, and the sibling still
+says 0.1.0). So, before `tlskit` or `tlskit-pki` 0.2.0 is published:
+
+1. `x509kit` is released with a new version number (its repository).
+2. The requirement is raised to it in `Cargo.toml`, `tlskit-pki/Cargo.toml` and `X509KIT` in `tests/smoke.rs`.
+
+`release.yml` guards this: it packages the core with `--features pki`, which compiles against the registry's `x509kit`
+and fails while that is too old. A default `cargo publish` would not notice, because the feature is off.
+
+**Git dependents.** A consumer with `tlskit = { git = "..." }` builds with the feature off. With `features = ["pki"]` it
+does not: `x509kit` is a `path` outside the repository, which cargo looks for inside the git source and does not find
+(`no matching package named x509kit found`). Until the crates are published, such a consumer can patch both siblings:
+
+    [patch."https://github.com/b1tninja-labs/tlskit"]
+    x509kit = { git = "https://github.com/b1tninja-labs/x509kit" }
+
+    [patch."https://github.com/b1tninja-labs/x509kit"]
+    berkit = { git = "https://github.com/b1tninja-labs/berkit" }
+
+A published crate has no `path` and takes `x509kit` from the registry.

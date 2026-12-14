@@ -193,7 +193,7 @@ let client = tlskit::tls::Client::new(config, Box::new(SystemRandom), authentica
 
 ## 3. The Authenticator contract
 
-The crate parses no X.509 and never decides trust. When the server's authentication arrives, the engine calls
+The engines parse no X.509 and never decide trust. When the server's authentication arrives, the engine calls
 `Authenticator::authenticate_server(&mut self, &ServerAuth) -> Verdict` once:
 
 * `ServerAuth::version` is the protocol version the handshake negotiated (`auth::ProtocolVersion`: `Tls12`, which
@@ -227,6 +227,35 @@ may discard it (TLS 1.3 does), so an Authenticator that needs the chain of a fai
 
 `authenticate_rsa_key_transport` exists for TLS 1.2 RSA key transport only. That key exchange is refused unless the
 caller sets `allow_rsa_key_transport` (RFC 10015 deprecates it), and the default implementation rejects it.
+
+### Pinning a server's public key
+
+With the feature `pki` (off by default) the core has a ready-made Authenticator for a client that knows
+its server's key, such as a DNS over TLS or DNS over HTTPS client with a configured pin set (RFC 7858 section 4.2). It
+accepts only when the SHA-256 of the **leaf** certificate's `SubjectPublicKeyInfo` is one of the pins **and** the
+handshake signature verifies under that key. List the next key beside the current one, so the server can change it.
+
+```rust,ignore
+use tlskit::tls::{Client, ConfigBuilder};
+use tlskit::pin::{SpkiPin, SpkiPinAuthenticator};
+
+// `spki-sha256:<hex>`, the text of `tlskit connect --pin`, or the base64 form.
+let pins: [SpkiPin; 2] = [
+    "spki-sha256:90bf837817bf5765c2a3b0447e301c76be065e971234a6e6e8efd78807b60adc".parse()?,
+    "Dl7ZzOPHfh91cFmFi6z7PstmrzwNTeofqy/YUm6spkM=".parse()?,
+];
+let config = ConfigBuilder {
+    server_name: Some("dns.example".to_owned()),
+    alpn: vec![b"dot".to_vec()],
+    ..tlskit::tls::Config::builder()
+};
+let client = Client::new(config.build().map_err(tlskit::Error::from)?, rng, SpkiPinAuthenticator::new(pins)?)?;
+// After the handshake, `client.alpn_protocol()` is what the server chose, if it chose.
+```
+
+Pinning does **not** check the name, the validity dates, revocation or the chain, and a pin of a CA or intermediate key
+never matches. A resumed handshake does not call the Authenticator again. The module documentation of
+`tlskit::pin` lists the alerts and the limits. `tlskit-pki` re-exports the module as `tlskit_pki::pin`.
 
 ### Deferring the verdict
 
@@ -520,7 +549,8 @@ fn main() -> tlskit::Result<()> {
 
 ## 9. What is not provided
 
-* **No X.509.** No certificate parser, path validation, name matching, revocation or trust store. That is your
+* **No X.509 validation.** No path validation, name matching, revocation or trust store, and no certificate parser
+  unless `pki` is on, which reads the public key only. That is your
   Authenticator.
 * **No I/O.** No sockets, no threads, no async runtime, no timers.
 * **No randomness source and no clock.** Both are supplied by the caller (section 2).

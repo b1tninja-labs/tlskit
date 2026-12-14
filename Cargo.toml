@@ -16,12 +16,20 @@ include = ["/src/**/*", "/docs/usage.md", "/README.md", "/CHANGELOG.md", "/LICEN
 [lints]
 workspace = true
 
-# The primitives: the one dependency of the core, first-party, from crates.io (docs/notes/workspace.md says how to build
-# against a local checkout).
+# Off by default. `pki` adds the modules `spki` (a certificate's public key, SHA-256 pins) and `pin` (an Authenticator
+# that pins it) and, for them, the X.509 reader. Path validation, private keys and I/O stay out of the core.
+[features]
+default = []
+pki = ["dep:x509kit"]
+
+# The primitives: the one dependency of the core without features, first-party, from crates.io (docs/notes/workspace.md
+# says how to build against a local checkout). `x509kit` is first-party too, optional, reached only through `pki`, from
+# the sibling checkout (by `version` once packaged).
 [dependencies]
 cryptokit = { version = "0.1.0", features = ["full"] }
+x509kit = { version = "0.1.0", path = "../x509kit", optional = true }
 
-# The first-party members. `tlskit` (this package) is the core: no_std + alloc, whose only dependency is cryptokit. The others
+# The first-party members. `tlskit` (this package) is the core: no_std + alloc, depending on cryptokit (and, with `pki`, x509kit). The others
 # may depend on each other and on the core by `path` only; tests/smoke.rs enforces that. See docs/notes/workspace.md.
 [workspace]
 members = ["tlskit-io", "tlskit-cli", "tlskit-pki"]
