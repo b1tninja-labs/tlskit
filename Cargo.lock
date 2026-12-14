@@ -15,11 +15,11 @@ dependencies = [
 
 [[package]]
 name = "tlskit"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "tlskit-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "tlskit",
  "tlskit-io",
@@ -28,14 +28,14 @@ dependencies = [
 
 [[package]]
 name = "tlskit-io"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "tlskit",
 ]
 
 [[package]]
 name = "tlskit-pki"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "pemkit",
  "tlskit",

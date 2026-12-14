@@ -30,14 +30,17 @@ jobs:
         with:
           repository: b1tninja-labs/berkit
           path: berkit
+          ref: fb7d9aad9243dde44608580aea014e646e6c84fd # as published with 0.1.0
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: b1tninja-labs/pemkit
           path: pemkit
+          ref: a371c8ad7f6eaaea287130420d82bf257fcf0b8b # as published with 0.1.0
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: b1tninja-labs/x509kit
           path: x509kit
+          ref: 228ac9a4bb97d33de5ec26b605766575708b11ec # as published with 0.1.0
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: rustfmt, clippy
@@ -73,14 +76,17 @@ jobs:
         with:
           repository: b1tninja-labs/berkit
           path: berkit
+          ref: fb7d9aad9243dde44608580aea014e646e6c84fd # as published with 0.1.0
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: b1tninja-labs/pemkit
           path: pemkit
+          ref: a371c8ad7f6eaaea287130420d82bf257fcf0b8b # as published with 0.1.0
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: b1tninja-labs/x509kit
           path: x509kit
+          ref: 228ac9a4bb97d33de5ec26b605766575708b11ec # as published with 0.1.0
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
         id: auth

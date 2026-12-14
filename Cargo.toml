@@ -1,6 +1,6 @@
 [package]
 name = "tlskit"
-version = "0.1.0"
+version = "0.1.1"
 edition.workspace = true
 rust-version.workspace = true
 description = "A native, sans-I/O TLS and DTLS library: record layer and handshake engines with no I/O in the core, no third-party dependency."

@@ -309,7 +309,7 @@ covers a rule, the row is `partial` and says so (6.1-26, 6.2.3.2-10).
   `protocol_version` in the second; the client sends `protocol_version`. Owner decision B7.
 * **The default HelloRequest policy** answers a `no_renegotiation` warning even in the middle of a handshake, where
   RFC 5246 section 7.4 says a HelloRequest SHOULD be ignored there. It is a documented choice under D14 (the `Ignore`
-  policy conforms), recorded as `partial`.
+  policy conforms), recorded as `partial`. Only the first one of a handshake is answered.
 
 ## Owner decisions needed (rows marked `OWNER DECISION NEEDED` in a note)
 
