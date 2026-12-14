@@ -548,6 +548,10 @@ result, which fails only on a length. Eight more came with `max_fragment_length`
 `set_max_fragment`, the choices of `record_limit` (all on negotiated public values) and one check of the plaintext
 length against the negotiated maximum, made only after the record has authenticated; `open_cbc` is unchanged.
 
+`spki.rs`, `pin.rs` and `base64.rs` came from `tlskit-pki` behind the feature `pki` (2026-12-13, D27). They read
+certificates, public keys and pin texts and verify a signature: every value is public, a pin being the hash of a public key,
+so the digests are compared with `==` and the base64 is not constant-time. No private key or other secret reaches them.
+
 The fingerprint that ties this review to the source. `tests/robustness.rs::secret_dependent_branches_reviewed` recomputes
 the last two columns from `src/` and fails on a difference, on a source file missing from the table and on a table row
 with no file. Class: `secret` (reads or computes on secret values; a branch-site count is pinned), `engine` (handles
@@ -563,6 +567,7 @@ see a new `==` on a secret in an `engine` file.
 |---|---|---|---|
 
 | `src/auth.rs` | public | - | 0 |
+| `src/base64.rs` | public | - | 0 |
 | `src/cbc.rs` | secret | 11 | 0 |
 | `src/cnsa2.rs` | public | - | 0 |
 | `src/dtls.rs` | engine | - | 0 |
@@ -585,6 +590,7 @@ see a new `==` on a secret in an `engine` file.
 | `src/exporter.rs` | engine | - | 0 |
 | `src/hkdf.rs` | secret | 8 | 0 |
 | `src/lib.rs` | plan | - | 0 |
+| `src/pin.rs` | public | - | 0 |
 | `src/prf.rs` | secret | 4 | 0 |
 | `src/record.rs` | engine | - | 0 |
 | `src/record_dtls.rs` | engine | - | 0 |
@@ -593,6 +599,7 @@ see a new `==` on a secret in an `engine` file.
 | `src/record_tls13.rs` | engine | - | 0 |
 | `src/resume.rs` | engine | - | 1 |
 | `src/sigverify.rs` | public | - | 0 |
+| `src/spki.rs` | public | - | 0 |
 | `src/signer.rs` | engine | - | 0 |
 | `src/tls.rs` | engine | - | 0 |
 | `src/tls10.rs` | engine | - | 1 |
