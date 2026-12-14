@@ -79,10 +79,11 @@ tlskit-cli/src/probe.rs	tlskit-cli:mvp
 tlskit-cli/src/session.rs	tlskit-cli:audit,tlskit-cli:formats
 tlskit-cli/src/trust.rs	tlskit-cli:audit,tlskit-cli:formats
 tlskit-cli/*	tlskit-cli:cnsa2,tlskit-cli:policy,tlskit-cli:session
-tlskit-pki/src/error.rs	tlskit-pki:audit,tlskit-pki:key,tlskit-pki:mldsa,tlskit-pki:spki,tlskit-pki:summary
-tlskit-pki/src/key.rs	tlskit-pki:adapter,tlskit-pki:audit,tlskit-pki:hostile,tlskit-pki:key,tlskit-pki:mldsa,tlskit-pki:spki
+tlskit-pki/src/error.rs	tlskit-pki:audit,tlskit-pki:key,tlskit-pki:mldsa,tlskit-pki:pin,tlskit-pki:spki,tlskit-pki:summary
+tlskit-pki/src/key.rs	tlskit-pki:adapter,tlskit-pki:audit,tlskit-pki:hostile,tlskit-pki:key,tlskit-pki:mldsa,tlskit-pki:pin,tlskit-pki:spki
 tlskit-pki/src/lib.rs	-
-tlskit-pki/src/spki.rs	tlskit-pki:adapter,tlskit-pki:audit,tlskit-pki:hostile,tlskit-pki:mldsa,tlskit-pki:spki,tlskit-pki:summary
+tlskit-pki/src/pin.rs	tlskit-pki:pin
+tlskit-pki/src/spki.rs	tlskit-pki:adapter,tlskit-pki:audit,tlskit-pki:hostile,tlskit-pki:mldsa,tlskit-pki:pin,tlskit-pki:spki,tlskit-pki:summary
 tlskit-pki/src/summary.rs	tlskit-pki:adapter,tlskit-pki:audit,tlskit-pki:hostile,tlskit-pki:spki,tlskit-pki:summary
 tlskit-pki/*	-
 tlskit-io/src/clock.rs	tlskit-io:audit,tlskit-io:clock,tlskit-io:tcp,tlskit-io:udp

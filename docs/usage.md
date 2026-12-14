@@ -228,6 +228,35 @@ may discard it (TLS 1.3 does), so an Authenticator that needs the chain of a fai
 `authenticate_rsa_key_transport` exists for TLS 1.2 RSA key transport only. That key exchange is refused unless the
 caller sets `allow_rsa_key_transport` (RFC 10015 deprecates it), and the default implementation rejects it.
 
+### Pinning a server's public key
+
+`tlskit-pki` (a workspace member; the core parses no certificate) has a ready-made Authenticator for a client that knows
+its server's key, such as a DNS over TLS or DNS over HTTPS client with a configured pin set (RFC 7858 section 4.2). It
+accepts only when the SHA-256 of the **leaf** certificate's `SubjectPublicKeyInfo` is one of the pins **and** the
+handshake signature verifies under that key. List the next key beside the current one, so the server can change it.
+
+```rust,ignore
+use tlskit::tls::{Client, ConfigBuilder};
+use tlskit_pki::pin::{SpkiPin, SpkiPinAuthenticator};
+
+// `spki-sha256:<hex>`, the text of `tlskit connect --pin`, or the base64 form.
+let pins: [SpkiPin; 2] = [
+    "spki-sha256:90bf837817bf5765c2a3b0447e301c76be065e971234a6e6e8efd78807b60adc".parse()?,
+    "Dl7ZzOPHfh91cFmFi6z7PstmrzwNTeofqy/YUm6spkM=".parse()?,
+];
+let config = ConfigBuilder {
+    server_name: Some("dns.example".to_owned()),
+    alpn: vec![b"dot".to_vec()],
+    ..tlskit::tls::Config::builder()
+};
+let client = Client::new(config.build().map_err(tlskit::Error::from)?, rng, SpkiPinAuthenticator::new(pins)?)?;
+// After the handshake, `client.alpn_protocol()` is what the server chose, if it chose.
+```
+
+Pinning does **not** check the name, the validity dates, revocation or the chain, and a pin of a CA or intermediate key
+never matches. A resumed handshake does not call the Authenticator again. The module documentation of
+`tlskit_pki::pin` lists the alerts and the limits.
+
 ### Deferring the verdict
 
 A prompt for a self-signed certificate cannot block a sans-I/O core. Return `Verdict::Defer`: the client stops, sends

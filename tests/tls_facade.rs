@@ -701,3 +701,60 @@ fn the_front_end_is_indifferent_to_input_slicing() {
     feed(&mut c, &flight[..9], 1).unwrap();
     assert!(c.version().is_none() && c.take_output().is_empty());
 }
+
+// ---- ALPN: the names a DNS over TLS or DNS over HTTPS client offers -----------------------------------------------
+
+/// The `application_layer_protocol_negotiation` data naming `names` (RFC 7301 section 3.1).
+fn protocol_names(names: &[&[u8]]) -> Vec<u8> {
+    let list: Vec<u8> = names
+        .iter()
+        .flat_map(|n| [&[n.len() as u8][..], n].concat())
+        .collect();
+    [&(list.len() as u16).to_be_bytes()[..], &list].concat()
+}
+
+fn offering(names: &[&[u8]]) -> Config {
+    let mut b = named("example.test");
+    b.alpn = names.iter().map(|n| n.to_vec()).collect();
+    b.build().unwrap()
+}
+
+#[test]
+fn a_tls12_answer_of_dot_http11_or_h2_is_offered_and_reported() {
+    let all: [&[u8]; 3] = [b"dot", b"http/1.1", b"h2"];
+    for (seed, name) in (60..).zip(all) {
+        let mut c = client(offering(&all), seed);
+        let out = c.take_output();
+        assert_eq!(hello_of(&out).ext(16), Some(&protocol_names(&all)[..]));
+        let mut p = Peer12::new(server12());
+        let flight = p.hello_flight_edit(&out, |sh| {
+            sh.exts
+                .as_mut()
+                .unwrap()
+                .push((16, protocol_names(&[name])));
+        });
+        feed(&mut c, &flight, usize::MAX).unwrap();
+        let (wire, _) = p.second_flight(c.take_output());
+        feed(&mut c, &wire, usize::MAX).unwrap();
+        assert!(c.is_established());
+        assert_eq!(c.version(), Some(ProtocolVersion::Tls12));
+        assert_eq!(c.alpn_protocol().as_deref(), Some(name));
+    }
+}
+
+#[test]
+fn a_tls13_alpn_answer_the_client_did_not_offer_ends_the_connection() {
+    let answer = |offered: &[&[u8]], name: &[u8]| {
+        let mut c = client(offering(offered), 70);
+        let mut p = Peer13::new(&c.take_output(), 0x1301, 0x001d);
+        let flight = p.flight(&[(16, protocol_names(&[name]))]);
+        let fed = feed(&mut c, &flight, usize::MAX);
+        (fed, c.is_established())
+    };
+    // The control: the name it offered.
+    assert_eq!(answer(&[b"dot"], b"dot"), (Ok(()), true));
+    assert_eq!(
+        answer(&[b"dot"], b"h2"),
+        (Err(Error::Alert(Alert::IllegalParameter)), false)
+    );
+}

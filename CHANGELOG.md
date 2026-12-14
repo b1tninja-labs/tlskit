@@ -67,6 +67,10 @@ Also: the trait `tlskit_cli::connect::View` has a new required method, `external
 
 ### Added
 
+* `tlskit_pki::pin`: `SpkiPin` (read from `spki-sha256:<hex>` or base64) and `SpkiPinAuthenticator`, a ready-made
+  `Authenticator` that accepts a server (or, on a server, a client) only when the SHA-256 of the leaf's
+  `SubjectPublicKeyInfo` is a configured pin and the handshake signature verifies under that key. It checks no name,
+  validity date, revocation or chain. `tlskit connect --pin spki-sha256:` reads and matches pins through it.
 * Legacy TLS 1.0 and 1.1 (still opt-in): resumption by session id, client certificates and keying material exporters.
   `tls10::Config` gains `certificate_request` and `tls10_server::ServerConfig` gains `client_auth` and
   `resume_without_extended_master_secret`, so struct literals of either need the new fields.
