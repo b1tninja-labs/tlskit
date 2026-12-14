@@ -12,7 +12,11 @@ use crate::engine::StreamEngine;
 use crate::{DriveError, handshake_step, recv_step};
 
 /// Runs a [`StreamEngine`] over a connected [`TcpStream`]: reads with a deadline, feeds the engine, writes whatever it
-/// queued, and hands back its events. Nothing here is asynchronous; every call blocks for at most its `timeout`.
+/// queued, and hands back its events. Nothing here is asynchronous; every call with a `timeout` blocks for at most that,
+/// reading and writing together.
+///
+/// After a write has timed out no more is written (the state of such a socket is not defined on every system): later
+/// calls that have something to send fail with [`std::io::ErrorKind::BrokenPipe`].
 ///
 /// When the engine fails, the alert it queued is written before the error is returned. When the peer closes the
 /// stream without `close_notify` the event [`Event::TruncatedClose`] is delivered (by the engine, or by the driver for
@@ -25,17 +29,21 @@ pub struct TcpDriver<E: StreamEngine> {
     buf: Vec<u8>,
     eof: bool,
     peer_closed: bool,
+    /// Output taken from the engine and not yet written.
+    pending: Vec<u8>,
+    write_timed_out: bool,
 }
 
 impl<E: StreamEngine> TcpDriver<E> {
-    /// Wraps a connected stream (`TCP_NODELAY` is set, a failure to set it is ignored) with a write timeout of 30 s.
+    /// Wraps a connected stream (`TCP_NODELAY` is set, a failure to set it is ignored) with a write timeout of 30 s, the one for
+    /// [`TcpDriver::send`] and [`TcpDriver::close`], which take none.
     ///
     /// # Errors
     ///
     /// The write timeout cannot be set.
     pub fn new(engine: E, stream: TcpStream, clock: MonotonicClock) -> std::io::Result<Self> {
         let _ = stream.set_nodelay(true);
-        stream.set_write_timeout(Some(Duration::from_secs(30)))?;
+        stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
         Ok(Self {
             engine,
             stream,
@@ -44,6 +52,8 @@ impl<E: StreamEngine> TcpDriver<E> {
             buf: vec![0; 16 * 1024 + 512],
             eof: false,
             peer_closed: false,
+            pending: Vec::new(),
+            write_timed_out: false,
         })
     }
 
@@ -71,13 +81,39 @@ impl<E: StreamEngine> TcpDriver<E> {
         self.engine
     }
 
-    fn flush(&mut self) -> std::io::Result<()> {
-        let out = self.engine.take_output();
-        if out.is_empty() {
+    /// Writes what the engine queued, by `deadline` if there is one, else with [`WRITE_TIMEOUT`] for each write.
+    fn flush(&mut self, deadline: Option<Instant>) -> Result<(), DriveError> {
+        self.pending.append(&mut self.engine.take_output());
+        if self.pending.is_empty() {
             return Ok(());
         }
-        self.stream.write_all(&out)?;
-        self.stream.flush()
+        if self.write_timed_out {
+            return Err(std::io::Error::from(ErrorKind::BrokenPipe).into());
+        }
+        while !self.pending.is_empty() {
+            // Even with the deadline passed, one short attempt: an alert due still goes out on a healthy socket.
+            let left = deadline.map_or(WRITE_TIMEOUT, |d| {
+                d.saturating_duration_since(Instant::now())
+                    .max(Duration::from_millis(1))
+            });
+            self.stream.set_write_timeout(Some(left))?;
+            match self.stream.write(&self.pending) {
+                Ok(0) => return Err(std::io::Error::from(ErrorKind::WriteZero).into()),
+                Ok(n) => {
+                    self.pending.drain(..n);
+                    if !self.pending.is_empty() && deadline.is_some_and(|d| Instant::now() >= d) {
+                        return Err(DriveError::Timeout);
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    self.write_timed_out = true;
+                    return Err(DriveError::Timeout);
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(self.stream.flush()?)
     }
 
     fn drain(&mut self) {
@@ -90,7 +126,7 @@ impl<E: StreamEngine> TcpDriver<E> {
     /// Runs until an event is queued, the stream ended, or `deadline` passed.
     fn fill(&mut self, deadline: Instant) -> Result<(), DriveError> {
         loop {
-            self.flush()?;
+            self.flush(Some(deadline))?;
             self.drain();
             if !self.events.is_empty() || self.eof {
                 return Ok(());
@@ -108,7 +144,7 @@ impl<E: StreamEngine> TcpDriver<E> {
                     let data = self.buf[..n].to_vec();
                     if let Err(e) = self.engine.handle_input(&data, now) {
                         // The alert the engine queued goes out first; a dead socket does not hide the cause.
-                        let _ = self.flush();
+                        let _ = self.flush(Some(deadline));
                         self.drain();
                         let received = self.events.iter().find_map(|ev| match ev {
                             Event::AlertReceived(a) => Some(*a),
@@ -175,7 +211,7 @@ impl<E: StreamEngine> TcpDriver<E> {
     /// The engine refuses (handshake not complete, connection over) or the write fails.
     pub fn send(&mut self, data: &[u8]) -> Result<(), DriveError> {
         self.engine.send_application_data(data)?;
-        Ok(self.flush()?)
+        self.flush(None)
     }
 
     /// The next application data, or `None` after the peer's `close_notify`, waiting at most `timeout`.
@@ -203,11 +239,14 @@ impl<E: StreamEngine> TcpDriver<E> {
     /// The engine says the connection is over, or the write fails.
     pub fn close(&mut self) -> Result<(), DriveError> {
         self.engine.close()?;
-        self.flush()?;
+        self.flush(None)?;
         let _ = self.stream.shutdown(Shutdown::Write);
         Ok(())
     }
 }
+
+/// The write timeout of the calls that take no `timeout`.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// A reset or abort is the peer ending the transport without `close_notify`, like an end of stream.
 fn is_reset(e: &std::io::Error) -> bool {

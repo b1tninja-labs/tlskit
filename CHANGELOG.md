@@ -11,6 +11,11 @@ specifications. Several of them are Internet-Drafts (the ML-KEM and ML-DSA uses 
 
 These are defects of 0.1.0, fixed here.
 
+* A TLS 1.2 (and opt-in TLS 1.0/1.1) client queued a `no_renegotiation` alert for every `HelloRequest` of a handshake,
+  so a server that had not authenticated could make it queue output without end. Only the first one of a handshake is
+  answered now.
+* `tlskit_io::tcp::TcpDriver` wrote with a fixed 30 s timeout whatever `timeout` the caller gave `handshake`, `recv` or
+  `next_event`. Writes now end by the same deadline.
 * A full single-use ticket ledger forgot its oldest entry, so a recorded 0-RTT ClientHello could be accepted a second time. A
   full ledger now refuses.
 * The 0-RTT replay store dropped an entry one tick before the last instant a replay could still look fresh.

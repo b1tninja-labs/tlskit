@@ -581,8 +581,8 @@ fn hello_request_is_refused_not_ignored() {
         c.handle_input(&flight).unwrap();
         let (alerts, reply) = finish12(&mut c, &mut p);
         let expected = usize::from(policy == HelloRequestPolicy::RefuseWithNoRenegotiation);
-        // One refusal per HelloRequest delivered before the client's flight was written (all of them here).
-        assert_eq!(alerts.len(), expected * 5, "{policy:?}");
+        // One refusal for the handshake, however many HelloRequests arrive in it.
+        assert_eq!(alerts.len(), expected, "{policy:?}");
         assert!(alerts.iter().all(|a| a == &[1, 100]));
         c.handle_input(&reply).unwrap();
         assert!(c.is_established(), "{policy:?}");

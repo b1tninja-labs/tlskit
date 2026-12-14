@@ -657,6 +657,8 @@ pub struct Client<A: Authenticator> {
     expected_server_finished: Vec<u8>,
     pending_alert: Option<Alert>,
     hello_request: HelloRequestPolicy,
+    /// A `HelloRequest` of the handshake under way has been refused; later ones of it are ignored.
+    hello_refused: bool,
     auth_pending: bool,
     tx: LegacySender,
     rx: LegacyReceiver,
@@ -856,6 +858,7 @@ impl<A: Authenticator> Client<A> {
             expected_server_finished: Vec::new(),
             pending_alert: None,
             hello_request: HelloRequestPolicy::default(),
+            hello_refused: false,
             auth_pending: false,
             tx: LegacySender::new(top.iv_mode(), top.wire()),
             rx: LegacyReceiver::new(top.iv_mode()),
@@ -1390,7 +1393,13 @@ impl<A: Authenticator> Client<A> {
                 return fail(Alert::DecodeError, "HelloRequest has a body");
             }
             let live = !matches!(self.state, State::Closing | State::Closed | State::Failed);
-            if live && self.hello_request == HelloRequestPolicy::RefuseWithNoRenegotiation {
+            // Mid-handshake only the first is answered: an unauthenticated peer must not be able to make the client
+            // queue output without end.
+            if live
+                && self.hello_request == HelloRequestPolicy::RefuseWithNoRenegotiation
+                && (self.state == State::Established
+                    || !core::mem::replace(&mut self.hello_refused, true))
+            {
                 let _ = self.write_record(
                     ContentType::Alert,
                     &alert_body(false, Alert::NoRenegotiation),
