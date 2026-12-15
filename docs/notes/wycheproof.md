@@ -9,7 +9,11 @@ a rule of an RFC, the module that implements it cites the RFC (`docs/notes/audit
 
 1. Fetched once, with git, into `D:\reference\c2sp\wycheproof` (outside the repository): commit
    `c0cfeee0654850a5f407628a00381e6e685227cd`, 2026-11-29, fetched 2026-12-04. Nothing of `tlskit` or the user was sent
-   anywhere. SHA-256 of every file used: `tests/data/wycheproof/MANIFEST.tsv`.
+   anywhere. SHA-256 of every file used: `tests/data/wycheproof/MANIFEST.tsv`. Each pin is the hash of the file as
+   git stores it (LF line endings), which is what the weekly `wycheproof-drift` job sees. The first pins were taken
+   from the Windows working copy (CRLF) and so matched nothing upstream: the job failed on every file until they were
+   redone from the git blobs. When pinning again, hash `git show <commit>:testvectors_v1/<file>`, never the checked-out
+   file.
 2. `D:\reference\c2sp\tools\convert_wycheproof.py` (SHA-256 in `tests/data/wycheproof/README.md`; not in the repository)
    turns the JSON into tab-separated text under `tests/data/wycheproof/`:
 
