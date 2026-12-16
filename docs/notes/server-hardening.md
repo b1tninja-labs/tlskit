@@ -1,5 +1,8 @@
 # Server hardening, 2026-12-12
 
+> This copy is the one of the 0.1.x branch. Only what applies to the engines of 0.1.0 is built here: `tls::Server`, the
+> combined front end the text below also covers, exists from 0.2.0, and so do its tests.
+
 The TLS 1.3 server, the TLS 1.2 server and the `tls::Server` front end were each reviewed against an attacker who
 controls every received octet, so that an SMTP server could offer `STARTTLS` with them. One review by a model; not an
 external audit. Not covered: timing and other side channels, the primitives, sustained fuzzing, other TLS stacks as
