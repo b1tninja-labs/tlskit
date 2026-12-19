@@ -789,6 +789,9 @@ fn alert_of(e: Error) -> Alert {
     }
 }
 
+/// The `application_layer_protocol_negotiation` extension type (RFC 7301).
+const ALPN_EXT: u16 = 16;
+
 const fn alert(a: Alert) -> Error {
     Error::Alert(a)
 }
@@ -2127,6 +2130,17 @@ impl<A: Authenticator> Handshake<A> {
             self.classify(e, ext::IN_ENCRYPTED_EXTENSIONS, &[])?;
             if e.typ == ext::EARLY_DATA {
                 early_ext = Some(e.data);
+            }
+            // RFC 9325 section 3.8 paragraph 4: a server that acknowledges ALPN must select a protocol from the
+            // client's list (a protocol of the attacker's choosing is the ALPACA attack).
+            if e.typ == ALPN_EXT {
+                let listed = self.cfg.extensions.iter().any(|x| {
+                    matches!(x, ClientExtension::Raw { typ: ALPN_EXT, data }
+                        if crate::tls::alpn_answer_was_offered(data, e.data))
+                });
+                if !listed {
+                    return Err(alert(Alert::IllegalParameter));
+                }
             }
             kept.push((e.typ, e.data.to_vec()));
         }

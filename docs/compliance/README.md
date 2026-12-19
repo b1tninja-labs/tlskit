@@ -52,9 +52,11 @@ and never wrapped (`compliance_dtls12::sequence_number_is_used_up_and_not_wrappe
 no row can name it), an unproven epoch-0 `ClientHello` does not destroy an established association (section 4.2.8, MUST
 NOT; `compliance_dtls12::an_unproven_client_hello_does_not_destroy_an_established_association`), and application data of
 the new epoch that overtakes the client's Finished never reaches the server's caller (section 4.2.4 paragraph 28;
-`dtls_server::epoch_one_application_data_before_the_finished_is_not_delivered`). One observation, no change: inside the
+`dtls_server::epoch_one_application_data_before_the_finished_is_not_delivered`). One observation, unchanged: inside the
 two-MSL hold a stray epoch-0 `ClientHello` is taken for a repeat of the client's last flight and makes the server resend
-its own last flight to the sender, about 100 octets in answer to 200 or more, so it is no amplifier.
+its own last flight to the sender, about 100 octets in answer to 200 or more, so it is no amplifier. A stray epoch-0
+alert ended the association there until 2026-12-13
+(`compliance_dtls12::unprotected_records_cannot_end_or_change_an_established_association`).
 
 ## Backlog (effort guesses, one person; every row is in `ROADMAP.md` with an ignored stub)
 
@@ -309,7 +311,7 @@ covers a rule, the row is `partial` and says so (6.1-26, 6.2.3.2-10).
   `protocol_version` in the second; the client sends `protocol_version`. Owner decision B7.
 * **The default HelloRequest policy** answers a `no_renegotiation` warning even in the middle of a handshake, where
   RFC 5246 section 7.4 says a HelloRequest SHOULD be ignored there. It is a documented choice under D14 (the `Ignore`
-  policy conforms), recorded as `partial`.
+  policy conforms), recorded as `partial`. Only the first one of a handshake is answered.
 
 ## Owner decisions needed (rows marked `OWNER DECISION NEEDED` in a note)
 

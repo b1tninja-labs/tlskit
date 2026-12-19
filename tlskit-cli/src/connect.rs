@@ -409,7 +409,7 @@ fn report<E: View>(ctx: &mut Ctx<'_>, e: &E, hs_ms: f64) {
         ProtocolVersion::Tls13 => "TLS 1.3",
     });
     let suite = e.suite();
-    let alpn = e.alpn().map(|a| String::from_utf8_lossy(&a).into_owned());
+    let alpn = e.alpn().map(|a| names::printable(&a));
     let sig_text = match (&rec.scheme, &rec.signature) {
         (Some(s), Signature::Verified) => {
             format!("{} (verified under the leaf key)", names::scheme(*s))

@@ -422,14 +422,17 @@ jobs:
         with:
           repository: b1tninja-labs/berkit
           path: berkit
+          ref: fb7d9aad9243dde44608580aea014e646e6c84fd # as published with 0.1.0
       - uses: actions/checkout@v4
         with:
           repository: b1tninja-labs/pemkit
           path: pemkit
+          ref: a371c8ad7f6eaaea287130420d82bf257fcf0b8b # as published with 0.1.0
       - uses: actions/checkout@v4
         with:
           repository: b1tninja-labs/x509kit
           path: x509kit
+          ref: 228ac9a4bb97d33de5ec26b605766575708b11ec # as published with 0.1.0
       - name: toolchain (stable)
         run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy --no-self-update && rustup default stable
       - if: needs.changes.outputs.rust == 'true'
@@ -470,14 +473,17 @@ jobs:
         with:
           repository: b1tninja-labs/berkit
           path: berkit
+          ref: fb7d9aad9243dde44608580aea014e646e6c84fd # as published with 0.1.0
       - uses: actions/checkout@v4
         with:
           repository: b1tninja-labs/pemkit
           path: pemkit
+          ref: a371c8ad7f6eaaea287130420d82bf257fcf0b8b # as published with 0.1.0
       - uses: actions/checkout@v4
         with:
           repository: b1tninja-labs/x509kit
           path: x509kit
+          ref: 228ac9a4bb97d33de5ec26b605766575708b11ec # as published with 0.1.0
       - run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
       - run: cargo test --release -p tlskit --test ec_x25519 rfc7748_5_2_iterated_1000000 -- --exact --nocapture
   # The library must build for a target with no operating system, so an accidental `std` use fails here. This build
@@ -496,14 +502,17 @@ jobs:
         with:
           repository: b1tninja-labs/berkit
           path: berkit
+          ref: fb7d9aad9243dde44608580aea014e646e6c84fd # as published with 0.1.0
       - uses: actions/checkout@v4
         with:
           repository: b1tninja-labs/pemkit
           path: pemkit
+          ref: a371c8ad7f6eaaea287130420d82bf257fcf0b8b # as published with 0.1.0
       - uses: actions/checkout@v4
         with:
           repository: b1tninja-labs/x509kit
           path: x509kit
+          ref: 228ac9a4bb97d33de5ec26b605766575708b11ec # as published with 0.1.0
       - run: >-
           rustup toolchain install stable --profile minimal --no-self-update
           --target thumbv7em-none-eabi --target x86_64-unknown-none && rustup default stable
@@ -523,14 +532,17 @@ jobs:
         with:
           repository: b1tninja-labs/berkit
           path: berkit
+          ref: fb7d9aad9243dde44608580aea014e646e6c84fd # as published with 0.1.0
       - uses: actions/checkout@v4
         with:
           repository: b1tninja-labs/pemkit
           path: pemkit
+          ref: a371c8ad7f6eaaea287130420d82bf257fcf0b8b # as published with 0.1.0
       - uses: actions/checkout@v4
         with:
           repository: b1tninja-labs/x509kit
           path: x509kit
+          ref: 228ac9a4bb97d33de5ec26b605766575708b11ec # as published with 0.1.0
       - run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
       - name: every transcribed file names one and the same upstream commit
         run: |
@@ -555,14 +567,17 @@ jobs:
         with:
           repository: b1tninja-labs/berkit
           path: berkit
+          ref: fb7d9aad9243dde44608580aea014e646e6c84fd # as published with 0.1.0
       - uses: actions/checkout@v4
         with:
           repository: b1tninja-labs/pemkit
           path: pemkit
+          ref: a371c8ad7f6eaaea287130420d82bf257fcf0b8b # as published with 0.1.0
       - uses: actions/checkout@v4
         with:
           repository: b1tninja-labs/x509kit
           path: x509kit
+          ref: 228ac9a4bb97d33de5ec26b605766575708b11ec # as published with 0.1.0
       - run: rustup toolchain install 1.85 --profile minimal --no-self-update
       - run: rustc --version | grep -q '^rustc 1\.85\.'
       - if: needs.changes.outputs.src == 'true'

@@ -5,7 +5,7 @@
 //! driven against a real implementation of the other role. Resumption (session id cache and tickets, see
 //! [`crate::tls12_server_resume`]) is off unless the caller passes a [`Resumption12`]; there is no
 //! renegotiation, no client authentication and no CBC suites; a `ClientHello` after the handshake is answered with
-//! a `no_renegotiation` warning. Timing of the ECDHE and RSA operations is as constant as the underlying key types
+//! a `no_renegotiation` warning, and over TLS a second one is fatal. Timing of the ECDHE and RSA operations is as constant as the underlying key types
 //! are; nothing here has been measured.
 //!
 //! # Shape
@@ -45,7 +45,7 @@
 //! verify.
 
 use alloc::boxed::Box;
-use alloc::collections::VecDeque;
+use alloc::collections::{BTreeSet, VecDeque};
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -368,14 +368,14 @@ fn parse_client_hello(body: &[u8], dtls: bool) -> Step<Hello<'_>> {
     if !r.is_empty() {
         let mut ext = dec(r.vec16())?;
         dec(r.finish())?;
-        let mut seen: Vec<u16> = Vec::new();
+        // A set, not a list: a hello has room for 16000 extensions.
+        let mut seen = BTreeSet::new();
         while !ext.is_empty() {
             let t = dec(ext.u16())?;
             let data = dec(ext.vec16())?;
-            if seen.contains(&t) {
+            if !seen.insert(t) {
                 return fail(Alert::IllegalParameter, "duplicate extension");
             }
-            seen.push(t);
             parse_extension(&mut hello, t, data)?;
         }
     }
@@ -403,13 +403,13 @@ fn parse_extension<'a>(h: &mut Hello<'a>, t: u16, mut data: Reader<'a>) -> Step<
                 }
                 types.push(name_type);
                 if name_type == 0 {
-                    host =
-                        Some(
-                            String::from_utf8(name.peek_rest().to_vec()).map_err(|_| Fail {
-                                alert: Alert::IllegalParameter,
-                                error: Error::Invalid("host name is not ASCII"),
-                            })?,
-                        );
+                    // RFC 6066 section 3: the name is ASCII. Controls and spaces are no part of a DNS name and would
+                    // reach whatever the application writes the name into.
+                    let name = name.peek_rest();
+                    if !name.iter().all(u8::is_ascii_graphic) {
+                        return fail(Alert::IllegalParameter, "host name is not ASCII");
+                    }
+                    host = Some(name.iter().copied().map(char::from).collect());
                 }
             }
             h.server_name = host;
@@ -505,6 +505,8 @@ pub struct ServerHandshake {
     choice: Option<(Choice, bool)>,
     ephemeral: Option<Ephemeral>,
     secure_renegotiation: bool,
+    /// A `ClientHello` after the handshake has been answered with `no_renegotiation`.
+    renegotiation_refused: bool,
     master: Secret,
     read_keys: Option<TrafficKeys>,
     write_keys: Option<TrafficKeys>,
@@ -618,6 +620,7 @@ impl ServerHandshake {
             choice: None,
             ephemeral: None,
             secure_renegotiation: false,
+            renegotiation_refused: false,
             master: Secret(Vec::new()),
             read_keys: None,
             write_keys: None,
@@ -1211,11 +1214,18 @@ impl ServerHandshake {
                 self.transcript.extend_from_slice(message);
                 self.on_client_finished()
             }
-            // Renegotiation is not supported: refuse politely and carry on (RFC 5246 section 7.2.2).
-            (State::Established, handshake_type::CLIENT_HELLO) => Ok(vec![Output::Alert {
-                fatal: false,
-                alert: NO_RENEGOTIATION,
-            }]),
+            // Renegotiation is not supported: refuse politely and carry on (RFC 5246 section 7.2.2). Over TLS a client
+            // that asks again is cut off (the arm below): one record holds thousands of empty hellos and each would
+            // be answered with an alert. DTLS keeps answering: there a repeat may be a retransmission.
+            (State::Established, handshake_type::CLIENT_HELLO)
+                if self.dtls.is_some() || !self.renegotiation_refused =>
+            {
+                self.renegotiation_refused = true;
+                Ok(vec![Output::Alert {
+                    fatal: false,
+                    alert: NO_RENEGOTIATION,
+                }])
+            }
             _ => fail(Alert::UnexpectedMessage, "handshake message out of order"),
         }
     }
@@ -1727,6 +1737,7 @@ impl ServerHandshake {
     fn on_client_finished(&mut self) -> Step<Vec<Output>> {
         // An abbreviated handshake: the server's flight went out with the ServerHello.
         if self.resumed {
+            self.transcript = Vec::new();
             self.state = State::Established;
             return Ok(vec![Output::Established]);
         }
@@ -1784,6 +1795,8 @@ impl ServerHandshake {
             return fail(Alert::InternalError, "no write keys");
         };
         self.state = State::Established;
+        // Nothing hashes the handshake again, and the client chose its size (a hello may be a quarter megabyte).
+        self.transcript = Vec::new();
         out.push(Output::ChangeCipherSpec);
         out.push(Output::WriteKeys(write_keys));
         out.push(Output::Handshake(finished));
@@ -1925,23 +1938,29 @@ impl Server {
             return Err(Error::Invalid("connection is closed"));
         }
         self.input.extend_from_slice(data);
+        // The records are read in place and the consumed octets dropped once at the end: dropping them one record at a
+        // time moves the rest of the buffer for every record, which a flood of small records makes quadratic.
+        let mut input = core::mem::take(&mut self.input);
+        let mut consumed = 0;
         loop {
             if self.hs.is_closed() {
                 // Anything after a closure alert is ignored (RFC 5246 section 7.2.1).
-                self.input.clear();
                 return Ok(());
             }
-            match self.rx.read(&self.input) {
-                Err(Error::Truncated) => return Ok(()),
+            match self.rx.read(&input[consumed..]) {
+                Err(Error::Truncated) => break,
                 Err(e) => return Err(self.fail(e, None)),
                 Ok((rec, used)) => {
-                    self.input.drain(..used);
+                    consumed += used;
                     if let Err(e) = self.on_record(rec) {
                         return Err(self.fail(e, None));
                     }
                 }
             }
         }
+        input.drain(..consumed);
+        self.input = input;
+        Ok(())
     }
 
     /// Sends application data, fragmented as the record layer needs.

@@ -118,7 +118,7 @@ through `tests/cache_support::{cache12, ledger13}` (`review12` too).
 * Unit tests in `tls12_server_resume` and `tls13_server_resume` keep their eviction, replace and "a handle shares the state"
   checks over a test `Mutex`; the ledger's now also checks that a second `spend` of the same identity is refused.
 * Mutations (one at a time, 2026-12-05, each reverted; "killed" means the named test failed):
-  1. `LedgerState::spend` does not record the ticket: killed by the unit test `the_ledger_remembers_in_order_and_forgets_the_oldest`,
+  1. `LedgerState::spend` does not record the ticket: killed by the unit test `the_ledger_remembers_until_its_time_and_refuses_when_full`,
      `loopback::tls13_a_ticket_resumes_once_across_threads` and `loopback::tls13_client_server_loopback`.
   2. `LedgerState::spend` without its "already spent" check (always true): killed by the unit test above.
   3. `Resumption13::accept` ignores the result of `spend` (the check-then-spend race): killed by

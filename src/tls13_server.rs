@@ -67,6 +67,7 @@
 #![allow(clippy::doc_markdown)] // protocol message names such as ClientHello are not code
 
 use alloc::boxed::Box;
+use alloc::collections::BTreeSet;
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -567,6 +568,10 @@ fn parse_hello(body: &[u8]) -> Result<Hello> {
     let groups = grp.map(u16_list).transpose()?.unwrap_or_default();
     let mut shares: Vec<(u16, Vec<u8>)> = Vec::new();
     if let Some(ks) = ks {
+        // Sorted and in a set: both lists may hold thousands of entries.
+        let mut listed = groups.clone();
+        listed.sort_unstable();
+        let mut taken = BTreeSet::new();
         let mut kr = Reader::new(ks);
         let mut list = kr.vec16()?;
         kr.finish()?;
@@ -577,7 +582,7 @@ fn parse_hello(body: &[u8]) -> Result<Hello> {
                 return Err(Error::Invalid("empty key_exchange"));
             }
             // 4.3.8: a share for a group not listed, or two for one group, are violations a server may refuse.
-            if !groups.contains(&g) || shares.iter().any(|(s, _)| *s == g) {
+            if listed.binary_search(&g).is_err() || !taken.insert(g) {
                 return Err(alert(Alert::IllegalParameter));
             }
             shares.push((g, kx.to_vec()));
@@ -707,6 +712,10 @@ pub struct ServerHandshake<S: Signer> {
     server_name: Option<String>,
     selected_alpn: Option<Vec<u8>>,
     update_requested_outstanding: bool,
+    /// Set by [`Server`], which answers a requested `KeyUpdate` when it next writes and not as each request arrives.
+    answer_update_later: bool,
+    /// The peer asked for a `KeyUpdate` that has not been written yet.
+    update_answer_owed: bool,
     write_generation: u64,
     closure: Closure,
     resume: Option<Box<Resumption13>>,
@@ -817,6 +826,8 @@ impl<S: Signer> ServerHandshake<S> {
             server_name: None,
             selected_alpn: None,
             update_requested_outstanding: false,
+            answer_update_later: false,
+            update_answer_owed: false,
             write_generation: 0,
             closure: Closure::default(),
             resume: None,
@@ -1976,15 +1987,18 @@ impl<S: Signer> ServerHandshake<S> {
             ext::PADDING,
             ext::PRE_SHARED_KEY,
         ];
-        for (t, d) in &r.hello.extensions {
-            if !free.contains(t) && h.ext(*t) != Some(d.as_slice()) {
-                return Err(bad);
-            }
-        }
-        if h.extensions
-            .iter()
-            .any(|(t, _)| !free.contains(t) && r.hello.ext(*t).is_none())
-        {
+        // The extensions that are not free to change, by type: the same types with the same contents. Sorted, so
+        // that two hellos of thousands of extensions do not cost the product of their sizes.
+        let fixed = |exts: &[(u16, Vec<u8>)]| {
+            let mut kept: Vec<(u16, Vec<u8>)> = exts
+                .iter()
+                .filter(|(t, _)| !free.contains(t))
+                .cloned()
+                .collect();
+            kept.sort_unstable();
+            kept
+        };
+        if fixed(&h.extensions) != fixed(&r.hello.extensions) {
             return Err(bad);
         }
         match r.group {
@@ -2482,7 +2496,22 @@ impl<S: Signer> ServerHandshake<S> {
         });
         self.update_requested_outstanding = false;
         // Past the sending limit of RFC 9846, 4.7.3 the request flag is ignored.
-        if request == 1 && self.write_generation < (1 << 48) - 1 {
+        // Nothing is answered after our close_notify (6.1).
+        if request == 1 && !self.closure.write && self.write_generation < (1 << 48) - 1 {
+            if self.answer_update_later {
+                self.update_answer_owed = true;
+            } else {
+                self.send_key_update(false)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes the `KeyUpdate` the peer asked for, if one is owed: several requests received while this side wrote
+    /// nothing get one answer, sent before the next application data (RFC 9846, 4.7.3).
+    fn answer_key_update(&mut self) -> Result<()> {
+        if self.update_answer_owed && self.state == State::Connected && !self.closure.write {
+            self.update_answer_owed = false;
             self.send_key_update(false)?;
         }
         Ok(())
@@ -2610,13 +2639,18 @@ enum Skip {
 
 /// A TLS 1.3 server connection, sans-I/O: a [`ServerHandshake`] over the record layer. A test peer, see the module
 /// documentation.
+#[allow(clippy::struct_excessive_bools)] // independent facts, each read separately
 pub struct Server<S: Signer> {
     hs: ServerHandshake<S>,
     tx: Tls13Sender,
     rx: Tls13Receiver,
     hb: HandshakeBuffer,
     input: Vec<u8>,
+    /// How much of `input` has been processed: it is removed once, at the end of a call, not record by record.
+    input_at: usize,
     output: Vec<u8>,
+    /// `close_notify` has been written: nothing follows it.
+    write_closed: bool,
     events: VecDeque<Event>,
     stage: Stage,
     complete: bool,
@@ -2660,15 +2694,19 @@ impl<S: Signer> Server<S> {
         extra: ExtraSecrets,
         signer: S,
     ) -> Result<Self> {
+        let mut hs = ServerHandshake::new_with_groups(cfg, inputs, extra, signer)?;
+        hs.answer_update_later = true;
         let mut rx = Tls13Receiver::new();
         rx.set_endpoint(Endpoint::Server);
         Ok(Self {
-            hs: ServerHandshake::new_with_groups(cfg, inputs, extra, signer)?,
+            hs,
             tx: Tls13Sender::new(),
             rx,
             hb: HandshakeBuffer::new(),
             input: Vec::new(),
+            input_at: 0,
             output: Vec::new(),
+            write_closed: false,
             events: VecDeque::new(),
             stage: Stage::Start,
             complete: false,
@@ -2801,6 +2839,9 @@ impl<S: Signer> Server<S> {
 
     /// The octets to send to the peer since the last call.
     pub fn take_output(&mut self) -> Vec<u8> {
+        if !self.dead && self.answer_key_update().is_err() {
+            let _ = self.abort(Alert::InternalError);
+        }
         core::mem::take(&mut self.output)
     }
 
@@ -2820,7 +2861,10 @@ impl<S: Signer> Server<S> {
             return Err(Error::Alert(Alert::UnexpectedMessage));
         }
         self.input.extend_from_slice(data);
-        match self.process() {
+        let processed = self.process();
+        self.input.drain(..self.input_at);
+        self.input_at = 0;
+        match processed {
             Ok(()) | Err(Error::Truncated) => Ok(()),
             Err(Error::Alert(a)) => {
                 self.input.clear();
@@ -2837,7 +2881,7 @@ impl<S: Signer> Server<S> {
         loop {
             if self.dead || self.hs.peer_closed() {
                 // Data after a closure alert is ignored (RFC 9846, 6.1).
-                self.input.clear();
+                self.input_at = self.input.len();
                 return Ok(());
             }
             if self.skip.is_some() {
@@ -2847,7 +2891,7 @@ impl<S: Signer> Server<S> {
                     Skip::Proceed => {}
                 }
             }
-            let (rec, used) = match self.rx.read(&self.input) {
+            let (rec, used) = match self.rx.read(&self.input[self.input_at..]) {
                 Ok(x) => x,
                 Err(Error::Truncated) => return Ok(()),
                 Err(Error::Alert(a)) => {
@@ -2859,7 +2903,7 @@ impl<S: Signer> Server<S> {
                     return Err(e);
                 }
             };
-            self.input.drain(..used);
+            self.input_at += used;
             let Some(rec) = rec else {
                 continue;
             };
@@ -2909,7 +2953,7 @@ impl<S: Signer> Server<S> {
     /// dropped; under the handshake key a record that does not decrypt is dropped, up to the configured budget, and
     /// the first that decrypts ends the skipping.
     fn skip_early_data(&mut self) -> Result<Skip> {
-        let h = match parse_tls_header(&self.input) {
+        let h = match parse_tls_header(&self.input[self.input_at..]) {
             Ok(h) => h,
             Err(Error::Truncated) => return Ok(Skip::Need),
             // Let the receiver report it.
@@ -2929,7 +2973,7 @@ impl<S: Signer> Server<S> {
             return Ok(Skip::Proceed);
         }
         let total = TLS_HEADER_LEN + usize::from(h.length);
-        if self.input.len() < total {
+        if self.input.len() - self.input_at < total {
             return Ok(Skip::Need);
         }
         let drop_it = if self.rx.is_protected() {
@@ -2939,7 +2983,7 @@ impl<S: Signer> Server<S> {
             let mut probe = Tls13Receiver::new();
             probe.set_version_policy(self.rx.version_policy());
             probe.install(*suite, secret)?;
-            match probe.read(&self.input[..total]) {
+            match probe.read(&self.input[self.input_at..self.input_at + total]) {
                 Err(Error::Alert(Alert::BadRecordMac)) => true,
                 // It decrypts (or fails for another reason the real receiver reports): the end of the early data.
                 _ => false,
@@ -2957,7 +3001,7 @@ impl<S: Signer> Server<S> {
             return Err(Error::Alert(Alert::BadRecordMac));
         }
         self.skip = Some(left - total);
-        self.input.drain(..total);
+        self.input_at += total;
         Ok(Skip::Skipped)
     }
 
@@ -3032,6 +3076,8 @@ impl<S: Signer> Server<S> {
 
     /// Ends the connection for a reason found here: queues the alert through the engine and writes it.
     fn abort(&mut self, a: Alert) -> Result<()> {
+        // The probe holds a copy of a traffic secret.
+        self.stop_skipping();
         self.hs.abort(a);
         self.pump()?;
         self.dead = true;
@@ -3043,8 +3089,10 @@ impl<S: Signer> Server<S> {
         while let Some(action) = self.hs.poll() {
             match action {
                 Action::SendHandshake { level, message } => {
-                    self.tx
-                        .write(ContentType::Handshake, &message, &mut self.output)?;
+                    if !self.write_closed {
+                        self.tx
+                            .write(ContentType::Handshake, &message, &mut self.output)?;
+                    }
                     if level == Level::Initial {
                         // The client's dummy ChangeCipherSpec may come between the hellos (RFC 9846, 5 and E.4).
                         self.rx.set_compat_ccs_allowed(true);
@@ -3068,6 +3116,8 @@ impl<S: Signer> Server<S> {
                 Action::SetReadKeys { level, keys } => {
                     // Handshake messages may not span a key change (RFC 9846, 5.1).
                     if self.hb.require_aligned().is_err() {
+                        // What was still to be done (the flight, HandshakeComplete, tickets) is not done.
+                        while self.hs.poll().is_some() {}
                         self.hs.abort(Alert::UnexpectedMessage);
                         self.dead = true;
                         continue;
@@ -3096,8 +3146,11 @@ impl<S: Signer> Server<S> {
                 }
                 Action::Alert(a) => {
                     let level = u8::from(!a.is_closure()) + 1;
-                    self.tx
-                        .write(ContentType::Alert, &[level, a.to_u8()], &mut self.output)?;
+                    if !self.write_closed {
+                        self.tx
+                            .write(ContentType::Alert, &[level, a.to_u8()], &mut self.output)?;
+                        self.write_closed = a == Alert::CloseNotify;
+                    }
                     if !a.is_closure() {
                         self.dead = true;
                     }
@@ -3117,6 +3170,7 @@ impl<S: Signer> Server<S> {
         if !self.is_connected() {
             return Err(Error::Invalid("connection not open"));
         }
+        self.answer_key_update()?;
         if self.tx.needs_key_update() {
             self.hs.key_update(false)?;
             self.pump()?;
@@ -3131,7 +3185,13 @@ impl<S: Signer> Server<S> {
     ///
     /// As [`ServerHandshake::key_update`].
     pub fn key_update(&mut self, request_peer: bool) -> Result<()> {
+        self.answer_key_update()?;
         self.hs.key_update(request_peer)?;
+        self.pump()
+    }
+
+    fn answer_key_update(&mut self) -> Result<()> {
+        self.hs.answer_key_update()?;
         self.pump()
     }
 

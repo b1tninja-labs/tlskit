@@ -73,7 +73,7 @@ the unmodified code.
 | `signer_scheme_lists_are_checked`, `the_tls13_signer_uses_the_first_configured_scheme` | m335, m340, m345 (also killed in tier 2) |
 | `every_extension_of_the_table_is_judged_in_every_server_message` | m272, m280 (code point and table mutants of `tls13_msg`) |
 | `exporter_limits_are_exact`, `exporter_labels_are_printable_ascii` | m301, m300 |
-| `the_ticket_age_window_is_inclusive`, `a_ticket_is_refused_at_the_instant_its_lifetime_ends`, `a_ticket_issued_after_the_clock_passed_2_pow_32_ms_resumes`, `a_ticket_lifetime_of_seven_days_is_allowed`, `the_ticket_ledger_forgets_the_oldest_beyond_its_capacity` | m230, b073, m229, m241, m236, m240 |
+| `the_ticket_age_window_is_inclusive`, `a_ticket_is_refused_at_the_instant_its_lifetime_ends`, `a_ticket_issued_after_the_clock_passed_2_pow_32_ms_resumes`, `a_ticket_lifetime_of_seven_days_is_allowed`, `the_ticket_ledger_refuses_beyond_its_capacity_until_an_entry_may_be_forgotten` | m230, b073, m229, m241, m236, m240 |
 | `psk_key_exchange_modes_list_is_validated`, `server_configuration_limits_are_exact` | m028, m069, m103 |
 | `a_bad_host_name_in_the_client_hello_is_a_decode_error`, `trailing_octets_in_the_key_share_extension_are_a_decode_error` | m088, m107 |
 | `a_host_name_is_not_taken_for_an_ip_literal`, `scheme_and_group_names_follow_the_registry` | m123, b024, m128 |
@@ -424,10 +424,10 @@ failed (and its first failing test where cargo printed it); a mutant killed in t
 | m233 | tls13_server_resume.rs:430 | `if modes.is_empty() {` => `if !(modes.is_empty()) {` | killed | review13 (server_accepts_a_psk_hello_without_signature_algorithms) |
 | m234 | tls13_server_resume.rs:207 | `if self.lifetime_secs == 0 \|\| self.lifetime_secs > MAX_TICKET_LIFETIME_SECS {` => `if self.lifetime_secs != 0 \|\| self.lifetime_secs > MAX_TICKET_LIFETIME_SECS {` | killed | review13 (server_accepts_a_psk_hello_without_signature_algorithms) |
 | m235 | tls13_server_resume.rs:267 | `if CipherSuite(rec.suite).hash().map(kdf_of) != Some(hash) \|\| rec.psk.len() != hash.len() ` => `if CipherSuite(rec.suite).hash().map(kdf_of) != Some(hash) && rec.psk.len() != hash.len() ` | equivalent | a ticket for another KDF hash also has a PSK of another length, so both conditions are true together; tickets are only made by this server |
-| m236 | tls13_server_resume.rs:156 | `if s.len() >= self.capacity {` => `if !(s.len() >= self.capacity) {` | survived, killed by new test | audit_tls13: the_ticket_ledger_forgets_the_oldest_beyond_its_capacity |
+| m236 | tls13_server_resume.rs:156 | `if s.len() >= self.capacity {` => `if !(s.len() >= self.capacity) {` | survived, killed by new test | audit_tls13: the_ticket_ledger_refuses_beyond_its_capacity_until_an_entry_may_be_forgotten |
 | m237 | tls13_server_resume.rs:81 | `let mut buf = Vec::with_capacity(NONCE_LEN + plaintext.len() + TAG_LEN);` => `let mut buf = Vec::with_capacity(NONCE_LEN - plaintext.len() + TAG_LEN);` | killed | review13 (server_accepts_a_psk_hello_without_signature_algorithms) |
 | m238 | tls13_server_resume.rs:60 | `const TAG_LEN: usize = 16;` => `const TAG_LEN: usize = 17;` | killed | review13 (server_accepts_a_psk_hello_without_signature_algorithms) |
-| m240 | tls13_server_resume.rs:134 | `capacity: capacity.max(1),` => `capacity: capacity.min(1),` | survived, killed by new test | audit_tls13: the_ticket_ledger_forgets_the_oldest_beyond_its_capacity |
+| m240 | tls13_server_resume.rs:134 | `capacity: capacity.max(1),` => `capacity: capacity.min(1),` | survived, killed by new test | audit_tls13: the_ticket_ledger_refuses_beyond_its_capacity_until_an_entry_may_be_forgotten |
 | m241 | tls13_server_resume.rs:207 | `if self.lifetime_secs == 0 \|\| self.lifetime_secs > MAX_TICKET_LIFETIME_SECS {` => `if self.lifetime_secs == 0 \|\| self.lifetime_secs >= MAX_TICKET_LIFETIME_SECS {` | survived, killed by new test | audit_tls13: a_ticket_lifetime_of_seven_days_is_allowed |
 | m242 | tls13_resume.rs:248 | `self.resumed = true;` => `self.resumed = false;` | killed | traces (rfc8448_resumption_byte_for_byte) |
 | m244 | tls13_resume.rs:232 | `self.sent = false;` => `self.sent = true;` | equivalent | on_server_hello is called once per handshake; the flag is not read afterwards |

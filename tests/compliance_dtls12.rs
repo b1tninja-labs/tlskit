@@ -134,6 +134,124 @@ fn an_unproven_client_hello_does_not_destroy_an_established_association() {
     }
 }
 
+// ---- RFC 6347 sections 4.1 and 4.1.2.7: unprotected records after the handshake --------------------------------
+
+/// One epoch-0 record, numbered far from anything the engines have used.
+fn plaintext(content_type: ContentType, body: &[u8], number: u64) -> Vec<u8> {
+    let mut d = Vec::new();
+    let mut tx = DtlsSender::new();
+    tx.fast_forward_sequence(0, 1000 + number).unwrap();
+    tx.write(0, content_type, body, &mut d).unwrap();
+    d
+}
+
+/// The records of the datagrams `c` has queued, each as a datagram of its own (13 octets of header, the length in the
+/// last two).
+fn client_records(c: &mut Client<TestAuth>) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    while let Some(d) = c.poll_transmit() {
+        out.extend(records(&d));
+    }
+    out
+}
+
+fn server_records(s: &mut Server) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    while let Some(d) = s.poll_transmit() {
+        out.extend(records(&d));
+    }
+    out
+}
+
+fn records(datagram: &[u8]) -> Vec<Vec<u8>> {
+    let mut at = 0;
+    let mut out = Vec::new();
+    while at < datagram.len() {
+        let len = usize::from(u16::from_be_bytes([datagram[at + 11], datagram[at + 12]]));
+        out.push(datagram[at..at + 13 + len].to_vec());
+        at += 13 + len;
+    }
+    out
+}
+
+/// A handshake up to the client's last flight, record by record.
+fn to_flight5(seed: u64) -> (Client<TestAuth>, Server, Vec<Vec<u8>>) {
+    let mut s = server();
+    let mut c = client_with(dtls_config(SUITE, P256, 1200), seed);
+    for _ in 0..2 {
+        while let Some(d) = c.poll_transmit() {
+            s.handle_datagram(0, &d).unwrap();
+        }
+        while let Some(d) = s.poll_transmit() {
+            c.handle_datagram(0, &d).unwrap();
+        }
+    }
+    let flight5 = client_records(&mut c);
+    (c, s, flight5)
+}
+
+#[test]
+fn unprotected_records_cannot_end_or_change_an_established_association() {
+    let alerts: [&[u8]; 4] = [&[2, 40], &[1, 0], &[1, 40], &[3, 0]];
+    // Both ends, during the server's hold after its last flight and long after it.
+    for at in [1_000u64, 10_000_000] {
+        let (mut c, mut s) = established_pair();
+        let mut records: Vec<Vec<u8>> = alerts
+            .iter()
+            .zip(0..)
+            .map(|(a, n)| plaintext(ContentType::Alert, a, n))
+            .collect();
+        records.push(plaintext(ContentType::ChangeCipherSpec, &[1], 4));
+        for (i, d) in records.iter().enumerate() {
+            assert_eq!(s.handle_datagram(at, d), Ok(()), "server, record {i}");
+            assert_eq!(c.handle_datagram(at, d), Ok(()), "client, record {i}");
+            assert!(s.is_established() && c.is_established(), "record {i}");
+            assert!(s.poll_event().is_none() && c.poll_event().is_none());
+            assert!(s.poll_transmit().is_none(), "server answered record {i}");
+            assert!(c.poll_transmit().is_none(), "client answered record {i}");
+        }
+        c.send_application_data(b"up").unwrap();
+        s.send_application_data(b"down").unwrap();
+        pump(&mut c, &mut s, at + 100_000);
+        assert_eq!(s.poll_event(), Some(Event::ApplicationData(b"up".to_vec())));
+        assert_eq!(
+            c.poll_event(),
+            Some(Event::ApplicationData(b"down".to_vec()))
+        );
+    }
+
+    // In one datagram behind the Finished, which is opened before the Finished is checked: both ends. Flight 5 is
+    // ClientKeyExchange, ChangeCipherSpec, Finished; flight 6 is ChangeCipherSpec, Finished.
+    let forged = plaintext(ContentType::Alert, &[2, 40], 0);
+    let (mut c, mut s, flight5) = to_flight5(7);
+    assert_eq!(flight5.len(), 3);
+    s.handle_datagram(0, &flight5[0]).unwrap();
+    s.handle_datagram(0, &flight5[1]).unwrap();
+    let both = [flight5[2].clone(), forged.clone()].concat();
+    assert_eq!(s.handle_datagram(0, &both), Ok(()));
+    assert!(s.is_established(), "{s:?}");
+    let flight6 = server_records(&mut s);
+    assert_eq!(flight6.len(), 2);
+    c.handle_datagram(0, &flight6[0]).unwrap();
+    let both = [flight6[1].clone(), forged.clone()].concat();
+    assert_eq!(c.handle_datagram(0, &both), Ok(()));
+    assert!(c.is_established(), "{c:?}");
+    assert_eq!(s.poll_event(), Some(Event::HandshakeComplete));
+    assert_eq!(c.poll_event(), Some(Event::HandshakeComplete));
+    assert!(s.poll_event().is_none() && c.poll_event().is_none());
+
+    // Before the Finished a plaintext fatal alert still ends the handshake, on both ends.
+    let (mut c, mut s, flight5) = to_flight5(8);
+    s.handle_datagram(0, &flight5[0]).unwrap();
+    for end in [s.handle_datagram(1, &forged), c.handle_datagram(1, &forged)] {
+        assert_eq!(
+            end,
+            Err(Error::Alert(tlskit::error::Alert::HandshakeFailure))
+        );
+    }
+    assert!(s.is_closed() && c.is_closed());
+}
+
 // ---- stubs of the rows that stay open (ROADMAP.md, M5) -----------------------------------------------------------
 
 #[test]

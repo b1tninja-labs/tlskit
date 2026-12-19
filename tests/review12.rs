@@ -2851,6 +2851,11 @@ fn hello_request_policy_default_refuses_even_mid_handshake() {
         if expect_alert {
             assert_eq!(al, vec![(1, 100)]);
         }
+        // however many more arrive in this handshake, nothing else is queued
+        for _ in 0..1000 {
+            c.handle_input(&rec(22, 0x0303, &hs(0, &[]))).unwrap();
+        }
+        assert!(c.take_output().is_empty(), "{policy:?}");
         // a HelloRequest with a body is a decode_error
         assert!(c.handle_input(&rec(22, 0x0303, &hs(0, &[1]))).is_err());
     }

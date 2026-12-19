@@ -1060,9 +1060,9 @@ fn a_hello_request_is_never_hashed_and_is_refused_by_policy() {
         )
         .unwrap();
         s.handle_input(&c.take_output()).unwrap();
-        // A HelloRequest (RFC 2246 section 7.4.1.1) in front of the server's flight: the handshake still completes, so
-        // it was left out of the Finished hashes.
-        let mut wire = vec![22, 3, 1, 0, 4, 0, 0, 0, 0];
+        // Three HelloRequests (RFC 2246 section 7.4.1.1) in front of the server's flight: the handshake still
+        // completes, so they were left out of the Finished hashes, and at most one is answered.
+        let mut wire = vec![22, 3, 1, 0, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         wire.extend_from_slice(&s.take_output());
         c.handle_input(&wire).unwrap();
         let out = c.take_output();
