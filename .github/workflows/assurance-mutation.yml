@@ -27,8 +27,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The primitives are mutated where they live, in cryptokit; what is left of these two is TLS's.
-        module: [cbc, hkdf]
+        # The primitives are mutated where they live, in cryptokit; what is left of `cbc` and `hkdf` is TLS's. `spki`, `pin`
+        # and `base64` are the `pki` feature's modules (off by default), so cargo needs `--features pki` to compile them.
+        include:
+          - module: cbc
+          - module: hkdf
+          - module: spki
+            features: pki
+          - module: pin
+            features: pki
+          - module: base64
+            features: pki
     steps:
       - uses: actions/checkout@v4
         with:
@@ -55,12 +64,15 @@ jobs:
           # relative path, so the copy must sit beside the sibling checkouts or the baseline fails to load the manifest
           # ("failed to read /tmp/pemkit/Cargo.toml"). $GITHUB_WORKSPACE holds tlskit, berkit, pemkit and x509kit.
           TMPDIR: ${{ github.workspace }}
+          FEATURES: ${{ matrix.features }}
         run: |
           set +e
+          features=()
+          [ -n "$FEATURES" ] && features=(--features "$FEATURES")
           # No --timeout: it caps every cargo command including the unmutated baseline, and the core's suite takes longer
           # than 300 s there (the baseline then ends as "Timeout" before any mutant runs). Without it cargo-mutants sets the
           # per-mutant limit itself from the baseline's run time; --minimum-test-timeout is its floor, in seconds.
-          cargo mutants --file "src/${{ matrix.module }}.rs" --minimum-test-timeout 300 --no-shuffle -j 2
+          cargo mutants --file "src/${{ matrix.module }}.rs" "${features[@]}" --minimum-test-timeout 300 --no-shuffle -j 2
           status=$?
           echo "cargo-mutants exit status: $status"
           # 0 all caught, 2 some mutants missed, 3 some mutants timed out: results, not failures.
