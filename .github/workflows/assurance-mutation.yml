@@ -57,8 +57,10 @@ jobs:
           TMPDIR: ${{ github.workspace }}
         run: |
           set +e
-          # --timeout is the per-mutant limit in seconds; the unmutated baseline run is not mutated.
-          cargo mutants --file "src/${{ matrix.module }}.rs" --timeout 300 --no-shuffle -j 2
+          # No --timeout: it caps every cargo command including the unmutated baseline, and the core's suite takes longer
+          # than 300 s there (the baseline then ends as "Timeout" before any mutant runs). Without it cargo-mutants sets the
+          # per-mutant limit itself from the baseline's run time; --minimum-test-timeout is its floor, in seconds.
+          cargo mutants --file "src/${{ matrix.module }}.rs" --minimum-test-timeout 300 --no-shuffle -j 2
           status=$?
           echo "cargo-mutants exit status: $status"
           # 0 all caught, 2 some mutants missed, 3 some mutants timed out: results, not failures.
