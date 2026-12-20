@@ -228,6 +228,21 @@ may discard it (TLS 1.3 does), so an Authenticator that needs the chain of a fai
 `authenticate_rsa_key_transport` exists for TLS 1.2 RSA key transport only. That key exchange is refused unless the
 caller sets `allow_rsa_key_transport` (RFC 10015 deprecates it), and the default implementation rejects it.
 
+### Telling the server which CAs you trust, and learning which groups it prefers
+
+Both are optional extensions of RFC 9846 and neither is on by default, so a configuration that does not ask for them
+sends the same octets as before. A client adds `certificate_authorities` (section 4.3.4) with
+`tls13::Config::with_certificate_authorities(names)` or the facade's `ConfigBuilder::certificate_authorities`: the names
+are DER distinguished names, opaque to the crate. A server with several chains lists the CAs each was issued under in
+`ServerCredential::issuers`; `NameSelector` then prefers a chain issued under a name the client listed, among chains that
+fit equally for the signature rules, and sends another chain rather than none when nothing matches. A custom
+`CredentialSelector` sees the list in `CredentialRequest::certificate_authorities`.
+
+A server that should tell clients about its preferred groups (section 4.3.7) adds `ServerExtension::SupportedGroups` to
+`ServerConfig::extensions`. It is sent only to a client whose key share used a group other than the server's first. The
+client reads it from `tls::Client::server_supported_groups` (or the `tls13` client and handshake) and may use it after the
+handshake completed to pick the key-share groups of its next connection; the engine itself never acts on it.
+
 ### Pinning a server's public key
 
 With the feature `pki` (off by default) the core has a ready-made Authenticator for a client that knows

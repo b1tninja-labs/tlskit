@@ -1101,12 +1101,354 @@ fn tls12_certificate_status_message_not_implemented() {
     ));
 }
 
+/// RFC 9846 4.3.7 paragraph 7 and 4.3.4 (backlog B6, built 2026-12-19; the stub of this row is filled in here).
+///
+/// * A server with `ServerExtension::SupportedGroups` sends `supported_groups` (all its groups, its order) in
+///   EncryptedExtensions only when the group of the key exchange is not its first; the client records it and offers it
+///   through `server_supported_groups`; a malformed or duplicate list is refused (`decode_error`, `illegal_parameter`).
+/// * A client with `ClientExtension::CertificateAuthorities` sends the names right after `signature_algorithms`; a
+///   server reads them, hands them to the selector, and `NameSelector` prefers a chain with a listed issuer, among
+///   chains that fit equally, without ever refusing one for it; a malformed list is a `decode_error`.
 #[test]
-#[ignore = "not implemented: a server that sends supported_groups from its configuration and certificate_authorities in a ClientHello; ROADMAP row M12 small optional extensions"]
 fn server_supported_groups_and_certificate_authorities_not_implemented() {
-    unimplemented!(
-        "no ServerExtension builds supported_groups; no ClientExtension carries certificate_authorities"
+    use tlskit::tls13::{ExtraSecrets, ServerCredential, ServerExtension};
+    let server_with = |creds: Vec<ServerCredential<Stub>>, extensions: Vec<ServerExtension>| {
+        Server::new_with_credentials(
+            ServerConfig {
+                cipher_suites: vec![CipherSuite::AES_128_GCM_SHA256],
+                groups: vec![NamedGroup::X25519, NamedGroup::SECP256R1],
+                extensions,
+                ..ServerConfig::default()
+            },
+            ServerInputs {
+                random: [0x5a; 32],
+                x25519_secret: Some([0x21; 32]),
+                p256_secret: Some([0x22; 32]),
+                p384_secret: Some([0x23; 48]),
+            },
+            ExtraSecrets::default(),
+            creds,
+        )
+    };
+    let drive = |c: &mut Client<Anyone>, s: &mut Server<Stub>| -> Result<(), Error> {
+        for _ in 0..30 {
+            let (co, so) = (c.take_output(), s.take_output());
+            if co.is_empty() && so.is_empty() {
+                break;
+            }
+            s.handle_input(&co)?;
+            c.handle_input(&so)?;
+        }
+        Ok(())
+    };
+    let groups_ext = |extra: Vec<ServerExtension>| {
+        let mut e = vec![ServerExtension::ServerName, ServerExtension::Alpn];
+        e.extend(extra);
+        e
+    };
+    let credential = || ServerCredential::new(vec![vec![9; 8]], Stub);
+
+    // ---- supported_groups in EncryptedExtensions ----
+    // The client's only share is secp256r1; the server prefers x25519: it says so, with every group, its order.
+    let p256_client = |share: NamedGroup| {
+        let mut cfg = config();
+        cfg.key_share_groups = vec![share];
+        cfg
+    };
+    let mut s = server_with(
+        vec![credential()],
+        groups_ext(vec![ServerExtension::SupportedGroups]),
+    )
+    .unwrap();
+    let mut c = Client::new(p256_client(NamedGroup::SECP256R1), inputs(), Anyone).unwrap();
+    drive(&mut c, &mut s).unwrap();
+    assert!(c.is_connected() && s.is_connected());
+    assert_eq!(c.handshake().named_group(), Some(NamedGroup::SECP256R1));
+    assert_eq!(c.server_supported_groups(), Some(vec![0x001d, 0x0017]));
+    assert!(
+        c.handshake()
+            .server_extensions()
+            .contains(&(10, vec![0, 4, 0, 0x1d, 0, 0x17]))
     );
+    // The client used the server's first group: nothing to update.
+    let mut s = server_with(
+        vec![credential()],
+        groups_ext(vec![ServerExtension::SupportedGroups]),
+    )
+    .unwrap();
+    let mut c = Client::new(p256_client(NamedGroup::X25519), inputs(), Anyone).unwrap();
+    drive(&mut c, &mut s).unwrap();
+    assert!(c.is_connected());
+    assert_eq!(c.server_supported_groups(), None);
+    // A server without the entry sends nothing, whatever the client chose (the default list is unchanged).
+    let mut s = server_with(vec![credential()], groups_ext(vec![])).unwrap();
+    let mut c = Client::new(p256_client(NamedGroup::SECP256R1), inputs(), Anyone).unwrap();
+    drive(&mut c, &mut s).unwrap();
+    assert!(c.is_connected());
+    assert_eq!(c.server_supported_groups(), None);
+    assert_eq!(ServerConfig::default().extensions, groups_ext(vec![]));
+    // A HelloRetryRequest asks for the server's most preferred group the client supports (a share for secp384r1 is no use): the
+    // retried handshake used the server's first group, so nothing is sent; a client that supports only secp256r1 is
+    // told about x25519 although it cannot use it (the server has a group it prefers).
+    let mut retry = Client::new(
+        {
+            let mut cfg = config();
+            cfg.supported_groups = vec![0x0018, 0x001d];
+            cfg.key_share_groups = vec![NamedGroup::SECP384R1];
+            cfg
+        },
+        inputs(),
+        Anyone,
+    )
+    .unwrap();
+    let mut s = server_with(
+        vec![credential()],
+        groups_ext(vec![ServerExtension::SupportedGroups]),
+    )
+    .unwrap();
+    drive(&mut retry, &mut s).unwrap();
+    assert!(retry.is_connected() && s.handshake().retry_sent());
+    assert_eq!(retry.server_supported_groups(), None);
+    let mut only_p256 = config();
+    only_p256.supported_groups = vec![0x0017];
+    only_p256.key_share_groups = vec![NamedGroup::SECP256R1];
+    let mut s = server_with(
+        vec![credential()],
+        groups_ext(vec![ServerExtension::SupportedGroups]),
+    )
+    .unwrap();
+    let mut c = Client::new(only_p256, inputs(), Anyone).unwrap();
+    drive(&mut c, &mut s).unwrap();
+    assert_eq!(c.server_supported_groups(), Some(vec![0x001d, 0x0017]));
+    // The same type twice (the entry and a raw one) is a configuration error.
+    assert!(
+        server_with(
+            vec![credential()],
+            groups_ext(vec![
+                ServerExtension::SupportedGroups,
+                ServerExtension::Raw {
+                    typ: 10,
+                    data: vec![0, 2, 0, 0x1d]
+                }
+            ])
+        )
+        .is_err()
+    );
+    // The client refuses a malformed list: odd length and empty are `decode_error`, a repeated group is
+    // `illegal_parameter` (4.3.7 paragraph 6).
+    for (body, want) in [
+        (vec![0, 3, 0, 0x1d, 0], Alert::DecodeError),
+        (vec![0, 0], Alert::DecodeError),
+        (vec![0, 4, 0, 0x1d, 0, 0x1d], Alert::IllegalParameter),
+    ] {
+        let mut s = server_with(
+            vec![credential()],
+            vec![ServerExtension::Raw {
+                typ: 10,
+                data: body.clone(),
+            }],
+        )
+        .unwrap();
+        let mut c = Client::new(config(), inputs(), Anyone).unwrap();
+        let err = drive(&mut c, &mut s).unwrap_err();
+        assert_eq!(err, Error::Alert(want), "{body:?}");
+        assert_eq!(c.server_supported_groups(), None);
+    }
+
+    // ---- certificate_authorities in a ClientHello ----
+    let (ca_a, ca_b, ca_c) = (
+        vec![0x30, 0x03, 0xa1],
+        vec![0x30, 0x03, 0xb2],
+        vec![0x30, 0x03, 0xc3],
+    );
+    let wire = |names: &[&[u8]]| {
+        let mut body = Vec::new();
+        for n in names {
+            body.extend_from_slice(&u16::try_from(n.len()).unwrap().to_be_bytes());
+            body.extend_from_slice(n);
+        }
+        let mut v = u16::try_from(body.len()).unwrap().to_be_bytes().to_vec();
+        v.extend_from_slice(&body);
+        v
+    };
+    let hello = Client::new(
+        config().with_certificate_authorities(vec![ca_a.clone(), ca_b.clone()]),
+        inputs(),
+        Anyone,
+    )
+    .unwrap()
+    .take_output();
+    let exts = hello_extensions(&hello);
+    let at = exts.iter().position(|(t, _)| *t == 13).unwrap();
+    assert_eq!(
+        exts[at + 1],
+        (47, wire(&[&ca_a, &ca_b])),
+        "after signature_algorithms"
+    );
+    assert!(
+        hello_extensions(
+            &Client::new(config(), inputs(), Anyone)
+                .unwrap()
+                .take_output()
+        )
+        .iter()
+        .all(|(t, _)| *t != 47),
+        "none by default"
+    );
+    // After signature_algorithms_cert when there is one; replacing an entry keeps one.
+    let cfg = config()
+        .with_signature_algorithms_cert(vec![0x0403])
+        .with_certificate_authorities(vec![ca_a.clone()])
+        .with_certificate_authorities(vec![ca_b.clone()]);
+    let exts = hello_extensions(&Client::new(cfg, inputs(), Anyone).unwrap().take_output());
+    let at = exts.iter().position(|(t, _)| *t == 50).unwrap();
+    assert_eq!(exts[at + 1], (47, wire(&[&ca_b])));
+    assert_eq!(exts.iter().filter(|(t, _)| *t == 47).count(), 1);
+    // An empty list, an empty name and a list over 2^16-1 octets are refused.
+    for bad in [
+        vec![],
+        vec![vec![]],
+        vec![vec![], vec![1, 2, 3]],
+        vec![vec![1; 0x8000], vec![1; 0x8000]],
+    ] {
+        assert!(
+            matches!(
+                Client::new(
+                    config().with_certificate_authorities(bad.clone()),
+                    inputs(),
+                    Anyone
+                ),
+                Err(Error::Invalid(_))
+            ),
+            "{} names",
+            bad.len()
+        );
+    }
+    // The second ClientHello after a HelloRetryRequest repeats it (4.2.2): the server's check passes.
+    let mut s = server_with(
+        vec![credential().with_issuers(vec![ca_a.clone()])],
+        groups_ext(vec![]),
+    )
+    .unwrap();
+    let mut c = Client::new(
+        {
+            let mut cfg = config().with_certificate_authorities(vec![ca_a.clone()]);
+            cfg.supported_groups = vec![0x0018, 0x001d];
+            cfg.key_share_groups = vec![NamedGroup::SECP384R1];
+            cfg
+        },
+        inputs(),
+        Anyone,
+    )
+    .unwrap();
+    drive(&mut c, &mut s).unwrap();
+    assert!(c.is_connected() && s.handshake().retry_sent());
+    // The server side: which chain arrives (the first octet is the tag), by `certificate_authorities`.
+    let cred = |tag: u8, issuers: &[&[u8]]| {
+        ServerCredential::new(vec![vec![tag; 8]], Stub)
+            .with_issuers(issuers.iter().map(|i| i.to_vec()).collect())
+    };
+    let chain_for = |creds: Vec<ServerCredential<Stub>>, cas: Option<&[&[u8]]>| {
+        let mut s = server_with(creds, groups_ext(vec![])).unwrap();
+        let cfg = match cas {
+            Some(l) => {
+                config().with_certificate_authorities(l.iter().map(|n| n.to_vec()).collect())
+            }
+            None => config(),
+        };
+        let mut c = Client::new(cfg, inputs(), Anyone).unwrap();
+        drive(&mut c, &mut s).map(|()| c.handshake().peer_certificates()[0][0])
+    };
+    let two = || vec![cred(1, &[&ca_a]), cred(2, &[&ca_b])];
+    assert_eq!(chain_for(two(), Some(&[&ca_b])), Ok(2), "the listed issuer");
+    assert_eq!(chain_for(two(), Some(&[&ca_a])), Ok(1));
+    assert_eq!(chain_for(two(), Some(&[&ca_c, &ca_b])), Ok(2));
+    assert_eq!(
+        chain_for(two(), Some(&[&ca_a, &ca_b])),
+        Ok(1),
+        "both fit: the first"
+    );
+    assert_eq!(
+        chain_for(two(), None),
+        Ok(1),
+        "no list: the first, as before"
+    );
+    // Nothing fits: a chain is still sent (a SHOULD, never a refusal).
+    assert_eq!(chain_for(two(), Some(&[&ca_c])), Ok(1));
+    // A chain that states no issuer fits any list, so it is not passed over for a later one with a match only when it
+    // comes first; a stated mismatch is passed over.
+    assert_eq!(
+        chain_for(vec![cred(3, &[&ca_a]), cred(4, &[])], Some(&[&ca_c])),
+        Ok(4)
+    );
+    assert_eq!(
+        chain_for(vec![cred(4, &[]), cred(3, &[&ca_c])], Some(&[&ca_c])),
+        Ok(4)
+    );
+    // The signature rules come first: a chain whose schemes the client does not take is not preferred for its issuer.
+    let signed = |tag: u8, issuer: &[u8], scheme: u16| {
+        cred(tag, &[issuer]).with_chain_signature_schemes(&[SignatureScheme(scheme)])
+    };
+    let mut cfg = config().with_signature_algorithms_cert(vec![0x0403]);
+    cfg = cfg.with_certificate_authorities(vec![ca_b.clone()]);
+    let mut s = server_with(
+        vec![signed(1, &ca_a, 0x0403), signed(2, &ca_b, 0x0401)],
+        groups_ext(vec![]),
+    )
+    .unwrap();
+    let mut c = Client::new(cfg, inputs(), Anyone).unwrap();
+    drive(&mut c, &mut s).unwrap();
+    assert_eq!(c.handshake().peer_certificates()[0][0], 1);
+    // The selector is told the list.
+    struct Spy(std::sync::Arc<std::sync::Mutex<Vec<Option<Vec<Vec<u8>>>>>>);
+    impl tlskit::tls13::CredentialSelector for Spy {
+        fn select(
+            &mut self,
+            r: &tlskit::tls13::CredentialRequest,
+            _: &[tlskit::tls13::CredentialInfo<'_>],
+        ) -> Result<tlskit::tls13::CredentialChoice, Alert> {
+            self.0
+                .lock()
+                .unwrap()
+                .push(r.certificate_authorities.clone());
+            Ok(tlskit::tls13::CredentialChoice {
+                index: 0,
+                name_used: false,
+            })
+        }
+    }
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut s = server_with(vec![credential()], groups_ext(vec![])).unwrap();
+    s = s.with_credential_selector(Box::new(Spy(seen.clone())));
+    let mut c = Client::new(
+        config().with_certificate_authorities(vec![ca_a.clone(), ca_c.clone()]),
+        inputs(),
+        Anyone,
+    )
+    .unwrap();
+    drive(&mut c, &mut s).unwrap();
+    assert_eq!(*seen.lock().unwrap(), vec![Some(vec![ca_a, ca_c])]);
+    // A malformed extension is a decode_error: too short for one name, an empty name, trailing octets, a short list.
+    for body in [
+        vec![0, 2, 0, 0],
+        vec![0, 4, 0, 0, 0, 0],
+        vec![0, 3, 0, 1, 5, 9],
+        vec![0, 5, 0, 1, 5],
+        vec![0, 0],
+    ] {
+        let mut cfg = config();
+        cfg.extensions.push(ClientExtension::Raw {
+            typ: 47,
+            data: body.clone(),
+        });
+        let mut s = resuming_server();
+        let hello = Client::new(cfg, inputs(), Anyone).unwrap().take_output();
+        assert_eq!(
+            s.handle_input(&hello),
+            Err(Error::Alert(Alert::DecodeError)),
+            "{body:?}"
+        );
+    }
 }
 
 /// Records what the engine hands to `on_certificate_status` and answers as told.

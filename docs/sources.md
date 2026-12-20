@@ -607,3 +607,13 @@ Read from the vendor pages on 2026-12-12, not through `primarysource` (no `cite:
 - `rfc_read`: RFC 4648 (PROPOSED STANDARD, current) §4: the base 64 alphabet (table 1) and padding; §3.5 ¶1-2: encoders
   MUST set the pad bits to zero and a decoder MAY reject others (`src/base64.rs` rejects them); §10: the test vectors.
   `rfc_errata` for §3.5: one verified editorial erratum (grammar), no effect.
+
+## B6 leftovers: `supported_groups` in EncryptedExtensions and `certificate_authorities` in a ClientHello (2026-12-19)
+
+Through `rfc_read` (RFC 9846, PROPOSED STANDARD, current; `rfc_read` reports no erratum on either section): 4.3.4 (L1968-1999: the extension's purpose, the
+`CertificateAuthoritiesExtension` structure with `DistinguishedName<1..2^16-1>` and `authorities<3..2^16-1>`, paragraph 5: the client MAY send it in a
+ClientHello and the server in a CertificateRequest, paragraph 1: the receiver SHOULD use it to guide certificate selection) and 4.3.7 (L2067-2128:
+paragraph 6, no duplicate entry and a recipient MAY abort with `illegal_parameter`; paragraph 7, a server may send `supported_groups`, a client MUST NOT act
+on it before the handshake completes, and a server that prefers another group than the key shares' SHOULD send it with every group it supports). Not read
+again: 4.3 table 1 (the earlier steps' reading stands: `supported_groups` is allowed in EncryptedExtensions and `certificate_authorities` in ClientHello and
+CertificateRequest). `docs/notes/tls13-optional-extensions.md`.

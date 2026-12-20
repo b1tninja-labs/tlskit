@@ -411,6 +411,12 @@ impl<A: Authenticator> Client<A> {
         self.hs.alpn_protocol()
     }
 
+    /// The `supported_groups` of the server's EncryptedExtensions; see [`Handshake::server_supported_groups`].
+    #[must_use]
+    pub fn server_supported_groups(&self) -> Option<Vec<u16>> {
+        self.hs.server_supported_groups()
+    }
+
     /// Updates the sending keys (RFC 9846 section 4.7.3) and, when `request_peer` is true, asks the server to update
     /// its own. The `KeyUpdate` goes out under the old keys, everything after it under the new. The server's answer to
     /// a request arrives through [`Client::handle_input`]; the receiving keys then change by themselves.

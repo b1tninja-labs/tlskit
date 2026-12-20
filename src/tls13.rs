@@ -211,6 +211,12 @@ pub enum ClientExtension {
     /// that list is set and differs from [`Config::signature_algorithms`] (a client with one policy for both may omit
     /// the extension).
     SignatureAlgorithmsCert,
+    /// `certificate_authorities` (RFC 9846 section 4.3.4) with these DER distinguished names, the CAs this client
+    /// supports, which the server SHOULD use to guide the certificate it sends. The names are opaque octets (the
+    /// engines parse no certificate, decision D8), each at least one octet, together at most 65533 octets with
+    /// their length prefixes. The list is repeated in the second ClientHello after a HelloRetryRequest.
+    /// [`Config::with_certificate_authorities`] adds it.
+    CertificateAuthorities(Vec<Vec<u8>>),
     /// `cookie`: present only in the second ClientHello after a HelloRetryRequest that carried one.
     Cookie,
     /// `post_handshake_auth` (RFC 9846, section 4.3.6, empty `extension_data`): the client is willing to answer a
@@ -326,6 +332,28 @@ impl Default for Config {
 }
 
 impl Config {
+    /// Puts [`ClientExtension::CertificateAuthorities`] with these DER distinguished names after
+    /// `signature_algorithms` (and `signature_algorithms_cert`) in [`Config::extensions`], replacing an entry that
+    /// is already listed.
+    #[must_use]
+    pub fn with_certificate_authorities(mut self, authorities: Vec<Vec<u8>>) -> Self {
+        self.extensions
+            .retain(|e| !matches!(e, ClientExtension::CertificateAuthorities(_)));
+        let at = self
+            .extensions
+            .iter()
+            .rposition(|e| {
+                matches!(
+                    e,
+                    ClientExtension::SignatureAlgorithms | ClientExtension::SignatureAlgorithmsCert
+                )
+            })
+            .map_or(self.extensions.len(), |p| p + 1);
+        self.extensions
+            .insert(at, ClientExtension::CertificateAuthorities(authorities));
+        self
+    }
+
     /// Sets [`Config::signature_algorithms_cert`] and puts [`ClientExtension::SignatureAlgorithmsCert`] right after
     /// `signature_algorithms` in [`Config::extensions`] when it is not listed yet.
     #[must_use]
@@ -1523,6 +1551,14 @@ impl<A: Authenticator> Handshake<A> {
                 ClientExtension::SignatureAlgorithms => ext::SIGNATURE_ALGORITHMS,
                 ClientExtension::SignatureAlgorithmsCert => ext::SIGNATURE_ALGORITHMS_CERT,
                 ClientExtension::StatusRequest => ext::STATUS_REQUEST,
+                ClientExtension::CertificateAuthorities(names) => {
+                    // 4.3.4: `DistinguishedName authorities<3..2^16-1>` of names `<1..2^16-1>`.
+                    let total: usize = names.iter().map(|n| n.len() + 2).sum();
+                    if names.iter().any(Vec::is_empty) || !(3..=0xffff).contains(&total) {
+                        return Err(Error::Invalid("certificate_authorities"));
+                    }
+                    ext::CERTIFICATE_AUTHORITIES
+                }
                 ClientExtension::ServerCertificateType => ext::SERVER_CERTIFICATE_TYPE,
                 ClientExtension::ClientCertificateType => ext::CLIENT_CERTIFICATE_TYPE,
                 ClientExtension::Cookie => ext::COOKIE,
@@ -1701,6 +1737,18 @@ impl<A: Authenticator> Handshake<A> {
                 // empty, request_extensions<0..> empty } }.
                 typ = ext::STATUS_REQUEST;
                 data.bytes(&[1, 0, 0, 0, 0]);
+            }
+            ClientExtension::CertificateAuthorities(names) => {
+                typ = ext::CERTIFICATE_AUTHORITIES;
+                data.vec16(|l| {
+                    for n in names {
+                        l.vec16(|x| {
+                            x.bytes(n);
+                            Ok(())
+                        })?;
+                    }
+                    Ok(())
+                })?;
             }
             ClientExtension::SignatureAlgorithmsCert => {
                 // 4.3.3: omitted when the policy for certificates is the one for the handshake.
@@ -1917,11 +1965,31 @@ impl<A: Authenticator> Handshake<A> {
     }
 
     /// The extensions of the server's EncryptedExtensions, in order, as `(type, extension_data)`. The engine
-    /// validates their type against the ClientHello but interprets none (ALPN and `record_size_limit` are the
-    /// caller's).
+    /// validates their type against the ClientHello but interprets none, except that a `supported_groups` is checked
+    /// and offered by [`Handshake::server_supported_groups`] (ALPN and `record_size_limit` are the caller's).
     #[must_use]
     pub fn server_extensions(&self) -> &[(u16, Vec<u8>)] {
         &self.server_extensions
+    }
+
+    /// The `supported_groups` the server sent in its EncryptedExtensions (RFC 9846 section 4.3.7 paragraph 7): every
+    /// group it supports, most preferred first, sent when it prefers a group other than the one the key share used.
+    /// `None` when it sent none. The engine only records it, and does not act on it; the caller may use it, once the
+    /// handshake has completed, to choose the `key_share` groups of later connections (paragraph 7: a client MUST NOT
+    /// act upon it before the handshake succeeds).
+    #[must_use]
+    pub fn server_supported_groups(&self) -> Option<Vec<u16>> {
+        let (_, data) = self
+            .server_extensions
+            .iter()
+            .find(|(t, _)| *t == ext::SUPPORTED_GROUPS)?;
+        // Validated when EncryptedExtensions was read.
+        Some(
+            data.get(2..)?
+                .chunks_exact(2)
+                .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                .collect(),
+        )
     }
 
     /// The application protocol the server selected in ALPN (RFC 7301 section 3.1: a `ProtocolNameList` of exactly one
@@ -2396,6 +2464,24 @@ impl<A: Authenticator> Handshake<A> {
             // `early_data` is valid in this message, but only when this client offered it (section 4.3.10); the
             // classification refuses it otherwise as an extension that was not first offered.
             self.classify(e, ext::IN_ENCRYPTED_EXTENSIONS, &[])?;
+            if e.typ == ext::SUPPORTED_GROUPS {
+                // `NamedGroup named_group_list<2..2^16-1>`: whole entries, at least one, and no duplicate (a recipient
+                // MAY abort on one, paragraph 6; this client does, as it fails closed).
+                let mut gr = Reader::new(e.data);
+                let mut list = gr.vec16()?;
+                gr.finish()?;
+                if list.is_empty() || list.remaining() % 2 != 0 {
+                    return Err(Error::Invalid("supported_groups in EncryptedExtensions"));
+                }
+                let mut seen: Vec<u16> = Vec::new();
+                while !list.is_empty() {
+                    let g = list.u16()?;
+                    if seen.contains(&g) {
+                        return Err(alert(Alert::IllegalParameter));
+                    }
+                    seen.push(g);
+                }
+            }
             if e.typ == ext::EARLY_DATA {
                 early_ext = Some(e.data);
             }
