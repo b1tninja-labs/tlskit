@@ -11,7 +11,7 @@ const CRYPTOKIT: &str = r#"cryptokit = { version = "0.1.0", features = ["full"] 
 
 /// The core crate's one optional dependency: the first-party X.509 reader, from the sibling checkout, with the version
 /// crates.io will ask for once packaged.
-const X509KIT: &str = r#"x509kit = { version = "0.1.0", path = "../x509kit", optional = true }"#;
+const X509KIT: &str = r#"x509kit = { version = "0.1.1", path = "../x509kit", optional = true }"#;
 
 /// The whole of the core's `[features]` table: `pki`, off by default, is the only way to `x509kit`.
 const FEATURES: [&str; 2] = ["default = []", r#"pki = ["dep:x509kit"]"#];

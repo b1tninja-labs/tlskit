@@ -27,7 +27,7 @@ pki = ["dep:x509kit"]
 # the sibling checkout (by `version` once packaged).
 [dependencies]
 cryptokit = { version = "0.1.0", features = ["full"] }
-x509kit = { version = "0.1.0", path = "../x509kit", optional = true }
+x509kit = { version = "0.1.1", path = "../x509kit", optional = true }
 
 # The first-party members. `tlskit` (this package) is the core: no_std + alloc, depending on cryptokit (and, with `pki`, x509kit). The others
 # may depend on each other and on the core by `path` only; tests/smoke.rs enforces that. See docs/notes/workspace.md.

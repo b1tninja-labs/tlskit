@@ -18,8 +18,8 @@ include = ["/src/**/*", "/README.md", "/LICENSE"]
 # see docs/notes/tlskit-pki.md and docs/notes/workspace.md. The core's `pki` feature is what holds `spki` and `pin`.
 [dependencies]
 tlskit = { version = "0.2.0", path = "..", features = ["pki"] }
-pemkit = { version = "0.1.0", path = "../../pemkit" }
-x509kit = { version = "0.1.0", path = "../../x509kit" }
+pemkit = { version = "0.1.1", path = "../../pemkit" }
+x509kit = { version = "0.1.1", path = "../../x509kit" }
 
 [lints]
 workspace = true
