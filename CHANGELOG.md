@@ -2,6 +2,14 @@
 
 The four crates of this repository (`tlskit`, `tlskit-io`, `tlskit-pki`, `tlskit-cli`) share one version number.
 
+**0.1.1 was published on 2026-12-19** (tag `v0.1.1`, built from the branch `release-0.1`; its changelog is on that branch).
+It is 0.1.0 plus security fixes only, no API change, each a backport of a fix listed under Security of 0.2.0 below. 0.1.1
+already carries: the `HelloRequest` fix, the `TcpDriver` write-deadline fix, the ticket-ledger and 0-RTT replay-store fixes,
+the TLS 1.3 client's ALPN check, the escaping of the ALPN protocol in `tlskit connect`, the DTLS 1.2 unprotected-alert fix, and
+the hardening of the TLS 1.2 and TLS 1.3 server engines. It does **not** carry the ALPN check of the TLS 1.2, DTLS 1.2 and
+TLS 1.0/1.1 clients (it needs a new public field of `tls12::Offered`) nor the hardening of `tls::Server` and the DTLS 1.3
+engines (0.1.0 has neither); those are in 0.2.0 only. `main` is still 0.2.0, unreleased.
+
 ## 0.2.0 (not yet released)
 
 Compared with 0.1.0 (published 2026-12-05). `ROADMAP.md` names the test behind each behaviour; `docs/sources.md` cites the
