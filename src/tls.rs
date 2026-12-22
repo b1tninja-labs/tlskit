@@ -545,6 +545,7 @@ pub struct Config {
     groups: Vec<u16>,
     signature_schemes: Vec<u16>,
     signature_schemes_cert: Option<Vec<u16>>,
+    certificate_authorities: Vec<Vec<u8>>,
     server_name: Option<String>,
     alpn: Vec<Vec<u8>>,
     ems: ExtendedMainSecret,
@@ -590,6 +591,11 @@ pub struct ConfigBuilder {
     /// list for both, no extension. A list equal to `signature_schemes` sends nothing. The same rules as for
     /// `signature_schemes` (no MD5, SHA-224 or DSA scheme, SHA-1 last) are checked when the connection starts.
     pub certificate_signature_schemes: Option<Vec<SignatureScheme>>,
+    /// The DER distinguished names of the CAs this client supports, sent as `certificate_authorities` in the TLS 1.3
+    /// ClientHello (RFC 9846 section 4.3.4) so that a server with several chains can pick one issued under a listed
+    /// CA. Opaque octets (nothing is parsed); empty (the default): no extension. Each name must be non-empty and the
+    /// list at most 65533 octets with its length prefixes, checked when the connection starts.
+    pub certificate_authorities: Vec<Vec<u8>>,
     /// The name of the server. Handed to the Authenticator; sent in `server_name` unless it is an IP literal.
     pub server_name: Option<String>,
     /// ALPN protocol names in preference order; the extension is sent only when this is not empty.
@@ -681,6 +687,7 @@ impl Default for ConfigBuilder {
                 .map(|s| SignatureScheme(*s))
                 .collect(),
             certificate_signature_schemes: None,
+            certificate_authorities: Vec::new(),
             server_name: None,
             alpn: Vec::new(),
             extended_main_secret: ExtendedMainSecret::Required,
@@ -818,6 +825,7 @@ impl ConfigBuilder {
     /// # Errors
     ///
     /// The first [`ConfigError`] found: version range, then suites, groups, schemes, name, ALPN.
+    #[allow(clippy::too_many_lines)]
     pub fn build(self) -> core::result::Result<Config, ConfigError> {
         if self.floor > self.ceiling {
             return Err(ConfigError::FloorAboveCeiling);
@@ -902,6 +910,7 @@ impl ConfigBuilder {
             signature_schemes_cert: self
                 .certificate_signature_schemes
                 .map(|l| l.iter().map(|s| s.0).collect()),
+            certificate_authorities: self.certificate_authorities,
             server_name: self.server_name,
             alpn: self.alpn,
             ems: self.extended_main_secret,
@@ -1634,6 +1643,11 @@ impl<A: Authenticator> Client<A> {
         ]);
         if config.signature_schemes_cert.is_some() {
             extensions.push(ClientExtension::SignatureAlgorithmsCert);
+        }
+        if !config.certificate_authorities.is_empty() {
+            extensions.push(ClientExtension::CertificateAuthorities(
+                config.certificate_authorities.clone(),
+            ));
         }
         if config.certificate_status {
             extensions.push(ClientExtension::StatusRequest);
@@ -2442,6 +2456,18 @@ impl<A: Authenticator> Client<A> {
             Inner::Tls12(c) => Some(c.handshake().extended_master_secret()),
             Inner::Legacy(c) => Some(c.extended_master_secret()),
             Inner::Failed | Inner::Pending(_) => None,
+        }
+    }
+
+    /// The `supported_groups` a TLS 1.3 server sent in its EncryptedExtensions (RFC 9846 section 4.3.7): every group it
+    /// supports, most preferred first, sent when it prefers a group other than the one this connection's key share
+    /// used. `None` when it sent none, for TLS 1.2 and below, and before EncryptedExtensions. Nothing acts on it; a
+    /// caller may use it once the handshake has completed to choose the groups of later connections.
+    #[must_use]
+    pub fn server_supported_groups(&self) -> Option<Vec<u16>> {
+        match &self.inner {
+            Inner::Tls13(c) => c.handshake().server_supported_groups(),
+            _ => None,
         }
     }
 

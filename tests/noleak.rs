@@ -1148,6 +1148,12 @@ const INVENTORY: &[(&str, &str, Class, &str)] = &[
     ),
     (
         "tls13_server.rs",
+        "CredentialRequest",
+        Class::Public,
+        "what a ClientHello told the credential selector: name, schemes, certificate types and the client's CA names",
+    ),
+    (
+        "tls13_server.rs",
         "CredentialInfo",
         Class::Public,
         "what a credential selector may know of a candidate: names, schemes and whether a key or response is held",
