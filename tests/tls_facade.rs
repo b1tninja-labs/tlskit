@@ -1002,11 +1002,13 @@ fn the_first_server_message_in_tiny_records_is_read_in_linear_time() {
         }
         t.elapsed()
     };
-    // The quickest of three runs, so that a busy machine does not look like a quadratic one.
+    // The quickest of three runs, so that a busy machine does not look like a quadratic one. The half second is for
+    // the scheduler: 2,000 calls take well under a millisecond, so without it the limit would be an absolute one that
+    // a loaded machine passes; reading everything again at each call takes seconds for the 16,000.
     let best = |n| (0..3).map(|_| run(n)).min().unwrap();
     let (a, b) = (best(2_000), best(16_000));
     assert!(
-        b < a * 20 + Duration::from_millis(20),
+        b < a * 20 + Duration::from_millis(500),
         "eight times the input cost {b:?} against {a:?}"
     );
 }
