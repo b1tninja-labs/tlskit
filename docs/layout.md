@@ -19,8 +19,8 @@ Members keep their own `src/` and `tests/`; their tests are named in `ROADMAP.md
 (`tests/roadmap_rows.rs`). The rest of this file describes the core.
 
 - Library code lives under `src/`, one flat module per file. `lib.rs` holds the crate documentation (the layering and
-  the module map), the module declarations and the re-exports; no code beyond `name()` (and a `cfg(doctest)` item that compiles the
-  examples of `docs/usage.md`).
+  the module map), the module declarations and the re-exports; no code beyond `name()`, the empty public module `guide` whose documentation is `docs/usage.md` (included in every build, rendered on docs.rs, its examples run as doctests) and a `cfg(doctest)` item that compiles the
+  examples of `README.md`.
 - Integration tests live in `tests/`, one file per module with the same name, and use only the public API. Unit tests
   sit beside the code in `#[cfg(test)]` modules.
 - Lints are configured in the manifest (`[workspace.lints]`, inherited by `[lints] workspace = true`; `tlskit-io` repeats

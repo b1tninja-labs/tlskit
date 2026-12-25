@@ -91,6 +91,9 @@ Also: the trait `tlskit_cli::connect::View` has a new required method, `external
   feature they need. Nothing changes for a build.
 * The example of `tlskit::auth` verifies the handshake signature; the one in 0.1.0 pinned a certificate by its octets
   and returned `Accept` without that check, which a caller must not copy.
+* The examples of `tlskit::auth` and of the guide sign through `signer::EcdsaSigner` (RFC 6979 nonces); they no longer
+  show a hand-written signer with a constant ECDSA nonce. The guide's section on non-blocking code says what a DTLS
+  caller does where a stream caller calls `transport_closed()` (the DTLS engines have no such call).
 * `tlskit` has a feature `pki`, off by default: the modules `tlskit::spki` (a certificate's public key, SHA-256
   fingerprints and pins) and `tlskit::pin`, and the optional first-party dependency `x509kit`. `tlskit-pki` turns it on
   and re-exports both; its `spki` functions keep their signatures and error type. **Releasing it needs an `x509kit`

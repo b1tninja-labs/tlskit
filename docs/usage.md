@@ -16,7 +16,7 @@ There are seven client types (`tests/docs_sync.rs` fails when a module with a `C
 | `tlskit::dtls13_client::Client` | DTLS 1.3 over datagrams, the same call pattern as the DTLS 1.2 client (section 8), with ACKs and selective retransmission, `KeyUpdate`, and, each opt-in, PSKs, resumption and Connection IDs. |
 | `tlskit::dtls_dual::Client` | The DTLS front end: one `ClientHello` that a DTLS 1.3 and a DTLS 1.2 server can both answer, continuing as whichever answers. |
 
-The server roles (`tls13_server::Server`, `tls12_server::Server`, `tls10_server::Server`, the combined `tls::Server`, `dtls_server::Server`, `dtls13_server::Server` and `dtls_dual::Server`) are driven the same way. They are **test peers**, not hardened for internet exposure (section 9).
+The server roles (`tls13_server::Server`, `tls12_server::Server`, `tls10_server::Server`, the combined `tls::Server`, `dtls_server::Server`, `dtls13_server::Server` and `dtls_dual::Server`) are driven like the client of the same transport: the stream servers by the call pattern of section 1, the DTLS servers (`dtls_server::Server`, `dtls13_server::Server`, `dtls_dual::Server`) by the datagram pattern of section 8. They are **test peers**, not hardened for internet exposure (section 9).
 
 Each is **sans-I/O**: it owns no socket, no clock and no entropy source. Your code moves octets.
 
@@ -45,13 +45,12 @@ The example below runs a whole TLS 1.3 handshake in memory against the crate's o
 `Pinned` authenticator is a real one (section 3): it verifies the server's signature against a key it already knows.
 
 ```rust
-use tlskit::auth::{Authenticator, ServerAuth, SignatureScheme, Verdict};
-use tlskit::hash::Hash;
-use tlskit::sha2::Sha256;
+use tlskit::auth::{Authenticator, ServerAuth, Verdict};
+use tlskit::signer::EcdsaSigner;
 use tlskit::sigverify::{self, ProtocolVersion, PublicKeyMaterial};
 use tlskit::tls::{Client, Config, Event, Random, RandomError};
-use tlskit::tls13::{Event as ServerEvent, Server, ServerConfig, ServerInputs, Signer};
-use tlskit::{Alert, Error, ecdsa, p256};
+use tlskit::tls13::{Event as ServerEvent, Server, ServerConfig, ServerInputs};
+use tlskit::{Alert, Error, p256};
 
 /// A counter, not entropy. A real caller draws from the operating system.
 struct DemoRandom(u8);
@@ -78,19 +77,6 @@ impl Authenticator for Pinned {
     }
 }
 
-/// The test peer's signing key. The engines parse no certificate, so the chain is opaque octets to them.
-struct DemoSigner(p256::SecretKey);
-impl Signer for DemoSigner {
-    fn scheme(&self) -> SignatureScheme {
-        SignatureScheme::ECDSA_SECP256R1_SHA256
-    }
-    fn sign(&mut self, content: &[u8]) -> tlskit::Result<Vec<u8>> {
-        let digest = Sha256::digest(content);
-        let sig = ecdsa::p256::sign_with_nonce(&self.0, digest.as_bytes(), &[0x33; 32])?;
-        Ok(ecdsa::p256::encode_der(&sig)?)
-    }
-}
-
 fn main() -> tlskit::Result<()> {
     let key = p256::SecretKey::from_random_octets(&[0x42; 32])?;
     let pinned = Pinned(key.public_key().to_sec1_uncompressed());
@@ -108,10 +94,14 @@ fn main() -> tlskit::Result<()> {
         p256_secret: Some([0x22; 32]),
         p384_secret: Some([0x23; 48]),
     };
-    let mut server = Server::new(server_config, inputs, DemoSigner(key))?;
+    // The test peer signs with the crate's `EcdsaSigner`, whose nonces are derived per message (RFC 6979). A signer
+    // of your own implements the server's `Signer` trait; if it calls `ecdsa::p256::sign_with_nonce`, the nonce must
+    // be fresh, secret and uniformly random for every signature: two signatures under one nonce reveal the key.
+    // The engines parse no certificate, so the chain is opaque octets to them.
+    let mut server = Server::new(server_config, inputs, EcdsaSigner::p256(key))?;
 
     // Move octets until both sides are quiet. Your loop reads and writes a socket instead.
-    let pump = |c: &mut Client<Pinned>, s: &mut Server<DemoSigner>| -> tlskit::Result<()> {
+    let pump = |c: &mut Client<Pinned>, s: &mut Server<EcdsaSigner>| -> tlskit::Result<()> {
         loop {
             let to_server = c.take_output();
             let to_client = s.take_output();
@@ -166,9 +156,15 @@ task and driven on another. Three rules are what callers get wrong:
    still in the engine while the caller waits for a reply never finishes. A partial write (`WouldBlock` after some
    octets) leaves the rest with you: `take_output` hands the octets over once, so keep the unsent tail and write it
    first when the transport is writable again.
-2. **Report the end of the transport.** A read of zero octets, a reset or a timeout is `transport_closed()`, never a
-   silent drop: without the peer's `close_notify` it becomes `TruncatedClose` (section 5). `WouldBlock` is not an end
-   and not an error: nothing arrived, so call nothing and wait.
+2. **Report the end of the transport (stream clients).** On `tls::Client`, `tls13::Client`, `tls12::Client` and
+   `tls10::Client` a read of zero octets, a reset or a timeout is `transport_closed()`, never a silent drop: without
+   the peer's `close_notify` it becomes `TruncatedClose` (section 5). `WouldBlock` is not an end and not an error:
+   nothing arrived, so call nothing and wait. **The DTLS engines have no `transport_closed()`**: a datagram transport
+   has no end of stream. An error a connected UDP socket reports for an earlier datagram (`ConnectionReset`,
+   `ConnectionRefused`: an ICMP message anyone on the path can forge) is not the peer speaking, so call nothing and
+   keep going: during the handshake the engine's retransmission budget ends an exchange nobody answers
+   (`handle_timeout` returns an `Error`), and after it an idle timeout is your policy. On an error that means the
+   socket itself is unusable, drop the engine; nothing more can be sent.
 3. **Arm a timer from the engine's deadline (DTLS).** After every call, read `next_deadline()` and wait for the
    earlier of readability and that instant; when the instant comes, call `handle_timeout(now_ms)` and send what it
    queued. The TLS engines have no deadline of their own: a handshake or read timeout there is the caller's policy.
@@ -193,8 +189,11 @@ loop {
         Err(e) => { client.transport_closed(); return Err(e.into()); }
     }
 }
-// DTLS: the same loop over datagrams, with `wait` bounded by `client.next_deadline()` and, when it expires,
-// `client.handle_timeout(now_ms)?` followed by the `poll_transmit()` datagrams (rule 3).
+// DTLS is not this loop with other names: no `take_output`, `handle_input` or `transport_closed`. Each turn sends
+// every `client.poll_transmit()` datagram whole (no partial writes), passes each received datagram to
+// `client.handle_datagram(now_ms, &datagram)?`, bounds `wait` by `client.next_deadline()` and, when that instant
+// comes, calls `client.handle_timeout(now_ms)?` and sends what it queued (rule 3). A `ConnectionReset` or
+// `ConnectionRefused` from the socket is ignored (rule 2); section 8 has the calls.
 ```
 
 `tlskit-io` has the blocking form of this loop (`TcpDriver`, `UdpDriver`) over `std` sockets.
@@ -331,13 +330,12 @@ nothing further and raises `Event::AuthenticationNeeded`. Octets that arrive mea
 it needs (the signature check belongs in that call). Not available for TLS 1.2 RSA key transport.
 
 ```rust
-use tlskit::auth::{Authenticator, ServerAuth, SignatureScheme, Verdict};
-use tlskit::hash::Hash;
-use tlskit::sha2::Sha256;
+use tlskit::auth::{Authenticator, ServerAuth, Verdict};
+use tlskit::signer::EcdsaSigner;
 use tlskit::sigverify::{self, ProtocolVersion, PublicKeyMaterial};
 use tlskit::tls12::{Client, Config, Event, Random};
-use tlskit::tls12_server::{Credential, Server, ServerConfig, Signer, SignerKind};
-use tlskit::{Alert, Error, ecdsa, p256};
+use tlskit::tls12_server::{Credential, Server, ServerConfig};
+use tlskit::{Alert, Error, p256};
 
 struct DemoRandom(u8);
 impl Random for DemoRandom {
@@ -366,31 +364,14 @@ impl Authenticator for Ask {
     }
 }
 
-struct DemoSigner {
-    key: p256::SecretKey,
-    schemes: [SignatureScheme; 1],
-}
-impl Signer for DemoSigner {
-    fn kind(&self) -> SignerKind {
-        SignerKind::Ecdsa
-    }
-    fn schemes(&self) -> &[SignatureScheme] {
-        &self.schemes
-    }
-    fn sign(&mut self, _scheme: SignatureScheme, content: &[u8]) -> tlskit::Result<Vec<u8>> {
-        let digest = Sha256::digest(content);
-        let sig = ecdsa::p256::sign_with_nonce(&self.key, digest.as_bytes(), &[0x33; 32])?;
-        Ok(ecdsa::p256::encode_der(&sig)?)
-    }
-}
-
 fn main() -> tlskit::Result<()> {
     let key = p256::SecretKey::from_random_octets(&[0x42; 32])?;
     let ask = Ask { key: key.public_key().to_sec1_uncompressed(), chain_len: 0 };
     let config = Config { server_name: Some("example.test".to_owned()), ..Config::default() };
     let mut client = Client::new(config, Box::new(DemoRandom(7)), ask)?;
 
-    let signer = DemoSigner { key, schemes: [SignatureScheme::ECDSA_SECP256R1_SHA256] };
+    // The crate's own signer (RFC 6979 nonces, one per message). Never sign with a fixed or repeated ECDSA nonce.
+    let signer = EcdsaSigner::p256(key);
     let credential = Credential::ecdhe(vec![vec![0x30, 0x03, 0x02, 0x01, 0x05]], Box::new(signer));
     let mut server = Server::new(ServerConfig::new(vec![credential]), Box::new(DemoRandom(99)))?;
 

@@ -10,7 +10,10 @@
 //! * the documentation reads without the repository (finding `docs-rs-rendering`): the usage guide is a public module,
 //!   the crate documentation names no file the package leaves out, the `pki` modules are built on docs.rs;
 //! * the example of `src/auth.rs` verifies the handshake signature, and the guide says how to drive an engine from
-//!   non-blocking code.
+//!   non-blocking code;
+//! * the notes say what the build reads (`docs/usage.md` is the documentation of `guide`, in every build), the README
+//!   calls only `cryptokit`'s modules `cryptokit`'s, the guide does not send a DTLS caller to `transport_closed`, and
+//!   no example signs ECDSA with a nonce written into it.
 
 #![allow(clippy::case_sensitive_file_extension_comparisons)] // the files are ours and named in lower case
 
@@ -542,4 +545,196 @@ fn the_usage_guide_says_how_to_drive_an_engine_from_async_code() {
             "the section on non-blocking code names `{name}`"
         );
     }
+}
+
+/// The modules `src/lib.rs` re-exports from `cryptokit` in its `pub use cryptokit::{...};` list.
+fn cryptokit_reexports() -> BTreeSet<String> {
+    let lib = read("src/lib.rs");
+    let (_, rest) = lib
+        .split_once("pub use cryptokit::{")
+        .expect("the re-export list");
+    let (list, _) = rest.split_once("};").expect("the end of the list");
+    list.split(',')
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn the_notes_say_that_every_build_reads_the_usage_guide() {
+    // `docs/usage.md` was included under `cfg(doctest)` only; it is now the documentation of the public module
+    // `guide`, so a package without it does not build. A note that still says the build does not read it invites
+    // someone to drop the file from `include`.
+    let lib = read("src/lib.rs");
+    let lines: Vec<&str> = lib.lines().collect();
+    let at = lines
+        .iter()
+        .position(|l| l.contains(r#"include_str!("../docs/usage.md")"#))
+        .expect("src/lib.rs includes docs/usage.md");
+    let attributes_above: Vec<&str> = lines[..at]
+        .iter()
+        .rev()
+        .take_while(|l| l.starts_with("#[") || l.starts_with("///"))
+        .copied()
+        .collect();
+    let doctest_only = attributes_above.iter().any(|l| l.contains("cfg(doctest)"));
+    assert!(
+        !doctest_only,
+        "the guide is included in every build (if this changes, the notes change with it)"
+    );
+    let manifest = read("Cargo.toml");
+    assert!(
+        manifest.contains("\"/docs/usage.md\""),
+        "the package includes the guide"
+    );
+    let note = read("docs/notes/packaging.md");
+    let paragraph = span(
+        &note,
+        "The one deliberate non-`src` file of the core",
+        |l| l.trim().is_empty(),
+    );
+    assert!(
+        paragraph.contains("`tlskit::guide`") && paragraph.contains("required by every build"),
+        "docs/notes/packaging.md says the guide is the documentation of `tlskit::guide`, required by every build"
+    );
+    for stale in ["do not read it", "under `cfg(doctest)`, so"] {
+        assert!(
+            !note.contains(stale),
+            "docs/notes/packaging.md still says {stale:?} about a file every build reads"
+        );
+    }
+    let layout = read("docs/layout.md");
+    let item = span(&layout, "- Library code lives under `src/`", |l| {
+        l.starts_with("- ")
+    });
+    assert!(
+        item.contains("`guide`") && !item.contains("examples of `docs/usage.md`)"),
+        "docs/layout.md names the module `guide`, not a `cfg(doctest)` item, as what holds docs/usage.md"
+    );
+}
+
+#[test]
+fn the_readme_calls_only_cryptokit_modules_cryptokit_primitives() {
+    // `hkdf`, `cbc`, `prf` and `sigverify` are modules of this crate; a reader sent to `cryptokit` for `sigverify`
+    // audits the wrong code.
+    let readme = read("README.md");
+    let bullet = span(&readme, "- Primitives (those of `cryptokit`", |l| {
+        l.starts_with("- ") || l.starts_with('#')
+    });
+    let ours = pub_mods();
+    let theirs = cryptokit_reexports();
+    let named: BTreeSet<&str> = backticked(&bullet)
+        .into_iter()
+        .filter(|n| ours.contains(*n))
+        .collect();
+    assert!(
+        named.len() > 10,
+        "the README has a list of the re-exported primitives"
+    );
+    let wrong: Vec<&&str> = named.iter().filter(|n| !theirs.contains(**n)).collect();
+    assert!(
+        wrong.is_empty(),
+        "README.md calls these `cryptokit` re-exports, but `src/lib.rs` declares them as modules of this crate: {wrong:?}"
+    );
+    for own in ["hkdf", "cbc", "prf", "sigverify"] {
+        assert!(!theirs.contains(own), "`{own}` is a module of this crate");
+        let next = readme
+            .lines()
+            .skip_while(|l| !l.starts_with("- Primitives (those of `cryptokit`"))
+            .skip(1)
+            .find(|l| l.starts_with("- "))
+            .unwrap_or("");
+        assert!(
+            next.starts_with("- Modules of this crate") && next.contains(&format!("`{own}`")),
+            "README.md names `{own}` as a module of this crate, right after the re-exported primitives"
+        );
+    }
+}
+
+#[test]
+fn the_usage_guide_does_not_send_a_dtls_caller_to_transport_closed() {
+    // The section on non-blocking code gave `transport_closed()` as a rule for every engine and called the DTLS loop
+    // "the same loop"; no DTLS engine has that method, nor `take_output` or `handle_input`.
+    let dtls_sources: Vec<String> = fs::read_dir(root().join("src"))
+        .expect("src")
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("dtls") && n.ends_with(".rs"))
+        .collect();
+    assert!(dtls_sources.len() > 5, "the DTLS modules");
+    let dtls_has_it = dtls_sources
+        .iter()
+        .any(|n| read(&format!("src/{n}")).contains("fn transport_closed"));
+    assert!(
+        !dtls_has_it,
+        "a DTLS engine has `transport_closed` now: rewrite rule 2 of the guide and this test"
+    );
+    let usage = read("docs/usage.md");
+    let section = span(&usage, "### Driving from non-blocking or async code", |l| {
+        l.starts_with("## ")
+    });
+    assert!(
+        section.contains("The DTLS engines have no `transport_closed()`"),
+        "rule 2 is scoped to the stream clients and says the DTLS engines have no such call"
+    );
+    assert!(
+        !section.contains("the same loop over datagrams"),
+        "the TCP sketch is not presented as the DTLS loop"
+    );
+    for name in [
+        "handle_datagram(now_ms",
+        "poll_transmit()",
+        "ConnectionReset",
+    ] {
+        assert!(
+            section.contains(name),
+            "the section names `{name}` for a DTLS caller"
+        );
+    }
+    let roles = usage
+        .lines()
+        .find(|l| l.starts_with("The server roles ("))
+        .expect("the sentence on the server roles");
+    assert!(
+        !roles.contains("are driven the same way") && roles.contains("section 8"),
+        "the DTLS servers are sent to the datagram pattern of section 8, not to the stream call pattern"
+    );
+}
+
+#[test]
+fn no_copyable_example_signs_with_a_nonce_written_into_it() {
+    // Callers copy the examples. An ECDSA signer lifted from one with a constant nonce reveals its private key with
+    // the second signature, so the examples of the guide, the README and the trait's own module sign through
+    // `signer::EcdsaSigner` (a nonce derived per message).
+    let rust_docs = |rel: &str| -> String {
+        read(rel)
+            .lines()
+            .filter(|l| l.starts_with("//!") || l.trim_start().starts_with("///"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let texts = [
+        ("docs/usage.md", read("docs/usage.md")),
+        ("README.md", read("README.md")),
+        ("src/auth.rs", rust_docs("src/auth.rs")),
+        ("src/lib.rs", rust_docs("src/lib.rs")),
+    ];
+    for (rel, text) in &texts {
+        for line in text.lines() {
+            assert!(
+                !(line.contains("sign_with_nonce(") && line.contains("&[0x")),
+                "{rel}: an example signs with a fixed ECDSA nonce: {line}"
+            );
+        }
+    }
+    let guide = &texts[0].1;
+    assert!(
+        guide.matches("EcdsaSigner::p256(").count() >= 2,
+        "the guide's test peers sign through `signer::EcdsaSigner`"
+    );
+    assert!(
+        texts[2].1.contains("EcdsaSigner::p256("),
+        "the example of `src/auth.rs` signs through `signer::EcdsaSigner`"
+    );
 }

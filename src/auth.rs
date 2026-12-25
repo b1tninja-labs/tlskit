@@ -20,10 +20,9 @@
 //!
 //! ```
 //! use tlskit::auth::{Authenticator, ProtocolVersion, ServerAuth, SignatureScheme, Verdict};
-//! use tlskit::hash::Hash;
-//! use tlskit::sha2::Sha256;
+//! use tlskit::signer::EcdsaSigner;
 //! use tlskit::sigverify::{self, PublicKeyMaterial};
-//! use tlskit::{Alert, Error, ecdsa, p256};
+//! use tlskit::{Alert, Error, p256};
 //!
 //! struct PinLeaf {
 //!     /// The pinned certificate, DER.
@@ -54,21 +53,19 @@
 //! }
 //!
 //! // What a server holding the key sends: its certificate and a signature over the handshake.
-//! fn sign(key: &p256::SecretKey, content: &[u8]) -> tlskit::Result<Vec<u8>> {
-//!     let digest = Sha256::digest(content);
-//!     let sig = ecdsa::p256::sign_with_nonce(key, digest.as_bytes(), &[0x33; 32])?;
-//!     Ok(ecdsa::p256::encode_der(&sig)?)
-//! }
+//! // (`EcdsaSigner` derives a nonce per message, RFC 6979; an ECDSA nonce is never a constant and never reused.)
+//! let scheme = SignatureScheme::ECDSA_SECP256R1_SHA256;
 //! let server_key = p256::SecretKey::from_random_octets(&[0x42; 32])?;
+//! let public_key = server_key.public_key().to_sec1_uncompressed();
 //! let content = b"the content the signature covers";
-//! let signature = sign(&server_key, content)?;
+//! let signature = EcdsaSigner::p256(server_key).sign_with(scheme, content)?;
 //!
-//! let mut auth = PinLeaf { leaf: vec![1, 2, 3], key: server_key.public_key().to_sec1_uncompressed() };
+//! let mut auth = PinLeaf { leaf: vec![1, 2, 3], key: public_key };
 //! let mut server_auth = ServerAuth {
 //!     version: ProtocolVersion::Tls13,
 //!     server_name: Some("example.test"),
 //!     certificates: vec![&[1u8, 2, 3][..], &[9, 9][..]],
-//!     scheme: SignatureScheme::ECDSA_SECP256R1_SHA256,
+//!     scheme,
 //!     signed_content: content,
 //!     signature: &signature,
 //! };
@@ -76,7 +73,7 @@
 //!
 //! // An impostor replays the pinned certificate (it is public) and signs with a key of its own: refused.
 //! let impostor_key = p256::SecretKey::from_random_octets(&[0x43; 32])?;
-//! let forged = sign(&impostor_key, content)?;
+//! let forged = EcdsaSigner::p256(impostor_key).sign_with(scheme, content)?;
 //! server_auth.signature = &forged;
 //! assert_eq!(auth.authenticate_server(&server_auth), Verdict::Reject(Alert::DecryptError));
 //!

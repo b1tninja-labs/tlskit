@@ -18,7 +18,7 @@ All four: `license = "Apache-2.0"` (workspace), `repository = "https://github.co
 `[workspace.package]` key, inherited with `repository.workspace = true`), `rust-version = 1.85`, edition 2024. Each member
 has a copy of `LICENSE` (a package ships only its own directory; a symbolic link would not survive Windows) and a README
 that is also compiled as a doctest (`#[cfg(doctest)] #[doc = include_str!("../README.md")]` in the crate root, as the core
-does with `docs/usage.md`). The valid category slugs and keyword limits were **not checked against crates.io** (offline
+does with its own `README.md`; the core's `docs/usage.md` is different, see below). The valid category slugs and keyword limits were **not checked against crates.io** (offline
 tool use only): `cargo package` accepts them, crates.io validates at publish time. Unverified.
 
 `include` patterns are anchored with a leading `/`. Found the first time: the unanchored `"README.md"` also matched
@@ -48,9 +48,10 @@ The lists, verbatim:
 Nothing from `tests/` ships: no Wycheproof data (`tests/data/wycheproof*`), no OpenSSL or Schannel capture, no test key
 or certificate (`tlskit-cli/tests/data`, `tlskit-pki/tests/data`), no `docs/notes`, `ROADMAP.md`, `PLAN.md`, `.github`,
 `target` or `clippy.toml`. (Before this change the core's list had 317 entries, `tests/` and `docs/notes` among them.)
-The one deliberate non-`src` file of the core is `docs/usage.md` (35 KB, the usage guide): `src/lib.rs` includes it with
-`include_str!` under `cfg(doctest)`, so `cargo test --doc` on an unpacked crate would otherwise fail on a missing file;
-the normal build and docs.rs do not read it. Cargo prints "ignoring test `wycheproof`" style warnings for the test
+The one deliberate non-`src` file of the core is `docs/usage.md` (the usage guide): `src/lib.rs` includes it with
+`include_str!` as the documentation of the public module `tlskit::guide`, in every build and not only under
+`cfg(doctest)`, so it is **required by every build** of the packaged crate (a plain `cargo build` of a consumer fails
+on a missing file) and it is what docs.rs renders as `tlskit::guide`; never drop it from `include`. Cargo prints "ignoring test `wycheproof`" style warnings for the test
 targets the include list drops; they are warnings. No root-level `SECURITY.md` ships (it is read from the repository by
 GitHub); the README carries the security section.
 
