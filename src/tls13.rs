@@ -1618,9 +1618,7 @@ impl<A: Authenticator> Handshake<A> {
             // `record_overflow`. The receiving side here knows only the protocol's own bounds (2^14 octets of content,
             // 2^14 + 256 of ciphertext), so the protocol's maximum, 2^14 + 1, is the one value a caller may advertise.
             // Padding is not counted on receipt, which that value asks for as well: an open row of `ROADMAP.md`.
-            if let ClientExtension::Raw { typ, data } = e
-                && *typ == ext::RECORD_SIZE_LIMIT
-                && data.as_slice() != MAX_RECORD_SIZE_LIMIT.to_be_bytes()
+            if matches!(e, ClientExtension::Raw { typ, data } if *typ == ext::RECORD_SIZE_LIMIT && data.as_slice() != MAX_RECORD_SIZE_LIMIT.to_be_bytes())
             {
                 return Err(Error::Unsupported(
                     "a record_size_limit below 2^14 + 1 is not enforced on receipt and cannot be offered",
