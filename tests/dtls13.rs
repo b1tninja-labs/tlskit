@@ -4523,6 +4523,51 @@ fn a_plaintext_ack_of_the_client_hello_is_a_hint_and_the_timer_runs_on() {
     );
 }
 
+/// The hint rule above does not follow RFC 9147 section 7.2 paragraph 1 (cancel all retransmissions of a fully
+/// acknowledged flight; a record in any ACK counts as acknowledged), and the documents have to say so: the two rows of
+/// the matrix are not an unqualified `ok`, they name the test that shows the behaviour and the open decision, and the
+/// decision is in `ROADMAP.md`.
+#[test]
+fn the_client_hello_ack_hint_is_declared_as_a_departure_from_section_7_2() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let read = |p: &str| std::fs::read_to_string(root.join(p)).unwrap();
+    let matrix = read("docs/compliance/rfc9147.tsv");
+    for id in ["7.2-1b", "7.2-1c"] {
+        let row: Vec<&str> = matrix
+            .lines()
+            .find(|l| l.split('\t').next() == Some(id))
+            .unwrap_or_else(|| panic!("row {id}"))
+            .split('\t')
+            .collect();
+        assert_eq!(row[1], "MUST", "{id}");
+        assert!(
+            matches!(row[4], "partial" | "deviation"),
+            "{id} is not followed for an unprotected ACK of a ClientHello: {}",
+            row[4]
+        );
+        assert!(
+            row[5].split(';').any(|t| t
+                == "dtls13::a_plaintext_ack_of_the_client_hello_is_a_hint_and_the_timer_runs_on"),
+            "{id} names the test of what is done instead"
+        );
+        let note = row.get(6).copied().unwrap_or("");
+        assert!(
+            note.contains("D28") && note.contains("ClientHello"),
+            "{id}: {note}"
+        );
+    }
+    let roadmap = read("ROADMAP.md");
+    assert!(roadmap.contains("- **D28, a plaintext `ACK` of a DTLS 1.3 ClientHello is a hint"));
+    let sources = read("docs/sources.md");
+    assert!(
+        !sources.contains("a plaintext ACK does not complete a ClientHello\nflight; sixteen")
+            && !sources
+                .contains("a plaintext ACK does not complete a ClientHello\r\nflight; sixteen"),
+        "the hint is not listed among what no document requires"
+    );
+    assert!(read("docs/notes/dtls13-handshake.md").contains("departs from two MUSTs"));
+}
+
 fn rrc_sim(client: (Option<Vec<u8>>, bool), server: (Option<Vec<u8>>, bool), seed: u64) -> Sim {
     let mut c = client_cfg(1200);
     c.connection_id = client.0;

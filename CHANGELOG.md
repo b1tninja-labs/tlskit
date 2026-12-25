@@ -36,7 +36,7 @@ These are defects of 0.1.0, fixed here.
   datagram per interval kept an unanswered handshake from ever reaching its retransmission budget. A duplicate no longer
   moves the deadline: after it, `dtls_timer::Retransmitter::next_deadline` is the deadline that was running, not a
   later one. (The DTLS 1.3 engines, new in 0.2.0, follow the same rule for a repeated hello and for an `ACK` that names
-  nothing new, take a plaintext `ACK` of a ClientHello as a hint that does not stop its timer, accept a `KeyUpdate`
+  nothing new, take a plaintext `ACK` of a ClientHello as a hint that does not stop its timer (a declared departure from RFC 9147 section 7.2 paragraph 1, open owner decision D28), accept a `KeyUpdate`
   only under the newest receive keys, and count `RequestConnectionId` messages since their last answer instead of for
   the life of the association.)
 

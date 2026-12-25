@@ -106,6 +106,15 @@ to 7.3), 8 and 9, and `rfc_errata RFC9147 status=all` (seven of its ten entries)
   skipped in the resend the `ACK` causes, the timer runs on, and at its expiry they are forgotten and the whole ClientHello goes again. The cost is a
   ClientHello repeated to a server that acknowledged it in plaintext and then takes longer than the timer to answer (section 7.1 paragraph 5 allows such an
   `ACK`). The server side is unchanged on purpose: a client with only a fragment of a large ServerHello has no keys and must acknowledge in plaintext.
+  **This departs from two MUSTs and is not conformant.** Section 7.2 paragraph 1 says that once all messages of a flight are acknowledged the
+  implementation MUST cancel all retransmissions of that flight, and that a record MUST be treated as acknowledged if it appears in any ACK; it has no
+  exception for an unprotected `ACK`. A conforming server that acknowledges the complete ClientHello in plaintext and answers after more than one timer
+  interval therefore sees the acknowledged ClientHello again, and the client counts that against its retransmission budget. The reason for departing: an
+  `ACK` of epoch 0 needs no key and names record numbers anyone can guess, so honouring it lets one forged datagram and one lost ClientHello leave the
+  client with no timer at all. Whether to keep this is the owner's decision (`ROADMAP.md` D28, open); rows 7.2-1b and 7.2-1c of
+  `docs/compliance/rfc9147.tsv` are `partial` and say so. A variant closer to the text, not built: honour the `ACK` (no resend at the ordinary expiry) and
+  keep one fallback timer with a longer grace interval that resends or fails; it still resends an acknowledged record once, so it narrows the departure
+  without removing it.
 * **`RequestConnectionId`** is counted since the last answer (`docs/notes/dtls13-rest.md`).
 
 Mutants, each made by hand and reverted (2026-12-25):

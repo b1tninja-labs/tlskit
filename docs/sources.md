@@ -628,5 +628,9 @@ paragraphs 1 and 3) and 9 (L2227-2343; paragraphs 6 and 9). `rfc_errata RFC9147 
 (section 8, the switch to the new keys after the KeyUpdate and all before it are acknowledged) is what the sender already follows, eid 8048 and 8050 change
 nothing here. RFC 6347 (OBSOLETE, by RFC 9147 which is DTLS 1.3 only) section 4.2.4 by `rfc_grep` for the duplicate rule: paragraphs 22 and 23 (L1277-1285) say the
 flight is retransmitted and the retransmit timer reset. Not a requirement of either document, and so this crate's policy (`docs/notes/dtls-timer.md`,
-`docs/notes/dtls13-handshake.md`): a resend caused by input that tells nothing new keeps the running deadline; a plaintext ACK does not complete a ClientHello
-flight; sixteen `RequestConnectionId` messages may be unanswered. Not read for this change: RFC 9146, RFC 9853.
+`docs/notes/dtls13-handshake.md`): a resend caused by input that tells nothing new keeps the running deadline; sixteen `RequestConnectionId` messages may be unanswered. **Against a requirement,
+and declared as such:** a plaintext ACK does not complete a ClientHello flight and what it names is sent again at the next timer expiry, where section 7.2
+paragraph 1 (L2090-2108, read again 2026-12-25; one erratum reported on the section, not decided) says an implementation MUST cancel all retransmissions of a
+flight once all its messages are acknowledged and MUST treat a record as acknowledged if it appears in any ACK. The paragraph makes no exception for an
+unprotected ACK. The departure is limited to a client's flight of epoch 0 only and an ACK that is not protected; it waits for the owner as `ROADMAP.md` D28, and
+rows 7.2-1b and 7.2-1c of `docs/compliance/rfc9147.tsv` are `partial` until it is decided. Not read for this change: RFC 9146, RFC 9853.
