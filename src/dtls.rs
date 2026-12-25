@@ -572,7 +572,7 @@ impl<A: Authenticator> Client<A> {
             }
             if core::mem::take(&mut self.epoch_advanced) {
                 // Records that were ahead of the key change can be read now.
-                work.extend(self.future.drain(..));
+                work.append(&mut self.future);
             }
         }
         if core::mem::take(&mut self.peer_duplicate) {
