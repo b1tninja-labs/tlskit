@@ -1687,6 +1687,32 @@ fn rsa_padding_string_has_no_zero_octets() {
     assert_eq!(server.pms.len(), 48);
 }
 
+/// A source that has failed: every octet it gives is zero (what the facade's fail-closed wrapper does after one error).
+struct Dead;
+
+impl tlskit::tls12::Random for Dead {
+    fn fill(&mut self, out: &mut [u8]) {
+        out.fill(0);
+    }
+}
+
+#[test]
+fn rsa_padding_with_a_dead_random_source_fails_instead_of_hanging() {
+    // The redraw of a zero padding octet is bounded: a source that only gives zeros ends the handshake with
+    // internal_error at the ClientKeyExchange, and no key and no message comes out.
+    let mut server = Server::new(0x009c, X25519);
+    let mut auth = TestAuth::default();
+    let (mut hs, ch) =
+        Handshake::new(Config::default().with_rsa_key_transport(), Box::new(Dead)).unwrap();
+    let flight = server.hello_flight(&ch);
+    let (done, before) = flight.split_last().unwrap();
+    deliver(&mut hs, before, &mut auth).unwrap();
+    let e = hs.handle_handshake(done, &mut auth).unwrap_err();
+    assert!(matches!(e, Error::Invalid(_)), "{e:?}");
+    assert_eq!(hs.take_alert(), Some(Alert::InternalError));
+    assert!(hs.is_closed() && !hs.accepts_application_data());
+}
+
 #[test]
 fn signature_scheme_must_have_been_offered() {
     // Right family, but not offered: refused before the Authenticator is asked.
@@ -1790,6 +1816,26 @@ mod over_records {
 
     /// Runs a whole handshake over records, feeding the client one octet at a time; returns both ends.
     pub fn connect(suite: u16, group: u16, chunk: usize) -> (Client<TestAuth>, Peer) {
+        let (mut client, mut peer, server_finished) = connect_to_finished(suite, group, chunk);
+        let mut finished = Vec::new();
+        peer.tx
+            .write(ContentType::Handshake, &server_finished, &mut finished)
+            .unwrap();
+        for piece in finished.chunks(chunk) {
+            client.handle_input(piece).unwrap();
+        }
+        assert_eq!(client.poll_event(), Some(Event::HandshakeComplete));
+        assert!(client.is_established());
+        (client, peer)
+    }
+
+    /// The handshake up to the server's `ChangeCipherSpec`, which the client has read: both directions are keyed and
+    /// the server's `Finished` message is returned unwritten, so the client is not established yet.
+    pub fn connect_to_finished(
+        suite: u16,
+        group: u16,
+        chunk: usize,
+    ) -> (Client<TestAuth>, Peer, Vec<u8>) {
         let mut cfg = cfg_named();
         cfg.cipher_suites = vec![CipherSuite(suite)];
         let mut client = Client::new(cfg, random(7), TestAuth::default()).unwrap();
@@ -1854,15 +1900,11 @@ mod over_records {
         peer.tx
             .install(&keys(suite, &peer.server.server_write))
             .unwrap();
-        peer.tx
-            .write(ContentType::Handshake, &server_finished, &mut wire)
-            .unwrap();
         for piece in wire.chunks(chunk) {
             client.handle_input(piece).unwrap();
         }
-        assert_eq!(client.poll_event(), Some(Event::HandshakeComplete));
-        assert!(client.is_established());
-        (client, peer)
+        assert!(client.poll_event().is_none() && !client.is_established());
+        (client, peer, server_finished)
     }
 }
 
@@ -2026,4 +2068,123 @@ fn client_over_records_failures() {
         client.handle_input(&wire).unwrap_err(),
         Error::Alert(Alert::UnexpectedMessage)
     );
+}
+
+#[test]
+fn data_in_flight_when_the_client_closes_is_dropped_without_an_alert() {
+    use over_records::*;
+    use tlskit::record::ContentType;
+    use tlskit::tls12::Event;
+    // RFC 5246 section 7.2.1: either side may start the closure and need not wait for the answer. What the server
+    // sent before it read our close_notify is still on the way: it is read, checked and dropped, and the server's
+    // close_notify then ends the connection cleanly. Nothing is written after our close_notify.
+    let closing = || {
+        let (mut client, mut peer) = connect(0xc02b, X25519, 100_000);
+        let mut late = Vec::new();
+        for part in [&b"sent before"[..], b"the close_notify was read"] {
+            peer.tx
+                .write(ContentType::ApplicationData, part, &mut late)
+                .unwrap();
+        }
+        client.close().unwrap();
+        let mut bytes = client.take_output();
+        let recs = read_all(&mut peer.rx, &mut bytes);
+        assert_eq!(recs.len(), 1);
+        assert_eq!(
+            (recs[0].content_type, recs[0].data.as_slice()),
+            (ContentType::Alert, &[1u8, 0][..])
+        );
+        (client, peer, late)
+    };
+    let (mut client, mut peer, late) = closing();
+    client.handle_input(&late).unwrap();
+    assert!(!client.is_closed(), "still waiting for the close_notify");
+    assert_eq!(client.poll_event(), None, "the late data is not delivered");
+    assert!(client.take_output().is_empty());
+    let mut wire = Vec::new();
+    peer.tx
+        .write(ContentType::Alert, &[1, 0], &mut wire)
+        .unwrap();
+    client.handle_input(&wire).unwrap();
+    assert_eq!(client.poll_event(), Some(Event::Closed));
+    assert_eq!(client.poll_event(), None);
+    assert!(client.is_closed());
+    assert!(
+        client.take_output().is_empty(),
+        "nothing after our close_notify"
+    );
+
+    // The same in one call, data and close_notify together.
+    let (mut client, mut peer, mut wire) = closing();
+    peer.tx
+        .write(ContentType::Alert, &[1, 0], &mut wire)
+        .unwrap();
+    client.handle_input(&wire).unwrap();
+    assert_eq!(client.poll_event(), Some(Event::Closed));
+    assert_eq!(client.poll_event(), None);
+    assert!(client.take_output().is_empty());
+
+    // Dropped is not unchecked: a late record that does not authenticate is still fatal.
+    let (mut client, _peer, mut late) = closing();
+    let last = late.len() - 1;
+    late[last] ^= 1;
+    assert_eq!(
+        client.handle_input(&late).unwrap_err(),
+        Error::Alert(Alert::BadRecordMac)
+    );
+
+    // A close before the handshake is complete licenses nothing. Between the server's ChangeCipherSpec and its
+    // Finished the client can read protected records; application data there is as unexpected as it was.
+    let (mut client, mut peer, _finished) = connect_to_finished(0xc02b, X25519, 100_000);
+    client.close().unwrap();
+    client.take_output();
+    let mut early = Vec::new();
+    peer.tx
+        .write(
+            ContentType::ApplicationData,
+            b"before the Finished",
+            &mut early,
+        )
+        .unwrap();
+    assert_eq!(
+        client.handle_input(&early).unwrap_err(),
+        Error::Alert(Alert::UnexpectedMessage)
+    );
+    assert!(client.is_closed() && !client.take_output().is_empty());
+}
+
+/// Many small records in one call cost the client what they cost in many calls: the input buffer is not shifted once
+/// per record (the client's side of `server_hardening12::many_records_in_one_call_cost_linear_work`).
+#[test]
+fn many_records_in_one_call_cost_the_client_linear_work() {
+    use std::time::{Duration, Instant};
+    use tlskit::tls12::Client;
+    // user_canceled warnings in the clear before the ServerHello, which the client reads and ignores.
+    let flood: Vec<u8> = [21u8, 3, 3, 0, 2, 1, 90].repeat(200_000);
+    let start = || {
+        let mut c = Client::new(cfg_named(), random(1), TestAuth::default()).unwrap();
+        c.take_output();
+        c
+    };
+    let timed = |f: &mut dyn FnMut()| {
+        let t = Instant::now();
+        f();
+        t.elapsed()
+    };
+    let mut c = start();
+    let pieces = timed(&mut || {
+        for p in flood.chunks(7 * 512) {
+            c.handle_input(p).unwrap();
+        }
+    });
+    let mut c = start();
+    let once = timed(&mut || c.handle_input(&flood).unwrap());
+    assert!(
+        once < pieces * 5 + Duration::from_millis(500),
+        "at once {once:?}, in pieces {pieces:?}"
+    );
+    // A record split across two calls is still reassembled, and the client is still alive and has said nothing.
+    c.handle_input(&flood[..10]).unwrap();
+    c.handle_input(&flood[10..14]).unwrap();
+    assert!(!c.is_closed() && c.take_output().is_empty() && c.poll_event().is_none());
 }

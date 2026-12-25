@@ -713,3 +713,25 @@ The `tls::Client` first-flight bound (audit work package W1-E, 2026-12-25). Read
 zero-length Handshake fragments; paragraph 8, a record longer than 2^14 is `record_overflow`). Read through `rfc_grep`: RFC 5246 §6.2.1¶7 and ¶9 (OBSOLETE,
 obsoleted by RFC 9846, status through `rfc_info`: the same two rules for TLS 1.2). No specification states a size for the first server message: the 2^16 the
 front end reads itself is this crate's choice. Rows in `ROADMAP.md` M14.
+
+## Audit package W1-F: the TLS 1.2 and legacy clients after their own close, the resumed extended main secret (branch `audit-w1-f`, 2026-12-25)
+
+- `rfc_read`: RFC 5246 §7.2.1 whole (OBSOLETE, superseded by RFC 9846; the tool reports no erratum on the section). ¶3: either
+  party may start the closure and data received after a closure alert is ignored; ¶4: the other party answers with its own
+  `close_notify`, and the initiator need not wait for it before closing its read side. Nothing there makes data that was in
+  flight when our `close_notify` went out an error, so the clients drop it. The paragraph speaks of data *received after a
+  closure alert*; applying it to the side that *sent* the alert is this crate's reading, and dropping rather than
+  delivering is this crate's choice (the DTLS 1.2 client delivers, `docs/notes/audit-dtls.md`).
+- `rfc_grep`: RFC 2246 §7.2.1 ¶3 and ¶4 and RFC 4346 §7.2.1 ¶3 carry the same two sentences (line hits only; the sections
+  were not read whole).
+- `rfc_read`: RFC 7627 §5.3 whole (OBSOLETE, superseded by RFC 9846; no errata). ¶1: a client SHOULD NOT offer to resume a
+  session without the extended master secret; ¶2: a client that does so anyway is not protected by the document; ¶10 and
+  ¶11: the client MUST abort when the resumed ServerHello's extension differs from the session's. No paragraph names an
+  alert, and none speaks of a client that both requires the extension and holds a session without it: that
+  `Config::require_extended_master_secret` wins over `Policy12::allow_legacy_without_ems` is this crate's rule.
+- `rfc_read`: RFC 5246 §7.4.7.1 (the PreMasterSecret and the note on the encoding). The bound on the redraw of a zero
+  padding octet (eight tries) comes from no document; the nonzero padding rule itself is RFC 8017 §7.2.1, cited above and
+  not read again here.
+- `rfc_read`: RFC 5246 §7.2.2¶1 (2026-12-25, review of the package): a connection terminated with a fatal alert MUST NOT
+  be resumed, and the session identifiers of a failed connection are forgotten. Applied to a session refused at the
+  resumed ServerHello (`tls12_resume::a_session_refused_at_the_resumed_server_hello_is_removed`).

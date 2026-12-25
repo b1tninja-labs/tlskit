@@ -32,6 +32,24 @@ These are defects of 0.1.0, fixed here.
 * The DTLS 1.2 server took an unprotected fatal alert after the handshake, during the hold after its last flight, and
   ended the association: anyone who could send from the client's address could close it. Unprotected alerts are now
   dropped once the peer's Finished has verified.
+* The TLS 1.2 client and the TLS 1.0/1.1 client (`tls12::Client`, `tls10::Client`, and `tls::Client` when it speaks those
+  versions) answered application data that arrived after their own `close_notify` with a fatal `unexpected_message` and an
+  error, although the server had sent it before it could have read the closure. Such data is now read, checked and
+  dropped, and the server's `close_notify` ends the connection cleanly (also a defect of 0.1.1).
+* The same clients looped for ever in the RSA key transport padding when the random source only gave zeros (which the
+  fail-closed wrapper of `tls::Client` does after one failure). The redraw is bounded and the handshake ends with
+  `internal_error`.
+* `tls12::Config::require_extended_master_secret` was not applied to a resumed handshake: with
+  `Policy12::allow_legacy_without_ems` and a stored session made without the extension, a client that required the
+  extension resumed without it. Such a session is no longer offered by `tls12::Handshake`, `tls12::Client` and
+  `tls::Client` (the connection is an ordinary full handshake with the extension), and a resumed `ServerHello` without
+  the extension is refused (`handshake_failure`). A session refused at the resumed `ServerHello` is now removed from
+  the store, as one whose connection failed later already was.
+  **Behaviour change:** a caller who wants legacy resumption has to set `require_extended_master_secret: false`
+  (`ExtendedMainSecret::OfferedAndTolerated` on the facade) as well as the policy.
+* The TLS 1.2 and TLS 1.0/1.1 clients moved the whole input buffer once per record, and `record::HandshakeBuffer` moved the
+  rest of its buffer once per message: quadratic work in the size of one `handle_input` call or of one record full of
+  short messages. Both are linear now. No API change.
 * `tls::Client` kept every octet a server sent before the ServerHello and read all of them again at each delivery; empty
   handshake records never completed the message, so a server that had proved nothing could make it buffer without end, in
   quadratic time. Each record is now read once, and an empty or oversize record ends the connection.

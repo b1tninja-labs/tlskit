@@ -1715,6 +1715,8 @@ impl<A: Authenticator> Client<A> {
     /// stays in the store), the ticket request, and the engine state that answers the `ServerHello`. `None` unless
     /// resumption is active and TLS 1.2 is in range. A session that has the extended main secret is not offered when
     /// the policy is `Off` (the hello then would not carry the extension, which RFC 7627 section 5.3 requires of it).
+    /// A session that lacks it is not offered when the policy is `Required` (its hello would omit the extension, so
+    /// neither the resumption nor the fallback full handshake could satisfy the policy): the hello is an ordinary one.
     fn plan_tls12(
         config: &Config,
         rng: &mut dyn Random,
@@ -1731,6 +1733,8 @@ impl<A: Authenticator> Client<A> {
         let session = handle
             .with(|store| store.get12(name, now_ms))?
             .filter(|s| !(s.extended_main_secret && config.ems == ExtendedMainSecret::Off));
+        let session = session
+            .filter(|s| s.extended_main_secret || config.ems != ExtendedMainSecret::Required);
         let mut resume = Resume12::new(config.session_policy, now_ms);
         if let Some(s) = session {
             resume = resume.with_session(s);

@@ -347,6 +347,9 @@ impl HandshakeMessage {
 #[derive(Clone)]
 pub struct HandshakeBuffer {
     buf: Vec<u8>,
+    /// Where the unread octets of `buf` start. The messages before it were handed out; they are dropped by the next
+    /// `push`, or at once when nothing follows them, so taking a message never moves the octets behind it.
+    at: usize,
     limit: usize,
 }
 
@@ -354,7 +357,7 @@ impl core::fmt::Debug for HandshakeBuffer {
     /// The buffer holds decrypted handshake records: only the lengths are shown.
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("HandshakeBuffer")
-            .field("buffered", &self.buf.len())
+            .field("buffered", &self.buffered())
             .field("limit", &self.limit)
             .finish_non_exhaustive()
     }
@@ -372,6 +375,7 @@ impl HandshakeBuffer {
     pub const fn new() -> Self {
         Self {
             buf: Vec::new(),
+            at: 0,
             limit: DEFAULT_HANDSHAKE_LIMIT,
         }
     }
@@ -381,6 +385,7 @@ impl HandshakeBuffer {
     pub fn with_limit(limit: usize) -> Self {
         Self {
             buf: Vec::new(),
+            at: 0,
             limit: limit.max(4),
         }
     }
@@ -393,8 +398,13 @@ impl HandshakeBuffer {
     /// announces exceeds it (so an oversize message is refused at its first record, not after it has been
     /// buffered).
     pub fn push(&mut self, fragment: &[u8]) -> Result<()> {
-        if self.buf.len().saturating_add(fragment.len()) > self.limit {
+        if self.buffered().saturating_add(fragment.len()) > self.limit {
             return Err(Error::TooLong("handshake data exceeds the buffer limit"));
+        }
+        // The one place the octets already handed out are dropped: once per record, not once per message.
+        if self.at > 0 {
+            self.buf.drain(..self.at);
+            self.at = 0;
         }
         self.buf.extend_from_slice(fragment);
         match self.announced_len() {
@@ -406,7 +416,7 @@ impl HandshakeBuffer {
     }
 
     fn announced_len(&self) -> Option<usize> {
-        let h = self.buf.first_chunk::<4>()?;
+        let h = self.buf.get(self.at..)?.first_chunk::<4>()?;
         Some(4 + ((usize::from(h[1]) << 16) | (usize::from(h[2]) << 8) | usize::from(h[3])))
     }
 
@@ -422,11 +432,26 @@ impl HandshakeBuffer {
         if len > self.limit {
             return Err(Error::TooLong("handshake message exceeds the buffer limit"));
         }
-        if self.buf.len() < len {
+        let Some(end) = self
+            .at
+            .checked_add(len)
+            .filter(|end| *end <= self.buf.len())
+        else {
             return Ok(None);
-        }
-        let rest = self.buf.split_off(len);
-        let encoded = core::mem::replace(&mut self.buf, rest);
+        };
+        // The message is copied out and the read offset moves past it; the octets behind it stay where they are (a
+        // record full of short messages would otherwise be moved once per message).
+        let encoded = if self.at == 0 && end == self.buf.len() {
+            core::mem::take(&mut self.buf)
+        } else {
+            let m = self.buf[self.at..end].to_vec();
+            self.at = end;
+            if self.at == self.buf.len() {
+                self.buf = Vec::new();
+                self.at = 0;
+            }
+            m
+        };
         Ok(Some(HandshakeMessage {
             msg_type: encoded[0],
             encoded,
@@ -436,13 +461,13 @@ impl HandshakeBuffer {
     /// True when no partial message is buffered: the last record ended on a message boundary.
     #[must_use]
     pub fn is_aligned(&self) -> bool {
-        self.buf.is_empty()
+        self.buffered() == 0
     }
 
     /// The number of octets buffered.
     #[must_use]
     pub fn buffered(&self) -> usize {
-        self.buf.len()
+        self.buf.len() - self.at
     }
 
     /// Checks that nothing is buffered before a key change.

@@ -1263,8 +1263,12 @@ fn tls12_resumption_and_the_extended_main_secret() {
     let attempt = |client_ems: bool, server_ems: bool, allow: bool| {
         let cache = cache_support::cache12(4);
         cache.insert(&id, &master, suite, server_ems, T0, Some(NAME));
+        // The client tolerates a connection without the extension: one that requires it does not offer a session that
+        // lacks it (`tls12_resume::a_client_that_requires_the_extended_main_secret_does_not_resume_a_session_without_it`).
+        let mut cc = cfg12(suite, group);
+        cc.require_extended_master_secret = false;
         let mut c = client12(
-            cfg12(suite, group),
+            cc,
             2,
             Some(
                 Resume12::new(lenient, T0 + 1)
