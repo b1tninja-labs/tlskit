@@ -4,11 +4,23 @@ name: nightly
 # (`fast_forward_sequence`). This job runs them again from sequence number zero, 2^24.5 records per walk, which is
 # what shows that the fast-forward hook skipped nothing that matters (docs/notes/audit-record.md, docs/notes/audit-tls13.md).
 # A test failure fails the job.
+#
+# The second job, `sweeps`, runs the three hostile-input sweeps (tests/fuzz_sweep.rs, tests/robustness.rs,
+# tests/robustness_servers.rs) in release mode at full size. Every other run of tests/fuzz_sweep.rs feeds the parsers
+# the same inputs (a fixed seed per target); this one sets TLSKIT_FUZZ_SEED to the time of the run, so each night
+# explores inputs no earlier run made. The seed is written to the log and the job summary before the tests start, and
+# a failing case prints it again with the input in hex: dispatch the workflow by hand with that seed to make the same
+# run (docs/notes/fuzz-sweep.md, docs/notes/assurance.md).
 on:
   schedule:
     # every night, 03:41 UTC; also by hand (workflow_dispatch)
     - cron: "41 3 * * *"
   workflow_dispatch:
+    inputs:
+      fuzz_seed:
+        description: "TLSKIT_FUZZ_SEED for the sweeps job (a u64 in decimal); empty takes the time of the run"
+        required: false
+        default: ""
 # Read-only token, no secrets, nothing uploaded or sent anywhere: results stay in the job log.
 permissions:
   contents: read
@@ -50,3 +62,47 @@ jobs:
         run: cargo test --release --test audit_tls13 soak -- --nocapture
         env:
           TLSKIT_SOAK: "1"
+  sweeps:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: tlskit
+      - uses: actions/checkout@v4
+        with:
+          repository: b1tninja-labs/berkit
+          path: berkit
+      - uses: actions/checkout@v4
+        with:
+          repository: b1tninja-labs/pemkit
+          path: pemkit
+      - uses: actions/checkout@v4
+        with:
+          repository: b1tninja-labs/x509kit
+          path: x509kit
+      - name: toolchain (stable)
+        run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
+      - name: build the three sweeps (a compile error fails the job before a seed is drawn)
+        run: cargo test --release --test fuzz_sweep --test robustness --test robustness_servers --no-run
+      # The input reaches the script through the environment, never by substitution into it, and anything that is
+      # not a decimal number stops the step. tests/fuzz_sweep.rs refuses a malformed seed too.
+      - name: the sweeps in release at full size, with tonight's seed (TLSKIT_FUZZ_SEED, TLSKIT_ROBUSTNESS)
+        shell: bash
+        env:
+          REQUESTED_SEED: ${{ inputs.fuzz_seed }}
+          TLSKIT_ROBUSTNESS: full
+          TLSKIT_FUZZ_CASES: "100000"
+        run: |
+          set -euo pipefail
+          seed="${REQUESTED_SEED:-}"
+          if [ -z "$seed" ]; then
+            seed="$(date +%s)"
+          fi
+          case "$seed" in
+            *[!0-9]*) echo "fuzz_seed must be a decimal number"; exit 1 ;;
+          esac
+          echo "TLSKIT_FUZZ_SEED=$seed TLSKIT_FUZZ_CASES=$TLSKIT_FUZZ_CASES TLSKIT_ROBUSTNESS=$TLSKIT_ROBUSTNESS"
+          echo "sweeps: \`TLSKIT_FUZZ_SEED=$seed\`, \`TLSKIT_FUZZ_CASES=$TLSKIT_FUZZ_CASES\`, \`TLSKIT_ROBUSTNESS=$TLSKIT_ROBUSTNESS\`" >> "$GITHUB_STEP_SUMMARY"
+          export TLSKIT_FUZZ_SEED="$seed"
+          cargo test --release --test fuzz_sweep --test robustness --test robustness_servers

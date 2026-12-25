@@ -18,6 +18,10 @@
 //! well under 40 s in a debug build; `TLSKIT_FUZZ_CASES=<n>` overrides the per-seed count (a release run uses 8 times
 //! the default).
 //!
+//! `TLSKIT_FUZZ_SEED=<u64>` (decimal, or hexadecimal after `0x`) is mixed into every target's seed, so a scheduled run
+//! can explore inputs the default run never makes (`.github/workflows/nightly.yml`). Unset, every run is the same run.
+//! A failure prints the variable as it was, with the case count, which is the command line that replays it.
+//!
 //! Only the public API is used. This file complements `tests/robustness.rs` (systematic every-position mutations
 //! and engine state sweeps) with a different, randomised generator and the length-field overwrites.
 #![allow(
@@ -103,11 +107,58 @@ impl Xs {
     }
 }
 
-/// A fixed seed per target name (FNV-1a), printed in every failure.
-fn name_seed(name: &str) -> u64 {
-    name.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
-        (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
-    })
+/// FNV-1a, continued from `h`.
+fn fnv1a(h: u64, octets: impl IntoIterator<Item = u8>) -> u64 {
+    octets
+        .into_iter()
+        .fold(h, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3))
+}
+
+/// The seed of one target: FNV-1a of its name and, when a run seed is given, of the run seed's eight octets after it.
+/// Without a run seed this is the fixed seed the sweep has always used, so the default run does not change.
+fn target_seed(name: &str, run: Option<u64>) -> u64 {
+    let h = fnv1a(0xcbf2_9ce4_8422_2325, name.bytes());
+    match run {
+        None => h,
+        Some(r) => fnv1a(h, r.to_be_bytes()),
+    }
+}
+
+/// The value of `TLSKIT_FUZZ_SEED`: absent is no run seed; anything that is not a `u64` (decimal, or hexadecimal
+/// after `0x`) stops the run, because a sweep that quietly fell back to the fixed seed would look like the rotating
+/// run it was asked to be.
+fn parse_run_seed(text: Option<&str>) -> Option<u64> {
+    let text = text?.trim();
+    let parsed = match text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+        Some(h) => u64::from_str_radix(h, 16),
+        None => text.parse(),
+    };
+    let Ok(value) = parsed else {
+        panic!("TLSKIT_FUZZ_SEED={text:?} is not a u64 (decimal, or hexadecimal after 0x)")
+    };
+    Some(value)
+}
+
+/// The run seed of this process (`TLSKIT_FUZZ_SEED`), if any.
+fn run_seed() -> Option<u64> {
+    parse_run_seed(std::env::var("TLSKIT_FUZZ_SEED").ok().as_deref())
+}
+
+/// How to make the same run again: the two variables as this run had them.
+fn replay_line(run: Option<u64>) -> String {
+    let seed = run.map_or_else(
+        || "TLSKIT_FUZZ_SEED unset (the fixed default run)".to_owned(),
+        |r| format!("TLSKIT_FUZZ_SEED={r}"),
+    );
+    let profile = if cfg!(debug_assertions) {
+        ""
+    } else {
+        " --release"
+    };
+    format!(
+        "replay: {seed}, TLSKIT_FUZZ_CASES={}, cargo test{profile} --test fuzz_sweep",
+        cases()
+    )
 }
 
 /// Mutated cases per seed message.
@@ -134,6 +185,8 @@ fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
 struct Ctx<'a> {
     target: &'a str,
     seed: u64,
+    /// The run seed (`TLSKIT_FUZZ_SEED`) the target seed was mixed from, named in every failure.
+    run: Option<u64>,
 }
 
 impl Ctx<'_> {
@@ -142,10 +195,11 @@ impl Ctx<'_> {
         let r = catch_unwind(AssertUnwindSafe(|| run(input)));
         if let Err(p) = r {
             panic!(
-                "FUZZ FAILURE {}: panic or failed assertion: {}\n  seed {:#x}, case {index}, kind {kind}\n  input ({} octets) {}",
+                "FUZZ FAILURE {}: panic or failed assertion: {}\n  seed {:#x}, case {index}, kind {kind}\n  {}\n  input ({} octets) {}",
                 self.target,
                 panic_text(&*p),
                 self.seed,
+                replay_line(self.run),
                 input.len(),
                 hex(input)
             );
@@ -153,9 +207,10 @@ impl Ctx<'_> {
         let took = started.elapsed();
         assert!(
             took < CALL_LIMIT,
-            "FUZZ FAILURE {}: call took {took:?} (limit {CALL_LIMIT:?})\n  seed {:#x}, case {index}, kind {kind}\n  input ({} octets) {}",
+            "FUZZ FAILURE {}: call took {took:?} (limit {CALL_LIMIT:?})\n  seed {:#x}, case {index}, kind {kind}\n  {}\n  input ({} octets) {}",
             self.target,
             self.seed,
+            replay_line(self.run),
             input.len(),
             hex(input)
         );
@@ -222,8 +277,13 @@ fn mutate_once(rng: &mut Xs, buf: &mut Vec<u8>) -> &'static str {
 /// `cases` mutations of 1 to 4 steps and `cases` random buffers; plus `cases` buffers of garbage behind a prefix of a
 /// seed.
 fn campaign(target: &str, seeds: &[Vec<u8>], cases: usize, run: &dyn Fn(&[u8])) {
-    let seed = name_seed(target);
-    let ctx = Ctx { target, seed };
+    let run_seed = run_seed();
+    let seed = target_seed(target, run_seed);
+    let ctx = Ctx {
+        target,
+        seed,
+        run: run_seed,
+    };
     let mut rng = Xs::new(seed);
     let mut index = 0usize;
     assert!(!seeds.is_empty(), "{target}: no seed message");
@@ -1373,5 +1433,80 @@ fn fuzz_tls13_client_server_flight() {
                 }
             },
         );
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The run seed (`TLSKIT_FUZZ_SEED`). The variable is never set here (that would need `unsafe`, and would race the
+// other tests of this binary): the functions that read it take its text as an argument.
+
+/// ROADMAP M8b: without a run seed every target keeps the seed it always had; a run seed changes every target's
+/// generator, two run seeds differ, a malformed one stops the run, and a failure names the run seed that replays it.
+#[test]
+fn a_run_seed_moves_every_target_and_a_failure_names_it() {
+    // The default run is the run of every earlier commit: the fold over the name alone. Pinned: the fold's start value
+    // for the empty name, and for "a" the value that fold gives (measured here, not taken from a document).
+    assert_eq!(target_seed("", None), 0xcbf2_9ce4_8422_2325);
+    assert_eq!(target_seed("a", None), 0xaf63_dc4c_8601_ec8c);
+
+    // The variable's text.
+    assert_eq!(parse_run_seed(None), None);
+    assert_eq!(parse_run_seed(Some("0")), Some(0));
+    assert_eq!(parse_run_seed(Some(" 1798243200\n")), Some(1_798_243_200));
+    assert_eq!(parse_run_seed(Some("0xffffffffffffffff")), Some(u64::MAX));
+    for bad in ["", "full", "-1", "0x", "18446744073709551616", "1 2"] {
+        let r = catch_unwind(|| parse_run_seed(Some(bad)));
+        let text = panic_text(&*r.expect_err("a malformed seed must stop the run"));
+        assert!(text.contains("TLSKIT_FUZZ_SEED"), "{bad:?}: {text}");
+    }
+
+    // Every target moves, including under run seed 0, and what it is fed moves with it.
+    let targets = ["wire::Reader/Writer", "dtls_frag", "sigverify::verify"];
+    for t in targets {
+        let fixed = target_seed(t, None);
+        let mut seen = vec![fixed];
+        for run in [0u64, 1, 2, 1 << 63, u64::MAX] {
+            let s = target_seed(t, Some(run));
+            assert!(!seen.contains(&s), "{t}: run seed {run} repeats a seed");
+            seen.push(s);
+            assert_eq!(
+                s,
+                target_seed(t, Some(run)),
+                "{t}: not a function of its inputs"
+            );
+            let (mut a, mut b) = (common::pattern(64), common::pattern(64));
+            let (mut ra, mut rb) = (Xs::new(fixed), Xs::new(s));
+            for _ in 0..8 {
+                mutate_once(&mut ra, &mut a);
+                mutate_once(&mut rb, &mut b);
+            }
+            assert_ne!(a, b, "{t}: run seed {run} made the default run's input");
+        }
+    }
+
+    // A failure says how to make the run again.
+    for (run, want) in [
+        (Some(1_798_243_200u64), "TLSKIT_FUZZ_SEED=1798243200,"),
+        (None, "TLSKIT_FUZZ_SEED unset"),
+    ] {
+        let ctx = Ctx {
+            target: "self-test",
+            seed: target_seed("self-test", run),
+            run,
+        };
+        let r = catch_unwind(AssertUnwindSafe(|| {
+            ctx.call(3, "bit flip", &[1, 2, 3], &|_| panic!("planted"));
+        }));
+        let text = panic_text(&*r.expect_err("the planted panic must fail the case"));
+        for part in [
+            "FUZZ FAILURE self-test",
+            "planted",
+            want,
+            "TLSKIT_FUZZ_CASES=",
+            "case 3",
+            "010203",
+        ] {
+            assert!(text.contains(part), "missing {part:?} in: {text}");
+        }
     }
 }
