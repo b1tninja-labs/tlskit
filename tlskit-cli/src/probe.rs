@@ -263,12 +263,10 @@ pub fn run(args: &Args) -> i32 {
     };
     let usage = |m: String| {
         out.error(&m);
-        out.event(&Json::obj(vec![
-            ("event", Json::str("result")),
-            ("outcome", Json::str("usage")),
-            ("exit_code", Json::UInt(2)),
-            ("error", Json::str(m.clone())),
-        ]));
+        out.event(&crate::common::result_json(
+            Some(&Failure::usage(m.clone())),
+            Vec::new(),
+        ));
         exit::USAGE
     };
     let reach = match Reach::from_args(args, &args.positionals[0]) {
@@ -295,12 +293,7 @@ pub fn run(args: &Args) -> i32 {
     // The first connection says whether the server is reachable at all and fixes the address of every attempt.
     let io_failure = |f: &Failure| {
         out.error(&f.message);
-        out.event(&Json::obj(vec![
-            ("event", Json::str("result")),
-            ("outcome", Json::str(f.kind)),
-            ("exit_code", Json::UInt(f.code as u64)),
-            ("error", Json::str(f.message.clone())),
-        ]));
+        out.event(&crate::common::result_json(Some(f), Vec::new()));
         f.code
     };
     let (addr, source) = match reach.open(timeout) {

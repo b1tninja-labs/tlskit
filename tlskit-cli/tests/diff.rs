@@ -1521,3 +1521,103 @@ fn concurrency_bounds_the_connections_in_flight() {
         "two at a time, and never more"
     );
 }
+
+// ---- the offer of `diff` is the offer of `cert HOST:PORT` ----
+
+#[test]
+fn a_baseline_cert_saved_matches_a_server_that_staples_because_diff_asks_as_cert_does() {
+    let staple = temp_path("staple.der");
+    std::fs::write(&staple, b"not a real OCSP response").unwrap();
+    let stapling = Listener::p256(&["--ocsp-file", &staple]);
+    let plain = Listener::p256(&[]);
+    // `cert HOST:PORT` asks for the staple by default, so the saved observation says `stapled`.
+    let saved = save_observation(&stapling.target(), &[]);
+    // `diff` asks too: the same server against its own saved observation shows no difference, and `ocsp` is among
+    // the compared fields with the value `stapled` on both sides.
+    let r = run(
+        &[
+            "diff",
+            "--against",
+            &saved,
+            &stapling.target(),
+            "--all",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
+    let lines = json_lines(&r.stdout);
+    let ocsp = events(&lines, "field")
+        .into_iter()
+        .find(|f| field(f, "field") == Some("ocsp"))
+        .expect("the ocsp field is compared");
+    assert_eq!(ocsp.get("differs"), Some(&J::Bool(false)));
+    let J::Arr(values) = ocsp.get("values").unwrap() else {
+        panic!("{ocsp:?}")
+    };
+    assert_eq!(field(&values[0], "value"), Some("stapled"));
+    // The observation of `diff` carries the detail of `cert`: it was asked for the staple and for the timestamps.
+    let o = events(&lines, "observation")[0];
+    let detail = o.get("detail").expect("detail");
+    for member in ["ocsp", "scts"] {
+        assert_eq!(
+            detail.get(member).and_then(|m| m.get("asked")),
+            Some(&J::Bool(true)),
+            "{member}"
+        );
+    }
+    // Two live servers, one stapling: the difference is seen without any flag.
+    let r = run(
+        &["diff", &stapling.target(), &plain.target(), "--json"],
+        None,
+    );
+    assert_eq!(r.code, 8, "{}{}", r.stdout, r.stderr);
+    let lines = json_lines(&r.stdout);
+    assert_eq!(strings(events(&lines, "result")[0], "differing"), ["ocsp"]);
+    // `--no-ocsp` and `--no-sct` decline, as on `cert`: nothing is asked, so nothing is stapled and the two agree.
+    let r = run(
+        &[
+            "diff",
+            &stapling.target(),
+            &plain.target(),
+            "--no-ocsp",
+            "--no-sct",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
+    let lines = json_lines(&r.stdout);
+    let detail = events(&lines, "observation")[0].get("detail").unwrap();
+    for member in ["ocsp", "scts"] {
+        assert_eq!(
+            detail.get(member).and_then(|m| m.get("asked")),
+            Some(&J::Bool(false)),
+            "{member}"
+        );
+    }
+    // And a baseline saved with the staple differs from a run that declines it, in that one field.
+    let r = run(
+        &[
+            "diff",
+            "--against",
+            &saved,
+            &stapling.target(),
+            "--no-ocsp",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(r.code, 8, "{}{}", r.stdout, r.stderr);
+    let lines = json_lines(&r.stdout);
+    assert_eq!(strings(events(&lines, "result")[0], "differing"), ["ocsp"]);
+    // The twins exclude each other, before any connection.
+    for (yes, no) in [("--ocsp", "--no-ocsp"), ("--sct", "--no-sct")] {
+        let r = run(
+            &["diff", &stapling.target(), &plain.target(), yes, no],
+            None,
+        );
+        assert_eq!(r.code, 2, "{}", r.stderr);
+        assert!(r.stderr.contains("exclude each other"), "{}", r.stderr);
+    }
+}

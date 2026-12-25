@@ -133,6 +133,15 @@ Also: the trait `tlskit_cli::connect::View` has two new required methods, `exter
   Exit 8 when a field differs, 7 when none does but a target could not be observed, 1 when the saved file is not one. Each
   target is observed with one handshake and nothing is trusted. New in the library: `tlskit_cli::diff`, `tlskit_cli::saved`
   (a bounded reader of the JSON the tool writes) and `out::exit::DIFFERENT`.
+* The command-line features work together. `tlskit diff` takes `--starttls` and `--proxy` (every target alike;
+  `--all-addresses` refuses `--proxy`) and makes the offer of `cert HOST:PORT`: the stapled OCSP response and the signed
+  certificate timestamps are asked for unless `--no-ocsp` or `--no-sct`, so an observation `cert --json` saved is a fair
+  baseline for `diff --against` (before, a stapling server differed from its own saved observation in `ocsp`). The result
+  line of every command now starts with the same five members, `event`, `outcome`, `exit_code`, `error`, `alert`: `probe`,
+  `inspect`, `listen`, `dtls listen`, the four lists and the usage error of the parser gained `alert`, and `inspect` says
+  `usage`, not `error`, for exit 2. `--sni` has one help text. `docs/cli.md` opens with the common tasks, and a test parses
+  every example of the reference and of `help` with the real parser. New in the library: `observe::looking`,
+  `observe::looking_flags`, `common::Failure::of_code`.
 * `--address IP[:PORT]`, `--ipv4` and `--ipv6` on every command that connects (`connect`, `cert`, `expiry`, `probe`,
   `dtls connect`): connect to that address, or only to that family, while the name stays for SNI and the report. The report
   and the JSON (`address`, `port`, `address_source`) say which address was used. A name's addresses are now tried in turn

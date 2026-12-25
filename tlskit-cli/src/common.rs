@@ -21,7 +21,7 @@ pub fn client_flags() -> Vec<Flag> {
         Flag {
             name: "sni",
             value: Some("NAME"),
-            help: "server name to send and to show (default: HOST, not sent for an IP literal)",
+            help: "server name to send (default: HOST, not sent for an IP literal)",
         },
         Flag {
             name: "alpn",
@@ -701,6 +701,23 @@ impl Failure {
         Self {
             code: exit::IO,
             kind: "io_error",
+            message: message.into(),
+            alert: None,
+        }
+    }
+
+    /// The failure of a command that has only an exit code and a message to give (`listen`, `dtls listen`,
+    /// `inspect`): the outcome is `usage` for exit 2, as in every command, and `error` for every other failure, the
+    /// word those commands have always used.
+    #[must_use]
+    pub fn of_code(code: i32, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            kind: if code == exit::USAGE {
+                "usage"
+            } else {
+                "error"
+            },
             message: message.into(),
             alert: None,
         }

@@ -419,12 +419,7 @@ pub fn run_listen(args: &Args) -> i32 {
         Ok(()) => exit::OK,
         Err((code, m)) => {
             out.error(&m);
-            out.event(&Json::obj(vec![
-                ("event", Json::str("result")),
-                ("outcome", Json::str("error")),
-                ("exit_code", Json::UInt(code as u64)),
-                ("error", Json::str(m)),
-            ]));
+            out.event(&result_json(Some(&Failure::of_code(code, m)), Vec::new()));
             code
         }
     }

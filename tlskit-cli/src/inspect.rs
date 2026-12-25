@@ -531,12 +531,10 @@ pub fn run(args: &Args) -> i32 {
         if json {
             println!(
                 "{}",
-                Json::obj(vec![
-                    ("event", Json::str("result")),
-                    ("outcome", Json::str("error")),
-                    ("exit_code", Json::UInt(code as u64)),
-                    ("error", Json::str(m.clone()))
-                ])
+                crate::common::result_json(
+                    Some(&crate::common::Failure::of_code(code, m.clone())),
+                    Vec::new()
+                )
                 .encode()
             );
         }

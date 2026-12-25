@@ -37,23 +37,12 @@ pub fn spec() -> Spec {
     flags.extend(reach_flags());
     flags.extend(crate::pretls::flags());
     flags.extend(client_flags());
-    flags.extend([
-        Flag {
-            name: "no-ocsp",
-            value: None,
-            help: "do not ask the server to staple an OCSP response (a server is asked by default; with --legacy-tls only when --ocsp is given)",
-        },
-        Flag {
-            name: "no-sct",
-            value: None,
-            help: "do not ask the server for Signed Certificate Timestamps in the handshake (a server is asked by default)",
-        },
-        Flag {
-            name: "ticket-wait",
-            value: Some("MS"),
-            help: "after a TLS 1.3 handshake, wait up to MS milliseconds for the session tickets the server sends (default 250; 0 does not wait)",
-        },
-    ]);
+    flags.extend(crate::observe::looking_flags());
+    flags.push(Flag {
+        name: "ticket-wait",
+        value: Some("MS"),
+        help: "after a TLS 1.3 handshake, wait up to MS milliseconds for the session tickets the server sends (default 250; 0 does not wait)",
+    });
     Spec {
         name: "cert",
         summary: "Show certificates: every certificate of a PEM or DER FILE (`-` is stdin), or the chain the server at HOST:PORT presents.\nSubject, issuer, validity, key, serial, names, SHA-256 fingerprints of the certificate and of its public key, and the --pin texts; for a server also the version, suite, group and signature scheme of the handshake.\nFor a server also the handshake detail: its extensions by name and code point, the stapled OCSP response (octets only: NOT decoded, NOT verified), signed certificate timestamps (decoded, NOT verified), a request for a client certificate, its supported_groups, a HelloRetryRequest, session ticket facts, and whether the chain is in issuing order by name. The server is asked for the staple and the timestamps unless --no-ocsp or --no-sct says otherwise.\nNOTHING IS TRUSTED OR VALIDATED: a server is only observed (one handshake, no application data, the handshake signature checked against the leaf key). `connect` is the command that decides trust.\nThe flags from --address on apply to HOST:PORT only.",
@@ -227,19 +216,12 @@ fn target_inner(
     extra: &mut Vec<(&'static str, Json)>,
 ) -> Result<(), Failure> {
     let reach = Reach::from_args(args, target).map_err(Failure::usage)?;
-    let mut settings =
-        widened(ClientSettings::from_args(args, &reach.target.host).map_err(Failure::usage)?);
-    for (yes, no) in [("ocsp", "no-ocsp"), ("sct", "no-sct")] {
-        if args.flag(yes) && args.flag(no) {
-            return Err(Failure::usage(format!(
-                "--{yes} and --{no} exclude each other"
-            )));
-        }
-    }
-    // Looking at a server asks for what there is to see. The staple is not asked of a legacy peer unless --ocsp says
-    // so: the TLS 1.0 and 1.1 engine does not read a CertificateStatus message.
-    settings.ocsp = args.flag("ocsp") || (!args.flag("no-ocsp") && settings.legacy_floor.is_none());
-    settings.sct = !args.flag("no-sct");
+    // Looking at a server asks for what there is to see (`observe::looking`).
+    let settings = crate::observe::looking(
+        args,
+        widened(ClientSettings::from_args(args, &reach.target.host).map_err(Failure::usage)?),
+    )
+    .map_err(Failure::usage)?;
     settings.config().map_err(Failure::usage)?;
     let timeout = Duration::from_secs(timeout_secs(args).map_err(Failure::usage)?);
     let ticket_wait = args

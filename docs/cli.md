@@ -24,6 +24,59 @@ per line and nothing else.
 | `tlskit suites`, `groups`, `sigalgs`, `versions` | what this build supports: code point, name, versions, whether it is in the default offer and why not (no network) |
 | `tlskit help [COMMAND]`, `--help`, `--version` | help; the version is the package version (no commit hash: that needs a build script) |
 
+## Common tasks
+
+Each task is one command. Nothing is piped in, nothing is prompted for, and the answer is on stdout. `cert`, `expiry`,
+`diff` and `probe` only look: they trust nothing, and say so.
+
+```text
+# Show a server's certificate: the chain, what was negotiated, the handshake detail
+tlskit cert example.org:443
+
+# Get one fingerprint and nothing else (any --show field works the same way)
+tlskit cert example.org:443 --show fingerprint
+tlskit cert example.org:443 --show spki-pin              # the text --pin takes
+
+# Check the expiry of many hosts (exit 6: something expires within the window; 7: a host could not be checked)
+tlskit expiry --targets-file hosts.txt --within 21d
+tlskit expiry a.example:443 b.example:8443 --json
+
+# See what a server supports, and what it chose for this client
+tlskit probe example.org:443
+tlskit cert example.org:443 --show version,suite,group,alpn,server-extensions
+
+# A mail server (or LDAP, XMPP, PostgreSQL, MySQL, FTP, NNTP, ManageSieve) via STARTTLS
+tlskit cert mail.example.org:25 --starttls smtp
+tlskit expiry imap.example.org:143 --starttls imap
+
+# Through a proxy
+tlskit cert example.org:443 --proxy http://proxy.example:3128
+tlskit cert example.org:443 --proxy socks5h://127.0.0.1:1080 --proxy-auth-file proxy.txt
+
+# Compare two servers, or every address of one name (exit 8: they differ)
+tlskit diff a.example:443 b.example:443
+tlskit diff www.example:443 --all-addresses
+
+# Notice a change: save what a server presents, compare later
+tlskit cert www.example:443 --json > saved.json
+tlskit diff --against saved.json www.example:443 --quiet
+
+# A root file: what is in it, and does every entry load
+tlskit roots ca-bundle.pem
+```
+
+**Verifying a server against a root file is not built.** `tlskit connect HOST:PORT --roots ca-bundle.pem` is refused with
+exit 2 before any connection is made, also beside `--pin`, `--starttls` and `--proxy`: chain validation waits for an owner
+decision ([Trust anchors](#trust-anchors-roots---roots---system-roots)). Until then the one trust decision is a pin:
+`tlskit cert example.org:443 --show spki-pin` prints it, and `tlskit connect example.org:443 --pin spki-sha256:<hex>` holds
+the server to it.
+
+These compose. `--starttls`, `--proxy`, `--address`, `--ipv4`, `--ipv6`, `--sni` and `--timeout` are the same flags on every
+command that connects over TCP (`connect`, `cert`, `expiry`, `diff`, `probe`); `--show` and `--save-chain` are on `cert` and
+`connect`; `--json` is on every command, and `--quiet` on every command that prints a report. So a mail server behind a proxy is
+`tlskit cert mail.example.org:25 --proxy http://proxy.example:3128 --starttls smtp`, and its expiry, its comparison with a
+second server and its saved chain are the same line with another first word.
+
 ## Exit codes
 
 | Code | `connect`, `dtls connect` | `listen`, `dtls listen` | `probe` | `inspect`, `cert` |
@@ -37,28 +90,31 @@ per line and nothing else.
 
 With `--json` the last line is `{"event":"result","outcome":...,"exit_code":N,...}`; `outcome` is one of `ok`,
 `alert_received`, `protocol_error`, `closed_during_handshake`, `usage`, `trust_failure`, `io_error`, `timeout`,
-`truncated_close`, and from the commands below `signature_failed`, `output_failed`, `expiring` and `unchecked`; with
-`--starttls` and `--proxy` also `starttls_refused` (exit 1) and `proxy_refused` (exit 4).
+`truncated_close`, and from the commands below `signature_failed`, `output_failed`, `expiring`, `unchecked`, `different`,
+`baseline_unreadable`, `no_handshake_succeeded` (`probe`) and the `roots_*` words of `roots`; with `--starttls` and `--proxy`
+also `starttls_refused` (exit 1) and `proxy_refused` (exit 4). `listen`, `dtls listen` and `inspect` say `error` for a
+failure that has no word of its own. **The result line of every command starts with the same five members**, `event`,
+`outcome`, `exit_code`, `error` and `alert` (the last two `null` when there is none), also for a usage error; what follows
+them is the command's own. A command that reports several targets (`expiry`, `diff`) puts a target's failure in the
+target's own line, as `error` and `error_kind` (the `outcome` word that `cert` would have ended with).
 
-| Code | `cert HOST:PORT` | `expiry` | `suites`, `groups`, `sigalgs`, `versions` |
-|---|---|---|---|
-| 0 | the server was observed, whatever it presented | every certificate of every target is valid for longer than `--within` | ok |
-| 1 | the handshake failed, or its signature does not verify under the leaf key (`signature_failed`), or a `--show` value does not exist or `--save-chain` could not write (`output_failed`) | | |
-| 2 | usage | usage (found before any connection is made) | usage |
-| 4 | the server could not be reached, or timed out | | |
-| 6 | | some certificate has expired, expires within `--within`, or is not valid yet | |
-| 7 | | none of that, but some target could not be checked: not reached, handshake failed, a certificate that cannot be read | |
+| Code | `cert HOST:PORT` | `expiry` | `diff` | `roots` | `suites`, `groups`, `sigalgs`, `versions` |
+|---|---|---|---|---|---|
+| 0 | the server was observed, whatever it presented | every certificate of every target is valid for longer than `--within` | every target was observed and no compared field differs | every source loaded and every entry is a certificate | ok |
+| 1 | the handshake failed (also: the upgrade of `--starttls` was refused), or its signature does not verify under the leaf key (`signature_failed`), or a `--show` value does not exist or `--save-chain` could not write (`output_failed`) | | the file of `--against` is not a saved observation or chain | a source is empty, too large or holds something that is not a certificate | |
+| 2 | usage | usage (found before any connection is made) | usage (found before the file is opened or any connection made) | usage; `--system-roots` where no location is documented | usage |
+| 4 | the server could not be reached, or timed out, or the proxy refused | | the file of `--against` could not be read; the name of `--all-addresses` does not resolve | a source does not exist or cannot be read | |
+| 6 | | some certificate has expired, expires within `--within`, or is not valid yet | | | |
+| 7 | | none of that, but some target could not be checked: not reached, handshake failed, a certificate that cannot be read | no compared field differs, but some target could not be observed | | |
+| 8 | | | some compared field differs | | |
 
-`roots` exits 0 when every source loaded and every entry is a certificate, 1 when a source is empty, too large or holds
-something else, 2 for usage (and for `--system-roots` on a platform without a documented location), 4 when a source does not
-exist or cannot be read; its `outcome` words are in the section on trust anchors below.
-
-`cert` has no exit 3: it makes no trust decision, so it cannot fail one. `expiry` reports a target's own failure in its row
-and never exits 1 or 4 for it; 6 wins over 7, because an expiring certificate is a definite answer.
+`cert` has no exit 3: it makes no trust decision, so it cannot fail one. `expiry` and `diff` report a target's own failure in
+its row and never exit 1 or 4 for it; 6 wins over 7 and 8 wins over 7, because an expiring certificate and a difference are
+definite answers. The `outcome` words of `roots` are in the section on trust anchors below.
 
 ## Reaching the server: `--address`, `--ipv4`, `--ipv6`
 
-Every command that connects (`connect`, `cert`, `expiry`, `probe`, `dtls connect`) takes the same three flags.
+Every command that connects (`connect`, `cert`, `expiry`, `diff`, `probe`, `dtls connect`) takes the same three flags.
 
 ```text
 tlskit connect example.org:443 --pin spki-sha256:<hex> --address 192.0.2.7
@@ -82,9 +138,10 @@ exchanges that ran on the connection before the handshake (`proxy`, `starttls`; 
 
 ## Before the handshake: `--starttls`, `--proxy`
 
-`connect`, `cert`, `expiry` and `probe` take them; `dtls connect` does not (there is no stream to upgrade or to tunnel).
-Both run on the connection after TCP and before the first octet of the handshake, inside the one `--timeout`. With both, the
-tunnel comes first and the upgrade runs through it.
+`connect`, `cert`, `expiry`, `diff` and `probe` take them; `dtls connect` does not (there is no stream to upgrade or to
+tunnel). Both run on the connection after TCP and before the first octet of the handshake, inside the one `--timeout`. With
+both, the tunnel comes first and the upgrade runs through it. `expiry` and `diff` apply them to every target alike, and
+`probe` to every attempt.
 
 ```text
 tlskit cert mail.example.org:25 --starttls smtp
@@ -92,7 +149,15 @@ tlskit connect imap.example.org:143 --starttls imap --pin spki-sha256:<hex>
 tlskit expiry db.example.org:5432 --starttls postgres
 tlskit cert example.org:443 --proxy http://proxy.corp.example:3128 --proxy-auth-file proxy.txt
 tlskit cert mail.example.org:25 --proxy socks5h://127.0.0.1:9050 --starttls smtp
+tlskit diff mx1.example.org:25 mx2.example.org:25 --starttls smtp
+tlskit connect mail.example.org:587 --starttls smtp --pin spki-sha256:<hex> --show version,suite
 ```
+
+Everything after the handshake is as without them: the report and the JSON of `cert` carry the same handshake detail, `--show`
+prints the same values, `--save-chain` writes the same file, `--pin` decides as before. `cert` and `connect` print what the
+step learned (the `starttls` and `proxy` lines, the `pre_tls` events); `expiry` and `diff` print no such line, and a refusal
+there is the target's `unchecked` row with `error_kind` `starttls_refused` or `proxy_refused`. `--roots` beside them is
+refused as everywhere (exit 2, nothing connected).
 
 ### `--starttls PROTOCOL`
 
@@ -152,6 +217,9 @@ tlskit cert mail.example.org:25 --proxy socks5h://127.0.0.1:9050 --starttls smtp
 * A proxy that refuses is exit 4, `proxy_refused`, with its status line or its SOCKS reply in words (the server was not
   reached); `407` says to give `--proxy-auth-file`. An answer that is not the protocol is exit 1, `protocol_error`. The
   bounds of the previous section hold: at most 128 header lines, four interim (`1xx`) answers, 4096 octets a line.
+* `diff --all-addresses` refuses `--proxy` (exit 2): the addresses are found by this machine's resolver, and through a proxy
+  the connection goes to the proxy. Name the addresses as targets instead and send the name with `--sni`:
+  `tlskit diff 192.0.2.1:443 192.0.2.2:443 --sni www.example --proxy http://proxy.example:3128`.
 * Not built: a proxy over TLS (`https://`), which is refused by name; any authentication other than Basic and SOCKS5
   username/password; SOCKS4.
 
@@ -176,7 +244,7 @@ presented. A leaf whose key the tool cannot read is reported as `NOT verified`, 
 The report goes to **stdout** (as for a file: the report is what you asked for): the address, the `NOT TRUSTED` line,
 `version`, `suite`, `group`, `signature`, `alpn`, `sni`, then every certificate with subject, issuer, validity, key, signature
 algorithm, serial, names, the SHA-256 fingerprints of the certificate and of its public key, and the two `--pin` texts.
-`--json` writes `connected`, `observation` and `result`; `observation` has `trust: "none"`, the fields of the `handshake`
+`--json` writes `connected`, a `pre_tls` event per step of `--proxy` and `--starttls`, `observation` and `result`; `observation` has `trust: "none"`, the fields of the `handshake`
 event of `connect` (`version`, `suite`, `suite_id`, `group`, `group_id`, `signature_scheme`, `signature`, `alpn`, `sni`,
 `ocsp`, `connect_ms`, `handshake_ms`) and the `chain`, whose entries now also carry `not_before_unix` and `not_after_unix`,
 and the two members `detail` and `tickets` described under [The handshake detail](#the-handshake-detail).
@@ -332,8 +400,9 @@ b.example:8443    expiring       2027-01-02T00:00:00Z       7  [0] 2027-01-02T00
 c.example:443     unchecked      cannot connect to 192.0.2.11:443: ...
 ```
 
-Each target is observed as `cert HOST:PORT` observes it: one handshake, no application data, **nothing trusted or
-validated**. The dates are read as they stand in the certificates and compared with this machine's clock; this is arithmetic
+Each target is observed with one handshake, as `cert HOST:PORT` does it (no application data, **nothing trusted or
+validated**), but without the two questions `cert` adds: the staple and the timestamps are asked for only with `--ocsp` and
+`--sct`. The dates are read as they stand in the certificates and compared with this machine's clock; this is arithmetic
 for a reminder, not certificate validation.
 
 * `--within DURATION`: a whole number and a unit, `s`, `m`, `h`, `d` or `w` (`90s`, `30m`, `12h`, `30d`, `4w`); default `30d`,
@@ -365,6 +434,7 @@ tlskit diff a.example:443 b.example:443                      # two or more serve
 tlskit diff www.example:443 --all-addresses                  # every address of one name, IPv4 and IPv6
 tlskit diff 192.0.2.1:443 192.0.2.2:443 --sni www.example    # two nodes by address, one name sent to both
 tlskit diff --against saved.json www.example:443             # a server against what was saved earlier
+tlskit diff mx1.example:25 mx2.example:25 --starttls smtp    # two mail servers, each upgraded first
 ```
 
 ```text
@@ -382,8 +452,9 @@ cert[0].not-after    2027-03-01T12:00:00Z                                       
 2 of 16 compared field(s) differ (--all shows the equal ones too)
 ```
 
-Each target is observed as `cert HOST:PORT` observes it: one handshake, no application data, **nothing trusted or
-validated**. Equal means the servers present the same; it does not mean that either is the right server. The table shows
+Each target is observed as `cert HOST:PORT` observes it: one handshake with the same offer (the staple and the timestamps
+are asked for; `--no-ocsp` and `--no-sct` decline, as there), no application data, **nothing trusted or validated**. That
+the offer is the same is what makes a file `cert --json` wrote a fair baseline for `--against`. Equal means the servers present the same; it does not mean that either is the right server. The table shows
 only the fields on which the sides differ, each distinct value on a line of its own with the targets that presented it (the
 value of the first side first). `--all` shows the equal fields too, with `all` under `TARGETS`.
 
@@ -393,15 +464,16 @@ value of the first side first). `--all` shows the equal fields too, with `all` u
 |---|---|
 | `version`, `suite`, `group`, `sigalg` | the negotiated protocol version, cipher suite, key exchange group and the scheme of the handshake signature |
 | `alpn` | the ALPN protocol the server chose (`-`: none) |
-| `ocsp` | `stapled` when the server stapled an OCSP response (only a run with `--ocsp` asks for one); the response is not read |
+| `ocsp` | `stapled` when the server stapled an OCSP response (it is asked for one unless `--no-ocsp`); the response is not read or compared, only whether there is one |
 | `chain-length` | the number of certificates presented |
 | `cert[N].fingerprint`, `cert[N].spki-fingerprint` | SHA-256 of certificate N (0 is the leaf) and of its public key, lower-case hex |
 | `cert[N].subject`, `.issuer`, `.serial`, `.not-before`, `.not-after`, `.key`, `.sans` | as `cert` prints them; `.sans` is the names joined with `, ` |
 
 A value of `-` is "none" (no ALPN, no names, a certificate that could not be read); `(no certificate)` is a field of a
 certificate that a shorter chain does not have. What is **not** compared: the address, the name sent in `server_name`, the
-timings and the size of a stapled response. The hello flags (`--alpn`, `--max-version`, `--groups`, `--ocsp`, ...) shape
-every handshake of the run alike.
+timings, the size of a stapled response, and the handshake detail and tickets (the `detail` and `tickets` members are in
+each `observation` of `--json`, uncompared; `diff` does not wait for tickets). The hello flags (`--alpn`, `--max-version`,
+`--groups`, `--no-ocsp`, ...) and `--starttls` and `--proxy` shape every observation of the run alike.
 
 * `--all-addresses` takes exactly one `HOST:PORT`, resolves the name and observes every address it has (IPv4 and IPv6;
   `--ipv4` or `--ipv6` restricts), each with HOST in `server_name`. The targets of the table are then the addresses. A name
@@ -521,7 +593,8 @@ server sent none. Nothing is checked against it: this tool has no OCSP parser, s
 `--sct` sends `signed_certificate_timestamp` (RFC 6962 section 3.3.1) so that a server may send timestamps in the handshake;
 they are decoded and shown in the handshake detail, never verified. A hello whose ceiling is TLS 1.1 or lower carries neither.
 
-**Trust.** No trust store exists yet: the default is to refuse (exit 3) and print the chain and the `--pin` lines that would
+**Trust.** No chain is validated yet (`--roots` and `--system-roots` are refused, exit 2: see
+[Trust anchors](#trust-anchors-roots---roots---system-roots)): the default is to refuse (exit 3) and print the chain and the `--pin` lines that would
 admit it. `--pin sha256:<hex>` (the leaf certificate) or `--pin spki-sha256:<hex>` (its public key), comma separated;
 `--insecure` accepts any chain, always with a warning (also under `--quiet` and as a `warning` event in `--json`). Whatever
 the mode, the handshake signature is verified under the leaf key. Names, validity and revocation are not checked anywhere.
@@ -721,8 +794,12 @@ suites and groups. Externally provisioned PSKs are library-only.
   hybrid ML-KEM groups (0x11ec) and the ML-DSA schemes have no RFC in the corpus and stay `unknown_*`.
 * `--version` prints the package version only (a commit hash would need a build script).
 * No `tlskit connect` reuse of one connection for several requests, no HTTP layer, no client-side `--cert` for DTLS.
-* Between the TCP connection and the handshake nothing is spoken yet: no upgrade command of a mail or directory protocol and
-  no proxy tunnel. The place for both exists (`tlskit-cli/src/reach.rs`, the pre-TLS step) and is empty.
+* `--starttls` and `--proxy`: no proxy over TLS (`https://`), no proxy authentication but Basic and SOCKS5
+  username/password, no SOCKS4, no proxy from the environment; IMAP and ManageSieve literals in the upgrade replies are
+  refused. **No real server of the twelve protocols and no real proxy was contacted**: the peers of the tests are fakes
+  written from the same specifications as the client (`docs/notes/cli-starttls-proxy.md`).
+* One flag has two shapes: `--legacy-tls 1.0|1.1` on `connect`, `cert`, `expiry` and `diff` (the floor), and the switch
+  `--legacy-tls` on `probe` (try both). `expiry` and `diff` print no line for what `--starttls` or `--proxy` learned.
 * `diff` compares what one resolver answer and one handshake per address show: it does not ask every name server, does not
   repeat a handshake to find a node behind one address, and has no flag to leave single fields out (only `--chain-only`).
 * `expiry` reads this machine's clock and has no flag to evaluate at another time; `cert FILE --json` is still one object

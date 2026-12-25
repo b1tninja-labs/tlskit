@@ -467,6 +467,7 @@ fn print(args: &Args, event: &str, third: &str, items: &[Item]) -> i32 {
                 ("outcome", Json::str("ok")),
                 ("exit_code", Json::UInt(0)),
                 ("error", Json::Null),
+                ("alert", Json::Null),
                 ("count", Json::UInt(items.len() as u64)),
             ])
             .encode()

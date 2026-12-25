@@ -313,6 +313,59 @@ the chain by name. `cert HOST:PORT` asks for the staple and the timestamps by de
 accessors that were added and the mutation table are in `docs/notes/cli-handshake-detail.md`; the code is `src/detail.rs` and
 `src/sct.rs`, the tests `tests/detail.rs` (10, and 2 ignored stubs of open rows).
 
+## Branch `cli-features` (2026-12-25): the features together
+
+The branches `cli-starttls-proxy`, `cli-handshake-detail`, `cli-diff` and `cli-trust-roots` were built side by side on
+`cli-foundation` and merged in that order. This section is what the merge added so that they are one tool.
+
+**What had to change.**
+
+* `diff` had no `--starttls` and no `--proxy`: the flags are in its table now, and `Reach::from_args` applies them, as for
+  every other command. `--all-addresses` refuses `--proxy` (exit 2): the address it puts on the reach is the address the TCP
+  connection goes to, which under a proxy is the proxy's.
+* `diff` and `cert HOST:PORT` did not make the same offer. `cert` (after `cli-handshake-detail`) asks for the stapled OCSP
+  response and for timestamps by default; `diff` did not. A server that staples therefore differed, in `ocsp`, from the
+  observation `cert --json` had saved of it, which is the documented way to make a baseline. The offer is now one function,
+  `observe::looking`, with the flags `--no-ocsp` and `--no-sct` (`observe::looking_flags`) on both commands. `expiry` is
+  left as it was: it shows neither, so it asks for neither unless told.
+* The result line. `probe`, `inspect`, `listen`, `dtls listen`, the four lists and the usage error of the parser wrote a
+  line of their own make, without `alert`; `inspect` said `error` for a usage error. All go through
+  `common::result_json` now. `listen`, `dtls listen` and `inspect` keep the word `error` for their other failures
+  (`tests/audit.rs` pins it for a port in use).
+* `--sni` had two help texts (`probe` and the rest); it has one.
+* `docs/cli.md` opens with the common tasks, has one exit-code table that includes `diff` and `roots`, and no longer says
+  that nothing is spoken before the handshake.
+
+**What did not have to change**, and is now tested: `cert`, `expiry` and `probe` through a tunnel and an upgrade; the
+handshake detail, `--show` and `--save-chain` after a pre-TLS step; `tlskit roots` and `diff --against` reading a chain
+saved that way; `connect --roots` refused before the proxy is connected.
+
+**Tests.** `tests/compose.rs` (7: flags, fields, result lines, the examples of the reference and of `help` parsed by the
+real parser, the common tasks), four tests at the end of `tests/pretls.rs` (they need its fakes) and one at the end of
+`tests/diff.rs` (a listener with `--ocsp-file`). The peers are `tlskit listen` and the fakes of `tests/pretls.rs`; **no
+third-party server or proxy was used or is claimed.**
+
+**Mutations** (2026-12-25, one at a time, each restored, all caught):
+
+| Mutation | Caught by |
+|---|---|
+| `diff` does not take the offer of `cert`; `looking` ignores `--no-ocsp`; does not ask for timestamps; takes `--ocsp` with `--no-ocsp` | `diff::a_baseline_cert_saved_matches_a_server_that_staples_because_diff_asks_as_cert_does` |
+| `diff --all-addresses` takes `--proxy` | `pretls::diff_of_every_address_takes_the_upgrade_and_refuses_a_proxy` |
+| `diff` has no `--starttls` and `--proxy` | `pretls::diff_compares_servers_through_the_upgrade_and_the_tunnel`; `compose::every_command_that_connects_takes_the_same_reach_and_pre_tls_flags` |
+| `connect` ignores `--roots`; `--insecure` excuses `--roots` | `pretls::roots_beside_a_tunnel_and_an_upgrade_are_refused_before_any_connection` |
+| the usage line of the parser, the failure line of `probe`, the line of the lists without `alert`; `inspect` says `error` for a usage error | `compose::the_result_line_starts_with_the_same_members_in_every_command` |
+| `probe` words `--sni` its own way; `--ipv4` of `expiry` takes a value | `compose::a_flag_means_the_same_in_every_command_that_has_it` |
+| `diff` compares a field `--show` does not have | `compose::the_fields_diff_compares_are_fields_show_prints` |
+| a `help` example the parser refuses; a reference example the parser refuses | `compose::every_example_of_the_reference_and_of_help_is_a_command_line_the_parser_takes` |
+| the common tasks lose the proxy example; are not the first section | `compose::the_reference_opens_with_the_common_tasks_and_each_is_one_command` |
+| `cert` drops the detail when a step ran before the handshake | `pretls::cert_through_an_upgrade_gives_the_detail_one_value_and_a_chain_that_roots_and_diff_read` |
+
+**Left as they are, for the owner.** `--legacy-tls` takes a version on `connect`, `cert`, `expiry` and `diff` and is a
+switch on `probe` (the test lists it as the one flag with two shapes). `cert` and `connect` still print the foundation's
+`ocsp [0] N octets` line beside the `OCSP staple` line of the detail block. `expiry` and `diff` print no line and no event
+for what `--starttls` or `--proxy` learned. `cert FILE --json` still has no result line. The exit of `listen`, `dtls listen`
+and `inspect` for a failure that is not usage is still the word `error`, where the other commands say `io_error`.
+
 ## Core changes (the core stays unchanged except for these accessors; the second facade pass added more, see `tls-facade2.md`)
 
 | Change | Why |

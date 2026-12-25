@@ -1,5 +1,5 @@
 //! Looking at a server without deciding anything about it: one handshake, the chain and the negotiated parameters
-//! recorded, the connection closed. `cert HOST:PORT` and `expiry` are built on [`observe`].
+//! recorded, the connection closed. `cert HOST:PORT`, `expiry` and `diff` are built on [`observe`].
 //!
 //! Nothing here is a trust decision. The chain is not validated, no name is compared and nothing is pinned, so the
 //! result says what a server presented and never that it is the right server. For that reason this module has no way
@@ -17,6 +17,7 @@ use tlskit_io::clock::MonotonicClock;
 use tlskit_io::random;
 use tlskit_io::tcp::TcpDriver;
 
+use crate::args::{Args, Flag};
 use crate::common::{ClientSettings, Failure, chain_json, classify};
 use crate::detail::{self, Detail};
 use crate::json::Json;
@@ -177,6 +178,45 @@ pub fn widened(mut settings: ClientSettings) -> ClientSettings {
         settings.sigalgs = list;
     }
     settings
+}
+
+/// The flags by which a command that only looks (`cert HOST:PORT`, `diff`) declines what it asks a server for by
+/// default.
+#[must_use]
+pub fn looking_flags() -> Vec<Flag> {
+    vec![
+        Flag {
+            name: "no-ocsp",
+            value: None,
+            help: "do not ask the server to staple an OCSP response (a server is asked by default; with --legacy-tls only when --ocsp is given)",
+        },
+        Flag {
+            name: "no-sct",
+            value: None,
+            help: "do not ask the server for Signed Certificate Timestamps in the handshake (a server is asked by default)",
+        },
+    ]
+}
+
+/// The offer of a command that only looks: the stapled OCSP response and the signed certificate timestamps are asked
+/// for unless `--no-ocsp` or `--no-sct` says otherwise. `cert HOST:PORT` and `diff` share this, so that an observation
+/// `cert --json` saved and the one `diff --against` makes are of the same hello.
+///
+/// The staple is not asked of a legacy peer unless `--ocsp` says so: the TLS 1.0 and 1.1 engine does not read a
+/// `CertificateStatus` message.
+///
+/// # Errors
+///
+/// `--ocsp` with `--no-ocsp`, or `--sct` with `--no-sct`.
+pub fn looking(args: &Args, mut settings: ClientSettings) -> Result<ClientSettings, String> {
+    for (yes, no) in [("ocsp", "no-ocsp"), ("sct", "no-sct")] {
+        if args.flag(yes) && args.flag(no) {
+            return Err(format!("--{yes} and --{no} exclude each other"));
+        }
+    }
+    settings.ocsp = args.flag("ocsp") || (!args.flag("no-ocsp") && settings.legacy_floor.is_none());
+    settings.sct = !args.flag("no-sct");
+    Ok(settings)
 }
 
 /// Connects, runs one handshake and closes. No application data is sent or read.

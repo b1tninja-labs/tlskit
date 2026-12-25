@@ -2407,3 +2407,382 @@ fn the_values_of_the_flags_parse_as_documented() {
     assert!(!format!("{p:?}").contains("SECRETWORD"));
     let _ = std::fs::remove_file(path);
 }
+
+// ---- with the other commands: diff, the handshake detail, one value, a saved chain, roots ----
+
+fn result_of(lines: &[J]) -> &J {
+    event(lines, "result", None)
+}
+
+fn events_named<'a>(lines: &'a [J], name: &str) -> Vec<&'a J> {
+    lines
+        .iter()
+        .filter(|l| l.get("event").and_then(J::str) == Some(name))
+        .collect()
+}
+
+#[test]
+fn diff_compares_servers_through_the_upgrade_and_the_tunnel() {
+    let p256 = Listener::p256(&[]);
+    let p384 = Listener::with("p384", &[]);
+    // Two mail servers with different certificates, each behind STARTTLS.
+    let a = front(Protocol::Smtp, Mode::Good, p256.addr);
+    let b = front(Protocol::Smtp, Mode::Good, p384.addr);
+    let r = run(
+        &[
+            "diff",
+            &a.target(),
+            &b.target(),
+            "--starttls",
+            "smtp",
+            "--json",
+            "--timeout",
+            HANG_SECS,
+        ],
+        None,
+    );
+    assert_eq!(r.code, 8, "{}{}", r.stdout, r.stderr);
+    let lines = json_lines(&r.stdout);
+    assert_eq!(events_named(&lines, "observation").len(), 2);
+    assert!(
+        strings(result_of(&lines), "differing").contains(&"cert[0].fingerprint".to_owned()),
+        "{}",
+        r.stdout
+    );
+    assert_eq!(a.log(), ["EHLO [127.0.0.1]", "STARTTLS"]);
+    assert_eq!(b.log(), ["EHLO [127.0.0.1]", "STARTTLS"]);
+
+    // The same server twice, by a name only the proxy can reach, the upgrade inside the tunnel: no difference.
+    let mail = front(Protocol::Smtp, Mode::Good, p256.addr);
+    let proxy = http_proxy(Answer::Tunnel(OK_200), mail.addr);
+    let url = format!("http://{}", proxy.target());
+    let r = run(
+        &[
+            "diff",
+            "mx1.invalid:25",
+            "mx2.invalid:25",
+            "--proxy",
+            &url,
+            "--starttls",
+            "smtp",
+            "--concurrency",
+            "1",
+            "--json",
+            "--timeout",
+            HANG_SECS,
+        ],
+        None,
+    );
+    assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
+    let lines = json_lines(&r.stdout);
+    assert_eq!(text(result_of(&lines), "outcome"), "ok");
+    let connects: Vec<String> = proxy
+        .log()
+        .into_iter()
+        .filter(|l| l.starts_with("CONNECT "))
+        .collect();
+    assert_eq!(
+        connects,
+        [
+            "CONNECT mx1.invalid:25 HTTP/1.1",
+            "CONNECT mx2.invalid:25 HTTP/1.1"
+        ],
+        "each target has a tunnel of its own, under its own name"
+    );
+    assert_eq!(
+        mail.log().iter().filter(|l| *l == "STARTTLS").count(),
+        2,
+        "each observation was upgraded inside its tunnel"
+    );
+
+    // A server that does not offer the upgrade is a target that could not be observed, with the reason; the other
+    // side alone is nothing to compare, so the run is 7 and never 0.
+    let pop_good = front(Protocol::Pop3, Mode::Good, p256.addr);
+    let pop_bad = front(Protocol::Pop3, Mode::NoOffer, p256.addr);
+    let r = run(
+        &[
+            "diff",
+            &pop_good.target(),
+            &pop_bad.target(),
+            "--starttls",
+            "pop3",
+            "--json",
+            "--timeout",
+            HANG_SECS,
+        ],
+        None,
+    );
+    assert_eq!(r.code, 7, "{}{}", r.stdout, r.stderr);
+    let lines = json_lines(&r.stdout);
+    let unchecked = events_named(&lines, "unchecked");
+    assert_eq!(unchecked.len(), 1);
+    assert_eq!(text(unchecked[0], "target"), pop_bad.target());
+    assert_eq!(text(unchecked[0], "error_kind"), "starttls_refused");
+    assert!(
+        !pop_bad.log().iter().any(|l| l == "STLS"),
+        "the command is not sent to a server that does not offer it: {:?}",
+        pop_bad.log()
+    );
+
+    // A baseline saved through the upgrade, compared with the server through the upgrade.
+    let imap = front(Protocol::Imap, Mode::Good, p256.addr);
+    let (r, _) = observe(&imap.target(), &["--starttls", "imap"]);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let saved = temp_file("saved.json", r.stdout.as_bytes());
+    let r = run(
+        &[
+            "diff",
+            "--against",
+            &saved,
+            &imap.target(),
+            "--starttls",
+            "imap",
+            "--timeout",
+            HANG_SECS,
+        ],
+        None,
+    );
+    assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
+    assert!(r.stdout.contains("no difference"), "{}", r.stdout);
+    // Without the upgrade the same target is not a TLS server at all: unchecked, and the run says so.
+    let r = run(
+        &[
+            "diff",
+            "--against",
+            &saved,
+            &imap.target(),
+            "--timeout",
+            "3",
+        ],
+        None,
+    );
+    assert_eq!(r.code, 7, "{}{}", r.stdout, r.stderr);
+}
+
+#[test]
+fn diff_of_every_address_takes_the_upgrade_and_refuses_a_proxy() {
+    let tls = Listener::p256(&[]);
+    let smtp = front(Protocol::Smtp, Mode::Good, tls.addr);
+    // Every address of a literal is the literal: one observation, through the upgrade.
+    let r = run(
+        &[
+            "diff",
+            &smtp.target(),
+            "--all-addresses",
+            "--starttls",
+            "smtp",
+            "--json",
+            "--timeout",
+            HANG_SECS,
+        ],
+        None,
+    );
+    assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
+    let lines = json_lines(&r.stdout);
+    assert_eq!(events_named(&lines, "observation").len(), 1);
+    assert_eq!(smtp.log(), ["EHLO [127.0.0.1]", "STARTTLS"]);
+
+    // Through a proxy the addresses this machine finds would never be dialled: refused, and nothing is connected.
+    let proxy = http_proxy(Answer::Tunnel(OK_200), smtp.addr);
+    let before = smtp.connections.load(Ordering::SeqCst);
+    let url = format!("http://{}", proxy.target());
+    for extra in [&[][..], &["--starttls", "smtp"][..]] {
+        let mut args = vec!["diff", "localhost:25", "--all-addresses", "--proxy", &url];
+        args.extend_from_slice(extra);
+        args.push("--json");
+        let r = run(&args, None);
+        assert_eq!(r.code, 2, "{}{}", r.stdout, r.stderr);
+        let lines = json_lines(&r.stdout);
+        assert_eq!(text(result_of(&lines), "outcome"), "usage");
+        let said = text(result_of(&lines), "error");
+        assert!(
+            said.contains("--all-addresses and --proxy exclude each other")
+                && said.contains("--sni localhost"),
+            "{said}"
+        );
+    }
+    assert_eq!(proxy.connections.load(Ordering::SeqCst), 0);
+    assert_eq!(smtp.connections.load(Ordering::SeqCst), before);
+}
+
+#[test]
+fn cert_through_an_upgrade_gives_the_detail_one_value_and_a_chain_that_roots_and_diff_read() {
+    let tls = Listener::p256(&[]);
+    let smtp = front(Protocol::Smtp, Mode::Good, tls.addr);
+    let proxy = http_proxy(Answer::Tunnel(OK_200), smtp.addr);
+    let url = format!("http://{}", proxy.target());
+
+    // The report: the tunnel, the upgrade and the handshake detail, in that order, in one command.
+    let r = run(
+        &[
+            "cert",
+            "mail.invalid:25",
+            "--proxy",
+            &url,
+            "--starttls",
+            "smtp",
+            "--timeout",
+            HANG_SECS,
+        ],
+        None,
+    );
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let at = |needle: &str| {
+        r.stdout
+            .find(needle)
+            .unwrap_or_else(|| panic!("no `{needle}` in {}", r.stdout))
+    };
+    assert!(at("  proxy ") < at("  starttls "));
+    assert!(at("  starttls ") < at("handshake detail (as received"));
+    assert!(at("handshake detail (as received") < at("certificate chain, 1 certificate(s)"));
+    assert!(r.stdout.contains("  session tickets "), "{}", r.stdout);
+
+    // The JSON: the pre-TLS events, then one observation with the detail inside it.
+    let (r, lines) = observe("mail.invalid:25", &["--proxy", &url, "--starttls", "smtp"]);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let names: Vec<&str> = lines.iter().map(|l| text(l, "event")).collect();
+    assert_eq!(
+        names,
+        ["connected", "pre_tls", "pre_tls", "observation", "result"]
+    );
+    let o = event(&lines, "observation", None);
+    assert!(matches!(o.get("detail"), Some(J::Obj(_))), "{o:?}");
+    assert!(matches!(o.get("tickets"), Some(J::Obj(_))), "{o:?}");
+
+    // One value: nothing but the fingerprint on stdout, whatever ran before the handshake.
+    let r = run(
+        &[
+            "cert",
+            "mail.invalid:25",
+            "--proxy",
+            &url,
+            "--starttls",
+            "smtp",
+            "--show",
+            "fingerprint,server-extensions",
+            "--timeout",
+            HANG_SECS,
+        ],
+        None,
+    );
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert_eq!(
+        r.stdout.lines().collect::<Vec<_>>(),
+        [
+            P256_SHA256,
+            "key_share(51),supported_versions(43),server_name(0)"
+        ]
+    );
+
+    // The chain saved through the upgrade is a file `roots` loads and `diff --against` compares with.
+    let chain = temp_file("chain.pem", b"");
+    let r = run(
+        &[
+            "cert",
+            &smtp.target(),
+            "--starttls",
+            "smtp",
+            "--save-chain",
+            &chain,
+            "--quiet",
+            "--timeout",
+            HANG_SECS,
+        ],
+        None,
+    );
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let r = run(&["roots", &chain, "--json"], None);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let lines = json_lines(&r.stdout);
+    let listed = event(&lines, "roots", None);
+    assert_eq!(listed.get("count").and_then(J::num), Some(1.0));
+    assert_eq!(listed.get("validated"), Some(&J::Bool(false)));
+    let r = run(
+        &[
+            "diff",
+            "--against",
+            &chain,
+            &smtp.target(),
+            "--starttls",
+            "smtp",
+            "--json",
+            "--timeout",
+            HANG_SECS,
+        ],
+        None,
+    );
+    assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
+    let lines = json_lines(&r.stdout);
+    assert_eq!(text(event(&lines, "baseline", None), "format"), "pem");
+}
+
+#[test]
+fn roots_beside_a_tunnel_and_an_upgrade_are_refused_before_any_connection() {
+    let tls = Listener::p256(&[]);
+    let smtp = front(Protocol::Smtp, Mode::Good, tls.addr);
+    let proxy = http_proxy(Answer::Tunnel(OK_200), smtp.addr);
+    let url = format!("http://{}", proxy.target());
+    let pin = pin_of("p256.crt.pem", true);
+    let roots = support::data("p256.crt.pem");
+    // The pin matches and the roots file holds the very certificate the server presents: still refused, because the
+    // validation that was asked for cannot be done, and a pin does not stand in for it.
+    for trust in [
+        &["--roots", roots.as_str()][..],
+        &["--system-roots"][..],
+        &["--roots", roots.as_str(), "--pin", pin.as_str()][..],
+        &["--roots", roots.as_str(), "--insecure"][..],
+    ] {
+        let mut args = vec![
+            "connect",
+            "mail.invalid:25",
+            "--proxy",
+            &url,
+            "--starttls",
+            "smtp",
+            "--json",
+        ];
+        args.extend_from_slice(trust);
+        let r = run(&args, None);
+        assert_eq!(r.code, 2, "{trust:?}: {}{}", r.stdout, r.stderr);
+        let lines = json_lines(&r.stdout);
+        assert_eq!(text(result_of(&lines), "outcome"), "usage");
+        assert!(events_named(&lines, "pre_tls").is_empty(), "{}", r.stdout);
+        assert!(events_named(&lines, "connected").is_empty(), "{}", r.stdout);
+    }
+    assert_eq!(
+        proxy.connections.load(Ordering::SeqCst),
+        0,
+        "no tunnel was asked for"
+    );
+    assert_eq!(smtp.connections.load(Ordering::SeqCst), 0);
+    // The same line with the pin alone is the connection that works: the refusal above was about the roots.
+    let r = run(
+        &[
+            "connect",
+            "mail.invalid:25",
+            "--proxy",
+            &url,
+            "--starttls",
+            "smtp",
+            "--pin",
+            &pin,
+            "--show",
+            "version",
+            "--timeout",
+            HANG_SECS,
+        ],
+        None,
+    );
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert_eq!(r.stdout.trim(), "TLS 1.3");
+    // The observing commands have no trust flag to refuse: `--roots` is not a flag of theirs.
+    for cmd in ["cert", "expiry", "diff", "probe"] {
+        let r = run(&[cmd, "mail.invalid:25", "--roots", &roots], None);
+        assert_eq!(r.code, 2, "{cmd}: {}", r.stderr);
+        assert!(
+            r.stderr.contains("unknown flag `--roots`"),
+            "{cmd}: {}",
+            r.stderr
+        );
+    }
+}

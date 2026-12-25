@@ -883,3 +883,10 @@ Not read, and therefore not built: the Windows certificate stores and the macOS 
 `truststore` collection has `OSSL_STORE-winstore` and the `SecTrust*` pages, unread for this change). Unverified: that the
 Debian locations hold on other Linux distributions (they did on the one Arch Linux system where the command was run by
 hand).
+
+## The integration of the command-line branches (branch `cli-features`, 2026-12-25; `docs/notes/cli.md`)
+
+It read no specification and wrote no protocol fact: no command, reply code, layout, code point or section number was
+added or changed by it. It joins what
+the four sections above built (`diff` takes the steps of `--starttls` and `--proxy` unchanged; `diff` makes the offer of
+`cert HOST:PORT`, whose two extensions are cited under the handshake detail) and makes names and result lines agree.

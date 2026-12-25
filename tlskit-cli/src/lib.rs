@@ -76,9 +76,10 @@ Every command takes long flags only (`--flag value` or `--flag=value`) and `--he
 Exit codes: 0 ok, 1 handshake or peer failure, 2 usage, 3 trust failure, 4 I/O or timeout, 5 closed without close_notify.
 `expiry` adds: 6 a certificate has expired or is expiring, 7 a target could not be checked.
 `diff` adds: 8 the sides differ (and 7 as `expiry`).
-Trust: no trust store exists yet; pin a server with --pin, or use --insecure in a lab. `cert` and `expiry` only look.
+Trust: no chain is validated yet (`connect --roots` is refused; `roots` only lists trust anchors): pin a server with
+--pin, or use --insecure in a lab. `cert`, `expiry`, `diff` and `probe` only look and trust nothing.
 One value for a script: `--show FIELD[,FIELD]` on connect and cert. Another address for the same name: `--address`.
-Before the handshake, on connect, cert, expiry and probe: `--starttls PROTOCOL` (smtp, imap, pop3, ftp, ldap, xmpp,
+Before the handshake, on connect, cert, expiry, diff and probe: `--starttls PROTOCOL` (smtp, imap, pop3, ftp, ldap, xmpp,
 postgres, mysql, nntp, sieve, ...) and `--proxy URL` (http://, socks5://, socks5h://).
 ";
 
@@ -141,6 +142,8 @@ fn examples(name: &str) -> &'static [&'static str] {
             "tlskit cert www.example:443 --json > saved.json",
             "tlskit diff --against saved.json www.example:443 --quiet",
             "tlskit diff --against chain.pem www.example:443 --all-addresses --json",
+            "tlskit diff mx1.example:25 mx2.example:25 --starttls smtp",
+            "tlskit diff 192.0.2.1:443 192.0.2.2:443 --sni www.example --proxy http://proxy.example:3128",
         ],
         "roots" => &[
             "tlskit roots ca-bundle.pem",
@@ -244,17 +247,12 @@ fn with_spec(spec: &Spec, rest: &[String], f: impl FnOnce(&args::Args) -> i32) -
         Ok(Parsed::Args(a)) => f(&a),
         Err(e) => {
             eprintln!("tlskit {}: {e}", spec.name);
-            // `--json` runs still get a machine-readable line for a usage error.
+            // `--json` runs still get a machine-readable line for a usage error: the result line of every command,
+            // with the same members (`common::result_json`).
             if rest.iter().any(|a| a == "--json") {
                 println!(
                     "{}",
-                    json::Json::obj(vec![
-                        ("event", json::Json::str("result")),
-                        ("outcome", json::Json::str("usage")),
-                        ("exit_code", json::Json::UInt(2)),
-                        ("error", json::Json::str(e.0)),
-                    ])
-                    .encode()
+                    common::result_json(Some(&common::Failure::usage(e.0)), Vec::new()).encode()
                 );
             }
             exit::USAGE

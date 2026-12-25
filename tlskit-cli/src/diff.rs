@@ -77,10 +77,12 @@ pub fn spec() -> Spec {
         },
     ];
     flags.extend(reach_flags());
+    flags.extend(crate::pretls::flags());
     flags.extend(client_flags());
+    flags.extend(crate::observe::looking_flags());
     Spec {
         name: "diff",
-        summary: "Compare what two or more servers present: protocol version, cipher suite, group, signature scheme, ALPN, OCSP stapling, and the chain certificate by certificate (fingerprints, subject, issuer, serial, validity, key, names). The table on stdout shows the fields that differ, with each value and the targets that presented it.\nGive two or more targets, or one target and --all-addresses (every address of the name), or --against FILE and one or more targets (a saved observation or chain as the first side).\nEach target is observed with one handshake; no application data is sent and NOTHING IS TRUSTED OR VALIDATED: equal means the servers present the same, not that either is the right one.\n--sni sends the same name to every target (two addresses of one service: `diff 192.0.2.1:443 192.0.2.2:443 --sni www.example`). --address needs exactly one target and no --all-addresses.",
+        summary: "Compare what two or more servers present: protocol version, cipher suite, group, signature scheme, ALPN, OCSP stapling, and the chain certificate by certificate (fingerprints, subject, issuer, serial, validity, key, names). The table on stdout shows the fields that differ, with each value and the targets that presented it.\nEvery target is looked at as `cert HOST:PORT` looks: the stapled OCSP response and signed certificate timestamps are asked for unless --no-ocsp or --no-sct says otherwise, and --starttls and --proxy apply to every target alike.\nGive two or more targets, or one target and --all-addresses (every address of the name), or --against FILE and one or more targets (a saved observation or chain as the first side).\nEach target is observed with one handshake; no application data is sent and NOTHING IS TRUSTED OR VALIDATED: equal means the servers present the same, not that either is the right one.\n--sni sends the same name to every target (two addresses of one service: `diff 192.0.2.1:443 192.0.2.2:443 --sni www.example`). --address needs exactly one target and no --all-addresses.",
         positionals: &["TARGET..."],
         flags,
     }
@@ -448,8 +450,13 @@ fn load_baseline(path: &str) -> Result<Side, Failure> {
 }
 
 fn settings_for(args: &Args, reach: &Reach) -> Result<ClientSettings, Failure> {
-    let settings =
-        widened(ClientSettings::from_args(args, &reach.target.host).map_err(Failure::usage)?);
+    // The offer of `cert HOST:PORT` (`observe::looking`): a baseline that command saved and the sides observed here
+    // are then of the same hello, so `ocsp` cannot differ only because one of the two did not ask.
+    let settings = crate::observe::looking(
+        args,
+        widened(ClientSettings::from_args(args, &reach.target.host).map_err(Failure::usage)?),
+    )
+    .map_err(Failure::usage)?;
     settings.config().map_err(Failure::usage)?;
     Ok(settings)
 }
@@ -545,6 +552,16 @@ fn run_inner(args: &Args, out: &Out) -> Result<i32, Failure> {
             return Err(Failure::usage(
                 "--all-addresses and --address exclude each other: one finds the addresses, the other names one",
             ));
+        }
+        // Through a proxy the TCP connection goes to the proxy, and an address set on the reach is the proxy's: the
+        // addresses this machine's resolver finds for the name would never be dialled.
+        if args.value("proxy").is_some() {
+            return Err(Failure::usage(format!(
+                "--all-addresses and --proxy exclude each other: the addresses are found by this machine's resolver, and through a proxy the connection goes to the proxy. Name the addresses as targets and send the name with --sni {}",
+                names::safe_text(
+                    &Target::parse(&targets[0]).map_or_else(|_| targets[0].clone(), |t| t.host)
+                )
+            )));
         }
     } else if targets.len() == 1 && against.is_none() {
         return Err(Failure::usage(format!(
