@@ -37,10 +37,13 @@ pub mod listen;
 pub mod names;
 pub mod observe;
 pub mod out;
+pub mod pretls;
 pub mod probe;
+pub mod proxy;
 pub mod reach;
 pub mod session;
 pub mod show;
+pub mod starttls;
 pub mod trust;
 
 use args::{Parsed, Spec, help_text, parse};
@@ -67,6 +70,8 @@ Exit codes: 0 ok, 1 handshake or peer failure, 2 usage, 3 trust failure, 4 I/O o
 `expiry` adds: 6 a certificate has expired or is expiring, 7 a target could not be checked.
 Trust: no trust store exists yet; pin a server with --pin, or use --insecure in a lab. `cert` and `expiry` only look.
 One value for a script: `--show FIELD[,FIELD]` on connect and cert. Another address for the same name: `--address`.
+Before the handshake, on connect, cert, expiry and probe: `--starttls PROTOCOL` (smtp, imap, pop3, ftp, ldap, xmpp,
+postgres, mysql, nntp, sieve, ...) and `--proxy URL` (http://, socks5://, socks5h://).
 ";
 
 fn usage(msg: &str) -> i32 {
@@ -84,6 +89,8 @@ fn examples(name: &str) -> &'static [&'static str] {
             "tlskit connect lab:4433 --pin sha256:<hex> --cert client.pem --key client.key",
             "tlskit connect example.org:443 --pin spki-sha256:<hex> --address 192.0.2.7",
             "tlskit connect example.org:443 --pin spki-sha256:<hex> --show version,suite,alpn",
+            "tlskit connect mail.example.org:587 --starttls smtp --pin spki-sha256:<hex>",
+            "tlskit connect example.org:443 --pin spki-sha256:<hex> --proxy http://proxy.example:3128 --proxy-auth-file proxy.txt",
         ],
         "listen" => &[
             "tlskit listen 4433 --cert chain.pem --key key.pem --reply hello",
@@ -92,6 +99,7 @@ fn examples(name: &str) -> &'static [&'static str] {
         "probe" => &[
             "tlskit probe lab:4433",
             "tlskit probe lab:4433 --json --concurrency 4",
+            "tlskit probe imap.example.org:143 --starttls imap",
         ],
         "inspect" => &[
             "tlskit inspect capture.hex",
@@ -102,6 +110,8 @@ fn examples(name: &str) -> &'static [&'static str] {
             "tlskit cert example.org:443 --show expiry,not-after,spki-pin",
             "tlskit cert example.org:443 --address 192.0.2.7 --save-chain chain.pem",
             "tlskit cert example.org:443 --save-chain - > chain.pem",
+            "tlskit cert mail.example.org:25 --starttls smtp",
+            "tlskit cert example.org:443 --proxy socks5h://127.0.0.1:9050",
             "tlskit cert chain.pem",
             "tlskit cert chain.pem --show fingerprint --cert-index 1",
             "tlskit cert server.der --json",
@@ -109,6 +119,7 @@ fn examples(name: &str) -> &'static [&'static str] {
         "expiry" => &[
             "tlskit expiry example.org:443",
             "tlskit expiry a.example:443 b.example:8443 --within 14d",
+            "tlskit expiry db.example.org:5432 --starttls postgres",
             "tlskit expiry --targets-file hosts.txt --within 12h --json --concurrency 16",
         ],
         "suites" => &["tlskit suites", "tlskit suites --json"],

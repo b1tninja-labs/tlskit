@@ -11,8 +11,9 @@
 //! upgrade command on a mail or directory connection, or a tunnel request to a proxy. That is a [`PreTls`] step.
 //! [`Reach::open`] runs the steps of [`Reach::steps`] in order on the connected stream and hands the stream on only
 //! when all of them returned `Ok`; the commands never see a stream on which a step is unfinished. A step that sends the
-//! connection somewhere else than the target (a proxy) also sets [`Reach::dial`]. No step exists in this crate yet: the
-//! list is empty unless a caller fills it.
+//! connection somewhere else than the target (a proxy) also sets [`Reach::dial`]. The steps of this crate are `--proxy`
+//! ([`crate::proxy`]) and `--starttls` ([`crate::starttls`]); [`Reach::from_args`] adds them through
+//! [`crate::pretls::apply`].
 //!
 //! What a step reads comes from a peer that has proven nothing, so the helpers here are the way to read it:
 //! [`read_line`] takes one octet at a time (the octets after the line belong to TLS and must stay in the socket),
@@ -177,6 +178,8 @@ pub struct Reach {
     pub family: Family,
     /// The steps between the TCP connection and the TLS handshake, in order.
     pub steps: Vec<Box<dyn PreTls>>,
+    /// What the steps of `--proxy` and `--starttls` learned, for the report ([`crate::pretls`]).
+    pub notes: crate::pretls::Notes,
 }
 
 /// A connected stream on which every pre-TLS step has finished.
@@ -243,6 +246,7 @@ impl Reach {
             address: None,
             family: Family::Any,
             steps: Vec::new(),
+            notes: crate::pretls::Notes::default(),
         }
     }
 
@@ -250,8 +254,8 @@ impl Reach {
     ///
     /// # Errors
     ///
-    /// A target that is not `HOST:PORT`, a bad `--address`, `--ipv4` with `--ipv6`, or an address of the other family
-    /// than the one asked for.
+    /// A target that is not `HOST:PORT`, a bad `--address`, `--ipv4` with `--ipv6`, an address of the other family
+    /// than the one asked for, or what [`crate::pretls::apply`] refuses.
     pub fn from_args(args: &Args, target: &str) -> Result<Self, String> {
         let target = Target::parse(target)?;
         let family = match (args.flag("ipv4"), args.flag("ipv6")) {
@@ -269,13 +273,17 @@ impl Reach {
                 ));
             }
         }
-        Ok(Self {
+        let mut reach = Self {
             target,
             dial: None,
             address,
             family,
             steps: Vec::new(),
-        })
+            notes: crate::pretls::Notes::default(),
+        };
+        // `--proxy` and `--starttls`, for the commands that have them: the tunnel, then the upgrade.
+        crate::pretls::apply(args, &mut reach)?;
+        Ok(reach)
     }
 
     /// The addresses to try, in order, and where they came from: `--address` alone when it was given, an IP literal as

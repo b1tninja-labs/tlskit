@@ -255,7 +255,8 @@ return it runs `Reach::steps`, a `Vec<Box<dyn PreTls>>`:
 * What a later branch adds: a flag, a `PreTls` implementation, and one `reach.steps.push(...)` (plus `reach.dial` for a
   proxy) after `Reach::from_args`. `dtls connect` uses `Reach::candidates()` only: UDP has no stream to run a step on.
 
-No step exists yet. The seam is tested with steps written in the test (`tests/observe.rs`): an upgrade-like exchange whose
+The steps are `--proxy` and `--starttls` (branch `cli-starttls-proxy`, `docs/notes/cli-starttls-proxy.md`); `Reach::from_args`
+adds them. The seam itself is tested with steps written in the test (`tests/observe.rs`): an upgrade-like exchange whose
 answer arrives in one segment with the octets that follow it, a refusal, an endless line, silence, an early close, and an
 observation that goes through a step.
 
@@ -297,7 +298,8 @@ one day and of a hundred years, and the chain test holds from 2026 until 2031.
 
 ### Not built
 
-* No STARTTLS and no proxy: only the seam. No `[open]` rows were added for them; the branches that build them add their own.
+* No STARTTLS and no proxy in this branch: only the seam. They are built in the branch `cli-starttls-proxy`
+  (`docs/notes/cli-starttls-proxy.md`).
 * `expiry` cannot evaluate at another time than now (no `--at`).
 * `cert FILE --json` is still one object with no `result` line (unchanged, a test parses stdout as one object).
 * The list of bidirectional formatting characters is from memory, unverified (`docs/sources.md`).

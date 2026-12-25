@@ -648,3 +648,134 @@ formatting characters lists code points from memory of the Unicode Bidirectional
 U+202E, U+2066 to U+2069); it was **not** read through a tool (`unicode_search` refuses until the owner accepts the
 publisher's terms for the Unicode files, `PRIMARYSOURCE_UNICODE_ACCEPT_TERMS`), so the list is **unverified** against UAX #9. It
 only widens what is escaped: a character missing from it is printed as before this change.
+
+## The command line's `--starttls` and `--proxy` (branch `cli-starttls-proxy`, 2026-12-25; `docs/notes/cli-starttls-proxy.md`)
+
+Through `rfc_read`, `rfc_grep`, `rfc_search`, `rfc_info`, `itu_read` and `itu_grep` of `primarysource`, and, for the two
+database protocols, which are not in `primarysource`, the publishers' own pages read first-hand (marked below). Every
+command, reply code, layout and constant in `tlskit-cli/src/starttls.rs` and `tlskit-cli/src/proxy.rs` is from these readings.
+
+**The injection, and what is discarded**
+
+* RFC 7457 (INFORMATIONAL, current) section 2.2 ¶1: the STARTTLS command injection (CVE-2011-0411), an input buffer that kept
+  what was pipelined with the upgrade command; resolved by requiring the buffer to be empty before TLS is negotiated. The
+  client-side mirror image is what `Wire::nothing_pending` refuses.
+* RFC 9051 section 6.2.1 ¶3 to ¶5: the two behaviours a server may choose for data behind the STARTTLS command (interpret it
+  as the start of the handshake, which then fails, or throw it away); ¶3: the handshake begins immediately after the CRLF of
+  the tagged OK, and the client MUST NOT issue further commands until then; ¶7: the client MUST discard cached capabilities.
+* RFC 3207 section 4.2 ¶1 (the client MUST discard any knowledge obtained from the server before the handshake, such as the
+  list of extensions); RFC 2595 section 4 ¶7 (the same for POP3); RFC 4642 section 2.2.2 ¶9 (SHOULD discard, MUST NOT rely on);
+  RFC 5804 section 2.2 ¶5; RFC 8143 section 4 ¶1 (the NNTP statement of the injection, for servers). Hence `"trusted":false`
+  and the wording of the report.
+
+**SMTP and LMTP**
+
+* RFC 3207 (PROPOSED STANDARD, current, updated by RFC 7817) section 2 (the EHLO keyword is `STARTTLS`, without parameters;
+  the verb is `STARTTLS`) and section 4 ¶1 to ¶5 and ¶13 (no parameters; replies 220, 501, 454; after 220 the client MUST start
+  the negotiation before any other command).
+* RFC 5321 section 4.1.1.1 ¶7 to ¶12 (`ehlo`, `ehlo-ok-rsp`: the first 250 line is the domain and greeting, the keywords
+  follow), section 4.2 ¶5 to ¶8 (`Greeting`, `Reply-line`: a hyphen after the code on every line but the last; `Reply-code`),
+  ¶11 (a client decides by the code, not the text), section 4.5.3.1.5 (a reply line is at most 512 octets), section 4.1.2 ¶18 and
+  section 4.1.3 ¶3 and ¶4 (`address-literal`: `[` IPv4 `]`, `[IPv6:` address `]`, the default EHLO argument).
+* RFC 2033 section 4.1 ¶1 and ¶2: LMTP replaces `EHLO` by `LHLO`, with the same semantics.
+
+**IMAP, POP3, NNTP, ManageSieve, FTP**
+
+* RFC 9051 section 6.2.1 ¶1 (results OK, NO, BAD), section 7.1.4 ¶3 (PREAUTH prevents STARTTLS; a client that requires TLS MUST
+  close), section 9 ¶5 (`greeting`, `response-data`, `response-tagged`, `resp-cond-auth`, `resp-cond-bye`, `resp-cond-state`,
+  `resp-text` with a bracketed `resp-text-code`, `capability-data`), and the examples of ¶9 and section 8 ¶2 (a greeting that
+  carries `[CAPABILITY ...]`).
+* RFC 2595 section 4 ¶1 to ¶8 (the command is `STLS`, the capability is `STLS`, the handshake begins after the CRLF of `+OK`).
+  RFC 2449 section 3 ¶5 (`greeting`, `single-line`, `capa-resp`, 512 octets a line) and section 5 ¶8 and ¶12 to ¶13 (`CAPA`: `-ERR`
+  when not implemented; one capability a line; tags are case-insensitive; a line with a single dot ends the list).
+* RFC 4642 section 2.2.1 (`STARTTLS`; replies 382, 502, 580; MUST NOT be pipelined) and section 2.2.2 ¶6 (the handshake begins
+  with the first octet after the CRLF of the 382). RFC 3977 section 3.1 ¶8 (an initial response line is at most 512 octets),
+  section 5.1.1 ¶2 (greetings 200, 201, 400, 502) and section 5.2.1 (`CAPABILITIES`, reply 101 with a multi-line block).
+* RFC 5804 section 1.7 ¶1, ¶2 and ¶7 (the capabilities come with the greeting; names are case-insensitive; `STARTTLS`),
+  section 2.2 ¶2 (the negotiation begins after the CRLF of the OK) and section 4 ¶38, ¶41, ¶49, ¶50, ¶67 to ¶69 and ¶75
+  (`literal-s2c`, `quoted`, `response-capability`, `single-capability`, `response-ok`, `response-nobye`, `response-starttls`).
+  A literal string in these replies is legal and is refused by the tool rather than read.
+* RFC 4217 section 4.1 ¶1 (`AUTH` with the parameter `TLS`) and section 4.2 ¶2 (`234` is the reply to an `AUTH TLS` that will be
+  honoured); section 6 ¶1 (`FEAT` is for servers that support it, so it is not asked). RFC 959 section 4.2 (the paragraphs the
+  tool numbers §2¶388 to ¶392: a multi-line reply starts with the code and a hyphen and ends with a line that starts with the
+  same code and a space; lines between may be free text) and the reply list (120, 220, 421).
+
+**LDAP**
+
+* RFC 4511 section 4.14.1 ¶1 (the requestName is `1.3.6.1.4.1.1466.20037`, the requestValue is absent), ¶4 (`protocolError`
+  when the server does not support TLS), section 4.14.2 ¶2 and ¶3 (success, then TLS; otherwise an appropriate result code,
+  for example `unavailable`), section 4.12 ¶4 and ¶6 (`ExtendedRequest ::= [APPLICATION 23] SEQUENCE { requestName [0] LDAPOID,
+  ... }`, `ExtendedResponse ::= [APPLICATION 24] SEQUENCE { COMPONENTS OF LDAPResult, responseName [10] ..., responseValue
+  [11] ... }`), section 4.1.1 ¶2 to ¶4 (`LDAPMessage`, `MessageID`), section 4.1.9 ¶2 (`LDAPResult`: `resultCode` ENUMERATED with
+  success 0, operationsError 1, protocolError 2, unavailable 52; `matchedDN`; `diagnosticMessage`), section 4.4 ¶2 (an
+  unsolicited notification has messageID zero), section 5.1 ¶2 and ¶3 (definite lengths only; OCTET STRING primitive only),
+  Appendix B ¶2 (`IMPLICIT TAGS`), section 4.1.2 (`LDAPOID` and `LDAPString` are OCTET STRINGs). RFC 4513 section 3.1.1 (when the
+  request may be sent).
+* Rec. ITU-T X.690 (02/2021) clause 8.1.2.2 (the identifier octet: class in bits 8 and 7, universal 00, application 01,
+  context-specific 10; bit 6 constructed; the tag number in bits 5 to 1) and clause 8.1.3.5 (the long form of the length).
+  Rec. ITU-T X.680 (02/2021) clause 8.6 table 1 (universal tags: 2 integer, 4 octet string, 10 enumerated, 16 sequence) and
+  clause 20.7. From these the octets `30` (SEQUENCE), `02` (INTEGER), `0a` (ENUMERATED), `04` (OCTET STRING), `77`
+  ([APPLICATION 23], constructed), `78` ([APPLICATION 24], constructed) and `80` ([0], primitive, implicit) are derived; the
+  request is 31 fixed octets and is written out in `starttls.rs`, with no encoder and no dependency.
+
+**XMPP**
+
+* RFC 6120 (PROPOSED STANDARD, current) section 4.7.1 ¶3 and ¶5 (the initial stream header for `jabber:client` and for
+  `jabber:server`; `to`, `version='1.0'`, the stream namespace `http://etherx.jabber.org/streams`), section 4.8.5 ¶4 (an
+  implementation MAY accept only the prefix `stream`: the tool sends it and expects it), section 5.4.1 ¶5 to ¶7 (the features
+  MUST advertise `<starttls/>` in `urn:ietf:params:xml:ns:xmpp-tls` when TLS is supported; `<required/>`), section 5.4.2.1 to
+  5.4.2.3 (the command, `<failure/>`, `<proceed/>`, and that the negotiation begins immediately after the closing `>` of
+  `<proceed/>`). No `from` is sent (section 4.7.1 advises against it before the stream is protected).
+
+**PostgreSQL and MySQL: not in `primarysource`, read first-hand from the publisher's pages (through WebFetch, 2026-12-25)**
+
+* PostgreSQL documentation, "Message Flow", subsection "SSL Session Encryption"
+  (`https://www.postgresql.org/docs/current/protocol-flow.html`): the frontend sends an SSLRequest instead of a
+  StartupMessage; the server answers with a single byte `S` or `N`; the frontend should be prepared for an ErrorMessage and
+  should not display it, the server not being authenticated (CVE-2024-10977); if more bytes are available after the `S` it
+  is likely a buffer-stuffing attack (CVE-2021-23222), and a frontend should read exactly one byte before handing the socket
+  to TLS or treat extra bytes as a protocol violation. "Message Formats", entry SSLRequest
+  (`https://www.postgresql.org/docs/current/protocol-message-formats.html`): `Int32(8)`, then `Int32(80877103)`, the code
+  having 1234 in the upper sixteen bits and 5679 in the lower. "Message Data Types"
+  (`https://www.postgresql.org/docs/current/protocol-message-types.html`): `Intn(i)` is an n-bit integer in network byte
+  order, most significant byte first. **Unverified:** no PostgreSQL server was available; the evidence is the fake of
+  `tlskit-cli/tests/pretls.rs`, which is built from the same reading.
+* MySQL source documentation (`https://dev.mysql.com/doc/dev/mysql-server/latest/`, the pages `page_protocol_basic_packets`,
+  `page_protocol_basic_dt_integers`, `page_protocol_connection_phase`, `..._packets_protocol_handshake_v10`,
+  `..._packets_protocol_ssl_request` and `group__group__cs__capabilities__flags`): a packet is a three-octet payload length, a
+  sequence number that starts at 0 and counts up, and the payload; fixed-length integers are least significant octet first;
+  the connection starts with the server's handshake packet, or an ERR packet; `HandshakeV10` is `int<1>` 10, a NUL-terminated
+  server version, `int<4>` thread id, 8 octets, a filler, `int<2>` lower capability flags, `int<1>` character set, `int<2>`
+  status, `int<2>` upper capability flags; `SSLRequest` (with `CLIENT_PROTOCOL_41`) is `int<4>` client flags, `int<4>` maximum
+  packet size, `int<1>` character set and 23 octets of zero, and the `CLIENT_SSL` flag must be set in it; `CLIENT_SSL` is
+  2048, `CLIENT_PROTOCOL_41` is 512; the order is handshake packet, SSLRequest, the TLS exchange, HandshakeResponse.
+  `page_protocol_basic_err_packet`: the header of an ERR packet is `0xFF` (the tool says "an error packet" and shows
+  nothing of it). **Unverified:** that a server accepts an SSLRequest whose client flags are exactly
+  `CLIENT_SSL | CLIENT_PROTOCOL_41` and whose maximum packet size is 2^24 (the pages give the layout, not what a server
+  requires of the values); no MySQL server was available.
+
+**The proxies**
+
+* RFC 9110 (INTERNET STANDARD, current) section 9.3.6 ¶2 and ¶3 (the request target is host and port, the port always sent),
+  ¶7 (any 2xx switches to tunnel mode immediately after the header section; anything else means no tunnel), ¶10 (the
+  example with `Proxy-Authorization: basic aGVsbG86d29ybGQ=`, used as a test vector), ¶12 (a client MUST ignore
+  `Content-Length` and `Transfer-Encoding` in a successful response to CONNECT); section 11.7.2 ¶2 (`Proxy-Authorization =
+  credentials`); section 5.6.2 ¶2 (`token`, `tchar`, the check on `--proxy-header`); section 5.5 ¶2 (`field-value`).
+* RFC 9112 (INTERNET STANDARD, current) section 3.2.3 ¶2 to ¶4 (`authority-form`, and the example with its `Host` field),
+  section 3.2 ¶5 (a client MUST send `Host`), section 4 ¶2, ¶5 and ¶9 (`status-line`, `status-code = 3DIGIT`, the space after
+  the code even without a reason phrase, which a lenient reader need not insist on), section 2.3 ¶3 (`HTTP-version`).
+* RFC 7617 (PROPOSED STANDARD, current) section 2 ¶16 to ¶20 (user-id, one colon, password, Base64), ¶22 (no control
+  characters), ¶23 (a user-id cannot contain a colon; text after the first colon is the password), ¶26 (the example
+  `Authorization: Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ==` for "Aladdin" and "open sesame", used as a test vector).
+* RFC 4648 section 4 ¶4 to ¶11 and table 1 (the alphabet, the padding).
+* RFC 1928 (PROPOSED STANDARD, current) section 3 ¶3 to ¶10 (the method selection message and its answer; methods `00` none,
+  `02` username/password, `ff` none acceptable, after which the client MUST close; the conventional port 1080), section 4 ¶3
+  to ¶5 (the request: version 5, command CONNECT `01`, a reserved octet, the address type, the address, the port in network
+  order), section 5 (types `01` IPv4, `03` a name with a one-octet length, `04` IPv6), section 6 ¶2 to ¶5 (the reply and its
+  codes 0 to 8) and ¶20 (after a success the client may pass data).
+* RFC 1929 (PROPOSED STANDARD, current) section 2 ¶2 to ¶5 (version `01`, the two one-octet lengths, 1 to 255 octets each;
+  the two-octet answer; any status but `00` is a failure).
+
+**Not from a specification:** the scheme names `socks5://` (the client resolves the name) and `socks5h://` (the proxy does)
+are the convention of other tools; no document read here defines them. The bounds the tool sets (4096 octets a line, 128
+lines, 65536 octets an exchange, 200 characters shown) are its own.

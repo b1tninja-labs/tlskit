@@ -626,7 +626,8 @@ pub struct Failure {
     pub code: i32,
     /// A stable machine word: `trust_failure`, `alert_received`, `protocol_error`, `closed_during_handshake`,
     /// `io_error`, `timeout`, `truncated_close`, `usage`; from an observation also `signature_failed`, and from the
-    /// commands built on one `output_failed` (`--show`, `--save-chain`) and `unreadable_certificate` (`expiry`).
+    /// commands built on one `output_failed` (`--show`, `--save-chain`) and `unreadable_certificate` (`expiry`); from the
+    /// steps before the handshake `starttls_refused` and `proxy_refused` ([`crate::pretls`]).
     pub kind: &'static str,
     /// The message.
     pub message: String,

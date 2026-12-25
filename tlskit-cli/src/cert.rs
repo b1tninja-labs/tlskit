@@ -34,6 +34,7 @@ pub fn spec() -> Spec {
     }];
     flags.extend(show::show_flags());
     flags.extend(reach_flags());
+    flags.extend(crate::pretls::flags());
     flags.extend(client_flags());
     Spec {
         name: "cert",
@@ -60,6 +61,7 @@ fn connection_flag_given(args: &Args) -> Option<&'static str> {
     client_flags()
         .into_iter()
         .chain(reach_flags())
+        .chain(crate::pretls::flags())
         .map(|f| f.name)
         .filter(|n| !matches!(*n, "json" | "quiet"))
         .find(|n| args.flag(n) || args.value(n).is_some())
@@ -213,6 +215,9 @@ fn target_inner(
     let seen = match observe(&reach, &settings, timeout) {
         Ok(o) => o,
         Err(e) => {
+            for n in reach.notes.events() {
+                out.event(&n);
+            }
             if let Some((peer, source)) = e.peer {
                 extra.extend(address_json(peer, source));
             }
@@ -243,6 +248,9 @@ fn target_inner(
         Json::Arr(seen.pre_tls.iter().map(|n| Json::str(*n)).collect()),
     ));
     out.event(&Json::obj(connected));
+    for e in reach.notes.events() {
+        out.event(&e);
+    }
     out.event(&seen.json());
     if matches!(
         seen.version,
@@ -269,6 +277,12 @@ fn target_inner(
     if plain {
         for l in report_lines(target, &seen) {
             report.line(&l);
+            // The notes of --proxy and --starttls go where the steps are named.
+            if l.starts_with("  before TLS ") {
+                for n in reach.notes.lines() {
+                    report.line(&n);
+                }
+            }
         }
     }
     Ok(())

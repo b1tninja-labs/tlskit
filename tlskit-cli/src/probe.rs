@@ -24,6 +24,7 @@ use crate::trust::AcceptAny;
 pub fn spec() -> Spec {
     let mut flags = own_flags();
     flags.extend(reach_flags());
+    flags.extend(crate::pretls::flags());
     Spec {
         name: "probe",
         summary: "Report which protocol versions, cipher suites, groups and signature schemes a server accepts, by one handshake attempt per candidate.\nNo certificate is validated (probing asks what the server negotiates, not whether to trust it).\nExit codes: 0 if some handshake succeeded, 1 if none did, 4 if the server cannot be reached, 2 usage.",
@@ -303,7 +304,10 @@ pub fn run(args: &Args) -> i32 {
     };
     let (addr, source) = match reach.open(timeout) {
         Ok(r) => (r.peer, r.source),
-        Err(f) => return io_failure(&f),
+        Err(f) => {
+            reach.notes.emit(&out);
+            return io_failure(&f);
+        }
     };
     let way = Way {
         reach: &reach,
@@ -319,6 +323,7 @@ pub fn run(args: &Args) -> i32 {
     connected.extend(address_json(addr, source));
     connected.push(("name", Json::str(host.clone())));
     out.event(&Json::obj(connected));
+    reach.notes.emit(&out);
     let workers = usize::try_from(conc).unwrap_or(1);
 
     // Stage 1: versions. The first attempt also tells whether the server is reachable at all.
