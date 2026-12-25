@@ -34,10 +34,13 @@ may be the toolchain, not the crate: rerun with an earlier nightly before conclu
 
 ### `assurance-mutation.yml` (weekly, Sunday)
 
-`cargo mutants --file src/<module>.rs --timeout 300 --no-shuffle -j 2`, one matrix job per module: `cbc` (the TLS 1.2
+`cargo mutants --in-place --file src/<module>.rs --minimum-test-timeout 300 --no-shuffle`, one matrix job per module: `cbc` (the TLS 1.2
 padding), `hkdf` (the TLS labels) and, with `--features pki` (off by default), `spki`, `pin` and `base64` (the pin of a
-certificate's public key). The job sets `TMPDIR` to the workspace so that the copy cargo-mutants builds in sits beside the
-`pemkit`, `x509kit` and `berkit` checkouts that `tlskit-pki` names by relative path. The primitives moved to `cryptokit` on 2026-12-12, which has no mutation
+certificate's public key). The job mutates the checkout in place (`--in-place`): in its default mode cargo-mutants builds in
+a copy and rewrites the copy's root `Cargo.toml` to make `../x509kit` absolute, which reorders the whole manifest and fails the
+manifest checks of `tests/smoke.rs` in the unmutated baseline. `--in-place` excludes `-j`, so one mutant runs at a time, and the
+tests are built at `opt-level` 2 (`CARGO_PROFILE_TEST_OPT_LEVEL`; debug assertions and overflow checks stay on) to keep a run
+of the suite short enough. The primitives moved to `cryptokit` on 2026-12-12, which has no mutation
 workflow yet. Each mutant is a small change to the
 code (an operator flipped, a body replaced); the whole test suite runs against it, and a mutant that the suite does not
 fail is a "survivor". Survivors are listed in the job summary (nothing is uploaded).
@@ -109,9 +112,12 @@ a CI runner is a shared virtual machine whose clock and neighbours change from r
 PowerShell, from the crate directory. Tools install once.
 
     # mutation (installs cargo-mutants; one module, takes a long time)
+    # --in-place edits the source file and puts it back (on Windows with LF line endings); check `git status` afterwards
     cargo install --locked cargo-mutants --version 27.1.0
-    cargo mutants --file src/ct.rs --timeout 300 --no-shuffle -j 2
+    $env:CARGO_PROFILE_TEST_OPT_LEVEL = "2"
+    cargo mutants --in-place --file src/cbc.rs --minimum-test-timeout 300 --no-shuffle
     Get-Content mutants.out\missed.txt
+    Remove-Item Env:CARGO_PROFILE_TEST_OPT_LEVEL
 
     # coverage
     rustup component add llvm-tools-preview
@@ -157,7 +163,7 @@ the others outside the repository (`target` is also ignored, so `--output-path t
   they are too slow to interpret. Release builds with overflow checks cover that arithmetic natively.
 - All results are for `x86_64` Linux on a GitHub-hosted runner. Nothing here exercises another target, and no
   third-party peer exists in the dev set (`AGENTS.md` invariant 10).
-- Not verified when this was written: none of the four workflows has run on GitHub, and `cargo-mutants`,
+- Not verified when this was written: none of the four workflows had run on GitHub, and `cargo-mutants`,
   `cargo-llvm-cov` and Miri were not installed on the machine used to write them, so their command lines and the
   parsing of their output files (`mutants.out/missed.txt`, the llvm-cov JSON layout) are from the tools' documented
   behaviour and have not been exercised here. The first scheduled or manual run is the test; expect to correct the

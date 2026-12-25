@@ -60,19 +60,22 @@ jobs:
       - name: mutate src/${{ matrix.module }}.rs
         shell: bash
         env:
-          # cargo-mutants builds in a copy of the tree under the temporary directory, and `tlskit-pki` names `../pemkit` by
-          # relative path, so the copy must sit beside the sibling checkouts or the baseline fails to load the manifest
-          # ("failed to read /tmp/pemkit/Cargo.toml"). $GITHUB_WORKSPACE holds tlskit, berkit, pemkit and x509kit.
-          TMPDIR: ${{ github.workspace }}
           FEATURES: ${{ matrix.features }}
+          # One run of the core's suite takes about 13 minutes unoptimised on this runner, and every mutant that survives
+          # pays for a whole run. Debug assertions and overflow checks stay on at this level.
+          CARGO_PROFILE_TEST_OPT_LEVEL: 2
         run: |
           set +e
           features=()
           [ -n "$FEATURES" ] && features=(--features "$FEATURES")
+          # --in-place: mutate the checkout itself, which is thrown away with the runner. By default cargo-mutants works in a
+          # copy and, because the root Cargo.toml names `../x509kit`, rewrites that whole manifest (tables reordered, the
+          # `members` array split over lines). tests/smoke.rs reads the manifest as text, so the unmutated baseline failed
+          # there. --in-place excludes -j, so there is one job.
           # No --timeout: it caps every cargo command including the unmutated baseline, and the core's suite takes longer
           # than 300 s there (the baseline then ends as "Timeout" before any mutant runs). Without it cargo-mutants sets the
           # per-mutant limit itself from the baseline's run time; --minimum-test-timeout is its floor, in seconds.
-          cargo mutants --file "src/${{ matrix.module }}.rs" "${features[@]}" --minimum-test-timeout 300 --no-shuffle -j 2
+          cargo mutants --in-place --file "src/${{ matrix.module }}.rs" "${features[@]}" --minimum-test-timeout 300 --no-shuffle
           status=$?
           echo "cargo-mutants exit status: $status"
           # 0 all caught, 2 some mutants missed, 3 some mutants timed out: results, not failures.
