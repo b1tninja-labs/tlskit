@@ -80,4 +80,6 @@ pub mod exit {
     pub const EXPIRING: i32 = 6;
     /// `expiry`: nothing is expiring, but some target could not be checked.
     pub const UNCHECKED: i32 = 7;
+    /// `diff`: the sides differ in some compared field.
+    pub const DIFFERENT: i32 = 8;
 }

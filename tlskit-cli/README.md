@@ -16,6 +16,8 @@ tlskit cert example.org:443                                 # the chain a server
 tlskit cert example.org:443 --show expiry,spki-pin          # bare values for a script, one per line
 tlskit cert example.org:443 --show chain-order,sct-count    # is the chain in order (by name), how many SCTs
 tlskit expiry a.example:443 b.example:443 --within 14d      # exit 6 when a certificate is expiring, 7 when unchecked
+tlskit diff www.example:443 --all-addresses                 # every address of the name compared: exit 8 when they differ
+tlskit diff --against saved.json www.example:443            # against a saved `cert HOST:PORT --json`
 tlskit connect example.org:443 --pin ... --address 192.0.2.7   # that address, the name stays for SNI
 tlskit cert mail.example.org:25 --starttls smtp             # also imap, pop3, ftp, ldap, xmpp, postgres, mysql, nntp, sieve
 tlskit cert example.org:443 --proxy socks5h://127.0.0.1:9050   # or http://proxy:3128 with --proxy-auth-file

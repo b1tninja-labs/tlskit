@@ -125,6 +125,14 @@ Also: the trait `tlskit_cli::connect::View` has two new required methods, `exter
 * `tlskit expiry TARGET...` (and `--targets-file PATH`) says when the certificates of several servers expire, as a table or
   `--json` lines, with `--within DURATION` (default `30d`) and `--concurrency N`. Exit 6 when a certificate has expired,
   expires within the window or is not valid yet; exit 7 when a target could not be checked.
+* `tlskit diff TARGET TARGET...` compares what two or more servers present (version, suite, group, signature scheme, ALPN,
+  OCSP stapling, and the chain certificate by certificate) and shows the fields that differ, each value with the targets that
+  presented it (`--all` for every field, `--chain-only` for the certificates alone, `--json`). `--all-addresses` compares
+  every address of one name, IPv4 and IPv6, which finds the node that serves another certificate. `--against FILE` compares
+  with a saved observation (the output of `tlskit cert HOST:PORT --json`) or a saved chain (PEM, DER, `cert FILE --json`).
+  Exit 8 when a field differs, 7 when none does but a target could not be observed, 1 when the saved file is not one. Each
+  target is observed with one handshake and nothing is trusted. New in the library: `tlskit_cli::diff`, `tlskit_cli::saved`
+  (a bounded reader of the JSON the tool writes) and `out::exit::DIFFERENT`.
 * `--address IP[:PORT]`, `--ipv4` and `--ipv6` on every command that connects (`connect`, `cert`, `expiry`, `probe`,
   `dtls connect`): connect to that address, or only to that family, while the name stays for SNI and the report. The report
   and the JSON (`address`, `port`, `address_source`) say which address was used. A name's addresses are now tried in turn

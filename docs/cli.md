@@ -19,6 +19,7 @@ per line and nothing else.
 | `tlskit cert FILE\|-` | display-only summary and fingerprints of a PEM or DER certificate |
 | `tlskit cert HOST:PORT` | the chain a server presents, with the negotiated version, suite and group: **an observation, nothing is trusted** |
 | `tlskit expiry HOST:PORT...` | when the certificates of some servers expire, as a table, with an exit code for a scheduled job |
+| `tlskit diff HOST:PORT...` | what two or more servers present, compared: also every address of one name (`--all-addresses`) and a saved observation (`--against FILE`), with an exit code for a scheduled job |
 | `tlskit suites`, `groups`, `sigalgs`, `versions` | what this build supports: code point, name, versions, whether it is in the default offer and why not (no network) |
 | `tlskit help [COMMAND]`, `--help`, `--version` | help; the version is the package version (no commit hash: that needs a build script) |
 
@@ -352,6 +353,118 @@ Exit 0 when everything is `ok`, 6 when some target is not, 7 when nothing is exp
 tlskit expiry --targets-file hosts.txt --within 21d --quiet || notify "certificates: exit $?"
 ```
 
+## `diff`
+
+```text
+tlskit diff a.example:443 b.example:443                      # two or more servers
+tlskit diff www.example:443 --all-addresses                  # every address of one name, IPv4 and IPv6
+tlskit diff 192.0.2.1:443 192.0.2.2:443 --sni www.example    # two nodes by address, one name sent to both
+tlskit diff --against saved.json www.example:443             # a server against what was saved earlier
+```
+
+```text
+TARGET              STATUS     ADDRESS
+192.0.2.1:443       observed   192.0.2.1:443
+192.0.2.2:443       observed   192.0.2.2:443
+[2001:db8::3]:443   observed   [2001:db8::3]:443
+
+FIELD                VALUE                                                             TARGETS
+cert[0].fingerprint  c373557f1daa42c878e497c9374c3154d93509650f6ac90775144bcfb80bac7c  192.0.2.1:443, 192.0.2.2:443
+                     096688b37840e54f1bb328ecd8590ddf2d17c3f0c7a5f4d9f4bd864fcc66d40d  [2001:db8::3]:443
+cert[0].not-after    2027-03-01T12:00:00Z                                              192.0.2.1:443, 192.0.2.2:443
+                     2026-01-02T00:00:00Z                                              [2001:db8::3]:443
+
+2 of 16 compared field(s) differ (--all shows the equal ones too)
+```
+
+Each target is observed as `cert HOST:PORT` observes it: one handshake, no application data, **nothing trusted or
+validated**. Equal means the servers present the same; it does not mean that either is the right server. The table shows
+only the fields on which the sides differ, each distinct value on a line of its own with the targets that presented it (the
+value of the first side first). `--all` shows the equal fields too, with `all` under `TARGETS`.
+
+**The fields**, in the order of the table. Their names are the ones `--show` uses.
+
+| Field | What |
+|---|---|
+| `version`, `suite`, `group`, `sigalg` | the negotiated protocol version, cipher suite, key exchange group and the scheme of the handshake signature |
+| `alpn` | the ALPN protocol the server chose (`-`: none) |
+| `ocsp` | `stapled` when the server stapled an OCSP response (only a run with `--ocsp` asks for one); the response is not read |
+| `chain-length` | the number of certificates presented |
+| `cert[N].fingerprint`, `cert[N].spki-fingerprint` | SHA-256 of certificate N (0 is the leaf) and of its public key, lower-case hex |
+| `cert[N].subject`, `.issuer`, `.serial`, `.not-before`, `.not-after`, `.key`, `.sans` | as `cert` prints them; `.sans` is the names joined with `, ` |
+
+A value of `-` is "none" (no ALPN, no names, a certificate that could not be read); `(no certificate)` is a field of a
+certificate that a shorter chain does not have. What is **not** compared: the address, the name sent in `server_name`, the
+timings and the size of a stapled response. The hello flags (`--alpn`, `--max-version`, `--groups`, `--ocsp`, ...) shape
+every handshake of the run alike.
+
+* `--all-addresses` takes exactly one `HOST:PORT`, resolves the name and observes every address it has (IPv4 and IPv6;
+  `--ipv4` or `--ipv6` restricts), each with HOST in `server_name`. The targets of the table are then the addresses. A name
+  with more than 64 addresses is refused (exit 4) rather than compared in part. A name with one address is exit 0 with a
+  warning that there was nothing to compare. This is the resolver's answer on this machine at this moment: a load balancer
+  that hands out different addresses to different clients shows only the ones it gave here.
+* `--sni NAME` sends the same name to every target, which is how two nodes are compared by address
+  (`tlskit diff 192.0.2.1:443 192.0.2.2:443 --sni www.example`). `--address` needs exactly one target (so it goes with
+  `--against`) and excludes `--all-addresses`.
+* `--chain-only` compares the certificates only (`chain-length` and the `cert[N]` fields).
+* `--concurrency N` targets are observed at once (default 8, at most 64); `--timeout SECONDS` (10) bounds each one. At most
+  256 targets. The same target given twice is observed twice and the second is labelled `HOST:PORT (2)`.
+* A target that could not be observed (not reached, handshake failed, timed out) has the status `unchecked` and its reason in
+  its row, and takes no part in the comparison.
+
+### `--against FILE`: a saved observation
+
+```text
+tlskit cert www.example:443 --json > saved.json              # once: save what the server presents today
+tlskit diff --against saved.json www.example:443 --quiet || notify "www.example changed: exit $?"
+tlskit diff --against chain.pem www.example:443 --all-addresses     # every node still serves the saved chain?
+```
+
+The saved side is the first side of the comparison, labelled `baseline`; one or more targets (or `--all-addresses`) are
+compared with it and with each other. **The saved format is what the tool already writes**, and `-` reads it from stdin:
+
+| File | Written by | What it knows |
+|---|---|---|
+| a saved observation | `tlskit cert HOST:PORT --json` (the whole output: the `connected`, `observation` and `result` lines; the `observation` object is the one that is read, and it may stand alone or be reformatted over several lines) | the connection and the chain |
+| saved certificates | `tlskit cert FILE --json` (the `cert` object with `certificates`) | the chain only |
+| a PEM chain | `--save-chain PATH`, or any file of `CERTIFICATE` blocks, leaf first | the chain only |
+| one DER certificate | | the chain only (a chain of one) |
+
+Of the `observation` object these members are read: `version`, `suite`, `group`, `signature_scheme`, `alpn` (strings or
+`null`), `ocsp` (an array; empty is "none stapled"), and `chain`, an array of objects with `sha256` (required, 64 hex
+digits), `spki_sha256`, `subject`, `issuer`, `serial`, `not_before`, `not_after`, `public_key` (strings or `null`) and `sans`
+(an array of strings). A member that is missing is not known and is not compared; every other member is ignored
+(`peer`, `sni`, the timings, `suite_id`). A file that knows the chain only is compared on the chain only. Save and compare
+with the same hello flags: a baseline saved with `--alpn h2` differs in `alpn` from a run without it.
+
+The file is not trusted to be well formed: at most 4 MiB, JSON nested at most 32 deep, at most 64 certificates, exactly one
+`observation` (or `cert`) object, no object that names a member twice, no number that is not a whole number. A file that
+does not hold up is exit 1 (`baseline_unreadable`), a file that cannot be read is exit 4, and either ends the run before a
+name is resolved or a connection made. A `cert` run that failed wrote no `observation`, so its output is refused as a baseline.
+
+### Output and exit codes of `diff`
+
+The table is on stdout; the statement that nothing was trusted and the summary line of a non-zero exit are on stderr.
+`--quiet` prints nothing but warnings and that summary line: the exit code is the answer. `--json` writes, in order: `resolved`
+(`name`, `addresses`; with `--all-addresses`), `baseline` (`target`, `source`, `format` `observation`/`certificates`/`pem`/`der`,
+`certificates`, `fields`), then per target an `observation` (the object `cert HOST:PORT --json` writes, with `target` added) or
+an `unchecked` (`target`, `peer`, `address`, `port`, `address_source`, `error`, `error_kind`), then one `field` per field that
+differs (every compared field with `--all`: `field`, `differs`, `values`, each value with `value` (a string or `null`),
+`absent` and `targets`), then the `result` (`outcome` `ok`/`different`/`unchecked`, `targets`, `observed`, `unchecked`,
+`baseline`, `fields`, `differing`).
+
+| Code | `diff` |
+|---|---|
+| 0 | every target was observed and no compared field differs |
+| 1 | the file of `--against` is not a saved observation or chain (`baseline_unreadable`) |
+| 2 | usage (found before the file is opened, a name resolved or a connection made) |
+| 4 | the file of `--against` could not be read; the name of `--all-addresses` does not resolve or has more than 64 addresses |
+| 7 | no compared field differs, but some target could not be observed |
+| 8 | some compared field differs |
+
+8 wins over 7: a difference among the targets that answered is a definite answer, and the summary line still says how many
+did not answer. When fewer than two sides are left nothing was compared, which is 7 and never 0.
+
 ## `suites`, `groups`, `sigalgs`, `versions`
 
 ```text
@@ -554,6 +667,8 @@ suites and groups. Externally provisioned PSKs are library-only.
 * No `tlskit connect` reuse of one connection for several requests, no HTTP layer, no client-side `--cert` for DTLS.
 * Between the TCP connection and the handshake nothing is spoken yet: no upgrade command of a mail or directory protocol and
   no proxy tunnel. The place for both exists (`tlskit-cli/src/reach.rs`, the pre-TLS step) and is empty.
+* `diff` compares what one resolver answer and one handshake per address show: it does not ask every name server, does not
+  repeat a handshake to find a node behind one address, and has no flag to leave single fields out (only `--chain-only`).
 * `expiry` reads this machine's clock and has no flag to evaluate at another time; `cert FILE --json` is still one object
   without a `result` line (as before this change).
 * Interop evidence is the hand runs in `docs/notes/cli.md` against OpenSSL, Python `ssl`, Schannel and curl; the polish of
