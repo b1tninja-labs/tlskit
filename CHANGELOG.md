@@ -32,6 +32,14 @@ These are defects of 0.1.0, fixed here.
 * The DTLS 1.2 server took an unprotected fatal alert after the handshake, during the hold after its last flight, and
   ended the association: anyone who could send from the client's address could close it. Unprotected alerts are now
   dropped once the peer's Finished has verified.
+* The opt-in TLS 1.0/1.1 server (`tls10_server`, a test peer) compared the version octets of the decrypted RSA premaster
+  secret and branched on the result. It now overwrites them with the hello's version without looking (RFC 5246 section
+  7.4.7.1, first construction), as the TLS 1.2 server does. Reachable only with `allow_rsa_key_transport`.
+* The same server now makes the TLS 1.2 server's checks on a `ClientHello`: a duplicate extension, a `renegotiation_info`
+  that is not empty, an `extended_master_secret` with data and `TLS_FALLBACK_SCSV` below its ceiling end the handshake; a
+  second renegotiation attempt ends the connection instead of being answered with one more alert; many small records in
+  one `handle_input` call cost linear work. Its `ServerHello` carries `ec_point_formats` only when the client sent it,
+  and no extensions field when it has nothing to answer. No API change.
 
 ### Breaking changes
 

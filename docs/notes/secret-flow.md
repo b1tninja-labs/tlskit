@@ -665,7 +665,10 @@ Read against the questions of this note when `md5`, `tls10`, `tls10_msg`, `recor
   itself (a caller that stopped using the shared function would be caught by the loopback tests, not by a work count): **a gap, stated**.
 * `tls10.rs` and `tls10_server.rs` (`engine`, one `ct::eq` each): Finished is compared with `ct::eq`; the PRF, the key block and the premaster secret go through
   `hmac`, `p256`/`p384`/`x25519` (reviewed above) and `Secret` wipes; the RSA premaster of the test peer is decrypted with `decrypt_pkcs1_v15_fixed` (the masked form)
-  and the version check on it picks the random fallback instead of failing. The client builds `PreMasterSecret` and encrypts with the caller-supplied padding.
+  and its first two octets are then overwritten with `ClientHello.client_version` (RFC 5246 section 7.4.7.1, first construction, as in `tls12_server`): until
+  2026-12-25 the server compared those two decrypted octets with `!=` and replaced the whole premaster on a mismatch, a branch on secret plaintext; now nothing
+  on the path depends on what was decrypted (`server_hardening10::the_premaster_secret_is_the_client_version_and_the_decrypted_random`). That is a claim about
+  `tls10_server`'s own source; `decrypt_pkcs1_v15_fixed` is `cryptokit`'s and is reviewed there. The client builds `PreMasterSecret` and encrypts with the caller-supplied padding.
 * `rsa.rs` (+3 sites, +1 `ct::eq`, branch `facadeopts`): `verify_pkcs1_v15_with_policy` compares the recovered block, a public value, against one or two
   canonical blocks built from the public digest; both comparisons always run (`|`, not `||`) and neither input is secret. `digest_info_prefix_without_null` is a table of constants.
 * `rsa.rs` (+9 sites, +1 `ct::eq`): `verify_pkcs1_v15_raw` and `emsa_pkcs1_v15_raw` work on public values (a signature and what it must say); `sign_pkcs1_v15_raw` goes through the
