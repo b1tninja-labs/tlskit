@@ -2067,6 +2067,59 @@ fn alpn_and_server_name() {
     );
 }
 
+#[test]
+fn record_size_limit_is_not_half_negotiated_through_a_raw_entry() {
+    // RFC 8449 is not built: nothing applies a client's limit to the records written here (section 4 paragraph 4),
+    // so an answer may only be given where it binds nothing. The one body a server may configure is the protocol
+    // maximum of TLS 1.3, 2^14 + 1 (paragraph 6).
+    let limit = |data: &[u8]| {
+        let data = data.to_vec();
+        let mut cfg = server_config();
+        cfg.extensions = vec![ServerExtension::Raw { typ: 28, data }];
+        ServerHandshake::new(cfg, server_inputs(), signer(Kind::P256))
+    };
+    for bad in [
+        &[][..],
+        &[0x40, 0x00],
+        &[0x00, 0x40],
+        &[0x02, 0x00],
+        &[0x40, 0x02],
+        &[0x40],
+        &[0x00, 0x40, 0x01],
+    ] {
+        assert!(matches!(limit(bad), Err(Error::Invalid(_))), "{bad:02x?}");
+    }
+    assert!(limit(&[0x40, 0x01]).is_ok());
+    // It is sent only to a client whose own limit no record can exceed; a smaller (or unreadable) one gets no
+    // answer, which leaves the extension unnegotiated (paragraph 9) instead of promising a limit that is not kept.
+    let answer = |offer: Option<Vec<u8>>| {
+        let mut ch = ch_for(0x1301, 0x001d);
+        if let Some(o) = offer {
+            ch.set(28, o);
+        }
+        let mut s = limit(&[0x40, 0x01]).unwrap();
+        s.handle_message(&ch.encode()).unwrap();
+        flight_of(drain(&mut s)).messages[0][4..].to_vec()
+    };
+    let none = exts(&[]);
+    let echoed = exts(&[(28, vec![0x40, 0x01])]);
+    assert_eq!(answer(None), none);
+    for small in [
+        vec![0x40, 0x00],
+        vec![0x02, 0x00],
+        vec![0x00, 0x40],
+        vec![0x00, 0x3f],
+        vec![],
+        vec![0x40],
+        vec![0x40, 0x01, 0x00],
+    ] {
+        assert_eq!(answer(Some(small.clone())), none, "{small:02x?}");
+    }
+    for large in [vec![0x40, 0x01], vec![0xff, 0xff]] {
+        assert_eq!(answer(Some(large.clone())), echoed, "{large:02x?}");
+    }
+}
+
 // ------------------------------------------------------------------ configuration
 
 #[test]
@@ -2112,7 +2165,7 @@ fn configuration_is_validated() {
             "{typ}"
         );
     }
-    for typ in [10u16, 28, 0x4242] {
+    for typ in [10u16, 0x4242] {
         assert!(
             new(&|c, _| c.extensions = vec![ServerExtension::Raw { typ, data: vec![] }]).is_none(),
             "{typ}"
@@ -2161,7 +2214,7 @@ fn unsolicited_extensions_are_not_sent() {
         &f.messages[0][4..],
         exts(&[(10, vec16(&[0, 0x17]))]).as_slice()
     );
-    ch.set(28, vec![0x40, 0x00]);
+    ch.set(28, vec![0x40, 0x01]);
     ch.set(0x4242, vec![]);
     let mut s = mk_server(|c| {
         c.extensions = vec![
@@ -3199,7 +3252,8 @@ fn a_client_certificate_with_two_entries_is_illegal_when_a_raw_key_was_negotiate
         (r, seen.lock().unwrap().clone(), s)
     };
     let rpk = CertificateType::RAW_PUBLIC_KEY;
-    // Raw type negotiated: two entries refused, one accepted (the entry is kept as the client's key).
+    // Raw type negotiated: two entries refused, one accepted. The entry is not the client's key yet: nothing is
+    // reported before the CertificateVerify and the Finished.
     let (r, _, mut s) = run(&[rpk], Some(vec![2]), 2);
     assert_eq!(r, Err(Error::Alert(Alert::IllegalParameter)));
     assert!(s.is_failed());
@@ -3210,7 +3264,7 @@ fn a_client_certificate_with_two_entries_is_illegal_when_a_raw_key_was_negotiate
     );
     let (r, _, s) = run(&[rpk], Some(vec![2]), 1);
     assert_eq!(r, Ok(()));
-    assert_eq!(s.client_certificates(), [vec![0x30, 0x03, 0]]);
+    assert!(s.client_certificates().is_empty());
     assert_eq!(s.client_certificate_type(), rpk);
     // X.509 negotiated (the client listed nothing): a chain of two is fine.
     let (r, _, s) = run(&[rpk, CertificateType::X509], None, 2);

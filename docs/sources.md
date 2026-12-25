@@ -617,3 +617,17 @@ paragraph 6, no duplicate entry and a recipient MAY abort with `illegal_paramete
 on it before the handshake completes, and a server that prefers another group than the key shares' SHOULD send it with every group it supports). Not read
 again: 4.3 table 1 (the earlier steps' reading stands: `supported_groups` is allowed in EncryptedExtensions and `certificate_authorities` in ClientHello and
 CertificateRequest). `docs/notes/tls13-optional-extensions.md`.
+
+## Audit package W1-C: TLS 1.3 server post-handshake authentication state and `record_size_limit` in `Raw` (branch `audit-w1-c`, 2026-12-25)
+
+- Read through `rfc_read`: RFC 9846 (PROPOSED STANDARD, current) section 4.7.2 paragraphs 1 to 3 (lines 3315-3341; no erratum on the section): the three
+  messages of an answer, the empty Certificate and Finished of a client that declines, "consecutively on the wire with no intervening messages of other
+  type or from other responses", and the delay a server must be prepared for. The text speaks of messages; whether an application data record between two
+  of them counts is not said there, and the server does not refuse one (it reports nothing about the unfinished answer instead).
+- Read through `rfc_read`: RFC 8449 (PROPOSED STANDARD, current, updates RFC 6066; errata none as of the tool's 2026-10-29 snapshot) section 4 paragraphs 1
+  to 14 and section 4.1 (lines 192-325): paragraph 4 (no protected record larger than the peer's limit once negotiated), 6 (2^14 + 1 is the TLS 1.3
+  maximum and what an endpoint that supports all record sizes sends; a server does not enforce an upper bound on the client's value), 8
+  (`record_overflow` for a record over the own limit), 9 (not negotiated: any size the protocol permits), 10 (below 64 is `illegal_parameter`), 11 (the
+  server's answer is in EncryptedExtensions). Not built: the server only refuses to configure or send an answer that would bind it.
+- Read through `rfc_read`: RFC 9846 section 4.5.3 paragraphs 1 to 4 (lines 3109-3169; no erratum on the section): the Finished is the last message of the
+  Authentication Block and what authenticates the handshake and the keys; a wrong one is `decrypt_error`.

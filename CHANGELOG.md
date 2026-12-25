@@ -32,6 +32,11 @@ These are defects of 0.1.0, fixed here.
 * The DTLS 1.2 server took an unprotected fatal alert after the handshake, during the hold after its last flight, and
   ended the association: anyone who could send from the client's address could close it. Unprotected alerts are now
   dropped once the peer's Finished has verified.
+* The TLS 1.3 server engine (`tls13::ServerHandshake`, a test peer) reported a client's chain as soon as its Certificate
+  parsed. A client already authenticated as A, with a post-handshake request outstanding, could send only a Certificate
+  naming B and have `client_certificates()` return B while `client_authenticated()` stayed true, without a
+  CertificateVerify. The chain is now reported only after the CertificateVerify was accepted and the Finished verified,
+  in the main handshake too, and a connection that failed reports no authenticated client.
 
 ### Breaking changes
 
@@ -81,6 +86,12 @@ New variants of enums that are not `non_exhaustive` (an exhaustive `match` needs
 | `tlskit-pki` | `spki::PublicKey` | `MlDsa`, `RsaPss` |
 
 Also: the trait `tlskit_cli::connect::View` has a new required method, `external_psk`.
+* `tls13::ServerHandshake::client_certificates()` is empty until the client's Finished verified (it used to return the
+  chain from the Certificate message on), and `client_certificates()`, `client_authenticated()` and
+  `client_signature_scheme()` are cleared when the connection fails.
+* `tls13::ServerExtension::Raw` with type 28 (`record_size_limit`) is refused with `Error::Invalid` unless its body is
+  `0x4001`, and is then sent only to a client whose own limit is at least 2^14 + 1: RFC 8449 is not built, and an answer
+  would bind the server to a limit it does not apply.
 
 ### Added
 
@@ -113,3 +124,5 @@ Also: the trait `tlskit_cli::connect::View` has a new required method, `external
   `NameSelector` through `ServerCredential::issuers`; and `supported_groups` in a TLS 1.3 server's EncryptedExtensions
   (`ServerExtension::SupportedGroups`, off by default) with `server_supported_groups` on the clients. Both are opt-in, so
   existing configurations send the same octets.
+* `tls13_server::PostHandshakeAuthOutcome` (`Pending`, `Authenticated`, `Declined`, non-exhaustive) and
+  `ServerHandshake::post_handshake_auth_outcome(context)`: how one post-handshake CertificateRequest was answered.
