@@ -57,7 +57,7 @@ Interoperability was checked once, by hand, on loopback against OpenSSL 3.5, Pyt
 design and the ladder, `docs/layout.md` the module map and the notes list, `docs/integration.md` what `rdpkit` asks of
 the library.
 
-The crates are published on crates.io at 0.1.1 (`tlskit`, `tlskit-io`, `tlskit-pki`, `tlskit-cli`; 0.1.0 on 2026-12-05, `ROADMAP.md` D1, and the security patch 0.1.1 on 2026-12-19 from the branch `release-0.1`, tag `v0.1.1`). A `v*` tag runs `release.yml`; `docs/publishing.md` and `docs/notes/packaging.md` say what a release needs, and a changed crate needs a version bump first. `main` is at 0.2.0, **not yet released**; `CHANGELOG.md` lists what breaks against 0.1.0 (0.1.1 changes no API).
+The crates are published on crates.io at 0.2.0 (`tlskit`, `tlskit-io`, `tlskit-pki`, `tlskit-cli`; 0.1.0 on 2026-12-05, `ROADMAP.md` D1, and the security patch 0.1.1 on 2026-12-19 from the branch `release-0.1`, tag `v0.1.1`; 0.2.0 on 2026-12-21 from commit 40b7396, with no `v0.2.0` tag in this repository). A `v*` tag runs `release.yml`; `docs/publishing.md` and `docs/notes/packaging.md` say what a release needs, and a changed crate needs a version bump first. `main` is at 0.3.0, **not yet released**; `CHANGELOG.md` lists what breaks against 0.2.0, and under 0.2.0 what that version breaks against 0.1.0 (0.1.1 changes no API).
 
 ## Usage
 

@@ -1,9 +1,10 @@
 # Publishing to crates.io
 
-Nothing here has been run. No crate is published, `publish = false` is set in `[workspace.package]` (so for the four
-packages `tlskit`, `tlskit-io`, `tlskit-pki` and `tlskit-cli`), and ROADMAP D1 (the name) is the owner's decision. This
-page prepares the setup so that a release is a tag push. What each package contains, the path-to-version changes and the
-order across the repositories are in `docs/notes/packaging.md`.
+Release state: `tlskit`, `tlskit-io`, `tlskit-pki` and `tlskit-cli` are on crates.io at 0.1.0 (2026-12-05), 0.1.1
+(2026-12-19, tag `v0.1.1`) and 0.2.0 (2026-12-21, from commit 40b7396; the repository has no `v0.2.0` tag). `main` is
+0.3.0, not yet released. This page was written before the first publish, to set things up so that a release is a tag push:
+"One-time setup" and "Exact commands" below are that preparation, kept as the record. What each package contains, the
+path-to-version changes and the order across the repositories are in `docs/notes/packaging.md`.
 
 The Trusted Publishing facts below come from the crates.io page <https://crates.io/docs/trusted-publishing> as read by
 the `rdpkit` session on 2026-12-05 (RFC 3691 is the design); this repository's session did **not** re-read it. Read it
@@ -60,8 +61,7 @@ Bump `version` in the root `Cargo.toml` and in the three members (the verify job
    `-p tlskit-io`, `-p tlskit-pki`, `-p tlskit-cli`, in that order.
 
 A published version cannot be deleted from crates.io, only yanked, so the dry run and the approval are the safety.
-Today the last step cannot succeed: `publish = false` makes `cargo publish` refuse, and the path dependencies have no
-version; that is the intended safety until the owner decides. The workflow was **not run**.
+No manifest sets `publish = false` now, and every path dependency carries a version.
 
 ### Waiting for the index between members
 
