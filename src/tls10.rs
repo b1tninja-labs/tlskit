@@ -630,6 +630,8 @@ pub struct Client<A: Authenticator> {
     any_ecdhe: bool,
     offered: Offered,
     server_extensions: Vec<(u16, Vec<u8>)>,
+    /// Every extension of the `ServerHello`, as received, for [`Client::server_hello_extensions`].
+    received_extensions: Vec<(u16, Vec<u8>)>,
     rng: Box<dyn Random + Send>,
     client_version: u16,
     hello_session_id: Vec<u8>,
@@ -834,6 +836,7 @@ impl<A: Authenticator> Client<A> {
             any_ecdhe,
             offered,
             server_extensions: Vec::new(),
+            received_extensions: Vec::new(),
             rng,
             client_random,
             server_random: [0; 32],
@@ -923,6 +926,13 @@ impl<A: Authenticator> Client<A> {
     #[must_use]
     pub fn server_extensions(&self) -> &[(u16, Vec<u8>)] {
         &self.server_extensions
+    }
+
+    /// Every extension of the `ServerHello`, in the order received, as `(type, extension_data)`, recorded before the
+    /// extensions are checked. Empty before the `ServerHello`.
+    #[must_use]
+    pub fn server_hello_extensions(&self) -> &[(u16, Vec<u8>)] {
+        &self.received_extensions
     }
 
     /// The 48-octet master secret, once derived and until the connection is forgotten. It is a key: for a key-log
@@ -1660,6 +1670,7 @@ impl<A: Authenticator> Client<A> {
 
     /// Checks the `ServerHello` extensions; returns `(extended master secret agreed, renegotiation_info seen)`.
     fn check_server_extensions(&mut self, extensions: &[(u16, &[u8])]) -> Step<(bool, bool)> {
+        self.received_extensions = extensions.iter().map(|(t, d)| (*t, d.to_vec())).collect();
         let mut seen: Vec<u16> = Vec::new();
         let (mut ems, mut reneg) = (false, false);
         for (t, data) in extensions {

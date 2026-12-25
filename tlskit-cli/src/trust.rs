@@ -96,6 +96,22 @@ pub struct AuthRecord {
     /// The OCSP responses the server stapled, as (index of the certificate, octets). Counted and never judged: the
     /// tool parses no OCSP response.
     pub ocsp: Vec<(usize, usize)>,
+    /// The same responses as received, as (index of the certificate, DER octets), for the detail report. At most
+    /// [`MAX_STAPLES`] are kept. Never judged.
+    pub staples: Vec<(usize, Vec<u8>)>,
+}
+
+/// How many stapled responses one handshake's record keeps.
+pub const MAX_STAPLES: usize = 16;
+
+impl AuthRecord {
+    /// Records one stapled response: its size, and its octets while there is room.
+    fn staple(&mut self, status: &CertificateStatus<'_>) {
+        self.ocsp.push((status.entry, status.response.len()));
+        if self.staples.len() < MAX_STAPLES {
+            self.staples.push((status.entry, status.response.to_vec()));
+        }
+    }
 }
 
 impl Default for AuthRecord {
@@ -107,6 +123,7 @@ impl Default for AuthRecord {
             signature: Signature::NotChecked,
             trust_failure: None,
             ocsp: Vec::new(),
+            staples: Vec::new(),
         }
     }
 }
@@ -155,10 +172,7 @@ impl CliAuth {
 
 impl Authenticator for CliAuth {
     fn on_certificate_status(&mut self, status: &CertificateStatus<'_>) -> Verdict {
-        self.record
-            .borrow_mut()
-            .ocsp
-            .push((status.entry, status.response.len()));
+        self.record.borrow_mut().staple(status);
         Verdict::Accept
     }
 
@@ -236,10 +250,7 @@ impl AcceptAny {
 
 impl Authenticator for AcceptAny {
     fn on_certificate_status(&mut self, status: &CertificateStatus<'_>) -> Verdict {
-        self.record
-            .borrow_mut()
-            .ocsp
-            .push((status.entry, status.response.len()));
+        self.record.borrow_mut().staple(status);
         Verdict::Accept
     }
 
@@ -281,10 +292,7 @@ impl Observer {
 
 impl Authenticator for Observer {
     fn on_certificate_status(&mut self, status: &CertificateStatus<'_>) -> Verdict {
-        self.record
-            .borrow_mut()
-            .ocsp
-            .push((status.entry, status.response.len()));
+        self.record.borrow_mut().staple(status);
         Verdict::Accept
     }
 

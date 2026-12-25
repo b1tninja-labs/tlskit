@@ -386,6 +386,29 @@ pub const fn deobfuscate_age(obfuscated: u32, age_add: u32) -> u32 {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// What a received ticket says about itself.
+
+/// The facts of a `NewSessionTicket` a client received, without the ticket: what a report may show. The ticket itself
+/// (a linkable identifier), the nonce and `ticket_age_add` are not here, and no key is.
+///
+/// A client engine records one for every ticket message it accepts, whether or not resumption is switched on (a
+/// ticket that is not kept for resumption is still counted here).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TicketInfo {
+    /// TLS 1.3 `ticket_lifetime` (RFC 9846 section 4.7.1) or TLS 1.2 `ticket_lifetime_hint` (RFC 5077 section 3.3), in
+    /// seconds, as sent.
+    pub lifetime_secs: u32,
+    /// TLS 1.3: `max_early_data_size` of the ticket's `early_data` extension, when it carried one (the ticket may then
+    /// be used for 0-RTT). Always `None` for TLS 1.2.
+    pub max_early_data_size: Option<u32>,
+    /// The length of the ticket in octets.
+    pub ticket_len: usize,
+}
+
+/// How many [`TicketInfo`] values a client engine keeps; later tickets are counted and their facts dropped.
+pub(crate) const MAX_TICKET_INFO: usize = 16;
+
+// ---------------------------------------------------------------------------------------------------------------
 // `NewSessionTicket` (TLS 1.3).
 
 /// A decoded TLS 1.3 `NewSessionTicket` message body (RFC 9846 section 4.7.1).

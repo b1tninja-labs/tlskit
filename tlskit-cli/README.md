@@ -14,6 +14,7 @@ tlskit inspect capture.hex                                  # decode a captured 
 tlskit cert chain.pem                                       # display-only summary, fingerprints, the --pin text
 tlskit cert example.org:443                                 # the chain a server presents: observed, NOT trusted
 tlskit cert example.org:443 --show expiry,spki-pin          # bare values for a script, one per line
+tlskit cert example.org:443 --show chain-order,sct-count    # is the chain in order (by name), how many SCTs
 tlskit expiry a.example:443 b.example:443 --within 14d      # exit 6 when a certificate is expiring, 7 when unchecked
 tlskit connect example.org:443 --pin ... --address 192.0.2.7   # that address, the name stays for SNI
 tlskit cert mail.example.org:25 --starttls smtp             # also imap, pop3, ftp, ldap, xmpp, postgres, mysql, nntp, sieve

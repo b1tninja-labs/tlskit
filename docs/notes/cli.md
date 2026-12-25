@@ -304,6 +304,15 @@ one day and of a hundred years, and the chain test holds from 2026 until 2031.
 * `cert FILE --json` is still one object with no `result` line (unchanged, a test parses stdout as one object).
 * The list of bidirectional formatting characters is from memory, unverified (`docs/sources.md`).
 
+## Branch `cli-handshake-detail` (2026-12-25): the handshake detail
+
+`connect` and `cert HOST:PORT` also print what the server sent beyond the negotiated parameters: its extensions by name and code
+point, the stapled OCSP response (octets only, marked not decoded and not verified), signed certificate timestamps (decoded, marked
+not verified), a request for a client certificate, `supported_groups`, a HelloRetryRequest, session ticket facts and the order of
+the chain by name. `cert HOST:PORT` asks for the staple and the timestamps by default. The reading record, the decisions, the core
+accessors that were added and the mutation table are in `docs/notes/cli-handshake-detail.md`; the code is `src/detail.rs` and
+`src/sct.rs`, the tests `tests/detail.rs` (10, and 2 ignored stubs of open rows).
+
 ## Core changes (the core stays unchanged except for these accessors; the second facade pass added more, see `tls-facade2.md`)
 
 | Change | Why |

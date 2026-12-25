@@ -26,6 +26,7 @@ pub mod cert;
 pub mod certs;
 pub mod common;
 pub mod connect;
+pub mod detail;
 pub mod dtls_cmd;
 pub mod expiry;
 pub mod facts;
@@ -41,6 +42,7 @@ pub mod pretls;
 pub mod probe;
 pub mod proxy;
 pub mod reach;
+pub mod sct;
 pub mod session;
 pub mod show;
 pub mod starttls;
@@ -91,6 +93,7 @@ fn examples(name: &str) -> &'static [&'static str] {
             "tlskit connect example.org:443 --pin spki-sha256:<hex> --show version,suite,alpn",
             "tlskit connect mail.example.org:587 --starttls smtp --pin spki-sha256:<hex>",
             "tlskit connect example.org:443 --pin spki-sha256:<hex> --proxy http://proxy.example:3128 --proxy-auth-file proxy.txt",
+            "tlskit connect example.org:443 --pin spki-sha256:<hex> --ocsp --sct --json",
         ],
         "listen" => &[
             "tlskit listen 4433 --cert chain.pem --key key.pem --reply hello",
@@ -112,6 +115,9 @@ fn examples(name: &str) -> &'static [&'static str] {
             "tlskit cert example.org:443 --save-chain - > chain.pem",
             "tlskit cert mail.example.org:25 --starttls smtp",
             "tlskit cert example.org:443 --proxy socks5h://127.0.0.1:9050",
+            "tlskit cert example.org:443 --show chain-order,root-sent,sct-count,tickets",
+            "tlskit cert example.org:443 --show ocsp-staple | xxd -r -p > staple.der",
+            "tlskit cert example.org:443 --no-ocsp --no-sct --ticket-wait 0",
             "tlskit cert chain.pem",
             "tlskit cert chain.pem --show fingerprint --cert-index 1",
             "tlskit cert server.der --json",

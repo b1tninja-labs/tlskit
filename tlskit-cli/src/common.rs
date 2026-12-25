@@ -34,6 +34,11 @@ pub fn client_flags() -> Vec<Flag> {
             help: "ask the server to staple an OCSP response (status_request, RFC 6066 section 8); its size is shown and it is NOT validated (the tool parses no OCSP response)",
         },
         Flag {
+            name: "sct",
+            value: None,
+            help: "ask the server for Signed Certificate Timestamps in the handshake (signed_certificate_timestamp, RFC 6962 section 3.3.1); they are decoded and shown and NOT verified (the tool knows no log)",
+        },
+        Flag {
             name: "min-version",
             value: Some("1.2|1.3"),
             help: "lowest protocol version (default 1.2)",
@@ -465,6 +470,8 @@ pub struct ClientSettings {
     pub fallback_scsv: bool,
     /// `--ocsp`: send `status_request` (RFC 6066 section 8).
     pub ocsp: bool,
+    /// `--sct`: send `signed_certificate_timestamp` (RFC 6962 section 3.3.1).
+    pub sct: bool,
     /// `--cnsa2`: the preset of [`tlskit::tls::Config::cnsa2`]; the version, suite, group and scheme settings above are
     /// then not used.
     pub cnsa2: bool,
@@ -526,8 +533,23 @@ impl ClientSettings {
             legacy_floor: legacy_floor(args)?,
             fallback_scsv: args.flag("fallback-scsv"),
             ocsp: args.flag("ocsp"),
+            sct: args.flag("sct"),
             cnsa2: args.flag("cnsa2"),
         })
+    }
+
+    /// Whether the hello really carries `signed_certificate_timestamp`: `--sct`, and a ceiling of TLS 1.2 or later
+    /// (the engine for TLS 1.0 and 1.1 builds its own hello, without it).
+    #[must_use]
+    pub fn sct_offered(&self) -> bool {
+        self.sct && (self.cnsa2 || self.ceiling >= ProtocolVersion::Tls12)
+    }
+
+    /// Whether the hello really carries `status_request`: `--ocsp`, and a ceiling of TLS 1.2 or later (the engine for
+    /// TLS 1.0 and 1.1 does not ask for a staple).
+    #[must_use]
+    pub fn ocsp_offered(&self) -> bool {
+        self.ocsp && (self.cnsa2 || self.ceiling >= ProtocolVersion::Tls12)
     }
 
     /// Builds the facade configuration.
@@ -549,6 +571,18 @@ impl ClientSettings {
     }
 
     fn build_config(&self, store: Option<SessionStoreHandle>) -> Result<Config, String> {
+        let config = self.build_config_without_sct(store)?;
+        Ok(if self.sct {
+            config.with_signed_certificate_timestamps()
+        } else {
+            config
+        })
+    }
+
+    fn build_config_without_sct(
+        &self,
+        store: Option<SessionStoreHandle>,
+    ) -> Result<Config, String> {
         if self.cnsa2 {
             let mut p = Config::cnsa2();
             p.server_name = Some(self.server_name.clone());

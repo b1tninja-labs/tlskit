@@ -146,6 +146,8 @@ const ALPN: u16 = 16;
 const SUPPORTED_VERSIONS: u16 = extension_type::SUPPORTED_VERSIONS;
 /// `session_ticket` (RFC 5077 section 3.2, as read for `resume12.md`).
 const SESSION_TICKET: u16 = 35;
+/// `signed_certificate_timestamp` (IANA TLS ExtensionType Values, value 18; RFC 6962 section 3.3.1, read).
+const SIGNED_CERTIFICATE_TIMESTAMP: u16 = 18;
 
 const X25519: u16 = 0x001d;
 const SECP256R1: u16 = 0x0017;
@@ -566,6 +568,8 @@ pub struct Config {
     /// Made by [`Cnsa2Builder::build`] (see [`crate::cnsa2`]); no setter exists.
     cnsa2: bool,
     external_psks_with_certificate: Vec<ExternalPsk>,
+    /// Set by [`Config::with_signed_certificate_timestamps`].
+    signed_certificate_timestamps: bool,
 }
 
 /// The settings of a [`Config`] before validation. [`ConfigBuilder::default`] is the safe default: TLS 1.2 to TLS 1.3,
@@ -930,6 +934,7 @@ impl ConfigBuilder {
             legacy_ems: self.legacy_extended_main_secret,
             external_psks_with_certificate: self.external_psks_with_certificate,
             cnsa2: false,
+            signed_certificate_timestamps: false,
         })
     }
 }
@@ -1041,6 +1046,40 @@ impl Config {
     #[must_use]
     pub const fn is_cnsa2(&self) -> bool {
         self.cnsa2
+    }
+
+    /// Offers `signed_certificate_timestamp` (RFC 6962 section 3.3.1: a ClientHello extension with empty
+    /// `extension_data`), so that a server may send Signed Certificate Timestamps in the handshake: in an extension of
+    /// its `ServerHello` in TLS 1.2 and below, in an extension of a `CertificateEntry` in TLS 1.3 (RFC 9846 section
+    /// 4.5.1.1). Off unless this is called.
+    ///
+    /// **The crate does nothing with the answer.** It parses no SCT, knows no log and verifies no SCT signature; the
+    /// octets are the caller's to read, from [`Client::server_hello_extensions`] or
+    /// [`Client::certificate_entry_extensions`], and a caller that does not read them gains nothing by asking. A
+    /// handshake of TLS 1.1 or below that this client starts with a ceiling at those versions is not asked (the legacy
+    /// engine builds that hello).
+    #[must_use]
+    pub const fn with_signed_certificate_timestamps(mut self) -> Self {
+        self.signed_certificate_timestamps = true;
+        self
+    }
+
+    /// Whether `signed_certificate_timestamp` is offered ([`Config::with_signed_certificate_timestamps`]).
+    #[must_use]
+    pub const fn signed_certificate_timestamps(&self) -> bool {
+        self.signed_certificate_timestamps
+    }
+
+    /// The extension types the hello carries whose answer the TLS 1.2 and legacy engines keep without interpreting.
+    fn uninterpreted_extensions(&self) -> Vec<u16> {
+        let mut v = Vec::new();
+        if !self.alpn.is_empty() {
+            v.push(ALPN);
+        }
+        if self.signed_certificate_timestamps {
+            v.push(SIGNED_CERTIFICATE_TIMESTAMP);
+        }
+        v
     }
 
     /// The lowest version accepted.
@@ -1239,11 +1278,7 @@ impl Config {
     fn tls12_offered(&self, send_ems: bool) -> Offered {
         Offered {
             extended_master_secret: self.ems != ExtendedMainSecret::Off && send_ems,
-            extensions: if self.alpn.is_empty() {
-                Vec::new()
-            } else {
-                vec![ALPN]
-            },
+            extensions: self.uninterpreted_extensions(),
             alpn: self.alpn_data(),
             status_request: self.certificate_status,
         }
@@ -1689,6 +1724,13 @@ impl<A: Authenticator> Client<A> {
         if let Some(data) = config.alpn_data() {
             extensions.push(ClientExtension::Raw { typ: ALPN, data });
         }
+        if config.signed_certificate_timestamps {
+            // RFC 6962 section 3.3.1: empty `extension_data`.
+            extensions.push(ClientExtension::Raw {
+                typ: SIGNED_CERTIFICATE_TIMESTAMP,
+                data: Vec::new(),
+            });
+        }
         extensions
     }
 
@@ -1990,6 +2032,11 @@ impl<A: Authenticator> Client<A> {
                     Ok(())
                 })?;
             }
+            if config.signed_certificate_timestamps {
+                // RFC 6962 section 3.3.1: empty `extension_data`.
+                w.u16(SIGNED_CERTIFICATE_TIMESTAMP);
+                w.u16(0);
+            }
             if let Some(ticket) = plan.and_then(|p| p.ticket_extension.as_deref()) {
                 w.u16(SESSION_TICKET);
                 w.vec16(|w| {
@@ -2213,11 +2260,7 @@ impl<A: Authenticator> Client<A> {
         let engine_rng = Box::new(FailClosedRandom::with_flag(rng, self.rng_failed.clone()));
         let offered = tls10::Offered {
             extended_master_secret: config.ems != ExtendedMainSecret::Off,
-            extensions: if config.alpn.is_empty() {
-                Vec::new()
-            } else {
-                vec![ALPN]
-            },
+            extensions: config.uninterpreted_extensions(),
             alpn: config.alpn_data(),
         };
         let c10 = if self.store.is_some() {
@@ -2652,6 +2695,107 @@ impl<A: Authenticator> Client<A> {
             Inner::Tls12(_) => Err(Error::Unsupported("TLS 1.2 has no KeyUpdate")),
             Inner::Legacy(_) => Err(Error::Unsupported("TLS 1.0 and 1.1 have no KeyUpdate")),
             Inner::Failed | Inner::Pending(_) => Err(Error::Invalid("connection is closed")),
+        }
+    }
+
+    /// The extensions of the `ServerHello` the handshake went on with, in the order received, as
+    /// `(type, extension_data)`, whatever version it selected; empty before it. For TLS 1.3 these are the few that
+    /// message may carry (the selected version, the server's key share, a selected PSK index); the rest of a TLS 1.3
+    /// server's answers are in [`Client::encrypted_extensions`]. The crate has checked them; this is for a caller that
+    /// reports what a server sent, or reads the answer to an extension the crate offers without interpreting
+    /// ([`Config::with_signed_certificate_timestamps`]).
+    #[must_use]
+    pub fn server_hello_extensions(&self) -> &[(u16, Vec<u8>)] {
+        if self.undecided.is_some() {
+            return &[];
+        }
+        match &self.inner {
+            Inner::Tls13(c) => c.handshake().server_hello_extensions(),
+            Inner::Tls12(c) => c.handshake().server_hello_extensions(),
+            Inner::Legacy(c) => c.server_hello_extensions(),
+            Inner::Failed | Inner::Pending(_) => &[],
+        }
+    }
+
+    /// TLS 1.3: the extensions of the server's `EncryptedExtensions`, in the order received, as
+    /// `(type, extension_data)`. Empty before that message and for TLS 1.2 and below, which have no such message.
+    #[must_use]
+    pub fn encrypted_extensions(&self) -> &[(u16, Vec<u8>)] {
+        match &self.inner {
+            Inner::Tls13(c) if self.undecided.is_none() => c.handshake().server_extensions(),
+            _ => &[],
+        }
+    }
+
+    /// TLS 1.3: the extensions of the `HelloRetryRequest`, when the server sent one before its `ServerHello` (the
+    /// group it asked a key share for, a cookie). `None` when the handshake had no retry, and for TLS 1.2 and below.
+    #[must_use]
+    pub fn hello_retry_request_extensions(&self) -> Option<&[(u16, Vec<u8>)]> {
+        match &self.inner {
+            Inner::Tls13(c) if self.undecided.is_none() => {
+                c.handshake().hello_retry_request_extensions()
+            }
+            _ => None,
+        }
+    }
+
+    /// TLS 1.3: the extensions of each `CertificateEntry` of the server's `Certificate`, one list per certificate of
+    /// [`Client::peer_certificates`] in the same order. A stapled OCSP response is among them (and is also given to the
+    /// Authenticator); Signed Certificate Timestamps are, for a client that asked
+    /// ([`Config::with_signed_certificate_timestamps`]). Empty for TLS 1.2 and below.
+    #[must_use]
+    pub fn certificate_entry_extensions(&self) -> &[Vec<(u16, Vec<u8>)>] {
+        match &self.inner {
+            Inner::Tls13(c) if self.undecided.is_none() => {
+                c.handshake().certificate_entry_extensions()
+            }
+            _ => &[],
+        }
+    }
+
+    /// The server's request for a client certificate, as received: the signature schemes, the names of the acceptable
+    /// CAs and, for TLS 1.2, the certificate types. `None` when the server asked for none, and for TLS 1.0 and 1.1
+    /// (the legacy engine does not report its request). The engine has answered the request from
+    /// [`Client::set_client_credentials`]; this is for showing it.
+    #[must_use]
+    pub fn certificate_request_info(&self) -> Option<&crate::auth::CertificateRequestInfo> {
+        if self.undecided.is_some() {
+            return None;
+        }
+        match &self.inner {
+            Inner::Tls13(c) => c.handshake().certificate_request_info(),
+            Inner::Tls12(c) => c.handshake().certificate_request_info(),
+            Inner::Legacy(_) | Inner::Failed | Inner::Pending(_) => None,
+        }
+    }
+
+    /// The facts of the session tickets the server has sent so far, oldest first, without the tickets: lifetime, the
+    /// early data limit (TLS 1.3) and length. TLS 1.3 tickets arrive after the handshake, so the list grows as input is
+    /// handled, and at most 16 are kept ([`Client::tickets_received`] counts all); a TLS 1.2 server sends at most one,
+    /// in the handshake, and only to a client that offered `session_ticket` (which this client does with
+    /// [`ConfigBuilder::resumption`]). They are recorded whether or not resumption is on.
+    #[must_use]
+    pub fn ticket_info(&self) -> Vec<crate::resume::TicketInfo> {
+        if self.undecided.is_some() {
+            return Vec::new();
+        }
+        match &self.inner {
+            Inner::Tls13(c) => c.handshake().ticket_info().to_vec(),
+            Inner::Tls12(c) => c.handshake().ticket_info().into_iter().collect(),
+            Inner::Legacy(_) | Inner::Failed | Inner::Pending(_) => Vec::new(),
+        }
+    }
+
+    /// How many session ticket messages the server has sent so far.
+    #[must_use]
+    pub fn tickets_received(&self) -> usize {
+        if self.undecided.is_some() {
+            return 0;
+        }
+        match &self.inner {
+            Inner::Tls13(c) => c.handshake().tickets_received(),
+            Inner::Tls12(c) => usize::from(c.handshake().ticket_info().is_some()),
+            Inner::Legacy(_) | Inner::Failed | Inner::Pending(_) => 0,
         }
     }
 

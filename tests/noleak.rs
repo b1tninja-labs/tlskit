@@ -1142,6 +1142,18 @@ const INVENTORY: &[(&str, &str, Class, &str)] = &[
     ),
     (
         "auth.rs",
+        "CertificateRequestInfo",
+        Class::Public,
+        "a server's request for a client certificate as received: schemes, CA names and the extensions of the message",
+    ),
+    (
+        "resume.rs",
+        "TicketInfo",
+        Class::Public,
+        "three numbers a NewSessionTicket carries in the clear (lifetime, early data limit, length); no ticket, nonce or key",
+    ),
+    (
+        "auth.rs",
         "RawPublicKeyAuth",
         Class::Public,
         "what a peer sent: its public key (a SubjectPublicKeyInfo), the signed content and the signature",
