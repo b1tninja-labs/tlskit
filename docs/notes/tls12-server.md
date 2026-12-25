@@ -188,3 +188,18 @@ private) gained the same. Callers that restore persisted sessions pass `None`; s
 server_name.
 
 Mutations (each one at a time, reverted): comparison disabled (`if false && ...`): `review12::server_does_not_resume_a_session_for_a_different_server_name` and `loopback::tls12_resumption_requires_the_same_server_name` fail; name not stored in the ticket (`None` passed to `issue`): `loopback::tls12_resumption_by_ticket` and the new loopback test fail; name not stored in the cache (`None` to `insert`): `tls12_resumption_by_session_id`, `tls12_a_failed_connection_makes_the_server_forget_the_session` and the new test fail.
+
+## Audit package W1-G (2026-12-25)
+
+Changes from the audit, each with the mutation that its test caught. Where a section above says otherwise, this one is the later word.
+
+* **Data after our `close_notify`.** `Server::close` on an established connection sets a flag and `on_record` then drops application data
+  (RFC 5246 section 7.2.1: the side that closes need not wait, so the client may still have been sending). Before, such a record was a fatal
+  `unexpected_message` after the `close_notify` and an error to the caller. The flag is set only when the handshake was complete: data
+  before that stays `unexpected_message`, also under the keys of a client whose Finished has not arrived. Mutation: `self.closing = true`
+  regardless, caught by `tls12_server::data_in_flight_when_the_server_closes_is_dropped` (the unfixed code failed the same test at its first
+  `handle_input`). The DTLS 1.2 server (`dtls_server`) has its own record loop and was not looked at here.
+* **A renewed ticket keeps the session's creation time.** `Resumption12::renew` seals the `Found` it was given, `created_ms` included; `issue`
+  is for a full handshake and stamps the caller's clock. Mutation: `created_ms: self.now_ms` in `renew`, caught by the unit test
+  `tls12_server_resume::tests::a_renewed_ticket_keeps_the_creation_time_of_the_session` and by
+  `loopback::tls12_a_renewed_ticket_keeps_the_age_of_the_session`.
