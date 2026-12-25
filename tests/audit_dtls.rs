@@ -985,7 +985,8 @@ fn retransmission_timer_boundaries() {
         t.handle_event(500, TEvent::FlightSent { last: false }),
         Action::None
     );
-    assert_eq!(t.next_deadline(), Some(1_500));
+    // The timer that was running when the duplicate came keeps its deadline (`dtls_timer::duplicates_cannot_postpone_the_budget`).
+    assert_eq!(t.next_deadline(), Some(1_000));
 }
 
 #[test]

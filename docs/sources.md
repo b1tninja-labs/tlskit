@@ -633,3 +633,20 @@ Record numbers of a stateless DTLS 1.3 server and the full association table (br
 and "stateless" and has no rule for how a server that keeps no state numbers its HelloRetryRequest and its ServerHello: numbering each answer from the ClientHello record it
 answers is this crate's decision. RFC 6347 section 4.2.1 paragraphs 17 and 21 state that rule for the HelloVerifyRequest and the ServerHello of DTLS 1.2 (located with
 `rfc_grep`, the two sentences read; the section was not re-read in full).
+
+## DTLS connection and flight robustness (audit package W1-B, 2026-12-25)
+
+Through `rfc_read` (RFC 9147, PROPOSED STANDARD, current, updated by RFC 9853), in full: section 4.2.2 (L642-666; paragraph 3, the epoch bits name the most recent
+past epoch with matching bits), 4.5.2 (L879-903; paragraph 3, invalid records do not affect retransmission timers), 5.8.1 (L1495-1616; paragraph 7, the four ways
+out of WAITING, of which items 2 and 3 re-arm the timer on an ACK and on a retransmitted flight), 5.8.2 (L1617-1660), 7 with 7.1 to 7.3 (L1967-2131; 7 paragraph
+7, the epoch of an ACK; 7.1 paragraphs 5 and 8, an explicit ACK of a flight that cannot be answered at once and the empty ACK; 7.2 paragraph 1), 8 (L2132-2226;
+paragraphs 1 and 3) and 9 (L2227-2343; paragraphs 6 and 9). `rfc_errata RFC9147 status=all` (ten entries, the first seven returned and read, three not paged): one verified (eid 8100, editorial); of the reported ones eid 8047
+(section 8, the switch to the new keys after the KeyUpdate and all before it are acknowledged) is what the sender already follows, eid 8048 and 8050 change
+nothing here. RFC 6347 (OBSOLETE, by RFC 9147 which is DTLS 1.3 only) section 4.2.4 by `rfc_grep` for the duplicate rule: paragraphs 22 and 23 (L1277-1285) say the
+flight is retransmitted and the retransmit timer reset. Not a requirement of either document, and so this crate's policy (`docs/notes/dtls-timer.md`,
+`docs/notes/dtls13-handshake.md`): a resend caused by input that tells nothing new keeps the running deadline; sixteen `RequestConnectionId` messages may be unanswered. **Against a requirement,
+and declared as such:** a plaintext ACK does not complete a ClientHello flight and what it names is sent again at the next timer expiry, where section 7.2
+paragraph 1 (L2090-2108, read again 2026-12-25; one erratum reported on the section, not decided) says an implementation MUST cancel all retransmissions of a
+flight once all its messages are acknowledged and MUST treat a record as acknowledged if it appears in any ACK. The paragraph makes no exception for an
+unprotected ACK. The departure is limited to a client's flight of epoch 0 only and an ACK that is not protected; it waits for the owner as `ROADMAP.md` D28, and
+rows 7.2-1b and 7.2-1c of `docs/compliance/rfc9147.tsv` are `partial` until it is decided. Not read for this change: RFC 9146, RFC 9853.

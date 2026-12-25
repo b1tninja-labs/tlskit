@@ -136,7 +136,8 @@ fn duplicate_retransmits_without_backoff_or_count() {
     assert_eq!(m.retransmits(), 0);
     assert_eq!(m.interval_ms(), 1000);
     m.handle_event(610, SENT);
-    assert_eq!(m.next_deadline(), Some(1610));
+    // The timer that was running keeps its deadline (`duplicates_cannot_postpone_the_budget`).
+    assert_eq!(m.next_deadline(), Some(1000));
     // A complete flight that is not new is a duplicate too.
     let rep = Event::PeerFlightReceived {
         complete: true,
@@ -450,4 +451,67 @@ fn deterministic_for_the_same_inputs() {
     assert_eq!(run(1), run(1));
     assert_eq!(run(99), run(99));
     assert_ne!(run(1), run(99));
+}
+
+/// A peer duplicate needs no key. It brings the flight again (at the limited rate) but the timer that was running keeps
+/// its deadline, so the budget ends an unanswered handshake when it would without the duplicates.
+#[test]
+fn duplicates_cannot_postpone_the_budget() {
+    let cfg = Config {
+        max_retransmits: 4,
+        ..Config::default()
+    };
+    let run = |duplicates: bool| {
+        let mut m = Retransmitter::new(Role::Client, cfg);
+        m.handle_event(0, Event::FlightSent { last: false });
+        let (mut now, mut next_dup, mut sent) = (0u64, 600u64, 0u32);
+        while now < 500_000 {
+            now = m.next_deadline().map_or(next_dup, |d| d.min(next_dup));
+            if now == next_dup {
+                next_dup += 600;
+                if duplicates && m.handle_event(now, Event::PeerDuplicate) == Action::Retransmit {
+                    sent += 1;
+                    m.handle_event(now, Event::FlightSent { last: false });
+                }
+            }
+            match m.handle_timeout(now) {
+                Action::Fail => return (Some(now), sent, m.retransmits()),
+                Action::Retransmit => {
+                    sent += 1;
+                    m.handle_event(now, Event::FlightSent { last: false });
+                }
+                _ => {}
+            }
+        }
+        (None, sent, m.retransmits())
+    };
+    // Expiries at 1, 3, 7 and 15 seconds retransmit; the one at 31 seconds is the failure.
+    let (quiet_end, quiet_sent, quiet_count) = run(false);
+    assert_eq!((quiet_end, quiet_sent, quiet_count), (Some(31_000), 4, 4));
+    let (end, sent, count) = run(true);
+    assert_eq!(end, Some(31_000), "a duplicate every 600 ms");
+    assert_eq!(count, 4, "only timer expiries count");
+    assert!(sent > quiet_sent, "the duplicates were answered: {sent}");
+    // A duplicate never makes the timer earlier either: the deadline after one is the one before it.
+    let mut m = Retransmitter::new(Role::Client, cfg);
+    m.handle_event(0, Event::FlightSent { last: false });
+    assert_eq!(m.next_deadline(), Some(1_000));
+    assert_eq!(
+        m.handle_event(700, Event::PeerDuplicate),
+        Action::Retransmit
+    );
+    assert_eq!(m.next_deadline(), None, "SENDING: the caller transmits");
+    m.handle_event(700, Event::FlightSent { last: false });
+    assert_eq!(m.next_deadline(), Some(1_000));
+    // The next flight starts its own timer.
+    m.handle_event(
+        800,
+        Event::PeerFlightReceived {
+            complete: true,
+            new: true,
+            last: false,
+        },
+    );
+    m.handle_event(900, Event::FlightSent { last: false });
+    assert_eq!(m.next_deadline(), Some(1_900));
 }
