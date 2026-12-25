@@ -146,8 +146,9 @@ signatures).
   place the secrets are dropped and the alert queued; the alert record is written under the current sending keys. A received
   fatal alert yields `Event::AlertReceived`, no output. After `close_notify` from the peer all further input is ignored
   (section 6.1).
-* Not done: padding of outgoing records (`write_padded` is the record layer's), `record_size_limit` (the server's extension is
-  surfaced by `Handshake::server_extensions`, not applied), early-data skipping (client never sends it), client-initiated
+* Not done: padding of outgoing records (`write_padded` is the record layer's), `record_size_limit` as a typed extension (through `ClientExtension::Raw`
+  only 2^14 + 1 may be offered; the server's answer is checked, surfaced by `Handshake::peer_record_size_limit` and applied by `Client`
+  to what it sends: `tests/client_hardening13.rs`), early-data skipping (client never sends it), client-initiated
   KeyUpdate by the application (the engine's `key_update` is called by `send_application_data` only when the record layer
   asks).
 * The trace test `rfc8448_records_through_the_client_byte_for_byte` feeds the RFC's server records (whole, 7 octets at a

@@ -553,6 +553,7 @@ RFC 9973 beside certificates and DTLS 1.3 preset resumption (branch `cnsa-psk`, 
 - RFC 6066 §4 gives 805 octets as the longest record at 2^9 and does not count the explicit CBC IV of TLS 1.1 and 1.2;
   the receiver here counts it (IV, then content, MAC and up to 256 octets of padding in whole blocks).
 - Not read: RFC 8449 beyond §5 (`record_size_limit` is not built here).
+  (Superseded 2026-12-25: §4 was read for the TLS 1.3 client hardening; see that entry.)
 DTLS 1.3 engine options and the peer address update (branch `w18-dtls13`, 2026-12-13; details and `cite:` line ranges in `docs/notes/dtls13-rest.md`
 sections 7 and 8), through `rfc_read`, `rfc_grep`, `rfc_info` and `rfc_errata`: RFC 9147 sections 5.8, 5.9, 7 and 11 paragraph 7 (errata 8100 verified;
 8047, 8048, 8050, 8051, 8066, 8067, 8107, 8108, 8141 reported); RFC 9846 sections 7.1 (Figure 5) and 7.5; RFC 9146 section 6 (current, updated by
@@ -617,3 +618,26 @@ paragraph 6, no duplicate entry and a recipient MAY abort with `illegal_paramete
 on it before the handshake completes, and a server that prefers another group than the key shares' SHOULD send it with every group it supports). Not read
 again: 4.3 table 1 (the earlier steps' reading stands: `supported_groups` is allowed in EncryptedExtensions and `certificate_authorities` in ClientHello and
 CertificateRequest). `docs/notes/tls13-optional-extensions.md`.
+
+## TLS 1.3 client hardening (branch `audit-w1-d`, 2026-12-25)
+
+For `tests/client_hardening13.rs` and the changes to `src/tls13.rs` and `src/tls13_client.rs`.
+
+- Read through `rfc_read`: RFC 9846 (PROPOSED STANDARD, current) §4.7.2 (post-handshake authentication: the client's
+  answer and its `unexpected_message` without `post_handshake_auth`), §4.7.3 (KeyUpdate: the answer before the next
+  Application Data record, one update for several requests received while silent, the 2^48-1 limit), §6.1 (closure
+  alerts: the sender of `close_notify` sends no more messages; the read side is not affected). Through `rfc_grep`:
+  §5.1 paragraph 3 (handshake messages do not span key changes; the messages before one end their record, else
+  `unexpected_message`).
+- Read through `rfc_read`: RFC 8449 §4 and §4.1 whole (`rfc_info`: PROPOSED STANDARD, current, updates RFC 6066, no
+  errata as of 2026-10-29): `uint16 RecordSizeLimit`; no protected record larger than the peer's value (paragraph 4);
+  in TLS 1.3 the value counts the whole TLSInnerPlaintext, content type and padding included (paragraph 5); the TLS 1.3
+  maximum is 2^14 + 1, a larger value must not be sent and a client may answer one with `illegal_parameter` (paragraph
+  6); a TLS endpoint answers a record over its own advertised limit with `record_overflow` (paragraph 8); a value
+  below 64 is `illegal_parameter` (paragraph 10); the TLS 1.3 server answers in EncryptedExtensions (paragraph 11); the
+  limit is renegotiated on resumption (paragraph 12).
+- `iana_lookup tls-extensiontype-values 28`: `record_size_limit`, TLS 1.3 column `CH, EE`, reference RFC 8449 (file
+  updated 2026-11-30).
+- Not built, and so not claimed: an advertised limit below 2^14 + 1 with its `record_overflow` (paragraph 8), the
+  server side, TLS 1.2 and DTLS (paragraph 13), and RFC 8449 §5 beyond what the earlier entry read. Early data leaves
+  before the server's answer and is not held to it.
