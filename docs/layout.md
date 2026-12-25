@@ -13,7 +13,7 @@ below still lists every name a user of this crate sees.
 | `tlskit` | `.` (root: `src/`, `tests/`) | the sans-I/O core described below | no (`no_std` + `alloc`) | forbidden |
 | `tlskit-io` | `tlskit-io/` | operating-system entropy (`os`), `clock`, blocking TCP and UDP drivers; depends on `tlskit` by path (`docs/notes/tlskit-io.md`) | yes | only in `src/os.rs` |
 | `tlskit-pki` | `tlskit-pki/` | the thin adapter over the first-party `pemkit` and `x509kit`: private keys into tlskit's key types, certificate keys and SHA-256 pins (the core's `spki` and `pin`, re-exported) and a display-only certificate summary; sibling path dependencies on `pemkit` and `x509kit` only (`berkit` is reached through them and is not named; `docs/notes/tlskit-pki.md`); not a validator | yes | forbidden |
-| `tlskit-cli` | `tlskit-cli/` | the `tlskit` command line (`connect`, `listen`, `dtls`, `probe`, `inspect`, `cert`) as a library plus the binary; depends on `tlskit`, `tlskit-io` and `tlskit-pki` by path (`docs/notes/cli.md`) | yes | forbidden |
+| `tlskit-cli` | `tlskit-cli/` | the `tlskit` command line (`connect`, `listen`, `dtls`, `probe`, `inspect`, `cert`, `expiry`, `suites`, `groups`, `sigalgs`, `versions`) as a library plus the binary; depends on `tlskit`, `tlskit-io` and `tlskit-pki` by path (`docs/notes/cli.md`) | yes | forbidden |
 
 Members keep their own `src/` and `tests/`; their tests are named in `ROADMAP.md` as `tlskit-io/tests/<module>::name`
 (`tests/roadmap_rows.rs`). The rest of this file describes the core.

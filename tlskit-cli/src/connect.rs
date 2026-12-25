@@ -1,7 +1,7 @@
 //! `tlskit connect HOST:PORT`: a TCP and TLS client over `tlskit-io`.
 
 use std::io::{IsTerminal, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -20,14 +20,15 @@ use tlskit_io::tcp::TcpDriver;
 use crate::args::{Args, Flag, Spec};
 use crate::common::{
     CNSA2_FLAG, ClientSettings, EXTERNAL_PSK_FLAG, Failure, chain_json, classify, client_flags,
-    cnsa2_excludes, now_unix_ms, result_json, split_host_port, timeout_secs, trust_flags,
-    trust_mode,
+    cnsa2_excludes, now_unix_ms, result_json, timeout_secs, trust_flags, trust_mode,
 };
 use crate::json::Json;
 use crate::keylog::{self, Tls13Secrets};
 use crate::names;
 use crate::out::{Out, exit};
+use crate::reach::{Reach, address_json, reach_flags};
 use crate::session::{self, Stored};
+use crate::show::{self, Connection, ShowOpts, Stdout};
 use crate::trust::{CliAuth, SharedRecord, Signature, Trust};
 
 /// The `--help` of `connect`.
@@ -37,6 +38,8 @@ pub fn spec() -> Spec {
     flags.extend(trust_flags());
     flags.push(CNSA2_FLAG);
     flags.push(EXTERNAL_PSK_FLAG);
+    flags.extend(reach_flags());
+    flags.extend(show::show_flags());
     flags.extend([
         Flag { name: "send", value: Some("TEXT"), help: "send TEXT after the handshake (default: pipe stdin when it is not a terminal)" },
         Flag { name: "send-file", value: Some("PATH"), help: "send the contents of a file after the handshake" },
@@ -152,6 +155,10 @@ struct Ctx<'a> {
     max_receive: u64,
     /// `--cert` and `--key`: the chain and the key text, turned into a credential for each connection.
     client_cert: Option<ClientCert>,
+    /// `--show`, `--cert-index` and `--save-chain`.
+    show: ShowOpts,
+    /// The address the connection went to.
+    peer: SocketAddr,
 }
 
 /// The chain (DER) and the key text of `--cert` and `--key`.
@@ -216,7 +223,8 @@ pub fn run(args: &Args) -> i32 {
 
 fn run_inner(args: &Args, out: &Out, extra: &mut Vec<(&'static str, Json)>) -> Result<(), Failure> {
     let target = &args.positionals[0];
-    let (host, port) = split_host_port(target).map_err(Failure::usage)?;
+    let reach = Reach::from_args(args, target).map_err(Failure::usage)?;
+    let host = reach.target.host.clone();
     // --insecure would drop server authentication, and the session file cannot say that a ticket was a CNSA 2.0 one.
     cnsa2_excludes(
         args,
@@ -262,6 +270,19 @@ fn run_inner(args: &Args, out: &Out, extra: &mut Vec<(&'static str, Json)>) -> R
         .map_err(|e| Failure::usage(e.0))?
         .unwrap_or(DEFAULT_MAX_RECEIVE);
     let client_cert = load_client_cert(args)?;
+    let show = ShowOpts::from_args(args, true, Stdout::PeerData).map_err(Failure::usage)?;
+    // With --show stdout carries the values and nothing else: the run is a handshake, not an exchange.
+    let show_only = show.fields.is_some();
+    if show_only {
+        if let Some(n) = ["send", "send-file", "session-file"]
+            .iter()
+            .find(|n| args.value(n).is_some())
+        {
+            return Err(Failure::usage(format!(
+                "--show prints values after the handshake and exchanges no data: it excludes --{n}"
+            )));
+        }
+    }
     if settings.cnsa2
         && client_cert.as_ref().is_some_and(|(_, key)| {
             crate::certs::mldsa_set(key) != Some(tlskit::mldsa::ParameterSet::MlDsa87)
@@ -269,7 +290,11 @@ fn run_inner(args: &Args, out: &Out, extra: &mut Vec<(&'static str, Json)>) -> R
     {
         return Err(Failure::usage("--cnsa2 needs an ML-DSA-87 --key"));
     }
-    let payload = read_payload(args)?;
+    let payload = if show_only {
+        Vec::new()
+    } else {
+        read_payload(args)?
+    };
     let stored = match args.value("session-file") {
         Some(p) => session::read(Path::new(p)).map_err(Failure::usage)?,
         None => None,
@@ -279,22 +304,20 @@ fn run_inner(args: &Args, out: &Out, extra: &mut Vec<(&'static str, Json)>) -> R
         out.warn("--insecure: the server's certificate chain is NOT validated. Anyone on the path can impersonate this server. Pin it with --pin for a real check.");
     }
 
-    let addr = (host.as_str(), port)
-        .to_socket_addrs()
-        .map_err(|e| Failure::io(format!("cannot resolve {host}: {e}")))?
-        .next()
-        .ok_or_else(|| Failure::io(format!("{host} has no address")))?;
     let clock = MonotonicClock::new();
-    let t0 = Instant::now();
-    let stream = TcpStream::connect_timeout(&addr, timeout)
-        .map_err(|e| Failure::io(format!("cannot connect to {addr}: {e}")))?;
-    let connect_ms = ms(t0.elapsed());
-    out.event(&Json::obj(vec![
-        ("event", Json::str("connected")),
-        ("peer", Json::str(addr.to_string())),
-        ("connect_ms", Json::UInt(connect_ms as u64)),
-    ]));
-    extra.push(("peer", Json::str(addr.to_string())));
+    // The one place a connection is made: resolution, --address, the TCP connection and any pre-TLS step.
+    let reached = reach.open(timeout)?;
+    let (addr, connect_ms, stream) = (reached.peer, reached.connect_ms, reached.stream);
+    let mut connected = vec![("event", Json::str("connected"))];
+    connected.extend(address_json(addr, reached.source));
+    connected.push(("name", Json::str(host.clone())));
+    connected.push(("connect_ms", Json::UInt(connect_ms as u64)));
+    connected.push((
+        "pre_tls",
+        Json::Arr(reached.pre_tls.iter().map(|n| Json::str(*n)).collect()),
+    ));
+    out.event(&Json::obj(connected));
+    extra.extend(address_json(addr, reached.source));
 
     let (auth, rec) = CliAuth::new(trust.clone());
     let auth = auth.with_rsa_policy(if args.flag("allow-missing-digest-null") {
@@ -308,7 +331,7 @@ fn run_inner(args: &Args, out: &Out, extra: &mut Vec<(&'static str, Json)>) -> R
         trust,
         keylog: args.value("keylog").map(str::to_owned),
         payload,
-        wait: !args.flag("no-wait"),
+        wait: !args.flag("no-wait") && !show_only,
         idle,
         timeout,
         clock,
@@ -320,8 +343,13 @@ fn run_inner(args: &Args, out: &Out, extra: &mut Vec<(&'static str, Json)>) -> R
         sni,
         max_receive,
         client_cert,
+        show,
+        peer: addr,
     };
-    out.info(&format!("tlskit connect {target}  (peer {addr})"));
+    out.info(&format!(
+        "tlskit connect {target}  (peer {addr}, {})",
+        reached.source.phrase()
+    ));
     if settings.cnsa2 {
         out.info("  profile      CNSA 2.0 (draft); the certificate chain and revocation status are NOT checked against it");
     }
@@ -408,7 +436,29 @@ fn session_phase<E: View>(d: &mut TcpDriver<E>, ctx: &mut Ctx<'_>) -> Result<(),
     let hs_ms = ms(t.elapsed());
     report(ctx, d.engine(), hs_ms);
     write_keylog(ctx, d.engine());
-    exchange(d, ctx)
+    // The handshake passed the trust decision of this run: what --show prints is about a server that was accepted.
+    let shown = {
+        let rec = ctx.rec.borrow();
+        let e = d.engine();
+        let conn = Connection {
+            version: e.version(),
+            suite: e.suite(),
+            group: e.group(),
+            scheme: rec.scheme,
+            alpn: e.alpn(),
+            peer: ctx.peer,
+        };
+        let now = i64::try_from(now_unix_ms() / 1000).unwrap_or(i64::MAX);
+        show::emit(&ctx.show, &rec.chain, Some(&conn), now)
+    };
+    let done = exchange(d, ctx);
+    shown.map_err(|m| Failure {
+        code: exit::FAILURE,
+        kind: "output_failed",
+        message: m,
+        alert: None,
+    })?;
+    done
 }
 
 fn print_chain_after_failure(ctx: &Ctx<'_>) {
@@ -750,7 +800,10 @@ fn exchange<E: View>(d: &mut TcpDriver<E>, ctx: &mut Ctx<'_>) -> Result<(), Fail
 fn deliver(ctx: &Ctx<'_>, received: &mut u64, b: &[u8]) -> bool {
     let room = ctx.max_receive.saturating_sub(*received);
     let take = usize::try_from(room).map_or(b.len(), |r| r.min(b.len()));
-    ctx.out.data(&b[..take]);
+    // With --show stdout belongs to the values: what the peer sends unasked is counted and dropped.
+    if ctx.show.fields.is_none() {
+        ctx.out.data(&b[..take]);
+    }
     *received += take as u64;
     take == b.len()
 }

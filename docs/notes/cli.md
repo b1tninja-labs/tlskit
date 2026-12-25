@@ -24,6 +24,8 @@ flag, a missing value, a value given to a switch, a repeated flag and a wrong po
 | `tlskit probe HOST:PORT` | which versions, suites, groups and signature schemes a server accepts |
 | `tlskit inspect FILE\|-` | decode a captured TLS record stream or DTLS datagrams |
 | `tlskit cert FILE` | display-only summary and fingerprints of a PEM or DER certificate |
+| `tlskit cert HOST:PORT`, `tlskit expiry HOST:PORT...` | an observation of a server: one handshake, no data, no trust decision (branch `cli-foundation`, below) |
+| `tlskit suites`, `groups`, `sigalgs`, `versions` | what the build supports, asked of the library (branch `cli-foundation`, below) |
 
 ### Examples
 
@@ -170,6 +172,135 @@ every extension by name where its layout is known (`server_name`, `supported_gro
 through `tlskit-pki` (display only), alerts, and shows protected records as encrypted (after a `ChangeCipherSpec`, application
 data, DTLS epoch above 0). Nothing is decrypted. Input hex or raw (auto: only hex digits and whitespace means hex), at most
 16 MiB, never a panic. `cert` accepts PEM (every `CERTIFICATE` block) or one DER certificate.
+
+## Branch `cli-foundation` (2026-12-25): observing, one value, expiry, reaching a server, local lists
+
+The user reference is `docs/cli.md`; this is the design and the evidence. Rows: `ROADMAP.md` M11, the nine rows after the
+`probe` one. No change to the core, `tlskit-io` or `tlskit-pki`.
+
+### What was built and where
+
+| File | What |
+|---|---|
+| `src/reach.rs` | the one place a connection is made: `Target`, `--address`, `--ipv4`, `--ipv6`, resolution, the TCP connection, and the pre-TLS seam |
+| `src/observe.rs` | `observe()`: one handshake over a `Reach`, the chain and the negotiated parameters recorded, `close_notify`; it has no payload and no reader of stdin |
+| `src/trust.rs` (`Observer`) | the Authenticator of an observation: records, verifies the handshake signature under the leaf key, decides nothing about trust |
+| `src/show.rs` | `--show`, `--cert-index`, `--save-chain`: the fields, their rendering, the PEM writer |
+| `src/cert.rs` | `cert FILE` (moved from `inspect.rs`, output unchanged) and `cert HOST:PORT` |
+| `src/expiry.rs` | `expiry`: the window arithmetic, the work queue, the table and the JSON |
+| `src/facts.rs` | `suites`, `groups`, `sigalgs`, `versions` |
+
+### Decisions
+
+* **An observation completes the handshake and then closes.** The alternative, refusing in the Authenticator once the chain is
+  seen, ends with a fatal alert that reads as an error in the server's log, and in TLS 1.2 it would stop before the client knew
+  whether the server's Finished verifies. Completing costs nothing a client does not do anyway; what makes it safe is that the
+  code path has nothing to send: `observe()` takes no payload, and `cert` and `expiry` have no `--send`, no stdin reader, no
+  `--pin` and no `--insecure` (a test enumerates the refusals, and a library-built server checks that it received
+  `close_notify` and no application data).
+* **The signature check stays.** Without it the report could show a certificate the peer merely copied. With it the report
+  says: the peer holds this key. That is not trust, and the line says so in words (`that is not trust`).
+* **`cert` prints its report on stdout** in both modes, unlike `connect`, whose stdout is the peer's data. For `cert` the
+  report is the answer (`tlskit cert host:443 | grep subject` works). `--save-chain -` moves the report to stderr. `expiry`
+  prints its table on stdout for the same reason; `probe` (older) still reports on stderr.
+* **File or server by form, not by lookup.** Asking the file system would make the meaning of a command line depend on the
+  directory it runs in. A file that is named like `host:443` needs `--file`; on Windows such a name is an alternate data stream
+  anyway.
+* **`--show` never prints half an answer.** All values are computed before the first is written; a value that does not exist
+  is exit 1 and empty stdout. A field with no value (no ALPN) is an empty line, so a script can count lines.
+* **`connect --show` is a handshake, not an exchange.** stdout cannot carry both the values and the peer's data, so the
+  data is given up: nothing is sent, and what the server sends unasked is dropped. Trust is decided as always.
+* **`expiry` codes 6 and 7 are new numbers**, not 1 and 4, so that a wrapper can tell "expiring" from every failure of the
+  tool itself, and 6 wins over 7. An unreadable certificate anywhere in the chain makes the target `unchecked`: fail closed.
+* **`probe` has no `--show`.** Its answer is a set of outcomes per category.
+* **`--address` is an address, never a name**, and is refused with several `expiry` targets: "the certificate of every one of
+  these names, asked of one machine" is a possible reading, but a wrong guess here sends handshakes to the wrong place.
+* **A name's addresses are tried in turn** (at most 8, all within `--timeout`). Before, only the first was used, so a name
+  with an unreachable first address failed.
+* **The wall clock** is `common::now_unix_ms()` (`SystemTime`), the one the session file already used. `tlskit-io` has a
+  monotonic clock only (`clock::MonotonicClock`), which cannot date a certificate; adding a wall clock there is the owner's call.
+* **The lists of `facts.rs` are derived.** The candidates for suites are the tool's name table (there is no name table for
+  suites in the library), for groups and schemes the code points the library names. Each candidate is listed only for the
+  versions the library accepts it with. The test that offers all 65536 values found, on its first run, that
+  `TLS_RSA_WITH_AES_128_GCM_SHA256` (0x009c) and `TLS_RSA_WITH_AES_256_GCM_SHA384` (0x009d) were in the table of suites "the
+  crate does not implement": the TLS 1.2 engine implements both behind `allow_rsa_key_transport`. They moved to the
+  implemented table (IANA names checked, `docs/sources.md`). `--suites` now knows them by name and the offer is refused as for
+  the two CBC ones, because the tool never sets that flag.
+* **Escaping.** x509kit already writes C0 controls of a name as `\1B`; it lets U+202E through. `names::safe_text` is applied in
+  `CertDisplay::lines()` (so `connect`'s report gains it too) and to every `--show` value; the JSON encoder now also escapes
+  C1 controls and the bidirectional formatting characters (`tests/audit.rs::json_escapes_what_must_be_escaped_and_nothing_else`
+  pinned U+202A as unescaped; that assertion was changed with this decision and now pins the neighbours instead).
+
+### The pre-TLS seam
+
+`Reach::open(timeout)` is the only call that makes a TCP connection in `connect`, `cert`, `expiry` and `probe` (`probe` uses
+`open` once and `open_at` for each attempt, to the address the first one chose). Between `TcpStream::connect_timeout` and the
+return it runs `Reach::steps`, a `Vec<Box<dyn PreTls>>`:
+
+    pub trait PreTls: Send + Sync {
+        fn name(&self) -> &'static str;
+        fn run(&self, stream: &mut TcpStream, target: &Target, deadline: Instant) -> Result<(), Failure>;
+    }
+
+* The steps run in order; one `Err` drops the connection and is the command's failure (its `code` and `kind` are the step's).
+* All steps share one allowance of `--timeout`, counted from the connection; socket timeouts are cleared afterwards.
+* `target` is the server the handshake is for. `Reach::dial`, `None` today, is where the TCP connection goes instead (a
+  proxy); `--address` and the family flags apply to whichever is dialled. A tunnel step and an upgrade step then compose as
+  `steps = [tunnel, upgrade]`.
+* A step must read with `reach::read_line(stream, max, deadline)`: one octet at a time, so the octets after the line stay in
+  the socket for the TLS driver; at most `max` octets (more is exit 1, `protocol_error`, and what was read is never echoed);
+  the deadline is exit 4, `timeout`. `reach::write_all` is the bounded write.
+* The names of the steps that ran are `Reached::pre_tls`, shown as `before TLS` by `cert` and as the `pre_tls` array of
+  the `connected` event of `connect` and `cert`.
+* What a later branch adds: a flag, a `PreTls` implementation, and one `reach.steps.push(...)` (plus `reach.dial` for a
+  proxy) after `Reach::from_args`. `dtls connect` uses `Reach::candidates()` only: UDP has no stream to run a step on.
+
+No step exists yet. The seam is tested with steps written in the test (`tests/observe.rs`): an upgrade-like exchange whose
+answer arrives in one segment with the octets that follow it, a refusal, an endless line, silence, an early close, and an
+observation that goes through a step.
+
+### Tests (`tlskit-cli/tests/observe.rs` 21, `expiry.rs` 8, `facts.rs` 7)
+
+Peers: `tlskit listen` on 127.0.0.1, TLS 1.3 servers built in the test from `tlskit::tls13_server` (to see what the client
+did after the handshake, and to sign with a key that is not the certificate's), and scripted sockets. **No third-party peer.**
+The fixtures are valid until 2036 (`leaf.crt.pem` until 2027-12-04): the tests that depend on the wall clock use windows of
+one day and of a hundred years, and the chain test holds from 2026 until 2031.
+
+### Mutation checks (2026-12-25, one at a time, each restored; `cargo test -p tlskit-cli --test <file> <filter>`)
+
+| Mutant | Caught by |
+|---|---|
+| `observe`: no `close_notify` after the handshake | `observe::cert_of_a_server_observes_the_chain_trusts_nothing_and_sends_no_data` |
+| `trust::Observer`: a signature that fails is accepted | `observe::cert_of_a_server_reports_a_handshake_signature_that_does_not_verify` |
+| `connect`: `--show` still sends standard input | `observe::connect_show_prints_values_of_a_trusted_server_and_exchanges_no_data` (not caught at first: the test only looked at stdout; it now asks the server what arrived) |
+| `reach`: the family filter ignored | `observe::ipv4_and_ipv6_restrict_the_addresses_and_bad_combinations_are_usage_errors` |
+| `reach`: `--address` ignored | `observe::address_says_where_to_connect_and_the_name_stays_for_sni_and_the_report` |
+| `reach::read_line`: no length bound | `observe::a_pre_tls_step_that_fails_ends_the_run_and_hostile_lines_are_bounded` |
+| `reach`: the steps skipped | both `a_pre_tls_step_*` tests |
+| `probe`: the attempts ignore `--address` | `observe::probe_and_dtls_connect_take_the_same_reach_flags` |
+| `expiry::classify`: `<=` to `<` at the end of the window | `expiry::the_window_is_closed_at_both_ends` |
+| `expiry`: as many workers as targets | `expiry::concurrency_bounds_the_connections_in_flight` |
+| `expiry`: unchecked wins over expiring | `expiry::the_exit_code_says_expiring_or_unchecked_and_the_table_says_which_target` |
+| `expiry`: only the leaf decides the status | `expiry::the_chain_is_checked_beyond_the_leaf` |
+| `expiry`: `--address` allowed with several targets | `expiry::usage_errors_are_found_before_any_connection` |
+| `args`: the open-ended positional takes none | `expiry::targets_come_from_arguments_and_from_a_file_in_order` |
+| `facts`: `secp384r1` not marked default | `facts::the_group_list_is_exactly_what_the_engines_accept` |
+| `names::SUITES`: one name removed | `facts::the_suite_list_is_exactly_what_the_engines_accept` (and, unplanned, the two missing RSA GCM names) |
+| `facts`: the legacy signature label not a candidate | `facts::the_sigalg_list_is_exactly_what_the_verifier_admits` |
+| `facts`: TLS 1.0 and 1.1 shown as default | `facts::the_version_list_is_what_the_library_builds` |
+| `show`: the values in reverse order | `observe::show_prints_bare_values_one_per_line_in_the_order_asked` |
+| `show::days_left`: division that truncates toward zero | `observe::show_expiry_is_the_whole_days_left_by_the_wall_clock` |
+| `show`: `--cert-index` ignored | `observe::cert_index_selects_the_certificate_of_the_chain` |
+| `show`: `--save-chain` writes the leaf only | `observe::save_chain_writes_the_presented_chain_as_pem` |
+| `cert`: `--file` ignored | `observe::the_form_of_the_argument_decides_between_a_file_and_a_server` |
+| `names::safe_text`: nothing escaped | `observe::a_hostile_name_in_a_certificate_stays_one_harmless_line` |
+
+### Not built
+
+* No STARTTLS and no proxy: only the seam. No `[open]` rows were added for them; the branches that build them add their own.
+* `expiry` cannot evaluate at another time than now (no `--at`).
+* `cert FILE --json` is still one object with no `result` line (unchanged, a test parses stdout as one object).
+* The list of bidirectional formatting characters is from memory, unverified (`docs/sources.md`).
 
 ## Core changes (the core stays unchanged except for these accessors; the second facade pass added more, see `tls-facade2.md`)
 

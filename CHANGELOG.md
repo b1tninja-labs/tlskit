@@ -73,6 +73,7 @@ New variants of enums that are not `non_exhaustive` (an exhaustive `match` needs
 | `tlskit` | `dtls13::ContentType13` | `ReturnRoutabilityCheck` |
 | `tlskit` | `sigverify::PublicKeyMaterial` | `MlDsa` |
 | `tlskit` | `tls::ConfigError` | `ExternalPsk` |
+| `tlskit-cli` | `json::Json` | `Int` |
 | `tlskit` | `tls::Event`, `tls12::Event`, `tls13_client::Event` | `CertificateStatus` |
 | `tlskit` | `tls13::ClientExtension` | `CertificateAuthorities`, `ClientCertificateType`, `ServerCertificateType`, `SignatureAlgorithmsCert`, `StatusRequest` |
 | `tlskit` | `tls13_server::ServerExtension` | `SupportedGroups` |
@@ -84,6 +85,31 @@ Also: the trait `tlskit_cli::connect::View` has a new required method, `external
 
 ### Added
 
+* `tlskit cert HOST:PORT` looks at a server without a trust decision: one handshake, no application data, then the chain
+  (subject, issuer, validity, key, serial, names, the SHA-256 fingerprints of each certificate and of its public key, the
+  `--pin` texts) with the version, suite, group and signature scheme, and a first line that says nothing was trusted. The
+  handshake signature is still verified against the leaf key, and a failure is exit 1. `cert FILE` is unchanged; the form of
+  the argument decides, and `--file` forces a file. In the library, `tlskit_cli::inspect::cert_spec` and `run_cert` moved to
+  `tlskit_cli::cert::spec` and `run`.
+* `--show FIELD[,FIELD]` on `tlskit connect` and `tlskit cert` prints only those values on stdout, one per line, without
+  labels: `fingerprint`, `spki-fingerprint`, `pin`, `spki-pin`, `subject`, `issuer`, `serial`, `not-before`, `not-after`,
+  `expiry` (days left), `sans`, `key`, `version`, `suite`, `group`, `sigalg`, `alpn`, `chain-length`, `address`.
+  `--cert-index N` picks the certificate; `--save-chain PATH` writes the presented chain as PEM (`-` for stdout on `cert`).
+  `connect --show` decides trust first and exchanges no data.
+* `tlskit expiry TARGET...` (and `--targets-file PATH`) says when the certificates of several servers expire, as a table or
+  `--json` lines, with `--within DURATION` (default `30d`) and `--concurrency N`. Exit 6 when a certificate has expired,
+  expires within the window or is not valid yet; exit 7 when a target could not be checked.
+* `--address IP[:PORT]`, `--ipv4` and `--ipv6` on every command that connects (`connect`, `cert`, `expiry`, `probe`,
+  `dtls connect`): connect to that address, or only to that family, while the name stays for SNI and the report. The report
+  and the JSON (`address`, `port`, `address_source`) say which address was used. A name's addresses are now tried in turn
+  (at most 8) instead of the first only.
+* `tlskit suites`, `tlskit groups`, `tlskit sigalgs` and `tlskit versions` list what the build supports, with the IANA code
+  point, the protocol versions, whether the default offer includes it and why not (`legacy`, `post-quantum`, `opt-in`,
+  `library`), as a table or `--json`. The lists are asked of the library, and a test offers every 16-bit value to the engines.
+  It found `TLS_RSA_WITH_AES_128_GCM_SHA256` and `TLS_RSA_WITH_AES_256_GCM_SHA384` named as "not implemented" in the tool's
+  table; they are implemented behind the library's RSA key transport flag, and are now listed as such.
+* `tlskit-cli` escapes the bidirectional formatting characters and the C1 controls in JSON strings (losslessly, as
+  `\u202e`) and in every certificate line of the reports, so a name in a certificate cannot reorder or drive a terminal.
 * `tlskit` has a feature `pki`, off by default: the modules `tlskit::spki` (a certificate's public key, SHA-256
   fingerprints and pins) and `tlskit::pin`, and the optional first-party dependency `x509kit`. `tlskit-pki` turns it on
   and re-exports both; its `spki` functions keep their signatures and error type. **Releasing it needs an `x509kit`

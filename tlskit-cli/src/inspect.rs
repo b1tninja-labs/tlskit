@@ -1,5 +1,4 @@
-//! `tlskit inspect FILE|-` and `tlskit cert FILE`: decode a captured byte stream, or show a certificate, without
-//! connecting. Everything is read through the crate's own bounds-checked decoders; garbage is reported, never a panic.
+//! `tlskit inspect FILE|-`: decode a captured byte stream without connecting (`tlskit cert` is `cert.rs`). Everything is read through the crate's own bounds-checked decoders; garbage is reported, never a panic.
 
 use std::io::Read;
 
@@ -11,7 +10,6 @@ use tlskit::wire::Reader;
 
 use crate::args::{Args, Flag, Spec};
 use crate::certs;
-use crate::common::chain_json;
 use crate::hello::{parse_client_hello, parse_server_hello};
 use crate::json::Json;
 use crate::names::{self, hex, unhex};
@@ -47,22 +45,8 @@ pub fn spec() -> Spec {
     }
 }
 
-/// The `--help` of `cert`.
-#[must_use]
-pub fn cert_spec() -> Spec {
-    Spec {
-        name: "cert",
-        summary: "Show every certificate of a PEM or DER file: subject, issuer, validity, key and names (DISPLAY ONLY, nothing is validated), SHA-256 fingerprints and the --pin text.",
-        positionals: &["FILE|-"],
-        flags: vec![Flag {
-            name: "json",
-            value: None,
-            help: "JSON instead of text",
-        }],
-    }
-}
-
-fn read_input(path: &str) -> Result<Vec<u8>, String> {
+/// Reads a file, or stdin for `-`, up to [`MAX_INPUT`] octets.
+pub(crate) fn read_input(path: &str) -> Result<Vec<u8>, String> {
     let mut v = Vec::new();
     if path == "-" {
         std::io::stdin()
@@ -604,49 +588,6 @@ pub fn run(args: &Args) -> i32 {
             for l in &i.lines {
                 println!("    {l}");
             }
-        }
-    }
-    exit::OK
-}
-
-/// Runs `cert`.
-#[must_use]
-pub fn run_cert(args: &Args) -> i32 {
-    let raw = match read_input(&args.positionals[0]) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("tlskit: {e}");
-            return exit::IO;
-        }
-    };
-    let chain = match certs::certificates_from_bytes(&raw) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("tlskit: {e}");
-            return exit::FAILURE;
-        }
-    };
-    if args.flag("json") {
-        println!(
-            "{}",
-            Json::obj(vec![
-                ("event", Json::str("cert")),
-                ("certificates", chain_json(&chain))
-            ])
-            .encode()
-        );
-        return exit::OK;
-    }
-    println!("(display only: nothing here is validated)");
-    for (i, der) in chain.iter().enumerate() {
-        let d = certs::describe(der);
-        println!("[{i}]");
-        for l in d.lines() {
-            println!("    {l}");
-        }
-        println!("    pin:      {}", d.pin());
-        if let Some(k) = d.spki_sha256 {
-            println!("    pin:      spki-sha256:{}", hex(&k));
         }
     }
     exit::OK

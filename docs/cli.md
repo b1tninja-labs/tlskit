@@ -17,6 +17,9 @@ per line and nothing else.
 | `tlskit probe HOST:PORT` | which versions, suites, groups and signature schemes a server accepts |
 | `tlskit inspect FILE\|-` | decode a captured TLS record stream or DTLS datagrams (nothing is decrypted) |
 | `tlskit cert FILE\|-` | display-only summary and fingerprints of a PEM or DER certificate |
+| `tlskit cert HOST:PORT` | the chain a server presents, with the negotiated version, suite and group: **an observation, nothing is trusted** |
+| `tlskit expiry HOST:PORT...` | when the certificates of some servers expire, as a table, with an exit code for a scheduled job |
+| `tlskit suites`, `groups`, `sigalgs`, `versions` | what this build supports: code point, name, versions, whether it is in the default offer and why not (no network) |
 | `tlskit help [COMMAND]`, `--help`, `--version` | help; the version is the package version (no commit hash: that needs a build script) |
 
 ## Exit codes
@@ -32,7 +35,191 @@ per line and nothing else.
 
 With `--json` the last line is `{"event":"result","outcome":...,"exit_code":N,...}`; `outcome` is one of `ok`,
 `alert_received`, `protocol_error`, `closed_during_handshake`, `usage`, `trust_failure`, `io_error`, `timeout`,
-`truncated_close`.
+`truncated_close`, and from the commands below `signature_failed`, `output_failed`, `expiring` and `unchecked`.
+
+| Code | `cert HOST:PORT` | `expiry` | `suites`, `groups`, `sigalgs`, `versions` |
+|---|---|---|---|
+| 0 | the server was observed, whatever it presented | every certificate of every target is valid for longer than `--within` | ok |
+| 1 | the handshake failed, or its signature does not verify under the leaf key (`signature_failed`), or a `--show` value does not exist or `--save-chain` could not write (`output_failed`) | | |
+| 2 | usage | usage (found before any connection is made) | usage |
+| 4 | the server could not be reached, or timed out | | |
+| 6 | | some certificate has expired, expires within `--within`, or is not valid yet | |
+| 7 | | none of that, but some target could not be checked: not reached, handshake failed, a certificate that cannot be read | |
+
+`cert` has no exit 3: it makes no trust decision, so it cannot fail one. `expiry` reports a target's own failure in its row
+and never exits 1 or 4 for it; 6 wins over 7, because an expiring certificate is a definite answer.
+
+## Reaching the server: `--address`, `--ipv4`, `--ipv6`
+
+Every command that connects (`connect`, `cert`, `expiry`, `probe`, `dtls connect`) takes the same three flags.
+
+```text
+tlskit connect example.org:443 --pin spki-sha256:<hex> --address 192.0.2.7
+tlskit cert example.org:443 --address [2001:db8::7]:8443
+tlskit probe example.org:443 --ipv4
+```
+
+* `--address IP[:PORT]` connects to that address. The host of the target stays the **name**: it is what `server_name` carries
+  and what the report shows. This is how to ask one machine behind a load balancer, or a server that DNS does not point at
+  yet, for the certificate it would give `example.org`. The value is an IP address, never a name (`1.2.3.4`, `1.2.3.4:443`,
+  `::1`, `[::1]:443`); without a port it takes the target's. `--sni` still overrides the name.
+* `--ipv4` and `--ipv6` use only the addresses of that family. They exclude each other, and an address or a target literal of
+  the other family is a usage error.
+* Without `--address` the name's addresses are tried in the resolver's order (at most 8) until one accepts the connection or
+  `--timeout` has passed. `dtls connect` uses the first: UDP has no connection to try.
+
+The report says which address was used and where it came from: `(peer 192.0.2.7:443, given with --address)`, or `resolved from
+the name`, or `given as the target`. In `--json` the `connected` event and the `result` carry `peer` (`IP:PORT`), `address`,
+`port` and `address_source` (`--address`, `resolved` or `literal`); `connected` also has `name`, and `pre_tls`, the
+exchanges that ran on the connection before the handshake (always empty today).
+
+## `cert HOST:PORT`: looking at a server
+
+```text
+tlskit cert example.org:443
+tlskit cert example.org:443 --json
+tlskit cert example.org:443 --save-chain chain.pem
+tlskit cert example.org:443 --save-chain - > chain.pem
+```
+
+One handshake, then `close_notify`. **No application data is sent and none is read**: the command has no flag that sends
+(`--send` is an unknown flag here) and it never reads standard input. **Nothing is trusted**: the chain is not validated, no
+name is compared, nothing is pinned, and the first line of the report says so. There is no `--pin` and no `--insecure`,
+because there is no decision for them to change. `tlskit connect` is the command that decides trust.
+
+One thing is checked, because it says whether the report is about this server at all: the handshake signature under the leaf
+certificate's key. When it does not verify, the command exits 1 (`signature_failed`) and still shows the chain that was
+presented. A leaf whose key the tool cannot read is reported as `NOT verified`, with the reason.
+
+The report goes to **stdout** (as for a file: the report is what you asked for): the address, the `NOT TRUSTED` line,
+`version`, `suite`, `group`, `signature`, `alpn`, `sni`, then every certificate with subject, issuer, validity, key, signature
+algorithm, serial, names, the SHA-256 fingerprints of the certificate and of its public key, and the two `--pin` texts.
+`--json` writes `connected`, `observation` and `result`; `observation` has `trust: "none"`, the fields of the `handshake`
+event of `connect` (`version`, `suite`, `suite_id`, `group`, `group_id`, `signature_scheme`, `signature`, `alpn`, `sni`,
+`ocsp`, `connect_ms`, `handshake_ms`) and the `chain`, whose entries now also carry `not_before_unix` and `not_after_unix`.
+
+The offer is the default one plus `ecdsa_secp521r1_sha512` and `rsa_pss_pss_sha256/384/512`, so that a server with such a key
+can be looked at; the flags of `connect` that shape the hello (`--sni`, `--alpn`, `--min-version`, `--max-version`,
+`--legacy-tls`, `--suites`, `--groups`, `--sigalgs`, `--ocsp`, `--timeout`) work here too.
+
+**A file or a server?** The form of the argument decides, and the file system is not asked: `-` is standard input; an argument
+that reads as `HOST:PORT` (a host of letters, digits, `-`, `.` and `_`, or a bracketed IPv6 address, and a port from 1 to 65535)
+is a server; everything else is a file, so `chain.pem`, `C:\certs\a.pem` and `./a:443` are files. For a file whose name reads
+as `HOST:PORT`, say `--file`. A name without a port is a file (`tlskit cert example.org` says so and shows the server form).
+
+## One value for a script: `--show`, `--cert-index`, `--save-chain`
+
+```text
+tlskit cert example.org:443 --show expiry                    # 61
+tlskit cert example.org:443 --show not-after,spki-pin
+tlskit cert chain.pem --show fingerprint --cert-index 1
+tlskit connect example.org:443 --pin spki-sha256:<hex> --show version,suite,alpn
+```
+
+`--show FIELD[,FIELD]` prints only those values on stdout, one per line, in the order asked, with no label. On `cert` (a file
+or a server) and on `connect`.
+
+| Field | Value |
+|---|---|
+| `fingerprint`, `spki-fingerprint` | SHA-256 of the certificate, and of its `subjectPublicKeyInfo`: 64 hex digits |
+| `pin`, `spki-pin` | the texts `--pin` takes: `sha256:<hex>` and `spki-sha256:<hex>` |
+| `subject`, `issuer`, `serial`, `key` | as in the report |
+| `not-before`, `not-after` | the validity period, `2036-12-01T20:28:36Z` |
+| `expiry` | whole days left until `not-after`, rounded down: 0 on the last day, negative once it has passed |
+| `sans` | the DNS names and IP addresses of the subject alternative name, comma separated |
+| `chain-length` | how many certificates were presented (or the file holds) |
+| `version`, `suite`, `group`, `sigalg`, `alpn`, `address` | of the connection: `TLS 1.3`, `TLS_AES_128_GCM_SHA256`, `x25519`, `ecdsa_secp256r1_sha256`, the protocol, `IP:PORT` |
+
+* The certificate fields are about the leaf; `--cert-index N` picks another certificate of the chain (0 is the leaf).
+* A field that has no value on this connection (no ALPN protocol was chosen) is an **empty line**, so line N is always field N.
+* A value that cannot be computed is an error, exit 1, with **nothing** on stdout: an index past the end of the chain, a
+  certificate that does not parse. A script never reads half an answer.
+* An unknown field, a field named twice, a connection field for a file, `--show` with `--json`, and `--cert-index` without
+  `--show` are usage errors (exit 2); the message for an unknown field lists the valid ones.
+* On `cert HOST:PORT` the `NOT TRUSTED` line goes to stderr beside the values (`--quiet` drops it).
+* On `connect` the trust decision is made first: a server that is not pinned exits 3 and prints no value. `connect --show`
+  **exchanges no data**: standard input is not read, `--send`, `--send-file` and `--session-file` are refused, and whatever the
+  server sends unasked is counted and dropped, because stdout belongs to the values.
+* `probe` has no `--show`: its answer is a set per category, not one value. `expiry` has its own table.
+
+`--save-chain PATH` writes the chain as it was presented, leaf first, one `CERTIFICATE` block each (RFC 7468). `--save-chain -`
+writes it to stdout where nothing else is written there: on `cert` without `--show` and `--json` (the report then moves to
+stderr); on `connect` it is refused, because stdout carries the peer's data. `connect --save-chain PATH` saves the chain of the
+server it accepted.
+
+Every value that came from a certificate is made safe before it is printed: control characters and the bidirectional
+formatting characters appear as `\u{202e}`, so a name cannot start a line of its own or drive the terminal. JSON strings
+escape the same characters as `\u202e`.
+
+## `expiry`
+
+```text
+tlskit expiry example.org:443
+tlskit expiry a.example:443 b.example:8443 --within 14d
+tlskit expiry --targets-file hosts.txt --within 12h --json --concurrency 16
+```
+
+```text
+TARGET            STATUS         LEAF EXPIRES            DAYS  FIRST IN CHAIN               DAYS  ADDRESS
+a.example:443     ok             2027-03-01T12:00:00Z      66  [0] 2027-03-01T12:00:00Z       66  192.0.2.7:443
+b.example:8443    expiring       2027-01-02T00:00:00Z       7  [0] 2027-01-02T00:00:00Z        7  192.0.2.9:8443
+c.example:443     unchecked      cannot connect to 192.0.2.11:443: ...
+```
+
+Each target is observed as `cert HOST:PORT` observes it: one handshake, no application data, **nothing trusted or
+validated**. The dates are read as they stand in the certificates and compared with this machine's clock; this is arithmetic
+for a reminder, not certificate validation.
+
+* `--within DURATION`: a whole number and a unit, `s`, `m`, `h`, `d` or `w` (`90s`, `30m`, `12h`, `30d`, `4w`); default `30d`,
+  at most 100 years. A certificate whose `notAfter` is within the window counts as `expiring`; exactly the window away is within.
+* The status of a target is the worst of its chain: `ok`, `expiring`, `not_yet_valid` (`notBefore` is in the future),
+  `expired`. `LEAF EXPIRES` is the leaf; `FIRST IN CHAIN` is the certificate that ends first, with its index, so an
+  intermediate that expires before the leaf is seen.
+* `unchecked` is a target that could not be checked, with the reason in its row: it could not be reached, the handshake
+  failed, or a certificate of the chain could not be read (a chain with an unreadable certificate is not called good).
+* Targets are arguments, and lines of `--targets-file PATH` (blank lines and `#` lines skipped, `-` is stdin; at most 1 MiB and
+  10,000 targets in all). Rows come out in the order given.
+* `--concurrency N` targets are checked at once (default 8, at most 64); `--timeout SECONDS` (10) bounds each one.
+* `--address` and `--sni` are about one server and need exactly one target; `--ipv4` and `--ipv6` apply to all.
+* The table is on stdout, the summary line of a non-zero exit on stderr. `--json` writes one `expiry` object per target
+  (`target`, `status`, `peer`, `address`, `address_source`, `leaf`, `soonest`, `chain`, `error`, `error_kind`; each
+  certificate has `index`, `subject`, `not_before`, `not_after`, `not_after_unix`, `days_left`, `status`) and a `result` with
+  `targets`, `ok`, `expiring`, `unchecked`, `within_seconds` and `now_unix`.
+
+Exit 0 when everything is `ok`, 6 when some target is not, 7 when nothing is expiring but some target is `unchecked`:
+
+```text
+tlskit expiry --targets-file hosts.txt --within 21d --quiet || notify "certificates: exit $?"
+```
+
+## `suites`, `groups`, `sigalgs`, `versions`
+
+```text
+tlskit suites
+tlskit groups --json
+tlskit sigalgs
+tlskit versions
+```
+
+What this build can negotiate, with no network: `CODE` (the IANA code point; for a version the value of the wire's version
+field), `NAME`, `VERSIONS` (for `versions`: the commands that speak it), `DEFAULT` (whether the default offer of this tool
+includes it) and for everything else a `NOTE` that starts with its class and says how to ask for it:
+
+| Class | Meaning |
+|---|---|
+| `legacy` | for TLS 1.0 and 1.1 peers (RFC 8996: those versions MUST NOT be used): the CBC-SHA suites and the versions themselves need `--legacy-tls` |
+| `post-quantum` | the ML-KEM groups and the ML-DSA schemes, TLS 1.3 only; named with `--groups` or `--sigalgs` |
+| `opt-in` | implemented, not offered unless `--suites`, `--groups` or `--sigalgs` names it |
+| `library` | in the library, with no flag of this tool: the RSA key transport suites, DTLS 1.3 |
+
+The lists are **asked of the library, not kept by hand**: a suite or group is listed for a version when the library builds
+an offer of that one value for that version and starts a client on it; a signature scheme when `tlskit::sigverify` admits it
+under the policy this tool verifies with (so `rsa_pkcs1_sha1` is absent: the tool never accepts it); the default column is
+`tlskit::tls::Config::builder()`. A test offers all 65536 values of each kind to the engines and fails when the lists differ,
+and compares the default column with the `ClientHello` a default client sends. `sigalgs` lists one value that is not an IANA
+code point, `rsa_md5_sha1` (0xfe01): the library's label for the signature of TLS 1.0 and 1.1 (`"iana": false` in JSON).
+`--json` writes one object per line (`event` `suite`, `group`, `sigalg` or `version`; `code`, `code_hex`, `name`, `versions` or
+`commands`, `default`, `class`, `note`, `iana`) and a `result` with `count`.
 
 ## `connect`
 
@@ -168,6 +355,7 @@ tlskit inspect capture.hex            # hex text or raw octets, auto-detected
 tlskit inspect datagrams.bin --dtls
 tlskit cert chain.pem                 # every certificate, fingerprints, the --pin text
 tlskit cert server.der --json
+tlskit cert chain.pem --show pin      # one value (see `--show` above)
 ```
 
 ## Off by default
@@ -194,6 +382,10 @@ suites and groups. Externally provisioned PSKs are library-only.
   hybrid ML-KEM groups (0x11ec) and the ML-DSA schemes have no RFC in the corpus and stay `unknown_*`.
 * `--version` prints the package version only (a commit hash would need a build script).
 * No `tlskit connect` reuse of one connection for several requests, no HTTP layer, no client-side `--cert` for DTLS.
+* Between the TCP connection and the handshake nothing is spoken yet: no upgrade command of a mail or directory protocol and
+  no proxy tunnel. The place for both exists (`tlskit-cli/src/reach.rs`, the pre-TLS step) and is empty.
+* `expiry` reads this machine's clock and has no flag to evaluate at another time; `cert FILE --json` is still one object
+  without a `result` line (as before this change).
 * Interop evidence is the hand runs in `docs/notes/cli.md` against OpenSSL, Python `ssl`, Schannel and curl; the polish of
   this change (`--json` fields, `serve`, `help`, the bounds) was tested against the crate's own peers and scripted servers only.
 * A man page file is not generated: `tlskit help <command>` is the manual.

@@ -625,7 +625,8 @@ pub struct Failure {
     /// The exit code.
     pub code: i32,
     /// A stable machine word: `trust_failure`, `alert_received`, `protocol_error`, `closed_during_handshake`,
-    /// `io_error`, `timeout`, `truncated_close`, `usage`.
+    /// `io_error`, `timeout`, `truncated_close`, `usage`; from an observation also `signature_failed`, and from the
+    /// commands built on one `output_failed` (`--show`, `--save-chain`) and `unreadable_certificate` (`expiry`).
     pub kind: &'static str,
     /// The message.
     pub message: String,
@@ -749,6 +750,14 @@ pub fn chain_json(chain: &[Vec<u8>]) -> Json {
                     ("issuer", Json::opt_str(s.map(|s| s.issuer.clone()))),
                     ("not_before", Json::opt_str(s.map(|s| s.not_before.clone()))),
                     ("not_after", Json::opt_str(s.map(|s| s.not_after.clone()))),
+                    (
+                        "not_before_unix",
+                        s.map_or(Json::Null, |s| Json::Int(s.not_before_unix)),
+                    ),
+                    (
+                        "not_after_unix",
+                        s.map_or(Json::Null, |s| Json::Int(s.not_after_unix)),
+                    ),
                     ("serial", Json::opt_str(s.map(|s| s.serial_hex.clone()))),
                     ("public_key", Json::opt_str(s.map(|s| s.public_key.clone()))),
                     (

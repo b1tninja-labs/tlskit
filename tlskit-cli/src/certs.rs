@@ -53,7 +53,7 @@ impl CertDisplay {
             .map_or_else(|| "(unparsed)".to_owned(), |s| s.subject.clone())
     }
 
-    /// The human lines (indented by two spaces) for a certificate, DISPLAY ONLY.
+    /// The human lines for a certificate, DISPLAY ONLY, each made safe for a terminal ([`crate::names::safe_text`]).
     #[must_use]
     pub fn lines(&self) -> Vec<String> {
         let mut v = Vec::new();
@@ -92,7 +92,9 @@ impl CertDisplay {
         if let Some(p) = &self.spki_sha256 {
             v.push(format!("spki:     {}", spki::colon_hex(p)));
         }
-        v
+        // A name in a certificate is text its issuer chose: no control character of it reaches the terminal, and none
+        // can start a line of its own.
+        v.iter().map(|l| crate::names::safe_text(l)).collect()
     }
 
     /// The `--pin` text that pins this certificate.
@@ -132,6 +134,23 @@ pub fn verify_leaf(
     )
 }
 
+/// The policy every leaf signature is verified under in this tool.
+///
+/// The strict policy refuses a hash weaker than the curve in TLS 1.2 (SHA-256 on a P-384 key), which OpenSSL servers
+/// choose with a P-384 certificate. The CLI admits that pairing (the key and the signature still have to verify) but
+/// never a SHA-1 scheme, which `Policy::allow_legacy` would also admit.
+#[must_use]
+pub fn leaf_policy(
+    scheme: SignatureScheme,
+    version: ProtocolVersion,
+    rsa: RsaVerifyPolicy,
+) -> sigverify::Policy {
+    sigverify::Policy {
+        allow_legacy: version == ProtocolVersion::Tls12 && !matches!(scheme.0, 0x0201 | 0x0203),
+        rsa,
+    }
+}
+
 /// As [`verify_leaf`], with the `DigestInfo` policy of a TLS 1.2 RSASSA-PKCS1-v1_5 signature
 /// (`--allow-missing-digest-null`: RFC 5246 section 4.7 says a `DigestInfo` without NULL parameters MUST be accepted;
 /// the default refuses it, decision D23).
@@ -154,13 +173,7 @@ pub fn verify_leaf_with(
     if !public.admits_scheme(scheme) {
         return LeafCheck::Failed(tlskit::Alert::IllegalParameter);
     }
-    // The strict policy refuses a hash weaker than the curve in TLS 1.2 (SHA-256 on a P-384 key), which OpenSSL
-    // servers choose with a P-384 certificate. The CLI admits that pairing (the key and the signature still have to
-    // verify) but never a SHA-1 scheme, which `Policy::allow_legacy` would also admit.
-    let policy = sigverify::Policy {
-        allow_legacy: version == ProtocolVersion::Tls12 && !matches!(scheme.0, 0x0201 | 0x0203),
-        rsa,
-    };
+    let policy = leaf_policy(scheme, version, rsa);
     match sigverify::verify_with_policy(
         scheme,
         &public.material(),

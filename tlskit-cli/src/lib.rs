@@ -22,19 +22,25 @@
 )]
 
 pub mod args;
+pub mod cert;
 pub mod certs;
 pub mod common;
 pub mod connect;
 pub mod dtls_cmd;
+pub mod expiry;
+pub mod facts;
 pub mod hello;
 pub mod inspect;
 pub mod json;
 pub mod keylog;
 pub mod listen;
 pub mod names;
+pub mod observe;
 pub mod out;
 pub mod probe;
+pub mod reach;
 pub mod session;
+pub mod show;
 pub mod trust;
 
 use args::{Parsed, Spec, help_text, parse};
@@ -51,11 +57,16 @@ Commands:
   dtls listen PORT       DTLS 1.2 test-peer server (lab use only)
   probe HOST:PORT        which versions, suites, groups and signature schemes a server accepts
   inspect FILE|-         decode a captured TLS or DTLS byte stream
-  cert FILE              show a certificate (display only) and its fingerprints
+  cert FILE|HOST:PORT    show the certificates of a file, or the chain a server presents (nothing is trusted)
+  expiry HOST:PORT...    when the certificates of some servers expire
+  suites, groups, sigalgs, versions
+                         what this build supports, with code points and the default offer (no network)
 
 Every command takes long flags only (`--flag value` or `--flag=value`) and `--help`; `tlskit help <command>` prints the same.
 Exit codes: 0 ok, 1 handshake or peer failure, 2 usage, 3 trust failure, 4 I/O or timeout, 5 closed without close_notify.
-Trust: no trust store exists yet; pin a server with --pin, or use --insecure in a lab.
+`expiry` adds: 6 a certificate has expired or is expiring, 7 a target could not be checked.
+Trust: no trust store exists yet; pin a server with --pin, or use --insecure in a lab. `cert` and `expiry` only look.
+One value for a script: `--show FIELD[,FIELD]` on connect and cert. Another address for the same name: `--address`.
 ";
 
 fn usage(msg: &str) -> i32 {
@@ -71,6 +82,8 @@ fn examples(name: &str) -> &'static [&'static str] {
             "tlskit connect 10.0.0.5:4433 --insecure --send 'GET / HTTP/1.0\\r\\n\\r\\n'",
             "tlskit connect lab:4433 --pin sha256:<hex> --json",
             "tlskit connect lab:4433 --pin sha256:<hex> --cert client.pem --key client.key",
+            "tlskit connect example.org:443 --pin spki-sha256:<hex> --address 192.0.2.7",
+            "tlskit connect example.org:443 --pin spki-sha256:<hex> --show version,suite,alpn",
         ],
         "listen" => &[
             "tlskit listen 4433 --cert chain.pem --key key.pem --reply hello",
@@ -84,7 +97,24 @@ fn examples(name: &str) -> &'static [&'static str] {
             "tlskit inspect capture.hex",
             "tlskit inspect datagrams.bin --dtls",
         ],
-        "cert" => &["tlskit cert chain.pem", "tlskit cert server.der --json"],
+        "cert" => &[
+            "tlskit cert example.org:443",
+            "tlskit cert example.org:443 --show expiry,not-after,spki-pin",
+            "tlskit cert example.org:443 --address 192.0.2.7 --save-chain chain.pem",
+            "tlskit cert example.org:443 --save-chain - > chain.pem",
+            "tlskit cert chain.pem",
+            "tlskit cert chain.pem --show fingerprint --cert-index 1",
+            "tlskit cert server.der --json",
+        ],
+        "expiry" => &[
+            "tlskit expiry example.org:443",
+            "tlskit expiry a.example:443 b.example:8443 --within 14d",
+            "tlskit expiry --targets-file hosts.txt --within 12h --json --concurrency 16",
+        ],
+        "suites" => &["tlskit suites", "tlskit suites --json"],
+        "groups" => &["tlskit groups", "tlskit groups --json"],
+        "sigalgs" => &["tlskit sigalgs", "tlskit sigalgs --json"],
+        "versions" => &["tlskit versions", "tlskit versions --json"],
         "dtls connect" => &["tlskit dtls connect lab:4444 --insecure --mtu 600 --send ping"],
         "dtls listen" => &["tlskit dtls listen 4444 --cert chain.pem --key key.pem --mtu 600"],
         _ => &[],
@@ -106,7 +136,13 @@ fn exit_codes(name: &str) -> &'static str {
         "inspect" => {
             "0 ok, 1 the input could not be decoded, 2 usage, 4 the input could not be read."
         }
-        _ => "0 ok, 1 the input is not a certificate, 2 usage, 4 the input could not be read.",
+        "expiry" => {
+            "0 every certificate of every target is valid for longer than --within, 2 usage, 6 some certificate has expired, expires within --within or is not valid yet, 7 none of that, but some target could not be checked (not reached, handshake failed, unreadable certificate)."
+        }
+        "suites" | "groups" | "sigalgs" | "versions" => "0 ok, 2 usage.",
+        _ => {
+            "0 ok (a server was observed, whatever it presented), 1 a file is not a certificate, or the handshake failed, or the handshake signature does not verify under the leaf key, or a --show value does not exist, 2 usage, 4 the file could not be read or the server could not be reached."
+        }
     }
 }
 
@@ -140,7 +176,12 @@ fn help_for(words: &[String]) -> i32 {
         ["listen" | "serve"] => listen::spec(),
         ["probe"] => probe::spec(),
         ["inspect"] => inspect::spec(),
-        ["cert"] => inspect::cert_spec(),
+        ["cert"] => cert::spec(),
+        ["expiry"] => expiry::spec(),
+        ["suites"] => facts::suites_spec(),
+        ["groups"] => facts::groups_spec(),
+        ["sigalgs"] => facts::sigalgs_spec(),
+        ["versions"] => facts::versions_spec(),
         ["dtls", "connect"] => dtls_cmd::connect_spec(),
         ["dtls", "listen"] => dtls_cmd::listen_spec(),
         other => return usage(&format!("`help {}` is not a command", other.join(" "))),
@@ -197,7 +238,12 @@ pub fn run(argv: &[String]) -> i32 {
         "listen" | "serve" => with_spec(&listen::spec(), rest, listen::run),
         "probe" => with_spec(&probe::spec(), rest, probe::run),
         "inspect" => with_spec(&inspect::spec(), rest, inspect::run),
-        "cert" => with_spec(&inspect::cert_spec(), rest, inspect::run_cert),
+        "cert" => with_spec(&cert::spec(), rest, cert::run),
+        "expiry" => with_spec(&expiry::spec(), rest, expiry::run),
+        "suites" => with_spec(&facts::suites_spec(), rest, facts::run_suites),
+        "groups" => with_spec(&facts::groups_spec(), rest, facts::run_groups),
+        "sigalgs" => with_spec(&facts::sigalgs_spec(), rest, facts::run_sigalgs),
+        "versions" => with_spec(&facts::versions_spec(), rest, facts::run_versions),
         "dtls" => match rest.first().map(String::as_str) {
             Some("connect") => {
                 with_spec(&dtls_cmd::connect_spec(), &rest[1..], dtls_cmd::run_connect)

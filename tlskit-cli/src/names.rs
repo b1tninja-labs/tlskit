@@ -306,6 +306,10 @@ pub const SUITES: &[(u16, &str)] = &[
     // the facade lists them only behind the explicit RSA key transport flag, which this tool never sets.
     (0x002f, "TLS_RSA_WITH_AES_128_CBC_SHA"),
     (0x0035, "TLS_RSA_WITH_AES_256_CBC_SHA"),
+    // The RSA key transport suites of the TLS 1.2 engine (RFC 5288 section 3, as `tlskit::tls12_msg` names them), behind the
+    // same library flag. `tlskit suites` lists every suite the engines accept, and `tests/facts.rs` found these two missing.
+    (0x009c, "TLS_RSA_WITH_AES_128_GCM_SHA256"),
+    (0x009d, "TLS_RSA_WITH_AES_256_GCM_SHA384"),
     // The CBC suites the TLS 1.2 engine can negotiate when a caller enables them (`tlskit::tls12_cbc`,
     // `tlskit::record_tls12`); named as those modules name them (RFC 8422 section 6, RFC 5289 section 3.1).
     (0xc009, "TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA"),
@@ -358,8 +362,6 @@ const NAMED_ONLY_SUITES: &[(u16, &str)] = &[
     (0x0067, "TLS_DHE_RSA_WITH_AES_128_CBC_SHA256"),
     (0x006a, "TLS_DHE_DSS_WITH_AES_256_CBC_SHA256"),
     (0x006b, "TLS_DHE_RSA_WITH_AES_256_CBC_SHA256"),
-    (0x009c, "TLS_RSA_WITH_AES_128_GCM_SHA256"),
-    (0x009d, "TLS_RSA_WITH_AES_256_GCM_SHA384"),
     (0x009e, "TLS_DHE_RSA_WITH_AES_128_GCM_SHA256"),
     (0x009f, "TLS_DHE_RSA_WITH_AES_256_GCM_SHA384"),
     (0x00a0, "TLS_DH_RSA_WITH_AES_128_GCM_SHA256"),
@@ -444,5 +446,73 @@ pub fn version_field(v: u16) -> String {
         0xfefd => "DTLS 1.2".to_owned(),
         0xfefc => "DTLS 1.3".to_owned(),
         _ => format!("0x{v:04x}"),
+    }
+}
+
+/// The bare name of a cipher suite (`TLS_AES_128_GCM_SHA256`), for output a script reads; `0x1301` style for a value
+/// that has no name here.
+#[must_use]
+pub fn suite_name(c: u16) -> String {
+    SUITES
+        .iter()
+        .chain(SIGNALLING_VALUES)
+        .chain(NAMED_ONLY_SUITES)
+        .find(|(v, _)| *v == c)
+        .map_or_else(|| format!("0x{c:04x}"), |(_, n)| (*n).to_owned())
+}
+
+/// The bare name of a group, or `0x001d` style for a value that has no name here.
+#[must_use]
+pub fn group_name(g: u16) -> String {
+    let n = group(g);
+    if n.starts_with("unknown_") || is_grease(g) {
+        format!("0x{g:04x}")
+    } else {
+        n
+    }
+}
+
+/// The bare name of a signature scheme, or `0x0403` style for a value that has no name here.
+#[must_use]
+pub fn scheme_name(s: u16) -> String {
+    let n = scheme(s);
+    if n.starts_with("unknown_") || is_grease(s) {
+        format!("0x{s:04x}")
+    } else {
+        n
+    }
+}
+
+/// Text that came from a peer or a file, made safe for a terminal and for line-oriented output: every control
+/// character (C0, DEL, C1), the line and paragraph separators and the bidirectional formatting characters become
+/// `\u{XXXX}`. A certificate's subject or a name in it is such text: printed raw it could carry an escape sequence, or a
+/// line break that makes one value look like two.
+#[must_use]
+pub fn safe_text(text: &str) -> String {
+    let mut s = String::with_capacity(text.len());
+    for c in text.chars() {
+        let n = c as u32;
+        let hostile = c.is_control()
+            || matches!(n, 0x2028 | 0x2029 | 0x200e | 0x200f | 0x061c)
+            || (0x202a..=0x202e).contains(&n)
+            || (0x2066..=0x2069).contains(&n);
+        if hostile {
+            let _ = write!(s, "\\u{{{n:04x}}}");
+        } else {
+            s.push(c);
+        }
+    }
+    s
+}
+
+/// A protocol version as the reports name it.
+#[must_use]
+pub const fn version_name(v: tlskit::tls::ProtocolVersion) -> &'static str {
+    use tlskit::tls::ProtocolVersion as V;
+    match v {
+        V::Tls10 => "TLS 1.0",
+        V::Tls11 => "TLS 1.1",
+        V::Tls12 => "TLS 1.2",
+        V::Tls13 => "TLS 1.3",
     }
 }

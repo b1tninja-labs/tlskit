@@ -272,9 +272,20 @@ fn json_escapes_what_must_be_escaped_and_nothing_else() {
     assert_eq!(Json::str("~").encode(), "\"~\"");
     assert_eq!(Json::str("\u{2028}").encode(), "\"\\u2028\"");
     assert_eq!(Json::str("\u{2029}").encode(), "\"\\u2029\"");
+    // The neighbours of the escaped ranges stay as they are.
     assert_eq!(
-        Json::str("\u{2027}\u{202a}").encode(),
-        "\"\u{2027}\u{202a}\""
+        Json::str("\u{2027}\u{202f}\u{2065}\u{206a}\u{200d}\u{a0}").encode(),
+        "\"\u{2027}\u{202f}\u{2065}\u{206a}\u{200d}\u{a0}\""
+    );
+    // The bidirectional formatting characters and the C1 controls are escaped (losslessly): a name from a certificate
+    // must not reorder or drive a terminal that shows the line.
+    assert_eq!(
+        Json::str("\u{202a}\u{202e}\u{2066}\u{2069}\u{200e}\u{200f}\u{61c}").encode(),
+        "\"\\u202a\\u202e\\u2066\\u2069\\u200e\\u200f\\u061c\""
+    );
+    assert_eq!(
+        Json::str("\u{80}\u{9b}\u{9f}").encode(),
+        "\"\\u0080\\u009b\\u009f\""
     );
     assert_eq!(
         Json::str("\u{8}\u{c}\t\r\n").encode(),

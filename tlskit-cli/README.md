@@ -12,6 +12,11 @@ tlskit dtls connect lab:4444 --insecure --send ping
 tlskit probe lab:4433                                       # versions, suites, groups, signature schemes accepted
 tlskit inspect capture.hex                                  # decode a captured record stream (nothing is decrypted)
 tlskit cert chain.pem                                       # display-only summary, fingerprints, the --pin text
+tlskit cert example.org:443                                 # the chain a server presents: observed, NOT trusted
+tlskit cert example.org:443 --show expiry,spki-pin          # bare values for a script, one per line
+tlskit expiry a.example:443 b.example:443 --within 14d      # exit 6 when a certificate is expiring, 7 when unchecked
+tlskit connect example.org:443 --pin ... --address 192.0.2.7   # that address, the name stays for SNI
+tlskit suites                                               # also groups, sigalgs, versions: what the build supports
 tlskit help connect                                         # the help of one command
 ```
 
@@ -27,7 +32,8 @@ modes).
 NULL hash parameters needs `--allow-missing-digest-null`.
 
 **Exit codes.** 0 ok, 1 handshake or peer failure, 2 usage, 3 trust failure, 4 I/O error or timeout, 5 the peer ended
-the transport without `close_notify`.
+the transport without `close_notify`; `expiry` adds 6 (a certificate has expired or is expiring) and 7 (a target could not
+be checked).
 
 The reference with every flag and example is `docs/cli.md` in the repository.
 

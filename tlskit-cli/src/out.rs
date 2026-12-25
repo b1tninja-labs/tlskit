@@ -76,4 +76,8 @@ pub mod exit {
     pub const IO: i32 = 4;
     /// The peer closed the transport without `close_notify`.
     pub const TRUNCATED: i32 = 5;
+    /// `expiry`: some certificate has expired, expires within the window or is not valid yet.
+    pub const EXPIRING: i32 = 6;
+    /// `expiry`: nothing is expiring, but some target could not be checked.
+    pub const UNCHECKED: i32 = 7;
 }

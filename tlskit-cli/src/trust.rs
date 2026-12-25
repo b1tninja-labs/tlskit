@@ -251,3 +251,71 @@ impl Authenticator for AcceptAny {
         Verdict::Accept
     }
 }
+
+/// The Authenticator of the commands that look at a server without deciding anything about it (`cert HOST:PORT`,
+/// `expiry`). It records what the server presented and never asks whether the chain is to be trusted: nothing it lets
+/// through may be treated as an authenticated server, and those commands have no way to send data.
+///
+/// One thing is still checked, because it says whether the report is about this server at all: the handshake
+/// signature under the leaf certificate's key. A signature that does not verify ends the handshake with the alert; a
+/// leaf whose key cannot be read is let through and reported as unchecked.
+pub struct Observer {
+    record: SharedRecord,
+    rsa: RsaVerifyPolicy,
+}
+
+impl Observer {
+    /// The Authenticator and its record.
+    #[must_use]
+    pub fn new(rsa: RsaVerifyPolicy) -> (Self, SharedRecord) {
+        let record: SharedRecord = Rc::default();
+        (
+            Self {
+                record: Rc::clone(&record),
+                rsa,
+            },
+            record,
+        )
+    }
+}
+
+impl Authenticator for Observer {
+    fn on_certificate_status(&mut self, status: &CertificateStatus<'_>) -> Verdict {
+        self.record
+            .borrow_mut()
+            .ocsp
+            .push((status.entry, status.response.len()));
+        Verdict::Accept
+    }
+
+    fn authenticate_server(&mut self, auth: &ServerAuth<'_>) -> Verdict {
+        let mut rec = self.record.borrow_mut();
+        rec.version = Some(auth.version);
+        rec.scheme = Some(auth.scheme.0);
+        rec.chain = auth.certificates.iter().map(|c| c.to_vec()).collect();
+        let Some(leaf) = auth.certificates.first() else {
+            return Verdict::Reject(Alert::BadCertificate);
+        };
+        match verify_leaf_with(
+            leaf,
+            SignatureScheme(auth.scheme.0),
+            auth.signed_content,
+            auth.signature,
+            auth.version,
+            self.rsa,
+        ) {
+            LeafCheck::Verified => {
+                rec.signature = Signature::Verified;
+                Verdict::Accept
+            }
+            LeafCheck::KeyUnavailable(why) => {
+                rec.signature = Signature::Unchecked(why);
+                Verdict::Accept
+            }
+            LeafCheck::Failed(a) => {
+                rec.signature = Signature::Failed(a);
+                Verdict::Reject(a)
+            }
+        }
+    }
+}

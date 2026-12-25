@@ -617,3 +617,34 @@ paragraph 6, no duplicate entry and a recipient MAY abort with `illegal_paramete
 on it before the handshake completes, and a server that prefers another group than the key shares' SHOULD send it with every group it supports). Not read
 again: 4.3 table 1 (the earlier steps' reading stands: `supported_groups` is allowed in EncryptedExtensions and `certificate_authorities` in ClientHello and
 CertificateRequest). `docs/notes/tls13-optional-extensions.md`.
+
+## The command line's observation, `--show`, `expiry`, reach flags and local lists (branch `cli-foundation`, 2026-12-25; `docs/notes/cli.md`)
+
+Through `rfc_read`, `rfc_grep`, `rfc_info`, `iana_lookup` and `iana_search`. This change adds no wire format: the handshakes are
+the library's. What was read is what the new output states.
+
+* RFC 7468 (PROPOSED STANDARD, current) section 5.1 ¶1 and ¶4 (certificates are encoded with the `CERTIFICATE` label; a
+  generator MUST generate that label) and section 2 ¶9 (a file MAY contain several textual encodings, "for example, when a
+  file contains several certificates"; whether they are ordered depends on the context): the file `--save-chain` writes, one
+  block per certificate in the order the server presented them. The encoder is `pemkit`'s.
+* RFC 8996 (`rfc_info`: BEST CURRENT PRACTICE, current, BCP 195, "Deprecating TLS 1.0 and TLS 1.1"): the note of the `legacy`
+  class in `tlskit suites` and `tlskit versions`. The MUST NOT wording is the one the tool already carried (`docs/notes/legacy-tls.md`).
+* RFC 10024 (`rfc_info`: PROPOSED STANDARD, current, 2026-08; its abstract names X25519MLKEM768, SecP256r1MLKEM768 and
+  SecP384r1MLKEM1024 as hybrid key agreement for TLS 1.3): the note of the hybrid groups in `tlskit groups`.
+* IANA "TLS Supported Groups" (file updated 2026-11-05), read with `iana_lookup tls-parameters`: 4588 (0x11EC) is
+  `X25519MLKEM768`, reference RFC 10024; 513 (0x0201) is `MLKEM768`, reference `RFC-ietf-tls-mlkem-10` (so still not an RFC: the
+  note says "a work in progress").
+* IANA "TLS SignatureScheme" (same file): 0x0905 is `mldsa65`, reference `RFC-ietf-tls-mldsa-06` (not an RFC either); 0x0201 is
+  `rsa_pkcs1_sha1`.
+* IANA "TLS Cipher Suites" (same file), read with `iana_search`: 0x00,0x9C `TLS_RSA_WITH_AES_128_GCM_SHA256` and 0x00,0x9D
+  `TLS_RSA_WITH_AES_256_GCM_SHA384` (references RFC 5288 and RFC 10015, recommended "D"); 0xC0,0x23
+  `TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256` (RFC 5289); 0xC0,0x14 `TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA` (RFC 8422). These are spot
+  checks of the names `tlskit suites` prints, which are the tool's existing table (`tlskit-cli/src/names.rs`, sourced in the
+  section "Private keys and certificate keys for P-521 and RSASSA-PSS, and code point names" above).
+
+**Not read, and why it is not needed:** the values `tlskit versions` prints for the version field are taken from the tool's own
+`names::version_field` (the code looks the value up by name; no number was typed for this change). The escaping of bidirectional
+formatting characters lists code points from memory of the Unicode Bidirectional Algorithm (U+061C, U+200E, U+200F, U+202A to
+U+202E, U+2066 to U+2069); it was **not** read through a tool (`unicode_search` refuses until the owner accepts the
+publisher's terms for the Unicode files, `PRIMARYSOURCE_UNICODE_ACCEPT_TERMS`), so the list is **unverified** against UAX #9. It
+only widens what is escaped: a character missing from it is printed as before this change.
