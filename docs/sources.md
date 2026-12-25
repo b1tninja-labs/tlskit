@@ -617,3 +617,8 @@ paragraph 6, no duplicate entry and a recipient MAY abort with `illegal_paramete
 on it before the handshake completes, and a server that prefers another group than the key shares' SHOULD send it with every group it supports). Not read
 again: 4.3 table 1 (the earlier steps' reading stands: `supported_groups` is allowed in EncryptedExtensions and `certificate_authorities` in ClientHello and
 CertificateRequest). `docs/notes/tls13-optional-extensions.md`.
+
+The `tls::Client` first-flight bound (audit work package W1-E, 2026-12-25). Read through `rfc_read`: RFC 9846 §5.1 whole (L3448-3539: paragraph 4, no
+zero-length Handshake fragments; paragraph 8, a record longer than 2^14 is `record_overflow`). Read through `rfc_grep`: RFC 5246 §6.2.1¶7 and ¶9 (OBSOLETE,
+obsoleted by RFC 9846, status through `rfc_info`: the same two rules for TLS 1.2). No specification states a size for the first server message: the 2^16 the
+front end reads itself is this crate's choice. Rows in `ROADMAP.md` M14.

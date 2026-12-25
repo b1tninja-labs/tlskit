@@ -32,6 +32,11 @@ These are defects of 0.1.0, fixed here.
 * The DTLS 1.2 server took an unprotected fatal alert after the handshake, during the hold after its last flight, and
   ended the association: anyone who could send from the client's address could close it. Unprotected alerts are now
   dropped once the peer's Finished has verified.
+* `tls::Client` kept every octet a server sent before the ServerHello and read all of them again at each delivery; empty
+  handshake records never completed the message, so a server that had proved nothing could make it buffer without end, in
+  quadratic time. Each record is now read once, and an empty or oversize record ends the connection.
+* `tls::Client` with a TLS 1.2 ceiling and TLS 1.0/1.1 allowed returned an error for a first server message that was not
+  a plain ServerHello without sending an alert. The TLS 1.2 engine now takes it and sends the alert.
 
 ### Breaking changes
 

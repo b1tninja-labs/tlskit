@@ -812,3 +812,201 @@ fn a_tls13_alpn_answer_the_client_did_not_offer_ends_the_connection() {
         (Err(Error::Alert(Alert::IllegalParameter)), false)
     );
 }
+
+// ---- before the version is decided: what a server may make the client keep ---------------------------------------
+
+/// One plaintext record.
+fn plain_record(typ: u8, fragment: &[u8]) -> Vec<u8> {
+    let mut r = vec![typ, 3, 3];
+    r.extend_from_slice(&u16::try_from(fragment.len()).unwrap().to_be_bytes());
+    r.extend_from_slice(fragment);
+    r
+}
+
+/// The leading plaintext handshake records of `flight` cut again into records of `size` octets; the rest is unchanged.
+fn recut_handshake(flight: &[u8], size: usize) -> Vec<u8> {
+    let mut at = 0;
+    let mut handshake = Vec::new();
+    while flight.len() > at && flight[at] == 22 {
+        let n = usize::from(u16::from_be_bytes([flight[at + 3], flight[at + 4]]));
+        handshake.extend_from_slice(&flight[at + 5..at + 5 + n]);
+        at += 5 + n;
+    }
+    let mut out: Vec<u8> = handshake
+        .chunks(size)
+        .flat_map(|p| plain_record(22, p))
+        .collect();
+    out.extend_from_slice(&flight[at..]);
+    out
+}
+
+/// The configurations whose client waits for the ServerHello to know its engine: TLS 1.3 with 1.2, the same with
+/// TLS 1.0 and 1.1 allowed, and a TLS 1.2 ceiling with them allowed (no TLS 1.3 engine exists).
+fn undecided_configs() -> Vec<(&'static str, Config)> {
+    vec![
+        ("1.3 and 1.2", named("rdp.test").build().unwrap()),
+        (
+            "1.3 down to 1.0",
+            named("rdp.test")
+                .with_legacy_tls(ProtocolVersion::Tls10)
+                .build()
+                .unwrap(),
+        ),
+        (
+            "1.2 down to 1.0",
+            ConfigBuilder {
+                ceiling: ProtocolVersion::Tls12,
+                cipher_suites: vec![0xc02b, 0xc02f],
+                ..named("rdp.test")
+            }
+            .with_legacy_tls(ProtocolVersion::Tls10)
+            .build()
+            .unwrap(),
+        ),
+    ]
+}
+
+#[test]
+fn empty_handshake_records_before_the_server_hello_end_the_connection() {
+    // RFC 9846 section 5.1 paragraph 4 forbids zero-length handshake fragments. Before the version is decided they
+    // add nothing to the message being read, so a client that kept them would buffer for as long as a server sent.
+    for (what, cfg) in undecided_configs() {
+        for lead in [&[][..], &[2][..], &[2, 0, 0, 40, 3, 3][..]] {
+            let mut c = client(cfg.clone(), 80);
+            let _ = c.take_output();
+            if !lead.is_empty() {
+                c.handle_input(&plain_record(22, lead)).unwrap();
+            }
+            assert_eq!(
+                c.handle_input(&plain_record(22, &[])),
+                Err(Error::Alert(Alert::UnexpectedMessage)),
+                "{what}, after {} octets",
+                lead.len()
+            );
+            assert_eq!(
+                alerts(&c.take_output()),
+                [(2, Alert::UnexpectedMessage.to_u8())],
+                "{what}"
+            );
+            assert_eq!(
+                c.poll_event(),
+                Some(Event::AlertSent(Alert::UnexpectedMessage)),
+                "{what}"
+            );
+            assert!(c.handle_input(&plain_record(22, &[2])).is_err(), "{what}");
+            assert!(
+                c.take_output().is_empty(),
+                "{what}: nothing after the alert"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_oversize_record_before_the_server_hello_is_record_overflow_at_its_header() {
+    // RFC 9846 section 5.1 paragraph 8: a record longer than 2^14 is record_overflow. The header is enough.
+    for (what, cfg) in undecided_configs() {
+        let mut c = client(cfg.clone(), 84);
+        let _ = c.take_output();
+        assert_eq!(
+            c.handle_input(&[22, 3, 3, 0x40, 0x01]),
+            Err(Error::Alert(Alert::RecordOverflow)),
+            "{what}"
+        );
+        assert_eq!(
+            alerts(&c.take_output()),
+            [(2, Alert::RecordOverflow.to_u8())],
+            "{what}"
+        );
+        // The control: a record of 2^14 octets is waited for.
+        let mut c = client(cfg, 84);
+        let _ = c.take_output();
+        c.handle_input(&[22, 3, 3, 0x40, 0x00]).unwrap();
+        assert!(
+            c.version().is_none() && c.take_output().is_empty(),
+            "{what}"
+        );
+    }
+}
+
+#[test]
+fn a_first_message_too_large_to_be_a_server_hello_is_not_waited_for() {
+    // The octets kept before the version is decided are limited by the size of the one message being read: a header
+    // that announces more than 2^16 octets ends the wait, and the engine it goes to has its own limit.
+    for (what, cfg) in undecided_configs() {
+        let mut c = client(cfg.clone(), 81);
+        let _ = c.take_output();
+        c.handle_input(&plain_record(22, &[2, 1, 0, 1])).unwrap();
+        assert!(
+            c.version().is_some(),
+            "{what}: an engine has the connection"
+        );
+        // The control: the largest message the front end reads itself.
+        let mut c = client(cfg.clone(), 81);
+        let _ = c.take_output();
+        c.handle_input(&plain_record(22, &[2, 1, 0, 0])).unwrap();
+        c.handle_input(&plain_record(22, &[3])).unwrap();
+        assert!(
+            c.version().is_none() && c.take_output().is_empty(),
+            "{what}"
+        );
+        // No engine waits for 16 MiB.
+        let mut c = client(cfg, 81);
+        let _ = c.take_output();
+        assert!(
+            c.handle_input(&plain_record(22, &[2, 0xff, 0xff, 0xff]))
+                .is_err(),
+            "{what}"
+        );
+        assert_eq!(alerts(&c.take_output()).len(), 1, "{what}");
+        assert!(c.handle_input(&plain_record(22, &[0])).is_err(), "{what}");
+    }
+}
+
+#[test]
+fn a_server_hello_in_one_octet_records_completes_in_both_versions() {
+    for (what, cfg) in undecided_configs() {
+        for chunk in [1, 5, 6, 7, usize::MAX] {
+            if what != "1.2 down to 1.0" {
+                let mut c = client(cfg.clone(), 82);
+                let mut p = Peer13::new(&c.take_output(), 0x1301, 0x001d);
+                let flight = recut_handshake(&p.flight(&[]), 1);
+                feed(&mut c, &flight, chunk).unwrap();
+                assert_eq!(c.poll_event(), Some(Event::HandshakeComplete), "{what}");
+                assert_eq!(c.version(), Some(ProtocolVersion::Tls13), "{what}");
+            }
+            let mut c = client(cfg.clone(), 82);
+            let mut p = Peer12::new(server12());
+            let flight = recut_handshake(&p.hello_flight(&c.take_output()), 1);
+            feed(&mut c, &flight, chunk).unwrap();
+            let (wire, _) = p.second_flight(c.take_output());
+            feed(&mut c, &wire, chunk).unwrap();
+            assert_eq!(c.poll_event(), Some(Event::HandshakeComplete), "{what}");
+            assert_eq!(c.version(), Some(ProtocolVersion::Tls12), "{what}");
+        }
+    }
+}
+
+#[test]
+fn the_first_server_message_in_tiny_records_is_read_in_linear_time() {
+    use std::time::{Duration, Instant};
+    let run = |n: usize| {
+        let mut c = client(named("rdp.test").build().unwrap(), 83);
+        let _ = c.take_output();
+        // A ServerHello that announces 64 KiB less a little, then one octet per record and per call.
+        c.handle_input(&plain_record(22, &[2, 0, 0xff, 0])).unwrap();
+        let one = plain_record(22, &[0]);
+        let t = Instant::now();
+        for _ in 0..n {
+            c.handle_input(&one).unwrap();
+        }
+        t.elapsed()
+    };
+    // The quickest of three runs, so that a busy machine does not look like a quadratic one.
+    let best = |n| (0..3).map(|_| run(n)).min().unwrap();
+    let (a, b) = (best(2_000), best(16_000));
+    assert!(
+        b < a * 20 + Duration::from_millis(20),
+        "eight times the input cost {b:?} against {a:?}"
+    );
+}
