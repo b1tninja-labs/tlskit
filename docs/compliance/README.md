@@ -176,6 +176,7 @@ what the updates changed.
 | RFC 7919, FFDHE groups | PROPOSED STANDARD, current; finite-field DH is never offered (D9) | `rfc5246-updates.tsv` |
 | RFC 8996, deprecating TLS 1.0 and 1.1 | BEST CURRENT PRACTICE 195, current | `rfc5246-updates.tsv` |
 | RFC 10015, deprecating RSA and DH key exchange | PROPOSED STANDARD, current (2026-07) | `rfc5246-updates.tsv` |
+| RFC 9155, deprecating MD5 and SHA-1 signature hashes | PROPOSED STANDARD, current (2021-12) | `rfc5246-updates.tsv` |
 | RFC 7465, RC4 | PROPOSED STANDARD, current | `rfc5246-updates.tsv` |
 | RFC 7685, ClientHello padding | PROPOSED STANDARD, current | `rfc5246-updates.tsv` |
 | RFC 6066, extension definitions | PROPOSED STANDARD, current (updated by RFC 9846) | `rfc5246-updates.tsv` |
@@ -278,7 +279,7 @@ write (alignment before key changes, no empty Handshake or Alert record, one ale
 Appendix D and E. The normative view prints only paragraphs that contain a BCP 14 keyword, so a rule stated without one (a
 structure's bounds, a figure) has no row. `docs/notes/compliance-rfc9846.md` lists what was read, the mutations and what was not.
 | `rfc5246.tsv` | 131 | 87 | 8 | 0 | 34 | 2 |
-| `rfc5246-updates.tsv` | 196 | 116 | 5 | 0 | 66 | 9 |
+| `rfc5246-updates.tsv` | 203 | 123 | 5 | 0 | 66 | 9 |
 
 The summary lines above are checked by `tests/compliance_sync.rs`. Read them with care: `na` is mostly the SSL 2.0, finite-field,
 renegotiation, client-authentication-extension and certificate-content rows (`D8`: the core parses no X.509, the caller's

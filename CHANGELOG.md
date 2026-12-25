@@ -88,6 +88,14 @@ New variants of enums that are not `non_exhaustive` (an exhaustive `match` needs
 
 Also: the trait `tlskit_cli::connect::View` has a new required method, `external_psk`.
 
+**MD5 and SHA-1 are out of the TLS 1.2 server's handshake signatures** (RFC 9155; no signature of a public item changes,
+the behaviour does). A caller's `tls12_server::Signer` that lists `rsa_pkcs1_sha1` (0x0201), `ecdsa_sha1` (0x0203) or an MD5
+pair is never asked for one, and a ClientHello without `signature_algorithms` no longer gets an ECDHE suite from such a
+signer: it ends with `handshake_failure` (as it always did with the signers of `tlskit::signer`, which list no such pair).
+MD5 and SHA-1 pairs in `ClientAuthConfig::signature_algorithms` are left out of a TLS 1.2 `CertificateRequest`, a
+`CertificateVerify` that carries one is `illegal_parameter` before the `Authenticator` is asked, and
+`tls12_server::ServerHandshake::new` refuses a list that holds nothing else. There is no switch to bring them back.
+
 ### Added
 
 * `tlskit` has a feature `pki`, off by default: the modules `tlskit::spki` (a certificate's public key, SHA-256

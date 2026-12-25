@@ -800,7 +800,8 @@ fn selection_rules() {
         .unwrap();
     assert_eq!(a, Some(Alert::HandshakeFailure));
     // Signature schemes: the signer's first scheme that the client listed; none listed is handshake_failure; an
-    // absent extension means {sha1, rsa} or {sha1, ecdsa}, which these signers cannot produce.
+    // absent extension means {sha1, rsa} or {sha1, ecdsa}, which no signer is asked for (RFC 9155 section 4;
+    // `md5_and_sha1_never_sign_a_server_key_exchange`).
     let both = Spec::new(0xc02f, X25519).set(SIGALGS, &v16(&[0x05, 0x01, 0x04, 0x01]));
     assert_eq!(
         selected(both_creds(), &both).unwrap().f.ske.unwrap().scheme,
@@ -871,6 +872,53 @@ fn selection_rules() {
 }
 
 // ---- ClientHello validation ---------------------------------------------------------------------------------------------
+
+#[test]
+fn md5_and_sha1_never_sign_a_server_key_exchange() {
+    // RFC 9155 section 4: a server MUST NOT use MD5 or SHA-1 in ServerKeyExchange. A caller's Signer may list such a
+    // pair (hash octet 1 or 2, RFC 5246 section 7.4.1.4.1); the engine never asks it for one.
+    let legacy = |kind, schemes: &[u16]| {
+        let signer = TestSigner::new(kind, schemes);
+        let log = signer.log.clone();
+        let cfg = ServerConfig::new(vec![Credential::ecdhe(chain(), Box::new(signer))]);
+        (cfg, log)
+    };
+    for (kind, suite, sha1, md5, sha256) in [
+        (SignerKind::Ecdsa, 0xc02b, 0x0203u16, 0x0103u16, 0x0403u16),
+        (SignerKind::Rsa, 0xc02f, 0x0201, 0x0101, 0x0401),
+    ] {
+        let list = |schemes: &[u16]| {
+            let octets: Vec<u8> = schemes.iter().flat_map(|s| s.to_be_bytes()).collect();
+            Spec::new(suite, X25519).set(SIGALGS, &v16(&octets))
+        };
+        // No signature_algorithms: the pair RFC 5246 would assume is a SHA-1 pair, so no ECDHE suite is eligible.
+        // The client lists the legacy pairs itself: the same.
+        for spec in [
+            Spec::new(suite, X25519).without(SIGALGS),
+            list(&[sha1, md5]),
+            list(&[md5, sha1, sha256 + 0x0200]),
+        ] {
+            let (cfg, log) = legacy(kind, &[sha1, md5]);
+            let (_, alert) = selected(cfg, &spec).err().unwrap();
+            assert_eq!(alert, Some(Alert::HandshakeFailure), "{suite:#x}");
+            assert!(log.lock().unwrap().is_empty(), "the signer was not asked");
+            // A signer that has a SHA-2 pair after the legacy ones: only a hello that lists the SHA-2 pair is served.
+            let (cfg, log) = legacy(kind, &[sha1, md5, sha256]);
+            let (_, alert) = selected(cfg, &spec).err().unwrap();
+            assert_eq!(alert, Some(Alert::HandshakeFailure), "{suite:#x}");
+            assert!(log.lock().unwrap().is_empty());
+        }
+        let (cfg, log) = legacy(kind, &[sha1, md5, sha256]);
+        let s = selected(cfg, &list(&[sha1, md5, sha256])).unwrap();
+        assert_eq!(
+            s.f.ske.unwrap().scheme,
+            sha256,
+            "the legacy pairs are skipped"
+        );
+        assert_eq!(log.lock().unwrap().len(), 1);
+        assert_eq!(log.lock().unwrap()[0].0, sha256);
+    }
+}
 
 #[test]
 fn client_hello_validation() {

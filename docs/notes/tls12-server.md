@@ -203,3 +203,12 @@ Changes from the audit, each with the mutation that its test caught. Where a sec
   is for a full handshake and stamps the caller's clock. Mutation: `created_ms: self.now_ms` in `renew`, caught by the unit test
   `tls12_server_resume::tests::a_renewed_ticket_keeps_the_creation_time_of_the_session` and by
   `loopback::tls12_a_renewed_ticket_keeps_the_age_of_the_session`.
+* **MD5 and SHA-1 (RFC 9155; owner question Q9, the removal).** `usable_scheme` (not TLS 1.3 only, hash octet not 1 or 2) decides at four
+  places: the scheme for the ServerKeyExchange, the list of the CertificateRequest, the check of a CertificateVerify and the validation of
+  `client_auth` in `ServerHandshake::new`. A hello without `signature_algorithms` gets no ECDHE suite. Mutations, one run each: the
+  ServerKeyExchange filter and the CertificateVerify check back to `tls13_only_scheme` (caught by
+  `tls12_server::md5_and_sha1_never_sign_a_server_key_exchange` and by the CertificateVerify loop of
+  `client_auth::tls12_md5_and_sha1_are_not_requested_and_such_a_certificate_verify_is_illegal_parameter`); the request filter (the same
+  test, at the request); the configuration check (the same test, at its last assertion); `1 | 2` to `2` in `md5_or_sha1` (the
+  ServerKeyExchange test, at an MD5 pair). There is no legacy switch: the crate's own signers never listed such a pair, so only a
+  caller-written `Signer` or `client_auth` list is affected.

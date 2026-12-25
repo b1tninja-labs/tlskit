@@ -2596,6 +2596,47 @@ fn tls12_a_certificate_verify_scheme_the_request_did_not_list_is_illegal_paramet
 }
 
 #[test]
+fn tls12_md5_and_sha1_are_not_requested_and_such_a_certificate_verify_is_illegal_parameter() {
+    // RFC 9155 section 3 (SHOULD NOT list them in CertificateRequest) and section 5 (a CertificateVerify with MD5 or
+    // SHA-1 MUST be answered with illegal_parameter), whatever the caller's list says.
+    let (ecdsa_sha1, rsa_sha1, rsa_md5, ecdsa_md5) = (0x0203u16, 0x0201u16, 0x0101u16, 0x0103u16);
+    let legacy = [ecdsa_sha1, rsa_sha1, rsa_md5, ecdsa_md5].map(SignatureScheme);
+    let mut list = vec![legacy[0], SignatureScheme::ECDSA_SECP256R1_SHA256];
+    list.extend_from_slice(&legacy[1..]);
+    let listed = only(&list, ClientAuthMode::Required);
+    let p = pair12(listed.clone());
+    let request = p
+        .server_flight
+        .iter()
+        .find(|m| m[0] == 13)
+        .expect("a CertificateRequest");
+    let request = tlskit::tls12_msg::decode_certificate_request(&request[4..]).unwrap();
+    assert_eq!(
+        request.signature_algorithms,
+        [SignatureScheme::ECDSA_SECP256R1_SHA256.0],
+        "the legacy pairs are left out of the request"
+    );
+    for scheme in [ecdsa_sha1, rsa_sha1, rsa_md5, ecdsa_md5] {
+        let mut p = pair12(listed.clone());
+        let bad = with_scheme(&p.flight[2], scheme);
+        let alert = deliver12(&mut p.s, &[p.flight[0].clone(), p.flight[1].clone(), bad]);
+        assert_eq!(alert, Some(Alert::IllegalParameter), "scheme {scheme:#06x}");
+        assert!(p.auth.calls().is_empty(), "the Authenticator is not asked");
+    }
+    // The honest CertificateVerify of the same handshake is accepted.
+    let mut p = pair12(listed);
+    assert_eq!(deliver12(&mut p.s, &p.flight[..3]), None);
+    assert_eq!(p.auth.calls().len(), 1);
+    // A list with nothing but such pairs leaves nothing to request: the configuration is refused.
+    let mut cfg = ServerConfig12::new(vec![Credential::ecdhe(
+        tls13_peer::fake_chain(),
+        Box::new(EcdsaSigner::p256(server_key())),
+    )]);
+    cfg.client_auth = only(&legacy, ClientAuthMode::Required);
+    assert!(Server12Hs::new(cfg, rng12(52)).is_err());
+}
+
+#[test]
 fn tls12_a_bad_signature_or_an_altered_handshake_is_decrypt_error() {
     let mut p = pair12(required());
     let mut bad = p.flight[2].clone();
@@ -2752,6 +2793,68 @@ fn tls12_the_certificate_types_and_schemes_of_the_request_decide_the_credential(
         run(issued(), req(&[64], &[0x0403], vec![])),
         [11, 16, 15, 20]
     );
+}
+
+#[test]
+fn tls12_a_client_never_signs_a_certificate_verify_with_md5_or_sha1() {
+    // RFC 9155 section 5: a client MUST NOT use MD5 or SHA-1 in a CertificateVerify. The scripted request lists such
+    // pairs and so does the credential's signer; the engine never asks the signer for one.
+    use tlskit::tls12_msg::{CertificateRequest, encode_certificate_request};
+    struct Lists(Vec<SignatureScheme>, Arc<Mutex<Vec<u16>>>);
+    impl tlskit::auth::ClientSigner for Lists {
+        fn schemes(&self) -> &[SignatureScheme] {
+            &self.0
+        }
+        fn sign(&mut self, scheme: SignatureScheme, _: &[u8]) -> Result<Vec<u8>, Error> {
+            self.1.lock().unwrap().push(scheme.0);
+            Ok(vec![0x30, 0x00])
+        }
+    }
+    let run = |own: &[u16], requested: &[u16]| -> (Vec<Vec<u8>>, Vec<u16>) {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let signer = Lists(
+            own.iter().map(|s| SignatureScheme(*s)).collect(),
+            asked.clone(),
+        );
+        let mut server = tls12_support::Server::new(0xc02b, tls12_support::P256);
+        server.request_cert = true;
+        let (mut c, ch) = Client12::new(Config12::default(), rng12(62)).unwrap();
+        c.set_client_credentials(vec![ClientCredential::new(
+            client_chain(),
+            Box::new(signer),
+        )]);
+        server.read_client_hello(&ch);
+        let mut parts = server.hello_parts();
+        let at = parts.len() - 2;
+        let req = CertificateRequest {
+            certificate_types: vec![1, 64],
+            signature_algorithms: requested.to_vec(),
+            certificate_authorities: vec![],
+        };
+        parts[at] = tls12_support::hs(13, &encode_certificate_request(&req).unwrap());
+        let mut a = Auth::new();
+        let mut out = Vec::new();
+        for m in &parts {
+            out.extend(c.handle_handshake(m, &mut a).unwrap());
+        }
+        let asked = asked.lock().unwrap().clone();
+        (outputs(out).0, asked)
+    };
+    let legacy = [0x0203u16, 0x0201, 0x0103, 0x0101];
+    // Nothing but legacy pairs on both sides: an empty Certificate, no CertificateVerify, nothing signed.
+    let (msgs, asked) = run(&legacy, &legacy);
+    assert_eq!(msgs.iter().map(|m| m[0]).collect::<Vec<_>>(), [11, 16, 20]);
+    assert_eq!(msgs[0][4..], [0, 0, 0], "an empty certificate_list");
+    assert!(asked.is_empty());
+    // A SHA-2 pair after them on both sides: that one signs.
+    let with_sha256 = [0x0203u16, 0x0201, 0x0103, 0x0101, 0x0403];
+    let (msgs, asked) = run(&with_sha256, &with_sha256);
+    assert_eq!(
+        msgs.iter().map(|m| m[0]).collect::<Vec<_>>(),
+        [11, 16, 15, 20]
+    );
+    assert_eq!(msgs[2][4..6], [0x04, 0x03]);
+    assert_eq!(asked, [0x0403]);
 }
 
 #[test]
