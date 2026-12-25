@@ -88,6 +88,7 @@ tlskit-cli/src/pretls.rs	tlskit-cli:pretls
 tlskit-cli/src/probe.rs	tlskit-cli:facts,tlskit-cli:mvp
 tlskit-cli/src/proxy.rs	tlskit-cli:pretls
 tlskit-cli/src/reach.rs	tlskit-cli:diff,tlskit-cli:observe
+tlskit-cli/src/roots.rs	tlskit-cli:roots
 tlskit-cli/src/saved.rs	tlskit-cli:diff
 tlskit-cli/src/sct.rs	tlskit-cli:detail
 tlskit-cli/src/session.rs	tlskit-cli:audit,tlskit-cli:formats

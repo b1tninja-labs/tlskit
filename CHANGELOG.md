@@ -182,3 +182,10 @@ Also: the trait `tlskit_cli::connect::View` has two new required methods, `exter
   `NameSelector` through `ServerCredential::issuers`; and `supported_groups` in a TLS 1.3 server's EncryptedExtensions
   (`ServerExtension::SupportedGroups`, off by default) with `server_supported_groups` on the clients. Both are opt-in, so
   existing configurations send the same octets.
+* `tlskit roots PATH... [--system-roots]` lists the trust anchors a source holds and checks that every entry is a
+  certificate: a PEM bundle, one DER certificate, or a directory of such files; `--system-roots` reads the documented bundle
+  or directory of Linux (the Debian locations), FreeBSD, OpenBSD and NetBSD, or what `SSL_CERT_FILE` and `SSL_CERT_DIR` name,
+  and says which. Loading fails closed with a reason code (`roots_missing`, `roots_unreadable`, `roots_empty`,
+  `roots_not_a_certificate`, `roots_too_large`, `roots_unavailable`, `roots_no_system_source`). **It validates nothing.**
+  `connect --roots PATH` and `connect --system-roots` exist only to be refused (exit 2, no connection): validating a chain
+  waits for the owner's decision D26 about depending on `certpath`. `docs/notes/cli-trust-roots.md`.

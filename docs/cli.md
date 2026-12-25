@@ -20,6 +20,7 @@ per line and nothing else.
 | `tlskit cert HOST:PORT` | the chain a server presents, with the negotiated version, suite and group: **an observation, nothing is trusted** |
 | `tlskit expiry HOST:PORT...` | when the certificates of some servers expire, as a table, with an exit code for a scheduled job |
 | `tlskit diff HOST:PORT...` | what two or more servers present, compared: also every address of one name (`--all-addresses`) and a saved observation (`--against FILE`), with an exit code for a scheduled job |
+| `tlskit roots PATH...` | the trust anchors a PEM bundle, a directory or the system holds, read and checked: **a list, nothing is validated** |
 | `tlskit suites`, `groups`, `sigalgs`, `versions` | what this build supports: code point, name, versions, whether it is in the default offer and why not (no network) |
 | `tlskit help [COMMAND]`, `--help`, `--version` | help; the version is the package version (no commit hash: that needs a build script) |
 
@@ -47,6 +48,10 @@ With `--json` the last line is `{"event":"result","outcome":...,"exit_code":N,..
 | 4 | the server could not be reached, or timed out | | |
 | 6 | | some certificate has expired, expires within `--within`, or is not valid yet | |
 | 7 | | none of that, but some target could not be checked: not reached, handshake failed, a certificate that cannot be read | |
+
+`roots` exits 0 when every source loaded and every entry is a certificate, 1 when a source is empty, too large or holds
+something else, 2 for usage (and for `--system-roots` on a platform without a documented location), 4 when a source does not
+exist or cannot be read; its `outcome` words are in the section on trust anchors below.
 
 `cert` has no exit 3: it makes no trust decision, so it cannot fail one. `expiry` reports a target's own failure in its row
 and never exits 1 or 4 for it; 6 wins over 7, because an expiring certificate is a definite answer.
@@ -637,6 +642,57 @@ tlskit cert server.der --json
 tlskit cert chain.pem --show pin      # one value (see `--show` above)
 ```
 
+## Trust anchors: `roots`, `--roots`, `--system-roots`
+
+**`connect` does not validate a chain yet.** The loading of trust anchors is built and the validation is not: the
+first-party path validator (`certpath`) is not a crate this tool may depend on until the owner decides `ROADMAP.md` D26
+(`docs/notes/cli-trust-roots.md` says exactly what has to be allowed). Until then:
+
+* `tlskit connect HOST:PORT --roots PATH` and `--system-roots` (also on `dtls connect`) are **refused with exit 2 before
+  any connection**, with or without `--pin` beside them. Nothing is connected and nothing is trusted.
+* `--pin` is still the only trust, and `connect` without a trust flag still refuses every server (exit 3).
+* Revocation is not checked by any command.
+
+`tlskit roots` reads the same sources and lists them:
+
+    tlskit roots ca-bundle.pem                 # every certificate of a PEM bundle
+    tlskit roots corporate-ca.der extra/       # several sources are one set; a directory is the files directly in it
+    tlskit roots --system-roots                # the documented bundle or directory of this system, and which one it was
+    tlskit roots /etc/ssl/certs --quiet        # only the exit code: does every entry load?
+    tlskit roots ca-bundle.pem --json          # one `roots` object, then the result
+
+The list is on stdout: the sources (path, file or directory, who named it), how many certificates, how many were
+duplicates, how many are outside their validity period at this machine's clock, the line `NOT A TRUST DECISION: ...`, then
+each certificate as `cert FILE` shows it, with the file it came from when there is more than one. With `--json`: one object
+`{"event":"roots","validated":false,"sources":[{"path","kind","origin","documented_by","files","skipped_directories"}],"count","duplicates","expired","not_yet_valid","now_unix","certificates":[...]}`
+(a certificate as in `cert --json`, plus `file`), then the result with `"trust":"none"`.
+
+A source is a file (a PEM text whose blocks are all `CERTIFICATE` blocks, text outside the blocks ignored; or one DER
+certificate) or a directory of such files (subdirectories are not entered). A certificate found twice is listed once.
+**Loading fails closed and whole**: one entry that is not a certificate fails the source, one source that fails fails the
+run, and nothing is listed. The `outcome` of the result is the reason:
+
+| `outcome` | Exit | When |
+|---|---|---|
+| `roots_missing` | 4 | the path does not exist (also a link in a directory that leads nowhere) |
+| `roots_unreadable` | 4 | it exists and cannot be read, or is neither a file nor a directory |
+| `roots_empty` | 1 | an empty file, a file of blank lines, a directory with no file in it |
+| `roots_not_a_certificate` | 1 | a PEM block that is not `CERTIFICATE` (a key, a CRL, `TRUSTED CERTIFICATE`), malformed PEM, octets that are not one X.509 certificate, any other file in a directory |
+| `roots_too_large` | 1 | a file over 16 MiB or 4096 PEM blocks, a directory over 4096 entries, a run over 8192 certificates or 64 MiB |
+| `roots_unavailable` | 2 | `--system-roots` on Windows, macOS or an unknown system |
+| `roots_no_system_source` | 4 | `--system-roots` and no documented location exists |
+
+A message names the path and the position of the entry (`PEM block 3`), never what the file holds.
+
+`--system-roots` calls no platform interface. It reads the first location that exists, the bundle before the directory:
+Linux `/etc/ssl/certs/ca-certificates.crt` then `/etc/ssl/certs` (the Debian locations; other distributions: `--roots PATH`
+or `SSL_CERT_FILE`), FreeBSD and OpenBSD `/etc/ssl/cert.pem` then `/etc/ssl/certs`, NetBSD
+`/etc/openssl/certs/ca-certificates.crt` then `/etc/openssl/certs`. A location that exists and does not load is the failure;
+the next one is never a fallback. When `SSL_CERT_FILE` or `SSL_CERT_DIR` (a colon-separated list) is set and not empty,
+exactly what they name is read instead and the list says so (`"origin":"SSL_CERT_FILE"`). On **Windows and macOS** the anchors
+are behind platform interfaces the tool does not call (`ROADMAP.md` D25): the flag is a usage error there, whatever the
+environment says; name a bundle with a path.
+
 ## Off by default
 
 The command line never offers or accepts **0-RTT**, and has no flag for it (a test checks every flag name). TLS 1.0 and 1.1
@@ -646,7 +702,7 @@ suites and groups. Externally provisioned PSKs are library-only.
 
 ## What remains
 
-* **No trust store** (no chain validation): pin or `--insecure`. The certificate-path crate is `certpath`, not published.
+* **No chain validation**: pin or `--insecure`. `tlskit roots` loads and checks trust anchors (`--roots`-style sources, `--system-roots` on Linux and the BSDs), but `connect --roots` is refused until the owner decides D26: the first-party path validator `certpath` (0.1.0 on crates.io) is not a dependency this tool may take. Name matching, validity, key usage, name constraints and revocation are therefore checked nowhere. `--system-roots` does not exist for Windows and macOS (D25).
 * **A stapled OCSP response is not decoded** (no first-party OCSP decoder yet): it is shown as octets and marked as such, and
   nothing is concluded from it. **Signed certificate timestamps are decoded and not verified** (no list of logs). **No record
   size limit** is offered (`record_size_limit` is not implemented). The certificate request of a TLS 1.0 or 1.1 server is not

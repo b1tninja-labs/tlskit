@@ -847,3 +847,39 @@ parser in the sense of section 9 ¶1 and is not offered as one: it reads what `t
 **Not read, and why it is not needed:** the PEM and DER forms of a saved chain go through the existing `certs::certificates_from_bytes`
 (RFC 7468, read for the section above) and `tlskit_pki::summary`. The field names of the comparison are the tool's own. No code
 point, message layout or section number of TLS was needed or written for this change.
+
+## Trust anchors for the command line (branch `cli-trust-roots`, 2026-12-25; `docs/notes/cli-trust-roots.md`)
+
+Through `rfc_read`, `rfc_info`, `truststore_docs`, `truststore_search`, `truststore_outline` and `truststore_read`. The
+`truststore` collection of `primarysource` pins each document at a commit; the commit is given once per document.
+
+* RFC 7468 (PROPOSED STANDARD, current) section 5.1 ¶1 (a certificate is the `CERTIFICATE` label over a DER
+  `Certificate`) and ¶4 (a parser SHOULD NOT treat `X509 CERTIFICATE` as equivalent: the loader accepts `CERTIFICATE` only),
+  section 5.2 ¶1 (tools emit explanatory text before the BEGIN and after the END line of a certificate: ignored outside the
+  blocks) and section 5.3 (the `.crt` and `.cer` extensions; the loader decides by content, not by extension).
+* Debian `update-ca-certificates(8)` (`truststore:update-ca-certificates`, ca-certificates 20250419, commit `da52958c6cdd`),
+  DESCRIPTION (the individual certificates are stored at `/etc/ssl/certs`; `ca-certificates.crt` is a single file of
+  concatenated certificates) and FILES (`/etc/ssl/certs/ca-certificates.crt`): the two Linux locations of `--system-roots`.
+* FreeBSD `certctl(8)` (`truststore:freebsd-certctl`, release/15.2.0, commit `188a89823921`), ENVIRONMENT: `BUNDLE` defaults
+  to `/etc/ssl/cert.pem` and `TRUSTDESTDIR` to `/etc/ssl/certs` (with empty `DESTDIR` and `DISTBASE`).
+* OpenBSD `X509_STORE_load_locations(3)` (`truststore:openbsd-X509_STORE_load_locations`, master-2026-12-12, commit
+  `0e4e76f4286b`), FILES: `/etc/ssl/cert.pem` is the default PEM file and `/etc/ssl/certs/` the default directory.
+* NetBSD `certctl(8)` (`truststore:netbsd-certctl`, trunk-2026-12-12, commit `80bd16a1b449`), FILES: `/etc/openssl/certs` is
+  the default directory of hashed certificates and `/etc/openssl/certs/ca-certificates.crt` the default single-file bundle.
+* OpenSSL `openssl-env(7)` and `SSL_CTX_load_verify_locations(3)` (`truststore:openssl-env`,
+  `truststore:SSL_CTX_load_verify_locations`, openssl-4.1.1, commit `e6d19b7ea820`), DESCRIPTION of each: `SSL_CERT_DIR` and
+  `SSL_CERT_FILE` specify the default directory or file of CA certificates and override the built-in locations;
+  `SSL_CERT_DIR` can hold several directories separated by colons (semicolons on Windows); both are called
+  security-sensitive. These are OpenSSL's variables, honoured here as a convention; where this tool differs from OpenSSL
+  is written in the note.
+* p11-kit `trust(1)` (`truststore:trust`, 0.26.6, commit `f9813f90a517`), "Extract Compat": where `trust extract-compat`
+  writes its bundles is "distribution or site specific". No document in the collection names the Fedora or Red Hat bundle
+  path, so none is in the tool: **not covered, by lack of a source**.
+* RFC 9525 (`rfc_info`: PROPOSED STANDARD, current, 2023-11, obsoletes RFC 6125) section 6.1.1 ¶5 and ¶8, section 6.2 ¶3,
+  section 6.3 ¶2 to ¶7 and section 6.4 ¶1, and RFC 5280 section 6.1 ¶1 to ¶4: read for the design of the validating half,
+  which is **not built** (the `[open]` rows of `ROADMAP.md` M11); nothing in the code depends on them yet.
+
+Not read, and therefore not built: the Windows certificate stores and the macOS Security framework (`ROADMAP.md` D25; the
+`truststore` collection has `OSSL_STORE-winstore` and the `SecTrust*` pages, unread for this change). Unverified: that the
+Debian locations hold on other Linux distributions (they did on the one Arch Linux system where the command was run by
+hand).

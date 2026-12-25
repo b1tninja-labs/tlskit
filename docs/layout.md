@@ -100,6 +100,7 @@ kept in step with the directory:
 - `cbc12.md`: the TLS 1.2 CBC-HMAC suites in the client (`tls12`, `tests/tls12_cbc.rs`).
 - `cli-starttls-proxy.md`: `--starttls` and `--proxy` of the command line: the exchanges, the injection guard, the bounds, the fakes, the mutation record, what is not built (`tlskit-cli/src/pretls.rs`, `starttls.rs`, `proxy.rs`, `tlskit-cli/tests/pretls.rs`).
 - `cli-diff.md`: `tlskit diff`: comparing what servers present, every address of one name and a saved observation; the saved format and its reader, decisions, mutation table (`tlskit-cli/src/diff.rs`, `tlskit-cli/src/saved.rs`, `tlskit-cli/tests/diff.rs`).
+- `cli-trust-roots.md`: trust anchors for the command line: `tlskit roots`, the sources of `--roots` and `--system-roots`, the reason codes, what stopped chain validation (D26) and its design (`tlskit-cli/src/roots.rs`).
 - `cli.md`: the `tlskit` command line: design, flags, trust, exit codes, JSON, key log, session file, the core accessors it needed, the manual interop runs (`tlskit-cli/`).
 - `cli-handshake-detail.md`: the handshake detail of `connect` and `cert HOST:PORT` (server extensions, OCSP staple as octets, SCTs, certificate request, tickets, chain order), the read-only core accessors it needed, `tlskit_pki::facts`, decisions and the mutation table (`tlskit-cli/src/detail.rs`, `tlskit-cli/src/sct.rs`, `tests/handshake_detail.rs`).
 - `compliance-dtls.md`: the DTLS conformance matrices of RFC 6347 and RFC 9147 (`docs/compliance/`, `tests/compliance_sync.rs`): sources read, decisions D4a and D4b, mutation checks.

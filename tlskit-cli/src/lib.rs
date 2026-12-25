@@ -43,6 +43,7 @@ pub mod pretls;
 pub mod probe;
 pub mod proxy;
 pub mod reach;
+pub mod roots;
 pub mod saved;
 pub mod sct;
 pub mod session;
@@ -67,6 +68,7 @@ Commands:
   cert FILE|HOST:PORT    show the certificates of a file, or the chain a server presents (nothing is trusted)
   expiry HOST:PORT...    when the certificates of some servers expire
   diff HOST:PORT...      what two or more servers present, compared (or every address of one name, or a saved observation)
+  roots PATH...          the trust anchors a bundle, a directory or the system holds (nothing is validated)
   suites, groups, sigalgs, versions
                          what this build supports, with code points and the default offer (no network)
 
@@ -140,6 +142,12 @@ fn examples(name: &str) -> &'static [&'static str] {
             "tlskit diff --against saved.json www.example:443 --quiet",
             "tlskit diff --against chain.pem www.example:443 --all-addresses --json",
         ],
+        "roots" => &[
+            "tlskit roots ca-bundle.pem",
+            "tlskit roots /etc/ssl/certs --json",
+            "tlskit roots --system-roots",
+            "tlskit roots corporate-ca.der --system-roots --quiet",
+        ],
         "suites" => &["tlskit suites", "tlskit suites --json"],
         "groups" => &["tlskit groups", "tlskit groups --json"],
         "sigalgs" => &["tlskit sigalgs", "tlskit sigalgs --json"],
@@ -170,6 +178,9 @@ fn exit_codes(name: &str) -> &'static str {
         }
         "diff" => {
             "0 every target was observed and no compared field differs, 1 the file of --against is not a saved observation or chain, 2 usage, 4 the file of --against could not be read, or the name of --all-addresses does not resolve, 7 no field differs, but some target could not be observed (not reached, handshake failed), 8 some compared field differs (8 wins over 7)."
+        }
+        "roots" => {
+            "0 every source loaded and every entry is a certificate, 1 a source is empty, too large or holds something that is not a certificate, 2 usage (and --system-roots on a platform without a documented location), 4 a source does not exist or cannot be read."
         }
         "suites" | "groups" | "sigalgs" | "versions" => "0 ok, 2 usage.",
         _ => {
@@ -211,6 +222,7 @@ fn help_for(words: &[String]) -> i32 {
         ["cert"] => cert::spec(),
         ["expiry"] => expiry::spec(),
         ["diff"] => diff::spec(),
+        ["roots"] => roots::spec(),
         ["suites"] => facts::suites_spec(),
         ["groups"] => facts::groups_spec(),
         ["sigalgs"] => facts::sigalgs_spec(),
@@ -274,6 +286,7 @@ pub fn run(argv: &[String]) -> i32 {
         "cert" => with_spec(&cert::spec(), rest, cert::run),
         "expiry" => with_spec(&expiry::spec(), rest, expiry::run),
         "diff" => with_spec(&diff::spec(), rest, diff::run),
+        "roots" => with_spec(&roots::spec(), rest, roots::run),
         "suites" => with_spec(&facts::suites_spec(), rest, facts::run_suites),
         "groups" => with_spec(&facts::groups_spec(), rest, facts::run_groups),
         "sigalgs" => with_spec(&facts::sigalgs_spec(), rest, facts::run_sigalgs),

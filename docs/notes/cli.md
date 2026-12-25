@@ -80,7 +80,7 @@ key exchange and says so), in the text and as `group` and `group_id` in the JSON
 ### Trust (`src/trust.rs`)
 
 * default: **refuse** (exit 3), with the message that real trust-store validation is not implemented yet (the first-party
-  certificate-path crate is planned; `D:\code\certpath` is a plan) and how to pin;
+  path validator `certpath` is not a dependency this tool may take yet, `ROADMAP.md` D26 and `cli-trust-roots.md`) and how to pin;
 * `--pin sha256:<hex>` (the leaf certificate) or `--pin spki-sha256:<hex>` (its `subjectPublicKeyInfo`), comma separated,
   `:` separators allowed, compared with `tlskit::ct::eq`; any matching pin admits the leaf;
 * `--insecure`: accept any chain. **Always** a warning on stderr (also under `--quiet` and in `--json` as an event) and a
