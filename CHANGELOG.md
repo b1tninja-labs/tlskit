@@ -142,6 +142,17 @@ Also: the trait `tlskit_cli::connect::View` has two new required methods, `exter
   `usage`, not `error`, for exit 2. `--sni` has one help text. `docs/cli.md` opens with the common tasks, and a test parses
   every example of the reference and of `help` with the real parser. New in the library: `observe::looking`,
   `observe::looking_flags`, `common::Failure::of_code`.
+* `tlskit cert HOST:PORT --save PATH` writes the observation for `tlskit diff --against PATH` (no shell redirect; a file
+  in UTF-16, as a redirect in Windows PowerShell 5.1 writes it, is refused by name). `tlskit probe` prints its table on
+  stdout. `tlskit expiry` prints a `NOT TRUSTED` line on stderr, names the target and the line of `--targets-file` in a
+  usage error, skips a byte order mark, and has no `--ocsp` and no `--sct`. `cert FILE --json` ends with a result line.
+  `--proxy-auth-file`: every command warns before it connects that the credentials go out in the clear, and the `pre_tls`
+  event of the proxy says whether they did (`opened`, `auth`, `credentials_sent`), also when the proxy refuses. Through
+  `--proxy`, `EHLO` says `[127.0.0.1]` and not the local address; an address in `--starttls-name` is sent as a literal;
+  LDAP lengths are read in every long form up to four octets; an IMAP server with more than 64 capabilities is no longer
+  refused. An IP literal of the family `--ipv4`/`--ipv6` excludes is exit 2 before any connection in `expiry` and `diff`
+  too. New in the library: `pretls::Plan`, `pretls::warn`, `reach::Reach::from_plan` and the field `Reach::warnings`,
+  `reach::address_json_or_null`, `starttls::helo_name`, `proxy::read_credentials`, `diff::run_with`.
 * `--address IP[:PORT]`, `--ipv4` and `--ipv6` on every command that connects (`connect`, `cert`, `expiry`, `probe`,
   `dtls connect`): connect to that address, or only to that family, while the name stays for SNI and the report. The report
   and the JSON (`address`, `port`, `address_source`) say which address was used. A name's addresses are now tried in turn

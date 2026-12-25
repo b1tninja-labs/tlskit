@@ -676,7 +676,10 @@ command, reply code, layout and constant in `tlskit-cli/src/starttls.rs` and `tl
 * RFC 5321 section 4.1.1.1 ¶7 to ¶12 (`ehlo`, `ehlo-ok-rsp`: the first 250 line is the domain and greeting, the keywords
   follow), section 4.2 ¶5 to ¶8 (`Greeting`, `Reply-line`: a hyphen after the code on every line but the last; `Reply-code`),
   ¶11 (a client decides by the code, not the text), section 4.5.3.1.5 (a reply line is at most 512 octets), section 4.1.2 ¶18 and
-  section 4.1.3 ¶3 and ¶4 (`address-literal`: `[` IPv4 `]`, `[IPv6:` address `]`, the default EHLO argument).
+  section 4.1.3 ¶3 and ¶4 (`address-literal`: `[` IPv4 `]`, `[IPv6:` address `]`, the default EHLO argument). Read again
+  for the review of 2026-12-25: section 4.1.1.1 ¶1 (the argument is the client's domain name, and a client without a
+  meaningful one SHOULD send an address literal) and ¶7 (`ehlo = "EHLO" SP ( Domain / address-literal ) CRLF`: a bare
+  address is neither, so an address given with `--starttls-name` is written as the literal), section 4.1.3 ¶1 to ¶4.
 * RFC 2033 section 4.1 ¶1 and ¶2: LMTP replaces `EHLO` by `LHLO`, with the same semantics.
 
 **IMAP, POP3, NNTP, ManageSieve, FTP**
@@ -713,6 +716,12 @@ command, reply code, layout and constant in `tlskit-cli/src/starttls.rs` and `tl
   request may be sent).
 * Rec. ITU-T X.690 (02/2021) clause 8.1.2.2 (the identifier octet: class in bits 8 and 7, universal 00, application 01,
   context-specific 10; bit 6 constructed; the tag number in bits 5 to 1) and clause 8.1.3.5 (the long form of the length).
+  Clause 8.1.3.5 read in full for the review of 2026-12-25 (`itu_read X.690§8.1.3.5`; cite: Rec. ITU-T X.690 (02/2021)
+  §8.1.3.5): the initial octet has bit 8 set and the number of subsequent octets in bits 7 to 1, the value `ff` is not
+  used, the subsequent octets are an unsigned integer with the first the most significant, and NOTE 2 leaves it to the
+  sender whether to use more length octets than the minimum. RFC 4511 section 5.1 ¶2 excludes only the indefinite form.
+  So the reader takes one to four subsequent octets (`81` to `84`), minimal or not, and refuses `80` and `ff`; that it
+  stops at four is the tool's bound (a message is at most 4096 octets), not the Recommendation's.
   Rec. ITU-T X.680 (02/2021) clause 8.6 table 1 (universal tags: 2 integer, 4 octet string, 10 enumerated, 16 sequence) and
   clause 20.7. From these the octets `30` (SEQUENCE), `02` (INTEGER), `0a` (ENUMERATED), `04` (OCTET STRING), `77`
   ([APPLICATION 23], constructed), `78` ([APPLICATION 24], constructed) and `80` ([0], primitive, implicit) are derived; the
@@ -725,7 +734,12 @@ command, reply code, layout and constant in `tlskit-cli/src/starttls.rs` and `tl
   implementation MAY accept only the prefix `stream`: the tool sends it and expects it), section 5.4.1 ¶5 to ¶7 (the features
   MUST advertise `<starttls/>` in `urn:ietf:params:xml:ns:xmpp-tls` when TLS is supported; `<required/>`), section 5.4.2.1 to
   5.4.2.3 (the command, `<failure/>`, `<proceed/>`, and that the negotiation begins immediately after the closing `>` of
-  `<proceed/>`). No `from` is sent (section 4.7.1 advises against it before the stream is protected).
+  `<proceed/>`). No `from` is sent. Section 4.7.1 ¶2 covers the client-to-server header only: a client that considers its
+  identity private is advised not to include `from` before the stream is protected. For a server-to-server header ¶4 says
+  that `from` is one of the initiating server's FQDNs and MUST be included after the stream is protected, and its example
+  (¶5) shows the attribute; nothing there advises against it before. Leaving it out of the `jabber:server` header is
+  therefore **the tool's own choice, not the specification's**: the tool is not a server and has no identity of its own to
+  state (`docs/notes/cli-starttls-proxy.md`, "For the owner").
 
 **PostgreSQL and MySQL: not in `primarysource`, read first-hand from the publisher's pages (through WebFetch, 2026-12-25)**
 
@@ -775,10 +789,18 @@ command, reply code, layout and constant in `tlskit-cli/src/starttls.rs` and `tl
   codes 0 to 8) and ¶20 (after a success the client may pass data).
 * RFC 1929 (PROPOSED STANDARD, current) section 2 ¶2 to ¶5 (version `01`, the two one-octet lengths, 1 to 255 octets each;
   the two-octet answer; any status but `00` is a failure).
+* Read again for the review of 2026-12-25: RFC 1928 section 3 ¶6 to ¶11 (the server selects one of the methods offered,
+  and only then do client and server enter the sub-negotiation of that method: with METHOD `00` there is none, so the user
+  and the password are not sent, and the report's `auth` and `credentials_sent` say what was selected, not what was
+  configured); RFC 9110 section 15.2 ¶2 and ¶3 (a 1xx response ends with its header section, and a client MUST be able to
+  parse one or more of them before the final response: the tool takes up to four, then the final one).
 
 **Not from a specification:** the scheme names `socks5://` (the client resolves the name) and `socks5h://` (the proxy does)
 are the convention of other tools; no document read here defines them. The bounds the tool sets (4096 octets a line, 128
-lines, 65536 octets an exchange, 200 characters shown) are its own.
+lines, 65536 octets an exchange, 200 characters shown, four interim answers, four length octets of an LDAP element, 4096
+octets of a credentials file) are its own. So is the `EHLO` argument through a proxy, the fixed literal `[127.0.0.1]`:
+RFC 5321 asks for the client's name or address, and the tool declines to give the address a proxy is hiding (a
+syntactically valid literal that names nobody; a server may judge it as it judges any `EHLO` argument).
 
 ## The handshake detail of the command line (branch `cli-handshake-detail`, 2026-12-25; `docs/notes/cli-handshake-detail.md`)
 
@@ -805,7 +827,10 @@ what was read and what was not; the facts the code rests on:
 * RFC 5280 section 7.1 paragraphs 1 to 7: distinguished names are compared after string preparation, so the octet comparison of
   `tlskit_pki::facts::names` is stricter than a validator's, and the reports say "by name only".
 * IANA "TLS ExtensionType Values" (file updated 2026-11-30): value 18 `signed_certificate_timestamp` (TLS 1.3: CH, CR, CT; not
-  Recommended; RFC 6962) and value 28 `record_size_limit` (CH, EE; RFC 8449). IANA "TLS ClientCertificateType Identifiers":
+  Recommended; RFC 6962) and value 28 `record_size_limit` (CH, EE; RFC 8449). Value 44 `cookie` (TLS 1.3: CH, HRR;
+  Recommended; RFC 9846) and value 51 `key_share` (CH, SH, HRR; Recommended; RFC 9846, RFC errata 5483), the two the
+  report of a `HelloRetryRequest` reads (`detail.rs`), through `iana_lookup tls-extensiontype-values 44` and `51`
+  (2026-12-25; cite: IANA, "TLS ExtensionType Values", value 44 and value 51, file updated 2026-11-30). IANA "TLS ClientCertificateType Identifiers":
   `rsa_sign(1)`, `dss_sign(2)`, `rsa_fixed_dh(3)`, `dss_fixed_dh(4)`, `rsa_ephemeral_dh_RESERVED(5)`,
   `dss_ephemeral_dh_RESERVED(6)`, `fortezza_dms_RESERVED(20)`, `ecdsa_sign(64)`, `rsa_fixed_ecdh(65)`, `ecdsa_fixed_ecdh(66)`,
   `gost_sign256(67)`, `gost_sign512(68)`.

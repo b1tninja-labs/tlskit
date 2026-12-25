@@ -58,6 +58,10 @@ side of a comparison is `observe::observe` of the foundation (`docs/notes/cli.md
 * **The saved format is the output of `tlskit cert HOST:PORT --json`,** whole. No `--save` flag was added to `diff`: the
   command that looks at one server already writes the object. The reader picks the one `observation` object out of the
   lines, so the file needs no editing, and refuses a file with two (the output of `diff --json` itself holds one per target).
+  Since the review of 2026-12-25 `cert HOST:PORT --save PATH` writes that object to a file itself: a redirect of `--json`
+  is shell plumbing, and Windows PowerShell 5.1 rewrites the text as UTF-16, which the reader now refuses by name. The
+  flag is on `cert`, the command that looks at one server; `diff` still has none. The names of an object's members are
+  kept in a set while it is read, so a file with one very wide object is not read in quadratic time.
 * **The JSON reader is strict and small.** It exists to read what `json.rs` writes. It takes the RFC 8259 grammar except
   where a limit is the safer reading for a baseline: no fractions or exponents, no number beyond 64 bits, no half surrogate
   pair, no object that names a member twice (a file that shows one value to a person reading it and another to the tool is

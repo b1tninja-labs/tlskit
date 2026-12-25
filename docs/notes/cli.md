@@ -202,7 +202,8 @@ The user reference is `docs/cli.md`; this is the design and the evidence. Rows: 
   says: the peer holds this key. That is not trust, and the line says so in words (`that is not trust`).
 * **`cert` prints its report on stdout** in both modes, unlike `connect`, whose stdout is the peer's data. For `cert` the
   report is the answer (`tlskit cert host:443 | grep subject` works). `--save-chain -` moves the report to stderr. `expiry`
-  prints its table on stdout for the same reason; `probe` (older) still reports on stderr.
+  prints its table on stdout for the same reason, and since the review of 2026-12-25 so does `probe` (one line stays on
+  stderr: the target, the address, and that nothing is validated).
 * **File or server by form, not by lookup.** Asking the file system would make the meaning of a command line depend on the
   directory it runs in. A file that is named like `host:443` needs `--file`; on Windows such a name is an alternate data stream
   anyway.
@@ -363,8 +364,29 @@ third-party server or proxy was used or is claimed.**
 **Left as they are, for the owner.** `--legacy-tls` takes a version on `connect`, `cert`, `expiry` and `diff` and is a
 switch on `probe` (the test lists it as the one flag with two shapes). `cert` and `connect` still print the foundation's
 `ocsp [0] N octets` line beside the `OCSP staple` line of the detail block. `expiry` and `diff` print no line and no event
-for what `--starttls` or `--proxy` learned. `cert FILE --json` still has no result line. The exit of `listen`, `dtls listen`
+for what `--starttls` or `--proxy` learned (they do print the warning for `--proxy-auth-file`). `cert FILE --json` ends
+with a result line since the review of 2026-12-25. The exit of `listen`, `dtls listen`
 and `inspect` for a failure that is not usage is still the word `error`, where the other commands say `io_error`.
+
+**Review of 2026-12-25 (three reviewers), what changed outside the pre-TLS steps** (those are in
+`cli-starttls-proxy.md`): `expiry` prints a `NOT TRUSTED` line, names the target and the line of `--targets-file` in a
+usage error with the text escaped, skips a byte order mark and lost `--ocsp` and `--sct`; an IP literal of the excluded
+family is a usage error found in `Reach::from_args` for every command; a row without a connection has the four address
+members as `null`; `cert HOST:PORT --save PATH` writes the observation and a UTF-16 baseline is refused by name;
+`cert FILE --json` has a result line; the saved-file reader keeps the names of an object in a set; `probe` prints its
+table on stdout and its JSON has the address members; `diff::run_with` lets a test hand `--all-addresses` two
+addresses; a directory of roots with a pipe, socket or device in it fails without opening it; the reference says which
+commands take `--quiet`. Mutants tried, each alone and each caught by the test named in the `ROADMAP.md` rows of this
+review: the family check left to connect time (seen by `expiry` and by `diff`); the target text, the port text and the
+file's target echoed raw; the byte order mark kept; lines counted from zero; no `NOT TRUSTED` line; the address
+members left out of a row without a peer (both commands); `--ocsp` and `--sct` kept on `expiry`; a repeated member name
+found by scanning the members (45 s instead of under one); UTF-16 not named; `--save` taken for a file argument, written
+without its line end, `--save -` accepted; no result line for `cert FILE --json`; the probe table on stderr; stapled
+attempts not counted as accepted; the probe result without `address` and `port`, its `connected` without `pre_tls`;
+`--all-addresses` dropping the port of an address, and dialling the first address for every job; the `--quiet` help of
+`expiry` left as the handshake-report one. **Not run here:** the roots test for a directory entry that is no file is
+`#[cfg(unix)]` (it binds a Unix socket and makes a FIFO), and this review ran on Windows; the change is three lines and
+the same rule the path of a source already had.
 
 ## Core changes (the core stays unchanged except for these accessors; the second facade pass added more, see `tls-facade2.md`)
 
