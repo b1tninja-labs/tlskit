@@ -708,3 +708,8 @@ For `tests/client_hardening13.rs` and the changes to `src/tls13.rs` and `src/tls
   client may advertise is not enforced for a padded record. Not built here (the record layer is another package's);
   an `[open]` row of `ROADMAP.md` and an ignored test hold it. The extension type of `max_fragment_length` (1) is
   the constant the TLS 1.2 engine already has (`tls12_msg::extension_type`), not re-read.
+
+The `tls::Client` first-flight bound (audit work package W1-E, 2026-12-25). Read through `rfc_read`: RFC 9846 §5.1 whole (L3448-3539: paragraph 4, no
+zero-length Handshake fragments; paragraph 8, a record longer than 2^14 is `record_overflow`). Read through `rfc_grep`: RFC 5246 §6.2.1¶7 and ¶9 (OBSOLETE,
+obsoleted by RFC 9846, status through `rfc_info`: the same two rules for TLS 1.2). No specification states a size for the first server message: the 2^16 the
+front end reads itself is this crate's choice. Rows in `ROADMAP.md` M14.
