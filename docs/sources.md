@@ -617,3 +617,11 @@ paragraph 6, no duplicate entry and a recipient MAY abort with `illegal_paramete
 on it before the handshake completes, and a server that prefers another group than the key shares' SHOULD send it with every group it supports). Not read
 again: 4.3 table 1 (the earlier steps' reading stands: `supported_groups` is allowed in EncryptedExtensions and `certificate_authorities` in ClientHello and
 CertificateRequest). `docs/notes/tls13-optional-extensions.md`.
+
+DTLS 1.3 server before the cookie verifies (branch `audit-w1-a`, 2026-12-25; audit findings dtls13-stateless-hello-scratch-poison, dtls13-server-start-errors-kill-engine,
+dtls13-assoc-table-state-exhaustion): RFC 9147 (PROPOSED STANDARD, 2022-04, current, updated by RFC 9853) section 5.1 in full (RFC 9147 lines 991-1135; paragraph 2 the two
+attacks, state allocation and amplification, paragraph 3 the stateless cookie as the counter to both, paragraph 15 an invalid cookie MUST end the handshake with
+`illegal_parameter` so that the client can restart without a cookie), section 4.5.2 (lines 879-903; paragraph 1, invalid records SHOULD be silently discarded and a fatal
+alert over a transport where forgery is easy is NOT RECOMMENDED) and section 5.11 again (lines 1759-1785), through `rfc_read`; section 5.3 paragraph 2 (the `legacy_cookie`
+rule) located with `rfc_search` and not re-read in full. Section 4.5.2 speaks of invalid records; applying its reasoning to a well-formed ClientHello that the server
+refuses from an unproven address is this crate's decision (`docs/notes/dtls13-handshake.md`), not the RFC's text.

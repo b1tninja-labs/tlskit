@@ -13,12 +13,28 @@
 //! server selects, with a HelloRetryRequest whose `cookie` extension is `version || cipher_suite || selected_group ||
 //! Hash(ClientHello1) || HMAC(secret, time bucket, client address, those fields)`. That is everything the second
 //! ClientHello needs (section 5.1 paragraph 10: the first ClientHello enters the transcript as a `message_hash`, and
-//! the whole HelloRetryRequest is rebuilt from the cookie), so nothing is kept between the two. A cookie that does not
-//! verify, or does not fit the second ClientHello, ends the handshake with `illegal_parameter` (paragraph 15). The one
+//! the whole HelloRetryRequest is rebuilt from the cookie), so nothing is kept between the two. The one
 //! thing kept before a ClientHello verifies is a scratch buffer, bounded to 16 KiB, for a ClientHello that arrives in
 //! several fragments; it holds no key, no transcript and no timer. The HelloRetryRequest is sent once and never
 //! retransmitted by the server (the client's ClientHello timer does that), and it is smaller than any ClientHello
 //! datagram a client can send except a fragmented one, so the server is no amplifier.
+//!
+//! # What an unproven address can and cannot do
+//!
+//! Anyone can send a datagram with any source address, so nothing that arrives before a cookie verified ends the
+//! engine or stays in it:
+//!
+//! * A ClientHello fragment that does not fit the scratch buffer (another length, other octets in a range already
+//!   held) replaces it: the buffer starts again with that fragment, so a forged fragment cannot keep the genuine
+//!   ClientHello out.
+//! * With [`Config::require_cookie`] set, a ClientHello without a cookie that does not parse, breaks a rule or shares
+//!   no parameter with the server is dropped: no alert (section 4.5.2 paragraph 1), no error, and the next ClientHello
+//!   is read as if it were the first. Without `require_cookie` the caller has vouched for the path and such a
+//!   ClientHello ends the handshake with its alert.
+//! * A cookie that does not verify is answered with `illegal_parameter` (section 5.1 paragraph 15), sent once and kept
+//!   nowhere: the server stays ready for a ClientHello without a cookie, which is what the paragraph is for.
+//! * A ClientHello whose cookie verifies comes from an address that receives: from there on an error is fatal, with
+//!   its alert, and that includes a cookie that does not fit the ClientHello it came in.
 //!
 //! # Epochs and the end of the handshake
 //!
@@ -246,6 +262,20 @@ enum St {
     WaitFinished,
     Established,
 }
+
+/// What vouches for the source address of the ClientHello being read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Proof {
+    /// Nothing: it carries no cookie.
+    None,
+    /// Nothing: it carries a cookie that did not verify.
+    BadCookie,
+    /// Its cookie verified, or the server began a handshake without asking for one.
+    Shown,
+}
+
+/// A cookie that verified, as it came, and what it holds: `(suite, group or 0, Hash(ClientHello1))`.
+type ProvenCookie<'a> = (&'a [u8], (u16, u16, Vec<u8>));
 
 /// What a ClientHello made the server choose.
 struct Choice<'a> {
@@ -635,6 +665,11 @@ impl<S: Signer> Server<S> {
         self.st == St::Start
     }
 
+    /// True while part of a ClientHello that no cookie has vouched for is buffered.
+    pub(crate) const fn holds_partial_hello(&self) -> bool {
+        self.scratch.is_some()
+    }
+
     /// The negotiated cipher suite.
     #[must_use]
     pub fn cipher_suite(&self) -> Option<CipherSuite> {
@@ -760,7 +795,8 @@ impl<S: Signer> Server<S> {
     /// # Errors
     ///
     /// A protocol violation by the peer or a refused parameter (fatal; the alert is already queued); a fatal alert
-    /// from the client as `Error::Alert` with [`Event::Alert`] queued.
+    /// from the client as `Error::Alert` with [`Event::Alert`] queued. What an address that has not answered a cookie
+    /// sends is not an error and ends nothing: see the module documentation.
     pub fn handle_datagram(&mut self, now_ms: u64, datagram: &[u8]) -> Result<()> {
         self.conn.link.clear_newest();
         if self.is_closed() {
@@ -812,36 +848,49 @@ impl<S: Signer> Server<S> {
                 if f.msg_type != HT_CLIENT_HELLO || f.message_seq > 1 {
                     continue;
                 }
-                if self
-                    .scratch
-                    .as_ref()
-                    .is_none_or(|(s, _)| *s != f.message_seq)
-                {
-                    let limits = Limits {
-                        max_message_len: HELLO_BUFFER,
-                        max_buffered_bytes: HELLO_BUFFER,
-                        max_future_messages: 1,
-                    };
-                    self.scratch = Some((f.message_seq, Reassembler::new(limits)?));
-                }
-                let Some((seq, reasm)) = self.scratch.as_mut() else {
-                    continue;
-                };
-                let seq = *seq;
-                let at0 = Fragment {
-                    message_seq: 0,
-                    ..f
-                };
-                if reasm.accept(&at0).is_err() {
-                    continue;
-                }
-                if let Some(m) = reasm.pop() {
-                    self.scratch = None;
-                    return self.on_client_hello(now, seq, &m.body);
+                if let Some(body) = self.hello_fragment(f) {
+                    return self.on_client_hello(now, f.message_seq, &body);
                 }
             }
         }
         Ok(())
+    }
+
+    /// One ClientHello fragment into the bounded scratch buffer; the body once it is complete.
+    ///
+    /// The buffer belongs to no one yet: every fragment in it came from an address nothing has vouched for. A fragment
+    /// it cannot take (another `message_seq`, another length, other octets where it already has some) therefore does
+    /// not lose to what is held. The buffer is dropped and starts again with that fragment, so the newest ClientHello
+    /// that agrees with itself is the one that completes (RFC 9147 section 5.1 paragraph 3: a spoofed initiation costs
+    /// the server nothing, and here it cannot cost the genuine client its handshake either).
+    fn hello_fragment(&mut self, f: Fragment<'_>) -> Option<Vec<u8>> {
+        let at0 = Fragment {
+            message_seq: 0,
+            ..f
+        };
+        let buffered = match self.scratch.as_mut() {
+            Some((seq, held)) if *seq == f.message_seq => {
+                matches!(held.accept(&at0), Ok(crate::dtls_frag::Accepted::Buffered))
+            }
+            _ => false,
+        };
+        if !buffered {
+            self.scratch = None;
+            let limits = Limits {
+                max_message_len: HELLO_BUFFER,
+                max_buffered_bytes: HELLO_BUFFER,
+                max_future_messages: 1,
+            };
+            let mut fresh = Reassembler::new(limits).ok()?;
+            if !matches!(fresh.accept(&at0), Ok(crate::dtls_frag::Accepted::Buffered)) {
+                return None;
+            }
+            self.scratch = Some((f.message_seq, fresh));
+        }
+        let (_, held) = self.scratch.as_mut()?;
+        let message = held.pop()?;
+        self.scratch = None;
+        Some(message.body)
     }
 
     fn mac(secret: &[u8; 32], bucket: u64, addr: &[u8], fields: &[u8]) -> Vec<u8> {
@@ -959,8 +1008,66 @@ impl<S: Signer> Server<S> {
         })
     }
 
+    /// A whole ClientHello arrived while the server holds nothing. How far it got before an error decides what the
+    /// error does (the module documentation has the rules).
     fn on_client_hello(&mut self, now: u64, ch_seq: u16, body: &[u8]) -> Result<()> {
+        let mut proof = Proof::None;
+        let Err(e) = self.client_hello(now, ch_seq, body, &mut proof) else {
+            return Ok(());
+        };
+        match proof {
+            // RFC 9147 section 5.1 paragraph 15: illegal_parameter, and the client may start again without a cookie.
+            // The alert goes out once, like a HelloRetryRequest, and the server keeps nothing of it.
+            Proof::BadCookie => {
+                self.conn.link.send_alert(Alert::IllegalParameter, true);
+                Ok(())
+            }
+            // Nothing vouches for the source address. A server that asks for cookies neither answers (section 4.5.2
+            // paragraph 1: a fatal alert over a forgeable transport is NOT RECOMMENDED) nor ends.
+            Proof::None if self.cfg.require_cookie => Ok(()),
+            // The address answered a cookie, the handshake began without one, or the caller vouches for the path
+            // (no cookie exchange): the error is the association's.
+            Proof::Shown | Proof::None => Err(e),
+        }
+    }
+
+    fn client_hello(
+        &mut self,
+        now: u64,
+        ch_seq: u16,
+        body: &[u8],
+        proof: &mut Proof,
+    ) -> Result<()> {
         let view = parse_client_hello(body)?;
+        // The cookie is looked at before anything else in the ClientHello is judged: once it verifies, the address
+        // is known to receive and every later error is answered.
+        let proven = match find(&view.extensions, ext::COOKIE) {
+            Some(cd) => {
+                *proof = Proof::BadCookie;
+                let mut r = crate::wire::Reader::new(cd);
+                let cookie = r.vec16()?.rest();
+                r.finish()?;
+                let fields = self
+                    .check_cookie(now, cookie)
+                    .ok_or(Error::Alert(Alert::IllegalParameter))?;
+                *proof = Proof::Shown;
+                Some((cookie, fields))
+            }
+            None => None,
+        };
+        self.judged_client_hello(now, ch_seq, body, &view, proven, proof)
+    }
+
+    /// The rest of [`Self::client_hello`]: `proven` is the cookie that verified, when the ClientHello has one.
+    fn judged_client_hello(
+        &mut self,
+        now: u64,
+        ch_seq: u16,
+        body: &[u8],
+        view: &crate::dtls13_handshake::ClientHelloView<'_>,
+        proven: Option<ProvenCookie<'_>>,
+        proof: &mut Proof,
+    ) -> Result<()> {
         if view.compression != [0] {
             return Err(Error::Alert(Alert::IllegalParameter));
         }
@@ -972,12 +1079,11 @@ impl<S: Signer> Server<S> {
         if self.conn.cnsa2 && find(&view.extensions, ext::EARLY_DATA).is_some() {
             return Err(Error::Alert(Alert::IllegalParameter));
         }
-        let choice = self.choose(&view)?;
+        let choice = self.choose(view)?;
         let ch = whole(HT_CLIENT_HELLO, body)?;
         let alg = alg_of(choice.suite);
-        let cookie_ext = find(&view.extensions, ext::COOKIE);
 
-        let Some(cd) = cookie_ext else {
+        let Some((cookie, (suite, group, first_hash))) = proven else {
             if ch_seq != 0 {
                 // A second ClientHello without the cookie it was sent: not a message of this exchange.
                 return Ok(());
@@ -988,7 +1094,13 @@ impl<S: Signer> Server<S> {
                 && (self.cfg.require_cookie || choice.share.is_none())
                 && find(&view.extensions, ext::PRE_SHARED_KEY).is_some()
             {
-                self.peek_psk(now, &view, &ch, alg, choice.share.is_some())?
+                match self.peek_psk(now, view, &ch, alg, choice.share.is_some()) {
+                    Ok(seen) => seen,
+                    // A server that asks for cookies does not judge the offer of an unproven address: it runs the
+                    // cookie exchange, and the binder is checked again, and answered, in the second ClientHello.
+                    Err(_) if self.cfg.require_cookie => None,
+                    Err(e) => return Err(e),
+                }
             } else {
                 None
             };
@@ -1015,6 +1127,8 @@ impl<S: Signer> Server<S> {
                 // Stateless: send it once, keep nothing but the record counter.
                 return self.conn.link.send_oneshot(HT_SERVER_HELLO, 0, &hrr);
             }
+            // From here the server keeps state for this ClientHello.
+            *proof = Proof::Shown;
             self.transcript.set_hash(alg);
             self.transcript.push(&ch);
             // No cookie exchange: the address is unproven, so at most three times what the client sent goes out
@@ -1022,16 +1136,10 @@ impl<S: Signer> Server<S> {
             self.conn
                 .link
                 .set_amplification_limit(true, self.start_bytes);
-            return self.accept_hello(now, 0, &view, &choice, &ch, &[]);
+            return self.accept_hello(now, 0, view, &choice, &ch, &[]);
         };
 
-        // A ClientHello with a cookie: the second one of the exchange.
-        let mut r = crate::wire::Reader::new(cd);
-        let cookie = r.vec16()?.rest();
-        r.finish()?;
-        let (suite, group, first_hash) = self
-            .check_cookie(now, cookie)
-            .ok_or(Error::Alert(Alert::IllegalParameter))?;
+        // A ClientHello with a cookie that verified: the second one of the exchange.
         if ch_seq != 1
             || suite != choice.suite.code()
             || (group != 0 && group != choice.group)
@@ -1063,7 +1171,7 @@ impl<S: Signer> Server<S> {
         ];
         prefix.extend_from_slice(&first_hash);
         prefix.extend_from_slice(&hrr_msg);
-        self.accept_hello(now, 1, &view, &choice, &ch, &prefix)
+        self.accept_hello(now, 1, view, &choice, &ch, &prefix)
     }
 
     /// Looks at the PSK offer of a ClientHello without spending a ticket or recording anything.

@@ -33,6 +33,21 @@ These are defects of 0.1.0, fixed here.
   ended the association: anyone who could send from the client's address could close it. Unprotected alerts are now
   dropped once the peer's Finished has verified.
 
+The DTLS 1.3 server engines are not in 0.1.x; these are defects of `main` found by the audit of 2026-12, fixed before 0.2.0.
+
+* `dtls13_server::Server`: one forged ClientHello fragment sent with a client's source address (another length, or other
+  octets) stayed in the pre-cookie scratch buffer for the life of the engine and kept that client's genuine ClientHello
+  out. A fragment the buffer cannot take now replaces it.
+* `dtls13_server::Server`: a ClientHello without a valid cookie that did not parse or shared no parameter with the server
+  ended the engine with a fatal alert, so anyone who could send from a client's address could end a server waiting for
+  that client. A server that asks for cookies now drops such a ClientHello (no alert, no error) and answers a cookie that
+  does not verify with `illegal_parameter` without ending. **Behaviour change:** `handle_datagram` returns `Ok(())` in
+  both cases, where it returned the error; a client that shares no parameter with a server that asks for cookies sees
+  silence, not `handshake_failure`. A server with `require_cookie` off behaves as before.
+* `dtls13_assoc::AssociationTable` kept an engine for every source address that sent anything, never gave one up and had
+  no `remove`: `max_addresses` spoofed datagrams locked every new client out. It now keeps a place only from the
+  ClientHello whose cookie verifies (or while a fragmented ClientHello gathers, which a full table gives up first).
+
 ### Breaking changes
 
 **The primitives are now `cryptokit`'s**, the first-party crate `tlskit` depends on. Every module path of 0.1.0 still
@@ -71,6 +86,7 @@ New variants of enums that are not `non_exhaustive` (an exhaustive `match` needs
 | Crate | Enum | Variants |
 |---|---|---|
 | `tlskit` | `dtls13::ContentType13` | `ReturnRoutabilityCheck` |
+| `tlskit` | `dtls13_assoc::Delivery` | `Ignored`, `Stateless` |
 | `tlskit` | `sigverify::PublicKeyMaterial` | `MlDsa` |
 | `tlskit` | `tls::ConfigError` | `ExternalPsk` |
 | `tlskit` | `tls::Event`, `tls12::Event`, `tls13_client::Event` | `CertificateStatus` |
@@ -82,8 +98,16 @@ New variants of enums that are not `non_exhaustive` (an exhaustive `match` needs
 
 Also: the trait `tlskit_cli::connect::View` has a new required method, `external_psk`.
 
+`dtls13_assoc::AssociationTable::handle_datagram` reports differently, with the same signature: a first ClientHello is
+`Delivery::Stateless` and leaves no engine (`active` is `None` until the ClientHello whose cookie verifies, which is
+`Delivery::Existing` for a new address and `Delivery::Challenger` beside an association), a datagram without a
+ClientHello from an unknown address is `Delivery::Ignored` (it was `Existing`, with an engine made for it), and `make`
+now runs once per ClientHello of a cookie exchange, so every engine of an address needs the same cookie secret.
+
 ### Added
 
+* `dtls13_assoc`: `AssociationTable::remove`, `UNSENT_LIMIT`, and `Peer::is_stateless` and `Peer::holds_partial_hello`
+  (both with a default, so an existing `Peer` implementation still compiles and is kept by the table as before).
 * `tlskit` has a feature `pki`, off by default: the modules `tlskit::spki` (a certificate's public key, SHA-256
   fingerprints and pins) and `tlskit::pin`, and the optional first-party dependency `x509kit`. `tlskit-pki` turns it on
   and re-exports both; its `spki` functions keep their signatures and error type. **Releasing it needs an `x509kit`

@@ -88,6 +88,15 @@ is established the old engine is retired (never fed again; kept until its alerts
 is untouched; datagrams that are not hellos go to both engines (trial decryption, section 5.11 paragraph 2: an engine drops what does not
 authenticate under its keys, silently); the table is bounded by `max_addresses`.
 
+Since 2026-12-25 (RFC 9147 section 5.1 paragraphs 2 and 3, read again) the table keeps nothing for an address that has not answered a cookie, as
+`dtls_assoc` does for DTLS 1.2: a datagram without a ClientHello from an unknown address makes no engine (`Delivery::Ignored`); an engine that is
+still stateless after its datagram is dropped at once and what it answered waits in a queue of `UNSENT_LIMIT` datagrams (`Delivery::Stateless`),
+whether it would have been the first engine of the address or a challenger, so `Delivery::Challenger` now comes with the ClientHello whose cookie
+verifies; part of a fragmented ClientHello holds a place only until a client that needs one arrives (`make_room`); `remove` hands an association
+back. `Peer::is_stateless` and `Peer::holds_partial_hello` have defaults that keep an engine as before, which is what `dtls_dual::Server` gets
+until it implements them. Tests: `dtls13::spoofed_datagrams_from_any_number_of_addresses_leave_the_association_table_empty`,
+`dtls13::a_full_association_table_still_admits_a_client_that_finishes_the_cookie_exchange`.
+
 Not done: the table reads no Connection ID, so two live associations at one address are told apart by trial decryption only; the DTLS 1.2 engines do not
 implement `Peer` (that row, RFC 6347 section 4.2.8, stays open). Mutants (`docs/notes/mutations-dtls13-rest.md`, section 4): never promoting the newcomer,
 promoting on the first hello, a hello that always makes an engine, no capacity check, the newcomer or the old engine not fed non-hello datagrams: all killed by

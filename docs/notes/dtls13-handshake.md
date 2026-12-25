@@ -62,7 +62,16 @@ engines).
 * A client that gets a plaintext HelloVerifyRequest ignores it (it is unauthenticated and not a DTLS 1.3 message); the dual-stack client is later.
 * The timer floor is 100 ms after a measured round trip (this crate's choice).
 * `NewSessionTicket` is delivered as an event; nothing can resume from it yet.
-* The server's fragmented first ClientHello is buffered up to 16 KiB before a cookie is valid, as `dtls_server` does for DTLS 1.2.
+* The server's fragmented first ClientHello is buffered up to 16 KiB before a cookie is valid, as `dtls_server` does for DTLS 1.2. The buffer
+  belongs to no one: a fragment it cannot take (another length, other octets) replaces what is held, so a forged fragment cannot keep the genuine
+  ClientHello out and a client that starts again is not spliced into its earlier attempt (2026-12-25).
+* Before a cookie verifies the source address is unproven, and a server that asks for cookies (`require_cookie`) is neither ended by a ClientHello
+  from it nor answers one with an alert (section 4.5.2 paragraph 1 says so of invalid records; extending it to a well-formed ClientHello the server
+  refuses is this crate's choice, and it costs the diagnostic: a client with no parameter in common sees silence, and section 5.3's
+  illegal_parameter for a `legacy_cookie` is sent only once the address is proven). The one answer is section 5.1 paragraph 15's illegal_parameter
+  for a cookie that does not verify, sent once with nothing kept. A PSK binder that does not verify in a first ClientHello falls back to the
+  cookie exchange and is refused with decrypt_error in the second. With the cookie verified, and on a server without the cookie exchange, every
+  fault is fatal with its alert (2026-12-25).
 
 ## Evidence
 

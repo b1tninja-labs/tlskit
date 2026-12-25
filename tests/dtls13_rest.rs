@@ -1031,8 +1031,11 @@ fn the_server_enforces_max_early_data_size_and_retires_epoch_1() {
 
 #[test]
 fn a_bad_binder_is_refused_before_any_state_when_the_cookie_exchange_is_skipped() {
-    // With `skip_cookie_for_psk` the server verifies the binder of the first ClientHello itself: a wrong one ends the
-    // handshake with decrypt_error and nothing but the alert goes back, so the shortcut is no amplifier.
+    // With `skip_cookie_for_psk` the server verifies the binder of the first ClientHello itself. A wrong one earns no
+    // shortcut: the source address of that ClientHello is unproven, so the server neither ends nor answers with an
+    // alert (RFC 9147 section 4.5.2 paragraph 1). It runs the cookie exchange, keeps nothing, and refuses the binder
+    // with decrypt_error in the second ClientHello, whose cookie shows that the address receives. Nothing larger than
+    // the ClientHello goes back at any point, so the shortcut is no amplifier.
     let (mut ts, _) = first_handshake(1200, lossless(), 90, None);
     let t = ts.remove(0);
     let mut wrong = t.psk().to_vec();
@@ -1063,14 +1066,22 @@ fn a_bad_binder_is_refused_before_any_state_when_the_cookie_exchange_is_skipped(
     psk.skip_cookie_for_psk = true;
     let mut server = new_server(server_cfg(1200), 190).with_psks(psk);
     let hello = client.poll_transmit().unwrap();
-    let r = server.handle_datagram(100_010, &hello);
+    assert_eq!(server.handle_datagram(100_010, &hello), Ok(()));
+    let retry = server.poll_transmit().expect("a HelloRetryRequest");
+    assert!(retry.len() < hello.len() && server.poll_transmit().is_none());
+    assert_eq!(retry[0], 22, "a handshake record, not an alert");
+    assert!(server.is_stateless() && !server.is_closed());
+    client.handle_datagram(100_020, &retry).unwrap();
+    let second = client.poll_transmit().expect("a second ClientHello");
+    let r = server.handle_datagram(100_030, &second);
     assert_eq!(r, Err(Error::Alert(Alert::DecryptError)));
+    assert!(server.is_closed());
     let mut out = 0;
     while let Some(d) = server.poll_transmit() {
         out += d.len();
-        assert!(d.len() < hello.len(), "an alert, not a handshake flight");
+        assert!(d.len() < second.len(), "an alert, not a handshake flight");
     }
-    assert!(out > 0 && out < hello.len());
+    assert!(out > 0 && out < second.len());
 }
 
 struct Locked(Mutex<tlskit::tls13_server_resume::LedgerState>);
