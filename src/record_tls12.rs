@@ -1152,7 +1152,11 @@ mod tests {
     /// the shortest legal record. Counted: octets absorbed and finalisations by the hash, padding positions scanned
     /// by `check_tls12_padding` (the scan is not a hash operation). A record the receiver refuses on its public
     /// length alone never reaches the work (checked at the end).
+    ///
+    /// Not run under Miri: it takes over twenty seconds natively, which is hours interpreted, and it alone kept
+    /// `assurance-miri.yml` from finishing (`docs/notes/assurance.md`). Every other run includes it.
     #[test]
+    #[cfg_attr(miri, ignore = "too slow under Miri: hours of interpreted hashing")]
     fn cbc_work_does_not_depend_on_the_padding() {
         let aes = Aes::new(&[7u8; 16]).unwrap();
         for n in lens(Sha1::OUTPUT_LEN) {
