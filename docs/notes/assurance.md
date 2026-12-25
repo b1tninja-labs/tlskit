@@ -35,7 +35,9 @@ may be the toolchain, not the crate: rerun with an earlier nightly before conclu
 ### `assurance-mutation.yml` (weekly, Sunday)
 
 `cargo mutants --file src/<module>.rs --timeout 300 --no-shuffle -j 2`, one matrix job per module: `cbc` (the TLS 1.2
-padding) and `hkdf` (the TLS labels). The primitives moved to `cryptokit` on 2026-12-12, which has no mutation
+padding), `hkdf` (the TLS labels) and, with `--features pki` (off by default), `spki`, `pin` and `base64` (the pin of a
+certificate's public key). The job sets `TMPDIR` to the workspace so that the copy cargo-mutants builds in sits beside the
+`pemkit`, `x509kit` and `berkit` checkouts that `tlskit-pki` names by relative path. The primitives moved to `cryptokit` on 2026-12-12, which has no mutation
 workflow yet. Each mutant is a small change to the
 code (an operator flipped, a body replaced); the whole test suite runs against it, and a mutant that the suite does not
 fail is a "survivor". Survivors are listed in the job summary (nothing is uploaded).
@@ -46,7 +48,7 @@ fail is a "survivor". Survivors are listed in the job summary (nothing is upload
   dead-code branch or a performance-only comparison). It is not a bug in itself. `audit-aead.md`, `audit-ec.md`,
   `audit-hash.md` and `audit-rsa.md` record the earlier hand-made mutation audits; a survivor those audits already
   explain is expected, one they do not is a prompt to add a test or write down why the mutant is equivalent.
-- The module list is the primitives only. Handshake and record modules are not mutated: the suite is too slow per mutant
+- The module list is small on purpose. Handshake and record modules are not mutated: the suite is too slow per mutant
   and most of its mutants would be equivalent or time out.
 - The job runs the full `cargo test` per mutant, so a module with many mutants takes hours; the job limit is 350
   minutes. A timed-out job leaves partial results only in the log. Narrow the cargo-mutants run (`--re`, `--file`)

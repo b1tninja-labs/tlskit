@@ -166,6 +166,13 @@ pub enum ServerExtension {
     /// `application_layer_protocol_negotiation` with the selected protocol; sent only when one was selected from
     /// [`ServerConfig::alpn`].
     Alpn,
+    /// `supported_groups` (RFC 9846 section 4.3.7 paragraph 7), built from [`ServerConfig::groups`]: every group the
+    /// server supports, in its order of preference. It is sent only when the group of this handshake's key exchange
+    /// is not the server's most preferred one (the server "has a group it prefers to the ones in the `key_share`
+    /// extension but is still willing to accept the ClientHello"), so that the client can update its view of the
+    /// server's preferences for later connections; a handshake with no key exchange (`psk_ke`) and one that used
+    /// the first group send nothing. Not in the default list: add it to [`ServerConfig::extensions`].
+    SupportedGroups,
     /// Any other extension valid in EncryptedExtensions, with its body, sent as given. RFC 9846 4.3 forbids a
     /// response to a request that was never made, so it is sent only when the client offered the same type (the
     /// exception is `supported_groups`, which a server may send unsolicited, 4.3.7). `early_data` is refused.
@@ -211,6 +218,13 @@ pub struct ServerCredential<S> {
     /// (4.5.1.2 paragraph 8) and never to one signed with SHA-1 the client did not advertise. Empty: not stated, the
     /// chain always fits.
     pub chain_signature_schemes: Vec<SignatureScheme>,
+    /// The DER distinguished names of the CAs this chain was issued by or chains to (the engines parse no
+    /// certificate, so the caller says; decision D8). When the client sent `certificate_authorities` (RFC 9846 section
+    /// 4.3.4, which the receiver SHOULD use to guide certificate selection) [`NameSelector`] prefers a chain that has
+    /// one of the listed names (compared as octets), or states none, over a chain whose stated names are all absent
+    /// from the list, among chains that fit equally well otherwise, and never refuses a chain for it. Empty: not
+    /// stated, the chain fits any list.
+    pub issuers: Vec<Vec<u8>>,
     /// A complete DER OCSP response for the leaf, stapled in the `status_request` extension of the leaf's
     /// CertificateEntry for a client that asked for one (RFC 9846 section 4.5.1.1, RFC 6066 section 8: the body is a
     /// `CertificateStatus`). Never parsed here; the caller keeps it fresh. `None`: nothing is stapled.
@@ -231,9 +245,17 @@ impl<S: Signer> ServerCredential<S> {
             signer,
             server_names: Vec::new(),
             chain_signature_schemes: Vec::new(),
+            issuers: Vec::new(),
             ocsp_response: None,
             raw_public_key: None,
         }
+    }
+
+    /// Sets [`ServerCredential::issuers`].
+    #[must_use]
+    pub fn with_issuers(mut self, issuers: Vec<Vec<u8>>) -> Self {
+        self.issuers = issuers;
+        self
     }
 
     /// Sets [`ServerCredential::raw_public_key`].
@@ -291,6 +313,9 @@ pub struct CredentialRequest {
     /// The client's `server_certificate_type`: the certificate types it can process from the server, in its order of
     /// preference (RFC 7250 section 4.1). `None`: it sent none, and X.509 is meant.
     pub server_certificate_types: Option<Vec<CertificateType>>,
+    /// The client's `certificate_authorities` (RFC 9846 section 4.3.4): the DER distinguished names of the CAs it
+    /// supports, which the server SHOULD use to guide the certificate it sends. `None`: the client sent none.
+    pub certificate_authorities: Option<Vec<Vec<u8>>>,
     /// What this server does with a name no credential serves ([`ServerConfig::unrecognized_name`]); [`NameSelector`]
     /// applies it only when every credential is named and none matches.
     pub unrecognized_name: UnrecognizedNamePolicy,
@@ -317,6 +342,8 @@ pub struct CredentialInfo<'a> {
     pub scheme: SignatureScheme,
     /// [`ServerCredential::chain_signature_schemes`].
     pub chain_signature_schemes: &'a [SignatureScheme],
+    /// [`ServerCredential::issuers`].
+    pub issuers: &'a [Vec<u8>],
     /// [`ServerCredential::ocsp_response`] is set.
     pub has_ocsp_response: bool,
     /// The credential has a certificate chain ([`CertificateType::X509`]).
@@ -431,7 +458,23 @@ impl CredentialSelector for NameSelector {
         };
         let capable: Vec<usize> = pool.into_iter().filter(signs).collect();
         let usable: Vec<usize> = capable.iter().copied().filter(serves).collect();
-        let pick = |want: ChainFit| usable.iter().copied().find(|i| fit(i) == want);
+        // RFC 9846 4.3.4: the client's `certificate_authorities` SHOULD guide the choice. Among chains that fit equally
+        // well for the signatures, one issued under a listed CA comes first; a chain that states no issuers, or a
+        // hello that lists no CA, counts as fitting, so a client that sent none changes nothing.
+        let trusted = |i: &usize| match &request.certificate_authorities {
+            None => true,
+            Some(cas) => {
+                candidates[*i].issuers.is_empty()
+                    || candidates[*i].issuers.iter().any(|n| cas.contains(n))
+            }
+        };
+        let pick = |want: ChainFit| {
+            usable
+                .iter()
+                .copied()
+                .find(|i| fit(i) == want && trusted(i))
+                .or_else(|| usable.iter().copied().find(|i| fit(i) == want))
+        };
         pick(ChainFit::Fits)
             .or_else(|| pick(ChainFit::Fallback))
             .map(|index| CredentialChoice { index, name_used })
@@ -716,6 +759,8 @@ struct Hello {
     /// The client's `server_certificate_type` and `client_certificate_type` lists, when it sent them.
     server_cert_types: Option<Vec<u8>>,
     client_cert_types: Option<Vec<u8>>,
+    /// The client's `certificate_authorities` (RFC 9846 section 4.3.4), when it sent them.
+    certificate_authorities: Option<Vec<Vec<u8>>>,
     shares: Vec<(u16, Vec<u8>)>,
     server_name: Option<String>,
     alpn: Vec<Vec<u8>>,
@@ -883,6 +928,9 @@ fn parse_hello(body: &[u8]) -> Result<Hello> {
         None => false,
         Some(d) => parse_status_request(d)?,
     };
+    let certificate_authorities = find(&exts, ext::CERTIFICATE_AUTHORITIES)
+        .map(parse_certificate_authorities)
+        .transpose()?;
     let groups = grp.map(u16_list).transpose()?.unwrap_or_default();
     let mut shares: Vec<(u16, Vec<u8>)> = Vec::new();
     if let Some(ks) = ks {
@@ -979,6 +1027,7 @@ fn parse_hello(body: &[u8]) -> Result<Hello> {
         status_ocsp,
         server_cert_types,
         client_cert_types,
+        certificate_authorities,
         shares,
         server_name,
         alpn,
@@ -986,6 +1035,26 @@ fn parse_hello(body: &[u8]) -> Result<Hello> {
         cert_with_psk,
         cookie,
     })
+}
+
+/// RFC 9846 section 4.3.4: `DistinguishedName authorities<3..2^16-1>` of `DistinguishedName<1..2^16-1>` names. A
+/// malformed list is a decode error (4.3 paragraph 6).
+fn parse_certificate_authorities(data: &[u8]) -> Result<Vec<Vec<u8>>> {
+    let mut r = Reader::new(data);
+    let mut list = r.vec16()?;
+    r.finish()?;
+    if list.remaining() < 3 {
+        return Err(Error::Invalid("certificate_authorities"));
+    }
+    let mut out = Vec::new();
+    while !list.is_empty() {
+        let name = list.vec16()?.rest();
+        if name.is_empty() {
+            return Err(Error::Invalid("empty DistinguishedName"));
+        }
+        out.push(name.to_vec());
+    }
+    Ok(out)
 }
 
 /// RFC 6066 section 8: a `CertificateStatusRequest`. `true` for the type `ocsp` (1), whose `OCSPStatusRequest` is a list of
@@ -2097,6 +2166,7 @@ impl<S: Signer> ServerHandshake<S> {
             let typ = match e {
                 ServerExtension::ServerName => ext::SERVER_NAME,
                 ServerExtension::Alpn => ext::ALPN,
+                ServerExtension::SupportedGroups => ext::SUPPORTED_GROUPS,
                 ServerExtension::Raw { typ, data } => {
                     if data.len() > 0xffff {
                         return Err(Error::Invalid("extension length"));
@@ -2415,6 +2485,7 @@ impl<S: Signer> ServerHandshake<S> {
                     .server_cert_types
                     .as_ref()
                     .map(|l| l.iter().map(|t| CertificateType(*t)).collect()),
+                certificate_authorities: h.certificate_authorities.clone(),
                 unrecognized_name: self.cfg.unrecognized_name,
             };
             let infos: Vec<CredentialInfo<'_>> = self
@@ -2424,6 +2495,7 @@ impl<S: Signer> ServerHandshake<S> {
                     server_names: &c.server_names,
                     scheme: c.signer.scheme(),
                     chain_signature_schemes: &c.chain_signature_schemes,
+                    issuers: &c.issuers,
                     has_ocsp_response: c.ocsp_response.is_some(),
                     has_certificate_chain: !c.chain.is_empty(),
                     has_raw_public_key: c.raw_public_key.is_some(),
@@ -3122,6 +3194,24 @@ impl<S: Signer> ServerHandshake<S> {
                                     n.bytes(p);
                                     Ok(())
                                 })
+                            })
+                        })?;
+                    }
+                }
+                ServerExtension::SupportedGroups => {
+                    // 4.3.7 paragraph 7: only to a client whose key share is not in the group this server prefers.
+                    let prefers_another = match (self.group, self.cfg.groups.first()) {
+                        (Some(used), Some(first)) => used != *first,
+                        _ => false,
+                    };
+                    if prefers_another {
+                        list.u16(ext::SUPPORTED_GROUPS);
+                        list.vec16(|w| {
+                            w.vec16(|l| {
+                                for g in &self.cfg.groups {
+                                    l.u16(g.0);
+                                }
+                                Ok(())
                             })
                         })?;
                     }

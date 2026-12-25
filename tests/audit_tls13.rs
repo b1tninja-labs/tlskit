@@ -645,7 +645,13 @@ fn every_extension_of_the_table_is_judged_in_every_server_message() {
             let mut c = scripted();
             let sh = c.s.server_hello(&c.ch);
             c.h.handle_message(&sh).unwrap();
-            let m = c.s.encrypted_extensions(&[(t, vec![0, 0])]);
+            // `supported_groups` (10) is read by the client (one group at least, no repeat): a valid body.
+            let body = if t == 10 {
+                vec![0, 2, 0, 0x1d]
+            } else {
+                vec![0, 0]
+            };
+            let m = c.s.encrypted_extensions(&[(t, body)]);
             let want = if allowed(t, "EE") {
                 if offered {
                     None

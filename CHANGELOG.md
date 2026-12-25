@@ -2,6 +2,14 @@
 
 The four crates of this repository (`tlskit`, `tlskit-io`, `tlskit-pki`, `tlskit-cli`) share one version number.
 
+**0.1.1 was published on 2026-12-19** (tag `v0.1.1`, built from the branch `release-0.1`; its changelog is on that branch).
+It is 0.1.0 plus security fixes only, no API change, each a backport of a fix listed under Security of 0.2.0 below. 0.1.1
+already carries: the `HelloRequest` fix, the `TcpDriver` write-deadline fix, the ticket-ledger and 0-RTT replay-store fixes,
+the TLS 1.3 client's ALPN check, the escaping of the ALPN protocol in `tlskit connect`, the DTLS 1.2 unprotected-alert fix, and
+the hardening of the TLS 1.2 and TLS 1.3 server engines. It does **not** carry the ALPN check of the TLS 1.2, DTLS 1.2 and
+TLS 1.0/1.1 clients (it needs a new public field of `tls12::Offered`) nor the hardening of `tls::Server` and the DTLS 1.3
+engines (0.1.0 has neither); those are in 0.2.0 only. `main` is still 0.2.0, unreleased.
+
 ## 0.2.0 (not yet released)
 
 Compared with 0.1.0 (published 2026-12-05). `ROADMAP.md` names the test behind each behaviour; `docs/sources.md` cites the
@@ -43,7 +51,7 @@ New public fields on structs that are not `non_exhaustive` (a struct literal tha
 | `tlskit` | `auth::ClientCredential` | `chain_signature_schemes`, `raw_public_key` |
 | `tlskit` | `dtls::Config` | `connection_id` |
 | `tlskit` | `dtls_server::Config` | `connection_id`, `min_pmtu` |
-| `tlskit` | `tls::ConfigBuilder` | `certificate_signature_schemes`, `client_certificate_types`, `external_psks_with_certificate`, `request_certificate_status`, `server_certificate_types` |
+| `tlskit` | `tls::ConfigBuilder` | `certificate_authorities`, `certificate_signature_schemes`, `client_certificate_types`, `external_psks_with_certificate`, `request_certificate_status`, `server_certificate_types` |
 | `tlskit` | `tls10::Offered` | `alpn` |
 | `tlskit` | `tls12::Config` | `alpn`, `request_certificate_status` |
 | `tlskit` | `tls12::Offered` | `alpn`, `status_request` |
@@ -52,7 +60,10 @@ New public fields on structs that are not `non_exhaustive` (a struct literal tha
 | `tlskit` | `tls13::Config` | `client_certificate_types`, `server_certificate_types`, `signature_algorithms_cert` |
 | `tlskit` | `tls13::ExtraSecrets` | `kem_secrets` |
 | `tlskit` | `tls13_resume::PskConfig` | `with_certificate` |
+| `tlskit` | `tls13_server::CredentialInfo` | `issuers` |
+| `tlskit` | `tls13_server::CredentialRequest` | `certificate_authorities` |
 | `tlskit` | `tls13_server::ServerConfig` | `client_certificate_types`, `unrecognized_name` |
+| `tlskit` | `tls13_server::ServerCredential` | `issuers` |
 | `tlskit-cli` | `common::ClientSettings` | `cnsa2`, `external_psk`, `ocsp` |
 | `tlskit-cli` | `trust::AuthRecord` | `ocsp` |
 
@@ -64,7 +75,8 @@ New variants of enums that are not `non_exhaustive` (an exhaustive `match` needs
 | `tlskit` | `sigverify::PublicKeyMaterial` | `MlDsa` |
 | `tlskit` | `tls::ConfigError` | `ExternalPsk` |
 | `tlskit` | `tls::Event`, `tls12::Event`, `tls13_client::Event` | `CertificateStatus` |
-| `tlskit` | `tls13::ClientExtension` | `ClientCertificateType`, `ServerCertificateType`, `SignatureAlgorithmsCert`, `StatusRequest` |
+| `tlskit` | `tls13::ClientExtension` | `CertificateAuthorities`, `ClientCertificateType`, `ServerCertificateType`, `SignatureAlgorithmsCert`, `StatusRequest` |
+| `tlskit` | `tls13_server::ServerExtension` | `SupportedGroups` |
 | `tlskit-pki` | `key::Curve` | `P521` |
 | `tlskit-pki` | `key::PrivateKey` | `MlDsa`, `P521`, `RsaPss` |
 | `tlskit-pki` | `spki::PublicKey` | `MlDsa`, `RsaPss` |
@@ -107,3 +119,8 @@ Also: the trait `tlskit_cli::connect::View` has a new required method, `external
 * Raw public keys (RFC 7250), OCSP stapling, `signature_algorithms_cert`, several server credentials chosen by
   `server_name`, ALPN offering in the TLS 1.2 and DTLS 1.2 clients, a test-peer server for TLS 1.3 and TLS 1.2 together.
 * P-521 and RSASSA-PSS keys in `tlskit-pki` and `tlskit-cli`, and ML-DSA keys.
+* `certificate_authorities` in the TLS 1.3 ClientHello (`ClientExtension::CertificateAuthorities`,
+  `Config::with_certificate_authorities`, `ConfigBuilder::certificate_authorities`), read by the server and used by
+  `NameSelector` through `ServerCredential::issuers`; and `supported_groups` in a TLS 1.3 server's EncryptedExtensions
+  (`ServerExtension::SupportedGroups`, off by default) with `server_supported_groups` on the clients. Both are opt-in, so
+  existing configurations send the same octets.

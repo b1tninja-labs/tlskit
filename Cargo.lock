@@ -14,7 +14,7 @@ checksum = "205376fa61e9ffa0d7efa4720f45e0613192733aff098e3afe26f741f631819e"
 
 [[package]]
 name = "pemkit"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "berkit",
 ]
@@ -54,7 +54,7 @@ dependencies = [
 
 [[package]]
 name = "x509kit"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "berkit",
 ]

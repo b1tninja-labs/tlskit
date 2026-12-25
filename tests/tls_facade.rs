@@ -77,6 +77,60 @@ fn the_facade_sends_signature_algorithms_cert_only_when_the_lists_differ() {
     assert_eq!(order[at + 1], 50, "right after signature_algorithms");
 }
 
+/// RFC 9846 4.3.4 and 4.3.7 (B6): a facade configuration with CA names sends `certificate_authorities` in the combined
+/// hello (right after `signature_algorithms`), and nothing by default; a TLS 1.3 server that prefers another group than
+/// the share's tells the facade client, which offers the list once connected.
+#[test]
+fn the_facade_sends_certificate_authorities_and_reports_the_servers_groups() {
+    use tlskit::signer::EcdsaSigner;
+    use tlskit::tls13::{
+        NamedGroup, Server, ServerConfig, ServerCredential, ServerExtension, ServerInputs,
+    };
+    let names = vec![vec![0x30, 0x03, 0xa1], vec![0x30, 0x03, 0xb2]];
+    let build = |cas: Vec<Vec<u8>>| {
+        let mut b = named("example.test");
+        b.certificate_authorities = cas;
+        b.build().unwrap()
+    };
+    let mut c = client(build(Vec::new()), 1);
+    assert_eq!(ext_of(&hello_of(&c.take_output()), 47), None);
+    let mut c = client(build(names.clone()), 1);
+    let first = c.take_output();
+    let h = hello_of(&first);
+    assert_eq!(
+        ext_of(&h, 47),
+        Some(vec![0, 10, 0, 3, 0x30, 3, 0xa1, 0, 3, 0x30, 3, 0xb2])
+    );
+    let order: Vec<u16> = h.extensions.iter().map(|(t, _)| *t).collect();
+    let at = order.iter().position(|t| *t == 13).unwrap();
+    assert_eq!(order[at + 1], 47);
+    // A server that prefers secp256r1 to the x25519 share of the facade client.
+    let cfg = ServerConfig {
+        cipher_suites: vec![tlskit::tls13::CipherSuite::AES_128_GCM_SHA256],
+        groups: vec![NamedGroup::SECP256R1, NamedGroup::X25519],
+        extensions: vec![ServerExtension::SupportedGroups],
+        ..ServerConfig::default()
+    };
+    let inputs = ServerInputs::from_random(&mut *rng(5), &cfg.groups).unwrap();
+    let cred = ServerCredential::new(
+        common::tls13_peer::fake_chain(),
+        EcdsaSigner::p256(common::tls13_peer::signing_key()),
+    );
+    let mut s = Server::new_with_credentials(
+        cfg,
+        inputs,
+        tlskit::tls13::ExtraSecrets::default(),
+        vec![cred],
+    )
+    .unwrap();
+    assert_eq!(c.server_supported_groups(), None);
+    s.handle_input(&first).unwrap();
+    c.handle_input(&s.take_output()).unwrap();
+    s.handle_input(&c.take_output()).unwrap();
+    assert!(c.is_established());
+    assert_eq!(c.server_supported_groups(), Some(vec![0x0017, 0x001d]));
+}
+
 /// RFC 9846 4.5.1.1 (B8): the facade asks for stapling only when configured, and a stapled OCSP response reaches the
 /// caller as an event before the handshake completes, whichever engine carried it.
 #[test]
