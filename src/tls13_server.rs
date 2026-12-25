@@ -180,7 +180,13 @@ pub enum ServerExtension {
     /// `record_size_limit` (type 28, RFC 8449) is not built, so it cannot be negotiated through this entry: the only
     /// body accepted is the protocol maximum (`0x4001`, "supports all record sizes"), and it is sent only to a
     /// client whose own limit is at least that. A client that announced a smaller limit gets no answer, which leaves
-    /// the extension unnegotiated and this server free of a limit it would not keep.
+    /// the extension unnegotiated and this server free of a limit it would not keep. With this entry configured a
+    /// ClientHello whose limit is below 64 is refused with `illegal_parameter` (RFC 8449 section 4 paragraph 10) and
+    /// one whose body is not two octets with `decode_error`; without it the extension is an unknown one and ignored.
+    ///
+    /// What `0x4001` announces is not enforced on the records read: the record layer bounds the ciphertext
+    /// (2^14 + 256) and the content after the padding is removed (2^14), not the whole `TLSInnerPlaintext`, so a
+    /// padded record of up to 2^14 + 240 octets of inner plaintext is accepted (`ROADMAP.md`).
     Raw {
         /// The extension type.
         typ: u16,
@@ -1213,6 +1219,9 @@ const MAX_OUTSTANDING_REQUESTS: usize = 8;
 /// The largest `RecordSizeLimit` of TLS 1.3 (RFC 8449 section 4 paragraph 6: 2^14 + 1 octets, the whole
 /// `TLSInnerPlaintext`), which is what an endpoint that "supports all record sizes" sends.
 const RECORD_SIZE_LIMIT_MAX: u16 = (1 << 14) + 1;
+
+/// The smallest `RecordSizeLimit` an endpoint may send (RFC 8449 section 4 paragraph 10).
+const RECORD_SIZE_LIMIT_MIN: u16 = 64;
 
 impl<S: Signer> fmt::Debug for ServerHandshake<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -2255,8 +2264,10 @@ impl<S: Signer> ServerHandshake<S> {
                     }
                     // RFC 8449 is not built: no limit a client announces is applied to the records this server
                     // writes (section 4 paragraph 4) and none this server announces is enforced on the ones it
-                    // reads (paragraph 8). The one value that promises nothing the record layer does not already
-                    // keep is the protocol's own maximum (paragraph 6); any other would be half a negotiation.
+                    // reads (paragraph 8). The one value that binds the records written to nothing they do not
+                    // already keep is the protocol's own maximum (paragraph 6), and it is what the RFC 8448 traces
+                    // carry. The read side does not enforce even that for a padded record (the opener bounds the
+                    // content, not the whole TLSInnerPlaintext): an open row of `ROADMAP.md`.
                     if *typ == ext::RECORD_SIZE_LIMIT
                         && *data != RECORD_SIZE_LIMIT_MAX.to_be_bytes()
                     {
@@ -2428,6 +2439,11 @@ impl<S: Signer> ServerHandshake<S> {
             self.state = State::Failed;
             self.out.push_back(Action::Alert(a));
         }
+        self.wipe();
+    }
+
+    /// Drops what a connection that is over must not keep: the secrets, and the client it reported.
+    fn wipe(&mut self) {
         self.secrets = ServerSecrets::default();
         self.ephemerals.clear();
         self.client_finished_hash.clear();
@@ -2642,6 +2658,28 @@ impl<S: Signer> ServerHandshake<S> {
         Ok(())
     }
 
+    /// RFC 8449 section 4 paragraph 10, for a server configured to answer `record_size_limit`: a limit below 64 is
+    /// `illegal_parameter`, and a body that is not a `uint16` (paragraph 2) is `decode_error`. A server without the
+    /// entry does not speak the extension and ignores it like any unknown one.
+    fn check_record_size_limit(&self, h: &Hello) -> Result<()> {
+        let configured = self.cfg.extensions.iter().any(
+            |e| matches!(e, ServerExtension::Raw { typ, .. } if *typ == ext::RECORD_SIZE_LIMIT),
+        );
+        if !configured {
+            return Ok(());
+        }
+        match h.ext(ext::RECORD_SIZE_LIMIT) {
+            None => Ok(()),
+            Some(d) => match <[u8; 2]>::try_from(d) {
+                Err(_) => Err(alert(Alert::DecodeError)),
+                Ok(v) if u16::from_be_bytes(v) < RECORD_SIZE_LIMIT_MIN => {
+                    Err(alert(Alert::IllegalParameter))
+                }
+                Ok(_) => Ok(()),
+            },
+        }
+    }
+
     fn check_names_and_alpn(&mut self, h: &Hello) -> Result<()> {
         if self.cfg.require_server_name && h.server_name.is_none() {
             return Err(alert(Alert::MissingExtension));
@@ -2690,6 +2728,7 @@ impl<S: Signer> ServerHandshake<S> {
             return Err(alert(Alert::IllegalParameter));
         }
         let (suite, selection) = self.select(&h)?;
+        self.check_record_size_limit(&h)?;
         self.check_names_and_alpn(&h)?;
         let alg = suite.hash().ok_or(alert(Alert::HandshakeFailure))?;
         // A configured cookie round trip is always made, before anything else: a stateless defence (4.3.2) that a
@@ -2901,6 +2940,7 @@ impl<S: Signer> ServerHandshake<S> {
         if suite != r.suite {
             return Err(bad);
         }
+        self.check_record_size_limit(&h)?;
         self.check_names_and_alpn(&h)?;
         let group = match selection {
             Selection::Share(g) => Some(g),
@@ -3558,9 +3598,7 @@ impl<S: Signer> ServerHandshake<S> {
             Alert::UserCanceled => Ok(()),
             other => {
                 self.state = State::Failed;
-                self.secrets = ServerSecrets::default();
-                self.ephemerals.clear();
-                self.client_finished_hash.clear();
+                self.wipe();
                 Err(alert(other))
             }
         }

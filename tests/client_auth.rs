@@ -1985,6 +1985,20 @@ fn tls13_a_failed_answer_leaves_no_authenticated_client() {
     let mut p = authenticated_as_a(ClientAuthMode::Required);
     p.s.abort(Alert::BadRecordMac);
     nobody(&p.s);
+    // A fatal alert from the peer ends the connection the same way, with an answer under way or not.
+    let mut p = authenticated_as_a(ClientAuthMode::Required);
+    assert_eq!(
+        p.s.receive_alert(Alert::InternalError),
+        Err(tlskit::Error::Alert(Alert::InternalError))
+    );
+    assert!(p.s.is_failed());
+    nobody(&p.s);
+    let mut p = authenticated_as_a(ClientAuthMode::Required);
+    let answer = answer_as_b(&mut p);
+    assert_eq!(deliver(&mut p.s, &answer[..2]), None);
+    assert!(p.s.client_authenticated());
+    assert!(p.s.receive_alert(Alert::BadCertificate).is_err());
+    nobody(&p.s);
     // The main handshake: a chain whose Finished does not verify is not the client's.
     let mut p = pair(required());
     let mut fin = p.flight[2].clone();

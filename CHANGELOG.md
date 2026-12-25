@@ -88,10 +88,15 @@ New variants of enums that are not `non_exhaustive` (an exhaustive `match` needs
 Also: the trait `tlskit_cli::connect::View` has a new required method, `external_psk`.
 * `tls13::ServerHandshake::client_certificates()` is empty until the client's Finished verified (it used to return the
   chain from the Certificate message on), and `client_certificates()`, `client_authenticated()` and
-  `client_signature_scheme()` are cleared when the connection fails.
+  `client_signature_scheme()` are cleared when the connection fails, a fatal alert from the peer
+  (`receive_alert`) included.
 * `tls13::ServerExtension::Raw` with type 28 (`record_size_limit`) is refused with `Error::Invalid` unless its body is
   `0x4001`, and is then sent only to a client whose own limit is at least 2^14 + 1: RFC 8449 is not built, and an answer
   would bind the server to a limit it does not apply.
+  With that entry configured a ClientHello whose `record_size_limit` is below 64 is now refused with
+  `illegal_parameter` and one whose body is not two octets with `decode_error` (RFC 8449 section 4). The limit `0x4001`
+  announces is not enforced on the records read: a padded record whose inner plaintext is longer is still accepted
+  (an open row of `ROADMAP.md`).
 
 ### Added
 

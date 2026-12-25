@@ -2104,21 +2104,61 @@ fn record_size_limit_is_not_half_negotiated_through_a_raw_entry() {
     let none = exts(&[]);
     let echoed = exts(&[(28, vec![0x40, 0x01])]);
     assert_eq!(answer(None), none);
-    for small in [
-        vec![0x40, 0x00],
-        vec![0x02, 0x00],
-        vec![0x00, 0x40],
-        vec![0x00, 0x3f],
-        vec![],
-        vec![0x40],
-        vec![0x40, 0x01, 0x00],
-    ] {
+    for small in [vec![0x40, 0x00], vec![0x02, 0x00], vec![0x00, 0x40]] {
         assert_eq!(answer(Some(small.clone())), none, "{small:02x?}");
     }
     for large in [vec![0x40, 0x01], vec![0xff, 0xff]] {
         assert_eq!(answer(Some(large.clone())), echoed, "{large:02x?}");
     }
 }
+
+#[test]
+fn record_size_limit_below_64_or_malformed_is_refused_when_the_answer_is_configured() {
+    // RFC 8449 section 4 paragraph 10: receipt of a value below 64 is a fatal `illegal_parameter`. A body that is
+    // not the `uint16` of paragraph 2 does not conform to the syntax: `decode_error` (RFC 9846 section 6.2).
+    let hello = |configured: bool, offer: &[u8]| {
+        let mut cfg = server_config();
+        if configured {
+            cfg.extensions = vec![ServerExtension::Raw {
+                typ: 28,
+                data: vec![0x40, 0x01],
+            }];
+        }
+        let mut s = ServerHandshake::new(cfg, server_inputs(), signer(Kind::P256)).unwrap();
+        let mut ch = ch_for(0x1301, 0x001d);
+        ch.set(28, offer.to_vec());
+        let r = s.handle_message(&ch.encode());
+        (r, s.is_failed(), drain(&mut s))
+    };
+    for (offer, want) in [
+        (&[0x00, 0x3f][..], Alert::IllegalParameter),
+        (&[0x00, 0x00], Alert::IllegalParameter),
+        (&[0x00, 0x01], Alert::IllegalParameter),
+        (&[], Alert::DecodeError),
+        (&[0x40], Alert::DecodeError),
+        (&[0x40, 0x01, 0x00], Alert::DecodeError),
+    ] {
+        let (r, failed, actions) = hello(true, offer);
+        assert_eq!(r, Err(Error::Alert(want)), "{offer:02x?}");
+        assert!(failed, "{offer:02x?}");
+        assert!(
+            matches!(actions.as_slice(), [Action::Alert(a)] if *a == want),
+            "{offer:02x?}"
+        );
+        // A server that does not speak the extension ignores it like any unknown one.
+        let (r, failed, _) = hello(false, offer);
+        assert_eq!(r, Ok(()), "{offer:02x?}");
+        assert!(!failed, "{offer:02x?}");
+    }
+    // 64 is the smallest value allowed: no error (and no answer, the test above).
+    let (r, failed, _) = hello(true, &[0x00, 0x40]);
+    assert_eq!(r, Ok(()));
+    assert!(!failed);
+}
+
+#[test]
+#[ignore = "not implemented: Tls13Opener bounds the ciphertext and the content after the padding is removed, not the whole TLSInnerPlaintext (RFC 9846 section 5.4, RFC 8449 section 4); a record-layer change"]
+fn a_padded_record_over_the_inner_plaintext_limit_is_record_overflow() {}
 
 // ------------------------------------------------------------------ configuration
 
