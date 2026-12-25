@@ -650,3 +650,28 @@ paragraph 1 (L2090-2108, read again 2026-12-25; one erratum reported on the sect
 flight once all its messages are acknowledged and MUST treat a record as acknowledged if it appears in any ACK. The paragraph makes no exception for an
 unprotected ACK. The departure is limited to a client's flight of epoch 0 only and an ACK that is not protected; it waits for the owner as `ROADMAP.md` D28, and
 rows 7.2-1b and 7.2-1c of `docs/compliance/rfc9147.tsv` are `partial` until it is decided. Not read for this change: RFC 9146, RFC 9853.
+
+## Audit package W1-C: TLS 1.3 server post-handshake authentication state and `record_size_limit` in `Raw` (branch `audit-w1-c`, 2026-12-25)
+
+- Read through `rfc_read`: RFC 9846 (PROPOSED STANDARD, current) section 4.7.2 paragraphs 1 to 3 (lines 3315-3341; no erratum on the section): the three
+  messages of an answer, the empty Certificate and Finished of a client that declines, "consecutively on the wire with no intervening messages of other
+  type or from other responses", and the delay a server must be prepared for. The text speaks of messages; whether an application data record between two
+  of them counts is not said there, and the server does not refuse one (it reports nothing about the unfinished answer instead).
+- Read through `rfc_read`: RFC 8449 (PROPOSED STANDARD, current, updates RFC 6066; errata none as of the tool's 2026-10-29 snapshot) section 4 paragraphs 1
+  to 14 and section 4.1 (lines 192-325): paragraph 4 (no protected record larger than the peer's limit once negotiated), 6 (2^14 + 1 is the TLS 1.3
+  maximum and what an endpoint that supports all record sizes sends; a server does not enforce an upper bound on the client's value), 8
+  (`record_overflow` for a record over the own limit), 9 (not negotiated: any size the protocol permits), 10 (below 64 is `illegal_parameter`), 11 (the
+  server's answer is in EncryptedExtensions). Not built: the server only refuses to configure or send an answer that would bind it.
+- Review of the package (same branch, 2026-12-25). Read again through `rfc_read`: RFC 8449 section 4 paragraphs 1 to 14 (lines 192-325; errata none as of the
+  tool's 2026-10-29 snapshot): paragraph 2 (the body is one `uint16`), 5 (the limit is the complete TLSInnerPlaintext, content type and padding
+  included), 8 (`record_overflow` for a record over the advertised limit), 10 (receipt of a value below 64 is a fatal `illegal_parameter`). Read
+  through `rfc_read` and `rfc_grep`: RFC 9846 section 5.2 paragraph 13 (lines 3644-3649: a TLSCiphertext.length over 2^14 + 256 is `record_overflow`),
+  section 5.4 paragraph 6 (lines 3721-3726: the full encoded TLSInnerPlaintext does not exceed 2^14 + 1, and a reduced limit covers content type and
+  padding) and section 6.2, `decode_error` (lines 3961-3966: a message that does not conform to the formal syntax); `rfc_errata` RFC 9846, live
+  2026-12-25: one verified erratum (9040, section E.2), none on these sections. Built: a server configured to answer `record_size_limit` applies
+  paragraph 10 to the ClientHello and refuses a body that is not two octets. Not built, and said so in `ROADMAP.md` (an open row): the opener bounds the
+  ciphertext and the content after the padding is removed, not the whole TLSInnerPlaintext, so the limit 2^14 + 1 a server announces is not enforced on
+  a padded record it reads. RFC 8449 names the alert for that case only when the limit was advertised (paragraph 8); RFC 9846 section 5.4 states the
+  bound as a rule for the sender and names no alert for the receiver.
+- Read through `rfc_read`: RFC 9846 section 4.5.3 paragraphs 1 to 4 (lines 3109-3169; no erratum on the section): the Finished is the last message of the
+  Authentication Block and what authenticates the handshake and the keys; a wrong one is `decrypt_error`.

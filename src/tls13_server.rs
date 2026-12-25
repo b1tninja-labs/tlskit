@@ -176,6 +176,17 @@ pub enum ServerExtension {
     /// Any other extension valid in EncryptedExtensions, with its body, sent as given. RFC 9846 4.3 forbids a
     /// response to a request that was never made, so it is sent only when the client offered the same type (the
     /// exception is `supported_groups`, which a server may send unsolicited, 4.3.7). `early_data` is refused.
+    ///
+    /// `record_size_limit` (type 28, RFC 8449) is not built, so it cannot be negotiated through this entry: the only
+    /// body accepted is the protocol maximum (`0x4001`, "supports all record sizes"), and it is sent only to a
+    /// client whose own limit is at least that. A client that announced a smaller limit gets no answer, which leaves
+    /// the extension unnegotiated and this server free of a limit it would not keep. With this entry configured a
+    /// ClientHello whose limit is below 64 is refused with `illegal_parameter` (RFC 8449 section 4 paragraph 10) and
+    /// one whose body is not two octets with `decode_error`; without it the extension is an unknown one and ignored.
+    ///
+    /// What `0x4001` announces is not enforced on the records read: the record layer bounds the ciphertext
+    /// (2^14 + 256) and the content after the padding is removed (2^14), not the whole `TLSInnerPlaintext`, so a
+    /// padded record of up to 2^14 + 240 octets of inner plaintext is accepted (`ROADMAP.md`).
     Raw {
         /// The extension type.
         typ: u16,
@@ -742,6 +753,22 @@ struct PhaRequest {
     th: Transcript,
 }
 
+/// How one post-handshake CertificateRequest stands ([`ServerHandshake::post_handshake_auth_outcome`]): the request
+/// is named by its `certificate_request_context`, which is what tells the answers apart (RFC 9846 section 4.7.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PostHandshakeAuthOutcome {
+    /// The request was sent and the Finished that closes its answer has not verified yet. An answer that is under
+    /// way (a Certificate, or a Certificate and a CertificateVerify, without the Finished) is still pending.
+    Pending,
+    /// The client answered with a chain, the Authenticator accepted its CertificateVerify and the Finished verified:
+    /// [`ServerHandshake::client_certificates`] was the chain of this answer when it completed.
+    Authenticated,
+    /// The client declined: an empty Certificate and a Finished that verified (accepted only under
+    /// [`ClientAuthMode::Optional`]). What an earlier answer proved is left as it was.
+    Declined,
+}
+
 /// A ClientHello after decoding and the checks that do not depend on the server's configuration.
 struct Hello {
     random: [u8; 32],
@@ -1159,10 +1186,14 @@ pub struct ServerHandshake<S: Signer> {
     /// verifies: only then is the client authenticated (RFC 9846 4.5.3: the Finished is what binds the answer to
     /// the keys).
     scheme_pending: Option<u16>,
+    /// The chain of a client Certificate whose answer is not closed yet. It becomes `client_chain` together with
+    /// `scheme_pending`, in `accept_client`: until the Finished verifies nobody has proved anything about it.
+    chain_pending: Vec<Vec<u8>>,
     /// The transcript through the client's Finished (kept when client authentication is configured).
     post_handshake: Option<Transcript>,
     pha_requests: Vec<PhaRequest>,
-    pha_used: Vec<Vec<u8>>,
+    /// Every context a post-handshake request used on this connection, with how the request stands.
+    pha_used: Vec<(Vec<u8>, PostHandshakeAuthOutcome)>,
     pha_active: Option<(usize, PhaStep)>,
     external: Option<ExternalPskConfig>,
     early_policy: Option<EarlyDataPolicy>,
@@ -1184,6 +1215,13 @@ pub struct ServerHandshake<S: Signer> {
 
 /// How many post-handshake CertificateRequests may be unanswered at once.
 const MAX_OUTSTANDING_REQUESTS: usize = 8;
+
+/// The largest `RecordSizeLimit` of TLS 1.3 (RFC 8449 section 4 paragraph 6: 2^14 + 1 octets, the whole
+/// `TLSInnerPlaintext`), which is what an endpoint that "supports all record sizes" sends.
+const RECORD_SIZE_LIMIT_MAX: u16 = (1 << 14) + 1;
+
+/// The smallest `RecordSizeLimit` an endpoint may send (RFC 8449 section 4 paragraph 10).
+const RECORD_SIZE_LIMIT_MIN: u16 = 64;
 
 impl<S: Signer> fmt::Debug for ServerHandshake<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1334,6 +1372,7 @@ impl<S: Signer> ServerHandshake<S> {
             client_scheme: None,
             client_authenticated: false,
             scheme_pending: None,
+            chain_pending: Vec::new(),
             post_handshake: None,
             pha_requests: Vec::new(),
             pha_used: Vec::new(),
@@ -1359,8 +1398,11 @@ impl<S: Signer> ServerHandshake<S> {
         self
     }
 
-    /// The client's chain exactly as the Authenticator saw it (opaque DER, leaf first); empty while the client has
-    /// presented none (or declined: see [`ServerHandshake::client_authenticated`]).
+    /// The chain of the client's most recent completed authentication, exactly as the Authenticator saw it (opaque
+    /// DER, leaf first): the Authenticator accepted its CertificateVerify and the Finished that closes the answer
+    /// verified. Empty until then, for a client that declined, and once the connection has failed. A Certificate
+    /// whose CertificateVerify and Finished have not been checked is never returned: while a post-handshake answer
+    /// is under way this is still the chain of the answer before it.
     #[must_use]
     pub fn client_certificates(&self) -> &[Vec<u8>] {
         &self.client_chain
@@ -1368,10 +1410,26 @@ impl<S: Signer> ServerHandshake<S> {
 
     /// True once a client's Certificate and CertificateVerify were accepted by the Authenticator and the Finished
     /// that closes the answer verified, in the main handshake or after it. False for a client that declined under
-    /// [`ClientAuthMode::Optional`].
+    /// [`ClientAuthMode::Optional`], and false again once the connection has failed. A post-handshake request that
+    /// is declined after an earlier authentication leaves this true (the earlier proof stands);
+    /// [`ServerHandshake::post_handshake_auth_outcome`] tells the two answers apart.
     #[must_use]
     pub const fn client_authenticated(&self) -> bool {
         self.client_authenticated
+    }
+
+    /// How the post-handshake request sent with `context` ([`ServerHandshake::request_client_authentication`])
+    /// stands: `None` for a context no request of this connection used, and for every context once the connection
+    /// has failed (nothing is reported as proved on a dead connection).
+    #[must_use]
+    pub fn post_handshake_auth_outcome(&self, context: &[u8]) -> Option<PostHandshakeAuthOutcome> {
+        if self.state == State::Failed {
+            return None;
+        }
+        self.pha_used
+            .iter()
+            .find(|(c, _)| c == context)
+            .map(|(_, outcome)| *outcome)
     }
 
     /// The scheme of the client's most recent accepted `CertificateVerify`.
@@ -1422,7 +1480,7 @@ impl<S: Signer> ServerHandshake<S> {
         if context.is_empty() || context.len() > 255 {
             return Err(Error::Invalid("certificate_request_context length"));
         }
-        if self.pha_used.iter().any(|c| c == context) {
+        if self.pha_used.iter().any(|(c, _)| c == context) {
             return Err(Error::Invalid(
                 "certificate_request_context was used before",
             ));
@@ -1436,7 +1494,8 @@ impl<S: Signer> ServerHandshake<S> {
             .ok_or(Error::Invalid("no transcript"))?;
         let message = self.certificate_request(context)?;
         th.update(&message);
-        self.pha_used.push(context.to_vec());
+        self.pha_used
+            .push((context.to_vec(), PostHandshakeAuthOutcome::Pending));
         self.pha_requests.push(PhaRequest {
             context: context.to_vec(),
             th,
@@ -1600,7 +1659,7 @@ impl<S: Signer> ServerHandshake<S> {
             .ok_or(Error::Invalid("no transcript"))?;
         th.update(raw);
         if let Some(chain) = chain {
-            self.client_chain = chain;
+            self.chain_pending = chain;
             self.state = State::WaitClientCertificateVerify;
         } else {
             self.client_finished_hash = th.current();
@@ -1614,7 +1673,7 @@ impl<S: Signer> ServerHandshake<S> {
             .transcript
             .clone()
             .ok_or(Error::Invalid("no transcript"))?;
-        let chain = self.client_chain.clone();
+        let chain = self.chain_pending.clone();
         self.judge_client(&th, &chain, body)?;
         let th = self
             .transcript
@@ -1626,12 +1685,17 @@ impl<S: Signer> ServerHandshake<S> {
         Ok(())
     }
 
-    /// The client's Finished verified: what its CertificateVerify proved now counts.
-    fn accept_client(&mut self) {
-        if let Some(scheme) = self.scheme_pending.take() {
-            self.client_scheme = Some(scheme);
-            self.client_authenticated = true;
-        }
+    /// The client's Finished verified: what its CertificateVerify proved now counts, and only now does the chain it
+    /// was about become the client's. True when the answer carried a chain, false when the client declined.
+    fn accept_client(&mut self) -> bool {
+        let chain = core::mem::take(&mut self.chain_pending);
+        let Some(scheme) = self.scheme_pending.take() else {
+            return false;
+        };
+        self.client_chain = chain;
+        self.client_scheme = Some(scheme);
+        self.client_authenticated = true;
+        true
     }
 
     /// A message of a post-handshake authentication response (RFC 9846, 4.7.2). The three messages of a response
@@ -1652,18 +1716,18 @@ impl<S: Signer> ServerHandshake<S> {
                     .read_client_certificate(&context, body)?
                     .map(|c| c.iter().map(|d| d.to_vec()).collect::<Vec<_>>());
                 self.pha_requests[i].th.update(raw);
-                match chain {
-                    Some(chain) => {
-                        self.client_chain = chain;
-                        self.pha_active = Some((i, PhaStep::Verify));
-                    }
-                    None => self.pha_active = Some((i, PhaStep::Finished)),
+                if let Some(chain) = chain {
+                    self.chain_pending = chain;
+                    self.pha_active = Some((i, PhaStep::Verify));
+                } else {
+                    self.chain_pending.clear();
+                    self.pha_active = Some((i, PhaStep::Finished));
                 }
                 Ok(())
             }
             (Some((i, PhaStep::Verify)), ht::CERTIFICATE_VERIFY) => {
                 let th = self.pha_requests[i].th.clone();
-                let chain = self.client_chain.clone();
+                let chain = self.chain_pending.clone();
                 self.judge_client(&th, &chain, body)?;
                 self.pha_requests[i].th.update(raw);
                 self.pha_active = Some((i, PhaStep::Finished));
@@ -1684,9 +1748,20 @@ impl<S: Signer> ServerHandshake<S> {
                 if !ct::eq(&expected, body) {
                     return Err(alert(Alert::DecryptError));
                 }
-                self.pha_requests.remove(i);
+                let answered = self.pha_requests.remove(i);
                 self.pha_active = None;
-                self.accept_client();
+                let outcome = if self.accept_client() {
+                    PostHandshakeAuthOutcome::Authenticated
+                } else {
+                    PostHandshakeAuthOutcome::Declined
+                };
+                if let Some(entry) = self
+                    .pha_used
+                    .iter_mut()
+                    .find(|(c, _)| *c == answered.context)
+                {
+                    entry.1 = outcome;
+                }
                 Ok(())
             }
             _ => Err(alert(Alert::UnexpectedMessage)),
@@ -2187,6 +2262,19 @@ impl<S: Signer> ServerHandshake<S> {
                             "extension not allowed in EncryptedExtensions",
                         ));
                     }
+                    // RFC 8449 is not built: no limit a client announces is applied to the records this server
+                    // writes (section 4 paragraph 4) and none this server announces is enforced on the ones it
+                    // reads (paragraph 8). The one value that binds the records written to nothing they do not
+                    // already keep is the protocol's own maximum (paragraph 6), and it is what the RFC 8448 traces
+                    // carry. The read side does not enforce even that for a padded record (the opener bounds the
+                    // content, not the whole TLSInnerPlaintext): an open row of `ROADMAP.md`.
+                    if *typ == ext::RECORD_SIZE_LIMIT
+                        && *data != RECORD_SIZE_LIMIT_MAX.to_be_bytes()
+                    {
+                        return Err(Error::Invalid(
+                            "record_size_limit is not built: only the protocol maximum may be sent",
+                        ));
+                    }
                     *typ
                 }
             };
@@ -2351,9 +2439,21 @@ impl<S: Signer> ServerHandshake<S> {
             self.state = State::Failed;
             self.out.push_back(Action::Alert(a));
         }
+        self.wipe();
+    }
+
+    /// Drops what a connection that is over must not keep: the secrets, and the client it reported.
+    fn wipe(&mut self) {
         self.secrets = ServerSecrets::default();
         self.ephemerals.clear();
         self.client_finished_hash.clear();
+        // Fail closed: a connection that ended in an error reports no authenticated client, neither the one an
+        // unfinished answer named nor the one an earlier answer proved.
+        self.client_chain.clear();
+        self.chain_pending.clear();
+        self.client_scheme = None;
+        self.scheme_pending = None;
+        self.client_authenticated = false;
     }
 
     /// Processes one complete handshake message (header included).
@@ -2558,6 +2658,28 @@ impl<S: Signer> ServerHandshake<S> {
         Ok(())
     }
 
+    /// RFC 8449 section 4 paragraph 10, for a server configured to answer `record_size_limit`: a limit below 64 is
+    /// `illegal_parameter`, and a body that is not a `uint16` (paragraph 2) is `decode_error`. A server without the
+    /// entry does not speak the extension and ignores it like any unknown one.
+    fn check_record_size_limit(&self, h: &Hello) -> Result<()> {
+        let configured = self.cfg.extensions.iter().any(
+            |e| matches!(e, ServerExtension::Raw { typ, .. } if *typ == ext::RECORD_SIZE_LIMIT),
+        );
+        if !configured {
+            return Ok(());
+        }
+        match h.ext(ext::RECORD_SIZE_LIMIT) {
+            None => Ok(()),
+            Some(d) => match <[u8; 2]>::try_from(d) {
+                Err(_) => Err(alert(Alert::DecodeError)),
+                Ok(v) if u16::from_be_bytes(v) < RECORD_SIZE_LIMIT_MIN => {
+                    Err(alert(Alert::IllegalParameter))
+                }
+                Ok(_) => Ok(()),
+            },
+        }
+    }
+
     fn check_names_and_alpn(&mut self, h: &Hello) -> Result<()> {
         if self.cfg.require_server_name && h.server_name.is_none() {
             return Err(alert(Alert::MissingExtension));
@@ -2606,6 +2728,7 @@ impl<S: Signer> ServerHandshake<S> {
             return Err(alert(Alert::IllegalParameter));
         }
         let (suite, selection) = self.select(&h)?;
+        self.check_record_size_limit(&h)?;
         self.check_names_and_alpn(&h)?;
         let alg = suite.hash().ok_or(alert(Alert::HandshakeFailure))?;
         // A configured cookie round trip is always made, before anything else: a stateless defence (4.3.2) that a
@@ -2817,6 +2940,7 @@ impl<S: Signer> ServerHandshake<S> {
         if suite != r.suite {
             return Err(bad);
         }
+        self.check_record_size_limit(&h)?;
         self.check_names_and_alpn(&h)?;
         let group = match selection {
             Selection::Share(g) => Some(g),
@@ -3217,7 +3341,16 @@ impl<S: Signer> ServerHandshake<S> {
                     }
                 }
                 ServerExtension::Raw { typ, data } => {
-                    if *typ == ext::SUPPORTED_GROUPS || h.ext(*typ).is_some() {
+                    // `record_size_limit` (RFC 8449 section 4 paragraph 4): answering makes the client's limit
+                    // binding on every protected record written here, and nothing applies it. So the answer is
+                    // left out (the extension is then not negotiated, paragraph 9) unless the client's limit is one
+                    // no record of this protocol version can exceed.
+                    let binding = *typ == ext::RECORD_SIZE_LIMIT
+                        && !h.ext(*typ).is_some_and(|d| {
+                            <[u8; 2]>::try_from(d)
+                                .is_ok_and(|v| u16::from_be_bytes(v) >= RECORD_SIZE_LIMIT_MAX)
+                        });
+                    if !binding && (*typ == ext::SUPPORTED_GROUPS || h.ext(*typ).is_some()) {
                         list.u16(*typ);
                         list.vec16(|w| {
                             w.bytes(data);
@@ -3465,9 +3598,7 @@ impl<S: Signer> ServerHandshake<S> {
             Alert::UserCanceled => Ok(()),
             other => {
                 self.state = State::Failed;
-                self.secrets = ServerSecrets::default();
-                self.ephemerals.clear();
-                self.client_finished_hash.clear();
+                self.wipe();
                 Err(alert(other))
             }
         }

@@ -45,6 +45,7 @@ use tlskit::tls13::{
     Action, CipherSuite, ClientExtension, ClientInputs, Config as Config13, Handshake, Level,
     NamedGroup, Server as Server13, ServerConfig as ServerConfig13, ServerInputs,
 };
+use tlskit::tls13_server::PostHandshakeAuthOutcome;
 use tlskit::{Alert, Error, ecdsa, p256};
 
 // ---- helpers over the published trace ------------------------------------------------------------------------------
@@ -1844,6 +1845,210 @@ fn tls13_declining_a_post_handshake_request_is_an_empty_certificate_then_finishe
     assert_eq!(deliver(&mut p.s, &p.flight), None);
     let (_, answer) = ask(&mut p, &[4; 8]);
     assert_eq!(deliver(&mut p.s, &answer), Some(Alert::CertificateRequired));
+}
+
+/// A second identity, B: another opaque chain and the key that goes with it.
+fn other_chain() -> Vec<Vec<u8>> {
+    vec![vec![0x30, 0x03, 0x02, 0x01, 0x5b]]
+}
+
+fn other_credential() -> ClientCredential {
+    ClientCredential::new(other_chain(), Box::new(EcdsaSigner::p256(other_key())))
+}
+
+/// A connected pair whose client has answered the post-handshake request `[1; 8]` as A (`client_chain`), on a server
+/// whose Authenticator knows the keys of A and of B.
+fn authenticated_as_a(mode: ClientAuthMode) -> Pair {
+    let mut auth = Auth::new();
+    auth.client_points.push(point(&other_key()));
+    let mut cfg = ClientAuthConfig::required();
+    cfg.mode = mode;
+    cfg.post_handshake_only = true;
+    let mut p = pair_with(&auth, vec![ec_credential()], Some(cfg), true);
+    assert_eq!(deliver(&mut p.s, &p.flight), None);
+    assert_eq!(p.s.post_handshake_auth_outcome(&[1; 8]), None);
+    let (_, answer) = ask(&mut p, &[1; 8]);
+    assert_eq!(
+        p.s.post_handshake_auth_outcome(&[1; 8]),
+        Some(PostHandshakeAuthOutcome::Pending)
+    );
+    assert_eq!(deliver(&mut p.s, &answer), None);
+    assert!(p.s.client_authenticated());
+    assert_eq!(p.s.client_certificates(), client_chain().as_slice());
+    assert_eq!(
+        p.s.post_handshake_auth_outcome(&[1; 8]),
+        Some(PostHandshakeAuthOutcome::Authenticated)
+    );
+    p
+}
+
+/// The client's answer to a second request, `[2; 8]`, made as B.
+fn answer_as_b(p: &mut Pair) -> Vec<Vec<u8>> {
+    p.c.set_client_credentials(vec![other_credential()]);
+    let (_, answer) = ask(p, &[2; 8]);
+    assert_eq!(
+        answer.iter().map(|m| m[0]).collect::<Vec<_>>(),
+        [11, 15, 20]
+    );
+    let leaf = &other_chain()[0];
+    assert!(answer[0].windows(leaf.len()).any(|w| w == &leaf[..]));
+    answer
+}
+
+#[test]
+fn tls13_a_client_chain_is_reported_only_once_its_finished_verified() {
+    // RFC 9846 4.7.2: an answer is Certificate, CertificateVerify, Finished. The Certificate names a chain and
+    // proves nothing; a client authenticated as A that sends only Certificate(B) is still A, and nothing else.
+    let mut p = authenticated_as_a(ClientAuthMode::Required);
+    let answer = answer_as_b(&mut p);
+    let still_a = |s: &Server13Hs| {
+        assert!(s.client_authenticated());
+        assert_eq!(s.client_certificates(), client_chain().as_slice());
+        assert_eq!(
+            s.post_handshake_auth_outcome(&[2; 8]),
+            Some(PostHandshakeAuthOutcome::Pending)
+        );
+        assert_eq!(
+            s.post_handshake_auth_outcome(&[1; 8]),
+            Some(PostHandshakeAuthOutcome::Authenticated)
+        );
+    };
+    assert_eq!(deliver(&mut p.s, &answer[..1]), None);
+    still_a(&p.s);
+    // The CertificateVerify the Authenticator accepted is not enough either (4.5.3: the Finished binds it).
+    assert_eq!(deliver(&mut p.s, &answer[1..2]), None);
+    assert_eq!(p.auth.calls().len(), 2);
+    assert_eq!(p.auth.calls()[1].chain, other_chain());
+    still_a(&p.s);
+    assert_eq!(deliver(&mut p.s, &answer[2..]), None);
+    assert!(p.s.client_authenticated());
+    assert_eq!(p.s.client_certificates(), other_chain().as_slice());
+    assert_eq!(
+        p.s.post_handshake_auth_outcome(&[2; 8]),
+        Some(PostHandshakeAuthOutcome::Authenticated)
+    );
+    // The main handshake the same: no chain before the client's Finished.
+    let mut p = pair(required());
+    assert_eq!(
+        p.flight.iter().map(|m| m[0]).collect::<Vec<_>>(),
+        [11, 15, 20]
+    );
+    assert_eq!(deliver(&mut p.s, &p.flight[..1]), None);
+    assert!(p.s.client_certificates().is_empty());
+    assert_eq!(deliver(&mut p.s, &p.flight[1..2]), None);
+    assert!(p.s.client_certificates().is_empty());
+    assert!(!p.s.client_authenticated());
+    assert_eq!(deliver(&mut p.s, &p.flight[2..]), None);
+    assert!(p.s.client_authenticated());
+    assert_eq!(p.s.client_certificates(), client_chain().as_slice());
+}
+
+#[test]
+fn tls13_a_failed_answer_leaves_no_authenticated_client() {
+    let nobody = |s: &Server13Hs| {
+        assert!(!s.client_authenticated());
+        assert!(s.client_certificates().is_empty());
+        assert_eq!(s.client_signature_scheme(), None);
+        assert_eq!(s.post_handshake_auth_outcome(&[1; 8]), None);
+        assert_eq!(s.post_handshake_auth_outcome(&[2; 8]), None);
+    };
+    // Certificate(B), then a CertificateVerify that does not verify: neither B nor, on a dead connection, A.
+    let mut p = authenticated_as_a(ClientAuthMode::Required);
+    let answer = answer_as_b(&mut p);
+    let mut bad = answer[1].clone();
+    let last = bad.len() - 1;
+    bad[last] ^= 1;
+    assert_eq!(
+        deliver(&mut p.s, &[answer[0].clone(), bad]),
+        Some(Alert::DecryptError)
+    );
+    nobody(&p.s);
+    // A CertificateVerify that verifies and a Finished that does not.
+    let mut p = authenticated_as_a(ClientAuthMode::Required);
+    let answer = answer_as_b(&mut p);
+    let mut fin = answer[2].clone();
+    let last = fin.len() - 1;
+    fin[last] ^= 1;
+    assert_eq!(
+        deliver(&mut p.s, &[answer[0].clone(), answer[1].clone(), fin]),
+        Some(Alert::DecryptError)
+    );
+    nobody(&p.s);
+    // Another message where the CertificateVerify belongs, and an abort from the record layer.
+    let mut p = authenticated_as_a(ClientAuthMode::Required);
+    let answer = answer_as_b(&mut p);
+    assert_eq!(
+        deliver(&mut p.s, &[answer[0].clone(), answer[2].clone()]),
+        Some(Alert::UnexpectedMessage)
+    );
+    nobody(&p.s);
+    let mut p = authenticated_as_a(ClientAuthMode::Required);
+    p.s.abort(Alert::BadRecordMac);
+    nobody(&p.s);
+    // A fatal alert from the peer ends the connection the same way, with an answer under way or not.
+    let mut p = authenticated_as_a(ClientAuthMode::Required);
+    assert_eq!(
+        p.s.receive_alert(Alert::InternalError),
+        Err(tlskit::Error::Alert(Alert::InternalError))
+    );
+    assert!(p.s.is_failed());
+    nobody(&p.s);
+    let mut p = authenticated_as_a(ClientAuthMode::Required);
+    let answer = answer_as_b(&mut p);
+    assert_eq!(deliver(&mut p.s, &answer[..2]), None);
+    assert!(p.s.client_authenticated());
+    assert!(p.s.receive_alert(Alert::BadCertificate).is_err());
+    nobody(&p.s);
+    // The main handshake: a chain whose Finished does not verify is not the client's.
+    let mut p = pair(required());
+    let mut fin = p.flight[2].clone();
+    let last = fin.len() - 1;
+    fin[last] ^= 1;
+    assert_eq!(
+        deliver(&mut p.s, &[p.flight[0].clone(), p.flight[1].clone(), fin]),
+        Some(Alert::DecryptError)
+    );
+    nobody(&p.s);
+}
+
+#[test]
+fn tls13_a_declined_post_handshake_request_is_told_apart_from_an_answered_one() {
+    // 4.7.2: declining is an empty Certificate and a Finished. After an earlier authentication the getters of the
+    // connection do not change (A proved its key), so the request's own outcome is what says it was declined.
+    let mut p = authenticated_as_a(ClientAuthMode::Optional);
+    p.c.set_client_credentials(Vec::new());
+    let (_, answer) = ask(&mut p, &[2; 8]);
+    assert_eq!(answer.iter().map(|m| m[0]).collect::<Vec<_>>(), [11, 20]);
+    assert_eq!(deliver(&mut p.s, &answer[..1]), None);
+    assert_eq!(
+        p.s.post_handshake_auth_outcome(&[2; 8]),
+        Some(PostHandshakeAuthOutcome::Pending)
+    );
+    assert_eq!(deliver(&mut p.s, &answer[1..]), None);
+    assert_eq!(
+        p.s.post_handshake_auth_outcome(&[2; 8]),
+        Some(PostHandshakeAuthOutcome::Declined)
+    );
+    assert_eq!(
+        p.s.post_handshake_auth_outcome(&[1; 8]),
+        Some(PostHandshakeAuthOutcome::Authenticated)
+    );
+    assert_eq!(p.s.post_handshake_auth_outcome(&[3; 8]), None);
+    assert!(p.s.client_authenticated());
+    assert_eq!(p.s.client_certificates(), client_chain().as_slice());
+    // A third request, answered as B after the decline, is its own outcome again.
+    p.c.set_client_credentials(vec![other_credential()]);
+    let (_, answer) = ask(&mut p, &[3; 8]);
+    assert_eq!(deliver(&mut p.s, &answer), None);
+    assert_eq!(
+        p.s.post_handshake_auth_outcome(&[3; 8]),
+        Some(PostHandshakeAuthOutcome::Authenticated)
+    );
+    assert_eq!(
+        p.s.post_handshake_auth_outcome(&[2; 8]),
+        Some(PostHandshakeAuthOutcome::Declined)
+    );
+    assert_eq!(p.s.client_certificates(), other_chain().as_slice());
 }
 
 #[test]
