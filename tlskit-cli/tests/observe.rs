@@ -420,7 +420,22 @@ fn show_refuses_what_it_cannot_answer() {
         let r = run(&a, None);
         assert_eq!(r.code, 2, "{args:?}: {}", r.stderr);
         assert!(r.stderr.contains(why), "{args:?}: {}", r.stderr);
-        assert!(r.stdout.is_empty(), "{args:?}: {}", r.stdout);
+        if args.contains(&"--json") {
+            // No answer, and the result line every command ends a --json run with.
+            let lines = json_lines(&r.stdout);
+            assert_eq!(lines.len(), 1, "{args:?}: {}", r.stdout);
+            assert_eq!(lines[0].get("outcome").and_then(J::str), Some("usage"));
+            assert!(
+                lines[0]
+                    .get("error")
+                    .and_then(J::str)
+                    .is_some_and(|e| e.contains(why)),
+                "{args:?}: {}",
+                r.stdout
+            );
+        } else {
+            assert!(r.stdout.is_empty(), "{args:?}: {}", r.stdout);
+        }
     }
     // An index past the end is about the input, not the command line: exit 1, and nothing on stdout.
     let r = run(

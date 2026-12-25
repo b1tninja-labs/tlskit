@@ -1621,3 +1621,411 @@ fn a_baseline_cert_saved_matches_a_server_that_staples_because_diff_asks_as_cert
         assert!(r.stderr.contains("exclude each other"), "{}", r.stderr);
     }
 }
+
+// ---- what a second look found ----
+
+fn parsed(argv: &[&str]) -> tlskit_cli::args::Args {
+    let argv: Vec<String> = argv.iter().map(|a| (*a).to_owned()).collect();
+    match tlskit_cli::args::parse(&tlskit_cli::diff::spec(), &argv) {
+        Ok(tlskit_cli::args::Parsed::Args(a)) => a,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// `--all-addresses` over more than one address, without asking this machine's resolver for a name that has two: the
+/// addresses are handed to the command through the seam the tool itself resolves through. Each address is its own
+/// connection, so two nodes that present different certificates differ (exit 8) and two that present the same do
+/// not (exit 0); a command that dialled one address for every job would call the first pair equal.
+#[test]
+fn every_address_of_a_name_is_dialled_itself() {
+    let a = Listener::p256(&[]);
+    let stale = Listener::with("p384", &[]);
+    let twin = Listener::p256(&[]);
+    let quiet = tlskit_cli::out::Out {
+        json: false,
+        quiet: true,
+    };
+    let run_over = |addresses: Vec<SocketAddr>, extra: &[&str]| -> (i32, usize) {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = asked.clone();
+        let mut argv = vec![
+            "node.invalid:443",
+            "--all-addresses",
+            "--quiet",
+            "--timeout",
+            "20",
+        ];
+        argv.extend_from_slice(extra);
+        let code = tlskit_cli::diff::run_with(&parsed(&argv), &quiet, move |target, family| {
+            count.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(target.host, "node.invalid");
+            assert_eq!(family, Family::Any);
+            Ok(addresses.clone())
+        });
+        (code, asked.load(Ordering::SeqCst))
+    };
+    assert_eq!(
+        run_over(vec![a.addr, stale.addr], &[]),
+        (8, 1),
+        "a stray node"
+    );
+    assert_eq!(run_over(vec![stale.addr, a.addr], &[]), (8, 1));
+    assert_eq!(
+        run_over(vec![a.addr, twin.addr], &[]),
+        (0, 1),
+        "two that agree"
+    );
+    assert_eq!(run_over(vec![a.addr, twin.addr, stale.addr], &[]), (8, 1));
+    // One of the addresses does not answer: nothing differs among the rest, and that is 7, not 0.
+    let dead: SocketAddr = dead_target().parse().unwrap();
+    assert_eq!(run_over(vec![a.addr, dead, twin.addr], &[]), (7, 1));
+    assert_eq!(run_over(vec![a.addr, dead, stale.addr], &[]), (8, 1));
+    // With a baseline, every address is compared with it too.
+    let pem = data("p256.crt.pem");
+    assert_eq!(
+        run_over(
+            vec![a.addr, twin.addr],
+            &["--against", &pem, "--chain-only"]
+        ),
+        (0, 1)
+    );
+    assert_eq!(
+        run_over(
+            vec![a.addr, stale.addr],
+            &["--against", &pem, "--chain-only"]
+        ),
+        (8, 1)
+    );
+    // The resolver's failure is the run's.
+    let code = tlskit_cli::diff::run_with(
+        &parsed(&["node.invalid:443", "--all-addresses", "--quiet"]),
+        &quiet,
+        |_, _| Err(tlskit_cli::common::Failure::io("cannot resolve")),
+    );
+    assert_eq!(code, 4);
+}
+
+/// `--ipv4` with a target that is an IPv6 literal is a mistake on the command line: exit 2 before the baseline is
+/// opened or any connection made, not an unchecked row.
+#[test]
+fn a_literal_of_the_other_family_is_a_usage_error_in_diff_too() {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    l.set_nonblocking(true).unwrap();
+    let good = l.local_addr().unwrap().to_string();
+    for args in [
+        vec!["diff", good.as_str(), "[::1]:443", "--ipv4"],
+        vec!["diff", "[::1]:443", "--all-addresses", "--ipv4"],
+        vec![
+            "diff",
+            good.as_str(),
+            "[::1]:443",
+            "--ipv4",
+            "--against",
+            "no-such-file",
+        ],
+    ] {
+        let mut args = args;
+        args.push("--json");
+        let r = run(&args, None);
+        assert_eq!(r.code, 2, "{args:?}: {}{}", r.stdout, r.stderr);
+        let lines = json_lines(&r.stdout);
+        assert_eq!(lines.len(), 1, "{}", r.stdout);
+        assert_eq!(field(&lines[0], "outcome"), Some("usage"));
+        assert!(
+            field(&lines[0], "error")
+                .unwrap()
+                .contains("::1 is not an IPv4 address"),
+            "{}",
+            r.stdout
+        );
+    }
+    assert!(
+        matches!(l.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "nothing was connected to"
+    );
+}
+
+#[test]
+fn an_unchecked_target_without_an_address_has_the_address_members_as_null() {
+    let l = Listener::p256(&[]);
+    let r = run(
+        &[
+            "diff",
+            &l.target(),
+            "name.invalid:443",
+            "--json",
+            "--timeout",
+            "20",
+        ],
+        None,
+    );
+    assert_eq!(r.code, 7, "{}{}", r.stdout, r.stderr);
+    let lines = json_lines(&r.stdout);
+    let un = events(&lines, "unchecked");
+    assert_eq!(un.len(), 1);
+    for member in ["peer", "address", "port", "address_source"] {
+        assert_eq!(un[0].get(member), Some(&J::Null), "{member}: {}", r.stdout);
+    }
+}
+
+/// An object with very many members is within every bound of the reader (octets, values, depth). Refusing a repeated
+/// name must not cost the square of its width.
+#[test]
+fn a_very_wide_object_is_read_in_time_proportional_to_its_size() {
+    let mut text = String::from("{");
+    for i in 0..99_000 {
+        if i > 0 {
+            text.push(',');
+        }
+        text.push_str("\"member-number-");
+        text.push_str(&i.to_string());
+        text.push_str("\":0");
+    }
+    text.push('}');
+    assert!(text.len() < tlskit_cli::saved::MAX_SAVED);
+    let started = std::time::Instant::now();
+    let values = parse_values(&text).expect("within the bounds");
+    let took = started.elapsed();
+    assert_eq!(values.len(), 1);
+    assert!(
+        took < std::time::Duration::from_secs(5),
+        "{took:?} for {} octets",
+        text.len()
+    );
+    // A repeated name is still found, also at the far end.
+    let twice = format!("{},\"member-number-7\":1}}", &text[..text.len() - 1]);
+    let started = std::time::Instant::now();
+    let e = parse_values(&twice).unwrap_err();
+    assert!(e.contains("names a member twice"), "{e}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    // As a baseline it is refused for what it is not, promptly.
+    let e = saved::load(text.as_bytes()).unwrap_err();
+    assert!(e.contains("no `observation` object"), "{e}");
+}
+
+/// `cert HOST:PORT --save FILE` writes the baseline itself: no redirect, no shell that rewrites the text. A file
+/// that a Windows shell redirect wrote in UTF-16 is refused with the reason.
+#[test]
+fn cert_saves_the_observation_that_against_reads() {
+    let l = Listener::p256(&[]);
+    let t = l.target();
+    let path = temp_path("observation.json");
+    let r = run(&["cert", &t, "--save", &path, "--quiet"], None);
+    assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
+    assert!(r.stdout.is_empty(), "{}", r.stdout);
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(text.lines().count(), 1, "one object on one line");
+    assert!(text.ends_with('\n'));
+    let object = parse_json(text.trim()).unwrap();
+    assert_eq!(field(&object, "event"), Some("observation"));
+    let saved = saved::load(text.as_bytes()).unwrap();
+    assert_eq!(saved.kind, SavedKind::Observation);
+    assert!(saved.facts.get("suite").is_some() && saved.facts.get("cert[0].fingerprint").is_some());
+    // The same server against it: no difference, on the connection and on the chain.
+    let r = run(
+        &["diff", "--against", &path, &t, "--json", "--timeout", "20"],
+        None,
+    );
+    assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
+    let lines = json_lines(&r.stdout);
+    assert_eq!(
+        field(events(&lines, "baseline")[0], "format"),
+        Some("observation")
+    );
+    assert_eq!(num(lines.last().unwrap(), "fields"), Some(16.0));
+    // Another server against it: exit 8.
+    let other = Listener::with("p384", &[]);
+    let r = run(
+        &[
+            "diff",
+            "--against",
+            &path,
+            &other.target(),
+            "--quiet",
+            "--timeout",
+            "20",
+        ],
+        None,
+    );
+    assert_eq!(r.code, 8, "{}{}", r.stdout, r.stderr);
+    // The flag works beside the report, --json and --show, and the result says where the file is.
+    for extra in [&[][..], &["--json"], &["--show", "fingerprint"]] {
+        let again = temp_path("again.json");
+        let mut args = vec!["cert", t.as_str(), "--save", again.as_str()];
+        args.extend_from_slice(extra);
+        let r = run(&args, None);
+        assert_eq!(r.code, 0, "{extra:?}: {}", r.stderr);
+        assert_eq!(
+            saved::load(&std::fs::read(&again).unwrap()).unwrap().kind,
+            SavedKind::Observation
+        );
+        if extra.contains(&"--json") {
+            let lines = json_lines(&r.stdout);
+            assert_eq!(field(lines.last().unwrap(), "saved"), Some(again.as_str()));
+        }
+        let _ = std::fs::remove_file(again);
+    }
+    // A run that did not observe the server leaves no file: nothing that looks like a baseline.
+    let none = temp_path("none.json");
+    let r = run(
+        &["cert", &dead_target(), "--save", &none, "--timeout", "5"],
+        None,
+    );
+    assert_eq!(r.code, 4, "{}", r.stderr);
+    assert!(!std::path::Path::new(&none).exists());
+    let r = run(
+        &[
+            "cert",
+            &t,
+            "--save",
+            &none,
+            "--show",
+            "fingerprint",
+            "--cert-index",
+            "7",
+        ],
+        None,
+    );
+    assert_eq!(r.code, 1, "{}", r.stderr);
+    assert!(
+        !std::path::Path::new(&none).exists(),
+        "a value that does not exist: no file"
+    );
+    // A path that cannot be written is the run's failure.
+    let r = run(
+        &[
+            "cert",
+            &t,
+            "--save",
+            "no-such-directory/x/y.json",
+            "--quiet",
+        ],
+        None,
+    );
+    assert_eq!(r.code, 1, "{}", r.stderr);
+    assert!(
+        r.stderr.contains("--save no-such-directory/x/y.json: "),
+        "{}",
+        r.stderr
+    );
+    // Usage: stdout is --json's, and a file has no observation to save.
+    let r = run(&["cert", &t, "--save", "-"], None);
+    assert_eq!(r.code, 2, "{}", r.stderr);
+    assert!(
+        r.stderr.contains("--save takes a file path"),
+        "{}",
+        r.stderr
+    );
+    let r = run(&["cert", &data("p256.crt.pem"), "--save", &none], None);
+    assert_eq!(r.code, 2, "{}", r.stderr);
+    assert!(
+        r.stderr.contains("--save applies to a server"),
+        "{}",
+        r.stderr
+    );
+
+    // What `tlskit cert ... --json > saved.json` leaves in Windows PowerShell 5.1: UTF-16 with a byte order mark.
+    for bom in [[0xffu8, 0xfe], [0xfe, 0xff]] {
+        let mut utf16 = bom.to_vec();
+        for u in text.encode_utf16() {
+            utf16.extend_from_slice(&if bom[0] == 0xff {
+                u.to_le_bytes()
+            } else {
+                u.to_be_bytes()
+            });
+        }
+        let e = saved::load(&utf16).unwrap_err();
+        assert!(
+            e.contains("UTF-16") && e.contains("--save FILE"),
+            "the reason and the way out: {e}"
+        );
+        let file = temp_path("utf16.json");
+        std::fs::write(&file, &utf16).unwrap();
+        let r = run(&["diff", "--against", &file, &t, "--json"], None);
+        assert_eq!(r.code, 1, "{}{}", r.stdout, r.stderr);
+        let lines = json_lines(&r.stdout);
+        assert_eq!(
+            field(lines.last().unwrap(), "outcome"),
+            Some("baseline_unreadable")
+        );
+        let _ = std::fs::remove_file(file);
+    }
+    let _ = std::fs::remove_file(path);
+}
+
+/// `cert FILE --json` ends with the result line of every command, whatever happened, and `--against` still reads
+/// what it wrote.
+#[test]
+fn cert_of_a_file_ends_its_json_with_a_result_line() {
+    let pem = data("p256.crt.pem");
+    let r = run(&["cert", &pem, "--json"], None);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let lines = json_lines(&r.stdout);
+    assert_eq!(lines.len(), 2, "{}", r.stdout);
+    assert_eq!(field(&lines[0], "event"), Some("cert"));
+    let last = &lines[1];
+    assert_eq!(field(last, "event"), Some("result"));
+    assert_eq!(field(last, "outcome"), Some("ok"));
+    assert_eq!(num(last, "exit_code"), Some(0.0));
+    assert_eq!(last.get("error"), Some(&J::Null));
+    assert_eq!(field(last, "trust"), Some("none"));
+    assert_eq!(num(last, "certificates"), Some(1.0));
+    let saved = saved::load(r.stdout.as_bytes()).unwrap();
+    assert_eq!(saved.kind, SavedKind::Certificates);
+    // Failures: not a certificate, a file that is not there, and a usage error the command itself finds.
+    let junk = temp_path("junk.pem");
+    std::fs::write(
+        &junk,
+        "-----BEGIN X509 CRL-----\nMAA=\n-----END X509 CRL-----\n",
+    )
+    .unwrap();
+    for (args, code, outcome, why) in [
+        (
+            vec!["cert", junk.as_str(), "--json"],
+            1,
+            "not_a_certificate",
+            "no CERTIFICATE block",
+        ),
+        (
+            vec!["cert", "no-such-file.pem", "--json"],
+            4,
+            "io_error",
+            "no-such-file.pem",
+        ),
+        (
+            vec!["cert", pem.as_str(), "--json", "--sni", "x.example"],
+            2,
+            "usage",
+            "--sni applies to a server",
+        ),
+        (
+            vec!["cert", pem.as_str(), "--json", "--cert-index", "0"],
+            2,
+            "usage",
+            "give --show too",
+        ),
+    ] {
+        let r = run(&args, None);
+        assert_eq!(r.code, code, "{args:?}: {}{}", r.stdout, r.stderr);
+        let lines = json_lines(&r.stdout);
+        assert_eq!(lines.len(), 1, "{args:?}: only the result: {}", r.stdout);
+        let last = &lines[0];
+        assert_eq!(field(last, "event"), Some("result"));
+        assert_eq!(field(last, "outcome"), Some(outcome), "{args:?}");
+        assert_eq!(num(last, "exit_code"), Some(f64::from(code)));
+        let error = field(last, "error").expect("a failure says why");
+        assert!(error.contains(why), "{args:?}: {error}");
+        // The message is on stderr as well, as it always was.
+        assert!(
+            r.stderr.contains(error.lines().next().unwrap()),
+            "{args:?}: {}",
+            r.stderr
+        );
+    }
+    let _ = std::fs::remove_file(junk);
+    // Without --json nothing changed: no JSON on stdout.
+    let r = run(&["cert", "no-such-file.pem"], None);
+    assert_eq!(r.code, 4);
+    assert!(r.stdout.is_empty(), "{}", r.stdout);
+    assert!(r.stderr.contains("was read as a file name"), "{}", r.stderr);
+}

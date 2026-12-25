@@ -39,6 +39,11 @@ pub fn spec() -> Spec {
     flags.extend(client_flags());
     flags.extend(crate::observe::looking_flags());
     flags.push(Flag {
+        name: "save",
+        value: Some("PATH"),
+        help: "write the observation (what the server presented: the connection and the chain, as the `observation` object of --json) to PATH, only when the server was observed; `tlskit diff --against PATH` reads it. No shell redirect is needed, and none is advised: some shells rewrite the text",
+    });
+    flags.push(Flag {
         name: "ticket-wait",
         value: Some("MS"),
         help: "after a TLS 1.3 handshake, wait up to MS milliseconds for the session tickets the server sends (default 250; 0 does not wait)",
@@ -70,7 +75,7 @@ fn connection_flag_given(args: &Args) -> Option<&'static str> {
         .chain(reach_flags())
         .chain(crate::pretls::flags())
         .map(|f| f.name)
-        .chain(["no-ocsp", "no-sct", "ticket-wait"])
+        .chain(["no-ocsp", "no-sct", "ticket-wait", "save"])
         .filter(|n| !matches!(*n, "json" | "quiet"))
         .find(|n| args.flag(n) || args.value(n).is_some())
 }
@@ -121,57 +126,76 @@ pub fn run(args: &Args) -> i32 {
     run_file(args, arg)
 }
 
+/// `cert FILE`. With `--json` the last line is the result line of every command, whatever happened.
 fn run_file(args: &Args, path: &str) -> i32 {
-    let usage = |m: String| {
-        eprintln!("tlskit cert: {m}");
-        exit::USAGE
+    let out = Out {
+        json: args.flag("json"),
+        quiet: args.flag("quiet"),
     };
+    let mut extra: Vec<(&'static str, Json)> = Vec::new();
+    let failure = file_inner(args, path, &out, &mut extra).err();
+    if let Some(f) = &failure {
+        // Always on stderr, as before this command had a result line; with --json it is in the result as well.
+        if f.code == exit::USAGE {
+            out.always(&format!("tlskit cert: {}", f.message));
+        } else {
+            out.always(&format!("tlskit: {}", f.message));
+        }
+    }
+    out.event(&result_json(failure.as_ref(), extra));
+    failure.map_or(exit::OK, |f| f.code)
+}
+
+fn file_inner(
+    args: &Args,
+    path: &str,
+    out: &Out,
+    extra: &mut Vec<(&'static str, Json)>,
+) -> Result<(), Failure> {
     if let Some(n) = connection_flag_given(args) {
-        return usage(format!(
+        return Err(Failure::usage(format!(
             "--{n} applies to a server: `{path}` is read as a file (a server is HOST:PORT)"
-        ));
+        )));
     }
-    let opts = match ShowOpts::from_args(args, false, Stdout::Free) {
-        Ok(o) => o,
-        Err(e) => return usage(e),
-    };
-    let raw = match read_input(path) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("tlskit: {e}");
-            if path != "-" && !path.contains(['/', '\\', ':']) && !args.flag("file") {
-                eprintln!(
-                    "tlskit: `{path}` was read as a file name; to look at a server give HOST:PORT, as in `tlskit cert {path}:443`"
-                );
-            }
-            return exit::IO;
-        }
-    };
-    let chain = match certs::certificates_from_bytes(&raw) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("tlskit: {e}");
-            return exit::FAILURE;
-        }
-    };
-    if let Err(e) = show::emit(&opts, &chain, None, now_unix()) {
-        eprintln!("tlskit: {e}");
-        return exit::FAILURE;
-    }
+    let opts = ShowOpts::from_args(args, false, Stdout::Free).map_err(Failure::usage)?;
+    extra.push(("trust", Json::str("none")));
+    let raw = read_input(path).map_err(|e| {
+        let hint = if path != "-" && !path.contains(['/', '\\', ':']) && !args.flag("file") {
+            format!(
+                " (`{path}` was read as a file name; to look at a server give HOST:PORT, as in `tlskit cert {path}:443`)"
+            )
+        } else {
+            String::new()
+        };
+        Failure::io(format!("{e}{hint}"))
+    })?;
+    let chain = certs::certificates_from_bytes(&raw).map_err(|e| Failure {
+        code: exit::FAILURE,
+        kind: "not_a_certificate",
+        message: e,
+        alert: None,
+    })?;
+    show::emit(&opts, &chain, None, now_unix()).map_err(|m| Failure {
+        code: exit::FAILURE,
+        kind: "output_failed",
+        message: m,
+        alert: None,
+    })?;
+    extra.push(("certificates", Json::UInt(chain.len() as u64)));
     if opts.fields.is_some() {
-        return exit::OK;
+        return Ok(());
     }
-    if args.flag("json") {
+    if out.json {
         let mut members = vec![
             ("event", Json::str("cert")),
             ("certificates", chain_json(&chain)),
         ];
         members.extend(detail::chain_json_members(&chain));
-        println!("{}", Json::obj(members).encode());
-        return exit::OK;
+        out.event(&Json::obj(members));
+        return Ok(());
     }
-    if args.flag("quiet") {
-        return exit::OK;
+    if out.quiet {
+        return Ok(());
     }
     let report = Report {
         to_stderr: opts.chain_on_stdout(),
@@ -184,7 +208,7 @@ fn run_file(args: &Args, path: &str) -> i32 {
     for l in detail::chain_lines(&chain) {
         report.line(&l);
     }
-    exit::OK
+    Ok(())
 }
 
 /// How long `cert HOST:PORT` waits for TLS 1.3 session tickets unless `--ticket-wait` says otherwise.
@@ -234,6 +258,12 @@ fn target_inner(
         )));
     }
     let opts = ShowOpts::from_args(args, true, Stdout::Free).map_err(Failure::usage)?;
+    let save = args.value("save");
+    if save == Some("-") {
+        return Err(Failure::usage(
+            "--save takes a file path: the observation goes to stdout with --json",
+        ));
+    }
     let report = Report {
         to_stderr: opts.chain_on_stdout(),
     };
@@ -246,6 +276,7 @@ fn target_inner(
     } else {
         plain || out.json
     };
+    crate::pretls::warn(out, &reach);
     let seen = match observe_with(
         &reach,
         &settings,
@@ -308,6 +339,17 @@ fn target_inner(
         message: m,
         alert: None,
     })?;
+    // The observation itself, for `diff --against`: written here, when the server was observed and everything asked
+    // for was printed, so a run that failed leaves no file that looks like a baseline.
+    if let Some(path) = save {
+        std::fs::write(path, format!("{}\n", seen.json().encode())).map_err(|e| Failure {
+            code: exit::FAILURE,
+            kind: "output_failed",
+            message: format!("--save {path}: {e}"),
+            alert: None,
+        })?;
+        extra.push(("saved", Json::str(path)));
+    }
     if opts.fields.is_some() {
         // The values are bare: the statement that goes with them is on stderr.
         out.info(NOT_TRUSTED);

@@ -113,7 +113,14 @@ struct Fake {
 
 impl Fake {
     fn start(script: impl Fn(&mut Conn) -> Next + Send + Sync + 'static) -> Self {
-        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        Self::start_on(TcpListener::bind("127.0.0.1:0").unwrap(), script)
+    }
+
+    /// As [`Fake::start`] on a listener the test bound itself (another loopback address).
+    fn start_on(
+        l: TcpListener,
+        script: impl Fn(&mut Conn) -> Next + Send + Sync + 'static,
+    ) -> Self {
         let addr = l.local_addr().unwrap();
         let log = Arc::new(Mutex::new(Vec::new()));
         let connections = Arc::new(AtomicUsize::new(0));
@@ -1078,7 +1085,8 @@ fn malformed_and_oversized_replies_end_the_run_without_echoing_them() {
         (Protocol::Imap, b"* OK ready\r\n* CAPABILITY {5}\r\n", "sent a literal"),
         (Protocol::Sieve, b"\"IMPLEMENTATION\" {4}\r\n", "sent a literal string"),
         (Protocol::Ldap, b"HTTP/1.1 400 Bad Request\r\n\r\n", "not an LDAP extended response"),
-        (Protocol::Ldap, b"\x30\x84\x7f\xff\xff\xff", "not an LDAP extended response"),
+        // A length in the long form with four octets is legal (X.690 clause 8.1.3.5); this one is refused for its size.
+        (Protocol::Ldap, b"\x30\x84\x7f\xff\xff\xff", "longer than 4096 octets"),
         (Protocol::Ldap, b"\x30\x82\x10\x01", "longer than 4096 octets"),
         // A search result where the extended response belongs, and a truncated element.
         (Protocol::Ldap, b"\x30\x0c\x02\x01\x01\x65\x07\x0a\x01\x00\x04\x00\x04\x00", "not an LDAP extended response"),
@@ -1696,6 +1704,8 @@ fn an_http_proxy_tunnels_with_connect_and_the_handshake_is_the_targets() {
         "HTTP/1.0 200 \r\n\r\n",
         "HTTP/1.1 200\n\n",
         "HTTP/1.1 100 Continue\r\nX: y\r\n\r\nHTTP/1.1 200 OK\r\n\r\n",
+        // As many interim answers as the reference says are taken (`proxy::MAX_INTERIM`, four), then the final one.
+        "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 102 Processing\r\n\r\nHTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n\r\n",
     ] {
         let proxy = http_proxy(Answer::Tunnel(head), tls.addr);
         let (r, lines) = observe(&target, &["--proxy", &format!("http://{}", proxy.target())]);
@@ -1825,8 +1835,9 @@ fn an_http_proxy_that_refuses_or_misbehaves_ends_the_run() {
         (b"\x05\x00", "timeout", 4, "timed out"),
         (&LONG, "protocol_error", 1, "a line of more than 4096 octets"),
         (headers(200), "protocol_error", 1, "more than 128 header lines"),
-        (b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 100 Continue\r\n\r\n",
-         "protocol_error", 1, "interim answers and no final one"),
+        // One interim answer more than `proxy::MAX_INTERIM`: the final answer behind it is not waited for.
+        (b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n\r\n",
+         "protocol_error", 1, "interim answers and no final one (more than 4 of them)"),
         (b"HTTP/1.1 200 OK\r\nX: unfinished", "timeout", 4, "timed out"),
     ];
     for (answer, kind, code, want) in cases {
@@ -2785,4 +2796,497 @@ fn roots_beside_a_tunnel_and_an_upgrade_are_refused_before_any_connection() {
             r.stderr
         );
     }
+}
+
+// ---- what a second look found ----
+
+fn ber_long(tag: u8, contents: &[u8]) -> Vec<u8> {
+    // The length in the long form with four subsequent octets, whatever its value (X.690 clause 8.1.3.5, NOTE 2).
+    let mut v = vec![tag, 0x84];
+    v.extend_from_slice(&(contents.len() as u32).to_be_bytes());
+    v.extend_from_slice(contents);
+    v
+}
+
+/// A server may write every length in the long form, with more octets than the value needs (X.690 clause 8.1.3.5,
+/// NOTE 2; RFC 4511 section 5.1 only excludes the indefinite form). Such an answer is an answer.
+#[test]
+fn an_ldap_answer_with_long_form_lengths_upgrades() {
+    let tls = Listener::p256(&[]);
+    let backend = tls.addr;
+    let answer = |code: u8| {
+        let mut op = ber_long(0x0a, &[code]);
+        op.extend(ber_long(0x04, b""));
+        op.extend(ber_long(0x04, b"long form"));
+        let mut body = ber_long(0x02, &[1]);
+        body.extend(ber_long(0x78, &op));
+        ber_long(0x30, &body)
+    };
+    assert_eq!(answer(0)[..6], [0x30, 0x84, 0x00, 0x00, 0x00, 0x29]);
+    let fake = Fake::start(move |c| {
+        c.exact(31);
+        c.send(answer(0));
+        Next::Relay(backend)
+    });
+    let (r, lines) = observe(&fake.target(), &["--starttls", "ldap"]);
+    assert_eq!(r.code, 0, "{}", r.stdout);
+    let note = event(&lines, "pre_tls", Some("starttls"));
+    assert_eq!(note.get("upgraded"), Some(&J::Bool(true)));
+    assert_eq!(text(note, "reply"), "resultCode 0 (success): long form");
+    assert_eq!(observed_leaf(&lines), P256_SHA256);
+    // The same encoding of a refusal is read as the refusal it is, and one length octet (`81`) as well.
+    let fake = Fake::start(move |c| {
+        c.exact(31);
+        c.send(answer(52));
+        Next::Close
+    });
+    let (r, lines) = observe(&fake.target(), &["--starttls", "ldap"]);
+    let (kind, code, error) = outcome(&r, &lines);
+    assert_eq!((kind.as_str(), code), ("starttls_refused", 1), "{error}");
+    assert!(error.contains("resultCode 52 (unavailable)"), "{error}");
+    let fake = Fake::start(move |c| {
+        c.exact(31);
+        c.send(b"\x30\x81\x0e\x02\x01\x01\x78\x81\x08\x0a\x81\x01\x00\x04\x00\x04\x00");
+        Next::Relay(backend)
+    });
+    let (r, lines) = observe(&fake.target(), &["--starttls", "ldap"]);
+    assert_eq!(r.code, 0, "{}", r.stdout);
+    assert_eq!(observed_leaf(&lines), P256_SHA256);
+    // What is not a length this tool reads: the indefinite form (RFC 4511 section 5.1 excludes it), the value 8.1.3.5
+    // forbids, five length octets, and a long form inside the message that runs past its end. And a length that is
+    // one, in four octets, is still held to the size bound.
+    let cases: [(&'static [u8], &str); 5] = [
+        (b"\x30\x80\x02\x01\x01", "not an LDAP extended response"),
+        (b"\x30\xff\x02\x01\x01", "not an LDAP extended response"),
+        (
+            b"\x30\x85\x00\x00\x00\x00\x0c",
+            "not an LDAP extended response",
+        ),
+        (
+            b"\x30\x0c\x02\x01\x01\x78\x84\x00\x00\x00\x09\x0a\x01\x00",
+            "not an LDAP extended response",
+        ),
+        (b"\x30\x84\x00\x00\x10\x01", "longer than 4096 octets"),
+    ];
+    for (script, want) in cases {
+        let fake = scripted(script);
+        let (r, lines) = observe(&fake.target(), &["--starttls", "ldap"]);
+        let (kind, code, error) = outcome(&r, &lines);
+        assert_eq!(
+            (kind.as_str(), code),
+            ("protocol_error", 1),
+            "{script:?}: {error}"
+        );
+        assert!(error.contains(want), "{script:?}: {error}");
+    }
+}
+
+/// The list of capabilities in the report is cut at 64. Whether the server offers STARTTLS is not decided from that
+/// list: a server that names it as its seventieth capability offers it.
+#[test]
+fn an_imap_server_with_more_capabilities_than_the_report_keeps_still_offers_starttls() {
+    let tls = Listener::p256(&[]);
+    let backend = tls.addr;
+    let many: String = (1..70).map(|i| format!("X-CAP{i} ")).collect();
+    // In the greeting.
+    let caps = many.clone();
+    let fake = Fake::start(move |c| {
+        c.send(format!(
+            "* OK [CAPABILITY IMAP4rev2 {caps}STARTTLS] ready\r\n"
+        ));
+        c.line();
+        c.send("t2 OK go\r\n");
+        Next::Relay(backend)
+    });
+    let (r, lines) = observe(&fake.target(), &["--starttls", "imap"]);
+    assert_eq!(r.code, 0, "{}", r.stdout);
+    assert_eq!(fake.log(), ["t2 STARTTLS"]);
+    let shown = strings(event(&lines, "pre_tls", Some("starttls")), "capabilities");
+    assert_eq!(shown.len(), pretls::MAX_CAPABILITIES);
+    assert!(!shown.iter().any(|c| c == "STARTTLS"), "the report is cut");
+    assert_eq!(observed_leaf(&lines), P256_SHA256);
+    // In the answer to CAPABILITY.
+    let caps = many.clone();
+    let fake = Fake::start(move |c| {
+        c.send("* OK ready\r\n");
+        c.line();
+        c.send(format!(
+            "* CAPABILITY IMAP4rev2 {caps}starttls\r\nt1 OK done\r\n"
+        ));
+        c.line();
+        c.send("t2 OK go\r\n");
+        Next::Relay(backend)
+    });
+    let (r, lines) = observe(&fake.target(), &["--starttls", "imap"]);
+    assert_eq!(r.code, 0, "{}", r.stdout);
+    assert_eq!(fake.log(), ["t1 CAPABILITY", "t2 STARTTLS"]);
+    assert_eq!(observed_leaf(&lines), P256_SHA256);
+    // And a server with as many capabilities and no STARTTLS among them is still refused, and sent nothing more.
+    let fake = Fake::start(move |c| {
+        c.send(format!(
+            "* OK [CAPABILITY IMAP4rev2 {many}AUTH=PLAIN] ready\r\n"
+        ));
+        Next::Close
+    });
+    let (r, lines) = observe(&fake.target(), &["--starttls", "imap"]);
+    let (kind, code, _) = outcome(&r, &lines);
+    assert_eq!((kind.as_str(), code), ("starttls_refused", 1));
+    assert!(fake.log().is_empty(), "{:?}", fake.log());
+}
+
+/// RFC 5321 section 4.1.1.1: the argument of EHLO is a domain or an address literal, and sections 4.1.2 and 4.1.3
+/// give the literal its brackets and, for IPv6, its tag. An address given with `--starttls-name` is sent as one.
+#[test]
+fn an_address_as_starttls_name_is_sent_as_an_address_literal() {
+    let tls = Listener::p256(&[]);
+    for (p, name, want) in [
+        (Protocol::Smtp, "192.0.2.4", "EHLO [192.0.2.4]"),
+        (Protocol::Smtp, "2001:db8::4", "EHLO [IPv6:2001:db8::4]"),
+        (Protocol::Lmtp, "192.0.2.4", "LHLO [192.0.2.4]"),
+        (
+            Protocol::Smtp,
+            "client.example.test",
+            "EHLO client.example.test",
+        ),
+    ] {
+        let fake = front(p, Mode::Good, tls.addr);
+        let (r, _) = observe(
+            &fake.target(),
+            &["--starttls", p.word(), "--starttls-name", name],
+        );
+        assert_eq!(r.code, 0, "{name}: {}", r.stdout);
+        assert_eq!(fake.log(), [want, "STARTTLS"], "{name}");
+    }
+    use std::net::IpAddr;
+    use tlskit_cli::starttls::helo_name;
+    let local: IpAddr = "198.51.100.23".parse().unwrap();
+    assert_eq!(
+        helo_name(Some("192.0.2.4"), Some(local), false),
+        "[192.0.2.4]"
+    );
+    assert_eq!(
+        helo_name(Some("mx.example"), Some(local), true),
+        "mx.example"
+    );
+}
+
+/// Through a proxy the local address of the socket is this machine's address as the proxy sees it: the thing the
+/// user of a proxy keeps from the target. EHLO goes to the target, in the clear, so it must not carry it.
+#[test]
+fn ehlo_through_a_proxy_does_not_tell_the_target_this_machines_address() {
+    use std::net::IpAddr;
+    use tlskit_cli::starttls::{TUNNELLED_NAME, helo_name};
+    assert_eq!(TUNNELLED_NAME, "[127.0.0.1]");
+    for local in ["198.51.100.23", "2001:db8::23"] {
+        let ip: IpAddr = local.parse().unwrap();
+        let said = helo_name(None, Some(ip), true);
+        assert_eq!(said, TUNNELLED_NAME);
+        assert!(!said.contains(local), "{said}");
+        // Without a proxy the server sees the address anyway, and it is the literal RFC 5321 asks for.
+        assert!(helo_name(None, Some(ip), false).contains(local));
+    }
+    assert_eq!(helo_name(None, None, false), TUNNELLED_NAME);
+    // A name the user gave is what the user chose to say, with or without a proxy.
+    assert_eq!(
+        helo_name(Some("probe.example"), None, true),
+        "probe.example"
+    );
+
+    // The whole way: tool -> proxy -> SMTP server. The proxy listens on the IPv6 loopback address where there is one,
+    // so that the local address of the tool's socket (`::1`) is not the address the fixed literal names.
+    let tls = Listener::p256(&[]);
+    for bind in ["[::1]:0", "127.0.0.1:0"] {
+        let Ok(l) = TcpListener::bind(bind) else {
+            eprintln!("{bind} cannot be bound here: that half is covered by `helo_name` above");
+            continue;
+        };
+        let smtp = front(Protocol::Smtp, Mode::Good, tls.addr);
+        let to = smtp.addr;
+        let proxy = Fake::start_on(l, move |c| {
+            while !c.line().is_empty() {}
+            c.send(OK_200);
+            Next::Relay(to)
+        });
+        let (r, lines) = observe(
+            "mail.invalid:25",
+            &[
+                "--proxy",
+                &format!("http://{}", proxy.target()),
+                "--starttls",
+                "smtp",
+            ],
+        );
+        assert_eq!(r.code, 0, "{bind}: {}", r.stdout);
+        assert_eq!(smtp.log(), ["EHLO [127.0.0.1]", "STARTTLS"], "{bind}");
+        assert_eq!(observed_leaf(&lines), P256_SHA256);
+    }
+}
+
+/// A reader that hands out as much as it is asked for and counts it.
+struct Endless {
+    given: usize,
+    limit: usize,
+}
+
+impl Read for Endless {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = buf.len().min(self.limit - self.given);
+        buf[..n].fill(b'a');
+        self.given += n;
+        Ok(n)
+    }
+}
+
+/// The credentials file is read with a bound, not after asking for its size: a pipe or a device reports 0 and then
+/// gives as much as is read from it.
+#[test]
+fn the_credentials_file_is_read_with_a_bound_whatever_it_is() {
+    let mut source = Endless {
+        given: 0,
+        limit: 1 << 20,
+    };
+    let e = proxy::read_credentials(&mut source, "pipe").unwrap_err();
+    assert_eq!(
+        e,
+        "--proxy-auth-file pipe: larger than 4096 octets: not a credentials file"
+    );
+    assert_eq!(
+        source.given as u64,
+        proxy::MAX_CREDENTIALS_FILE + 1,
+        "one octet past the bound is enough to know"
+    );
+    // Exactly the bound is still read.
+    let mut exact = b"u:".to_vec();
+    exact.resize(4096, b'p');
+    assert!(proxy::read_credentials(&exact[..], "f").is_ok());
+    exact.push(b'p');
+    assert!(proxy::read_credentials(&exact[..], "f").is_err());
+    assert_eq!(
+        proxy::read_credentials(&b"\xff\xfeu\x00"[..], "f").unwrap_err(),
+        "--proxy-auth-file f: not UTF-8"
+    );
+}
+
+/// The credentials leave this machine in the clear. That is said before the first connection, once, by every command
+/// that takes the flag, whatever the proxy then answers; and the `pre_tls` event of a refused run says whether they
+/// had gone out by then.
+#[test]
+fn credentials_in_the_clear_are_warned_of_before_they_are_sent_and_reported_when_the_proxy_refuses()
+{
+    let nowhere: SocketAddr = "127.0.0.1:9".parse().unwrap();
+    let auth = temp_file("warn-auth", b"user:SECRETWORD\n");
+    let pin = format!("sha256:{}", "00".repeat(32));
+    let refusing = || http_proxy(Answer::Only(b"HTTP/1.1 403 Forbidden\r\n\r\n"), nowhere);
+    let commands: Vec<(Vec<&str>, i32)> = vec![
+        (vec!["cert", "a.invalid:443"], 4),
+        (vec!["connect", "a.invalid:443", "--pin", &pin], 4),
+        (vec!["probe", "a.invalid:443"], 4),
+        (
+            vec!["expiry", "a.invalid:443", "b.invalid:443", "c.invalid:443"],
+            7,
+        ),
+        (
+            vec!["diff", "a.invalid:443", "b.invalid:443", "c.invalid:443"],
+            7,
+        ),
+    ];
+    for (command, code) in &commands {
+        for json in [false, true] {
+            let proxy = refusing();
+            let url = format!("http://{}", proxy.target());
+            let mut args = command.clone();
+            args.extend([
+                "--proxy",
+                &url,
+                "--proxy-auth-file",
+                &auth,
+                "--timeout",
+                HANG_SECS,
+            ]);
+            if json {
+                args.push("--json");
+            } else {
+                // The warning is not part of the report: --quiet does not drop it.
+                args.push("--quiet");
+            }
+            let r = run(&args, None);
+            assert_eq!(r.code, *code, "{args:?}: {}{}", r.stdout, r.stderr);
+            let want = format!(
+                "WARNING: --proxy-auth-file: the user and the password are sent to the proxy {url} in the clear, in the CONNECT request (HTTP Basic)"
+            );
+            assert_eq!(
+                r.stderr.lines().filter(|l| *l == want).count(),
+                1,
+                "{args:?}: once for the run, however many targets:\n{}",
+                r.stderr
+            );
+            assert!(
+                !r.stdout.contains("SECRETWORD") && !r.stderr.contains("SECRETWORD"),
+                "{args:?}"
+            );
+            if json {
+                let lines = json_lines(&r.stdout);
+                let warnings: Vec<&J> = events_named(&lines, "warning");
+                assert_eq!(warnings.len(), 1, "{args:?}: {}", r.stdout);
+                assert!(text(warnings[0], "message").contains("in the clear"));
+                assert_eq!(
+                    lines[0].get("event").and_then(J::str),
+                    Some("warning"),
+                    "{args:?}: before anything else"
+                );
+            }
+        }
+    }
+    // No credentials, no warning.
+    let proxy = refusing();
+    let r = run(
+        &[
+            "cert",
+            "a.invalid:443",
+            "--proxy",
+            &format!("http://{}", proxy.target()),
+            "--timeout",
+            HANG_SECS,
+        ],
+        None,
+    );
+    assert_eq!(r.code, 4);
+    assert!(!r.stderr.contains("WARNING"), "{}", r.stderr);
+
+    // Refused after the request: the Basic credentials were in it, and the event says so.
+    let proxy = refusing();
+    let (r, lines) = observe(
+        "a.invalid:443",
+        &[
+            "--proxy",
+            &format!("http://{}", proxy.target()),
+            "--proxy-auth-file",
+            &auth,
+        ],
+    );
+    assert_eq!(r.code, 4, "{}", r.stdout);
+    let note = event(&lines, "pre_tls", Some("proxy"));
+    assert_eq!(note.get("opened"), Some(&J::Bool(false)));
+    assert_eq!(text(note, "auth"), "basic");
+    assert_eq!(note.get("credentials_sent"), Some(&J::Bool(true)));
+    assert_eq!(note.get("reply"), Some(&J::Null));
+    // SOCKS5: the warning says "if it asks", and a proxy that refuses every method was sent none.
+    let proxy = socks_proxy(Socks::NoMethod, nowhere);
+    let url = format!("socks5h://{}", proxy.target());
+    let (r, lines) = observe(
+        "a.invalid:443",
+        &["--proxy", &url, "--proxy-auth-file", &auth],
+    );
+    assert_eq!(r.code, 4, "{}", r.stdout);
+    assert!(
+        r.stderr.contains(&format!(
+            "WARNING: --proxy-auth-file: the user and the password are sent to the proxy {url} in the clear if it asks for them (SOCKS5 username/password)"
+        )),
+        "{}",
+        r.stderr
+    );
+    let note = event(&lines, "pre_tls", Some("proxy"));
+    assert_eq!(note.get("opened"), Some(&J::Bool(false)));
+    assert_eq!(text(note, "auth"), "none");
+    assert_eq!(note.get("credentials_sent"), Some(&J::Bool(false)));
+    // One that takes them and refuses them had them.
+    let proxy = socks_proxy(Socks::BadPassword, nowhere);
+    let (r, lines) = observe(
+        "a.invalid:443",
+        &[
+            "--proxy",
+            &format!("socks5h://{}", proxy.target()),
+            "--proxy-auth-file",
+            &auth,
+        ],
+    );
+    assert_eq!(r.code, 4, "{}", r.stdout);
+    let note = event(&lines, "pre_tls", Some("proxy"));
+    assert_eq!(text(note, "auth"), "username-password");
+    assert_eq!(note.get("credentials_sent"), Some(&J::Bool(true)));
+
+    // A SOCKS5 proxy that selects "no authentication" (RFC 1928 section 3) is not sent the credentials, and the report
+    // does not say it was: `auth` is the method the proxy selected, not the one that was configured.
+    let tls = Listener::p256(&[]);
+    let target = format!("name.invalid:{}", tls.addr.port());
+    let proxy = socks_proxy(Socks::Open, tls.addr);
+    let url = format!("socks5h://{}", proxy.target());
+    let (r, lines) = observe(&target, &["--proxy", &url, "--proxy-auth-file", &auth]);
+    assert_eq!(r.code, 0, "{}", r.stdout);
+    assert_eq!(proxy.log()[..3], ["0502", "0002", "05010003"]);
+    let note = event(&lines, "pre_tls", Some("proxy"));
+    assert_eq!(note.get("opened"), Some(&J::Bool(true)));
+    assert_eq!(text(note, "auth"), "none");
+    assert_eq!(note.get("credentials_sent"), Some(&J::Bool(false)));
+    let r = run(
+        &[
+            "cert",
+            &target,
+            "--proxy",
+            &url,
+            "--proxy-auth-file",
+            &auth,
+            "--timeout",
+            HANG_SECS,
+        ],
+        None,
+    );
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let line = r
+        .stdout
+        .lines()
+        .find(|l| l.starts_with("  proxy "))
+        .expect("the proxy line");
+    assert!(!line.contains("credentials were sent"), "{line}");
+    assert!(
+        line.ends_with(
+            "(SOCKS5 reply 0, succeeded; the proxy asked for no authentication: the credentials of --proxy-auth-file were NOT sent)"
+        ),
+        "{line}"
+    );
+    // One that asks for them gets them, and the report says that they went out.
+    let proxy = socks_proxy(Socks::Password, tls.addr);
+    let url = format!("socks5h://{}", proxy.target());
+    let (r, lines) = observe(&target, &["--proxy", &url, "--proxy-auth-file", &auth]);
+    assert_eq!(r.code, 0, "{}", r.stdout);
+    let note = event(&lines, "pre_tls", Some("proxy"));
+    assert_eq!(note.get("opened"), Some(&J::Bool(true)));
+    assert_eq!(text(note, "auth"), "username-password");
+    assert_eq!(note.get("credentials_sent"), Some(&J::Bool(true)));
+    let _ = std::fs::remove_file(auth);
+}
+
+/// RFC 9110 section 15.2: a client MUST be able to parse one or more interim answers before the final one. The tool
+/// takes as many as the reference says, `proxy::MAX_INTERIM`, and then the final answer; one more is not waited out.
+#[test]
+fn as_many_interim_answers_as_documented_are_taken_before_the_final_one() {
+    assert_eq!(proxy::MAX_INTERIM, 4);
+    let tls = Listener::p256(&[]);
+    let target = format!("name.invalid:{}", tls.addr.port());
+    let interim = "HTTP/1.1 100 Continue\r\nX: y\r\n\r\n";
+    let answer = |n: usize| -> &'static str {
+        let mut s = interim.repeat(n);
+        s.push_str("HTTP/1.1 200 OK\r\n\r\n");
+        s.leak()
+    };
+    for n in 0..=proxy::MAX_INTERIM {
+        let p = http_proxy(Answer::Tunnel(answer(n)), tls.addr);
+        let (r, lines) = observe(&target, &["--proxy", &format!("http://{}", p.target())]);
+        assert_eq!(r.code, 0, "{n} interim answers: {}", r.stdout);
+        assert_eq!(observed_leaf(&lines), P256_SHA256, "{n}");
+    }
+    let p = http_proxy(Answer::Tunnel(answer(proxy::MAX_INTERIM + 1)), tls.addr);
+    let (r, lines) = observe(&target, &["--proxy", &format!("http://{}", p.target())]);
+    let (kind, code, error) = outcome(&r, &lines);
+    assert_eq!((kind.as_str(), code), ("protocol_error", 1), "{error}");
+    assert!(
+        error.contains("interim answers and no final one (more than 4 of them)"),
+        "{error}"
+    );
+    assert!(
+        !lines
+            .iter()
+            .any(|l| l.get("event").and_then(J::str) == Some("observation")),
+        "no handshake through a tunnel that was not opened"
+    );
 }

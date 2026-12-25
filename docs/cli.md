@@ -27,7 +27,8 @@ per line and nothing else.
 ## Common tasks
 
 Each task is one command. Nothing is piped in, nothing is prompted for, and the answer is on stdout. `cert`, `expiry`,
-`diff` and `probe` only look: they trust nothing, and say so.
+`diff` and `probe` only look: they trust nothing, and each says so in a line of its own (`NOT TRUSTED: ...` on stderr for
+`expiry` and `diff` and at the head of the report for `cert`; `no certificate is validated` on stderr for `probe`).
 
 ```text
 # Show a server's certificate: the chain, what was negotiated, the handshake detail
@@ -58,7 +59,7 @@ tlskit diff a.example:443 b.example:443
 tlskit diff www.example:443 --all-addresses
 
 # Notice a change: save what a server presents, compare later
-tlskit cert www.example:443 --json > saved.json
+tlskit cert www.example:443 --save saved.json --quiet
 tlskit diff --against saved.json www.example:443 --quiet
 
 # A root file: what is in it, and does every entry load
@@ -73,7 +74,9 @@ the server to it.
 
 These compose. `--starttls`, `--proxy`, `--address`, `--ipv4`, `--ipv6`, `--sni` and `--timeout` are the same flags on every
 command that connects over TCP (`connect`, `cert`, `expiry`, `diff`, `probe`); `--show` and `--save-chain` are on `cert` and
-`connect`; `--json` is on every command, and `--quiet` on every command that prints a report. So a mail server behind a proxy is
+`connect`, `--save` on `cert HOST:PORT`; `--json` is on every command. `--quiet` is on `connect`, `cert`, `expiry`, `diff`, `probe`, `roots`, `listen` and the two `dtls` commands: the ones with a
+report or a table to leave out (`suites`, `groups`, `sigalgs`, `versions` and `inspect` print nothing but their answer and
+do not take it). So a mail server behind a proxy is
 `tlskit cert mail.example.org:25 --proxy http://proxy.example:3128 --starttls smtp`, and its expiry, its comparison with a
 second server and its saved chain are the same line with another first word.
 
@@ -91,12 +94,14 @@ second server and its saved chain are the same line with another first word.
 With `--json` the last line is `{"event":"result","outcome":...,"exit_code":N,...}`; `outcome` is one of `ok`,
 `alert_received`, `protocol_error`, `closed_during_handshake`, `usage`, `trust_failure`, `io_error`, `timeout`,
 `truncated_close`, and from the commands below `signature_failed`, `output_failed`, `expiring`, `unchecked`, `different`,
-`baseline_unreadable`, `no_handshake_succeeded` (`probe`) and the `roots_*` words of `roots`; with `--starttls` and `--proxy`
+`baseline_unreadable`, `not_a_certificate` (`cert FILE`), `no_handshake_succeeded` (`probe`) and the `roots_*` words of `roots`; with `--starttls` and `--proxy`
 also `starttls_refused` (exit 1) and `proxy_refused` (exit 4). `listen`, `dtls listen` and `inspect` say `error` for a
 failure that has no word of its own. **The result line of every command starts with the same five members**, `event`,
 `outcome`, `exit_code`, `error` and `alert` (the last two `null` when there is none), also for a usage error; what follows
 them is the command's own. A command that reports several targets (`expiry`, `diff`) puts a target's failure in the
-target's own line, as `error` and `error_kind` (the `outcome` word that `cert` would have ended with).
+target's own line, as `error` and `error_kind` (the `outcome` word that `cert` would have ended with; `expiry` adds
+`unreadable_certificate` for a chain it was given and could not read the dates of). Such a line has the same address
+members as every other, `peer`, `address`, `port` and `address_source`, and they are `null` when no connection was made.
 
 | Code | `cert HOST:PORT` | `expiry` | `diff` | `roots` | `suites`, `groups`, `sigalgs`, `versions` |
 |---|---|---|---|---|---|
@@ -127,7 +132,8 @@ tlskit probe example.org:443 --ipv4
   yet, for the certificate it would give `example.org`. The value is an IP address, never a name (`1.2.3.4`, `1.2.3.4:443`,
   `::1`, `[::1]:443`); without a port it takes the target's. `--sni` still overrides the name.
 * `--ipv4` and `--ipv6` use only the addresses of that family. They exclude each other, and an address or a target literal of
-  the other family is a usage error.
+  the other family is a usage error, found with the other flags before any connection is made (in `expiry` and `diff` too:
+  one such target among many ends the run with exit 2, not with an unchecked row).
 * Without `--address` the name's addresses are tried in the resolver's order (at most 8) until one accepts the connection or
   `--timeout` has passed. `dtls connect` uses the first: UDP has no connection to try.
 
@@ -157,7 +163,8 @@ Everything after the handshake is as without them: the report and the JSON of `c
 prints the same values, `--save-chain` writes the same file, `--pin` decides as before. `cert` and `connect` print what the
 step learned (the `starttls` and `proxy` lines, the `pre_tls` events); `expiry` and `diff` print no such line, and a refusal
 there is the target's `unchecked` row with `error_kind` `starttls_refused` or `proxy_refused`. `--roots` beside them is
-refused as everywhere (exit 2, nothing connected).
+refused as everywhere (exit 2, nothing connected). The one thing every one of the five says, once per run and before the
+first connection, is the warning that the credentials of `--proxy-auth-file` leave this machine in the clear (below).
 
 ### `--starttls PROTOCOL`
 
@@ -178,9 +185,13 @@ refused as everywhere (exit 2, nothing connected).
   instead. Where the protocol advertises the upgrade the command is not even sent. Nothing but the exchange above ever goes
   out in the clear: no data, no authentication, no fallback.
 * `--starttls-name NAME` is the name inside the exchange, for the protocols that have one. For `smtp` and `lmtp` it is this
-  client's name in `EHLO`; the default is the local address as a literal (`[192.0.2.4]`, `[IPv6:2001:db8::4]`). For `xmpp`
-  and `xmpp-server` it is the server's domain in `to=`; the default is the host of the target. It is not the TLS name:
-  `server_name` is still the target's host, or `--sni`. The value must be a host name or an IP address.
+  client's name in `EHLO`; the default is the local address as a literal (`[192.0.2.4]`, `[IPv6:2001:db8::4]`), which the
+  server sees anyway. **Through `--proxy` the default is the fixed literal `[127.0.0.1]`**: the local address is then
+  this machine's address as the proxy sees it, the very thing a proxy keeps from the target, and `EHLO` would hand it
+  over in the clear. For `xmpp` and `xmpp-server` it is the server's domain in `to=`; the default is the host of the
+  target. It is not the TLS name: `server_name` is still the target's host, or `--sni`. The value must be a host name or
+  an IP address; an address is sent in `EHLO` as the literal the protocol asks for (`--starttls-name 192.0.2.4` sends
+  `EHLO [192.0.2.4]`).
 * **What the server said is shown, and is not evidence.** The report has a line with the greeting, what the server offers
   and its go-ahead, and `--json` has a `pre_tls` event with `step`, `protocol`, `upgraded`, `greeting`, `capabilities`,
   `reply` and `"trusted":false`. All of it was sent in the clear by a server that had proven nothing; it is cut to 200
@@ -193,7 +204,9 @@ refused as everywhere (exit 2, nothing connected).
 * The reply bounds: a line of at most 4096 octets, a reply or list of at most 128 lines, an exchange of at most 65536
   octets, an LDAP message of at most 4096 and a MySQL first packet of at most 1024. More is exit 1, `protocol_error`, and
   what was read is not echoed. An IMAP or ManageSieve literal (`{12}`) in these replies is refused: the tool does not read
-  literals.
+  literals. The capabilities kept for the report are the first 64; whether the upgrade is offered is decided from all of
+  them. The lengths of an LDAP answer are read in the short form and in the long form with one to four length octets,
+  also where a server uses more octets than the value needs; the indefinite form is refused.
 
 ### `--proxy URL`
 
@@ -209,14 +222,23 @@ refused as everywhere (exit 2, nothing connected).
 * `--proxy-auth-file PATH` gives credentials: a file with one line `USER:PASSWORD` (the first colon separates; only the line
   ending is removed). For `http://` they go in `Proxy-Authorization` with the Basic scheme, in the CONNECT request itself.
   For SOCKS5 they go in the username/password method (1 to 255 octets each), which is offered beside "no authentication"
-  and used only if the proxy chooses it. Both send them **in the clear to the proxy**, and the report says so. They are never taken from the command line or from the URL (`http://user:pw@host` is a
-  usage error), and they appear in no message.
+  and used only if the proxy chooses it. Both send them **in the clear to the proxy**. Every command says so before it
+  connects, once per run, whatever `--quiet` says and whatever the proxy then answers: `WARNING: --proxy-auth-file: the
+  user and the password are sent to the proxy URL in the clear ...` on stderr, and a `warning` event with `--json`. The
+  report then says what happened: `credentials were sent to the proxy in the clear`, or, for a SOCKS5 proxy that chose
+  "no authentication", that they were **not** sent. They are never taken from the command line or from the URL
+  (`http://user:pw@host` is a usage error), and they appear in no message. The file is read once per run and at most
+  4096 octets of it, whatever kind of file it is.
 * `--proxy-header 'NAME: VALUE'` adds one field to the CONNECT request (`http://` only). It is not for credentials.
 * The report has a line `proxy   tunnel through URL to HOST:PORT (the proxy's answer)`, and `--json` a `pre_tls` event with
-  `step`, `scheme`, `proxy`, `target`, `auth` (`none`, `basic` or `username-password`) and `reply`.
+  `step`, `scheme`, `proxy`, `target`, `opened` (whether the tunnel is open), `auth` (`none`, `basic` or
+  `username-password`: the method that was used, which for SOCKS5 is the one the proxy selected), `credentials_sent`
+  (whether the user and the password left this machine) and `reply` (`null` when the tunnel was not opened). The event is
+  written for a refused tunnel too, so a reader of the JSON knows whether credentials had gone out by then.
 * A proxy that refuses is exit 4, `proxy_refused`, with its status line or its SOCKS reply in words (the server was not
   reached); `407` says to give `--proxy-auth-file`. An answer that is not the protocol is exit 1, `protocol_error`. The
-  bounds of the previous section hold: at most 128 header lines, four interim (`1xx`) answers, 4096 octets a line.
+  bounds of the previous section hold: at most 128 header lines, four interim (`1xx`) answers before the final one, 4096
+  octets a line.
 * `diff --all-addresses` refuses `--proxy` (exit 2): the addresses are found by this machine's resolver, and through a proxy
   the connection goes to the proxy. Name the addresses as targets instead and send the name with `--sni`:
   `tlskit diff 192.0.2.1:443 192.0.2.2:443 --sni www.example --proxy http://proxy.example:3128`.
@@ -230,6 +252,7 @@ tlskit cert example.org:443
 tlskit cert example.org:443 --json
 tlskit cert example.org:443 --save-chain chain.pem
 tlskit cert example.org:443 --save-chain - > chain.pem
+tlskit cert example.org:443 --save saved.json
 ```
 
 One handshake, then `close_notify`. **No application data is sent and none is read**: the command has no flag that sends
@@ -260,6 +283,14 @@ TLS 1.0 and 1.1 engine does not read a `CertificateStatus` message. `--ticket-wa
 wait) is how long the command reads after a TLS 1.3 handshake for the session tickets the server sends then; the wait ends
 40 ms after the first ticket, or when the server closes. It is skipped when nothing would show the tickets (`--quiet`, or a
 `--show` without a ticket field).
+
+**`--save PATH` writes the observation**: the `observation` object of `--json`, alone, on one line, which is what
+`tlskit diff --against PATH` reads. The file is written by the tool itself, as UTF-8, when the server was observed and
+everything else that was asked for was printed; a run that fails writes no file, so nothing that looks like a baseline is
+left behind. It goes beside the report, `--json`, `--show` and `--quiet` alike, and the result line says `saved`. This is
+the way to keep a baseline: a shell redirect of `--json` works where the shell leaves the text alone, and Windows
+PowerShell 5.1 does not (it writes UTF-16, which `--against` refuses by name). `--save -` is a usage error: stdout is
+`--json`'s.
 
 **A file or a server?** The form of the argument decides, and the file system is not asked: `-` is standard input; an argument
 that reads as `HOST:PORT` (a host of letters, digits, `-`, `.` and `_`, or a bracketed IPv6 address, and a port from 1 to 65535)
@@ -401,9 +432,15 @@ c.example:443     unchecked      cannot connect to 192.0.2.11:443: ...
 ```
 
 Each target is observed with one handshake, as `cert HOST:PORT` does it (no application data, **nothing trusted or
-validated**), but without the two questions `cert` adds: the staple and the timestamps are asked for only with `--ocsp` and
-`--sct`. The dates are read as they stand in the certificates and compared with this machine's clock; this is arithmetic
-for a reminder, not certificate validation.
+validated**), but without the two questions `cert` adds: the staple and the timestamps are not asked for, and `expiry` has
+no `--ocsp` and no `--sct`, because it would show nothing of the answer. The dates are read as they stand in the
+certificates and compared with this machine's clock; this is arithmetic for a reminder, not certificate validation.
+**`ok` is a statement about dates**: a self-signed chain, a chain for another name and the chain of whoever intercepts the
+connection are all `ok` when their dates are far off. Every run says so on stderr, above the table:
+
+```text
+NOT TRUSTED: the dates are read as the servers present them. No chain was validated, no name was checked and nothing was pinned; `ok` means not expiring within the window, not that the certificate is the right one.
+```
 
 * `--within DURATION`: a whole number and a unit, `s`, `m`, `h`, `d` or `w` (`90s`, `30m`, `12h`, `30d`, `4w`); default `30d`,
   at most 100 years. A certificate whose `notAfter` is within the window counts as `expiring`; exactly the window away is within.
@@ -413,11 +450,16 @@ for a reminder, not certificate validation.
 * `unchecked` is a target that could not be checked, with the reason in its row: it could not be reached, the handshake
   failed, or a certificate of the chain could not be read (a chain with an unreadable certificate is not called good).
 * Targets are arguments, and lines of `--targets-file PATH` (blank lines and `#` lines skipped, `-` is stdin; at most 1 MiB and
-  10,000 targets in all). Rows come out in the order given.
+  10,000 targets in all; UTF-8, a byte order mark at the start is skipped). Rows come out in the order given. Every target
+  is checked before the first connection: one that is not `HOST:PORT`, or not a name the handshake can carry, ends the run
+  with exit 2 and a message that names the target and its line (``target `x` (line 7 of hosts.txt): ...``), with control
+  characters of the line escaped.
 * `--concurrency N` targets are checked at once (default 8, at most 64); `--timeout SECONDS` (10) bounds each one.
 * `--address` and `--sni` are about one server and need exactly one target; `--ipv4` and `--ipv6` apply to all.
-* The table is on stdout, the summary line of a non-zero exit on stderr. `--json` writes one `expiry` object per target
-  (`target`, `status`, `peer`, `address`, `address_source`, `leaf`, `soonest`, `chain`, `error`, `error_kind`; each
+* The table is on stdout; the `NOT TRUSTED` line and the summary line of a non-zero exit are on stderr. `--quiet` prints
+  neither the table nor the `NOT TRUSTED` line: the exit code is the answer. `--json` writes one `expiry` object per target
+  (`target`, `status`, `peer`, `address`, `port`, `address_source` (the four `null` for a target that was never connected
+  to), `leaf`, `soonest`, `chain`, `error`, `error_kind`; each
   certificate has `index`, `subject`, `not_before`, `not_after`, `not_after_unix`, `days_left`, `status`) and a `result` with
   `targets`, `ok`, `expiring`, `unchecked`, `within_seconds` and `now_unix`.
 
@@ -492,7 +534,7 @@ each `observation` of `--json`, uncompared; `diff` does not wait for tickets). T
 ### `--against FILE`: a saved observation
 
 ```text
-tlskit cert www.example:443 --json > saved.json              # once: save what the server presents today
+tlskit cert www.example:443 --save saved.json --quiet        # once: save what the server presents today
 tlskit diff --against saved.json www.example:443 --quiet || notify "www.example changed: exit $?"
 tlskit diff --against chain.pem www.example:443 --all-addresses     # every node still serves the saved chain?
 ```
@@ -502,8 +544,8 @@ compared with it and with each other. **The saved format is what the tool alread
 
 | File | Written by | What it knows |
 |---|---|---|
-| a saved observation | `tlskit cert HOST:PORT --json` (the whole output: the `connected`, `observation` and `result` lines; the `observation` object is the one that is read, and it may stand alone or be reformatted over several lines) | the connection and the chain |
-| saved certificates | `tlskit cert FILE --json` (the `cert` object with `certificates`) | the chain only |
+| a saved observation | `tlskit cert HOST:PORT --save FILE` (the `observation` object alone); also the whole output of `tlskit cert HOST:PORT --json` (the `connected`, `observation` and `result` lines; the `observation` object is the one that is read, and it may be reformatted over several lines) | the connection and the chain |
+| saved certificates | `tlskit cert FILE --json` (the `cert` object with `certificates`; the `result` line after it is skipped) | the chain only |
 | a PEM chain | `--save-chain PATH`, or any file of `CERTIFICATE` blocks, leaf first | the chain only |
 | one DER certificate | | the chain only (a chain of one) |
 
@@ -517,7 +559,9 @@ with the same hello flags: a baseline saved with `--alpn h2` differs in `alpn` f
 The file is not trusted to be well formed: at most 4 MiB, JSON nested at most 32 deep, at most 64 certificates, exactly one
 `observation` (or `cert`) object, no object that names a member twice, no number that is not a whole number. A file that
 does not hold up is exit 1 (`baseline_unreadable`), a file that cannot be read is exit 4, and either ends the run before a
-name is resolved or a connection made. A `cert` run that failed wrote no `observation`, so its output is refused as a baseline.
+name is resolved or a connection made. A `cert` run that failed wrote no `observation`, so its output is refused as a
+baseline. A file in UTF-16 (what `> saved.json` leaves in Windows PowerShell 5.1) is refused with that reason and the way
+out, `--save`.
 
 ### Output and exit codes of `diff`
 
@@ -525,7 +569,7 @@ The table is on stdout; the statement that nothing was trusted and the summary l
 `--quiet` prints nothing but warnings and that summary line: the exit code is the answer. `--json` writes, in order: `resolved`
 (`name`, `addresses`; with `--all-addresses`), `baseline` (`target`, `source`, `format` `observation`/`certificates`/`pem`/`der`,
 `certificates`, `fields`), then per target an `observation` (the object `cert HOST:PORT --json` writes, with `target` added) or
-an `unchecked` (`target`, `peer`, `address`, `port`, `address_source`, `error`, `error_kind`), then one `field` per field that
+an `unchecked` (`target`, `peer`, `address`, `port`, `address_source` (the four `null` when no connection was made), `error`, `error_kind`), then one `field` per field that
 differs (every compared field with `--all`: `field`, `differs`, `values`, each value with `value` (a string or `null`),
 `absent` and `targets`), then the `result` (`outcome` `ok`/`different`/`unchecked`, `targets`, `observed`, `unchecked`,
 `baseline`, `fields`, `differing`).
@@ -696,6 +740,14 @@ tlskit probe lab:4433 --json --concurrency 4 --legacy-tls
 One handshake attempt per candidate (version, suite, group, signature scheme, certificate status), each offering only that
 candidate; no certificate is validated. `--timeout` per attempt (5), `--concurrency` (1, at most 16).
 
+The table is on **stdout**, one heading per category and one line per candidate, so `tlskit probe h:443 > report.txt` and
+`| grep` work as they do for `cert`, `expiry` and `diff`. One line stays on stderr: the target, the address that was
+used, and that no certificate is validated. `--quiet` prints no table. `--json` writes `connected` (`peer`, `address`,
+`port`, `address_source`, `name`, `connect_ms`, `pre_tls`), a `pre_tls` event per step of `--proxy` and `--starttls`, one
+`probe` object per candidate (`category`, `name`, `version`, `outcome` `accepted`/`rejected`/`failed`/`timeout`, `detail`)
+and a `result` with the same four address members, `attempts` and `accepted` (the number of lines whose `outcome` is
+`accepted`).
+
 The output is bounded: one line per candidate. Against a server that speaks TLS 1.3 and 1.2 that is 47 attempts (2 versions;
 for TLS 1.3 3 suites, 9 groups with `secp521r1` and the five ffdhe groups, 9 signature schemes, 1 status; for TLS 1.2 6 suites,
 4 groups, 12 signature schemes, 1 status). `--legacy-tls` adds TLS 1.1 and 1.0 with their four AES-CBC-SHA suites and three groups
@@ -714,6 +766,11 @@ tlskit cert chain.pem                 # every certificate, fingerprints, the --p
 tlskit cert server.der --json
 tlskit cert chain.pem --show pin      # one value (see `--show` above)
 ```
+
+`cert FILE --json` writes one `cert` object (`certificates`, `chain_order`, `embedded_scts`) and then the `result` line of
+every command (`trust: "none"`, `certificates`); a file that cannot be read (exit 4, `io_error`), PEM text without a
+certificate (exit 1, `not_a_certificate`) and a usage error (exit 2) end with a `result` line alone. The message is on
+stderr in every case.
 
 ## Trust anchors: `roots`, `--roots`, `--system-roots`
 
@@ -748,7 +805,7 @@ run, and nothing is listed. The `outcome` of the result is the reason:
 | `outcome` | Exit | When |
 |---|---|---|
 | `roots_missing` | 4 | the path does not exist (also a link in a directory that leads nowhere) |
-| `roots_unreadable` | 4 | it exists and cannot be read, or is neither a file nor a directory |
+| `roots_unreadable` | 4 | it exists and cannot be read, or is neither a file nor a directory (also an entry of a directory: a pipe, a socket or a device is never opened) |
 | `roots_empty` | 1 | an empty file, a file of blank lines, a directory with no file in it |
 | `roots_not_a_certificate` | 1 | a PEM block that is not `CERTIFICATE` (a key, a CRL, `TRUSTED CERTIFICATE`), malformed PEM, octets that are not one X.509 certificate, any other file in a directory |
 | `roots_too_large` | 1 | a file over 16 MiB or 4096 PEM blocks, a directory over 4096 entries, a run over 8192 certificates or 64 MiB |
@@ -802,8 +859,10 @@ suites and groups. Externally provisioned PSKs are library-only.
   `--legacy-tls` on `probe` (try both). `expiry` and `diff` print no line for what `--starttls` or `--proxy` learned.
 * `diff` compares what one resolver answer and one handshake per address show: it does not ask every name server, does not
   repeat a handshake to find a node behind one address, and has no flag to leave single fields out (only `--chain-only`).
-* `expiry` reads this machine's clock and has no flag to evaluate at another time; `cert FILE --json` is still one object
-  without a `result` line (as before this change).
+* `expiry` reads this machine's clock and has no flag to evaluate at another time. Its status word for a chain whose dates
+  are fine is `ok`, beside the `NOT TRUSTED` line; another word is the owner's to choose.
+* `cert FILE` shows octets that are not PEM as one DER certificate that could not be read, and exits 0 (as before this
+  change); `not_a_certificate` is for PEM text without a `CERTIFICATE` block.
 * Interop evidence is the hand runs in `docs/notes/cli.md` against OpenSSL, Python `ssl`, Schannel and curl; the polish of
   this change (`--json` fields, `serve`, `help`, the bounds) was tested against the crate's own peers and scripted servers only.
 * A man page file is not generated: `tlskit help <command>` is the manual.

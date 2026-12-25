@@ -1319,12 +1319,48 @@ fn probe_checks_its_numbers_and_reports_each_heading_once() {
         "signature schemes (TLS 1.2)",
     ] {
         assert_eq!(
-            r.stderr.lines().filter(|l| l.trim_end() == heading).count(),
+            r.stdout.lines().filter(|l| l.trim_end() == heading).count(),
             1,
             "{heading}\n{}",
-            r.stderr
+            r.stdout
         );
+        // The table is the answer and goes to stdout only: `probe h:443 > report.txt` and `| grep` work.
+        assert!(!r.stderr.contains(heading), "{heading}\n{}", r.stderr);
     }
+    assert!(
+        r.stdout
+            .lines()
+            .any(|l| l.contains("TLS_AES_128_GCM_SHA256") && l.contains("accepted")),
+        "{}",
+        r.stdout
+    );
+    // What stays on stderr is the line that says where the answers came from and that nothing was validated.
+    assert_eq!(r.stderr.lines().count(), 1, "{}", r.stderr);
+    assert!(
+        r.stderr.starts_with("tlskit probe ") && r.stderr.contains("no certificate is validated"),
+        "{}",
+        r.stderr
+    );
+    // --quiet drops the table; the exit code is the answer.
+    let r = run(
+        &[
+            "probe",
+            &l.target(),
+            "--timeout",
+            HANG_SECS,
+            "--concurrency",
+            "4",
+            "--quiet",
+        ],
+        None,
+    );
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert!(
+        r.stdout.is_empty() && r.stderr.is_empty(),
+        "{}{}",
+        r.stdout,
+        r.stderr
+    );
 }
 
 #[test]
@@ -1570,10 +1606,10 @@ fn probe_waits_five_seconds_by_default_for_each_attempt() {
     });
     assert_eq!(r.code, 1, "{}", r.stderr);
     assert_eq!(
-        r.stderr.matches("no answer (timeout)").count(),
+        r.stdout.matches("no answer (timeout)").count(),
         2,
         "{}",
-        r.stderr
+        r.stdout
     );
     assert!(spent >= Duration::from_millis(4900), "{spent:?}");
     // The attempts are the connections that carried a ClientHello; the reachability check says nothing.

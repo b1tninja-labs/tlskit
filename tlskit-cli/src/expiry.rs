@@ -23,7 +23,7 @@ use crate::json::Json;
 use crate::names;
 use crate::observe::{observe, widened};
 use crate::out::{Out, exit};
-use crate::reach::{Reach, address_json, reach_flags};
+use crate::reach::{Reach, address_json_or_null, reach_flags};
 use crate::show::days_left;
 
 /// The default of `--within`: 30 days.
@@ -61,14 +61,36 @@ pub fn spec() -> Spec {
     ];
     flags.extend(reach_flags());
     flags.extend(crate::pretls::flags());
-    flags.extend(client_flags());
+    // The hello flags of `connect`, without the two that ask for something this command never shows (`--ocsp`,
+    // `--sct`), and with its own words for `--quiet`: there is no handshake report here to leave out.
+    flags.extend(
+        client_flags()
+            .into_iter()
+            .filter(|f| !matches!(f.name, "ocsp" | "sct"))
+            .map(|f| {
+                if f.name == "quiet" {
+                    Flag {
+                        help: QUIET_HELP,
+                        ..f
+                    }
+                } else {
+                    f
+                }
+            }),
+    );
     Spec {
         name: "expiry",
-        summary: "Say when the certificates of one or more servers expire: for each target the leaf's expiry and the first expiry in the chain it presents, as a table on stdout (or JSON lines).\nEach target is observed with one handshake; no application data is sent and NOTHING IS TRUSTED OR VALIDATED: the dates are read as they stand in the certificates.\n--address and --sni need exactly one target.",
+        summary: "Say when the certificates of one or more servers expire: for each target the leaf's expiry and the first expiry in the chain it presents, as a table on stdout (or JSON lines).\nEach target is observed with one handshake; no application data is sent and NOTHING IS TRUSTED OR VALIDATED: the dates are read as they stand in the certificates, and the status `ok` says only that nothing expires within the window.\n--address and --sni need exactly one target.",
         positionals: &["TARGET..."],
         flags,
     }
 }
+
+/// The help of `--quiet` on the commands whose report is a table (`expiry`, `diff`).
+pub const QUIET_HELP: &str = "no table and no NOT TRUSTED line: the exit code is the answer (warnings and the summary line of a non-zero exit are still printed)";
+
+/// The statement that goes with every run: the status `ok` is about dates, not about the server.
+pub const NOT_TRUSTED: &str = "NOT TRUSTED: the dates are read as the servers present them. No chain was validated, no name was checked and nothing was pinned; `ok` means not expiring within the window, not that the certificate is the right one.";
 
 /// Parses a duration: a whole number and one unit, `s`, `m`, `h`, `d` or `w`.
 ///
@@ -248,10 +270,7 @@ impl Row {
                 Json::str(self.status().map_or("unchecked", Status::word)),
             ),
         ];
-        match self.peer {
-            Some((peer, source)) => v.extend(address_json(peer, source)),
-            None => v.push(("peer", Json::Null)),
-        }
+        v.extend(address_json_or_null(self.peer));
         match &self.outcome {
             Ok(chain) => {
                 v.push(("leaf", chain.first().map_or(Json::Null, CertTimes::json)));
@@ -278,10 +297,15 @@ impl Row {
     }
 }
 
-/// The targets of `--targets-file`: one per line, blank lines and `#` lines skipped.
-fn read_targets_file(path: &str) -> Result<Vec<String>, String> {
+/// A target and where it was named: `None` for an argument, the line of `--targets-file` otherwise.
+type Named = (String, Option<usize>);
+
+/// The targets of `--targets-file` with their line numbers: one per line, blank lines and `#` lines skipped. A byte
+/// order mark at the start is not part of the first target (editors and shells on Windows write one).
+fn read_targets_file(path: &str) -> Result<Vec<Named>, String> {
     let mut raw = Vec::new();
-    let what = if path == "-" { "stdin" } else { path };
+    let shown = names::safe_text(path);
+    let what = if path == "-" { "stdin" } else { &shown };
     if path == "-" {
         std::io::stdin()
             .lock()
@@ -296,12 +320,23 @@ fn read_targets_file(path: &str) -> Result<Vec<String>, String> {
             "--targets-file {what}: more than {MAX_TARGETS_FILE} octets"
         ));
     }
-    let text = String::from_utf8(raw).map_err(|_| format!("--targets-file {what}: not UTF-8"))?;
+    let text = String::from_utf8(raw).map_err(|_| {
+        format!(
+            "--targets-file {what}: not UTF-8{}",
+            if path == "-" {
+                ""
+            } else {
+                " (a file a Windows shell wrote with `>` may be UTF-16: save it as UTF-8)"
+            }
+        )
+    })?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     Ok(text
         .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .map(str::to_owned)
+        .enumerate()
+        .map(|(i, l)| (l.trim(), i + 1))
+        .filter(|(l, _)| !l.is_empty() && !l.starts_with('#'))
+        .map(|(l, n)| (l.to_owned(), Some(n)))
         .collect())
 }
 
@@ -429,8 +464,9 @@ fn run_inner(args: &Args, out: &Out) -> Result<i32, Failure> {
         }
     };
     let timeout = Duration::from_secs(timeout_secs(args).map_err(Failure::usage)?);
-    let mut targets = args.positionals.clone();
-    if let Some(path) = args.value("targets-file") {
+    let mut targets: Vec<Named> = args.positionals.iter().map(|t| (t.clone(), None)).collect();
+    let file = args.value("targets-file");
+    if let Some(path) = file {
         targets.extend(read_targets_file(path).map_err(Failure::usage)?);
     }
     if targets.is_empty() {
@@ -452,13 +488,30 @@ fn run_inner(args: &Args, out: &Out) -> Result<i32, Failure> {
             )));
         }
     }
-    // Every target and every flag is checked before the first connection is made.
+    // Every target and every flag is checked before the first connection is made. The flags of `--proxy` and
+    // `--starttls` are read once (the credentials file is opened once), then applied to each target.
+    let plan = crate::pretls::Plan::from_args(args).map_err(Failure::usage)?;
     let mut jobs = Vec::with_capacity(targets.len());
-    for (index, target) in targets.into_iter().enumerate() {
-        let reach = Reach::from_args(args, &target).map_err(Failure::usage)?;
-        let settings =
-            widened(ClientSettings::from_args(args, &reach.target.host).map_err(Failure::usage)?);
-        settings.config().map_err(Failure::usage)?;
+    for (index, (target, line)) in targets.into_iter().enumerate() {
+        // A mistake in one of many targets is named: which target, and which line of the file. The text of a target
+        // from a file is not the user's own typing, so it is made safe for a terminal.
+        let at = |e: String| {
+            let place = match (line, file) {
+                (Some(n), Some("-")) => format!(" (line {n} of stdin)"),
+                (Some(n), Some(path)) => {
+                    format!(" (line {n} of {})", names::safe_text(path))
+                }
+                _ => String::new(),
+            };
+            Failure::usage(format!(
+                "target `{}`{place}: {}",
+                names::safe_text(&target),
+                names::safe_text(&e)
+            ))
+        };
+        let reach = Reach::from_plan(args, &target, &plan).map_err(at)?;
+        let settings = widened(ClientSettings::from_args(args, &reach.target.host).map_err(at)?);
+        settings.config().map_err(at)?;
         jobs.push(Job {
             index,
             target,
@@ -469,6 +522,11 @@ fn run_inner(args: &Args, out: &Out) -> Result<i32, Failure> {
     let now = i64::try_from(now_unix_ms() / 1000).unwrap_or(i64::MAX);
     let count = jobs.len();
     let workers = usize::try_from(workers).unwrap_or(1).min(count);
+    // Once for the run, before the first connection: every target gets the same flags.
+    if let Some(first) = jobs.first() {
+        crate::pretls::warn(out, &first.reach);
+    }
+    out.info(NOT_TRUSTED);
     let rows = run_all(jobs, workers, timeout, now, within);
 
     for r in &rows {

@@ -27,7 +27,7 @@ pub fn spec() -> Spec {
     flags.extend(crate::pretls::flags());
     Spec {
         name: "probe",
-        summary: "Report which protocol versions, cipher suites, groups and signature schemes a server accepts, by one handshake attempt per candidate.\nNo certificate is validated (probing asks what the server negotiates, not whether to trust it).\nExit codes: 0 if some handshake succeeded, 1 if none did, 4 if the server cannot be reached, 2 usage.",
+        summary: "Report which protocol versions, cipher suites, groups and signature schemes a server accepts, by one handshake attempt per candidate, as a table on stdout (or JSON lines).\nNo certificate is validated (probing asks what the server negotiates, not whether to trust it).\nExit codes: 0 if some handshake succeeded, 1 if none did, 4 if the server cannot be reached, 2 usage.",
         positionals: &["HOST:PORT"],
         flags,
     }
@@ -63,7 +63,7 @@ fn own_flags() -> Vec<Flag> {
         Flag {
             name: "quiet",
             value: None,
-            help: "no table (with --json the lines are still printed)",
+            help: "no table: the exit code is the answer (with --json the lines are still printed)",
         },
     ]
 }
@@ -296,8 +296,9 @@ pub fn run(args: &Args) -> i32 {
         out.event(&crate::common::result_json(Some(f), Vec::new()));
         f.code
     };
-    let (addr, source) = match reach.open(timeout) {
-        Ok(r) => (r.peer, r.source),
+    crate::pretls::warn(&out, &reach);
+    let (addr, source, connect_ms, pre_tls) = match reach.open(timeout) {
+        Ok(r) => (r.peer, r.source, r.connect_ms, r.pre_tls),
         Err(f) => {
             reach.notes.emit(&out);
             return io_failure(&f);
@@ -316,6 +317,11 @@ pub fn run(args: &Args) -> i32 {
     let mut connected = vec![("event", Json::str("connected"))];
     connected.extend(address_json(addr, source));
     connected.push(("name", Json::str(host.clone())));
+    connected.push(("connect_ms", Json::UInt(connect_ms as u64)));
+    connected.push((
+        "pre_tls",
+        Json::Arr(pre_tls.iter().map(|n| Json::str(*n)).collect()),
+    ));
     out.event(&Json::obj(connected));
     reach.notes.emit(&out);
     let workers = usize::try_from(conc).unwrap_or(1);
@@ -384,6 +390,14 @@ pub fn run(args: &Args) -> i32 {
     }
     all.extend(run_all(&way, &sni, stage2, timeout, workers));
 
+    // The table is what was asked for: it goes to stdout, as the tables of `expiry` and `diff` and the report of `cert`
+    // do. The line above it (the peer, the statement that nothing is validated) stays on stderr.
+    let table = |line: &str| {
+        if !out.json && !out.quiet {
+            use std::io::Write;
+            let _ = writeln!(std::io::stdout(), "{line}");
+        }
+    };
     let mut last = String::new();
     for (c, o) in &all {
         let heading = match c.category {
@@ -394,10 +408,10 @@ pub fn run(args: &Args) -> i32 {
             _ => format!("signature schemes ({})", vname(c.version)),
         };
         if heading != last {
-            out.info(&heading);
+            table(&heading);
             last = heading;
         }
-        out.info(&format!("  {:<50} {}", c.name, o.text()));
+        table(&format!("  {:<50} {}", c.name, o.text()));
         out.event(&Json::obj(vec![
             ("event", Json::str("probe")),
             ("category", Json::str(c.category)),
@@ -407,13 +421,14 @@ pub fn run(args: &Args) -> i32 {
             ("detail", Json::str(o.text())),
         ]));
     }
-    let accepted = all.iter().filter(|(_, o)| *o == Outcome::Accepted).count();
+    // By the word of each line: a stapled response is an accepted attempt.
+    let accepted = all.iter().filter(|(_, o)| o.word() == "accepted").count();
     let code = if ok_versions.is_empty() {
         exit::FAILURE
     } else {
         exit::OK
     };
-    out.event(&Json::obj(vec![
+    let mut result = vec![
         ("event", Json::str("result")),
         (
             "outcome",
@@ -433,11 +448,11 @@ pub fn run(args: &Args) -> i32 {
             },
         ),
         ("alert", Json::Null),
-        ("peer", Json::str(addr.to_string())),
-        ("address_source", Json::str(source.word())),
-        ("attempts", Json::UInt(all.len() as u64)),
-        ("accepted", Json::UInt(accepted as u64)),
-    ]));
+    ];
+    result.extend(address_json(addr, source));
+    result.push(("attempts", Json::UInt(all.len() as u64)));
+    result.push(("accepted", Json::UInt(accepted as u64)));
+    out.event(&Json::obj(result));
     if code != 0 {
         out.error("no handshake succeeded with any protocol version");
     }

@@ -224,8 +224,12 @@ pub fn cnsa2_excludes(args: &Args, excluded: &[&str]) -> Result<(), String> {
 ///
 /// No port, a port that is not 1 to 65535, an empty host, an unbracketed IPv6 address, or brackets around something
 /// that is not an IPv6 address.
-pub fn split_host_port(s: &str) -> Result<(String, u16), String> {
-    let (host, port) = s
+pub fn split_host_port(text: &str) -> Result<(String, u16), String> {
+    // The text is echoed in the messages below. It may come from a file (`expiry --targets-file`), so it is made safe
+    // for a terminal first.
+    let shown = crate::names::safe_text(text);
+    let s = shown.as_str();
+    let (host, port) = text
         .rsplit_once(':')
         .ok_or_else(|| format!("`{s}` is not HOST:PORT"))?;
     let host = if let Some(inner) = host.strip_prefix('[') {
@@ -248,7 +252,7 @@ pub fn split_host_port(s: &str) -> Result<(String, u16), String> {
     }
     let port: u16 = port
         .parse()
-        .map_err(|_| format!("`{port}` is not a port number"))?;
+        .map_err(|_| format!("`{}` is not a port number", crate::names::safe_text(port)))?;
     if port == 0 {
         return Err("port 0 is not connectable".to_owned());
     }

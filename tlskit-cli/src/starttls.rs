@@ -139,6 +139,9 @@ pub struct StartTls {
     pub protocol: Protocol,
     /// `--starttls-name`.
     pub name: Option<String>,
+    /// The connection goes through a proxy (`--proxy`): the socket's local address is the one the proxy sees and the
+    /// target must not be told it.
+    pub tunnelled: bool,
     /// Where the step says what it saw.
     pub notes: Notes,
 }
@@ -256,18 +259,43 @@ fn has_word(lines: &[String], word: &str) -> bool {
     })
 }
 
+/// What `EHLO` and `LHLO` say when the connection goes through a proxy and no `--starttls-name` was given: an address
+/// literal that names nobody.
+pub const TUNNELLED_NAME: &str = "[127.0.0.1]";
+
+/// An address as the argument of `EHLO`: `[192.0.2.4]`, `[IPv6:2001:db8::4]` (RFC 5321 sections 4.1.2 and 4.1.3,
+/// `address-literal`).
+fn address_literal(ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V4(a) => format!("[{a}]"),
+        IpAddr::V6(a) => format!("[IPv6:{a}]"),
+    }
+}
+
+/// The name this client gives in `EHLO` or `LHLO` (RFC 5321 section 4.1.1.1: a domain or an address literal).
+///
+/// * `--starttls-name`: the name as given; an IP address in its literal form, because a bare address is neither.
+/// * Through a proxy (`tunnelled`): [`TUNNELLED_NAME`]. The local address of the socket is this machine's address as
+///   the proxy sees it, which is what a user of a proxy is keeping from the target; it is never sent.
+/// * Otherwise the local address of the connection as a literal, which the server sees anyway.
+#[must_use]
+pub fn helo_name(name: Option<&str>, local: Option<IpAddr>, tunnelled: bool) -> String {
+    match (name, local) {
+        (Some(n), _) => n
+            .parse::<IpAddr>()
+            .map_or_else(|_| n.to_owned(), address_literal),
+        (None, Some(ip)) if !tunnelled => address_literal(ip),
+        (None, _) => TUNNELLED_NAME.to_owned(),
+    }
+}
+
 impl StartTls {
-    /// The name this client gives in `EHLO` or `LHLO`: `--starttls-name`, or the local address as an address literal
-    /// (RFC 5321 section 4.1.3).
     fn client_name(&self, wire: &Wire<'_>) -> String {
-        if let Some(n) = &self.name {
-            return n.clone();
-        }
-        match wire.stream().local_addr().map(|a| a.ip()) {
-            Ok(IpAddr::V4(a)) => format!("[{a}]"),
-            Ok(IpAddr::V6(a)) => format!("[IPv6:{a}]"),
-            Err(_) => "[127.0.0.1]".to_owned(),
-        }
+        helo_name(
+            self.name.as_deref(),
+            wire.stream().local_addr().ok().map(|a| a.ip()),
+            self.tunnelled,
+        )
     }
 
     fn smtp(&self, wire: &mut Wire<'_>, seen: &mut Seen) -> Result<(), Failure> {
@@ -437,8 +465,15 @@ impl StartTls {
         Ok(())
     }
 
-    /// Reads IMAP response lines up to the one tagged `tag`; untagged `CAPABILITY` data goes into `seen`.
-    fn imap_until(wire: &mut Wire<'_>, tag: &str, seen: &mut Seen) -> Result<String, Failure> {
+    /// Reads IMAP response lines up to the one tagged `tag`; untagged `CAPABILITY` data goes into `seen`, and
+    /// `offered` is set when `STARTTLS` is among it. The decision rests on `offered`, never on the list of `seen`,
+    /// which is cut for display.
+    fn imap_until(
+        wire: &mut Wire<'_>,
+        tag: &str,
+        seen: &mut Seen,
+        offered: &mut bool,
+    ) -> Result<String, Failure> {
         for _ in 0..MAX_LINES {
             let l = imap_line(wire)?;
             if let Some(rest) = l.strip_prefix(tag).and_then(|r| r.strip_prefix(' ')) {
@@ -453,6 +488,7 @@ impl StartTls {
             match words.next() {
                 Some(w) if w.eq_ignore_ascii_case("CAPABILITY") => {
                     for c in words.filter(|w| !w.is_empty()) {
+                        *offered |= c.eq_ignore_ascii_case("STARTTLS");
                         seen.capability(c);
                     }
                 }
@@ -501,13 +537,15 @@ impl StartTls {
                     .next()
                     .is_some_and(|w| w.eq_ignore_ascii_case("CAPABILITY"))
             });
+        let mut offered = false;
         if let Some(code) = in_greeting {
             for c in code.split(' ').skip(1).filter(|w| !w.is_empty()) {
+                offered |= c.eq_ignore_ascii_case("STARTTLS");
                 seen.capability(c);
             }
         } else {
             wire.send(b"t1 CAPABILITY\r\n")?;
-            let status = Self::imap_until(wire, "t1", seen)?;
+            let status = Self::imap_until(wire, "t1", seen, &mut offered)?;
             if !status
                 .split(' ')
                 .next()
@@ -519,15 +557,11 @@ impl StartTls {
                 )));
             }
         }
-        if !seen
-            .capabilities
-            .iter()
-            .any(|c| c.eq_ignore_ascii_case("STARTTLS"))
-        {
+        if !offered {
             return Err(not_offered(Protocol::Imap, "no STARTTLS capability", seen));
         }
         wire.send(b"t2 STARTTLS\r\n")?;
-        let status = Self::imap_until(wire, "t2", &mut Seen::default())?;
+        let status = Self::imap_until(wire, "t2", &mut Seen::default(), &mut false)?;
         seen.reply = Some(kept(&status));
         if !status
             .split(' ')
@@ -615,11 +649,10 @@ impl StartTls {
         if wire.octet()? != 0x30 {
             return Err(malformed());
         }
-        let len = match wire.octet()? {
-            n @ 0..=0x7f => usize::from(n),
-            0x81 => usize::from(wire.octet()?),
-            0x82 => usize::from(wire.octet()?) << 8 | usize::from(wire.octet()?),
-            _ => return Err(malformed()),
+        let initial = wire.octet()?;
+        let len = match ber_length_octets(initial).ok_or_else(malformed)? {
+            0 => usize::from(initial),
+            n => ber_length_value(&wire.exact(n)?),
         };
         if len > crate::pretls::MAX_LINE {
             return Err(protocol_error(format!(
@@ -941,6 +974,25 @@ fn imap_line(wire: &mut Wire<'_>) -> Result<String, Failure> {
     Ok(l)
 }
 
+/// How many length octets follow the initial one (X.690 clauses 8.1.3.4 and 8.1.3.5): none in the short form, where
+/// the octet is the length itself, and one to four in the long form. A sender may use more octets than the length
+/// needs (8.1.3.5, NOTE 2), so `84 00 00 00 28` is read as 40. `None` for the indefinite form (`80`, which RFC 4511
+/// section 5.1 excludes), for the value `ff` that 8.1.3.5 forbids, and for more than four octets: nothing this tool
+/// reads before a handshake is that long.
+const fn ber_length_octets(initial: u8) -> Option<usize> {
+    match initial {
+        0..=0x7f => Some(0),
+        0x81..=0x84 => Some((initial & 0x7f) as usize),
+        _ => None,
+    }
+}
+
+/// The length the subsequent octets of the long form give: an unsigned integer, the first octet the most significant
+/// (X.690 clause 8.1.3.5). At most four octets ([`ber_length_octets`]), so it fits.
+fn ber_length_value(octets: &[u8]) -> usize {
+    octets.iter().fold(0usize, |n, b| n << 8 | usize::from(*b))
+}
+
 /// A reader of BER elements with a one-octet identifier and a definite length.
 struct Ber<'a>(&'a [u8]);
 
@@ -949,14 +1001,9 @@ impl<'a> Ber<'a> {
     fn element(&mut self, tag: u8) -> Option<&'a [u8]> {
         let (&t, rest) = self.0.split_first()?;
         let (&l, rest) = rest.split_first()?;
-        let (len, rest) = match l {
-            0..=0x7f => (usize::from(l), rest),
-            0x81 => (usize::from(*rest.first()?), rest.get(1..)?),
-            0x82 => (
-                usize::from(*rest.first()?) << 8 | usize::from(*rest.get(1)?),
-                rest.get(2..)?,
-            ),
-            _ => return None,
+        let (len, rest) = match ber_length_octets(l)? {
+            0 => (usize::from(l), rest),
+            n => (ber_length_value(rest.get(..n)?), rest.get(n..)?),
         };
         if t != tag || rest.len() < len {
             return None;

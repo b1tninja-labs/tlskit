@@ -18,11 +18,13 @@
 //! file, never from the command line, are sent to the proxy in the clear (that is what both schemes do), and appear
 //! in no message, report or `Debug` text.
 
+use std::io::Read;
 use std::net::{IpAddr, TcpStream, ToSocketAddrs};
 use std::time::Instant;
 
 use crate::common::Failure;
 use crate::json::Json;
+use crate::names;
 use crate::out::exit;
 use crate::pretls::{MAX_LINES, Note, Notes, Wire, kept, plain_host, protocol_error, shown};
 use crate::reach::{PreTls, Target};
@@ -65,6 +67,8 @@ impl std::fmt::Debug for Credentials {
 
 /// The largest credentials file that is read.
 pub const MAX_CREDENTIALS_FILE: u64 = 4096;
+/// The most interim (1xx) answers an HTTP proxy may send before its final answer to CONNECT.
+pub const MAX_INTERIM: usize = 4;
 
 /// Reads the file of `--proxy-auth-file`: one line `USER:PASSWORD`. The first colon separates the two (RFC 7617
 /// section 2: a user-id cannot contain one); only the line ending is removed, so a password may start or end with a
@@ -75,14 +79,29 @@ pub const MAX_CREDENTIALS_FILE: u64 = 4096;
 /// The file cannot be read, is larger than [`MAX_CREDENTIALS_FILE`], is not one line of UTF-8 with a colon, has an
 /// empty user, or has a control character (RFC 7617 section 2 forbids them). The message never carries the content.
 pub fn load_credentials(path: &str) -> Result<Credentials, String> {
+    let shown = names::safe_text(path);
+    let file = std::fs::File::open(path).map_err(|e| format!("--proxy-auth-file {shown}: {e}"))?;
+    read_credentials(file, &shown)
+}
+
+/// Reads the credentials from `source`, which is the file named `path` in the messages. At most
+/// [`MAX_CREDENTIALS_FILE`] octets and one more are taken from it, whatever it is: the size a file system reports is
+/// not a bound (it is 0 for a pipe or a device, and a file can grow between the question and the read).
+///
+/// # Errors
+///
+/// As [`load_credentials`].
+pub fn read_credentials(source: impl Read, path: &str) -> Result<Credentials, String> {
     let bad = |why: &str| format!("--proxy-auth-file {path}: {why}");
-    let size = std::fs::metadata(path)
-        .map_err(|e| bad(&e.to_string()))?
-        .len();
-    if size > MAX_CREDENTIALS_FILE {
+    let mut raw = Vec::new();
+    source
+        .take(MAX_CREDENTIALS_FILE + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| bad(&e.to_string()))?;
+    if raw.len() as u64 > MAX_CREDENTIALS_FILE {
         return Err(bad("larger than 4096 octets: not a credentials file"));
     }
-    let text = std::fs::read_to_string(path).map_err(|e| bad(&e.to_string()))?;
+    let text = String::from_utf8(raw).map_err(|_| bad("not UTF-8"))?;
     let line = text
         .strip_suffix('\n')
         .map_or(text.as_str(), |t| t.strip_suffix('\r').unwrap_or(t));
@@ -141,6 +160,15 @@ pub struct Proxy {
     pub header: Option<(String, String)>,
     /// Where the step says what happened.
     pub notes: Notes,
+}
+
+/// What one run of the step did with the credentials: which method carried them, and whether they left the process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Told {
+    /// `none`, `basic` or `username-password`: the method that was used, not the one that was configured.
+    auth: &'static str,
+    /// The user and the password were written to the connection.
+    sent: bool,
 }
 
 /// The proxy refused, or could not reach the target (exit 4, `proxy_refused`: the server was not reached).
@@ -320,11 +348,32 @@ impl Proxy {
         format!("{}://{}", self.scheme.word(), t.display())
     }
 
-    fn note(&self, target: &Target, reply: &str) {
-        let auth = match (&self.credentials, self.scheme) {
-            (None, _) => "none",
-            (Some(_), Scheme::Http) => "basic",
-            (Some(_), _) => "username-password",
+    /// The warning a command prints before it connects when credentials are configured: they leave this machine
+    /// unprotected, and that is said before it happens, whatever the proxy then answers.
+    #[must_use]
+    pub fn credentials_warning(&self) -> Option<String> {
+        self.credentials.as_ref()?;
+        Some(match self.scheme {
+            Scheme::Http => format!(
+                "--proxy-auth-file: the user and the password are sent to the proxy {} in the clear, in the CONNECT request (HTTP Basic)",
+                self.url()
+            ),
+            Scheme::Socks5 | Scheme::Socks5h => format!(
+                "--proxy-auth-file: the user and the password are sent to the proxy {} in the clear if it asks for them (SOCKS5 username/password)",
+                self.url()
+            ),
+        })
+    }
+
+    /// Records what happened: `reply` is the proxy's answer when the tunnel is open, `None` when it is not.
+    fn note(&self, target: &Target, reply: Option<&str>, told: Told) {
+        let credentials = match (told.sent, self.credentials.is_some(), reply.is_some()) {
+            (true, _, _) => "; credentials were sent to the proxy in the clear",
+            (false, true, true) => {
+                "; the proxy asked for no authentication: the credentials of --proxy-auth-file were NOT sent"
+            }
+            (false, true, false) => "; the credentials of --proxy-auth-file were NOT sent",
+            (false, false, _) => "",
         };
         self.notes.put(Note {
             step: "proxy",
@@ -332,27 +381,41 @@ impl Proxy {
                 ("scheme", Json::str(self.scheme.word())),
                 ("proxy", Json::str(self.url())),
                 ("target", Json::str(target.display())),
-                ("auth", Json::str(auth)),
-                ("reply", Json::str(kept(reply))),
+                ("opened", Json::Bool(reply.is_some())),
+                ("auth", Json::str(told.auth)),
+                ("credentials_sent", Json::Bool(told.sent)),
+                ("reply", Json::opt_str(reply.map(kept))),
             ],
-            line: format!(
-                "tunnel through {} to {} ({}{})",
-                self.url(),
-                target.display(),
-                shown(reply),
-                if self.credentials.is_some() {
-                    "; credentials were sent to the proxy in the clear"
-                } else {
-                    ""
-                }
-            ),
+            line: match reply {
+                Some(r) => format!(
+                    "tunnel through {} to {} ({}{credentials})",
+                    self.url(),
+                    target.display(),
+                    shown(r),
+                ),
+                None => format!(
+                    "NO tunnel through {} to {}{credentials}",
+                    self.url(),
+                    target.display(),
+                ),
+            },
         });
     }
 
-    fn connect(&self, wire: &mut Wire<'_>, target: &Target) -> Result<String, Failure> {
+    fn connect(
+        &self,
+        wire: &mut Wire<'_>,
+        target: &Target,
+        told: &mut Told,
+    ) -> Result<String, Failure> {
         let authority = target.display();
         let mut request = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
         if let Some(c) = &self.credentials {
+            // Said before the write: a write that fails half way has still sent what it sent.
+            *told = Told {
+                auth: "basic",
+                sent: true,
+            };
             let pair = format!("{}:{}", c.user, c.password);
             request.push_str("Proxy-Authorization: Basic ");
             request.push_str(&base64(pair.as_bytes()));
@@ -366,8 +429,9 @@ impl Proxy {
         }
         request.push_str("\r\n");
         wire.send(request.as_bytes())?;
-        // An interim (1xx) answer may come before the final one; more than a few is not an answer.
-        for _ in 0..4 {
+        // Interim (1xx) answers may come before the final one (RFC 9110 section 15.2: a client MUST be able to parse
+        // one or more): up to `MAX_INTERIM` of them, then the final one. More is not an answer.
+        for _ in 0..=MAX_INTERIM {
             let status = wire.line()?;
             let code = status_code(&status).ok_or_else(|| {
                 protocol_error(
@@ -418,12 +482,17 @@ impl Proxy {
                 }
             }
         }
-        Err(protocol_error(
-            "the proxy sent interim answers and no final one",
-        ))
+        Err(protocol_error(format!(
+            "the proxy sent interim answers and no final one (more than {MAX_INTERIM} of them)"
+        )))
     }
 
-    fn socks(&self, wire: &mut Wire<'_>, target: &Target) -> Result<String, Failure> {
+    fn socks(
+        &self,
+        wire: &mut Wire<'_>,
+        target: &Target,
+        told: &mut Told,
+    ) -> Result<String, Failure> {
         const VERSION: u8 = 5;
         const NO_AUTH: u8 = 0;
         const USER_PASS: u8 = 2;
@@ -441,8 +510,14 @@ impl Proxy {
             return Err(not_socks());
         }
         match (choice[1], &self.credentials) {
+            // The server selected "no authentication" (RFC 1928 section 3): there is no sub-negotiation, and
+            // credentials that were configured stay here.
             (NO_AUTH, _) => {}
             (USER_PASS, Some(c)) => {
+                *told = Told {
+                    auth: "username-password",
+                    sent: true,
+                };
                 let mut m = vec![1u8, c.user.len() as u8];
                 m.extend_from_slice(c.user.as_bytes());
                 m.push(c.password.len() as u8);
@@ -572,11 +647,16 @@ impl PreTls for Proxy {
         deadline: Instant,
     ) -> Result<(), Failure> {
         let mut wire = Wire::new(stream, deadline);
-        let reply = match self.scheme {
-            Scheme::Http => self.connect(&mut wire, target),
-            Scheme::Socks5 | Scheme::Socks5h => self.socks(&mut wire, target),
-        }?;
-        self.note(target, &reply);
-        Ok(())
+        let mut told = Told {
+            auth: "none",
+            sent: false,
+        };
+        let done = match self.scheme {
+            Scheme::Http => self.connect(&mut wire, target, &mut told),
+            Scheme::Socks5 | Scheme::Socks5h => self.socks(&mut wire, target, &mut told),
+        };
+        // Also when the proxy refused or was no proxy at all: by then the credentials may have gone out.
+        self.note(target, done.as_deref().ok(), told);
+        done.map(|_| ())
     }
 }

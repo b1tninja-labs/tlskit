@@ -55,7 +55,7 @@ pub fn flags() -> Vec<Flag> {
         Flag {
             name: "starttls-name",
             value: Some("NAME"),
-            help: "the name the upgrade exchange carries: this client's name in EHLO/LHLO (smtp, lmtp; default: the local address as a literal), the server's domain in the stream header (xmpp, xmpp-server; default: HOST)",
+            help: "the name the upgrade exchange carries: this client's name in EHLO/LHLO (smtp, lmtp; default: the local address as a literal, and through --proxy the fixed literal [127.0.0.1], so that the target is not told this machine's address; an IP address is sent as a literal), the server's domain in the stream header (xmpp, xmpp-server; default: HOST)",
         },
         Flag {
             name: "proxy",
@@ -65,7 +65,7 @@ pub fn flags() -> Vec<Flag> {
         Flag {
             name: "proxy-auth-file",
             value: Some("PATH"),
-            help: "a file with one line USER:PASSWORD for the proxy (HTTP Basic, or SOCKS5 username/password); sent to the proxy in the clear, never taken from the command line",
+            help: "a file with one line USER:PASSWORD for the proxy (HTTP Basic, or SOCKS5 username/password); sent to the proxy IN THE CLEAR (a warning says so before the connection), never taken from the command line",
         },
         Flag {
             name: "proxy-header",
@@ -370,76 +370,126 @@ impl<'a> Wire<'a> {
     }
 }
 
+/// The flags `--proxy`, `--proxy-auth-file`, `--proxy-header`, `--starttls` and `--starttls-name`, read once. A
+/// command that reaches many targets (`expiry`, `diff`) reads them once and applies them to each target, so the
+/// credentials file is opened once however many targets there are.
+#[derive(Clone, Debug, Default)]
+pub struct Plan {
+    proxy: Option<Proxy>,
+    protocol: Option<Protocol>,
+    name: Option<String>,
+}
+
+impl Plan {
+    /// Reads the flags.
+    ///
+    /// # Errors
+    ///
+    /// A value that does not parse, a flag without the one it belongs to, or a credentials file that cannot be used.
+    pub fn from_args(args: &Args) -> Result<Self, String> {
+        let mut proxy = args.value("proxy").map(Proxy::parse).transpose()?;
+        let auth = args.value("proxy-auth-file");
+        let header = args.value("proxy-header");
+        let protocol = args.value("starttls").map(Protocol::parse).transpose()?;
+        let name = args.value("starttls-name");
+        match &mut proxy {
+            None => {
+                if let Some(n) = [("proxy-auth-file", auth), ("proxy-header", header)]
+                    .iter()
+                    .find_map(|(n, v)| v.map(|_| *n))
+                {
+                    return Err(format!("--{n} needs --proxy"));
+                }
+            }
+            Some(proxy) => {
+                if let Some(path) = auth {
+                    proxy.credentials = Some(proxy::load_credentials(path)?);
+                }
+                if let Some(h) = header {
+                    proxy.set_header(h)?;
+                }
+            }
+        }
+        match (protocol, name) {
+            (None, Some(_)) => return Err("--starttls-name needs --starttls".to_owned()),
+            (Some(protocol), Some(n)) => {
+                if !protocol.takes_name() {
+                    return Err(format!(
+                        "--starttls-name: the {} upgrade carries no name (smtp, lmtp, xmpp and xmpp-server do)",
+                        protocol.word()
+                    ));
+                }
+                if !plain_host(n) {
+                    return Err(format!(
+                        "--starttls-name: `{}` is not a host name or an IP address",
+                        names::safe_text(n)
+                    ));
+                }
+            }
+            _ => {}
+        }
+        Ok(Self {
+            proxy,
+            protocol,
+            name: name.map(str::to_owned),
+        })
+    }
+
+    /// Adds the steps to `reach`: the tunnel first, then the upgrade. A plan without flags leaves it as it is.
+    ///
+    /// # Errors
+    ///
+    /// A target name that cannot be written into a request, or that the proxy protocol cannot carry.
+    pub fn apply(&self, reach: &mut Reach) -> Result<(), String> {
+        if let Some(proxy) = &self.proxy {
+            let mut proxy = proxy.clone();
+            if !plain_host(&reach.target.host) {
+                return Err(format!(
+                    "`{}` cannot be named to a proxy: a host is letters, digits, `-`, `.` and `_`, or an IP address",
+                    names::safe_text(&reach.target.host)
+                ));
+            }
+            proxy.check(&reach.target)?;
+            proxy.notes = reach.notes.clone();
+            reach.warnings.extend(proxy.credentials_warning());
+            reach.dial = Some(Target {
+                host: proxy.host.clone(),
+                port: proxy.port,
+            });
+            reach.steps.push(Box::new(proxy));
+        }
+        if let Some(protocol) = self.protocol {
+            if self.name.is_none() && protocol.names_server() && !plain_host(&reach.target.host) {
+                return Err(format!(
+                    "`{}` cannot be written into a stream header: give the domain with --starttls-name",
+                    names::safe_text(&reach.target.host)
+                ));
+            }
+            reach.steps.push(Box::new(StartTls {
+                protocol,
+                name: self.name.clone(),
+                tunnelled: reach.dial.is_some(),
+                notes: reach.notes.clone(),
+            }));
+        }
+        Ok(())
+    }
+}
+
 /// Reads `--proxy`, `--proxy-auth-file`, `--proxy-header`, `--starttls` and `--starttls-name` and adds their steps
-/// to `reach`: the tunnel first, then the upgrade. A command without these flags is left as it is.
+/// to `reach`: [`Plan::from_args`], then [`Plan::apply`].
 ///
 /// # Errors
 ///
-/// A value that does not parse, a flag without the one it belongs to, a credentials file that cannot be used, or a
-/// target name that cannot be written into a request.
+/// As the two.
 pub fn apply(args: &Args, reach: &mut Reach) -> Result<(), String> {
-    let proxy = args.value("proxy").map(Proxy::parse).transpose()?;
-    let auth = args.value("proxy-auth-file");
-    let header = args.value("proxy-header");
-    let protocol = args.value("starttls").map(Protocol::parse).transpose()?;
-    let name = args.value("starttls-name");
-    if proxy.is_none() {
-        if let Some(n) = [("proxy-auth-file", auth), ("proxy-header", header)]
-            .iter()
-            .find_map(|(n, v)| v.map(|_| *n))
-        {
-            return Err(format!("--{n} needs --proxy"));
-        }
+    Plan::from_args(args)?.apply(reach)
+}
+
+/// Prints what a command must say before it connects (`reach.warnings`): today, that the credentials of
+/// `--proxy-auth-file` leave this machine in the clear. Always on stderr, and a `warning` event with `--json`.
+pub fn warn(out: &Out, reach: &Reach) {
+    for w in &reach.warnings {
+        out.warn(w);
     }
-    if protocol.is_none() && name.is_some() {
-        return Err("--starttls-name needs --starttls".to_owned());
-    }
-    if let Some(mut proxy) = proxy {
-        if !plain_host(&reach.target.host) {
-            return Err(format!(
-                "`{}` cannot be named to a proxy: a host is letters, digits, `-`, `.` and `_`, or an IP address",
-                names::safe_text(&reach.target.host)
-            ));
-        }
-        if let Some(path) = auth {
-            proxy.credentials = Some(proxy::load_credentials(path)?);
-        }
-        if let Some(h) = header {
-            proxy.set_header(h)?;
-        }
-        proxy.check(&reach.target)?;
-        proxy.notes = reach.notes.clone();
-        reach.dial = Some(Target {
-            host: proxy.host.clone(),
-            port: proxy.port,
-        });
-        reach.steps.push(Box::new(proxy));
-    }
-    if let Some(protocol) = protocol {
-        if let Some(n) = name {
-            if !protocol.takes_name() {
-                return Err(format!(
-                    "--starttls-name: the {} upgrade carries no name (smtp, lmtp, xmpp and xmpp-server do)",
-                    protocol.word()
-                ));
-            }
-            if !plain_host(n) {
-                return Err(format!(
-                    "--starttls-name: `{}` is not a host name or an IP address",
-                    names::safe_text(n)
-                ));
-            }
-        } else if protocol.names_server() && !plain_host(&reach.target.host) {
-            return Err(format!(
-                "`{}` cannot be written into a stream header: give the domain with --starttls-name",
-                names::safe_text(&reach.target.host)
-            ));
-        }
-        reach.steps.push(Box::new(StartTls {
-            protocol,
-            name: name.map(str::to_owned),
-            notes: reach.notes.clone(),
-        }));
-    }
-    Ok(())
 }

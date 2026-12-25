@@ -119,6 +119,7 @@ fn examples(name: &str) -> &'static [&'static str] {
             "tlskit cert example.org:443",
             "tlskit cert example.org:443 --show expiry,not-after,spki-pin",
             "tlskit cert example.org:443 --address 192.0.2.7 --save-chain chain.pem",
+            "tlskit cert example.org:443 --save saved.json",
             "tlskit cert example.org:443 --save-chain - > chain.pem",
             "tlskit cert mail.example.org:25 --starttls smtp",
             "tlskit cert example.org:443 --proxy socks5h://127.0.0.1:9050",
@@ -139,7 +140,7 @@ fn examples(name: &str) -> &'static [&'static str] {
             "tlskit diff a.example:443 b.example:443",
             "tlskit diff www.example:443 --all-addresses",
             "tlskit diff 192.0.2.1:443 192.0.2.2:443 --sni www.example --all",
-            "tlskit cert www.example:443 --json > saved.json",
+            "tlskit cert www.example:443 --save saved.json --quiet",
             "tlskit diff --against saved.json www.example:443 --quiet",
             "tlskit diff --against chain.pem www.example:443 --all-addresses --json",
             "tlskit diff mx1.example:25 mx2.example:25 --starttls smtp",
@@ -187,7 +188,7 @@ fn exit_codes(name: &str) -> &'static str {
         }
         "suites" | "groups" | "sigalgs" | "versions" => "0 ok, 2 usage.",
         _ => {
-            "0 ok (a server was observed, whatever it presented), 1 a file is not a certificate, or the handshake failed, or the handshake signature does not verify under the leaf key, or a --show value does not exist, 2 usage, 4 the file could not be read or the server could not be reached."
+            "0 ok (a server was observed, whatever it presented), 1 a file is not a certificate, or the handshake failed, or the handshake signature does not verify under the leaf key, or a --show value does not exist, or --save or --save-chain could not write, 2 usage, 4 the file could not be read or the server could not be reached."
         }
     }
 }

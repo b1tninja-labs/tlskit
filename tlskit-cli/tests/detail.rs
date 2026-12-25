@@ -1189,7 +1189,7 @@ fn a_certificate_file_gets_the_order_of_its_chain_and_its_embedded_timestamps() 
             .contains("2 for certificate [0], signatures NOT verified")
     );
     let r = run(&["cert", "-", "--json"], Some(&pem(&[&leaf, &inter])));
-    let j = support::parse_json(r.stdout.trim()).unwrap();
+    let j = support::json_lines(&r.stdout).remove(0);
     assert_eq!(s(&j, &["chain_order", "order"]).str(), Some("ok"));
     assert_eq!(s(&j, &["chain_order", "root_sent"]).str(), Some("no"));
     assert_eq!(s(&j, &["embedded_scts", "count"]).num(), Some(2.0));

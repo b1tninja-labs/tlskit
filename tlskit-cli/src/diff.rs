@@ -32,7 +32,8 @@ use crate::json::Json;
 use crate::names;
 use crate::observe::{observe, widened};
 use crate::out::{Out, exit};
-use crate::reach::{AddressSource, Family, Reach, Target, address_json, reach_flags};
+use crate::pretls::Plan;
+use crate::reach::{AddressSource, Family, Reach, Target, address_json_or_null, reach_flags};
 use crate::saved::{
     self, CERT_FIELDS, CHAIN_LENGTH_FIELD, CONNECTION_FIELDS, Facts, OCSP_FIELD, SANS_FIELD, Val,
     cert_field,
@@ -58,7 +59,7 @@ pub fn spec() -> Spec {
         Flag {
             name: "against",
             value: Some("FILE"),
-            help: "compare with a saved file: the output of `tlskit cert HOST:PORT --json` (connection and chain), or a chain as PEM (`--save-chain`), DER or `tlskit cert FILE --json` (the chain only); `-` is stdin",
+            help: "compare with a saved file: what `tlskit cert HOST:PORT --save FILE` wrote, or the output of `tlskit cert HOST:PORT --json` (connection and chain), or a chain as PEM (`--save-chain`), DER or `tlskit cert FILE --json` (the chain only); `-` is stdin",
         },
         Flag {
             name: "all",
@@ -78,7 +79,17 @@ pub fn spec() -> Spec {
     ];
     flags.extend(reach_flags());
     flags.extend(crate::pretls::flags());
-    flags.extend(client_flags());
+    // `--quiet` in the words of a command whose report is a table.
+    flags.extend(client_flags().into_iter().map(|f| {
+        if f.name == "quiet" {
+            Flag {
+                help: crate::expiry::QUIET_HELP,
+                ..f
+            }
+        } else {
+            f
+        }
+    }));
     flags.extend(crate::observe::looking_flags());
     Spec {
         name: "diff",
@@ -190,10 +201,7 @@ fn unchecked(label: &str, peer: Option<(SocketAddr, AddressSource)>, f: &Failure
         ("event", Json::str("unchecked")),
         ("target", Json::str(label)),
     ];
-    match peer {
-        Some((p, s)) => v.extend(address_json(p, s)),
-        None => v.push(("peer", Json::Null)),
-    }
+    v.extend(address_json_or_null(peer));
     v.push(("error", Json::str(f.message.clone())));
     v.push(("error_kind", Json::str(f.kind)));
     Side {
@@ -409,7 +417,17 @@ pub fn run(args: &Args) -> i32 {
         json: args.flag("json"),
         quiet: args.flag("quiet"),
     };
-    match run_inner(args, &out) {
+    run_with(args, &out, all_addresses)
+}
+
+/// Runs `diff` with `resolve` as the way `--all-addresses` finds the addresses of the name ([`all_addresses`] in the
+/// tool). The seam is for the tests: a name with two addresses is not something every machine has.
+pub fn run_with(
+    args: &Args,
+    out: &Out,
+    resolve: impl Fn(&Target, Family) -> Result<Vec<SocketAddr>, Failure>,
+) -> i32 {
+    match run_inner(args, out, &resolve) {
         Ok(code) => code,
         Err(f) => {
             out.error(&f.message);
@@ -418,6 +436,9 @@ pub fn run(args: &Args) -> i32 {
         }
     }
 }
+
+/// How `--all-addresses` finds the addresses.
+type Resolve<'a> = &'a dyn Fn(&Target, Family) -> Result<Vec<SocketAddr>, Failure>;
 
 fn load_baseline(path: &str) -> Result<Side, Failure> {
     let what = if path == "-" { "stdin" } else { path };
@@ -462,10 +483,10 @@ fn settings_for(args: &Args, reach: &Reach) -> Result<ClientSettings, Failure> {
 }
 
 /// One job per target. Every target and every flag is checked here, before the first connection is made.
-fn target_jobs(args: &Args, targets: &[String]) -> Result<Vec<Job>, Failure> {
+fn target_jobs(args: &Args, plan: &Plan, targets: &[String]) -> Result<Vec<Job>, Failure> {
     let mut jobs = Vec::new();
     for (index, target) in targets.iter().enumerate() {
-        let reach = Reach::from_args(args, target).map_err(Failure::usage)?;
+        let reach = Reach::from_plan(args, target, plan).map_err(Failure::usage)?;
         let settings = settings_for(args, &reach)?;
         // The same target twice is two observations of it: the second is told apart by a number.
         let earlier = targets[..index].iter().filter(|t| *t == target).count();
@@ -487,14 +508,19 @@ fn target_jobs(args: &Args, targets: &[String]) -> Result<Vec<Job>, Failure> {
 
 /// One job per address of the one target of `--all-addresses`: the name stays the target (and goes into
 /// `server_name`), the address is the one to connect to.
-fn address_jobs(args: &Args, target: &str) -> Result<Vec<Job>, Failure> {
-    let first = Reach::from_args(args, target).map_err(Failure::usage)?;
+fn address_jobs(
+    args: &Args,
+    plan: &Plan,
+    target: &str,
+    resolve: Resolve<'_>,
+) -> Result<Vec<Job>, Failure> {
+    let first = Reach::from_plan(args, target, plan).map_err(Failure::usage)?;
     let mut jobs = Vec::new();
-    for (index, addr) in all_addresses(&first.target, first.family)?
+    for (index, addr) in resolve(&first.target, first.family)?
         .into_iter()
         .enumerate()
     {
-        let mut reach = Reach::from_args(args, target).map_err(Failure::usage)?;
+        let mut reach = Reach::from_plan(args, target, plan).map_err(Failure::usage)?;
         reach.address = Some((addr.ip(), Some(addr.port())));
         let settings = settings_for(args, &reach)?;
         jobs.push(Job {
@@ -512,7 +538,7 @@ fn address_jobs(args: &Args, target: &str) -> Result<Vec<Job>, Failure> {
     Ok(jobs)
 }
 
-fn run_inner(args: &Args, out: &Out) -> Result<i32, Failure> {
+fn run_inner(args: &Args, out: &Out, resolve: Resolve<'_>) -> Result<i32, Failure> {
     let workers = match args
         .number("concurrency")
         .map_err(|e| Failure::usage(e.0))?
@@ -576,18 +602,23 @@ fn run_inner(args: &Args, out: &Out) -> Result<i32, Failure> {
     }
     // Usage first, then the saved side, then the network: a bad flag or a baseline that cannot be read ends the run
     // before a name is resolved or a connection made.
-    let prepared = target_jobs(args, targets)?;
+    let plan = Plan::from_args(args).map_err(Failure::usage)?;
+    let prepared = target_jobs(args, &plan, targets)?;
     let mut sides: Vec<Side> = Vec::new();
     if let Some(path) = against {
         sides.push(load_baseline(path)?);
     }
     let baseline = !sides.is_empty();
     let jobs = if all_addresses_flag {
-        address_jobs(args, &targets[0])?
+        address_jobs(args, &plan, &targets[0], resolve)?
     } else {
         prepared
     };
     let count = jobs.len();
+    // Once for the run, before the first connection: every target gets the same flags.
+    if let Some(first) = jobs.first() {
+        crate::pretls::warn(out, &first.reach);
+    }
     out.info(NOT_TRUSTED);
     if all_addresses_flag {
         out.info(&format!(

@@ -317,6 +317,7 @@ fn run_inner(args: &Args, out: &Out, extra: &mut Vec<(&'static str, Json)>) -> R
 
     let clock = MonotonicClock::new();
     // The one place a connection is made: resolution, --address, the TCP connection and any pre-TLS step.
+    crate::pretls::warn(out, &reach);
     let reached = reach.open(timeout).inspect_err(|_| reach.notes.emit(out))?;
     let (addr, connect_ms, stream) = (reached.peer, reached.connect_ms, reached.stream);
     let mut connected = vec![("event", Json::str("connected"))];

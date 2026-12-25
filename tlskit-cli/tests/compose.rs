@@ -134,8 +134,80 @@ const OWN_WORDING: &[(&str, &str)] = &[
         "probe's bounds one attempt and defaults to 5 s; the others bound one connection and default to 10 s",
     ),
     ("json", "probe names its lines"),
-    ("quiet", "probe drops a table, the others a report"),
+    (
+        "quiet",
+        "connect and cert drop a handshake report; probe, expiry and diff drop a table and say so",
+    ),
 ];
+
+/// `--quiet` is on the commands that print a report or a table beside their answer, and only there: for a command
+/// whose whole output is the answer (a list, a decoded capture) it would print nothing at all. The reference says
+/// which commands these are, in these words.
+#[test]
+fn quiet_is_on_the_commands_that_have_a_report_to_drop() {
+    let with: Vec<&str> = specs()
+        .into_iter()
+        .filter(|(_, s)| has(s, "quiet"))
+        .map(|(n, _)| n)
+        .collect();
+    assert_eq!(
+        with,
+        [
+            "connect",
+            "listen",
+            "dtls connect",
+            "dtls listen",
+            "probe",
+            "cert",
+            "expiry",
+            "diff",
+            "roots"
+        ]
+    );
+    let text = reference().replace('\n', " ");
+    assert!(
+        text.contains(
+            "`--quiet` is on `connect`, `cert`, `expiry`, `diff`, `probe`, `roots`, `listen` and the two `dtls` commands"
+        ),
+        "docs/cli.md names the commands that take --quiet"
+    );
+    assert!(!text.contains("`--quiet` on every command that prints a report"));
+    for cmd in ["suites", "groups", "sigalgs", "versions", "inspect"] {
+        let mut args: Vec<&str> = vec![cmd];
+        if cmd == "inspect" {
+            args.push("no-such-file.hex");
+        }
+        args.push("--quiet");
+        let r = run(&args, None);
+        assert_eq!(r.code, 2, "{cmd}: {}", r.stderr);
+        assert!(
+            r.stderr.contains("unknown flag `--quiet`"),
+            "{cmd}: {}",
+            r.stderr
+        );
+    }
+    // The commands whose report is a table say that the table is what goes.
+    for cmd in ["expiry", "diff", "probe"] {
+        let spec = spec_of(cmd);
+        let quiet = spec.flags.iter().find(|f| f.name == "quiet").unwrap();
+        assert!(quiet.help.starts_with("no table"), "{cmd}: {}", quiet.help);
+    }
+}
+
+/// The hello flags that ask for something are on the commands that show the answer: `expiry` shows dates, so it has
+/// neither `--ocsp` nor `--sct`.
+#[test]
+fn a_flag_that_asks_for_something_is_only_where_the_answer_is_shown() {
+    for cmd in ["connect", "cert", "diff"] {
+        for f in ["ocsp", "sct"] {
+            assert!(has(&spec_of(cmd), f), "`{cmd}` has no --{f}");
+        }
+    }
+    for f in ["ocsp", "sct"] {
+        assert!(!has(&spec_of("expiry"), f), "--{f} on `expiry`");
+        assert!(!has(&spec_of("probe"), f), "--{f} on `probe`");
+    }
+}
 
 /// The one flag that is a switch in one command and takes a value in another. It is the foundation's: `connect` and
 /// `cert` take the floor (`--legacy-tls 1.0|1.1`), `probe` takes a switch that adds both versions to what it tries.
@@ -575,6 +647,14 @@ fn the_reference_opens_with_the_common_tasks_and_each_is_one_command() {
             &["tlskit expiry ", "--targets-file"][..],
         ),
         ("see what a server supports", &["tlskit probe "][..]),
+        (
+            "save what a server presents",
+            &["tlskit cert ", "--save saved.json"][..],
+        ),
+        (
+            "compare with what was saved",
+            &["tlskit diff ", "--against saved.json"][..],
+        ),
         ("a mail server via STARTTLS", &["--starttls smtp"][..]),
         ("through a proxy", &["--proxy "][..]),
         ("a root file", &["tlskit roots "][..]),
@@ -585,11 +665,17 @@ fn the_reference_opens_with_the_common_tasks_and_each_is_one_command() {
             "no example for `{task}` in the common tasks: {lines:#?}"
         );
     }
-    // No shell plumbing is needed for any of them: no pipe into the tool and no `echo`.
+    // No shell plumbing is needed for any of them: no pipe into the tool, no `echo`, and no redirect of its output
+    // into a file the tool reads later (a shell may rewrite the text on the way: `--save` and `--save-chain` write the
+    // file themselves).
     for l in section.lines() {
         assert!(
             !l.contains("| tlskit") && !l.trim_start().starts_with("echo "),
             "`{l}` feeds the tool through a pipe"
+        );
+        assert!(
+            !(l.trim_start().starts_with("tlskit ") && l.contains(" > ")),
+            "`{l}` needs a shell redirect"
         );
     }
     // What is not built is said where a reader looks for it: validation against a root file.

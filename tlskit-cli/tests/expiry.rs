@@ -127,7 +127,8 @@ fn the_exit_code_says_expiring_or_unchecked_and_the_table_says_which_target() {
     assert_eq!(cells[4..6], ["[0]", "2036-12-01T20:28:36Z"]);
     assert_eq!(cells[3], cells[6], "the leaf is the only certificate");
     assert_eq!(cells[7], good);
-    assert!(r.stderr.is_empty(), "{}", r.stderr);
+    // The one line on stderr says that nothing was validated (`expiry_says_that_nothing_was_validated`).
+    assert_eq!(r.stderr.lines().count(), 1, "{}", r.stderr);
 
     // A hundred years' window finds it: exit 6.
     let r = run(&["expiry", &good, "--within", "36500d"], None);
@@ -457,4 +458,324 @@ fn concurrency_bounds_the_connections_in_flight() {
         "two at a time, and never more"
     );
     let _ = HANG_SECS;
+}
+
+/// A listener that counts the connections made to it and answers none.
+fn counting() -> (String, Arc<AtomicUsize>) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let target = l.local_addr().unwrap().to_string();
+    let count = Arc::new(AtomicUsize::new(0));
+    let seen = count.clone();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            if s.is_err() {
+                break;
+            }
+            seen.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    (target, count)
+}
+
+/// A file a Windows editor or shell wrote starts with a byte order mark. It is not part of the first target, and a
+/// first line that is a comment stays one.
+#[test]
+fn a_byte_order_mark_in_the_targets_file_is_not_part_of_the_first_target() {
+    let l = Listener::p256(&[]);
+    let good = l.target();
+    for first in [format!("{good}\n"), format!("# the hosts\n{good}\n")] {
+        let path = temp_path("bom.txt");
+        std::fs::write(&path, format!("\u{feff}{first}")).unwrap();
+        let r = run(
+            &[
+                "expiry",
+                "--targets-file",
+                &path,
+                "--json",
+                "--timeout",
+                HANG_SECS,
+            ],
+            None,
+        );
+        assert_eq!(r.code, 0, "{first:?}: {}{}", r.stdout, r.stderr);
+        let lines = json_lines(&r.stdout);
+        assert_eq!(lines.len(), 2, "{}", r.stdout);
+        assert_eq!(field(&lines[0], "target"), Some(good.as_str()));
+        assert_eq!(field(&lines[0], "status"), Some("ok"));
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// A mistake in one of many targets is named, with the line of the file, before any connection; and the text of the
+/// line, which is not the user's own typing, reaches the terminal escaped.
+#[test]
+fn a_bad_line_of_the_targets_file_is_named_and_escaped() {
+    let (good, count) = counting();
+    for (bad, why) in [
+        ("\u{1b}]0;owned\u{7}\u{1b}[2J", "is not HOST:PORT"),
+        ("host:\u{1b}[31m", "is not a port number"),
+        ("h\u{f6}st.example:443", "the offer is not valid"),
+        ("[::1:443", "the bracket is not closed"),
+    ] {
+        let path = temp_path("bad.txt");
+        std::fs::write(&path, format!("# hosts\n{good}\n\n{bad}\n{good}\n")).unwrap();
+        for json in [false, true] {
+            let mut args = vec!["expiry", "--targets-file", &path, "--timeout", HANG_SECS];
+            if json {
+                args.push("--json");
+            }
+            let r = run(&args, None);
+            assert_eq!(r.code, 2, "{bad:?}: {}{}", r.stdout, r.stderr);
+            assert!(
+                !r.stderr.contains('\u{1b}') && !r.stderr.contains('\u{7}'),
+                "{bad:?}: a control character reached the terminal: {:?}",
+                r.stderr
+            );
+            let message = if json {
+                let lines = json_lines(&r.stdout);
+                assert_eq!(lines.len(), 1, "{}", r.stdout);
+                assert_eq!(field(&lines[0], "outcome"), Some("usage"));
+                field(&lines[0], "error").unwrap().to_owned()
+            } else {
+                assert!(r.stdout.is_empty(), "{}", r.stdout);
+                r.stderr.clone()
+            };
+            assert!(message.contains(why), "{bad:?}: {message}");
+            assert!(
+                message.contains(&format!("(line 4 of {path})")),
+                "{bad:?}: the message says where: {message}"
+            );
+            assert!(message.contains("target `"), "{bad:?}: {message}");
+        }
+        let _ = std::fs::remove_file(path);
+    }
+    // The parser of a target escapes what it echoes on its own account, for every command that uses it.
+    for bad in [
+        "no\u{1b}[2Jcolon",
+        "host:\u{1b}[31m",
+        "[::1\u{7}:443",
+        "a\u{202e}:b:443",
+    ] {
+        let e = tlskit_cli::common::split_host_port(bad).unwrap_err();
+        assert!(
+            !e.chars().any(|c| c.is_control() || c == '\u{202e}'),
+            "{bad:?}: {e:?}"
+        );
+        assert!(
+            e.contains("\\u{"),
+            "{bad:?}: the character is shown escaped: {e}"
+        );
+    }
+    let e = tlskit_cli::reach::parse_address("1.2.3.4\u{1b}[0m").unwrap_err();
+    assert!(!e.contains('\u{1b}') && e.contains("\\u{001b}"), "{e:?}");
+    // The same for stdin, and an argument is named without a line.
+    let r = run(
+        &["expiry", "--targets-file", "-", "--timeout", HANG_SECS],
+        Some(format!("{good}\nnot a target\n").as_bytes()),
+    );
+    assert_eq!(r.code, 2, "{}", r.stderr);
+    assert!(
+        r.stderr
+            .contains("target `not a target` (line 2 of stdin): `not a target` is not HOST:PORT"),
+        "{}",
+        r.stderr
+    );
+    let r = run(&["expiry", &good, "nonsense", "--timeout", HANG_SECS], None);
+    assert_eq!(r.code, 2, "{}", r.stderr);
+    assert!(
+        r.stderr
+            .contains("target `nonsense`: `nonsense` is not HOST:PORT"),
+        "{}",
+        r.stderr
+    );
+    // A file in UTF-16, as a redirect in Windows PowerShell writes it, is refused with the reason.
+    let path = temp_path("utf16.txt");
+    let mut utf16 = vec![0xff, 0xfe];
+    for u in format!("{good}\r\n").encode_utf16() {
+        utf16.extend_from_slice(&u.to_le_bytes());
+    }
+    std::fs::write(&path, utf16).unwrap();
+    let r = run(&["expiry", "--targets-file", &path], None);
+    assert_eq!(r.code, 2, "{}", r.stderr);
+    assert!(
+        r.stderr.contains("not UTF-8") && r.stderr.contains("UTF-16"),
+        "{}",
+        r.stderr
+    );
+    let _ = std::fs::remove_file(path);
+    assert_eq!(
+        count.load(Ordering::SeqCst),
+        0,
+        "every target is checked before the first connection is made"
+    );
+}
+
+/// `--ipv4` with a target that is an IPv6 literal is a mistake on the command line: exit 2 before any connection,
+/// not an unchecked row beside targets that were connected to.
+#[test]
+fn a_literal_of_the_other_family_is_a_usage_error_before_any_connection() {
+    let (good, count) = counting();
+    for (family, literal, why) in [
+        ("--ipv4", "[::1]:443", "::1 is not an IPv4 address"),
+        (
+            "--ipv6",
+            "127.0.0.1:443",
+            "127.0.0.1 is not an IPv6 address",
+        ),
+    ] {
+        if family == "--ipv6" {
+            // The first target is an IPv4 literal too: the mistake is found there.
+            let r = run(&["expiry", "[::1]:443", literal, family, "--json"], None);
+            assert_eq!(r.code, 2, "{}{}", r.stdout, r.stderr);
+            continue;
+        }
+        let r = run(
+            &[
+                "expiry",
+                &good,
+                literal,
+                family,
+                "--json",
+                "--timeout",
+                HANG_SECS,
+            ],
+            None,
+        );
+        assert_eq!(r.code, 2, "{family}: {}{}", r.stdout, r.stderr);
+        let lines = json_lines(&r.stdout);
+        assert_eq!(lines.len(), 1, "no row, only the result: {}", r.stdout);
+        assert_eq!(field(&lines[0], "outcome"), Some("usage"));
+        assert!(
+            field(&lines[0], "error").unwrap().contains(why),
+            "{}",
+            r.stdout
+        );
+    }
+    assert_eq!(count.load(Ordering::SeqCst), 0, "nothing was connected to");
+}
+
+/// A row without an address has the same members as a row with one, `null`.
+#[test]
+fn a_target_that_was_never_connected_has_the_address_members_as_null() {
+    let r = run(
+        &[
+            "expiry",
+            "name.invalid:443",
+            "--json",
+            "--timeout",
+            HANG_SECS,
+        ],
+        None,
+    );
+    assert_eq!(r.code, 7, "{}{}", r.stdout, r.stderr);
+    let lines = json_lines(&r.stdout);
+    let row = &lines[0];
+    assert_eq!(field(row, "status"), Some("unchecked"));
+    for member in ["peer", "address", "port", "address_source"] {
+        assert_eq!(row.get(member), Some(&J::Null), "{member}: {}", r.stdout);
+    }
+    // And one that was reached has all four.
+    let l = Listener::p256(&[]);
+    let r = run(
+        &["expiry", &l.target(), "--json", "--timeout", HANG_SECS],
+        None,
+    );
+    assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
+    let lines = json_lines(&r.stdout);
+    let row = &lines[0];
+    assert_eq!(field(row, "peer"), Some(l.target().as_str()));
+    assert_eq!(field(row, "address"), Some("127.0.0.1"));
+    assert_eq!(num(row, "port"), Some(f64::from(l.addr.port())));
+    assert_eq!(field(row, "address_source"), Some("literal"));
+}
+
+/// `expiry` has no flag that promises output it never shows.
+#[test]
+fn expiry_takes_no_flag_whose_effect_it_does_not_show() {
+    let spec = tlskit_cli::expiry::spec();
+    for gone in ["ocsp", "sct", "no-ocsp", "no-sct"] {
+        assert!(!spec.flags.iter().any(|f| f.name == gone), "--{gone}");
+    }
+    let r = run(&["expiry", "127.0.0.1:1", "--ocsp"], None);
+    assert_eq!(r.code, 2, "{}", r.stderr);
+    assert!(r.stderr.contains("unknown flag `--ocsp`"), "{}", r.stderr);
+    let quiet = spec.flags.iter().find(|f| f.name == "quiet").unwrap();
+    assert!(
+        quiet.help.starts_with("no table") && !quiet.help.contains("handshake report"),
+        "{}",
+        quiet.help
+    );
+}
+
+/// `ok` is about dates. Every run says, on stderr and beside the table, that nothing was validated: a self-signed
+/// chain, a chain for another name and an intercepted one are `ok` here too when their dates are far off.
+#[test]
+fn expiry_says_that_nothing_was_validated() {
+    let l = Listener::p256(&[]);
+    let good = l.target();
+    let r = run(&["expiry", &good, "--timeout", HANG_SECS], None);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert_eq!(
+        r.stderr.trim_end(),
+        tlskit_cli::expiry::NOT_TRUSTED,
+        "{}",
+        r.stderr
+    );
+    assert!(
+        r.stderr.starts_with("NOT TRUSTED: ")
+            && r.stderr
+                .contains("No chain was validated, no name was checked")
+            && r.stderr
+                .contains("`ok` means not expiring within the window"),
+        "{}",
+        r.stderr
+    );
+    assert!(
+        r.stdout.lines().nth(1).unwrap().contains(" ok "),
+        "{}",
+        r.stdout
+    );
+    assert!(
+        !r.stdout.contains("NOT TRUSTED"),
+        "the table is alone on stdout: {}",
+        r.stdout
+    );
+    // Also when the answer is not `ok`: before the summary line of the non-zero exit.
+    let r = run(
+        &[
+            "expiry",
+            &good,
+            "--within",
+            "36500d",
+            "--timeout",
+            HANG_SECS,
+        ],
+        None,
+    );
+    assert_eq!(r.code, 6, "{}", r.stderr);
+    assert!(r.stderr.starts_with("NOT TRUSTED: "), "{}", r.stderr);
+    assert_eq!(r.stderr.lines().count(), 2, "{}", r.stderr);
+    // --quiet drops it with the table: the exit code is then all there is.
+    let r = run(&["expiry", &good, "--quiet", "--timeout", HANG_SECS], None);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert!(
+        r.stdout.is_empty() && r.stderr.is_empty(),
+        "{}{}",
+        r.stdout,
+        r.stderr
+    );
+    // JSON says it in the result, as before, and prints no line.
+    let r = run(&["expiry", &good, "--json", "--timeout", HANG_SECS], None);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert!(r.stderr.is_empty(), "{}", r.stderr);
+    assert_eq!(
+        field(json_lines(&r.stdout).last().unwrap(), "trust"),
+        Some("none")
+    );
+    // The help says what `ok` is.
+    let r = run(&["expiry", "--help"], None);
+    assert!(
+        r.stdout.contains("NOTHING IS TRUSTED OR VALIDATED")
+            && r.stdout.contains("the status `ok` says only")
+    );
 }

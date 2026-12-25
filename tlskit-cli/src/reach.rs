@@ -180,6 +180,8 @@ pub struct Reach {
     pub steps: Vec<Box<dyn PreTls>>,
     /// What the steps of `--proxy` and `--starttls` learned, for the report ([`crate::pretls`]).
     pub notes: crate::pretls::Notes,
+    /// What the command has to say before the first connection ([`crate::pretls::warn`]).
+    pub warnings: Vec<String>,
 }
 
 /// A connected stream on which every pre-TLS step has finished.
@@ -209,6 +211,23 @@ pub fn address_json(peer: SocketAddr, source: AddressSource) -> Vec<(&'static st
     ]
 }
 
+/// As [`address_json`] for a row that may have no address (a target that did not resolve): the same four members,
+/// `null` then, so that a reader finds the same names in every row.
+#[must_use]
+pub fn address_json_or_null(
+    peer: Option<(SocketAddr, AddressSource)>,
+) -> Vec<(&'static str, Json)> {
+    match peer {
+        Some((p, s)) => address_json(p, s),
+        None => vec![
+            ("peer", Json::Null),
+            ("address", Json::Null),
+            ("port", Json::Null),
+            ("address_source", Json::Null),
+        ],
+    }
+}
+
 /// Parses the value of `--address`: `1.2.3.4`, `1.2.3.4:443`, `::1`, `[::1]` or `[::1]:443`. Never a name.
 ///
 /// # Errors
@@ -216,6 +235,7 @@ pub fn address_json(peer: SocketAddr, source: AddressSource) -> Vec<(&'static st
 /// Anything else, with what the flag takes.
 pub fn parse_address(text: &str) -> Result<(IpAddr, Option<u16>), String> {
     let bad = || {
+        let text = crate::names::safe_text(text);
         format!(
             "--address: `{text}` is not an IP address with an optional port (1.2.3.4, 1.2.3.4:443, ::1, [::1]:443); a name goes in the target"
         )
@@ -247,6 +267,7 @@ impl Reach {
             family: Family::Any,
             steps: Vec::new(),
             notes: crate::pretls::Notes::default(),
+            warnings: Vec::new(),
         }
     }
 
@@ -254,9 +275,30 @@ impl Reach {
     ///
     /// # Errors
     ///
-    /// A target that is not `HOST:PORT`, a bad `--address`, `--ipv4` with `--ipv6`, an address of the other family
-    /// than the one asked for, or what [`crate::pretls::apply`] refuses.
+    /// A target that is not `HOST:PORT`, a bad `--address`, `--ipv4` with `--ipv6`, an address or an IP literal of the
+    /// other family than the one asked for, or what [`crate::pretls::apply`] refuses.
     pub fn from_args(args: &Args, target: &str) -> Result<Self, String> {
+        Self::build(args, target, None)
+    }
+
+    /// As [`Reach::from_args`], with the pre-TLS flags already read: for a command with many targets.
+    ///
+    /// # Errors
+    ///
+    /// As [`Reach::from_args`].
+    pub fn from_plan(
+        args: &Args,
+        target: &str,
+        plan: &crate::pretls::Plan,
+    ) -> Result<Self, String> {
+        Self::build(args, target, Some(plan))
+    }
+
+    fn build(
+        args: &Args,
+        target: &str,
+        plan: Option<&crate::pretls::Plan>,
+    ) -> Result<Self, String> {
         let target = Target::parse(target)?;
         let family = match (args.flag("ipv4"), args.flag("ipv6")) {
             (true, true) => return Err("--ipv4 and --ipv6 exclude each other".to_owned()),
@@ -280,9 +322,24 @@ impl Reach {
             family,
             steps: Vec::new(),
             notes: crate::pretls::Notes::default(),
+            warnings: Vec::new(),
         };
         // `--proxy` and `--starttls`, for the commands that have them: the tunnel, then the upgrade.
-        crate::pretls::apply(args, &mut reach)?;
+        match plan {
+            Some(p) => p.apply(&mut reach)?,
+            None => crate::pretls::apply(args, &mut reach)?,
+        }
+        // An IP literal that is dialled (the target, or the proxy) is checked against the family here, with the
+        // flags, and not when the connection is made: a command with many targets would otherwise have connected to
+        // some of them before it found the mistake on its own command line.
+        if reach.address.is_none() {
+            let dial = reach.dial.as_ref().unwrap_or(&reach.target);
+            if let Ok(ip) = dial.host.parse::<IpAddr>() {
+                if !family.admits(&ip) {
+                    return Err(format!("{ip} is not an {} address", family.name()));
+                }
+            }
+        }
         Ok(reach)
     }
 

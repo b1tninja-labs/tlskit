@@ -2,8 +2,9 @@
 //!
 //! The saved format is what the tool itself writes, so nothing has to be converted by hand:
 //!
-//! * the stdout of `tlskit cert HOST:PORT --json` (its lines `connected`, `observation` and `result`; the `observation`
-//!   object is the one that is read, and it may also stand alone, on one line or reformatted over several);
+//! * the file `tlskit cert HOST:PORT --save FILE` writes (the `observation` object alone), or the stdout of
+//!   `tlskit cert HOST:PORT --json` (its lines `connected`, `observation` and `result`; the `observation` object is the
+//!   one that is read, on one line or reformatted over several);
 //! * the object of `tlskit cert FILE --json` (`"event":"cert"` with `certificates`): a chain without a connection;
 //! * the PEM text of `--save-chain`, or one DER certificate: a chain without a connection.
 //!
@@ -17,6 +18,8 @@
 //! reader makes of one is unpredictable, and a file that shows one value to a person and another to this tool is not a
 //! baseline), refuses a `\u` escape that is half of a surrogate pair, and refuses a number that is not a whole number
 //! (the saved format has none). Error messages give a position, never the content.
+
+use std::collections::BTreeSet;
 
 use crate::certs;
 use crate::common::chain_json;
@@ -180,6 +183,9 @@ impl Reader<'_> {
                 }
                 self.i += 1;
                 let mut v: Vec<(String, Json)> = Vec::new();
+                // The names seen, beside the members in their order: looking a name up among the members would cost a
+                // file with one very wide object the square of its width.
+                let mut seen: BTreeSet<String> = BTreeSet::new();
                 self.ws();
                 if self.b.get(self.i) == Some(&b'}') {
                     self.i += 1;
@@ -191,7 +197,7 @@ impl Reader<'_> {
                         return self.err("expected a member name");
                     }
                     let name = self.string()?;
-                    if v.iter().any(|(n, _)| *n == name) {
+                    if !seen.insert(name.clone()) {
                         return self.err("an object names a member twice");
                     }
                     self.ws();
@@ -557,7 +563,7 @@ fn load_json(text: &str) -> Result<Saved, String> {
         }
         (None, _) => {
             return Err(
-                "no `observation` object: save one with `tlskit cert HOST:PORT --json` (a run that failed writes none)"
+                "no `observation` object: save one with `tlskit cert HOST:PORT --save FILE` (a run that failed writes none)"
                     .to_owned(),
             );
         }
@@ -586,6 +592,14 @@ pub fn load(raw: &[u8]) -> Result<Saved, String> {
     if raw.len() > MAX_SAVED {
         return Err(format!("larger than {MAX_SAVED} octets"));
     }
+    // The byte order mark of UTF-16 (the encoding form RFC 8259 section 8.1 does not allow between systems): what a
+    // redirect in Windows PowerShell writes. It is named, because the generic message below would not help.
+    if raw.starts_with(&[0xff, 0xfe]) || raw.starts_with(&[0xfe, 0xff]) {
+        return Err(
+            "the file is UTF-16 text (it starts with a UTF-16 byte order mark), as a shell redirect on Windows writes it; this tool reads UTF-8. Save the observation with `tlskit cert HOST:PORT --save FILE`, or the chain with `--save-chain FILE`"
+                .to_owned(),
+        );
+    }
     let lead = raw
         .strip_prefix(b"\xef\xbb\xbf")
         .unwrap_or(raw)
@@ -598,7 +612,7 @@ pub fn load(raw: &[u8]) -> Result<Saved, String> {
     let is_pem = raw.windows(11).take(4096).any(|w| w == b"-----BEGIN ");
     let bad = |e: String| {
         format!(
-            "neither a saved observation (`tlskit cert HOST:PORT --json`), nor a PEM chain (`--save-chain`), nor a DER certificate: {e}"
+            "neither a saved observation (`tlskit cert HOST:PORT --save FILE`), nor a PEM chain (`--save-chain`), nor a DER certificate: {e}"
         )
     };
     let chain = certs::certificates_from_bytes(raw).map_err(bad)?;
