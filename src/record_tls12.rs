@@ -450,7 +450,7 @@ impl Tls12Cipher {
     }
 
     /// [`Tls12Cipher::seal`] with the header part of the MAC input or additional data given as `aad` (the Connection ID
-    /// form of RFC 9146 section 5 for a `tls12_cid` record, whose `plaintext` is the DTLSInnerPlaintext).
+    /// form of RFC 9146 section 5 for a `tls12_cid` record, whose `plaintext` is the `DTLSInnerPlaintext`).
     pub(crate) fn seal_aad(
         &self,
         aad: &Aad<'_>,
@@ -1133,9 +1133,11 @@ mod tests {
         let r = open_cbc::<Counting<H>>(
             aes,
             &MAC_KEY[..H::OUTPUT_LEN],
-            5,
-            ContentType::ApplicationData,
-            TLS12_VERSION,
+            &Aad::Std {
+                seq: 5,
+                ct: ContentType::ApplicationData,
+                version: TLS12_VERSION,
+            },
             fragment,
         );
         (r, take_counts())

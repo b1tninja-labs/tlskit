@@ -12,7 +12,7 @@
 //!
 //! [`DtlsSender::set_connection_id`] and [`DtlsReceiver::set_connection_id`] switch the protected epochs (1 and up) to
 //! the `tls12_cid` record of RFC 9146 sections 4 and 5: the outer type 25, the CID before the length field, the real
-//! content type and optional zero padding inside the encryption (the DTLSInnerPlaintext), and the CID in the MAC input
+//! content type and optional zero padding inside the encryption (the `DTLSInnerPlaintext`), and the CID in the MAC input
 //! or additional data. Plaintext records never carry one. The negotiation of the `connection_id` extension is the
 //! engines' (`docs/notes/dtls12-cid.md`).
 
@@ -897,7 +897,7 @@ impl DtlsReceiver {
     }
 
     /// A `tls12_cid` record (RFC 9146 sections 4 and 5): checked and decrypted with the CID in the additional data or
-    /// MAC input, the DTLSInnerPlaintext split into content and real type, the padding removed.
+    /// MAC input, the `DTLSInnerPlaintext` split into content and real type, the padding removed.
     fn open_record_cid(
         &mut self,
         h: &DtlsHeader,
