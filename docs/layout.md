@@ -13,7 +13,7 @@ below still lists every name a user of this crate sees.
 | `tlskit` | `.` (root: `src/`, `tests/`) | the sans-I/O core described below | no (`no_std` + `alloc`) | forbidden |
 | `tlskit-io` | `tlskit-io/` | operating-system entropy (`os`), `clock`, blocking TCP and UDP drivers; depends on `tlskit` by path (`docs/notes/tlskit-io.md`) | yes | only in `src/os.rs` |
 | `tlskit-pki` | `tlskit-pki/` | the thin adapter over the first-party `pemkit` and `x509kit`: private keys into tlskit's key types, certificate keys and SHA-256 pins (the core's `spki` and `pin`, re-exported) and a display-only certificate summary; sibling path dependencies on `pemkit` and `x509kit` only (`berkit` is reached through them and is not named; `docs/notes/tlskit-pki.md`); not a validator | yes | forbidden |
-| `tlskit-cli` | `tlskit-cli/` | the `tlskit` command line (`connect`, `listen`, `dtls`, `probe`, `inspect`, `cert`, `expiry`, `suites`, `groups`, `sigalgs`, `versions`) as a library plus the binary; depends on `tlskit`, `tlskit-io` and `tlskit-pki` by path (`docs/notes/cli.md`) | yes | forbidden |
+| `tlskit-cli` | `tlskit-cli/` | the `tlskit` command line (`connect`, `listen`, `dtls`, `probe`, `inspect`, `cert`, `expiry`, `diff`, `suites`, `groups`, `sigalgs`, `versions`) as a library plus the binary; depends on `tlskit`, `tlskit-io` and `tlskit-pki` by path (`docs/notes/cli.md`) | yes | forbidden |
 
 Members keep their own `src/` and `tests/`; their tests are named in `ROADMAP.md` as `tlskit-io/tests/<module>::name`
 (`tests/roadmap_rows.rs`). The rest of this file describes the core.
@@ -98,6 +98,7 @@ kept in step with the directory:
 - `audit-tls12.md`: the mutation audit of the TLS 1.2 engines (`tls12`, `tls12_msg`, `tls12_events`, `tls12_cbc`, `tls12_resume`, `tls12_server`, `tls12_server_resume`; `tests/audit_tls12.rs`).
 - `c2sp-survey.md`: research on C2SP material that could be added to `primarysource`; no code.
 - `cbc12.md`: the TLS 1.2 CBC-HMAC suites in the client (`tls12`, `tests/tls12_cbc.rs`).
+- `cli-diff.md`: `tlskit diff`: comparing what servers present, every address of one name and a saved observation; the saved format and its reader, decisions, mutation table (`tlskit-cli/src/diff.rs`, `tlskit-cli/src/saved.rs`, `tlskit-cli/tests/diff.rs`).
 - `cli.md`: the `tlskit` command line: design, flags, trust, exit codes, JSON, key log, session file, the core accessors it needed, the manual interop runs (`tlskit-cli/`).
 - `compliance-dtls.md`: the DTLS conformance matrices of RFC 6347 and RFC 9147 (`docs/compliance/`, `tests/compliance_sync.rs`): sources read, decisions D4a and D4b, mutation checks.
 - `compliance-rfc9846.md`: the RFC 9846 conformance matrix `docs/compliance/rfc9846.tsv`: what was read, what the pass changed, the mutation table (`tests/compliance_sync.rs`, `tests/compliance_rfc9846.rs`).

@@ -26,6 +26,7 @@ pub mod cert;
 pub mod certs;
 pub mod common;
 pub mod connect;
+pub mod diff;
 pub mod dtls_cmd;
 pub mod expiry;
 pub mod facts;
@@ -39,6 +40,7 @@ pub mod observe;
 pub mod out;
 pub mod probe;
 pub mod reach;
+pub mod saved;
 pub mod session;
 pub mod show;
 pub mod trust;
@@ -59,12 +61,14 @@ Commands:
   inspect FILE|-         decode a captured TLS or DTLS byte stream
   cert FILE|HOST:PORT    show the certificates of a file, or the chain a server presents (nothing is trusted)
   expiry HOST:PORT...    when the certificates of some servers expire
+  diff HOST:PORT...      what two or more servers present, compared (or every address of one name, or a saved observation)
   suites, groups, sigalgs, versions
                          what this build supports, with code points and the default offer (no network)
 
 Every command takes long flags only (`--flag value` or `--flag=value`) and `--help`; `tlskit help <command>` prints the same.
 Exit codes: 0 ok, 1 handshake or peer failure, 2 usage, 3 trust failure, 4 I/O or timeout, 5 closed without close_notify.
 `expiry` adds: 6 a certificate has expired or is expiring, 7 a target could not be checked.
+`diff` adds: 8 the sides differ (and 7 as `expiry`).
 Trust: no trust store exists yet; pin a server with --pin, or use --insecure in a lab. `cert` and `expiry` only look.
 One value for a script: `--show FIELD[,FIELD]` on connect and cert. Another address for the same name: `--address`.
 ";
@@ -111,6 +115,14 @@ fn examples(name: &str) -> &'static [&'static str] {
             "tlskit expiry a.example:443 b.example:8443 --within 14d",
             "tlskit expiry --targets-file hosts.txt --within 12h --json --concurrency 16",
         ],
+        "diff" => &[
+            "tlskit diff a.example:443 b.example:443",
+            "tlskit diff www.example:443 --all-addresses",
+            "tlskit diff 192.0.2.1:443 192.0.2.2:443 --sni www.example --all",
+            "tlskit cert www.example:443 --json > saved.json",
+            "tlskit diff --against saved.json www.example:443 --quiet",
+            "tlskit diff --against chain.pem www.example:443 --all-addresses --json",
+        ],
         "suites" => &["tlskit suites", "tlskit suites --json"],
         "groups" => &["tlskit groups", "tlskit groups --json"],
         "sigalgs" => &["tlskit sigalgs", "tlskit sigalgs --json"],
@@ -138,6 +150,9 @@ fn exit_codes(name: &str) -> &'static str {
         }
         "expiry" => {
             "0 every certificate of every target is valid for longer than --within, 2 usage, 6 some certificate has expired, expires within --within or is not valid yet, 7 none of that, but some target could not be checked (not reached, handshake failed, unreadable certificate)."
+        }
+        "diff" => {
+            "0 every target was observed and no compared field differs, 1 the file of --against is not a saved observation or chain, 2 usage, 4 the file of --against could not be read, or the name of --all-addresses does not resolve, 7 no field differs, but some target could not be observed (not reached, handshake failed), 8 some compared field differs (8 wins over 7)."
         }
         "suites" | "groups" | "sigalgs" | "versions" => "0 ok, 2 usage.",
         _ => {
@@ -178,6 +193,7 @@ fn help_for(words: &[String]) -> i32 {
         ["inspect"] => inspect::spec(),
         ["cert"] => cert::spec(),
         ["expiry"] => expiry::spec(),
+        ["diff"] => diff::spec(),
         ["suites"] => facts::suites_spec(),
         ["groups"] => facts::groups_spec(),
         ["sigalgs"] => facts::sigalgs_spec(),
@@ -240,6 +256,7 @@ pub fn run(argv: &[String]) -> i32 {
         "inspect" => with_spec(&inspect::spec(), rest, inspect::run),
         "cert" => with_spec(&cert::spec(), rest, cert::run),
         "expiry" => with_spec(&expiry::spec(), rest, expiry::run),
+        "diff" => with_spec(&diff::spec(), rest, diff::run),
         "suites" => with_spec(&facts::suites_spec(), rest, facts::run_suites),
         "groups" => with_spec(&facts::groups_spec(), rest, facts::run_groups),
         "sigalgs" => with_spec(&facts::sigalgs_spec(), rest, facts::run_sigalgs),

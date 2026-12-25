@@ -15,6 +15,8 @@ tlskit cert chain.pem                                       # display-only summa
 tlskit cert example.org:443                                 # the chain a server presents: observed, NOT trusted
 tlskit cert example.org:443 --show expiry,spki-pin          # bare values for a script, one per line
 tlskit expiry a.example:443 b.example:443 --within 14d      # exit 6 when a certificate is expiring, 7 when unchecked
+tlskit diff www.example:443 --all-addresses                 # every address of the name compared: exit 8 when they differ
+tlskit diff --against saved.json www.example:443            # against a saved `cert HOST:PORT --json`
 tlskit connect example.org:443 --pin ... --address 192.0.2.7   # that address, the name stays for SNI
 tlskit suites                                               # also groups, sigalgs, versions: what the build supports
 tlskit help connect                                         # the help of one command

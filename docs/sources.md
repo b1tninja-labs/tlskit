@@ -648,3 +648,34 @@ formatting characters lists code points from memory of the Unicode Bidirectional
 U+202E, U+2066 to U+2069); it was **not** read through a tool (`unicode_search` refuses until the owner accepts the
 publisher's terms for the Unicode files, `PRIMARYSOURCE_UNICODE_ACCEPT_TERMS`), so the list is **unverified** against UAX #9. It
 only widens what is escaped: a character missing from it is printed as before this change.
+
+## `tlskit diff` and the reader of a saved observation (branch `cli-diff`, 2026-12-25; `docs/notes/cli-diff.md`)
+
+Through `rfc_read` and `rfc_errata`. This change adds no wire format and no handshake: every live side of a comparison is the
+observation of the section above. What was read is the grammar of the one format the new reader takes, JSON, because the
+saved file of `diff --against` is the JSON the tool itself writes.
+
+* RFC 8259 (INTERNET STANDARD, current, 2017-12; STD 90 per verified erratum 5210) section 2 (a JSON text is `ws value ws`;
+  the six structural characters; `ws` is space, horizontal tab, line feed and carriage return), section 3 (the three literal
+  names, which MUST be lowercase), section 4 (objects; the names within an object SHOULD be unique, and ¶4: when they are not,
+  the behaviour of software that receives the object is unpredictable), section 6 (`number = [ minus ] int [ frac ] [ exp ]`,
+  `int = zero / ( digit1-9 *DIGIT )`), section 7 (strings: the characters that MUST be escaped, the two-character escapes
+  `\" \\ \/ \b \f \n \r \t`, `\uXXXX` with four hex digits of either case, and a character beyond the Basic Multilingual
+  Plane as the 12-character sequence of its UTF-16 surrogate pair), section 8.1 (UTF-8; a parser MAY ignore a byte order mark),
+  section 8.2 (an unpaired surrogate such as `\uDEAD` is allowed by the ABNF and the behaviour of software that receives one
+  is unpredictable) and section 9 (a parser MUST accept all conforming texts and MAY set limits on the size of texts, the depth
+  of nesting, the range and precision of numbers and the length and character contents of strings).
+* The errata of RFC 8259 (`rfc_errata`, verified ones): 5318 (section 7, the solidus in the `unescaped` rule: editorial, the
+  reader takes `/` both escaped and unescaped), 7383 (section 3, capitalisation of hex in the ABNF), 7600 (section 6, the
+  sentence on leading zeros: they are not allowed in the integer component beyond the units digit, which is what the ABNF says
+  and what the reader does), 7603 (section 1, "code points" for "characters") and 5210 (the STD number).
+
+**Where the reader is narrower than the grammar, under the limits section 9 allows:** a number with a fraction or an exponent,
+or one that does not fit 64 bits, is refused (the saved format has whole numbers only); half a surrogate pair is refused; an
+object that names a member twice is refused (section 4 only says SHOULD; a baseline that could be read two ways is not one);
+nesting is followed 32 deep, 100,000 values and 4 MiB at most. So `tlskit_cli::saved::parse_values` is **not** a general JSON
+parser in the sense of section 9 ¶1 and is not offered as one: it reads what `tlskit_cli::json` writes.
+
+**Not read, and why it is not needed:** the PEM and DER forms of a saved chain go through the existing `certs::certificates_from_bytes`
+(RFC 7468, read for the section above) and `tlskit_pki::summary`. The field names of the comparison are the tool's own. No code
+point, message layout or section number of TLS was needed or written for this change.
