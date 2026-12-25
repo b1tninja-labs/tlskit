@@ -16,6 +16,7 @@ use tlskit_pki::{pem, summary};
 use crate::args::{Args, Flag};
 use crate::certs;
 use crate::common::csv;
+use crate::detail::{self, Detail, Fact};
 use crate::names;
 
 /// One thing `--show` prints.
@@ -59,6 +60,8 @@ pub enum Field {
     ChainLength,
     /// The address the connection went to, `IP:PORT`.
     Address,
+    /// A value of the handshake detail ([`crate::detail`]).
+    Detail(Fact),
 }
 
 /// Every field: its name, the field, whether it needs a connection, and what it is.
@@ -147,6 +150,96 @@ pub const FIELDS: &[(&str, Field, bool, &str)] = &[
         true,
         "address the connection went to",
     ),
+    (
+        "server-extensions",
+        Field::Detail(Fact::ServerExtensions),
+        true,
+        "extensions the server sent (HelloRetryRequest, ServerHello, EncryptedExtensions), comma separated",
+    ),
+    (
+        "ocsp-staple",
+        Field::Detail(Fact::OcspStaple),
+        true,
+        "the stapled OCSP response for the leaf as hex (empty when none); NOT decoded or verified",
+    ),
+    (
+        "scts",
+        Field::Detail(Fact::Scts),
+        false,
+        "signed certificate timestamps as source:certificate:log-id:time:algorithm, comma separated; NOT verified",
+    ),
+    (
+        "sct-count",
+        Field::Detail(Fact::SctCount),
+        false,
+        "number of signed certificate timestamps",
+    ),
+    (
+        "client-cert-requested",
+        Field::Detail(Fact::ClientCertRequested),
+        true,
+        "yes or no: whether the server asked for a client certificate",
+    ),
+    (
+        "client-cert-sigalgs",
+        Field::Detail(Fact::ClientCertSigalgs),
+        true,
+        "signature schemes of that request, comma separated",
+    ),
+    (
+        "client-cert-types",
+        Field::Detail(Fact::ClientCertTypes),
+        true,
+        "TLS 1.2 certificate types of that request, comma separated",
+    ),
+    (
+        "server-groups",
+        Field::Detail(Fact::ServerGroups),
+        true,
+        "the server's supported_groups, comma separated (empty when not sent)",
+    ),
+    (
+        "tickets",
+        Field::Detail(Fact::Tickets),
+        true,
+        "number of session tickets received",
+    ),
+    (
+        "ticket-lifetime",
+        Field::Detail(Fact::TicketLifetime),
+        true,
+        "lifetime of the first session ticket in seconds (empty when none)",
+    ),
+    (
+        "early-data-limit",
+        Field::Detail(Fact::EarlyDataLimit),
+        true,
+        "early data limit of the first ticket that allows 0-RTT, in octets (empty when none)",
+    ),
+    (
+        "hello-retry",
+        Field::Detail(Fact::HelloRetry),
+        true,
+        "yes or no: whether the server sent a HelloRetryRequest",
+    ),
+    (
+        "record-size-limit",
+        Field::Detail(Fact::RecordSizeLimit),
+        true,
+        "negotiated record size limit (always empty: the tool does not offer the extension)",
+    ),
+    (
+        "chain-order",
+        Field::Detail(Fact::ChainOrder),
+        false,
+        "ok, out-of-order, unlinked or unknown: the chain's issuing order by name (no signature checked)",
+    ),
+    (
+        "root-sent",
+        Field::Detail(Fact::RootSent),
+        false,
+        "yes, no or unknown: whether a self-issued certificate is in the chain",
+    ),
 ];
 
 /// The names of [`FIELDS`], comma separated, for messages and help.
@@ -166,7 +259,7 @@ pub fn show_flags() -> Vec<Flag> {
         Flag {
             name: "show",
             value: Some("FIELD[,FIELD]"),
-            help: "print only these values on stdout, one per line in the order asked, no label: fingerprint, spki-fingerprint, pin, spki-pin, subject, issuer, serial, not-before, not-after, expiry (days left), sans, key, version, suite, group, sigalg, alpn, chain-length, address",
+            help: "print only these values on stdout, one per line in the order asked, no label: fingerprint, spki-fingerprint, pin, spki-pin, subject, issuer, serial, not-before, not-after, expiry (days left), sans, key, version, suite, group, sigalg, alpn, chain-length, address, server-extensions, ocsp-staple (hex), scts, sct-count, client-cert-requested, client-cert-sigalgs, client-cert-types, server-groups, tickets, ticket-lifetime, early-data-limit, hello-retry, record-size-limit, chain-order, root-sent",
         },
         Flag {
             name: "cert-index",
@@ -293,6 +386,16 @@ impl ShowOpts {
         })
     }
 
+    /// Whether the run should wait for the session tickets a TLS 1.3 server sends after the handshake: `--show` names
+    /// a ticket field.
+    #[must_use]
+    pub fn wants_ticket_field(&self) -> bool {
+        self.fields.iter().flatten().any(|f| match f {
+            Field::Detail(fact) => fact.about_tickets(),
+            _ => false,
+        })
+    }
+
     /// Whether `--save-chain -` was asked for: stdout then carries the PEM text and nothing else.
     #[must_use]
     pub fn chain_on_stdout(&self) -> bool {
@@ -315,6 +418,8 @@ pub struct Connection {
     pub alpn: Option<Vec<u8>>,
     /// Where the connection went.
     pub peer: SocketAddr,
+    /// The handshake detail, for the fields of [`crate::detail`].
+    pub detail: Option<Detail>,
 }
 
 /// Whole days from `now` to `not_after` (Unix seconds), rounded down: 0 on the last day, negative once it has passed.
@@ -406,6 +511,15 @@ pub fn values(
                     .as_deref()
                     .map_or_else(String::new, names::printable),
                 Field::Address => connection(*f)?.peer.to_string(),
+                Field::Detail(fact) => detail::show_value(
+                    *fact,
+                    chain,
+                    if fact.needs_connection() {
+                        connection(*f)?.detail.as_ref()
+                    } else {
+                        conn.and_then(|c| c.detail.as_ref())
+                    },
+                )?,
             })
         })
         .collect()

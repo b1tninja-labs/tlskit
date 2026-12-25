@@ -15,10 +15,11 @@ use crate::certs;
 use crate::common::{
     ClientSettings, Failure, chain_json, client_flags, now_unix_ms, result_json, timeout_secs,
 };
+use crate::detail;
 use crate::inspect::read_input;
 use crate::json::Json;
 use crate::names::{self, hex};
-use crate::observe::{Observation, observe, widened};
+use crate::observe::{Observation, observe_with, widened};
 use crate::out::{Out, exit};
 use crate::reach::{Reach, Target, address_json, reach_flags};
 use crate::show::{self, ShowOpts, Stdout};
@@ -35,9 +36,26 @@ pub fn spec() -> Spec {
     flags.extend(show::show_flags());
     flags.extend(reach_flags());
     flags.extend(client_flags());
+    flags.extend([
+        Flag {
+            name: "no-ocsp",
+            value: None,
+            help: "do not ask the server to staple an OCSP response (a server is asked by default; with --legacy-tls only when --ocsp is given)",
+        },
+        Flag {
+            name: "no-sct",
+            value: None,
+            help: "do not ask the server for Signed Certificate Timestamps in the handshake (a server is asked by default)",
+        },
+        Flag {
+            name: "ticket-wait",
+            value: Some("MS"),
+            help: "after a TLS 1.3 handshake, wait up to MS milliseconds for the session tickets the server sends (default 250; 0 does not wait)",
+        },
+    ]);
     Spec {
         name: "cert",
-        summary: "Show certificates: every certificate of a PEM or DER FILE (`-` is stdin), or the chain the server at HOST:PORT presents.\nSubject, issuer, validity, key, serial, names, SHA-256 fingerprints of the certificate and of its public key, and the --pin texts; for a server also the version, suite, group and signature scheme of the handshake.\nNOTHING IS TRUSTED OR VALIDATED: a server is only observed (one handshake, no application data, the handshake signature checked against the leaf key). `connect` is the command that decides trust.\nThe flags from --address to --timeout apply to HOST:PORT only.",
+        summary: "Show certificates: every certificate of a PEM or DER FILE (`-` is stdin), or the chain the server at HOST:PORT presents.\nSubject, issuer, validity, key, serial, names, SHA-256 fingerprints of the certificate and of its public key, and the --pin texts; for a server also the version, suite, group and signature scheme of the handshake.\nFor a server also the handshake detail: its extensions by name and code point, the stapled OCSP response (octets only: NOT decoded, NOT verified), signed certificate timestamps (decoded, NOT verified), a request for a client certificate, its supported_groups, a HelloRetryRequest, session ticket facts, and whether the chain is in issuing order by name. The server is asked for the staple and the timestamps unless --no-ocsp or --no-sct says otherwise.\nNOTHING IS TRUSTED OR VALIDATED: a server is only observed (one handshake, no application data, the handshake signature checked against the leaf key). `connect` is the command that decides trust.\nThe flags from --address on apply to HOST:PORT only.",
         positionals: &["FILE|HOST:PORT|-"],
         flags,
     }
@@ -61,6 +79,7 @@ fn connection_flag_given(args: &Args) -> Option<&'static str> {
         .into_iter()
         .chain(reach_flags())
         .map(|f| f.name)
+        .chain(["no-ocsp", "no-sct", "ticket-wait"])
         .filter(|n| !matches!(*n, "json" | "quiet"))
         .find(|n| args.flag(n) || args.value(n).is_some())
 }
@@ -152,14 +171,12 @@ fn run_file(args: &Args, path: &str) -> i32 {
         return exit::OK;
     }
     if args.flag("json") {
-        println!(
-            "{}",
-            Json::obj(vec![
-                ("event", Json::str("cert")),
-                ("certificates", chain_json(&chain))
-            ])
-            .encode()
-        );
+        let mut members = vec![
+            ("event", Json::str("cert")),
+            ("certificates", chain_json(&chain)),
+        ];
+        members.extend(detail::chain_json_members(&chain));
+        println!("{}", Json::obj(members).encode());
         return exit::OK;
     }
     if args.flag("quiet") {
@@ -172,8 +189,17 @@ fn run_file(args: &Args, path: &str) -> i32 {
     for l in chain_lines(&chain) {
         report.line(&l);
     }
+    report.line("chain facts (by name only: nothing here is validated)");
+    for l in detail::chain_lines(&chain) {
+        report.line(&l);
+    }
     exit::OK
 }
+
+/// How long `cert HOST:PORT` waits for TLS 1.3 session tickets unless `--ticket-wait` says otherwise.
+pub const DEFAULT_TICKET_WAIT_MS: u64 = 250;
+/// The most `--ticket-wait` accepts.
+pub const MAX_TICKET_WAIT_MS: u64 = 60_000;
 
 /// The line every observation carries, in words nobody can read as "verified".
 pub const NOT_TRUSTED: &str = "NOT TRUSTED: this is an observation. The chain was not validated, no name was checked and nothing was pinned; `tlskit connect --pin` decides trust.";
@@ -199,10 +225,30 @@ fn target_inner(
     extra: &mut Vec<(&'static str, Json)>,
 ) -> Result<(), Failure> {
     let reach = Reach::from_args(args, target).map_err(Failure::usage)?;
-    let settings =
+    let mut settings =
         widened(ClientSettings::from_args(args, &reach.target.host).map_err(Failure::usage)?);
+    for (yes, no) in [("ocsp", "no-ocsp"), ("sct", "no-sct")] {
+        if args.flag(yes) && args.flag(no) {
+            return Err(Failure::usage(format!(
+                "--{yes} and --{no} exclude each other"
+            )));
+        }
+    }
+    // Looking at a server asks for what there is to see. The staple is not asked of a legacy peer unless --ocsp says
+    // so: the TLS 1.0 and 1.1 engine does not read a CertificateStatus message.
+    settings.ocsp = args.flag("ocsp") || (!args.flag("no-ocsp") && settings.legacy_floor.is_none());
+    settings.sct = !args.flag("no-sct");
     settings.config().map_err(Failure::usage)?;
     let timeout = Duration::from_secs(timeout_secs(args).map_err(Failure::usage)?);
+    let ticket_wait = args
+        .number("ticket-wait")
+        .map_err(|e| Failure::usage(e.0))?
+        .unwrap_or(DEFAULT_TICKET_WAIT_MS);
+    if ticket_wait > MAX_TICKET_WAIT_MS {
+        return Err(Failure::usage(format!(
+            "--ticket-wait is at most {MAX_TICKET_WAIT_MS} milliseconds"
+        )));
+    }
     let opts = ShowOpts::from_args(args, true, Stdout::Free).map_err(Failure::usage)?;
     let report = Report {
         to_stderr: opts.chain_on_stdout(),
@@ -210,7 +256,18 @@ fn target_inner(
     let plain = !out.json && !out.quiet && opts.fields.is_none();
     extra.push(("trust", Json::str("none")));
 
-    let seen = match observe(&reach, &settings, timeout) {
+    // Tickets are waited for when something will show them: the report, the JSON, or a ticket field of --show.
+    let tickets_shown = if opts.fields.is_some() {
+        opts.wants_ticket_field()
+    } else {
+        plain || out.json
+    };
+    let seen = match observe_with(
+        &reach,
+        &settings,
+        timeout,
+        tickets_shown.then_some(Duration::from_millis(ticket_wait)),
+    ) {
         Ok(o) => o,
         Err(e) => {
             if let Some((peer, source)) = e.peer {
@@ -334,6 +391,8 @@ fn report_lines(target: &str, o: &Observation) -> Vec<String> {
         "  timing       connected in {:.1} ms, handshake {:.1} ms",
         o.connect_ms, o.handshake_ms
     ));
+    v.extend(o.detail.lines());
+    v.push(o.detail.tickets_line());
     v.push(format!(
         "certificate chain, {} certificate(s) (display only: nothing here is validated)",
         o.chain.len()

@@ -18,6 +18,7 @@ use tlskit_io::random;
 use tlskit_io::tcp::TcpDriver;
 
 use crate::common::{ClientSettings, Failure, chain_json, classify};
+use crate::detail::{self, Detail};
 use crate::json::Json;
 use crate::names;
 use crate::out::exit;
@@ -60,6 +61,8 @@ pub struct Observation {
     pub chain: Vec<Vec<u8>>,
     /// The stapled OCSP responses, as (certificate entry, octets); counted, never read.
     pub ocsp: Vec<(usize, usize)>,
+    /// What else the handshake showed ([`crate::detail`]).
+    pub detail: Detail,
 }
 
 /// An observation that did not complete.
@@ -84,6 +87,7 @@ impl Observation {
             scheme: self.scheme,
             alpn: self.alpn.clone(),
             peer: self.peer,
+            detail: Some(self.detail.clone()),
         }
     }
 
@@ -148,6 +152,8 @@ impl Observation {
             ("connect_ms", Json::UInt(self.connect_ms as u64)),
             ("handshake_ms", Json::UInt(self.handshake_ms as u64)),
             ("chain", chain_json(&self.chain)),
+            ("detail", Json::obj(self.detail.json_members())),
+            ("tickets", self.detail.tickets_json()),
         ]);
         Json::obj(v)
     }
@@ -183,6 +189,22 @@ pub fn observe(
     reach: &Reach,
     settings: &ClientSettings,
     timeout: Duration,
+) -> Result<Observation, Box<ObserveError>> {
+    observe_with(reach, settings, timeout, None)
+}
+
+/// As [`observe`], and after a TLS 1.3 handshake waits up to `ticket_wait` for the session tickets the server sends
+/// after it, so that their facts are in [`Observation::detail`]. Nothing is sent meanwhile, and application data that
+/// arrives is dropped.
+///
+/// # Errors
+///
+/// As [`observe`].
+pub fn observe_with(
+    reach: &Reach,
+    settings: &ClientSettings,
+    timeout: Duration,
+    ticket_wait: Option<Duration>,
 ) -> Result<Observation, Box<ObserveError>> {
     let fail = |failure: Failure, peer, chain| {
         Box::new(ObserveError {
@@ -237,6 +259,11 @@ pub fn observe(
         return Err(fail(failure, peer, rec.chain.clone()));
     }
     let handshake_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let waited = ticket_wait
+        .filter(|w| !w.is_zero() && driver.engine().version() == Some(ProtocolVersion::Tls13));
+    if let Some(wait) = waited {
+        detail::await_tickets(&mut driver, wait, tls::Client::tickets_received);
+    }
     let engine = driver.engine();
     let (version, suite, group, alpn) = (
         engine.version(),
@@ -244,6 +271,7 @@ pub fn observe(
         engine.named_group(),
         engine.alpn_protocol(),
     );
+    let facts = detail::Engine::of(engine);
     // The observation is over: say goodbye and drop the connection. Nothing was sent on it.
     let _ = driver.close();
     let rec = rec.borrow();
@@ -262,5 +290,15 @@ pub fn observe(
         alpn,
         chain: rec.chain.clone(),
         ocsp: rec.ocsp.clone(),
+        detail: Detail {
+            version,
+            group,
+            engine: facts,
+            asked_ocsp: settings.ocsp_offered(),
+            asked_sct: settings.sct_offered(),
+            staples: rec.staples.clone(),
+            chain: rec.chain.clone(),
+            ticket_wait_ms: waited.map(|w| u64::try_from(w.as_millis()).unwrap_or(u64::MAX)),
+        },
     })
 }

@@ -161,6 +161,7 @@ fn attempt(way: &Way<'_>, sni: &str, c: &Candidate, timeout: Duration) -> Outcom
             .then_some(c.version),
         fallback_scsv: false,
         ocsp: c.ocsp,
+        sct: false,
         cnsa2: false,
         external_psk: None,
     };

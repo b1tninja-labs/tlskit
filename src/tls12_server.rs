@@ -140,6 +140,10 @@ pub struct Credential {
     /// client that sent `status_request` (RFC 6066 section 8). Never parsed here; the caller keeps it fresh. `None`:
     /// nothing is stapled (the server then does not answer the extension).
     pub ocsp_response: Option<Vec<u8>>,
+    /// A `SignedCertificateTimestampList` for the leaf (RFC 6962 section 3.3), sent as the `extension_data` of a
+    /// `signed_certificate_timestamp` extension of the `ServerHello` to a client that offered that extension (RFC 6962
+    /// section 3.3.1: only to such a client). Never parsed here. `None`, or an empty list: nothing is sent.
+    pub sct_list: Option<Vec<u8>>,
 }
 
 impl Credential {
@@ -151,7 +155,15 @@ impl Credential {
             signer: Some(signer),
             rsa_decryption_key: None,
             ocsp_response: None,
+            sct_list: None,
         }
+    }
+
+    /// Sets [`Credential::sct_list`].
+    #[must_use]
+    pub fn with_signed_certificate_timestamps(mut self, list: Vec<u8>) -> Self {
+        self.sct_list = Some(list);
+        self
     }
 
     /// Sets [`Credential::ocsp_response`].
@@ -303,6 +315,7 @@ enum Ephemeral {
 }
 
 /// What the `ClientHello` said, after structural checks.
+#[allow(clippy::struct_excessive_bools)] // independent facts of the hello, each read separately
 struct Hello<'a> {
     version: u16,
     random: [u8; 32],
@@ -321,6 +334,8 @@ struct Hello<'a> {
     status_ocsp: bool,
     /// `max_fragment_length` (RFC 6066 section 4).
     max_fragment: Option<MaxFragmentLength>,
+    /// `signed_certificate_timestamp` was offered (RFC 6962 section 3.3.1).
+    sct: bool,
 }
 
 /// What selection chose.
@@ -387,6 +402,7 @@ fn parse_client_hello(body: &[u8], dtls: bool) -> Step<Hello<'_>> {
         ticket: None,
         status_ocsp: false,
         max_fragment: None,
+        sct: false,
     };
     // Extensions are present exactly when octets follow the compression methods (RFC 5246 section 7.4.1.2).
     if !r.is_empty() {
@@ -503,6 +519,8 @@ fn parse_extension<'a>(h: &mut Hello<'a>, t: u16, mut data: Reader<'a>) -> Step<
         }
         // The ticket (empty: the client asks for one), RFC 5077 section 3.2.
         SESSION_TICKET_EXT => h.ticket = Some(data.peek_rest()),
+        // `signed_certificate_timestamp` (IANA value 18, RFC 6962 section 3.3.1).
+        18 => h.sct = true,
         // Unknown extensions are ignored (RFC 5746 section 3.6).
         _ => {}
     }
@@ -1514,6 +1532,10 @@ impl ServerHandshake {
             .ocsp_response
             .clone()
             .filter(|r| h.status_ocsp && !r.is_empty());
+        let sct = self.credentials[choice.credential]
+            .sct_list
+            .clone()
+            .filter(|l| h.sct && !l.is_empty());
         let mut out = Vec::new();
         // ServerHello (RFC 5246 section 7.4.1.3): a session id only when a cache is configured and no ticket is issued.
         let mut w = Writer::new();
@@ -1549,6 +1571,13 @@ impl ServerHandshake {
                 // RFC 6066 section 8: the CertificateStatus message needs this extension, with empty data.
                 w.u16(extension_type::STATUS_REQUEST);
                 w.u16(0);
+            }
+            if let Some(list) = &sct {
+                w.u16(18);
+                w.vec16(|w| {
+                    w.bytes(list);
+                    Ok(())
+                })?;
             }
             if ecc && h.point_formats.is_some() {
                 w.u16(extension_type::EC_POINT_FORMATS);

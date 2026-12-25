@@ -54,7 +54,7 @@ New public fields on structs that are not `non_exhaustive` (a struct literal tha
 | `tlskit` | `tls10::Offered` | `alpn` |
 | `tlskit` | `tls12::Config` | `alpn`, `request_certificate_status` |
 | `tlskit` | `tls12::Offered` | `alpn`, `status_request` |
-| `tlskit` | `tls12_server::Credential` | `ocsp_response` |
+| `tlskit` | `tls12_server::Credential` | `ocsp_response`, `sct_list` |
 | `tlskit` | `tls12_server::ServerConfig` | `require_server_name` |
 | `tlskit` | `tls13::Config` | `client_certificate_types`, `server_certificate_types`, `signature_algorithms_cert` |
 | `tlskit` | `tls13::ExtraSecrets` | `kem_secrets` |
@@ -62,9 +62,11 @@ New public fields on structs that are not `non_exhaustive` (a struct literal tha
 | `tlskit` | `tls13_server::CredentialInfo` | `issuers` |
 | `tlskit` | `tls13_server::CredentialRequest` | `certificate_authorities` |
 | `tlskit` | `tls13_server::ServerConfig` | `client_certificate_types`, `unrecognized_name` |
-| `tlskit` | `tls13_server::ServerCredential` | `issuers` |
-| `tlskit-cli` | `common::ClientSettings` | `cnsa2`, `external_psk`, `ocsp` |
-| `tlskit-cli` | `trust::AuthRecord` | `ocsp` |
+| `tlskit` | `tls13_server::ServerCredential` | `issuers`, `sct_list` |
+| `tlskit-cli` | `common::ClientSettings` | `cnsa2`, `external_psk`, `ocsp`, `sct` |
+| `tlskit-cli` | `observe::Observation` | `detail` |
+| `tlskit-cli` | `show::Connection` | `detail` |
+| `tlskit-cli` | `trust::AuthRecord` | `ocsp`, `staples` |
 
 New variants of enums that are not `non_exhaustive` (an exhaustive `match` needs new arms):
 
@@ -74,6 +76,7 @@ New variants of enums that are not `non_exhaustive` (an exhaustive `match` needs
 | `tlskit` | `sigverify::PublicKeyMaterial` | `MlDsa` |
 | `tlskit` | `tls::ConfigError` | `ExternalPsk` |
 | `tlskit-cli` | `json::Json` | `Int` |
+| `tlskit-cli` | `show::Field` | `Detail` |
 | `tlskit` | `tls::Event`, `tls12::Event`, `tls13_client::Event` | `CertificateStatus` |
 | `tlskit` | `tls13::ClientExtension` | `CertificateAuthorities`, `ClientCertificateType`, `ServerCertificateType`, `SignatureAlgorithmsCert`, `StatusRequest` |
 | `tlskit` | `tls13_server::ServerExtension` | `SupportedGroups` |
@@ -81,7 +84,7 @@ New variants of enums that are not `non_exhaustive` (an exhaustive `match` needs
 | `tlskit-pki` | `key::PrivateKey` | `MlDsa`, `P521`, `RsaPss` |
 | `tlskit-pki` | `spki::PublicKey` | `MlDsa`, `RsaPss` |
 
-Also: the trait `tlskit_cli::connect::View` has a new required method, `external_psk`.
+Also: the trait `tlskit_cli::connect::View` has two new required methods, `external_psk` and `handshake_detail`.
 
 ### Added
 
@@ -96,6 +99,29 @@ Also: the trait `tlskit_cli::connect::View` has a new required method, `external
   `expiry` (days left), `sans`, `key`, `version`, `suite`, `group`, `sigalg`, `alpn`, `chain-length`, `address`.
   `--cert-index N` picks the certificate; `--save-chain PATH` writes the presented chain as PEM (`-` for stdout on `cert`).
   `connect --show` decides trust first and exchanges no data.
+* `tlskit connect` and `tlskit cert HOST:PORT` print the **handshake detail**: the server's extensions by name and code
+  point (ServerHello, EncryptedExtensions, HelloRetryRequest), the key share group, the server's `supported_groups`, a
+  request for a client certificate (schemes, TLS 1.2 certificate types, the names of the acceptable CAs), whether the chain
+  is in issuing order and whether a root was sent (by name only: no certificate signature is checked), and the facts of the
+  session tickets (how many, lifetime, early data limit) without the tickets. The stapled **OCSP response is shown as
+  octets and is not decoded or verified**: no first-party OCSP decoder exists yet, and the report says so. **Signed
+  certificate timestamps are decoded and not verified** (log id, timestamp, signature algorithm), from the TLS extension and
+  from the certificate. No record size limit is negotiated: the tool does not offer the extension. `--json` carries all of
+  it (`detail` and `tickets`), and `--show` gains `server-extensions`, `ocsp-staple`, `scts`, `sct-count`,
+  `client-cert-requested`, `client-cert-sigalgs`, `client-cert-types`, `server-groups`, `tickets`, `ticket-lifetime`,
+  `early-data-limit`, `hello-retry`, `record-size-limit`, `chain-order` and `root-sent`. `cert FILE` shows the chain order
+  and the embedded timestamps of a file.
+* `tlskit cert HOST:PORT` asks the server for the staple and the timestamps by default (`--no-ocsp`, `--no-sct`), and waits up
+  to `--ticket-wait MS` (250) for the tickets of a TLS 1.3 server. `tlskit connect` gains `--sct` beside `--ocsp`.
+* `tlskit::tls::Client` reports the server's handshake messages as received, read-only: `server_hello_extensions`,
+  `encrypted_extensions`, `hello_retry_request_extensions`, `certificate_entry_extensions`, `certificate_request_info`
+  (`auth::CertificateRequestInfo`), `ticket_info` and `tickets_received` (`resume::TicketInfo`, which holds no ticket). The
+  engines have the same accessors (`tls13::Handshake`, `tls12::Handshake`, `tls10::Client::server_hello_extensions`).
+* `tlskit::tls::Config::with_signed_certificate_timestamps` offers `signed_certificate_timestamp` (RFC 6962), off unless
+  called; the crate hands the answer to the caller and parses none of it. The test-peer servers can send a list
+  (`with_signed_certificate_timestamps` on `tls13_server::ServerCredential` and `tls12_server::Credential`).
+* `tlskit_pki::facts`: the subject and issuer names of a certificate as octets, a DER name as text, and the SCT list a
+  certificate embeds. Display only; nothing is verified.
 * `tlskit expiry TARGET...` (and `--targets-file PATH`) says when the certificates of several servers expire, as a table or
   `--json` lines, with `--within DURATION` (default `30d`) and `--concurrency N`. Exit 6 when a certificate has expired,
   expires within the window or is not valid yet; exit 7 when a target could not be checked.

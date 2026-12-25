@@ -2,8 +2,9 @@
 
 The adapter between [`tlskit`](https://github.com/b1tninja-labs/tlskit) and the first-party `pemkit` (PEM and private-key
 containers) and `x509kit` (the X.509 reader): a private key into tlskit's key types, a certificate's public key into
-the material `tlskit::sigverify` checks a handshake signature with, SHA-256 certificate and public-key pins, and a
-**display-only** certificate summary.
+the material `tlskit::sigverify` checks a handshake signature with, SHA-256 certificate and public-key pins, a
+**display-only** certificate summary, and (`facts`) a few facts a report shows beside it: the subject and issuer names of a
+certificate as octets, a DER name as text, and the signed certificate timestamp list a certificate embeds, none of them verified.
 
 **This is not a certificate validator.** It checks no chain, name, validity period or revocation; `summary` is for showing
 a person what a server sent, never for deciding trust. Encrypted private keys are refused (`Error::EncryptedKey`):

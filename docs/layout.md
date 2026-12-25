@@ -99,6 +99,7 @@ kept in step with the directory:
 - `c2sp-survey.md`: research on C2SP material that could be added to `primarysource`; no code.
 - `cbc12.md`: the TLS 1.2 CBC-HMAC suites in the client (`tls12`, `tests/tls12_cbc.rs`).
 - `cli.md`: the `tlskit` command line: design, flags, trust, exit codes, JSON, key log, session file, the core accessors it needed, the manual interop runs (`tlskit-cli/`).
+- `cli-handshake-detail.md`: the handshake detail of `connect` and `cert HOST:PORT` (server extensions, OCSP staple as octets, SCTs, certificate request, tickets, chain order), the read-only core accessors it needed, `tlskit_pki::facts`, decisions and the mutation table (`tlskit-cli/src/detail.rs`, `tlskit-cli/src/sct.rs`, `tests/handshake_detail.rs`).
 - `compliance-dtls.md`: the DTLS conformance matrices of RFC 6347 and RFC 9147 (`docs/compliance/`, `tests/compliance_sync.rs`): sources read, decisions D4a and D4b, mutation checks.
 - `compliance-rfc9846.md`: the RFC 9846 conformance matrix `docs/compliance/rfc9846.tsv`: what was read, what the pass changed, the mutation table (`tests/compliance_sync.rs`, `tests/compliance_rfc9846.rs`).
 - `dtls13-record.md`: the DTLS 1.3 record layer (`dtls13`, with the private `dtls13_keys`): sources read, decisions, rows closed and left (`tests/dtls13.rs`).

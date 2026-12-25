@@ -648,3 +648,40 @@ formatting characters lists code points from memory of the Unicode Bidirectional
 U+202E, U+2066 to U+2069); it was **not** read through a tool (`unicode_search` refuses until the owner accepts the
 publisher's terms for the Unicode files, `PRIMARYSOURCE_UNICODE_ACCEPT_TERMS`), so the list is **unverified** against UAX #9. It
 only widens what is escaped: a character missing from it is printed as before this change.
+
+## The handshake detail of the command line (branch `cli-handshake-detail`, 2026-12-25; `docs/notes/cli-handshake-detail.md`)
+
+Through `rfc_read`, `rfc_grep`, `rfc_info`, `rfc_errata`, `iana_lookup`, `iana_search` and `itu_read`. The note has the table of
+what was read and what was not; the facts the code rests on:
+
+* RFC 6962 (EXPERIMENTAL, 2013-06, **obsolete**, superseded by RFC 9162; `rfc_info`) section 3.2 (the structure of a
+  `SignedCertificateTimestamp`: `Version` with `v1(0)`, a 32 octet `LogID`, a `uint64` timestamp in milliseconds since the
+  epoch, `CtExtensions<0..2^16-1>`, a `digitally-signed` element), section 3.3 (`opaque SerializedSCT<1..2^16-1>` in
+  `sct_list<1..2^16-1>`; a client skips SCTs of a version it does not know; the X.509v3 extension 1.3.6.1.4.1.11129.2.4.2
+  holds the list as an OCTET STRING) and section 3.3.1 (the ClientHello extension `signed_certificate_timestamp` has empty
+  `extension_data`; a server sends SCTs only to a client that sent it). Its one verified erratum (eid 3686) is on section 4.2
+  and does not touch these. RFC 6962 is used although obsolete because its extension and its certificate extension are the ones
+  deployed; RFC 9162 was **not read** beyond its status, and its `transparency_info` extension is not offered. SCT signature
+  verification (sections 3.1 and 3.4, not read) is not built.
+* RFC 9846 section 4.5.1.1 (in TLS 1.3 the OCSP response and the SCTs travel in extensions of the CertificateEntry; in TLS 1.2
+  and below an SCT list is a ServerHello extension), section 4.3 paragraphs 5 to 10 with table 1 (which lists only Recommended
+  extensions, so `signed_certificate_timestamp` is not in it), section 4.5.1 paragraphs 7 and 8 (the order of the certificate
+  list and the omitted trust anchor) and section 4.7.1 paragraphs 8, 9 and 11 (`ticket_lifetime`, `max_early_data_size`).
+* RFC 5246 (obsolete; the TLS 1.2 wire text) section 4.7 (`DigitallySigned`: a `SignatureAndHashAlgorithm` and
+  `opaque signature<0..2^16-1>`) and section 7.4.1.4.1 (the `HashAlgorithm` values `none(0)` to `sha512(6)` and the
+  `SignatureAlgorithm` values `anonymous(0)`, `rsa(1)`, `dsa(2)`, `ecdsa(3)`), by which an SCT's algorithm is named; section
+  7.4.2 paragraph 9 by search only. RFC 5077 section 3.3 by search only (`uint32 ticket_lifetime_hint`).
+* RFC 5280 section 7.1 paragraphs 1 to 7: distinguished names are compared after string preparation, so the octet comparison of
+  `tlskit_pki::facts::names` is stricter than a validator's, and the reports say "by name only".
+* IANA "TLS ExtensionType Values" (file updated 2026-11-30): value 18 `signed_certificate_timestamp` (TLS 1.3: CH, CR, CT; not
+  Recommended; RFC 6962) and value 28 `record_size_limit` (CH, EE; RFC 8449). IANA "TLS ClientCertificateType Identifiers":
+  `rsa_sign(1)`, `dss_sign(2)`, `rsa_fixed_dh(3)`, `dss_fixed_dh(4)`, `rsa_ephemeral_dh_RESERVED(5)`,
+  `dss_ephemeral_dh_RESERVED(6)`, `fortezza_dms_RESERVED(20)`, `ecdsa_sign(64)`, `rsa_fixed_ecdh(65)`, `ecdsa_fixed_ecdh(66)`,
+  `gost_sign256(67)`, `gost_sign512(68)`.
+* Rec. ITU-T X.690 (02/2021) clauses 8.1.2.2 to 8.1.2.5 (the identifier octet), 8.1.3.4 and 8.1.3.5 (the short and the long
+  length form), 10.1 (DER: the definite form in the fewest octets) and 10.2 (no constructed string encodings), and Rec. ITU-T
+  X.680 (02/2021) clause 23.2 (OCTET STRING is universal 4): the one header `tlskit_pki::facts::octet_string_contents` reads.
+
+**Not read, and so not built:** RFC 6960 (an OCSP response is shown as octets and marked not decoded) and RFC 8449
+(`record_size_limit` is not offered). **Unverified:** no third-party peer was involved; the SCT lists and the stapled response
+of the tests are octets built in the tests from the structure definitions above.

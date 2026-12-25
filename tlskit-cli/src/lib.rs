@@ -26,6 +26,7 @@ pub mod cert;
 pub mod certs;
 pub mod common;
 pub mod connect;
+pub mod detail;
 pub mod dtls_cmd;
 pub mod expiry;
 pub mod facts;
@@ -39,6 +40,7 @@ pub mod observe;
 pub mod out;
 pub mod probe;
 pub mod reach;
+pub mod sct;
 pub mod session;
 pub mod show;
 pub mod trust;
@@ -84,6 +86,7 @@ fn examples(name: &str) -> &'static [&'static str] {
             "tlskit connect lab:4433 --pin sha256:<hex> --cert client.pem --key client.key",
             "tlskit connect example.org:443 --pin spki-sha256:<hex> --address 192.0.2.7",
             "tlskit connect example.org:443 --pin spki-sha256:<hex> --show version,suite,alpn",
+            "tlskit connect example.org:443 --pin spki-sha256:<hex> --ocsp --sct --json",
         ],
         "listen" => &[
             "tlskit listen 4433 --cert chain.pem --key key.pem --reply hello",
@@ -102,6 +105,9 @@ fn examples(name: &str) -> &'static [&'static str] {
             "tlskit cert example.org:443 --show expiry,not-after,spki-pin",
             "tlskit cert example.org:443 --address 192.0.2.7 --save-chain chain.pem",
             "tlskit cert example.org:443 --save-chain - > chain.pem",
+            "tlskit cert example.org:443 --show chain-order,root-sent,sct-count,tickets",
+            "tlskit cert example.org:443 --show ocsp-staple | xxd -r -p > staple.der",
+            "tlskit cert example.org:443 --no-ocsp --no-sct --ticket-wait 0",
             "tlskit cert chain.pem",
             "tlskit cert chain.pem --show fingerprint --cert-index 1",
             "tlskit cert server.der --json",

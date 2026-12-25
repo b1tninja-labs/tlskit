@@ -214,6 +214,30 @@ pub struct CertificateStatus<'a> {
     pub response: &'a [u8],
 }
 
+/// A server's request for a client certificate, as it was received in the handshake: what a caller shows to a person,
+/// or reads to decide which credential it should have configured. The engine has already answered the request from
+/// its own credentials by the time this can be read; nothing here changes that answer.
+///
+/// TLS 1.3 sends the lists as extensions of the `CertificateRequest` (RFC 9846 section 4.4.2); TLS 1.2 as the three
+/// fields of its message (RFC 5246 section 7.4.4). The distinguished names are opaque DER octets (the engines parse no
+/// X.509).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CertificateRequestInfo {
+    /// The protocol version of the handshake that carried the request.
+    pub version: ProtocolVersion,
+    /// TLS 1.2: the `certificate_types` (`ClientCertificateType` values), as sent. Empty for TLS 1.3, which has none.
+    pub certificate_types: Vec<u8>,
+    /// The `SignatureScheme` code points of `signature_algorithms` (TLS 1.2: `supported_signature_algorithms`), in the
+    /// server's order.
+    pub signature_algorithms: Vec<u16>,
+    /// TLS 1.3: the code points of `signature_algorithms_cert`, when the server sent that extension.
+    pub signature_algorithms_cert: Option<Vec<u16>>,
+    /// The `certificate_authorities`: DER distinguished names, in the server's order. Empty when it named none.
+    pub certificate_authorities: Vec<Vec<u8>>,
+    /// TLS 1.3: every extension of the request as `(type, extension_data)`, in the order sent. Empty for TLS 1.2.
+    pub extensions: Vec<(u16, Vec<u8>)>,
+}
+
 /// The caller's trust decision for a server. Implemented by the caller; the crate never supplies a default.
 pub trait Authenticator {
     /// Judges the server's certificate chain and its signature. Called once per handshake, after the engine has

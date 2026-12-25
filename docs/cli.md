@@ -96,16 +96,91 @@ The report goes to **stdout** (as for a file: the report is what you asked for):
 algorithm, serial, names, the SHA-256 fingerprints of the certificate and of its public key, and the two `--pin` texts.
 `--json` writes `connected`, `observation` and `result`; `observation` has `trust: "none"`, the fields of the `handshake`
 event of `connect` (`version`, `suite`, `suite_id`, `group`, `group_id`, `signature_scheme`, `signature`, `alpn`, `sni`,
-`ocsp`, `connect_ms`, `handshake_ms`) and the `chain`, whose entries now also carry `not_before_unix` and `not_after_unix`.
+`ocsp`, `connect_ms`, `handshake_ms`) and the `chain`, whose entries now also carry `not_before_unix` and `not_after_unix`,
+and the two members `detail` and `tickets` described under [The handshake detail](#the-handshake-detail).
 
 The offer is the default one plus `ecdsa_secp521r1_sha512` and `rsa_pss_pss_sha256/384/512`, so that a server with such a key
 can be looked at; the flags of `connect` that shape the hello (`--sni`, `--alpn`, `--min-version`, `--max-version`,
-`--legacy-tls`, `--suites`, `--groups`, `--sigalgs`, `--ocsp`, `--timeout`) work here too.
+`--legacy-tls`, `--suites`, `--groups`, `--sigalgs`, `--ocsp`, `--sct`, `--timeout`) work here too.
+
+**`cert HOST:PORT` asks for the stapled OCSP response and for signed certificate timestamps by default**, because looking is
+what it is for: the hello carries `status_request` and `signed_certificate_timestamp`. `--no-ocsp` and `--no-sct` leave them
+out (each excludes its positive twin). With `--legacy-tls` the staple is asked for only when `--ocsp` is given, because the
+TLS 1.0 and 1.1 engine does not read a `CertificateStatus` message. `--ticket-wait MS` (default 250, at most 60000, 0 does not
+wait) is how long the command reads after a TLS 1.3 handshake for the session tickets the server sends then; the wait ends
+40 ms after the first ticket, or when the server closes. It is skipped when nothing would show the tickets (`--quiet`, or a
+`--show` without a ticket field).
 
 **A file or a server?** The form of the argument decides, and the file system is not asked: `-` is standard input; an argument
 that reads as `HOST:PORT` (a host of letters, digits, `-`, `.` and `_`, or a bracketed IPv6 address, and a port from 1 to 65535)
 is a server; everything else is a file, so `chain.pem`, `C:\certs\a.pem` and `./a:443` are files. For a file whose name reads
 as `HOST:PORT`, say `--file`. A name without a port is a file (`tlskit cert example.org` says so and shows the server form).
+
+## The handshake detail
+
+`connect` (on stderr, after the negotiated parameters) and `cert HOST:PORT` (on stdout, before the chain) print a block
+headed `handshake detail (as received; nothing in this block is a trust decision)`:
+
+```text
+handshake detail (as received; nothing in this block is a trust decision)
+  ServerHello extensions      key_share(51) [69], supported_versions(43) [2]
+  EncryptedExtensions         server_name(0) [0]
+  HelloRetryRequest           yes: the server asked for a key share of secp256r1 (0x0017), with a cookie of 10 octets (key_share(51) [2], cookie(44) [12], supported_versions(43) [2])
+  key share group             secp256r1 (0x0017)
+  server supported_groups     not sent
+  record size limit           none negotiated: this tool offers neither record_size_limit nor max_fragment_length, so the protocol maximum applies
+  OCSP staple                 for certificate [0]: 1812 octets, sha256 3f0c...
+      NOT decoded: no first-party OCSP decoder exists yet, so the responder, the times and the certificate status are not shown
+      signature NOT verified; binding to the certificate NOT verified; this response says nothing this tool has checked
+      der 3082070f0a0100a08207083082070406092b0601050507300101048206f5... (--show ocsp-staple prints all of it)
+  SCTs (TLS extension)        asked for (signed_certificate_timestamp); none sent
+  SCTs (in certificate)       2 for certificate [0], signatures NOT verified: this tool knows no log and checks no SCT signature
+      v1  log <64 hex digits>  2026-12-04T20:28:36.007Z  ecdsa+sha256 (0x0403)
+      v1  log <64 hex digits>  2026-12-04T20:28:36.512Z  ecdsa+sha256 (0x0403)
+  client certificate request  none
+  chain order                 ok: each certificate is issued by the next (by name only; no certificate signature was checked)
+  root certificate            not sent (no certificate is self-issued)
+  session tickets             2 received within 250 ms of the handshake: lifetime 7200 s, no early data, ticket 233 octets, ... (the tickets themselves are not shown)
+```
+
+| Line | What it is, and what it is not |
+|---|---|
+| `ServerHello extensions`, `EncryptedExtensions` | every extension of the message as received, in the order sent, as `name(code point) [octets of extension_data]`; a type without a name is `unknown_extension(N)`. `EncryptedExtensions` is shown for TLS 1.3 only; the TLS 1.2 (and 1.0, 1.1) list is its `ServerHello`. At most 64 are listed, the rest counted. |
+| `HelloRetryRequest` | TLS 1.3 only: whether the server answered the first ClientHello with one, the group it asked a key share for and the length of its cookie. |
+| `key share group` | the group of the key exchange, with its code point (after a retry, the group asked for). |
+| `server supported_groups` | the list a TLS 1.3 server may send in `EncryptedExtensions` when it prefers another group than the one used; `not sent` otherwise. |
+| `record size limit` | always `none negotiated`: the tool offers neither `record_size_limit` nor `max_fragment_length`, so no server can answer one (the library does not implement RFC 8449; `ROADMAP.md` has the open row). |
+| `OCSP staple` | the stapled response as octets: its length, its SHA-256 and its first 32 octets. **It is not decoded and not verified**: no first-party OCSP decoder exists yet, so there is no responder, no time and no certificate status to show, and the block says `NOT decoded`, `signature NOT verified` and `binding to the certificate NOT verified` in those words. `--show ocsp-staple` prints the whole response as hex for a tool that does decode it. `not asked for` and `asked for (status_request); none stapled` are the other two states. |
+| `SCTs (TLS extension)`, `SCTs (in certificate)` | signed certificate timestamps (RFC 6962) from the `signed_certificate_timestamp` extension (the `ServerHello` in TLS 1.2 and below, the leaf's `CertificateEntry` in TLS 1.3) and from the certificate extension 1.3.6.1.4.1.11129.2.4.2, kept apart. Each version 1 SCT is shown with its log id (the SHA-256 of the log's key), its timestamp and the hash and signature algorithm of its signature. **None is verified**: the tool has no list of logs and checks no SCT signature, and each line that counts them says `signatures NOT verified`. An SCT of another version is counted and not decoded; a list that does not decode is reported as octets that do not decode. At most 32 per list are shown. SCTs inside an OCSP response are not looked for (the response is not decoded). |
+| `client certificate request` | whether the server asked this client to authenticate, with the signature schemes (and, TLS 1.3, the schemes it accepts in certificates), the TLS 1.2 certificate types, the names of the acceptable CAs as RFC 4514 text (a name that does not parse is shown as hex) and the extensions of the TLS 1.3 request. A TLS 1.0 or 1.1 request is not reported. |
+| `chain order` | `ok`, or `NOT in order` with the first certificate that is not issued by the one after it. **By name only**: the issuer of a certificate is compared, as octets, with the subject of the next; no certificate signature is checked, and the line says so. `out-of-order` means the same certificates in another order would chain by name; `unlinked` means some certificate is not on the issuer path from the leaf. |
+| `root certificate` | whether a self-issued certificate (subject equals issuer) was among those sent. Its signature is not checked, and a root a server sends is never a reason to trust it. |
+| `session tickets` | how many session tickets arrived, and for each (at most 64) its lifetime in seconds, the early data limit when it allows 0-RTT, and its length. **The ticket itself, its nonce and `ticket_age_add` are never shown or stored by this report.** `cert` says how long it waited; `connect` prints the line when the exchange is over. A TLS 1.2 server sends a ticket only to a client that offers `session_ticket`, which this tool does with `--session-file`. |
+
+`connect` asks for the staple with `--ocsp` and for the timestamps with `--sct`; `cert HOST:PORT` asks for both unless told not
+to. A `cert FILE` report ends with `chain facts (by name only: nothing here is validated)`: the `chain order`, `root
+certificate` and `SCTs (in certificate)` lines for the certificates of the file.
+
+**JSON.** `cert HOST:PORT --json` carries the detail as the members `detail` and `tickets` of its `observation` event;
+`connect --json` writes a `detail` event after `handshake` and a `tickets` event before `result`, whose `tickets` member is
+the count. `cert FILE --json` gains `chain_order` and `embedded_scts`. The members of `detail`:
+
+| Member | Value |
+|---|---|
+| `server_hello_extensions`, `encrypted_extensions` | arrays of `{type, name, bytes, data, truncated}` (`data` is hex, cut at 16384 octets); `encrypted_extensions` is null below TLS 1.3 |
+| `hello_retry_request` | null, or `{group: {id, name}, cookie_bytes, extensions}` |
+| `key_share_group` | `{id, name}` or null |
+| `server_supported_groups` | null, or an array of `{id, name}` |
+| `record_size_limit` | `{offered: false, negotiated: null}` |
+| `ocsp` | `{asked, stapled: [{certificate, bytes, sha256, decoded: false, signature: "not_verified", binding: "not_verified", der, truncated}]}` |
+| `scts` | `{asked, verified: false, from_extension_count, from_extension, from_certificate_count, from_certificate, errors}`; an SCT is `{source, certificate, verified: false, version, log_id, timestamp_ms, timestamp, signature_algorithm, signature_algorithm_id, signature_bytes, extensions_bytes}` |
+| `certificate_request` | null, or `{signature_schemes, signature_schemes_cert, certificate_types, certificate_authorities_count, certificate_authorities: [{name, der, truncated}], extensions}` |
+| `chain_order` | `{order, checked: "names_only", signatures_verified: false, first_break, off_path, root_sent, self_issued, reason}` |
+
+`tickets` is `{count, waited_ms, list: [{lifetime_seconds, early_data_limit, bytes}]}`.
+
+Everything in the block came from the peer: names and text are escaped as for certificates, lists are bounded, and a value that
+does not decode is shown as octets.
 
 ## One value for a script: `--show`, `--cert-index`, `--save-chain`
 
@@ -129,6 +204,15 @@ or a server) and on `connect`.
 | `sans` | the DNS names and IP addresses of the subject alternative name, comma separated |
 | `chain-length` | how many certificates were presented (or the file holds) |
 | `version`, `suite`, `group`, `sigalg`, `alpn`, `address` | of the connection: `TLS 1.3`, `TLS_AES_128_GCM_SHA256`, `x25519`, `ecdsa_secp256r1_sha256`, the protocol, `IP:PORT` |
+| `server-extensions` | the extensions the server sent (HelloRetryRequest, ServerHello, EncryptedExtensions), each once, as `name(code)`, comma separated |
+| `ocsp-staple` | the stapled OCSP response for the leaf as hex, empty when none (**not decoded, not verified**): `tlskit cert h:443 --show ocsp-staple \| xxd -r -p > staple.der` |
+| `scts`, `sct-count` | the signed certificate timestamps of the handshake and of the chain (**not verified**), each `source:certificate:log-id:time:0xHHSS`, comma separated; and how many there are. For a file: the embedded ones |
+| `client-cert-requested`, `client-cert-sigalgs`, `client-cert-types` | `yes` or `no`; the signature schemes of the request; its TLS 1.2 certificate types |
+| `server-groups` | the server's `supported_groups`, comma separated, empty when it sent none |
+| `tickets`, `ticket-lifetime`, `early-data-limit` | how many session tickets arrived; the lifetime of the first in seconds; the early data limit of the first that allows 0-RTT. `connect --show` with one of these waits 250 ms for TLS 1.3 tickets |
+| `hello-retry` | `yes` or `no` |
+| `record-size-limit` | always empty (the tool does not offer the extension) |
+| `chain-order`, `root-sent` | `ok`, `out-of-order`, `unlinked` or `unknown` (by name only); `yes`, `no` or `unknown`. Also for a file |
 
 * The certificate fields are about the leaf; `--cert-index N` picks another certificate of the chain (0 is the leaf).
 * A field that has no value on this connection (no ALPN protocol was chosen) is an **empty line**, so line N is always field N.
@@ -240,6 +324,8 @@ range `--min-version`/`--max-version 1.2|1.3`, `--suites`, `--groups`, `--sigalg
 in the certificate entry, TLS 1.2 in a `CertificateStatus` message) is counted and shown as `ocsp [entry] N octets (NOT validated:
 the tool parses no OCSP response)`, and is the `ocsp` array of the `handshake` event (`entry`, `bytes`). `none stapled` says the
 server sent none. Nothing is checked against it: this tool has no OCSP parser, so the line is information, not a trust decision.
+`--sct` sends `signed_certificate_timestamp` (RFC 6962 section 3.3.1) so that a server may send timestamps in the handshake;
+they are decoded and shown in the handshake detail, never verified. A hello whose ceiling is TLS 1.1 or lower carries neither.
 
 **Trust.** No trust store exists yet: the default is to refuse (exit 3) and print the chain and the `--pin` lines that would
 admit it. `--pin sha256:<hex>` (the leaf certificate) or `--pin spki-sha256:<hex>` (its public key), comma separated;
@@ -248,8 +334,9 @@ the mode, the handshake signature is verified under the leaf key. Names, validit
 
 ### `connect --json`
 
-One object per line: `warning` (`--insecure`, a legacy version), `connected`, `chain` (on a failure), `handshake`,
-`keylog`, `data_sent`, `data_received`, `closed`, and always last `result`. The `handshake` event:
+One object per line: `warning` (`--insecure`, a legacy version), `connected`, `chain` (on a failure), `handshake`, `detail`,
+`keylog`, `data_sent`, `data_received`, `closed`, `tickets`, and always last `result`. `detail` and `tickets` are described
+under [The handshake detail](#the-handshake-detail). The `handshake` event:
 
 | Field | Meaning |
 |---|---|
@@ -267,7 +354,7 @@ One object per line: `warning` (`--insecure`, a legacy version), `connected`, `c
 | `chain` | the certificates, each with `index`, `sha256`, `spki_sha256`, `subject`, `issuer`, `not_before`, `not_after`, `serial`, `public_key`, `sans` and `display_only: true` |
 
 The `result` line repeats `version`, `suite`, `group`, `signature_scheme`, `alpn`, `sni`, `early_data`, `resumed`, `trust`,
-`certificates`, `bytes_sent`, `bytes_received` and `peer` on a success. Application data is counted, never written, in
+`certificates`, `bytes_sent`, `bytes_received`, `tickets` (how many session tickets arrived) and `peer` on a success. Application data is counted, never written, in
 `--json` mode, and no secret appears. The certificate fields are **display only**, from `tlskit-pki`'s summary, never a trust decision.
 
 ### Bounds
@@ -278,6 +365,9 @@ The `result` line repeats `version`, `suite`, `group`, `signature_scheme`, `alpn
   is accepted: at the limit the output stops, the connection is dropped and the run ends with exit 4 and the counts.
 * A peer that sends nothing is bounded by `--timeout`, a slow one by `--idle`; every record is bounded by the record layer
   (no length from the peer is trusted); `inspect` reads at most 16 MiB.
+* The handshake detail lists at most 64 extensions, schemes, CA names and tickets and 32 timestamps per list and counts the
+  rest; the facts of at most 16 tickets and 16 stapled responses are kept; hex in the JSON is cut at 16384 octets per value
+  (`truncated` says so); at most 32 certificates are examined for order and embedded timestamps.
 * The binary is run against scripted hostile servers (noise, an HTTP answer, plaintext alerts, an oversized record, a lying
   handshake length, a truncated record, an unknown content type, an immediate close, silence): it exits 1, 4 or 5 and prints a
   result line, never a panic (`tlskit-cli/tests/mvp.rs`).
@@ -368,6 +458,10 @@ suites and groups. Externally provisioned PSKs are library-only.
 ## What remains
 
 * **No trust store** (no chain validation): pin or `--insecure`. The certificate-path crate is `certpath`, not published.
+* **A stapled OCSP response is not decoded** (no first-party OCSP decoder yet): it is shown as octets and marked as such, and
+  nothing is concluded from it. **Signed certificate timestamps are decoded and not verified** (no list of logs). **No record
+  size limit** is offered (`record_size_limit` is not implemented). The certificate request of a TLS 1.0 or 1.1 server is not
+  reported. `ROADMAP.md` has an open row for each.
 * Encrypted private keys are refused (above); no password input path exists.
 * `listen` serves one connection at a time and is a test peer; `dtls listen` serves one association; the TLS 1.2 test
   server has no ALPN; `listen --groups` serves `secp521r1` (TLS 1.3 and 1.2) and the ffdhe groups (TLS 1.3 only, RFC 10015),

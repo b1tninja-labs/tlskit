@@ -15,6 +15,7 @@
 //! | [`pin`] | [`tlskit::pin`]: an [`tlskit::auth::Authenticator`] that pins the leaf's public key and verifies the handshake signature under it |
 //! | [`spki`] | [`tlskit::spki`] with this crate's errors: an x509kit `SubjectPublicKeyInfo` into [`tlskit::sigverify::PublicKeyMaterial`], SHA-256 fingerprints and pins |
 //! | [`summary`] | a certificate summary for display from x509kit's typed accessors, **never a trust decision** |
+//! | [`facts`] | the subject and issuer names of a certificate as octets, a DER name as text, and the SCT list a certificate embeds (RFC 6962 section 3.3), for a report; **nothing verified** |
 //!
 //! ```
 //! let text = tlskit_pki::pem::encode("CERTIFICATE", &[0x30, 0x00]).unwrap();
@@ -24,6 +25,7 @@
 //! ```
 
 pub mod error;
+pub mod facts;
 pub mod key;
 pub use pemkit::pem;
 pub use tlskit::pin;
