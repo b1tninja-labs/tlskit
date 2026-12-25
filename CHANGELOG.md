@@ -103,6 +103,15 @@ Also: the trait `tlskit_cli::connect::View` has a new required method, `external
   `dtls connect`): connect to that address, or only to that family, while the name stays for SNI and the report. The report
   and the JSON (`address`, `port`, `address_source`) say which address was used. A name's addresses are now tried in turn
   (at most 8) instead of the first only.
+* `--starttls PROTOCOL` on `tlskit connect`, `cert`, `expiry` and `probe` upgrades a cleartext connection before the
+  handshake: `smtp`, `lmtp`, `imap`, `pop3`, `ftp`, `ldap`, `xmpp`, `xmpp-server`, `postgres`, `mysql`, `nntp`, `sieve`. A
+  server that does not offer TLS is refused (exit 1, `starttls_refused`); cleartext behind the go-ahead (the STARTTLS
+  injection) ends the run; the greeting and the capabilities are in the report and in a `pre_tls` JSON event, marked
+  untrusted. `--starttls-name` sets the name inside the exchange.
+* `--proxy URL` on the same commands tunnels through `http://` (CONNECT), `socks5://` or `socks5h://`, with
+  `--proxy-auth-file` (one line `USER:PASSWORD`; Basic, or SOCKS5 username/password; never from the command line) and
+  `--proxy-header`. A proxy that refuses is exit 4, `proxy_refused`. A tunnel and an upgrade compose. In the library:
+  `tlskit_cli::pretls`, `tlskit_cli::starttls`, `tlskit_cli::proxy`, and the field `tlskit_cli::reach::Reach::notes`.
 * `tlskit suites`, `tlskit groups`, `tlskit sigalgs` and `tlskit versions` list what the build supports, with the IANA code
   point, the protocol versions, whether the default offer includes it and why not (`legacy`, `post-quantum`, `opt-in`,
   `library`), as a table or `--json`. The lists are asked of the library, and a test offers every 16-bit value to the engines.

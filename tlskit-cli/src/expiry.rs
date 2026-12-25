@@ -60,6 +60,7 @@ pub fn spec() -> Spec {
         },
     ];
     flags.extend(reach_flags());
+    flags.extend(crate::pretls::flags());
     flags.extend(client_flags());
     Spec {
         name: "expiry",

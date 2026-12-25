@@ -39,6 +39,7 @@ pub fn spec() -> Spec {
     flags.push(CNSA2_FLAG);
     flags.push(EXTERNAL_PSK_FLAG);
     flags.extend(reach_flags());
+    flags.extend(crate::pretls::flags());
     flags.extend(show::show_flags());
     flags.extend([
         Flag { name: "send", value: Some("TEXT"), help: "send TEXT after the handshake (default: pipe stdin when it is not a terminal)" },
@@ -306,7 +307,7 @@ fn run_inner(args: &Args, out: &Out, extra: &mut Vec<(&'static str, Json)>) -> R
 
     let clock = MonotonicClock::new();
     // The one place a connection is made: resolution, --address, the TCP connection and any pre-TLS step.
-    let reached = reach.open(timeout)?;
+    let reached = reach.open(timeout).inspect_err(|_| reach.notes.emit(out))?;
     let (addr, connect_ms, stream) = (reached.peer, reached.connect_ms, reached.stream);
     let mut connected = vec![("event", Json::str("connected"))];
     connected.extend(address_json(addr, reached.source));
@@ -317,6 +318,7 @@ fn run_inner(args: &Args, out: &Out, extra: &mut Vec<(&'static str, Json)>) -> R
         Json::Arr(reached.pre_tls.iter().map(|n| Json::str(*n)).collect()),
     ));
     out.event(&Json::obj(connected));
+    reach.notes.emit(out);
     extra.extend(address_json(addr, reached.source));
 
     let (auth, rec) = CliAuth::new(trust.clone());

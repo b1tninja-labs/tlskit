@@ -35,7 +35,8 @@ per line and nothing else.
 
 With `--json` the last line is `{"event":"result","outcome":...,"exit_code":N,...}`; `outcome` is one of `ok`,
 `alert_received`, `protocol_error`, `closed_during_handshake`, `usage`, `trust_failure`, `io_error`, `timeout`,
-`truncated_close`, and from the commands below `signature_failed`, `output_failed`, `expiring` and `unchecked`.
+`truncated_close`, and from the commands below `signature_failed`, `output_failed`, `expiring` and `unchecked`; with
+`--starttls` and `--proxy` also `starttls_refused` (exit 1) and `proxy_refused` (exit 4).
 
 | Code | `cert HOST:PORT` | `expiry` | `suites`, `groups`, `sigalgs`, `versions` |
 |---|---|---|---|
@@ -71,7 +72,82 @@ tlskit probe example.org:443 --ipv4
 The report says which address was used and where it came from: `(peer 192.0.2.7:443, given with --address)`, or `resolved from
 the name`, or `given as the target`. In `--json` the `connected` event and the `result` carry `peer` (`IP:PORT`), `address`,
 `port` and `address_source` (`--address`, `resolved` or `literal`); `connected` also has `name`, and `pre_tls`, the
-exchanges that ran on the connection before the handshake (always empty today).
+exchanges that ran on the connection before the handshake (`proxy`, `starttls`; the next section).
+
+## Before the handshake: `--starttls`, `--proxy`
+
+`connect`, `cert`, `expiry` and `probe` take them; `dtls connect` does not (there is no stream to upgrade or to tunnel).
+Both run on the connection after TCP and before the first octet of the handshake, inside the one `--timeout`. With both, the
+tunnel comes first and the upgrade runs through it.
+
+```text
+tlskit cert mail.example.org:25 --starttls smtp
+tlskit connect imap.example.org:143 --starttls imap --pin spki-sha256:<hex>
+tlskit expiry db.example.org:5432 --starttls postgres
+tlskit cert example.org:443 --proxy http://proxy.corp.example:3128 --proxy-auth-file proxy.txt
+tlskit cert mail.example.org:25 --proxy socks5h://127.0.0.1:9050 --starttls smtp
+```
+
+### `--starttls PROTOCOL`
+
+| `PROTOCOL` | What the tool sends | The go-ahead | Refused when |
+|---|---|---|---|
+| `smtp`, `lmtp` | `EHLO NAME` (`LHLO NAME`), then `STARTTLS` | `220` | the greeting is not `220`, `EHLO` is refused, the reply has no `STARTTLS` keyword, or `STARTTLS` is not answered `220` |
+| `imap` | `t1 CAPABILITY` unless the greeting carried the capabilities, then `t2 STARTTLS` | tagged `OK` | the greeting is `BYE` or `PREAUTH`, no `STARTTLS` capability, or a tagged `NO` or `BAD` |
+| `pop3` | `CAPA`, then `STLS` | `+OK` | `-ERR` to the greeting or to `CAPA`, no `STLS` capability, or `-ERR` to `STLS` |
+| `ftp` | `AUTH TLS` | `234` | the greeting is not `220`, or any other reply (there is no capability to check first: `FEAT` is optional) |
+| `ldap` | the StartTLS extended request (`1.3.6.1.4.1.1466.20037`, message 1) | an extended response to message 1 with `resultCode` 0 | any other `resultCode` (`protocolError` is what a server without it answers), or a notification instead of the answer |
+| `xmpp`, `xmpp-server` | a stream header (`jabber:client` or `jabber:server`, `to='NAME'`), then `<starttls/>` | `<proceed/>` | a stream error, stream features without `<starttls/>`, or `<failure/>` |
+| `postgres` | `SSLRequest` | the single octet `S` | `N`, or an error message (which is not shown: the server is not authenticated) |
+| `mysql` | `SSLRequest`, after the server's handshake packet | none: the handshake follows | the server's capability flags lack `CLIENT_SSL`, or it sends an error packet |
+| `nntp` | `CAPABILITIES`, then `STARTTLS` | `382` | the greeting is not `200` or `201`, no capability list, no `STARTTLS` in it, or another reply |
+| `sieve` | `STARTTLS` (the capabilities come with the greeting) | `OK` | the greeting is not `OK`, no `STARTTLS` capability, or `NO` or `BYE` |
+
+* **A server that does not offer TLS is refused** (exit 1, `starttls_refused`), and the message says what it offered
+  instead. Where the protocol advertises the upgrade the command is not even sent. Nothing but the exchange above ever goes
+  out in the clear: no data, no authentication, no fallback.
+* `--starttls-name NAME` is the name inside the exchange, for the protocols that have one. For `smtp` and `lmtp` it is this
+  client's name in `EHLO`; the default is the local address as a literal (`[192.0.2.4]`, `[IPv6:2001:db8::4]`). For `xmpp`
+  and `xmpp-server` it is the server's domain in `to=`; the default is the host of the target. It is not the TLS name:
+  `server_name` is still the target's host, or `--sni`. The value must be a host name or an IP address.
+* **What the server said is shown, and is not evidence.** The report has a line with the greeting, what the server offers
+  and its go-ahead, and `--json` has a `pre_tls` event with `step`, `protocol`, `upgraded`, `greeting`, `capabilities`,
+  `reply` and `"trusted":false`. All of it was sent in the clear by a server that had proven nothing; it is cut to 200
+  characters and control characters are escaped. Ask again after the handshake for anything that matters.
+* **Cleartext behind the go-ahead ends the run** (exit 1, `protocol_error`). After the go-ahead the client speaks first, so
+  an octet that is already waiting was sent in the clear behind it, by the server or by someone on the path: this is the
+  STARTTLS injection. The tool does not read it, does not hand it to the TLS engine and does not treat it as a reply.
+  Cleartext that arrives later, when the ClientHello is on its way, is read by the TLS engine as a record and fails the
+  handshake. In neither case is it taken for protocol data.
+* The reply bounds: a line of at most 4096 octets, a reply or list of at most 128 lines, an exchange of at most 65536
+  octets, an LDAP message of at most 4096 and a MySQL first packet of at most 1024. More is exit 1, `protocol_error`, and
+  what was read is not echoed. An IMAP or ManageSieve literal (`{12}`) in these replies is refused: the tool does not read
+  literals.
+
+### `--proxy URL`
+
+| URL | How |
+|---|---|
+| `http://HOST[:PORT]` (default port 80) | `CONNECT HOST:PORT HTTP/1.1` with a `Host` field; any `2xx` answer opens the tunnel |
+| `socks5h://HOST[:PORT]` (default port 1080) | SOCKS version 5, the CONNECT command; **the proxy resolves the name** |
+| `socks5://HOST[:PORT]` | the same, but the name is resolved here and the proxy gets an address |
+
+* The TCP connection goes to the proxy, so `--address`, `--ipv4` and `--ipv6` apply to the proxy, and `peer` and `address` in
+  the report are the proxy's. The TLS handshake is with the target, under the target's name; the proxy sees the name and the
+  port and nothing of what is inside the tunnel. **A proxy is not a trust decision**: `--pin` is checked as without one.
+* `--proxy-auth-file PATH` gives credentials: a file with one line `USER:PASSWORD` (the first colon separates; only the line
+  ending is removed). For `http://` they go in `Proxy-Authorization` with the Basic scheme, in the CONNECT request itself.
+  For SOCKS5 they go in the username/password method (1 to 255 octets each), which is offered beside "no authentication"
+  and used only if the proxy chooses it. Both send them **in the clear to the proxy**, and the report says so. They are never taken from the command line or from the URL (`http://user:pw@host` is a
+  usage error), and they appear in no message.
+* `--proxy-header 'NAME: VALUE'` adds one field to the CONNECT request (`http://` only). It is not for credentials.
+* The report has a line `proxy   tunnel through URL to HOST:PORT (the proxy's answer)`, and `--json` a `pre_tls` event with
+  `step`, `scheme`, `proxy`, `target`, `auth` (`none`, `basic` or `username-password`) and `reply`.
+* A proxy that refuses is exit 4, `proxy_refused`, with its status line or its SOCKS reply in words (the server was not
+  reached); `407` says to give `--proxy-auth-file`. An answer that is not the protocol is exit 1, `protocol_error`. The
+  bounds of the previous section hold: at most 128 header lines, four interim (`1xx`) answers, 4096 octets a line.
+* Not built: a proxy over TLS (`https://`), which is refused by name; any authentication other than Basic and SOCKS5
+  username/password; SOCKS4.
 
 ## `cert HOST:PORT`: looking at a server
 
