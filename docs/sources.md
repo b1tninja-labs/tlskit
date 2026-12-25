@@ -625,3 +625,11 @@ attacks, state allocation and amplification, paragraph 3 the stateless cookie as
 alert over a transport where forgery is easy is NOT RECOMMENDED) and section 5.11 again (lines 1759-1785), through `rfc_read`; section 5.3 paragraph 2 (the `legacy_cookie`
 rule) located with `rfc_search` and not re-read in full. Section 4.5.2 speaks of invalid records; applying its reasoning to a well-formed ClientHello that the server
 refuses from an unproven address is this crate's decision (`docs/notes/dtls13-handshake.md`), not the RFC's text.
+
+Record numbers of a stateless DTLS 1.3 server and the full association table (branch `audit-w1-a`, 2026-12-25, review of the package): RFC 9147 section 4.5.1 in full
+(lines 840-878; paragraph 2, a receiver MUST verify that a record does not duplicate the sequence number of another record received in that epoch) and section 6.1 Figure 13
+(lines 1909-1919: HelloRetryRequest in the server's record 0, ServerHello in its record 1, the two ClientHellos in the client's records 0 and 1) through `rfc_read`; section
+5.1 paragraph 3 again (its last sentence: the cookie is no defence against attacks from valid addresses). RFC 9147 was searched with `rfc_grep` for "record sequence number"
+and "stateless" and has no rule for how a server that keeps no state numbers its HelloRetryRequest and its ServerHello: numbering each answer from the ClientHello record it
+answers is this crate's decision. RFC 6347 section 4.2.1 paragraphs 17 and 21 state that rule for the HelloVerifyRequest and the ServerHello of DTLS 1.2 (located with
+`rfc_grep`, the two sentences read; the section was not re-read in full).

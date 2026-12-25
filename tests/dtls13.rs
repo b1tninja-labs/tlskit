@@ -4355,6 +4355,201 @@ fn a_full_association_table_still_admits_a_client_that_finishes_the_cookie_excha
     assert!(c.is_established() && table.active(&"c").unwrap().is_established());
 }
 
+/// The plaintext records of a datagram: content type and record sequence number.
+fn plaintext_records(d: &[u8]) -> Vec<(ContentType13, u64)> {
+    split_datagram(d, 0)
+        .filter_map(|r| match r {
+            Ok(Record13::Plaintext(p)) => Some((p.content_type, p.sequence)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A server in its cookie exchange keeps nothing, so behind an association table the HelloRetryRequest and the
+/// ServerHello come from two engines. Each answer is numbered from the record of the ClientHello it answers: the
+/// ServerHello never repeats the record number of the HelloRetryRequest (RFC 9147 section 4.5.1 paragraph 2: a
+/// receiver refuses a repeated number in an epoch), an ACK that names the HelloRetryRequest's record acknowledges
+/// nothing of the ServerHello, and with one record each way the numbers are those of section 6.1 Figure 13.
+#[test]
+fn a_server_hello_never_repeats_the_record_number_of_the_hello_retry_request() {
+    use tlskit::dtls13_assoc::{AssociationTable, Delivery};
+    const HS: ContentType13 = ContentType13::Handshake;
+    // A server datagram size of 100 octets makes the HelloRetryRequest take more than one record.
+    for server_pmtu in [1200usize, 100] {
+        let mut table: AssociationTable<&'static str, EcdsaServer> = AssociationTable::new(2);
+        let make = || Ok(new_server(server_cfg(server_pmtu), 7));
+        let mut c = new_client(client_cfg(1200), 51);
+        let hello1 = c.poll_transmit().unwrap();
+        assert_eq!(plaintext_records(&hello1), [(HS, 0)]);
+        assert_eq!(
+            table.handle_datagram(&"c", 0, &hello1, make),
+            Ok(Delivery::Stateless)
+        );
+        let mut retry = Vec::new();
+        while let Some((_, d)) = table.poll_transmit() {
+            retry.extend(plaintext_records(&d));
+            c.handle_datagram(0, &d).unwrap();
+        }
+        assert_eq!(retry.len() > 1, server_pmtu == 100, "{retry:?}");
+        let hello2 = c.poll_transmit().unwrap();
+        assert_eq!(plaintext_records(&hello2), [(HS, 1)]);
+        assert_eq!(
+            table.handle_datagram(&"c", 0, &hello2, make),
+            Ok(Delivery::Existing)
+        );
+        let mut flight = Vec::new();
+        while let Some((_, d)) = table.poll_transmit() {
+            flight.push(d);
+        }
+        let hello: Vec<_> = flight.iter().flat_map(|d| plaintext_records(d)).collect();
+        assert!(!hello.is_empty());
+        assert!(
+            hello.iter().all(|r| !retry.contains(r)),
+            "pmtu {server_pmtu}: HelloRetryRequest in {retry:?}, ServerHello in {hello:?}"
+        );
+        if server_pmtu == 1200 {
+            assert_eq!(
+                (retry.as_slice(), hello.as_slice()),
+                (&[(HS, 0)][..], &[(HS, 1)][..])
+            );
+            // An ACK for the record of the HelloRetryRequest is not one for the ServerHello: with nothing else
+            // from the client the whole flight is sent again, ServerHello included.
+            let mut ack = vec![0, 16];
+            ack.extend_from_slice(&[0; 16]);
+            assert_eq!(
+                table.handle_datagram(&"c", 1, &plain_record(26, 0xFEFD, 2, &ack), make),
+                Ok(Delivery::Existing)
+            );
+            assert!(table.poll_transmit().is_none());
+            let due = table.next_deadline().expect("the flight timer");
+            table.handle_timeout(due);
+            let mut again = Vec::new();
+            while let Some((_, d)) = table.poll_transmit() {
+                again.extend(plaintext_records(&d));
+            }
+            assert_eq!(again, [(HS, 2)], "the ServerHello, in a new record");
+        }
+        for d in &flight {
+            c.handle_datagram(2, d).unwrap();
+        }
+        pump_at(&mut table, &"c", &mut c, server_pmtu, 2);
+        assert!(c.is_established() && table.active(&"c").unwrap().is_established());
+    }
+
+    // The same in one engine, which keeps not even a record counter while it holds nothing: each answer has the
+    // number of the record it answers.
+    let mut s = new_server(server_cfg(1200), 7);
+    let mut sc = ScriptedClient::new(ClientOpts::default());
+    let body = sc.client_hello_body();
+    let numbered = |seq: u64, message_seq: u16, b: &[u8]| {
+        plain_record(
+            22,
+            0xFEFD,
+            seq,
+            &dtls_fragment(1, b.len(), message_seq, 0, b),
+        )
+    };
+    for seq in [5, 0, MAX_PLAINTEXT_SEQUENCE, 3] {
+        s.handle_datagram(0, &numbered(seq, 0, &body)).unwrap();
+        let hrr = s.poll_transmit().expect("a HelloRetryRequest");
+        hrr_cookie_hash(&hrr);
+        assert_eq!(plaintext_records(&hrr), [(HS, seq)]);
+        untouched(&mut s, "after a HelloRetryRequest");
+    }
+    // The alert for a cookie that does not verify as well.
+    s.handle_datagram(0, &sc.send_client_hello()).unwrap();
+    sc.on_server_datagram(&s.poll_transmit().unwrap());
+    let mut forged = sc.client_hello_body();
+    let at = forged.len() - 10;
+    forged[at] ^= 1;
+    s.handle_datagram(0, &numbered(9, 1, &forged)).unwrap();
+    let alert = s.poll_transmit().expect("illegal_parameter");
+    assert_eq!(plaintext_records(&alert), [(ContentType13::Alert, 9)]);
+    untouched(&mut s, "after a bad cookie");
+    // None of it used the engine up: a client is served, HelloRetryRequest in record 0 and ServerHello in record 1.
+    let mut c = new_client(client_cfg(1200), 52);
+    s.handle_datagram(0, &c.poll_transmit().unwrap()).unwrap();
+    let hrr = s.poll_transmit().unwrap();
+    assert_eq!(plaintext_records(&hrr), [(HS, 0)]);
+    c.handle_datagram(0, &hrr).unwrap();
+    s.handle_datagram(0, &c.poll_transmit().unwrap()).unwrap();
+    let first = s.poll_transmit().unwrap();
+    assert_eq!(plaintext_records(&first), [(HS, 1)]);
+    c.handle_datagram(0, &first).unwrap();
+    drive(&mut c, &mut s, 0);
+    assert!(c.is_established() && s.is_established());
+}
+
+/// RFC 9147 section 5.1 paragraph 3: the cookie exchange "does not provide any defense against DoS attacks mounted
+/// from valid IP addresses". A ClientHello whose cookie verifies makes an engine run the key exchange and sign, so a
+/// full table that can give no place up refuses it before an engine is made, however often it is repeated; a first
+/// ClientHello is still answered, which costs one HMAC; and the same ClientHello is taken once a place is free.
+#[test]
+fn a_full_association_table_does_no_handshake_work_for_a_client_hello_it_cannot_keep() {
+    use std::cell::Cell;
+    use tlskit::dtls13_assoc::{AssociationTable, Delivery};
+    let full = Err(Error::Invalid("association table is full"));
+    let mut table: AssociationTable<&'static str, EcdsaServer> = AssociationTable::new(1);
+    let mut a = new_client(client_cfg(1200), 61);
+    pump_at(&mut table, &"a", &mut a, 1200, 0);
+    assert!(a.is_established() && table.len() == 1);
+
+    let made = Cell::new(0u32);
+    let make = || {
+        made.set(made.get() + 1);
+        Ok(new_server(server_cfg(1200), 77))
+    };
+    let mut c = new_client(client_cfg(1200), 62);
+    let hello1 = c.poll_transmit().unwrap();
+    assert_eq!(
+        table.handle_datagram(&"c", 10, &hello1, make),
+        Ok(Delivery::Stateless)
+    );
+    assert_eq!(made.get(), 1, "a first ClientHello is answered");
+    let (_, hrr) = table.poll_transmit().unwrap();
+    c.handle_datagram(10, &hrr).unwrap();
+    let hello2 = c.poll_transmit().unwrap();
+    for _ in 0..50 {
+        assert_eq!(table.handle_datagram(&"c", 10, &hello2, make), full);
+    }
+    assert_eq!(made.get(), 1, "no engine for a ClientHello with a cookie");
+    // A fragment would need a place too, and a ClientHello that claims to be the second one is not a first one.
+    let body = ScriptedClient::new(ClientOpts::default()).client_hello_body();
+    let piece = plain_record(
+        22,
+        0xFEFD,
+        0,
+        &dtls_fragment(1, body.len(), 0, 0, &body[..40]),
+    );
+    let second = plain_record(22, 0xFEFD, 1, &dtls_fragment(1, body.len(), 1, 0, &body));
+    assert_eq!(table.handle_datagram(&"d", 10, &piece, make), full);
+    assert_eq!(table.handle_datagram(&"d", 10, &second, make), full);
+    assert_eq!(made.get(), 1, "no engine for what the table could not keep");
+    assert!(table.poll_transmit().is_none() && table.len() == 1);
+    assert!(table.active(&"a").unwrap().is_established());
+
+    // With a place free the very same ClientHello is taken.
+    assert!(table.remove(&"a").is_some());
+    assert_eq!(
+        table.handle_datagram(&"c", 10, &hello2, make),
+        Ok(Delivery::Existing)
+    );
+    assert_eq!(made.get(), 2);
+    pump_at(&mut table, &"c", &mut c, 1200, 10);
+    assert!(c.is_established() && table.active(&"c").unwrap().is_established());
+
+    // A place that holds only part of a ClientHello is one the table can give up: the engine runs and takes it.
+    let mut table: AssociationTable<&'static str, EcdsaServer> = AssociationTable::new(1);
+    assert_eq!(
+        table.handle_datagram(&"x", 20, &piece, make),
+        Ok(Delivery::Existing)
+    );
+    let mut e = new_client(client_cfg(1200), 63);
+    let deliveries = pump_at(&mut table, &"e", &mut e, 1200, 20);
+    assert_eq!(deliveries[..2], [Delivery::Stateless, Delivery::Existing]);
+    assert!(e.is_established() && table.active(&"x").is_none());
+}
+
 // Connection IDs (RFC 9146, RFC 9147 sections 4 and 9).
 fn cid_sim(
     client_cid: Option<Vec<u8>>,

@@ -72,6 +72,13 @@ engines).
   for a cookie that does not verify, sent once with nothing kept. A PSK binder that does not verify in a first ClientHello falls back to the
   cookie exchange and is refused with decrypt_error in the second. With the cookie verified, and on a server without the cookie exchange, every
   fault is fatal with its alert (2026-12-25).
+* A server that holds nothing keeps no record counter. A HelloRetryRequest, and the alert for a cookie that does not verify, carry the record
+  sequence number of the ClientHello record they answer; the flight after a verified cookie starts at the number of the second ClientHello's
+  record (plus the extra records of a HelloRetryRequest longer than one datagram). The HelloRetryRequest and the ServerHello may come from two
+  engines (`dtls13_assoc` drops the first), and this keeps their numbers apart for a client that numbers its second ClientHello after its
+  first: section 4.5.1 paragraph 2 lets a receiver refuse a repeated number, and an ACK names records by number. RFC 9147 has no rule for it
+  (Figure 13 shows records 0 and 1, which is what a client numbering from 0 gets); RFC 6347 section 4.2.1 has this rule for DTLS 1.2. Not
+  checked against a third-party peer (2026-12-25).
 
 ## Evidence
 

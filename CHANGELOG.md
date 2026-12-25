@@ -47,6 +47,20 @@ The DTLS 1.3 server engines are not in 0.1.x; these are defects of `main` found 
 * `dtls13_assoc::AssociationTable` kept an engine for every source address that sent anything, never gave one up and had
   no `remove`: `max_addresses` spoofed datagrams locked every new client out. It now keeps a place only from the
   ClientHello whose cookie verifies (or while a fragmented ClientHello gathers, which a full table gives up first).
+* `dtls13_server::Server` behind an `AssociationTable`: since the table drops the engine that sent a HelloRetryRequest,
+  the ServerHello of the next engine reused its record number (epoch 0, sequence 0). A client that refuses a repeated
+  record number dropped the first ServerHello, and an ACK for the HelloRetryRequest's record counted for the
+  ServerHello. **Wire change:** a HelloRetryRequest and the alert for a cookie that does not verify now carry the record
+  sequence number of the ClientHello record they answer, and the flight after a verified cookie starts at the number
+  of the second ClientHello's record (HelloRetryRequest in record 0 and ServerHello in record 1 for a client that
+  numbers from 0, as before for one engine without retransmissions).
+* `dtls13_assoc::AssociationTable`, full: a ClientHello with a valid cookie was processed to the end (key exchange,
+  signature, a single-use ticket spent) and then thrown away for want of a place. A full table that can give no place
+  up now refuses every ClientHello but a whole first one without a cookie before it makes an engine.
+* `dtls_dual::Server`: a forged ClientHello fragment kept the genuine ClientHello out of a server that had not chosen
+  its version (the buffer now starts again, as in `dtls13_server`), and in an `AssociationTable` every ClientHello held
+  a place for good (it now implements `Peer::is_stateless` and `Peer::holds_partial_hello`). Still open: without a
+  table, the first whole ClientHello fixes the version, proven address or not.
 
 ### Breaking changes
 

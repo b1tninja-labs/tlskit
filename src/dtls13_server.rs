@@ -19,6 +19,17 @@
 //! retransmitted by the server (the client's ClientHello timer does that), and it is smaller than any ClientHello
 //! datagram a client can send except a fragmented one, so the server is no amplifier.
 //!
+//! Not even the record counter is kept. An answer sent in this phase (a HelloRetryRequest, the alert for a cookie that
+//! does not verify) carries the record sequence number of the ClientHello record it answers, and the flight that
+//! follows a cookie that verified starts at the number of that second ClientHello's record (further on by the records
+//! a HelloRetryRequest longer than one datagram took). A client numbers its second ClientHello after its first, so the
+//! ServerHello never repeats the number of the HelloRetryRequest even when another engine sent it, as happens behind
+//! an [`AssociationTable`](crate::dtls13_assoc::AssociationTable): a client that refuses a repeated number in epoch 0
+//! (section 4.5.1 paragraph 2) reads both, and an ACK that names one does not name the other. With one record each
+//! way this is the numbering of section 6.1 Figure 13 (HelloRetryRequest in record 0, ServerHello in record 1). The
+//! rule itself is this crate's (RFC 9147 gives none for a stateless server); RFC 6347 section 4.2.1 paragraphs 17 and
+//! 21 have the same one for DTLS 1.2.
+//!
 //! # What an unproven address can and cannot do
 //!
 //! Anyone can send a datagram with any source address, so nothing that arrives before a cookie verified ends the
@@ -53,9 +64,9 @@ use alloc::vec::Vec;
 
 use crate::auth::{Authenticator, ClientAuthConfig};
 use crate::ct;
-use crate::dtls_frag::{Fragment, Limits, Message, Reassembler};
+use crate::dtls_frag::{Fragment, HEADER_LEN, Limits, Message, Reassembler};
 use crate::dtls_timer;
-use crate::dtls13::{ContentType13, Record13, split_datagram};
+use crate::dtls13::{ContentType13, PLAINTEXT_HEADER_LEN, Record13, split_datagram};
 use crate::dtls13_auth::{self, PhaServer, ServerAuthState};
 use crate::dtls13_flight::{self, Kind, Link, LinkConfig, Rx};
 use crate::dtls13_handshake::{
@@ -295,6 +306,8 @@ pub struct Server<S: Signer> {
     rng: Box<dyn Random + Send>,
     st: St,
     scratch: Option<(u16, Reassembler)>,
+    /// The record sequence number of the record that completed the ClientHello being answered.
+    hello_record: u64,
     transcript: TranscriptBuf,
     hold_until: Option<u64>,
     start_bytes: u64,
@@ -379,6 +392,7 @@ impl<S: Signer> Server<S> {
             rng,
             st: St::Start,
             scratch: None,
+            hello_record: 0,
             transcript: TranscriptBuf::new(),
             hold_until: None,
             start_bytes: 0,
@@ -849,6 +863,7 @@ impl<S: Signer> Server<S> {
                     continue;
                 }
                 if let Some(body) = self.hello_fragment(f) {
+                    self.hello_record = p.sequence;
                     return self.on_client_hello(now, f.message_seq, &body);
                 }
             }
@@ -1019,7 +1034,7 @@ impl<S: Signer> Server<S> {
             // RFC 9147 section 5.1 paragraph 15: illegal_parameter, and the client may start again without a cookie.
             // The alert goes out once, like a HelloRetryRequest, and the server keeps nothing of it.
             Proof::BadCookie => {
-                self.conn.link.send_alert(Alert::IllegalParameter, true);
+                self.stateless(|link| link.send_alert(Alert::IllegalParameter, true));
                 Ok(())
             }
             // Nothing vouches for the source address. A server that asks for cookies neither answers (section 4.5.2
@@ -1029,6 +1044,18 @@ impl<S: Signer> Server<S> {
             // (no cookie exchange): the error is the association's.
             Proof::Shown | Proof::None => Err(e),
         }
+    }
+
+    /// Sends an answer of the stateless phase: its records are numbered from the record of the ClientHello it
+    /// answers, and the record counter of the engine does not move (the module documentation has the reason).
+    fn stateless<T>(&mut self, send: impl FnOnce(&mut Link) -> T) -> T {
+        let mut numbered = crate::dtls13::Dtls13Sender::new();
+        // A new sender is at 0 in epoch 0, so no number is behind it.
+        let _ = numbered.fast_forward_sequence(0, self.hello_record);
+        let kept = core::mem::replace(&mut self.conn.link.tx, numbered);
+        let result = send(&mut self.conn.link);
+        self.conn.link.tx = kept;
+        result
     }
 
     fn client_hello(
@@ -1124,8 +1151,8 @@ impl<S: Signer> Server<S> {
                     None,
                     false,
                 )?;
-                // Stateless: send it once, keep nothing but the record counter.
-                return self.conn.link.send_oneshot(HT_SERVER_HELLO, 0, &hrr);
+                // Stateless: send it once, keep nothing.
+                return self.stateless(|link| link.send_oneshot(HT_SERVER_HELLO, 0, &hrr));
             }
             // From here the server keeps state for this ClientHello.
             *proof = Proof::Shown;
@@ -1171,6 +1198,20 @@ impl<S: Signer> Server<S> {
         ];
         prefix.extend_from_slice(&first_hash);
         prefix.extend_from_slice(&hrr_msg);
+        // The HelloRetryRequest was numbered from the first ClientHello's record, perhaps by another engine, and the
+        // client numbered this ClientHello after that one: starting here, the flight repeats no number of it.
+        let room = self
+            .conn
+            .link
+            .pmtu()
+            .saturating_sub(PLAINTEXT_HEADER_LEN + HEADER_LEN)
+            .max(1);
+        let extra = (hrr.len().div_ceil(room).max(1) - 1) as u64;
+        let from = self
+            .hello_record
+            .saturating_add(extra)
+            .max(self.conn.link.tx.next_sequence(0).unwrap_or(0));
+        self.conn.link.tx.fast_forward_sequence(0, from)?;
         self.accept_hello(now, 1, view, &choice, &ch, &prefix)
     }
 
