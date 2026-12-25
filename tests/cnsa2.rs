@@ -579,6 +579,27 @@ fn dtls_server() -> DtlsServer<MlDsaSigner> {
     DtlsServer::new_cnsa2(c, rng(32), signer(SET, SERVER_SEED)).unwrap()
 }
 
+/// The preset server on a path its caller vouches for: no cookie exchange, so a first ClientHello it refuses is
+/// answered with its alert. (One that asks for cookies drops such a ClientHello without a word: the source address is
+/// unproven, RFC 9147 section 4.5.2 paragraph 1.)
+fn dtls_server_without_cookies() -> DtlsServer<MlDsaSigner> {
+    let mut c = DtlsServerConfig::cnsa2(chain(1), b"192.0.2.1:4433".to_vec(), [7; 32]);
+    c.require_cookie = false;
+    DtlsServer::new_cnsa2(c, rng(32), signer(SET, SERVER_SEED)).unwrap()
+}
+
+/// The handshake did not happen, and the server neither answered nor ended.
+fn refused_in_silence(
+    run: &DatagramRun,
+    client: &DtlsClient<impl tlskit::auth::Authenticator>,
+    server: &DtlsServer<MlDsaSigner>,
+) {
+    assert_eq!(run.server, None);
+    assert!(run.sent.iter().all(|(from_client, _)| *from_client));
+    assert!(!client.is_established() && !server.is_established());
+    assert!(server.is_stateless() && !server.is_closed());
+}
+
 /// The DTLS 1.3 presets, with mutual authentication: the hello (fragmented, it carries a 1568-octet share) offers the
 /// profile alone, and both sides agree on it.
 #[test]
@@ -627,15 +648,21 @@ fn the_dtls13_presets_interoperate_and_offer_only_the_profile() {
 fn the_dtls13_presets_fail_closed() {
     // A server that is not of the profile.
     let mut client = dtls_client();
-    let sc = DtlsServerConfig::new(chain(1), b"192.0.2.1:4433".to_vec(), [7; 32]);
+    let mut sc = DtlsServerConfig::new(chain(1), b"192.0.2.1:4433".to_vec(), [7; 32]);
+    sc.require_cookie = false;
     let mut server = DtlsServer::new(sc, rng(2), signer(SET, SERVER_SEED)).unwrap();
     let run = drive(&mut client, &mut server, 0);
     assert_eq!(run.server, Some(Error::Alert(Alert::HandshakeFailure)));
     // A client that is not.
     let mut client = DtlsClient::new(DtlsClientConfig::default(), rng(3), Accept, 0).unwrap();
-    let mut server = dtls_server();
+    let mut server = dtls_server_without_cookies();
     let run = drive(&mut client, &mut server, 0);
     assert_eq!(run.server, Some(Error::Alert(Alert::HandshakeFailure)));
+    // The same client against the preset as it is, asking for cookies: refused all the same, without an answer.
+    let mut client = DtlsClient::new(DtlsClientConfig::default(), rng(3), Accept, 0).unwrap();
+    let mut server = dtls_server();
+    let run = drive(&mut client, &mut server, 0);
+    refused_in_silence(&run, &client, &server);
 
     // The constructor.
     let c = DtlsServerConfig::cnsa2(chain(1), vec![1], [7; 32]);
@@ -719,29 +746,37 @@ fn the_dtls13_presets_fail_closed() {
 /// A DTLS client that offers early data to the preset server is refused.
 #[test]
 fn the_dtls13_preset_server_aborts_a_client_hello_with_early_data() {
-    let psk = ExternalPsk::new(b"id", &[9; 48], KdfHash::Sha384)
-        .unwrap()
-        .with_early_data(EarlyDataParams {
-            max_early_data_size: 100,
-            suite: 0x1302,
-            alpn: None,
-        })
-        .unwrap();
-    let cc = DtlsClientConfig {
-        cipher_suites: vec![tlskit::tls13::CipherSuite(0x1302)],
-        groups: vec![tlskit::tls13::NamedGroup(0x0202)],
-        signature_algorithms: vec![0x0906],
-        ..DtlsClientConfig::default()
+    let client = || {
+        let psk = ExternalPsk::new(b"id", &[9; 48], KdfHash::Sha384)
+            .unwrap()
+            .with_early_data(EarlyDataParams {
+                max_early_data_size: 100,
+                suite: 0x1302,
+                alpn: None,
+            })
+            .unwrap();
+        let cc = DtlsClientConfig {
+            cipher_suites: vec![tlskit::tls13::CipherSuite(0x1302)],
+            groups: vec![tlskit::tls13::NamedGroup(0x0202)],
+            signature_algorithms: vec![0x0906],
+            ..DtlsClientConfig::default()
+        };
+        let offer = PskOffer {
+            external: vec![psk],
+            early_data: true,
+            ..PskOffer::default()
+        };
+        DtlsClient::new_with_psks(cc, rng(3), Accept, 0, offer).unwrap()
     };
-    let offer = PskOffer {
-        external: vec![psk],
-        early_data: true,
-        ..PskOffer::default()
-    };
-    let mut client = DtlsClient::new_with_psks(cc, rng(3), Accept, 0, offer).unwrap();
-    let mut server = dtls_server();
-    let run = drive(&mut client, &mut server, 0);
+    let mut early = client();
+    let mut server = dtls_server_without_cookies();
+    let run = drive(&mut early, &mut server, 0);
     assert_eq!(run.server, Some(Error::Alert(Alert::IllegalParameter)));
+    // Asking for cookies, the preset refuses it without an answer.
+    let mut early = client();
+    let mut server = dtls_server();
+    let run = drive(&mut early, &mut server, 0);
+    refused_in_silence(&run, &early, &server);
 }
 
 // ---- an external PSK beside certificates (RFC 9973) ----------------------------------------------------------------

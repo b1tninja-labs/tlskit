@@ -11,6 +11,14 @@
 //! `ClientHello` after the handshake is refused with `no_renegotiation`) and no compression. The random source is the
 //! caller's.
 //!
+//! **Hostile input.** The checks the TLS 1.2 server makes on a `ClientHello` are made here too: an extension type that
+//! appears twice (RFC 4366 section 2.3), a `renegotiation_info` that is not the empty value (RFC 5746 section 3.6), an
+//! `extended_master_secret` with data (RFC 7627 section 5.1) and `TLS_FALLBACK_SCSV` below the ceiling (RFC 7507
+//! section 3) end the handshake; `ec_point_formats` is answered only when the client sent it (RFC 8422 section 5.2); a
+//! client that asks to renegotiate a second time is cut off; and the RSA premaster secret is built without a branch on
+//! what was decrypted (RFC 5246 section 7.4.7.1, the first construction). That does not make the versions safe to
+//! serve.
+//!
 //! **Resumption** (RFC 2246 section 7.3, by session id): the server keeps no cache. The caller takes
 //! [`Server::session`] from one connection and gives it to the next with [`Server::with_session`]; a `ClientHello` that
 //! names it, at the same version and with its suite offered, gets the abbreviated handshake, under the rules of RFC
@@ -22,7 +30,7 @@
 //! `[ECDSA_SHA1]` (of `sigverify`).
 
 use alloc::boxed::Box;
-use alloc::collections::VecDeque;
+use alloc::collections::{BTreeSet, VecDeque};
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -204,6 +212,7 @@ fn dec<T>(r: Result<T>) -> Step<T> {
     clippy::struct_field_names,
     reason = "the field names of the RFC (server_random, server keys)"
 )]
+#[allow(clippy::struct_excessive_bools)] // independent protocol flags
 pub struct Server {
     cfg: ServerConfig,
     rng: Box<dyn Random + Send>,
@@ -231,6 +240,8 @@ pub struct Server {
     output: Vec<u8>,
     events: VecDeque<Event>,
     pending_alert: Option<Alert>,
+    /// One renegotiating `ClientHello` has been answered with `no_renegotiation`; the next ends the connection.
+    renegotiation_refused: bool,
     dead: bool,
 }
 
@@ -253,59 +264,105 @@ struct Hello {
     groups: Vec<u16>,
     ems: bool,
     renegotiation: bool,
+    /// The client sent `ec_point_formats`, so the server may answer with it.
+    point_formats: bool,
 }
 
-fn decode_client_hello(body: &[u8]) -> Result<Hello> {
+fn decode_client_hello(body: &[u8]) -> Step<Hello> {
     let mut r = Reader::new(body);
-    let version = r.u16()?;
-    let random: [u8; 32] = r
-        .take(32)?
-        .try_into()
-        .map_err(|_| Error::Invalid("client random"))?;
-    let sid = r.vec8()?;
+    let version = dec(r.u16())?;
+    let Ok(random) = <[u8; 32]>::try_from(dec(r.take(32))?) else {
+        return fail(Alert::DecodeError, "client random");
+    };
+    let sid = dec(r.vec8())?;
     if sid.remaining() > 32 {
-        return Err(Error::Invalid("session id over 32 octets"));
+        return fail(Alert::DecodeError, "session id over 32 octets");
     }
-    let mut suites_r = r.vec16()?;
+    let mut suites_r = dec(r.vec16())?;
     let mut suites = Vec::new();
     while !suites_r.is_empty() {
-        suites.push(suites_r.u16()?);
+        suites.push(dec(suites_r.u16())?);
     }
-    let comp = r.vec8()?;
+    let comp = dec(r.vec8())?;
     if !comp.peek_rest().contains(&0) {
-        return Err(Error::Invalid("no null compression offered"));
+        return fail(Alert::DecodeError, "no null compression offered");
     }
-    let (mut groups, mut ems, mut renegotiation) = (Vec::new(), false, false);
-    if !r.is_empty() {
-        let mut ext = r.vec16()?;
-        r.finish()?;
-        while !ext.is_empty() {
-            let t = ext.u16()?;
-            let d = ext.vec16()?;
-            match t {
-                extension_type::SUPPORTED_GROUPS => {
-                    let mut dr = Reader::new(d.peek_rest());
-                    let mut l = dr.vec16()?;
-                    dr.finish()?;
-                    while !l.is_empty() {
-                        groups.push(l.u16()?);
-                    }
-                }
-                extension_type::EXTENDED_MASTER_SECRET => ems = true,
-                extension_type::RENEGOTIATION_INFO => renegotiation = true,
-                _ => {}
-            }
-        }
-    }
-    Ok(Hello {
+    let mut hello = Hello {
         version,
         random,
         session_id: sid.peek_rest().to_vec(),
         suites,
-        groups,
-        ems,
-        renegotiation,
-    })
+        groups: Vec::new(),
+        ems: false,
+        renegotiation: false,
+        point_formats: false,
+    };
+    if !r.is_empty() {
+        let mut ext = dec(r.vec16())?;
+        dec(r.finish())?;
+        // RFC 4366 section 2.3: no more than one extension of a type. A set, not a list: a hello has room for 16000.
+        let mut seen = BTreeSet::new();
+        while !ext.is_empty() {
+            let t = dec(ext.u16())?;
+            let d = dec(ext.vec16())?;
+            if !seen.insert(t) {
+                return fail(Alert::IllegalParameter, "duplicate extension");
+            }
+            parse_extension(&mut hello, t, d)?;
+        }
+    }
+    Ok(hello)
+}
+
+fn parse_extension(h: &mut Hello, t: u16, mut data: Reader<'_>) -> Step<()> {
+    match t {
+        extension_type::SUPPORTED_GROUPS => {
+            let mut l = dec(data.vec16())?;
+            dec(data.finish())?;
+            while !l.is_empty() {
+                h.groups.push(dec(l.u16())?);
+            }
+        }
+        extension_type::EC_POINT_FORMATS => {
+            let list = dec(data.vec8())?;
+            dec(data.finish())?;
+            if list.is_empty() {
+                return fail(Alert::DecodeError, "empty ec_point_formats");
+            }
+            // RFC 8422 section 5.1.2: a list without the uncompressed format is illegal_parameter.
+            if !list.peek_rest().contains(&0) {
+                return fail(
+                    Alert::IllegalParameter,
+                    "ec_point_formats lacks uncompressed",
+                );
+            }
+            h.point_formats = true;
+        }
+        extension_type::EXTENDED_MASTER_SECRET => {
+            // RFC 7627 section 5.1: the extension data is empty.
+            if !data.is_empty() {
+                return fail(
+                    Alert::DecodeError,
+                    "extended_master_secret data is not empty",
+                );
+            }
+            h.ems = true;
+        }
+        extension_type::RENEGOTIATION_INFO => {
+            let info = dec(data.vec8())?;
+            dec(data.finish())?;
+            // On an initial handshake the field is empty; anything else aborts (RFC 5746 section 3.6).
+            if !info.is_empty() {
+                return fail(
+                    Alert::HandshakeFailure,
+                    "renegotiation_info is not the empty value",
+                );
+            }
+            h.renegotiation = true;
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 impl Server {
@@ -362,6 +419,7 @@ impl Server {
             output: Vec::new(),
             events: VecDeque::new(),
             pending_alert: None,
+            renegotiation_refused: false,
             dead: false,
         })
     }
@@ -455,22 +513,29 @@ impl Server {
             return Err(Error::Invalid("connection is closed"));
         }
         self.input.extend_from_slice(data);
+        // The records are read in place and the consumed octets dropped once at the end: dropping them one record at a
+        // time moves the rest of the buffer for every record, which a flood of small records makes quadratic.
+        let mut input = core::mem::take(&mut self.input);
+        let mut consumed = 0;
         loop {
             if matches!(self.state, State::Closed | State::Failed) {
-                self.input.clear();
+                // Anything after the end of the connection is dropped with the buffer.
                 return Ok(());
             }
-            match self.rx.read(&self.input) {
-                Err(Error::Truncated) => return Ok(()),
+            match self.rx.read(&input[consumed..]) {
+                Err(Error::Truncated) => break,
                 Err(e) => return Err(self.fail_connection(e)),
                 Ok((rec, used)) => {
-                    self.input.drain(..used);
+                    consumed += used;
                     if let Err(e) = self.on_record(rec) {
                         return Err(self.fail_connection(e));
                     }
                 }
             }
         }
+        input.drain(..consumed);
+        self.input = input;
+        Ok(())
     }
 
     /// Sends application data.
@@ -638,7 +703,11 @@ impl Server {
                 self.transcript.extend_from_slice(message);
                 self.finish()
             }
-            (State::Established, handshake_type::CLIENT_HELLO) => {
+            // Renegotiation is not supported: refuse once with the warning (RFC 4346 section 7.2.2) and carry on. A
+            // client that asks again is cut off (the arm below): one record holds thousands of empty hellos and each
+            // would be answered with an alert.
+            (State::Established, handshake_type::CLIENT_HELLO) if !self.renegotiation_refused => {
+                self.renegotiation_refused = true;
                 let _ = self.write_record(
                     ContentType::Alert,
                     &alert_body(false, Alert::NoRenegotiation),
@@ -676,7 +745,7 @@ impl Server {
     }
 
     fn on_client_hello(&mut self, body: &[u8]) -> Step<()> {
-        let h = dec(decode_client_hello(body))?;
+        let h = decode_client_hello(body)?;
         // The lower of the client's version and ours (RFC 2246 section 7.4.1.3); a client below our floor is refused.
         let top = self.cfg.max_version.wire();
         let chosen = h.version.min(top);
@@ -684,6 +753,16 @@ impl Server {
         else {
             return fail(Alert::ProtocolVersion, "client version below the floor");
         };
+        // RFC 7507 section 3: a client that signals a fallback retry at a version below the highest this server serves
+        // is refused. The alert's record carries the client's version, as the ServerHello would have.
+        if h.suites.contains(&msg::TLS_FALLBACK_SCSV) && h.version < top {
+            self.tx
+                .negotiate(version.wire(), crate::tls10::iv_mode_of(version));
+            return fail(
+                Alert::InappropriateFallback,
+                "TLS_FALLBACK_SCSV below the server's highest version",
+            );
+        }
         let resumed = self.resumable(&h, version)?;
         let picked = match &resumed {
             Some(s) => suite_params(s.suite).map(|(kx, k)| (s.suite, kx, k)),
@@ -737,27 +816,34 @@ impl Server {
         }))?;
         w.u16(suite.0);
         w.u8(0);
-        let ecdhe = kx != LegacyKx::Rsa;
-        dec(w.vec16(|w| {
-            if secure_reneg {
-                w.u16(extension_type::RENEGOTIATION_INFO);
-                w.vec16(|w| w.vec8(|_| Ok(())))?;
-            }
-            if self.ems {
-                w.u16(extension_type::EXTENDED_MASTER_SECRET);
-                w.u16(0);
-            }
-            if ecdhe {
-                w.u16(extension_type::EC_POINT_FORMATS);
-                w.vec16(|w| {
-                    w.vec8(|w| {
-                        w.u8(0);
-                        Ok(())
-                    })
-                })?;
-            }
-            Ok(())
-        }))?;
+        // RFC 8422 section 5.2: in answer to a hello that carried the extension, for an ECC suite.
+        let point_formats = kx != LegacyKx::Rsa && h.point_formats;
+        let mut ext = Writer::new();
+        if secure_reneg {
+            ext.u16(extension_type::RENEGOTIATION_INFO);
+            dec(ext.vec16(|w| w.vec8(|_| Ok(()))))?;
+        }
+        if self.ems {
+            ext.u16(extension_type::EXTENDED_MASTER_SECRET);
+            ext.u16(0);
+        }
+        if point_formats {
+            ext.u16(extension_type::EC_POINT_FORMATS);
+            dec(ext.vec16(|w| {
+                w.vec8(|w| {
+                    w.u8(0);
+                    Ok(())
+                })
+            }))?;
+        }
+        // A hello that asked for nothing is answered without the extensions field: a client from before extensions
+        // does not expect one.
+        if !ext.as_slice().is_empty() {
+            dec(w.vec16(|w| {
+                w.bytes(ext.as_slice());
+                Ok(())
+            }))?;
+        }
         let sh = dec(encode_handshake(handshake_type::SERVER_HELLO, w.as_slice()))?;
         self.transcript.extend_from_slice(&sh);
         self.queue(ContentType::Handshake, &sh)
@@ -1016,14 +1102,15 @@ impl Server {
             let ServerKey::Rsa(key) = &self.cfg.credential.key else {
                 return fail(Alert::InternalError, "no RSA key");
             };
-            // RFC 2246 section 7.4.7.1: an incorrectly formatted block is treated like a correct one, with a random
-            // premaster secret; so is one whose version octets are not the client's.
+            // RFC 5246 section 7.4.7.1, first construction (the one it recommends; RFC 2246 and RFC 4346 only say to
+            // go on with a random premaster secret): on any defect continue with client_version || R. The version of
+            // a well-formed block is overwritten by the ClientHello's, so a wrong version only makes the master secret
+            // differ. Nothing here depends on the decrypted octets.
             let mut fallback = Secret(vec![0u8; 48]);
-            self.rng.fill(&mut fallback.0);
+            fallback.0[..2].copy_from_slice(&self.client_version.to_be_bytes());
+            self.rng.fill(&mut fallback.0[2..]);
             let mut p = Secret(key.decrypt_pkcs1_v15_fixed(ct_bytes.peek_rest(), &fallback.0));
-            if p.0.len() != 48 || p.0[..2] != self.client_version.to_be_bytes() {
-                p = fallback;
-            }
+            p.0[..2].copy_from_slice(&self.client_version.to_be_bytes());
             p
         } else {
             let point = dec(r.vec8())?;

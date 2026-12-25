@@ -88,9 +88,19 @@ impl HashAlg {
     }
 }
 
-/// Secret octets: redacted in `Debug`, overwritten when dropped.
-#[derive(Clone, PartialEq, Eq)]
+/// Secret octets: redacted in `Debug`, overwritten when dropped, compared without an early exit.
+#[derive(Clone)]
 pub struct Secret(Vec<u8>);
+
+/// Equality through [`ct::eq`]: the time depends on the lengths, which are public, and not on where the octets differ
+/// (`ROADMAP.md` D6). A derived `PartialEq` on the `Vec<u8>` would stop at the first difference.
+impl PartialEq for Secret {
+    fn eq(&self, other: &Self) -> bool {
+        ct::eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for Secret {}
 
 impl Secret {
     pub(crate) fn zeros(n: usize) -> Self {

@@ -140,6 +140,27 @@ pub trait Random {
     fn fill(&mut self, out: &mut [u8]);
 }
 
+/// The padding string of an RSAES-PKCS1-v1_5 encryption: `len` random octets, none of them zero. A zero octet is drawn
+/// again a bounded number of times, as in `draw_p256`, because a source that has failed yields zeros for ever (eight
+/// zeros running: 2^-64 for a sound one). `None` when the source gave no nonzero octet; nothing is left behind then.
+pub(crate) fn nonzero_padding(rng: &mut dyn Random, len: usize) -> Option<Vec<u8>> {
+    let mut ps = vec![0u8; len];
+    rng.fill(&mut ps);
+    for i in 0..ps.len() {
+        for _ in 0..8 {
+            if ps[i] != 0 {
+                break;
+            }
+            rng.fill(&mut ps[i..=i]);
+        }
+        if ps[i] == 0 {
+            ct::zeroize(&mut ps);
+            return None;
+        }
+    }
+    Some(ps)
+}
+
 /// What a `ClientHello` built outside this engine offered beyond the suites, groups and schemes of its [`Config`]
 /// (the combined client of the `tls` module builds it): see [`Handshake::continue_after_client_hello`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -178,7 +199,9 @@ pub struct Config {
     /// 4 says clients MUST NOT offer them). Without this flag such a suite makes [`Handshake::new`] fail.
     pub allow_rsa_key_transport: bool,
     /// Refuse a server that does not agree to the extended master secret (RFC 7627 section 5.2 lets a client
-    /// abort; section 4 says clients SHOULD NOT accept). Default `true`.
+    /// abort; section 4 says clients SHOULD NOT accept). Default `true`. It holds for a resumed handshake too: a
+    /// stored session made without the extension is then not offered, whatever
+    /// [`crate::resume::Policy12::allow_legacy_without_ems`] says.
     pub require_extended_master_secret: bool,
     /// The client is also TLS 1.3 capable: send `supported_versions` and enforce the downgrade sentinel
     /// (RFC 9846 section 4.2.3). Default `false`.
@@ -656,6 +679,7 @@ impl Handshake {
             &config.session_id,
             config.server_name.as_deref(),
             &config.cipher_suites,
+            config.require_extended_master_secret,
         )?;
         let offered = Offered {
             extended_master_secret: resume.as_ref().is_none_or(|r| r.sent_ems()),
@@ -1790,13 +1814,12 @@ impl Handshake {
             let Some(ps_len) = k.checked_sub(48 + 3) else {
                 return fail(Alert::HandshakeFailure, "RSA modulus too short");
             };
-            let mut ps = vec![0u8; ps_len];
-            self.rng.fill(&mut ps);
-            for b in &mut ps {
-                while *b == 0 {
-                    self.rng.fill(core::slice::from_mut(b));
-                }
-            }
+            let Some(mut ps) = nonzero_padding(&mut *self.rng, ps_len) else {
+                return fail(
+                    Alert::InternalError,
+                    "random source gave no nonzero padding octet",
+                );
+            };
             let Ok(ct_bytes) = key.encrypt_pkcs1_v15(&pms.0, &ps) else {
                 return fail(Alert::HandshakeFailure, "RSA encryption failed");
             };
@@ -2100,6 +2123,7 @@ pub(crate) fn write_keys_of(keys: &TrafficKeys) -> Result<Tls12WriteKeys> {
 /// read [`Client::poll_event`]. A construction already queues the `ClientHello`. Any error is fatal: the fatal alert
 /// (ours, or the one the record layer or the engine chose) is queued in the output, the keys are forgotten and every
 /// further call is an error.
+#[allow(clippy::struct_excessive_bools)] // independent facts of the connection, each read separately
 pub struct Client<A: Authenticator> {
     hs: Handshake,
     auth: A,
@@ -2114,6 +2138,9 @@ pub struct Client<A: Authenticator> {
     dead: bool,
     peer_closed: bool,
     transport_ended: bool,
+    /// Set by [`Client::close`] on an established connection: application data the server sent before it read our
+    /// `close_notify` is dropped until its own arrives.
+    closing_established: bool,
 }
 
 impl<A: Authenticator> core::fmt::Debug for Client<A> {
@@ -2154,6 +2181,7 @@ impl<A: Authenticator> Client<A> {
             dead: false,
             peer_closed: false,
             transport_ended: false,
+            closing_established: false,
         };
         c.write_record(ContentType::Handshake, &hello)?;
         c.end_flight();
@@ -2189,6 +2217,7 @@ impl<A: Authenticator> Client<A> {
             dead: false,
             peer_closed: false,
             transport_ended: false,
+            closing_established: false,
         })
     }
 
@@ -2215,6 +2244,7 @@ impl<A: Authenticator> Client<A> {
             dead: false,
             peer_closed: false,
             transport_ended: false,
+            closing_established: false,
         })
     }
 
@@ -2334,27 +2364,33 @@ impl<A: Authenticator> Client<A> {
             return Err(Error::Invalid("connection is closed"));
         }
         self.input.extend_from_slice(data);
+        // The records are read in place and the consumed octets dropped once at the end: dropping them one record at a
+        // time moves the rest of the buffer for every record, which a flood of small records makes quadratic.
+        let mut input = core::mem::take(&mut self.input);
+        let mut consumed = 0;
         loop {
             if self.hs.is_closed() {
                 // Anything after a closure alert is ignored (RFC 5246 section 7.2.1).
-                self.input.clear();
                 return Ok(());
             }
             if self.hs.awaiting_authentication() {
                 // Octets wait in `input` until the verdict arrives; nothing more is parsed or sent.
-                return Ok(());
+                break;
             }
-            match self.rx.read(&self.input) {
-                Err(Error::Truncated) => return Ok(()),
+            match self.rx.read(&input[consumed..]) {
+                Err(Error::Truncated) => break,
                 Err(e) => return Err(self.fail(e, None)),
                 Ok((rec, used)) => {
-                    self.input.drain(..used);
+                    consumed += used;
                     if let Err(e) = self.on_record(rec) {
                         return Err(self.fail(e, None));
                     }
                 }
             }
         }
+        input.drain(..consumed);
+        self.input = input;
+        Ok(())
     }
 
     /// Sends application data. A write of at most [`crate::record::MAX_PLAINTEXT_LEN`] (2^14) octets, or of the
@@ -2380,7 +2416,10 @@ impl<A: Authenticator> Client<A> {
     }
 
     /// Closes: queues a `close_notify` and forgets the keys; the server's `close_notify` then yields
-    /// [`Event::Closed`].
+    /// [`Event::Closed`]. Application data the server sent before it read ours may still arrive: it is read, checked and
+    /// dropped without an event and without an alert (RFC 5246 section 7.2.1). Only application data is dropped: any
+    /// other record is handled as before the close and may still end the connection with an error and a fatal alert
+    /// written after our `close_notify`, as a record that fails its check does.
     ///
     /// # Errors
     ///
@@ -2389,7 +2428,9 @@ impl<A: Authenticator> Client<A> {
         if self.dead {
             return Err(Error::Invalid("connection is closed"));
         }
+        let established = self.hs.accepts_application_data();
         let outs = self.hs.close()?;
+        self.closing_established = established;
         let r = self.apply(outs);
         self.end_flight();
         r
@@ -2507,6 +2548,11 @@ impl<A: Authenticator> Client<A> {
                 self.apply(outs)
             }
             ContentType::ApplicationData => {
+                if self.closing_established {
+                    // What the server sent before it read our close_notify: read, authenticated and dropped, with
+                    // no event and no alert, until its own close_notify arrives (RFC 5246 section 7.2.1).
+                    return Ok(());
+                }
                 if !self.hs.accepts_application_data() {
                     return Err(Error::Alert(Alert::UnexpectedMessage));
                 }

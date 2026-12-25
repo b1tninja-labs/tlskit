@@ -4,7 +4,7 @@ Member crate `tlskit-pki/` (workspace member, `std`, `unsafe` forbidden by the w
 tests `tlskit-pki/tests/*.rs`. First built 2026-12-04 as `tlskit-der` with its own PEM, base64 and key walking; rewritten the
 same day as a **thin adapter** over the two first-party repositories that now own those jobs, and renamed `tlskit-pki` (the
 crate no longer holds a DER codec; the name says what it is for). It is **not a certificate validator**: the core parses no
-X.509 (D8), a later separate `tlskit-x509` crate is planned for path validation, and everything here that looks at a
+X.509 (D8), path validation is the job of a separate crate (the first-party `certpath`, its own repository; the `tlskit-x509` once planned here was never built), and everything here that looks at a
 certificate says DISPLAY ONLY and takes no trust decision.
 
 **Since 2026-12-13 (D27)** `spki` and `pin` are the core's (`src/spki.rs`, `src/pin.rs`, feature `pki`, which this crate

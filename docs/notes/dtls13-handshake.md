@@ -62,7 +62,23 @@ engines).
 * A client that gets a plaintext HelloVerifyRequest ignores it (it is unauthenticated and not a DTLS 1.3 message); the dual-stack client is later.
 * The timer floor is 100 ms after a measured round trip (this crate's choice).
 * `NewSessionTicket` is delivered as an event; nothing can resume from it yet.
-* The server's fragmented first ClientHello is buffered up to 16 KiB before a cookie is valid, as `dtls_server` does for DTLS 1.2.
+* The server's fragmented first ClientHello is buffered up to 16 KiB before a cookie is valid, as `dtls_server` does for DTLS 1.2. The buffer
+  belongs to no one: a fragment it cannot take (another length, other octets) replaces what is held, so a forged fragment cannot keep the genuine
+  ClientHello out and a client that starts again is not spliced into its earlier attempt (2026-12-25).
+* Before a cookie verifies the source address is unproven, and a server that asks for cookies (`require_cookie`) is neither ended by a ClientHello
+  from it nor answers one with an alert (section 4.5.2 paragraph 1 says so of invalid records; extending it to a well-formed ClientHello the server
+  refuses is this crate's choice, and it costs the diagnostic: a client with no parameter in common sees silence, and section 5.3's
+  illegal_parameter for a `legacy_cookie` is sent only once the address is proven). The one answer is section 5.1 paragraph 15's illegal_parameter
+  for a cookie that does not verify, sent once with nothing kept. A PSK binder that does not verify in a first ClientHello falls back to the
+  cookie exchange and is refused with decrypt_error in the second. With the cookie verified, and on a server without the cookie exchange, every
+  fault is fatal with its alert (2026-12-25).
+* A server that holds nothing keeps no record counter. A HelloRetryRequest, and the alert for a cookie that does not verify, carry the record
+  sequence number of the ClientHello record they answer; the flight after a verified cookie starts at the number of the second ClientHello's
+  record (plus the extra records of a HelloRetryRequest longer than one datagram). The HelloRetryRequest and the ServerHello may come from two
+  engines (`dtls13_assoc` drops the first), and this keeps their numbers apart for a client that numbers its second ClientHello after its
+  first: section 4.5.1 paragraph 2 lets a receiver refuse a repeated number, and an ACK names records by number. RFC 9147 has no rule for it
+  (Figure 13 shows records 0 and 1, which is what a client numbering from 0 gets); RFC 6347 section 4.2.1 has this rule for DTLS 1.2. Not
+  checked against a third-party peer (2026-12-25).
 
 ## Evidence
 
@@ -87,3 +103,47 @@ association table (5.11-1a, 5.11-1c). `ROADMAP.md` has a row and an ignored stub
 The "Not built" list above is superseded by `docs/notes/dtls13-rest.md`: PSK, resumption and 0-RTT, client certificates and post-handshake authentication, the Connection
 ID, the return routability check, the caller-side association table and the dual-stack client and server are built there. Still not built: the keying material exporter, the
 loss shortcut of 5.8.1 paragraph 10, the timer reset after idle (5.8.2 paragraph 5), the DTLS 1.2 `tls12_cid` record format.
+
+## Update (2026-12-25): robustness of the connection and the flights
+
+From the audit findings `dtls13-keyupdate-epoch-accumulation`, `retransmit-budget-rearmed-by-unauthenticated-input`, `dtls13-plaintext-ack-after-keys`
+(client half) and `dtls13-cid-request-lifetime-cap`. Read again for it through `primarysource`: RFC 9147 sections 4.2.2, 4.5.2, 5.8.1, 5.8.2, 7 (with 7.1
+to 7.3), 8 and 9, and `rfc_errata RFC9147 status=all` (seven of its ten entries); RFC 6347 section 4.2.4 by `rfc_grep` for the duplicate rule only.
+
+* **KeyUpdate and receive epochs.** A KeyUpdate is accepted only in the newest receive epoch (section 8 paragraph 1: the sender has switched before it
+  sends another), and reading it there retires the keys before (paragraph 3). Before, `retire_rx_below` was overwritten by each KeyUpdate and the retirement
+  waited for a record under the newest keys, so a peer sending each KeyUpdate one epoch below the newest grew the receiver without end. Now two receive
+  epochs at most, and `Dtls13Receiver::install_epoch` drops what the two epoch bits cannot name (section 4.2.2 paragraph 3) whoever drives it.
+* **Resends that tell nothing new keep the deadline.** A repeated hello and an `ACK` naming nothing new make the flight go out again at most once per
+  `dup_min_interval_ms`, and the timer keeps the deadline it had (`Link::emit_forced`). Section 5.8.1 paragraph 7 items 2 and 3 say "re-arms the retransmit
+  timer"; that is not a MUST, and a re-arm by input that needs no key is what let one datagram per interval hold a half-open handshake for ever. An `ACK`
+  that names something new re-arms as before: it can happen only as often as there is something left to acknowledge.
+* **A plaintext `ACK` of a ClientHello is a hint.** A flight whose messages are all epoch 0 is never completed by an unprotected `ACK`: the named ranges are
+  skipped in the resend the `ACK` causes, the timer runs on, and at its expiry they are forgotten and the whole ClientHello goes again. The cost is a
+  ClientHello repeated to a server that acknowledged it in plaintext and then takes longer than the timer to answer (section 7.1 paragraph 5 allows such an
+  `ACK`). The server side is unchanged on purpose: a client with only a fragment of a large ServerHello has no keys and must acknowledge in plaintext.
+  **This departs from two MUSTs and is not conformant.** Section 7.2 paragraph 1 says that once all messages of a flight are acknowledged the
+  implementation MUST cancel all retransmissions of that flight, and that a record MUST be treated as acknowledged if it appears in any ACK; it has no
+  exception for an unprotected `ACK`. A conforming server that acknowledges the complete ClientHello in plaintext and answers after more than one timer
+  interval therefore sees the acknowledged ClientHello again, and the client counts that against its retransmission budget. The reason for departing: an
+  `ACK` of epoch 0 needs no key and names record numbers anyone can guess, so honouring it lets one forged datagram and one lost ClientHello leave the
+  client with no timer at all. Whether to keep this is the owner's decision (`ROADMAP.md` D28, open); rows 7.2-1b and 7.2-1c of
+  `docs/compliance/rfc9147.tsv` are `partial` and say so. A variant closer to the text, not built: honour the `ACK` (no resend at the ordinary expiry) and
+  keep one fallback timer with a longer grace interval that resends or fails; it still resends an acknowledged record once, so it narrows the departure
+  without removing it.
+* **`RequestConnectionId`** is counted since the last answer (`docs/notes/dtls13-rest.md`).
+
+Mutants, each made by hand and reverted (2026-12-25):
+
+| Mutant | Killed by |
+|---|---|
+| no epoch check on a KeyUpdate | `dtls13::a_key_update_below_the_newest_receive_epoch_is_refused` (b), unit `key_updates_never_leave_more_than_two_receive_epochs` |
+| a KeyUpdate does not retire the keys before the ones it was read under | the same test (a): epochs 3 and 4 still deliver; the unit test |
+| `install_epoch` keeps every epoch | `dtls13::a_receiver_holds_keys_for_the_four_newest_epochs_only` |
+| an `ACK` naming nothing new re-arms the timer | `dtls13::forged_plaintext_datagrams_cannot_postpone_the_retransmission_budget` (a) |
+| a repeated hello re-arms the timer | the same test (b) |
+| the DTLS 1.2 timer takes a fresh interval after a duplicate | `dtls_timer::duplicates_cannot_postpone_the_budget`, `review_dtls::forged_duplicates_cannot_postpone_the_dtls12_retransmission_budget` |
+| a plaintext `ACK` completes a ClientHello flight | `dtls13::a_plaintext_ack_of_the_client_hello_is_a_hint_and_the_timer_runs_on` (no deadline) |
+| the timer does not forget what a hint named | the same test (nothing is sent at the expiry) |
+| an answer does not reset the request count | `dtls13::connection_id_requests_are_counted_while_unanswered_not_for_life` (a), unit `spare_connection_ids_answer_the_requests_counted_so_far` |
+| no cap on unanswered requests | the same test (b), unit `connection_id_messages_follow_the_negotiated_directions` |

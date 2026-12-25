@@ -1274,10 +1274,12 @@ fn a_certificate_message_longer_than_2_pow_24_is_an_error() {
     assert!(!s.is_connected());
 }
 
-/// Kills `cfg_classify_len_minus` (`len > 16384 + 256` => `16384 - 256`, `Client::classify`): a first server record
-/// whose length field is up to 16640 octets is waited for, one of 16641 octets is the TLS 1.3 engine's to refuse.
+/// Kills `cfg_classify_len_minus` (`len > 16384 + 256` => `16384 - 256`, `Client::classify`, as the bound stood when the
+/// mutant was written): a first server record whose length field is up to 2^14 octets is waited for. Since the audit of
+/// 2026-12 (W1-E) the bound is that of a plaintext record, 2^14, not 2^14 + 256: a record before the ServerHello is
+/// never protected, so one that announces 16385 octets is the engine's to refuse at its header (`record_overflow`).
 #[test]
-fn the_first_server_record_may_announce_16640_octets() {
+fn the_first_server_record_may_announce_16384_octets() {
     use tlskit::tls::{Client as Facade, Config as FConfig};
     let new = || {
         Facade::new(
@@ -1288,21 +1290,22 @@ fn the_first_server_record_may_announce_16640_octets() {
         .unwrap()
     };
     let mut c = new();
-    c.handle_input(&[22, 3, 3, 0x40, 0x10]).unwrap();
+    c.handle_input(&[22, 3, 3, 0x3f, 0x01]).unwrap();
     assert!(
         c.version().is_none(),
-        "16400 octets announced: waiting for them"
+        "16129 octets announced: waiting for them"
     );
     let mut c = new();
-    c.handle_input(&[22, 3, 3, 0x41, 0x00]).unwrap();
+    c.handle_input(&[22, 3, 3, 0x40, 0x00]).unwrap();
     assert!(
         c.version().is_none(),
-        "16640 octets announced: waiting for them"
+        "16384 octets announced: waiting for them"
     );
     let mut c = new();
-    assert!(
-        c.handle_input(&[22, 3, 3, 0x41, 0x01]).is_err(),
-        "16641 octets"
+    assert_eq!(
+        c.handle_input(&[22, 3, 3, 0x40, 0x01]),
+        Err(Error::Alert(Alert::RecordOverflow)),
+        "16385 octets"
     );
 }
 

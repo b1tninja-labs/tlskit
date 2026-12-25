@@ -1321,6 +1321,258 @@ fn the_scanner_flags_each_declaration_shape() {
     );
 }
 
+// ------------------------------------------------------------------ comparisons of secret types
+
+/// The traits named in the `derive` attributes above each declaration of the public type `name` in `src`, or `None`
+/// when the type is not declared there. Comments are expected to be stripped already.
+fn derives_of(src: &str, name: &str) -> Option<Vec<String>> {
+    let mut out = None;
+    for kw in ["pub struct ", "pub enum "] {
+        let needle = format!("{kw}{name}");
+        let mut from = 0;
+        while let Some(i) = src[from..].find(&needle) {
+            let at = from + i;
+            from = at + needle.len();
+            if src[from..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {
+                continue;
+            }
+            // The attributes of an item are what stands between the end of the item before it and its keyword.
+            let head = &src[src[..at].rfind(['}', ';']).map_or(0, |e| e + 1)..at];
+            let traits = out.get_or_insert_with(Vec::new);
+            let mut rest = head;
+            while let Some(d) = rest.find("derive(") {
+                rest = &rest[d + "derive(".len()..];
+                let end = rest.find(')').unwrap_or(rest.len());
+                traits.extend(
+                    rest[..end]
+                        .split(',')
+                        .map(|t| t.trim().to_owned())
+                        .filter(|t| !t.is_empty()),
+                );
+            }
+        }
+    }
+    out
+}
+
+/// A derived comparison of a type that owns secret octets stops at the first octet that differs. Each of these
+/// derives is refused on a `Class::Secret` type; equality, where one is wanted, is written by hand over `ct::eq`.
+const EARLY_EXIT_DERIVES: [&str; 3] = ["PartialEq", "PartialOrd", "Ord"];
+
+/// `Class::Secret` types that keep a derived comparison, each with the reason no key material reaches it. All six are
+/// handshake messages or parts of one: they are `Class::Secret` for their `Debug` (a ticket is a bearer credential)
+/// and `No(..)` in `WIPES` (wire values, not key material). A binder is checked with `ct::eq` in the engines, never
+/// through these types' `==`.
+const DERIVED_COMPARISON_ALLOWED: &[(&str, &str, &str)] = &[
+    (
+        "dtls13_handshake.rs",
+        "SessionTicket",
+        "a NewSessionTicket message as received: lifetime, age_add, nonce and ticket, no PSK",
+    ),
+    (
+        "resume.rs",
+        "DecodedOfferedPsks",
+        "the pre_shared_key extension as it was on the wire in a ClientHello",
+    ),
+    (
+        "resume.rs",
+        "NewSessionTicket",
+        "a NewSessionTicket message as received; the PSK derived from it is a Ticket13",
+    ),
+    (
+        "resume.rs",
+        "Offer12",
+        "the session id and ticket a ClientHello carries in the clear",
+    ),
+    (
+        "resume.rs",
+        "OfferedPsks",
+        "the pre_shared_key extension as it goes on the wire in a ClientHello",
+    ),
+    (
+        "resume.rs",
+        "Ticket12",
+        "a TLS 1.2 ticket, sent in the clear in a ClientHello; the main secret is a Session12 field",
+    ),
+];
+
+/// AGENTS.md invariant 7 (comparisons through `ct`), for the types themselves: no `Class::Secret` type of the
+/// INVENTORY carries `derive(PartialEq)` (or an ordering). `tls13_keys::Secret` did until the audit of 2026-12.
+#[test]
+fn no_secret_type_derives_an_early_exit_comparison() {
+    let allowed: BTreeSet<String> = DERIVED_COMPARISON_ALLOWED
+        .iter()
+        .map(|e| id(e.0, e.1))
+        .collect();
+    for (file, name, why) in DERIVED_COMPARISON_ALLOWED {
+        assert!(
+            !why.is_empty(),
+            "{file}::{name}: an exception needs a reason"
+        );
+        assert!(
+            INVENTORY
+                .iter()
+                .any(|e| e.0 == *file && e.1 == *name && e.2 == Class::Secret),
+            "{file}::{name}: the exception names no Class::Secret type"
+        );
+    }
+    let mut bad = Vec::new();
+    let mut stale: BTreeSet<String> = allowed.clone();
+    let mut checked = 0;
+    for (file, name, class, _) in INVENTORY {
+        if *class != Class::Secret || name.contains('$') {
+            continue;
+        }
+        let src = drop_test_items(&read_src(file));
+        let derives = derives_of(&src, name)
+            .unwrap_or_else(|| panic!("{file}::{name}: declaration not found"));
+        checked += 1;
+        let hits: Vec<&String> = derives
+            .iter()
+            .filter(|t| EARLY_EXIT_DERIVES.contains(&t.as_str()))
+            .collect();
+        if hits.is_empty() {
+            continue;
+        }
+        if allowed.contains(&id(file, name)) {
+            stale.remove(&id(file, name));
+        } else {
+            bad.push(format!("{file}::{name}: derive({hits:?})"));
+        }
+    }
+    assert!(checked > 50, "only {checked} secret types were looked at");
+    assert!(
+        bad.is_empty(),
+        "secret types with a derived, early-exit comparison (write `impl PartialEq` over `ct::eq`, or drop the \
+         comparison): {bad:?}"
+    );
+    assert!(
+        stale.is_empty(),
+        "exceptions for types that derive no comparison: {stale:?}"
+    );
+    // The type this row was written for compares through `ct::eq`.
+    let keys = read_src("tls13_keys.rs");
+    let at = keys.find("impl PartialEq for Secret").expect("the impl");
+    assert!(
+        declaration_body(&keys, at).contains("ct::eq("),
+        "tls13_keys::Secret must compare through ct::eq"
+    );
+}
+
+/// The derive reader must see what it is meant to: each attribute shape, and nothing from a neighbouring item.
+#[test]
+fn the_derive_reader_sees_each_attribute_shape() {
+    let src = "
+        #[derive(Clone, PartialEq, Eq)]
+        pub struct Before(Vec<u8>);
+        #[derive(Clone)]
+        pub struct Plain(Vec<u8>);
+        #[derive(Debug)]
+        #[cfg_attr(test, derive(PartialOrd))]
+        #[derive(
+            Clone,
+            PartialEq,
+        )]
+        pub enum Wrapped { Key(u32) }
+        impl Wrapped { fn f(&self) {} }
+        pub struct Bare { key: u32 }
+        pub struct PlainLonger(Vec<u8>);
+    ";
+    let of = |n: &str| derives_of(src, n);
+    assert_eq!(of("Before").unwrap(), ["Clone", "PartialEq", "Eq"]);
+    assert_eq!(
+        of("Plain").unwrap(),
+        ["Clone"],
+        "not Before's, not PlainLonger's"
+    );
+    assert_eq!(
+        of("Wrapped").unwrap(),
+        ["Debug", "PartialOrd", "Clone", "PartialEq"]
+    );
+    assert_eq!(of("Bare").unwrap(), Vec::<String>::new());
+    assert_eq!(of("Missing"), None);
+}
+
+// ------------------------------------------------------------------ the crate-private ML-KEM halves
+
+/// The body of `fn <name>` in `src` (the first one), braces included.
+fn fn_body<'a>(src: &'a str, name: &str) -> &'a str {
+    let needle = format!("fn {name}(");
+    let at = src.find(&needle).unwrap_or_else(|| panic!("no fn {name}"));
+    let open = at + src[at..].find('{').expect("a body");
+    let mut depth = 0usize;
+    for (i, c) in src[open..].char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &src[open..=open + i];
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("fn {name}: unbalanced");
+}
+
+/// The client half of an ML-KEM group (`tls13_kem::KemClient`, crate-private, so outside INVENTORY and WIPES) holds
+/// the caller's seed until the key pair is first needed and wipes it: when the pair is made and when the half is
+/// dropped. FIPS 203 section 3.3 allows keeping the seed for `ML-KEM.KeyGen_internal` and asks for the safeguards of
+/// a decapsulation key. The behaviour (no key generation at construction, one on first use, none for a group whose
+/// share is never sent, the seed zero afterwards) is shown by the unit tests named below, which a test in `tests/`
+/// cannot reach; this test checks the structure and that they are still there.
+///
+/// The seed is held on the heap and written there in place. The half is returned by value and then boxed
+/// (`tls13::ExtraSecrets::into_ephemerals`), and a moved-from value runs no `Drop`: an inline seed would be left,
+/// unwiped, in every frame the half passed through. So no array of seed octets may be a field or a local here.
+#[test]
+fn the_ml_kem_client_half_keeps_a_wiping_seed_until_first_use() {
+    assert!(has_wiping_drop("tls13_kem.rs", "KemClient"), "KemClient");
+    assert!(has_wiping_drop("tls13_kem.rs", "KemServer"), "KemServer");
+    let all = read_src("tls13_kem.rs");
+    let src = drop_test_items(&all);
+    // One key generation in the file, inside the lazy accessor, with every copy of the seed wiped around it.
+    assert_eq!(src.matches("generate_from_seed(").count(), 1);
+    let client = &src[src.find("impl KemClient").expect("impl KemClient")..];
+    let new = fn_body(client, "new");
+    assert!(!new.contains("generate_from_seed") && !new.contains("pair("));
+    let decl = &src[src.find("struct KemClient").expect("struct KemClient")..];
+    let decl = &decl[..decl.find("\n}").expect("the end of struct KemClient")];
+    assert!(
+        decl.contains("seed: RefCell<Box<[[u8; 32]; 2]>>,"),
+        "the seed is on the heap, so a move of the half copies a pointer"
+    );
+    assert!(
+        new.contains("Box::new([[0u8; 32]; 2])") && !new.contains("zeroize"),
+        "the seed is written into the allocation: `new` has no copy of its own to wipe"
+    );
+    let pair = fn_body(client, "pair");
+    assert!(pair.contains("get_or_init("), "at most once");
+    assert!(
+        pair.contains("generate_from_seed(self.group.params(), &seed[0], &seed[1])"),
+        "d and z are read in place"
+    );
+    assert!(pair.contains("wipe_seed(&mut seed)"), "wiped in place");
+    // The only array of zeros either body names is the one `new` allocates.
+    assert_eq!(new.matches("[0u8;").count(), 1, "no stack copy in new");
+    assert_eq!(pair.matches("[0u8;").count(), 0, "no stack copy in pair");
+    let wipe = fn_body(&src, "wipe_seed");
+    assert!(wipe.contains("ct::zeroize("), "wipe_seed wipes");
+    let drop = &src[src
+        .find("impl Drop for KemClient")
+        .expect("Drop for KemClient")..];
+    assert!(fn_body(drop, "drop").contains("wipe_seed(self.seed.get_mut())"));
+    for name in [
+        "a_client_half_generates_its_key_pair_on_first_use_and_only_once",
+        "a_client_half_that_agrees_first_gives_the_same_secret",
+        "moving_a_client_half_does_not_copy_its_seed",
+        "a_handshake_generates_ml_kem_key_pairs_only_for_the_shares_it_sends",
+    ] {
+        assert!(all.contains(&format!("fn {name}(")), "{name}");
+    }
+}
+
 // ------------------------------------------------------------------ the Debug probe
 
 struct Probe<T>(std::marker::PhantomData<T>);

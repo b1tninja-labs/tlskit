@@ -621,6 +621,68 @@ fn handshake_buffer_reassembly() {
     ));
 }
 
+#[test]
+fn handshake_buffer_counts_only_unread_octets_and_takes_messages_in_linear_work() {
+    use std::time::{Duration, Instant};
+    fn msg(t: u8, body_len: usize) -> Vec<u8> {
+        let mut m = vec![t];
+        m.extend_from_slice(&u32::try_from(body_len).unwrap().to_be_bytes()[1..]);
+        m.extend((0..body_len).map(|i| u8::try_from(i % 200).unwrap()));
+        m
+    }
+    // A message taken out no longer counts: against `buffered`, against the limit, or as part of the next message.
+    let (a, b, c) = (msg(1, 36), msg(2, 56), msg(3, 26));
+    let mut hb = HandshakeBuffer::with_limit(100);
+    hb.push(&[a.clone(), b[..50].to_vec()].concat()).unwrap();
+    assert_eq!(hb.next_message().unwrap().unwrap().encoded, a);
+    assert_eq!(hb.buffered(), 50);
+    assert!(!hb.is_aligned());
+    assert!(hb.next_message().unwrap().is_none());
+    // 50 unread octets and 40 more fit under 100, although 130 octets have been pushed in all.
+    hb.push(&[b[50..].to_vec(), c.clone()].concat()).unwrap();
+    assert_eq!(hb.buffered(), 90);
+    assert_eq!(hb.next_message().unwrap().unwrap().encoded, b);
+    assert_eq!(hb.buffered(), c.len());
+    let last = hb.next_message().unwrap().unwrap();
+    assert_eq!((last.msg_type, last.encoded), (3, c));
+    assert!(hb.is_aligned() && hb.buffered() == 0);
+    assert!(hb.next_message().unwrap().is_none());
+    // The unread octets still count: 60 of them and 50 more are over the limit.
+    let mut hb = HandshakeBuffer::with_limit(100);
+    hb.push(&[a.clone(), msg(2, 90)[..60].to_vec()].concat())
+        .unwrap();
+    hb.next_message().unwrap().unwrap();
+    assert!(matches!(hb.push(&[0; 50]), Err(Error::TooLong(_))));
+    // An oversize announcement behind a message that was taken out is still refused at its header.
+    let mut hb = HandshakeBuffer::with_limit(100);
+    hb.push(&[a.clone(), vec![2, 0, 1]].concat()).unwrap();
+    hb.next_message().unwrap().unwrap();
+    assert!(matches!(hb.push(&[0]), Err(Error::TooLong(_))));
+
+    // A megabyte of empty messages in one push costs what it costs in 16 KiB pushes: taking a message does not move
+    // the octets behind it.
+    let flood = [0u8, 0, 0, 0].repeat(1 << 18);
+    let run = |piece: usize| {
+        let mut hb = HandshakeBuffer::with_limit(flood.len());
+        let started = Instant::now();
+        let mut count = 0usize;
+        for p in flood.chunks(piece) {
+            hb.push(p).unwrap();
+            while let Some(m) = hb.next_message().unwrap() {
+                assert_eq!(m.encoded, [0, 0, 0, 0]);
+                count += 1;
+            }
+        }
+        assert!(count == 1 << 18 && hb.is_aligned());
+        started.elapsed()
+    };
+    let (pieces, once) = (run(1 << 14), run(flood.len()));
+    assert!(
+        once < pieces * 5 + Duration::from_millis(500),
+        "at once {once:?}, in pieces {pieces:?}"
+    );
+}
+
 // ------------------------------------------------------------------ TLS 1.2 AEAD
 
 #[test]

@@ -1270,8 +1270,7 @@ pub enum Event {
         /// The complete DER `OCSPResponse`; the crate does not parse it.
         response: Vec<u8>,
     },
-    /// The server sent a fatal alert (reported by the TLS 1.3 engine; the TLS 1.2 engine reports it only as the error
-    /// of [`Client::handle_input`]).
+    /// The server sent a fatal alert (every engine reports it; it is also the error of [`Client::handle_input`]).
     AlertReceived(Alert),
     /// The Authenticator answered `Verdict::Defer`: the engine waits, sending nothing, until
     /// [`Client::resolve_authentication`] or [`Client::abort_with_alert`].
@@ -1321,12 +1320,32 @@ enum Inner<A: Authenticator> {
     Failed,
 }
 
+/// The largest first handshake message (without its header) the client reads itself to choose the engine: a header
+/// that announces more is not waited for, the engine it goes to has its own limit.
+const MAX_FIRST_SERVER_MESSAGE: usize = 1 << 16;
+
+/// What the server sent before its first message showed which engine continues.
+///
+/// A server that has proved nothing fills `buf`, so what it can make the client keep is limited: no record is empty
+/// and none is longer than 2^14 (either ends the wait), so the records of a message of at most
+/// [`MAX_FIRST_SERVER_MESSAGE`] octets take at most six times that, and one unfinished record follows them.
+#[derive(Default)]
+struct FirstFlight {
+    /// Every octet received so far (the chosen engine reads them again from the start).
+    buf: Vec<u8>,
+    /// The handshake octets of the complete records of `buf` read so far.
+    message: Vec<u8>,
+    /// Where the next record starts in `buf`, so that each octet is looked at once however the server cuts its records
+    /// and the transport cuts the stream.
+    pos: usize,
+}
+
 /// What is kept until the first server message shows which engine continues.
 struct Undecided {
     /// The `ClientHello` handshake message as sent.
     hello: Vec<u8>,
-    /// Every octet received so far.
-    buf: Vec<u8>,
+    /// The octets received so far.
+    first: FirstFlight,
     rng: Box<dyn Random + Send>,
     config: Config,
     session_id: Vec<u8>,
@@ -1600,7 +1619,7 @@ impl<A: Authenticator> Client<A> {
         let undecided = if config.floor <= ProtocolVersion::Tls12 {
             Some(Box::new(Undecided {
                 hello: hello_from_record(&out)?,
-                buf: Vec::new(),
+                first: FirstFlight::default(),
                 rng,
                 config,
                 session_id: plan.as_ref().map_or(session_id, |p| p.session_id.clone()),
@@ -1696,6 +1715,8 @@ impl<A: Authenticator> Client<A> {
     /// stays in the store), the ticket request, and the engine state that answers the `ServerHello`. `None` unless
     /// resumption is active and TLS 1.2 is in range. A session that has the extended main secret is not offered when
     /// the policy is `Off` (the hello then would not carry the extension, which RFC 7627 section 5.3 requires of it).
+    /// A session that lacks it is not offered when the policy is `Required` (its hello would omit the extension, so
+    /// neither the resumption nor the fallback full handshake could satisfy the policy): the hello is an ordinary one.
     fn plan_tls12(
         config: &Config,
         rng: &mut dyn Random,
@@ -1712,6 +1733,8 @@ impl<A: Authenticator> Client<A> {
         let session = handle
             .with(|store| store.get12(name, now_ms))?
             .filter(|s| !(s.extended_main_secret && config.ems == ExtendedMainSecret::Off));
+        let session = session
+            .filter(|s| s.extended_main_secret || config.ems != ExtendedMainSecret::Required);
         let mut resume = Resume12::new(config.session_policy, now_ms);
         if let Some(s) = session {
             resume = resume.with_session(s);
@@ -1847,7 +1870,7 @@ impl<A: Authenticator> Client<A> {
                 credentials: Vec::new(),
                 undecided: Some(Box::new(Undecided {
                     hello,
-                    buf: Vec::new(),
+                    first: FirstFlight::default(),
                     rng,
                     config: config.clone(),
                     session_id,
@@ -2004,35 +2027,34 @@ impl<A: Authenticator> Client<A> {
 
     // ---- looking at the first server message ----
 
-    /// Reads just enough of `buf` to see what the first handshake message is, without interpreting it: a
-    /// `ServerHello` without `supported_versions` is a TLS 1.2 (or older) answer; everything else, including a record
+    /// Reads just enough of the buffered records to see what the first handshake message is, without interpreting it:
+    /// a `ServerHello` without `supported_versions` is a TLS 1.2 (or older) answer; everything else, including a record
     /// that is not a handshake record or does not parse, goes to the TLS 1.3 engine, which owns the alerts.
-    fn classify(buf: &[u8]) -> Choice {
-        let mut pos = 0;
-        let mut hs: Vec<u8> = Vec::new();
+    ///
+    /// So does a handshake record that is empty or longer than 2^14 (RFC 9846 section 5.1 paragraphs 4 and 8), at its
+    /// header: empty records would otherwise be buffered for ever, adding nothing to the message whose size is
+    /// limited. `u.buf` only grows from one call to the next, and `u.pos` says how much of it has been read.
+    fn classify(u: &mut FirstFlight) -> Choice {
         loop {
-            let rest = &buf[pos..];
-            let Some(h) = rest.get(..5) else {
+            let Some(header) = u.buf.get(u.pos..u.pos + 5) else {
                 return Choice::NeedMore;
             };
-            let typ = h[0];
-            let len = usize::from(u16::from_be_bytes([h[3], h[4]]));
-            if typ != 22 || len > 16384 + 256 {
+            let len = usize::from(u16::from_be_bytes([header[3], header[4]]));
+            if header[0] != 22 || len == 0 || len > MAX_PLAINTEXT_LEN {
                 return Choice::Tls13;
             }
-            if rest.len() < 5 + len {
+            let Some(fragment) = u.buf.get(u.pos + 5..u.pos + 5 + len) else {
                 return Choice::NeedMore;
-            }
-            hs.extend_from_slice(&rest[5..5 + len]);
-            pos += 5 + len;
-            if hs.len() >= 4 {
-                let need = 4
-                    + ((usize::from(hs[1]) << 16) | (usize::from(hs[2]) << 8) | usize::from(hs[3]));
-                if need > 1 << 16 {
+            };
+            u.message.extend_from_slice(fragment);
+            u.pos += 5 + len;
+            if let [_, a, b, c, ..] = u.message[..] {
+                let need = 4 + ((usize::from(a) << 16) | (usize::from(b) << 8) | usize::from(c));
+                if need > 4 + MAX_FIRST_SERVER_MESSAGE {
                     return Choice::Tls13;
                 }
-                if hs.len() >= need {
-                    return Self::classify_message(&hs[..need]);
+                if u.message.len() >= need {
+                    return Self::classify_message(&u.message[..need]);
                 }
             }
         }
@@ -2139,13 +2161,19 @@ impl<A: Authenticator> Client<A> {
         let Some(mut u) = self.undecided.take() else {
             return self.forward(data);
         };
-        u.buf.extend_from_slice(data);
-        match Self::classify(&u.buf) {
+        u.first.buf.extend_from_slice(data);
+        let choice = match Self::classify(&mut u.first) {
+            // A TLS 1.2 ceiling with legacy versions allowed has no TLS 1.3 engine: what is not a plain TLS 1.2 or
+            // older `ServerHello` goes to the TLS 1.2 engine, whose checks give the alert.
+            Choice::Tls13 if matches!(self.inner, Inner::Pending(_)) => Choice::Tls12,
+            other => other,
+        };
+        match choice {
             Choice::NeedMore => {
                 self.undecided = Some(u);
                 Ok(())
             }
-            Choice::Tls13 => self.forward(&u.buf),
+            Choice::Tls13 => self.forward(&u.first.buf),
             Choice::Legacy(v)
                 if u.config.legacy_tls == LegacyTls::Allowed
                     && version_of(v).is_some_and(|v| v >= u.config.floor) =>
@@ -2155,7 +2183,7 @@ impl<A: Authenticator> Client<A> {
             Choice::Tls12 | Choice::Legacy(_) => {
                 let Undecided {
                     hello,
-                    buf,
+                    first,
                     rng,
                     config,
                     session_id,
@@ -2189,7 +2217,7 @@ impl<A: Authenticator> Client<A> {
                 };
                 c12.set_record_version_policy(config.record_version_policy);
                 self.inner = Inner::Tls12(Box::new(c12));
-                self.forward(&buf)
+                self.forward(&first.buf)
             }
         }
     }
@@ -2199,7 +2227,7 @@ impl<A: Authenticator> Client<A> {
     fn switch_to_legacy(&mut self, u: Undecided) -> Result<()> {
         let Undecided {
             hello,
-            buf,
+            first,
             rng,
             config,
             legacy,
@@ -2243,7 +2271,7 @@ impl<A: Authenticator> Client<A> {
             )?
         };
         self.inner = Inner::Legacy(Box::new(c10));
-        self.forward(&buf)
+        self.forward(&first.buf)
     }
 
     /// Gives the connection the credentials it may answer a CertificateRequest with, in order of preference (both

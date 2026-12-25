@@ -77,7 +77,7 @@ the unmodified code.
 | `psk_key_exchange_modes_list_is_validated`, `server_configuration_limits_are_exact` | m028, m069, m103 |
 | `a_bad_host_name_in_the_client_hello_is_a_decode_error`, `trailing_octets_in_the_key_share_extension_are_a_decode_error` | m088, m107 |
 | `a_host_name_is_not_taken_for_an_ip_literal`, `scheme_and_group_names_follow_the_registry` | m123, b024, m128 |
-| `a_malformed_server_hello_is_left_to_the_tls13_engine`, `a_header_only_server_hello_is_judged_at_once`, `the_first_server_record_may_announce_16640_octets` | m134, m153, m155, m131, b021, m143 |
+| `a_malformed_server_hello_is_left_to_the_tls13_engine`, `a_header_only_server_hello_is_judged_at_once`, `the_first_server_record_may_announce_16384_octets` | m134, m153, m155, m131, b021, m143 |
 | `malformed_certificate_requests_are_decode_errors` | m029, m275 |
 | `the_message_buffer_splits_coalesced_messages_and_bounds_their_size` | b050, b067 |
 | `a_session_id_echo_of_33_octets_is_a_decode_error`, `a_certificate_message_longer_than_2_pow_24_is_an_error` | b070, b030 |
@@ -335,7 +335,7 @@ failed (and its first failing test where cargo printed it); a mutant killed in t
 | m139 | tls.rs:1320 | `hs.extend_from_slice(&rest[5..5 + len]);` => `hs.extend_from_slice(&rest[5..5 - len]);` | killed | facade_resume (a_cached_tls12_session_id_turns_on_the_dummy_change_cipher_spec) |
 | m140 | tls.rs:542 | `if name.contains(':') {` => `if !(name.contains(':')) {` | killed | rdp_needs (sni_absent_for_ip_literal_and_alpn_optional) |
 | m142 | tls.rs:1652 | `if self.undecided.is_some() {` => `if !(self.undecided.is_some()) {` | killed | facade_resume (the_accessors_report_what_was_negotiated) |
-| m143 | tls.rs:1314 | `if typ != 22 \|\| len > 16384 + 256 {` => `if typ != 22 \|\| len > 16384 - 256 {` | survived, killed by new test | audit_tls13: the_first_server_record_may_announce_16640_octets |
+| m143 | tls.rs:1314 | `if typ != 22 \|\| len > 16384 + 256 {` => `if typ != 22 \|\| len > 16384 - 256 {` | survived, killed by new test | audit_tls13: the_first_server_record_may_announce_16384_octets |
 | m144 | tls.rs:1675 | `if self.undecided.is_some() {` => `if !(self.undecided.is_some()) {` | killed | facade_resume (the_accessors_report_what_was_negotiated) |
 | m145 | tls.rs:573 | `if self.cipher_suites[..i].contains(&s) {` => `if !(self.cipher_suites[..i].contains(&s)) {` | killed | facade_resume (a_cached_tls12_session_id_turns_on_the_dummy_change_cipher_spec) |
 | m146 | tls.rs:944 | `[21, 3, 3, 0, 2, 2, alert.to_u8()]` => `[21, 3, 3, 0, 3, 2, alert.to_u8()]` | killed | rdp_needs (random_source_failure_is_an_error) |
