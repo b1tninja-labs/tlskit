@@ -22,10 +22,12 @@ nothing changes: the default `cargo test` is still the same run every time, whic
 value that is not a `u64` stops the run, because a sweep that fell back to the fixed seed would pass for the rotating
 run it was asked to be. Every failure prints a `replay:` line with the run seed and the case count in effect; with the
 same build profile those two reproduce the run, and the input in hex reproduces the one call without them.
+Every target prints that line with its own seed before its first call, so a run that passes shows the seed it used when its output is not captured (`-- --nocapture`).
+The test `a_run_seed_moves_every_target_and_a_failure_names_it` holds the path from the variable to the inputs: it runs one campaign in process under no run seed and under two, and compares what the target was fed; and it runs this test binary again as a child process for one real target with the variable set, removed and malformed, and reads the seed that target printed.
 
 The job `sweeps` of `.github/workflows/nightly.yml` runs this file, `tests/robustness.rs` and
 `tests/robustness_servers.rs` in release with `TLSKIT_FUZZ_SEED` set to the time of the run, `TLSKIT_FUZZ_CASES=100000`
-and `TLSKIT_ROBUSTNESS=full`, and writes the seed to the log and the job summary before the tests start. The seed moves
+and `TLSKIT_ROBUSTNESS=full`, and writes the seed to the log and the job summary before the tests start. `fuzz_sweep` runs first, uncaptured, and the two robustness files run after it whether it passed or not (`--no-fail-fast` between them), so a finding of the rotating seed does not hide that night's systematic results. The seed moves
 this file only: the two robustness files are systematic (every position) with fixed generators, and the nightly run
 gives them their full size, not new inputs. A nightly failure is a finding: add the printed input to the test that
 covers the parser before fixing it. There is no stored corpus and the mutations are still octet-level (not aware of

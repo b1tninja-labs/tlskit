@@ -11,7 +11,7 @@
 //!
 //! A hang cannot be interrupted from inside a test, so "never loops forever" is checked as "every call returns, and
 //! within the time limit"; a real hang would stop the test run and the harness's own timeout would show the last
-//! target in the output (every target prints its name before it starts with `--nocapture`).
+//! target in the output (every target prints its name and its seed before it starts; `--nocapture` shows them).
 //!
 //! Where a seed round-trips cheaply and obviously (DER signature, handshake framing, DTLS fragment header) a mutated
 //! input that still parses must re-encode to the same octets. Case counts are sized so that the whole file takes
@@ -20,7 +20,8 @@
 //!
 //! `TLSKIT_FUZZ_SEED=<u64>` (decimal, or hexadecimal after `0x`) is mixed into every target's seed, so a scheduled run
 //! can explore inputs the default run never makes (`.github/workflows/nightly.yml`). Unset, every run is the same run.
-//! A failure prints the variable as it was, with the case count, which is the command line that replays it.
+//! A failure prints the variable as it was, with the case count, which is the command line that replays it, and every
+//! target prints the same `replay:` line with its seed before it starts (`--nocapture` shows it in a run that passes).
 //!
 //! Only the public API is used. This file complements `tests/robustness.rs` (systematic every-position mutations
 //! and engine state sweeps) with a different, randomised generator and the length-field overwrites.
@@ -277,8 +278,20 @@ fn mutate_once(rng: &mut Xs, buf: &mut Vec<u8>) -> &'static str {
 /// `cases` mutations of 1 to 4 steps and `cases` random buffers; plus `cases` buffers of garbage behind a prefix of a
 /// seed.
 fn campaign(target: &str, seeds: &[Vec<u8>], cases: usize, run: &dyn Fn(&[u8])) {
-    let run_seed = run_seed();
+    campaign_with(run_seed(), target, seeds, cases, run);
+}
+
+/// [`campaign`] under a given run seed. It prints the target, its seed and the replay line before the first call, so
+/// the output of a run (`--nocapture` when it passes) says which seed was in effect.
+fn campaign_with(
+    run_seed: Option<u64>,
+    target: &str,
+    seeds: &[Vec<u8>],
+    cases: usize,
+    run: &dyn Fn(&[u8]),
+) {
     let seed = target_seed(target, run_seed);
+    println!("fuzz {target}: seed {seed:#x}; {}", replay_line(run_seed));
     let ctx = Ctx {
         target,
         seed,
@@ -1437,8 +1450,34 @@ fn fuzz_tls13_client_server_flight() {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// The run seed (`TLSKIT_FUZZ_SEED`). The variable is never set here (that would need `unsafe`, and would race the
-// other tests of this binary): the functions that read it take its text as an argument.
+// The run seed (`TLSKIT_FUZZ_SEED`). The variable is never set in this process (that would need `unsafe`, and would
+// race the other tests of this binary): the functions that read it take its text as an argument, and the path from the
+// environment into `campaign` is checked in a child process, this test binary run again with the variable set.
+
+/// Every input one campaign feeds its target, in order, under the given run seed.
+fn campaign_inputs(run: Option<u64>) -> Vec<Vec<u8>> {
+    let seen = std::cell::RefCell::new(Vec::new());
+    campaign_with(run, "self-test", &[common::pattern(48)], 40, &|b| {
+        seen.borrow_mut().push(b.to_vec());
+    });
+    seen.into_inner()
+}
+
+/// This test binary run again for one cheap target (`fuzz_dtls_cookie`, whose campaign is named `dtls_cookie`) with
+/// `TLSKIT_FUZZ_SEED` as given (`None` removes it): whether it passed, and everything it printed.
+fn sweep_in_child(seed: Option<&str>) -> (bool, String) {
+    let mut cmd = std::process::Command::new(std::env::current_exe().expect("the test binary"));
+    cmd.args(["--exact", "fuzz_dtls_cookie", "--nocapture"])
+        .env("TLSKIT_FUZZ_CASES", "2");
+    match seed {
+        Some(s) => cmd.env("TLSKIT_FUZZ_SEED", s),
+        None => cmd.env_remove("TLSKIT_FUZZ_SEED"),
+    };
+    let out = cmd.output().expect("run the test binary again");
+    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(&out.stderr));
+    (out.status.success(), text)
+}
 
 /// ROADMAP M8b: without a run seed every target keeps the seed it always had; a run seed changes every target's
 /// generator, two run seeds differ, a malformed one stops the run, and a failure names the run seed that replays it.
@@ -1483,6 +1522,38 @@ fn a_run_seed_moves_every_target_and_a_failure_names_it() {
             assert_ne!(a, b, "{t}: run seed {run} made the default run's input");
         }
     }
+
+    // A campaign is fed by the run seed it is given: no run seed is the same run twice, and each run seed is another
+    // stream of inputs (the valid seed and its truncations, which come first, are the same in all of them).
+    let fixed = campaign_inputs(None);
+    assert_eq!(fixed, campaign_inputs(None), "the default run moved");
+    let (one, two) = (campaign_inputs(Some(1)), campaign_inputs(Some(2)));
+    assert_eq!(one, campaign_inputs(Some(1)), "a run seed must replay");
+    assert_eq!(fixed.len(), one.len());
+    assert_eq!(fixed[..49], one[..49]);
+    assert_ne!(fixed, one, "run seed 1 made the default run");
+    assert_ne!(fixed, two, "run seed 2 made the default run");
+    assert_ne!(one, two, "two run seeds made one run");
+
+    // The variable of the environment is the run seed of every `campaign`: a real target, run in a child process with
+    // the variable set, prints the seed mixed from it; with the variable removed, the fixed seed; and a malformed
+    // value fails the target instead of running the default inputs.
+    let (ok, text) = sweep_in_child(Some("1798243200"));
+    let want = format!(
+        "fuzz dtls_cookie: seed {:#x}; replay: TLSKIT_FUZZ_SEED=1798243200, TLSKIT_FUZZ_CASES=2,",
+        target_seed("dtls_cookie", Some(1_798_243_200))
+    );
+    assert!(ok && text.contains(&want), "missing {want:?} in: {text}");
+    let (ok, text) = sweep_in_child(None);
+    let want = format!(
+        "fuzz dtls_cookie: seed {:#x}; replay: TLSKIT_FUZZ_SEED unset",
+        target_seed("dtls_cookie", None)
+    );
+    assert!(ok && text.contains(&want), "missing {want:?} in: {text}");
+    let (ok, text) = sweep_in_child(Some("tonight"));
+    assert!(!ok, "a malformed seed ran: {text}");
+    assert!(text.contains("is not a u64"), "{text}");
+    assert!(!text.contains("fuzz dtls_cookie: seed"), "{text}");
 
     // A failure says how to make the run again.
     for (run, want) in [

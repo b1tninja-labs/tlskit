@@ -105,4 +105,10 @@ jobs:
           echo "TLSKIT_FUZZ_SEED=$seed TLSKIT_FUZZ_CASES=$TLSKIT_FUZZ_CASES TLSKIT_ROBUSTNESS=$TLSKIT_ROBUSTNESS"
           echo "sweeps: \`TLSKIT_FUZZ_SEED=$seed\`, \`TLSKIT_FUZZ_CASES=$TLSKIT_FUZZ_CASES\`, \`TLSKIT_ROBUSTNESS=$TLSKIT_ROBUSTNESS\`" >> "$GITHUB_STEP_SUMMARY"
           export TLSKIT_FUZZ_SEED="$seed"
-          cargo test --release --test fuzz_sweep --test robustness --test robustness_servers
+          # Two calls, and the second runs whatever the first found: fuzz_sweep is the one binary fed new inputs, so
+          # it is the one expected to fail, and its failure must not cost the night's robustness results.
+          # --nocapture: every target prints its seed and its replay line, so a run that passes shows the seed it used.
+          status=0
+          cargo test --release --test fuzz_sweep -- --nocapture || status=$?
+          cargo test --release --no-fail-fast --test robustness --test robustness_servers || status=$?
+          exit "$status"
