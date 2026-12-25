@@ -87,3 +87,38 @@ association table (5.11-1a, 5.11-1c). `ROADMAP.md` has a row and an ignored stub
 The "Not built" list above is superseded by `docs/notes/dtls13-rest.md`: PSK, resumption and 0-RTT, client certificates and post-handshake authentication, the Connection
 ID, the return routability check, the caller-side association table and the dual-stack client and server are built there. Still not built: the keying material exporter, the
 loss shortcut of 5.8.1 paragraph 10, the timer reset after idle (5.8.2 paragraph 5), the DTLS 1.2 `tls12_cid` record format.
+
+## Update (2026-12-25): robustness of the connection and the flights
+
+From the audit findings `dtls13-keyupdate-epoch-accumulation`, `retransmit-budget-rearmed-by-unauthenticated-input`, `dtls13-plaintext-ack-after-keys`
+(client half) and `dtls13-cid-request-lifetime-cap`. Read again for it through `primarysource`: RFC 9147 sections 4.2.2, 4.5.2, 5.8.1, 5.8.2, 7 (with 7.1
+to 7.3), 8 and 9, and `rfc_errata RFC9147 status=all` (seven of its ten entries); RFC 6347 section 4.2.4 by `rfc_grep` for the duplicate rule only.
+
+* **KeyUpdate and receive epochs.** A KeyUpdate is accepted only in the newest receive epoch (section 8 paragraph 1: the sender has switched before it
+  sends another), and reading it there retires the keys before (paragraph 3). Before, `retire_rx_below` was overwritten by each KeyUpdate and the retirement
+  waited for a record under the newest keys, so a peer sending each KeyUpdate one epoch below the newest grew the receiver without end. Now two receive
+  epochs at most, and `Dtls13Receiver::install_epoch` drops what the two epoch bits cannot name (section 4.2.2 paragraph 3) whoever drives it.
+* **Resends that tell nothing new keep the deadline.** A repeated hello and an `ACK` naming nothing new make the flight go out again at most once per
+  `dup_min_interval_ms`, and the timer keeps the deadline it had (`Link::emit_forced`). Section 5.8.1 paragraph 7 items 2 and 3 say "re-arms the retransmit
+  timer"; that is not a MUST, and a re-arm by input that needs no key is what let one datagram per interval hold a half-open handshake for ever. An `ACK`
+  that names something new re-arms as before: it can happen only as often as there is something left to acknowledge.
+* **A plaintext `ACK` of a ClientHello is a hint.** A flight whose messages are all epoch 0 is never completed by an unprotected `ACK`: the named ranges are
+  skipped in the resend the `ACK` causes, the timer runs on, and at its expiry they are forgotten and the whole ClientHello goes again. The cost is a
+  ClientHello repeated to a server that acknowledged it in plaintext and then takes longer than the timer to answer (section 7.1 paragraph 5 allows such an
+  `ACK`). The server side is unchanged on purpose: a client with only a fragment of a large ServerHello has no keys and must acknowledge in plaintext.
+* **`RequestConnectionId`** is counted since the last answer (`docs/notes/dtls13-rest.md`).
+
+Mutants, each made by hand and reverted (2026-12-25):
+
+| Mutant | Killed by |
+|---|---|
+| no epoch check on a KeyUpdate | `dtls13::a_key_update_below_the_newest_receive_epoch_is_refused` (b), unit `key_updates_never_leave_more_than_two_receive_epochs` |
+| a KeyUpdate does not retire the keys before the ones it was read under | the same test (a): epochs 3 and 4 still deliver; the unit test |
+| `install_epoch` keeps every epoch | `dtls13::a_receiver_holds_keys_for_the_four_newest_epochs_only` |
+| an `ACK` naming nothing new re-arms the timer | `dtls13::forged_plaintext_datagrams_cannot_postpone_the_retransmission_budget` (a) |
+| a repeated hello re-arms the timer | the same test (b) |
+| the DTLS 1.2 timer takes a fresh interval after a duplicate | `dtls_timer::duplicates_cannot_postpone_the_budget`, `review_dtls::forged_duplicates_cannot_postpone_the_dtls12_retransmission_budget` |
+| a plaintext `ACK` completes a ClientHello flight | `dtls13::a_plaintext_ack_of_the_client_hello_is_a_hint_and_the_timer_runs_on` (no deadline) |
+| the timer does not forget what a hint named | the same test (nothing is sent at the expiry) |
+| an answer does not reset the request count | `dtls13::connection_id_requests_are_counted_while_unanswered_not_for_life` (a), unit `spare_connection_ids_answer_the_requests_counted_so_far` |
+| no cap on unanswered requests | the same test (b), unit `connection_id_messages_follow_the_negotiated_directions` |

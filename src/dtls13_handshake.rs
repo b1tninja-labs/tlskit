@@ -706,7 +706,7 @@ pub(crate) struct CidState {
     spare: VecDeque<Vec<u8>>,
     /// A `RequestConnectionId` of ours has not been answered.
     request_unfulfilled: bool,
-    /// `RequestConnectionId` messages received.
+    /// `RequestConnectionId` messages received since this side last answered one with spare connection IDs.
     requests_seen: u32,
 }
 
@@ -1207,6 +1207,13 @@ impl Conn {
             alloc::vec![(HT_NEW_CONNECTION_ID, w.into_vec(), epoch)],
             now,
         )?;
+        if !immediate {
+            // Section 9 paragraph 9: `cid_spare` is the answer to a request, and the peer may make its next one. What
+            // is excessive is requests that pile up unanswered, not the number an association sees in its life.
+            if let Some(state) = self.cid.as_mut() {
+                state.requests_seen = 0;
+            }
+        }
         Ok(())
     }
 
@@ -1404,6 +1411,16 @@ impl Conn {
                 self.on_pha_response(now, msg)
             }
             HT_KEY_UPDATE => {
+                // RFC 9147 section 8 paragraph 1: a sender switches to the new keys once its KeyUpdate is acknowledged
+                // and sends no further KeyUpdate before that, so every new KeyUpdate arrives under the newest receive
+                // keys. One in an older epoch would add a receive epoch without ever retiring one.
+                if epoch != self.rx_epoch {
+                    return Err(Error::Alert(Alert::UnexpectedMessage));
+                }
+                // It was read under the newest keys: the keys before them are no longer needed (paragraph 3).
+                if let Some(below) = self.retire_rx_below.take() {
+                    self.link.rx.retire_epochs_before(below);
+                }
                 let request = parse_key_update(&msg.body)?;
                 let alg = self.alg()?;
                 let cur = self
@@ -1721,7 +1738,7 @@ mod tests {
             assert_eq!(c.cid.as_ref().unwrap().peer, [u8::try_from(i).unwrap(), 9]);
         }
         assert!(!c.use_spare_cid().unwrap());
-        // The seventeenth request ends with too_many_cids_requested (alert 52).
+        // The seventeenth unanswered request ends with too_many_cids_requested (alert 52).
         let mut c = cid_conn(&[1, 2], &[3, 3]);
         for _ in 0..MAX_CID_REQUESTS {
             c.on_post_handshake(0, &msg(HT_REQUEST_CONNECTION_ID, &[1]), 3)
@@ -1732,6 +1749,46 @@ mod tests {
             Err(Error::Alert(Alert::TOO_MANY_CIDS_REQUESTED))
         );
         assert_eq!(Alert::TOO_MANY_CIDS_REQUESTED.to_u8(), 52);
+    }
+
+    /// RFC 9147 section 9 paragraph 9: only `cid_spare` answers a request, and an answer starts the count of
+    /// unanswered requests again.
+    #[test]
+    fn spare_connection_ids_answer_the_requests_counted_so_far() {
+        let request = msg(HT_REQUEST_CONNECTION_ID, &[1]);
+        for (immediate, more) in [(false, true), (true, false)] {
+            let mut c = cid_conn(&[1, 2], &[3, 3]);
+            for _ in 0..MAX_CID_REQUESTS {
+                c.on_post_handshake(0, &request, 3).unwrap();
+            }
+            c.send_new_cids(0, &[alloc::vec![7, 7]], immediate).unwrap();
+            assert_eq!(
+                c.on_post_handshake(0, &request, 3).is_ok(),
+                more,
+                "cid_immediate: {immediate}"
+            );
+        }
+    }
+
+    /// RFC 9147 section 8 paragraphs 1 and 3: a KeyUpdate read under the newest receive keys retires the ones before,
+    /// so no more than two receive epochs are held however many KeyUpdates arrive; one under older keys is refused.
+    #[test]
+    fn key_updates_never_leave_more_than_two_receive_epochs() {
+        let ku = msg(HT_KEY_UPDATE, &[0]);
+        let mut c = established();
+        for _ in 0..20 {
+            let newest = c.rx_epoch;
+            c.on_post_handshake(0, &ku, newest).unwrap();
+            assert_eq!(c.rx_epoch, newest + 1);
+            assert!(c.link.rx.installed_epochs() <= 2, "at epoch {newest}");
+        }
+        let below = c.rx_epoch - 1;
+        let before = c.link.rx.installed_epochs();
+        assert_eq!(
+            c.on_post_handshake(0, &ku, below),
+            Err(Error::Alert(Alert::UnexpectedMessage))
+        );
+        assert_eq!(c.link.rx.installed_epochs(), before);
     }
 
     /// RFC 9846 section 4.7.2: the messages of one post-handshake response appear consecutively, so a KeyUpdate in the

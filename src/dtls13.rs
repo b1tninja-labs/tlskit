@@ -822,14 +822,18 @@ pub enum ForgeryStatus {
     Exceeded,
 }
 
+/// The most protected epochs a [`Dtls13Receiver`] holds keys for at once: the two epoch bits of the unified header
+/// (RFC 9147 section 4.2.2 paragraph 3) tell four epochs apart, so an older one cannot be named by any record.
+pub const MAX_RECEIVE_EPOCHS: usize = 4;
+
 /// The receiving half of a DTLS 1.3 association: per-epoch keys, replay windows and forgery counters.
 ///
 /// Epoch 0 is plaintext and has **no replay window in effect**: nothing there is authenticated, and a record nobody
 /// authenticated must not be able to move a window. [`Dtls13Receiver::install_epoch`] adds the keys of a protected
 /// epoch; older epochs stay until [`Dtls13Receiver::retire_epochs_before`] (RFC 9147 section 4.2.1: SHOULD discard
 /// earlier epochs, MAY keep their keys for up to the MSL; section 8 paragraph 3: keep the pre-update keys until a
-/// record under the new keys has decrypted, which is the engine's call). A receiver does not enforce the 2^48-1 epoch
-/// limit of section 8.
+/// record under the new keys has decrypted, which is the engine's call), or until installing a newer epoch leaves them
+/// out of the [`MAX_RECEIVE_EPOCHS`] newest. A receiver does not enforce the 2^48-1 epoch limit of section 8.
 pub struct Dtls13Receiver {
     epochs: Vec<RxEpoch>,
     window_size: usize,
@@ -972,7 +976,18 @@ impl Dtls13Receiver {
             window: ReplayWindow::with_size(self.window_size)?,
             forgeries: 0,
         });
+        // A record names its epoch by two bits, and [`reconstruct_epoch`] maps them to one of the four newest epochs:
+        // an epoch four or more below the new one can never be selected again, so its keys are dropped here. This is
+        // the bound on what a peer that keeps updating its keys can make a receiver hold.
+        self.epochs
+            .retain(|e| epoch - e.epoch < MAX_RECEIVE_EPOCHS as u64);
         Ok(())
+    }
+
+    /// How many protected epochs have keys installed (never more than [`MAX_RECEIVE_EPOCHS`]).
+    #[must_use]
+    pub fn installed_epochs(&self) -> usize {
+        self.epochs.len()
     }
 
     /// Drops the state of every epoch below `epoch` (the newest epoch is never dropped).

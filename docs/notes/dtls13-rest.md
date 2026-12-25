@@ -165,8 +165,10 @@ shared socket (the `AssociationTable` of section 4 could take it as its key).
 
 * Early data (epoch 1) cannot carry a CID the client does not know yet, so a server that negotiates a CID drops 0-RTT records (parse: "negotiated but absent").
 * `RequestConnectionId` is an event, not answered by the engine: the engine has no source of connection IDs. `ConnectionIdsRequested` then
-  `send_new_connection_ids(.., immediate = false)` is the answer; the number of requests one association accepts is bounded (sixteen, then
-  `too_many_cids_requested`).
+  `send_new_connection_ids(.., immediate = false)` is the answer; the number of requests one association accepts without answering is bounded (sixteen, then
+  `too_many_cids_requested`); an answer with spare connection IDs starts the count again (2026-12-25: it was a count for the life of
+  the association, which ended a peer that asks before every path change on its seventeenth request). Issuing connection IDs without
+  end is the caller's decision: the engine accepts every one it is told to issue.
 * A CID may not be empty inside `NewConnectionId` (illegal_parameter): an empty one would end the CID in that direction, which only the handshake may decide.
 * The address rules (RFC 9146 section 6, RFC 9147 section 11 paragraph 7) are applied by `PeerAddress` (section 8).
 

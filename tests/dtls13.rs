@@ -4113,7 +4113,8 @@ fn connection_ids_negotiation_new_connection_id_and_request_connection_id() {
             "type {typ}"
         );
     }
-    // Too many requests: the sixteenth is answered, the seventeenth ends the association with too_many_cids_requested.
+    // Requests that are answered do not add up to "excessive" (section 9 paragraph 9): twenty answered rounds and the
+    // association lives. What ends it is `connection_id_requests_are_counted_while_unanswered_not_for_life`.
     let mut sim = cid_sim(Some(ccid.clone()), Some(scid.clone()), 1200, lossless(), 12);
     sim.run(60_000);
     let mut ended = None;
@@ -4141,8 +4142,385 @@ fn connection_ids_negotiation_new_connection_id_and_request_connection_id() {
         sim.flush();
         sim.run(t + 3_000);
     }
-    assert!(ended.is_some(), "the server ended it");
-    assert_eq!(sim.serr, Some(Error::Alert(Alert::TOO_MANY_CIDS_REQUESTED)));
+    assert_eq!(ended, None, "{:?}", sim.serr);
+    assert!(sim.serr.is_none() && sim.cerr.is_none());
+}
+
+/// RFC 9147 section 9 paragraph 9: a peer may ask for connection IDs again once its request is fulfilled, for as long
+/// as the association lives; "an excessive number" is requests that pile up unanswered.
+#[test]
+fn connection_id_requests_are_counted_while_unanswered_not_for_life() {
+    // (a) The crate's own roles: forty rounds of request and answer.
+    let mut sim = cid_sim(
+        Some(vec![0xC1, 0xC2]),
+        Some(vec![0x51, 0x52, 0x53]),
+        1200,
+        lossless(),
+        21,
+    );
+    sim.run(5_000);
+    assert!(sim.handshake_done());
+    for i in 0..40u8 {
+        let t = sim.now;
+        sim.client.request_connection_ids(t, 1).unwrap();
+        sim.flush();
+        sim.run(t + 500);
+        assert!(sim.serr.is_none(), "round {i}: {:?}", sim.serr);
+        assert!(
+            sim.sevents
+                .iter()
+                .filter(|e| matches!(e, Event::ConnectionIdsRequested { .. }))
+                .count()
+                == usize::from(i) + 1,
+            "round {i}"
+        );
+        let t = sim.now;
+        sim.server
+            .send_new_connection_ids(t, &[vec![i, 1, 1]], false)
+            .unwrap();
+        sim.flush();
+        sim.run(t + 500);
+    }
+    assert!(sim.serr.is_none() && sim.cerr.is_none());
+    assert!(!sim.server.is_closed() && !sim.client.is_closed());
+
+    // (b) A scripted server that never waits for an answer: the sixteenth unanswered request is still delivered, the
+    // seventeenth ends the association with too_many_cids_requested. An answer in between starts the count again.
+    let established = |seed: u64| {
+        let mut cfg = client_cfg(1200);
+        cfg.connection_id = Some(vec![0x55]);
+        cfg.rrc = true;
+        let mut c = new_client(cfg, seed);
+        let mut sv = ScriptedServer::new(ServerOpts {
+            answer_cid_rrc: Some(0x99),
+            ..ServerOpts::default()
+        });
+        let mut flights = Vec::new();
+        while let Some(d) = c.poll_transmit() {
+            flights.extend(sv.on_client_hello(&d));
+        }
+        for d in flights.drain(..) {
+            c.handle_datagram(1, &d).unwrap();
+        }
+        while let Some(d) = c.poll_transmit() {
+            sv.on_client_datagram(&d);
+        }
+        assert!(c.is_established());
+        (c, sv)
+    };
+    let request = |c: &mut tlskit::dtls13_client::Client<Auth>, sv: &mut ScriptedServer| {
+        let seq = sv.next_seq;
+        sv.next_seq += 1;
+        let mut r = Ok(());
+        for d in sv.send(3, 9, seq, &[1]) {
+            r = r.and(c.handle_datagram(2, &d));
+        }
+        while c.poll_transmit().is_some() {}
+        r
+    };
+    for answer_after in [None, Some(16usize), Some(5)] {
+        let (mut c, mut sv) = established(22);
+        let mut sent = 0usize;
+        if let Some(n) = answer_after {
+            for _ in 0..n {
+                request(&mut c, &mut sv).unwrap();
+                sent += 1;
+            }
+            c.send_new_connection_ids(3, &[vec![0x56]], false).unwrap();
+            while c.poll_transmit().is_some() {}
+        }
+        for i in 0..16 {
+            assert_eq!(
+                request(&mut c, &mut sv),
+                Ok(()),
+                "{answer_after:?}: unanswered request {i}"
+            );
+            sent += 1;
+        }
+        assert_eq!(
+            request(&mut c, &mut sv),
+            Err(Error::Alert(Alert::TOO_MANY_CIDS_REQUESTED)),
+            "{answer_after:?}: after {sent} requests in all"
+        );
+        assert!(c.is_closed());
+    }
+}
+
+/// RFC 9147 section 8 paragraphs 1 and 3: a KeyUpdate is read under the newest receive keys, which retires the keys
+/// before them, so a peer cannot make a receiver hold one more epoch for every KeyUpdate it sends.
+#[test]
+fn a_key_update_below_the_newest_receive_epoch_is_refused() {
+    let aes = Tls13Suite::Aes128GcmSha256;
+    let ku = |c: &mut ScriptedClient, epoch: u64| {
+        let seq = c.next_seq;
+        c.next_seq += 1;
+        c.wire.seal(
+            epoch,
+            ContentType13::Handshake,
+            &dtls_fragment(24, 1, seq, 0, &[0]),
+        )
+    };
+    // (a) A conforming peer that updates three times and sends nothing else: each KeyUpdate comes under the keys of the
+    // one before, and that is the record under the new keys that lets the older keys go.
+    let (mut s, mut c, mut now) = established_scripted();
+    let mut secret = c.app.clone().unwrap().0;
+    for epoch in [3u64, 4, 5] {
+        let d = ku(&mut c, epoch);
+        secret = xl::<tlskit::sha2::Sha256>(DTLS, &secret, "traffic upd", b"", 32);
+        c.wire.tx.install_epoch(epoch + 1, aes, &secret).unwrap();
+        now += 1;
+        s.handle_datagram(now, &d).unwrap();
+        while s.poll_transmit().is_some() {}
+    }
+    while s.poll_event().is_some() {}
+    let mut delivered = Vec::new();
+    for epoch in [3u64, 4, 5, 6] {
+        let d = c
+            .wire
+            .seal(epoch, ContentType13::ApplicationData, &[epoch as u8]);
+        now += 1;
+        s.handle_datagram(now, &d).unwrap();
+        while let Some(e) = s.poll_event() {
+            if let Event::ApplicationData(d) = e {
+                delivered.push(d[0]);
+            }
+        }
+    }
+    assert_eq!(
+        delivered,
+        [5, 6],
+        "the newest epoch and the one before it: epochs 3 and 4 were retired by the KeyUpdates read in 4 and 5"
+    );
+    assert!(!s.is_closed());
+
+    // (b) A peer that sends its next KeyUpdate in the epoch below the newest, again and again, would never let one be
+    // retired: the first such KeyUpdate is unexpected_message.
+    let (mut s, mut c, mut now) = established_scripted();
+    let first = ku(&mut c, 3);
+    now += 1;
+    s.handle_datagram(now, &first).unwrap();
+    assert!(!s.is_closed());
+    let second = ku(&mut c, 3);
+    now += 1;
+    assert_eq!(
+        s.handle_datagram(now, &second),
+        Err(Error::Alert(Alert::UnexpectedMessage))
+    );
+    assert!(s.is_closed());
+}
+
+/// RFC 9147 section 4.2.2 paragraph 3: the two epoch bits name one of the four newest epochs, so the receiver keeps
+/// the keys of no more than four, however many are installed.
+#[test]
+fn a_receiver_holds_keys_for_the_four_newest_epochs_only() {
+    use tlskit::dtls13::MAX_RECEIVE_EPOCHS;
+    let aes = Tls13Suite::Aes128GcmSha256;
+    let mut s = Dtls13Sender::new();
+    let mut r = Dtls13Receiver::new();
+    for e in 1..=40u64 {
+        let secret = [e as u8; 32];
+        s.install_epoch(e, aes, &secret).unwrap();
+        r.install_epoch(e, aes, &secret).unwrap();
+        assert!(r.installed_epochs() <= MAX_RECEIVE_EPOCHS, "epoch {e}");
+    }
+    assert_eq!((MAX_RECEIVE_EPOCHS, r.installed_epochs()), (4, 4));
+    assert!(r.window(36).is_none() && r.window(37).is_some());
+    // Every epoch a record can still name opens; the one below them does not (its bits name epoch 40).
+    for e in [37u64, 38, 39, 40] {
+        let w = one(&mut s, e, ContentType13::ApplicationData, b"x");
+        assert_eq!(r.open_datagram(&w).records[0].epoch, e);
+    }
+    let w = one(&mut s, 36, ContentType13::ApplicationData, b"x");
+    assert_eq!(
+        r.open_datagram(&w).discarded,
+        [Discard13::AuthenticationFailed]
+    );
+    // A jump leaves only what is within reach of the two bits.
+    r.install_epoch(70_001, aes, &[9; 32]).unwrap();
+    assert_eq!(r.installed_epochs(), 1);
+    r.install_epoch(70_004, aes, &[9; 32]).unwrap();
+    assert_eq!(r.installed_epochs(), 2);
+}
+
+/// An `ACK` with a list of plaintext record numbers, as a plaintext record.
+fn plaintext_ack(numbers: &[u64]) -> Vec<u8> {
+    let mut body = ((numbers.len() * 16) as u16).to_be_bytes().to_vec();
+    for n in numbers {
+        body.extend_from_slice(&0u64.to_be_bytes());
+        body.extend_from_slice(&n.to_be_bytes());
+    }
+    plain_record(26, 0xFEFD, 0, &body)
+}
+
+/// Runs `engine` alone from time 0, feeding it `forged` every 600 ms, until it fails or `until` is reached. Returns
+/// the time and the error of the failure.
+fn starve<E>(
+    until: u64,
+    forged: &[u8],
+    engine: &mut E,
+    deadline: impl Fn(&E) -> Option<u64>,
+    timeout: impl Fn(&mut E, u64) -> Result<(), Error>,
+    datagram: impl Fn(&mut E, u64, &[u8]) -> Result<(), Error>,
+    drain: impl Fn(&mut E) -> usize,
+) -> (Option<(u64, Error)>, usize) {
+    let mut next_forged = 600u64;
+    let mut now = 0u64;
+    let mut sent = 0usize;
+    while now < until {
+        now = deadline(engine).map_or(next_forged, |d| d.min(next_forged));
+        if now == next_forged {
+            next_forged += 600;
+            datagram(engine, now, forged).unwrap();
+        }
+        if deadline(engine).is_some_and(|d| d <= now) {
+            if let Err(e) = timeout(engine, now) {
+                return (Some((now, e)), sent);
+            }
+        }
+        sent += drain(engine);
+    }
+    (None, sent)
+}
+
+/// Datagrams that need no key (an empty `ACK`, a repeated ClientHello) make a flight go out again, at a limited rate,
+/// but do not move its timer: the retransmission budget ends an unanswered handshake at the time it would without them.
+#[test]
+fn forged_plaintext_datagrams_cannot_postpone_the_retransmission_budget() {
+    let spent = Error::Invalid("handshake retransmission budget spent");
+    // With four retransmissions the timer expires at 1, 3, 7, 15 and 31 seconds, and the last one is the failure.
+    let at = 31_000u64;
+    // (a) A client whose ClientHello nobody answers, and an empty plaintext ACK every 600 ms.
+    let client = || {
+        let mut cfg = client_cfg(1200);
+        cfg.timer.max_retransmits = 4;
+        let mut c = new_client(cfg, 3);
+        while c.poll_transmit().is_some() {}
+        c
+    };
+    let run_client = |forged: &[u8]| {
+        starve(
+            200_000,
+            forged,
+            &mut client(),
+            |c| c.next_deadline(),
+            |c, now| c.handle_timeout(now),
+            |c, now, d| c.handle_datagram(now, d),
+            |c| std::iter::from_fn(|| c.poll_transmit()).count(),
+        )
+    };
+    let (quiet, quiet_sent) = run_client(&[]);
+    assert_eq!(quiet, Some((at, spent)), "no forgery at all");
+    let (forged, forged_sent) = run_client(&plaintext_ack(&[]));
+    assert_eq!(forged, Some((at, spent)), "an empty ACK every 600 ms");
+    assert!(
+        forged_sent > quiet_sent,
+        "the empty ACK does bring the flight again: {forged_sent} {quiet_sent}"
+    );
+
+    // (b) A server that sent its flight to a client that validated its address and then went silent, and that client's
+    // ClientHello again every 600 ms.
+    let server = || {
+        let mut cfg = server_cfg(1200);
+        cfg.timer.max_retransmits = 4;
+        let mut s = new_server(cfg, 4);
+        let mut c = ScriptedClient::new(ClientOpts::default());
+        s.handle_datagram(0, &c.send_client_hello()).unwrap();
+        let mut second = Vec::new();
+        while let Some(d) = s.poll_transmit() {
+            second.extend(c.on_server_datagram(&d));
+        }
+        assert_eq!(second.len(), 1, "the ClientHello with the cookie");
+        s.handle_datagram(0, &second[0]).unwrap();
+        assert!(s.poll_transmit().is_some(), "the server's flight");
+        while s.poll_transmit().is_some() {}
+        (s, second.remove(0))
+    };
+    let run_server = |repeat: bool| {
+        let (mut s, hello) = server();
+        starve(
+            200_000,
+            if repeat { &hello } else { &[] },
+            &mut s,
+            |s| s.next_deadline(),
+            |s, now| s.handle_timeout(now),
+            |s, now, d| s.handle_datagram(now, d),
+            |s| std::iter::from_fn(|| s.poll_transmit()).count(),
+        )
+    };
+    let (quiet, quiet_sent) = run_server(false);
+    assert_eq!(quiet, Some((at, spent)), "no forgery at all");
+    let (forged, forged_sent) = run_server(true);
+    assert_eq!(forged, Some((at, spent)), "the ClientHello every 600 ms");
+    assert!(
+        forged_sent > quiet_sent,
+        "the repeat does bring the flight again: {forged_sent} {quiet_sent}"
+    );
+}
+
+/// RFC 9147 section 7 paragraph 7 lets a server without keys acknowledge a ClientHello in plaintext, and nothing
+/// authenticates that `ACK`: the client takes it as a hint. Its timer runs on and sends the whole ClientHello again,
+/// so a forged `ACK` and a lost ClientHello together do not leave the client waiting for ever.
+#[test]
+fn a_plaintext_ack_of_the_client_hello_is_a_hint_and_the_timer_runs_on() {
+    let all: Vec<u64> = (0..64).collect();
+    let mut c = new_client(client_cfg(1200), 5);
+    let first = drain(|| c.poll_transmit());
+    assert!(!first.is_empty() && first.iter().all(|d| d[0] == 22));
+    // The ClientHello is lost, and somebody acknowledges its records.
+    c.handle_datagram(10, &plaintext_ack(&all)).unwrap();
+    assert!(
+        c.poll_transmit().is_none(),
+        "nothing is missing by the hint"
+    );
+    assert_eq!(c.next_deadline(), Some(1_000), "the timer still runs");
+    c.handle_timeout(1_000).unwrap();
+    let again = drain(|| c.poll_transmit());
+    assert_eq!(
+        again.iter().map(Vec::len).collect::<Vec<_>>(),
+        first.iter().map(Vec::len).collect::<Vec<_>>(),
+        "the whole ClientHello again"
+    );
+    // The retransmission reaches a server, and the handshake completes.
+    let mut s = new_server(server_cfg(1200), 6);
+    let mut up = again;
+    for now in 1_001..1_011 {
+        for d in up.drain(..) {
+            s.handle_datagram(now, &d).unwrap();
+        }
+        while let Some(d) = s.poll_transmit() {
+            // A forged ACK of everything rides along with each genuine datagram.
+            c.handle_datagram(now, &plaintext_ack(&all)).unwrap();
+            c.handle_datagram(now, &d).unwrap();
+        }
+        up = drain(|| c.poll_transmit());
+    }
+    assert!(c.is_established() && s.is_established());
+
+    // A forged ACK after every transmission: the client still ends at its budget instead of waiting without a timer.
+    let mut cfg = client_cfg(1200);
+    cfg.timer.max_retransmits = 2;
+    let mut c = new_client(cfg, 7);
+    let mut ended = None;
+    let mut now = 0;
+    for _ in 0..10 {
+        while c.poll_transmit().is_some() {}
+        c.handle_datagram(now, &plaintext_ack(&all)).unwrap();
+        let Some(d) = c.next_deadline() else {
+            break;
+        };
+        now = d;
+        if let Err(e) = c.handle_timeout(now) {
+            ended = Some((now, e));
+            break;
+        }
+    }
+    assert_eq!(
+        ended,
+        Some((
+            7_000,
+            Error::Invalid("handshake retransmission budget spent")
+        ))
+    );
 }
 
 fn rrc_sim(client: (Option<Vec<u8>>, bool), server: (Option<Vec<u8>>, bool), seed: u64) -> Sim {

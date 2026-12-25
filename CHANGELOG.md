@@ -32,6 +32,13 @@ These are defects of 0.1.0, fixed here.
 * The DTLS 1.2 server took an unprotected fatal alert after the handshake, during the hold after its last flight, and
   ended the association: anyone who could send from the client's address could close it. Unprotected alerts are now
   dropped once the peer's Finished has verified.
+* A DTLS 1.2 flight sent again because of a peer duplicate started a full retransmit interval each time, so one forged
+  datagram per interval kept an unanswered handshake from ever reaching its retransmission budget. A duplicate no longer
+  moves the deadline: after it, `dtls_timer::Retransmitter::next_deadline` is the deadline that was running, not a
+  later one. (The DTLS 1.3 engines, new in 0.2.0, follow the same rule for a repeated hello and for an `ACK` that names
+  nothing new, take a plaintext `ACK` of a ClientHello as a hint that does not stop its timer, accept a `KeyUpdate`
+  only under the newest receive keys, and count `RequestConnectionId` messages since their last answer instead of for
+  the life of the association.)
 
 ### Breaking changes
 
@@ -84,6 +91,10 @@ Also: the trait `tlskit_cli::connect::View` has a new required method, `external
 
 ### Added
 
+* `dtls13::Dtls13Receiver` keeps keys for the `dtls13::MAX_RECEIVE_EPOCHS` (four) newest epochs only: `install_epoch`
+  drops an epoch four or more below the one installed, which no record could name any more.
+  `Dtls13Receiver::installed_epochs` counts them. A caller that installed epochs further apart and read `window` or
+  `forgery_count` of the old one now gets `None`.
 * `tlskit` has a feature `pki`, off by default: the modules `tlskit::spki` (a certificate's public key, SHA-256
   fingerprints and pins) and `tlskit::pin`, and the optional first-party dependency `x509kit`. `tlskit-pki` turns it on
   and re-exports both; its `spki` functions keep their signatures and error type. **Releasing it needs an `x509kit`
