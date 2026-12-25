@@ -2047,3 +2047,167 @@ fn legacy_exporter_needs_the_extended_master_secret() {
         16
     );
 }
+
+// ---- audit W1-F: closing, a dead random source, linear input -----------------------------------------------------------
+
+#[test]
+fn data_in_flight_when_the_legacy_client_closes_is_dropped_without_an_alert() {
+    // RFC 2246 and RFC 4346 section 7.2.1: either side may start the closure. What the server sent before it read our
+    // close_notify is read, checked and dropped; its close_notify then ends the connection, and nothing is written
+    // after ours.
+    for version in [LegacyVersion::Tls10, LegacyVersion::Tls11] {
+        let closing = || {
+            let (mut c, mut s) = established(version);
+            s.send_application_data(b"sent before the close_notify was read")
+                .unwrap();
+            let late = s.take_output();
+            c.close().unwrap();
+            let ours = c.take_output();
+            assert_eq!(records(&ours).len(), 1, "{version:?}");
+            (c, s, late, ours)
+        };
+        let (mut c, mut s, late, ours) = closing();
+        c.handle_input(&late).unwrap();
+        assert!(!c.is_closed(), "still waiting for the close_notify");
+        assert!(c.poll_event().is_none(), "the late data is not delivered");
+        assert!(c.take_output().is_empty());
+        s.handle_input(&ours).unwrap();
+        let answer = s.take_output();
+        assert_eq!(records(&answer).len(), 1, "the server's close_notify");
+        c.handle_input(&answer).unwrap();
+        assert!(matches!(drain(&mut c).as_slice(), [Event::Closed]));
+        assert!(c.is_closed());
+        assert!(c.take_output().is_empty(), "nothing after our close_notify");
+
+        // Data and close_notify in one call.
+        let (mut c, mut s, late, ours) = closing();
+        s.handle_input(&ours).unwrap();
+        c.handle_input(&[late, s.take_output()].concat()).unwrap();
+        assert!(matches!(drain(&mut c).as_slice(), [Event::Closed]));
+        assert!(c.take_output().is_empty());
+
+        // Dropped is not unchecked: a late record that does not authenticate is still fatal.
+        let (mut c, _s, mut late, _) = closing();
+        let last = late.len() - 1;
+        late[last] ^= 1;
+        assert_eq!(
+            c.handle_input(&late).unwrap_err(),
+            Error::Alert(Alert::BadRecordMac)
+        );
+    }
+    // A close before the handshake is complete licenses nothing. Between the server's ChangeCipherSpec and its
+    // Finished the client can read protected records; application data there is as unexpected as it was. The record is
+    // written by the independent server end of `the_server_finished_is_checked_...`, from the key block split here.
+    for version in [LegacyVersion::Tls10, LegacyVersion::Tls11] {
+        let mut cfg = client_config(version, version);
+        cfg.cipher_suites = vec![CipherSuite::ECDHE_RSA_AES_128_CBC_SHA];
+        let mut c = Client::new(cfg, random(72), Auth::default()).unwrap();
+        let mut s = Server::new(server_config(true, version, version), random(73)).unwrap();
+        let hello = c.take_output();
+        s.handle_input(&hello).unwrap();
+        let flight = s.take_output();
+        c.handle_input(&flight).unwrap();
+        c.take_output();
+        let cr: [u8; 32] = records(&hello)[0].2[6..38].try_into().unwrap();
+        let sr: [u8; 32] = records(&flight)[0].2[6..38].try_into().unwrap();
+        let master = c.main_secret().unwrap().to_vec();
+        let iv_len = if version == LegacyVersion::Tls10 {
+            16
+        } else {
+            0
+        };
+        let mut kb = vec![0u8; 2 * (20 + 16 + iv_len)];
+        tls10::prf(&master, b"key expansion", &[&sr, &cr], &mut kb);
+        let mac_key = kb[20..40].to_vec();
+        let aes = tlskit::aes::Aes::new(&kb[56..72]).unwrap();
+        let mut chain = [0u8; 16];
+        if iv_len == 16 {
+            chain.copy_from_slice(&kb[2 * (20 + 16) + 16..2 * (20 + 16) + 32]);
+        }
+        let ccs = [20, 3, u8::try_from(version.wire() & 0xff).unwrap(), 0, 1, 1];
+        c.handle_input(&ccs).unwrap();
+        assert!(!c.is_established() && !c.is_closed());
+        c.close().unwrap();
+        c.take_output();
+        let early = protect(
+            23,
+            version,
+            b"before the Finished",
+            0,
+            &mac_key,
+            &aes,
+            &mut chain,
+        );
+        assert_eq!(
+            c.handle_input(&early).unwrap_err(),
+            Error::Alert(Alert::UnexpectedMessage),
+            "{version:?}"
+        );
+        assert!(c.is_closed() && !c.take_output().is_empty());
+    }
+}
+
+/// A source that has failed: every octet it gives is zero.
+struct Dead;
+
+impl tlskit::tls12::Random for Dead {
+    fn fill(&mut self, out: &mut [u8]) {
+        out.fill(0);
+    }
+}
+
+#[test]
+fn legacy_rsa_padding_with_a_dead_random_source_fails_instead_of_hanging() {
+    // The redraw of a zero padding octet is bounded: internal_error at the ClientKeyExchange, not an endless loop.
+    for v in [LegacyVersion::Tls10, LegacyVersion::Tls11] {
+        let mut cfg = client_config(v, v);
+        cfg.cipher_suites = vec![tls10::RSA_AES_128_CBC_SHA];
+        let mut c = Client::new(cfg, Box::new(Dead), Auth::default()).unwrap();
+        let mut s = Server::new(server_config(true, v, v), random(5)).unwrap();
+        s.handle_input(&c.take_output()).unwrap();
+        assert!(c.handle_input(&s.take_output()).is_err());
+        assert!(c.is_closed() && !c.is_established());
+        assert!(
+            drain(&mut c)
+                .iter()
+                .any(|e| matches!(e, Event::AlertSent(Alert::InternalError)))
+        );
+        assert_eq!(plain_alert(&c.take_output()), Alert::InternalError);
+    }
+}
+
+/// Many small records in one call cost the legacy client what they cost in many calls: the input buffer is not shifted
+/// once per record.
+#[test]
+fn many_records_in_one_call_cost_the_legacy_client_linear_work() {
+    use std::time::{Duration, Instant};
+    // user_canceled warnings in the clear before the ServerHello, which the client reads and ignores.
+    let flood: Vec<u8> = [21u8, 3, 1, 0, 2, 1, 90].repeat(200_000);
+    let v = LegacyVersion::Tls10;
+    let start = || {
+        let mut c = Client::new(client_config(v, v), random(1), Auth::default()).unwrap();
+        c.take_output();
+        c
+    };
+    let timed = |f: &mut dyn FnMut()| {
+        let t = Instant::now();
+        f();
+        t.elapsed()
+    };
+    let mut c = start();
+    let pieces = timed(&mut || {
+        for p in flood.chunks(7 * 512) {
+            c.handle_input(p).unwrap();
+        }
+    });
+    let mut c = start();
+    let once = timed(&mut || c.handle_input(&flood).unwrap());
+    assert!(
+        once < pieces * 5 + Duration::from_millis(500),
+        "at once {once:?}, in pieces {pieces:?}"
+    );
+    // A record split across two calls is still reassembled, and the client is alive and has said nothing.
+    c.handle_input(&flood[..10]).unwrap();
+    c.handle_input(&flood[10..14]).unwrap();
+    assert!(!c.is_closed() && c.take_output().is_empty() && c.poll_event().is_none());
+}

@@ -19,7 +19,7 @@ use facade_support::{FAuth, hello_of, rng};
 use tls12_support::{TestSigner as Signer12, chain, random, tls_prf};
 use tlskit::auth::SignatureScheme;
 use tlskit::exporter::CertSignatureHash;
-use tlskit::resume::{MemorySessionStore, Policy12};
+use tlskit::resume::{MemorySessionStore, Policy12, Session12, SessionStore};
 use tlskit::tls::{Client, ConfigBuilder, ConfigError, Event, ExtendedMainSecret, ProtocolVersion};
 use tlskit::tls12_msg::CipherSuite as Suite12;
 use tlskit::tls12_server::{Credential, Server as Server12, ServerConfig as ServerConfig12};
@@ -638,6 +638,59 @@ fn tls12_ceiling_resumption_and_the_extended_main_secret_policy() {
     let mut c3 = client(off, 3, T0 + 2);
     let h = hello_of(&c3.take_output());
     assert!(h.session_id.is_empty() && h.ext(23).is_none());
+}
+
+#[test]
+fn tls12_a_session_without_the_extended_main_secret_is_never_resumed_when_it_is_required() {
+    // A stored session that lacks the extension, a policy that allows legacy resumption and a server that resumes it
+    // (RFC 7627 section 5.3): under `ExtendedMainSecret::Required` the connection never ends up established without
+    // the extension, and under `OfferedAndTolerated` the very same setup resumes, which shows the first half is not
+    // vacuous.
+    let suite = 0xc02b;
+    let (id, master) = ([0x11u8; 32], [0x5au8; 48]);
+    let attempt = |ems: ExtendedMainSecret, seed: u64| {
+        let st = store();
+        st.lock().insert12(
+            Session12::new(&id, &master, suite, false, NAME, T0).unwrap(),
+            T0,
+        );
+        let cache = cache_support::cache12(4);
+        cache.insert(&id, &master, suite, false, T0, Some(NAME));
+        let mut b = builder(Some(&st), true);
+        b.ceiling = ProtocolVersion::Tls12;
+        b.cipher_suites.retain(|c| !(0x1301..=0x1305).contains(c));
+        b.extended_main_secret = ems;
+        b.session_policy = Policy12 {
+            allow_legacy_without_ems: true,
+            ..Policy12::default()
+        };
+        let mut c = client(b, seed, T0 + 1);
+        let mut cfg = ServerConfig12::new(vec![Credential::ecdhe(
+            chain(),
+            Box::new(Signer12::ecdsa_p256()),
+        )]);
+        cfg.cipher_suites = vec![Suite12(suite)];
+        cfg.require_extended_master_secret = false;
+        let mut rs = res12(Some(&cache), false, T0 + 1);
+        rs.allow_legacy_without_ems = true;
+        let mut s = Srv::V12(Box::new(
+            Server12::new(cfg, random(seed + 0x7700))
+                .unwrap()
+                .with_resumption(rs),
+        ));
+        let r = run(&mut c, &mut s, usize::MAX);
+        (c, r)
+    };
+    let (c, r) = attempt(ExtendedMainSecret::OfferedAndTolerated, 2);
+    r.unwrap();
+    assert!(c.resumed());
+    assert_eq!(c.extended_main_secret(), Some(false));
+    let (c, _) = attempt(ExtendedMainSecret::Required, 3);
+    assert!(
+        !c.is_established() || c.extended_main_secret() == Some(true),
+        "established without the extended main secret although it is required (resumed: {})",
+        c.resumed()
+    );
 }
 
 // ---------------------------------------------------------------------------------------------------- fallback

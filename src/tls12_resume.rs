@@ -37,8 +37,10 @@
 //! [`Policy12::allow_legacy_without_ems`]. When it is offered the `ClientHello` omits the extension: RFC 7627 says
 //! an abbreviated handshake offer MUST carry it, but a server MUST then refuse to resume such a session, so a
 //! compliant legacy resumption cannot be asked for any other way. This is the choice [`Session12::offer`] documents.
-//! The fallback full handshake of such a connection cannot negotiate the extension either, so it fails under the
-//! default [`Config::require_extended_master_secret`].
+//! The fallback full handshake of such a connection cannot negotiate the extension either, so it would fail under the
+//! default [`Config::require_extended_master_secret`]. That requirement therefore comes first: a client that has it does
+//! not offer a session without the extension (the hello is an ordinary one, with the extension), and a resumed
+//! `ServerHello` without the extension is refused with `handshake_failure` like a full one.
 //!
 //! # Time and the store
 //!
@@ -185,10 +187,16 @@ pub(super) fn start(
     config_session_id: &[u8],
     server_name: Option<&str>,
     suites: &[CipherSuite],
+    require_ems: bool,
 ) -> Result<Started> {
-    let Some(resume) = resume else {
+    let Some(mut resume) = resume else {
         return Ok((hello, config_session_id.to_vec(), None));
     };
+    // A connection that requires the extended main secret has no use for a session made without it: resuming it
+    // would be refused at the ServerHello, and its hello could not negotiate the extension in a full handshake.
+    resume.session = resume
+        .session
+        .filter(|s| s.extended_main_secret || !require_ems);
     let plan = plan(
         resume,
         || {
@@ -412,6 +420,14 @@ impl Handshake {
             );
         }
         let ems = self.check_server_extensions(&sh.extensions)?;
+        // `Config::require_extended_master_secret` holds on this path as on the full one, whatever
+        // `Policy12::allow_legacy_without_ems` says about the stored session.
+        if !ems && self.policy.require_ems {
+            return fail(
+                Alert::HandshakeFailure,
+                "server did not agree to extended_master_secret",
+            );
+        }
         if let Err(Error::Invalid(why)) = session.check_resumed(suite.0, ems, &policy) {
             let alert = if !session.extended_main_secret && ems {
                 Alert::UnsupportedExtension
