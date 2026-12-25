@@ -39,6 +39,7 @@ pub mod observe;
 pub mod out;
 pub mod probe;
 pub mod reach;
+pub mod roots;
 pub mod session;
 pub mod show;
 pub mod trust;
@@ -59,6 +60,7 @@ Commands:
   inspect FILE|-         decode a captured TLS or DTLS byte stream
   cert FILE|HOST:PORT    show the certificates of a file, or the chain a server presents (nothing is trusted)
   expiry HOST:PORT...    when the certificates of some servers expire
+  roots PATH...          the trust anchors a bundle, a directory or the system holds (nothing is validated)
   suites, groups, sigalgs, versions
                          what this build supports, with code points and the default offer (no network)
 
@@ -111,6 +113,12 @@ fn examples(name: &str) -> &'static [&'static str] {
             "tlskit expiry a.example:443 b.example:8443 --within 14d",
             "tlskit expiry --targets-file hosts.txt --within 12h --json --concurrency 16",
         ],
+        "roots" => &[
+            "tlskit roots ca-bundle.pem",
+            "tlskit roots /etc/ssl/certs --json",
+            "tlskit roots --system-roots",
+            "tlskit roots corporate-ca.der --system-roots --quiet",
+        ],
         "suites" => &["tlskit suites", "tlskit suites --json"],
         "groups" => &["tlskit groups", "tlskit groups --json"],
         "sigalgs" => &["tlskit sigalgs", "tlskit sigalgs --json"],
@@ -138,6 +146,9 @@ fn exit_codes(name: &str) -> &'static str {
         }
         "expiry" => {
             "0 every certificate of every target is valid for longer than --within, 2 usage, 6 some certificate has expired, expires within --within or is not valid yet, 7 none of that, but some target could not be checked (not reached, handshake failed, unreadable certificate)."
+        }
+        "roots" => {
+            "0 every source loaded and every entry is a certificate, 1 a source is empty, too large or holds something that is not a certificate, 2 usage (and --system-roots on a platform without a documented location), 4 a source does not exist or cannot be read."
         }
         "suites" | "groups" | "sigalgs" | "versions" => "0 ok, 2 usage.",
         _ => {
@@ -178,6 +189,7 @@ fn help_for(words: &[String]) -> i32 {
         ["inspect"] => inspect::spec(),
         ["cert"] => cert::spec(),
         ["expiry"] => expiry::spec(),
+        ["roots"] => roots::spec(),
         ["suites"] => facts::suites_spec(),
         ["groups"] => facts::groups_spec(),
         ["sigalgs"] => facts::sigalgs_spec(),
@@ -240,6 +252,7 @@ pub fn run(argv: &[String]) -> i32 {
         "inspect" => with_spec(&inspect::spec(), rest, inspect::run),
         "cert" => with_spec(&cert::spec(), rest, cert::run),
         "expiry" => with_spec(&expiry::spec(), rest, expiry::run),
+        "roots" => with_spec(&roots::spec(), rest, roots::run),
         "suites" => with_spec(&facts::suites_spec(), rest, facts::run_suites),
         "groups" => with_spec(&facts::groups_spec(), rest, facts::run_groups),
         "sigalgs" => with_spec(&facts::sigalgs_spec(), rest, facts::run_sigalgs),

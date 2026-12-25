@@ -110,6 +110,16 @@ pub fn trust_flags() -> Vec<Flag> {
             value: None,
             help: "accept ANY chain (lab use only; warns loudly and shows the fingerprints)",
         },
+        Flag {
+            name: "roots",
+            value: Some("PATH"),
+            help: "NOT AVAILABLE YET, refused with exit 2 before any connection: chain validation to the certificates of PATH waits for the owner's decision D26 (ROADMAP.md). `tlskit roots PATH` reads and checks the same source today",
+        },
+        Flag {
+            name: "system-roots",
+            value: None,
+            help: "NOT AVAILABLE YET, refused with exit 2 before any connection, as --roots; `tlskit roots --system-roots` shows what would be read",
+        },
     ]
 }
 
@@ -323,6 +333,10 @@ pub fn version_range(args: &Args) -> Result<(ProtocolVersion, ProtocolVersion), 
 ///
 /// Both flags given, or a bad pin.
 pub fn trust_mode(args: &Args) -> Result<Trust, String> {
+    // A trust flag that cannot be honoured is never dropped: with a pin beside it the pin alone would otherwise decide.
+    if args.value("roots").is_some() || args.flag("system-roots") {
+        return Err(crate::roots::CONNECT_NOT_BUILT.to_owned());
+    }
     match (args.value("pin"), args.flag("insecure")) {
         (Some(_), true) => Err("--pin and --insecure exclude each other".to_owned()),
         (None, true) => Ok(Trust::Insecure),

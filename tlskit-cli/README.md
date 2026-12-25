@@ -22,7 +22,9 @@ tlskit help connect                                         # the help of one co
 
 **Trust.** There is no trust store yet: a server is refused unless it matches `--pin sha256:<hex>` or
 `--pin spki-sha256:<hex>`, or `--insecure` is given (always with a warning). The handshake signature is verified under the
-leaf key in every mode. Names, validity and revocation are never checked.
+leaf key in every mode. Names, validity and revocation are never checked. `tlskit roots PATH...` and
+`tlskit roots --system-roots` list the trust anchors of a bundle, a directory or the system and check that every entry is a
+certificate; they validate nothing, and `connect --roots` is refused until chain validation is built (`docs/cli.md`).
 
 **Secrets.** No key or password is ever taken from the command line: `--key` names a PEM **file** (unencrypted), and there
 is no password flag; `--keylog` and `--session-file` write secrets to the file you name (mode 0600 where the platform has

@@ -98,6 +98,7 @@ kept in step with the directory:
 - `audit-tls12.md`: the mutation audit of the TLS 1.2 engines (`tls12`, `tls12_msg`, `tls12_events`, `tls12_cbc`, `tls12_resume`, `tls12_server`, `tls12_server_resume`; `tests/audit_tls12.rs`).
 - `c2sp-survey.md`: research on C2SP material that could be added to `primarysource`; no code.
 - `cbc12.md`: the TLS 1.2 CBC-HMAC suites in the client (`tls12`, `tests/tls12_cbc.rs`).
+- `cli-trust-roots.md`: trust anchors for the command line: `tlskit roots`, the sources of `--roots` and `--system-roots`, the reason codes, what stopped chain validation (D26) and its design (`tlskit-cli/src/roots.rs`).
 - `cli.md`: the `tlskit` command line: design, flags, trust, exit codes, JSON, key log, session file, the core accessors it needed, the manual interop runs (`tlskit-cli/`).
 - `compliance-dtls.md`: the DTLS conformance matrices of RFC 6347 and RFC 9147 (`docs/compliance/`, `tests/compliance_sync.rs`): sources read, decisions D4a and D4b, mutation checks.
 - `compliance-rfc9846.md`: the RFC 9846 conformance matrix `docs/compliance/rfc9846.tsv`: what was read, what the pass changed, the mutation table (`tests/compliance_sync.rs`, `tests/compliance_rfc9846.rs`).

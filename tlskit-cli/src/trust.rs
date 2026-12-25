@@ -1,6 +1,7 @@
 //! The CLI's trust policy as an `Authenticator`: pins, `--insecure`, or refusal. Real trust-store validation (chain
-//! building, names, validity, revocation) is NOT implemented: the first-party certificate-path crate is planned
-//! (`D:\code\certpath` is a plan), so the default refuses every server and shows how to pin.
+//! building, names, validity, revocation) is NOT implemented: the first-party path validator `certpath` is not a crate
+//! this tool may depend on yet (`ROADMAP.md` D26; `crate::roots` loads trust anchors and validates nothing), so the
+//! default refuses every server and shows how to pin.
 //!
 //! Whatever the mode, a server that is accepted must also have signed the handshake with the leaf certificate's key,
 //! checked through `tlskit::sigverify` against the key `tlskit-pki` reads from the leaf. Only `--insecure`
@@ -173,7 +174,7 @@ impl Authenticator for CliAuth {
         match &self.trust {
             Trust::Refuse => {
                 rec.trust_failure = Some(
-                    "no trust store: validating a certificate chain is not implemented yet (the first-party certpath crate is planned); pin the server with --pin, or use --insecure for a lab".to_owned(),
+                    "no trust store: validating a certificate chain is not implemented yet in this tool (ROADMAP.md D26); pin the server with --pin, or use --insecure for a lab".to_owned(),
                 );
                 return Verdict::Reject(Alert::UnknownCa);
             }
