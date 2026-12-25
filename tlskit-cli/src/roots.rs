@@ -427,6 +427,14 @@ impl Loader {
                 skipped += 1;
                 continue;
             }
+            // A pipe, a socket or a device is not opened: opening one can block for ever, and it is no certificate
+            // file. The rule is the one the path of a source gets.
+            if !meta.is_file() {
+                return Err(RootsError::new(
+                    Reason::Unreadable,
+                    format!("`{}` is neither a file nor a directory", shown(p)),
+                ));
+            }
             self.file(p)?;
             files += 1;
         }

@@ -381,6 +381,46 @@ fn every_way_a_source_can_fail_is_an_error_with_its_reason_and_no_list() {
     let _ = fs::remove_dir_all(dir);
 }
 
+/// An entry of a directory that is neither a file nor a directory (a socket here; a pipe or a device is the same case)
+/// is not opened: opening a pipe that nobody writes to never returns. It fails the source, as the same thing named
+/// as a source does.
+#[cfg(unix)]
+#[test]
+fn a_directory_entry_that_is_no_file_fails_the_source_without_being_opened() {
+    let dir = temp_dir("special");
+    fs::write(dir.join("a.pem"), pem("p256.crt.pem")).unwrap();
+    let socket = dir.join("b.sock");
+    let _listener =
+        std::os::unix::net::UnixListener::bind(&socket).expect("a socket in the directory");
+    let e = roots::load(&s(&dir)).unwrap_err();
+    assert_eq!(e.reason, Reason::Unreadable);
+    assert_eq!(e.reason.exit_code(), 4);
+    assert!(
+        e.to_string().contains("b.sock")
+            && e.to_string().contains("is neither a file nor a directory"),
+        "{e}"
+    );
+    // A pipe, where the system has the command that makes one: the run returns, and at once.
+    let pipe = dir.join("c.fifo");
+    fs::remove_file(&socket).unwrap();
+    if std::process::Command::new("mkfifo")
+        .arg(&pipe)
+        .status()
+        .is_ok_and(|s| s.success())
+    {
+        let started = std::time::Instant::now();
+        let r = run(&["roots", &s(&dir), "--json"], None);
+        assert_eq!(r.code, 4, "{}{}", r.stdout, r.stderr);
+        assert!(started.elapsed() < std::time::Duration::from_secs(30));
+        let lines = json_lines(&r.stdout);
+        assert_eq!(
+            lines.last().unwrap().get("outcome").and_then(J::str),
+            Some("roots_unreadable")
+        );
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
 #[cfg(unix)]
 #[test]
 fn a_source_that_may_not_be_read_is_unreadable_and_a_dangling_link_is_missing() {
