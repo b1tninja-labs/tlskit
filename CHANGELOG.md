@@ -84,6 +84,13 @@ Also: the trait `tlskit_cli::connect::View` has a new required method, `external
 
 ### Added
 
+* `tlskit::guide`, a public module that holds no item: the usage guide (`docs/usage.md`) as rendered documentation, so
+  that docs.rs shows it. Its code blocks are doctests, as before. Not a break. The crate documentation gains a quick
+  start, and its references to files of the repository are links.
+* docs.rs builds `tlskit` with the feature `pki` (`[package.metadata.docs.rs]`, `all-features`), and `spki` and `pin` say there which
+  feature they need. Nothing changes for a build.
+* The example of `tlskit::auth` verifies the handshake signature; the one in 0.1.0 pinned a certificate by its octets
+  and returned `Accept` without that check, which a caller must not copy.
 * `tlskit` has a feature `pki`, off by default: the modules `tlskit::spki` (a certificate's public key, SHA-256
   fingerprints and pins) and `tlskit::pin`, and the optional first-party dependency `x509kit`. `tlskit-pki` turns it on
   and re-exports both; its `spki` functions keep their signatures and error type. **Releasing it needs an `x509kit`

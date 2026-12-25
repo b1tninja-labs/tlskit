@@ -3,22 +3,33 @@
 //! The engines parse no X.509 and know no trust anchor. When a server's authentication arrives, the engine hands the
 //! raw octets to an [`Authenticator`] the caller wrote and acts on its [`Verdict`]: the caller parses the
 //! certificates, checks the chain, the name and the validity period, takes the public key out of the leaf, and
-//! verifies the signature over `signed_content` (the primitives in [`crate::rsa`] and [`crate::ecdsa`] are there to
-//! help). Returning [`Verdict::Reject`] ends the handshake with that alert and no application data is accepted.
+//! verifies the signature over `signed_content` ([`crate::sigverify::verify`] does it, over the primitives in
+//! [`crate::rsa`] and [`crate::ecdsa`]). Returning [`Verdict::Reject`] ends the handshake with that alert and no application data is accepted.
 
 //!
 //! # Example
 //!
-//! An Authenticator that pins the leaf certificate by its octets and checks the name. It does not verify the
-//! signature, which a real one must (see [`crate::sigverify`]); it is called here by hand with a value built the way
-//! an engine would build it.
+//! An Authenticator that pins the leaf certificate by its octets, checks the name and **verifies the handshake
+//! signature** under the leaf's public key with [`crate::sigverify::verify`]. The signature is the step that cannot be
+//! left out: a certificate is public, so a pin of its octets alone is satisfied by anyone who replays it, and only the
+//! signature shows that the peer holds the private key. The engine does not make that check; an Authenticator that
+//! returns [`Verdict::Accept`] without it has authenticated nothing.
+//!
+//! Reading the public key out of the certificate is the caller's (the engines parse no X.509); here the caller stored
+//! it with the pin. The Authenticator is called by hand, with values built the way an engine builds them.
 //!
 //! ```
-//! use tlskit::Alert;
 //! use tlskit::auth::{Authenticator, ProtocolVersion, ServerAuth, SignatureScheme, Verdict};
+//! use tlskit::hash::Hash;
+//! use tlskit::sha2::Sha256;
+//! use tlskit::sigverify::{self, PublicKeyMaterial};
+//! use tlskit::{Alert, Error, ecdsa, p256};
 //!
 //! struct PinLeaf {
+//!     /// The pinned certificate, DER.
 //!     leaf: Vec<u8>,
+//!     /// Its public key, an uncompressed SEC1 point, as the caller's X.509 code read it from that certificate.
+//!     key: [u8; 65],
 //! }
 //!
 //! impl Authenticator for PinLeaf {
@@ -27,25 +38,54 @@
 //!             return Verdict::Reject(Alert::BadCertificate);
 //!         }
 //!         match a.certificates.first() {
-//!             Some(leaf) if *leaf == self.leaf.as_slice() => Verdict::Accept,
-//!             Some(_) => Verdict::Reject(Alert::UnknownCa),
-//!             None => Verdict::Reject(Alert::BadCertificate),
+//!             Some(leaf) if *leaf == self.leaf.as_slice() => {}
+//!             Some(_) => return Verdict::Reject(Alert::UnknownCa),
+//!             None => return Verdict::Reject(Alert::BadCertificate),
+//!         }
+//!         // Proof of possession: the signature over the handshake, under the pinned key, by the rules of the
+//!         // negotiated version (pass `a.version` on unchanged).
+//!         let key = PublicKeyMaterial::Ec(&self.key);
+//!         match sigverify::verify(a.scheme, &key, a.signed_content, a.signature, a.version) {
+//!             Ok(()) => Verdict::Accept,
+//!             Err(Error::Alert(alert)) => Verdict::Reject(alert),
+//!             Err(_) => Verdict::Reject(Alert::HandshakeFailure),
 //!         }
 //!     }
 //! }
 //!
-//! let mut auth = PinLeaf { leaf: vec![1, 2, 3] };
-//! let chain = vec![&[1u8, 2, 3][..], &[9, 9][..]];
+//! // What a server holding the key sends: its certificate and a signature over the handshake.
+//! fn sign(key: &p256::SecretKey, content: &[u8]) -> tlskit::Result<Vec<u8>> {
+//!     let digest = Sha256::digest(content);
+//!     let sig = ecdsa::p256::sign_with_nonce(key, digest.as_bytes(), &[0x33; 32])?;
+//!     Ok(ecdsa::p256::encode_der(&sig)?)
+//! }
+//! let server_key = p256::SecretKey::from_random_octets(&[0x42; 32])?;
+//! let content = b"the content the signature covers";
+//! let signature = sign(&server_key, content)?;
+//!
+//! let mut auth = PinLeaf { leaf: vec![1, 2, 3], key: server_key.public_key().to_sec1_uncompressed() };
 //! let mut server_auth = ServerAuth {
 //!     version: ProtocolVersion::Tls13,
 //!     server_name: Some("example.test"),
-//!     certificates: chain,
+//!     certificates: vec![&[1u8, 2, 3][..], &[9, 9][..]],
 //!     scheme: SignatureScheme::ECDSA_SECP256R1_SHA256,
-//!     signed_content: b"the content the signature covers",
-//!     signature: b"the signature as sent",
+//!     signed_content: content,
+//!     signature: &signature,
 //! };
 //! assert_eq!(auth.authenticate_server(&server_auth), Verdict::Accept);
 //!
+//! // An impostor replays the pinned certificate (it is public) and signs with a key of its own: refused.
+//! let impostor_key = p256::SecretKey::from_random_octets(&[0x43; 32])?;
+//! let forged = sign(&impostor_key, content)?;
+//! server_auth.signature = &forged;
+//! assert_eq!(auth.authenticate_server(&server_auth), Verdict::Reject(Alert::DecryptError));
+//!
+//! // A good signature over another handshake is refused as well.
+//! server_auth.signature = &signature;
+//! server_auth.signed_content = b"the content of another handshake";
+//! assert_eq!(auth.authenticate_server(&server_auth), Verdict::Reject(Alert::DecryptError));
+//!
+//! server_auth.signed_content = content;
 //! server_auth.server_name = Some("elsewhere.test");
 //! assert_eq!(auth.authenticate_server(&server_auth), Verdict::Reject(Alert::BadCertificate));
 //!
@@ -54,6 +94,7 @@
 //!     auth.authenticate_rsa_key_transport(Some("example.test"), &[]).unwrap_err(),
 //!     Alert::UnsupportedCertificate
 //! );
+//! # Ok::<(), tlskit::Error>(())
 //! ```
 
 use alloc::boxed::Box;

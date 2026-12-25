@@ -1,17 +1,22 @@
 # Driving tlskit
 
 How a caller uses the client engines. Every code block below is compiled and run by `cargo test --doc`
-(`src/lib.rs` includes this file under `cfg(doctest)`), so an example that stops matching the API fails the build.
+(`src/lib.rs` includes this file as the documentation of the module `tlskit::guide`), so an example that stops matching the API fails the build.
 What is built and what is not is decided by `ROADMAP.md`; this file only describes the call pattern.
 
-There are four client types. The three stream clients share one shape; the DTLS client has its own (section 8):
+There are seven client types (`tests/docs_sync.rs` fails when a module with a `Client` is missing from this table). The stream clients share one shape; the DTLS clients have their own (section 8):
 
 | Type | Use it for |
 |---|---|
 | `tlskit::tls::Client` | The front end: offers TLS 1.3 and TLS 1.2 in one `ClientHello` and continues as whichever the server picks. One validated `tls::Config`, one fallible `tls::Random`. |
 | `tlskit::tls13::Client` | TLS 1.3 only, with the engine's own `tls13::Config` and `ClientInputs` (the randomness you draw yourself). Also has resumption and the exporter. |
 | `tlskit::tls12::Client` | TLS 1.2 only, with `tls12::Config` and an infallible `tls12::Random`. Also has resumption and the exporter. |
+| `tlskit::tls10::Client` | TLS 1.0 and TLS 1.1 only. **Deprecated** (RFC 8996 says both MUST NOT be used) and never reached by a default configuration: `tls::Client` hands a connection to it only under `tls::Config::legacy_tls`, and reports `Event::LegacyProtocol` first. |
 | `tlskit::dtls::Client` | DTLS 1.2 over datagrams (section 8): a different call pattern, with the time passed on every call. |
+| `tlskit::dtls13_client::Client` | DTLS 1.3 over datagrams, the same call pattern as the DTLS 1.2 client (section 8), with ACKs and selective retransmission, `KeyUpdate`, and, each opt-in, PSKs, resumption and Connection IDs. |
+| `tlskit::dtls_dual::Client` | The DTLS front end: one `ClientHello` that a DTLS 1.3 and a DTLS 1.2 server can both answer, continuing as whichever answers. |
+
+The server roles (`tls13_server::Server`, `tls12_server::Server`, `tls10_server::Server`, the combined `tls::Server`, `dtls_server::Server`, `dtls13_server::Server` and `dtls_dual::Server`) are driven the same way. They are **test peers**, not hardened for internet exposure (section 9).
 
 Each is **sans-I/O**: it owns no socket, no clock and no entropy source. Your code moves octets.
 
@@ -73,7 +78,7 @@ impl Authenticator for Pinned {
     }
 }
 
-/// The test peer's signing key; the crate has no certificate code, so the chain is opaque octets.
+/// The test peer's signing key. The engines parse no certificate, so the chain is opaque octets to them.
 struct DemoSigner(p256::SecretKey);
 impl Signer for DemoSigner {
     fn scheme(&self) -> SignatureScheme {
@@ -148,6 +153,51 @@ Things the example shows that hold for every client:
   where the others have `PeerClosed`. `Debug` of an event shows only the length of application data.
 * `is_established`, `is_closed` (and on `tls13::Client` `is_connected`, `is_dead`) answer from state, for a caller that
   does not want to track events.
+
+### Driving from non-blocking or async code
+
+The engines never block and never wait, so they fit a readiness loop or a hand-written `Future` as they are; there is no
+async runtime in the workspace and none is needed. `tls::Client`, `tls13::Client`, `tls12::Client`, `dtls::Client` and
+`tls::Config` are `Send` when the Authenticator is (`tests/send.rs`), so a connection may be built on one thread or
+task and driven on another. Three rules are what callers get wrong:
+
+1. **Write before you wait.** After every call that can queue octets, send all of `take_output()` (for DTLS, every
+   `poll_transmit()` datagram) before you wait for the transport to become readable. A handshake whose last flight is
+   still in the engine while the caller waits for a reply never finishes. A partial write (`WouldBlock` after some
+   octets) leaves the rest with you: `take_output` hands the octets over once, so keep the unsent tail and write it
+   first when the transport is writable again.
+2. **Report the end of the transport.** A read of zero octets, a reset or a timeout is `transport_closed()`, never a
+   silent drop: without the peer's `close_notify` it becomes `TruncatedClose` (section 5). `WouldBlock` is not an end
+   and not an error: nothing arrived, so call nothing and wait.
+3. **Arm a timer from the engine's deadline (DTLS).** After every call, read `next_deadline()` and wait for the
+   earlier of readability and that instant; when the instant comes, call `handle_timeout(now_ms)` and send what it
+   queued. The TLS engines have no deadline of their own: a handshake or read timeout there is the caller's policy.
+
+```text
+// One turn of a readiness loop over a non-blocking TCP socket; a `poll` function of a Future has the same body,
+// returning Pending where this says "wait".
+loop {
+    pending.extend(client.take_output());                   // rule 1: what the engine queued, behind any unsent tail
+    while !pending.is_empty() {
+        match socket.write(&pending) {
+            Ok(n) => { pending.drain(..n); }
+            Err(e) if e.kind() == WouldBlock => break,      // wait for writable; do not read first and forget this
+            Err(e) => { client.transport_closed(); return Err(e.into()); }
+        }
+    }
+    while let Some(event) = client.poll_event() { ... }     // HandshakeComplete, ApplicationData, PeerClosed, ...
+    match socket.read(&mut buf) {
+        Ok(0) => { client.transport_closed(); ... }         // rule 2: end of stream
+        Ok(n) => client.handle_input(&buf[..n])?,           // on Err: send take_output() (the alert), then drop
+        Err(e) if e.kind() == WouldBlock => wait(readable, writable if !pending.is_empty()),
+        Err(e) => { client.transport_closed(); return Err(e.into()); }
+    }
+}
+// DTLS: the same loop over datagrams, with `wait` bounded by `client.next_deadline()` and, when it expires,
+// `client.handle_timeout(now_ms)?` followed by the `poll_transmit()` datagrams (rule 3).
+```
+
+`tlskit-io` has the blocking form of this loop (`TcpDriver`, `UdpDriver`) over `std` sockets.
 
 ## 2. Randomness and time
 
@@ -567,28 +617,38 @@ fn main() -> tlskit::Result<()> {
 * **No X.509 validation.** No path validation, name matching, revocation or trust store, and no certificate parser
   unless `pki` is on, which reads the public key only. That is your
   Authenticator.
-* **No I/O.** No sockets, no threads, no async runtime, no timers.
+* **No I/O.** No sockets, no threads, no async runtime, no timers (section 1 says how to drive an engine from
+  non-blocking or async code).
 * **No randomness source and no clock.** Both are supplied by the caller (section 2).
+* **No renegotiation and no compression.**
+* **No DTLS 1.0** (decision D4 of `ROADMAP.md`).
+
+### Built, but off by default or limited
+
+`tests/docs_sync.rs` keeps the list above honest: it fails when that list names a protocol version or a role whose module exists. What follows is built.
+
 * **0-RTT is off by default.** `early_data` is offered only through `tls13::Client::new_with_psks` with `PskConfig::early_data` (not through `tls::Client`), is accepted by the test-peer server only under an `EarlyDataPolicy`, and is replayable: send only what is safe to replay (RFC 9846 section 8, appendix F.5). External PSKs go through the same `PskConfig` (`docs/notes/psk-early.md`).
 * **Client certificates are the caller's.** Give the client `ClientCredential`s (`Client::set_client_credentials`: the chain as
   DER and a signer, no certificate is parsed) and it answers a `CertificateRequest` with a Certificate and a CertificateVerify in
   TLS 1.3 and TLS 1.2; with no credential that fits, it sends an empty `Certificate` (or aborts, by `ConfigBuilder::certificate_request`).
   `ConfigBuilder::post_handshake_auth` offers TLS 1.3 post-handshake authentication. The test-peer servers request and judge
   client certificates through `Authenticator::authenticate_client` (`docs/notes/clientauth.md`).
-* **No renegotiation**, no compression, no TLS 1.0 or 1.1 (an owner decision, not an oversight: RFC 8996 forbids
-  negotiating them; the `ROADMAP.md` row `Legacy TLS 1.0 and 1.1` records the question), no finite-field Diffie-Hellman
-  unless you ask for it (the RFC 7919 groups exist for TLS 1.3 only, are in no default list, and never reach TLS 1.2;
-  see below), and RSA key transport only behind an explicit flag.
+* **TLS 1.0 and TLS 1.1 are opt-in and deprecated.** RFC 8996 says both MUST NOT be used; the client for them
+  (`tls10`) exists for the one peer class that speaks nothing newer and is reached only through
+  `tls::Config::legacy_tls` (`ConfigBuilder::with_legacy_tls`), which no default sets (decision D12 of `ROADMAP.md`).
+* **Finite-field Diffie-Hellman and RSA key transport are opt-in.** The RFC 7919 groups exist for TLS 1.3 only, are in
+  no default list, and never reach TLS 1.2 (see below); RSA key transport needs an explicit flag (section 3).
 * **secp521r1 and the RFC 7919 groups are opt-in.** List the group in `tls13::Config::supported_groups` (or the facade's
   `ConfigBuilder::groups`), and hand the secret to `tls13::Client::new_with_groups` as a `tls13::ExtraSecrets` (the facade
   draws it from its `Random`); `ClientInputs` and `ServerInputs` keep their three curve fields. A finite-field
   group costs one 2048- to 8192-bit exponentiation per side, which is why it is not a default
   (`docs/notes/groups.md`).
-* **No DTLS server, no DTLS resumption.** The DTLS 1.2 client exists (section 8); the DTLS server, and the loopback of
-  the crate's own DTLS client against it over a lossy channel, are open rows in `ROADMAP.md` (M7, M8). The DTLS client
-  offers AEAD ECDHE suites only (no CBC), and no DTLS 1.0 or 1.3.
-* **The server roles are test peers**, not hardened for internet exposure (decision D3): `tls13::Server` and
-  `tls12_server::Server`.
+* **DTLS 1.2 is AEAD ECDHE only, without resumption.** `dtls::Client` and its test-peer server `dtls_server::Server`
+  offer no CBC suite and resume no session. DTLS 1.3 is its own pair of engines (`dtls13_client`, `dtls13_server`),
+  with PSKs, resumption and 0-RTT each opt-in (`dtls13_psk`); `dtls_dual` holds the client and the server that speak
+  both versions.
+* **The server roles are test peers**, not hardened for internet exposure (decision D3): every `Server` type of the
+  crate, the DTLS ones and the combined `tls::Server` included.
 * **Interoperability is a one-off check, not a test.** The suite agrees with the specifications and with itself; no OpenSSL,
   rustls or Schannel runs in `cargo test`. A loopback run against OpenSSL, Python ssl, Schannel and curl is recorded in
   `docs/notes/interop.md`.
@@ -614,8 +674,9 @@ tlskit inspect capture.hex                        # decode a TLS record stream (
 tlskit cert chain.pem                             # display-only summary, fingerprints and --pin texts
 ```
 
-Trust is a pin (`sha256:` of the leaf certificate, or `spki-sha256:` of its public key) or `--insecure`: real chain
-validation is not implemented (the first-party certificate-path crate is planned). The handshake signature is always
+Trust is a pin (`sha256:` of the leaf certificate, or `spki-sha256:` of its public key) or `--insecure`: the command
+line validates no certificate chain (the first-party path validator is the separate crate `certpath`, which the command
+line does not use). The handshake signature is always
 verified under the leaf's key through `sigverify`. A key log (`--keylog`) is the only place a secret is written; a session
 file (`--session-file`) holds a secret too and is created with mode 0600 where the platform has modes.
 
