@@ -41,7 +41,8 @@ New public fields on structs that are not `non_exhaustive` (a struct literal tha
 | Crate | Struct | Fields |
 |---|---|---|
 | `tlskit` | `auth::ClientCredential` | `chain_signature_schemes`, `raw_public_key` |
-| `tlskit` | `dtls_server::Config` | `min_pmtu` |
+| `tlskit` | `dtls::Config` | `connection_id` |
+| `tlskit` | `dtls_server::Config` | `connection_id`, `min_pmtu` |
 | `tlskit` | `tls::ConfigBuilder` | `certificate_signature_schemes`, `client_certificate_types`, `external_psks_with_certificate`, `request_certificate_status`, `server_certificate_types` |
 | `tlskit` | `tls10::Offered` | `alpn` |
 | `tlskit` | `tls12::Config` | `alpn`, `request_certificate_status` |
@@ -85,6 +86,16 @@ Also: the trait `tlskit_cli::connect::View` has a new required method, `external
   `resume_without_extended_master_secret`, so struct literals of either need the new fields.
 * DTLS 1.2: `set_pmtu` on the running client and server, the server's record-size back-off, and `dtls_assoc`, the
   association table of RFC 6347 section 4.2.8.
+* DTLS 1.2 Connection IDs (RFC 9146), opt-in: `dtls::Config::connection_id` and `dtls_server::Config::connection_id` (`None`
+  by default, which changes nothing on the wire) offer and answer the `connection_id` extension; from epoch 1 on, in a direction
+  whose CID is not empty, records are `tls12_cid` records with the CID in the header and in the AEAD additional data (the CBC MAC
+  form of section 5.1 is built in the record layer, which the AEAD-only engines do not reach). `Client::connection_ids`,
+  `Server::connection_ids`, `received_newest_record`, `DtlsSender::set_connection_id` and `set_cid_padding`,
+  `DtlsReceiver::set_connection_id` and `received_newest_record`, the new `DiscardReason::WrongConnectionId` and
+  `ConnectionIdMismatch`, and in `dtls_assoc` `AssociationTable::with_connection_id_len`, `candidates` and `confirm_address`: a
+  record with a CID is looked up by it, and the address an association sends to changes only for an authentic, newer record and after
+  the caller's proof. Not built: the return routability check of RFC 9853 for DTLS 1.2 and the encrypt-then-MAC form of the CID MAC
+  (open rows of `ROADMAP.md`). There is no third-party peer to test against (`docs/notes/dtls12-cid.md`).
 * DTLS 1.3 handshake engines, client and server (0.1.0 had the record layer only): cookie exchange, `KeyUpdate`, PSKs,
   resumption, 0-RTT, client certificates, Connection IDs, the return routability check, and the dual-stack DTLS 1.2 / 1.3 pair.
 * DTLS 1.3: the keying material exporter (and `exporter::Tls13Exporter::new_dtls13`), the loss shortcut and idle timer

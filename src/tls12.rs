@@ -424,6 +424,10 @@ pub struct Handshake {
     /// The OCSP response of the `CertificateStatus`, as sent, after the Authenticator accepted it.
     certificate_status: Option<Vec<u8>>,
     server_extensions: Vec<(u16, Vec<u8>)>,
+    /// DTLS: the CID this client put in `connection_id` (RFC 9146 section 3), when it offered the extension.
+    offered_cid: Option<Vec<u8>>,
+    /// DTLS: the server's answer to it, the CID this client sends with (empty: none).
+    peer_cid: Option<Vec<u8>>,
     rng: Box<dyn Random + Send>,
     client_random: [u8; 32],
     server_random: [u8; 32],
@@ -790,6 +794,8 @@ impl Handshake {
             status_slot: false,
             certificate_status: None,
             server_extensions: Vec::new(),
+            offered_cid: None,
+            peer_cid: None,
             rng,
             client_random,
             server_random: [0; 32],
@@ -837,6 +843,14 @@ impl Handshake {
         self.client_scheme
     }
 
+    /// DTLS 1.2 with the `connection_id` extension offered and answered (RFC 9146 section 3): `(own, peer)`, the CID
+    /// this client receives with (what it offered) and the CID it sends with (the server's answer). Either may be empty
+    /// (a zero-length CID means that direction uses the RFC 6347 record format). `None` when not offered or not answered.
+    #[must_use]
+    pub fn connection_ids(&self) -> Option<(&[u8], &[u8])> {
+        Some((self.offered_cid.as_deref()?, self.peer_cid.as_deref()?))
+    }
+
     /// The extensions of the `ServerHello` that answered [`Offered::extensions`], as `(type, extension_data)`.
     #[must_use]
     pub fn server_extensions(&self) -> &[(u16, Vec<u8>)] {
@@ -857,6 +871,21 @@ impl Handshake {
     /// As [`Handshake::new`], and [`Error::Invalid`] when [`Config::tls13_capable`] is set (DTLS 1.3 is a different
     /// protocol) or a CBC-HMAC suite is configured (the DTLS record layer is AEAD only).
     pub fn new_dtls(config: Config, rng: Box<dyn Random + Send>) -> Result<Self> {
+        Self::new_dtls_with_cid(config, rng, None)
+    }
+
+    /// [`Handshake::new_dtls`] that also offers the `connection_id` extension of RFC 9146 section 3 when `cid` is
+    /// given: `extension_data` is the CID this client wants the server to send with (empty: the client is prepared to
+    /// send with one and does not want the server to). The server's answer is read with [`Handshake::connection_ids`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Handshake::new_dtls`], and [`Error::Invalid`] for a CID over 255 octets.
+    pub(crate) fn new_dtls_with_cid(
+        config: Config,
+        rng: Box<dyn Random + Send>,
+        cid: Option<&[u8]>,
+    ) -> Result<Self> {
         if config.tls13_capable {
             return Err(Error::Invalid("a DTLS 1.2 client cannot offer TLS 1.3"));
         }
@@ -872,7 +901,20 @@ impl Handshake {
                 return Err(Error::Invalid("a DTLS 1.2 client offers AEAD suites only"));
             }
         }
-        let (mut engine, hello) = Self::new(config, rng)?;
+        let (mut engine, mut hello) = Self::new(config, rng)?;
+        if let Some(cid) = cid {
+            let mut w = Writer::new();
+            w.vec8(|w| {
+                w.bytes(cid);
+                Ok(())
+            })
+            .map_err(|_| Error::Invalid("connection id over 255 octets"))?;
+            hello = msg::append_client_hello_extensions(
+                &hello,
+                &[(extension_type::CONNECTION_ID, w.as_slice().to_vec())],
+            )?;
+            engine.offered_cid = Some(cid.to_vec());
+        }
         let (_, body) = msg::split_handshake(&hello)?;
         engine.dtls = Some(DtlsMode {
             hello_body: body.to_vec(),
@@ -1472,6 +1514,14 @@ impl Handshake {
                     });
                 }
                 extension_type::MAX_FRAGMENT_LENGTH => self.on_fragment_length_answer(data)?,
+                extension_type::CONNECTION_ID if self.offered_cid.is_some() => {
+                    // RFC 9146 section 3 paragraph 6: the CID the server wants the client to send with, which may be
+                    // empty; `ConnectionId` is `opaque cid<0..2^8-1>`.
+                    let mut r = crate::wire::Reader::new(data);
+                    let cid = dec(r.vec8())?;
+                    dec(r.finish())?;
+                    self.peer_cid = Some(cid.peek_rest().to_vec());
+                }
                 extension_type::STATUS_REQUEST => {
                     // RFC 6066 section 8: the answer to `status_request` has empty `extension_data`, and a server
                     // may send it only to a client that asked.

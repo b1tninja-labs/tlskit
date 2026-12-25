@@ -7,6 +7,14 @@
 //! RFC 6347 is obsolete by RFC 9147, which specifies DTLS 1.3 only: no current document restates DTLS 1.2, so this
 //! module is built from the obsolete text. Invalid records are silently discarded and counted (section 4.1.2.7);
 //! this module never produces an alert.
+//!
+//! # Connection IDs (RFC 9146)
+//!
+//! [`DtlsSender::set_connection_id`] and [`DtlsReceiver::set_connection_id`] switch the protected epochs (1 and up) to
+//! the `tls12_cid` record of RFC 9146 sections 4 and 5: the outer type 25, the CID before the length field, the real
+//! content type and optional zero padding inside the encryption (the DTLSInnerPlaintext), and the CID in the MAC input
+//! or additional data. Plaintext records never carry one. The negotiation of the `connection_id` extension is the
+//! engines' (`docs/notes/dtls12-cid.md`).
 
 use alloc::boxed::Box;
 use alloc::vec;
@@ -17,7 +25,7 @@ use crate::record::{
     ContentType, DTLS_HEADER_LEN, DTLS12_VERSION, Entropy, MAX_PLAINTEXT_LEN, RecordVersionPolicy,
     TLS12_MAX_CIPHERTEXT_LEN, dtls_version_accepted,
 };
-use crate::record_tls12::{Tls12Cipher, Tls12WriteKeys, entropy_ref};
+use crate::record_tls12::{Aad, TLS12_CID, Tls12Cipher, Tls12WriteKeys, entropy_ref};
 
 /// The largest 48-bit sequence number.
 const MAX_SEQUENCE: u64 = (1 << 48) - 1;
@@ -236,6 +244,10 @@ pub struct DtlsSender {
     pmtu: Option<usize>,
     plaintext_version: u16,
     entropy: Option<Box<dyn Entropy + Send>>,
+    /// The CID protected records carry (RFC 9146), when one was negotiated for this direction.
+    cid: Option<Vec<u8>>,
+    /// Zero octets appended to each `tls12_cid` record's inner plaintext (RFC 9146 section 4, `zeros`).
+    cid_padding: usize,
 }
 
 impl core::fmt::Debug for DtlsSender {
@@ -266,7 +278,56 @@ impl DtlsSender {
             pmtu: None,
             plaintext_version: DTLS12_VERSION,
             entropy: None,
+            cid: None,
+            cid_padding: 0,
         }
+    }
+
+    /// Makes every record of a protected epoch (1 and up) a `tls12_cid` record carrying `cid` (RFC 9146 sections 3
+    /// paragraph 10, 4 and 5); an empty `cid` goes back to the RFC 6347 record, which is what a zero-length CID
+    /// negotiated for this direction means (section 3 paragraph 9). Epoch 0 is never affected. Call it before the first
+    /// protected record is written: it applies to every record written afterwards, in any epoch.
+    ///
+    /// # Errors
+    ///
+    /// `Error::Invalid` for a CID over 255 octets (`opaque cid<0..2^8-1>`).
+    pub fn set_connection_id(&mut self, cid: &[u8]) -> Result<()> {
+        if cid.len() > usize::from(u8::MAX) {
+            return Err(Error::Invalid("connection id over 255 octets"));
+        }
+        self.cid = if cid.is_empty() {
+            None
+        } else {
+            Some(cid.to_vec())
+        };
+        Ok(())
+    }
+
+    /// The CID protected records carry, if any.
+    #[must_use]
+    pub fn connection_id(&self) -> Option<&[u8]> {
+        self.cid.as_deref()
+    }
+
+    /// Appends `n` zero octets to the inner plaintext of every `tls12_cid` record from now on (RFC 9146 section 4,
+    /// `zeros`; the record size limits of section 5 still hold: the inner plaintext stays within 2^14). Has no effect
+    /// without a CID. The default is 0.
+    pub fn set_cid_padding(&mut self, n: usize) {
+        self.cid_padding = n;
+    }
+
+    /// The octets a `tls12_cid` record adds to the plaintext: the real content type and the padding.
+    fn inner_extra(&self) -> usize {
+        if self.cid.is_some() {
+            1 + self.cid_padding
+        } else {
+            0
+        }
+    }
+
+    /// The record header length for a record in a protected epoch.
+    fn header_len(&self) -> usize {
+        DTLS_HEADER_LEN + self.cid.as_ref().map_or(0, Vec::len)
     }
 
     /// Supplies the random source for CBC explicit IVs.
@@ -364,10 +425,13 @@ impl DtlsSender {
             .iter()
             .find(|e| e.epoch == epoch)
             .ok_or(Error::Invalid("unknown epoch"))?;
-        let frag = e.cipher.as_ref().map_or(plaintext_len, |c| {
-            c.protection().fragment_len(plaintext_len)
-        });
-        Ok(DTLS_HEADER_LEN + frag)
+        Ok(e.cipher
+            .as_ref()
+            .map_or(DTLS_HEADER_LEN + plaintext_len, |c| {
+                self.header_len()
+                    + c.protection()
+                        .fragment_len(plaintext_len + self.inner_extra())
+            }))
     }
 
     /// The largest plaintext one record in `epoch` can carry within the path MTU and 2^14. The handshake engine
@@ -385,7 +449,13 @@ impl DtlsSender {
         let room = self.pmtu_room();
         let p = match &e.cipher {
             None => Some(room.min(MAX_PLAINTEXT_LEN)),
-            Some(c) => c.protection().max_plaintext_for_fragment(room),
+            Some(c) => {
+                // A `tls12_cid` record spends octets on its CID, the real content type and the padding.
+                let room = room.saturating_sub(self.header_len() - DTLS_HEADER_LEN);
+                c.protection()
+                    .max_plaintext_for_fragment(room)
+                    .and_then(|p| p.checked_sub(self.inner_extra()))
+            }
         };
         match p {
             Some(p) if p > 0 => Ok(p),
@@ -418,10 +488,20 @@ impl DtlsSender {
             return Err(Error::TooLong("record plaintext exceeds 2^14"));
         }
         let total = self.record_len(epoch, data.len())?;
-        if total - DTLS_HEADER_LEN > self.pmtu_room() {
+        let header_len = if epoch == 0 {
+            DTLS_HEADER_LEN
+        } else {
+            self.header_len()
+        };
+        if total - header_len
+            > self
+                .pmtu
+                .map_or(usize::MAX, |p| p.saturating_sub(header_len))
+        {
             return Err(Error::TooLong("record exceeds the path MTU"));
         }
         let plaintext_version = self.plaintext_version;
+        let (cid, padding) = (self.cid.as_deref(), self.cid_padding);
         let Some(e) = self.epochs.iter_mut().find(|e| e.epoch == epoch) else {
             return Err(Error::Invalid("unknown epoch"));
         };
@@ -429,26 +509,50 @@ impl DtlsSender {
             return Err(Error::TooLong("sequence number would wrap"));
         }
         let mut frag = Vec::with_capacity(total);
+        let mut outer = ct.to_u8();
+        let mut record_cid: &[u8] = &[];
         let version = if let Some(c) = &e.cipher {
             let seq64 = (u64::from(epoch) << 48) | e.seq;
-            c.seal(
-                seq64,
-                ct,
-                DTLS12_VERSION,
-                data,
-                entropy_ref(&mut self.entropy),
-                &mut frag,
-            )?;
+            if let Some(cid) = cid {
+                // RFC 9146 section 4: DTLSInnerPlaintext = content, real_type, zeros; the CID joins the MAC input or
+                // additional data (section 5), and the outer type is tls12_cid.
+                let mut inner = Vec::with_capacity(data.len() + 1 + padding);
+                inner.extend_from_slice(data);
+                inner.push(ct.to_u8());
+                inner.resize(inner.len() + padding, 0);
+                c.seal_aad(
+                    &Aad::Cid {
+                        seq: seq64,
+                        version: DTLS12_VERSION,
+                        cid,
+                    },
+                    &inner,
+                    entropy_ref(&mut self.entropy),
+                    &mut frag,
+                )?;
+                outer = TLS12_CID;
+                record_cid = cid;
+            } else {
+                c.seal(
+                    seq64,
+                    ct,
+                    DTLS12_VERSION,
+                    data,
+                    entropy_ref(&mut self.entropy),
+                    &mut frag,
+                )?;
+            }
             DTLS12_VERSION
         } else {
             frag.extend_from_slice(data);
             plaintext_version
         };
         let len = u16::try_from(frag.len()).map_err(|_| Error::TooLong("record"))?;
-        out.push(ct.to_u8());
+        out.push(outer);
         out.extend_from_slice(&version.to_be_bytes());
         out.extend_from_slice(&epoch.to_be_bytes());
         out.extend_from_slice(&e.seq.to_be_bytes()[2..]);
+        out.extend_from_slice(record_cid);
         out.extend_from_slice(&len.to_be_bytes());
         out.extend_from_slice(&frag);
         e.seq += 1;
@@ -523,6 +627,13 @@ pub enum DiscardReason {
     TooOld,
     /// Authentication or decryption failed (every cause alike), or the verified plaintext was over-long.
     AuthenticationFailed,
+    /// A `tls12_cid` record whose CID is not the one this receiver issued (RFC 9146 section 3 paragraph 11). The rest of
+    /// the datagram is discarded with it: its records belong to whatever association that CID names.
+    WrongConnectionId,
+    /// A record of a protected epoch without the `tls12_cid` type, on an association that expects a non-zero-length CID
+    /// (RFC 9146 section 3 paragraph 11: invalid), or a `tls12_cid` record where none is expected or in epoch 0
+    /// (section 3 paragraph 10: plaintext never uses the new format).
+    ConnectionIdMismatch,
 }
 
 /// The result of [`DtlsReceiver::open_datagram`].
@@ -547,6 +658,12 @@ pub struct DtlsReceiver {
     window_size: usize,
     policy: RecordVersionPolicy,
     negotiated: bool,
+    /// The CID this receiver issued (RFC 9146): protected records must carry it.
+    cid: Option<Vec<u8>>,
+    /// The greatest `(epoch, sequence number)` of a protected record that authenticated.
+    newest: Option<(u16, u64)>,
+    /// The last datagram carried a protected record that authenticated and was newer than every one before it.
+    newest_in_last: bool,
 }
 
 impl core::fmt::Debug for DtlsReceiver {
@@ -577,7 +694,44 @@ impl DtlsReceiver {
             window_size: 64,
             policy: RecordVersionPolicy::Strict,
             negotiated: false,
+            cid: None,
+            newest: None,
+            newest_in_last: false,
         }
+    }
+
+    /// Expects the CID `cid` in every record of a protected epoch (RFC 9146 section 3 paragraphs 10 and 11): such a
+    /// record must be of type `tls12_cid` with exactly this value, and one of any other type is invalid. An empty `cid`
+    /// (the default) expects none, and a `tls12_cid` record is then invalid. Epoch 0 is not affected: plaintext records
+    /// never carry one. All CIDs this receiver issues have this one length, so a datagram can be framed (section 4).
+    ///
+    /// # Errors
+    ///
+    /// `Error::Invalid` for a CID over 255 octets.
+    pub fn set_connection_id(&mut self, cid: &[u8]) -> Result<()> {
+        if cid.len() > usize::from(u8::MAX) {
+            return Err(Error::Invalid("connection id over 255 octets"));
+        }
+        self.cid = if cid.is_empty() {
+            None
+        } else {
+            Some(cid.to_vec())
+        };
+        Ok(())
+    }
+
+    /// The CID expected in protected records, if any.
+    #[must_use]
+    pub fn connection_id(&self) -> Option<&[u8]> {
+        self.cid.as_deref()
+    }
+
+    /// Whether the last [`DtlsReceiver::open_datagram`] accepted a protected record that was newer, by epoch and then
+    /// sequence number, than every protected record accepted before (RFC 9146 section 6, the second condition of a
+    /// peer address update: a replayed or reordered record must not move the address).
+    #[must_use]
+    pub const fn received_newest_record(&self) -> bool {
+        self.newest_in_last
     }
 
     /// Chooses how the record version field is checked (default [`RecordVersionPolicy::Strict`]; additive: an
@@ -618,6 +772,9 @@ impl DtlsReceiver {
             window_size: size,
             policy: RecordVersionPolicy::Strict,
             negotiated: false,
+            cid: None,
+            newest: None,
+            newest_in_last: false,
         })
     }
 
@@ -668,6 +825,11 @@ impl DtlsReceiver {
     /// authenticated (section 4.1.2.6). Never fails and never yields an alert.
     pub fn open_datagram(&mut self, datagram: &[u8]) -> DatagramOutput {
         let mut out = DatagramOutput::default();
+        self.newest_in_last = false;
+        if let Some(cid) = self.cid.clone() {
+            self.open_datagram_cid(datagram, &cid, &mut out);
+            return out;
+        }
         for item in split_datagram(datagram) {
             match item {
                 Err(_) => out.discarded.push(DiscardReason::Malformed),
@@ -678,6 +840,128 @@ impl DtlsReceiver {
             }
         }
         out
+    }
+
+    /// [`DtlsReceiver::open_datagram`] when a CID is expected: the records are framed by their type, a `tls12_cid`
+    /// record having the CID between the sequence number and the length (RFC 9146 section 4, Figure 3).
+    fn open_datagram_cid(&mut self, datagram: &[u8], cid: &[u8], out: &mut DatagramOutput) {
+        let mut rest = datagram;
+        while !rest.is_empty() {
+            let is_cid = rest[0] == TLS12_CID;
+            let head = DTLS_HEADER_LEN + if is_cid { cid.len() } else { 0 };
+            let Some(h) = rest.get(..head) else {
+                out.discarded.push(DiscardReason::Malformed);
+                return;
+            };
+            // The first 11 octets and the last 2 are the RFC 6347 fields in both formats.
+            let mut fixed = [0u8; DTLS_HEADER_LEN];
+            fixed[..11].copy_from_slice(&h[..11]);
+            fixed[11..].copy_from_slice(&h[head - 2..]);
+            if is_cid {
+                fixed[0] = ContentType::ApplicationData.to_u8();
+            }
+            let Ok(header) = parse_dtls_header(&fixed) else {
+                out.discarded.push(DiscardReason::Malformed);
+                return;
+            };
+            let end = head + usize::from(header.length);
+            let Some(fragment) = rest.get(head..end) else {
+                out.discarded.push(DiscardReason::Malformed);
+                return;
+            };
+            let outcome = if is_cid {
+                if &h[11..11 + cid.len()] == cid {
+                    self.open_record_cid(&header, cid, fragment)
+                } else {
+                    // Another association's record: so is the rest of the datagram.
+                    out.discarded.push(DiscardReason::WrongConnectionId);
+                    return;
+                }
+            } else if header.epoch != 0
+                && self
+                    .epochs
+                    .iter()
+                    .any(|e| e.epoch == header.epoch && e.cipher.is_some())
+            {
+                // RFC 9146 section 3 paragraph 11: a protected record without the CID where one is expected.
+                Err(DiscardReason::ConnectionIdMismatch)
+            } else {
+                self.open_record(&header, fragment)
+            };
+            match outcome {
+                Ok(r) => out.records.push(r),
+                Err(why) => out.discarded.push(why),
+            }
+            rest = &rest[end..];
+        }
+    }
+
+    /// A `tls12_cid` record (RFC 9146 sections 4 and 5): checked and decrypted with the CID in the additional data or
+    /// MAC input, the DTLSInnerPlaintext split into content and real type, the padding removed.
+    fn open_record_cid(
+        &mut self,
+        h: &DtlsHeader,
+        cid: &[u8],
+        fragment: &[u8],
+    ) -> core::result::Result<DtlsReceived, DiscardReason> {
+        let newest_epoch = self.current_epoch();
+        if !dtls_version_accepted(self.policy, h.epoch, self.negotiated, h.version) {
+            return Err(DiscardReason::BadVersion);
+        }
+        let Some(e) = self.epochs.iter_mut().find(|e| e.epoch == h.epoch) else {
+            return Err(if h.epoch > newest_epoch {
+                DiscardReason::FutureEpoch
+            } else {
+                DiscardReason::StaleEpoch
+            });
+        };
+        // Plaintext never uses the new format (section 3 paragraph 10).
+        let Some(c) = &e.cipher else {
+            return Err(DiscardReason::ConnectionIdMismatch);
+        };
+        if fragment.len() > TLS12_MAX_CIPHERTEXT_LEN {
+            return Err(DiscardReason::Overflow);
+        }
+        match e.window.check(h.sequence) {
+            ReplayCheck::Fresh => {}
+            ReplayCheck::Duplicate => return Err(DiscardReason::Replay),
+            ReplayCheck::TooOld => return Err(DiscardReason::TooOld),
+        }
+        let seq64 = (u64::from(h.epoch) << 48) | h.sequence;
+        let mut inner = c
+            .open_aad(
+                &Aad::Cid {
+                    seq: seq64,
+                    version: h.version,
+                    cid,
+                },
+                fragment,
+            )
+            .map_err(|_| DiscardReason::AuthenticationFailed)?;
+        // The padding is zeros after the real type, so the real type is the last octet that is not zero (RFC 9146
+        // section 4, which points at RFC 8446 section 5.4). Nothing but zeros has no type: invalid.
+        let Some(at) = inner.iter().rposition(|b| *b != 0) else {
+            return Err(DiscardReason::Malformed);
+        };
+        let content_type = ContentType::from_u8(inner[at]).ok_or(DiscardReason::Malformed)?;
+        inner.truncate(at);
+        if inner.is_empty() && content_type != ContentType::ApplicationData {
+            return Err(DiscardReason::Malformed);
+        }
+        e.window.mark(h.sequence);
+        let key = (h.epoch, h.sequence);
+        if self.newest.is_none_or(|n| key > n) {
+            self.newest = Some(key);
+            self.newest_in_last = true;
+        }
+        Ok(DtlsReceived {
+            repeat: false,
+            epoch: h.epoch,
+            sequence: h.sequence,
+            content_type,
+            version: h.version,
+            data: inner,
+        })
     }
 
     fn open_record(
@@ -731,6 +1015,11 @@ impl DtlsReceiver {
         let mut repeat = false;
         if e.cipher.is_some() {
             e.window.mark(h.sequence);
+            let key = (h.epoch, h.sequence);
+            if self.newest.is_none_or(|n| key > n) {
+                self.newest = Some(key);
+                self.newest_in_last = true;
+            }
         } else {
             repeat = e.recent.contains(&h.sequence);
             if !repeat {
