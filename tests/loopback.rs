@@ -1107,6 +1107,55 @@ fn tls12_resumption_by_ticket() {
 }
 
 #[test]
+fn tls12_a_renewed_ticket_keeps_the_age_of_the_session() {
+    // A renewed ticket (RFC 5077 section 3.3) carries the same main secret, so it carries the same creation time:
+    // `max_age_secs` bounds the session, not the last ticket. Renewed at 0.9 of the limit, the session is over when
+    // the original handshake is older than the limit, however young the ticket is.
+    let (suite, group) = (0xc02b, X25519);
+    let max_age_secs = 100;
+    let server = |now: u64| {
+        let mut rs = res12(None, true, now);
+        rs.renew_tickets = true;
+        rs.max_age_secs = max_age_secs;
+        server12(creds12(), Some(rs))
+    };
+    let cache = cache_support::cache12(4);
+    let mut store = MemorySessionStore::new(4, policy());
+    first12(suite, group, true, &cache, &mut store);
+    // At 0.9 of the limit: resumed, and the ticket is replaced.
+    let renewal = T0 + 90_000;
+    let old = ticket_of(&mut store, renewal);
+    let r = Resume12::from_store(&mut store, NAME, policy(), renewal);
+    let mut c2 = client12(cfg12(suite, group), 2, Some(r));
+    c2.now = renewal;
+    let mut s2 = server(renewal);
+    run(&mut c2, &mut s2, usize::MAX).unwrap();
+    hs12_done(&mut c2, &mut s2);
+    assert!(c2.t.resumed() && s2.t.handshake().resumed());
+    c2.t.update_store(&mut store, renewal);
+    let renewed = ticket_of(&mut store, renewal);
+    assert_ne!(old, renewed, "the server renewed the ticket");
+    // Just inside the limit the renewed ticket resumes; one millisecond later the session is too old, 10 s after
+    // the renewal, and the server falls back to a full handshake.
+    for (now, resumed) in [(T0 + 99_999, true), (T0 + 100_000, false)] {
+        // The store is not updated in between: both attempts present the renewed ticket.
+        assert_eq!(ticket_of(&mut store, now), renewed);
+        let r = Resume12::from_store(&mut store, NAME, policy(), now);
+        let mut c3 = client12(cfg12(suite, group), 3, Some(r));
+        c3.now = now;
+        let mut s3 = server(now);
+        run(&mut c3, &mut s3, usize::MAX).unwrap();
+        hs12_done(&mut c3, &mut s3);
+        assert_eq!(
+            (c3.t.resumed(), s3.t.handshake().resumed()),
+            (resumed, resumed),
+            "at {now}"
+        );
+        exchange(&mut c3, &mut s3, usize::MAX);
+    }
+}
+
+#[test]
 fn tls12_resumption_falls_back_to_a_full_handshake() {
     let (suite, group) = (0xc02b, X25519);
     let later = T0 + 10_000;

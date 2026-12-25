@@ -1871,6 +1871,136 @@ fn alerts_and_close_over_records() {
 }
 
 #[test]
+fn data_in_flight_when_the_server_closes_is_dropped() {
+    // RFC 5246 section 7.2.1: the side that closes need not wait for the answering close_notify, so what the client
+    // sent before it saw ours is still on its way. It is ignored: no event, no alert, no error, and the client's
+    // close_notify then ends the connection.
+    let (mut server, mut peer) = raw_connect(0xc02b);
+    let mut in_flight = Vec::new();
+    peer.tx
+        .write(ContentType::ApplicationData, b"in flight", &mut in_flight)
+        .unwrap();
+    peer.tx
+        .write(ContentType::ApplicationData, b"more", &mut in_flight)
+        .unwrap();
+    server.close().unwrap();
+    assert_eq!(
+        read_records(&mut peer.rx, server.take_output()),
+        vec![(ContentType::Alert, vec![1, 0])]
+    );
+    server.handle_input(&in_flight).unwrap();
+    assert_eq!(server.poll_event(), None, "the data is not delivered");
+    assert!(
+        server.take_output().is_empty(),
+        "nothing follows our close_notify"
+    );
+    assert!(
+        !server.is_closed(),
+        "still waiting for the client's close_notify"
+    );
+    let mut wire = Vec::new();
+    peer.tx
+        .write(ContentType::ApplicationData, b"last", &mut wire)
+        .unwrap();
+    peer.tx
+        .write(ContentType::Alert, &[1, 0], &mut wire)
+        .unwrap();
+    server.handle_input(&wire).unwrap();
+    assert_eq!(server.poll_event(), Some(Event::Closed));
+    assert_eq!(server.poll_event(), None);
+    assert!(server.take_output().is_empty() && server.is_closed());
+    // Only data: a handshake message while closing is still out of order.
+    let (mut server, mut peer) = raw_connect(0xc02b);
+    server.close().unwrap();
+    let _ = server.take_output();
+    let mut wire = Vec::new();
+    peer.tx
+        .write(ContentType::Handshake, &hs(20, &[0; 12]), &mut wire)
+        .unwrap();
+    assert!(server.handle_input(&wire).is_err());
+    // A close before the handshake completed changes nothing for early data, not even data under the keys of a
+    // client whose Finished has not arrived: unexpected_message.
+    let mut server = Server::new(both_creds(), random(9)).unwrap();
+    let spec = Spec::new(0xc02b, X25519);
+    let (mut tx, mut rx) = (Tls12Sender::new(), Tls12Receiver::new());
+    let mut wire = Vec::new();
+    tx.write(ContentType::Handshake, &spec.msg(), &mut wire)
+        .unwrap();
+    server.handle_input(&wire).unwrap();
+    let mut flight = Vec::new();
+    let mut re = HandshakeBuffer::new();
+    for (_, d) in read_records(&mut rx, server.take_output()) {
+        re.push(&d).unwrap();
+        while let Some(m) = re.next_message().unwrap() {
+            flight.push(m.encoded);
+        }
+    }
+    let mut transcript = spec.msg();
+    transcript.extend(flight.concat());
+    let s = Session {
+        spec,
+        f: parse_flight(&flight),
+        flight,
+        transcript,
+    };
+    let (body, pms) = s.honest_cke();
+    let cke = hs(16, &body);
+    let mut t = s.transcript.clone();
+    t.extend_from_slice(&cke);
+    let keys = s.keys(&pms, &t);
+    let mut wire = Vec::new();
+    tx.write(ContentType::Handshake, &cke, &mut wire).unwrap();
+    tx.write(ContentType::ChangeCipherSpec, &[1], &mut wire)
+        .unwrap();
+    let ck = Tls12WriteKeys::new(
+        protection(0xc02b),
+        &[],
+        &keys.client_write.0,
+        &keys.client_write.1,
+    )
+    .unwrap();
+    tx.install(&ck).unwrap();
+    server.handle_input(&wire).unwrap();
+    assert!(!server.is_established());
+    server.close().unwrap();
+    assert_eq!(
+        read_records(&mut rx, server.take_output()),
+        vec![(ContentType::Alert, vec![1, 0])]
+    );
+    let mut wire = Vec::new();
+    tx.write(ContentType::ApplicationData, b"before Finished", &mut wire)
+        .unwrap();
+    assert!(matches!(
+        server.handle_input(&wire),
+        Err(Error::Alert(Alert::UnexpectedMessage))
+    ));
+    assert_eq!(
+        read_records(&mut rx, server.take_output()),
+        vec![(ContentType::Alert, vec![2, 10])]
+    );
+    // And in the clear, before any key.
+    let mut server = Server::new(both_creds(), random(9)).unwrap();
+    server.close().unwrap();
+    let mut rx = Tls12Receiver::new();
+    assert_eq!(
+        read_records(&mut rx, server.take_output()),
+        vec![(ContentType::Alert, vec![1, 0])]
+    );
+    let mut wire = Vec::new();
+    Tls12Sender::new()
+        .write(ContentType::ApplicationData, b"early", &mut wire)
+        .unwrap();
+    assert!(matches!(
+        server.handle_input(&wire),
+        Err(Error::Alert(Alert::UnexpectedMessage))
+    ));
+    assert_eq!(
+        read_records(&mut rx, server.take_output()),
+        vec![(ContentType::Alert, vec![2, 10])]
+    );
+}
+
+#[test]
 fn debug_output_hides_secrets() {
     let mut server = engine(both_creds());
     let (s, keys, outs) = complete(&mut server, &Spec::new(0xc02b, X25519));

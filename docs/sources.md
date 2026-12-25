@@ -617,3 +617,13 @@ paragraph 6, no duplicate entry and a recipient MAY abort with `illegal_paramete
 on it before the handshake completes, and a server that prefers another group than the key shares' SHOULD send it with every group it supports). Not read
 again: 4.3 table 1 (the earlier steps' reading stands: `supported_groups` is allowed in EncryptedExtensions and `certificate_authorities` in ClientHello and
 CertificateRequest). `docs/notes/tls13-optional-extensions.md`.
+
+## TLS 1.2 server: closing, ticket renewal (audit package W1-G, 2026-12-25)
+
+Through `rfc_read`: RFC 5246 §7.2.1 (L1618-1666, no erratum on the section; ¶3: either side may start the close, and data received after a closure alert is
+ignored; ¶4: the other side answers with its own `close_notify`, and the side that started need not wait for it before closing its read side). Nothing there
+makes data that was in flight an error, so `tls12_server::Server` drops application data after its own `close_notify`
+(`tls12_server::data_in_flight_when_the_server_closes_is_dropped`). RFC 5077 §3.3 (L413-486, OBSOLETE by status, the only text of TLS 1.2 tickets; ¶2: a server
+MAY renew a ticket in an abbreviated handshake; ¶3: `ticket_lifetime_hint` is a hint and a server MAY treat a ticket as valid for a shorter or longer time).
+No rule on the age of a renewed ticket was found: that a renewed ticket keeps the creation time of its session is this crate's rule
+(`loopback::tls12_a_renewed_ticket_keeps_the_age_of_the_session`).

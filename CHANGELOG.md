@@ -32,6 +32,12 @@ These are defects of 0.1.0, fixed here.
 * The DTLS 1.2 server took an unprotected fatal alert after the handshake, during the hold after its last flight, and
   ended the association: anyone who could send from the client's address could close it. Unprotected alerts are now
   dropped once the peer's Finished has verified.
+* The TLS 1.2 server (`tls12_server::Server`, and `tls::Server` when it serves TLS 1.2) answered application data that
+  arrived after its own `close_notify` with a fatal `unexpected_message` and returned an error, although the client may
+  well have sent it before it saw the `close_notify`. Such data is now dropped and the close completes cleanly.
+* A renewed TLS 1.2 session ticket (`Resumption12::renew_tickets`, off by default) was stamped with the time of the
+  renewal, so a client that resumed often enough kept one main secret resumable for ever. A renewed ticket now keeps the
+  creation time of its session, and `Resumption12::max_age_secs` counts from the full handshake.
 
 ### Breaking changes
 

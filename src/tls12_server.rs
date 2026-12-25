@@ -985,14 +985,8 @@ impl ServerHandshake {
             let Some(r) = self.resumption.as_deref() else {
                 return fail(Alert::InternalError, "no resumption state");
             };
-            let body = dec(r.issue(
-                &mut *self.rng,
-                &found.master,
-                found.suite,
-                ems,
-                found.server_name.as_deref(),
-                found.max_fragment,
-            ))?;
+            // The same main secret, so the same creation time: the age limit bounds the session, not the ticket.
+            let body = dec(r.renew(&mut *self.rng, found))?;
             out.push(self.record_msg(NEW_SESSION_TICKET, &body)?);
         }
         let prf = params.prf;
@@ -1945,6 +1939,8 @@ pub struct Server {
     output: Vec<u8>,
     events: VecDeque<Event>,
     dead: bool,
+    /// We sent `close_notify` on an established connection: application data still arriving is dropped.
+    closing: bool,
 }
 
 impl core::fmt::Debug for Server {
@@ -1971,6 +1967,7 @@ impl Server {
             output: Vec::new(),
             events: VecDeque::new(),
             dead: false,
+            closing: false,
         })
     }
 
@@ -2079,7 +2076,8 @@ impl Server {
     }
 
     /// Closes: queues a `close_notify` and forgets the keys; the client's `close_notify` then yields
-    /// [`Event::Closed`].
+    /// [`Event::Closed`]. Application data the client sent before it saw ours is dropped until then: it is not
+    /// delivered and it is not an error (RFC 5246 section 7.2.1).
     ///
     /// # Errors
     ///
@@ -2088,7 +2086,10 @@ impl Server {
         if self.dead {
             return Err(Error::Invalid("connection is closed"));
         }
+        // Only an established connection has data in flight; before that, data stays an unexpected message.
+        let established = self.hs.accepts_application_data();
         let outs = self.hs.close()?;
+        self.closing = established;
         self.apply(outs)
     }
 
@@ -2142,6 +2143,12 @@ impl Server {
                 self.apply(outs)
             }
             ContentType::ApplicationData => {
+                if self.closing {
+                    // We closed first and need not wait for the answer (RFC 5246 section 7.2.1), so the client may
+                    // still have been sending: the record was authenticated, and it is ignored. A fatal alert here
+                    // would follow our close_notify and turn a clean close into an error.
+                    return Ok(());
+                }
                 if !self.hs.accepts_application_data() {
                     return Err(Error::Alert(Alert::UnexpectedMessage));
                 }
