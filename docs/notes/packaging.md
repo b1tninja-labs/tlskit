@@ -1,5 +1,10 @@
 # Packaging (branch `mvp`, 2026-12-05)
 
+**Release state (2026-12-25).** This note is the record of the preparation, dated as each part says. Since then the four
+packages were published at 0.1.0 (2026-12-05), 0.1.1 (2026-12-19) and 0.2.0 (2026-12-21, from commit 40b7396, with
+`x509kit` and `pemkit` 0.1.1; no `v0.2.0` tag in the repository). `main` is 0.3.0, not yet released. Statements below that
+nothing is published, or about what must happen before 0.2.0, describe the time they were written.
+
 Nothing is published and nothing here publishes: `publish = false` is untouched in `[workspace.package]` (and so in
 every member), the name is not cleared (`ROADMAP.md` D1), `cargo publish` was run only as `--dry-run` and refused. This
 note records what each package would contain, what has to change before a release and in which order. Owner request,
