@@ -11,7 +11,7 @@
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::cell::{Cell, OnceCell};
+use core::cell::{OnceCell, RefCell};
 
 use crate::error::{Alert, Error, Result};
 use crate::mlkem::{self, DecapsulationKey, EncapsulationKey, ParameterSet};
@@ -242,10 +242,13 @@ const fn illegal() -> Error {
 /// configured with several ML-KEM groups sends a share for some of them only, and the others are needed only if a
 /// `HelloRetryRequest` selects them. No randomness is drawn later: the seed is the caller's, taken at construction. The
 /// cells make this type `Send` and not `Sync`, as the engines that hold it already are.
+///
+/// The seed is on the heap, filled in place from the caller's slice: this type is returned and boxed by value, and a
+/// move of it copies the pointer, not the seed, so no frame it passes through is left holding `d` and `z`.
 pub(crate) struct KemClient {
     group: KemGroup,
-    /// `d` then `z` (FIPS 203 Algorithm 16); all zero once the key pair exists.
-    seed: Cell<[u8; SEED_LEN]>,
+    /// `d` then `z` (FIPS 203 Algorithm 16), on the heap; all zero once the key pair exists.
+    seed: RefCell<Box<[[u8; 32]; 2]>>,
     /// The encapsulation key and the decapsulation key, once generated.
     pair: OnceCell<(Vec<u8>, DecapsulationKey)>,
     classical: Option<Box<Ephemeral>>,
@@ -260,31 +263,28 @@ impl KemClient {
         }
         let c = group.classical_secret_len();
         let classical = classical_key(group, &secret[..c])?;
-        let mut seed = [0u8; SEED_LEN];
-        seed.copy_from_slice(&secret[c..]);
-        let this = Self {
+        // Zeros are allocated and the seed is copied into the allocation: it never exists as a local of this frame.
+        let mut seed = Box::new([[0u8; 32]; 2]);
+        let (d, z) = secret[c..].split_at(SEED_LEN / 2);
+        seed[0].copy_from_slice(d);
+        seed[1].copy_from_slice(z);
+        Ok(Self {
             group,
-            seed: Cell::new(seed),
+            seed: RefCell::new(seed),
             pair: OnceCell::new(),
             classical,
-        };
-        ct::zeroize(&mut seed);
-        Ok(this)
+        })
     }
 
-    /// The key pair, generated from the seed the first time. The seed and the copies of `d` and `z` are wiped.
+    /// The key pair, generated from the seed the first time. `d` and `z` are read where they lie, on the heap, and
+    /// wiped there once the pair exists: this crate makes no copy of them.
     fn pair(&self) -> &(Vec<u8>, DecapsulationKey) {
         self.pair.get_or_init(|| {
-            let mut seed = self.seed.replace([0u8; SEED_LEN]);
-            let mut d = [0u8; 32];
-            let mut z = [0u8; 32];
-            d.copy_from_slice(&seed[..32]);
-            z.copy_from_slice(&seed[32..]);
-            ct::zeroize(&mut seed);
+            // No borrow of the seed outlives this closure or `drop`, so this cannot be a second one.
+            let mut seed = self.seed.borrow_mut();
             count_key_generation();
-            let (ek, dk) = mlkem::generate_from_seed(self.group.params(), &d, &z);
-            ct::zeroize(&mut d);
-            ct::zeroize(&mut z);
+            let (ek, dk) = mlkem::generate_from_seed(self.group.params(), &seed[0], &seed[1]);
+            wipe_seed(&mut seed);
             (ek.as_bytes().to_vec(), dk)
         })
     }
@@ -316,7 +316,14 @@ impl KemClient {
 impl Drop for KemClient {
     fn drop(&mut self) {
         // The decapsulation key wipes itself (`mlkem::DecapsulationKey`).
-        ct::zeroize(self.seed.get_mut());
+        wipe_seed(self.seed.get_mut());
+    }
+}
+
+/// Overwrites `d` and `z` in place.
+fn wipe_seed(seed: &mut [[u8; 32]; 2]) {
+    for half in seed.iter_mut() {
+        ct::zeroize(half);
     }
 }
 
@@ -406,6 +413,7 @@ mod tests {
         CipherSuite, Client, ClientInputs, Config, ExtraSecrets, NamedGroup, Server, ServerConfig,
         ServerInputs,
     };
+    use alloc::boxed::Box;
 
     std::thread_local! {
         /// ML-KEM key generations done by client halves on this thread (each test runs on its own thread).
@@ -441,6 +449,25 @@ mod tests {
             .collect()
     }
 
+    /// The seed stays where it was written when the half is moved: `tls13::ExtraSecrets::into_ephemerals` takes the
+    /// half by value out of `new` and boxes it, and an inline seed would be copied by each of those moves, leaving
+    /// `d` and `z` in the frames it passed through, which no `Drop` wipes.
+    #[test]
+    fn moving_a_client_half_does_not_copy_its_seed() {
+        for group in GROUPS {
+            let s = secret(group, 5);
+            let client = KemClient::new(group, &s).unwrap();
+            let at = client.seed.borrow().as_ptr();
+            let boxed = Box::new(client);
+            assert_eq!(boxed.seed.borrow().as_ptr(), at, "{group:?}");
+            assert_eq!(
+                boxed.seed.borrow().concat(),
+                s[group.classical_secret_len()..],
+                "{group:?}"
+            );
+        }
+    }
+
     #[test]
     fn a_client_half_generates_its_key_pair_on_first_use_and_only_once() {
         for group in GROUPS {
@@ -449,7 +476,7 @@ mod tests {
             let client = KemClient::new(group, &s).unwrap();
             assert_eq!(key_generations(), before, "{group:?}: none at construction");
             assert_eq!(
-                client.seed.get()[..],
+                client.seed.borrow().concat(),
                 s[group.classical_secret_len()..],
                 "{group:?}: the seed is kept until it is needed"
             );
@@ -458,7 +485,7 @@ mod tests {
             let share = client.public();
             assert_eq!(key_generations(), before + 1, "{group:?}: on first use");
             assert_eq!(
-                client.seed.get(),
+                client.seed.borrow().concat(),
                 [0u8; SEED_LEN],
                 "{group:?}: the seed is wiped once the key pair exists"
             );

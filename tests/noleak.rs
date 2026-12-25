@@ -1516,6 +1516,10 @@ fn fn_body<'a>(src: &'a str, name: &str) -> &'a str {
 /// a decapsulation key. The behaviour (no key generation at construction, one on first use, none for a group whose
 /// share is never sent, the seed zero afterwards) is shown by the unit tests named below, which a test in `tests/`
 /// cannot reach; this test checks the structure and that they are still there.
+///
+/// The seed is held on the heap and written there in place. The half is returned by value and then boxed
+/// (`tls13::ExtraSecrets::into_ephemerals`), and a moved-from value runs no `Drop`: an inline seed would be left,
+/// unwiped, in every frame the half passed through. So no array of seed octets may be a field or a local here.
 #[test]
 fn the_ml_kem_client_half_keeps_a_wiping_seed_until_first_use() {
     assert!(has_wiping_drop("tls13_kem.rs", "KemClient"), "KemClient");
@@ -1527,19 +1531,36 @@ fn the_ml_kem_client_half_keeps_a_wiping_seed_until_first_use() {
     let client = &src[src.find("impl KemClient").expect("impl KemClient")..];
     let new = fn_body(client, "new");
     assert!(!new.contains("generate_from_seed") && !new.contains("pair("));
-    assert!(new.contains("ct::zeroize(&mut seed)"), "the stack copy");
+    let decl = &src[src.find("struct KemClient").expect("struct KemClient")..];
+    let decl = &decl[..decl.find("\n}").expect("the end of struct KemClient")];
+    assert!(
+        decl.contains("seed: RefCell<Box<[[u8; 32]; 2]>>,"),
+        "the seed is on the heap, so a move of the half copies a pointer"
+    );
+    assert!(
+        new.contains("Box::new([[0u8; 32]; 2])") && !new.contains("zeroize"),
+        "the seed is written into the allocation: `new` has no copy of its own to wipe"
+    );
     let pair = fn_body(client, "pair");
     assert!(pair.contains("get_or_init("), "at most once");
-    assert!(pair.contains("self.seed.replace([0u8; SEED_LEN])"));
-    for wiped in ["seed", "d", "z"] {
-        assert!(
-            pair.contains(&format!("ct::zeroize(&mut {wiped})")),
-            "{wiped} is wiped"
-        );
-    }
+    assert!(
+        pair.contains("generate_from_seed(self.group.params(), &seed[0], &seed[1])"),
+        "d and z are read in place"
+    );
+    assert!(pair.contains("wipe_seed(&mut seed)"), "wiped in place");
+    // The only array of zeros either body names is the one `new` allocates.
+    assert_eq!(new.matches("[0u8;").count(), 1, "no stack copy in new");
+    assert_eq!(pair.matches("[0u8;").count(), 0, "no stack copy in pair");
+    let wipe = fn_body(&src, "wipe_seed");
+    assert!(wipe.contains("ct::zeroize("), "wipe_seed wipes");
+    let drop = &src[src
+        .find("impl Drop for KemClient")
+        .expect("Drop for KemClient")..];
+    assert!(fn_body(drop, "drop").contains("wipe_seed(self.seed.get_mut())"));
     for name in [
         "a_client_half_generates_its_key_pair_on_first_use_and_only_once",
         "a_client_half_that_agrees_first_gives_the_same_secret",
+        "moving_a_client_half_does_not_copy_its_seed",
         "a_handshake_generates_ml_kem_key_pairs_only_for_the_shares_it_sends",
     ] {
         assert!(all.contains(&format!("fn {name}(")), "{name}");

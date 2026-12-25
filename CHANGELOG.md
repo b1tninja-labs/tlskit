@@ -34,8 +34,9 @@ These are defects of 0.1.0, fixed here.
   dropped once the peer's Finished has verified.
 * `tls13::Secret` had a derived `==` that stopped at the first octet that differed. It now compares through `ct::eq`
   (the trait impls are the same: `PartialEq` and `Eq`). No engine used the derived comparison.
-* The client half of an ML-KEM group left copies of its seed (`d`, `z`) on the stack. They are wiped, and the stored
-  seed is wiped when the key pair is made and when the half is dropped.
+* The client half of an ML-KEM group left copies of its seed (`d`, `z`) on the stack. It now makes none: the seed is
+  written to the heap, read there, and wiped there when the key pair is made and when the half is dropped. What key
+  generation itself leaves on the stack is `cryptokit`'s and is not changed here.
 
 ### Breaking changes
 
