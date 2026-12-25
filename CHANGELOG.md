@@ -153,7 +153,7 @@ New public fields on structs that are not `non_exhaustive` (a struct literal tha
 | `tlskit` | `tls10::Offered` | `alpn` |
 | `tlskit` | `tls12::Config` | `alpn`, `request_certificate_status` |
 | `tlskit` | `tls12::Offered` | `alpn`, `status_request` |
-| `tlskit` | `tls12_server::Credential` | `ocsp_response` |
+| `tlskit` | `tls12_server::Credential` | `ocsp_response`, `sct_list` |
 | `tlskit` | `tls12_server::ServerConfig` | `require_server_name` |
 | `tlskit` | `tls13::Config` | `client_certificate_types`, `server_certificate_types`, `signature_algorithms_cert` |
 | `tlskit` | `tls13::ExtraSecrets` | `kem_secrets` |
@@ -161,9 +161,11 @@ New public fields on structs that are not `non_exhaustive` (a struct literal tha
 | `tlskit` | `tls13_server::CredentialInfo` | `issuers` |
 | `tlskit` | `tls13_server::CredentialRequest` | `certificate_authorities` |
 | `tlskit` | `tls13_server::ServerConfig` | `client_certificate_types`, `unrecognized_name` |
-| `tlskit` | `tls13_server::ServerCredential` | `issuers` |
-| `tlskit-cli` | `common::ClientSettings` | `cnsa2`, `external_psk`, `ocsp` |
-| `tlskit-cli` | `trust::AuthRecord` | `ocsp` |
+| `tlskit` | `tls13_server::ServerCredential` | `issuers`, `sct_list` |
+| `tlskit-cli` | `common::ClientSettings` | `cnsa2`, `external_psk`, `ocsp`, `sct` |
+| `tlskit-cli` | `observe::Observation` | `detail` |
+| `tlskit-cli` | `show::Connection` | `detail` |
+| `tlskit-cli` | `trust::AuthRecord` | `ocsp`, `staples` |
 
 New variants of enums that are not `non_exhaustive` (an exhaustive `match` needs new arms):
 
@@ -173,6 +175,8 @@ New variants of enums that are not `non_exhaustive` (an exhaustive `match` needs
 | `tlskit` | `dtls13_assoc::Delivery` | `Ignored`, `Stateless` |
 | `tlskit` | `sigverify::PublicKeyMaterial` | `MlDsa` |
 | `tlskit` | `tls::ConfigError` | `ExternalPsk` |
+| `tlskit-cli` | `json::Json` | `Int` |
+| `tlskit-cli` | `show::Field` | `Detail` |
 | `tlskit` | `tls::Event`, `tls12::Event`, `tls13_client::Event` | `CertificateStatus` |
 | `tlskit` | `tls13::ClientExtension` | `CertificateAuthorities`, `ClientCertificateType`, `ServerCertificateType`, `SignatureAlgorithmsCert`, `StatusRequest` |
 | `tlskit` | `tls13_server::ServerExtension` | `SupportedGroups` |
@@ -180,6 +184,103 @@ New variants of enums that are not `non_exhaustive` (an exhaustive `match` needs
 | `tlskit-pki` | `key::PrivateKey` | `MlDsa`, `P521`, `RsaPss` |
 | `tlskit-pki` | `spki::PublicKey` | `MlDsa`, `RsaPss` |
 
+Also: the trait `tlskit_cli::connect::View` has two new required methods, `external_psk` and `handshake_detail`.
+
+**MD5 and SHA-1 are out of the TLS 1.2 server's handshake signatures** (RFC 9155; no signature of a public item changes,
+the behaviour does). A caller's `tls12_server::Signer` that lists `rsa_pkcs1_sha1` (0x0201), `ecdsa_sha1` (0x0203) or an MD5
+pair is never asked for one, and a ClientHello without `signature_algorithms` no longer gets an ECDHE suite from such a
+signer: it ends with `handshake_failure` (as it always did with the signers of `tlskit::signer`, which list no such pair).
+MD5 and SHA-1 pairs in `ClientAuthConfig::signature_algorithms` are left out of a TLS 1.2 `CertificateRequest`, a
+`CertificateVerify` that carries one is `illegal_parameter` before the `Authenticator` is asked, and
+`tls12_server::ServerHandshake::new` refuses a list that holds nothing else. There is no switch to bring them back.
+
+### Added
+
+* `tlskit cert HOST:PORT` looks at a server without a trust decision: one handshake, no application data, then the chain
+  (subject, issuer, validity, key, serial, names, the SHA-256 fingerprints of each certificate and of its public key, the
+  `--pin` texts) with the version, suite, group and signature scheme, and a first line that says nothing was trusted. The
+  handshake signature is still verified against the leaf key, and a failure is exit 1. `cert FILE` is unchanged; the form of
+  the argument decides, and `--file` forces a file. In the library, `tlskit_cli::inspect::cert_spec` and `run_cert` moved to
+  `tlskit_cli::cert::spec` and `run`.
+* `--show FIELD[,FIELD]` on `tlskit connect` and `tlskit cert` prints only those values on stdout, one per line, without
+  labels: `fingerprint`, `spki-fingerprint`, `pin`, `spki-pin`, `subject`, `issuer`, `serial`, `not-before`, `not-after`,
+  `expiry` (days left), `sans`, `key`, `version`, `suite`, `group`, `sigalg`, `alpn`, `chain-length`, `address`.
+  `--cert-index N` picks the certificate; `--save-chain PATH` writes the presented chain as PEM (`-` for stdout on `cert`).
+  `connect --show` decides trust first and exchanges no data.
+* `tlskit connect` and `tlskit cert HOST:PORT` print the **handshake detail**: the server's extensions by name and code
+  point (ServerHello, EncryptedExtensions, HelloRetryRequest), the key share group, the server's `supported_groups`, a
+  request for a client certificate (schemes, TLS 1.2 certificate types, the names of the acceptable CAs), whether the chain
+  is in issuing order and whether a root was sent (by name only: no certificate signature is checked), and the facts of the
+  session tickets (how many, lifetime, early data limit) without the tickets. The stapled **OCSP response is shown as
+  octets and is not decoded or verified**: no first-party OCSP decoder exists yet, and the report says so. **Signed
+  certificate timestamps are decoded and not verified** (log id, timestamp, signature algorithm), from the TLS extension and
+  from the certificate. No record size limit is negotiated: the tool does not offer the extension. `--json` carries all of
+  it (`detail` and `tickets`), and `--show` gains `server-extensions`, `ocsp-staple`, `scts`, `sct-count`,
+  `client-cert-requested`, `client-cert-sigalgs`, `client-cert-types`, `server-groups`, `tickets`, `ticket-lifetime`,
+  `early-data-limit`, `hello-retry`, `record-size-limit`, `chain-order` and `root-sent`. `cert FILE` shows the chain order
+  and the embedded timestamps of a file.
+* `tlskit cert HOST:PORT` asks the server for the staple and the timestamps by default (`--no-ocsp`, `--no-sct`), and waits up
+  to `--ticket-wait MS` (250) for the tickets of a TLS 1.3 server. `tlskit connect` gains `--sct` beside `--ocsp`.
+* `tlskit::tls::Client` reports the server's handshake messages as received, read-only: `server_hello_extensions`,
+  `encrypted_extensions`, `hello_retry_request_extensions`, `certificate_entry_extensions`, `certificate_request_info`
+  (`auth::CertificateRequestInfo`), `ticket_info` and `tickets_received` (`resume::TicketInfo`, which holds no ticket). The
+  engines have the same accessors (`tls13::Handshake`, `tls12::Handshake`, `tls10::Client::server_hello_extensions`).
+* `tlskit::tls::Config::with_signed_certificate_timestamps` offers `signed_certificate_timestamp` (RFC 6962), off unless
+  called; the crate hands the answer to the caller and parses none of it. The test-peer servers can send a list
+  (`with_signed_certificate_timestamps` on `tls13_server::ServerCredential` and `tls12_server::Credential`).
+* `tlskit_pki::facts`: the subject and issuer names of a certificate as octets, a DER name as text, and the SCT list a
+  certificate embeds. Display only; nothing is verified.
+* `tlskit expiry TARGET...` (and `--targets-file PATH`) says when the certificates of several servers expire, as a table or
+  `--json` lines, with `--within DURATION` (default `30d`) and `--concurrency N`. Exit 6 when a certificate has expired,
+  expires within the window or is not valid yet; exit 7 when a target could not be checked.
+* `tlskit diff TARGET TARGET...` compares what two or more servers present (version, suite, group, signature scheme, ALPN,
+  OCSP stapling, and the chain certificate by certificate) and shows the fields that differ, each value with the targets that
+  presented it (`--all` for every field, `--chain-only` for the certificates alone, `--json`). `--all-addresses` compares
+  every address of one name, IPv4 and IPv6, which finds the node that serves another certificate. `--against FILE` compares
+  with a saved observation (the output of `tlskit cert HOST:PORT --json`) or a saved chain (PEM, DER, `cert FILE --json`).
+  Exit 8 when a field differs, 7 when none does but a target could not be observed, 1 when the saved file is not one. Each
+  target is observed with one handshake and nothing is trusted. New in the library: `tlskit_cli::diff`, `tlskit_cli::saved`
+  (a bounded reader of the JSON the tool writes) and `out::exit::DIFFERENT`.
+* The command-line features work together. `tlskit diff` takes `--starttls` and `--proxy` (every target alike;
+  `--all-addresses` refuses `--proxy`) and makes the offer of `cert HOST:PORT`: the stapled OCSP response and the signed
+  certificate timestamps are asked for unless `--no-ocsp` or `--no-sct`, so an observation `cert --json` saved is a fair
+  baseline for `diff --against` (before, a stapling server differed from its own saved observation in `ocsp`). The result
+  line of every command now starts with the same five members, `event`, `outcome`, `exit_code`, `error`, `alert`: `probe`,
+  `inspect`, `listen`, `dtls listen`, the four lists and the usage error of the parser gained `alert`, and `inspect` says
+  `usage`, not `error`, for exit 2. `--sni` has one help text. `docs/cli.md` opens with the common tasks, and a test parses
+  every example of the reference and of `help` with the real parser. New in the library: `observe::looking`,
+  `observe::looking_flags`, `common::Failure::of_code`.
+* `tlskit cert HOST:PORT --save PATH` writes the observation for `tlskit diff --against PATH` (no shell redirect; a file
+  in UTF-16, as a redirect in Windows PowerShell 5.1 writes it, is refused by name). `tlskit probe` prints its table on
+  stdout. `tlskit expiry` prints a `NOT TRUSTED` line on stderr, names the target and the line of `--targets-file` in a
+  usage error, skips a byte order mark, and has no `--ocsp` and no `--sct`. `cert FILE --json` ends with a result line.
+  `--proxy-auth-file`: every command warns before it connects that the credentials go out in the clear, and the `pre_tls`
+  event of the proxy says whether they did (`opened`, `auth`, `credentials_sent`), also when the proxy refuses. Through
+  `--proxy`, `EHLO` says `[127.0.0.1]` and not the local address; an address in `--starttls-name` is sent as a literal;
+  LDAP lengths are read in every long form up to four octets; an IMAP server with more than 64 capabilities is no longer
+  refused. An IP literal of the family `--ipv4`/`--ipv6` excludes is exit 2 before any connection in `expiry` and `diff`
+  too. New in the library: `pretls::Plan`, `pretls::warn`, `reach::Reach::from_plan` and the field `Reach::warnings`,
+  `reach::address_json_or_null`, `starttls::helo_name`, `proxy::read_credentials`, `diff::run_with`.
+* `--address IP[:PORT]`, `--ipv4` and `--ipv6` on every command that connects (`connect`, `cert`, `expiry`, `probe`,
+  `dtls connect`): connect to that address, or only to that family, while the name stays for SNI and the report. The report
+  and the JSON (`address`, `port`, `address_source`) say which address was used. A name's addresses are now tried in turn
+  (at most 8) instead of the first only.
+* `--starttls PROTOCOL` on `tlskit connect`, `cert`, `expiry` and `probe` upgrades a cleartext connection before the
+  handshake: `smtp`, `lmtp`, `imap`, `pop3`, `ftp`, `ldap`, `xmpp`, `xmpp-server`, `postgres`, `mysql`, `nntp`, `sieve`. A
+  server that does not offer TLS is refused (exit 1, `starttls_refused`); cleartext behind the go-ahead (the STARTTLS
+  injection) ends the run; the greeting and the capabilities are in the report and in a `pre_tls` JSON event, marked
+  untrusted. `--starttls-name` sets the name inside the exchange.
+* `--proxy URL` on the same commands tunnels through `http://` (CONNECT), `socks5://` or `socks5h://`, with
+  `--proxy-auth-file` (one line `USER:PASSWORD`; Basic, or SOCKS5 username/password; never from the command line) and
+  `--proxy-header`. A proxy that refuses is exit 4, `proxy_refused`. A tunnel and an upgrade compose. In the library:
+  `tlskit_cli::pretls`, `tlskit_cli::starttls`, `tlskit_cli::proxy`, and the field `tlskit_cli::reach::Reach::notes`.
+* `tlskit suites`, `tlskit groups`, `tlskit sigalgs` and `tlskit versions` list what the build supports, with the IANA code
+  point, the protocol versions, whether the default offer includes it and why not (`legacy`, `post-quantum`, `opt-in`,
+  `library`), as a table or `--json`. The lists are asked of the library, and a test offers every 16-bit value to the engines.
+  It found `TLS_RSA_WITH_AES_128_GCM_SHA256` and `TLS_RSA_WITH_AES_256_GCM_SHA384` named as "not implemented" in the tool's
+  table; they are implemented behind the library's RSA key transport flag, and are now listed as such.
+* `tlskit-cli` escapes the bidirectional formatting characters and the C1 controls in JSON strings (losslessly, as
+  `\u202e`) and in every certificate line of the reports, so a name in a certificate cannot reorder or drive a terminal.
 Also: the trait `tlskit_cli::connect::View` has a new required method, `external_psk`.
 * `tls13::ServerHandshake::client_certificates()` is empty until the client's Finished verified (it used to return the
   chain from the Certificate message on), and `client_certificates()`, `client_authenticated()` and
@@ -212,17 +313,6 @@ Behaviour of `tls13::Client` and `tls13::Handshake` (the hardening of the TLS 1.
   is queued. A caller that reads the output only through those calls sees the same octets, once per run of requests.
 * After `Client::close`, `Client::abort_with_alert` and locally detected errors end the connection without writing an
   alert and without `Event::AlertSent`.
-
-**MD5 and SHA-1 are out of the TLS 1.2 server's handshake signatures** (RFC 9155; no signature of a public item changes,
-the behaviour does). A caller's `tls12_server::Signer` that lists `rsa_pkcs1_sha1` (0x0201), `ecdsa_sha1` (0x0203) or an MD5
-pair is never asked for one, and a ClientHello without `signature_algorithms` no longer gets an ECDHE suite from such a
-signer: it ends with `handshake_failure` (as it always did with the signers of `tlskit::signer`, which list no such pair).
-MD5 and SHA-1 pairs in `ClientAuthConfig::signature_algorithms` are left out of a TLS 1.2 `CertificateRequest`, a
-`CertificateVerify` that carries one is `illegal_parameter` before the `Authenticator` is asked, and
-`tls12_server::ServerHandshake::new` refuses a list that holds nothing else. There is no switch to bring them back.
-
-### Added
-
 * `dtls13_assoc`: `AssociationTable::remove`, `UNSENT_LIMIT`, and `Peer::is_stateless` and `Peer::holds_partial_hello`
   (both with a default, so an existing `Peer` implementation still compiles and is kept by the table as before).
 * `dtls13::Dtls13Receiver` keeps keys for the `dtls13::MAX_RECEIVE_EPOCHS` (four) newest epochs only: `install_epoch`
@@ -278,6 +368,13 @@ MD5 and SHA-1 pairs in `ClientAuthConfig::signature_algorithms` are left out of 
   `NameSelector` through `ServerCredential::issuers`; and `supported_groups` in a TLS 1.3 server's EncryptedExtensions
   (`ServerExtension::SupportedGroups`, off by default) with `server_supported_groups` on the clients. Both are opt-in, so
   existing configurations send the same octets.
+* `tlskit roots PATH... [--system-roots]` lists the trust anchors a source holds and checks that every entry is a
+  certificate: a PEM bundle, one DER certificate, or a directory of such files; `--system-roots` reads the documented bundle
+  or directory of Linux (the Debian locations), FreeBSD, OpenBSD and NetBSD, or what `SSL_CERT_FILE` and `SSL_CERT_DIR` name,
+  and says which. Loading fails closed with a reason code (`roots_missing`, `roots_unreadable`, `roots_empty`,
+  `roots_not_a_certificate`, `roots_too_large`, `roots_unavailable`, `roots_no_system_source`). **It validates nothing.**
+  `connect --roots PATH` and `connect --system-roots` exist only to be refused (exit 2, no connection): validating a chain
+  waits for the owner's decision D26 about depending on `certpath`. `docs/notes/cli-trust-roots.md`.
 * `tls13_server::PostHandshakeAuthOutcome` (`Pending`, `Authenticated`, `Declined`, non-exhaustive) and
   `ServerHandshake::post_handshake_auth_outcome(context)`: how one post-handshake CertificateRequest was answered.
 * `tls13::Handshake::peer_record_size_limit`: the `record_size_limit` (RFC 8449) the server answered, checked. `tls13::Client`

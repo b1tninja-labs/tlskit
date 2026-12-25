@@ -499,6 +499,15 @@ impl Handshake {
         let ticket = dec(Ticket12::decode(body, r.now_ms))?;
         r.ticket_seen = true;
         r.pending_ticket = ticket;
+        // `ticket_lifetime_hint` and the length of `ticket<0..2^16-1>` (RFC 5077 section 3.3), already decoded above.
+        let mut facts = Reader::new(body);
+        let lifetime_secs = dec(facts.u32())?;
+        let ticket_len = dec(facts.vec16())?.remaining();
+        self.ticket_seen = Some(crate::resume::TicketInfo {
+            lifetime_secs,
+            max_early_data_size: None,
+            ticket_len,
+        });
         self.refresh_expected_finished()
     }
 

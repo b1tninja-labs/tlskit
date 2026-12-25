@@ -12,12 +12,25 @@ tlskit dtls connect lab:4444 --insecure --send ping
 tlskit probe lab:4433                                       # versions, suites, groups, signature schemes accepted
 tlskit inspect capture.hex                                  # decode a captured record stream (nothing is decrypted)
 tlskit cert chain.pem                                       # display-only summary, fingerprints, the --pin text
+tlskit cert example.org:443                                 # the chain a server presents: observed, NOT trusted
+tlskit cert example.org:443 --show expiry,spki-pin          # bare values for a script, one per line
+tlskit cert example.org:443 --show chain-order,sct-count    # is the chain in order (by name), how many SCTs
+tlskit expiry a.example:443 b.example:443 --within 14d      # exit 6 when a certificate is expiring, 7 when unchecked
+tlskit diff www.example:443 --all-addresses                 # every address of the name compared: exit 8 when they differ
+tlskit diff --against saved.json www.example:443            # against a saved `cert HOST:PORT --json`
+tlskit diff mx1.example:25 mx2.example:25 --starttls smtp   # --starttls and --proxy work on cert, expiry, diff, probe, connect
+tlskit connect example.org:443 --pin ... --address 192.0.2.7   # that address, the name stays for SNI
+tlskit cert mail.example.org:25 --starttls smtp             # also imap, pop3, ftp, ldap, xmpp, postgres, mysql, nntp, sieve
+tlskit cert example.org:443 --proxy socks5h://127.0.0.1:9050   # or http://proxy:3128 with --proxy-auth-file
+tlskit suites                                               # also groups, sigalgs, versions: what the build supports
 tlskit help connect                                         # the help of one command
 ```
 
 **Trust.** There is no trust store yet: a server is refused unless it matches `--pin sha256:<hex>` or
 `--pin spki-sha256:<hex>`, or `--insecure` is given (always with a warning). The handshake signature is verified under the
-leaf key in every mode. Names, validity and revocation are never checked.
+leaf key in every mode. Names, validity and revocation are never checked. `tlskit roots PATH...` and
+`tlskit roots --system-roots` list the trust anchors of a bundle, a directory or the system and check that every entry is a
+certificate; they validate nothing, and `connect --roots` is refused until chain validation is built (`docs/cli.md`).
 
 **Secrets.** No key or password is ever taken from the command line: `--key` names a PEM **file** (unencrypted), and there
 is no password flag; `--keylog` and `--session-file` write secrets to the file you name (mode 0600 where the platform has
@@ -27,7 +40,8 @@ modes).
 NULL hash parameters needs `--allow-missing-digest-null`.
 
 **Exit codes.** 0 ok, 1 handshake or peer failure, 2 usage, 3 trust failure, 4 I/O error or timeout, 5 the peer ended
-the transport without `close_notify`.
+the transport without `close_notify`; `expiry` adds 6 (a certificate has expired or is expiring) and 7 (a target could not
+be checked).
 
 The reference with every flag and example is `docs/cli.md` in the repository.
 

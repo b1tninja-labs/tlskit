@@ -11,6 +11,8 @@ pub enum Json {
     Bool(bool),
     /// An unsigned integer.
     UInt(u64),
+    /// A signed integer (days left can be negative).
+    Int(i64),
     /// A string (always valid UTF-8 in Rust; escaped on output).
     Str(String),
     /// An array.
@@ -58,6 +60,9 @@ impl Json {
             Self::UInt(n) => {
                 let _ = write!(out, "{n}");
             }
+            Self::Int(n) => {
+                let _ = write!(out, "{n}");
+            }
             Self::Str(s) => escape_into(s, out),
             Self::Arr(a) => {
                 out.push('[');
@@ -85,9 +90,19 @@ impl Json {
     }
 }
 
-/// Writes `s` as a JSON string literal: `"` and `\` escaped, every control character below U+0020 and U+007F as
-/// `\u00XX` (with the short forms `\n`, `\r`, `\t`, `\b`, `\f`), and U+2028 and U+2029 escaped so the line stays one
-/// line for every reader.
+/// The line and paragraph separators and the bidirectional formatting characters (U+061C, U+200E, U+200F, U+202A to
+/// U+202E, U+2066 to U+2069): all of them are in the Basic Multilingual Plane, so `\uXXXX` writes each losslessly.
+const fn is_format_control(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x2028 | 0x2029 | 0x061c | 0x200e | 0x200f | 0x202a..=0x202e | 0x2066..=0x2069
+    )
+}
+
+/// Writes `s` as a JSON string literal: `"` and `\` escaped, every control character (below U+0020, U+007F and U+0080
+/// to U+009F) as `\u00XX` (with the short forms `\n`, `\r`, `\t`, `\b`, `\f`), and the separators and bidirectional
+/// formatting characters of [`is_format_control`] escaped too: the line stays one line for every reader, and a name
+/// from a certificate cannot reorder what a terminal shows of it. The escapes are lossless: a parser gives the text back.
 fn escape_into(s: &str, out: &mut String) {
     out.push('"');
     for c in s.chars() {
@@ -99,7 +114,7 @@ fn escape_into(s: &str, out: &mut String) {
             '\t' => out.push_str("\\t"),
             '\u{8}' => out.push_str("\\b"),
             '\u{c}' => out.push_str("\\f"),
-            c if (c as u32) < 0x20 || c as u32 == 0x7f || c == '\u{2028}' || c == '\u{2029}' => {
+            c if c.is_control() || is_format_control(c) => {
                 let _ = write!(out, "\\u{:04x}", c as u32);
             }
             c => out.push(c),

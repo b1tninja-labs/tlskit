@@ -622,6 +622,303 @@ on it before the handshake completes, and a server that prefers another group th
 again: 4.3 table 1 (the earlier steps' reading stands: `supported_groups` is allowed in EncryptedExtensions and `certificate_authorities` in ClientHello and
 CertificateRequest). `docs/notes/tls13-optional-extensions.md`.
 
+## The command line's observation, `--show`, `expiry`, reach flags and local lists (branch `cli-foundation`, 2026-12-25; `docs/notes/cli.md`)
+
+Through `rfc_read`, `rfc_grep`, `rfc_info`, `iana_lookup` and `iana_search`. This change adds no wire format: the handshakes are
+the library's. What was read is what the new output states.
+
+* RFC 7468 (PROPOSED STANDARD, current) section 5.1 ¶1 and ¶4 (certificates are encoded with the `CERTIFICATE` label; a
+  generator MUST generate that label) and section 2 ¶9 (a file MAY contain several textual encodings, "for example, when a
+  file contains several certificates"; whether they are ordered depends on the context): the file `--save-chain` writes, one
+  block per certificate in the order the server presented them. The encoder is `pemkit`'s.
+* RFC 8996 (`rfc_info`: BEST CURRENT PRACTICE, current, BCP 195, "Deprecating TLS 1.0 and TLS 1.1"): the note of the `legacy`
+  class in `tlskit suites` and `tlskit versions`. The MUST NOT wording is the one the tool already carried (`docs/notes/legacy-tls.md`).
+* RFC 10024 (`rfc_info`: PROPOSED STANDARD, current, 2026-08; its abstract names X25519MLKEM768, SecP256r1MLKEM768 and
+  SecP384r1MLKEM1024 as hybrid key agreement for TLS 1.3): the note of the hybrid groups in `tlskit groups`.
+* IANA "TLS Supported Groups" (file updated 2026-11-05), read with `iana_lookup tls-parameters`: 4588 (0x11EC) is
+  `X25519MLKEM768`, reference RFC 10024; 513 (0x0201) is `MLKEM768`, reference `RFC-ietf-tls-mlkem-10` (so still not an RFC: the
+  note says "a work in progress").
+* IANA "TLS SignatureScheme" (same file): 0x0905 is `mldsa65`, reference `RFC-ietf-tls-mldsa-06` (not an RFC either); 0x0201 is
+  `rsa_pkcs1_sha1`.
+* IANA "TLS Cipher Suites" (same file), read with `iana_search`: 0x00,0x9C `TLS_RSA_WITH_AES_128_GCM_SHA256` and 0x00,0x9D
+  `TLS_RSA_WITH_AES_256_GCM_SHA384` (references RFC 5288 and RFC 10015, recommended "D"); 0xC0,0x23
+  `TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256` (RFC 5289); 0xC0,0x14 `TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA` (RFC 8422). These are spot
+  checks of the names `tlskit suites` prints, which are the tool's existing table (`tlskit-cli/src/names.rs`, sourced in the
+  section "Private keys and certificate keys for P-521 and RSASSA-PSS, and code point names" above).
+
+**Not read, and why it is not needed:** the values `tlskit versions` prints for the version field are taken from the tool's own
+`names::version_field` (the code looks the value up by name; no number was typed for this change). The escaping of bidirectional
+formatting characters lists code points from memory of the Unicode Bidirectional Algorithm (U+061C, U+200E, U+200F, U+202A to
+U+202E, U+2066 to U+2069); it was **not** read through a tool (`unicode_search` refuses until the owner accepts the
+publisher's terms for the Unicode files, `PRIMARYSOURCE_UNICODE_ACCEPT_TERMS`), so the list is **unverified** against UAX #9. It
+only widens what is escaped: a character missing from it is printed as before this change.
+
+## The command line's `--starttls` and `--proxy` (branch `cli-starttls-proxy`, 2026-12-25; `docs/notes/cli-starttls-proxy.md`)
+
+Through `rfc_read`, `rfc_grep`, `rfc_search`, `rfc_info`, `itu_read` and `itu_grep` of `primarysource`, and, for the two
+database protocols, which are not in `primarysource`, the publishers' own pages read first-hand (marked below). Every
+command, reply code, layout and constant in `tlskit-cli/src/starttls.rs` and `tlskit-cli/src/proxy.rs` is from these readings.
+
+**The injection, and what is discarded**
+
+* RFC 7457 (INFORMATIONAL, current) section 2.2 ¶1: the STARTTLS command injection (CVE-2011-0411), an input buffer that kept
+  what was pipelined with the upgrade command; resolved by requiring the buffer to be empty before TLS is negotiated. The
+  client-side mirror image is what `Wire::nothing_pending` refuses.
+* RFC 9051 section 6.2.1 ¶3 to ¶5: the two behaviours a server may choose for data behind the STARTTLS command (interpret it
+  as the start of the handshake, which then fails, or throw it away); ¶3: the handshake begins immediately after the CRLF of
+  the tagged OK, and the client MUST NOT issue further commands until then; ¶7: the client MUST discard cached capabilities.
+* RFC 3207 section 4.2 ¶1 (the client MUST discard any knowledge obtained from the server before the handshake, such as the
+  list of extensions); RFC 2595 section 4 ¶7 (the same for POP3); RFC 4642 section 2.2.2 ¶9 (SHOULD discard, MUST NOT rely on);
+  RFC 5804 section 2.2 ¶5; RFC 8143 section 4 ¶1 (the NNTP statement of the injection, for servers). Hence `"trusted":false`
+  and the wording of the report.
+
+**SMTP and LMTP**
+
+* RFC 3207 (PROPOSED STANDARD, current, updated by RFC 7817) section 2 (the EHLO keyword is `STARTTLS`, without parameters;
+  the verb is `STARTTLS`) and section 4 ¶1 to ¶5 and ¶13 (no parameters; replies 220, 501, 454; after 220 the client MUST start
+  the negotiation before any other command).
+* RFC 5321 section 4.1.1.1 ¶7 to ¶12 (`ehlo`, `ehlo-ok-rsp`: the first 250 line is the domain and greeting, the keywords
+  follow), section 4.2 ¶5 to ¶8 (`Greeting`, `Reply-line`: a hyphen after the code on every line but the last; `Reply-code`),
+  ¶11 (a client decides by the code, not the text), section 4.5.3.1.5 (a reply line is at most 512 octets), section 4.1.2 ¶18 and
+  section 4.1.3 ¶3 and ¶4 (`address-literal`: `[` IPv4 `]`, `[IPv6:` address `]`, the default EHLO argument). Read again
+  for the review of 2026-12-25: section 4.1.1.1 ¶1 (the argument is the client's domain name, and a client without a
+  meaningful one SHOULD send an address literal) and ¶7 (`ehlo = "EHLO" SP ( Domain / address-literal ) CRLF`: a bare
+  address is neither, so an address given with `--starttls-name` is written as the literal), section 4.1.3 ¶1 to ¶4.
+* RFC 2033 section 4.1 ¶1 and ¶2: LMTP replaces `EHLO` by `LHLO`, with the same semantics.
+
+**IMAP, POP3, NNTP, ManageSieve, FTP**
+
+* RFC 9051 section 6.2.1 ¶1 (results OK, NO, BAD), section 7.1.4 ¶3 (PREAUTH prevents STARTTLS; a client that requires TLS MUST
+  close), section 9 ¶5 (`greeting`, `response-data`, `response-tagged`, `resp-cond-auth`, `resp-cond-bye`, `resp-cond-state`,
+  `resp-text` with a bracketed `resp-text-code`, `capability-data`), and the examples of ¶9 and section 8 ¶2 (a greeting that
+  carries `[CAPABILITY ...]`).
+* RFC 2595 section 4 ¶1 to ¶8 (the command is `STLS`, the capability is `STLS`, the handshake begins after the CRLF of `+OK`).
+  RFC 2449 section 3 ¶5 (`greeting`, `single-line`, `capa-resp`, 512 octets a line) and section 5 ¶8 and ¶12 to ¶13 (`CAPA`: `-ERR`
+  when not implemented; one capability a line; tags are case-insensitive; a line with a single dot ends the list).
+* RFC 4642 section 2.2.1 (`STARTTLS`; replies 382, 502, 580; MUST NOT be pipelined) and section 2.2.2 ¶6 (the handshake begins
+  with the first octet after the CRLF of the 382). RFC 3977 section 3.1 ¶8 (an initial response line is at most 512 octets),
+  section 5.1.1 ¶2 (greetings 200, 201, 400, 502) and section 5.2.1 (`CAPABILITIES`, reply 101 with a multi-line block).
+* RFC 5804 section 1.7 ¶1, ¶2 and ¶7 (the capabilities come with the greeting; names are case-insensitive; `STARTTLS`),
+  section 2.2 ¶2 (the negotiation begins after the CRLF of the OK) and section 4 ¶38, ¶41, ¶49, ¶50, ¶67 to ¶69 and ¶75
+  (`literal-s2c`, `quoted`, `response-capability`, `single-capability`, `response-ok`, `response-nobye`, `response-starttls`).
+  A literal string in these replies is legal and is refused by the tool rather than read.
+* RFC 4217 section 4.1 ¶1 (`AUTH` with the parameter `TLS`) and section 4.2 ¶2 (`234` is the reply to an `AUTH TLS` that will be
+  honoured); section 6 ¶1 (`FEAT` is for servers that support it, so it is not asked). RFC 959 section 4.2 (the paragraphs the
+  tool numbers §2¶388 to ¶392: a multi-line reply starts with the code and a hyphen and ends with a line that starts with the
+  same code and a space; lines between may be free text) and the reply list (120, 220, 421).
+
+**LDAP**
+
+* RFC 4511 section 4.14.1 ¶1 (the requestName is `1.3.6.1.4.1.1466.20037`, the requestValue is absent), ¶4 (`protocolError`
+  when the server does not support TLS), section 4.14.2 ¶2 and ¶3 (success, then TLS; otherwise an appropriate result code,
+  for example `unavailable`), section 4.12 ¶4 and ¶6 (`ExtendedRequest ::= [APPLICATION 23] SEQUENCE { requestName [0] LDAPOID,
+  ... }`, `ExtendedResponse ::= [APPLICATION 24] SEQUENCE { COMPONENTS OF LDAPResult, responseName [10] ..., responseValue
+  [11] ... }`), section 4.1.1 ¶2 to ¶4 (`LDAPMessage`, `MessageID`), section 4.1.9 ¶2 (`LDAPResult`: `resultCode` ENUMERATED with
+  success 0, operationsError 1, protocolError 2, unavailable 52; `matchedDN`; `diagnosticMessage`), section 4.4 ¶2 (an
+  unsolicited notification has messageID zero), section 5.1 ¶2 and ¶3 (definite lengths only; OCTET STRING primitive only),
+  Appendix B ¶2 (`IMPLICIT TAGS`), section 4.1.2 (`LDAPOID` and `LDAPString` are OCTET STRINGs). RFC 4513 section 3.1.1 (when the
+  request may be sent).
+* Rec. ITU-T X.690 (02/2021) clause 8.1.2.2 (the identifier octet: class in bits 8 and 7, universal 00, application 01,
+  context-specific 10; bit 6 constructed; the tag number in bits 5 to 1) and clause 8.1.3.5 (the long form of the length).
+  Clause 8.1.3.5 read in full for the review of 2026-12-25 (`itu_read X.690§8.1.3.5`; cite: Rec. ITU-T X.690 (02/2021)
+  §8.1.3.5): the initial octet has bit 8 set and the number of subsequent octets in bits 7 to 1, the value `ff` is not
+  used, the subsequent octets are an unsigned integer with the first the most significant, and NOTE 2 leaves it to the
+  sender whether to use more length octets than the minimum. RFC 4511 section 5.1 ¶2 excludes only the indefinite form.
+  So the reader takes one to four subsequent octets (`81` to `84`), minimal or not, and refuses `80` and `ff`; that it
+  stops at four is the tool's bound (a message is at most 4096 octets), not the Recommendation's.
+  Rec. ITU-T X.680 (02/2021) clause 8.6 table 1 (universal tags: 2 integer, 4 octet string, 10 enumerated, 16 sequence) and
+  clause 20.7. From these the octets `30` (SEQUENCE), `02` (INTEGER), `0a` (ENUMERATED), `04` (OCTET STRING), `77`
+  ([APPLICATION 23], constructed), `78` ([APPLICATION 24], constructed) and `80` ([0], primitive, implicit) are derived; the
+  request is 31 fixed octets and is written out in `starttls.rs`, with no encoder and no dependency.
+
+**XMPP**
+
+* RFC 6120 (PROPOSED STANDARD, current) section 4.7.1 ¶3 and ¶5 (the initial stream header for `jabber:client` and for
+  `jabber:server`; `to`, `version='1.0'`, the stream namespace `http://etherx.jabber.org/streams`), section 4.8.5 ¶4 (an
+  implementation MAY accept only the prefix `stream`: the tool sends it and expects it), section 5.4.1 ¶5 to ¶7 (the features
+  MUST advertise `<starttls/>` in `urn:ietf:params:xml:ns:xmpp-tls` when TLS is supported; `<required/>`), section 5.4.2.1 to
+  5.4.2.3 (the command, `<failure/>`, `<proceed/>`, and that the negotiation begins immediately after the closing `>` of
+  `<proceed/>`). No `from` is sent. Section 4.7.1 ¶2 covers the client-to-server header only: a client that considers its
+  identity private is advised not to include `from` before the stream is protected. For a server-to-server header ¶4 says
+  that `from` is one of the initiating server's FQDNs and MUST be included after the stream is protected, and its example
+  (¶5) shows the attribute; nothing there advises against it before. Leaving it out of the `jabber:server` header is
+  therefore **the tool's own choice, not the specification's**: the tool is not a server and has no identity of its own to
+  state (`docs/notes/cli-starttls-proxy.md`, "For the owner").
+
+**PostgreSQL and MySQL: not in `primarysource`, read first-hand from the publisher's pages (through WebFetch, 2026-12-25)**
+
+* PostgreSQL documentation, "Message Flow", subsection "SSL Session Encryption"
+  (`https://www.postgresql.org/docs/current/protocol-flow.html`): the frontend sends an SSLRequest instead of a
+  StartupMessage; the server answers with a single byte `S` or `N`; the frontend should be prepared for an ErrorMessage and
+  should not display it, the server not being authenticated (CVE-2024-10977); if more bytes are available after the `S` it
+  is likely a buffer-stuffing attack (CVE-2021-23222), and a frontend should read exactly one byte before handing the socket
+  to TLS or treat extra bytes as a protocol violation. "Message Formats", entry SSLRequest
+  (`https://www.postgresql.org/docs/current/protocol-message-formats.html`): `Int32(8)`, then `Int32(80877103)`, the code
+  having 1234 in the upper sixteen bits and 5679 in the lower. "Message Data Types"
+  (`https://www.postgresql.org/docs/current/protocol-message-types.html`): `Intn(i)` is an n-bit integer in network byte
+  order, most significant byte first. **Unverified:** no PostgreSQL server was available; the evidence is the fake of
+  `tlskit-cli/tests/pretls.rs`, which is built from the same reading.
+* MySQL source documentation (`https://dev.mysql.com/doc/dev/mysql-server/latest/`, the pages `page_protocol_basic_packets`,
+  `page_protocol_basic_dt_integers`, `page_protocol_connection_phase`, `..._packets_protocol_handshake_v10`,
+  `..._packets_protocol_ssl_request` and `group__group__cs__capabilities__flags`): a packet is a three-octet payload length, a
+  sequence number that starts at 0 and counts up, and the payload; fixed-length integers are least significant octet first;
+  the connection starts with the server's handshake packet, or an ERR packet; `HandshakeV10` is `int<1>` 10, a NUL-terminated
+  server version, `int<4>` thread id, 8 octets, a filler, `int<2>` lower capability flags, `int<1>` character set, `int<2>`
+  status, `int<2>` upper capability flags; `SSLRequest` (with `CLIENT_PROTOCOL_41`) is `int<4>` client flags, `int<4>` maximum
+  packet size, `int<1>` character set and 23 octets of zero, and the `CLIENT_SSL` flag must be set in it; `CLIENT_SSL` is
+  2048, `CLIENT_PROTOCOL_41` is 512; the order is handshake packet, SSLRequest, the TLS exchange, HandshakeResponse.
+  `page_protocol_basic_err_packet`: the header of an ERR packet is `0xFF` (the tool says "an error packet" and shows
+  nothing of it). **Unverified:** that a server accepts an SSLRequest whose client flags are exactly
+  `CLIENT_SSL | CLIENT_PROTOCOL_41` and whose maximum packet size is 2^24 (the pages give the layout, not what a server
+  requires of the values); no MySQL server was available.
+
+**The proxies**
+
+* RFC 9110 (INTERNET STANDARD, current) section 9.3.6 ¶2 and ¶3 (the request target is host and port, the port always sent),
+  ¶7 (any 2xx switches to tunnel mode immediately after the header section; anything else means no tunnel), ¶10 (the
+  example with `Proxy-Authorization: basic aGVsbG86d29ybGQ=`, used as a test vector), ¶12 (a client MUST ignore
+  `Content-Length` and `Transfer-Encoding` in a successful response to CONNECT); section 11.7.2 ¶2 (`Proxy-Authorization =
+  credentials`); section 5.6.2 ¶2 (`token`, `tchar`, the check on `--proxy-header`); section 5.5 ¶2 (`field-value`).
+* RFC 9112 (INTERNET STANDARD, current) section 3.2.3 ¶2 to ¶4 (`authority-form`, and the example with its `Host` field),
+  section 3.2 ¶5 (a client MUST send `Host`), section 4 ¶2, ¶5 and ¶9 (`status-line`, `status-code = 3DIGIT`, the space after
+  the code even without a reason phrase, which a lenient reader need not insist on), section 2.3 ¶3 (`HTTP-version`).
+* RFC 7617 (PROPOSED STANDARD, current) section 2 ¶16 to ¶20 (user-id, one colon, password, Base64), ¶22 (no control
+  characters), ¶23 (a user-id cannot contain a colon; text after the first colon is the password), ¶26 (the example
+  `Authorization: Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ==` for "Aladdin" and "open sesame", used as a test vector).
+* RFC 4648 section 4 ¶4 to ¶11 and table 1 (the alphabet, the padding).
+* RFC 1928 (PROPOSED STANDARD, current) section 3 ¶3 to ¶10 (the method selection message and its answer; methods `00` none,
+  `02` username/password, `ff` none acceptable, after which the client MUST close; the conventional port 1080), section 4 ¶3
+  to ¶5 (the request: version 5, command CONNECT `01`, a reserved octet, the address type, the address, the port in network
+  order), section 5 (types `01` IPv4, `03` a name with a one-octet length, `04` IPv6), section 6 ¶2 to ¶5 (the reply and its
+  codes 0 to 8) and ¶20 (after a success the client may pass data).
+* RFC 1929 (PROPOSED STANDARD, current) section 2 ¶2 to ¶5 (version `01`, the two one-octet lengths, 1 to 255 octets each;
+  the two-octet answer; any status but `00` is a failure).
+* Read again for the review of 2026-12-25: RFC 1928 section 3 ¶6 to ¶11 (the server selects one of the methods offered,
+  and only then do client and server enter the sub-negotiation of that method: with METHOD `00` there is none, so the user
+  and the password are not sent, and the report's `auth` and `credentials_sent` say what was selected, not what was
+  configured); RFC 9110 section 15.2 ¶2 and ¶3 (a 1xx response ends with its header section, and a client MUST be able to
+  parse one or more of them before the final response: the tool takes up to four, then the final one).
+
+**Not from a specification:** the scheme names `socks5://` (the client resolves the name) and `socks5h://` (the proxy does)
+are the convention of other tools; no document read here defines them. The bounds the tool sets (4096 octets a line, 128
+lines, 65536 octets an exchange, 200 characters shown, four interim answers, four length octets of an LDAP element, 4096
+octets of a credentials file) are its own. So is the `EHLO` argument through a proxy, the fixed literal `[127.0.0.1]`:
+RFC 5321 asks for the client's name or address, and the tool declines to give the address a proxy is hiding (a
+syntactically valid literal that names nobody; a server may judge it as it judges any `EHLO` argument).
+
+## The handshake detail of the command line (branch `cli-handshake-detail`, 2026-12-25; `docs/notes/cli-handshake-detail.md`)
+
+Through `rfc_read`, `rfc_grep`, `rfc_info`, `rfc_errata`, `iana_lookup`, `iana_search` and `itu_read`. The note has the table of
+what was read and what was not; the facts the code rests on:
+
+* RFC 6962 (EXPERIMENTAL, 2013-06, **obsolete**, superseded by RFC 9162; `rfc_info`) section 3.2 (the structure of a
+  `SignedCertificateTimestamp`: `Version` with `v1(0)`, a 32 octet `LogID`, a `uint64` timestamp in milliseconds since the
+  epoch, `CtExtensions<0..2^16-1>`, a `digitally-signed` element), section 3.3 (`opaque SerializedSCT<1..2^16-1>` in
+  `sct_list<1..2^16-1>`; a client skips SCTs of a version it does not know; the X.509v3 extension 1.3.6.1.4.1.11129.2.4.2
+  holds the list as an OCTET STRING) and section 3.3.1 (the ClientHello extension `signed_certificate_timestamp` has empty
+  `extension_data`; a server sends SCTs only to a client that sent it). Its one verified erratum (eid 3686) is on section 4.2
+  and does not touch these. RFC 6962 is used although obsolete because its extension and its certificate extension are the ones
+  deployed; RFC 9162 was **not read** beyond its status, and its `transparency_info` extension is not offered. SCT signature
+  verification (sections 3.1 and 3.4, not read) is not built.
+* RFC 9846 section 4.5.1.1 (in TLS 1.3 the OCSP response and the SCTs travel in extensions of the CertificateEntry; in TLS 1.2
+  and below an SCT list is a ServerHello extension), section 4.3 paragraphs 5 to 10 with table 1 (which lists only Recommended
+  extensions, so `signed_certificate_timestamp` is not in it), section 4.5.1 paragraphs 7 and 8 (the order of the certificate
+  list and the omitted trust anchor) and section 4.7.1 paragraphs 8, 9 and 11 (`ticket_lifetime`, `max_early_data_size`).
+* RFC 5246 (obsolete; the TLS 1.2 wire text) section 4.7 (`DigitallySigned`: a `SignatureAndHashAlgorithm` and
+  `opaque signature<0..2^16-1>`) and section 7.4.1.4.1 (the `HashAlgorithm` values `none(0)` to `sha512(6)` and the
+  `SignatureAlgorithm` values `anonymous(0)`, `rsa(1)`, `dsa(2)`, `ecdsa(3)`), by which an SCT's algorithm is named; section
+  7.4.2 paragraph 9 by search only. RFC 5077 section 3.3 by search only (`uint32 ticket_lifetime_hint`).
+* RFC 5280 section 7.1 paragraphs 1 to 7: distinguished names are compared after string preparation, so the octet comparison of
+  `tlskit_pki::facts::names` is stricter than a validator's, and the reports say "by name only".
+* IANA "TLS ExtensionType Values" (file updated 2026-11-30): value 18 `signed_certificate_timestamp` (TLS 1.3: CH, CR, CT; not
+  Recommended; RFC 6962) and value 28 `record_size_limit` (CH, EE; RFC 8449). Value 44 `cookie` (TLS 1.3: CH, HRR;
+  Recommended; RFC 9846) and value 51 `key_share` (CH, SH, HRR; Recommended; RFC 9846, RFC errata 5483), the two the
+  report of a `HelloRetryRequest` reads (`detail.rs`), through `iana_lookup tls-extensiontype-values 44` and `51`
+  (2026-12-25; cite: IANA, "TLS ExtensionType Values", value 44 and value 51, file updated 2026-11-30). IANA "TLS ClientCertificateType Identifiers":
+  `rsa_sign(1)`, `dss_sign(2)`, `rsa_fixed_dh(3)`, `dss_fixed_dh(4)`, `rsa_ephemeral_dh_RESERVED(5)`,
+  `dss_ephemeral_dh_RESERVED(6)`, `fortezza_dms_RESERVED(20)`, `ecdsa_sign(64)`, `rsa_fixed_ecdh(65)`, `ecdsa_fixed_ecdh(66)`,
+  `gost_sign256(67)`, `gost_sign512(68)`.
+* Rec. ITU-T X.690 (02/2021) clauses 8.1.2.2 to 8.1.2.5 (the identifier octet), 8.1.3.4 and 8.1.3.5 (the short and the long
+  length form), 10.1 (DER: the definite form in the fewest octets) and 10.2 (no constructed string encodings), and Rec. ITU-T
+  X.680 (02/2021) clause 23.2 (OCTET STRING is universal 4): the one header `tlskit_pki::facts::octet_string_contents` reads.
+
+**Not read, and so not built:** RFC 6960 (an OCSP response is shown as octets and marked not decoded) and RFC 8449
+(`record_size_limit` is not offered). **Unverified:** no third-party peer was involved; the SCT lists and the stapled response
+of the tests are octets built in the tests from the structure definitions above.
+
+## `tlskit diff` and the reader of a saved observation (branch `cli-diff`, 2026-12-25; `docs/notes/cli-diff.md`)
+
+Through `rfc_read` and `rfc_errata`. This change adds no wire format and no handshake: every live side of a comparison is the
+observation of the section above. What was read is the grammar of the one format the new reader takes, JSON, because the
+saved file of `diff --against` is the JSON the tool itself writes.
+
+* RFC 8259 (INTERNET STANDARD, current, 2017-12; STD 90 per verified erratum 5210) section 2 (a JSON text is `ws value ws`;
+  the six structural characters; `ws` is space, horizontal tab, line feed and carriage return), section 3 (the three literal
+  names, which MUST be lowercase), section 4 (objects; the names within an object SHOULD be unique, and ¶4: when they are not,
+  the behaviour of software that receives the object is unpredictable), section 6 (`number = [ minus ] int [ frac ] [ exp ]`,
+  `int = zero / ( digit1-9 *DIGIT )`), section 7 (strings: the characters that MUST be escaped, the two-character escapes
+  `\" \\ \/ \b \f \n \r \t`, `\uXXXX` with four hex digits of either case, and a character beyond the Basic Multilingual
+  Plane as the 12-character sequence of its UTF-16 surrogate pair), section 8.1 (UTF-8; a parser MAY ignore a byte order mark),
+  section 8.2 (an unpaired surrogate such as `\uDEAD` is allowed by the ABNF and the behaviour of software that receives one
+  is unpredictable) and section 9 (a parser MUST accept all conforming texts and MAY set limits on the size of texts, the depth
+  of nesting, the range and precision of numbers and the length and character contents of strings).
+* The errata of RFC 8259 (`rfc_errata`, verified ones): 5318 (section 7, the solidus in the `unescaped` rule: editorial, the
+  reader takes `/` both escaped and unescaped), 7383 (section 3, capitalisation of hex in the ABNF), 7600 (section 6, the
+  sentence on leading zeros: they are not allowed in the integer component beyond the units digit, which is what the ABNF says
+  and what the reader does), 7603 (section 1, "code points" for "characters") and 5210 (the STD number).
+
+**Where the reader is narrower than the grammar, under the limits section 9 allows:** a number with a fraction or an exponent,
+or one that does not fit 64 bits, is refused (the saved format has whole numbers only); half a surrogate pair is refused; an
+object that names a member twice is refused (section 4 only says SHOULD; a baseline that could be read two ways is not one);
+nesting is followed 32 deep, 100,000 values and 4 MiB at most. So `tlskit_cli::saved::parse_values` is **not** a general JSON
+parser in the sense of section 9 ¶1 and is not offered as one: it reads what `tlskit_cli::json` writes.
+
+**Not read, and why it is not needed:** the PEM and DER forms of a saved chain go through the existing `certs::certificates_from_bytes`
+(RFC 7468, read for the section above) and `tlskit_pki::summary`. The field names of the comparison are the tool's own. No code
+point, message layout or section number of TLS was needed or written for this change.
+
+## Trust anchors for the command line (branch `cli-trust-roots`, 2026-12-25; `docs/notes/cli-trust-roots.md`)
+
+Through `rfc_read`, `rfc_info`, `truststore_docs`, `truststore_search`, `truststore_outline` and `truststore_read`. The
+`truststore` collection of `primarysource` pins each document at a commit; the commit is given once per document.
+
+* RFC 7468 (PROPOSED STANDARD, current) section 5.1 ¶1 (a certificate is the `CERTIFICATE` label over a DER
+  `Certificate`) and ¶4 (a parser SHOULD NOT treat `X509 CERTIFICATE` as equivalent: the loader accepts `CERTIFICATE` only),
+  section 5.2 ¶1 (tools emit explanatory text before the BEGIN and after the END line of a certificate: ignored outside the
+  blocks) and section 5.3 (the `.crt` and `.cer` extensions; the loader decides by content, not by extension).
+* Debian `update-ca-certificates(8)` (`truststore:update-ca-certificates`, ca-certificates 20250419, commit `da52958c6cdd`),
+  DESCRIPTION (the individual certificates are stored at `/etc/ssl/certs`; `ca-certificates.crt` is a single file of
+  concatenated certificates) and FILES (`/etc/ssl/certs/ca-certificates.crt`): the two Linux locations of `--system-roots`.
+* FreeBSD `certctl(8)` (`truststore:freebsd-certctl`, release/15.2.0, commit `188a89823921`), ENVIRONMENT: `BUNDLE` defaults
+  to `/etc/ssl/cert.pem` and `TRUSTDESTDIR` to `/etc/ssl/certs` (with empty `DESTDIR` and `DISTBASE`).
+* OpenBSD `X509_STORE_load_locations(3)` (`truststore:openbsd-X509_STORE_load_locations`, master-2026-12-12, commit
+  `0e4e76f4286b`), FILES: `/etc/ssl/cert.pem` is the default PEM file and `/etc/ssl/certs/` the default directory.
+* NetBSD `certctl(8)` (`truststore:netbsd-certctl`, trunk-2026-12-12, commit `80bd16a1b449`), FILES: `/etc/openssl/certs` is
+  the default directory of hashed certificates and `/etc/openssl/certs/ca-certificates.crt` the default single-file bundle.
+* OpenSSL `openssl-env(7)` and `SSL_CTX_load_verify_locations(3)` (`truststore:openssl-env`,
+  `truststore:SSL_CTX_load_verify_locations`, openssl-4.1.1, commit `e6d19b7ea820`), DESCRIPTION of each: `SSL_CERT_DIR` and
+  `SSL_CERT_FILE` specify the default directory or file of CA certificates and override the built-in locations;
+  `SSL_CERT_DIR` can hold several directories separated by colons (semicolons on Windows); both are called
+  security-sensitive. These are OpenSSL's variables, honoured here as a convention; where this tool differs from OpenSSL
+  is written in the note.
+* p11-kit `trust(1)` (`truststore:trust`, 0.26.6, commit `f9813f90a517`), "Extract Compat": where `trust extract-compat`
+  writes its bundles is "distribution or site specific". No document in the collection names the Fedora or Red Hat bundle
+  path, so none is in the tool: **not covered, by lack of a source**.
+* RFC 9525 (`rfc_info`: PROPOSED STANDARD, current, 2023-11, obsoletes RFC 6125) section 6.1.1 ¶5 and ¶8, section 6.2 ¶3,
+  section 6.3 ¶2 to ¶7 and section 6.4 ¶1, and RFC 5280 section 6.1 ¶1 to ¶4: read for the design of the validating half,
+  which is **not built** (the `[open]` rows of `ROADMAP.md` M11); nothing in the code depends on them yet.
+
+Not read, and therefore not built: the Windows certificate stores and the macOS Security framework (`ROADMAP.md` D25; the
+`truststore` collection has `OSSL_STORE-winstore` and the `SecTrust*` pages, unread for this change). Unverified: that the
+Debian locations hold on other Linux distributions (they did on the one Arch Linux system where the command was run by
+hand).
+
+## The integration of the command-line branches (branch `cli-features`, 2026-12-25; `docs/notes/cli.md`)
+
+It read no specification and wrote no protocol fact: no command, reply code, layout, code point or section number was
+added or changed by it. It joins what
+the four sections above built (`diff` takes the steps of `--starttls` and `--proxy` unchanged; `diff` makes the offer of
+`cert HOST:PORT`, whose two extensions are cited under the handshake detail) and makes names and result lines agree.
 DTLS 1.3 server before the cookie verifies (branch `audit-w1-a`, 2026-12-25; audit findings dtls13-stateless-hello-scratch-poison, dtls13-server-start-errors-kill-engine,
 dtls13-assoc-table-state-exhaustion): RFC 9147 (PROPOSED STANDARD, 2022-04, current, updated by RFC 9853) section 5.1 in full (RFC 9147 lines 991-1135; paragraph 2 the two
 attacks, state allocation and amplification, paragraph 3 the stateless cookie as the counter to both, paragraph 15 an invalid cookie MUST end the handshake with

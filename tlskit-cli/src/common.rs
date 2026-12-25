@@ -21,7 +21,7 @@ pub fn client_flags() -> Vec<Flag> {
         Flag {
             name: "sni",
             value: Some("NAME"),
-            help: "server name to send and to show (default: HOST, not sent for an IP literal)",
+            help: "server name to send (default: HOST, not sent for an IP literal)",
         },
         Flag {
             name: "alpn",
@@ -32,6 +32,11 @@ pub fn client_flags() -> Vec<Flag> {
             name: "ocsp",
             value: None,
             help: "ask the server to staple an OCSP response (status_request, RFC 6066 section 8); its size is shown and it is NOT validated (the tool parses no OCSP response)",
+        },
+        Flag {
+            name: "sct",
+            value: None,
+            help: "ask the server for Signed Certificate Timestamps in the handshake (signed_certificate_timestamp, RFC 6962 section 3.3.1); they are decoded and shown and NOT verified (the tool knows no log)",
         },
         Flag {
             name: "min-version",
@@ -109,6 +114,16 @@ pub fn trust_flags() -> Vec<Flag> {
             name: "insecure",
             value: None,
             help: "accept ANY chain (lab use only; warns loudly and shows the fingerprints)",
+        },
+        Flag {
+            name: "roots",
+            value: Some("PATH"),
+            help: "NOT AVAILABLE YET, refused with exit 2 before any connection: chain validation to the certificates of PATH waits for the owner's decision D26 (ROADMAP.md). `tlskit roots PATH` reads and checks the same source today",
+        },
+        Flag {
+            name: "system-roots",
+            value: None,
+            help: "NOT AVAILABLE YET, refused with exit 2 before any connection, as --roots; `tlskit roots --system-roots` shows what would be read",
         },
     ]
 }
@@ -209,8 +224,12 @@ pub fn cnsa2_excludes(args: &Args, excluded: &[&str]) -> Result<(), String> {
 ///
 /// No port, a port that is not 1 to 65535, an empty host, an unbracketed IPv6 address, or brackets around something
 /// that is not an IPv6 address.
-pub fn split_host_port(s: &str) -> Result<(String, u16), String> {
-    let (host, port) = s
+pub fn split_host_port(text: &str) -> Result<(String, u16), String> {
+    // The text is echoed in the messages below. It may come from a file (`expiry --targets-file`), so it is made safe
+    // for a terminal first.
+    let shown = crate::names::safe_text(text);
+    let s = shown.as_str();
+    let (host, port) = text
         .rsplit_once(':')
         .ok_or_else(|| format!("`{s}` is not HOST:PORT"))?;
     let host = if let Some(inner) = host.strip_prefix('[') {
@@ -233,7 +252,7 @@ pub fn split_host_port(s: &str) -> Result<(String, u16), String> {
     }
     let port: u16 = port
         .parse()
-        .map_err(|_| format!("`{port}` is not a port number"))?;
+        .map_err(|_| format!("`{}` is not a port number", crate::names::safe_text(port)))?;
     if port == 0 {
         return Err("port 0 is not connectable".to_owned());
     }
@@ -323,6 +342,10 @@ pub fn version_range(args: &Args) -> Result<(ProtocolVersion, ProtocolVersion), 
 ///
 /// Both flags given, or a bad pin.
 pub fn trust_mode(args: &Args) -> Result<Trust, String> {
+    // A trust flag that cannot be honoured is never dropped: with a pin beside it the pin alone would otherwise decide.
+    if args.value("roots").is_some() || args.flag("system-roots") {
+        return Err(crate::roots::CONNECT_NOT_BUILT.to_owned());
+    }
     match (args.value("pin"), args.flag("insecure")) {
         (Some(_), true) => Err("--pin and --insecure exclude each other".to_owned()),
         (None, true) => Ok(Trust::Insecure),
@@ -465,6 +488,8 @@ pub struct ClientSettings {
     pub fallback_scsv: bool,
     /// `--ocsp`: send `status_request` (RFC 6066 section 8).
     pub ocsp: bool,
+    /// `--sct`: send `signed_certificate_timestamp` (RFC 6962 section 3.3.1).
+    pub sct: bool,
     /// `--cnsa2`: the preset of [`tlskit::tls::Config::cnsa2`]; the version, suite, group and scheme settings above are
     /// then not used.
     pub cnsa2: bool,
@@ -526,8 +551,23 @@ impl ClientSettings {
             legacy_floor: legacy_floor(args)?,
             fallback_scsv: args.flag("fallback-scsv"),
             ocsp: args.flag("ocsp"),
+            sct: args.flag("sct"),
             cnsa2: args.flag("cnsa2"),
         })
+    }
+
+    /// Whether the hello really carries `signed_certificate_timestamp`: `--sct`, and a ceiling of TLS 1.2 or later
+    /// (the engine for TLS 1.0 and 1.1 builds its own hello, without it).
+    #[must_use]
+    pub fn sct_offered(&self) -> bool {
+        self.sct && (self.cnsa2 || self.ceiling >= ProtocolVersion::Tls12)
+    }
+
+    /// Whether the hello really carries `status_request`: `--ocsp`, and a ceiling of TLS 1.2 or later (the engine for
+    /// TLS 1.0 and 1.1 does not ask for a staple).
+    #[must_use]
+    pub fn ocsp_offered(&self) -> bool {
+        self.ocsp && (self.cnsa2 || self.ceiling >= ProtocolVersion::Tls12)
     }
 
     /// Builds the facade configuration.
@@ -549,6 +589,18 @@ impl ClientSettings {
     }
 
     fn build_config(&self, store: Option<SessionStoreHandle>) -> Result<Config, String> {
+        let config = self.build_config_without_sct(store)?;
+        Ok(if self.sct {
+            config.with_signed_certificate_timestamps()
+        } else {
+            config
+        })
+    }
+
+    fn build_config_without_sct(
+        &self,
+        store: Option<SessionStoreHandle>,
+    ) -> Result<Config, String> {
         if self.cnsa2 {
             let mut p = Config::cnsa2();
             p.server_name = Some(self.server_name.clone());
@@ -625,7 +677,9 @@ pub struct Failure {
     /// The exit code.
     pub code: i32,
     /// A stable machine word: `trust_failure`, `alert_received`, `protocol_error`, `closed_during_handshake`,
-    /// `io_error`, `timeout`, `truncated_close`, `usage`.
+    /// `io_error`, `timeout`, `truncated_close`, `usage`; from an observation also `signature_failed`, and from the
+    /// commands built on one `output_failed` (`--show`, `--save-chain`) and `unreadable_certificate` (`expiry`); from the
+    /// steps before the handshake `starttls_refused` and `proxy_refused` ([`crate::pretls`]).
     pub kind: &'static str,
     /// The message.
     pub message: String,
@@ -651,6 +705,23 @@ impl Failure {
         Self {
             code: exit::IO,
             kind: "io_error",
+            message: message.into(),
+            alert: None,
+        }
+    }
+
+    /// The failure of a command that has only an exit code and a message to give (`listen`, `dtls listen`,
+    /// `inspect`): the outcome is `usage` for exit 2, as in every command, and `error` for every other failure, the
+    /// word those commands have always used.
+    #[must_use]
+    pub fn of_code(code: i32, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            kind: if code == exit::USAGE {
+                "usage"
+            } else {
+                "error"
+            },
             message: message.into(),
             alert: None,
         }
@@ -749,6 +820,14 @@ pub fn chain_json(chain: &[Vec<u8>]) -> Json {
                     ("issuer", Json::opt_str(s.map(|s| s.issuer.clone()))),
                     ("not_before", Json::opt_str(s.map(|s| s.not_before.clone()))),
                     ("not_after", Json::opt_str(s.map(|s| s.not_after.clone()))),
+                    (
+                        "not_before_unix",
+                        s.map_or(Json::Null, |s| Json::Int(s.not_before_unix)),
+                    ),
+                    (
+                        "not_after_unix",
+                        s.map_or(Json::Null, |s| Json::Int(s.not_after_unix)),
+                    ),
                     ("serial", Json::opt_str(s.map(|s| s.serial_hex.clone()))),
                     ("public_key", Json::opt_str(s.map(|s| s.public_key.clone()))),
                     (

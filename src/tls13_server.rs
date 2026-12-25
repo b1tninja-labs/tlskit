@@ -245,6 +245,11 @@ pub struct ServerCredential<S> {
     /// `signer`; the crate parses no ASN.1. A credential may carry a chain, a key or both; `chain` may be empty only
     /// when this is set.
     pub raw_public_key: Option<Vec<u8>>,
+    /// A `SignedCertificateTimestampList` for the leaf (RFC 6962 section 3.3), sent as the `extension_data` of a
+    /// `signed_certificate_timestamp` extension of the leaf's CertificateEntry (RFC 9846 section 4.5.1.1) to a client
+    /// that offered that extension (RFC 6962 section 3.3.1: only to such a client). Never parsed here. `None`, or an
+    /// empty list: nothing is sent.
+    pub sct_list: Option<Vec<u8>>,
 }
 
 impl<S: Signer> ServerCredential<S> {
@@ -259,7 +264,15 @@ impl<S: Signer> ServerCredential<S> {
             issuers: Vec::new(),
             ocsp_response: None,
             raw_public_key: None,
+            sct_list: None,
         }
+    }
+
+    /// Sets [`ServerCredential::sct_list`].
+    #[must_use]
+    pub fn with_signed_certificate_timestamps(mut self, list: Vec<u8>) -> Self {
+        self.sct_list = Some(list);
+        self
     }
 
     /// Sets [`ServerCredential::issuers`].
@@ -1145,6 +1158,8 @@ pub struct ServerHandshake<S: Signer> {
     name_used: bool,
     /// The client asked for an OCSP response.
     status_requested: bool,
+    /// The client sent `signed_certificate_timestamp`.
+    sct_requested: bool,
     /// The certificate type of the server's Certificate, and the one asked of the client (`None`: not negotiated).
     server_cert_type: CertificateType,
     client_cert_type: CertificateType,
@@ -1339,6 +1354,7 @@ impl<S: Signer> ServerHandshake<S> {
             credential_name_used: true,
             name_used: false,
             status_requested: false,
+            sct_requested: false,
             server_cert_type: CertificateType::X509,
             client_cert_type: CertificateType::X509,
             client_type_answer: None,
@@ -2714,6 +2730,8 @@ impl<S: Signer> ServerHandshake<S> {
         self.server_name.clone_from(&h.server_name);
         self.name_used = name_used && self.credential_name_used;
         self.status_requested = h.status_ocsp;
+        // `signed_certificate_timestamp` is IANA ExtensionType 18 (RFC 6962 section 3.3.1).
+        self.sct_requested = h.extensions.iter().any(|(t, _)| *t == 18);
         Ok(())
     }
 
@@ -3174,6 +3192,11 @@ impl<S: Signer> ServerHandshake<S> {
         } else {
             None
         };
+        // RFC 6962 section 3.3.1: SCTs only for a client that sent the extension.
+        let sct = self.credentials[self.chosen]
+            .sct_list
+            .as_deref()
+            .filter(|l| self.sct_requested && !raw && !l.is_empty());
         // RFC 9846 4.5.1: with the raw public key type the list is the one SubjectPublicKeyInfo.
         let credential = &self.credentials[self.chosen];
         let entries: &[Vec<u8>] = if raw {
@@ -3201,6 +3224,13 @@ impl<S: Signer> ServerHandshake<S> {
                                 o.bytes(resp);
                                 Ok(())
                             })
+                        })?;
+                    }
+                    if let (0, Some(list)) = (n, sct) {
+                        w.u16(18);
+                        w.vec16(|s| {
+                            s.bytes(list);
+                            Ok(())
                         })?;
                     }
                     Ok(())

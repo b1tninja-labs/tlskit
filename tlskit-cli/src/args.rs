@@ -22,7 +22,8 @@ pub struct Spec {
     pub name: &'static str,
     /// One line describing it.
     pub summary: &'static str,
-    /// The positional arguments by placeholder name, all required.
+    /// The positional arguments by placeholder name, all required. A last name that ends in `...` (`TARGET...`) takes
+    /// zero or more arguments; the command says how many it needs.
     pub positionals: &'static [&'static str],
     /// The flags.
     pub flags: Vec<Flag>,
@@ -154,12 +155,20 @@ pub fn parse(spec: &Spec, argv: &[String]) -> Result<Parsed, UsageError> {
             out.switches.push(flag.name);
         }
     }
-    if out.positionals.len() != spec.positionals.len() {
+    let open_ended = spec.positionals.last().is_some_and(|p| p.ends_with("..."));
+    let fixed = spec.positionals.len() - usize::from(open_ended);
+    let fits = if open_ended {
+        out.positionals.len() >= fixed
+    } else {
+        out.positionals.len() == fixed
+    };
+    if !fits {
         let want: Vec<String> = spec.positionals.iter().map(|p| format!("<{p}>")).collect();
         return Err(UsageError(format!(
-            "`tlskit {}` takes {} positional argument(s) ({}), got {}",
+            "`tlskit {}` takes {}{} positional argument(s) ({}), got {}",
             spec.name,
-            spec.positionals.len(),
+            if open_ended { "at least " } else { "" },
+            fixed,
             want.join(" "),
             out.positionals.len()
         )));

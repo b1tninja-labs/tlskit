@@ -466,19 +466,10 @@ pub fn run(args: &Args) -> i32 {
         Ok(code) => code,
         Err((code, msg)) => {
             out.error(&msg);
-            out.event(&Json::obj(vec![
-                ("event", Json::str("result")),
-                (
-                    "outcome",
-                    Json::str(if code == exit::USAGE {
-                        "usage"
-                    } else {
-                        "error"
-                    }),
-                ),
-                ("exit_code", Json::UInt(code as u64)),
-                ("error", Json::str(msg)),
-            ]));
+            out.event(&crate::common::result_json(
+                Some(&crate::common::Failure::of_code(code, msg)),
+                Vec::new(),
+            ));
             code
         }
     }

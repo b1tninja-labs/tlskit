@@ -452,9 +452,9 @@ fn probe_command() {
     );
     assert_eq!(r.code, 0, "{}", r.stderr);
     assert!(
-        r.stderr.contains("TLS 1.2") && r.stderr.contains("accepted"),
+        r.stdout.contains("TLS 1.2") && r.stdout.contains("accepted"),
         "{}",
-        r.stderr
+        r.stdout
     );
     // A TLS 1.3 listener limited to one suite.
     let l13 = Listener::p256(&["--min-version", "1.3", "--suites", "TLS_AES_256_GCM_SHA384"]);
@@ -758,8 +758,20 @@ fn cert_command() {
         r.stdout
     );
     let r = run(&["cert", &data("p256.crt.pem"), "--json"], None);
-    let j = parse_json(r.stdout.trim()).unwrap();
-    assert_eq!(j.get("event").and_then(|e| e.str()), Some("cert"));
+    let lines = json_lines(&r.stdout);
+    assert_eq!(
+        lines.len(),
+        2,
+        "the `cert` object, then the result: {}",
+        r.stdout
+    );
+    assert_eq!(lines[0].get("event").and_then(|e| e.str()), Some("cert"));
+    assert_eq!(lines[1].get("event").and_then(|e| e.str()), Some("result"));
+    assert_eq!(lines[1].get("outcome").and_then(|e| e.str()), Some("ok"));
+    assert_eq!(
+        lines[1].get("certificates").and_then(support::J::num),
+        Some(1.0)
+    );
     // Every certificate of a chain file is shown; a file that is no certificate is an error, a missing one an I/O error.
     let chain = format!(
         "{}{}",
@@ -1762,17 +1774,17 @@ fn probe_reports_p521_and_pss_pss_schemes_and_certificate_status() {
         "certificate status (TLS 1.2)",
     ] {
         assert_eq!(
-            r.stderr.matches(h).count(),
+            r.stdout.matches(h).count(),
             1,
             "{h}
 {}",
-            r.stderr
+            r.stdout
         );
     }
     assert!(
-        r.stderr.contains("stapled (61 octets, not validated)"),
+        r.stdout.contains("stapled (61 octets, not validated)"),
         "{}",
-        r.stderr
+        r.stdout
     );
 
     // An id-RSASSA-PSS key pinned to SHA-256 (fixture pss256): only that scheme works, and nothing is stapled.
@@ -1810,4 +1822,100 @@ fn probe_reports_p521_and_pss_pss_schemes_and_certificate_status() {
         assert_eq!(status.1, "rejected (no response stapled)", "{v}");
     }
     std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The JSON of `probe` carries what the JSON of every connecting command carries: `peer`, `address`, `port` and
+/// `address_source` in `connected` and in the result, `connect_ms` and `pre_tls` in `connected`; and `accepted` in
+/// the result is the number of lines whose `outcome` is `accepted`, the stapled responses among them.
+#[test]
+fn probe_json_has_the_address_members_and_counts_what_it_calls_accepted() {
+    let dir = std::env::temp_dir().join(format!("tlskit-cli-probe-json-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("resp.der");
+    std::fs::write(&file, vec![0x30u8; 61]).unwrap();
+    let l = Listener::p256(&["--ocsp-file", file.to_str().unwrap()]);
+    let t = l.target();
+    let r = run(
+        &[
+            "probe",
+            &t,
+            "--json",
+            "--timeout",
+            HANG_SECS,
+            "--concurrency",
+            "4",
+        ],
+        None,
+    );
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let lines = json_lines(&r.stdout);
+    let last = lines.last().unwrap();
+    assert_eq!(last.get("event").and_then(|e| e.str()), Some("result"));
+    let connected = lines
+        .iter()
+        .find(|j| j.get("event").and_then(|e| e.str()) == Some("connected"))
+        .expect("a connected event");
+    for j in [connected, last] {
+        assert_eq!(j.get("peer").and_then(|e| e.str()), Some(t.as_str()));
+        assert_eq!(j.get("address").and_then(|e| e.str()), Some("127.0.0.1"));
+        assert_eq!(
+            j.get("port").and_then(support::J::num),
+            Some(f64::from(l.addr.port()))
+        );
+        assert_eq!(
+            j.get("address_source").and_then(|e| e.str()),
+            Some("literal")
+        );
+    }
+    assert!(
+        connected
+            .get("connect_ms")
+            .and_then(support::J::num)
+            .is_some()
+    );
+    assert!(
+        matches!(connected.get("pre_tls"), Some(support::J::Arr(a)) if a.is_empty()),
+        "{connected:?}"
+    );
+    // `cert` and `connect` say the same four of the same server.
+    let pin = pin_of("p256.crt.pem", false);
+    for args in [
+        vec!["cert", t.as_str(), "--json"],
+        vec![
+            "connect",
+            t.as_str(),
+            "--json",
+            "--pin",
+            pin.as_str(),
+            "--no-wait",
+        ],
+    ] {
+        let r = run(&args, Some(b""));
+        assert_eq!(r.code, 0, "{args:?}: {}", r.stderr);
+        let other = json_lines(&r.stdout);
+        let result = other.last().unwrap();
+        for member in ["peer", "address", "port", "address_source"] {
+            assert_eq!(result.get(member), last.get(member), "{args:?}: {member}");
+        }
+    }
+    // The count: every line that says `accepted`, and two of them are stapled responses.
+    let of = |detail_starts: &str| {
+        lines
+            .iter()
+            .filter(|j| {
+                j.get("event").and_then(|e| e.str()) == Some("probe")
+                    && j.get("outcome").and_then(|e| e.str()) == Some("accepted")
+                    && j.get("detail")
+                        .and_then(|e| e.str())
+                        .is_some_and(|d| d.starts_with(detail_starts))
+            })
+            .count()
+    };
+    assert_eq!(of("stapled"), 2, "TLS 1.3 and TLS 1.2: {}", r.stdout);
+    assert!(of("accepted") > 2);
+    assert_eq!(
+        last.get("accepted").and_then(support::J::num),
+        Some((of("accepted") + of("stapled")) as f64)
+    );
+    let _ = std::fs::remove_dir_all(dir);
 }

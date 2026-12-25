@@ -3,7 +3,6 @@
 //! default. Probing validates nothing about the certificate: it only asks what the server will negotiate.
 
 use std::collections::VecDeque;
-use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -13,52 +12,60 @@ use tlskit_io::tcp::TcpDriver;
 use tlskit_io::{DriveError, random};
 
 use crate::args::{Args, Flag, Spec};
-use crate::common::{ClientSettings, split_host_port};
+use crate::common::{ClientSettings, Failure};
 use crate::json::Json;
 use crate::names;
 use crate::out::{Out, exit};
+use crate::reach::{AddressSource, Reach, address_json, reach_flags};
 use crate::trust::AcceptAny;
 
 /// The `--help` of `probe`.
 #[must_use]
 pub fn spec() -> Spec {
+    let mut flags = own_flags();
+    flags.extend(reach_flags());
+    flags.extend(crate::pretls::flags());
     Spec {
         name: "probe",
-        summary: "Report which protocol versions, cipher suites, groups and signature schemes a server accepts, by one handshake attempt per candidate.\nNo certificate is validated (probing asks what the server negotiates, not whether to trust it).\nExit codes: 0 if some handshake succeeded, 1 if none did, 4 if the server cannot be reached, 2 usage.",
+        summary: "Report which protocol versions, cipher suites, groups and signature schemes a server accepts, by one handshake attempt per candidate, as a table on stdout (or JSON lines).\nNo certificate is validated (probing asks what the server negotiates, not whether to trust it).\nExit codes: 0 if some handshake succeeded, 1 if none did, 4 if the server cannot be reached, 2 usage.",
         positionals: &["HOST:PORT"],
-        flags: vec![
-            Flag {
-                name: "sni",
-                value: Some("NAME"),
-                help: "server name to send (default: HOST, not sent for an IP literal)",
-            },
-            Flag {
-                name: "timeout",
-                value: Some("SECONDS"),
-                help: "limit for each attempt (default 5)",
-            },
-            Flag {
-                name: "concurrency",
-                value: Some("N"),
-                help: "attempts in flight at once (default 1, at most 16)",
-            },
-            Flag {
-                name: "legacy-tls",
-                value: None,
-                help: "ALSO probe TLS 1.1 and TLS 1.0 (RFC 8996: MUST NOT be used; for finding out whether an old peer still speaks them)",
-            },
-            Flag {
-                name: "json",
-                value: None,
-                help: "one JSON line per candidate and a final summary on stdout",
-            },
-            Flag {
-                name: "quiet",
-                value: None,
-                help: "no table (with --json the lines are still printed)",
-            },
-        ],
+        flags,
     }
+}
+
+fn own_flags() -> Vec<Flag> {
+    vec![
+        Flag {
+            name: "sni",
+            value: Some("NAME"),
+            help: "server name to send (default: HOST, not sent for an IP literal)",
+        },
+        Flag {
+            name: "timeout",
+            value: Some("SECONDS"),
+            help: "limit for each attempt (default 5)",
+        },
+        Flag {
+            name: "concurrency",
+            value: Some("N"),
+            help: "attempts in flight at once (default 1, at most 16)",
+        },
+        Flag {
+            name: "legacy-tls",
+            value: None,
+            help: "ALSO probe TLS 1.1 and TLS 1.0 (RFC 8996: MUST NOT be used; for finding out whether an old peer still speaks them)",
+        },
+        Flag {
+            name: "json",
+            value: None,
+            help: "one JSON line per candidate and a final summary on stdout",
+        },
+        Flag {
+            name: "quiet",
+            value: None,
+            help: "no table: the exit code is the answer (with --json the lines are still printed)",
+        },
+    ]
 }
 
 #[derive(Clone, Debug)]
@@ -132,7 +139,14 @@ const SIGS_12: [u16; 12] = [
 const SUITES_13: [u16; 3] = [0x1301, 0x1302, 0x1303];
 const SUITES_12: [u16; 6] = [0xc02b, 0xc02c, 0xc02f, 0xc030, 0xcca8, 0xcca9];
 
-fn attempt(addr: std::net::SocketAddr, sni: &str, c: &Candidate, timeout: Duration) -> Outcome {
+/// Where every attempt of one run goes: the way to the server and the address the first connection chose.
+struct Way<'a> {
+    reach: &'a Reach,
+    addr: std::net::SocketAddr,
+    source: AddressSource,
+}
+
+fn attempt(way: &Way<'_>, sni: &str, c: &Candidate, timeout: Duration) -> Outcome {
     let settings = ClientSettings {
         server_name: sni.to_owned(),
         alpn: Vec::new(),
@@ -148,6 +162,7 @@ fn attempt(addr: std::net::SocketAddr, sni: &str, c: &Candidate, timeout: Durati
             .then_some(c.version),
         fallback_scsv: false,
         ocsp: c.ocsp,
+        sct: false,
         cnsa2: false,
         external_psk: None,
     };
@@ -155,9 +170,9 @@ fn attempt(addr: std::net::SocketAddr, sni: &str, c: &Candidate, timeout: Durati
         Ok(c) => c,
         Err(e) => return Outcome::Failed(e),
     };
-    let stream = match TcpStream::connect_timeout(&addr, timeout) {
-        Ok(s) => s,
-        Err(e) => return Outcome::Failed(format!("connect: {e}")),
+    let stream = match way.reach.open_at(way.addr, way.source, timeout) {
+        Ok(r) => r.stream,
+        Err(e) => return Outcome::Failed(format!("connect: {}", e.message)),
     };
     let (auth, rec) = AcceptAny::new();
     let mut client = match tls::Client::new(config, random::boxed(), auth) {
@@ -199,7 +214,7 @@ fn attempt(addr: std::net::SocketAddr, sni: &str, c: &Candidate, timeout: Durati
 }
 
 fn run_all(
-    addr: std::net::SocketAddr,
+    way: &Way<'_>,
     sni: &str,
     cands: Vec<Candidate>,
     timeout: Duration,
@@ -214,7 +229,7 @@ fn run_all(
                 loop {
                     let next = queue.lock().ok().and_then(|mut q| q.pop_front());
                     let Some((i, c)) = next else { break };
-                    let o = attempt(addr, sni, &c, timeout);
+                    let o = attempt(way, sni, &c, timeout);
                     if let Ok(mut r) = results.lock() {
                         r.push((i, c, o));
                     }
@@ -248,18 +263,17 @@ pub fn run(args: &Args) -> i32 {
     };
     let usage = |m: String| {
         out.error(&m);
-        out.event(&Json::obj(vec![
-            ("event", Json::str("result")),
-            ("outcome", Json::str("usage")),
-            ("exit_code", Json::UInt(2)),
-            ("error", Json::str(m.clone())),
-        ]));
+        out.event(&crate::common::result_json(
+            Some(&Failure::usage(m.clone())),
+            Vec::new(),
+        ));
         exit::USAGE
     };
-    let (host, port) = match split_host_port(&args.positionals[0]) {
+    let reach = match Reach::from_args(args, &args.positionals[0]) {
         Ok(x) => x,
         Err(e) => return usage(e),
     };
+    let host = reach.target.host.clone();
     let secs = match args.number("timeout") {
         Ok(v) => v.unwrap_or(5),
         Err(e) => return usage(e.0),
@@ -276,18 +290,40 @@ pub fn run(args: &Args) -> i32 {
     }
     let timeout = Duration::from_secs(secs);
     let sni = args.value("sni").unwrap_or(&host).to_owned();
-    let Some(addr) = (host.as_str(), port)
-        .to_socket_addrs()
-        .ok()
-        .and_then(|mut a| a.next())
-    else {
-        out.error(&format!("cannot resolve {host}"));
-        return exit::IO;
+    // The first connection says whether the server is reachable at all and fixes the address of every attempt.
+    let io_failure = |f: &Failure| {
+        out.error(&f.message);
+        out.event(&crate::common::result_json(Some(f), Vec::new()));
+        f.code
+    };
+    crate::pretls::warn(&out, &reach);
+    let (addr, source, connect_ms, pre_tls) = match reach.open(timeout) {
+        Ok(r) => (r.peer, r.source, r.connect_ms, r.pre_tls),
+        Err(f) => {
+            reach.notes.emit(&out);
+            return io_failure(&f);
+        }
+    };
+    let way = Way {
+        reach: &reach,
+        addr,
+        source,
     };
     out.info(&format!(
-        "tlskit probe {}  (peer {addr}; no certificate is validated)",
-        args.positionals[0]
+        "tlskit probe {}  (peer {addr}, {}; no certificate is validated)",
+        args.positionals[0],
+        source.phrase()
     ));
+    let mut connected = vec![("event", Json::str("connected"))];
+    connected.extend(address_json(addr, source));
+    connected.push(("name", Json::str(host.clone())));
+    connected.push(("connect_ms", Json::UInt(connect_ms as u64)));
+    connected.push((
+        "pre_tls",
+        Json::Arr(pre_tls.iter().map(|n| Json::str(*n)).collect()),
+    ));
+    out.event(&Json::obj(connected));
+    reach.notes.emit(&out);
     let workers = usize::try_from(conc).unwrap_or(1);
 
     // Stage 1: versions. The first attempt also tells whether the server is reachable at all.
@@ -302,17 +338,7 @@ pub fn run(args: &Args) -> i32 {
         versions.push(cand("version", "TLS 1.1".into(), ProtocolVersion::Tls11));
         versions.push(cand("version", "TLS 1.0".into(), ProtocolVersion::Tls10));
     }
-    if TcpStream::connect_timeout(&addr, timeout).is_err() {
-        out.error(&format!("cannot connect to {addr}"));
-        out.event(&Json::obj(vec![
-            ("event", Json::str("result")),
-            ("outcome", Json::str("io_error")),
-            ("exit_code", Json::UInt(4)),
-            ("error", Json::str(format!("cannot connect to {addr}"))),
-        ]));
-        return exit::IO;
-    }
-    let mut all: Vec<(Candidate, Outcome)> = run_all(addr, &sni, versions, timeout, workers);
+    let mut all: Vec<(Candidate, Outcome)> = run_all(&way, &sni, versions, timeout, workers);
     let ok_versions: Vec<ProtocolVersion> = all
         .iter()
         .filter(|(_, o)| *o == Outcome::Accepted)
@@ -362,8 +388,16 @@ pub fn run(args: &Args) -> i32 {
             stage2.push(c);
         }
     }
-    all.extend(run_all(addr, &sni, stage2, timeout, workers));
+    all.extend(run_all(&way, &sni, stage2, timeout, workers));
 
+    // The table is what was asked for: it goes to stdout, as the tables of `expiry` and `diff` and the report of `cert`
+    // do. The line above it (the peer, the statement that nothing is validated) stays on stderr.
+    let table = |line: &str| {
+        if !out.json && !out.quiet {
+            use std::io::Write;
+            let _ = writeln!(std::io::stdout(), "{line}");
+        }
+    };
     let mut last = String::new();
     for (c, o) in &all {
         let heading = match c.category {
@@ -374,10 +408,10 @@ pub fn run(args: &Args) -> i32 {
             _ => format!("signature schemes ({})", vname(c.version)),
         };
         if heading != last {
-            out.info(&heading);
+            table(&heading);
             last = heading;
         }
-        out.info(&format!("  {:<50} {}", c.name, o.text()));
+        table(&format!("  {:<50} {}", c.name, o.text()));
         out.event(&Json::obj(vec![
             ("event", Json::str("probe")),
             ("category", Json::str(c.category)),
@@ -387,13 +421,14 @@ pub fn run(args: &Args) -> i32 {
             ("detail", Json::str(o.text())),
         ]));
     }
-    let accepted = all.iter().filter(|(_, o)| *o == Outcome::Accepted).count();
+    // By the word of each line: a stapled response is an accepted attempt.
+    let accepted = all.iter().filter(|(_, o)| o.word() == "accepted").count();
     let code = if ok_versions.is_empty() {
         exit::FAILURE
     } else {
         exit::OK
     };
-    out.event(&Json::obj(vec![
+    let mut result = vec![
         ("event", Json::str("result")),
         (
             "outcome",
@@ -413,9 +448,11 @@ pub fn run(args: &Args) -> i32 {
             },
         ),
         ("alert", Json::Null),
-        ("attempts", Json::UInt(all.len() as u64)),
-        ("accepted", Json::UInt(accepted as u64)),
-    ]));
+    ];
+    result.extend(address_json(addr, source));
+    result.push(("attempts", Json::UInt(all.len() as u64)));
+    result.push(("accepted", Json::UInt(accepted as u64)));
+    out.event(&Json::obj(result));
     if code != 0 {
         out.error("no handshake succeeded with any protocol version");
     }

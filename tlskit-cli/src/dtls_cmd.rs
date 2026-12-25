@@ -1,7 +1,7 @@
 //! `tlskit dtls connect` and `tlskit dtls listen`: the DTLS 1.2 client and test-peer server over UDP.
 
 use std::io::IsTerminal;
-use std::net::{ToSocketAddrs, UdpSocket};
+use std::net::UdpSocket;
 use std::time::{Duration, Instant};
 
 use tlskit::dtls::{self, Config as DtlsConfig};
@@ -17,12 +17,13 @@ use tlskit_io::{DriveError, random};
 use crate::args::{Args, Flag, Spec};
 use crate::certs;
 use crate::common::{
-    Failure, chain_json, classify, ems, groups, result_json, sigalgs, split_host_port, suites,
-    timeout_secs, trust_flags, trust_mode,
+    Failure, chain_json, classify, ems, groups, result_json, sigalgs, suites, timeout_secs,
+    trust_flags, trust_mode,
 };
 use crate::json::Json;
 use crate::names;
 use crate::out::{Out, exit};
+use crate::reach::{Reach, address_json, reach_flags};
 use crate::trust::{CliAuth, Signature, Trust};
 
 const DEFAULT_MTU: u64 = 1200;
@@ -98,6 +99,7 @@ pub fn connect_spec() -> Spec {
         },
     ];
     flags.extend(trust_flags());
+    flags.extend(reach_flags());
     Spec {
         name: "dtls connect",
         summary: "DTLS 1.2 client over UDP (the engine retransmits and fragments by itself).\nTrust and exit codes are those of `tlskit connect`.",
@@ -212,7 +214,8 @@ fn connect_inner(
     out: &Out,
     extra: &mut Vec<(&'static str, Json)>,
 ) -> Result<(), Failure> {
-    let (host, port) = split_host_port(&args.positionals[0]).map_err(Failure::usage)?;
+    let reach = Reach::from_args(args, &args.positionals[0]).map_err(Failure::usage)?;
+    let host = reach.target.host.clone();
     let trust = trust_mode(args).map_err(Failure::usage)?;
     let timeout = Duration::from_secs(timeout_secs(args).map_err(Failure::usage)?);
     let idle = Duration::from_millis(
@@ -240,10 +243,11 @@ fn connect_inner(
     if trust == Trust::Insecure {
         out.warn("--insecure: the server's certificate chain is NOT validated. Anyone on the path can impersonate this server. Pin it with --pin for a real check.");
     }
-    let addr = (host.as_str(), port)
-        .to_socket_addrs()
-        .map_err(|e| Failure::io(format!("cannot resolve {host}: {e}")))?
-        .next()
+    // UDP has no connection to try: the first address of the family asked for is the one.
+    let (candidates, source) = reach.candidates()?;
+    let addr = candidates
+        .first()
+        .copied()
         .ok_or_else(|| Failure::io(format!("{host} has no address")))?;
     let local = if addr.is_ipv4() {
         "0.0.0.0:0"
@@ -254,7 +258,7 @@ fn connect_inner(
     socket
         .connect(addr)
         .map_err(|e| Failure::io(format!("connect {addr}: {e}")))?;
-    extra.push(("peer", Json::str(addr.to_string())));
+    extra.extend(address_json(addr, source));
     let clock = MonotonicClock::new();
     let (auth, rec) = CliAuth::new(trust.clone());
     let (rng, failure) = random::fail_closed();
@@ -267,8 +271,9 @@ fn connect_inner(
         .map_err(|e| Failure::usage(format!("the DTLS offer is refused: {e:?}")))?;
     let mut d = UdpDriver::new(client, socket, clock).map_err(|e| Failure::io(e.to_string()))?;
     out.info(&format!(
-        "tlskit dtls connect {}  (peer {addr}, mtu {pmtu})",
-        args.positionals[0]
+        "tlskit dtls connect {}  (peer {addr}, {}, mtu {pmtu})",
+        args.positionals[0],
+        source.phrase()
     ));
     let t = Instant::now();
     if let Err(e) = d.handshake(timeout) {
@@ -414,12 +419,7 @@ pub fn run_listen(args: &Args) -> i32 {
         Ok(()) => exit::OK,
         Err((code, m)) => {
             out.error(&m);
-            out.event(&Json::obj(vec![
-                ("event", Json::str("result")),
-                ("outcome", Json::str("error")),
-                ("exit_code", Json::UInt(code as u64)),
-                ("error", Json::str(m)),
-            ]));
+            out.event(&result_json(Some(&Failure::of_code(code, m)), Vec::new()));
             code
         }
     }

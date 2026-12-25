@@ -98,8 +98,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::auth::{
-    Authenticator, CertificateRequestPolicy, CertificateStatus, ChainFit, ClientCredential,
-    ProtocolVersion, ServerAuth, SignatureScheme, Verdict, chain_fit, select_credential,
+    Authenticator, CertificateRequestInfo, CertificateRequestPolicy, CertificateStatus, ChainFit,
+    ClientCredential, ProtocolVersion, ServerAuth, SignatureScheme, Verdict, chain_fit,
+    select_credential,
 };
 use crate::dtls_frag;
 use crate::error::{Alert, Error, Result};
@@ -108,6 +109,7 @@ use crate::record::{
     ContentType, DTLS12_VERSION, HandshakeBuffer as RecordHandshakeBuffer, MacAlg, Received,
     RecordVersionPolicy, Tls12Protection, Tls12Receiver, Tls12Sender, Tls12WriteKeys,
 };
+use crate::resume::TicketInfo;
 use crate::rsa::RsaPublicKey;
 use crate::sha2::{Sha256, Sha384};
 pub use crate::tls12_events::HelloRequestPolicy;
@@ -447,6 +449,12 @@ pub struct Handshake {
     /// The OCSP response of the `CertificateStatus`, as sent, after the Authenticator accepted it.
     certificate_status: Option<Vec<u8>>,
     server_extensions: Vec<(u16, Vec<u8>)>,
+    /// Every extension of the `ServerHello`, as received, for [`Handshake::server_hello_extensions`].
+    received_extensions: Vec<(u16, Vec<u8>)>,
+    /// The `CertificateRequest` as received, kept after it was answered, for [`Handshake::certificate_request_info`].
+    request_seen: Option<CertificateRequestInfo>,
+    /// The facts of the `NewSessionTicket` of this handshake, for [`Handshake::ticket_info`].
+    ticket_seen: Option<TicketInfo>,
     /// DTLS: the CID this client put in `connection_id` (RFC 9146 section 3), when it offered the extension.
     offered_cid: Option<Vec<u8>>,
     /// DTLS: the server's answer to it, the CID this client sends with (empty: none).
@@ -818,6 +826,9 @@ impl Handshake {
             status_slot: false,
             certificate_status: None,
             server_extensions: Vec::new(),
+            received_extensions: Vec::new(),
+            request_seen: None,
+            ticket_seen: None,
             offered_cid: None,
             peer_cid: None,
             rng,
@@ -879,6 +890,30 @@ impl Handshake {
     #[must_use]
     pub fn server_extensions(&self) -> &[(u16, Vec<u8>)] {
         &self.server_extensions
+    }
+
+    /// Every extension of the `ServerHello`, in the order received, as `(type, extension_data)`: the ones the engine
+    /// interprets (`extended_master_secret`, `renegotiation_info`, `ec_point_formats`, `status_request`,
+    /// `max_fragment_length`, `session_ticket`) and the answers to [`Offered::extensions`] alike. Empty before the
+    /// `ServerHello`. It is recorded before the extensions are checked, so after a refused `ServerHello` it holds what
+    /// was refused.
+    #[must_use]
+    pub fn server_hello_extensions(&self) -> &[(u16, Vec<u8>)] {
+        &self.received_extensions
+    }
+
+    /// The server's `CertificateRequest` (RFC 5246 section 7.4.4) as it was received; `None` when it sent none. The
+    /// request has been answered from [`Handshake::set_client_credentials`] by the time the handshake completes.
+    #[must_use]
+    pub const fn certificate_request_info(&self) -> Option<&CertificateRequestInfo> {
+        self.request_seen.as_ref()
+    }
+
+    /// The facts of the `NewSessionTicket` the server sent in this handshake (RFC 5077 section 3.3), without the
+    /// ticket; `None` when it sent none (a server sends one only to a client that offered `session_ticket`).
+    #[must_use]
+    pub const fn ticket_info(&self) -> Option<TicketInfo> {
+        self.ticket_seen
     }
 
     /// Starts a DTLS 1.2 handshake (RFC 6347): validates `config` and draws `ClientHello.random` like
@@ -1390,7 +1425,16 @@ impl Handshake {
             }
             (State::WaitCertificateRequestOrDone, handshake_type::CERTIFICATE_REQUEST) => {
                 self.transcript.extend_from_slice(message);
-                self.request = Some(dec(msg::decode_certificate_request(body))?);
+                let request = dec(msg::decode_certificate_request(body))?;
+                self.request_seen = Some(CertificateRequestInfo {
+                    version: ProtocolVersion::Tls12,
+                    certificate_types: request.certificate_types.clone(),
+                    signature_algorithms: request.signature_algorithms.clone(),
+                    signature_algorithms_cert: None,
+                    certificate_authorities: request.certificate_authorities.clone(),
+                    extensions: Vec::new(),
+                });
+                self.request = Some(request);
                 self.state = State::WaitServerHelloDone;
                 Ok(Vec::new())
             }
@@ -1440,6 +1484,12 @@ impl Handshake {
             return fail(Alert::ProtocolVersion, "server version is not TLS 1.2");
         }
         let mut sh = sh;
+        // As received: the resumption hook below takes `session_ticket` out of the list.
+        self.received_extensions = sh
+            .extensions
+            .iter()
+            .map(|(t, d)| (*t, d.to_vec()))
+            .collect();
         if self.on_server_hello_resume(&mut sh)? {
             return Ok(());
         }

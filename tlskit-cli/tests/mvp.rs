@@ -289,7 +289,12 @@ fn all_specs() -> Vec<tlskit_cli::args::Spec> {
         tlskit_cli::listen::spec(),
         tlskit_cli::probe::spec(),
         tlskit_cli::inspect::spec(),
-        tlskit_cli::inspect::cert_spec(),
+        tlskit_cli::cert::spec(),
+        tlskit_cli::expiry::spec(),
+        tlskit_cli::facts::suites_spec(),
+        tlskit_cli::facts::groups_spec(),
+        tlskit_cli::facts::sigalgs_spec(),
+        tlskit_cli::facts::versions_spec(),
         tlskit_cli::dtls_cmd::connect_spec(),
         tlskit_cli::dtls_cmd::listen_spec(),
     ]

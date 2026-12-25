@@ -58,8 +58,8 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use crate::auth::{
-    Authenticator, CertificateStatus, CertificateType, ClientCredential, ProtocolVersion,
-    RawPublicKeyAuth, ServerAuth, SignatureScheme, Verdict, select_credential,
+    Authenticator, CertificateRequestInfo, CertificateStatus, CertificateType, ClientCredential,
+    ProtocolVersion, RawPublicKeyAuth, ServerAuth, SignatureScheme, Verdict, select_credential,
 };
 use crate::ct;
 use crate::error::{Alert, Error, Result};
@@ -76,6 +76,7 @@ use crate::tls13_msg::{
 use crate::wire::{Reader, Writer};
 use crate::{ffdhe, p256, p384, p521, x25519};
 
+use crate::resume::{MAX_TICKET_INFO, NewSessionTicket, TicketInfo};
 pub use crate::tls13_client::{Client, Event};
 pub use crate::tls13_msg::MessageBuffer;
 use crate::tls13_resume::ResumeState;
@@ -932,6 +933,8 @@ pub struct Handshake<A: Authenticator> {
     pha_transcript: Option<Transcript>,
     client_scheme: Option<u16>,
     server_extensions: Vec<(u16, Vec<u8>)>,
+    /// What the server sent, for the accessors that report it.
+    seen: Seen,
     /// The server's `record_size_limit` (RFC 8449 section 4), when it answered the one this client offered.
     peer_record_size_limit: Option<u16>,
     update_requested_outstanding: bool,
@@ -953,6 +956,59 @@ pub struct Handshake<A: Authenticator> {
     psk_index: Option<usize>,
     /// The cipher suite the server selected, kept for the early data checks.
     server_suite: Option<u16>,
+}
+
+/// What the server sent, kept as received for a caller that reports it. The engine never reads it back.
+#[derive(Default)]
+struct Seen {
+    /// The extensions of the ServerHello that was accepted.
+    hello: Vec<(u16, Vec<u8>)>,
+    /// The extensions of the HelloRetryRequest, when there was one.
+    retry: Option<Vec<(u16, Vec<u8>)>>,
+    /// The extensions of each CertificateEntry of the server's Certificate, in chain order.
+    entries: Vec<Vec<(u16, Vec<u8>)>>,
+    /// The most recent CertificateRequest.
+    request: Option<CertificateRequestInfo>,
+    /// The facts of the first tickets, and how many ticket messages were accepted in all.
+    tickets: Vec<TicketInfo>,
+    ticket_count: usize,
+}
+
+/// The extensions of a block as owned `(type, extension_data)` pairs, in order.
+fn owned(exts: &[Extension<'_>]) -> Vec<(u16, Vec<u8>)> {
+    exts.iter().map(|e| (e.typ, e.data.to_vec())).collect()
+}
+
+/// The code points of a `<2..2^16-1>` list of 16-bit values that was already validated.
+fn code_points(data: &[u8]) -> Vec<u16> {
+    data.get(2..)
+        .unwrap_or_default()
+        .chunks_exact(2)
+        .map(|c| u16::from_be_bytes([c[0], c[1]]))
+        .collect()
+}
+
+/// A CertificateRequest that [`Handshake::read_request`] accepted, as the facts a caller may show.
+fn request_info(body: &[u8]) -> Result<CertificateRequestInfo> {
+    let (_, exts) = parse_certificate_request(body)?;
+    let mut certificate_authorities = Vec::new();
+    if let Some(cas) = find(&exts, ext::CERTIFICATE_AUTHORITIES) {
+        let mut r = Reader::new(cas);
+        let mut list = r.vec16()?;
+        while !list.is_empty() {
+            certificate_authorities.push(list.vec16()?.rest().to_vec());
+        }
+    }
+    Ok(CertificateRequestInfo {
+        version: ProtocolVersion::Tls13,
+        certificate_types: Vec::new(),
+        signature_algorithms: find(&exts, ext::SIGNATURE_ALGORITHMS)
+            .map(code_points)
+            .unwrap_or_default(),
+        signature_algorithms_cert: find(&exts, ext::SIGNATURE_ALGORITHMS_CERT).map(code_points),
+        certificate_authorities,
+        extensions: owned(&exts),
+    })
 }
 
 /// A CertificateRequest as the client reads it (RFC 9846 section 4.4.2).
@@ -1278,6 +1334,7 @@ impl<A: Authenticator> Handshake<A> {
             pha_transcript: None,
             client_scheme: None,
             server_extensions: Vec::new(),
+            seen: Seen::default(),
             server_cert_type: CertificateType::X509,
             client_cert_type: CertificateType::X509,
             certificate_status: Vec::new(),
@@ -2006,6 +2063,53 @@ impl<A: Authenticator> Handshake<A> {
         &self.server_extensions
     }
 
+    /// The extensions of the ServerHello this handshake accepted, in order, as `(type, extension_data)`: the selected
+    /// version, the server's key share (a public value) and, when a PSK was selected, its index. Empty before the
+    /// ServerHello. The extensions of a HelloRetryRequest are not here: see
+    /// [`Handshake::hello_retry_request_extensions`].
+    #[must_use]
+    pub fn server_hello_extensions(&self) -> &[(u16, Vec<u8>)] {
+        &self.seen.hello
+    }
+
+    /// The extensions of the HelloRetryRequest, in order, when the server sent one (RFC 9846 section 4.2.4): the
+    /// selected version, the group it asked a key share for and its cookie. `None` when the handshake had no retry.
+    #[must_use]
+    pub fn hello_retry_request_extensions(&self) -> Option<&[(u16, Vec<u8>)]> {
+        self.seen.retry.as_deref()
+    }
+
+    /// The extensions of each CertificateEntry of the server's Certificate (RFC 9846 section 4.5.1), one list per
+    /// certificate of [`Handshake::peer_certificates`] in the same order, each as `(type, extension_data)`. The engine
+    /// interprets `status_request` only ([`Handshake::certificate_status`]); an extension the caller offered as
+    /// [`ClientExtension::Raw`] (`signed_certificate_timestamp`, say) is the caller's to read here.
+    #[must_use]
+    pub fn certificate_entry_extensions(&self) -> &[Vec<(u16, Vec<u8>)>] {
+        &self.seen.entries
+    }
+
+    /// The server's most recent CertificateRequest (RFC 9846 section 4.4.2), in the handshake or after it, as it was
+    /// received; `None` when it sent none. The request has been answered from
+    /// [`Handshake::set_client_credentials`] by the time it is readable here.
+    #[must_use]
+    pub fn certificate_request_info(&self) -> Option<&CertificateRequestInfo> {
+        self.seen.request.as_ref()
+    }
+
+    /// The facts of the NewSessionTicket messages received so far (RFC 9846 section 4.7.1), oldest first, without the
+    /// tickets: lifetime, the early data limit when the ticket allows 0-RTT, and the ticket's length. At most 16 are
+    /// kept; [`Handshake::tickets_received`] counts them all. Recorded whether or not resumption is switched on.
+    #[must_use]
+    pub fn ticket_info(&self) -> &[TicketInfo] {
+        &self.seen.tickets
+    }
+
+    /// How many NewSessionTicket messages this connection has accepted.
+    #[must_use]
+    pub const fn tickets_received(&self) -> usize {
+        self.seen.ticket_count
+    }
+
     /// The `record_size_limit` of the server's EncryptedExtensions (RFC 8449 section 4), between 64 and 2^14 + 1:
     /// the largest TLSInnerPlaintext (content, content type octet and padding) a protected record sent to the server
     /// may hold, so the largest fragment is one octet less. `None` when the client did not offer the extension or the
@@ -2137,6 +2241,15 @@ impl<A: Authenticator> Handshake<A> {
             (State::WaitFinished, ht::FINISHED) => self.on_finished(msg, body),
             (State::Connected, ht::NEW_SESSION_TICKET) => {
                 crate::tls13_msg::check_new_session_ticket(body)?;
+                let (nst, max_early_data_size) = NewSessionTicket::decode_with_early_data(body)?;
+                self.seen.ticket_count = self.seen.ticket_count.saturating_add(1);
+                if self.seen.tickets.len() < MAX_TICKET_INFO {
+                    self.seen.tickets.push(TicketInfo {
+                        lifetime_secs: nst.lifetime,
+                        max_early_data_size,
+                        ticket_len: nst.ticket.len(),
+                    });
+                }
                 self.resume.on_new_session_ticket(
                     body,
                     self.secrets.resumption_secret(),
@@ -2297,6 +2410,7 @@ impl<A: Authenticator> Handshake<A> {
         th.update(&h1);
         th.update(raw);
         self.ch1.clear();
+        self.seen.retry = Some(owned(&sh.extensions));
         self.retry = Some(Retry {
             suite: sh.cipher_suite,
             group,
@@ -2368,6 +2482,7 @@ impl<A: Authenticator> Handshake<A> {
                 share = Some((g, kx));
             }
         }
+        self.seen.hello = owned(&sh.extensions);
         let modes: Vec<u8> = self
             .cfg
             .extensions
@@ -2723,6 +2838,7 @@ impl<A: Authenticator> Handshake<A> {
 
     fn on_certificate_request(&mut self, raw: &[u8], body: &[u8]) -> Result<()> {
         let request = self.read_request(body)?;
+        self.seen.request = Some(request_info(body)?);
         self.request = Some(request);
         self.transcript_mut()?.update(raw);
         self.state = State::WaitCertificate;
@@ -2824,6 +2940,7 @@ impl<A: Authenticator> Handshake<A> {
         }
         let alg = self.alg.ok_or(Error::Invalid("no hash"))?;
         let request = self.read_request(body)?;
+        self.seen.request = Some(request_info(body)?);
         if self.closure.write {
             // Nothing is sent after our close_notify (RFC 9846 section 6.1): the request is read and not answered,
             // and no signature is made for it.
@@ -2890,6 +3007,7 @@ impl<A: Authenticator> Handshake<A> {
             return Err(alert(Alert::IllegalParameter));
         }
         self.chain = c.entries.iter().map(|(d, _)| d.to_vec()).collect();
+        self.seen.entries = c.entries.iter().map(|(_, e)| owned(e)).collect();
         // 4.5.1.1: the body of a server's `status_request` is a CertificateStatus; the extension is here only
         // because this client offered it (`classify`). Each response goes to the Authenticator, which must judge it
         // (RFC 6066 section 8: a response that is not satisfactory aborts with bad_certificate_status_response).
