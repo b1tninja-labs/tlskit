@@ -18,6 +18,7 @@ Nothing here quotes a specification. Status was confirmed with `rfc_info` before
 | RFC 8446 (2018-08, OBSOLETE) | TLS 1.3 as first published | **Status:** obsoleted by RFC 9846. Not read. Cite RFC 9846; RFC 8446 matters only because RFC 8448 was written against it |
 | RFC 5246, TLS Version 1.2 (2008-08, OBSOLETE) | The TLS 1.2 handshake and record layouts | **Status:** obsoleted by RFC 8446 and 9846; updated by RFC 5746, 5878, 6176, 7465, 7507, 7568, 7627, 7685, 7905, 7919, 8447, 9155, 10015. **Outline (depth 3):** §5, §6.2.1, §6.2.3, §6.3, §7.1, §7.2 to §7.2.2, §7.3, §7.4.1 to §7.4.9, §8.1, Appendix D.4, F.4. **Not read.** RFC 9846 states it obsoletes RFC 5246 but its Appendix D only renames terms, so RFC 5246 remains the only text of the TLS 1.2 layouts |
 | RFC 10015, Deprecating Obsolete Key Exchange Methods in TLS 1.2 and DTLS 1.2 (2026-07, PROPOSED STANDARD, current) | The refusal of RSA key transport and finite-field DH (ROADMAP D9) | **Status confirmed.** **Read:** the abstract only (through `rfc_read`; no `cite:` line, `rfc_cite` errored on 2026-12-04). **Outline:** §2 (non-ephemeral DH), §3 (ephemeral FFDH), §4 (RSA), §5.1 to §5.5. The section text did not return (`rfc_read` errors); not read |
+| RFC 9155, Deprecating MD5 and SHA-1 Signature Hashes in TLS 1.2 and DTLS 1.2 (2021-12, PROPOSED STANDARD, current) | MD5 and SHA-1 pairs are out of the TLS 1.2 handshake signatures, both roles | **Status confirmed** (`rfc_read` header: current, updates RFC 5246; `rfc_errata` with `status=all`: none). **Read:** §2 to §6 in full (2026-12-25). §1 and §7 not read |
 | RFC 7627, Session Hash and Extended Master Secret (2015-09, OBSOLETE, superseded by RFC 9846) | The extended (main) secret for TLS 1.2 | **Status:** obsolete. **Outline:** §3, §4, §5.1 to §5.4. Not read. RFC 9846 §1.4 and Appendix D (read) say it is renamed `extended_main_secret` |
 | RFC 8422 (2018-08, OBSOLETE) | ECDHE wire layouts for TLS 1.2 | **Status:** obsoleted by RFC 9846; updated by RFC 8996 and 10015. **Outline:** §5.1, §5.2, §5.4, §5.7, §5.8, §5.10, §5.11. Not read |
 | RFC 6347, DTLS 1.2 (2012-01, OBSOLETE) | DTLS 1.2 record and handshake | **Status:** obsoleted by RFC 9147 in the RFC Editor graph although RFC 9147 specifies DTLS 1.3, so no current document restates DTLS 1.2; updated by RFC 7507, 7905, 8996, 9146, 10015. **Outline:** §3.1 to §3.3, §4.1 to §4.1.2.7 (§4.1.2.6 Anti-Replay, §4.1.2.7 Handling Invalid Records), §4.2 to §4.2.8, §4.3.1, §4.3.2, §8. Not read |
@@ -735,3 +736,26 @@ front end reads itself is this crate's choice. Rows in `ROADMAP.md` M14.
 - `rfc_read`: RFC 5246 §7.2.2¶1 (2026-12-25, review of the package): a connection terminated with a fatal alert MUST NOT
   be resumed, and the session identifiers of a failed connection are forgotten. Applied to a session refused at the
   resumed ServerHello (`tls12_resume::a_session_refused_at_the_resumed_server_hello_is_removed`).
+
+## TLS 1.2 server: closing, ticket renewal (audit package W1-G, 2026-12-25)
+
+Through `rfc_read`: RFC 5246 §7.2.1 (L1618-1666, no erratum on the section; ¶3: either side may start the close, and data received after a closure alert is
+ignored; ¶4: the other side answers with its own `close_notify`, and the side that started need not wait for it before closing its read side). Nothing there
+makes data that was in flight an error, so `tls12_server::Server` drops application data after its own `close_notify`
+(`tls12_server::data_in_flight_when_the_server_closes_is_dropped`). RFC 5077 §3.3 (L413-486, OBSOLETE by status, the only text of TLS 1.2 tickets; ¶2: a server
+MAY renew a ticket in an abbreviated handshake; ¶3: `ticket_lifetime_hint` is a hint and a server MAY treat a ticket as valid for a shorter or longer time).
+No rule on the age of a renewed ticket was found: that a renewed ticket keeps the creation time of its session is this crate's rule
+(`loopback::tls12_a_renewed_ticket_keeps_the_age_of_the_session`). Review of the package, same day, both sections read again through `rfc_read`: §7.2.1¶3
+says "data" without naming a content type, and no text there asks for an alert to a handshake message that crosses a `close_notify`, so a handshake record
+is dropped while closing as well (crate's choice, same test); RFC 5077 §3.3¶3 has the hint relative to when the ticket is received, so the hint of a renewed
+ticket is cut to what is left of the session's age limit (crate's choice; the RFC lets the server's validity differ from the hint;
+`loopback::tls12_a_renewed_ticket_hints_at_what_is_left_of_the_session`).
+
+RFC 9155 (same package, in its own commit; owner question Q9), through `rfc_read`, each section one paragraph: §2¶1 (L100-104: clients MUST include
+`signature_algorithms` and MUST NOT list MD5 or SHA-1 in it), §3¶1 (L105-109: servers SHOULD NOT list them in a CertificateRequest), §4¶1 (L110-116: servers
+MUST NOT use them in a ServerKeyExchange, and a client that receives one MUST abort with `illegal_parameter`), §5¶1 (L117-122: clients MUST NOT use them in a
+CertificateVerify, and a server that receives one MUST abort with `illegal_parameter`), §6 (L123-143: table 1 marks `rsa_pkcs1_sha1` 0x0201 and `ecdsa_sha1`
+0x0203 not recommended). The hash is the first octet of a pair, `md5(1)` and `sha1(2)`: RFC 5246 §7.4.1.4.1 (L2557-2660, ¶2 the `HashAlgorithm` enum, ¶4 the
+pair, ¶12 to ¶15 the pairs a server assumes when the extension is absent; no erratum on the section). The rule for an absent extension is this crate's
+reading of the two documents together: RFC 9155 does not withdraw ¶12 to ¶15, so the hello stands for SHA-1 pairs the server must not sign with, and no
+signed suite is eligible. Rows `U9155-*` of `docs/compliance/rfc5246-updates.tsv`.

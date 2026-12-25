@@ -1040,6 +1040,29 @@ fn ske_signed_with_an_algorithm_the_client_did_not_offer_is_refused() {
 }
 
 #[test]
+fn ske_signed_with_md5_or_sha1_is_illegal_parameter() {
+    // RFC 9155 section 4: a client that receives a ServerKeyExchange indicating MD5 or SHA-1 MUST abort with
+    // illegal_parameter. The client never offers such a pair (RFC 9155 section 2), so this is the refusal of a pair
+    // that was not offered, with the alert that section names; the Authenticator is not asked.
+    for (suite, scheme) in [
+        (0xc02bu16, 0x0203u16),
+        (0xc02b, 0x0103),
+        (0xc02f, 0x0201),
+        (0xc02f, 0x0101),
+    ] {
+        assert_refused(
+            vec![
+                sh(suite, &good_exts()),
+                hs(11, &certificate_body()),
+                good_ske(Grp::X25519, scheme),
+            ],
+            Some(Alert::IllegalParameter),
+            "ske signed with md5 or sha1",
+        );
+    }
+}
+
+#[test]
 fn ske_rsa_suite_with_ecdsa_scheme_is_refused() {
     // The hash/signature must be compatible with the certificate key (7.4.3): an ECDHE_RSA suite signed with ecdsa.
     assert_refused(
@@ -2284,7 +2307,8 @@ fn server_scsv_equals_empty_renegotiation_info() {
 #[test]
 fn server_no_signature_algorithms_means_sha1_rsa_or_sha1_ecdsa() {
     // RFC 5246 7.4.1.4.1: without the extension the server behaves as if {sha1,rsa} (ECDHE_RSA) or {sha1,ecdsa}
-    // (ECDHE_ECDSA) had been sent. A signer that can only do SHA-256 pairs therefore cannot serve such a client.
+    // (ECDHE_ECDSA) had been sent, and nothing else. A signer that can only do SHA-256 pairs therefore cannot serve
+    // such a client.
     let mut exts = good_client_exts();
     exts.pop(); // no signature_algorithms
     let ch = ch_msg(
@@ -2300,7 +2324,9 @@ fn server_no_signature_algorithms_means_sha1_rsa_or_sha1_ecdsa() {
         Some(Alert::HandshakeFailure),
         "signers without a sha1 scheme, no extension",
     );
-    // With a signer that offers sha1 pairs the handshake proceeds and uses exactly those.
+    // A signer that offers the sha1 pairs changes nothing: RFC 9155 section 4 says a server MUST NOT use SHA-1 in a
+    // ServerKeyExchange, so the pair the absent extension stands for is one the server never signs with, and the
+    // signer is not asked.
     let log: SignLog = Default::default();
     let ecdsa = TSigner {
         kind: SignerKind::Ecdsa,
@@ -2316,8 +2342,7 @@ fn server_no_signature_algorithms_means_sha1_rsa_or_sha1_ecdsa() {
     )
     .unwrap();
     let (failed, out) = send_ch(&mut s, &ch);
-    assert!(!failed, "{:?}", plain_alerts(&out));
-    assert_eq!(log.lock().unwrap()[0].0, 0x0203);
+    assert!(failed && is_fatal(&plain_alerts(&out), Alert::HandshakeFailure));
     let rsa = TSigner {
         kind: SignerKind::Rsa,
         schemes: vec![SignatureScheme(0x0401), SignatureScheme(0x0201)],
@@ -2329,9 +2354,9 @@ fn server_no_signature_algorithms_means_sha1_rsa_or_sha1_ecdsa() {
     )
     .unwrap();
     let ch = ch_msg(0x0303, &crandom(), &[], &[0xc02f], &[0], Some(&exts));
-    let (failed, _) = send_ch(&mut s, &ch);
-    assert!(!failed);
-    assert_eq!(log.lock().unwrap()[1].0, 0x0201);
+    let (failed, out) = send_ch(&mut s, &ch);
+    assert!(failed && is_fatal(&plain_alerts(&out), Alert::HandshakeFailure));
+    assert!(log.lock().unwrap().is_empty(), "nothing was signed");
 }
 
 #[test]

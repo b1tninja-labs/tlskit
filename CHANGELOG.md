@@ -32,6 +32,14 @@ These are defects of 0.1.0, fixed here.
 * The DTLS 1.2 server took an unprotected fatal alert after the handshake, during the hold after its last flight, and
   ended the association: anyone who could send from the client's address could close it. Unprotected alerts are now
   dropped once the peer's Finished has verified.
+* The TLS 1.2 server (`tls12_server::Server`, and `tls::Server` when it serves TLS 1.2) answered application data that
+  arrived after its own `close_notify` with a fatal `unexpected_message` and returned an error, although the client may
+  well have sent it before it saw the `close_notify`. Such data is now dropped and the close completes cleanly. A
+  handshake message in flight (a ClientHello that asks to renegotiate) is dropped the same way.
+* A renewed TLS 1.2 session ticket (`Resumption12::renew_tickets`, off by default) was stamped with the time of the
+  renewal, so a client that resumed often enough kept one main secret resumable for ever. A renewed ticket now keeps the
+  creation time of its session, and `Resumption12::max_age_secs` counts from the full handshake. Its
+  `ticket_lifetime_hint` is at most what is left of that limit, where it used to repeat the configured hint.
 * The TLS 1.2 client and the TLS 1.0/1.1 client (`tls12::Client`, `tls10::Client`, and `tls::Client` when it speaks those
   versions) answered application data that arrived after their own `close_notify` with a fatal `unexpected_message` and an
   error, although the server had sent it before it could have read the closure. Such data is now read, checked and
@@ -190,6 +198,14 @@ Behaviour of `tls13::Client` and `tls13::Handshake` (the hardening of the TLS 1.
   is queued. A caller that reads the output only through those calls sees the same octets, once per run of requests.
 * After `Client::close`, `Client::abort_with_alert` and locally detected errors end the connection without writing an
   alert and without `Event::AlertSent`.
+
+**MD5 and SHA-1 are out of the TLS 1.2 server's handshake signatures** (RFC 9155; no signature of a public item changes,
+the behaviour does). A caller's `tls12_server::Signer` that lists `rsa_pkcs1_sha1` (0x0201), `ecdsa_sha1` (0x0203) or an MD5
+pair is never asked for one, and a ClientHello without `signature_algorithms` no longer gets an ECDHE suite from such a
+signer: it ends with `handshake_failure` (as it always did with the signers of `tlskit::signer`, which list no such pair).
+MD5 and SHA-1 pairs in `ClientAuthConfig::signature_algorithms` are left out of a TLS 1.2 `CertificateRequest`, a
+`CertificateVerify` that carries one is `illegal_parameter` before the `Authenticator` is asked, and
+`tls12_server::ServerHandshake::new` refuses a list that holds nothing else. There is no switch to bring them back.
 
 ### Added
 

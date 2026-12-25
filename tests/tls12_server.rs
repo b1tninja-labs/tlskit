@@ -800,7 +800,8 @@ fn selection_rules() {
         .unwrap();
     assert_eq!(a, Some(Alert::HandshakeFailure));
     // Signature schemes: the signer's first scheme that the client listed; none listed is handshake_failure; an
-    // absent extension means {sha1, rsa} or {sha1, ecdsa}, which these signers cannot produce.
+    // absent extension means {sha1, rsa} or {sha1, ecdsa}, which no signer is asked for (RFC 9155 section 4;
+    // `md5_and_sha1_never_sign_a_server_key_exchange`).
     let both = Spec::new(0xc02f, X25519).set(SIGALGS, &v16(&[0x05, 0x01, 0x04, 0x01]));
     assert_eq!(
         selected(both_creds(), &both).unwrap().f.ske.unwrap().scheme,
@@ -871,6 +872,53 @@ fn selection_rules() {
 }
 
 // ---- ClientHello validation ---------------------------------------------------------------------------------------------
+
+#[test]
+fn md5_and_sha1_never_sign_a_server_key_exchange() {
+    // RFC 9155 section 4: a server MUST NOT use MD5 or SHA-1 in ServerKeyExchange. A caller's Signer may list such a
+    // pair (hash octet 1 or 2, RFC 5246 section 7.4.1.4.1); the engine never asks it for one.
+    let legacy = |kind, schemes: &[u16]| {
+        let signer = TestSigner::new(kind, schemes);
+        let log = signer.log.clone();
+        let cfg = ServerConfig::new(vec![Credential::ecdhe(chain(), Box::new(signer))]);
+        (cfg, log)
+    };
+    for (kind, suite, sha1, md5, sha256) in [
+        (SignerKind::Ecdsa, 0xc02b, 0x0203u16, 0x0103u16, 0x0403u16),
+        (SignerKind::Rsa, 0xc02f, 0x0201, 0x0101, 0x0401),
+    ] {
+        let list = |schemes: &[u16]| {
+            let octets: Vec<u8> = schemes.iter().flat_map(|s| s.to_be_bytes()).collect();
+            Spec::new(suite, X25519).set(SIGALGS, &v16(&octets))
+        };
+        // No signature_algorithms: the pair RFC 5246 would assume is a SHA-1 pair, so no ECDHE suite is eligible.
+        // The client lists the legacy pairs itself: the same.
+        for spec in [
+            Spec::new(suite, X25519).without(SIGALGS),
+            list(&[sha1, md5]),
+            list(&[md5, sha1, sha256 + 0x0200]),
+        ] {
+            let (cfg, log) = legacy(kind, &[sha1, md5]);
+            let (_, alert) = selected(cfg, &spec).err().unwrap();
+            assert_eq!(alert, Some(Alert::HandshakeFailure), "{suite:#x}");
+            assert!(log.lock().unwrap().is_empty(), "the signer was not asked");
+            // A signer that has a SHA-2 pair after the legacy ones: only a hello that lists the SHA-2 pair is served.
+            let (cfg, log) = legacy(kind, &[sha1, md5, sha256]);
+            let (_, alert) = selected(cfg, &spec).err().unwrap();
+            assert_eq!(alert, Some(Alert::HandshakeFailure), "{suite:#x}");
+            assert!(log.lock().unwrap().is_empty());
+        }
+        let (cfg, log) = legacy(kind, &[sha1, md5, sha256]);
+        let s = selected(cfg, &list(&[sha1, md5, sha256])).unwrap();
+        assert_eq!(
+            s.f.ske.unwrap().scheme,
+            sha256,
+            "the legacy pairs are skipped"
+        );
+        assert_eq!(log.lock().unwrap().len(), 1);
+        assert_eq!(log.lock().unwrap()[0].0, sha256);
+    }
+}
 
 #[test]
 fn client_hello_validation() {
@@ -1868,6 +1916,165 @@ fn alerts_and_close_over_records() {
     assert!(server.send_application_data(b"x").is_err());
     // The record layer on the server's side after a fatal error ignores further input with an error.
     assert!(server.handle_input(&wire).is_err());
+}
+
+#[test]
+fn data_in_flight_when_the_server_closes_is_dropped() {
+    // RFC 5246 section 7.2.1: the side that closes need not wait for the answering close_notify, so what the client
+    // sent before it saw ours is still on its way. It is ignored: no event, no alert, no error, and the client's
+    // close_notify then ends the connection.
+    let (mut server, mut peer) = raw_connect(0xc02b);
+    let mut in_flight = Vec::new();
+    peer.tx
+        .write(ContentType::ApplicationData, b"in flight", &mut in_flight)
+        .unwrap();
+    peer.tx
+        .write(ContentType::ApplicationData, b"more", &mut in_flight)
+        .unwrap();
+    server.close().unwrap();
+    assert_eq!(
+        read_records(&mut peer.rx, server.take_output()),
+        vec![(ContentType::Alert, vec![1, 0])]
+    );
+    server.handle_input(&in_flight).unwrap();
+    assert_eq!(server.poll_event(), None, "the data is not delivered");
+    assert!(
+        server.take_output().is_empty(),
+        "nothing follows our close_notify"
+    );
+    assert!(
+        !server.is_closed(),
+        "still waiting for the client's close_notify"
+    );
+    let mut wire = Vec::new();
+    peer.tx
+        .write(ContentType::ApplicationData, b"last", &mut wire)
+        .unwrap();
+    peer.tx
+        .write(ContentType::Alert, &[1, 0], &mut wire)
+        .unwrap();
+    server.handle_input(&wire).unwrap();
+    assert_eq!(server.poll_event(), Some(Event::Closed));
+    assert_eq!(server.poll_event(), None);
+    assert!(server.take_output().is_empty() && server.is_closed());
+    // A handshake message in flight (a ClientHello that asks to renegotiate, or anything else) is dropped the same
+    // way: before the close the ClientHello draws a no_renegotiation warning, after it nothing.
+    let (mut server, mut peer) = raw_connect(0xc02b);
+    let hello = Spec::new(0xc02b, X25519).msg();
+    let mut wire = Vec::new();
+    peer.tx
+        .write(ContentType::Handshake, &hello, &mut wire)
+        .unwrap();
+    server.handle_input(&wire).unwrap();
+    assert_eq!(
+        read_records(&mut peer.rx, server.take_output()),
+        vec![(ContentType::Alert, vec![1, 100])]
+    );
+    server.close().unwrap();
+    assert_eq!(
+        read_records(&mut peer.rx, server.take_output()),
+        vec![(ContentType::Alert, vec![1, 0])]
+    );
+    let mut wire = Vec::new();
+    peer.tx
+        .write(ContentType::Handshake, &hello, &mut wire)
+        .unwrap();
+    peer.tx
+        .write(ContentType::Handshake, &hs(20, &[0; 12]), &mut wire)
+        .unwrap();
+    server.handle_input(&wire).unwrap();
+    assert_eq!(server.poll_event(), None);
+    assert!(
+        server.take_output().is_empty(),
+        "nothing follows our close_notify"
+    );
+    let mut wire = Vec::new();
+    peer.tx
+        .write(ContentType::Alert, &[1, 0], &mut wire)
+        .unwrap();
+    server.handle_input(&wire).unwrap();
+    assert_eq!(server.poll_event(), Some(Event::Closed));
+    assert!(server.take_output().is_empty() && server.is_closed());
+    // A close before the handshake completed changes nothing for early data, not even data under the keys of a
+    // client whose Finished has not arrived: unexpected_message.
+    let mut server = Server::new(both_creds(), random(9)).unwrap();
+    let spec = Spec::new(0xc02b, X25519);
+    let (mut tx, mut rx) = (Tls12Sender::new(), Tls12Receiver::new());
+    let mut wire = Vec::new();
+    tx.write(ContentType::Handshake, &spec.msg(), &mut wire)
+        .unwrap();
+    server.handle_input(&wire).unwrap();
+    let mut flight = Vec::new();
+    let mut re = HandshakeBuffer::new();
+    for (_, d) in read_records(&mut rx, server.take_output()) {
+        re.push(&d).unwrap();
+        while let Some(m) = re.next_message().unwrap() {
+            flight.push(m.encoded);
+        }
+    }
+    let mut transcript = spec.msg();
+    transcript.extend(flight.concat());
+    let s = Session {
+        spec,
+        f: parse_flight(&flight),
+        flight,
+        transcript,
+    };
+    let (body, pms) = s.honest_cke();
+    let cke = hs(16, &body);
+    let mut t = s.transcript.clone();
+    t.extend_from_slice(&cke);
+    let keys = s.keys(&pms, &t);
+    let mut wire = Vec::new();
+    tx.write(ContentType::Handshake, &cke, &mut wire).unwrap();
+    tx.write(ContentType::ChangeCipherSpec, &[1], &mut wire)
+        .unwrap();
+    let ck = Tls12WriteKeys::new(
+        protection(0xc02b),
+        &[],
+        &keys.client_write.0,
+        &keys.client_write.1,
+    )
+    .unwrap();
+    tx.install(&ck).unwrap();
+    server.handle_input(&wire).unwrap();
+    assert!(!server.is_established());
+    server.close().unwrap();
+    assert_eq!(
+        read_records(&mut rx, server.take_output()),
+        vec![(ContentType::Alert, vec![1, 0])]
+    );
+    let mut wire = Vec::new();
+    tx.write(ContentType::ApplicationData, b"before Finished", &mut wire)
+        .unwrap();
+    assert!(matches!(
+        server.handle_input(&wire),
+        Err(Error::Alert(Alert::UnexpectedMessage))
+    ));
+    assert_eq!(
+        read_records(&mut rx, server.take_output()),
+        vec![(ContentType::Alert, vec![2, 10])]
+    );
+    // And in the clear, before any key.
+    let mut server = Server::new(both_creds(), random(9)).unwrap();
+    server.close().unwrap();
+    let mut rx = Tls12Receiver::new();
+    assert_eq!(
+        read_records(&mut rx, server.take_output()),
+        vec![(ContentType::Alert, vec![1, 0])]
+    );
+    let mut wire = Vec::new();
+    Tls12Sender::new()
+        .write(ContentType::ApplicationData, b"early", &mut wire)
+        .unwrap();
+    assert!(matches!(
+        server.handle_input(&wire),
+        Err(Error::Alert(Alert::UnexpectedMessage))
+    ));
+    assert_eq!(
+        read_records(&mut rx, server.take_output()),
+        vec![(ContentType::Alert, vec![2, 10])]
+    );
 }
 
 #[test]

@@ -1107,6 +1107,119 @@ fn tls12_resumption_by_ticket() {
 }
 
 #[test]
+fn tls12_a_renewed_ticket_keeps_the_age_of_the_session() {
+    // A renewed ticket (RFC 5077 section 3.3) carries the same main secret, so it carries the same creation time:
+    // `max_age_secs` bounds the session, not the last ticket. Renewed at 0.9 of the limit, the session is over when
+    // the original handshake is older than the limit, however young the ticket is.
+    let (suite, group) = (0xc02b, X25519);
+    let max_age_secs = 100;
+    let server = |now: u64| {
+        let mut rs = res12(None, true, now);
+        rs.renew_tickets = true;
+        rs.max_age_secs = max_age_secs;
+        server12(creds12(), Some(rs))
+    };
+    let cache = cache_support::cache12(4);
+    let mut store = MemorySessionStore::new(4, policy());
+    first12(suite, group, true, &cache, &mut store);
+    // At 0.9 of the limit: resumed, and the ticket is replaced.
+    let renewal = T0 + 90_000;
+    let old = ticket_of(&mut store, renewal);
+    let r = Resume12::from_store(&mut store, NAME, policy(), renewal);
+    let mut c2 = client12(cfg12(suite, group), 2, Some(r));
+    c2.now = renewal;
+    let mut s2 = server(renewal);
+    run(&mut c2, &mut s2, usize::MAX).unwrap();
+    hs12_done(&mut c2, &mut s2);
+    assert!(c2.t.resumed() && s2.t.handshake().resumed());
+    c2.t.update_store(&mut store, renewal);
+    let renewed = ticket_of(&mut store, renewal);
+    assert_ne!(old, renewed, "the server renewed the ticket");
+    // Just inside the limit the renewed ticket resumes; one millisecond later the session is too old, 10 s after
+    // the renewal, and the server falls back to a full handshake.
+    for (now, resumed) in [(T0 + 99_999, true), (T0 + 100_000, false)] {
+        // The store is not updated in between: both attempts present the renewed ticket.
+        assert_eq!(ticket_of(&mut store, now), renewed);
+        let r = Resume12::from_store(&mut store, NAME, policy(), now);
+        let mut c3 = client12(cfg12(suite, group), 3, Some(r));
+        c3.now = now;
+        let mut s3 = server(now);
+        run(&mut c3, &mut s3, usize::MAX).unwrap();
+        hs12_done(&mut c3, &mut s3);
+        assert_eq!(
+            (c3.t.resumed(), s3.t.handshake().resumed()),
+            (resumed, resumed),
+            "at {now}"
+        );
+        exchange(&mut c3, &mut s3, usize::MAX);
+    }
+}
+
+/// The `ticket_lifetime_hint` of the NewSessionTicket in a server flight that is still in the clear (the abbreviated
+/// handshake sends it before the ChangeCipherSpec, RFC 5077 section 3.3).
+fn ticket_hint_in_flight(flight: &[u8]) -> u32 {
+    let mut messages = Vec::new();
+    let mut rest = flight;
+    // Handshake records (type 22) up to the ChangeCipherSpec.
+    while rest.len() >= 5 && rest[0] == 22 {
+        let n = usize::from(u16::from_be_bytes([rest[3], rest[4]]));
+        messages.extend_from_slice(&rest[5..5 + n]);
+        rest = &rest[5 + n..];
+    }
+    let mut m = &messages[..];
+    while m.len() >= 4 {
+        let n = usize::from(u16::from_be_bytes([m[2], m[3]])) + (usize::from(m[1]) << 16);
+        if m[0] == 4 {
+            return u32::from_be_bytes([m[4], m[5], m[6], m[7]]);
+        }
+        m = &m[4 + n..];
+    }
+    panic!("no NewSessionTicket in the flight");
+}
+
+#[test]
+fn tls12_a_renewed_ticket_hints_at_what_is_left_of_the_session() {
+    // The ticket_lifetime_hint is relative to when the ticket is received (RFC 5077 section 3.3). A renewed ticket
+    // expires with its session, so its hint is what is left of `max_age_secs`, not the configured hour: a client
+    // that follows the hint does not keep a ticket the server will refuse.
+    let (suite, group) = (0xc02b, X25519);
+    let cache = cache_support::cache12(4);
+    let mut store = MemorySessionStore::new(4, policy());
+    first12(suite, group, true, &cache, &mut store);
+    // (clock at the renewal, the configured hint, the hint on the wire) under a limit of 100 s.
+    for (after_ms, configured, want) in [
+        (90_000, 3600, 10),
+        (90_001, 3600, 10),
+        (99_999, 3600, 1),
+        (0, 3600, 100),
+        (90_000, 5, 5),
+        (90_000, 0, 0),
+    ] {
+        let now = T0 + after_ms;
+        // The store is not updated in between: every round renews the ticket of the first handshake.
+        let r = Resume12::from_store(&mut store, NAME, policy(), now);
+        let mut c = client12(cfg12(suite, group), 2, Some(r));
+        c.now = now;
+        let mut rs = res12(None, true, now);
+        rs.renew_tickets = true;
+        rs.max_age_secs = 100;
+        rs.ticket_lifetime_hint_secs = configured;
+        let mut s = server12(creds12(), Some(rs));
+        s.feed(&c.take_out()).unwrap();
+        let flight = s.take_out();
+        assert_eq!(
+            ticket_hint_in_flight(&flight),
+            want,
+            "{after_ms} ms after the handshake, configured {configured}"
+        );
+        c.feed(&flight).unwrap();
+        run(&mut c, &mut s, usize::MAX).unwrap();
+        hs12_done(&mut c, &mut s);
+        assert!(c.t.resumed() && s.t.handshake().resumed());
+    }
+}
+
+#[test]
 fn tls12_resumption_falls_back_to_a_full_handshake() {
     let (suite, group) = (0xc02b, X25519);
     let later = T0 + 10_000;
