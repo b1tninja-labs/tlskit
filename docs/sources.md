@@ -759,3 +759,29 @@ CertificateVerify, and a server that receives one MUST abort with `illegal_param
 pair, ¶12 to ¶15 the pairs a server assumes when the extension is absent; no erratum on the section). The rule for an absent extension is this crate's
 reading of the two documents together: RFC 9155 does not withdraw ¶12 to ¶15, so the hello stands for SHA-1 pairs the server must not sign with, and no
 signed suite is eligible. Rows `U9155-*` of `docs/compliance/rfc5246-updates.tsv`.
+
+## The legacy server's hostile-input checks and RSA premaster (branch `audit-w1-h`, 2026-12-25)
+
+Status first (`rfc_info`, `rfc_read` headers): RFC 5246 OBSOLETE (RFC 9846); RFC 4346 HISTORIC and OBSOLETE; RFC 4366 OBSOLETE (RFC 5246 and RFC 6066);
+RFC 5746 PROPOSED STANDARD, current, no errata; RFC 7507 OBSOLETE, obsoleted by RFC 8996, no errata (no later text restates the server rule for TLS 1.0
+and 1.1, which RFC 8996 says MUST NOT be used); RFC 7627 OBSOLETE (RFC 9846), no errata; RFC 8422 OBSOLETE (RFC 9846). Read through `rfc_read`:
+
+- RFC 5246 §7.4.7.1 whole (L3269-3437; no erratum on the section): ¶9-10 the version in the block is `ClientHello.client_version`, not the negotiated one;
+  ¶12-15 the first construction (`client_version || R` on a padding or length defect, else `client_version || M[2..47]`); ¶17-20 the alternative that
+  compares `M[0..1]`; ¶21 the first is RECOMMENDED; ¶22 no alert, continue with a random premaster secret, and nothing may leak through timing.
+  `src/tls10_server.rs` uses the first construction, as `src/tls12_server.rs` does.
+- RFC 4346 §7.4.7.1 ¶9-15 (L2715-2803): the TLS 1.1 text only says to go on with a random 48-octet value on a badly formatted block (¶10) and that a
+  server MAY check the version and should then randomize rather than alert (¶15). The first construction of RFC 5246 satisfies both.
+- RFC 4346 §7.2.2 ¶25 (`no_renegotiation`, always a warning, sent by the server in answer to a hello after the initial handshake; the one verified erratum on
+  §7.2.2, eid 1896, is about `decryption_failed` and was read through `rfc_errata`: no effect here) and §7.4.1.1 (hello request).
+- RFC 4366 §2.3 ¶9-11: an extension type MUST NOT appear in the server hello unless the client hello had it; there MUST NOT be more than one extension
+  of the same type. It names no alert for a duplicate: `illegal_parameter` is this crate's choice, the same as the TLS 1.2 server's.
+- RFC 5746 §3.6 whole: ¶3 the server MUST verify that `renegotiated_connection` is empty and abort otherwise (no alert named: `handshake_failure` here, as
+  in `src/tls12_server.rs`); ¶5 and ¶8 the empty extension in answer to the extension or to the SCSV, the one exception to the rule on unsolicited extensions.
+- RFC 7507 §3 ¶1-4: the fatal `inappropriate_fallback` when the SCSV is present and the server's highest supported version is above
+  `ClientHello.client_version`, unless `protocol_version` is the answer; the alert's record version is the client's version or the record version the client
+  used; a version disabled by configuration is not "supported" (so the ceiling of `ServerConfig::max_version` is the measure).
+- RFC 7627 §5.1 ¶1: the `extension_data` of `extended_master_secret` is empty.
+- RFC 8422 §5.1.2 (the list has at least one entry; ¶3 a list without the uncompressed format is `illegal_parameter` when the client named a curve of that
+  document, applied here to every such list) and §5.2 ¶3 (the server's `ec_point_formats` answers a hello that carried it, for an ECC suite).
+- Not read: RFC 2246 again for this change (the 2026-12-05 reading of 7.4.7.1 stands); [KPR03].
