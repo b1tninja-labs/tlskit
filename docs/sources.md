@@ -641,3 +641,12 @@ For `tests/client_hardening13.rs` and the changes to `src/tls13.rs` and `src/tls
 - Not built, and so not claimed: an advertised limit below 2^14 + 1 with its `record_overflow` (paragraph 8), the
   server side, TLS 1.2 and DTLS (paragraph 13), and RFC 8449 §5 beyond what the earlier entry read. Early data leaves
   before the server's answer and is not held to it.
+- Review of the same branch (2026-12-25), through `rfc_read`: RFC 8449 §5 whole (paragraph 1: a client treats receipt
+  of both `max_fragment_length` and `record_size_limit` as a fatal error and should send `illegal_parameter`; built,
+  superseding "§5 beyond what the earlier entry read" above). RFC 9846 §5.4 paragraph 6 (the full encoded
+  TLSInnerPlaintext does not exceed 2^14 + 1 octets, and a reduced limit applies to content type and padding too) and
+  §5.2 paragraph 13 (`record_overflow` for a TLSCiphertext length over 2^14 + 256). Read against RFC 8449 §4
+  paragraphs 5 and 8: the TLS 1.3 receiver (`src/record_tls13.rs`) does not count padding, so the value 2^14 + 1 this
+  client may advertise is not enforced for a padded record. Not built here (the record layer is another package's);
+  an `[open]` row of `ROADMAP.md` and an ignored test hold it. The extension type of `max_fragment_length` (1) is
+  the constant the TLS 1.2 engine already has (`tls12_msg::extension_type`), not re-read.

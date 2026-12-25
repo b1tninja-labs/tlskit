@@ -999,7 +999,8 @@ impl<A: Authenticator> Client<A> {
         self.events.push_back(Event::TruncatedClose);
     }
 
-    /// Closes the write side with `close_notify`.
+    /// Closes the write side with `close_notify`. Before the handshake has completed this ends the handshake too (see
+    /// [`Handshake::close`]): what the server sends next is not read, and `handle_input` reports `unexpected_message`.
     pub fn close(&mut self) {
         self.hs.close();
         let _ = self.pump();

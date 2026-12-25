@@ -240,10 +240,12 @@ pub enum ClientExtension {
     /// [`Handshake::server_extensions`].
     ///
     /// `record_size_limit` (type 28, RFC 8449) is the exception. It is accepted here only with the value 2^14 + 1
-    /// (`[0x40, 0x01]`), the largest record TLS 1.3 has, which this crate's record layer enforces anyway; a smaller
-    /// value is `Error::Unsupported`, because no engine enforces it on what it receives. The server's answer is
-    /// checked and kept ([`Handshake::peer_record_size_limit`]) and [`crate::tls13::Client`] applies it to what it
-    /// sends.
+    /// (`[0x40, 0x01]`), the largest record TLS 1.3 has; a smaller value is `Error::Unsupported`, because no engine
+    /// enforces it on what it receives. (The record layer holds a received record to 2^14 octets of content and
+    /// 2^14 + 256 of ciphertext; it does not count padding, so a padded record whose TLSInnerPlaintext is longer than
+    /// 2^14 + 1 octets is still accepted: `ROADMAP.md`, the open `record_size_limit` row.) The server's answer is
+    /// checked and kept ([`Handshake::peer_record_size_limit`]), [`crate::tls13::Client`] applies it to what it
+    /// sends, and an answer that also holds `max_fragment_length` is `illegal_parameter` (RFC 8449 section 5).
     Raw {
         /// The extension type.
         typ: u16,
@@ -1613,8 +1615,9 @@ impl<A: Authenticator> Handshake<A> {
                 ));
             }
             // RFC 8449 section 4: a TLS endpoint must answer a record over the limit it advertised with
-            // `record_overflow`. The receiving side here enforces only the protocol's own maximum, 2^14 + 1 octets of
-            // TLSInnerPlaintext in TLS 1.3, so that is the one value a caller may advertise.
+            // `record_overflow`. The receiving side here knows only the protocol's own bounds (2^14 octets of content,
+            // 2^14 + 256 of ciphertext), so the protocol's maximum, 2^14 + 1, is the one value a caller may advertise.
+            // Padding is not counted on receipt, which that value asks for as well: an open row of `ROADMAP.md`.
             if let ClientExtension::Raw { typ, data } = e
                 && *typ == ext::RECORD_SIZE_LIMIT
                 && data.as_slice() != MAX_RECORD_SIZE_LIMIT.to_be_bytes()
@@ -2552,6 +2555,16 @@ impl<A: Authenticator> Handshake<A> {
             }
             kept.push((e.typ, e.data.to_vec()));
         }
+        // RFC 8449 section 5: a client treats an answer that holds both `max_fragment_length` and `record_size_limit`
+        // as a fatal error (`illegal_parameter`). Both can only have been offered as raw extensions.
+        if self.peer_record_size_limit.is_some()
+            && exts
+                .iter()
+                .any(|e| e.typ == crate::tls12_msg::extension_type::MAX_FRAGMENT_LENGTH)
+        {
+            self.peer_record_size_limit = None;
+            return Err(alert(Alert::IllegalParameter));
+        }
         self.server_extensions = kept;
         // RFC 7250 section 4.2: the server's choice is one octet and one of the types this client offered.
         for e in &exts {
@@ -3277,12 +3290,26 @@ impl<A: Authenticator> Handshake<A> {
     }
 
     /// Closes the write side with `close_notify` (RFC 9846, section 6.1). Nothing else is sent afterwards.
+    ///
+    /// Before the handshake has completed that ends the handshake as well: the client's Finished can no longer be
+    /// sent, so the engine reads no further message (`unexpected_message` from [`Handshake::handle_message`], with
+    /// nothing queued), makes no signature, yields no keys and never reports completion, and its secrets are dropped.
     pub fn close(&mut self) {
         if !self.closure.write && self.state != State::Failed {
             self.closure.write = true;
             self.out.push_back(Action::Alert(Alert::CloseNotify));
-            if self.state == State::Connected && self.closure.peer {
-                self.state = State::Closed;
+            match self.state {
+                State::Connected => {
+                    if self.closure.peer {
+                        self.state = State::Closed;
+                    }
+                }
+                State::Closed | State::Failed => {}
+                _ => {
+                    // `fail` queues nothing here: the state is set first, so the close_notify stays the last action.
+                    self.state = State::Failed;
+                    self.fail(Alert::CloseNotify);
+                }
             }
         }
     }

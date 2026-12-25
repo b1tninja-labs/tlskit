@@ -12,10 +12,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use tlskit::aead::Aead;
 use tlskit::auth::{
     Authenticator, ClientAuth, ClientAuthConfig, ClientCredential, ClientSigner, ServerAuth,
     SignatureScheme, Verdict,
 };
+use tlskit::gcm::Aes128Gcm;
 use tlskit::hash::Hash;
 use tlskit::hkdf;
 use tlskit::hmac::Hmac;
@@ -339,22 +341,88 @@ fn a_certificate_request_after_close_is_not_answered() {
 
 #[test]
 fn close_before_the_server_flight_is_the_last_thing_written() {
-    // Compatibility mode, so that the flight that is not written would have begun with a ChangeCipherSpec.
+    // Compatibility mode, so that the flight that is not written would have begun with a ChangeCipherSpec; and the
+    // server asks for a certificate, so that it would have held a signature made with the caller's key.
+    let signed = Arc::new(AtomicUsize::new(0));
     let mut cfg = client_config();
     cfg.compatibility_mode = true;
     let mut inputs = client_inputs();
     inputs.legacy_session_id = vec![0x44; 32];
-    let mut s = server_with(server_config());
+    let mut server = server_config();
+    server.client_auth = Some(ClientAuthConfig::required());
+    let mut s = server_with(server).with_client_authenticator(Box::new(AcceptAll));
     let mut c = Client::new(cfg, inputs, AcceptAll).expect("client");
+    c.set_client_credentials(vec![ClientCredential::new(
+        vec![vec![0x30; 80]],
+        Box::new(CountingSigner(signed.clone())),
+    )]);
     s.handle_input(&c.take_output()).unwrap();
     c.close();
     assert_eq!(c.take_output(), plain_record(21, &[1, 0]));
     let flight = s.take_output();
     assert_eq!(records(&flight)[1], plain_record(20, &[1]));
-    let _ = c.handle_input(&flight);
+    // The handshake ended with the close_notify: its Finished can no longer be sent, so the server's flight is not
+    // read. No completion is reported, no key is kept and nothing is signed.
+    assert_eq!(
+        c.handle_input(&flight),
+        Err(Error::Alert(Alert::UnexpectedMessage))
+    );
+    assert_eq!(c.poll_event(), None, "HandshakeComplete or an alert");
+    assert_eq!(signed.load(Ordering::SeqCst), 0, "a CertificateVerify");
     assert!(c.take_output().is_empty(), "a flight after close_notify");
     assert_eq!(c.take_flight(), None);
     assert!(!c.is_connected());
+    let secrets = c.handshake().secrets();
+    assert!(secrets.client_handshake_traffic_secret().is_none());
+    assert!(secrets.client_application_traffic_secret().is_none());
+    assert!(secrets.server_application_traffic_secret().is_none());
+}
+
+#[test]
+fn the_engine_ends_the_handshake_at_its_close_notify() {
+    // The same for a caller that drives `Handshake` with a record layer of its own: after close() before completion
+    // the engine reads no handshake message and queues nothing, whatever the caller does with what it would have
+    // been told to send.
+    let signed = Arc::new(AtomicUsize::new(0));
+    let mut c = Handshake::new(client_config(), client_inputs(), AcceptAll).expect("client");
+    c.set_client_credentials(vec![ClientCredential::new(
+        vec![vec![0x30; 80]],
+        Box::new(CountingSigner(signed.clone())),
+    )]);
+    let inputs = ServerInputs {
+        random: [0x5a; 32],
+        x25519_secret: Some([0x21; 32]),
+        p256_secret: Some([0x22; 32]),
+        p384_secret: Some([0x23; 48]),
+    };
+    let mut server = server_config();
+    server.client_auth = Some(ClientAuthConfig::required());
+    let mut s = ServerHandshake::new(server, inputs, DummySigner)
+        .expect("server")
+        .with_client_authenticator(Box::new(AcceptAll));
+    for m in sent(|| c.poll()) {
+        s.handle_message(&m).unwrap();
+    }
+    let flight = sent(|| s.poll());
+    let types: Vec<u8> = flight.iter().map(|m| m[0]).collect();
+    assert_eq!(types, [2, 8, 13, 11, 15, 20]);
+    // The ServerHello is read; the close comes in the middle of the server's flight.
+    c.handle_message(&flight[0]).unwrap();
+    while c.poll().is_some() {}
+    c.close();
+    assert!(matches!(c.poll(), Some(Action::Alert(Alert::CloseNotify))));
+    assert!(c.poll().is_none());
+    for m in &flight[1..] {
+        assert_eq!(
+            c.handle_message(m),
+            Err(Error::Alert(Alert::UnexpectedMessage))
+        );
+        assert!(c.poll().is_none(), "an action after close_notify");
+    }
+    assert!(!c.is_connected());
+    assert_eq!(signed.load(Ordering::SeqCst), 0, "a CertificateVerify");
+    assert!(c.secrets().client_handshake_traffic_secret().is_none());
+    assert!(c.secrets().client_application_traffic_secret().is_none());
 }
 
 /// The handshake messages among the actions `poll` yields until it has none.
@@ -750,5 +818,121 @@ fn a_record_size_limit_out_of_range_from_the_server_is_illegal_parameter() {
     assert_eq!(
         c.handle_input(&wire),
         Err(Error::Alert(Alert::UnsupportedExtension))
+    );
+}
+
+#[test]
+fn an_answer_with_both_max_fragment_length_and_record_size_limit_is_illegal_parameter() {
+    // RFC 8449 section 5: a client treats receipt of both as a fatal error. A caller can offer both as raw
+    // extensions (max_fragment_length is type 1, RFC 6066 section 4; the value 1 is 2^9).
+    let both = || {
+        let mut cfg = limit_config(0x4001);
+        cfg.extensions.push(ClientExtension::Raw {
+            typ: 1,
+            data: vec![1],
+        });
+        cfg
+    };
+    let fragment_length = [0, 1, 0, 1, 1];
+    for limit_first in [false, true] {
+        let answer = if limit_first {
+            [&limit_extension(64)[..], &fragment_length].concat()
+        } else {
+            [&fragment_length[..], &limit_extension(64)].concat()
+        };
+        let f = server_flight(both(), server_config(), Vec::new());
+        let wire = f.with_encrypted_extensions(&answer);
+        let mut c = f.client;
+        assert_eq!(
+            c.handle_input(&wire),
+            Err(Error::Alert(Alert::IllegalParameter))
+        );
+        assert!(c.is_dead());
+        assert_eq!(c.handshake().peer_record_size_limit(), None);
+        assert_eq!(
+            c.poll_event(),
+            Some(Event::AlertSent(Alert::IllegalParameter))
+        );
+    }
+    // The controls: either one alone, offered the same way, is an answer the engine takes.
+    let f = server_flight(both(), server_config(), Vec::new());
+    let wire = f.with_encrypted_extensions(&limit_extension(64));
+    let mut c = f.client;
+    c.handle_input(&wire).unwrap();
+    assert_eq!(c.handshake().peer_record_size_limit(), Some(64));
+    let f = server_flight(both(), server_config(), Vec::new());
+    let wire = f.with_encrypted_extensions(&fragment_length);
+    let mut c = f.client;
+    c.handle_input(&wire).unwrap();
+    assert_eq!(c.poll_event(), Some(Event::HandshakeComplete));
+    assert_eq!(c.handshake().peer_record_size_limit(), None);
+}
+
+/// One protected record under `secret` (TLS_AES_128_GCM_SHA256) with this TLSInnerPlaintext, which the crate's sender
+/// would not write: key and IV by RFC 9846 section 7.3, the nonce of the first record by section 5.3.
+fn seal_first_record(secret: &[u8], mut inner: Vec<u8>) -> Vec<u8> {
+    let mut key = [0u8; 16];
+    let mut iv = [0u8; 12];
+    hkdf::expand_label::<Sha256>(secret, b"key", b"", &mut key).unwrap();
+    hkdf::expand_label::<Sha256>(secret, b"iv", b"", &mut iv).unwrap();
+    let mut record = vec![23, 3, 3];
+    record.extend_from_slice(&u16::try_from(inner.len() + 16).unwrap().to_be_bytes());
+    inner.extend_from_slice(&[0u8; 16]);
+    Aes128Gcm::new(&key)
+        .unwrap()
+        .seal(&iv, &record, &mut inner)
+        .unwrap();
+    record.extend_from_slice(&inner);
+    record
+}
+
+/// A client that advertised 2^14 + 1, was answered, and completed; and the server's application traffic secret.
+fn limit_advertised() -> (Client<AcceptAll>, Vec<u8>) {
+    let f = server_flight(limit_config(0x4001), server_config(), Vec::new());
+    assert_eq!(f.suite, Tls13Suite::Aes128GcmSha256);
+    let wire = f.with_encrypted_extensions(&limit_extension(0x4001));
+    let mut c = f.client;
+    c.handle_input(&wire).unwrap();
+    assert_eq!(c.poll_event(), Some(Event::HandshakeComplete));
+    let _ = c.take_output();
+    let secret = c
+        .handshake()
+        .secrets()
+        .server_application_traffic_secret()
+        .unwrap()
+        .to_vec();
+    (c, secret)
+}
+
+#[test]
+fn a_full_record_within_the_advertised_limit_is_read() {
+    // The control for the open test below: the hand-sealed record is a good one. 2^14 octets of content and the
+    // content type octet are 2^14 + 1 octets of TLSInnerPlaintext, the limit this client advertised.
+    let (mut c, secret) = limit_advertised();
+    let mut inner = vec![7u8; 1 << 14];
+    inner.push(23);
+    c.handle_input(&seal_first_record(&secret, inner)).unwrap();
+    assert_eq!(
+        c.poll_event(),
+        Some(Event::ApplicationData(vec![7u8; 1 << 14]))
+    );
+}
+
+#[test]
+#[ignore = "not implemented: the TLS 1.3 receiver does not count padding against the advertised record_size_limit (src/record_tls13.rs, audit package W3-A)"]
+fn a_padded_record_over_the_advertised_record_size_limit_is_record_overflow() {
+    // RFC 8449 section 4: the limit counts the whole TLSInnerPlaintext, padding included (paragraph 5), and a TLS
+    // endpoint that receives a record over the limit it advertised answers with record_overflow (paragraph 8). Here:
+    // 2^14 octets of content, the content type octet and one octet of padding, 2^14 + 2 in all.
+    let (mut c, secret) = limit_advertised();
+    let mut inner = vec![7u8; 1 << 14];
+    inner.extend_from_slice(&[23, 0]);
+    assert_eq!(
+        c.handle_input(&seal_first_record(&secret, inner)),
+        Err(Error::Alert(Alert::RecordOverflow))
+    );
+    assert_eq!(
+        c.poll_event(),
+        Some(Event::AlertSent(Alert::RecordOverflow))
     );
 }

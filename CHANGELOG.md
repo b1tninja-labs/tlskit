@@ -34,7 +34,9 @@ These are defects of 0.1.0, fixed here.
   dropped once the peer's Finished has verified.
 * The TLS 1.3 client (`tls13::Client`) still wrote after its own `close_notify`: a `KeyUpdate` answer, the answer to a
   post-handshake `CertificateRequest` (with a signature made by the caller's key) or an error alert. Nothing is written
-  after `close_notify` now, and no signature is made.
+  after `close_notify` now, and no signature is made. A `close` before the handshake has completed ends the handshake:
+  the client used to go on to read the server's flight, sign a CertificateVerify when asked for a certificate, install
+  the application keys and report `HandshakeComplete`, although its Finished was never sent.
 * The TLS 1.3 client that found handshake octets after the server's Finished in the same record sent its whole flight
   (with a client certificate: Certificate and a CertificateVerify signed with the caller's key) before the
   `unexpected_message` alert. It now sends the alert alone, and signs nothing.
@@ -97,6 +99,10 @@ Behaviour of `tls13::Client` and `tls13::Handshake` (the hardening of the TLS 1.
 
 * `tls13::ClientExtension::Raw` with type 28 (`record_size_limit`) is `Error::Unsupported` unless its body is
   `[0x40, 0x01]` (2^14 + 1). A server's answer below 64 or above 2^14 + 1 ends the handshake with `illegal_parameter`.
+  So does an answer that holds both `record_size_limit` and `max_fragment_length` (RFC 8449 section 5). Not yet done:
+  a received record is not held to 2^14 + 1 octets with its padding counted (`ROADMAP.md`, the open row).
+* `tls13::Handshake::close` (and `tls13::Client::close`) before the handshake has completed ends it: every later
+  `handle_message` is `unexpected_message` with nothing queued, and the secrets are dropped.
 * `tls13::Client` no longer queues the answer to a server's `KeyUpdate` request inside `handle_input`: it is written
   by the next `send_application_data` or `key_update`, or by `take_output`, or by `take_flight` when no other flight
   is queued. A caller that reads the output only through those calls sees the same octets, once per run of requests.
