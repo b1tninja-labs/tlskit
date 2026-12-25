@@ -1031,8 +1031,11 @@ fn the_server_enforces_max_early_data_size_and_retires_epoch_1() {
 
 #[test]
 fn a_bad_binder_is_refused_before_any_state_when_the_cookie_exchange_is_skipped() {
-    // With `skip_cookie_for_psk` the server verifies the binder of the first ClientHello itself: a wrong one ends the
-    // handshake with decrypt_error and nothing but the alert goes back, so the shortcut is no amplifier.
+    // With `skip_cookie_for_psk` the server verifies the binder of the first ClientHello itself. A wrong one earns no
+    // shortcut: the source address of that ClientHello is unproven, so the server neither ends nor answers with an
+    // alert (RFC 9147 section 4.5.2 paragraph 1). It runs the cookie exchange, keeps nothing, and refuses the binder
+    // with decrypt_error in the second ClientHello, whose cookie shows that the address receives. Nothing larger than
+    // the ClientHello goes back at any point, so the shortcut is no amplifier.
     let (mut ts, _) = first_handshake(1200, lossless(), 90, None);
     let t = ts.remove(0);
     let mut wrong = t.psk().to_vec();
@@ -1063,14 +1066,22 @@ fn a_bad_binder_is_refused_before_any_state_when_the_cookie_exchange_is_skipped(
     psk.skip_cookie_for_psk = true;
     let mut server = new_server(server_cfg(1200), 190).with_psks(psk);
     let hello = client.poll_transmit().unwrap();
-    let r = server.handle_datagram(100_010, &hello);
+    assert_eq!(server.handle_datagram(100_010, &hello), Ok(()));
+    let retry = server.poll_transmit().expect("a HelloRetryRequest");
+    assert!(retry.len() < hello.len() && server.poll_transmit().is_none());
+    assert_eq!(retry[0], 22, "a handshake record, not an alert");
+    assert!(server.is_stateless() && !server.is_closed());
+    client.handle_datagram(100_020, &retry).unwrap();
+    let second = client.poll_transmit().expect("a second ClientHello");
+    let r = server.handle_datagram(100_030, &second);
     assert_eq!(r, Err(Error::Alert(Alert::DecryptError)));
+    assert!(server.is_closed());
     let mut out = 0;
     while let Some(d) = server.poll_transmit() {
         out += d.len();
-        assert!(d.len() < hello.len(), "an alert, not a handshake flight");
+        assert!(d.len() < second.len(), "an alert, not a handshake flight");
     }
-    assert!(out > 0 && out < hello.len());
+    assert!(out > 0 && out < second.len());
 }
 
 struct Locked(Mutex<tlskit::tls13_server_resume::LedgerState>);
@@ -2253,4 +2264,153 @@ fn a_dual_stack_server_serves_whichever_version_the_client_speaks() {
     assert_eq!(complete_version(&cev), None);
     assert_eq!(s.version(), Some(Version::Dtls13));
     assert!(!s.is_established());
+}
+
+type DualEcdsaServer = DualServer<tlskit::signer::EcdsaSigner>;
+
+fn dual_server(pmtu: usize, seed: u64) -> DualEcdsaServer {
+    DualServer::new(Some(server13(pmtu, seed)), Some(server12(pmtu, seed + 1))).unwrap()
+}
+
+/// Runs the datagrams between one client and a table of dual-stack servers at the address `key` until both are quiet,
+/// with the timers due in the five seconds after `start`.
+fn dual_table_pump(
+    table: &mut tlskit::dtls13_assoc::AssociationTable<u32, DualEcdsaServer>,
+    key: u32,
+    client: &mut dyn End,
+    start: u64,
+) -> Vec<tlskit::dtls13_assoc::Delivery> {
+    let mut deliveries = Vec::new();
+    let mut now = start;
+    for _ in 0..400 {
+        let mut moved = false;
+        while let Some(d) = client.tx() {
+            moved = true;
+            if let Ok(v) = table.handle_datagram(&key, now, &d, || Ok(dual_server(1200, 90))) {
+                deliveries.push(v);
+            }
+        }
+        while let Some((k, d)) = table.poll_transmit() {
+            moved = true;
+            if k == key {
+                client.rx(now, &d);
+            }
+        }
+        if !moved {
+            let due = [client.deadline(), table.next_deadline()]
+                .into_iter()
+                .flatten()
+                .min();
+            match due {
+                Some(t) if t <= start + 5000 => {
+                    now = now.max(t);
+                    client.timeout(now);
+                    table.handle_timeout(now);
+                }
+                _ => break,
+            }
+        }
+    }
+    deliveries
+}
+
+/// RFC 9147 section 5.1 paragraphs 2 and 3, for the dual-stack server: before it has chosen a version it holds a
+/// ClientHello buffer of its own, and that buffer and the place of the server in an association table are as open to
+/// a spoofed source address as those of the DTLS 1.3 server. A forged fragment must not keep the genuine ClientHello
+/// of an address out, and a ClientHello that is answered with a HelloRetryRequest or a HelloVerifyRequest must not
+/// hold a place in the table.
+#[test]
+fn a_dual_stack_server_keeps_nothing_for_an_unproven_address() {
+    use tlskit::dtls13_assoc::{AssociationTable, Delivery};
+    let body = ScriptedClient::new(ClientOpts::default()).client_hello_body();
+    let whole = plain_record(22, 0xFEFD, 0, &dtls_fragment(1, body.len(), 0, 0, &body));
+    let mut conflicting = body[..8].to_vec();
+    conflicting[7] ^= 1;
+    for (what, forged) in [
+        (
+            "another length",
+            dtls_fragment(1, body.len() + 5, 0, 0, &[0xFE]),
+        ),
+        (
+            "other octets",
+            dtls_fragment(1, body.len(), 0, 0, &conflicting),
+        ),
+    ] {
+        let mut s = dual_server(1200, 80);
+        s.handle_datagram(0, &plain_record(22, 0xFEFD, 7, &forged))
+            .unwrap();
+        assert_eq!((s.version(), s.poll_transmit()), (None, None), "{what}");
+        // Days later, the client of that address.
+        s.handle_datagram(500_000_000, &whole).unwrap();
+        assert_eq!(s.version(), Some(Version::Dtls13), "{what}");
+        let hrr = s.poll_transmit().expect(what);
+        assert_eq!((hrr[0], hrr[13]), (22, 2), "{what}: a HelloRetryRequest");
+    }
+
+    // In a table: ClientHellos of both versions from any number of addresses leave it empty.
+    let mut table: AssociationTable<u32, DualEcdsaServer> = AssociationTable::new(2);
+    let make = || Ok(dual_server(1200, 90));
+    let hello12 = tlskit::dtls::Client::new(
+        dual_config(1200).v12,
+        tls12_random(8),
+        DualAuth::default(),
+        0,
+    )
+    .unwrap()
+    .poll_transmit()
+    .unwrap();
+    for address in 0..50u32 {
+        for hello in [&whole, &hello12] {
+            assert_eq!(
+                table.handle_datagram(&address, 0, hello, make),
+                Ok(Delivery::Stateless),
+                "address {address}"
+            );
+            assert_eq!(table.len(), 0, "address {address}");
+        }
+    }
+    let mut answers = Vec::new();
+    while let Some((_, d)) = table.poll_transmit() {
+        // A HelloRetryRequest is a ServerHello (2), a HelloVerifyRequest has its own type (3).
+        answers.push(d[13]);
+    }
+    assert_eq!(answers.len(), tlskit::dtls13_assoc::UNSENT_LIMIT);
+    assert!(answers.chunks(2).all(|pair| pair == [2, 3]), "{answers:?}");
+    // Part of a ClientHello holds a place only until someone needs it.
+    let piece = plain_record(
+        22,
+        0xFEFD,
+        0,
+        &dtls_fragment(1, body.len(), 0, 0, &body[..40]),
+    );
+    for address in 100..103u32 {
+        assert_eq!(
+            table.handle_datagram(&address, 0, &piece, make),
+            Ok(Delivery::Existing)
+        );
+    }
+    assert_eq!(table.len(), 2);
+    // A client of each version is then served, in the places the fragments held.
+    let mut c13 = Plain13Client(new_client(client_cfg(1200), 81));
+    let deliveries = dual_table_pump(&mut table, 1, &mut c13, 10);
+    assert_eq!(deliveries[..2], [Delivery::Stateless, Delivery::Existing]);
+    assert!(c13.established());
+    assert_eq!(table.active(&1).unwrap().version(), Some(Version::Dtls13));
+    let mut c12 = Plain12Client(
+        tlskit::dtls::Client::new(
+            dual_config(1200).v12,
+            tls12_random(82),
+            DualAuth::default(),
+            0,
+        )
+        .unwrap(),
+    );
+    let deliveries = dual_table_pump(&mut table, 2, &mut c12, 20);
+    assert_eq!(deliveries[..2], [Delivery::Stateless, Delivery::Existing]);
+    assert!(c12.established());
+    assert_eq!(table.active(&2).unwrap().version(), Some(Version::Dtls12));
+    assert!(
+        table.active(&1).unwrap().is_established() && table.active(&2).unwrap().is_established()
+    );
+    assert_eq!(table.len(), 2);
 }

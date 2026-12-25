@@ -88,6 +88,29 @@ is established the old engine is retired (never fed again; kept until its alerts
 is untouched; datagrams that are not hellos go to both engines (trial decryption, section 5.11 paragraph 2: an engine drops what does not
 authenticate under its keys, silently); the table is bounded by `max_addresses`.
 
+Since 2026-12-25 (RFC 9147 section 5.1 paragraphs 2 and 3, read again) the table keeps nothing for an address that has not answered a cookie, as
+`dtls_assoc` does for DTLS 1.2: a datagram without a ClientHello from an unknown address makes no engine (`Delivery::Ignored`); an engine that is
+still stateless after its datagram is dropped at once and what it answered waits in a queue of `UNSENT_LIMIT` datagrams (`Delivery::Stateless`),
+whether it would have been the first engine of the address or a challenger, so `Delivery::Challenger` now comes with the ClientHello whose cookie
+verifies; part of a fragmented ClientHello holds a place only until a client that needs one arrives (`make_room`); `remove` hands an association
+back. `Peer::is_stateless` and `Peer::holds_partial_hello` have defaults that keep an engine as before, and `dtls_dual::Server`
+implements them (below). Tests: `dtls13::spoofed_datagrams_from_any_number_of_addresses_leave_the_association_table_empty`,
+`dtls13::a_full_association_table_still_admits_a_client_that_finishes_the_cookie_exchange`.
+
+After a review of that change (2026-12-25):
+
+* A full table that can give no place up makes no engine for a ClientHello it could not keep. Only a first ClientHello that is whole in its
+  datagram and has no cookie (the `cookie` extension, or the DTLS 1.2 cookie field) still gets an engine, which answers it and is dropped; a
+  second ClientHello, one with a cookie, a fragment or one that does not parse is refused before `make` runs. Section 5.1 paragraph 3 says the
+  cookie is no defence against an address that receives: such a client could otherwise make the server sign once per repeated ClientHello and
+  lose its own ticket to a refusal. An engine that accepts a first ClientHello without a cookie exchange still works before the table refuses.
+  Test: `dtls13::a_full_association_table_does_no_handshake_work_for_a_client_hello_it_cannot_keep`.
+* `dtls_dual::Server` is stateless to the table until the engine it chose accepts a ClientHello, and holds a partial ClientHello while its own
+  buffer does; that buffer starts again with a fragment it cannot take. Not done: used without a table, the dual-stack server still fixes its
+  version on the first whole ClientHello it reads and drops the other engine, whoever sent it. The remedy is to keep both engines until the chosen
+  one holds state (it needs an output queue in the undecided state and changes when `version()` is `Some`). Test:
+  `dtls13_rest::a_dual_stack_server_keeps_nothing_for_an_unproven_address`.
+
 Not done: the table reads no Connection ID, so two live associations at one address are told apart by trial decryption only; the DTLS 1.2 engines do not
 implement `Peer` (that row, RFC 6347 section 4.2.8, stays open). Mutants (`docs/notes/mutations-dtls13-rest.md`, section 4): never promoting the newcomer,
 promoting on the first hello, a hello that always makes an engine, no capacity check, the newcomer or the old engine not fed non-hello datagrams: all killed by

@@ -30,7 +30,7 @@ src/hkdf.rs	apigaps,audit_dtls,audit_hash,audit_record,audit_rsa,audit_tls12,aud
 src/pin.rs	pki
 src/prf.rs	audit_hash,prf,robustness
 src/record.rs	apigaps,audit_dtls,audit_hash,audit_record,audit_rsa,audit_tls12,audit_tls13,auth,bignum,client_auth,cnsa2,compliance_dtls12,compliance_rfc5246,compliance_rfc9846,constant_time,dtls,dtls13,dtls13_rest,dtls_frag,dtls_server,exporter,facade_options,facade_resume,fuzz_sweep,groups,hash,hkdf,hmac,legacy_tls,legacy_tls_facade,loopback,md5,noleak,pk_speed,prf,psk_early,rdp_needs,record,record_version,resume,review13,review_dtls,review_wave3,rfc9973,robustness,robustness_servers,rsa,send,server_hardening12,server_hardening13,sigverify,smallfixes,tls12,tls12_cbc,tls12_resume,tls12_server,tls13,tls13_mldsa,tls13_mlkem,tls13_server,tls_facade,traces,wipe,wycheproof,wycheproof_extra
-src/dtls13_assoc.rs	dtls13,noleak
+src/dtls13_assoc.rs	dtls13,dtls13_rest,noleak
 src/dtls13_auth.rs	=dtls13_client,dtls13_server
 src/dtls13_psk.rs	cnsa2,dtls13_rest,noleak,rfc9973
 src/dtls_dual.rs	compliance_dtls12,dtls13_rest,noleak

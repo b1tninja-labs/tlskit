@@ -723,6 +723,12 @@ impl<S: Signer> Server<S> {
     }
 
     /// Reassembles the first ClientHello out of the plaintext handshake records of `datagram`.
+    ///
+    /// The buffer belongs to no one: every fragment in it came from an address nothing has vouched for. A fragment it
+    /// cannot take (another `message_seq`, another length, other octets where it already has some) does not lose to
+    /// what is held: the buffer starts again with that fragment, as the scratch buffer of
+    /// [`crate::dtls13_server::Server`] does, so a forged fragment cannot keep the genuine ClientHello of an address
+    /// out (RFC 9147 section 5.1 paragraph 3).
     fn read_hello(u: &mut Undecided<S>, datagram: &[u8]) -> Option<Vec<u8>> {
         for rec in split_datagram(datagram, 0) {
             let Ok(Record13::Plaintext(p)) = rec else {
@@ -738,23 +744,30 @@ impl<S: Signer> Server<S> {
                 if f.msg_type != 1 || f.message_seq > 1 {
                     continue;
                 }
-                if u.reasm.as_ref().is_none_or(|(s, _)| *s != f.message_seq) {
+                let at0 = Fragment {
+                    message_seq: 0,
+                    ..f
+                };
+                let buffered = match u.reasm.as_mut() {
+                    Some((seq, held)) if *seq == f.message_seq => {
+                        matches!(held.accept(&at0), Ok(Accepted::Buffered))
+                    }
+                    _ => false,
+                };
+                if !buffered {
+                    u.reasm = None;
                     let limits = Limits {
                         max_message_len: HELLO_LIMIT,
                         max_buffered_bytes: HELLO_LIMIT,
                         max_future_messages: 1,
                     };
-                    u.reasm = Some((f.message_seq, Reassembler::new(limits).ok()?));
+                    let mut fresh = Reassembler::new(limits).ok()?;
+                    if !matches!(fresh.accept(&at0), Ok(Accepted::Buffered)) {
+                        continue;
+                    }
+                    u.reasm = Some((f.message_seq, fresh));
                 }
-                let (_, reasm) = u.reasm.as_mut()?;
-                let at0 = Fragment {
-                    message_seq: 0,
-                    ..f
-                };
-                if reasm.accept(&at0).is_err() {
-                    continue;
-                }
-                if let Some(m) = reasm.pop() {
+                if let Some(m) = u.reasm.as_mut().and_then(|(_, held)| held.pop()) {
                     u.reasm = None;
                     return Some(m.body);
                 }
@@ -793,5 +806,23 @@ impl<S: Signer> crate::dtls13_assoc::Peer for Server<S> {
 
     fn is_closed(&self) -> bool {
         Self::is_closed(self)
+    }
+
+    /// Before the version is chosen the server holds no handshake state (the datagrams it held are worth nothing
+    /// without the ClientHello they wait for); after, the engine of that version answers.
+    fn is_stateless(&self) -> bool {
+        match &self.which {
+            SWhich::Undecided(_) => true,
+            SWhich::V13(s) => s.is_stateless(),
+            SWhich::V12(s) => s.is_stateless(),
+        }
+    }
+
+    fn holds_partial_hello(&self) -> bool {
+        match &self.which {
+            SWhich::Undecided(u) => u.reasm.is_some(),
+            SWhich::V13(s) => s.holds_partial_hello(),
+            SWhich::V12(s) => s.holds_partial_hello(),
+        }
     }
 }
