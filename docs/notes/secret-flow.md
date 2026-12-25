@@ -546,7 +546,7 @@ review above name them as they were read, in this repository. What stays of `cbc
 length (public) as its only new branch. The two branch sites `record_tls12.rs` gained are `?` on the sealing
 result, which fails only on a length. Eight more came with `max_fragment_length` (2026-12-13): the range check of
 `set_max_fragment`, the choices of `record_limit` (all on negotiated public values) and one check of the plaintext
-length against the negotiated maximum, made only after the record has authenticated; `open_cbc` is unchanged.
+length against the negotiated maximum, made only after the record has authenticated; `open_cbc` is unchanged. Four more came with the Connection ID of RFC 9146 (2026-12-25): the `match` on the `Aad` variant in `Aad::header` and its size, and in `open_aad` and `seal_aad`, all on the record format (a negotiated, public choice); the CBC MAC still runs over the same bytes in the same loop and `open_cbc` differs only in taking the `Aad`.
 
 `spki.rs`, `pin.rs` and `base64.rs` came from `tlskit-pki` behind the feature `pki` (2026-12-13, D27). They read
 certificates, public keys and pin texts and verify a signature: every value is public, a pin being the hash of a public key,
@@ -595,7 +595,7 @@ see a new `==` on a secret in an `engine` file.
 | `src/record.rs` | engine | - | 0 |
 | `src/record_dtls.rs` | engine | - | 0 |
 | `src/record_tls10.rs` | secret | 56 | 0 |
-| `src/record_tls12.rs` | secret | 117 | 1 |
+| `src/record_tls12.rs` | secret | 121 | 1 |
 | `src/record_tls13.rs` | engine | - | 0 |
 | `src/resume.rs` | engine | - | 1 |
 | `src/sigverify.rs` | public | - | 0 |

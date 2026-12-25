@@ -833,6 +833,91 @@ fn unprotected_records_cannot_end_or_change_an_established_association() {
 
 // ---- stubs of the rows that stay open (ROADMAP.md, M-DTLS) -------------------------------------------------------
 
+// ---- RFC 9146: Connection ID for DTLS 1.2 (the rest is in tests/dtls12_cid.rs) ---------------------------------------
+
 #[test]
-#[ignore = "not implemented: Connection ID for DTLS 1.2 (RFC 9146): the connection_id extension, the tls12_cid record format with its MAC and additional data, lookup by CID"]
-fn connection_id_for_dtls12_is_negotiated_and_carried_in_tls12_cid_records() {}
+fn connection_id_for_dtls12_is_negotiated_and_carried_in_tls12_cid_records() {
+    // Section 3 paragraphs 4 to 6, 10 and 11, section 6: the extension in both hellos, tls12_cid records once encryption
+    // is on, a record with another CID dropped, and the address a record came from not taken without proof.
+    let (ccid, scid) = ([0xc1u8, 0xc2], [0x51u8, 0x52, 0x53]);
+    let mut cc = dtls_config(SUITE, P256, 1200);
+    cc.connection_id = Some(ccid.to_vec());
+    let mut sc = server_config(ADDRESS);
+    sc.connection_id = Some(scid.to_vec());
+    let mut c = client_with(cc, 7);
+    let mut s = server_from(sc, 0x5e57);
+    pump(&mut c, &mut s, 0);
+    assert!(c.is_established() && s.is_established());
+    assert_eq!(c.connection_ids(), Some((&ccid[..], &scid[..])));
+    assert_eq!(s.connection_ids(), Some((&scid[..], &ccid[..])));
+    while c.poll_event().is_some() {}
+    while s.poll_event().is_some() {}
+
+    c.send_application_data(b"over a cid").unwrap();
+    let up = take_client(&mut c);
+    assert_eq!(up[0][0], 25, "outer_type tls12_cid");
+    assert_eq!(
+        &up[0][11..14],
+        &scid,
+        "the CID the server asked for, before the length"
+    );
+    let mut wrong = up[0].clone();
+    wrong[12] ^= 1;
+    s.handle_datagram(1, &wrong).unwrap();
+    assert!(s.poll_event().is_none(), "another CID: dropped silently");
+    s.handle_datagram(2, &up[0]).unwrap();
+    assert_eq!(
+        s.poll_event(),
+        Some(Event::ApplicationData(b"over a cid".to_vec()))
+    );
+
+    // From another address the same record is delivered, but the table keeps sending where the association is.
+    let mut t: AssociationTable<&'static str> =
+        AssociationTable::new(4).with_connection_id_len(scid.len());
+    let mut c2 = {
+        let mut cc = dtls_config(SUITE, P256, 1200);
+        cc.connection_id = Some(ccid.to_vec());
+        client_with(cc, 8)
+    };
+    for _ in 0..16 {
+        for d in take_client(&mut c2) {
+            t.handle_datagram(&"old", 0, &d, || {
+                let mut sc = server_config(b"old");
+                sc.connection_id = Some(scid.to_vec());
+                Ok(server_from(sc, 9))
+            })
+            .unwrap();
+        }
+        while let Some((k, d)) = t.poll_transmit() {
+            assert_eq!(k, "old");
+            c2.handle_datagram(0, &d).unwrap();
+        }
+    }
+    assert!(c2.is_established());
+    c2.send_application_data(b"moved").unwrap();
+    let d = take_client(&mut c2).remove(0);
+    t.handle_datagram(&"new", 1, &d, || unreachable!()).unwrap();
+    assert!(matches!(
+        t.poll_event(),
+        Some(("old", Event::HandshakeComplete))
+    ));
+    assert!(matches!(
+        t.poll_event(),
+        Some(("old", Event::ApplicationData(_)))
+    ));
+    t.active_mut(&"old")
+        .unwrap()
+        .send_application_data(b"x")
+        .unwrap();
+    assert_eq!(
+        t.poll_transmit().map(|(k, _)| k),
+        Some("old"),
+        "no proof, no new address"
+    );
+    assert!(t.confirm_address(&"new"));
+    t.active_mut(&"new")
+        .unwrap()
+        .send_application_data(b"y")
+        .unwrap();
+    assert_eq!(t.poll_transmit().map(|(k, _)| k), Some("new"), "with proof");
+}

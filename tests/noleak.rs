@@ -978,6 +978,12 @@ const INVENTORY: &[(&str, &str, Class, &str)] = &[
         Class::Secret,
         "the DTLS engine over the record layer: master secret, keys, plaintext queued for the caller",
     ),
+    (
+        "dtls.rs",
+        "Config",
+        Class::Public,
+        "the DTLS client options and the Connection ID it offers, which is on the wire; the TLS 1.2 configuration inside is its own type",
+    ),
     ("dtls.rs", "Event", Class::Plaintext, "ApplicationData"),
     ("dtls_dual.rs", "Event", Class::Plaintext, "ApplicationData"),
     (

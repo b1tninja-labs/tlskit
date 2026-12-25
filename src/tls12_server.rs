@@ -334,6 +334,8 @@ struct Hello<'a> {
     status_ocsp: bool,
     /// `max_fragment_length` (RFC 6066 section 4).
     max_fragment: Option<MaxFragmentLength>,
+    /// The `extension_data` of `connection_id` (RFC 9146 section 3), checked only by a DTLS server that offers CIDs.
+    connection_id: Option<&'a [u8]>,
 }
 
 /// What selection chose.
@@ -400,6 +402,7 @@ fn parse_client_hello(body: &[u8], dtls: bool) -> Step<Hello<'_>> {
         ticket: None,
         status_ocsp: false,
         max_fragment: None,
+        connection_id: None,
     };
     // Extensions are present exactly when octets follow the compression methods (RFC 5246 section 7.4.1.2).
     if !r.is_empty() {
@@ -516,6 +519,7 @@ fn parse_extension<'a>(h: &mut Hello<'a>, t: u16, mut data: Reader<'a>) -> Step<
         }
         // The ticket (empty: the client asks for one), RFC 5077 section 3.2.
         SESSION_TICKET_EXT => h.ticket = Some(data.peek_rest()),
+        extension_type::CONNECTION_ID => h.connection_id = Some(data.peek_rest()),
         // Unknown extensions are ignored (RFC 5746 section 3.6).
         _ => {}
     }
@@ -545,6 +549,11 @@ pub struct ServerHandshake {
     server_random: [u8; 32],
     client_version: u16,
     client_server_name: Option<String>,
+    /// DTLS: the CID this server issues in `connection_id` (RFC 9146 section 3), when it is willing to use CIDs.
+    cid_offer: Option<Vec<u8>>,
+    /// DTLS: `(own, peer)` once the client offered `connection_id` and the server answered it: the CID this server
+    /// receives with and the CID it sends with (the client's).
+    cids: Option<(Vec<u8>, Vec<u8>)>,
     transcript: Vec<u8>,
     choice: Option<(Choice, bool)>,
     ephemeral: Option<Ephemeral>,
@@ -665,6 +674,8 @@ impl ServerHandshake {
             server_random: [0; 32],
             client_version: 0,
             client_server_name: None,
+            cid_offer: None,
+            cids: None,
             transcript: Vec::new(),
             choice: None,
             ephemeral: None,
@@ -1079,6 +1090,35 @@ impl ServerHandshake {
     #[must_use]
     pub fn client_server_name(&self) -> Option<&str> {
         self.client_server_name.as_deref()
+    }
+
+    /// DTLS 1.2: makes the server willing to use Connection IDs (RFC 9146 section 3): a client that sends
+    /// `connection_id` is answered with `cid`, the value the server wants the client to send with (empty: the server
+    /// will send with the client's CID but wants none sent to it). A client that does not offer the extension gets none.
+    /// Call before the `ClientHello` arrives.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] outside DTLS mode or for a CID over 255 octets.
+    pub(crate) fn offer_connection_id(&mut self, cid: &[u8]) -> Result<()> {
+        if self.dtls.is_none() {
+            return Err(Error::Invalid("connection_id is for DTLS only"));
+        }
+        if cid.len() > usize::from(u8::MAX) {
+            return Err(Error::Invalid("connection id over 255 octets"));
+        }
+        self.cid_offer = Some(cid.to_vec());
+        Ok(())
+    }
+
+    /// DTLS 1.2: `(own, peer)` once `connection_id` was exchanged (RFC 9146 section 3): the CID this server receives
+    /// with and the CID it sends with. Either may be empty (that direction keeps the RFC 6347 record). `None` when
+    /// the client did not offer the extension or the server was not willing.
+    #[must_use]
+    pub fn connection_ids(&self) -> Option<(&[u8], &[u8])> {
+        self.cids
+            .as_ref()
+            .map(|(o, p)| (o.as_slice(), p.as_slice()))
     }
 
     /// Fails the connection from outside the engine (a record-layer error): the keys are forgotten and the caller
@@ -1503,6 +1543,17 @@ impl ServerHandshake {
         self.client_server_name.clone_from(&h.server_name);
         self.secure_renegotiation =
             h.renegotiation_info || h.suites.contains(&SCSV_EMPTY_RENEGOTIATION_INFO);
+        // RFC 9146 section 3: the answer is the server's own CID, sent only to a client that offered the extension.
+        let cid_answer = match (&self.cid_offer, h.connection_id) {
+            (Some(own), Some(data)) => {
+                let mut r = Reader::new(data);
+                let peer = dec(r.vec8())?;
+                dec(r.finish())?;
+                self.cids = Some((own.clone(), peer.peek_rest().to_vec()));
+                Some(own.clone())
+            }
+            _ => None,
+        };
 
         let mut random = [0u8; 32];
         self.rng.fill(&mut random);
@@ -1560,6 +1611,15 @@ impl ServerHandshake {
                 w.vec16(|w| {
                     w.vec8(|w| {
                         w.u8(0);
+                        Ok(())
+                    })
+                })?;
+            }
+            if let Some(cid) = &cid_answer {
+                w.u16(extension_type::CONNECTION_ID);
+                w.vec16(|w| {
+                    w.vec8(|w| {
+                        w.bytes(cid);
                         Ok(())
                     })
                 })?;
