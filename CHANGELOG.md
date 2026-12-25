@@ -32,6 +32,11 @@ These are defects of 0.1.0, fixed here.
 * The DTLS 1.2 server took an unprotected fatal alert after the handshake, during the hold after its last flight, and
   ended the association: anyone who could send from the client's address could close it. Unprotected alerts are now
   dropped once the peer's Finished has verified.
+* `tls13::Secret` had a derived `==` that stopped at the first octet that differed. It now compares through `ct::eq`
+  (the trait impls are the same: `PartialEq` and `Eq`). No engine used the derived comparison.
+* The client half of an ML-KEM group left copies of its seed (`d`, `z`) on the stack. It now makes none: the seed is
+  written to the heap, read there, and wiped there when the key pair is made and when the half is dropped. What key
+  generation itself leaves on the stack is `cryptokit`'s and is not changed here.
 * The opt-in TLS 1.0/1.1 server (`tls10_server`, a test peer) compared the version octets of the decrypted RSA premaster
   secret and branched on the result. It now overwrites them with the hello's version without looking (RFC 5246 section
   7.4.7.1, first construction), as the TLS 1.2 server does. Reachable only with `allow_rsa_key_transport`.
@@ -256,3 +261,6 @@ MD5 and SHA-1 pairs in `ClientAuthConfig::signature_algorithms` are left out of 
   `ServerHandshake::post_handshake_auth_outcome(context)`: how one post-handshake CertificateRequest was answered.
 * `tls13::Handshake::peer_record_size_limit`: the `record_size_limit` (RFC 8449) the server answered, checked. `tls13::Client`
   applies it to what it sends; a caller with its own record layer passes it, less one, to `Tls13Sender::set_max_fragment`.
+* A TLS 1.3 client generates an ML-KEM key pair when the group's share is first needed, not for every configured ML-KEM
+  group at construction: a group whose share is not sent costs nothing unless a HelloRetryRequest selects it. The
+  secrets the caller supplies and the octets on the wire are unchanged.

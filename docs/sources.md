@@ -785,3 +785,11 @@ and 1.1, which RFC 8996 says MUST NOT be used); RFC 7627 OBSOLETE (RFC 9846), no
 - RFC 8422 §5.1.2 (the list has at least one entry; ¶3 a list without the uncompressed format is `illegal_parameter` when the client named a curve of that
   document, applied here to every such list) and §5.2 ¶3 (the server's `ec_point_formats` answers a hello that carried it, for an ECC suite).
 - Not read: RFC 2246 again for this change (the 2026-12-05 reading of 7.4.7.1 stands); [KPR03].
+
+## Secret-type hygiene: `tls13::Secret` equality and lazy ML-KEM key generation (branch `audit-w1-i`, 2026-12-25)
+
+FIPS 203 (the record above) section 3.3, read with `nist_read fips203§3.3` (`cite:` NIST FIPS 203 §3.3): "Destruction of intermediate values" (intermediate data is destroyed as soon as it is no longer needed; only the designated output stays in memory) and its exception 1 (the seed `(d, z)` may be stored for later expansion with `ML-KEM.KeyGen_internal` and is treated with the safeguards of a decapsulation key); section 7.1 (`cite:` NIST FIPS 203 §7.1) says the same of the seed above Algorithm 19. Used for `tls13_kem::KemClient`: the stored seed, its wipe on use and on drop, and the wipes of the copies of `d` and `z`. SP 800-227, which both passages point to, was not read.
+
+RFC 9846 (`rfc_info`: Proposed Standard, current) section 4.3.8, read with `rfc_read RFC9846§4.3.8`: ¶8 (each KeyShareEntry corresponds to a group of `supported_groups`, in the same order; the shares MAY be a non-contiguous subset and MAY omit the most preferred groups), ¶10 (the `key_exchange` values are generated independently; no two entries for one group), ¶11 (a key share is not reused across connections) and ¶15 (after a HelloRetryRequest the new ClientHello's `key_share` holds only a new KeyShareEntry for the selected group). Used for the claim that a client needs a key pair only for the groups whose share it sends and for the group a HelloRetryRequest selects. Nothing on the wire changes.
+
+The `ct::eq` comparison of `tls13::Secret` rests on `AGENTS.md` invariant 7 and `ROADMAP.md` D6, not on a specification passage.
