@@ -112,7 +112,7 @@ a CI runner is a shared virtual machine whose clock and neighbours change from r
 PowerShell, from the crate directory. Tools install once.
 
     # mutation (installs cargo-mutants; one module, takes a long time)
-    # --in-place edits the source file and puts it back; if the run is killed, check `git status` before going on
+    # --in-place edits the source file and puts it back (on Windows with LF line endings); check `git status` afterwards
     cargo install --locked cargo-mutants --version 27.1.0
     $env:CARGO_PROFILE_TEST_OPT_LEVEL = "2"
     cargo mutants --in-place --file src/cbc.rs --minimum-test-timeout 300 --no-shuffle
