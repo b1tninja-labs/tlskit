@@ -238,6 +238,14 @@ pub enum ClientExtension {
     /// Any other extension, with its body, sent as given (for example `renegotiation_info`, `session_ticket`,
     /// `record_size_limit`, ALPN). The engine does not interpret the server's answer; read it with
     /// [`Handshake::server_extensions`].
+    ///
+    /// `record_size_limit` (type 28, RFC 8449) is the exception. It is accepted here only with the value 2^14 + 1
+    /// (`[0x40, 0x01]`), the largest record TLS 1.3 has; a smaller value is `Error::Unsupported`, because no engine
+    /// enforces it on what it receives. (The record layer holds a received record to 2^14 octets of content and
+    /// 2^14 + 256 of ciphertext; it does not count padding, so a padded record whose TLSInnerPlaintext is longer than
+    /// 2^14 + 1 octets is still accepted: `ROADMAP.md`, the open `record_size_limit` row.) The server's answer is
+    /// checked and kept ([`Handshake::peer_record_size_limit`]), [`crate::tls13::Client`] applies it to what it
+    /// sends, and an answer that also holds `max_fragment_length` is `illegal_parameter` (RFC 8449 section 5).
     Raw {
         /// The extension type.
         typ: u16,
@@ -924,7 +932,14 @@ pub struct Handshake<A: Authenticator> {
     pha_transcript: Option<Transcript>,
     client_scheme: Option<u16>,
     server_extensions: Vec<(u16, Vec<u8>)>,
+    /// The server's `record_size_limit` (RFC 8449 section 4), when it answered the one this client offered.
+    peer_record_size_limit: Option<u16>,
     update_requested_outstanding: bool,
+    /// Set by [`crate::tls13::Client`], which answers a requested `KeyUpdate` when it next writes and not as each
+    /// request arrives.
+    answer_update_later: bool,
+    /// The peer asked for a `KeyUpdate` that has not been written yet.
+    update_answer_owed: bool,
     write_generation: u64,
     closure: Closure,
     resume: ResumeState,
@@ -967,6 +982,11 @@ fn alert_of(e: Error) -> Alert {
 
 /// The `application_layer_protocol_negotiation` extension type (RFC 7301).
 const ALPN_EXT: u16 = 16;
+
+/// The bounds of a TLS 1.3 `record_size_limit` (RFC 8449 section 4): no value below 64 may be sent, and 2^14 + 1 is the
+/// largest TLSInnerPlaintext the protocol has.
+const MIN_RECORD_SIZE_LIMIT: u16 = 64;
+const MAX_RECORD_SIZE_LIMIT: u16 = (1 << 14) + 1;
 
 const fn alert(a: Alert) -> Error {
     Error::Alert(a)
@@ -1262,7 +1282,10 @@ impl<A: Authenticator> Handshake<A> {
             client_cert_type: CertificateType::X509,
             certificate_status: Vec::new(),
             status_events: Vec::new(),
+            peer_record_size_limit: None,
             update_requested_outstanding: false,
+            answer_update_later: false,
+            update_answer_owed: false,
             write_generation: 0,
             closure: Closure::default(),
             resume,
@@ -1589,6 +1612,18 @@ impl<A: Authenticator> Handshake<A> {
             {
                 return Err(Error::Unsupported(
                     "PSK and early data are offered with ResumeConfig, PskConfig and ClientExtension::EarlyData, and post-handshake auth with ClientExtension::PostHandshakeAuth, never as a raw extension",
+                ));
+            }
+            // RFC 8449 section 4: a TLS endpoint must answer a record over the limit it advertised with
+            // `record_overflow`. The receiving side here knows only the protocol's own bounds (2^14 octets of content,
+            // 2^14 + 256 of ciphertext), so the protocol's maximum, 2^14 + 1, is the one value a caller may advertise.
+            // Padding is not counted on receipt, which that value asks for as well: an open row of `ROADMAP.md`.
+            if let ClientExtension::Raw { typ, data } = e
+                && *typ == ext::RECORD_SIZE_LIMIT
+                && data.as_slice() != MAX_RECORD_SIZE_LIMIT.to_be_bytes()
+            {
+                return Err(Error::Unsupported(
+                    "a record_size_limit below 2^14 + 1 is not enforced on receipt and cannot be offered",
                 ));
             }
             if seen.contains(&typ) {
@@ -1966,10 +2001,21 @@ impl<A: Authenticator> Handshake<A> {
 
     /// The extensions of the server's EncryptedExtensions, in order, as `(type, extension_data)`. The engine
     /// validates their type against the ClientHello but interprets none, except that a `supported_groups` is checked
-    /// and offered by [`Handshake::server_supported_groups`] (ALPN and `record_size_limit` are the caller's).
+    /// and offered by [`Handshake::server_supported_groups`], and a `record_size_limit` is checked and offered by
+    /// [`Handshake::peer_record_size_limit`] (ALPN is the caller's).
     #[must_use]
     pub fn server_extensions(&self) -> &[(u16, Vec<u8>)] {
         &self.server_extensions
+    }
+
+    /// The `record_size_limit` of the server's EncryptedExtensions (RFC 8449 section 4), between 64 and 2^14 + 1:
+    /// the largest TLSInnerPlaintext (content, content type octet and padding) a protected record sent to the server
+    /// may hold, so the largest fragment is one octet less. `None` when the client did not offer the extension or the
+    /// server did not answer it. [`crate::tls13::Client`] applies it; a caller that drives this engine with its own
+    /// record layer must (see `Tls13Sender::set_max_fragment`).
+    #[must_use]
+    pub const fn peer_record_size_limit(&self) -> Option<u16> {
+        self.peer_record_size_limit
     }
 
     /// The `supported_groups` the server sent in its EncryptedExtensions (RFC 9846 section 4.3.7 paragraph 7): every
@@ -2485,6 +2531,17 @@ impl<A: Authenticator> Handshake<A> {
             if e.typ == ext::EARLY_DATA {
                 early_ext = Some(e.data);
             }
+            if e.typ == ext::RECORD_SIZE_LIMIT {
+                // RFC 8449 section 4: `uint16 RecordSizeLimit`. A value below 64 is `illegal_parameter`; so is one
+                // above the TLS 1.3 maximum of 2^14 + 1, which a client may refuse (it fails closed here).
+                let mut lr = Reader::new(e.data);
+                let limit = lr.u16()?;
+                lr.finish()?;
+                if !(MIN_RECORD_SIZE_LIMIT..=MAX_RECORD_SIZE_LIMIT).contains(&limit) {
+                    return Err(alert(Alert::IllegalParameter));
+                }
+                self.peer_record_size_limit = Some(limit);
+            }
             // RFC 9325 section 3.8 paragraph 4: a server that acknowledges ALPN must select a protocol from the
             // client's list (a protocol of the attacker's choosing is the ALPACA attack).
             if e.typ == ALPN_EXT {
@@ -2497,6 +2554,16 @@ impl<A: Authenticator> Handshake<A> {
                 }
             }
             kept.push((e.typ, e.data.to_vec()));
+        }
+        // RFC 8449 section 5: a client treats an answer that holds both `max_fragment_length` and `record_size_limit`
+        // as a fatal error (`illegal_parameter`). Both can only have been offered as raw extensions.
+        if self.peer_record_size_limit.is_some()
+            && exts
+                .iter()
+                .any(|e| e.typ == crate::tls12_msg::extension_type::MAX_FRAGMENT_LENGTH)
+        {
+            self.peer_record_size_limit = None;
+            return Err(alert(Alert::IllegalParameter));
         }
         self.server_extensions = kept;
         // RFC 7250 section 4.2: the server's choice is one octet and one of the types this client offered.
@@ -2759,6 +2826,11 @@ impl<A: Authenticator> Handshake<A> {
         }
         let alg = self.alg.ok_or(Error::Invalid("no hash"))?;
         let request = self.read_request(body)?;
+        if self.closure.write {
+            // Nothing is sent after our close_notify (RFC 9846 section 6.1): the request is read and not answered,
+            // and no signature is made for it.
+            return Ok(());
+        }
         let mut th = self
             .pha_transcript
             .clone()
@@ -3111,7 +3183,28 @@ impl<A: Authenticator> Handshake<A> {
         });
         self.update_requested_outstanding = false;
         // Past the sending limit of RFC 9846, section 4.7.3 the request flag is ignored.
-        if request == 1 && self.write_generation < (1 << 48) - 1 {
+        // Nothing is answered after our close_notify (section 6.1).
+        if request == 1 && !self.closure.write && self.write_generation < (1 << 48) - 1 {
+            if self.answer_update_later {
+                self.update_answer_owed = true;
+            } else {
+                self.send_key_update(false)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Makes the engine owe the `KeyUpdate` a peer asks for, to be written by [`Handshake::answer_key_update`], and
+    /// not queue one for every request as it arrives.
+    pub(crate) const fn defer_key_update_answers(&mut self) {
+        self.answer_update_later = true;
+    }
+
+    /// Writes the `KeyUpdate` the peer asked for, if one is owed: several requests received while this side wrote
+    /// nothing get one answer, sent before the next application data (RFC 9846, section 4.7.3).
+    pub(crate) fn answer_key_update(&mut self) -> Result<()> {
+        if self.update_answer_owed && self.state == State::Connected && !self.closure.write {
+            self.update_answer_owed = false;
             self.send_key_update(false)?;
         }
         Ok(())
@@ -3197,12 +3290,26 @@ impl<A: Authenticator> Handshake<A> {
     }
 
     /// Closes the write side with `close_notify` (RFC 9846, section 6.1). Nothing else is sent afterwards.
+    ///
+    /// Before the handshake has completed that ends the handshake as well: the client's Finished can no longer be
+    /// sent, so the engine reads no further message (`unexpected_message` from [`Handshake::handle_message`], with
+    /// nothing queued), makes no signature, yields no keys and never reports completion, and its secrets are dropped.
     pub fn close(&mut self) {
         if !self.closure.write && self.state != State::Failed {
             self.closure.write = true;
             self.out.push_back(Action::Alert(Alert::CloseNotify));
-            if self.state == State::Connected && self.closure.peer {
-                self.state = State::Closed;
+            match self.state {
+                State::Connected => {
+                    if self.closure.peer {
+                        self.state = State::Closed;
+                    }
+                }
+                State::Closed | State::Failed => {}
+                _ => {
+                    // `fail` queues nothing here: the state is set first, so the close_notify stays the last action.
+                    self.state = State::Failed;
+                    self.fail(Alert::CloseNotify);
+                }
             }
         }
     }

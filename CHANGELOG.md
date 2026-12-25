@@ -32,6 +32,19 @@ These are defects of 0.1.0, fixed here.
 * The DTLS 1.2 server took an unprotected fatal alert after the handshake, during the hold after its last flight, and
   ended the association: anyone who could send from the client's address could close it. Unprotected alerts are now
   dropped once the peer's Finished has verified.
+* The TLS 1.3 client (`tls13::Client`) still wrote after its own `close_notify`: a `KeyUpdate` answer, the answer to a
+  post-handshake `CertificateRequest` (with a signature made by the caller's key) or an error alert. Nothing is written
+  after `close_notify` now, and no signature is made. A `close` before the handshake has completed ends the handshake:
+  the client used to go on to read the server's flight, sign a CertificateVerify when asked for a certificate, install
+  the application keys and report `HandshakeComplete`, although its Finished was never sent.
+* The TLS 1.3 client that found handshake octets after the server's Finished in the same record sent its whole flight
+  (with a client certificate: Certificate and a CertificateVerify signed with the caller's key) before the
+  `unexpected_message` alert. It now sends the alert alone, and signs nothing.
+* The TLS 1.3 client queued one `KeyUpdate` record for every `KeyUpdate` request, so a server could make a client that
+  did not write hold output without end; and it moved its whole input buffer once per record. Requests received while
+  the client writes nothing get one answer, and the input is compacted once per `handle_input`.
+* A `record_size_limit` (RFC 8449) offered through `tls13::ClientExtension::Raw` was answered by servers and then
+  ignored: the client sent records larger than the server's limit. `tls13::Client` now keeps to the limit.
 * The TLS 1.3 server engine (`tls13::ServerHandshake`, a test peer) reported a client's chain as soon as its Certificate
   parsed. A client already authenticated as A, with a post-handshake request outstanding, could send only a Certificate
   naming B and have `client_certificates()` return B while `client_authenticated()` stayed true, without a
@@ -141,6 +154,20 @@ Also: the trait `tlskit_cli::connect::View` has a new required method, `external
 ClientHello from an unknown address is `Delivery::Ignored` (it was `Existing`, with an engine made for it), and `make`
 now runs once per ClientHello of a cookie exchange, so every engine of an address needs the same cookie secret.
 
+Behaviour of `tls13::Client` and `tls13::Handshake` (the hardening of the TLS 1.3 client, `tests/client_hardening13.rs`):
+
+* `tls13::ClientExtension::Raw` with type 28 (`record_size_limit`) is `Error::Unsupported` unless its body is
+  `[0x40, 0x01]` (2^14 + 1). A server's answer below 64 or above 2^14 + 1 ends the handshake with `illegal_parameter`.
+  So does an answer that holds both `record_size_limit` and `max_fragment_length` (RFC 8449 section 5). Not yet done:
+  a received record is not held to 2^14 + 1 octets with its padding counted (`ROADMAP.md`, the open row).
+* `tls13::Handshake::close` (and `tls13::Client::close`) before the handshake has completed ends it: every later
+  `handle_message` is `unexpected_message` with nothing queued, and the secrets are dropped.
+* `tls13::Client` no longer queues the answer to a server's `KeyUpdate` request inside `handle_input`: it is written
+  by the next `send_application_data` or `key_update`, or by `take_output`, or by `take_flight` when no other flight
+  is queued. A caller that reads the output only through those calls sees the same octets, once per run of requests.
+* After `Client::close`, `Client::abort_with_alert` and locally detected errors end the connection without writing an
+  alert and without `Event::AlertSent`.
+
 ### Added
 
 * `dtls13_assoc`: `AssociationTable::remove`, `UNSENT_LIMIT`, and `Peer::is_stateless` and `Peer::holds_partial_hello`
@@ -180,3 +207,5 @@ now runs once per ClientHello of a cookie exchange, so every engine of an addres
   existing configurations send the same octets.
 * `tls13_server::PostHandshakeAuthOutcome` (`Pending`, `Authenticated`, `Declined`, non-exhaustive) and
   `ServerHandshake::post_handshake_auth_outcome(context)`: how one post-handshake CertificateRequest was answered.
+* `tls13::Handshake::peer_record_size_limit`: the `record_size_limit` (RFC 8449) the server answered, checked. `tls13::Client`
+  applies it to what it sends; a caller with its own record layer passes it, less one, to `Tls13Sender::set_max_fragment`.
