@@ -45,7 +45,7 @@
 //! # Not built here
 //!
 //! Resumption, renegotiation (a `HelloRequest` is answered with the `no_renegotiation` warning), the CBC suites,
-//! connection ids, and the server role. Client certificates are built: [`Client::set_client_credentials`] and
+//! and the server role. Connection IDs (RFC 9146) are opt-in through [`Config::connection_id`]. Client certificates are built: [`Client::set_client_credentials`] and
 //! [`Config::tls`]'s `certificate_request` policy (`docs/notes/clientauth.md`).
 //!
 //! # Record size back-off
@@ -117,6 +117,14 @@ pub struct Config {
     pub max_hello_verify_requests: u8,
     /// Bounds on the memory the reassembly of the server's handshake messages may use.
     pub reassembly: Limits,
+    /// Offer Connection IDs (RFC 9146, opt-in; `None` is the default and changes nothing on the wire): the client sends
+    /// the `connection_id` extension with this value, the CID the server must put in the records it sends to the client.
+    /// An empty value says the client is prepared to send with a CID and wants none sent to it (section 3 paragraph 4).
+    /// A server that answers the extension makes every protected record, from the client's `Finished` on, a `tls12_cid`
+    /// record carrying the CID of its receiver, in the directions whose CID is not empty; a server that does not answer
+    /// it leaves the association an ordinary DTLS 1.2 one ([`Client::connection_ids`] says which). At most 255 octets.
+    /// Not offered by the engine [`Client::continue_after_client_hello`] resumes (the dual-stack hello is built elsewhere).
+    pub connection_id: Option<Vec<u8>>,
 }
 
 impl Default for Config {
@@ -128,6 +136,7 @@ impl Default for Config {
             timer: dtls_timer::Config::default(),
             max_hello_verify_requests: DEFAULT_MAX_HELLO_VERIFY_REQUESTS,
             reassembly: Limits::default(),
+            connection_id: None,
         }
     }
 }
@@ -249,6 +258,8 @@ pub struct Client<A: Authenticator> {
     peer_alert: Option<Alert>,
     /// Set when the receive side moved to a new epoch.
     epoch_advanced: bool,
+    /// Set during a `handle_datagram`: a record that authenticated was newer than every one before it.
+    newest_record: bool,
 }
 
 impl<A: Authenticator> core::fmt::Debug for Client<A> {
@@ -274,7 +285,8 @@ impl<A: Authenticator> Client<A> {
             return Err(Error::Invalid("minimum path MTU below the DTLS minimum"));
         }
         validate_timer(&config.timer)?;
-        let engine = Handshake::new_dtls(config.tls, rng)?;
+        let engine =
+            Handshake::new_dtls_with_cid(config.tls, rng, config.connection_id.as_deref())?;
         let mut tx = DtlsSender::new();
         tx.set_pmtu(Some(config.pmtu));
         let mut client = Self {
@@ -299,6 +311,7 @@ impl<A: Authenticator> Client<A> {
             peer_duplicate: false,
             peer_alert: None,
             epoch_advanced: false,
+            newest_record: false,
         };
         client.send_hello(now_ms)?;
         Ok(client)
@@ -354,9 +367,37 @@ impl<A: Authenticator> Client<A> {
             peer_duplicate: false,
             peer_alert: None,
             epoch_advanced: false,
+            newest_record: false,
         };
         client.send_hello(now_ms)?;
         Ok(client)
+    }
+
+    /// The Connection IDs negotiated with `connection_id` (RFC 9146 section 3), once the `ServerHello` was accepted:
+    /// `(own, peer)`, the CID this client receives with (what it offered) and the CID it sends with (the server's
+    /// answer). Either may be empty: that direction keeps the RFC 6347 record. `None` when the extension was not
+    /// offered ([`Config::connection_id`]) or the server did not answer it.
+    #[must_use]
+    pub fn connection_ids(&self) -> Option<(&[u8], &[u8])> {
+        self.engine.connection_ids()
+    }
+
+    /// Whether the last [`Client::handle_datagram`] carried a protected record that authenticated and was newer, by
+    /// epoch and sequence number, than every one before it (RFC 9146 section 6, second condition of a peer address
+    /// update).
+    #[must_use]
+    pub const fn received_newest_record(&self) -> bool {
+        self.newest_record
+    }
+
+    /// Hands the negotiated CIDs to the record layers, before the first protected record is read or written.
+    fn install_connection_ids(&mut self) -> Result<()> {
+        if let Some((own, peer)) = self.engine.connection_ids() {
+            let (own, peer) = (own.to_vec(), peer.to_vec());
+            self.rx.set_connection_id(&own)?;
+            self.tx.set_connection_id(&peer)?;
+        }
+        Ok(())
     }
 
     /// True once the handshake is complete and until the association ends.
@@ -517,6 +558,7 @@ impl<A: Authenticator> Client<A> {
         let mut work = VecDeque::new();
         work.push_back(datagram.to_vec());
         self.peer_duplicate = false;
+        self.newest_record = false;
         while let Some(d) = work.pop_front() {
             if let Err(e) = self.process(now_ms, &d) {
                 return Err(self.fail(e));
@@ -530,7 +572,7 @@ impl<A: Authenticator> Client<A> {
             }
             if core::mem::take(&mut self.epoch_advanced) {
                 // Records that were ahead of the key change can be read now.
-                work.extend(self.future.drain(..));
+                work.append(&mut self.future);
             }
         }
         if core::mem::take(&mut self.peer_duplicate) {
@@ -696,6 +738,7 @@ impl<A: Authenticator> Client<A> {
 
     fn process(&mut self, now_ms: u64, datagram: &[u8]) -> Result<()> {
         let opened = self.rx.open_datagram(datagram);
+        self.newest_record |= self.rx.received_newest_record();
         if opened.discarded.contains(&DiscardReason::FutureEpoch)
             && self.future.len() < HOLD_LIMIT
             && self.phase == Phase::AwaitChangeCipherSpec
@@ -796,6 +839,9 @@ impl<A: Authenticator> Client<A> {
         let form =
             dtls_frag::transcript_form(message.msg_type, message.message_seq, &message.body)?;
         let outs = self.engine.handle_handshake(&form, &mut self.auth)?;
+        // The `ServerHello` answers `connection_id`: the receive side must frame the server's protected records with
+        // the CID from the first one on (RFC 9146 section 4).
+        self.install_connection_ids()?;
         match message.msg_type {
             handshake_type::SERVER_HELLO_DONE => {
                 // Flight 4 is complete: the timer of flight 3 stops and flight 5 is prepared.
@@ -929,9 +975,11 @@ impl<A: Authenticator> Client<A> {
                     flight = Some(items);
                 }
                 Output::WriteKeys(keys) => {
+                    self.install_connection_ids()?;
                     self.tx.advance_epoch(&tls12::write_keys_of(&keys)?)?;
                 }
                 Output::ReadKeys(keys) => {
+                    self.install_connection_ids()?;
                     self.rx.advance_epoch(&tls12::write_keys_of(&keys)?)?;
                     self.epoch_advanced = true;
                 }

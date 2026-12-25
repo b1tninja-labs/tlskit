@@ -123,6 +123,15 @@ pub struct Config {
     /// The octets of the peer's transport address as the caller sees them, which the cookie covers (RFC 6347 section
     /// 4.2.1: the cookie proves the client can receive at that address).
     pub client_address: Vec<u8>,
+    /// Use Connection IDs (RFC 9146, opt-in; `None` is the default and changes nothing on the wire): a client that
+    /// sends the `connection_id` extension is answered with this value, the CID the client must put in the records it
+    /// sends to this server; an empty value says the server will send with the client's CID but wants none sent to it
+    /// (section 3 paragraph 6). From the client's `Finished` on, every protected record carries the CID of its
+    /// receiver in the `tls12_cid` record format, and a protected record without the CID is discarded. A client that
+    /// does not offer the extension gets none, and the association is an ordinary DTLS 1.2 one. At most 255 octets;
+    /// a caller that serves many clients on one socket gives each a distinct value of one length and routes by it
+    /// ([`crate::dtls_assoc::AssociationTable::with_connection_id_len`]).
+    pub connection_id: Option<Vec<u8>>,
 }
 
 impl Config {
@@ -139,6 +148,7 @@ impl Config {
             cookie_secret,
             cookie_period_ms: 60_000,
             client_address,
+            connection_id: None,
         }
     }
 }
@@ -152,6 +162,7 @@ impl core::fmt::Debug for Config {
             .field("min_pmtu", &self.min_pmtu)
             .field("require_cookie", &self.require_cookie)
             .field("cookie_period_ms", &self.cookie_period_ms)
+            .field("connection_id", &self.connection_id)
             .finish_non_exhaustive()
     }
 }
@@ -230,6 +241,8 @@ pub struct Server {
     epoch_advanced: bool,
     /// The client's `Finished` has verified; stays set when the association ends.
     finished: bool,
+    /// Set during a `handle_datagram`: a record that authenticated was newer than every one before it.
+    newest_record: bool,
 }
 
 impl core::fmt::Debug for Server {
@@ -260,7 +273,10 @@ impl Server {
             return Err(Error::Invalid("cookie period is zero"));
         }
         let mut config = config;
-        let engine = ServerHandshake::new_dtls(config.tls, rng)?;
+        let mut engine = ServerHandshake::new_dtls(config.tls, rng)?;
+        if let Some(cid) = &config.connection_id {
+            engine.offer_connection_id(cid)?;
+        }
         let mut tx = DtlsSender::new();
         tx.set_pmtu(Some(config.pmtu));
         Ok(Self {
@@ -289,7 +305,35 @@ impl Server {
             peer_alert: None,
             epoch_advanced: false,
             finished: false,
+            newest_record: false,
         })
+    }
+
+    /// The Connection IDs negotiated with `connection_id` (RFC 9146 section 3), once the client's hello was accepted:
+    /// `(own, peer)`, the CID this server receives with ([`Config::connection_id`]) and the CID it sends with (the
+    /// client's offer). Either may be empty: that direction keeps the RFC 6347 record. `None` when the client did not
+    /// offer the extension or none was configured.
+    #[must_use]
+    pub fn connection_ids(&self) -> Option<(&[u8], &[u8])> {
+        self.engine.connection_ids()
+    }
+
+    /// Whether the last [`Server::handle_datagram`] carried a protected record that authenticated and was newer, by
+    /// epoch and sequence number, than every one before it (RFC 9146 section 6, second condition of a peer address
+    /// update). [`crate::dtls_assoc::AssociationTable`] applies the rule with it.
+    #[must_use]
+    pub const fn received_newest_record(&self) -> bool {
+        self.newest_record
+    }
+
+    /// Hands the negotiated CIDs to the record layers, before the first protected record is read or written.
+    fn install_connection_ids(&mut self) -> Result<()> {
+        if let Some((own, peer)) = self.engine.connection_ids() {
+            let (own, peer) = (own.to_vec(), peer.to_vec());
+            self.rx.set_connection_id(&own)?;
+            self.tx.set_connection_id(&peer)?;
+        }
+        Ok(())
     }
 
     /// True once the handshake is complete and until the association ends.
@@ -457,6 +501,7 @@ impl Server {
         if self.is_closed() {
             return Ok(());
         }
+        self.newest_record = false;
         if self.phase == Phase::Listen {
             return self.listen(now_ms, datagram);
         }
@@ -476,7 +521,7 @@ impl Server {
             }
             if core::mem::take(&mut self.epoch_advanced) {
                 // Records that were ahead of the key change can be read now.
-                work.extend(self.future.drain(..));
+                work.append(&mut self.future);
             }
         }
         if core::mem::take(&mut self.peer_duplicate) {
@@ -782,6 +827,9 @@ impl Server {
         let outs = self.engine.handle_handshake(&message)?;
         // The client's hello is processed: epoch 0 records need {254,253} from here on (docs/notes/record-version.md).
         self.rx.set_version_negotiated();
+        // And the Connection IDs are known: the client's `Finished` may share a datagram with its `ChangeCipherSpec`,
+        // which is read before the keys of epoch 1 exist, and must be framed with the CID (RFC 9146 section 4).
+        self.install_connection_ids()?;
         let action = self.timer.handle_event(
             now_ms,
             dtls_timer::Event::PeerFlightReceived {
@@ -798,6 +846,7 @@ impl Server {
 
     fn process(&mut self, now_ms: u64, datagram: &[u8]) -> Result<()> {
         let opened = self.rx.open_datagram(datagram);
+        self.newest_record |= self.rx.received_newest_record();
         if opened.discarded.contains(&DiscardReason::FutureEpoch)
             && self.future.len() < HOLD_LIMIT
             && matches!(
@@ -1001,9 +1050,11 @@ impl Server {
                     flight = Some(items);
                 }
                 Output::WriteKeys(keys) => {
+                    self.install_connection_ids()?;
                     self.tx.advance_epoch(&tls12::write_keys_of(&keys)?)?;
                 }
                 Output::ReadKeys(keys) => {
+                    self.install_connection_ids()?;
                     self.rx.advance_epoch(&tls12::write_keys_of(&keys)?)?;
                     self.epoch_advanced = true;
                 }

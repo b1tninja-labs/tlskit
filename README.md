@@ -24,14 +24,15 @@ summarises it; if they disagree, the matrix is right.
 - **Deprecated, opt-in only:** a TLS 1.0 and TLS 1.1 client (`tls10`, with `md5`; RFC 8996 says MUST NOT be used, decision D12) that no default path reaches: `tls::Config::legacy_tls` is `Refused` unless the caller opts in, and a connection that does negotiate one reports `Event::LegacyProtocol` first. Its test-peer server is `tls10_server`.
 - DTLS 1.2 client (`dtls`): one datagram in, datagrams out, the caller's clock on every call, retransmission by
   deadline, over its parts `dtls_frag` (handshake framing and reassembly), `dtls_cookie` (the cookie exchange) and
-  `dtls_timer` (the retransmission state machine, clock-free). AEAD ECDHE suites only; no resumption.
+  `dtls_timer` (the retransmission state machine, clock-free). AEAD ECDHE suites only; no resumption. Connection IDs (RFC 9146) are
+  opt-in through `Config::connection_id` on the client and the test-peer server, and `dtls_assoc` looks an association up by CID.
 - DTLS 1.3 (RFC 9147): the record layer (`dtls13`) and the handshake engines `dtls13_client` (client) and `dtls13_server` (test peer): the 1-RTT handshake, the stateless cookie exchange through a HelloRetryRequest, flights with `ACK`s and
   selective retransmission, `KeyUpdate`, `NewSessionTicket` delivery, alerts and path-MTU back-off, and, each opt-in, PSKs, resumption from tickets and 0-RTT early data (`dtls13_psk`), client certificates and post-handshake authentication, Connection IDs (RFC 9146) and the return routability check (RFC 9853), the keying material exporter, a caller-side association table and peer address rule (`dtls13_assoc`) and a dual-stack 1.2/1.3 client and server (`dtls_dual`). No third-party DTLS 1.3 peer exists in the dev set (OpenSSL 3.5 has none); the evidence is the crate's own roles under loss, scripted peers with an
   independent key schedule and hostile-datagram sweeps (`docs/notes/dtls13-handshake.md`).
 **Backlog** (the `[open]` rows of `ROADMAP.md`; the 28 open when this was written)
 
-- DTLS 1.3 still open: the DTLS 1.2 Connection ID record format (RFC 9146 sections 4 and 5), the exporter and the peer address rule on the `dtls_dual` wrappers.
-- DTLS 1.2 refinements: Connection ID (RFC 9146).
+- DTLS 1.3 still open: the exporter and the peer address rule on the `dtls_dual` wrappers.
+- DTLS 1.2 refinements: the return routability check of RFC 9853 and the encrypt-then-MAC form of the CID MAC (RFC 9146 section 5.2). The Connection ID itself (RFC 9146, opt-in through `Config::connection_id`) is built.
 - Extensions: raw public keys, `signature_algorithms_cert`, certificate status (`status_request`), `max_fragment_length`.
 - Servers: a combined TLS 1.3 and TLS 1.2 server, TLS 1.2 client authentication (both roles, rows still open), a server that requires `server_name`.
 - Legacy TLS 1.0 and 1.1: 3DES.
