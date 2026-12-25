@@ -4,17 +4,63 @@
 //!
 //! The crate is `no_std` with `alloc`. The caller moves octets, supplies the time and the randomness, and decides
 //! trust through an `Authenticator` it implements; the engines parse no X.509 (the optional `pki` feature, off by
-//! default, adds `spki` and `pin` for an `Authenticator` that pins a certificate's public key). `PLAN.md` holds the
-//! design and the ladder, `ROADMAP.md` the obligation matrix, `docs/sources.md` the specification spine.
+//! default, adds `spki` and `pin` for an `Authenticator` that pins a certificate's public key). The usage guide is the
+//! module [`guide`]. The files of the repository are not in the published package: the design and the ladder are in
+//! [PLAN.md](https://github.com/b1tninja-labs/tlskit/blob/main/PLAN.md), the obligation matrix in [ROADMAP.md](https://github.com/b1tninja-labs/tlskit/blob/main/ROADMAP.md), the specification spine in
+//! [docs/sources.md](https://github.com/b1tninja-labs/tlskit/blob/main/docs/sources.md).
+//!
+//! # Quick start
+//!
+//! A client is built from a configuration, a source of randomness and an [`auth::Authenticator`]. It owns no socket:
+//! what `take_output` returns goes to the transport, what the transport read goes into `handle_input`, and
+//! `poll_event` says what happened. [`guide`] has the whole loop against a server, with a real `Authenticator`.
+//!
+//! ```
+//! use tlskit::Alert;
+//! use tlskit::auth::{Authenticator, ServerAuth, Verdict};
+//! use tlskit::tls::{Client, Config, Random, RandomError};
+//!
+//! /// A counter, NOT entropy: a real caller draws from the operating system (`tlskit-io` has `OsRandom`).
+//! struct Counter(u8);
+//! impl Random for Counter {
+//!     fn fill(&mut self, out: &mut [u8]) -> Result<(), RandomError> {
+//!         for b in out {
+//!             self.0 = self.0.wrapping_mul(37).wrapping_add(11);
+//!             *b = self.0;
+//!         }
+//!         Ok(())
+//!     }
+//! }
+//!
+//! /// Trust is the caller's decision. This one refuses every server; a real one checks the certificate chain and
+//! /// verifies the handshake signature (`sigverify`), as the example of the `auth` module does.
+//! struct RefuseAll;
+//! impl Authenticator for RefuseAll {
+//!     fn authenticate_server(&mut self, _: &ServerAuth<'_>) -> Verdict {
+//!         Verdict::Reject(Alert::BadCertificate)
+//!     }
+//! }
+//!
+//! let config = Config::builder().build().expect("the default configuration is valid");
+//! let mut client = Client::new(config, Box::new(Counter(1)), RefuseAll)?;
+//! // Octets for the transport: the ClientHello, one TLS record (content type 22, handshake).
+//! let hello = client.take_output();
+//! assert_eq!(hello[0], 22);
+//! assert!(!client.is_established());
+//! # Ok::<(), tlskit::Error>(())
+//! ```
 //!
 //! # What is built
 //!
 //! Clients for TLS 1.3 and TLS 1.2 (`tls` is the one front end for both, `tls13::Client` and `tls12::Client` are the
 //! engines) over the record layer, with session resumption, the keying material exporter, and a signature helper for
-//! an `Authenticator`. `tls13_server` and `tls12_server` are **test peers**, not hardened for internet exposure.
+//! an `Authenticator`. The servers are **test peers**, not hardened for internet exposure: `tls13_server` and
+//! `tls12_server`, and `tls::Server`, which serves both versions.
 //! DTLS 1.2: the client engine `dtls` (datagrams in and out, the caller's clock on every call, retransmission by
 //! deadline) over the DTLS record layer, handshake framing and reassembly, the cookie logic and the retransmission
-//! timer state machine; `dtls_server` is a test-peer server. `ROADMAP.md` is the authority on every row; `docs/usage.md` shows how to drive
+//! timer state machine; `dtls_server` is a test-peer server. DTLS 1.3: the record layer `dtls13`, the engines
+//! `dtls13_client` and `dtls13_server`, and `dtls_dual`, a client and a server that speak both DTLS versions.
+//! [ROADMAP.md](https://github.com/b1tninja-labs/tlskit/blob/main/ROADMAP.md) is the authority on every row; [`guide`] shows how to drive
 //! a client, with examples that `cargo test` compiles and runs.
 //!
 //! # Model, minimum Rust version, evidence
@@ -25,22 +71,23 @@
 //! this crate needs `alloc` only and depends on `cryptokit` and nothing else (`pki` adds the first-party `x509kit`). *MSRV:* Rust 1.85 (edition 2024).
 //!
 //! *Evidence:* the RFC 8448 traces byte for byte, the published vectors of every primitive, tests against the
-//! specifications and against the crate's own client and server roles, and the conformance matrices of
-//! `docs/compliance` (RFC 9846, RFC 5246 and its updates, RFC 6347, RFC 9147), each row naming the test that would
+//! specifications and against the crate's own client and server roles, and the
+//! [conformance matrices](https://github.com/b1tninja-labs/tlskit/blob/main/docs/compliance/README.md) (RFC 9846, RFC 5246 and its updates, RFC 6347, RFC 9147), each row naming the test that would
 //! fail on a regression. There is **no third-party peer** in the test suite; one-off hand runs against OpenSSL,
-//! Python `ssl`, Schannel and curl are recorded in `docs/notes/interop.md` and show agreement, not conformance. The
+//! Python `ssl`, Schannel and curl are recorded in [docs/notes/interop.md](https://github.com/b1tninja-labs/tlskit/blob/main/docs/notes/interop.md) and show agreement, not conformance. The
 //! servers are test peers, not hardened for the internet; no third-party audit has been done.
 //!
 //! Also built, **off by default and never reached by accident**: a TLS 1.0 and TLS 1.1 client (`tls10`; RFC 8996 says
 //! both MUST NOT be used) for the one peer class that still speaks nothing newer, behind `tls::Config::legacy_tls`.
-//!
-//! Not provided: X.509 path validation, private-key loading, I/O, randomness, a clock, renegotiation. Client certificates, externally provisioned PSKs (with `psk_ke`) and 0-RTT early data
+//! Client certificates, externally provisioned PSKs (with `psk_ke`) and 0-RTT early data
 //! are built and off unless the caller asks (`tls13::PskConfig`, `tls13_server_resume::EarlyDataPolicy`; 0-RTT is replayable by nature).
+//!
+//! Not provided: X.509 path validation, private-key loading, I/O, randomness, a clock, renegotiation.
 //!
 //! # Modules
 //!
-//! Every `pub mod` of this crate is in the table (`tests/docs_sync.rs` fails when one is missing). Each module lands
-//! with its own `pub mod` line (see `docs/layout.md`, "Adding a module").
+//! Every `pub mod` of this crate is in the table (a test of the repository fails when one is missing). Each module lands
+//! with its own `pub mod` line (see [docs/layout.md](https://github.com/b1tninja-labs/tlskit/blob/main/docs/layout.md), "Adding a module").
 //!
 //! | Layer | Modules |
 //! |---|---|
@@ -50,17 +97,21 @@
 //! | Certificate keys and pins (feature `pki`) | `spki` (a certificate's public key in the `sigverify` shape, SHA-256 fingerprints and pins), `pin` (`SpkiPinAuthenticator`) |
 //! | Support | `ct` (constant time, zeroise), `error`, `wire` (bounds-checked reader and writer) |
 //! | Record layer | `record` (TLS 1.2, TLS 1.3 and DTLS 1.2 records, replay window, handshake reassembly) |
-//! | Client front end | `tls` (one client for TLS 1.3 and TLS 1.2, one validated `Config`, one fallible `Random`) |
+//! | Front end | `tls` (one client for TLS 1.3 and TLS 1.2, one validated `Config`, one fallible `Random`; the combined test-peer server) |
 //! | Handshake engines | `tls13` (client, over handshake messages and over records), `tls12` (client), `tls12_msg` (TLS 1.2 message codecs), `tls10` (**deprecated** TLS 1.0 and 1.1 client, opt-in only, RFC 8996) |
 //! | Server test peers | `tls13_server`, `tls12_server`, `tls13_server_resume`, `tls12_server_resume`, `dtls_server` (the resume modules hold the resumption settings of the two TLS servers), `tls10_server` (the deprecated TLS 1.0 and 1.1 peer), `signer` (ready-made RSA and ECDSA signers for them) |
 //! | DTLS 1.2 | `dtls` (client engine over datagrams), `dtls_server` (server test peer), `dtls_assoc` (the caller-side association table of RFC 6347 section 4.2.8), `dtls_frag`, `dtls_cookie`, `dtls_timer` |
 //! | DTLS 1.3 | `dtls13` (the record layer: unified header, epochs and record numbers, record number encryption, AEAD protection, replay windows, usage limits), `dtls13_client` and `dtls13_server` (handshake engines over datagrams: cookie exchange, flights, ACK and retransmission, `KeyUpdate`, `NewSessionTicket`), `dtls13_assoc` (the caller-side association table of RFC 9147 section 5.11), `dtls_dual` (the dual-stack DTLS 1.2 / 1.3 client and server), `dtls13_psk` (PSKs, resumption from tickets, 0-RTT early data and the server's ticket and replay policy over those engines, all opt-in; the private `dtls13_flight` and `dtls13_handshake` hold the flight layer and the shared state) |
+//! | Documentation | `guide` (the usage guide, with examples that are compiled and run as doctests) |
 //! | Policy and extras | `auth` (the `Authenticator` trait, client credentials, the request for a client certificate), `resume` (tickets, sessions, the store), `exporter`, `cnsa2` (CNSA 2.0 for the TLS 1.3 and DTLS 1.3 handshake: what the presets enforce and what they cannot) |
 //!
 //! `Error`, `Alert` and `Result` are re-exported at the root. The primitives return `cryptokit::Error`, which `?`
 //! turns into [`Error`].
 
 #![no_std]
+// docs.rs builds with `--cfg docsrs` (`[package.metadata.docs.rs]`) on a nightly toolchain, so that the items behind
+// the `pki` feature carry a note saying so.
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 extern crate alloc;
 
@@ -96,6 +147,7 @@ pub mod error;
 pub mod exporter;
 pub mod hkdf;
 #[cfg(feature = "pki")]
+#[cfg_attr(docsrs, doc(cfg(feature = "pki")))]
 pub mod pin;
 pub mod prf;
 pub mod record;
@@ -107,6 +159,7 @@ pub mod resume;
 pub mod signer;
 pub mod sigverify;
 #[cfg(feature = "pki")]
+#[cfg_attr(docsrs, doc(cfg(feature = "pki")))]
 pub mod spki;
 pub mod tls;
 pub mod tls10;
@@ -130,11 +183,15 @@ pub mod wire;
 
 pub use error::{Alert, Error, Result};
 
-/// Compiles and runs the code blocks of `docs/usage.md` under `cargo test --doc`; not part of the library.
-#[cfg(doctest)]
+/// The usage guide: `docs/usage.md` of the repository, rendered here. It holds no item.
+///
+/// Its code blocks are compiled and run by `cargo test --doc`, so an example that stops matching the API fails the
+/// build. File names in it (`ROADMAP.md`, `docs/notes/...`) are files of the
+/// [repository](https://github.com/b1tninja-labs/tlskit), which the published package does not carry.
+///
 #[doc = include_str!("../docs/usage.md")]
-#[allow(dead_code)]
-struct UsageDoctests;
+#[allow(clippy::doc_markdown)] // prose with protocol and product names (CertificateVerify, CredSSP) that are not code
+pub mod guide {}
 
 /// Compiles and runs the code blocks of `README.md` under `cargo test --doc`; not part of the library.
 #[cfg(doctest)]

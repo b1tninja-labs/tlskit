@@ -228,6 +228,16 @@ MD5 and SHA-1 pairs in `ClientAuthConfig::signature_algorithms` are left out of 
   drops an epoch four or more below the one installed, which no record could name any more.
   `Dtls13Receiver::installed_epochs` counts them. A caller that installed epochs further apart and read `window` or
   `forgery_count` of the old one now gets `None`.
+* `tlskit::guide`, a public module that holds no item: the usage guide (`docs/usage.md`) as rendered documentation, so
+  that docs.rs shows it. Its code blocks are doctests, as before. Not a break. The crate documentation gains a quick
+  start, and its references to files of the repository are links.
+* docs.rs builds `tlskit` with the feature `pki` (`[package.metadata.docs.rs]`, `all-features`), and `spki` and `pin` say there which
+  feature they need. Nothing changes for a build.
+* The example of `tlskit::auth` verifies the handshake signature; the one in 0.1.0 pinned a certificate by its octets
+  and returned `Accept` without that check, which a caller must not copy.
+* The examples of `tlskit::auth` and of the guide sign through `signer::EcdsaSigner` (RFC 6979 nonces); they no longer
+  show a hand-written signer with a constant ECDSA nonce. The guide's section on non-blocking code says what a DTLS
+  caller does where a stream caller calls `transport_closed()` (the DTLS engines have no such call).
 * `tlskit` has a feature `pki`, off by default: the modules `tlskit::spki` (a certificate's public key, SHA-256
   fingerprints and pins) and `tlskit::pin`, and the optional first-party dependency `x509kit`. `tlskit-pki` turns it on
   and re-exports both; its `spki` functions keep their signatures and error type. **Releasing it needs an `x509kit`

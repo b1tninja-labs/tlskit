@@ -51,7 +51,7 @@ fn main() -> Result<(), tlskit_io::DriveError> {
 ## Status and limits
 
 * Rust 1.85 or newer (edition 2024); `unsafe` is forbidden in this crate, except in the one module `os`, which carries a SAFETY argument for each block; no third-party dependency of any kind.
-* Not published: `publish = false`, and the name is not cleared (`ROADMAP.md` D1 in the repository).
+* Published on crates.io as `tlskit-io`, with the same version number as `tlskit` (`ROADMAP.md` D1 and `CHANGELOG.md` in the repository).
 * There is no third-party peer in the test suite. Interoperability was checked by hand, once, against OpenSSL, Python `ssl`, Schannel and curl (`docs/notes/interop.md` in the repository): agreement, not a conformance certificate. The conformance matrices are in `docs/compliance`. No third-party audit has been done.
 * Report a vulnerability privately, see `SECURITY.md` in the repository.
 

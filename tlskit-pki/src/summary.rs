@@ -2,7 +2,7 @@
 //!
 //! Nothing here checks a signature, a chain, a name against a host, a date against a clock, a key usage or
 //! a revocation status. The text is meant for a person reading a terminal. A certificate for which every
-//! line looks right can still be forged; use a path validator (a later `tlskit-x509` crate) for trust.
+//! line looks right can still be forged; use a path validator (the first-party `certpath` crate is one) for trust.
 //!
 //! Every field comes from `x509kit`'s typed accessors (RFC 5280 §4.1, §4.2.1.6, §4.2.1.9) and its `display`
 //! renderers, which escape every control character (C0, DEL and C1); this module only collects them. The two extensions shown are

@@ -10,8 +10,16 @@ repository.workspace = true
 keywords = ["tls", "dtls", "no-std", "sans-io", "cryptography"]
 categories = ["cryptography", "network-programming", "no-std"]
 # Only what a user of the crate needs: the source, the readme, the licence, and docs/usage.md (src/lib.rs includes it
-# for the doctests under cfg(doctest)). No tests, test data, notes or workflows; see docs/notes/packaging.md.
+# as the documentation of the module `guide`, whose code blocks are doctests). No tests, test data, notes or workflows;
+# see docs/notes/packaging.md.
 include = ["/src/**/*", "/docs/usage.md", "/README.md", "/CHANGELOG.md", "/LICENSE"]
+
+# docs.rs: build with every feature, which is `pki`, so that `spki` and `pin` (the one Authenticator the crate ships)
+# are documented, and with `--cfg docsrs`, which src/lib.rs turns into the "available on feature pki only" note on both.
+# (`all-features`, not a `features` list: tests/smoke.rs reads any key named `features` as a feature definition.)
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [lints]
 workspace = true
