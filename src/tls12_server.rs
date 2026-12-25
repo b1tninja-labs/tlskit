@@ -28,9 +28,10 @@
 //! The server's own suite order wins. A suite is eligible when the client offered it, a credential fits its key
 //! exchange, and for ECDHE a group is common with `supported_groups` and a scheme the credential's signer can
 //! produce is in the client's `signature_algorithms` (RFC 5246 section 7.4.3 says the server MUST check candidate
-//! suites against that extension). RSA key transport suites are never selected unless
-//! [`ServerConfig::allow_rsa_key_transport`] is set (RFC 10015 deprecates them) and a credential carries a
-//! decryption key. Failing all of that the handshake ends with `handshake_failure`.
+//! suites against that extension). An MD5 or SHA-1 pair is never one of them, whatever the signer lists, and a hello
+//! without the extension, which stands for the SHA-1 pairs, gets no ECDHE suite (RFC 9155 sections 2 and 4). RSA key
+//! transport suites are never selected unless [`ServerConfig::allow_rsa_key_transport`] is set (RFC 10015 deprecates
+//! them) and a credential carries a decryption key. Failing all of that the handshake ends with `handshake_failure`.
 //!
 //! # Randomness
 //!
@@ -84,10 +85,21 @@ const VERIFY_DATA_LEN: usize = 12;
 const SCSV_EMPTY_RENEGOTIATION_INFO: u16 = 0x00ff;
 /// `no_renegotiation(100)` (RFC 5246 section 7.2), TLS 1.2 only.
 const NO_RENEGOTIATION: Alert = Alert::NoRenegotiation;
-/// The scheme a client that sends no `signature_algorithms` is taken to offer for RSA (RFC 5246 section 7.4.1.4.1).
-const RSA_PKCS1_SHA1: SignatureScheme = SignatureScheme(0x0201);
-/// The same for ECDSA.
-const ECDSA_SHA1: SignatureScheme = SignatureScheme(0x0203);
+
+/// A pair whose `HashAlgorithm` octet is `md5(1)` or `sha1(2)` (RFC 5246 section 7.4.1.4.1; the hash is the first
+/// octet of the pair, so the high octet of the code point). RFC 9155 takes both hashes out of the signatures of TLS
+/// 1.2: a server MUST NOT use them in a `ServerKeyExchange` (section 4), SHOULD NOT list them in a
+/// `CertificateRequest` (section 3) and MUST answer a `CertificateVerify` that carries one with `illegal_parameter`
+/// (section 5).
+fn md5_or_sha1(scheme: u16) -> bool {
+    matches!(scheme >> 8, 1 | 2)
+}
+
+/// A scheme a signed TLS 1.2 handshake message of this server may carry or ask for: not one defined for TLS 1.3
+/// only, and not an MD5 or SHA-1 pair.
+fn usable_scheme(scheme: u16) -> bool {
+    !tls13_only_scheme(scheme) && !md5_or_sha1(scheme)
+}
 
 /// What kind of key a [`Signer`] holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,7 +115,8 @@ pub trait Signer {
     /// The kind of key.
     fn kind(&self) -> SignerKind;
 
-    /// The schemes this signer can produce, most preferred first.
+    /// The schemes this signer can produce, most preferred first. An MD5 or SHA-1 pair in the list is never used
+    /// (RFC 9155 section 4).
     fn schemes(&self) -> &[SignatureScheme];
 
     /// Signs `content` (`client_random || server_random || ServerECDHParams`) with `scheme`, which is one of
@@ -336,6 +349,8 @@ struct Hello<'a> {
     max_fragment: Option<MaxFragmentLength>,
     /// `signed_certificate_timestamp` was offered (RFC 6962 section 3.3.1).
     sct: bool,
+    /// The `extension_data` of `connection_id` (RFC 9146 section 3), checked only by a DTLS server that offers CIDs.
+    connection_id: Option<&'a [u8]>,
 }
 
 /// What selection chose.
@@ -403,6 +418,7 @@ fn parse_client_hello(body: &[u8], dtls: bool) -> Step<Hello<'_>> {
         status_ocsp: false,
         max_fragment: None,
         sct: false,
+        connection_id: None,
     };
     // Extensions are present exactly when octets follow the compression methods (RFC 5246 section 7.4.1.2).
     if !r.is_empty() {
@@ -521,17 +537,11 @@ fn parse_extension<'a>(h: &mut Hello<'a>, t: u16, mut data: Reader<'a>) -> Step<
         SESSION_TICKET_EXT => h.ticket = Some(data.peek_rest()),
         // `signed_certificate_timestamp` (IANA value 18, RFC 6962 section 3.3.1).
         18 => h.sct = true,
+        extension_type::CONNECTION_ID => h.connection_id = Some(data.peek_rest()),
         // Unknown extensions are ignored (RFC 5746 section 3.6).
         _ => {}
     }
     Ok(())
-}
-
-fn scheme_in(list: Option<&[u16]>, s: SignatureScheme, default: SignatureScheme) -> bool {
-    match list {
-        Some(l) => l.contains(&s.0),
-        None => s == default,
-    }
 }
 
 /// What the configuration fixed for the whole handshake.
@@ -557,6 +567,11 @@ pub struct ServerHandshake {
     server_random: [u8; 32],
     client_version: u16,
     client_server_name: Option<String>,
+    /// DTLS: the CID this server issues in `connection_id` (RFC 9146 section 3), when it is willing to use CIDs.
+    cid_offer: Option<Vec<u8>>,
+    /// DTLS: `(own, peer)` once the client offered `connection_id` and the server answered it: the CID this server
+    /// receives with and the CID it sends with (the client's).
+    cids: Option<(Vec<u8>, Vec<u8>)>,
     transcript: Vec<u8>,
     choice: Option<(Choice, bool)>,
     ephemeral: Option<Ephemeral>,
@@ -622,11 +637,9 @@ impl ServerHandshake {
         }
         if let Some(ca) = &config.client_auth {
             let total: usize = ca.certificate_authorities.iter().map(|n| n.len() + 2).sum();
-            // A request must name a scheme TLS 1.2 may carry (the ML-DSA schemes are TLS 1.3 only).
-            if !ca
-                .signature_algorithms
-                .iter()
-                .any(|s| !tls13_only_scheme(s.0))
+            // A request must name a scheme TLS 1.2 may carry: the ML-DSA schemes are TLS 1.3 only, and the MD5 and
+            // SHA-1 pairs are left out of the request (RFC 9155 section 3).
+            if !ca.signature_algorithms.iter().any(|s| usable_scheme(s.0))
                 || ca.post_handshake_only
                 || ca.signature_algorithms.len() > 0x7ff0
                 || ca.certificate_authorities.iter().any(Vec::is_empty)
@@ -679,6 +692,8 @@ impl ServerHandshake {
             server_random: [0; 32],
             client_version: 0,
             client_server_name: None,
+            cid_offer: None,
+            cids: None,
             transcript: Vec::new(),
             choice: None,
             ephemeral: None,
@@ -785,7 +800,9 @@ impl ServerHandshake {
             .client_auth
             .as_ref()
             .is_some_and(|a| a.signature_algorithms.iter().any(|s| s.0 == scheme));
-        if !listed || tls13_only_scheme(scheme) {
+        // RFC 9155 section 5: MD5 or SHA-1 here is illegal_parameter, whatever the caller's list says (such a pair is
+        // never in the request either).
+        if !listed || !usable_scheme(scheme) {
             return fail(
                 Alert::IllegalParameter,
                 "CertificateVerify scheme was not requested",
@@ -1003,14 +1020,8 @@ impl ServerHandshake {
             let Some(r) = self.resumption.as_deref() else {
                 return fail(Alert::InternalError, "no resumption state");
             };
-            let body = dec(r.issue(
-                &mut *self.rng,
-                &found.master,
-                found.suite,
-                ems,
-                found.server_name.as_deref(),
-                found.max_fragment,
-            ))?;
+            // The same main secret, so the same creation time: the age limit bounds the session, not the ticket.
+            let body = dec(r.renew(&mut *self.rng, found))?;
             out.push(self.record_msg(NEW_SESSION_TICKET, &body)?);
         }
         let prf = params.prf;
@@ -1097,6 +1108,35 @@ impl ServerHandshake {
     #[must_use]
     pub fn client_server_name(&self) -> Option<&str> {
         self.client_server_name.as_deref()
+    }
+
+    /// DTLS 1.2: makes the server willing to use Connection IDs (RFC 9146 section 3): a client that sends
+    /// `connection_id` is answered with `cid`, the value the server wants the client to send with (empty: the server
+    /// will send with the client's CID but wants none sent to it). A client that does not offer the extension gets none.
+    /// Call before the `ClientHello` arrives.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] outside DTLS mode or for a CID over 255 octets.
+    pub(crate) fn offer_connection_id(&mut self, cid: &[u8]) -> Result<()> {
+        if self.dtls.is_none() {
+            return Err(Error::Invalid("connection_id is for DTLS only"));
+        }
+        if cid.len() > usize::from(u8::MAX) {
+            return Err(Error::Invalid("connection id over 255 octets"));
+        }
+        self.cid_offer = Some(cid.to_vec());
+        Ok(())
+    }
+
+    /// DTLS 1.2: `(own, peer)` once `connection_id` was exchanged (RFC 9146 section 3): the CID this server receives
+    /// with and the CID it sends with. Either may be empty (that direction keeps the RFC 6347 record). `None` when
+    /// the client did not offer the extension or the server was not willing.
+    #[must_use]
+    pub fn connection_ids(&self) -> Option<(&[u8], &[u8])> {
+        self.cids
+            .as_ref()
+            .map(|(o, p)| (o.as_slice(), p.as_slice()))
     }
 
     /// Fails the connection from outside the engine (a record-layer error): the keys are forgotten and the caller
@@ -1308,7 +1348,6 @@ impl ServerHandshake {
 
     /// Chooses suite, credential, group and scheme (module documentation, "Selection").
     fn select(&self, h: &Hello<'_>) -> Step<Choice> {
-        let sig_list = h.sig_algs.as_deref();
         for &suite in &self.suites {
             if !h.suites.contains(&suite.0) {
                 continue;
@@ -1347,10 +1386,16 @@ impl ServerHandshake {
             else {
                 continue;
             };
-            let (kind, default) = if params.kx == KeyExchange::EcdheEcdsa {
-                (SignerKind::Ecdsa, ECDSA_SHA1)
+            // Without `signature_algorithms` the client is taken to offer {sha1, rsa} or {sha1, ecdsa} (RFC 5246
+            // section 7.4.1.4.1), and a server MUST NOT sign a ServerKeyExchange with SHA-1 or MD5 (RFC 9155 section
+            // 4; its section 2 makes the extension mandatory for clients): no signed suite is eligible.
+            let Some(sig_list) = h.sig_algs.as_deref() else {
+                continue;
+            };
+            let kind = if params.kx == KeyExchange::EcdheEcdsa {
+                SignerKind::Ecdsa
             } else {
-                (SignerKind::Rsa, RSA_PKCS1_SHA1)
+                SignerKind::Rsa
             };
             for (i, c) in self.credentials.iter().enumerate() {
                 let Some(signer) = c.signer.as_deref() else {
@@ -1363,7 +1408,7 @@ impl ServerHandshake {
                     .schemes()
                     .iter()
                     .copied()
-                    .find(|s| !tls13_only_scheme(s.0) && scheme_in(sig_list, *s, default))
+                    .find(|s| usable_scheme(s.0) && sig_list.contains(&s.0))
                 {
                     return Ok(Choice {
                         suite,
@@ -1516,6 +1561,17 @@ impl ServerHandshake {
         self.client_server_name.clone_from(&h.server_name);
         self.secure_renegotiation =
             h.renegotiation_info || h.suites.contains(&SCSV_EMPTY_RENEGOTIATION_INFO);
+        // RFC 9146 section 3: the answer is the server's own CID, sent only to a client that offered the extension.
+        let cid_answer = match (&self.cid_offer, h.connection_id) {
+            (Some(own), Some(data)) => {
+                let mut r = Reader::new(data);
+                let peer = dec(r.vec8())?;
+                dec(r.finish())?;
+                self.cids = Some((own.clone(), peer.peek_rest().to_vec()));
+                Some(own.clone())
+            }
+            _ => None,
+        };
 
         let mut random = [0u8; 32];
         self.rng.fill(&mut random);
@@ -1588,6 +1644,15 @@ impl ServerHandshake {
                     })
                 })?;
             }
+            if let Some(cid) = &cid_answer {
+                w.u16(extension_type::CONNECTION_ID);
+                w.vec16(|w| {
+                    w.vec8(|w| {
+                        w.bytes(cid);
+                        Ok(())
+                    })
+                })?;
+            }
             Ok(())
         }))?;
         out.push(self.record_msg(handshake_type::SERVER_HELLO, w.as_slice())?);
@@ -1626,14 +1691,14 @@ impl ServerHandshake {
                 return fail(Alert::InternalError, "no client authenticator");
             }
             // RFC 5246 section 7.4.4 (the RSA and ECDSA signing types of RFC 8422 section 5.5) and the schemes
-            // and CAs the caller configured.
+            // and CAs the caller configured, without the MD5 and SHA-1 pairs (RFC 9155 section 3).
             let body = dec(msg::encode_certificate_request(&msg::CertificateRequest {
                 certificate_types: vec![msg::CERT_TYPE_RSA_SIGN, msg::CERT_TYPE_ECDSA_SIGN],
                 signature_algorithms: ca
                     .signature_algorithms
                     .iter()
                     .map(|s| s.0)
-                    .filter(|s| !tls13_only_scheme(*s))
+                    .filter(|s| usable_scheme(*s))
                     .collect(),
                 certificate_authorities: ca.certificate_authorities.clone(),
             }))?;
@@ -1974,6 +2039,8 @@ pub struct Server {
     output: Vec<u8>,
     events: VecDeque<Event>,
     dead: bool,
+    /// We sent `close_notify` on an established connection: application data still arriving is dropped.
+    closing: bool,
 }
 
 impl core::fmt::Debug for Server {
@@ -2000,6 +2067,7 @@ impl Server {
             output: Vec::new(),
             events: VecDeque::new(),
             dead: false,
+            closing: false,
         })
     }
 
@@ -2108,7 +2176,8 @@ impl Server {
     }
 
     /// Closes: queues a `close_notify` and forgets the keys; the client's `close_notify` then yields
-    /// [`Event::Closed`].
+    /// [`Event::Closed`]. Application data and handshake messages the client sent before it saw ours are dropped
+    /// until then: they are not delivered or answered and they are not an error (RFC 5246 section 7.2.1).
     ///
     /// # Errors
     ///
@@ -2117,7 +2186,10 @@ impl Server {
         if self.dead {
             return Err(Error::Invalid("connection is closed"));
         }
+        // Only an established connection has data in flight; before that, data stays an unexpected message.
+        let established = self.hs.accepts_application_data();
         let outs = self.hs.close()?;
+        self.closing = established;
         self.apply(outs)
     }
 
@@ -2146,6 +2218,13 @@ impl Server {
         self.reassembly.reject_interleaving(rec.content_type)?;
         match rec.content_type {
             ContentType::Handshake => {
+                if self.closing {
+                    // As for application data below: a handshake message the client sent before it saw our
+                    // close_notify (a ClientHello that asks to renegotiate, say) was in flight like any data. The
+                    // engine has forgotten its keys and cannot act on it, and a fatal alert would follow our
+                    // close_notify. The record was authenticated, and it is ignored.
+                    return Ok(());
+                }
                 self.reassembly.push(&rec.data)?;
                 while let Some(m) = self.reassembly.next_message()? {
                     let outs = self.engine(|hs| hs.handle_handshake(&m.encoded))?;
@@ -2171,6 +2250,12 @@ impl Server {
                 self.apply(outs)
             }
             ContentType::ApplicationData => {
+                if self.closing {
+                    // We closed first and need not wait for the answer (RFC 5246 section 7.2.1), so the client may
+                    // still have been sending: the record was authenticated, and it is ignored. A fatal alert here
+                    // would follow our close_notify and turn a clean close into an error.
+                    return Ok(());
+                }
                 if !self.hs.accepts_application_data() {
                     return Err(Error::Alert(Alert::UnexpectedMessage));
                 }

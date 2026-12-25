@@ -19,8 +19,8 @@ Members keep their own `src/` and `tests/`; their tests are named in `ROADMAP.md
 (`tests/roadmap_rows.rs`). The rest of this file describes the core.
 
 - Library code lives under `src/`, one flat module per file. `lib.rs` holds the crate documentation (the layering and
-  the module map), the module declarations and the re-exports; no code beyond `name()` (and a `cfg(doctest)` item that compiles the
-  examples of `docs/usage.md`).
+  the module map), the module declarations and the re-exports; no code beyond `name()`, the empty public module `guide` whose documentation is `docs/usage.md` (included in every build, rendered on docs.rs, its examples run as doctests) and a `cfg(doctest)` item that compiles the
+  examples of `README.md`.
 - Integration tests live in `tests/`, one file per module with the same name, and use only the public API. Unit tests
   sit beside the code in `#[cfg(test)]` modules.
 - Lints are configured in the manifest (`[workspace.lints]`, inherited by `[lints] workspace = true`; `tlskit-io` repeats
@@ -48,7 +48,7 @@ Every `pub mod` of `src/lib.rs` is in the table (`tests/docs_sync.rs` fails when
 | Client and server front ends | `tls` (one client and one test-peer server for TLS 1.3 and TLS 1.2) |
 | Handshake engines | `tls13` (client over messages and over records), `tls12` (client), `tls12_msg` (TLS 1.2 message codecs), `tls10` (deprecated TLS 1.0 and 1.1 client, opt-in only; with the private `tls10_msg` and `record_tls10`) |
 | Server test peers | `tls13_server`, `tls12_server`, `tls13_server_resume`, `tls12_server_resume`, `dtls_server` (not hardened for internet exposure, decision D3), `tls10_server` (the deprecated TLS 1.0 and 1.1 peer, same status), `signer` (ready-made RSA, ECDSA and ML-DSA signers for them) |
-| DTLS 1.2 | `dtls` (client engine over datagrams), `dtls_server` (server test peer), `dtls_assoc` (the caller-side association table of RFC 6347 section 4.2.8), `dtls_frag`, `dtls_cookie`, `dtls_timer` |
+| DTLS 1.2 | `dtls` (client engine over datagrams), `dtls_server` (server test peer), `dtls_assoc` (the caller-side association table of RFC 6347 section 4.2.8, with the lookup by Connection ID and the peer address rule of RFC 9146 section 6), `dtls_frag`, `dtls_cookie`, `dtls_timer` |
 | DTLS 1.3 | `dtls13` (the record layer: unified header, epochs and record numbers, record number encryption, AEAD protection, replay windows, usage limits), `dtls13_client` and `dtls13_server` (the handshake engines over datagrams: cookie exchange through a HelloRetryRequest, flights, ACK and retransmission, KeyUpdate, NewSessionTicket; the server is a test peer, decision D3), `dtls13_assoc` (the caller-side association table of RFC 9147 section 5.11), `dtls_dual` (the dual-stack DTLS 1.2 / 1.3 client and server), `dtls13_psk` (PSKs, resumption from tickets, 0-RTT early data and the server's ticket and replay policy, all opt-in; the private `dtls13_flight` is the flight layer and `dtls13_handshake` the shared hello codecs, key schedule and connection state) |
 | Policy and extras | `auth`, `resume`, `exporter`, `cnsa2` (the CNSA 2.0 constants, and what the presets enforce and cannot) |
 
@@ -113,6 +113,8 @@ kept in step with the directory:
 - `mutations-dtls13-rest.md`: the mutation record of the DTLS 1.3 PSK, resumption, 0-RTT and the later parts, one mutant per rule and the test that killed it (`tests/dtls13_rest.rs`).
 - `dtls.md`: the DTLS 1.2 client engine over datagrams (`dtls`): what was read, decisions, what the engine does.
 - `dtls-cookie.md`: the DTLS 1.2 stateless cookie exchange (`dtls_cookie`).
+- `dtls12-cid.md`: Connection IDs for DTLS 1.2 (RFC 9146: the `connection_id` extension, the `tls12_cid` record and its MAC and additional data, lookup by CID and the peer address rule in `dtls_assoc`): sources, decisions, what is not built (`tests/dtls12_cid.rs`).
+- `mutations-dtls12-cid.md`: the mutation record of the DTLS 1.2 Connection ID, one mutant per rule and the test that killed it (`tests/dtls12_cid.rs`, `tests/compliance_dtls12.rs`).
 - `dtls-server.md`: the DTLS 1.2 server test peer (`dtls_server`).
 - `dtls-frag.md`: DTLS 1.2 handshake framing, fragmentation and reassembly (`dtls_frag`).
 - `dtls-timer.md`: the DTLS 1.2 retransmission state machine (`dtls_timer`).
@@ -154,7 +156,7 @@ kept in step with the directory:
 - `send.md`: why the client engines and the facade were not `Send`, what changed (`+ Send` on boxed sources, `Arc` for the failure flag and `SharedSessionStore`), the server engines that still are not, and the evidence (`tests/send.rs`).
 - `rsa.md`: big integers and RSA (`bignum`, `rsa`).
 - `second-reader.md`: the second computation of every derived constant table (`tests/second_reader.rs`).
-- `server-hardening.md`: the hostile-input review of the TLS server engines for internet SMTP, what was fixed and what it does not cover (`tests/server_hardening12.rs`, `tests/server_hardening13.rs`).
+- `server-hardening.md`: the hostile-input review of the TLS server engines for internet SMTP, what was fixed and what it does not cover (`tests/server_hardening12.rs`, `tests/server_hardening13.rs`; `tests/server_hardening10.rs` makes the same checks of the legacy test peer).
 - `secret-flow.md`: where a secret reaches a branch, an index or a variable-time operation (decision D6).
 - `constant-time.md`: the dudect-style timing harness (`tests/constant_time.rs`), its method, results, mutation checks and limits.
 - `sha3.md`: SHA-3 and SHAKE (FIPS 202, `sha3`): what was read, decisions, the oracle, constant-time statement.

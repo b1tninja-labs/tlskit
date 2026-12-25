@@ -137,6 +137,13 @@ struct Flight {
     shortcut: bool,
 }
 
+impl Flight {
+    /// Every message is sent in epoch 0: a ClientHello. Nothing its sender reads before the answer is authenticated.
+    fn plaintext_only(&self) -> bool {
+        self.msgs.iter().all(|m| m.epoch == 0)
+    }
+}
+
 /// One item the layer hands to the engine.
 pub(crate) enum Rx {
     /// A complete handshake message in order, with the epoch of the record that completed it.
@@ -503,6 +510,20 @@ impl Link {
         self.emit_from(i, now, false)
     }
 
+    /// Sends flight `i` again because of something the peer's address sent that tells nothing new (a repeated hello,
+    /// an `ACK` naming nothing new): the timer that was running keeps its deadline. Such input needs no key, so if it
+    /// could move the deadline a stream of forged datagrams would keep a flight from ever using up its
+    /// retransmission budget.
+    fn emit_forced(&mut self, i: usize, now: u64, from_start: bool) -> Result<()> {
+        let armed = self.flights[i].deadline;
+        self.emit_from(i, now, from_start)?;
+        let f = &mut self.flights[i];
+        if let (Some(old), Some(new)) = (armed, f.deadline) {
+            f.deadline = Some(old.min(new));
+        }
+        Ok(())
+    }
+
     /// `from_start`: begin at the first unacknowledged fragment instead of where the last transmission stopped.
     fn emit_from(&mut self, i: usize, now: u64, from_start: bool) -> Result<()> {
         let mut pending: Vec<(usize, usize, usize)> = Vec::new();
@@ -671,6 +692,12 @@ impl Link {
             if f.retransmits > self.cfg.timer.max_retransmits {
                 return Err(Error::Invalid("handshake retransmission budget spent"));
             }
+            if f.plaintext_only() {
+                // What a plaintext ACK named was a hint (see `on_ack`): the timer sends all of it again.
+                for m in &mut f.msgs {
+                    m.acked.clear();
+                }
+            }
             f.interval = f.interval.saturating_mul(2).min(self.cfg.timer.max_ms);
             let r = f.retransmits;
             if r > BACKOFF_AFTER && (r - 1) % BACKOFF_AFTER == 0 {
@@ -704,7 +731,7 @@ impl Link {
             return Ok(());
         }
         self.flights[i].last_dup_emit = Some(now);
-        self.emit(i, now)
+        self.emit_forced(i, now, false)
     }
 
     /// Asks for an `ACK` of the records received so far, sent by [`Link::finish_receive`].
@@ -1020,31 +1047,13 @@ impl Link {
     }
 
     fn on_ack(&mut self, now: u64, rec: &crate::dtls13::Dtls13Received) -> Result<()> {
-        let mut r = Reader::new(&rec.data);
-        let list = match r.vec16() {
-            Ok(mut l) => {
-                let all = l.rest();
-                (r.finish().is_ok() && all.len() % 16 == 0).then_some(all)
-            }
-            Err(_) => None,
-        };
-        let Some(list) = list else {
+        let Some(numbers) = ack_numbers(&rec.data) else {
             return if rec.protected {
                 Err(Error::Alert(Alert::DecodeError))
             } else {
                 Ok(())
             };
         };
-        let numbers: Vec<(u64, u64)> = list
-            .chunks_exact(16)
-            .map(|c| {
-                let mut e = [0u8; 8];
-                e.copy_from_slice(&c[..8]);
-                let mut s = [0u8; 8];
-                s.copy_from_slice(&c[8..]);
-                (u64::from_be_bytes(e), u64::from_be_bytes(s))
-            })
-            .collect();
         // Erratum 8108: an ACK may not name an epoch above its own. A protected ACK that does is fatal; a plaintext
         // one is unauthenticated and is ignored whole instead of letting a forged record end the association.
         // After the handshake an ACK goes out in its sender's highest epoch (section 7 paragraph 7), and the two
@@ -1062,10 +1071,17 @@ impl Link {
                 Ok(())
             };
         }
+        // A flight of plaintext messages only is a ClientHello, and an ACK of it is not authenticated (RFC 9147
+        // section 7 paragraph 7 lets a server without keys send one). Its record numbers are easy to guess, so it is
+        // a hint and no more: what it names is left out of the resend it causes, but the flight stays, its timer
+        // runs on and the next expiry sends all of it again. Only the ServerHello or HelloRetryRequest ends it.
+        let protected = rec.protected;
+        let hint = |f: &Flight| !protected && f.plaintext_only();
         // Flights an ACK touched, and whether it told them something new.
         let mut partial: Vec<(usize, bool)> = Vec::new();
         for &(e, s) in &numbers {
             for (fi, f) in self.flights.iter_mut().enumerate() {
+                let hinted = hint(f);
                 let hits: Vec<(usize, usize, usize)> = f
                     .sent
                     .iter()
@@ -1077,7 +1093,9 @@ impl Link {
                     let merged = merge(&m.acked, from, to);
                     let new = merged != m.acked;
                     m.acked = merged;
-                    f.any_acked = true;
+                    f.any_acked |= !hinted;
+                    // A hint is never progress: the resend it causes is rate limited and leaves the timer alone.
+                    let new = new && !hinted;
                     match partial.iter_mut().find(|p| p.0 == fi) {
                         Some(p) => p.1 |= new,
                         None => partial.push((fi, new)),
@@ -1088,7 +1106,7 @@ impl Link {
         // Flights that are now fully acknowledged finish; the others resend what is missing.
         let mut finished: Vec<usize> = Vec::new();
         for (fi, f) in self.flights.iter().enumerate() {
-            if f.msgs.iter().all(OutMsg::complete) {
+            if f.msgs.iter().all(OutMsg::complete) && !hint(f) {
                 finished.push(fi);
             }
         }
@@ -1122,7 +1140,12 @@ impl Link {
                 continue;
             }
             self.flights[fi].last_ack_emit = Some(now);
-            self.emit_from(fi, now, true)?;
+            if progress {
+                self.emit_from(fi, now, true)?;
+            } else if !self.flights[fi].msgs.iter().all(OutMsg::complete) {
+                // Nothing to send when a hint named all of a ClientHello: the timer stays as it is.
+                self.emit_forced(fi, now, true)?;
+            }
         }
         Ok(())
     }
@@ -1172,6 +1195,27 @@ impl Link {
     pub(crate) fn pending_acks(&self) -> usize {
         self.ack_list.len()
     }
+}
+
+/// The record numbers an `ACK` lists (RFC 9147 section 7 paragraph 2), or `None` when it does not parse.
+fn ack_numbers(data: &[u8]) -> Option<Vec<(u64, u64)>> {
+    let mut r = Reader::new(data);
+    let mut l = r.vec16().ok()?;
+    let list = l.rest();
+    if r.finish().is_err() || list.len() % 16 != 0 {
+        return None;
+    }
+    Some(
+        list.chunks_exact(16)
+            .map(|c| {
+                let mut e = [0u8; 8];
+                e.copy_from_slice(&c[..8]);
+                let mut s = [0u8; 8];
+                s.copy_from_slice(&c[8..]);
+                (u64::from_be_bytes(e), u64::from_be_bytes(s))
+            })
+            .collect(),
+    )
 }
 
 /// The index in `pending` (sorted `(message, from, to)` gaps) at which a transmission that continues at `cursor`

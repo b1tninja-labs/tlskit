@@ -180,3 +180,28 @@ corrected and re-run, and all are in the table above.
 * Whether an unsolicited NewSessionTicket should be tolerated (brief) or refused (as built, unverified against RFC 5077).
 * Static `Alert` has no TLS 1.2-only names (`no_renegotiation`, `decryption_failed`, ...): `Alert::Unknown(100)` is used.
 * Zeroization of the engine's secrets is not testable through the public API.
+
+## Audit package W1-F (2026-12-25): after our close, a dead random source, the resumed extended main secret, linear input
+
+What changed in `tls12`, `tls10`, `tls12_resume` and `record`, and the mutation each test caught (source edited, test run,
+source restored). Sources are in `docs/sources.md` under the same heading.
+
+| Behaviour | Mutation | Test that failed |
+|---|---|---|
+| Data after our `close_notify` is dropped (`Client::on_record`) | the drop removed | `tls12::data_in_flight_when_the_client_closes_is_dropped_without_an_alert`, `legacy_tls::data_in_flight_when_the_legacy_client_closes_is_dropped_without_an_alert` (`unexpected_message` again) |
+| Only an established connection drops it | the flag set by every `close` | the same two tests, at the record between the server's ChangeCipherSpec and Finished |
+| Bounded padding redraw | `for _ in 0..8` made `loop` | `tls12::rsa_padding_with_a_dead_random_source_fails_instead_of_hanging`, `legacy_tls::legacy_rsa_padding_with_a_dead_random_source_fails_instead_of_hanging` (no result in 75 s: the old hang) |
+| A session without the extension is not offered when it is required | the filter in `tls12_resume::start` made always true | `tls12_resume::a_client_that_requires_the_extended_main_secret_does_not_resume_a_session_without_it` |
+| A resumed ServerHello without the extension is refused when it is required | the check in `on_server_hello_resume` disabled | `facade_resume::tls12_a_session_without_the_extended_main_secret_is_never_resumed_when_it_is_required` |
+| One drain of the input per call | a drain per record | `tls12::many_records_in_one_call_cost_the_client_linear_work`, `legacy_tls::many_records_in_one_call_cost_the_legacy_client_linear_work` |
+| `HandshakeBuffer` read offset | a drain per message; the limit counted against the whole buffer; the offset not reset by `push` | `record::handshake_buffer_counts_only_unread_octets_and_takes_messages_in_linear_work` (the third also `record::handshake_buffer_reassembly`) |
+
+Limits. The three linear-work tests compare wall-clock times (one call against many, a factor of five and half a second of
+slack, as `server_hardening12` does); they show the quadratic term is gone, not a bound. `tls::Client` no longer offers a
+session without the extension under `ExtendedMainSecret::Required` plus `Policy12::allow_legacy_without_ems` (review of this
+package: `plan_tls12` in `src/tls.rs` filters it as `tls12_resume::start` does, so the connection is an ordinary full
+handshake with the extension; `facade_resume::tls12_a_session_without_the_extended_main_secret_is_never_resumed_when_it_is_required`),
+and a session refused at the resumed ServerHello is removed from the store like one that fails later
+(`tls12_resume::a_session_refused_at_the_resumed_server_hello_is_removed`). Handshake and alert records that arrive after our `close_notify` are handled as
+before; only application data is dropped. `loopback::tls12_resumption_and_the_extended_main_secret` relied on the old
+precedence and now sets `require_extended_master_secret: false` on its client.

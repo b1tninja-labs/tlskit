@@ -1,7 +1,7 @@
 # Fuzz-style sweeps
 
 File: `tests/fuzz_sweep.rs` (ROADMAP M8b). No dependency and no clock: one xorshift64* generator per target, seeded from
-the target name (FNV-1a), so every run is the same run. Complements `tests/robustness.rs`, which mutates every position
+the target name (FNV-1a), so every run is the same run unless a run seed is given (below). Complements `tests/robustness.rs`, which mutates every position
 systematically and drives the engines through state sweeps; this file adds a randomised generator, multi-step mutations
 and the length-field overwrites (0, 1, 0xff, 0xffff, 0xffffff).
 
@@ -13,6 +13,29 @@ random garbage behind a random prefix of the seed, and `cases()` pure random buf
 `cases()` is 1000 in a debug build, 12 000 in release, `TLSKIT_FUZZ_CASES=<n>` overrides it. Each call runs under
 `catch_unwind` and a 5 s limit checked on return (a true hang cannot be interrupted from inside a test; the harness
 timeout would then stop the run). A failure prints target, PRNG seed, case index, mutation kind and the input in hex.
+
+## The run seed
+
+`TLSKIT_FUZZ_SEED=<u64>` (decimal, or hexadecimal after `0x`) is a run seed: each target's seed becomes FNV-1a of its
+name followed by the eight octets of the run seed, so every target is fed inputs the default run never makes. Unset,
+nothing changes: the default `cargo test` is still the same run every time, which is what a per-change gate needs. A
+value that is not a `u64` stops the run, because a sweep that fell back to the fixed seed would pass for the rotating
+run it was asked to be. Every failure prints a `replay:` line with the run seed and the case count in effect; with the
+same build profile those two reproduce the run, and the input in hex reproduces the one call without them.
+Every target prints that line with its own seed before its first call, so a run that passes shows the seed it used when its output is not captured (`-- --nocapture`).
+The test `a_run_seed_moves_every_target_and_a_failure_names_it` holds the path from the variable to the inputs: it runs one campaign in process under no run seed and under two, and compares what the target was fed; and it runs this test binary again as a child process for one real target with the variable set, removed and malformed, and reads the seed that target printed.
+
+The job `sweeps` of `.github/workflows/nightly.yml` runs this file, `tests/robustness.rs` and
+`tests/robustness_servers.rs` in release with `TLSKIT_FUZZ_SEED` set to the time of the run, `TLSKIT_FUZZ_CASES=100000`
+and `TLSKIT_ROBUSTNESS=full`, and writes the seed to the log and the job summary before the tests start. `fuzz_sweep` runs first, uncaptured, and the two robustness files run after it whether it passed or not (`--no-fail-fast` between them), so a finding of the rotating seed does not hide that night's systematic results. The seed moves
+this file only: the two robustness files are systematic (every position) with fixed generators, and the nightly run
+gives them their full size, not new inputs. A nightly failure is a finding: add the printed input to the test that
+covers the parser before fixing it. There is no stored corpus and the mutations are still octet-level (not aware of
+the structure they cut through); both are open (`docs/notes/assurance.md`).
+
+Measured on the development machine (2026-12-25, release, a loaded 32-thread Windows host): 40 000 cases in 29 s and
+200 000 cases in 141 s to 266 s for the 19 tests of this file, under three run seeds, all green; the full
+`robustness` in 219 s and `robustness_servers` in 271 s.
 
 ## Targets
 

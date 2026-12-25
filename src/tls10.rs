@@ -672,6 +672,9 @@ pub struct Client<A: Authenticator> {
     dead: bool,
     peer_closed: bool,
     transport_ended: bool,
+    /// Set by [`Client::close`] on an established connection: application data the server sent before it read our
+    /// `close_notify` is dropped until its own arrives.
+    closing_established: bool,
 }
 
 impl<A: Authenticator> core::fmt::Debug for Client<A> {
@@ -873,6 +876,7 @@ impl<A: Authenticator> Client<A> {
             dead: false,
             peer_closed: false,
             transport_ended: false,
+            closing_established: false,
             cfg: config,
         }
     }
@@ -1113,25 +1117,32 @@ impl<A: Authenticator> Client<A> {
             return Err(Error::Invalid("connection is closed"));
         }
         self.input.extend_from_slice(data);
+        // The records are read in place and the consumed octets dropped once at the end: dropping them one record at a
+        // time moves the rest of the buffer for every record, which a flood of small records makes quadratic.
+        let mut input = core::mem::take(&mut self.input);
+        let mut consumed = 0;
         loop {
             if matches!(self.state, State::Closed | State::Failed) {
-                self.input.clear();
                 return Ok(());
             }
             if self.auth_pending {
-                return Ok(());
+                // Octets wait in `input` until the verdict arrives.
+                break;
             }
-            match self.rx.read(&self.input) {
-                Err(Error::Truncated) => return Ok(()),
+            match self.rx.read(&input[consumed..]) {
+                Err(Error::Truncated) => break,
                 Err(e) => return Err(self.fail_connection(e, None)),
                 Ok((rec, used)) => {
-                    self.input.drain(..used);
+                    consumed += used;
                     if let Err(e) = self.on_record(rec) {
                         return Err(self.fail_connection(e, None));
                     }
                 }
             }
         }
+        input.drain(..consumed);
+        self.input = input;
+        Ok(())
     }
 
     /// Sends application data (cut into records of at most 2^14 octets; with TLS 1.0 the first octet of each call goes
@@ -1155,6 +1166,10 @@ impl<A: Authenticator> Client<A> {
     }
 
     /// Closes: queues a `close_notify` and forgets the keys; the server's `close_notify` then yields [`Event::Closed`].
+    /// Application data the server sent before it read ours may still arrive: it is read, checked and dropped without
+    /// an event and without an alert (RFC 2246 and RFC 4346 section 7.2.1). Only application data is dropped: any other
+    /// record is handled as before the close and may still end the connection with an error and a fatal alert written
+    /// after our `close_notify`, as a record that fails its check does.
     ///
     /// # Errors
     ///
@@ -1163,6 +1178,7 @@ impl<A: Authenticator> Client<A> {
         if self.dead || matches!(self.state, State::Closed | State::Failed | State::Closing) {
             return Err(Error::Invalid("connection is closed"));
         }
+        self.closing_established = self.state == State::Established;
         self.state = State::Closing;
         self.forget();
         let r = self.write_record(ContentType::Alert, &alert_body(false, Alert::CloseNotify));
@@ -1292,6 +1308,11 @@ impl<A: Authenticator> Client<A> {
             ContentType::ChangeCipherSpec => self.guarded(|c| c.on_change_cipher_spec(&rec.data)),
             ContentType::Alert => self.on_alert(&rec.data),
             ContentType::ApplicationData => {
+                if self.closing_established {
+                    // What the server sent before it read our close_notify: read, authenticated and dropped, with
+                    // no event and no alert, until its own close_notify arrives (RFC 2246 and RFC 4346 section 7.2.1).
+                    return Ok(());
+                }
                 if self.state != State::Established {
                     return Err(Error::Alert(Alert::UnexpectedMessage));
                 }
@@ -1900,13 +1921,12 @@ impl<A: Authenticator> Client<A> {
             let Some(ps_len) = k.checked_sub(48 + 3) else {
                 return fail(Alert::HandshakeFailure, "RSA modulus too short");
             };
-            let mut ps = vec![0u8; ps_len];
-            self.rng.fill(&mut ps);
-            for b in &mut ps {
-                while *b == 0 {
-                    self.rng.fill(core::slice::from_mut(b));
-                }
-            }
+            let Some(mut ps) = crate::tls12::nonzero_padding(&mut *self.rng, ps_len) else {
+                return fail(
+                    Alert::InternalError,
+                    "random source gave no nonzero padding octet",
+                );
+            };
             let Ok(ct_bytes) = key.encrypt_pkcs1_v15(&pms.0, &ps) else {
                 return fail(Alert::HandshakeFailure, "RSA encryption failed");
             };

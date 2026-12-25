@@ -2724,20 +2724,30 @@ fn cookie_exchange_through_hello_retry_request_and_the_client_hello_fields() {
     // The same length as the right address, so that only its bytes differ.
     other_cfg.client_address = b"198.51.100.8:50123".to_vec();
     let mut other = new_server(other_cfg, 10);
-    assert_eq!(
-        other.handle_datagram(5, &ch2),
-        Err(tlskit::error::Error::Alert(Alert::IllegalParameter))
-    );
-    // A cookie with one octet changed is illegal_parameter, and the server is then closed with an alert queued.
+    // An invalid cookie is answered with a fatal illegal_parameter (section 5.1 paragraph 15), sent once; the server
+    // keeps nothing of it and does not end, since the source address of that ClientHello is unproven.
+    let refused = |s: &mut EcdsaServer, now: u64, d: &[u8], what: &str| {
+        assert_eq!(s.handle_datagram(now, d), Ok(()), "{what}");
+        let alert = s.poll_transmit().expect(what);
+        assert_eq!((alert[0], &alert[13..]), (21, &[2u8, 47][..]), "{what}");
+        assert_eq!(s.poll_transmit(), None, "{what}");
+        assert!(s.is_stateless() && !s.is_closed(), "{what}");
+        assert_eq!(s.next_deadline(), None, "{what}");
+    };
+    refused(&mut other, 5, &ch2, "a cookie for another address");
+    // A cookie with one octet changed.
     let mut bad = ch2.clone();
     let at = bad.windows(cookie.len()).position(|w| w == cookie).unwrap() + 10;
     bad[at] ^= 1;
     let mut s2 = new_server(server_cfg(1200), 10);
-    assert_eq!(
-        s2.handle_datagram(5, &bad),
-        Err(tlskit::error::Error::Alert(Alert::IllegalParameter))
-    );
-    assert!(s2.is_closed() && s2.poll_transmit().is_some());
+    refused(&mut s2, 5, &bad, "a changed cookie");
+    // "This allows the client to restart the connection from scratch without a cookie": the same server answers a
+    // first ClientHello with a HelloRetryRequest, and then takes the genuine second one.
+    s2.handle_datagram(6, &hello1).unwrap();
+    let again = s2.poll_transmit().unwrap();
+    assert_eq!(parse_frags(&again[13..])[0].body, hrr.body);
+    s2.handle_datagram(7, &ch2).unwrap();
+    assert!(!s2.is_stateless() && !s2.is_closed());
     // Rotation: the previous secret still verifies, the one before it does not (section 5.1 paragraph 12).
     let mut rot = new_server(server_cfg(1200), 10);
     rot.rotate_cookie_secret([1; 32]);
@@ -2746,11 +2756,7 @@ fn cookie_exchange_through_hello_retry_request_and_the_client_hello_fields() {
     let mut rot2 = new_server(server_cfg(1200), 10);
     rot2.rotate_cookie_secret([1; 32]);
     rot2.rotate_cookie_secret([2; 32]);
-    assert_eq!(
-        rot2.handle_datagram(5, &ch2),
-        Err(tlskit::error::Error::Alert(Alert::IllegalParameter)),
-        "two rotations"
-    );
+    refused(&mut rot2, 5, &ch2, "two rotations");
     // Cookies expire: a cookie made in one period verifies in it and the next, not later.
     let mut cfg = server_cfg(1200);
     cfg.cookie_period_ms = 1000;
@@ -2762,19 +2768,20 @@ fn cookie_exchange_through_hello_retry_request_and_the_client_hello_fields() {
     let body = tc.client_hello_body();
     let ch2 = plain_record(22, 0xFEFD, 2, &dtls_fragment(1, body.len(), 1, 0, &body));
     let mut t_late = new_server(cfg.clone(), 11);
-    assert_eq!(
-        t_late.handle_datagram(2500, &ch2),
-        Err(tlskit::error::Error::Alert(Alert::IllegalParameter)),
-        "two periods later"
-    );
+    refused(&mut t_late, 2500, &ch2, "two periods later");
     let mut t_next = new_server(cfg.clone(), 11);
     assert!(
         t_next.handle_datagram(1500, &ch2).is_ok(),
         "the next period"
     );
 
-    // A ClientHello with a legacy_cookie is illegal_parameter (section 5.3).
-    let mut s3 = new_server(server_cfg(1200), 10);
+    // A ClientHello with a legacy_cookie is illegal_parameter (section 5.3), and supported_versions without DTLS 1.3
+    // is protocol_version: answered so by a server whose caller vouches for the path (no cookie exchange). A server
+    // that asks for cookies has no proof of the source address of a first ClientHello and drops it without an alert
+    // (section 4.5.2 paragraph 1; `dtls13_precookie` has the rest of that rule).
+    let mut direct = server_cfg(1200);
+    direct.require_cookie = false;
+    let mut s3 = new_server(direct.clone(), 10);
     let mut bad_client = ScriptedClient::new(ClientOpts {
         legacy_cookie: vec![1, 2, 3],
         ..ClientOpts::default()
@@ -2783,8 +2790,8 @@ fn cookie_exchange_through_hello_retry_request_and_the_client_hello_fields() {
         s3.handle_datagram(0, &bad_client.send_client_hello()),
         Err(tlskit::error::Error::Alert(Alert::IllegalParameter))
     );
-    // supported_versions without DTLS 1.3 is protocol_version.
-    let mut s4 = new_server(server_cfg(1200), 10);
+    assert!(s3.is_closed() && s3.poll_transmit().is_some());
+    let mut s4 = new_server(direct, 10);
     let mut old = ScriptedClient::new(ClientOpts {
         versions: vec![0xFEFD, 0xFEFF],
         ..ClientOpts::default()
@@ -2793,6 +2800,22 @@ fn cookie_exchange_through_hello_retry_request_and_the_client_hello_fields() {
         s4.handle_datagram(0, &old.send_client_hello()),
         Err(tlskit::error::Error::Alert(Alert::ProtocolVersion))
     );
+    for opts in [
+        ClientOpts {
+            legacy_cookie: vec![1, 2, 3],
+            ..ClientOpts::default()
+        },
+        ClientOpts {
+            versions: vec![0xFEFD, 0xFEFF],
+            ..ClientOpts::default()
+        },
+    ] {
+        let mut asking = new_server(server_cfg(1200), 10);
+        let hello = ScriptedClient::new(opts).send_client_hello();
+        assert_eq!(asking.handle_datagram(0, &hello), Ok(()));
+        assert!(asking.is_stateless() && !asking.is_closed());
+        assert_eq!(asking.poll_transmit(), None);
+    }
 
     // The client: a cookie in the HelloRetryRequest is echoed in the second ClientHello (checked by the scripted server
     // in `independent_peers...`), a second HelloRetryRequest is unexpected_message (section 5.1 paragraph 16), one that
@@ -3723,22 +3746,22 @@ fn association_table_for_epoch_0_client_hellos_on_a_known_address() {
     let ev = table_pump(&mut table, &mut c1, 10, 100);
     assert!(ev.contains(&Event::ApplicationData(b"one".to_vec())));
 
-    // A forged ClientHello (a client that never answers the cookie): a second engine is made, in its cookie exchange,
-    // and the association in service is untouched.
+    // A forged ClientHello (a client that never answers the cookie): an engine is made for it, answers with a
+    // HelloRetryRequest and is dropped at once; the association in service is untouched and nothing is kept.
     let mut forged = new_client(client_cfg(1200), 2);
     let hello = forged.poll_transmit().unwrap();
-    let d = table
-        .handle_datagram(&"peer", 20, &hello, || {
-            Ok(new_server(server_cfg(1200), 101))
-        })
-        .unwrap();
-    assert_eq!(d, Delivery::Challenger);
-    assert!(table.has_pending(&"peer"));
-    // The same ClientHello again is the newcomer's own retransmission: no third engine, same verdict as before.
-    let d = table
-        .handle_datagram(&"peer", 21, &hello, || panic!("no third engine"))
-        .unwrap();
-    assert_eq!(d, Delivery::Existing);
+    for now in [20, 21] {
+        let d = table
+            .handle_datagram(&"peer", now, &hello, || {
+                Ok(new_server(server_cfg(1200), 101))
+            })
+            .unwrap();
+        assert_eq!(d, Delivery::Stateless);
+        assert!(!table.has_pending(&"peer"));
+        let (to, hrr) = table.poll_transmit().unwrap();
+        assert_eq!((to, hrr[0]), ("peer", 22), "the HelloRetryRequest");
+        assert_eq!(parse_frags(&hrr[13..])[0].typ, 2);
+    }
     // The old association still serves, in both directions.
     c1.send_application_data(30, b"two").unwrap();
     let ev = table_pump(&mut table, &mut c1, 30, 100);
@@ -3753,34 +3776,43 @@ fn association_table_for_epoch_0_client_hellos_on_a_known_address() {
         .unwrap();
     table_pump(&mut table, &mut c1, 31, 100);
     assert!(c1.poll_event().is_some());
-    assert!(
-        table.has_pending(&"peer"),
-        "the forged hello never completes, and is kept apart"
-    );
+    assert_eq!(table.len(), 1);
 
-    // A real new client (a reboot) completes its handshake through the pending engine; then the old one is abandoned.
-    // The pending slot still holds the forged newcomer, so the real one is its own retransmission: build a table
-    // without the forgery for this half.
-    let mut table = AssociationTable::new(4);
-    let mut c1 = new_client(client_cfg(1200), 3);
-    table_pump(&mut table, &mut c1, 0, 110);
-    assert!(table.active(&"peer").unwrap().is_established());
+    // A real new client (a reboot) at the same address, after the forgery: its first ClientHello is answered without
+    // state like the forged one, and its second, whose cookie verifies, makes the challenger. The old association is
+    // abandoned only when the newcomer's Finished verifies.
     let mut c2 = new_client(client_cfg(1200), 4);
-    // The first datagram of the new client makes the challenger; the rest of the exchange goes through it.
     let hello = c2.poll_transmit().unwrap();
     let d = table
         .handle_datagram(&"peer", 100, &hello, || {
             Ok(new_server(server_cfg(1200), 111))
         })
         .unwrap();
+    assert_eq!(d, Delivery::Stateless);
+    // The HelloRetryRequest goes to the new client, whose second ClientHello starts the newcomer's handshake.
+    while let Some((_, d)) = table.poll_transmit() {
+        c2.handle_datagram(100, &d).unwrap();
+    }
+    let hello2 = c2.poll_transmit().unwrap();
+    let d = table
+        .handle_datagram(&"peer", 100, &hello2, || {
+            Ok(new_server(server_cfg(1200), 111))
+        })
+        .unwrap();
     assert_eq!(d, Delivery::Challenger);
-    // The newcomer's HelloRetryRequest goes to the new client; the handshake then waits for its second ClientHello.
+    assert!(table.has_pending(&"peer"));
+    // The same ClientHello again is the newcomer's own retransmission: no third engine.
+    let d = table
+        .handle_datagram(&"peer", 100, &hello2, || panic!("no third engine"))
+        .unwrap();
+    assert_eq!(d, Delivery::Existing);
+    // The newcomer's first flight goes to the new client (the pump below would hand it to the old one).
     while let Some((_, d)) = table.poll_transmit() {
         c2.handle_datagram(100, &d).unwrap();
     }
     // While the newcomer is mid-handshake the old client still gets through.
     c1.send_application_data(101, b"old still works").unwrap();
-    let ev = table_pump(&mut table, &mut c1, 101, 110);
+    let ev = table_pump(&mut table, &mut c1, 101, 100);
     assert!(ev.contains(&Event::ApplicationData(b"old still works".to_vec())));
     let ev = table_pump(&mut table, &mut c2, 102, 111);
     assert!(c2.is_established(), "{ev:?}");
@@ -3790,7 +3822,7 @@ fn association_table_for_epoch_0_client_hellos_on_a_known_address() {
     );
     // After the Finished the previous association is gone: its data no longer arrives, the newcomer's does.
     c1.send_application_data(200, b"old after").unwrap();
-    let ev = table_pump(&mut table, &mut c1, 200, 110);
+    let ev = table_pump(&mut table, &mut c1, 200, 100);
     assert!(!ev.contains(&Event::ApplicationData(b"old after".to_vec())));
     c2.send_application_data(210, b"new").unwrap();
     let ev = table_pump(&mut table, &mut c2, 210, 111);
@@ -3798,16 +3830,724 @@ fn association_table_for_epoch_0_client_hellos_on_a_known_address() {
         ev.contains(&Event::ApplicationData(b"new".to_vec())),
         "{ev:?}"
     );
-    // A full table refuses a new address.
+    // A full table refuses a new address once that address needs state (its cookie verified), and not before: a first
+    // ClientHello is still answered. An association in service is never given up for a newcomer.
     let mut tiny = AssociationTable::new(1);
-    let mut cx = new_client(client_cfg(1200), 5);
-    let h = cx.poll_transmit().unwrap();
-    tiny.handle_datagram(&"a", 0, &h, || Ok(new_server(server_cfg(1200), 120)))
-        .unwrap();
+    let mut ca = new_client(client_cfg(1200), 5);
+    table_pump(&mut tiny, &mut ca, 0, 120);
+    assert!(ca.is_established() && tiny.len() == 1);
+    let mut cb = new_client(client_cfg(1200), 6);
+    let h = cb.poll_transmit().unwrap();
+    assert_eq!(
+        tiny.handle_datagram(&"b", 0, &h, || Ok(new_server(server_cfg(1200), 121))),
+        Ok(Delivery::Stateless)
+    );
+    let (to, hrr) = tiny.poll_transmit().unwrap();
+    assert_eq!(to, "b");
+    cb.handle_datagram(0, &hrr).unwrap();
+    let h2 = cb.poll_transmit().unwrap();
     assert!(
-        tiny.handle_datagram(&"b", 0, &h, || Ok(new_server(server_cfg(1200), 121)))
+        tiny.handle_datagram(&"b", 0, &h2, || Ok(new_server(server_cfg(1200), 121)))
             .is_err()
     );
+    assert!(tiny.active(&"peer").unwrap().is_established() && tiny.len() == 1);
+    // The caller ends an association: `remove` hands it back and frees the place.
+    assert!(tiny.remove(&"peer").is_some_and(|s| s.is_established()));
+    assert!(tiny.is_empty() && tiny.remove(&"peer").is_none());
+}
+
+// The pre-cookie phase of the server and the table (RFC 9147 section 5.1): what a source address nothing vouches for
+// can do. Every datagram in these tests could have been written by anyone, with any source address.
+
+/// Runs the datagrams between a client and a server that stands alone until both are quiet.
+fn drive(client: &mut tlskit::dtls13_client::Client<Auth>, server: &mut EcdsaServer, now: u64) {
+    for _ in 0..40 {
+        let mut moved = false;
+        while let Some(d) = client.poll_transmit() {
+            moved = true;
+            server.handle_datagram(now, &d).unwrap();
+        }
+        while let Some(d) = server.poll_transmit() {
+            moved = true;
+            client.handle_datagram(now, &d).unwrap();
+        }
+        if !moved {
+            break;
+        }
+    }
+}
+
+/// The `Hash(ClientHello1)` a HelloRetryRequest datagram carries in its cookie (`version, suite, group, hash, tag`).
+fn hrr_cookie_hash(datagram: &[u8]) -> Vec<u8> {
+    assert_eq!(datagram[0], 22, "a handshake record");
+    let hrr = &parse_frags(&datagram[13..])[0];
+    assert_eq!(hrr.typ, 2);
+    assert_eq!(&hrr.body[2..34], &HRR_RANDOM, "a HelloRetryRequest");
+    let at = hrr.body.windows(2).position(|w| w == [0, 44]).unwrap();
+    let cookie = &hrr.body[at + 6..];
+    assert_eq!(cookie.len(), 1 + 2 + 2 + 32 + 32);
+    cookie[5..37].to_vec()
+}
+
+/// A server that has read only what is not worth anything: no answer, no state, no timer, not ended.
+fn untouched(s: &mut EcdsaServer, what: &str) {
+    assert_eq!(s.poll_transmit(), None, "{what}");
+    assert!(s.is_stateless() && !s.is_closed(), "{what}");
+    assert_eq!(s.next_deadline(), None, "{what}");
+}
+
+/// ClientHello bodies a server refuses, each for another reason, with the alert a proven address would be sent.
+fn refused_hellos() -> Vec<(&'static str, Vec<u8>, Error)> {
+    let good = ScriptedClient::new(ClientOpts::default()).client_hello_body();
+    // legacy_version 2, random 32, empty session id 1, empty cookie 1, suites 2 + 2, compression 1 + 1.
+    assert_eq!(&good[36..42], &[0, 2, 0x13, 0x01, 1, 0]);
+    let mut compression = good.clone();
+    compression[41] = 1;
+    let mut suite = good.clone();
+    suite[38..40].copy_from_slice(&[0xAA, 0xAA]);
+    vec![
+        (
+            "cut short",
+            good[..good.len() - 3].to_vec(),
+            Error::Truncated,
+        ),
+        (
+            "a compression method",
+            compression,
+            Error::Alert(Alert::IllegalParameter),
+        ),
+        (
+            "no suite in common",
+            suite,
+            Error::Alert(Alert::HandshakeFailure),
+        ),
+        (
+            "a legacy_cookie",
+            ScriptedClient::new(ClientOpts {
+                legacy_cookie: vec![1, 2, 3],
+                ..ClientOpts::default()
+            })
+            .client_hello_body(),
+            Error::Alert(Alert::IllegalParameter),
+        ),
+        (
+            "no DTLS 1.3 in supported_versions",
+            ScriptedClient::new(ClientOpts {
+                versions: vec![0xFEFD, 0xFEFF],
+                ..ClientOpts::default()
+            })
+            .client_hello_body(),
+            Error::Alert(Alert::ProtocolVersion),
+        ),
+    ]
+}
+
+/// One whole ClientHello with `message_seq` 0 as a datagram.
+fn hello_datagram(body: &[u8]) -> Vec<u8> {
+    plain_record(22, 0xFEFD, 0, &dtls_fragment(1, body.len(), 0, 0, body))
+}
+
+/// RFC 9147 section 5.1 paragraph 3: the cookie exchange is there so that an initiation with a spoofed source address
+/// costs the server nothing. The one thing the server keeps before a cookie verifies is the scratch buffer of a
+/// fragmented ClientHello, and a fragment in it is as unproven as the next one: a forged fragment (another length, other
+/// octets) must not keep the genuine ClientHello of that address out, however long ago it arrived.
+#[test]
+fn a_forged_client_hello_fragment_cannot_keep_the_genuine_one_out() {
+    let body = ScriptedClient::new(ClientOpts::default()).client_hello_body();
+    let genuine = hello_datagram(&body);
+    let genuine_hash = sha256(&tls_msg(1, &body));
+    let piece = |len: usize, off: usize, octets: &[u8]| {
+        plain_record(22, 0xFEFD, 9, &dtls_fragment(1, len, 0, off, octets))
+    };
+    let half = body.len() / 2;
+
+    for (what, forged) in [
+        ("another length", piece(body.len() + 7, 0, &[body[0]])),
+        ("other octets", piece(body.len(), 0, &[!body[0]])),
+        (
+            "other octets at the end",
+            piece(body.len(), body.len() - 1, &[!body[body.len() - 1]]),
+        ),
+        ("longer than the buffer", piece((1 << 14) + 1, 0, &[0])),
+    ] {
+        let mut s = new_server(server_cfg(1200), 9);
+        assert_eq!(s.handle_datagram(0, &forged), Ok(()), "{what}");
+        untouched(&mut s, what);
+        // No timer clears the buffer: the genuine ClientHello may come any time later.
+        assert_eq!(s.handle_datagram(60_000, &genuine), Ok(()), "{what}");
+        let hrr = s.poll_transmit().expect(what);
+        assert_eq!(hrr_cookie_hash(&hrr), genuine_hash, "{what}");
+        untouched(&mut s, what);
+    }
+
+    // A forged fragment between the two genuine ones: the second genuine fragment finds other octets where its own
+    // belong, and takes the buffer over; the client's retransmission then completes it.
+    let first = piece(body.len(), 0, &body[..half]);
+    let second = piece(body.len(), half, &body[half..]);
+    let mut s = new_server(server_cfg(1200), 9);
+    s.handle_datagram(0, &first).unwrap();
+    s.handle_datagram(0, &piece(body.len(), half, &[!body[half]]))
+        .unwrap();
+    s.handle_datagram(0, &second).unwrap();
+    untouched(&mut s, "between the fragments");
+    s.handle_datagram(1000, &first).unwrap();
+    let hrr = s.poll_transmit().expect("the retransmitted fragment");
+    assert_eq!(hrr_cookie_hash(&hrr), genuine_hash);
+
+    // No forgery at all: a client that lost a fragment and starts again from the same port with a new random. Its
+    // new fragments are not spliced into the old ones: the HelloRetryRequest answers the new ClientHello.
+    let mut restarted = body.clone();
+    restarted[2..34].copy_from_slice(&[0x22; 32]);
+    let mut s = new_server(server_cfg(1200), 9);
+    s.handle_datagram(0, &first).unwrap();
+    s.handle_datagram(5000, &piece(body.len(), 0, &restarted[..half]))
+        .unwrap();
+    untouched(&mut s, "the first fragment of the new ClientHello");
+    s.handle_datagram(5000, &piece(body.len(), half, &restarted[half..]))
+        .unwrap();
+    let hrr = s.poll_transmit().expect("the new ClientHello is whole");
+    assert_eq!(hrr_cookie_hash(&hrr), sha256(&tls_msg(1, &restarted)));
+    assert_ne!(sha256(&tls_msg(1, &restarted)), genuine_hash);
+}
+
+/// RFC 9147 section 4.5.2 paragraph 1 (a fatal alert over a transport where forgery is easy is NOT RECOMMENDED) and
+/// section 5.1 paragraph 15 (an invalid cookie: illegal_parameter, so that the client can start again from scratch):
+/// a server that asks for cookies is not ended by a ClientHello whose source address nothing vouches for, and sends
+/// no alert for one without a cookie. Once the cookie verified the address receives, and the same faults are fatal.
+#[test]
+fn a_client_hello_from_an_unproven_address_never_ends_a_server_that_asks_for_cookies() {
+    let mut s = new_server(server_cfg(1200), 9);
+    for (what, body, _) in refused_hellos() {
+        assert_eq!(
+            s.handle_datagram(0, &hello_datagram(&body)),
+            Ok(()),
+            "{what}"
+        );
+        untouched(&mut s, what);
+    }
+    // A cookie that does not verify: one alert, nothing kept.
+    let mut sc = ScriptedClient::new(ClientOpts::default());
+    let hello1 = sc.send_client_hello();
+    s.handle_datagram(1, &hello1).unwrap();
+    let hrr = s.poll_transmit().unwrap();
+    untouched(&mut s, "after a HelloRetryRequest");
+    sc.on_server_datagram(&hrr);
+    let second = sc.client_hello_body();
+    let cookie_at = second.len() - 10;
+    let mut forged = second.clone();
+    forged[cookie_at] ^= 1;
+    let as_second = |b: &[u8]| plain_record(22, 0xFEFD, 2, &dtls_fragment(1, b.len(), 1, 0, b));
+    assert_eq!(s.handle_datagram(2, &as_second(&forged)), Ok(()));
+    let alert = s.poll_transmit().expect("illegal_parameter");
+    assert_eq!((alert[0], &alert[13..]), (21, &[2u8, 47][..]));
+    untouched(&mut s, "after a bad cookie");
+    // The genuine client of that address then completes its handshake with this very engine.
+    let mut c = new_client(client_cfg(1200), 21);
+    drive(&mut c, &mut s, 10);
+    assert!(c.is_established() && s.is_established());
+
+    // With the cookie verified, each of the same faults ends the handshake with its alert. (A ClientHello cut short
+    // has no cookie left to verify.)
+    for (what, body, error) in refused_hellos() {
+        let Error::Alert(want) = error else {
+            continue;
+        };
+        // The cookie extension is the last one: append it to the faulty ClientHello and grow the extensions length.
+        let cookie_ext = &second[second.len() - (4 + 2 + 69)..];
+        assert_eq!(&cookie_ext[..2], &[0, 44]);
+        let mut with_cookie = body.clone();
+        let exts_at = with_cookie.len() - sc_extensions_len(&with_cookie) - 2;
+        let grown = (sc_extensions_len(&with_cookie) + cookie_ext.len()) as u16;
+        with_cookie[exts_at..exts_at + 2].copy_from_slice(&grown.to_be_bytes());
+        with_cookie.extend_from_slice(cookie_ext);
+        let mut proven = new_server(server_cfg(1200), 9);
+        assert_eq!(
+            proven.handle_datagram(2, &as_second(&with_cookie)),
+            Err(Error::Alert(want)),
+            "{what}"
+        );
+        assert!(proven.is_closed(), "{what}");
+        let sent = proven.poll_transmit().expect(what);
+        assert_eq!((sent[0], &sent[13..]), (21, &[2u8, want.to_u8()][..]));
+    }
+    // And a server whose caller vouches for the path (no cookie exchange) answers a first ClientHello's fault.
+    for (what, body, error) in refused_hellos() {
+        let mut cfg = server_cfg(1200);
+        cfg.require_cookie = false;
+        let mut direct = new_server(cfg, 9);
+        assert_eq!(
+            direct.handle_datagram(0, &hello_datagram(&body)),
+            Err(error),
+            "{what}"
+        );
+        assert!(direct.is_closed() && direct.poll_transmit().is_some());
+    }
+}
+
+/// The length of the extensions block of a scripted ClientHello body (the block is the tail of the body).
+fn sc_extensions_len(body: &[u8]) -> usize {
+    // legacy_version, random, session id, cookie, suites, compression.
+    let mut at = 2 + 32;
+    at += 1 + usize::from(body[at]);
+    at += 1 + usize::from(body[at]);
+    at += 2 + usize::from(u16::from_be_bytes([body[at], body[at + 1]]));
+    at += 1 + usize::from(body[at]);
+    let len = usize::from(u16::from_be_bytes([body[at], body[at + 1]]));
+    assert_eq!(at + 2 + len, body.len());
+    len
+}
+
+/// Runs the datagrams between one client and the table at the address `key` until both are quiet, with the timers
+/// due in the five seconds after `start` (a flight in many fragments waits for a delayed ACK). What the table sends to
+/// other addresses is dropped.
+fn pump_at<K: Ord + Clone>(
+    table: &mut tlskit::dtls13_assoc::AssociationTable<K, EcdsaServer>,
+    key: &K,
+    client: &mut tlskit::dtls13_client::Client<Auth>,
+    pmtu: usize,
+    start: u64,
+) -> Vec<tlskit::dtls13_assoc::Delivery> {
+    let mut deliveries = Vec::new();
+    let mut now = start;
+    for _ in 0..400 {
+        let mut moved = false;
+        while let Some(d) = client.poll_transmit() {
+            moved = true;
+            if let Ok(v) =
+                table.handle_datagram(key, now, &d, || Ok(new_server(server_cfg(pmtu), 77)))
+            {
+                deliveries.push(v);
+            }
+        }
+        while let Some((k, d)) = table.poll_transmit() {
+            moved = true;
+            if k == *key {
+                let _ = client.handle_datagram(now, &d);
+            }
+        }
+        if !moved {
+            let due = [client.next_deadline(), table.next_deadline()]
+                .into_iter()
+                .flatten()
+                .min();
+            match due {
+                Some(t) if t <= start + 5000 => {
+                    now = now.max(t);
+                    let _ = client.handle_timeout(now);
+                    table.handle_timeout(now);
+                }
+                _ => break,
+            }
+        }
+    }
+    deliveries
+}
+
+/// RFC 9147 section 5.1 paragraph 2 names the attack: handshake initiations that make the server allocate state. The
+/// table keeps none for an address that has not answered a cookie: any number of ClientHellos from any number of
+/// addresses leave it empty, a datagram without a ClientHello from an unknown address makes no engine at all, and what
+/// the dropped engines answered waits in a queue of bounded length.
+#[test]
+fn spoofed_datagrams_from_any_number_of_addresses_leave_the_association_table_empty() {
+    use tlskit::dtls13_assoc::{AssociationTable, Delivery, UNSENT_LIMIT};
+    let mut table: AssociationTable<u32, EcdsaServer> = AssociationTable::new(4);
+    let make = || Ok(new_server(server_cfg(1200), 7));
+    let hello = ScriptedClient::new(ClientOpts::default()).send_client_hello();
+    for address in 0..200u32 {
+        assert_eq!(
+            table.handle_datagram(&address, 0, &hello, make),
+            Ok(Delivery::Stateless)
+        );
+        assert_eq!(table.len(), 0, "address {address}");
+    }
+    assert_eq!(table.next_deadline(), None);
+    // Each was answered with a HelloRetryRequest, kept for the caller up to the limit and no further.
+    let mut answered = Vec::new();
+    while let Some((to, d)) = table.poll_transmit() {
+        hrr_cookie_hash(&d);
+        answered.push(to);
+    }
+    assert_eq!(answered, (0..UNSENT_LIMIT as u32).collect::<Vec<_>>());
+
+    // Without a ClientHello there is nothing to answer: no engine is made.
+    for (address, junk) in [
+        vec![],
+        vec![0xFF; 40],
+        plain_record(21, 0xFEFD, 0, &[2, 40]),
+        plain_record(26, 0xFEFD, 0, &[0, 0]),
+        plain_record(22, 0xFEFD, 0, &dtls_fragment(2, 4, 0, 0, &[1, 2, 3, 4])),
+        protected_junk(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(
+            table.handle_datagram(&(1000 + address as u32), 0, &junk, || panic!(
+                "an engine for junk {address}"
+            )),
+            Ok(Delivery::Ignored),
+            "junk {address}"
+        );
+    }
+    // A ClientHello the engine refuses costs as little, and one with a bad cookie is answered once.
+    for (i, (what, body, _)) in refused_hellos().into_iter().enumerate() {
+        assert_eq!(
+            table.handle_datagram(&(2000 + i as u32), 0, &hello_datagram(&body), make),
+            Ok(Delivery::Stateless),
+            "{what}"
+        );
+    }
+    assert!(table.is_empty() && table.poll_transmit().is_none());
+    let mut sc = ScriptedClient::new(ClientOpts::default());
+    let mut one = new_server(server_cfg(1200), 7);
+    one.handle_datagram(0, &sc.send_client_hello()).unwrap();
+    sc.on_server_datagram(&one.poll_transmit().unwrap());
+    let mut second = sc.client_hello_body();
+    let at = second.len() - 10;
+    second[at] ^= 1;
+    let second = plain_record(
+        22,
+        0xFEFD,
+        2,
+        &dtls_fragment(1, second.len(), 1, 0, &second),
+    );
+    assert_eq!(
+        table.handle_datagram(&3000, 0, &second, make),
+        Ok(Delivery::Stateless)
+    );
+    let (to, alert) = table.poll_transmit().unwrap();
+    assert_eq!((to, alert[0], &alert[13..]), (3000, 21, &[2u8, 47][..]));
+    assert!(table.is_empty() && table.poll_transmit().is_none());
+    assert!(table.poll_event().is_none());
+
+    // After all of it a client that answers its cookie is served, at an address that was used for the forgeries.
+    let mut c = new_client(client_cfg(1200), 31);
+    let deliveries = pump_at(&mut table, &3, &mut c, 1200, 10);
+    assert_eq!(deliveries[..2], [Delivery::Stateless, Delivery::Existing]);
+    assert!(c.is_established() && table.active(&3).unwrap().is_established());
+    assert_eq!(table.len(), 1);
+}
+
+/// A record that looks protected (a unified header) under keys nobody has.
+fn protected_junk() -> Vec<u8> {
+    let mut d = vec![0b0010_1100, 0, 1, 0, 24];
+    d.extend_from_slice(&[0x5A; 24]);
+    d
+}
+
+/// The places of the table are for associations. Part of a fragmented ClientHello holds one only until someone needs
+/// it (anyone can send a fragment from any address), so a table full of them still admits a client that finishes its
+/// cookie exchange; an association in service is never given up for a newcomer; and the caller frees a place with
+/// `remove`.
+#[test]
+fn a_full_association_table_still_admits_a_client_that_finishes_the_cookie_exchange() {
+    use tlskit::dtls13_assoc::{AssociationTable, Delivery};
+    // A ClientHello in fragments goes through the table: the address has a place while the fragments gather, gives
+    // it up when the whole ClientHello was answered with a HelloRetryRequest, and has one again from the first
+    // fragment of the second ClientHello.
+    let mut table: AssociationTable<&'static str, EcdsaServer> = AssociationTable::new(2);
+    let mut small = new_client(client_cfg(160), 41);
+    let deliveries = pump_at(&mut table, &"small", &mut small, 160, 0);
+    assert!(small.is_established(), "{deliveries:?}");
+    let answered = deliveries
+        .iter()
+        .position(|d| *d == Delivery::Stateless)
+        .expect("the HelloRetryRequest");
+    assert!(answered > 0, "the first ClientHello came in fragments");
+    assert!(
+        deliveries[..answered]
+            .iter()
+            .all(|d| *d == Delivery::Existing)
+    );
+    assert!(!deliveries[answered + 1..].contains(&Delivery::Stateless));
+    assert_eq!(
+        table.remove(&"small").map(|s| s.is_established()),
+        Some(true)
+    );
+    assert!(table.is_empty());
+
+    // Fragments from more addresses than the table has places.
+    let body = ScriptedClient::new(ClientOpts::default()).client_hello_body();
+    let half = body.len() / 2;
+    let first = plain_record(
+        22,
+        0xFEFD,
+        0,
+        &dtls_fragment(1, body.len(), 0, 0, &body[..half]),
+    );
+    let rest = plain_record(
+        22,
+        0xFEFD,
+        1,
+        &dtls_fragment(1, body.len(), 0, half, &body[half..]),
+    );
+    let make = || Ok(new_server(server_cfg(1200), 7));
+    for address in ["x", "y", "z"] {
+        assert_eq!(
+            table.handle_datagram(&address, 50_000, &first, make),
+            Ok(Delivery::Existing)
+        );
+    }
+    assert_eq!(table.len(), 2);
+    assert_eq!(table.next_deadline(), None);
+    // The newest of them still completes its ClientHello, and then needs no place.
+    assert_eq!(
+        table.handle_datagram(&"z", 50_000, &rest, make),
+        Ok(Delivery::Stateless)
+    );
+    let (to, hrr) = table.poll_transmit().unwrap();
+    assert_eq!(to, "z");
+    hrr_cookie_hash(&hrr);
+    assert_eq!(table.len(), 1);
+    assert_eq!(
+        table.handle_datagram(&"x", 50_000, &first, make),
+        Ok(Delivery::Existing)
+    );
+    assert_eq!(table.len(), 2);
+
+    // Two clients that answer their cookies take both places.
+    let mut a = new_client(client_cfg(1200), 42);
+    let mut b = new_client(client_cfg(1200), 43);
+    pump_at(&mut table, &"a", &mut a, 1200, 100_000);
+    assert!(a.is_established() && table.active(&"a").unwrap().is_established());
+    assert_eq!(table.len(), 2);
+    pump_at(&mut table, &"b", &mut b, 1200, 200_000);
+    assert!(b.is_established() && table.active(&"b").unwrap().is_established());
+    assert_eq!(table.len(), 2);
+    assert!(table.active(&"x").is_none() && table.active(&"y").is_none());
+
+    // A third is answered while it costs nothing, and refused when it needs a place: neither association is given
+    // up for it, and both still serve.
+    let mut c = new_client(client_cfg(1200), 44);
+    let hello = c.poll_transmit().unwrap();
+    assert_eq!(
+        table.handle_datagram(&"c", 300_000, &hello, make),
+        Ok(Delivery::Stateless)
+    );
+    let (to, hrr) = table.poll_transmit().unwrap();
+    assert_eq!(to, "c");
+    c.handle_datagram(300_000, &hrr).unwrap();
+    let second = c.poll_transmit().unwrap();
+    assert_eq!(
+        table.handle_datagram(&"c", 300_000, &second, make),
+        Err(Error::Invalid("association table is full"))
+    );
+    assert!(table.active(&"c").is_none() && table.len() == 2);
+    a.send_application_data(300_001, b"still here").unwrap();
+    pump_at(&mut table, &"a", &mut a, 1200, 300_001);
+    let mut events = Vec::new();
+    while let Some(e) = table.poll_event() {
+        events.push(e);
+    }
+    assert!(events.contains(&(
+        "a",
+        tlskit::dtls13_server::Event::ApplicationData(b"still here".to_vec())
+    )));
+
+    // The caller ends one association; the third client's retransmitted ClientHello is then taken.
+    assert!(table.remove(&"b").is_some());
+    assert!(table.remove(&"b").is_none());
+    assert_eq!(
+        table.handle_datagram(&"c", 300_100, &second, make),
+        Ok(Delivery::Existing)
+    );
+    pump_at(&mut table, &"c", &mut c, 1200, 300_100);
+    assert!(c.is_established() && table.active(&"c").unwrap().is_established());
+}
+
+/// The plaintext records of a datagram: content type and record sequence number.
+fn plaintext_records(d: &[u8]) -> Vec<(ContentType13, u64)> {
+    split_datagram(d, 0)
+        .filter_map(|r| match r {
+            Ok(Record13::Plaintext(p)) => Some((p.content_type, p.sequence)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A server in its cookie exchange keeps nothing, so behind an association table the HelloRetryRequest and the
+/// ServerHello come from two engines. Each answer is numbered from the record of the ClientHello it answers: the
+/// ServerHello never repeats the record number of the HelloRetryRequest (RFC 9147 section 4.5.1 paragraph 2: a
+/// receiver refuses a repeated number in an epoch), an ACK that names the HelloRetryRequest's record acknowledges
+/// nothing of the ServerHello, and with one record each way the numbers are those of section 6.1 Figure 13.
+#[test]
+fn a_server_hello_never_repeats_the_record_number_of_the_hello_retry_request() {
+    use tlskit::dtls13_assoc::{AssociationTable, Delivery};
+    const HS: ContentType13 = ContentType13::Handshake;
+    // A server datagram size of 100 octets makes the HelloRetryRequest take more than one record.
+    for server_pmtu in [1200usize, 100] {
+        let mut table: AssociationTable<&'static str, EcdsaServer> = AssociationTable::new(2);
+        let make = || Ok(new_server(server_cfg(server_pmtu), 7));
+        let mut c = new_client(client_cfg(1200), 51);
+        let hello1 = c.poll_transmit().unwrap();
+        assert_eq!(plaintext_records(&hello1), [(HS, 0)]);
+        assert_eq!(
+            table.handle_datagram(&"c", 0, &hello1, make),
+            Ok(Delivery::Stateless)
+        );
+        let mut retry = Vec::new();
+        while let Some((_, d)) = table.poll_transmit() {
+            retry.extend(plaintext_records(&d));
+            c.handle_datagram(0, &d).unwrap();
+        }
+        assert_eq!(retry.len() > 1, server_pmtu == 100, "{retry:?}");
+        let hello2 = c.poll_transmit().unwrap();
+        assert_eq!(plaintext_records(&hello2), [(HS, 1)]);
+        assert_eq!(
+            table.handle_datagram(&"c", 0, &hello2, make),
+            Ok(Delivery::Existing)
+        );
+        let mut flight = Vec::new();
+        while let Some((_, d)) = table.poll_transmit() {
+            flight.push(d);
+        }
+        let hello: Vec<_> = flight.iter().flat_map(|d| plaintext_records(d)).collect();
+        assert!(!hello.is_empty());
+        assert!(
+            hello.iter().all(|r| !retry.contains(r)),
+            "pmtu {server_pmtu}: HelloRetryRequest in {retry:?}, ServerHello in {hello:?}"
+        );
+        if server_pmtu == 1200 {
+            assert_eq!(
+                (retry.as_slice(), hello.as_slice()),
+                (&[(HS, 0)][..], &[(HS, 1)][..])
+            );
+            // An ACK for the record of the HelloRetryRequest is not one for the ServerHello: with nothing else
+            // from the client the whole flight is sent again, ServerHello included.
+            let mut ack = vec![0, 16];
+            ack.extend_from_slice(&[0; 16]);
+            assert_eq!(
+                table.handle_datagram(&"c", 1, &plain_record(26, 0xFEFD, 2, &ack), make),
+                Ok(Delivery::Existing)
+            );
+            assert!(table.poll_transmit().is_none());
+            let due = table.next_deadline().expect("the flight timer");
+            table.handle_timeout(due);
+            let mut again = Vec::new();
+            while let Some((_, d)) = table.poll_transmit() {
+                again.extend(plaintext_records(&d));
+            }
+            assert_eq!(again, [(HS, 2)], "the ServerHello, in a new record");
+        }
+        for d in &flight {
+            c.handle_datagram(2, d).unwrap();
+        }
+        pump_at(&mut table, &"c", &mut c, server_pmtu, 2);
+        assert!(c.is_established() && table.active(&"c").unwrap().is_established());
+    }
+
+    // The same in one engine, which keeps not even a record counter while it holds nothing: each answer has the
+    // number of the record it answers.
+    let mut s = new_server(server_cfg(1200), 7);
+    let mut sc = ScriptedClient::new(ClientOpts::default());
+    let body = sc.client_hello_body();
+    let numbered = |seq: u64, message_seq: u16, b: &[u8]| {
+        plain_record(
+            22,
+            0xFEFD,
+            seq,
+            &dtls_fragment(1, b.len(), message_seq, 0, b),
+        )
+    };
+    for seq in [5, 0, MAX_PLAINTEXT_SEQUENCE, 3] {
+        s.handle_datagram(0, &numbered(seq, 0, &body)).unwrap();
+        let hrr = s.poll_transmit().expect("a HelloRetryRequest");
+        hrr_cookie_hash(&hrr);
+        assert_eq!(plaintext_records(&hrr), [(HS, seq)]);
+        untouched(&mut s, "after a HelloRetryRequest");
+    }
+    // The alert for a cookie that does not verify as well.
+    s.handle_datagram(0, &sc.send_client_hello()).unwrap();
+    sc.on_server_datagram(&s.poll_transmit().unwrap());
+    let mut forged = sc.client_hello_body();
+    let at = forged.len() - 10;
+    forged[at] ^= 1;
+    s.handle_datagram(0, &numbered(9, 1, &forged)).unwrap();
+    let alert = s.poll_transmit().expect("illegal_parameter");
+    assert_eq!(plaintext_records(&alert), [(ContentType13::Alert, 9)]);
+    untouched(&mut s, "after a bad cookie");
+    // None of it used the engine up: a client is served, HelloRetryRequest in record 0 and ServerHello in record 1.
+    let mut c = new_client(client_cfg(1200), 52);
+    s.handle_datagram(0, &c.poll_transmit().unwrap()).unwrap();
+    let hrr = s.poll_transmit().unwrap();
+    assert_eq!(plaintext_records(&hrr), [(HS, 0)]);
+    c.handle_datagram(0, &hrr).unwrap();
+    s.handle_datagram(0, &c.poll_transmit().unwrap()).unwrap();
+    let first = s.poll_transmit().unwrap();
+    assert_eq!(plaintext_records(&first), [(HS, 1)]);
+    c.handle_datagram(0, &first).unwrap();
+    drive(&mut c, &mut s, 0);
+    assert!(c.is_established() && s.is_established());
+}
+
+/// RFC 9147 section 5.1 paragraph 3: the cookie exchange "does not provide any defense against DoS attacks mounted
+/// from valid IP addresses". A ClientHello whose cookie verifies makes an engine run the key exchange and sign, so a
+/// full table that can give no place up refuses it before an engine is made, however often it is repeated; a first
+/// ClientHello is still answered, which costs one HMAC; and the same ClientHello is taken once a place is free.
+#[test]
+fn a_full_association_table_does_no_handshake_work_for_a_client_hello_it_cannot_keep() {
+    use std::cell::Cell;
+    use tlskit::dtls13_assoc::{AssociationTable, Delivery};
+    let full = Err(Error::Invalid("association table is full"));
+    let mut table: AssociationTable<&'static str, EcdsaServer> = AssociationTable::new(1);
+    let mut a = new_client(client_cfg(1200), 61);
+    pump_at(&mut table, &"a", &mut a, 1200, 0);
+    assert!(a.is_established() && table.len() == 1);
+
+    let made = Cell::new(0u32);
+    let make = || {
+        made.set(made.get() + 1);
+        Ok(new_server(server_cfg(1200), 77))
+    };
+    let mut c = new_client(client_cfg(1200), 62);
+    let hello1 = c.poll_transmit().unwrap();
+    assert_eq!(
+        table.handle_datagram(&"c", 10, &hello1, make),
+        Ok(Delivery::Stateless)
+    );
+    assert_eq!(made.get(), 1, "a first ClientHello is answered");
+    let (_, hrr) = table.poll_transmit().unwrap();
+    c.handle_datagram(10, &hrr).unwrap();
+    let hello2 = c.poll_transmit().unwrap();
+    for _ in 0..50 {
+        assert_eq!(table.handle_datagram(&"c", 10, &hello2, make), full);
+    }
+    assert_eq!(made.get(), 1, "no engine for a ClientHello with a cookie");
+    // A fragment would need a place too, and a ClientHello that claims to be the second one is not a first one.
+    let body = ScriptedClient::new(ClientOpts::default()).client_hello_body();
+    let piece = plain_record(
+        22,
+        0xFEFD,
+        0,
+        &dtls_fragment(1, body.len(), 0, 0, &body[..40]),
+    );
+    let second = plain_record(22, 0xFEFD, 1, &dtls_fragment(1, body.len(), 1, 0, &body));
+    assert_eq!(table.handle_datagram(&"d", 10, &piece, make), full);
+    assert_eq!(table.handle_datagram(&"d", 10, &second, make), full);
+    assert_eq!(made.get(), 1, "no engine for what the table could not keep");
+    assert!(table.poll_transmit().is_none() && table.len() == 1);
+    assert!(table.active(&"a").unwrap().is_established());
+
+    // With a place free the very same ClientHello is taken.
+    assert!(table.remove(&"a").is_some());
+    assert_eq!(
+        table.handle_datagram(&"c", 10, &hello2, make),
+        Ok(Delivery::Existing)
+    );
+    assert_eq!(made.get(), 2);
+    pump_at(&mut table, &"c", &mut c, 1200, 10);
+    assert!(c.is_established() && table.active(&"c").unwrap().is_established());
+
+    // A place that holds only part of a ClientHello is one the table can give up: the engine runs and takes it.
+    let mut table: AssociationTable<&'static str, EcdsaServer> = AssociationTable::new(1);
+    assert_eq!(
+        table.handle_datagram(&"x", 20, &piece, make),
+        Ok(Delivery::Existing)
+    );
+    let mut e = new_client(client_cfg(1200), 63);
+    let deliveries = pump_at(&mut table, &"e", &mut e, 1200, 20);
+    assert_eq!(deliveries[..2], [Delivery::Stateless, Delivery::Existing]);
+    assert!(e.is_established() && table.active(&"x").is_none());
 }
 
 // Connection IDs (RFC 9146, RFC 9147 sections 4 and 9).
@@ -4113,7 +4853,8 @@ fn connection_ids_negotiation_new_connection_id_and_request_connection_id() {
             "type {typ}"
         );
     }
-    // Too many requests: the sixteenth is answered, the seventeenth ends the association with too_many_cids_requested.
+    // Requests that are answered do not add up to "excessive" (section 9 paragraph 9): twenty answered rounds and the
+    // association lives. What ends it is `connection_id_requests_are_counted_while_unanswered_not_for_life`.
     let mut sim = cid_sim(Some(ccid.clone()), Some(scid.clone()), 1200, lossless(), 12);
     sim.run(60_000);
     let mut ended = None;
@@ -4141,8 +4882,430 @@ fn connection_ids_negotiation_new_connection_id_and_request_connection_id() {
         sim.flush();
         sim.run(t + 3_000);
     }
-    assert!(ended.is_some(), "the server ended it");
-    assert_eq!(sim.serr, Some(Error::Alert(Alert::TOO_MANY_CIDS_REQUESTED)));
+    assert_eq!(ended, None, "{:?}", sim.serr);
+    assert!(sim.serr.is_none() && sim.cerr.is_none());
+}
+
+/// RFC 9147 section 9 paragraph 9: a peer may ask for connection IDs again once its request is fulfilled, for as long
+/// as the association lives; "an excessive number" is requests that pile up unanswered.
+#[test]
+fn connection_id_requests_are_counted_while_unanswered_not_for_life() {
+    // (a) The crate's own roles: forty rounds of request and answer.
+    let mut sim = cid_sim(
+        Some(vec![0xC1, 0xC2]),
+        Some(vec![0x51, 0x52, 0x53]),
+        1200,
+        lossless(),
+        21,
+    );
+    sim.run(5_000);
+    assert!(sim.handshake_done());
+    for i in 0..40u8 {
+        let t = sim.now;
+        sim.client.request_connection_ids(t, 1).unwrap();
+        sim.flush();
+        sim.run(t + 500);
+        assert!(sim.serr.is_none(), "round {i}: {:?}", sim.serr);
+        assert!(
+            sim.sevents
+                .iter()
+                .filter(|e| matches!(e, Event::ConnectionIdsRequested { .. }))
+                .count()
+                == usize::from(i) + 1,
+            "round {i}"
+        );
+        let t = sim.now;
+        sim.server
+            .send_new_connection_ids(t, &[vec![i, 1, 1]], false)
+            .unwrap();
+        sim.flush();
+        sim.run(t + 500);
+    }
+    assert!(sim.serr.is_none() && sim.cerr.is_none());
+    assert!(!sim.server.is_closed() && !sim.client.is_closed());
+
+    // (b) A scripted server that never waits for an answer: the sixteenth unanswered request is still delivered, the
+    // seventeenth ends the association with too_many_cids_requested. An answer in between starts the count again.
+    let established = |seed: u64| {
+        let mut cfg = client_cfg(1200);
+        cfg.connection_id = Some(vec![0x55]);
+        cfg.rrc = true;
+        let mut c = new_client(cfg, seed);
+        let mut sv = ScriptedServer::new(ServerOpts {
+            answer_cid_rrc: Some(0x99),
+            ..ServerOpts::default()
+        });
+        let mut flights = Vec::new();
+        while let Some(d) = c.poll_transmit() {
+            flights.extend(sv.on_client_hello(&d));
+        }
+        for d in flights.drain(..) {
+            c.handle_datagram(1, &d).unwrap();
+        }
+        while let Some(d) = c.poll_transmit() {
+            sv.on_client_datagram(&d);
+        }
+        assert!(c.is_established());
+        (c, sv)
+    };
+    let request = |c: &mut tlskit::dtls13_client::Client<Auth>, sv: &mut ScriptedServer| {
+        let seq = sv.next_seq;
+        sv.next_seq += 1;
+        let mut r = Ok(());
+        for d in sv.send(3, 9, seq, &[1]) {
+            r = r.and(c.handle_datagram(2, &d));
+        }
+        while c.poll_transmit().is_some() {}
+        r
+    };
+    for answer_after in [None, Some(16usize), Some(5)] {
+        let (mut c, mut sv) = established(22);
+        let mut sent = 0usize;
+        if let Some(n) = answer_after {
+            for _ in 0..n {
+                request(&mut c, &mut sv).unwrap();
+                sent += 1;
+            }
+            c.send_new_connection_ids(3, &[vec![0x56]], false).unwrap();
+            while c.poll_transmit().is_some() {}
+        }
+        for i in 0..16 {
+            assert_eq!(
+                request(&mut c, &mut sv),
+                Ok(()),
+                "{answer_after:?}: unanswered request {i}"
+            );
+            sent += 1;
+        }
+        assert_eq!(
+            request(&mut c, &mut sv),
+            Err(Error::Alert(Alert::TOO_MANY_CIDS_REQUESTED)),
+            "{answer_after:?}: after {sent} requests in all"
+        );
+        assert!(c.is_closed());
+    }
+}
+
+/// RFC 9147 section 8 paragraphs 1 and 3: a KeyUpdate is read under the newest receive keys, which retires the keys
+/// before them, so a peer cannot make a receiver hold one more epoch for every KeyUpdate it sends.
+#[test]
+fn a_key_update_below_the_newest_receive_epoch_is_refused() {
+    let aes = Tls13Suite::Aes128GcmSha256;
+    let ku = |c: &mut ScriptedClient, epoch: u64| {
+        let seq = c.next_seq;
+        c.next_seq += 1;
+        c.wire.seal(
+            epoch,
+            ContentType13::Handshake,
+            &dtls_fragment(24, 1, seq, 0, &[0]),
+        )
+    };
+    // (a) A conforming peer that updates three times and sends nothing else: each KeyUpdate comes under the keys of the
+    // one before, and that is the record under the new keys that lets the older keys go.
+    let (mut s, mut c, mut now) = established_scripted();
+    let mut secret = c.app.clone().unwrap().0;
+    for epoch in [3u64, 4, 5] {
+        let d = ku(&mut c, epoch);
+        secret = xl::<tlskit::sha2::Sha256>(DTLS, &secret, "traffic upd", b"", 32);
+        c.wire.tx.install_epoch(epoch + 1, aes, &secret).unwrap();
+        now += 1;
+        s.handle_datagram(now, &d).unwrap();
+        while s.poll_transmit().is_some() {}
+    }
+    while s.poll_event().is_some() {}
+    let mut delivered = Vec::new();
+    for epoch in [3u64, 4, 5, 6] {
+        let d = c
+            .wire
+            .seal(epoch, ContentType13::ApplicationData, &[epoch as u8]);
+        now += 1;
+        s.handle_datagram(now, &d).unwrap();
+        while let Some(e) = s.poll_event() {
+            if let Event::ApplicationData(d) = e {
+                delivered.push(d[0]);
+            }
+        }
+    }
+    assert_eq!(
+        delivered,
+        [5, 6],
+        "the newest epoch and the one before it: epochs 3 and 4 were retired by the KeyUpdates read in 4 and 5"
+    );
+    assert!(!s.is_closed());
+
+    // (b) A peer that sends its next KeyUpdate in the epoch below the newest, again and again, would never let one be
+    // retired: the first such KeyUpdate is unexpected_message.
+    let (mut s, mut c, mut now) = established_scripted();
+    let first = ku(&mut c, 3);
+    now += 1;
+    s.handle_datagram(now, &first).unwrap();
+    assert!(!s.is_closed());
+    let second = ku(&mut c, 3);
+    now += 1;
+    assert_eq!(
+        s.handle_datagram(now, &second),
+        Err(Error::Alert(Alert::UnexpectedMessage))
+    );
+    assert!(s.is_closed());
+}
+
+/// RFC 9147 section 4.2.2 paragraph 3: the two epoch bits name one of the four newest epochs, so the receiver keeps
+/// the keys of no more than four, however many are installed.
+#[test]
+fn a_receiver_holds_keys_for_the_four_newest_epochs_only() {
+    use tlskit::dtls13::MAX_RECEIVE_EPOCHS;
+    let aes = Tls13Suite::Aes128GcmSha256;
+    let mut s = Dtls13Sender::new();
+    let mut r = Dtls13Receiver::new();
+    for e in 1..=40u64 {
+        let secret = [e as u8; 32];
+        s.install_epoch(e, aes, &secret).unwrap();
+        r.install_epoch(e, aes, &secret).unwrap();
+        assert!(r.installed_epochs() <= MAX_RECEIVE_EPOCHS, "epoch {e}");
+    }
+    assert_eq!((MAX_RECEIVE_EPOCHS, r.installed_epochs()), (4, 4));
+    assert!(r.window(36).is_none() && r.window(37).is_some());
+    // Every epoch a record can still name opens; the one below them does not (its bits name epoch 40).
+    for e in [37u64, 38, 39, 40] {
+        let w = one(&mut s, e, ContentType13::ApplicationData, b"x");
+        assert_eq!(r.open_datagram(&w).records[0].epoch, e);
+    }
+    let w = one(&mut s, 36, ContentType13::ApplicationData, b"x");
+    assert_eq!(
+        r.open_datagram(&w).discarded,
+        [Discard13::AuthenticationFailed]
+    );
+    // A jump leaves only what is within reach of the two bits.
+    r.install_epoch(70_001, aes, &[9; 32]).unwrap();
+    assert_eq!(r.installed_epochs(), 1);
+    r.install_epoch(70_004, aes, &[9; 32]).unwrap();
+    assert_eq!(r.installed_epochs(), 2);
+}
+
+/// An `ACK` with a list of plaintext record numbers, as a plaintext record.
+fn plaintext_ack(numbers: &[u64]) -> Vec<u8> {
+    let mut body = ((numbers.len() * 16) as u16).to_be_bytes().to_vec();
+    for n in numbers {
+        body.extend_from_slice(&0u64.to_be_bytes());
+        body.extend_from_slice(&n.to_be_bytes());
+    }
+    plain_record(26, 0xFEFD, 0, &body)
+}
+
+/// Runs `engine` alone from time 0, feeding it `forged` every 600 ms, until it fails or `until` is reached. Returns
+/// the time and the error of the failure.
+fn starve<E>(
+    until: u64,
+    forged: &[u8],
+    engine: &mut E,
+    deadline: impl Fn(&E) -> Option<u64>,
+    timeout: impl Fn(&mut E, u64) -> Result<(), Error>,
+    datagram: impl Fn(&mut E, u64, &[u8]) -> Result<(), Error>,
+    drain: impl Fn(&mut E) -> usize,
+) -> (Option<(u64, Error)>, usize) {
+    let mut next_forged = 600u64;
+    let mut now = 0u64;
+    let mut sent = 0usize;
+    while now < until {
+        now = deadline(engine).map_or(next_forged, |d| d.min(next_forged));
+        if now == next_forged {
+            next_forged += 600;
+            datagram(engine, now, forged).unwrap();
+        }
+        if deadline(engine).is_some_and(|d| d <= now) {
+            if let Err(e) = timeout(engine, now) {
+                return (Some((now, e)), sent);
+            }
+        }
+        sent += drain(engine);
+    }
+    (None, sent)
+}
+
+/// Datagrams that need no key (an empty `ACK`, a repeated ClientHello) make a flight go out again, at a limited rate,
+/// but do not move its timer: the retransmission budget ends an unanswered handshake at the time it would without them.
+#[test]
+fn forged_plaintext_datagrams_cannot_postpone_the_retransmission_budget() {
+    let spent = Error::Invalid("handshake retransmission budget spent");
+    // With four retransmissions the timer expires at 1, 3, 7, 15 and 31 seconds, and the last one is the failure.
+    let at = 31_000u64;
+    // (a) A client whose ClientHello nobody answers, and an empty plaintext ACK every 600 ms.
+    let client = || {
+        let mut cfg = client_cfg(1200);
+        cfg.timer.max_retransmits = 4;
+        let mut c = new_client(cfg, 3);
+        while c.poll_transmit().is_some() {}
+        c
+    };
+    let run_client = |forged: &[u8]| {
+        starve(
+            200_000,
+            forged,
+            &mut client(),
+            |c| c.next_deadline(),
+            |c, now| c.handle_timeout(now),
+            |c, now, d| c.handle_datagram(now, d),
+            |c| std::iter::from_fn(|| c.poll_transmit()).count(),
+        )
+    };
+    let (quiet, quiet_sent) = run_client(&[]);
+    assert_eq!(quiet, Some((at, spent)), "no forgery at all");
+    let (forged, forged_sent) = run_client(&plaintext_ack(&[]));
+    assert_eq!(forged, Some((at, spent)), "an empty ACK every 600 ms");
+    assert!(
+        forged_sent > quiet_sent,
+        "the empty ACK does bring the flight again: {forged_sent} {quiet_sent}"
+    );
+
+    // (b) A server that sent its flight to a client that validated its address and then went silent, and that client's
+    // ClientHello again every 600 ms.
+    let server = || {
+        let mut cfg = server_cfg(1200);
+        cfg.timer.max_retransmits = 4;
+        let mut s = new_server(cfg, 4);
+        let mut c = ScriptedClient::new(ClientOpts::default());
+        s.handle_datagram(0, &c.send_client_hello()).unwrap();
+        let mut second = Vec::new();
+        while let Some(d) = s.poll_transmit() {
+            second.extend(c.on_server_datagram(&d));
+        }
+        assert_eq!(second.len(), 1, "the ClientHello with the cookie");
+        s.handle_datagram(0, &second[0]).unwrap();
+        assert!(s.poll_transmit().is_some(), "the server's flight");
+        while s.poll_transmit().is_some() {}
+        (s, second.remove(0))
+    };
+    let run_server = |repeat: bool| {
+        let (mut s, hello) = server();
+        starve(
+            200_000,
+            if repeat { &hello } else { &[] },
+            &mut s,
+            |s| s.next_deadline(),
+            |s, now| s.handle_timeout(now),
+            |s, now, d| s.handle_datagram(now, d),
+            |s| std::iter::from_fn(|| s.poll_transmit()).count(),
+        )
+    };
+    let (quiet, quiet_sent) = run_server(false);
+    assert_eq!(quiet, Some((at, spent)), "no forgery at all");
+    let (forged, forged_sent) = run_server(true);
+    assert_eq!(forged, Some((at, spent)), "the ClientHello every 600 ms");
+    assert!(
+        forged_sent > quiet_sent,
+        "the repeat does bring the flight again: {forged_sent} {quiet_sent}"
+    );
+}
+
+/// RFC 9147 section 7 paragraph 7 lets a server without keys acknowledge a ClientHello in plaintext, and nothing
+/// authenticates that `ACK`: the client takes it as a hint. Its timer runs on and sends the whole ClientHello again,
+/// so a forged `ACK` and a lost ClientHello together do not leave the client waiting for ever.
+#[test]
+fn a_plaintext_ack_of_the_client_hello_is_a_hint_and_the_timer_runs_on() {
+    let all: Vec<u64> = (0..64).collect();
+    let mut c = new_client(client_cfg(1200), 5);
+    let first = drain(|| c.poll_transmit());
+    assert!(!first.is_empty() && first.iter().all(|d| d[0] == 22));
+    // The ClientHello is lost, and somebody acknowledges its records.
+    c.handle_datagram(10, &plaintext_ack(&all)).unwrap();
+    assert!(
+        c.poll_transmit().is_none(),
+        "nothing is missing by the hint"
+    );
+    assert_eq!(c.next_deadline(), Some(1_000), "the timer still runs");
+    c.handle_timeout(1_000).unwrap();
+    let again = drain(|| c.poll_transmit());
+    assert_eq!(
+        again.iter().map(Vec::len).collect::<Vec<_>>(),
+        first.iter().map(Vec::len).collect::<Vec<_>>(),
+        "the whole ClientHello again"
+    );
+    // The retransmission reaches a server, and the handshake completes.
+    let mut s = new_server(server_cfg(1200), 6);
+    let mut up = again;
+    for now in 1_001..1_011 {
+        for d in up.drain(..) {
+            s.handle_datagram(now, &d).unwrap();
+        }
+        while let Some(d) = s.poll_transmit() {
+            // A forged ACK of everything rides along with each genuine datagram.
+            c.handle_datagram(now, &plaintext_ack(&all)).unwrap();
+            c.handle_datagram(now, &d).unwrap();
+        }
+        up = drain(|| c.poll_transmit());
+    }
+    assert!(c.is_established() && s.is_established());
+
+    // A forged ACK after every transmission: the client still ends at its budget instead of waiting without a timer.
+    let mut cfg = client_cfg(1200);
+    cfg.timer.max_retransmits = 2;
+    let mut c = new_client(cfg, 7);
+    let mut ended = None;
+    let mut now = 0;
+    for _ in 0..10 {
+        while c.poll_transmit().is_some() {}
+        c.handle_datagram(now, &plaintext_ack(&all)).unwrap();
+        let Some(d) = c.next_deadline() else {
+            break;
+        };
+        now = d;
+        if let Err(e) = c.handle_timeout(now) {
+            ended = Some((now, e));
+            break;
+        }
+    }
+    assert_eq!(
+        ended,
+        Some((
+            7_000,
+            Error::Invalid("handshake retransmission budget spent")
+        ))
+    );
+}
+
+/// The hint rule above does not follow RFC 9147 section 7.2 paragraph 1 (cancel all retransmissions of a fully
+/// acknowledged flight; a record in any ACK counts as acknowledged), and the documents have to say so: the two rows of
+/// the matrix are not an unqualified `ok`, they name the test that shows the behaviour and the open decision, and the
+/// decision is in `ROADMAP.md`.
+#[test]
+fn the_client_hello_ack_hint_is_declared_as_a_departure_from_section_7_2() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let read = |p: &str| std::fs::read_to_string(root.join(p)).unwrap();
+    let matrix = read("docs/compliance/rfc9147.tsv");
+    for id in ["7.2-1b", "7.2-1c"] {
+        let row: Vec<&str> = matrix
+            .lines()
+            .find(|l| l.split('\t').next() == Some(id))
+            .unwrap_or_else(|| panic!("row {id}"))
+            .split('\t')
+            .collect();
+        assert_eq!(row[1], "MUST", "{id}");
+        assert!(
+            matches!(row[4], "partial" | "deviation"),
+            "{id} is not followed for an unprotected ACK of a ClientHello: {}",
+            row[4]
+        );
+        assert!(
+            row[5].split(';').any(|t| t
+                == "dtls13::a_plaintext_ack_of_the_client_hello_is_a_hint_and_the_timer_runs_on"),
+            "{id} names the test of what is done instead"
+        );
+        let note = row.get(6).copied().unwrap_or("");
+        assert!(
+            note.contains("D28") && note.contains("ClientHello"),
+            "{id}: {note}"
+        );
+    }
+    let roadmap = read("ROADMAP.md");
+    assert!(roadmap.contains("- **D28, a plaintext `ACK` of a DTLS 1.3 ClientHello is a hint"));
+    let sources = read("docs/sources.md");
+    assert!(
+        !sources.contains("a plaintext ACK does not complete a ClientHello\nflight; sixteen")
+            && !sources
+                .contains("a plaintext ACK does not complete a ClientHello\r\nflight; sixteen"),
+        "the hint is not listed among what no document requires"
+    );
+    assert!(read("docs/notes/dtls13-handshake.md").contains("departs from two MUSTs"));
 }
 
 fn rrc_sim(client: (Option<Vec<u8>>, bool), server: (Option<Vec<u8>>, bool), seed: u64) -> Sim {

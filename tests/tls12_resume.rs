@@ -913,3 +913,69 @@ fn resumed_server_hello_is_checked_and_nothing_is_exported_midway() {
             .is_err()
     );
 }
+
+#[test]
+fn a_client_that_requires_the_extended_main_secret_does_not_resume_a_session_without_it() {
+    // `Config::require_extended_master_secret` holds on the resumed path as on the full one: with
+    // `Policy12::allow_legacy_without_ems` and a stored session that lacks the extension, the session is not offered
+    // (its hello would omit the extension, so neither the resumption nor the fallback could satisfy the Config).
+    let (suite, group) = (0xc02b, X25519);
+    let lp = Policy12 {
+        allow_legacy_without_ems: true,
+        ..policy()
+    };
+    let mut store = MemorySessionStore::new(4, policy());
+    let saved = first_by_id(suite, group, false, &mut store);
+    let (hs, ch) = second(suite, true, &mut store, lp, T0 + 1);
+    let h = parse_hello(&ch);
+    assert!(h.sid.is_empty(), "the session is not offered");
+    assert!(h.ext(0x0017).is_some(), "the hello asks for the extension");
+    // The connection is an ordinary full handshake with the extension.
+    let c = full_from(hs, ch, suite, group, FullOpts::default()).unwrap();
+    assert!(!c.hs.resumed() && c.hs.extended_master_secret());
+    // The same store and policy under a Config that tolerates its absence: offered, as before.
+    let (_, ch) = second(suite, false, &mut store, lp, T0 + 1);
+    assert_eq!(parse_hello(&ch).sid, saved.sid);
+    // And the requirement refuses nothing it should not: a session that has the extension is offered.
+    let mut store = MemorySessionStore::new(4, policy());
+    let saved = first_by_id(suite, group, true, &mut store);
+    let (_, ch) = second(suite, true, &mut store, lp, T0 + 1);
+    let h = parse_hello(&ch);
+    assert_eq!(h.sid, saved.sid);
+    assert!(h.ext(0x0017).is_some());
+}
+
+#[test]
+fn a_session_refused_at_the_resumed_server_hello_is_removed() {
+    // A resumed ServerHello that the client refuses ends the connection with a fatal alert, so the session it
+    // answered for is withdrawn (RFC 5246 section 7.2.2) and the next connection does not offer it again.
+    let (suite, group) = (0xc02b, X25519);
+    let mut store = MemorySessionStore::new(4, policy());
+    let saved = first_by_id(suite, group, true, &mut store);
+    let (mut hs, ch) = second(suite, true, &mut store, policy(), T0 + 1);
+    let mut o = ResumeOpts::new(&saved);
+    o.ems = false;
+    let r = drive_resume(&mut hs, &ch, &saved, &o);
+    expect_abort(&mut hs, r, Alert::HandshakeFailure);
+    assert_eq!(store.session_count(), 1);
+    hs.update_store(&mut store, T0 + 2);
+    assert_eq!(store.session_count(), 0, "the refused session is removed");
+    let (_, ch) = second(suite, true, &mut store, policy(), T0 + 3);
+    assert!(parse_hello(&ch).sid.is_empty());
+    // A server that answers with a full handshake refused nothing of the session: a failure there leaves it.
+    let saved = first_by_id(suite, group, true, &mut store);
+    let (mut hs, _) = second(suite, true, &mut store, policy(), T0 + 4);
+    let sh = encode_sh(&Sh {
+        version: 0x0303,
+        random: [0x33; 32],
+        sid: vec![0x77; 32],
+        suite,
+        comp: 1,
+        exts: Some(vec![(0xff01, vec![0]), (0x0017, vec![])]),
+    });
+    assert!(hs.handle_handshake(&sh, &mut TestAuth::default()).is_err());
+    hs.update_store(&mut store, T0 + 5);
+    assert_eq!(store.session_count(), 1);
+    let (_, ch) = second(suite, true, &mut store, policy(), T0 + 6);
+    assert_eq!(parse_hello(&ch).sid, saved.sid);
+}

@@ -117,6 +117,9 @@ pub struct Retransmitter {
     flight_last: bool,
     holding: bool,
     end: End,
+    /// The deadline that was running when a peer duplicate caused a retransmission: the timer armed after it is not
+    /// later. A duplicate needs no key, so it must not be able to postpone the expiry that counts against the budget.
+    resume: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,6 +146,7 @@ impl Retransmitter {
             flight_last: false,
             holding: false,
             end: End::Open,
+            resume: None,
         }
     }
 
@@ -180,6 +184,7 @@ impl Retransmitter {
         self.interval = self.cfg.initial_ms;
         self.retransmits = 0;
         self.deadline = None;
+        self.resume = None;
     }
 
     /// Feed one event at time `now_ms`.
@@ -225,7 +230,8 @@ impl Retransmitter {
             Action::Done
         } else {
             self.state = State::Waiting;
-            self.deadline = Some(now_ms.saturating_add(self.interval));
+            let fresh = now_ms.saturating_add(self.interval);
+            self.deadline = Some(self.resume.take().map_or(fresh, |old| old.min(fresh)));
             Action::None
         }
     }
@@ -256,7 +262,7 @@ impl Retransmitter {
         self.last_tx = now_ms;
         if waiting {
             self.state = State::Sending;
-            self.deadline = None;
+            self.resume = self.deadline.take();
         }
         Action::Retransmit
     }

@@ -1674,3 +1674,51 @@ fn known_gap_cbc_equal_work_covers_success_sha1_sha384_and_oversized_claims() {
     run::<Sha256>(MacAlg::Sha256, 32);
     run::<Sha384>(MacAlg::Sha384, 48);
 }
+
+/// A HelloVerifyRequest needs no key, and one that repeats the cookie counts as the server's retransmission: the client
+/// sends its ClientHello again (at the limited rate), but the timer that was running keeps its deadline, so a stream of
+/// them cannot keep an unanswered handshake from ending at the retransmission budget.
+#[test]
+fn forged_duplicates_cannot_postpone_the_dtls12_retransmission_budget() {
+    let cookie = [0xab; 20];
+    let run = |forge: bool| {
+        let mut c = new_client(0);
+        drain(&mut c);
+        c.handle_datagram(10, &hvr_datagram(0, 0, &cookie)).unwrap();
+        assert_eq!(drain(&mut c).len(), 1, "the ClientHello with the cookie");
+        let (mut now, mut next_forged, mut record_seq, mut sent) = (10u64, 600u64, 1u64, 0usize);
+        while now < 3_000_000 {
+            now = c
+                .next_deadline()
+                .map_or(next_forged, |d| d.min(next_forged));
+            if now == next_forged {
+                next_forged += 600;
+                if forge {
+                    c.handle_datagram(now, &hvr_datagram(record_seq, 0, &cookie))
+                        .unwrap();
+                    record_seq += 1;
+                }
+            }
+            if c.next_deadline().is_some_and(|d| d <= now) {
+                if let Err(e) = c.handle_timeout(now) {
+                    return (Some((now, e)), sent);
+                }
+            }
+            sent += drain(&mut c).len();
+        }
+        (None, sent)
+    };
+    let (quiet, quiet_sent) = run(false);
+    let (end, e) = quiet.expect("the budget ends an unanswered handshake");
+    assert_eq!(e, Error::Invalid("handshake retransmission budget spent"));
+    let (forged, forged_sent) = run(true);
+    assert_eq!(
+        forged,
+        Some((end, e)),
+        "a repeated HelloVerifyRequest every 600 ms"
+    );
+    assert!(
+        forged_sent > quiet_sent,
+        "the repeats were answered: {forged_sent} {quiet_sent}"
+    );
+}

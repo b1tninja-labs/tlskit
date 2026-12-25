@@ -9,8 +9,20 @@
 //! association is **not destroyed** until the newcomer has shown that its address is reachable by completing a
 //! handshake (a verifiable Finished); then, and only then, the old association is abandoned.
 //!
-//! * A forged ClientHello from a spoofed source address cannot end an association: the engine of the newcomer stays
-//!   in its stateless cookie exchange (or fails its handshake) and the established one goes on serving.
+//! * A forged ClientHello from a spoofed source address cannot end an association, and costs the table nothing
+//!   (section 5.1 paragraph 2 names the attack: initiations that make the server allocate state): the engine made for
+//!   it answers with a HelloRetryRequest, keeps no state and is dropped at once ([`Delivery::Stateless`]). An address
+//!   has a place in the table only from the ClientHello whose cookie verifies, or while part of a fragmented
+//!   ClientHello is buffered for it, and such a place is given up first when the table is full.
+//! * A full table that can give no place up refuses, before any engine is made, every ClientHello except a first one
+//!   that is whole and carries no cookie: a ClientHello whose cookie verifies makes an engine run the key exchange,
+//!   sign and spend a ticket, and the cookie is no defence against an address that receives (section 5.1 paragraph
+//!   3), so that work is not done for a result the table would throw away. The first ClientHello is still answered
+//!   with a HelloRetryRequest (a place may be free when its answer comes back). An engine that accepts a first
+//!   ClientHello without a cookie exchange (the caller turned it off, or lets a PSK skip it) does its work before the
+//!   table can refuse: the table cannot tell, and such a server has chosen to trust its path.
+//! * A datagram without a ClientHello from an address the table does not know is ignored ([`Delivery::Ignored`]): no
+//!   engine is made for it.
 //! * While two engines share an address, a record cannot always be attributed to one of them (section 5.11 paragraph 2:
 //!   "trial decryption may be necessary"). Every datagram that is not a ClientHello is offered to both engines; an
 //!   engine drops what does not authenticate under its keys, silently, so exactly the one it belongs to acts on it.
@@ -20,7 +32,14 @@
 //!
 //! The table is generic over [`Peer`], which [`crate::dtls13_server::Server`] implements, and keeps no clock and no
 //! socket: the caller passes the time and the address key (anything `Ord`) with each datagram, and sends what
-//! [`AssociationTable::poll_transmit`] yields to the address it names.
+//! [`AssociationTable::poll_transmit`] yields to the address it names. Its memory is bounded: the engines of at most
+//! `max_addresses` addresses, and at most [`UNSENT_LIMIT`] datagrams of engines it no longer holds (more are dropped,
+//! as a network may drop them). An established association has no idle timeout: the caller ends it with
+//! [`AssociationTable::remove`].
+//!
+//! The closure that builds an engine must give every engine of one address the same cookie secret and the address as
+//! [`Config::client_address`](crate::dtls13_server::Config::client_address): the engine that checks a cookie is not
+//! the one that made it.
 //!
 //! # Peer address update (RFC 9146 section 6, RFC 9147 section 11)
 //!
@@ -49,6 +68,10 @@ use crate::dtls13::{ContentType13, Record13, split_datagram};
 use crate::dtls13_handshake::PathOutcome;
 use crate::error::{Error, Result};
 
+/// How many datagrams of engines that are no longer held (HelloRetryRequests, the alert that answers a bad cookie) wait
+/// for [`AssociationTable::poll_transmit`].
+pub const UNSENT_LIMIT: usize = 64;
+
 /// A DTLS server engine the table can hold: the calls of [`crate::dtls13_server::Server`].
 pub trait Peer {
     /// What the engine reports.
@@ -76,16 +99,31 @@ pub trait Peer {
     fn is_established(&self) -> bool;
     /// The association is over.
     fn is_closed(&self) -> bool;
+    /// No ClientHello has been accepted: the engine holds no handshake state (it may have answered with a
+    /// HelloRetryRequest, which it does not remember). The table keeps no place for such an engine. The default,
+    /// `false`, is for an engine that cannot tell: the table then keeps it, as it would a handshake in progress.
+    fn is_stateless(&self) -> bool {
+        false
+    }
+    /// Part of a ClientHello that no cookie has vouched for is buffered. The table keeps an engine that
+    /// [`is_stateless`](Peer::is_stateless) while this is true, and gives its place up first when it is full.
+    fn holds_partial_hello(&self) -> bool {
+        false
+    }
 }
 
 /// Where a datagram went.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Delivery {
-    /// To the engine of an association that exists or was just started for a first ClientHello.
+    /// To the engine or engines held for the address, or to one that was just given a place there.
     Existing,
     /// An epoch-0 ClientHello arrived from an address whose association is established: a second engine was started
     /// and the old association is kept until the new one completes its handshake (RFC 9147 section 5.11).
     Challenger,
+    /// A ClientHello was answered, or refused, without keeping anything (the cookie exchange).
+    Stateless,
+    /// Nothing is at the address and the datagram holds no ClientHello: no engine was made.
+    Ignored,
 }
 
 struct Slot<P> {
@@ -102,6 +140,22 @@ struct Slot<P> {
 pub struct AssociationTable<K: Ord + Clone, P: Peer> {
     slots: BTreeMap<K, Slot<P>>,
     max_addresses: usize,
+    unsent: VecDeque<(K, Vec<u8>)>,
+}
+
+/// True for an engine that holds nothing worth a place: it ended, or it has no handshake state and no part of a
+/// ClientHello.
+fn holds_nothing<P: Peer>(engine: &P) -> bool {
+    engine.is_closed() || (engine.is_stateless() && !engine.holds_partial_hello())
+}
+
+/// Moves what an engine wants to send to the queue of the table.
+fn drain<K: Clone, P: Peer>(unsent: &mut VecDeque<(K, Vec<u8>)>, key: &K, engine: &mut P) {
+    while let Some(d) = engine.poll_transmit() {
+        if unsent.len() < UNSENT_LIMIT {
+            unsent.push_back((key.clone(), d));
+        }
+    }
 }
 
 impl<K: Ord + Clone, P: Peer> core::fmt::Debug for AssociationTable<K, P> {
@@ -110,33 +164,62 @@ impl<K: Ord + Clone, P: Peer> core::fmt::Debug for AssociationTable<K, P> {
     }
 }
 
-/// Whether `datagram` carries a plaintext (epoch-0) ClientHello fragment.
-fn has_client_hello(datagram: &[u8]) -> bool {
+/// The plaintext (epoch-0) ClientHello a datagram carries, as far as the table can tell without an engine.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Hello {
+    /// No ClientHello fragment.
+    Absent,
+    /// A first ClientHello, whole in one fragment, with no cookie in it (neither the `cookie` extension of DTLS 1.3
+    /// nor the cookie field of DTLS 1.2): an engine that runs a cookie exchange answers it and keeps nothing.
+    Unproven,
+    /// Any other: a fragment, a second ClientHello, one with a cookie, one that does not parse.
+    Other,
+}
+
+/// What `datagram` carries of a ClientHello.
+fn client_hello_in(datagram: &[u8]) -> Hello {
+    let mut seen = Hello::Absent;
     for rec in split_datagram(datagram, 0) {
         let Ok(Record13::Plaintext(p)) = rec else {
-            return false;
+            break;
         };
         if p.content_type != ContentType13::Handshake {
             continue;
         }
-        if Fragment::parse_all(p.fragment).is_ok_and(|fs| {
-            fs.iter()
-                .any(|f| f.msg_type == crate::dtls13_flight::CLIENT_HELLO)
-        }) {
-            return true;
+        let Ok(fragments) = Fragment::parse_all(p.fragment) else {
+            continue;
+        };
+        for f in fragments {
+            if f.msg_type != crate::dtls13_flight::CLIENT_HELLO {
+                continue;
+            }
+            let whole = f.fragment_offset == 0 && f.body.len() == f.length as usize;
+            let unproven = f.message_seq == 0
+                && whole
+                && crate::dtls13_handshake::parse_client_hello(f.body).is_ok_and(|view| {
+                    view.cookie.is_empty()
+                        && crate::tls13_msg::find(&view.extensions, crate::tls13_msg::ext::COOKIE)
+                            .is_none()
+                });
+            if !unproven {
+                return Hello::Other;
+            }
+            seen = Hello::Unproven;
         }
     }
-    false
+    seen
 }
 
 impl<K: Ord + Clone, P: Peer> AssociationTable<K, P> {
-    /// An empty table that holds at most `max_addresses` addresses (a datagram from a new address beyond that is
-    /// refused with `Error::Invalid`: the caller bounds its memory).
+    /// An empty table that keeps state for at most `max_addresses` addresses. A ClientHello that needs a place beyond
+    /// that is refused with `Error::Invalid` unless a place nothing depends on can be given up: the caller bounds its
+    /// memory.
     #[must_use]
     pub const fn new(max_addresses: usize) -> Self {
         Self {
             slots: BTreeMap::new(),
             max_addresses,
+            unsent: VecDeque::new(),
         }
     }
 
@@ -169,13 +252,21 @@ impl<K: Ord + Clone, P: Peer> AssociationTable<K, P> {
         self.slots.get(key).is_some_and(|s| s.pending.is_some())
     }
 
+    /// Forgets `key` and returns the association that was in service; a newcomer there is dropped.
+    pub fn remove(&mut self, key: &K) -> Option<P> {
+        self.slots.remove(key).map(|s| s.active)
+    }
+
     /// Gives one received datagram from `key` to the engines. `make` builds a server engine (the caller's
-    /// configuration, cookie secret and address) and runs only when a new engine is needed.
+    /// configuration, cookie secret and address) and runs only when a ClientHello needs a new one. Call
+    /// [`AssociationTable::poll_transmit`] and [`AssociationTable::poll_event`] until both return `None` after every
+    /// call.
     ///
     /// # Errors
     ///
-    /// `Error::Invalid` for a new address when the table is full; the error of `make`; the error of an engine that
-    /// ended its association with this datagram (the other engine of the address is not affected).
+    /// `Error::Invalid` when a new address needs state and the table is full (for a ClientHello that is not a whole
+    /// first one without a cookie, before `make` runs); the error of `make`; the error of an engine that ended its
+    /// association with this datagram (the other engine of the address is not affected).
     pub fn handle_datagram(
         &mut self,
         key: &K,
@@ -183,24 +274,32 @@ impl<K: Ord + Clone, P: Peer> AssociationTable<K, P> {
         datagram: &[u8],
         make: impl FnOnce() -> Result<P>,
     ) -> Result<Delivery> {
-        let hello = has_client_hello(datagram);
+        let carried = client_hello_in(datagram);
+        let hello = carried != Hello::Absent;
         if !self.slots.contains_key(key) {
-            if self.slots.len() >= self.max_addresses {
-                return Err(Error::Invalid("association table is full"));
-            }
-            let mut active = make()?;
-            let r = active.handle_datagram(now_ms, datagram);
-            self.slots.insert(
-                key.clone(),
-                Slot {
-                    active,
-                    pending: None,
-                    retired: Vec::new(),
-                },
-            );
-            return r.map(|()| Delivery::Existing);
+            // Anyone can send anything from any address: only a ClientHello is worth an engine, and only an engine
+            // that then holds something is worth a place (RFC 9147 section 5.1 paragraphs 2 and 3).
+            return match carried {
+                Hello::Absent => Ok(Delivery::Ignored),
+                Hello::Unproven => self.first(key, now_ms, datagram, make),
+                Hello::Other => {
+                    // This one may make an engine do the work of a handshake (a cookie that verifies: the key
+                    // exchange, a signature, a ticket spent), and section 5.1 paragraph 3 says the cookie is no
+                    // defence against an address that receives. Without a place to keep the result, the work is
+                    // not done.
+                    if self.slots.len() >= self.max_addresses {
+                        self.collect();
+                    }
+                    if self.slots.len() >= self.max_addresses && self.partial_place().is_none() {
+                        return Err(Error::Invalid("association table is full"));
+                    }
+                    self.first(key, now_ms, datagram, make)
+                }
+            };
         }
-        let slot = self.slots.get_mut(key).ok_or(Error::Invalid("slot"))?;
+        let Some(slot) = self.slots.get_mut(key) else {
+            return Ok(Delivery::Ignored);
+        };
         let mut delivery = Delivery::Existing;
         let mut result = Ok(());
         if hello {
@@ -212,8 +311,13 @@ impl<K: Ord + Clone, P: Peer> AssociationTable<K, P> {
                 // verifies (section 5.11 paragraph 1).
                 let mut fresh = make()?;
                 result = fresh.handle_datagram(now_ms, datagram);
+                // A newcomer still in its cookie exchange is dropped by `settle` below.
+                delivery = if holds_nothing(&fresh) {
+                    Delivery::Stateless
+                } else {
+                    Delivery::Challenger
+                };
                 slot.pending = Some(fresh);
-                delivery = Delivery::Challenger;
             } else {
                 result = slot.active.handle_datagram(now_ms, datagram);
             }
@@ -227,30 +331,105 @@ impl<K: Ord + Clone, P: Peer> AssociationTable<K, P> {
                 result = old;
             }
         }
-        Self::settle(slot);
+        Self::settle(&mut self.unsent, key, slot);
+        if slot.pending.is_none()
+            && slot.retired.is_empty()
+            && slot.active.is_stateless()
+            && !slot.active.is_closed()
+            && !slot.active.holds_partial_hello()
+        {
+            // The engine in this place went back to holding nothing (its partial ClientHello completed and was
+            // answered with a HelloRetryRequest, or was thrown away): the place is given up.
+            if let Some(mut s) = self.slots.remove(key) {
+                drain(&mut self.unsent, key, &mut s.active);
+            }
+            if hello {
+                delivery = Delivery::Stateless;
+            }
+        }
         result.map(|()| delivery)
     }
 
-    /// Promotes a newcomer whose handshake completed, and drops one that failed.
-    fn settle(slot: &mut Slot<P>) {
-        let Some(p) = slot.pending.as_ref() else {
+    /// The first ClientHello of an address: state is kept only if the engine keeps any.
+    fn first(
+        &mut self,
+        key: &K,
+        now_ms: u64,
+        datagram: &[u8],
+        make: impl FnOnce() -> Result<P>,
+    ) -> Result<Delivery> {
+        let mut engine = make()?;
+        let result = engine.handle_datagram(now_ms, datagram);
+        if holds_nothing(&engine) {
+            drain(&mut self.unsent, key, &mut engine);
+            return result.map(|()| Delivery::Stateless);
+        }
+        if self.slots.len() >= self.max_addresses {
+            self.make_room();
+        }
+        if self.slots.len() >= self.max_addresses {
+            return Err(Error::Invalid("association table is full"));
+        }
+        self.slots.insert(
+            key.clone(),
+            Slot {
+                active: engine,
+                pending: None,
+                retired: Vec::new(),
+            },
+        );
+        result.map(|()| Delivery::Existing)
+    }
+
+    /// Frees places that nothing depends on: ended associations, else one address that has sent only part of a
+    /// ClientHello, which anyone can send from any address.
+    fn make_room(&mut self) {
+        self.collect();
+        if self.slots.len() < self.max_addresses {
+            return;
+        }
+        if let Some(k) = self.partial_place() {
+            self.slots.remove(&k);
+        }
+    }
+
+    /// An address whose place holds only part of a ClientHello.
+    fn partial_place(&self) -> Option<K> {
+        self.slots
+            .iter()
+            .find(|(_, s)| {
+                s.pending.is_none()
+                    && s.retired.is_empty()
+                    && s.active.is_stateless()
+                    && !s.active.is_closed()
+            })
+            .map(|(k, _)| k.clone())
+    }
+
+    /// Promotes a newcomer whose handshake completed, retires one that failed and drops one that keeps nothing.
+    fn settle(unsent: &mut VecDeque<(K, Vec<u8>)>, key: &K, slot: &mut Slot<P>) {
+        let Some(mut p) = slot.pending.take() else {
             return;
         };
         if p.is_established() {
-            if let Some(newcomer) = slot.pending.take() {
-                // The Finished verified: the previous association is abandoned (section 5.11 paragraph 1).
-                let old = core::mem::replace(&mut slot.active, newcomer);
-                slot.retired.push(old);
-            }
+            // The Finished verified: the previous association is abandoned (section 5.11 paragraph 1).
+            let old = core::mem::replace(&mut slot.active, p);
+            slot.retired.push(old);
         } else if p.is_closed() {
-            if let Some(failed) = slot.pending.take() {
-                slot.retired.push(failed);
-            }
+            slot.retired.push(p);
+        } else if holds_nothing(&p) {
+            // Still in its cookie exchange: what it answered is kept, the engine is not.
+            drain(unsent, key, &mut p);
+        } else {
+            slot.pending = Some(p);
         }
     }
 
     /// The next datagram any engine wants to send, and the address key it goes to.
     pub fn poll_transmit(&mut self) -> Option<(K, Vec<u8>)> {
+        if let Some(d) = self.unsent.pop_front() {
+            return Some(d);
+        }
         for (k, s) in &mut self.slots {
             if let Some(d) = s.active.poll_transmit() {
                 return Some((k.clone(), d));
@@ -293,12 +472,12 @@ impl<K: Ord + Clone, P: Peer> AssociationTable<K, P> {
     /// Runs the timers of every engine; an engine whose budget is spent ends and is forgotten (its error is dropped,
     /// the peer is not answering).
     pub fn handle_timeout(&mut self, now_ms: u64) {
-        for s in self.slots.values_mut() {
+        for (k, s) in &mut self.slots {
             let _ = s.active.handle_timeout(now_ms);
             if let Some(p) = s.pending.as_mut() {
                 let _ = p.handle_timeout(now_ms);
             }
-            Self::settle(s);
+            Self::settle(&mut self.unsent, k, s);
         }
     }
 
@@ -341,6 +520,14 @@ impl<S: crate::dtls13_server::Signer> Peer for crate::dtls13_server::Server<S> {
 
     fn is_closed(&self) -> bool {
         Self::is_closed(self)
+    }
+
+    fn is_stateless(&self) -> bool {
+        Self::is_stateless(self)
+    }
+
+    fn holds_partial_hello(&self) -> bool {
+        Self::holds_partial_hello(self)
     }
 }
 

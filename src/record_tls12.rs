@@ -333,6 +333,50 @@ pub(crate) fn header13(seq: u64, ct: ContentType, version: u16, len: u16) -> [u8
     h
 }
 
+/// The content type of a record that carries a Connection ID, `tls12_cid` (RFC 9146 section 4, IANA registry value 25).
+pub(crate) const TLS12_CID: u8 = 25;
+
+/// The header part of the MAC input and of the AEAD additional data: the length field of it is the length of the
+/// plaintext the cipher is given.
+#[derive(Clone, Copy)]
+pub(crate) enum Aad<'a> {
+    /// `seq_num + type + version + length` (RFC 5246 sections 6.2.3.1 and 6.2.3.3, RFC 6347 section 4.1.2.1).
+    Std {
+        seq: u64,
+        ct: ContentType,
+        version: u16,
+    },
+    /// RFC 9146 section 5: `seq_num_placeholder + tls12_cid + cid_length + tls12_cid + version + epoch +
+    /// sequence_number + cid + length_of_DTLSInnerPlaintext`, where `epoch + sequence_number` is the 64-bit `seq`.
+    Cid {
+        seq: u64,
+        version: u16,
+        cid: &'a [u8],
+    },
+}
+
+impl Aad<'_> {
+    /// The octets for a plaintext of `len` octets (for [`Aad::Cid`] the inner plaintext).
+    pub(crate) fn header(&self, len: u16) -> Vec<u8> {
+        match *self {
+            Self::Std { seq, ct, version } => header13(seq, ct, version, len).to_vec(),
+            Self::Cid { seq, version, cid } => {
+                let mut h = Vec::with_capacity(8 + 1 + 1 + 1 + 2 + 8 + cid.len() + 2);
+                h.extend_from_slice(&[0xff; 8]);
+                h.push(TLS12_CID);
+                // The caller never gives a CID over 255 octets (the field is `opaque cid<0..2^8-1>`).
+                h.push(u8::try_from(cid.len()).unwrap_or(u8::MAX));
+                h.push(TLS12_CID);
+                h.extend_from_slice(&version.to_be_bytes());
+                h.extend_from_slice(&seq.to_be_bytes());
+                h.extend_from_slice(cid);
+                h.extend_from_slice(&len.to_be_bytes());
+                h
+            }
+        }
+    }
+}
+
 impl Tls12Cipher {
     pub(crate) fn new(keys: &Tls12WriteKeys) -> Result<Self> {
         let kind = match keys.protection {
@@ -402,8 +446,20 @@ impl Tls12Cipher {
         entropy: Option<&mut dyn Entropy>,
         out: &mut Vec<u8>,
     ) -> Result<()> {
+        self.seal_aad(&Aad::Std { seq, ct, version }, plaintext, entropy, out)
+    }
+
+    /// [`Tls12Cipher::seal`] with the header part of the MAC input or additional data given as `aad` (the Connection ID
+    /// form of RFC 9146 section 5 for a `tls12_cid` record, whose `plaintext` is the `DTLSInnerPlaintext`).
+    pub(crate) fn seal_aad(
+        &self,
+        aad: &Aad<'_>,
+        plaintext: &[u8],
+        entropy: Option<&mut dyn Entropy>,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
         let mark = out.len();
-        let r = self.seal_inner(seq, ct, version, plaintext, entropy, out);
+        let r = self.seal_inner(aad, plaintext, entropy, out);
         if r.is_err() {
             out.truncate(mark);
         }
@@ -412,9 +468,7 @@ impl Tls12Cipher {
 
     fn seal_inner(
         &self,
-        seq: u64,
-        ct: ContentType,
-        version: u16,
+        aad: &Aad<'_>,
         plaintext: &[u8],
         entropy: Option<&mut dyn Entropy>,
         out: &mut Vec<u8>,
@@ -423,7 +477,10 @@ impl Tls12Cipher {
             return Err(Error::TooLong("record plaintext exceeds 2^14"));
         }
         let len = u16::try_from(plaintext.len()).map_err(|_| Error::TooLong("record plaintext"))?;
-        let header = header13(seq, ct, version, len);
+        let header = aad.header(len);
+        let seq = match *aad {
+            Aad::Std { seq, .. } | Aad::Cid { seq, .. } => seq,
+        };
         if let Some((aead, explicit_len)) = self.aead() {
             let explicit = &seq.to_be_bytes()[..explicit_len.min(8)];
             let explicit = if explicit_len == 0 { &[][..] } else { explicit };
@@ -464,6 +521,14 @@ impl Tls12Cipher {
         version: u16,
         fragment: &[u8],
     ) -> Result<Vec<u8>> {
+        self.open_aad(&Aad::Std { seq, ct, version }, fragment)
+    }
+
+    /// [`Tls12Cipher::open`] with the header part given as `aad` (see [`Tls12Cipher::seal_aad`]).
+    pub(crate) fn open_aad(&self, aad: &Aad<'_>, fragment: &[u8]) -> Result<Vec<u8>> {
+        let seq = match *aad {
+            Aad::Std { seq, .. } | Aad::Cid { seq, .. } => seq,
+        };
         let plain = if let Some((aead, explicit_len)) = self.aead() {
             let Some(body_len) = fragment.len().checked_sub(explicit_len + aead.tag_len()) else {
                 return Err(BAD_MAC);
@@ -471,7 +536,7 @@ impl Tls12Cipher {
             let (explicit, body) = fragment.split_at(explicit_len);
             let nonce = self.nonce(explicit, seq);
             let len = u16::try_from(body_len).map_err(|_| BAD_MAC)?;
-            let header = header13(seq, ct, version, len);
+            let header = aad.header(len);
             let mut buf = body.to_vec();
             aead.open(&nonce, &header, &mut buf).map_err(|_| BAD_MAC)?;
             buf.truncate(body_len);
@@ -481,13 +546,9 @@ impl Tls12Cipher {
                 return Err(Error::Invalid("record protection"));
             };
             match mac {
-                MacAlg::Sha1 => open_cbc::<Sha1>(aes, &self.mac_key, seq, ct, version, fragment)?,
-                MacAlg::Sha256 => {
-                    open_cbc::<Sha256>(aes, &self.mac_key, seq, ct, version, fragment)?
-                }
-                MacAlg::Sha384 => {
-                    open_cbc::<Sha384>(aes, &self.mac_key, seq, ct, version, fragment)?
-                }
+                MacAlg::Sha1 => open_cbc::<Sha1>(aes, &self.mac_key, aad, fragment)?,
+                MacAlg::Sha256 => open_cbc::<Sha256>(aes, &self.mac_key, aad, fragment)?,
+                MacAlg::Sha384 => open_cbc::<Sha384>(aes, &self.mac_key, aad, fragment)?,
             }
         };
         if plain.len() > MAX_PLAINTEXT_LEN {
@@ -518,19 +579,12 @@ pub(crate) fn hmac_dispatch(mac: MacAlg, key: &[u8], parts: &[&[u8]]) -> [u8; MA
 
 /// CBC-HMAC decryption with the padding and MAC checks done over a data-independent amount of work (see the module
 /// documentation for what that does and does not mean).
-fn open_cbc<H: Hash>(
-    aes: &Aes,
-    mac_key: &[u8],
-    seq: u64,
-    ct: ContentType,
-    version: u16,
-    fragment: &[u8],
-) -> Result<Vec<u8>> {
+fn open_cbc<H: Hash>(aes: &Aes, mac_key: &[u8], aad: &Aad<'_>, fragment: &[u8]) -> Result<Vec<u8>> {
     // These checks look at the public length only.
     let Some((iv, body)) = fragment.split_first_chunk::<16>() else {
         return Err(BAD_MAC);
     };
-    open_cbc_body::<H>(aes, iv, mac_key, seq, ct, version, body)
+    open_cbc_body_aad::<H>(aes, iv, mac_key, aad, body)
 }
 
 /// The decryption of [`open_cbc`] with the IV given by the caller: the explicit IV of TLS 1.1 and 1.2 is split off
@@ -544,6 +598,16 @@ pub(crate) fn open_cbc_body<H: Hash>(
     seq: u64,
     ct: ContentType,
     version: u16,
+    body: &[u8],
+) -> Result<Vec<u8>> {
+    open_cbc_body_aad::<H>(aes, iv, mac_key, &Aad::Std { seq, ct, version }, body)
+}
+
+fn open_cbc_body_aad<H: Hash>(
+    aes: &Aes,
+    iv: &[u8; 16],
+    mac_key: &[u8],
+    aad: &Aad<'_>,
     body: &[u8],
 ) -> Result<Vec<u8>> {
     let mac_len = H::OUTPUT_LEN;
@@ -564,7 +628,7 @@ pub(crate) fn open_cbc_body<H: Hash>(
     let content_len = base + want;
     let header_len = u16::try_from(content_len).map_err(|_| BAD_MAC)?;
     let mut running = Hmac::<H>::new(mac_key);
-    running.update(&header13(seq, ct, version, header_len));
+    running.update(&aad.header(header_len));
     running.update(&plain[..base]);
     let mut expected = [0u8; MAX_OUTPUT_LEN];
     let mut got = [0u8; MAX_OUTPUT_LEN];
@@ -1069,9 +1133,11 @@ mod tests {
         let r = open_cbc::<Counting<H>>(
             aes,
             &MAC_KEY[..H::OUTPUT_LEN],
-            5,
-            ContentType::ApplicationData,
-            TLS12_VERSION,
+            &Aad::Std {
+                seq: 5,
+                ct: ContentType::ApplicationData,
+                version: TLS12_VERSION,
+            },
             fragment,
         );
         (r, take_counts())
@@ -1152,7 +1218,11 @@ mod tests {
     /// the shortest legal record. Counted: octets absorbed and finalisations by the hash, padding positions scanned
     /// by `check_tls12_padding` (the scan is not a hash operation). A record the receiver refuses on its public
     /// length alone never reaches the work (checked at the end).
+    ///
+    /// Not run under Miri: it takes over twenty seconds natively, which is hours interpreted, and it alone kept
+    /// `assurance-miri.yml` from finishing (`docs/notes/assurance.md`). Every other run includes it.
     #[test]
+    #[cfg_attr(miri, ignore = "too slow under Miri: hours of interpreted hashing")]
     fn cbc_work_does_not_depend_on_the_padding() {
         let aes = Aes::new(&[7u8; 16]).unwrap();
         for n in lens(Sha1::OUTPUT_LEN) {

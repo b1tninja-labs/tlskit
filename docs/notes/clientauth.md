@@ -50,6 +50,12 @@ only), RFC 6960 (the OCSP response is opaque), RFC 6347 (no DTLS change), RFC 72
 * **`client_authenticated` means the Finished verified.** A CertificateVerify the Authenticator accepted does not count
   until the Finished that closes the answer verifies (found by `tls13_a_post_handshake_answer_is_judged_like_the_handshakes`;
   the first version set it at the CertificateVerify).
+* **`client_certificates` means the same** (audit package W1-C, 2026-12-25). The TLS 1.3 server kept the chain from the
+  Certificate message on, so a client authenticated as A could, with a post-handshake request outstanding, send only a
+  Certificate naming B and be reported as (authenticated, B). The chain now waits beside the scheme until the Finished
+  verifies, a failed connection reports no client at all, and `post_handshake_auth_outcome(context)` says how each request
+  ended (`Pending`, `Authenticated`, `Declined`): a decline after an earlier authentication leaves the getters as they were.
+  Application data between the messages of one answer is still delivered (4.7.2 speaks of messages, not records).
 * **Post-handshake contexts** are the caller's: the crate has no randomness, so `request_client_authentication` takes the
   context, refuses an empty one (4.4.2: zero length is the main handshake's), a repeated one (MUST be unique) and a ninth
   outstanding request. Unpredictability (SHOULD) is documented as the caller's duty.

@@ -18,6 +18,7 @@ Nothing here quotes a specification. Status was confirmed with `rfc_info` before
 | RFC 8446 (2018-08, OBSOLETE) | TLS 1.3 as first published | **Status:** obsoleted by RFC 9846. Not read. Cite RFC 9846; RFC 8446 matters only because RFC 8448 was written against it |
 | RFC 5246, TLS Version 1.2 (2008-08, OBSOLETE) | The TLS 1.2 handshake and record layouts | **Status:** obsoleted by RFC 8446 and 9846; updated by RFC 5746, 5878, 6176, 7465, 7507, 7568, 7627, 7685, 7905, 7919, 8447, 9155, 10015. **Outline (depth 3):** §5, §6.2.1, §6.2.3, §6.3, §7.1, §7.2 to §7.2.2, §7.3, §7.4.1 to §7.4.9, §8.1, Appendix D.4, F.4. **Not read.** RFC 9846 states it obsoletes RFC 5246 but its Appendix D only renames terms, so RFC 5246 remains the only text of the TLS 1.2 layouts |
 | RFC 10015, Deprecating Obsolete Key Exchange Methods in TLS 1.2 and DTLS 1.2 (2026-07, PROPOSED STANDARD, current) | The refusal of RSA key transport and finite-field DH (ROADMAP D9) | **Status confirmed.** **Read:** the abstract only (through `rfc_read`; no `cite:` line, `rfc_cite` errored on 2026-12-04). **Outline:** §2 (non-ephemeral DH), §3 (ephemeral FFDH), §4 (RSA), §5.1 to §5.5. The section text did not return (`rfc_read` errors); not read |
+| RFC 9155, Deprecating MD5 and SHA-1 Signature Hashes in TLS 1.2 and DTLS 1.2 (2021-12, PROPOSED STANDARD, current) | MD5 and SHA-1 pairs are out of the TLS 1.2 handshake signatures, both roles | **Status confirmed** (`rfc_read` header: current, updates RFC 5246; `rfc_errata` with `status=all`: none). **Read:** §2 to §6 in full (2026-12-25). §1 and §7 not read |
 | RFC 7627, Session Hash and Extended Master Secret (2015-09, OBSOLETE, superseded by RFC 9846) | The extended (main) secret for TLS 1.2 | **Status:** obsolete. **Outline:** §3, §4, §5.1 to §5.4. Not read. RFC 9846 §1.4 and Appendix D (read) say it is renamed `extended_main_secret` |
 | RFC 8422 (2018-08, OBSOLETE) | ECDHE wire layouts for TLS 1.2 | **Status:** obsoleted by RFC 9846; updated by RFC 8996 and 10015. **Outline:** §5.1, §5.2, §5.4, §5.7, §5.8, §5.10, §5.11. Not read |
 | RFC 6347, DTLS 1.2 (2012-01, OBSOLETE) | DTLS 1.2 record and handshake | **Status:** obsoleted by RFC 9147 in the RFC Editor graph although RFC 9147 specifies DTLS 1.3, so no current document restates DTLS 1.2; updated by RFC 7507, 7905, 8996, 9146, 10015. **Outline:** §3.1 to §3.3, §4.1 to §4.1.2.7 (§4.1.2.6 Anti-Replay, §4.1.2.7 Handling Invalid Records), §4.2 to §4.2.8, §4.3.1, §4.3.2, §8. Not read |
@@ -516,6 +517,8 @@ DTLS 1.3 Connection IDs (branch `dtls13rest`, 2026-12-06): RFC 9146 (PROPOSED ST
 `rfc_info`, `rfc_errata`), RFC 9147 section 4 paragraph 13 (lines 505-520), section 5.1 paragraphs 16 and 17 (1126-1137), section 9 and 9.1 (2227-2343), appendix A.4 (2863-2879). Not read: RFC 9146
 sections 7 to 9. `docs/notes/dtls13-rest.md` section 5.
 
+DTLS 1.2 Connection IDs (branch `dtls12-cid`, 2026-12-19): RFC 9146 (PROPOSED STANDARD, 2022-03, current, updated by RFC 9853, no errata: `rfc_errata status=all`) read in full through `rfc_read` (RFC 9146 lines 102-610: sections 1 to 10, with section 3 paragraphs 4 to 12 for the extension and the receive rules, section 4 and Figures 1 to 3 for the record, section 5 to 5.3 for the three MAC and additional data forms, section 6 for the peer address update, section 7 Figure 4 for the example, section 10 for the code points: `connection_id` 54, `tls12_cid` 25, confirmed by `iana_search tls12_cid`: TLS ContentType 25, DTLS yes, RFC 9146). RFC 9853 outline only (`rfc_read RFC9853`: its DTLS 1.2 `rrc` subprotocol is not built, the open row says so). Not re-read for this work: RFC 6347 sections 4.1.2.1 and 4.1.2.6 beyond the notes of `docs/notes/dtls.md`. Nothing in this change is from memory; the one place the RFC leaves a choice (the strategy of section 6 condition three) is a decision in `docs/notes/dtls12-cid.md`. No third-party peer: the evidence is the crate's own roles and additional data and MAC input recomputed in the tests from the RFC's field list. `docs/notes/dtls12-cid.md`.
+
 DTLS dual-stack client and server (branch `dtls13rest`, 2026-12-06): RFC 9147 section 5.2 paragraphs 4 to 8 (RFC 9147 lines 1182-1237) and section 5.3 (1238-1312), read through
 `rfc_read`; DTLS 1.2 is RFC 6347 (obsolete by RFC 9147, which restates none of it: the DTLS 1.2 engines' own notes are relied on). `docs/notes/dtls13-rest.md` section 3.
 
@@ -553,6 +556,7 @@ RFC 9973 beside certificates and DTLS 1.3 preset resumption (branch `cnsa-psk`, 
 - RFC 6066 §4 gives 805 octets as the longest record at 2^9 and does not count the explicit CBC IV of TLS 1.1 and 1.2;
   the receiver here counts it (IV, then content, MAC and up to 256 octets of padding in whole blocks).
 - Not read: RFC 8449 beyond §5 (`record_size_limit` is not built here).
+  (Superseded 2026-12-25: §4 was read for the TLS 1.3 client hardening; see that entry.)
 DTLS 1.3 engine options and the peer address update (branch `w18-dtls13`, 2026-12-13; details and `cite:` line ranges in `docs/notes/dtls13-rest.md`
 sections 7 and 8), through `rfc_read`, `rfc_grep`, `rfc_info` and `rfc_errata`: RFC 9147 sections 5.8, 5.9, 7 and 11 paragraph 7 (errata 8100 verified;
 8047, 8048, 8050, 8051, 8066, 8067, 8107, 8108, 8141 reported); RFC 9846 sections 7.1 (Figure 5) and 7.5; RFC 9146 section 6 (current, updated by
@@ -915,3 +919,176 @@ It read no specification and wrote no protocol fact: no command, reply code, lay
 added or changed by it. It joins what
 the four sections above built (`diff` takes the steps of `--starttls` and `--proxy` unchanged; `diff` makes the offer of
 `cert HOST:PORT`, whose two extensions are cited under the handshake detail) and makes names and result lines agree.
+DTLS 1.3 server before the cookie verifies (branch `audit-w1-a`, 2026-12-25; audit findings dtls13-stateless-hello-scratch-poison, dtls13-server-start-errors-kill-engine,
+dtls13-assoc-table-state-exhaustion): RFC 9147 (PROPOSED STANDARD, 2022-04, current, updated by RFC 9853) section 5.1 in full (RFC 9147 lines 991-1135; paragraph 2 the two
+attacks, state allocation and amplification, paragraph 3 the stateless cookie as the counter to both, paragraph 15 an invalid cookie MUST end the handshake with
+`illegal_parameter` so that the client can restart without a cookie), section 4.5.2 (lines 879-903; paragraph 1, invalid records SHOULD be silently discarded and a fatal
+alert over a transport where forgery is easy is NOT RECOMMENDED) and section 5.11 again (lines 1759-1785), through `rfc_read`; section 5.3 paragraph 2 (the `legacy_cookie`
+rule) located with `rfc_search` and not re-read in full. Section 4.5.2 speaks of invalid records; applying its reasoning to a well-formed ClientHello that the server
+refuses from an unproven address is this crate's decision (`docs/notes/dtls13-handshake.md`), not the RFC's text.
+
+Record numbers of a stateless DTLS 1.3 server and the full association table (branch `audit-w1-a`, 2026-12-25, review of the package): RFC 9147 section 4.5.1 in full
+(lines 840-878; paragraph 2, a receiver MUST verify that a record does not duplicate the sequence number of another record received in that epoch) and section 6.1 Figure 13
+(lines 1909-1919: HelloRetryRequest in the server's record 0, ServerHello in its record 1, the two ClientHellos in the client's records 0 and 1) through `rfc_read`; section
+5.1 paragraph 3 again (its last sentence: the cookie is no defence against attacks from valid addresses). RFC 9147 was searched with `rfc_grep` for "record sequence number"
+and "stateless" and has no rule for how a server that keeps no state numbers its HelloRetryRequest and its ServerHello: numbering each answer from the ClientHello record it
+answers is this crate's decision. RFC 6347 section 4.2.1 paragraphs 17 and 21 state that rule for the HelloVerifyRequest and the ServerHello of DTLS 1.2 (located with
+`rfc_grep`, the two sentences read; the section was not re-read in full).
+
+## DTLS connection and flight robustness (audit package W1-B, 2026-12-25)
+
+Through `rfc_read` (RFC 9147, PROPOSED STANDARD, current, updated by RFC 9853), in full: section 4.2.2 (L642-666; paragraph 3, the epoch bits name the most recent
+past epoch with matching bits), 4.5.2 (L879-903; paragraph 3, invalid records do not affect retransmission timers), 5.8.1 (L1495-1616; paragraph 7, the four ways
+out of WAITING, of which items 2 and 3 re-arm the timer on an ACK and on a retransmitted flight), 5.8.2 (L1617-1660), 7 with 7.1 to 7.3 (L1967-2131; 7 paragraph
+7, the epoch of an ACK; 7.1 paragraphs 5 and 8, an explicit ACK of a flight that cannot be answered at once and the empty ACK; 7.2 paragraph 1), 8 (L2132-2226;
+paragraphs 1 and 3) and 9 (L2227-2343; paragraphs 6 and 9). `rfc_errata RFC9147 status=all` (ten entries, the first seven returned and read, three not paged): one verified (eid 8100, editorial); of the reported ones eid 8047
+(section 8, the switch to the new keys after the KeyUpdate and all before it are acknowledged) is what the sender already follows, eid 8048 and 8050 change
+nothing here. RFC 6347 (OBSOLETE, by RFC 9147 which is DTLS 1.3 only) section 4.2.4 by `rfc_grep` for the duplicate rule: paragraphs 22 and 23 (L1277-1285) say the
+flight is retransmitted and the retransmit timer reset. Not a requirement of either document, and so this crate's policy (`docs/notes/dtls-timer.md`,
+`docs/notes/dtls13-handshake.md`): a resend caused by input that tells nothing new keeps the running deadline; sixteen `RequestConnectionId` messages may be unanswered. **Against a requirement,
+and declared as such:** a plaintext ACK does not complete a ClientHello flight and what it names is sent again at the next timer expiry, where section 7.2
+paragraph 1 (L2090-2108, read again 2026-12-25; one erratum reported on the section, not decided) says an implementation MUST cancel all retransmissions of a
+flight once all its messages are acknowledged and MUST treat a record as acknowledged if it appears in any ACK. The paragraph makes no exception for an
+unprotected ACK. The departure is limited to a client's flight of epoch 0 only and an ACK that is not protected; it waits for the owner as `ROADMAP.md` D28, and
+rows 7.2-1b and 7.2-1c of `docs/compliance/rfc9147.tsv` are `partial` until it is decided. Not read for this change: RFC 9146, RFC 9853.
+
+## Audit package W1-C: TLS 1.3 server post-handshake authentication state and `record_size_limit` in `Raw` (branch `audit-w1-c`, 2026-12-25)
+
+- Read through `rfc_read`: RFC 9846 (PROPOSED STANDARD, current) section 4.7.2 paragraphs 1 to 3 (lines 3315-3341; no erratum on the section): the three
+  messages of an answer, the empty Certificate and Finished of a client that declines, "consecutively on the wire with no intervening messages of other
+  type or from other responses", and the delay a server must be prepared for. The text speaks of messages; whether an application data record between two
+  of them counts is not said there, and the server does not refuse one (it reports nothing about the unfinished answer instead).
+- Read through `rfc_read`: RFC 8449 (PROPOSED STANDARD, current, updates RFC 6066; errata none as of the tool's 2026-10-29 snapshot) section 4 paragraphs 1
+  to 14 and section 4.1 (lines 192-325): paragraph 4 (no protected record larger than the peer's limit once negotiated), 6 (2^14 + 1 is the TLS 1.3
+  maximum and what an endpoint that supports all record sizes sends; a server does not enforce an upper bound on the client's value), 8
+  (`record_overflow` for a record over the own limit), 9 (not negotiated: any size the protocol permits), 10 (below 64 is `illegal_parameter`), 11 (the
+  server's answer is in EncryptedExtensions). Not built: the server only refuses to configure or send an answer that would bind it.
+- Review of the package (same branch, 2026-12-25). Read again through `rfc_read`: RFC 8449 section 4 paragraphs 1 to 14 (lines 192-325; errata none as of the
+  tool's 2026-10-29 snapshot): paragraph 2 (the body is one `uint16`), 5 (the limit is the complete TLSInnerPlaintext, content type and padding
+  included), 8 (`record_overflow` for a record over the advertised limit), 10 (receipt of a value below 64 is a fatal `illegal_parameter`). Read
+  through `rfc_read` and `rfc_grep`: RFC 9846 section 5.2 paragraph 13 (lines 3644-3649: a TLSCiphertext.length over 2^14 + 256 is `record_overflow`),
+  section 5.4 paragraph 6 (lines 3721-3726: the full encoded TLSInnerPlaintext does not exceed 2^14 + 1, and a reduced limit covers content type and
+  padding) and section 6.2, `decode_error` (lines 3961-3966: a message that does not conform to the formal syntax); `rfc_errata` RFC 9846, live
+  2026-12-25: one verified erratum (9040, section E.2), none on these sections. Built: a server configured to answer `record_size_limit` applies
+  paragraph 10 to the ClientHello and refuses a body that is not two octets. Not built, and said so in `ROADMAP.md` (an open row): the opener bounds the
+  ciphertext and the content after the padding is removed, not the whole TLSInnerPlaintext, so the limit 2^14 + 1 a server announces is not enforced on
+  a padded record it reads. RFC 8449 names the alert for that case only when the limit was advertised (paragraph 8); RFC 9846 section 5.4 states the
+  bound as a rule for the sender and names no alert for the receiver.
+- Read through `rfc_read`: RFC 9846 section 4.5.3 paragraphs 1 to 4 (lines 3109-3169; no erratum on the section): the Finished is the last message of the
+  Authentication Block and what authenticates the handshake and the keys; a wrong one is `decrypt_error`.
+
+## TLS 1.3 client hardening (branch `audit-w1-d`, 2026-12-25)
+
+For `tests/client_hardening13.rs` and the changes to `src/tls13.rs` and `src/tls13_client.rs`.
+
+- Read through `rfc_read`: RFC 9846 (PROPOSED STANDARD, current) §4.7.2 (post-handshake authentication: the client's
+  answer and its `unexpected_message` without `post_handshake_auth`), §4.7.3 (KeyUpdate: the answer before the next
+  Application Data record, one update for several requests received while silent, the 2^48-1 limit), §6.1 (closure
+  alerts: the sender of `close_notify` sends no more messages; the read side is not affected). Through `rfc_grep`:
+  §5.1 paragraph 3 (handshake messages do not span key changes; the messages before one end their record, else
+  `unexpected_message`).
+- Read through `rfc_read`: RFC 8449 §4 and §4.1 whole (`rfc_info`: PROPOSED STANDARD, current, updates RFC 6066, no
+  errata as of 2026-10-29): `uint16 RecordSizeLimit`; no protected record larger than the peer's value (paragraph 4);
+  in TLS 1.3 the value counts the whole TLSInnerPlaintext, content type and padding included (paragraph 5); the TLS 1.3
+  maximum is 2^14 + 1, a larger value must not be sent and a client may answer one with `illegal_parameter` (paragraph
+  6); a TLS endpoint answers a record over its own advertised limit with `record_overflow` (paragraph 8); a value
+  below 64 is `illegal_parameter` (paragraph 10); the TLS 1.3 server answers in EncryptedExtensions (paragraph 11); the
+  limit is renegotiated on resumption (paragraph 12).
+- `iana_lookup tls-extensiontype-values 28`: `record_size_limit`, TLS 1.3 column `CH, EE`, reference RFC 8449 (file
+  updated 2026-11-30).
+- Not built, and so not claimed: an advertised limit below 2^14 + 1 with its `record_overflow` (paragraph 8), the
+  server side, TLS 1.2 and DTLS (paragraph 13), and RFC 8449 §5 beyond what the earlier entry read. Early data leaves
+  before the server's answer and is not held to it.
+- Review of the same branch (2026-12-25), through `rfc_read`: RFC 8449 §5 whole (paragraph 1: a client treats receipt
+  of both `max_fragment_length` and `record_size_limit` as a fatal error and should send `illegal_parameter`; built,
+  superseding "§5 beyond what the earlier entry read" above). RFC 9846 §5.4 paragraph 6 (the full encoded
+  TLSInnerPlaintext does not exceed 2^14 + 1 octets, and a reduced limit applies to content type and padding too) and
+  §5.2 paragraph 13 (`record_overflow` for a TLSCiphertext length over 2^14 + 256). Read against RFC 8449 §4
+  paragraphs 5 and 8: the TLS 1.3 receiver (`src/record_tls13.rs`) does not count padding, so the value 2^14 + 1 this
+  client may advertise is not enforced for a padded record. Not built here (the record layer is another package's);
+  an `[open]` row of `ROADMAP.md` and an ignored test hold it. The extension type of `max_fragment_length` (1) is
+  the constant the TLS 1.2 engine already has (`tls12_msg::extension_type`), not re-read.
+
+The `tls::Client` first-flight bound (audit work package W1-E, 2026-12-25). Read through `rfc_read`: RFC 9846 §5.1 whole (L3448-3539: paragraph 4, no
+zero-length Handshake fragments; paragraph 8, a record longer than 2^14 is `record_overflow`). Read through `rfc_grep`: RFC 5246 §6.2.1¶7 and ¶9 (OBSOLETE,
+obsoleted by RFC 9846, status through `rfc_info`: the same two rules for TLS 1.2). No specification states a size for the first server message: the 2^16 the
+front end reads itself is this crate's choice. Rows in `ROADMAP.md` M14.
+
+## Audit package W1-F: the TLS 1.2 and legacy clients after their own close, the resumed extended main secret (branch `audit-w1-f`, 2026-12-25)
+
+- `rfc_read`: RFC 5246 §7.2.1 whole (OBSOLETE, superseded by RFC 9846; the tool reports no erratum on the section). ¶3: either
+  party may start the closure and data received after a closure alert is ignored; ¶4: the other party answers with its own
+  `close_notify`, and the initiator need not wait for it before closing its read side. Nothing there makes data that was in
+  flight when our `close_notify` went out an error, so the clients drop it. The paragraph speaks of data *received after a
+  closure alert*; applying it to the side that *sent* the alert is this crate's reading, and dropping rather than
+  delivering is this crate's choice (the DTLS 1.2 client delivers, `docs/notes/audit-dtls.md`).
+- `rfc_grep`: RFC 2246 §7.2.1 ¶3 and ¶4 and RFC 4346 §7.2.1 ¶3 carry the same two sentences (line hits only; the sections
+  were not read whole).
+- `rfc_read`: RFC 7627 §5.3 whole (OBSOLETE, superseded by RFC 9846; no errata). ¶1: a client SHOULD NOT offer to resume a
+  session without the extended master secret; ¶2: a client that does so anyway is not protected by the document; ¶10 and
+  ¶11: the client MUST abort when the resumed ServerHello's extension differs from the session's. No paragraph names an
+  alert, and none speaks of a client that both requires the extension and holds a session without it: that
+  `Config::require_extended_master_secret` wins over `Policy12::allow_legacy_without_ems` is this crate's rule.
+- `rfc_read`: RFC 5246 §7.4.7.1 (the PreMasterSecret and the note on the encoding). The bound on the redraw of a zero
+  padding octet (eight tries) comes from no document; the nonzero padding rule itself is RFC 8017 §7.2.1, cited above and
+  not read again here.
+- `rfc_read`: RFC 5246 §7.2.2¶1 (2026-12-25, review of the package): a connection terminated with a fatal alert MUST NOT
+  be resumed, and the session identifiers of a failed connection are forgotten. Applied to a session refused at the
+  resumed ServerHello (`tls12_resume::a_session_refused_at_the_resumed_server_hello_is_removed`).
+
+## TLS 1.2 server: closing, ticket renewal (audit package W1-G, 2026-12-25)
+
+Through `rfc_read`: RFC 5246 §7.2.1 (L1618-1666, no erratum on the section; ¶3: either side may start the close, and data received after a closure alert is
+ignored; ¶4: the other side answers with its own `close_notify`, and the side that started need not wait for it before closing its read side). Nothing there
+makes data that was in flight an error, so `tls12_server::Server` drops application data after its own `close_notify`
+(`tls12_server::data_in_flight_when_the_server_closes_is_dropped`). RFC 5077 §3.3 (L413-486, OBSOLETE by status, the only text of TLS 1.2 tickets; ¶2: a server
+MAY renew a ticket in an abbreviated handshake; ¶3: `ticket_lifetime_hint` is a hint and a server MAY treat a ticket as valid for a shorter or longer time).
+No rule on the age of a renewed ticket was found: that a renewed ticket keeps the creation time of its session is this crate's rule
+(`loopback::tls12_a_renewed_ticket_keeps_the_age_of_the_session`). Review of the package, same day, both sections read again through `rfc_read`: §7.2.1¶3
+says "data" without naming a content type, and no text there asks for an alert to a handshake message that crosses a `close_notify`, so a handshake record
+is dropped while closing as well (crate's choice, same test); RFC 5077 §3.3¶3 has the hint relative to when the ticket is received, so the hint of a renewed
+ticket is cut to what is left of the session's age limit (crate's choice; the RFC lets the server's validity differ from the hint;
+`loopback::tls12_a_renewed_ticket_hints_at_what_is_left_of_the_session`).
+
+RFC 9155 (same package, in its own commit; owner question Q9), through `rfc_read`, each section one paragraph: §2¶1 (L100-104: clients MUST include
+`signature_algorithms` and MUST NOT list MD5 or SHA-1 in it), §3¶1 (L105-109: servers SHOULD NOT list them in a CertificateRequest), §4¶1 (L110-116: servers
+MUST NOT use them in a ServerKeyExchange, and a client that receives one MUST abort with `illegal_parameter`), §5¶1 (L117-122: clients MUST NOT use them in a
+CertificateVerify, and a server that receives one MUST abort with `illegal_parameter`), §6 (L123-143: table 1 marks `rsa_pkcs1_sha1` 0x0201 and `ecdsa_sha1`
+0x0203 not recommended). The hash is the first octet of a pair, `md5(1)` and `sha1(2)`: RFC 5246 §7.4.1.4.1 (L2557-2660, ¶2 the `HashAlgorithm` enum, ¶4 the
+pair, ¶12 to ¶15 the pairs a server assumes when the extension is absent; no erratum on the section). The rule for an absent extension is this crate's
+reading of the two documents together: RFC 9155 does not withdraw ¶12 to ¶15, so the hello stands for SHA-1 pairs the server must not sign with, and no
+signed suite is eligible. Rows `U9155-*` of `docs/compliance/rfc5246-updates.tsv`.
+
+## The legacy server's hostile-input checks and RSA premaster (branch `audit-w1-h`, 2026-12-25)
+
+Status first (`rfc_info`, `rfc_read` headers): RFC 5246 OBSOLETE (RFC 9846); RFC 4346 HISTORIC and OBSOLETE; RFC 4366 OBSOLETE (RFC 5246 and RFC 6066);
+RFC 5746 PROPOSED STANDARD, current, no errata; RFC 7507 OBSOLETE, obsoleted by RFC 8996, no errata (no later text restates the server rule for TLS 1.0
+and 1.1, which RFC 8996 says MUST NOT be used); RFC 7627 OBSOLETE (RFC 9846), no errata; RFC 8422 OBSOLETE (RFC 9846). Read through `rfc_read`:
+
+- RFC 5246 §7.4.7.1 whole (L3269-3437; no erratum on the section): ¶9-10 the version in the block is `ClientHello.client_version`, not the negotiated one;
+  ¶12-15 the first construction (`client_version || R` on a padding or length defect, else `client_version || M[2..47]`); ¶17-20 the alternative that
+  compares `M[0..1]`; ¶21 the first is RECOMMENDED; ¶22 no alert, continue with a random premaster secret, and nothing may leak through timing.
+  `src/tls10_server.rs` uses the first construction, as `src/tls12_server.rs` does.
+- RFC 4346 §7.4.7.1 ¶9-15 (L2715-2803): the TLS 1.1 text only says to go on with a random 48-octet value on a badly formatted block (¶10) and that a
+  server MAY check the version and should then randomize rather than alert (¶15). The first construction of RFC 5246 satisfies both.
+- RFC 4346 §7.2.2 ¶25 (`no_renegotiation`, always a warning, sent by the server in answer to a hello after the initial handshake; the one verified erratum on
+  §7.2.2, eid 1896, is about `decryption_failed` and was read through `rfc_errata`: no effect here) and §7.4.1.1 (hello request).
+- RFC 4366 §2.3 ¶9-11: an extension type MUST NOT appear in the server hello unless the client hello had it; there MUST NOT be more than one extension
+  of the same type. It names no alert for a duplicate: `illegal_parameter` is this crate's choice, the same as the TLS 1.2 server's.
+- RFC 5746 §3.6 whole: ¶3 the server MUST verify that `renegotiated_connection` is empty and abort otherwise (no alert named: `handshake_failure` here, as
+  in `src/tls12_server.rs`); ¶5 and ¶8 the empty extension in answer to the extension or to the SCSV, the one exception to the rule on unsolicited extensions.
+- RFC 7507 §3 ¶1-4: the fatal `inappropriate_fallback` when the SCSV is present and the server's highest supported version is above
+  `ClientHello.client_version`, unless `protocol_version` is the answer; the alert's record version is the client's version or the record version the client
+  used; a version disabled by configuration is not "supported" (so the ceiling of `ServerConfig::max_version` is the measure).
+- RFC 7627 §5.1 ¶1: the `extension_data` of `extended_master_secret` is empty.
+- RFC 8422 §5.1.2 (the list has at least one entry; ¶3 a list without the uncompressed format is `illegal_parameter` when the client named a curve of that
+  document, applied here to every such list) and §5.2 ¶3 (the server's `ec_point_formats` answers a hello that carried it, for an ECC suite).
+- Not read: RFC 2246 again for this change (the 2026-12-05 reading of 7.4.7.1 stands); [KPR03].
+
+## Secret-type hygiene: `tls13::Secret` equality and lazy ML-KEM key generation (branch `audit-w1-i`, 2026-12-25)
+
+FIPS 203 (the record above) section 3.3, read with `nist_read fips203§3.3` (`cite:` NIST FIPS 203 §3.3): "Destruction of intermediate values" (intermediate data is destroyed as soon as it is no longer needed; only the designated output stays in memory) and its exception 1 (the seed `(d, z)` may be stored for later expansion with `ML-KEM.KeyGen_internal` and is treated with the safeguards of a decapsulation key); section 7.1 (`cite:` NIST FIPS 203 §7.1) says the same of the seed above Algorithm 19. Used for `tls13_kem::KemClient`: the stored seed, its wipe on use and on drop, and the wipes of the copies of `d` and `z`. SP 800-227, which both passages point to, was not read.
+
+RFC 9846 (`rfc_info`: Proposed Standard, current) section 4.3.8, read with `rfc_read RFC9846§4.3.8`: ¶8 (each KeyShareEntry corresponds to a group of `supported_groups`, in the same order; the shares MAY be a non-contiguous subset and MAY omit the most preferred groups), ¶10 (the `key_exchange` values are generated independently; no two entries for one group), ¶11 (a key share is not reused across connections) and ¶15 (after a HelloRetryRequest the new ClientHello's `key_share` holds only a new KeyShareEntry for the selected group). Used for the claim that a client needs a key pair only for the groups whose share it sends and for the group a HelloRetryRequest selects. Nothing on the wire changes.
+
+The `ct::eq` comparison of `tls13::Secret` rests on `AGENTS.md` invariant 7 and `ROADMAP.md` D6, not on a specification passage.

@@ -24,7 +24,11 @@ none of them read for this module). Nine errata are on file for RFC 6347 and non
 - `max_retransmits` (default 10) is this crate's choice; the RFC gives no count. Unverified against other stacks.
 - Duplicate-triggered retransmission is allowed at most once per `dup_min_interval_ms` (default 500) since the last
   transmission of the flight; a duplicate-triggered retransmission neither counts against the budget nor doubles the
-  timer. This is the amplification bound: one flight per interval whatever the peer sends.
+  timer, and (2026-12-25) it does not move the deadline: the timer armed when the caller reports `FlightSent` after it is
+  the earlier of the deadline that was running and a fresh interval. A duplicate needs no key, so one that re-armed a
+  full interval every time (RFC 6347 section 4.2.4 says "resets the retransmit timer") let a forged datagram per
+  interval keep the budget from ever being spent. Counting duplicates against the budget instead would let ten forged
+  datagrams end a handshake. The rate limit is the amplification bound: one flight per interval whatever the peer sends.
 - A duplicate with nothing buffered (a server before its first flight) does nothing.
 - SENDING is observable only after a `Retransmit` action, until the caller reports `FlightSent`; the timer starts at
   that report.

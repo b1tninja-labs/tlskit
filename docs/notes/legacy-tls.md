@@ -98,7 +98,9 @@ interop run below); FIPS 46-3 and SP 800-67 (3DES not built); [MS-RDPBCGR] 2.2.1
 - **Failure.** Every handshake error is a fatal alert queued before the error returns; keys are forgotten; every later call fails; alerts are `&'static str` errors that
   never carry input; `Debug` of the engine, `Event` and keys redacts.
 - **The test peer** (`tls10_server`) serves the same suites, picks the lower version, signs as above, treats a malformed RSA premaster or one whose version octets are not the
-  client's like a correct one with a random premaster (RFC 2246 section 7.4.7.1 note, read). It is not hardened (D3).
+  client's like a correct one (RFC 2246 section 7.4.7.1 note, read): since 2026-12-25 by the first construction of RFC 5246 section 7.4.7.1, the hello's version
+  followed by the decrypted random or, for a malformed block, by random octets, with no branch on what was decrypted. It makes the hostile-input checks of the
+  TLS 1.2 server on a `ClientHello` (`tests/server_hardening10.rs`), which does not make it fit for internet exposure (D3).
 - **Constant time (D6).** `md5` has no data-dependent branch or index. HMAC keys of the PRF are the pre-master and master secrets; the claim is only what the hash code
   gives. The CBC path is the shared one of `record_tls12` (the equal-work argument and its measurement limits are `docs/notes/record.md`); `tests/constant_time.rs` was not
   extended to the legacy receiver.

@@ -1,7 +1,11 @@
 name: assurance-release
 # Scheduled, never on push or pull request. Two parts: release-mode correctness (optimised code, and
-# arithmetic overflow checks; both fail the job) and the ignored timing smoke tests (report only).
-# See docs/notes/assurance.md for what the timing output can and cannot show.
+# arithmetic overflow checks; both fail their job) and the ignored timing smoke tests (report only).
+# The correctness runs cover the whole workspace, not the core alone: `cargo test` at the root without
+# `--workspace` runs only the package `tlskit`, which left the members (the only `unsafe` of the workspace
+# in `tlskit-io`, the hostile-input tests of `tlskit-pki` and `tlskit-cli`) untested in release. The
+# `--workspace` run turns `pki` on in the core, because `tlskit-pki` asks for it, so `-p tlskit` follows it
+# for the feature-off state. See docs/notes/assurance.md for what the timing output can and cannot show.
 on:
   schedule:
     # weekly, Fridays 04:53 UTC; also by hand (workflow_dispatch)
@@ -23,9 +27,7 @@ defaults:
 jobs:
   release-tests:
     runs-on: ubuntu-latest
-    # The two runs together took well over an hour on a loaded development machine; the overflow-checked
-    # million-iteration X25519 vector is the slow part.
-    timeout-minutes: 240
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
         with:
@@ -43,14 +45,41 @@ jobs:
           repository: b1tninja-labs/x509kit
           path: x509kit
       - uses: dtolnay/rust-toolchain@stable
-      - name: cargo test --release
-        run: cargo test --release --features pki
-      # Release builds drop overflow checks by default; turning them back on finds arithmetic that silently
-      # relies on wrapping, on the larger inputs a release build can afford.
-      - name: cargo test --release with overflow checks
-        env:
-          RUSTFLAGS: -C overflow-checks=on
-        run: cargo test --release --features pki
+      - name: cargo test --release --workspace (every member; `pki` on in the core)
+        run: cargo test --release --workspace
+      - name: cargo test --release -p tlskit (the core with `pki` off)
+        run: cargo test --release -p tlskit
+  # Release builds drop overflow checks by default; turning them back on finds arithmetic that silently
+  # relies on wrapping, on the larger inputs a release build can afford. A job of its own, so that one run's
+  # failure or time limit does not hide the other's result. The core-only runs this replaces took about seven
+  # minutes each on a hosted runner (docs/notes/assurance.md, "Run history"); the limits leave room for the
+  # members and for a slow runner.
+  release-overflow-checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      RUSTFLAGS: -C overflow-checks=on
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: tlskit
+      - uses: actions/checkout@v4
+        with:
+          repository: b1tninja-labs/berkit
+          path: berkit
+      - uses: actions/checkout@v4
+        with:
+          repository: b1tninja-labs/pemkit
+          path: pemkit
+      - uses: actions/checkout@v4
+        with:
+          repository: b1tninja-labs/x509kit
+          path: x509kit
+      - uses: dtolnay/rust-toolchain@stable
+      - name: cargo test --release --workspace with overflow checks
+        run: cargo test --release --workspace
+      - name: cargo test --release -p tlskit with overflow checks (the core with `pki` off)
+        run: cargo test --release -p tlskit
   timing:
     runs-on: ubuntu-latest
     timeout-minutes: 30

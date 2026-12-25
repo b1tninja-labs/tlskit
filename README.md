@@ -16,32 +16,42 @@ summarises it; if they disagree, the matrix is right.
   end that offers both and continues as the server chooses (`tls`). Session resumption in both engines (`resume`), the
   keying material exporter and channel bindings (`exporter`), KeyUpdate, HelloRetryRequest, the extended main secret
   policy, deferred authentication verdicts, one-record-per-write, and the RFC 8448 traces byte for byte.
+- Extensions and options of those engines, each off unless the caller asks: client certificates in TLS 1.3 and TLS 1.2
+  (both roles) and TLS 1.3 post-handshake authentication, raw public keys and certificate type negotiation,
+  `signature_algorithms_cert`, certificate status (`status_request`) in TLS 1.3 and TLS 1.2, `max_fragment_length`
+  (TLS 1.2), `certificate_authorities`, and a server's `supported_groups`.
 - Record layer for TLS 1.2, TLS 1.3 and DTLS 1.2 records with a replay window (`record`).
-- Primitives: `hash`, `sha1`, `sha2`, `sha3`, `hmac`, `hkdf`, `prf`, `ct`, `aes`, `cbc`, `gcm`, `chacha`, `aead`, `bignum`,
+- Primitives (those of `cryptokit`, re-exported under these names): `hash`, `sha1`, `sha2`, `sha3`, `hmac`, `ct`, `aes`, `gcm`, `chacha`, `aead`, `bignum`,
   `rsa` (verify; PKCS#1 v1.5 encryption and decryption only for the flagged RSA key exchange), `x25519`, `ffdhe`, `mlkem` (ML-KEM-512, ML-KEM-768, ML-KEM-1024, FIPS 203), `p256`, `p384`, `p521`,
-  `ecdsa`, and `sigverify` (the signature check an `Authenticator` calls), and the stateful hash-based signatures `lms` (RFC 8554 LM-OTS, LMS, HSS with the RFC 9858 and SP 800-208 parameter sets) and `xmss` (RFC 8391 XMSS and XMSS^MT), for firmware-signature verification. Support: `wire`, `error`, `auth`.
-- Server roles, as **test peers** and not hardened for internet exposure: `tls13_server`, `tls12_server`, with resumption (`tls13_server_resume`, `tls12_server_resume`).
+  `ecdsa`, `mldsa` (ML-DSA-44, -65, -87, FIPS 204), and the stateful hash-based signatures `lms` (RFC 8554 LM-OTS, LMS, HSS with the RFC 9858 and SP 800-208 parameter sets) and `xmss` (RFC 8391 XMSS and XMSS^MT), for firmware-signature verification.
+- Modules of this crate over those primitives (the code is here, not in `cryptokit`): `hkdf` and `cbc` (each re-exports the `cryptokit` primitive and adds what is TLS's: the TLS 1.3 key-schedule helpers, the TLS 1.2 padding helpers), `prf` (the TLS 1.2 PRF) and `sigverify` (the signature check an `Authenticator` calls, with the scheme and version rules). Support: `wire`, `error`, `auth`.
+- Server roles, as **test peers** and not hardened for internet exposure: `tls13_server`, `tls12_server`, with resumption (`tls13_server_resume`, `tls12_server_resume`), one combined TLS 1.3 and TLS 1.2 server (`tls::Server`), and a server that requires `server_name` and chooses its certificate by it.
 - **Deprecated, opt-in only:** a TLS 1.0 and TLS 1.1 client (`tls10`, with `md5`; RFC 8996 says MUST NOT be used, decision D12) that no default path reaches: `tls::Config::legacy_tls` is `Refused` unless the caller opts in, and a connection that does negotiate one reports `Event::LegacyProtocol` first. Its test-peer server is `tls10_server`.
 - DTLS 1.2 client (`dtls`): one datagram in, datagrams out, the caller's clock on every call, retransmission by
   deadline, over its parts `dtls_frag` (handshake framing and reassembly), `dtls_cookie` (the cookie exchange) and
-  `dtls_timer` (the retransmission state machine, clock-free). AEAD ECDHE suites only; no resumption.
+  `dtls_timer` (the retransmission state machine, clock-free). AEAD ECDHE suites only; no resumption. Connection IDs (RFC 9146) are
+  opt-in through `Config::connection_id` on the client and the test-peer server. Its test-peer
+  server is `dtls_server` (a stateless cookie exchange, flights and retransmission), run against the client over a lossy
+  in-memory network; `dtls_assoc` is the caller-side association table and looks an association up by CID.
 - DTLS 1.3 (RFC 9147): the record layer (`dtls13`) and the handshake engines `dtls13_client` (client) and `dtls13_server` (test peer): the 1-RTT handshake, the stateless cookie exchange through a HelloRetryRequest, flights with `ACK`s and
   selective retransmission, `KeyUpdate`, `NewSessionTicket` delivery, alerts and path-MTU back-off, and, each opt-in, PSKs, resumption from tickets and 0-RTT early data (`dtls13_psk`), client certificates and post-handshake authentication, Connection IDs (RFC 9146) and the return routability check (RFC 9853), the keying material exporter, a caller-side association table and peer address rule (`dtls13_assoc`) and a dual-stack 1.2/1.3 client and server (`dtls_dual`). No third-party DTLS 1.3 peer exists in the dev set (OpenSSL 3.5 has none); the evidence is the crate's own roles under loss, scripted peers with an
   independent key schedule and hostile-datagram sweeps (`docs/notes/dtls13-handshake.md`).
-**Backlog** (the `[open]` rows of `ROADMAP.md`; the 28 open when this was written)
 
-- DTLS 1.3 still open: the DTLS 1.2 Connection ID record format (RFC 9146 sections 4 and 5), the exporter and the peer address rule on the `dtls_dual` wrappers.
-- DTLS 1.2 refinements: Connection ID (RFC 9146).
-- Extensions: raw public keys, `signature_algorithms_cert`, certificate status (`status_request`), `max_fragment_length`.
-- Servers: a combined TLS 1.3 and TLS 1.2 server, TLS 1.2 client authentication (both roles, rows still open), a server that requires `server_name`.
-- Legacy TLS 1.0 and 1.1: 3DES.
+**Backlog** (the `[open]` rows of `ROADMAP.md`, which names each one; `tests/docs_sync.rs` fails when a name in backticks below is in no open row)
+
+- DTLS 1.2: the return routability check of RFC 9853 and the encrypt-then-MAC form of the CID MAC (RFC 9146 section 5.2).
+- Legacy TLS 1.0 and 1.1: 3DES suites (`TLS_RSA_WITH_3DES_EDE_CBC_SHA` and the ECDHE ones).
 - The compiled-code check of the secret operations and the standing timing measurements (D6).
-
-The DTLS 1.2 client and the test-peer server with their lossy-channel loopback are built.
+- Hash-based signatures: XMSS vectors beyond the first leaf and the larger parameter sets, a file-backed `StateStore` for a signer, LMS signing at tree heights 20 and 25.
+- Platform integration, all in the members and none in the core: the operating system's trust anchors (Windows, Linux and other Unix, macOS), a signer over a key the operating system holds (`NCryptSignHash`), a replaceable cryptography provider, a Schannel engine backend.
 
 **Not provided, by design:** X.509 path validation and private-key loading in the core (trust belongs to the caller's
-`Authenticator`; the `pki` feature adds public key pinning only), I/O,
-randomness, a clock, renegotiation, TLS 1.0 and 1.1, DTLS 1.0 and 1.3 (0-RTT early data and externally provisioned PSKs are built and off unless the caller opts in, `docs/notes/psk-early.md`). Interoperability was checked once, by hand, on loopback against OpenSSL 3.5, Python's ssl, Windows Schannel (.NET `SslStream`) and curl (`docs/notes/interop.md`); that harness is not part of the test suite, which still tests against the specifications and against itself.
+`Authenticator`; the `pki` feature adds public key pinning only), I/O, randomness, a clock, renegotiation, compression,
+and DTLS 1.0 (decision D4).
+
+Built but **off unless the caller opts in**: TLS 1.0 and 1.1, 0-RTT early data and externally provisioned PSKs (`docs/notes/psk-early.md`), and the rest of the table under "Off by default" below.
+
+Interoperability was checked once, by hand, on loopback against OpenSSL 3.5, Python's ssl, Windows Schannel (.NET `SslStream`) and curl (`docs/notes/interop.md`); that harness is not part of the test suite, which still tests against the specifications and against itself.
 
 `docs/usage.md` shows how to drive a client, with examples that `cargo test` compiles and runs. `PLAN.md` holds the
 design and the ladder, `docs/layout.md` the module map and the notes list, `docs/integration.md` what `rdpkit` asks of
@@ -113,13 +123,13 @@ SHA-256 fingerprints and pins) and `tlskit::pin` (`SpkiPin`, `SpkiPinAuthenticat
 peer whose leaf public key is pinned and that proves it holds the private key). It takes one more first-party
 dependency, `x509kit`, and stays `no_std`. It validates no path and checks no name, date or revocation.
 
-Two limits of this version. A release with `pki` needs an `x509kit` newer than the 0.1.0 on crates.io (no post-quantum
-key accessors there). And a **git** dependency on this repository builds with the feature off, but not with it on, unless
+Two limits of this version. `pki` needs `x509kit` 0.1.1 or newer, which is what the manifest asks for (0.1.0 has no
+post-quantum key accessors). And a **git** dependency on this repository builds with the feature off, but not with it on, unless
 the consumer patches `x509kit`: `docs/notes/packaging.md`, "The `pki` feature".
 
 ## Compliance and evidence
 
-`docs/compliance/README.md` and its tab-separated matrices (RFC 9846, RFC 5246 and the documents that update it, RFC 6347, RFC 9147) list every normative statement with its status and the test that would fail on a regression; `tests/compliance_sync.rs` keeps them honest. `ROADMAP.md` counts the obligations (289 `[ok]`, 28 `[open]` when this was written; the matrix is right if this number is not). The RFC 8448 example traces pass byte for byte and the published vectors of the primitives (NIST, RFC, Wycheproof) are tests.
+`docs/compliance/README.md` and its tab-separated matrices (RFC 9846, RFC 5246 and the documents that update it, RFC 6347, RFC 9147) list every normative statement with its status and the test that would fail on a regression; `tests/compliance_sync.rs` keeps them honest. `ROADMAP.md` holds the obligations, each `[ok]` or `[open]` (no count is repeated here: it would be stale after the next row). The RFC 8448 example traces pass byte for byte and the published vectors of the primitives (NIST, RFC, Wycheproof) are tests.
 
 **Interoperability evidence, honestly:** there is no third-party peer in the test suite. The crate is tested against the specifications and against its own client and server roles. The one-off hand runs on loopback against OpenSSL 3.5, Python's `ssl`, Windows Schannel (.NET `SslStream`) and curl are recorded in `docs/notes/interop.md`; they show agreement with one other implementation each, are not repeatable from `cargo test`, and are not a conformance certificate. The servers (`tls13_server`, `tls12_server`, `dtls_server`, `tlskit listen`) are test peers, not hardened for the internet. No third-party audit has been done.
 
@@ -154,7 +164,7 @@ Exit codes: 0 ok, 1 handshake or peer failure, 2 usage, 3 trust failure, 4 I/O o
 | Certificate keys and pins (feature `pki`, off by default) | `spki` (a certificate's public key, SHA-256 pins), `pin` (`SpkiPinAuthenticator`) |
 | Support | `ct`, `error`, `wire` |
 | Record layer | `record` |
-| Client front end | `tls` |
+| Front end | `tls` (the client for TLS 1.3 and TLS 1.2, and the combined test-peer server) |
 | Handshake engines | `tls13`, `tls12`, `tls12_msg`, `tls10` (deprecated TLS 1.0 and 1.1 client, opt-in) |
 | Server test peers | `tls13_server`, `tls12_server`, `tls13_server_resume`, `tls12_server_resume`, `dtls_server`, `tls10_server`, `signer` |
 | DTLS 1.2 | `dtls` (client), `dtls_server` (test peer), `dtls_assoc` (association table), `dtls_frag`, `dtls_cookie`, `dtls_timer` |

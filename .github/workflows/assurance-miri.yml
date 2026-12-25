@@ -2,6 +2,11 @@ name: assurance-miri
 # Scheduled, never on push or pull request. Miri interprets the tests about 100 times slower than native
 # code, so only the library unit tests and a fast subset of the integration tests run (see
 # docs/notes/assurance.md for the list and the reason). A Miri diagnostic or a test failure fails the job.
+#
+# Two jobs, so that one job's time limit cannot hide the other's result: the first three scheduled runs were
+# one job that ran the library unit tests first and was cancelled there at 120 minutes each time, so the
+# integration subset never started. `integration` is listed first; `lib` skips the one unit test that cannot
+# finish under an interpreter (`#[cfg_attr(miri, ignore)]` in src/record_tls12.rs).
 on:
   schedule:
     # weekly, Wednesdays 04:29 UTC; also by hand (workflow_dispatch)
@@ -22,7 +27,7 @@ defaults:
   run:
     working-directory: tlskit
 jobs:
-  miri:
+  integration:
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
@@ -48,10 +53,40 @@ jobs:
           components: miri
       - run: rustc +nightly --version
       - run: cargo +nightly miri setup
-      - name: library unit tests
-        run: cargo +nightly miri test --lib --features pki
+      # `--skip` is the test harness's own option (a name filter). The one-million-octet vector of tests/hash.rs
+      # ran for over ten minutes interpreted without finishing; every other run of the suite includes it.
       - name: fast integration tests (small primitives and codecs; no big-number, curve, RSA or handshake tests)
         run: >
           cargo +nightly miri test
           --test ct --test wire --test error --test hkdf --test hmac --test hash --test prf
           --test aes --test aead --test gcm --test chacha
+          --test dtls_frag --test dtls_cookie
+          -- --skip rfc6234_million_a
+  lib:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: tlskit
+      - uses: actions/checkout@v4
+        with:
+          repository: b1tninja-labs/berkit
+          path: berkit
+      - uses: actions/checkout@v4
+        with:
+          repository: b1tninja-labs/pemkit
+          path: pemkit
+      - uses: actions/checkout@v4
+        with:
+          repository: b1tninja-labs/x509kit
+          path: x509kit
+      # The crate forbids unsafe, so Miri is not expected to find a memory error here. It still checks the
+      # tests' own code, core and alloc as used, and arithmetic and indexing in the primitives.
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+      - run: rustc +nightly --version
+      - run: cargo +nightly miri setup
+      - name: library unit tests (all but the one marked `#[cfg_attr(miri, ignore)]`)
+        run: cargo +nightly miri test --lib --features pki

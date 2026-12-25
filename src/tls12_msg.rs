@@ -65,6 +65,8 @@ pub mod extension_type {
     pub const EXTENDED_MASTER_SECRET: u16 = 0x0017;
     /// `renegotiation_info` (RFC 5746 section 3.2).
     pub const RENEGOTIATION_INFO: u16 = 0xff01;
+    /// `connection_id` (RFC 9146 section 3 and section 10.2: value 54, DTLS only).
+    pub const CONNECTION_ID: u16 = 54;
 }
 
 /// The `MaxFragmentLength` values of RFC 6066 section 4: the only plaintext record limits a client may ask for.

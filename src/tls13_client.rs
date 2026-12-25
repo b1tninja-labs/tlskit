@@ -130,12 +130,17 @@ enum Stage {
 }
 
 /// A TLS 1.3 client connection, sans-I/O.
+#[allow(clippy::struct_excessive_bools)] // independent facts, each read separately
 pub struct Client<A: Authenticator> {
     hs: Handshake<A>,
     tx: Tls13Sender,
     rx: Tls13Receiver,
     hb: HandshakeBuffer,
     input: Vec<u8>,
+    /// How much of `input` has been read; the consumed part is dropped once per [`Client::handle_input`].
+    input_at: usize,
+    /// Our `close_notify` has been written: nothing more is (RFC 9846, section 6.1).
+    write_closed: bool,
     output: Vec<u8>,
     /// Lengths of the flights already delimited at the front of `output` (see [`Client::take_flight`]).
     flights: VecDeque<usize>,
@@ -327,7 +332,8 @@ impl<A: Authenticator> Client<A> {
         legacy: LegacyOffer,
     ) -> Result<Self> {
         let legacy_peer = !legacy.cipher_suites.is_empty();
-        let hs = Handshake::new_psk_full(cfg, inputs, extra, auth, resume, psk, legacy)?;
+        let mut hs = Handshake::new_psk_full(cfg, inputs, extra, auth, resume, psk, legacy)?;
+        hs.defer_key_update_answers();
         let mut tx = Tls13Sender::new();
         tx.set_plaintext_version(0x0301);
         let mut rx = Tls13Receiver::new();
@@ -338,6 +344,8 @@ impl<A: Authenticator> Client<A> {
             rx,
             hb: HandshakeBuffer::new(),
             input: Vec::new(),
+            input_at: 0,
+            write_closed: false,
             output: Vec::new(),
             flights: VecDeque::new(),
             events: VecDeque::new(),
@@ -429,10 +437,25 @@ impl<A: Authenticator> Client<A> {
         if !self.is_connected() {
             return Err(Error::Invalid("connection not open"));
         }
+        self.answer_key_update()?;
         self.hs.key_update(request_peer)?;
         self.pump()?;
         self.end_flight();
         Ok(())
+    }
+
+    /// Writes the `KeyUpdate` the server asked for, if one is owed (RFC 9846, section 4.7.3).
+    fn answer_key_update(&mut self) -> Result<()> {
+        self.hs.answer_key_update()?;
+        self.pump()
+    }
+
+    /// As [`Client::answer_key_update`] for the calls that hand out the queued octets and cannot fail.
+    fn flush_key_update_answer(&mut self) {
+        if !self.dead && self.answer_key_update().is_err() {
+            let _ = self.abort(Alert::InternalError);
+        }
+        self.end_flight();
     }
 
     /// Moves the tickets received so far into `store`, stamped with the clock the caller last supplied
@@ -506,7 +529,11 @@ impl<A: Authenticator> Client<A> {
     }
 
     /// The octets to send to the peer since the last call: every flight queued so far, concatenated.
+    ///
+    /// A `KeyUpdate` the server asked for is written here when nothing else has answered it yet: however many
+    /// requests arrived while this side wrote nothing, one answer is queued (RFC 9846, section 4.7.3).
     pub fn take_output(&mut self) -> Vec<u8> {
+        self.flush_key_update_answer();
         self.flights.clear();
         core::mem::take(&mut self.output)
     }
@@ -515,8 +542,12 @@ impl<A: Authenticator> Client<A> {
     ///
     /// A flight is what one call ([`Client::new`], [`Client::handle_input`], [`Client::send_application_data`] or
     /// [`Client::close`]) queued. The client's last handshake flight (the compatibility `ChangeCipherSpec` when
-    /// enabled, then `Finished`) is one buffer. [`Client::take_output`] still returns everything queued.
+    /// enabled, then `Finished`) is one buffer. [`Client::take_output`] still returns everything queued. The answer
+    /// to a server's `KeyUpdate` request is a flight of its own, queued when no other flight is waiting.
     pub fn take_flight(&mut self) -> Option<Vec<u8>> {
+        if self.flights.is_empty() {
+            self.flush_key_update_answer();
+        }
         let n = self.flights.pop_front()?;
         Some(self.output.drain(..n).collect())
     }
@@ -552,6 +583,11 @@ impl<A: Authenticator> Client<A> {
         }
         self.input.extend_from_slice(data);
         let r = self.process();
+        // The consumed octets go once per call: dropping them record by record moves the rest of the buffer for every
+        // record, which many small records in one call make quadratic. Records held back for a pending
+        // authentication verdict stay.
+        self.input.drain(..self.input_at);
+        self.input_at = 0;
         match r {
             Ok(()) | Err(Error::Truncated) => Ok(()),
             Err(Error::Alert(a)) => {
@@ -570,14 +606,14 @@ impl<A: Authenticator> Client<A> {
         loop {
             if self.dead || self.hs.peer_closed() {
                 // Data after a closure alert is ignored (RFC 9846, section 6.1).
-                self.input.clear();
+                self.input_at = self.input.len();
                 return Ok(());
             }
             if self.hs.awaiting_authentication() {
                 // Records wait in `input` until the verdict arrives; nothing more is parsed or sent.
                 return Ok(());
             }
-            let (rec, used) = match self.rx.read(&self.input) {
+            let (rec, used) = match self.rx.read(&self.input[self.input_at..]) {
                 Ok(x) => x,
                 Err(Error::Truncated) => return Ok(()),
                 Err(Error::Alert(a)) => {
@@ -589,7 +625,7 @@ impl<A: Authenticator> Client<A> {
                     return Err(e);
                 }
             };
-            self.input.drain(..used);
+            self.input_at += used;
             let Some(rec) = rec else {
                 continue;
             };
@@ -647,7 +683,15 @@ impl<A: Authenticator> Client<A> {
                     return Err(Error::Alert(Alert::DecodeError));
                 }
             };
+            // The server's Finished is followed by a key change, so it ends its record (RFC 9846, section 5.1). This is
+            // found before the engine reads the message: reading it builds the client's flight, and with a client
+            // certificate that is a signature made with the caller's key.
+            if m.msg_type == crate::tls13_msg::ht::FINISHED && self.hb.require_aligned().is_err() {
+                self.abort(Alert::UnexpectedMessage)?;
+                return Err(Error::Alert(Alert::UnexpectedMessage));
+            }
             let r = self.hs.handle_message(&m.encoded);
+            self.apply_record_size_limit()?;
             self.pump()?;
             if r.is_ok() && self.hs.awaiting_authentication() {
                 self.events.push_back(Event::AuthenticationNeeded);
@@ -684,6 +728,17 @@ impl<A: Authenticator> Client<A> {
         }
     }
 
+    /// Holds the sender to the server's `record_size_limit`, once the server has given one (RFC 8449 section 4): no
+    /// protected record sent to the server may hold more than its limit, which counts the content type octet of the
+    /// TLSInnerPlaintext too (this sender adds no padding). Called before the actions of every message are carried
+    /// out, so a sender that replaced the one for rejected early data is held to it as well.
+    fn apply_record_size_limit(&mut self) -> Result<()> {
+        if let Some(limit) = self.hs.peer_record_size_limit() {
+            self.tx.set_max_fragment(usize::from(limit) - 1)?;
+        }
+        Ok(())
+    }
+
     /// Ends the connection for a reason found here: queues the alert through the engine and writes it.
     fn abort(&mut self, a: Alert) -> Result<()> {
         self.hs.abort(a);
@@ -701,8 +756,10 @@ impl<A: Authenticator> Client<A> {
         while let Some(action) = self.hs.poll() {
             match action {
                 Action::SendHandshake { message, .. } => {
-                    self.tx
-                        .write(ContentType::Handshake, &message, &mut self.output)?;
+                    if !self.write_closed {
+                        self.tx
+                            .write(ContentType::Handshake, &message, &mut self.output)?;
+                    }
                     if self.stage == Stage::Start {
                         self.stage = Stage::HelloSent;
                         // Only the very first record may carry 0x0301; the second ClientHello says 0x0303.
@@ -711,7 +768,9 @@ impl<A: Authenticator> Client<A> {
                     }
                 }
                 Action::SendChangeCipherSpec => {
-                    self.tx.write_compat_change_cipher_spec(&mut self.output);
+                    if !self.write_closed {
+                        self.tx.write_compat_change_cipher_spec(&mut self.output);
+                    }
                 }
                 Action::DiscardEarlyKeys => {
                     // The early data was rejected: what follows is the second ClientHello in plaintext, or records
@@ -734,6 +793,13 @@ impl<A: Authenticator> Client<A> {
                 Action::SetReadKeys { level, keys } => {
                     // Handshake messages may not span a key change (RFC 9846, section 5.1).
                     if self.hb.require_aligned().is_err() {
+                        if level == Level::Application {
+                            // What the server's Finished (or a KeyUpdate) left to be done is not done: no client
+                            // Certificate, CertificateVerify or Finished, no application keys, no HandshakeComplete.
+                            // The alert goes out under the keys in force. (After a ServerHello the one thing still
+                            // queued is the client's handshake key, under which the alert is then sent.)
+                            while self.hs.poll().is_some() {}
+                        }
                         self.hs.abort(Alert::UnexpectedMessage);
                         self.dead = true;
                         continue;
@@ -758,11 +824,17 @@ impl<A: Authenticator> Client<A> {
                 }
                 Action::Alert(a) => {
                     let level = u8::from(!a.is_closure()) + 1;
-                    self.tx
-                        .write(ContentType::Alert, &[level, a.to_u8()], &mut self.output)?;
+                    let written = !self.write_closed;
+                    if written {
+                        self.tx
+                            .write(ContentType::Alert, &[level, a.to_u8()], &mut self.output)?;
+                        self.write_closed = a == Alert::CloseNotify;
+                    }
                     if !a.is_closure() {
                         self.dead = true;
-                        self.events.push_back(Event::AlertSent(a));
+                        if written {
+                            self.events.push_back(Event::AlertSent(a));
+                        }
                     }
                 }
             }
@@ -779,8 +851,11 @@ impl<A: Authenticator> Client<A> {
     /// one record: no padding, no splitting, no coalescing with an earlier write. A longer write is cut into
     /// records of that size, the last one shorter. An empty write queues nothing (RFC 9846 section 5.1 only
     /// permits zero-length application data records). The one exception to "one record" is the `KeyUpdate`
-    /// record sent first when the record layer asks for one (near the key usage limit). Each call is one flight
-    /// for [`Client::take_flight`].
+    /// record sent first when the record layer asks for one (near the key usage limit) or when the server asked
+    /// for one and it has not been written yet. Each call is one flight for [`Client::take_flight`].
+    ///
+    /// When the server answered a `record_size_limit` the client offered (RFC 8449), that limit less the content
+    /// type octet takes the place of 2^14 in the above ([`Handshake::peer_record_size_limit`]).
     ///
     /// # Errors
     ///
@@ -792,6 +867,7 @@ impl<A: Authenticator> Client<A> {
         if data.is_empty() {
             return Ok(());
         }
+        self.answer_key_update()?;
         if self.tx.needs_key_update() {
             self.hs.key_update(false)?;
             self.pump()?;
@@ -891,7 +967,9 @@ impl<A: Authenticator> Client<A> {
 
     /// Ends the connection with a fatal `alert` of the caller's choosing (CredSSP reports `access_denied` and the
     /// certificate alerts this way): the alert record is queued in [`Client::take_output`], [`Event::AlertSent`] is
-    /// raised, the secrets are forgotten and every further call fails.
+    /// raised, the secrets are forgotten and every further call fails. After [`Client::close`] the connection ends the
+    /// same way, but no alert is written and no event is raised: nothing follows a `close_notify` (RFC 9846, section
+    /// 6.1).
     ///
     /// # Errors
     ///
@@ -917,10 +995,12 @@ impl<A: Authenticator> Client<A> {
         self.hs.transport_lost();
         self.dead = true;
         self.input.clear();
+        self.input_at = 0;
         self.events.push_back(Event::TruncatedClose);
     }
 
-    /// Closes the write side with `close_notify`.
+    /// Closes the write side with `close_notify`. Before the handshake has completed this ends the handshake too (see
+    /// [`Handshake::close`]): what the server sends next is not read, and `handle_input` reports `unexpected_message`.
     pub fn close(&mut self) {
         self.hs.close();
         let _ = self.pump();

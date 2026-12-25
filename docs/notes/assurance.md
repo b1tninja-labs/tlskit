@@ -30,14 +30,19 @@ may be the toolchain, not the crate: rerun with an earlier nightly before conclu
 
 `nightly.yml` is the one scheduled workflow that needs no tool beyond the stable toolchain: every night it runs the full key-usage-limit walks of `tests/audit_record.rs` (`TLSKIT_AUDIT_SLOW`) and the soak test of `tests/audit_tls13.rs` (`TLSKIT_SOAK`) from sequence number zero, in release mode. The default `cargo test` runs the same assertions from a sequence number a few records short of the limit, through the hidden `fast_forward_sequence` hooks of the record senders.
 
+Its second job, `sweeps`, runs the three hostile-input sweeps (`tests/fuzz_sweep.rs`, `tests/robustness.rs`, `tests/robustness_servers.rs`) in release mode at full size (`TLSKIT_ROBUSTNESS=full`, `TLSKIT_FUZZ_CASES=100000`) with `TLSKIT_FUZZ_SEED` set to the time of the run. Every other run of `fuzz_sweep` makes the same inputs; this is the one run that makes new ones. The seed is in the log and the job summary, a failing case prints it with the input in hex, and the workflow's `fuzz_seed` input makes the same run again (`fuzz-sweep.md`, "The run seed"). Before this job the full-size sweeps ran once a week (inside `assurance-release.yml`) and no run ever used another seed.
+
 ## What each workflow does
 
 ### `assurance-mutation.yml` (weekly, Sunday)
 
-`cargo mutants --file src/<module>.rs --timeout 300 --no-shuffle -j 2`, one matrix job per module: `cbc` (the TLS 1.2
+`cargo mutants --in-place --file src/<module>.rs --minimum-test-timeout 300 --no-shuffle`, one matrix job per module: `cbc` (the TLS 1.2
 padding), `hkdf` (the TLS labels) and, with `--features pki` (off by default), `spki`, `pin` and `base64` (the pin of a
-certificate's public key). The job sets `TMPDIR` to the workspace so that the copy cargo-mutants builds in sits beside the
-`pemkit`, `x509kit` and `berkit` checkouts that `tlskit-pki` names by relative path. The primitives moved to `cryptokit` on 2026-12-12, which has no mutation
+certificate's public key). The job mutates the checkout in place (`--in-place`): in its default mode cargo-mutants builds in
+a copy and rewrites the copy's root `Cargo.toml` to make `../x509kit` absolute, which reorders the whole manifest and fails the
+manifest checks of `tests/smoke.rs` in the unmutated baseline. `--in-place` excludes `-j`, so one mutant runs at a time, and the
+tests are built at `opt-level` 2 (`CARGO_PROFILE_TEST_OPT_LEVEL`; debug assertions and overflow checks stay on) to keep a run
+of the suite short enough. The primitives moved to `cryptokit` on 2026-12-12, which has no mutation
 workflow yet. Each mutant is a small change to the
 code (an operator flipped, a body replaced); the whole test suite runs against it, and a mutant that the suite does not
 fail is a "survivor". Survivors are listed in the job summary (nothing is uploaded).
@@ -62,8 +67,25 @@ survivor list or a `ROADMAP.md` row already covers them.
 
 ### `assurance-miri.yml` (weekly, Wednesday)
 
-`cargo +nightly miri test --lib` and the integration tests `ct`, `wire`, `error`, `hkdf`, `hmac`, `hash`, `prf`, `aes`,
-`aead`, `gcm`, `chacha`, with `MIRIFLAGS=-Zmiri-strict-provenance`.
+Two jobs, both with `MIRIFLAGS=-Zmiri-strict-provenance`. `integration`: the integration tests `ct`, `wire`, `error`,
+`hkdf`, `hmac`, `hash`, `prf`, `aes`, `aead`, `gcm`, `chacha`, `dtls_frag` and `dtls_cookie`, with the test harness's
+`--skip rfc6234_million_a`. `lib`: `cargo +nightly miri test --lib --features pki`, in which
+`record_tls12::tests::cbc_work_does_not_depend_on_the_padding` is `#[cfg_attr(miri, ignore)]`.
+
+Why two jobs and two exclusions: until 2026-12-25 this was one job that ran the unit tests first, and all three of its
+scheduled runs were cancelled at the 120-minute limit inside that step, so the integration subset never started ("Run
+history" below). One unit test was the cause: the CBC equal-work test takes 22.6 s natively (every other unit test
+takes milliseconds), which is hours interpreted. The million-octet hash vector of `tests/hash.rs` is the same kind of
+test (it ran over ten minutes under Miri here without finishing). Both run in every other job; Miri would add nothing
+to them that the rest of `record_tls12` and `hash` under Miri does not. With separate jobs one limit cannot hide the
+other job's result.
+
+Measured on the development machine with the exclusions in place (2026-12-25, `miri 0.1.0 (fb83c26bd6 2026-12-12)`, a
+loaded Windows host, no diagnostic, every test passing): the unit tests 518 s (44 run, 1 ignored); the integration
+tests 2259 s in all (`aead` 952 s, `hash` 548 s, `dtls_frag` 361 s, `chacha` 89 s, `gcm` 77 s, `aes` 72 s,
+`dtls_cookie` 70 s, `hkdf` 49 s, `hmac` 20 s, `prf` 18 s, `error` 2 s, `ct` and `wire` under a second). That is Miri
+on Windows; the job runs on Linux and has not run in this shape yet, so the limits (120 and 90 minutes) are a guess
+with a factor of three in hand.
 
 Why this subset: Miri interprets the program about two orders of magnitude slower than native code. The chosen tests
 are the small-primitive and codec tests, which run in seconds natively, read no file at run time (Miri's isolation
@@ -80,12 +102,24 @@ strict provenance forbids). A failure here is a failure of the job: it means a d
 
 ### `assurance-release.yml` (weekly, Friday)
 
-Job `release-tests`: `cargo test --release`, then the same with `RUSTFLAGS="-C overflow-checks=on"`. The first runs the
-tests that are skipped or too slow in debug (including the X25519 million-iteration vector that `ci.yml` also runs) and
-checks the optimised build behaves like the debug one; the second keeps arithmetic overflow detection in an optimised
-build. Both fail the job when a test fails. Cost: on the development machine the plain release run took roughly
-ten minutes and the overflow-checked run over an hour (the million-iteration X25519 vector is the slow part), so the
-job limit is 240 minutes; if it is still hit, split the second run into its own job or skip that one vector there.
+Job `release-tests`: `cargo test --release --workspace`, then `cargo test --release -p tlskit`. Job
+`release-overflow-checks`: the same two commands with `RUSTFLAGS="-C overflow-checks=on"`. The first job runs the
+tests that are sized down in debug (the full sweeps of `robustness` and `fuzz_sweep`) and checks the optimised build
+behaves like the debug one; the second keeps arithmetic overflow detection in an optimised build. Either fails when a
+test fails.
+
+Both feature states and every member: until 2026-12-25 both runs were `cargo test --release --features pki` at the
+root, which is the core package only, so the members were never tested in release: `tlskit-io` (the only `unsafe` in
+the workspace), and the hostile-input tests of `tlskit-pki` and `tlskit-cli`. `--workspace` turns `pki` on in the core
+(`tlskit-pki` asks for it), so `-p tlskit` follows for the feature-off state. Cost: the three core-only runs on GitHub
+took about seven minutes per command ("Run history"); the members' release tests took about six minutes here, build included. Each
+job's limit is 120 minutes.
+
+One thing to expect: `tlskit-io/tests/audit.rs` has two tests with a 600 ms wall-clock deadline over a real socket
+(`handshake_step_reads_each_event_as_documented`, `recv_step_reads_each_event_as_documented`). On the loaded
+development machine they failed with `Err(Timeout)` in seven runs of fourteen, in debug and in release alike, so it is
+load and not optimisation; `ci.yml` already runs them in debug on every change. If they fail in this workflow, rerun
+before reading it as a release-only finding.
 
 Job `timing`: builds `tests/timing.rs` (a compile error fails the job), runs its three ignored tests with
 `--ignored --nocapture --test-threads=1`, and writes the ratio lines to the
@@ -109,9 +143,12 @@ a CI runner is a shared virtual machine whose clock and neighbours change from r
 PowerShell, from the crate directory. Tools install once.
 
     # mutation (installs cargo-mutants; one module, takes a long time)
+    # --in-place edits the source file and puts it back (on Windows with LF line endings); check `git status` afterwards
     cargo install --locked cargo-mutants --version 27.1.0
-    cargo mutants --file src/ct.rs --timeout 300 --no-shuffle -j 2
+    $env:CARGO_PROFILE_TEST_OPT_LEVEL = "2"
+    cargo mutants --in-place --file src/cbc.rs --minimum-test-timeout 300 --no-shuffle
     Get-Content mutants.out\missed.txt
+    Remove-Item Env:CARGO_PROFILE_TEST_OPT_LEVEL
 
     # coverage
     rustup component add llvm-tools-preview
@@ -124,15 +161,24 @@ PowerShell, from the crate directory. Tools install once.
     rustup toolchain install nightly --component miri
     $env:MIRIFLAGS = "-Zmiri-strict-provenance"
     cargo +nightly miri setup
-    cargo +nightly miri test --lib
-    cargo +nightly miri test --test ct --test wire --test error --test hkdf --test hmac --test hash --test prf --test aes --test aead --test gcm --test chacha
+    cargo +nightly miri test --lib --features pki
+    cargo +nightly miri test --test ct --test wire --test error --test hkdf --test hmac --test hash --test prf --test aes --test aead --test gcm --test chacha --test dtls_frag --test dtls_cookie -- --skip rfc6234_million_a
     Remove-Item Env:MIRIFLAGS
 
     # release and overflow checks
-    cargo test --release
+    cargo test --release --workspace
+    cargo test --release -p tlskit
     $env:RUSTFLAGS = "-C overflow-checks=on"
-    cargo test --release
+    cargo test --release --workspace
+    cargo test --release -p tlskit
     Remove-Item Env:RUSTFLAGS
+
+    # the nightly sweeps (any u64 as the seed; a failure prints the one that replays it)
+    $env:TLSKIT_FUZZ_SEED = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    $env:TLSKIT_FUZZ_CASES = "100000"
+    $env:TLSKIT_ROBUSTNESS = "full"
+    cargo test --release --test fuzz_sweep --test robustness --test robustness_servers
+    Remove-Item Env:TLSKIT_FUZZ_SEED, Env:TLSKIT_FUZZ_CASES, Env:TLSKIT_ROBUSTNESS
 
     # timing smoke tests (quiet machine, nothing else running)
     cargo test --release --test timing -- --ignored --nocapture --test-threads=1
@@ -157,8 +203,31 @@ the others outside the repository (`target` is also ignored, so `--output-path t
   they are too slow to interpret. Release builds with overflow checks cover that arithmetic natively.
 - All results are for `x86_64` Linux on a GitHub-hosted runner. Nothing here exercises another target, and no
   third-party peer exists in the dev set (`AGENTS.md` invariant 10).
-- Not verified when this was written: none of the four workflows has run on GitHub, and `cargo-mutants`,
-  `cargo-llvm-cov` and Miri were not installed on the machine used to write them, so their command lines and the
-  parsing of their output files (`mutants.out/missed.txt`, the llvm-cov JSON layout) are from the tools' documented
-  behaviour and have not been exercised here. The first scheduled or manual run is the test; expect to correct the
-  summary steps. The release commands and the timing test were run locally.
+- When the workflows were written none of them had run on GitHub, and `cargo-mutants`, `cargo-llvm-cov` and Miri were
+  not installed on the machine used to write them. They have run since, and two of the four did not work: see "Run
+  history". A workflow file that has not run in its current shape is unverified, however carefully it was read.
+- The sweeps explore with a rotating seed since 2026-12-25, but they keep no corpus of inputs that failed before and
+  their mutations are octet-level, so a mutation inside a nested extension usually breaks an outer length and stops at
+  the outer parser. Both are open work, not covered by any workflow here.
+
+## Run history
+
+What `gh run list --workflow <file>` showed on 2026-12-25, before the changes of that day. A workflow that is green
+here was green in the shape it had then.
+
+| Workflow | Runs | Result |
+|---|---|---|
+| `assurance-miri.yml` | 3 scheduled: 2026-12-09, 2026-12-16, 2026-12-23 | All three `cancelled` at the 120-minute limit in the step `library unit tests`; the integration step was skipped each time. Miri has completed no run of this crate on GitHub. |
+| `assurance-release.yml` | 3 scheduled: 2026-12-11, 2026-12-18, 2026-12-25 | All `success`, 14 to 17 minutes. On 2026-12-25 `cargo test --release` took 6 min 47 s and the overflow-checked run 6 min 58 s. Core package only. |
+| `assurance-coverage.yml` | 3 scheduled: 2026-12-07, 2026-12-14, 2026-12-21 | All `success`, 22 to 30 minutes. |
+| `assurance-mutation.yml` | 3 scheduled (2026-12-06, 2026-12-13, 2026-12-20) and 1 by hand (2026-12-22) | All four `failure`; no mutant has been tested. Its repair (`--in-place`, above) was merged on 2026-12-25 and has not run on GitHub. |
+| `nightly.yml` | 20 scheduled, every night from 2026-12-06 to 2026-12-25 | All `success`, 3 to 13 minutes (the job `full-walks`; `sweeps` did not exist). |
+
+Changed on 2026-12-25 and not yet run on GitHub in the new shape: `assurance-miri.yml` (two jobs, two exclusions),
+`assurance-release.yml` (two jobs, `--workspace` and `-p tlskit`), `nightly.yml` (the job `sweeps`). What was run
+locally instead: the Miri commands of both jobs (figures above; on Windows, where the job is Linux); the three sweeps
+in release with `TLSKIT_ROBUSTNESS=full` and a time-of-run seed (`fuzz-sweep.md`); the members' tests in release (green
+but for the two deadline tests named above). What only a run on GitHub can show: that the workflow files parse and the
+`fuzz_seed` input reaches the step; that the nightly toolchain of the day builds the crate under Miri on Linux; the
+durations on a hosted runner against the limits; and whether the members pass in release and with overflow checks
+there. Dispatch each of the three by hand once and add the result to this table.
