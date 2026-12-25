@@ -685,12 +685,12 @@ fn tls12_a_session_without_the_extended_main_secret_is_never_resumed_when_it_is_
     r.unwrap();
     assert!(c.resumed());
     assert_eq!(c.extended_main_secret(), Some(false));
-    let (c, _) = attempt(ExtendedMainSecret::Required, 3);
-    assert!(
-        !c.is_established() || c.extended_main_secret() == Some(true),
-        "established without the extended main secret although it is required (resumed: {})",
-        c.resumed()
-    );
+    // Required: the stored session is not offered at all, so the connection is an ordinary full handshake that
+    // negotiates the extension, rather than one the resumed ServerHello would make fail on every attempt.
+    let (c, r) = attempt(ExtendedMainSecret::Required, 3);
+    r.unwrap();
+    assert!(c.is_established() && !c.resumed());
+    assert_eq!(c.extended_main_secret(), Some(true));
 }
 
 // ---------------------------------------------------------------------------------------------------- fallback

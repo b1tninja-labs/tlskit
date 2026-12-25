@@ -636,3 +636,6 @@ CertificateRequest). `docs/notes/tls13-optional-extensions.md`.
 - `rfc_read`: RFC 5246 §7.4.7.1 (the PreMasterSecret and the note on the encoding). The bound on the redraw of a zero
   padding octet (eight tries) comes from no document; the nonzero padding rule itself is RFC 8017 §7.2.1, cited above and
   not read again here.
+- `rfc_read`: RFC 5246 §7.2.2¶1 (2026-12-25, review of the package): a connection terminated with a fatal alert MUST NOT
+  be resumed, and the session identifiers of a failed connection are forgotten. Applied to a session refused at the
+  resumed ServerHello (`tls12_resume::a_session_refused_at_the_resumed_server_hello_is_removed`).

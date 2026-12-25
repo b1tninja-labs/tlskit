@@ -197,9 +197,11 @@ source restored). Sources are in `docs/sources.md` under the same heading.
 | `HandshakeBuffer` read offset | a drain per message; the limit counted against the whole buffer; the offset not reset by `push` | `record::handshake_buffer_counts_only_unread_octets_and_takes_messages_in_linear_work` (the third also `record::handshake_buffer_reassembly`) |
 
 Limits. The three linear-work tests compare wall-clock times (one call against many, a factor of five and half a second of
-slack, as `server_hardening12` does); they show the quadratic term is gone, not a bound. `tls::Client` still *offers* a
-session without the extension under `ExtendedMainSecret::Required` plus `Policy12::allow_legacy_without_ems` (the filter of
-`src/tls.rs` was outside this package): such a connection now fails with `handshake_failure` instead of resuming, where an
-ordinary full handshake would have served. Handshake and alert records that arrive after our `close_notify` are handled as
+slack, as `server_hardening12` does); they show the quadratic term is gone, not a bound. `tls::Client` no longer offers a
+session without the extension under `ExtendedMainSecret::Required` plus `Policy12::allow_legacy_without_ems` (review of this
+package: `plan_tls12` in `src/tls.rs` filters it as `tls12_resume::start` does, so the connection is an ordinary full
+handshake with the extension; `facade_resume::tls12_a_session_without_the_extended_main_secret_is_never_resumed_when_it_is_required`),
+and a session refused at the resumed ServerHello is removed from the store like one that fails later
+(`tls12_resume::a_session_refused_at_the_resumed_server_hello_is_removed`). Handshake and alert records that arrive after our `close_notify` are handled as
 before; only application data is dropped. `loopback::tls12_resumption_and_the_extended_main_secret` relied on the old
 precedence and now sets `require_extended_master_secret: false` on its client.

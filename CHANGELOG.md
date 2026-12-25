@@ -41,8 +41,10 @@ These are defects of 0.1.0, fixed here.
   `internal_error`.
 * `tls12::Config::require_extended_master_secret` was not applied to a resumed handshake: with
   `Policy12::allow_legacy_without_ems` and a stored session made without the extension, a client that required the
-  extension resumed without it. Such a session is no longer offered by `tls12::Handshake` and `tls12::Client`, and a
-  resumed `ServerHello` without the extension is refused (`handshake_failure`) on every path, `tls::Client` included.
+  extension resumed without it. Such a session is no longer offered by `tls12::Handshake`, `tls12::Client` and
+  `tls::Client` (the connection is an ordinary full handshake with the extension), and a resumed `ServerHello` without
+  the extension is refused (`handshake_failure`). A session refused at the resumed `ServerHello` is now removed from
+  the store, as one whose connection failed later already was.
   **Behaviour change:** a caller who wants legacy resumption has to set `require_extended_master_secret: false`
   (`ExtendedMainSecret::OfferedAndTolerated` on the facade) as well as the policy.
 * The TLS 1.2 and TLS 1.0/1.1 clients moved the whole input buffer once per record, and `record::HandshakeBuffer` moved the

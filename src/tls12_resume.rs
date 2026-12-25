@@ -394,6 +394,9 @@ impl Handshake {
             return fail(Alert::InternalError, "no offered session");
         };
         let policy = r.policy;
+        // From here the server has answered for this session: if the connection now fails, at this ServerHello or
+        // later, the stored session goes with it (`forget_resume`), so the next connection does not offer it again.
+        r.used_key = Some((session.server_name.clone(), session.session_id.clone()));
         // The resumed ServerHello must repeat the session's suite, which this connection offered.
         let suite = sh.cipher_suite;
         let Some(params) = suite
@@ -458,7 +461,6 @@ impl Handshake {
             return fail(Alert::InternalError, "no resumption state");
         };
         r.pending_write = Some(client_keys);
-        r.used_key = Some((session.server_name.clone(), session.session_id.clone()));
         r.resumed = Some(session);
         r.resumed_seen = true;
         self.state = HsState::WaitChangeCipherSpec;

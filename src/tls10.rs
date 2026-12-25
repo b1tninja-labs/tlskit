@@ -1157,7 +1157,9 @@ impl<A: Authenticator> Client<A> {
 
     /// Closes: queues a `close_notify` and forgets the keys; the server's `close_notify` then yields [`Event::Closed`].
     /// Application data the server sent before it read ours may still arrive: it is read, checked and dropped without
-    /// an event (RFC 2246 and RFC 4346 section 7.2.1), and nothing more is written.
+    /// an event and without an alert (RFC 2246 and RFC 4346 section 7.2.1). Only application data is dropped: any other
+    /// record is handled as before the close and may still end the connection with an error and a fatal alert written
+    /// after our `close_notify`, as a record that fails its check does.
     ///
     /// # Errors
     ///
