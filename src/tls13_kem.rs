@@ -11,6 +11,7 @@
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+use core::cell::{Cell, OnceCell};
 
 use crate::error::{Alert, Error, Result};
 use crate::mlkem::{self, DecapsulationKey, EncapsulationKey, ParameterSet};
@@ -234,37 +235,64 @@ const fn illegal() -> Error {
     Error::Alert(Alert::IllegalParameter)
 }
 
-/// The client half: the decapsulation key (wiped when dropped) and, for a hybrid, the traditional private key.
+/// The client half: the ML-KEM seed until the key pair is first needed, then the decapsulation key (each wiped when
+/// dropped), and, for a hybrid, the traditional private key.
+///
+/// The key pair is generated on first use, in [`KemClient::public`] or [`KemClient::agree`], and at most once: a client
+/// configured with several ML-KEM groups sends a share for some of them only, and the others are needed only if a
+/// `HelloRetryRequest` selects them. No randomness is drawn later: the seed is the caller's, taken at construction. The
+/// cells make this type `Send` and not `Sync`, as the engines that hold it already are.
 pub(crate) struct KemClient {
     group: KemGroup,
-    dk: DecapsulationKey,
-    ek: Vec<u8>,
+    /// `d` then `z` (FIPS 203 Algorithm 16); all zero once the key pair exists.
+    seed: Cell<[u8; SEED_LEN]>,
+    /// The encapsulation key and the decapsulation key, once generated.
+    pair: OnceCell<(Vec<u8>, DecapsulationKey)>,
     classical: Option<Box<Ephemeral>>,
 }
 
 impl KemClient {
-    /// Builds the key pair from [`KemGroup::secret_len`] octets.
+    /// Takes the secret of the group, [`KemGroup::secret_len`] octets. Only the traditional key of a hybrid is built
+    /// here; the ML-KEM seed is stored.
     pub(crate) fn new(group: KemGroup, secret: &[u8]) -> Result<Self> {
         if secret.len() != group.secret_len() {
             return Err(Error::Invalid("ML-KEM group secret length"));
         }
         let c = group.classical_secret_len();
         let classical = classical_key(group, &secret[..c])?;
-        let d: [u8; 32] = secret[c..c + 32].try_into().map_err(|_| illegal())?;
-        let z: [u8; 32] = secret[c + 32..].try_into().map_err(|_| illegal())?;
-        let (ek, dk) = mlkem::generate_from_seed(group.params(), &d, &z);
-        Ok(Self {
+        let mut seed = [0u8; SEED_LEN];
+        seed.copy_from_slice(&secret[c..]);
+        let this = Self {
             group,
-            dk,
-            ek: ek.as_bytes().to_vec(),
+            seed: Cell::new(seed),
+            pair: OnceCell::new(),
             classical,
+        };
+        ct::zeroize(&mut seed);
+        Ok(this)
+    }
+
+    /// The key pair, generated from the seed the first time. The seed and the copies of `d` and `z` are wiped.
+    fn pair(&self) -> &(Vec<u8>, DecapsulationKey) {
+        self.pair.get_or_init(|| {
+            let mut seed = self.seed.replace([0u8; SEED_LEN]);
+            let mut d = [0u8; 32];
+            let mut z = [0u8; 32];
+            d.copy_from_slice(&seed[..32]);
+            z.copy_from_slice(&seed[32..]);
+            ct::zeroize(&mut seed);
+            count_key_generation();
+            let (ek, dk) = mlkem::generate_from_seed(self.group.params(), &d, &z);
+            ct::zeroize(&mut d);
+            ct::zeroize(&mut z);
+            (ek.as_bytes().to_vec(), dk)
         })
     }
 
     /// The client's `key_exchange`.
     pub(crate) fn public(&self) -> Vec<u8> {
         let c = self.classical.as_ref().map(|e| e.public());
-        self.group.join(c.as_deref(), &self.ek)
+        self.group.join(c.as_deref(), &self.pair().0)
     }
 
     /// The shared secret from the server's `key_exchange`. A share of the wrong length, and an invalid traditional
@@ -275,13 +303,20 @@ impl KemClient {
             .group
             .split(share, self.group.params().ciphertext_len())
             .ok_or_else(illegal)?;
-        let ss =
-            mlkem::decapsulate(&self.dk, kem).map_err(|_| Error::Alert(Alert::InternalError))?;
+        let ss = mlkem::decapsulate(&self.pair().1, kem)
+            .map_err(|_| Error::Alert(Alert::InternalError))?;
         let cs = match (&self.classical, cl) {
             (Some(k), Some(peer)) => Some(k.agree(peer)?),
             _ => None,
         };
         Ok(combine(self.group, cs.as_ref(), ss.as_bytes()))
+    }
+}
+
+impl Drop for KemClient {
+    fn drop(&mut self) {
+        // The decapsulation key wipes itself (`mlkem::DecapsulationKey`).
+        ct::zeroize(self.seed.get_mut());
     }
 }
 
@@ -346,4 +381,226 @@ fn combine(group: KemGroup, classical: Option<&Secret>, kem: &[u8]) -> Secret {
     let s = Secret::from_slice(&v);
     ct::zeroize(&mut v);
     s
+}
+
+/// Counts a key generation of a client half, in the unit tests only (`tests::KEY_GENERATIONS`).
+#[cfg(not(test))]
+const fn count_key_generation() {}
+
+#[cfg(test)]
+use tests::count_key_generation;
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use alloc::vec;
+    use alloc::vec::Vec;
+    use core::cell::Cell;
+
+    use super::{KemClient, KemGroup, KemServer, SEED_LEN};
+    use crate::auth::{Authenticator, ServerAuth, Verdict};
+    use crate::p256;
+    use crate::signer::EcdsaSigner;
+    use crate::tls13::{
+        CipherSuite, Client, ClientInputs, Config, ExtraSecrets, NamedGroup, Server, ServerConfig,
+        ServerInputs,
+    };
+
+    std::thread_local! {
+        /// ML-KEM key generations done by client halves on this thread (each test runs on its own thread).
+        static KEY_GENERATIONS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn count_key_generation() {
+        KEY_GENERATIONS.with(|c| c.set(c.get() + 1));
+    }
+
+    fn key_generations() -> usize {
+        KEY_GENERATIONS.with(Cell::get)
+    }
+
+    const GROUPS: [KemGroup; 6] = [
+        KemGroup::MlKem512,
+        KemGroup::MlKem768,
+        KemGroup::MlKem1024,
+        KemGroup::X25519MlKem768,
+        KemGroup::SecP256r1MlKem768,
+        KemGroup::SecP384r1MlKem1024,
+    ];
+
+    const X25519: u16 = 0x001d;
+    const MLKEM768: u16 = 0x0201;
+    const MLKEM1024: u16 = 0x0202;
+    const X25519_MLKEM768: u16 = 0x11EC;
+
+    fn secret(group: KemGroup, seed: u8) -> Vec<u8> {
+        (0u8..)
+            .take(group.secret_len())
+            .map(|i| seed.wrapping_add(1).wrapping_mul(7).wrapping_add(i) | 1)
+            .collect()
+    }
+
+    #[test]
+    fn a_client_half_generates_its_key_pair_on_first_use_and_only_once() {
+        for group in GROUPS {
+            let before = key_generations();
+            let s = secret(group, 3);
+            let client = KemClient::new(group, &s).unwrap();
+            assert_eq!(key_generations(), before, "{group:?}: none at construction");
+            assert_eq!(
+                client.seed.get()[..],
+                s[group.classical_secret_len()..],
+                "{group:?}: the seed is kept until it is needed"
+            );
+            assert!(client.pair.get().is_none(), "{group:?}");
+
+            let share = client.public();
+            assert_eq!(key_generations(), before + 1, "{group:?}: on first use");
+            assert_eq!(
+                client.seed.get(),
+                [0u8; SEED_LEN],
+                "{group:?}: the seed is wiped once the key pair exists"
+            );
+            assert_eq!(client.public(), share, "{group:?}: the same share again");
+
+            let server = KemServer::new(group, &secret(group, 9)).unwrap();
+            let (answer, theirs) = server.respond(&share).unwrap();
+            let ours = client.agree(&answer).unwrap();
+            assert!(ours == theirs, "{group:?}: both sides agree");
+            assert_eq!(key_generations(), before + 1, "{group:?}: only once");
+        }
+    }
+
+    #[test]
+    fn a_client_half_that_agrees_first_gives_the_same_secret() {
+        // `agree` before `public` is not an order the engines use; it must still generate, once, and agree.
+        for group in GROUPS {
+            let s = secret(group, 5);
+            let share = KemClient::new(group, &s).unwrap().public();
+            let (answer, theirs) = KemServer::new(group, &secret(group, 11))
+                .unwrap()
+                .respond(&share)
+                .unwrap();
+            let before = key_generations();
+            let client = KemClient::new(group, &s).unwrap();
+            assert!(client.agree(&answer).unwrap() == theirs, "{group:?}");
+            assert_eq!(client.public(), share, "{group:?}");
+            assert_eq!(key_generations(), before + 1, "{group:?}");
+        }
+    }
+
+    struct AcceptAll;
+
+    impl Authenticator for AcceptAll {
+        fn authenticate_server(&mut self, _: &ServerAuth<'_>) -> Verdict {
+            Verdict::Accept
+        }
+    }
+
+    fn extra(groups: &[u16], seed: u8) -> ExtraSecrets {
+        let mut e = ExtraSecrets::default();
+        for &g in groups {
+            if let Some(kg) = KemGroup::from_code_point(g) {
+                e.kem_secrets.push((g, secret(kg, seed)));
+            }
+        }
+        e
+    }
+
+    fn client(groups: &[u16], shares: &[u16]) -> Client<AcceptAll> {
+        let cfg = Config {
+            cipher_suites: vec![CipherSuite::AES_128_GCM_SHA256],
+            supported_groups: groups.to_vec(),
+            key_share_groups: shares.iter().copied().map(NamedGroup).collect(),
+            signature_algorithms: vec![0x0403],
+            ..Config::default()
+        };
+        let inputs = ClientInputs {
+            random: [0x31; 32],
+            legacy_session_id: Vec::new(),
+            x25519_secret: Some([0x32; 32]),
+            p256_secret: None,
+            p384_secret: None,
+        };
+        Client::new_with_groups(cfg, inputs, extra(groups, 0x33), AcceptAll).unwrap()
+    }
+
+    fn server(groups: &[u16]) -> Server<EcdsaSigner> {
+        let cfg = ServerConfig {
+            cipher_suites: vec![CipherSuite::AES_128_GCM_SHA256],
+            groups: groups.iter().copied().map(NamedGroup).collect(),
+            certificate_chain: vec![vec![0x30, 0x03, 0x02, 0x01, 0x05]],
+            ..ServerConfig::default()
+        };
+        let inputs = ServerInputs {
+            random: [0x41; 32],
+            x25519_secret: Some([0x42; 32]),
+            p256_secret: None,
+            p384_secret: None,
+        };
+        let key = p256::SecretKey::from_random_octets(&[0x43; 32]).unwrap();
+        Server::new_with_groups(cfg, inputs, extra(groups, 0x44), EcdsaSigner::p256(key)).unwrap()
+    }
+
+    /// Runs the handshake to the end and says whether the server sent a `HelloRetryRequest`.
+    fn connect(c: &mut Client<AcceptAll>, s: &mut Server<EcdsaSigner>) -> bool {
+        for _ in 0..16 {
+            let a = c.take_output();
+            let b = s.take_output();
+            if a.is_empty() && b.is_empty() {
+                break;
+            }
+            if !a.is_empty() {
+                s.handle_input(&a).unwrap();
+            }
+            if !b.is_empty() {
+                c.handle_input(&b).unwrap();
+            }
+        }
+        assert!(c.is_connected() && s.is_connected());
+        s.handshake().retry_sent()
+    }
+
+    /// The row `tls13_kem lazy key generation` of `ROADMAP.md`: a group whose share is not sent costs no key
+    /// generation, on the direct path and after a `HelloRetryRequest` that selects another group.
+    #[test]
+    fn a_handshake_generates_ml_kem_key_pairs_only_for_the_shares_it_sends() {
+        let offered = [X25519, MLKEM768, X25519_MLKEM768, MLKEM1024];
+
+        // Direct: the one share is X25519, the server takes it. No ML-KEM key pair is ever made.
+        let before = key_generations();
+        let mut c = client(&offered, &[X25519]);
+        let mut s = server(&[X25519]);
+        assert!(!connect(&mut c, &mut s));
+        assert_eq!(c.named_group(), Some(NamedGroup(X25519)));
+        assert_eq!(key_generations(), before, "direct, no ML-KEM share sent");
+
+        // Direct: the one share is an ML-KEM group. One key pair, however often the ClientHello is encoded.
+        let before = key_generations();
+        let mut c = client(&offered, &[X25519_MLKEM768]);
+        let mut s = server(&[X25519_MLKEM768]);
+        assert!(!connect(&mut c, &mut s));
+        assert_eq!(c.named_group(), Some(NamedGroup(X25519_MLKEM768)));
+        assert_eq!(key_generations(), before + 1, "direct, one ML-KEM share");
+
+        // HelloRetryRequest to an ML-KEM group: exactly the selected group's key pair, made when it is asked for.
+        let before = key_generations();
+        let mut c = client(&offered, &[X25519]);
+        let mut s = server(&[MLKEM1024]);
+        let first = c.take_output();
+        assert_eq!(key_generations(), before, "none for the first ClientHello");
+        s.handle_input(&first).unwrap();
+        assert!(connect(&mut c, &mut s), "a HelloRetryRequest was sent");
+        assert_eq!(c.named_group(), Some(NamedGroup(MLKEM1024)));
+        assert_eq!(key_generations(), before + 1, "after the retry");
+
+        // HelloRetryRequest away from an ML-KEM group: the first share's key pair and no other.
+        let before = key_generations();
+        let mut c = client(&offered, &[MLKEM768]);
+        let mut s = server(&[X25519]);
+        assert!(connect(&mut c, &mut s));
+        assert_eq!(c.named_group(), Some(NamedGroup(X25519)));
+        assert_eq!(key_generations(), before + 1, "the share that was sent");
+    }
 }

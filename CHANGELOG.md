@@ -32,6 +32,10 @@ These are defects of 0.1.0, fixed here.
 * The DTLS 1.2 server took an unprotected fatal alert after the handshake, during the hold after its last flight, and
   ended the association: anyone who could send from the client's address could close it. Unprotected alerts are now
   dropped once the peer's Finished has verified.
+* `tls13::Secret` had a derived `==` that stopped at the first octet that differed. It now compares through `ct::eq`
+  (the trait impls are the same: `PartialEq` and `Eq`). No engine used the derived comparison.
+* The client half of an ML-KEM group left copies of its seed (`d`, `z`) on the stack. They are wiped, and the stored
+  seed is wiped when the key pair is made and when the half is dropped.
 
 ### Breaking changes
 
@@ -113,3 +117,6 @@ Also: the trait `tlskit_cli::connect::View` has a new required method, `external
   `NameSelector` through `ServerCredential::issuers`; and `supported_groups` in a TLS 1.3 server's EncryptedExtensions
   (`ServerExtension::SupportedGroups`, off by default) with `server_supported_groups` on the clients. Both are opt-in, so
   existing configurations send the same octets.
+* A TLS 1.3 client generates an ML-KEM key pair when the group's share is first needed, not for every configured ML-KEM
+  group at construction: a group whose share is not sent costs nothing unless a HelloRetryRequest selects it. The
+  secrets the caller supplies and the octets on the wire are unchanged.

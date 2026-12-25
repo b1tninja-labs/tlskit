@@ -617,3 +617,11 @@ paragraph 6, no duplicate entry and a recipient MAY abort with `illegal_paramete
 on it before the handshake completes, and a server that prefers another group than the key shares' SHOULD send it with every group it supports). Not read
 again: 4.3 table 1 (the earlier steps' reading stands: `supported_groups` is allowed in EncryptedExtensions and `certificate_authorities` in ClientHello and
 CertificateRequest). `docs/notes/tls13-optional-extensions.md`.
+
+## Secret-type hygiene: `tls13::Secret` equality and lazy ML-KEM key generation (branch `audit-w1-i`, 2026-12-25)
+
+FIPS 203 (the record above) section 3.3, read with `nist_read fips203§3.3` (`cite:` NIST FIPS 203 §3.3): "Destruction of intermediate values" (intermediate data is destroyed as soon as it is no longer needed; only the designated output stays in memory) and its exception 1 (the seed `(d, z)` may be stored for later expansion with `ML-KEM.KeyGen_internal` and is treated with the safeguards of a decapsulation key); section 7.1 (`cite:` NIST FIPS 203 §7.1) says the same of the seed above Algorithm 19. Used for `tls13_kem::KemClient`: the stored seed, its wipe on use and on drop, and the wipes of the copies of `d` and `z`. SP 800-227, which both passages point to, was not read.
+
+RFC 9846 (`rfc_info`: Proposed Standard, current) section 4.3.8, read with `rfc_read RFC9846§4.3.8`: ¶8 (each KeyShareEntry corresponds to a group of `supported_groups`, in the same order; the shares MAY be a non-contiguous subset and MAY omit the most preferred groups), ¶10 (the `key_exchange` values are generated independently; no two entries for one group), ¶11 (a key share is not reused across connections) and ¶15 (after a HelloRetryRequest the new ClientHello's `key_share` holds only a new KeyShareEntry for the selected group). Used for the claim that a client needs a key pair only for the groups whose share it sends and for the group a HelloRetryRequest selects. Nothing on the wire changes.
+
+The `ct::eq` comparison of `tls13::Secret` rests on `AGENTS.md` invariant 7 and `ROADMAP.md` D6, not on a specification passage.
