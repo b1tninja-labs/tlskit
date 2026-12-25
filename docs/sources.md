@@ -627,7 +627,11 @@ makes data that was in flight an error, so `tls12_server::Server` drops applicat
 (`tls12_server::data_in_flight_when_the_server_closes_is_dropped`). RFC 5077 §3.3 (L413-486, OBSOLETE by status, the only text of TLS 1.2 tickets; ¶2: a server
 MAY renew a ticket in an abbreviated handshake; ¶3: `ticket_lifetime_hint` is a hint and a server MAY treat a ticket as valid for a shorter or longer time).
 No rule on the age of a renewed ticket was found: that a renewed ticket keeps the creation time of its session is this crate's rule
-(`loopback::tls12_a_renewed_ticket_keeps_the_age_of_the_session`).
+(`loopback::tls12_a_renewed_ticket_keeps_the_age_of_the_session`). Review of the package, same day, both sections read again through `rfc_read`: §7.2.1¶3
+says "data" without naming a content type, and no text there asks for an alert to a handshake message that crosses a `close_notify`, so a handshake record
+is dropped while closing as well (crate's choice, same test); RFC 5077 §3.3¶3 has the hint relative to when the ticket is received, so the hint of a renewed
+ticket is cut to what is left of the session's age limit (crate's choice; the RFC lets the server's validity differ from the hint;
+`loopback::tls12_a_renewed_ticket_hints_at_what_is_left_of_the_session`).
 
 RFC 9155 (same package, in its own commit; owner question Q9), through `rfc_read`, each section one paragraph: §2¶1 (L100-104: clients MUST include
 `signature_algorithms` and MUST NOT list MD5 or SHA-1 in it), §3¶1 (L105-109: servers SHOULD NOT list them in a CertificateRequest), §4¶1 (L110-116: servers

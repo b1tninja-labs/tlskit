@@ -2087,8 +2087,8 @@ impl Server {
     }
 
     /// Closes: queues a `close_notify` and forgets the keys; the client's `close_notify` then yields
-    /// [`Event::Closed`]. Application data the client sent before it saw ours is dropped until then: it is not
-    /// delivered and it is not an error (RFC 5246 section 7.2.1).
+    /// [`Event::Closed`]. Application data and handshake messages the client sent before it saw ours are dropped
+    /// until then: they are not delivered or answered and they are not an error (RFC 5246 section 7.2.1).
     ///
     /// # Errors
     ///
@@ -2129,6 +2129,13 @@ impl Server {
         self.reassembly.reject_interleaving(rec.content_type)?;
         match rec.content_type {
             ContentType::Handshake => {
+                if self.closing {
+                    // As for application data below: a handshake message the client sent before it saw our
+                    // close_notify (a ClientHello that asks to renegotiate, say) was in flight like any data. The
+                    // engine has forgotten its keys and cannot act on it, and a fatal alert would follow our
+                    // close_notify. The record was authenticated, and it is ignored.
+                    return Ok(());
+                }
                 self.reassembly.push(&rec.data)?;
                 while let Some(m) = self.reassembly.next_message()? {
                     let outs = self.engine(|hs| hs.handle_handshake(&m.encoded))?;

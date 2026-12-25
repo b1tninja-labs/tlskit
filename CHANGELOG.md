@@ -34,10 +34,12 @@ These are defects of 0.1.0, fixed here.
   dropped once the peer's Finished has verified.
 * The TLS 1.2 server (`tls12_server::Server`, and `tls::Server` when it serves TLS 1.2) answered application data that
   arrived after its own `close_notify` with a fatal `unexpected_message` and returned an error, although the client may
-  well have sent it before it saw the `close_notify`. Such data is now dropped and the close completes cleanly.
+  well have sent it before it saw the `close_notify`. Such data is now dropped and the close completes cleanly. A
+  handshake message in flight (a ClientHello that asks to renegotiate) is dropped the same way.
 * A renewed TLS 1.2 session ticket (`Resumption12::renew_tickets`, off by default) was stamped with the time of the
   renewal, so a client that resumed often enough kept one main secret resumable for ever. A renewed ticket now keeps the
-  creation time of its session, and `Resumption12::max_age_secs` counts from the full handshake.
+  creation time of its session, and `Resumption12::max_age_secs` counts from the full handshake. Its
+  `ticket_lifetime_hint` is at most what is left of that limit, where it used to repeat the configured hint.
 
 ### Breaking changes
 

@@ -1957,15 +1957,44 @@ fn data_in_flight_when_the_server_closes_is_dropped() {
     assert_eq!(server.poll_event(), Some(Event::Closed));
     assert_eq!(server.poll_event(), None);
     assert!(server.take_output().is_empty() && server.is_closed());
-    // Only data: a handshake message while closing is still out of order.
+    // A handshake message in flight (a ClientHello that asks to renegotiate, or anything else) is dropped the same
+    // way: before the close the ClientHello draws a no_renegotiation warning, after it nothing.
     let (mut server, mut peer) = raw_connect(0xc02b);
-    server.close().unwrap();
-    let _ = server.take_output();
+    let hello = Spec::new(0xc02b, X25519).msg();
     let mut wire = Vec::new();
+    peer.tx
+        .write(ContentType::Handshake, &hello, &mut wire)
+        .unwrap();
+    server.handle_input(&wire).unwrap();
+    assert_eq!(
+        read_records(&mut peer.rx, server.take_output()),
+        vec![(ContentType::Alert, vec![1, 100])]
+    );
+    server.close().unwrap();
+    assert_eq!(
+        read_records(&mut peer.rx, server.take_output()),
+        vec![(ContentType::Alert, vec![1, 0])]
+    );
+    let mut wire = Vec::new();
+    peer.tx
+        .write(ContentType::Handshake, &hello, &mut wire)
+        .unwrap();
     peer.tx
         .write(ContentType::Handshake, &hs(20, &[0; 12]), &mut wire)
         .unwrap();
-    assert!(server.handle_input(&wire).is_err());
+    server.handle_input(&wire).unwrap();
+    assert_eq!(server.poll_event(), None);
+    assert!(
+        server.take_output().is_empty(),
+        "nothing follows our close_notify"
+    );
+    let mut wire = Vec::new();
+    peer.tx
+        .write(ContentType::Alert, &[1, 0], &mut wire)
+        .unwrap();
+    server.handle_input(&wire).unwrap();
+    assert_eq!(server.poll_event(), Some(Event::Closed));
+    assert!(server.take_output().is_empty() && server.is_closed());
     // A close before the handshake completed changes nothing for early data, not even data under the keys of a
     // client whose Finished has not arrived: unexpected_message.
     let mut server = Server::new(both_creds(), random(9)).unwrap();

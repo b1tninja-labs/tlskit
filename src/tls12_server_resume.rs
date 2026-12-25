@@ -314,7 +314,8 @@ pub struct Resumption12 {
     /// ticket ([`Resumption12::renew_tickets`]) does not start the count again.
     pub max_age_secs: u32,
     /// Send a fresh ticket in an abbreviated handshake that resumed by ticket (RFC 5077 section 3.3, MAY). The new
-    /// ticket seals the same main secret and the same creation time.
+    /// ticket seals the same main secret and the same creation time, and its `ticket_lifetime_hint` is no longer than
+    /// what is left of [`Resumption12::max_age_secs`].
     pub renew_tickets: bool,
     /// Resume a session that did not use the extended main secret for a hello that does not offer it either
     /// (RFC 7627 section 5.3: SHOULD abort; the connection is then not protected by that RFC). Off by default.
@@ -378,6 +379,7 @@ impl Resumption12 {
     ) -> Result<Vec<u8>> {
         self.seal_ticket(
             rng,
+            self.ticket_lifetime_hint_secs,
             &TicketState {
                 master,
                 suite,
@@ -393,9 +395,15 @@ impl Resumption12 {
     /// ticket holds the same main secret, so it keeps the session's creation time: [`Resumption12::max_age_secs`]
     /// bounds how long one main secret can be resumed, and a ticket stamped with the time of its renewal would let a
     /// client that resumes often enough keep the same secret for ever.
+    ///
+    /// For the same reason the `ticket_lifetime_hint` of a renewed ticket is the smaller of
+    /// [`Resumption12::ticket_lifetime_hint_secs`] and what is left of the age limit, in whole seconds rounded up: a
+    /// client that follows the hint does not keep a ticket this server will refuse. A configured hint of 0 stays 0,
+    /// which says nothing (RFC 5077 section 3.3), and a hint that was not 0 never becomes 0.
     pub(crate) fn renew(&self, rng: &mut dyn Random, found: &Found) -> Result<Vec<u8>> {
         self.seal_ticket(
             rng,
+            self.renewal_hint(found.created_ms),
             &TicketState {
                 master: &found.master,
                 suite: found.suite,
@@ -407,7 +415,26 @@ impl Resumption12 {
         )
     }
 
-    fn seal_ticket(&self, rng: &mut dyn Random, state: &TicketState<'_>) -> Result<Vec<u8>> {
+    /// The hint for a ticket that renews a session made at `created_ms`; see [`Resumption12::renew`].
+    fn renewal_hint(&self, created_ms: u64) -> u32 {
+        if self.ticket_lifetime_hint_secs == 0 {
+            return 0;
+        }
+        let limit_ms = u64::from(self.max_age_secs) * 1000;
+        let left_ms = limit_ms.saturating_sub(self.now_ms.saturating_sub(created_ms));
+        // At most `max_age_secs`, so it fits; at least 1, because 0 would mean "unspecified".
+        let left_secs = u32::try_from(left_ms.div_ceil(1000))
+            .unwrap_or(u32::MAX)
+            .max(1);
+        self.ticket_lifetime_hint_secs.min(left_secs)
+    }
+
+    fn seal_ticket(
+        &self,
+        rng: &mut dyn Random,
+        hint_secs: u32,
+        state: &TicketState<'_>,
+    ) -> Result<Vec<u8>> {
         let TicketState {
             master,
             suite,
@@ -444,7 +471,7 @@ impl Resumption12 {
         ct::zeroize(&mut plain);
         let ticket = ticket?;
         let mut body = Writer::new();
-        body.u32(self.ticket_lifetime_hint_secs);
+        body.u32(hint_secs);
         body.vec16(|b| {
             b.bytes(&ticket);
             Ok(())
@@ -665,7 +692,25 @@ mod tests {
         let found = at_renewal.find(Some(&first[6..]), b"").unwrap();
         let renewed = at_renewal.renew(&mut Counter(9), &found).unwrap();
         assert_ne!(first, renewed);
-        assert_eq!(&renewed[..4], &3600u32.to_be_bytes());
+        // The hint of the renewed ticket is what is left of the limit, not the configured hour: 100 s - 90 s.
+        assert_eq!(&first[..4], &3600u32.to_be_bytes());
+        assert_eq!(&renewed[..4], &10u32.to_be_bytes());
+        // Rounded up to whole seconds and never 0 while the session is alive; the configured hint when that is
+        // shorter; 0 ("unspecified") stays 0.
+        let hint = |now_ms: u64, configured: u32| {
+            let r = Resumption12 {
+                ticket_lifetime_hint_secs: configured,
+                ..settings(now_ms)
+            };
+            let body = r.renew(&mut Counter(9), &found).unwrap();
+            u32::from_be_bytes([body[0], body[1], body[2], body[3]])
+        };
+        assert_eq!(hint(91_001, 3600), 10);
+        assert_eq!(hint(100_000, 3600), 1);
+        assert_eq!(hint(100_999, 3600), 1);
+        assert_eq!(hint(1_000, 3600), 100);
+        assert_eq!(hint(91_000, 5), 5);
+        assert_eq!(hint(91_000, 0), 0);
         let f = at_renewal.find(Some(&renewed[6..]), b"").unwrap();
         assert_eq!(
             (f.master, f.suite, f.ems, f.created_ms, f.by_ticket),

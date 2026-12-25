@@ -199,10 +199,18 @@ Changes from the audit, each with the mutation that its test caught. Where a sec
   before that stays `unexpected_message`, also under the keys of a client whose Finished has not arrived. Mutation: `self.closing = true`
   regardless, caught by `tls12_server::data_in_flight_when_the_server_closes_is_dropped` (the unfixed code failed the same test at its first
   `handle_input`). The DTLS 1.2 server (`dtls_server`) has its own record loop and was not looked at here.
+  Review: a handshake record while `closing` is dropped too, before it reaches the reassembly buffer. A ClientHello that asks to renegotiate
+  draws a `no_renegotiation` warning before the close, and one that crosses our `close_notify` drew a fatal `unexpected_message` after it
+  (the engine is in `Closing` and has no arm for it). ChangeCipherSpec and alerts are handled as before. Mutation: the check in the
+  `Handshake` arm replaced by `false`, caught by the same test at the `handle_input` after the close.
 * **A renewed ticket keeps the session's creation time.** `Resumption12::renew` seals the `Found` it was given, `created_ms` included; `issue`
   is for a full handshake and stamps the caller's clock. Mutation: `created_ms: self.now_ms` in `renew`, caught by the unit test
   `tls12_server_resume::tests::a_renewed_ticket_keeps_the_creation_time_of_the_session` and by
   `loopback::tls12_a_renewed_ticket_keeps_the_age_of_the_session`.
+  Review: the hint of a renewed ticket is `renewal_hint`, the smaller of the configured hint and the seconds left of `max_age_secs`
+  (rounded up, at least 1; a configured 0 stays 0). `issue` sends the configured hint as before, also when it is longer than
+  `max_age_secs`: that is the caller's pair of settings and was left alone. Mutation: `self.ticket_lifetime_hint_secs` in `renew`, caught by
+  the unit test above and by `loopback::tls12_a_renewed_ticket_hints_at_what_is_left_of_the_session`.
 * **MD5 and SHA-1 (RFC 9155; owner question Q9, the removal).** `usable_scheme` (not TLS 1.3 only, hash octet not 1 or 2) decides at four
   places: the scheme for the ServerKeyExchange, the list of the CertificateRequest, the check of a CertificateVerify and the validation of
   `client_auth` in `ServerHandshake::new`. A hello without `signature_algorithms` gets no ECDHE suite. Mutations, one run each: the
