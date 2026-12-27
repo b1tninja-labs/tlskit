@@ -1170,89 +1170,119 @@ fn protect(
 fn the_server_finished_is_checked_and_an_independent_server_end_is_accepted() {
     for version in [LegacyVersion::Tls10, LegacyVersion::Tls11] {
         for wrong in [false, true] {
-            let mut cfg = client_config(version, version);
-            cfg.cipher_suites = vec![CipherSuite::ECDHE_RSA_AES_128_CBC_SHA];
-            let mut c = Client::new(cfg, random(70), Auth::default()).unwrap();
-            let mut s = Server::new(server_config(true, version, version), random(71)).unwrap();
-            let hello = c.take_output();
-            s.handle_input(&hello).unwrap();
-            let flight = s.take_output();
-            c.handle_input(&flight).unwrap();
-            let client_end = c.take_output();
-            // The transcript, rebuilt from the wire: every handshake message in order.
-            let hs_of = |bytes: &[u8]| -> Vec<u8> {
-                records(bytes)
-                    .into_iter()
-                    .filter(|r| r.0 == 22)
-                    .flat_map(|r| r.2)
-                    .collect()
+            independent_server_end(version, wrong, false);
+        }
+    }
+}
+
+#[test]
+fn hello_requests_to_a_legacy_client_queue_one_refusal_until_taken() {
+    for version in [LegacyVersion::Tls10, LegacyVersion::Tls11] {
+        independent_server_end(version, false, true);
+    }
+}
+
+/// A client driven by a server end written here; `flood` then sends it HelloRequests under the server's keys.
+fn independent_server_end(version: LegacyVersion, wrong: bool, flood: bool) {
+    let mut cfg = client_config(version, version);
+    cfg.cipher_suites = vec![CipherSuite::ECDHE_RSA_AES_128_CBC_SHA];
+    let mut c = Client::new(cfg, random(70), Auth::default()).unwrap();
+    let mut s = Server::new(server_config(true, version, version), random(71)).unwrap();
+    let hello = c.take_output();
+    s.handle_input(&hello).unwrap();
+    let flight = s.take_output();
+    c.handle_input(&flight).unwrap();
+    let client_end = c.take_output();
+    // The transcript, rebuilt from the wire: every handshake message in order.
+    let hs_of = |bytes: &[u8]| -> Vec<u8> {
+        records(bytes)
+            .into_iter()
+            .filter(|r| r.0 == 22)
+            .flat_map(|r| r.2)
+            .collect()
+    };
+    let cr: [u8; 32] = records(&hello)[0].2[6..38].try_into().unwrap();
+    let sr: [u8; 32] = records(&flight)[0].2[6..38].try_into().unwrap();
+    let master = c.main_secret().unwrap().to_vec();
+    // The client's last flight: ClientKeyExchange in the clear, then its Finished, which only a reader with the keys sees.
+    let first_record = records(&client_end)[0].2.len() + 5;
+    let cke = hs_of(&client_end[..first_record]);
+    let mut stream = hello.clone();
+    stream.extend_from_slice(&client_end);
+    let fin_c = read_client_records(&stream, &master, &cr, &sr, version, 16)
+        .into_iter()
+        .next()
+        .unwrap();
+    assert_eq!(fin_c.0, 22);
+    let mut transcript = hs_of(&hello);
+    transcript.extend_from_slice(&hs_of(&flight));
+    transcript.extend_from_slice(&cke);
+    transcript.extend_from_slice(&fin_c.1);
+    let m48: [u8; 48] = master.clone().try_into().unwrap();
+    let mut verify = tls10::finished_verify_data(&m48, false, &transcript);
+    if wrong {
+        verify[0] ^= 1;
+    }
+    let mut msg = vec![20, 0, 0, 12];
+    msg.extend_from_slice(&verify);
+    // The server's keys, from the key block this file splits itself.
+    let iv_len = if version == LegacyVersion::Tls10 {
+        16
+    } else {
+        0
+    };
+    let mut kb = vec![0u8; 2 * (20 + 16 + iv_len)];
+    tls10::prf(&master, b"key expansion", &[&sr, &cr], &mut kb);
+    let mac_key = kb[20..40].to_vec();
+    let aes = tlskit::aes::Aes::new(&kb[56..72]).unwrap();
+    let mut chain = [0u8; 16];
+    if iv_len == 16 {
+        chain.copy_from_slice(&kb[2 * (20 + 16) + 16..2 * (20 + 16) + 32]);
+    }
+    let mut wire = vec![20, 3, u8::try_from(version.wire() & 0xff).unwrap(), 0, 1, 1];
+    wire.extend_from_slice(&protect(22, version, &msg, 0, &mac_key, &aes, &mut chain));
+    let r = c.handle_input(&wire);
+    if wrong {
+        assert!(r.is_err(), "{version:?}: a wrong verify_data must fail");
+        // The fatal alert goes out under the client's keys, so read it with the independent reader.
+        stream.extend_from_slice(&c.take_output());
+        let all = read_client_records(&stream, &master, &cr, &sr, version, 16);
+        let alert = all.last().unwrap();
+        assert_eq!(
+            (alert.0, alert.1.as_slice()),
+            (21, &[2, 51][..]),
+            "fatal decrypt_error"
+        );
+        assert!(!c.is_established());
+    } else {
+        r.unwrap_or_else(|e| panic!("{version:?}: the independent server end was refused: {e:?}"));
+        assert!(c.is_established(), "{version:?}");
+        // And the data record the forged server writes next is read.
+        let data = protect(23, version, b"forged peer", 1, &mac_key, &aes, &mut chain);
+        c.handle_input(&data).unwrap();
+        assert_eq!(
+            data_of(std::iter::from_fn(|| c.poll_event())),
+            b"forged peer"
+        );
+        if flood {
+            // HelloRequests from a server that reads nothing: one refusal is queued until it is taken.
+            let _ = c.take_output();
+            let three = [0u8; 12];
+            let mut seq = 2;
+            let mut ask = |c: &mut Client<Auth>, chain: &mut [u8; 16]| {
+                for _ in 0..5 {
+                    let r = protect(22, version, &three, seq, &mac_key, &aes, chain);
+                    c.handle_input(&r).unwrap();
+                    seq += 1;
+                }
             };
-            let cr: [u8; 32] = records(&hello)[0].2[6..38].try_into().unwrap();
-            let sr: [u8; 32] = records(&flight)[0].2[6..38].try_into().unwrap();
-            let master = c.main_secret().unwrap().to_vec();
-            // The client's last flight: ClientKeyExchange in the clear, then its Finished, which only a reader with the keys sees.
-            let first_record = records(&client_end)[0].2.len() + 5;
-            let cke = hs_of(&client_end[..first_record]);
-            let mut stream = hello.clone();
-            stream.extend_from_slice(&client_end);
-            let fin_c = read_client_records(&stream, &master, &cr, &sr, version, 16)
-                .into_iter()
-                .next()
-                .unwrap();
-            assert_eq!(fin_c.0, 22);
-            let mut transcript = hs_of(&hello);
-            transcript.extend_from_slice(&hs_of(&flight));
-            transcript.extend_from_slice(&cke);
-            transcript.extend_from_slice(&fin_c.1);
-            let m48: [u8; 48] = master.clone().try_into().unwrap();
-            let mut verify = tls10::finished_verify_data(&m48, false, &transcript);
-            if wrong {
-                verify[0] ^= 1;
-            }
-            let mut msg = vec![20, 0, 0, 12];
-            msg.extend_from_slice(&verify);
-            // The server's keys, from the key block this file splits itself.
-            let iv_len = if version == LegacyVersion::Tls10 {
-                16
-            } else {
-                0
-            };
-            let mut kb = vec![0u8; 2 * (20 + 16 + iv_len)];
-            tls10::prf(&master, b"key expansion", &[&sr, &cr], &mut kb);
-            let mac_key = kb[20..40].to_vec();
-            let aes = tlskit::aes::Aes::new(&kb[56..72]).unwrap();
-            let mut chain = [0u8; 16];
-            if iv_len == 16 {
-                chain.copy_from_slice(&kb[2 * (20 + 16) + 16..2 * (20 + 16) + 32]);
-            }
-            let mut wire = vec![20, 3, u8::try_from(version.wire() & 0xff).unwrap(), 0, 1, 1];
-            wire.extend_from_slice(&protect(22, version, &msg, 0, &mac_key, &aes, &mut chain));
-            let r = c.handle_input(&wire);
-            if wrong {
-                assert!(r.is_err(), "{version:?}: a wrong verify_data must fail");
-                // The fatal alert goes out under the client's keys, so read it with the independent reader.
-                stream.extend_from_slice(&c.take_output());
-                let all = read_client_records(&stream, &master, &cr, &sr, version, 16);
-                let alert = all.last().unwrap();
-                assert_eq!(
-                    (alert.0, alert.1.as_slice()),
-                    (21, &[2, 51][..]),
-                    "fatal decrypt_error"
-                );
-                assert!(!c.is_established());
-            } else {
-                r.unwrap_or_else(|e| {
-                    panic!("{version:?}: the independent server end was refused: {e:?}")
-                });
-                assert!(c.is_established(), "{version:?}");
-                // And the data record the forged server writes next is read.
-                let data = protect(23, version, b"forged peer", 1, &mac_key, &aes, &mut chain);
-                c.handle_input(&data).unwrap();
-                assert_eq!(
-                    data_of(std::iter::from_fn(|| c.poll_event())),
-                    b"forged peer"
-                );
-            }
+            let alerts = |out: &[u8]| records(out).iter().filter(|r| r.0 == 21).count();
+            ask(&mut c, &mut chain);
+            assert_eq!(alerts(&c.take_output()), 1, "{version:?}");
+            ask(&mut c, &mut chain);
+            assert_eq!(alerts(&c.take_flight().unwrap()), 1, "{version:?}");
+            ask(&mut c, &mut chain);
+            assert_eq!(alerts(&c.take_output()), 1, "{version:?}");
         }
     }
 }

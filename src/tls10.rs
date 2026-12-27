@@ -661,6 +661,9 @@ pub struct Client<A: Authenticator> {
     hello_request: HelloRequestPolicy,
     /// A `HelloRequest` of the handshake under way has been refused; later ones of it are ignored.
     hello_refused: bool,
+    /// A `no_renegotiation` refusal is in the queued output and has not been taken: further `HelloRequest`s add none,
+    /// so a server cannot make a caller that does not write hold one for each it sends.
+    refusal_queued: bool,
     auth_pending: bool,
     tx: LegacySender,
     rx: LegacyReceiver,
@@ -865,6 +868,7 @@ impl<A: Authenticator> Client<A> {
             pending_alert: None,
             hello_request: HelloRequestPolicy::default(),
             hello_refused: false,
+            refusal_queued: false,
             auth_pending: false,
             tx: LegacySender::new(top.iv_mode(), top.wire()),
             rx: LegacyReceiver::new(top.iv_mode()),
@@ -1078,12 +1082,16 @@ impl<A: Authenticator> Client<A> {
     /// The octets to send to the server, emptied by the call.
     pub fn take_output(&mut self) -> Vec<u8> {
         self.flights.clear();
+        self.refusal_queued = false;
         core::mem::take(&mut self.output)
     }
 
     /// The oldest queued flight as one contiguous buffer, or `None`; see `tls12::Client::take_flight`.
     pub fn take_flight(&mut self) -> Option<Vec<u8>> {
         let n = self.flights.pop_front()?;
+        if self.flights.is_empty() {
+            self.refusal_queued = false;
+        }
         Some(self.output.drain(..n).collect())
     }
 
@@ -1430,6 +1438,7 @@ impl<A: Authenticator> Client<A> {
                 && self.hello_request == HelloRequestPolicy::RefuseWithNoRenegotiation
                 && (self.state == State::Established
                     || !core::mem::replace(&mut self.hello_refused, true))
+                && !core::mem::replace(&mut self.refusal_queued, true)
             {
                 let _ = self.write_record(
                     ContentType::Alert,

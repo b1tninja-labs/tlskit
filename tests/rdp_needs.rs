@@ -607,6 +607,36 @@ fn hello_request_is_refused_not_ignored() {
     assert!(c.is_dead());
 }
 
+#[test]
+fn hello_requests_queue_one_refusal_until_the_output_is_taken() {
+    // RFC 5246 section 7.4.1.1 lets a client ignore a HelloRequest, so a server that repeats it cannot make a
+    // client that does not write hold one alert for each.
+    let (mut c, mut p) = connect12(TestAuth::default());
+    let _ = c.take_output();
+    let _ = drain12(&mut c);
+    let mut ask = |c: &mut tls12::Client<TestAuth>, records: usize| {
+        for _ in 0..records {
+            let mut w = Vec::new();
+            p.tx.write(ContentType::Handshake, &hs(0, &[]).repeat(50), &mut w)
+                .unwrap();
+            c.handle_input(&w).unwrap();
+        }
+    };
+    ask(&mut c, 20);
+    assert_eq!(drain12(&mut c).len(), 1, "one AlertSent");
+    let first = c.take_output();
+    assert!(!first.is_empty());
+    // Once the refusal has left, the next request is answered again, by one record of the same size.
+    ask(&mut c, 3);
+    assert_eq!(c.take_output().len(), first.len());
+    // Taking the output as flights counts as taking it.
+    ask(&mut c, 3);
+    assert_eq!(c.take_flight().map(|f| f.len()), Some(first.len()));
+    ask(&mut c, 3);
+    assert_eq!(c.take_flight().map(|f| f.len()), Some(first.len()));
+    assert_eq!(c.take_flight(), None);
+}
+
 /// Resumption is a per-connection switch that is off by default (a CredSSP connection must not resume, [MS-CSSP]
 /// 3.1.5 step 1): with the switch off a connection offers nothing, keeps nothing and ignores a ticket without error,
 /// also when the configuration carries a session store; with the switch on the same ticket is kept.
