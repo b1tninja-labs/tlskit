@@ -115,6 +115,13 @@ The DTLS 1.3 server engines and the association table (found by the audit of 202
   its version (the buffer now starts again, as in `dtls13_server`), and in an `AssociationTable` every ClientHello held
   a place for good (it now implements `Peer::is_stateless` and `Peer::holds_partial_hello`). Still open: without a
   table, the first whole ClientHello fixes the version, proven address or not.
+* The TLS 1.2 server (`tls12_server`, and so `dtls_server`) reported the client's chain from
+  `client_certificates()` as soon as its Certificate message arrived, before the Authenticator, the CertificateVerify or
+  the Finished had accepted it, and kept it after the handshake failed; `client_authenticated()` and
+  `client_signature_scheme()` answered at the CertificateVerify, before the Finished. All three now report the client only
+  once its Finished verified, and nothing after a failure (also a defect of 0.1.1). The TLS 1.0/1.1 server's
+  `peer_certificates()` did the same and now follows the same rule. `dtls13_server::Server` kept reporting an
+  authenticated client after the association failed, and no longer does.
 
 ### Breaking changes
 

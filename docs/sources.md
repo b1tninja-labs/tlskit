@@ -1092,3 +1092,9 @@ FIPS 203 (the record above) section 3.3, read with `nist_read fips203§3.3` (`ci
 RFC 9846 (`rfc_info`: Proposed Standard, current) section 4.3.8, read with `rfc_read RFC9846§4.3.8`: ¶8 (each KeyShareEntry corresponds to a group of `supported_groups`, in the same order; the shares MAY be a non-contiguous subset and MAY omit the most preferred groups), ¶10 (the `key_exchange` values are generated independently; no two entries for one group), ¶11 (a key share is not reused across connections) and ¶15 (after a HelloRetryRequest the new ClientHello's `key_share` holds only a new KeyShareEntry for the selected group). Used for the claim that a client needs a key pair only for the groups whose share it sends and for the group a HelloRetryRequest selects. Nothing on the wire changes.
 
 The `ct::eq` comparison of `tls13::Secret` rests on `AGENTS.md` invariant 7 and `ROADMAP.md` D6, not on a specification passage.
+
+## When a server reports a client's identity (branch `tls12-client-chain-after-finished`, 2026-12-27)
+
+RFC 5246 section 7.4.8 (CertificateVerify covers the handshake messages before it) and section 7.4.9 (the Finished verifies that the key exchange and authentication
+processes were successful; its recipients MUST verify it), read with `rfc_read RFC5246§7.4.8` and `RFC5246§7.4.9`. The same sections of RFC 4346 (TLS 1.1) were
+located with `rfc_outline`; their text was not read again for this change.

@@ -1386,6 +1386,47 @@ fn client_certificates_in_the_main_handshake() {
     assert_eq!(sim.cerr, Some(Error::Alert(Alert::AccessDenied)));
 }
 
+/// Accepts the first client it is shown and rejects every later one.
+struct FirstOnly(ClientJudge);
+
+impl tlskit::auth::Authenticator for FirstOnly {
+    fn authenticate_server(&mut self, a: &tlskit::auth::ServerAuth<'_>) -> tlskit::auth::Verdict {
+        self.0.authenticate_server(a)
+    }
+
+    fn authenticate_client(&mut self, a: &tlskit::auth::ClientAuth<'_>) -> tlskit::auth::Verdict {
+        let verdict = tlskit::auth::Authenticator::authenticate_client(&mut self.0, a);
+        self.0.reject = Some(Alert::BadCertificate);
+        verdict
+    }
+}
+
+#[test]
+fn a_dtls13_connection_that_failed_reports_no_client() {
+    let mut c = client_cfg(1200);
+    c.post_handshake_auth = true;
+    let mut client = new_client(c, 31);
+    client.set_client_credentials(vec![client_credential()]);
+    let server = new_server(server_cfg(1200), 131).with_client_auth(
+        tlskit::auth::ClientAuthConfig::required(),
+        Box::new(FirstOnly(ClientJudge {
+            seen: Arc::default(),
+            reject: None,
+        })),
+    );
+    let mut sim = Sim::new(client, server, lossless(), 1031);
+    sim.run(60_000);
+    assert!(sim.handshake_done(), "{:?} {:?}", sim.cerr, sim.serr);
+    assert_eq!(sim.server.client_certificates().len(), 2);
+    assert_eq!(sim.server.client_signature_scheme(), Some(0x0403));
+    let now = sim.now;
+    sim.server.request_client_authentication(now).unwrap();
+    sim.run(now + 60_000);
+    assert_eq!(sim.serr, Some(Error::Alert(Alert::BadCertificate)));
+    assert!(sim.server.client_certificates().is_empty());
+    assert_eq!(sim.server.client_signature_scheme(), None);
+}
+
 #[test]
 fn post_handshake_authentication_with_several_requests_in_flight() {
     use tlskit::auth::ClientAuthMode::{Optional, Required};
