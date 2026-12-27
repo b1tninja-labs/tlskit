@@ -43,9 +43,9 @@ use tlskit::sigverify::{self, PublicKeyMaterial};
 use tlskit::tls::{Random, RandomError};
 use tlskit::tls13::{
     Action, CipherSuite, ClientExtension, ClientInputs, Config as Config13, Handshake, Level,
-    NamedGroup, Server as Server13, ServerConfig as ServerConfig13, ServerInputs,
+    NamedGroup, PostHandshakeAuthOutcome, Server as Server13, ServerConfig as ServerConfig13,
+    ServerInputs,
 };
-use tlskit::tls13_server::PostHandshakeAuthOutcome;
 use tlskit::{Alert, Error, ecdsa, p256};
 
 // ---- helpers over the published trace ------------------------------------------------------------------------------
@@ -1880,6 +1880,17 @@ fn authenticated_as_a(mode: ClientAuthMode) -> Pair {
         Some(PostHandshakeAuthOutcome::Authenticated)
     );
     p
+}
+
+/// What `tls13::ServerHandshake::post_handshake_auth_outcome` returns can be named beside the handshake it comes from,
+/// and is the same type under both paths. (A build failure is the failure of this test.)
+#[test]
+fn the_post_handshake_outcome_is_named_by_tls13() {
+    let p = authenticated_as_a(ClientAuthMode::Required);
+    let outcome: Option<tlskit::tls13::PostHandshakeAuthOutcome> =
+        p.s.post_handshake_auth_outcome(&[1; 8]);
+    let same: Option<tlskit::tls13_server::PostHandshakeAuthOutcome> = outcome;
+    assert_eq!(same, Some(PostHandshakeAuthOutcome::Authenticated));
 }
 
 /// The client's answer to a second request, `[2; 8]`, made as B.
