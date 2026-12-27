@@ -334,9 +334,69 @@ fn a_certificate_request_after_close_is_not_answered() {
     assert_eq!(e.read(), [(ContentType::Alert, vec![1, 0])]);
     let wire = e.certificate_request(2);
     e.client.handle_input(&wire).unwrap();
+    // Requests that are not answered are not counted against the limit on untaken answers.
+    for n in 3..30 {
+        let wire = e.certificate_request(n);
+        e.client.handle_input(&wire).unwrap();
+    }
     assert!(e.client.take_output().is_empty(), "an answer after close");
     assert_eq!(signed.load(Ordering::SeqCst), 1, "a signature after close");
     assert!(!e.client.is_dead());
+}
+
+#[test]
+fn a_server_cannot_make_the_client_hold_any_number_of_authentication_answers() {
+    // RFC 9846 section 4.7.2: each CertificateRequest is answered with a chain and a signature. Eight answers may
+    // wait to be taken; the ninth request ends the connection, unsigned.
+    let signed = Arc::new(AtomicUsize::new(0));
+    let mut cfg = client_config();
+    cfg.extensions.push(ClientExtension::PostHandshakeAuth);
+    let credential = ClientCredential::new(
+        vec![vec![0x30; 80]],
+        Box::new(CountingSigner(signed.clone())),
+    );
+    let mut e = established_with(cfg, vec![credential]);
+    let answers = |e: &mut Established| {
+        let plain: Vec<u8> = e.read().into_iter().flat_map(|(_, d)| d).collect();
+        messages(&plain).iter().filter(|m| m[0] == 20).count()
+    };
+    // Taking the output, at once or as flights, starts the count again.
+    let mut n = 0;
+    for _ in 0..3 {
+        for _ in 0..8 {
+            n += 1;
+            let wire = e.certificate_request(n);
+            e.client.handle_input(&wire).unwrap();
+        }
+        assert_eq!(answers(&mut e), 8);
+    }
+    for _ in 0..8 {
+        n += 1;
+        let wire = e.certificate_request(n);
+        e.client.handle_input(&wire).unwrap();
+    }
+    while let Some(flight) = e.client.take_flight() {
+        for r in records(&flight) {
+            e.recv.read(&r).unwrap();
+        }
+    }
+    for _ in 0..8 {
+        n += 1;
+        let wire = e.certificate_request(n);
+        e.client.handle_input(&wire).unwrap();
+    }
+    assert!(!e.client.is_dead());
+    let signatures = signed.load(Ordering::SeqCst);
+    assert_eq!(signatures, 40);
+    let wire = e.certificate_request(n + 1);
+    assert_eq!(
+        e.client.handle_input(&wire),
+        Err(Error::Alert(Alert::GeneralError))
+    );
+    assert!(e.client.is_dead());
+    assert_eq!(signed.load(Ordering::SeqCst), signatures);
+    let out = e.read();
+    assert_eq!(out.last(), Some(&(ContentType::Alert, vec![2, 117])));
 }
 
 #[test]

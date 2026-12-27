@@ -1466,6 +1466,36 @@ fn post_handshake_authentication_with_several_requests_in_flight() {
     assert!(sim.server.request_client_authentication(sim.now).is_err());
 }
 
+#[test]
+fn a_server_that_acknowledges_no_response_cannot_ask_for_authentication_without_end() {
+    use tlskit::auth::ClientAuthMode::Required;
+    let (mut sim, seen) = auth_sim(Required, true, true, None, 1200, lossless(), 16);
+    sim.run(60_000);
+    assert!(sim.handshake_done());
+    // Each response reaches the server, whose ACK is lost: the client keeps the flight to send it again.
+    let mut asked = 0;
+    let refused = loop {
+        let now = sim.now;
+        sim.server.request_client_authentication(now).unwrap();
+        asked += 1;
+        let mut error = None;
+        while let Some(d) = sim.server.poll_transmit() {
+            error = error.or(sim.client.handle_datagram(now, &d).err());
+        }
+        if let Some(e) = error {
+            break e;
+        }
+        while let Some(d) = sim.client.poll_transmit() {
+            sim.server.handle_datagram(now, &d).unwrap();
+        }
+        while sim.server.poll_transmit().is_some() {}
+        assert!(asked <= 16, "the client went on answering");
+    };
+    assert_eq!(asked, 17);
+    assert_eq!(refused, Error::Alert(Alert::GeneralError));
+    assert_eq!(seen.lock().unwrap().len(), 16);
+}
+
 /// The client's flight in epoch 2 or 3 as `(type, body)` pairs of whole messages.
 fn client_messages(recs: &[(u64, u64, ContentType13, Vec<u8>)]) -> Vec<(u8, Vec<u8>)> {
     let mut out = Vec::new();

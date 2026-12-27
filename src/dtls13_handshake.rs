@@ -57,6 +57,10 @@ const RRC_PATH_DROP: u8 = 2;
 /// How many `RequestConnectionId` messages one association answers before it ends with `too_many_cids_requested`
 /// (RFC 9147 section 9 paragraph 9: a MAY; the number is this crate's).
 pub(crate) const MAX_CID_REQUESTS: u32 = 16;
+
+/// The most responses to post-handshake `CertificateRequest`s a client keeps unacknowledged at once. A server of this
+/// crate has at most eight requests outstanding; the margin is for `ACK`s the network lost.
+pub(crate) const MAX_UNACKED_AUTH_RESPONSES: usize = 16;
 /// How many spare connection IDs one association keeps (extra ones are discarded, section 9 paragraph 4).
 const MAX_SPARE_CIDS: usize = 16;
 
@@ -1337,6 +1341,11 @@ impl Conn {
     /// offer `post_handshake_auth`.
     fn on_pha_request(&mut self, now: u64, msg: &Message) -> Result<()> {
         let unexpected = Error::Alert(Alert::UnexpectedMessage);
+        // Each response is kept until the server acknowledges it: a server that asks and never acknowledges is stopped
+        // before another signature is made.
+        if self.link.count_flights(Kind::Auth) >= MAX_UNACKED_AUTH_RESPONSES {
+            return Err(Error::Alert(Alert::GeneralError));
+        }
         let alg = self.alg()?;
         let base = self.base_transcript.clone().ok_or(unexpected)?;
         let secret = self

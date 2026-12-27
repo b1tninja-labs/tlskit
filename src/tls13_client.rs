@@ -129,6 +129,10 @@ enum Stage {
     ApplicationKeys,
 }
 
+/// The most post-handshake `CertificateRequest`s answered into output the caller has not taken. Each answer is a
+/// certificate chain and a signature, and nothing else limits how many a server asks for.
+const MAX_UNTAKEN_AUTH_ANSWERS: u8 = 8;
+
 /// A TLS 1.3 client connection, sans-I/O.
 #[allow(clippy::struct_excessive_bools)] // independent facts, each read separately
 pub struct Client<A: Authenticator> {
@@ -144,6 +148,9 @@ pub struct Client<A: Authenticator> {
     output: Vec<u8>,
     /// Lengths of the flights already delimited at the front of `output` (see [`Client::take_flight`]).
     flights: VecDeque<usize>,
+    /// Post-handshake authentication answers queued since the output was last taken (see
+    /// [`MAX_UNTAKEN_AUTH_ANSWERS`]).
+    untaken_auth_answers: u8,
     events: VecDeque<Event>,
     stage: Stage,
     complete: bool,
@@ -348,6 +355,7 @@ impl<A: Authenticator> Client<A> {
             write_closed: false,
             output: Vec::new(),
             flights: VecDeque::new(),
+            untaken_auth_answers: 0,
             events: VecDeque::new(),
             stage: Stage::Start,
             complete: false,
@@ -535,6 +543,7 @@ impl<A: Authenticator> Client<A> {
     pub fn take_output(&mut self) -> Vec<u8> {
         self.flush_key_update_answer();
         self.flights.clear();
+        self.untaken_auth_answers = 0;
         core::mem::take(&mut self.output)
     }
 
@@ -549,6 +558,9 @@ impl<A: Authenticator> Client<A> {
             self.flush_key_update_answer();
         }
         let n = self.flights.pop_front()?;
+        if self.flights.is_empty() {
+            self.untaken_auth_answers = 0;
+        }
         Some(self.output.drain(..n).collect())
     }
 
@@ -571,6 +583,9 @@ impl<A: Authenticator> Client<A> {
     ///
     /// `Error::Alert(a)`: the connection is over. For a locally detected error the alert record is already in
     /// [`Client::take_output`]; for an alert received from the peer ([`Event::AlertReceived`]) nothing is sent.
+    ///
+    /// A client that offered `post_handshake_auth` ends the connection with `general_error` when the server sends a
+    /// ninth `CertificateRequest` while the answers to eight are still queued here.
     pub fn handle_input(&mut self, data: &[u8]) -> Result<()> {
         let r = self.handle_input_inner(data);
         self.end_flight();
@@ -689,6 +704,18 @@ impl<A: Authenticator> Client<A> {
             if m.msg_type == crate::tls13_msg::ht::FINISHED && self.hb.require_aligned().is_err() {
                 self.abort(Alert::UnexpectedMessage)?;
                 return Err(Error::Alert(Alert::UnexpectedMessage));
+            }
+            // A request after the handshake is answered as it is read, so the limit is checked first: no signature
+            // is made for the request that is refused. After close_notify nothing is answered or counted.
+            if m.msg_type == crate::tls13_msg::ht::CERTIFICATE_REQUEST
+                && self.complete
+                && !self.write_closed
+            {
+                if self.untaken_auth_answers >= MAX_UNTAKEN_AUTH_ANSWERS {
+                    self.abort(Alert::GeneralError)?;
+                    return Err(Error::Alert(Alert::GeneralError));
+                }
+                self.untaken_auth_answers += 1;
             }
             let r = self.hs.handle_message(&m.encoded);
             self.apply_record_size_limit()?;
