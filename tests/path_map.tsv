@@ -66,7 +66,7 @@ src/lib.rs	-
 *	aead,aes_speed,audit_der,audit_ec,chacha,compliance_rfc5246,compliance_sync,ct,docs_sync,ec_ecdsa,ec_nist,ec_p521,ec_x25519,ffdhe,gcm,lms,path_map_sync,perf_diff,platform,roadmap_rows,sha3,smoke,timing,xmss,xmss_sign
 tlskit-cli/src/args.rs	tlskit-cli:audit,tlskit-cli:compose,tlskit-cli:diff,tlskit-cli:facts,tlskit-cli:formats,tlskit-cli:mvp,tlskit-cli:observe
 tlskit-cli/src/cert.rs	tlskit-cli:compose,tlskit-cli:facts,tlskit-cli:mvp,tlskit-cli:observe
-tlskit-cli/src/certs.rs	tlskit-cli:audit,tlskit-cli:commands,tlskit-cli:detail,tlskit-cli:diff,tlskit-cli:formats,tlskit-cli:legacy,tlskit-cli:observe,tlskit-cli:security
+tlskit-cli/src/certs.rs	tlskit-cli:audit,tlskit-cli:commands,tlskit-cli:detail,tlskit-cli:diff,tlskit-cli:formats,tlskit-cli:legacy,tlskit-cli:observe,tlskit-cli:policy,tlskit-cli:security
 tlskit-cli/src/common.rs	tlskit-cli:audit,tlskit-cli:diff,tlskit-cli:expiry,tlskit-cli:formats,tlskit-cli:observe
 tlskit-cli/src/connect.rs	tlskit-cli:compose,tlskit-cli:mvp
 tlskit-cli/src/detail.rs	tlskit-cli:detail
@@ -96,10 +96,11 @@ tlskit-cli/src/session.rs	tlskit-cli:audit,tlskit-cli:formats,tlskit-cli:securit
 tlskit-cli/src/show.rs	tlskit-cli:compose,tlskit-cli:facts,tlskit-cli:observe
 tlskit-cli/src/starttls.rs	tlskit-cli:pretls
 tlskit-cli/src/trust.rs	tlskit-cli:audit,tlskit-cli:facts,tlskit-cli:formats,tlskit-cli:security
-tlskit-cli/*	tlskit-cli:cnsa2,tlskit-cli:policy,tlskit-cli:session
-tlskit-pki/src/error.rs	tlskit-pki:audit,tlskit-pki:facts,tlskit-pki:key,tlskit-pki:mldsa,tlskit-pki:spki,tlskit-pki:summary
+tlskit-cli/*	tlskit-cli:cnsa2,tlskit-cli:credential,tlskit-cli:session
+tlskit-pki/src/credential.rs	tlskit-pki:credential
+tlskit-pki/src/error.rs	tlskit-pki:audit,tlskit-pki:credential,tlskit-pki:facts,tlskit-pki:key,tlskit-pki:mldsa,tlskit-pki:spki,tlskit-pki:summary
 tlskit-pki/src/facts.rs	tlskit-pki:facts
-tlskit-pki/src/key.rs	tlskit-pki:adapter,tlskit-pki:audit,tlskit-pki:hostile,tlskit-pki:key,tlskit-pki:mldsa,tlskit-pki:pin,tlskit-pki:spki
+tlskit-pki/src/key.rs	tlskit-pki:adapter,tlskit-pki:audit,tlskit-pki:credential,tlskit-pki:hostile,tlskit-pki:key,tlskit-pki:mldsa,tlskit-pki:pin,tlskit-pki:spki
 tlskit-pki/src/lib.rs	tlskit-pki:pin
 tlskit-pki/src/spki.rs	tlskit-pki:adapter,tlskit-pki:audit,tlskit-pki:facts,tlskit-pki:hostile,tlskit-pki:mldsa,tlskit-pki:pin,tlskit-pki:spki,tlskit-pki:summary
 tlskit-pki/src/summary.rs	tlskit-pki:adapter,tlskit-pki:audit,tlskit-pki:hostile,tlskit-pki:spki,tlskit-pki:summary

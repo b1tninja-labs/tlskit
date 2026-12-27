@@ -3740,6 +3740,11 @@ const HIDDEN: &[(&str, &str, Wipe)] = &[
     ("tlskit-io/src/store.rs", "LockedStore", No(CALLERS)),
     ("tlskit-io/src/tcp.rs", "TcpDriver", No(BUFFER)),
     ("tlskit-io/src/udp.rs", "UdpDriver", No(BUFFER)),
+    (
+        "tlskit-pki/src/credential.rs",
+        "Credential",
+        ViaGeneric("weier.rs", "SecretKey"),
+    ),
     ("tlskit-pki/src/error.rs", "Error", No(STATE)),
     ("tlskit-pki/src/facts.rs", "Names", No(PUBLIC)),
     (

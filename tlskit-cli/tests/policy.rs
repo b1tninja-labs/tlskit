@@ -13,9 +13,14 @@
 
 mod support;
 
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 
-use support::{HANG, HANG_SECS, J, Listener, data, json_lines, parse_json, pin_of, run};
+use support::{
+    HANG, HANG_SECS, J, Listener, data, json_lines, parse_json, pin_of, run, serve_while,
+};
+use tlskit::{tls, tls12_server, tls13_server};
+use tlskit_io::clock::MonotonicClock;
+use tlskit_io::tcp::TcpDriver;
 
 fn target(l: &Listener) -> String {
     l.target()
@@ -116,33 +121,55 @@ fn pin_trust() {
         r.stderr
     );
     // The handshake signature is checked even when the pin matches: p256 certificate, p384 key.
-    let bad = Listener::start(&[
-        "listen",
-        "0",
-        "--cert",
-        &data("p256.crt.pem"),
-        "--key",
-        &data("p384.pk8.pem"),
-    ]);
-    let bt = bad.target();
-    for extra in [&[][..], &["--max-version", "1.2"][..]] {
-        let mut a = vec!["connect", &bt, "--pin", &good, "--send", "x"];
-        a.extend_from_slice(extra);
-        let r = run(&a, None);
-        assert_eq!(
-            r.code, 1,
-            "a signature by another key must fail {extra:?}\n{}",
-            r.stderr
-        );
-        assert!(r.stdout.is_empty());
-        let mut a = vec!["connect", &bt, "--insecure", "--send", "x"];
-        a.extend_from_slice(extra);
-        assert_eq!(
-            run(&a, None).code,
-            1,
-            "--insecure does not skip the signature check {extra:?}"
-        );
-    }
+    // `listen` refuses such a pair, so the peer is built here.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let bt = listener.local_addr().expect("address").to_string();
+    serve_while(listener, wrong_key_peer, || {
+        for extra in [&[][..], &["--max-version", "1.2"][..]] {
+            let mut a = vec!["connect", &bt, "--pin", &good, "--send", "x"];
+            a.extend_from_slice(extra);
+            let r = run(&a, None);
+            assert_eq!(
+                r.code, 1,
+                "a signature by another key must fail {extra:?}\n{}",
+                r.stderr
+            );
+            assert!(r.stdout.is_empty());
+            let mut a = vec!["connect", &bt, "--insecure", "--send", "x"];
+            a.extend_from_slice(extra);
+            assert_eq!(
+                run(&a, None).code,
+                1,
+                "--insecure does not skip the signature check {extra:?}"
+            );
+        }
+    });
+}
+
+/// A server for one connection that presents the P-256 certificate and signs with the P-384 key.
+fn wrong_key_peer(stream: TcpStream) {
+    let read = |name: &str| std::fs::read_to_string(data(name)).expect("fixture");
+    let chain = tlskit_cli::certs::load_chain(&read("p256.crt.pem")).expect("chain");
+    let signer = || {
+        tlskit_pki::key::from_pem(&read("p384.pk8.pem"))
+            .expect("key")
+            .into_signer(tlskit_io::random::boxed())
+            .expect("signer")
+    };
+    let t13 = tls13_server::ServerConfig {
+        certificate_chain: chain.clone(),
+        ..Default::default()
+    };
+    let credential = tls12_server::Credential::ecdhe(chain, Box::new(signer()));
+    let server = tls::Server::new(
+        Some(tls::ServerTls13::new(t13, signer())),
+        Some(tls12_server::ServerConfig::new(vec![credential])),
+        tlskit_io::random::boxed(),
+    )
+    .expect("server");
+    let mut driver = TcpDriver::new(server, stream, MonotonicClock::new()).expect("driver");
+    // The client ends the handshake with an alert.
+    assert!(driver.handshake(HANG).is_err());
 }
 
 #[test]

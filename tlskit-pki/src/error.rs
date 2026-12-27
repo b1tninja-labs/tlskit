@@ -22,6 +22,10 @@ pub enum Error {
     /// tlskit refused the key material (a scalar out of range, a modulus it does not accept, `p * q` not
     /// equal to `n`, `(n, e, d)` inconsistent ...).
     KeyRejected,
+    /// The private key is not the key of the certificate it was given with.
+    KeyMismatch,
+    /// A file could not be read.
+    Io(std::io::ErrorKind),
 }
 
 impl fmt::Display for Error {
@@ -34,6 +38,8 @@ impl fmt::Display for Error {
             Self::Unsupported(s) => write!(f, "unsupported: {s}"),
             Self::EncryptedKey => f.write_str("the private key is encrypted; decrypt it first"),
             Self::KeyRejected => f.write_str("the key material was refused"),
+            Self::KeyMismatch => f.write_str("the private key does not belong to the certificate"),
+            Self::Io(k) => write!(f, "cannot read the file: {k}"),
         }
     }
 }

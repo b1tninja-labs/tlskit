@@ -267,6 +267,14 @@ Behaviour of the command line (`tlskit-cli`), for scripts that read its argument
 
 ### Added
 
+* `tlskit-pki`: the `credential` module. `PrivateKey::public_spki_matches` checks a key against a certificate (public key,
+  algorithm and pinned PSS hash), `PrivateKey::into_signer` gives an `AnySigner` that is both a `tls13_server::Signer`
+  and a `tls12_server::Signer`, and `Credential` (`new`, `from_pem`, `from_pem_files`, `signer`) holds a chain with the
+  key that was checked against its leaf. New errors `Error::KeyMismatch` and `Error::Io`.
+* `tlskit listen` and `tlskit dtls listen` refuse a `--key` that is not the key of the first certificate of `--cert` at
+  start-up (exit 2), before a socket is opened; before, they started and every handshake failed at the client. A leaf
+  certificate whose public key cannot be read is refused the same way. With an `rsaEncryption` key they now also serve a
+  TLS 1.2 or DTLS 1.2 client that lists RSASSA-PSS and no PKCS#1 v1.5 scheme (also `certs::server_signer12`).
 * `tlskit dtls connect` tries each resolved address in turn, with an equal share of `--timeout`, until one answers.
 * The TLS 1.2 server (`tls12_server`, so also `tls::Server` and the DTLS 1.2 server) negotiates ALPN
   (`ServerConfig::alpn`, `alpn_protocol()`): its first preference that the client offers, `no_application_protocol` when

@@ -5,28 +5,24 @@ use std::io::Read;
 use std::net::{TcpListener, TcpStream};
 use std::time::Duration;
 
-use tlskit::Result as TlsResult;
 use tlskit::auth::{
     Authenticator, ClientAuth, ClientAuthConfig, ServerAuth, SignatureScheme, Verdict,
 };
 use tlskit::resume::{ExternalPsk, KdfHash, MemoryPskStore};
-use tlskit::signer::{EcdsaSigner, MlDsaSigner, RsaPssSigner};
 use tlskit::tls::FailClosedRandom;
 use tlskit::tls::ServerTls13;
 use tlskit::tls12_msg::{CipherSuite as Suite12, NamedGroup as Group12};
 use tlskit::tls12_server::{Credential, Server as Server12, ServerConfig as Config12};
 use tlskit::tls12_server_resume::{Resumption12, SessionCache12};
 use tlskit::tls13::{CipherSuite as Suite13, ExtraSecrets, NamedGroup as Group13};
-use tlskit::tls13_server::{
-    Server as Server13, ServerConfig as Config13, ServerCredential, Signer as Signer13,
-};
+use tlskit::tls13_server::{Server as Server13, ServerConfig as Config13, ServerCredential};
 use tlskit::tls13_server_resume::{ExternalPskConfig, Resumption13, TicketLedger};
 use tlskit_io::clock::MonotonicClock;
 use tlskit_io::engine::StreamEngine;
 use tlskit_io::random;
 use tlskit_io::store::{LockedCache12, LockedLedger};
 use tlskit_io::tcp::TcpDriver;
-use tlskit_pki::key::PrivateKey;
+use tlskit_pki::credential::{AnySigner, Credential as PemCredential};
 
 use crate::args::{Args, Flag, Spec};
 use crate::certs;
@@ -149,40 +145,6 @@ pub fn spec() -> Spec {
     }
 }
 
-enum Signer13Any {
-    Pss(RsaPssSigner),
-    Ec(EcdsaSigner),
-    MlDsa(MlDsaSigner),
-}
-
-impl Signer13 for Signer13Any {
-    fn scheme(&self) -> SignatureScheme {
-        match self {
-            Self::Pss(s) => Signer13::scheme(s),
-            Self::Ec(s) => Signer13::scheme(s),
-            Self::MlDsa(s) => Signer13::scheme(s),
-        }
-    }
-    fn sign(&mut self, content: &[u8]) -> TlsResult<Vec<u8>> {
-        match self {
-            Self::Pss(s) => Signer13::sign(s, content),
-            Self::Ec(s) => Signer13::sign(s, content),
-            Self::MlDsa(s) => Signer13::sign(s, content),
-        }
-    }
-}
-
-fn signer13(key: PrivateKey) -> Result<Signer13Any, String> {
-    Ok(match key {
-        PrivateKey::Rsa(k) => Signer13Any::Pss(RsaPssSigner::new(k, random::boxed())),
-        PrivateKey::RsaPss { key, hash } => Signer13Any::Pss(certs::pss_pss_signer(key, hash)?),
-        PrivateKey::P256(k) => Signer13Any::Ec(EcdsaSigner::p256(k)),
-        PrivateKey::P384(k) => Signer13Any::Ec(EcdsaSigner::p384(k)),
-        PrivateKey::P521(k) => Signer13Any::Ec(EcdsaSigner::p521(k)),
-        PrivateKey::MlDsa(k) => Signer13Any::MlDsa(MlDsaSigner::new(*k, random::boxed())),
-    })
-}
-
 /// What the listener learned about the client's certificate, for the report.
 type SeenClient = std::sync::Arc<std::sync::Mutex<Option<String>>>;
 
@@ -261,9 +223,8 @@ fn client_auth(mut c: ClientAuthConfig) -> ClientAuthConfig {
 }
 
 struct Setup {
-    chain: Vec<Vec<u8>>,
-    cert_text: String,
-    key_text: String,
+    /// The chain and its key, read once and checked to belong together.
+    credential: PemCredential,
     min12: bool,
     max13: bool,
     suites: Vec<u16>,
@@ -292,13 +253,19 @@ fn client_verifier(s: &Setup) -> (Box<dyn Authenticator + Send>, SeenClient) {
     )
 }
 
+/// A signer for one connection.
+fn signer(s: &Setup) -> Result<AnySigner, String> {
+    s.credential
+        .signer(random::boxed())
+        .map_err(|e| format!("--key: {e}"))
+}
+
 /// The CNSA 2.0 preset server of the library: nothing of the profile is configured here.
 fn build_cnsa2(
     s: &Setup,
     rng: FailClosedRandom,
-) -> Result<(Server13<Signer13Any>, SeenClient), String> {
-    let signer = signer13(certs::load_private_key(&s.key_text)?)?;
-    let mut credential = ServerCredential::new(s.chain.clone(), signer);
+) -> Result<(Server13<AnySigner>, SeenClient), String> {
+    let mut credential = ServerCredential::new(s.credential.chain().to_vec(), signer(s)?);
     if let Some(ocsp) = &s.ocsp {
         credential = credential.with_ocsp_response(ocsp.clone());
     }
@@ -317,7 +284,7 @@ fn build_cnsa2(
 }
 
 /// The external PSK of `--external-psk-file`, required beside the certificate.
-fn external13(server: Server13<Signer13Any>, s: &Setup) -> Server13<Signer13Any> {
+fn external13(server: Server13<AnySigner>, s: &Setup) -> Server13<AnySigner> {
     match &s.external_psk {
         Some(psk) => {
             let mut store = MemoryPskStore::new();
@@ -329,10 +296,10 @@ fn external13(server: Server13<Signer13Any>, s: &Setup) -> Server13<Signer13Any>
 }
 
 fn resumption13(
-    mut server: Server13<Signer13Any>,
+    mut server: Server13<AnySigner>,
     s: &Setup,
     rng: FailClosedRandom,
-) -> Result<Server13<Signer13Any>, String> {
+) -> Result<Server13<AnySigner>, String> {
     if s.resume {
         let mut r = Resumption13::new(s.ticket_key.key(), Box::new(rng));
         r.ledger = Some(s.ledger.clone());
@@ -346,16 +313,12 @@ fn resumption13(
     Ok(server)
 }
 
-fn build13(
-    s: &Setup,
-    rng: FailClosedRandom,
-) -> Result<(Server13<Signer13Any>, SeenClient), String> {
+fn build13(s: &Setup, rng: FailClosedRandom) -> Result<(Server13<AnySigner>, SeenClient), String> {
     if s.cnsa2 {
         return build_cnsa2(s, rng);
     }
-    let key = certs::load_private_key(&s.key_text)?;
     let mut cfg = Config13 {
-        certificate_chain: s.chain.clone(),
+        certificate_chain: s.credential.chain().to_vec(),
         alpn: s.alpn.clone(),
         client_auth: s.client_auth.clone(),
         ..Config13::default()
@@ -397,7 +360,7 @@ fn build13(
     let extra = ExtraSecrets::from_random(&mut random::OsRandom, &extra_codes)
         .map_err(|e| format!("cannot draw secrets: {e:?}"))?;
     let (verifier, seen) = client_verifier(s);
-    let signer = signer13(key)?;
+    let signer = signer(s)?;
     let server = if let Some(ocsp) = &s.ocsp {
         let chain = std::mem::take(&mut cfg.certificate_chain);
         let credential = ServerCredential::new(chain, signer).with_ocsp_response(ocsp.clone());
@@ -412,8 +375,7 @@ fn build13(
 }
 
 fn build12(s: &Setup, rng: FailClosedRandom) -> Result<(Server12, SeenClient), String> {
-    let key = certs::load_private_key(&s.key_text)?;
-    let mut credential = Credential::ecdhe(s.chain.clone(), certs::server_signer12(key)?);
+    let mut credential = Credential::ecdhe(s.credential.chain().to_vec(), Box::new(signer(s)?));
     if let Some(ocsp) = &s.ocsp {
         credential = credential.with_ocsp_response(ocsp.clone());
     }
@@ -502,7 +464,11 @@ fn run_inner(args: &Args, out: &Out) -> Result<i32, (i32, String)> {
         std::fs::read_to_string(key_path).map_err(|e| usage(format!("--key {key_path}: {e}")))?;
     let chain =
         certs::load_chain(&cert_text).map_err(|e| usage(format!("--cert {cert_path}: {e}")))?;
-    certs::load_private_key(&key_text).map_err(|e| usage(format!("--key {key_path}: {e}")))?;
+    let key =
+        certs::load_private_key(&key_text).map_err(|e| usage(format!("--key {key_path}: {e}")))?;
+    // Before any socket: a key that is not the leaf's would fail every handshake at the client.
+    let credential = PemCredential::new(chain, key)
+        .map_err(|e| usage(format!("--cert {cert_path}, --key {key_path}: {e}")))?;
     // An optional client certificate is outside the profile; the rest the preset fixes.
     cnsa2_excludes(
         args,
@@ -516,7 +482,7 @@ fn run_inner(args: &Args, out: &Out) -> Result<i32, (i32, String)> {
     )
     .map_err(usage)?;
     let cnsa2 = args.flag("cnsa2");
-    let mldsa = certs::mldsa_set(&key_text);
+    let mldsa = credential.mldsa_set();
     if cnsa2 && mldsa != Some(tlskit::mldsa::ParameterSet::MlDsa87) {
         return Err(usage("--cnsa2 needs an ML-DSA-87 --key".into()));
     }
@@ -579,9 +545,7 @@ fn run_inner(args: &Args, out: &Out) -> Result<i32, (i32, String)> {
         external_psk,
         cnsa2,
         ocsp,
-        chain,
-        cert_text,
-        key_text,
+        credential,
         min12: floor <= tlskit::tls::ProtocolVersion::Tls12,
         max13: ceiling >= tlskit::tls::ProtocolVersion::Tls13,
         suites: suites(args).map_err(usage)?.unwrap_or_default(),
@@ -617,7 +581,6 @@ fn run_inner(args: &Args, out: &Out) -> Result<i32, (i32, String)> {
             "--client-pin needs --request-client-cert or --require-client-cert".into(),
         ));
     }
-    let _ = &setup.cert_text;
     let timeout = Duration::from_secs(timeout_secs(args).map_err(usage)?);
     let bind = args.value("bind").unwrap_or("127.0.0.1");
     let listener = TcpListener::bind((bind, port))
