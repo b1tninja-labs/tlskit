@@ -465,16 +465,13 @@ impl<A: Authenticator> Client<A> {
         } else {
             let hello = c13.first_hello_tls_form()?;
             let (auth, credentials, _policy) = c13.into_parts();
-            let extensions = cfg12_extensions(&hello);
+            // The list of the hello that is on the wire: the engine refuses an answer that is not one of its names.
+            let alpn = offered_alpn(&hello)?;
             let offered = Offered {
                 extended_master_secret: true,
-                // `status_request` (5) only if the hello really carried it, so the engine accepts its answer.
-                status_request: extensions.contains(&5),
-                extensions,
-                // The ALPN answer of a DTLS 1.2 server is not checked against the list on this fallback path (the
-                // `Offered::alpn` check of the 1.2 engine needs the offered `ProtocolNameList`, which this adoption
-                // does not extract yet): a documented gap, as before that field existed.
-                alpn: None,
+                status_request: false,
+                extensions: alpn.iter().map(|_| ext::ALPN).collect(),
+                alpn,
             };
             let mut c = Client12::continue_after_client_hello(
                 cfg12, offered, rng12, auth, started, &hello,
@@ -503,29 +500,25 @@ impl<A: Authenticator> Client<A> {
     }
 }
 
-/// The extension types of the DTLS 1.2 ClientHello that a server may answer and that this crate's DTLS 1.2 engine
-/// does not know as its own (ALPN, when the ClientHello carries it).
-fn cfg12_extensions(hello_body: &[u8]) -> Vec<u16> {
-    let mut out = Vec::new();
+/// The `extension_data` of the ALPN extension of a `ClientHello` body, when it carries one: the one extension a DTLS 1.2
+/// server may answer that the DTLS 1.2 engine does not know as its own. A hello that cannot be read is an error, so an
+/// answer is never left unchecked.
+fn offered_alpn(hello_body: &[u8]) -> Result<Option<Vec<u8>>> {
     let mut r = crate::wire::Reader::new(hello_body);
-    let go = (|| -> Result<()> {
-        r.u16()?;
-        r.take(32)?;
-        r.vec8()?;
-        r.vec16()?;
-        r.vec8()?;
-        let mut e = r.vec16()?;
-        while !e.is_empty() {
-            let t = e.u16()?;
-            e.vec16()?;
-            if t == ext::ALPN {
-                out.push(t);
-            }
+    r.u16()?;
+    r.take(32)?;
+    r.vec8()?;
+    r.vec16()?;
+    r.vec8()?;
+    let mut e = r.vec16()?;
+    while !e.is_empty() {
+        let t = e.u16()?;
+        let data = e.vec16()?;
+        if t == ext::ALPN {
+            return Ok(Some(data.peek_rest().to_vec()));
         }
-        Ok(())
-    })();
-    let _ = go;
-    out
+    }
+    Ok(None)
 }
 
 // ---------------------------------------------------------------------------------------------------------------

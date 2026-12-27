@@ -20,6 +20,9 @@ specifications.
 These are defects of the published 0.2.0, fixed here: each is in the source 0.2.0 was published from.
 A bullet that names 0.1.1 as well says so. MD5 and SHA-1 also leave the TLS 1.2 server's handshake signatures (under Breaking changes).
 
+* The dual-stack DTLS client (`dtls_dual::Client`) did not check the ALPN answer of a DTLS 1.2 server against what it
+  had offered. An answer outside the list now ends the handshake with `illegal_parameter`, as on the other clients
+  (RFC 7301 section 3.1, RFC 9325 section 3.8).
 * `tls13::Secret` had a derived `==` that stopped at the first octet that differed. It now compares through `ct::eq`
   (the trait impls are the same: `PartialEq` and `Eq`). No engine used the derived comparison.
 * The client half of an ML-KEM group left copies of its seed (`d`, `z`) on the stack. It now makes none: the seed is

@@ -2476,3 +2476,58 @@ fn the_dual_stack_engines_forward_alpn_and_the_exporter() {
         assert_eq!(s.alpn_protocol(), Some(&b"h2"[..]), "v13 {v13}");
     }
 }
+
+/// RFC 7301 section 3.1: a DTLS 1.2 `ServerHello` that names a protocol the client did not offer ends the handshake, on
+/// the plain DTLS 1.2 client and on the dual-stack client's fallback to it.
+#[test]
+fn a_dtls12_alpn_answer_that_was_not_offered_is_refused() {
+    let h2 = vec![b"h2".to_vec()];
+    // The answer as the server encodes it, and the same with another name.
+    let answer = [0, 16, 0, 5, 0, 3, 2, b'h', b'2'];
+    // Runs the exchange, renaming the server's answer to `h3`; returns the client's first error.
+    let run = |tx: &mut dyn FnMut() -> Option<Vec<u8>>,
+               rx: &mut dyn FnMut(&[u8]) -> tlskit::Result<()>| {
+        let mut tls = ServerConfig::new(vec![Credential::ecdhe(big_chain(), Box::new(signer()))]);
+        tls.alpn = h2.clone();
+        let c = Server12Config::new(tls, ADDRESS.to_vec(), SECRET);
+        let mut server = Server12::new(c, tls12_random(61)).unwrap();
+        let mut renamed = 0;
+        for _ in 0..10 {
+            while let Some(d) = tx() {
+                let _ = server.handle_datagram(0, &d);
+            }
+            while let Some(mut d) = server.poll_transmit() {
+                if let Some(at) = d.windows(answer.len()).position(|w| w == answer) {
+                    d[at + answer.len() - 1] = b'3';
+                    renamed += 1;
+                }
+                if let Err(e) = rx(&d) {
+                    assert_eq!(renamed, 1);
+                    return Some(e);
+                }
+            }
+        }
+        None
+    };
+    let refused = Some(tlskit::Error::Invalid(
+        "ALPN answer is not a protocol the client offered",
+    ));
+
+    let mut cfg = dual_config(1200).v12;
+    cfg.tls.alpn = h2.clone();
+    let client = tlskit::dtls::Client::new(cfg, tls12_random(3), DualAuth::default(), 0);
+    let client = std::cell::RefCell::new(client.unwrap());
+    let got = run(&mut || client.borrow_mut().poll_transmit(), &mut |d| {
+        client.borrow_mut().handle_datagram(0, d)
+    });
+    assert_eq!(got, refused, "plain client");
+
+    let mut cfg = dual_config(1200);
+    cfg.v13.alpn = h2.clone();
+    let client = DualClient::new(cfg, random(1), tls12_random(1), DualAuth::default(), 0);
+    let client = std::cell::RefCell::new(client.unwrap());
+    let got = run(&mut || client.borrow_mut().poll_transmit(), &mut |d| {
+        client.borrow_mut().handle_datagram(0, d)
+    });
+    assert_eq!(got, refused, "dual client");
+}
