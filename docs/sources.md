@@ -1092,3 +1092,10 @@ FIPS 203 (the record above) section 3.3, read with `nist_read fips203§3.3` (`ci
 RFC 9846 (`rfc_info`: Proposed Standard, current) section 4.3.8, read with `rfc_read RFC9846§4.3.8`: ¶8 (each KeyShareEntry corresponds to a group of `supported_groups`, in the same order; the shares MAY be a non-contiguous subset and MAY omit the most preferred groups), ¶10 (the `key_exchange` values are generated independently; no two entries for one group), ¶11 (a key share is not reused across connections) and ¶15 (after a HelloRetryRequest the new ClientHello's `key_share` holds only a new KeyShareEntry for the selected group). Used for the claim that a client needs a key pair only for the groups whose share it sends and for the group a HelloRetryRequest selects. Nothing on the wire changes.
 
 The `ct::eq` comparison of `tls13::Secret` rests on `AGENTS.md` invariant 7 and `ROADMAP.md` D6, not on a specification passage.
+
+## Replies a peer can ask for without end (branch `fanout/keyupdate-coalesce`, 2026-12-27)
+
+Read with `rfc_read`: RFC 9846 §4.7.2 (¶1 the client MUST respond to a post-handshake CertificateRequest) and §4.7.3 (¶4 several
+KeyUpdates received while silent get one answer), §6.2 (`general_error`); RFC 5246 §7.4.1.1 (¶5 a client MAY ignore a HelloRequest or
+answer it with `no_renegotiation`; ¶6 a server SHOULD NOT repeat it). RFC 5246 is obsoleted by RFC 8446 and RFC 9846; it is what
+TLS 1.2 is built from here. The limits on untaken and unacknowledged authentication answers are this library's, not a specification's.
