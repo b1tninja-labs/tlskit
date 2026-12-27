@@ -45,6 +45,11 @@ No protocol fact is used by the test; the wire values are the crate's own and th
 6. **Zeroise on drop.** Wiping is not observable from outside the crate, so `every_type_that_owns_key_material_is_wiped_on_drop`
    checks the source: each Secret, NoDebug and Plaintext entry has a verdict: its own `impl Drop` whose body wipes, or ownership
    only through a named holder that has one (the owner's declaration must name it), or a stated reason it is not key material.
+   A wiping body calls `zeroize` or `wipe`, or fills with zero and keeps the store with `black_box`; a bare assignment of
+   zero is refused, because the compiler may remove it.
+   `every_private_and_member_type_that_holds_octets_has_a_wipe_verdict` applies the same scan to the types that are not
+   plain `pub` in `src/` and to every type of `tlskit-io`, `tlskit-pki` and `tlskit-cli` (the `HIDDEN` table). An `Open`
+   verdict records a known gap and fails once the type gets a wiping `Drop`.
    Behaviour of the wiping guards themselves is covered by the unit tests in `src/ct.rs` (`observe`) and `tests/wipe.rs`.
 
 ## Leaks found and fixed (minimal `src` changes)
@@ -97,6 +102,13 @@ The scan is a heuristic on declarations: a secret-holding type whose name and fi
 buffer would not be flagged. The word list was widened after the first run showed `DtlsReceiver` slipping through (its fields are
 epochs, not keys); the name words (`sender`, `receiver`, `exporter`, `generator`, `store`, `keys`, `engine`) catch that shape. A type
 re-exported from a private module is scanned in its defining file. An enum is scanned by its variants' payloads.
+
+For private and member types only the wipe verdict is checked, not `Debug`. A `Via` or `ViaGeneric` verdict does not show
+that every secret field of the type is inside the holder: a plain `Vec<u8>` added beside it passes. A `No` reason is
+reviewed by a person.
+
+Open gaps (the `Open` rows): `tls::GroupSecret` (the raw ECDHE scalars and shares), `tlskit-cli` `session::Stored` (`psk`,
+`main_secret`) and `listen::Setup` (the copy of `ticket_key`).
 
 ## Inventory
 
@@ -227,6 +239,9 @@ Each was applied to the library, the test run, and the change reverted. Every on
 | `tls13_server::ServerHandshake` Debug prints the master secret | `ServerHandshake leaks master` |
 | `ResumeConfig` Debug prints the PSK of its ticket | `ResumeConfig leaks psk` |
 | `tls::Event` Debug prints the data | `tls::Event leaks plaintext` |
+| a private `struct Planted { session_key: [u8; 32] }` in `tls.rs` | `tls.rs::Planted` without a verdict |
+| a `struct PlantedCli { psk: Vec<u8> }` in `tlskit-cli` `session.rs` | `tlskit-cli/src/session.rs::PlantedCli` without a verdict |
+| the `Drop` of `tls12_server_resume::Entry` fills with zero instead of `ct::zeroize` | `not wiped on drop as claimed` |
 
 ## The legacy TLS 1.0 and 1.1 family (2026-12-05)
 

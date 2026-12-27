@@ -301,47 +301,111 @@ fn drop_test_items(src: &str) -> String {
     out
 }
 
-fn scan_source(file: &str, src: &str) -> Vec<Found> {
-    let src = strip_comments(src);
-    let src = drop_test_items(&src);
-    let src = src.as_str();
+/// The declarations of `src` as `(name, offset just past the name, declared plain `pub`)`.
+fn declarations(src: &str) -> Vec<(&str, usize, bool)> {
     let mut out = Vec::new();
-    for kw in ["pub struct ", "pub enum "] {
+    for kw in ["struct ", "enum "] {
         let mut from = 0;
         while let Some(i) = src[from..].find(kw) {
             let at = from + i;
             from = at + kw.len();
+            let before = &src[..at];
+            if before.ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {
+                continue;
+            }
             let tail = &src[from..];
             let end = tail
                 .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
                 .unwrap_or(tail.len());
-            let name = &tail[..end];
-            let body = declaration_body(src, from + end);
-            let mut why = Vec::new();
-            for t in OWNING_TYPES {
-                if body.contains(t) {
-                    why.push(t.to_owned());
-                }
+            if end == 0 {
+                continue;
             }
-            let lower = format!("{name} {body}").to_ascii_lowercase();
-            let lname = name.to_ascii_lowercase();
-            for w in NAME_WORDS {
-                if lname.contains(w) {
-                    why.push(format!("name has {w}"));
-                }
+            out.push((&tail[..end], from + end, before.ends_with("pub ")));
+        }
+    }
+    out
+}
+
+/// The declarations the scan flags: plain `pub` ones, or with `hidden` every other visibility.
+fn scan_visibility(file: &str, src: &str, hidden: bool) -> Vec<Found> {
+    let src = strip_comments(src);
+    let src = drop_test_items(&src);
+    let src = src.as_str();
+    let mut out = Vec::new();
+    for (name, end, public) in declarations(src) {
+        if public == hidden {
+            continue;
+        }
+        let body = declaration_body(src, end);
+        let mut why = Vec::new();
+        for t in OWNING_TYPES {
+            if body.contains(t) {
+                why.push(t.to_owned());
             }
-            for w in SECRET_WORDS {
-                if lower.contains(w) {
-                    why.push(format!("word {w}"));
-                }
+        }
+        let lower = format!("{name} {body}").to_ascii_lowercase();
+        let lname = name.to_ascii_lowercase();
+        for w in NAME_WORDS {
+            if lname.contains(w) {
+                why.push(format!("name has {w}"));
             }
-            if !why.is_empty() {
-                out.push(Found {
-                    file: file.to_owned(),
-                    name: name.to_owned(),
-                    why: why.join(", "),
-                });
+        }
+        for w in SECRET_WORDS {
+            if lower.contains(w) {
+                why.push(format!("word {w}"));
             }
+        }
+        if !why.is_empty() {
+            out.push(Found {
+                file: file.to_owned(),
+                name: name.to_owned(),
+                why: why.join(", "),
+            });
+        }
+    }
+    out
+}
+
+fn scan_source(file: &str, src: &str) -> Vec<Found> {
+    scan_visibility(file, src, false)
+}
+
+/// The `.rs` files under `dir`, as paths relative to it with `/`.
+fn rust_files(dir: &Path, under: &str, out: &mut Vec<String>) {
+    for e in std::fs::read_dir(dir.join(under)).unwrap() {
+        let e = e.unwrap();
+        let name = format!("{under}{}", e.file_name().to_string_lossy());
+        if e.path().is_dir() {
+            rust_files(dir, &format!("{name}/"), out);
+        } else if name.ends_with(".rs") {
+            out.push(name);
+        }
+    }
+}
+
+/// The member crates, whose types of any visibility are in [`HIDDEN`].
+const MEMBERS: [&str; 3] = ["tlskit-io", "tlskit-pki", "tlskit-cli"];
+
+/// What [`scan_src`] does not look at: the core's types that are not plain `pub`, and every type of the members
+/// (named `<member>/src/<file>`).
+fn scan_hidden() -> Vec<Found> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    rust_files(&root.join("src"), "", &mut files);
+    let mut out = Vec::new();
+    for f in &files {
+        let src = std::fs::read_to_string(root.join("src").join(f)).unwrap();
+        out.extend(scan_visibility(f, &src, true));
+    }
+    for m in MEMBERS {
+        let mut files = Vec::new();
+        rust_files(&root.join(m).join("src"), "", &mut files);
+        assert!(!files.is_empty(), "{m}: no source");
+        for f in &files {
+            let path = format!("{m}/src/{f}");
+            let src = std::fs::read_to_string(root.join(&path)).unwrap();
+            out.extend(scan_visibility(&path, &src, true));
+            out.extend(scan_visibility(&path, &src, false));
         }
     }
     out
@@ -1331,6 +1395,22 @@ fn the_scanner_flags_each_declaration_shape() {
         ],
         "Plain, Hidden and InTests must not be flagged"
     );
+    // The other visibilities, which are the private scan's.
+    let hidden: Vec<String> = scan_visibility(
+        "x.rs",
+        "
+        struct Private { key: u32 }
+        pub(crate) struct Crate([u8; 32]);
+        pub(super) enum Super { Data(Vec<u8>) }
+        pub struct Public { key: u32 }
+        struct Boring { n: u32 }
+    ",
+        true,
+    )
+    .into_iter()
+    .map(|f| f.name)
+    .collect();
+    assert_eq!(hidden, ["Private", "Crate", "Super"]);
 }
 
 // ------------------------------------------------------------------ comparisons of secret types
@@ -2924,7 +3004,7 @@ fn no_secret_in_debug_or_error() {
 /// crate (safe Rust), so this is a structural check of the source: the named `Drop` impl exists and its body wipes.
 #[derive(Debug, Clone, Copy)]
 enum Wipe {
-    /// The type has its own `impl Drop` whose body calls `zeroize`, `wipe` or `fill(0`.
+    /// The type has its own `impl Drop` whose body calls `zeroize` or `wipe`, or `fill(0` kept by `black_box`.
     Drop,
     /// The type owns key material only through the named holder (file, type), which has such a `Drop`; the owner's
     /// declaration must mention the holder.
@@ -2933,9 +3013,12 @@ enum Wipe {
     ViaGeneric(&'static str, &'static str),
     /// Not key material, or handed to the caller; the reason is the row's "where Rust allows".
     No(&'static str),
+    /// A known gap: the type holds key material and has no wiping `Drop`. The row fails once it gets one, so that the
+    /// verdict is then replaced.
+    Open(&'static str),
 }
 
-use Wipe::{Drop as Own, No, Via, ViaGeneric};
+use Wipe::{Drop as Own, No, Open, Via, ViaGeneric};
 
 const WIPES: &[(&str, &str, Wipe)] = &[
     (
@@ -3320,7 +3403,9 @@ fn read_src(file: &str) -> String {
     // against.
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut p = root.join("src").join(file);
-    if !p.is_file() {
+    if MEMBERS.iter().any(|m| file.starts_with(m)) {
+        p = root.join(file);
+    } else if !p.is_file() {
         p = cryptokit_src::dir().join("src").join(file);
     }
     strip_comments(&std::fs::read_to_string(p).unwrap())
@@ -3328,7 +3413,13 @@ fn read_src(file: &str) -> String {
 
 /// True when `file` has `impl .. Drop for <name>` whose body wipes.
 fn has_wiping_drop(file: &str, name: &str) -> bool {
-    let src = read_src(file);
+    drop_wipes(&read_src(file), name)
+}
+
+/// True when `src` has a `Drop` for `name` whose body calls `ct::zeroize` or a `wipe`, or `fill(0` followed by a
+/// `black_box` (cryptokit's `Uint`). A bare assignment or fill of zero is not enough: the compiler may remove a store
+/// to memory that is about to be freed.
+fn drop_wipes(src: &str, name: &str) -> bool {
     let needle = format!("Drop for {name}");
     let mut from = 0;
     while let Some(i) = src[from..].find(&needle) {
@@ -3337,11 +3428,9 @@ fn has_wiping_drop(file: &str, name: &str) -> bool {
         if src[at..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {
             continue;
         }
-        let body = declaration_body(&src, at);
-        if ["zeroize", "wipe", "fill(0", " = 0;"]
-            .iter()
-            .any(|w| body.contains(w))
-        {
+        let body = declaration_body(src, at);
+        let filled = body.contains("fill(0") && body.contains("black_box");
+        if filled || ["zeroize", "wipe"].iter().any(|w| body.contains(w)) {
             return true;
         }
     }
@@ -3351,21 +3440,20 @@ fn has_wiping_drop(file: &str, name: &str) -> bool {
 fn declaration_mentions(file: &str, name: &str, holder: &str) -> bool {
     let src = read_src(file);
     let src = drop_test_items(&src);
-    for kw in ["pub struct ", "pub enum "] {
-        let needle = format!("{kw}{name}");
-        let mut from = 0;
-        while let Some(i) = src[from..].find(&needle) {
-            let at = from + i + needle.len();
-            from = at;
-            if src[at..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {
-                continue;
-            }
-            if declaration_body(&src, at).contains(holder) {
-                return true;
-            }
-        }
+    declarations(&src)
+        .into_iter()
+        .any(|(n, end, _)| n == name && declaration_body(&src, end).contains(holder))
+}
+
+/// The verdict holds: the type, or the holder the verdict names, wipes as claimed.
+fn verdict_holds(file: &str, name: &str, how: Wipe) -> bool {
+    match how {
+        Wipe::Drop => has_wiping_drop(file, name),
+        Wipe::Via(hf, h) => has_wiping_drop(hf, h) && declaration_mentions(file, name, h),
+        Wipe::ViaGeneric(hf, h) => has_wiping_drop(hf, h),
+        Wipe::No(why) => !why.is_empty(),
+        Wipe::Open(why) => !why.is_empty() && !has_wiping_drop(file, name),
     }
-    false
 }
 
 #[test]
@@ -3386,13 +3474,7 @@ fn every_type_that_owns_key_material_is_wiped_on_drop() {
     );
     let mut bad = Vec::new();
     for (file, name, how) in WIPES {
-        let ok = match how {
-            Wipe::Drop => has_wiping_drop(file, name),
-            Wipe::Via(hf, h) => has_wiping_drop(hf, h) && declaration_mentions(file, name, h),
-            Wipe::ViaGeneric(hf, h) => has_wiping_drop(hf, h),
-            Wipe::No(why) => !why.is_empty(),
-        };
-        if !ok {
+        if !verdict_holds(file, name, *how) {
             bad.push(format!("{file}::{name}: {how:?}"));
         }
     }
@@ -3409,7 +3491,295 @@ fn the_drop_check_rejects_a_drop_that_does_not_wipe() {
         !has_wiping_drop("resume.rs", "MemoryPskStore"),
         "MemoryPskStore has no Drop of its own"
     );
+    // A Drop that only assigns zeros, or one that does something else, is not a wipe.
+    let src = "
+        impl Drop for A { fn drop(&mut self) { for b in &mut self.k { *b = 0; } } }
+        impl Drop for B { fn drop(&mut self) { self.k.fill(0); } }
+        impl Drop for C { fn drop(&mut self) { ct::zeroize(&mut self.k); } }
+        impl Drop for D { fn drop(&mut self) { self.wipe(); } }
+        impl Drop for E { fn drop(&mut self) { self.k.fill(0); core::hint::black_box(&self.k); } }
+    ";
+    let verdicts = ["A", "B", "C", "D", "E"].map(|n| drop_wipes(src, n));
+    assert_eq!(verdicts, [false, false, true, true, true]);
 }
+
+/// Every type that is not a plain `pub` type of the core, the members' included, that holds octets or names a secret
+/// has a verdict in [`HIDDEN`], and the verdict holds.
+#[test]
+fn every_private_and_member_type_that_holds_octets_has_a_wipe_verdict() {
+    let found: BTreeSet<String> = scan_hidden().iter().map(|f| id(&f.file, &f.name)).collect();
+    let listed: BTreeSet<String> = HIDDEN.iter().map(|e| id(e.0, e.1)).collect();
+    assert_eq!(listed.len(), HIDDEN.len(), "an entry is listed twice");
+    let missing: Vec<_> = scan_hidden()
+        .iter()
+        .filter(|f| !listed.contains(&id(&f.file, &f.name)))
+        .map(|f| format!("{}::{} ({})", f.file, f.name, f.why))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "private or member types without a verdict in HIDDEN: {missing:#?}"
+    );
+    let stale: Vec<_> = listed.difference(&found).collect();
+    assert!(
+        stale.is_empty(),
+        "HIDDEN lists types the scan no longer finds: {stale:?}"
+    );
+    let bad: Vec<String> = HIDDEN
+        .iter()
+        .filter(|(file, name, how)| !verdict_holds(file, name, *how))
+        .map(|(file, name, how)| format!("{file}::{name}: {how:?}"))
+        .collect();
+    assert!(bad.is_empty(), "not wiped on drop as claimed: {bad:#?}");
+}
+
+/// No octets of a secret: a state, a code point or a marker.
+const STATE: &str = "a state, code point or marker: no secret octets";
+/// Values that travel in the clear or are certificates, identifiers and reports.
+const PUBLIC: &str = "public: wire values, certificates, identifiers or a report";
+/// Application or handshake plaintext on its way through; not key material.
+const BUFFER: &str = "a plaintext buffer, not key material";
+/// What it holds belongs to the caller, who wipes it.
+const CALLERS: &str = "holds the caller's object";
+/// A view of octets owned elsewhere.
+const BORROWS: &str = "borrows; owns no secret";
+
+/// The wipe verdicts of the types [`scan_hidden`] finds.
+const HIDDEN: &[(&str, &str, Wipe)] = &[
+    ("dtls.rs", "Item", No(BUFFER)),
+    ("dtls.rs", "Phase", No(STATE)),
+    (
+        "dtls13.rs",
+        "TxEpoch",
+        ViaGeneric("dtls13_keys.rs", "Protection"),
+    ),
+    (
+        "dtls13.rs",
+        "RxEpoch",
+        ViaGeneric("dtls13_keys.rs", "Protection"),
+    ),
+    ("dtls13_auth.rs", "Request", No(PUBLIC)),
+    ("dtls13_auth.rs", "ServerAuthState", No(CALLERS)),
+    ("dtls13_auth.rs", "Pending", No(PUBLIC)),
+    ("dtls13_auth.rs", "Active", No(PUBLIC)),
+    ("dtls13_auth.rs", "PhaServer", No(PUBLIC)),
+    ("dtls13_auth.rs", "Outcome", No(PUBLIC)),
+    ("dtls13_flight.rs", "OutMsg", No(BUFFER)),
+    (
+        "dtls13_flight.rs",
+        "Link",
+        ViaGeneric("dtls13_keys.rs", "Protection"),
+    ),
+    ("dtls13_flight.rs", "Kind", No(STATE)),
+    ("dtls13_flight.rs", "Rx", No(BUFFER)),
+    (
+        "dtls13_handshake.rs",
+        "Schedule",
+        Via("tls13_keys.rs", "Secret"),
+    ),
+    ("dtls13_handshake.rs", "TranscriptBuf", No(BUFFER)),
+    ("dtls13_handshake.rs", "ClientHelloView", No(BORROWS)),
+    (
+        "dtls13_handshake.rs",
+        "Conn",
+        Via("tls13_keys.rs", "Secret"),
+    ),
+    ("dtls13_handshake.rs", "CidState", No(PUBLIC)),
+    ("dtls13_handshake.rs", "RrcState", No(PUBLIC)),
+    ("dtls13_handshake.rs", "Challenge", No(PUBLIC)),
+    (
+        "dtls13_handshake.rs",
+        "TicketCtx",
+        Via("tls13_keys.rs", "Secret"),
+    ),
+    ("dtls13_keys.rs", "Protection", Own),
+    ("dtls13_keys.rs", "AeadKey", ViaGeneric("gcm.rs", "Gcm")),
+    (
+        "dtls13_keys.rs",
+        "SnKey",
+        ViaGeneric("dtls13_keys.rs", "Protection"),
+    ),
+    ("dtls13_psk.rs", "Used", Via("tls13_keys.rs", "Secret")),
+    (
+        "dtls13_psk.rs",
+        "ClientPsk",
+        ViaGeneric("resume.rs", "Ticket13"),
+    ),
+    ("dtls13_psk.rs", "Candidate", Via("resume.rs", "Secret")),
+    ("dtls13_psk.rs", "AcceptInput", No(BORROWS)),
+    ("dtls13_psk.rs", "Offer", ViaGeneric("resume.rs", "Secret")),
+    ("dtls13_server.rs", "Choice", No(PUBLIC)),
+    ("dtls13_server.rs", "Proof", No(STATE)),
+    ("dtls_dual.rs", "Probe", No(PUBLIC)),
+    ("dtls_dual.rs", "Undecided", No(PUBLIC)),
+    ("dtls_frag.rs", "Partial", No(BUFFER)),
+    ("dtls_server.rs", "Item", No(BUFFER)),
+    ("dtls_server.rs", "Phase", No(STATE)),
+    (
+        "record_dtls.rs",
+        "TxEpoch",
+        Via("record_tls12.rs", "Tls12Cipher"),
+    ),
+    (
+        "record_dtls.rs",
+        "RxEpoch",
+        Via("record_tls12.rs", "Tls12Cipher"),
+    ),
+    ("record_tls10.rs", "LegacyKeys", Own),
+    ("record_tls10.rs", "Cipher", Own),
+    (
+        "record_tls10.rs",
+        "LegacySender",
+        Via("record_tls10.rs", "Cipher"),
+    ),
+    (
+        "record_tls10.rs",
+        "LegacyReceiver",
+        Via("record_tls10.rs", "Cipher"),
+    ),
+    ("record_tls12.rs", "Tls12Cipher", Own),
+    ("record_tls12.rs", "Kind", ViaGeneric("gcm.rs", "Gcm")),
+    ("record_tls13.rs", "Keys", Own),
+    ("record_tls13.rs", "AeadKey", ViaGeneric("gcm.rs", "Gcm")),
+    ("signer.rs", "HmacFor", No(STATE)),
+    ("signer.rs", "EcKey", ViaGeneric("weier.rs", "SecretKey")),
+    ("tls.rs", "FirstFlight", No(PUBLIC)),
+    ("tls.rs", "Undecided", No(PUBLIC)),
+    ("tls.rs", "FirstHello", No(PUBLIC)),
+    (
+        "tls.rs",
+        "GroupSecret",
+        Open("the raw ECDHE scalars and shares are not wiped"),
+    ),
+    ("tls10.rs", "Secret", Own),
+    ("tls10.rs", "ResumeState", ViaGeneric("resume.rs", "Secret")),
+    ("tls10.rs", "State", No(STATE)),
+    ("tls10.rs", "ServerShare", No(PUBLIC)),
+    ("tls10_msg.rs", "HelloParams", No(BORROWS)),
+    ("tls10_msg.rs", "CertificateRequest", No(PUBLIC)),
+    ("tls10_server.rs", "Secret", Own),
+    ("tls10_server.rs", "Hello", No(PUBLIC)),
+    ("tls10_server.rs", "State", No(STATE)),
+    (
+        "tls10_server.rs",
+        "Ephemeral",
+        ViaGeneric("weier.rs", "SecretKey"),
+    ),
+    ("tls12.rs", "Secret", Own),
+    ("tls12.rs", "DtlsMode", No(PUBLIC)),
+    ("tls12.rs", "State", No(STATE)),
+    ("tls12.rs", "ServerShare", No(PUBLIC)),
+    ("tls12_cbc.rs", "Lent", No(BORROWS)),
+    (
+        "tls12_resume.rs",
+        "ResumeState",
+        ViaGeneric("resume.rs", "Secret"),
+    ),
+    (
+        "tls12_resume.rs",
+        "ResumePlan",
+        ViaGeneric("resume.rs", "Secret"),
+    ),
+    ("tls12_server.rs", "Secret", Own),
+    ("tls12_server.rs", "Hello", No(PUBLIC)),
+    ("tls12_server.rs", "Choice", No(STATE)),
+    ("tls12_server.rs", "State", No(STATE)),
+    (
+        "tls12_server.rs",
+        "Ephemeral",
+        ViaGeneric("weier.rs", "SecretKey"),
+    ),
+    ("tls12_server_resume.rs", "Entry", Own),
+    ("tls12_server_resume.rs", "Found", Own),
+    ("tls12_server_resume.rs", "TicketState", No(BORROWS)),
+    ("tls13.rs", "Retry", No(PUBLIC)),
+    ("tls13.rs", "Seen", No(PUBLIC)),
+    ("tls13.rs", "Request", No(PUBLIC)),
+    (
+        "tls13.rs",
+        "Ephemeral",
+        ViaGeneric("tls13_kem.rs", "KemClient"),
+    ),
+    ("tls13_client.rs", "Stage", No(STATE)),
+    ("tls13_kem.rs", "KemClient", Own),
+    ("tls13_kem.rs", "KemServer", Own),
+    ("tls13_msg.rs", "ServerHello", No(PUBLIC)),
+    ("tls13_resume.rs", "Used", Via("resume.rs", "Secret")),
+    (
+        "tls13_resume.rs",
+        "ResumeState",
+        ViaGeneric("resume.rs", "Ticket13"),
+    ),
+    (
+        "tls13_resume.rs",
+        "Offer",
+        ViaGeneric("resume.rs", "Secret"),
+    ),
+    ("tls13_server.rs", "PhaRequest", No(PUBLIC)),
+    ("tls13_server.rs", "Hello", No(PUBLIC)),
+    ("tls13_server.rs", "Candidate", Via("resume.rs", "Secret")),
+    ("tls13_server.rs", "Retry", No(PUBLIC)),
+    ("tls13_server.rs", "Stage", No(STATE)),
+    (
+        "tls13_server_resume.rs",
+        "Opened",
+        Via("resume.rs", "Secret"),
+    ),
+    ("tls13_server_resume.rs", "EarlyOffer", No(PUBLIC)),
+    (
+        "tls13_server_resume.rs",
+        "Accepted",
+        Via("resume.rs", "Secret"),
+    ),
+    ("tls13_server_resume.rs", "Record", Own),
+    ("tlskit-io/src/random.rs", "OsRandom", No(STATE)),
+    ("tlskit-io/src/store.rs", "LockedStore", No(CALLERS)),
+    ("tlskit-io/src/tcp.rs", "TcpDriver", No(BUFFER)),
+    ("tlskit-io/src/udp.rs", "UdpDriver", No(BUFFER)),
+    ("tlskit-pki/src/error.rs", "Error", No(STATE)),
+    ("tlskit-pki/src/facts.rs", "Names", No(PUBLIC)),
+    (
+        "tlskit-pki/src/key.rs",
+        "PrivateKey",
+        ViaGeneric("weier.rs", "SecretKey"),
+    ),
+    ("tlskit-pki/src/summary.rs", "Summary", No(PUBLIC)),
+    ("tlskit-cli/src/certs.rs", "CertDisplay", No(PUBLIC)),
+    ("tlskit-cli/src/certs.rs", "LeafCheck", No(STATE)),
+    (
+        "tlskit-cli/src/common.rs",
+        "ClientSettings",
+        ViaGeneric("resume.rs", "Secret"),
+    ),
+    ("tlskit-cli/src/connect.rs", "Ctx", No(BUFFER)),
+    ("tlskit-cli/src/detail.rs", "Engine", No(PUBLIC)),
+    ("tlskit-cli/src/detail.rs", "Detail", No(PUBLIC)),
+    ("tlskit-cli/src/detail.rs", "Retry", No(PUBLIC)),
+    ("tlskit-cli/src/detail.rs", "Fact", No(STATE)),
+    ("tlskit-cli/src/hello.rs", "ClientHello", No(BORROWS)),
+    ("tlskit-cli/src/hello.rs", "ServerHello", No(BORROWS)),
+    ("tlskit-cli/src/keylog.rs", "Tls13Secrets", No(BORROWS)),
+    (
+        "tlskit-cli/src/listen.rs",
+        "Setup",
+        Open("`ticket_key` is copied into a `TicketKey`, which wipes; the copy here is not"),
+    ),
+    ("tlskit-cli/src/observe.rs", "Observation", No(PUBLIC)),
+    ("tlskit-cli/src/observe.rs", "ObserveError", No(PUBLIC)),
+    ("tlskit-cli/src/reach.rs", "Reach", No(PUBLIC)),
+    ("tlskit-cli/src/roots.rs", "Loader", No(PUBLIC)),
+    ("tlskit-cli/src/roots.rs", "Anchor", No(PUBLIC)),
+    ("tlskit-cli/src/roots.rs", "Os", No(STATE)),
+    ("tlskit-cli/src/sct.rs", "Sct", No(PUBLIC)),
+    (
+        "tlskit-cli/src/session.rs",
+        "Stored",
+        Open("`psk` and `main_secret` are plain vectors with no `Drop`"),
+    ),
+    ("tlskit-cli/src/show.rs", "Connection", No(PUBLIC)),
+    ("tlskit-cli/src/show.rs", "Field", No(STATE)),
+    ("tlskit-cli/src/trust.rs", "AuthRecord", No(PUBLIC)),
+    ("tlskit-cli/src/trust.rs", "Pin", No(PUBLIC)),
+];
 
 // ------------------------------------------------------------------ the legacy TLS 1.0 and 1.1 family
 
