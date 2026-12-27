@@ -818,11 +818,15 @@ impl ServerHandshake {
         self.fragment
     }
 
-    /// The client's chain exactly as the Authenticator saw it (opaque DER, leaf first); empty when the client
-    /// presented none.
+    /// The client's chain exactly as the Authenticator saw it (opaque DER, leaf first), once
+    /// [`ServerHandshake::client_authenticated`] is true; empty otherwise.
     #[must_use]
     pub fn client_certificates(&self) -> &[Vec<u8>] {
-        &self.client_chain
+        if self.client_authenticated {
+            &self.client_chain
+        } else {
+            &[]
+        }
     }
 
     /// True while the client presented a certificate and its `CertificateVerify` is the next handshake message
@@ -833,16 +837,21 @@ impl ServerHandshake {
         matches!(self.state, State::WaitCertificateVerify)
     }
 
-    /// True once the client's Certificate and `CertificateVerify` were accepted by the Authenticator.
+    /// True once the Authenticator accepted the client's Certificate and `CertificateVerify` and its Finished
+    /// verified; false again when the connection fails.
     #[must_use]
     pub const fn client_authenticated(&self) -> bool {
         self.client_authenticated
     }
 
-    /// The scheme of the client's accepted `CertificateVerify`.
+    /// The scheme of the client's accepted `CertificateVerify`, once [`ServerHandshake::client_authenticated`].
     #[must_use]
     pub const fn client_signature_scheme(&self) -> Option<SignatureScheme> {
-        self.client_scheme
+        if self.client_authenticated {
+            self.client_scheme
+        } else {
+            None
+        }
     }
 
     /// The client's Certificate (RFC 5246 section 7.4.6): a chain, or none (`handshake_failure` under
@@ -914,8 +923,8 @@ impl ServerHandshake {
                 );
             }
         }
+        // Reported only once the Finished verifies too (`on_client_finished`).
         self.client_scheme = Some(SignatureScheme(scheme));
-        self.client_authenticated = true;
         Ok(())
     }
 
@@ -1340,6 +1349,12 @@ impl ServerHandshake {
             if let Some(c) = self.resumption.as_deref().and_then(|r| r.cache.as_ref()) {
                 c.remove(&self.used_session_id);
             }
+        }
+        // A failed connection reports no client.
+        if self.state == State::Failed {
+            self.client_chain.clear();
+            self.client_scheme = None;
+            self.client_authenticated = false;
         }
         self.master = Secret(Vec::new());
         self.read_keys = None;
@@ -2188,6 +2203,7 @@ impl ServerHandshake {
             return fail(Alert::InternalError, "no write keys");
         };
         self.state = State::Established;
+        self.client_authenticated = self.client_scheme.is_some();
         // Nothing hashes the handshake again, and the client chose its size (a hello may be a quarter megabyte).
         self.transcript = Vec::new();
         out.push(Output::ChangeCipherSpec);

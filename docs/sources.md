@@ -1106,3 +1106,8 @@ Read through `rfc_read`:
 - RFC 5705 (PROPOSED STANDARD, current) §4, whole (the erratum on it is notation, 4395, as recorded above).
 - RFC 7627 (OBSOLETE, superseded by RFC 9846; no errata) §5.4: no exported keys from a session without the extended main secret.
 - Not read for this change: RFC 5764 (`use_srtp` is not built).
+## When a server reports a client's identity (branch `tls12-client-chain-after-finished`, 2026-12-27)
+
+RFC 5246 section 7.4.8 (CertificateVerify covers the handshake messages before it) and section 7.4.9 (the Finished verifies that the key exchange and authentication
+processes were successful; its recipients MUST verify it), read with `rfc_read RFC5246§7.4.8` and `RFC5246§7.4.9`. The same sections of RFC 4346 (TLS 1.1) were
+located with `rfc_outline`; their text was not read again for this change.

@@ -2716,6 +2716,8 @@ fn tls12_the_flights_have_the_order_of_rfc_5246_7_4_4_7_4_6_and_7_4_8() {
     );
     assert_eq!(p.flight[2][4..6], [0x04, 0x03]);
     assert_eq!(deliver12(&mut p.s, &p.flight[..3]), None);
+    p.s.handle_change_cipher_spec(&[1]).unwrap();
+    assert_eq!(deliver12(&mut p.s, &p.flight[3..]), None);
     assert!(p.s.client_authenticated());
     // Without a request: no CertificateRequest, no client Certificate.
     let p = pair12(None);
@@ -2724,6 +2726,52 @@ fn tls12_the_flights_have_the_order_of_rfc_5246_7_4_4_7_4_6_and_7_4_8() {
         [2, 11, 12, 14]
     );
     assert_eq!(p.flight.iter().map(|m| m[0]).collect::<Vec<_>>(), [16, 20]);
+}
+
+/// The client's identity (chain, scheme, `client_authenticated`) is reported by none of the accessors.
+fn reports_no_client12(s: &Server12Hs) {
+    assert!(s.client_certificates().is_empty());
+    assert_eq!(s.client_signature_scheme(), None);
+    assert!(!s.client_authenticated());
+}
+
+#[test]
+fn tls12_a_client_chain_is_reported_only_once_its_finished_verified() {
+    // Nothing is reported after the Certificate, the ClientKeyExchange, the CertificateVerify or the CCS.
+    let mut p = pair12(required());
+    for m in &p.flight[..3] {
+        assert_eq!(deliver12(&mut p.s, core::slice::from_ref(m)), None);
+        reports_no_client12(&p.s);
+    }
+    p.s.handle_change_cipher_spec(&[1]).unwrap();
+    reports_no_client12(&p.s);
+    assert_eq!(deliver12(&mut p.s, &p.flight[3..]), None);
+    assert!(p.s.client_authenticated());
+    assert_eq!(p.s.client_certificates(), client_chain().as_slice());
+    assert_eq!(
+        p.s.client_signature_scheme(),
+        Some(SignatureScheme::ECDSA_SECP256R1_SHA256)
+    );
+    // A connection that then fails reports nobody: the peer's fatal alert, or a failure found outside the engine.
+    assert!(
+        p.s.handle_alert(&[2, Alert::InternalError.to_u8()])
+            .is_err()
+    );
+    reports_no_client12(&p.s);
+    let mut p = pair12(required());
+    assert_eq!(deliver12(&mut p.s, &p.flight[..3]), None);
+    p.s.handle_change_cipher_spec(&[1]).unwrap();
+    assert_eq!(deliver12(&mut p.s, &p.flight[3..]), None);
+    p.s.fail_with(Alert::BadRecordMac);
+    reports_no_client12(&p.s);
+    // A Finished that does not verify.
+    let mut p = pair12(required());
+    assert_eq!(deliver12(&mut p.s, &p.flight[..3]), None);
+    p.s.handle_change_cipher_spec(&[1]).unwrap();
+    let mut finished = p.flight[3].clone();
+    *finished.last_mut().unwrap() ^= 1;
+    assert_eq!(deliver12(&mut p.s, &[finished]), Some(Alert::DecryptError));
+    reports_no_client12(&p.s);
 }
 
 #[test]

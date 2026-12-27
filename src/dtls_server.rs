@@ -438,19 +438,19 @@ impl Server {
         self
     }
 
-    /// True once the client's `Certificate` and `CertificateVerify` were accepted by the Authenticator.
+    /// [`crate::tls12_server::ServerHandshake::client_authenticated`].
     #[must_use]
     pub const fn client_authenticated(&self) -> bool {
         self.engine.client_authenticated()
     }
 
-    /// The client's chain exactly as the Authenticator saw it (opaque DER, leaf first); empty when it sent none.
+    /// [`crate::tls12_server::ServerHandshake::client_certificates`]: empty until the client is authenticated.
     #[must_use]
     pub fn client_certificates(&self) -> &[Vec<u8>] {
         self.engine.client_certificates()
     }
 
-    /// The scheme of the client's accepted `CertificateVerify`.
+    /// The scheme of the client's accepted `CertificateVerify`, once it is authenticated.
     #[must_use]
     pub const fn client_signature_scheme(&self) -> Option<crate::auth::SignatureScheme> {
         self.engine.client_signature_scheme()
