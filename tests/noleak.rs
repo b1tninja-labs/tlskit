@@ -3770,6 +3770,11 @@ const HIDDEN: &[(&str, &str, Wipe)] = &[
     ),
     ("tlskit-cli/src/secrets.rs", "TicketSecret", Own),
     (
+        "tlskit-cli/src/secrets.rs",
+        "Guarded",
+        No("holds no octets: the engine wipes its own secrets, the other field is a failure flag"),
+    ),
+    (
         "tlskit-cli/src/connect.rs",
         "SessionFile",
         Via("tlskit-cli/src/session.rs", "Stored"),
