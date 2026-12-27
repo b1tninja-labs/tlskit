@@ -564,6 +564,35 @@ fn path_mtu_and_record_size() {
 }
 
 #[test]
+fn hello_requests_over_datagrams_queue_one_refusal_until_taken() {
+    // Repeated HelloRequests, several fragments to a record: one refusal is queued until the datagrams are taken.
+    let hr = fragment_message(0, 0, &[], 100).unwrap().remove(0);
+    let mut p = Pair::new(0xc02b, P256, 1200, 0);
+    p.settle_handshake();
+    for _ in 0..3 {
+        let records: Vec<_> = (0..5)
+            .map(|_| p.server.seal(1, ContentType::Handshake, &hr.repeat(20)))
+            .collect();
+        p.to_client(&records);
+        let out = p.client_out();
+        assert_eq!(out.len(), 1, "one datagram for a hundred requests");
+        assert_eq!(alert_of_client(&mut p.server, &out), vec![(1, 100)]);
+    }
+    let records: Vec<_> = (0..5)
+        .map(|_| p.server.seal(1, ContentType::Handshake, &hr))
+        .collect();
+    p.to_client(&records);
+    assert_eq!(p.client.take_datagrams().len(), 1);
+    let d = p.server.seal(1, ContentType::Handshake, &hr);
+    p.to_client(&[d]);
+    assert_eq!(
+        p.client.take_datagrams().len(),
+        1,
+        "answered again after taking"
+    );
+}
+
+#[test]
 fn alerts_over_datagrams() {
     // A rejection by the Authenticator is fatal: one fatal alert record in the current epoch (0, no keys yet), not
     // retransmitted, and the association is over.

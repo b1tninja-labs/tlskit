@@ -16,7 +16,8 @@
 pub enum HelloRequestPolicy {
     /// Say nothing and carry on.
     Ignore,
-    /// Answer with a warning-level `no_renegotiation` alert and carry on (the default).
+    /// Answer with a warning-level `no_renegotiation` alert and carry on (the default). A client queues no second
+    /// alert while the first has not been taken from its output.
     #[default]
     RefuseWithNoRenegotiation,
 }

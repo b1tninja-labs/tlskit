@@ -1093,6 +1093,12 @@ RFC 9846 (`rfc_info`: Proposed Standard, current) section 4.3.8, read with `rfc_
 
 The `ct::eq` comparison of `tls13::Secret` rests on `AGENTS.md` invariant 7 and `ROADMAP.md` D6, not on a specification passage.
 
+## Replies a peer can ask for without end (branch `fanout/keyupdate-coalesce`, 2026-12-27)
+
+Read with `rfc_read`: RFC 9846 §4.7.2 (¶1 the client MUST respond to a post-handshake CertificateRequest) and §4.7.3 (¶4 several
+KeyUpdates received while silent get one answer), §6.2 (`general_error`); RFC 5246 §7.4.1.1 (¶5 a client MAY ignore a HelloRequest or
+answer it with `no_renegotiation`; ¶6 a server SHOULD NOT repeat it). RFC 5246 is obsoleted by RFC 8446 and RFC 9846; it is what
+TLS 1.2 is built from here. The limits on untaken and unacknowledged authentication answers are this library's, not a specification's.
 ## TLS 1.2 server ALPN, `server_name` and exporters (branch `w2d-tls12-alpn-exporter`, 2026-12-27)
 
 Read through `rfc_read`:

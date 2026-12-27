@@ -79,6 +79,13 @@ A bullet that names 0.1.1 as well says so. MD5 and SHA-1 also leave the TLS 1.2 
 * The TLS 1.3 client queued one `KeyUpdate` record for every `KeyUpdate` request, so a server could make a client that
   did not write hold output without end; and it moved its whole input buffer once per record. Requests received while
   the client writes nothing get one answer, and the input is compacted once per `handle_input`.
+* The TLS 1.2 client, the TLS 1.0/1.1 client and the DTLS 1.2 client queued a `no_renegotiation` alert for every
+  `HelloRequest` on an established connection, so a server could make a client that did not write hold output without
+  end. One refusal is queued until the output is taken (also a defect of 0.1.1).
+* The TLS 1.3 client that offered `post_handshake_auth` queued a certificate chain, a signature and a `Finished` for
+  every `CertificateRequest`, without limit (also a defect of 0.1.1). `tls13::Client` now ends the connection with
+  `general_error` at a ninth request while the answers to eight have not been taken, and the DTLS 1.3 client at a
+  seventeenth while the responses to sixteen are unacknowledged; no signature is made for the refused request.
 * A `record_size_limit` (RFC 8449) offered through `tls13::ClientExtension::Raw` was answered by servers and then
   ignored: the client sent records larger than the server's limit. `tls13::Client` now keeps to the limit.
 * The TLS 1.3 server engine (`tls13::ServerHandshake`, a test peer) reported a client's chain as soon as its Certificate

@@ -247,6 +247,9 @@ pub struct Client<A: Authenticator> {
     finished: bool,
     flight: Vec<Item>,
     out: VecDeque<Vec<u8>>,
+    /// A `no_renegotiation` refusal is in the datagrams queued and has not been taken: further `HelloRequest`s add none,
+    /// so a server cannot make a caller that does not write hold one for each it sends.
+    refusal_queued: bool,
     events: VecDeque<Event>,
     /// Datagrams with records of an epoch that has not started.
     future: VecDeque<Vec<u8>>,
@@ -305,6 +308,7 @@ impl<A: Authenticator> Client<A> {
             finished: false,
             flight: Vec::new(),
             out: VecDeque::new(),
+            refusal_queued: false,
             events: VecDeque::new(),
             future: VecDeque::new(),
             early: VecDeque::new(),
@@ -361,6 +365,7 @@ impl<A: Authenticator> Client<A> {
             finished: false,
             flight: Vec::new(),
             out: VecDeque::new(),
+            refusal_queued: false,
             events: VecDeque::new(),
             future: VecDeque::new(),
             early: VecDeque::new(),
@@ -532,7 +537,11 @@ impl<A: Authenticator> Client<A> {
     /// The next datagram to send, if any. Each is at most [`Config::pmtu`] octets (or the size last given to
     /// [`Client::set_pmtu`], for those queued after it).
     pub fn poll_transmit(&mut self) -> Option<Vec<u8>> {
-        self.out.pop_front()
+        let datagram = self.out.pop_front();
+        if self.out.is_empty() {
+            self.refusal_queued = false;
+        }
+        datagram
     }
 
     /// Every datagram queued so far, oldest first, as a list of whole datagrams: each item is one UDP payload (or
@@ -540,6 +549,7 @@ impl<A: Authenticator> Client<A> {
     /// 4.1.1) and is at most [`Config::pmtu`] octets. Equivalent to calling [`Client::poll_transmit`] until it
     /// returns `None`.
     pub fn take_datagrams(&mut self) -> Vec<Vec<u8>> {
+        self.refusal_queued = false;
         self.out.drain(..).collect()
     }
 
@@ -1021,7 +1031,11 @@ impl<A: Authenticator> Client<A> {
                     self.epoch_advanced = true;
                 }
                 Output::Alert { fatal, alert } => {
-                    self.write_alert(fatal, alert);
+                    if alert != Alert::NoRenegotiation
+                        || !core::mem::replace(&mut self.refusal_queued, true)
+                    {
+                        self.write_alert(fatal, alert);
+                    }
                 }
                 Output::Established => {
                     self.finished = true;

@@ -2184,6 +2184,9 @@ pub struct Client<A: Authenticator> {
     output: Vec<u8>,
     /// Lengths of the flights already delimited at the front of `output` (see [`Client::take_flight`]).
     flights: VecDeque<usize>,
+    /// A `no_renegotiation` refusal is in the queued output and has not been taken: further `HelloRequest`s add none,
+    /// so a server cannot make a caller that does not write hold one for each it sends.
+    refusal_queued: bool,
     events: VecDeque<Event>,
     dead: bool,
     peer_closed: bool,
@@ -2227,6 +2230,7 @@ impl<A: Authenticator> Client<A> {
             input: Vec::new(),
             output: Vec::new(),
             flights: VecDeque::new(),
+            refusal_queued: false,
             events: VecDeque::new(),
             dead: false,
             peer_closed: false,
@@ -2263,6 +2267,7 @@ impl<A: Authenticator> Client<A> {
             input: Vec::new(),
             output: Vec::new(),
             flights: VecDeque::new(),
+            refusal_queued: false,
             events: VecDeque::new(),
             dead: false,
             peer_closed: false,
@@ -2290,6 +2295,7 @@ impl<A: Authenticator> Client<A> {
             input: Vec::new(),
             output: Vec::new(),
             flights: VecDeque::new(),
+            refusal_queued: false,
             events: VecDeque::new(),
             dead: false,
             peer_closed: false,
@@ -2371,6 +2377,7 @@ impl<A: Authenticator> Client<A> {
     /// The octets to send to the server, emptied by the call: every flight queued so far, concatenated.
     pub fn take_output(&mut self) -> Vec<u8> {
         self.flights.clear();
+        self.refusal_queued = false;
         core::mem::take(&mut self.output)
     }
 
@@ -2382,6 +2389,9 @@ impl<A: Authenticator> Client<A> {
     /// Windows RDP servers expect. [`Client::take_output`] still returns everything queued, flights concatenated.
     pub fn take_flight(&mut self) -> Option<Vec<u8>> {
         let n = self.flights.pop_front()?;
+        if self.flights.is_empty() {
+            self.refusal_queued = false;
+        }
         Some(self.output.drain(..n).collect())
     }
 
@@ -2673,6 +2683,11 @@ impl<A: Authenticator> Client<A> {
                     self.rx.install(&write_keys_of(&k)?)?;
                 }
                 Output::Alert { fatal, alert } => {
+                    if alert == Alert::NoRenegotiation
+                        && core::mem::replace(&mut self.refusal_queued, true)
+                    {
+                        continue;
+                    }
                     self.write_record(ContentType::Alert, &alert_body(fatal, alert))?;
                     if alert != Alert::CloseNotify {
                         self.events.push_back(Event::AlertSent(alert));

@@ -319,6 +319,11 @@ impl Link {
         self.completed.pop_front()
     }
 
+    /// How many flights of `kind` still wait for an `ACK`.
+    pub(crate) fn count_flights(&self, kind: Kind) -> usize {
+        self.flights.iter().filter(|f| f.kind == kind).count()
+    }
+
     pub(crate) fn has_flight(&self, kind: Kind) -> bool {
         self.flights.iter().any(|f| f.kind == kind)
     }
