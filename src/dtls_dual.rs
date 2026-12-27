@@ -291,6 +291,38 @@ impl<A: Authenticator> Client<A> {
         }
     }
 
+    /// The application protocol the server selected in ALPN, once known.
+    #[must_use]
+    pub fn alpn_protocol(&self) -> Option<Vec<u8>> {
+        match &self.which {
+            Which::Probe(_) | Which::Switching => None,
+            Which::V13(c) => c.alpn_protocol().map(<[u8]>::to_vec),
+            Which::V12(c) => c.alpn_protocol(),
+        }
+    }
+
+    /// The keying material exporter of whichever version the association settled on: RFC 9846 section 7.5 for DTLS
+    /// 1.3, where an absent context is the empty one, and RFC 5705 for DTLS 1.2.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] before the handshake is complete; the errors of the engine's exporter, including
+    /// [`Error::Unsupported`] for a DTLS 1.2 association without the extended main secret.
+    pub fn export_keying_material(
+        &self,
+        label: &[u8],
+        context: Option<&[u8]>,
+        length: usize,
+    ) -> Result<Vec<u8>> {
+        match &self.which {
+            Which::Probe(_) | Which::Switching => {
+                Err(Error::Invalid("the handshake is not complete"))
+            }
+            Which::V13(c) => c.export_keying_material(label, context.unwrap_or(&[]), length),
+            Which::V12(c) => c.export_keying_material(label, context, length),
+        }
+    }
+
     /// True once the handshake is complete and until the association ends.
     #[must_use]
     pub fn is_established(&self) -> bool {
@@ -578,6 +610,36 @@ impl<S: Signer> Server<S> {
             SWhich::Undecided(_) => None,
             SWhich::V13(_) => Some(Version::Dtls13),
             SWhich::V12(_) => Some(Version::Dtls12),
+        }
+    }
+
+    /// The application protocol selected in ALPN, once known.
+    #[must_use]
+    pub fn alpn_protocol(&self) -> Option<&[u8]> {
+        match &self.which {
+            SWhich::Undecided(_) => None,
+            SWhich::V13(s) => s.alpn_protocol(),
+            SWhich::V12(s) => s.alpn_protocol(),
+        }
+    }
+
+    /// The keying material exporter of whichever version the association settled on: RFC 9846 section 7.5 for DTLS
+    /// 1.3, where an absent context is the empty one, and RFC 5705 for DTLS 1.2.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] before the handshake is complete; the errors of the engine's exporter, including
+    /// [`Error::Unsupported`] for a DTLS 1.2 association without the extended main secret.
+    pub fn export_keying_material(
+        &self,
+        label: &[u8],
+        context: Option<&[u8]>,
+        length: usize,
+    ) -> Result<Vec<u8>> {
+        match &self.which {
+            SWhich::Undecided(_) => Err(Error::Invalid("the handshake is not complete")),
+            SWhich::V13(s) => s.export_keying_material(label, context.unwrap_or(&[]), length),
+            SWhich::V12(s) => s.export_keying_material(label, context, length),
         }
     }
 

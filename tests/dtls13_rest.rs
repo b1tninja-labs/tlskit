@@ -2414,3 +2414,65 @@ fn a_dual_stack_server_keeps_nothing_for_an_unproven_address() {
     );
     assert_eq!(table.len(), 2);
 }
+
+#[test]
+fn the_dual_stack_engines_forward_alpn_and_the_exporter() {
+    let label = b"EXTRACTOR-dtls_srtp";
+    let h2 = vec![b"h2".to_vec()];
+    let dual_client = || {
+        let mut cfg = dual_config(1200);
+        cfg.v13.alpn = h2.clone();
+        cfg.v12.tls.alpn = h2.clone();
+        DualClient::new(cfg, random(1), tls12_random(1), DualAuth::default(), 0).unwrap()
+    };
+    let s13 = || {
+        let mut cfg = server_cfg(1200);
+        cfg.alpn = h2.clone();
+        new_server(cfg, 51)
+    };
+    let s12 = || {
+        let mut tls = ServerConfig::new(vec![Credential::ecdhe(big_chain(), Box::new(signer()))]);
+        tls.alpn = h2.clone();
+        let c = Server12Config::new(tls, ADDRESS.to_vec(), SECRET);
+        Server12::new(c, tls12_random(61)).unwrap()
+    };
+    // The dual client against each version.
+    for v13 in [true, false] {
+        let mut c = dual_client();
+        assert!(c.export_keying_material(label, None, 60).is_err());
+        assert_eq!(c.alpn_protocol(), None);
+        let server: Vec<u8> = if v13 {
+            let mut s = s13();
+            duel(&mut c, &mut s, &lossless(), 1, 300_000);
+            s.export_keying_material(label, &[], 60).unwrap()
+        } else {
+            let mut s = Plain12Server(s12());
+            duel(&mut c, &mut s, &lossless(), 1, 300_000);
+            s.0.export_keying_material(label, None, 60).unwrap()
+        };
+        assert_eq!(c.export_keying_material(label, None, 60).unwrap(), server);
+        assert_eq!(c.alpn_protocol(), Some(b"h2".to_vec()), "v13 {v13}");
+    }
+    // The dual server against each version.
+    for v13 in [true, false] {
+        let mut s = DualServer::new(Some(s13()), Some(s12())).unwrap();
+        assert!(s.export_keying_material(label, None, 60).is_err());
+        assert_eq!(s.alpn_protocol(), None);
+        let client: Vec<u8> = if v13 {
+            let mut cfg = client_cfg(1200);
+            cfg.alpn = h2.clone();
+            let mut c = Plain13Client(new_client(cfg, 2));
+            duel(&mut c, &mut s, &lossless(), 2, 300_000);
+            c.0.export_keying_material(label, &[], 60).unwrap()
+        } else {
+            let mut cfg = dual_config(1200).v12;
+            cfg.tls.alpn = h2.clone();
+            let c = tlskit::dtls::Client::new(cfg, tls12_random(3), DualAuth::default(), 0);
+            let mut c = Plain12Client(c.unwrap());
+            duel(&mut c, &mut s, &lossless(), 3, 300_000);
+            c.0.export_keying_material(label, None, 60).unwrap()
+        };
+        assert_eq!(s.export_keying_material(label, None, 60).unwrap(), client);
+        assert_eq!(s.alpn_protocol(), Some(&b"h2"[..]), "v13 {v13}");
+    }
+}

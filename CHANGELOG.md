@@ -125,7 +125,8 @@ New public fields on structs that are not `non_exhaustive` (a struct literal tha
 | `tlskit` | `dtls::Config` | `connection_id` |
 | `tlskit` | `dtls_server::Config` | `connection_id` |
 | `tlskit` | `tls::ConfigBuilder` | `certificate_authorities` |
-| `tlskit` | `tls12_server::Credential` | `sct_list` |
+| `tlskit` | `tls12_server::Credential` | `sct_list`, `server_names` |
+| `tlskit` | `tls12_server::ServerConfig` | `alpn`, `unrecognized_name` |
 | `tlskit` | `tls13_server::CredentialInfo` | `issuers` |
 | `tlskit` | `tls13_server::CredentialRequest` | `certificate_authorities` |
 | `tlskit` | `tls13_server::ServerCredential` | `issuers`, `sct_list` |
@@ -197,6 +198,14 @@ Behaviour of `tls13::Client` and `tls13::Handshake` (the hardening of the TLS 1.
   `forgery_count` of the old one now gets `None`.
 
 ### Added
+
+* The TLS 1.2 server (`tls12_server`, so also `tls::Server` and the DTLS 1.2 server) negotiates ALPN
+  (`ServerConfig::alpn`, `alpn_protocol()`): its first preference that the client offers, `no_application_protocol` when
+  there is none (RFC 7301). It chooses the credential by `server_name` (`Credential::with_server_names`,
+  `ServerConfig::unrecognized_name`, the rule of `tls13_server::NameSelector`). `tlskit listen --alpn` is now enforced for
+  TLS 1.2 clients too: one that offers only other protocols is refused.
+* Keying material exporters (RFC 5705) on `tls12_server::ServerHandshake`, `dtls::Client` and `dtls_server::Server`,
+  and `export_keying_material` and `alpn_protocol` on both `dtls_dual` types; `dtls_server::Server::alpn_protocol`.
 
 * `tlskit cert HOST:PORT` looks at a server without a trust decision: one handshake, no application data, then the chain
   (subject, issuer, validity, key, serial, names, the SHA-256 fingerprints of each certificate and of its public key, the

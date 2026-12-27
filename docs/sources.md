@@ -1092,3 +1092,17 @@ FIPS 203 (the record above) section 3.3, read with `nist_read fips203§3.3` (`ci
 RFC 9846 (`rfc_info`: Proposed Standard, current) section 4.3.8, read with `rfc_read RFC9846§4.3.8`: ¶8 (each KeyShareEntry corresponds to a group of `supported_groups`, in the same order; the shares MAY be a non-contiguous subset and MAY omit the most preferred groups), ¶10 (the `key_exchange` values are generated independently; no two entries for one group), ¶11 (a key share is not reused across connections) and ¶15 (after a HelloRetryRequest the new ClientHello's `key_share` holds only a new KeyShareEntry for the selected group). Used for the claim that a client needs a key pair only for the groups whose share it sends and for the group a HelloRetryRequest selects. Nothing on the wire changes.
 
 The `ct::eq` comparison of `tls13::Secret` rests on `AGENTS.md` invariant 7 and `ROADMAP.md` D6, not on a specification passage.
+
+## TLS 1.2 server ALPN, `server_name` and exporters (branch `w2d-tls12-alpn-exporter`, 2026-12-27)
+
+Read through `rfc_read`:
+
+- RFC 7301 (PROPOSED STANDARD, current) §3.1 and §3.2, whole: the `ProtocolNameList`, exactly one name in the ServerHello, the
+  abbreviated handshake of figure 2, ¶17 (the protocol belongs to the connection and not to the session: nothing is stored in
+  a session or ticket), the server's preference and the fatal `no_application_protocol`.
+- RFC 6066 (PROPOSED STANDARD, current) §3, whole: ¶7 (`unrecognized_name` or continue), ¶13 (an empty `server_name` in the
+  server hello when the name guided the choice), ¶14 (no resumption under another name; no `server_name` in the server hello
+  of a resumed session).
+- RFC 5705 (PROPOSED STANDARD, current) §4, whole (the erratum on it is notation, 4395, as recorded above).
+- RFC 7627 (OBSOLETE, superseded by RFC 9846; no errata) §5.4: no exported keys from a session without the extended main secret.
+- Not read for this change: RFC 5764 (`use_srtp` is not built).

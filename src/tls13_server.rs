@@ -413,6 +413,35 @@ fn name_matches(pattern: &str, name: &str) -> bool {
     }
 }
 
+/// Which credentials the client's `server_name` leaves in play, by the rule of [`NameSelector`], and whether the name
+/// guided that: `names` holds each credential's [`ServerCredential::server_names`]. The TLS 1.2 server shares it.
+pub(crate) fn name_pool(
+    names: &[&[String]],
+    server_name: Option<&str>,
+    unrecognized_name: UnrecognizedNamePolicy,
+) -> core::result::Result<(Vec<usize>, bool), Alert> {
+    let all = || -> Vec<usize> { (0..names.len()).collect() };
+    let catch_all: Vec<usize> = (0..names.len()).filter(|&i| names[i].is_empty()).collect();
+    Ok(match server_name {
+        Some(n) => {
+            let serving: Vec<usize> = (0..names.len())
+                .filter(|&i| names[i].iter().any(|p| name_matches(p, n)))
+                .collect();
+            if !serving.is_empty() {
+                (serving, true)
+            } else if !catch_all.is_empty() {
+                (catch_all, true)
+            } else if unrecognized_name == UnrecognizedNamePolicy::Abort {
+                return Err(Alert::UnrecognizedName);
+            } else {
+                (all(), false)
+            }
+        }
+        None if catch_all.is_empty() => (all(), false),
+        None => (catch_all, false),
+    })
+}
+
 /// The selector [`ServerHandshake::new_with_credentials`] installs: the credentials whose
 /// [`ServerCredential::server_names`] serve the client's name, else the catch-all credentials (those with no names);
 /// when the client sent no name, the catch-all credentials, or all of them when there is none; when the client's name
@@ -429,33 +458,12 @@ impl CredentialSelector for NameSelector {
         request: &CredentialRequest,
         candidates: &[CredentialInfo<'_>],
     ) -> core::result::Result<CredentialChoice, Alert> {
-        let all = || -> Vec<usize> { (0..candidates.len()).collect() };
-        let catch_all: Vec<usize> = (0..candidates.len())
-            .filter(|&i| candidates[i].server_names.is_empty())
-            .collect();
-        let (pool, name_used) = match &request.server_name {
-            Some(n) => {
-                let named: Vec<usize> = (0..candidates.len())
-                    .filter(|&i| {
-                        candidates[i]
-                            .server_names
-                            .iter()
-                            .any(|p| name_matches(p, n))
-                    })
-                    .collect();
-                if !named.is_empty() {
-                    (named, true)
-                } else if !catch_all.is_empty() {
-                    (catch_all, true)
-                } else if request.unrecognized_name == UnrecognizedNamePolicy::Abort {
-                    return Err(Alert::UnrecognizedName);
-                } else {
-                    (all(), false)
-                }
-            }
-            None if catch_all.is_empty() => (all(), false),
-            None => (catch_all, false),
-        };
+        let names: Vec<&[String]> = candidates.iter().map(|c| c.server_names).collect();
+        let (pool, name_used) = name_pool(
+            &names,
+            request.server_name.as_deref(),
+            request.unrecognized_name,
+        )?;
         let signs = |i: &usize| {
             request
                 .signature_algorithms

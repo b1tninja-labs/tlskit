@@ -838,8 +838,7 @@ suites and groups. Externally provisioned PSKs are library-only.
   size limit** is offered (`record_size_limit` is not implemented). The certificate request of a TLS 1.0 or 1.1 server is not
   reported. `ROADMAP.md` has an open row for each.
 * Encrypted private keys are refused (above); no password input path exists.
-* `listen` serves one connection at a time and is a test peer; `dtls listen` serves one association; the TLS 1.2 test
-  server has no ALPN; `listen --groups` serves `secp521r1` (TLS 1.3 and 1.2) and the ffdhe groups (TLS 1.3 only, RFC 10015),
+* `listen` serves one connection at a time and is a test peer; `dtls listen` serves one association; `listen --groups` serves `secp521r1` (TLS 1.3 and 1.2) and the ffdhe groups (TLS 1.3 only, RFC 10015),
   each only when named (the defaults are unchanged).
 * Keys: `--key` of `listen`, `dtls listen` and `connect --cert` reads RSA, **RSASSA-PSS** (`id-RSASSA-PSS` PKCS#8, signed with
   `rsa_pss_pss_*`, and only with the hash its parameters name), P-256, P-384 and **P-521** keys. A leaf with such a key is
