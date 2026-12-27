@@ -13,13 +13,17 @@ use std::time::{Duration, Instant};
 
 use support::{AcceptAll, NAME, RejectAll};
 use tlskit::auth::{Authenticator, ProtocolVersion, ServerAuth, Verdict};
+use tlskit::dtls13_psk::{PskOffer, ServerPsk};
 use tlskit::signer::EcdsaSigner;
 use tlskit::tls::{self, Event};
 use tlskit::tls12_msg::CipherSuite as Suite12;
+use tlskit::tls13_server_resume::{
+    AntiReplay, EarlyDataPolicy, ReplayDefence, ReplayQuery, Resumption13, TicketKey,
+};
 use tlskit::{Alert, dtls, dtls_dual, dtls13_client, dtls13_server, p256, tls12, tls13};
 use tlskit_io::DriveError;
 use tlskit_io::clock::MonotonicClock;
-use tlskit_io::engine::{DatagramEngine, StreamEngine};
+use tlskit_io::engine::{DatagramEngine, DatagramEvent, StreamEngine};
 use tlskit_io::random;
 use tlskit_io::tcp::TcpDriver;
 use tlskit_io::udp::UdpDriver;
@@ -457,8 +461,11 @@ impl DatagramEngine for Recorder {
     fn poll_transmit(&mut self) -> Option<Vec<u8>> {
         None
     }
-    fn poll_event(&mut self) -> Option<Event> {
-        self.0.take().map(Event::ApplicationData)
+    fn poll_event(&mut self) -> Option<DatagramEvent> {
+        self.0
+            .take()
+            .map(Event::ApplicationData)
+            .map(DatagramEvent::Event)
     }
     fn send_application_data(&mut self, _: u64, _: &[u8]) -> tlskit::Result<()> {
         Ok(())
@@ -511,6 +518,105 @@ fn a_tls13_engine_client_reads_through_the_read_impl() {
     assert_eq!(&got, b"engine");
     c.close().unwrap();
     let _ = h.join().unwrap();
+}
+
+/// The replay defence of the test: it remembers nothing, which a real server must not do.
+struct NoDefence;
+
+impl AntiReplay for NoDefence {
+    fn record(&mut self, _: &ReplayQuery<'_>) -> bool {
+        true
+    }
+}
+
+fn server13_with_early_data(peer: SocketAddr) -> dtls13_server::Server<EcdsaSigner> {
+    let resumption = Resumption13::new(
+        TicketKey::new([0x5c; 32]),
+        Box::new(random::fail_closed().0),
+    );
+    server13(peer).with_psks(ServerPsk {
+        resumption: Some(resumption),
+        early_data: Some(EarlyDataPolicy::new(
+            1000,
+            ReplayDefence::ClientHelloRecording(Box::new(NoDefence)),
+        )),
+        skip_cookie_for_psk: true,
+        ..ServerPsk::default()
+    })
+}
+
+fn psk_client(clock: MonotonicClock, offer: PskOffer) -> dtls13_client::Client<AcceptAll> {
+    dtls13_client::Client::new_with_psks(
+        client13_config(),
+        random::boxed(),
+        AcceptAll,
+        clock.now_ms(),
+        offer,
+    )
+    .unwrap()
+}
+
+/// A full handshake that leaves the client a ticket, then a resumption whose 0-RTT record the server's driver must not
+/// lose, nor hand out as ordinary data.
+fn early_data_reaches_the_caller<S: DatagramEngine + Send + 'static>(
+    server: impl Fn(SocketAddr) -> S,
+) {
+    let clock = MonotonicClock::new();
+    let (a, b) = pair();
+    let engine = server(a.local_addr().unwrap());
+    let h = std::thread::spawn(move || {
+        let mut d = UdpDriver::new(engine, b, clock)?;
+        d.handshake(T)?;
+        let data = d.recv(T)?.expect("data");
+        d.send(&data)
+    });
+    let offer = PskOffer {
+        request_tickets: true,
+        ..PskOffer::default()
+    };
+    let mut first = UdpDriver::new(psk_client(clock, offer), a, clock).unwrap();
+    first.handshake(T).unwrap();
+    first.send(b"first").unwrap();
+    first.recv(T).unwrap();
+    h.join().unwrap().unwrap();
+    let ticket = first.engine_mut().take_tickets().remove(0);
+
+    let (a, b) = pair();
+    let engine = server(a.local_addr().unwrap());
+    let h = std::thread::spawn(move || {
+        let mut d = UdpDriver::new(engine, b, clock)?;
+        // The handshake does not go past the early data by itself.
+        assert!(matches!(d.handshake(T), Err(DriveError::EarlyData)));
+        // Nor does any other receiving call, however often, until it is taken.
+        assert!(matches!(d.recv(T), Err(DriveError::EarlyData)));
+        assert!(matches!(d.next_event(T), Err(DriveError::EarlyData)));
+        assert_eq!(d.take_early_data(), [b"zero rtt".to_vec()]);
+        d.handshake(T)?;
+        let data = d.recv(T)?.expect("data");
+        d.send(&data)?;
+        assert_eq!(d.take_early_data(), Vec::<Vec<u8>>::new());
+        Ok::<_, DriveError>(data)
+    });
+    let offer = PskOffer {
+        ticket: Some(ticket),
+        early_data: true,
+        ..PskOffer::default()
+    };
+    let mut engine = psk_client(clock, offer);
+    engine.send_early_data(b"zero rtt").unwrap();
+    let mut c = UdpDriver::new(engine, a, clock).unwrap();
+    c.handshake(T).unwrap();
+    c.send(b"one rtt").unwrap();
+    assert_eq!(c.recv(T).unwrap().as_deref(), Some(&b"one rtt"[..]));
+    assert_eq!(h.join().unwrap().unwrap(), b"one rtt");
+}
+
+#[test]
+fn early_data_is_never_lost_and_never_passes_as_application_data() {
+    early_data_reaches_the_caller(server13_with_early_data);
+    early_data_reaches_the_caller(|peer| {
+        dtls_dual::Server::new(Some(server13_with_early_data(peer)), None).unwrap()
+    });
 }
 
 #[test]

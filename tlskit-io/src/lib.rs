@@ -45,6 +45,9 @@ pub enum DriveError {
     Closed,
     /// The Authenticator answered `Defer`: resolve it on the engine and call again.
     AuthenticationNeeded,
+    /// 0-RTT data is waiting (DTLS 1.3 server): read it with [`udp::UdpDriver::take_early_data`] and call again. It can
+    /// be replayed.
+    EarlyData,
 }
 
 impl fmt::Display for DriveError {
@@ -57,6 +60,7 @@ impl fmt::Display for DriveError {
             Self::Truncated => f.write_str("the transport ended without close_notify"),
             Self::Closed => f.write_str("the peer closed the connection"),
             Self::AuthenticationNeeded => f.write_str("authentication verdict deferred"),
+            Self::EarlyData => f.write_str("0-RTT data is waiting to be read"),
         }
     }
 }

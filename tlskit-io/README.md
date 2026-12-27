@@ -44,9 +44,11 @@ fn fetch(trust: impl Authenticator) -> Result<Vec<u8>, Box<dyn std::error::Error
 ## Drivers and examples
 
 * `TcpDriver` runs `tls::Client`, `tls::Server`, the TLS 1.3 and TLS 1.2 client and server engines.
-* `UdpDriver` runs the DTLS 1.2, DTLS 1.3 and dual-stack (`dtls_dual`) clients and servers. It passes over the events
-  that have no `tls::Event` (session tickets, key updates, connection IDs, post-handshake authentication, 0-RTT data): a
-  caller that needs them drives the engine itself, and must not enable early data on a server driven this way.
+* `UdpDriver` runs the DTLS 1.2, DTLS 1.3 and dual-stack (`dtls_dual`) clients and servers. 0-RTT data is never handed
+  out as application data: while some is waiting the receiving calls fail with `DriveError::EarlyData`, and
+  `take_early_data` returns it (it can be replayed). Events that carry no data and have no `tls::Event` (session tickets,
+  key updates, connection IDs, post-handshake authentication) are passed over. A client that sent early data asks
+  `early_data_state()` whether the server took it.
 * `cargo run -p tlskit-io --example tcp_echo` (also `nonblocking`, `dtls_echo`), from a checkout of the repository.
 
 ## Status and limits

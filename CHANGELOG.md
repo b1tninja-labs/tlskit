@@ -121,6 +121,8 @@ The DTLS 1.3 server engines and the association table (found by the audit of 202
 `tlskit-io`:
 
 * `DatagramEngine::send_application_data` takes the time first, `(now_ms, data)`, as the DTLS 1.3 engines do.
+* `DatagramEngine::poll_event` returns `engine::DatagramEvent` (an event, or 0-RTT early data).
+* `DriveError` has the variant `EarlyData`.
 * `UdpDriver` receives datagrams of up to 18 445 octets (the longest DTLS 1.2 record) where it took 65 535, and drops a
   longer one; `UdpDriver::set_max_datagram` raises the limit.
 * `DriveError` displays a TLS error with `Display` (`TLS error: alert BadCertificate (42)`) where it used `Debug`, and has
@@ -207,8 +209,9 @@ Behaviour of `tls13::Client` and `tls13::Handshake` (the hardening of the TLS 1.
 ### Added
 
 * `tlskit-io`: `DatagramEngine` is implemented for the DTLS 1.3 client and server and for the dual-stack ones
-  (`dtls_dual`), so `UdpDriver` runs them. Events that have no `tls::Event` (session tickets, key updates, connection IDs,
-  post-handshake authentication, 0-RTT data) are passed over; do not enable early data on a server driven this way.
+  (`dtls_dual`), so `UdpDriver` runs them. 0-RTT data is never handed out as application data: while some is waiting the
+  receiving calls fail with `DriveError::EarlyData` until `UdpDriver::take_early_data` reads it. Events that carry no data
+  and have no `tls::Event` (session tickets, key updates, connection IDs, post-handshake authentication) are passed over.
 * `tlskit-io`: `StreamEngine` is implemented for the combined server `tls::Server`.
 * `tlskit-io`: `TcpDriver::connect` (the server name is the host unless the configuration names another), `Read` and
   `Write` for `TcpDriver` (a stream cut without `close_notify` is `UnexpectedEof`), `set_io_timeout`, `set_read_size` and

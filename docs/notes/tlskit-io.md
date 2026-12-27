@@ -50,7 +50,9 @@ workspace (owner decision 2026-12-04; `docs/notes/workspace.md`).
   verdict on `engine_mut()` and call again).
 - W2-G (audit, 2026-12-27): `DatagramEngine::send_application_data` takes `now_ms` (the DTLS 1.3 timers start from it).
   `key_update` stays off the trait: it is a call on `engine_mut()` with the driver's clock. DTLS 1.3 events with no
-  `tls::Event` are consumed by `poll_event`. `TcpDriver::connect` builds the engine before it dials and keeps an explicit
+  `tls::Event` that carry no data are consumed by `poll_event`. 0-RTT data is `engine::DatagramEvent::EarlyData`; the
+  driver holds it and fails every receiving call with `DriveError::EarlyData` until `take_early_data`, so it cannot be
+  lost unnoticed or mistaken for application data (a queue a caller may forget to read was rejected). `TcpDriver::connect` builds the engine before it dials and keeps an explicit
   `server_name`. `Read`/`Write` buffer one record and are bounded by `set_io_timeout` (30 s). The UDP receive buffer is
   one octet longer than the limit, so that a datagram the system cut off is recognised; Windows reports it as error
   10040 instead (`WSAEMSGSIZE`, from memory: unverified, and only the test on Windows exercises it).

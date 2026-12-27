@@ -44,6 +44,27 @@ pub trait StreamEngine {
     fn is_established(&self) -> bool;
 }
 
+/// What a [`DatagramEngine`] reports.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(clippy::module_name_repetitions)]
+pub enum DatagramEvent {
+    /// An event every engine has.
+    Event(Event),
+    /// 0-RTT application data a DTLS 1.3 server accepted. An attacker can replay it unless the server's replay defence
+    /// holds, and it arrives before the handshake is complete, so it is never [`Event::ApplicationData`].
+    EarlyData(EarlyData),
+}
+
+/// The octets of one 0-RTT record. `Debug` shows only the length: they are plaintext.
+#[derive(Clone, PartialEq, Eq)]
+pub struct EarlyData(pub Vec<u8>);
+
+impl std::fmt::Debug for EarlyData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "EarlyData({} octets)", self.0.len())
+    }
+}
+
 /// A datagram engine with timers (DTLS over UDP).
 pub trait DatagramEngine {
     /// Consumes one datagram at `now_ms`.
@@ -62,8 +83,8 @@ pub trait DatagramEngine {
     fn next_deadline(&self) -> Option<u64>;
     /// The next datagram to send.
     fn poll_transmit(&mut self) -> Option<Vec<u8>>;
-    /// The next event.
-    fn poll_event(&mut self) -> Option<Event>;
+    /// The next event, or early data.
+    fn poll_event(&mut self) -> Option<DatagramEvent>;
     /// Queues application data at `now_ms` (DTLS 1.3 starts timers from it; DTLS 1.2 does not use it).
     ///
     /// # Errors
@@ -113,26 +134,30 @@ fn from12(e: tls12::Event) -> Event {
 }
 
 /// The DTLS 1.3 events a driver can report. The others (session tickets, key updates, connection IDs, path
-/// validation, post-handshake authentication and 0-RTT data) have no [`Event`] and are `None`.
-fn from_dtls13(e: dtls13_client::Event) -> Option<Event> {
+/// validation, post-handshake authentication, and whether early data was accepted) carry no application data, have no
+/// [`Event`] and are `None`.
+fn from_dtls13(e: dtls13_client::Event) -> Option<DatagramEvent> {
     use dtls13_client::Event as E;
-    match e {
-        E::HandshakeComplete => Some(Event::HandshakeComplete),
-        E::ApplicationData(d) => Some(Event::ApplicationData(d)),
-        E::Alert(a) => Some(Event::AlertReceived(a)),
-        E::Closed => Some(Event::PeerClosed),
-        _ => None,
-    }
+    let event = match e {
+        E::EarlyData(d) => return Some(DatagramEvent::EarlyData(EarlyData(d))),
+        E::HandshakeComplete => Event::HandshakeComplete,
+        E::ApplicationData(d) => Event::ApplicationData(d),
+        E::Alert(a) => Event::AlertReceived(a),
+        E::Closed => Event::PeerClosed,
+        _ => return None,
+    };
+    Some(DatagramEvent::Event(event))
 }
 
-fn from_dual(e: dtls_dual::Event) -> Option<Event> {
-    match e {
-        dtls_dual::Event::HandshakeComplete { .. } => Some(Event::HandshakeComplete),
-        dtls_dual::Event::ApplicationData(d) => Some(Event::ApplicationData(d)),
-        dtls_dual::Event::Alert(a) => Some(Event::AlertReceived(a)),
-        dtls_dual::Event::Closed => Some(Event::PeerClosed),
-        dtls_dual::Event::Dtls13(e) => from_dtls13(e),
-    }
+fn from_dual(e: dtls_dual::Event) -> Option<DatagramEvent> {
+    let event = match e {
+        dtls_dual::Event::HandshakeComplete { .. } => Event::HandshakeComplete,
+        dtls_dual::Event::ApplicationData(d) => Event::ApplicationData(d),
+        dtls_dual::Event::Alert(a) => Event::AlertReceived(a),
+        dtls_dual::Event::Closed => Event::PeerClosed,
+        dtls_dual::Event::Dtls13(e) => return from_dtls13(e),
+    };
+    Some(DatagramEvent::Event(event))
 }
 
 fn from_dtls(e: dtls::Event) -> Event {
@@ -298,8 +323,10 @@ impl<A: Authenticator> DatagramEngine for dtls::Client<A> {
     fn poll_transmit(&mut self) -> Option<Vec<u8>> {
         dtls::Client::poll_transmit(self)
     }
-    fn poll_event(&mut self) -> Option<Event> {
-        dtls::Client::poll_event(self).map(from_dtls)
+    fn poll_event(&mut self) -> Option<DatagramEvent> {
+        dtls::Client::poll_event(self)
+            .map(from_dtls)
+            .map(DatagramEvent::Event)
     }
     fn send_application_data(&mut self, _now_ms: u64, data: &[u8]) -> Result<()> {
         dtls::Client::send_application_data(self, data)
@@ -328,8 +355,10 @@ impl DatagramEngine for dtls_server::Server {
     fn poll_transmit(&mut self) -> Option<Vec<u8>> {
         dtls_server::Server::poll_transmit(self)
     }
-    fn poll_event(&mut self) -> Option<Event> {
-        dtls_server::Server::poll_event(self).map(from_dtls)
+    fn poll_event(&mut self) -> Option<DatagramEvent> {
+        dtls_server::Server::poll_event(self)
+            .map(from_dtls)
+            .map(DatagramEvent::Event)
     }
     fn send_application_data(&mut self, _now_ms: u64, data: &[u8]) -> Result<()> {
         dtls_server::Server::send_application_data(self, data)
@@ -345,9 +374,9 @@ impl DatagramEngine for dtls_server::Server {
     }
 }
 
-// DTLS 1.3, and the engines that serve DTLS 1.3 or 1.2. What `Event` cannot express is consumed and dropped by
-// `poll_event`: a caller that needs session tickets, connection IDs, post-handshake authentication or 0-RTT data drives
-// the engine itself. Do not enable early data on a server driven this way.
+// DTLS 1.3, and the engines that serve DTLS 1.3 or 1.2. What carries no application data and has no `Event` is consumed
+// and dropped by `poll_event`: a caller that needs session tickets, connection IDs or post-handshake authentication drives
+// the engine itself. 0-RTT data is passed on as `DatagramEvent::EarlyData`.
 
 impl<A: Authenticator> DatagramEngine for dtls13_client::Client<A> {
     fn handle_datagram(&mut self, now_ms: u64, datagram: &[u8]) -> Result<()> {
@@ -362,7 +391,7 @@ impl<A: Authenticator> DatagramEngine for dtls13_client::Client<A> {
     fn poll_transmit(&mut self) -> Option<Vec<u8>> {
         dtls13_client::Client::poll_transmit(self)
     }
-    fn poll_event(&mut self) -> Option<Event> {
+    fn poll_event(&mut self) -> Option<DatagramEvent> {
         // The events with no `Event` are passed over, so that `None` still means "nothing is queued".
         std::iter::from_fn(|| dtls13_client::Client::poll_event(self)).find_map(from_dtls13)
     }
@@ -393,7 +422,7 @@ impl<S: Signer13> DatagramEngine for dtls13_server::Server<S> {
     fn poll_transmit(&mut self) -> Option<Vec<u8>> {
         dtls13_server::Server::poll_transmit(self)
     }
-    fn poll_event(&mut self) -> Option<Event> {
+    fn poll_event(&mut self) -> Option<DatagramEvent> {
         // The events with no `Event` are passed over, so that `None` still means "nothing is queued".
         std::iter::from_fn(|| dtls13_server::Server::poll_event(self)).find_map(from_dtls13)
     }
@@ -424,7 +453,7 @@ impl<A: Authenticator> DatagramEngine for dtls_dual::Client<A> {
     fn poll_transmit(&mut self) -> Option<Vec<u8>> {
         dtls_dual::Client::poll_transmit(self)
     }
-    fn poll_event(&mut self) -> Option<Event> {
+    fn poll_event(&mut self) -> Option<DatagramEvent> {
         // The events with no `Event` are passed over, so that `None` still means "nothing is queued".
         std::iter::from_fn(|| dtls_dual::Client::poll_event(self)).find_map(from_dual)
     }
@@ -455,7 +484,7 @@ impl<S: Signer13> DatagramEngine for dtls_dual::Server<S> {
     fn poll_transmit(&mut self) -> Option<Vec<u8>> {
         dtls_dual::Server::poll_transmit(self)
     }
-    fn poll_event(&mut self) -> Option<Event> {
+    fn poll_event(&mut self) -> Option<DatagramEvent> {
         // The events with no `Event` are passed over, so that `None` still means "nothing is queued".
         std::iter::from_fn(|| dtls_dual::Server::poll_event(self)).find_map(from_dual)
     }

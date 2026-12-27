@@ -796,6 +796,12 @@ pub fn classify(e: &DriveError, rec: &AuthRecord, handshake: bool) -> Failure {
             message: "the verdict was deferred, which this tool never does".to_owned(),
             alert: None,
         },
+        DriveError::EarlyData => Failure {
+            code: exit::FAILURE,
+            kind: "protocol_error",
+            message: "0-RTT data arrived, which this tool never asks for".to_owned(),
+            alert: None,
+        },
     }
 }
 

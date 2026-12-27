@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use tlskit::tls::Event;
 
 use crate::clock::MonotonicClock;
-use crate::engine::DatagramEngine;
+use crate::engine::{DatagramEngine, DatagramEvent};
 use crate::{DriveError, handshake_step, recv_step};
 
 /// Runs a [`DatagramEngine`] over a connected [`UdpSocket`]: sends what the engine queues, calls its
@@ -19,12 +19,17 @@ use crate::{DriveError, handshake_step, recv_step};
 /// system reports on a connected socket (`ConnectionReset`, `ConnectionRefused`) is ignored: UDP is unreliable, and
 /// the retransmission budget of the engine, or the caller's timeout, ends a handshake nobody answers.
 ///
+/// 0-RTT data (a DTLS 1.3 server with early data enabled) can be replayed, so it is never handed out as application
+/// data. While any is waiting, [`UdpDriver::handshake`], [`UdpDriver::recv`] and [`UdpDriver::next_event`] fail with
+/// [`DriveError::EarlyData`]; read it with [`UdpDriver::take_early_data`] and call again.
+///
 /// A datagram longer than the receive buffer ([`UdpDriver::set_max_datagram`]) is dropped whole, like a lost one.
 pub struct UdpDriver<E: DatagramEngine> {
     engine: E,
     socket: UdpSocket,
     clock: MonotonicClock,
     events: VecDeque<Event>,
+    early: Vec<Vec<u8>>,
     buf: Vec<u8>,
 }
 
@@ -41,6 +46,7 @@ impl<E: DatagramEngine> UdpDriver<E> {
             socket,
             clock,
             events: VecDeque::new(),
+            early: Vec::new(),
             buf: vec![0; MAX_DATAGRAM + 1],
         })
     }
@@ -75,6 +81,13 @@ impl<E: DatagramEngine> UdpDriver<E> {
         self.engine
     }
 
+    /// The 0-RTT records that have arrived and were not read yet, oldest first. **An attacker can replay them** unless
+    /// the server's replay defence holds, and they arrived before the handshake was complete: act on them only where a
+    /// repeat does no harm.
+    pub fn take_early_data(&mut self) -> Vec<Vec<u8>> {
+        std::mem::take(&mut self.early)
+    }
+
     fn flush(&mut self) -> std::io::Result<()> {
         while let Some(d) = self.engine.poll_transmit() {
             match self.socket.send(&d) {
@@ -88,7 +101,10 @@ impl<E: DatagramEngine> UdpDriver<E> {
 
     fn drain(&mut self) {
         while let Some(e) = self.engine.poll_event() {
-            self.events.push_back(e);
+            match e {
+                DatagramEvent::Event(e) => self.events.push_back(e),
+                DatagramEvent::EarlyData(d) => self.early.push(d.0),
+            }
         }
     }
 
@@ -107,6 +123,10 @@ impl<E: DatagramEngine> UdpDriver<E> {
         loop {
             self.flush()?;
             self.drain();
+            // Before any event: the caller must not get past early data without having seen that there is some.
+            if !self.early.is_empty() {
+                return Err(DriveError::EarlyData);
+            }
             if !self.events.is_empty() || self.engine.is_closed() {
                 return Ok(());
             }

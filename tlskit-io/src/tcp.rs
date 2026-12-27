@@ -411,7 +411,10 @@ fn to_io(e: DriveError) -> std::io::Error {
         DriveError::Closed => ErrorKind::NotConnected,
         DriveError::AlertReceived(_) => ErrorKind::ConnectionAborted,
         DriveError::Tls(_) => ErrorKind::InvalidData,
-        DriveError::AuthenticationNeeded | DriveError::Io(_) => ErrorKind::Other,
+        // A stream engine reports no early data.
+        DriveError::AuthenticationNeeded | DriveError::EarlyData | DriveError::Io(_) => {
+            ErrorKind::Other
+        }
     };
     std::io::Error::new(kind, e)
 }
