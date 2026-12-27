@@ -122,7 +122,9 @@ plus `version`, `suite`, `resumed`, `trust`, `certificates`, `bytes_sent`, `byte
 
 ### `--keylog PATH` (`src/keylog.rs`)
 
-Appends NSS key-log lines `LABEL <client_random hex> <secret hex>` (file mode 0600 where the platform has modes). Written right
+Appends NSS key-log lines `LABEL <client_random hex> <secret hex>` (file mode 0600 where the platform has modes; an
+existing file with access for group or others is narrowed to 0600 first, and nothing is written when that is refused;
+on Windows the file has the access rules of its directory). Written right
 after the handshake (so the `_0` application secrets are the first generation). The only place the CLI writes a secret.
 TLS 1.3: `CLIENT_HANDSHAKE_TRAFFIC_SECRET`, `SERVER_HANDSHAKE_TRAFFIC_SECRET`, `CLIENT_TRAFFIC_SECRET_0`,
 `SERVER_TRAFFIC_SECRET_0`, `EXPORTER_SECRET`; TLS 1.2: `CLIENT_RANDOM` with the 48-octet main secret. The client random is
@@ -133,7 +135,11 @@ The secrets come from the engines' redacting `Secrets` view and, for the facade,
 ### `--session-file PATH` (`src/session.rs`)
 
 A first-party text file, one session, mode 0600 (format in the module documentation; strict parse, 64 KiB limit, secrets
-redacted in `Debug`). **The run goes through the facade** (`tls::Client::new_at` over a `MemorySessionStore` filled from the file,
+redacted in `Debug` and wiped on drop). It is written as a new file and renamed over the old one, so the permissions and
+links of an existing file are not kept; on Windows it has the access rules of its directory. A resumed handshake calls no
+Authenticator, so the file records the trust setting (`trust insecure`, or `trust pinned <digest of the set of pins>`,
+with `missing-digest-null` after it under that flag) and a session is offered only to a run with the same one; the default
+refusal offers none, and a file without the line is not resumed. **The run goes through the facade** (`tls::Client::new_at` over a `MemorySessionStore` filled from the file,
 resumption switched on), so the server chooses the version and nothing is decided by the file: a stored TLS 1.2 session meets a TLS
 1.3 server with a full handshake and the file then holds a TLS 1.3 ticket, a stored TLS 1.3 ticket meets a TLS 1.2 only server with a
 full TLS 1.2 handshake and the file then holds a session, and `--alpn` works on a resumed TLS 1.2 session (the facade's hello carries
@@ -154,6 +160,16 @@ engine is built and fed those octets; a client offering nothing the listener ser
 `--no-resume` turns them off. Connections are served one at a time; `--once` exits after the first. The default bind is
 127.0.0.1 (`--bind ::1` works; the client target is then `[::1]:PORT`). ALPN is TLS 1.3 only (the TLS 1.2 server has no ALPN). Every flag the spec lists (`--alpn`, `--reply`, `--min-version`, `--max-version`, `--suites`, `--groups`, `--no-resume`, `--once`, `--bind`, `--timeout`) reaches the engines and has a test (`commands::listen_command`, `commands::listen_flags_limit_what_is_negotiated`); `--keylog` and `--session-file` are `connect` flags (a server-side key log would need the TLS 1.2 test peer to expose its main secret, which it does not). `dtls listen` serves one association (the sender of the
 first datagram), echoes or answers `--reply`, and exits.
+
+The TLS 1.2 and DTLS 1.2 engines and the ticket sealing take a random source that cannot report a failure: it hands out
+zeros and raises a flag. Both commands put each engine behind `secrets::Guarded`, so a connection during which the source
+failed sends nothing more and is dropped. This is a stopgap; a fallible source in the library is the full fix. The ticket
+key of a run is held once (`secrets::TicketSecret`, wiped); each connection makes its own `TicketKey` from it, because
+the engines take one by value.
+
+`dtls connect` has no connection to try, so it tries a handshake with each resolved address in turn, each with an equal
+share of what is left of `--timeout`, and goes on only when an address gave no answer. `probe` and the TCP commands try
+the TCP connections (`src/reach.rs`).
 
 ### `probe`
 

@@ -680,7 +680,7 @@ use tlskit_cli::certs::{self, LeafCheck};
 use tlskit_cli::common::{Failure, chain_json, classify, result_json};
 use tlskit_cli::out::exit;
 use tlskit_cli::session::{self, Stored};
-use tlskit_cli::trust::{AcceptAny, AuthRecord, CliAuth, Pin, Signature, Trust};
+use tlskit_cli::trust::{AuthRecord, CliAuth, InsecureAcceptAny, Pin, Signature, Trust};
 use tlskit_io::DriveError;
 
 fn server_auth<'a>(chain: &'a [Vec<u8>], scheme: u16, version: ProtocolVersion) -> ServerAuth<'a> {
@@ -788,7 +788,7 @@ fn the_trust_decisions_and_what_they_record() {
     assert!(rec.borrow().trust_failure.is_none());
 
     // The lab acceptor records and accepts.
-    let (mut a, rec) = AcceptAny::new();
+    let (mut a, rec) = InsecureAcceptAny::new();
     let v = a.authenticate_server(&server_auth(&chain, 0x0804, ProtocolVersion::Tls12));
     assert_eq!(v, Verdict::Accept);
     assert_eq!(rec.borrow().scheme, Some(0x0804));

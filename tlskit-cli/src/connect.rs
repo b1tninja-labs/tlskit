@@ -306,10 +306,21 @@ fn run_inner(args: &Args, out: &Out, extra: &mut Vec<(&'static str, Json)>) -> R
     } else {
         read_payload(args)?
     };
+    // How this run authenticates the server. A session stored under anything else is not offered: a resumed handshake
+    // would skip the check this run asks for.
+    let context = trust.session_context(args.flag("allow-missing-digest-null"));
     let stored = match args.value("session-file") {
-        Some(p) => session::read(Path::new(p)).map_err(Failure::usage)?,
+        Some(p) => session::read_with_trust(Path::new(p)).map_err(Failure::usage)?,
         None => None,
     };
+    let stored = stored.and_then(|(stored, made_under)| {
+        if context.is_some() && made_under == context {
+            Some(stored)
+        } else {
+            out.info("  session-file the stored session was not made under this trust setting (--pin, --insecure); doing a full handshake");
+            None
+        }
+    });
 
     if trust == Trust::Insecure {
         out.warn("--insecure: the server's certificate chain is NOT validated. Anyone on the path can impersonate this server. Pin it with --pin for a real check.");
@@ -369,7 +380,12 @@ fn run_inner(args: &Args, out: &Out, extra: &mut Vec<(&'static str, Json)>) -> R
         out.info("  profile      CNSA 2.0 (draft); the certificate chain and revocation status are NOT checked against it");
     }
     let result = if let Some(path) = args.value("session-file") {
-        run_resumable(&settings, auth, stream, &mut ctx, Path::new(path), stored)
+        let file = SessionFile {
+            path: Path::new(path),
+            stored,
+            context: context.as_deref(),
+        };
+        run_resumable(&settings, auth, stream, &mut ctx, file)
     } else {
         let config = settings.config().map_err(Failure::usage)?;
         let credentials = ctx.credentials()?;
@@ -954,7 +970,7 @@ fn load_store(
     let Some(stored) = stored.filter(|st| st.server().eq_ignore_ascii_case(server_name)) else {
         return store;
     };
-    match stored {
+    match &stored {
         Stored::Tls13 {
             server,
             suite,
@@ -965,22 +981,23 @@ fn load_store(
             age_add,
             received_unix_ms,
         } => {
-            let age = unix_now.saturating_sub(received_unix_ms);
+            let (lifetime_secs, age_add, suite) = (*lifetime_secs, *age_add, *suite);
+            let age = unix_now.saturating_sub(*received_unix_ms);
             if age > u64::from(lifetime_secs) * 1000 {
                 out.info("  session-file the stored ticket has expired; doing a full handshake");
             } else if let Ok(t) = Ticket13::from_parts(
-                &identity,
-                &psk,
+                identity,
+                psk,
                 lifetime_secs,
                 age_add,
                 cfg_now.saturating_sub(age),
                 suite,
-                if sha384 {
+                if *sha384 {
                     KdfHash::Sha384
                 } else {
                     KdfHash::Sha256
                 },
-                &server,
+                server,
             ) {
                 store.insert(t, cfg_now);
             }
@@ -994,22 +1011,22 @@ fn load_store(
             created_unix_ms,
             ticket,
         } => {
-            let age = unix_now.saturating_sub(created_unix_ms);
+            let age = unix_now.saturating_sub(*created_unix_ms);
             let created = cfg_now.saturating_sub(age);
-            let ticket = ticket.and_then(|t| {
+            let ticket = ticket.as_ref().and_then(|t| {
                 let mut body = vec![0, 0, 0, 0];
                 body.extend_from_slice(&u16::try_from(t.len()).ok()?.to_be_bytes());
-                body.extend_from_slice(&t);
+                body.extend_from_slice(t);
                 Ticket12::decode(&body, created).ok().flatten()
             });
             store.insert12(
                 Session12 {
-                    session_id,
-                    main_secret: Secret::new(main_secret),
-                    suite,
-                    extended_main_secret: ems,
+                    session_id: session_id.clone(),
+                    main_secret: Secret::new(main_secret.clone()),
+                    suite: *suite,
+                    extended_main_secret: *ems,
                     created_at_ms: created,
-                    server_name: server,
+                    server_name: server.clone(),
                     ticket,
                     // The facade this command drives never asks for `max_fragment_length`.
                     max_fragment_length: None,
@@ -1062,14 +1079,25 @@ fn stored_from(
     }
 }
 
+/// `--session-file`: the file, what was taken from it and what this run writes into it.
+struct SessionFile<'a> {
+    path: &'a Path,
+    stored: Option<Stored>,
+    context: Option<&'a str>,
+}
+
 fn run_resumable(
     s: &ClientSettings,
     auth: CliAuth,
     stream: TcpStream,
     ctx: &mut Ctx<'_>,
-    path: &Path,
-    stored: Option<Stored>,
+    file: SessionFile<'_>,
 ) -> Result<(), Failure> {
+    let SessionFile {
+        path,
+        stored,
+        context,
+    } = file;
     let unix_now = now_unix_ms();
     let cfg_now = ctx.clock.now_ms() + BIAS_MS;
     let had_13_ticket = matches!(&stored, Some(Stored::Tls13 { server, .. }) if server.eq_ignore_ascii_case(&s.server_name));
@@ -1099,7 +1127,7 @@ fn run_resumable(
     let old_gone = (had_13_ticket && saved.is_none())
         || (had_12_session && shared.lock().get12(&s.server_name, now).is_none());
     match saved {
-        Some(st) => match session::write(path, &st) {
+        Some(st) => match session::write_with_trust(path, &st, context) {
             Ok(()) => ctx.out.info(&format!(
                 "  session-file new session stored in {}",
                 path.display()

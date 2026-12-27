@@ -11,6 +11,7 @@ use tlskit::auth::{
 };
 use tlskit::resume::{ExternalPsk, KdfHash, MemoryPskStore};
 use tlskit::signer::{EcdsaSigner, MlDsaSigner, RsaPssSigner};
+use tlskit::tls::FailClosedRandom;
 use tlskit::tls::ServerTls13;
 use tlskit::tls12_msg::{CipherSuite as Suite12, NamedGroup as Group12};
 use tlskit::tls12_server::{Credential, Server as Server12, ServerConfig as Config12};
@@ -19,7 +20,7 @@ use tlskit::tls13::{CipherSuite as Suite13, ExtraSecrets, NamedGroup as Group13}
 use tlskit::tls13_server::{
     Server as Server13, ServerConfig as Config13, ServerCredential, Signer as Signer13,
 };
-use tlskit::tls13_server_resume::{ExternalPskConfig, Resumption13, TicketKey, TicketLedger};
+use tlskit::tls13_server_resume::{ExternalPskConfig, Resumption13, TicketLedger};
 use tlskit_io::clock::MonotonicClock;
 use tlskit_io::engine::StreamEngine;
 use tlskit_io::random;
@@ -33,6 +34,7 @@ use crate::common::{
     CNSA2_FLAG, EXTERNAL_PSK_FLAG, cnsa2_excludes, csv, groups, load_external_psk, suites,
     timeout_secs, version_range,
 };
+use crate::secrets::{Guarded, TicketSecret};
 
 /// Groups TLS 1.2 cannot use: the RFC 7919 finite-field groups and the ML-KEM groups.
 fn is_tls13_only_group(g: u16) -> bool {
@@ -268,7 +270,7 @@ struct Setup {
     groups: Vec<u16>,
     alpn: Vec<Vec<u8>>,
     resume: bool,
-    ticket_key: [u8; 32],
+    ticket_key: TicketSecret,
     cache: SessionCache12,
     ledger: TicketLedger,
     client_auth: Option<ClientAuthConfig>,
@@ -291,7 +293,10 @@ fn client_verifier(s: &Setup) -> (Box<dyn Authenticator + Send>, SeenClient) {
 }
 
 /// The CNSA 2.0 preset server of the library: nothing of the profile is configured here.
-fn build_cnsa2(s: &Setup) -> Result<(Server13<Signer13Any>, SeenClient), String> {
+fn build_cnsa2(
+    s: &Setup,
+    rng: FailClosedRandom,
+) -> Result<(Server13<Signer13Any>, SeenClient), String> {
     let signer = signer13(certs::load_private_key(&s.key_text)?)?;
     let mut credential = ServerCredential::new(s.chain.clone(), signer);
     if let Some(ocsp) = &s.ocsp {
@@ -308,7 +313,7 @@ fn build_cnsa2(s: &Setup) -> Result<(Server13<Signer13Any>, SeenClient), String>
         .into_server(&mut random::OsRandom)
         .map_err(|e| format!("CNSA 2.0 server: {e:?}"))?
         .with_client_authenticator(verifier);
-    Ok((external13(resumption13(server, s)?, s), seen))
+    Ok((external13(resumption13(server, s, rng)?, s), seen))
 }
 
 /// The external PSK of `--external-psk-file`, required beside the certificate.
@@ -326,12 +331,10 @@ fn external13(server: Server13<Signer13Any>, s: &Setup) -> Server13<Signer13Any>
 fn resumption13(
     mut server: Server13<Signer13Any>,
     s: &Setup,
+    rng: FailClosedRandom,
 ) -> Result<Server13<Signer13Any>, String> {
     if s.resume {
-        let mut r = Resumption13::new(
-            TicketKey::new(s.ticket_key),
-            Box::new(random::fail_closed().0),
-        );
+        let mut r = Resumption13::new(s.ticket_key.key(), Box::new(rng));
         r.ledger = Some(s.ledger.clone());
         let now = crate::common::now_unix_ms();
         r.now_ms = now;
@@ -343,9 +346,12 @@ fn resumption13(
     Ok(server)
 }
 
-fn build13(s: &Setup) -> Result<(Server13<Signer13Any>, SeenClient), String> {
+fn build13(
+    s: &Setup,
+    rng: FailClosedRandom,
+) -> Result<(Server13<Signer13Any>, SeenClient), String> {
     if s.cnsa2 {
-        return build_cnsa2(s);
+        return build_cnsa2(s, rng);
     }
     let key = certs::load_private_key(&s.key_text)?;
     let mut cfg = Config13 {
@@ -402,10 +408,10 @@ fn build13(s: &Setup) -> Result<(Server13<Signer13Any>, SeenClient), String> {
     let server = server
         .map_err(|e| format!("TLS 1.3 server: {e:?}"))?
         .with_client_authenticator(verifier);
-    Ok((external13(resumption13(server, s)?, s), seen))
+    Ok((external13(resumption13(server, s, rng)?, s), seen))
 }
 
-fn build12(s: &Setup) -> Result<(Server12, SeenClient), String> {
+fn build12(s: &Setup, rng: FailClosedRandom) -> Result<(Server12, SeenClient), String> {
     let key = certs::load_private_key(&s.key_text)?;
     let mut credential = Credential::ecdhe(s.chain.clone(), certs::server_signer12(key)?);
     if let Some(ocsp) = &s.ocsp {
@@ -439,14 +445,14 @@ fn build12(s: &Setup) -> Result<(Server12, SeenClient), String> {
     cfg.tls13_capable = s.max13;
     cfg.client_auth = s.client_auth.clone();
     let (verifier, seen) = client_verifier(s);
-    let mut server = Server12::new(cfg, Box::new(random::fail_closed().0))
+    let mut server = Server12::new(cfg, Box::new(rng))
         .map_err(|e| format!("TLS 1.2 server: {e:?}"))?
         .with_client_authenticator(verifier);
     if s.resume {
         let now = crate::common::now_unix_ms();
         server = server.with_resumption(Resumption12 {
             cache: Some(s.cache.clone()),
-            ticket_key: Some(TicketKey::new(s.ticket_key)),
+            ticket_key: Some(s.ticket_key.key()),
             now_ms: now,
             ..Resumption12::default()
         });
@@ -586,11 +592,8 @@ fn run_inner(args: &Args, out: &Out) -> Result<i32, (i32, String)> {
             .map_err(usage)?
             .unwrap_or_default(),
         resume: !args.flag("no-resume"),
-        ticket_key: {
-            let mut k = [0u8; 32];
-            tlskit_io::os::fill_random(&mut k).map_err(|e| (exit::IO, format!("{e}")))?;
-            k
-        },
+        ticket_key: TicketSecret::filled(tlskit_io::os::fill_random)
+            .map_err(|e| (exit::IO, format!("{e}")))?,
         cache: LockedCache12::new(64).handle(),
         ledger: LockedLedger::new(256).handle(),
         client_auth: match (
@@ -707,11 +710,15 @@ fn serve(
             );
         }
     };
+    // The engines' own random source cannot fail: it is watched, and a connection it failed on is dropped.
+    let (rng, failure) = random::fail_closed();
     if use13 {
-        let (engine, seen) = build13(setup)?;
+        let (engine, seen) = build13(setup, rng)?;
+        let engine = Guarded::new(engine, failure);
         talk(engine, &seen, stream, &buf, reply, timeout, out, peer)
     } else {
-        let (engine, seen) = build12(setup)?;
+        let (engine, seen) = build12(setup, rng)?;
+        let engine = Guarded::new(engine, failure);
         talk(engine, &seen, stream, &buf, reply, timeout, out, peer)
     }
 }

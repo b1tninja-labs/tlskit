@@ -20,7 +20,7 @@ use tlskit_pki::pin::SpkiPin;
 use tlskit_pki::spki;
 
 use crate::certs::{LeafCheck, verify_leaf_with};
-use crate::names::unhex;
+use crate::names::{hex, unhex};
 
 /// One pin.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,6 +66,37 @@ pub enum Trust {
     Insecure,
     /// Accept a leaf that matches one of these pins.
     Pins(Vec<Pin>),
+}
+
+impl Trust {
+    /// What a session file records about how the server was authenticated. A stored session is resumed only when this
+    /// is the same for the run that stored it and the run that offers it: resumption calls no Authenticator. `None`
+    /// under [`Trust::Refuse`], which resumes nothing. `lenient_rsa` is `--allow-missing-digest-null`.
+    #[must_use]
+    pub fn session_context(&self, lenient_rsa: bool) -> Option<String> {
+        let mut s = match self {
+            Self::Refuse => return None,
+            Self::Insecure => "insecure".to_owned(),
+            Self::Pins(pins) => {
+                let mut each: Vec<String> = pins
+                    .iter()
+                    .map(|p| match p {
+                        Pin::Certificate(d) => format!("sha256:{}", hex(d)),
+                        Pin::Spki(d) => format!("spki-sha256:{}", hex(d)),
+                    })
+                    .collect();
+                // The set of pins, not the order or the number of times they were given.
+                each.sort_unstable();
+                each.dedup();
+                let digest = spki::fingerprint_sha256(each.join(",").as_bytes());
+                format!("pinned {}", hex(&digest))
+            }
+        };
+        if lenient_rsa {
+            s.push_str(" missing-digest-null");
+        }
+        Some(s)
+    }
 }
 
 /// How the handshake signature was treated.
@@ -231,11 +262,16 @@ impl Authenticator for CliAuth {
 }
 
 /// An Authenticator for `probe` and the tests: accepts every server and records what it saw. It checks nothing.
-pub struct AcceptAny {
+///
+/// # Security
+///
+/// A connection made with it is not authenticated: anyone on the path can be the other end. It is not for use outside
+/// this tool.
+pub struct InsecureAcceptAny {
     record: SharedRecord,
 }
 
-impl AcceptAny {
+impl InsecureAcceptAny {
     /// The Authenticator and its record.
     #[must_use]
     pub fn new() -> (Self, SharedRecord) {
@@ -249,7 +285,7 @@ impl AcceptAny {
     }
 }
 
-impl Authenticator for AcceptAny {
+impl Authenticator for InsecureAcceptAny {
     fn on_certificate_status(&mut self, status: &CertificateStatus<'_>) -> Verdict {
         self.record.borrow_mut().staple(status);
         Verdict::Accept

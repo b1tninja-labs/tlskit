@@ -94,6 +94,20 @@ A bullet that names 0.1.1 as well says so. MD5 and SHA-1 also leave the TLS 1.2 
 * `tlskit-cli` printed the bidirectional formatting characters of a certificate's names unescaped, and left those and the
   C1 controls raw in JSON strings, so a name in a certificate could reorder or drive a terminal. Both are escaped now, in
   JSON strings (losslessly, as `\u202e`) and in every certificate line of the reports.
+* `tlskit connect --session-file` offered a stored session whatever the run asked of the server. A resumed handshake
+  checks no certificate, so a session made under `--insecure` was resumed by a later run with a `--pin` of another key,
+  or with no flag at all, and exited 0. The file now records the trust setting (a `trust` line) and a session is resumed
+  only under the same one. A file written by an earlier version has no such line and is not resumed once. A 0.2.0 tool
+  refuses a file that has the line.
+* The `--session-file` and `--keylog` files kept the permissions of a file that already existed. The session file is now
+  written as a new file (mode 0600 where the platform has modes) and renamed over the old one; a key-log file with
+  access for group or others is narrowed to 0600 before anything is appended.
+* `tlskit listen` and `tlskit dtls listen` ignored a failure of the operating-system random source, after which the
+  engines work from zero octets (a ticket nonce, an ephemeral key, a CBC IV). A connection during which the source
+  failed now sends nothing more and is dropped. The library's `tls12::Random` trait is unchanged: a caller of the
+  engines must still watch `RandomFailure`.
+* The CLI wipes the secrets of a stored session when it drops them, and the listener holds its ticket key in one place
+  that is wiped.
 
 The DTLS 1.3 server engines and the association table (found by the audit of 2026-12):
 
@@ -143,6 +157,10 @@ New variants of enums that are not `non_exhaustive` (an exhaustive `match` needs
 
 Also: the trait `tlskit_cli::connect::View` has a new required method, `handshake_detail`; and `tlskit_cli::inspect::cert_spec`
 and `run_cert` moved to `tlskit_cli::cert::spec` and `run`.
+
+The library of `tlskit-cli` is declared to have no stable API (and is hidden from the documentation).
+`tlskit_cli::trust::AcceptAny` is now `InsecureAcceptAny`, and `tlskit_cli::session::Stored` implements `Drop` (its
+fields can no longer be moved out by a pattern).
 
 **MD5 and SHA-1 are out of the TLS 1.2 server's handshake signatures** (RFC 9155; no signature of a public item changes,
 the behaviour does). A caller's `tls12_server::Signer` that lists `rsa_pkcs1_sha1` (0x0201), `ecdsa_sha1` (0x0203) or an MD5
@@ -197,6 +215,8 @@ Behaviour of `tls13::Client` and `tls13::Handshake` (the hardening of the TLS 1.
   `forgery_count` of the old one now gets `None`.
 
 ### Added
+
+* `tlskit dtls connect` tries each resolved address in turn, with an equal share of `--timeout`, until one answers.
 
 * `tlskit cert HOST:PORT` looks at a server without a trust decision: one handshake, no application data, then the chain
   (subject, issuer, validity, key, serial, names, the SHA-256 fingerprints of each certificate and of its public key, the

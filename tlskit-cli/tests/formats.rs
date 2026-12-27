@@ -207,30 +207,13 @@ fn t12() -> Stored {
 
 #[test]
 fn session_file_round_trips_and_is_strict() {
-    for s in [
-        t13(),
-        t12(),
-        match t12() {
-            Stored::Tls12 {
-                server,
-                suite,
-                session_id,
-                main_secret,
-                ems,
-                created_unix_ms,
-                ..
-            } => Stored::Tls12 {
-                server,
-                suite,
-                session_id,
-                main_secret,
-                ems,
-                created_unix_ms,
-                ticket: None,
-            },
-            o => o,
-        },
-    ] {
+    for s in [t13(), t12(), {
+        let mut without = t12();
+        if let Stored::Tls12 { ticket, .. } = &mut without {
+            *ticket = None;
+        }
+        without
+    }] {
         let text = s.to_text();
         assert!(text.starts_with("tlskit-session 1\n"));
         assert_eq!(Stored::parse(&text).unwrap(), s);

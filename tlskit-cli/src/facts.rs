@@ -23,7 +23,7 @@ use crate::certs::leaf_policy;
 use crate::json::Json;
 use crate::names;
 use crate::out::exit;
-use crate::trust::AcceptAny;
+use crate::trust::InsecureAcceptAny;
 
 /// The protocol versions of the TLS engines, newest first.
 pub const VERSIONS: [ProtocolVersion; 4] = [
@@ -106,7 +106,7 @@ pub fn engine_accepts(
     let Ok(config) = b.build() else {
         return false;
     };
-    tls::Client::new(config, random::boxed(), AcceptAny::new().0).is_ok()
+    tls::Client::new(config, random::boxed(), InsecureAcceptAny::new().0).is_ok()
 }
 
 /// The suites the default offer holds, with those `--legacy-tls` adds after them.

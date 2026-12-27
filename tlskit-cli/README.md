@@ -34,7 +34,10 @@ certificate; they validate nothing, and `connect --roots` is refused until chain
 
 **Secrets.** No key or password is ever taken from the command line: `--key` names a PEM **file** (unencrypted), and there
 is no password flag; `--keylog` and `--session-file` write secrets to the file you name (mode 0600 where the platform has
-modes).
+modes; an existing wider file is narrowed or replaced). A stored session is resumed only under the trust setting that made it.
+
+**The library.** The package also builds `tlskit_cli`, which exists for the binary and its tests: it has no stable API, and
+it holds authenticators that check nothing (`InsecureAcceptAny`, `Observer`).
 
 **Off by default.** 0-RTT is never offered or accepted. TLS 1.0 and 1.1 need `--legacy-tls`, an RSA signature without the
 NULL hash parameters needs `--allow-missing-digest-null`.

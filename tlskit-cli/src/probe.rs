@@ -17,7 +17,7 @@ use crate::json::Json;
 use crate::names;
 use crate::out::{Out, exit};
 use crate::reach::{AddressSource, Reach, address_json, reach_flags};
-use crate::trust::AcceptAny;
+use crate::trust::InsecureAcceptAny;
 
 /// The `--help` of `probe`.
 #[must_use]
@@ -174,7 +174,7 @@ fn attempt(way: &Way<'_>, sni: &str, c: &Candidate, timeout: Duration) -> Outcom
         Ok(r) => r.stream,
         Err(e) => return Outcome::Failed(format!("connect: {}", e.message)),
     };
-    let (auth, rec) = AcceptAny::new();
+    let (auth, rec) = InsecureAcceptAny::new();
     let mut client = match tls::Client::new(config, random::boxed(), auth) {
         Ok(c) => c,
         Err(e) => return Outcome::Failed(format!("{e:?}")),
