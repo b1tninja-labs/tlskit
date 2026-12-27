@@ -462,9 +462,9 @@ impl ClientInputs {
         };
         for g in groups {
             match draw_group_secret(rng, g.0)? {
-                GroupSecret::X25519(k) => inputs.x25519_secret = Some(k),
-                GroupSecret::P256(k) => inputs.p256_secret = Some(k),
-                GroupSecret::P384(k) => inputs.p384_secret = Some(k),
+                GroupSecret::X25519(ref k) => inputs.x25519_secret = Some(*k),
+                GroupSecret::P256(ref k) => inputs.p256_secret = Some(*k),
+                GroupSecret::P384(ref k) => inputs.p384_secret = Some(*k),
                 GroupSecret::P521(_) | GroupSecret::Ffdhe(..) | GroupSecret::Kem(..) => {
                     return Err(Error::Invalid(
                         "secp521r1, the finite-field and the ML-KEM groups take ExtraSecrets::from_random",
@@ -513,9 +513,11 @@ impl ExtraSecrets {
                 continue;
             }
             match draw_group_secret(rng, g)? {
-                GroupSecret::P521(k) => out.p521_secret = Some(k),
-                GroupSecret::Ffdhe(group, k) => out.ffdhe_secrets.push((group, k)),
-                GroupSecret::Kem(g, k) => out.kem_secrets.push((g, k)),
+                GroupSecret::P521(ref k) => out.p521_secret = Some(*k),
+                GroupSecret::Ffdhe(group, ref mut k) => {
+                    out.ffdhe_secrets.push((group, core::mem::take(k)));
+                }
+                GroupSecret::Kem(g, ref mut k) => out.kem_secrets.push((g, core::mem::take(k))),
                 _ => {}
             }
         }
@@ -540,26 +542,29 @@ impl ExtraSecrets {
     /// `server` is false, the server halves when it is true.
     pub(crate) fn into_ephemerals(mut self, server: bool) -> Result<Vec<(u16, Ephemeral)>> {
         let mut out = Vec::new();
-        if let Some(mut s) = self.p521_secret.take() {
-            let k = p521::SecretKey::from_random_octets(&s);
-            ct::zeroize(&mut s);
+        // Read and wiped where they lie, so an early return leaves the rest to `Drop`.
+        if let Some(s) = &mut self.p521_secret {
+            let k = p521::SecretKey::from_random_octets(s);
+            ct::zeroize(s);
             out.push((NamedGroup::SECP521R1.0, Ephemeral::P521(k?)));
         }
-        for (g, mut s) in core::mem::take(&mut self.ffdhe_secrets) {
-            let k = ffdhe::SecretKey::from_random_octets(g, &s);
-            ct::zeroize(&mut s);
+        for (g, s) in &mut self.ffdhe_secrets {
+            let g = *g;
+            let k = ffdhe::SecretKey::from_random_octets(g, s);
+            ct::zeroize(s);
             out.push((g.code_point(), Ephemeral::Ffdhe(k?)));
         }
-        for (g, mut s) in core::mem::take(&mut self.kem_secrets) {
+        for (g, s) in &mut self.kem_secrets {
+            let g = *g;
             let kg = KemGroup::from_code_point(g).ok_or(Error::Invalid("ML-KEM group"));
             let e = kg.and_then(|kg| {
                 if server {
-                    KemServer::new(kg, &s).map(|k| Ephemeral::KemServer(Box::new(k)))
+                    KemServer::new(kg, s).map(|k| Ephemeral::KemServer(Box::new(k)))
                 } else {
-                    KemClient::new(kg, &s).map(|k| Ephemeral::KemClient(Box::new(k)))
+                    KemClient::new(kg, s).map(|k| Ephemeral::KemClient(Box::new(k)))
                 }
             });
-            ct::zeroize(&mut s);
+            ct::zeroize(s);
             out.push((g, e?));
         }
         Ok(out)
@@ -1289,20 +1294,22 @@ impl<A: Authenticator> Handshake<A> {
             cfg.extensions.insert(at, ClientExtension::EarlyData);
         }
         let mut ephemerals = Vec::new();
-        if let Some(s) = inputs.x25519_secret.take() {
+        // Read and wiped where they lie: `Option::take` would leave the octets behind a `None` that `Drop` skips.
+        if let Some(s) = &mut inputs.x25519_secret {
             ephemerals.push((
                 NamedGroup::X25519.0,
-                Ephemeral::X25519(x25519::SecretKey::from_random_octets(s)),
+                Ephemeral::X25519(x25519::SecretKey::from_random_octets(*s)),
             ));
+            ct::zeroize(s);
         }
-        if let Some(mut s) = inputs.p256_secret.take() {
-            let k = p256::SecretKey::from_random_octets(&s);
-            ct::zeroize(&mut s);
+        if let Some(s) = &mut inputs.p256_secret {
+            let k = p256::SecretKey::from_random_octets(s);
+            ct::zeroize(s);
             ephemerals.push((NamedGroup::SECP256R1.0, Ephemeral::P256(k?)));
         }
-        if let Some(mut s) = inputs.p384_secret.take() {
-            let k = p384::SecretKey::from_random_octets(&s);
-            ct::zeroize(&mut s);
+        if let Some(s) = &mut inputs.p384_secret {
+            let k = p384::SecretKey::from_random_octets(s);
+            ct::zeroize(s);
             ephemerals.push((NamedGroup::SECP384R1.0, Ephemeral::P384(k?)));
         }
         ephemerals.extend(extra.into_ephemerals(false)?);

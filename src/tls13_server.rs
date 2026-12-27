@@ -623,9 +623,9 @@ impl ServerInputs {
         };
         for g in groups {
             match draw_group_secret(rng, g.0)? {
-                GroupSecret::X25519(k) => inputs.x25519_secret = Some(k),
-                GroupSecret::P256(k) => inputs.p256_secret = Some(k),
-                GroupSecret::P384(k) => inputs.p384_secret = Some(k),
+                GroupSecret::X25519(ref k) => inputs.x25519_secret = Some(*k),
+                GroupSecret::P256(ref k) => inputs.p256_secret = Some(*k),
+                GroupSecret::P384(ref k) => inputs.p384_secret = Some(*k),
                 GroupSecret::P521(_) | GroupSecret::Ffdhe(..) | GroupSecret::Kem(..) => {
                     return Err(Error::Invalid(
                         "secp521r1 and the finite-field groups take ExtraSecrets::from_random",
@@ -1335,20 +1335,22 @@ impl<S: Signer> ServerHandshake<S> {
             Self::validate_credential(c)?;
         }
         let mut ephemerals = Vec::new();
-        if let Some(s) = inputs.x25519_secret.take() {
+        // Read and wiped where they lie: `Option::take` would leave the octets behind a `None` that `Drop` skips.
+        if let Some(s) = &mut inputs.x25519_secret {
             ephemerals.push((
                 NamedGroup::X25519.0,
-                Ephemeral::X25519(x25519::SecretKey::from_random_octets(s)),
+                Ephemeral::X25519(x25519::SecretKey::from_random_octets(*s)),
             ));
+            ct::zeroize(s);
         }
-        if let Some(mut s) = inputs.p256_secret.take() {
-            let k = p256::SecretKey::from_random_octets(&s);
-            ct::zeroize(&mut s);
+        if let Some(s) = &mut inputs.p256_secret {
+            let k = p256::SecretKey::from_random_octets(s);
+            ct::zeroize(s);
             ephemerals.push((NamedGroup::SECP256R1.0, Ephemeral::P256(k?)));
         }
-        if let Some(mut s) = inputs.p384_secret.take() {
-            let k = p384::SecretKey::from_random_octets(&s);
-            ct::zeroize(&mut s);
+        if let Some(s) = &mut inputs.p384_secret {
+            let k = p384::SecretKey::from_random_octets(s);
+            ct::zeroize(s);
             ephemerals.push((NamedGroup::SECP384R1.0, Ephemeral::P384(k?)));
         }
         ephemerals.extend(extra.into_ephemerals(true)?);

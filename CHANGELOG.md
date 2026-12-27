@@ -20,6 +20,11 @@ specifications.
 These are defects of the published 0.2.0, fixed here: each is in the source 0.2.0 was published from.
 A bullet that names 0.1.1 as well says so. MD5 and SHA-1 also leave the TLS 1.2 server's handshake signatures (under Breaking changes).
 
+* The drawn key-share secrets of the TLS 1.3 and DTLS 1.3 engines (ECDHE scalars, finite-field exponents, ML-KEM
+  seeds) were not all overwritten: the value they are drawn into had no wipe, the constructors moved them out of
+  `ClientInputs`, `ServerInputs` and `ExtraSecrets` in a way that left the octets behind, and an early return could
+  drop the remaining `ExtraSecrets` lists unwiped. They are now wiped where they lie (best effort, as `ct::zeroize`
+  is). No API change.
 * The dual-stack DTLS client (`dtls_dual::Client`) did not check the ALPN answer of a DTLS 1.2 server against what it
   had offered. An answer outside the list now ends the handshake with `illegal_parameter`, as on the other clients
   (RFC 7301 section 3.1, RFC 9325 section 3.8).

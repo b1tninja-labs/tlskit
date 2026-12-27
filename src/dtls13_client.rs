@@ -490,16 +490,18 @@ impl<A: Authenticator> Client<A> {
             return Ok(());
         }
         let e = match draw_group_secret(self.rng.as_mut(), group)? {
-            crate::tls::GroupSecret::X25519(s) => {
-                Ephemeral::X25519(crate::x25519::SecretKey::from_random_octets(s))
+            crate::tls::GroupSecret::X25519(ref s) => {
+                Ephemeral::X25519(crate::x25519::SecretKey::from_random_octets(*s))
             }
-            crate::tls::GroupSecret::P256(s) => {
-                Ephemeral::P256(crate::p256::SecretKey::from_random_octets(&s)?)
+            crate::tls::GroupSecret::P256(ref s) => {
+                Ephemeral::P256(crate::p256::SecretKey::from_random_octets(s)?)
             }
-            crate::tls::GroupSecret::P384(s) => {
-                Ephemeral::P384(crate::p384::SecretKey::from_random_octets(&s)?)
+            crate::tls::GroupSecret::P384(ref s) => {
+                Ephemeral::P384(crate::p384::SecretKey::from_random_octets(s)?)
             }
-            crate::tls::GroupSecret::Kem(g, s) => crate::tls13_kem::ephemeral(g, s, false)?,
+            crate::tls::GroupSecret::Kem(g, ref mut s) => {
+                crate::tls13_kem::ephemeral(g, core::mem::take(s), false)?
+            }
             _ => return Err(Error::Invalid("group not implemented for DTLS 1.3")),
         };
         self.ephemerals.push((group, e));

@@ -1665,6 +1665,41 @@ fn the_ml_kem_client_half_keeps_a_wiping_seed_until_first_use() {
     }
 }
 
+// ------------------------------------------------------------------ the drawn key-share secrets
+
+/// A drawn key-share secret goes from `tls::GroupSecret` (wiped on drop, see WIPES) into `ClientInputs`,
+/// `ServerInputs` or `ExtraSecrets`, and from there into a private key. The constructors must read and wipe it where it
+/// lies: `Option::take` copies an array out and writes `None`, which leaves the octets in place for a `Drop` that then
+/// skips them. Residue cannot be observed from safe code, so this checks the source.
+#[test]
+fn key_share_secrets_are_wiped_where_they_lie() {
+    for (file, fields) in [
+        (
+            "tls13.rs",
+            &["x25519_secret", "p256_secret", "p384_secret", "p521_secret"][..],
+        ),
+        (
+            "tls13_server.rs",
+            &["x25519_secret", "p256_secret", "p384_secret"][..],
+        ),
+    ] {
+        let src = drop_test_items(&read_src(file));
+        for field in fields {
+            assert!(
+                !src.contains(&format!("{field}.take()")),
+                "{file}: {field} is moved out and not wiped"
+            );
+        }
+    }
+    // The lists are taken in place too: a list moved out of `ExtraSecrets` is past its `Drop` on an early return.
+    let src = drop_test_items(&read_src("tls13.rs"));
+    let into = fn_body(&src, "into_ephemerals");
+    assert!(!into.contains("mem::take"));
+    assert!(
+        into.contains("in &mut self.ffdhe_secrets") && into.contains("in &mut self.kem_secrets")
+    );
+}
+
 // ------------------------------------------------------------------ the Debug probe
 
 struct Probe<T>(std::marker::PhantomData<T>);
@@ -3015,10 +3050,11 @@ enum Wipe {
     No(&'static str),
     /// A known gap: the type holds key material and has no wiping `Drop`. The row fails once it gets one, so that the
     /// verdict is then replaced.
+    #[allow(dead_code)] // No row is open at present; the verdict stays for the next gap.
     Open(&'static str),
 }
 
-use Wipe::{Drop as Own, No, Open, Via, ViaGeneric};
+use Wipe::{Drop as Own, No, Via, ViaGeneric};
 
 const WIPES: &[(&str, &str, Wipe)] = &[
     (
@@ -3650,11 +3686,7 @@ const HIDDEN: &[(&str, &str, Wipe)] = &[
     ("tls.rs", "FirstFlight", No(PUBLIC)),
     ("tls.rs", "Undecided", No(PUBLIC)),
     ("tls.rs", "FirstHello", No(PUBLIC)),
-    (
-        "tls.rs",
-        "GroupSecret",
-        Open("the raw ECDHE scalars and shares are not wiped"),
-    ),
+    ("tls.rs", "GroupSecret", Own),
     ("tls10.rs", "Secret", Own),
     ("tls10.rs", "ResumeState", ViaGeneric("resume.rs", "Secret")),
     ("tls10.rs", "State", No(STATE)),

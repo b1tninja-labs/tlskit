@@ -186,7 +186,7 @@ pub(crate) fn draw_scalar<const N: usize>(
     Err(Error::Invalid("random source gave no valid scalar"))
 }
 
-/// One drawn group secret.
+/// One drawn group secret, wiped on drop: a use site copies from it or takes its buffer, and lets the rest drop.
 pub(crate) enum GroupSecret {
     X25519([u8; 32]),
     P256([u8; 32]),
@@ -195,6 +195,17 @@ pub(crate) enum GroupSecret {
     Ffdhe(ffdhe::Group, Vec<u8>),
     /// An ML-KEM group (pure or hybrid): the traditional key, if any, then the ML-KEM seed.
     Kem(u16, Vec<u8>),
+}
+
+impl Drop for GroupSecret {
+    fn drop(&mut self) {
+        match self {
+            Self::X25519(k) | Self::P256(k) => ct::zeroize(k),
+            Self::P384(k) => ct::zeroize(k),
+            Self::P521(k) => ct::zeroize(k),
+            Self::Ffdhe(_, v) | Self::Kem(_, v) => ct::zeroize(v),
+        }
+    }
 }
 
 /// The private scalar or secret of the group with this code point, drawn from `rng`.
@@ -219,8 +230,10 @@ pub(crate) fn draw_group_secret(rng: &mut dyn Random, group: u16) -> Result<Grou
             let group =
                 ffdhe::Group::from_code_point(g).ok_or(Error::Invalid("unsupported group"))?;
             let mut v = alloc::vec![0u8; group.exponent_len()];
-            rng.fill(&mut v)
-                .map_err(|RandomError| Error::Invalid("random source failed"))?;
+            if let Err(RandomError) = rng.fill(&mut v) {
+                ct::zeroize(&mut v);
+                return Err(Error::Invalid("random source failed"));
+            }
             Ok(GroupSecret::Ffdhe(group, v))
         }
     }
@@ -1807,12 +1820,14 @@ impl<A: Authenticator> Client<A> {
         };
         for &g in &config.groups {
             match draw_group_secret(rng, g)? {
-                GroupSecret::X25519(k) => inputs.x25519_secret = Some(k),
-                GroupSecret::P256(k) => inputs.p256_secret = Some(k),
-                GroupSecret::P384(k) => inputs.p384_secret = Some(k),
-                GroupSecret::P521(k) => extra.p521_secret = Some(k),
-                GroupSecret::Ffdhe(g, k) => extra.ffdhe_secrets.push((g, k)),
-                GroupSecret::Kem(g, k) => extra.kem_secrets.push((g, k)),
+                GroupSecret::X25519(ref k) => inputs.x25519_secret = Some(*k),
+                GroupSecret::P256(ref k) => inputs.p256_secret = Some(*k),
+                GroupSecret::P384(ref k) => inputs.p384_secret = Some(*k),
+                GroupSecret::P521(ref k) => extra.p521_secret = Some(*k),
+                GroupSecret::Ffdhe(g, ref mut k) => {
+                    extra.ffdhe_secrets.push((g, core::mem::take(k)));
+                }
+                GroupSecret::Kem(g, ref mut k) => extra.kem_secrets.push((g, core::mem::take(k))),
             }
         }
         Ok((inputs, extra))
