@@ -715,6 +715,19 @@ impl<S: Signer> Server<S> {
         }
     }
 
+    /// Closes the association with a `close_notify`.
+    ///
+    /// # Errors
+    ///
+    /// When the association is already over or no ClientHello has been read whole yet.
+    pub fn close(&mut self) -> Result<()> {
+        match &mut self.which {
+            SWhich::Undecided(_) => Err(Error::Invalid("the handshake has not begun")),
+            SWhich::V13(s) => s.close(),
+            SWhich::V12(s) => s.close(),
+        }
+    }
+
     /// Consumes one received datagram. Until a ClientHello has been read whole, datagrams are held.
     ///
     /// # Errors

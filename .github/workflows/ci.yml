@@ -478,6 +478,8 @@ jobs:
       - if: needs.changes.outputs.src == 'true'
         run: cargo build --workspace
       - if: needs.changes.outputs.src == 'true'
+        run: cargo build --workspace --examples
+      - if: needs.changes.outputs.src == 'true'
         run: cargo build -p tlskit
       - if: needs.changes.outputs.src == 'true'
         run: cargo build -p tlskit --features pki

@@ -32,7 +32,7 @@ impl Authenticator for RejectAll {
     }
 }
 
-fn chain() -> Vec<Vec<u8>> {
+pub fn chain() -> Vec<Vec<u8>> {
     vec![vec![0x30, 0x03, 0x02, 0x01, 0x00]]
 }
 
@@ -49,7 +49,7 @@ pub fn server13() -> Server13<EcdsaSigner> {
     Server13::new(cfg, inputs, signer()).unwrap()
 }
 
-fn server12_config() -> ServerConfig12 {
+pub fn server12_config() -> ServerConfig12 {
     ServerConfig12::new(vec![Credential::ecdhe(chain(), Box::new(signer()))])
 }
 

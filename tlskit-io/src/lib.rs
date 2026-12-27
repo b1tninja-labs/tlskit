@@ -45,23 +45,35 @@ pub enum DriveError {
     Closed,
     /// The Authenticator answered `Defer`: resolve it on the engine and call again.
     AuthenticationNeeded,
+    /// 0-RTT data is waiting (DTLS 1.3 server): read it with [`udp::UdpDriver::take_early_data`] and call again. It can
+    /// be replayed.
+    EarlyData,
 }
 
 impl fmt::Display for DriveError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io(e) => write!(f, "socket error: {e}"),
-            Self::Tls(e) => write!(f, "TLS error: {e:?}"),
+            Self::Tls(e) => write!(f, "TLS error: {e}"),
             Self::Timeout => f.write_str("timed out"),
             Self::AlertReceived(a) => write!(f, "the peer sent a fatal alert: {a:?}"),
             Self::Truncated => f.write_str("the transport ended without close_notify"),
             Self::Closed => f.write_str("the peer closed the connection"),
             Self::AuthenticationNeeded => f.write_str("authentication verdict deferred"),
+            Self::EarlyData => f.write_str("0-RTT data is waiting to be read"),
         }
     }
 }
 
-impl std::error::Error for DriveError {}
+impl std::error::Error for DriveError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(e) => Some(e),
+            Self::Tls(e) => Some(e),
+            _ => None,
+        }
+    }
+}
 
 impl From<std::io::Error> for DriveError {
     fn from(e: std::io::Error) -> Self {
