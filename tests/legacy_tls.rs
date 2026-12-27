@@ -1824,6 +1824,48 @@ fn legacy_client_authentication() {
 }
 
 #[test]
+fn a_legacy_client_chain_is_reported_only_once_its_finished_verified() {
+    // `tamper`: the client's Finished record is damaged on the way, so the handshake fails.
+    for tamper in [false, true] {
+        let v = LegacyVersion::Tls11;
+        let mut sc = server_config(true, v, v);
+        sc.client_auth = Some(client_auth_request(
+            sigverify::LEGACY_RSA_MD5_SHA1,
+            ClientAuthMode::Required,
+        ));
+        let (judge, judged) = judge();
+        let mut s = Server::new(sc, random(321))
+            .unwrap()
+            .with_client_authenticator(judge);
+        let mut c = Client::new(client_config(v, v), random(320), Auth::default()).unwrap();
+        c.set_client_credentials(vec![client_credential(true)]);
+        s.handle_input(&c.take_output()).unwrap();
+        c.handle_input(&s.take_output()).unwrap();
+        // Certificate, ClientKeyExchange and CertificateVerify; then ChangeCipherSpec and Finished.
+        let flight = c.take_output();
+        let mut at = 0;
+        while flight[at] != 20 {
+            at += 5 + usize::from(u16::from_be_bytes([flight[at + 3], flight[at + 4]]));
+        }
+        s.handle_input(&flight[..at]).unwrap();
+        assert_eq!(judged.lock().unwrap().len(), 1, "the signature was judged");
+        assert!(s.peer_certificates().is_empty(), "before the Finished");
+        let mut rest = flight[at..].to_vec();
+        if tamper {
+            *rest.last_mut().unwrap() ^= 1;
+            assert!(s.handle_input(&rest).is_err());
+            assert!(s.peer_certificates().is_empty(), "after the failure");
+        } else {
+            s.handle_input(&rest).unwrap();
+            assert_eq!(s.peer_certificates(), client_chain());
+            // A later failure takes it away again.
+            assert!(s.handle_input(&[21, 3, 2, 0, 2, 2, 80]).is_err());
+            assert!(s.peer_certificates().is_empty(), "after the alert");
+        }
+    }
+}
+
+#[test]
 fn a_legacy_client_with_no_fitting_certificate_sends_an_empty_one_or_aborts() {
     let v = LegacyVersion::Tls10;
     let rsa = sigverify::LEGACY_RSA_MD5_SHA1;

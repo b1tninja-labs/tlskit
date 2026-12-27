@@ -82,9 +82,9 @@ pub use crate::tls13_msg::MessageBuffer;
 use crate::tls13_resume::ResumeState;
 pub use crate::tls13_resume::{PskConfig, ResumeConfig};
 pub use crate::tls13_server::{
-    CredentialChoice, CredentialInfo, CredentialRequest, CredentialSelector, NameSelector, Server,
-    ServerConfig, ServerCredential, ServerExtension, ServerHandshake, ServerInputs, ServerSecrets,
-    Signer, UnrecognizedNamePolicy,
+    CredentialChoice, CredentialInfo, CredentialRequest, CredentialSelector, NameSelector,
+    PostHandshakeAuthOutcome, Server, ServerConfig, ServerCredential, ServerExtension,
+    ServerHandshake, ServerInputs, ServerSecrets, Signer, UnrecognizedNamePolicy,
 };
 
 /// A TLS 1.3 cipher suite code point (RFC 9846, appendix B.4).

@@ -902,6 +902,17 @@ fn listen_flags_limit_what_is_negotiated() {
     );
     let r = connect(&l12, &["--send", "x", "--groups", "x25519"], b"");
     assert_ne!(r.code, 0, "{}", r.stderr);
+    // ALPN in TLS 1.2: the listener's first preference that the client offers, and a refusal when there is none.
+    let l12 = Listener::p256(&["--max-version", "1.2", "--alpn", "h2,dot"]);
+    let r = connect(&l12, &["--send", "x", "--alpn", "dot,h2"], b"");
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert!(
+        r.stderr.contains("TLS 1.2") && r.stderr.contains("alpn         h2"),
+        "{}",
+        r.stderr
+    );
+    let r = connect(&l12, &["--send", "x", "--alpn", "http/1.1"], b"");
+    assert_ne!(r.code, 0, "{}", r.stderr);
 }
 
 /// IPv6 targets: `[::1]:PORT` against a listener bound to `::1`. Skipped (with a message) where the machine has no

@@ -1386,6 +1386,47 @@ fn client_certificates_in_the_main_handshake() {
     assert_eq!(sim.cerr, Some(Error::Alert(Alert::AccessDenied)));
 }
 
+/// Accepts the first client it is shown and rejects every later one.
+struct FirstOnly(ClientJudge);
+
+impl tlskit::auth::Authenticator for FirstOnly {
+    fn authenticate_server(&mut self, a: &tlskit::auth::ServerAuth<'_>) -> tlskit::auth::Verdict {
+        self.0.authenticate_server(a)
+    }
+
+    fn authenticate_client(&mut self, a: &tlskit::auth::ClientAuth<'_>) -> tlskit::auth::Verdict {
+        let verdict = tlskit::auth::Authenticator::authenticate_client(&mut self.0, a);
+        self.0.reject = Some(Alert::BadCertificate);
+        verdict
+    }
+}
+
+#[test]
+fn a_dtls13_connection_that_failed_reports_no_client() {
+    let mut c = client_cfg(1200);
+    c.post_handshake_auth = true;
+    let mut client = new_client(c, 31);
+    client.set_client_credentials(vec![client_credential()]);
+    let server = new_server(server_cfg(1200), 131).with_client_auth(
+        tlskit::auth::ClientAuthConfig::required(),
+        Box::new(FirstOnly(ClientJudge {
+            seen: Arc::default(),
+            reject: None,
+        })),
+    );
+    let mut sim = Sim::new(client, server, lossless(), 1031);
+    sim.run(60_000);
+    assert!(sim.handshake_done(), "{:?} {:?}", sim.cerr, sim.serr);
+    assert_eq!(sim.server.client_certificates().len(), 2);
+    assert_eq!(sim.server.client_signature_scheme(), Some(0x0403));
+    let now = sim.now;
+    sim.server.request_client_authentication(now).unwrap();
+    sim.run(now + 60_000);
+    assert_eq!(sim.serr, Some(Error::Alert(Alert::BadCertificate)));
+    assert!(sim.server.client_certificates().is_empty());
+    assert_eq!(sim.server.client_signature_scheme(), None);
+}
+
 #[test]
 fn post_handshake_authentication_with_several_requests_in_flight() {
     use tlskit::auth::ClientAuthMode::{Optional, Required};
@@ -2413,4 +2454,121 @@ fn a_dual_stack_server_keeps_nothing_for_an_unproven_address() {
         table.active(&1).unwrap().is_established() && table.active(&2).unwrap().is_established()
     );
     assert_eq!(table.len(), 2);
+}
+
+#[test]
+fn the_dual_stack_engines_forward_alpn_and_the_exporter() {
+    let label = b"EXTRACTOR-dtls_srtp";
+    let h2 = vec![b"h2".to_vec()];
+    let dual_client = || {
+        let mut cfg = dual_config(1200);
+        cfg.v13.alpn = h2.clone();
+        cfg.v12.tls.alpn = h2.clone();
+        DualClient::new(cfg, random(1), tls12_random(1), DualAuth::default(), 0).unwrap()
+    };
+    let s13 = || {
+        let mut cfg = server_cfg(1200);
+        cfg.alpn = h2.clone();
+        new_server(cfg, 51)
+    };
+    let s12 = || {
+        let mut tls = ServerConfig::new(vec![Credential::ecdhe(big_chain(), Box::new(signer()))]);
+        tls.alpn = h2.clone();
+        let c = Server12Config::new(tls, ADDRESS.to_vec(), SECRET);
+        Server12::new(c, tls12_random(61)).unwrap()
+    };
+    // The dual client against each version.
+    for v13 in [true, false] {
+        let mut c = dual_client();
+        assert!(c.export_keying_material(label, None, 60).is_err());
+        assert_eq!(c.alpn_protocol(), None);
+        let server: Vec<u8> = if v13 {
+            let mut s = s13();
+            duel(&mut c, &mut s, &lossless(), 1, 300_000);
+            s.export_keying_material(label, &[], 60).unwrap()
+        } else {
+            let mut s = Plain12Server(s12());
+            duel(&mut c, &mut s, &lossless(), 1, 300_000);
+            s.0.export_keying_material(label, None, 60).unwrap()
+        };
+        assert_eq!(c.export_keying_material(label, None, 60).unwrap(), server);
+        assert_eq!(c.alpn_protocol(), Some(b"h2".to_vec()), "v13 {v13}");
+    }
+    // The dual server against each version.
+    for v13 in [true, false] {
+        let mut s = DualServer::new(Some(s13()), Some(s12())).unwrap();
+        assert!(s.export_keying_material(label, None, 60).is_err());
+        assert_eq!(s.alpn_protocol(), None);
+        let client: Vec<u8> = if v13 {
+            let mut cfg = client_cfg(1200);
+            cfg.alpn = h2.clone();
+            let mut c = Plain13Client(new_client(cfg, 2));
+            duel(&mut c, &mut s, &lossless(), 2, 300_000);
+            c.0.export_keying_material(label, &[], 60).unwrap()
+        } else {
+            let mut cfg = dual_config(1200).v12;
+            cfg.tls.alpn = h2.clone();
+            let c = tlskit::dtls::Client::new(cfg, tls12_random(3), DualAuth::default(), 0);
+            let mut c = Plain12Client(c.unwrap());
+            duel(&mut c, &mut s, &lossless(), 3, 300_000);
+            c.0.export_keying_material(label, None, 60).unwrap()
+        };
+        assert_eq!(s.export_keying_material(label, None, 60).unwrap(), client);
+        assert_eq!(s.alpn_protocol(), Some(&b"h2"[..]), "v13 {v13}");
+    }
+}
+
+/// RFC 7301 section 3.1: a DTLS 1.2 `ServerHello` that names a protocol the client did not offer ends the handshake, on
+/// the plain DTLS 1.2 client and on the dual-stack client's fallback to it.
+#[test]
+fn a_dtls12_alpn_answer_that_was_not_offered_is_refused() {
+    let h2 = vec![b"h2".to_vec()];
+    // The answer as the server encodes it, and the same with another name.
+    let answer = [0, 16, 0, 5, 0, 3, 2, b'h', b'2'];
+    // Runs the exchange, renaming the server's answer to `h3`; returns the client's first error.
+    let run = |tx: &mut dyn FnMut() -> Option<Vec<u8>>,
+               rx: &mut dyn FnMut(&[u8]) -> tlskit::Result<()>| {
+        let mut tls = ServerConfig::new(vec![Credential::ecdhe(big_chain(), Box::new(signer()))]);
+        tls.alpn = h2.clone();
+        let c = Server12Config::new(tls, ADDRESS.to_vec(), SECRET);
+        let mut server = Server12::new(c, tls12_random(61)).unwrap();
+        let mut renamed = 0;
+        for _ in 0..10 {
+            while let Some(d) = tx() {
+                let _ = server.handle_datagram(0, &d);
+            }
+            while let Some(mut d) = server.poll_transmit() {
+                if let Some(at) = d.windows(answer.len()).position(|w| w == answer) {
+                    d[at + answer.len() - 1] = b'3';
+                    renamed += 1;
+                }
+                if let Err(e) = rx(&d) {
+                    assert_eq!(renamed, 1);
+                    return Some(e);
+                }
+            }
+        }
+        None
+    };
+    let refused = Some(tlskit::Error::Invalid(
+        "ALPN answer is not a protocol the client offered",
+    ));
+
+    let mut cfg = dual_config(1200).v12;
+    cfg.tls.alpn = h2.clone();
+    let client = tlskit::dtls::Client::new(cfg, tls12_random(3), DualAuth::default(), 0);
+    let client = std::cell::RefCell::new(client.unwrap());
+    let got = run(&mut || client.borrow_mut().poll_transmit(), &mut |d| {
+        client.borrow_mut().handle_datagram(0, d)
+    });
+    assert_eq!(got, refused, "plain client");
+
+    let mut cfg = dual_config(1200);
+    cfg.v13.alpn = h2.clone();
+    let client = DualClient::new(cfg, random(1), tls12_random(1), DualAuth::default(), 0);
+    let client = std::cell::RefCell::new(client.unwrap());
+    let got = run(&mut || client.borrow_mut().poll_transmit(), &mut |d| {
+        client.borrow_mut().handle_datagram(0, d)
+    });
+    assert_eq!(got, refused, "dual client");
 }

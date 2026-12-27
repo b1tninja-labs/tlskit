@@ -20,8 +20,11 @@ specifications.
 These are defects of the published 0.2.0, fixed here: each is in the source 0.2.0 was published from.
 A bullet that names 0.1.1 as well says so. MD5 and SHA-1 also leave the TLS 1.2 server's handshake signatures (under Breaking changes).
 
+* The dual-stack DTLS client (`dtls_dual::Client`) did not check the ALPN answer of a DTLS 1.2 server against what it
+  had offered. An answer outside the list now ends the handshake with `illegal_parameter`, as on the other clients
+  (RFC 7301 section 3.1, RFC 9325 section 3.8).
 * `tls13::Secret` had a derived `==` that stopped at the first octet that differed. It now compares through `ct::eq`
-  (the trait impls are the same: `PartialEq` and `Eq`). No engine used the derived comparison.
+  (`PartialEq` and `Eq` are still implemented). No engine used the derived comparison.
 * The client half of an ML-KEM group left copies of its seed (`d`, `z`) on the stack. It now makes none: the seed is
   written to the heap, read there, and wiped there when the key pair is made and when the half is dropped. What key
   generation itself leaves on the stack is `cryptokit`'s and is not changed here.
@@ -32,7 +35,8 @@ A bullet that names 0.1.1 as well says so. MD5 and SHA-1 also leave the TLS 1.2 
   that is not empty, an `extended_master_secret` with data and `TLS_FALLBACK_SCSV` below its ceiling end the handshake; a
   second renegotiation attempt ends the connection instead of being answered with one more alert; many small records in
   one `handle_input` call cost linear work. Its `ServerHello` carries `ec_point_formats` only when the client sent it,
-  and no extensions field when it has nothing to answer. No API change.
+  and no extensions field when it has nothing to answer. An `ec_point_formats` that is empty or lacks `uncompressed`,
+  and an `extended_master_secret` or `renegotiation_info` that does not parse, end the handshake too. No API change.
 * The TLS 1.2 server (`tls12_server::Server`, and `tls::Server` when it serves TLS 1.2) answered application data that
   arrived after its own `close_notify` with a fatal `unexpected_message` and returned an error, although the client may
   well have sent it before it saw the `close_notify`. Such data is now dropped and the close completes cleanly. A
@@ -94,6 +98,20 @@ A bullet that names 0.1.1 as well says so. MD5 and SHA-1 also leave the TLS 1.2 
 * `tlskit-cli` printed the bidirectional formatting characters of a certificate's names unescaped, and left those and the
   C1 controls raw in JSON strings, so a name in a certificate could reorder or drive a terminal. Both are escaped now, in
   JSON strings (losslessly, as `\u202e`) and in every certificate line of the reports.
+* `tlskit connect --session-file` offered a stored session whatever the run asked of the server. A resumed handshake
+  checks no certificate, so a session made under `--insecure` was resumed by a later run with a `--pin` of another key,
+  or with no flag at all, and exited 0. The file now records the trust setting (a `trust` line) and a session is resumed
+  only under the same one. A file written by an earlier version has no such line and is not resumed once. A 0.2.0 tool
+  refuses a file that has the line.
+* The `--session-file` and `--keylog` files kept the permissions of a file that already existed. The session file is now
+  written as a new file (mode 0600 where the platform has modes) and renamed over the old one; a key-log file with
+  access for group or others is narrowed to 0600 before anything is appended.
+* `tlskit listen` and `tlskit dtls listen` ignored a failure of the operating-system random source, after which the
+  engines work from zero octets (a ticket nonce, an ephemeral key, a CBC IV). A connection during which the source
+  failed now sends nothing more and is dropped. The library's `tls12::Random` trait is unchanged: a caller of the
+  engines must still watch `RandomFailure`.
+* The CLI wipes the secrets of a stored session when it drops them, and the listener holds its ticket key in one place
+  that is wiped.
 
 The DTLS 1.3 server engines and the association table (found by the audit of 2026-12):
 
@@ -115,8 +133,25 @@ The DTLS 1.3 server engines and the association table (found by the audit of 202
   its version (the buffer now starts again, as in `dtls13_server`), and in an `AssociationTable` every ClientHello held
   a place for good (it now implements `Peer::is_stateless` and `Peer::holds_partial_hello`). Still open: without a
   table, the first whole ClientHello fixes the version, proven address or not.
+* The TLS 1.2 server (`tls12_server`, and so `dtls_server`) reported the client's chain from
+  `client_certificates()` as soon as its Certificate message arrived, before the Authenticator, the CertificateVerify or
+  the Finished had accepted it, and kept it after the handshake failed; `client_authenticated()` and
+  `client_signature_scheme()` answered at the CertificateVerify, before the Finished. All three now report the client only
+  once its Finished verified, and nothing after a failure (also a defect of 0.1.1). The TLS 1.0/1.1 server's
+  `peer_certificates()` did the same and now follows the same rule. `dtls13_server::Server` kept reporting an
+  authenticated client after the association failed, and no longer does.
 
 ### Breaking changes
+
+`tlskit-io`:
+
+* `DatagramEngine::send_application_data` takes the time first, `(now_ms, data)`, as the DTLS 1.3 engines do.
+* `DatagramEngine::poll_event` returns `engine::DatagramEvent` (an event, or 0-RTT early data).
+* `DriveError` has the variant `EarlyData`.
+* `UdpDriver` receives datagrams of up to 18 445 octets (the longest DTLS 1.2 record) where it took 65 535, and drops a
+  longer one; `UdpDriver::set_max_datagram` raises the limit.
+* `DriveError` displays a TLS error with `Display` (`TLS error: alert BadCertificate (42)`) where it used `Debug`, and has
+  a `source`.
 
 New public fields on structs that are not `non_exhaustive` (a struct literal that lists every field no longer compiles):
 
@@ -125,7 +160,8 @@ New public fields on structs that are not `non_exhaustive` (a struct literal tha
 | `tlskit` | `dtls::Config` | `connection_id` |
 | `tlskit` | `dtls_server::Config` | `connection_id` |
 | `tlskit` | `tls::ConfigBuilder` | `certificate_authorities` |
-| `tlskit` | `tls12_server::Credential` | `sct_list` |
+| `tlskit` | `tls12_server::Credential` | `sct_list`, `server_names` |
+| `tlskit` | `tls12_server::ServerConfig` | `alpn`, `unrecognized_name` |
 | `tlskit` | `tls13_server::CredentialInfo` | `issuers` |
 | `tlskit` | `tls13_server::CredentialRequest` | `certificate_authorities` |
 | `tlskit` | `tls13_server::ServerCredential` | `issuers`, `sct_list` |
@@ -143,6 +179,10 @@ New variants of enums that are not `non_exhaustive` (an exhaustive `match` needs
 
 Also: the trait `tlskit_cli::connect::View` has a new required method, `handshake_detail`; and `tlskit_cli::inspect::cert_spec`
 and `run_cert` moved to `tlskit_cli::cert::spec` and `run`.
+
+The library of `tlskit-cli` is declared to have no stable API (and is hidden from the documentation).
+`tlskit_cli::trust::AcceptAny` is now `InsecureAcceptAny`, and `tlskit_cli::session::Stored` implements `Drop` (its
+fields can no longer be moved out by a pattern).
 
 **MD5 and SHA-1 are out of the TLS 1.2 server's handshake signatures** (RFC 9155; no signature of a public item changes,
 the behaviour does). A caller's `tls12_server::Signer` that lists `rsa_pkcs1_sha1` (0x0201), `ecdsa_sha1` (0x0203) or an MD5
@@ -166,6 +206,9 @@ now runs once per ClientHello of a cookie exchange, so every engine of an addres
 
 Behaviour of the TLS 1.3 server engine (`tls13::ServerHandshake`, a test peer):
 
+* A ClientHello whose `certificate_authorities` does not parse (a list under 3 octets, an empty name, octets left over)
+  is now refused with `decode_error`; 0.2.0 ignored the extension.
+
 * `tls13::ServerHandshake::client_certificates()` is empty until the client's Finished verified (it used to return the
   chain from the Certificate message on), and `client_certificates()`, `client_authenticated()` and
   `client_signature_scheme()` are cleared when the connection fails, a fatal alert from the peer
@@ -179,6 +222,9 @@ Behaviour of the TLS 1.3 server engine (`tls13::ServerHandshake`, a test peer):
   (an open row of `ROADMAP.md`).
 
 Behaviour of `tls13::Client` and `tls13::Handshake` (the hardening of the TLS 1.3 client, `tests/client_hardening13.rs`):
+
+* `supported_groups` in a server's EncryptedExtensions is now read: a list that does not parse ends the handshake with
+  `decode_error` and one that names a group twice with `illegal_parameter`. 0.2.0 ignored the body.
 
 * `tls13::ClientExtension::Raw` with type 28 (`record_size_limit`) is `Error::Unsupported` unless its body is
   `[0x40, 0x01]` (2^14 + 1). A server's answer below 64 or above 2^14 + 1 ends the handshake with `illegal_parameter`.
@@ -196,14 +242,49 @@ Behaviour of `tls13::Client` and `tls13::Handshake` (the hardening of the TLS 1.
   `Dtls13Receiver::installed_epochs` counts them. A caller that installed epochs further apart and read `window` or
   `forgery_count` of the old one now gets `None`.
 
+Behaviour of the command line (`tlskit-cli`), for scripts that read its arguments or its output:
+
+* `tlskit cert ARG` now connects to a server when `ARG` reads as `HOST:PORT` (0.2.0 read every argument as a file).
+  `--file` forces a file.
+* `tlskit cert FILE` prints more: the text report on stdout ends with a `chain facts` block (chain order by name,
+  embedded SCTs), the `--json` `cert` line has the members `chain_order` and `embedded_scts`, and a `result` line now
+  follows it, on failure too.
+* `tlskit probe` prints its table on stdout (it was stderr).
+* The `--json` stream of `connect` has two new events, `detail` and `tickets`; that of `probe` has a `connected` event.
+  A reader has to skip events it does not know.
+* Every `result` line now starts with `event`, `outcome`, `exit_code`, `error`, `alert`: `inspect`, `listen`,
+  `dtls listen`, the failure lines of `probe` and a usage error of the argument parser gained `alert`. `inspect` and
+  `dtls listen` report `outcome` `usage`, not `error`, when they exit 2.
+* `connect` and `probe` try the addresses of a name in turn (at most 8) instead of only the first, all within the one
+  `--timeout`: an address that neither answers nor refuses still uses it up. `dtls connect` takes the first, as before.
+
 ### Added
 
+* `tlskit dtls connect` tries each resolved address in turn, with an equal share of `--timeout`, until one answers.
+* The TLS 1.2 server (`tls12_server`, so also `tls::Server` and the DTLS 1.2 server) negotiates ALPN
+  (`ServerConfig::alpn`, `alpn_protocol()`): its first preference that the client offers, `no_application_protocol` when
+  there is none (RFC 7301). It chooses the credential by `server_name` (`Credential::with_server_names`,
+  `ServerConfig::unrecognized_name`, the rule of `tls13_server::NameSelector`). `tlskit listen --alpn` is now enforced for
+  TLS 1.2 clients too: one that offers only other protocols is refused.
+* Keying material exporters (RFC 5705) on `tls12_server::ServerHandshake`, `dtls::Client` and `dtls_server::Server`,
+  and `export_keying_material` and `alpn_protocol` on both `dtls_dual` types; `dtls_server::Server::alpn_protocol`.
+
+* `tlskit-io`: `DatagramEngine` is implemented for the DTLS 1.3 client and server and for the dual-stack ones
+  (`dtls_dual`), so `UdpDriver` runs them. 0-RTT data is never handed out as application data: while some is waiting the
+  receiving calls fail with `DriveError::EarlyData` until `UdpDriver::take_early_data` reads it. Events that carry no data
+  and have no `tls::Event` (session tickets, key updates, connection IDs, post-handshake authentication) are passed over.
+* `tlskit-io`: `StreamEngine` is implemented for the combined server `tls::Server`.
+* `tlskit-io`: `TcpDriver::connect` (the server name is the host unless the configuration names another), `Read` and
+  `Write` for `TcpDriver` (a stream cut without `close_notify` is `UnexpectedEof`), `set_io_timeout`, `set_read_size` and
+  `UdpDriver::set_max_datagram`.
+* `tlskit`: `dtls_dual::Server::close`.
+* `tlskit-io`: runnable examples (`tcp_echo`, `nonblocking`, `dtls_echo`), built in CI.
 * `tlskit cert HOST:PORT` looks at a server without a trust decision: one handshake, no application data, then the chain
   (subject, issuer, validity, key, serial, names, the SHA-256 fingerprints of each certificate and of its public key, the
   `--pin` texts) with the version, suite, group and signature scheme, and a first line that says nothing was trusted. The
-  handshake signature is still verified against the leaf key, and a failure is exit 1. `cert FILE` is unchanged; the form of
-  the argument decides, and `--file` forces a file. In the library, `tlskit_cli::inspect::cert_spec` and `run_cert` moved to
-  `tlskit_cli::cert::spec` and `run`.
+  handshake signature is still verified against the leaf key, and a failure is exit 1. The form of the argument decides
+  between a file and a server, and `--file` forces a file. In the library, `tlskit_cli::inspect::cert_spec` and `run_cert`
+  moved to `tlskit_cli::cert::spec` and `run`.
 * `--show FIELD[,FIELD]` on `tlskit connect` and `tlskit cert` prints only those values on stdout, one per line, without
   labels: `fingerprint`, `spki-fingerprint`, `pin`, `spki-pin`, `subject`, `issuer`, `serial`, `not-before`, `not-after`,
   `expiry` (days left), `sans`, `key`, `version`, `suite`, `group`, `sigalg`, `alpn`, `chain-length`, `address`.
@@ -265,8 +346,8 @@ Behaviour of `tls13::Client` and `tls13::Handshake` (the hardening of the TLS 1.
   `reach::address_json_or_null`, `starttls::helo_name`, `proxy::read_credentials`, `diff::run_with`.
 * `--address IP[:PORT]`, `--ipv4` and `--ipv6` on every command that connects (`connect`, `cert`, `expiry`, `probe`,
   `dtls connect`): connect to that address, or only to that family, while the name stays for SNI and the report. The report
-  and the JSON (`address`, `port`, `address_source`) say which address was used. A name's addresses are now tried in turn
-  (at most 8) instead of the first only.
+  and the JSON (`address`, `port`, `address_source`) say which address was used. Except over DTLS, a name's addresses
+  are tried in turn (under Breaking changes).
 * `--starttls PROTOCOL` on `tlskit connect`, `cert`, `expiry` and `probe` upgrades a cleartext connection before the
   handshake: `smtp`, `lmtp`, `imap`, `pop3`, `ftp`, `ldap`, `xmpp`, `xmpp-server`, `postgres`, `mysql`, `nntp`, `sieve`. A
   server that does not offer TLS is refused (exit 1, `starttls_refused`); cleartext behind the go-ahead (the STARTTLS
@@ -305,6 +386,7 @@ Behaviour of `tls13::Client` and `tls13::Handshake` (the hardening of the TLS 1.
   waits for the owner's decision D26 about depending on `certpath`. `docs/notes/cli-trust-roots.md`.
 * `tls13_server::PostHandshakeAuthOutcome` (`Pending`, `Authenticated`, `Declined`, non-exhaustive) and
   `ServerHandshake::post_handshake_auth_outcome(context)`: how one post-handshake CertificateRequest was answered.
+  The enum is re-exported as `tls13::PostHandshakeAuthOutcome`, beside `tls13::ServerHandshake`.
 * `tls13::Handshake::peer_record_size_limit`: the `record_size_limit` (RFC 8449) the server answered, checked. `tls13::Client`
   applies it to what it sends; a caller with its own record layer passes it, less one, to `Tls13Sender::set_max_fragment`.
 * A TLS 1.3 client generates an ML-KEM key pair when the group's share is first needed, not for every configured ML-KEM

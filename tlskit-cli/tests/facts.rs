@@ -58,7 +58,7 @@ fn default_hello() -> (Vec<u16>, Vec<u16>, Vec<u16>) {
     let mut client = tls::Client::new(
         config,
         tlskit_io::random::boxed(),
-        tlskit_cli::trust::AcceptAny::new().0,
+        tlskit_cli::trust::InsecureAcceptAny::new().0,
     )
     .unwrap();
     let flight = client.take_output();
@@ -271,7 +271,7 @@ fn the_version_list_is_what_the_library_builds() {
     let mut client = tls::Client::new(
         config,
         tlskit_io::random::boxed(),
-        tlskit_cli::trust::AcceptAny::new().0,
+        tlskit_cli::trust::InsecureAcceptAny::new().0,
     )
     .unwrap();
     let flight = client.take_output();

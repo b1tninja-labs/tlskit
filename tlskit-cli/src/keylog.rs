@@ -51,7 +51,9 @@ pub fn tls12_line(random: &[u8; 32], main_secret: &[u8]) -> String {
     line("CLIENT_RANDOM", random, main_secret)
 }
 
-/// Appends `lines` to the file at `path` (created if absent; mode 0600 where the platform has modes).
+/// Appends `lines` to the file at `path`, created with mode 0600 where the platform has modes. A file that is already
+/// there with access for group or others is first narrowed to 0600; where that is refused (another owner's file)
+/// nothing is written. On Windows the file has the access rules of its directory.
 ///
 /// # Errors
 ///
@@ -65,6 +67,14 @@ pub fn append(path: &Path, lines: &[String]) -> std::io::Result<()> {
         opts.mode(0o600);
     }
     let mut f = opts.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = f.metadata()?;
+        if meta.is_file() && meta.permissions().mode() & 0o077 != 0 {
+            f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+    }
     let mut text = lines.join("\n");
     text.push('\n');
     f.write_all(text.as_bytes())?;

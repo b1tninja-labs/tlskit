@@ -9,7 +9,7 @@ repository.workspace = true
 readme = "README.md"
 keywords = ["tls", "dtls", "tcp", "udp", "entropy"]
 categories = ["cryptography", "network-programming"]
-include = ["/src/**/*", "/README.md", "/LICENSE"]
+include = ["/src/**/*", "/examples/**/*", "/README.md", "/LICENSE"]
 
 [dependencies]
 tlskit = { version = "0.3.0", path = ".." }

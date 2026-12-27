@@ -185,7 +185,7 @@ fn session_file_survives_a_version_change_of_the_server() {
         let r = go(&old, &f, &[]);
         assert!(r.stderr.contains("resumed      yes"), "{}", r.stderr);
         assert!(r.stderr.contains("version      TLS 1.2"), "{}", r.stderr);
-        // The same with ALPN offered: TLS 1.2 resumption with ALPN (the listener's TLS 1.2 server has none to answer).
+        // The same with ALPN offered: TLS 1.2 resumption with ALPN (this listener lists no protocol, so none is answered).
         let r = go(&old, &f, &["--alpn", "h2,http/1.1"]);
         assert_eq!(r.code, 0, "{}", r.stderr);
         assert!(r.stderr.contains("resumed      yes"), "{}", r.stderr);
@@ -224,7 +224,27 @@ fn session_file_survives_a_version_change_of_the_server() {
 /// session is reusable, so the same failure against a server that never saw it leaves the file alone.
 #[test]
 fn a_failed_connection_keeps_or_drops_the_stored_session_by_version() {
-    let wrong_pin = format!("sha256:{}", "00".repeat(32));
+    // Both runs ask for the same pin, or the stored session would not be offered at all; the other server has
+    // another key, so the pin refuses its full handshake.
+    let pin = support::pin_of("p256.crt.pem", true);
+    let store = |l: &Listener, f: &std::path::Path| {
+        let t = l.target();
+        run(
+            &[
+                "connect",
+                &t,
+                "--pin",
+                &pin,
+                "--send",
+                "x",
+                "--idle",
+                "100",
+                "--session-file",
+                f.to_str().unwrap(),
+            ],
+            None,
+        )
+    };
     let fail = |l: &Listener, f: &std::path::Path| {
         let t = l.target();
         run(
@@ -232,7 +252,7 @@ fn a_failed_connection_keeps_or_drops_the_stored_session_by_version() {
                 "connect",
                 &t,
                 "--pin",
-                &wrong_pin,
+                &pin,
                 "--send",
                 "x",
                 "--session-file",
@@ -244,11 +264,11 @@ fn a_failed_connection_keeps_or_drops_the_stored_session_by_version() {
     // TLS 1.3: the ticket goes out in the hello, the other server cannot use it, the pin refuses the full handshake.
     let f13 = temp("session-failed-13");
     assert_eq!(
-        go(&Listener::p256(&["--min-version", "1.3"]), &f13, &[]).code,
+        store(&Listener::p256(&["--min-version", "1.3"]), &f13).code,
         0
     );
     assert!(f13.exists());
-    let r = fail(&Listener::p256(&["--min-version", "1.3"]), &f13);
+    let r = fail(&Listener::with("rsa", &["--min-version", "1.3"]), &f13);
     assert_eq!(
         r.code, 3,
         "trust failure
@@ -259,11 +279,11 @@ fn a_failed_connection_keeps_or_drops_the_stored_session_by_version() {
     // TLS 1.2: the session was offered, not used up.
     let f12 = temp("session-failed-12");
     assert_eq!(
-        go(&Listener::p256(&["--max-version", "1.2"]), &f12, &[]).code,
+        store(&Listener::p256(&["--max-version", "1.2"]), &f12).code,
         0
     );
     let before = std::fs::read_to_string(&f12).unwrap();
-    let r = fail(&Listener::p256(&["--max-version", "1.2"]), &f12);
+    let r = fail(&Listener::with("rsa", &["--max-version", "1.2"]), &f12);
     assert_eq!(r.code, 3, "{}", r.stderr);
     assert_eq!(std::fs::read_to_string(&f12).unwrap(), before, "untouched");
     for p in [f13, f12] {

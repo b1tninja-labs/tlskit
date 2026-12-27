@@ -37,23 +37,38 @@
     clippy::cloned_ref_to_slice_refs
 )]
 
+mod cache_support;
 mod common;
 mod tls12_support;
+#[path = "common/tlsmut.rs"]
+mod tlsmut;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::hex;
-use tlskit::auth::{Authenticator, ServerAuth, SignatureScheme, Verdict};
+use tlskit::auth::{
+    Authenticator, ClientAuth, ClientAuthConfig, ClientCredential, ClientSigner, ServerAuth,
+    SignatureScheme, Verdict,
+};
 use tlskit::record::{
     ContentType, DEFAULT_HANDSHAKE_LIMIT, Tls12Receiver, Tls12Sender, Tls12Suite, Tls12WriteKeys,
     Tls13Receiver, Tls13Sender, Tls13Suite,
 };
+use tlskit::resume::{ExternalPsk, KdfHash, MemoryPskStore, MemorySessionStore, Policy12};
 use tlskit::rsa::RsaPublicKey;
+use tlskit::tls12::Resume12;
 use tlskit::tls12::{self, Output};
 use tlskit::tls12_msg::{CipherSuite as Cs12, NamedGroup as Ng12};
 use tlskit::tls12_server as s12;
+use tlskit::tls12_server_resume::{CacheState12, Resumption12, SessionCache12, SharedCache12};
 use tlskit::tls13::{self, Action, Level};
+use tlskit::tls13::{ClientExtension, PskConfig, ResumeConfig};
+use tlskit::tls13_server_resume::{
+    EarlyDataPolicy, ExternalPskConfig, ReplayDefence, ReplayState, Resumption13, TicketKey,
+};
 use tlskit::{Alert, Error};
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -297,6 +312,21 @@ fn mutate(input: &[u8], b: Budget, rng: &mut Xs, f: &mut dyn FnMut(&[u8], &str))
     }
 }
 
+/// Mutations per message and per stream that keep the framing (`tests/common/tlsmut.rs`): an extension or an inner
+/// vector changed and every enclosing length written again, so the parsers under the outer ones are reached. Cheap
+/// beside the positions above and reaching what a thin sample of them does not.
+fn structured(b: Budget) -> usize {
+    if b.per_kind == usize::MAX { 3000 } else { 160 }
+}
+
+fn mutate_structured(input: &[u8], b: Budget, rng: &mut Xs, f: &mut dyn FnMut(&[u8], &str)) {
+    for _ in 0..structured(b) {
+        if let Some((m, kind)) = tlsmut::mutate(&mut |n| rng.below(n), input) {
+            f(&m, &kind);
+        }
+    }
+}
+
 /// The decoder sweep: the seeds as they are, every mutation of each, and random strings of random length.
 fn sweep(name: &str, seeds: &[Vec<u8>], b: Budget, run: &dyn Fn(&[u8])) {
     let mut rng = Xs::new(name_seed(name));
@@ -385,18 +415,20 @@ fn stream_starts_with(stream: &[u8], prefix: &[u8], strip_ccs: bool) -> bool {
     norm_stream(stream, strip_ccs).starts_with(&norm_stream(prefix, strip_ccs))
 }
 
-/// Client events: a handshake message, a ChangeCipherSpec record body or an alert record body.
+/// Client events: a handshake message, a ChangeCipherSpec record body, an alert record body or a 0-RTT application
+/// data record body.
 #[derive(Clone, Debug)]
 enum Ev {
     Hs(Vec<u8>),
     Ccs(Vec<u8>),
     Alert(Vec<u8>),
+    Early(Vec<u8>),
 }
 
 impl Ev {
     fn bytes(&self) -> &[u8] {
         match self {
-            Ev::Hs(b) | Ev::Ccs(b) | Ev::Alert(b) => b,
+            Ev::Hs(b) | Ev::Ccs(b) | Ev::Alert(b) | Ev::Early(b) => b,
         }
     }
     fn with(&self, m: &[u8]) -> Ev {
@@ -404,6 +436,7 @@ impl Ev {
             Ev::Hs(_) => Ev::Hs(m.to_vec()),
             Ev::Ccs(_) => Ev::Ccs(m.to_vec()),
             Ev::Alert(_) => Ev::Alert(m.to_vec()),
+            Ev::Early(_) => Ev::Early(m.to_vec()),
         }
     }
 }
@@ -616,25 +649,119 @@ impl Authenticator for AcceptAll12 {
 
 const SERVER_SEED12: u64 = 9;
 
+/// What the client and the server add to the plain certificate handshake of a TLS 1.2 script.
+#[derive(Clone, Default)]
+enum Flavor12 {
+    #[default]
+    Full,
+    /// The server requires a client certificate and the client sends one.
+    ClientAuth,
+    /// The server asks and the client has none: an empty Certificate.
+    ClientAuthDeclined,
+    /// An abbreviated handshake by session ticket.
+    Ticket,
+    /// An abbreviated handshake by session id, out of this cache.
+    SessionId(Arc<Mutex<CacheState12>>),
+}
+
+/// A cache that answers the first use (the lookup of a connection) and drops what comes after it, so that a failed
+/// connection of the sweep does not forget the session for the next one (the server removes a session on a fatal alert).
+struct ReadOnce {
+    state: Arc<Mutex<CacheState12>>,
+    used: AtomicBool,
+}
+
+impl SharedCache12 for ReadOnce {
+    fn with(&self, f: &mut dyn FnMut(&mut CacheState12)) {
+        if !self.used.swap(true, Ordering::Relaxed) {
+            f(&mut self.state.lock().unwrap());
+        }
+    }
+}
+
+fn resumption12(f: &Flavor12) -> Option<Resumption12> {
+    let mut r = Resumption12 {
+        now_ms: T1,
+        ..Resumption12::default()
+    };
+    match f {
+        Flavor12::Ticket => r.ticket_key = Some(TicketKey::new([0x7e; 32])),
+        Flavor12::SessionId(state) => {
+            r.cache = Some(SessionCache12::new(ReadOnce {
+                state: state.clone(),
+                used: AtomicBool::new(false),
+            }));
+        }
+        _ => return None,
+    }
+    Some(r)
+}
+
+fn cfg12f(f: &Flavor12) -> s12::ServerConfig {
+    let mut c = cfg12();
+    c.client_auth = match f {
+        Flavor12::ClientAuth => Some(ClientAuthConfig::required()),
+        Flavor12::ClientAuthDeclined => Some(ClientAuthConfig::optional()),
+        _ => None,
+    };
+    c
+}
+
+fn server12_of(f: &Flavor12) -> s12::ServerHandshake {
+    let mut s = s12::ServerHandshake::new(cfg12f(f), tls12_support::random(SERVER_SEED12))
+        .unwrap()
+        .with_client_authenticator(Box::new(AcceptClient));
+    if let Some(r) = resumption12(f) {
+        s = s.with_resumption(r);
+    }
+    s
+}
+
+fn stream_server12_of(f: &Flavor12) -> s12::Server {
+    let mut s = s12::Server::new(cfg12f(f), tls12_support::random(SERVER_SEED12))
+        .unwrap()
+        .with_client_authenticator(Box::new(AcceptClient));
+    if let Some(r) = resumption12(f) {
+        s = s.with_resumption(r);
+    }
+    s
+}
+
 fn server12() -> s12::ServerHandshake {
-    s12::ServerHandshake::new(cfg12(), tls12_support::random(SERVER_SEED12)).unwrap()
+    server12_of(&Flavor12::Full)
 }
 
 fn stream_server12() -> s12::Server {
-    s12::Server::new(cfg12(), tls12_support::random(SERVER_SEED12)).unwrap()
+    stream_server12_of(&Flavor12::Full)
 }
 
 struct Script12 {
     name: String,
     suite: u16,
-    /// ClientHello, ClientKeyExchange, ChangeCipherSpec, Finished, close_notify.
+    flavor: Flavor12,
+    /// ClientHello, [Certificate], [ClientKeyExchange], [CertificateVerify], ChangeCipherSpec, Finished,
+    /// close_notify.
     evs: Vec<Ev>,
     fin: usize,
     client_write: (Vec<u8>, Vec<u8>),
     server_write: (Vec<u8>, Vec<u8>),
 }
 
-fn script12(suite: u16, group: u16) -> Script12 {
+/// One handshake of the crate's client against `server12_of(flavor)`; returns the client's messages, the two write
+/// keys and the client engine.
+fn handshake12(
+    suite: u16,
+    group: u16,
+    flavor: &Flavor12,
+    mut server: s12::ServerHandshake,
+    resume: Option<Resume12>,
+) -> (
+    Vec<Vec<u8>>,
+    Script12Keys,
+    Script12Keys,
+    tls12::Handshake,
+    s12::ServerHandshake,
+) {
     let cfg = tls12::Config {
         server_name: Some("example.test".into()),
         cipher_suites: vec![Cs12(suite)],
@@ -642,52 +769,136 @@ fn script12(suite: u16, group: u16) -> Script12 {
         allow_rsa_key_transport: matches!(suite, 0x009c | 0x009d),
         ..tls12::Config::default()
     };
-    let (mut c, ch) = tls12::Handshake::new(cfg, tls12_support::random(1)).unwrap();
-    let mut srv = server12();
+    let rng = tls12_support::random(1);
+    let (mut c, ch) = match resume {
+        Some(r) => tls12::Handshake::new_resuming(cfg, rng, r).unwrap(),
+        None => tls12::Handshake::new(cfg, rng).unwrap(),
+    };
+    if matches!(flavor, Flavor12::ClientAuth) {
+        c.set_client_credentials(vec![client_credential()]);
+    }
     let mut auth = AcceptAll12;
-    let mut client_msgs = Vec::new();
-    let mut cw = None;
-    for o in srv.handle_handshake(&ch).unwrap() {
-        if let Output::Handshake(m) = o {
-            for co in c.handle_handshake(&m, &mut auth).unwrap() {
-                match co {
-                    Output::Handshake(m) => client_msgs.push(m),
-                    Output::WriteKeys(k) => cw = Some(k),
-                    _ => {}
+    let mut client_msgs = vec![ch.clone()];
+    let (mut cw, mut sw) = (None, None);
+    let mut established = false;
+    let mut to_client = server.handle_handshake(&ch).unwrap();
+    for _ in 0..4 {
+        let mut to_server = Vec::new();
+        for o in std::mem::take(&mut to_client) {
+            match o {
+                Output::Handshake(m) => {
+                    to_server.extend(c.handle_handshake(&m, &mut auth).unwrap())
                 }
+                Output::ChangeCipherSpec => {
+                    to_server.extend(c.handle_change_cipher_spec(&[1]).unwrap());
+                }
+                Output::WriteKeys(k) => sw = Some(k),
+                Output::Established => established = true,
+                _ => {}
             }
         }
-    }
-    assert_eq!(client_msgs.len(), 2, "ClientKeyExchange and Finished");
-    let cw = cw.unwrap();
-    srv.handle_handshake(&client_msgs[0]).unwrap();
-    srv.handle_change_cipher_spec(&[1]).unwrap();
-    let mut sw = None;
-    let mut established = false;
-    for o in srv.handle_handshake(&client_msgs[1]).unwrap() {
-        match o {
-            Output::WriteKeys(k) => sw = Some(k),
-            Output::Established => established = true,
-            _ => {}
+        for o in to_server {
+            match o {
+                Output::Handshake(m) => {
+                    client_msgs.push(m.clone());
+                    to_client.extend(server.handle_handshake(&m).unwrap());
+                }
+                Output::ChangeCipherSpec => {
+                    to_client.extend(server.handle_change_cipher_spec(&[1]).unwrap());
+                }
+                Output::WriteKeys(k) => cw = Some(k),
+                _ => {}
+            }
+        }
+        if to_client.is_empty() {
+            break;
         }
     }
-    assert!(established);
-    let sw = sw.unwrap();
-    let mut evs = vec![
-        Ev::Hs(ch),
-        Ev::Hs(client_msgs[0].clone()),
-        Ev::Ccs(vec![1]),
-        Ev::Hs(client_msgs[1].clone()),
-    ];
+    // The last server flight of an abbreviated handshake precedes the client's; `established` is the server's.
+    assert!(established, "{suite:#06x}: the server did not establish");
+    let (cw, sw) = (cw.unwrap(), sw.unwrap());
+    (
+        client_msgs,
+        (cw.key().to_vec(), cw.fixed_iv().to_vec()),
+        (sw.key().to_vec(), sw.fixed_iv().to_vec()),
+        c,
+        server,
+    )
+}
+
+type Script12Keys = (Vec<u8>, Vec<u8>);
+
+fn script12(suite: u16, group: u16) -> Script12 {
+    script12_of(suite, group, Flavor12::Full)
+}
+
+fn script12_of(suite: u16, group: u16, flavor: Flavor12) -> Script12 {
+    let session_of = |first: s12::ServerHandshake, tickets: bool| {
+        let resume = Resume12::new(Policy12::default(), T0).with_tickets(tickets);
+        let (_, _, _, c, _) = handshake12(suite, group, &Flavor12::Full, first, Some(resume));
+        let session = c.session().expect("a session to resume");
+        Resume12::new(Policy12::default(), T1)
+            .with_tickets(tickets)
+            .with_session(session)
+    };
+    let resume = match &flavor {
+        Flavor12::Ticket => Some(session_of(server12_of(&flavor), true)),
+        Flavor12::SessionId(state) => {
+            // The first connection writes into the cache that the sweep's servers then read.
+            let mut r = resumption12(&flavor).unwrap();
+            r.cache = Some(SessionCache12::new(ReadWrite(state.clone())));
+            let first = server12_of(&Flavor12::Full).with_resumption(r);
+            Some(session_of(first, false))
+        }
+        _ => None,
+    };
+    let resumed = resume.is_some();
+    let (msgs, client_write, server_write, c, s) =
+        handshake12(suite, group, &flavor, server12_of(&flavor), resume);
+    assert_eq!(s.resumed(), resumed, "{suite:#06x}: resumption");
+    assert_eq!(c.resumed(), resumed);
+    let want = match flavor {
+        Flavor12::ClientAuth => 5,
+        Flavor12::ClientAuthDeclined => 4,
+        Flavor12::Ticket | Flavor12::SessionId(_) => 2,
+        Flavor12::Full => 3,
+    };
+    assert_eq!(msgs.len(), want, "the client's messages");
+    let (last, head) = msgs.split_last().unwrap();
+    let mut evs: Vec<Ev> = head.iter().map(|m| Ev::Hs(m.clone())).collect();
+    evs.push(Ev::Ccs(vec![1]));
+    evs.push(Ev::Hs(last.clone()));
     let fin = evs.len() - 1;
     evs.push(Ev::Alert(vec![1, 0]));
     Script12 {
-        name: format!("suite {suite:#06x} group {group:#06x}"),
+        name: format!("suite {suite:#06x} group {group:#06x} {}", flavor.name()),
         suite,
+        flavor,
         evs,
         fin,
-        client_write: (cw.key().to_vec(), cw.fixed_iv().to_vec()),
-        server_write: (sw.key().to_vec(), sw.fixed_iv().to_vec()),
+        client_write,
+        server_write,
+    }
+}
+
+impl Flavor12 {
+    fn name(&self) -> &'static str {
+        match self {
+            Flavor12::Full => "full",
+            Flavor12::ClientAuth => "client auth",
+            Flavor12::ClientAuthDeclined => "client auth declined",
+            Flavor12::Ticket => "ticket resumption",
+            Flavor12::SessionId(_) => "session id resumption",
+        }
+    }
+}
+
+/// The cache of the first connection: every use reaches the state.
+struct ReadWrite(Arc<Mutex<CacheState12>>);
+
+impl SharedCache12 for ReadWrite {
+    fn with(&self, f: &mut dyn FnMut(&mut CacheState12)) {
+        f(&mut self.0.lock().unwrap());
     }
 }
 
@@ -707,12 +918,16 @@ fn pool12(sc: &Script12) -> Vec<Ev> {
     pool.push(Ev::Ccs(vec![1]));
     pool.push(Ev::Ccs(vec![]));
     pool.push(Ev::Ccs(vec![2]));
+    if !matches!(sc.flavor, Flavor12::Full) {
+        pool.push(Ev::Hs(vec![11, 0, 0, 3, 0, 0, 0]));
+        pool.push(Ev::Hs(vec![15, 0, 0, 4, 4, 3, 0, 0]));
+    }
     pool
 }
 
 /// Drives the message level engine; returns `(failed, established)`.
 fn run12(sc: &Script12, evs: &[Ev]) -> (bool, bool) {
-    let mut hs = server12();
+    let mut hs = server12_of(&sc.flavor);
     let mut failed = false;
     let mut alerts = 0usize;
     let mut est_at = None;
@@ -722,6 +937,7 @@ fn run12(sc: &Script12, evs: &[Ev]) -> (bool, bool) {
             Ev::Hs(m) => hs.handle_handshake(m),
             Ev::Ccs(b) => hs.handle_change_cipher_spec(b),
             Ev::Alert(b) => hs.handle_alert(b),
+            Ev::Early(_) => unreachable!("TLS 1.2 has no early data"),
         };
         match r {
             Ok(outs) => {
@@ -742,6 +958,12 @@ fn run12(sc: &Script12, evs: &[Ev]) -> (bool, bool) {
         if hs.take_alert().is_some() {
             alerts += 1;
         }
+        // An accepted CertificateVerify comes with a chain. (The converse does not hold: this engine reports the chain
+        // from the Certificate message on, before anything proves the key; only `client_authenticated` says it was.)
+        assert!(
+            !hs.client_authenticated() || !hs.client_certificates().is_empty(),
+            "authenticated without a certificate (event {i})"
+        );
         if failed {
             assert!(hs.is_closed(), "failed engine is not closed");
             assert!(
@@ -757,6 +979,7 @@ fn run12(sc: &Script12, evs: &[Ev]) -> (bool, bool) {
                 Ev::Hs(m) => hs.handle_handshake(m),
                 Ev::Ccs(b) => hs.handle_change_cipher_spec(b),
                 Ev::Alert(b) => hs.handle_alert(b),
+                Ev::Early(_) => unreachable!("TLS 1.2 has no early data"),
             };
             assert!(r.is_err(), "a finished engine accepted a valid {ev:?}");
         }
@@ -790,6 +1013,13 @@ fn engine12_messages(sc: &Script12, b: Budget) {
             e[i] = ev.with(m);
             guard(&what, &format!("event {i}: {kind}"), m, || run12(sc, &e));
         });
+        if matches!(ev, Ev::Hs(_)) {
+            mutate_structured(ev.bytes(), b, &mut rng, &mut |m, kind| {
+                let mut e = sc.evs.clone();
+                e[i] = ev.with(m);
+                guard(&what, &format!("event {i}: {kind}"), m, || run12(sc, &e));
+            });
+        }
     }
     let pool = pool12(sc);
     structural(&sc.evs, &pool, &mut |e, kind| {
@@ -824,6 +1054,7 @@ fn records12(sc: &Script12, evs: &[Ev]) -> Vec<u8> {
                 r
             }
             Ev::Alert(m) => tx.write(ContentType::Alert, m, &mut out),
+            Ev::Early(_) => unreachable!("TLS 1.2 has no early data"),
         };
     }
     out
@@ -879,7 +1110,7 @@ fn run_stream12(
 ) -> (bool, bool) {
     let mut dec = Out12::new(sc);
     drive(
-        &stream_server12,
+        &|| stream_server12_of(&sc.flavor),
         &mut |o| dec.fatal_alerts(o),
         stream,
         prefix.map(|p| (p, false)),
@@ -910,6 +1141,10 @@ fn engine12_stream(sc: &Script12, b: Budget) {
     mutate(&valid, b.div(2), &mut rng, &mut |m, kind| {
         let cuts = [rng_cut(m.len(), kind)];
         guard(&what, kind, m, || run_stream12(sc, m, prefix, &cuts));
+    });
+    // Re-framed records (split, merged, shortened) may legitimately differ from the genuine octets: no prefix check.
+    mutate_structured(&valid, b, &mut rng, &mut |m, kind| {
+        guard(&what, kind, m, || run_stream12(sc, m, None, &[]));
     });
     // The same messages re-framed: structurally corrupt content inside valid records.
     let bm = b.div(sc.evs.len() * 2);
@@ -979,6 +1214,53 @@ fn server_inputs13() -> tls13::ServerInputs {
     }
 }
 
+const T0: u64 = 1_000_000;
+const T1: u64 = T0 + 5_000;
+/// The `certificate_request_context` of the post-handshake request (the server's caller draws it).
+const PHA_CONTEXT: &[u8] = b"pha-context-0001";
+const EARLY_DATA: &[u8] = b"GET /idempotent";
+const EXTERNAL_ID: &[u8] = b"sweep-external-identity";
+const EXTERNAL_SECRET: [u8; 32] = [0x42; 32];
+const X25519_MLKEM768: u16 = 0x11ec;
+
+/// The client's signature in the client-certificate shapes: fixed octets, which [`AcceptClient`] alone accepts (the
+/// Finished covers the CertificateVerify, so the sweep costs no signing).
+const CLIENT_SIGNATURE: &[u8] = &[0x30, 6, 2, 1, 2, 2, 1, 2];
+
+struct CheapClient([SignatureScheme; 1]);
+
+impl ClientSigner for CheapClient {
+    fn schemes(&self) -> &[SignatureScheme] {
+        &self.0
+    }
+    fn sign(&mut self, _: SignatureScheme, _: &[u8]) -> tlskit::Result<Vec<u8>> {
+        Ok(CLIENT_SIGNATURE.to_vec())
+    }
+}
+
+fn client_credential() -> ClientCredential {
+    ClientCredential::new(
+        vec![vec![0x30, 3, 2, 1, 7], vec![0x30, 3, 2, 1, 9]],
+        Box::new(CheapClient([SignatureScheme::ECDSA_SECP256R1_SHA256])),
+    )
+}
+
+/// Accepts the genuine client signature only.
+struct AcceptClient;
+
+impl Authenticator for AcceptClient {
+    fn authenticate_server(&mut self, _: &ServerAuth<'_>) -> Verdict {
+        Verdict::Reject(Alert::InternalError)
+    }
+    fn authenticate_client(&mut self, a: &ClientAuth<'_>) -> Verdict {
+        if a.signature == CLIENT_SIGNATURE {
+            Verdict::Accept
+        } else {
+            Verdict::Reject(Alert::DecryptError)
+        }
+    }
+}
+
 fn client_inputs13(sid: &[u8]) -> tls13::ClientInputs {
     tls13::ClientInputs {
         random: [0x31; 32],
@@ -989,9 +1271,31 @@ fn client_inputs13(sid: &[u8]) -> tls13::ClientInputs {
     }
 }
 
+/// What the script adds to the certificate handshake.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+enum Flavor {
+    #[default]
+    Plain,
+    /// The server requires a client certificate and the client sends one.
+    ClientAuth,
+    /// The server asks and the client has none: an empty Certificate.
+    ClientAuthDeclined,
+    /// The server asks after the handshake (RFC 9846 section 4.7.2).
+    PostHandshakeAuth,
+    /// A ticket is resumed, `psk_dhe_ke`.
+    Resumed,
+    /// An external PSK, `psk_dhe_ke`.
+    ExternalPsk,
+    /// A ticket is resumed and the server accepts the 0-RTT data.
+    EarlyAccepted,
+    /// A ticket is resumed, the client sends 0-RTT data and the server, with no policy, skips it.
+    EarlyRejected,
+}
+
 /// What the script is: the suite, the client's share group, the server's group, a cookie, compatibility mode.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct Shape13 {
+    flavor: Flavor,
     suite: u16,
     client_group: u16,
     server_group: u16,
@@ -1006,24 +1310,162 @@ fn cfg13s(sh: &Shape13) -> tls13::ServerConfig {
         certificate_chain: common::tls13_peer::fake_chain(),
         retry_cookie: sh.cookie.then(|| b"stateless-cookie".to_vec()),
         max_skipped_early_data: 300,
+        client_auth: match sh.flavor {
+            Flavor::ClientAuth => Some(ClientAuthConfig::required()),
+            Flavor::ClientAuthDeclined => Some(ClientAuthConfig::optional()),
+            Flavor::PostHandshakeAuth => {
+                let mut c = ClientAuthConfig::required();
+                c.post_handshake_only = true;
+                Some(c)
+            }
+            _ => None,
+        },
         ..tls13::ServerConfig::default()
     }
 }
 
+/// The octets of the server's ML-KEM key pair, or of the client's (`seed` tells them apart): the X25519 key and the
+/// 64 octets of the ML-KEM seed. Nothing for another group.
+fn kem_extra(group: u16, seed: u8) -> tls13::ExtraSecrets {
+    let mut e = tls13::ExtraSecrets::default();
+    if group == X25519_MLKEM768 {
+        e.kem_secrets
+            .push((group, (0..96u8).map(|i| seed.wrapping_add(i)).collect()));
+    }
+    e
+}
+
+/// The caller's side of resumption at `now`: a fixed ticket key and a fixed generator.
+fn resumption13(now: u64) -> Resumption13 {
+    let mut r = Resumption13::new(TicketKey::new([0x7e; 32]), Box::new(Counter(0x77)));
+    r.now_ms = now;
+    r.tickets = 1;
+    r
+}
+
+struct Counter(u64);
+
+impl tlskit::tls12::Random for Counter {
+    fn fill(&mut self, out: &mut [u8]) {
+        for b in out {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            *b = (self.0 >> 33) as u8;
+        }
+    }
+}
+
+/// A fresh replay record per server: the same ClientHello is accepted by every connection of the sweep.
+fn early_policy() -> EarlyDataPolicy {
+    let replay = ReplayState::new(20_000, 64, 0);
+    let mut p = EarlyDataPolicy::new(4096, ReplayDefence::ClientHelloRecording(Box::new(replay)));
+    p.freshness_window_ms = 5_000;
+    p
+}
+
+fn external_psk() -> ExternalPsk {
+    ExternalPsk::new(EXTERNAL_ID, &EXTERNAL_SECRET, KdfHash::Sha256).unwrap()
+}
+
+/// The builders `ServerHandshake` and `Server` share, applied as the shape says.
+macro_rules! equip {
+    ($server:expr, $sh:expr) => {{
+        let mut s = $server.with_client_authenticator(Box::new(AcceptClient));
+        match $sh.flavor {
+            Flavor::Resumed | Flavor::EarlyRejected => {
+                s = s.with_resumption(resumption13(T1)).unwrap();
+            }
+            Flavor::EarlyAccepted => {
+                s = s.with_resumption(resumption13(T1)).unwrap();
+                s = s.with_early_data(early_policy()).unwrap();
+            }
+            Flavor::ExternalPsk => {
+                let mut store = MemoryPskStore::new();
+                store.insert(external_psk());
+                s = s.with_external_psks(ExternalPskConfig::new(Box::new(store)));
+            }
+            _ => {}
+        }
+        s.set_time(T1);
+        s
+    }};
+}
+
 fn server13(sh: &Shape13) -> tls13::ServerHandshake<Cheap13> {
-    tls13::ServerHandshake::new(cfg13s(sh), server_inputs13(), Cheap13).unwrap()
+    let s = tls13::ServerHandshake::new_with_groups(
+        cfg13s(sh),
+        server_inputs13(),
+        kem_extra(sh.server_group, 0x60),
+        Cheap13,
+    )
+    .unwrap();
+    equip!(s, sh)
 }
 
 fn stream_server13(sh: &Shape13) -> tls13::Server<Cheap13> {
-    tls13::Server::new(cfg13s(sh), server_inputs13(), Cheap13).unwrap()
+    let s = tls13::Server::new_with_groups(
+        cfg13s(sh),
+        server_inputs13(),
+        kem_extra(sh.server_group, 0x60),
+        Cheap13,
+    )
+    .unwrap();
+    equip!(s, sh)
+}
+
+/// A full handshake at `T0` that leaves a ticket, one that allows 0-RTT when `early`.
+fn ticket_store(sh: &Shape13, early: bool) -> MemorySessionStore {
+    let mut cfg = tls13::Config {
+        server_name: Some("example.test".into()),
+        cipher_suites: vec![tls13::CipherSuite(sh.suite)],
+        ..tls13::Config::default()
+    };
+    cfg.extensions
+        .push(ClientExtension::PskKeyExchangeModes(vec![1]));
+    let resume = ResumeConfig {
+        ticket: None,
+        now_ms: T0,
+        store_tickets: true,
+    };
+    let mut c =
+        tls13::Client::new_with_resumption(cfg, client_inputs13(&[]), AcceptAll13, resume).unwrap();
+    let plain = Shape13 {
+        flavor: Flavor::Plain,
+        ..sh.clone()
+    };
+    let mut s = tls13::Server::new(cfg13s(&plain), server_inputs13(), Cheap13)
+        .unwrap()
+        .with_resumption(resumption13(T0))
+        .unwrap();
+    if early {
+        s = s.with_early_data(early_policy()).unwrap();
+    }
+    s.set_time(T0);
+    for _ in 0..8 {
+        let (to_server, to_client) = (c.take_output(), s.take_output());
+        if to_server.is_empty() && to_client.is_empty() {
+            break;
+        }
+        s.handle_input(&to_server).unwrap();
+        c.handle_input_at(&to_client, T0).unwrap();
+    }
+    let mut store = MemorySessionStore::new(4, Policy12::default());
+    assert_eq!(c.store_tickets(&mut store, T0), 1, "no ticket");
+    store
 }
 
 struct Script13 {
     name: String,
     shape: Shape13,
-    /// ClientHello, [ClientHello 2], [ChangeCipherSpec], Finished, KeyUpdate, close_notify.
+    /// ClientHello, [ClientHello 2], [ChangeCipherSpec], [early data], [EndOfEarlyData], [Certificate],
+    /// [CertificateVerify], Finished, [Certificate, CertificateVerify, Finished], KeyUpdate, close_notify.
     evs: Vec<Ev>,
     fin: usize,
+    /// The Finished that closes the client's authentication (the post-handshake one, when there is one).
+    auth_fin: usize,
+    c_early: Vec<u8>,
     c_hs: Vec<u8>,
     c_ap: Vec<u8>,
     s_hs: Vec<u8>,
@@ -1031,24 +1473,59 @@ struct Script13 {
 }
 
 fn script13(sh: Shape13) -> Script13 {
-    let cfg = tls13::Config {
+    let mut cfg = tls13::Config {
         server_name: Some("example.test".into()),
         cipher_suites: vec![tls13::CipherSuite(sh.suite)],
         key_share_groups: vec![tls13::NamedGroup(sh.client_group)],
         compatibility_mode: sh.compat,
         ..tls13::Config::default()
     };
+    if sh.client_group == X25519_MLKEM768 {
+        cfg.supported_groups.insert(0, X25519_MLKEM768);
+    }
     let sid = if sh.compat {
         vec![0x9c; 32]
     } else {
         Vec::new()
     };
-    let mut c = tls13::Handshake::new(cfg, client_inputs13(&sid), AcceptAll13).unwrap();
+    let early = matches!(sh.flavor, Flavor::EarlyAccepted | Flavor::EarlyRejected);
+    let ticketed = early || sh.flavor == Flavor::Resumed;
+    if ticketed || sh.flavor == Flavor::ExternalPsk {
+        cfg.extensions
+            .push(ClientExtension::PskKeyExchangeModes(vec![1]));
+    }
+    if sh.flavor == Flavor::PostHandshakeAuth {
+        cfg.extensions.push(ClientExtension::PostHandshakeAuth);
+    }
+    let inputs = client_inputs13(&sid);
+    let mut c = if ticketed {
+        // The ticket of a full handshake against this shape's server (0-RTT allowed when the shape offers it).
+        let mut store = ticket_store(&sh, early);
+        let psk = PskConfig {
+            early_data: early,
+            ..PskConfig::default()
+        };
+        let resume = ResumeConfig::from_store(&mut store, "example.test", T1);
+        tls13::Handshake::new_with_psks(cfg, inputs, AcceptAll13, resume, psk).unwrap()
+    } else if sh.flavor == Flavor::ExternalPsk {
+        let psk = PskConfig {
+            external: vec![external_psk()],
+            ..PskConfig::default()
+        };
+        tls13::Handshake::new_with_psks(cfg, inputs, AcceptAll13, ResumeConfig::off(), psk).unwrap()
+    } else {
+        let extra = kem_extra(sh.client_group, 0x20);
+        tls13::Handshake::new_with_groups(cfg, inputs, extra, AcceptAll13).unwrap()
+    };
+    if matches!(sh.flavor, Flavor::ClientAuth | Flavor::PostHandshakeAuth) {
+        c.set_client_credentials(vec![client_credential()]);
+    }
     let mut s = server13(&sh);
     let mut cmsgs: Vec<Vec<u8>> = Vec::new();
-    let (mut c_hs, mut c_ap, mut s_hs, mut s_ap) = (None, None, None, None);
+    let (mut c_hs, mut c_ap, mut s_hs, mut s_ap, mut c_early) = (None, None, None, None, None);
     let mut done = false;
-    for _ in 0..10 {
+    let mut asked = false;
+    for _ in 0..16 {
         let mut moved = false;
         while let Some(a) = c.poll() {
             match a {
@@ -1058,9 +1535,10 @@ fn script13(sh: Shape13) -> Script13 {
                     moved = true;
                 }
                 Action::SetWriteKeys { level, keys } => match level {
+                    Level::Early => c_early = Some(keys.secret.as_bytes().to_vec()),
                     Level::Handshake => c_hs = Some(keys.secret.as_bytes().to_vec()),
                     Level::Application => c_ap = Some(keys.secret.as_bytes().to_vec()),
-                    _ => {}
+                    Level::Initial => {}
                 },
                 _ => {}
             }
@@ -1081,35 +1559,84 @@ fn script13(sh: Shape13) -> Script13 {
             }
         }
         if !moved {
+            if done && !asked && sh.flavor == Flavor::PostHandshakeAuth {
+                s.request_client_authentication(PHA_CONTEXT).unwrap();
+                asked = true;
+                continue;
+            }
             break;
         }
     }
-    assert!(done, "the scripted handshake did not complete");
-    let want = if sh.client_group == sh.server_group && !sh.cookie {
-        2
-    } else {
-        3
-    };
-    assert_eq!(cmsgs.len(), want, "ClientHello [ClientHello] Finished");
+    assert!(
+        done,
+        "the scripted handshake did not complete: {:?}",
+        sh.flavor
+    );
+    // The shape really did what its name says.
+    assert_eq!(
+        s.is_resumed(),
+        ticketed || sh.flavor == Flavor::ExternalPsk,
+        "{:?}",
+        sh.flavor
+    );
+    assert_eq!(
+        s.client_authenticated(),
+        matches!(sh.flavor, Flavor::ClientAuth | Flavor::PostHandshakeAuth),
+        "{:?}",
+        sh.flavor
+    );
+    // "Offered" is offered and not accepted: an accepted attempt shows in the EndOfEarlyData below.
+    assert_eq!(
+        s.early_data_offered(),
+        sh.flavor == Flavor::EarlyRejected,
+        "{:?}",
+        sh.flavor
+    );
+    assert_eq!(
+        s.named_group(),
+        Some(tls13::NamedGroup(sh.server_group)),
+        "{:?}",
+        sh.flavor
+    );
+    let types: Vec<u8> = cmsgs.iter().map(|m| m[0]).collect();
+    let mut want = vec![1u8];
+    if sh.client_group != sh.server_group || sh.cookie {
+        want.push(1);
+    }
+    match sh.flavor {
+        Flavor::EarlyAccepted => want.extend([5, 20]),
+        Flavor::ClientAuth => want.extend([11, 15, 20]),
+        Flavor::ClientAuthDeclined => want.extend([11, 20]),
+        Flavor::PostHandshakeAuth => want.extend([20, 11, 15, 20]),
+        _ => want.push(20),
+    }
+    assert_eq!(types, want, "the client's messages ({:?})", sh.flavor);
     let mut evs = Vec::new();
     for (i, m) in cmsgs.iter().enumerate() {
         evs.push(Ev::Hs(m.clone()));
         if sh.compat && i == 0 {
             evs.push(Ev::Ccs(vec![1]));
         }
+        if early && i == 0 {
+            evs.push(Ev::Early(EARLY_DATA.to_vec()));
+        }
     }
-    let fin = evs.len() - 1;
+    let is_finished = |e: &Ev| matches!(e, Ev::Hs(m) if m.first() == Some(&20));
+    let fin = evs.iter().position(is_finished).unwrap();
+    let auth_fin = evs.iter().rposition(is_finished).unwrap();
     // A KeyUpdate that asks for nothing back, then close_notify.
     evs.push(Ev::Hs(vec![24, 0, 0, 1, 0]));
     evs.push(Ev::Alert(vec![1, 0]));
     Script13 {
         name: format!(
-            "suite {:#06x} client group {:#06x} server group {:#06x} cookie {} compat {}",
-            sh.suite, sh.client_group, sh.server_group, sh.cookie, sh.compat
+            "suite {:#06x} client group {:#06x} server group {:#06x} cookie {} compat {} {:?}",
+            sh.suite, sh.client_group, sh.server_group, sh.cookie, sh.compat, sh.flavor
         ),
         shape: sh,
         evs,
         fin,
+        auth_fin,
+        c_early: c_early.unwrap_or_default(),
         c_hs: c_hs.unwrap(),
         c_ap: c_ap.unwrap(),
         s_hs: s_hs.unwrap(),
@@ -1146,7 +1673,25 @@ fn pool13(sc: &Script13) -> Vec<Ev> {
     pool.push(Ev::Alert(vec![3]));
     pool.push(Ev::Ccs(vec![1]));
     pool.push(Ev::Ccs(vec![]));
+    if sc.shape.flavor != Flavor::Plain {
+        // An empty Certificate (with the handshake's and the post-handshake context), a CertificateVerify, early data.
+        pool.push(Ev::Hs(vec![11, 0, 0, 4, 0, 0, 0, 0]));
+        let mut cert = vec![11, 0, 0, 20, 16];
+        cert.extend_from_slice(PHA_CONTEXT);
+        cert.extend_from_slice(&[0, 0, 0]);
+        pool.push(Ev::Hs(cert));
+        let mut verify = vec![15, 0, 0, 12, 4, 3, 0, 8];
+        verify.extend_from_slice(CLIENT_SIGNATURE);
+        pool.push(Ev::Hs(verify));
+        pool.push(Ev::Early(EARLY_DATA.to_vec()));
+    }
     pool
+}
+
+/// The messages without the KeyUpdates: one between the Finished and a post-handshake answer changes the record keys,
+/// not what the answer proves.
+fn without_key_updates(m: Vec<&[u8]>) -> Vec<&[u8]> {
+    m.into_iter().filter(|m| m.first() != Some(&24)).collect()
 }
 
 /// Drives the message level engine; returns `(failed, complete)`.
@@ -1155,12 +1700,15 @@ fn run13(sc: &Script13, evs: &[Ev]) -> (bool, bool) {
     let mut failed = false;
     let mut alerts = 0usize;
     let mut complete_at = None;
+    let mut authed_at = None;
+    let mut asked = false;
     for (i, ev) in evs.iter().enumerate() {
         let was_failed = failed;
         let r = match ev {
             Ev::Hs(m) => h.handle_message(m),
             Ev::Alert(b) => h.receive_alert(Alert::from_u8(b.last().copied().unwrap_or(0))),
-            Ev::Ccs(_) => Ok(()),
+            // The message level engine sees neither.
+            Ev::Ccs(_) | Ev::Early(_) => Ok(()),
         };
         let mut alert_seen = false;
         while let Some(a) = h.poll() {
@@ -1181,6 +1729,16 @@ fn run13(sc: &Script13, evs: &[Ev]) -> (bool, bool) {
                     complete_at = Some(i);
                 }
                 other => assert!(!was_failed && !alert_seen, "{other:?} after a failure"),
+            }
+        }
+        if sc.shape.flavor == Flavor::PostHandshakeAuth
+            && !asked
+            && complete_at.is_some()
+            && h.is_connected()
+        {
+            asked = true;
+            if h.request_client_authentication(PHA_CONTEXT).is_ok() {
+                while h.poll().is_some() {}
             }
         }
         match r {
@@ -1204,6 +1762,19 @@ fn run13(sc: &Script13, evs: &[Ev]) -> (bool, bool) {
                 !any_secret(h.secrets()),
                 "a failed engine still holds secrets"
             );
+            assert!(
+                !h.client_authenticated() && h.client_certificates().is_empty(),
+                "a failed engine reports a client identity"
+            );
+        }
+        // A chain is reported exactly when its owner has proved the key and closed the answer with a Finished.
+        assert_eq!(
+            h.client_authenticated(),
+            !h.client_certificates().is_empty(),
+            "certificates and authentication disagree (event {i})"
+        );
+        if h.client_authenticated() && authed_at.is_none() {
+            authed_at = Some(i);
         }
     }
     assert!(alerts <= 1, "{alerts} fatal alerts queued");
@@ -1230,6 +1801,13 @@ fn run13(sc: &Script13, evs: &[Ev]) -> (bool, bool) {
             "a corrupted flight completed the handshake"
         );
     }
+    if let Some(i) = authed_at {
+        assert_eq!(
+            without_key_updates(hs_upto(evs, i)),
+            without_key_updates(hs_upto(&sc.evs, sc.auth_fin)),
+            "a corrupted flight authenticated the client"
+        );
+    }
     (failed, complete_at.is_some())
 }
 
@@ -1245,6 +1823,13 @@ fn engine13_messages(sc: &Script13, b: Budget) {
             e[i] = ev.with(m);
             guard(&what, &format!("event {i}: {kind}"), m, || run13(sc, &e));
         });
+        if matches!(ev, Ev::Hs(_)) {
+            mutate_structured(ev.bytes(), b, &mut rng, &mut |m, kind| {
+                let mut e = sc.evs.clone();
+                e[i] = ev.with(m);
+                guard(&what, &format!("event {i}: {kind}"), m, || run13(sc, &e));
+            });
+        }
     }
     let pool = pool13(sc);
     structural(&sc.evs, &pool, &mut |e, kind| {
@@ -1273,10 +1858,23 @@ fn records13(sc: &Script13, evs: &[Ev]) -> Vec<u8> {
     tx.set_plaintext_version(0x0303);
     let mut out = Vec::new();
     let mut state = 0;
+    // Early data keys are installed, if at all, between the ClientHello and the handshake keys.
+    let mut early = false;
+    let client_certificate = matches!(
+        sc.shape.flavor,
+        Flavor::ClientAuth | Flavor::ClientAuthDeclined
+    );
     for ev in evs {
         match ev {
             Ev::Hs(m) => {
-                if m.first() == Some(&20) && state == 0 {
+                if m.first() == Some(&5) && state == 0 && !early && !sc.c_early.is_empty() {
+                    let _ = tx.install(suite, &sc.c_early);
+                    early = true;
+                }
+                if (m.first() == Some(&20)
+                    || (client_certificate && matches!(m.first(), Some(&(11 | 15)))))
+                    && state == 0
+                {
                     let _ = tx.install(suite, &sc.c_hs);
                     state = 1;
                 }
@@ -1290,6 +1888,13 @@ fn records13(sc: &Script13, evs: &[Ev]) -> Vec<u8> {
                 }
             }
             Ev::Ccs(_) => tx.write_compat_change_cipher_spec(&mut out),
+            Ev::Early(m) => {
+                if state == 0 && !early && !sc.c_early.is_empty() {
+                    let _ = tx.install(suite, &sc.c_early);
+                    early = true;
+                }
+                let _ = tx.write(ContentType::ApplicationData, m, &mut out);
+            }
             Ev::Alert(m) => {
                 let _ = tx.write(ContentType::Alert, m, &mut out);
             }
@@ -1355,6 +1960,47 @@ impl Out13 {
     }
 }
 
+/// The stream server of a post-handshake shape: it asks for the client's certificate as soon as the handshake is
+/// complete. What is fed to it goes one octet at a time until then, so that the request is made before the engine
+/// reads the answer that follows the Finished in the same piece.
+struct Asking {
+    inner: tls13::Server<Cheap13>,
+    asked: bool,
+}
+
+impl Conn for Asking {
+    fn feed(&mut self, mut d: &[u8]) -> Result<(), Error> {
+        while !self.asked && !d.is_empty() {
+            self.inner.handle_input(&d[..1])?;
+            d = &d[1..];
+            if self.inner.is_connected() {
+                self.asked = true;
+                // Refused when the connection closed for writing meanwhile: nothing to ask then.
+                let _ = self.inner.request_client_authentication(PHA_CONTEXT);
+            }
+        }
+        self.inner.handle_input(d)
+    }
+    fn out(&mut self) -> Vec<u8> {
+        self.inner.out()
+    }
+    fn complete_event(&mut self) -> bool {
+        self.inner.complete_event()
+    }
+    fn dead(&self) -> bool {
+        self.inner.dead()
+    }
+    fn up(&self) -> bool {
+        self.inner.up()
+    }
+    fn send(&mut self, d: &[u8]) -> Result<(), Error> {
+        self.inner.send(d)
+    }
+    fn close_out(&mut self) -> Vec<u8> {
+        self.inner.close_out()
+    }
+}
+
 fn run_stream13(
     sc: &Script13,
     stream: &[u8],
@@ -1362,13 +2008,31 @@ fn run_stream13(
     splits: &[usize],
 ) -> (bool, bool) {
     let mut dec = Out13::new(sc);
-    drive(
-        &|| stream_server13(&sc.shape),
-        &mut |o| dec.alerts(o),
-        stream,
-        prefix.map(|p| (p, true)),
-        splits,
-    )
+    let mut alerts = |o: &[u8]| dec.alerts(o);
+    // Skipped early data may be anything at all, so a rejected 0-RTT stream has no genuine prefix to hold it to; what
+    // a completed handshake must have carried is the genuine Finished record.
+    let skipping = sc.shape.flavor == Flavor::EarlyRejected;
+    let prefix_check = prefix.filter(|_| !skipping).map(|p| (p, true));
+    let r = if sc.shape.flavor == Flavor::PostHandshakeAuth {
+        let mk = || Asking {
+            inner: stream_server13(&sc.shape),
+            asked: false,
+        };
+        drive(&mk, &mut alerts, stream, prefix_check, splits)
+    } else {
+        let mk = || stream_server13(&sc.shape);
+        drive(&mk, &mut alerts, stream, prefix_check, splits)
+    };
+    if skipping && r.1 && prefix.is_some() {
+        let start = records13(sc, &sc.evs[..sc.fin]).len();
+        let end = records13(sc, &sc.evs[..=sc.fin]).len();
+        let finished = &records13(sc, &sc.evs)[start..end];
+        assert!(
+            stream.windows(finished.len()).any(|w| w == finished),
+            "a stream without the genuine Finished completed the handshake"
+        );
+    }
+    r
 }
 
 fn engine13_stream(sc: &Script13, b: Budget) {
@@ -1394,6 +2058,10 @@ fn engine13_stream(sc: &Script13, b: Budget) {
     mutate(&valid, b.div(2), &mut rng, &mut |m, kind| {
         let cuts = [rng_cut(m.len(), kind)];
         guard(&what, kind, m, || run_stream13(sc, m, prefix, &cuts));
+    });
+    // Re-framed records (split, merged, shortened) may legitimately differ from the genuine octets: no prefix check.
+    mutate_structured(&valid, b, &mut rng, &mut |m, kind| {
+        guard(&what, kind, m, || run_stream13(sc, m, None, &[]));
     });
     let bm = b.div(sc.evs.len() * 2);
     for (i, ev) in sc.evs.iter().enumerate() {
@@ -1439,6 +2107,7 @@ fn shapes13() -> Vec<Shape13> {
             server_group: 0x001d,
             cookie: false,
             compat: false,
+            flavor: Flavor::Plain,
         },
         // A HelloRetryRequest for another group, compatibility mode (a ChangeCipherSpec from the client).
         Shape13 {
@@ -1447,6 +2116,7 @@ fn shapes13() -> Vec<Shape13> {
             server_group: 0x0017,
             cookie: false,
             compat: true,
+            flavor: Flavor::Plain,
         },
         // A cookie round trip with the same group.
         Shape13 {
@@ -1455,6 +2125,7 @@ fn shapes13() -> Vec<Shape13> {
             server_group: 0x001d,
             cookie: true,
             compat: false,
+            flavor: Flavor::Plain,
         },
     ]
 }
@@ -1498,6 +2169,78 @@ fn tls13_server_sweeps(b: Budget) {
         engine13_messages(&sc, b.div(n));
         engine13_stream(&sc, b.div(n));
     }
+}
+
+/// The same sweeps over the handshakes that carry optional messages: client certificates (in the handshake, declined,
+/// after it), a resumed ticket, an external PSK, 0-RTT accepted and rejected, an ML-KEM hybrid group, and for TLS 1.2
+/// client certificates and both abbreviated handshakes. The debug run is a thin sample (each shape has to complete as
+/// written and then meets every mutation kind); release and `TLSKIT_ROBUSTNESS=full` run it all.
+#[test]
+fn servers_survive_corruption_of_optional_handshake_messages() {
+    let b = budget();
+    let b = if b.per_kind == usize::MAX {
+        b
+    } else {
+        Budget {
+            per_kind: 24,
+            random: 320,
+        }
+    };
+    let n = 9 + 4;
+    let shape = |flavor, group| Shape13 {
+        suite: 0x1301,
+        client_group: group,
+        server_group: group,
+        flavor,
+        ..Shape13::default()
+    };
+    let x25519 = 0x001d;
+    let groups = [
+        vec![
+            shape(Flavor::ClientAuth, x25519),
+            shape(Flavor::ClientAuthDeclined, x25519),
+            shape(Flavor::PostHandshakeAuth, x25519),
+        ],
+        vec![
+            shape(Flavor::Resumed, x25519),
+            shape(Flavor::ExternalPsk, x25519),
+        ],
+        vec![
+            shape(Flavor::EarlyAccepted, x25519),
+            shape(Flavor::EarlyRejected, x25519),
+        ],
+        vec![shape(Flavor::Plain, X25519_MLKEM768)],
+    ];
+    let mut threads: Vec<_> = groups
+        .into_iter()
+        .map(|shapes| {
+            std::thread::spawn(move || {
+                for sh in shapes {
+                    let sc = script13(sh);
+                    engine13_messages(&sc, b.div(n));
+                    engine13_stream(&sc, b.div(n));
+                }
+            })
+        })
+        .collect();
+    threads.push(std::thread::spawn(move || {
+        let cache = Arc::new(Mutex::new(CacheState12::new(4)));
+        for flavor in [
+            Flavor12::ClientAuth,
+            Flavor12::ClientAuthDeclined,
+            Flavor12::Ticket,
+            Flavor12::SessionId(cache),
+        ] {
+            let sc = script12_of(0xc02b, 0x001d, flavor);
+            engine12_messages(&sc, b.div(n));
+            engine12_stream(&sc, b.div(n));
+        }
+    }));
+    let failures: Vec<String> = threads
+        .into_iter()
+        .filter_map(|t| t.join().err().map(|p| panic_text(&p)))
+        .collect();
+    assert!(failures.is_empty(), "{failures:#?}");
 }
 
 /// Hostile lengths: a handshake header announcing 0xffffff octets, a record header announcing 0xffff, a handshake
@@ -2122,7 +2865,7 @@ fn prot12(code: u16) -> tlskit::record::Tls12Protection {
 
 fn inert(ev: &Ev) -> bool {
     match ev {
-        Ev::Ccs(_) => true,
+        Ev::Ccs(_) | Ev::Early(_) => true,
         Ev::Alert(b) => b.last() == Some(&90),
         Ev::Hs(_) => false,
     }

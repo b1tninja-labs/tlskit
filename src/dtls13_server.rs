@@ -479,16 +479,19 @@ impl<S: Signer> Server<S> {
     #[must_use]
     pub fn client_certificates(&self) -> &[Vec<u8>] {
         // Only what a verified CertificateVerify and Finished confirmed counts as the client's identity.
-        if self.client_scheme.is_some() {
+        if self.client_signature_scheme().is_some() {
             &self.client_chain
         } else {
             &[]
         }
     }
 
-    /// The scheme of the client's CertificateVerify, once its Finished verified.
+    /// The scheme of the client's CertificateVerify, once its Finished verified; `None` after a failure.
     #[must_use]
     pub const fn client_signature_scheme(&self) -> Option<u16> {
+        if matches!(self.conn.phase, Phase::Dead) {
+            return None;
+        }
         self.client_scheme
     }
 
