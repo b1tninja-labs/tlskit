@@ -4,7 +4,7 @@
 use tlskit::tls::{Event, RandomFailure};
 use tlskit::tls13_server_resume::TicketKey;
 use tlskit::{Alert, Error, Result, ct};
-use tlskit_io::engine::{DatagramEngine, StreamEngine};
+use tlskit_io::engine::{DatagramEngine, DatagramEvent, StreamEngine};
 
 /// The ticket key of one `listen` run: held once, in one place on the heap, and wiped on drop. Its `Debug` is
 /// redacted. Each connection's [`TicketKey`] is made from it (and wipes itself).
@@ -129,12 +129,12 @@ impl<E: DatagramEngine> DatagramEngine for Guarded<E> {
         self.check().ok()?;
         self.engine.poll_transmit()
     }
-    fn poll_event(&mut self) -> Option<Event> {
+    fn poll_event(&mut self) -> Option<DatagramEvent> {
         self.check().ok()?;
         self.engine.poll_event()
     }
-    fn send_application_data(&mut self, data: &[u8]) -> Result<()> {
-        self.call(|e| e.send_application_data(data))
+    fn send_application_data(&mut self, now_ms: u64, data: &[u8]) -> Result<()> {
+        self.call(|e| e.send_application_data(now_ms, data))
     }
     fn close(&mut self) -> Result<()> {
         self.call(E::close)

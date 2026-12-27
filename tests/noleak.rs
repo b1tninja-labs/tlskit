@@ -3545,6 +3545,11 @@ const BORROWS: &str = "borrows; owns no secret";
 
 /// The wipe verdicts of the types [`scan_hidden`] finds.
 const HIDDEN: &[(&str, &str, Wipe)] = &[
+    (
+        "tlskit-io/src/engine.rs",
+        "EarlyData",
+        No("0-RTT plaintext handed to the caller, who owns it from then on"),
+    ),
     ("dtls.rs", "Item", No(BUFFER)),
     ("dtls.rs", "Phase", No(STATE)),
     (
@@ -3761,7 +3766,13 @@ const HIDDEN: &[(&str, &str, Wipe)] = &[
     (
         "tlskit-cli/src/listen.rs",
         "Setup",
-        Open("`ticket_key` is copied into a `TicketKey`, which wipes; the copy here is not"),
+        Via("tlskit-cli/src/secrets.rs", "TicketSecret"),
+    ),
+    ("tlskit-cli/src/secrets.rs", "TicketSecret", Own),
+    (
+        "tlskit-cli/src/connect.rs",
+        "SessionFile",
+        Via("tlskit-cli/src/session.rs", "Stored"),
     ),
     ("tlskit-cli/src/observe.rs", "Observation", No(PUBLIC)),
     ("tlskit-cli/src/observe.rs", "ObserveError", No(PUBLIC)),
@@ -3770,11 +3781,7 @@ const HIDDEN: &[(&str, &str, Wipe)] = &[
     ("tlskit-cli/src/roots.rs", "Anchor", No(PUBLIC)),
     ("tlskit-cli/src/roots.rs", "Os", No(STATE)),
     ("tlskit-cli/src/sct.rs", "Sct", No(PUBLIC)),
-    (
-        "tlskit-cli/src/session.rs",
-        "Stored",
-        Open("`psk` and `main_secret` are plain vectors with no `Drop`"),
-    ),
+    ("tlskit-cli/src/session.rs", "Stored", Own),
     ("tlskit-cli/src/show.rs", "Connection", No(PUBLIC)),
     ("tlskit-cli/src/show.rs", "Field", No(STATE)),
     ("tlskit-cli/src/trust.rs", "AuthRecord", No(PUBLIC)),
