@@ -196,7 +196,8 @@ loop {
 // `ConnectionRefused` from the socket is ignored (rule 2); section 8 has the calls.
 ```
 
-`tlskit-io` has the blocking form of this loop (`TcpDriver`, `UdpDriver`) over `std` sockets.
+`tlskit-io` has the blocking form of this loop (`TcpDriver`, `UdpDriver`) over `std` sockets, and runnable examples
+under `tlskit-io/examples` (`nonblocking.rs` is this loop written out).
 
 ## 2. Randomness and time
 

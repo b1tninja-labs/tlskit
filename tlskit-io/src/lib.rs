@@ -51,7 +51,7 @@ impl fmt::Display for DriveError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io(e) => write!(f, "socket error: {e}"),
-            Self::Tls(e) => write!(f, "TLS error: {e:?}"),
+            Self::Tls(e) => write!(f, "TLS error: {e}"),
             Self::Timeout => f.write_str("timed out"),
             Self::AlertReceived(a) => write!(f, "the peer sent a fatal alert: {a:?}"),
             Self::Truncated => f.write_str("the transport ended without close_notify"),
@@ -61,7 +61,15 @@ impl fmt::Display for DriveError {
     }
 }
 
-impl std::error::Error for DriveError {}
+impl std::error::Error for DriveError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(e) => Some(e),
+            Self::Tls(e) => Some(e),
+            _ => None,
+        }
+    }
+}
 
 impl From<std::io::Error> for DriveError {
     fn from(e: std::io::Error) -> Self {

@@ -583,7 +583,7 @@ impl DatagramEngine for MockDgram {
     fn poll_event(&mut self) -> Option<Event> {
         self.events.pop_front()
     }
-    fn send_application_data(&mut self, _data: &[u8]) -> tlskit::Result<()> {
+    fn send_application_data(&mut self, _now_ms: u64, _data: &[u8]) -> tlskit::Result<()> {
         self.transmit.extend(self.on_send.drain(..));
         Ok(())
     }

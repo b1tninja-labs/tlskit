@@ -18,6 +18,8 @@ use crate::{DriveError, handshake_step, recv_step};
 /// The socket must be connected (`UdpSocket::connect`), so only the peer's datagrams are read. An ICMP error that the
 /// system reports on a connected socket (`ConnectionReset`, `ConnectionRefused`) is ignored: UDP is unreliable, and
 /// the retransmission budget of the engine, or the caller's timeout, ends a handshake nobody answers.
+///
+/// A datagram longer than the receive buffer ([`UdpDriver::set_max_datagram`]) is dropped whole, like a lost one.
 pub struct UdpDriver<E: DatagramEngine> {
     engine: E,
     socket: UdpSocket,
@@ -39,8 +41,15 @@ impl<E: DatagramEngine> UdpDriver<E> {
             socket,
             clock,
             events: VecDeque::new(),
-            buf: vec![0; 65_536],
+            buf: vec![0; MAX_DATAGRAM + 1],
         })
+    }
+
+    /// The longest datagram the driver receives, from 1 to 65 535 octets. Until set it is 18 445, the longest DTLS 1.2
+    /// record with its header; raise it for a peer that packs several records into larger datagrams.
+    pub fn set_max_datagram(&mut self, octets: usize) {
+        // One octet more than asked for, so that a longer datagram cut off by the system can be told apart.
+        self.buf = vec![0; octets.clamp(1, 65_535) + 1];
     }
 
     /// The engine, for queries.
@@ -120,9 +129,10 @@ impl<E: DatagramEngine> UdpDriver<E> {
             self.socket
                 .set_read_timeout(Some(wait.max(Duration::from_millis(1))))?;
             match self.socket.recv(&mut self.buf) {
+                Ok(n) if n == self.buf.len() => {} // too long: the system cut it off
                 Ok(n) => {
-                    let datagram = self.buf[..n].to_vec();
-                    if let Err(e) = self.engine.handle_datagram(self.clock.now_ms(), &datagram) {
+                    let now = self.clock.now_ms();
+                    if let Err(e) = self.engine.handle_datagram(now, &self.buf[..n]) {
                         return Err(self.fail(e));
                     }
                 }
@@ -168,7 +178,8 @@ impl<E: DatagramEngine> UdpDriver<E> {
     ///
     /// The engine refuses or the send fails.
     pub fn send(&mut self, data: &[u8]) -> Result<(), DriveError> {
-        self.engine.send_application_data(data)?;
+        let now = self.clock.now_ms();
+        self.engine.send_application_data(now, data)?;
         Ok(self.flush()?)
     }
 
@@ -201,9 +212,18 @@ impl<E: DatagramEngine> UdpDriver<E> {
     }
 }
 
+/// A DTLS 1.2 record at its longest: a 13-octet header and 2^14 + 2048 octets.
+const MAX_DATAGRAM: usize = 13 + (1 << 14) + 2048;
+
+/// Windows reports a datagram longer than the buffer as an error (`WSAEMSGSIZE`) where other systems cut it off.
+fn oversize(e: &std::io::Error) -> bool {
+    cfg!(windows) && e.raw_os_error() == Some(10_040)
+}
+
 fn ignorable(e: &std::io::Error) -> bool {
-    matches!(
-        e.kind(),
-        ErrorKind::ConnectionReset | ErrorKind::ConnectionRefused | ErrorKind::Interrupted
-    )
+    oversize(e)
+        || matches!(
+            e.kind(),
+            ErrorKind::ConnectionReset | ErrorKind::ConnectionRefused | ErrorKind::Interrupted
+        )
 }

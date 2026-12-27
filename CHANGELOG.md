@@ -118,6 +118,14 @@ The DTLS 1.3 server engines and the association table (found by the audit of 202
 
 ### Breaking changes
 
+`tlskit-io`:
+
+* `DatagramEngine::send_application_data` takes the time first, `(now_ms, data)`, as the DTLS 1.3 engines do.
+* `UdpDriver` receives datagrams of up to 18 445 octets (the longest DTLS 1.2 record) where it took 65 535, and drops a
+  longer one; `UdpDriver::set_max_datagram` raises the limit.
+* `DriveError` displays a TLS error with `Display` (`TLS error: alert BadCertificate (42)`) where it used `Debug`, and has
+  a `source`.
+
 New public fields on structs that are not `non_exhaustive` (a struct literal that lists every field no longer compiles):
 
 | Crate | Struct | Fields |
@@ -198,6 +206,15 @@ Behaviour of `tls13::Client` and `tls13::Handshake` (the hardening of the TLS 1.
 
 ### Added
 
+* `tlskit-io`: `DatagramEngine` is implemented for the DTLS 1.3 client and server and for the dual-stack ones
+  (`dtls_dual`), so `UdpDriver` runs them. Events that have no `tls::Event` (session tickets, key updates, connection IDs,
+  post-handshake authentication, 0-RTT data) are passed over; do not enable early data on a server driven this way.
+* `tlskit-io`: `StreamEngine` is implemented for the combined server `tls::Server`.
+* `tlskit-io`: `TcpDriver::connect` (the server name is the host unless the configuration names another), `Read` and
+  `Write` for `TcpDriver` (a stream cut without `close_notify` is `UnexpectedEof`), `set_io_timeout`, `set_read_size` and
+  `UdpDriver::set_max_datagram`.
+* `tlskit`: `dtls_dual::Server::close`.
+* `tlskit-io`: runnable examples (`tcp_echo`, `nonblocking`, `dtls_echo`), built in CI.
 * `tlskit cert HOST:PORT` looks at a server without a trust decision: one handshake, no application data, then the chain
   (subject, issuer, validity, key, serial, names, the SHA-256 fingerprints of each certificate and of its public key, the
   `--pin` texts) with the version, suite, group and signature scheme, and a first line that says nothing was trusted. The

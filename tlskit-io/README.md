@@ -10,43 +10,44 @@ and `udp` (`UdpDriver`).
 
 ## A TCP connection
 
-The trust decision is yours: `Authenticator` is where a certificate is judged (this one refuses everything; see
-`tlskit-pki` for pins). The example is compiled but not run, since it needs a server.
+The trust decision is yours: `Authenticator` is where a certificate is judged (see `tlskit-pki` for pins), so the
+example takes it from its caller. It is compiled but not run, since it needs a server. `TcpDriver::connect` tells the
+`Authenticator` the host as the server name.
 
 ```rust,no_run
-use std::io::Write;
-use std::net::TcpStream;
+use std::io::{Read, Write};
 use std::time::Duration;
 
-use tlskit::Alert;
-use tlskit::auth::{Authenticator, ServerAuth, Verdict};
-use tlskit::tls::{Client, Config};
+use tlskit::auth::Authenticator;
+use tlskit::tls::Config;
 use tlskit_io::clock::MonotonicClock;
-use tlskit_io::random;
 use tlskit_io::tcp::TcpDriver;
 
-struct RefuseAll;
-impl Authenticator for RefuseAll {
-    fn authenticate_server(&mut self, _: &ServerAuth<'_>) -> Verdict {
-        Verdict::Reject(Alert::BadCertificate)
-    }
-}
-
-fn main() -> Result<(), tlskit_io::DriveError> {
-    let mut builder = Config::builder();
-    builder.server_name = Some("example.org".to_owned());
-    let config = builder.build().expect("a valid configuration");
-    let mut client = Client::new(config, random::boxed(), RefuseAll)?;
-    let mut stream = TcpStream::connect(("example.org", 443))?;
-    stream.write_all(&client.take_output())?; // the ClientHello
-    let mut driver = TcpDriver::new(client, stream, MonotonicClock::new())?;
-    driver.handshake(Duration::from_secs(10))?;
-    driver.send(b"hello")?;
-    let _reply = driver.recv(Duration::from_secs(5))?;
-    driver.close()?;
-    Ok(())
+fn fetch(trust: impl Authenticator) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let mut connection = TcpDriver::connect(
+        "example.org",
+        443,
+        Config::builder(),
+        trust,
+        MonotonicClock::new(),
+        Duration::from_secs(10),
+    )?;
+    connection.write_all(b"GET / HTTP/1.1\r\nHost: example.org\r\nConnection: close\r\n\r\n")?;
+    let mut reply = Vec::new();
+    // A stream cut without `close_notify` is an error here, never a short reply.
+    connection.read_to_end(&mut reply)?;
+    connection.close()?;
+    Ok(reply)
 }
 ```
+
+## Drivers and examples
+
+* `TcpDriver` runs `tls::Client`, `tls::Server`, the TLS 1.3 and TLS 1.2 client and server engines.
+* `UdpDriver` runs the DTLS 1.2, DTLS 1.3 and dual-stack (`dtls_dual`) clients and servers. It passes over the events
+  that have no `tls::Event` (session tickets, key updates, connection IDs, post-handshake authentication, 0-RTT data): a
+  caller that needs them drives the engine itself, and must not enable early data on a server driven this way.
+* `cargo run -p tlskit-io --example tcp_echo` (also `nonblocking`, `dtls_echo`), from a checkout of the repository.
 
 ## Status and limits
 
