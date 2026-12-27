@@ -24,6 +24,7 @@ use crate::json::Json;
 use crate::names;
 use crate::out::{Out, exit};
 use crate::reach::{Reach, address_json, reach_flags};
+use crate::secrets::Guarded;
 use crate::trust::{CliAuth, Signature, Trust};
 
 const DEFAULT_MTU: u64 = 1200;
@@ -243,47 +244,82 @@ fn connect_inner(
     if trust == Trust::Insecure {
         out.warn("--insecure: the server's certificate chain is NOT validated. Anyone on the path can impersonate this server. Pin it with --pin for a real check.");
     }
-    // UDP has no connection to try: the first address of the family asked for is the one.
+    // UDP has no connection to try, so a handshake is: each address in turn, with an equal share of what is left of
+    // --timeout, until one answers. An address that answered anything that counts ends the search, whatever it said.
     let (candidates, source) = reach.candidates()?;
-    let addr = candidates
-        .first()
-        .copied()
-        .ok_or_else(|| Failure::io(format!("{host} has no address")))?;
-    let local = if addr.is_ipv4() {
-        "0.0.0.0:0"
-    } else {
-        "[::]:0"
-    };
-    let socket = UdpSocket::bind(local).map_err(|e| Failure::io(format!("bind: {e}")))?;
-    socket
-        .connect(addr)
-        .map_err(|e| Failure::io(format!("connect {addr}: {e}")))?;
-    extra.extend(address_json(addr, source));
-    let clock = MonotonicClock::new();
-    let (auth, rec) = CliAuth::new(trust.clone());
-    let (rng, failure) = random::fail_closed();
-    let cfg = DtlsConfig {
-        tls,
-        pmtu,
-        ..DtlsConfig::default()
-    };
-    let client = dtls::Client::new(cfg, Box::new(rng), auth, clock.now_ms())
-        .map_err(|e| Failure::usage(format!("the DTLS offer is refused: {e:?}")))?;
-    let mut d = UdpDriver::new(client, socket, clock).map_err(|e| Failure::io(e.to_string()))?;
-    out.info(&format!(
-        "tlskit dtls connect {}  (peer {addr}, {}, mtu {pmtu})",
-        args.positionals[0],
-        source.phrase()
-    ));
-    let t = Instant::now();
-    if let Err(e) = d.handshake(timeout) {
-        print_failed_chain(out, &rec.borrow());
-        return Err(classify(&e, &rec.borrow(), true));
+    let deadline = Instant::now() + timeout;
+    let mut tried = None;
+    let mut unanswered = Failure::io(format!("{host}: no address could be tried"));
+    let mut found = None;
+    for (i, &addr) in candidates.iter().enumerate() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let share = left / u32::try_from(candidates.len() - i).unwrap_or(u32::MAX);
+        if share.is_zero() {
+            break;
+        }
+        tried = Some(addr);
+        let local = if addr.is_ipv4() {
+            "0.0.0.0:0"
+        } else {
+            "[::]:0"
+        };
+        let socket = UdpSocket::bind(local)
+            .map_err(|e| Failure::io(format!("bind: {e}")))
+            .and_then(|s| {
+                s.connect(addr)
+                    .map_err(|e| Failure::io(format!("connect {addr}: {e}")))?;
+                Ok(s)
+            });
+        let socket = match socket {
+            Ok(s) => s,
+            Err(f) => {
+                unanswered = f;
+                continue;
+            }
+        };
+        let clock = MonotonicClock::new();
+        let (auth, rec) = CliAuth::new(trust.clone());
+        let (rng, failure) = random::fail_closed();
+        let cfg = DtlsConfig {
+            tls: tls.clone(),
+            pmtu,
+            ..DtlsConfig::default()
+        };
+        let client = dtls::Client::new(cfg, Box::new(rng), auth, clock.now_ms())
+            .map_err(|e| Failure::usage(format!("the DTLS offer is refused: {e:?}")))?;
+        let mut d =
+            UdpDriver::new(client, socket, clock).map_err(|e| Failure::io(e.to_string()))?;
+        out.info(&format!(
+            "tlskit dtls connect {}  (peer {addr}, {}, mtu {pmtu})",
+            args.positionals[0],
+            source.phrase()
+        ));
+        let t = Instant::now();
+        match d.handshake(share) {
+            Ok(()) => {
+                found = Some((d, rec, failure, t.elapsed()));
+                break;
+            }
+            Err(e @ (DriveError::Io(_) | DriveError::Timeout)) if rec.borrow().chain.is_empty() => {
+                unanswered = classify(&e, &rec.borrow(), true);
+            }
+            Err(e) => {
+                extra.extend(address_json(addr, source));
+                print_failed_chain(out, &rec.borrow());
+                return Err(classify(&e, &rec.borrow(), true));
+            }
+        }
     }
+    if let Some(addr) = tried {
+        extra.extend(address_json(addr, source));
+    }
+    let Some((mut d, rec, failure, elapsed)) = found else {
+        return Err(unanswered);
+    };
     if failure.has_failed() {
         return Err(Failure::io("the operating-system random source failed"));
     }
-    let hs_ms = t.elapsed().as_secs_f64() * 1000.0;
+    let hs_ms = elapsed.as_secs_f64() * 1000.0;
     let rec_b = rec.borrow().clone();
     let suite = d.engine().cipher_suite().map(|s| s.0);
     out.info(&format!("  handshake    {hs_ms:.1} ms"));
@@ -476,8 +512,11 @@ fn listen_inner(args: &Args, out: &Out) -> Result<(), (i32, String)> {
     let mut cfg = DtlsServerConfig::new(tls, peer.to_string().into_bytes(), secret);
     cfg.pmtu = pmtu;
     let clock = MonotonicClock::new();
-    let mut engine = DtlsServer::new(cfg, Box::new(random::fail_closed().0))
-        .map_err(|e| (exit::FAILURE, format!("{e:?}")))?;
+    // The engine's random source cannot fail: it is watched, and the association is dropped if it does.
+    let (rng, failure) = random::fail_closed();
+    let engine =
+        DtlsServer::new(cfg, Box::new(rng)).map_err(|e| (exit::FAILURE, format!("{e:?}")))?;
+    let mut engine = Guarded::new(engine, failure);
     let first = DatagramEngine::handle_datagram(&mut engine, clock.now_ms(), &buf[..n]);
     let mut d = UdpDriver::new(engine, socket, clock).map_err(|e| (exit::IO, e.to_string()))?;
     if let Err(e) = first {

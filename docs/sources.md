@@ -1099,3 +1099,21 @@ Read with `rfc_read`: RFC 9846 §4.7.2 (¶1 the client MUST respond to a post-ha
 KeyUpdates received while silent get one answer), §6.2 (`general_error`); RFC 5246 §7.4.1.1 (¶5 a client MAY ignore a HelloRequest or
 answer it with `no_renegotiation`; ¶6 a server SHOULD NOT repeat it). RFC 5246 is obsoleted by RFC 8446 and RFC 9846; it is what
 TLS 1.2 is built from here. The limits on untaken and unacknowledged authentication answers are this library's, not a specification's.
+## TLS 1.2 server ALPN, `server_name` and exporters (branch `w2d-tls12-alpn-exporter`, 2026-12-27)
+
+Read through `rfc_read`:
+
+- RFC 7301 (PROPOSED STANDARD, current) §3.1 and §3.2, whole: the `ProtocolNameList`, exactly one name in the ServerHello, the
+  abbreviated handshake of figure 2, ¶17 (the protocol belongs to the connection and not to the session: nothing is stored in
+  a session or ticket), the server's preference and the fatal `no_application_protocol`.
+- RFC 6066 (PROPOSED STANDARD, current) §3, whole: ¶7 (`unrecognized_name` or continue), ¶13 (an empty `server_name` in the
+  server hello when the name guided the choice), ¶14 (no resumption under another name; no `server_name` in the server hello
+  of a resumed session).
+- RFC 5705 (PROPOSED STANDARD, current) §4, whole (the erratum on it is notation, 4395, as recorded above).
+- RFC 7627 (OBSOLETE, superseded by RFC 9846; no errata) §5.4: no exported keys from a session without the extended main secret.
+- Not read for this change: RFC 5764 (`use_srtp` is not built).
+## When a server reports a client's identity (branch `tls12-client-chain-after-finished`, 2026-12-27)
+
+RFC 5246 section 7.4.8 (CertificateVerify covers the handshake messages before it) and section 7.4.9 (the Finished verifies that the key exchange and authentication
+processes were successful; its recipients MUST verify it), read with `rfc_read RFC5246§7.4.8` and `RFC5246§7.4.9`. The same sections of RFC 4346 (TLS 1.1) were
+located with `rfc_outline`; their text was not read again for this change.

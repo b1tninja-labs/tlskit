@@ -9,7 +9,8 @@ and the length-field overwrites (0, 1, 0xff, 0xffff, 0xffffff).
 
 For each seed message: the valid message, every truncation (strided past 400 octets), `cases()` mutations of 1 to 4
 steps (bit flip, replace, insert, delete, length overwrite, duplicate a range, insert a run), `cases()/2` buffers of
-random garbage behind a random prefix of the seed, and `cases()` pure random buffers of 0 to 300 octets.
+random garbage behind a random prefix of the seed, `cases()/2` structure-aware mutations, and `cases()` pure random
+buffers of 0 to 300 octets.
 `cases()` is 1000 in a debug build, 12 000 in release, `TLSKIT_FUZZ_CASES=<n>` overrides it. Each call runs under
 `catch_unwind` and a 5 s limit checked on return (a true hang cannot be interrupted from inside a test; the harness
 timeout would then stop the run). A failure prints target, PRNG seed, case index, mutation kind and the input in hex.
@@ -30,8 +31,22 @@ The job `sweeps` of `.github/workflows/nightly.yml` runs this file, `tests/robus
 and `TLSKIT_ROBUSTNESS=full`, and writes the seed to the log and the job summary before the tests start. `fuzz_sweep` runs first, uncaptured, and the two robustness files run after it whether it passed or not (`--no-fail-fast` between them), so a finding of the rotating seed does not hide that night's systematic results. The seed moves
 this file only: the two robustness files are systematic (every position) with fixed generators, and the nightly run
 gives them their full size, not new inputs. A nightly failure is a finding: add the printed input to the test that
-covers the parser before fixing it. There is no stored corpus and the mutations are still octet-level (not aware of
-the structure they cut through); both are open (`docs/notes/assurance.md`).
+covers the parser before fixing it. 
+## Structure-aware mutations
+
+`tests/common/tlsmut.rs` reads the input as TLS records or as one handshake message and changes one thing while keeping
+every enclosing length right: drops, repeats, reorders, splits, joins or shortens records; removes, repeats or reorders
+extensions; shortens or extends a length-prefixed vector, a key share, a PSK identity or a binder. Octet mutations
+mostly stop at the first length check; these reach the code behind it. An input it cannot read is left out.
+`structured_mutations_stay_well_framed` holds the framing.
+
+## Corpus
+
+`tests/data/corpus/<target>/*.hex` (hexadecimal, `#` comments) is replayed first, before any generated input. The files
+are written by hand from findings: empty and one-octet handshake records and an oversize header for the `tls` facade,
+a one-octet DTLS fragment with another message length, a partial message behind a complete one.
+`every_corpus_directory_is_replayed` fails for a directory no target reads. A nightly failure belongs here or in the
+test that covers the parser.
 
 Measured on the development machine (2026-12-25, release, a loaded 32-thread Windows host): 40 000 cases in 29 s and
 200 000 cases in 141 s to 266 s for the 19 tests of this file, under three run seeds, all green; the full
@@ -54,10 +69,14 @@ failed after an error and respect the record size bounds; a replayed datagram is
 respect their limits; an engine error leaves the TLS 1.3 engines failed and no connected handshake from a corrupted
 Finished.
 
+The legacy engines (`tls10`, `tls10_server`: each flight of a handshake, and the record receiver behind it) and the
+`tls` facade (the server flight read by every client range, the ClientHello read by every server range) are targets too.
+Their oracle ignores the framing nothing protects (record version, fragmentation of plaintext handshake records).
+
 ## Skipped
 
 - `auth`: no public decode API (it holds the `Authenticator` trait and the scheme code points; `sigverify` is covered).
-- `exporter`, `dtls_timer`, `tls` facade, `tls13::Client`/`Server` record engines: no new parser of their own beyond what
+- `exporter`, `dtls_timer`, `tls13::Client`/`Server` record engines: no new parser of their own beyond what
   the covered receivers and handshake engines reach; `tests/robustness.rs` and `tests/robustness_servers.rs` sweep the
   record-driven engines.
 - Certificates: the crate parses no X.509.

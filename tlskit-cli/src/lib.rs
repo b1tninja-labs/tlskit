@@ -1,6 +1,9 @@
 //! The `tlskit` command line as a library, so its parser, encoders and file formats are testable. The binary
 //! (`src/main.rs`) only calls [`run`]. `docs/notes/cli.md` has the design; `docs/usage.md` the examples.
-
+//!
+//! **This library has no stable API.** It exists for the binary and its tests; any release may change it. It holds
+//! authenticators that check nothing ([`trust::InsecureAcceptAny`], [`trust::Observer`]).
+#![doc(hidden)]
 // A command-line front end: long commands, small integers cast for display, and `Out` passed around by reference are
 // deliberate; the pedantic lints below are about library API style and add noise here.
 #![allow(
@@ -46,6 +49,7 @@ pub mod reach;
 pub mod roots;
 pub mod saved;
 pub mod sct;
+pub mod secrets;
 pub mod session;
 pub mod show;
 pub mod starttls;

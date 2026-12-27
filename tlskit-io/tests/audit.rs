@@ -18,7 +18,7 @@ use tlskit::tls::Event;
 use tlskit::{Alert, Error};
 use tlskit_io::DriveError;
 use tlskit_io::clock::MonotonicClock;
-use tlskit_io::engine::{DatagramEngine, StreamEngine};
+use tlskit_io::engine::{DatagramEngine, DatagramEvent, StreamEngine};
 use tlskit_io::random;
 use tlskit_io::tcp::TcpDriver;
 use tlskit_io::udp::UdpDriver;
@@ -580,10 +580,10 @@ impl DatagramEngine for MockDgram {
     fn poll_transmit(&mut self) -> Option<Vec<u8>> {
         self.transmit.pop_front()
     }
-    fn poll_event(&mut self) -> Option<Event> {
-        self.events.pop_front()
+    fn poll_event(&mut self) -> Option<DatagramEvent> {
+        self.events.pop_front().map(DatagramEvent::Event)
     }
-    fn send_application_data(&mut self, _data: &[u8]) -> tlskit::Result<()> {
+    fn send_application_data(&mut self, _now_ms: u64, _data: &[u8]) -> tlskit::Result<()> {
         self.transmit.extend(self.on_send.drain(..));
         Ok(())
     }

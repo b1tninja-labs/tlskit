@@ -33,6 +33,15 @@
 //! transport suites are never selected unless [`ServerConfig::allow_rsa_key_transport`] is set (RFC 10015 deprecates
 //! them) and a credential carries a decryption key. Failing all of that the handshake ends with `handshake_failure`.
 //!
+//! Before all of that the client's `server_name` narrows the credentials by the rule of
+//! [`crate::tls13_server::NameSelector`] (only the rule: a caller's own selector is a TLS 1.3 server's). When a
+//! credential names hosts and the name guided the choice, the `ServerHello` of the full handshake carries an empty
+//! `server_name` (RFC 6066 section 3); an abbreviated one never does.
+//!
+//! # ALPN
+//!
+//! With [`ServerConfig::alpn`] set the server picks its first preference that the client offers, in full and
+//! abbreviated handshakes alike, and answers no overlap with `no_application_protocol` (RFC 7301 section 3.2).
 //! # Randomness
 //!
 //! The caller supplies a [`Random`]; the engine draws `ServerHello.random`, the ephemeral ECDH secret and, for RSA key
@@ -57,6 +66,7 @@ use crate::auth::{
 };
 use crate::dtls_frag;
 use crate::error::{Alert, Error, Result};
+use crate::exporter::Tls12Exporter;
 use crate::hash::{Digest, Hash};
 use crate::record::{
     ContentType, DTLS12_VERSION, Endpoint, HandshakeBuffer as RecordHandshakeBuffer, Received,
@@ -73,6 +83,7 @@ use crate::tls12_msg::{
     SuiteParams, extension_type, handshake_type,
 };
 use crate::tls12_server_resume::{Found, Resumption12, server_names_match};
+use crate::tls13_server::{UnrecognizedNamePolicy, name_pool};
 use crate::wire::{Reader, Writer};
 use crate::{ct, p256, p384, p521, x25519};
 
@@ -157,6 +168,10 @@ pub struct Credential {
     /// `signed_certificate_timestamp` extension of the `ServerHello` to a client that offered that extension (RFC 6962
     /// section 3.3.1: only to such a client). Never parsed here. `None`, or an empty list: nothing is sent.
     pub sct_list: Option<Vec<u8>>,
+    /// The names this chain serves, matched as [`ServerCredential::server_names`](crate::tls13_server::ServerCredential::server_names)
+    /// says (`*.` for one label). Empty: a catch-all credential. The client's `server_name` picks among the
+    /// credentials before the suite and scheme do ([`crate::tls13_server::NameSelector`]).
+    pub server_names: Vec<String>,
 }
 
 impl Credential {
@@ -169,7 +184,16 @@ impl Credential {
             rsa_decryption_key: None,
             ocsp_response: None,
             sct_list: None,
+            server_names: Vec::new(),
         }
+    }
+
+    /// The names this chain serves, as [`ServerCredential::server_names`](crate::tls13_server::ServerCredential::server_names):
+    /// see [`Credential::with_server_names`].
+    #[must_use]
+    pub fn with_server_names(mut self, names: &[&str]) -> Self {
+        self.server_names = names.iter().map(|n| (*n).into()).collect();
+        self
     }
 
     /// Sets [`Credential::sct_list`].
@@ -208,7 +232,8 @@ impl core::fmt::Debug for Credential {
 #[derive(Debug)]
 #[allow(clippy::struct_excessive_bools)] // independent switches, each read separately
 pub struct ServerConfig {
-    /// The credentials; the first one that fits the selected suite is used.
+    /// The credentials; the first one that fits the selected suite is used, among those the client's `server_name`
+    /// leaves in play ([`Credential::server_names`]).
     pub credentials: Vec<Credential>,
     /// Cipher suites in the server's order of preference. Defaults to the six ECDHE AEAD suites.
     pub cipher_suites: Vec<CipherSuite>,
@@ -228,6 +253,14 @@ pub struct ServerConfig {
     /// require it and says to answer so; the alert is the TLS 1.3 one and a TLS 1.2 client has no other for it). Default
     /// `false`. Checked before anything else about the hello is judged but its framing.
     pub require_server_name: bool,
+    /// The application protocols the server accepts, in its order of preference (RFC 7301 section 3.2). Empty (the
+    /// default): ALPN is ignored. When the client offers ALPN and none matches, the handshake fails with
+    /// `no_application_protocol`; a client that offers none is accepted and [`ServerHandshake::alpn_protocol`] is
+    /// `None`. It is negotiated on every handshake and kept in no session or ticket (section 3.1).
+    pub alpn: Vec<Vec<u8>>,
+    /// What to do when every credential names its hosts ([`Credential::server_names`]) and none serves the client's
+    /// `server_name`. Default: abort with `unrecognized_name`.
+    pub unrecognized_name: UnrecognizedNamePolicy,
     /// Request a client certificate (RFC 5246 section 7.4.4). `None` (the default): never. Needs an Authenticator,
     /// see [`ServerHandshake::with_client_authenticator`]; without one the handshake fails with `internal_error`
     /// when the request is due.
@@ -257,6 +290,8 @@ impl ServerConfig {
             require_extended_master_secret: true,
             tls13_capable: false,
             require_server_name: false,
+            alpn: Vec::new(),
+            unrecognized_name: UnrecognizedNamePolicy::default(),
             client_auth: None,
         }
     }
@@ -335,6 +370,8 @@ struct Hello<'a> {
     suites: Vec<u16>,
     compression: &'a [u8],
     server_name: Option<String>,
+    /// The `ProtocolNameList` of `application_layer_protocol_negotiation`; empty when the client sent none.
+    alpn: Vec<&'a [u8]>,
     groups: Option<Vec<u16>>,
     point_formats: Option<&'a [u8]>,
     sig_algs: Option<Vec<u16>>,
@@ -380,6 +417,19 @@ fn read_u16_list(mut r: Reader<'_>) -> Result<Vec<u16>> {
     Ok(v)
 }
 
+/// The `ServerHello` extension with exactly one `ProtocolName` (RFC 7301 section 3.1).
+fn write_alpn_answer(w: &mut Writer, protocol: &[u8]) -> Result<()> {
+    w.u16(extension_type::ALPN);
+    w.vec16(|w| {
+        w.vec16(|w| {
+            w.vec8(|w| {
+                w.bytes(protocol);
+                Ok(())
+            })
+        })
+    })
+}
+
 /// Decodes a `ClientHello` body (RFC 5246 section 7.4.1.2) with the extensions this server reads.
 fn parse_client_hello(body: &[u8], dtls: bool) -> Step<Hello<'_>> {
     let mut r = Reader::new(body);
@@ -407,6 +457,7 @@ fn parse_client_hello(body: &[u8], dtls: bool) -> Step<Hello<'_>> {
         suites,
         compression: comps.peek_rest(),
         server_name: None,
+        alpn: Vec::new(),
         groups: None,
         point_formats: None,
         sig_algs: None,
@@ -436,6 +487,25 @@ fn parse_client_hello(body: &[u8], dtls: bool) -> Step<Hello<'_>> {
         }
     }
     Ok(hello)
+}
+
+/// The names of a client's `ProtocolNameList` (RFC 7301 section 3.1: `protocol_name_list<2..2^16-1>` of
+/// `opaque ProtocolName<1..2^8-1>`).
+fn parse_alpn(mut data: Reader<'_>) -> Step<Vec<&[u8]>> {
+    let mut list = dec(data.vec16())?;
+    dec(data.finish())?;
+    if list.is_empty() {
+        return fail(Alert::DecodeError, "empty ProtocolNameList");
+    }
+    let mut names = Vec::new();
+    while !list.is_empty() {
+        let name = dec(list.vec8())?.rest();
+        if name.is_empty() {
+            return fail(Alert::DecodeError, "empty ProtocolName");
+        }
+        names.push(name);
+    }
+    Ok(names)
 }
 
 fn parse_extension<'a>(h: &mut Hello<'a>, t: u16, mut data: Reader<'a>) -> Step<()> {
@@ -479,6 +549,7 @@ fn parse_extension<'a>(h: &mut Hello<'a>, t: u16, mut data: Reader<'a>) -> Step<
             }
             h.server_name = host;
         }
+        extension_type::ALPN => h.alpn = parse_alpn(data)?,
         extension_type::SUPPORTED_GROUPS => {
             let list = dec(data.vec16())?;
             dec(data.finish())?;
@@ -567,6 +638,11 @@ pub struct ServerHandshake {
     server_random: [u8; 32],
     client_version: u16,
     client_server_name: Option<String>,
+    /// [`ServerConfig::alpn`].
+    alpn: Vec<Vec<u8>>,
+    /// The protocol of this connection's `ServerHello`.
+    selected_alpn: Option<Vec<u8>>,
+    unrecognized_name: UnrecognizedNamePolicy,
     /// DTLS: the CID this server issues in `connection_id` (RFC 9146 section 3), when it is willing to use CIDs.
     cid_offer: Option<Vec<u8>>,
     /// DTLS: `(own, peer)` once the client offered `connection_id` and the server answered it: the CID this server
@@ -648,6 +724,9 @@ impl ServerHandshake {
                 return Err(Error::Invalid("client authentication request"));
             }
         }
+        if config.alpn.iter().any(|p| p.is_empty() || p.len() > 255) {
+            return Err(Error::Invalid("ALPN protocol name"));
+        }
         let mut any_ecdhe = false;
         for s in &config.cipher_suites {
             let p = s.params().ok_or(Error::Invalid("unknown cipher suite"))?;
@@ -692,6 +771,9 @@ impl ServerHandshake {
             server_random: [0; 32],
             client_version: 0,
             client_server_name: None,
+            alpn: config.alpn,
+            selected_alpn: None,
+            unrecognized_name: config.unrecognized_name,
             cid_offer: None,
             cids: None,
             transcript: Vec::new(),
@@ -736,11 +818,15 @@ impl ServerHandshake {
         self.fragment
     }
 
-    /// The client's chain exactly as the Authenticator saw it (opaque DER, leaf first); empty when the client
-    /// presented none.
+    /// The client's chain exactly as the Authenticator saw it (opaque DER, leaf first), once
+    /// [`ServerHandshake::client_authenticated`] is true; empty otherwise.
     #[must_use]
     pub fn client_certificates(&self) -> &[Vec<u8>] {
-        &self.client_chain
+        if self.client_authenticated {
+            &self.client_chain
+        } else {
+            &[]
+        }
     }
 
     /// True while the client presented a certificate and its `CertificateVerify` is the next handshake message
@@ -751,16 +837,21 @@ impl ServerHandshake {
         matches!(self.state, State::WaitCertificateVerify)
     }
 
-    /// True once the client's Certificate and `CertificateVerify` were accepted by the Authenticator.
+    /// True once the Authenticator accepted the client's Certificate and `CertificateVerify` and its Finished
+    /// verified; false again when the connection fails.
     #[must_use]
     pub const fn client_authenticated(&self) -> bool {
         self.client_authenticated
     }
 
-    /// The scheme of the client's accepted `CertificateVerify`.
+    /// The scheme of the client's accepted `CertificateVerify`, once [`ServerHandshake::client_authenticated`].
     #[must_use]
     pub const fn client_signature_scheme(&self) -> Option<SignatureScheme> {
-        self.client_scheme
+        if self.client_authenticated {
+            self.client_scheme
+        } else {
+            None
+        }
     }
 
     /// The client's Certificate (RFC 5246 section 7.4.6): a chain, or none (`handshake_failure` under
@@ -832,8 +923,8 @@ impl ServerHandshake {
                 );
             }
         }
+        // Reported only once the Finished verifies too (`on_client_finished`).
         self.client_scheme = Some(SignatureScheme(scheme));
-        self.client_authenticated = true;
         Ok(())
     }
 
@@ -1009,6 +1100,9 @@ impl ServerHandshake {
                 w.u16(extension_type::EXTENDED_MASTER_SECRET);
                 w.u16(0);
             }
+            if let Some(protocol) = &self.selected_alpn {
+                write_alpn_answer(w, protocol)?;
+            }
             if renew {
                 w.u16(SESSION_TICKET_EXT);
                 w.u16(0);
@@ -1059,6 +1153,95 @@ impl ServerHandshake {
         self.resumed = true;
         self.state = State::WaitChangeCipherSpec;
         Ok(out)
+    }
+
+    /// The application protocol the server selected in ALPN ([`ServerConfig::alpn`]; RFC 7301 section 3.1): `None`
+    /// when the client offered none or the server lists none.
+    #[must_use]
+    pub fn alpn_protocol(&self) -> Option<&[u8]> {
+        self.selected_alpn.as_deref()
+    }
+
+    /// The exporter value of RFC 5705 for this connection, equal to the client's
+    /// ([`crate::tls12::Handshake::export_keying_material`]).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] before the handshake is complete or after the connection ended; the errors of
+    /// [`Tls12Exporter::export`], including [`Error::Unsupported`] when the session has no extended main secret.
+    pub fn export_keying_material(
+        &self,
+        label: &[u8],
+        context: Option<&[u8]>,
+        length: usize,
+    ) -> Result<Vec<u8>> {
+        self.exporter(false, label, context, length)
+    }
+
+    /// As [`ServerHandshake::export_keying_material`] for a session without the extended main secret too (RFC 7627
+    /// section 5.4 forbids such keys for application-level authentication).
+    ///
+    /// # Errors
+    ///
+    /// As [`ServerHandshake::export_keying_material`] except for the extended main secret gate.
+    pub fn export_keying_material_without_ems(
+        &self,
+        label: &[u8],
+        context: Option<&[u8]>,
+        length: usize,
+    ) -> Result<Vec<u8>> {
+        self.exporter(true, label, context, length)
+    }
+
+    fn exporter(
+        &self,
+        legacy: bool,
+        label: &[u8],
+        context: Option<&[u8]>,
+        length: usize,
+    ) -> Result<Vec<u8>> {
+        if !self.accepts_application_data() {
+            return Err(Error::Invalid("the handshake is not complete"));
+        }
+        let (Some((choice, ems)), Ok(mut master)) =
+            (&self.choice, <[u8; 48]>::try_from(self.master.0.as_slice()))
+        else {
+            return Err(Error::Invalid("no main secret"));
+        };
+        macro_rules! run {
+            ($h:ty) => {{
+                let e =
+                    Tls12Exporter::<$h>::new(&master, self.client_random, self.server_random, *ems);
+                let e = if legacy {
+                    e.allow_without_extended_master_secret()
+                } else {
+                    e
+                };
+                e.export(label, context, length)
+            }};
+        }
+        let out = match choice.params.prf {
+            PrfHash::Sha256 => run!(Sha256),
+            PrfHash::Sha384 => run!(Sha384),
+        };
+        ct::zeroize(&mut master);
+        out
+    }
+
+    /// Picks the protocol of this handshake: the server's first preference that the client offers.
+    fn select_alpn(&mut self, h: &Hello<'_>) -> Step<()> {
+        if self.alpn.is_empty() || h.alpn.is_empty() {
+            return Ok(());
+        }
+        let Some(p) = self.alpn.iter().find(|p| h.alpn.contains(&p.as_slice())) else {
+            // RFC 7301 section 3.2: the server SHALL answer with a fatal no_application_protocol.
+            return fail(
+                Alert::NoApplicationProtocol,
+                "no common application protocol",
+            );
+        };
+        self.selected_alpn = Some(p.clone());
+        Ok(())
     }
 
     /// True once the handshake is complete and until the connection closes or fails.
@@ -1166,6 +1349,12 @@ impl ServerHandshake {
             if let Some(c) = self.resumption.as_deref().and_then(|r| r.cache.as_ref()) {
                 c.remove(&self.used_session_id);
             }
+        }
+        // A failed connection reports no client.
+        if self.state == State::Failed {
+            self.client_chain.clear();
+            self.client_scheme = None;
+            self.client_authenticated = false;
         }
         self.master = Secret(Vec::new());
         self.read_keys = None;
@@ -1347,7 +1536,7 @@ impl ServerHandshake {
     }
 
     /// Chooses suite, credential, group and scheme (module documentation, "Selection").
-    fn select(&self, h: &Hello<'_>) -> Step<Choice> {
+    fn select(&self, h: &Hello<'_>, pool: &[usize]) -> Step<Choice> {
         for &suite in &self.suites {
             if !h.suites.contains(&suite.0) {
                 continue;
@@ -1359,10 +1548,10 @@ impl ServerHandshake {
                 if !self.policy.allow_rsa {
                     continue;
                 }
-                if let Some(i) = self
-                    .credentials
+                if let Some(i) = pool
                     .iter()
-                    .position(|c| c.rsa_decryption_key.is_some())
+                    .copied()
+                    .find(|&i| self.credentials[i].rsa_decryption_key.is_some())
                 {
                     return Ok(Choice {
                         suite,
@@ -1397,7 +1586,8 @@ impl ServerHandshake {
             } else {
                 SignerKind::Rsa
             };
-            for (i, c) in self.credentials.iter().enumerate() {
+            for &i in pool {
+                let c = &self.credentials[i];
                 let Some(signer) = c.signer.as_deref() else {
                     continue;
                 };
@@ -1538,9 +1728,26 @@ impl ServerHandshake {
             );
         }
         if let Some(found) = self.find_session(&h)? {
+            self.select_alpn(&h)?;
             return self.resume_flight(&h, &found);
         }
-        let choice = self.select(&h)?;
+        // The client's name narrows the credentials by the rule of the TLS 1.3 selector
+        // ([`crate::tls13_server::NameSelector`]); suite, key type and scheme are then chosen among those.
+        let names: Vec<&[String]> = self
+            .credentials
+            .iter()
+            .map(|c| c.server_names.as_slice())
+            .collect();
+        let any_names = names.iter().any(|n| !n.is_empty());
+        let (pool, name_used) = name_pool(&names, h.server_name.as_deref(), self.unrecognized_name)
+            .map_err(|alert| Fail {
+                alert,
+                error: Error::Invalid("no credential serves the server_name"),
+            })?;
+        // RFC 6066 section 3: a server that used the name to choose answers with an empty `server_name`.
+        let acknowledge_name = any_names && name_used;
+        self.select_alpn(&h)?;
+        let choice = self.select(&h, &pool)?;
         // A ticket is issued to a client that sent the extension; otherwise a session id is assigned when a cache
         // is configured (RFC 5077 section 3.4: with a ticket the server SHOULD send an empty id).
         let (issue_ticket, cached) = self.resumption.as_deref().map_or((false, false), |r| {
@@ -1607,6 +1814,13 @@ impl ServerHandshake {
             if self.secure_renegotiation {
                 w.u16(extension_type::RENEGOTIATION_INFO);
                 w.vec16(|w| w.vec8(|_| Ok(())))?;
+            }
+            if acknowledge_name {
+                w.u16(extension_type::SERVER_NAME);
+                w.u16(0);
+            }
+            if let Some(protocol) = &self.selected_alpn {
+                write_alpn_answer(w, protocol)?;
             }
             if let Some(length) = self.fragment {
                 w.u16(extension_type::MAX_FRAGMENT_LENGTH);
@@ -1989,6 +2203,7 @@ impl ServerHandshake {
             return fail(Alert::InternalError, "no write keys");
         };
         self.state = State::Established;
+        self.client_authenticated = self.client_scheme.is_some();
         // Nothing hashes the handshake again, and the client chose its size (a hello may be a quarter megabyte).
         self.transcript = Vec::new();
         out.push(Output::ChangeCipherSpec);

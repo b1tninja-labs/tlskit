@@ -229,6 +229,8 @@ pub struct Server {
     read_keys: Option<LegacyKeys>,
     authenticator: Option<Box<dyn Authenticator + Send>>,
     peer_certificates: Vec<Vec<u8>>,
+    /// The client's Finished verified: only then is `peer_certificates` reported.
+    verified: bool,
     offer: Option<ServerSession>,
     session_id: Vec<u8>,
     resumed: bool,
@@ -410,6 +412,7 @@ impl Server {
             read_keys: None,
             authenticator: None,
             peer_certificates: Vec::new(),
+            verified: false,
             offer: None,
             session_id: Vec::new(),
             resumed: false,
@@ -457,10 +460,15 @@ impl Server {
         self.resumed
     }
 
-    /// The client's certificate chain, empty when it sent none (or was not asked).
+    /// The client's certificate chain, once the handshake is complete; empty before that, after a failure and when
+    /// it sent none (or was not asked).
     #[must_use]
     pub fn peer_certificates(&self) -> &[Vec<u8>] {
-        &self.peer_certificates
+        if self.verified && self.state != State::Failed {
+            &self.peer_certificates
+        } else {
+            &[]
+        }
     }
 
     /// The negotiated version.
@@ -1200,6 +1208,7 @@ impl Server {
             self.send_finished()?;
         }
         self.state = State::Established;
+        self.verified = true;
         self.events.push_back(Event::HandshakeComplete);
         Ok(())
     }

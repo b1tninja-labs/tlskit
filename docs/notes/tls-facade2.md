@@ -41,7 +41,7 @@ Branch `facade2` (from `main` 8912e6c). New: `tests/facade_resume.rs`, this note
 * **Ceiling TLS 1.2** builds the hello in `tls.rs` with the plan's id and ticket; **floor TLS 1.3** has tickets only.
 * **ALPN with TLS 1.2 resumption.** The facade's hello carries ALPN as a raw extension, so the TLS 1.2 resumed handshake keeps the
   server's answer like any other (`tls12::Handshake::server_extensions`); the CLI's old restriction (`--alpn` refused with
-  `--session-file` on TLS 1.2) is gone. The `tlskit listen` TLS 1.2 server has no ALPN, so the CLI test shows `alpn none`, not an
+  `--session-file` on TLS 1.2) is gone. The `tlskit listen` TLS 1.2 server had no ALPN then (it has since branch `w2d-tls12-alpn-exporter`), so the CLI test shows `alpn none`, not an
   answer.
 
 ## Exporter, channel bindings, accessors

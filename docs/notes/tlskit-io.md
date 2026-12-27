@@ -35,7 +35,7 @@ workspace (owner decision 2026-12-04; `docs/notes/workspace.md`).
   clock to the driver so both count from one origin (the DTLS client takes its start time).
 - `engine`: two small traits, `StreamEngine` (TLS over a stream) and `DatagramEngine` (DTLS), implemented directly for
   `tls::Client`, `tls13::Client`, `tls12::Client`, `tls13_server::Server`, `tls12_server::Server` and `dtls::Client`,
-  `dtls_server::Server`; every engine reports `tls::Event` (`tls12::Event::Closed` is `PeerClosed`, `dtls::Event::Alert` is
+  `dtls_server::Server` (later also `tls::Server`, `dtls13_client`, `dtls13_server` and `dtls_dual`); every engine reports `tls::Event` (`tls12::Event::Closed` is `PeerClosed`, `dtls::Event::Alert` is
   `AlertReceived`). The test-peer servers have no `transport_closed`, so the driver itself queues `TruncatedClose` for an
   end of stream without `close_notify`.
 - `tcp::TcpDriver`: blocking reads with the time left as the read timeout, writes bounded by the same deadline (30 s for `send` and `close`, which take none; after a write times out nothing more is written), `TCP_NODELAY`. A
@@ -48,6 +48,14 @@ workspace (owner decision 2026-12-04; `docs/notes/workspace.md`).
   budget of the engine or the caller's timeout ends an unanswered handshake.
 - `DriveError`: `Io`, `Tls`, `Timeout`, `AlertReceived`, `Truncated`, `Closed`, `AuthenticationNeeded` (resolve the deferred
   verdict on `engine_mut()` and call again).
+- W2-G (audit, 2026-12-27): `DatagramEngine::send_application_data` takes `now_ms` (the DTLS 1.3 timers start from it).
+  `key_update` stays off the trait: it is a call on `engine_mut()` with the driver's clock. DTLS 1.3 events with no
+  `tls::Event` that carry no data are consumed by `poll_event`. 0-RTT data is `engine::DatagramEvent::EarlyData`; the
+  driver holds it and fails every receiving call with `DriveError::EarlyData` until `take_early_data`, so it cannot be
+  lost unnoticed or mistaken for application data (a queue a caller may forget to read was rejected). `TcpDriver::connect` builds the engine before it dials and keeps an explicit
+  `server_name`. `Read`/`Write` buffer one record and are bounded by `set_io_timeout` (30 s). The UDP receive buffer is
+  one octet longer than the limit, so that a datagram the system cut off is recognised; Windows reports it as error
+  10040 instead (`WSAEMSGSIZE`, from memory: unverified, and only the test on Windows exercises it).
 - Not done: a server accept loop, TLS 1.3 early data, a driver for the `tls::Client` resumption API, `Send` clients (the
   front end holds an `Rc`, so it stays on its thread; the tests build each engine on the thread that uses it).
 

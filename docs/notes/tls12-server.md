@@ -8,7 +8,10 @@ own ClientHello decoder and ServerHello/ServerKeyExchange encoders (about 80 lin
 
 **Status (decision D3):** public, documented in the module header as "a test peer, not hardened for internet exposure". It has no
 session cache, no resumption, no renegotiation, no client authentication, no CBC suites, no OCSP, no ALPN, no SNI-based
-credential choice (the name is exposed through `client_server_name()` and is not echoed).
+credential choice (the name is exposed through `client_server_name()` and is not echoed). That was the first version;
+resumption, client authentication, stapling, and (branch `w2d-tls12-alpn-exporter`) ALPN, the credential choice by
+`server_name` and the exporter have since been added. ALPN is chosen on every handshake and kept in no session or ticket
+(RFC 7301 section 3.1). The name choice follows the rule of `tls13_server::NameSelector` and takes no caller's selector.
 
 ## Shape
 
@@ -49,7 +52,7 @@ credential choice (the name is exposed through `client_server_name()` and is not
   sentinel.
 * **Extensions in ServerHello.** Only `renegotiation_info` (empty, when the client sent the extension or the SCSV `0x00ff`),
   `extended_master_secret` (when offered) and `ec_point_formats` `[0]` (when an ECC suite is selected and the client sent the
-  extension: RFC 8422 section 5.2). `server_name` is not echoed (RFC 6066 section 3 requires the echo only when the server uses
+  extension: RFC 8422 section 5.2). `server_name` is echoed only when `Credential::server_names` guided the choice (RFC 6066 section 3 requires the echo when the server uses
   the name). Unknown extensions are ignored (RFC 5746 section 3.6).
 * **Session id.** Always empty in the ServerHello: nothing is cached, so a non-empty client session id is not resumed.
 * **RSA key transport.** Off unless the flag and a credential with a decryption key are both present; `ServerHandshake::new`

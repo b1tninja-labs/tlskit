@@ -45,7 +45,10 @@
 )]
 
 mod common;
+mod legacy_support;
 mod tls12_support;
+#[path = "common/tlsmut.rs"]
+mod tlsmut;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::{Duration, Instant};
@@ -281,6 +284,53 @@ fn campaign(target: &str, seeds: &[Vec<u8>], cases: usize, run: &dyn Fn(&[u8])) 
     campaign_with(run_seed(), target, seeds, cases, run);
 }
 
+/// The stored inputs of `tests/data/corpus`: the directory and the campaign that replays its `*.hex` files before
+/// anything else. An input that once failed, or had the shape of one that did, goes into such a file.
+const CORPUS: [(&str, &str); 4] = [
+    ("facade_client", "tls facade client, server flight (1.3)"),
+    ("facade_server", "tls facade server, client hello (both)"),
+    ("dtls_frag", "dtls_frag"),
+    ("handshake_buffer", "HandshakeBuffer/MessageBuffer"),
+];
+
+fn corpus_dir() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/corpus")
+}
+
+/// The octets of a corpus file: hexadecimal, white space ignored, `#` starts a comment.
+fn parse_hex_file(text: &str) -> Vec<u8> {
+    let digits: String = text
+        .lines()
+        .flat_map(|l| l.split('#').next().unwrap_or("").split_whitespace())
+        .collect();
+    common::unhex(&digits)
+}
+
+/// The stored inputs of one campaign, by file name.
+fn corpus(target: &str) -> Vec<(String, Vec<u8>)> {
+    let Some((dir, _)) = CORPUS.iter().find(|(_, t)| *t == target) else {
+        return Vec::new();
+    };
+    let mut files: Vec<_> = std::fs::read_dir(corpus_dir().join(dir))
+        .expect("the corpus directory")
+        .map(|e| e.expect("a directory entry").path())
+        .filter(|p| p.extension().is_some_and(|x| x == "hex"))
+        .collect();
+    files.sort();
+    files
+        .into_iter()
+        .map(|p| {
+            let name = p
+                .file_name()
+                .expect("a name")
+                .to_string_lossy()
+                .into_owned();
+            let octets = parse_hex_file(&std::fs::read_to_string(&p).expect("a corpus file"));
+            (name, octets)
+        })
+        .collect()
+}
+
 /// [`campaign`] under a given run seed. It prints the target, its seed and the replay line before the first call, so
 /// the output of a run (`--nocapture` when it passes) says which seed was in effect.
 fn campaign_with(
@@ -300,6 +350,12 @@ fn campaign_with(
     let mut rng = Xs::new(seed);
     let mut index = 0usize;
     assert!(!seeds.is_empty(), "{target}: no seed message");
+    for (file, octets) in corpus(target) {
+        ctx.call(index, &format!("corpus {file}"), &octets, run);
+        index += 1;
+    }
+    // The structure-aware mutations draw from their own generator, so the octet-level ones are what they always were.
+    let mut shapes = Xs::new(seed ^ 0x5354_5255_4354_5552);
     for s in seeds {
         // (a) the valid message.
         ctx.call(index, "valid seed", s, run);
@@ -321,6 +377,13 @@ fn campaign_with(
             }
             ctx.call(index, &kinds.join("+"), &m, run);
             index += 1;
+        }
+        // Mutations that keep the framing, where the seed is a handshake message or a stream of records.
+        for _ in 0..cases / 2 {
+            if let Some((m, kind)) = tlsmut::mutate(&mut |n| shapes.below(n), s) {
+                ctx.call(index, &kind, &m, run);
+                index += 1;
+            }
         }
         // Garbage behind a prefix of the seed.
         for _ in 0..cases / 2 {
@@ -1447,6 +1510,423 @@ fn fuzz_tls13_client_server_flight() {
             },
         );
     }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The legacy engines (`tls10`, `tls10_server`: RFC 8996 says MUST NOT, opt-in only, decision D12) and the version
+// dispatch of the `tls` facade, at the record level.
+
+use legacy_support::{Auth as LegacyAuth, client_config, connect, pump, server_config};
+use tlskit::tls;
+use tlskit::tls10::{self, LegacyVersion};
+use tlskit::tls10_server;
+
+const LEGACY_VERSIONS: [LegacyVersion; 2] = [LegacyVersion::Tls10, LegacyVersion::Tls11];
+
+/// A record stream as what a peer makes of it. Before the sender's first protected record or ChangeCipherSpec nothing
+/// covers the record framing: the record version is ignored and a handshake message may be split or joined across
+/// records, so those records are reduced to the handshake octets they carry. Everything from there on is as sent.
+fn unframed(stream: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at + 5 <= stream.len() && stream[at] == 22 {
+        let len = usize::from(u16::from_be_bytes([stream[at + 3], stream[at + 4]]));
+        let Some(body) = stream.get(at + 5..at + 5 + len) else {
+            break;
+        };
+        out.extend_from_slice(body);
+        at += 5 + len;
+    }
+    out.extend_from_slice(&stream[at..]);
+    out
+}
+
+fn genuine_prefix(input: &[u8], genuine: &[u8]) -> bool {
+    unframed(input).starts_with(&unframed(genuine))
+}
+
+fn legacy_client(v: LegacyVersion) -> tls10::Client<LegacyAuth> {
+    tls10::Client::new(
+        client_config(v, v),
+        legacy_support::random(3),
+        LegacyAuth::default(),
+    )
+    .unwrap()
+}
+
+fn legacy_server(v: LegacyVersion, rsa: bool) -> tls10_server::Server {
+    tls10_server::Server::new(server_config(rsa, v, v), legacy_support::random(3 ^ 0x5555)).unwrap()
+}
+
+/// The four flights of one legacy handshake: the hello, the server's flight, the client's second, the server's last.
+fn legacy_flights(v: LegacyVersion, rsa: bool) -> [Vec<u8>; 4] {
+    let (mut c, mut s) = (legacy_client(v), legacy_server(v, rsa));
+    let hello = c.take_output();
+    s.handle_input(&hello).unwrap();
+    let server_flight = s.take_output();
+    c.handle_input(&server_flight).unwrap();
+    let second = c.take_output();
+    s.handle_input(&second).unwrap();
+    let last = s.take_output();
+    c.handle_input(&last).unwrap();
+    assert!(c.is_established() && s.is_established(), "{v:?} rsa {rsa}");
+    [hello, server_flight, second, last]
+}
+
+#[test]
+fn fuzz_tls10_server_client_hello() {
+    let seeds: Vec<Vec<u8>> = LEGACY_VERSIONS
+        .iter()
+        .flat_map(|&v| {
+            [
+                legacy_flights(v, false)[0].clone(),
+                legacy_flights(v, true)[0].clone(),
+            ]
+        })
+        .collect();
+    campaign("tls10 server ClientHello", &seeds, cases() / 16, &|m| {
+        for rsa in [false, true] {
+            let mut cfg = server_config(rsa, LegacyVersion::Tls10, LegacyVersion::Tls11);
+            cfg.allow_rsa_key_transport = rsa;
+            let mut s = tls10_server::Server::new(cfg, legacy_support::random(7)).unwrap();
+            let r = s.handle_input(m);
+            assert!(
+                !s.is_established(),
+                "a hello alone established a connection"
+            );
+            if r.is_err() {
+                assert!(
+                    s.handle_input(&seeds[0]).is_err(),
+                    "a failed server read on"
+                );
+                assert!(!s.is_established());
+            }
+        }
+    });
+}
+
+#[test]
+fn fuzz_tls10_client_server_flight() {
+    for v in LEGACY_VERSIONS {
+        for rsa in [false, true] {
+            let [_, server_flight, _, last] = legacy_flights(v, rsa);
+            let name = if rsa { "rsa" } else { "ecdsa" };
+            campaign(
+                &format!("tls10 client, server flight ({v:?}, {name})"),
+                &[server_flight.clone()],
+                cases() / 40,
+                &|m| {
+                    let mut c = legacy_client(v);
+                    let _ = c.take_output();
+                    let r = c.handle_input(m);
+                    assert!(
+                        !c.is_established(),
+                        "the first flight established a connection"
+                    );
+                    if r.is_err() {
+                        assert!(
+                            c.handle_input(&server_flight).is_err(),
+                            "a failed client read on"
+                        );
+                    }
+                },
+            );
+            campaign(
+                &format!("tls10 client, server Finished ({v:?}, {name})"),
+                &[last.clone()],
+                cases() / 40,
+                &|m| {
+                    let mut c = legacy_client(v);
+                    let _ = c.take_output();
+                    c.handle_input(&server_flight).unwrap();
+                    let _ = c.take_output();
+                    let r = c.handle_input(m);
+                    if c.is_established() {
+                        assert!(
+                            genuine_prefix(m, &last),
+                            "a corrupted Finished was accepted"
+                        );
+                    }
+                    if r.is_err() {
+                        assert!(!c.is_established());
+                        assert!(c.handle_input(&last).is_err(), "a failed client read on");
+                    }
+                },
+            );
+        }
+    }
+}
+
+#[test]
+fn fuzz_tls10_server_client_second_flight() {
+    for v in LEGACY_VERSIONS {
+        for rsa in [false, true] {
+            let [hello, _, second, _] = legacy_flights(v, rsa);
+            let name = if rsa { "rsa" } else { "ecdsa" };
+            campaign(
+                &format!("tls10 server, client flight ({v:?}, {name})"),
+                &[second.clone()],
+                cases() / 40,
+                &|m| {
+                    let mut s = legacy_server(v, rsa);
+                    s.handle_input(&hello).unwrap();
+                    let _ = s.take_output();
+                    let r = s.handle_input(m);
+                    if s.is_established() {
+                        assert!(genuine_prefix(m, &second), "a corrupted flight established");
+                    }
+                    if r.is_err() {
+                        assert!(!s.is_established());
+                        assert!(s.handle_input(&second).is_err(), "a failed server read on");
+                    }
+                },
+            );
+        }
+    }
+}
+
+/// The CBC record receiver behind the handshake (`record_tls10` is private): a fresh established pair per case, the
+/// client's genuine records mutated. Nothing but a prefix of what was sent is delivered, and an error is final.
+#[test]
+fn fuzz_record_tls10_receiver() {
+    const SENT: &[u8] = b"legacy application data, long enough to span more than one cipher block";
+    for v in LEGACY_VERSIONS {
+        let established = || {
+            connect(client_config(v, v), server_config(false, v, v), 5)
+                .unwrap_or_else(|(_, _, e)| panic!("{v:?}: {e:?}"))
+        };
+        let (mut c, _) = established();
+        c.send_application_data(SENT).unwrap();
+        let records = c.take_output();
+        campaign(
+            &format!("record_tls10 receiver ({v:?})"),
+            &[records.clone()],
+            cases() / 50,
+            &|m| {
+                let (mut c, mut s) = established();
+                pump(&mut c, &mut s).unwrap();
+                while s.poll_event().is_some() {}
+                let r = s.handle_input(m);
+                let got = legacy_support::data_of(std::iter::from_fn(|| s.poll_event()));
+                assert!(
+                    SENT.starts_with(&got),
+                    "octets the client never sent were delivered"
+                );
+                if r.is_err() {
+                    assert!(s.handle_input(&records).is_err(), "a failed server read on");
+                    assert!(s.poll_event().is_none());
+                }
+            },
+        );
+    }
+}
+
+struct FacadeRandom(common::Rng);
+
+impl tls::Random for FacadeRandom {
+    fn fill(&mut self, out: &mut [u8]) -> Result<(), tls::RandomError> {
+        out.copy_from_slice(&self.0.bytes(out.len()));
+        Ok(())
+    }
+}
+
+fn facade_random(seed: u64) -> Box<dyn tls::Random + Send> {
+    Box::new(FacadeRandom(common::Rng(seed)))
+}
+
+struct FacadeAuth;
+
+impl Authenticator for FacadeAuth {
+    fn authenticate_server(&mut self, _: &ServerAuth<'_>) -> Verdict {
+        Verdict::Accept
+    }
+}
+
+/// The version ranges a facade client is configured for.
+const CLIENTS: [&str; 4] = ["1.3", "1.2", "both", "legacy"];
+
+fn facade_client(range: &str) -> tls::Client<FacadeAuth> {
+    use tls::ProtocolVersion::{Tls10, Tls12, Tls13};
+    let mut b = tls::Config::builder();
+    b.server_name = Some("example.test".into());
+    match range {
+        "1.3" => {
+            b.floor = Tls13;
+            b.cipher_suites.retain(|s| (0x1301..=0x1303).contains(s));
+        }
+        "1.2" => {
+            b.ceiling = Tls12;
+            b.cipher_suites.retain(|s| !(0x1301..=0x1303).contains(s));
+        }
+        "both" => {}
+        _ => b = b.with_legacy_tls(Tls10),
+    }
+    assert!(Tls13 > Tls12);
+    tls::Client::new(b.build().unwrap(), facade_random(11), FacadeAuth).unwrap()
+}
+
+/// What a facade server is configured for.
+const SERVERS: [&str; 3] = ["1.3", "1.2", "both"];
+
+fn facade_server(range: &str) -> tls::Server<Cheap13> {
+    let tls13 = (range != "1.2").then(|| tls::ServerTls13::new(cfg13_server(), Cheap13));
+    let tls12 = (range != "1.3").then(cfg12);
+    tls::Server::new(tls13, tls12, facade_random(21)).unwrap()
+}
+
+/// The genuine first server flight for a client of `range`: from a facade server of the same versions, or from the
+/// legacy server for the legacy client.
+fn facade_server_flight(range: &str) -> Vec<u8> {
+    let hello = facade_client(range).take_output();
+    if range == "legacy" {
+        let mut s = legacy_server(LegacyVersion::Tls11, false);
+        s.handle_input(&hello).unwrap();
+        return s.take_output();
+    }
+    let mut s = facade_server(range);
+    s.handle_input(&hello).unwrap();
+    s.take_output()
+}
+
+/// Every configuration reads every flight, so each version's messages also meet the other versions' clients.
+#[test]
+fn fuzz_tls_facade_client() {
+    let flights: Vec<Vec<u8>> = CLIENTS.iter().map(|r| facade_server_flight(r)).collect();
+    for (range, flight) in CLIENTS.iter().zip(&flights) {
+        // Only a TLS 1.3 flight holds the server's Finished.
+        campaign(
+            &format!("tls facade client, server flight ({range})"),
+            &[flight.clone()],
+            cases() / 40,
+            &|m| {
+                for reader in CLIENTS {
+                    let mut c = facade_client(reader);
+                    let _ = c.take_output();
+                    let r = c.handle_input(m);
+                    if c.is_established() {
+                        let own = facade_server_flight_of(&flights, reader);
+                        assert!(
+                            genuine_prefix(m, own),
+                            "{reader}: a corrupted flight connected"
+                        );
+                    }
+                    if r.is_err() {
+                        assert!(!c.is_established(), "{reader}: connected after an error");
+                        assert!(
+                            c.handle_input(&[]).is_err(),
+                            "{reader}: a failed client read on"
+                        );
+                    }
+                }
+            },
+        );
+    }
+}
+
+fn facade_server_flight_of<'a>(flights: &'a [Vec<u8>], range: &str) -> &'a [u8] {
+    &flights[CLIENTS.iter().position(|r| *r == range).expect("a range")]
+}
+
+#[test]
+fn fuzz_tls_facade_server() {
+    let hellos: Vec<Vec<u8>> = CLIENTS
+        .iter()
+        .map(|r| facade_client(r).take_output())
+        .collect();
+    for (range, hello) in CLIENTS.iter().zip(&hellos) {
+        campaign(
+            &format!("tls facade server, client hello ({range})"),
+            &[hello.clone()],
+            cases() / 40,
+            &|m| {
+                for server in SERVERS {
+                    let mut s = facade_server(server);
+                    let r = s.handle_input(m);
+                    assert!(!s.is_established(), "{server}: a hello alone connected");
+                    let _ = s.take_output();
+                    if r.is_err() {
+                        assert!(
+                            s.handle_input(&[]).is_err(),
+                            "{server}: a failed server read on"
+                        );
+                        assert_eq!(s.take_output(), [] as [u8; 0]);
+                    }
+                }
+            },
+        );
+    }
+}
+
+/// The corpus is read: every directory belongs to a campaign of this file, every file parses, and a file does reach
+/// its target.
+#[test]
+fn every_corpus_directory_is_replayed() {
+    let mut on_disk: Vec<String> = std::fs::read_dir(corpus_dir())
+        .expect("tests/data/corpus")
+        .map(|e| {
+            e.expect("an entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    on_disk.sort();
+    let mut listed: Vec<&str> = CORPUS.iter().map(|c| c.0).collect();
+    listed.sort_unstable();
+    assert_eq!(
+        on_disk, listed,
+        "a corpus directory no campaign replays, or one that is missing"
+    );
+    let source = include_str!("fuzz_sweep.rs");
+    for (dir, target) in CORPUS {
+        // The facade campaigns are named with their range.
+        let stem = target.split(" (").next().expect("a name");
+        assert!(
+            source.matches(stem).count() > 1,
+            "{dir}: no campaign is named {target:?}"
+        );
+        let files = corpus(target);
+        assert!(!files.is_empty(), "{dir}: empty");
+        for (name, octets) in &files {
+            assert!(!octets.is_empty() && octets.len() < 4096, "{dir}/{name}");
+        }
+        let seen = std::cell::RefCell::new(Vec::new());
+        campaign_with(None, target, &[vec![0]], 0, &|b| {
+            seen.borrow_mut().push(b.to_vec());
+        });
+        let seen = seen.into_inner();
+        assert!(
+            files.iter().all(|f| seen.contains(&f.1)),
+            "{dir}: not replayed"
+        );
+    }
+}
+
+/// The structure-aware mutator keeps the framing it says it keeps, and changes the message.
+#[test]
+fn structured_mutations_stay_well_framed() {
+    let hello = tls12_client_hello();
+    let mut record = vec![22, 3, 1];
+    record.extend_from_slice(&(hello.len() as u16).to_be_bytes());
+    record.extend_from_slice(&hello);
+    let mut rng = Xs::new(0x517);
+    let (mut changed, mut reframed) = (0, 0);
+    for _ in 0..2000 {
+        let (m, kind) = tlsmut::mutate(&mut |n| rng.below(n), &hello).expect("a message");
+        assert!(tlsmut::is_message(&m), "{kind}: {}", hex(&m));
+        assert_eq!(m[0], 1);
+        changed += usize::from(m != hello);
+        if let Some((r, kind)) = tlsmut::mutate(&mut |n| rng.below(n), &record) {
+            assert!(
+                r.is_empty() || tlsmut::records(&r).is_some(),
+                "{kind}: {}",
+                hex(&r)
+            );
+            reframed += 1;
+        }
+    }
+    assert!(changed > 1800 && reframed > 1500, "{changed} {reframed}");
+    assert!(tlsmut::mutate(&mut |n| rng.below(n), b"\x30\x06\x02\x01\x01\x02\x01\x01").is_none());
 }
 
 // ---------------------------------------------------------------------------------------------------------------

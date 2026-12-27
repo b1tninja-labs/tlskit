@@ -375,6 +375,50 @@ impl Server {
         self.engine.cipher_suite()
     }
 
+    /// The application protocol selected in ALPN ([`ServerConfig::alpn`] of [`Config::tls`]).
+    #[must_use]
+    pub fn alpn_protocol(&self) -> Option<&[u8]> {
+        self.engine.alpn_protocol()
+    }
+
+    /// The exporter value of RFC 5705 for this association; see
+    /// [`ServerHandshake::export_keying_material`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] unless the association is established, else as
+    /// [`ServerHandshake::export_keying_material`].
+    pub fn export_keying_material(
+        &self,
+        label: &[u8],
+        context: Option<&[u8]>,
+        length: usize,
+    ) -> Result<Vec<u8>> {
+        if !self.is_established() {
+            return Err(Error::Invalid("the handshake is not complete"));
+        }
+        self.engine.export_keying_material(label, context, length)
+    }
+
+    /// As [`Server::export_keying_material`] for a session without the extended main secret too (RFC 7627
+    /// section 5.4).
+    ///
+    /// # Errors
+    ///
+    /// As [`Server::export_keying_material`] except for the extended main secret gate.
+    pub fn export_keying_material_without_ems(
+        &self,
+        label: &[u8],
+        context: Option<&[u8]>,
+        length: usize,
+    ) -> Result<Vec<u8>> {
+        if !self.is_established() {
+            return Err(Error::Invalid("the handshake is not complete"));
+        }
+        self.engine
+            .export_keying_material_without_ems(label, context, length)
+    }
+
     /// Whether the extended master secret was negotiated.
     #[must_use]
     pub fn extended_master_secret(&self) -> bool {
@@ -394,19 +438,19 @@ impl Server {
         self
     }
 
-    /// True once the client's `Certificate` and `CertificateVerify` were accepted by the Authenticator.
+    /// [`crate::tls12_server::ServerHandshake::client_authenticated`].
     #[must_use]
     pub const fn client_authenticated(&self) -> bool {
         self.engine.client_authenticated()
     }
 
-    /// The client's chain exactly as the Authenticator saw it (opaque DER, leaf first); empty when it sent none.
+    /// [`crate::tls12_server::ServerHandshake::client_certificates`]: empty until the client is authenticated.
     #[must_use]
     pub fn client_certificates(&self) -> &[Vec<u8>] {
         self.engine.client_certificates()
     }
 
-    /// The scheme of the client's accepted `CertificateVerify`.
+    /// The scheme of the client's accepted `CertificateVerify`, once it is authenticated.
     #[must_use]
     pub const fn client_signature_scheme(&self) -> Option<crate::auth::SignatureScheme> {
         self.engine.client_signature_scheme()

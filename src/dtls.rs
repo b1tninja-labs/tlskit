@@ -452,6 +452,43 @@ impl<A: Authenticator> Client<A> {
         self.engine.extended_master_secret()
     }
 
+    /// The exporter value of RFC 5705 for this association; see [`tls12::Handshake::export_keying_material`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] unless the association is established, else as
+    /// [`tls12::Handshake::export_keying_material`].
+    pub fn export_keying_material(
+        &self,
+        label: &[u8],
+        context: Option<&[u8]>,
+        length: usize,
+    ) -> Result<Vec<u8>> {
+        if !self.is_established() {
+            return Err(Error::Invalid("the handshake is not complete"));
+        }
+        self.engine.export_keying_material(label, context, length)
+    }
+
+    /// As [`Client::export_keying_material`] for a session without the extended main secret too (RFC 7627
+    /// section 5.4).
+    ///
+    /// # Errors
+    ///
+    /// As [`Client::export_keying_material`] except for the extended main secret gate.
+    pub fn export_keying_material_without_ems(
+        &self,
+        label: &[u8],
+        context: Option<&[u8]>,
+        length: usize,
+    ) -> Result<Vec<u8>> {
+        if !self.is_established() {
+            return Err(Error::Invalid("the handshake is not complete"));
+        }
+        self.engine
+            .export_keying_material_without_ems(label, context, length)
+    }
+
     /// The application protocol the server selected in ALPN (RFC 7301 section 3.1), when [`tls12::Config::alpn`]
     /// offered some and the server answered one of them; see [`tls12::Handshake::alpn_protocol`].
     #[must_use]

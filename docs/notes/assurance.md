@@ -59,6 +59,20 @@ fail is a "survivor". Survivors are listed in the job summary (nothing is upload
   minutes. A timed-out job leaves partial results only in the log. Narrow the cargo-mutants run (`--re`, `--file`)
   rather than raising the limit.
 
+#### Survivors of the first run that tested mutants
+
+Run 52094849715 (commit 110d060, 2026-12-27) is the first in which mutants were tested. `cbc` (55 caught, 3 unviable),
+`hkdf` (33 caught, 3 unviable) and `base64` (32 caught, 3 unviable) had no survivor; `pin` had 5 and `spki` 37. The main
+cause was that the run tests the core package only, and much of what asserts the behaviour of `spki` and `pin`
+is in `tlskit-pki/tests`. `tests/pki.rs` now asserts it in the core; each of the 41 mutants was applied by hand on
+2026-12-27 and failed that test.
+
+One mutant is equivalent and stays:
+
+- `src/spki.rs`, `key_error`: deleting the arm `K::WrongKeyAlgorithm`. x509kit returns that kind only from a key accessor
+  called on another algorithm's `SubjectPublicKeyInfo`, and every caller of `key_error` has matched the algorithm first
+  (`public_key` on `kind()`, `pss_public_key` on the object identifier), so the arm cannot be reached.
+
 ### `assurance-coverage.yml` (weekly, Monday)
 
 `cargo llvm-cov` over the whole test suite (debug build, ignored tests not run). It writes a table of line coverage per `src/` file, lowest first, with the
@@ -212,15 +226,15 @@ the others outside the repository (`target` is also ignored, so `--output-path t
 
 ## Run history
 
-What `gh run list --workflow <file>` showed on 2026-12-25, before the changes of that day. A workflow that is green
-here was green in the shape it had then.
+What `gh run list --workflow <file>` showed on 2026-12-25, before the changes of that day (and, for the mutation
+workflow, its run of 2026-12-27). A workflow that is green here was green in the shape it had then.
 
 | Workflow | Runs | Result |
 |---|---|---|
 | `assurance-miri.yml` | 3 scheduled: 2026-12-09, 2026-12-16, 2026-12-23 | All three `cancelled` at the 120-minute limit in the step `library unit tests`; the integration step was skipped each time. Miri has completed no run of this crate on GitHub. |
 | `assurance-release.yml` | 3 scheduled: 2026-12-11, 2026-12-18, 2026-12-25 | All `success`, 14 to 17 minutes. On 2026-12-25 `cargo test --release` took 6 min 47 s and the overflow-checked run 6 min 58 s. Core package only. |
 | `assurance-coverage.yml` | 3 scheduled: 2026-12-07, 2026-12-14, 2026-12-21 | All `success`, 22 to 30 minutes. |
-| `assurance-mutation.yml` | 3 scheduled (2026-12-06, 2026-12-13, 2026-12-20) and 1 by hand (2026-12-22) | All four `failure`; no mutant has been tested. Its repair (`--in-place`, above) was merged on 2026-12-25 and has not run on GitHub. |
+| `assurance-mutation.yml` | 3 scheduled (2026-12-06, 2026-12-13, 2026-12-20) and 1 by hand (2026-12-22) | All four `failure`; no mutant was tested. The repair (`--in-place`, above) was merged on 2026-12-25, and run 52094849715 on 2026-12-27 was the first to test mutants (survivors: above). |
 | `nightly.yml` | 20 scheduled, every night from 2026-12-06 to 2026-12-25 | All `success`, 3 to 13 minutes (the job `full-walks`; `sweeps` did not exist). |
 
 Changed on 2026-12-25 and not yet run on GitHub in the new shape: `assurance-miri.yml` (two jobs, two exclusions),
