@@ -185,7 +185,7 @@ fn session_file_survives_a_version_change_of_the_server() {
         let r = go(&old, &f, &[]);
         assert!(r.stderr.contains("resumed      yes"), "{}", r.stderr);
         assert!(r.stderr.contains("version      TLS 1.2"), "{}", r.stderr);
-        // The same with ALPN offered: TLS 1.2 resumption with ALPN (the listener's TLS 1.2 server has none to answer).
+        // The same with ALPN offered: TLS 1.2 resumption with ALPN (this listener lists no protocol, so none is answered).
         let r = go(&old, &f, &["--alpn", "h2,http/1.1"]);
         assert_eq!(r.code, 0, "{}", r.stderr);
         assert!(r.stderr.contains("resumed      yes"), "{}", r.stderr);

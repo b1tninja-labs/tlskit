@@ -20,6 +20,9 @@ specifications.
 These are defects of the published 0.2.0, fixed here: each is in the source 0.2.0 was published from.
 A bullet that names 0.1.1 as well says so. MD5 and SHA-1 also leave the TLS 1.2 server's handshake signatures (under Breaking changes).
 
+* The dual-stack DTLS client (`dtls_dual::Client`) did not check the ALPN answer of a DTLS 1.2 server against what it
+  had offered. An answer outside the list now ends the handshake with `illegal_parameter`, as on the other clients
+  (RFC 7301 section 3.1, RFC 9325 section 3.8).
 * `tls13::Secret` had a derived `==` that stopped at the first octet that differed. It now compares through `ct::eq`
   (the trait impls are the same: `PartialEq` and `Eq`). No engine used the derived comparison.
 * The client half of an ML-KEM group left copies of its seed (`d`, `z`) on the stack. It now makes none: the seed is
@@ -139,7 +142,8 @@ New public fields on structs that are not `non_exhaustive` (a struct literal tha
 | `tlskit` | `dtls::Config` | `connection_id` |
 | `tlskit` | `dtls_server::Config` | `connection_id` |
 | `tlskit` | `tls::ConfigBuilder` | `certificate_authorities` |
-| `tlskit` | `tls12_server::Credential` | `sct_list` |
+| `tlskit` | `tls12_server::Credential` | `sct_list`, `server_names` |
+| `tlskit` | `tls12_server::ServerConfig` | `alpn`, `unrecognized_name` |
 | `tlskit` | `tls13_server::CredentialInfo` | `issuers` |
 | `tlskit` | `tls13_server::CredentialRequest` | `certificate_authorities` |
 | `tlskit` | `tls13_server::ServerCredential` | `issuers`, `sct_list` |
@@ -217,6 +221,13 @@ Behaviour of `tls13::Client` and `tls13::Handshake` (the hardening of the TLS 1.
 ### Added
 
 * `tlskit dtls connect` tries each resolved address in turn, with an equal share of `--timeout`, until one answers.
+* The TLS 1.2 server (`tls12_server`, so also `tls::Server` and the DTLS 1.2 server) negotiates ALPN
+  (`ServerConfig::alpn`, `alpn_protocol()`): its first preference that the client offers, `no_application_protocol` when
+  there is none (RFC 7301). It chooses the credential by `server_name` (`Credential::with_server_names`,
+  `ServerConfig::unrecognized_name`, the rule of `tls13_server::NameSelector`). `tlskit listen --alpn` is now enforced for
+  TLS 1.2 clients too: one that offers only other protocols is refused.
+* Keying material exporters (RFC 5705) on `tls12_server::ServerHandshake`, `dtls::Client` and `dtls_server::Server`,
+  and `export_keying_material` and `alpn_protocol` on both `dtls_dual` types; `dtls_server::Server::alpn_protocol`.
 
 * `tlskit cert HOST:PORT` looks at a server without a trust decision: one handshake, no application data, then the chain
   (subject, issuer, validity, key, serial, names, the SHA-256 fingerprints of each certificate and of its public key, the

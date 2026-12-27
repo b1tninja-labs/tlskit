@@ -1811,3 +1811,63 @@ fn epoch_one_application_data_before_the_finished_is_not_delivered() {
         );
     }
 }
+
+// ---- ALPN and the exporter ------------------------------------------------------------------------------------
+
+fn alpn_link(server: &[&str], offer: &[&str]) -> Link {
+    let names = |l: &[&str]| l.iter().map(|n| n.as_bytes().to_vec()).collect::<Vec<_>>();
+    let mut c = dtls_config(0xc02b, P256, 1200);
+    c.tls.alpn = names(offer);
+    let mut s = server_cfg(0xc02b, P256, 1200);
+    s.tls.alpn = names(server);
+    Link::new(
+        client_with(c, 1),
+        server_with(s, 0x5e57),
+        NetConfig::default(),
+        3,
+    )
+}
+
+#[test]
+fn alpn_and_the_exporter_over_dtls12() {
+    let mut l = alpn_link(&["h2", "coap"], &["coap"]);
+    let label = b"EXTRACTOR-dtls_srtp";
+    assert!(l.client.export_keying_material(label, None, 60).is_err());
+    assert!(l.server.export_keying_material(label, None, 60).is_err());
+    l.handshake();
+    l.assert_established();
+    assert_eq!(l.server.alpn_protocol(), Some(&b"coap"[..]));
+    assert_eq!(l.client.alpn_protocol(), Some(b"coap".to_vec()));
+    for context in [None, Some(&b"ctx"[..])] {
+        let server = l.server.export_keying_material(label, context, 60).unwrap();
+        assert_eq!(
+            server,
+            l.client.export_keying_material(label, context, 60).unwrap()
+        );
+        // The session has the extended main secret, so the opt-out changes nothing.
+        assert_eq!(
+            server,
+            l.server
+                .export_keying_material_without_ems(label, context, 60)
+                .unwrap()
+        );
+        assert_eq!(
+            server,
+            l.client
+                .export_keying_material_without_ems(label, context, 60)
+                .unwrap()
+        );
+    }
+    l.client.close().unwrap();
+    l.settle(2_000);
+    assert!(l.client.export_keying_material(label, None, 60).is_err());
+    assert!(l.server.export_keying_material(label, None, 60).is_err());
+
+    let mut l = alpn_link(&["h2"], &["coap"]);
+    l.handshake();
+    assert!(!l.server.is_established());
+    assert_eq!(
+        l.server_error,
+        Some(Error::Invalid("no common application protocol"))
+    );
+}

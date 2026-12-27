@@ -291,6 +291,38 @@ impl<A: Authenticator> Client<A> {
         }
     }
 
+    /// The application protocol the server selected in ALPN, once known.
+    #[must_use]
+    pub fn alpn_protocol(&self) -> Option<Vec<u8>> {
+        match &self.which {
+            Which::Probe(_) | Which::Switching => None,
+            Which::V13(c) => c.alpn_protocol().map(<[u8]>::to_vec),
+            Which::V12(c) => c.alpn_protocol(),
+        }
+    }
+
+    /// The keying material exporter of whichever version the association settled on: RFC 9846 section 7.5 for DTLS
+    /// 1.3, where an absent context is the empty one, and RFC 5705 for DTLS 1.2.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] before the handshake is complete; the errors of the engine's exporter, including
+    /// [`Error::Unsupported`] for a DTLS 1.2 association without the extended main secret.
+    pub fn export_keying_material(
+        &self,
+        label: &[u8],
+        context: Option<&[u8]>,
+        length: usize,
+    ) -> Result<Vec<u8>> {
+        match &self.which {
+            Which::Probe(_) | Which::Switching => {
+                Err(Error::Invalid("the handshake is not complete"))
+            }
+            Which::V13(c) => c.export_keying_material(label, context.unwrap_or(&[]), length),
+            Which::V12(c) => c.export_keying_material(label, context, length),
+        }
+    }
+
     /// True once the handshake is complete and until the association ends.
     #[must_use]
     pub fn is_established(&self) -> bool {
@@ -433,16 +465,13 @@ impl<A: Authenticator> Client<A> {
         } else {
             let hello = c13.first_hello_tls_form()?;
             let (auth, credentials, _policy) = c13.into_parts();
-            let extensions = cfg12_extensions(&hello);
+            // The list of the hello that is on the wire: the engine refuses an answer that is not one of its names.
+            let alpn = offered_alpn(&hello)?;
             let offered = Offered {
                 extended_master_secret: true,
-                // `status_request` (5) only if the hello really carried it, so the engine accepts its answer.
-                status_request: extensions.contains(&5),
-                extensions,
-                // The ALPN answer of a DTLS 1.2 server is not checked against the list on this fallback path (the
-                // `Offered::alpn` check of the 1.2 engine needs the offered `ProtocolNameList`, which this adoption
-                // does not extract yet): a documented gap, as before that field existed.
-                alpn: None,
+                status_request: false,
+                extensions: alpn.iter().map(|_| ext::ALPN).collect(),
+                alpn,
             };
             let mut c = Client12::continue_after_client_hello(
                 cfg12, offered, rng12, auth, started, &hello,
@@ -471,29 +500,25 @@ impl<A: Authenticator> Client<A> {
     }
 }
 
-/// The extension types of the DTLS 1.2 ClientHello that a server may answer and that this crate's DTLS 1.2 engine
-/// does not know as its own (ALPN, when the ClientHello carries it).
-fn cfg12_extensions(hello_body: &[u8]) -> Vec<u16> {
-    let mut out = Vec::new();
+/// The `extension_data` of the ALPN extension of a `ClientHello` body, when it carries one: the one extension a DTLS 1.2
+/// server may answer that the DTLS 1.2 engine does not know as its own. A hello that cannot be read is an error, so an
+/// answer is never left unchecked.
+fn offered_alpn(hello_body: &[u8]) -> Result<Option<Vec<u8>>> {
     let mut r = crate::wire::Reader::new(hello_body);
-    let go = (|| -> Result<()> {
-        r.u16()?;
-        r.take(32)?;
-        r.vec8()?;
-        r.vec16()?;
-        r.vec8()?;
-        let mut e = r.vec16()?;
-        while !e.is_empty() {
-            let t = e.u16()?;
-            e.vec16()?;
-            if t == ext::ALPN {
-                out.push(t);
-            }
+    r.u16()?;
+    r.take(32)?;
+    r.vec8()?;
+    r.vec16()?;
+    r.vec8()?;
+    let mut e = r.vec16()?;
+    while !e.is_empty() {
+        let t = e.u16()?;
+        let data = e.vec16()?;
+        if t == ext::ALPN {
+            return Ok(Some(data.peek_rest().to_vec()));
         }
-        Ok(())
-    })();
-    let _ = go;
-    out
+    }
+    Ok(None)
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -578,6 +603,36 @@ impl<S: Signer> Server<S> {
             SWhich::Undecided(_) => None,
             SWhich::V13(_) => Some(Version::Dtls13),
             SWhich::V12(_) => Some(Version::Dtls12),
+        }
+    }
+
+    /// The application protocol selected in ALPN, once known.
+    #[must_use]
+    pub fn alpn_protocol(&self) -> Option<&[u8]> {
+        match &self.which {
+            SWhich::Undecided(_) => None,
+            SWhich::V13(s) => s.alpn_protocol(),
+            SWhich::V12(s) => s.alpn_protocol(),
+        }
+    }
+
+    /// The keying material exporter of whichever version the association settled on: RFC 9846 section 7.5 for DTLS
+    /// 1.3, where an absent context is the empty one, and RFC 5705 for DTLS 1.2.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] before the handshake is complete; the errors of the engine's exporter, including
+    /// [`Error::Unsupported`] for a DTLS 1.2 association without the extended main secret.
+    pub fn export_keying_material(
+        &self,
+        label: &[u8],
+        context: Option<&[u8]>,
+        length: usize,
+    ) -> Result<Vec<u8>> {
+        match &self.which {
+            SWhich::Undecided(_) => Err(Error::Invalid("the handshake is not complete")),
+            SWhich::V13(s) => s.export_keying_material(label, context.unwrap_or(&[]), length),
+            SWhich::V12(s) => s.export_keying_material(label, context, length),
         }
     }
 

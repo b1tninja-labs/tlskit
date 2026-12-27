@@ -1012,3 +1012,61 @@ fn the_first_server_message_in_tiny_records_is_read_in_linear_time() {
         "eight times the input cost {b:?} against {a:?}"
     );
 }
+
+// ---- the combined server --------------------------------------------------------------------------------------------
+
+/// One front end, configured with ALPN for both versions: an `h2` client gets the same answer in TLS 1.2 as in TLS 1.3,
+/// and a client that offers nothing served is refused in both (RFC 7301 section 3.2).
+#[test]
+fn the_front_end_server_answers_alpn_alike_in_both_versions() {
+    use tlskit::signer::EcdsaSigner;
+    use tlskit::{tls, tls12_server, tls13_server};
+
+    let serve = || {
+        let chain = vec![b"\x30\x05leaf!".to_vec()];
+        let h2 = vec![b"h2".to_vec()];
+        let signer = || EcdsaSigner::p256(common::tls13_peer::signing_key());
+        let t13 = tls13_server::ServerConfig {
+            certificate_chain: chain.clone(),
+            alpn: h2.clone(),
+            ..Default::default()
+        };
+        let credential = tls12_server::Credential::ecdhe(chain, Box::new(signer()));
+        let mut t12 = tls12_server::ServerConfig::new(vec![credential]);
+        t12.alpn = h2;
+        let t13 = tls::ServerTls13::new(t13, signer());
+        tls::Server::new(Some(t13), Some(t12), rng(9)).unwrap()
+    };
+    for ceiling in [ProtocolVersion::Tls12, ProtocolVersion::Tls13] {
+        for (offer, served) in [("h2", true), ("http/1.1", false)] {
+            let mut b = named("example.test");
+            b.ceiling = ceiling;
+            if ceiling == ProtocolVersion::Tls12 {
+                b.cipher_suites.retain(|s| !(0x1301..=0x1303).contains(s));
+            }
+            b.alpn = vec![offer.as_bytes().to_vec()];
+            let mut c = client(b.build().unwrap(), 5);
+            let mut s = serve();
+            let mut refused = None;
+            for _ in 0..10 {
+                let up = c.take_output();
+                if !up.is_empty() {
+                    if let Err(e) = s.handle_input(&up) {
+                        refused = Some(e);
+                    }
+                }
+                let down = s.take_output();
+                if !down.is_empty() {
+                    let _ = c.handle_input(&down);
+                }
+            }
+            assert_eq!(s.version(), Some(ceiling));
+            assert_eq!(
+                s.is_established(),
+                served,
+                "{ceiling:?} {offer} {refused:?}"
+            );
+            assert_eq!(c.alpn_protocol(), served.then(|| b"h2".to_vec()));
+        }
+    }
+}

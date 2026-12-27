@@ -2192,3 +2192,251 @@ fn interleaved_records_are_refused() {
     server.handle_input(&wire).unwrap();
     assert!(!server.take_output().is_empty());
 }
+
+// ---- ALPN, the credential chosen by server_name, and the exporter ----------------------------------------------------
+
+/// `ProtocolNameList` in the `extension_data` of ALPN (RFC 7301 section 3.1).
+fn alpn_list(names: &[&[u8]]) -> Vec<u8> {
+    v16(&names.iter().flat_map(|n| v8(n)).collect::<Vec<u8>>())
+}
+
+const ALPN: u16 = 16;
+
+fn names(list: &[&str]) -> Vec<Vec<u8>> {
+    list.iter().map(|n| n.as_bytes().to_vec()).collect()
+}
+
+fn alpn_cfg(list: &[&str]) -> ServerConfig {
+    let mut cfg = both_creds();
+    cfg.alpn = names(list);
+    cfg
+}
+
+fn alpn_client(offer: &[&str]) -> Client<TestAuth> {
+    let mut cfg = client_config(0xc02b, X25519);
+    cfg.alpn = names(offer);
+    Client::new(cfg, random(3), TestAuth::default()).unwrap()
+}
+
+#[test]
+fn alpn_takes_the_servers_first_preference_the_client_offers() {
+    for (server, offer, want) in [
+        (&["h2", "http/1.1"][..], &["http/1.1", "h2"][..], Some("h2")),
+        (&["h2", "http/1.1"], &["http/1.1"], Some("http/1.1")),
+        (&["h2"], &[], None),
+        (&[], &["h2"], None),
+    ] {
+        let mut client = alpn_client(offer);
+        let mut s = Server::new(alpn_cfg(server), random(9)).unwrap();
+        pump(&mut client, &mut s, 100_000).unwrap();
+        assert!(client.is_established() && s.is_established());
+        let want = want.map(str::as_bytes);
+        assert_eq!(s.handshake().alpn_protocol(), want, "{server:?} {offer:?}");
+        assert_eq!(client.alpn_protocol().as_deref(), want);
+    }
+    // The ServerHello carries exactly one name, in the form of a ProtocolNameList.
+    let spec = Spec::new(0xc02b, X25519).set(ALPN, &alpn_list(&[b"x", b"h2"]));
+    let s = selected(alpn_cfg(&["h2"]), &spec).unwrap();
+    assert!(
+        s.f.exts.contains(&(ALPN, alpn_list(&[b"h2"]))),
+        "{:?}",
+        s.f.exts
+    );
+}
+
+#[test]
+fn alpn_with_no_overlap_is_no_application_protocol() {
+    let mut client = alpn_client(&["http/1.1"]);
+    let mut s = Server::new(alpn_cfg(&["h2"]), random(9)).unwrap();
+    assert!(pump(&mut client, &mut s, 100_000).is_err());
+    assert!(!s.is_established() && !client.is_established());
+    let spec = Spec::new(0xc02b, X25519).set(ALPN, &alpn_list(&[b"http/1.1"]));
+    let (_, alert) = selected(alpn_cfg(&["h2"]), &spec).err().unwrap();
+    assert_eq!(alert, Some(Alert::NoApplicationProtocol));
+}
+
+#[test]
+fn a_malformed_alpn_offer_is_decode_error() {
+    for data in [
+        vec![],
+        v16(&[]),
+        v16(&v8(&[])),
+        v16(&[3, b'h', b'2']),
+        [alpn_list(&[b"h2"]), vec![0]].concat(),
+    ] {
+        for list in [&["h2"][..], &[]] {
+            let spec = Spec::new(0xc02b, X25519).set(ALPN, &data);
+            let (_, alert) = selected(alpn_cfg(list), &spec).err().unwrap();
+            assert_eq!(alert, Some(Alert::DecodeError), "{data:?}");
+        }
+    }
+    for bad in [vec![], vec![b'a'; 256]] {
+        let mut cfg = both_creds();
+        cfg.alpn = vec![bad];
+        assert!(ServerHandshake::new(cfg, random(1)).is_err());
+    }
+}
+
+/// RFC 7301 section 3.1: ALPN belongs to the connection, not to the session, so a resumed handshake negotiates again.
+#[test]
+fn alpn_is_negotiated_again_on_resumption() {
+    use tlskit::resume::{MemorySessionStore, Policy12};
+    use tlskit::tls12::Resume12;
+    use tlskit::tls12_server_resume::Resumption12;
+    use tlskit::tls13_server_resume::TicketKey;
+
+    let policy = Policy12::default();
+    let mut store = MemorySessionStore::new(2, policy);
+    let connect = |store: &mut MemorySessionStore, offer: &[&str], seed: u64| {
+        let mut cfg = client_config(0xc02b, X25519);
+        cfg.alpn = names(offer);
+        let resume = Resume12::from_store(store, "example.test", policy, 2_000);
+        let mut client =
+            Client::new_resuming(cfg, random(seed), TestAuth::default(), resume).unwrap();
+        let resumption = Resumption12 {
+            ticket_key: Some(TicketKey::new([5; 32])),
+            now_ms: 2_000,
+            ..Resumption12::default()
+        };
+        let mut s = Server::new(alpn_cfg(&["h2", "http/1.1"]), random(seed + 1))
+            .unwrap()
+            .with_resumption(resumption);
+        let r = pump(&mut client, &mut s, 100_000);
+        if r.is_ok() {
+            client.update_store(store, 2_000);
+        }
+        (client, s, r)
+    };
+    let (c, s, r) = connect(&mut store, &["h2"], 11);
+    r.unwrap();
+    assert!(!c.resumed());
+    assert_eq!(s.handshake().alpn_protocol(), Some(&b"h2"[..]));
+    let (c, s, r) = connect(&mut store, &["http/1.1"], 13);
+    r.unwrap();
+    assert!(c.resumed() && s.handshake().resumed());
+    assert_eq!(s.handshake().alpn_protocol(), Some(&b"http/1.1"[..]));
+    assert_eq!(c.alpn_protocol(), Some(b"http/1.1".to_vec()));
+    let (_, mut s, r) = connect(&mut store, &["spdy/1"], 15);
+    assert!(r.is_err() && !s.is_established());
+    let out = s.take_output();
+    assert!(out.is_empty(), "the alert was delivered by the pump");
+}
+
+/// Two names, a catch-all, told apart by the chain.
+fn named_cfg(catch_all: bool) -> ServerConfig {
+    let cred = |tag: &[u8]| Credential::ecdhe(vec![tag.to_vec()], Box::new(TestSigner::p256()));
+    let mut creds = vec![
+        cred(b"chain-a").with_server_names(&["a.test"]),
+        cred(b"chain-b").with_server_names(&["*.b.test"]),
+        rsa_cred().with_server_names(&["rsa.test"]),
+    ];
+    if catch_all {
+        creds.push(cred(b"chain-default"));
+    }
+    ServerConfig::new(creds)
+}
+
+fn sni_spec(name: &str) -> Spec {
+    let list = v16(&[&[0u8][..], &v16(name.as_bytes())].concat());
+    let mut spec = Spec::new(0xc02b, X25519).set(SNI, &list);
+    // ECDSA first, so the server's preference would take an ECDSA credential whatever the name.
+    spec.suites = vec![0xc02b, 0xc02f];
+    spec
+}
+
+#[test]
+fn the_credential_is_chosen_by_server_name() {
+    let acked = |s: &Session| s.f.exts.contains(&(SNI, vec![]));
+    for (name, chain) in [
+        ("a.test", b"chain-a".to_vec()),
+        ("A.TEST", b"chain-a".to_vec()),
+        ("x.b.test", b"chain-b".to_vec()),
+        ("elsewhere.test", b"chain-default".to_vec()),
+    ] {
+        let s = selected(named_cfg(true), &sni_spec(name)).unwrap();
+        assert_eq!(s.f.certs, vec![chain], "{name}");
+        // RFC 6066 section 3: a server that used the name answers with an empty server_name.
+        assert!(acked(&s), "{name}");
+    }
+    // The name decides before the suite preference: only the RSA credential serves it.
+    let s = selected(named_cfg(true), &sni_spec("rsa.test")).unwrap();
+    assert_eq!((s.f.suite, s.f.certs.clone()), (0xc02f, rsa_chain()));
+    // No name at all: the catch-all, and no acknowledgement.
+    let spec = sni_spec("a.test").without(SNI);
+    let s = selected(named_cfg(true), &spec).unwrap();
+    assert_eq!(s.f.certs, vec![b"chain-default".to_vec()]);
+    assert!(!acked(&s));
+    // A configuration without names answers as it always did: no server_name.
+    let s = selected(both_creds(), &sni_spec("a.test")).unwrap();
+    assert!(!acked(&s));
+}
+
+#[test]
+fn a_server_name_no_credential_serves_follows_the_policy() {
+    let (_, alert) = selected(named_cfg(false), &sni_spec("elsewhere.test"))
+        .err()
+        .unwrap();
+    assert_eq!(alert, Some(Alert::UnrecognizedName));
+    let mut cfg = named_cfg(false);
+    cfg.unrecognized_name = tlskit::tls13_server::UnrecognizedNamePolicy::Continue;
+    let s = selected(cfg, &sni_spec("elsewhere.test")).unwrap();
+    assert_eq!(s.f.certs, vec![b"chain-a".to_vec()]);
+    assert!(!s.f.exts.iter().any(|(t, _)| *t == SNI));
+}
+
+#[test]
+fn the_exporter_agrees_with_the_clients() {
+    for (suite, _) in SUITES {
+        let mut client =
+            Client::new(client_config(suite, P256), random(3), TestAuth::default()).unwrap();
+        let mut s = Server::new(both_creds(), random(9)).unwrap();
+        let label = b"EXPERIMENTAL tlskit";
+        assert!(
+            s.handshake()
+                .export_keying_material(label, None, 32)
+                .is_err()
+        );
+        pump(&mut client, &mut s, 100_000).unwrap();
+        let export = |c: Option<&[u8]>| {
+            let server = s.handshake().export_keying_material(label, c, 40).unwrap();
+            assert_eq!(server, client.export_keying_material(label, c, 40).unwrap());
+            server
+        };
+        let (none, empty, ctx) = (export(None), export(Some(b"")), export(Some(b"ctx")));
+        assert!(none != empty && empty != ctx && none != ctx);
+        assert!(
+            s.handshake()
+                .export_keying_material(b"key expansion", None, 32)
+                .is_err()
+        );
+        s.close().unwrap();
+        assert!(
+            s.handshake()
+                .export_keying_material(label, None, 32)
+                .is_err()
+        );
+    }
+}
+
+/// RFC 7627 section 5.4: no exporter without the extended main secret unless the caller opts in.
+#[test]
+fn the_exporter_needs_the_extended_main_secret() {
+    let mut cfg = both_creds();
+    cfg.require_extended_master_secret = false;
+    let mut server = engine(cfg);
+    let spec = Spec::new(0xc02b, X25519).without(EMS);
+    let (session, _, _) = complete(&mut server, &spec);
+    assert!(!session.f.exts.iter().any(|(t, _)| *t == EMS));
+    let label = b"EXPERIMENTAL tlskit";
+    assert!(matches!(
+        server.export_keying_material(label, None, 32),
+        Err(Error::Unsupported(_))
+    ));
+    assert_eq!(
+        server
+            .export_keying_material_without_ems(label, None, 32)
+            .unwrap()
+            .len(),
+        32
+    );
+}

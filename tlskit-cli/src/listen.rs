@@ -78,7 +78,7 @@ pub fn spec() -> Spec {
             Flag {
                 name: "alpn",
                 value: Some("a,b"),
-                help: "ALPN protocols to accept (TLS 1.3 only)",
+                help: "ALPN protocols to accept, in order of preference",
             },
             Flag {
                 name: "min-version",
@@ -444,6 +444,7 @@ fn build12(s: &Setup, rng: FailClosedRandom) -> Result<(Server12, SeenClient), S
     }
     cfg.tls13_capable = s.max13;
     cfg.client_auth = s.client_auth.clone();
+    cfg.alpn.clone_from(&s.alpn);
     let (verifier, seen) = client_verifier(s);
     let mut server = Server12::new(cfg, Box::new(rng))
         .map_err(|e| format!("TLS 1.2 server: {e:?}"))?
