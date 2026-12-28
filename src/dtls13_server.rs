@@ -552,6 +552,11 @@ impl<S: Signer> Server<S> {
             .map(|s| (s.own.as_slice(), s.peer.as_slice()))
     }
 
+    /// Every connection ID this server receives with, for the association table.
+    pub(crate) fn receive_cids(&self) -> Option<(&[u8], &[Vec<u8>])> {
+        self.conn.link.rx.connection_ids()
+    }
+
     /// Sends `NewConnectionId` (RFC 9147 section 9); see [`crate::dtls13_client::Client::send_new_connection_ids`].
     ///
     /// # Errors

@@ -306,6 +306,14 @@ Behaviour of the command line (`tlskit-cli`), for scripts that read its argument
 
 ### Added
 
+* `dtls13_assoc::AssociationTable::with_connection_id_len` (default off): the DTLS 1.3 table finds an association by the
+  Connection ID of its records, including IDs issued later with `NewConnectionId`, so it survives an address change. Only
+  an established association takes a datagram from another address, and the address it sends to (and is keyed by) changes
+  only for an authenticated, newer datagram whose source answered the return routability check or, without `rrc`, was
+  confirmed with `AssociationTable::confirm_address` (`candidates` lists those waiting). An address another association
+  is held at is not taken over. `Peer` has two new methods with defaults, `receive_connection_ids` and `path`, and the
+  `PeerAddress` methods accept `?Sized` engines. A `dtls13_server::Server` in the table now also answers the client's
+  `path_challenge`.
 * `tlskit-pki`: the `credential` module. `PrivateKey::public_spki_matches` checks a key against a certificate (public key,
   algorithm and pinned PSS hash), `PrivateKey::into_signer` gives an `AnySigner` that is both a `tls13_server::Signer`
   and a `tls12_server::Signer`, and `Credential` (`new`, `from_pem`, `from_pem_files`, `signer`) holds a chain with the

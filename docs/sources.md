@@ -1167,3 +1167,14 @@ The primitives are `cryptokit` 0.2.0's (`ed25519`, `ed448`, `x448`, `ccm`, the R
 - RFC 9325 §4.5 paragraph 6 (a server's RSA certificate has at least 2048 bits). Not applied: the floor held here for a
   peer's RSA key is 1024 bits with an exponent of at most 256 bits, what 0.2.0 of this library had through `cryptokit`
   0.1.0, because `cryptokit` 0.2.0 holds neither.
+
+## DTLS 1.3 association table and Connection IDs (audit package W3-G, 2026-12-27)
+
+Read through `primarysource` `rfc_read`: RFC 9146 (PROPOSED STANDARD, current, updated by RFC 9853) section 6 (RFC 9146
+lines 402-451: the address MUST NOT be replaced unless the datagram verified, is newer in epoch and sequence number than
+the newest received, and a strategy shows the new address receives; paragraph 4, such datagrams are still data) and RFC
+9147 (PROPOSED STANDARD, current, updated by RFC 9853) section 9 (RFC 9147 lines 2227-2343: `NewConnectionId`, paragraph
+3; a new CID on a new path, paragraph 6). `rfc_info` and `rfc_outline` for RFC 9853. That the CID replaces the address as
+the lookup key (RFC 9146 section 3) and the check itself (RFC 9853 section 5) are as cited under the earlier Connection ID
+sections above and were not read again. Preferring an association held at the source address, and not taking over an
+occupied address, are this crate's decisions.

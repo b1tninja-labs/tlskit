@@ -696,7 +696,7 @@ Read against the questions below when `dtls13` and `dtls13_keys` were added:
 * `dtls13_handshake.rs` (`engine`, now one `ct::eq`; 2026-12-06): the one added comparison is the 8-octet cookie of a return routability answer against the one the check sent (RFC 9853
   section 5.4: a public value, a wrong one is discarded silently, so the constant-time comparison is for uniformity and costs nothing).
 * `dtls13_assoc.rs` (`engine`, no `ct::eq`; 2026-12-06): the caller-side association table. It holds engines and routes datagrams by the caller's address key and by the plaintext
-  header of a ClientHello (public fields); no secret is read, compared or branched on here.
+  header of a ClientHello (public fields); no secret is read, compared or branched on here. Since 2026-12-27 it also routes by the Connection ID, which is sent in the clear.
 * `dtls13_auth.rs` (`engine`, one `ct::eq`; 2026-12-06): the client's signing goes through `ClientSigner::sign` (the caller's key, never read here); the one comparison of a secret-derived value is
   the Finished of a post-handshake response (`ct::eq` over a MAC, then `decrypt_error`); request contexts and chains are public.
 * `dtls13_psk.rs` (`engine`, one `ct::eq`; 2026-12-06, `docs/notes/dtls13-rest.md`): the PSKs, the binder keys and the early traffic secret are `Secret` values or `resume::Secret`s
