@@ -11,6 +11,10 @@ name: nightly
 # explores inputs no earlier run made. The seed is written to the log and the job summary before the tests start, and
 # a failing case prints it again with the input in hex: dispatch the workflow by hand with that seed to make the same
 # run (docs/notes/fuzz-sweep.md, docs/notes/assurance.md).
+#
+# The third job, `bench`, prints the numbers of tests/bench.rs (throughput per suite and record size, handshakes per
+# second) to the log and the job summary. It gates nothing (`continue-on-error`) and compares nothing: a hosted
+# runner's speed moves from night to night (docs/notes/perf.md).
 on:
   schedule:
     # every night, 03:41 UTC; also by hand (workflow_dispatch)
@@ -112,3 +116,35 @@ jobs:
           cargo test --release --test fuzz_sweep -- --nocapture || status=$?
           cargo test --release --no-fail-fast --test robustness --test robustness_servers || status=$?
           exit "$status"
+  bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: tlskit
+      - uses: actions/checkout@v4
+        with:
+          repository: b1tninja-labs/berkit
+          path: berkit
+      - uses: actions/checkout@v4
+        with:
+          repository: b1tninja-labs/pemkit
+          path: pemkit
+      - uses: actions/checkout@v4
+        with:
+          repository: b1tninja-labs/x509kit
+          path: x509kit
+      - name: toolchain (stable)
+        run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
+      - name: print the benchmark numbers (never a gate)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --release --test bench -- --include-ignored --nocapture --test-threads=1 | tee "$RUNNER_TEMP/bench.txt"
+          {
+            echo '```'
+            grep -E 'MB/s|handshakes/s|^size_of' "$RUNNER_TEMP/bench.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

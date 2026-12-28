@@ -6,7 +6,8 @@ modelled on `rdpkit`'s check of the same name.
 Rules it enforces: every row has status `[ok]` or `[open]`; every test cell names `module::test_name` with a
 `tests/<module>.rs` holding `fn test_name`; an `[open]` row's first test is `#[ignore = "not implemented ..."]`; an
 `[ok]` row's tests are live; a test is named by one row; every `src/`, `docs/` or `tests/` path in backticks in an
-Anchor cell exists; every ignored test under `tests/` is the first test of some open row (no orphan stubs).
+Anchor cell exists; every ignored test under `tests/` is the first test of some open row (no orphan stubs). Ignored tests whose reason begins `timing smoke test` or `benchmark:`
+(`tests/bench.rs`) are measurements run by hand, not stubs, and are exempt.
 
 ## What `projecthub sync --check` reads (source read 2026-12-04, `projecthub/src/projecthub/db/parser.py` and `github/sync.py`)
 
