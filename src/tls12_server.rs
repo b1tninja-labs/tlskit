@@ -85,7 +85,7 @@ use crate::tls12_msg::{
 use crate::tls12_server_resume::{Found, Resumption12, server_names_match};
 use crate::tls13_server::{UnrecognizedNamePolicy, name_pool};
 use crate::wire::{Reader, Writer};
-use crate::{ct, p256, p384, p521, x25519};
+use crate::{ct, p256, p384, p521, x448, x25519};
 
 /// `session_ticket` extension type and `NewSessionTicket` message type (RFC 5077 sections 3.2 and 3.3).
 const SESSION_TICKET_EXT: u16 = 35;
@@ -360,6 +360,7 @@ enum Ephemeral {
     P256(p256::SecretKey),
     P384(p384::SecretKey),
     P521(p521::SecretKey),
+    X448(x448::SecretKey),
 }
 
 /// What the `ClientHello` said, after structural checks.
@@ -705,6 +706,7 @@ impl ServerHandshake {
     /// [`Error::Invalid`] for no credential, an empty or oversize chain, an empty or unknown suite list, an RSA key
     /// transport suite without [`ServerConfig::allow_rsa_key_transport`], an unsupported group, or an ECDHE suite
     /// with no group.
+    #[allow(clippy::too_many_lines)]
     pub fn new(config: ServerConfig, rng: Box<dyn Random + Send>) -> Result<Self> {
         if config.credentials.is_empty() {
             return Err(Error::Invalid("no credential"));
@@ -753,6 +755,7 @@ impl ServerHandshake {
                 NamedGroup::SECP256R1,
                 NamedGroup::SECP384R1,
                 NamedGroup::SECP521R1,
+                NamedGroup::X448,
             ]
             .contains(g)
             {
@@ -959,12 +962,7 @@ impl ServerHandshake {
             ));
         }
         for suite in &config.cipher_suites {
-            if suite.params().is_some_and(|p| {
-                !matches!(
-                    p.bulk,
-                    Bulk::Aes128Gcm | Bulk::Aes256Gcm | Bulk::ChaCha20Poly1305
-                )
-            }) {
+            if suite.params().is_some_and(|p| !p.bulk.is_aead()) {
                 return Err(Error::Invalid("a DTLS 1.2 server offers AEAD suites only"));
             }
         }
@@ -1991,6 +1989,14 @@ impl ServerHandshake {
                 let public = sk.public_key().to_vec();
                 (Ephemeral::X25519(sk), public)
             }
+            NamedGroup::X448 => {
+                let mut buf = [0u8; 56];
+                self.rng.fill(&mut buf);
+                let sk = x448::SecretKey::from_random_octets(buf);
+                ct::zeroize(&mut buf);
+                let public = sk.public_key().to_vec();
+                (Ephemeral::X448(sk), public)
+            }
             NamedGroup::SECP256R1 => {
                 let sk = self.draw_p256()?;
                 let public = sk.public_key().to_sec1_uncompressed().to_vec();
@@ -2076,6 +2082,16 @@ impl ServerHandshake {
                 // RFC 8422 section 5.11: an all-zero shared secret aborts the handshake.
                 let Ok(shared) = x25519::diffie_hellman(&sk, &u) else {
                     return fail(Alert::IllegalParameter, "all-zero X25519 shared secret");
+                };
+                Ok(Secret(shared.as_bytes().to_vec()))
+            }
+            Ephemeral::X448(sk) => {
+                let Ok(u) = <[u8; 56]>::try_from(point) else {
+                    return fail(Alert::IllegalParameter, "X448 share length");
+                };
+                // RFC 8422 section 5.11: an all-zero shared secret aborts the handshake.
+                let Ok(shared) = x448::diffie_hellman(&sk, &u) else {
+                    return fail(Alert::IllegalParameter, "all-zero X448 shared secret");
                 };
                 Ok(Secret(shared.as_bytes().to_vec()))
             }
@@ -2261,6 +2277,10 @@ const fn protection_of(bulk: Bulk) -> Result<Tls12Protection> {
         Bulk::Aes128Gcm => Ok(Tls12Protection::AesGcm128),
         Bulk::Aes256Gcm => Ok(Tls12Protection::AesGcm256),
         Bulk::ChaCha20Poly1305 => Ok(Tls12Protection::ChaCha20Poly1305),
+        Bulk::Aes128Ccm => Ok(Tls12Protection::Aes128Ccm),
+        Bulk::Aes256Ccm => Ok(Tls12Protection::Aes256Ccm),
+        Bulk::Aes128Ccm8 => Ok(Tls12Protection::Aes128Ccm8),
+        Bulk::Aes256Ccm8 => Ok(Tls12Protection::Aes256Ccm8),
         // The test-peer server never selects a CBC suite (decision D2: the client side offers them).
         _ => Err(Error::Unsupported("cbc suites in the tls 1.2 server")),
     }

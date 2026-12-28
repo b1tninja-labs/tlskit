@@ -26,8 +26,11 @@
 //!   signature uses the same empty context (RFC 9881 section 3). ML-DSA under TLS 1.2 is `illegal_parameter`: the draft
 //!   covers TLS 1.3 only.
 //! * `ecdsa_secp521r1_sha512` is verified over P-521 (a 133-octet point) with SHA-512; with SHA-256 or SHA-384 on a P-521
-//!   key, TLS 1.2 refuses the pair unless [`Policy::allow_legacy`] is set, as for P-384. The `EdDSA` schemes are
-//!   recognised and refused with [`Error::Unsupported`]: the crate has no Edwards arithmetic.
+//!   key, TLS 1.2 refuses the pair unless [`Policy::allow_legacy`] is set, as for P-384.
+//! * `ed25519` and `ed448` (RFC 8032 `PureEdDSA`; RFC 9846 section 4.3.3, RFC 8422 sections 5.1.3 and 5.10) are valid
+//!   in TLS 1.3 and TLS 1.2: the signed content is verified as it is, not pre-hashed, Ed448 with the **empty**
+//!   context. The key is the raw 32 or 57 octets of the `subjectPublicKey` ([`PublicKeyMaterial::Ed25519`],
+//!   [`PublicKeyMaterial::Ed448`]; RFC 8410 section 4).
 //!
 //! # Errors
 //!
@@ -98,9 +101,12 @@ use crate::error::{Alert, Error};
 use crate::hash::Hash;
 use crate::md5::Md5;
 use crate::mldsa::{self, ParameterSet};
-use crate::rsa::{HashAlg, RsaHasher, RsaPublicKey, RsaVerifyPolicy};
+use crate::rsa::{
+    HashAlg, MAX_EXPONENT_BITS, MIN_MODULUS_BITS, RsaHasher, RsaPublicKey, RsaVerifyPolicy,
+};
 use crate::sha1::Sha1;
 use crate::sha2::{Sha256, Sha384, Sha512};
+use crate::{ed448, ed25519};
 use crate::{p256, p384, p521};
 
 /// `rsa_pss_pss_sha256` (RFC 9846 section 4.3.3).
@@ -117,9 +123,9 @@ pub const MLDSA44: SignatureScheme = SignatureScheme::MLDSA44;
 pub const MLDSA65: SignatureScheme = SignatureScheme::MLDSA65;
 /// `mldsa87` (`draft-ietf-tls-mldsa-06`): ML-DSA-87, FIPS 204, the CNSA 2.0 signature algorithm.
 pub const MLDSA87: SignatureScheme = SignatureScheme::MLDSA87;
-/// `ed25519`; recognised, not supported.
+/// `ed25519` (RFC 8032 section 5.1, `PureEdDSA`).
 pub const ED25519: SignatureScheme = SignatureScheme(0x0807);
-/// `ed448`; recognised, not supported.
+/// `ed448` (RFC 8032 section 5.2, `PureEdDSA`, empty context).
 pub const ED448: SignatureScheme = SignatureScheme(0x0808);
 /// `rsa_pkcs1_sha1` (legacy; never valid in TLS 1.3, TLS 1.2 only under [`Policy::allow_legacy`]).
 pub const RSA_PKCS1_SHA1: SignatureScheme = SignatureScheme(0x0201);
@@ -150,6 +156,10 @@ pub enum PublicKeyMaterial<'a> {
     /// An ML-DSA public key as FIPS 204 Algorithm 22 encodes it (the `subjectPublicKey` octets of RFC 9881 section 4):
     /// 1312, 1952 or 2592 octets for ML-DSA-44, ML-DSA-65 and ML-DSA-87.
     MlDsa(&'a [u8]),
+    /// An Ed25519 public key, 32 octets (RFC 8032 section 5.1.5).
+    Ed25519(&'a [u8]),
+    /// An Ed448 public key, 57 octets (RFC 8032 section 5.2.5).
+    Ed448(&'a [u8]),
 }
 
 /// What the helper tolerates beyond the defaults.
@@ -170,6 +180,8 @@ enum Kind {
     Pss,
     Ecdsa(Curve),
     MlDsa(ParameterSet),
+    Ed25519,
+    Ed448,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -206,7 +218,9 @@ fn classify(scheme: SignatureScheme) -> Result<Spec, Error> {
         0x0904 => (Kind::MlDsa(ParameterSet::MlDsa44), HashAlg::Sha256, true),
         0x0905 => (Kind::MlDsa(ParameterSet::MlDsa65), HashAlg::Sha256, true),
         0x0906 => (Kind::MlDsa(ParameterSet::MlDsa87), HashAlg::Sha256, true),
-        0x0807 | 0x0808 => return Err(Error::Unsupported("signature scheme")),
+        // `EdDSA` hashes the message itself: the `hash` of the spec is unused.
+        0x0807 => (Kind::Ed25519, HashAlg::Sha512, true),
+        0x0808 => (Kind::Ed448, HashAlg::Sha512, true),
         _ => return Err(ILLEGAL),
     };
     Ok(Spec { kind, hash, tls13 })
@@ -229,16 +243,18 @@ impl RsaHasher for Hasher {
             HashAlg::Sha256 => run::<Sha256>(parts),
             HashAlg::Sha384 => run::<Sha384>(parts),
             HashAlg::Sha512 => run::<Sha512>(parts),
+            // `HashAlg` is non-exhaustive and no scheme here names another hash: an empty digest fails any check.
+            _ => Vec::new(),
         }
     }
 }
 
 fn strength(h: HashAlg) -> u32 {
     match h {
-        HashAlg::Sha1 => 0,
         HashAlg::Sha256 => 256,
         HashAlg::Sha384 => 384,
         HashAlg::Sha512 => 512,
+        _ => 0,
     }
 }
 
@@ -253,7 +269,7 @@ fn verify_legacy(
 ) -> Result<(), Error> {
     match (scheme, key) {
         (LEGACY_RSA_MD5_SHA1, PublicKeyMaterial::Rsa { modulus, exponent }) => {
-            let k = RsaPublicKey::from_be_bytes(modulus, exponent).map_err(|_| BAD_KEY)?;
+            let k = rsa_public_key(modulus, exponent)?;
             let mut block = [0u8; 36];
             block[..16].copy_from_slice(Md5::digest(content).as_bytes());
             block[16..].copy_from_slice(Sha1::digest(content).as_bytes());
@@ -295,6 +311,40 @@ fn verify_mldsa(
         return Err(ILLEGAL);
     }
     mldsa::verify(pk, content, &[], sig).map_err(|_| DECRYPT)
+}
+
+/// A peer's RSA key, held to the library's limits: at least [`MIN_MODULUS_BITS`](crate::rsa::MIN_MODULUS_BITS) of
+/// modulus and at most [`MAX_EXPONENT_BITS`](crate::rsa::MAX_EXPONENT_BITS) of exponent. `cryptokit` 0.2 leaves both
+/// to its caller.
+fn rsa_public_key(modulus: &[u8], exponent: &[u8]) -> Result<RsaPublicKey, Error> {
+    let key = RsaPublicKey::from_be_bytes(modulus, exponent).map_err(|_| BAD_KEY)?;
+    if key.modulus_bits() < MIN_MODULUS_BITS || key.exponent_bits() > MAX_EXPONENT_BITS {
+        return Err(BAD_KEY);
+    }
+    Ok(key)
+}
+
+/// `PureEdDSA` verification of `content` itself (RFC 8032 sections 5.1.7 and 5.2.7; Ed448 with the empty context,
+/// RFC 8422 section 5.10).
+fn verify_eddsa(
+    kind: Kind,
+    key: &PublicKeyMaterial<'_>,
+    content: &[u8],
+    sig: &[u8],
+) -> Result<(), Error> {
+    match (kind, key) {
+        (Kind::Ed25519, PublicKeyMaterial::Ed25519(pk)) => {
+            let pk = (*pk).try_into().map_err(|_| BAD_KEY)?;
+            let sig = sig.try_into().map_err(|_| DECRYPT)?;
+            ed25519::verify(pk, content, sig).map_err(|_| DECRYPT)
+        }
+        (Kind::Ed448, PublicKeyMaterial::Ed448(pk)) => {
+            let pk = (*pk).try_into().map_err(|_| BAD_KEY)?;
+            let sig = sig.try_into().map_err(|_| DECRYPT)?;
+            ed448::verify(pk, content, sig).map_err(|_| DECRYPT)
+        }
+        _ => Err(ILLEGAL),
+    }
 }
 
 /// Verifies `sig` over `content` with the strict [`Policy`].
@@ -342,11 +392,14 @@ pub fn verify_with_policy(
         }
         return verify_mldsa(set, key, content, sig);
     }
+    if matches!(spec.kind, Kind::Ed25519 | Kind::Ed448) {
+        return verify_eddsa(spec.kind, key, content, sig);
+    }
     let hasher = Hasher;
     let digest = hasher.digest(spec.hash, &[content]);
     match (spec.kind, key) {
         (Kind::Pkcs1 | Kind::Pss, PublicKeyMaterial::Rsa { modulus, exponent }) => {
-            let k = RsaPublicKey::from_be_bytes(modulus, exponent).map_err(|_| BAD_KEY)?;
+            let k = rsa_public_key(modulus, exponent)?;
             let r = if spec.kind == Kind::Pkcs1 {
                 k.verify_pkcs1_v15_with_policy(spec.hash, &digest, sig, policy.rsa)
             } else {

@@ -650,6 +650,8 @@ pub struct TestAuth {
     pub rsa_calls: Vec<(Option<String>, Vec<Vec<u8>>)>,
     /// Do not accept RSA key transport (behave like the trait default).
     pub no_rsa: bool,
+    /// The key to hand back for RSA key transport instead of the test key.
+    pub transport_key: Option<RsaPublicKey>,
 }
 
 impl Authenticator for TestAuth {
@@ -707,7 +709,7 @@ impl Authenticator for TestAuth {
         if let Some(alert) = self.reject {
             return Err(alert);
         }
-        Ok(rsa_public())
+        Ok(self.transport_key.clone().unwrap_or_else(rsa_public))
     }
 }
 

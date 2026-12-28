@@ -483,7 +483,9 @@ fn aead_rejects_every_wrong_nonce_and_tag_length_on_seal_and_open() {
         let mut tag = [0u8; 16];
         a.seal_detached(&[1u8; 12], b"aad", &mut sealed, &mut tag)
             .unwrap();
-        for n in (0..=24usize).filter(|n| *n != 12) {
+        // GCM takes a nonce of any non-empty length (NIST SP 800-38D; `cryptokit` 0.2), ChaCha20-Poly1305 12 octets.
+        let wrong = |n: &usize| *n != 12 && (!name.ends_with("gcm") || *n == 0);
+        for n in (0..=24usize).filter(wrong) {
             let nonce = vec![1u8; n];
             let mut d = sealed.clone();
             let mut t = [0u8; 16];
@@ -498,7 +500,9 @@ fn aead_rejects_every_wrong_nonce_and_tag_length_on_seal_and_open() {
             );
             assert_eq!(d, sealed, "{name} data untouched after open error");
         }
-        for n in (0..=32usize).filter(|n| *n != 16) {
+        // GCM also takes the shorter tags of SP 800-38D (`cryptokit` 0.2); the record layers pass 16 octets.
+        let gcm_tag = |n: usize| name.ends_with("gcm") && matches!(n, 4 | 8 | 12..=15);
+        for n in (0..=32usize).filter(|n| *n != 16 && !gcm_tag(*n)) {
             let mut d = sealed.clone();
             let mut t = vec![0u8; n];
             assert!(

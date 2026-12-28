@@ -667,13 +667,9 @@ fn key_validation_boundaries() {
     for bad in [0u64, 1, 2, 4, 65536] {
         assert!(ok(&Uint::from_u64(bad)).is_err(), "e = {bad}");
     }
-    // e = n - 2 (odd? n is odd so n - 2 is odd) is below n: accepted only if <= 256 bits: n is 1024
-    assert!(ok(&n.sub(&Uint::from_u64(2)).unwrap()).is_err());
-    // 256-bit odd exponent accepted, 257-bit refused
-    let e256 = Uint::one().shl(255).unwrap().add(&Uint::one()).unwrap();
-    let e257 = Uint::one().shl(256).unwrap().add(&Uint::one()).unwrap();
-    assert!(ok(&e256).is_ok());
-    assert_eq!(ok(&e257), Err(Error::TooLong("rsa public exponent")));
+    // `cryptokit` 0.2 caps no exponent and sets no modulus floor: `sigverify` holds peers' keys to both
+    // (`sigverify_holds_a_peers_rsa_key_to_the_modulus_floor_and_the_exponent_cap`).
+    assert!(ok(&n.sub(&Uint::from_u64(2)).unwrap()).is_ok());
     // exponent equal to the modulus is refused even when it is small: use a tiny-exponent check
     // through the private key path: d must be odd and below n
     assert!(RsaPrivateKey::from_be_bytes(&k.n, &k.e, &k.n).is_err());
@@ -681,12 +677,6 @@ fn key_validation_boundaries() {
     assert!(RsaPrivateKey::from_be_bytes(&k.n, &k.e, &d_even.to_be_bytes()).is_err());
     let d_n_minus = n.sub(&Uint::from_u64(2)).unwrap();
     assert!(RsaPrivateKey::from_be_bytes(&k.n, &k.e, &d_n_minus.to_be_bytes()).is_ok());
-    // modulus: 1023 bits refused, exactly 1024 bits accepted, even refused
-    let m1023 = Uint::one().shl(1022).unwrap().add(&Uint::one()).unwrap();
-    assert_eq!(
-        RsaPublicKey::new(m1023, Uint::from_u64(3)),
-        Err(Error::Unsupported("rsa modulus under 1024 bits"))
-    );
     let m1024 = Uint::one().shl(1023).unwrap().add(&Uint::one()).unwrap();
     assert!(RsaPublicKey::new(m1024.clone(), Uint::from_u64(3)).is_ok());
     let even = m1024.add(&Uint::one()).unwrap();
@@ -714,6 +704,36 @@ fn key_validation_boundaries() {
     let m1025 = Uint::one().shl(1024).unwrap().add(&Uint::one()).unwrap();
     let key = RsaPublicKey::new(m1025, Uint::from_u64(3)).unwrap();
     assert_eq!((key.modulus_bits(), key.modulus_len()), (1025, 129));
+}
+
+#[test]
+fn sigverify_holds_a_peers_rsa_key_to_the_modulus_floor_and_the_exponent_cap() {
+    use tlskit::auth::{ProtocolVersion, SignatureScheme};
+    use tlskit::sigverify::{self, PublicKeyMaterial};
+    let verify = |n: &Uint, e: &Uint| {
+        let (n, e) = (n.to_be_bytes(), e.to_be_bytes());
+        let key = PublicKeyMaterial::Rsa {
+            modulus: &n,
+            exponent: &e,
+        };
+        sigverify::verify(
+            SignatureScheme::RSA_PSS_RSAE_SHA256,
+            &key,
+            b"content",
+            &[1; 128],
+            ProtocolVersion::Tls13,
+        )
+    };
+    // A key that is refused is `bad_certificate`; one that is admitted fails on the signature instead.
+    let bad_key = Err(tlskit::Error::Alert(tlskit::Alert::BadCertificate));
+    let m1023 = Uint::one().shl(1022).unwrap().add(&Uint::one()).unwrap();
+    let m1024 = Uint::one().shl(1023).unwrap().add(&Uint::one()).unwrap();
+    let e256 = Uint::one().shl(255).unwrap().add(&Uint::one()).unwrap();
+    let e257 = Uint::one().shl(256).unwrap().add(&Uint::one()).unwrap();
+    assert_eq!(verify(&m1023, &Uint::from_u64(65537)), bad_key);
+    assert_ne!(verify(&m1024, &Uint::from_u64(65537)), bad_key);
+    assert_ne!(verify(&m1024, &e256), bad_key);
+    assert_eq!(verify(&m1024, &e257), bad_key);
 }
 
 #[test]

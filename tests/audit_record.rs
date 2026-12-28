@@ -128,8 +128,11 @@ fn cbc_receiver(p: Tls12Protection, kb: &[u8]) -> Tls12Receiver {
 #[test]
 fn every_suite_maps_to_its_own_protection_and_code_point() {
     use MacAlg::{Sha1, Sha256, Sha384};
-    use Tls12Protection::{AesCbcHmac, AesGcm128, AesGcm256, ChaCha20Poly1305};
-    let table: [(Tls12Suite, u16, Tls12Protection); 14] = [
+    use Tls12Protection::{
+        Aes128Ccm, Aes128Ccm8, Aes256Ccm, Aes256Ccm8, AesCbcHmac, AesGcm128, AesGcm256,
+        ChaCha20Poly1305,
+    };
+    let table: [(Tls12Suite, u16, Tls12Protection); 18] = [
         (Tls12Suite::EcdheEcdsaAes128GcmSha256, 0xC02B, AesGcm128),
         (Tls12Suite::EcdheEcdsaAes256GcmSha384, 0xC02C, AesGcm256),
         (Tls12Suite::EcdheRsaAes128GcmSha256, 0xC02F, AesGcm128),
@@ -208,6 +211,10 @@ fn every_suite_maps_to_its_own_protection_and_code_point() {
                 mac: Sha384,
             },
         ),
+        (Tls12Suite::EcdheEcdsaAes128Ccm, 0xC0AC, Aes128Ccm),
+        (Tls12Suite::EcdheEcdsaAes256Ccm, 0xC0AD, Aes256Ccm),
+        (Tls12Suite::EcdheEcdsaAes128Ccm8, 0xC0AE, Aes128Ccm8),
+        (Tls12Suite::EcdheEcdsaAes256Ccm8, 0xC0AF, Aes256Ccm8),
     ];
     assert_eq!(Tls12Suite::ALL.len(), table.len());
     for (i, (suite, code, prot)) in table.iter().enumerate() {

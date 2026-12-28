@@ -371,7 +371,10 @@ impl<S: Signer> Server<S> {
     /// zero timers).
     pub fn new(config: Config, rng: Box<dyn Random + Send>, signer: S) -> Result<Self> {
         if config.cipher_suites.is_empty()
-            || config.cipher_suites.iter().any(|s| s.hash().is_none())
+            || config
+                .cipher_suites
+                .iter()
+                .any(|s| s.hash().is_none() || *s == CipherSuite::AES_128_CCM_8_SHA256)
             || config.groups.is_empty()
             || config
                 .groups
@@ -1370,6 +1373,9 @@ impl<S: Signer> Server<S> {
             let eph = match draw_group_secret(self.rng.as_mut(), choice.group)? {
                 GroupSecret::X25519(ref s) => {
                     Ephemeral::X25519(crate::x25519::SecretKey::from_random_octets(*s))
+                }
+                GroupSecret::X448(ref s) => {
+                    Ephemeral::X448(crate::x448::SecretKey::from_random_octets(*s))
                 }
                 GroupSecret::P256(ref s) => {
                     Ephemeral::P256(crate::p256::SecretKey::from_random_octets(s)?)

@@ -249,9 +249,9 @@ fn a_group_without_its_secret_is_refused_at_construction() {
             "{g:#06x}"
         );
     }
-    // x448 stays unsupported.
+    // A group this crate cannot make a share for (brainpoolP256r1tls13).
     assert!(matches!(
-        Client13::new(cfg(0x001e), client_inputs(1), auth()),
+        Client13::new(cfg(0x001f), client_inputs(1), auth()),
         Err(Error::Unsupported(_))
     ));
 }
@@ -589,10 +589,10 @@ fn the_constant_time_evidence_for_the_new_groups_is_in_the_tree() {
         assert!(ecdsa.contains(&format!("fn {name}")), "{name}");
     }
     assert!(
-        ecdsa.contains("ecdsa_curve!(p521, p521, 9, 66, 521, 0x01);"),
+        ecdsa.contains("ecdsa_curve!(p521, p521, 9, 66, 521, 0x01, "),
         "P-521 is instantiated with the shared tests"
     );
-    assert!(prim("src/p521.rs").contains("nist_curve_api!(9, 66, 133, \"P-521\", 0x01)"));
+    assert!(prim("src/p521.rs").contains("nist_curve_api!(9, 66, 133, \"P-521\", 0x01"));
     let ffdhe = prim("src/ffdhe.rs");
     assert!(ffdhe.contains(
         "fn secret_exponentiation_performs_the_same_operations_for_every_exponent_and_peer"

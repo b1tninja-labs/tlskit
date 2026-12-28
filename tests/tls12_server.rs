@@ -2120,7 +2120,7 @@ fn config_is_validated() {
     cfg.groups = vec![];
     assert!(ServerHandshake::new(cfg, random(1)).is_err());
     let mut cfg = both_creds();
-    cfg.groups = vec![NamedGroup(30)];
+    cfg.groups = vec![NamedGroup(31)];
     assert!(ServerHandshake::new(cfg, random(1)).is_err());
     let mut cfg = both_creds();
     cfg.groups = vec![NamedGroup(0x0100)];

@@ -176,6 +176,16 @@ pub enum PublicKey<'a> {
         /// The encoded public key, of the set's length.
         key: &'a [u8],
     },
+    /// An Ed25519 public key (RFC 8410 section 4: the RFC 8032 encoding, parameters absent).
+    Ed25519 {
+        /// The 32 octets.
+        key: &'a [u8],
+    },
+    /// An Ed448 public key (as for [`PublicKey::Ed25519`]).
+    Ed448 {
+        /// The 57 octets.
+        key: &'a [u8],
+    },
 }
 
 impl<'a> PublicKey<'a> {
@@ -189,6 +199,8 @@ impl<'a> PublicKey<'a> {
             } => PublicKeyMaterial::Rsa { modulus, exponent },
             Self::Ec { point, .. } => PublicKeyMaterial::Ec(point),
             Self::MlDsa { key, .. } => PublicKeyMaterial::MlDsa(key),
+            Self::Ed25519 { key } => PublicKeyMaterial::Ed25519(key),
+            Self::Ed448 { key } => PublicKeyMaterial::Ed448(key),
         }
     }
 
@@ -210,6 +222,9 @@ impl<'a> PublicKey<'a> {
             Self::RsaPss { hash: None, .. } => matches!(scheme.0, 0x0809..=0x080b),
             Self::RsaPss { hash: Some(h), .. } => scheme == h.scheme(),
             Self::Ec { .. } => matches!(scheme.0, 0x0403 | 0x0503 | 0x0603 | 0x0203),
+            // RFC 8422 section 5.9: an Ed25519 key MUST use `ed25519`, an Ed448 key `ed448`.
+            Self::Ed25519 { .. } => scheme == sigverify::ED25519,
+            Self::Ed448 { .. } => scheme == sigverify::ED448,
             // `draft-ietf-tls-mldsa` section 3.2: the certificate's AlgorithmIdentifier is the scheme's.
             Self::MlDsa { set, .. } => {
                 scheme
@@ -247,6 +262,8 @@ impl<'a> PublicKey<'a> {
                 curve: Curve::P521, ..
             } => "EC P-521".to_owned(),
             Self::MlDsa { set, .. } => set.name().to_owned(),
+            Self::Ed25519 { .. } => "Ed25519".to_owned(),
+            Self::Ed448 { .. } => "Ed448".to_owned(),
         }
     }
 }
@@ -315,7 +332,7 @@ fn pss_public_key<'a>(spki: &SubjectPublicKeyInfo<'a>) -> Result<PublicKey<'a>> 
 /// [`pss_restriction`]). An EC key needs `id-ecPublicKey` with a `namedCurve` of `secp256r1`, `secp384r1` or
 /// `secp521r1` (RFC 5480 §2.1.1) and an uncompressed point (RFC 5480 §2.2);
 /// an ML-DSA key needs one of the three `id-ml-dsa-*` identifiers with absent parameters and a key of its length
-/// (RFC 9881 sections 2 and 4);
+/// (RFC 9881 sections 2 and 4); an Ed25519 or Ed448 key needs absent parameters and 32 or 57 octets (RFC 8410);
 /// compressed points are refused as unsupported because [`PublicKeyMaterial::Ec`] takes the uncompressed form,
 /// and the point must have the curve's length and lie on the curve (tlskit's own `p256`, `p384` and `p521`).
 ///
@@ -361,6 +378,16 @@ pub fn public_key<'a>(spki: &SubjectPublicKeyInfo<'a>) -> Result<PublicKey<'a>> 
             Ok(PublicKey::Ec {
                 curve,
                 point: k.point,
+            })
+        }
+        KeyKind::Ed25519 | KeyKind::Ed448 => {
+            // RFC 8410 sections 3 and 4: parameters absent, the key bits are the RFC 8032 encoding.
+            let k = spki
+                .raw_public_key()
+                .map_err(|_| Error::Invalid("EdDSA public key"))?;
+            Ok(match spki.kind() {
+                KeyKind::Ed25519 => PublicKey::Ed25519 { key: k.key },
+                _ => PublicKey::Ed448 { key: k.key },
             })
         }
         _ => match PqAlgorithm::from_oid(&spki.algorithm.oid) {

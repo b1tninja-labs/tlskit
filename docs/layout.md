@@ -40,8 +40,8 @@ Every `pub mod` of `src/lib.rs` is in the table (`tests/docs_sync.rs` fails when
 | Layer | Modules |
 |---|---|
 | Hashes and MACs | `hash`, `sha1`, `sha2`, `sha3` (FIPS 202: SHA3-224 to SHA3-512, SHAKE128, SHAKE256), `hmac`, `hkdf`, `prf`, `md5` (TLS 1.0 and 1.1 only, RFC 1321) |
-| Symmetric ciphers | `aes`, `cbc`, `gcm`, `chacha`, `aead` |
-| Public key | `bignum`, `rsa` (verify; PKCS#1 v1.5 encryption and decryption only for the flagged RSA key exchange), `x25519`, `ffdhe` (the RFC 7919 groups), `mlkem` (FIPS 203: ML-KEM-512, ML-KEM-768, ML-KEM-1024), `p256`, `p384`, `p521`, `ecdsa`, `mldsa` (FIPS 204: ML-DSA-44, `sigverify` (signature check for an Authenticator), `lms` (RFC 8554 LM-OTS, LMS and HSS hash-based signatures), `xmss` (RFC 8391 XMSS and XMSS^MT) |
+| Symmetric ciphers | `aes`, `cbc`, `gcm`, `ccm`, `chacha`, `aead` |
+| Public key | `bignum`, `rsa` (verify; PKCS#1 v1.5 encryption and decryption only for the flagged RSA key exchange), `x25519`, `x448`, `ed25519` and `ed448` (RFC 8032), `ffdhe` (the RFC 7919 groups), `mlkem` (FIPS 203: ML-KEM-512, ML-KEM-768, ML-KEM-1024), `p256`, `p384`, `p521`, `ecdsa`, `mldsa` (FIPS 204: ML-DSA-44, `sigverify` (signature check for an Authenticator), `lms` (RFC 8554 LM-OTS, LMS and HSS hash-based signatures), `xmss` (RFC 8391 XMSS and XMSS^MT) |
 | Certificate keys and pins (feature `pki`) | `spki` (certificate to `sigverify` material, SHA-256 fingerprints and pins), `pin` (`SpkiPinAuthenticator`); with the private `base64` |
 | Support | `ct`, `error`, `wire` |
 | Record layer | `record` (TLS 1.2, TLS 1.3, DTLS 1.2) |

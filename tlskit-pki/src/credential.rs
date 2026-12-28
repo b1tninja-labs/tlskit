@@ -13,6 +13,7 @@
 //! the names, the dates or the usage of the leaf.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::error::{Error, Result};
 use crate::key::{self, PrivateKey};
@@ -22,6 +23,7 @@ use tlskit::auth::SignatureScheme;
 use tlskit::mldsa::{MlDsaKey, ParameterSet};
 use tlskit::rsa::RsaPublicKey;
 use tlskit::signer::{EcdsaSigner, MlDsaSigner, RsaPkcs1Signer, RsaPssSigner};
+use tlskit::sigverify;
 use tlskit::spki::Curve;
 use tlskit::tls::{self, Random};
 use tlskit::tls12_server::{self, Signer as Signer12, SignerKind};
@@ -66,6 +68,8 @@ impl PrivateKey {
             (Self::MlDsa(k), PublicKey::MlDsa { set, key }) => {
                 set == k.parameter_set() && k.public_key().as_bytes() == key
             }
+            (Self::Ed25519(k), PublicKey::Ed25519 { key }) => k.public_key()[..] == *key,
+            (Self::Ed448(k), PublicKey::Ed448 { key }) => k.public_key()[..] == *key,
             _ => false,
         };
         if same {
@@ -100,6 +104,7 @@ impl PrivateKey {
             Self::P384(k) => Inner::Ec(EcdsaSigner::p384(k)),
             Self::P521(k) => Inner::Ec(EcdsaSigner::p521(k)),
             Self::MlDsa(k) => Inner::MlDsa(MlDsaSigner::new(*k, rng)),
+            k @ (Self::Ed25519(_) | Self::Ed448(_)) => Inner::Ed(Arc::new(k)),
         }))
     }
 }
@@ -126,6 +131,8 @@ fn duplicate(key: &PrivateKey) -> Result<PrivateKey> {
             MlDsaKey::from_private_key_bytes(k.parameter_set(), k.private_key_bytes())
                 .map_err(rejected)?,
         )),
+        // An EdDSA key cannot be copied; `Credential::signer` shares it instead.
+        PrivateKey::Ed25519(_) | PrivateKey::Ed448(_) => return Err(Error::KeyRejected),
     })
 }
 
@@ -137,9 +144,11 @@ fn duplicate(key: &PrivateKey) -> Result<PrivateKey> {
 /// | `rsaEncryption` | `rsa_pss_rsae_sha256` | `rsa_pkcs1_sha256`, `_sha384`, `_sha512`, `rsa_pss_rsae_sha256`, `_sha384`, `_sha512` |
 /// | `id-RSASSA-PSS` | the first of the next column | `rsa_pss_pss_*`, only the pinned hash if there is one |
 /// | P-256, P-384, P-521 | the curve's ECDSA scheme | the same |
+/// | Ed25519, Ed448 | `ed25519`, `ed448` | the same |
 /// | ML-DSA | the set's scheme | none: the engine finds no common scheme ([`AnySigner::supports_tls12`]) |
 pub struct AnySigner(Inner);
 
+#[allow(clippy::large_enum_variant)] // one per connection
 enum Inner {
     Rsa {
         pss: RsaPssSigner,
@@ -148,6 +157,24 @@ enum Inner {
     RsaPss(RsaPssSigner),
     Ec(EcdsaSigner),
     MlDsa(MlDsaSigner),
+    /// An Ed25519 or Ed448 key, shared between the signers of one credential: the core cannot copy one.
+    Ed(Arc<PrivateKey>),
+}
+
+/// The one scheme of an `Inner::Ed` key.
+const fn eddsa_schemes(key: &PrivateKey) -> &'static [SignatureScheme] {
+    match key {
+        PrivateKey::Ed448(_) => &[sigverify::ED448],
+        _ => &[sigverify::ED25519],
+    }
+}
+
+fn eddsa_sign(key: &PrivateKey, content: &[u8]) -> tlskit::Result<Vec<u8>> {
+    match key {
+        PrivateKey::Ed25519(k) => Ok(k.sign(content).to_vec()),
+        PrivateKey::Ed448(k) => Ok(k.sign(content).to_vec()),
+        _ => Err(tlskit::Error::Unsupported("not an EdDSA key")),
+    }
 }
 
 /// What an `rsaEncryption` key offers TLS 1.2: PKCS#1 v1.5 first, RSASSA-PSS for a peer that lists nothing else.
@@ -180,6 +207,7 @@ impl Signer13 for AnySigner {
             Inner::Rsa { pss, .. } | Inner::RsaPss(pss) => Signer13::scheme(pss),
             Inner::Ec(s) => Signer13::scheme(s),
             Inner::MlDsa(s) => Signer13::scheme(s),
+            Inner::Ed(k) => eddsa_schemes(k)[0],
         }
     }
 
@@ -188,6 +216,7 @@ impl Signer13 for AnySigner {
             Inner::Rsa { pss, .. } | Inner::RsaPss(pss) => Signer13::sign(pss, content),
             Inner::Ec(s) => Signer13::sign(s, content),
             Inner::MlDsa(s) => Signer13::sign(s, content),
+            Inner::Ed(k) => eddsa_sign(k, content),
         }
     }
 }
@@ -197,7 +226,7 @@ impl Signer12 for AnySigner {
         match &self.0 {
             Inner::Rsa { .. } | Inner::RsaPss(_) => SignerKind::Rsa,
             // ML-DSA has no TLS 1.2 kind; no scheme of its list is usable there, so this is never acted on.
-            Inner::Ec(_) | Inner::MlDsa(_) => SignerKind::Ecdsa,
+            Inner::Ec(_) | Inner::Ed(_) | Inner::MlDsa(_) => SignerKind::Ecdsa,
         }
     }
 
@@ -206,6 +235,7 @@ impl Signer12 for AnySigner {
             Inner::Rsa { .. } => &RSA_TLS12,
             Inner::RsaPss(s) => Signer12::schemes(s),
             Inner::Ec(s) => Signer12::schemes(s),
+            Inner::Ed(k) => eddsa_schemes(k),
             Inner::MlDsa(s) => tlskit::auth::ClientSigner::schemes(s),
         }
     }
@@ -221,6 +251,10 @@ impl Signer12 for AnySigner {
             }
             Inner::RsaPss(s) => Signer12::sign(s, scheme, content),
             Inner::Ec(s) => Signer12::sign(s, scheme, content),
+            Inner::Ed(k) if eddsa_schemes(k).contains(&scheme) => eddsa_sign(k, content),
+            Inner::Ed(_) => Err(tlskit::Error::Unsupported(
+                "signature scheme for this signer",
+            )),
             Inner::MlDsa(s) => tlskit::auth::ClientSigner::sign(s, scheme, content),
         }
     }
@@ -230,7 +264,7 @@ impl Signer12 for AnySigner {
 /// belong together. `Debug` shows no key.
 pub struct Credential {
     chain: Vec<Vec<u8>>,
-    key: PrivateKey,
+    key: Arc<PrivateKey>,
 }
 
 impl core::fmt::Debug for Credential {
@@ -261,7 +295,10 @@ impl Credential {
                 *hash = hash.or(pinned);
             }
         }
-        Ok(Self { chain, key })
+        Ok(Self {
+            chain,
+            key: Arc::new(key),
+        })
     }
 
     /// From PEM texts: every `CERTIFICATE` block of `chain_pem` in order, leaf first, and the first private key of
@@ -304,14 +341,14 @@ impl Credential {
 
     /// The private key.
     #[must_use]
-    pub const fn key(&self) -> &PrivateKey {
+    pub fn key(&self) -> &PrivateKey {
         &self.key
     }
 
     /// The parameter set of an ML-DSA key, which serves TLS 1.3 only; `None` for every other kind.
     #[must_use]
     pub fn mldsa_set(&self) -> Option<ParameterSet> {
-        match &self.key {
+        match &*self.key {
             PrivateKey::MlDsa(k) => Some(k.parameter_set()),
             _ => None,
         }
@@ -323,7 +360,12 @@ impl Credential {
     ///
     /// [`Error::KeyRejected`] if the core refuses the key it produced (never for a loaded key).
     pub fn signer(&self, rng: Box<dyn Random + Send>) -> Result<AnySigner> {
-        duplicate(&self.key)?.into_signer(rng)
+        match &*self.key {
+            PrivateKey::Ed25519(_) | PrivateKey::Ed448(_) => {
+                Ok(AnySigner(Inner::Ed(Arc::clone(&self.key))))
+            }
+            key => duplicate(key)?.into_signer(rng),
+        }
     }
 
     /// A server for one connection from this chain and key alone: TLS 1.3, and TLS 1.2 unless the key is ML-DSA,

@@ -8,6 +8,7 @@ use alloc::boxed::Box;
 
 use crate::aead::Aead;
 use crate::aes::Aes;
+use crate::ccm::AesCcm;
 use crate::chacha::{ChaCha20Poly1305, chacha20_block};
 use crate::ct;
 use crate::error::{Error, Result};
@@ -25,11 +26,25 @@ const AES_GCM_RECORD_LIMIT: u64 = 23_726_566;
 /// 2^36 for AES-128-GCM, AES-256-GCM and ChaCha20-Poly1305.
 pub(crate) const FORGERY_LIMIT: u64 = 1 << 36;
 
+/// RFC 9147 section 4.5.3 paragraph 5: 2^23.5 (rounded down) for AES-128-CCM.
+const CCM_FORGERY_LIMIT: u64 = 11_863_283;
+/// RFC 9147 section 4.5.3 paragraph 2: 2^23 records protected under one AES-128-CCM key.
+const AES_CCM_RECORD_LIMIT: u64 = 1 << 23;
+
+/// The number of records that may fail authentication under one key of `suite`.
+pub(crate) const fn forgery_limit(suite: Tls13Suite) -> u64 {
+    match suite {
+        Tls13Suite::Aes128CcmSha256 => CCM_FORGERY_LIMIT,
+        _ => FORGERY_LIMIT,
+    }
+}
+
 /// The number of records the sending half may protect under one key (RFC 9846 section 5.5; RFC 9147 section 4.5.3
 /// paragraph 1 applies it to DTLS). For ChaCha20-Poly1305 the sequence number would wrap first.
 pub(crate) const fn send_limit(suite: Tls13Suite) -> u64 {
     match suite {
         Tls13Suite::Aes128GcmSha256 | Tls13Suite::Aes256GcmSha384 => AES_GCM_RECORD_LIMIT,
+        Tls13Suite::Aes128CcmSha256 => AES_CCM_RECORD_LIMIT,
         _ => u64::MAX,
     }
 }
@@ -53,6 +68,7 @@ enum AeadKey {
     Gcm128(Aes128Gcm),
     Gcm256(Aes256Gcm),
     ChaCha(ChaCha20Poly1305),
+    Ccm(AesCcm),
 }
 
 /// The record number encryption key: AES for the AES-GCM suites, the raw `ChaCha20` key for ChaCha20-Poly1305.
@@ -109,6 +125,10 @@ impl Protection {
         if traffic_secret.len() != suite.hash_len() {
             return Err(Error::Invalid("traffic secret length"));
         }
+        // RFC 9147 section 4.5.3 paragraph 6: MUST NOT be used in DTLS without further safeguards against forgery.
+        if matches!(suite, Tls13Suite::Aes128Ccm8Sha256) {
+            return Err(Error::Unsupported("TLS_AES_128_CCM_8_SHA256 over DTLS"));
+        }
         let mut key = [0u8; 32];
         let mut sn = [0u8; 32];
         let mut iv = [0u8; 12];
@@ -120,6 +140,7 @@ impl Protection {
             let aead = match suite {
                 Tls13Suite::Aes128GcmSha256 => Aes128Gcm::new(&key[..n]).map(AeadKey::Gcm128),
                 Tls13Suite::Aes256GcmSha384 => Aes256Gcm::new(&key[..n]).map(AeadKey::Gcm256),
+                Tls13Suite::Aes128CcmSha256 => AesCcm::new(&key[..n]).map(AeadKey::Ccm),
                 _ => ChaCha20Poly1305::new(&key[..n]).map(AeadKey::ChaCha),
             }?;
             let snk = match suite {
@@ -150,6 +171,7 @@ impl Protection {
             AeadKey::Gcm128(a) => a,
             AeadKey::Gcm256(a) => a,
             AeadKey::ChaCha(a) => a,
+            AeadKey::Ccm(a) => a,
         }
     }
 

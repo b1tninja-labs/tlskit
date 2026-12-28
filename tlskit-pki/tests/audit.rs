@@ -102,15 +102,15 @@ fn an_rsa_modulus_with_no_octets_has_no_bits() {
 
 #[test]
 fn a_private_key_of_another_algorithm_is_unsupported_not_rejected() {
-    // PKCS #8 of an Ed25519 key: version 0, id-Ed25519 (no parameters), a 32-octet CurvePrivateKey.
+    // PKCS #8 of an X25519 key: version 0, id-X25519 (no parameters), a 32-octet CurvePrivateKey.
     let mut der = vec![
-        0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04,
+        0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x6e, 0x04, 0x22, 0x04,
         0x20,
     ];
     der.extend([7u8; 32]);
     assert_eq!(
         key::from_pkcs8_der(&der).unwrap_err(),
-        Error::Unsupported("private key kind this adapter does not know")
+        Error::Unsupported("X25519 and X448 keys are not signature keys")
     );
     // An algorithm pemkit has no name for (1.2.3.4): the other arm, with its own words.
     let other = [

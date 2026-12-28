@@ -626,6 +626,9 @@ impl ServerInputs {
                 GroupSecret::X25519(ref k) => inputs.x25519_secret = Some(*k),
                 GroupSecret::P256(ref k) => inputs.p256_secret = Some(*k),
                 GroupSecret::P384(ref k) => inputs.p384_secret = Some(*k),
+                GroupSecret::X448(_) => {
+                    return Err(Error::Invalid("x448 takes ExtraSecrets::from_random"));
+                }
                 GroupSecret::P521(_) | GroupSecret::Ffdhe(..) | GroupSecret::Kem(..) => {
                     return Err(Error::Invalid(
                         "secp521r1 and the finite-field groups take ExtraSecrets::from_random",
@@ -873,7 +876,7 @@ fn alert_of(e: Error) -> Alert {
 const fn valid_in_certificate_verify(scheme: u16) -> bool {
     matches!(
         scheme,
-        0x0403 | 0x0503 | 0x0603 | 0x0804..=0x080b | 0x0904..=0x0906
+        0x0403 | 0x0503 | 0x0603 | 0x0807 | 0x0808 | 0x0804..=0x0806 | 0x0809..=0x080b | 0x0904..=0x0906
     )
 }
 
@@ -2213,9 +2216,9 @@ impl<S: Signer> ServerHandshake<S> {
                 NamedGroup::X25519 => inputs.x25519_secret.is_some(),
                 NamedGroup::SECP256R1 => inputs.p256_secret.is_some(),
                 NamedGroup::SECP384R1 => inputs.p384_secret.is_some(),
-                NamedGroup(0x0019 | 0x0100..=0x0104 | 0x0200..=0x0202 | 0x11EB..=0x11ED) => {
-                    extra.has(g.0)
-                }
+                NamedGroup(
+                    0x0019 | 0x001E | 0x0100..=0x0104 | 0x0200..=0x0202 | 0x11EB..=0x11ED,
+                ) => extra.has(g.0),
                 _ => return Err(Error::Unsupported("group")),
             };
             if !have {

@@ -59,7 +59,7 @@ pub fn spec() -> Spec {
             Flag {
                 name: "key",
                 value: Some("PEM"),
-                help: "private key of the leaf (PKCS#8, PKCS#1 or SEC1 PEM, unencrypted; RSA, RSASSA-PSS, P-256, P-384, P-521 or ML-DSA, which serves TLS 1.3 only) - required",
+                help: "private key of the leaf (PKCS#8, PKCS#1 or SEC1 PEM, unencrypted; RSA, RSASSA-PSS, P-256, P-384, P-521, Ed25519, Ed448, or ML-DSA, which serves TLS 1.3 only) - required",
             },
             Flag {
                 name: "ocsp-file",
@@ -94,7 +94,7 @@ pub fn spec() -> Spec {
             Flag {
                 name: "groups",
                 value: Some("a,b"),
-                help: "key exchange groups accepted: x25519, secp256r1, secp384r1, secp521r1, ffdhe2048..ffdhe8192, mlkem512, mlkem768, mlkem1024, x25519mlkem768, secp256r1mlkem768, secp384r1mlkem1024 (the ffdhe and ML-KEM groups are TLS 1.3 only and in no default); default: x25519, secp256r1, secp384r1",
+                help: "key exchange groups accepted: x25519, x448, secp256r1, secp384r1, secp521r1, ffdhe2048..ffdhe8192, mlkem512, mlkem768, mlkem1024, x25519mlkem768, secp256r1mlkem768, secp384r1mlkem1024 (the ffdhe and ML-KEM groups are TLS 1.3 only and in no default); default: x25519, secp256r1, secp384r1",
             },
             Flag {
                 name: "request-client-cert",
@@ -347,7 +347,12 @@ fn build13(s: &Setup, rng: FailClosedRandom) -> Result<(Server13<AnySigner>, See
         .groups
         .iter()
         .map(|g| g.0)
-        .filter(|g| matches!(g, 0x0019 | 0x0100..=0x0104 | 0x0200..=0x0202 | 0x11eb..=0x11ed))
+        .filter(|g| {
+            matches!(
+                g,
+                0x0019 | 0x001e | 0x0100..=0x0104 | 0x0200..=0x0202 | 0x11eb..=0x11ed
+            )
+        })
         .collect();
     let plain: Vec<Group13> = cfg
         .groups

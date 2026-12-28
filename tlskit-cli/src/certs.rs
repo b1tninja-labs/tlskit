@@ -309,7 +309,7 @@ pub fn client_credential(
     key_text: &str,
 ) -> Result<tlskit::auth::ClientCredential, String> {
     use tlskit::auth::ClientSigner;
-    use tlskit::signer::{EcdsaSigner, RsaPkcs1Signer, RsaPssSigner};
+    use tlskit::signer::{EcdsaSigner, EdDsaSigner, RsaPkcs1Signer, RsaPssSigner};
     let signer: Box<dyn ClientSigner + Send> = match load_private_key(key_text)? {
         key::PrivateKey::Rsa(k) => Box::new(RsaClientSigner {
             pss: RsaPssSigner::new(k.clone(), tlskit_io::random::boxed()),
@@ -327,6 +327,8 @@ pub fn client_credential(
         key::PrivateKey::P256(k) => Box::new(EcdsaSigner::p256(k)),
         key::PrivateKey::P384(k) => Box::new(EcdsaSigner::p384(k)),
         key::PrivateKey::P521(k) => Box::new(EcdsaSigner::p521(k)),
+        key::PrivateKey::Ed25519(k) => Box::new(EdDsaSigner::ed25519(k)),
+        key::PrivateKey::Ed448(k) => Box::new(EdDsaSigner::ed448(k)),
         key::PrivateKey::MlDsa(k) => Box::new(tlskit::signer::MlDsaSigner::new(
             *k,
             tlskit_io::random::boxed(),

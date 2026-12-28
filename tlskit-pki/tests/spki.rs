@@ -241,7 +241,7 @@ fn refusals() {
         Err(Error::Invalid("rsaEncryption parameters must be NULL"))
     );
     assert!(matches!(
-        spki::public_key_of_certificate(&spki_of(&[0x2b, 0x65, 0x70], None, &[0u8; 32])),
+        spki::public_key_of_certificate(&spki_of(&[0x2b, 0x65, 0x6e], None, &[0u8; 32])),
         Err(Error::Unsupported(_))
     ));
     // RSAPublicKey: negative modulus, zero exponent, a third integer, a wrong tag, a SET instead of a SEQUENCE.

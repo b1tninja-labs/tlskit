@@ -294,7 +294,7 @@ fn exit_codes() {
         ],
         &["connect", "localhost:1", "--ems", "maybe"],
         &["connect", "localhost:1", "--suites", "NOPE"],
-        &["connect", "localhost:1", "--groups", "x448"],
+        &["connect", "localhost:1", "--groups", "curveSM2"],
         &["connect", "localhost:1", "--timeout", "0"],
         &["connect", "localhost:1", "--send", "a", "--send-file", "b"],
         &["dtls"],

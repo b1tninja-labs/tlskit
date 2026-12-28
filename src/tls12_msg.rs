@@ -141,15 +141,44 @@ pub enum Bulk {
     Aes128CbcSha256,
     /// AES-256-CBC with HMAC-SHA-384.
     Aes256CbcSha384,
+    /// `AEAD_AES_128_CCM` (RFC 6655 section 3, RFC 7251).
+    Aes128Ccm,
+    /// `AEAD_AES_256_CCM`.
+    Aes256Ccm,
+    /// `AEAD_AES_128_CCM_8`, an 8-octet tag.
+    Aes128Ccm8,
+    /// `AEAD_AES_256_CCM_8`.
+    Aes256Ccm8,
 }
 
 impl Bulk {
+    /// Whether this is an AEAD protection (no MAC key; usable over DTLS 1.2).
+    #[must_use]
+    pub const fn is_aead(self) -> bool {
+        matches!(
+            self,
+            Self::Aes128Gcm
+                | Self::Aes256Gcm
+                | Self::ChaCha20Poly1305
+                | Self::Aes128Ccm
+                | Self::Aes256Ccm
+                | Self::Aes128Ccm8
+                | Self::Aes256Ccm8
+        )
+    }
+
     /// `enc_key_length` in octets.
     #[must_use]
     pub const fn key_len(self) -> usize {
         match self {
-            Self::Aes128Gcm | Self::Aes128CbcSha1 | Self::Aes128CbcSha256 => 16,
+            Self::Aes128Gcm
+            | Self::Aes128CbcSha1
+            | Self::Aes128CbcSha256
+            | Self::Aes128Ccm
+            | Self::Aes128Ccm8 => 16,
             Self::Aes256Gcm
+            | Self::Aes256Ccm
+            | Self::Aes256Ccm8
             | Self::ChaCha20Poly1305
             | Self::Aes256CbcSha1
             | Self::Aes256CbcSha384 => 32,
@@ -172,7 +201,12 @@ impl Bulk {
     #[must_use]
     pub const fn fixed_iv_len(self) -> usize {
         match self {
-            Self::Aes128Gcm | Self::Aes256Gcm => 4,
+            Self::Aes128Gcm
+            | Self::Aes256Gcm
+            | Self::Aes128Ccm
+            | Self::Aes256Ccm
+            | Self::Aes128Ccm8
+            | Self::Aes256Ccm8 => 4,
             Self::ChaCha20Poly1305 => 12,
             // TLS 1.2 CBC carries an explicit IV in every record: no fixed IV (RFC 5246 section 6.3).
             Self::Aes128CbcSha1
@@ -225,10 +259,21 @@ impl CipherSuite {
     /// `TLS_RSA_WITH_AES_256_GCM_SHA384`. Deprecated by RFC 10015 section 4.
     pub const RSA_AES_256_GCM_SHA384: Self = Self(0x009d);
 
+    /// `TLS_ECDHE_ECDSA_WITH_AES_128_CCM` (RFC 7251 section 2). Offered only when listed, as are the three below.
+    pub const ECDHE_ECDSA_AES_128_CCM: Self = Self(0xc0ac);
+    /// `TLS_ECDHE_ECDSA_WITH_AES_256_CCM`.
+    pub const ECDHE_ECDSA_AES_256_CCM: Self = Self(0xc0ad);
+    /// `TLS_ECDHE_ECDSA_WITH_AES_128_CCM_8`, an 8-octet tag.
+    pub const ECDHE_ECDSA_AES_128_CCM_8: Self = Self(0xc0ae);
+    /// `TLS_ECDHE_ECDSA_WITH_AES_256_CCM_8`.
+    pub const ECDHE_ECDSA_AES_256_CCM_8: Self = Self(0xc0af);
+
     /// The parts of this suite, or `None` for a code point this engine does not implement.
     #[must_use]
     pub const fn params(self) -> Option<SuiteParams> {
-        use Bulk::{Aes128Gcm, Aes256Gcm, ChaCha20Poly1305};
+        use Bulk::{
+            Aes128Ccm, Aes128Ccm8, Aes128Gcm, Aes256Ccm, Aes256Ccm8, Aes256Gcm, ChaCha20Poly1305,
+        };
         use KeyExchange::{EcdheEcdsa, EcdheRsa, Rsa};
         use PrfHash::{Sha256, Sha384};
         if let Some(p) = crate::tls12_cbc::cbc_params(self.0) {
@@ -243,6 +288,11 @@ impl CipherSuite {
             0xcca9 => (EcdheEcdsa, ChaCha20Poly1305, Sha256),
             0x009c => (Rsa, Aes128Gcm, Sha256),
             0x009d => (Rsa, Aes256Gcm, Sha384),
+            // RFC 7251 section 2: all four use the SHA-256 PRF, the AES-256 ones too.
+            0xc0ac => (EcdheEcdsa, Aes128Ccm, Sha256),
+            0xc0ad => (EcdheEcdsa, Aes256Ccm, Sha256),
+            0xc0ae => (EcdheEcdsa, Aes128Ccm8, Sha256),
+            0xc0af => (EcdheEcdsa, Aes256Ccm8, Sha256),
             _ => return None,
         };
         Some(SuiteParams { kx, bulk, prf })
@@ -262,6 +312,8 @@ impl NamedGroup {
     pub const SECP521R1: Self = Self(0x0019);
     /// `x25519` (29).
     pub const X25519: Self = Self(0x001d);
+    /// `x448` (30). Offered only when listed.
+    pub const X448: Self = Self(0x001e);
 }
 
 /// Wraps `body` in a handshake header.

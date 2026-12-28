@@ -7,7 +7,7 @@ fn public_api_names_the_crate() {
 
 /// The core crate's one dependency: the first-party primitives, from crates.io, asked for with every feature
 /// (`sha1` and `md5` are not on by default, and TLS 1.0 to 1.2 need both).
-const CRYPTOKIT: &str = r#"cryptokit = { version = "0.1.0", features = ["full"] }"#;
+const CRYPTOKIT: &str = r#"cryptokit = { version = "0.2.0", features = ["full"] }"#;
 
 /// The core crate's one optional dependency: the first-party X.509 reader, from the sibling checkout, with the version
 /// crates.io will ask for once packaged.

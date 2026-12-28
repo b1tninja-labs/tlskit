@@ -285,7 +285,7 @@ pub fn scheme(s: u16) -> String {
 pub fn scheme_from_name(n: &str) -> Option<u16> {
     [
         0x0401, 0x0501, 0x0601, 0x0403, 0x0503, 0x0603, 0x0804, 0x0805, 0x0806, 0x0809, 0x080a,
-        0x080b, 0x0904, 0x0905, 0x0906,
+        0x080b, 0x0807, 0x0808, 0x0904, 0x0905, 0x0906,
     ]
     .into_iter()
     .find(|s| scheme(*s) == n)
@@ -302,6 +302,13 @@ pub const SUITES: &[(u16, &str)] = &[
     (0xc030, "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384"),
     (0xcca8, "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256"),
     (0xcca9, "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256"),
+    // The CCM suites (RFC 9846 appendix B.4, RFC 7251): never offered unless named by `--suites`.
+    (0x1304, "TLS_AES_128_CCM_SHA256"),
+    (0x1305, "TLS_AES_128_CCM_8_SHA256"),
+    (0xc0ac, "TLS_ECDHE_ECDSA_WITH_AES_128_CCM"),
+    (0xc0ad, "TLS_ECDHE_ECDSA_WITH_AES_256_CCM"),
+    (0xc0ae, "TLS_ECDHE_ECDSA_WITH_AES_128_CCM_8"),
+    (0xc0af, "TLS_ECDHE_ECDSA_WITH_AES_256_CCM_8"),
     // The RSA key transport suites of TLS 1.0 and 1.1 (RFC 5246 appendix A.5 code points, as `tlskit::tls10` names them);
     // the facade lists them only behind the explicit RSA key transport flag, which this tool never sets.
     (0x002f, "TLS_RSA_WITH_AES_128_CBC_SHA"),

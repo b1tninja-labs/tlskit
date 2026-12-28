@@ -101,7 +101,7 @@ refused by the equation as well. Reviewed, not mutation-proven.
 
 P-521 was added later (`docs/notes/groups.md`).
 
-Not implemented: key generation with extra random bits (FIPS 186-5 A.2.1); compressed points; X448;
+Not implemented: key generation with extra random bits (FIPS 186-5 A.2.1); compressed points;
 SEC 1 / PKCS#8 private key encodings; SPKI parsing (belongs with the certificate code); low-s normalisation (not
 needed by TLS; RFC 6979 vectors are not normalised).
 

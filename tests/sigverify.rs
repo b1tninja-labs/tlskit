@@ -37,6 +37,7 @@ impl ecdsa::Hmac for GenHmac {
             HashAlg::Sha256 => run::<tlskit::sha2::Sha256>(key, parts),
             HashAlg::Sha384 => run::<tlskit::sha2::Sha384>(key, parts),
             HashAlg::Sha512 => run::<tlskit::sha2::Sha512>(key, parts),
+            _ => panic!("no test hashes with {:?}", self.0),
         }
     }
 }
@@ -465,13 +466,10 @@ fn version_legacy_and_unsupported_scheme_rules() {
         assert_eq!(verify(S(code), &key, CONTENT, &sig, V12), Err(ILLEGAL));
         verify_with_policy(S(code), &key, CONTENT, &sig, V12, LEGACY).unwrap();
     }
-    // recognised but not implemented (EdDSA), and never recognised
+    // An `EdDSA` scheme with a key of another kind, and code points never recognised.
     let key = pubkey(K::Ec256, 0);
     for code in [0x0807, 0x0808] {
-        assert!(matches!(
-            verify(S(code), &key, CONTENT, &[0; 64], V13),
-            Err(Error::Unsupported(_))
-        ));
+        assert_eq!(verify(S(code), &key, CONTENT, &[0; 64], V13), Err(ILLEGAL));
     }
     for code in [0x0101, 0x0301, 0x0303, 0x0000, 0x0402, 0xfe00, 0xffff] {
         assert_eq!(

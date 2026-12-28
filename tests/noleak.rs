@@ -1148,6 +1148,12 @@ const INVENTORY: &[(&str, &str, Class, &str)] = &[
     ),
     (
         "signer.rs",
+        "EdDsaSigner",
+        Class::Secret,
+        "an Ed25519 or Ed448 private key",
+    ),
+    (
+        "signer.rs",
         "MlDsaSigner",
         Class::Secret,
         "an ML-DSA private key and a random source",
@@ -3359,6 +3365,13 @@ const WIPES: &[(&str, &str, Wipe)] = &[
     ("dtls13_server.rs", "Cnsa2Config", Own),
     (
         "signer.rs",
+        "EdDsaSigner",
+        No(
+            "holds the caller's SecretKey, which wipes itself (cryptokit ed25519 and ed448 SecretKey)",
+        ),
+    ),
+    (
+        "signer.rs",
         "MlDsaSigner",
         No("holds the caller's MlDsaKey, which wipes itself (mldsa.rs MlDsaKey row)"),
     ),
@@ -3606,6 +3619,16 @@ const BORROWS: &str = "borrows; owns no secret";
 
 /// The wipe verdicts of the types [`scan_hidden`] finds.
 const HIDDEN: &[(&str, &str, Wipe)] = &[
+    (
+        "signer.rs",
+        "EdKey",
+        No("holds one cryptokit SecretKey, which wipes itself"),
+    ),
+    (
+        "tlskit-pki/src/credential.rs",
+        "Inner",
+        No("each variant is a core signer or the adapter's PrivateKey, whose keys wipe themselves"),
+    ),
     (
         "tlskit-io/src/engine.rs",
         "EarlyData",
@@ -4493,6 +4516,12 @@ fn signers(cov: &mut Coverage) {
     cov.hit("signer.rs", "RsaPssSigner");
     cov.hit("signer.rs", "RsaPkcs1Signer");
     cov.hit("signer.rs", "EcdsaSigner");
+    let ed_seed: [u8; 32] = arr(115);
+    let ed_marks: Marks = vec![("ed25519 seed", &ed_seed)];
+    let eddsa =
+        tlskit::signer::EdDsaSigner::ed25519(tlskit::ed25519::SecretKey::from_seed(ed_seed));
+    assert_debug_clean("EdDsaSigner", &eddsa, &ed_marks);
+    cov.hit("signer.rs", "EdDsaSigner");
     let seed: [u8; 32] = arr(113);
     let key = tlskit::mldsa::MlDsaKey::from_seed(tlskit::mldsa::ParameterSet::MlDsa87, &seed);
     let sk = key.private_key_bytes().to_vec();

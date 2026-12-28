@@ -178,10 +178,8 @@ fn the_group_list_is_exactly_what_the_engines_accept() {
     assert_eq!(of("X25519MLKEM768").class, "post-quantum");
     assert_eq!(of("MLKEM768").class, "post-quantum");
     assert_eq!(of("ffdhe2048").class, "opt-in");
-    assert!(
-        listed.iter().all(|i| i.name != "x448"),
-        "named by the library, not implemented"
-    );
+    assert_eq!(of("x448").class, "opt-in");
+    assert_eq!(of("x448").versions, ["TLS 1.3", "TLS 1.2"]);
 }
 
 #[test]
@@ -220,11 +218,11 @@ fn the_sigalg_list_is_exactly_what_the_verifier_admits() {
     assert_eq!(of("ecdsa_sha1").versions, ["TLS 1.1", "TLS 1.0"]);
     assert_eq!(of("ecdsa_sha1").class, "legacy");
     assert_eq!(of("rsa_md5_sha1").iana, Some(false));
-    assert!(
-        listed
-            .iter()
-            .all(|i| i.name != "rsa_pkcs1_sha1" && i.name != "ed25519")
-    );
+    assert!(listed.iter().all(|i| i.name != "rsa_pkcs1_sha1"));
+    // EdDSA verifies in both versions and is in no default list.
+    assert_eq!(of("ed25519").versions, ["TLS 1.3", "TLS 1.2"]);
+    assert_eq!(of("ed448").versions, ["TLS 1.3", "TLS 1.2"]);
+    assert!(!of("ed25519").default && !of("ed448").default);
     // The probe is not fooled by a scheme of another key type: each scheme has one kind of key.
     assert_eq!(
         facts::scheme_key(0x0403, ProtocolVersion::Tls13),

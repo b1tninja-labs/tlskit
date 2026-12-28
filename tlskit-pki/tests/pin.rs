@@ -108,11 +108,11 @@ fn a_leaf_that_is_missing_unreadable_or_of_an_unsupported_kind_is_refused() {
         judge(pin, &[&[0x30, 0x00]], scheme, b"", v),
         Verdict::Reject(Alert::BadCertificate)
     );
-    // A well formed certificate around a key this crate does not handle (the OID is Ed25519's), pinned.
+    // A well formed certificate around a key this crate does not handle (the OID is X25519's), pinned.
     let spki = tlv(
         0x30,
         &[
-            tlv(0x30, &tlv(0x06, &[0x2b, 0x65, 0x70])),
+            tlv(0x30, &tlv(0x06, &[0x2b, 0x65, 0x6e])),
             tlv(0x03, &[0; 33]),
         ]
         .concat(),
