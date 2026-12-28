@@ -20,6 +20,16 @@ specifications.
 These are defects of the published 0.2.0, fixed here: each is in the source 0.2.0 was published from.
 A bullet that names 0.1.1 as well says so. MD5 and SHA-1 also leave the TLS 1.2 server's handshake signatures (under Breaking changes).
 
+* The DTLS 1.2 client ended the handshake on an unprotected `HelloVerifyRequest` that does not decode, which anyone
+  can forge. It is now discarded (RFC 6347 section 4.1.2.7).
+* An established DTLS 1.2 client ignored a handshake message under the server's keys that is not a `HelloRequest`.
+  The next one in order now ends the connection with `unexpected_message` (RFC 5246 section 7.4).
+* The DTLS 1.3 client accepted extensions in `EncryptedExtensions` that it had not offered. They, and an unoffered
+  `pre_shared_key`, `tls_cert_with_extern_psk` or `early_data`, are now `unsupported_extension` (RFC 9846
+  section 4.3).
+* The TLS 1.0/1.1 server answered an empty `cipher_suites` with `handshake_failure`; it is now `decode_error`.
+  `tlskit inspect` no longer reads a `ClientHello` whose `session_id`, `cipher_suites` or `compression_methods` are
+  outside their bounds.
 * The dual-stack DTLS client (`dtls_dual::Client`) did not check the ALPN answer of a DTLS 1.2 server against what it
   had offered. An answer outside the list now ends the handshake with `illegal_parameter`, as on the other clients
   (RFC 7301 section 3.1, RFC 9325 section 3.8).

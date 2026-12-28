@@ -822,12 +822,18 @@ impl<A: Authenticator> Client<A> {
             Err(_) => return Ok(()),
         };
         if matches!(self.phase, Phase::Established | Phase::Closing) {
-            // Only a HelloRequest means anything now; a repeated Finished is ignored.
+            // Only a HelloRequest is in order now. Any other message under the server's keys at the next
+            // `message_seq` is fatal (RFC 5246 section 7.4); an older one is a retransmission and a later one may be
+            // discarded (RFC 6347 section 4.2.2).
+            let next = self.reassembly.next_receive_seq();
             for f in fragments {
                 if f.msg_type == handshake_type::HELLO_REQUEST && authenticated {
                     let message = dtls_frag::transcript_form(f.msg_type, f.message_seq, f.body)?;
                     let outs = self.engine.handle_handshake(&message, &mut self.auth)?;
                     self.apply(now_ms, outs)?;
+                } else if authenticated && self.phase == Phase::Established && f.message_seq == next
+                {
+                    return Err(Error::Alert(Alert::UnexpectedMessage));
                 }
             }
             return Ok(());
@@ -842,6 +848,15 @@ impl<A: Authenticator> Client<A> {
                     return Err(Error::Alert(Alert::UnexpectedMessage));
                 }
                 continue; // a plaintext Finished is never the Finished
+            }
+            // An undecodable HelloVerifyRequest is anyone's: dropped before it takes a `message_seq` (RFC 6347
+            // section 4.1.2.7).
+            if f.msg_type == HELLO_VERIFY_REQUEST
+                && !authenticated
+                && f.body.len() == f.length as usize
+                && HelloVerifyRequest::parse(f.body).is_err()
+            {
+                continue;
             }
             match self.reassembly.accept(&f) {
                 Ok(Accepted::Stale) => {
@@ -919,6 +934,10 @@ impl<A: Authenticator> Client<A> {
     }
 
     fn on_hello_verify_request(&mut self, now_ms: u64, body: &[u8]) -> Result<()> {
+        // One reassembled from fragments that does not decode is discarded as well.
+        if HelloVerifyRequest::parse(body).is_err() {
+            return Ok(());
+        }
         if self.cookie.received() > 0
             && HelloVerifyRequest::parse(body).is_ok_and(|h| h.cookie == self.cookie.cookie())
         {

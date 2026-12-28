@@ -2,8 +2,8 @@
 //! the TLS 1.3 and TLS 1.2 test peers. Every read goes through `tlskit::wire::Reader`: a short or inconsistent
 //! message is an `Err`, never a panic.
 
-use tlskit::Result;
 use tlskit::wire::Reader;
+use tlskit::{Error, Result};
 
 /// `supported_versions`.
 pub const SUPPORTED_VERSIONS: u16 = 43;
@@ -81,6 +81,10 @@ pub fn parse_client_hello(body: &[u8], dtls: bool) -> Result<ClientHello<'_>> {
     let compression = r.vec8()?.peek_rest();
     let extensions = extensions(&mut r)?;
     r.finish()?;
+    // The bounds of the three vectors (RFC 9846 section 4.2.2).
+    if session_id.len() > 32 || suites.is_empty() || compression.is_empty() {
+        return Err(Error::Invalid("ClientHello vector out of bounds"));
+    }
     Ok(ClientHello {
         version,
         random,

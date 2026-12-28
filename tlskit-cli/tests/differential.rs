@@ -39,7 +39,7 @@ fn server_accepts(body: &[u8]) -> bool {
     s.handle_message(&message(body)).is_ok()
 }
 
-/// The vector bounds of RFC 9846 section 4.2.2 that the parser does not check (defect W3-J-3).
+/// The vector bounds of RFC 9846 section 4.2.2 that the parser checks (they were defect W3-J-3).
 const BOUNDS: [&str; 3] = [
     "session_id of 33",
     "empty cipher_suites",
@@ -47,7 +47,6 @@ const BOUNDS: [&str; 3] = [
 ];
 
 #[test]
-#[ignore = "not implemented: defect W3-J-3: inspect reads a ClientHello whose vectors are outside their bounds"]
 fn inspect_refuses_vectors_outside_their_bounds() {
     for (what, body) in unparsable(&base(true, false), None) {
         if BOUNDS.contains(&what.as_str()) {
@@ -64,9 +63,6 @@ fn inspect_refuses_every_unparsable_hello() {
             let hello = base(tls13, dtls);
             assert!(parse_client_hello(&hello.body(cookie), dtls).is_ok());
             for (what, body) in unparsable(&hello, cookie) {
-                if BOUNDS.contains(&what.as_str()) {
-                    continue;
-                }
                 assert!(
                     parse_client_hello(&body, dtls).is_err(),
                     "dtls={dtls} 1.3={tls13} {what}"

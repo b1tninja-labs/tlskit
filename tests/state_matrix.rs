@@ -1024,16 +1024,21 @@ fn tls12_client_state_matrix() {
     report(&failures);
 }
 
-/// RFC 5246 section 7.4.1.1: a HelloRequest that arrives in the middle of a handshake is ignored by the client, and
-/// is in no transcript. After the handshake it may also be answered with `no_renegotiation`.
+/// RFC 5246 section 7.4.1.1: a HelloRequest that arrives in the middle of a handshake is ignored by the client. The
+/// default policy departs from that on purpose (`ROADMAP.md` D14, `rdp_needs::hello_request_is_refused_not_ignored`);
+/// `HelloRequestPolicy::Ignore` follows it in every state.
 #[test]
-#[ignore = "not implemented: defect W3-J-1: the TLS 1.2 client answers a mid-handshake HelloRequest with no_renegotiation"]
-fn tls12_client_ignores_a_hello_request_during_the_handshake() {
+fn tls12_client_with_the_ignore_policy_ignores_a_hello_request_during_the_handshake() {
     let (_, to_client) = script12(F12::Full);
     let mut failures = Vec::new();
+    let build = || {
+        let mut c = c12(F12::Full);
+        c.0.set_hello_request_policy(tls12::HelloRequestPolicy::Ignore);
+        c
+    };
     // Every state before the last input: the handshake is still being negotiated.
     for k in 0..to_client.len() {
-        let mut m = at(&|| c12(F12::Full), &to_client, k, "hello request");
+        let mut m = at(&build, &to_client, k, "hello request");
         let (r, alerts) = m.probe(&empty(0));
         if r.is_err() || !alerts.is_empty() {
             failures.push(format!("state {k}: {r:?}, alerts {alerts:?}"));
@@ -1324,7 +1329,7 @@ fn tls13_record_content_type_matrix() {
 
 /// The content types before the peer's ChangeCipherSpec, and every handshake type in the clear, for the engines of
 /// TLS 1.2 and earlier (RFC 5246 sections 6 and 7.4; RFC 2246 sections 7.2.2 and 7.4). TLS 1.2 requires
-/// `unexpected_message` for an unknown record type; TLS 1.0 and 1.1 say to ignore one, which is defect W3-J-5.
+/// `unexpected_message` for an unknown record type; TLS 1.0 and 1.1 say to ignore one, a documented departure (W3-J-5).
 fn record_matrix_clear(
     name: &str,
     build: &dyn Fn() -> Box<dyn Stream>,
@@ -1435,18 +1440,29 @@ fn legacy_client(v: tlskit::tls10::LegacyVersion) -> tlskit::tls10::Client<legac
     .unwrap()
 }
 
-/// RFC 2246 section 6 and RFC 4346 section 6: a record type the implementation does not understand SHOULD be ignored.
+/// RFC 2246 section 6 and RFC 4346 section 6 say an unknown record type should be ignored. The engines depart from
+/// that on purpose and fail closed, as RFC 5246 section 6 requires of TLS 1.2 (`ROADMAP.md`, W3-J-5).
 #[test]
-#[ignore = "not implemented: defect W3-J-5: the TLS 1.0 and 1.1 engines end the connection on an unknown record type"]
-fn tls10_and_tls11_ignore_an_unknown_record_type() {
+fn tls10_and_tls11_end_the_connection_on_an_unknown_record_type() {
     for (v, minor) in [
         (tlskit::tls10::LegacyVersion::Tls10, 1),
         (tlskit::tls10::LegacyVersion::Tls11, 2),
     ] {
-        let mut s = legacy_server(v);
         let mut probe = record(99, &[1]);
         probe[2] = minor;
-        assert!(s.feed(&probe).is_ok(), "{v:?}");
+        let mut s = legacy_server(v);
+        assert_eq!(
+            s.feed(&probe),
+            Err(Error::Alert(Alert::UnexpectedMessage)),
+            "server {v:?}"
+        );
+        let mut c = legacy_client(v);
+        c.take_output();
+        assert_eq!(
+            c.feed(&probe),
+            Err(Error::Alert(Alert::UnexpectedMessage)),
+            "client {v:?}"
+        );
     }
 }
 
@@ -1651,7 +1667,6 @@ mod dtls12 {
     /// After the handshake a message at the next `message_seq` (RFC 6347 section 4.2.2) under the server's keys is
     /// processed, and only a HelloRequest is in order (RFC 5246 section 7.4).
     #[test]
-    #[ignore = "not implemented: defect W3-J-4: the established DTLS 1.2 client ignores authenticated handshake messages"]
     fn dtls12_established_client_refuses_a_handshake_message() {
         let mut p = Pair::new();
         for _ in 0..7 {

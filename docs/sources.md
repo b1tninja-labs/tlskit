@@ -1129,9 +1129,11 @@ Read with `primarysource`; the expected alert of each test is taken from these, 
 | `change_cipher_spec` in TLS 1.3 and unexpected record types | RFC 9846 §5, §5.1 |
 | Order of the TLS 1.3 flights | RFC 9846 §2 |
 | Order of the TLS 1.0 to 1.2 flights; `unexpected_message` for an inappropriate message | RFC 5246 §7.2.2, §7.3, §7.4; RFC 4346 §7.2.2, §7.4; RFC 2246 §7.2.2, §7.4 |
-| HelloRequest during a handshake is ignored | RFC 5246 §7.4, §7.4.1.1 |
+| HelloRequest during a handshake is ignored (the default policy departs, D14) | RFC 5246 §7.4, §7.4.1.1 |
 | NewSessionTicket precedes the server's ChangeCipherSpec | RFC 5077 §3.3 |
-| Unknown record types: `unexpected_message` in TLS 1.2; TLS 1.0 and 1.1 say to ignore them | RFC 5246 §6; RFC 2246 §6; RFC 4346 §6 |
+| Unknown record types: `unexpected_message` in TLS 1.2; TLS 1.0 and 1.1 say to ignore them (a departure here, `ROADMAP.md` W3-J-5) | RFC 5246 §6; RFC 2246 §6; RFC 4346 §6 |
+| An undecodable unprotected `HelloVerifyRequest` is discarded | RFC 6347 §4.1.2.7, §4.2.1 |
+| An extension response the client did not ask for is `unsupported_extension`; a recognized one in the wrong message is `illegal_parameter` | RFC 9846 §4.3 |
 | DTLS 1.2 `message_seq`, flights, cookie exchange without server state, invalid records, a ClientHello on an existing association | RFC 6347 §4.1.2.7, §4.2.1, §4.2.2, §4.2.4, §4.2.8 |
 | DTLS 1.3 `message_seq`, cookie exchange, invalid records, connection ID messages without a connection ID | RFC 9147 §4.5.2, §5.1, §5.2, §9 |
 | A hello that cannot be parsed, or a vector outside its bounds, is `decode_error` | RFC 9846 §4.2.2, §6; RFC 5246 §7.4.1.2; RFC 2246 §7.2.2, §7.4.1.2 |

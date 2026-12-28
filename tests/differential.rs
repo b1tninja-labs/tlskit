@@ -248,10 +248,6 @@ fn every_stream_server_answers_an_unparsable_hello_with_decode_error() {
         for (what, body) in unparsable(&base(tls13, false), None) {
             for (name, p) in STREAM {
                 let v = p(&body);
-                // Defect W3-J-2, its own test below.
-                if name == "tls10" && what == "empty cipher_suites" {
-                    continue;
-                }
                 if v != Verdict::Refuse(Alert::DecodeError) {
                     failures.push(format!("1.3={tls13} {what}: {name} {v:?}"));
                 }
@@ -264,7 +260,6 @@ fn every_stream_server_answers_an_unparsable_hello_with_decode_error() {
 /// `cipher_suites<2..2^16-1>`: a vector shorter than its floor is out of the specified range, `decode_error` (RFC 2246
 /// sections 7.2.2 and 7.4.1.2).
 #[test]
-#[ignore = "not implemented: defect W3-J-2: tls10_server answers an empty cipher_suites with handshake_failure"]
 fn the_tls10_server_answers_an_empty_cipher_suites_with_decode_error() {
     let mut hello = base(false, false);
     hello.suites.clear();

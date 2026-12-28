@@ -1013,6 +1013,9 @@ impl<A: Authenticator> Client<A> {
                     let b: [u8; 2] = e.data.try_into().map_err(|_| illegal)?;
                     selected = Some(u16::from_be_bytes(b));
                 }
+                ext::CERT_WITH_EXTERN_PSK if !hrr => {
+                    return Err(Error::Alert(Alert::UnsupportedExtension));
+                }
                 _ if ext::KNOWN.contains(&e.typ) => return Err(illegal),
                 _ => return Err(Error::Alert(Alert::UnsupportedExtension)),
             }
@@ -1046,7 +1049,9 @@ impl<A: Authenticator> Client<A> {
         // RFC 9846 section 4.3.11: the PSK the server selected (and that it suits the offered modes).
         let used = match self.psk.as_mut() {
             Some(p) => p.on_server_hello(selected, alg, share.is_some())?,
-            None if selected.is_some() => return Err(illegal),
+            None if selected.is_some() => {
+                return Err(Error::Alert(Alert::UnsupportedExtension));
+            }
             None => None,
         };
         let (shared, group) = match share {
@@ -1197,6 +1202,16 @@ impl<A: Authenticator> Client<A> {
                     Alert::UnsupportedExtension
                 }));
             }
+            // RFC 9846 section 4.3: a response to nothing this client sent. `early_data` is judged below.
+            let offered = match e.typ {
+                ext::SERVER_NAME => self.cfg.server_name.is_some(),
+                ext::ALPN => !self.cfg.alpn.is_empty(),
+                ext::SUPPORTED_GROUPS | ext::EARLY_DATA | ext::USE_SRTP => true,
+                _ => false,
+            };
+            if !offered {
+                return Err(Error::Alert(Alert::UnsupportedExtension));
+            }
             if e.typ == ext::ALPN {
                 let list = alpn_list(e.data)?;
                 match list.as_slice() {
@@ -1220,7 +1235,8 @@ impl<A: Authenticator> Client<A> {
                 self.early = EarlyState::Rejected;
                 self.conn.events.push_back(Event::EarlyDataRejected);
             }
-            (_, true) => return Err(Error::Alert(Alert::IllegalParameter)),
+            // Not in the ClientHello that is being answered.
+            (_, true) => return Err(Error::Alert(Alert::UnsupportedExtension)),
             _ => {}
         }
         self.transcript.push(whole_msg);
@@ -1601,6 +1617,7 @@ impl<A: Authenticator> Client<A> {
 mod tests {
     use super::*;
     use crate::auth::{ServerAuth, Verdict};
+    use alloc::vec;
 
     struct Accept;
 
@@ -1630,6 +1647,47 @@ mod tests {
             (5, Alert::UnsupportedExtension),
         ] {
             assert_eq!(c.on_certificate(&body(typ), &[]), Err(Error::Alert(alert)));
+        }
+    }
+
+    /// RFC 9846 section 4.3: an extension response to nothing the ClientHello asked for is `unsupported_extension`.
+    #[test]
+    fn a_server_extension_nobody_offered_is_unsupported_extension() {
+        let unsupported = Err(Error::Alert(Alert::UnsupportedExtension));
+        let client = |cfg| Client::new(cfg, Box::new(Zero), Accept, 0).unwrap();
+        // server_name, heartbeat, ALPN, the certificate types, record_size_limit, EKT, early_data, the external
+        // identity pair, QUIC parameters and ticket_request.
+        for typ in [0, 15, 16, 19, 20, 28, 39, 42, 55, 56, 57, 58] {
+            let mut c = client(Config::default());
+            let body = [0, 4, 0, typ, 0, 0];
+            assert_eq!(c.on_encrypted_extensions(&body, &[]), unsupported, "{typ}");
+        }
+        let cfg = Config {
+            server_name: Some("a.test".into()),
+            ..Config::default()
+        };
+        assert_eq!(
+            client(cfg).on_encrypted_extensions(&[0, 4, 0, 0, 0, 0], &[]),
+            Ok(())
+        );
+        // ServerHello: pre_shared_key with no PSK offered, the external PSK flag that was not asked for.
+        for extension in [&[0, 41, 0, 2, 0, 0][..], &[0, 33, 0, 0][..]] {
+            let mut sh = vec![0xfe, 0xfd];
+            sh.extend([1; 32]);
+            sh.extend([0, 0x13, 0x01, 0]);
+            sh.extend([
+                0,
+                u8::try_from(6 + extension.len()).unwrap(),
+                0,
+                43,
+                0,
+                2,
+                0xfe,
+                0xfc,
+            ]);
+            sh.extend(extension);
+            let got = client(Config::default()).on_server_hello(0, &sh, &[]);
+            assert_eq!(got, unsupported, "{extension:?}");
         }
     }
 }
