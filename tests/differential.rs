@@ -173,13 +173,18 @@ fn dtls12_cookie(body: &[u8]) -> Result<Option<Vec<u8>>, Error> {
 }
 
 /// The DTLS 1.2 server on a hello that carries the right cookie for the fields of `good`.
-fn dtls12_full(body: &[u8], cookie_at: usize, cookie: &[u8]) -> Verdict {
+fn with_cookie(body: &[u8], cookie_at: usize, cookie: &[u8]) -> Vec<u8> {
     let mut with = body[..cookie_at.min(body.len())].to_vec();
     if body.len() > cookie_at {
         with.push(cookie.len() as u8);
         with.extend_from_slice(cookie);
         with.extend_from_slice(&body[cookie_at + 1..]);
     }
+    with
+}
+
+fn dtls12_full(body: &[u8], cookie_at: usize, cookie: &[u8]) -> Verdict {
+    let with = with_cookie(body, cookie_at, cookie);
     let mut s = dtls12_server();
     let r = s.handle_datagram(0, &datagram(&with, 1));
     let out: Vec<_> = std::iter::from_fn(|| s.poll_transmit()).collect();
@@ -195,6 +200,34 @@ fn dtls13_server(body: &[u8]) -> Verdict {
     let r = s.handle_datagram(0, &datagram(body, 0));
     let out: Vec<_> = std::iter::from_fn(|| s.poll_transmit()).collect();
     verdict(r.map(|()| !out.is_empty()), datagram_alert(&out))
+}
+
+/// The dual-stack DTLS server, which reads the hello itself to choose the engine.
+fn dual_server() -> tlskit::dtls_dual::Server<tlskit::signer::EcdsaSigner> {
+    tlskit::dtls_dual::Server::new(
+        Some(dtls13_support::new_server(
+            dtls13_support::server_cfg(1400),
+            7,
+        )),
+        Some(dtls12_server()),
+    )
+    .unwrap()
+}
+
+fn dual(body: &[u8], seq: u16) -> Verdict {
+    let mut s = dual_server();
+    let r = s.handle_datagram(0, &datagram(body, seq));
+    let out: Vec<_> = std::iter::from_fn(|| s.poll_transmit()).collect();
+    // A HelloVerifyRequest is not an acceptance: it covers the extension block as octets. A hello whose
+    // `supported_versions` cannot be read goes to the DTLS 1.2 engine, which answers one before judging it.
+    let answered = out.iter().any(|d| d[0] == 22 && d[13] != 3);
+    verdict(r.map(|()| answered), datagram_alert(&out))
+}
+
+/// The dual-stack server on a DTLS 1.2 hello carrying the right cookie (its DTLS 1.2 engine has the secret and the
+/// address of `dtls12_server`).
+fn dual12_full(body: &[u8], cookie_at: usize, cookie: &[u8]) -> Verdict {
+    dual(&with_cookie(body, cookie_at, cookie), 1)
 }
 
 // ---- the properties --------------------------------------------------------------------------------------------------
@@ -235,6 +268,12 @@ fn the_seed_hellos_are_accepted_by_every_server_that_takes_their_version() {
     let d = base(false, true).body(Some(&[]));
     let cookie = dtls12_cookie(&d).unwrap().expect("HelloVerifyRequest");
     assert_eq!(dtls12_full(&d, COOKIE_AT, &cookie), Verdict::Accept);
+    assert_eq!(dual12_full(&d, COOKIE_AT, &cookie), Verdict::Accept);
+    assert_eq!(
+        dual(&base(true, true).body(Some(&[])), 0),
+        Verdict::Accept,
+        "dual, DTLS 1.3"
+    );
     assert_eq!(
         dtls13_server(&base(true, true).body(Some(&[]))),
         Verdict::Accept
@@ -296,24 +335,34 @@ fn no_dtls_server_accepts_an_unparsable_or_doubled_hello() {
         if what.starts_with("cookie length") {
             continue;
         }
-        match dtls12_full(body, COOKIE_AT, &cookie) {
-            Verdict::Accept => failures.push(format!("{what}: dtls12 accepts")),
-            Verdict::Refuse(a) if a != Alert::DecodeError && !what.ends_with("twice") => {
-                failures.push(format!("{what}: dtls12 {a:?}"));
+        for (name, v) in [
+            ("dtls12", dtls12_full(body, COOKIE_AT, &cookie)),
+            ("dtls_dual", dual12_full(body, COOKIE_AT, &cookie)),
+        ] {
+            match v {
+                Verdict::Accept => failures.push(format!("{what}: {name} accepts")),
+                Verdict::Refuse(a) if a != Alert::DecodeError && !what.ends_with("twice") => {
+                    failures.push(format!("{what}: {name} {a:?}"));
+                }
+                _ => {}
             }
-            _ => {}
         }
     }
     let h = base(true, true);
     let mut cases = unparsable(&h, Some(&[]));
     cases.extend(duplicated(&h, Some(&[])));
     for (what, body) in &cases {
-        match dtls13_server(body) {
-            Verdict::Accept => failures.push(format!("{what}: dtls13 accepts")),
-            Verdict::Refuse(a) if a != Alert::DecodeError && !what.ends_with("twice") => {
-                failures.push(format!("{what}: dtls13 {a:?}"));
+        for (name, v) in [
+            ("dtls13", dtls13_server(body)),
+            ("dtls_dual", dual(body, 0)),
+        ] {
+            match v {
+                Verdict::Accept => failures.push(format!("{what}: {name} accepts")),
+                Verdict::Refuse(a) if a != Alert::DecodeError && !what.ends_with("twice") => {
+                    failures.push(format!("{what}: {name} {a:?}"));
+                }
+                _ => {}
             }
-            _ => {}
         }
     }
     report(&failures);

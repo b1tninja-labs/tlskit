@@ -29,6 +29,16 @@ A bullet that names 0.1.1 as well says so. MD5 and SHA-1 also leave the TLS 1.2 
   the handshake with `unsupported_extension` (RFC 9846 section 4.3).
 * The DTLS 1.2 client ended the handshake on an unprotected `HelloVerifyRequest` that does not decode, which anyone
   can forge. It is now discarded (RFC 6347 section 4.1.2.7).
+* The same for a well-formed one that arrives after the server has sent something else, or numbered ahead of the next
+  message: forged, it ended the handshake with `unexpected_message` (RFC 6347 sections 4.1.2.7, 4.2.1 and 4.2.2).
+* The DTLS 1.2 server ignored a handshake message under the client's keys that is out of order: a `ClientHello` before
+  the `Finished`, and any other message at the next `message_seq` of an established connection. Both are now
+  `unexpected_message` (RFC 5246 sections 7.4 and 7.4.9). It also ignored a renegotiation `ClientHello` numbered like
+  its first one; it now answers `no_renegotiation`.
+* The dual-stack DTLS client took an undecodable unprotected `HelloVerifyRequest`, which anyone can forge, as the
+  answer of a DTLS 1.2 server, and a DTLS 1.3 handshake then failed. It is now discarded.
+* The DTLS 1.3 server answered a post-handshake `Certificate` that no request asked for with `decode_error` when its
+  body did not parse; it is now `unexpected_message` (RFC 9846 section 4).
 * An established DTLS 1.2 client ignored a handshake message under the server's keys that is not a `HelloRequest`.
   The next one in order now ends the connection with `unexpected_message` (RFC 5246 section 7.4).
 * The DTLS 1.3 client accepted extensions in `EncryptedExtensions` that it had not offered. They, and an unoffered

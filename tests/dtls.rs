@@ -311,7 +311,8 @@ fn client_handshake_with_cookie() {
     let out = p.client_out();
     assert_eq!(alert_of_client(&mut p.server, &out), vec![(2, 40)]);
 
-    // A HelloVerifyRequest after the server has gone on is a protocol violation: unexpected_message.
+    // A HelloVerifyRequest after the server has gone on is an unprotected record that no server sends: discarded with
+    // no alert, and it takes no message_seq (RFC 6347 sections 4.1.2.7 and 4.2.1).
     let mut p = Pair::new(0xc02b, P256, 1200, 1);
     let flight4 = p.to_flight4();
     assert!(!flight4.is_empty());
@@ -323,9 +324,18 @@ fn client_handshake_with_cookie() {
     let frag = fragment_message(3, 2, &hvr, 1000).unwrap().remove(0);
     let d = p.server.seal(0, ContentType::Handshake, &frag);
     p.to_client(&[d]);
-    assert!(p.client_error.is_some());
-    let out = p.client_out();
-    assert_eq!(alert_of_client(&mut p.server, &out), vec![(2, 10)]);
+    // One numbered ahead is dropped as well, and does not wait in the buffer for a later message's place.
+    let ahead = fragment_message(3, 4, &hvr, 1000).unwrap().remove(0);
+    let d = p.server.seal(0, ContentType::Handshake, &ahead);
+    p.to_client(&[d]);
+    assert!(p.client_error.is_none(), "{:?}", p.client_error);
+    assert!(!p.client.is_closed());
+    assert!(p.client_out().is_empty());
+    let rest: Vec<_> = p.server.flight4[1..].to_vec();
+    let d = p.server.pack(&rest);
+    p.to_client(&d);
+    p.settle();
+    assert!(p.client.is_established(), "{:?}", p.client_error);
 
     // The same HelloVerifyRequest again (a repeat of our first ClientHello, answered twice) is not a new request:
     // the cookie is the same, so no new ClientHello goes out and the count stays at one.

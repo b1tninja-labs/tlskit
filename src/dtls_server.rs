@@ -956,17 +956,19 @@ impl Server {
             Err(_) => return Ok(()),
         };
         if matches!(self.phase, Phase::Established | Phase::Closing) {
+            // Only a ClientHello is in order now. Any other message under the client's keys at the next
+            // `message_seq` is fatal (RFC 5246 section 7.4); an older one is a repeat.
+            let next = self.reassembly.next_receive_seq().wrapping_add(self.base);
             for f in fragments {
                 let complete = f.fragment_offset == 0 && f.body.len() == f.length as usize;
-                if authenticated
-                    && f.msg_type == handshake_type::CLIENT_HELLO
-                    && complete
-                    && f.message_seq != self.hello_seq
-                {
+                if authenticated && f.msg_type == handshake_type::CLIENT_HELLO && complete {
                     // A protected ClientHello is a renegotiation attempt: the engine answers no_renegotiation.
                     let message = dtls_frag::transcript_form(f.msg_type, f.message_seq, f.body)?;
                     let outs = self.engine.handle_handshake(&message)?;
                     self.apply(now_ms, outs)?;
+                } else if authenticated && self.phase == Phase::Established && f.message_seq == next
+                {
+                    return Err(Error::Alert(Alert::UnexpectedMessage));
                 } else {
                     // A repeat of the client's last flight (its CKE or Finished, or the ClientHello): the client did
                     // not get ours, or we did not get its end.
@@ -977,6 +979,10 @@ impl Server {
         }
         for f in fragments {
             if f.msg_type == handshake_type::CLIENT_HELLO {
+                if authenticated {
+                    // Under the client's new keys the Finished comes first (RFC 5246 section 7.4.9).
+                    return Err(Error::Alert(Alert::UnexpectedMessage));
+                }
                 if f.message_seq == self.hello_seq {
                     self.peer_duplicate |= !record.repeat;
                 }

@@ -35,6 +35,7 @@ use alloc::vec::Vec;
 
 use crate::auth::{Authenticator, ClientCredential};
 use crate::dtls::{self, Client as Client12};
+use crate::dtls_cookie::HelloVerifyRequest;
 use crate::dtls_frag::{Accepted, Fragment, Limits, Reassembler};
 use crate::dtls_server::Server as Server12;
 use crate::dtls13::{ContentType13, Record13, split_datagram};
@@ -184,6 +185,10 @@ fn classify_server(datagram: &[u8], reasm: &mut Reassembler) -> Verdict {
                 };
                 for f in frags {
                     match f.msg_type {
+                        // A whole HelloVerifyRequest that does not decode is nobody's answer: both engines discard it
+                        // (RFC 6347 section 4.1.2.7).
+                        3 if f.body.len() == f.length as usize
+                            && HelloVerifyRequest::parse(f.body).is_err() => {}
                         // HelloVerifyRequest, and the DTLS 1.2 server flight in plaintext: never DTLS 1.3.
                         3 | 11..=14 => return Verdict::V12,
                         2 => {
