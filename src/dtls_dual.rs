@@ -41,6 +41,7 @@ use crate::dtls13::{ContentType13, Record13, split_datagram};
 use crate::dtls13_client::{Client as Client13, Config as Config13, V12Offer};
 use crate::dtls13_server::{Server as Server13, Signer};
 use crate::error::{Alert, Error, Result};
+use crate::srtp;
 use crate::tls::Random;
 use crate::tls12::Offered;
 use crate::tls13_msg::{self, ext};
@@ -122,6 +123,7 @@ fn from12(e: dtls::Event) -> Event {
 
 /// What the dual-stack client offers: the DTLS 1.3 settings and the DTLS 1.2 ones. The DTLS 1.2 `session_id` must be
 /// empty and no CBC suite may be listed (the DTLS record layer is AEAD only).
+/// The one ClientHello carries one `use_srtp`: that of `v13`, else that of `v12`.
 #[derive(Clone, Debug)]
 pub struct Config {
     /// The DTLS 1.3 client's configuration (its `v12` field is set by [`Client::new`]).
@@ -244,6 +246,10 @@ impl<A: Authenticator> Client<A> {
                 "a dual-stack ClientHello carries no DTLS 1.2 session id",
             ));
         }
+        // One ClientHello, so one `use_srtp`: the DTLS 1.3 setting, else the DTLS 1.2 one.
+        if v13.use_srtp.is_none() {
+            v13.use_srtp.clone_from(&v12.use_srtp);
+        }
         v13.v12 = Some(V12Offer {
             cipher_suites: v12.tls.cipher_suites.iter().map(|s| s.0).collect(),
             groups: v12.tls.groups.iter().map(|g| g.0).collect(),
@@ -298,6 +304,31 @@ impl<A: Authenticator> Client<A> {
             Which::Probe(_) | Which::Switching => None,
             Which::V13(c) => c.alpn_protocol().map(<[u8]>::to_vec),
             Which::V12(c) => c.alpn_protocol(),
+        }
+    }
+
+    /// The SRTP protection profile and MKI agreed, once known (RFC 5764).
+    #[must_use]
+    pub fn use_srtp(&self) -> Option<&srtp::Negotiated> {
+        match &self.which {
+            Which::Probe(_) | Which::Switching => None,
+            Which::V13(c) => c.use_srtp(),
+            Which::V12(c) => c.use_srtp(),
+        }
+    }
+
+    /// The SRTP master keys and salts (RFC 5764 section 4.2).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] when `use_srtp` was not negotiated, else the engine's.
+    pub fn srtp_keying_material(&self) -> Result<srtp::KeyingMaterial> {
+        match &self.which {
+            Which::Probe(_) | Which::Switching => {
+                Err(Error::Invalid("the handshake is not complete"))
+            }
+            Which::V13(c) => c.srtp_keying_material(),
+            Which::V12(c) => c.srtp_keying_material(),
         }
     }
 
@@ -613,6 +644,29 @@ impl<S: Signer> Server<S> {
             SWhich::Undecided(_) => None,
             SWhich::V13(s) => s.alpn_protocol(),
             SWhich::V12(s) => s.alpn_protocol(),
+        }
+    }
+
+    /// The SRTP protection profile and MKI agreed, once known (RFC 5764).
+    #[must_use]
+    pub fn use_srtp(&self) -> Option<&srtp::Negotiated> {
+        match &self.which {
+            SWhich::Undecided(_) => None,
+            SWhich::V13(s) => s.use_srtp(),
+            SWhich::V12(s) => s.use_srtp(),
+        }
+    }
+
+    /// The SRTP master keys and salts (RFC 5764 section 4.2).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] when `use_srtp` was not negotiated, else the engine's.
+    pub fn srtp_keying_material(&self) -> Result<srtp::KeyingMaterial> {
+        match &self.which {
+            SWhich::Undecided(_) => Err(Error::Invalid("the handshake is not complete")),
+            SWhich::V13(s) => s.srtp_keying_material(),
+            SWhich::V12(s) => s.srtp_keying_material(),
         }
     }
 

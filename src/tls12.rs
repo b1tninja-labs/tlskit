@@ -459,6 +459,9 @@ pub struct Handshake {
     offered_cid: Option<Vec<u8>>,
     /// DTLS: the server's answer to it, the CID this client sends with (empty: none).
     peer_cid: Option<Vec<u8>>,
+    /// DTLS: the `extension_data` of the `use_srtp` this client's hello carried, and the server's answer.
+    offered_srtp: Option<Vec<u8>>,
+    srtp: Option<crate::srtp::Negotiated>,
     rng: Box<dyn Random + Send>,
     client_random: [u8; 32],
     server_random: [u8; 32],
@@ -831,6 +834,8 @@ impl Handshake {
             ticket_seen: None,
             offered_cid: None,
             peer_cid: None,
+            offered_srtp: None,
+            srtp: None,
             rng,
             client_random,
             server_random: [0; 32],
@@ -886,6 +891,11 @@ impl Handshake {
         Some((self.offered_cid.as_deref()?, self.peer_cid.as_deref()?))
     }
 
+    /// DTLS 1.2: what the `ServerHello` answered to `use_srtp` (RFC 5764 section 4.1.1).
+    pub(crate) const fn use_srtp(&self) -> Option<&crate::srtp::Negotiated> {
+        self.srtp.as_ref()
+    }
+
     /// The extensions of the `ServerHello` that answered [`Offered::extensions`], as `(type, extension_data)`.
     #[must_use]
     pub fn server_extensions(&self) -> &[(u16, Vec<u8>)] {
@@ -930,7 +940,7 @@ impl Handshake {
     /// As [`Handshake::new`], and [`Error::Invalid`] when [`Config::tls13_capable`] is set (DTLS 1.3 is a different
     /// protocol) or a CBC-HMAC suite is configured (the DTLS record layer is AEAD only).
     pub fn new_dtls(config: Config, rng: Box<dyn Random + Send>) -> Result<Self> {
-        Self::new_dtls_with_cid(config, rng, None)
+        Self::new_dtls_with_cid(config, rng, None, None)
     }
 
     /// [`Handshake::new_dtls`] that also offers the `connection_id` extension of RFC 9146 section 3 when `cid` is
@@ -944,6 +954,7 @@ impl Handshake {
         config: Config,
         rng: Box<dyn Random + Send>,
         cid: Option<&[u8]>,
+        use_srtp: Option<&crate::srtp::Offer>,
     ) -> Result<Self> {
         if config.tls13_capable {
             return Err(Error::Invalid("a DTLS 1.2 client cannot offer TLS 1.3"));
@@ -973,6 +984,14 @@ impl Handshake {
                 &[(extension_type::CONNECTION_ID, w.as_slice().to_vec())],
             )?;
             engine.offered_cid = Some(cid.to_vec());
+        }
+        if let Some(offer) = use_srtp {
+            let data = crate::srtp::encode_offer(offer)?;
+            hello = msg::append_client_hello_extensions(
+                &hello,
+                &[(crate::srtp::EXTENSION, data.clone())],
+            )?;
+            engine.offered_srtp = Some(data);
         }
         let (_, body) = msg::split_handshake(&hello)?;
         engine.dtls = Some(DtlsMode {
@@ -1025,6 +1044,7 @@ impl Handshake {
             return Err(Error::Invalid("session id differs from the ClientHello"));
         }
         let mut engine = Self::start(config, offered, rng, random, Vec::new(), any_ecdhe);
+        engine.offered_srtp = crate::srtp::offered_in_hello(hello_body)?;
         engine.dtls = Some(DtlsMode {
             hello_body: hello_body.to_vec(),
             send_seq: 0,
@@ -1525,6 +1545,7 @@ impl Handshake {
 
     /// Checks the `ServerHello` extensions against what was offered; returns whether the extended master secret
     /// was agreed.
+    #[allow(clippy::too_many_lines)] // one arm per extension
     fn check_server_extensions(&mut self, extensions: &[(u16, &[u8])]) -> Step<bool> {
         let mut seen: Vec<u16> = Vec::new();
         let mut ems = false;
@@ -1596,6 +1617,9 @@ impl Handshake {
                     dec(r.finish())?;
                     self.peer_cid = Some(cid.peek_rest().to_vec());
                 }
+                crate::srtp::EXTENSION if self.offered_srtp.is_some() => {
+                    self.on_use_srtp_answer(data)?;
+                }
                 extension_type::STATUS_REQUEST => {
                     // RFC 6066 section 8: the answer to `status_request` has empty `extension_data`, and a server
                     // may send it only to a client that asked.
@@ -1631,6 +1655,17 @@ impl Handshake {
             }
         }
         Ok(ems)
+    }
+
+    /// The `ServerHello`'s `use_srtp`, checked against the one offered (RFC 5764 sections 4.1.1 and 4.1.3).
+    fn on_use_srtp_answer(&mut self, data: &[u8]) -> Step<()> {
+        let offered = self.offered_srtp.as_deref().unwrap_or_default();
+        let agreed = crate::srtp::check_answer(offered, data).map_err(|alert| Fail {
+            alert,
+            error: Error::Invalid("use_srtp answer"),
+        })?;
+        self.srtp = Some(agreed);
+        Ok(())
     }
 
     /// The `ServerHello`'s `max_fragment_length`: not unless asked (RFC 5246 section 7.4.1.4), and exactly the value

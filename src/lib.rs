@@ -103,6 +103,7 @@
 //! | DTLS 1.2 | `dtls` (client engine over datagrams), `dtls_server` (server test peer), `dtls_assoc` (the caller-side association table of RFC 6347 section 4.2.8), `dtls_frag`, `dtls_cookie`, `dtls_timer` |
 //! | DTLS 1.3 | `dtls13` (the record layer: unified header, epochs and record numbers, record number encryption, AEAD protection, replay windows, usage limits), `dtls13_client` and `dtls13_server` (handshake engines over datagrams: cookie exchange, flights, ACK and retransmission, `KeyUpdate`, `NewSessionTicket`), `dtls13_assoc` (the caller-side association table of RFC 9147 section 5.11), `dtls_dual` (the dual-stack DTLS 1.2 / 1.3 client and server), `dtls13_psk` (PSKs, resumption from tickets, 0-RTT early data and the server's ticket and replay policy over those engines, all opt-in; the private `dtls13_flight` and `dtls13_handshake` hold the flight layer and the shared state) |
 //! | Documentation | `guide` (the usage guide, with examples that are compiled and run as doctests) |
+//! | DTLS-SRTP | `srtp` (the `use_srtp` extension of RFC 5764 and RFC 7714 in the DTLS engines, opt-in, and the exported SRTP keys; no SRTP packet protection) |
 //! | Policy and extras | `auth` (the `Authenticator` trait, client credentials, the request for a client certificate), `resume` (tickets, sessions, the store), `exporter`, `cnsa2` (CNSA 2.0 for the TLS 1.3 and DTLS 1.3 handshake: what the presets enforce and what they cannot) |
 //!
 //! `Error`, `Alert` and `Result` are re-exported at the root. The primitives return `cryptokit::Error`, which `?`
@@ -161,6 +162,7 @@ pub mod sigverify;
 #[cfg(feature = "pki")]
 #[cfg_attr(docsrs, doc(cfg(feature = "pki")))]
 pub mod spki;
+pub mod srtp;
 pub mod tls;
 pub mod tls10;
 mod tls10_msg;

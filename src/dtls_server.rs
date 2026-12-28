@@ -72,6 +72,7 @@ use crate::record::{
     DtlsSender, RecordVersionPolicy, dtls_version_accepted, split_datagram,
 };
 use crate::sha2::Sha256;
+use crate::srtp;
 use crate::tls12::{self, Output, Random, alert_body};
 use crate::tls12_msg::{CipherSuite, handshake_type};
 use crate::tls12_server::{ServerConfig, ServerHandshake};
@@ -132,6 +133,9 @@ pub struct Config {
     /// a caller that serves many clients on one socket gives each a distinct value of one length and routes by it
     /// ([`crate::dtls_assoc::AssociationTable::with_connection_id_len`]).
     pub connection_id: Option<Vec<u8>>,
+    /// Answer `use_srtp` (RFC 5764; opt-in, `None` ignores the extension). See [`Server::use_srtp`] and
+    /// [`Server::srtp_keying_material`].
+    pub use_srtp: Option<srtp::Policy>,
 }
 
 impl Config {
@@ -149,6 +153,7 @@ impl Config {
             cookie_period_ms: 60_000,
             client_address,
             connection_id: None,
+            use_srtp: None,
         }
     }
 }
@@ -277,6 +282,7 @@ impl Server {
         if let Some(cid) = &config.connection_id {
             engine.offer_connection_id(cid)?;
         }
+        engine.set_use_srtp(config.use_srtp.take())?;
         let mut tx = DtlsSender::new();
         tx.set_pmtu(Some(config.pmtu));
         Ok(Self {
@@ -379,6 +385,24 @@ impl Server {
     #[must_use]
     pub fn alpn_protocol(&self) -> Option<&[u8]> {
         self.engine.alpn_protocol()
+    }
+
+    /// The SRTP protection profile and MKI this server answered, once the client's hello was accepted; `None` when
+    /// the client did not offer `use_srtp`, no profile was in common or no policy was configured.
+    #[must_use]
+    pub const fn use_srtp(&self) -> Option<&srtp::Negotiated> {
+        self.engine.use_srtp()
+    }
+
+    /// The SRTP master keys and salts (RFC 5764 section 4.2).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] when `use_srtp` was not negotiated, else as [`Server::export_keying_material`].
+    pub fn srtp_keying_material(&self) -> Result<srtp::KeyingMaterial> {
+        srtp::keying_material(self.use_srtp(), |label, n| {
+            self.export_keying_material(label, None, n)
+        })
     }
 
     /// The exporter value of RFC 5705 for this association; see

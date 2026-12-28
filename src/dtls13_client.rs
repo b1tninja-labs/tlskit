@@ -47,6 +47,7 @@ use crate::dtls13_psk::{ClientPsk, PskOffer};
 use crate::error::{Alert, Error, Result};
 use crate::record::Tls13Suite;
 use crate::resume::{OfferedPsks, Ticket13};
+use crate::srtp;
 use crate::tls::{Random, draw, draw_group_secret};
 use crate::tls13::{CipherSuite, Ephemeral, NamedGroup};
 use crate::tls13_keys::{Secret, certificate_verify_content};
@@ -100,6 +101,10 @@ pub struct Config {
     /// time after the handshake, and the client answers from the credentials of [`Client::set_client_credentials`]
     /// (an empty Certificate when none fits). Off by default; a PSK handshake with an external PSK never uses it.
     pub post_handshake_auth: bool,
+    /// Offer `use_srtp` (RFC 5764; opt-in, `None` changes nothing on the wire). A server answer that was not offered
+    /// ends the handshake. See [`Client::use_srtp`] and [`Client::srtp_keying_material`]; SRTP packets are the
+    /// caller's and never enter this engine. Not in the CNSA 2.0 preset.
+    pub use_srtp: Option<srtp::Offer>,
 }
 
 /// The settings of a CNSA 2.0 DTLS 1.3 client (see [`crate::cnsa2`]), made by [`Config::cnsa2`] and used with
@@ -208,6 +213,7 @@ impl Default for Config {
             rrc: false,
             rrc_timer_ms: crate::dtls13_handshake::RRC_DEFAULT_TIMER_MS,
             post_handshake_auth: false,
+            use_srtp: None,
         }
     }
 }
@@ -253,6 +259,8 @@ pub struct Client<A: Authenticator> {
     /// A later call asked a CNSA 2.0 client for something the profile forbids.
     refused: bool,
     alpn: Option<Vec<u8>>,
+    /// The server's answer to `use_srtp`.
+    srtp: Option<srtp::Negotiated>,
     group: Option<NamedGroup>,
     scheme: Option<SignatureScheme>,
     psk: Option<ClientPsk>,
@@ -383,6 +391,7 @@ impl<A: Authenticator> Client<A> {
             rrc: config.rrc,
             rrc_timer_ms: config.rrc_timer_ms,
             post_handshake_auth: config.post_handshake_auth,
+            use_srtp: None,
         };
         let mut c = Self::new_with_psks(config, rng, auth, now_ms, offer)?;
         c.conn.cnsa2 = true;
@@ -419,6 +428,9 @@ impl<A: Authenticator> Client<A> {
             || config.signature_algorithms.is_empty()
         {
             return Err(Error::Invalid("DTLS 1.3 client configuration"));
+        }
+        if let Some(offer) = &config.use_srtp {
+            srtp::encode_offer(offer)?;
         }
         if offer.with_certificate && config.v12.is_some() {
             return Err(Error::Invalid(
@@ -469,6 +481,7 @@ impl<A: Authenticator> Client<A> {
             cert_with_psk: false,
             refused: false,
             alpn: None,
+            srtp: None,
             group: None,
             scheme: None,
             psk,
@@ -631,6 +644,13 @@ impl<A: Authenticator> Client<A> {
                     })
                 })?;
             }
+            if let Some(offer) = &self.cfg.use_srtp {
+                let data = srtp::encode_offer(offer)?;
+                put_ext(w, ext::USE_SRTP, |w| {
+                    w.bytes(&data);
+                    Ok(())
+                })?;
+            }
             if let Some(cid) = &self.cfg.connection_id {
                 put_ext(w, EXT_CONNECTION_ID, |w| {
                     w.vec8(|w| {
@@ -750,6 +770,23 @@ impl<A: Authenticator> Client<A> {
     #[must_use]
     pub fn alpn_protocol(&self) -> Option<&[u8]> {
         self.alpn.as_deref()
+    }
+
+    /// The SRTP protection profile and MKI the server agreed to, once its EncryptedExtensions were accepted.
+    #[must_use]
+    pub const fn use_srtp(&self) -> Option<&srtp::Negotiated> {
+        self.srtp.as_ref()
+    }
+
+    /// The SRTP master keys and salts (RFC 5764 section 4.2).
+    ///
+    /// # Errors
+    ///
+    /// `Error::Invalid` when `use_srtp` was not negotiated, else as [`Client::export_keying_material`].
+    pub fn srtp_keying_material(&self) -> Result<srtp::KeyingMaterial> {
+        srtp::keying_material(self.use_srtp(), |label, n| {
+            self.export_keying_material(label, &[], n)
+        })
     }
 
     /// The server's certificate chain as sent, leaf first.
@@ -1207,6 +1244,16 @@ impl<A: Authenticator> Client<A> {
                     }
                     _ => return Err(Error::Alert(Alert::IllegalParameter)),
                 }
+            }
+            if e.typ == ext::USE_SRTP {
+                // RFC 9846 section 4.3: a response to an extension that was not offered is unsupported_extension.
+                let offer = self
+                    .cfg
+                    .use_srtp
+                    .as_ref()
+                    .ok_or(Error::Alert(Alert::UnsupportedExtension))?;
+                let offered = srtp::encode_offer(offer)?;
+                self.srtp = Some(srtp::check_answer(&offered, e.data).map_err(Error::Alert)?);
             }
         }
         match (self.early, early_ext) {
