@@ -63,7 +63,7 @@ splits a SPKI only as part of a certificate (request 1). `summary::Summary` now 
 The CLI's integration tests pass unchanged. `summarize` also lost the old `DateTime` type; x509kit's `Time` carries the Unix
 seconds.
 
-Behaviour that differs from the first `tlskit-der`: a `PRIVATE KEY` whose algorithm pemkit does not know (Ed25519) is
+Behaviour that differs from the first `tlskit-der`: a `PRIVATE KEY` whose algorithm pemkit does not know (Ed25519, loaded since 0.3.0; X25519 and X448 are still refused) is
 `Error::Unsupported` as before, but the curve restriction is now tlskit's (`secp256r1` and `secp384r1`; another curve pemkit
 names, such as `secp521r1`, is `Unsupported`); x509kit refuses a SAN with one non-IA5 `dNSName` as a whole (warning
 `subjectAltName is malformed`, no names), where the old code did the same per extension; a `dNSName` is no longer

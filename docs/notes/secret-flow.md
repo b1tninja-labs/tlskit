@@ -578,7 +578,7 @@ see a new `==` on a secret in an `engine` file.
 | `src/dtls13_client.rs` | engine | - | 1 |
 | `src/dtls13_flight.rs` | engine | - | 0 |
 | `src/dtls13_handshake.rs` | engine | - | 1 |
-| `src/dtls13_keys.rs` | secret | 14 | 0 |
+| `src/dtls13_keys.rs` | secret | 17 | 0 |
 | `src/dtls13_psk.rs` | engine | - | 1 |
 | `src/dtls13_server.rs` | engine | - | 2 |
 | `src/dtls_cookie.rs` | engine | - | 1 |
@@ -595,7 +595,7 @@ see a new `==` on a secret in an `engine` file.
 | `src/record.rs` | engine | - | 0 |
 | `src/record_dtls.rs` | engine | - | 0 |
 | `src/record_tls10.rs` | secret | 56 | 0 |
-| `src/record_tls12.rs` | secret | 121 | 1 |
+| `src/record_tls12.rs` | secret | 125 | 1 |
 | `src/record_tls13.rs` | engine | - | 0 |
 | `src/resume.rs` | engine | - | 1 |
 | `src/sigverify.rs` | public | - | 0 |
@@ -784,3 +784,8 @@ Read against the questions above when the signing half of `lms` (and, with it, o
 7. Not applicable (no RSA).
 8. The timing harness was not run: the claim is structural. The randomized message hash and the chain are not secret-dependent in time; the measured claim would need the harness extended to a signer.
 9. Inventory updated: `src/lms.rs` is class `secret` with 127 branch sites and 2 `ct::eq` sites (the verification half's comparisons); the signing half has none, it compares no secret.
+
+Read against the questions above when the CCM suites were added: the new branches of `dtls13_keys` (the per-suite forgery
+and record limits, the refusal of `TLS_AES_128_CCM_8_SHA256`) and of `record_tls12` (the CCM arms of the protection) all
+decide on the cipher suite or the key length, which are public. The keys go into `cryptokit`'s `AeadCcm`; the tag
+comparison is its own.

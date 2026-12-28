@@ -153,6 +153,7 @@ const X25519: u16 = 0x001d;
 const SECP256R1: u16 = 0x0017;
 const SECP384R1: u16 = 0x0018;
 const SECP521R1: u16 = 0x0019;
+const X448: u16 = 0x001e;
 
 /// A group only TLS 1.3 defines: an RFC 7919 finite-field group, or an ML-KEM group (pure, `draft-ietf-tls-mlkem`, or
 /// hybrid, RFC 10024). TLS 1.2 never offers one, and the facade never lists one unless the caller does.
@@ -192,6 +193,7 @@ pub(crate) enum GroupSecret {
     P256([u8; 32]),
     P384([u8; 48]),
     P521([u8; 66]),
+    X448([u8; 56]),
     Ffdhe(ffdhe::Group, Vec<u8>),
     /// An ML-KEM group (pure or hybrid): the traditional key, if any, then the ML-KEM seed.
     Kem(u16, Vec<u8>),
@@ -201,6 +203,7 @@ pub(crate) enum GroupSecret {
 pub(crate) fn draw_group_secret(rng: &mut dyn Random, group: u16) -> Result<GroupSecret> {
     match group {
         X25519 => Ok(GroupSecret::X25519(draw(rng)?)),
+        X448 => Ok(GroupSecret::X448(draw(rng)?)),
         SECP256R1 => Ok(GroupSecret::P256(draw_scalar::<32>(rng, |b| {
             p256::SecretKey::from_random_octets(b).is_ok()
         })?)),
@@ -454,9 +457,6 @@ impl From<ConfigError> for Error {
         Self::Invalid(e.as_str())
     }
 }
-
-/// The TLS 1.3 suites this crate implements.
-const SUITES_13: [u16; 3] = [0x1301, 0x1302, 0x1303];
 
 fn suite_is_13(code: u16) -> bool {
     tls13::CipherSuite(code).hash().is_some()
@@ -893,7 +893,8 @@ impl ConfigBuilder {
             return Err(ConfigError::NoGroup);
         }
         for (i, &g) in self.groups.iter().enumerate() {
-            if ![X25519, SECP256R1, SECP384R1, SECP521R1].contains(&g) && !tls13_only_group(g) {
+            if ![X25519, SECP256R1, SECP384R1, SECP521R1, X448].contains(&g) && !tls13_only_group(g)
+            {
                 return Err(ConfigError::UnsupportedGroup(g));
             }
             if self.groups[..i].contains(&g) {
@@ -1158,7 +1159,7 @@ impl Config {
     fn suites_13(&self) -> Vec<tls13::CipherSuite> {
         self.cipher_suites
             .iter()
-            .filter(|s| SUITES_13.contains(s))
+            .filter(|s| suite_is_13(**s))
             .map(|s| tls13::CipherSuite(*s))
             .collect()
     }
@@ -1167,7 +1168,7 @@ impl Config {
     fn suites_12(&self) -> Vec<msg::CipherSuite> {
         self.cipher_suites
             .iter()
-            .filter(|s| !SUITES_13.contains(s))
+            .filter(|s| !suite_is_13(**s))
             .map(|s| msg::CipherSuite(*s))
             .filter(|s| s.params().is_some())
             .collect()
@@ -1179,7 +1180,7 @@ impl Config {
         self.cipher_suites
             .iter()
             .copied()
-            .filter(|s| !SUITES_13.contains(s))
+            .filter(|s| !suite_is_13(*s))
             .collect()
     }
 
@@ -1462,8 +1463,7 @@ pub(crate) fn alpn_answer_was_offered(offered: &[u8], answer: &[u8]) -> bool {
 }
 
 /// The name of a `NamedGroup` code point (RFC 9846 Appendix B.3.1.4, read). The crate implements `x25519`,
-/// `secp256r1`, `secp384r1`, `secp521r1` and the five RFC 7919 groups; `x448` is named so a report can say what a
-/// server chose.
+/// `secp256r1`, `secp384r1`, `secp521r1`, `x448` and the five RFC 7919 groups.
 #[must_use]
 pub const fn group_name(code: u16) -> Option<&'static str> {
     match code {
@@ -1471,7 +1471,7 @@ pub const fn group_name(code: u16) -> Option<&'static str> {
         SECP256R1 => Some("secp256r1"),
         SECP384R1 => Some("secp384r1"),
         SECP521R1 => Some("secp521r1"),
-        0x001e => Some("x448"),
+        X448 => Some("x448"),
         0x0100 => Some("ffdhe2048"),
         0x0101 => Some("ffdhe3072"),
         0x0102 => Some("ffdhe4096"),
@@ -1811,6 +1811,7 @@ impl<A: Authenticator> Client<A> {
                 GroupSecret::P256(k) => inputs.p256_secret = Some(k),
                 GroupSecret::P384(k) => inputs.p384_secret = Some(k),
                 GroupSecret::P521(k) => extra.p521_secret = Some(k),
+                GroupSecret::X448(k) => extra.x448_secret = Some(k),
                 GroupSecret::Ffdhe(g, k) => extra.ffdhe_secrets.push((g, k)),
                 GroupSecret::Kem(g, k) => extra.kem_secrets.push((g, k)),
             }
@@ -3024,7 +3025,7 @@ impl<S: tls13_server::Signer> ServerTls13<S> {
     ///
     /// The errors of [`tls13_server::Server::new_with_credentials`], or a failing random source.
     pub fn into_server(self, rng: &mut dyn Random) -> Result<tls13_server::Server<S>> {
-        // ServerInputs holds the three classical groups; ExtraSecrets everything else (P-521, FFDHE, ML-KEM).
+        // ServerInputs holds the three classical groups; ExtraSecrets everything else (P-521, X448, FFDHE, ML-KEM).
         let classical: Vec<tls13::NamedGroup> = self
             .config
             .groups

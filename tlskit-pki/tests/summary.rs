@@ -259,14 +259,14 @@ fn a_certificate_x509kit_refuses_is_a_certificate_error() {
 
 #[test]
 fn a_key_tlskit_cannot_use_is_named_by_its_algorithm_not_an_error() {
-    // An Ed25519 key (1.3.101.112, RFC 8410): the certificate is fine, so the summary still prints, and says so.
-    let alg = tlv(0x30, &tlv(0x06, &[0x2b, 0x65, 0x70]));
+    // An X25519 key (1.3.101.110, RFC 8410): the certificate is fine, so the summary still prints, and says so.
+    let alg = tlv(0x30, &tlv(0x06, &[0x2b, 0x65, 0x6e]));
     let spki = tlv(
         0x30,
         &[alg, tlv(0x03, &[&[0x00][..], &[7u8; 32]].concat())].concat(),
     );
     let s = summary::summarize(&cert_around(&spki)).unwrap();
-    assert_eq!(s.public_key, "unsupported (1.3.101.112)");
+    assert_eq!(s.public_key, "unsupported (1.3.101.110)");
 }
 
 /// Every control character a terminal may act on: C0, DEL and C1.

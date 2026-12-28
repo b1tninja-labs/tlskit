@@ -118,7 +118,7 @@ use crate::tls12_msg::{
     PrfHash, SuiteParams, extension_type, handshake_type,
 };
 use crate::wire::Writer;
-use crate::{ct, p256, p384, p521, prf, x25519};
+use crate::{ct, p256, p384, p521, prf, x448, x25519};
 
 // Session resumption and the exporter (RFC 5246 section 7.3, RFC 5077, RFC 7627 section 5.3, RFC 5705): a child
 // module, so that it sees the engine's private state while the logic lives in its own file.
@@ -412,6 +412,7 @@ enum ServerShare {
     P256(p256::PublicKey),
     P384(p384::PublicKey),
     P521(p521::PublicKey),
+    X448([u8; 56]),
 }
 
 /// What the configuration fixed for the whole handshake.
@@ -786,6 +787,7 @@ impl Handshake {
                 NamedGroup::SECP256R1,
                 NamedGroup::SECP384R1,
                 NamedGroup::SECP521R1,
+                NamedGroup::X448,
             ]
             .contains(g)
             {
@@ -951,12 +953,7 @@ impl Handshake {
         Self::no_fragment_limit_over_dtls(&config)?;
         for suite in &config.cipher_suites {
             // The DTLS record layer protects with AEAD only; a CBC suite (opt in for TLS) is not built for it.
-            if suite.params().is_some_and(|p| {
-                !matches!(
-                    p.bulk,
-                    Bulk::Aes128Gcm | Bulk::Aes256Gcm | Bulk::ChaCha20Poly1305
-                )
-            }) {
+            if suite.params().is_some_and(|p| !p.bulk.is_aead()) {
                 return Err(Error::Invalid("a DTLS 1.2 client offers AEAD suites only"));
             }
         }
@@ -1004,12 +1001,7 @@ impl Handshake {
     ) -> Result<Self> {
         Self::no_fragment_limit_over_dtls(&config)?;
         for suite in &config.cipher_suites {
-            if suite.params().is_some_and(|p| {
-                !matches!(
-                    p.bulk,
-                    Bulk::Aes128Gcm | Bulk::Aes256Gcm | Bulk::ChaCha20Poly1305
-                )
-            }) {
+            if suite.params().is_some_and(|p| !p.bulk.is_aead()) {
                 return Err(Error::Invalid("a DTLS 1.2 client offers AEAD suites only"));
             }
         }
@@ -1663,7 +1655,14 @@ impl Handshake {
         self.certificates = certs.iter().map(|c| c.to_vec()).collect();
         if params.kx == KeyExchange::Rsa {
             match auth.authenticate_rsa_key_transport(self.server_name.as_deref(), &certs) {
-                Ok(key) => self.rsa_key = Some(key),
+                // `cryptokit` 0.2 builds a key of any size: a server's key is held to the limits of `sigverify`.
+                Ok(key)
+                    if key.modulus_bits() >= crate::rsa::MIN_MODULUS_BITS
+                        && key.exponent_bits() <= crate::rsa::MAX_EXPONENT_BITS =>
+                {
+                    self.rsa_key = Some(key);
+                }
+                Ok(_) => return fail(Alert::BadCertificate, "RSA key outside the limits"),
                 Err(alert) => {
                     return Err(Fail {
                         alert,
@@ -1741,6 +1740,12 @@ impl Handshake {
                     return fail(Alert::IllegalParameter, "X25519 share length");
                 };
                 ServerShare::X25519(u)
+            }
+            NamedGroup::X448 => {
+                let Ok(u) = <[u8; 56]>::try_from(ske.point) else {
+                    return fail(Alert::IllegalParameter, "X448 share length");
+                };
+                ServerShare::X448(u)
             }
             NamedGroup::SECP256R1 => match p256::PublicKey::from_sec1_uncompressed(ske.point) {
                 Ok(k) => ServerShare::P256(k),
@@ -1849,6 +1854,18 @@ impl Handshake {
         )
     }
 
+    /// The client's X448 share and the shared secret (RFC 8422 section 5.11: an all-zero result aborts).
+    fn x448_exchange(&mut self, peer: &[u8; 56]) -> Step<(Vec<u8>, Secret)> {
+        let mut buf = [0u8; 56];
+        self.rng.fill(&mut buf);
+        let sk = x448::SecretKey::from_random_octets(buf);
+        ct::zeroize(&mut buf);
+        let Ok(shared) = x448::diffie_hellman(&sk, peer) else {
+            return fail(Alert::IllegalParameter, "all-zero X448 shared secret");
+        };
+        Ok((sk.public_key().to_vec(), Secret(shared.as_bytes().to_vec())))
+    }
+
     /// Builds the `ClientKeyExchange` body and the premaster secret for the negotiated key exchange.
     fn client_key_exchange(&mut self, kx: KeyExchange) -> Step<(Vec<u8>, Secret)> {
         let mut w = crate::wire::Writer::new();
@@ -1899,6 +1916,7 @@ impl Handshake {
                     };
                     (sk.public_key().to_vec(), Secret(shared.as_bytes().to_vec()))
                 }
+                ServerShare::X448(peer) => self.x448_exchange(&peer)?,
                 ServerShare::P256(peer) => {
                     let sk = self.draw_p256()?;
                     let Ok(shared) = p256::ecdh(&sk, &peer) else {
@@ -2135,6 +2153,10 @@ pub(crate) const fn protection_of(bulk: Bulk) -> Tls12Protection {
         Bulk::Aes128Gcm => Tls12Protection::AesGcm128,
         Bulk::Aes256Gcm => Tls12Protection::AesGcm256,
         Bulk::ChaCha20Poly1305 => Tls12Protection::ChaCha20Poly1305,
+        Bulk::Aes128Ccm => Tls12Protection::Aes128Ccm,
+        Bulk::Aes256Ccm => Tls12Protection::Aes256Ccm,
+        Bulk::Aes128Ccm8 => Tls12Protection::Aes128Ccm8,
+        Bulk::Aes256Ccm8 => Tls12Protection::Aes256Ccm8,
         Bulk::Aes128CbcSha1 => Tls12Protection::AesCbcHmac {
             aes_key_len: 16,
             mac: MacAlg::Sha1,

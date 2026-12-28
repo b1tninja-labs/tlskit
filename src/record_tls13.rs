@@ -18,6 +18,7 @@
 use alloc::vec::Vec;
 
 use crate::aead::Aead;
+use crate::ccm::{AesCcm, AesCcm8};
 use crate::chacha::ChaCha20Poly1305;
 use crate::ct;
 use crate::error::{Alert, Error, Result};
@@ -30,8 +31,7 @@ use crate::record::{
 };
 use crate::sha2::{Sha256, Sha384};
 
-/// The TLS 1.3 cipher suites with a record protection here (RFC 9846 appendix B.4 lists the code points; the two
-/// `CCM` suites it also lists are not implemented).
+/// The TLS 1.3 cipher suites with a record protection here (RFC 9846 appendix B.4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Tls13Suite {
@@ -41,12 +41,20 @@ pub enum Tls13Suite {
     Aes256GcmSha384,
     /// `TLS_CHACHA20_POLY1305_SHA256` {0x13,0x03}.
     ChaCha20Poly1305Sha256,
+    /// `TLS_AES_128_CCM_SHA256` {0x13,0x04}.
+    Aes128CcmSha256,
+    /// `TLS_AES_128_CCM_8_SHA256` {0x13,0x05}: an 8-octet tag. Not for general use (RFC 9147 appendix B.3), and not
+    /// built for DTLS 1.3.
+    Aes128Ccm8Sha256,
 }
 
 /// How many records before the hard limit [`Tls13Sender::needs_key_update`] starts to say true.
 const KEY_UPDATE_MARGIN: u64 = 1024;
 /// 2^24.5, the AES-GCM limit of RFC 9846 section 5.5, rounded down to an integer.
 const AES_GCM_RECORD_LIMIT: u64 = 23_726_566;
+/// The record limit of the CCM suites: RFC 9846 section 5.5 states none, RFC 9147 section 4.5.3 paragraph 2 gives
+/// 2^23 packets as giving the same confidentiality margin, and this crate applies it to TLS too.
+const AES_CCM_RECORD_LIMIT: u64 = 1 << 23;
 /// RFC 9846 section 4.7.3: a sender MUST NOT exceed 2^48-1 key updates.
 const MAX_GENERATION: u64 = (1 << 48) - 1;
 
@@ -58,6 +66,8 @@ impl Tls13Suite {
             Self::Aes128GcmSha256 => 0x1301,
             Self::Aes256GcmSha384 => 0x1302,
             Self::ChaCha20Poly1305Sha256 => 0x1303,
+            Self::Aes128CcmSha256 => 0x1304,
+            Self::Aes128Ccm8Sha256 => 0x1305,
         }
     }
 
@@ -68,6 +78,8 @@ impl Tls13Suite {
             0x1301 => Some(Self::Aes128GcmSha256),
             0x1302 => Some(Self::Aes256GcmSha384),
             0x1303 => Some(Self::ChaCha20Poly1305Sha256),
+            0x1304 => Some(Self::Aes128CcmSha256),
+            0x1305 => Some(Self::Aes128Ccm8Sha256),
             _ => None,
         }
     }
@@ -76,7 +88,7 @@ impl Tls13Suite {
     #[must_use]
     pub const fn key_len(self) -> usize {
         match self {
-            Self::Aes128GcmSha256 => 16,
+            Self::Aes128GcmSha256 | Self::Aes128CcmSha256 | Self::Aes128Ccm8Sha256 => 16,
             Self::Aes256GcmSha384 | Self::ChaCha20Poly1305Sha256 => 32,
         }
     }
@@ -86,7 +98,10 @@ impl Tls13Suite {
     pub const fn hash_len(self) -> usize {
         match self {
             Self::Aes256GcmSha384 => 48,
-            Self::Aes128GcmSha256 | Self::ChaCha20Poly1305Sha256 => 32,
+            Self::Aes128GcmSha256
+            | Self::ChaCha20Poly1305Sha256
+            | Self::Aes128CcmSha256
+            | Self::Aes128Ccm8Sha256 => 32,
         }
     }
 
@@ -95,6 +110,7 @@ impl Tls13Suite {
         match self {
             Self::Aes128GcmSha256 | Self::Aes256GcmSha384 => AES_GCM_RECORD_LIMIT,
             Self::ChaCha20Poly1305Sha256 => u64::MAX,
+            Self::Aes128CcmSha256 | Self::Aes128Ccm8Sha256 => AES_CCM_RECORD_LIMIT,
         }
     }
 }
@@ -103,6 +119,8 @@ enum AeadKey {
     Gcm128(Aes128Gcm),
     Gcm256(Aes256Gcm),
     ChaCha(ChaCha20Poly1305),
+    Ccm(AesCcm),
+    Ccm8(AesCcm8),
 }
 
 impl AeadKey {
@@ -111,6 +129,8 @@ impl AeadKey {
             Self::Gcm128(a) => a,
             Self::Gcm256(a) => a,
             Self::ChaCha(a) => a,
+            Self::Ccm(a) => a,
+            Self::Ccm8(a) => a,
         }
     }
 }
@@ -119,9 +139,10 @@ impl AeadKey {
 fn expand(suite: Tls13Suite, secret: &[u8], label: &[u8], out: &mut [u8]) -> Result<()> {
     match suite {
         Tls13Suite::Aes256GcmSha384 => expand_label::<Sha384>(secret, label, &[], out),
-        Tls13Suite::Aes128GcmSha256 | Tls13Suite::ChaCha20Poly1305Sha256 => {
-            expand_label::<Sha256>(secret, label, &[], out)
-        }
+        Tls13Suite::Aes128GcmSha256
+        | Tls13Suite::ChaCha20Poly1305Sha256
+        | Tls13Suite::Aes128CcmSha256
+        | Tls13Suite::Aes128Ccm8Sha256 => expand_label::<Sha256>(secret, label, &[], out),
     }
 }
 
@@ -174,6 +195,8 @@ impl Keys {
                 Tls13Suite::ChaCha20Poly1305Sha256 => {
                     ChaCha20Poly1305::new(key).map(AeadKey::ChaCha)
                 }
+                Tls13Suite::Aes128CcmSha256 => AesCcm::new(key).map(AeadKey::Ccm),
+                Tls13Suite::Aes128Ccm8Sha256 => AesCcm8::new(key).map(AeadKey::Ccm8),
             }
             .map_err(Into::into)
         });

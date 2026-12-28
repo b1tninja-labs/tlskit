@@ -10,6 +10,7 @@
 //! | [`RsaPssSigner`] | [`RsaPrivateKey`] | `rsa_pss_rsae_sha256`, `_sha384`, `_sha512` ([`RsaPssSigner::new`]); `rsa_pss_pss_sha256`, `_sha384`, `_sha512` for an `id-RSASSA-PSS` certificate key ([`RsaPssSigner::new_pss_pss`]) | yes | yes (the only RSA signatures a `CertificateVerify` may carry) |
 //! | [`RsaPkcs1Signer`] | [`RsaPrivateKey`] | `rsa_pkcs1_sha256`, `_sha384`, `_sha512` | yes | no: refused by the TLS 1.3 server, so the type does not implement its trait |
 //! | [`EcdsaSigner`] | P-256, P-384 or P-521 [`SecretKey`](crate::p256::SecretKey) | `ecdsa_secp256r1_sha256`, `ecdsa_secp384r1_sha384`, `ecdsa_secp521r1_sha512` | yes | yes |
+//! | [`EdDsaSigner`] | Ed25519 or Ed448 [`SecretKey`](crate::ed25519::SecretKey) | `ed25519` or `ed448` (RFC 8032), the one of the key | yes, under the `ECDHE_ECDSA` suites (RFC 8422) | yes, and as a [`ClientSigner`] |
 //! | [`MlDsaSigner`] | [`MlDsaKey`] | `mldsa44`, `mldsa65` or `mldsa87`, the one of the key's parameter set (`draft-ietf-tls-mldsa-06`, work in progress) | no: the draft defines the schemes for TLS 1.3 only, so the type does not implement the TLS 1.2 trait | yes, and as a [`ClientSigner`] |
 //!
 //! # Randomness
@@ -17,7 +18,7 @@
 //! The PSS salt (as long as the digest, the length the verifier in [`crate::sigverify`] expects) is drawn from the
 //! caller's [`Random`] at every signature; a failing source is an error and no signature is produced. ECDSA is
 //! deterministic (RFC 6979, with the HMAC of [`crate::hmac`]) and PKCS#1 v1.5 has no randomness, so neither takes
-//! a `Random`. ML-DSA signs hedged (FIPS 204 section 3.4, the default of the standard) with 32 octets from the caller's
+//! a `Random`; so is `EdDSA` (RFC 8032). ML-DSA signs hedged (FIPS 204 section 3.4, the default of the standard) with 32 octets from the caller's
 //! [`Random`] per signature ([`MlDsaSigner::new`]), or deterministically ([`MlDsaSigner::deterministic`], which FIPS 204
 //! section 3.4 warns lets the signing time depend on the message). No type here reads an operating-system source.
 //!
@@ -70,6 +71,7 @@ use crate::sigverify::Hasher;
 use crate::tls::Random;
 use crate::tls12_server::{Signer as Signer12, SignerKind};
 use crate::tls13_server::Signer as Signer13;
+use crate::{ed448, ed25519};
 use crate::{p256, p384, p521};
 
 const RSA_PSS_RSAE: [SignatureScheme; 3] = [
@@ -430,6 +432,91 @@ impl Signer12 for EcdsaSigner {
 }
 
 impl Signer13 for EcdsaSigner {
+    fn scheme(&self) -> SignatureScheme {
+        self.schemes[0]
+    }
+    fn sign(&mut self, content: &[u8]) -> Result<Vec<u8>> {
+        let scheme = self.schemes[0];
+        self.sign_with(scheme, content)
+    }
+}
+
+// ---- EdDSA --------------------------------------------------------------------------------------------------------
+
+enum EdKey {
+    Ed25519(ed25519::SecretKey),
+    Ed448(ed448::SecretKey),
+}
+
+/// `PureEdDSA` (RFC 8032) over an Ed25519 or Ed448 key: `ed25519` or `ed448`, Ed448 with the empty context
+/// (RFC 8422 section 5.10).
+///
+/// Implements [`crate::tls13_server::Signer`], [`crate::tls12_server::Signer`] (kind [`SignerKind::Ecdsa`]: RFC 8422
+/// section 2.1 puts `EdDSA` certificates under the `ECDHE_ECDSA` suites), and through it [`ClientSigner`]. Deterministic. A peer
+/// offers these schemes only when its caller configured them: no default list names them.
+pub struct EdDsaSigner {
+    key: EdKey,
+    schemes: [SignatureScheme; 1],
+}
+
+impl fmt::Debug for EdDsaSigner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "EdDsaSigner(scheme {:#06x}, key redacted)",
+            self.schemes[0].0
+        )
+    }
+}
+
+impl EdDsaSigner {
+    /// An Ed25519 signer (`ed25519`).
+    #[must_use]
+    pub fn ed25519(key: ed25519::SecretKey) -> Self {
+        Self {
+            key: EdKey::Ed25519(key),
+            schemes: [crate::sigverify::ED25519],
+        }
+    }
+
+    /// An Ed448 signer (`ed448`).
+    #[must_use]
+    pub fn ed448(key: ed448::SecretKey) -> Self {
+        Self {
+            key: EdKey::Ed448(key),
+            schemes: [crate::sigverify::ED448],
+        }
+    }
+
+    /// Signs `content` with `scheme`, which must be the signer's own.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unsupported`] for any other scheme.
+    pub fn sign_with(&mut self, scheme: SignatureScheme, content: &[u8]) -> Result<Vec<u8>> {
+        if scheme != self.schemes[0] {
+            return Err(Error::Unsupported("signature scheme for this signer"));
+        }
+        Ok(match &self.key {
+            EdKey::Ed25519(k) => k.sign(content).to_vec(),
+            EdKey::Ed448(k) => k.sign(content).to_vec(),
+        })
+    }
+}
+
+impl Signer12 for EdDsaSigner {
+    fn kind(&self) -> SignerKind {
+        SignerKind::Ecdsa
+    }
+    fn schemes(&self) -> &[SignatureScheme] {
+        &self.schemes
+    }
+    fn sign(&mut self, scheme: SignatureScheme, content: &[u8]) -> Result<Vec<u8>> {
+        self.sign_with(scheme, content)
+    }
+}
+
+impl Signer13 for EdDsaSigner {
     fn scheme(&self) -> SignatureScheme {
         self.schemes[0]
     }

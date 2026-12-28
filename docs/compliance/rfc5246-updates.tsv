@@ -88,12 +88,12 @@ U8422-5.3-4	MUST	server	ECC keys in certificates are encoded as section 5.9 says
 U8422-5.4-13	MUST NOT	both	Points are uncompressed octet strings (X25519: 32 octets); the structure is not used for Ed25519 keys.	ok	review12::ske_curve_and_point_validation;tls12::server_key_exchange_ecdhe	
 U8422-5.6-4	MUST	client	A client's static ECDH certificate holds an ECDSA or EdDSA key.	ok	compliance_rfc5246::tls12_client_authentication_client_role	The client offers no static ECDH type; the certificate it sends for `ecdsa_sign` signs.
 U8422-5.9-1	MUST	both	Certificates with ECC keys follow RFC 3279 or RFC 8410.	na	-	The core reads no certificate (D8; tlskit-pki and x509kit do).
-U8422-5.9-2	MUST	both	EdDSA keys use the matching EdDSA algorithm, never ECDSA.	na	-	EdDSA is not built (D7).
+U8422-5.9-2	MUST	both	EdDSA keys use the matching EdDSA algorithm, never ECDSA.	ok	cryptokit02::eddsa_signer_and_verifier_reproduce_rfc_8032	An Ed25519 key verifies ed25519 only, an Ed448 key ed448 only.
 U8422-5.10-1	MUST NOT	both	Leading zero octets of the ECDH shared secret are kept.	ok	ec_nist::shared_secret_is_fixed_length_with_leading_zeros;review12::full_handshake_p256_every_suite	
 U8422-5.10-3	MUST	both	An all-zero X25519 shared secret aborts the handshake.	ok	review12::x25519_all_zero_shared_secret_aborts;review12::server_peer_share_validation	
 U8422-5.10-4	MUST	both	ECDSA follows X9.62, with a secure hash (SHA-256, SHA-384 or SHA-512).	ok	sigverify::every_scheme_right_key_wrong_key_content_and_signature_shapes;sigverify::version_legacy_and_unsupported_scheme_rules	SHA-1 and the pairs with a hash weaker than the curve are refused unless Policy::allow_legacy.
-U8422-5.10-5	MUST	both	EdDSA follows RFC 8032; the Ed448 context is empty.	na	-	EdDSA is not built (D7).
-U8422-5.10-6	MUST	both	EdDSA signatures use HashAlgorithm 8.	na	-	EdDSA is not built (D7).
+U8422-5.10-5	MUST	both	EdDSA follows RFC 8032; the Ed448 context is empty.	ok	cryptokit02::eddsa_signer_and_verifier_reproduce_rfc_8032	PureEdDSA of cryptokit; the context is empty.
+U8422-5.10-6	MUST	both	EdDSA signatures use HashAlgorithm 8.	ok	cryptokit02::tls12_and_dtls12_ccm_suites_x448_and_eddsa	The schemes 0x0807 and 0x0808 carry hash octet 8.
 U8422-5.11-1	MUST	both	A NIST curve public key from the peer is checked against the curve equation.	ok	review12::ske_curve_and_point_validation;review12::server_peer_share_validation	
 U8422-5.11-2	MUST	both	An all-zero X25519 or X448 result aborts.	ok	review12::x25519_all_zero_shared_secret_aborts	
 U8422-6-4	SHOULD	both	Servers support four named suites (ECDHE_RSA and ECDHE_ECDSA with AES-128-GCM and with AES-128-CBC-SHA); a client supports at least one.	partial	tls12_cbc::cbc_hmac_suites;review12::cbc_suites_full_handshake_and_records;review12::full_handshake_p256_every_suite	The two GCM suites are on by default; the two CBC-SHA suites exist but are opt in (D2, Config::with_cbc_suites).

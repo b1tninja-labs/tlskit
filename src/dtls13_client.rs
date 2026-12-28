@@ -168,9 +168,10 @@ const EXTENDED_MASTER_SECRET: u16 = 23;
 const RENEGOTIATION_INFO: u16 = 0xFF01;
 const EC_POINT_FORMATS: u16 = 11;
 
-/// The groups the DTLS 1.3 engines implement: X25519, secp256r1, secp384r1 and the ML-KEM groups (pure and hybrid).
+/// The groups the DTLS 1.3 engines implement: X25519, x448, secp256r1, secp384r1 and the ML-KEM groups (pure and
+/// hybrid).
 pub(crate) fn dtls13_group(g: u16) -> bool {
-    matches!(g, 0x001D | 0x0017 | 0x0018)
+    matches!(g, 0x001D | 0x001E | 0x0017 | 0x0018)
         || crate::tls13_kem::KemGroup::from_code_point(g).is_some()
 }
 
@@ -413,7 +414,10 @@ impl<A: Authenticator> Client<A> {
             ));
         }
         if config.cipher_suites.is_empty()
-            || config.cipher_suites.iter().any(|s| s.hash().is_none())
+            || config
+                .cipher_suites
+                .iter()
+                .any(|s| s.hash().is_none() || *s == CipherSuite::AES_128_CCM_8_SHA256)
             || config.groups.is_empty()
             || config.groups.iter().any(|g| !dtls13_group(g.0))
             || config.signature_algorithms.is_empty()
@@ -492,6 +496,9 @@ impl<A: Authenticator> Client<A> {
         let e = match draw_group_secret(self.rng.as_mut(), group)? {
             crate::tls::GroupSecret::X25519(s) => {
                 Ephemeral::X25519(crate::x25519::SecretKey::from_random_octets(s))
+            }
+            crate::tls::GroupSecret::X448(s) => {
+                Ephemeral::X448(crate::x448::SecretKey::from_random_octets(s))
             }
             crate::tls::GroupSecret::P256(s) => {
                 Ephemeral::P256(crate::p256::SecretKey::from_random_octets(&s)?)

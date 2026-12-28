@@ -23,7 +23,9 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::dtls13_keys::{FORGERY_LIMIT, KEY_UPDATE_MARGIN, Protection, last_nonzero, send_limit};
+use crate::dtls13_keys::{
+    FORGERY_LIMIT, KEY_UPDATE_MARGIN, Protection, forgery_limit, last_nonzero, send_limit,
+};
 use crate::error::{Error, Result};
 use crate::record::{
     MAX_PLAINTEXT_LEN, ReplayCheck, ReplayWindow, TLS13_MAX_CIPHERTEXT_LEN, Tls13Suite,
@@ -923,8 +925,8 @@ impl Dtls13Receiver {
         self.extra_cids.retain(|c| c != cid);
     }
 
-    /// Lowers the number of authentication failures a key may see before the receiver closes. The RFC limit is 2^36
-    /// and cannot be raised.
+    /// Lowers the number of authentication failures a key may see before the receiver closes. The RFC limit is 2^36,
+    /// and 2^23.5 for an AES-128-CCM key whatever is set here; it cannot be raised.
     ///
     /// # Errors
     ///
@@ -1019,9 +1021,11 @@ impl Dtls13Receiver {
     #[must_use]
     pub fn forgery_status(&self, epoch: u64) -> Option<ForgeryStatus> {
         let n = self.forgery_count(epoch)?;
-        Some(if n > self.forgery_limit {
+        let suite = self.epochs.iter().find(|e| e.epoch == epoch)?.keys.suite();
+        let limit = self.forgery_limit.min(forgery_limit(suite));
+        Some(if n > limit {
             ForgeryStatus::Exceeded
-        } else if n >= self.forgery_limit.div_ceil(2) {
+        } else if n >= limit.div_ceil(2) {
             ForgeryStatus::KeyUpdateAdvised
         } else {
             ForgeryStatus::Ok
@@ -1147,6 +1151,9 @@ impl Dtls13Receiver {
             aad.extend_from_slice(&l.to_be_bytes());
         }
 
+        let limit = limit.min(forgery_limit(e.keys.suite()));
+        // The tag is the whole `tag_len`: the body is at least `MIN_CIPHERTEXT_LEN` (checked above), and GCM's
+        // `open_detached` would accept a shorter one.
         let tag_len = e.keys.aead().tag_len();
         let split = c.body.len().saturating_sub(tag_len);
         let (ciphertext, tag) = c.body.split_at(split);

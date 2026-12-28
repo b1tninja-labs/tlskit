@@ -453,29 +453,18 @@ fn expand_matches_reference_around_block_multiples() {
     go::<Sha512>();
 }
 
-/// The PRK length rule: exactly `HashLen` octets is accepted, one less is not, longer is accepted.
-/// Kills `hkdf.prk.le`, `hkdf.prk.lt_plus`, `hkdf.prk.lt_minus`, `hkdf.prk.none`.
+/// A PRK of any length is taken (`cryptokit` 0.2: RFC 5869's floor of `HashLen` is a policy there, and every PRK of
+/// this crate's key schedules is a digest long); the output limit still holds.
 #[test]
 fn expand_prk_length_boundary() {
     fn go<H: Hash>() {
         let n = H::OUTPUT_LEN;
         let mut out = [0u8; 10];
-        assert!(expand::<H>(&vec![1u8; n], b"", &mut out).is_ok());
-        assert!(expand::<H>(&vec![1u8; n + 1], b"", &mut out).is_ok());
-        assert!(matches!(
-            expand::<H>(&vec![1u8; n - 1], b"", &mut out),
-            Err(Error::Invalid(_))
-        ));
-        assert!(matches!(
-            expand::<H>(&[], b"", &mut out),
-            Err(Error::Invalid(_))
-        ));
-        // Checked before the output length: a short PRK with an over-long output is `Invalid`.
+        for len in [0, n - 1, n, n + 1] {
+            assert!(expand::<H>(&vec![1u8; len], b"", &mut out).is_ok());
+        }
         let mut over = vec![0u8; 255 * n + 1];
-        assert!(matches!(
-            expand::<H>(&vec![1u8; n - 1], b"", &mut over),
-            Err(Error::Invalid(_))
-        ));
+        assert!(expand::<H>(&vec![1u8; n], b"", &mut over).is_err());
     }
     go::<Sha1>();
     go::<Sha256>();

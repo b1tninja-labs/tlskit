@@ -92,14 +92,14 @@
 //! | Layer | Modules |
 //! |---|---|
 //! | Hashes and MACs | `hash`, `sha1`, `sha2`, `sha3` (FIPS 202: SHA3-224 to SHA3-512, SHAKE128, SHAKE256), `hmac`, `hkdf`, `prf`, `md5` (for TLS 1.0 and 1.1 only) |
-//! | Symmetric ciphers | `aes`, `cbc`, `gcm`, `chacha`, `aead` |
-//! | Public key | `bignum`, `rsa` (verify; PKCS#1 v1.5 encryption and decryption only for the flagged RSA key exchange), `x25519`, `ffdhe` (RFC 7919 groups), `mlkem` (FIPS 203: ML-KEM-512, ML-KEM-768, ML-KEM-1024), `p256`, `p384`, `p521`, `ecdsa`, `mldsa` (FIPS 204: ML-DSA-44, ML-DSA-65, ML-DSA-87), `sigverify` (signature check for an Authenticator), `lms` (RFC 8554 LM-OTS, LMS and HSS hash-based signatures), `xmss` (RFC 8391 XMSS and XMSS^MT) |
+//! | Symmetric ciphers | `aes`, `cbc`, `gcm`, `ccm`, `chacha`, `aead` |
+//! | Public key | `bignum`, `rsa` (verify; PKCS#1 v1.5 encryption and decryption only for the flagged RSA key exchange), `x25519`, `x448`, `ed25519`, `ed448`, `ffdhe` (RFC 7919 groups), `mlkem` (FIPS 203: ML-KEM-512, ML-KEM-768, ML-KEM-1024), `p256`, `p384`, `p521`, `ecdsa`, `mldsa` (FIPS 204: ML-DSA-44, ML-DSA-65, ML-DSA-87), `sigverify` (signature check for an Authenticator), `lms` (RFC 8554 LM-OTS, LMS and HSS hash-based signatures), `xmss` (RFC 8391 XMSS and XMSS^MT) |
 //! | Certificate keys and pins (feature `pki`) | `spki` (a certificate's public key in the `sigverify` shape, SHA-256 fingerprints and pins), `pin` (`SpkiPinAuthenticator`) |
 //! | Support | `ct` (constant time, zeroise), `error`, `wire` (bounds-checked reader and writer) |
 //! | Record layer | `record` (TLS 1.2, TLS 1.3 and DTLS 1.2 records, replay window, handshake reassembly) |
 //! | Front end | `tls` (one client for TLS 1.3 and TLS 1.2, one validated `Config`, one fallible `Random`; the combined test-peer server) |
 //! | Handshake engines | `tls13` (client, over handshake messages and over records), `tls12` (client), `tls12_msg` (TLS 1.2 message codecs), `tls10` (**deprecated** TLS 1.0 and 1.1 client, opt-in only, RFC 8996) |
-//! | Server test peers | `tls13_server`, `tls12_server`, `tls13_server_resume`, `tls12_server_resume`, `dtls_server` (the resume modules hold the resumption settings of the two TLS servers), `tls10_server` (the deprecated TLS 1.0 and 1.1 peer), `signer` (ready-made RSA and ECDSA signers for them) |
+//! | Server test peers | `tls13_server`, `tls12_server`, `tls13_server_resume`, `tls12_server_resume`, `dtls_server` (the resume modules hold the resumption settings of the two TLS servers), `tls10_server` (the deprecated TLS 1.0 and 1.1 peer), `signer` (ready-made RSA, ECDSA, `EdDSA` and ML-DSA signers for them) |
 //! | DTLS 1.2 | `dtls` (client engine over datagrams), `dtls_server` (server test peer), `dtls_assoc` (the caller-side association table of RFC 6347 section 4.2.8), `dtls_frag`, `dtls_cookie`, `dtls_timer` |
 //! | DTLS 1.3 | `dtls13` (the record layer: unified header, epochs and record numbers, record number encryption, AEAD protection, replay windows, usage limits), `dtls13_client` and `dtls13_server` (handshake engines over datagrams: cookie exchange, flights, ACK and retransmission, `KeyUpdate`, `NewSessionTicket`), `dtls13_assoc` (the caller-side association table of RFC 9147 section 5.11), `dtls_dual` (the dual-stack DTLS 1.2 / 1.3 client and server), `dtls13_psk` (PSKs, resumption from tickets, 0-RTT early data and the server's ticket and replay policy over those engines, all opt-in; the private `dtls13_flight` and `dtls13_handshake` hold the flight layer and the shared state) |
 //! | Documentation | `guide` (the usage guide, with examples that are compiled and run as doctests) |
@@ -118,8 +118,8 @@ extern crate alloc;
 // The cryptographic primitives, from `cryptokit`, under the paths this crate has always had. `cbc` and `hkdf` are
 // modules of their own below: they re-export the primitive and add what is TLS's.
 pub use cryptokit::{
-    aead, aes, bignum, chacha, ct, ecdsa, ffdhe, gcm, hash, hmac, lms, md5, mldsa, mlkem, p256,
-    p384, p521, rsa, sha1, sha2, sha3, x25519, xmss,
+    aead, aes, bignum, ccm, chacha, ct, ecdsa, ed448, ed25519, ffdhe, gcm, hash, hmac, lms, md5,
+    mldsa, mlkem, p256, p384, p521, rsa, sha1, sha2, sha3, x448, x25519, xmss,
 };
 
 pub mod auth;

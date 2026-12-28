@@ -248,13 +248,15 @@ pub fn load_chain(pem_text: &str) -> Result<Vec<Vec<u8>>, String> {
 pub fn server_signer12(
     key: key::PrivateKey,
 ) -> Result<Box<dyn tlskit::tls12_server::Signer + Send>, String> {
-    use tlskit::signer::{EcdsaSigner, RsaPkcs1Signer};
+    use tlskit::signer::{EcdsaSigner, EdDsaSigner, RsaPkcs1Signer};
     Ok(match key {
         key::PrivateKey::Rsa(k) => Box::new(RsaPkcs1Signer::new(k)),
         key::PrivateKey::RsaPss { key, hash } => Box::new(pss_pss_signer(key, hash)?),
         key::PrivateKey::P256(k) => Box::new(EcdsaSigner::p256(k)),
         key::PrivateKey::P384(k) => Box::new(EcdsaSigner::p384(k)),
         key::PrivateKey::P521(k) => Box::new(EcdsaSigner::p521(k)),
+        key::PrivateKey::Ed25519(k) => Box::new(EdDsaSigner::ed25519(k)),
+        key::PrivateKey::Ed448(k) => Box::new(EdDsaSigner::ed448(k)),
         key::PrivateKey::MlDsa(_) => {
             return Err("an ML-DSA key signs TLS 1.3 only, not TLS 1.2 or DTLS 1.2".to_owned());
         }
@@ -312,7 +314,7 @@ pub fn client_credential(
     key_text: &str,
 ) -> Result<tlskit::auth::ClientCredential, String> {
     use tlskit::auth::ClientSigner;
-    use tlskit::signer::{EcdsaSigner, RsaPkcs1Signer, RsaPssSigner};
+    use tlskit::signer::{EcdsaSigner, EdDsaSigner, RsaPkcs1Signer, RsaPssSigner};
     let signer: Box<dyn ClientSigner + Send> = match load_private_key(key_text)? {
         key::PrivateKey::Rsa(k) => Box::new(RsaClientSigner {
             pss: RsaPssSigner::new(k.clone(), tlskit_io::random::boxed()),
@@ -330,6 +332,8 @@ pub fn client_credential(
         key::PrivateKey::P256(k) => Box::new(EcdsaSigner::p256(k)),
         key::PrivateKey::P384(k) => Box::new(EcdsaSigner::p384(k)),
         key::PrivateKey::P521(k) => Box::new(EcdsaSigner::p521(k)),
+        key::PrivateKey::Ed25519(k) => Box::new(EdDsaSigner::ed25519(k)),
+        key::PrivateKey::Ed448(k) => Box::new(EdDsaSigner::ed448(k)),
         key::PrivateKey::MlDsa(k) => Box::new(tlskit::signer::MlDsaSigner::new(
             *k,
             tlskit_io::random::boxed(),

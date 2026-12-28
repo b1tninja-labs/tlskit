@@ -59,6 +59,7 @@ pub fn digest(alg: HashAlg, msg: &[u8]) -> Vec<u8> {
         HashAlg::Sha256 => sha256(msg),
         HashAlg::Sha384 => sha384(msg),
         HashAlg::Sha512 => sha512(msg),
+        _ => panic!("no test hashes with {alg:?}"),
     }
 }
 

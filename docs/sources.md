@@ -51,7 +51,7 @@ Nothing here quotes a specification. Status was confirmed with `rfc_info` before
 | RFC 8439, ChaCha20 and Poly1305 (2018-06, informational, current) | The ChaCha20-Poly1305 AEAD and vectors | **Status:** obsoletes RFC 7539. **Outline:** §2.1.1, §2.2.1, §2.3.2, §2.4.2, §2.5.2, §2.6.2, §2.8.2, Appendix A.1 to A.5. Not read |
 | RFC 7748, Elliptic Curves for Security (2016-01, informational) | X25519 | **Status confirmed.** **Outline:** §5, §5.1 (side channels), §5.2 (vectors), §6.1. Not read |
 | RFC 8017, PKCS #1 v2.2 (2016-11, informational, current) | RSA verification, and the flagged PKCS#1 v1.5 encryption | **Status:** obsoletes RFC 3447. **Outline:** §3.1, §4.1, §4.2, §5.1.1, §5.1.2, §5.2.1, §5.2.2, §7.2.1, §7.2.2, §8.1.1, §8.1.2, §8.2.1, §8.2.2, §9.1, §9.1.2, §9.2, Appendix B.2.1. Read through `rfc_read`; the sections listed in `docs/notes/audit-rsa.md` were compared with the code step by step (2026-12-04), Appendix B.2.1 was read at merge |
-| RFC 8032, EdDSA (2017-01, informational) | Only if ROADMAP D7 says yes | **Status confirmed.** Not read |
+| RFC 8032, EdDSA (2017-01, informational) | Ed25519 and Ed448 (M17) | **Status confirmed.** Read: §7.1 (tests 1 and 2) and §7.4 ("Blank", "1 octet"), the vectors of `tests/cryptokit02.rs`; see "What cryptokit 0.2.0 unblocks" below |
 | FIPS 180-4, FIPS 197, FIPS 186-5, NIST SP 800-38A, SP 800-38D, SP 800-186 | The defining standards and vectors for SHA, AES, ECDSA and curves, CBC, GCM | **Unverified:** `nist_info` and `nist_search` errored on 2026-12-04, and the server describes its nist corpus as the PIV family. When a row needs one, read the pinned PDF under `D:\reference` with `pdftotext` and record it here |
 | ITU-T X.690 (DER) | The DER ECDSA signature form | **Unverified:** the `itu_*` tool was not consulted |
 
@@ -1117,3 +1117,25 @@ Read through `rfc_read`:
 RFC 5246 section 7.4.8 (CertificateVerify covers the handshake messages before it) and section 7.4.9 (the Finished verifies that the key exchange and authentication
 processes were successful; its recipients MUST verify it), read with `rfc_read RFC5246§7.4.8` and `RFC5246§7.4.9`. The same sections of RFC 4346 (TLS 1.1) were
 located with `rfc_outline`; their text was not read again for this change.
+
+## What cryptokit 0.2.0 unblocks (branch `cryptokit-02-eddsa-ccm`, 2026-12-27)
+
+The primitives are `cryptokit` 0.2.0's (`ed25519`, `ed448`, `x448`, `ccm`, the RSA CRT key). Read for the protocol use:
+
+- IANA `tls-parameters`: cipher suites 0x1304, 0x1305 and 0xC0AC to 0xC0AF; signature schemes 0x0807 (`ed25519`) and
+  0x0808 (`ed448`); supported group 30 (`x448`).
+- RFC 9846: §4.3.3 (the `EdDSA` schemes are PureEdDSA), §4.3.8.2 (the `x448` share is 56 octets), §7.4.2 (abort on an
+  all-zero shared secret), §B.4 (the CCM suites), §5.5 (record limits, none given for CCM).
+- RFC 9147: §4.2.3 (the sequence number mask of the AES suites), §4.5.3 (2^23 records and 2^23.5 failed records for
+  AES-128-CCM, applied; `TLS_AES_128_CCM_8_SHA256` MUST NOT be used without further safeguards, so DTLS 1.3 refuses it),
+  appendix B.3. The 2^23 record limit is applied to TLS 1.3 too, by this library's choice.
+- RFC 7251 §2 (the `ECDHE_ECDSA` CCM suites of TLS 1.2, SHA-256 PRF for the AES-256 ones too); RFC 6655 §3 (nonce: 4
+  octet salt and 8 explicit octets).
+- RFC 8422 (superseded by RFC 9846; what TLS 1.2 is built from here): §5.9 (an Ed25519 key uses `ed25519`), §5.10 (Ed448
+  with the empty context), §5.11 (all-zero result).
+- RFC 8410: §3, §4, §7 (encodings), §10.1 and §10.3 (the example keys, the vectors of `tlskit-pki/tests/eddsa.rs`).
+- RFC 8017 §3.2 (the CRT representation of an RSA private key).
+
+- RFC 9325 §4.5 paragraph 6 (a server's RSA certificate has at least 2048 bits). Not applied: the floor held here for a
+  peer's RSA key is 1024 bits with an exponent of at most 256 bits, what 0.2.0 of this library had through `cryptokit`
+  0.1.0, because `cryptokit` 0.2.0 holds neither.

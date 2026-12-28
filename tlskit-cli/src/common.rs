@@ -66,12 +66,12 @@ pub fn client_flags() -> Vec<Flag> {
         Flag {
             name: "groups",
             value: Some("a,b"),
-            help: "key exchange groups: x25519, secp256r1, secp384r1, secp521r1, ffdhe2048..ffdhe8192, mlkem512, mlkem768, mlkem1024 (draft-ietf-tls-mlkem, a work in progress), x25519mlkem768, secp256r1mlkem768, secp384r1mlkem1024 (RFC 10024); the ffdhe and ML-KEM groups are for TLS 1.3 only and in no default (default: x25519, secp256r1, secp384r1)",
+            help: "key exchange groups: x25519, x448, secp256r1, secp384r1, secp521r1, ffdhe2048..ffdhe8192, mlkem512, mlkem768, mlkem1024 (draft-ietf-tls-mlkem, a work in progress), x25519mlkem768, secp256r1mlkem768, secp384r1mlkem1024 (RFC 10024); the ffdhe and ML-KEM groups are for TLS 1.3 only and in no default (default: x25519, secp256r1, secp384r1)",
         },
         Flag {
             name: "sigalgs",
             value: Some("a,b"),
-            help: "signature schemes to offer, by name: rsa_pkcs1_sha256/384/512, ecdsa_secp256r1_sha256, ecdsa_secp384r1_sha384, ecdsa_secp521r1_sha512, rsa_pss_rsae_sha256/384/512, rsa_pss_pss_sha256/384/512 (default: the crate's list, which has no ecdsa_secp521r1_sha512 and no rsa_pss_pss_*)",
+            help: "signature schemes to offer, by name: rsa_pkcs1_sha256/384/512, ecdsa_secp256r1_sha256, ecdsa_secp384r1_sha384, ecdsa_secp521r1_sha512, rsa_pss_rsae_sha256/384/512, rsa_pss_pss_sha256/384/512, ed25519, ed448 (default: the crate's list, which has no ecdsa_secp521r1_sha512, no rsa_pss_pss_*, no ed25519 and no ed448)",
         },
         Flag {
             name: "ems",
@@ -371,7 +371,7 @@ pub fn groups(args: &Args) -> Result<Option<Vec<u16>>, String> {
                 .iter()
                 .map(|n| {
                     names::group_from_name(n).ok_or_else(|| {
-                        format!("--groups: unknown group `{n}` (x25519, secp256r1, secp384r1, secp521r1, ffdhe2048 to ffdhe8192, mlkem512, mlkem768, mlkem1024, x25519mlkem768, secp256r1mlkem768, secp384r1mlkem1024)")
+                        format!("--groups: unknown group `{n}` (x25519, x448, secp256r1, secp384r1, secp521r1, ffdhe2048 to ffdhe8192, mlkem512, mlkem768, mlkem1024, x25519mlkem768, secp256r1mlkem768, secp384r1mlkem1024)")
                     })
                 })
                 .collect()
