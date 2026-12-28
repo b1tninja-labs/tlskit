@@ -119,8 +119,9 @@ fn vname(v: ProtocolVersion) -> &'static str {
     }
 }
 
-/// The groups probed for TLS 1.2 (and for TLS 1.3, which adds the finite-field groups of RFC 7919).
-const GROUPS: [u16; 4] = [0x001d, 0x0017, 0x0018, 0x0019];
+/// The groups probed for TLS 1.2 (and for TLS 1.3, which adds the finite-field groups of RFC 7919): x25519, the three
+/// NIST curves and x448.
+const GROUPS: [u16; 5] = [0x001d, 0x0017, 0x0018, 0x0019, 0x001e];
 const GROUPS_FFDHE: [u16; 5] = [0x0100, 0x0101, 0x0102, 0x0103, 0x0104];
 /// The ML-KEM groups (TLS 1.3 only): the pure ones of draft-ietf-tls-mlkem and the hybrids of RFC 10024.
 const GROUPS_MLKEM: [u16; 6] = [0x0200, 0x0201, 0x0202, 0x11ec, 0x11eb, 0x11ed];
@@ -129,15 +130,19 @@ const GROUPS_LEGACY: [u16; 3] = [0x001d, 0x0017, 0x0018];
 /// The AES-CBC-SHA ECDHE suites of TLS 1.0 and 1.1.
 const SUITES_LEGACY: [u16; 4] = [0xc009, 0xc00a, 0xc013, 0xc014];
 /// The signature schemes probed: the ECDSA schemes (with `ecdsa_secp521r1_sha512`), `rsa_pss_rsae_*` and the three
-/// `rsa_pss_pss_*` schemes of an `id-RSASSA-PSS` key; TLS 1.2 adds the PKCS#1 v1.5 schemes.
-const SIGS_13: [u16; 9] = [
-    0x0403, 0x0503, 0x0603, 0x0804, 0x0805, 0x0806, 0x0809, 0x080a, 0x080b,
+/// `rsa_pss_pss_*` schemes of an `id-RSASSA-PSS` key, `ed25519` and `ed448`; TLS 1.2 adds the PKCS#1 v1.5 schemes.
+const SIGS_13: [u16; 11] = [
+    0x0403, 0x0503, 0x0603, 0x0807, 0x0808, 0x0804, 0x0805, 0x0806, 0x0809, 0x080a, 0x080b,
 ];
-const SIGS_12: [u16; 12] = [
-    0x0403, 0x0503, 0x0603, 0x0804, 0x0805, 0x0806, 0x0809, 0x080a, 0x080b, 0x0401, 0x0501, 0x0601,
+const SIGS_12: [u16; 14] = [
+    0x0403, 0x0503, 0x0603, 0x0807, 0x0808, 0x0804, 0x0805, 0x0806, 0x0809, 0x080a, 0x080b, 0x0401,
+    0x0501, 0x0601,
 ];
-const SUITES_13: [u16; 3] = [0x1301, 0x1302, 0x1303];
-const SUITES_12: [u16; 6] = [0xc02b, 0xc02c, 0xc02f, 0xc030, 0xcca8, 0xcca9];
+/// The AES-GCM, ChaCha20-Poly1305 and CCM suites (RFC 9846 appendix B.4; RFC 7251 for TLS 1.2, ECDSA only).
+const SUITES_13: [u16; 5] = [0x1301, 0x1302, 0x1303, 0x1304, 0x1305];
+const SUITES_12: [u16; 10] = [
+    0xc02b, 0xc02c, 0xc02f, 0xc030, 0xcca8, 0xcca9, 0xc0ac, 0xc0ad, 0xc0ae, 0xc0af,
+];
 
 /// Where every attempt of one run goes: the way to the server and the address the first connection chose.
 struct Way<'a> {
@@ -327,11 +332,16 @@ pub fn run(args: &Args) -> i32 {
     let workers = usize::try_from(conc).unwrap_or(1);
 
     // Stage 1: versions. The first attempt also tells whether the server is reachable at all.
-    // The version attempts offer every scheme probed below, so that a server whose key needs `ecdsa_secp521r1_sha512` or
-    // an `rsa_pss_pss_*` scheme (which the default list lacks) is still found to speak the version.
+    // The version attempts offer every suite, group and scheme probed below (the ffdhe and ML-KEM groups aside), so that a
+    // server limited to CCM, to x448, or to a key of `ecdsa_secp521r1_sha512`, `rsa_pss_pss_*` or EdDSA (none of which the
+    // default lists have) is still found to speak the version.
     let mut v13 = cand("version", "TLS 1.3".into(), ProtocolVersion::Tls13);
+    v13.suites = SUITES_13.to_vec();
+    v13.groups = GROUPS.to_vec();
     v13.sigalgs = SIGS_13.to_vec();
     let mut v12 = cand("version", "TLS 1.2".into(), ProtocolVersion::Tls12);
+    v12.suites = SUITES_12.to_vec();
+    v12.groups = GROUPS.to_vec();
     v12.sigalgs = SIGS_12.to_vec();
     let mut versions = vec![v13, v12];
     if args.flag("legacy-tls") {
@@ -344,7 +354,9 @@ pub fn run(args: &Args) -> i32 {
         .filter(|(_, o)| *o == Outcome::Accepted)
         .map(|(c, _)| c.version)
         .collect();
-    // Stage 2: for each accepted version, suites, groups and signature schemes, each offered alone.
+    // Stage 2: for each accepted version, suites, groups and signature schemes, each offered alone in its own dimension.
+    // The other dimensions offer everything probed (the ffdhe and ML-KEM groups aside), so that a server limited to CCM
+    // or to x448 does not make every other line read as a refusal.
     let mut stage2 = Vec::new();
     for v in &ok_versions {
         let (suites, sigs): (&[u16], &[u16]) = match v {
@@ -363,28 +375,36 @@ pub fn run(args: &Args) -> i32 {
             ProtocolVersion::Tls12 => GROUPS.to_vec(),
             ProtocolVersion::Tls10 | ProtocolVersion::Tls11 => GROUPS_LEGACY.to_vec(),
         };
-        for s in suites {
-            let mut c = cand("suite", names::suite(*s), *v);
-            c.suites = vec![*s];
+        let classic: &[u16] = match v {
+            ProtocolVersion::Tls13 | ProtocolVersion::Tls12 => &GROUPS,
+            ProtocolVersion::Tls10 | ProtocolVersion::Tls11 => &GROUPS_LEGACY,
+        };
+        let offer = |category, name| {
+            let mut c = cand(category, name, *v);
+            c.suites = suites.to_vec();
+            c.groups = classic.to_vec();
             c.sigalgs = sigs.to_vec();
+            c
+        };
+        for s in suites {
+            let mut c = offer("suite", names::suite(*s));
+            c.suites = vec![*s];
             stage2.push(c);
         }
         for g in groups {
-            let mut c = cand("group", names::group(g), *v);
+            let mut c = offer("group", names::group(g));
             c.groups = vec![g];
-            c.sigalgs = sigs.to_vec();
             stage2.push(c);
         }
         for s in sigs {
-            let mut c = cand("sigalg", names::scheme(*s), *v);
+            let mut c = offer("sigalg", names::scheme(*s));
             c.sigalgs = vec![*s];
             stage2.push(c);
         }
         // RFC 6066 section 8: asked of TLS 1.3 and TLS 1.2 only; the legacy engine does not read the message.
         if matches!(v, ProtocolVersion::Tls13 | ProtocolVersion::Tls12) {
-            let mut c = cand("status", "certificate_status (OCSP)".into(), *v);
+            let mut c = offer("status", "certificate_status (OCSP)".into());
             c.ocsp = true;
-            c.sigalgs = sigs.to_vec();
             stage2.push(c);
         }
     }

@@ -20,7 +20,7 @@ flag, a missing value, a value given to a switch, a repeated flag and a wrong po
 |---|---|
 | `tlskit connect HOST:PORT` | TCP + TLS client over the facade `tls::Client` (TLS 1.3 and 1.2) and `TcpDriver`; an IPv6 target is `[::1]:443` (unbracketed IPv6 is a usage error) |
 | `tlskit listen PORT --cert chain.pem --key key.pem` | the test-peer servers (`tls13_server`, `tls12_server`), **lab use only, not hardened (D3)** |
-| `tlskit dtls connect HOST:PORT` / `tlskit dtls listen PORT` | `dtls::Client` / `dtls_server::Server` over `UdpDriver`, `--mtu` |
+| `tlskit dtls connect HOST:PORT` / `tlskit dtls listen PORT` | `dtls::Client` (or `dtls13_client::Client` with `--dtls-version 1.3`) / `dtls_server::Server` over `UdpDriver`, `--mtu` |
 | `tlskit probe HOST:PORT` | which versions, suites, groups and signature schemes a server accepts |
 | `tlskit inspect FILE\|-` | decode a captured TLS record stream or DTLS datagrams |
 | `tlskit cert FILE` | display-only summary and fingerprints of a PEM or DER certificate |

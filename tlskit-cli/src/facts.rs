@@ -396,10 +396,10 @@ pub fn versions() -> Vec<Item> {
     v.push(Item {
         code: wire_version("DTLS 1.3"),
         name: "DTLS 1.3".to_owned(),
-        versions: Vec::new(),
+        versions: vec!["dtls connect"],
         default: false,
-        class: "library",
-        note: "in the library (tlskit::dtls13_client, tlskit::dtls13_server); no command of this tool speaks it"
+        class: "opt-in",
+        note: "dtls connect --dtls-version 1.3 (a client; dtls listen speaks DTLS 1.2 only)"
             .to_owned(),
         iana: None,
     });

@@ -9,6 +9,7 @@ tlskit connect example.org:443 --pin spki-sha256:9f2c...    # report on stderr, 
 tlskit connect lab:4433 --insecure --json                   # one JSON object per line; the last is the result
 tlskit listen 4433 --cert chain.pem --key key.pem           # test peer, LAB USE ONLY (alias: serve)
 tlskit dtls connect lab:4444 --insecure --send ping
+tlskit dtls connect lab:4444 --dtls-version 1.3 --insecure  # DTLS 1.3 (the default is 1.2)
 tlskit probe lab:4433                                       # versions, suites, groups, signature schemes accepted
 tlskit inspect capture.hex                                  # decode a captured record stream (nothing is decrypted)
 tlskit cert chain.pem                                       # display-only summary, fingerprints, the --pin text

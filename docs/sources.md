@@ -1164,6 +1164,11 @@ The primitives are `cryptokit` 0.2.0's (`ed25519`, `ed448`, `x448`, `ccm`, the R
 - RFC 8410: §3, §4, §7 (encodings), §10.1 and §10.3 (the example keys, the vectors of `tlskit-pki/tests/eddsa.rs`).
 - RFC 8017 §3.2 (the CRT representation of an RSA private key).
 
+`tlskit probe` and `dtls connect --dtls-version 1.3` (branch `w3e-cli-diagnostics`) add no code point and no upgrade
+exchange: `probe` offers the values of the IANA reading above (0x1304, 0x1305, 0xC0AC to 0xC0AF, 0x0807, 0x0808, 30), and
+the command runs the engines of the DTLS 1.3 sections of this file. The test certificate `tlskit-cli/tests/data/ed25519.*`
+is a throwaway made with `openssl req -x509 -newkey ed25519`.
+
 - RFC 9325 §4.5 paragraph 6 (a server's RSA certificate has at least 2048 bits). Not applied: the floor held here for a
   peer's RSA key is 1024 bits with an exponent of at most 256 bits, what 0.2.0 of this library had through `cryptokit`
   0.1.0, because `cryptokit` 0.2.0 holds neither.

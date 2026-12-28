@@ -186,7 +186,7 @@ impl Ctx<'_> {
     }
 }
 
-/// Reads `--cert` and `--key`: both or neither.
+/// Reads `--cert` and `--key`: both or neither, and the key must be the leaf's (checked before any connection).
 fn load_client_cert(args: &Args) -> Result<Option<ClientCert>, Failure> {
     let (cert, key) = (args.value("cert"), args.value("key"));
     let (Some(cert), Some(key)) = (cert, key) else {
@@ -201,8 +201,14 @@ fn load_client_cert(args: &Args) -> Result<Option<ClientCert>, Failure> {
         std::fs::read_to_string(key).map_err(|e| Failure::usage(format!("--key {key}: {e}")))?;
     let chain = crate::certs::load_chain(&cert_text)
         .map_err(|e| Failure::usage(format!("--cert {cert}: {e}")))?;
-    crate::certs::load_private_key(&key_text)
+    let loaded = crate::certs::load_private_key(&key_text)
         .map_err(|e| Failure::usage(format!("--key {key}: {e}")))?;
+    tlskit_pki::credential::Credential::new(chain.clone(), loaded).map_err(|e| {
+        Failure::usage(format!(
+            "--cert {}, --key {key}: {e}",
+            args.value("cert").unwrap_or_default()
+        ))
+    })?;
     Ok(Some((chain, key_text)))
 }
 
