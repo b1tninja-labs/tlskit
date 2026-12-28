@@ -29,8 +29,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::auth::{
-    Authenticator, CertificateRequestPolicy, ClientCredential, ProtocolVersion, ServerAuth,
-    SignatureScheme, Verdict,
+    Authenticator, CertificateEntryExtensions, CertificateRequestPolicy, ClientCredential,
+    ProtocolVersion, ServerAuth, SignatureScheme, Verdict,
 };
 use crate::ct;
 use crate::dtls_frag::{Limits, Message};
@@ -1314,12 +1314,23 @@ impl<A: Authenticator> Client<A> {
         if m.entries.is_empty() {
             return Err(Error::Alert(Alert::DecodeError));
         }
-        tls13_msg::refuse_cert_with_extern_psk(&m.entries)?;
-        if m.entries.iter().any(|(_, x)| !x.is_empty()) {
-            // Nothing that belongs in a Certificate entry (status_request, SCTs) was requested.
-            return Err(Error::Alert(Alert::UnsupportedExtension));
-        }
+        // This client asks for nothing that belongs in a Certificate entry (status_request, SCTs).
+        tls13_msg::check_entry_extensions(&m.entries, &[])?;
         self.chain = m.entries.iter().map(|(c, _)| c.to_vec()).collect();
+        let entries = tls13_msg::owned_entry_extensions(&m.entries);
+        let verdict = self
+            .auth
+            .on_server_certificate_extensions(&CertificateEntryExtensions {
+                version: ProtocolVersion::Tls13,
+                server_name: self.cfg.server_name.as_deref(),
+                certificates: self.chain.iter().map(Vec::as_slice).collect(),
+                entries: &entries,
+            });
+        match verdict {
+            Verdict::Accept => {}
+            Verdict::Reject(a) => return Err(Error::Alert(a)),
+            Verdict::Defer => return Err(Error::Alert(Alert::InternalError)),
+        }
         self.transcript.push(whole_msg);
         self.cert_th = self.transcript.current()?;
         self.st = St::WaitCertificateVerify;
@@ -1745,5 +1756,47 @@ mod tests {
             let got = client(Config::default()).on_server_hello(0, &sh, &[]);
             assert_eq!(got, unsupported, "{extension:?}");
         }
+    }
+
+    /// Counts the calls of the entry extension hook and rejects each.
+    struct RejectEntries(usize);
+
+    impl Authenticator for RejectEntries {
+        fn authenticate_server(&mut self, _: &ServerAuth<'_>) -> Verdict {
+            Verdict::Accept
+        }
+        fn on_server_certificate_extensions(
+            &mut self,
+            e: &CertificateEntryExtensions<'_>,
+        ) -> Verdict {
+            assert_eq!(e.entries, [Vec::new()]);
+            self.0 += 1;
+            Verdict::Reject(Alert::AccessDenied)
+        }
+    }
+
+    #[test]
+    fn a_dtls13_client_shows_its_authenticator_the_server_certificate_entries() {
+        let mut c = Client::new(Config::default(), Box::new(Zero), RejectEntries(0), 0).unwrap();
+        // An entry with no extension reaches the hook, and its verdict is the alert.
+        let body = [0, 0, 0, 6, 0, 0, 1, 0xaa, 0, 0];
+        assert_eq!(
+            c.on_certificate(&body, &[]),
+            Err(Error::Alert(Alert::AccessDenied))
+        );
+        // Extensions this client never asks for do not get that far.
+        for (typ, alert) in [
+            (5, Alert::UnsupportedExtension),
+            (18, Alert::UnsupportedExtension),
+            (51, Alert::IllegalParameter),
+        ] {
+            let body = [0, 0, 0, 10, 0, 0, 1, 0xaa, 0, 4, 0, typ, 0, 0];
+            assert_eq!(
+                c.on_certificate(&body, &[]),
+                Err(Error::Alert(alert)),
+                "{typ}"
+            );
+        }
+        assert_eq!(c.authenticator().0, 1);
     }
 }

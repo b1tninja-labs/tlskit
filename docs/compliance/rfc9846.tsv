@@ -186,7 +186,7 @@ id	level	role	requirement	status	test	note
 4.5.1-p3-s3	MUST	client	Finished is sent whether or not the Certificate was empty.	ok	review13::client_certificate_request_rules_and_the_answer	
 4.5.1-p6-s1	SHALL	server	A server Certificate has a zero-length certificate_request_context.	ok	review13::server_server_hello_and_flight_shape; review13::client_certificate_rules	
 4.5.1-p6-s2	MUST	client	A client Certificate echoes the context of the request it answers.	ok	review13::client_certificate_request_rules_and_the_answer	
-4.5.1-p6-s3	MUST	both	Extensions in a Certificate correspond to ClientHello or CertificateRequest extensions.	ok	review13::client_certificate_rules; audit_tls13::every_extension_of_the_table_is_judged_in_every_server_message	
+4.5.1-p6-s3	MUST	both	Extensions in a Certificate correspond to ClientHello or CertificateRequest extensions.	ok	review13::client_certificate_rules; audit_tls13::every_extension_of_the_table_is_judged_in_every_server_message; client_auth::tls13_a_server_judges_only_requested_entry_extensions; dtls13_rest::a_dtls13_server_reads_the_entry_extensions_it_asked_the_client_for	
 4.5.1-p6-s4	SHOULD	both	An extension for the whole chain is placed on the first entry.	ok	compliance_rfc9846::certificate_status_not_implemented	The only Certificate extension the server sends (the OCSP status) goes on the first entry; a client accepts it on any entry
 4.5.1-p7-s1	MUST	both	The sender's certificate is the first CertificateEntry.	ok	review13::server_server_hello_and_flight_shape; tls13::certificate_message_checks	ServerAuth.certificates is leaf first
 4.5.1-p7-s2	SHOULD	both	Each following certificate certifies the one before it.	na	-	The chain is the caller's (D8)

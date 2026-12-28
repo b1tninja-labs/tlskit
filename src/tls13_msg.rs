@@ -287,16 +287,45 @@ pub(crate) fn client_cert_with_extern_psk(extensions: &[Extension<'_>]) -> Resul
     Ok(true)
 }
 
-/// RFC 9973 section 5: `tls_cert_with_extern_psk` in any message but the two hellos is `illegal_parameter`; here in a
-/// Certificate's entries, ahead of the refusal of entry extensions nobody asked for.
-pub(crate) fn refuse_cert_with_extern_psk(entries: &[(&[u8], Vec<Extension<'_>>)]) -> Result<()> {
-    if entries
-        .iter()
-        .any(|(_, x)| find(x, ext::CERT_WITH_EXTERN_PSK).is_some())
-    {
-        return Err(Error::Alert(Alert::IllegalParameter));
+/// The entry extensions of a peer's `Certificate` against the types `asked` of it (RFC 9846 sections 4.3 and 4.5.1):
+/// a listed type that does not belong in a Certificate is `illegal_parameter` (RFC 9973 section 5 says the same of
+/// `tls_cert_with_extern_psk`), anything else that was not asked for is `unsupported_extension`.
+pub(crate) fn check_entry_extensions(
+    entries: &[(&[u8], Vec<Extension<'_>>)],
+    asked: &[u16],
+) -> Result<()> {
+    for e in entries.iter().flat_map(|(_, x)| x) {
+        if ext::KNOWN.contains(&e.typ) && !ext::IN_CERTIFICATE.contains(&e.typ) {
+            return Err(Error::Alert(Alert::IllegalParameter));
+        }
+        if !asked.contains(&e.typ) {
+            return Err(Error::Alert(Alert::UnsupportedExtension));
+        }
     }
     Ok(())
+}
+
+/// The types of the extensions an Authenticator adds to a `CertificateRequest`: each one that may appear in a
+/// Certificate entry, or that the section 4.3 table does not list, and none twice.
+pub(crate) fn requested_entry_types(extensions: &[(u16, Vec<u8>)]) -> Result<Vec<u16>> {
+    let mut types = Vec::with_capacity(extensions.len());
+    for (typ, _) in extensions {
+        if (ext::KNOWN.contains(typ) && !ext::IN_CERTIFICATE.contains(typ)) || types.contains(typ) {
+            return Err(Error::Alert(Alert::InternalError));
+        }
+        types.push(*typ);
+    }
+    Ok(types)
+}
+
+/// The extensions of each entry, owned.
+pub(crate) fn owned_entry_extensions(
+    entries: &[(&[u8], Vec<Extension<'_>>)],
+) -> Vec<Vec<(u16, Vec<u8>)>> {
+    entries
+        .iter()
+        .map(|(_, x)| x.iter().map(|e| (e.typ, e.data.to_vec())).collect())
+        .collect()
 }
 
 /// A CertificateVerify body: the scheme and the signature.

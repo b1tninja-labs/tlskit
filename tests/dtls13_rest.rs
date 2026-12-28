@@ -2602,3 +2602,91 @@ fn a_dtls12_alpn_answer_that_was_not_offered_is_refused() {
     });
     assert_eq!(got, refused, "dual client");
 }
+
+/// Asks a client for a staple and records what its Certificate entries carried.
+struct WantsStaple {
+    judge: ClientJudge,
+    entries: Arc<Mutex<Vec<Vec<Vec<(u16, Vec<u8>)>>>>>,
+    reject: Option<Alert>,
+}
+
+impl tlskit::auth::Authenticator for WantsStaple {
+    fn authenticate_server(&mut self, a: &tlskit::auth::ServerAuth<'_>) -> tlskit::auth::Verdict {
+        self.judge.authenticate_server(a)
+    }
+
+    fn certificate_request_extensions(&mut self) -> Vec<(u16, Vec<u8>)> {
+        vec![(5, Vec::new())]
+    }
+
+    fn on_client_certificate_extensions(
+        &mut self,
+        e: &tlskit::auth::CertificateEntryExtensions<'_>,
+    ) -> tlskit::auth::Verdict {
+        self.entries.lock().unwrap().push(e.entries.to_vec());
+        self.reject
+            .map_or(tlskit::auth::Verdict::Accept, tlskit::auth::Verdict::Reject)
+    }
+
+    fn authenticate_client(&mut self, a: &tlskit::auth::ClientAuth<'_>) -> tlskit::auth::Verdict {
+        tlskit::auth::Authenticator::authenticate_client(&mut self.judge, a)
+    }
+}
+
+#[test]
+fn a_dtls13_server_reads_the_entry_extensions_it_asked_the_client_for() {
+    let staple = vec![(5, vec![1, 0, 0, 4, b'o', b'c', b's', b'p'])];
+    let run = |reject: Option<Alert>, seed: u64| {
+        let entries = Arc::default();
+        let mut c = client_cfg(1200);
+        c.post_handshake_auth = true;
+        let mut client = new_client(c, seed);
+        client.set_client_credentials(vec![
+            client_credential().with_ocsp_response(b"ocsp".to_vec()),
+        ]);
+        let server = new_server(server_cfg(1200), seed + 100).with_client_auth(
+            tlskit::auth::ClientAuthConfig::required(),
+            Box::new(WantsStaple {
+                judge: ClientJudge {
+                    seen: Arc::default(),
+                    reject: None,
+                },
+                entries: Arc::clone(&entries),
+                reject,
+            }),
+        );
+        let mut sim = Sim::new(client, server, lossless(), seed + 1000);
+        sim.run(60_000);
+        (sim, entries)
+    };
+    let (mut sim, entries) = run(None, 41);
+    assert!(sim.handshake_done(), "{:?} {:?}", sim.cerr, sim.serr);
+    let got = sim.server.client_certificate_entry_extensions();
+    assert_eq!(got, [staple.clone(), vec![]]);
+    // A request after the handshake asks again, and the hook sees the answer.
+    let now = sim.now;
+    sim.server.request_client_authentication(now).unwrap();
+    sim.run(now + 60_000);
+    assert!(sim.serr.is_none(), "{:?}", sim.serr);
+    assert_eq!(entries.lock().unwrap().len(), 2);
+    assert_eq!(entries.lock().unwrap()[1][0], staple);
+    let (sim, _) = run(Some(Alert::AccessDenied), 51);
+    assert_eq!(sim.serr, Some(Error::Alert(Alert::AccessDenied)));
+    assert!(sim.server.client_certificate_entry_extensions().is_empty());
+}
+
+#[test]
+fn a_dtls13_client_shows_its_authenticator_the_server_certificate_entries() {
+    let server = new_server(server_cfg(1200), 161);
+    let mut sim = Sim::new(new_client(client_cfg(1200), 61), server, lossless(), 1061);
+    let auth = Auth {
+        reject_entries: Some(Alert::AccessDenied),
+        ..Auth::default()
+    };
+    sim.client = tlskit::dtls13_client::Client::new(client_cfg(1200), random(61), auth, 0).unwrap();
+    sim.run(30_000);
+    assert_eq!(sim.cerr, Some(Error::Alert(Alert::AccessDenied)));
+    let seen = &sim.client.authenticator().entries;
+    assert_eq!(seen.len(), 1);
+    assert!(!seen[0].is_empty() && seen[0].iter().all(Vec::is_empty));
+}
