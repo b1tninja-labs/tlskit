@@ -1,11 +1,14 @@
-//! `tlskit dtls connect` and `tlskit dtls listen`: the DTLS 1.2 client and test-peer server over UDP.
+//! `tlskit dtls connect` (DTLS 1.2, or DTLS 1.3 with `--dtls-version 1.3`) and `tlskit dtls listen` (the DTLS 1.2
+//! test-peer server) over UDP.
 
 use std::io::IsTerminal;
-use std::net::UdpSocket;
+use std::net::{SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
+use tlskit::auth::{Authenticator, ProtocolVersion};
 use tlskit::dtls::{self, Config as DtlsConfig};
 use tlskit::dtls_server::{Config as DtlsServerConfig, Server as DtlsServer};
+use tlskit::dtls13_client::{self, Config as Dtls13Config};
 use tlskit::tls12::Config as Config12;
 use tlskit::tls12_msg::{CipherSuite as Suite12, NamedGroup as Group12};
 use tlskit::tls12_server::{Credential, ServerConfig as ServerConfig12};
@@ -19,14 +22,15 @@ use tlskit_pki::credential::Credential as PemCredential;
 use crate::args::{Args, Flag, Spec};
 use crate::certs;
 use crate::common::{
-    Failure, chain_json, classify, ems, groups, result_json, sigalgs, suites, timeout_secs,
-    trust_flags, trust_mode,
+    Failure, chain_json, classify, ems, groups, now_unix_ms, result_json, sigalgs, suites,
+    timeout_secs, trust_flags, trust_mode,
 };
 use crate::json::Json;
 use crate::names;
 use crate::out::{Out, exit};
 use crate::reach::{Reach, address_json, reach_flags};
 use crate::secrets::Guarded;
+use crate::show::{self, Field, ShowOpts, Stdout};
 use crate::trust::{CliAuth, Signature, Trust};
 
 const DEFAULT_MTU: u64 = 1200;
@@ -36,6 +40,11 @@ const DEFAULT_MTU: u64 = 1200;
 pub fn connect_spec() -> Spec {
     let mut flags = vec![
         Flag {
+            name: "dtls-version",
+            value: Some("1.2|1.3"),
+            help: "the protocol version offered, one only (default 1.2)",
+        },
+        Flag {
             name: "sni",
             value: Some("NAME"),
             help: "server name to send and to show (default: HOST)",
@@ -43,12 +52,12 @@ pub fn connect_spec() -> Spec {
         Flag {
             name: "suites",
             value: Some("a,b"),
-            help: "TLS 1.2 cipher suites by name or 0xNNNN",
+            help: "cipher suites of the version offered, by name or 0xNNNN",
         },
         Flag {
             name: "groups",
             value: Some("a,b"),
-            help: "groups: x25519, secp256r1, secp384r1",
+            help: "groups by name, as for `connect --groups` (default x25519, secp256r1, secp384r1; secp521r1, ffdhe and ML-KEM are not for DTLS 1.2)",
         },
         Flag {
             name: "sigalgs",
@@ -58,7 +67,7 @@ pub fn connect_spec() -> Spec {
         Flag {
             name: "ems",
             value: Some("required|offered|off"),
-            help: "extended main secret policy (default required)",
+            help: "extended main secret policy of DTLS 1.2 (default required); excludes --dtls-version 1.3",
         },
         Flag {
             name: "mtu",
@@ -101,11 +110,12 @@ pub fn connect_spec() -> Spec {
             help: "no handshake report",
         },
     ];
+    flags.extend(show::show_flags());
     flags.extend(trust_flags());
     flags.extend(reach_flags());
     Spec {
         name: "dtls connect",
-        summary: "DTLS 1.2 client over UDP (the engine retransmits and fragments by itself).\nTrust and exit codes are those of `tlskit connect`.",
+        summary: "DTLS 1.2 client over UDP, or DTLS 1.3 with --dtls-version 1.3 (the engine retransmits and fragments by itself).\nTrust and exit codes are those of `tlskit connect`.",
         positionals: &["HOST:PORT"],
         flags,
     }
@@ -212,38 +222,184 @@ fn payload(args: &Args) -> Result<Vec<u8>, Failure> {
         .map_err(Failure::usage)
 }
 
+/// What both DTLS client engines say about the connection they made.
+trait Negotiated: DatagramEngine {
+    fn suite(&self) -> Option<u16>;
+    /// The DTLS 1.2 engine draws from a source that cannot report an error (the DTLS 1.3 one takes it itself).
+    fn random_failed(&self) -> bool {
+        false
+    }
+}
+
+impl<A: Authenticator> Negotiated for Guarded<dtls::Client<A>> {
+    fn suite(&self) -> Option<u16> {
+        self.inner().cipher_suite().map(|s| s.0)
+    }
+    fn random_failed(&self) -> bool {
+        Guarded::random_failed(self)
+    }
+}
+
+impl<A: Authenticator> Negotiated for dtls13_client::Client<A> {
+    fn suite(&self) -> Option<u16> {
+        self.cipher_suite().map(|s| s.0)
+    }
+}
+
+/// What one `dtls connect` run was asked to do, whichever version it offers.
+struct Run {
+    reach: Reach,
+    host: String,
+    trust: Trust,
+    timeout: Duration,
+    idle: Duration,
+    pmtu: usize,
+    show: ShowOpts,
+    version: &'static str,
+}
+
+/// The fields of `--show` that no DTLS engine can answer: it does not report its key exchange group or the
+/// server's extensions, and an empty line would read as "none".
+fn show_opts(args: &Args) -> Result<ShowOpts, Failure> {
+    let show = ShowOpts::from_args(args, true, Stdout::PeerData).map_err(Failure::usage)?;
+    let unknown = show.fields.iter().flatten().any(|f| match f {
+        Field::Group => true,
+        Field::Detail(fact) => fact.needs_connection(),
+        _ => false,
+    });
+    if unknown {
+        return Err(Failure::usage(
+            "--show: `dtls connect` cannot tell the key exchange group or what the server's handshake messages carried; it shows the certificate fields, version, suite, sigalg, alpn, chain-length and address",
+        ));
+    }
+    if show.fields.is_some() {
+        if let Some(n) = ["send", "send-file"]
+            .iter()
+            .find(|n| args.value(n).is_some())
+        {
+            return Err(Failure::usage(format!(
+                "--show prints values after the handshake and exchanges no data: it excludes --{n}"
+            )));
+        }
+    }
+    Ok(show)
+}
+
 fn connect_inner(
     args: &Args,
     out: &Out,
     extra: &mut Vec<(&'static str, Json)>,
 ) -> Result<(), Failure> {
+    let dtls13 = match args.value("dtls-version") {
+        None | Some("1.2") => false,
+        Some("1.3") => true,
+        Some(v) => {
+            return Err(Failure::usage(format!(
+                "--dtls-version: `{v}` is not 1.2 or 1.3"
+            )));
+        }
+    };
+    if dtls13 && args.value("ems").is_some() {
+        return Err(Failure::usage(
+            "--ems is a DTLS 1.2 policy: it excludes --dtls-version 1.3",
+        ));
+    }
     let reach = Reach::from_args(args, &args.positionals[0]).map_err(Failure::usage)?;
     let host = reach.target.host.clone();
-    let trust = trust_mode(args).map_err(Failure::usage)?;
-    let timeout = Duration::from_secs(timeout_secs(args).map_err(Failure::usage)?);
-    let idle = Duration::from_millis(
-        args.number("idle")
-            .map_err(|e| Failure::usage(e.0))?
-            .unwrap_or(1000),
-    );
-    let pmtu = mtu(args).map_err(Failure::usage)?;
-    let mut tls = Config12 {
-        server_name: Some(args.value("sni").unwrap_or(&host).to_owned()),
-        require_extended_master_secret: ems(args).map_err(Failure::usage)?
-            == tlskit::tls::ExtendedMainSecret::Required,
-        ..Config12::default()
+    let server_name = args.value("sni").unwrap_or(&host).to_owned();
+    let run = Run {
+        trust: trust_mode(args).map_err(Failure::usage)?,
+        timeout: Duration::from_secs(timeout_secs(args).map_err(Failure::usage)?),
+        idle: Duration::from_millis(
+            args.number("idle")
+                .map_err(|e| Failure::usage(e.0))?
+                .unwrap_or(1000),
+        ),
+        pmtu: mtu(args).map_err(Failure::usage)?,
+        show: show_opts(args)?,
+        version: if dtls13 { "DTLS 1.3" } else { "DTLS 1.2" },
+        reach,
+        host,
     };
-    if let Some(s) = suites(args).map_err(Failure::usage)? {
-        tls.cipher_suites = s.into_iter().map(Suite12).collect();
+    let offered_suites = suites(args).map_err(Failure::usage)?;
+    let offered_groups = groups(args).map_err(Failure::usage)?;
+    let offered_sigalgs = sigalgs(args).map_err(Failure::usage)?;
+    let pmtu = run.pmtu;
+    if dtls13 {
+        let mut cfg = Dtls13Config {
+            server_name: Some(server_name),
+            pmtu,
+            ..Dtls13Config::default()
+        };
+        if let Some(s) = offered_suites {
+            cfg.cipher_suites = s.into_iter().map(tlskit::tls13::CipherSuite).collect();
+        }
+        if let Some(g) = offered_groups {
+            cfg.groups = g.into_iter().map(tlskit::tls13::NamedGroup).collect();
+        }
+        if let Some(s) = offered_sigalgs {
+            cfg.signature_algorithms = s;
+        }
+        session(args, out, extra, &run, |auth, now| {
+            dtls13_client::Client::new(cfg.clone(), random::boxed(), auth, now)
+        })
+    } else {
+        let mut tls = Config12 {
+            server_name: Some(server_name),
+            require_extended_master_secret: ems(args).map_err(Failure::usage)?
+                == tlskit::tls::ExtendedMainSecret::Required,
+            ..Config12::default()
+        };
+        if let Some(s) = offered_suites {
+            tls.cipher_suites = s.into_iter().map(Suite12).collect();
+        }
+        if let Some(g) = offered_groups {
+            tls.groups = g.into_iter().map(Group12).collect();
+        }
+        if let Some(s) = offered_sigalgs {
+            tls.signature_schemes = s.into_iter().map(tlskit::auth::SignatureScheme).collect();
+        }
+        session(args, out, extra, &run, |auth, now| {
+            let cfg = DtlsConfig {
+                tls: tls.clone(),
+                pmtu,
+                ..DtlsConfig::default()
+            };
+            let (rng, failure) = random::fail_closed();
+            let client = dtls::Client::new(cfg, Box::new(rng), auth, now)?;
+            // The source hands out zeros once it has failed: nothing computed after that may be sent.
+            Ok(Guarded::new(client, failure))
+        })
     }
-    if let Some(g) = groups(args).map_err(Failure::usage)? {
-        tls.groups = g.into_iter().map(Group12).collect();
-    }
-    if let Some(s) = sigalgs(args).map_err(Failure::usage)? {
-        tls.signature_schemes = s.into_iter().map(tlskit::auth::SignatureScheme).collect();
-    }
-    let data = payload(args)?;
-    if trust == Trust::Insecure {
+}
+
+/// The handshake with each address in turn, the report, and the data.
+fn session<E: Negotiated>(
+    args: &Args,
+    out: &Out,
+    extra: &mut Vec<(&'static str, Json)>,
+    run: &Run,
+    mut engine: impl FnMut(CliAuth, u64) -> tlskit::Result<E>,
+) -> Result<(), Failure> {
+    let Run {
+        reach,
+        host,
+        trust,
+        timeout,
+        idle,
+        pmtu,
+        show,
+        version,
+    } = run;
+    let (timeout, idle, pmtu) = (*timeout, *idle, *pmtu);
+    // With --show stdout carries the values and nothing else: the run is a handshake, not an exchange.
+    let show_only = show.fields.is_some();
+    let data = if show_only {
+        Vec::new()
+    } else {
+        payload(args)?
+    };
+    if *trust == Trust::Insecure {
         out.warn("--insecure: the server's certificate chain is NOT validated. Anyone on the path can impersonate this server. Pin it with --pin for a real check.");
     }
     // UDP has no connection to try, so a handshake is: each address in turn, with an equal share of what is left of
@@ -281,13 +437,7 @@ fn connect_inner(
         };
         let clock = MonotonicClock::new();
         let (auth, rec) = CliAuth::new(trust.clone());
-        let (rng, failure) = random::fail_closed();
-        let cfg = DtlsConfig {
-            tls: tls.clone(),
-            pmtu,
-            ..DtlsConfig::default()
-        };
-        let client = dtls::Client::new(cfg, Box::new(rng), auth, clock.now_ms())
+        let client = engine(auth, clock.now_ms())
             .map_err(|e| Failure::usage(format!("the DTLS offer is refused: {e:?}")))?;
         let mut d =
             UdpDriver::new(client, socket, clock).map_err(|e| Failure::io(e.to_string()))?;
@@ -299,7 +449,7 @@ fn connect_inner(
         let t = Instant::now();
         match d.handshake(share) {
             Ok(()) => {
-                found = Some((d, rec, failure, t.elapsed()));
+                found = Some((d, rec, t.elapsed()));
                 break;
             }
             Err(e @ (DriveError::Io(_) | DriveError::Timeout)) if rec.borrow().chain.is_empty() => {
@@ -315,17 +465,17 @@ fn connect_inner(
     if let Some(addr) = tried {
         extra.extend(address_json(addr, source));
     }
-    let Some((mut d, rec, failure, elapsed)) = found else {
+    let Some((mut d, rec, elapsed)) = found else {
         return Err(unanswered);
     };
-    if failure.has_failed() {
+    if d.engine().random_failed() {
         return Err(Failure::io("the operating-system random source failed"));
     }
     let hs_ms = elapsed.as_secs_f64() * 1000.0;
     let rec_b = rec.borrow().clone();
-    let suite = d.engine().cipher_suite().map(|s| s.0);
+    let suite = d.engine().suite();
     out.info(&format!("  handshake    {hs_ms:.1} ms"));
-    out.info("  version      DTLS 1.2");
+    out.info(&format!("  version      {version}"));
     out.info(&format!(
         "  suite        {}",
         suite.map_or_else(|| "?".into(), names::suite)
@@ -356,7 +506,7 @@ fn connect_inner(
         for l in certs::describe(der).lines() {
             out.info(&format!("        {l}"));
         }
-        if trust == Trust::Insecure {
+        if *trust == Trust::Insecure {
             out.always(&format!(
                 "WARNING: [{i}] sha256:{}",
                 names::hex(&certs::describe(der).sha256)
@@ -370,7 +520,7 @@ fn connect_inner(
     };
     out.event(&Json::obj(vec![
         ("event", Json::str("handshake")),
-        ("version", Json::str("DTLS 1.2")),
+        ("version", Json::str(*version)),
         ("suite", Json::opt_str(suite.map(names::suite))),
         (
             "signature_scheme",
@@ -381,9 +531,27 @@ fn connect_inner(
         ("handshake_ms", Json::UInt(hs_ms as u64)),
         ("chain", chain_json(&rec_b.chain)),
     ]));
-    extra.push(("version", Json::str("DTLS 1.2")));
+    extra.push(("version", Json::str(*version)));
     extra.push(("suite", Json::opt_str(suite.map(names::suite))));
     extra.push(("trust", Json::str(trust_json)));
+    let shown = show::emit(
+        show,
+        &rec_b.chain,
+        Some(&show::Connection {
+            version: Some(if *version == "DTLS 1.3" {
+                ProtocolVersion::Tls13
+            } else {
+                ProtocolVersion::Tls12
+            }),
+            suite,
+            group: None,
+            scheme: rec_b.scheme,
+            alpn: None,
+            peer: tried.unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0))),
+            detail: None,
+        }),
+        i64::try_from(now_unix_ms() / 1000).unwrap_or(i64::MAX),
+    );
     let fail = |e: &DriveError| classify(e, &rec.borrow(), false);
     let chunk = pmtu.saturating_sub(100).clamp(64, 16_000);
     let mut sent = 0u64;
@@ -392,7 +560,7 @@ fn connect_inner(
         sent += c.len() as u64;
     }
     let mut received = 0u64;
-    if !args.flag("no-wait") {
+    if !show_only && !args.flag("no-wait") {
         loop {
             let t = if received == 0 && sent > 0 {
                 timeout
@@ -421,7 +589,12 @@ fn connect_inner(
     ]));
     extra.push(("bytes_sent", Json::UInt(sent)));
     extra.push(("bytes_received", Json::UInt(received)));
-    Ok(())
+    shown.map_err(|m| Failure {
+        code: exit::FAILURE,
+        kind: "output_failed",
+        message: m,
+        alert: None,
+    })
 }
 
 fn print_failed_chain(out: &Out, rec: &crate::trust::AuthRecord) {

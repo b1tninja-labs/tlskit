@@ -97,7 +97,7 @@ tlskit-cli/src/session.rs	tlskit-cli:audit,tlskit-cli:formats,tlskit-cli:securit
 tlskit-cli/src/show.rs	tlskit-cli:compose,tlskit-cli:facts,tlskit-cli:observe
 tlskit-cli/src/starttls.rs	tlskit-cli:pretls
 tlskit-cli/src/trust.rs	tlskit-cli:audit,tlskit-cli:facts,tlskit-cli:formats,tlskit-cli:security
-tlskit-cli/*	tlskit-cli:cnsa2,tlskit-cli:credential,tlskit-cli:policy,tlskit-cli:session
+tlskit-cli/*	tlskit-cli:cnsa2,tlskit-cli:credential,tlskit-cli:diag,tlskit-cli:policy,tlskit-cli:session
 tlskit-pki/src/credential.rs	tlskit-pki:credential,tlskit-pki:eddsa
 tlskit-pki/src/error.rs	tlskit-pki:audit,tlskit-pki:credential,tlskit-pki:eddsa,tlskit-pki:facts,tlskit-pki:key,tlskit-pki:mldsa,tlskit-pki:spki,tlskit-pki:summary
 tlskit-pki/src/facts.rs	tlskit-pki:facts

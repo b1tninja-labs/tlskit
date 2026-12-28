@@ -296,6 +296,12 @@ Behaviour of the command line (`tlskit-cli`), for scripts that read its argument
   embedded SCTs), the `--json` `cert` line has the members `chain_order` and `embedded_scts`, and a `result` line now
   follows it, on failure too.
 * `tlskit probe` prints its table on stdout (it was stderr).
+* `tlskit probe` makes 65 attempts against a TLS 1.3 and 1.2 server (it made 53): it also asks about `ed25519`, `ed448`,
+  `x448` and the CCM suites. Each attempt offers its candidate alone in its own category and every probed value of the
+  other two, so the answer for one suite no longer depends on the server taking a default group or scheme.
+* `tlskit connect --cert` with a `--key` that is not the key of the first certificate, or a leaf whose public key cannot
+  be read, is a usage error (exit 2) before any connection; before, the handshake started and failed at the server.
+* `tlskit versions` lists DTLS 1.3 as `opt-in` for `dtls connect` (it was `library`).
 * The `--json` stream of `connect` has two new events, `detail` and `tickets`; that of `probe` has a `connected` event.
   A reader has to skip events it does not know.
 * Every `result` line now starts with `event`, `outcome`, `exit_code`, `error`, `alert`: `inspect`, `listen`,
@@ -314,6 +320,9 @@ Behaviour of the command line (`tlskit-cli`), for scripts that read its argument
   is held at is not taken over. `Peer` has two new methods with defaults, `receive_connection_ids` and `path`, and the
   `PeerAddress` methods accept `?Sized` engines. A `dtls13_server::Server` in the table now also answers the client's
   `path_challenge`.
+* `tlskit dtls connect --dtls-version 1.3` (default 1.2), and `--show`, `--cert-index` and `--save-chain` on
+  `dtls connect`. The fields the DTLS engines cannot answer (`group` and those of the server's handshake messages) are
+  refused.
 * `tlskit-pki`: the `credential` module. `PrivateKey::public_spki_matches` checks a key against a certificate (public key,
   algorithm and pinned PSS hash), `PrivateKey::into_signer` gives an `AnySigner` that is both a `tls13_server::Signer`
   and a `tls12_server::Signer`, and `Credential` (`new`, `from_pem`, `from_pem_files`, `signer`) holds a chain with the

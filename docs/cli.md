@@ -13,7 +13,7 @@ per line and nothing else.
 |---|---|
 | `tlskit connect HOST:PORT` | TLS 1.3 and 1.2 client: report, then data from stdin to the peer and the reply to stdout |
 | `tlskit listen PORT` (alias `serve`) | the crate's test-peer server, **lab use only, not hardened** |
-| `tlskit dtls connect HOST:PORT`, `tlskit dtls listen PORT` | DTLS 1.2 client and test-peer server over UDP |
+| `tlskit dtls connect HOST:PORT`, `tlskit dtls listen PORT` | DTLS client (1.2, or 1.3 with `--dtls-version 1.3`) and DTLS 1.2 test-peer server over UDP |
 | `tlskit probe HOST:PORT` | which versions, suites, groups and signature schemes a server accepts |
 | `tlskit inspect FILE\|-` | decode a captured TLS record stream or DTLS datagrams (nothing is decrypted) |
 | `tlskit cert FILE\|-` | display-only summary and fingerprints of a PEM or DER certificate |
@@ -73,8 +73,8 @@ decision ([Trust anchors](#trust-anchors-roots---roots---system-roots)). Until t
 the server to it.
 
 These compose. `--starttls`, `--proxy`, `--address`, `--ipv4`, `--ipv6`, `--sni` and `--timeout` are the same flags on every
-command that connects over TCP (`connect`, `cert`, `expiry`, `diff`, `probe`); `--show` and `--save-chain` are on `cert` and
-`connect`, `--save` on `cert HOST:PORT`; `--json` is on every command. `--quiet` is on `connect`, `cert`, `expiry`, `diff`, `probe`, `roots`, `listen` and the two `dtls` commands: the ones with a
+command that connects over TCP (`connect`, `cert`, `expiry`, `diff`, `probe`); `--show` and `--save-chain` are on `cert`,
+`connect` and `dtls connect`, `--save` on `cert HOST:PORT`; `--json` is on every command. `--quiet` is on `connect`, `cert`, `expiry`, `diff`, `probe`, `roots`, `listen` and the two `dtls` commands: the ones with a
 report or a table to leave out (`suites`, `groups`, `sigalgs`, `versions` and `inspect` print nothing but their answer and
 do not take it). So a mail server behind a proxy is
 `tlskit cert mail.example.org:25 --proxy http://proxy.example:3128 --starttls smtp`, and its expiry, its comparison with a
@@ -603,8 +603,8 @@ includes it) and for everything else a `NOTE` that starts with its class and say
 |---|---|
 | `legacy` | for TLS 1.0 and 1.1 peers (RFC 8996: those versions MUST NOT be used): the CBC-SHA suites and the versions themselves need `--legacy-tls` |
 | `post-quantum` | the ML-KEM groups and the ML-DSA schemes, TLS 1.3 only; named with `--groups` or `--sigalgs` |
-| `opt-in` | implemented, not offered unless `--suites`, `--groups` or `--sigalgs` names it |
-| `library` | in the library, with no flag of this tool: the RSA key transport suites, DTLS 1.3 |
+| `opt-in` | implemented, not offered unless `--suites`, `--groups` or `--sigalgs` (DTLS 1.3: `--dtls-version 1.3`) names it |
+| `library` | in the library, with no flag of this tool: the RSA key transport suites |
 
 The lists are **asked of the library, not kept by hand**: a suite or group is listed for a version when the library builds
 an offer of that one value for that version and starts a client on it; a signature scheme when `tlskit::sigverify` admits it
@@ -701,7 +701,7 @@ mode 0600. `--keylog PATH` and `--session-file PATH` write secrets to the file y
 * `connect --cnsa2` refuses (exit 2) `--min-version`, `--max-version`, `--legacy-tls`, `--fallback-scsv`, `--suites`, `--groups`, `--sigalgs`, `--ems`, `--insecure`, `--allow-missing-digest-null` and `--session-file`. A `--cert`/`--key` must be ML-DSA-87. A certificate request that cannot be answered with it fails the handshake.
 * `listen --cnsa2` needs an ML-DSA-87 `--key` and refuses `--min-version`, `--max-version`, `--suites`, `--groups` and `--request-client-cert` (a requested certificate is required: use `--require-client-cert`).
 
-ML-DSA keys are PKCS #8 PEM files (`seed`, `expandedKey` or both, RFC 9881), named by path, never given on the command line. Without the preset a client must list the schemes (`--sigalgs mldsa87`), and a listener with an ML-DSA key serves TLS 1.3 only. The `dtls` commands speak DTLS 1.2 only: they have no preset, and `dtls listen` refuses an ML-DSA key (DTLS 1.2 has no such scheme).
+ML-DSA keys are PKCS #8 PEM files (`seed`, `expandedKey` or both, RFC 9881), named by path, never given on the command line. Without the preset a client must list the schemes (`--sigalgs mldsa87`), and a listener with an ML-DSA key serves TLS 1.3 only. The `dtls` commands have no preset (`dtls connect --dtls-version 1.3` can name an ML-DSA scheme with `--sigalgs`), and `dtls listen` refuses an ML-DSA key (DTLS 1.2 has no such scheme).
 
 ## An external PSK beside certificates (RFC 9973)
 
@@ -713,6 +713,23 @@ ticket is issued or kept (`--session-file` is refused). The file has one line `I
 as a private key. Make the key with a cryptographic generator, one per pair of peers, for example
 `openssl rand -hex 32`. The identity goes on the wire in clear. `listen` serves only the cipher suites of the key's hash.
 These commands are the only external-PSK options; there is no PSK-only mode in the tool.
+
+## `dtls connect`
+
+```text
+tlskit dtls connect lab:4444 --pin sha256:<hex> --send ping
+tlskit dtls connect lab:4444 --dtls-version 1.3 --pin sha256:<hex> --show version,suite,pin
+tlskit dtls connect lab:4444 --insecure --save-chain peer.pem
+```
+
+`--dtls-version 1.2|1.3` offers that one version (default 1.2). It does not fall back: a server that speaks only the other
+version fails the handshake. `--suites`, `--groups` and `--sigalgs` are those of the version offered (`--groups` with
+`x448` in both, the ML-KEM groups in 1.3 only); `--ems` is a DTLS 1.2 policy and is refused with 1.3. Trust, exit codes and
+`--timeout` are those of `connect`. `--save-chain PATH` and `--show` work as on `connect` (a `--show` run exchanges no data,
+so it excludes `--send` and `--send-file`), except that `group` and the fields that come from the server's handshake
+messages (`server-extensions`, `ocsp-staple`, `client-cert-*`, `server-groups`, `tickets`, `ticket-lifetime`,
+`early-data-limit`, `hello-retry`, `record-size-limit`) are refused before anything is sent: the DTLS engines do not report
+them here. There is no `--cert`/`--key`, no resumption, no ALPN and no connection ID flag.
 
 ## `listen` (alias `serve`) and `dtls listen`
 
@@ -737,8 +754,8 @@ tlskit probe lab:4433
 tlskit probe lab:4433 --json --concurrency 4 --legacy-tls
 ```
 
-One handshake attempt per candidate (version, suite, group, signature scheme, certificate status), each offering only that
-candidate; no certificate is validated. `--timeout` per attempt (5), `--concurrency` (1, at most 16).
+One handshake attempt per candidate (version, suite, group, signature scheme, certificate status), each offering that
+candidate alone in its own category and every probed value of the other two (the ffdhe and ML-KEM groups aside); no certificate is validated. `--timeout` per attempt (5), `--concurrency` (1, at most 16).
 
 The table is on **stdout**, one heading per category and one line per candidate, so `tlskit probe h:443 > report.txt` and
 `| grep` work as they do for `cert`, `expiry` and `diff`. One line stays on stderr: the target, the address that was
@@ -748,14 +765,16 @@ used, and that no certificate is validated. `--quiet` prints no table. `--json` 
 and a `result` with the same four address members, `attempts` and `accepted` (the number of lines whose `outcome` is
 `accepted`).
 
-The output is bounded: one line per candidate. Against a server that speaks TLS 1.3 and 1.2 that is 47 attempts (2 versions;
-for TLS 1.3 3 suites, 9 groups with `secp521r1` and the five ffdhe groups, 9 signature schemes, 1 status; for TLS 1.2 6 suites,
-4 groups, 12 signature schemes, 1 status). `--legacy-tls` adds TLS 1.1 and 1.0 with their four AES-CBC-SHA suites and three groups
-(the legacy engine has no `secp521r1`, no `signature_algorithms` and no status request). The signature schemes include
-`ecdsa_secp521r1_sha512` and `rsa_pss_pss_sha256/384/512`, and every attempt other than the signature ones offers the whole
-list, so that a server with a P-521 or `id-RSASSA-PSS` key is found to speak the version at all. The `certificate status`
-attempt sends `status_request` and reports `stapled (N octets, not validated)` when the handshake completed with an OCSP
-response, or `rejected (no response stapled)`; the response is never parsed.
+The output is bounded: one line per candidate. Against a server that speaks TLS 1.3 and 1.2 that is 65 attempts (2 versions;
+for TLS 1.3 5 suites with the two CCM ones, 5 groups from `x25519` to `secp521r1` and `x448`, the five ffdhe and six ML-KEM
+groups, 11 signature schemes, 1 status; for TLS 1.2 10 suites with the four `ECDHE_ECDSA` CCM ones, 5 groups, 14 signature
+schemes, 1 status). `--legacy-tls` adds TLS 1.1 and 1.0 with their four AES-CBC-SHA suites and three groups (the legacy
+engine has no `secp521r1`, no `x448`, no `signature_algorithms` and no status request). The signature schemes include
+`ed25519`, `ed448`, `ecdsa_secp521r1_sha512` and `rsa_pss_pss_sha256/384/512`. The version attempts offer all of the
+probed suites, groups (ffdhe and ML-KEM aside) and schemes, so that a server limited to CCM, to `x448`, or with an EdDSA,
+P-521 or `id-RSASSA-PSS` key is found to speak the version at all; a server that accepts only ffdhe or ML-KEM groups is
+not found this way. The `certificate status` attempt sends `status_request` and reports `stapled (N octets, not validated)`
+when the handshake completed with an OCSP response, or `rejected (no response stapled)`; the response is never parsed.
 
 ## `inspect` and `cert`
 
@@ -840,6 +859,8 @@ suites and groups. Externally provisioned PSKs are library-only.
 * Encrypted private keys are refused (above); no password input path exists.
 * `listen` serves one connection at a time and is a test peer; `dtls listen` serves one association; `listen --groups` serves `secp521r1` (TLS 1.3 and 1.2) and the ffdhe groups (TLS 1.3 only, RFC 10015),
   each only when named (the defaults are unchanged).
+* Keys: `connect --cert` refuses (exit 2, before connecting) a `--key` that is not the key of the first certificate, as
+  `listen` and `dtls listen` do.
 * Keys: `--key` of `listen`, `dtls listen` and `connect --cert` reads RSA, **RSASSA-PSS** (`id-RSASSA-PSS` PKCS#8, signed with
   `rsa_pss_pss_*`, and only with the hash its parameters name), P-256, P-384 and **P-521** keys. A leaf with such a key is
   verified by `connect` and `dtls connect` (strictly: an `rsaEncryption` key never goes with `rsa_pss_pss_*`, an `id-RSASSA-PSS`
@@ -849,7 +870,8 @@ suites and groups. Externally provisioned PSKs are library-only.
 * `inspect` names code points only from the RFC that defines them; GREASE values (RFC 8701) are shown as `GREASE(0x0a0a)`; the
   hybrid ML-KEM groups (0x11ec) and the ML-DSA schemes have no RFC in the corpus and stay `unknown_*`.
 * `--version` prints the package version only (a commit hash would need a build script).
-* No `tlskit connect` reuse of one connection for several requests, no HTTP layer, no client-side `--cert` for DTLS.
+* No `tlskit connect` reuse of one connection for several requests, no HTTP layer, no client-side `--cert` for DTLS, and no DTLS 1.3 in
+  `dtls listen`.
 * `--starttls` and `--proxy`: no proxy over TLS (`https://`), no proxy authentication but Basic and SOCKS5
   username/password, no SOCKS4, no proxy from the environment; IMAP and ManageSieve literals in the upgrade replies are
   refused. **No real server of the twelve protocols and no real proxy was contacted**: the peers of the tests are fakes

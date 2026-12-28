@@ -65,7 +65,7 @@ Usage: tlskit <command> [flags]
 Commands:
   connect HOST:PORT      TLS client: handshake report on stderr, data on stdin/stdout
   listen PORT            TLS test-peer server (lab use only; `serve` is the same command)
-  dtls connect HOST:PORT DTLS 1.2 client over UDP
+  dtls connect HOST:PORT DTLS client over UDP (1.2, or --dtls-version 1.3)
   dtls listen PORT       DTLS 1.2 test-peer server (lab use only)
   probe HOST:PORT        which versions, suites, groups and signature schemes a server accepts
   inspect FILE|-         decode a captured TLS or DTLS byte stream
