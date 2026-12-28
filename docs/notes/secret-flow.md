@@ -552,6 +552,9 @@ length against the negotiated maximum, made only after the record has authentica
 certificates, public keys and pin texts and verify a signature: every value is public, a pin being the hash of a public key,
 so the digests are compared with `==` and the base64 is not constant-time. No private key or other secret reaches them.
 
+`srtp.rs` (DTLS-SRTP, RFC 5764) holds the exported SRTP master keys and salts: it splits one block at offsets fixed by the
+negotiated (public) profile, compares no secret and wipes the block on drop.
+
 The fingerprint that ties this review to the source. `tests/robustness.rs::secret_dependent_branches_reviewed` recomputes
 the last two columns from `src/` and fails on a difference, on a source file missing from the table and on a table row
 with no file. Class: `secret` (reads or computes on secret values; a branch-site count is pinned), `engine` (handles
@@ -601,6 +604,7 @@ see a new `==` on a secret in an `engine` file.
 | `src/sigverify.rs` | public | - | 0 |
 | `src/spki.rs` | public | - | 0 |
 | `src/signer.rs` | engine | - | 0 |
+| `src/srtp.rs` | engine | - | 0 |
 | `src/tls.rs` | engine | - | 0 |
 | `src/tls10.rs` | engine | - | 1 |
 | `src/tls10_msg.rs` | public | - | 0 |
