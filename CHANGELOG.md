@@ -270,7 +270,8 @@ Behaviour of the command line (`tlskit-cli`), for scripts that read its argument
 * `tlskit-pki`: the `credential` module. `PrivateKey::public_spki_matches` checks a key against a certificate (public key,
   algorithm and pinned PSS hash), `PrivateKey::into_signer` gives an `AnySigner` that is both a `tls13_server::Signer`
   and a `tls12_server::Signer`, and `Credential` (`new`, `from_pem`, `from_pem_files`, `signer`) holds a chain with the
-  key that was checked against its leaf. New errors `Error::KeyMismatch` and `Error::Io`.
+  key that was checked against its leaf; `Credential::server` builds a `tls::Server` for both versions from it. New errors
+  `Error::KeyMismatch`, `Error::Io` and `Error::Server`.
 * `tlskit listen` and `tlskit dtls listen` refuse a `--key` that is not the key of the first certificate of `--cert` at
   start-up (exit 2), before a socket is opened; before, they started and every handshake failed at the client. A leaf
   certificate whose public key cannot be read is refused the same way. With an `rsaEncryption` key they now also serve a

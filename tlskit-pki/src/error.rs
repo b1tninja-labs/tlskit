@@ -26,6 +26,8 @@ pub enum Error {
     KeyMismatch,
     /// A file could not be read.
     Io(std::io::ErrorKind),
+    /// The core refused to build a server from the credential.
+    Server(tlskit::Error),
 }
 
 impl fmt::Display for Error {
@@ -40,6 +42,7 @@ impl fmt::Display for Error {
             Self::KeyRejected => f.write_str("the key material was refused"),
             Self::KeyMismatch => f.write_str("the private key does not belong to the certificate"),
             Self::Io(k) => write!(f, "cannot read the file: {k}"),
+            Self::Server(e) => write!(f, "server: {e}"),
         }
     }
 }

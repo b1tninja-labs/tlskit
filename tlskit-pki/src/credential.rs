@@ -23,9 +23,9 @@ use tlskit::mldsa::{MlDsaKey, ParameterSet};
 use tlskit::rsa::RsaPublicKey;
 use tlskit::signer::{EcdsaSigner, MlDsaSigner, RsaPkcs1Signer, RsaPssSigner};
 use tlskit::spki::Curve;
-use tlskit::tls::Random;
-use tlskit::tls12_server::{Signer as Signer12, SignerKind};
-use tlskit::tls13_server::Signer as Signer13;
+use tlskit::tls::{self, Random};
+use tlskit::tls12_server::{self, Signer as Signer12, SignerKind};
+use tlskit::tls13_server::{self, Signer as Signer13};
 use tlskit::{ct, p256, p384, p521};
 
 impl PrivateKey {
@@ -324,5 +324,31 @@ impl Credential {
     /// [`Error::KeyRejected`] if the core refuses the key it produced (never for a loaded key).
     pub fn signer(&self, rng: Box<dyn Random + Send>) -> Result<AnySigner> {
         duplicate(&self.key)?.into_signer(rng)
+    }
+
+    /// A server for one connection from this chain and key alone: TLS 1.3, and TLS 1.2 unless the key is ML-DSA,
+    /// with the default configuration of each. `rng` is asked for a new source for each signer and for the server.
+    ///
+    /// [`tls::Server`] is a test peer, not hardened for an untrusted network.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Server`] when the core refuses to build the server (a failed random source), then as
+    /// [`Credential::signer`].
+    pub fn server(
+        &self,
+        mut rng: impl FnMut() -> Box<dyn Random + Send>,
+    ) -> Result<tls::Server<AnySigner>> {
+        let config = tls13_server::ServerConfig {
+            certificate_chain: self.chain.clone(),
+            ..tls13_server::ServerConfig::default()
+        };
+        let tls13 = tls::ServerTls13::new(config, self.signer(rng())?);
+        let signer = self.signer(rng())?;
+        let tls12 = signer.supports_tls12().then(|| {
+            let credential = tls12_server::Credential::ecdhe(self.chain.clone(), Box::new(signer));
+            tls12_server::ServerConfig::new(vec![credential])
+        });
+        tls::Server::new(Some(tls13), tls12, rng()).map_err(Error::Server)
     }
 }

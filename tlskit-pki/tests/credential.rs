@@ -10,7 +10,7 @@ use tlskit::auth::SignatureScheme as S;
 use tlskit::mldsa::{MlDsaKey, ParameterSet};
 use tlskit::pin::{SpkiPin, SpkiPinAuthenticator};
 use tlskit::tls::{self, ConfigBuilder, ProtocolVersion, Random, RandomError};
-use tlskit::{p256, p384, p521, tls12_server, tls13_server};
+use tlskit::{p256, p384, p521};
 use tlskit_pki::Error;
 use tlskit_pki::credential::Credential;
 use tlskit_pki::key::{self, PrivateKey, PssHash};
@@ -53,8 +53,8 @@ fn rng(seed: u8) -> Box<dyn Random + Send> {
     Box::new(Counter(seed))
 }
 
-/// A handshake between `tls::Client`, which pins the leaf and verifies the signature under it, and `tls::Server` with
-/// the credential's signer for both versions. `schemes` is what the client offers (`None`: all of them).
+/// A handshake between `tls::Client`, which pins the leaf and verifies the signature under it, and the `tls::Server`
+/// that [`Credential::server`] builds. `schemes` is what the client offers (`None`: all of them).
 fn handshake(c: &Credential, version: ProtocolVersion, schemes: Option<&[S]>) -> bool {
     let all = [
         S::MLDSA44,
@@ -91,16 +91,13 @@ fn handshake(c: &Credential, version: ProtocolVersion, schemes: Option<&[S]>) ->
     let auth = SpkiPinAuthenticator::new([SpkiPin::of_certificate(leaf).unwrap()]).unwrap();
     let mut client = tls::Client::new(b.build().unwrap(), rng(1), auth).unwrap();
 
-    let t13 = tls13_server::ServerConfig {
-        certificate_chain: c.chain().to_vec(),
-        ..Default::default()
-    };
-    let t13 = tls::ServerTls13::new(t13, c.signer(rng(2)).unwrap());
-    let t12 = tls12_server::ServerConfig::new(vec![tls12_server::Credential::ecdhe(
-        c.chain().to_vec(),
-        Box::new(c.signer(rng(3)).unwrap()),
-    )]);
-    let mut server = tls::Server::new(Some(t13), Some(t12), rng(4)).unwrap();
+    let mut seed = 1;
+    let mut server = c
+        .server(|| {
+            seed += 1;
+            rng(seed)
+        })
+        .unwrap();
 
     for _ in 0..10 {
         let up = client.take_output();
