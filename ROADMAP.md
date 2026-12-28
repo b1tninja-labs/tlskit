@@ -742,6 +742,22 @@ Keys, cryptography and engines:
 | [ok] | ALPN for a DNS client: `dot`, `http/1.1` and `h2` are offered by `tls::Client`, the protocol the server selected is reported by `alpn_protocol()` (TLS 1.3 against the crate's server picking by its preference, TLS 1.2 against a scripted server; the TLS 1.2 test-peer server has a row of its own), and an answer that was not offered ends the handshake. Depends on: nothing. | IANA ALPN Protocol IDs; RFC 7301 §3.1, §3.2; `src/tls.rs` | `facade_resume::tls13_the_server_picks_dot_http11_or_h2_and_the_client_reports_it`; `tls_facade::a_tls12_answer_of_dot_http11_or_h2_is_offered_and_reported`; `tls_facade::a_tls13_alpn_answer_the_client_did_not_offer_ends_the_connection` |
 | [ok] | The core's `pki` feature, off by default (D27): with it off the core has one dependency, `cryptokit`, and no X.509; with it on, the optional first-party `x509kit` and the modules `spki` (certificate to public key material, SHA-256 pins) and `pin` are built, `no_std`, and read and pin a certificate's key without another crate of the workspace. No path validation, private-key loading or I/O. Depends on: nothing. | `Cargo.toml`; `src/spki.rs`; `src/pin.rs`; RFC 4648 §4, §10 (the pin's base64) | `smoke::manifest_declares_cryptokit_and_x509kit_behind_pki_only`; `smoke::the_core_dependency_check_refuses_anything_else`; `pki::the_public_key_of_a_certificate_is_read_and_pinned_as_openssl_does`; `pki::a_pinned_server_completes_and_any_other_is_refused`; `pki::errors_carry_no_input` |
 
+### M17 DTLS-SRTP
+
+| Status | Obligation | Anchor | Test |
+|---|---|---|---|
+| [ok] | The four SRTP protection profiles taken, their code points and master key and salt lengths; the NULL profiles are not taken. Depends on: nothing. | RFC 5764 §4.1.2; RFC 7714 §12, §14.2 | `srtp::code_points_and_lengths` |
+| [ok] | DTLS 1.2 client and server negotiate `use_srtp` (opt-in) and both export the same keys, `EXTRACTOR-dtls_srtp` with no context, split client key, server key, client salt, server salt. Depends on: nothing. | RFC 5764 §4.1.1, §4.2; erratum 4788 | `srtp::dtls12_negotiates_every_profile_and_exports_keys` |
+| [ok] | DTLS 1.3 client and server negotiate `use_srtp` in ClientHello and EncryptedExtensions and export the same keys. Depends on: nothing. | RFC 5764 §4.2; RFC 9846 §4.3 | `srtp::dtls13_negotiates_every_profile_and_exports_keys` |
+| [ok] | The server chooses the first of its own profiles that the client offers. Depends on: nothing. | RFC 5764 §4.1.1 | `srtp::the_server_preference_decides` |
+| [ok] | The MKI is answered with the client's value only when the server says it will use it, else empty. Depends on: nothing. | RFC 5764 §4.1.3 | `srtp::the_mki_is_echoed_only_when_the_server_will_use_it` |
+| [ok] | No common profile, no offer or no policy: the handshake completes without SRTP and gives no keys. Depends on: nothing. | RFC 5764 §4.1.1 | `srtp::without_agreement_there_is_no_srtp` |
+| [ok] | The DTLS 1.2 client ends the handshake on an answer it did not offer: an unoffered extension (`unsupported_extension`), another profile, two profiles or another MKI (`illegal_parameter`), a malformed value (`decode_error`). Depends on: nothing. | RFC 5764 §4.1.1, §4.1.3; erratum 3971; RFC 9846 §4.3 | `srtp::dtls12_client_refuses_an_answer_it_did_not_offer` |
+| [ok] | The DTLS 1.3 client does the same in EncryptedExtensions. Depends on: nothing. | RFC 5764 §4.1.1, §4.1.3; RFC 9846 §4.3 | `srtp::dtls13_client_refuses_an_answer_it_did_not_offer` |
+| [ok] | A server with a policy refuses a malformed offer. Depends on: nothing. | RFC 5764 §4.1.1 | `srtp::a_server_refuses_a_malformed_offer` |
+| [ok] | An offer or policy with no profile, or an MKI over 255 octets, is refused when the engine is made. Depends on: nothing. | RFC 5764 §4.1.1 | `srtp::an_offer_or_policy_that_cannot_be_sent_is_refused` |
+| [ok] | The dual-stack client and server negotiate in whichever version the server speaks, with one offer in the one ClientHello. Depends on: nothing. | RFC 5764 §4.1; RFC 9147 §5.3 | `srtp::the_dual_stack_offers_and_answers_in_either_version` |
+
 ## Decisions
 
 **Decided (owner, 2026-12-04):**

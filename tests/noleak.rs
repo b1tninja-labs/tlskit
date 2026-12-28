@@ -1031,6 +1031,30 @@ const INVENTORY: &[(&str, &str, Class, &str)] = &[
         "the ticket key and the external PSK store",
     ),
     (
+        "srtp.rs",
+        "KeyingMaterial",
+        Class::Secret,
+        "the SRTP master keys and salts",
+    ),
+    (
+        "srtp.rs",
+        "Negotiated",
+        Class::Public,
+        "the profile and the MKI, both on the wire",
+    ),
+    (
+        "srtp.rs",
+        "Offer",
+        Class::Public,
+        "the profiles and the MKI a ClientHello carries",
+    ),
+    (
+        "srtp.rs",
+        "ProtectionProfile",
+        Class::Public,
+        "a code point",
+    ),
+    (
         "sigverify.rs",
         "PublicKeyMaterial",
         Class::Public,
@@ -3396,6 +3420,7 @@ const WIPES: &[(&str, &str, Wipe)] = &[
         "MessageBuffer",
         No("decrypted handshake octets the caller pushed in; no key material"),
     ),
+    ("srtp.rs", "KeyingMaterial", Own),
 ];
 
 fn read_src(file: &str) -> String {
@@ -4759,10 +4784,18 @@ fn dtls13_peers(cov: &mut Coverage) {
         ("cookie secret", &SECRET),
         ("plaintext", &plain),
     ];
-    let scfg = server_cfg(1200);
+    let mut scfg = server_cfg(1200);
+    scfg.use_srtp = Some(tlskit::srtp::Policy {
+        profiles: vec![tlskit::srtp::ProtectionProfile::AeadAes128Gcm],
+        use_mki: false,
+    });
     assert_debug_clean("dtls13_server::Config", &scfg, &marks);
     cov.hit("dtls13_server.rs", "Config");
-    let ccfg = client_cfg(1200);
+    let mut ccfg = client_cfg(1200);
+    ccfg.use_srtp = Some(tlskit::srtp::Offer {
+        profiles: vec![tlskit::srtp::ProtectionProfile::AeadAes128Gcm],
+        mki: Vec::new(),
+    });
     assert_debug_clean("dtls13_client::Config", &ccfg, &marks);
     cov.hit("dtls13_client.rs", "Config");
     let preset = tlskit::dtls13_server::Config::cnsa2(Vec::new(), Vec::new(), SECRET);
@@ -4775,6 +4808,15 @@ fn dtls13_peers(cov: &mut Coverage) {
     let mut sim = Sim::new(new_client(ccfg, 1), new_server(scfg, 2), net, 3);
     sim.run(30_000);
     assert!(sim.handshake_done());
+    let srtp = sim.client.srtp_keying_material().unwrap();
+    let srtp_marks: Marks = vec![
+        ("SRTP client key", srtp.client_master_key()),
+        ("SRTP server key", srtp.server_master_key()),
+        ("SRTP client salt", srtp.client_master_salt()),
+        ("SRTP server salt", srtp.server_master_salt()),
+    ];
+    assert_debug_clean("srtp::KeyingMaterial", &srtp, &srtp_marks);
+    cov.hit("srtp.rs", "KeyingMaterial");
     assert_debug_clean("dtls13_client::Client", &sim.client, &marks);
     cov.hit("dtls13_client.rs", "Client");
     assert_debug_clean("dtls13_server::Server", &sim.server, &marks);

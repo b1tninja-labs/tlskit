@@ -20,6 +20,8 @@ specifications.
 These are defects of the published 0.2.0, fixed here: each is in the source 0.2.0 was published from.
 A bullet that names 0.1.1 as well says so. MD5 and SHA-1 also leave the TLS 1.2 server's handshake signatures (under Breaking changes).
 
+* The DTLS 1.3 client accepted a `use_srtp` in EncryptedExtensions that it had not offered, and ignored it. It now ends
+  the handshake with `unsupported_extension` (RFC 9846 section 4.3).
 * The dual-stack DTLS client (`dtls_dual::Client`) did not check the ALPN answer of a DTLS 1.2 server against what it
   had offered. An answer outside the list now ends the handshake with `illegal_parameter`, as on the other clients
   (RFC 7301 section 3.1, RFC 9325 section 3.8).
@@ -150,6 +152,11 @@ The DTLS 1.3 server engines and the association table (found by the audit of 202
 
 ### Breaking changes
 
+`tlskit`, DTLS-SRTP:
+
+* `dtls::Config`, `dtls_server::Config`, `dtls13_client::Config` and `dtls13_server::Config` have a new public field
+  `use_srtp` (default `None`). Code that builds one with a full struct literal must add it.
+
 `tlskit-io`:
 
 * `DatagramEngine::send_application_data` takes the time first, `(now_ms, data)`, as the DTLS 1.3 engines do.
@@ -267,6 +274,9 @@ Behaviour of the command line (`tlskit-cli`), for scripts that read its argument
 
 ### Added
 
+* DTLS-SRTP (module `srtp`): the DTLS 1.2 and DTLS 1.3 engines and `dtls_dual` negotiate `use_srtp` (RFC 5764, with
+  the AEAD profiles of RFC 7714), opt-in, and give the SRTP master keys and salts (`srtp_keying_material`). SRTP packet
+  protection is not included.
 * `tlskit dtls connect` tries each resolved address in turn, with an equal share of `--timeout`, until one answers.
 * The TLS 1.2 server (`tls12_server`, so also `tls::Server` and the DTLS 1.2 server) negotiates ALPN
   (`ServerConfig::alpn`, `alpn_protocol()`): its first preference that the client offers, `no_application_protocol` when

@@ -388,6 +388,8 @@ struct Hello<'a> {
     sct: bool,
     /// The `extension_data` of `connection_id` (RFC 9146 section 3), checked only by a DTLS server that offers CIDs.
     connection_id: Option<&'a [u8]>,
+    /// The `extension_data` of `use_srtp` (RFC 5764 section 4.1.1), read only by a DTLS server with a policy.
+    use_srtp: Option<&'a [u8]>,
 }
 
 /// What selection chose.
@@ -470,6 +472,7 @@ fn parse_client_hello(body: &[u8], dtls: bool) -> Step<Hello<'_>> {
         max_fragment: None,
         sct: false,
         connection_id: None,
+        use_srtp: None,
     };
     // Extensions are present exactly when octets follow the compression methods (RFC 5246 section 7.4.1.2).
     if !r.is_empty() {
@@ -609,6 +612,7 @@ fn parse_extension<'a>(h: &mut Hello<'a>, t: u16, mut data: Reader<'a>) -> Step<
         // `signed_certificate_timestamp` (IANA value 18, RFC 6962 section 3.3.1).
         18 => h.sct = true,
         extension_type::CONNECTION_ID => h.connection_id = Some(data.peek_rest()),
+        crate::srtp::EXTENSION => h.use_srtp = Some(data.peek_rest()),
         // Unknown extensions are ignored (RFC 5746 section 3.6).
         _ => {}
     }
@@ -648,6 +652,9 @@ pub struct ServerHandshake {
     /// DTLS: `(own, peer)` once the client offered `connection_id` and the server answered it: the CID this server
     /// receives with and the CID it sends with (the client's).
     cids: Option<(Vec<u8>, Vec<u8>)>,
+    /// DTLS: the `use_srtp` policy, and what was answered.
+    srtp_policy: Option<crate::srtp::Policy>,
+    srtp: Option<crate::srtp::Negotiated>,
     transcript: Vec<u8>,
     choice: Option<(Choice, bool)>,
     ephemeral: Option<Ephemeral>,
@@ -776,6 +783,8 @@ impl ServerHandshake {
             unrecognized_name: config.unrecognized_name,
             cid_offer: None,
             cids: None,
+            srtp_policy: None,
+            srtp: None,
             transcript: Vec::new(),
             choice: None,
             ephemeral: None,
@@ -1153,6 +1162,18 @@ impl ServerHandshake {
         self.resumed = true;
         self.state = State::WaitChangeCipherSpec;
         Ok(out)
+    }
+
+    /// DTLS: the `use_srtp` policy of [`crate::dtls_server::Config::use_srtp`].
+    pub(crate) fn set_use_srtp(&mut self, policy: Option<crate::srtp::Policy>) -> Result<()> {
+        crate::srtp::check_policy(policy.as_ref())?;
+        self.srtp_policy = policy;
+        Ok(())
+    }
+
+    /// DTLS: what was answered to `use_srtp`.
+    pub(crate) const fn use_srtp(&self) -> Option<&crate::srtp::Negotiated> {
+        self.srtp.as_ref()
     }
 
     /// The application protocol the server selected in ALPN ([`ServerConfig::alpn`]; RFC 7301 section 3.1): `None`
@@ -1780,6 +1801,18 @@ impl ServerHandshake {
             _ => None,
         };
 
+        let mut srtp_answer = None;
+        if let (Some(policy), Some(data)) = (&self.srtp_policy, h.use_srtp) {
+            let chosen = crate::srtp::select(policy, data).map_err(|alert| Fail {
+                alert,
+                error: Error::Invalid("use_srtp"),
+            })?;
+            if let Some((agreed, answer)) = chosen {
+                self.srtp = Some(agreed);
+                srtp_answer = Some(answer);
+            }
+        }
+
         let mut random = [0u8; 32];
         self.rng.fill(&mut random);
         if self.policy.tls13 {
@@ -1821,6 +1854,13 @@ impl ServerHandshake {
             }
             if let Some(protocol) = &self.selected_alpn {
                 write_alpn_answer(w, protocol)?;
+            }
+            if let Some(answer) = &srtp_answer {
+                w.u16(crate::srtp::EXTENSION);
+                w.vec16(|w| {
+                    w.bytes(answer);
+                    Ok(())
+                })?;
             }
             if let Some(length) = self.fragment {
                 w.u16(extension_type::MAX_FRAGMENT_LENGTH);

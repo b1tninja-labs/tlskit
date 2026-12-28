@@ -50,6 +50,7 @@ Every `pub mod` of `src/lib.rs` is in the table (`tests/docs_sync.rs` fails when
 | Server test peers | `tls13_server`, `tls12_server`, `tls13_server_resume`, `tls12_server_resume`, `dtls_server` (not hardened for internet exposure, decision D3), `tls10_server` (the deprecated TLS 1.0 and 1.1 peer, same status), `signer` (ready-made RSA, ECDSA and ML-DSA signers for them) |
 | DTLS 1.2 | `dtls` (client engine over datagrams), `dtls_server` (server test peer), `dtls_assoc` (the caller-side association table of RFC 6347 section 4.2.8, with the lookup by Connection ID and the peer address rule of RFC 9146 section 6), `dtls_frag`, `dtls_cookie`, `dtls_timer` |
 | DTLS 1.3 | `dtls13` (the record layer: unified header, epochs and record numbers, record number encryption, AEAD protection, replay windows, usage limits), `dtls13_client` and `dtls13_server` (the handshake engines over datagrams: cookie exchange through a HelloRetryRequest, flights, ACK and retransmission, KeyUpdate, NewSessionTicket; the server is a test peer, decision D3), `dtls13_assoc` (the caller-side association table of RFC 9147 section 5.11), `dtls_dual` (the dual-stack DTLS 1.2 / 1.3 client and server), `dtls13_psk` (PSKs, resumption from tickets, 0-RTT early data and the server's ticket and replay policy, all opt-in; the private `dtls13_flight` is the flight layer and `dtls13_handshake` the shared hello codecs, key schedule and connection state) |
+| DTLS-SRTP | `srtp` (`use_srtp`, RFC 5764 and RFC 7714, and the split of the exported keys; no SRTP packet protection) |
 | Policy and extras | `auth`, `resume`, `exporter`, `cnsa2` (the CNSA 2.0 constants, and what the presets enforce and cannot) |
 
 Dependencies point down the table: an engine may use the record layer and the primitives; a primitive never uses an
@@ -165,6 +166,7 @@ kept in step with the directory:
 - `mutations-tls-mlkem.md`: the mutation record of the TLS ML-KEM group logic, one mutant per rule (`tests/tls13_mlkem.rs`).
 - `mutations-mlkem.md`: the mutation record of `mlkem`, one mutant per rule and the test that kills it (`tests/mlkem.rs`, the unit tests of `src/mlkem.rs`).
 - `mutations-sha3.md`: the mutation record of `sha3`, one mutant per rule and the test that kills it (`tests/sha3.rs`).
+- `srtp.md`: DTLS-SRTP negotiation and keys (`srtp`): sources read, decisions.
 - `sigverify.md`: the signature helper for an Authenticator (`sigverify`).
 - `tls-facade.md`: the combined TLS 1.3 and TLS 1.2 client front end (`tls`) and its M9 rows.
 - `tls-facade2.md`: the second pass over the combined client: resumption through `tls::Client`, the exporter and channel bindings, the accessors, application KeyUpdate and the CLI over them.

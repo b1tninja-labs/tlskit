@@ -1117,3 +1117,12 @@ Read through `rfc_read`:
 RFC 5246 section 7.4.8 (CertificateVerify covers the handshake messages before it) and section 7.4.9 (the Finished verifies that the key exchange and authentication
 processes were successful; its recipients MUST verify it), read with `rfc_read RFC5246§7.4.8` and `RFC5246§7.4.9`. The same sections of RFC 4346 (TLS 1.1) were
 located with `rfc_outline`; their text was not read again for this change.
+
+## DTLS-SRTP `use_srtp` (branch `w3f-dtls-srtp`, 2026-12-27)
+
+Read through `primarysource`: RFC 5764 §4 (whole: §4.1, §4.1.1, §4.1.2, §4.1.3, §4.2) and §9 (`rfc_read`; `rfc_info`: Proposed
+Standard, current, updated by RFC 7983 and RFC 9443), its errata (`rfc_errata`: 3971 and 4788 verified, both used); RFC 7714 §12
+and §14.2 (`{0x00,0x07}`, `{0x00,0x08}`, key and salt lengths); RFC 3711 §8.2 (¶7 the default master key length); RFC 9846 §4.3
+(¶9 `unsupported_extension`); RFC 5705 §4 and erratum 4395; IANA TLS ExtensionType Values (`iana_search`: 14 `use_srtp`, CH and
+EE) and TLS Exporter Labels (`EXTRACTOR-dtls_srtp`). Not read: the IANA DTLS SRTPProtectionProfile registry, which `primarysource`
+does not hold (the code points are the two RFCs' own); RFC 7983 and RFC 9443.
