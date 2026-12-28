@@ -877,13 +877,7 @@ impl<A: Authenticator> Client<A> {
                 }
                 continue; // a plaintext Finished is never the Finished
             }
-            // An undecodable HelloVerifyRequest is anyone's: dropped before it takes a `message_seq` (RFC 6347
-            // section 4.1.2.7).
-            if f.msg_type == HELLO_VERIFY_REQUEST
-                && !authenticated
-                && f.body.len() == f.length as usize
-                && HelloVerifyRequest::parse(f.body).is_err()
-            {
+            if !authenticated && f.msg_type == HELLO_VERIFY_REQUEST && self.is_anyones_request(&f) {
                 continue;
             }
             match self.reassembly.accept(&f) {
@@ -913,6 +907,19 @@ impl<A: Authenticator> Client<A> {
             }
         }
         Ok(())
+    }
+
+    /// Whether an unprotected `HelloVerifyRequest` fragment is dropped before it can take a `message_seq` (RFC 6347
+    /// section 4.1.2.7): a whole one that does not decode; one at or ahead of the next `message_seq` once the server
+    /// has sent something else, since a server asks for a cookie only before its `ServerHello` (section 4.2.1); and
+    /// one ahead of the next, which may be discarded (section 4.2.2) and would otherwise wait for a later message's
+    /// place. One behind the next is not dropped here: a whole one is still counted as a repeat.
+    fn is_anyones_request(&self, f: &Fragment<'_>) -> bool {
+        let ahead = f
+            .message_seq
+            .wrapping_sub(self.reassembly.next_receive_seq());
+        (f.body.len() == f.length as usize && HelloVerifyRequest::parse(f.body).is_err())
+            || (ahead < 0x8000 && (ahead > 0 || self.server_replied))
     }
 
     fn on_message(&mut self, now_ms: u64, message: &dtls_frag::Message) -> Result<()> {

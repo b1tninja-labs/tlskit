@@ -383,9 +383,19 @@ pub struct HsStage {
 }
 
 pub fn handshake_stage<H: Hash>(prefix: &[u8], ecdhe: &[u8], th_sh: &[u8]) -> HsStage {
+    handshake_stage_psk::<H>(prefix, &vec![0u8; H::OUTPUT_LEN], ecdhe, th_sh)
+}
+
+/// [`handshake_stage`] with a pre-shared key in the early secret (RFC 9846 section 7.1).
+pub fn handshake_stage_psk<H: Hash>(
+    prefix: &[u8],
+    psk: &[u8],
+    ecdhe: &[u8],
+    th_sh: &[u8],
+) -> HsStage {
     let n = H::OUTPUT_LEN;
     let zeros = vec![0u8; n];
-    let early = extract::<H>(&zeros, &zeros).as_bytes().to_vec();
+    let early = extract::<H>(&zeros, psk).as_bytes().to_vec();
     let empty = H::digest(b"").as_bytes().to_vec();
     let derived = xl::<H>(prefix, &early, "derived", &empty, n);
     let hs = extract::<H>(&derived, ecdhe).as_bytes().to_vec();
@@ -541,6 +551,9 @@ pub struct ServerOpts {
     pub request_certificate: bool,
     /// The extensions of EncryptedExtensions, as they go inside the list (empty: none).
     pub ee_extensions: Vec<u8>,
+    /// Accept the client's first PSK, whose value this is: `pre_shared_key` in the ServerHello and no Certificate or
+    /// CertificateVerify. The binder is not checked.
+    pub psk: Option<Vec<u8>>,
 }
 
 /// A message-level DTLS 1.3 server written for the tests: its own key schedule, its own transcript, the crate's
@@ -737,13 +750,18 @@ impl ScriptedServer {
         if let Some(b) = self.opts.answer_cid_rrc {
             e.extend_from_slice(&[0, 54, 0, 2, 1, b, 0, 61, 0, 0]);
         }
+        if self.opts.psk.is_some() {
+            e.extend_from_slice(&[0, 41, 0, 2, 0, 0]);
+        }
         sh.extend_from_slice(&(e.len() as u16).to_be_bytes());
         sh.extend_from_slice(&e);
         self.transcript.extend_from_slice(&tls_msg(2, &sh));
         let seq = self.next_seq;
         out.extend(self.send(0, 2, seq, &sh));
         self.next_seq += 1;
-        let hs = handshake_stage::<Sha256>(DTLS, ecdhe.as_bytes(), &sha256(&self.transcript));
+        let psk = self.opts.psk.clone().unwrap_or_else(|| vec![0; 32]);
+        let th = sha256(&self.transcript);
+        let hs = handshake_stage_psk::<Sha256>(DTLS, &psk, ecdhe.as_bytes(), &th);
         self.wire
             .tx
             .install_epoch(2, Tls13Suite::Aes128GcmSha256, &hs.s_hs)
@@ -770,7 +788,9 @@ impl ScriptedServer {
         if self.opts.request_certificate {
             msgs.push((13, vec![0, 0, 8, 0, 13, 0, 4, 0, 2, 4, 3]));
         }
-        msgs.push((11, cert));
+        if self.opts.psk.is_none() {
+            msgs.push((11, cert));
+        }
         for (t, b) in &msgs {
             self.transcript.extend_from_slice(&tls_msg(*t, b));
         }
@@ -782,8 +802,10 @@ impl ScriptedServer {
         let mut cv = vec![0x04, 0x03];
         cv.extend_from_slice(&(sig.len() as u16).to_be_bytes());
         cv.extend_from_slice(&sig);
-        self.transcript.extend_from_slice(&tls_msg(15, &cv));
-        msgs.push((15, cv));
+        if self.opts.psk.is_none() {
+            self.transcript.extend_from_slice(&tls_msg(15, &cv));
+            msgs.push((15, cv));
+        }
         let fin = finished_mac::<Sha256>(DTLS, &hs.s_hs, &sha256(&self.transcript));
         self.transcript.extend_from_slice(&tls_msg(20, &fin));
         msgs.push((20, fin));
@@ -873,6 +895,10 @@ pub struct ClientOpts {
     pub group: u16,
     /// Hash the transcript with the DTLS handshake header fields (the DTLS 1.2 form): wrong in DTLS 1.3.
     pub dtls_form_transcript: bool,
+    /// Offer one external SHA-256 PSK as `(identity, key)`, with `psk_dhe_ke`.
+    pub psk: Option<(Vec<u8>, Vec<u8>)>,
+    /// Offer `early_data` beside the PSK (no early data is sent).
+    pub early_data: bool,
 }
 
 impl Default for ClientOpts {
@@ -883,6 +909,8 @@ impl Default for ClientOpts {
             versions: vec![0xFEFC],
             group: 0x001d,
             dtls_form_transcript: false,
+            psk: None,
+            early_data: false,
         }
     }
 }
@@ -1013,8 +1041,34 @@ impl ScriptedClient {
             e.extend_from_slice(&(c.len() as u16).to_be_bytes());
             e.extend_from_slice(c);
         }
+        if let Some((identity, _)) = &self.opts.psk {
+            e.extend_from_slice(&[0, 45, 0, 2, 1, 1]);
+            if self.opts.early_data {
+                e.extend_from_slice(&[0, 42, 0, 0]);
+            }
+            // pre_shared_key, last: one identity with a zero age, one binder written below.
+            let n = identity.len();
+            e.extend_from_slice(&[0, 41]);
+            e.extend_from_slice(&((2 + 2 + n + 4 + 2 + 33) as u16).to_be_bytes());
+            e.extend_from_slice(&((2 + n + 4) as u16).to_be_bytes());
+            e.extend_from_slice(&(n as u16).to_be_bytes());
+            e.extend_from_slice(identity);
+            e.extend_from_slice(&[0, 0, 0, 0, 0, 33, 32]);
+            e.extend_from_slice(&[0; 32]);
+        }
         b.extend_from_slice(&(e.len() as u16).to_be_bytes());
         b.extend_from_slice(&e);
+        if let Some((_, key)) = &self.opts.psk {
+            // The binder covers the transcript up to the binders list (RFC 9846 section 4.3.11.2).
+            let msg = tls_msg(1, &b);
+            let th = sha256(&[&self.transcript[..], &msg[..msg.len() - 35]].concat());
+            let early = extract::<Sha256>(&[0; 32], key).as_bytes().to_vec();
+            let empty = sha256(b"");
+            let binder_key = xl::<Sha256>(DTLS, &early, "ext binder", &empty, 32);
+            let binder = finished_mac::<Sha256>(DTLS, &binder_key, &th);
+            let at = b.len() - 32;
+            b[at..].copy_from_slice(&binder);
+        }
         b
     }
 
@@ -1127,12 +1181,11 @@ impl ScriptedClient {
                         p += 4 + el;
                     }
                     self.got_hrr = self.cookie.clone();
-                    let ch2 = tls_msg(1, &self.client_hello_body());
-                    self.transcript.extend_from_slice(&ch2);
+                    let body = self.client_hello_body();
+                    self.transcript.extend_from_slice(&tls_msg(1, &body));
                     let seq = self.next_seq;
                     self.next_seq += 1;
                     self.ch_count += 1;
-                    let body = self.client_hello_body();
                     let f = dtls_fragment(1, body.len(), seq, 0, &body);
                     let s = self.wire.seq0;
                     self.wire.seq0 += 1;
@@ -1156,8 +1209,9 @@ impl ScriptedClient {
                     let sk = tlskit::x25519::SecretKey::from_random_octets(self.secret);
                     let peer: [u8; 32] = share.unwrap().as_slice().try_into().unwrap();
                     let z = tlskit::x25519::diffie_hellman(&sk, &peer).unwrap();
-                    let hs =
-                        handshake_stage::<Sha256>(DTLS, z.as_bytes(), &sha256(&self.transcript));
+                    let psk = self.opts.psk.as_ref().map_or(vec![0; 32], |p| p.1.clone());
+                    let th = sha256(&self.transcript);
+                    let hs = handshake_stage_psk::<Sha256>(DTLS, &psk, z.as_bytes(), &th);
                     self.wire
                         .tx
                         .install_epoch(2, Tls13Suite::Aes128GcmSha256, &hs.c_hs)

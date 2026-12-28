@@ -441,7 +441,8 @@ impl PhaServer {
         let unexpected = Error::Alert(Alert::UnexpectedMessage);
         let raw = whole(msg.msg_type, &msg.body)?;
         match (self.active.take(), msg.msg_type) {
-            (None, HT_CERTIFICATE) => {
+            // With no request outstanding the message is out of order whatever its body says.
+            (None, HT_CERTIFICATE) if !self.pending.is_empty() => {
                 let c = tls13_msg::parse_certificate(&msg.body)?;
                 let i = self
                     .pending
