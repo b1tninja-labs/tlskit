@@ -4,6 +4,56 @@ Branch `perf`. Goal: sustained bulk transfer for RDP over TLS. No protocol text 
 internal rewrite checked against the code it replaced; the published vectors (`tests/aes.rs`, `gcm.rs`, `chacha.rs`,
 `wycheproof.rs`) and the mutation audit (`tests/audit_aead.rs`) still pass unchanged.
 
+## The harness in the repository
+
+`tests/bench.rs` (audit package W2-H). Where it lives is an open owner question (Q11 of the audit plan); ignored tests
+in the root package are the audit's recommendation, taken here: no new workspace member, no subcommand, no dependency.
+The owner can still move it.
+
+    cargo test --release --test bench -- --ignored --nocapture --test-threads=1
+
+`TLSKIT_BENCH_MB` (default 4, payload of one round), `TLSKIT_BENCH_ROUNDS` (default 3, best round reported) and
+`TLSKIT_BENCH_HS` (default 20, handshakes per round) size the run. The two measurements are ignored tests;
+`engine_sizes_are_pinned` is not, so every `cargo test` on a 64-bit target checks it: each engine's `size_of` has a
+ceiling, and growth past it fails. A layout change of a new compiler can also move these; raise the ceiling only then
+or for growth that is meant. The `bench` job of `.github/workflows/nightly.yml` prints all of it to the log and the job
+summary; it gates nothing and nothing is uploaded. There is no allocation count: a `GlobalAlloc` needs `unsafe`.
+
+Covered: seal and open for TLS 1.3, TLS 1.2 (AEAD suites through the engines; CBC suites at the record layer, because
+no server of the crate selects them), TLS 1.0 and 1.1, DTLS 1.2 and DTLS 1.3, in writes of 64, 1024 and 16384 octets
+(DTLS: 64, 1024, 1200); full handshakes of each protocol and TLS 1.3 resumption. The CNSA 2.0 suite set, external PSKs,
+early data and client authentication are not measured.
+
+### First run
+
+`--release`, default knobs, rustc 1.100.0, Windows 11, AMD Ryzen 9 9950X3D, 2026-12-27. **The machine was loaded**
+(other builds were running), so these are low and uneven, and are not comparable with the tables below, which came from
+the older harness outside the repository. MB/s, seal / open, 16384 octet writes (DTLS: 1200):
+
+| Protocol | AES-128-GCM | AES-256-GCM | ChaCha20-Poly1305 |
+|---|---|---|---|
+| TLS 1.3 | 108 / 120 | 96 / 86 | 365 / 343 |
+| TLS 1.2 ECDHE-ECDSA | 107 / 118 | 95 / 87 | 455 / 430 |
+| DTLS 1.2 ECDHE-ECDSA | 112 / 107 | 89 / 72 | 363 / 374 |
+| DTLS 1.3 | 79 / 74 | 42 / 42 | 344 / 336 |
+
+| CBC (record layer, ECDHE-ECDSA) | seal / open |
+|---|---|
+| AES-128-CBC-SHA | 28 / 106 |
+| AES-256-CBC-SHA384 | 17 / 42 |
+
+At 64 octets: TLS 1.3 AES-128-GCM 49 / 30, ChaCha20-Poly1305 109 / 115; TLS 1.2 AES-128-CBC-SHA 12 / 3.
+
+| Handshake (client + server, construction included) | ms | per second |
+|---|---|---|
+| TLS 1.3 X25519 + ECDSA-P256 | 0.89 | 1120 |
+| TLS 1.3 X25519MLKEM768 + ECDSA-P256 | 1.05 | 953 |
+| TLS 1.3 X25519 + RSA-PSS 2048 | 4.90 | 204 |
+| TLS 1.3 resumption (psk_dhe_ke) | 0.63 | 1575 |
+| TLS 1.2 ECDHE-ECDSA X25519 | 0.85 | 1174 |
+| DTLS 1.2 ECDHE-ECDSA X25519 (with cookie) | 0.86 | 1156 |
+| DTLS 1.3 ECDSA-P256 | 1.00 | 999 |
+
 ## Method
 
 A std-only benchmark outside the repository (`D:/temp/claude/perf-bench`, a path dependency on this crate; it reuses

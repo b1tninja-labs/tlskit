@@ -139,7 +139,7 @@ kept in step with the directory:
 - `mutations-psk-early.md`: the mutation checks of the `psk-early.md` rules, mutant to test (`tests/psk_early.rs`, `tests/traces.rs`).
 - `rdp-needs.md`: what RDP needs from the TLS and DTLS layer, from the Microsoft Open Specifications (M9).
 - `packaging.md`: what each of the four packages would ship (`cargo package --list`, sizes), the path dependencies that become version dependencies, the publish order across the five repositories and the extras' cycle hazard; written before the first publish (its first paragraph says what was released since).
-- `perf.md`: throughput and handshake measurements and the speed-ups of `aes`, `gcm`, `chacha` and the TLS 1.3 record writer (`tests/perf_diff.rs`).
+- `perf.md`: throughput and handshake measurements and the speed-ups of `aes`, `gcm`, `chacha` and the TLS 1.3 record writer (`tests/perf_diff.rs`), and the in-repo benchmark and `size_of` pins (`tests/bench.rs`).
 - `record.md`: the record layer (TLS 1.2, TLS 1.3, DTLS 1.2): sources read, vectors, the CBC side-channel statement and the API for the handshake engines (`record`).
 - `record-version.md`: the record header version policy (`RecordVersionPolicy`): RFC lines read, the accepted sets per state, the alert choice, the tension with "MUST be ignored" and the mutation table (`record`).
 - `review13.md`: the independent review of the TLS 1.3 engines against RFC 9846: MUST matrix, independent key schedule, findings and mutation table (`tests/review13.rs`).
