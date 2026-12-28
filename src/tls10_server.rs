@@ -285,6 +285,10 @@ fn decode_client_hello(body: &[u8]) -> Step<Hello> {
     while !suites_r.is_empty() {
         suites.push(dec(suites_r.u16())?);
     }
+    // `cipher_suites<2..2^16-1>` (RFC 2246 section 7.4.1.2): below the floor is out of the specified range.
+    if suites.is_empty() {
+        return fail(Alert::DecodeError, "empty cipher_suites");
+    }
     let comp = dec(r.vec8())?;
     if !comp.peek_rest().contains(&0) {
         return fail(Alert::DecodeError, "no null compression offered");

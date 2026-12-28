@@ -1126,3 +1126,23 @@ and §14.2 (`{0x00,0x07}`, `{0x00,0x08}`, key and salt lengths); RFC 3711 §8.2 
 (¶9 `unsupported_extension`); RFC 5705 §4 and erratum 4395; IANA TLS ExtensionType Values (`iana_search`: 14 `use_srtp`, CH and
 EE) and TLS Exporter Labels (`EXTRACTOR-dtls_srtp`). Not read: the IANA DTLS SRTPProtectionProfile registry, which `primarysource`
 does not hold (the code points are the two RFCs' own); RFC 7983 and RFC 9443.
+## State matrix and ClientHello differential (audit package W3-J, 2026-12-27; `tests/state_matrix.rs`, `tests/differential.rs`, `tlskit-cli/tests/differential.rs`)
+
+Read with `primarysource`; the expected alert of each test is taken from these, not from the engines.
+
+| Subject | Source |
+|---|---|
+| A message in an unexpected order ends TLS 1.3 with `unexpected_message`; a client refuses EndOfEarlyData | RFC 9846 §4, §4.6 |
+| Post-handshake authentication messages; KeyUpdate before Finished | RFC 9846 §4.7.2, §4.7.3 |
+| `change_cipher_spec` in TLS 1.3 and unexpected record types | RFC 9846 §5, §5.1 |
+| Order of the TLS 1.3 flights | RFC 9846 §2 |
+| Order of the TLS 1.0 to 1.2 flights; `unexpected_message` for an inappropriate message | RFC 5246 §7.2.2, §7.3, §7.4; RFC 4346 §7.2.2, §7.4; RFC 2246 §7.2.2, §7.4 |
+| HelloRequest during a handshake is ignored (the default policy departs, D14) | RFC 5246 §7.4, §7.4.1.1 |
+| NewSessionTicket precedes the server's ChangeCipherSpec | RFC 5077 §3.3 |
+| Unknown record types: `unexpected_message` in TLS 1.2; TLS 1.0 and 1.1 say to ignore them (a departure here, `ROADMAP.md` W3-J-5) | RFC 5246 §6; RFC 2246 §6; RFC 4346 §6 |
+| An undecodable unprotected `HelloVerifyRequest` is discarded | RFC 6347 §4.1.2.7, §4.2.1 |
+| An extension response the client did not ask for is `unsupported_extension`; a recognized one in the wrong message is `illegal_parameter` | RFC 9846 §4.3 |
+| DTLS 1.2 `message_seq`, flights, cookie exchange without server state, invalid records, a ClientHello on an existing association | RFC 6347 §4.1.2.7, §4.2.1, §4.2.2, §4.2.4, §4.2.8 |
+| DTLS 1.3 `message_seq`, cookie exchange, invalid records, connection ID messages without a connection ID | RFC 9147 §4.5.2, §5.1, §5.2, §9 |
+| A hello that cannot be parsed, or a vector outside its bounds, is `decode_error` | RFC 9846 §4.2.2, §6; RFC 5246 §7.4.1.2; RFC 2246 §7.2.2, §7.4.1.2 |
+| No extension type twice in one block; `supported_versions` selects the version | RFC 9846 §4.3, §4.3.1; RFC 5246 §7.4.1.4 |
