@@ -276,6 +276,22 @@ pub struct CertificateRequestInfo {
     pub extensions: Vec<(u16, Vec<u8>)>,
 }
 
+/// The extensions of each `CertificateEntry` of the peer's TLS 1.3 or DTLS 1.3 `Certificate`, as opaque octets
+/// (RFC 9846 section 4.5.1). The engine has refused every extension that was not asked for and parsed none for the
+/// caller. Neither the chain nor these octets have been authenticated yet: the `CertificateVerify` follows.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct CertificateEntryExtensions<'a> {
+    /// The protocol version the handshake negotiated.
+    pub version: ProtocolVersion,
+    /// The `server_name` of the connection, when the client sent one.
+    pub server_name: Option<&'a str>,
+    /// The certificate chain exactly as sent, leaf first.
+    pub certificates: Vec<&'a [u8]>,
+    /// One list per entry of `certificates`, in the same order, each as `(type, extension_data)` in the order sent.
+    pub entries: &'a [Vec<(u16, Vec<u8>)>],
+}
+
 /// The caller's trust decision for a server. Implemented by the caller; the crate never supplies a default.
 pub trait Authenticator {
     /// Judges the server's certificate chain and its signature. Called once per handshake, after the engine has
@@ -297,6 +313,42 @@ pub trait Authenticator {
     /// response is never examined. A client that never asks is never called.
     fn on_certificate_status(&mut self, status: &CertificateStatus<'_>) -> Verdict {
         let _ = status;
+        Verdict::Accept
+    }
+
+    /// Judges the entry extensions of the server's `Certificate` (Signed Certificate Timestamps, say): a TLS 1.3 or
+    /// DTLS 1.3 client calls it once for each `Certificate` message, even when no entry has an extension, so that
+    /// an Authenticator that requires one can refuse its absence. It comes after
+    /// [`Authenticator::on_certificate_status`] and before [`Authenticator::authenticate_server`], so what it saw
+    /// counts only if that accepts too. [`Verdict::Defer`] is not available here (`internal_error`). The default
+    /// accepts.
+    fn on_server_certificate_extensions(
+        &mut self,
+        extensions: &CertificateEntryExtensions<'_>,
+    ) -> Verdict {
+        let _ = extensions;
+        Verdict::Accept
+    }
+
+    /// The extensions a TLS 1.3 or DTLS 1.3 server adds to its `CertificateRequest`, as `(type, extension_data)`:
+    /// the ones a client may then answer with in its `Certificate` entries (RFC 9846 sections 4.3 and 4.5.1), which
+    /// [`Authenticator::on_client_certificate_extensions`] receives. Asked once for each request. Allowed are
+    /// `status_request` (empty data, section 4.5.1.1), `delegated_credential`, `transparency_info` and types the
+    /// section 4.3 table does not list; another type, or one twice, ends the handshake with `internal_error`. The
+    /// default asks for nothing, so every entry extension a client sends is refused.
+    fn certificate_request_extensions(&mut self) -> Vec<(u16, Vec<u8>)> {
+        Vec::new()
+    }
+
+    /// Judges the entry extensions of a client's `Certificate`: a server calls it once for each `Certificate` that
+    /// carries a chain, before its `CertificateVerify` is judged by [`Authenticator::authenticate_client`].
+    /// Only types named by [`Authenticator::certificate_request_extensions`] can be present, and a client is free
+    /// to send none. [`Verdict::Defer`] is not available here (`internal_error`). The default accepts.
+    fn on_client_certificate_extensions(
+        &mut self,
+        extensions: &CertificateEntryExtensions<'_>,
+    ) -> Verdict {
+        let _ = extensions;
         Verdict::Accept
     }
 

@@ -44,9 +44,20 @@ pub struct Call {
 pub struct Auth {
     pub reject: Option<Alert>,
     pub calls: Vec<Call>,
+    /// What the server certificate entry hook answers, and what it was shown.
+    pub reject_entries: Option<Alert>,
+    pub entries: Vec<Vec<Vec<(u16, Vec<u8>)>>>,
 }
 
 impl Authenticator for Auth {
+    fn on_server_certificate_extensions(
+        &mut self,
+        e: &tlskit::auth::CertificateEntryExtensions<'_>,
+    ) -> Verdict {
+        self.entries.push(e.entries.to_vec());
+        self.reject_entries.map_or(Verdict::Accept, Verdict::Reject)
+    }
+
     fn authenticate_server(&mut self, a: &ServerAuth<'_>) -> Verdict {
         self.calls.push(Call {
             name: a.server_name.map(str::to_owned),

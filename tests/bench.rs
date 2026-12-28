@@ -756,7 +756,7 @@ fn engine_sizes_are_pinned() {
         dtls::Client<NoAuth> => 1688,
         dtls_server::Server => 1560,
         dtls13_client::Client<NoAuth> => 3024,
-        dtls13_server::Server<NoSign> => 3040,
+        dtls13_server::Server<NoSign> => 3088,
         tlskit::dtls_dual::Client<NoAuth> => 48,
         tlskit::dtls_dual::Server<NoSign> => 48,
         record::Tls12Sender => 2336,

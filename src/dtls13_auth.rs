@@ -23,8 +23,9 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use crate::auth::{
-    Authenticator, CertificateRequestPolicy, ClientAuth, ClientAuthConfig, ClientAuthMode,
-    ClientCredential, ProtocolVersion, SignatureScheme, Verdict, select_credential,
+    Authenticator, CertificateEntryExtensions, CertificateRequestPolicy, ClientAuth,
+    ClientAuthConfig, ClientAuthMode, ClientCredential, ProtocolVersion, SignatureScheme, Verdict,
+    select_credential,
 };
 use crate::ct;
 use crate::dtls_frag::Message;
@@ -218,6 +219,7 @@ pub(crate) fn answer(
 pub(crate) fn certificate_request_body(
     context: &[u8],
     config: &ClientAuthConfig,
+    extra: &[(u16, Vec<u8>)],
 ) -> Result<Vec<u8>> {
     let cv: Vec<u16> = config
         .signature_algorithms
@@ -267,39 +269,53 @@ pub(crate) fn certificate_request_body(
                 })
             })?;
         }
+        for (typ, data) in extra {
+            put_ext(e, *typ, |x| {
+                x.bytes(data);
+                Ok(())
+            })?;
+        }
         Ok(())
     })?;
     Ok(w.into_vec())
 }
 
-/// The client's Certificate read for the request with `context`: the chain, or `None` for an empty one.
+/// A client's chain and, entry by entry, its extensions.
+pub(crate) type ClientChain = (Vec<Vec<u8>>, Vec<Vec<(u16, Vec<u8>)>>);
+
+/// The client's Certificate read for the request with `context`, which asked for the entry extension types `asked`:
+/// the chain and its entry extensions, or `None` for an empty one.
 ///
 /// # Errors
 ///
-/// `illegal_parameter` for another context or more than one entry extension (none was asked for),
-/// `unsupported_extension` for any entry extension, `certificate_required` for an empty list under
+/// `illegal_parameter` for another context or an entry extension that does not belong in a Certificate,
+/// `unsupported_extension` for another one not asked for, `certificate_required` for an empty list under
 /// [`ClientAuthMode::Required`].
 pub(crate) fn read_client_certificate(
     context: &[u8],
     body: &[u8],
     mode: ClientAuthMode,
-) -> Result<Option<Vec<Vec<u8>>>> {
+    asked: &[u16],
+) -> Result<Option<ClientChain>> {
     let c = tls13_msg::parse_certificate(body)?;
     if c.context != context {
         return Err(Error::Alert(Alert::IllegalParameter));
     }
-    tls13_msg::refuse_cert_with_extern_psk(&c.entries)?;
-    if c.entries.iter().any(|(_, exts)| !exts.is_empty()) {
-        return Err(Error::Alert(Alert::UnsupportedExtension));
-    }
+    tls13_msg::check_entry_extensions(&c.entries, asked)?;
     if c.entries.is_empty() {
         if mode == ClientAuthMode::Required {
             return Err(Error::Alert(Alert::CertificateRequired));
         }
         return Ok(None);
     }
-    Ok(Some(c.entries.iter().map(|(d, _)| d.to_vec()).collect()))
+    Ok(Some((
+        c.entries.iter().map(|(d, _)| d.to_vec()).collect(),
+        tls13_msg::owned_entry_extensions(&c.entries),
+    )))
 }
+
+/// The extensions to add to a CertificateRequest, and the entry types they ask for.
+pub(crate) type RequestExtensions = (Vec<(u16, Vec<u8>)>, Vec<u16>);
 
 /// What a server needs to judge a client: the request's configuration and the caller's trust decision.
 pub(crate) struct ServerAuthState {
@@ -309,6 +325,30 @@ pub(crate) struct ServerAuthState {
 }
 
 impl ServerAuthState {
+    /// What the Authenticator adds to the next CertificateRequest, and the entry types that asks for.
+    pub(crate) fn request_extensions(&mut self) -> Result<RequestExtensions> {
+        let extra = self.auth.certificate_request_extensions();
+        let asked = tls13_msg::requested_entry_types(&extra)?;
+        Ok((extra, asked))
+    }
+
+    /// Hands the entry extensions of a client's chain to the Authenticator.
+    pub(crate) fn judge_entries(&mut self, (chain, entries): &ClientChain) -> Result<()> {
+        let verdict = self
+            .auth
+            .on_client_certificate_extensions(&CertificateEntryExtensions {
+                version: ProtocolVersion::Tls13,
+                server_name: self.server_name.as_deref(),
+                certificates: chain.iter().map(Vec::as_slice).collect(),
+                entries,
+            });
+        match verdict {
+            Verdict::Accept => Ok(()),
+            Verdict::Reject(a) => Err(Error::Alert(a)),
+            Verdict::Defer => Err(Error::Alert(Alert::InternalError)),
+        }
+    }
+
     /// Hands a client CertificateVerify to the Authenticator (RFC 9846 section 4.5.2). `th` is the Handshake Context
     /// through the client's Certificate. Returns the scheme.
     pub(crate) fn judge(&mut self, th: &Transcript, chain: &[Vec<u8>], body: &[u8]) -> Result<u16> {
@@ -342,6 +382,8 @@ impl ServerAuthState {
 struct Pending {
     context: Vec<u8>,
     th: Transcript,
+    /// The entry extension types the request asked for.
+    asked: Vec<u16>,
     /// `message_seq` of the request: its flight ends when the response begins (section 7.1 paragraph 4).
     seq: u16,
 }
@@ -398,6 +440,7 @@ impl PhaServer {
         mut th: Transcript,
         message: &[u8],
         seq: u16,
+        asked: Vec<u16>,
     ) -> Result<()> {
         if context.is_empty() || context.len() > 255 {
             return Err(Error::Invalid("certificate_request_context length"));
@@ -415,6 +458,7 @@ impl PhaServer {
         self.pending.push(Pending {
             context: context.to_vec(),
             th,
+            asked,
             seq,
         });
         Ok(())
@@ -452,12 +496,16 @@ impl PhaServer {
                     &self.pending[i].context,
                     &msg.body,
                     self.state.config.mode,
+                    &self.pending[i].asked,
                 )?;
+                if let Some(chain) = &chain {
+                    self.state.judge_entries(chain)?;
+                }
                 let p = self.pending.remove(i);
                 let mut th = p.th;
                 th.update(&raw);
                 self.active = Some(match chain {
-                    Some(chain) => Active {
+                    Some((chain, _)) => Active {
                         th,
                         chain,
                         step: Step::Verify,
@@ -558,7 +606,8 @@ mod tests {
     #[test]
     fn a_client_certificate_entry_with_the_external_psk_extension_is_illegal_parameter() {
         let body = |typ: u8| [0, 0, 0, 10, 0, 0, 1, 0xaa, 0, 4, 0, typ, 0, 0];
-        let alert = |typ| read_client_certificate(&[], &body(typ), ClientAuthMode::Required).err();
+        let alert =
+            |typ| read_client_certificate(&[], &body(typ), ClientAuthMode::Required, &[]).err();
         assert_eq!(alert(33), Some(Error::Alert(Alert::IllegalParameter)));
         assert_eq!(alert(5), Some(Error::Alert(Alert::UnsupportedExtension)));
     }
@@ -625,8 +674,14 @@ mod tests {
     }
 
     fn with_request(pha: &mut PhaServer, ctx: &[u8], seq: u16) {
-        pha.add_request(ctx, base(), b"the CertificateRequest message", seq)
-            .unwrap();
+        pha.add_request(
+            ctx,
+            base(),
+            b"the CertificateRequest message",
+            seq,
+            Vec::new(),
+        )
+        .unwrap();
     }
 
     /// RFC 9846 section 4.7.2 and RFC 9147 section 5.8.4 paragraph 6: a response is matched to its request by
@@ -726,19 +781,25 @@ mod tests {
         let mut p = server(ClientAuthMode::Required);
         with_request(&mut p, b"a", 1);
         assert!(
-            p.add_request(b"a", base(), b"x", 2).is_err(),
+            p.add_request(b"a", base(), b"x", 2, Vec::new()).is_err(),
             "a context is used once"
         );
         assert!(
-            p.add_request(b"", base(), b"x", 2).is_err(),
+            p.add_request(b"", base(), b"x", 2, Vec::new()).is_err(),
             "the empty context is the handshake's"
         );
         for i in 0..(MAX_OUTSTANDING_REQUESTS - 1) {
-            p.add_request(&[u8::try_from(i).unwrap() + 10], base(), b"x", 3)
-                .unwrap();
+            p.add_request(
+                &[u8::try_from(i).unwrap() + 10],
+                base(),
+                b"x",
+                3,
+                Vec::new(),
+            )
+            .unwrap();
         }
         assert!(
-            p.add_request(b"z", base(), b"x", 9).is_err(),
+            p.add_request(b"z", base(), b"x", 9, Vec::new()).is_err(),
             "at most eight outstanding"
         );
     }

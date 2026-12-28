@@ -1167,3 +1167,13 @@ The primitives are `cryptokit` 0.2.0's (`ed25519`, `ed448`, `x448`, `ccm`, the R
 - RFC 9325 §4.5 paragraph 6 (a server's RSA certificate has at least 2048 bits). Not applied: the floor held here for a
   peer's RSA key is 1024 bits with an exponent of at most 256 bits, what 0.2.0 of this library had through `cryptokit`
   0.1.0, because `cryptokit` 0.2.0 holds neither.
+
+## Certificate entry extensions (branch `w3i-cert-entry-extensions`, 2026-12-27)
+
+Through `rfc_read` of RFC 9846: section 4.3 paragraph 8 (the server answers in `Certificate`; `CertificateRequest` carries
+the server's requests), paragraph 9 (a response to nothing requested MUST abort with `unsupported_extension`), paragraph
+10 and table 1 (a recognised extension in a message the table does not allow is `illegal_parameter`; `status_request`,
+`delegated_credential` and `transparency_info` are CH, CR, CT), paragraph 13 (no type twice in a block), section 4.5.1
+paragraph 6 (a client's entry extensions correspond to those of the `CertificateRequest`, a server's to the ClientHello)
+and section 4.5.1.1 paragraph 3 (an empty `status_request` in a `CertificateRequest`). RFC 6962, RFC 9162 and RFC 9345
+were not read for this change: no SCT or delegated credential is parsed.

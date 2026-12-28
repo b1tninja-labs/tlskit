@@ -567,3 +567,67 @@ fn a_record_size_limit_is_negotiated_applied_and_reported() {}
 #[test]
 #[ignore = "not implemented: the TLS 1.0 and 1.1 engine reports the CertificateRequest it received (certificate types and CA names) through tls::Client::certificate_request_info"]
 fn a_legacy_certificate_request_is_reported_as_received() {}
+
+/// One list of extensions per certificate of a chain.
+type PerEntry = Vec<Vec<(u16, Vec<u8>)>>;
+
+/// Accepts every server, records what the entry extension hook was given and answers it as told.
+#[derive(Default)]
+struct Entries {
+    seen: Vec<PerEntry>,
+    reject: Option<Alert>,
+}
+
+impl Authenticator for Entries {
+    fn authenticate_server(&mut self, _: &ServerAuth<'_>) -> Verdict {
+        Verdict::Accept
+    }
+    fn on_server_certificate_extensions(
+        &mut self,
+        e: &tlskit::auth::CertificateEntryExtensions<'_>,
+    ) -> Verdict {
+        assert_eq!(e.certificates, chain());
+        assert_eq!(e.server_name, Some(NAME));
+        self.seen.push(e.entries.to_vec());
+        self.reject.map_or(Verdict::Accept, Verdict::Reject)
+    }
+}
+
+#[test]
+fn a_tls13_client_shows_its_authenticator_the_server_certificate_entry_extensions() {
+    let run = |ask: bool, reject: Option<Alert>| {
+        let mut config = builder(ProtocolVersion::Tls13, ProtocolVersion::Tls13)
+            .build()
+            .unwrap();
+        if ask {
+            config = config.with_signed_certificate_timestamps();
+        }
+        let auth = Entries {
+            reject,
+            ..Entries::default()
+        };
+        let mut c = tls::Client::new(config, Box::new(Rng(5)), auth).unwrap();
+        let mut s = Server13::new_with_credentials(
+            ServerConfig13::default(),
+            inputs(),
+            ExtraSecrets::default(),
+            vec![
+                ServerCredential::new(chain(), signer())
+                    .with_signed_certificate_timestamps(SCT_LIST.to_vec()),
+            ],
+        )
+        .unwrap();
+        pump!(c, s);
+        c
+    };
+    let c = run(true, None);
+    assert!(c.is_established());
+    let asked = vec![vec![(SCT, SCT_LIST.to_vec())], vec![]];
+    assert_eq!(c.authenticator().unwrap().seen, [asked]);
+    // Called even when nothing was sent, so that an absence can be refused.
+    let c = run(false, None);
+    assert_eq!(c.authenticator().unwrap().seen, [vec![vec![], vec![]]]);
+    let c = run(true, Some(Alert::AccessDenied));
+    assert!(!c.is_established());
+    assert_eq!(c.authenticator().unwrap().seen.len(), 1);
+}

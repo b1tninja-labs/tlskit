@@ -458,6 +458,14 @@ Behaviour of the command line (`tlskit-cli`), for scripts that read its argument
   secrets the caller supplies and the octets on the wire are unchanged.
 * `dtls13_assoc`: `AssociationTable::remove`, `UNSENT_LIMIT`, and `Peer::is_stateless` and `Peer::holds_partial_hello`
   (both with a default, so an existing `Peer` implementation still compiles and is kept by the table as before).
+* Certificate entry extensions reach the Authenticator (TLS 1.3 and DTLS 1.3), with no typed SCT or delegated
+  credential support. Three new `Authenticator` methods, each with a default, so an existing implementation still
+  compiles and behaves as before: `on_server_certificate_extensions`, `certificate_request_extensions` (what a server
+  adds to its `CertificateRequest`, none by default) and `on_client_certificate_extensions`; the new struct
+  `auth::CertificateEntryExtensions`; and `client_certificate_entry_extensions` on `tls13_server::ServerHandshake` and
+  `dtls13_server::Server` (the client's `certificate_entry_extensions` was already there). A TLS 1.3 server and a DTLS
+  1.3 client now answer a listed extension that does not belong in a Certificate entry (`key_share`, say) with
+  `illegal_parameter` instead of `unsupported_extension` (RFC 9846 section 4.3).
 
 ### Documentation
 
