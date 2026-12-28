@@ -1335,16 +1335,18 @@ impl<S: Signer> Server<S> {
 
         let (shared, key_share) = if let Some(share) = share {
             let eph = match draw_group_secret(self.rng.as_mut(), choice.group)? {
-                GroupSecret::X25519(s) => {
-                    Ephemeral::X25519(crate::x25519::SecretKey::from_random_octets(s))
+                GroupSecret::X25519(ref s) => {
+                    Ephemeral::X25519(crate::x25519::SecretKey::from_random_octets(*s))
                 }
-                GroupSecret::P256(s) => {
-                    Ephemeral::P256(crate::p256::SecretKey::from_random_octets(&s)?)
+                GroupSecret::P256(ref s) => {
+                    Ephemeral::P256(crate::p256::SecretKey::from_random_octets(s)?)
                 }
-                GroupSecret::P384(s) => {
-                    Ephemeral::P384(crate::p384::SecretKey::from_random_octets(&s)?)
+                GroupSecret::P384(ref s) => {
+                    Ephemeral::P384(crate::p384::SecretKey::from_random_octets(s)?)
                 }
-                GroupSecret::Kem(g, s) => crate::tls13_kem::ephemeral(g, s, true)?,
+                GroupSecret::Kem(g, ref mut s) => {
+                    crate::tls13_kem::ephemeral(g, core::mem::take(s), true)?
+                }
                 _ => return Err(Error::Alert(Alert::InternalError)),
             };
             // For a KEM the server's share (the ciphertext) exists only once the client's key is in hand.

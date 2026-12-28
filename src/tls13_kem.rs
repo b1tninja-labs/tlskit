@@ -205,27 +205,27 @@ fn classical_key(group: KemGroup, secret: &[u8]) -> Result<Option<Box<Ephemeral>
     Ok(match group.classical() {
         None => None,
         Some(Classical::X25519) => {
-            let s: [u8; 32] = secret
+            let s: &[u8; 32] = secret
                 .try_into()
                 .map_err(|_| Error::Invalid("secret length"))?;
             Some(Box::new(Ephemeral::X25519(
-                x25519::SecretKey::from_random_octets(s),
+                x25519::SecretKey::from_random_octets(*s),
             )))
         }
         Some(Classical::P256) => {
-            let s: [u8; 32] = secret
+            let s: &[u8; 32] = secret
                 .try_into()
                 .map_err(|_| Error::Invalid("secret length"))?;
             Some(Box::new(Ephemeral::P256(
-                p256::SecretKey::from_random_octets(&s)?,
+                p256::SecretKey::from_random_octets(s)?,
             )))
         }
         Some(Classical::P384) => {
-            let s: [u8; 48] = secret
+            let s: &[u8; 48] = secret
                 .try_into()
                 .map_err(|_| Error::Invalid("secret length"))?;
             Some(Box::new(Ephemeral::P384(
-                p384::SecretKey::from_random_octets(&s)?,
+                p384::SecretKey::from_random_octets(s)?,
             )))
         }
     })

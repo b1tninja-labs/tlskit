@@ -107,8 +107,7 @@ For private and member types only the wipe verdict is checked, not `Debug`. A `V
 that every secret field of the type is inside the holder: a plain `Vec<u8>` added beside it passes. A `No` reason is
 reviewed by a person.
 
-Open gaps (the `Open` rows): `tls::GroupSecret` (the raw ECDHE scalars and shares), `tlskit-cli` `session::Stored` (`psk`,
-`main_secret`) and `listen::Setup` (the copy of `ticket_key`).
+Open gaps (the `Open` rows): none at present.
 
 ## Inventory
 
