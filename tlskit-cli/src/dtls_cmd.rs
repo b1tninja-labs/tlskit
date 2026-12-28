@@ -14,6 +14,8 @@ use tlskit_io::engine::DatagramEngine;
 use tlskit_io::udp::UdpDriver;
 use tlskit_io::{DriveError, random};
 
+use tlskit_pki::credential::Credential as PemCredential;
+
 use crate::args::{Args, Flag, Spec};
 use crate::certs;
 use crate::common::{
@@ -480,6 +482,18 @@ fn listen_inner(args: &Args, out: &Out) -> Result<(), (i32, String)> {
         &std::fs::read_to_string(key_path).map_err(|e| usage(format!("--key: {e}")))?,
     )
     .map_err(usage)?;
+    // Before any socket: the key must be the leaf's.
+    let credential = PemCredential::new(chain, key)
+        .map_err(|e| usage(format!("--cert {cert_path}, --key {key_path}: {e}")))?;
+    let chain = credential.chain().to_vec();
+    let signer = credential
+        .signer(random::boxed())
+        .map_err(|e| usage(format!("--key {key_path}: {e}")))?;
+    if !signer.supports_tls12() {
+        return Err(usage(
+            "an ML-DSA key signs TLS 1.3 only, not TLS 1.2 or DTLS 1.2".into(),
+        ));
+    }
     let pmtu = mtu(args).map_err(usage)?;
     let timeout = Duration::from_secs(timeout_secs(args).map_err(usage)?);
     let bind = args.value("bind").unwrap_or("127.0.0.1");
@@ -505,10 +519,7 @@ fn listen_inner(args: &Args, out: &Out) -> Result<(), (i32, String)> {
         .map_err(|e| (exit::IO, format!("connect {peer}: {e}")))?;
     let mut secret = [0u8; 32];
     tlskit_io::os::fill_random(&mut secret).map_err(|e| (exit::IO, format!("{e}")))?;
-    let tls = ServerConfig12::new(vec![Credential::ecdhe(
-        chain,
-        certs::server_signer12(key).map_err(usage)?,
-    )]);
+    let tls = ServerConfig12::new(vec![Credential::ecdhe(chain, Box::new(signer))]);
     let mut cfg = DtlsServerConfig::new(tls, peer.to_string().into_bytes(), secret);
     cfg.pmtu = pmtu;
     let clock = MonotonicClock::new();

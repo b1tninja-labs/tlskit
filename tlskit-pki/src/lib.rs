@@ -10,6 +10,7 @@
 //!
 //! | Module | What |
 //! |---|---|
+//! | [`credential`] | a certificate chain with its key, checked to belong together, and one signer for both server engines |
 //! | [`pem`] | pemkit's RFC 7468 reader, re-exported so a tool needs no second dependency |
 //! | [`key`] | pemkit's neutral private keys into tlskit's key types, with the arithmetic checks pemkit leaves out; encrypted keys refused |
 //! | [`pin`] | [`tlskit::pin`]: an [`tlskit::auth::Authenticator`] that pins the leaf's public key and verifies the handshake signature under it |
@@ -24,6 +25,7 @@
 //! assert_eq!(block.data, [0x30, 0x00]);
 //! ```
 
+pub mod credential;
 pub mod error;
 pub mod facts;
 pub mod key;

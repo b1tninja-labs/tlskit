@@ -238,7 +238,8 @@ pub fn load_chain(pem_text: &str) -> Result<Vec<Vec<u8>>, String> {
     certificates_from_bytes(pem_text.as_bytes())
 }
 
-/// The TLS 1.2 (and DTLS 1.2) server signer for a key: PKCS#1 v1.5 for an `rsaEncryption` key, ECDSA for an EC key, and
+/// The TLS 1.2 (and DTLS 1.2) server signer for a key: PKCS#1 v1.5 (RSASSA-PSS for a peer that lists nothing else) for an
+/// `rsaEncryption` key, ECDSA for an EC key, and
 /// for an `id-RSASSA-PSS` key RSASSA-PSS with the `rsa_pss_pss_*` schemes (only the hash its parameters name, if they
 /// name one; RFC 9846 section 4.3.3 says a TLS 1.2 peer that offers RSASSA-PSS accepts it).
 ///
@@ -248,17 +249,13 @@ pub fn load_chain(pem_text: &str) -> Result<Vec<Vec<u8>>, String> {
 pub fn server_signer12(
     key: key::PrivateKey,
 ) -> Result<Box<dyn tlskit::tls12_server::Signer + Send>, String> {
-    use tlskit::signer::{EcdsaSigner, RsaPkcs1Signer};
-    Ok(match key {
-        key::PrivateKey::Rsa(k) => Box::new(RsaPkcs1Signer::new(k)),
-        key::PrivateKey::RsaPss { key, hash } => Box::new(pss_pss_signer(key, hash)?),
-        key::PrivateKey::P256(k) => Box::new(EcdsaSigner::p256(k)),
-        key::PrivateKey::P384(k) => Box::new(EcdsaSigner::p384(k)),
-        key::PrivateKey::P521(k) => Box::new(EcdsaSigner::p521(k)),
-        key::PrivateKey::MlDsa(_) => {
-            return Err("an ML-DSA key signs TLS 1.3 only, not TLS 1.2 or DTLS 1.2".to_owned());
-        }
-    })
+    let signer = key
+        .into_signer(tlskit_io::random::boxed())
+        .map_err(|e| e.to_string())?;
+    if !signer.supports_tls12() {
+        return Err("an ML-DSA key signs TLS 1.3 only, not TLS 1.2 or DTLS 1.2".to_owned());
+    }
+    Ok(Box::new(signer))
 }
 
 /// The `rsa_pss_pss_*` signer of an `id-RSASSA-PSS` key, restricted to the hash its parameters name.
