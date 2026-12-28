@@ -149,24 +149,41 @@ impl LegacySender {
         if data.is_empty() && ct != ContentType::ApplicationData {
             return Err(Error::Invalid("zero-length fragment"));
         }
-        let mut staged = Vec::with_capacity(data.len() + 64);
+        // Records are sealed straight into `out`, which grows once; a failure part-way cuts it back to where it was.
+        let start = out.len();
+        // At most one record more than the chunks (the 1/n-1 split), each with header, IV, MAC and padding.
+        let records = data.len().div_ceil(MAX_PLAINTEXT_LEN) + 1;
+        out.reserve(data.len() + records * (TLS_HEADER_LEN + 16 + 20 + 16));
+        let r = self.write_records(ct, data, out, entropy);
+        if r.is_err() {
+            out.truncate(start);
+        }
+        r
+    }
+
+    fn write_records(
+        &mut self,
+        ct: ContentType,
+        data: &[u8],
+        out: &mut Vec<u8>,
+        entropy: &mut dyn Entropy,
+    ) -> Result<()> {
         if data.is_empty() {
-            self.write_one(ct, &[], &mut staged, entropy)?;
+            self.write_one(ct, &[], out, entropy)?;
         } else if ct == ContentType::ApplicationData
             && self.split
             && self.cipher.is_some()
             && data.len() > 1
         {
-            self.write_one(ct, &data[..1], &mut staged, entropy)?;
+            self.write_one(ct, &data[..1], out, entropy)?;
             for chunk in data[1..].chunks(MAX_PLAINTEXT_LEN) {
-                self.write_one(ct, chunk, &mut staged, entropy)?;
+                self.write_one(ct, chunk, out, entropy)?;
             }
         } else {
             for chunk in data.chunks(MAX_PLAINTEXT_LEN) {
-                self.write_one(ct, chunk, &mut staged, entropy)?;
+                self.write_one(ct, chunk, out, entropy)?;
             }
         }
-        out.extend_from_slice(&staged);
         Ok(())
     }
 
@@ -188,34 +205,36 @@ impl LegacySender {
         }
         let len = u16::try_from(chunk.len()).map_err(|_| Error::TooLong("record"))?;
         let header = header13(self.seq, ct, self.version, len);
-        let mut frag = Vec::with_capacity(chunk.len() + 16 + 20 + 17);
+        // The length is not known before the record is built: it is written after.
+        let record = out.len();
+        put_tls_header(out, ct, self.version, 0);
         let iv = match self.mode {
             IvMode::Explicit => {
                 let mut iv = [0u8; 16];
                 entropy.fill(&mut iv);
-                frag.extend_from_slice(&iv);
+                out.extend_from_slice(&iv);
                 iv
             }
             IvMode::Implicit => cipher.iv,
         };
-        let start = frag.len();
-        frag.extend_from_slice(chunk);
+        let start = out.len();
+        out.extend_from_slice(chunk);
         let tag = hmac_dispatch(MacAlg::Sha1, &cipher.mac_key, &[&header, chunk]);
-        frag.extend_from_slice(&tag[..MacAlg::Sha1.len()]);
+        out.extend_from_slice(&tag[..MacAlg::Sha1.len()]);
         let pad = cbc::tls12_min_padding_len(chunk.len() + MacAlg::Sha1.len(), 16);
-        let at = frag.len();
-        frag.resize(at + pad + 1, 0);
-        cbc::write_tls12_padding(&mut frag[at..])?;
-        cbc::encrypt_in_place(&cipher.aes, &iv, &mut frag[start..])?;
+        let at = out.len();
+        out.resize(at + pad + 1, 0);
+        cbc::write_tls12_padding(&mut out[at..])?;
+        cbc::encrypt_in_place(&cipher.aes, &iv, &mut out[start..])?;
         if self.mode == IvMode::Implicit {
             // The residue: the last ciphertext block is the next record's IV (RFC 2246 section 6.2.3.2).
-            if let Some(last) = frag.last_chunk::<16>() {
+            if let Some(last) = out.last_chunk::<16>() {
                 cipher.iv = *last;
             }
         }
-        let flen = u16::try_from(frag.len()).map_err(|_| Error::TooLong("record"))?;
-        put_tls_header(out, ct, self.version, flen);
-        out.extend_from_slice(&frag);
+        let body = record + TLS_HEADER_LEN;
+        let flen = u16::try_from(out.len() - body).map_err(|_| Error::TooLong("record"))?;
+        out[body - 2..body].copy_from_slice(&flen.to_be_bytes());
         self.seq += 1;
         Ok(())
     }
@@ -430,6 +449,89 @@ mod tests {
             let mut want = b"abcx".to_vec();
             want.extend_from_slice(&[5u8; 100]);
             assert_eq!(got, want, "{mode:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod writer_tests {
+    use super::*;
+
+    /// The writer this one replaced: each record built in a vector of its own, then staged.
+    fn staged(tx: &mut LegacySender, data: &[u8], split: bool, iv: u8, out: &mut Vec<u8>) {
+        let mut chunks: Vec<&[u8]> = Vec::new();
+        if split && data.len() > 1 {
+            chunks.push(&data[..1]);
+            chunks.extend(data[1..].chunks(MAX_PLAINTEXT_LEN));
+        } else if data.is_empty() {
+            chunks.push(&[]);
+        } else {
+            chunks.extend(data.chunks(MAX_PLAINTEXT_LEN));
+        }
+        for chunk in chunks {
+            let cipher = tx.cipher.as_mut().unwrap();
+            let header = header13(
+                tx.seq,
+                ContentType::ApplicationData,
+                tx.version,
+                u16::try_from(chunk.len()).unwrap(),
+            );
+            let mut frag = Vec::new();
+            let block = match tx.mode {
+                IvMode::Explicit => {
+                    frag.extend_from_slice(&[iv; 16]);
+                    [iv; 16]
+                }
+                IvMode::Implicit => cipher.iv,
+            };
+            let start = frag.len();
+            frag.extend_from_slice(chunk);
+            let tag = hmac_dispatch(MacAlg::Sha1, &cipher.mac_key, &[&header, chunk]);
+            frag.extend_from_slice(&tag[..20]);
+            let pad = 15 - (chunk.len() + 20) % 16;
+            frag.resize(frag.len() + pad + 1, u8::try_from(pad).unwrap());
+            cbc::encrypt_in_place(&cipher.aes, &block, &mut frag[start..]).unwrap();
+            if tx.mode == IvMode::Implicit {
+                cipher.iv = *frag.last_chunk::<16>().unwrap();
+            }
+            put_tls_header(
+                out,
+                ContentType::ApplicationData,
+                tx.version,
+                u16::try_from(frag.len()).unwrap(),
+            );
+            out.extend_from_slice(&frag);
+            tx.seq += 1;
+        }
+    }
+
+    #[test]
+    fn the_writer_matches_the_staged_writer() {
+        for mode in [IvMode::Implicit, IvMode::Explicit] {
+            let keys = LegacyKeys {
+                mac_key: alloc::vec![7; 20],
+                enc_key: alloc::vec![9; 16],
+                iv: if mode == IvMode::Implicit {
+                    alloc::vec![3; 16]
+                } else {
+                    Vec::new()
+                },
+            };
+            let mut new = LegacySender::new(mode, 0x0302);
+            let mut old = LegacySender::new(mode, 0x0302);
+            new.install(&keys).unwrap();
+            old.install(&keys).unwrap();
+            let mut entropy = |b: &mut [u8]| b.fill(0x5c);
+            let mut got = alloc::vec![0xee; 3];
+            let mut want = got.clone();
+            for len in [0usize, 1, 2, 11, 12, 13, 64, 16384, 16385, 16386, 40000] {
+                let data: Vec<u8> = (0..len).map(|i| u8::try_from(i % 251).unwrap()).collect();
+                new.write(ContentType::ApplicationData, &data, &mut got, &mut entropy)
+                    .unwrap();
+                let split = mode == IvMode::Implicit;
+                staged(&mut old, &data, split, 0x5c, &mut want);
+                assert!(got == want, "len {len}");
+            }
         }
     }
 }

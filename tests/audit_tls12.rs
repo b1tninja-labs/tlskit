@@ -211,6 +211,29 @@ fn flights_are_delimited_by_call() {
     assert!(c.take_output().is_empty());
 }
 
+/// The flight ends move with what is taken: flights taken one at a time, with writes in between, are the calls.
+#[test]
+fn flights_stay_delimited_while_they_are_taken_one_at_a_time() {
+    let (mut c, _s) = established();
+    let record = |n: usize| 5 + 8 + n + 16;
+    for n in [1, 2, 3] {
+        c.send_application_data(&[7u8; 3][..n]).unwrap();
+    }
+    assert_eq!(c.take_flight().unwrap().len(), record(1));
+    c.send_application_data(&[7; 4]).unwrap();
+    for n in [2, 3, 4] {
+        assert_eq!(c.take_flight().unwrap().len(), record(n));
+    }
+    assert!(c.take_flight().is_none());
+    c.send_application_data(&[7; 5]).unwrap();
+    c.send_application_data(&[7; 6]).unwrap();
+    assert_eq!(c.take_flight().unwrap().len(), record(5));
+    assert_eq!(c.take_output().len(), record(6));
+    assert!(c.take_flight().is_none());
+    c.send_application_data(&[7; 7]).unwrap();
+    assert_eq!(c.take_flight().unwrap().len(), record(7));
+}
+
 /// An Authenticator that defers every verdict.
 struct Defer;
 

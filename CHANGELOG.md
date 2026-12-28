@@ -484,6 +484,18 @@ Behaviour of the command line (`tlskit-cli`), for scripts that read its argument
   1.3 client now answer a listed extension that does not belong in a Certificate entry (`key_share`, say) with
   `illegal_parameter` instead of `unsupported_extension` (RFC 9846 section 4.3).
 
+### Performance
+
+No API change and the same octets on the wire (`docs/notes/perf.md`, "The record paths"; `tests/perf_diff.rs`).
+
+* The TLS 1.0 to 1.2 and DTLS 1.2 record writers seal straight into the output buffer, without a temporary buffer per
+  record and per write; the TLS 1.3 writer reserves a write's space once instead of growing the buffer record by record.
+* `tls::Client::take_output` and `tls::Server::take_output` hand over the engine's buffer instead of copying it, and
+  `take_flight` does so when one flight is queued.
+* Many writes before the output is taken are no longer quadratic in the number of writes (TLS 1.0 to 1.3 clients).
+* A TLS 1.2 client drops its copy of the handshake messages, certificates included, once established (the server
+  already did; so for DTLS 1.2, which drives these engines).
+
 ### Documentation
 
 * `tlskit::guide`, a public module that holds no item: the usage guide (`docs/usage.md`) as rendered documentation, so

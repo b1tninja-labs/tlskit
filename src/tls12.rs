@@ -2239,7 +2239,7 @@ pub struct Client<A: Authenticator> {
     reassembly: RecordHandshakeBuffer,
     input: Vec<u8>,
     output: Vec<u8>,
-    /// Lengths of the flights already delimited at the front of `output` (see [`Client::take_flight`]).
+    /// Where each flight delimited in `output` ends (see [`Client::take_flight`]).
     flights: VecDeque<usize>,
     /// A `no_renegotiation` refusal is in the queued output and has not been taken: further `HelloRequest`s add none,
     /// so a server cannot make a caller that does not write hold one for each it sends.
@@ -2449,14 +2449,21 @@ impl<A: Authenticator> Client<A> {
         if self.flights.is_empty() {
             self.refusal_queued = false;
         }
+        for end in &mut self.flights {
+            *end -= n;
+        }
+        // The only flight is handed over whole, not copied.
+        if n == self.output.len() {
+            return Some(core::mem::take(&mut self.output));
+        }
         Some(self.output.drain(..n).collect())
     }
 
     /// Delimits the octets queued since the last flight as one flight.
     fn end_flight(&mut self) {
-        let sealed: usize = self.flights.iter().sum();
-        if self.output.len() > sealed {
-            self.flights.push_back(self.output.len() - sealed);
+        // The last end is all that is needed: summing the flights made many writes before a take quadratic.
+        if self.output.len() > self.flights.back().copied().unwrap_or(0) {
+            self.flights.push_back(self.output.len());
         }
     }
 
@@ -2766,5 +2773,57 @@ impl<A: Authenticator> Client<A> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod transcript_tests {
+    use super::*;
+    use crate::auth::{Authenticator, ServerAuth, Verdict};
+    use crate::{p256, signer::EcdsaSigner, tls12_server};
+
+    struct Accept;
+
+    impl Authenticator for Accept {
+        fn authenticate_server(&mut self, _: &ServerAuth<'_>) -> Verdict {
+            Verdict::Accept
+        }
+    }
+
+    fn random(mut next: u8) -> Box<dyn Random + Send> {
+        struct Count(u8);
+        impl Random for Count {
+            fn fill(&mut self, out: &mut [u8]) {
+                for b in out {
+                    self.0 = self.0.wrapping_add(1);
+                    *b = self.0;
+                }
+            }
+        }
+        next = next.wrapping_add(1);
+        Box::new(Count(next))
+    }
+
+    #[test]
+    fn neither_end_keeps_the_transcript_once_established() {
+        let signer = EcdsaSigner::p256(p256::SecretKey::from_bytes(&[7; 32]).unwrap());
+        let credential =
+            tls12_server::Credential::ecdhe(alloc::vec![alloc::vec![0x30; 900]], Box::new(signer));
+        let server = tls12_server::ServerConfig::new(alloc::vec![credential]);
+        let config = Config {
+            server_name: Some("example.test".into()),
+            ..Config::default()
+        };
+        let mut c = Client::new(config, random(1), Accept).unwrap();
+        let mut s = tls12_server::Server::new(server, random(100)).unwrap();
+        let mut held = 0;
+        for _ in 0..10 {
+            s.handle_input(&c.take_output()).unwrap();
+            c.handle_input(&s.take_output()).unwrap();
+            held = held.max(c.hs.transcript.len());
+        }
+        assert!(c.is_established() && s.is_established());
+        assert!(held > 900, "the certificate was in the transcript: {held}");
+        assert_eq!(c.hs.transcript.capacity(), 0);
     }
 }

@@ -421,6 +421,7 @@ impl Tls13Sender {
         }
         // Records go straight into `out`; a failure part-way cuts `out` back to where it was.
         let start = out.len();
+        self.reserve(data.len(), padding, out);
         let r = if data.is_empty() {
             self.write_one(ct, &[], padding, out)
         } else {
@@ -431,6 +432,20 @@ impl Tls13Sender {
             out.truncate(start);
         }
         r
+    }
+
+    /// Grows `out` once for all the records of a write, so that no record is copied again because the buffer moved
+    /// while it was built. A write that `write_one` will refuse for its length reserves nothing.
+    fn reserve(&self, len: usize, padding: usize, out: &mut Vec<u8>) {
+        let (inner, overhead) = match &self.keys {
+            Some(k) => (1usize.saturating_add(padding), k.aead.get().tag_len()),
+            None => (0, 0),
+        };
+        if len.min(self.max_fragment).saturating_add(inner) > MAX_PLAINTEXT_LEN + 1 {
+            return;
+        }
+        let records = len.div_ceil(self.max_fragment).max(1);
+        out.reserve(len.saturating_add(records.saturating_mul(TLS_HEADER_LEN + inner + overhead)));
     }
 
     fn write_one(
