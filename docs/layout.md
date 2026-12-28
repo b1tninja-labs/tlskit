@@ -63,7 +63,7 @@ engine. `ct` and `error` are used by everything. The front end `tls` sits over `
 in-memory queues; stubs until its rows land), `tests/robustness.rs` (mutation sweeps), `tests/fuzz_sweep.rs` (randomised fuzz-style sweeps), `tests/noleak.rs` (no secret in
 `Debug`, `Display` or an `Error`), `tests/rdp_needs.rs` (the M9 rows), `tests/roadmap_rows.rs`
 (`docs/notes/roadmap-rows.md`), `tests/docs_sync.rs` (this file's lists against the code), `tests/path_map_sync.rs`
-(`tests/path_map.tsv`, which test files belong to which source file; see below), `tests/compliance_sync.rs` (every `docs/compliance/*.tsv` conformance matrix against the suite) and `tests/compliance_rfc5246.rs` (the stubs of its open rows), `tests/facade_options.rs` (the facade options that gate a peer class: `TLS_FALLBACK_SCSV`, the split extended main secret policy). The examples in
+(`tests/path_map.tsv`, which test files belong to which source file; see below), `tests/compliance_sync.rs` (every `docs/compliance/*.tsv` conformance matrix against the suite) and `tests/compliance_rfc5246.rs` (the stubs of its open rows), `tests/facade_options.rs` (the facade options that gate a peer class: `TLS_FALLBACK_SCSV`, the split extended main secret policy), `tests/state_matrix.rs` (each handshake type in each engine state) and `tests/differential.rs` (the ClientHello parsers against each other). The examples in
 `docs/usage.md` and in the module documentation are doctests: `cargo test` runs them.
 
 ## Documents

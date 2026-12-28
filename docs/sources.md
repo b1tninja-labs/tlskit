@@ -1117,3 +1117,22 @@ Read through `rfc_read`:
 RFC 5246 section 7.4.8 (CertificateVerify covers the handshake messages before it) and section 7.4.9 (the Finished verifies that the key exchange and authentication
 processes were successful; its recipients MUST verify it), read with `rfc_read RFC5246§7.4.8` and `RFC5246§7.4.9`. The same sections of RFC 4346 (TLS 1.1) were
 located with `rfc_outline`; their text was not read again for this change.
+
+## State matrix and ClientHello differential (audit package W3-J, 2026-12-27; `tests/state_matrix.rs`, `tests/differential.rs`, `tlskit-cli/tests/differential.rs`)
+
+Read with `primarysource`; the expected alert of each test is taken from these, not from the engines.
+
+| Subject | Source |
+|---|---|
+| A message in an unexpected order ends TLS 1.3 with `unexpected_message`; a client refuses EndOfEarlyData | RFC 9846 §4, §4.6 |
+| Post-handshake authentication messages; KeyUpdate before Finished | RFC 9846 §4.7.2, §4.7.3 |
+| `change_cipher_spec` in TLS 1.3 and unexpected record types | RFC 9846 §5, §5.1 |
+| Order of the TLS 1.3 flights | RFC 9846 §2 |
+| Order of the TLS 1.0 to 1.2 flights; `unexpected_message` for an inappropriate message | RFC 5246 §7.2.2, §7.3, §7.4; RFC 4346 §7.2.2, §7.4; RFC 2246 §7.2.2, §7.4 |
+| HelloRequest during a handshake is ignored | RFC 5246 §7.4, §7.4.1.1 |
+| NewSessionTicket precedes the server's ChangeCipherSpec | RFC 5077 §3.3 |
+| Unknown record types: `unexpected_message` in TLS 1.2; TLS 1.0 and 1.1 say to ignore them | RFC 5246 §6; RFC 2246 §6; RFC 4346 §6 |
+| DTLS 1.2 `message_seq`, flights, cookie exchange without server state, invalid records, a ClientHello on an existing association | RFC 6347 §4.1.2.7, §4.2.1, §4.2.2, §4.2.4, §4.2.8 |
+| DTLS 1.3 `message_seq`, cookie exchange, invalid records, connection ID messages without a connection ID | RFC 9147 §4.5.2, §5.1, §5.2, §9 |
+| A hello that cannot be parsed, or a vector outside its bounds, is `decode_error` | RFC 9846 §4.2.2, §6; RFC 5246 §7.4.1.2; RFC 2246 §7.2.2, §7.4.1.2 |
+| No extension type twice in one block; `supported_versions` selects the version | RFC 9846 §4.3, §4.3.1; RFC 5246 §7.4.1.4 |
