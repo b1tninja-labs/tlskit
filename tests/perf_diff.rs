@@ -6,12 +6,25 @@
 //! * GHASH and GCM: the previous 64-bit carry-less product (four-way masked integer multiplications, bit reversal
 //!   for the high half) and the previous four-block CTR loop with a separate pass for `E(K, J0)`.
 //! * `ChaCha20`: the XOR built from the unchanged single-block function `chacha20_block`.
+//! * TLS 1.2 and DTLS 1.2 record writers, which seal straight into the caller's buffer: the staged construction they
+//!   replaced, one temporary vector per record, rebuilt here from the public primitives. The TLS 1.3 writer only
+//!   reserves its space up front: one write against one write per record. (TLS 1.0 and 1.1 have the same test in
+//!   `src/record_tls10.rs`, their writer being private.)
 #![allow(clippy::pedantic, clippy::needless_range_loop)]
 
 use tlskit::aead::Aead;
 use tlskit::aes::Aes;
-use tlskit::chacha::{chacha20_block, chacha20_xor};
+use tlskit::cbc;
+use tlskit::chacha::{ChaCha20Poly1305, chacha20_block, chacha20_xor};
 use tlskit::gcm::{Aes128Gcm, Aes256Gcm};
+use tlskit::hash::Hash;
+use tlskit::hmac::Hmac;
+use tlskit::record::{
+    ContentType, DtlsSender, MAX_PLAINTEXT_LEN, MacAlg, Tls12Protection, Tls12Sender,
+    Tls12WriteKeys, Tls13Sender, Tls13Suite,
+};
+use tlskit::sha1::Sha1;
+use tlskit::sha2::{Sha256, Sha384};
 
 struct Rng(u64);
 impl Rng {
@@ -340,6 +353,267 @@ fn chacha20_xor_matches_the_single_block_function() {
             let mut got = data;
             chacha20_xor(&key, counter, &nonce, &mut got).unwrap();
             assert_eq!(got, want, "len {len} counter {counter:#x}");
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ record writers
+
+/// Fixed, repeatable CBC IVs: both writers draw from their own copy.
+fn ivs(mut next: u8) -> impl FnMut(&mut [u8]) + Send {
+    move |out: &mut [u8]| {
+        next = next.wrapping_add(1);
+        out.fill(next);
+    }
+}
+
+fn keys12(protection: Tls12Protection) -> (Tls12WriteKeys, [Vec<u8>; 3]) {
+    let (mac, enc, iv) = protection.key_lengths();
+    let k = [vec![0x11; mac], vec![0x22; enc], vec![0x33; iv]];
+    let keys = Tls12WriteKeys::new(protection, &k[0], &k[1], &k[2]).unwrap();
+    (keys, k)
+}
+
+fn mac_of(mac: MacAlg, key: &[u8], parts: &[&[u8]]) -> Vec<u8> {
+    fn run<H: Hash>(key: &[u8], parts: &[&[u8]]) -> Vec<u8> {
+        let mut h = Hmac::<H>::new(key);
+        for p in parts {
+            h.update(p);
+        }
+        h.finalize().as_bytes().to_vec()
+    }
+    match mac {
+        MacAlg::Sha1 => run::<Sha1>(key, parts),
+        MacAlg::Sha256 => run::<Sha256>(key, parts),
+        _ => run::<Sha384>(key, parts),
+    }
+}
+
+/// The protected fragment of one record as the previous writer staged it, in a vector of its own. `aad_head` is the
+/// MAC input or additional data without the trailing length.
+fn ref_fragment(
+    protection: Tls12Protection,
+    k: &[Vec<u8>; 3],
+    seq: u64,
+    aad_head: &[u8],
+    plain: &[u8],
+    iv_source: &mut impl FnMut(&mut [u8]),
+) -> Vec<u8> {
+    let mut aad = aad_head.to_vec();
+    aad.extend_from_slice(&(plain.len() as u16).to_be_bytes());
+    if let Tls12Protection::AesCbcHmac { mac, .. } = protection {
+        let mut iv = [0u8; 16];
+        iv_source(&mut iv);
+        let mut body = plain.to_vec();
+        body.extend(mac_of(mac, &k[0], &[&aad, plain]));
+        let pad = 15 - body.len() % 16;
+        body.resize(body.len() + pad + 1, pad as u8);
+        cbc::encrypt_in_place(&Aes::new(&k[1]).unwrap(), &iv, &mut body).unwrap();
+        return [&iv[..], &body].concat();
+    }
+    let mut nonce = [0u8; 12];
+    nonce[..k[2].len()].copy_from_slice(&k[2]);
+    let aead: Box<dyn Aead> = match protection {
+        Tls12Protection::AesGcm128 => Box::new(Aes128Gcm::new(&k[1]).unwrap()),
+        Tls12Protection::AesGcm256 => Box::new(Aes256Gcm::new(&k[1]).unwrap()),
+        _ => Box::new(ChaCha20Poly1305::new(&k[1]).unwrap()),
+    };
+    let explicit = if protection == Tls12Protection::ChaCha20Poly1305 {
+        for (b, x) in nonce[4..].iter_mut().zip(seq.to_be_bytes()) {
+            *b ^= x;
+        }
+        Vec::new()
+    } else {
+        nonce[4..].copy_from_slice(&seq.to_be_bytes());
+        seq.to_be_bytes().to_vec()
+    };
+    let mut body = plain.to_vec();
+    body.resize(plain.len() + aead.tag_len(), 0);
+    aead.seal(&nonce, &aad, &mut body).unwrap();
+    [explicit, body].concat()
+}
+
+const PROTECTIONS: [Tls12Protection; 6] = [
+    Tls12Protection::AesGcm128,
+    Tls12Protection::AesGcm256,
+    Tls12Protection::ChaCha20Poly1305,
+    Tls12Protection::AesCbcHmac {
+        aes_key_len: 16,
+        mac: MacAlg::Sha1,
+    },
+    Tls12Protection::AesCbcHmac {
+        aes_key_len: 16,
+        mac: MacAlg::Sha256,
+    },
+    Tls12Protection::AesCbcHmac {
+        aes_key_len: 32,
+        mac: MacAlg::Sha384,
+    },
+];
+
+#[test]
+fn the_tls12_writer_matches_the_staged_writer() {
+    let mut rng = Rng(0x7157_0012);
+    for protection in PROTECTIONS {
+        let (keys, k) = keys12(protection);
+        for max in [64usize, 1000, MAX_PLAINTEXT_LEN] {
+            let mut tx = Tls12Sender::new();
+            tx.set_max_fragment(max).unwrap();
+            tx.set_entropy(Box::new(ivs(0)));
+            tx.install(&keys).unwrap();
+            let mut ref_ivs = ivs(0);
+            // The writer appends: what is already in the buffer stays, over several writes.
+            let mut got = vec![0xee; 3];
+            let mut want = got.clone();
+            let mut seq = 0u64;
+            for len in [0usize, 1, 15, 16, 17, 63, 64, 65, 1000, 16384, 16385, 40000] {
+                let data = rng.bytes(len);
+                tx.write(ContentType::ApplicationData, &data, &mut got)
+                    .unwrap();
+                let chunks: Vec<&[u8]> = if data.is_empty() {
+                    vec![&[]]
+                } else {
+                    data.chunks(max).collect()
+                };
+                for chunk in chunks {
+                    let mut head = seq.to_be_bytes().to_vec();
+                    head.extend([23, 3, 3]);
+                    let frag = ref_fragment(protection, &k, seq, &head, chunk, &mut ref_ivs);
+                    want.extend([23, 3, 3]);
+                    want.extend((frag.len() as u16).to_be_bytes());
+                    want.extend(frag);
+                    seq += 1;
+                }
+                assert_eq!(got, want, "{protection:?} max {max} len {len}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_failed_write_leaves_the_output_as_it_was() {
+    for protection in PROTECTIONS {
+        let (keys, _) = keys12(protection);
+        let mut tx = Tls12Sender::new();
+        tx.set_entropy(Box::new(ivs(0)));
+        tx.install(&keys).unwrap();
+        // The second record has no sequence number left: the first must not stay behind.
+        tx.fast_forward_sequence(u64::MAX - 1).unwrap();
+        let mut out = vec![1, 2, 3];
+        let data = vec![7; MAX_PLAINTEXT_LEN + 1];
+        assert!(
+            tx.write(ContentType::ApplicationData, &data, &mut out)
+                .is_err()
+        );
+        assert_eq!(out, [1, 2, 3], "{protection:?}");
+        if matches!(protection, Tls12Protection::AesCbcHmac { .. }) {
+            let mut tx = Tls12Sender::new();
+            tx.install(&keys).unwrap();
+            assert!(
+                tx.write(ContentType::ApplicationData, b"no entropy", &mut out)
+                    .is_err()
+            );
+            assert_eq!(out, [1, 2, 3]);
+            let mut tx = DtlsSender::new();
+            let epoch = tx.advance_epoch(&keys).unwrap();
+            assert!(
+                tx.write(epoch, ContentType::ApplicationData, b"no entropy", &mut out)
+                    .is_err()
+            );
+            assert_eq!(out, [1, 2, 3]);
+        }
+    }
+}
+
+#[test]
+fn the_dtls12_writer_matches_the_staged_writer() {
+    let mut rng = Rng(0xd715_0012);
+    for protection in PROTECTIONS {
+        let (keys, k) = keys12(protection);
+        for (cid, padding) in [(&b""[..], 0usize), (b"cid!", 0), (b"c", 5)] {
+            let mut tx = DtlsSender::new();
+            tx.set_connection_id(cid).unwrap();
+            tx.set_cid_padding(padding);
+            tx.set_entropy(Box::new(ivs(0)));
+            let mut ref_ivs = ivs(0);
+            let mut got = vec![0xee; 3];
+            let mut want = got.clone();
+            let version = 0xfefd_u16.to_be_bytes();
+            // Epoch 0 is never protected and never carries the CID.
+            tx.set_plaintext_version(0xfefd);
+            tx.write(0, ContentType::Handshake, b"hello", &mut got)
+                .unwrap();
+            want.extend([22, 0xfe, 0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5]);
+            want.extend(b"hello");
+            let epoch = tx.advance_epoch(&keys).unwrap();
+            for (seq, len) in [0usize, 1, 15, 16, 64, 1200, 16000].into_iter().enumerate() {
+                let data = rng.bytes(len);
+                tx.write(epoch, ContentType::ApplicationData, &data, &mut got)
+                    .unwrap();
+                let mut number = epoch.to_be_bytes().to_vec();
+                number.extend(&(seq as u64).to_be_bytes()[2..]);
+                let seq64 = u64::from_be_bytes(number.clone().try_into().unwrap());
+                let (outer, plain, head) = if cid.is_empty() {
+                    let mut head = number.clone();
+                    head.push(23);
+                    head.extend(version);
+                    (23u8, data.clone(), head)
+                } else {
+                    // RFC 9146 sections 4 and 5.
+                    let mut plain = data.clone();
+                    plain.push(23);
+                    plain.resize(plain.len() + padding, 0);
+                    let mut head = vec![0xff; 8];
+                    head.extend([25, cid.len() as u8, 25]);
+                    head.extend(version);
+                    head.extend(&number);
+                    head.extend(cid);
+                    (25, plain, head)
+                };
+                let frag = ref_fragment(protection, &k, seq64, &head, &plain, &mut ref_ivs);
+                want.push(outer);
+                want.extend(version);
+                want.extend(&number);
+                want.extend(cid);
+                want.extend((frag.len() as u16).to_be_bytes());
+                want.extend(frag);
+                assert_eq!(got, want, "{protection:?} cid {cid:?} len {len}");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_tls13_writer_is_one_write_per_record() {
+    let mut rng = Rng(0x1301);
+    for (max, padding) in [(64usize, 0usize), (1000, 24), (MAX_PLAINTEXT_LEN, 0)] {
+        let sender = || {
+            let mut tx = Tls13Sender::new();
+            tx.set_max_fragment(max).unwrap();
+            tx.install(Tls13Suite::Aes128GcmSha256, &[9; 32]).unwrap();
+            tx
+        };
+        let (mut whole, mut single) = (sender(), sender());
+        let mut got = vec![0xee; 3];
+        let mut want = got.clone();
+        for len in [0usize, 1, 64, 65, 1000, 16384, 16385, 40000] {
+            let data = rng.bytes(len);
+            whole
+                .write_padded(ContentType::ApplicationData, &data, padding, &mut got)
+                .unwrap();
+            let chunks: Vec<&[u8]> = if data.is_empty() {
+                vec![&[]]
+            } else {
+                data.chunks(max).collect()
+            };
+            for chunk in chunks {
+                let mut one = Vec::new();
+                single
+                    .write_padded(ContentType::ApplicationData, chunk, padding, &mut one)
+                    .unwrap();
+                want.extend(one);
+            }
+            assert_eq!(got, want, "max {max} len {len}");
         }
     }
 }
