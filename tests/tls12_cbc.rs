@@ -11,13 +11,17 @@
 mod common;
 mod tls12_support;
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use common::Rng;
 use tls12_support::*;
 use tlskit::record::{
     ContentType, HandshakeBuffer as Reassembly, MacAlg, Received, Tls12Protection, Tls12Receiver,
     Tls12Sender, Tls12WriteKeys,
 };
-use tlskit::tls12::{Client, Config, Event};
+use tlskit::tls::RandomError;
+use tlskit::tls12::{Client, Config, Event, Random};
 use tlskit::tls12_msg::CipherSuite;
 use tlskit::{Alert, Error};
 
@@ -40,7 +44,10 @@ fn protection(suite: u16) -> Tls12Protection {
 
 fn entropy(seed: u64) -> Box<dyn tlskit::record::Entropy + Send> {
     let mut rng = Rng(seed);
-    Box::new(move |out: &mut [u8]| out.copy_from_slice(&rng.bytes(out.len())))
+    Box::new(move |out: &mut [u8]| {
+        out.copy_from_slice(&rng.bytes(out.len()));
+        Ok(())
+    })
 }
 
 fn keys(suite: u16, mac: &[u8], k: &(Vec<u8>, Vec<u8>)) -> Tls12WriteKeys {
@@ -76,7 +83,17 @@ struct Peer {
 /// A whole handshake over records; `ems` says whether the server agrees to the extended master secret (and the
 /// client insists on it) or neither does.
 fn connect(suite: u16, group: u16, ems: bool, seed: u64) -> (Client<TestAuth>, Peer) {
-    let mut client = Client::new(config(suite, ems), random(seed), TestAuth::default()).unwrap();
+    connect_with(suite, group, ems, seed, random(seed))
+}
+
+fn connect_with(
+    suite: u16,
+    group: u16,
+    ems: bool,
+    seed: u64,
+    rng: Box<dyn Random + Send>,
+) -> (Client<TestAuth>, Peer) {
+    let mut client = Client::new(config(suite, ems), rng, TestAuth::default()).unwrap();
     let mut server = Server::new(suite, group);
     server.ems = ems;
     let mut tx = Tls12Sender::new();
@@ -469,4 +486,43 @@ fn cbc_hmac_encrypt_then_mac_is_never_accepted() {
             &[2u8, Alert::UnsupportedExtension.to_u8()][..]
         )
     );
+}
+
+/// A source that fails while `broken` is set.
+struct Switch(Arc<AtomicBool>, TestRandom);
+
+impl Random for Switch {
+    fn fill(&mut self, out: &mut [u8]) -> Result<(), RandomError> {
+        if self.0.load(Ordering::Relaxed) {
+            return Err(RandomError);
+        }
+        self.1.fill(out)
+    }
+}
+
+/// The CBC explicit IV is drawn at every write: a source that fails then ends the connection (`ROADMAP.md` D30). No
+/// record is written under a made-up IV, the alert included, and a source that recovers changes nothing.
+#[test]
+fn a_failed_iv_draw_ends_the_connection() {
+    for close in [false, true] {
+        let broken = Arc::new(AtomicBool::new(false));
+        let rng = Box::new(Switch(broken.clone(), TestRandom(Rng(9))));
+        let (mut client, _peer) = connect_with(0xc013, group_for(0xc013, 0), true, 9, rng);
+        broken.store(true, Ordering::Relaxed);
+        let failed = if close {
+            client.close()
+        } else {
+            client.send_application_data(b"secret")
+        };
+        assert_eq!(failed, Err(Error::Invalid("random source failed")));
+        assert!(client.take_output().is_empty());
+        assert_eq!(
+            client.poll_event(),
+            Some(Event::AlertSent(Alert::InternalError))
+        );
+        broken.store(false, Ordering::Relaxed);
+        assert!(client.is_closed());
+        assert!(client.send_application_data(b"again").is_err());
+        assert!(client.take_output().is_empty());
+    }
 }

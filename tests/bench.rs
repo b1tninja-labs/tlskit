@@ -130,8 +130,9 @@ impl Counter {
 }
 
 impl tls12::Random for Counter {
-    fn fill(&mut self, out: &mut [u8]) {
+    fn fill(&mut self, out: &mut [u8]) -> core::result::Result<(), tlskit::tls::RandomError> {
         self.octets(out);
+        Ok(())
     }
 }
 
@@ -520,7 +521,10 @@ fn cbc_bulk(suite: record::Tls12Suite) {
     for size in STREAM_SIZES {
         let mut tx = record::Tls12Sender::new();
         let mut counter = Counter(3);
-        tx.set_entropy(Box::new(move |out: &mut [u8]| counter.octets(out)));
+        tx.set_entropy(Box::new(move |out: &mut [u8]| {
+            counter.octets(out);
+            Ok(())
+        }));
         tx.install(&keys).unwrap();
         let mut rx = record::Tls12Receiver::new();
         rx.install(&keys).unwrap();

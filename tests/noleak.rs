@@ -580,18 +580,6 @@ const INVENTORY: &[(&str, &str, Class, &str)] = &[
     ),
     (
         "tls.rs",
-        "FailClosedRandom",
-        Class::Secret,
-        "wraps the caller's random source, whose draws are secrets; Debug names the type only",
-    ),
-    (
-        "tls.rs",
-        "RandomFailure",
-        Class::Public,
-        "a shared flag: has the source failed",
-    ),
-    (
-        "tls.rs",
         "SessionStoreHandle",
         Class::Secret,
         "the caller's shared SessionStore, which holds tickets and sessions; Debug names the type only",
@@ -3158,11 +3146,6 @@ const WIPES: &[(&str, &str, Wipe)] = &[
         ),
     ),
     (
-        "tls.rs",
-        "FailClosedRandom",
-        No("holds the caller's random source, no key material of its own"),
-    ),
-    (
         "signer.rs",
         "RsaPssSigner",
         No("holds the caller's RsaPrivateKey, which wipes itself (rsa.rs RsaPrivateKey row)"),
@@ -3863,11 +3846,6 @@ const HIDDEN: &[(&str, &str, Wipe)] = &[
     ),
     ("tlskit-cli/src/secrets.rs", "TicketSecret", Own),
     (
-        "tlskit-cli/src/secrets.rs",
-        "Guarded",
-        No("holds no octets: the engine wipes its own secrets, the other field is a failure flag"),
-    ),
-    (
         "tlskit-cli/src/connect.rs",
         "SessionFile",
         Via("tlskit-cli/src/session.rs", "Stored"),
@@ -4044,9 +4022,10 @@ struct Recorder(
 );
 
 impl tlskit::tls12::Random for Recorder {
-    fn fill(&mut self, out: &mut [u8]) {
-        self.0.fill(out);
+    fn fill(&mut self, out: &mut [u8]) -> core::result::Result<(), tlskit::tls::RandomError> {
+        self.0.fill(out)?;
         self.1.lock().unwrap().push(out.to_vec());
+        Ok(())
     }
 }
 
@@ -4550,10 +4529,6 @@ fn signers(cov: &mut Coverage) {
         )
         .unwrap_err();
     assert_error_clean("RsaPssSigner failing rng", &e, &marks);
-    let (adapter, failure) = tlskit::tls::FailClosedRandom::new(Box::new(FailingRng));
-    assert_debug_clean("FailClosedRandom", &adapter, &marks);
-    assert_debug_clean("RandomFailure", &failure, &marks);
-    cov.hit("tls.rs", "FailClosedRandom");
 }
 
 // ------------------------------------------------------------------ the combined client (`tls`)

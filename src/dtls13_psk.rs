@@ -1074,8 +1074,9 @@ mod tests {
     struct Zero;
 
     impl crate::tls12::Random for Zero {
-        fn fill(&mut self, out: &mut [u8]) {
+        fn fill(&mut self, out: &mut [u8]) -> core::result::Result<(), crate::tls::RandomError> {
             out.fill(0);
+            Ok(())
         }
     }
 

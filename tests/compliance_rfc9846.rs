@@ -180,11 +180,12 @@ impl Signer for Stub {
 struct Counter(u8);
 
 impl tlskit::tls12::Random for Counter {
-    fn fill(&mut self, out: &mut [u8]) {
+    fn fill(&mut self, out: &mut [u8]) -> core::result::Result<(), tlskit::tls::RandomError> {
         for b in out {
             self.0 = self.0.wrapping_add(7);
             *b = self.0;
         }
+        Ok(())
     }
 }
 

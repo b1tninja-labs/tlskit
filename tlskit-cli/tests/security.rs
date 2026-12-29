@@ -8,10 +8,10 @@ use std::path::{Path, PathBuf};
 
 use support::{Listener, data, pin_of, run};
 use tlskit::signer::EcdsaSigner;
-use tlskit::tls::{self, FailClosedRandom, ProtocolVersion, Random, RandomError, RandomFailure};
+use tlskit::tls::{self, ProtocolVersion, Random, RandomError};
 use tlskit::tls13_server_resume::{Resumption13, TicketKey};
 use tlskit::{dtls, dtls_server, tls12, tls12_server, tls13_server};
-use tlskit_cli::secrets::{Guarded, TicketSecret};
+use tlskit_cli::secrets::TicketSecret;
 use tlskit_cli::session::{self, Stored};
 use tlskit_cli::trust::InsecureAcceptAny;
 use tlskit_io::engine::{DatagramEngine, StreamEngine};
@@ -26,8 +26,8 @@ impl Random for NoEntropy {
     }
 }
 
-fn failing() -> (FailClosedRandom, RandomFailure) {
-    FailClosedRandom::new(Box::new(NoEntropy))
+fn failing() -> Box<dyn Random + Send> {
+    Box::new(NoEntropy)
 }
 
 fn p256() -> (Vec<Vec<u8>>, tlskit_pki::key::PrivateKey) {
@@ -78,12 +78,11 @@ fn a_tls12_server_whose_random_source_failed_sends_nothing() {
     let (chain, key) = p256();
     let signer = tlskit_cli::certs::server_signer12(key).unwrap();
     let cfg = tls12_server::ServerConfig::new(vec![tls12_server::Credential::ecdhe(chain, signer)]);
-    let (rng, failure) = failing();
-    let server = tls12_server::Server::new(cfg, Box::new(rng)).unwrap();
-    let mut server = Guarded::new(server, failure);
+    let mut server = tls12_server::Server::new(cfg, failing()).unwrap();
     let sent = until_server_fails(&mut client(ProtocolVersion::Tls12), &mut server);
-    assert_eq!(sent, Some(Vec::new()), "no ServerHello from zero octets");
-    assert!(!server.is_established() && server.poll_event().is_none());
+    // A plaintext fatal internal_error (80) and nothing else: no ServerHello.
+    assert_eq!(sent, Some(vec![21, 3, 3, 0, 2, 2, 80]));
+    assert!(!server.is_established());
     assert!(server.send_application_data(b"x").is_err() && server.take_output().is_empty());
 }
 
@@ -98,15 +97,14 @@ fn a_tls13_ticket_is_never_sealed_after_the_random_source_failed() {
         ..tls13_server::ServerConfig::default()
     };
     let inputs = tlskit_io::random::server_inputs(&cfg.groups).unwrap();
-    let (rng, failure) = failing();
-    let server = tls13_server::Server::new(cfg, inputs, EcdsaSigner::p256(key))
+    let mut server = tls13_server::Server::new(cfg, inputs, EcdsaSigner::p256(key))
         .unwrap()
-        .with_resumption(Resumption13::new(TicketKey::new([9; 32]), Box::new(rng)))
+        .with_resumption(Resumption13::new(TicketKey::new([9; 32]), failing()))
         .unwrap();
-    let mut server = Guarded::new(server, failure);
     let sent = until_server_fails(&mut client(ProtocolVersion::Tls13), &mut server);
     // The failing call is the one that takes the client's Finished and draws the ticket nonce.
-    assert_eq!(sent, Some(Vec::new()), "no ticket under an all-zero nonce");
+    // One protected record of an alert (header, two octets, inner type, tag): no NewSessionTicket.
+    assert_eq!(sent.map(|s| s.len()), Some(24), "no ticket");
     assert!(!server.is_established());
 }
 
@@ -116,9 +114,7 @@ fn a_dtls_server_whose_random_source_failed_sends_nothing() {
     let signer = tlskit_cli::certs::server_signer12(key).unwrap();
     let tls = tls12_server::ServerConfig::new(vec![tls12_server::Credential::ecdhe(chain, signer)]);
     let cfg = dtls_server::Config::new(tls, b"peer".to_vec(), [1; 32]);
-    let (rng, failure) = failing();
-    let server = dtls_server::Server::new(cfg, Box::new(rng)).unwrap();
-    let mut server = Guarded::new(server, failure);
+    let mut server = dtls_server::Server::new(cfg, failing()).unwrap();
     let client_cfg = dtls::Config {
         tls: tls12::Config {
             server_name: Some("lab".to_owned()),
@@ -128,35 +124,34 @@ fn a_dtls_server_whose_random_source_failed_sends_nothing() {
     };
     let mut client = dtls::Client::new(
         client_cfg,
-        Box::new(tlskit_io::random::fail_closed().0),
+        tlskit_io::random::boxed(),
         InsecureAcceptAny::new().0,
         0,
     )
     .unwrap();
     let mut failed = false;
+    let mut after = Vec::new();
     for _ in 0..8 {
         while let Some(d) = DatagramEngine::poll_transmit(&mut client) {
             failed |= server.handle_datagram(0, &d).is_err();
         }
-        while let Some(d) = server.poll_transmit() {
-            assert!(!failed, "a datagram after the random source failed");
-            DatagramEngine::handle_datagram(&mut client, 0, &d).unwrap();
+        while let Some(d) = DatagramEngine::poll_transmit(&mut server) {
+            if failed {
+                after.push(d);
+            } else {
+                DatagramEngine::handle_datagram(&mut client, 0, &d).unwrap();
+            }
         }
     }
-    assert!(failed && !server.is_established());
+    assert!(failed && !DatagramEngine::is_established(&server));
+    // One plaintext alert record (13 octets of header): fatal internal_error.
+    assert_eq!(after.len(), 1);
+    assert_eq!((after[0][0], &after[0][13..]), (21, &[2, 80][..]));
 }
 
-/// `listen` and `dtls listen` cannot be given a failing source from outside, so their wiring is checked in the source:
-/// each keeps the failure handle and puts the engine behind it, and the listener holds one wiping ticket key.
+/// `listen` holds one wiping ticket key.
 #[test]
-fn the_listeners_keep_the_failure_handle() {
-    for (name, source) in [
-        ("listen.rs", include_str!("../src/listen.rs")),
-        ("dtls_cmd.rs", include_str!("../src/dtls_cmd.rs")),
-    ] {
-        assert!(!source.contains("fail_closed().0"), "{name}");
-        assert!(source.contains("Guarded::new("), "{name}");
-    }
+fn the_listener_holds_one_wiping_ticket_key() {
     let listen = include_str!("../src/listen.rs");
     assert!(listen.contains("ticket_key: TicketSecret,"));
     assert!(!listen.contains("TicketKey::new"));

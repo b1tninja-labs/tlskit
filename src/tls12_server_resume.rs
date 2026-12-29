@@ -39,7 +39,7 @@ use core::fmt;
 
 use crate::ct;
 use crate::error::{Error, Result};
-use crate::tls12::Random;
+use crate::tls::{Random, fill};
 use crate::tls12_msg::MaxFragmentLength;
 use crate::tls13_server_resume::{NONCE_LEN, TicketKey};
 use crate::wire::{Reader, Writer};
@@ -448,7 +448,7 @@ impl Resumption12 {
             .as_ref()
             .ok_or(Error::Invalid("no ticket key"))?;
         let mut nonce = [0u8; NONCE_LEN];
-        rng.fill(&mut nonce);
+        fill(rng, &mut nonce)?;
         let mut w = Writer::new();
         w.u8(RECORD_VERSION);
         w.u16(suite);
@@ -551,11 +551,12 @@ mod tests {
     struct Counter(u8);
 
     impl Random for Counter {
-        fn fill(&mut self, out: &mut [u8]) {
+        fn fill(&mut self, out: &mut [u8]) -> core::result::Result<(), crate::tls::RandomError> {
             for b in out {
                 self.0 = self.0.wrapping_add(1);
                 *b = self.0;
             }
+            Ok(())
         }
     }
 

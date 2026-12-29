@@ -42,6 +42,7 @@
 use alloc::vec::Vec;
 
 use crate::error::{Alert, Error, Result};
+use crate::tls::RandomError;
 
 pub use crate::record_dtls::{
     DatagramOutput, DiscardReason, DtlsHeader, DtlsReceived, DtlsReceiver, DtlsRecords, DtlsSender,
@@ -232,15 +233,19 @@ pub const fn dtls_version_accepted(
 }
 
 /// A source of random octets, supplied by the caller. Only the TLS 1.2 CBC record needs one (the explicit IV must
-/// be unpredictable, RFC 5246 section 6.2.3.2); a closure `FnMut(&mut [u8])` implements it.
+/// be unpredictable, RFC 5246 section 6.2.3.2); a closure `FnMut(&mut [u8]) -> Result<(), RandomError>` implements it.
 pub trait Entropy {
     /// Fills `out` with unpredictable octets.
-    fn fill(&mut self, out: &mut [u8]);
+    ///
+    /// # Errors
+    ///
+    /// [`RandomError`] when the source cannot deliver; no record is written then.
+    fn fill(&mut self, out: &mut [u8]) -> core::result::Result<(), RandomError>;
 }
 
-impl<F: FnMut(&mut [u8])> Entropy for F {
-    fn fill(&mut self, out: &mut [u8]) {
-        self(out);
+impl<F: FnMut(&mut [u8]) -> core::result::Result<(), RandomError>> Entropy for F {
+    fn fill(&mut self, out: &mut [u8]) -> core::result::Result<(), RandomError> {
+        self(out)
     }
 }
 

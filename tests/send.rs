@@ -44,8 +44,6 @@ fn the_facade_and_its_parts_are_send() {
     assert_send::<tlskit::tls::Config>();
     assert_send::<tlskit::tls::ConfigBuilder>();
     assert_send::<tlskit::tls::SessionStoreHandle>();
-    assert_send::<tlskit::tls::FailClosedRandom>();
-    assert_send::<tlskit::tls::RandomFailure>();
 }
 
 #[test]

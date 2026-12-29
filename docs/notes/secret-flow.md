@@ -603,8 +603,8 @@ see a new `==` on a secret in an `engine` file.
 | `src/prf.rs` | secret | 4 | 0 |
 | `src/record.rs` | engine | - | 0 |
 | `src/record_dtls.rs` | engine | - | 0 |
-| `src/record_tls10.rs` | secret | 57 | 0 |
-| `src/record_tls12.rs` | secret | 126 | 1 |
+| `src/record_tls10.rs` | secret | 58 | 0 |
+| `src/record_tls12.rs` | secret | 127 | 1 |
 | `src/record_tls13.rs` | engine | - | 0 |
 | `src/resume.rs` | engine | - | 1 |
 | `src/sigverify.rs` | public | - | 0 |

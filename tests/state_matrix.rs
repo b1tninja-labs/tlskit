@@ -249,7 +249,7 @@ enum F13 {
 struct Counter(u64);
 
 impl tlskit::tls12::Random for Counter {
-    fn fill(&mut self, out: &mut [u8]) {
+    fn fill(&mut self, out: &mut [u8]) -> core::result::Result<(), tlskit::tls::RandomError> {
         for b in out {
             self.0 = self
                 .0
@@ -257,6 +257,7 @@ impl tlskit::tls12::Random for Counter {
                 .wrapping_add(1_442_695_040_888_963_407);
             *b = (self.0 >> 33) as u8;
         }
+        Ok(())
     }
 }
 

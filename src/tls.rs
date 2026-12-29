@@ -120,7 +120,6 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
-use core::sync::atomic::{AtomicBool, Ordering};
 
 pub use crate::auth::CertificateRequestPolicy;
 use crate::auth::{
@@ -164,6 +163,18 @@ fn tls13_only_group(g: u16) -> bool {
 // ---- randomness -------------------------------------------------------------------------------------------------
 
 pub use cryptokit::random::{Random, RandomError};
+
+/// What every engine reports when the caller's [`Random`] fails; the alert that goes with it is `internal_error`.
+pub(crate) const RANDOM_FAILED: Error = Error::Invalid("random source failed");
+
+/// [`Random::fill`] with the failure as the engines' error. `out` is wiped on failure: a source may have written part
+/// of it, and it often becomes a key.
+pub(crate) fn fill(rng: &mut dyn Random, out: &mut [u8]) -> Result<()> {
+    rng.fill(out).map_err(|RandomError| {
+        ct::zeroize(out);
+        RANDOM_FAILED
+    })
+}
 
 pub(crate) fn draw<const N: usize>(rng: &mut dyn Random) -> Result<[u8; N]> {
     let mut b = [0u8; N];
@@ -239,88 +250,6 @@ pub(crate) fn draw_group_secret(rng: &mut dyn Random, group: u16) -> Result<Grou
                 return Err(Error::Invalid("random source failed"));
             }
             Ok(GroupSecret::Ffdhe(group, v))
-        }
-    }
-}
-
-/// A [`Random`] that the TLS 1.2 and DTLS 1.2 engines, whose own trait cannot fail, can be driven with.
-///
-/// Those engines (`tls12::Client`, `tls12_server::Server`, `dtls::Client`, `dtls_server::Server`) take a
-/// `Box<dyn tls12::Random>` whose `fill` returns nothing. This adapter wraps a fallible [`Random`] for them and
-/// fails closed: when the source fails, the octets it was asked to fill are zeroed, the failure is remembered for
-/// good, and every later fill is zeroed too, so the source is never asked again and a half-good value is never used.
-/// The engine cannot see the failure, so **the caller must check [`RandomFailure::has_failed`] after every call into
-/// the engine (construction and each input, send or timer call) and, once it is true, discard the engine and
-/// everything it queued**: what it computed from the zeroed octets (a client random, an ECDHE secret) must never
-/// reach the peer. [`Client`] does exactly this for you; the TLS 1.3 engines take their random values as
-/// [`crate::tls13::ClientInputs::from_random`] and [`crate::tls13_server::ServerInputs::from_random`], which return
-/// the error directly.
-///
-/// ```
-/// use tlskit::tls::{FailClosedRandom, Random, RandomError};
-///
-/// struct Counter(u8);
-/// impl Random for Counter {
-///     fn fill(&mut self, out: &mut [u8]) -> Result<(), RandomError> {
-///         if self.0 == 0 {
-///             return Err(RandomError);
-///         }
-///         self.0 -= 1;
-///         out.fill(0x5a);
-///         Ok(())
-///     }
-/// }
-///
-/// let (adapter, failure) = FailClosedRandom::new(Box::new(Counter(1)));
-/// let mut engine_side: Box<dyn tlskit::tls12::Random + Send> = Box::new(adapter);
-/// let mut buf = [0u8; 4];
-/// engine_side.fill(&mut buf);
-/// assert_eq!((buf, failure.has_failed()), ([0x5a; 4], false));
-/// engine_side.fill(&mut buf); // the source fails here
-/// assert_eq!((buf, failure.has_failed()), ([0; 4], true));
-/// ```
-pub struct FailClosedRandom {
-    rng: Box<dyn Random + Send>,
-    failed: Arc<AtomicBool>,
-}
-
-impl fmt::Debug for FailClosedRandom {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("FailClosedRandom(source redacted)")
-    }
-}
-
-/// Tells whether the source behind a [`FailClosedRandom`] has failed. Clones share the verdict.
-#[derive(Clone, Debug)]
-pub struct RandomFailure(Arc<AtomicBool>);
-
-impl RandomFailure {
-    /// True once the source failed to fill a request, for good.
-    #[must_use]
-    pub fn has_failed(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
-    }
-}
-
-impl FailClosedRandom {
-    /// Wraps `rng` and returns the handle that reports its failure.
-    #[must_use]
-    pub fn new(rng: Box<dyn Random + Send>) -> (Self, RandomFailure) {
-        let failed = Arc::new(AtomicBool::new(false));
-        (Self::with_flag(rng, failed.clone()), RandomFailure(failed))
-    }
-
-    fn with_flag(rng: Box<dyn Random + Send>, failed: Arc<AtomicBool>) -> Self {
-        Self { rng, failed }
-    }
-}
-
-impl tls12::Random for FailClosedRandom {
-    fn fill(&mut self, out: &mut [u8]) {
-        if self.failed.load(Ordering::Relaxed) || self.rng.fill(out).is_err() {
-            // Nobody who checks `RandomFailure` uses these octets; the front end discards them.
-            ct::zeroize(out);
-            self.failed.store(true, Ordering::Relaxed);
         }
     }
 }
@@ -1419,7 +1348,6 @@ pub struct Client<A: Authenticator> {
     inner: Inner<A>,
     undecided: Option<Box<Undecided>>,
     out: Vec<u8>,
-    rng_failed: Arc<AtomicBool>,
     /// The caller's clock (milliseconds on any monotonic scale; the one the stored sessions use).
     now_ms: u64,
     /// Where this connection keeps what its handshake produced; `Some` only when resumption is active.
@@ -1584,16 +1512,15 @@ impl<A: Authenticator> Client<A> {
         auth: A,
         now_ms: u64,
     ) -> Result<Self> {
-        let rng_failed = Arc::new(AtomicBool::new(false));
         let store = config
             .resumption_active()
             .then(|| config.session_store.clone())
             .flatten();
         if config.ceiling < ProtocolVersion::Tls12 {
-            return Self::new_legacy_only(&config, rng, auth, rng_failed, store, now_ms);
+            return Self::new_legacy_only(&config, rng, auth, store, now_ms);
         }
         if config.ceiling < ProtocolVersion::Tls13 {
-            return Self::new_tls12_only(&config, rng, auth, rng_failed, store, now_ms);
+            return Self::new_tls12_only(&config, rng, auth, store, now_ms);
         }
         let random: [u8; 32] = draw(&mut *rng)?;
         let session_id = if config.middlebox_compatibility {
@@ -1682,7 +1609,6 @@ impl<A: Authenticator> Client<A> {
             inner: Inner::Tls13(Box::new(c13)),
             undecided,
             out,
-            rng_failed,
             now_ms,
             store,
             credentials: Vec::new(),
@@ -1840,20 +1766,18 @@ impl<A: Authenticator> Client<A> {
         config: &Config,
         rng: Box<dyn Random + Send>,
         auth: A,
-        rng_failed: Arc<AtomicBool>,
         store: Option<SessionStoreHandle>,
         now_ms: u64,
     ) -> Result<Self> {
-        let engine_rng = Box::new(FailClosedRandom::with_flag(rng, rng_failed.clone()));
         let c10_config = config.legacy_config(false);
         let mut c10 = if store.is_some() {
             let mut resume = tls10::Resume::new(config.session_policy, now_ms);
             if let Some(s) = Self::stored_legacy(config, false, store.as_ref(), now_ms)? {
                 resume = resume.with_session(s);
             }
-            tls10::Client::new_resuming(c10_config, engine_rng, auth, resume)?
+            tls10::Client::new_resuming(c10_config, rng, auth, resume)?
         } else {
-            tls10::Client::new(c10_config, engine_rng, auth)?
+            tls10::Client::new(c10_config, rng, auth)?
         };
         let out = c10.take_output();
         Ok(Self {
@@ -1861,7 +1785,6 @@ impl<A: Authenticator> Client<A> {
             undecided: None,
             credentials: Vec::new(),
             out,
-            rng_failed,
             now_ms,
             store,
         })
@@ -1896,7 +1819,6 @@ impl<A: Authenticator> Client<A> {
         config: &Config,
         mut rng: Box<dyn Random + Send>,
         auth: A,
-        rng_failed: Arc<AtomicBool>,
         store: Option<SessionStoreHandle>,
         now_ms: u64,
     ) -> Result<Self> {
@@ -1937,28 +1859,21 @@ impl<A: Authenticator> Client<A> {
                     legacy: legacy_session,
                 })),
                 out,
-                rng_failed,
                 now_ms,
                 store,
             });
         }
-        let engine_rng = Box::new(FailClosedRandom::with_flag(rng, rng_failed.clone()));
         let sid = plan.as_ref().map_or(&[][..], |p| p.session_id.as_slice());
         let tls12_config = config.tls12_config(sid);
         let offered = config.tls12_offered(plan.as_ref().is_none_or(|p| p.send_ems));
         let mut c12 = match plan {
-            Some(plan) => tls12::Client::continue_resuming(
-                tls12_config,
-                offered,
-                engine_rng,
-                auth,
-                &hello,
-                plan,
-            )?,
+            Some(plan) => {
+                tls12::Client::continue_resuming(tls12_config, offered, rng, auth, &hello, plan)?
+            }
             None => tls12::Client::continue_after_client_hello(
                 tls12_config,
                 offered,
-                engine_rng,
+                rng,
                 auth,
                 &hello,
             )?,
@@ -1974,7 +1889,6 @@ impl<A: Authenticator> Client<A> {
             inner: Inner::Tls12(Box::new(c12)),
             undecided: None,
             out,
-            rng_failed,
             now_ms,
             store,
             credentials: Vec::new(),
@@ -2258,14 +2172,12 @@ impl<A: Authenticator> Client<A> {
                     Inner::Pending(Some(a)) => a,
                     _ => return Err(Error::Invalid("connection is closed")),
                 };
-                let engine_rng =
-                    Box::new(FailClosedRandom::with_flag(rng, self.rng_failed.clone()));
                 let offered = config.tls12_offered(plan.as_ref().is_none_or(|p| p.send_ems));
                 let mut c12 = match plan {
                     Some(plan) => tls12::Client::continue_resuming(
                         config.tls12_config(&session_id),
                         offered,
-                        engine_rng,
+                        rng,
                         auth,
                         &hello,
                         plan,
@@ -2273,7 +2185,7 @@ impl<A: Authenticator> Client<A> {
                     None => tls12::Client::continue_after_client_hello(
                         config.tls12_config(&session_id),
                         offered,
-                        engine_rng,
+                        rng,
                         auth,
                         &hello,
                     )?,
@@ -2301,7 +2213,6 @@ impl<A: Authenticator> Client<A> {
             Inner::Pending(Some(a)) => a,
             _ => return Err(Error::Invalid("connection is closed")),
         };
-        let engine_rng = Box::new(FailClosedRandom::with_flag(rng, self.rng_failed.clone()));
         let offered = tls10::Offered {
             extended_master_secret: config.ems != ExtendedMainSecret::Off,
             extensions: config.uninterpreted_extensions(),
@@ -2315,7 +2226,7 @@ impl<A: Authenticator> Client<A> {
             tls10::Client::continue_resuming(
                 config.legacy_config(true),
                 offered,
-                engine_rng,
+                rng,
                 auth,
                 &hello,
                 resume,
@@ -2324,7 +2235,7 @@ impl<A: Authenticator> Client<A> {
             tls10::Client::continue_after_client_hello(
                 config.legacy_config(true),
                 offered,
-                engine_rng,
+                rng,
                 auth,
                 &hello,
             )?
@@ -2387,13 +2298,6 @@ impl<A: Authenticator> Client<A> {
             }
         };
         self.sync_store();
-        if self.rng_failed.load(Ordering::Relaxed) {
-            // Whatever the engine did with the failed draw never leaves: drop it and its output, say so.
-            self.inner = Inner::Failed;
-            self.out
-                .extend_from_slice(&plaintext_alert(Alert::InternalError));
-            return Err(Error::Invalid("random source failed"));
-        }
         r
     }
 
@@ -3219,7 +3123,6 @@ pub struct Server<S: tls13_server::Signer> {
     /// Octets queued here: the alert of a refusal made before an engine took over.
     out: Vec<u8>,
     events: VecDeque<Event>,
-    rng_failed: Arc<AtomicBool>,
     authenticator: Option<Box<dyn Authenticator + Send>>,
 }
 
@@ -3238,8 +3141,8 @@ impl<S: tls13_server::Signer> fmt::Debug for Server<S> {
 impl<S: tls13_server::Signer> Server<S> {
     /// Builds both engines and waits for the `ClientHello`. `tls13` and `tls12` say which versions this server speaks:
     /// with only one, a client that offers nothing else gets `protocol_version`. The randomness for the TLS 1.3 key
-    /// shares is drawn now; the TLS 1.2 engine draws its own as it goes, through an adapter that remembers a failure of
-    /// the source ([`Server::handle_input`] then ends the connection with `internal_error`).
+    /// shares is drawn now; the TLS 1.2 engine draws its own as it goes, and a failure of the
+    /// source then ends the connection with `internal_error` ([`Server::handle_input`]).
     /// [`tls12_server::ServerConfig::tls13_capable`] is set when a TLS 1.3 configuration is present, which is what makes
     /// the TLS 1.2 side set the downgrade sentinel.
     ///
@@ -3266,12 +3169,10 @@ impl<S: tls13_server::Signer> Server<S> {
             Some(t) => Some(Box::new(t.into_server(&mut *rng)?)),
             None => None,
         };
-        let rng_failed = Arc::new(AtomicBool::new(false));
         let engine12 = match tls12 {
             Some(mut c) => {
                 c.tls13_capable = has13;
-                let engine_rng = Box::new(FailClosedRandom::with_flag(rng, rng_failed.clone()));
-                Some(Box::new(tls12_server::Server::new(c, engine_rng)?))
+                Some(Box::new(tls12_server::Server::new(c, rng)?))
             }
             None => None,
         };
@@ -3284,7 +3185,6 @@ impl<S: tls13_server::Signer> Server<S> {
             first_hello: FirstHello::default(),
             out: Vec::new(),
             events: VecDeque::new(),
-            rng_failed,
             authenticator: None,
         })
     }
@@ -3373,26 +3273,13 @@ impl<S: tls13_server::Signer> Server<S> {
     }
 
     fn forward(&mut self, data: &[u8]) -> Result<()> {
-        let r = match &mut self.state {
+        match &mut self.state {
             ServerState::Tls13(s) => s.handle_input(data),
             ServerState::Tls12(s) => s.handle_input(data),
             ServerState::Undecided { .. } | ServerState::Failed => {
                 Err(Error::Invalid("connection is closed"))
             }
-        };
-        // A failed source is never a quiet success: the TLS 1.2 engine got zeros, so nothing it made is sent.
-        if self.rng_failed.load(Ordering::Relaxed) {
-            if let ServerState::Tls12(s) = &mut self.state {
-                let _ = s.take_output();
-            }
-            self.state = ServerState::Failed;
-            self.out
-                .extend_from_slice(&plaintext_alert(Alert::InternalError));
-            self.events
-                .push_back(Event::AlertSent(Alert::InternalError));
-            return Err(Error::Invalid("the random source failed"));
         }
-        r
     }
 
     /// Ends the connection with `a` before any engine took over: the alert goes out in the clear.

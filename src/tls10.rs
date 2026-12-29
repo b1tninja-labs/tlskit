@@ -734,7 +734,7 @@ impl<A: Authenticator> Client<A> {
         let session_id = offer.map_or_else(Vec::new, |s| s.state.session_id.clone());
         let extended_master_secret = offer.is_none_or(|s| s.state.extended_main_secret);
         let mut random = [0u8; 32];
-        rng.fill(&mut random);
+        crate::tls::fill(&mut *rng, &mut random)?;
         let version = config.max_version.wire();
         let hello = m10::encode_client_hello(&HelloParams {
             version,
@@ -1177,7 +1177,7 @@ impl<A: Authenticator> Client<A> {
         }
         let r = self.write_record(ContentType::ApplicationData, data);
         self.end_flight();
-        r
+        self.end_if_random_failed(r)
     }
 
     /// Closes: queues a `close_notify` and forgets the keys; the server's `close_notify` then yields [`Event::Closed`].
@@ -1198,7 +1198,7 @@ impl<A: Authenticator> Client<A> {
         self.forget();
         let r = self.write_record(ContentType::Alert, &alert_body(false, Alert::CloseNotify));
         self.end_flight();
-        r
+        self.end_if_random_failed(r)
     }
 
     /// Answers [`Event::AuthenticationNeeded`].
@@ -1293,6 +1293,16 @@ impl<A: Authenticator> Client<A> {
         }
     }
 
+    /// A write the caller asked for found the random source failed (the CBC explicit IV): the connection is over.
+    fn end_if_random_failed(&mut self, r: Result<()>) -> Result<()> {
+        match r {
+            Err(e) if e == crate::tls::RANDOM_FAILED => {
+                Err(self.fail_connection(e, Some(Alert::InternalError)))
+            }
+            r => r,
+        }
+    }
+
     fn fail_connection(&mut self, e: Error, engine_alert: Option<Alert>) -> Error {
         if !self.dead {
             let alert = engine_alert
@@ -1300,6 +1310,7 @@ impl<A: Authenticator> Client<A> {
                 .unwrap_or(match e {
                     Error::Alert(a) => a,
                     Error::TooLong(_) => Alert::RecordOverflow,
+                    crate::tls::RANDOM_FAILED => Alert::InternalError,
                     _ => Alert::DecodeError,
                 });
             self.state = State::Failed;
@@ -1447,10 +1458,10 @@ impl<A: Authenticator> Client<A> {
                     || !core::mem::replace(&mut self.hello_refused, true))
                 && !core::mem::replace(&mut self.refusal_queued, true)
             {
-                let _ = self.write_record(
+                self.queue(
                     ContentType::Alert,
                     &alert_body(false, Alert::NoRenegotiation),
-                );
+                )?;
                 self.events
                     .push_back(Event::AlertSent(Alert::NoRenegotiation));
             }
@@ -1897,10 +1908,18 @@ impl<A: Authenticator> Client<A> {
         Ok(())
     }
 
+    /// Fills `out` from the caller's source; a failure is `internal_error`, and `out` is left zero.
+    fn draw_into(&mut self, out: &mut [u8]) -> Step<()> {
+        crate::tls::fill(&mut *self.rng, out).map_err(|error| Fail {
+            alert: Alert::InternalError,
+            error,
+        })
+    }
+
     fn draw_p256(&mut self) -> Step<p256::SecretKey> {
         for _ in 0..8 {
             let mut buf = [0u8; p256::SCALAR_LEN];
-            self.rng.fill(&mut buf);
+            self.draw_into(&mut buf)?;
             let k = p256::SecretKey::from_random_octets(&buf);
             ct::zeroize(&mut buf);
             if let Ok(k) = k {
@@ -1916,7 +1935,7 @@ impl<A: Authenticator> Client<A> {
     fn draw_p384(&mut self) -> Step<p384::SecretKey> {
         for _ in 0..8 {
             let mut buf = [0u8; p384::SCALAR_LEN];
-            self.rng.fill(&mut buf);
+            self.draw_into(&mut buf)?;
             let k = p384::SecretKey::from_random_octets(&buf);
             ct::zeroize(&mut buf);
             if let Ok(k) = k {
@@ -1939,16 +1958,14 @@ impl<A: Authenticator> Client<A> {
             // PreMasterSecret: the newest version the client offered, then 46 random octets (RFC 2246 7.4.7.1).
             let mut pms = Secret(vec![0u8; 48]);
             pms.0[..2].copy_from_slice(&self.client_version.to_be_bytes());
-            self.rng.fill(&mut pms.0[2..]);
+            self.draw_into(&mut pms.0[2..])?;
             let k = key.modulus_bits().div_ceil(8);
             let Some(ps_len) = k.checked_sub(48 + 3) else {
                 return fail(Alert::HandshakeFailure, "RSA modulus too short");
             };
-            let Some(mut ps) = crate::tls12::nonzero_padding(&mut *self.rng, ps_len) else {
-                return fail(
-                    Alert::InternalError,
-                    "random source gave no nonzero padding octet",
-                );
+            let mut ps = match crate::tls12::nonzero_padding(&mut *self.rng, ps_len) {
+                Ok(ps) => ps,
+                Err(why) => return fail(Alert::InternalError, why),
             };
             let Ok(ct_bytes) = key.encrypt_pkcs1_v15(&pms.0, &ps) else {
                 return fail(Alert::HandshakeFailure, "RSA encryption failed");
@@ -1971,7 +1988,7 @@ impl<A: Authenticator> Client<A> {
             let (public, z): (Vec<u8>, Secret) = match share {
                 ServerShare::X25519(peer) => {
                     let mut buf = [0u8; 32];
-                    self.rng.fill(&mut buf);
+                    self.draw_into(&mut buf)?;
                     let sk = x25519::SecretKey::from_random_octets(buf);
                     ct::zeroize(&mut buf);
                     let Ok(shared) = x25519::diffie_hellman(&sk, &peer) else {

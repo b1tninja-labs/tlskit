@@ -361,10 +361,7 @@ fn a_later_call_cannot_weaken_the_preset_server() {
             ))
             .is_err()
     );
-    let mut r = Resumption13::new(
-        TicketKey::new([1; 32]),
-        Box::new(tlskit::tls::FailClosedRandom::new(rng(9)).0),
-    );
+    let mut r = Resumption13::new(TicketKey::new([1; 32]), rng(9));
     r.allow_psk_ke = true;
     assert!(engine().with_resumption(r).is_err());
     // An external PSK: the connection fails at the first octet.
@@ -430,10 +427,7 @@ fn store() -> (Arc<Store>, SessionStoreHandle) {
 const NOW: u64 = 1_000_000;
 
 fn tickets(key: u8) -> Resumption13 {
-    let mut r = Resumption13::new(
-        TicketKey::new([key; 32]),
-        Box::new(tlskit::tls::FailClosedRandom::new(rng(77)).0),
-    );
+    let mut r = Resumption13::new(TicketKey::new([key; 32]), rng(77));
     r.now_ms = NOW;
     r
 }

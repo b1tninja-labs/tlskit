@@ -19,10 +19,9 @@ Found by writing the assertions first and reading the compiler's chain of "requi
 
 | Blocker | Where | Fix |
 |---|---|---|
-| `Box<dyn Random>` (both `tls::Random` and `tls12::Random`) | every constructor that takes the caller's randomness: `tls::Client::{new, new_at}`, `tls12::{Client, Handshake}`, `dtls::Client`, `dtls_server::Server`, `signer::RsaPssSigner`, `tls::FailClosedRandom` | `Box<dyn Random + Send>` |
+| `Box<dyn Random>` (`tls::Random`, re-exported as `tls12::Random`) | every constructor that takes the caller's randomness: `tls::Client::{new, new_at}`, `tls12::{Client, Handshake}`, `dtls::Client`, `dtls_server::Server`, `signer::RsaPssSigner` | `Box<dyn Random + Send>` |
 | `Box<dyn Entropy>` | `Tls12Sender::set_entropy`, `DtlsSender::set_entropy` | `Box<dyn Entropy + Send>` |
 | `Box<dyn Signer>` | `tls12_server::Credential::{signer, ecdhe}` | `Box<dyn Signer + Send>` |
-| `Rc<Cell<bool>>`, the "random source failed" flag shared by `FailClosedRandom` and `RandomFailure` | `tls.rs` | `Arc<AtomicBool>` (relaxed ordering: one flag, no data published through it) |
 | `Rc<RefCell<dyn SessionStore>>` in `SessionStoreHandle` | `tls.rs`, held by `Config` and by the client | `Arc<dyn SharedSessionStore>`, see below |
 | `Rc<RefCell<Box<dyn Random>>>` shared by the TLS 1.2 handshake and the record sender (one source for the CBC explicit IVs) | `tls12_cbc::share` | removed: the client lends its engine's source to the sender for each record (`Tls12Sender::write_with_entropy`, `tls12_cbc::Lent`); the draws happen in the same order as before |
 
@@ -39,7 +38,6 @@ Found by writing the assertions first and reading the compiler's chain of "requi
    which runs `f` under the caller's lock or returns `false` when the store is busy (a `try_lock`). Behaviour is as before:
    a busy store fails `Client::new_at` and is skipped by `handle_input`, which keeps the ticket for a later call.
    `tlskit_io::store::LockedStore<S>` is the `Mutex` implementation; `tests/common::Locked` is the test one.
-3. `tls::RandomFailure` and `FailClosedRandom` are now `Send` and `Sync`; nothing else about them changed.
 
 `Tls12Sender::write_with_entropy` is `pub(crate)`; `Tls12Sender::set_entropy` stays public for callers that drive the
 record layer themselves.

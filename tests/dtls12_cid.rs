@@ -741,7 +741,10 @@ fn the_cbc_mac_of_section_5_1_covers_the_cid_and_the_inner_plaintext() {
     .unwrap();
     let cid = [0xaa, 0xbb, 0xcc];
     let mut tx = DtlsSender::new();
-    tx.set_entropy(Box::new(|b: &mut [u8]| b.fill(0x5c)));
+    tx.set_entropy(Box::new(|b: &mut [u8]| {
+        b.fill(0x5c);
+        Ok(())
+    }));
     tx.advance_epoch(&keys).unwrap();
     tx.set_connection_id(&cid).unwrap();
     tx.set_cid_padding(2);

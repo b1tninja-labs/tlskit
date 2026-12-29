@@ -32,7 +32,7 @@ struct LegacyServer {
 struct Rng(u64);
 
 impl Random12 for Rng {
-    fn fill(&mut self, out: &mut [u8]) {
+    fn fill(&mut self, out: &mut [u8]) -> core::result::Result<(), tlskit::tls::RandomError> {
         for b in out {
             self.0 = self
                 .0
@@ -40,6 +40,7 @@ impl Random12 for Rng {
                 .wrapping_add(1_442_695_040_888_963_407);
             *b = (self.0 >> 33) as u8;
         }
+        Ok(())
     }
 }
 

@@ -358,15 +358,6 @@ impl tlskit::tls::Random for Counter {
     }
 }
 
-impl tlskit::tls12::Random for Counter {
-    fn fill(&mut self, out: &mut [u8]) {
-        for b in out {
-            self.0 = self.0.wrapping_add(1);
-            *b = self.0;
-        }
-    }
-}
-
 fn rsa_key() -> tlskit::rsa::RsaPrivateKey {
     let t = common::gen_key(0x5eed_0013, 2048, 65537);
     tlskit::rsa::RsaPrivateKey::from_be_bytes(&t.n, &t.e, &t.d).unwrap()

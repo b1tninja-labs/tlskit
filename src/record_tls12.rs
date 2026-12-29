@@ -541,7 +541,9 @@ impl Tls12Cipher {
             return Err(Error::Invalid("a CBC record needs an entropy source"));
         };
         let mut iv = [0u8; 16];
-        entropy.fill(&mut iv);
+        entropy
+            .fill(&mut iv)
+            .map_err(|_| crate::tls::RANDOM_FAILED)?;
         out.extend_from_slice(&iv);
         let start = out.len();
         out.extend_from_slice(plaintext);

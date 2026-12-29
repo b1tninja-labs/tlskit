@@ -237,10 +237,7 @@ fn everything13(chain: Vec<Vec<u8>>, cas: Vec<Vec<u8>>, scts: Vec<u8>) -> Server
     let credential = ServerCredential::new(chain, signer())
         .with_ocsp_response(OCSP.to_vec())
         .with_signed_certificate_timestamps(scts);
-    let mut resumption = Resumption13::new(
-        TicketKey::new([7; 32]),
-        Box::new(tlskit_io::random::fail_closed().0),
-    );
+    let mut resumption = Resumption13::new(TicketKey::new([7; 32]), tlskit_io::random::boxed());
     resumption.tickets = 2;
     resumption.lifetime_secs = 7200;
     Server13::new_with_credentials(cfg, inputs, ExtraSecrets::default(), vec![credential])
@@ -862,7 +859,7 @@ fn cert_of_a_tls12_server_reports_its_server_hello_and_its_request() {
         let mut cfg = ServerConfig12::new(vec![credential]);
         cfg.cipher_suites = vec![Suite12(0xc02b)];
         cfg.client_auth = Some(request_with(two_cas()));
-        Server12::new(cfg, Box::new(tlskit_io::random::fail_closed().0))
+        Server12::new(cfg, tlskit_io::random::boxed())
             .unwrap()
             .with_client_authenticator(Box::new(Any))
     };
