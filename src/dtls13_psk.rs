@@ -492,6 +492,7 @@ struct Candidate {
     kind: PskKind,
     early: Option<EarlyOffer>,
     age: Option<(u64, u64)>,
+    client: Option<crate::tls13_server_resume::ClientHash>,
     ke: bool,
     dhe: bool,
 }
@@ -549,6 +550,7 @@ impl ServerPsk {
                     kind: PskKind::Resumption,
                     early: o.early,
                     age: Some((o.age_ms, o.skew_ms)),
+                    client: o.client,
                     ke: r.allow_psk_ke,
                     dhe: true,
                 });
@@ -576,6 +578,7 @@ impl ServerPsk {
                 max: e.max_early_data_size,
             }),
             age: None,
+            client: None,
             ke: x.psk_ke && !beside_certificate,
             dhe: x.psk_dhe_ke || beside_certificate,
         })
@@ -672,6 +675,7 @@ impl ServerPsk {
                 identity: identity.clone(),
                 early: c.early,
                 age: c.age,
+                client: c.client,
             }));
         }
         Ok(None)
@@ -735,6 +739,7 @@ impl ServerPsk {
         suite: CipherSuite,
         alpn: Option<&[u8]>,
         client_modes: Option<(bool, bool)>,
+        client: Option<crate::tls13_server_resume::ClientHash>,
     ) -> Result<Vec<Vec<u8>>> {
         let wants = match (client_modes, self.resumption.as_ref()) {
             (Some((ke, dhe)), Some(r)) => dhe || (ke && r.allow_psk_ke),
@@ -757,7 +762,7 @@ impl ServerPsk {
         let Some(r) = self.resumption.as_mut() else {
             return Ok(Vec::new());
         };
-        let framed = r.issue_in(true, resumption_secret, alg, suite, alpn, early_max)?;
+        let framed = r.issue_in(true, resumption_secret, alg, suite, alpn, early_max, client)?;
         // `issue_in` returns whole handshake messages; the DTLS flight layer adds its own header.
         Ok(framed.into_iter().map(|m| m[4..].to_vec()).collect())
     }
@@ -789,6 +794,7 @@ mod tests {
             identity: alloc::vec![8; 4],
             early,
             age,
+            client: None,
         }
     }
 

@@ -84,8 +84,9 @@ use crate::tls12_msg::{
     self as msg, Bulk, CipherSuite, KeyExchange, MaxFragmentLength, NamedGroup, PrfHash,
     SuiteParams, extension_type, handshake_type,
 };
-use crate::tls12_server_resume::{Found, Resumption12, server_names_match};
+use crate::tls12_server_resume::{ClientBinding, Found, Resumption12, server_names_match};
 use crate::tls13_server::{UnrecognizedNamePolicy, name_pool};
+use crate::tls13_server_resume::{ClientHash, ClientMode, client_hash};
 use crate::wire::{Reader, Writer};
 use crate::{ct, p256, p384, p521, x448, x25519};
 
@@ -687,6 +688,8 @@ pub struct ServerHandshake {
     client_chain: Vec<Vec<u8>>,
     client_scheme: Option<SignatureScheme>,
     client_authenticated: bool,
+    /// The client the resumed session recorded.
+    resumed_client: Option<ClientHash>,
     /// The `max_fragment_length` in effect: agreed to in this handshake, or the resumed session's.
     fragment: Option<MaxFragmentLength>,
 }
@@ -824,6 +827,7 @@ impl ServerHandshake {
             client_chain: Vec::new(),
             client_scheme: None,
             client_authenticated: false,
+            resumed_client: None,
             fragment: None,
         })
     }
@@ -869,6 +873,16 @@ impl ServerHandshake {
     #[must_use]
     pub const fn client_authenticated(&self) -> bool {
         self.client_authenticated
+    }
+
+    /// For a resumed connection, once the handshake is complete: the SHA-256 of the leaf certificate the client proved
+    /// in the session's original handshake. No certificate is checked again on resumption, so
+    /// [`ServerHandshake::client_authenticated`] stays false and [`ServerHandshake::client_certificates`] empty. `None`
+    /// for a full handshake, for a session without an authenticated client and once the connection has failed.
+    #[must_use]
+    pub fn resumed_client_certificate_sha256(&self) -> Option<[u8; 32]> {
+        self.resumed_client
+            .filter(|_| self.state == State::Established)
     }
 
     /// The scheme of the client's accepted `CertificateVerify`, once [`ServerHandshake::client_authenticated`].
@@ -1047,7 +1061,8 @@ impl ServerHandshake {
         let Some(r) = self.resumption.as_deref() else {
             return Ok(None);
         };
-        let Some(found) = r.find(h.ticket, h.session_id) else {
+        let mode = ClientMode::of(self.client_auth.as_ref());
+        let Some(found) = r.find(h.ticket, h.session_id, mode) else {
             return Ok(None);
         };
         // RFC 6066 section 3: a different server_name is a full handshake, never an abort.
@@ -1101,7 +1116,7 @@ impl ServerHandshake {
             && self
                 .resumption
                 .as_deref()
-                .is_some_and(|r| r.renew_tickets && r.ticket_key.is_some());
+                .is_some_and(|r| r.renew_tickets && r.ticket_keys.is_some());
         // The session id is echoed as sent: that is how the client tells resumption from a full handshake
         // (RFC 5246 section 7.3; with a ticket, RFC 5077 section 3.4).
         let mut w = Writer::new();
@@ -1176,6 +1191,7 @@ impl ServerHandshake {
             ems,
         ));
         self.resumed = true;
+        self.resumed_client = found.client.leaf;
         self.state = State::WaitChangeCipherSpec;
         Ok(out)
     }
@@ -1392,6 +1408,7 @@ impl ServerHandshake {
             self.client_chain.clear();
             self.client_scheme = None;
             self.client_authenticated = false;
+            self.resumed_client = None;
         }
         self.master = Secret(Vec::new());
         self.read_keys = None;
@@ -1797,7 +1814,7 @@ impl ServerHandshake {
         // is configured (RFC 5077 section 3.4: with a ticket the server SHOULD send an empty id).
         let (issue_ticket, cached) = self.resumption.as_deref().map_or((false, false), |r| {
             (
-                r.ticket_key.is_some() && h.ticket.is_some(),
+                r.ticket_keys.is_some() && h.ticket.is_some(),
                 r.cache.is_some(),
             )
         });
@@ -2237,6 +2254,13 @@ impl ServerHandshake {
             return fail(Alert::InternalError, "no master secret");
         };
         let mut out = Vec::new();
+        // What a session made now records: only a client whose CertificateVerify and Finished verified.
+        let client = ClientBinding {
+            mode: ClientMode::of(self.client_auth.as_ref()),
+            leaf: self
+                .client_scheme
+                .and_then(|_| client_hash(&self.client_chain)),
+        };
         // The ticket follows the client's Finished and is part of the hash the server's Finished covers (RFC 5077
         // section 3.3); the session id is cached now that the client's Finished verified.
         if self.issue_ticket {
@@ -2248,6 +2272,7 @@ impl ServerHandshake {
                     ems,
                     self.client_server_name.as_deref(),
                     self.fragment,
+                    client,
                 );
                 match body {
                     Ok(body) => out.push(self.record_msg(NEW_SESSION_TICKET, &body)?),
@@ -2272,6 +2297,7 @@ impl ServerHandshake {
                         r.now_ms,
                         self.client_server_name.as_deref(),
                         self.fragment,
+                        client,
                     );
                 }
             }

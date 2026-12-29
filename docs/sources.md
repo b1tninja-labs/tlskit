@@ -1210,3 +1210,25 @@ paragraphs 7 to 9, 13 and 14 (extended key usage; an application MAY require mor
 section 3.1 (the RSASSA-PSS parameters). Path validation, path building, anchor constraints and OCSP processing (RFC
 5280 section 6.1, RFC 4158, RFC 5937, RFC 6960) are `certpath`'s and are cited in its repository; they were not read
 again here. RFC 7633 was not read and nothing of it is implemented.
+
+## Ticket protection (decision D29, 2026-12-29)
+
+Through `rfc_read` and `nist_read`:
+
+- RFC 9846 §4.7.1 (PROPOSED STANDARD, current): ¶2 (a ticket may encapsulate added client authentication state), ¶9 (the
+  ticket is opaque, a self-encrypted and self-authenticated value among the choices; lifetime at most seven days), ¶15
+  (RECOMMENDED: limit the total lifetime of the keying material; this crate leaves that to the caller, as before).
+- RFC 5077 §4 (OBSOLETE by status; a recommended construction only; one erratum reported on the section, not decided):
+  ¶4 and ¶5 (the ticket leads with a key name by which a server knows its own), ¶8 to ¶10 (the state holds the client's
+  authentication type and identity). This crate keeps a hash of the leaf, not the certificate list.
+- RFC 9325 §3.4 (BCP, current) ¶3 (tickets MUST be authenticated and encrypted) and ¶4 (keys MUST be changed regularly,
+  old keys destroyed, ticket validity limited; a TLS 1.2 server SHOULD NOT resume sessions older than about two rotation
+  periods). Rotation and its period are the caller's.
+- RFC 8439 §2.6 ¶6 (informational, current): the nonce MUST be unique per invocation with the same key, "so it MUST NOT
+  be randomly generated". §4 ¶4 and ¶5: uniqueness is the point, and what a repeat loses. **Departure, owner decision
+  D29:** ticket nonces are random, because the server keeps no counter across connections and machines.
+- NIST SP 800-38D §8.3: at most 2^32 invocations per key with random 96-bit IVs. It is a rule for GCM; the number is
+  borrowed for the ChaCha20-Poly1305 ticket seal because the collision chance depends only on nonce length and count.
+
+No specification read says what a server must do with a ticket made under another client-authentication setting. That
+such a ticket is a full handshake, and that the mode is compared for equality, are this crate's rules.

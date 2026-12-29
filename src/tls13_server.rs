@@ -44,7 +44,9 @@
 //! [`Resumption13::allow_psk_ke`] says so) and `NewSessionTicket`s are sent (see [`crate::tls13_server_resume`]);
 //! without it a `pre_shared_key` offer is ignored and a full handshake is done. Externally provisioned PSKs are
 //! accepted only through [`ServerHandshake::with_external_psks`]; with one selected there is no Certificate and no
-//! CertificateRequest, whatever [`ServerConfig::client_auth`] says (4.4.2, appendix F.1).
+//! CertificateRequest, whatever [`ServerConfig::client_auth`] says (4.4.2, appendix F.1). A ticket resumes only under the
+//! client-authentication mode it was sealed under ([`crate::tls13_server_resume`]), and the identity it records is
+//! reported by [`ServerHandshake::resumed_client_certificate_sha256`].
 //!
 //! 0-RTT is **off** (decision D23): unless the caller sets an [`EarlyDataPolicy`]
 //! ([`ServerHandshake::with_early_data`]), early data is not accepted and [`Server`] discards the early data records the
@@ -106,6 +108,7 @@ use crate::tls13_server_resume::{
     Accepted, CertificatePsk, EarlyDataPolicy, EarlyOffer, ExternalPskConfig, ReplayDefence,
     ReplayQuery, Resumption13, parse_modes,
 };
+use crate::tls13_server_resume::{ClientHash, ClientMode, client_hash};
 use crate::wire::{Reader, Writer};
 use crate::{p256, p384, x25519};
 
@@ -848,6 +851,8 @@ struct Candidate {
     early: Option<EarlyOffer>,
     /// A ticket's age by the server's clock and the client's deviation from it.
     age: Option<(u64, u64)>,
+    /// The client a ticket records.
+    client: Option<ClientHash>,
     /// This server accepts `psk_ke` with it.
     ke: bool,
     /// This server accepts `psk_dhe_ke` with it.
@@ -1220,6 +1225,8 @@ pub struct ServerHandshake<S: Signer> {
     client_chain: Vec<Vec<u8>>,
     client_scheme: Option<u16>,
     client_authenticated: bool,
+    /// The client the resumed session recorded.
+    resumed_client: Option<ClientHash>,
     /// The scheme of a CertificateVerify the Authenticator accepted, until the Finished that closes the answer
     /// verifies: only then is the client authenticated (RFC 9846 4.5.3: the Finished is what binds the answer to
     /// the keys).
@@ -1417,6 +1424,7 @@ impl<S: Signer> ServerHandshake<S> {
             client_chain: Vec::new(),
             client_scheme: None,
             client_authenticated: false,
+            resumed_client: None,
             scheme_pending: None,
             chain_pending: Vec::new(),
             post_handshake: None,
@@ -1477,6 +1485,16 @@ impl<S: Signer> ServerHandshake<S> {
     #[must_use]
     pub const fn client_authenticated(&self) -> bool {
         self.client_authenticated
+    }
+
+    /// For a resumed connection, once the handshake is complete: the SHA-256 of the leaf certificate (or raw public
+    /// key) the client proved in the session's original handshake. No certificate is checked again on resumption, so
+    /// [`ServerHandshake::client_authenticated`] stays false and [`ServerHandshake::client_certificates`] empty. `None`
+    /// for a full handshake, for a session without an authenticated client and once the connection has failed.
+    #[must_use]
+    pub fn resumed_client_certificate_sha256(&self) -> Option<[u8; 32]> {
+        self.resumed_client
+            .filter(|_| matches!(self.state, State::Connected))
     }
 
     /// How the post-handshake request sent with `context` ([`ServerHandshake::request_client_authentication`])
@@ -1872,13 +1890,9 @@ impl<S: Signer> ServerHandshake<S> {
             if resumption.allow_psk_ke {
                 return Err(Error::Invalid("CNSA 2.0: resumption is psk_dhe_ke only"));
             }
-            resumption.bind_cnsa2(
-                self.cfg
-                    .client_auth
-                    .as_ref()
-                    .is_some_and(|a| !a.post_handshake_only),
-            );
+            resumption.bind_cnsa2();
         }
+        resumption.bind_client_auth(ClientMode::of(self.cfg.client_auth.as_ref()));
         self.resume = Some(Box::new(resumption));
         Ok(self)
     }
@@ -2032,6 +2046,7 @@ impl<S: Signer> ServerHandshake<S> {
                     kind: PskKind::Resumption,
                     early: o.early,
                     age: Some((o.age_ms, o.skew_ms)),
+                    client: o.client,
                     ke: r.allow_psk_ke,
                     dhe: true,
                 });
@@ -2061,6 +2076,7 @@ impl<S: Signer> ServerHandshake<S> {
                 max: e.max_early_data_size,
             }),
             age: None,
+            client: None,
             ke: x.psk_ke && !beside_certificate,
             dhe: x.psk_dhe_ke || beside_certificate,
         })
@@ -2182,6 +2198,7 @@ impl<S: Signer> ServerHandshake<S> {
                 identity: identity.clone(),
                 early: c.early,
                 age: c.age,
+                client: c.client,
             }));
         }
         Ok(None)
@@ -2546,6 +2563,7 @@ impl<S: Signer> ServerHandshake<S> {
         self.client_scheme = None;
         self.scheme_pending = None;
         self.client_authenticated = false;
+        self.resumed_client = None;
     }
 
     /// Processes one complete handshake message (header included).
@@ -3155,6 +3173,7 @@ impl<S: Signer> ServerHandshake<S> {
         // `resumed` is "no Certificate": not so for a certificate beside an external PSK.
         self.resumed = psk.is_some() && !self.cert_with_psk;
         self.psk_kind = psk.as_ref().map(|p| p.kind);
+        self.resumed_client = psk.as_ref().and_then(|p| p.client);
         drop(psk);
         let early_keys = if early_on {
             let c_e = alg.derive(early.as_bytes(), b"c e traffic", &client_hello_hash)?;
@@ -3563,6 +3582,8 @@ impl<S: Signer> ServerHandshake<S> {
         });
         if wants {
             let alpn = self.selected_alpn.clone();
+            // The client that authenticated now, else the one the resumed session recorded.
+            let client = client_hash(&self.client_chain).or(self.resumed_client);
             if let Some(r) = self.resume.as_mut() {
                 for message in r.issue(
                     resumption.as_bytes(),
@@ -3570,6 +3591,7 @@ impl<S: Signer> ServerHandshake<S> {
                     suite,
                     alpn.as_deref(),
                     early_max,
+                    client,
                 )? {
                     self.out.push_back(Action::SendHandshake {
                         level: Level::Application,

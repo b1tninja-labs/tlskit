@@ -20,6 +20,12 @@ specifications.
 These are defects of the published 0.2.0, fixed here: each is in the source 0.2.0 was published from.
 A bullet that names 0.1.1 as well says so. MD5 and SHA-1 also leave the TLS 1.2 server's handshake signatures (under Breaking changes).
 
+* A session made without client authentication resumed on a server that requires a client certificate. A ticket (TLS 1.3,
+  DTLS 1.3, TLS 1.2) or cached session id held nothing about it, so one issued by any server sharing the ticket key or
+  cache that asked for no certificate was accepted, and the connection completed with no client certificate ever checked.
+  A session now records the server's client-authentication mode and the SHA-256 of the client's leaf certificate; a
+  server takes it only under the same mode, and one that requires a certificate only with that hash. Anything else is a
+  full handshake (`ROADMAP.md` D29; see Breaking changes).
 * The drawn key-share secrets of the TLS 1.3 and DTLS 1.3 engines (ECDHE scalars, finite-field exponents, ML-KEM
   seeds) were not all overwritten: the value they are drawn into had no wipe, the constructors moved them out of
   `ClientInputs`, `ServerInputs` and `ExtraSecrets` in a way that left the octets behind, and an early return could
@@ -179,6 +185,20 @@ The DTLS 1.3 server engines and the association table (found by the audit of 202
   authenticated client after the association failed, and no longer does.
 
 ### Breaking changes
+
+`tlskit`, server session tickets (D29):
+
+| Was (0.2.0) | Is | What a caller does |
+|---|---|---|
+| `tls13_server_resume::Resumption13::key: TicketKey` | `keys: TicketKeys` | keep a `TicketKeys`, `rotate` it, and clone it into each connection |
+| `Resumption13::new(key: TicketKey, rng)` | takes `impl Into<TicketKeys>` | nothing for a `TicketKey` |
+| `tls12_server_resume::Resumption12::ticket_key: Option<TicketKey>` | `ticket_keys: Option<TicketKeys>` | `ticket_keys: Some(key.into())` |
+| tickets sealed by 0.2.0 | do not open (new format: key id, mode, client hash) | nothing: each client gets one full handshake |
+| a session resumed whatever the client-authentication setting | resumed only under the mode it was made under (required, optional, not asked); `SessionCache12::insert` adds an entry for a server that asks for no certificate | do not expect resumption across servers with different modes |
+
+New: `TicketKeys`, `TicketKey: Clone`, and `resumed_client_certificate_sha256()` on `tls13_server::ServerHandshake`,
+`tls12_server::ServerHandshake` and `dtls13_server::Server`. A resumed connection still reports
+`client_authenticated()` false and no chain. Seal at most 2^32 tickets under one key.
 
 `tlskit`, DTLS handshake lifetime (D36):
 

@@ -165,7 +165,7 @@ fn server12(suite: u16, resume: Option<Resumption12>) -> Srv {
 fn res12(cache: Option<&SessionCache12>, tickets: bool, now: u64) -> Resumption12 {
     Resumption12 {
         cache: cache.cloned(),
-        ticket_key: tickets.then(ticket_key),
+        ticket_keys: tickets.then(|| ticket_key().into()),
         now_ms: now,
         ..Resumption12::default()
     }

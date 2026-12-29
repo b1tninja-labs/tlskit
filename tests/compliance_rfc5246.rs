@@ -737,7 +737,7 @@ fn fragment_length_resumption() {
         let mut store = MemorySessionStore::new(4, Policy12::default());
         let resumption = || Resumption12 {
             cache: Some(cache.clone()),
-            ticket_key: by_ticket.then(|| TicketKey::new([9; 32])),
+            ticket_keys: by_ticket.then(|| TicketKey::new([9; 32]).into()),
             now_ms: 1000,
             ..Resumption12::default()
         };

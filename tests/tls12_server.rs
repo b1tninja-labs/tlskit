@@ -2294,7 +2294,7 @@ fn alpn_is_negotiated_again_on_resumption() {
         let mut client =
             Client::new_resuming(cfg, random(seed), TestAuth::default(), resume).unwrap();
         let resumption = Resumption12 {
-            ticket_key: Some(TicketKey::new([5; 32])),
+            ticket_keys: Some(TicketKey::new([5; 32]).into()),
             now_ms: 2_000,
             ..Resumption12::default()
         };

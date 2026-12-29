@@ -679,7 +679,7 @@ fn tls13_resumption_server_policy() {
 
     // A ticket sealed under another key is not ours: full handshake.
     let mut other = resumption13(T0 + 100, 1, None);
-    other.key = TicketKey::new([0x11; 32]);
+    other.keys = TicketKey::new([0x11; 32]).into();
     let (c, s, r) = attempt(same(3600), Some(other), T0 + 100, T0 + 100);
     r.unwrap();
     assert!(!c.t.is_resumed() && !s.t.handshake().is_resumed());
@@ -1001,7 +1001,7 @@ fn policy() -> Policy12 {
 fn res12(cache: Option<&SessionCache12>, key: bool, now: u64) -> Resumption12 {
     Resumption12 {
         cache: cache.cloned(),
-        ticket_key: key.then(ticket_key),
+        ticket_keys: key.then(|| ticket_key().into()),
         now_ms: now,
         ..Resumption12::default()
     }
@@ -1279,8 +1279,8 @@ fn tls12_resumption_falls_back_to_a_full_handshake() {
         let mut c = fresh_client(&mut store, later, true);
         let mut rs = res12(Some(&cache), true, later);
         match case {
-            0 => rs.ticket_key = Some(TicketKey::new([0x01; 32])),
-            2 => rs.ticket_key = None,
+            0 => rs.ticket_keys = Some(TicketKey::new([0x01; 32]).into()),
+            2 => rs.ticket_keys = None,
             3 => rs.max_age_secs = 1,
             _ => {}
         }

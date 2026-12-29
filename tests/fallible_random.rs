@@ -333,7 +333,7 @@ fn tls12_resumption_fails_closed_at_every_draw() {
             let s = tls12_server::Server::new(server_config12(0x001d), sr.boxed()).unwrap();
             s.with_resumption(Resumption12 {
                 cache: (!ticket).then(|| cache.clone()),
-                ticket_key: ticket.then(|| TicketKey::new([7; 32])),
+                ticket_keys: ticket.then(|| TicketKey::new([7; 32]).into()),
                 renew_tickets: true,
                 now_ms: 1,
                 ..Resumption12::default()
