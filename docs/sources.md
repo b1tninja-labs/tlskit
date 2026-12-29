@@ -1172,9 +1172,11 @@ exchange: `probe` offers the values of the IANA reading above (0x1304, 0x1305, 0
 the command runs the engines of the DTLS 1.3 sections of this file. The test certificate `tlskit-cli/tests/data/ed25519.*`
 is a throwaway made with `openssl req -x509 -newkey ed25519`.
 
-- RFC 9325 §4.5 paragraph 6 (a server's RSA certificate has at least 2048 bits). Not applied: the floor held here for a
-  peer's RSA key is 1024 bits with an exponent of at most 256 bits, what 0.2.0 of this library had through `cryptokit`
-  0.1.0, because `cryptokit` 0.2.0 holds neither.
+- RFC 9325 §4.5 paragraph 6 (read; no errata; a server's RSA certificate has at least 2048 bits). Applied to the server's
+  own key since `ROADMAP.md` D38 (`signer::MIN_SERVER_RSA_BITS`). The sentence puts the requirement on servers and none on
+  what a client accepts, so the floor held here for a peer's RSA key stays 1024 bits with an exponent of at most 256
+  bits, what 0.2.0 of this library had through `cryptokit` 0.1.0, because `cryptokit` 0.2.0 holds neither. §3.1.1 of the
+  same document forbids TLS 1.0 and 1.1, so their test peer keeps the old floor.
 
 ## DTLS 1.3 association table and Connection IDs (audit package W3-G, 2026-12-27)
 

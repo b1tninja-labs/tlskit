@@ -657,6 +657,7 @@ fn listen_inner(args: &Args, out: &Out) -> Result<(), (i32, String)> {
     .map_err(usage)?;
     // Before any socket: the key must be the leaf's.
     let credential = PemCredential::new(chain, key)
+        .and_then(|c| c.check_server_key().map(|()| c))
         .map_err(|e| usage(format!("--cert {cert_path}, --key {key_path}: {e}")))?;
     let chain = credential.chain().to_vec();
     let signer = credential

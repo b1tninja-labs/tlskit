@@ -130,6 +130,13 @@ pub trait Signer {
     /// (RFC 9155 section 4).
     fn schemes(&self) -> &[SignatureScheme];
 
+    /// The modulus length in bits of an RSA key, `None` (the default) for any other key. A server refuses a signer
+    /// below [`crate::signer::MIN_SERVER_RSA_BITS`] when it is built; a signer of an RSA key that keeps the default
+    /// is not checked (the crate parses no certificate), so implement it.
+    fn rsa_modulus_bits(&self) -> Option<usize> {
+        None
+    }
+
     /// Signs `content` (`client_random || server_random || ServerECDHParams`) with `scheme`, which is one of
     /// [`Signer::schemes`]. The signer hashes as the scheme says and returns the signature as it goes on the wire
     /// (DER for ECDSA).
@@ -716,6 +723,12 @@ impl ServerHandshake {
             if c.chain.is_empty() || c.chain.iter().any(Vec::is_empty) || total >= 1 << 24 {
                 return Err(Error::Invalid("certificate chain"));
             }
+            crate::signer::check_server_rsa(c.signer.as_ref().and_then(|s| s.rsa_modulus_bits()))?;
+            crate::signer::check_server_rsa(
+                c.rsa_decryption_key
+                    .as_ref()
+                    .map(|k| k.public_key().modulus_bits()),
+            )?;
         }
         if config.cipher_suites.is_empty() {
             return Err(Error::Invalid("no cipher suite"));

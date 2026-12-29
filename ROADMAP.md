@@ -792,6 +792,11 @@ Keys, cryptography and engines:
 | [ok] | No CCM suite, no `EdDSA` scheme and not `x448` is in any default list: each is used only when the caller names it. | RFC 9147 §B.3 | `cryptokit02::the_new_suites_schemes_and_group_are_not_offered_by_default` |
 | [ok] | A peer's RSA key under 1024 bits of modulus, or with a public exponent over 256 bits, is refused by `sigverify` (and by RSA key transport); `cryptokit` 0.2 itself takes both. | the limits published 0.2.0 had through `cryptokit` 0.1.0 (RFC 9325 §4.5 asks 2048 bits of a server) | `audit_rsa::sigverify_holds_a_peers_rsa_key_to_the_modulus_floor_and_the_exponent_cap` |
 
+### M19 Owner decisions D38 and D39: the server RSA floor, another implementation
+
+| [ok] | A server authenticates with an RSA key of 2048 bits at least: every TLS and DTLS server engine refuses a signer or a key transport key below it when it is built, and `tlskit-pki` and both `listen` commands refuse to load such a server credential. A client's key, a CA key, what a client accepts of a server and the TLS 1.0/1.1 test peer keep their limits. A signer that does not say its size (`rsa_modulus_bits`) is not checked. | RFC 9325 §4.5; `src/signer.rs` | `apigaps::a_server_refuses_an_rsa_key_below_2048_bits`; `tlskit-pki/tests/credential::a_server_credential_refuses_a_1024_bit_rsa_key`; `tlskit-cli/tests/commands::listen_refuses_a_1024_bit_rsa_key` |
+| [ok] | With `TLSKIT_INTEROP` set, the client talks to the system's `openssl s_server` and `openssl s_client` talks to the server, TLS 1.2 and 1.3, with a P-256 and an RSA certificate. Unset, the tests return at once and check nothing. | RFC 9846; RFC 5246 | `tlskit-cli/tests/interop::the_client_talks_to_openssl_s_server`; `tlskit-cli/tests/interop::openssl_s_client_talks_to_the_server` |
+
 ## Decisions
 
 **Decided (owner, 2026-12-04):**

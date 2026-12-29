@@ -205,7 +205,7 @@ The DTLS 1.3 server engines and the association table (found by the audit of 202
   authenticator judges such a leaf), and an RSA key whose `dp`, `dq` or `qinv` disagree with the rest is refused.
 * The re-exported primitives take more than they did. `rsa::RsaPublicKey` and `RsaPrivateKey` have no 1024-bit floor
   and no 256-bit exponent cap (the library's own limits still hold for a peer's key in `sigverify` and in RSA key
-  transport, and for a key `tlskit-pki` loads; a key you build yourself for a signer or a server is not checked). The
+  transport, and for a key `tlskit-pki` loads; a server's key has the 2048-bit floor below). The
   GCM types accept any non-empty nonce, and their `seal_detached` and `open_detached` accept tags of 4, 8 and 12 to 16
   octets: a caller of `open_detached` must fix the tag length itself. `hkdf::expand` accepts a PRK shorter than the hash.
 
@@ -221,8 +221,6 @@ New public fields on structs that are not `non_exhaustive` (a struct literal tha
 | `tlskit` | `tls13_server::CredentialInfo` | `issuers` |
 | `tlskit` | `tls13_server::CredentialRequest` | `certificate_authorities` |
 | `tlskit` | `tls13_server::ServerCredential` | `issuers`, `sct_list` |
-| `tlskit-cli` | `common::ClientSettings` | `sct` |
-| `tlskit-cli` | `trust::AuthRecord` | `staples` |
 
 New variants of enums that are not `non_exhaustive` (an exhaustive `match` needs new arms):
 
@@ -231,14 +229,18 @@ New variants of enums that are not `non_exhaustive` (an exhaustive `match` needs
 | `tlskit` | `dtls13_assoc::Delivery` | `Ignored`, `Stateless` |
 | `tlskit` | `tls13::ClientExtension` | `CertificateAuthorities` |
 | `tlskit` | `tls13_server::ServerExtension` | `SupportedGroups` |
-| `tlskit-cli` | `json::Json` | `Int` |
 
-Also: the trait `tlskit_cli::connect::View` has a new required method, `handshake_detail`; and `tlskit_cli::inspect::cert_spec`
-and `run_cert` moved to `tlskit_cli::cert::spec` and `run`.
+The library of `tlskit-cli` is not a supported API (it is hidden from the documentation), so its changes are not listed
+here.
 
-The library of `tlskit-cli` is declared to have no stable API (and is hidden from the documentation).
-`tlskit_cli::trust::AcceptAny` is now `InsecureAcceptAny`, and `tlskit_cli::session::Stored` implements `Drop` (its
-fields can no longer be moved out by a pattern).
+**A server's RSA key needs a 2048-bit modulus** (RFC 9325 section 4.5; 0.2.0 took 1024). `tls13_server`, `tls12_server`,
+the DTLS servers and the facade built on them answer a smaller one with `Error::Invalid` when the server is built, the RSA
+key transport key of a `tls12_server::Credential` included; `tlskit_pki::credential::Credential::server`, `tlskit listen`
+and `tlskit dtls listen` refuse it too. The signer traits `tls13_server::Signer` and `tls12_server::Signer` have a new
+method `rsa_modulus_bits` with a default of `None`: a signer of your own over an RSA key is checked only if it says the
+size. New: `signer::MIN_SERVER_RSA_BITS` and `Credential::check_server_key`. Unchanged: client keys, CA keys, what a
+client accepts from a server (1024 bits still; the RFC puts its requirement on the server) and the TLS 1.0/1.1 test
+peer `tls10_server`, which serves a protocol the RFC forbids altogether.
 
 **MD5 and SHA-1 are out of the TLS 1.2 server's handshake signatures** (RFC 9155; no signature of a public item changes,
 the behaviour does). A caller's `tls12_server::Signer` that lists `rsa_pkcs1_sha1` (0x0201), `ecdsa_sha1` (0x0203) or an MD5
@@ -569,8 +571,6 @@ New public fields on structs that are not `non_exhaustive` (a struct literal tha
 | `tlskit` | `tls13::ExtraSecrets` | `kem_secrets` |
 | `tlskit` | `tls13_resume::PskConfig` | `with_certificate` |
 | `tlskit` | `tls13_server::ServerConfig` | `client_certificate_types`, `unrecognized_name` |
-| `tlskit-cli` | `common::ClientSettings` | `cnsa2`, `external_psk`, `ocsp` |
-| `tlskit-cli` | `trust::AuthRecord` | `ocsp` |
 
 New variants of enums that are not `non_exhaustive` (an exhaustive `match` needs new arms):
 
@@ -585,10 +585,11 @@ New variants of enums that are not `non_exhaustive` (an exhaustive `match` needs
 | `tlskit-pki` | `key::PrivateKey` | `MlDsa`, `P521`, `RsaPss` |
 | `tlskit-pki` | `spki::PublicKey` | `MlDsa`, `RsaPss` |
 
-Also: the trait `tlskit_cli::connect::View` has a new required method, `external_psk`.
-
 ### Added
 
+* An interoperability test with the system's `openssl` over loopback, both ways, TLS 1.2 and 1.3
+  (`tlskit-cli/tests/interop.rs`); it runs only when `TLSKIT_INTEROP` is set.
+* A weekly scheduled workflow (`platforms.yml`) runs `cargo test --workspace` on Windows and macOS.
 * `tlskit` has a feature `pki`, off by default: the modules `tlskit::spki` (a certificate's public key, SHA-256
   fingerprints and pins) and `tlskit::pin`, and the optional first-party dependency `x509kit`. `tlskit-pki` turns it on
   and re-exports both; its `spki` functions keep their signatures and error type. **Releasing it needs an `x509kit`

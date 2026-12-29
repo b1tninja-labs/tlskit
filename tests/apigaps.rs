@@ -24,6 +24,7 @@ use facade_support::rng;
 use tlskit::auth::{Authenticator, ProtocolVersion, ServerAuth, SignatureScheme, Verdict};
 use tlskit::dtls::{self, Client as DtlsClient, Event as DtlsEvent};
 use tlskit::dtls_server::{Config as DtlsServerConfig, Server as DtlsServer};
+use tlskit::dtls13_server::{Config as Dtls13Config, Server as Dtls13Server};
 use tlskit::rsa::RsaPrivateKey;
 use tlskit::signer::{EcdsaSigner, RsaPkcs1Signer, RsaPssSigner};
 use tlskit::sigverify::{self, PublicKeyMaterial};
@@ -1618,4 +1619,62 @@ fn a_tls12_handshake_with_a_pss_pss_signer_completes_and_reports_the_pss_pss_sch
     let mut s = server12(ECDHE_RSA_GCM128, Box::new(signer), 133);
     assert!(run(&mut c, &mut s).is_err());
     assert!(!c.is_established());
+}
+
+// ------------------------------------------------------------------------------------------- the server RSA floor
+
+/// RFC 9325 section 4.5: a server's RSA key has at least 2048 bits. Every server engine asks when it is built, of its
+/// signer and of its key transport key; a client's signer over the same small key still signs.
+#[test]
+fn a_server_refuses_an_rsa_key_below_2048_bits() {
+    // 2040 bits is the next size `gen_key` makes below the floor.
+    let small = gen_key(0x5eed_2040, 2040, 65537);
+    let small_key = || RsaPrivateKey::from_be_bytes(&small.n, &small.e, &small.d).unwrap();
+    let pss = |key| RsaPssSigner::new(key, rng(5));
+    let refused = Error::Invalid("server RSA key below 2048 bits");
+    let build13 = |signer: RsaPssSigner| {
+        let cfg = ServerConfig13 {
+            certificate_chain: fake_chain(),
+            ..ServerConfig13::default()
+        };
+        let inputs = ServerInputs::from_random(&mut *rng(1), &cfg.groups).unwrap();
+        Server13::new(cfg, inputs, signer).map(|_| ())
+    };
+    assert_eq!(build13(pss(small_key())), Err(refused));
+    assert_eq!(build13(pss(rsa_private())), Ok(()));
+
+    let build12 = |credential| {
+        let config = ServerConfig12::new(vec![credential]);
+        Server12::new(config, tls12_support::random(2)).map(|_| ())
+    };
+    let signers: [Box<dyn tlskit::tls12_server::Signer + Send>; 2] = [
+        Box::new(pss(small_key())),
+        Box::new(RsaPkcs1Signer::new(small_key())),
+    ];
+    for signer in signers {
+        assert_eq!(
+            build12(Credential::ecdhe(tls12_chain(), signer)),
+            Err(refused)
+        );
+    }
+    let transport = |key| {
+        Credential::ecdhe(tls12_chain(), Box::new(pss(rsa_private()))).with_rsa_decryption_key(key)
+    };
+    assert_eq!(build12(transport(small_key())), Err(refused));
+    assert_eq!(build12(transport(rsa_private())), Ok(()));
+
+    // DTLS 1.3 has an engine of its own.
+    let dtls13 = |signer: RsaPssSigner| {
+        let cfg = Dtls13Config::new(fake_chain(), vec![1], [7; 32]);
+        Dtls13Server::new(cfg, rng(3), signer).map(|_| ())
+    };
+    assert_eq!(dtls13(pss(small_key())), Err(refused));
+    assert_eq!(dtls13(pss(rsa_private())), Ok(()));
+
+    // Not a client's key.
+    let mut client = pss(small_key());
+    assert!(
+        tlskit::auth::ClientSigner::sign(&mut client, SignatureScheme::RSA_PSS_RSAE_SHA256, b"x")
+            .is_ok()
+    );
 }

@@ -249,3 +249,23 @@ fn from_pem_files_reads_the_two_files_and_refuses_a_wrong_pair() {
         Some(Error::Io(std::io::ErrorKind::NotFound))
     );
 }
+
+/// A server needs a 2048-bit RSA key (RFC 9325 section 4.5); the same chain and key still load, for a client.
+#[test]
+fn a_server_credential_refuses_a_1024_bit_rsa_key() {
+    let small = Credential::from_pem(
+        include_str!("data/rsa1024.crt.pem"),
+        include_str!("data/rsa1024.pk8.pem"),
+    )
+    .unwrap();
+    let refused = Error::Invalid("server RSA key below 2048 bits");
+    assert_eq!(small.check_server_key(), Err(refused));
+    assert_eq!(small.server(|| rng(1)).map(|_| ()), Err(refused));
+    let signer = small.signer(rng(2)).unwrap();
+    assert_eq!(
+        tlskit::tls13_server::Signer::rsa_modulus_bits(&signer),
+        Some(1024)
+    );
+    let full = Credential::from_pem(RSA_CRT, RSA_PK8).unwrap();
+    assert_eq!(full.check_server_key(), Ok(()));
+}

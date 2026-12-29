@@ -473,6 +473,7 @@ fn run_inner(args: &Args, out: &Out) -> Result<i32, (i32, String)> {
         certs::load_private_key(&key_text).map_err(|e| usage(format!("--key {key_path}: {e}")))?;
     // Before any socket: a key that is not the leaf's would fail every handshake at the client.
     let credential = PemCredential::new(chain, key)
+        .and_then(|c| c.check_server_key().map(|()| c))
         .map_err(|e| usage(format!("--cert {cert_path}, --key {key_path}: {e}")))?;
     // An optional client certificate is outside the profile; the rest the preset fixes.
     cnsa2_excludes(
