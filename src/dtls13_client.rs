@@ -45,6 +45,7 @@ use crate::dtls13_handshake::{
 pub use crate::dtls13_handshake::{Event, PathOutcome, SessionTicket};
 use crate::dtls13_psk::{ClientPsk, PskOffer};
 use crate::error::{Alert, Error, Result};
+use crate::keylog::{self, KeyLog};
 use crate::record::Tls13Suite;
 use crate::resume::{OfferedPsks, Ticket13};
 use crate::srtp;
@@ -105,6 +106,9 @@ pub struct Config {
     /// ends the handshake. See [`Client::use_srtp`] and [`Client::srtp_keying_material`]; SRTP packets are the
     /// caller's and never enter this engine. Not in the CNSA 2.0 preset.
     pub use_srtp: Option<srtp::Offer>,
+    /// The opt-in key log hook ([`crate::keylog`]): test traffic only. `None` (the default): no secret leaves the
+    /// engine this way.
+    pub key_log: Option<KeyLog>,
 }
 
 /// The settings of a CNSA 2.0 DTLS 1.3 client (see [`crate::cnsa2`]), made by [`Config::cnsa2`] and used with
@@ -135,6 +139,8 @@ pub struct Cnsa2Config {
     pub rrc_timer_ms: u64,
     /// As [`Config::post_handshake_auth`].
     pub post_handshake_auth: bool,
+    /// As [`Config::key_log`].
+    pub key_log: Option<KeyLog>,
 }
 
 impl Config {
@@ -154,6 +160,7 @@ impl Config {
             rrc: false,
             rrc_timer_ms: d.rrc_timer_ms,
             post_handshake_auth: false,
+            key_log: None,
         }
     }
 }
@@ -215,6 +222,7 @@ impl Default for Config {
             rrc_timer_ms: crate::dtls13_handshake::RRC_DEFAULT_TIMER_MS,
             post_handshake_auth: false,
             use_srtp: None,
+            key_log: None,
         }
     }
 }
@@ -394,6 +402,7 @@ impl<A: Authenticator> Client<A> {
             rrc_timer_ms: config.rrc_timer_ms,
             post_handshake_auth: config.post_handshake_auth,
             use_srtp: None,
+            key_log: config.key_log,
         };
         let mut c = Self::new_with_psks(config, rng, auth, now_ms, offer)?;
         c.conn.cnsa2 = true;
@@ -1177,6 +1186,14 @@ impl<A: Authenticator> Client<A> {
                 .is_some_and(|u| u.kind == crate::resume::PskKind::External);
         self.psk_first = used.as_ref().is_some_and(|u| u.index == 0);
         let (c_hs, s_hs) = sched.handshake_secrets(&self.transcript.current()?)?;
+        keylog::emit(
+            self.cfg.key_log.as_ref(),
+            &self.random,
+            &[
+                (keylog::CLIENT_HANDSHAKE, c_hs.as_bytes()),
+                (keylog::SERVER_HANDSHAKE, s_hs.as_bytes()),
+            ],
+        );
         self.conn.link.install_tx(2, suite, c_hs.as_bytes())?;
         self.conn.link.install_rx(2, suite, s_hs.as_bytes())?;
         self.conn.link.active_tx = 2;
@@ -1401,7 +1418,17 @@ impl<A: Authenticator> Client<A> {
         }
         self.transcript.push(whole_msg);
         let (c_ap, s_ap) = sched.application_secrets(&self.transcript.current()?)?;
-        self.conn.exporter_secret = Some(sched.exporter_secret(&self.transcript.current()?)?);
+        let exporter = sched.exporter_secret(&self.transcript.current()?)?;
+        keylog::emit(
+            self.cfg.key_log.as_ref(),
+            &self.random,
+            &[
+                (keylog::CLIENT_APPLICATION, c_ap.as_bytes()),
+                (keylog::SERVER_APPLICATION, s_ap.as_bytes()),
+                (keylog::EXPORTER, exporter.as_bytes()),
+            ],
+        );
+        self.conn.exporter_secret = Some(exporter);
         self.conn.install_application(c_ap, s_ap)?;
         // The client's final flight: an empty Certificate when asked, then Finished, both in epoch 2.
         let mut flight = Vec::new();
@@ -1454,6 +1481,11 @@ impl<A: Authenticator> Client<A> {
         let suite = Tls13Suite::from_code(params.suite).ok_or(Error::Invalid("early suite"))?;
         let max = u64::from(params.max_early_data_size);
         let (secret, _) = p.early_secret_of(client_hello)?;
+        keylog::emit(
+            self.cfg.key_log.as_ref(),
+            &self.random,
+            &[(keylog::CLIENT_EARLY, secret.as_bytes())],
+        );
         self.conn.link.install_tx(1, suite, secret.as_bytes())?;
         self.early = EarlyState::Offered;
         self.early_max = max;

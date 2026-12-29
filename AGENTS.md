@@ -60,7 +60,11 @@ run `-p <member>` while working, but all of the above must pass before it is don
 4. **Specification text is not held here.** Cite by reference. Test vectors from a specification's own examples are
    cited by section.
 5. **No secret in a log, a `Debug`, a `Display` or an error.** Key, secret, ticket and plaintext types have redacting
-   `Debug`. `Error` payloads are `&'static str` and never carry input.
+   `Debug`. `Error` payloads are `&'static str` and never carry input. One exception (owner, D40): the key log hook
+   (`keylog::KeyLogSink`, `docs/notes/keylog.md`) gives the traffic and main secrets to a sink the caller sets
+   explicitly in a configuration, for test traffic. It is `None` by default, nothing else (an environment variable, a
+   feature, a default) may set it, and the sink is the only way out: no other log, `Debug` or error carries a secret
+   (`tests/noleak.rs`). In the command line the sink is the file named by `--keylog`.
 6. **`unsafe` is forbidden** by the shared `[workspace.lints]` table in `tlskit` and in every member crate except
    `tlskit-io` and `tlskit-trust`. Three modules of platform calls are the only places in the workspace that may
    contain `unsafe`: `tlskit-io/src/os.rs` (the operating-system entropy source, owner decision 2026-12-04),

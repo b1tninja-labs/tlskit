@@ -128,6 +128,7 @@ use crate::auth::{
 use crate::error::{Alert, Error, Result};
 use crate::exporter::{self, CertSignatureHash};
 use crate::hash::Digest;
+use crate::keylog::KeyLog;
 use crate::record::{MAX_PLAINTEXT_LEN, RecordVersionPolicy};
 use crate::resume::{ExternalPsk, Policy12, SessionStore};
 use crate::tls10;
@@ -513,6 +514,7 @@ pub struct Config {
     external_psks_with_certificate: Vec<ExternalPsk>,
     /// Set by [`Config::with_signed_certificate_timestamps`].
     signed_certificate_timestamps: bool,
+    key_log: Option<KeyLog>,
 }
 
 /// The settings of a [`Config`] before validation. [`ConfigBuilder::default`] is the safe default: TLS 1.2 to TLS 1.3,
@@ -616,6 +618,10 @@ pub struct ConfigBuilder {
     /// TLS 1.3, excludes [`ConfigBuilder::resumption`], and each PSK is at least 16 octets of a key with that much
     /// entropy (section 7). [`Client::external_psk_with_certificate`] says it took.
     pub external_psks_with_certificate: Vec<ExternalPsk>,
+    /// The opt-in key log hook ([`crate::keylog`]), for decrypting captures of test traffic: the TLS 1.3 and TLS 1.2
+    /// secrets of every connection made from this configuration go to this sink. A connection that negotiates TLS 1.0
+    /// or 1.1 logs nothing. `None` (the default): no secret leaves the engine this way.
+    pub key_log: Option<KeyLog>,
 }
 
 impl Default for ConfigBuilder {
@@ -653,6 +659,7 @@ impl Default for ConfigBuilder {
             fallback_scsv: false,
             legacy_extended_main_secret: ExtendedMainSecret::Required,
             external_psks_with_certificate: Vec::new(),
+            key_log: None,
         }
     }
 }
@@ -879,6 +886,7 @@ impl ConfigBuilder {
             external_psks_with_certificate: self.external_psks_with_certificate,
             cnsa2: false,
             signed_certificate_timestamps: false,
+            key_log: self.key_log,
         })
     }
 }
@@ -921,6 +929,8 @@ pub struct Cnsa2Builder {
     /// least [`crate::cnsa2::MIN_EXTERNAL_PSK_LEN`] octets and made with SHA-384, the key exchange stays
     /// ML-KEM-1024, and the certificates stay required. Excludes [`Cnsa2Builder::session_store`].
     pub external_psks_with_certificate: Vec<ExternalPsk>,
+    /// As [`ConfigBuilder::key_log`].
+    pub key_log: Option<KeyLog>,
 }
 
 impl Cnsa2Builder {
@@ -955,6 +965,7 @@ impl Cnsa2Builder {
             request_certificate_status: self.request_certificate_status,
             post_handshake_auth: self.post_handshake_auth,
             external_psks_with_certificate: self.external_psks_with_certificate,
+            key_log: self.key_log,
             ..ConfigBuilder::default()
         };
         let mut config = b.build()?;
@@ -983,6 +994,7 @@ impl Config {
             request_certificate_status: false,
             post_handshake_auth: false,
             external_psks_with_certificate: Vec::new(),
+            key_log: None,
         }
     }
 
@@ -1185,6 +1197,7 @@ impl Config {
             alpn: self.alpn.clone(),
             request_certificate_status: self.certificate_status,
             max_fragment_length: None,
+            key_log: self.key_log.clone(),
         }
     }
 
@@ -1562,6 +1575,7 @@ impl<A: Authenticator> Client<A> {
             // resumption, so the dummy `ChangeCipherSpec` goes with it (RFC 9846 Appendix E.4, read).
             compatibility_mode: config.middlebox_compatibility || !hello_id.is_empty(),
             certificate_request: config.certificate_request,
+            key_log: config.key_log.clone(),
         };
         let resume = match (&store, config.server_name.as_deref()) {
             (Some(handle), Some(name)) => tls13::ResumeConfig {
@@ -2925,6 +2939,14 @@ impl<S: tls13_server::Signer> ServerTls13<S> {
         };
         request.certificate_authorities = certificate_authorities;
         self.config.client_auth = Some(request);
+        self
+    }
+
+    /// Gives the secrets of every connection to `log` ([`tls13_server::ServerConfig::key_log`], [`crate::keylog`]):
+    /// test traffic only.
+    #[must_use]
+    pub fn with_key_log(mut self, log: KeyLog) -> Self {
+        self.config.key_log = Some(log);
         self
     }
 

@@ -26,6 +26,7 @@ use crate::common::{
     timeout_secs, trust_flags, trust_mode,
 };
 use crate::json::Json;
+use crate::keylog::KeyLogFile;
 use crate::names;
 use crate::out::{Out, exit};
 use crate::reach::{Reach, address_json, reach_flags};
@@ -97,6 +98,11 @@ pub fn connect_spec() -> Spec {
             name: "idle",
             value: Some("MS"),
             help: "stop waiting for more data after MS milliseconds (default 1000)",
+        },
+        Flag {
+            name: "keylog",
+            value: Some("PATH"),
+            help: "test traffic only: append the secrets in SSLKEYLOGFILE format (RFC 9850); the only place secrets are written",
         },
         Flag {
             name: "json",
@@ -247,6 +253,7 @@ struct Run {
     idle: Duration,
     pmtu: usize,
     show: ShowOpts,
+    keylog: Option<KeyLogFile>,
     version: &'static str,
 }
 
@@ -309,6 +316,7 @@ fn connect_inner(
         ),
         pmtu: mtu(args).map_err(Failure::usage)?,
         show: show_opts(args)?,
+        keylog: args.value("keylog").map(KeyLogFile::new),
         version: if dtls13 { "DTLS 1.3" } else { "DTLS 1.2" },
         reach,
         host,
@@ -317,10 +325,12 @@ fn connect_inner(
     let offered_groups = groups(args).map_err(Failure::usage)?;
     let offered_sigalgs = sigalgs(args).map_err(Failure::usage)?;
     let pmtu = run.pmtu;
+    let hook = run.keylog.as_ref().map(KeyLogFile::hook);
     if dtls13 {
         let mut cfg = Dtls13Config {
             server_name: Some(server_name),
             pmtu,
+            key_log: hook,
             ..Dtls13Config::default()
         };
         if let Some(s) = offered_suites {
@@ -338,6 +348,7 @@ fn connect_inner(
     } else {
         let mut tls = Config12 {
             server_name: Some(server_name),
+            key_log: hook,
             require_extended_master_secret: ems(args).map_err(Failure::usage)?
                 == tlskit::tls::ExtendedMainSecret::Required,
             ..Config12::default()
@@ -378,6 +389,7 @@ fn session<E: Negotiated>(
         idle,
         pmtu,
         show,
+        keylog,
         version,
     } = run;
     let (timeout, idle, pmtu) = (*timeout, *idle, *pmtu);
@@ -447,6 +459,9 @@ fn session<E: Negotiated>(
             Err(e) => {
                 extra.extend(address_json(addr, source));
                 extra.extend(print_failed_chain(out, &rec.borrow()));
+                if let Some(log) = keylog {
+                    log.report(out, true);
+                }
                 return Err(classify(&e, &rec.borrow(), true));
             }
         }
@@ -455,8 +470,14 @@ fn session<E: Negotiated>(
         extra.extend(address_json(addr, source));
     }
     let Some((mut d, rec, elapsed)) = found else {
+        if let Some(log) = keylog {
+            log.report(out, true);
+        }
         return Err(unanswered);
     };
+    if let Some(log) = keylog {
+        log.report(out, false);
+    }
     let hs_ms = elapsed.as_secs_f64() * 1000.0;
     let rec_b = rec.borrow().clone();
     let suite = d.engine().suite();

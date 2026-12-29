@@ -106,6 +106,7 @@ use crate::auth::{
 use crate::dtls_frag;
 use crate::error::{Alert, Error, Result};
 use crate::hash::{Digest, Hash};
+use crate::keylog::{self, KeyLog};
 use crate::record::{
     ContentType, DTLS12_VERSION, HandshakeBuffer as RecordHandshakeBuffer, MacAlg, Received,
     RecordVersionPolicy, Tls12Protection, Tls12Receiver, Tls12Sender, Tls12WriteKeys,
@@ -236,6 +237,9 @@ pub struct Config {
     /// the value asked for ends the handshake with `illegal_parameter`. TLS only: a DTLS handshake refuses it. A
     /// resumed session keeps the length it was made with, whatever is set here. Default `None`.
     pub max_fragment_length: Option<MaxFragmentLength>,
+    /// The opt-in key log hook ([`crate::keylog`]): test traffic only. `None` (the default): no secret leaves the
+    /// engine this way.
+    pub key_log: Option<KeyLog>,
 }
 
 impl Default for Config {
@@ -272,6 +276,7 @@ impl Default for Config {
             alpn: Vec::new(),
             request_certificate_status: false,
             max_fragment_length: None,
+            key_log: None,
         }
     }
 }
@@ -487,6 +492,7 @@ pub struct Handshake {
     request_policy: CertificateRequestPolicy,
     client_scheme: Option<SignatureScheme>,
     master: Secret,
+    key_log: Option<KeyLog>,
     read_keys: Option<TrafficKeys>,
     expected_server_finished: Vec<u8>,
     pending_alert: Option<Alert>,
@@ -861,6 +867,7 @@ impl Handshake {
             request_policy: config.certificate_request,
             client_scheme: None,
             master: Secret(Vec::new()),
+            key_log: config.key_log,
             read_keys: None,
             expected_server_finished: Vec::new(),
             pending_alert: None,
@@ -1191,6 +1198,14 @@ impl Handshake {
     #[must_use]
     pub fn main_secret(&self) -> Option<&[u8]> {
         (!self.master.0.is_empty()).then_some(self.master.0.as_slice())
+    }
+
+    fn log_main_secret(&self) {
+        keylog::emit(
+            self.key_log.as_ref(),
+            &self.client_random,
+            &[(keylog::TLS12_MAIN, &self.master.0)],
+        );
     }
 
     /// Fails the connection from outside the engine (a record-layer error): the keys are forgotten, nothing
@@ -2094,6 +2109,7 @@ impl Handshake {
         );
         drop(pms);
         self.master = Secret(master.to_vec());
+        self.log_main_secret();
         let (client_keys, server_keys) = derive_key_block(
             suite,
             params.bulk,

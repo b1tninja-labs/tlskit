@@ -180,6 +180,12 @@ The DTLS 1.3 server engines and the association table (found by the audit of 202
 
 ### Breaking changes
 
+`tlskit`, the key log hook (D40):
+
+* The configurations of the engines (`tls13::Config`, `tls13_server::ServerConfig`, `tls12::Config`,
+  `tls12_server::ServerConfig`, `dtls13_client::Config`, `dtls13_server::Config`), the CNSA preset builders and
+  `tls::ConfigBuilder` have a new public field `key_log`. A full struct literal must add it.
+
 `tlskit`, DTLS handshake lifetime (D36):
 
 * `dtls_timer::Config` has a new public field `handshake_lifetime_ms` (default `None`). Code that builds one with a full
@@ -351,6 +357,12 @@ Behaviour of the command line (`tlskit-cli`), for scripts that read its argument
   and other-purpose roots left out and counted), the macOS system anchors (never compiled or run on macOS), and the Linux
   and BSD bundle files, moved there from `tlskit-cli`, which now depends on it. The command line behaves as before:
   `--system-roots` is still refused by `connect` and unavailable on Windows and macOS.
+* An opt-in key log hook for decrypting captures of test traffic (`tlskit::keylog`, D40): a `KeyLogSink` set in a
+  configuration (`key_log`, `None` by default) gets the RFC 9850 secrets of the TLS 1.3, TLS 1.2, DTLS 1.3 and DTLS 1.2
+  connections made from it, client and server, including the early data secrets; `tls::ServerTls13::with_key_log`.
+  Whoever holds them can read the traffic: RFC 9850 says not to use it in production.
+* `tlskit dtls connect --keylog PATH`. `tlskit connect --keylog` now writes each secret as it is derived, so a
+  handshake that fails leaves what it had.
 * An absolute DTLS handshake lifetime, off by default (`dtls_timer::Config::handshake_lifetime_ms`, D36), for the DTLS
   1.2 and 1.3 clients and servers and the dual-stack ends, in the caller's `now_ms`. A client counts from its creation,
   a server from the first state it keeps. At the deadline the association ends with `Error::Invalid` and no alert.

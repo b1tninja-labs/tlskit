@@ -80,6 +80,7 @@ pub use crate::dtls13_handshake::{Event, PathOutcome, SessionTicket};
 use crate::dtls13_psk::{self, AcceptInput, ServerPsk};
 use crate::error::{Alert, Error, Result};
 use crate::hmac::Hmac;
+use crate::keylog::{self, KeyLog};
 use crate::record::Tls13Suite;
 use crate::sha2::Sha256;
 use crate::srtp;
@@ -142,6 +143,9 @@ pub struct Config {
     /// Answer `use_srtp` (RFC 5764; opt-in, `None` ignores the extension). See [`Server::use_srtp`] and
     /// [`Server::srtp_keying_material`]. Not in the CNSA 2.0 preset.
     pub use_srtp: Option<srtp::Policy>,
+    /// The opt-in key log hook ([`crate::keylog`]): test traffic only. `None` (the default): no secret leaves the
+    /// engine this way.
+    pub key_log: Option<KeyLog>,
 }
 
 impl core::fmt::Debug for Config {
@@ -179,6 +183,7 @@ impl Config {
             min_pmtu: d.min_pmtu,
             timer: d.timer,
             reassembly: d.reassembly,
+            key_log: None,
         }
     }
 
@@ -215,6 +220,7 @@ impl Config {
             timer: dtls_timer::Config::default(),
             reassembly: Limits::default(),
             use_srtp: None,
+            key_log: None,
         }
     }
 }
@@ -251,6 +257,8 @@ pub struct Cnsa2Config {
     pub timer: dtls_timer::Config,
     /// As [`Config::reassembly`].
     pub reassembly: Limits,
+    /// As [`Config::key_log`].
+    pub key_log: Option<KeyLog>,
 }
 
 impl core::fmt::Debug for Cnsa2Config {
@@ -471,6 +479,7 @@ impl<S: Signer> Server<S> {
         c.min_pmtu = config.min_pmtu;
         c.timer = config.timer;
         c.reassembly = config.reassembly;
+        c.key_log = config.key_log.take();
         let mut s = Self::new(c, rng, signer)?;
         s.conn.cnsa2 = true;
         Ok(s)
@@ -1478,9 +1487,22 @@ impl<S: Signer> Server<S> {
             shared.as_bytes(),
         )?;
         let (c_hs, s_hs) = sched.handshake_secrets(&self.transcript.current()?)?;
+        keylog::emit(
+            self.cfg.key_log.as_ref(),
+            &view.random,
+            &[
+                (keylog::CLIENT_HANDSHAKE, c_hs.as_bytes()),
+                (keylog::SERVER_HANDSHAKE, s_hs.as_bytes()),
+            ],
+        );
         if let (Some(limit), Some(a)) = (early_limit, accepted.as_ref()) {
             // Epoch 1 receive keys, installed before epochs 2 and 3 (they only increase).
             let secret = dtls13_psk::early_traffic_secret(alg, a.psk.as_bytes(), ch)?;
+            keylog::emit(
+                self.cfg.key_log.as_ref(),
+                &view.random,
+                &[(keylog::CLIENT_EARLY, secret.as_bytes())],
+            );
             self.conn.link.install_rx(1, suite, secret.as_bytes())?;
             self.conn.early_budget = Some((0, u64::from(limit)));
             self.early_accepted = true;
@@ -1556,7 +1578,17 @@ impl<S: Signer> Server<S> {
         push(&mut self.transcript, HT_FINISHED, verify)?;
         let th = self.transcript.current()?;
         let (c_ap, s_ap) = sched.application_secrets(&th)?;
-        self.conn.exporter_secret = Some(sched.exporter_secret(&th)?);
+        let exporter = sched.exporter_secret(&th)?;
+        keylog::emit(
+            self.cfg.key_log.as_ref(),
+            &view.random,
+            &[
+                (keylog::CLIENT_APPLICATION, c_ap.as_bytes()),
+                (keylog::SERVER_APPLICATION, s_ap.as_bytes()),
+                (keylog::EXPORTER, exporter.as_bytes()),
+            ],
+        );
+        self.conn.exporter_secret = Some(exporter);
 
         self.conn.link.install_tx(2, suite, s_hs.as_bytes())?;
         self.conn.link.install_rx(2, suite, c_hs.as_bytes())?;

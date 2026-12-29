@@ -15,7 +15,7 @@
 use tlskit_cli::args::{Flag, Parsed, Spec, help_text, parse};
 use tlskit_cli::inspect::{decode_input, extension_line, inspect_stream};
 use tlskit_cli::json::Json;
-use tlskit_cli::keylog::{self, Tls13Secrets};
+use tlskit_cli::keylog;
 use tlskit_cli::names::{alert_name, hex, scheme, suite, unhex};
 use tlskit_cli::session::Stored;
 use tlskit_cli::trust::{Pin, parse_pin};
@@ -129,45 +129,21 @@ fn json_encoder_escapes_strictly() {
 }
 
 #[test]
-fn keylog_lines_follow_the_nss_format() {
+fn keylog_lines_follow_the_sslkeylogfile_format() {
     let random = [0xabu8; 32];
     let s = [1u8; 32];
-    let t = [2u8; 32];
-    let lines = keylog::tls13_lines(
-        &random,
-        &Tls13Secrets {
-            client_handshake: Some(&s),
-            server_handshake: Some(&t),
-            client_application: None,
-            server_application: Some(&s),
-            exporter: Some(&t),
-        },
-    );
     let r = hex(&random);
+    let lines = [
+        keylog::line("CLIENT_HANDSHAKE_TRAFFIC_SECRET", &random, &s),
+        keylog::line("CLIENT_RANDOM", &random, &[7u8; 48]),
+    ];
     assert_eq!(
         lines,
         [
             format!("CLIENT_HANDSHAKE_TRAFFIC_SECRET {r} {}", hex(&s)),
-            format!("SERVER_HANDSHAKE_TRAFFIC_SECRET {r} {}", hex(&t)),
-            format!("SERVER_TRAFFIC_SECRET_0 {r} {}", hex(&s)),
-            format!("EXPORTER_SECRET {r} {}", hex(&t)),
-        ],
-        "unknown secrets are skipped, order is fixed"
+            format!("CLIENT_RANDOM {r} {}", "07".repeat(48)),
+        ]
     );
-    assert_eq!(
-        keylog::tls12_line(&random, &[7u8; 48]),
-        format!("CLIENT_RANDOM {r} {}", "07".repeat(48))
-    );
-    // The client random is read from the first flight, or refused.
-    let mut flight = vec![22, 3, 1, 0, 50, 1, 0, 0, 46, 3, 3];
-    flight.extend_from_slice(&[9u8; 32]);
-    assert_eq!(
-        keylog::client_random_of_first_flight(&flight),
-        Some([9u8; 32])
-    );
-    assert_eq!(keylog::client_random_of_first_flight(&flight[..42]), None);
-    flight[5] = 2;
-    assert_eq!(keylog::client_random_of_first_flight(&flight), None);
     // Appending creates the file and appends.
     let p = std::env::temp_dir().join(format!("tlskit-cli-keylog-unit-{}", std::process::id()));
     let _ = std::fs::remove_file(&p);

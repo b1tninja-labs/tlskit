@@ -11,7 +11,6 @@ use tlskit::resume::{
 };
 use tlskit::rsa::RsaVerifyPolicy;
 use tlskit::tls;
-use tlskit::tls13;
 use tlskit_io::clock::MonotonicClock;
 use tlskit_io::engine::StreamEngine;
 use tlskit_io::random;
@@ -24,7 +23,7 @@ use crate::common::{
 };
 use crate::detail::{self, Detail};
 use crate::json::Json;
-use crate::keylog::{self, Tls13Secrets};
+use crate::keylog::KeyLogFile;
 use crate::names;
 use crate::out::{Out, exit};
 use crate::reach::{Reach, address_json, reach_flags};
@@ -53,7 +52,7 @@ pub fn spec() -> Spec {
         Flag { name: "key", value: Some("PEM"), help: "private key of the client certificate (PKCS#8, PKCS#1 or SEC1 PEM, unencrypted); needs --cert" },
         Flag { name: "allow-missing-digest-null", value: None, help: "accept a TLS 1.2 RSA PKCS#1 v1.5 signature whose DigestInfo has no NULL hash parameters, as RFC 5246 section 4.7 asks (the default refuses it)" },
         Flag { name: "post-handshake-auth", value: None, help: "offer TLS 1.3 post-handshake authentication, so that the server may ask for the client certificate after the handshake" },
-        Flag { name: "keylog", value: Some("PATH"), help: "append the traffic secrets in NSS key-log format (a packet analyser reads it); the only place secrets are written" },
+        Flag { name: "keylog", value: Some("PATH"), help: "test traffic only: append the secrets in SSLKEYLOGFILE format (RFC 9850, a packet analyser reads it); the only place secrets are written" },
     ]);
     Spec {
         name: "connect",
@@ -79,25 +78,10 @@ pub trait View: StreamEngine {
     fn resumed(&self) -> bool;
     /// Whether an external PSK went beside the certificate (RFC 9973).
     fn external_psk(&self) -> bool;
-    /// The key-log lines for this connection.
-    fn key_log(&self, random: &[u8; 32]) -> Vec<String>;
     /// The scheme of the client's `CertificateVerify`, when a client certificate was sent.
     fn client_scheme(&self) -> Option<u16>;
     /// What the engine recorded of the server's messages, for the detail report ([`crate::detail`]).
     fn handshake_detail(&self) -> detail::Engine;
-}
-
-fn lines13(random: &[u8; 32], s: &tls13::Secrets) -> Vec<String> {
-    keylog::tls13_lines(
-        random,
-        &Tls13Secrets {
-            client_handshake: s.client_handshake_traffic_secret(),
-            server_handshake: s.server_handshake_traffic_secret(),
-            client_application: s.client_application_traffic_secret(),
-            server_application: s.server_application_traffic_secret(),
-            exporter: s.exporter_secret(),
-        },
-    )
 }
 
 impl<A: Authenticator> View for tls::Client<A> {
@@ -128,15 +112,6 @@ impl<A: Authenticator> View for tls::Client<A> {
     fn handshake_detail(&self) -> detail::Engine {
         detail::Engine::of(self)
     }
-    fn key_log(&self, random: &[u8; 32]) -> Vec<String> {
-        if let Some(s) = self.tls13_secrets() {
-            lines13(random, s)
-        } else if let Some(m) = self.tls12_main_secret() {
-            vec![keylog::tls12_line(random, m)]
-        } else {
-            Vec::new()
-        }
-    }
 }
 
 /// Everything one run carries around.
@@ -144,13 +119,12 @@ struct Ctx<'a> {
     out: &'a Out,
     rec: SharedRecord,
     trust: Trust,
-    keylog: Option<String>,
+    keylog: Option<KeyLogFile>,
     payload: Vec<u8>,
     wait: bool,
     idle: Duration,
     timeout: Duration,
     clock: MonotonicClock,
-    client_random: Option<[u8; 32]>,
     extra: Vec<(&'static str, Json)>,
     wants_tickets: bool,
     /// `--ocsp`: a `status_request` was sent.
@@ -260,7 +234,9 @@ fn run_inner(args: &Args, out: &Out, extra: &mut Vec<(&'static str, Json)>) -> R
         ],
     )
     .map_err(Failure::usage)?;
-    let settings = ClientSettings::from_args(args, &host).map_err(Failure::usage)?;
+    let mut settings = ClientSettings::from_args(args, &host).map_err(Failure::usage)?;
+    let keylog = args.value("keylog").map(KeyLogFile::new);
+    settings.key_log = keylog.as_ref().map(KeyLogFile::hook);
     let trust = trust_mode(args)?;
     let timeout = Duration::from_secs(timeout_secs(args).map_err(Failure::usage)?);
     let idle = Duration::from_millis(
@@ -359,13 +335,12 @@ fn run_inner(args: &Args, out: &Out, extra: &mut Vec<(&'static str, Json)>) -> R
         out,
         rec,
         trust,
-        keylog: args.value("keylog").map(str::to_owned),
+        keylog,
         payload,
         wait: !args.flag("no-wait") && !show_only,
         idle,
         timeout,
         clock,
-        client_random: None,
         extra: Vec::new(),
         wants_tickets: args.value("session-file").is_some(),
         ocsp_asked: args.flag("ocsp"),
@@ -449,7 +424,6 @@ fn drive<E: View>(
     ctx: &mut Ctx<'_>,
 ) -> (Result<(), Failure>, Option<E>) {
     let flight = engine.take_output();
-    ctx.client_random = keylog::client_random_of_first_flight(&flight);
     if let Err(e) = stream.write_all(&flight).and_then(|()| stream.flush()) {
         return (
             Err(Failure::io(format!("sending the ClientHello: {e}"))),
@@ -468,11 +442,16 @@ fn session_phase<E: View>(d: &mut TcpDriver<E>, ctx: &mut Ctx<'_>) -> Result<(),
     let t = Instant::now();
     if let Err(e) = d.handshake(ctx.timeout) {
         print_chain_after_failure(ctx);
+        if let Some(log) = &ctx.keylog {
+            log.report(ctx.out, true);
+        }
         return Err(classify(&e, &ctx.rec.borrow(), true));
     }
     let hs_ms = ms(t.elapsed());
     report(ctx, d.engine(), hs_ms);
-    write_keylog(ctx, d.engine());
+    if let Some(log) = &ctx.keylog {
+        log.report(ctx.out, false);
+    }
     // A ticket field of --show needs the tickets a TLS 1.3 server sends after its Finished: give them a moment.
     let ticket_wait = (ctx.show.wants_ticket_field()
         && d.engine().version() == Some(ProtocolVersion::Tls13))
@@ -776,31 +755,6 @@ fn report<E: View>(ctx: &mut Ctx<'_>, e: &E, hs_ms: f64) {
     ctx.extra.push(("certificates", chain_json(&rec.chain)));
 }
 
-fn write_keylog<E: View>(ctx: &Ctx<'_>, e: &E) {
-    let Some(path) = &ctx.keylog else { return };
-    let Some(random) = ctx.client_random else {
-        ctx.out
-            .warn("--keylog: the ClientHello random could not be read; nothing written");
-        return;
-    };
-    let lines = e.key_log(&random);
-    match keylog::append(Path::new(path), &lines) {
-        Ok(()) => {
-            ctx.out.info(&format!(
-                "  keylog       {} line(s) appended to {path}",
-                lines.len()
-            ));
-            ctx.out.event(&Json::obj(vec![
-                ("event", Json::str("keylog")),
-                ("lines", Json::UInt(lines.len() as u64)),
-            ]));
-        }
-        Err(err) => ctx
-            .out
-            .warn(&format!("--keylog: cannot write {path}: {err}")),
-    }
-}
-
 fn exchange<E: View>(d: &mut TcpDriver<E>, ctx: &mut Ctx<'_>) -> Result<(), Failure> {
     let fail = |e: &tlskit_io::DriveError, ctx: &Ctx<'_>| classify(e, &ctx.rec.borrow(), false);
     let mut received = 0u64;
@@ -974,9 +928,6 @@ impl<E: View> View for Biased<E> {
     }
     fn handshake_detail(&self) -> detail::Engine {
         self.0.handshake_detail()
-    }
-    fn key_log(&self, random: &[u8; 32]) -> Vec<String> {
-        self.0.key_log(random)
     }
 }
 

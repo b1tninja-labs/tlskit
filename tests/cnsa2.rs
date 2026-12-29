@@ -4,8 +4,10 @@
 #![allow(clippy::pedantic, clippy::too_many_lines)]
 
 mod common;
+mod keylog_support;
 mod mldsa_support;
 
+use keylog_support::Recorder;
 use std::sync::{Arc, Mutex};
 
 use mldsa_support::*;
@@ -1188,4 +1190,33 @@ fn a_configuration_that_lists_the_profile_first_prefers_it_and_still_reaches_oth
     assert!(client.is_established());
     assert_eq!(client.cipher_suite(), Some(0x1301));
     assert_eq!(client.named_group(), Some(0x001d));
+}
+
+/// The presets carry the opt-in key log hook like any other configuration (D40).
+#[test]
+fn the_presets_carry_the_key_log_hook() {
+    let logs: [Recorder; 4] = Default::default();
+    let mut p = Config::cnsa2();
+    p.server_name = Some("example.test".to_owned());
+    p.key_log = Some(logs[0].hook());
+    let mut client =
+        Client::new(p.build().unwrap(), rng(1), Check::new(SET, SERVER_SEED).0).unwrap();
+    let mut server = preset_server().into_server(&mut *rng(2)).unwrap();
+    pump(&mut client, &mut server).ok();
+    assert_eq!(logs[0].take().len(), 5);
+
+    let mut c = DtlsClientConfig::cnsa2();
+    c.server_name = Some("example.test".to_owned());
+    c.key_log = Some(logs[1].hook());
+    let mut s = DtlsServerConfig::cnsa2(chain(1), b"192.0.2.1:4433".to_vec(), [7; 32]);
+    s.key_log = Some(logs[2].hook());
+    let mut client = DtlsClient::new_cnsa2(c, rng(31), Check::new(SET, SERVER_SEED).0, 0).unwrap();
+    let mut server = DtlsServer::new_cnsa2(s, rng(32), signer(SET, SERVER_SEED)).unwrap();
+    drive(&mut client, &mut server, 0);
+    assert!(client.is_established() && server.is_established());
+    let (mut mine, mut peer) = (logs[1].take(), logs[2].take());
+    assert_eq!(mine.len(), 5);
+    mine.sort();
+    peer.sort();
+    assert_eq!(mine, peer);
 }

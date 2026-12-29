@@ -170,6 +170,7 @@ Exit codes: 0 ok, 1 handshake or peer failure, 2 usage, 3 trust failure, 4 I/O o
 | DTLS 1.2 | `dtls` (client), `dtls_server` (test peer), `dtls_assoc` (association table), `dtls_frag`, `dtls_cookie`, `dtls_timer` |
 | DTLS 1.3 | `dtls13` (record layer), `dtls13_client` and `dtls13_server` (handshake engines: cookie exchange, flights, ACK and retransmission, `KeyUpdate`), `dtls13_psk` (PSKs, resumption, 0-RTT), `dtls13_assoc` (association table, peer address update), `dtls_dual` (dual-stack client and server) |
 | DTLS-SRTP | `srtp` (`use_srtp` negotiation and SRTP keys, opt-in; no SRTP packet protection) |
+| Debugging | `keylog` (opt-in key log hook for captures of test traffic, RFC 9850; off by default) |
 | Policy and extras | `auth`, `resume`, `exporter`, `cnsa2` (CNSA 2.0 presets) |
 
 ## Develop
