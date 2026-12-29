@@ -22,8 +22,8 @@ use alloc::vec::Vec;
 
 use crate::error::{Error, Result};
 use crate::record::{
-    ContentType, DTLS_HEADER_LEN, DTLS12_VERSION, Entropy, MAX_PLAINTEXT_LEN, RecordVersionPolicy,
-    TLS12_MAX_CIPHERTEXT_LEN, dtls_version_accepted,
+    ContentType, DTLS_HEADER_LEN, DTLS12_VERSION, Entropy, MAX_PLAINTEXT_LEN,
+    RECORD_SIZE_LIMIT_MIN, RecordVersionPolicy, TLS12_MAX_CIPHERTEXT_LEN, dtls_version_accepted,
 };
 use crate::record_tls12::{Aad, TLS12_CID, Tls12Cipher, Tls12WriteKeys, entropy_ref};
 
@@ -248,6 +248,8 @@ pub struct DtlsSender {
     cid: Option<Vec<u8>>,
     /// Zero octets appended to each `tls12_cid` record's inner plaintext (RFC 9146 section 4, `zeros`).
     cid_padding: usize,
+    /// `record_size_limit` (RFC 8449 section 4) for protected records, once negotiated: the peer's.
+    record_limit: Option<usize>,
 }
 
 impl core::fmt::Debug for DtlsSender {
@@ -270,6 +272,7 @@ impl DtlsSender {
     #[must_use]
     pub fn new() -> Self {
         Self {
+            record_limit: None,
             epochs: vec![TxEpoch {
                 epoch: 0,
                 cipher: None,
@@ -434,6 +437,20 @@ impl DtlsSender {
             }))
     }
 
+    /// Holds every protected record to the peer's `record_size_limit` (RFC 8449 section 4), independently of the
+    /// path MTU (paragraph 13). With a connection ID the content type and padding count, as they are encrypted.
+    ///
+    /// # Errors
+    ///
+    /// `Error::Invalid` for a limit below 64.
+    pub fn set_record_size_limit(&mut self, limit: u16) -> Result<()> {
+        if limit < RECORD_SIZE_LIMIT_MIN {
+            return Err(Error::Invalid("record size limit"));
+        }
+        self.record_limit = Some(usize::from(limit).min(MAX_PLAINTEXT_LEN));
+        Ok(())
+    }
+
     /// The largest plaintext one record in `epoch` can carry within the path MTU and 2^14. The handshake engine
     /// sizes its handshake message fragments with it.
     ///
@@ -455,6 +472,10 @@ impl DtlsSender {
                 c.protection()
                     .max_plaintext_for_fragment(room)
                     .and_then(|p| p.checked_sub(self.inner_extra()))
+                    .map(|p| match self.record_limit {
+                        Some(n) => p.min(n.saturating_sub(self.inner_extra())),
+                        None => p,
+                    })
             }
         };
         match p {
@@ -486,6 +507,13 @@ impl DtlsSender {
         }
         if data.len() > MAX_PLAINTEXT_LEN {
             return Err(Error::TooLong("record plaintext exceeds 2^14"));
+        }
+        if epoch != 0
+            && self
+                .record_limit
+                .is_some_and(|n| data.len() + self.inner_extra() > n)
+        {
+            return Err(Error::TooLong("record exceeds the record size limit"));
         }
         let total = self.record_len(epoch, data.len())?;
         let header_len = if epoch == 0 {
@@ -676,6 +704,8 @@ pub struct DtlsReceiver {
     newest: Option<(u16, u64)>,
     /// The last datagram carried a protected record that authenticated and was newer than every one before it.
     newest_in_last: bool,
+    /// `record_size_limit` (RFC 8449 section 4) for protected records, once negotiated: this endpoint's own.
+    record_limit: Option<usize>,
 }
 
 impl core::fmt::Debug for DtlsReceiver {
@@ -697,6 +727,7 @@ impl DtlsReceiver {
     #[must_use]
     pub fn new() -> Self {
         Self {
+            record_limit: None,
             epochs: vec![RxEpoch {
                 epoch: 0,
                 cipher: None,
@@ -710,6 +741,20 @@ impl DtlsReceiver {
             newest: None,
             newest_in_last: false,
         }
+    }
+
+    /// Enforces the `record_size_limit` this endpoint advertised, once it is negotiated (RFC 8449 section 4
+    /// paragraph 8): a protected record with a longer plaintext is discarded ([`DiscardReason::Overflow`]).
+    ///
+    /// # Errors
+    ///
+    /// `Error::Invalid` for a limit below 64.
+    pub fn set_record_size_limit(&mut self, limit: u16) -> Result<()> {
+        if limit < RECORD_SIZE_LIMIT_MIN {
+            return Err(Error::Invalid("record size limit"));
+        }
+        self.record_limit = Some(usize::from(limit).min(MAX_PLAINTEXT_LEN));
+        Ok(())
     }
 
     /// Expects the CID `cid` in every record of a protected epoch (RFC 9146 section 3 paragraphs 10 and 11): such a
@@ -787,6 +832,7 @@ impl DtlsReceiver {
             cid: None,
             newest: None,
             newest_in_last: false,
+            record_limit: None,
         })
     }
 
@@ -950,6 +996,11 @@ impl DtlsReceiver {
                 fragment,
             )
             .map_err(|_| DiscardReason::AuthenticationFailed)?;
+        // RFC 8449 section 4 paragraph 8: a DTLS receiver may discard an over-limit record. The whole
+        // DTLSInnerPlaintext is what was encrypted, so it counts.
+        if self.record_limit.is_some_and(|n| inner.len() > n) {
+            return Err(DiscardReason::Overflow);
+        }
         // The padding is zeros after the real type, so the real type is the last octet that is not zero (RFC 9146
         // section 4, which points at RFC 8446 section 5.4). Nothing but zeros has no type: invalid.
         let Some(at) = inner.iter().rposition(|b| *b != 0) else {
@@ -1021,6 +1072,9 @@ impl DtlsReceiver {
                     .map_err(|_| DiscardReason::AuthenticationFailed)?
             }
         };
+        if e.cipher.is_some() && self.record_limit.is_some_and(|n| data.len() > n) {
+            return Err(DiscardReason::Overflow);
+        }
         if data.is_empty() && h.content_type != ContentType::ApplicationData {
             return Err(DiscardReason::Malformed);
         }

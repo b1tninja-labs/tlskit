@@ -758,15 +758,13 @@ fn limit_extension(value: u16) -> Vec<u8> {
 }
 
 #[test]
-fn a_record_size_limit_the_receiver_does_not_enforce_cannot_be_offered() {
-    // RFC 8449 section 4: an endpoint must answer a record over the limit it advertised with record_overflow. The
-    // engine enforces the protocol maximum alone (2^14 + 1 in TLS 1.3), so that is the one value it lets a caller
-    // advertise through a raw extension.
-    for value in [64, 512, 0x4000, 0x4002, 0] {
+fn a_record_size_limit_in_range_is_offered_and_one_out_of_range_refused() {
+    // RFC 8449 section 4: 64 (paragraph 10) to 2^14 + 1, the maximum of TLS 1.3 (paragraph 6).
+    for value in [0, 63, 0x4002] {
         assert!(
             matches!(
                 Client::new(limit_config(value), client_inputs(), AcceptAll),
-                Err(Error::Unsupported(_))
+                Err(Error::Invalid(_))
             ),
             "{value}"
         );
@@ -779,11 +777,40 @@ fn a_record_size_limit_the_receiver_does_not_enforce_cannot_be_offered() {
     });
     assert!(matches!(
         Client::new(odd, client_inputs(), AcceptAll),
-        Err(Error::Unsupported(_))
+        Err(Error::Invalid(_))
     ));
-    let hello = client_with(limit_config(0x4001)).take_output();
-    let wanted = limit_extension(0x4001);
-    assert!(hello.windows(wanted.len()).any(|w| w == wanted.as_slice()));
+    for value in [64, 512, 0x4001] {
+        let hello = client_with(limit_config(value)).take_output();
+        let wanted = limit_extension(value);
+        assert!(hello.windows(wanted.len()).any(|w| w == wanted.as_slice()));
+    }
+}
+
+#[test]
+fn a_record_over_the_smaller_advertised_limit_is_record_overflow() {
+    // RFC 8449 section 4 paragraph 8: 512 octets of TLSInnerPlaintext are taken and 513 are not.
+    for (content, over) in [(511, false), (512, true)] {
+        let f = server_flight(limit_config(512), server_config(), Vec::new());
+        let wire = f.with_encrypted_extensions(&limit_extension(0x4001));
+        let mut c = f.client;
+        c.handle_input(&wire).unwrap();
+        assert_eq!(c.poll_event(), Some(Event::HandshakeComplete));
+        let _ = c.take_output();
+        let secret = c
+            .handshake()
+            .secrets()
+            .server_application_traffic_secret()
+            .unwrap()
+            .to_vec();
+        let mut inner = vec![7u8; content];
+        inner.push(23);
+        let r = c.handle_input(&seal_first_record(&secret, inner));
+        if over {
+            assert_eq!(r, Err(Error::Alert(Alert::RecordOverflow)));
+        } else {
+            assert_eq!(r, Ok(()));
+        }
+    }
 }
 
 #[test]
@@ -966,7 +993,7 @@ fn limit_advertised() -> (Client<AcceptAll>, Vec<u8>) {
 
 #[test]
 fn a_full_record_within_the_advertised_limit_is_read() {
-    // The control for the open test below: the hand-sealed record is a good one. 2^14 octets of content and the
+    // The control for the test below: the hand-sealed record is a good one. 2^14 octets of content and the
     // content type octet are 2^14 + 1 octets of TLSInnerPlaintext, the limit this client advertised.
     let (mut c, secret) = limit_advertised();
     let mut inner = vec![7u8; 1 << 14];
@@ -979,7 +1006,6 @@ fn a_full_record_within_the_advertised_limit_is_read() {
 }
 
 #[test]
-#[ignore = "not implemented: the TLS 1.3 receiver does not count padding against the advertised record_size_limit (src/record_tls13.rs, audit package W3-A)"]
 fn a_padded_record_over_the_advertised_record_size_limit_is_record_overflow() {
     // RFC 8449 section 4: the limit counts the whole TLSInnerPlaintext, padding included (paragraph 5), and a TLS
     // endpoint that receives a record over the limit it advertised answers with record_overflow (paragraph 8). Here:

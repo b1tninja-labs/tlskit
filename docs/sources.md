@@ -842,8 +842,8 @@ what was read and what was not; the facts the code rests on:
   length form), 10.1 (DER: the definite form in the fewest octets) and 10.2 (no constructed string encodings), and Rec. ITU-T
   X.680 (02/2021) clause 23.2 (OCTET STRING is universal 4): the one header `tlskit_pki::facts::octet_string_contents` reads.
 
-**Not read, and so not built:** RFC 6960 (an OCSP response is shown as octets and marked not decoded) and RFC 8449
-(`record_size_limit` is not offered). **Unverified:** no third-party peer was involved; the SCT lists and the stapled response
+**Not read, and so not built:** RFC 6960 (an OCSP response is shown as octets and marked not decoded).
+`record_size_limit` (RFC 8449) is built in the library since; the tool does not offer it. **Unverified:** no third-party peer was involved; the SCT lists and the stapled response
 of the tests are octets built in the tests from the structure definitions above.
 
 ## `tlskit diff` and the reader of a saved observation (branch `cli-diff`, 2026-12-25; `docs/notes/cli-diff.md`)
@@ -1210,3 +1210,12 @@ paragraphs 7 to 9, 13 and 14 (extended key usage; an application MAY require mor
 section 3.1 (the RSASSA-PSS parameters). Path validation, path building, anchor constraints and OCSP processing (RFC
 5280 section 6.1, RFC 4158, RFC 5937, RFC 6960) are `certpath`'s and are cited in its repository; they were not read
 again here. RFC 7633 was not read and nothing of it is implemented.
+
+## `record_size_limit` in all engines (branch `d35-record-size-limit`, 2026-12-29)
+
+Read through `primarysource` `rfc_read`: RFC 8449 (PROPOSED STANDARD, current, updates RFC 6066; errata none as of the
+tool's 2026-10-29 snapshot) section 4 (the `uint16`; 64 at least; the protocol maxima 2^14 and 2^14 + 1; TLS 1.3 counts
+the whole `TLSInnerPlaintext`; `record_overflow`, or for DTLS alert or discard; renegotiated on resumption; independent of
+the path MTU), section 4.1 (CBC padding) and section 5 (`max_fragment_length`). The matrix is
+`docs/compliance/rfc8449.tsv`. `record_size_limit` is extension type 28 (read earlier, IANA). **Unverified:** no
+third-party peer was involved.

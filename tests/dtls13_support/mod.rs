@@ -910,6 +910,8 @@ pub struct ClientOpts {
     pub psk: Option<(Vec<u8>, Vec<u8>)>,
     /// Offer `early_data` beside the PSK (no early data is sent).
     pub early_data: bool,
+    /// Further ClientHello extensions, encoded, before any `pre_shared_key`.
+    pub extensions: Vec<u8>,
 }
 
 impl Default for ClientOpts {
@@ -922,6 +924,7 @@ impl Default for ClientOpts {
             dtls_form_transcript: false,
             psk: None,
             early_data: false,
+            extensions: Vec::new(),
         }
     }
 }
@@ -1052,6 +1055,7 @@ impl ScriptedClient {
             e.extend_from_slice(&(c.len() as u16).to_be_bytes());
             e.extend_from_slice(c);
         }
+        e.extend_from_slice(&self.opts.extensions);
         if let Some((identity, _)) = &self.opts.psk {
             e.extend_from_slice(&[0, 45, 0, 2, 1, 1]);
             if self.opts.early_data {

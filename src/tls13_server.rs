@@ -89,6 +89,7 @@ use crate::record::{
     ContentType, Endpoint, HandshakeBuffer, MAX_PLAINTEXT_LEN, RecordVersionPolicy, TLS_HEADER_LEN,
     TLS13_MAX_CIPHERTEXT_LEN, Tls13Receiver, Tls13Sender, Tls13Suite, parse_tls_header,
 };
+use crate::record::{check_record_size_setting, parse_record_size_limit};
 use crate::resume::{KdfHash, PskKind, decode_offered_psks, verify_psk_binder_for};
 use crate::sha2::{Sha256, Sha384};
 use crate::tls13::{
@@ -186,16 +187,9 @@ pub enum ServerExtension {
     /// response to a request that was never made, so it is sent only when the client offered the same type (the
     /// exception is `supported_groups`, which a server may send unsolicited, 4.3.7). `early_data` is refused.
     ///
-    /// `record_size_limit` (type 28, RFC 8449) is not built, so it cannot be negotiated through this entry: the only
-    /// body accepted is the protocol maximum (`0x4001`, "supports all record sizes"), and it is sent only to a
-    /// client whose own limit is at least that. A client that announced a smaller limit gets no answer, which leaves
-    /// the extension unnegotiated and this server free of a limit it would not keep. With this entry configured a
-    /// ClientHello whose limit is below 64 is refused with `illegal_parameter` (RFC 8449 section 4 paragraph 10) and
-    /// one whose body is not two octets with `decode_error`; without it the extension is an unknown one and ignored.
-    ///
-    /// What `0x4001` announces is not enforced on the records read: the record layer bounds the ciphertext
-    /// (2^14 + 256) and the content after the padding is removed (2^14), not the whole `TLSInnerPlaintext`, so a
-    /// padded record of up to 2^14 + 240 octets of inner plaintext is accepted (`ROADMAP.md`).
+    /// `record_size_limit` (type 28, RFC 8449) is the exception: it is the same as
+    /// [`ServerConfig::record_size_limit`] (a `uint16` from 64 to 2^14 + 1; do not set both), and is sent only to a
+    /// client that offered it.
     Raw {
         /// The extension type.
         typ: u16,
@@ -567,6 +561,11 @@ pub struct ServerConfig {
     /// common is a fatal `unsupported_certificate`. Default `[X509]`; add [`CertificateType::RAW_PUBLIC_KEY`] to accept a
     /// bare key, judged by [`Authenticator::authenticate_client_raw_public_key`].
     pub client_certificate_types: Vec<CertificateType>,
+    /// Answer `record_size_limit` (RFC 8449) with this limit, the longest `TLSInnerPlaintext` this server takes in a
+    /// protected record, 64 to 2^14 + 1. Only a client that offers the extension gets an answer; its own limit then
+    /// bounds what this server sends, and its `max_fragment_length` is ignored. `None` (the default): the extension
+    /// is ignored.
+    pub record_size_limit: Option<u16>,
 }
 
 impl Default for ServerConfig {
@@ -594,6 +593,7 @@ impl Default for ServerConfig {
             max_skipped_early_data: 1 << 14,
             client_auth: None,
             client_certificate_types: alloc::vec![CertificateType::X509],
+            record_size_limit: None,
         }
     }
 }
@@ -1254,17 +1254,12 @@ pub struct ServerHandshake<S: Signer> {
     refused: bool,
     /// The handshake took up `tls_cert_with_extern_psk` (RFC 9973).
     cert_with_psk: bool,
+    /// `record_size_limit` (RFC 8449), once negotiated: this server's and the client's.
+    record_size_limits: Option<(u16, u16)>,
 }
 
 /// How many post-handshake CertificateRequests may be unanswered at once.
 const MAX_OUTSTANDING_REQUESTS: usize = 8;
-
-/// The largest `RecordSizeLimit` of TLS 1.3 (RFC 8449 section 4 paragraph 6: 2^14 + 1 octets, the whole
-/// `TLSInnerPlaintext`), which is what an endpoint that "supports all record sizes" sends.
-const RECORD_SIZE_LIMIT_MAX: u16 = (1 << 14) + 1;
-
-/// The smallest `RecordSizeLimit` an endpoint may send (RFC 8449 section 4 paragraph 10).
-const RECORD_SIZE_LIMIT_MIN: u16 = 64;
 
 impl<S: Signer> fmt::Debug for ServerHandshake<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1341,12 +1336,19 @@ impl<S: Signer> ServerHandshake<S> {
     }
 
     fn build(
-        cfg: ServerConfig,
+        mut cfg: ServerConfig,
         mut inputs: ServerInputs,
         extra: ExtraSecrets,
         credentials: Vec<ServerCredential<S>>,
         selector: Option<Box<dyn CredentialSelector + Send>>,
     ) -> Result<Self> {
+        check_record_size_setting(cfg.record_size_limit)?;
+        if let Some(limit) = cfg.record_size_limit {
+            cfg.extensions.push(ServerExtension::Raw {
+                typ: ext::RECORD_SIZE_LIMIT,
+                data: limit.to_be_bytes().to_vec(),
+            });
+        }
         Self::validate(&cfg, &inputs, &extra)?;
         if credentials.is_empty() {
             return Err(Error::Invalid("no credential"));
@@ -1375,6 +1377,7 @@ impl<S: Signer> ServerHandshake<S> {
         }
         ephemerals.extend(extra.into_ephemerals(true)?);
         Ok(Self {
+            record_size_limits: None,
             random: inputs.random,
             cfg,
             credentials,
@@ -2354,18 +2357,12 @@ impl<S: Signer> ServerHandshake<S> {
                             "extension not allowed in EncryptedExtensions",
                         ));
                     }
-                    // RFC 8449 is not built: no limit a client announces is applied to the records this server
-                    // writes (section 4 paragraph 4) and none this server announces is enforced on the ones it
-                    // reads (paragraph 8). The one value that binds the records written to nothing they do not
-                    // already keep is the protocol's own maximum (paragraph 6), and it is what the RFC 8448 traces
-                    // carry. The read side does not enforce even that for a padded record (the opener bounds the
-                    // content, not the whole TLSInnerPlaintext): an open row of `ROADMAP.md`.
-                    if *typ == ext::RECORD_SIZE_LIMIT
-                        && *data != RECORD_SIZE_LIMIT_MAX.to_be_bytes()
-                    {
-                        return Err(Error::Invalid(
-                            "record_size_limit is not built: only the protocol maximum may be sent",
-                        ));
+                    if *typ == ext::RECORD_SIZE_LIMIT {
+                        let limit = <[u8; 2]>::try_from(data.as_slice()).map(u16::from_be_bytes);
+                        let Ok(limit) = limit else {
+                            return Err(Error::Invalid("record_size_limit is a uint16"));
+                        };
+                        check_record_size_setting(Some(limit))?;
                     }
                     *typ
                 }
@@ -2750,26 +2747,38 @@ impl<S: Signer> ServerHandshake<S> {
         Ok(())
     }
 
-    /// RFC 8449 section 4 paragraph 10, for a server configured to answer `record_size_limit`: a limit below 64 is
-    /// `illegal_parameter`, and a body that is not a `uint16` (paragraph 2) is `decode_error`. A server without the
-    /// entry does not speak the extension and ignores it like any unknown one.
-    fn check_record_size_limit(&self, h: &Hello) -> Result<()> {
-        let configured = self.cfg.extensions.iter().any(
-            |e| matches!(e, ServerExtension::Raw { typ, .. } if *typ == ext::RECORD_SIZE_LIMIT),
-        );
-        if !configured {
-            return Ok(());
-        }
-        match h.ext(ext::RECORD_SIZE_LIMIT) {
-            None => Ok(()),
-            Some(d) => match <[u8; 2]>::try_from(d) {
-                Err(_) => Err(alert(Alert::DecodeError)),
-                Ok(v) if u16::from_be_bytes(v) < RECORD_SIZE_LIMIT_MIN => {
-                    Err(alert(Alert::IllegalParameter))
-                }
-                Ok(_) => Ok(()),
-            },
-        }
+    /// RFC 8449 section 4, for a server configured to answer `record_size_limit`: a limit below 64 is
+    /// `illegal_parameter`, and a body that is not a `uint16` (paragraph 2) is `decode_error`. A client limit over the
+    /// protocol maximum is not refused (paragraph 6), it is what this version allows. A server without the setting
+    /// does not speak the extension and ignores it like any unknown one.
+    fn check_record_size_limit(&mut self, h: &Hello) -> Result<()> {
+        let own = self.cfg.extensions.iter().find_map(|e| match e {
+            ServerExtension::Raw {
+                typ: ext::RECORD_SIZE_LIMIT,
+                data,
+            } => <[u8; 2]>::try_from(data.as_slice())
+                .ok()
+                .map(u16::from_be_bytes),
+            _ => None,
+        });
+        self.record_size_limits = match (own, h.ext(ext::RECORD_SIZE_LIMIT)) {
+            (Some(own), Some(d)) => Some((own, parse_record_size_limit(d)?.min((1 << 14) + 1))),
+            _ => None,
+        };
+        Ok(())
+    }
+
+    /// The client's `record_size_limit`, once negotiated: the longest `TLSInnerPlaintext` of a protected record
+    /// written to it. [`Server`] applies it; a caller with its own record layer must.
+    #[must_use]
+    pub fn peer_record_size_limit(&self) -> Option<u16> {
+        self.record_size_limits.map(|(_, peer)| peer)
+    }
+
+    /// This server's `record_size_limit`, once negotiated: what the client's protected records are held to.
+    #[must_use]
+    pub fn record_size_limit(&self) -> Option<u16> {
+        self.record_size_limits.map(|(own, _)| own)
     }
 
     fn check_names_and_alpn(&mut self, h: &Hello) -> Result<()> {
@@ -3448,16 +3457,11 @@ impl<S: Signer> ServerHandshake<S> {
                     }
                 }
                 ServerExtension::Raw { typ, data } => {
-                    // `record_size_limit` (RFC 8449 section 4 paragraph 4): answering makes the client's limit
-                    // binding on every protected record written here, and nothing applies it. So the answer is
-                    // left out (the extension is then not negotiated, paragraph 9) unless the client's limit is one
-                    // no record of this protocol version can exceed.
-                    let binding = *typ == ext::RECORD_SIZE_LIMIT
-                        && !h.ext(*typ).is_some_and(|d| {
-                            <[u8; 2]>::try_from(d)
-                                .is_ok_and(|v| u16::from_be_bytes(v) >= RECORD_SIZE_LIMIT_MAX)
-                        });
-                    if !binding && (*typ == ext::SUPPORTED_GROUPS || h.ext(*typ).is_some()) {
+                    // RFC 8449 section 5: with `record_size_limit` negotiated, the client's `max_fragment_length` is
+                    // ignored.
+                    let replaced = *typ == crate::tls12_msg::extension_type::MAX_FRAGMENT_LENGTH
+                        && self.record_size_limits.is_some();
+                    if !replaced && (*typ == ext::SUPPORTED_GROUPS || h.ext(*typ).is_some()) {
                         list.u16(*typ);
                         list.vec16(|w| {
                             w.bytes(data);
@@ -4241,6 +4245,9 @@ impl<S: Signer> Server<S> {
     /// Carries out the engine's actions in order.
     fn pump(&mut self) -> Result<()> {
         while let Some(action) = self.hs.poll() {
+            if let Some(limit) = self.hs.peer_record_size_limit() {
+                self.tx.set_record_size_limit(limit)?;
+            }
             match action {
                 Action::SendHandshake { level, message } => {
                     if !self.write_closed {
@@ -4282,6 +4289,14 @@ impl<S: Signer> Server<S> {
                         self.rx.key_update()?;
                     } else {
                         self.rx.install(suite, keys.secret.as_bytes())?;
+                    }
+                    // The client cannot know this server's limit before the handshake keys (early data).
+                    if let Some(own) = self
+                        .hs
+                        .record_size_limit()
+                        .filter(|_| level != Level::Early)
+                    {
+                        self.rx.set_record_size_limit(own)?;
                     }
                     if level == Level::Handshake {
                         if self.skip.is_some() {

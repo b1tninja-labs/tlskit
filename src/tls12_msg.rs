@@ -49,6 +49,8 @@ pub mod extension_type {
     pub const SERVER_NAME: u16 = 0;
     /// `max_fragment_length` (RFC 6066 section 4; code point 1 in the IANA registry).
     pub const MAX_FRAGMENT_LENGTH: u16 = 1;
+    /// `record_size_limit` (RFC 8449 section 4; code point 28 in the IANA registry).
+    pub const RECORD_SIZE_LIMIT: u16 = 28;
     /// `status_request` (RFC 6066 section 8; code point 5 as the TLS 1.3 engine lists it).
     pub const STATUS_REQUEST: u16 = 5;
     /// `supported_groups`, the `elliptic_curves` of RFC 8422 section 5.1.

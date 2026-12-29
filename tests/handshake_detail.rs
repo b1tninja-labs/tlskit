@@ -553,8 +553,43 @@ fn a_legacy_handshake_reports_its_server_hello_extensions() {
 // ---- stubs of the rows that stay open (ROADMAP.md, M11) -----------------------------------------------------------
 
 #[test]
-#[ignore = "not implemented: record_size_limit (RFC 8449, not read yet): the client offers its limit, checks the server's answer and applies it to the records it sends, in TLS 1.3 EncryptedExtensions and the TLS 1.2 ServerHello; an accessor reports the negotiated limits"]
-fn a_record_size_limit_is_negotiated_applied_and_reported() {}
+fn a_record_size_limit_is_negotiated_applied_and_reported() {
+    // RFC 8449 section 4: offered by the client, answered in the TLS 1.3 EncryptedExtensions or the TLS 1.2
+    // ServerHello, applied to what is sent and reported on both ends.
+    for version in [ProtocolVersion::Tls12, ProtocolVersion::Tls13] {
+        let mut b = builder(version, version);
+        b.record_size_limit = Some(100);
+        let mut c = client(b.build().unwrap());
+        let mut s = if version == ProtocolVersion::Tls13 {
+            let mut cfg = config13();
+            cfg.record_size_limit = Some(200);
+            tls::Server::new(
+                Some(tls::ServerTls13::new(cfg, signer())),
+                None,
+                Box::new(Rng(0x55)),
+            )
+        } else {
+            let mut cfg = ServerConfig12::new(vec![credential12()]);
+            cfg.cipher_suites = vec![Suite12(0xc02b)];
+            cfg.record_size_limit = Some(200);
+            tls::Server::new(None, Some(cfg), Box::new(Rng(0x55)))
+        }
+        .unwrap();
+        pump!(c, s);
+        assert_eq!(c.peer_record_size_limit(), Some(200), "{version:?}");
+        assert_eq!(s.peer_record_size_limit(), Some(100), "{version:?}");
+        c.send_application_data(&[7; 1000]).unwrap();
+        let mut wire = c.take_output();
+        let mut records = 0;
+        while !wire.is_empty() {
+            let n = usize::from(u16::from_be_bytes([wire[3], wire[4]]));
+            assert!(n <= 200 + 24, "{version:?}: {n}");
+            wire.drain(..5 + n);
+            records += 1;
+        }
+        assert!(records >= 5, "{version:?}");
+    }
+}
 
 #[test]
 #[ignore = "not implemented: the TLS 1.0 and 1.1 engine reports the CertificateRequest it received (certificate types and CA names) through tls::Client::certificate_request_info"]

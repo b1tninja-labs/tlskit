@@ -110,6 +110,7 @@ use crate::record::{
     ContentType, DTLS12_VERSION, HandshakeBuffer as RecordHandshakeBuffer, MacAlg, Received,
     RecordVersionPolicy, Tls12Protection, Tls12Receiver, Tls12Sender, Tls12WriteKeys,
 };
+use crate::record::{check_record_size_setting, parse_record_size_limit};
 use crate::resume::TicketInfo;
 use crate::rsa::RsaPublicKey;
 use crate::sha2::{Sha256, Sha384};
@@ -236,6 +237,12 @@ pub struct Config {
     /// the value asked for ends the handshake with `illegal_parameter`. TLS only: a DTLS handshake refuses it. A
     /// resumed session keeps the length it was made with, whatever is set here. Default `None`.
     pub max_fragment_length: Option<MaxFragmentLength>,
+    /// Advertise `record_size_limit` (RFC 8449): the longest plaintext this client takes in a protected record, 64 to
+    /// 2^14 (2^14 + 1 is for a hello that also offers TLS 1.3; TLS 1.2 caps it at 2^14). A server that answers it is
+    /// held to it (`record_overflow`; a DTLS client discards the record) and its own limit bounds what is sent
+    /// ([`Handshake::peer_record_size_limit`]). It then replaces `max_fragment_length`, and a server answering both
+    /// is `illegal_parameter`. `None` (the default) offers nothing.
+    pub record_size_limit: Option<u16>,
 }
 
 impl Default for Config {
@@ -272,6 +279,7 @@ impl Default for Config {
             alpn: Vec::new(),
             request_certificate_status: false,
             max_fragment_length: None,
+            record_size_limit: None,
         }
     }
 }
@@ -381,6 +389,25 @@ fn fail<T>(alert: Alert, why: &'static str) -> Step<T> {
     })
 }
 
+/// The `record_size_limit` to put on the wire: at most the largest the offered versions have (RFC 8449 section 4
+/// paragraph 6).
+fn advertised_record_limit(configured: Option<u16>, tls13_capable: bool) -> Result<Option<u16>> {
+    check_record_size_setting(configured)?;
+    let max = (1 << 14) + u16::from(tls13_capable);
+    Ok(configured.map(|l| l.min(max)))
+}
+
+/// [`parse_record_size_limit`] with the alert it names.
+fn dec_record_limit(data: &[u8]) -> Step<u16> {
+    parse_record_size_limit(data).map_err(|error| Fail {
+        alert: match error {
+            Error::Alert(a) => a,
+            _ => Alert::DecodeError,
+        },
+        error,
+    })
+}
+
 fn dec<T>(r: Result<T>) -> Step<T> {
     r.map_err(|error| Fail {
         alert: Alert::DecodeError,
@@ -454,6 +481,9 @@ pub struct Handshake {
     /// The `max_fragment_length` the hello asked for, and the one in effect (negotiated, or the resumed session's).
     offered_fragment: Option<MaxFragmentLength>,
     fragment: Option<MaxFragmentLength>,
+    /// The `record_size_limit` advertised, and once the server answered, this side's and the server's.
+    offered_record_limit: Option<u16>,
+    record_limits: Option<(u16, u16)>,
     /// The OCSP response of the `CertificateStatus`, as sent, after the Authenticator accepted it.
     certificate_status: Option<Vec<u8>>,
     server_extensions: Vec<(u16, Vec<u8>)>,
@@ -684,6 +714,14 @@ impl Handshake {
         if let Some(length) = config.max_fragment_length {
             extra.push((extension_type::MAX_FRAGMENT_LENGTH, vec![length.code()]));
         }
+        if let Some(limit) =
+            advertised_record_limit(config.record_size_limit, config.tls13_capable)?
+        {
+            extra.push((
+                extension_type::RECORD_SIZE_LIMIT,
+                limit.to_be_bytes().to_vec(),
+            ));
+        }
         if config.request_certificate_status {
             extra.push((
                 extension_type::STATUS_REQUEST,
@@ -834,6 +872,8 @@ impl Handshake {
             offered_status: offered.status_request,
             offered_fragment: config.max_fragment_length,
             fragment: None,
+            offered_record_limit: config.record_size_limit,
+            record_limits: None,
             status_agreed: false,
             status_slot: false,
             certificate_status: None,
@@ -878,6 +918,19 @@ impl Handshake {
     #[must_use]
     pub const fn max_fragment_length(&self) -> Option<MaxFragmentLength> {
         self.fragment
+    }
+
+    /// The server's `record_size_limit` (RFC 8449 section 4), once it answered the one this client advertised: the
+    /// longest plaintext of a protected record sent to it. [`Client`] applies it.
+    #[must_use]
+    pub fn peer_record_size_limit(&self) -> Option<u16> {
+        self.record_limits.map(|(_, peer)| peer)
+    }
+
+    /// The limit this client advertised, once the server answered: what the server's protected records are held to.
+    #[must_use]
+    pub fn record_size_limit(&self) -> Option<u16> {
+        self.record_limits.map(|(own, _)| own)
     }
 
     /// Gives the engine the credentials it may answer a `CertificateRequest` with, in order of preference (see the
@@ -1608,6 +1661,7 @@ impl Handshake {
                     });
                 }
                 extension_type::MAX_FRAGMENT_LENGTH => self.on_fragment_length_answer(data)?,
+                extension_type::RECORD_SIZE_LIMIT => self.on_record_size_answer(data)?,
                 extension_type::CONNECTION_ID if self.offered_cid.is_some() => {
                     // RFC 9146 section 3 paragraph 6: the CID the server wants the client to send with, which may be
                     // empty; `ConnectionId` is `opaque cid<0..2^8-1>`.
@@ -1653,6 +1707,17 @@ impl Handshake {
                 }
             }
         }
+        // RFC 8449 section 5: an answer with both is a fatal error.
+        if self.record_limits.is_some()
+            && extensions
+                .iter()
+                .any(|(t, _)| *t == extension_type::MAX_FRAGMENT_LENGTH)
+        {
+            return fail(
+                Alert::IllegalParameter,
+                "max_fragment_length beside record_size_limit",
+            );
+        }
         Ok(ems)
     }
 
@@ -1664,6 +1729,20 @@ impl Handshake {
             error: Error::Invalid("use_srtp answer"),
         })?;
         self.srtp = Some(agreed);
+        Ok(())
+    }
+
+    /// The `ServerHello`'s `record_size_limit`: not unless asked, a `uint16` of at least 64 and at most 2^14, which
+    /// is what this protocol version has (RFC 8449 section 4 paragraphs 6 and 10).
+    fn on_record_size_answer(&mut self, data: &[u8]) -> Step<()> {
+        let Some(own) = self.offered_record_limit else {
+            return fail(Alert::UnsupportedExtension, "unsolicited record_size_limit");
+        };
+        let peer = dec_record_limit(data)?;
+        if usize::from(peer) > crate::record::MAX_PLAINTEXT_LEN {
+            return fail(Alert::IllegalParameter, "record_size_limit over 2^14");
+        }
+        self.record_limits = Some((own.min(1 << 14), peer));
         Ok(())
     }
 
@@ -2723,6 +2802,12 @@ impl<A: Authenticator> Client<A> {
                 if let Some(length) = self.hs.max_fragment_length() {
                     self.tx.set_max_fragment(length.octets())?;
                     self.rx.set_max_fragment(length.octets())?;
+                }
+                if let Some(limit) = self.hs.peer_record_size_limit() {
+                    self.tx.set_record_size_limit(limit)?;
+                }
+                if let Some(limit) = self.hs.record_size_limit() {
+                    self.rx.set_record_size_limit(limit)?;
                 }
             }
             self.apply(outs)?;

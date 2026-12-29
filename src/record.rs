@@ -53,6 +53,29 @@ pub use crate::record_tls12::{
 };
 pub use crate::record_tls13::{Tls13Receiver, Tls13Sender, Tls13Suite};
 
+/// The smallest `RecordSizeLimit` an endpoint may send or accept (RFC 8449 section 4 paragraph 10).
+pub(crate) const RECORD_SIZE_LIMIT_MIN: u16 = 64;
+
+/// Reads the `extension_data` of `record_size_limit` (RFC 8449 section 4): a `uint16`, `decode_error` otherwise, and
+/// `illegal_parameter` below 64.
+pub(crate) fn parse_record_size_limit(data: &[u8]) -> Result<u16> {
+    let limit = <[u8; 2]>::try_from(data)
+        .map(u16::from_be_bytes)
+        .map_err(|_| Error::Alert(Alert::DecodeError))?;
+    if limit < RECORD_SIZE_LIMIT_MIN {
+        return Err(Error::Alert(Alert::IllegalParameter));
+    }
+    Ok(limit)
+}
+
+/// Checks a configured `record_size_limit`: 64 to 2^14 + 1 (RFC 8449 section 4 paragraphs 6 and 10).
+pub(crate) fn check_record_size_setting(limit: Option<u16>) -> Result<()> {
+    if limit.is_some_and(|l| l < RECORD_SIZE_LIMIT_MIN || usize::from(l) > MAX_PLAINTEXT_LEN + 1) {
+        return Err(Error::Invalid("record_size_limit must be 64 to 2^14 + 1"));
+    }
+    Ok(())
+}
+
 /// The largest TLS or DTLS plaintext fragment, 2^14 octets (RFC 9846 section 5.1; RFC 5246 section 6.2.1).
 pub const MAX_PLAINTEXT_LEN: usize = 1 << 14;
 /// The largest TLS 1.2 ciphertext fragment, 2^14 + 2048 octets (RFC 5246 section 6.2.3).
