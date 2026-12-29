@@ -452,6 +452,7 @@ impl Handshake {
             &self.server_random,
         );
         self.master = super::Secret(master.to_vec());
+        self.log_main_secret();
         ct::zeroize(&mut master);
         self.suite = Some((suite, params));
         self.ems = ems;

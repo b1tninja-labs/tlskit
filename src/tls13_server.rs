@@ -85,6 +85,7 @@ use crate::auth::{
 };
 use crate::ct;
 use crate::error::{Alert, Error, Result};
+use crate::keylog::{self, KeyLog};
 use crate::record::{
     ContentType, Endpoint, HandshakeBuffer, MAX_PLAINTEXT_LEN, RecordVersionPolicy, TLS_HEADER_LEN,
     TLS13_MAX_CIPHERTEXT_LEN, Tls13Receiver, Tls13Sender, Tls13Suite, parse_tls_header,
@@ -558,6 +559,9 @@ pub struct ServerConfig {
     /// How many octets of records the client sent as early data are discarded by [`Server`] before the first record
     /// that decrypts (RFC 9846, 4.3.10). Beyond it the connection ends with `bad_record_mac`.
     pub max_skipped_early_data: usize,
+    /// The opt-in key log hook ([`crate::keylog`]): test traffic only. `None` (the default): no secret leaves the
+    /// engine this way.
+    pub key_log: Option<KeyLog>,
     /// Request a client certificate (RFC 9846, 4.4.2). `None` (the default): never. Needs an Authenticator, see
     /// [`ServerHandshake::with_client_authenticator`]; without one the handshake fails with `internal_error` when
     /// the request is due.
@@ -592,6 +596,7 @@ impl Default for ServerConfig {
             extensions: alloc::vec![ServerExtension::ServerName, ServerExtension::Alpn],
             retry_cookie: None,
             max_skipped_early_data: 1 << 14,
+            key_log: None,
             client_auth: None,
             client_certificate_types: alloc::vec![CertificateType::X509],
         }
@@ -3160,6 +3165,14 @@ impl<S: Signer> ServerHandshake<S> {
             let c_e = alg.derive(early.as_bytes(), b"c e traffic", &client_hello_hash)?;
             let e_exp = alg.derive(early.as_bytes(), b"e exp master", &client_hello_hash)?;
             let keys = Self::keys(alg, suite, &c_e)?;
+            keylog::emit(
+                self.cfg.key_log.as_ref(),
+                &h.random,
+                &[
+                    (keylog::CLIENT_EARLY, c_e.as_bytes()),
+                    (keylog::EARLY_EXPORTER, e_exp.as_bytes()),
+                ],
+            );
             self.secrets.client_early_traffic = Some(c_e);
             self.secrets.early_exporter = Some(e_exp);
             Some(keys)
@@ -3181,6 +3194,14 @@ impl<S: Signer> ServerHandshake<S> {
         let master = alg.extract(derived2.as_bytes(), zeros.as_bytes());
         let write = Self::keys(alg, suite, &s_hs)?;
         let read = Self::keys(alg, suite, &c_hs)?;
+        keylog::emit(
+            self.cfg.key_log.as_ref(),
+            &h.random,
+            &[
+                (keylog::CLIENT_HANDSHAKE, c_hs.as_bytes()),
+                (keylog::SERVER_HANDSHAKE, s_hs.as_bytes()),
+            ],
+        );
         self.secrets.early = Some(early);
         self.secrets.handshake = Some(handshake);
         self.secrets.master = Some(master.clone());
@@ -3249,7 +3270,7 @@ impl<S: Signer> ServerHandshake<S> {
         let fin = frame(ht::FINISHED, &verify)?;
         th.update(&fin);
         self.queue_handshake(fin);
-        self.finish_flight(th, alg, suite, &master)
+        self.finish_flight(th, alg, suite, &master, &h.random)
     }
 
     /// Certificate (4.5.1) and CertificateVerify (4.5.2), queued and added to the transcript.
@@ -3346,6 +3367,7 @@ impl<S: Signer> ServerHandshake<S> {
         alg: HashAlg,
         suite: CipherSuite,
         master: &Secret,
+        client_random: &[u8; 32],
     ) -> Result<()> {
         // Application secrets over ClientHello...server Finished (7.1).
         let hash = th.current();
@@ -3357,6 +3379,15 @@ impl<S: Signer> ServerHandshake<S> {
             level: Level::Application,
             keys: write_app,
         });
+        keylog::emit(
+            self.cfg.key_log.as_ref(),
+            client_random,
+            &[
+                (keylog::CLIENT_APPLICATION, c_ap.as_bytes()),
+                (keylog::SERVER_APPLICATION, s_ap.as_bytes()),
+                (keylog::EXPORTER, exporter.as_bytes()),
+            ],
+        );
         self.secrets.client_application_traffic = Some(c_ap);
         self.secrets.server_application_traffic = Some(s_ap);
         self.secrets.exporter = Some(exporter);

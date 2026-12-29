@@ -694,6 +694,7 @@ would be the way to add decryption; it is **not built**: the decryption extra `p
 without a crate cycle, but that is a new dependency edge awaiting the owner's decision (`docs/notes/packaging.md`).
 Decrypt a key first with a tool of your choice (for example `openssl pkcs8 -in enc.pem -out plain.pem`) and keep the result
 mode 0600. `--keylog PATH` and `--session-file PATH` write secrets to the file you name (0600 where the platform has modes).
+A key log lets whoever holds it read the connection: `--keylog` is for test traffic only (RFC 9850 section 1.1).
 
 ## CNSA 2.0 and ML-DSA
 
@@ -722,6 +723,9 @@ tlskit dtls connect lab:4444 --pin sha256:<hex> --send ping
 tlskit dtls connect lab:4444 --dtls-version 1.3 --pin sha256:<hex> --show version,suite,pin
 tlskit dtls connect lab:4444 --insecure --save-chain peer.pem
 ```
+
+`--keylog PATH` appends the secrets in the `SSLKEYLOGFILE` format (RFC 9850), for test traffic only: `CLIENT_RANDOM` in
+DTLS 1.2, the handshake, `_0` application and exporter labels in DTLS 1.3. The file is as for `connect --keylog`.
 
 `--dtls-version 1.2|1.3` offers that one version (default 1.2). It does not fall back: a server that speaks only the other
 version fails the handshake. `--suites`, `--groups` and `--sigalgs` are those of the version offered (`--groups` with

@@ -12,9 +12,11 @@
 
 mod cache_support;
 mod common;
+mod keylog_support;
 
 use common::sha256;
 use common::tls13_peer::{Alg, HmacFor, fake_chain, signing_key};
+use keylog_support::{Recorder, labels, secret};
 use tlskit::auth::{Authenticator, ServerAuth, SignatureScheme, Verdict};
 use tlskit::resume::{
     EarlyDataParams, ExternalPsk, KdfHash, MemoryPskStore, MemorySessionStore, NewSessionTicket,
@@ -2376,4 +2378,54 @@ fn the_recording_key_is_the_validated_binder_not_the_whole_hello() {
         "a repeat, whatever the unvalidated binder says"
     );
     assert_eq!(state.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn the_key_log_hook_gets_the_early_secrets_of_accepted_0rtt() {
+    let mut store = MemorySessionStore::new(4, Policy12::default());
+    first_connection(&mut store, Some(policy_recording()), None, None);
+    let t1 = T0 + 5_000;
+    let (c_log, s_log) = (Recorder::default(), Recorder::default());
+    let mut cc = client_cfg(Some(vec![1]), None);
+    cc.key_log = Some(c_log.hook());
+    let mut c = Client::new_with_psks(
+        cc,
+        inputs(0x44),
+        Auth::default(),
+        ResumeConfig::from_store(&mut store, NAME, t1),
+        PskConfig {
+            early_data: true,
+            ..PskConfig::default()
+        },
+    )
+    .unwrap();
+    let mut sc = server_cfg();
+    sc.key_log = Some(s_log.hook());
+    let mut s = Server::new(sc, server_inputs(), Sig)
+        .unwrap()
+        .with_resumption(resumption(t1, 1, None))
+        .unwrap()
+        .with_early_data(policy_recording())
+        .unwrap();
+    s.set_time(t1);
+    pump(&mut c, &mut s, t1).unwrap();
+    assert!(s.early_data_accepted());
+    let (mut mine, mut peer) = (c_log.take(), s_log.take());
+    assert_eq!(
+        labels(&mine)[..2],
+        ["CLIENT_EARLY_TRAFFIC_SECRET", "EARLY_EXPORTER_SECRET"]
+    );
+    let k = c.handshake().secrets();
+    assert_eq!(
+        Some(secret(&mine, "CLIENT_EARLY_TRAFFIC_SECRET")),
+        k.client_early_traffic_secret()
+    );
+    assert_eq!(
+        Some(secret(&mine, "EARLY_EXPORTER_SECRET")),
+        k.early_exporter_secret()
+    );
+    mine.sort();
+    peer.sort();
+    assert_eq!(mine.len(), 7);
+    assert_eq!(mine, peer);
 }

@@ -598,6 +598,7 @@ see a new `==` on a secret in an `engine` file.
 | `src/error.rs` | public | - | 0 |
 | `src/exporter.rs` | engine | - | 0 |
 | `src/hkdf.rs` | secret | 8 | 0 |
+| `src/keylog.rs` | engine | - | 0 |
 | `src/lib.rs` | plan | - | 0 |
 | `src/pin.rs` | public | - | 0 |
 | `src/prf.rs` | secret | 4 | 0 |

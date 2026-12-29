@@ -64,6 +64,7 @@ use crate::auth::{
 };
 use crate::ct;
 use crate::error::{Alert, Error, Result};
+use crate::keylog::{self, KeyLog};
 use crate::tls13_kem::{KemClient, KemGroup, KemServer};
 pub use crate::tls13_keys::Secret;
 use crate::tls13_keys::{
@@ -303,6 +304,9 @@ pub struct Config {
     pub compatibility_mode: bool,
     /// What to do with a CertificateRequest when no credential of [`Handshake::set_client_credentials`] fits it.
     pub certificate_request: CertificateRequestPolicy,
+    /// The opt-in key log hook ([`crate::keylog`]): test traffic only. `None` (the default): no secret leaves the
+    /// engine this way.
+    pub key_log: Option<KeyLog>,
 }
 
 impl Default for Config {
@@ -343,6 +347,7 @@ impl Default for Config {
             ],
             compatibility_mode: false,
             certificate_request: CertificateRequestPolicy::SendEmptyCertificate,
+            key_log: None,
         }
     }
 }
@@ -2026,6 +2031,17 @@ impl<A: Authenticator> Handshake<A> {
                 Some(Secret::from_slice(s.client_early_traffic_secret.as_bytes()));
             self.secrets.early_exporter =
                 Some(Secret::from_slice(s.early_exporter_secret.as_bytes()));
+            keylog::emit(
+                self.cfg.key_log.as_ref(),
+                &self.random,
+                &[
+                    (
+                        keylog::CLIENT_EARLY,
+                        s.client_early_traffic_secret.as_bytes(),
+                    ),
+                    (keylog::EARLY_EXPORTER, s.early_exporter_secret.as_bytes()),
+                ],
+            );
             self.early.status = EarlyDataStatus::Offered;
             self.early.params = self.resume.early_candidate().cloned();
             self.early.hash = self.resume.first_hash().map(crate::tls13_resume::alg_of);
@@ -2601,6 +2617,14 @@ impl<A: Authenticator> Handshake<A> {
         let master = alg.extract(derived2.as_bytes(), zeros.as_bytes());
         let read = Self::keys(alg, suite, &s_hs)?;
         let write = Self::keys(alg, suite, &c_hs)?;
+        keylog::emit(
+            self.cfg.key_log.as_ref(),
+            &self.random,
+            &[
+                (keylog::CLIENT_HANDSHAKE, c_hs.as_bytes()),
+                (keylog::SERVER_HANDSHAKE, s_hs.as_bytes()),
+            ],
+        );
         self.secrets.early = Some(early);
         self.secrets.handshake = Some(handshake);
         self.secrets.master = Some(master);
@@ -3223,6 +3247,7 @@ impl<A: Authenticator> Handshake<A> {
         }
     }
 
+    #[allow(clippy::too_many_lines)] // the client's whole final flight, in order
     fn on_finished(&mut self, raw: &[u8], body: &[u8]) -> Result<()> {
         let alg = self.alg.ok_or(Error::Invalid("no hash"))?;
         let suite = self.suite.ok_or(Error::Invalid("no suite"))?;
@@ -3314,6 +3339,15 @@ impl<A: Authenticator> Handshake<A> {
             level: Level::Application,
             keys: write_app,
         });
+        keylog::emit(
+            self.cfg.key_log.as_ref(),
+            &self.random,
+            &[
+                (keylog::CLIENT_APPLICATION, c_ap.as_bytes()),
+                (keylog::SERVER_APPLICATION, s_ap.as_bytes()),
+                (keylog::EXPORTER, exporter.as_bytes()),
+            ],
+        );
         self.secrets.client_application_traffic = Some(c_ap);
         self.secrets.server_application_traffic = Some(s_ap);
         self.secrets.exporter = Some(exporter);

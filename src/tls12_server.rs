@@ -70,6 +70,7 @@ use crate::dtls_frag;
 use crate::error::{Alert, Error, Result};
 use crate::exporter::Tls12Exporter;
 use crate::hash::{Digest, Hash};
+use crate::keylog::{self, KeyLog};
 use crate::record::{
     ContentType, DTLS12_VERSION, Endpoint, HandshakeBuffer as RecordHandshakeBuffer, Received,
     RecordVersionPolicy, Tls12Protection, Tls12Receiver, Tls12Sender, Tls12WriteKeys,
@@ -274,6 +275,9 @@ pub struct ServerConfig {
     /// see [`ServerHandshake::with_client_authenticator`]; without one the handshake fails with `internal_error`
     /// when the request is due.
     pub client_auth: Option<ClientAuthConfig>,
+    /// The opt-in key log hook ([`crate::keylog`]): test traffic only. `None` (the default): no secret leaves the
+    /// engine this way.
+    pub key_log: Option<KeyLog>,
 }
 
 impl ServerConfig {
@@ -302,6 +306,7 @@ impl ServerConfig {
             alpn: Vec::new(),
             unrecognized_name: UnrecognizedNamePolicy::default(),
             client_auth: None,
+            key_log: None,
         }
     }
 
@@ -672,6 +677,7 @@ pub struct ServerHandshake {
     /// A `ClientHello` after the handshake has been answered with `no_renegotiation`.
     renegotiation_refused: bool,
     master: Secret,
+    key_log: Option<KeyLog>,
     read_keys: Option<TrafficKeys>,
     write_keys: Option<TrafficKeys>,
     expected_client_finished: Vec<u8>,
@@ -809,6 +815,7 @@ impl ServerHandshake {
             secure_renegotiation: false,
             renegotiation_refused: false,
             master: Secret(Vec::new()),
+            key_log: config.key_log,
             read_keys: None,
             write_keys: None,
             expected_client_finished: Vec::new(),
@@ -1153,6 +1160,7 @@ impl ServerHandshake {
             &self.server_random,
         );
         self.master = Secret(found.master.to_vec());
+        self.log_main_secret();
         let verify = finished_verify_data(prf, &found.master, false, &self.transcript);
         let finished = dec(self.frame_message(handshake_type::FINISHED, &verify))?;
         self.transcript.extend_from_slice(&finished);
@@ -2169,6 +2177,14 @@ impl ServerHandshake {
         result
     }
 
+    fn log_main_secret(&self) {
+        keylog::emit(
+            self.key_log.as_ref(),
+            &self.client_random,
+            &[(keylog::TLS12_MAIN, &self.master.0)],
+        );
+    }
+
     fn finish_key_exchange(&mut self, body: &[u8], choice: &Choice, ems: bool) -> Step<()> {
         let pms = self.premaster(body, choice)?;
         let prf = choice.params.prf;
@@ -2183,6 +2199,7 @@ impl ServerHandshake {
         );
         drop(pms);
         self.master = Secret(master.to_vec());
+        self.log_main_secret();
         let (client_keys, server_keys) = derive_key_block(
             choice.suite,
             choice.params.bulk,

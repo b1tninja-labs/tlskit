@@ -1198,6 +1198,12 @@ paragraph 6 (a client's entry extensions correspond to those of the `Certificate
 and section 4.5.1.1 paragraph 3 (an empty `status_request` in a `CertificateRequest`). RFC 6962, RFC 9162 and RFC 9345
 were not read for this change: no SCT or delegated credential is parsed.
 
+## Key log (`keylog`, D40, 2026-12-29)
+
+Read through `primarysource` `rfc_info` and `rfc_read`: RFC 9850 sections 1, 1.1, 2, 2.1 and 2.2 (the `SSLKEYLOGFILE`
+format and its labels; Informational, 2026-07). Sections 2.3, 3 and 4 were not read. It replaces the citation of
+`draft-ietf-tls-keylogfile-02` for the command line's file. Wireshark's documentation was not read.
+
 ## Chain validation (`tlskit_pki::chain`, branch `d31-chain-authenticator`, 2026-12-29)
 
 Read through `primarysource` `rfc_read` and `rfc_search`: RFC 9525 sections 6.1.1 (paragraphs 1, 5 and 8: reference

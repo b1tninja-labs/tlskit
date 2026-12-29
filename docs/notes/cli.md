@@ -122,15 +122,14 @@ plus `version`, `suite`, `resumed`, `trust`, `certificates`, `bytes_sent`, `byte
 
 ### `--keylog PATH` (`src/keylog.rs`)
 
-Appends NSS key-log lines `LABEL <client_random hex> <secret hex>` (file mode 0600 where the platform has modes; an
-existing file with access for group or others is narrowed to 0600 first, and nothing is written when that is refused;
-on Windows the file has the access rules of its directory). Written right
-after the handshake (so the `_0` application secrets are the first generation). The only place the CLI writes a secret.
-TLS 1.3: `CLIENT_HANDSHAKE_TRAFFIC_SECRET`, `SERVER_HANDSHAKE_TRAFFIC_SECRET`, `CLIENT_TRAFFIC_SECRET_0`,
-`SERVER_TRAFFIC_SECRET_0`, `EXPORTER_SECRET`; TLS 1.2: `CLIENT_RANDOM` with the 48-octet main secret. The client random is
-read from the first flight the engine queued (the CLI writes that flight itself before handing the socket to the driver).
-The secrets come from the engines' redacting `Secrets` view and, for the facade, from two accessors added to the core
-(below). A key log that cannot be written is a warning.
+On `connect` and `dtls connect`. Appends `SSLKEYLOGFILE` lines `LABEL <client_random hex> <secret hex>` (RFC 9850; file
+mode 0600 where the platform has modes; an existing file with access for group or others is narrowed to 0600 first, and
+nothing is written when that is refused; on Windows the file has the access rules of its directory). The secrets come
+from the core's hook (`docs/notes/keylog.md`), one line as each is derived, so a handshake that fails leaves what it
+had; the count is reported after the handshake. The only place the CLI writes a secret. TLS 1.3 and DTLS 1.3:
+`CLIENT_HANDSHAKE_TRAFFIC_SECRET`, `SERVER_HANDSHAKE_TRAFFIC_SECRET`, `CLIENT_TRAFFIC_SECRET_0`,
+`SERVER_TRAFFIC_SECRET_0`, `EXPORTER_SECRET`; TLS 1.2 and DTLS 1.2: `CLIENT_RANDOM` with the 48-octet main secret. A TLS
+1.0 or 1.1 connection writes nothing. A key log that cannot be written is a warning. For test traffic only.
 
 ### `--session-file PATH` (`src/session.rs`)
 

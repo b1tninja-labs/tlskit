@@ -23,7 +23,9 @@
 
 mod common;
 mod dtls13_support;
+mod keylog_support;
 
+use keylog_support::{Recorder, labels};
 use std::sync::{Arc, Mutex};
 
 use dtls13_support::*;
@@ -2929,4 +2931,40 @@ fn a_zero_handshake_lifetime_is_refused() {
     let mut c = Server12Config::new(tls, ADDRESS.to_vec(), SECRET);
     c.timer.handshake_lifetime_ms = zero;
     assert!(Server12::new(c, tls12_random(1)).is_err());
+}
+
+#[test]
+fn the_key_log_hook_gets_the_early_traffic_secret_of_dtls_0rtt() {
+    let defence = store();
+    let (mut ts, _) = first_handshake(1200, lossless(), 80, Some(&defence));
+    let mut offer = PskOffer::default();
+    offer.ticket = Some(ts.remove(0));
+    offer.early_data = true;
+    let (c_log, s_log) = (Recorder::default(), Recorder::default());
+    let mut cc = client_cfg(1200);
+    cc.key_log = Some(c_log.hook());
+    let client = Client::new_with_psks(cc, random(80), Auth::default(), 100_000, offer).unwrap();
+    let mut psk = ServerPsk::default();
+    psk.resumption = Some(resumption(85));
+    psk.skip_cookie_for_psk = true;
+    psk.early_data = Some(early_policy(&store(), 1000));
+    let mut sc = server_cfg(1200);
+    sc.key_log = Some(s_log.hook());
+    let server = new_server(sc, 180).with_psks(psk);
+    let mut sim = dtls13_support::Sim::new(client, server, lossless(), 7);
+    sim.now = 100_000;
+    sim.client.send_early_data(b"early").unwrap();
+    sim.run(200_000);
+    assert!(
+        sim.server.early_data_accepted(),
+        "{:?} {:?}",
+        sim.cerr,
+        sim.serr
+    );
+    let (mut mine, mut peer) = (c_log.take(), s_log.take());
+    assert_eq!(labels(&mine)[0], "CLIENT_EARLY_TRAFFIC_SECRET");
+    mine.sort();
+    peer.sort();
+    assert_eq!(mine.len(), 6);
+    assert_eq!(mine, peer);
 }
