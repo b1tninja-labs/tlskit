@@ -1210,3 +1210,30 @@ paragraphs 7 to 9, 13 and 14 (extended key usage; an application MAY require mor
 section 3.1 (the RSASSA-PSS parameters). Path validation, path building, anchor constraints and OCSP processing (RFC
 5280 section 6.1, RFC 4158, RFC 5937, RFC 6960) are `certpath`'s and are cited in its repository; they were not read
 again here. RFC 7633 was not read and nothing of it is implemented.
+
+## System trust anchors (`tlskit-trust`, `ROADMAP.md` D37, 2026-12-29)
+
+Microsoft pages through `primarysource` (`msdocs`; the hash is the document's):
+
+| Ref | Used for | State |
+|---|---|---|
+| `msdocs:nf-wincrypt-certopenstore` (sha256:676c7b10a78f5635) | the system store provider, read-only and open-existing flags, the location flags, `CERT_STORE_ENUM_ARCHIVED_FLAG` | parameters read |
+| `msdocs:nf-wincrypt-certenumcertificatesinstore` (sha256:bc2c9efa07456090) | enumeration, its end and its errors | read |
+| `msdocs:nf-wincrypt-certgetenhancedkeyusage` (sha256:e51784b6ee2296e4) | extension and property together; no uses against all uses | read |
+| `msdocs:nf-wincrypt-certgetcertificatecontextproperty` (sha256:b63264c80710848c) | the property call | parameters partly read; the properties 84, 104, 122, 126, 127, 128 are not described in what was read |
+| `msdocs:nf-wincrypt-certgetcertificatechain` (sha256:aede4288ea3e8549) | the engines, the flags against network retrieval and root auto update | read |
+| `msdocs:ns-wincrypt-cert_trust_status` (sha256:72639c1cbf5ac995) | the error bits | read |
+| `msdocs:ns-wincrypt-cert_chain_para` (sha256:57ed1f7c3ba20adc) | the structure | read |
+| `msdocs:certificate-trust` (sha256:6da2b5b1fe84dc69) | trusted and untrusted certificate trust lists | read |
+| `msdocs:trusted-root-release-2020-02` (sha256:24e9eb4acecb4997), `msdocs:trusted-root-release-2025-08` (sha256:a1e1a51ebe7eddd0) | "NotBefore" (certificates issued after a date) and "Disable", by use | first part read |
+
+Read in `wincrypt.h` of the installed Windows SDK 10.0.26100.0, not through `primarysource` (its `sdkheaders` collection
+was not available): the numeric constants, `CERT_CONTEXT`, `CTL_USAGE`, `CERT_USAGE_MATCH`, `CERT_CHAIN_PARA`, the head
+of `CERT_CHAIN_CONTEXT`, `HCCE_LOCAL_MACHINE`. **Unverified:** that the values of properties 122 and 127 are a DER
+`SEQUENCE OF OBJECT IDENTIFIER` (the decision fails closed when they do not read as one).
+
+Apple, through `truststore` (Security-61901.120.67, commit 97c3a4296c1e): `SecTrust§SecTrustCopyAnchorCertificates`,
+`SecTrustSettings§SecTrustSettingsDomain` and `§SecTrustSettingsCopyTrustSettings`, `SecCertificate§SecCertificateCopyData`.
+**Unverified:** the value of `errSecItemNotFound` (-25300), the Core Foundation functions and `CFIndex`, and the meaning
+of an empty trust settings array as trust for everything.
+

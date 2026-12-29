@@ -22,6 +22,7 @@ pub fn fill_random(out: &mut [u8]) -> Result<(), RandomError> {
 mod sys {
     use core::ffi::c_void;
 
+    // SAFETY: the signature below is the one the vendor documents (module documentation).
     #[link(name = "bcrypt")]
     unsafe extern "system" {
         // NTSTATUS BCryptGenRandom(BCRYPT_ALG_HANDLE, PUCHAR, ULONG, ULONG); a status below zero is a failure.
@@ -57,6 +58,7 @@ mod sys {
     use core::ffi::{c_uint, c_void};
     use std::io::{ErrorKind, Read};
 
+    // SAFETY: the signature below is the one the vendor documents (module documentation).
     unsafe extern "C" {
         // ssize_t getrandom(void *buf, size_t buflen, unsigned int flags); libc since glibc 2.25, always in musl.
         fn getrandom(buf: *mut c_void, buflen: usize, flags: c_uint) -> isize;
@@ -105,6 +107,7 @@ mod sys {
 mod sys {
     use core::ffi::{c_int, c_void};
 
+    // SAFETY: the signature below is the one the vendor documents (module documentation).
     unsafe extern "C" {
         // int getentropy(void *buf, size_t buflen); buflen at most 256, 0 on success.
         fn getentropy(buf: *mut c_void, buflen: usize) -> c_int;

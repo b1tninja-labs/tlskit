@@ -1,6 +1,6 @@
 # Changelog
 
-The four crates of this repository (`tlskit`, `tlskit-io`, `tlskit-pki`, `tlskit-cli`) share one version number.
+The crates of this repository (`tlskit`, `tlskit-io`, `tlskit-pki`, `tlskit-cli` and, from 0.3.0, `tlskit-trust`) share one version number.
 
 **0.1.1 was published on 2026-12-19** (tag `v0.1.1`, built from the branch `release-0.1`; its changelog is on that branch).
 It is 0.1.0 plus security fixes only, no API change, each a backport of a fix that 0.2.0 has. 0.1.1 already carries: the
@@ -346,6 +346,11 @@ Behaviour of the command line (`tlskit-cli`), for scripts that read its argument
 
 ### Added
 
+* `tlskit-trust`, a new crate (`ROADMAP.md` M15, D37): the operating system's trust anchors as
+  `tlskit_pki::chain::TrustAnchors`, only when asked for: the Windows `Root` stores (read only; distrusted, restricted
+  and other-purpose roots left out and counted), the macOS system anchors (never compiled or run on macOS), and the Linux
+  and BSD bundle files, moved there from `tlskit-cli`, which now depends on it. The command line behaves as before:
+  `--system-roots` is still refused by `connect` and unavailable on Windows and macOS.
 * An absolute DTLS handshake lifetime, off by default (`dtls_timer::Config::handshake_lifetime_ms`, D36), for the DTLS
   1.2 and 1.3 clients and servers and the dual-stack ends, in the caller's `now_ms`. A client counts from its creation,
   a server from the first state it keeps. At the deadline the association ends with `Error::Invalid` and no alert.

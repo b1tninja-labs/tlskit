@@ -13,7 +13,8 @@ below still lists every name a user of this crate sees.
 | `tlskit` | `.` (root: `src/`, `tests/`) | the sans-I/O core described below | no (`no_std` + `alloc`) | forbidden |
 | `tlskit-io` | `tlskit-io/` | operating-system entropy (`os`), `clock`, blocking TCP and UDP drivers; depends on `tlskit` by path (`docs/notes/tlskit-io.md`) | yes | only in `src/os.rs` |
 | `tlskit-pki` | `tlskit-pki/` | the thin adapter over the first-party `pemkit` and `x509kit`: private keys into tlskit's key types, certificate keys and SHA-256 pins (the core's `spki` and `pin`, re-exported) and a display-only certificate summary; sibling path dependencies on `pemkit` and `x509kit` only (`berkit` is reached through them and is not named; `docs/notes/tlskit-pki.md`); not a validator | yes | forbidden |
-| `tlskit-cli` | `tlskit-cli/` | the `tlskit` command line (`connect`, `listen`, `dtls`, `probe`, `inspect`, `cert`, `expiry`, `diff`, `suites`, `groups`, `sigalgs`, `versions`) as a library plus the binary; depends on `tlskit`, `tlskit-io` and `tlskit-pki` by path (`docs/notes/cli.md`) | yes | forbidden |
+| `tlskit-trust` | `tlskit-trust/` | the operating system's trust anchors, loaded only when asked for: Windows stores, macOS Security framework, the Linux and BSD bundle files; depends on `tlskit-pki` by path (`docs/notes/platform.md`) | yes | only in `src/windows.rs` and `src/macos.rs` |
+| `tlskit-cli` | `tlskit-cli/` | the `tlskit` command line (`connect`, `listen`, `dtls`, `probe`, `inspect`, `cert`, `expiry`, `diff`, `suites`, `groups`, `sigalgs`, `versions`) as a library plus the binary; depends on `tlskit`, `tlskit-io`, `tlskit-pki` and `tlskit-trust` by path (`docs/notes/cli.md`) | yes | forbidden |
 
 Members keep their own `src/` and `tests/`; their tests are named in `ROADMAP.md` as `tlskit-io/tests/<module>::name`
 (`tests/roadmap_rows.rs`). The rest of this file describes the core.
@@ -23,7 +24,7 @@ Members keep their own `src/` and `tests/`; their tests are named in `ROADMAP.md
   examples of `README.md`.
 - Integration tests live in `tests/`, one file per module with the same name, and use only the public API. Unit tests
   sit beside the code in `#[cfg(test)]` modules.
-- Lints are configured in the manifest (`[workspace.lints]`, inherited by `[lints] workspace = true`; `tlskit-io` repeats
+- Lints are configured in the manifest (`[workspace.lints]`, inherited by `[lints] workspace = true`; `tlskit-io` and `tlskit-trust` repeat
   the table with `unsafe_code = "deny"`), not with `#![...]` attributes scattered in files.
 - `ROADMAP.md` is the obligation matrix, `docs/sources.md` the specification spine, `docs/notes/<module>.md` the
   per-module reading record.
@@ -182,7 +183,7 @@ kept in step with the directory:
 - `tls13-server.md`: the TLS 1.3 server role (`tls13_server`): sources read, decisions, mutation checks.
 - `loopback.md`: server-side resumption of the servers and the loopback rows: sources read, decisions, mutation table.
 - `tlskit-pki.md`: the member crate `tlskit-pki`, a thin adapter over `pemkit` and `x509kit`: key conversion, certificate keys and pins, the display-only summary; what moved out, decisions, requests for the pemkit and x509kit owners, mutation record.
-- `tlskit-io.md`: the member crate `tlskit-io`: operating-system entropy (`os`, the one `unsafe` module), the clock and the blocking TCP and UDP drivers; sources read, decisions, mutation checks.
+- `tlskit-io.md`: the member crate `tlskit-io`: operating-system entropy (`os`, an `unsafe` module), the clock and the blocking TCP and UDP drivers; sources read, decisions, mutation checks.
 - `workspace.md`: the Cargo workspace: members, shared lints, the dependency and `unsafe` guards in `tests/smoke.rs`, CI, packaging.
 - `wycheproof.md`: Project Wycheproof vectors against the primitives (`tests/wycheproof.rs`).
 

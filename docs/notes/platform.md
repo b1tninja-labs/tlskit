@@ -1,8 +1,31 @@
 # Platform capabilities: a design sketch
 
 2026-12-12, at the owner's request: optional use of what the operating system offers, on the same principle as
-`cryptokit`'s backends (`cryptokit` `docs/backends.md`). **Nothing here is built.** The obligations are `ROADMAP.md`
+`cryptokit`'s backends (`cryptokit` `docs/backends.md`). Only the system trust anchors are built (below). The obligations are `ROADMAP.md`
 M15; the open decisions are D24 to D26.
+
+## System trust anchors, as built (2026-12-29, D37: `tlskit-trust`)
+
+The rest of this file is the sketch it was built from. **Path validation:** D37 says it "stays in `certpath`" for system
+roots (D26). Read here as: the library hands the anchors to the caller as `tlskit_pki::chain::TrustAnchors`, which the
+caller may give to the `certpath`-based `ChainAuthenticator` it chooses; no command of `tlskit-cli` validates to the
+system's roots, `connect --system-roots` stays refused, and `tlskit roots --system-roots` still reads files only.
+
+**Windows.** `Root` of the location named, read only. Left out, and counted: certificates also in either `Disallowed`
+store; uses (`CertGetEnhancedKeyUsage`: extension and property together) without the purpose; the root program's
+properties 84, 104, 122, 126, 127 and 128 as `select::restricts` reads them; what `CertGetCertificateChain` reports
+against the root, run without network retrieval or automatic root update (this is where the disallowed certificate
+trust list applies); what `x509kit` does not read. "NotBefore" limited to other uses leaves server authentication alone;
+"NotBefore" for this purpose excludes, because an anchor cannot carry the date. The meaning and encoding of 122 and 127
+are **unverified** (Microsoft's release notes name "NotBefore" and "Disable" by use; the property pages do not describe
+them). Property 105 (`CERT_ROOT_PROGRAM_CHAIN_POLICIES_PROP_ID`) is not interpreted. On the development machine
+(Windows 11): 53 anchors for server authentication, 12 left out for purpose, 14 restricted, none unreadable.
+
+**macOS.** `SecTrustCopyAnchorCertificates`; a root with any trust setting in the user or administrator domain is left
+out (empty settings excepted), and an unexpected status fails the load. Administrator- or user-added roots are not
+loaded. Apple's own date-based distrust is not visible through these calls. **Never compiled for or run on macOS.**
+
+**Linux and the BSDs.** `tlskit_trust::files`, moved from `tlskit-cli` (`docs/notes/cli-trust-roots.md`).
 
 ## Principle
 

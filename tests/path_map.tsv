@@ -116,3 +116,9 @@ tlskit-io/src/tcp.rs	tlskit-io:audit,tlskit-io:drivers,tlskit-io:tcp,tlskit-io:t
 tlskit-io/src/udp.rs	tlskit-io:audit,tlskit-io:drivers,tlskit-io:udp
 tlskit-io/src/store.rs	tlskit-io:store,tlskit-io:tcp
 tlskit-io/*	-
+tlskit-trust/src/files.rs	tlskit-trust:platform
+tlskit-trust/src/lib.rs	-
+tlskit-trust/src/macos.rs	tlskit-trust:platform
+tlskit-trust/src/select.rs	tlskit-trust:platform
+tlskit-trust/src/windows.rs	tlskit-trust:platform
+tlskit-trust/*	-

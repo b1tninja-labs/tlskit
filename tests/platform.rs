@@ -1,25 +1,6 @@
 //! The platform capabilities of `ROADMAP.md` M15: ignored stubs, filled in as each row is built
 //! (`docs/notes/platform.md`).
-
-#[test]
-#[ignore = "not implemented: system anchors are loaded only when asked for (ROADMAP.md, M15)"]
-fn system_anchors_are_loaded_only_when_asked_for() {}
-
-#[test]
-#[ignore = "not implemented: a missing or empty system store is an error (ROADMAP.md, M15)"]
-fn a_missing_or_empty_system_store_is_an_error() {}
-
-#[test]
-#[ignore = "not implemented: windows anchors come from the named root store (ROADMAP.md, M15)"]
-fn windows_anchors_come_from_the_named_root_store() {}
-
-#[test]
-#[ignore = "not implemented: distrusted certificates are never anchors (ROADMAP.md, M15)"]
-fn distrusted_certificates_are_never_anchors() {}
-
-#[test]
-#[ignore = "not implemented: unix anchors say which bundle they came from (ROADMAP.md, M15)"]
-fn unix_anchors_say_which_bundle_they_came_from() {}
+//! The rows about loading system trust anchors are built: their tests are in `tlskit-trust/tests/platform.rs`.
 
 #[test]
 #[ignore = "not implemented: macos anchors apply the trust settings (ROADMAP.md, M15)"]

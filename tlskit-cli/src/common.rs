@@ -385,7 +385,7 @@ pub fn trust_mode(args: &Args) -> Result<Trust, Failure> {
             "--ca-file names a file; name a directory with --roots",
         ));
     }
-    let loaded = crate::roots::load(path).map_err(|e| e.failure())?;
+    let loaded = crate::roots::load(path).map_err(|e| crate::roots::failure(&e))?;
     let anchors = TrustAnchors::from_der(loaded.anchors.into_iter().map(|a| a.der))
         .map_err(|e| Failure::of_code(crate::out::exit::FAILURE, format!("`{path}`: {e}")))?;
     Ok(Trust::Chain { anchors, pins })
