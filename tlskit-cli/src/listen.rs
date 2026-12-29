@@ -413,7 +413,7 @@ fn build12(s: &Setup) -> Result<(Server12, SeenClient), String> {
         let now = crate::common::now_unix_ms();
         server = server.with_resumption(Resumption12 {
             cache: Some(s.cache.clone()),
-            ticket_key: Some(s.ticket_key.key()),
+            ticket_keys: Some(s.ticket_key.key().into()),
             now_ms: now,
             ..Resumption12::default()
         });

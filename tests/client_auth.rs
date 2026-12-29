@@ -21,6 +21,7 @@
     clippy::items_after_statements
 )]
 
+mod cache_support;
 mod common;
 #[path = "common/rfc8448_clientauth.rs"]
 mod rfc8448_clientauth;
@@ -3999,4 +4000,239 @@ fn tls13_post_handshake_entry_extensions_reach_the_server() {
         p.s.client_certificate_entry_extensions()[0],
         [(5, STAPLE.to_vec())]
     );
+}
+
+// ---- tickets, session ids and client authentication (D29) ----------------------------------------------------------------
+
+mod ticket_auth {
+    use super::*;
+    use tlskit::resume::{MemorySessionStore, Policy12};
+    use tlskit::tls12_server_resume::{Resumption12, SessionCache12};
+    use tlskit::tls13_server_resume::{Resumption13, TicketKey, TicketKeys};
+
+    const NOW: u64 = 1_000_000;
+    type Store = Arc<common::Locked<MemorySessionStore>>;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Ask {
+        Nothing,
+        Optional,
+        Required,
+    }
+
+    fn config(ask: Ask) -> Option<ClientAuthConfig> {
+        match ask {
+            Ask::Nothing => None,
+            Ask::Optional => optional(),
+            Ask::Required => required(),
+        }
+    }
+
+    /// Where the server keeps a session.
+    #[derive(Clone)]
+    enum Kind {
+        Ticket13,
+        Ticket12,
+        Id12(SessionCache12),
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct Seen {
+        resumed: bool,
+        authenticated: bool,
+        leaf: Option<[u8; 32]>,
+    }
+
+    const FULL: Seen = Seen {
+        resumed: false,
+        authenticated: false,
+        leaf: None,
+    };
+    const AUTHENTICATED: Seen = Seen {
+        resumed: false,
+        authenticated: true,
+        leaf: None,
+    };
+
+    fn resumed_as(leaf: Option<[u8; 32]>) -> Seen {
+        Seen {
+            resumed: true,
+            authenticated: false,
+            leaf,
+        }
+    }
+
+    fn leaf() -> Option<[u8; 32]> {
+        Some(sha256(&client_chain()[0]).try_into().unwrap())
+    }
+
+    /// One connection of a resuming client (with a certificate when `credential`) to a server that asks `ask`; every
+    /// server has the same ticket key.
+    fn connect(kind: &Kind, store: &Store, ask: Ask, credential: bool, seed: u64) -> Seen {
+        let keys = TicketKeys::new(TicketKey::new([0x33; 32]));
+        connect_with(&keys, kind, store, ask, credential, seed)
+    }
+
+    fn connect_with(
+        keys: &TicketKeys,
+        kind: &Kind,
+        store: &Store,
+        ask: Ask,
+        credential: bool,
+        seed: u64,
+    ) -> Seen {
+        let auth = Auth::new();
+        let mut b = match kind {
+            Kind::Ticket13 => v13(),
+            _ => v12(),
+        };
+        b.resumption = true;
+        b.session_store = Some(store.handle());
+        let mut c =
+            tlskit::tls::Client::new_at(b.build().unwrap(), rng(seed), auth.clone(), NOW).unwrap();
+        if credential {
+            c.set_client_credentials(vec![ec_credential()]);
+        }
+        match kind {
+            Kind::Ticket13 => {
+                let mut r = Resumption13::new(keys.clone(), rng12(seed + 1));
+                r.now_ms = NOW;
+                let mut s = server13(&auth, config(ask)).with_resumption(r).unwrap();
+                s.set_time(NOW);
+                let o = pump(&mut c, &mut s);
+                assert!(o.client.is_none() && o.server.is_none(), "{o:?}");
+                assert!(s.is_connected());
+                let h = s.handshake();
+                Seen {
+                    resumed: h.is_resumed(),
+                    authenticated: h.client_authenticated(),
+                    leaf: h.resumed_client_certificate_sha256(),
+                }
+            }
+            _ => {
+                let mut r = Resumption12 {
+                    now_ms: NOW,
+                    ..Resumption12::default()
+                };
+                match kind {
+                    Kind::Id12(cache) => r.cache = Some(cache.clone()),
+                    _ => r.ticket_keys = Some(keys.clone()),
+                }
+                let mut cfg = tlskit::tls12_server::ServerConfig::new(vec![
+                    tlskit::tls12_server::Credential::ecdhe(
+                        tls13_peer::fake_chain(),
+                        Box::new(EcdsaSigner::p256(server_key())),
+                    ),
+                ]);
+                cfg.client_auth = config(ask);
+                // Its own randomness: two servers must not assign one session id.
+                let mut s = tlskit::tls12_server::Server::new(cfg, rng12(seed + 1))
+                    .unwrap()
+                    .with_client_authenticator(Box::new(auth.clone()))
+                    .with_resumption(r);
+                s.set_time(NOW);
+                let o = pump(&mut c, &mut s);
+                assert!(o.client.is_none() && o.server.is_none(), "{o:?}");
+                assert!(s.is_established());
+                let h = s.handshake();
+                Seen {
+                    resumed: h.resumed(),
+                    authenticated: h.client_authenticated(),
+                    leaf: h.resumed_client_certificate_sha256(),
+                }
+            }
+        }
+    }
+
+    fn store() -> Store {
+        common::Locked::new(MemorySessionStore::new(8, Policy12::default()))
+    }
+
+    fn kinds() -> [Kind; 3] {
+        [
+            Kind::Ticket13,
+            Kind::Ticket12,
+            Kind::Id12(cache_support::cache12(8)),
+        ]
+    }
+
+    #[test]
+    fn a_session_carries_the_hash_of_the_client_leaf_through_resumption() {
+        for (n, kind) in kinds().iter().enumerate() {
+            for ask in [Ask::Required, Ask::Optional] {
+                let store = store();
+                let seed = 1000 * n as u64 + 100 * ask as u64;
+                assert_eq!(connect(kind, &store, ask, true, seed + 1), AUTHENTICATED);
+                // The second resumption uses what the first left: for TLS 1.3, a ticket issued on a resumed connection.
+                for i in 2..4 {
+                    let seen = connect(kind, &store, ask, true, seed + 10 * i);
+                    assert_eq!(seen, resumed_as(leaf()), "kind {n} {ask:?} {i}");
+                }
+            }
+            // An optional request the client declined leaves no hash.
+            let store = store();
+            assert_eq!(connect(kind, &store, Ask::Optional, false, 7001), FULL);
+            assert_eq!(
+                connect(kind, &store, Ask::Optional, false, 7011),
+                resumed_as(None),
+                "kind {n}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_session_made_under_another_client_auth_mode_is_a_full_handshake() {
+        use Ask::{Nothing, Optional, Required};
+        for (n, kind) in kinds().iter().enumerate() {
+            for (made, credential, offered, expected) in [
+                (Nothing, false, Required, AUTHENTICATED),
+                (Optional, false, Required, AUTHENTICATED),
+                (Optional, true, Required, AUTHENTICATED),
+                (Required, true, Optional, AUTHENTICATED),
+                (Required, true, Nothing, FULL),
+                (Nothing, false, Optional, AUTHENTICATED),
+            ] {
+                let store = store();
+                let seed = 1000 * n as u64 + 100 * made as u64 + 10 * offered as u64;
+                connect(kind, &store, made, credential, seed + 1);
+                let seen = connect(kind, &store, offered, true, seed + 5);
+                assert_eq!(seen, expected, "kind {n}: {made:?} to {offered:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_ticket_outlives_one_key_rotation_and_not_two() {
+        for (n, kind) in [Kind::Ticket13, Kind::Ticket12].iter().enumerate() {
+            for (rotations, expected) in [(1, resumed_as(None)), (2, FULL)] {
+                let mut keys = TicketKeys::new(TicketKey::new([1; 32]));
+                let store = store();
+                let seed = 1000 * n as u64 + 100 * rotations;
+                connect_with(&keys, kind, &store, Ask::Nothing, false, seed + 1);
+                for key in 0..rotations {
+                    keys.rotate(TicketKey::new([2 + key as u8; 32]));
+                }
+                let seen = connect_with(&keys, kind, &store, Ask::Nothing, false, seed + 5);
+                assert_eq!(seen, expected, "kind {n}, {rotations} rotations");
+            }
+        }
+    }
+
+    /// A session a caller restores with `SessionCache12::insert` records no client, so it is for a server that asks
+    /// for none.
+    #[test]
+    fn a_restored_cache_entry_is_not_resumed_by_a_server_that_asks_for_a_certificate() {
+        let cache = cache_support::cache12(8);
+        let kind = Kind::Id12(cache.clone());
+        let store = store();
+        connect(&kind, &store, Ask::Nothing, false, 1);
+        assert_eq!(
+            connect(&kind, &store, Ask::Nothing, false, 11),
+            resumed_as(None)
+        );
+        assert_eq!(
+            connect(&kind, &store, Ask::Required, true, 21),
+            AUTHENTICATED
+        );
+    }
 }

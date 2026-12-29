@@ -519,6 +519,12 @@ const INVENTORY: &[(&str, &str, Class, &str)] = &[
     ),
     (
         "tls13_server_resume.rs",
+        "TicketKeys",
+        Class::Secret,
+        "the current and previous ticket keys",
+    ),
+    (
+        "tls13_server_resume.rs",
         "Resumption13",
         Class::Secret,
         "the TLS 1.3 server's resumption settings: the ticket key, a random source, the clock",
@@ -3102,6 +3108,11 @@ const WIPES: &[(&str, &str, Wipe)] = &[
     ("tls13_server_resume.rs", "TicketKey", Own),
     (
         "tls13_server_resume.rs",
+        "TicketKeys",
+        Via("tls13_server_resume.rs", "TicketKey"),
+    ),
+    (
+        "tls13_server_resume.rs",
         "Resumption13",
         Via("tls13_server_resume.rs", "TicketKey"),
     ),
@@ -5093,7 +5104,7 @@ fn tls12_resumption(cov: &mut Coverage) {
 fn server_side_resumption(cov: &mut Coverage) {
     use tlskit::tls12_server::Server as Server12;
     use tlskit::tls12_server_resume::Resumption12;
-    use tlskit::tls13_server_resume::{Resumption13, TicketKey};
+    use tlskit::tls13_server_resume::{Resumption13, TicketKey, TicketKeys};
 
     // The ticket key, alone and inside the resumption settings of both servers.
     let key_bytes: [u8; 32] = arr(90);
@@ -5102,6 +5113,9 @@ fn server_side_resumption(cov: &mut Coverage) {
     let key = TicketKey::new(key_bytes);
     assert_debug_clean("TicketKey", &key, &marks);
     cov.hit("tls13_server_resume.rs", "TicketKey");
+    let keys = TicketKeys::with_previous(TicketKey::new(key_bytes), TicketKey::new(key_bytes));
+    assert_debug_clean("TicketKeys", &keys, &marks);
+    cov.hit("tls13_server_resume.rs", "TicketKeys");
     let r13 = Resumption13::new(TicketKey::new(key_bytes), tls12_support::random(1));
     assert_debug_clean("Resumption13", &r13, &marks);
     cov.hit("tls13_server_resume.rs", "Resumption13");
@@ -5143,7 +5157,7 @@ fn server_side_resumption(cov: &mut Coverage) {
     assert_debug_clean("CacheState12", &state, &marks);
     let r12 = Resumption12 {
         cache: Some(cache.clone()),
-        ticket_key: Some(TicketKey::new(key_bytes)),
+        ticket_keys: Some(TicketKey::new(key_bytes).into()),
         ..Resumption12::default()
     };
     assert_debug_clean("Resumption12", &r12, &marks);

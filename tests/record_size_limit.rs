@@ -449,7 +449,7 @@ fn tls12_resumption_negotiates_the_limit_again_and_drops_max_fragment_length() {
         let mut s = Server12::new(config12(Some(2000)), random(seed + 1))
             .unwrap()
             .with_resumption(Resumption12 {
-                ticket_key: Some(TicketKey::new([5; 32])),
+                ticket_keys: Some(TicketKey::new([5; 32]).into()),
                 now_ms: 2_000,
                 ..Resumption12::default()
             });

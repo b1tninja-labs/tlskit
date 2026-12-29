@@ -2968,3 +2968,63 @@ fn the_key_log_hook_gets_the_early_traffic_secret_of_dtls_0rtt() {
     assert_eq!(mine.len(), 6);
     assert_eq!(mine, peer);
 }
+
+/// D29 over DTLS 1.3: a ticket records what the server asked of the client and the SHA-256 of the client's leaf.
+#[test]
+fn a_dtls_ticket_binds_the_client_auth_mode_and_the_client_leaf() {
+    use tlskit::auth::ClientAuthConfig;
+    let connect = |ticket: Option<Ticket13>, required: bool, seed: u64| {
+        // Later for each connection: a ticket is never older than the clock that reads it.
+        let start = seed * 10_000;
+        let mut offer = PskOffer::default();
+        offer.request_tickets = true;
+        offer.ticket = ticket;
+        let mut psk = ServerPsk::default();
+        psk.resumption = Some(resumption(seed + 5));
+        let mut client = Client::new_with_psks(
+            client_cfg(1200),
+            random(seed),
+            Auth::default(),
+            start,
+            offer,
+        )
+        .unwrap();
+        client.set_client_credentials(vec![client_credential()]);
+        let mut server = new_server(server_cfg(1200), seed + 100).with_psks(psk);
+        if required {
+            server = server.with_client_auth(
+                ClientAuthConfig::required(),
+                Box::new(ClientJudge {
+                    seen: Seen::default(),
+                    reject: None,
+                }),
+            );
+        }
+        let mut sim = Sim::new(client, server, lossless(), seed + 1000);
+        sim.now = start;
+        sim.run(start + 60_000);
+        assert!(sim.handshake_done(), "{:?} {:?}", sim.cerr, sim.serr);
+        sim
+    };
+    let leaf: [u8; 32] = Sha256::digest(b"client leaf").as_ref().try_into().unwrap();
+    // No certificate asked: the ticket does not resume where one is required.
+    let ticket = connect(None, false, 1).client.take_tickets().remove(0);
+    let mut sim = connect(Some(ticket), true, 2);
+    assert!(!sim.server.psk_used());
+    assert!(!sim.server.client_certificates().is_empty());
+    assert_eq!(sim.server.resumed_client_certificate_sha256(), None);
+    // A ticket of the authenticated connection resumes and carries the hash, on into the next ticket.
+    let ticket = sim.client.take_tickets().remove(0);
+    let mut sim = connect(Some(ticket), true, 3);
+    for seed in [4, 5] {
+        assert!(sim.server.psk_used());
+        assert!(sim.server.client_certificates().is_empty());
+        assert_eq!(sim.server.resumed_client_certificate_sha256(), Some(leaf));
+        let ticket = sim.client.take_tickets().remove(0);
+        sim = connect(Some(ticket), true, seed);
+    }
+    // And it does not resume where none is asked.
+    let ticket = sim.client.take_tickets().remove(0);
+    let sim = connect(Some(ticket), false, 6);
+    assert!(!sim.server.psk_used());
+}

@@ -91,6 +91,7 @@ use crate::tls13_keys::certificate_verify_content;
 use crate::tls13_msg::{HELLO_RETRY_REQUEST_RANDOM, client_cert_with_extern_psk, ext, find};
 pub use crate::tls13_server::Signer;
 use crate::tls13_server_resume::{Accepted, CertificatePsk, parse_modes};
+use crate::tls13_server_resume::{ClientHash, ClientMode, client_hash};
 use crate::wire::Writer;
 
 /// The smallest `pmtu` the engines accept.
@@ -352,6 +353,8 @@ pub struct Server<S: Signer> {
     client_auth: Option<ServerAuthState>,
     client_pha_offered: bool,
     client_chain: Vec<Vec<u8>>,
+    /// The client the resumed session recorded.
+    resumed_client: Option<ClientHash>,
     client_entries: Vec<Vec<(u16, Vec<u8>)>>,
     /// The entry extension types the handshake's CertificateRequest asked for.
     asked: Vec<u16>,
@@ -447,6 +450,7 @@ impl<S: Signer> Server<S> {
             client_auth: None,
             client_pha_offered: false,
             client_chain: Vec::new(),
+            resumed_client: None,
             client_entries: Vec::new(),
             asked: Vec::new(),
             client_scheme_pending: None,
@@ -517,6 +521,15 @@ impl<S: Signer> Server<S> {
             server_name: None,
         });
         self
+    }
+
+    /// For a resumed association, once established: the SHA-256 of the leaf certificate the client proved in the
+    /// session's original handshake. No certificate is checked again on resumption, so
+    /// [`Server::client_certificates`] is empty. `None` for a full handshake and for a session without an
+    /// authenticated client.
+    #[must_use]
+    pub fn resumed_client_certificate_sha256(&self) -> Option<[u8; 32]> {
+        self.resumed_client.filter(|_| self.is_established())
     }
 
     /// The certificate chain the client authenticated with (leaf first), when it did.
@@ -955,16 +968,14 @@ impl<S: Signer> Server<S> {
 
     /// The stateless phase: epoch-0 ClientHello fragments only.
     fn start(&mut self, now: u64, datagram: &[u8]) -> Result<()> {
-        // A preset server's tickets are its own, and those of a server that requires a client certificate apart. Bound
-        // here, when every builder call is made.
-        if self.conn.cnsa2 {
-            let required = self
-                .client_auth
-                .as_ref()
-                .is_some_and(|a| !a.config.post_handshake_only);
-            if let Some(r) = self.psk.as_mut().and_then(|p| p.resumption.as_mut()) {
-                r.bind_cnsa2(required);
+        // A preset server's tickets are its own. Bound here, when every builder call is made.
+        // Every server's tickets record what it asks of clients.
+        let mode = ClientMode::of(self.client_auth.as_ref().map(|a| &a.config));
+        if let Some(r) = self.psk.as_mut().and_then(|p| p.resumption.as_mut()) {
+            if self.conn.cnsa2 {
+                r.bind_cnsa2();
             }
+            r.bind_client_auth(mode);
         }
         self.start_bytes = self.start_bytes.saturating_add(datagram.len() as u64);
         for rec in split_datagram(datagram, 0) {
@@ -1652,6 +1663,7 @@ impl<S: Signer> Server<S> {
         self.srtp = choice.srtp.as_ref().map(|(n, _)| n.clone());
         self.psk_used = accepted.is_some();
         self.cert_with_psk = cert_with_psk;
+        self.resumed_client = accepted.as_ref().and_then(|a| a.client);
         // An external PSK standing alone, which no certificate authentication may follow.
         self.psk_external = !cert_with_psk
             && accepted
@@ -1792,6 +1804,11 @@ impl<S: Signer> Server<S> {
         self.transcript.push(&whole(HT_FINISHED, &msg.body)?);
         self.conn.base_transcript = Some(self.transcript.snapshot()?);
         self.conn.pha_server = self.client_auth.take().map(PhaServer::new);
+        // The client that authenticated now, else the one the resumed session recorded.
+        let client = self
+            .client_scheme
+            .and_then(|_| client_hash(&self.client_chain))
+            .or(self.resumed_client);
         // Tickets (RFC 9846 section 4.7.1): the resumption secret covers `ClientHello..client Finished`.
         let mut tickets = Vec::new();
         if let (Some(mut sched), Some(p), Some(suite)) =
@@ -1804,6 +1821,7 @@ impl<S: Signer> Server<S> {
                 CipherSuite(suite.code()),
                 self.alpn.as_deref(),
                 self.psk_modes,
+                client,
             )?;
         }
         // The client's flight answers ours: the implicit acknowledgement (RFC 9147 section 7.2).
