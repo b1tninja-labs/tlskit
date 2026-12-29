@@ -32,6 +32,13 @@ A package cannot both inherit the workspace lints and override one of them, so `
 `tests/smoke.rs::lints_are_shared_and_unsafe_stays_in_one_file` keeps the copy in step with the shared table and fails if
 any other `.rs` file in the tree contains `unsafe {`, `unsafe fn`, `unsafe impl`, `unsafe extern` or `allow(unsafe_code)`.
 
+## Siblings outside the workspace
+
+A non-core member may depend by `path` on the first-party sibling repositories named in `SIBLINGS` of `tests/smoke.rs`:
+`pemkit` and `x509kit`, and since `ROADMAP.md` D31 (owner, 2026-12-29) `certpath`, for the chain-validating
+`Authenticator` of `tlskit-pki`. `certpath`'s own extras name `tlskit` by `../../../tlskit`, so this repository is
+checked out in a directory called `tlskit` beside it. The core may name only `x509kit`.
+
 ## What the guards check (`tests/smoke.rs`)
 
 - `manifest_declares_cryptokit_and_x509kit_behind_pki_only`: without features the root manifest has one dependency,
@@ -119,13 +126,13 @@ version that no longer satisfies `0.1.0` is not used by the patch; cargo warns t
 ### CI
 
 `actions/checkout` refuses a `path` outside `$GITHUB_WORKSPACE`, so every job of `.github/workflows/ci.yml` checks this repository out
-into `$GITHUB_WORKSPACE/tlskit` and the three siblings into `$GITHUB_WORKSPACE/berkit`, `/pemkit` and `/x509kit` (the layout above, one level
-down), and `defaults.run.working-directory: tlskit` makes every cargo and grep step run in the repository. Every job that runs cargo needs all four
+into `$GITHUB_WORKSPACE/tlskit` and the four siblings into `$GITHUB_WORKSPACE/berkit`, `/certpath`, `/pemkit` and `/x509kit` (the layout above, one level
+down), and `defaults.run.working-directory: tlskit` makes every cargo and grep step run in the repository. Every job that runs cargo needs all five
 checkouts, including `release_vectors` and `no_std`, because cargo loads the manifest of every member and path dependency even for
 `-p tlskit`. This is the approach pemkit and x509kit use for berkit. `tests/smoke.rs::every_workflow_that_runs_cargo_checks_out_the_siblings_beside_the_repository`
 reads the workflow and fails if a job lacks a checkout, the directory names or the working directory.
 
-**CI credentials: none.** The sibling repositories berkit, pemkit and x509kit are public (pemkit and x509kit were made public on 2026-12-04 at the owner's instruction), so `actions/checkout` needs no token and no repository secret; the earlier `SIBLINGS_TOKEN` requirement is gone. The private repositories (tlskit, certpath) have their Actions access level set to organization.
+**CI credentials: none.** The sibling repositories berkit, certpath, pemkit and x509kit are public (pemkit and x509kit were made public on 2026-12-04 at the owner's instruction; `certpath` was public on 2026-12-29), so `actions/checkout` needs no token and no repository secret; the earlier `SIBLINGS_TOKEN` requirement is gone.
 
 Verified locally on 2026-12-04 by simulating the layout in a directory outside the repository (a fresh clone of the branch as `tlskit/`
 with clones of the three siblings beside it): `cargo metadata`, `cargo build --workspace` and the smoke tests from `tlskit/` (see the report in
@@ -145,7 +152,7 @@ non-test code in `src/ct.rs` fails it with E0433; reverted.
 ### Workflows after the selector merge (2026-12-04)
 
 `ci.yml` keeps the `changes` selector, the `ci-ok` aggregator and the separate `vectors` job (`docs/notes/ci-affected.md`) and adds, to every job that
-runs cargo, the four checkouts described above. The selector checks this repository out into `tlskit/` (it needs the history for `git diff` and runs
+runs cargo, the sibling checkouts described above. The selector checks this repository out into `tlskit/` (it needs the history for `git diff` and runs
 no cargo, so it has no sibling checkouts); `ci-ok` has no checkout and sets `working-directory: .`; the four `assurance-*.yml` workflows (coverage, Miri,
 mutation, release) have the sibling checkouts and the working-directory default on every job; `wycheproof-drift.yml` runs no cargo and is unchanged.
 `tests/smoke.rs::every_workflow_that_runs_cargo_checks_out_the_siblings_beside_the_repository` reads every workflow file, splits it into jobs, and fails

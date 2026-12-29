@@ -154,11 +154,15 @@ fn member_names(root_manifest: &str) -> Vec<String> {
 /// A non-core member may depend on them by `path` (the portfolio convention for sibling projects: a checkout next to
 /// this one); nothing else outside the workspace is allowed. The core `tlskit` may name only `x509kit`, and only as
 /// `X509KIT` above.
-const SIBLINGS: [(&str, &str); 2] = [("pemkit", "../../pemkit"), ("x509kit", "../../x509kit")];
+const SIBLINGS: [(&str, &str); 3] = [
+    ("certpath", "../../certpath"),
+    ("pemkit", "../../pemkit"),
+    ("x509kit", "../../x509kit"),
+];
 
 /// The repositories every cargo job of CI checks out beside this one: the `SIBLINGS`, plus `berkit`, which no member names but which `pemkit` and `x509kit` do, by `../berkit/crates/berkit` from their own directories. Cargo loads
 /// that manifest, so the checkout is needed although this workspace has no dependency on it.
-const CI_CHECKOUTS: [&str; 3] = ["berkit", "pemkit", "x509kit"];
+const CI_CHECKOUTS: [&str; 4] = ["berkit", "certpath", "pemkit", "x509kit"];
 
 /// The workspace members are first-party only: a member's dependency entry must be a one-line inline table with a
 /// `path` to another workspace member (the core `tlskit` included) and none of `version`, `git`, `registry`, `branch`,
@@ -491,7 +495,7 @@ fn dependency_scan_sees_every_spelling() {
 /// The non-core members reach the sibling repositories at `../../<name>` from their own directory, that is, in a
 /// directory beside this repository's. `actions/checkout` refuses a `path` outside `$GITHUB_WORKSPACE`, so CI checks
 /// this repository out into `tlskit/` and every sibling into a directory of its own beside it, and cargo runs in
-/// `tlskit/`. Every job of every workflow that runs cargo needs all four checkouts (cargo loads every member's path
+/// `tlskit/`. Every job of every workflow that runs cargo needs all five checkouts (cargo loads every member's path
 /// dependencies even for `-p tlskit`); the siblings are public repositories, so their checkouts need no token and no secret
 /// (docs/notes/workspace.md). A job that runs no cargo (the change selector, the `ci-ok` aggregator, the Wycheproof
 /// drift check) needs none; a workflow with a cargo job must also set the `tlskit` working-directory default.

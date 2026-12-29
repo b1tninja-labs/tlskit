@@ -13,8 +13,8 @@ permissions:
   contents: read
 env:
   CARGO_TERM_COLOR: always
-# Sibling layout: see ci.yml. tlskit-pki names pemkit and x509kit by relative path (and cargo loads berkit through them),
-# so every job that runs cargo checks the four repositories out side by side (public repositories, no token). tests/smoke.rs
+# Sibling layout: see ci.yml. tlskit-pki names certpath, pemkit and x509kit by relative path (and cargo loads berkit through them),
+# so every job that runs cargo checks the five repositories out side by side (public repositories, no token). tests/smoke.rs
 # reads this file like every other workflow.
 defaults:
   run:
@@ -38,6 +38,10 @@ jobs:
         with:
           repository: b1tninja-labs/x509kit
           path: x509kit
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: b1tninja-labs/certpath
+          path: certpath
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: rustfmt, clippy
@@ -88,6 +92,10 @@ jobs:
         with:
           repository: b1tninja-labs/x509kit
           path: x509kit
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: b1tninja-labs/certpath
+          path: certpath
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
         id: auth

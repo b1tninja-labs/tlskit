@@ -1195,3 +1195,16 @@ the server's requests), paragraph 9 (a response to nothing requested MUST abort 
 paragraph 6 (a client's entry extensions correspond to those of the `CertificateRequest`, a server's to the ClientHello)
 and section 4.5.1.1 paragraph 3 (an empty `status_request` in a `CertificateRequest`). RFC 6962, RFC 9162 and RFC 9345
 were not read for this change: no SCT or delegated credential is parsed.
+
+## Chain validation (`tlskit_pki::chain`, branch `d31-chain-authenticator`, 2026-12-29)
+
+Read through `primarysource` `rfc_read` and `rfc_search`: RFC 9525 sections 6.1.1 (paragraphs 1, 5 and 8: reference
+identifiers come from what the user asked for; an IP address is matched as an IP-ID), 6.2 paragraph 3 (an exact
+`iPAddress` match) and 6.3 paragraphs 2 to 6 (label comparison, the wildcard as the whole left-most label); RFC 9846
+section 6.2 (the alert descriptions of paragraph 4), section 4.5.1.1 (`status_request` per `CertificateEntry`) and
+section 4.5.1.2 paragraph 2 (`digitalSignature` when a key usage is present); RFC 6066 section 8 paragraph 17 (an
+unsatisfactory OCSP response ends the handshake with `bad_certificate_status_response`); RFC 5280 section 4.2.1.12
+paragraphs 7 to 9, 13 and 14 (extended key usage; an application MAY require more than `anyExtendedKeyUsage`); RFC 4055
+section 3.1 (the RSASSA-PSS parameters). Path validation, path building, anchor constraints and OCSP processing (RFC
+5280 section 6.1, RFC 4158, RFC 5937, RFC 6960) are `certpath`'s and are cited in its repository; they were not read
+again here. RFC 7633 was not read and nothing of it is implemented.

@@ -4,12 +4,14 @@
 //! The certificate-key and pin code lives in the core, behind its `pki` feature, which this crate turns on:
 //! [`tlskit::spki`] and [`tlskit::pin`]. They are re-exported here as [`spki`] and [`pin`].
 //!
-//! This crate is **not a certificate validator** and holds no parser of its own. PEM text, base64 and the
+//! [`chain`] validates a chain to trust anchors, over the first-party path validator `certpath`; nothing else here
+//! takes a trust decision from a certificate. The crate holds no parser of its own: PEM text, base64 and the
 //! PKCS#8, PKCS#1 and SEC1 containers are read by `pemkit` into neutral structs; the certificate is read by
 //! `x509kit`; the primitives are tlskit's. What is built here is the join:
 //!
 //! | Module | What |
 //! |---|---|
+//! | [`chain`] | [`chain::ChainAuthenticator`]: an [`tlskit::auth::Authenticator`] that builds and validates a path to the caller's anchors at the caller's time, matches the name, checks the handshake signature and any stapled OCSP response |
 //! | [`credential`] | a certificate chain with its key, checked to belong together, and one signer for both server engines |
 //! | [`pem`] | pemkit's RFC 7468 reader, re-exported so a tool needs no second dependency |
 //! | [`key`] | pemkit's neutral private keys into tlskit's key types, with the arithmetic checks pemkit leaves out; encrypted keys refused |
@@ -25,6 +27,7 @@
 //! assert_eq!(block.data, [0x30, 0x00]);
 //! ```
 
+pub mod chain;
 pub mod credential;
 pub mod error;
 pub mod facts;

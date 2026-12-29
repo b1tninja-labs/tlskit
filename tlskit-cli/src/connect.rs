@@ -261,7 +261,7 @@ fn run_inner(args: &Args, out: &Out, extra: &mut Vec<(&'static str, Json)>) -> R
     )
     .map_err(Failure::usage)?;
     let settings = ClientSettings::from_args(args, &host).map_err(Failure::usage)?;
-    let trust = trust_mode(args).map_err(Failure::usage)?;
+    let trust = trust_mode(args)?;
     let timeout = Duration::from_secs(timeout_secs(args).map_err(Failure::usage)?);
     let idle = Duration::from_millis(
         args.number("idle")
@@ -533,8 +533,8 @@ fn session_phase<E: View>(d: &mut TcpDriver<E>, ctx: &mut Ctx<'_>) -> Result<(),
     done
 }
 
-fn print_chain_after_failure(ctx: &Ctx<'_>) {
-    let rec = ctx.rec.borrow();
+fn print_chain_after_failure(ctx: &mut Ctx<'_>) {
+    let rec = ctx.rec.borrow().clone();
     if rec.chain.is_empty() {
         return;
     }
@@ -546,7 +546,8 @@ fn print_chain_after_failure(ctx: &Ctx<'_>) {
             ctx.out.info(&format!("      {l}"));
         }
     }
-    if rec.trust_failure.is_some() {
+    // A chain that failed validation is not answered with a pin to copy.
+    if rec.trust_failure.is_some() && rec.refusal.is_none() {
         let leaf = crate::certs::describe(&rec.chain[0]);
         ctx.out.info("to trust this server, pin it:");
         ctx.out.info(&format!("  --pin {}", leaf.pin()));
@@ -557,10 +558,12 @@ fn print_chain_after_failure(ctx: &Ctx<'_>) {
             ));
         }
     }
-    ctx.out.event(&Json::obj(vec![
-        ("event", Json::str("chain")),
-        ("chain", chain_json(&rec.chain)),
-    ]));
+    let refused = crate::common::refusal_json(&rec);
+    ctx.extra.extend(refused.clone());
+    let mut event = vec![("event", Json::str("chain"))];
+    event.extend(refused);
+    event.push(("chain", chain_json(&rec.chain)));
+    ctx.out.event(&Json::obj(event));
 }
 
 /// What the JSON says about 0-RTT: this tool never offers it (it is opt-in in the library and off by default).
@@ -591,6 +594,10 @@ fn report<E: View>(ctx: &mut Ctx<'_>, e: &E, hs_ms: f64) {
         (Trust::Pins(_), _) => "pinned (the leaf matches a pin)",
         (Trust::Insecure, _) => "INSECURE: chain not validated",
         (Trust::Refuse, _) => "refused",
+        (Trust::Chain { .. }, _) if rec.status_stapled => {
+            "chain and name validated; stapled OCSP response says good"
+        }
+        (Trust::Chain { .. }, _) => "chain and name validated; revocation NOT checked",
     };
     ctx.out
         .info(&format!("  connected    {:.1} ms", ctx.connect_ms));
@@ -638,7 +645,6 @@ fn report<E: View>(ctx: &mut Ctx<'_>, e: &E, hs_ms: f64) {
     ));
     ctx.out
         .info("  early data   not offered (0-RTT is off in this tool)");
-    ctx.out.info(&format!("  trust        {trust_text}"));
     let ocsp_text = if rec.ocsp.is_empty() {
         ctx.ocsp_asked.then(|| "none stapled".to_owned())
     } else {
@@ -691,7 +697,17 @@ fn report<E: View>(ctx: &mut Ctx<'_>, e: &E, hs_ms: f64) {
         (Trust::Pins(_), _) => "pinned",
         (Trust::Insecure, _) => "insecure",
         (Trust::Refuse, _) => "refused",
+        (Trust::Chain { .. }, _) => "validated",
     };
+    let revocation = match (&ctx.trust, e.resumed()) {
+        (Trust::Chain { .. }, false) if rec.status_stapled => Some("stapled_good"),
+        (Trust::Chain { .. }, false) => Some("not_checked"),
+        _ => None,
+    };
+    if let Some(r) = revocation {
+        ctx.extra.push(("revocation", Json::str(r)));
+    }
+    ctx.out.info(&format!("  trust        {trust_text}"));
     ctx.out.event(&Json::obj(vec![
         ("event", Json::str("handshake")),
         ("version", Json::opt_str(version)),

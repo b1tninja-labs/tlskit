@@ -116,7 +116,7 @@ fn pin_trust() {
     let r = run(&["connect", &t], None);
     assert_eq!(r.code, 3, "{}", r.stderr);
     assert!(
-        r.stderr.contains("not implemented yet") && r.stderr.contains(&format!("--pin {good}")),
+        r.stderr.contains("no trust store") && r.stderr.contains(&format!("--pin {good}")),
         "{}",
         r.stderr
     );

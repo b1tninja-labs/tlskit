@@ -647,7 +647,8 @@ prompt. The report goes to stderr, data to stdout, `--json` makes stdout one JSO
 `close_notify`.
 
 ```text
-tlskit connect lab:4433                           # refused (exit 3): no trust store yet; the chain and the pins are shown
+tlskit connect lab:4433                           # refused (exit 3): no trust was asked for; the chain and the pins are shown
+tlskit connect lab:4433 --ca-file ca.pem          # chain and name validated to the certificates of ca.pem
 tlskit connect lab:4433 --pin spki-sha256:9f2c... # accepted only when the leaf's public key matches; signature verified
 tlskit connect lab:4433 --insecure --send hi      # any chain; warns loudly and prints the fingerprints
 tlskit connect lab:4433 --pin sha256:... --alpn h2 --keylog keys.log --session-file lab.session --json
@@ -659,9 +660,8 @@ tlskit inspect capture.hex                        # decode a TLS record stream (
 tlskit cert chain.pem                             # display-only summary, fingerprints and --pin texts
 ```
 
-Trust is a pin (`sha256:` of the leaf certificate, or `spki-sha256:` of its public key) or `--insecure`: the command
-line validates no certificate chain (the first-party path validator is the separate crate `certpath`, which the command
-line does not use). The handshake signature is always
+Trust is `--ca-file`/`--roots` (chain validation by `tlskit_pki::chain`, the system's anchors excluded), a pin
+(`sha256:` of the leaf certificate, or `spki-sha256:` of its public key), both together, or `--insecure`. The handshake signature is always
 verified under the leaf's key through `sigverify`. A key log (`--keylog`) is the only place a secret is written; a session
 file (`--session-file`) holds a secret too and is created with mode 0600 where the platform has modes.
 

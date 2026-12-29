@@ -1,15 +1,39 @@
 # tlskit-pki
 
 The adapter between [`tlskit`](https://github.com/b1tninja-labs/tlskit) and the first-party `pemkit` (PEM and private-key
-containers) and `x509kit` (the X.509 reader): a private key into tlskit's key types, a certificate's public key into
+containers), `x509kit` (the X.509 reader) and `certpath` (path validation): a private key into tlskit's key types, a certificate's public key into
 the material `tlskit::sigverify` checks a handshake signature with, SHA-256 certificate and public-key pins, a
 **display-only** certificate summary, and (`facts`) a few facts a report shows beside it: the subject and issuer names of a
 certificate as octets, a DER name as text, and the signed certificate timestamp list a certificate embeds, none of them verified.
 
-**This is not a certificate validator.** It checks no chain, name, validity period or revocation; `summary` is for showing
-a person what a server sent, never for deciding trust; a path validator, such as the first-party `certpath`, decides
-that. Encrypted private keys are refused (`Error::EncryptedKey`):
-decrypt them first.
+`chain::ChainAuthenticator` validates a chain to trust anchors (below). Everything else is not validation: `summary` is
+for showing a person what a server sent, never for deciding trust. Encrypted private keys are refused
+(`Error::EncryptedKey`): decrypt them first.
+
+## Validate a server's chain
+
+`chain::ChainAuthenticator` is an `Authenticator` that builds a path from what the server sent to one of the caller's
+anchors and validates it (RFC 5280) at the time the caller gives, requires `serverAuth`, matches the name against
+`subjectAltName` (RFC 9525), checks the handshake signature, and judges a stapled OCSP response. A connection with no
+name is refused unless `accept_unnamed_server` is called. **No CRL or OCSP responder is consulted**: without a staple,
+revocation is not checked. It does the same for a client's chain when a server is given one. The example is compiled but
+not run (it reads files).
+
+```rust,no_run
+use tlskit_pki::chain::{ChainAuthenticator, TrustAnchors};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let anchors = TrustAnchors::from_pem(&std::fs::read_to_string("ca.pem")?)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs() as i64;
+    let auth = ChainAuthenticator::new(anchors, now);
+    // Why the last chain was refused, after the handshake failed.
+    let _why = auth.rejections();
+    // Hand `auth` to `tlskit::tls::Client::new`.
+    Ok(())
+}
+```
 
 ## Pin a server
 
@@ -41,6 +65,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 (`Error::KeyMismatch`). `Credential::signer` then gives an `AnySigner` for the TLS 1.3 and TLS 1.2 server engines, and
 `Credential::server` a `tls::Server` that speaks both (supported, not fully hardened). No
 chain is validated.
+`Credential::server` a `tls::Server` that speaks both (a test peer, like every server here). Loading
+a credential validates no chain.
 
 ## Status and limits
 

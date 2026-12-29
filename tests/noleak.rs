@@ -3831,6 +3831,8 @@ const HIDDEN: &[(&str, &str, Wipe)] = &[
         "Credential",
         ViaGeneric("weier.rs", "SecretKey"),
     ),
+    ("tlskit-pki/src/chain.rs", "ChainAuthenticator", No(PUBLIC)),
+    ("tlskit-pki/src/chain.rs", "TrustAnchors", No(PUBLIC)),
     ("tlskit-pki/src/error.rs", "Error", No(STATE)),
     ("tlskit-pki/src/facts.rs", "Names", No(PUBLIC)),
     (
