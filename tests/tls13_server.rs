@@ -2068,10 +2068,9 @@ fn alpn_and_server_name() {
 }
 
 #[test]
-fn record_size_limit_is_not_half_negotiated_through_a_raw_entry() {
-    // RFC 8449 is not built: nothing applies a client's limit to the records written here (section 4 paragraph 4),
-    // so an answer may only be given where it binds nothing. The one body a server may configure is the protocol
-    // maximum of TLS 1.3, 2^14 + 1 (paragraph 6).
+fn record_size_limit_is_answered_to_a_client_that_offers_it() {
+    // RFC 8449 section 4: 64 to 2^14 + 1 (paragraphs 6 and 10) in the setting or a raw entry, answered in
+    // EncryptedExtensions only to a client that offered one (paragraph 11).
     let limit = |data: &[u8]| {
         let data = data.to_vec();
         let mut cfg = server_config();
@@ -2080,35 +2079,43 @@ fn record_size_limit_is_not_half_negotiated_through_a_raw_entry() {
     };
     for bad in [
         &[][..],
-        &[0x40, 0x00],
-        &[0x00, 0x40],
-        &[0x02, 0x00],
+        &[0x00, 0x3f],
         &[0x40, 0x02],
         &[0x40],
         &[0x00, 0x40, 0x01],
     ] {
         assert!(matches!(limit(bad), Err(Error::Invalid(_))), "{bad:02x?}");
     }
-    assert!(limit(&[0x40, 0x01]).is_ok());
-    // It is sent only to a client whose own limit no record can exceed; a smaller (or unreadable) one gets no
-    // answer, which leaves the extension unnegotiated (paragraph 9) instead of promising a limit that is not kept.
+    for bad in [0, 63, 0x4002] {
+        let mut cfg = server_config();
+        cfg.record_size_limit = Some(bad);
+        assert!(
+            matches!(
+                ServerHandshake::new(cfg, server_inputs(), signer(Kind::P256)),
+                Err(Error::Invalid(_))
+            ),
+            "{bad}"
+        );
+    }
     let answer = |offer: Option<Vec<u8>>| {
         let mut ch = ch_for(0x1301, 0x001d);
         if let Some(o) = offer {
             ch.set(28, o);
         }
-        let mut s = limit(&[0x40, 0x01]).unwrap();
+        let mut s = limit(&[0x02, 0x00]).unwrap();
         s.handle_message(&ch.encode()).unwrap();
-        flight_of(drain(&mut s)).messages[0][4..].to_vec()
+        let peer = s.peer_record_size_limit();
+        (flight_of(drain(&mut s)).messages[0][4..].to_vec(), peer)
     };
-    let none = exts(&[]);
-    let echoed = exts(&[(28, vec![0x40, 0x01])]);
-    assert_eq!(answer(None), none);
-    for small in [vec![0x40, 0x00], vec![0x02, 0x00], vec![0x00, 0x40]] {
-        assert_eq!(answer(Some(small.clone())), none, "{small:02x?}");
-    }
-    for large in [vec![0x40, 0x01], vec![0xff, 0xff]] {
-        assert_eq!(answer(Some(large.clone())), echoed, "{large:02x?}");
+    let echoed = exts(&[(28, vec![0x02, 0x00])]);
+    assert_eq!(answer(None), (exts(&[]), None));
+    for (offer, peer) in [
+        (vec![0x00, 0x40], 64),
+        (vec![0x40, 0x01], 0x4001),
+        // Not refused, and nothing this version writes is longer (paragraph 6).
+        (vec![0xff, 0xff], 0x4001),
+    ] {
+        assert_eq!(answer(Some(offer)), (echoed.clone(), Some(peer)));
     }
 }
 
@@ -2150,15 +2157,37 @@ fn record_size_limit_below_64_or_malformed_is_refused_when_the_answer_is_configu
         assert_eq!(r, Ok(()), "{offer:02x?}");
         assert!(!failed, "{offer:02x?}");
     }
-    // 64 is the smallest value allowed: no error (and no answer, the test above).
+    // 64 is the smallest value allowed.
     let (r, failed, _) = hello(true, &[0x00, 0x40]);
     assert_eq!(r, Ok(()));
     assert!(!failed);
 }
 
 #[test]
-#[ignore = "not implemented: Tls13Opener bounds the ciphertext and the content after the padding is removed, not the whole TLSInnerPlaintext (RFC 9846 section 5.4, RFC 8449 section 4); a record-layer change"]
-fn a_padded_record_over_the_inner_plaintext_limit_is_record_overflow() {}
+fn a_padded_record_over_the_inner_plaintext_limit_is_record_overflow() {
+    // RFC 9846 section 5.4 and RFC 8449 section 4 paragraph 5: padding counts, against the protocol maximum of
+    // 2^14 + 1 without the extension and against the advertised limit with it.
+    use tlskit::record::{Tls13Receiver, Tls13Sender};
+    let read = |limit: Option<u16>, inner: usize| {
+        let secret = [7u8; 32];
+        let suite = Tls13Suite::Aes128GcmSha256;
+        let mut rx = Tls13Receiver::new();
+        rx.install(suite, &secret).unwrap();
+        if let Some(l) = limit {
+            rx.set_record_size_limit(l).unwrap();
+        }
+        // One octet of content, the content type octet and padding, `inner` octets in all.
+        let mut tx = Tls13Sender::new();
+        tx.install(suite, &secret).unwrap();
+        let mut wire = Vec::new();
+        tx.write_padded(ContentType::ApplicationData, &[1], inner - 2, &mut wire)
+            .unwrap();
+        rx.read(&wire).map(|_| ())
+    };
+    assert_eq!(read(Some(64), 64), Ok(()));
+    assert_eq!(read(Some(64), 65), Err(Error::Alert(Alert::RecordOverflow)));
+    assert_eq!(read(None, (1 << 14) + 1), Ok(()));
+}
 
 // ------------------------------------------------------------------ configuration
 

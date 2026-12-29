@@ -27,7 +27,7 @@ parameters, the core accessors that needed, and what was deliberately left as oc
 | IANA TLS ClientCertificateType Identifiers | read | the names of the values 1 to 6, 20 and 64 to 68 |
 | Rec. ITU-T X.690 (02/2021) §8.1.2.2 to §8.1.2.5, §8.1.3.4, §8.1.3.5, §10.1, §10.2; X.680 (02/2021) §23.2 | read | the identifier octet of a primitive universal type, the short and long length forms, DER's minimal definite length, no constructed strings in DER, OCTET STRING is universal 4 |
 | RFC 6960 (OCSP) | not read | no OCSP decoder is built |
-| RFC 8449 (`record_size_limit`) | not read | the extension is not offered |
+| RFC 8449 (`record_size_limit`) | not read for this change | the tool does not offer the extension (the library has it since 2026-12-29) |
 
 ## What the core exposed and what was added
 
@@ -87,14 +87,14 @@ Decisions:
 7. **JSON: members of `observation` on `cert`, events on `connect`.** `cert --json` keeps its three events (a test of the
    foundation pins them); `connect` already streams events, so `detail` follows `handshake` and `tickets` precedes
    `result`.
-8. **Record size limit: stated as absent.** The library implements neither RFC 8449 nor a facade switch for
+8. **Record size limit: stated as absent.** The tool offers no `record_size_limit` and the facade has no switch for
    `max_fragment_length`, so the line says that none was negotiated and why.
 
 ## Not built
 
 * An OCSP decoder and any judgement of a staple (open row).
 * SCT signature verification, and SCTs carried inside an OCSP response (open row).
-* `record_size_limit` (open row; RFC 8449 not read).
+* A `record_size_limit` option of the tool (the library has the extension).
 * The certificate request of a TLS 1.0 or 1.1 server (open row).
 * The detail on `probe` and `dtls connect`.
 

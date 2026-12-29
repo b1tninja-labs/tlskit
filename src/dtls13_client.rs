@@ -47,6 +47,7 @@ use crate::dtls13_psk::{ClientPsk, PskOffer};
 use crate::error::{Alert, Error, Result};
 use crate::keylog::{self, KeyLog};
 use crate::record::Tls13Suite;
+use crate::record::{check_record_size_setting, parse_record_size_limit};
 use crate::resume::{OfferedPsks, Ticket13};
 use crate::srtp;
 use crate::tls::{Random, draw, draw_group_secret};
@@ -109,6 +110,10 @@ pub struct Config {
     /// The opt-in key log hook ([`crate::keylog`]): test traffic only. `None` (the default): no secret leaves the
     /// engine this way.
     pub key_log: Option<KeyLog>,
+    /// Advertise `record_size_limit` (RFC 8449): the longest `DTLSInnerPlaintext` (content, type and padding) taken in a
+    /// protected record, 64 to 2^14 + 1, independent of the path MTU. A server that answers it is held to it (longer records are discarded) and its own limit bounds what is
+    /// sent. `None` (the default) offers nothing.
+    pub record_size_limit: Option<u16>,
 }
 
 /// The settings of a CNSA 2.0 DTLS 1.3 client (see [`crate::cnsa2`]), made by [`Config::cnsa2`] and used with
@@ -141,6 +146,8 @@ pub struct Cnsa2Config {
     pub post_handshake_auth: bool,
     /// As [`Config::key_log`].
     pub key_log: Option<KeyLog>,
+    /// As [`Config::record_size_limit`].
+    pub record_size_limit: Option<u16>,
 }
 
 impl Config {
@@ -161,6 +168,7 @@ impl Config {
             rrc_timer_ms: d.rrc_timer_ms,
             post_handshake_auth: false,
             key_log: None,
+            record_size_limit: None,
         }
     }
 }
@@ -223,6 +231,7 @@ impl Default for Config {
             post_handshake_auth: false,
             use_srtp: None,
             key_log: None,
+            record_size_limit: None,
         }
     }
 }
@@ -403,6 +412,7 @@ impl<A: Authenticator> Client<A> {
             post_handshake_auth: config.post_handshake_auth,
             use_srtp: None,
             key_log: config.key_log,
+            record_size_limit: config.record_size_limit,
         };
         let mut c = Self::new_with_psks(config, rng, auth, now_ms, offer)?;
         c.conn.cnsa2 = true;
@@ -446,6 +456,7 @@ impl<A: Authenticator> Client<A> {
         if let Some(offer) = &config.use_srtp {
             srtp::encode_offer(offer)?;
         }
+        check_record_size_setting(config.record_size_limit)?;
         if offer.with_certificate && config.v12.is_some() {
             return Err(Error::Invalid(
                 "a certificate with an external PSK is not offered beside DTLS 1.2",
@@ -662,6 +673,12 @@ impl<A: Authenticator> Client<A> {
                         }
                         Ok(())
                     })
+                })?;
+            }
+            if let Some(limit) = self.cfg.record_size_limit {
+                put_ext(w, ext::RECORD_SIZE_LIMIT, |w| {
+                    w.u16(limit);
+                    Ok(())
                 })?;
             }
             if let Some(offer) = &self.cfg.use_srtp {
@@ -1297,6 +1314,7 @@ impl<A: Authenticator> Client<A> {
                 ext::SERVER_NAME => self.cfg.server_name.is_some(),
                 ext::ALPN => !self.cfg.alpn.is_empty(),
                 ext::SUPPORTED_GROUPS | ext::EARLY_DATA | ext::USE_SRTP => true,
+                ext::RECORD_SIZE_LIMIT => self.cfg.record_size_limit.is_some(),
                 _ => false,
             };
             if !offered {
@@ -1309,6 +1327,16 @@ impl<A: Authenticator> Client<A> {
                         self.alpn = Some(one.to_vec());
                     }
                     _ => return Err(Error::Alert(Alert::IllegalParameter)),
+                }
+            }
+            if e.typ == ext::RECORD_SIZE_LIMIT {
+                // RFC 8449 section 4: below 64 is illegal_parameter; so is over the version's maximum (MAY).
+                let peer = parse_record_size_limit(e.data)?;
+                if usize::from(peer) > crate::record::MAX_PLAINTEXT_LEN + 1 {
+                    return Err(Error::Alert(Alert::IllegalParameter));
+                }
+                if let Some(own) = self.cfg.record_size_limit {
+                    self.conn.link.set_record_limits(own, peer)?;
                 }
             }
             if e.typ == ext::USE_SRTP {
@@ -1730,6 +1758,19 @@ impl<A: Authenticator> Client<A> {
     /// When the association is already over or closing.
     pub fn close(&mut self) -> Result<()> {
         self.conn.close()
+    }
+
+    /// The server's `record_size_limit` (RFC 8449), once it answered [`Config::record_size_limit`]: no protected
+    /// record sent to it is longer.
+    #[must_use]
+    pub fn peer_record_size_limit(&self) -> Option<u16> {
+        self.conn.link.record_limits.map(|(_, peer)| peer)
+    }
+
+    /// The limit this client advertised, once negotiated.
+    #[must_use]
+    pub fn record_size_limit(&self) -> Option<u16> {
+        self.conn.link.record_limits.map(|(own, _)| own)
     }
 
     /// The authenticator the caller gave.

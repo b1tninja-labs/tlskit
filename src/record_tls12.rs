@@ -32,9 +32,9 @@ use crate::gcm::{Aes128Gcm, Aes256Gcm};
 use crate::hash::{Hash, MAX_OUTPUT_LEN};
 use crate::hmac::Hmac;
 use crate::record::{
-    ContentType, Endpoint, Entropy, MAX_PLAINTEXT_LEN, Received, RecordVersionPolicy,
-    TLS_HEADER_LEN, TLS12_MAX_CIPHERTEXT_LEN, TLS12_VERSION, parse_tls_header, put_tls_header,
-    tls12_version_accepted,
+    ContentType, Endpoint, Entropy, MAX_PLAINTEXT_LEN, RECORD_SIZE_LIMIT_MIN, Received,
+    RecordVersionPolicy, TLS_HEADER_LEN, TLS12_MAX_CIPHERTEXT_LEN, TLS12_VERSION, parse_tls_header,
+    put_tls_header, tls12_version_accepted,
 };
 use crate::sha1::Sha1;
 use crate::sha2::{Sha256, Sha384};
@@ -708,6 +708,8 @@ pub struct Tls12Sender {
     cipher: Option<Tls12Cipher>,
     seq: u64,
     max_fragment: usize,
+    /// The longest plaintext of a protected record (RFC 8449 section 4).
+    protected_limit: usize,
     plaintext_version: u16,
     entropy: Option<Box<dyn Entropy + Send>>,
 }
@@ -735,6 +737,7 @@ impl Tls12Sender {
             cipher: None,
             seq: 0,
             max_fragment: MAX_PLAINTEXT_LEN,
+            protected_limit: MAX_PLAINTEXT_LEN,
             plaintext_version: TLS12_VERSION,
             entropy: None,
         }
@@ -756,6 +759,20 @@ impl Tls12Sender {
             return Err(Error::Invalid("maximum fragment length"));
         }
         self.max_fragment = n;
+        Ok(())
+    }
+
+    /// Holds every protected record to the peer's `record_size_limit` (RFC 8449 section 4). Plaintext records are
+    /// not subject to it.
+    ///
+    /// # Errors
+    ///
+    /// `Error::Invalid` for a limit below 64.
+    pub fn set_record_size_limit(&mut self, limit: u16) -> Result<()> {
+        if limit < RECORD_SIZE_LIMIT_MIN {
+            return Err(Error::Invalid("record size limit"));
+        }
+        self.protected_limit = usize::from(limit).min(MAX_PLAINTEXT_LEN);
         Ok(())
     }
 
@@ -848,13 +865,18 @@ impl Tls12Sender {
         }
         // Records are sealed straight into `out`, which grows once; a failure part-way cuts it back to where it was.
         let start = out.len();
-        let records = data.len().div_ceil(self.max_fragment).max(1);
+        let fragment = if self.cipher.is_some() {
+            self.max_fragment.min(self.protected_limit)
+        } else {
+            self.max_fragment
+        };
+        let records = data.len().div_ceil(fragment).max(1);
         let expansion = self.cipher.as_ref().map_or(0, Tls12Cipher::max_expansion);
         out.reserve(data.len() + records * (TLS_HEADER_LEN + expansion));
         let r = if data.is_empty() {
             self.write_one(ct, &[], out, lend(&mut entropy))
         } else {
-            data.chunks(self.max_fragment)
+            data.chunks(fragment)
                 .try_for_each(|chunk| self.write_one(ct, chunk, out, lend(&mut entropy)))
         };
         if r.is_err() {
@@ -916,6 +938,8 @@ pub struct Tls12Receiver {
     protection: Option<Tls12Protection>,
     /// The negotiated maximum plaintext fragment (RFC 6066 section 4), if any.
     max_fragment: Option<usize>,
+    /// The `record_size_limit` advertised and negotiated, for protected records (RFC 8449 section 4).
+    protected_limit: Option<usize>,
 }
 
 impl core::fmt::Debug for Tls12Receiver {
@@ -946,6 +970,7 @@ impl Tls12Receiver {
             negotiated: false,
             protection: None,
             max_fragment: None,
+            protected_limit: None,
         }
     }
 
@@ -961,6 +986,20 @@ impl Tls12Receiver {
             return Err(Error::Invalid("maximum fragment length"));
         }
         self.max_fragment = Some(n);
+        Ok(())
+    }
+
+    /// Enforces the `record_size_limit` this endpoint advertised, once it is negotiated (RFC 8449 section 4): a
+    /// protected record with a longer plaintext is `record_overflow`.
+    ///
+    /// # Errors
+    ///
+    /// `Error::Invalid` for a limit below 64.
+    pub fn set_record_size_limit(&mut self, limit: u16) -> Result<()> {
+        if limit < RECORD_SIZE_LIMIT_MIN {
+            return Err(Error::Invalid("record size limit"));
+        }
+        self.protected_limit = Some(usize::from(limit).min(MAX_PLAINTEXT_LEN));
         Ok(())
     }
 
@@ -1078,7 +1117,10 @@ impl Tls12Receiver {
         } else {
             fragment.to_vec()
         };
-        if self.max_fragment.is_some_and(|n| data.len() > n) {
+        let advertised = self.protected_limit.filter(|_| self.cipher.is_some());
+        if self.max_fragment.is_some_and(|n| data.len() > n)
+            || advertised.is_some_and(|n| data.len() > n)
+        {
             return Err(Error::Alert(Alert::RecordOverflow));
         }
         // RFC 5246 section 6.2.1: zero-length Handshake, Alert and ChangeCipherSpec fragments MUST NOT be sent.

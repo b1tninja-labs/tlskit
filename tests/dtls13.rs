@@ -6167,3 +6167,165 @@ fn association_table_finds_an_association_by_a_new_connection_id() {
     assert_eq!(cid_feed(&mut table, "B", &d), Delivery::Existing);
     assert_eq!(cid_data(&mut table), [("A", b"new id".to_vec())]);
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// record_size_limit (RFC 8449).
+
+/// `record_size_limit` (28) with this value, as one encoded extension.
+fn limit_extension(value: u16) -> Vec<u8> {
+    let v = value.to_be_bytes();
+    vec![0, 28, 0, 2, v[0], v[1]]
+}
+
+#[test]
+fn each_engine_keeps_within_the_others_record_size_limit() {
+    // RFC 8449 section 4: the limit counts the DTLSInnerPlaintext, content type octet included. The server's flight
+    // carries a chain far over 100 octets and the client discards what exceeds its limit, so the handshake completes
+    // only if the server cuts its fragments to it.
+    let mut s = new_pair(
+        1200,
+        |c| c.record_size_limit = Some(100),
+        |s| s.record_size_limit = Some(200),
+        lossless(),
+        61,
+    );
+    s.run(120_000);
+    assert!(s.handshake_done());
+    assert_eq!(s.client.peer_record_size_limit(), Some(200));
+    assert_eq!(s.client.record_size_limit(), Some(100));
+    assert_eq!(s.server.peer_record_size_limit(), Some(100));
+    assert_eq!(s.server.record_size_limit(), Some(200));
+    let now = s.now;
+    assert!(matches!(
+        s.client.send_application_data(now, &[1; 200]),
+        Err(tlskit::error::Error::TooLong(_))
+    ));
+    assert!(matches!(
+        s.server.send_application_data(now, &[2; 100]),
+        Err(tlskit::error::Error::TooLong(_))
+    ));
+    s.send_client(&[1; 199]);
+    s.send_server(&[2; 99]);
+    s.run(now + 2_000);
+    assert_eq!(app_data(&s.sevents), [vec![1; 199]]);
+    assert_eq!(app_data(&s.cevents), [vec![2; 99]]);
+}
+
+#[test]
+fn a_server_discards_a_record_over_its_record_size_limit() {
+    // Section 4 paragraph 8 lets DTLS discard. The scripted client's record layer applies no limit.
+    let mut cfg = server_cfg(1200);
+    cfg.record_size_limit = Some(200);
+    let mut s = new_server(cfg, 62);
+    let mut c = ScriptedClient::new(ClientOpts {
+        extensions: limit_extension(0x4001),
+        ..ClientOpts::default()
+    });
+    let mut now = 0u64;
+    drive_scripted_client(&mut s, &mut c, &mut now);
+    assert!(s.is_established());
+    assert_eq!(s.peer_record_size_limit(), Some(0x4001));
+    while s.poll_event().is_some() {}
+    let over = c.wire.seal(3, ContentType13::ApplicationData, &[7; 200]);
+    s.handle_datagram(now, &over).unwrap();
+    assert!(s.poll_event().is_none() && !s.is_closed());
+    let exact = c.wire.seal(3, ContentType13::ApplicationData, &[7; 199]);
+    s.handle_datagram(now, &exact).unwrap();
+    let events: Vec<_> = std::iter::from_fn(|| s.poll_event()).collect();
+    assert_eq!(app_data(&events), [vec![7; 199]]);
+}
+
+#[test]
+fn a_client_discards_a_record_over_its_record_size_limit() {
+    let mut cfg = client_cfg(1200);
+    cfg.record_size_limit = Some(100);
+    let mut c = new_client(cfg, 63);
+    let mut sv = ScriptedServer::new(ServerOpts {
+        fragment: 40,
+        ee_extensions: limit_extension(200),
+        ..ServerOpts::default()
+    });
+    let mut flight = Vec::new();
+    while let Some(d) = c.poll_transmit() {
+        flight.extend(sv.on_client_hello(&d));
+    }
+    for d in flight {
+        c.handle_datagram(1, &d).unwrap();
+    }
+    while let Some(d) = c.poll_transmit() {
+        sv.on_client_datagram(&d);
+    }
+    assert!(c.is_established());
+    assert_eq!(c.peer_record_size_limit(), Some(200));
+    while c.poll_event().is_some() {}
+    let over = sv.wire.seal(3, ContentType13::ApplicationData, &[7; 100]);
+    c.handle_datagram(2, &over).unwrap();
+    assert!(c.poll_event().is_none() && !c.is_closed());
+    let exact = sv.wire.seal(3, ContentType13::ApplicationData, &[7; 99]);
+    c.handle_datagram(3, &exact).unwrap();
+    let events: Vec<_> = std::iter::from_fn(|| c.poll_event()).collect();
+    assert_eq!(app_data(&events), [vec![7; 99]]);
+}
+
+#[test]
+fn a_record_size_limit_out_of_range_is_refused() {
+    // Section 4 paragraphs 6 and 10: from the configuration, the ClientHello and the EncryptedExtensions.
+    for bad in [63, 0x4002] {
+        let mut c = client_cfg(1200);
+        c.record_size_limit = Some(bad);
+        assert!(matches!(
+            tlskit::dtls13_client::Client::new(c, random(1), Auth::default(), 0),
+            Err(tlskit::error::Error::Invalid(_))
+        ));
+        let mut s = server_cfg(1200);
+        s.record_size_limit = Some(bad);
+        assert!(matches!(
+            tlskit::dtls13_server::Server::new(s, random(1), signer()),
+            Err(tlskit::error::Error::Invalid(_))
+        ));
+        let mut cfg = client_cfg(1200);
+        cfg.record_size_limit = Some(100);
+        let mut c = new_client(cfg, 64);
+        let mut sv = ScriptedServer::new(ServerOpts {
+            fragment: 40,
+            ee_extensions: limit_extension(bad),
+            ..ServerOpts::default()
+        });
+        let mut flight = Vec::new();
+        while let Some(d) = c.poll_transmit() {
+            flight.extend(sv.on_client_hello(&d));
+        }
+        let errors: Vec<_> = flight
+            .iter()
+            .filter_map(|d| c.handle_datagram(1, d).err())
+            .collect();
+        assert_eq!(
+            errors.first(),
+            Some(&tlskit::error::Error::Alert(Alert::IllegalParameter)),
+            "{bad}"
+        );
+    }
+    let mut cfg = server_cfg(1200);
+    cfg.record_size_limit = Some(200);
+    // Without the cookie exchange, so that the ClientHello is judged at once.
+    cfg.require_cookie = false;
+    let mut s = new_server(cfg, 65);
+    let mut c = ScriptedClient::new(ClientOpts {
+        extensions: limit_extension(63),
+        ..ClientOpts::default()
+    });
+    let mut to_server = vec![c.send_client_hello()];
+    let mut error = None;
+    for now in 0..4 {
+        for d in std::mem::take(&mut to_server) {
+            error = error.or(s.handle_datagram(now, &d).err());
+        }
+        while let Some(d) = s.poll_transmit() {
+            to_server.extend(c.on_server_datagram(&d));
+        }
+    }
+    assert_eq!(
+        error,
+        Some(tlskit::error::Error::Alert(Alert::IllegalParameter))
+    );
+}

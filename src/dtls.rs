@@ -396,6 +396,12 @@ impl<A: Authenticator> Client<A> {
         Ok(client)
     }
 
+    /// The peer's `record_size_limit` (RFC 8449), once negotiated: no protected record sent to it holds more.
+    #[must_use]
+    pub fn peer_record_size_limit(&self) -> Option<u16> {
+        self.engine.peer_record_size_limit()
+    }
+
     /// The Connection IDs negotiated with `connection_id` (RFC 9146 section 3), once the `ServerHello` was accepted:
     /// `(own, peer)`, the CID this client receives with (what it offered) and the CID it sends with (the server's
     /// answer). Either may be empty: that direction keeps the RFC 6347 record. `None` when the extension was not
@@ -415,6 +421,13 @@ impl<A: Authenticator> Client<A> {
 
     /// Hands the negotiated CIDs to the record layers, before the first protected record is read or written.
     fn install_connection_ids(&mut self) -> Result<()> {
+        // And `record_size_limit` (RFC 8449), negotiated by the same hello: both bind protected records only.
+        if let Some(limit) = self.engine.peer_record_size_limit() {
+            self.tx.set_record_size_limit(limit)?;
+        }
+        if let Some(limit) = self.engine.record_size_limit() {
+            self.rx.set_record_size_limit(limit)?;
+        }
         if let Some((own, peer)) = self.engine.connection_ids() {
             let (own, peer) = (own.to_vec(), peer.to_vec());
             self.rx.set_connection_id(&own)?;

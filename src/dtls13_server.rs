@@ -82,6 +82,7 @@ use crate::error::{Alert, Error, Result};
 use crate::hmac::Hmac;
 use crate::keylog::{self, KeyLog};
 use crate::record::Tls13Suite;
+use crate::record::{check_record_size_setting, parse_record_size_limit};
 use crate::sha2::Sha256;
 use crate::srtp;
 use crate::tls::{GroupSecret, Random, draw, draw_group_secret};
@@ -146,6 +147,10 @@ pub struct Config {
     /// The opt-in key log hook ([`crate::keylog`]): test traffic only. `None` (the default): no secret leaves the
     /// engine this way.
     pub key_log: Option<KeyLog>,
+    /// Answer `record_size_limit` (RFC 8449): the longest `DTLSInnerPlaintext` (content, type and padding) taken in a
+    /// protected record, 64 to 2^14 + 1, independent of the path MTU. Only a client that offers the extension gets an answer; its limit then bounds what is sent, and longer
+    /// records from it are discarded. `None` (the default) ignores the extension.
+    pub record_size_limit: Option<u16>,
 }
 
 impl core::fmt::Debug for Config {
@@ -170,6 +175,7 @@ impl Config {
     ) -> Cnsa2Config {
         let d = Self::new(Vec::new(), Vec::new(), [0; 32]);
         Cnsa2Config {
+            record_size_limit: None,
             certificate_chain,
             client_address,
             cookie_secret,
@@ -221,6 +227,7 @@ impl Config {
             reassembly: Limits::default(),
             use_srtp: None,
             key_log: None,
+            record_size_limit: None,
         }
     }
 }
@@ -259,6 +266,8 @@ pub struct Cnsa2Config {
     pub reassembly: Limits,
     /// As [`Config::key_log`].
     pub key_log: Option<KeyLog>,
+    /// As [`Config::record_size_limit`].
+    pub record_size_limit: Option<u16>,
 }
 
 impl core::fmt::Debug for Cnsa2Config {
@@ -309,6 +318,8 @@ struct Choice<'a> {
     alpn: Option<Vec<u8>>,
     /// What `use_srtp` gets, with the `extension_data` of the answer.
     srtp: Option<(srtp::Negotiated, Vec<u8>)>,
+    /// The client's `record_size_limit`, when this server answers it.
+    record_limit: Option<u16>,
 }
 
 /// The DTLS 1.3 test-peer server. See the module documentation.
@@ -403,6 +414,7 @@ impl<S: Signer> Server<S> {
         }
         crate::signer::check_server_rsa(signer.rsa_modulus_bits())?;
         srtp::check_policy(config.use_srtp.as_ref())?;
+        check_record_size_setting(config.record_size_limit)?;
         let link = Link::new(LinkConfig {
             pmtu: config.pmtu,
             min_pmtu: config.min_pmtu.min(config.pmtu),
@@ -480,6 +492,7 @@ impl<S: Signer> Server<S> {
         c.timer = config.timer;
         c.reassembly = config.reassembly;
         c.key_log = config.key_log.take();
+        c.record_size_limit = config.record_size_limit;
         let mut s = Self::new(c, rng, signer)?;
         s.conn.cnsa2 = true;
         Ok(s)
@@ -765,6 +778,18 @@ impl<S: Signer> Server<S> {
     #[must_use]
     pub fn alpn_protocol(&self) -> Option<&[u8]> {
         self.alpn.as_deref()
+    }
+
+    /// The client's `record_size_limit` (RFC 8449), once negotiated: no protected record sent to it is longer.
+    #[must_use]
+    pub fn peer_record_size_limit(&self) -> Option<u16> {
+        self.conn.link.record_limits.map(|(_, peer)| peer)
+    }
+
+    /// This server's `record_size_limit`, once negotiated.
+    #[must_use]
+    pub fn record_size_limit(&self) -> Option<u16> {
+        self.conn.link.record_limits.map(|(own, _)| own)
     }
 
     /// The SRTP protection profile and MKI this server answered; `None` when the client did not offer `use_srtp`, no
@@ -1113,12 +1138,21 @@ impl<S: Signer> Server<S> {
             (Some(d), Some(policy)) => srtp::select(policy, d).map_err(Error::Alert)?,
             _ => None,
         };
+        // RFC 8449 section 4: a larger value than this version has is not refused (paragraph 6).
+        let record_limit = match (
+            find(exts, ext::RECORD_SIZE_LIMIT),
+            self.cfg.record_size_limit,
+        ) {
+            (Some(d), Some(_)) => Some(parse_record_size_limit(d)?.min((1 << 14) + 1)),
+            _ => None,
+        };
         Ok(Choice {
             suite,
             group,
             share,
             alpn,
             srtp,
+            record_limit,
         })
     }
 
@@ -1524,6 +1558,12 @@ impl<S: Signer> Server<S> {
                     })
                 })?;
             }
+            if let (Some(_), Some(own)) = (choice.record_limit, self.cfg.record_size_limit) {
+                put_ext(w, ext::RECORD_SIZE_LIMIT, |w| {
+                    w.u16(own);
+                    Ok(())
+                })?;
+            }
             if let Some((_, answer)) = &choice.srtp {
                 put_ext(w, ext::USE_SRTP, |w| {
                     w.bytes(answer);
@@ -1601,6 +1641,10 @@ impl<S: Signer> Server<S> {
             if rrc {
                 self.conn.enable_rrc(self.cfg.rrc_timer_ms);
             }
+        }
+        // Before the flight is cut into records.
+        if let (Some(peer), Some(own)) = (choice.record_limit, self.cfg.record_size_limit) {
+            self.conn.link.set_record_limits(own, peer)?;
         }
         self.conn.link.start_flight(Kind::Main, messages, now)?;
         self.group = key_share.is_some().then_some(NamedGroup(choice.group));

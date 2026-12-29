@@ -255,6 +255,9 @@ impl<A: Authenticator> Client<A> {
         if v13.use_srtp.is_none() {
             v13.use_srtp.clone_from(&v12.use_srtp);
         }
+        // One `record_size_limit` for the one hello, as for `use_srtp`.
+        v13.record_size_limit = v13.record_size_limit.or(v12.tls.record_size_limit);
+        v12.tls.record_size_limit = v13.record_size_limit;
         v13.v12 = Some(V12Offer {
             cipher_suites: v12.tls.cipher_suites.iter().map(|s| s.0).collect(),
             groups: v12.tls.groups.iter().map(|g| g.0).collect(),

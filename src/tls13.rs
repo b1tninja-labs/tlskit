@@ -65,6 +65,7 @@ use crate::auth::{
 use crate::ct;
 use crate::error::{Alert, Error, Result};
 use crate::keylog::{self, KeyLog};
+use crate::record::check_record_size_setting;
 use crate::tls13_kem::{KemClient, KemGroup, KemServer};
 pub use crate::tls13_keys::Secret;
 use crate::tls13_keys::{
@@ -248,13 +249,10 @@ pub enum ClientExtension {
     /// `record_size_limit`, ALPN). The engine does not interpret the server's answer; read it with
     /// [`Handshake::server_extensions`].
     ///
-    /// `record_size_limit` (type 28, RFC 8449) is the exception. It is accepted here only with the value 2^14 + 1
-    /// (`[0x40, 0x01]`), the largest record TLS 1.3 has; a smaller value is `Error::Unsupported`, because no engine
-    /// enforces it on what it receives. (The record layer holds a received record to 2^14 octets of content and
-    /// 2^14 + 256 of ciphertext; it does not count padding, so a padded record whose TLSInnerPlaintext is longer than
-    /// 2^14 + 1 octets is still accepted: `ROADMAP.md`, the open `record_size_limit` row.) The server's answer is
-    /// checked and kept ([`Handshake::peer_record_size_limit`]), [`crate::tls13::Client`] applies it to what it
-    /// sends, and an answer that also holds `max_fragment_length` is `illegal_parameter` (RFC 8449 section 5).
+    /// `record_size_limit` (type 28, RFC 8449) is the exception: it is the same as [`Config::record_size_limit`] (a
+    /// `uint16` from 64 to 2^14 + 1; do not set both). The server's answer is checked and kept
+    /// ([`Handshake::peer_record_size_limit`]), [`crate::tls13::Client`] applies both limits, and an answer that
+    /// also holds `max_fragment_length` is `illegal_parameter` (RFC 8449 section 5).
     Raw {
         /// The extension type.
         typ: u16,
@@ -307,6 +305,11 @@ pub struct Config {
     /// The opt-in key log hook ([`crate::keylog`]): test traffic only. `None` (the default): no secret leaves the
     /// engine this way.
     pub key_log: Option<KeyLog>,
+    /// Advertise `record_size_limit` (RFC 8449): the longest `TLSInnerPlaintext` (content, content type and padding)
+    /// this client takes in a protected record, 64 to 2^14 + 1. A server that answers it is held to it
+    /// (`record_overflow`), and its own limit bounds what the client sends
+    /// ([`Handshake::peer_record_size_limit`]). `None` (the default) offers nothing.
+    pub record_size_limit: Option<u16>,
 }
 
 impl Default for Config {
@@ -348,6 +351,7 @@ impl Default for Config {
             compatibility_mode: false,
             certificate_request: CertificateRequestPolicy::SendEmptyCertificate,
             key_log: None,
+            record_size_limit: None,
         }
     }
 }
@@ -1289,6 +1293,21 @@ impl<A: Authenticator> Handshake<A> {
                 "early data from a client that also offers TLS 1.2",
             ));
         }
+        check_record_size_setting(cfg.record_size_limit)?;
+        if let Some(limit) = cfg.record_size_limit {
+            let at = cfg.extensions.len()
+                - usize::from(matches!(
+                    cfg.extensions.last(),
+                    Some(ClientExtension::PaddingAfterRetry(_))
+                ));
+            cfg.extensions.insert(
+                at,
+                ClientExtension::Raw {
+                    typ: ext::RECORD_SIZE_LIMIT,
+                    data: limit.to_be_bytes().to_vec(),
+                },
+            );
+        }
         Self::validate(&cfg, &inputs, &extra, &legacy, psk.psk_only)?;
         if legacy
             .cipher_suites
@@ -1718,15 +1737,14 @@ impl<A: Authenticator> Handshake<A> {
                     "PSK and early data are offered with ResumeConfig, PskConfig and ClientExtension::EarlyData, and post-handshake auth with ClientExtension::PostHandshakeAuth, never as a raw extension",
                 ));
             }
-            // RFC 8449 section 4: a TLS endpoint must answer a record over the limit it advertised with
-            // `record_overflow`. The receiving side here knows only the protocol's own bounds (2^14 octets of content,
-            // 2^14 + 256 of ciphertext), so the protocol's maximum, 2^14 + 1, is the one value a caller may advertise.
-            // Padding is not counted on receipt, which that value asks for as well: an open row of `ROADMAP.md`.
-            if matches!(e, ClientExtension::Raw { typ, data } if *typ == ext::RECORD_SIZE_LIMIT && data.as_slice() != MAX_RECORD_SIZE_LIMIT.to_be_bytes())
-            {
-                return Err(Error::Unsupported(
-                    "a record_size_limit below 2^14 + 1 is not enforced on receipt and cannot be offered",
-                ));
+            if let ClientExtension::Raw { typ, data } = e {
+                if *typ == ext::RECORD_SIZE_LIMIT {
+                    let limit = <[u8; 2]>::try_from(data.as_slice()).map(u16::from_be_bytes);
+                    let Ok(limit) = limit else {
+                        return Err(Error::Invalid("record_size_limit is a uint16"));
+                    };
+                    check_record_size_setting(Some(limit))?;
+                }
             }
             if seen.contains(&typ) {
                 return Err(Error::Invalid("duplicate extension"));
@@ -2176,6 +2194,22 @@ impl<A: Authenticator> Handshake<A> {
     #[must_use]
     pub const fn peer_record_size_limit(&self) -> Option<u16> {
         self.peer_record_size_limit
+    }
+
+    /// The `record_size_limit` this client advertised ([`Config::record_size_limit`]), once the server has answered
+    /// it: what the records from the server are held to. `None` while not negotiated.
+    #[must_use]
+    pub fn record_size_limit(&self) -> Option<u16> {
+        self.peer_record_size_limit?;
+        self.cfg.extensions.iter().find_map(|e| match e {
+            ClientExtension::Raw {
+                typ: ext::RECORD_SIZE_LIMIT,
+                data,
+            } => <[u8; 2]>::try_from(data.as_slice())
+                .ok()
+                .map(u16::from_be_bytes),
+            _ => None,
+        })
     }
 
     /// The `supported_groups` the server sent in its EncryptedExtensions (RFC 9846 section 4.3.7 paragraph 7): every

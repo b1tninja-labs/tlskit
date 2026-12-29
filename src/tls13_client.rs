@@ -725,7 +725,10 @@ impl<A: Authenticator> Client<A> {
                 self.untaken_auth_answers += 1;
             }
             let r = self.hs.handle_message(&m.encoded);
-            self.apply_record_size_limit()?;
+            if let Err(e) = self.apply_record_size_limit() {
+                self.abort(Alert::RecordOverflow)?;
+                return Err(e);
+            }
             self.pump()?;
             if r.is_ok() && self.hs.awaiting_authentication() {
                 self.events.push_back(Event::AuthenticationNeeded);
@@ -768,7 +771,10 @@ impl<A: Authenticator> Client<A> {
     /// out, so a sender that replaced the one for rejected early data is held to it as well.
     fn apply_record_size_limit(&mut self) -> Result<()> {
         if let Some(limit) = self.hs.peer_record_size_limit() {
-            self.tx.set_max_fragment(usize::from(limit) - 1)?;
+            self.tx.set_record_size_limit(limit)?;
+        }
+        if let Some(own) = self.hs.record_size_limit() {
+            self.rx.set_record_size_limit(own)?;
         }
         Ok(())
     }

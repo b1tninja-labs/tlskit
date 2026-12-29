@@ -190,6 +190,10 @@ DTLS 1.2 is its own matrix (RFC 6347), written by another agent. RFC 5077 (ticke
 | File | Rows | ok | partial | open | na | deviation |
 |---|---|---|---|---|---|---|
 | `rfc9846.tsv` | 412 | 340 | 19 | 0 | 50 | 3 |
+| `rfc8449.tsv` | 15 | 14 | 0 | 0 | 0 | 1 |
+
+`rfc8449.tsv`: RFC 8449, `record_size_limit` (PROPOSED STANDARD, current; it updates RFC 6066), for every TLS 1.2, TLS 1.3 and
+DTLS engine. The one deviation is D35 (opt-in).
 
 `rfc9846.tsv`: RFC 9846, TLS 1.3 (PROPOSED STANDARD, 2026-07, current; it obsoletes RFC 8446, 5246, 5077, 6961, 7627 and 8422
 and updates 5705 and 6066), for the TLS 1.3 client engine and the TLS 1.3 server engine. The statements of RFC 9846 about TLS 1.2

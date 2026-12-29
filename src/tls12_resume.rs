@@ -456,7 +456,10 @@ impl Handshake {
         ct::zeroize(&mut master);
         self.suite = Some((suite, params));
         self.ems = ems;
-        self.fragment = session.max_fragment_length;
+        // RFC 8449 section 5: `record_size_limit` replaces the session's `max_fragment_length`.
+        self.fragment = session
+            .max_fragment_length
+            .filter(|_| self.record_limits.is_none());
         self.read_keys = Some(server_keys);
         let Some(r) = self.resume.as_mut() else {
             return fail(Alert::InternalError, "no resumption state");

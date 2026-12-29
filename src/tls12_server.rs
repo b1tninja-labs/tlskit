@@ -75,6 +75,7 @@ use crate::record::{
     ContentType, DTLS12_VERSION, Endpoint, HandshakeBuffer as RecordHandshakeBuffer, Received,
     RecordVersionPolicy, Tls12Protection, Tls12Receiver, Tls12Sender, Tls12WriteKeys,
 };
+use crate::record::{check_record_size_setting, parse_record_size_limit};
 use crate::rsa::RsaPrivateKey;
 use crate::sha2::{Sha256, Sha384};
 use crate::tls12::{
@@ -278,6 +279,11 @@ pub struct ServerConfig {
     /// The opt-in key log hook ([`crate::keylog`]): test traffic only. `None` (the default): no secret leaves the
     /// engine this way.
     pub key_log: Option<KeyLog>,
+    /// Answer `record_size_limit` (RFC 8449) with this limit, the longest plaintext this server takes in a protected
+    /// record, 64 to 2^14 (a larger value up to 2^14 + 1 is capped). Only a client that offers the extension gets an
+    /// answer; its own limit then bounds what this server sends, and its `max_fragment_length` is ignored. A longer
+    /// record is `record_overflow` (a DTLS server discards it). `None` (the default): the extension is ignored.
+    pub record_size_limit: Option<u16>,
 }
 
 impl ServerConfig {
@@ -307,6 +313,7 @@ impl ServerConfig {
             unrecognized_name: UnrecognizedNamePolicy::default(),
             client_auth: None,
             key_log: None,
+            record_size_limit: None,
         }
     }
 
@@ -399,6 +406,8 @@ struct Hello<'a> {
     status_ocsp: bool,
     /// `max_fragment_length` (RFC 6066 section 4).
     max_fragment: Option<MaxFragmentLength>,
+    /// The `extension_data` of `record_size_limit` (RFC 8449 section 4), read only by a server with a limit.
+    record_size_limit: Option<&'a [u8]>,
     /// `signed_certificate_timestamp` was offered (RFC 6962 section 3.3.1).
     sct: bool,
     /// The `extension_data` of `connection_id` (RFC 9146 section 3), checked only by a DTLS server that offers CIDs.
@@ -485,6 +494,7 @@ fn parse_client_hello(body: &[u8], dtls: bool) -> Step<Hello<'_>> {
         ticket: None,
         status_ocsp: false,
         max_fragment: None,
+        record_size_limit: None,
         sct: false,
         connection_id: None,
         use_srtp: None,
@@ -537,6 +547,7 @@ fn parse_extension<'a>(h: &mut Hello<'a>, t: u16, mut data: Reader<'a>) -> Step<
             };
             h.max_fragment = Some(length);
         }
+        extension_type::RECORD_SIZE_LIMIT => h.record_size_limit = Some(data.peek_rest()),
         extension_type::SERVER_NAME => {
             let mut list = dec(data.vec16())?;
             dec(data.finish())?;
@@ -695,6 +706,9 @@ pub struct ServerHandshake {
     client_authenticated: bool,
     /// The `max_fragment_length` in effect: agreed to in this handshake, or the resumed session's.
     fragment: Option<MaxFragmentLength>,
+    /// [`ServerConfig::record_size_limit`], and once negotiated, this side's and the client's.
+    record_size_limit: Option<u16>,
+    record_limits: Option<(u16, u16)>,
 }
 
 /// What the engine needs to speak DTLS 1.2 instead of TLS 1.2 (see [`ServerHandshake::new_dtls`]).
@@ -741,6 +755,7 @@ impl ServerHandshake {
         if config.cipher_suites.is_empty() {
             return Err(Error::Invalid("no cipher suite"));
         }
+        check_record_size_setting(config.record_size_limit)?;
         if let Some(ca) = &config.client_auth {
             let total: usize = ca.certificate_authorities.iter().map(|n| n.len() + 2).sum();
             // A request must name a scheme TLS 1.2 may carry: the ML-DSA schemes are TLS 1.3 only, and the MD5 and
@@ -832,6 +847,8 @@ impl ServerHandshake {
             client_scheme: None,
             client_authenticated: false,
             fragment: None,
+            record_size_limit: config.record_size_limit,
+            record_limits: None,
         })
     }
 
@@ -841,6 +858,50 @@ impl ServerHandshake {
     pub fn with_client_authenticator(mut self, auth: Box<dyn Authenticator + Send>) -> Self {
         self.authenticator = Some(auth);
         self
+    }
+
+    /// The client's `record_size_limit` (RFC 8449 section 4), once negotiated: the longest plaintext of a protected
+    /// record sent to it. [`Server`] applies it.
+    #[must_use]
+    pub fn peer_record_size_limit(&self) -> Option<u16> {
+        self.record_limits.map(|(_, peer)| peer)
+    }
+
+    /// This server's `record_size_limit`, once negotiated: what the client's protected records are held to.
+    #[must_use]
+    pub fn record_size_limit(&self) -> Option<u16> {
+        self.record_limits.map(|(own, _)| own)
+    }
+
+    /// Agrees to `record_size_limit` when both sides speak it (RFC 8449 section 4).
+    fn negotiate_record_size(&mut self, h: &Hello<'_>) -> Step<()> {
+        self.record_limits = match (self.record_size_limit, h.record_size_limit) {
+            (Some(own), Some(data)) => {
+                let peer = parse_record_size_limit(data).map_err(|error| Fail {
+                    alert: match error {
+                        Error::Alert(a) => a,
+                        _ => Alert::DecodeError,
+                    },
+                    error,
+                })?;
+                // A client's larger value is not refused (paragraph 6); TLS 1.2 has 2^14.
+                Some((own.min(1 << 14), peer.min(1 << 14)))
+            }
+            _ => None,
+        };
+        Ok(())
+    }
+
+    /// The `record_size_limit` of a `ServerHello`, when negotiated.
+    fn write_record_size_answer(&self, w: &mut Writer) -> Result<()> {
+        if let Some((own, _)) = self.record_limits {
+            w.u16(extension_type::RECORD_SIZE_LIMIT);
+            w.vec16(|w| {
+                w.u16(own);
+                Ok(())
+            })?;
+        }
+        Ok(())
     }
 
     /// The `max_fragment_length` in effect once the `ClientHello` is accepted: the server agrees to every legal
@@ -1102,8 +1163,10 @@ impl ServerHandshake {
             random[24..].copy_from_slice(&DOWNGRADE_TLS12);
         }
         self.server_random = random;
-        // RFC 6066 section 1.1: the hello's extension is ignored and not echoed; the session's length applies.
-        self.fragment = found.max_fragment;
+        // RFC 6066 section 1.1: the hello's extension is ignored and not echoed; the session's length applies, unless
+        // `record_size_limit` replaces it (RFC 8449 section 5).
+        self.negotiate_record_size(h)?;
+        self.fragment = found.max_fragment.filter(|_| self.record_limits.is_none());
         let renew = found.by_ticket
             && self
                 .resumption
@@ -1132,6 +1195,7 @@ impl ServerHandshake {
             if let Some(protocol) = &self.selected_alpn {
                 write_alpn_answer(w, protocol)?;
             }
+            self.write_record_size_answer(w)?;
             if renew {
                 w.u16(SESSION_TICKET_EXT);
                 w.u16(0);
@@ -1851,7 +1915,11 @@ impl ServerHandshake {
             random[24..].copy_from_slice(&DOWNGRADE_TLS12);
         }
         self.server_random = random;
-        self.fragment = h.max_fragment.filter(|_| self.dtls.is_none());
+        self.negotiate_record_size(&h)?;
+        // RFC 8449 section 5: with `record_size_limit` negotiated, `max_fragment_length` is ignored.
+        self.fragment = h
+            .max_fragment
+            .filter(|_| self.dtls.is_none() && self.record_limits.is_none());
 
         let ecc = choice.params.kx != KeyExchange::Rsa;
         // A stapled response, only for a client that asked (RFC 6066 section 8: a server MUST NOT send the message
@@ -1894,6 +1962,7 @@ impl ServerHandshake {
                     Ok(())
                 })?;
             }
+            self.write_record_size_answer(w)?;
             if let Some(length) = self.fragment {
                 w.u16(extension_type::MAX_FRAGMENT_LENGTH);
                 w.vec16(|w| {
@@ -2554,6 +2623,12 @@ impl Server {
                         if let Some(length) = self.hs.max_fragment_length() {
                             self.tx.set_max_fragment(length.octets())?;
                             self.rx.set_max_fragment(length.octets())?;
+                        }
+                        if let Some(limit) = self.hs.peer_record_size_limit() {
+                            self.tx.set_record_size_limit(limit)?;
+                        }
+                        if let Some(limit) = self.hs.record_size_limit() {
+                            self.rx.set_record_size_limit(limit)?;
                         }
                     }
                     self.apply(outs)?;
