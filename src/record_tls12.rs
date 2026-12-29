@@ -455,6 +455,15 @@ impl Tls12Cipher {
         }
     }
 
+    /// The most octets a fragment has beyond its plaintext: explicit nonce and tag, or IV, MAC and padding.
+    pub(crate) fn max_expansion(&self) -> usize {
+        match (&self.kind, self.aead()) {
+            (_, Some((aead, explicit_len))) => explicit_len + aead.tag_len(),
+            (Kind::Cbc { mac, .. }, None) => 16 + mac.len() + 16,
+            _ => 0,
+        }
+    }
+
     /// The 12-octet nonce: RFC 5288 section 3 (salt then explicit part) or RFC 7905 section 2 (IV XOR the padded
     /// sequence number).
     fn nonce(&self, explicit: &[u8], seq: u64) -> [u8; 12] {
@@ -835,16 +844,21 @@ impl Tls12Sender {
         if data.is_empty() && ct != ContentType::ApplicationData {
             return Err(Error::Invalid("zero-length fragment"));
         }
-        let mut staged = Vec::with_capacity(data.len() + 64);
-        if data.is_empty() {
-            self.write_one(ct, &[], &mut staged, lend(&mut entropy))?;
+        // Records are sealed straight into `out`, which grows once; a failure part-way cuts it back to where it was.
+        let start = out.len();
+        let records = data.len().div_ceil(self.max_fragment).max(1);
+        let expansion = self.cipher.as_ref().map_or(0, Tls12Cipher::max_expansion);
+        out.reserve(data.len() + records * (TLS_HEADER_LEN + expansion));
+        let r = if data.is_empty() {
+            self.write_one(ct, &[], out, lend(&mut entropy))
         } else {
-            for chunk in data.chunks(self.max_fragment) {
-                self.write_one(ct, chunk, &mut staged, lend(&mut entropy))?;
-            }
+            data.chunks(self.max_fragment)
+                .try_for_each(|chunk| self.write_one(ct, chunk, out, lend(&mut entropy)))
+        };
+        if r.is_err() {
+            out.truncate(start);
         }
-        out.extend_from_slice(&staged);
-        Ok(())
+        r
     }
 
     fn write_one(
@@ -863,7 +877,9 @@ impl Tls12Sender {
         if self.seq == u64::MAX {
             return Err(Error::TooLong("sequence number would wrap"));
         }
-        let mut frag = Vec::new();
+        // The length is not known before the record is sealed: it is written after.
+        let start = out.len();
+        put_tls_header(out, ct, TLS12_VERSION, 0);
         cipher.seal(
             self.seq,
             ct,
@@ -873,11 +889,11 @@ impl Tls12Sender {
                 Some(e) => Some(e),
                 None => entropy_ref(&mut self.entropy),
             },
-            &mut frag,
+            out,
         )?;
-        let len = u16::try_from(frag.len()).map_err(|_| Error::TooLong("record"))?;
-        put_tls_header(out, ct, TLS12_VERSION, len);
-        out.extend_from_slice(&frag);
+        let body = start + TLS_HEADER_LEN;
+        let len = u16::try_from(out.len() - body).map_err(|_| Error::TooLong("record"))?;
+        out[body - 2..body].copy_from_slice(&len.to_be_bytes());
         self.seq += 1;
         Ok(())
     }

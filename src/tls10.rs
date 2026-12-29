@@ -1092,13 +1092,20 @@ impl<A: Authenticator> Client<A> {
         if self.flights.is_empty() {
             self.refusal_queued = false;
         }
+        for end in &mut self.flights {
+            *end -= n;
+        }
+        // The only flight is handed over whole, not copied.
+        if n == self.output.len() {
+            return Some(core::mem::take(&mut self.output));
+        }
         Some(self.output.drain(..n).collect())
     }
 
     fn end_flight(&mut self) {
-        let sealed: usize = self.flights.iter().sum();
-        if self.output.len() > sealed {
-            self.flights.push_back(self.output.len() - sealed);
+        // The last end is all that is needed: summing the flights made many writes before a take quadratic.
+        if self.output.len() > self.flights.back().copied().unwrap_or(0) {
+            self.flights.push_back(self.output.len());
         }
     }
 

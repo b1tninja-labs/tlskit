@@ -332,6 +332,9 @@ pub struct Server<S: Signer> {
     client_auth: Option<ServerAuthState>,
     client_pha_offered: bool,
     client_chain: Vec<Vec<u8>>,
+    client_entries: Vec<Vec<(u16, Vec<u8>)>>,
+    /// The entry extension types the handshake's CertificateRequest asked for.
+    asked: Vec<u16>,
     client_scheme_pending: Option<u16>,
     client_scheme: Option<u16>,
     client_hs: Option<crate::tls13_keys::Secret>,
@@ -420,6 +423,8 @@ impl<S: Signer> Server<S> {
             client_auth: None,
             client_pha_offered: false,
             client_chain: Vec::new(),
+            client_entries: Vec::new(),
+            asked: Vec::new(),
             client_scheme_pending: None,
             client_scheme: None,
             client_hs: None,
@@ -499,6 +504,19 @@ impl<S: Signer> Server<S> {
         }
     }
 
+    /// The entry extensions of the chain in [`Server::client_certificates`], one list per certificate, each as
+    /// `(type, extension_data)`: only types the Authenticator asked for
+    /// ([`Authenticator::certificate_request_extensions`]). Those of a post-handshake answer reach
+    /// [`Authenticator::on_client_certificate_extensions`] only, as its chain reaches the event only.
+    #[must_use]
+    pub fn client_certificate_entry_extensions(&self) -> &[Vec<(u16, Vec<u8>)>] {
+        if self.client_certificates().is_empty() {
+            &[]
+        } else {
+            &self.client_entries
+        }
+    }
+
     /// The scheme of the client's CertificateVerify, once its Finished verified; `None` after a failure.
     #[must_use]
     pub const fn client_signature_scheme(&self) -> Option<u16> {
@@ -550,6 +568,11 @@ impl<S: Signer> Server<S> {
             .cid
             .as_ref()
             .map(|s| (s.own.as_slice(), s.peer.as_slice()))
+    }
+
+    /// Every connection ID this server receives with, for the association table.
+    pub(crate) fn receive_cids(&self) -> Option<(&[u8], &[Vec<u8>])> {
+        self.conn.link.rx.connection_ids()
     }
 
     /// Sends `NewConnectionId` (RFC 9147 section 9); see [`crate::dtls13_client::Client::send_new_connection_ids`].
@@ -614,9 +637,16 @@ impl<S: Signer> Server<S> {
             .pha_server
             .as_mut()
             .ok_or(Error::Invalid("client authentication is not configured"))?;
-        let body = dtls13_auth::certificate_request_body(&context, &pha.state.config)?;
+        let (extra, asked) = pha.state.request_extensions()?;
+        let body = dtls13_auth::certificate_request_body(&context, &pha.state.config, &extra)?;
         let seq = self.conn.link.next_message_seq();
-        pha.add_request(&context, th, &whole(HT_CERTIFICATE_REQUEST, &body)?, seq)?;
+        pha.add_request(
+            &context,
+            th,
+            &whole(HT_CERTIFICATE_REQUEST, &body)?,
+            seq,
+            asked,
+        )?;
         self.conn.link.start_flight(
             Kind::Auth,
             alloc::vec![(HT_CERTIFICATE_REQUEST, body, epoch)],
@@ -1475,8 +1505,10 @@ impl<S: Signer> Server<S> {
                 .is_some_and(|a| !a.config.post_handshake_only);
         if ask {
             let cr = {
-                let a = self.client_auth.as_ref().ok_or(Error::Invalid("auth"))?;
-                dtls13_auth::certificate_request_body(&[], &a.config)?
+                let a = self.client_auth.as_mut().ok_or(Error::Invalid("auth"))?;
+                let (extra, asked) = a.request_extensions()?;
+                self.asked = asked;
+                dtls13_auth::certificate_request_body(&[], &a.config, &extra)?
             };
             push(&mut self.transcript, HT_CERTIFICATE_REQUEST, cr)?;
         }
@@ -1602,17 +1634,20 @@ impl<S: Signer> Server<S> {
     /// The client's Certificate (RFC 9846 section 4.5.1): a chain to be proved by a CertificateVerify, or empty, which
     /// the policy of [`ClientAuthConfig::mode`] accepts or answers with `certificate_required`.
     fn on_client_certificate(&mut self, msg: &Message) -> Result<()> {
-        let mode = self
+        let state = self
             .client_auth
-            .as_ref()
-            .ok_or(Error::Alert(Alert::InternalError))?
-            .config
-            .mode;
-        let chain = dtls13_auth::read_client_certificate(&[], &msg.body, mode)?;
+            .as_mut()
+            .ok_or(Error::Alert(Alert::InternalError))?;
+        let chain =
+            dtls13_auth::read_client_certificate(&[], &msg.body, state.config.mode, &self.asked)?;
+        if let Some(chain) = &chain {
+            state.judge_entries(chain)?;
+        }
         self.transcript.push(&whole(HT_CERTIFICATE, &msg.body)?);
         match chain {
-            Some(c) => {
-                self.client_chain = c;
+            Some((chain, entries)) => {
+                self.client_chain = chain;
+                self.client_entries = entries;
                 self.st = St::WaitClientCertificateVerify;
             }
             None => self.st = St::WaitFinished,

@@ -160,6 +160,35 @@ platform intrinsics (forbidden by `unsafe_code = "forbid"`) or per-record work i
 GHASH aggregation over four blocks and a bitsliced CBC path were not attempted. TLS 1.2 CBC and DTLS CBC throughput
 were not measured.
 
+## The record paths (audit package W3-H)
+
+Measured 2026-12-27 on the machine of "Method", loaded with other builds: one binary before and one after, run in turn
+five times each, the minimum of many batches of 100 calls reported (20 for CBC). Minima repeat within a few percent; single
+runs spread by 30 percent. So only differences of more than about 5 percent mean anything.
+
+| One call (`send_application_data` + output), ChaCha20-Poly1305 | Before, us | After, us |
+|---|---|---|
+| TLS 1.3, 64 octets | 0.363 | 0.304 |
+| TLS 1.2, 64 octets | 0.330 | 0.260 |
+| DTLS 1.2, 64 octets | 0.341 | 0.262 |
+| `tls::Client` (TLS 1.3), 64 octets | 0.387 | 0.307 |
+| TLS 1.3, 1 MiB | 1747 | 1604 |
+| TLS 1.2, 1 MiB | 1935 | 1605 |
+| 16000 writes of 16 octets before one `take_output` (TLS 1.3), ms | 16.0 | 3.8 |
+
+Single writes of 16 KiB (TLS 1.2, 1.3, facade), DTLS 1.2 at 1200 octets and TLS 1.1 AES-CBC at either size did not
+change beyond the noise: the cipher is the cost there. The TLS 1.0/1.1 writer change is kept for the two allocations per
+write it removes, not for a time. The throughput harness above has no case for the facade or for queued writes; these
+came from a temporary test built from its helpers.
+
+Not changed:
+
+* The receive path. Each record's plaintext is copied once, into the `Vec` of its event, and decrypted there; an
+  in-place open over the engine's input buffer would need the same copy to make that `Vec`. What is left is the copy of
+  the caller's octets into the input buffer, about 1 percent beside the fastest AEAD here. Removing the event `Vec` takes
+  a borrowing receive call, which is a public addition. The drivers already pass their read buffer without a copy.
+* The TLS 1.0/1.1 engines still keep their handshake transcript after the handshake.
+
 ## Branch-site counts (`docs/notes/secret-flow.md`)
 
 Re-read after the rewrite: `aes.rs` 15 to 11 (the arithmetic inversion and its constant-matrix loops are gone),

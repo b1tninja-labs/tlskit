@@ -1140,7 +1140,10 @@ Read with `primarysource`; the expected alert of each test is taken from these, 
 | HelloRequest during a handshake is ignored (the default policy departs, D14) | RFC 5246 §7.4, §7.4.1.1 |
 | NewSessionTicket precedes the server's ChangeCipherSpec | RFC 5077 §3.3 |
 | Unknown record types: `unexpected_message` in TLS 1.2; TLS 1.0 and 1.1 say to ignore them (a departure here, `ROADMAP.md` W3-J-5) | RFC 5246 §6; RFC 2246 §6; RFC 4346 §6 |
-| An undecodable unprotected `HelloVerifyRequest` is discarded | RFC 6347 §4.1.2.7, §4.2.1 |
+| An undecodable unprotected `HelloVerifyRequest` is discarded; so is one after the server has sent another message (it asks for a cookie only before its `ServerHello`), or numbered ahead of the next | RFC 6347 §4.1.2.7, §4.2.1, §4.2.2 |
+| After the client's ChangeCipherSpec only its Finished is in order, under the new keys; no application data before it; a renegotiation is refused with a `no_renegotiation` warning | RFC 5246 §7.2.2, §7.4.1.2, §7.4.9; RFC 6347 §4.2.4 |
+| A PSK handshake has no certificate messages; a post-handshake message no request asked for is unexpected | RFC 9846 §2.2, §4, §4.4.2 |
+| No early data after a HelloRetryRequest; DTLS 1.3 has no EndOfEarlyData | RFC 9846 §4.2.2; RFC 9147 §5.6 |
 | An extension response the client did not ask for is `unsupported_extension`; a recognized one in the wrong message is `illegal_parameter` | RFC 9846 §4.3 |
 | DTLS 1.2 `message_seq`, flights, cookie exchange without server state, invalid records, a ClientHello on an existing association | RFC 6347 §4.1.2.7, §4.2.1, §4.2.2, §4.2.4, §4.2.8 |
 | DTLS 1.3 `message_seq`, cookie exchange, invalid records, connection ID messages without a connection ID | RFC 9147 §4.5.2, §5.1, §5.2, §9 |
@@ -1164,6 +1167,31 @@ The primitives are `cryptokit` 0.2.0's (`ed25519`, `ed448`, `x448`, `ccm`, the R
 - RFC 8410: §3, §4, §7 (encodings), §10.1 and §10.3 (the example keys, the vectors of `tlskit-pki/tests/eddsa.rs`).
 - RFC 8017 §3.2 (the CRT representation of an RSA private key).
 
+`tlskit probe` and `dtls connect --dtls-version 1.3` (branch `w3e-cli-diagnostics`) add no code point and no upgrade
+exchange: `probe` offers the values of the IANA reading above (0x1304, 0x1305, 0xC0AC to 0xC0AF, 0x0807, 0x0808, 30), and
+the command runs the engines of the DTLS 1.3 sections of this file. The test certificate `tlskit-cli/tests/data/ed25519.*`
+is a throwaway made with `openssl req -x509 -newkey ed25519`.
+
 - RFC 9325 §4.5 paragraph 6 (a server's RSA certificate has at least 2048 bits). Not applied: the floor held here for a
   peer's RSA key is 1024 bits with an exponent of at most 256 bits, what 0.2.0 of this library had through `cryptokit`
   0.1.0, because `cryptokit` 0.2.0 holds neither.
+
+## DTLS 1.3 association table and Connection IDs (audit package W3-G, 2026-12-27)
+
+Read through `primarysource` `rfc_read`: RFC 9146 (PROPOSED STANDARD, current, updated by RFC 9853) section 6 (RFC 9146
+lines 402-451: the address MUST NOT be replaced unless the datagram verified, is newer in epoch and sequence number than
+the newest received, and a strategy shows the new address receives; paragraph 4, such datagrams are still data) and RFC
+9147 (PROPOSED STANDARD, current, updated by RFC 9853) section 9 (RFC 9147 lines 2227-2343: `NewConnectionId`, paragraph
+3; a new CID on a new path, paragraph 6). `rfc_info` and `rfc_outline` for RFC 9853. That the CID replaces the address as
+the lookup key (RFC 9146 section 3) and the check itself (RFC 9853 section 5) are as cited under the earlier Connection ID
+sections above and were not read again. Preferring an association held at the source address, and not taking over an
+occupied address, are this crate's decisions.
+## Certificate entry extensions (branch `w3i-cert-entry-extensions`, 2026-12-27)
+
+Through `rfc_read` of RFC 9846: section 4.3 paragraph 8 (the server answers in `Certificate`; `CertificateRequest` carries
+the server's requests), paragraph 9 (a response to nothing requested MUST abort with `unsupported_extension`), paragraph
+10 and table 1 (a recognised extension in a message the table does not allow is `illegal_parameter`; `status_request`,
+`delegated_credential` and `transparency_info` are CH, CR, CT), paragraph 13 (no type twice in a block), section 4.5.1
+paragraph 6 (a client's entry extensions correspond to those of the `CertificateRequest`, a server's to the ClientHello)
+and section 4.5.1.1 paragraph 3 (an empty `status_request` in a `CertificateRequest`). RFC 6962, RFC 9162 and RFC 9345
+were not read for this change: no SCT or delegated credential is parsed.

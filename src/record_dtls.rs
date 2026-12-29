@@ -508,10 +508,24 @@ impl DtlsSender {
         if e.seq > MAX_SEQUENCE {
             return Err(Error::TooLong("sequence number would wrap"));
         }
-        let mut frag = Vec::with_capacity(total);
-        let mut outer = ct.to_u8();
-        let mut record_cid: &[u8] = &[];
-        let version = if let Some(c) = &e.cipher {
+        let protected_cid = cid.filter(|_| e.cipher.is_some());
+        let (outer, record_cid) = protected_cid.map_or((ct.to_u8(), &[][..]), |c| (TLS12_CID, c));
+        let version = if e.cipher.is_some() {
+            DTLS12_VERSION
+        } else {
+            plaintext_version
+        };
+        // The record is built straight into `out`, its length written last; a failure cuts `out` back.
+        let start = out.len();
+        out.reserve(total);
+        out.push(outer);
+        out.extend_from_slice(&version.to_be_bytes());
+        out.extend_from_slice(&epoch.to_be_bytes());
+        out.extend_from_slice(&e.seq.to_be_bytes()[2..]);
+        out.extend_from_slice(record_cid);
+        out.extend_from_slice(&[0, 0]);
+        let body = out.len();
+        let sealed = if let Some(c) = &e.cipher {
             let seq64 = (u64::from(epoch) << 48) | e.seq;
             if let Some(cid) = cid {
                 // RFC 9146 section 4: DTLSInnerPlaintext = content, real_type, zeros; the CID joins the MAC input or
@@ -528,10 +542,8 @@ impl DtlsSender {
                     },
                     &inner,
                     entropy_ref(&mut self.entropy),
-                    &mut frag,
-                )?;
-                outer = TLS12_CID;
-                record_cid = cid;
+                    out,
+                )
             } else {
                 c.seal(
                     seq64,
@@ -539,22 +551,22 @@ impl DtlsSender {
                     DTLS12_VERSION,
                     data,
                     entropy_ref(&mut self.entropy),
-                    &mut frag,
-                )?;
+                    out,
+                )
             }
-            DTLS12_VERSION
         } else {
-            frag.extend_from_slice(data);
-            plaintext_version
+            out.extend_from_slice(data);
+            Ok(())
         };
-        let len = u16::try_from(frag.len()).map_err(|_| Error::TooLong("record"))?;
-        out.push(outer);
-        out.extend_from_slice(&version.to_be_bytes());
-        out.extend_from_slice(&epoch.to_be_bytes());
-        out.extend_from_slice(&e.seq.to_be_bytes()[2..]);
-        out.extend_from_slice(record_cid);
-        out.extend_from_slice(&len.to_be_bytes());
-        out.extend_from_slice(&frag);
+        let len = sealed
+            .and_then(|()| u16::try_from(out.len() - body).map_err(|_| Error::TooLong("record")));
+        match len {
+            Ok(len) => out[body - 2..body].copy_from_slice(&len.to_be_bytes()),
+            Err(err) => {
+                out.truncate(start);
+                return Err(err);
+            }
+        }
         e.seq += 1;
         Ok(())
     }

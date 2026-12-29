@@ -282,7 +282,8 @@ fn the_version_list_is_what_the_library_builds() {
         .collect();
     assert_eq!(offered, default_codes);
     assert_eq!(tlskit_cli::names::version_field(listed[4].code), "DTLS 1.2");
-    assert_eq!(listed[5].class, "library");
+    assert_eq!(listed[5].class, "opt-in");
+    assert_eq!(listed[5].versions, ["dtls connect"]);
 }
 
 #[test]

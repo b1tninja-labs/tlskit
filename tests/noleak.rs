@@ -1254,6 +1254,12 @@ const INVENTORY: &[(&str, &str, Class, &str)] = &[
     ),
     (
         "auth.rs",
+        "CertificateEntryExtensions",
+        Class::Public,
+        "what a peer sent: its chain and the extensions of each certificate entry",
+    ),
+    (
+        "auth.rs",
         "RawPublicKeyAuth",
         Class::Public,
         "what a peer sent: its public key (a SubjectPublicKeyInfo), the signed content and the signature",

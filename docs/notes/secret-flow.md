@@ -552,6 +552,12 @@ length against the negotiated maximum, made only after the record has authentica
 certificates, public keys and pin texts and verify a signature: every value is public, a pin being the hash of a public key,
 so the digests are compared with `==` and the base64 is not constant-time. No private key or other secret reaches them.
 
+One more each in `record_tls10.rs` and `record_tls12.rs` came with writing records straight into the caller's buffer
+(`docs/notes/perf.md`): the writers cut the buffer back to its length at entry on a failure (`if r.is_err()`, the outcome
+of a length, sequence number or entropy check, all public), and `record_tls12` sizes the space it reserves by a `match`
+on the negotiated suite (public). No new branch reads a key or a plaintext octet. A failed write can leave unencrypted
+octets in the spare capacity of the caller's buffer, as it left them before in a temporary that was freed unwiped.
+
 `srtp.rs` (DTLS-SRTP, RFC 5764) holds the exported SRTP master keys and salts: it splits one block at offsets fixed by the
 negotiated (public) profile, compares no secret and wipes the block on drop.
 
@@ -597,8 +603,8 @@ see a new `==` on a secret in an `engine` file.
 | `src/prf.rs` | secret | 4 | 0 |
 | `src/record.rs` | engine | - | 0 |
 | `src/record_dtls.rs` | engine | - | 0 |
-| `src/record_tls10.rs` | secret | 56 | 0 |
-| `src/record_tls12.rs` | secret | 125 | 1 |
+| `src/record_tls10.rs` | secret | 57 | 0 |
+| `src/record_tls12.rs` | secret | 126 | 1 |
 | `src/record_tls13.rs` | engine | - | 0 |
 | `src/resume.rs` | engine | - | 1 |
 | `src/sigverify.rs` | public | - | 0 |
@@ -662,7 +668,7 @@ Read against the questions of this note when `md5`, `tls10`, `tls10_msg`, `recor
 * `md5.rs` (class `secret`, 7 branch sites): the compression has no branch and no table index on the input (round selectors are loop counters, the
   schedule is indexed by `i`-derived constants); the branches are the buffering of the public length. It hashes HMAC key pads and the pre-master
   and master secrets inside HMAC only. The constant-time claim is the structural one of `sha1`; nothing was measured.
-* `record_tls10.rs` (`secret`, 56 sites): the CBC receive path calls `record_tls12::open_cbc_body`, the function of the TLS 1.2 path (padding scan over 255 positions,
+* `record_tls10.rs` (`secret`, 57 sites): the CBC receive path calls `record_tls12::open_cbc_body`, the function of the TLS 1.2 path (padding scan over 255 positions,
   MAC at every candidate length, selection by mask, one `BAD_MAC`); the legacy receiver adds only public decisions (version, length, content type, an
   empty record) and the IV residue taken from the ciphertext as received. The sender's branches are on public lengths. The unit test that counts the hash work
   (`record_tls12::tests::cbc_work_does_not_depend_on_the_padding`) covers `open_cbc_body` through `open_cbc`; no counting test covers the legacy receiver's call
@@ -696,7 +702,7 @@ Read against the questions below when `dtls13` and `dtls13_keys` were added:
 * `dtls13_handshake.rs` (`engine`, now one `ct::eq`; 2026-12-06): the one added comparison is the 8-octet cookie of a return routability answer against the one the check sent (RFC 9853
   section 5.4: a public value, a wrong one is discarded silently, so the constant-time comparison is for uniformity and costs nothing).
 * `dtls13_assoc.rs` (`engine`, no `ct::eq`; 2026-12-06): the caller-side association table. It holds engines and routes datagrams by the caller's address key and by the plaintext
-  header of a ClientHello (public fields); no secret is read, compared or branched on here.
+  header of a ClientHello (public fields); no secret is read, compared or branched on here. Since 2026-12-27 it also routes by the Connection ID, which is sent in the clear.
 * `dtls13_auth.rs` (`engine`, one `ct::eq`; 2026-12-06): the client's signing goes through `ClientSigner::sign` (the caller's key, never read here); the one comparison of a secret-derived value is
   the Finished of a post-handshake response (`ct::eq` over a MAC, then `decrypt_error`); request contexts and chains are public.
 * `dtls13_psk.rs` (`engine`, one `ct::eq`; 2026-12-06, `docs/notes/dtls13-rest.md`): the PSKs, the binder keys and the early traffic secret are `Secret` values or `resume::Secret`s

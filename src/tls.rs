@@ -2160,14 +2160,13 @@ impl<A: Authenticator> Client<A> {
 
     /// The octets to send, emptied by the call.
     pub fn take_output(&mut self) -> Vec<u8> {
-        let mut o = core::mem::take(&mut self.out);
-        match &mut self.inner {
-            Inner::Tls13(c) => o.extend_from_slice(&c.take_output()),
-            Inner::Tls12(c) => o.extend_from_slice(&c.take_output()),
-            Inner::Legacy(c) => o.extend_from_slice(&c.take_output()),
-            Inner::Failed | Inner::Pending(_) => {}
-        }
-        o
+        let engine = match &mut self.inner {
+            Inner::Tls13(c) => c.take_output(),
+            Inner::Tls12(c) => c.take_output(),
+            Inner::Legacy(c) => c.take_output(),
+            Inner::Failed | Inner::Pending(_) => Vec::new(),
+        };
+        after(core::mem::take(&mut self.out), engine)
     }
 
     /// The next event, if any.
@@ -3301,13 +3300,12 @@ impl<S: tls13_server::Signer> Server<S> {
 
     /// The octets to send, emptied by the call.
     pub fn take_output(&mut self) -> Vec<u8> {
-        let mut o = core::mem::take(&mut self.out);
-        match &mut self.state {
-            ServerState::Tls13(s) => o.extend_from_slice(&s.take_output()),
-            ServerState::Tls12(s) => o.extend_from_slice(&s.take_output()),
-            ServerState::Undecided { .. } | ServerState::Failed => {}
-        }
-        o
+        let engine = match &mut self.state {
+            ServerState::Tls13(s) => s.take_output(),
+            ServerState::Tls12(s) => s.take_output(),
+            ServerState::Undecided { .. } | ServerState::Failed => Vec::new(),
+        };
+        after(core::mem::take(&mut self.out), engine)
     }
 
     /// The next event, if any.
@@ -3490,6 +3488,16 @@ impl<S: tls13_server::Signer> Server<S> {
             ServerState::Failed => true,
         }
     }
+}
+
+/// What the facade has queued itself, then what the engine has. With nothing of its own (every send of an established
+/// connection) the engine's buffer is handed on as it is, not copied.
+fn after(mut own: Vec<u8>, engine: Vec<u8>) -> Vec<u8> {
+    if own.is_empty() {
+        return engine;
+    }
+    own.extend_from_slice(&engine);
+    own
 }
 
 fn event_of_tls13(e: tls13::Event) -> Event {

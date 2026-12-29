@@ -1724,7 +1724,7 @@ fn probed(
 
 /// `probe` asks about `ecdsa_secp521r1_sha512` and the three `rsa_pss_pss_*` schemes, and whether the server staples an OCSP
 /// response, in TLS 1.3 and TLS 1.2 (the legacy engine does not read the message and is not asked). The output stays
-/// bounded: one line per candidate, 47 attempts against a server that speaks both versions.
+/// bounded: one line per candidate, 65 attempts against a server that speaks both versions.
 #[test]
 fn probe_reports_p521_and_pss_pss_schemes_and_certificate_status() {
     let dir = std::env::temp_dir().join(format!("tlskit-cli-probe-ocsp-{}", std::process::id()));
@@ -1744,8 +1744,8 @@ fn probe_reports_p521_and_pss_pss_schemes_and_certificate_status() {
         .iter()
         .filter(|j| j.get("event").and_then(|e| e.str()) == Some("probe"))
         .count();
-    // 47 before the six ML-KEM groups were added to the TLS 1.3 group candidates.
-    assert_eq!(attempts, 53, "one line per candidate, bounded");
+    // Versions 2; TLS 1.3: 5 suites, 15 groups, 11 schemes, status; TLS 1.2: 10 suites, 5 groups, 14 schemes, status.
+    assert_eq!(attempts, 65, "one line per candidate, bounded");
     for v in ["TLS 1.3", "TLS 1.2"] {
         assert_eq!(
             probed(&lines, "sigalg", "ecdsa_secp521r1_sha512", v)

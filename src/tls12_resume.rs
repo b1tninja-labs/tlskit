@@ -546,6 +546,9 @@ impl Handshake {
             out.push(Output::Handshake(finished));
         }
         self.state = HsState::Established;
+        // Nothing hashes the handshake again (renegotiation is refused): the copy of every message, the certificate
+        // chain among them, is not kept for the life of the connection.
+        self.transcript = Vec::new();
         self.capture_session();
         out.push(Output::Established);
         Ok(out)

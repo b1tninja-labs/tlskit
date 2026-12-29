@@ -146,7 +146,7 @@ pub struct Client<A: Authenticator> {
     /// Our `close_notify` has been written: nothing more is (RFC 9846, section 6.1).
     write_closed: bool,
     output: Vec<u8>,
-    /// Lengths of the flights already delimited at the front of `output` (see [`Client::take_flight`]).
+    /// Where each flight delimited in `output` ends (see [`Client::take_flight`]).
     flights: VecDeque<usize>,
     /// Post-handshake authentication answers queued since the output was last taken (see
     /// [`MAX_UNTAKEN_AUTH_ANSWERS`]).
@@ -561,14 +561,21 @@ impl<A: Authenticator> Client<A> {
         if self.flights.is_empty() {
             self.untaken_auth_answers = 0;
         }
+        for end in &mut self.flights {
+            *end -= n;
+        }
+        // The only flight is handed over whole, not copied.
+        if n == self.output.len() {
+            return Some(core::mem::take(&mut self.output));
+        }
         Some(self.output.drain(..n).collect())
     }
 
     /// Delimits the octets queued since the last flight as one flight.
     fn end_flight(&mut self) {
-        let sealed: usize = self.flights.iter().sum();
-        if self.output.len() > sealed {
-            self.flights.push_back(self.output.len() - sealed);
+        // The last end is all that is needed: summing the flights made many writes before a take quadratic.
+        if self.output.len() > self.flights.back().copied().unwrap_or(0) {
+            self.flights.push_back(self.output.len());
         }
     }
 

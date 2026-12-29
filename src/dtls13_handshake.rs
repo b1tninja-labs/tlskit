@@ -1821,7 +1821,8 @@ mod tests {
         });
         let mut th = crate::tls13_keys::Transcript::new(HashAlg::Sha256);
         th.update(b"context");
-        pha.add_request(b"ctx", th, b"request", 0).unwrap();
+        pha.add_request(b"ctx", th, b"request", 0, Vec::new())
+            .unwrap();
         c.pha_server = Some(pha);
         c.base_transcript = Some(crate::tls13_keys::Transcript::new(HashAlg::Sha256));
         // The Certificate of a response: empty context length byte, the context, an empty list... one entry.

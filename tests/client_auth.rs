@@ -509,7 +509,14 @@ struct Auth {
     server_point: Vec<u8>,
     client_points: Vec<Vec<u8>>,
     reject_client: Option<Alert>,
+    /// What a server using this adds to its CertificateRequest.
+    request: Vec<(u16, Vec<u8>)>,
+    reject_entries: Option<Alert>,
+    /// The entry extensions of each client Certificate the server showed.
+    client_entries: Arc<Mutex<Vec<Entries>>>,
 }
+
+type Entries = Vec<Vec<(u16, Vec<u8>)>>;
 
 impl Auth {
     fn new() -> Self {
@@ -518,6 +525,9 @@ impl Auth {
             server_point: point(&server_key()),
             client_points: vec![point(&client_key())],
             reject_client: None,
+            request: Vec::new(),
+            reject_entries: None,
+            client_entries: Arc::default(),
         }
     }
 
@@ -539,6 +549,20 @@ impl Authenticator for Auth {
             Ok(()) => Verdict::Accept,
             Err(_) => Verdict::Reject(Alert::DecryptError),
         }
+    }
+
+    fn certificate_request_extensions(&mut self) -> Vec<(u16, Vec<u8>)> {
+        self.request.clone()
+    }
+
+    fn on_client_certificate_extensions(
+        &mut self,
+        e: &tlskit::auth::CertificateEntryExtensions<'_>,
+    ) -> Verdict {
+        assert_eq!(e.certificates.len(), e.entries.len());
+        assert_eq!(e.version, ProtocolVersion::Tls13);
+        self.client_entries.lock().unwrap().push(e.entries.to_vec());
+        self.reject_entries.map_or(Verdict::Accept, Verdict::Reject)
     }
 
     fn authenticate_client(&mut self, a: &ClientAuth<'_>) -> Verdict {
@@ -3864,4 +3888,114 @@ fn tls12_the_abort_policy_is_not_consulted_when_a_credential_fits() {
     let o = pump(&mut client, &mut server);
     assert!(o.client.is_none() && o.server.is_none(), "{o:?}");
     assert!(server.handshake().client_authenticated());
+}
+
+// ---- entry extensions of a client's Certificate (RFC 9846 sections 4.3 and 4.5.1) -----------------------------------
+
+/// The CertificateStatus a client staples: type ocsp(1) and the response.
+const STAPLE: [u8; 8] = [1, 0, 0, 4, b'o', b'c', b's', b'p'];
+
+fn asking(extensions: Vec<(u16, Vec<u8>)>) -> Auth {
+    let mut auth = Auth::new();
+    auth.request = extensions;
+    auth
+}
+
+/// A client Certificate message whose first entry carries `typ`.
+fn certificate_with_entry_extension(typ: u16) -> Vec<u8> {
+    let mut list = Vec::new();
+    for (i, c) in client_chain().iter().enumerate() {
+        list.extend_from_slice(&tls13_peer::vec24(c));
+        let exts = if i == 0 {
+            tls13_peer::ext(typ, b"data")
+        } else {
+            Vec::new()
+        };
+        list.extend_from_slice(&tls13_peer::vec16(&exts));
+    }
+    let mut body = tls13_peer::vec8(&[]);
+    body.extend_from_slice(&tls13_peer::vec24(&list));
+    tls13_peer::frame(11, &body)
+}
+
+#[test]
+fn tls13_a_server_reads_the_entry_extensions_it_asked_the_client_for() {
+    let auth = asking(vec![(5, Vec::new())]);
+    let credential = ec_credential().with_ocsp_response(b"ocsp".to_vec());
+    let mut client = facade(v13(), &auth, vec![credential]);
+    let mut server = server13(&auth, required());
+    let o = pump(&mut client, &mut server);
+    assert!(o.client.is_none() && o.server.is_none(), "{o:?}");
+    let expected: Entries = vec![vec![(5, STAPLE.to_vec())], vec![]];
+    assert_eq!(
+        *auth.client_entries.lock().unwrap(),
+        std::slice::from_ref(&expected)
+    );
+    assert_eq!(
+        server.handshake().client_certificate_entry_extensions(),
+        expected.as_slice()
+    );
+}
+
+#[test]
+fn tls13_a_server_judges_only_requested_entry_extensions() {
+    // A type the table does not list (18, signed_certificate_timestamp) passes only when it was asked for.
+    let auth = asking(vec![(18, Vec::new())]);
+    let mut p = pair_with(&auth, vec![ec_credential()], required(), false);
+    let cert = certificate_with_entry_extension(18);
+    assert_eq!(deliver(&mut p.s, std::slice::from_ref(&cert)), None);
+    assert_eq!(
+        auth.client_entries.lock().unwrap()[0][0],
+        [(18, b"data".to_vec())]
+    );
+    assert!(
+        p.s.client_certificate_entry_extensions().is_empty(),
+        "not proved yet"
+    );
+    let mut p = pair(required());
+    assert_eq!(
+        deliver(&mut p.s, &[cert]),
+        Some(Alert::UnsupportedExtension)
+    );
+    // key_share is listed for other messages: illegal_parameter, asked or not.
+    let mut p = pair_with(&auth, vec![ec_credential()], required(), false);
+    let cert = certificate_with_entry_extension(51);
+    assert_eq!(deliver(&mut p.s, &[cert]), Some(Alert::IllegalParameter));
+    // The verdict of the hook is the alert.
+    let mut auth = asking(vec![(18, Vec::new())]);
+    auth.reject_entries = Some(Alert::AccessDenied);
+    let mut p = pair_with(&auth, vec![ec_credential()], required(), false);
+    let cert = certificate_with_entry_extension(18);
+    assert_eq!(deliver(&mut p.s, &[cert]), Some(Alert::AccessDenied));
+}
+
+#[test]
+fn tls13_a_server_refuses_to_request_what_no_certificate_entry_may_carry() {
+    for bad in [
+        vec![(51, Vec::new())],
+        vec![(13, Vec::new())],
+        vec![(18, Vec::new()), (18, Vec::new())],
+    ] {
+        let auth = asking(bad);
+        let mut client = facade(v13(), &auth, vec![ec_credential()]);
+        let mut server = server13(&auth, required());
+        let o = pump(&mut client, &mut server);
+        assert_eq!(alert_of(&o.server), Some(Alert::InternalError), "{o:?}");
+    }
+}
+
+#[test]
+fn tls13_post_handshake_entry_extensions_reach_the_server() {
+    let auth = asking(vec![(5, Vec::new())]);
+    let credential = ec_credential().with_ocsp_response(b"ocsp".to_vec());
+    let mut p = pair_with(&auth, vec![credential], pha_server_config(), true);
+    assert_eq!(deliver(&mut p.s, &p.flight), None);
+    assert!(p.s.client_certificate_entry_extensions().is_empty());
+    let (_, answer) = ask(&mut p, &[7; 8]);
+    assert_eq!(deliver(&mut p.s, &answer), None);
+    assert_eq!(auth.client_entries.lock().unwrap().len(), 1);
+    assert_eq!(
+        p.s.client_certificate_entry_extensions()[0],
+        [(5, STAPLE.to_vec())]
+    );
 }

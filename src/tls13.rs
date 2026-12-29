@@ -58,8 +58,9 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use crate::auth::{
-    Authenticator, CertificateRequestInfo, CertificateStatus, CertificateType, ClientCredential,
-    ProtocolVersion, RawPublicKeyAuth, ServerAuth, SignatureScheme, Verdict, select_credential,
+    Authenticator, CertificateEntryExtensions, CertificateRequestInfo, CertificateStatus,
+    CertificateType, ClientCredential, ProtocolVersion, RawPublicKeyAuth, ServerAuth,
+    SignatureScheme, Verdict, select_credential,
 };
 use crate::ct;
 use crate::error::{Alert, Error, Result};
@@ -3075,6 +3076,19 @@ impl<A: Authenticator> Handshake<A> {
                 Verdict::Reject(a) => return Err(alert(a)),
                 Verdict::Defer => return Err(alert(Alert::InternalError)),
             }
+        }
+        let verdict = self
+            .auth
+            .on_server_certificate_extensions(&CertificateEntryExtensions {
+                version: ProtocolVersion::Tls13,
+                server_name: self.cfg.server_name.as_deref(),
+                certificates: self.chain.iter().map(Vec::as_slice).collect(),
+                entries: &self.seen.entries,
+            });
+        match verdict {
+            Verdict::Accept => {}
+            Verdict::Reject(a) => return Err(alert(a)),
+            Verdict::Defer => return Err(alert(Alert::InternalError)),
         }
         self.transcript_mut()?.update(raw);
         self.state = State::WaitCertificateVerify;

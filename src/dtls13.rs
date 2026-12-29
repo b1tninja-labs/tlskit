@@ -920,6 +920,11 @@ impl Dtls13Receiver {
         Ok(())
     }
 
+    /// The connection IDs accepted: the one set, and those added. `None` when none was negotiated.
+    pub(crate) fn connection_ids(&self) -> Option<(&[u8], &[Vec<u8>])> {
+        (!self.cid.is_empty()).then_some((self.cid.as_slice(), self.extra_cids.as_slice()))
+    }
+
     /// Stops accepting `cid` (a connection ID the peer will not use again).
     pub fn retire_connection_id(&mut self, cid: &[u8]) {
         self.extra_cids.retain(|c| c != cid);

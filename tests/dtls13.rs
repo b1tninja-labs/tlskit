@@ -5915,3 +5915,256 @@ fn a_second_key_update_is_acknowledged_from_the_lower_epoch() {
         );
     }
 }
+
+// ---- The association table routes by Connection ID (RFC 9146 sections 3 and 6, RFC 9147 section 9) ----
+
+type CidTable = tlskit::dtls13_assoc::AssociationTable<&'static str, EcdsaServer>;
+type CidClient = tlskit::dtls13_client::Client<Auth>;
+
+/// Runs one client, at `addr`, against the table until both are quiet. Every datagram of the table goes to it.
+fn cid_table_pump(
+    table: &mut CidTable,
+    client: &mut CidClient,
+    addr: &'static str,
+    scid: u8,
+    seed: u64,
+    rrc: bool,
+) {
+    for _ in 0..40 {
+        let mut moved = false;
+        while let Some(d) = client.poll_transmit() {
+            moved = true;
+            table
+                .handle_datagram(&addr, 6_000, &d, || {
+                    let mut s = server_cfg(1200);
+                    s.connection_id = Some(vec![scid]);
+                    s.rrc = rrc;
+                    Ok(new_server(s, seed))
+                })
+                .unwrap();
+        }
+        while let Some((to, d)) = table.poll_transmit() {
+            assert_eq!(to, addr);
+            moved = true;
+            client.handle_datagram(6_000, &d).unwrap();
+        }
+        while table.poll_event().is_some() {}
+        if !moved {
+            break;
+        }
+    }
+}
+
+/// A client with the CID `ccid` that completed its handshake with the table at `addr`.
+fn cid_table_client(
+    table: &mut CidTable,
+    addr: &'static str,
+    ccid: u8,
+    scid: u8,
+    seed: u64,
+    rrc: bool,
+) -> CidClient {
+    let mut c = client_cfg(1200);
+    c.connection_id = Some(vec![ccid; 4]);
+    c.rrc = rrc;
+    let mut client = new_client(c, seed);
+    cid_table_pump(table, &mut client, addr, scid, seed + 1, rrc);
+    assert!(table.active(&addr).unwrap().is_established());
+    while client.poll_event().is_some() {}
+    client
+}
+
+/// Feeds a datagram that must not need a new engine.
+fn cid_feed(table: &mut CidTable, from: &'static str, d: &[u8]) -> tlskit::dtls13_assoc::Delivery {
+    table
+        .handle_datagram(&from, 6_000, d, || panic!("no engine for a CID record"))
+        .unwrap()
+}
+
+fn cid_sends(table: &mut CidTable) -> Vec<(&'static str, Vec<u8>)> {
+    std::iter::from_fn(|| table.poll_transmit()).collect()
+}
+
+/// The application data the table's associations reported, with the address each is held at.
+fn cid_data(table: &mut CidTable) -> Vec<(&'static str, Vec<u8>)> {
+    std::iter::from_fn(|| table.poll_event())
+        .filter_map(|(k, e)| match e {
+            tlskit::dtls13_server::Event::ApplicationData(d) => Some((k, d)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// After a NAT rebinding the CID finds the association, and the table moves it only when the datagram authenticated, is
+/// newer than every one before and the new address answered the return routability check.
+#[test]
+fn association_table_routes_by_connection_id_and_moves_only_after_a_check() {
+    use tlskit::dtls13_assoc::Delivery;
+    let mut table = CidTable::new(4).with_connection_id_len(1);
+    let mut client = cid_table_client(&mut table, "A", 0xC1, 0x51, 900, true);
+    let old = datagram(&mut client, b"old");
+    let new = datagram(&mut client, b"new");
+    let mut bent = new.clone();
+    *bent.last_mut().unwrap() ^= 1;
+
+    // Damaged, then not newer: nothing moves and nothing is asked of the new address.
+    assert_eq!(cid_feed(&mut table, "B", &bent), Delivery::Existing);
+    assert!(cid_sends(&mut table).is_empty() && table.candidates().next().is_none());
+    cid_feed(&mut table, "A", &new);
+    cid_feed(&mut table, "B", &old);
+    assert!(cid_sends(&mut table).is_empty() && table.candidates().next().is_none());
+    // Data all the same (RFC 9146 section 6 paragraph 4).
+    assert_eq!(
+        cid_data(&mut table),
+        [("A", b"new".to_vec()), ("A", b"old".to_vec())]
+    );
+
+    // Newer: delivered, the challenge goes to the new address, the association stays where it was.
+    let d = datagram(&mut client, b"from B");
+    assert_eq!(cid_feed(&mut table, "B", &d), Delivery::Existing);
+    assert_eq!(cid_data(&mut table), [("A", b"from B".to_vec())]);
+    assert_eq!(table.candidates().collect::<Vec<_>>(), [(&"A", &"B")]);
+    assert_eq!(table.len(), 1);
+    table
+        .active_mut(&"A")
+        .unwrap()
+        .send_application_data(6_000, b"reply")
+        .unwrap();
+    let out = cid_sends(&mut table);
+    assert_eq!(out.iter().map(|o| o.0).collect::<Vec<_>>(), ["B", "A"]);
+    assert!(out[0].1.len() <= 3 * d.len());
+
+    // The answer from the new address moves it.
+    let response = answer(&mut client, &out[0].1);
+    cid_feed(&mut table, "B", &response);
+    assert!(table.active(&"A").is_none() && table.active(&"B").is_some());
+    assert_eq!(table.len(), 1);
+    table
+        .active_mut(&"B")
+        .unwrap()
+        .send_application_data(6_000, b"after")
+        .unwrap();
+    assert_eq!(cid_sends(&mut table)[0].0, "B");
+    let d = datagram(&mut client, b"more");
+    cid_feed(&mut table, "B", &d);
+    assert_eq!(cid_data(&mut table), [("B", b"more".to_vec())]);
+    // The client's own check is answered through the table.
+    client.begin_path_validation(6_000, false).unwrap();
+    let challenge = client.poll_path_probe().unwrap();
+    cid_feed(&mut table, "B", &challenge);
+    let out = cid_sends(&mut table);
+    assert_eq!(out.iter().map(|o| o.0).collect::<Vec<_>>(), ["B"]);
+    client.handle_datagram(6_000, &out[0].1).unwrap();
+    assert!(
+        std::iter::from_fn(|| client.poll_event()).any(|e| matches!(
+            e,
+            tlskit::dtls13_client::Event::PathValidation(
+                tlskit::dtls13_client::PathOutcome::Validated
+            )
+        )),
+        "the client's check ended"
+    );
+}
+
+/// Without `rrc` the application tests the address. An address another association is held at is not taken over, and
+/// without `with_connection_id_len` the table finds an association by its address only.
+#[test]
+fn association_table_address_confirmation_and_occupied_addresses() {
+    use tlskit::dtls13_assoc::Delivery;
+    for rrc in [false, true] {
+        let mut table = CidTable::new(4).with_connection_id_len(1);
+        let mut one = cid_table_client(&mut table, "A", 0xC1, 0x51, 910, rrc);
+        let _two = cid_table_client(&mut table, "C", 0xC2, 0x52, 920, rrc);
+        let d = datagram(&mut one, b"moved onto C");
+        assert_eq!(cid_feed(&mut table, "C", &d), Delivery::Existing);
+        assert_eq!(cid_data(&mut table), [("A", b"moved onto C".to_vec())]);
+        if rrc {
+            let out = cid_sends(&mut table);
+            let response = answer(&mut one, &out[0].1);
+            cid_feed(&mut table, "C", &response);
+        } else {
+            assert!(!table.confirm_address(&"C"));
+        }
+        assert!(table.active(&"A").is_some() && table.active(&"C").is_some());
+        assert_eq!(table.len(), 2);
+
+        let d = datagram(&mut one, b"to B");
+        cid_feed(&mut table, "B", &d);
+        if !rrc {
+            assert!(cid_sends(&mut table).is_empty());
+            assert!(!table.confirm_address(&"Z"));
+            assert!(table.confirm_address(&"B"));
+            assert!(table.active(&"A").is_none() && table.active(&"B").is_some());
+            // The CID follows: from yet another address it is still found.
+            let d = datagram(&mut one, b"from D");
+            assert_eq!(cid_feed(&mut table, "D", &d), Delivery::Existing);
+        }
+    }
+    let mut table = CidTable::new(4);
+    let mut client = cid_table_client(&mut table, "A", 0xC1, 0x51, 930, true);
+    let d = datagram(&mut client, b"x");
+    assert_eq!(cid_feed(&mut table, "B", &d), Delivery::Ignored);
+}
+
+/// Each association should have its own CID; when two were given the same one, a record from an address that holds an
+/// association receiving with it still goes to that association. A handshake in progress is not moved.
+#[test]
+fn association_table_connection_id_keeps_the_address_and_leaves_handshakes_alone() {
+    use tlskit::dtls13_assoc::Delivery;
+    let mut table = CidTable::new(4).with_connection_id_len(1);
+    let _one = cid_table_client(&mut table, "A", 0xC1, 0x51, 940, false);
+    let mut two = cid_table_client(&mut table, "C", 0xC2, 0x51, 950, false);
+    let d = datagram(&mut two, b"two");
+    cid_feed(&mut table, "C", &d);
+    assert_eq!(cid_data(&mut table), [("C", b"two".to_vec())]);
+
+    let mut c = client_cfg(1200);
+    c.connection_id = Some(vec![0xC3; 4]);
+    let mut client = new_client(c, 960);
+    let make = || {
+        let mut s = server_cfg(1200);
+        s.connection_id = Some(vec![0x53]);
+        Ok(new_server(s, 961))
+    };
+    // Up to the client's last flight (the first to carry the server's CID), which arrives from elsewhere.
+    for _ in 0..10 {
+        while let Some(d) = client.poll_transmit() {
+            if tlskit::dtls13::peek_connection_id(&d, 1).is_some() {
+                assert_eq!(cid_feed(&mut table, "H2", &d), Delivery::Ignored);
+                assert!(!table.active(&"H").unwrap().is_established());
+                return;
+            }
+            table.handle_datagram(&"H", 6_000, &d, make).unwrap();
+        }
+        while let Some((_, d)) = table.poll_transmit() {
+            client.handle_datagram(6_000, &d).unwrap();
+        }
+    }
+    panic!("the client never sent a record with the server's CID");
+}
+
+/// RFC 9147 section 9: a CID issued with `NewConnectionId` finds the association too, once the table has handed the
+/// message out.
+#[test]
+fn association_table_finds_an_association_by_a_new_connection_id() {
+    use tlskit::dtls13_assoc::Delivery;
+    let mut table = CidTable::new(4).with_connection_id_len(1);
+    let mut client = cid_table_client(&mut table, "A", 0xC1, 0x51, 970, false);
+    table
+        .active_mut(&"A")
+        .unwrap()
+        .send_new_connection_ids(6_000, &[vec![0x77]], true)
+        .unwrap();
+    for (to, d) in cid_sends(&mut table) {
+        assert_eq!(to, "A");
+        client.handle_datagram(6_000, &d).unwrap();
+    }
+    assert_eq!(client.connection_ids().unwrap().1, [0x77]);
+    // The client's ACK is lost: nothing with the new ID has reached the table.
+    while client.poll_transmit().is_some() {}
+    let d = datagram(&mut client, b"new id");
+    assert_eq!(tlskit::dtls13::peek_connection_id(&d, 1), Some(&[0x77][..]));
+    // From a new address, before any other datagram with the new ID reached the table.
+    assert_eq!(cid_feed(&mut table, "B", &d), Delivery::Existing);
+    assert_eq!(cid_data(&mut table), [("A", b"new id".to_vec())]);
+}

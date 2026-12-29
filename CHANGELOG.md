@@ -29,6 +29,16 @@ A bullet that names 0.1.1 as well says so. MD5 and SHA-1 also leave the TLS 1.2 
   the handshake with `unsupported_extension` (RFC 9846 section 4.3).
 * The DTLS 1.2 client ended the handshake on an unprotected `HelloVerifyRequest` that does not decode, which anyone
   can forge. It is now discarded (RFC 6347 section 4.1.2.7).
+* The same for a well-formed one that arrives after the server has sent something else, or numbered ahead of the next
+  message: forged, it ended the handshake with `unexpected_message` (RFC 6347 sections 4.1.2.7, 4.2.1 and 4.2.2).
+* The DTLS 1.2 server ignored a handshake message under the client's keys that is out of order: a `ClientHello` before
+  the `Finished`, and any other message at the next `message_seq` of an established connection. Both are now
+  `unexpected_message` (RFC 5246 sections 7.4 and 7.4.9). It also ignored a renegotiation `ClientHello` numbered like
+  its first one; it now answers `no_renegotiation`.
+* The dual-stack DTLS client took an undecodable unprotected `HelloVerifyRequest`, which anyone can forge, as the
+  answer of a DTLS 1.2 server, and a DTLS 1.3 handshake then failed. It is now discarded.
+* The DTLS 1.3 server answered a post-handshake `Certificate` that no request asked for with `decode_error` when its
+  body did not parse; it is now `unexpected_message` (RFC 9846 section 4).
 * An established DTLS 1.2 client ignored a handshake message under the server's keys that is not a `HelloRequest`.
   The next one in order now ends the connection with `unexpected_message` (RFC 5246 section 7.4).
 * The DTLS 1.3 client accepted extensions in `EncryptedExtensions` that it had not offered. They, and an unoffered
@@ -296,6 +306,12 @@ Behaviour of the command line (`tlskit-cli`), for scripts that read its argument
   embedded SCTs), the `--json` `cert` line has the members `chain_order` and `embedded_scts`, and a `result` line now
   follows it, on failure too.
 * `tlskit probe` prints its table on stdout (it was stderr).
+* `tlskit probe` makes 65 attempts against a TLS 1.3 and 1.2 server (it made 53): it also asks about `ed25519`, `ed448`,
+  `x448` and the CCM suites. Each attempt offers its candidate alone in its own category and every probed value of the
+  other two, so the answer for one suite no longer depends on the server taking a default group or scheme.
+* `tlskit connect --cert` with a `--key` that is not the key of the first certificate, or a leaf whose public key cannot
+  be read, is a usage error (exit 2) before any connection; before, the handshake started and failed at the server.
+* `tlskit versions` lists DTLS 1.3 as `opt-in` for `dtls connect` (it was `library`).
 * The `--json` stream of `connect` has two new events, `detail` and `tickets`; that of `probe` has a `connected` event.
   A reader has to skip events it does not know.
 * Every `result` line now starts with `event`, `outcome`, `exit_code`, `error`, `alert`: `inspect`, `listen`,
@@ -306,6 +322,17 @@ Behaviour of the command line (`tlskit-cli`), for scripts that read its argument
 
 ### Added
 
+* `dtls13_assoc::AssociationTable::with_connection_id_len` (default off): the DTLS 1.3 table finds an association by the
+  Connection ID of its records, including IDs issued later with `NewConnectionId`, so it survives an address change. Only
+  an established association takes a datagram from another address, and the address it sends to (and is keyed by) changes
+  only for an authenticated, newer datagram whose source answered the return routability check or, without `rrc`, was
+  confirmed with `AssociationTable::confirm_address` (`candidates` lists those waiting). An address another association
+  is held at is not taken over. `Peer` has two new methods with defaults, `receive_connection_ids` and `path`, and the
+  `PeerAddress` methods accept `?Sized` engines. A `dtls13_server::Server` in the table now also answers the client's
+  `path_challenge`.
+* `tlskit dtls connect --dtls-version 1.3` (default 1.2), and `--show`, `--cert-index` and `--save-chain` on
+  `dtls connect`. The fields the DTLS engines cannot answer (`group` and those of the server's handshake messages) are
+  refused.
 * `tlskit-pki`: the `credential` module. `PrivateKey::public_spki_matches` checks a key against a certificate (public key,
   algorithm and pinned PSS hash), `PrivateKey::into_signer` gives an `AnySigner` that is both a `tls13_server::Signer`
   and a `tls12_server::Signer`, and `Credential` (`new`, `from_pem`, `from_pem_files`, `signer`) holds a chain with the
@@ -458,6 +485,26 @@ Behaviour of the command line (`tlskit-cli`), for scripts that read its argument
   secrets the caller supplies and the octets on the wire are unchanged.
 * `dtls13_assoc`: `AssociationTable::remove`, `UNSENT_LIMIT`, and `Peer::is_stateless` and `Peer::holds_partial_hello`
   (both with a default, so an existing `Peer` implementation still compiles and is kept by the table as before).
+* Certificate entry extensions reach the Authenticator (TLS 1.3 and DTLS 1.3), with no typed SCT or delegated
+  credential support. Three new `Authenticator` methods, each with a default, so an existing implementation still
+  compiles and behaves as before: `on_server_certificate_extensions`, `certificate_request_extensions` (what a server
+  adds to its `CertificateRequest`, none by default) and `on_client_certificate_extensions`; the new struct
+  `auth::CertificateEntryExtensions`; and `client_certificate_entry_extensions` on `tls13_server::ServerHandshake` and
+  `dtls13_server::Server` (the client's `certificate_entry_extensions` was already there). A TLS 1.3 server and a DTLS
+  1.3 client now answer a listed extension that does not belong in a Certificate entry (`key_share`, say) with
+  `illegal_parameter` instead of `unsupported_extension` (RFC 9846 section 4.3).
+
+### Performance
+
+No API change and the same octets on the wire (`docs/notes/perf.md`, "The record paths"; `tests/perf_diff.rs`).
+
+* The TLS 1.0 to 1.2 and DTLS 1.2 record writers seal straight into the output buffer, without a temporary buffer per
+  record and per write; the TLS 1.3 writer reserves a write's space once instead of growing the buffer record by record.
+* `tls::Client::take_output` and `tls::Server::take_output` hand over the engine's buffer instead of copying it, and
+  `take_flight` does so when one flight is queued.
+* Many writes before the output is taken are no longer quadratic in the number of writes (TLS 1.0 to 1.3 clients).
+* A TLS 1.2 client drops its copy of the handshake messages, certificates included, once established (the server
+  already did; so for DTLS 1.2, which drives these engines).
 
 ### Documentation
 

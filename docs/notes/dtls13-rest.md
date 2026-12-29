@@ -182,7 +182,13 @@ the first protected record. `Dtls13Receiver` accepts further IDs of the same len
 length restriction exists because the record does not say how long its CID is (RFC 9146 section 4).
 
 `peek_connection_id(datagram, cid_len)` returns the CID of the first record of a datagram without any state, for a caller that keeps one engine per association on a
-shared socket (the `AssociationTable` of section 4 could take it as its key).
+shared socket. `AssociationTable::with_connection_id_len` (2026-12-27, audit package W3-G) does that: a datagram whose CID no
+engine at its source address receives with goes to the association that does (from an index filled from `Peer::receive_connection_ids`
+after each datagram and each `poll_transmit`, so a CID sent in `NewConnectionId` is known before the client can use it), and the
+address rules of section 8 apply through `Peer::path`. A slot moves to the new key when its `PeerAddress` does; if another
+association is held there, the path goes back to the old address. Retired CIDs leave the index when an association is removed or
+replaced. Two engines given the same CID are found by address only, and the later one is lost on an address change. Tests:
+`dtls13::association_table_routes_by_connection_id_and_moves_only_after_a_check` and the three `association_table_*` tests after it.
 
 ### Decisions and limits
 

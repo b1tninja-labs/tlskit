@@ -78,8 +78,9 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use crate::auth::{
-    Authenticator, CertificateType, ChainFit, ClientAuth, ClientAuthConfig, ClientAuthMode,
-    ProtocolVersion, RawPublicKeyAuth, SignatureScheme, Verdict, chain_fit,
+    Authenticator, CertificateEntryExtensions, CertificateType, ChainFit, ClientAuth,
+    ClientAuthConfig, ClientAuthMode, ProtocolVersion, RawPublicKeyAuth, SignatureScheme, Verdict,
+    chain_fit,
 };
 use crate::ct;
 use crate::error::{Alert, Error, Result};
@@ -775,6 +776,8 @@ enum PhaStep {
 struct PhaRequest {
     context: Vec<u8>,
     th: Transcript,
+    /// The entry extension types this request asked for.
+    asked: Vec<u16>,
 }
 
 /// How one post-handshake CertificateRequest stands ([`ServerHandshake::post_handshake_auth_outcome`]): the request
@@ -1218,6 +1221,11 @@ pub struct ServerHandshake<S: Signer> {
     /// The transcript through the client's Finished (kept when client authentication is configured).
     post_handshake: Option<Transcript>,
     pha_requests: Vec<PhaRequest>,
+    /// The entry extension types the handshake's CertificateRequest asked for.
+    asked: Vec<u16>,
+    /// The entry extensions of the client's accepted chain, and of the one still being proved.
+    client_entries: Vec<Vec<(u16, Vec<u8>)>>,
+    entries_pending: Vec<Vec<(u16, Vec<u8>)>>,
     /// Every context a post-handshake request used on this connection, with how the request stands.
     pha_used: Vec<(Vec<u8>, PostHandshakeAuthOutcome)>,
     pha_active: Option<(usize, PhaStep)>,
@@ -1404,6 +1412,9 @@ impl<S: Signer> ServerHandshake<S> {
             chain_pending: Vec::new(),
             post_handshake: None,
             pha_requests: Vec::new(),
+            asked: Vec::new(),
+            client_entries: Vec::new(),
+            entries_pending: Vec::new(),
             pha_used: Vec::new(),
             pha_active: None,
             external: None,
@@ -1435,6 +1446,18 @@ impl<S: Signer> ServerHandshake<S> {
     #[must_use]
     pub fn client_certificates(&self) -> &[Vec<u8>] {
         &self.client_chain
+    }
+
+    /// The entry extensions of the chain in [`ServerHandshake::client_certificates`], one list per certificate, each
+    /// as `(type, extension_data)` in the order sent: only types the Authenticator asked for
+    /// ([`Authenticator::certificate_request_extensions`]).
+    #[must_use]
+    pub fn client_certificate_entry_extensions(&self) -> &[Vec<(u16, Vec<u8>)>] {
+        if self.client_certificates().is_empty() {
+            &[]
+        } else {
+            &self.client_entries
+        }
     }
 
     /// True once a client's Certificate and CertificateVerify were accepted by the Authenticator and the Finished
@@ -1521,13 +1544,14 @@ impl<S: Signer> ServerHandshake<S> {
             .post_handshake
             .clone()
             .ok_or(Error::Invalid("no transcript"))?;
-        let message = self.certificate_request(context)?;
+        let (message, asked) = self.certificate_request(context)?;
         th.update(&message);
         self.pha_used
             .push((context.to_vec(), PostHandshakeAuthOutcome::Pending));
         self.pha_requests.push(PhaRequest {
             context: context.to_vec(),
             th,
+            asked,
         });
         self.out.push_back(Action::SendHandshake {
             level: Level::Application,
@@ -1538,8 +1562,14 @@ impl<S: Signer> ServerHandshake<S> {
 
     /// A CertificateRequest (RFC 9846, 4.4.2): the context, `signature_algorithms` (the configured schemes a
     /// CertificateVerify may carry), `signature_algorithms_cert` when other schemes were configured (the
-    /// certificates' own), and `certificate_authorities` when listed.
-    fn certificate_request(&self, context: &[u8]) -> Result<Vec<u8>> {
+    /// certificates' own), `certificate_authorities` when listed, and what the Authenticator asks of the client's
+    /// entries, whose types are returned beside the message.
+    fn certificate_request(&mut self, context: &[u8]) -> Result<(Vec<u8>, Vec<u16>)> {
+        let extra = self
+            .authenticator
+            .as_mut()
+            .map_or_else(Vec::new, |a| a.certificate_request_extensions());
+        let asked = crate::tls13_msg::requested_entry_types(&extra)?;
         let ca = self
             .cfg
             .client_auth
@@ -1586,6 +1616,13 @@ impl<S: Signer> ServerHandshake<S> {
                 })
             })?;
         }
+        for (typ, data) in &extra {
+            exts.u16(*typ);
+            exts.vec16(|e| {
+                e.bytes(data);
+                Ok(())
+            })?;
+        }
         let mut w = Writer::new();
         w.vec8(|c| {
             c.bytes(context);
@@ -1595,26 +1632,23 @@ impl<S: Signer> ServerHandshake<S> {
             e.bytes(exts.as_slice());
             Ok(())
         })?;
-        frame(ht::CERTIFICATE_REQUEST, w.as_slice())
+        Ok((frame(ht::CERTIFICATE_REQUEST, w.as_slice())?, asked))
     }
 
     /// Reads a client's Certificate (RFC 9846, 4.5.1) for the request with `context`: the chain, or `None` for an
     /// empty one (which `Required` turns into `certificate_required`).
     fn read_client_certificate<'a>(
-        &self,
+        &mut self,
         context: &[u8],
+        asked: &[u16],
         body: &'a [u8],
     ) -> Result<Option<Vec<&'a [u8]>>> {
         let c = crate::tls13_msg::parse_certificate(body)?;
         if c.context != context {
             return Err(alert(Alert::IllegalParameter));
         }
-        crate::tls13_msg::refuse_cert_with_extern_psk(&c.entries)?;
-        // 4.5.1: extensions in the client's Certificate must correspond to ones of the CertificateRequest, which
-        // carries no `status_request`: any entry extension is unsolicited.
-        if c.entries.iter().any(|(_, exts)| !exts.is_empty()) {
-            return Err(alert(Alert::UnsupportedExtension));
-        }
+        // 4.5.1: extensions in the client's Certificate must correspond to ones of the CertificateRequest.
+        crate::tls13_msg::check_entry_extensions(&c.entries, asked)?;
         // RFC 9846 4.5.1: with the raw public key type the list holds no more than one entry.
         if self.client_cert_type == CertificateType::RAW_PUBLIC_KEY && c.entries.len() > 1 {
             return Err(alert(Alert::IllegalParameter));
@@ -1628,9 +1662,25 @@ impl<S: Signer> ServerHandshake<S> {
             if required {
                 return Err(alert(Alert::CertificateRequired));
             }
+            self.entries_pending.clear();
             return Ok(None);
         }
-        Ok(Some(c.entries.iter().map(|(d, _)| *d).collect()))
+        let chain: Vec<&[u8]> = c.entries.iter().map(|(d, _)| *d).collect();
+        self.entries_pending = crate::tls13_msg::owned_entry_extensions(&c.entries);
+        if let Some(auth) = self.authenticator.as_mut() {
+            let verdict = auth.on_client_certificate_extensions(&CertificateEntryExtensions {
+                version: ProtocolVersion::Tls13,
+                server_name: self.server_name.as_deref(),
+                certificates: chain.clone(),
+                entries: &self.entries_pending,
+            });
+            match verdict {
+                Verdict::Accept => {}
+                Verdict::Reject(a) => return Err(alert(a)),
+                Verdict::Defer => return Err(alert(Alert::InternalError)),
+            }
+        }
+        Ok(Some(chain))
     }
 
     /// Hands a client CertificateVerify to the Authenticator (RFC 9846, 4.5.2): `th` is the Handshake Context
@@ -1679,8 +1729,9 @@ impl<S: Signer> ServerHandshake<S> {
     }
 
     fn on_client_certificate(&mut self, raw: &[u8], body: &[u8]) -> Result<()> {
+        let asked = self.asked.clone();
         let chain = self
-            .read_client_certificate(&[], body)?
+            .read_client_certificate(&[], &asked, body)?
             .map(|c| c.iter().map(|d| d.to_vec()).collect::<Vec<_>>());
         let th = self
             .transcript
@@ -1722,6 +1773,7 @@ impl<S: Signer> ServerHandshake<S> {
             return false;
         };
         self.client_chain = chain;
+        self.client_entries = core::mem::take(&mut self.entries_pending);
         self.client_scheme = Some(scheme);
         self.client_authenticated = true;
         true
@@ -1741,8 +1793,9 @@ impl<S: Signer> ServerHandshake<S> {
                     return Err(alert(Alert::UnexpectedMessage));
                 };
                 let context = self.pha_requests[i].context.clone();
+                let asked = self.pha_requests[i].asked.clone();
                 let chain = self
-                    .read_client_certificate(&context, body)?
+                    .read_client_certificate(&context, &asked, body)?
                     .map(|c| c.iter().map(|d| d.to_vec()).collect::<Vec<_>>());
                 self.pha_requests[i].th.update(raw);
                 if let Some(chain) = chain {
@@ -3173,7 +3226,8 @@ impl<S: Signer> ServerHandshake<S> {
                 .as_ref()
                 .is_some_and(|a| !a.post_handshake_only)
             {
-                let cr = self.certificate_request(&[])?;
+                let (cr, asked) = self.certificate_request(&[])?;
+                self.asked = asked;
                 th.update(&cr);
                 self.queue_handshake(cr);
                 self.request_sent = true;

@@ -68,6 +68,17 @@ impl<E> Guarded<E> {
         Self { engine, failure }
     }
 
+    /// The engine, to read what it negotiated.
+    pub const fn inner(&self) -> &E {
+        &self.engine
+    }
+
+    /// Whether the random source has failed: nothing the engine computed since may be used.
+    #[must_use]
+    pub fn random_failed(&self) -> bool {
+        self.failure.has_failed()
+    }
+
     fn check(&self) -> Result<()> {
         if self.failure.has_failed() {
             Err(Error::Alert(Alert::InternalError))
