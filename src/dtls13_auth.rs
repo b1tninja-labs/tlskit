@@ -45,7 +45,7 @@ pub(crate) const MAX_OUTSTANDING_REQUESTS: usize = 8;
 pub(crate) const fn valid_in_certificate_verify(scheme: u16) -> bool {
     matches!(
         scheme,
-        0x0403 | 0x0503 | 0x0603 | 0x0804..=0x080b | 0x0904..=0x0906
+        0x0403 | 0x0503 | 0x0603 | 0x0807 | 0x0808 | 0x0804..=0x0806 | 0x0809..=0x080b | 0x0904..=0x0906
     )
 }
 

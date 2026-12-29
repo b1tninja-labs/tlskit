@@ -279,7 +279,7 @@ write (alignment before key changes, no empty Handshake or Alert record, one ale
 Appendix D and E. The normative view prints only paragraphs that contain a BCP 14 keyword, so a rule stated without one (a
 structure's bounds, a figure) has no row. `docs/notes/compliance-rfc9846.md` lists what was read, the mutations and what was not.
 | `rfc5246.tsv` | 131 | 87 | 8 | 0 | 34 | 2 |
-| `rfc5246-updates.tsv` | 203 | 123 | 5 | 0 | 66 | 9 |
+| `rfc5246-updates.tsv` | 203 | 126 | 5 | 0 | 63 | 9 |
 
 The summary lines above are checked by `tests/compliance_sync.rs`. Read them with care: `na` is mostly the SSL 2.0, finite-field,
 renegotiation, client-authentication-extension and certificate-content rows (`D8`: the core parses no X.509, the caller's

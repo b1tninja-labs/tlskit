@@ -29,7 +29,7 @@ those in `rsa.md`, RFC 5480/3279 key encodings, RFC 8448 errata (the vectors are
 - `rsa_pss_pss_*` is verified with the same arithmetic as `rsa_pss_rsae_*`: the difference is the certificate OID of the
   key, which the caller owns (it parses the certificate); the helper cannot see it.
 - A TLS 1.2 DTLS 1.2 caller passes `ProtocolVersion::Tls12`.
-- Not supported: P-521 and EdDSA (`Error::Unsupported`), MD5, SHA-224 (not recognised).
+- Not supported: MD5, SHA-224 (not recognised). `ed25519` and `ed448` are verified since 0.3.0 (RFC 8032 PureEdDSA).
 - RFC 8448 supplies only PSS (rsae, SHA-256) vectors through the helper; PKCS#1 v1.5 and every other scheme are
   checked against signatures produced in the test by the crate's own `rsa` signer (itself checked against RFC 8448 in
   `rsa.md`) and RFC 6979 gives the ECDSA known answers.

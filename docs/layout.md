@@ -40,8 +40,8 @@ Every `pub mod` of `src/lib.rs` is in the table (`tests/docs_sync.rs` fails when
 | Layer | Modules |
 |---|---|
 | Hashes and MACs | `hash`, `sha1`, `sha2`, `sha3` (FIPS 202: SHA3-224 to SHA3-512, SHAKE128, SHAKE256), `hmac`, `hkdf`, `prf`, `md5` (TLS 1.0 and 1.1 only, RFC 1321) |
-| Symmetric ciphers | `aes`, `cbc`, `gcm`, `chacha`, `aead` |
-| Public key | `bignum`, `rsa` (verify; PKCS#1 v1.5 encryption and decryption only for the flagged RSA key exchange), `x25519`, `ffdhe` (the RFC 7919 groups), `mlkem` (FIPS 203: ML-KEM-512, ML-KEM-768, ML-KEM-1024), `p256`, `p384`, `p521`, `ecdsa`, `mldsa` (FIPS 204: ML-DSA-44, `sigverify` (signature check for an Authenticator), `lms` (RFC 8554 LM-OTS, LMS and HSS hash-based signatures), `xmss` (RFC 8391 XMSS and XMSS^MT) |
+| Symmetric ciphers | `aes`, `cbc`, `gcm`, `ccm`, `chacha`, `aead` |
+| Public key | `bignum`, `rsa` (verify; PKCS#1 v1.5 encryption and decryption only for the flagged RSA key exchange), `x25519`, `x448`, `ed25519` and `ed448` (RFC 8032), `ffdhe` (the RFC 7919 groups), `mlkem` (FIPS 203: ML-KEM-512, ML-KEM-768, ML-KEM-1024), `p256`, `p384`, `p521`, `ecdsa`, `mldsa` (FIPS 204: ML-DSA-44, `sigverify` (signature check for an Authenticator), `lms` (RFC 8554 LM-OTS, LMS and HSS hash-based signatures), `xmss` (RFC 8391 XMSS and XMSS^MT) |
 | Certificate keys and pins (feature `pki`) | `spki` (certificate to `sigverify` material, SHA-256 fingerprints and pins), `pin` (`SpkiPinAuthenticator`); with the private `base64` |
 | Support | `ct`, `error`, `wire` |
 | Record layer | `record` (TLS 1.2, TLS 1.3, DTLS 1.2) |
@@ -50,6 +50,7 @@ Every `pub mod` of `src/lib.rs` is in the table (`tests/docs_sync.rs` fails when
 | Server test peers | `tls13_server`, `tls12_server`, `tls13_server_resume`, `tls12_server_resume`, `dtls_server` (not hardened for internet exposure, decision D3), `tls10_server` (the deprecated TLS 1.0 and 1.1 peer, same status), `signer` (ready-made RSA, ECDSA and ML-DSA signers for them) |
 | DTLS 1.2 | `dtls` (client engine over datagrams), `dtls_server` (server test peer), `dtls_assoc` (the caller-side association table of RFC 6347 section 4.2.8, with the lookup by Connection ID and the peer address rule of RFC 9146 section 6), `dtls_frag`, `dtls_cookie`, `dtls_timer` |
 | DTLS 1.3 | `dtls13` (the record layer: unified header, epochs and record numbers, record number encryption, AEAD protection, replay windows, usage limits), `dtls13_client` and `dtls13_server` (the handshake engines over datagrams: cookie exchange through a HelloRetryRequest, flights, ACK and retransmission, KeyUpdate, NewSessionTicket; the server is a test peer, decision D3), `dtls13_assoc` (the caller-side association table of RFC 9147 section 5.11), `dtls_dual` (the dual-stack DTLS 1.2 / 1.3 client and server), `dtls13_psk` (PSKs, resumption from tickets, 0-RTT early data and the server's ticket and replay policy, all opt-in; the private `dtls13_flight` is the flight layer and `dtls13_handshake` the shared hello codecs, key schedule and connection state) |
+| DTLS-SRTP | `srtp` (`use_srtp`, RFC 5764 and RFC 7714, and the split of the exported keys; no SRTP packet protection) |
 | Policy and extras | `auth`, `resume`, `exporter`, `cnsa2` (the CNSA 2.0 constants, and what the presets enforce and cannot) |
 
 Dependencies point down the table: an engine may use the record layer and the primitives; a primitive never uses an
@@ -63,7 +64,7 @@ engine. `ct` and `error` are used by everything. The front end `tls` sits over `
 in-memory queues; stubs until its rows land), `tests/robustness.rs` (mutation sweeps), `tests/fuzz_sweep.rs` (randomised fuzz-style sweeps), `tests/noleak.rs` (no secret in
 `Debug`, `Display` or an `Error`), `tests/rdp_needs.rs` (the M9 rows), `tests/roadmap_rows.rs`
 (`docs/notes/roadmap-rows.md`), `tests/docs_sync.rs` (this file's lists against the code), `tests/path_map_sync.rs`
-(`tests/path_map.tsv`, which test files belong to which source file; see below), `tests/compliance_sync.rs` (every `docs/compliance/*.tsv` conformance matrix against the suite) and `tests/compliance_rfc5246.rs` (the stubs of its open rows), `tests/facade_options.rs` (the facade options that gate a peer class: `TLS_FALLBACK_SCSV`, the split extended main secret policy). The examples in
+(`tests/path_map.tsv`, which test files belong to which source file; see below), `tests/compliance_sync.rs` (every `docs/compliance/*.tsv` conformance matrix against the suite) and `tests/compliance_rfc5246.rs` (the stubs of its open rows), `tests/facade_options.rs` (the facade options that gate a peer class: `TLS_FALLBACK_SCSV`, the split extended main secret policy), `tests/state_matrix.rs` (each handshake type in each engine state) and `tests/differential.rs` (the ClientHello parsers against each other). The examples in
 `docs/usage.md` and in the module documentation are doctests: `cargo test` runs them.
 
 ## Documents
@@ -139,7 +140,7 @@ kept in step with the directory:
 - `mutations-psk-early.md`: the mutation checks of the `psk-early.md` rules, mutant to test (`tests/psk_early.rs`, `tests/traces.rs`).
 - `rdp-needs.md`: what RDP needs from the TLS and DTLS layer, from the Microsoft Open Specifications (M9).
 - `packaging.md`: what each of the four packages would ship (`cargo package --list`, sizes), the path dependencies that become version dependencies, the publish order across the five repositories and the extras' cycle hazard; written before the first publish (its first paragraph says what was released since).
-- `perf.md`: throughput and handshake measurements and the speed-ups of `aes`, `gcm`, `chacha` and the TLS 1.3 record writer (`tests/perf_diff.rs`).
+- `perf.md`: throughput and handshake measurements and the speed-ups of `aes`, `gcm`, `chacha` and the TLS 1.3 record writer (`tests/perf_diff.rs`), and the in-repo benchmark and `size_of` pins (`tests/bench.rs`).
 - `record.md`: the record layer (TLS 1.2, TLS 1.3, DTLS 1.2): sources read, vectors, the CBC side-channel statement and the API for the handshake engines (`record`).
 - `record-version.md`: the record header version policy (`RecordVersionPolicy`): RFC lines read, the accepted sets per state, the alert choice, the tension with "MUST be ignored" and the mutation table (`record`).
 - `review13.md`: the independent review of the TLS 1.3 engines against RFC 9846: MUST matrix, independent key schedule, findings and mutation table (`tests/review13.rs`).
@@ -165,6 +166,7 @@ kept in step with the directory:
 - `mutations-tls-mlkem.md`: the mutation record of the TLS ML-KEM group logic, one mutant per rule (`tests/tls13_mlkem.rs`).
 - `mutations-mlkem.md`: the mutation record of `mlkem`, one mutant per rule and the test that kills it (`tests/mlkem.rs`, the unit tests of `src/mlkem.rs`).
 - `mutations-sha3.md`: the mutation record of `sha3`, one mutant per rule and the test that kills it (`tests/sha3.rs`).
+- `srtp.md`: DTLS-SRTP negotiation and keys (`srtp`): sources read, decisions.
 - `sigverify.md`: the signature helper for an Authenticator (`sigverify`).
 - `tls-facade.md`: the combined TLS 1.3 and TLS 1.2 client front end (`tls`) and its M9 rows.
 - `tls-facade2.md`: the second pass over the combined client: resumption through `tls::Client`, the exporter and channel bindings, the accessors, application KeyUpdate and the CLI over them.

@@ -82,6 +82,7 @@ use crate::error::{Alert, Error, Result};
 use crate::hmac::Hmac;
 use crate::record::Tls13Suite;
 use crate::sha2::Sha256;
+use crate::srtp;
 use crate::tls::{GroupSecret, Random, draw, draw_group_secret};
 use crate::tls13::{CipherSuite, Ephemeral, NamedGroup};
 use crate::tls13_keys::certificate_verify_content;
@@ -138,6 +139,9 @@ pub struct Config {
     pub timer: dtls_timer::Config,
     /// Bounds on the memory the reassembly of the client's messages may use.
     pub reassembly: Limits,
+    /// Answer `use_srtp` (RFC 5764; opt-in, `None` ignores the extension). See [`Server::use_srtp`] and
+    /// [`Server::srtp_keying_material`]. Not in the CNSA 2.0 preset.
+    pub use_srtp: Option<srtp::Policy>,
 }
 
 impl core::fmt::Debug for Config {
@@ -210,6 +214,7 @@ impl Config {
             min_pmtu: 512,
             timer: dtls_timer::Config::default(),
             reassembly: Limits::default(),
+            use_srtp: None,
         }
     }
 }
@@ -294,6 +299,8 @@ struct Choice<'a> {
     group: u16,
     share: Option<&'a [u8]>,
     alpn: Option<Vec<u8>>,
+    /// What `use_srtp` gets, with the `extension_data` of the answer.
+    srtp: Option<(srtp::Negotiated, Vec<u8>)>,
 }
 
 /// The DTLS 1.3 test-peer server. See the module documentation.
@@ -314,6 +321,7 @@ pub struct Server<S: Signer> {
     sni: Option<String>,
     group: Option<NamedGroup>,
     alpn: Option<Vec<u8>>,
+    srtp: Option<srtp::Negotiated>,
     psk: Option<ServerPsk>,
     /// The key schedule, kept until the client's Finished verified when tickets may follow.
     schedule: Option<Schedule>,
@@ -363,7 +371,10 @@ impl<S: Signer> Server<S> {
     /// zero timers).
     pub fn new(config: Config, rng: Box<dyn Random + Send>, signer: S) -> Result<Self> {
         if config.cipher_suites.is_empty()
-            || config.cipher_suites.iter().any(|s| s.hash().is_none())
+            || config
+                .cipher_suites
+                .iter()
+                .any(|s| s.hash().is_none() || *s == CipherSuite::AES_128_CCM_8_SHA256)
             || config.groups.is_empty()
             || config
                 .groups
@@ -378,6 +389,7 @@ impl<S: Signer> Server<S> {
         {
             return Err(Error::Invalid("DTLS 1.3 server configuration"));
         }
+        srtp::check_policy(config.use_srtp.as_ref())?;
         let link = Link::new(LinkConfig {
             pmtu: config.pmtu,
             min_pmtu: config.min_pmtu.min(config.pmtu),
@@ -399,6 +411,7 @@ impl<S: Signer> Server<S> {
             sni: None,
             group: None,
             alpn: None,
+            srtp: None,
             psk: None,
             schedule: None,
             psk_modes: None,
@@ -711,6 +724,24 @@ impl<S: Signer> Server<S> {
         self.alpn.as_deref()
     }
 
+    /// The SRTP protection profile and MKI this server answered; `None` when the client did not offer `use_srtp`, no
+    /// profile was in common or no policy was configured.
+    #[must_use]
+    pub const fn use_srtp(&self) -> Option<&srtp::Negotiated> {
+        self.srtp.as_ref()
+    }
+
+    /// The SRTP master keys and salts (RFC 5764 section 4.2).
+    ///
+    /// # Errors
+    ///
+    /// `Error::Invalid` when `use_srtp` was not negotiated, else as [`Server::export_keying_material`].
+    pub fn srtp_keying_material(&self) -> Result<srtp::KeyingMaterial> {
+        srtp::keying_material(self.use_srtp(), |label, n| {
+            self.export_keying_material(label, &[], n)
+        })
+    }
+
     /// The epoch records are sent in now.
     #[must_use]
     pub fn send_epoch(&self) -> u64 {
@@ -1018,11 +1049,16 @@ impl<S: Signer> Server<S> {
             }
             _ => None,
         };
+        let srtp = match (find(exts, ext::USE_SRTP), &self.cfg.use_srtp) {
+            (Some(d), Some(policy)) => srtp::select(policy, d).map_err(Error::Alert)?,
+            _ => None,
+        };
         Ok(Choice {
             suite,
             group,
             share,
             alpn,
+            srtp,
         })
     }
 
@@ -1335,16 +1371,21 @@ impl<S: Signer> Server<S> {
 
         let (shared, key_share) = if let Some(share) = share {
             let eph = match draw_group_secret(self.rng.as_mut(), choice.group)? {
-                GroupSecret::X25519(s) => {
-                    Ephemeral::X25519(crate::x25519::SecretKey::from_random_octets(s))
+                GroupSecret::X25519(ref s) => {
+                    Ephemeral::X25519(crate::x25519::SecretKey::from_random_octets(*s))
                 }
-                GroupSecret::P256(s) => {
-                    Ephemeral::P256(crate::p256::SecretKey::from_random_octets(&s)?)
+                GroupSecret::X448(ref s) => {
+                    Ephemeral::X448(crate::x448::SecretKey::from_random_octets(*s))
                 }
-                GroupSecret::P384(s) => {
-                    Ephemeral::P384(crate::p384::SecretKey::from_random_octets(&s)?)
+                GroupSecret::P256(ref s) => {
+                    Ephemeral::P256(crate::p256::SecretKey::from_random_octets(s)?)
                 }
-                GroupSecret::Kem(g, s) => crate::tls13_kem::ephemeral(g, s, true)?,
+                GroupSecret::P384(ref s) => {
+                    Ephemeral::P384(crate::p384::SecretKey::from_random_octets(s)?)
+                }
+                GroupSecret::Kem(g, ref mut s) => {
+                    crate::tls13_kem::ephemeral(g, core::mem::take(s), true)?
+                }
                 _ => return Err(Error::Alert(Alert::InternalError)),
             };
             // For a KEM the server's share (the ciphertext) exists only once the client's key is in hand.
@@ -1410,6 +1451,12 @@ impl<S: Signer> Server<S> {
                     })
                 })?;
             }
+            if let Some((_, answer)) = &choice.srtp {
+                put_ext(w, ext::USE_SRTP, |w| {
+                    w.bytes(answer);
+                    Ok(())
+                })?;
+            }
             Ok(())
         })?;
         let mut push = |t: &mut TranscriptBuf, typ: u8, body: Vec<u8>| -> Result<()> {
@@ -1473,6 +1520,7 @@ impl<S: Signer> Server<S> {
         self.conn.link.start_flight(Kind::Main, messages, now)?;
         self.group = key_share.is_some().then_some(NamedGroup(choice.group));
         self.alpn.clone_from(&choice.alpn);
+        self.srtp = choice.srtp.as_ref().map(|(n, _)| n.clone());
         self.psk_used = accepted.is_some();
         self.cert_with_psk = cert_with_psk;
         // An external PSK standing alone, which no certificate authentication may follow.

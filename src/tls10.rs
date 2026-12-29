@@ -1796,7 +1796,14 @@ impl<A: Authenticator> Client<A> {
                 .auth
                 .authenticate_rsa_key_transport(self.cfg.server_name.as_deref(), &certs)
             {
-                Ok(key) => self.rsa_key = Some(key),
+                // `cryptokit` 0.2 builds a key of any size: a server's key is held to the limits of `sigverify`.
+                Ok(key)
+                    if key.modulus_bits() >= crate::rsa::MIN_MODULUS_BITS
+                        && key.exponent_bits() <= crate::rsa::MAX_EXPONENT_BITS =>
+                {
+                    self.rsa_key = Some(key);
+                }
+                Ok(_) => return fail(Alert::BadCertificate, "RSA key outside the limits"),
                 Err(alert) => {
                     return Err(Fail {
                         alert,

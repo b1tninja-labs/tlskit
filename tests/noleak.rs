@@ -1031,6 +1031,30 @@ const INVENTORY: &[(&str, &str, Class, &str)] = &[
         "the ticket key and the external PSK store",
     ),
     (
+        "srtp.rs",
+        "KeyingMaterial",
+        Class::Secret,
+        "the SRTP master keys and salts",
+    ),
+    (
+        "srtp.rs",
+        "Negotiated",
+        Class::Public,
+        "the profile and the MKI, both on the wire",
+    ),
+    (
+        "srtp.rs",
+        "Offer",
+        Class::Public,
+        "the profiles and the MKI a ClientHello carries",
+    ),
+    (
+        "srtp.rs",
+        "ProtectionProfile",
+        Class::Public,
+        "a code point",
+    ),
+    (
         "sigverify.rs",
         "PublicKeyMaterial",
         Class::Public,
@@ -1121,6 +1145,12 @@ const INVENTORY: &[(&str, &str, Class, &str)] = &[
         "Cnsa2Builder",
         Class::Public,
         "caller configuration of the CNSA 2.0 preset: names, ALPN, the (redacting) session store handle and external PSKs",
+    ),
+    (
+        "signer.rs",
+        "EdDsaSigner",
+        Class::Secret,
+        "an Ed25519 or Ed448 private key",
     ),
     (
         "signer.rs",
@@ -1663,6 +1693,41 @@ fn the_ml_kem_client_half_keeps_a_wiping_seed_until_first_use() {
     ] {
         assert!(all.contains(&format!("fn {name}(")), "{name}");
     }
+}
+
+// ------------------------------------------------------------------ the drawn key-share secrets
+
+/// A drawn key-share secret goes from `tls::GroupSecret` (wiped on drop, see WIPES) into `ClientInputs`,
+/// `ServerInputs` or `ExtraSecrets`, and from there into a private key. The constructors must read and wipe it where it
+/// lies: `Option::take` copies an array out and writes `None`, which leaves the octets in place for a `Drop` that then
+/// skips them. Residue cannot be observed from safe code, so this checks the source.
+#[test]
+fn key_share_secrets_are_wiped_where_they_lie() {
+    for (file, fields) in [
+        (
+            "tls13.rs",
+            &["x25519_secret", "p256_secret", "p384_secret", "p521_secret"][..],
+        ),
+        (
+            "tls13_server.rs",
+            &["x25519_secret", "p256_secret", "p384_secret"][..],
+        ),
+    ] {
+        let src = drop_test_items(&read_src(file));
+        for field in fields {
+            assert!(
+                !src.contains(&format!("{field}.take()")),
+                "{file}: {field} is moved out and not wiped"
+            );
+        }
+    }
+    // The lists are taken in place too: a list moved out of `ExtraSecrets` is past its `Drop` on an early return.
+    let src = drop_test_items(&read_src("tls13.rs"));
+    let into = fn_body(&src, "into_ephemerals");
+    assert!(!into.contains("mem::take"));
+    assert!(
+        into.contains("in &mut self.ffdhe_secrets") && into.contains("in &mut self.kem_secrets")
+    );
 }
 
 // ------------------------------------------------------------------ the Debug probe
@@ -3015,10 +3080,11 @@ enum Wipe {
     No(&'static str),
     /// A known gap: the type holds key material and has no wiping `Drop`. The row fails once it gets one, so that the
     /// verdict is then replaced.
+    #[allow(dead_code)] // No row is open at present; the verdict stays for the next gap.
     Open(&'static str),
 }
 
-use Wipe::{Drop as Own, No, Open, Via, ViaGeneric};
+use Wipe::{Drop as Own, No, Via, ViaGeneric};
 
 const WIPES: &[(&str, &str, Wipe)] = &[
     (
@@ -3299,6 +3365,13 @@ const WIPES: &[(&str, &str, Wipe)] = &[
     ("dtls13_server.rs", "Cnsa2Config", Own),
     (
         "signer.rs",
+        "EdDsaSigner",
+        No(
+            "holds the caller's SecretKey, which wipes itself (cryptokit ed25519 and ed448 SecretKey)",
+        ),
+    ),
+    (
+        "signer.rs",
         "MlDsaSigner",
         No("holds the caller's MlDsaKey, which wipes itself (mldsa.rs MlDsaKey row)"),
     ),
@@ -3396,6 +3469,7 @@ const WIPES: &[(&str, &str, Wipe)] = &[
         "MessageBuffer",
         No("decrypted handshake octets the caller pushed in; no key material"),
     ),
+    ("srtp.rs", "KeyingMaterial", Own),
 ];
 
 fn read_src(file: &str) -> String {
@@ -3546,6 +3620,16 @@ const BORROWS: &str = "borrows; owns no secret";
 /// The wipe verdicts of the types [`scan_hidden`] finds.
 const HIDDEN: &[(&str, &str, Wipe)] = &[
     (
+        "signer.rs",
+        "EdKey",
+        No("holds one cryptokit SecretKey, which wipes itself"),
+    ),
+    (
+        "tlskit-pki/src/credential.rs",
+        "Inner",
+        No("each variant is a core signer or the adapter's PrivateKey, whose keys wipe themselves"),
+    ),
+    (
         "tlskit-io/src/engine.rs",
         "EarlyData",
         No("0-RTT plaintext handed to the caller, who owns it from then on"),
@@ -3650,11 +3734,7 @@ const HIDDEN: &[(&str, &str, Wipe)] = &[
     ("tls.rs", "FirstFlight", No(PUBLIC)),
     ("tls.rs", "Undecided", No(PUBLIC)),
     ("tls.rs", "FirstHello", No(PUBLIC)),
-    (
-        "tls.rs",
-        "GroupSecret",
-        Open("the raw ECDHE scalars and shares are not wiped"),
-    ),
+    ("tls.rs", "GroupSecret", Own),
     ("tls10.rs", "Secret", Own),
     ("tls10.rs", "ResumeState", ViaGeneric("resume.rs", "Secret")),
     ("tls10.rs", "State", No(STATE)),
@@ -3740,6 +3820,11 @@ const HIDDEN: &[(&str, &str, Wipe)] = &[
     ("tlskit-io/src/store.rs", "LockedStore", No(CALLERS)),
     ("tlskit-io/src/tcp.rs", "TcpDriver", No(BUFFER)),
     ("tlskit-io/src/udp.rs", "UdpDriver", No(BUFFER)),
+    (
+        "tlskit-pki/src/credential.rs",
+        "Credential",
+        ViaGeneric("weier.rs", "SecretKey"),
+    ),
     ("tlskit-pki/src/error.rs", "Error", No(STATE)),
     ("tlskit-pki/src/facts.rs", "Names", No(PUBLIC)),
     (
@@ -4431,6 +4516,12 @@ fn signers(cov: &mut Coverage) {
     cov.hit("signer.rs", "RsaPssSigner");
     cov.hit("signer.rs", "RsaPkcs1Signer");
     cov.hit("signer.rs", "EcdsaSigner");
+    let ed_seed: [u8; 32] = arr(115);
+    let ed_marks: Marks = vec![("ed25519 seed", &ed_seed)];
+    let eddsa =
+        tlskit::signer::EdDsaSigner::ed25519(tlskit::ed25519::SecretKey::from_seed(ed_seed));
+    assert_debug_clean("EdDsaSigner", &eddsa, &ed_marks);
+    cov.hit("signer.rs", "EdDsaSigner");
     let seed: [u8; 32] = arr(113);
     let key = tlskit::mldsa::MlDsaKey::from_seed(tlskit::mldsa::ParameterSet::MlDsa87, &seed);
     let sk = key.private_key_bytes().to_vec();
@@ -4759,10 +4850,18 @@ fn dtls13_peers(cov: &mut Coverage) {
         ("cookie secret", &SECRET),
         ("plaintext", &plain),
     ];
-    let scfg = server_cfg(1200);
+    let mut scfg = server_cfg(1200);
+    scfg.use_srtp = Some(tlskit::srtp::Policy {
+        profiles: vec![tlskit::srtp::ProtectionProfile::AeadAes128Gcm],
+        use_mki: false,
+    });
     assert_debug_clean("dtls13_server::Config", &scfg, &marks);
     cov.hit("dtls13_server.rs", "Config");
-    let ccfg = client_cfg(1200);
+    let mut ccfg = client_cfg(1200);
+    ccfg.use_srtp = Some(tlskit::srtp::Offer {
+        profiles: vec![tlskit::srtp::ProtectionProfile::AeadAes128Gcm],
+        mki: Vec::new(),
+    });
     assert_debug_clean("dtls13_client::Config", &ccfg, &marks);
     cov.hit("dtls13_client.rs", "Config");
     let preset = tlskit::dtls13_server::Config::cnsa2(Vec::new(), Vec::new(), SECRET);
@@ -4775,6 +4874,15 @@ fn dtls13_peers(cov: &mut Coverage) {
     let mut sim = Sim::new(new_client(ccfg, 1), new_server(scfg, 2), net, 3);
     sim.run(30_000);
     assert!(sim.handshake_done());
+    let srtp = sim.client.srtp_keying_material().unwrap();
+    let srtp_marks: Marks = vec![
+        ("SRTP client key", srtp.client_master_key()),
+        ("SRTP server key", srtp.server_master_key()),
+        ("SRTP client salt", srtp.client_master_salt()),
+        ("SRTP server salt", srtp.server_master_salt()),
+    ];
+    assert_debug_clean("srtp::KeyingMaterial", &srtp, &srtp_marks);
+    cov.hit("srtp.rs", "KeyingMaterial");
     assert_debug_clean("dtls13_client::Client", &sim.client, &marks);
     cov.hit("dtls13_client.rs", "Client");
     assert_debug_clean("dtls13_server::Server", &sim.server, &marks);

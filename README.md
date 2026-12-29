@@ -21,8 +21,8 @@ summarises it; if they disagree, the matrix is right.
   `signature_algorithms_cert`, certificate status (`status_request`) in TLS 1.3 and TLS 1.2, `max_fragment_length`
   (TLS 1.2), `certificate_authorities`, and a server's `supported_groups`.
 - Record layer for TLS 1.2, TLS 1.3 and DTLS 1.2 records with a replay window (`record`).
-- Primitives (those of `cryptokit`, re-exported under these names): `hash`, `sha1`, `sha2`, `sha3`, `hmac`, `ct`, `aes`, `gcm`, `chacha`, `aead`, `bignum`,
-  `rsa` (verify; PKCS#1 v1.5 encryption and decryption only for the flagged RSA key exchange), `x25519`, `ffdhe`, `mlkem` (ML-KEM-512, ML-KEM-768, ML-KEM-1024, FIPS 203), `p256`, `p384`, `p521`,
+- Primitives (those of `cryptokit`, re-exported under these names): `hash`, `sha1`, `sha2`, `sha3`, `hmac`, `ct`, `aes`, `gcm`, `ccm`, `chacha`, `aead`, `bignum`,
+  `rsa` (verify; PKCS#1 v1.5 encryption and decryption only for the flagged RSA key exchange), `x25519`, `x448`, `ed25519`, `ed448`, `ffdhe`, `mlkem` (ML-KEM-512, ML-KEM-768, ML-KEM-1024, FIPS 203), `p256`, `p384`, `p521`,
   `ecdsa`, `mldsa` (ML-DSA-44, -65, -87, FIPS 204), and the stateful hash-based signatures `lms` (RFC 8554 LM-OTS, LMS, HSS with the RFC 9858 and SP 800-208 parameter sets) and `xmss` (RFC 8391 XMSS and XMSS^MT), for firmware-signature verification.
 - Modules of this crate over those primitives (the code is here, not in `cryptokit`): `hkdf` and `cbc` (each re-exports the `cryptokit` primitive and adds what is TLS's: the TLS 1.3 key-schedule helpers, the TLS 1.2 padding helpers), `prf` (the TLS 1.2 PRF) and `sigverify` (the signature check an `Authenticator` calls, with the scheme and version rules). Support: `wire`, `error`, `auth`.
 - Server roles, as **test peers** and not hardened for internet exposure: `tls13_server`, `tls12_server`, with resumption (`tls13_server_resume`, `tls12_server_resume`), one combined TLS 1.3 and TLS 1.2 server (`tls::Server`), and a server that requires `server_name` and chooses its certificate by it.
@@ -159,8 +159,8 @@ Exit codes: 0 ok, 1 handshake or peer failure, 2 usage, 3 trust failure, 4 I/O o
 | Layer | Modules |
 |---|---|
 | Hashes and MACs | `hash`, `sha1`, `sha2`, `sha3` (FIPS 202), `hmac`, `hkdf`, `prf`, `md5` (TLS 1.0 and 1.1 only) |
-| Symmetric ciphers | `aes`, `cbc`, `gcm`, `chacha`, `aead` |
-| Public key | `bignum`, `rsa`, `x25519`, `ffdhe`, `mlkem` (FIPS 203), `p256`, `p384`, `p521`, `ecdsa`, `mldsa` (FIPS 204: ML-DSA-44, -65, -87), `sigverify`, `lms` (LM-OTS, LMS, HSS), `xmss` (XMSS, XMSS^MT) |
+| Symmetric ciphers | `aes`, `cbc`, `gcm`, `ccm`, `chacha`, `aead` |
+| Public key | `bignum`, `rsa`, `x25519`, `x448`, `ed25519` and `ed448` (RFC 8032), `ffdhe`, `mlkem` (FIPS 203), `p256`, `p384`, `p521`, `ecdsa`, `mldsa` (FIPS 204: ML-DSA-44, -65, -87), `sigverify`, `lms` (LM-OTS, LMS, HSS), `xmss` (XMSS, XMSS^MT) |
 | Certificate keys and pins (feature `pki`, off by default) | `spki` (a certificate's public key, SHA-256 pins), `pin` (`SpkiPinAuthenticator`) |
 | Support | `ct`, `error`, `wire` |
 | Record layer | `record` |
@@ -169,6 +169,7 @@ Exit codes: 0 ok, 1 handshake or peer failure, 2 usage, 3 trust failure, 4 I/O o
 | Server test peers | `tls13_server`, `tls12_server`, `tls13_server_resume`, `tls12_server_resume`, `dtls_server`, `tls10_server`, `signer` |
 | DTLS 1.2 | `dtls` (client), `dtls_server` (test peer), `dtls_assoc` (association table), `dtls_frag`, `dtls_cookie`, `dtls_timer` |
 | DTLS 1.3 | `dtls13` (record layer), `dtls13_client` and `dtls13_server` (handshake engines: cookie exchange, flights, ACK and retransmission, `KeyUpdate`), `dtls13_psk` (PSKs, resumption, 0-RTT), `dtls13_assoc` (association table, peer address update), `dtls_dual` (dual-stack client and server) |
+| DTLS-SRTP | `srtp` (`use_srtp` negotiation and SRTP keys, opt-in; no SRTP packet protection) |
 | Policy and extras | `auth`, `resume`, `exporter`, `cnsa2` (CNSA 2.0 presets) |
 
 ## Develop

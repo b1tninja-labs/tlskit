@@ -20,6 +20,23 @@ specifications.
 These are defects of the published 0.2.0, fixed here: each is in the source 0.2.0 was published from.
 A bullet that names 0.1.1 as well says so. MD5 and SHA-1 also leave the TLS 1.2 server's handshake signatures (under Breaking changes).
 
+* The drawn key-share secrets of the TLS 1.3 and DTLS 1.3 engines (ECDHE scalars, finite-field exponents, ML-KEM
+  seeds) were not all overwritten: the value they are drawn into had no wipe, the constructors moved them out of
+  `ClientInputs`, `ServerInputs` and `ExtraSecrets` in a way that left the octets behind, and an early return could
+  drop the remaining `ExtraSecrets` lists unwiped. They are now wiped where they lie (best effort, as `ct::zeroize`
+  is). No API change.
+* The DTLS 1.3 client accepted a `use_srtp` in EncryptedExtensions that it had not offered, and ignored it. It now ends
+  the handshake with `unsupported_extension` (RFC 9846 section 4.3).
+* The DTLS 1.2 client ended the handshake on an unprotected `HelloVerifyRequest` that does not decode, which anyone
+  can forge. It is now discarded (RFC 6347 section 4.1.2.7).
+* An established DTLS 1.2 client ignored a handshake message under the server's keys that is not a `HelloRequest`.
+  The next one in order now ends the connection with `unexpected_message` (RFC 5246 section 7.4).
+* The DTLS 1.3 client accepted extensions in `EncryptedExtensions` that it had not offered. They, and an unoffered
+  `pre_shared_key`, `tls_cert_with_extern_psk` or `early_data`, are now `unsupported_extension` (RFC 9846
+  section 4.3).
+* The TLS 1.0/1.1 server answered an empty `cipher_suites` with `handshake_failure`; it is now `decode_error`.
+  `tlskit inspect` no longer reads a `ClientHello` whose `session_id`, `cipher_suites` or `compression_methods` are
+  outside their bounds.
 * The dual-stack DTLS client (`dtls_dual::Client`) did not check the ALPN answer of a DTLS 1.2 server against what it
   had offered. An answer outside the list now ends the handshake with `illegal_parameter`, as on the other clients
   (RFC 7301 section 3.1, RFC 9325 section 3.8).
@@ -150,6 +167,11 @@ The DTLS 1.3 server engines and the association table (found by the audit of 202
 
 ### Breaking changes
 
+`tlskit`, DTLS-SRTP:
+
+* `dtls::Config`, `dtls_server::Config`, `dtls13_client::Config` and `dtls13_server::Config` have a new public field
+  `use_srtp` (default `None`). Code that builds one with a full struct literal must add it.
+
 `tlskit-io`:
 
 * `DatagramEngine::send_application_data` takes the time first, `(now_ms, data)`, as the DTLS 1.3 engines do.
@@ -159,6 +181,23 @@ The DTLS 1.3 server engines and the association table (found by the audit of 202
   longer one; `UdpDriver::set_max_datagram` raises the limit.
 * `DriveError` displays a TLS error with `Display` (`TLS error: alert BadCertificate (42)`) where it used `Debug`, and has
   a `source`.
+
+`cryptokit` 0.2.0:
+
+* The core depends on `cryptokit` 0.2.0, whose types are in the public API under `tlskit::rsa`, `tlskit::p256` and the
+  rest, so they are not the 0.1.0 types. `rsa::HashAlg` and `cryptokit`'s `Error` are `non_exhaustive`, and `HashAlg` has
+  more variants: an exhaustive `match` needs a `_` arm.
+* New variants of enums that are not `non_exhaustive`: `sigverify::PublicKeyMaterial` and `spki::PublicKey` (`Ed25519`,
+  `Ed448`), `tls12_msg::Bulk` (four CCM ciphers), `tlskit_pki::key::PrivateKey` (`Ed25519`, `Ed448`). `tls13::ExtraSecrets`
+  has the field `x448_secret`.
+* `sigverify` answers `ed25519` and `ed448` with a key of another kind with `illegal_parameter` where it said
+  `Unsupported`. `tlskit-pki` loads Ed25519 and Ed448 keys it refused, `spki` reads their public keys (so the pin
+  authenticator judges such a leaf), and an RSA key whose `dp`, `dq` or `qinv` disagree with the rest is refused.
+* The re-exported primitives take more than they did. `rsa::RsaPublicKey` and `RsaPrivateKey` have no 1024-bit floor
+  and no 256-bit exponent cap (the library's own limits still hold for a peer's key in `sigverify` and in RSA key
+  transport, and for a key `tlskit-pki` loads; a key you build yourself for a signer or a server is not checked). The
+  GCM types accept any non-empty nonce, and their `seal_detached` and `open_detached` accept tags of 4, 8 and 12 to 16
+  octets: a caller of `open_detached` must fix the tag length itself. `hkdf::expand` accepts a PRK shorter than the hash.
 
 New public fields on structs that are not `non_exhaustive` (a struct literal that lists every field no longer compiles):
 
@@ -267,6 +306,24 @@ Behaviour of the command line (`tlskit-cli`), for scripts that read its argument
 
 ### Added
 
+* `tlskit-pki`: the `credential` module. `PrivateKey::public_spki_matches` checks a key against a certificate (public key,
+  algorithm and pinned PSS hash), `PrivateKey::into_signer` gives an `AnySigner` that is both a `tls13_server::Signer`
+  and a `tls12_server::Signer`, and `Credential` (`new`, `from_pem`, `from_pem_files`, `signer`) holds a chain with the
+  key that was checked against its leaf; `Credential::server` builds a `tls::Server` for both versions from it. New errors
+  `Error::KeyMismatch`, `Error::Io` and `Error::Server`.
+* `tlskit listen` and `tlskit dtls listen` refuse a `--key` that is not the key of the first certificate of `--cert` at
+  start-up (exit 2), before a socket is opened; before, they started and every handshake failed at the client. A leaf
+  certificate whose public key cannot be read is refused the same way. With an `rsaEncryption` key they now also serve a
+  TLS 1.2 or DTLS 1.2 client that lists RSASSA-PSS and no PKCS#1 v1.5 scheme (also `certs::server_signer12`).
+* DTLS-SRTP (module `srtp`): the DTLS 1.2 and DTLS 1.3 engines and `dtls_dual` negotiate `use_srtp` (RFC 5764, with
+  the AEAD profiles of RFC 7714), opt-in, and give the SRTP master keys and salts (`srtp_keying_material`). SRTP packet
+  protection is not included.
+* Ed25519 and Ed448 signatures (RFC 8032): `sigverify`, `signer::EdDsaSigner`, `spki`, keys in `tlskit-pki`, and
+  `--cert`/`--key`, `--sigalgs ed25519,ed448` on the command line. In no default list.
+* The CCM suites: `TLS_AES_128_CCM_SHA256` and `TLS_AES_128_CCM_8_SHA256` (TLS 1.3; DTLS 1.3 takes the first only) and
+  the four `TLS_ECDHE_ECDSA_WITH_AES_*_CCM[_8]` suites (TLS 1.2 and DTLS 1.2). In no default list.
+* `x448` in TLS 1.3, TLS 1.2, DTLS 1.2 and DTLS 1.3, and `--groups x448`. In no default list.
+* RSA private keys loaded by `tlskit-pki` use the Chinese-remainder path.
 * `tlskit dtls connect` tries each resolved address in turn, with an equal share of `--timeout`, until one answers.
 * The TLS 1.2 server (`tls12_server`, so also `tls::Server` and the DTLS 1.2 server) negotiates ALPN
   (`ServerConfig::alpn`, `alpn_protocol()`): its first preference that the client offers, `no_application_protocol` when

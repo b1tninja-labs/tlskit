@@ -85,7 +85,7 @@ use crate::tls12_msg::{
 use crate::tls12_server_resume::{Found, Resumption12, server_names_match};
 use crate::tls13_server::{UnrecognizedNamePolicy, name_pool};
 use crate::wire::{Reader, Writer};
-use crate::{ct, p256, p384, p521, x25519};
+use crate::{ct, p256, p384, p521, x448, x25519};
 
 /// `session_ticket` extension type and `NewSessionTicket` message type (RFC 5077 sections 3.2 and 3.3).
 const SESSION_TICKET_EXT: u16 = 35;
@@ -360,6 +360,7 @@ enum Ephemeral {
     P256(p256::SecretKey),
     P384(p384::SecretKey),
     P521(p521::SecretKey),
+    X448(x448::SecretKey),
 }
 
 /// What the `ClientHello` said, after structural checks.
@@ -388,6 +389,8 @@ struct Hello<'a> {
     sct: bool,
     /// The `extension_data` of `connection_id` (RFC 9146 section 3), checked only by a DTLS server that offers CIDs.
     connection_id: Option<&'a [u8]>,
+    /// The `extension_data` of `use_srtp` (RFC 5764 section 4.1.1), read only by a DTLS server with a policy.
+    use_srtp: Option<&'a [u8]>,
 }
 
 /// What selection chose.
@@ -470,6 +473,7 @@ fn parse_client_hello(body: &[u8], dtls: bool) -> Step<Hello<'_>> {
         max_fragment: None,
         sct: false,
         connection_id: None,
+        use_srtp: None,
     };
     // Extensions are present exactly when octets follow the compression methods (RFC 5246 section 7.4.1.2).
     if !r.is_empty() {
@@ -609,6 +613,7 @@ fn parse_extension<'a>(h: &mut Hello<'a>, t: u16, mut data: Reader<'a>) -> Step<
         // `signed_certificate_timestamp` (IANA value 18, RFC 6962 section 3.3.1).
         18 => h.sct = true,
         extension_type::CONNECTION_ID => h.connection_id = Some(data.peek_rest()),
+        crate::srtp::EXTENSION => h.use_srtp = Some(data.peek_rest()),
         // Unknown extensions are ignored (RFC 5746 section 3.6).
         _ => {}
     }
@@ -648,6 +653,9 @@ pub struct ServerHandshake {
     /// DTLS: `(own, peer)` once the client offered `connection_id` and the server answered it: the CID this server
     /// receives with and the CID it sends with (the client's).
     cids: Option<(Vec<u8>, Vec<u8>)>,
+    /// DTLS: the `use_srtp` policy, and what was answered.
+    srtp_policy: Option<crate::srtp::Policy>,
+    srtp: Option<crate::srtp::Negotiated>,
     transcript: Vec<u8>,
     choice: Option<(Choice, bool)>,
     ephemeral: Option<Ephemeral>,
@@ -698,6 +706,7 @@ impl ServerHandshake {
     /// [`Error::Invalid`] for no credential, an empty or oversize chain, an empty or unknown suite list, an RSA key
     /// transport suite without [`ServerConfig::allow_rsa_key_transport`], an unsupported group, or an ECDHE suite
     /// with no group.
+    #[allow(clippy::too_many_lines)]
     pub fn new(config: ServerConfig, rng: Box<dyn Random + Send>) -> Result<Self> {
         if config.credentials.is_empty() {
             return Err(Error::Invalid("no credential"));
@@ -746,6 +755,7 @@ impl ServerHandshake {
                 NamedGroup::SECP256R1,
                 NamedGroup::SECP384R1,
                 NamedGroup::SECP521R1,
+                NamedGroup::X448,
             ]
             .contains(g)
             {
@@ -776,6 +786,8 @@ impl ServerHandshake {
             unrecognized_name: config.unrecognized_name,
             cid_offer: None,
             cids: None,
+            srtp_policy: None,
+            srtp: None,
             transcript: Vec::new(),
             choice: None,
             ephemeral: None,
@@ -950,12 +962,7 @@ impl ServerHandshake {
             ));
         }
         for suite in &config.cipher_suites {
-            if suite.params().is_some_and(|p| {
-                !matches!(
-                    p.bulk,
-                    Bulk::Aes128Gcm | Bulk::Aes256Gcm | Bulk::ChaCha20Poly1305
-                )
-            }) {
+            if suite.params().is_some_and(|p| !p.bulk.is_aead()) {
                 return Err(Error::Invalid("a DTLS 1.2 server offers AEAD suites only"));
             }
         }
@@ -1153,6 +1160,18 @@ impl ServerHandshake {
         self.resumed = true;
         self.state = State::WaitChangeCipherSpec;
         Ok(out)
+    }
+
+    /// DTLS: the `use_srtp` policy of [`crate::dtls_server::Config::use_srtp`].
+    pub(crate) fn set_use_srtp(&mut self, policy: Option<crate::srtp::Policy>) -> Result<()> {
+        crate::srtp::check_policy(policy.as_ref())?;
+        self.srtp_policy = policy;
+        Ok(())
+    }
+
+    /// DTLS: what was answered to `use_srtp`.
+    pub(crate) const fn use_srtp(&self) -> Option<&crate::srtp::Negotiated> {
+        self.srtp.as_ref()
     }
 
     /// The application protocol the server selected in ALPN ([`ServerConfig::alpn`]; RFC 7301 section 3.1): `None`
@@ -1780,6 +1799,18 @@ impl ServerHandshake {
             _ => None,
         };
 
+        let mut srtp_answer = None;
+        if let (Some(policy), Some(data)) = (&self.srtp_policy, h.use_srtp) {
+            let chosen = crate::srtp::select(policy, data).map_err(|alert| Fail {
+                alert,
+                error: Error::Invalid("use_srtp"),
+            })?;
+            if let Some((agreed, answer)) = chosen {
+                self.srtp = Some(agreed);
+                srtp_answer = Some(answer);
+            }
+        }
+
         let mut random = [0u8; 32];
         self.rng.fill(&mut random);
         if self.policy.tls13 {
@@ -1821,6 +1852,13 @@ impl ServerHandshake {
             }
             if let Some(protocol) = &self.selected_alpn {
                 write_alpn_answer(w, protocol)?;
+            }
+            if let Some(answer) = &srtp_answer {
+                w.u16(crate::srtp::EXTENSION);
+                w.vec16(|w| {
+                    w.bytes(answer);
+                    Ok(())
+                })?;
             }
             if let Some(length) = self.fragment {
                 w.u16(extension_type::MAX_FRAGMENT_LENGTH);
@@ -1951,6 +1989,14 @@ impl ServerHandshake {
                 let public = sk.public_key().to_vec();
                 (Ephemeral::X25519(sk), public)
             }
+            NamedGroup::X448 => {
+                let mut buf = [0u8; 56];
+                self.rng.fill(&mut buf);
+                let sk = x448::SecretKey::from_random_octets(buf);
+                ct::zeroize(&mut buf);
+                let public = sk.public_key().to_vec();
+                (Ephemeral::X448(sk), public)
+            }
             NamedGroup::SECP256R1 => {
                 let sk = self.draw_p256()?;
                 let public = sk.public_key().to_sec1_uncompressed().to_vec();
@@ -2036,6 +2082,16 @@ impl ServerHandshake {
                 // RFC 8422 section 5.11: an all-zero shared secret aborts the handshake.
                 let Ok(shared) = x25519::diffie_hellman(&sk, &u) else {
                     return fail(Alert::IllegalParameter, "all-zero X25519 shared secret");
+                };
+                Ok(Secret(shared.as_bytes().to_vec()))
+            }
+            Ephemeral::X448(sk) => {
+                let Ok(u) = <[u8; 56]>::try_from(point) else {
+                    return fail(Alert::IllegalParameter, "X448 share length");
+                };
+                // RFC 8422 section 5.11: an all-zero shared secret aborts the handshake.
+                let Ok(shared) = x448::diffie_hellman(&sk, &u) else {
+                    return fail(Alert::IllegalParameter, "all-zero X448 shared secret");
                 };
                 Ok(Secret(shared.as_bytes().to_vec()))
             }
@@ -2221,6 +2277,10 @@ const fn protection_of(bulk: Bulk) -> Result<Tls12Protection> {
         Bulk::Aes128Gcm => Ok(Tls12Protection::AesGcm128),
         Bulk::Aes256Gcm => Ok(Tls12Protection::AesGcm256),
         Bulk::ChaCha20Poly1305 => Ok(Tls12Protection::ChaCha20Poly1305),
+        Bulk::Aes128Ccm => Ok(Tls12Protection::Aes128Ccm),
+        Bulk::Aes256Ccm => Ok(Tls12Protection::Aes256Ccm),
+        Bulk::Aes128Ccm8 => Ok(Tls12Protection::Aes128Ccm8),
+        Bulk::Aes256Ccm8 => Ok(Tls12Protection::Aes256Ccm8),
         // The test-peer server never selects a CBC suite (decision D2: the client side offers them).
         _ => Err(Error::Unsupported("cbc suites in the tls 1.2 server")),
     }

@@ -705,12 +705,46 @@ fn a_fragment_that_reassembly_refuses_is_fatal_when_authenticated() {
 }
 
 #[test]
+fn an_undecodable_hello_verify_request_is_discarded() {
+    // Epoch 0 is anyone's (RFC 6347 section 4.1.2.7). Whole or in fragments, the handshake goes on.
+    for body in [&[][..], &[0xfe][..], &[0xfe, 0xff, 4, 1][..]] {
+        let mut p = Pair::new(0xc02b, P256, 1200, 0);
+        let hello = p.client_out();
+        let forged = hs_record(&mut p, 0, 3, 0, body, None);
+        p.to_client(&[forged]);
+        assert!(p.client_error.is_none(), "{body:?}: {:?}", p.client_error);
+        assert!(p.client_out().is_empty());
+        p.to_server(&hello);
+        p.settle();
+        assert!(p.client.is_established(), "{body:?}: {:?}", p.client_error);
+    }
+    let mut p = Pair::new(0xc02b, P256, 1200, 0);
+    let _ = p.client_out();
+    for offset in 0..2 {
+        let f = tlskit::dtls_frag::Fragment {
+            msg_type: 3,
+            length: 2,
+            message_seq: 0,
+            fragment_offset: offset,
+            body: &[0xfe],
+        }
+        .encode()
+        .unwrap();
+        let d = p.server.seal(0, ContentType::Handshake, &f);
+        p.to_client(&[d]);
+    }
+    assert!(p.client_error.is_none(), "{:?}", p.client_error);
+    assert!(!p.client.is_closed());
+    assert!(p.client_out().is_empty());
+}
+
+#[test]
 fn after_close_only_data_is_read_and_handshake_records_mean_nothing() {
     let mut p = Pair::new(0xc02b, P256, 1200, 0);
     p.settle_handshake();
-    // Established: an authenticated handshake message other than a HelloRequest, and a repeated Finished, are ignored.
+    // Established: an authenticated handshake message later than the next one, and a repeated Finished, are ignored.
     let stray = hs_record(&mut p, 1, 14, 9, &[], None);
-    let again = hs_record(&mut p, 1, 20, 5, &[0; 12], None);
+    let again = hs_record(&mut p, 1, 20, 4, &[0; 12], None);
     p.to_client(&[stray, again]);
     assert!(p.client_error.is_none(), "{:?}", p.client_error);
     assert!(p.client_out().is_empty());

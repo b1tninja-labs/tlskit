@@ -249,7 +249,7 @@ fn plain_record(ct: u8, ver: [u8; 2], body: &[u8]) -> Vec<u8> {
 #[test]
 fn suite_code_points_and_key_block() {
     // Code points as read from RFC 5289 section 3, RFC 7905 section 2 and RFC 8422 section 6.
-    let table: [(Tls12Suite, u16); 14] = [
+    let table: [(Tls12Suite, u16); 18] = [
         (Tls12Suite::EcdheEcdsaAes128GcmSha256, 0xC02B),
         (Tls12Suite::EcdheEcdsaAes256GcmSha384, 0xC02C),
         (Tls12Suite::EcdheRsaAes128GcmSha256, 0xC02F),
@@ -264,6 +264,10 @@ fn suite_code_points_and_key_block() {
         (Tls12Suite::EcdheEcdsaAes256CbcSha384, 0xC024),
         (Tls12Suite::EcdheRsaAes128CbcSha256, 0xC027),
         (Tls12Suite::EcdheRsaAes256CbcSha384, 0xC028),
+        (Tls12Suite::EcdheEcdsaAes128Ccm, 0xC0AC),
+        (Tls12Suite::EcdheEcdsaAes256Ccm, 0xC0AD),
+        (Tls12Suite::EcdheEcdsaAes128Ccm8, 0xC0AE),
+        (Tls12Suite::EcdheEcdsaAes256Ccm8, 0xC0AF),
     ];
     assert_eq!(Tls12Suite::ALL.len(), table.len());
     for (s, c) in table {
@@ -293,9 +297,9 @@ fn suite_code_points_and_key_block() {
     }
     assert_eq!(
         Tls13Suite::from_code(0x1304),
-        None,
-        "CCM is not implemented"
+        Some(Tls13Suite::Aes128CcmSha256)
     );
+    assert_eq!(Tls13Suite::from_code(0x1306), None, "no such suite");
 
     // RFC 5246 section 6.3 order: client MAC, server MAC, client key, server key, client IV, server IV; the
     // section's implementation note gives 128 octets for AES_256_CBC_SHA256.

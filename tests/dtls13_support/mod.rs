@@ -539,6 +539,8 @@ pub struct ServerOpts {
     /// Ask for a client certificate (a CertificateRequest after EncryptedExtensions, `signature_algorithms` =
     /// ecdsa_secp256r1_sha256 only).
     pub request_certificate: bool,
+    /// The extensions of EncryptedExtensions, as they go inside the list (empty: none).
+    pub ee_extensions: Vec<u8>,
 }
 
 /// A message-level DTLS 1.3 server written for the tests: its own key schedule, its own transcript, the crate's
@@ -751,7 +753,10 @@ impl ScriptedServer {
             .install_epoch(2, Tls13Suite::Aes128GcmSha256, &hs.c_hs)
             .unwrap();
         // EncryptedExtensions, Certificate, CertificateVerify, Finished
-        let ee = vec![0, 0];
+        let mut ee = (self.opts.ee_extensions.len() as u16)
+            .to_be_bytes()
+            .to_vec();
+        ee.extend_from_slice(&self.opts.ee_extensions);
         let mut cert = vec![0u8];
         let mut list = Vec::new();
         for c in &self.chain {

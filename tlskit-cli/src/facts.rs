@@ -274,6 +274,8 @@ pub fn scheme_key(code: u16, v: ProtocolVersion) -> Option<&'static str> {
         ),
         ("EC", PublicKeyMaterial::Ec(&[])),
         ("ML-DSA", PublicKeyMaterial::MlDsa(&[])),
+        ("Ed25519", PublicKeyMaterial::Ed25519(&[])),
+        ("Ed448", PublicKeyMaterial::Ed448(&[])),
     ]
     .into_iter()
     .find(|(_, key)| {

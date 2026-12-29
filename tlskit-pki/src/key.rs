@@ -3,7 +3,7 @@
 //!
 //! pemkit reads PKCS#8 `PrivateKeyInfo` (RFC 5958 §2), `RSAPrivateKey` (RFC 8017 A.1.2) and `ECPrivateKey`
 //! (RFC 5915 §3) structure only. This module adds, for `rsaEncryption`, `p * q = n` and tlskit's `check_pair`
-//! on `(n, e, d)`; for `id-ecPublicKey` on `secp256r1` or `secp384r1`, the exact scalar length of RFC 5915 §3¶4,
+//! on `(n, e, d)`, with the private operations on the Chinese-remainder path (every component checked against the others); for `id-ecPublicKey` on `secp256r1` or `secp384r1`, the exact scalar length of RFC 5915 §3¶4,
 //! the range check of tlskit's `SecretKey`, and equality of an embedded `publicKey` with the point derived from
 //! the scalar. Any other curve or algorithm is [`Error::Unsupported`].
 //!
@@ -22,6 +22,9 @@
 //! octet for octet, compared in constant time). A `publicKey` beside any of them must be the key's own. ML-KEM and
 //! SLH-DSA keys are [`Error::Unsupported`]: no TLS signature uses them here.
 //!
+//! An Ed25519 or Ed448 key (RFC 8410) becomes [`PrivateKey::Ed25519`] or [`PrivateKey::Ed448`]; a `publicKey` beside
+//! it must be the one the seed derives. X25519 and X448 keys are [`Error::Unsupported`].
+//!
 //! Encrypted keys are refused with [`Error::EncryptedKey`]. The containers are read as strict DER, where RFC 5958
 //! §2 says a receiver MUST support BER (a recorded deviation, `docs/notes/tlskit-pki.md`). Secret octets are
 //! wiped by pemkit's own types on drop, and the tlskit key types redact `Debug` and zeroize on drop.
@@ -29,10 +32,9 @@
 use crate::error::{Error, Result};
 use pemkit::oids::NamedCurve;
 use pemkit::{EcPrivate, Encoding, RsaPrivate};
-use tlskit::bignum::Uint;
 use tlskit::mldsa::{MlDsaKey, ParameterSet};
-use tlskit::rsa::RsaPrivateKey;
-use tlskit::{ct, p256, p384, p521};
+use tlskit::rsa::{MAX_EXPONENT_BITS, MIN_MODULUS_BITS, RsaPrivateKey};
+use tlskit::{ct, ed448, ed25519, p256, p384, p521};
 
 /// The curve and the RSASSA-PSS hash of a key are the core's types: a certificate's public key and a private key name
 /// them alike.
@@ -70,6 +72,10 @@ pub enum PrivateKey {
     },
     /// An ML-DSA-44, -65 or -87 key: TLS 1.3 and DTLS 1.3 signatures only (`mldsa44`, `mldsa65`, `mldsa87`).
     MlDsa(Box<MlDsaKey>),
+    /// An Ed25519 key (`ed25519`, RFC 8410 and RFC 8032).
+    Ed25519(ed25519::SecretKey),
+    /// An Ed448 key (`ed448`).
+    Ed448(ed448::SecretKey),
 }
 
 impl core::fmt::Debug for PrivateKey {
@@ -81,6 +87,8 @@ impl core::fmt::Debug for PrivateKey {
             Self::P521(_) => "PrivateKey::P521(..)",
             Self::RsaPss { .. } => "PrivateKey::RsaPss(..)",
             Self::MlDsa(_) => "PrivateKey::MlDsa(..)",
+            Self::Ed25519(_) => "PrivateKey::Ed25519(..)",
+            Self::Ed448(_) => "PrivateKey::Ed448(..)",
         })
     }
 }
@@ -145,6 +153,7 @@ fn convert(k: pemkit::PrivateKey) -> Result<PrivateKey> {
         pemkit::PrivateKey::Rsa(k) => rsa(&k),
         pemkit::PrivateKey::Ec(k) => ec(&k),
         pemkit::PrivateKey::Pq(k) => mldsa(&k),
+        pemkit::PrivateKey::Curve(k) => eddsa(&k),
         pemkit::PrivateKey::Other(o) if o.algorithm_oid == ID_RSASSA_PSS => rsa_pss(&o),
         pemkit::PrivateKey::Other(_) => Err(Error::Unsupported(
             "private key algorithm other than RSA and EC",
@@ -153,6 +162,47 @@ fn convert(k: pemkit::PrivateKey) -> Result<PrivateKey> {
             "private key kind this adapter does not know",
         )),
     }
+}
+
+/// An Ed25519 or Ed448 key (RFC 8410 section 7: the `CurvePrivateKey` octets are the RFC 8032 seed); a `publicKey`
+/// beside it must be the one the seed derives. X25519 and X448 keys sign nothing and are refused.
+fn eddsa(k: &pemkit::CurvePrivate) -> Result<PrivateKey> {
+    use pemkit::oids::CurveKind;
+    let (key, derived) = match k.kind {
+        CurveKind::Ed25519 => {
+            let mut seed: [u8; ed25519::SEED_LEN] = k
+                .private_key
+                .as_slice()
+                .try_into()
+                .map_err(|_| Error::Invalid("Ed25519 private key has the wrong length"))?;
+            let s = ed25519::SecretKey::from_seed(seed);
+            ct::zeroize(&mut seed);
+            let public = s.public_key().to_vec();
+            (PrivateKey::Ed25519(s), public)
+        }
+        CurveKind::Ed448 => {
+            let mut seed: [u8; ed448::SEED_LEN] = k
+                .private_key
+                .as_slice()
+                .try_into()
+                .map_err(|_| Error::Invalid("Ed448 private key has the wrong length"))?;
+            let s = ed448::SecretKey::from_seed(seed);
+            ct::zeroize(&mut seed);
+            let public = s.public_key().to_vec();
+            (PrivateKey::Ed448(s), public)
+        }
+        _ => {
+            return Err(Error::Unsupported(
+                "X25519 and X448 keys are not signature keys",
+            ));
+        }
+    };
+    if k.public_key.as_deref().is_some_and(|p| p != derived) {
+        return Err(Error::Invalid(
+            "EdDSA publicKey does not match the private key",
+        ));
+    }
+    Ok(key)
 }
 
 /// An ML-DSA key from whichever of the RFC 9881 section 6 forms pemkit read (it has checked the lengths).
@@ -215,12 +265,16 @@ fn rsa_pss(o: &pemkit::OtherPrivate) -> Result<PrivateKey> {
 }
 
 fn rsa(k: &RsaPrivate) -> Result<PrivateKey> {
-    let key = RsaPrivateKey::from_be_bytes(&k.n, &k.e, &k.d).map_err(|_| Error::KeyRejected)?;
-    let pq = Uint::from_be_bytes(&k.p)
-        .and_then(|p| Uint::from_be_bytes(&k.q).and_then(|q| p.mul(&q)))
-        .map_err(|_| Error::KeyRejected)?;
-    let n = Uint::from_be_bytes(&k.n).map_err(|_| Error::KeyRejected)?;
-    if pq != n {
+    // The private operations take the Chinese-remainder path. `p q = n`, `dp`, `dq` and `qinv` are checked here
+    // against each other and against `d` (RFC 8017 section 3.2).
+    let key = RsaPrivateKey::from_components_be_bytes(
+        &k.n, &k.e, &k.d, &k.p, &k.q, &k.dp, &k.dq, &k.qinv,
+    )
+    .map_err(|_| Error::KeyRejected)?;
+    // `cryptokit` 0.2 takes a modulus of any size: the limits are this library's.
+    if key.public_key().modulus_bits() < MIN_MODULUS_BITS
+        || key.public_key().exponent_bits() > MAX_EXPONENT_BITS
+    {
         return Err(Error::KeyRejected);
     }
     if !key.check_pair().map_err(|_| Error::KeyRejected)? {

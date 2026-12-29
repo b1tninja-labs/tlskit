@@ -306,8 +306,8 @@ fn client_hello_configuration_is_validated() {
     assert!(bad(cfg, inputs()).is_some());
     // A group this crate cannot make a share for.
     let cfg = Config {
-        supported_groups: vec![0x001e],
-        key_share_groups: vec![NamedGroup(0x001e)],
+        supported_groups: vec![0x001f],
+        key_share_groups: vec![NamedGroup(0x001f)],
         ..base_config()
     };
     assert!(matches!(bad(cfg, inputs()), Some(Error::Unsupported(_))));

@@ -209,10 +209,10 @@ fn set_len(mut der: Vec<u8>) -> Vec<u8> {
     der
 }
 
-/// A well-formed PKCS#8 Ed25519 key (RFC 8410: the private key is an OCTET STRING holding an OCTET STRING of 32).
-fn ed25519_pkcs8() -> Vec<u8> {
+/// A well-formed PKCS#8 X25519 key (RFC 8410: the private key is an OCTET STRING holding an OCTET STRING of 32).
+fn x25519_pkcs8() -> Vec<u8> {
     let mut der = vec![
-        0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04,
+        0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x6e, 0x04, 0x22, 0x04,
         0x20,
     ];
     der.extend([7u8; 32]);
@@ -246,10 +246,10 @@ fn pkcs8_algorithm_mapping() {
         key::from_pkcs8_der(&build(2, ec, Some(&P256_NAMED))),
         Err(Error::Unsupported(_))
     ));
-    // Ed25519 (1.3.101.112) is another algorithm.
+    // X25519 (1.3.101.110) is not a signature key.
     assert_eq!(
-        key::from_pkcs8_der(&ed25519_pkcs8()).unwrap_err(),
-        Error::Unsupported("private key kind this adapter does not know")
+        key::from_pkcs8_der(&x25519_pkcs8()).unwrap_err(),
+        Error::Unsupported("X25519 and X448 keys are not signature keys")
     );
     // The algorithm's curve decides the scalar length: a P-256 scalar under a P-384 algorithm is refused.
     assert_eq!(

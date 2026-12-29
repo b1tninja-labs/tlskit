@@ -47,6 +47,7 @@ use crate::dtls13_psk::{ClientPsk, PskOffer};
 use crate::error::{Alert, Error, Result};
 use crate::record::Tls13Suite;
 use crate::resume::{OfferedPsks, Ticket13};
+use crate::srtp;
 use crate::tls::{Random, draw, draw_group_secret};
 use crate::tls13::{CipherSuite, Ephemeral, NamedGroup};
 use crate::tls13_keys::{Secret, certificate_verify_content};
@@ -100,6 +101,10 @@ pub struct Config {
     /// time after the handshake, and the client answers from the credentials of [`Client::set_client_credentials`]
     /// (an empty Certificate when none fits). Off by default; a PSK handshake with an external PSK never uses it.
     pub post_handshake_auth: bool,
+    /// Offer `use_srtp` (RFC 5764; opt-in, `None` changes nothing on the wire). A server answer that was not offered
+    /// ends the handshake. See [`Client::use_srtp`] and [`Client::srtp_keying_material`]; SRTP packets are the
+    /// caller's and never enter this engine. Not in the CNSA 2.0 preset.
+    pub use_srtp: Option<srtp::Offer>,
 }
 
 /// The settings of a CNSA 2.0 DTLS 1.3 client (see [`crate::cnsa2`]), made by [`Config::cnsa2`] and used with
@@ -168,9 +173,10 @@ const EXTENDED_MASTER_SECRET: u16 = 23;
 const RENEGOTIATION_INFO: u16 = 0xFF01;
 const EC_POINT_FORMATS: u16 = 11;
 
-/// The groups the DTLS 1.3 engines implement: X25519, secp256r1, secp384r1 and the ML-KEM groups (pure and hybrid).
+/// The groups the DTLS 1.3 engines implement: X25519, x448, secp256r1, secp384r1 and the ML-KEM groups (pure and
+/// hybrid).
 pub(crate) fn dtls13_group(g: u16) -> bool {
-    matches!(g, 0x001D | 0x0017 | 0x0018)
+    matches!(g, 0x001D | 0x001E | 0x0017 | 0x0018)
         || crate::tls13_kem::KemGroup::from_code_point(g).is_some()
 }
 
@@ -208,6 +214,7 @@ impl Default for Config {
             rrc: false,
             rrc_timer_ms: crate::dtls13_handshake::RRC_DEFAULT_TIMER_MS,
             post_handshake_auth: false,
+            use_srtp: None,
         }
     }
 }
@@ -253,6 +260,8 @@ pub struct Client<A: Authenticator> {
     /// A later call asked a CNSA 2.0 client for something the profile forbids.
     refused: bool,
     alpn: Option<Vec<u8>>,
+    /// The server's answer to `use_srtp`.
+    srtp: Option<srtp::Negotiated>,
     group: Option<NamedGroup>,
     scheme: Option<SignatureScheme>,
     psk: Option<ClientPsk>,
@@ -383,6 +392,7 @@ impl<A: Authenticator> Client<A> {
             rrc: config.rrc,
             rrc_timer_ms: config.rrc_timer_ms,
             post_handshake_auth: config.post_handshake_auth,
+            use_srtp: None,
         };
         let mut c = Self::new_with_psks(config, rng, auth, now_ms, offer)?;
         c.conn.cnsa2 = true;
@@ -413,12 +423,18 @@ impl<A: Authenticator> Client<A> {
             ));
         }
         if config.cipher_suites.is_empty()
-            || config.cipher_suites.iter().any(|s| s.hash().is_none())
+            || config
+                .cipher_suites
+                .iter()
+                .any(|s| s.hash().is_none() || *s == CipherSuite::AES_128_CCM_8_SHA256)
             || config.groups.is_empty()
             || config.groups.iter().any(|g| !dtls13_group(g.0))
             || config.signature_algorithms.is_empty()
         {
             return Err(Error::Invalid("DTLS 1.3 client configuration"));
+        }
+        if let Some(offer) = &config.use_srtp {
+            srtp::encode_offer(offer)?;
         }
         if offer.with_certificate && config.v12.is_some() {
             return Err(Error::Invalid(
@@ -469,6 +485,7 @@ impl<A: Authenticator> Client<A> {
             cert_with_psk: false,
             refused: false,
             alpn: None,
+            srtp: None,
             group: None,
             scheme: None,
             psk,
@@ -490,16 +507,21 @@ impl<A: Authenticator> Client<A> {
             return Ok(());
         }
         let e = match draw_group_secret(self.rng.as_mut(), group)? {
-            crate::tls::GroupSecret::X25519(s) => {
-                Ephemeral::X25519(crate::x25519::SecretKey::from_random_octets(s))
+            crate::tls::GroupSecret::X25519(ref s) => {
+                Ephemeral::X25519(crate::x25519::SecretKey::from_random_octets(*s))
             }
-            crate::tls::GroupSecret::P256(s) => {
-                Ephemeral::P256(crate::p256::SecretKey::from_random_octets(&s)?)
+            crate::tls::GroupSecret::X448(ref s) => {
+                Ephemeral::X448(crate::x448::SecretKey::from_random_octets(*s))
             }
-            crate::tls::GroupSecret::P384(s) => {
-                Ephemeral::P384(crate::p384::SecretKey::from_random_octets(&s)?)
+            crate::tls::GroupSecret::P256(ref s) => {
+                Ephemeral::P256(crate::p256::SecretKey::from_random_octets(s)?)
             }
-            crate::tls::GroupSecret::Kem(g, s) => crate::tls13_kem::ephemeral(g, s, false)?,
+            crate::tls::GroupSecret::P384(ref s) => {
+                Ephemeral::P384(crate::p384::SecretKey::from_random_octets(s)?)
+            }
+            crate::tls::GroupSecret::Kem(g, ref mut s) => {
+                crate::tls13_kem::ephemeral(g, core::mem::take(s), false)?
+            }
             _ => return Err(Error::Invalid("group not implemented for DTLS 1.3")),
         };
         self.ephemerals.push((group, e));
@@ -629,6 +651,13 @@ impl<A: Authenticator> Client<A> {
                     })
                 })?;
             }
+            if let Some(offer) = &self.cfg.use_srtp {
+                let data = srtp::encode_offer(offer)?;
+                put_ext(w, ext::USE_SRTP, |w| {
+                    w.bytes(&data);
+                    Ok(())
+                })?;
+            }
             if let Some(cid) = &self.cfg.connection_id {
                 put_ext(w, EXT_CONNECTION_ID, |w| {
                     w.vec8(|w| {
@@ -748,6 +777,23 @@ impl<A: Authenticator> Client<A> {
     #[must_use]
     pub fn alpn_protocol(&self) -> Option<&[u8]> {
         self.alpn.as_deref()
+    }
+
+    /// The SRTP protection profile and MKI the server agreed to, once its EncryptedExtensions were accepted.
+    #[must_use]
+    pub const fn use_srtp(&self) -> Option<&srtp::Negotiated> {
+        self.srtp.as_ref()
+    }
+
+    /// The SRTP master keys and salts (RFC 5764 section 4.2).
+    ///
+    /// # Errors
+    ///
+    /// `Error::Invalid` when `use_srtp` was not negotiated, else as [`Client::export_keying_material`].
+    pub fn srtp_keying_material(&self) -> Result<srtp::KeyingMaterial> {
+        srtp::keying_material(self.use_srtp(), |label, n| {
+            self.export_keying_material(label, &[], n)
+        })
     }
 
     /// The server's certificate chain as sent, leaf first.
@@ -1013,6 +1059,9 @@ impl<A: Authenticator> Client<A> {
                     let b: [u8; 2] = e.data.try_into().map_err(|_| illegal)?;
                     selected = Some(u16::from_be_bytes(b));
                 }
+                ext::CERT_WITH_EXTERN_PSK if !hrr => {
+                    return Err(Error::Alert(Alert::UnsupportedExtension));
+                }
                 _ if ext::KNOWN.contains(&e.typ) => return Err(illegal),
                 _ => return Err(Error::Alert(Alert::UnsupportedExtension)),
             }
@@ -1046,7 +1095,9 @@ impl<A: Authenticator> Client<A> {
         // RFC 9846 section 4.3.11: the PSK the server selected (and that it suits the offered modes).
         let used = match self.psk.as_mut() {
             Some(p) => p.on_server_hello(selected, alg, share.is_some())?,
-            None if selected.is_some() => return Err(illegal),
+            None if selected.is_some() => {
+                return Err(Error::Alert(Alert::UnsupportedExtension));
+            }
             None => None,
         };
         let (shared, group) = match share {
@@ -1197,6 +1248,16 @@ impl<A: Authenticator> Client<A> {
                     Alert::UnsupportedExtension
                 }));
             }
+            // RFC 9846 section 4.3: a response to nothing this client sent. `early_data` is judged below.
+            let offered = match e.typ {
+                ext::SERVER_NAME => self.cfg.server_name.is_some(),
+                ext::ALPN => !self.cfg.alpn.is_empty(),
+                ext::SUPPORTED_GROUPS | ext::EARLY_DATA | ext::USE_SRTP => true,
+                _ => false,
+            };
+            if !offered {
+                return Err(Error::Alert(Alert::UnsupportedExtension));
+            }
             if e.typ == ext::ALPN {
                 let list = alpn_list(e.data)?;
                 match list.as_slice() {
@@ -1205,6 +1266,16 @@ impl<A: Authenticator> Client<A> {
                     }
                     _ => return Err(Error::Alert(Alert::IllegalParameter)),
                 }
+            }
+            if e.typ == ext::USE_SRTP {
+                // RFC 9846 section 4.3: a response to an extension that was not offered is unsupported_extension.
+                let offer = self
+                    .cfg
+                    .use_srtp
+                    .as_ref()
+                    .ok_or(Error::Alert(Alert::UnsupportedExtension))?;
+                let offered = srtp::encode_offer(offer)?;
+                self.srtp = Some(srtp::check_answer(&offered, e.data).map_err(Error::Alert)?);
             }
         }
         match (self.early, early_ext) {
@@ -1220,7 +1291,8 @@ impl<A: Authenticator> Client<A> {
                 self.early = EarlyState::Rejected;
                 self.conn.events.push_back(Event::EarlyDataRejected);
             }
-            (_, true) => return Err(Error::Alert(Alert::IllegalParameter)),
+            // Not in the ClientHello that is being answered.
+            (_, true) => return Err(Error::Alert(Alert::UnsupportedExtension)),
             _ => {}
         }
         self.transcript.push(whole_msg);
@@ -1601,6 +1673,7 @@ impl<A: Authenticator> Client<A> {
 mod tests {
     use super::*;
     use crate::auth::{ServerAuth, Verdict};
+    use alloc::vec;
 
     struct Accept;
 
@@ -1630,6 +1703,47 @@ mod tests {
             (5, Alert::UnsupportedExtension),
         ] {
             assert_eq!(c.on_certificate(&body(typ), &[]), Err(Error::Alert(alert)));
+        }
+    }
+
+    /// RFC 9846 section 4.3: an extension response to nothing the ClientHello asked for is `unsupported_extension`.
+    #[test]
+    fn a_server_extension_nobody_offered_is_unsupported_extension() {
+        let unsupported = Err(Error::Alert(Alert::UnsupportedExtension));
+        let client = |cfg| Client::new(cfg, Box::new(Zero), Accept, 0).unwrap();
+        // server_name, heartbeat, ALPN, the certificate types, record_size_limit, EKT, early_data, the external
+        // identity pair, QUIC parameters and ticket_request.
+        for typ in [0, 15, 16, 19, 20, 28, 39, 42, 55, 56, 57, 58] {
+            let mut c = client(Config::default());
+            let body = [0, 4, 0, typ, 0, 0];
+            assert_eq!(c.on_encrypted_extensions(&body, &[]), unsupported, "{typ}");
+        }
+        let cfg = Config {
+            server_name: Some("a.test".into()),
+            ..Config::default()
+        };
+        assert_eq!(
+            client(cfg).on_encrypted_extensions(&[0, 4, 0, 0, 0, 0], &[]),
+            Ok(())
+        );
+        // ServerHello: pre_shared_key with no PSK offered, the external PSK flag that was not asked for.
+        for extension in [&[0, 41, 0, 2, 0, 0][..], &[0, 33, 0, 0][..]] {
+            let mut sh = vec![0xfe, 0xfd];
+            sh.extend([1; 32]);
+            sh.extend([0, 0x13, 0x01, 0]);
+            sh.extend([
+                0,
+                u8::try_from(6 + extension.len()).unwrap(),
+                0,
+                43,
+                0,
+                2,
+                0xfe,
+                0xfc,
+            ]);
+            sh.extend(extension);
+            let got = client(Config::default()).on_server_hello(0, &sh, &[]);
+            assert_eq!(got, unsupported, "{extension:?}");
         }
     }
 }

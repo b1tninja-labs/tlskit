@@ -26,6 +26,7 @@ What stays in `tlskit-pki` (and is the only code here):
 | Module | What | Why it cannot live in pemkit or x509kit |
 |---|---|---|
 | `key` | `EcPrivate` into `p256`/`p384::SecretKey` (curve OID mapping, exact scalar length, tlskit's range check, derived point equal to an embedded `publicKey`); `RsaPrivate` into `RsaPrivateKey` (`p * q = n`, `check_pair`); `Error::{EncryptedKey, KeyRejected, Unsupported}` mapping | they need tlskit's types; pemkit is neutral and does no arithmetic (`pemkit/docs/notes/tlskit-der-move.md`) |
+| `credential` (2026-12-27) | a chain with its key, the public keys compared (`PrivateKey::public_spki_matches`); `AnySigner` over the core's signers for both server traits; `rsaEncryption` signs TLS 1.2 with PKCS#1 v1.5 first and RSASSA-PSS after; an `id-RSASSA-PSS` key takes the certificate's hash. `Credential::signer` copies the key for each connection (an EC or ML-DSA key is rebuilt from its own octets) | the join of the loaded key, the certificate and the core's signer traits |
 | `spki` | x509kit's `SubjectPublicKeyInfo` (from a certificate or `SubjectPublicKeyInfo::decode`) into `sigverify::PublicKeyMaterial`: x509kit's `rsa_public_key()` and `ec_public_key()` do the structure; here the curve is limited to `secp256r1` and `secp384r1`, the point must be uncompressed, have the curve's length and lie on the curve (tlskit's `p256` / `p384`), and x509kit's structure errors are mapped to this crate's `Error::{Invalid, Unsupported, Der}` messages; SHA-256 certificate and SPKI fingerprints and pins; colon hex | tlskit's key shapes and `tlskit::sha2` |
 | `summary` | the display summary assembled from x509kit's accessors; terminal safety is x509kit's (`Rfc4514` and `Escaped` escape C0, DEL and C1) | the summary is this tool's text, not a library type |
 | `facts` (2026-12-25, `docs/notes/cli-handshake-detail.md`) | the subject and issuer names of a certificate as octets, a DER `Name` as text, the `SignedCertificateTimestampList` of the certificate extension 1.3.6.1.4.1.11129.2.4.2, an SCT timestamp as a date; display only, nothing verified | the report is this tool's; the one DER header read here (the OCTET STRING that wraps the list) should become a typed extension of x509kit |
@@ -63,7 +64,7 @@ splits a SPKI only as part of a certificate (request 1). `summary::Summary` now 
 The CLI's integration tests pass unchanged. `summarize` also lost the old `DateTime` type; x509kit's `Time` carries the Unix
 seconds.
 
-Behaviour that differs from the first `tlskit-der`: a `PRIVATE KEY` whose algorithm pemkit does not know (Ed25519) is
+Behaviour that differs from the first `tlskit-der`: a `PRIVATE KEY` whose algorithm pemkit does not know (Ed25519, loaded since 0.3.0; X25519 and X448 are still refused) is
 `Error::Unsupported` as before, but the curve restriction is now tlskit's (`secp256r1` and `secp384r1`; another curve pemkit
 names, such as `secp521r1`, is `Unsupported`); x509kit refuses a SAN with one non-IA5 `dNSName` as a whole (warning
 `subjectAltName is malformed`, no names), where the old code did the same per extension; a `dNSName` is no longer

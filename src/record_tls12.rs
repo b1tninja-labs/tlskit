@@ -24,6 +24,7 @@ use alloc::vec::Vec;
 use crate::aead::Aead;
 use crate::aes::Aes;
 use crate::cbc;
+use crate::ccm::{AesCcm, AesCcm8};
 use crate::chacha::ChaCha20Poly1305;
 use crate::ct;
 use crate::error::{Alert, Error, Result};
@@ -89,6 +90,14 @@ pub enum Tls12Protection {
     AesGcm256,
     /// `AEAD_CHACHA20_POLY1305` with the 12-octet implicit nonce of RFC 7905 section 2.
     ChaCha20Poly1305,
+    /// `AEAD_AES_128_CCM` with the 4+8 octet nonce of RFC 6655 section 3.
+    Aes128Ccm,
+    /// `AEAD_AES_256_CCM`, same nonce.
+    Aes256Ccm,
+    /// `AEAD_AES_128_CCM_8`: the same with an 8-octet tag.
+    Aes128Ccm8,
+    /// `AEAD_AES_256_CCM_8`.
+    Aes256Ccm8,
     /// AES in CBC mode with an explicit IV, HMAC, MAC-then-encrypt (RFC 5246 section 6.2.3.2).
     AesCbcHmac {
         /// The AES key length, 16 or 32.
@@ -103,8 +112,8 @@ impl Tls12Protection {
     #[must_use]
     pub const fn key_lengths(self) -> (usize, usize, usize) {
         match self {
-            Self::AesGcm128 => (0, 16, 4),
-            Self::AesGcm256 => (0, 32, 4),
+            Self::AesGcm128 | Self::Aes128Ccm | Self::Aes128Ccm8 => (0, 16, 4),
+            Self::AesGcm256 | Self::Aes256Ccm | Self::Aes256Ccm8 => (0, 32, 4),
             Self::ChaCha20Poly1305 => (0, 32, 12),
             Self::AesCbcHmac { aes_key_len, mac } => (mac.len(), aes_key_len, 0),
         }
@@ -144,7 +153,10 @@ impl Tls12Protection {
     #[must_use]
     pub const fn fragment_len(self, plaintext_len: usize) -> usize {
         match self {
-            Self::AesGcm128 | Self::AesGcm256 => 8 + plaintext_len + 16,
+            Self::AesGcm128 | Self::AesGcm256 | Self::Aes128Ccm | Self::Aes256Ccm => {
+                8 + plaintext_len + 16
+            }
+            Self::Aes128Ccm8 | Self::Aes256Ccm8 => 8 + plaintext_len + 8,
             Self::ChaCha20Poly1305 => plaintext_len + 16,
             Self::AesCbcHmac { mac, .. } => {
                 let before = plaintext_len + mac.len();
@@ -157,8 +169,12 @@ impl Tls12Protection {
     #[must_use]
     pub const fn max_plaintext_for_fragment(self, fragment_len: usize) -> Option<usize> {
         let p = match self {
-            Self::AesGcm128 | Self::AesGcm256 => fragment_len.checked_sub(24),
-            Self::ChaCha20Poly1305 => fragment_len.checked_sub(16),
+            Self::AesGcm128 | Self::AesGcm256 | Self::Aes128Ccm | Self::Aes256Ccm => {
+                fragment_len.checked_sub(24)
+            }
+            Self::Aes128Ccm8 | Self::Aes256Ccm8 | Self::ChaCha20Poly1305 => {
+                fragment_len.checked_sub(16)
+            }
             Self::AesCbcHmac { mac, .. } => {
                 let Some(body) = fragment_len.checked_sub(16) else {
                     return None;
@@ -227,6 +243,10 @@ tls12_suites! {
     EcdheEcdsaAes256CbcSha384 = 0xC024, "`TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA384` {0xC0,0x24}", cbc(32, MacAlg::Sha384);
     EcdheRsaAes128CbcSha256 = 0xC027, "`TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256` {0xC0,0x27}", cbc(16, MacAlg::Sha256);
     EcdheRsaAes256CbcSha384 = 0xC028, "`TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384` {0xC0,0x28}", cbc(32, MacAlg::Sha384);
+    EcdheEcdsaAes128Ccm = 0xC0AC, "`TLS_ECDHE_ECDSA_WITH_AES_128_CCM` {0xC0,0xAC}", Tls12Protection::Aes128Ccm;
+    EcdheEcdsaAes256Ccm = 0xC0AD, "`TLS_ECDHE_ECDSA_WITH_AES_256_CCM` {0xC0,0xAD}", Tls12Protection::Aes256Ccm;
+    EcdheEcdsaAes128Ccm8 = 0xC0AE, "`TLS_ECDHE_ECDSA_WITH_AES_128_CCM_8` {0xC0,0xAE}", Tls12Protection::Aes128Ccm8;
+    EcdheEcdsaAes256Ccm8 = 0xC0AF, "`TLS_ECDHE_ECDSA_WITH_AES_256_CCM_8` {0xC0,0xAF}", Tls12Protection::Aes256Ccm8;
 }
 
 /// The keys of one direction of a TLS 1.2 or DTLS 1.2 connection: the MAC key (CBC only), the encryption key
@@ -304,6 +324,8 @@ enum Kind {
     Gcm128(Aes128Gcm),
     Gcm256(Aes256Gcm),
     ChaCha(ChaCha20Poly1305),
+    Ccm(AesCcm),
+    Ccm8(AesCcm8),
     Cbc { aes: Aes, mac: MacAlg },
 }
 
@@ -385,6 +407,12 @@ impl Tls12Cipher {
             Tls12Protection::ChaCha20Poly1305 => {
                 Kind::ChaCha(ChaCha20Poly1305::new(&keys.enc_key)?)
             }
+            Tls12Protection::Aes128Ccm | Tls12Protection::Aes256Ccm => {
+                Kind::Ccm(AesCcm::new(&keys.enc_key)?)
+            }
+            Tls12Protection::Aes128Ccm8 | Tls12Protection::Aes256Ccm8 => {
+                Kind::Ccm8(AesCcm8::new(&keys.enc_key)?)
+            }
             Tls12Protection::AesCbcHmac { mac, .. } => Kind::Cbc {
                 aes: Aes::new(&keys.enc_key)?,
                 mac,
@@ -399,11 +427,15 @@ impl Tls12Cipher {
         })
     }
 
-    pub(crate) const fn protection(&self) -> Tls12Protection {
+    pub(crate) fn protection(&self) -> Tls12Protection {
         match &self.kind {
             Kind::Gcm128(_) => Tls12Protection::AesGcm128,
             Kind::Gcm256(_) => Tls12Protection::AesGcm256,
             Kind::ChaCha(_) => Tls12Protection::ChaCha20Poly1305,
+            Kind::Ccm(a) if a.key_len() == 16 => Tls12Protection::Aes128Ccm,
+            Kind::Ccm(_) => Tls12Protection::Aes256Ccm,
+            Kind::Ccm8(a) if a.key_len() == 16 => Tls12Protection::Aes128Ccm8,
+            Kind::Ccm8(_) => Tls12Protection::Aes256Ccm8,
             Kind::Cbc { aes, mac } => Tls12Protection::AesCbcHmac {
                 aes_key_len: aes.key_len(),
                 mac: *mac,
@@ -417,6 +449,8 @@ impl Tls12Cipher {
             Kind::Gcm128(a) => Some((a as &dyn Aead, 8)),
             Kind::Gcm256(a) => Some((a as &dyn Aead, 8)),
             Kind::ChaCha(a) => Some((a as &dyn Aead, 0)),
+            Kind::Ccm(a) => Some((a as &dyn Aead, 8)),
+            Kind::Ccm8(a) => Some((a as &dyn Aead, 8)),
             Kind::Cbc { .. } => None,
         }
     }

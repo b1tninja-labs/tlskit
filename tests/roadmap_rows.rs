@@ -300,8 +300,10 @@ fn orphan_stubs(root: &Path, all: &[Row], out: &mut Vec<String>) {
             if !l.trim_start().starts_with("#[ignore") {
                 continue;
             }
-            // Timing smoke tests are slow and noise-prone by nature; they are run by hand and no row names them.
-            if l.contains("#[ignore = \"timing smoke test") {
+            // Timing smoke tests and benchmarks are slow and noise-prone by nature, and state no obligation: no row names
+            // them.
+            if l.contains("#[ignore = \"timing smoke test") || l.contains("#[ignore = \"benchmark:")
+            {
                 continue;
             }
             let name = lines[i + 1..]

@@ -181,7 +181,7 @@ fn aead_case(c: &Case<'_>, cipher: &dyn Aead, nonce_ok: bool) {
         c.hex("tag"),
     );
     if !nonce_ok {
-        // Documented decision: only 96-bit nonces and 128-bit tags exist; every other nonce size is refused
+        // Documented decision: ChaCha20-Poly1305 takes 96-bit nonces and GCM non-empty ones, with 128-bit tags; the rest is refused
         // whatever Wycheproof's verdict (valid cases with other IV sizes are a feature this crate does not have).
         let mut data = ct.clone();
         assert!(
@@ -230,7 +230,8 @@ fn aes_gcm() {
     let mut skipped_192 = 0;
     let tally = each_case(data!("aes_gcm_test"), |c| {
         let key = c.hex("key");
-        let nonce_ok = c.gnum("iv_size") == 96 && c.gnum("tag_size") == 128;
+        // GCM takes any non-empty IV (`cryptokit` 0.2); tags stay 128 bits.
+        let nonce_ok = c.gnum("iv_size") != 0 && c.gnum("tag_size") == 128;
         match key.len() {
             16 => aead_case(c, &Aes128Gcm::new(&key).unwrap(), nonce_ok),
             32 => aead_case(c, &Aes256Gcm::new(&key).unwrap(), nonce_ok),

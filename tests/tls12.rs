@@ -14,6 +14,8 @@ mod tls12_support;
 
 use common::{hex, unhex};
 use tls12_support::*;
+use tlskit::bignum::Uint;
+use tlskit::rsa::RsaPublicKey;
 use tlskit::tls12::{
     Config, DOWNGRADE_TLS11, DOWNGRADE_TLS12, Handshake, Output, alert_body, derive_key_block,
     derive_master_secret, finished_verify_data,
@@ -305,10 +307,10 @@ fn config_is_validated() {
     );
     assert!(
         bad(Config {
-            groups: vec![NamedGroup(0x001e)],
+            groups: vec![NamedGroup(0x001f)],
             ..Config::default()
         }),
-        "x448 is not implemented"
+        "brainpoolP256r1tls13 is not implemented"
     );
     assert!(
         bad(Config {
@@ -1376,6 +1378,20 @@ fn rsa_key_exchange_refused_unless_flag() {
         |_| {},
         &mut auth,
         Alert::CertificateRevoked,
+    );
+    // A key under the modulus floor is refused, whatever built it.
+    let n = Uint::one().shl(511).unwrap().add(&Uint::one()).unwrap();
+    let mut server = Server::new(0x009c, X25519);
+    let mut auth = TestAuth {
+        transport_key: Some(RsaPublicKey::new(n, Uint::from_u64(65537)).unwrap()),
+        ..TestAuth::default()
+    };
+    flight_fails(
+        Config::default().with_rsa_key_transport(),
+        &mut server,
+        |_| {},
+        &mut auth,
+        Alert::BadCertificate,
     );
 }
 

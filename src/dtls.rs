@@ -73,6 +73,7 @@ use crate::error::{Alert, Error, Result};
 use crate::record::{
     ContentType, DTLS_HEADER_LEN, DiscardReason, DtlsReceived, DtlsReceiver, DtlsSender,
 };
+use crate::srtp;
 use crate::tls12::{self, Handshake, Output, Random, alert_body};
 use crate::tls12_msg::handshake_type;
 
@@ -125,6 +126,11 @@ pub struct Config {
     /// it leaves the association an ordinary DTLS 1.2 one ([`Client::connection_ids`] says which). At most 255 octets.
     /// Not offered by the engine [`Client::continue_after_client_hello`] resumes (the dual-stack hello is built elsewhere).
     pub connection_id: Option<Vec<u8>>,
+    /// Offer `use_srtp` (RFC 5764; opt-in, `None` changes nothing on the wire). A server answer that was not offered
+    /// ends the handshake. [`Client::use_srtp`] says what was agreed and [`Client::srtp_keying_material`] gives the
+    /// keys. SRTP packets are the caller's and never enter this engine. Ignored by
+    /// [`Client::continue_after_client_hello`], which reads what the hello carried.
+    pub use_srtp: Option<srtp::Offer>,
 }
 
 impl Default for Config {
@@ -137,6 +143,7 @@ impl Default for Config {
             max_hello_verify_requests: DEFAULT_MAX_HELLO_VERIFY_REQUESTS,
             reassembly: Limits::default(),
             connection_id: None,
+            use_srtp: None,
         }
     }
 }
@@ -288,8 +295,12 @@ impl<A: Authenticator> Client<A> {
             return Err(Error::Invalid("minimum path MTU below the DTLS minimum"));
         }
         validate_timer(&config.timer)?;
-        let engine =
-            Handshake::new_dtls_with_cid(config.tls, rng, config.connection_id.as_deref())?;
+        let engine = Handshake::new_dtls_with_cid(
+            config.tls,
+            rng,
+            config.connection_id.as_deref(),
+            config.use_srtp.as_ref(),
+        )?;
         let mut tx = DtlsSender::new();
         tx.set_pmtu(Some(config.pmtu));
         let mut client = Self {
@@ -487,6 +498,23 @@ impl<A: Authenticator> Client<A> {
         }
         self.engine
             .export_keying_material_without_ems(label, context, length)
+    }
+
+    /// The SRTP protection profile and MKI the server agreed to, once the `ServerHello` was accepted.
+    #[must_use]
+    pub const fn use_srtp(&self) -> Option<&srtp::Negotiated> {
+        self.engine.use_srtp()
+    }
+
+    /// The SRTP master keys and salts (RFC 5764 section 4.2).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] when `use_srtp` was not negotiated, else as [`Client::export_keying_material`].
+    pub fn srtp_keying_material(&self) -> Result<srtp::KeyingMaterial> {
+        srtp::keying_material(self.use_srtp(), |label, n| {
+            self.export_keying_material(label, None, n)
+        })
     }
 
     /// The application protocol the server selected in ALPN (RFC 7301 section 3.1), when [`tls12::Config::alpn`]
@@ -822,12 +850,18 @@ impl<A: Authenticator> Client<A> {
             Err(_) => return Ok(()),
         };
         if matches!(self.phase, Phase::Established | Phase::Closing) {
-            // Only a HelloRequest means anything now; a repeated Finished is ignored.
+            // Only a HelloRequest is in order now. Any other message under the server's keys at the next
+            // `message_seq` is fatal (RFC 5246 section 7.4); an older one is a retransmission and a later one may be
+            // discarded (RFC 6347 section 4.2.2).
+            let next = self.reassembly.next_receive_seq();
             for f in fragments {
                 if f.msg_type == handshake_type::HELLO_REQUEST && authenticated {
                     let message = dtls_frag::transcript_form(f.msg_type, f.message_seq, f.body)?;
                     let outs = self.engine.handle_handshake(&message, &mut self.auth)?;
                     self.apply(now_ms, outs)?;
+                } else if authenticated && self.phase == Phase::Established && f.message_seq == next
+                {
+                    return Err(Error::Alert(Alert::UnexpectedMessage));
                 }
             }
             return Ok(());
@@ -842,6 +876,15 @@ impl<A: Authenticator> Client<A> {
                     return Err(Error::Alert(Alert::UnexpectedMessage));
                 }
                 continue; // a plaintext Finished is never the Finished
+            }
+            // An undecodable HelloVerifyRequest is anyone's: dropped before it takes a `message_seq` (RFC 6347
+            // section 4.1.2.7).
+            if f.msg_type == HELLO_VERIFY_REQUEST
+                && !authenticated
+                && f.body.len() == f.length as usize
+                && HelloVerifyRequest::parse(f.body).is_err()
+            {
+                continue;
             }
             match self.reassembly.accept(&f) {
                 Ok(Accepted::Stale) => {
@@ -919,6 +962,10 @@ impl<A: Authenticator> Client<A> {
     }
 
     fn on_hello_verify_request(&mut self, now_ms: u64, body: &[u8]) -> Result<()> {
+        // One reassembled from fragments that does not decode is discarded as well.
+        if HelloVerifyRequest::parse(body).is_err() {
+            return Ok(());
+        }
         if self.cookie.received() > 0
             && HelloVerifyRequest::parse(body).is_ok_and(|h| h.cookie == self.cookie.cookie())
         {
