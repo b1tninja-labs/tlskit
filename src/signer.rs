@@ -1,4 +1,4 @@
-//! Ready-made signers for the server test peers, so a peer can be built without hand-rolling a signature.
+//! Ready-made signers for the servers, so one can be built without hand-rolling a signature.
 //!
 //! [`crate::tls12_server::Signer`] signs the `ServerKeyExchange` content and [`crate::tls13_server::Signer`] the
 //! `CertificateVerify` content; the crate holds no private-key parser and no random source, so the caller supplies the

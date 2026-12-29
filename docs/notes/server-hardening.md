@@ -1,5 +1,28 @@
 # Server hardening, 2026-12-12
 
+## Status: supported API, not fully hardened (D32, 2026-12-29)
+
+The owner made `tls::Server`, `tls13_server` and `tls12_server` (with their resumption modules) a supported API.
+`tls10_server` stays a test peer, and D32 does not name the DTLS servers (`dtls_server`, `dtls13_server`,
+`dtls_dual::Server`), which stay test peers too. "Supported" is a statement about the API. It adds no review, and this
+is what has **not** been hardened, as the reviews below recorded it (not re-measured for this decision):
+
+* No external audit. One review by a model per engine, and no sustained fuzzing campaign.
+* No third-party peer in the test suite.
+* No timeouts, rate limits or connection limits: the engines read no clock. The caller bounds handshake time, idle time
+  and concurrent connections, or a client holds a connection for ever.
+* Memory before authentication: about 128 kB of first `ClientHello` (about 770 kB of buffered records when cut into
+  one-octet records), then up to 256 kB per handshake message.
+* Cost grows with what the peer sends and is not capped: empty application data events, ignored warnings,
+  `change_cipher_spec`, `user_canceled` and `KeyUpdate` records; a TLS 1.3 client that offers `early_data` costs up to
+  about 3,300 trial decryptions (`max_skipped_early_data` lowers it).
+* Output the caller does not take, and `send_application_data`, are bounded only by the caller.
+* The TLS 1.2 record adapter wipes its ciphers when dropped, not at the moment of failure: drop failed connections.
+* Side channels not assessed. RSA private operations have no blinding (prefer an ECDSA key), and no 2048-bit floor on
+  server RSA keys is enforced yet (D38, decided).
+* Resumption was off in the 2026-12-12 review: its behaviour under attack (cache eviction, ticket replay) was not
+  tested there.
+
 The TLS 1.3 server, the TLS 1.2 server and the `tls::Server` front end were each reviewed against an attacker who
 controls every received octet, so that an SMTP server could offer `STARTTLS` with them. One review by a model; not an
 external audit. Not covered: timing and other side channels, the primitives, sustained fuzzing, other TLS stacks as
@@ -121,4 +144,4 @@ downgrade (1.3 only; sentinel randoms refused); the record size limits; wiping o
 * A client that offers `early_data` costs up to about 3,300 trial decryptions with fresh keys (16 KiB budget,
   `skip_early_data`); `max_skipped_early_data` lowers it.
 * RSA has no blinding (`rsa.rs` module header). Prefer an ECDSA certificate; see `docs/notes/constant-time.md`.
-* The "test peer" wording and D3 are unchanged: the owner decides.
+* The "test peer" wording and D3 were left as they were then; D32 has since decided it (top of this file).

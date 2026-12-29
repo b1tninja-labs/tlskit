@@ -39,8 +39,8 @@ c.close()?;                                                // close_notify
 and send it before you wait for more input. A fatal error is returned from `handle_input` as an `Error`; if an alert
 is to be sent it is already in `take_output`, so send it and then drop the connection.
 
-The example below runs a whole TLS 1.3 handshake in memory against the crate's own test-peer server
-(`tls13::Server`, "not hardened for internet exposure"), moves application data both ways and closes. The
+The example below runs a whole TLS 1.3 handshake in memory against the crate's own server
+(`tls13::Server`, not fully hardened: `docs/notes/server-hardening.md`), moves application data both ways and closes. The
 `DemoRandom` is **not** a random source: it is a counter, there to keep the example short and deterministic. The
 `Pinned` authenticator is a real one (section 3): it verifies the server's signature against a key it already knows.
 
@@ -541,6 +541,9 @@ the crate: pass `now_ms`, a monotonic count of milliseconds, to `new` and to eve
 * `next_deadline()` says when `handle_timeout(now_ms)` must be called. Calling it earlier does nothing; calling it at
   the deadline retransmits the last flight (sealed afresh) and backs off; when the retransmission budget is spent it
   returns an `Error` and the handshake has failed. The timer values are `Config::timer`.
+  The budget is not a time limit. For one, set `Config::timer.handshake_lifetime_ms` (off by default;
+  `dtls_timer::SUGGESTED_HANDSHAKE_LIFETIME_MS` is 60 s): the handshake then ends at that age by the caller's `now_ms`,
+  on the DTLS 1.2 and 1.3 engines and the dual-stack ones alike.
 * Events are `HandshakeComplete`, `ApplicationData` (one record per datagram), `Alert(Alert)` and `Closed`.
   `send_application_data` is one record in one datagram.
 
@@ -609,11 +612,11 @@ fn main() -> tlskit::Result<()> {
 
 `tests/docs_sync.rs` keeps the list above honest: it fails when that list names a protocol version or a role whose module exists. What follows is built.
 
-* **0-RTT is off by default.** `early_data` is offered only through `tls13::Client::new_with_psks` with `PskConfig::early_data` (not through `tls::Client`), is accepted by the test-peer server only under an `EarlyDataPolicy`, and is replayable: send only what is safe to replay (RFC 9846 section 8, appendix F.5). External PSKs go through the same `PskConfig` (`docs/notes/psk-early.md`).
+* **0-RTT is off by default.** `early_data` is offered only through `tls13::Client::new_with_psks` with `PskConfig::early_data` (not through `tls::Client`), is accepted by the server only under an `EarlyDataPolicy`, and is replayable: send only what is safe to replay (RFC 9846 section 8, appendix F.5). External PSKs go through the same `PskConfig` (`docs/notes/psk-early.md`).
 * **Client certificates are the caller's.** Give the client `ClientCredential`s (`Client::set_client_credentials`: the chain as
   DER and a signer, no certificate is parsed) and it answers a `CertificateRequest` with a Certificate and a CertificateVerify in
   TLS 1.3 and TLS 1.2; with no credential that fits, it sends an empty `Certificate` (or aborts, by `ConfigBuilder::certificate_request`).
-  `ConfigBuilder::post_handshake_auth` offers TLS 1.3 post-handshake authentication. The test-peer servers request and judge
+  `ConfigBuilder::post_handshake_auth` offers TLS 1.3 post-handshake authentication. The servers request and judge
   client certificates through `Authenticator::authenticate_client` (`docs/notes/clientauth.md`).
 * **TLS 1.0 and TLS 1.1 are opt-in and deprecated.** RFC 8996 says both MUST NOT be used; the client for them
   (`tls10`) exists for the one peer class that speaks nothing newer and is reached only through
@@ -629,8 +632,8 @@ fn main() -> tlskit::Result<()> {
   offer no CBC suite and resume no session. DTLS 1.3 is its own pair of engines (`dtls13_client`, `dtls13_server`),
   with PSKs, resumption and 0-RTT each opt-in (`dtls13_psk`); `dtls_dual` holds the client and the server that speak
   both versions.
-* **The server roles are test peers**, not hardened for internet exposure (decision D3): every `Server` type of the
-  crate, the DTLS ones and the combined `tls::Server` included.
+* **The servers are not fully hardened.** `tls::Server`, `tls13_server` and `tls12_server` are a supported API (D32)
+  with the gaps listed in `docs/notes/server-hardening.md`; the DTLS servers and `tls10_server` are test peers.
 * **Interoperability is a one-off check, not a test.** The suite agrees with the specifications and with itself; no OpenSSL,
   rustls or Schannel runs in `cargo test`. A loopback run against OpenSSL, Python ssl, Schannel and curl is recorded in
   `docs/notes/interop.md`.

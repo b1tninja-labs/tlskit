@@ -371,7 +371,7 @@ impl Credential {
     /// A server for one connection from this chain and key alone: TLS 1.3, and TLS 1.2 unless the key is ML-DSA,
     /// with the default configuration of each. `rng` is asked for a new source for each signer and for the server.
     ///
-    /// [`tls::Server`] is a test peer, not hardened for an untrusted network.
+    /// [`tls::Server`] is a supported API that is not fully hardened (see the core's `tls13_server`).
     ///
     /// # Errors
     ///

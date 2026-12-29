@@ -1,6 +1,6 @@
 //! The DTLS 1.3 server handshake engine (RFC 9147), sans I/O, as a **test peer**.
 //!
-//! Like [`crate::dtls_server`] it serves one association, is not hardened for internet exposure (decision D3) and
+//! Like [`crate::dtls_server`] it serves one association, is not hardened for internet exposure (D32 covers the TLS servers, not this one) and
 //! exists so that the crate's own [`crate::dtls13_client::Client`] has a real implementation of the other role to run
 //! against. It shares the flight layer, the key schedule and the post-handshake machinery with the client and has the
 //! same shape: [`Server::handle_datagram`], [`Server::poll_transmit`], [`Server::next_deadline`],
@@ -65,7 +65,7 @@ use alloc::vec::Vec;
 use crate::auth::{Authenticator, ClientAuthConfig};
 use crate::ct;
 use crate::dtls_frag::{Fragment, HEADER_LEN, Limits, Message, Reassembler};
-use crate::dtls_timer;
+use crate::dtls_timer::{self, LIFETIME_EXPIRED, Lifetime};
 use crate::dtls13::{ContentType13, PLAINTEXT_HEADER_LEN, Record13, split_datagram};
 use crate::dtls13_auth::{self, PhaServer, ServerAuthState};
 use crate::dtls13_flight::{self, Kind, Link, LinkConfig, Rx};
@@ -307,6 +307,7 @@ struct Choice<'a> {
 #[allow(clippy::struct_excessive_bools)] // independent protocol flags
 pub struct Server<S: Signer> {
     conn: Conn,
+    lifetime: Lifetime,
     signer: S,
     cfg: Config,
     previous_secret: Option<[u8; 32]>,
@@ -399,8 +400,10 @@ impl<S: Signer> Server<S> {
             timer: config.timer,
             reassembly: config.reassembly,
         })?;
+        let lifetime = Lifetime::new(&config.timer)?;
         Ok(Self {
             conn: Conn::new(link, false),
+            lifetime,
             signer,
             cfg: config,
             previous_secret: None,
@@ -838,6 +841,7 @@ impl<S: Signer> Server<S> {
             self.conn.link.next_deadline(),
             self.hold_until,
             self.conn.rrc_deadline(),
+            self.lifetime.deadline(self.st == St::Established),
         ]
         .into_iter()
         .flatten()
@@ -852,6 +856,9 @@ impl<S: Signer> Server<S> {
     pub fn handle_timeout(&mut self, now_ms: u64) -> Result<()> {
         if self.is_closed() {
             return Ok(());
+        }
+        if self.lifetime.expired(self.st == St::Established, now_ms) {
+            return Err(self.expire());
         }
         self.conn.rrc_timeout(now_ms);
         if self.hold_until.is_some_and(|t| now_ms >= t) {
@@ -881,6 +888,9 @@ impl<S: Signer> Server<S> {
             self.conn.repeat_alert();
             return Ok(());
         }
+        if self.lifetime.expired(self.st == St::Established, now_ms) {
+            return Err(self.expire());
+        }
         if self.refused {
             return Err(self.conn.fail(Error::Alert(Alert::InternalError)));
         }
@@ -889,6 +899,9 @@ impl<S: Signer> Server<S> {
         } else {
             self.process(now_ms, datagram)
         };
+        if !self.is_stateless() {
+            self.lifetime.start(now_ms);
+        }
         match r {
             Ok(()) => match self.conn.peer_alert.take() {
                 Some(a) => Err(Error::Alert(a)),
@@ -896,6 +909,13 @@ impl<S: Signer> Server<S> {
             },
             Err(e) => Err(self.conn.fail(e)),
         }
+    }
+
+    /// The handshake lifetime ran out: the association ends and nothing is sent, as when the budget is spent.
+    fn expire(&mut self) -> Error {
+        self.conn.phase = Phase::Dead;
+        self.conn.link.clear();
+        LIFETIME_EXPIRED
     }
 
     /// The stateless phase: epoch-0 ClientHello fragments only.

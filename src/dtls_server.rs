@@ -1,6 +1,7 @@
 //! The DTLS 1.2 server handshake engine (RFC 6347), sans I/O, as a **test peer**.
 //!
-//! This is a test peer, not hardened for internet exposure (decision D3): it serves one association, exists so the
+//! This is a test peer, not hardened for internet exposure (owner decision D32 made the TLS servers, not the DTLS
+//! ones, a supported API): it serves one association, exists so the
 //! crate's own [`crate::dtls::Client`] can be driven against a real implementation of the other role, and has no
 //! session cache, no resumption, no renegotiation (a protected `ClientHello` after the handshake is answered with the
 //! `no_renegotiation` warning), no client authentication, no connection ids and no CBC suites (the DTLS record layer
@@ -65,7 +66,7 @@ use alloc::vec::Vec;
 use crate::dtls::{DEFAULT_MIN_PMTU, Event, backed_off};
 use crate::dtls_cookie::{CookieGenerator, Verdict};
 use crate::dtls_frag::{self, Accepted, Fragment, Limits, Reassembler};
-use crate::dtls_timer::{self, Action, Retransmitter, Role};
+use crate::dtls_timer::{self, Action, LIFETIME_EXPIRED, Lifetime, Retransmitter, Role};
 use crate::error::{Alert, Error, Result};
 use crate::record::{
     ContentType, DTLS_HEADER_LEN, DTLS12_VERSION, DiscardReason, DtlsReceived, DtlsReceiver,
@@ -207,6 +208,8 @@ struct Item {
 #[allow(clippy::struct_excessive_bools)]
 pub struct Server {
     engine: ServerHandshake,
+    /// Started when the server leaves [`Phase::Listen`].
+    lifetime: Lifetime,
     /// Epochs 1 and up; epoch 0 is written by [`Server::seal`] because its first sequence number is set by the
     /// `ClientHello`'s record.
     tx: DtlsSender,
@@ -277,6 +280,7 @@ impl Server {
         if config.cookie_period_ms == 0 {
             return Err(Error::Invalid("cookie period is zero"));
         }
+        let lifetime = Lifetime::new(&config.timer)?;
         let mut config = config;
         let mut engine = ServerHandshake::new_dtls(config.tls, rng)?;
         if let Some(cid) = &config.connection_id {
@@ -287,6 +291,7 @@ impl Server {
         tx.set_pmtu(Some(config.pmtu));
         Ok(Self {
             engine,
+            lifetime,
             tx,
             rx: DtlsReceiver::new(),
             seq0: 0,
@@ -529,7 +534,13 @@ impl Server {
         if self.is_closed() {
             None
         } else {
-            self.timer.next_deadline()
+            [
+                self.timer.next_deadline(),
+                self.lifetime.deadline(self.finished),
+            ]
+            .into_iter()
+            .flatten()
+            .min()
         }
     }
 
@@ -544,6 +555,9 @@ impl Server {
     pub fn handle_timeout(&mut self, now_ms: u64) -> Result<()> {
         if self.is_closed() {
             return Ok(());
+        }
+        if self.lifetime.expired(self.finished, now_ms) {
+            return Err(self.expire());
         }
         let action = self.timer.handle_timeout(now_ms);
         if action == Action::Retransmit {
@@ -571,7 +585,14 @@ impl Server {
         }
         self.newest_record = false;
         if self.phase == Phase::Listen {
-            return self.listen(now_ms, datagram);
+            let result = self.listen(now_ms, datagram);
+            if self.phase != Phase::Listen {
+                self.lifetime.start(now_ms);
+            }
+            return result;
+        }
+        if self.lifetime.expired(self.finished, now_ms) {
+            return Err(self.expire());
         }
         let mut work = VecDeque::new();
         work.push_back(datagram.to_vec());
@@ -1176,6 +1197,14 @@ impl Server {
         self.phase = phase;
         self.flight.clear();
         self.future.clear();
+    }
+
+    /// The handshake lifetime ran out: the association ends and nothing is sent, as when the budget is spent.
+    fn expire(&mut self) -> Error {
+        self.engine.fail_with(Alert::InternalError);
+        self.out.clear();
+        self.end(Phase::Dead);
+        LIFETIME_EXPIRED
     }
 
     /// A local failure: queue one fatal alert (not retransmitted) and end the association. The alert is the engine's

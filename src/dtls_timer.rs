@@ -15,6 +15,8 @@
 //!
 //! Rehandshake (`HelloRequest`, the `Finished` to `Preparing` edge of Figure 3) is not modelled.
 
+use crate::error::{Error, Result};
+
 /// Which side of the handshake this machine serves; it only decides the starting state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
@@ -50,6 +52,16 @@ pub struct Config {
     pub hold_ms: u64,
     /// Minimum time between two retransmissions of a flight that a peer duplicate can trigger.
     pub dup_min_interval_ms: u64,
+    /// An absolute limit on one handshake, in milliseconds of the caller's `now_ms` (owner decision D36); `None`, the
+    /// default, sets no limit and leaves only the retransmission budget, which a peer that keeps answering part of the
+    /// way can stretch. Read by the DTLS 1.2, DTLS 1.3 and dual-stack engines, not by [`Retransmitter`].
+    ///
+    /// The clock starts when a client is created and when a server first keeps state (the `ClientHello` it accepts, so
+    /// the stateless cookie exchange before it is not counted), and stops when the engine reports the handshake
+    /// complete. At the deadline `next_deadline` names it, and `handle_timeout` or `handle_datagram` at or after it
+    /// ends the association with `Error::Invalid`, sending no alert. `Some(0)` is refused.
+    /// [`SUGGESTED_HANDSHAKE_LIFETIME_MS`] is a value to start from.
+    pub handshake_lifetime_ms: Option<u64>,
 }
 
 impl Default for Config {
@@ -60,9 +72,52 @@ impl Default for Config {
             max_retransmits: 10,
             hold_ms: 240_000,
             dup_min_interval_ms: 500,
+            handshake_lifetime_ms: None,
         }
     }
 }
+
+/// A suggested [`Config::handshake_lifetime_ms`]: 60 seconds, which with the default timer leaves room for five
+/// retransmissions of one flight (at 1, 3, 7, 15 and 31 seconds). This crate's choice; the RFCs set no handshake limit.
+pub const SUGGESTED_HANDSHAKE_LIFETIME_MS: u64 = 60_000;
+
+/// [`Config::handshake_lifetime_ms`] as an engine holds it: the limit, and the deadline once the clock has started.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Lifetime {
+    limit: Option<u64>,
+    end: Option<u64>,
+}
+
+impl Lifetime {
+    pub(crate) fn new(cfg: &Config) -> Result<Self> {
+        if cfg.handshake_lifetime_ms == Some(0) {
+            return Err(Error::Invalid("handshake lifetime of zero"));
+        }
+        Ok(Self {
+            limit: cfg.handshake_lifetime_ms,
+            end: None,
+        })
+    }
+
+    /// Starts the clock; later calls change nothing.
+    pub(crate) fn start(&mut self, now_ms: u64) {
+        if self.end.is_none() {
+            self.end = self.limit.map(|l| now_ms.saturating_add(l));
+        }
+    }
+
+    /// The deadline to report, none once the handshake is `complete`.
+    pub(crate) fn deadline(self, complete: bool) -> Option<u64> {
+        self.end.filter(|_| !complete)
+    }
+
+    pub(crate) fn expired(self, complete: bool, now_ms: u64) -> bool {
+        self.deadline(complete).is_some_and(|end| now_ms >= end)
+    }
+}
+
+/// What the engines report when [`Lifetime::expired`].
+pub(crate) const LIFETIME_EXPIRED: Error = Error::Invalid("handshake lifetime expired");
 
 /// What the caller reports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

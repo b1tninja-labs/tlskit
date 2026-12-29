@@ -1,11 +1,10 @@
-//! Server-side TLS 1.3 session resumption for the test-peer server of [`crate::tls13_server`]: stateless tickets
+//! Server-side TLS 1.3 session resumption for the server of [`crate::tls13_server`]: stateless tickets
 //! sealed under a caller-supplied key, PSK acceptance with `psk_dhe_ke` (and `psk_ke` when the caller allows it),
 //! `NewSessionTicket` issuing, externally provisioned PSKs ([`ExternalPskConfig`]) and the 0-RTT policy with its
 //! anti-replay defences ([`EarlyDataPolicy`], [`ReplayDefence`], [`AntiReplay`], [`ReplayState`]).
 //!
-//! Like the server it serves, this is a **test peer** (decision D3): it exists so the loopback tests can drive the
-//! crate's own resuming client against a real implementation of the other role. Nothing here is reviewed for hostile
-//! networks beyond what is stated below.
+//! Like the server it serves, this is a supported API (owner decision D32) and is not fully hardened: nothing here is
+//! reviewed for hostile networks beyond what is stated below.
 //!
 //! # Design (RFC 9846 sections 4.3.11, 4.3.9, 4.7.1 and 7.1, read through `rfc_read`; `docs/notes/loopback.md`)
 //!

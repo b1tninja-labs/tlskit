@@ -1,8 +1,8 @@
-//! Server-side TLS 1.2 session resumption for the test-peer server of [`crate::tls12_server`]: a session id cache
+//! Server-side TLS 1.2 session resumption for the server of [`crate::tls12_server`]: a session id cache
 //! (RFC 5246 section 7.3) and stateless session tickets (RFC 5077), both with the extended main secret rules of
 //! RFC 7627 section 5.3.
 //!
-//! Like the server it serves, this is a **test peer** (decision D3). RFC 5077 and RFC 7627 are obsolete by status
+//! Like the server it serves, this is a supported API (owner decision D32), not fully hardened. RFC 5077 and RFC 7627 are obsolete by status
 //! (RFC 9846 restates no TLS 1.2 resumption text; see `docs/sources.md`), so the wire facts are the ones read from them.
 //!
 //! # Design (see `docs/notes/loopback.md`)

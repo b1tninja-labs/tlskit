@@ -1,8 +1,10 @@
 //! The TLS 1.2 server handshake engine (RFC 5246 with RFC 5288, RFC 5289, RFC 7905, RFC 7627, RFC 5746 and the
-//! ECC messages of RFC 8422), sans I/O, as a **test peer**.
+//! ECC messages of RFC 8422), sans I/O.
 //!
-//! This is a test peer, not hardened for internet exposure (decision D3): it exists so the crate's own clients can be
-//! driven against a real implementation of the other role. Resumption (session id cache and tickets, see
+//! A supported API (owner decision D32), **not fully hardened**: no external audit, no timeout, rate limit or connection
+//! limit (the caller must set them), side channels not assessed. The list is in
+//! [`docs/notes/server-hardening.md`](https://github.com/b1tninja-labs/tlskit/blob/main/docs/notes/server-hardening.md).
+//! Resumption (session id cache and tickets, see
 //! [`crate::tls12_server_resume`]) is off unless the caller passes a [`Resumption12`]; there is no
 //! renegotiation, no client authentication and no CBC suites; a `ClientHello` after the handshake is answered with
 //! a `no_renegotiation` warning, and over TLS a second one is fatal. Timing of the ECDHE and RSA operations is as constant as the underlying key types
@@ -2299,8 +2301,8 @@ fn write_keys_of(keys: &TrafficKeys) -> Result<Tls12WriteKeys> {
     )
 }
 
-/// The sans-I/O TLS 1.2 server: the [`ServerHandshake`] engine joined to the record layer. A test peer; see the
-/// module documentation.
+/// The sans-I/O TLS 1.2 server: the [`ServerHandshake`] engine joined to the record layer. See the module
+/// documentation for what is not hardened.
 ///
 /// Feed octets from the transport to [`Server::handle_input`], send whatever [`Server::take_output`] returns, and
 /// read [`Server::poll_event`]. Any error is fatal: the fatal alert is queued in the output, the keys are forgotten

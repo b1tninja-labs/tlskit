@@ -125,7 +125,7 @@ A bullet that names 0.1.1 as well says so. MD5 and SHA-1 also leave the TLS 1.2 
   moves the deadline: after it, `dtls_timer::Retransmitter::next_deadline` is the deadline that was running, not a
   later one. (The DTLS 1.3 engines had the same defect: they now follow the
   same rule for a repeated hello and for an `ACK` that names nothing new, take a plaintext `ACK` of a ClientHello as a hint
-  that does not stop its timer (a declared departure from RFC 9147 section 7.2 paragraph 1, open owner decision D28),
+  that does not stop its timer (a declared departure from RFC 9147 section 7.2 paragraph 1, owner decision D28),
   accept a `KeyUpdate`
   only under the newest receive keys, and count `RequestConnectionId` messages since their last answer instead of for
   the life of the association.)
@@ -176,6 +176,11 @@ The DTLS 1.3 server engines and the association table (found by the audit of 202
   authenticated client after the association failed, and no longer does.
 
 ### Breaking changes
+
+`tlskit`, DTLS handshake lifetime (D36):
+
+* `dtls_timer::Config` has a new public field `handshake_lifetime_ms` (default `None`). Code that builds one with a full
+  struct literal, without `..Default::default()`, must add it.
 
 `tlskit`, DTLS-SRTP:
 
@@ -322,6 +327,12 @@ Behaviour of the command line (`tlskit-cli`), for scripts that read its argument
 
 ### Added
 
+* An absolute DTLS handshake lifetime, off by default (`dtls_timer::Config::handshake_lifetime_ms`, D36), for the DTLS
+  1.2 and 1.3 clients and servers and the dual-stack ends, in the caller's `now_ms`. A client counts from its creation,
+  a server from the first state it keeps. At the deadline the association ends with `Error::Invalid` and no alert.
+  `dtls_timer::SUGGESTED_HANDSHAKE_LIFETIME_MS` (60 s) is a suggested value.
+* The server roles `tls::Server`, `tls13_server` and `tls12_server` are a supported API (D32); what is still not
+  hardened is listed in `docs/notes/server-hardening.md`. `tls10_server` and the DTLS servers remain test peers.
 * `dtls13_assoc::AssociationTable::with_connection_id_len` (default off): the DTLS 1.3 table finds an association by the
   Connection ID of its records, including IDs issued later with `NewConnectionId`, so it survives an address change. Only
   an established association takes a datagram from another address, and the address it sends to (and is keyed by) changes

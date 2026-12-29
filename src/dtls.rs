@@ -68,7 +68,7 @@ use crate::dtls_cookie::{
     CookieExchange, DEFAULT_MAX_HELLO_VERIFY_REQUESTS, HELLO_VERIFY_REQUEST, HelloVerifyRequest,
 };
 use crate::dtls_frag::{self, Accepted, Fragment, Limits, Reassembler};
-use crate::dtls_timer::{self, Action, Retransmitter, Role};
+use crate::dtls_timer::{self, Action, LIFETIME_EXPIRED, Lifetime, Retransmitter, Role};
 use crate::error::{Alert, Error, Result};
 use crate::record::{
     ContentType, DTLS_HEADER_LEN, DiscardReason, DtlsReceived, DtlsReceiver, DtlsSender,
@@ -235,6 +235,7 @@ struct Item {
 #[allow(clippy::struct_excessive_bools)]
 pub struct Client<A: Authenticator> {
     engine: Handshake,
+    lifetime: Lifetime,
     auth: A,
     tx: DtlsSender,
     rx: DtlsReceiver,
@@ -303,8 +304,11 @@ impl<A: Authenticator> Client<A> {
         )?;
         let mut tx = DtlsSender::new();
         tx.set_pmtu(Some(config.pmtu));
+        let mut lifetime = Lifetime::new(&config.timer)?;
+        lifetime.start(now_ms);
         let mut client = Self {
             engine,
+            lifetime,
             auth,
             tx,
             rx: DtlsReceiver::new(),
@@ -360,8 +364,11 @@ impl<A: Authenticator> Client<A> {
             Handshake::continue_after_client_hello_dtls(config.tls, offered, rng, hello_body)?;
         let mut tx = DtlsSender::new();
         tx.set_pmtu(Some(config.pmtu));
+        let mut lifetime = Lifetime::new(&config.timer)?;
+        lifetime.start(now_ms);
         let mut client = Self {
             engine,
+            lifetime,
             auth,
             tx,
             rx: DtlsReceiver::new(),
@@ -592,7 +599,13 @@ impl<A: Authenticator> Client<A> {
         if self.is_closed() {
             None
         } else {
-            self.timer.next_deadline()
+            [
+                self.timer.next_deadline(),
+                self.lifetime.deadline(self.finished),
+            ]
+            .into_iter()
+            .flatten()
+            .min()
         }
     }
 
@@ -606,6 +619,9 @@ impl<A: Authenticator> Client<A> {
     pub fn handle_timeout(&mut self, now_ms: u64) -> Result<()> {
         if self.is_closed() {
             return Ok(());
+        }
+        if self.lifetime.expired(self.finished, now_ms) {
+            return Err(self.expire());
         }
         let action = self.timer.handle_timeout(now_ms);
         if action == Action::Retransmit {
@@ -629,6 +645,9 @@ impl<A: Authenticator> Client<A> {
     pub fn handle_datagram(&mut self, now_ms: u64, datagram: &[u8]) -> Result<()> {
         if self.is_closed() {
             return Ok(());
+        }
+        if self.lifetime.expired(self.finished, now_ms) {
+            return Err(self.expire());
         }
         let mut work = VecDeque::new();
         work.push_back(datagram.to_vec());
@@ -1139,6 +1158,14 @@ impl<A: Authenticator> Client<A> {
         self.flight.clear();
         self.future.clear();
         self.early.clear();
+    }
+
+    /// The handshake lifetime ran out: the association ends and nothing is sent, as when the budget is spent.
+    fn expire(&mut self) -> Error {
+        self.engine.fail_with(Alert::InternalError);
+        self.out.clear();
+        self.end(Phase::Dead);
+        LIFETIME_EXPIRED
     }
 
     /// A local failure: queue one fatal alert (not retransmitted) and end the association. The alert is the engine's

@@ -127,8 +127,8 @@ to 7.3), 8 and 9, and `rfc_errata RFC9147 status=all` (seven of its ten entries)
   exception for an unprotected `ACK`. A conforming server that acknowledges the complete ClientHello in plaintext and answers after more than one timer
   interval therefore sees the acknowledged ClientHello again, and the client counts that against its retransmission budget. The reason for departing: an
   `ACK` of epoch 0 needs no key and names record numbers anyone can guess, so honouring it lets one forged datagram and one lost ClientHello leave the
-  client with no timer at all. Whether to keep this is the owner's decision (`ROADMAP.md` D28, open); rows 7.2-1b and 7.2-1c of
-  `docs/compliance/rfc9147.tsv` are `partial` and say so. A variant closer to the text, not built: honour the `ACK` (no resend at the ordinary expiry) and
+  client with no timer at all. The owner decided to keep it (`ROADMAP.md` D28, option (a), 2026-12-29); rows 7.2-1b and 7.2-1c of
+  `docs/compliance/rfc9147.tsv` are `deviation` and say so. A variant closer to the text, not built: honour the `ACK` (no resend at the ordinary expiry) and
   keep one fallback timer with a longer grace interval that resends or fails; it still resends an acknowledged record once, so it narrows the departure
   without removing it.
 * **`RequestConnectionId`** is counted since the last answer (`docs/notes/dtls13-rest.md`).

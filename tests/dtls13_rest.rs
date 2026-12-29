@@ -2690,3 +2690,242 @@ fn a_dtls13_client_shows_its_authenticator_the_server_certificate_entries() {
     assert_eq!(seen.len(), 1);
     assert!(!seen[0].is_empty() && seen[0].iter().all(Vec::is_empty));
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// The absolute handshake lifetime (D36, `dtls_timer::Config::handshake_lifetime_ms`).
+
+const LIFE: u64 = 5_000;
+const EXPIRED: Error = Error::Invalid("handshake lifetime expired");
+
+/// Runs an engine's timers, sending nothing to it, until one fails: the lifetime, exactly at `end`, after which the
+/// engine is closed, silent and without a deadline.
+macro_rules! assert_expires_at {
+    ($e:expr, $end:expr) => {{
+        let e = &mut $e;
+        loop {
+            let at = e
+                .next_deadline()
+                .expect("a deadline until the lifetime ends");
+            assert!(at <= $end, "no deadline for the lifetime: next is {at}");
+            while e.poll_transmit().is_some() {}
+            match e.handle_timeout(at) {
+                Ok(()) => assert!(at < $end, "the deadline passed without an error"),
+                Err(err) => {
+                    assert_eq!((at, err), ($end, EXPIRED));
+                    break;
+                }
+            }
+        }
+        assert!(e.is_closed());
+        assert_eq!(e.next_deadline(), None);
+        assert_eq!(e.poll_transmit(), None, "no alert and no retransmission");
+    }};
+}
+
+/// Nothing ends an established association when its handshake deadline passes.
+macro_rules! assert_outlives {
+    ($e:expr) => {{
+        let e = &mut $e;
+        assert!(e.is_established());
+        assert!(e.next_deadline().is_none_or(|at| at != LIFE));
+        e.handle_timeout(LIFE + 1).unwrap();
+        e.handle_datagram(LIFE + 1, &[]).unwrap();
+        assert!(e.is_established());
+    }};
+}
+
+fn limited_client13(life: Option<u64>) -> tlskit::dtls13_client::Config {
+    let mut c = client_cfg(1200);
+    c.timer.handshake_lifetime_ms = life;
+    c
+}
+
+fn limited_client12(life: Option<u64>) -> tlskit::dtls::Config {
+    let mut c = dual_config(1200).v12;
+    c.timer.handshake_lifetime_ms = life;
+    c
+}
+
+fn limited_server13(life: Option<u64>, cookie: bool) -> Server13Ecdsa {
+    let mut c = server_cfg(1200);
+    c.timer.handshake_lifetime_ms = life;
+    c.require_cookie = cookie;
+    new_server(c, 81)
+}
+
+fn limited_server12(life: Option<u64>, cookie: bool) -> Server12 {
+    let mut tls = ServerConfig::new(vec![Credential::ecdhe(big_chain(), Box::new(signer()))]);
+    tls.cipher_suites = vec![tlskit::tls12_msg::CipherSuite::ECDHE_ECDSA_AES_128_GCM_SHA256];
+    let mut c = Server12Config::new(tls, ADDRESS.to_vec(), SECRET);
+    c.require_cookie = cookie;
+    c.timer.handshake_lifetime_ms = life;
+    Server12::new(c, tls12_random(82)).unwrap()
+}
+
+type Server13Ecdsa = tlskit::dtls13_server::Server<tlskit::signer::EcdsaSigner>;
+
+fn client12(life: Option<u64>, now: u64) -> tlskit::dtls::Client<DualAuth> {
+    tlskit::dtls::Client::new(
+        limited_client12(life),
+        tls12_random(83),
+        DualAuth::default(),
+        now,
+    )
+    .unwrap()
+}
+
+fn dual_client(v13: Option<u64>, v12: Option<u64>, now: u64) -> DualClient<DualAuth> {
+    let mut cfg = dual_config(1200);
+    cfg.v13.timer.handshake_lifetime_ms = v13;
+    cfg.v12.timer.handshake_lifetime_ms = v12;
+    DualClient::new(cfg, random(84), tls12_random(84), DualAuth::default(), now).unwrap()
+}
+
+#[test]
+fn a_client_handshake_ends_at_its_lifetime() {
+    assert_eq!(
+        tlskit::dtls_timer::Config::default().handshake_lifetime_ms,
+        None
+    );
+    let mut c = new_client(limited_client13(Some(LIFE)), 80);
+    assert_expires_at!(c, LIFE);
+    let mut c = client12(Some(LIFE), 100);
+    assert_expires_at!(c, 100 + LIFE);
+    // The dual-stack client takes the shorter of the two that are set.
+    for (v13, v12) in [
+        (Some(LIFE), None),
+        (None, Some(LIFE)),
+        (Some(9_000), Some(LIFE)),
+    ] {
+        let mut c = dual_client(v13, v12, 100);
+        assert_expires_at!(c, 100 + LIFE);
+    }
+    // A datagram at the deadline ends it too, whether or not the caller ran the timer.
+    let mut c = new_client(limited_client13(Some(LIFE)), 80);
+    c.handle_datagram(LIFE - 1, &[]).unwrap();
+    assert_eq!(c.handle_datagram(LIFE, &[]), Err(EXPIRED));
+    assert!(c.is_closed());
+    let mut c = client12(Some(LIFE), 0);
+    c.handle_datagram(LIFE - 1, &[]).unwrap();
+    assert_eq!(c.handle_datagram(LIFE, &[]), Err(EXPIRED));
+    let mut c = dual_client(Some(LIFE), None, 0);
+    c.handle_datagram(LIFE - 1, &[]).unwrap();
+    assert_eq!(c.handle_datagram(LIFE, &[]), Err(EXPIRED));
+    // Off by default: the same silence is ended by the retransmission budget alone.
+    let mut c = client12(None, 0);
+    c.handle_datagram(u64::MAX, &[]).unwrap();
+    assert!(!c.is_closed());
+}
+
+#[test]
+fn a_server_lifetime_starts_when_it_keeps_state() {
+    macro_rules! check {
+        ($client:expr, $server:expr) => {{
+            let (mut c, mut s) = ($client, $server);
+            // The cookie exchange keeps nothing, so no clock runs.
+            let first = c.poll_transmit().unwrap();
+            s.handle_datagram(1_000, &first).unwrap();
+            assert_eq!(s.next_deadline(), None);
+            while let Some(d) = s.poll_transmit() {
+                c.handle_datagram(1_500, &d).unwrap();
+            }
+            while let Some(d) = c.poll_transmit() {
+                s.handle_datagram(2_000, &d).unwrap();
+            }
+            while s.poll_transmit().is_some() {}
+            assert_expires_at!(s, 2_000 + LIFE);
+        }};
+    }
+    check!(
+        new_client(limited_client13(None), 85),
+        limited_server13(Some(LIFE), true)
+    );
+    check!(client12(None, 0), limited_server12(Some(LIFE), true));
+    check!(
+        new_client(limited_client13(None), 86),
+        DualServer::new(Some(limited_server13(Some(LIFE), true)), None).unwrap()
+    );
+    check!(
+        client12(None, 0),
+        DualServer::<tlskit::signer::EcdsaSigner>::new(
+            None,
+            Some(limited_server12(Some(LIFE), true))
+        )
+        .unwrap()
+    );
+    // Without a cookie exchange the first ClientHello starts it, and a datagram at the deadline ends it.
+    let mut c = client12(None, 0);
+    let mut s = limited_server12(Some(LIFE), false);
+    s.handle_datagram(10, &c.poll_transmit().unwrap()).unwrap();
+    s.handle_datagram(9 + LIFE, &[]).unwrap();
+    assert_eq!(s.handle_datagram(10 + LIFE, &[]), Err(EXPIRED));
+    let mut c = new_client(limited_client13(None), 87);
+    let mut s = limited_server13(Some(LIFE), false);
+    s.handle_datagram(10, &c.poll_transmit().unwrap()).unwrap();
+    s.handle_datagram(9 + LIFE, &[]).unwrap();
+    assert_eq!(s.handle_datagram(10 + LIFE, &[]), Err(EXPIRED));
+}
+
+#[test]
+fn a_dual_stack_client_keeps_its_lifetime_when_the_server_speaks_dtls12() {
+    let mut c = dual_client(Some(LIFE), None, 100);
+    let mut s = limited_server12(None, false);
+    while let Some(d) = c.poll_transmit() {
+        s.handle_datagram(200, &d).unwrap();
+    }
+    while let Some(d) = s.poll_transmit() {
+        c.handle_datagram(300, &d).unwrap();
+    }
+    assert_eq!(c.version(), Some(Version::Dtls12));
+    assert!(!c.is_established());
+    assert_expires_at!(c, 100 + LIFE);
+}
+
+#[test]
+fn a_complete_handshake_outlives_its_lifetime() {
+    let mut c = new_client(limited_client13(Some(LIFE)), 88);
+    let mut s = limited_server13(Some(LIFE), true);
+    let mut c2 = client12(Some(LIFE), 0);
+    let mut s2 = limited_server12(Some(LIFE), true);
+    for now in 1..6 {
+        while let Some(d) = c.poll_transmit() {
+            s.handle_datagram(now, &d).unwrap();
+        }
+        while let Some(d) = s.poll_transmit() {
+            c.handle_datagram(now, &d).unwrap();
+        }
+        while let Some(d) = c2.poll_transmit() {
+            s2.handle_datagram(now, &d).unwrap();
+        }
+        while let Some(d) = s2.poll_transmit() {
+            c2.handle_datagram(now, &d).unwrap();
+        }
+    }
+    assert_outlives!(c);
+    assert_outlives!(s);
+    assert_outlives!(c2);
+    assert_outlives!(s2);
+}
+
+#[test]
+fn a_zero_handshake_lifetime_is_refused() {
+    let zero = Some(0);
+    assert!(Client::new(limited_client13(zero), random(1), Auth::default(), 0).is_err());
+    assert!(
+        tlskit::dtls::Client::new(
+            limited_client12(zero),
+            tls12_random(1),
+            DualAuth::default(),
+            0
+        )
+        .is_err()
+    );
+    let mut c = server_cfg(1200);
+    c.timer.handshake_lifetime_ms = zero;
+    assert!(tlskit::dtls13_server::Server::new(c, random(1), signer()).is_err());
+    let mut tls = ServerConfig::new(vec![Credential::ecdhe(big_chain(), Box::new(signer()))]);
+    tls.cipher_suites = vec![tlskit::tls12_msg::CipherSuite::ECDHE_ECDSA_AES_128_GCM_SHA256];
+    let mut c = Server12Config::new(tls, ADDRESS.to_vec(), SECRET);
+    c.timer.handshake_lifetime_ms = zero;
+    assert!(Server12::new(c, tls12_random(1)).is_err());
+}

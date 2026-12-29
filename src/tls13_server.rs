@@ -1,10 +1,11 @@
-//! The TLS 1.3 server role (RFC 9846), a **test peer, not hardened for internet exposure**.
+//! The TLS 1.3 server role (RFC 9846).
 //!
-//! Decision D3 (`ROADMAP.md`): the server roles exist to give the loopback tests of the crate's own clients a real
-//! peer. The types are `pub` so that the tests (and the owner, who decides later whether this becomes supported API)
-//! can use them, but nothing here has been reviewed for hostile networks: there is no anti-replay state beyond the
-//! optional single-use ledger of the tickets and the stores the caller gives for 0-RTT, no rate limiting, and the
-//! caller supplies every random octet. Do not put it on the internet.
+//! A supported API (owner decision D32). **Not fully hardened**: there has been no external audit; the engine sets no
+//! timeout, rate limit or connection limit (the caller must); what a peer can make it spend is not capped in every
+//! case; there is no anti-replay state beyond the optional single-use ledger of the tickets and the stores the caller
+//! gives for 0-RTT; side channels are not assessed; and the caller supplies every random octet. Read the list in
+//! [`docs/notes/server-hardening.md`](https://github.com/b1tninja-labs/tlskit/blob/main/docs/notes/server-hardening.md)
+//! before serving an untrusted network.
 //!
 //! Two layers, as for the client:
 //!
@@ -3742,8 +3743,8 @@ enum Skip {
     Proceed,
 }
 
-/// A TLS 1.3 server connection, sans-I/O: a [`ServerHandshake`] over the record layer. A test peer, see the module
-/// documentation.
+/// A TLS 1.3 server connection, sans-I/O: a [`ServerHandshake`] over the record layer. See the module documentation
+/// for what is not hardened.
 #[allow(clippy::struct_excessive_bools)] // independent facts, each read separately
 pub struct Server<S: Signer> {
     hs: ServerHandshake<S>,

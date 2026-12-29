@@ -949,8 +949,8 @@ flight is retransmitted and the retransmit timer reset. Not a requirement of eit
 and declared as such:** a plaintext ACK does not complete a ClientHello flight and what it names is sent again at the next timer expiry, where section 7.2
 paragraph 1 (L2090-2108, read again 2026-12-25; one erratum reported on the section, not decided) says an implementation MUST cancel all retransmissions of a
 flight once all its messages are acknowledged and MUST treat a record as acknowledged if it appears in any ACK. The paragraph makes no exception for an
-unprotected ACK. The departure is limited to a client's flight of epoch 0 only and an ACK that is not protected; it waits for the owner as `ROADMAP.md` D28, and
-rows 7.2-1b and 7.2-1c of `docs/compliance/rfc9147.tsv` are `partial` until it is decided. Not read for this change: RFC 9146, RFC 9853.
+unprotected ACK. The departure is limited to a client's flight of epoch 0 only and an ACK that is not protected; the owner kept it (`ROADMAP.md` D28, 2026-12-29), and
+rows 7.2-1b and 7.2-1c of `docs/compliance/rfc9147.tsv` are `deviation`. Not read for this change: RFC 9146, RFC 9853.
 
 ## Audit package W1-C: TLS 1.3 server post-handshake authentication state and `record_size_limit` in `Raw` (branch `audit-w1-c`, 2026-12-25)
 

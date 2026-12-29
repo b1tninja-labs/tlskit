@@ -39,7 +39,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 `credential::Credential::from_pem_files(chain, key)` loads a chain and its key and refuses a key that is not the leaf's
 (`Error::KeyMismatch`). `Credential::signer` then gives an `AnySigner` for the TLS 1.3 and TLS 1.2 server engines, and
-`Credential::server` a `tls::Server` that speaks both (a test peer, like every server here). No
+`Credential::server` a `tls::Server` that speaks both (supported, not fully hardened). No
 chain is validated.
 
 ## Status and limits

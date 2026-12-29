@@ -1,7 +1,7 @@
 //! **Deprecated protocols, opt-in only, test peer.** A TLS 1.0 and TLS 1.1 server (RFC 2246, RFC 4346), sans I/O,
 //! built through the same code as the legacy client ([`crate::tls10`]) so that the client's loopback tests have a peer
 //! to talk to. RFC 8996 says both versions MUST NOT be used; this server is **not hardened for internet exposure**
-//! (decision D3) and exists for tests and for the one-time interop check of `docs/notes/interop.md`.
+//! (owner decision D32 keeps it a test peer) and exists for tests and for the one-time interop check of `docs/notes/interop.md`.
 //!
 //! It serves the suites of the client: `TLS_ECDHE_{RSA,ECDSA}_WITH_AES_{128,256}_CBC_SHA` and, only when
 //! [`ServerConfig::allow_rsa_key_transport`] is set, `TLS_RSA_WITH_AES_{128,256}_CBC_SHA`. It speaks the lower of the

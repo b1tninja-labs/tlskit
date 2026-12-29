@@ -1,5 +1,6 @@
-//! `tlskit listen PORT --cert chain.pem --key key.pem`: the crate's TLS test-peer servers over `tlskit-io`, for lab use
-//! only. They are NOT hardened for exposure to an untrusted network (decision D3): they exist to test clients.
+//! `tlskit listen PORT --cert chain.pem --key key.pem`: the crate's TLS servers over `tlskit-io`, for lab use
+//! only. This command is NOT hardened for exposure to an untrusted network (one connection at a time, no limits): it
+//! exists to test clients.
 
 use std::io::Read;
 use std::net::{TcpListener, TcpStream};

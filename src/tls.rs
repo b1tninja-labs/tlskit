@@ -2968,7 +2968,7 @@ impl<S: tls13_server::Signer> ServerTls13<S> {
         }
     }
 
-    /// The CNSA 2.0 server preset (see [`crate::cnsa2`]; a **test peer**, like every server here): TLS 1.3,
+    /// The CNSA 2.0 server preset (see [`crate::cnsa2`]; see [`tls13_server`] for what is not hardened): TLS 1.3,
     /// `TLS_AES_256_GCM_SHA384`, `MLKEM1024`, the chain and an `mldsa87` signer, no early data, no external PSK.
     /// Nothing about those can be changed afterwards.
     ///
@@ -3204,8 +3204,8 @@ fn read_hello_versions(body: &[u8]) -> Result<(u16, Option<Vec<u16>>)> {
 /// A TLS server for TLS 1.3 and TLS 1.2 behind one interface: it reads the first `ClientHello`, decides the version by
 /// RFC 9846 section 4.3.1 and appendix E.2 (see [`Server::new`]) and continues as the TLS 1.3 server
 /// ([`tls13_server::Server`]) or the TLS 1.2 server ([`tls12_server::Server`]), handed every octet received so far, so
-/// every check and alert after the choice is that engine's. A **test peer, not hardened for internet exposure**, like
-/// the engines (decision D3).
+/// every check and alert after the choice is that engine's. A supported API like the
+/// engines (owner decision D32), and no more hardened than they are: see [`tls13_server`] and [`tls12_server`].
 ///
 /// A TLS 1.3 server that negotiates TLS 1.2 sets the last eight octets of `ServerHello.random` to `DOWNGRD\x01`
 /// (RFC 9846 section 4.2.3, read): the TLS 1.2 engine does it because [`Server::new`] marks it `tls13_capable` when a TLS
