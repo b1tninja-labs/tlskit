@@ -3,7 +3,7 @@
 A native, sans-I/O TLS and DTLS library in Rust: the caller moves octets, supplies the time and the randomness, and
 decides trust through an `Authenticator` it implements. The core crate is `no_std` with `alloc`, forbids `unsafe`, and has one
 dependency (two with the optional `pki` feature), the first-party `cryptokit`, which holds the cryptographic primitives (a test checks the manifest). It sits in a Cargo workspace with first-party member crates for the operating
-system entropy, a clock and blocking socket drivers (`tlskit-io`), the adapter over the first-party `pemkit` and `x509kit` (`tlskit-pki`: private keys, certificate keys, pins, a display summary) and a command line (`tlskit-cli`); none has a third-party dependency. The core parses no X.509 unless the `pki` feature is on. `cryptokit` comes from crates.io; building the member crates needs sibling checkouts of `pemkit` and `x509kit` beside this repository, and `berkit` because their manifests name it (cargo loads them for the core too, since it shares their workspace) (`docs/notes/workspace.md`).
+system entropy, a clock and blocking socket drivers (`tlskit-io`), the adapter over the first-party `pemkit`, `x509kit` and `certpath` (`tlskit-pki`: chain validation, private keys, certificate keys, pins, a display summary) and a command line (`tlskit-cli`); none has a third-party dependency. The core parses no X.509 unless the `pki` feature is on. `cryptokit` comes from crates.io; building the member crates needs sibling checkouts of `pemkit` and `x509kit` beside this repository, and `berkit` because their manifests name it (cargo loads them for the core too, since it shares their workspace) (`docs/notes/workspace.md`).
 
 ## Status
 
@@ -140,7 +140,7 @@ Report a vulnerability privately to the maintainers through the repository's Git
 ## Command line
 
 `cargo build --workspace` builds `tlskit` (workspace member `tlskit-cli`): `connect`, `listen` (alias `serve`), `dtls connect|listen`, `probe`,
-`inspect` and `cert`, with a readable report, `--json`, pinned or `--insecure` trust (no trust store yet), `--keylog`,
+`inspect` and `cert`, with a readable report, `--json`, chain validation to `--ca-file`/`--roots`, pinned or `--insecure` trust (the system's anchors are not used), `--keylog`,
 `--session-file`, and fixed exit codes. `tlskit help <command>` prints the help of one command.
 
 ```text

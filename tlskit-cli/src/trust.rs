@@ -1,7 +1,7 @@
-//! The CLI's trust policy as an `Authenticator`: pins, `--insecure`, or refusal. Real trust-store validation (chain
-//! building, names, validity, revocation) is NOT implemented: the first-party path validator `certpath` is not a crate
-//! this tool may depend on yet (`ROADMAP.md` D26; `crate::roots` loads trust anchors and validates nothing), so the
-//! default refuses every server and shows how to pin.
+//! The CLI's trust policy as an `Authenticator`: pins, a chain to the anchors of `--ca-file` or `--roots`,
+//! `--insecure`, or refusal (the default, which shows how to pin). The chain is validated by
+//! [`tlskit_pki::chain::ChainAuthenticator`] (`ROADMAP.md` D31); the system's anchors are not used (D37). Revocation
+//! is checked only through a stapled OCSP response.
 //!
 //! Whatever the mode, a server that is accepted must also have signed the handshake with the leaf certificate's key,
 //! checked through `tlskit::sigverify` against the key `tlskit-pki` reads from the leaf. Only `--insecure`
@@ -16,10 +16,12 @@ use tlskit::auth::{
 };
 use tlskit::ct;
 use tlskit::rsa::RsaVerifyPolicy;
+use tlskit_pki::chain::{ChainAuthenticator, Rejection, TrustAnchors};
 use tlskit_pki::pin::SpkiPin;
 use tlskit_pki::spki;
 
 use crate::certs::{LeafCheck, verify_leaf_with};
+use crate::common::now_unix_ms;
 use crate::names::{hex, unhex};
 
 /// One pin.
@@ -66,6 +68,14 @@ pub enum Trust {
     Insecure,
     /// Accept a leaf that matches one of these pins.
     Pins(Vec<Pin>),
+    /// Accept a chain that validates to one of these anchors for the server's name; with pins, the leaf must match
+    /// one of them as well.
+    Chain {
+        /// The anchors of `--ca-file` or `--roots`.
+        anchors: TrustAnchors,
+        /// The pins of `--pin`; empty when it was not given.
+        pins: Vec<Pin>,
+    },
 }
 
 impl Trust {
@@ -77,19 +87,20 @@ impl Trust {
         let mut s = match self {
             Self::Refuse => return None,
             Self::Insecure => "insecure".to_owned(),
-            Self::Pins(pins) => {
-                let mut each: Vec<String> = pins
-                    .iter()
-                    .map(|p| match p {
-                        Pin::Certificate(d) => format!("sha256:{}", hex(d)),
-                        Pin::Spki(d) => format!("spki-sha256:{}", hex(d)),
-                    })
+            Self::Pins(pins) => format!("pinned {}", pin_set(pins)),
+            Self::Chain { anchors, pins } => {
+                let mut each: Vec<String> = anchors
+                    .certificates()
+                    .map(|c| hex(&spki::fingerprint_sha256(c)))
                     .collect();
-                // The set of pins, not the order or the number of times they were given.
                 each.sort_unstable();
                 each.dedup();
                 let digest = spki::fingerprint_sha256(each.join(",").as_bytes());
-                format!("pinned {}", hex(&digest))
+                if pins.is_empty() {
+                    format!("chain {}", hex(&digest))
+                } else {
+                    format!("chain {} pinned {}", hex(&digest), pin_set(pins))
+                }
             }
         };
         if lenient_rsa {
@@ -97,6 +108,20 @@ impl Trust {
         }
         Some(s)
     }
+}
+
+/// One digest of a set of pins: the set, not the order or the number of times they were given.
+fn pin_set(pins: &[Pin]) -> String {
+    let mut each: Vec<String> = pins
+        .iter()
+        .map(|p| match p {
+            Pin::Certificate(d) => format!("sha256:{}", hex(d)),
+            Pin::Spki(d) => format!("spki-sha256:{}", hex(d)),
+        })
+        .collect();
+    each.sort_unstable();
+    each.dedup();
+    hex(&spki::fingerprint_sha256(each.join(",").as_bytes()))
 }
 
 /// How the handshake signature was treated.
@@ -125,6 +150,10 @@ pub struct AuthRecord {
     pub signature: Signature,
     /// Why trust was refused, if it was (exit code 3).
     pub trust_failure: Option<String>,
+    /// With anchors: the stable word for why the chain was refused, and the certificate it is about (0 is the leaf).
+    pub refusal: Option<(&'static str, Option<usize>)>,
+    /// With anchors: a stapled OCSP response said `good` for the leaf.
+    pub status_stapled: bool,
     /// The OCSP responses the server stapled, as (index of the certificate, octets). Counted and never judged: the
     /// tool parses no OCSP response.
     pub ocsp: Vec<(usize, usize)>,
@@ -154,6 +183,8 @@ impl Default for AuthRecord {
             chain: Vec::new(),
             signature: Signature::NotChecked,
             trust_failure: None,
+            refusal: None,
+            status_stapled: false,
             ocsp: Vec::new(),
             staples: Vec::new(),
         }
@@ -202,6 +233,52 @@ impl CliAuth {
     }
 }
 
+/// Why a chain was not accepted.
+struct Refused {
+    why: String,
+    alert: Alert,
+    word: &'static str,
+    certificate: Option<usize>,
+}
+
+/// The chain of `record` against `anchors` at this machine's clock, for `name`, with the responses the server
+/// stapled; whether one of them said `good` for the leaf. The handshake signature is checked by the caller.
+fn validate(
+    anchors: &TrustAnchors,
+    record: &AuthRecord,
+    name: Option<&str>,
+) -> Result<bool, Refused> {
+    // A response that was not kept cannot be judged, and an unjudged response is not satisfactory.
+    if record.ocsp.len() > record.staples.len() {
+        return Err(Refused {
+            why: "the server stapled more OCSP responses than are judged".to_owned(),
+            alert: Alert::BadCertificateStatusResponse,
+            word: "bad_stapled_status",
+            certificate: None,
+        });
+    }
+    let chain: Vec<&[u8]> = record.chain.iter().map(Vec::as_slice).collect();
+    let stapled: Vec<(usize, &[u8])> = record
+        .staples
+        .iter()
+        .map(|(i, r)| (*i, r.as_slice()))
+        .collect();
+    let now = i64::try_from(now_unix_ms() / 1000).unwrap_or(i64::MAX);
+    ChainAuthenticator::new(anchors.clone(), now)
+        .check_server(&chain, name, &stapled)
+        .map(|v| v.leaf_status_stapled)
+        .map_err(|r| Refused {
+            why: r.to_string(),
+            alert: r.alert(),
+            word: r.code(),
+            certificate: match r {
+                Rejection::Path { certificate, .. }
+                | Rejection::StapledStatus { certificate, .. } => Some(certificate),
+                _ => None,
+            },
+        })
+}
+
 impl Authenticator for CliAuth {
     fn on_certificate_status(&mut self, status: &CertificateStatus<'_>) -> Verdict {
         self.record.borrow_mut().staple(status);
@@ -219,7 +296,7 @@ impl Authenticator for CliAuth {
         match &self.trust {
             Trust::Refuse => {
                 rec.trust_failure = Some(
-                    "no trust store: validating a certificate chain is not implemented yet in this tool (ROADMAP.md D26); pin the server with --pin, or use --insecure for a lab".to_owned(),
+                    "no trust store and no pin was given, so no server is trusted: name the anchors with --ca-file, pin the server with --pin, or use --insecure for a lab (the system's anchors are not used, ROADMAP.md D37)".to_owned(),
                 );
                 return Verdict::Reject(Alert::UnknownCa);
             }
@@ -231,6 +308,29 @@ impl Authenticator for CliAuth {
                 }
             }
             Trust::Insecure => {}
+            Trust::Chain { anchors, pins } => {
+                let judged = validate(anchors, &rec, auth.server_name).and_then(|stapled| {
+                    if pins.is_empty() || Self::pinned(pins, leaf) {
+                        Ok(stapled)
+                    } else {
+                        Err(Refused {
+                            why: "the chain is valid and the leaf certificate matches none of the pins"
+                                .to_owned(),
+                            alert: Alert::BadCertificate,
+                            word: "pin_mismatch",
+                            certificate: Some(0),
+                        })
+                    }
+                });
+                match judged {
+                    Ok(stapled) => rec.status_stapled = stapled,
+                    Err(r) => {
+                        rec.trust_failure = Some(r.why);
+                        rec.refusal = Some((r.word, r.certificate));
+                        return Verdict::Reject(r.alert);
+                    }
+                }
+            }
         }
         let insecure = self.trust == Trust::Insecure;
         match verify_leaf_with(

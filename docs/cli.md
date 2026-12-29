@@ -66,9 +66,9 @@ tlskit diff --against saved.json www.example:443 --quiet
 tlskit roots ca-bundle.pem
 ```
 
-**Verifying a server against a root file is not built.** `tlskit connect HOST:PORT --roots ca-bundle.pem` is refused with
-exit 2 before any connection is made, also beside `--pin`, `--starttls` and `--proxy`: chain validation waits for an owner
-decision ([Trust anchors](#trust-anchors-roots---roots---system-roots)). Until then the one trust decision is a pin:
+**Verifying a server against a root file** is `tlskit connect HOST:PORT --ca-file ca-bundle.pem`: the chain and the name
+are validated to the certificates of the file ([Trust anchors](#trust-anchors-roots---roots---system-roots)).
+`--system-roots` is refused with exit 2 before any connection. Without anchors the trust decision is a pin:
 `tlskit cert example.org:443 --show spki-pin` prints it, and `tlskit connect example.org:443 --pin spki-sha256:<hex>` holds
 the server to it.
 
@@ -637,11 +637,12 @@ server sent none. Nothing is checked against it: this tool has no OCSP parser, s
 `--sct` sends `signed_certificate_timestamp` (RFC 6962 section 3.3.1) so that a server may send timestamps in the handshake;
 they are decoded and shown in the handshake detail, never verified. A hello whose ceiling is TLS 1.1 or lower carries neither.
 
-**Trust.** No chain is validated yet (`--roots` and `--system-roots` are refused, exit 2: see
-[Trust anchors](#trust-anchors-roots---roots---system-roots)): the default is to refuse (exit 3) and print the chain and the `--pin` lines that would
-admit it. `--pin sha256:<hex>` (the leaf certificate) or `--pin spki-sha256:<hex>` (its public key), comma separated;
+**Trust.** The default is to refuse (exit 3) and print the chain and the `--pin` lines that would admit it.
+`--ca-file FILE` or `--roots PATH` validates the chain and the name to those certificates
+([Trust anchors](#trust-anchors-roots---roots---system-roots)). `--pin sha256:<hex>` (the leaf certificate) or
+`--pin spki-sha256:<hex>` (its public key), comma separated; beside anchors both must hold.
 `--insecure` accepts any chain, always with a warning (also under `--quiet` and as a `warning` event in `--json`). Whatever
-the mode, the handshake signature is verified under the leaf key. Names, validity and revocation are not checked anywhere.
+the mode, the handshake signature is verified under the leaf key. Without anchors, names, validity and revocation are not checked.
 
 ### `connect --json`
 
@@ -793,14 +794,22 @@ stderr in every case.
 
 ## Trust anchors: `roots`, `--roots`, `--system-roots`
 
-**`connect` does not validate a chain yet.** The loading of trust anchors is built and the validation is not: the
-first-party path validator (`certpath`) is not a crate this tool may depend on until the owner decides `ROADMAP.md` D26
-(`docs/notes/cli-trust-roots.md` says exactly what has to be allowed). Until then:
+`tlskit connect HOST:PORT --ca-file FILE` (or `--roots PATH`, which also takes a directory; both also on `dtls connect`)
+validates the chain the server sends to those certificates, at this machine's clock:
 
-* `tlskit connect HOST:PORT --roots PATH` and `--system-roots` (also on `dtls connect`) are **refused with exit 2 before
-  any connection**, with or without `--pin` beside them. Nothing is connected and nothing is trusted.
-* `--pin` is still the only trust, and `connect` without a trust flag still refuses every server (exit 3).
-* Revocation is not checked by any command.
+* a path to an anchor, signatures, validity periods, basic constraints, key usage, `serverAuth`, name constraints and
+  unknown critical extensions (RFC 5280);
+* the name against `subjectAltName` (RFC 9525): `--sni`, or else the HOST as typed, an address against `iPAddress`;
+* a stapled OCSP response, when the server sends one. **No CRL and no OCSP responder is fetched**: the report says
+  `revocation NOT checked` (JSON `"revocation":"not_checked"`), or that the stapled response says good.
+
+A refused chain is exit 3 with a `reason` in the JSON (`unknown_issuer`, `expired`, `not_yet_valid`, `bad_signature`,
+`name_mismatch`, `not_a_ca`, `wrong_purpose`, `name_constraint_violation`, `bad_stapled_status`, `pin_mismatch`, ...) and
+the `certificate` it is about. `--pin` beside the anchors means both. A leaf certificate given as its own anchor is
+refused: pin it.
+
+`--system-roots` is **refused with exit 2 before any connection**: validating to the system's anchors belongs to
+`certpath` (`ROADMAP.md` D37).
 
 `tlskit roots` reads the same sources and lists them:
 
@@ -851,9 +860,10 @@ suites and groups. Externally provisioned PSKs are library-only.
 
 ## What remains
 
-* **No chain validation**: pin or `--insecure`. `tlskit roots` loads and checks trust anchors (`--roots`-style sources, `--system-roots` on Linux and the BSDs), but `connect --roots` is refused until the owner decides D26: the first-party path validator `certpath` (0.1.0 on crates.io) is not a dependency this tool may take. Name matching, validity, key usage, name constraints and revocation are therefore checked nowhere. `--system-roots` does not exist for Windows and macOS (D25).
-* **A stapled OCSP response is not decoded** (no first-party OCSP decoder yet): it is shown as octets and marked as such, and
-  nothing is concluded from it. **Signed certificate timestamps are decoded and not verified** (no list of logs). **No record
+* **No system trust store** for `connect` (`--system-roots` is refused; D37), no CRL or OCSP fetching, and no must-staple
+  (RFC 7633). `tlskit roots --system-roots` does not exist for Windows and macOS (D25).
+* **A stapled OCSP response is not decoded in the report**: it is shown as octets and marked as such. Only chain
+  validation (`--ca-file`, `--roots`) concludes anything from it. **Signed certificate timestamps are decoded and not verified** (no list of logs). **No record
   size limit** is offered (`record_size_limit` is not implemented). The certificate request of a TLS 1.0 or 1.1 server is not
   reported. `ROADMAP.md` has an open row for each.
 * Encrypted private keys are refused (above); no password input path exists.

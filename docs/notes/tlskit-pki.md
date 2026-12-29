@@ -3,8 +3,9 @@
 Member crate `tlskit-pki/` (workspace member, `std`, `unsafe` forbidden by the workspace lint table). Rows: ROADMAP M11,
 tests `tlskit-pki/tests/*.rs`. First built 2026-12-04 as `tlskit-der` with its own PEM, base64 and key walking; rewritten the
 same day as a **thin adapter** over the two first-party repositories that now own those jobs, and renamed `tlskit-pki` (the
-crate no longer holds a DER codec; the name says what it is for). It is **not a certificate validator**: the core parses no
-X.509 (D8), path validation is the job of a separate crate (the first-party `certpath`, its own repository; the `tlskit-x509` once planned here was never built), and everything here that looks at a
+crate no longer holds a DER codec; the name says what it is for). The core parses no
+X.509 (D8), path validation is the job of a separate crate (the first-party `certpath`, its own repository; the
+`tlskit-x509` once planned here was never built), and apart from `chain` (below) everything here that looks at a
 certificate says DISPLAY ONLY and takes no trust decision.
 
 **Since 2026-12-13 (D27)** `spki` and `pin` are the core's (`src/spki.rs`, `src/pin.rs`, feature `pki`, which this crate
@@ -239,3 +240,26 @@ as written (owner: restrict the grep to non-test code, or exclude those two bloc
 Fresh clone of branch `pkislim2` as `D:/temp/ci-sim/tlskit` with `berkit` 377f1be, `pemkit` e597988 and `x509kit` e23b2a8 beside it: `cargo build --workspace
 --locked` succeeded, and `smoke`, `roadmap_rows`, `docs_sync`, `path_map_sync`, `noleak` and the CLI tests passed. The `berkit` checkout is still needed (pemkit's and
 x509kit's manifests name `../berkit/crates/berkit`), so `ci.yml` keeps it; no member names it. The GitHub workflow was **not run**.
+
+## Chain validation: `chain::ChainAuthenticator` (2026-12-29, D31)
+
+Path building and validation are `certpath`'s (`path_build::find`, `validate`, `hostname::verify`,
+`ocsp::check_response`); this module supplies the policy and the signature verifier. Decisions, each reversible:
+
+* **Own verifier, not `certpath-tlskit`.** The extra is `publish = false`, would be a second dependency, and refuses
+  RSASSA-PSS signed certificates (audit finding `certpath-adapter-rejects-pss-signed-certs`). The verifier here takes
+  PSS with MGF1 of the same hash and a salt of the digest's length, RSA PKCS#1 v1.5 with SHA-2, ECDSA with SHA-2 (a hash
+  weaker than the curve included), Ed25519, Ed448 and ML-DSA. No SHA-1 or MD5 signature is taken.
+* **No name, no connection.** `server_name` of `None` is refused unless the caller opts out.
+* **Purpose.** The leaf needs `serverAuth` (or `clientAuth`) when it carries an extended key usage;
+  `anyExtendedKeyUsage` alone is not enough; a key usage, when present, must have `digitalSignature`. An intermediate's
+  extended key usage does not constrain the leaf.
+* **Anchors** are the caller's, with the constraints their certificates carry enforced. A leaf that is itself an anchor
+  is refused: pin it instead.
+* **Revocation** is what a stapled response says. Without a staple it is not checked, and `Validated` says which. RFC
+  7633 (must-staple) is not acted on.
+* **Time** is the caller's, fixed when the Authenticator is made.
+* At most 32 certificates of a chain are candidates and 32 stapled responses are kept.
+
+The fixtures are `tests/data/chain/` (`generate.sh`); the handshakes of `tests/chain.rs` run tlskit's client against
+tlskit's server in TLS 1.3 and 1.2.

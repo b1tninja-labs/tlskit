@@ -308,7 +308,7 @@ fn connect_inner(
     let host = reach.target.host.clone();
     let server_name = args.value("sni").unwrap_or(&host).to_owned();
     let run = Run {
-        trust: trust_mode(args).map_err(Failure::usage)?,
+        trust: trust_mode(args)?,
         timeout: Duration::from_secs(timeout_secs(args).map_err(Failure::usage)?),
         idle: Duration::from_millis(
             args.number("idle")
@@ -457,7 +457,7 @@ fn session<E: Negotiated>(
             }
             Err(e) => {
                 extra.extend(address_json(addr, source));
-                print_failed_chain(out, &rec.borrow());
+                extra.extend(print_failed_chain(out, &rec.borrow()));
                 return Err(classify(&e, &rec.borrow(), true));
             }
         }
@@ -498,6 +498,10 @@ fn session<E: Negotiated>(
             Trust::Pins(_) => "pinned (the leaf matches a pin)",
             Trust::Insecure => "INSECURE: chain not validated",
             Trust::Refuse => "refused",
+            Trust::Chain { .. } if rec_b.status_stapled => {
+                "chain and name validated; stapled OCSP response says good"
+            }
+            Trust::Chain { .. } => "chain and name validated; revocation NOT checked",
         }
     ));
     out.info("  certificate chain (display only, never a trust decision):");
@@ -517,7 +521,16 @@ fn session<E: Negotiated>(
         Trust::Pins(_) => "pinned",
         Trust::Insecure => "insecure",
         Trust::Refuse => "refused",
+        Trust::Chain { .. } => "validated",
     };
+    if let Trust::Chain { .. } = trust {
+        let revocation = if rec_b.status_stapled {
+            "stapled_good"
+        } else {
+            "not_checked"
+        };
+        extra.push(("revocation", Json::str(revocation)));
+    }
     out.event(&Json::obj(vec![
         ("event", Json::str("handshake")),
         ("version", Json::str(*version)),
@@ -597,9 +610,9 @@ fn session<E: Negotiated>(
     })
 }
 
-fn print_failed_chain(out: &Out, rec: &crate::trust::AuthRecord) {
+fn print_failed_chain(out: &Out, rec: &crate::trust::AuthRecord) -> Vec<(&'static str, Json)> {
     if rec.chain.is_empty() {
-        return;
+        return Vec::new();
     }
     out.info("certificate chain the server sent (display only, not validated):");
     for (i, der) in rec.chain.iter().enumerate() {
@@ -608,15 +621,18 @@ fn print_failed_chain(out: &Out, rec: &crate::trust::AuthRecord) {
             out.info(&format!("      {l}"));
         }
     }
-    if rec.trust_failure.is_some() {
+    // A chain that failed validation is not answered with a pin to copy.
+    if rec.trust_failure.is_some() && rec.refusal.is_none() {
         let leaf = certs::describe(&rec.chain[0]);
         out.info("to trust this server, pin it:");
         out.info(&format!("  --pin {}", leaf.pin()));
     }
-    out.event(&Json::obj(vec![
-        ("event", Json::str("chain")),
-        ("chain", chain_json(&rec.chain)),
-    ]));
+    let refused = crate::common::refusal_json(rec);
+    let mut event = vec![("event", Json::str("chain"))];
+    event.extend(refused.clone());
+    event.push(("chain", chain_json(&rec.chain)));
+    out.event(&Json::obj(event));
+    refused
 }
 
 /// Runs `dtls listen`.

@@ -3,7 +3,7 @@ name = "tlskit-pki"
 version = "0.3.0"
 edition.workspace = true
 rust-version.workspace = true
-description = "The tlskit adapter over pemkit and x509kit: private keys, certificate keys, SHA-256 pins and a display-only certificate summary. Not a validator."
+description = "The tlskit adapter over pemkit and x509kit: private keys, certificate keys, SHA-256 pins and a display-only certificate summary, and a chain-validating Authenticator over certpath."
 license.workspace = true
 repository.workspace = true
 readme = "README.md"
@@ -20,6 +20,7 @@ include = ["/src/**/*", "/README.md", "/LICENSE"]
 tlskit = { version = "0.3.0", path = "..", features = ["pki"] }
 pemkit = { version = "0.1.1", path = "../../pemkit" }
 x509kit = { version = "0.1.1", path = "../../x509kit" }
+certpath = { version = "0.1.0", path = "../../certpath" }
 
 [lints]
 workspace = true

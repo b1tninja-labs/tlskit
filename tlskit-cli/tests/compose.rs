@@ -379,7 +379,7 @@ fn the_result_line_starts_with_the_same_members_in_every_command() {
         "usage",
     );
     check(
-        &["connect", "127.0.0.1:1", "--roots", "x.pem", "--json"],
+        &["connect", "127.0.0.1:1", "--system-roots", "--json"],
         2,
         "usage",
     );
@@ -678,10 +678,12 @@ fn the_reference_opens_with_the_common_tasks_and_each_is_one_command() {
             "`{l}` needs a shell redirect"
         );
     }
-    // What is not built is said where a reader looks for it: validation against a root file.
+    // Where a reader looks for it: validation against a root file, and what is refused.
     assert!(
-        section.contains("--roots") && section.contains("refused"),
-        "the common tasks say that `connect --roots` is refused"
+        section.contains("--ca-file")
+            && section.contains("--system-roots")
+            && section.contains("refused"),
+        "the common tasks show `connect --ca-file` and say that `--system-roots` is refused"
     );
     // The top-level help names every command of the reference's table.
     let r = run(&["--help"], None);

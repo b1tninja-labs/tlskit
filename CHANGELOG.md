@@ -322,6 +322,16 @@ Behaviour of the command line (`tlskit-cli`), for scripts that read its argument
 
 ### Added
 
+* `tlskit_pki::chain`: `ChainAuthenticator`, an `Authenticator` that validates the peer's chain to the caller's
+  `TrustAnchors` with the first-party `certpath` (path building, validity at the caller's time, key usage and extended
+  key usage, name constraints), matches the server's name (refusing a connection without one unless told otherwise),
+  checks the handshake signature and judges a stapled OCSP response, with the alert for each refusal and the reason
+  through `Rejections`. It also judges a client's chain for a server.
+* `tlskit connect` and `dtls connect`: `--ca-file FILE`, and `--roots PATH`, which used to be refused, validate the chain
+  and the name to those certificates. `--pin` beside them means both. `--system-roots` stays refused (`ROADMAP.md` D37).
+* **`tlskit-pki` now depends on `certpath`** (a sibling checkout for a build from source). It cannot be published until
+  a `certpath` it builds against is confirmed to be on crates.io (`docs/publishing.md`).
+
 * `dtls13_assoc::AssociationTable::with_connection_id_len` (default off): the DTLS 1.3 table finds an association by the
   Connection ID of its records, including IDs issued later with `NewConnectionId`, so it survives an address change. Only
   an established association takes a datagram from another address, and the address it sends to (and is keyed by) changes

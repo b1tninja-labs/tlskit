@@ -4,14 +4,14 @@
 DTLS library built from the published specifications; the first-party member crates around it (`tlskit-io`,
 `tlskit-pki`, `tlskit-cli`) carry the I/O, the adapter over `pemkit` and `x509kit` and the command line. **No crate in the workspace has a
 third-party dependency of any kind, dev-dependencies included**; the core depends on one first-party crate, `cryptokit`
-(the cryptographic primitives, taken from crates.io; its `pki` feature, off by default, adds the first-party `x509kit`), and members depend on one another by `path` only, and the non-core member `tlskit-pki` also on the first-party sibling repositories `pemkit` and `x509kit` by relative `path` (checked out beside this repository, together with `berkit`, which they need and `tlskit-pki` does not name; `docs/notes/workspace.md`, enforced by `tests/smoke.rs`). `PLAN.md` is the
+(the cryptographic primitives, taken from crates.io; its `pki` feature, off by default, adds the first-party `x509kit`), and members depend on one another by `path` only, and the non-core member `tlskit-pki` also on the first-party sibling repositories `certpath` (path validation, `ROADMAP.md` D31), `pemkit` and `x509kit` by relative `path` (checked out beside this repository, together with `berkit`, which `pemkit` and `x509kit` need and `tlskit-pki` does not name; `docs/notes/workspace.md`, enforced by `tests/smoke.rs`). `PLAN.md` is the
 design and the ladder, `ROADMAP.md` the obligation matrix and the open owner decisions, `docs/sources.md` the
 specification spine. This file takes precedence over `D:\code\AGENTS.md` for work in this project. Read
 `docs/layout.md` before adding modules.
 
 The core is a no-I/O crate. The caller moves octets, supplies the time and the randomness, and decides trust through
 an `Authenticator` it implements. Sockets, timers, clocks and files stay out of the core: they live in the members
-(`docs/notes/workspace.md`, `docs/notes/tlskit-io.md`). So do certificate path validation and private-key loading. The
+(`docs/notes/workspace.md`, `docs/notes/tlskit-io.md`). So do certificate path validation (`tlskit_pki::chain`, over `certpath`, D31) and private-key loading. The
 one piece of certificate parsing in the core is behind the `pki` feature, off by default (owner, 2026-12-13,
 `ROADMAP.md` D27): the modules `spki` (a certificate's public key, SHA-256 pins) and `pin` (`SpkiPinAuthenticator`).
 
@@ -46,7 +46,8 @@ run `-p <member>` while working, but all of the above must pass before it is don
    `features = ["full"]`, and one optional dependency, the first-party `x509kit` by `path` and `version`, reachable only
    through the feature `pki` (`default` is empty; owner, 2026-12-13, D27); it has no `[dev-dependencies]` or
    `[build-dependencies]`. A member may list only
-   `path` dependencies on other members (`tests/smoke.rs` checks every manifest). A primitive a crate needs is
+   `path` dependencies on other members, and a member other than the core also on the first-party siblings
+   `certpath`, `pemkit` and `x509kit` (`tests/smoke.rs` checks every manifest). A primitive a crate needs is
    written in `cryptokit`, from its specification, with the specification's vectors as tests. A test helper that needs
    `unsafe` has no home here; write the test without it.
 2. **The matrix and the code agree.** `ROADMAP.md` rows are `Status | Obligation | Anchor | Test`. A row is `[ok]` only

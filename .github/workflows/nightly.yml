@@ -30,7 +30,7 @@ permissions:
   contents: read
 env:
   CARGO_TERM_COLOR: always
-# Sibling layout (docs/notes/workspace.md, "CI"): the same four-repository checkout as ci.yml, because cargo loads every
+# Sibling layout (docs/notes/workspace.md, "CI"): the same five-repository checkout as ci.yml, because cargo loads every
 # member's path dependencies. The siblings are public repositories, so checkout needs no token and no secret.
 # tests/smoke.rs reads every workflow.
 defaults:
@@ -56,6 +56,10 @@ jobs:
         with:
           repository: b1tninja-labs/x509kit
           path: x509kit
+      - uses: actions/checkout@v4
+        with:
+          repository: b1tninja-labs/certpath
+          path: certpath
       - name: toolchain (stable)
         run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
       - name: the record layer's usage-limit walks from sequence number zero (TLSKIT_AUDIT_SLOW)
@@ -85,6 +89,10 @@ jobs:
         with:
           repository: b1tninja-labs/x509kit
           path: x509kit
+      - uses: actions/checkout@v4
+        with:
+          repository: b1tninja-labs/certpath
+          path: certpath
       - name: toolchain (stable)
         run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
       - name: build the three sweeps (a compile error fails the job before a seed is drawn)
@@ -136,6 +144,10 @@ jobs:
         with:
           repository: b1tninja-labs/x509kit
           path: x509kit
+      - uses: actions/checkout@v4
+        with:
+          repository: b1tninja-labs/certpath
+          path: certpath
       - name: toolchain (stable)
         run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
       - name: print the benchmark numbers (never a gate)

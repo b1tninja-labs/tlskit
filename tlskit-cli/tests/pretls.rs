@@ -2728,19 +2728,18 @@ fn cert_through_an_upgrade_gives_the_detail_one_value_and_a_chain_that_roots_and
 }
 
 #[test]
-fn roots_beside_a_tunnel_and_an_upgrade_are_refused_before_any_connection() {
+fn system_roots_beside_a_tunnel_and_an_upgrade_are_refused_before_any_connection() {
     let tls = Listener::p256(&[]);
     let smtp = front(Protocol::Smtp, Mode::Good, tls.addr);
     let proxy = http_proxy(Answer::Tunnel(OK_200), smtp.addr);
     let url = format!("http://{}", proxy.target());
     let pin = pin_of("p256.crt.pem", true);
     let roots = support::data("p256.crt.pem");
-    // The pin matches and the roots file holds the very certificate the server presents: still refused, because the
-    // validation that was asked for cannot be done, and a pin does not stand in for it.
+    // The pin matches: still refused, because the validation that was asked for cannot be done, and a pin does not
+    // stand in for it. A trust flag beside `--insecure` is refused as well.
     for trust in [
-        &["--roots", roots.as_str()][..],
         &["--system-roots"][..],
-        &["--roots", roots.as_str(), "--pin", pin.as_str()][..],
+        &["--system-roots", "--pin", pin.as_str()][..],
         &["--roots", roots.as_str(), "--insecure"][..],
     ] {
         let mut args = vec![
