@@ -222,7 +222,7 @@ fn signer() -> EcdsaSigner {
 
 fn rsa() -> &'static common::TestKey {
     static KEY: std::sync::OnceLock<common::TestKey> = std::sync::OnceLock::new();
-    KEY.get_or_init(|| common::gen_key(0x5eed_0030, 1024, 65537))
+    KEY.get_or_init(|| common::gen_key(0x5eed_0030, 2048, 65537))
 }
 
 /// About the engines, not about trust.
