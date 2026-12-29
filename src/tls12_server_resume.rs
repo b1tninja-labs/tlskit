@@ -41,7 +41,7 @@ use crate::ct;
 use crate::error::{Error, Result};
 use crate::tls::{Random, fill};
 use crate::tls12_msg::MaxFragmentLength;
-use crate::tls13_server_resume::{ClientHash, ClientMode, NONCE_LEN, TicketKeys};
+use crate::tls13_server_resume::{ClientHash, ClientMode, SALT_LEN, TicketKeys};
 use crate::wire::{Reader, Writer};
 
 /// The additional data bound into a TLS 1.2 ticket (with the server's client-authentication mode and the key id),
@@ -331,7 +331,7 @@ pub struct Resumption12 {
     /// The session id cache; `None` switches resumption by id off.
     pub cache: Option<SessionCache12>,
     /// The keys tickets are sealed and opened under; `None` switches resumption by ticket off. See
-    /// [`crate::tls13_server_resume`] for rotation and the seal budget.
+    /// [`crate::tls13_server_resume`] for sealing and rotation.
     pub ticket_keys: Option<TicketKeys>,
     /// The `ticket_lifetime_hint` in seconds (0 means unspecified, RFC 5077 section 3.3).
     pub ticket_lifetime_hint_secs: u32,
@@ -487,8 +487,8 @@ impl Resumption12 {
             .ticket_keys
             .as_ref()
             .ok_or(Error::Invalid("no ticket key"))?;
-        let mut nonce = [0u8; NONCE_LEN];
-        fill(rng, &mut nonce)?;
+        let mut salt = [0u8; SALT_LEN];
+        fill(rng, &mut salt)?;
         let mut w = Writer::new();
         w.u8(RECORD_VERSION);
         w.u16(suite);
@@ -513,7 +513,7 @@ impl Resumption12 {
                 w.bytes(&leaf);
             }
         }
-        let ticket = keys.seal(&context_of(client.mode), nonce, w.as_slice());
+        let ticket = keys.seal(&context_of(client.mode), salt, w.as_slice());
         let mut plain = w.into_vec();
         ct::zeroize(&mut plain);
         let ticket = ticket?;
@@ -660,6 +660,21 @@ mod tests {
         }
     }
 
+    /// Two tickets of one random source draw two salts, and so are sealed under two keys.
+    #[test]
+    fn each_ticket_draws_its_own_salt() {
+        let r = settings(1_000);
+        let mut rng = Counter(0);
+        let salts = [0, 1].map(|_| {
+            let binding = ClientBinding::default();
+            let body = r
+                .issue(&mut rng, &[7; 48], 0xcca9, true, None, None, binding)
+                .unwrap();
+            body[6 + crate::tls13_server_resume::KEY_ID_LEN..][..SALT_LEN].to_vec()
+        });
+        assert_ne!(salts[0], salts[1]);
+    }
+
     #[test]
     fn a_ticket_round_trips_and_expires() {
         let r = settings(1_000);
@@ -736,11 +751,12 @@ mod tests {
         sealed_record.extend_from_slice(&1_000u64.to_be_bytes());
         sealed_record.extend_from_slice(&[0, 0]);
         let sealed13 = TicketKeys::new(TicketKey::new([5; 32]))
-            .seal(b"tlskit tls13 ticket v2\0", [1; NONCE_LEN], &sealed_record)
+            .seal(b"tlskit tls13 ticket v2\0", [1; SALT_LEN], &sealed_record)
             .unwrap();
         assert!(r.find(Some(&sealed13), b"", ClientMode::NotAsked).is_none());
         let mut bad = ticket.to_vec();
-        bad[NONCE_LEN + 3] ^= 1;
+        // In the salt, so the key id still names the key.
+        bad[crate::tls13_server_resume::KEY_ID_LEN + 3] ^= 1;
         assert!(r.find(Some(&bad), b"", ClientMode::NotAsked).is_none());
         assert!(
             Resumption12::default()

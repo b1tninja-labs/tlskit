@@ -9,10 +9,10 @@
 //! # Design (RFC 9846 sections 4.3.11, 4.3.9, 4.7.1 and 7.1, read through `rfc_read`; `docs/notes/loopback.md`)
 //!
 //! * The ticket is self-encrypted and self-authenticated (4.7.1: "a self-encrypted and self-authenticated value"): a
-//!   16-octet key id, a 12-octet random nonce, then ChaCha20-Poly1305 over a small record holding the PSK itself, the
+//!   16-octet key id, a 32-octet random salt, then ChaCha20-Poly1305 over a small record holding the PSK itself, the
 //!   suite, the issue time, the lifetime, the `ticket_age_add` and the SHA-256 of the client's leaf certificate, under
-//!   one of the [`TicketKeys`] the caller supplies. The nonce doubles as the ticket's identity for the optional
-//!   single-use [`TicketLedger`]. The server keeps no per-ticket state.
+//!   a key derived for this ticket from one of the [`TicketKeys`] the caller supplies. The salt doubles as the
+//!   ticket's identity for the optional single-use [`TicketLedger`]. The server keeps no per-ticket state.
 //! * Client authentication (decision D29). The server's mode (not asked, [`ClientAuthMode::Optional`] or
 //!   [`ClientAuthMode::Required`]; a request made only after the handshake counts as not asked) is part of the
 //!   additional data, so a ticket sealed under another mode does not open, and a server that requires a certificate
@@ -20,19 +20,21 @@
 //!   certificate again; it reports the recorded SHA-256, and tickets it issues carry it on. The mode is all that is
 //!   bound of the policy: servers that trust different issuers, or serve different names, must not share ticket keys.
 //!
-//! # Ticket keys: rotation and the seal budget (decision D29)
+//! # Ticket keys: sealing and rotation (decision D29)
 //!
+//! * Each ticket is sealed under its own key: HKDF (RFC 5869, with SHA-256) over the ticket key, with the ticket's 32
+//!   random octets as the salt and an `info` of the fixed label `tlskit ticket seal subkey` followed by the key id. A
+//!   derived key seals one record only, so its nonce is a constant (all zero) and no key and nonce pair depends on a
+//!   random 96-bit value being unique (RFC 8439 section 4: the nonces of one key must not repeat).
+//! * The bound: a key and nonce pair repeats only if two tickets of one ticket key draw the same salt, or two salts
+//!   derive the same 256-bit key. With `n` tickets the chance of each is about `n^2 / 2^257`, below `2^-128` for
+//!   `n = 2^64`, so no count of tickets has to be kept, across any number of servers. This rests on the random source:
+//!   one that repeats its output repeats the key and nonce.
 //! * The caller rotates ([`TicketKeys::rotate`]): the current key seals, the current and the previous one open. RFC 9325
 //!   section 3.4 asks that ticket keys be changed regularly (it gives once a week as an example), old keys destroyed and
 //!   ticket validity limited. Rotate no more often than once per ticket lifetime, or outstanding tickets are lost early;
 //!   drop a previous key ([`TicketKeys::retire_previous`]) when its validity ends. For TLS 1.2 the same section says a
 //!   server SHOULD NOT resume sessions older than about two rotation periods (`Resumption12::max_age_secs`).
-//! * The nonce is 12 random octets. **This departs from RFC 8439 section 2.6**, which says of the nonce that it "MUST
-//!   NOT be randomly generated": a stateless server shared between connections and machines keeps no counter here. The
-//!   bound on the departure is the caller's to keep: **at most 2^32 tickets sealed under one key**, counting every
-//!   server that holds it. That is the limit NIST SP 800-38D section 8.3 sets for random 96-bit IVs under GCM, borrowed
-//!   here because the chance of a repeat depends only on the nonce's length and the number of draws (below about 2^-32
-//!   at that count).
 //! * Only `psk_dhe_ke` is accepted (the client's `psk_key_exchange_modes` must list it, otherwise the offer is
 //!   ignored and a full handshake is done; a `pre_shared_key` without `psk_key_exchange_modes` aborts, 4.3.9). The
 //!   server selects the first identity that opens, belongs to the negotiated KDF hash, is within its lifetime and
@@ -67,6 +69,7 @@ use crate::chacha::ChaCha20Poly1305;
 use crate::ct;
 use crate::error::{Alert, Error, Result};
 use crate::hash::Hash;
+use crate::hkdf;
 use crate::hmac::Hmac;
 use crate::resume::{
     KdfHash, MAX_TICKET_LIFETIME_SECS, PskStore, Secret, deobfuscate_age, resumption_psk,
@@ -94,8 +97,12 @@ const CONTEXT_DTLS13_CNSA2: &[u8] = b"tlskit dtls13 cnsa2 ticket v2";
 const RECORD_VERSION: u8 = 3;
 /// Length of the key id that leads the ticket.
 pub(crate) const KEY_ID_LEN: usize = 16;
-/// Length of the AEAD nonce, which follows the key id.
-pub(crate) const NONCE_LEN: usize = 12;
+/// Length of the salt that follows the key id: the output length of the HKDF hash (RFC 5869 section 3.1).
+pub(crate) const SALT_LEN: usize = 32;
+/// The nonce of every ticket seal. It may be constant because a derived key seals one record.
+const NONCE: [u8; crate::chacha::NONCE_LEN] = [0; crate::chacha::NONCE_LEN];
+/// Leads the `info` of the sealing key's derivation; the key id follows it.
+const SUBKEY_LABEL: &[u8] = b"tlskit ticket seal subkey";
 /// Length of the AEAD tag.
 const TAG_LEN: usize = 16;
 
@@ -151,7 +158,7 @@ impl ClientMode {
 /// A key that seals tickets: 32 random octets from the caller, shared by the connections that should accept each
 /// other's tickets. Its `Debug` is redacted and it is wiped on drop.
 ///
-/// Seal at most 2^32 tickets under one key (see the module documentation).
+/// It seals nothing itself: each ticket is sealed under a key derived from it (see the module documentation).
 pub struct TicketKey([u8; 32]);
 
 impl TicketKey {
@@ -169,19 +176,33 @@ impl TicketKey {
         id
     }
 
-    /// `key id || nonce || ChaCha20-Poly1305(plaintext)`, with `context` and the key id as the additional data.
-    fn seal(&self, context: &[u8], nonce: [u8; NONCE_LEN], plaintext: &[u8]) -> Result<Vec<u8>> {
-        let aead = ChaCha20Poly1305::new(&self.0)?;
+    /// The AEAD of the one ticket with this `salt`, under a key derived from this one (RFC 5869 sections 2.2 and 2.3).
+    /// The derived key is wiped here and the AEAD's copy when it is dropped.
+    fn sealing_aead(&self, id: &[u8], salt: &[u8]) -> Result<ChaCha20Poly1305> {
+        let prk = hkdf::extract::<Sha256>(salt, &self.0);
+        let mut key = [0u8; 32];
+        let expanded =
+            hkdf::expand::<Sha256>(prk.as_bytes(), &[SUBKEY_LABEL, id].concat(), &mut key);
+        let aead = ChaCha20Poly1305::new(&key);
+        ct::zeroize(&mut key);
+        expanded?;
+        Ok(aead?)
+    }
+
+    /// `key id || salt || ChaCha20-Poly1305(plaintext)` under the key derived for `salt`, which must be fresh and
+    /// random, with `context` and the key id as the additional data.
+    fn seal(&self, context: &[u8], salt: [u8; SALT_LEN], plaintext: &[u8]) -> Result<Vec<u8>> {
         let id = self.id();
-        let mut buf = Vec::with_capacity(KEY_ID_LEN + NONCE_LEN + plaintext.len() + TAG_LEN);
+        let aead = self.sealing_aead(&id, &salt)?;
+        let mut buf = Vec::with_capacity(KEY_ID_LEN + SALT_LEN + plaintext.len() + TAG_LEN);
         buf.extend_from_slice(&id);
-        buf.extend_from_slice(&nonce);
+        buf.extend_from_slice(&salt);
         buf.extend_from_slice(plaintext);
         buf.extend_from_slice(&[0u8; TAG_LEN]);
         aead.seal(
-            &nonce,
+            &NONCE,
             &[context, &id].concat(),
-            &mut buf[KEY_ID_LEN + NONCE_LEN..],
+            &mut buf[KEY_ID_LEN + SALT_LEN..],
         )?;
         Ok(buf)
     }
@@ -249,27 +270,27 @@ impl TicketKeys {
     pub(crate) fn seal(
         &self,
         context: &[u8],
-        nonce: [u8; NONCE_LEN],
+        salt: [u8; SALT_LEN],
         plaintext: &[u8],
     ) -> Result<Vec<u8>> {
-        self.current.seal(context, nonce, plaintext)
+        self.current.seal(context, salt, plaintext)
     }
 
     /// The plaintext of a ticket made by [`TicketKeys::seal`] with the same `context` under a key still held, or `None`
     /// for anything else (unknown key, wrong context, altered or truncated: the causes are not told apart). The key id
     /// picks the key; a ticket that names neither is not tried.
     pub(crate) fn open(&self, context: &[u8], ticket: &[u8]) -> Option<Vec<u8>> {
-        if ticket.len() < KEY_ID_LEN + NONCE_LEN + TAG_LEN {
+        if ticket.len() < KEY_ID_LEN + SALT_LEN + TAG_LEN {
             return None;
         }
         let (id, rest) = ticket.split_at(KEY_ID_LEN);
-        let (nonce, sealed) = rest.split_at(NONCE_LEN);
+        let (salt, sealed) = rest.split_at(SALT_LEN);
         let key = core::iter::once(&self.current)
             .chain(&self.previous)
             .find(|k| k.id()[..] == *id)?;
-        let aead = ChaCha20Poly1305::new(&key.0).ok()?;
+        let aead = key.sealing_aead(id, salt).ok()?;
         let mut buf = sealed.to_vec();
-        if let Ok(n) = aead.open(nonce, &[context, id].concat(), &mut buf) {
+        if let Ok(n) = aead.open(&NONCE, &[context, id].concat(), &mut buf) {
             buf.truncate(n);
             Some(buf)
         } else {
@@ -296,7 +317,7 @@ impl From<TicketKey> for TicketKeys {
 /// victim's spent ticket out and replay the victim's 0-RTT ClientHello (RFC 9846 section 8.1).
 pub struct LedgerState {
     /// The identity and the first instant (the caller's clock, milliseconds) it may be forgotten.
-    spent: VecDeque<([u8; NONCE_LEN], u64)>,
+    spent: VecDeque<([u8; SALT_LEN], u64)>,
     capacity: usize,
 }
 
@@ -322,7 +343,7 @@ impl LedgerState {
         self.spent.is_empty()
     }
 
-    fn is_spent(&self, id: &[u8; NONCE_LEN]) -> bool {
+    fn is_spent(&self, id: &[u8; SALT_LEN]) -> bool {
         self.spent.iter().any(|(s, _)| s == id)
     }
 
@@ -330,7 +351,7 @@ impl LedgerState {
     /// Identities whose time has passed at `now_ms` are dropped first. False for a repeat and, failing closed, when the
     /// ledger is still full. One step under the lock, so of two connections presenting the same ticket at once exactly
     /// one gets `true`.
-    fn spend(&mut self, id: [u8; NONCE_LEN], now_ms: u64, forget_at_ms: u64) -> bool {
+    fn spend(&mut self, id: [u8; SALT_LEN], now_ms: u64, forget_at_ms: u64) -> bool {
         if self.is_spent(&id) {
             return false;
         }
@@ -402,12 +423,12 @@ impl TicketLedger {
     }
 
     /// True when the ticket was spent, or when the lock did not run (fail closed).
-    fn is_spent(&self, id: &[u8; NONCE_LEN]) -> bool {
+    fn is_spent(&self, id: &[u8; SALT_LEN]) -> bool {
         self.run(|s| s.is_spent(id)).unwrap_or(true)
     }
 
     /// Spends the ticket; false when it already was, when the ledger is full, or when the lock did not run (fail closed).
-    fn spend(&self, id: [u8; NONCE_LEN], now_ms: u64, forget_at_ms: u64) -> bool {
+    fn spend(&self, id: [u8; SALT_LEN], now_ms: u64, forget_at_ms: u64) -> bool {
         self.run(|s| s.spend(id, now_ms, forget_at_ms))
             .unwrap_or(false)
     }
@@ -476,7 +497,7 @@ pub(crate) struct EarlyOffer {
 
 impl Resumption13 {
     /// Resumption with one ticket per connection, a lifetime of one hour, an age window of ten seconds and no
-    /// ledger. `rng` supplies the nonces and `ticket_age_add` values.
+    /// ledger. `rng` supplies the ticket salts and `ticket_age_add` values.
     #[must_use]
     pub fn new(keys: impl Into<TicketKeys>, rng: Box<dyn Random + Send>) -> Self {
         Self {
@@ -662,8 +683,8 @@ impl Resumption13 {
             let mut age_add = [0u8; 4];
             fill(&mut *self.rng, &mut age_add)?;
             let age_add = u32::from_be_bytes(age_add);
-            let mut seal_nonce = [0u8; NONCE_LEN];
-            fill(&mut *self.rng, &mut seal_nonce)?;
+            let mut salt = [0u8; SALT_LEN];
+            fill(&mut *self.rng, &mut salt)?;
             let rec = Record {
                 suite: suite.0,
                 issued_ms: self.now_ms,
@@ -675,7 +696,7 @@ impl Resumption13 {
                 client,
             };
             let mut plain = rec.encode()?;
-            let ticket = self.keys.seal(&context, seal_nonce, &plain);
+            let ticket = self.keys.seal(&context, salt, &plain);
             ct::zeroize(&mut plain);
             let ticket = ticket?;
             let mut w = Writer::new();
@@ -724,10 +745,10 @@ const fn kdf_of(alg: HashAlg) -> KdfHash {
     }
 }
 
-/// The identity a ledger remembers: the ticket's nonce.
-fn ticket_id(identity: &[u8]) -> Option<[u8; NONCE_LEN]> {
+/// The identity a ledger remembers: the ticket's salt.
+fn ticket_id(identity: &[u8]) -> Option<[u8; SALT_LEN]> {
     identity
-        .get(KEY_ID_LEN..KEY_ID_LEN + NONCE_LEN)?
+        .get(KEY_ID_LEN..KEY_ID_LEN + SALT_LEN)?
         .try_into()
         .ok()
 }
@@ -1122,26 +1143,26 @@ mod tests {
     #[test]
     fn a_ticket_opens_only_under_its_key_and_context() {
         let keys = TicketKeys::new(TicketKey::new([7; 32]));
-        let nonce = [9u8; NONCE_LEN];
-        let ticket = keys.seal(CONTEXT13, nonce, b"state").unwrap();
+        let salt = [9u8; SALT_LEN];
+        let ticket = keys.seal(CONTEXT13, salt, b"state").unwrap();
         let id = TicketKey::new([7; 32]).id();
         assert_eq!(&ticket[..KEY_ID_LEN], &id, "the key id leads the ticket");
-        assert_eq!(&ticket[KEY_ID_LEN..KEY_ID_LEN + NONCE_LEN], &nonce);
-        assert_eq!(ticket.len(), KEY_ID_LEN + NONCE_LEN + 5 + TAG_LEN);
+        assert_eq!(&ticket[KEY_ID_LEN..KEY_ID_LEN + SALT_LEN], &salt);
+        assert_eq!(ticket.len(), KEY_ID_LEN + SALT_LEN + 5 + TAG_LEN);
         assert_eq!(
             keys.open(CONTEXT13, &ticket).as_deref(),
             Some(&b"state"[..])
         );
-        // The additional data is the context and the key id.
-        let cipher = ChaCha20Poly1305::new(&[7; 32]).unwrap();
-        let sealed = &ticket[KEY_ID_LEN + NONCE_LEN..];
-        assert!(
-            cipher
-                .open(&nonce, CONTEXT13, &mut sealed.to_vec())
-                .is_err()
-        );
+        // The additional data is the context and the key id, under the derived key.
+        let cipher = derived(&[7; 32], &salt, &id);
+        let sealed = &ticket[KEY_ID_LEN + SALT_LEN..];
+        let open = |aad: &[u8]| cipher.open(&NONCE, aad, &mut sealed.to_vec()).is_ok();
+        assert!(!open(CONTEXT13), "no key id");
         let aad = [CONTEXT13, &id].concat();
-        assert!(cipher.open(&nonce, &aad, &mut sealed.to_vec()).is_ok());
+        assert!(open(&aad));
+        let mut other_id = aad.clone();
+        *other_id.last_mut().unwrap() ^= 1;
+        assert!(!open(&other_id), "another key id");
         // Another key, another context, a flipped bit anywhere and every truncation are the same refusal.
         let other = TicketKeys::new(TicketKey::new([8; 32]));
         assert!(other.open(CONTEXT13, &ticket).is_none());
@@ -1157,12 +1178,60 @@ mod tests {
         }
     }
 
+    /// The sealing AEAD of RFC 5869's extract and expand, written out apart from the code under test.
+    fn derived(key: &[u8; 32], salt: &[u8], id: &[u8]) -> ChaCha20Poly1305 {
+        let prk = Hmac::<Sha256>::mac(salt, key);
+        let mut info = b"tlskit ticket seal subkey".to_vec();
+        info.extend_from_slice(id);
+        info.push(1);
+        ChaCha20Poly1305::new(Hmac::<Sha256>::mac(prk.as_bytes(), &info).as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn every_seal_has_its_own_key_derived_from_the_salt_and_key_id() {
+        let keys = TicketKeys::new(TicketKey::new([7; 32]));
+        let id = TicketKey::new([7; 32]).id();
+        let salts = [[1; SALT_LEN], [2; SALT_LEN]];
+        let tickets = salts.map(|salt| keys.seal(CONTEXT13, salt, b"state").unwrap());
+        let aad = [CONTEXT13, &id].concat();
+        let body = |n: usize| tickets[n][KEY_ID_LEN + SALT_LEN..].to_vec();
+        assert_ne!(body(0), body(1), "one plaintext, two keys");
+        for (k, salt) in salts.iter().enumerate() {
+            for n in 0..2 {
+                let opened = derived(&[7; 32], salt, &id)
+                    .open(&NONCE, &aad, &mut body(n))
+                    .is_ok();
+                assert_eq!(opened, k == n, "key of salt {k}, ticket {n}");
+            }
+        }
+        // The ticket key itself seals nothing, and another key id derives another key.
+        let direct = ChaCha20Poly1305::new(&[7; 32]).unwrap();
+        assert!(direct.open(&NONCE, &aad, &mut body(0)).is_err());
+        let mut other = id;
+        other[0] ^= 1;
+        let wrong = derived(&[7; 32], &salts[0], &other);
+        assert!(wrong.open(&NONCE, &aad, &mut body(0)).is_err());
+        // A changed salt does not open.
+        let mut changed = tickets[0].clone();
+        changed[KEY_ID_LEN..KEY_ID_LEN + SALT_LEN].copy_from_slice(&salts[1]);
+        assert!(keys.open(CONTEXT13, &changed).is_none());
+    }
+
+    /// The tickets a server issues, of one connection or of two, each draw their own salt.
+    #[test]
+    fn each_issued_ticket_draws_a_fresh_salt() {
+        let mut r = Resumption13::new(TicketKey::new([5; 32]), Box::new(Counter(0)));
+        let a = issued(&mut r, false, None).0;
+        let b = issued(&mut r, false, None).0;
+        assert_ne!(ticket_id(&a).unwrap(), ticket_id(&b).unwrap());
+    }
+
     #[test]
     fn rotation_keeps_one_previous_key() {
         let mut keys = TicketKeys::new(TicketKey::new([1; 32]));
-        let first = keys.seal(CONTEXT13, [1; NONCE_LEN], b"a").unwrap();
+        let first = keys.seal(CONTEXT13, [1; SALT_LEN], b"a").unwrap();
         keys.rotate(TicketKey::new([2; 32]));
-        let second = keys.seal(CONTEXT13, [2; NONCE_LEN], b"b").unwrap();
+        let second = keys.seal(CONTEXT13, [2; SALT_LEN], b"b").unwrap();
         assert_eq!(&second[..KEY_ID_LEN], &TicketKey::new([2; 32]).id());
         assert!(keys.open(CONTEXT13, &first).is_some(), "the previous key");
         assert!(keys.open(CONTEXT13, &second).is_some());
@@ -1219,7 +1288,7 @@ mod tests {
         let (first, _) = issued(&mut r, false, None);
         let (second, _) = issued(&mut r, false, None);
         assert!(r.spend(&first));
-        assert!(r.spend(&second), "another nonce, another ticket");
+        assert!(r.spend(&second), "another salt, another ticket");
         assert!(!r.spend(&first));
     }
 
@@ -1227,30 +1296,27 @@ mod tests {
     fn the_ledger_remembers_until_its_time_and_refuses_when_full() {
         let l = ledger(2);
         assert!(l.is_empty());
-        assert!(l.spend([1; NONCE_LEN], 0, 100));
-        assert!(l.spend([2; NONCE_LEN], 0, 200));
-        assert!(
-            !l.spend([2; NONCE_LEN], 0, 200),
-            "a second spend is refused"
-        );
-        assert!(l.is_spent(&[1; NONCE_LEN]) && l.is_spent(&[2; NONCE_LEN]));
+        assert!(l.spend([1; SALT_LEN], 0, 100));
+        assert!(l.spend([2; SALT_LEN], 0, 200));
+        assert!(!l.spend([2; SALT_LEN], 0, 200), "a second spend is refused");
+        assert!(l.is_spent(&[1; SALT_LEN]) && l.is_spent(&[2; SALT_LEN]));
         // Full: nothing is forgotten before its time, the new ticket is refused.
-        assert!(!l.spend([3; NONCE_LEN], 99, 300));
+        assert!(!l.spend([3; SALT_LEN], 99, 300));
         assert_eq!(l.len(), 2);
-        assert!(l.is_spent(&[1; NONCE_LEN]));
+        assert!(l.is_spent(&[1; SALT_LEN]));
         // At the moment the oldest may be forgotten, it is, and only it.
-        assert!(l.spend([3; NONCE_LEN], 100, 300));
+        assert!(l.spend([3; SALT_LEN], 100, 300));
         assert_eq!(l.len(), 2);
         assert!(
-            !l.is_spent(&[1; NONCE_LEN]),
+            !l.is_spent(&[1; SALT_LEN]),
             "the oldest is forgotten at its time"
         );
-        assert!(l.is_spent(&[2; NONCE_LEN]) && l.is_spent(&[3; NONCE_LEN]));
+        assert!(l.is_spent(&[2; SALT_LEN]) && l.is_spent(&[3; SALT_LEN]));
         // A handle shares the state.
         let h = l.clone();
-        assert!(!h.spend([4; NONCE_LEN], 150, 400), "full again");
-        assert!(h.spend([4; NONCE_LEN], 200, 400));
-        assert!(l.is_spent(&[4; NONCE_LEN]));
+        assert!(!h.spend([4; SALT_LEN], 150, 400), "full again");
+        assert!(h.spend([4; SALT_LEN], 200, 400));
+        assert!(l.is_spent(&[4; SALT_LEN]));
     }
 
     struct Counter(u8);

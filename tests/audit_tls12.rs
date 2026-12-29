@@ -487,20 +487,27 @@ fn with_extension(ch: &[u8], ty: u16, data: &[u8]) -> Vec<u8> {
 
 const TICKET_KEY: [u8; 32] = [0x5a; 32];
 
-/// A TLS 1.2 ticket as the server seals them (RFC 5077 leaves the format to the server): `key id || nonce || AEAD`,
-/// with the additional data the server module documents (the context, the client-authentication mode, the key id). The
+/// A TLS 1.2 ticket as the server seals them (RFC 5077 leaves the format to the server): `key id || salt || AEAD`
+/// under the key HKDF derives from the ticket key for that salt, with a zero nonce, and the additional data the server module documents (the context, the client-authentication mode, the key id). The
 /// record is written byte by byte by the caller.
 fn seal_ticket(plain: &[u8]) -> Vec<u8> {
-    let nonce = [3u8; 12];
-    let aead = ChaCha20Poly1305::new(&TICKET_KEY).unwrap();
+    seal_ticket_with([3; 32], plain)
+}
+
+fn seal_ticket_with(salt: [u8; 32], plain: &[u8]) -> Vec<u8> {
     let mut buf = plain.to_vec();
     buf.extend_from_slice(&[0; 16]);
     let id = tlskit::hmac::Hmac::<tlskit::sha2::Sha256>::mac(&TICKET_KEY, b"tlskit ticket key id");
     let id = &id.as_bytes()[..16];
     // Mode 0: no client certificate is asked for.
     let aad = [b"tlskit tls12 ticket v2".as_slice(), &[0], id].concat();
-    aead.seal(&nonce, &aad, &mut buf).unwrap();
-    [id, nonce.as_slice(), &buf].concat()
+    let prk = tlskit::hkdf::extract::<tlskit::sha2::Sha256>(&salt, &TICKET_KEY);
+    let info = [b"tlskit ticket seal subkey".as_slice(), id].concat();
+    let mut key = [0; 32];
+    tlskit::hkdf::expand::<tlskit::sha2::Sha256>(prk.as_bytes(), &info, &mut key).unwrap();
+    let aead = ChaCha20Poly1305::new(&key).unwrap();
+    aead.seal(&[0; 12], &aad, &mut buf).unwrap();
+    [id, salt.as_slice(), &buf].concat()
 }
 
 /// version 4, suite, ems flag, master secret, creation time, server name flag (0: none), `max_fragment_length` code
@@ -622,6 +629,40 @@ fn a_ticket_record_is_read_exactly_or_not_at_all() {
     let mut s = ticket_server();
     s.handle_handshake(&hello(&other)).unwrap();
     assert!(!s.resumed());
+}
+
+/// The server opens a ticket only under the key HKDF derives from the ticket key for the ticket's own salt, with the key
+/// id in the derivation and the additional data (`ROADMAP.md` D29).
+#[test]
+fn each_ticket_opens_only_under_the_key_derived_for_its_salt() {
+    let (_, plain) = Handshake::new(Config::default(), random(2)).unwrap();
+    let resumes = |ticket: &[u8]| {
+        let mut s = ticket_server();
+        s.handle_handshake(&with_extension(&plain, 35, ticket))
+            .unwrap();
+        s.resumed()
+    };
+    let record = ticket_record(4, 0xc02b, 1, NOW, &[0]);
+    let first = seal_ticket_with([1; 32], &record);
+    let second = seal_ticket_with([2; 32], &record);
+    assert!(resumes(&first) && resumes(&second));
+    assert_ne!(first[48..], second[48..], "one record, two keys");
+    // Another ticket's salt, another key id, and the record of one ticket behind the salt of another.
+    let mut salt = first.clone();
+    salt[16..48].copy_from_slice(&second[16..48]);
+    assert!(!resumes(&salt), "changed salt");
+    let mut id = first.clone();
+    id[0] ^= 1;
+    assert!(!resumes(&id), "changed key id");
+    // The ticket key used directly, with the constant nonce, seals nothing the server takes.
+    let mut buf = record.clone();
+    buf.extend_from_slice(&[0; 16]);
+    let aad = [b"tlskit tls12 ticket v2".as_slice(), &[0], &first[..16]].concat();
+    ChaCha20Poly1305::new(&TICKET_KEY)
+        .unwrap()
+        .seal(&[0; 12], &aad, &mut buf)
+        .unwrap();
+    assert!(!resumes(&[&first[..48], &buf].concat()), "no derivation");
 }
 
 /// Kills `s_ch_sh_pointfmt2`: the `ec_point_formats` answer belongs to an ECC suite; an RSA key transport suite

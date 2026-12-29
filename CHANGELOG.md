@@ -198,12 +198,17 @@ The DTLS 1.3 server engines and the association table (found by the audit of 202
 | `tls13_server_resume::Resumption13::key: TicketKey` | `keys: TicketKeys` | keep a `TicketKeys`, `rotate` it, and clone it into each connection |
 | `Resumption13::new(key: TicketKey, rng)` | takes `impl Into<TicketKeys>` | nothing for a `TicketKey` |
 | `tls12_server_resume::Resumption12::ticket_key: Option<TicketKey>` | `ticket_keys: Option<TicketKeys>` | `ticket_keys: Some(key.into())` |
-| tickets sealed by 0.2.0 | do not open (new format: key id, mode, client hash) | nothing: each client gets one full handshake |
+| tickets sealed by 0.2.0 | do not open (new format: key id, salt, mode, client hash) | nothing: each client gets one full handshake |
 | a session resumed whatever the client-authentication setting | resumed only under the mode it was made under (required, optional, not asked); `SessionCache12::insert` adds an entry for a server that asks for no certificate | do not expect resumption across servers with different modes |
 
 New: `TicketKeys`, `TicketKey: Clone`, and `resumed_client_certificate_sha256()` on `tls13_server::ServerHandshake`,
 `tls12_server::ServerHandshake` and `dtls13_server::Server`. A resumed connection still reports
-`client_authenticated()` false and no chain. Seal at most 2^32 tickets under one key.
+`client_authenticated()` false and no chain.
+
+Each ticket (TLS 1.3, DTLS 1.3, TLS 1.2) is sealed with ChaCha20-Poly1305 under its own key, derived with HKDF-SHA-256
+from the ticket key, a 32-octet random salt carried in the ticket and the key id. A ticket is 20 octets longer than one
+with a 12-octet nonce, and a ticket key needs no seal count: a key and nonce repeat only if the random source repeats or
+two salts collide (about `n^2 / 2^257` for `n` tickets).
 
 `tlskit`, DTLS handshake lifetime (D36):
 

@@ -1265,10 +1265,16 @@ Through `rfc_read` and `nist_read`:
   old keys destroyed, ticket validity limited; a TLS 1.2 server SHOULD NOT resume sessions older than about two rotation
   periods). Rotation and its period are the caller's.
 - RFC 8439 §2.6 ¶6 (informational, current): the nonce MUST be unique per invocation with the same key, "so it MUST NOT
-  be randomly generated". §4 ¶4 and ¶5: uniqueness is the point, and what a repeat loses. **Departure, owner decision
-  D29:** ticket nonces are random, because the server keeps no counter across connections and machines.
-- NIST SP 800-38D §8.3: at most 2^32 invocations per key with random 96-bit IVs. It is a rule for GCM; the number is
-  borrowed for the ChaCha20-Poly1305 ticket seal because the collision chance depends only on nonce length and count.
+  be randomly generated". §4 ¶4 and ¶5: the uniqueness of the nonce is what the security rests on, and what a repeat
+  loses. Met here without a counter: each ticket has its own key, so the one nonce under it (all zero) is unique.
+- RFC 5869 (HKDF, informational, current) §2.2 (extract, `PRK = HMAC-Hash(salt, IKM)`), §2.3 (expand), §3.1 (a salt
+  adds to the strength; ideally a random string of HashLen octets, which need not be secret), §3.2 (`info` binds the
+  derived key to application- and context-specific values and is independent of the input keying material). The sealing
+  key of a ticket is `HKDF-SHA-256(salt = the ticket's 32 random octets, IKM = the ticket key, info = "tlskit ticket
+  seal subkey" || key id, L = 32)`. The construction and the label are this crate's own.
+- The bound is arithmetic, not a specification's: a key and nonce pair repeats only if two salts under one ticket key
+  are equal, or derive equal 256-bit keys; for `n` tickets each is about `n^2 / 2^257` (below `2^-128` at `n = 2^64`).
+  It assumes the random source does not repeat.
 
 No specification read says what a server must do with a ticket made under another client-authentication setting. That
 such a ticket is a full handshake, and that the mode is compared for equality, are this crate's rules.
