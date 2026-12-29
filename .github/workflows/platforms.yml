@@ -11,7 +11,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   CARGO_PROFILE_TEST_DEBUG: "0"
-# Sibling layout (docs/notes/workspace.md, "CI"), as in ci.yml: the four public repositories side by side.
+# Sibling layout (docs/notes/workspace.md, "CI"), as in ci.yml: the five public repositories side by side.
 defaults:
   run:
     working-directory: tlskit
@@ -42,5 +42,9 @@ jobs:
         with:
           repository: b1tninja-labs/x509kit
           path: x509kit
+      - uses: actions/checkout@v4
+        with:
+          repository: b1tninja-labs/certpath
+          path: certpath
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --workspace
