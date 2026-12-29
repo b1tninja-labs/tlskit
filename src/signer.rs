@@ -74,6 +74,21 @@ use crate::tls13_server::Signer as Signer13;
 use crate::{ed448, ed25519};
 use crate::{p256, p384, p521};
 
+/// The smallest RSA modulus a server may authenticate with (RFC 9325 section 4.5: servers MUST authenticate using
+/// certificates with at least a 2048-bit modulus). The server engines refuse a signer whose
+/// [`crate::tls13_server::Signer::rsa_modulus_bits`] (or the TLS 1.2 trait's) is below it, and an RSA key transport
+/// key below it. It binds neither a client's key nor a CA's.
+pub const MIN_SERVER_RSA_BITS: usize = 2048;
+
+/// Refuses a server's RSA key below [`MIN_SERVER_RSA_BITS`]; `None` is a key that is not RSA, or a signer that does
+/// not say.
+pub(crate) fn check_server_rsa(bits: Option<usize>) -> Result<()> {
+    match bits {
+        Some(n) if n < MIN_SERVER_RSA_BITS => Err(Error::Invalid("server RSA key below 2048 bits")),
+        _ => Ok(()),
+    }
+}
+
 const RSA_PSS_RSAE: [SignatureScheme; 3] = [
     SignatureScheme::RSA_PSS_RSAE_SHA256,
     SignatureScheme::RSA_PSS_RSAE_SHA384,
@@ -222,6 +237,9 @@ impl Signer12 for RsaPssSigner {
     fn schemes(&self) -> &[SignatureScheme] {
         &self.schemes
     }
+    fn rsa_modulus_bits(&self) -> Option<usize> {
+        Some(self.key.public_key().modulus_bits())
+    }
     fn sign(&mut self, scheme: SignatureScheme, content: &[u8]) -> Result<Vec<u8>> {
         self.sign_with(scheme, content)
     }
@@ -230,6 +248,9 @@ impl Signer12 for RsaPssSigner {
 impl Signer13 for RsaPssSigner {
     fn scheme(&self) -> SignatureScheme {
         self.schemes[0]
+    }
+    fn rsa_modulus_bits(&self) -> Option<usize> {
+        Some(self.key.public_key().modulus_bits())
     }
     fn sign(&mut self, content: &[u8]) -> Result<Vec<u8>> {
         let scheme = self.schemes[0];
@@ -300,6 +321,9 @@ impl Signer12 for RsaPkcs1Signer {
     }
     fn schemes(&self) -> &[SignatureScheme] {
         &self.schemes
+    }
+    fn rsa_modulus_bits(&self) -> Option<usize> {
+        Some(self.key.public_key().modulus_bits())
     }
     fn sign(&mut self, scheme: SignatureScheme, content: &[u8]) -> Result<Vec<u8>> {
         self.sign_with(scheme, content)

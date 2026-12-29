@@ -47,7 +47,7 @@ const ALL_GROUPS: [u16; 3] = [0x001d, 0x0017, 0x0018];
 
 fn rsa_key() -> &'static TestKey {
     static KEY: OnceLock<TestKey> = OnceLock::new();
-    KEY.get_or_init(|| gen_key(0x5eed_0013, 1024, 65537))
+    KEY.get_or_init(|| gen_key(0x5eed_0013, 2048, 65537))
 }
 
 /// Signs with the crate's `ecdsa` (deterministic) or `rsa` (PSS, salt chosen by the test) primitives and records what

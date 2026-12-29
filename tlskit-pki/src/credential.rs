@@ -201,7 +201,20 @@ impl core::fmt::Debug for AnySigner {
     }
 }
 
+impl AnySigner {
+    fn modulus_bits(&self) -> Option<usize> {
+        match &self.0 {
+            Inner::Rsa { pss, .. } | Inner::RsaPss(pss) => Signer13::rsa_modulus_bits(pss),
+            _ => None,
+        }
+    }
+}
+
 impl Signer13 for AnySigner {
+    fn rsa_modulus_bits(&self) -> Option<usize> {
+        self.modulus_bits()
+    }
+
     fn scheme(&self) -> SignatureScheme {
         match &self.0 {
             Inner::Rsa { pss, .. } | Inner::RsaPss(pss) => Signer13::scheme(pss),
@@ -222,6 +235,10 @@ impl Signer13 for AnySigner {
 }
 
 impl Signer12 for AnySigner {
+    fn rsa_modulus_bits(&self) -> Option<usize> {
+        self.modulus_bits()
+    }
+
     fn kind(&self) -> SignerKind {
         match &self.0 {
             Inner::Rsa { .. } | Inner::RsaPss(_) => SignerKind::Rsa,
@@ -345,6 +362,24 @@ impl Credential {
         &self.key
     }
 
+    /// Whether the key may authenticate a server: an RSA key needs a modulus of
+    /// [`tlskit::signer::MIN_SERVER_RSA_BITS`] (RFC 9325 section 4.5). The constructors do not ask, since a client
+    /// may hold the same kind of chain and key.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for a smaller RSA key.
+    pub fn check_server_key(&self) -> Result<()> {
+        match &*self.key {
+            PrivateKey::Rsa(key) | PrivateKey::RsaPss { key, .. }
+                if key.public_key().modulus_bits() < tlskit::signer::MIN_SERVER_RSA_BITS =>
+            {
+                Err(Error::Invalid("server RSA key below 2048 bits"))
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// The parameter set of an ML-DSA key, which serves TLS 1.3 only; `None` for every other kind.
     #[must_use]
     pub fn mldsa_set(&self) -> Option<ParameterSet> {
@@ -376,11 +411,12 @@ impl Credential {
     /// # Errors
     ///
     /// [`Error::Server`] when the core refuses to build the server (a failed random source), then as
-    /// [`Credential::signer`].
+    /// [`Credential::check_server_key`] and [`Credential::signer`].
     pub fn server(
         &self,
         mut rng: impl FnMut() -> Box<dyn Random + Send>,
     ) -> Result<tls::Server<AnySigner>> {
+        self.check_server_key()?;
         let config = tls13_server::ServerConfig {
             certificate_chain: self.chain.clone(),
             ..tls13_server::ServerConfig::default()

@@ -1930,3 +1930,16 @@ fn probe_json_has_the_address_members_and_counts_what_it_calls_accepted() {
     );
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// Both server commands refuse an RSA key below 2048 bits before they open a socket (RFC 9325 section 4.5).
+#[test]
+fn listen_refuses_a_1024_bit_rsa_key() {
+    let (cert, key) = (data("rsa1024.crt.pem"), data("rsa1024.pk8.pem"));
+    for command in [&["listen"][..], &["dtls", "listen"][..]] {
+        let mut args = command.to_vec();
+        args.extend(["0", "--cert", &cert, "--key", &key]);
+        let got = run(&args, None);
+        assert_eq!(got.code, 2, "{command:?}: {}", got.stderr);
+        assert!(got.stderr.contains("below 2048 bits"), "{}", got.stderr);
+    }
+}

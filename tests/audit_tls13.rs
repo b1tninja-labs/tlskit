@@ -368,7 +368,7 @@ impl tlskit::tls12::Random for Counter {
 }
 
 fn rsa_key() -> tlskit::rsa::RsaPrivateKey {
-    let t = common::gen_key(0x5eed_0013, 1024, 65537);
+    let t = common::gen_key(0x5eed_0013, 2048, 65537);
     tlskit::rsa::RsaPrivateKey::from_be_bytes(&t.n, &t.e, &t.d).unwrap()
 }
 
@@ -1005,7 +1005,7 @@ fn the_tls13_signer_uses_the_first_configured_scheme() {
     // The signature is made with that scheme: it verifies as SHA-384 PSS under the key.
     let content = b"content";
     let sig = Signer::sign(&mut s, content).unwrap();
-    let t = common::gen_key(0x5eed_0013, 1024, 65537);
+    let t = common::gen_key(0x5eed_0013, 2048, 65537);
     let public = tlskit::sigverify::PublicKeyMaterial::Rsa {
         modulus: &t.n,
         exponent: &t.e,

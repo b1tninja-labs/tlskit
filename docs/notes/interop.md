@@ -457,3 +457,14 @@ What was run, as a check of failing closed against an implementation without the
 |---|---|
 | `tlskit connect --external-psk-file` against `s_server -cert ... -psk` | tlskit aborts with `handshake_failure` (no extension in the ServerHello); nothing is exchanged |
 | `s_client -psk` against `tlskit listen --external-psk-file` | tlskit refuses the ClientHello with `handshake_failure` (no extension) |
+
+## The repeatable part (`ROADMAP.md` D39)
+
+`tlskit-cli/tests/interop.rs` runs the system's `openssl` against `tlskit connect` and `tlskit listen` on loopback: TLS 1.2
+and 1.3, both roles, a P-256 and an RSA-2048 certificate. It is off unless `TLSKIT_INTEROP` is set; `TLSKIT_OPENSSL` names
+another program than `openssl`. No workflow sets it. The rest of the harness above (DTLS, lossy transport, SChannel,
+Python) is not in the repository.
+
+    TLSKIT_INTEROP=1 cargo test -p tlskit-cli --test interop -- --nocapture
+
+Recorded run: 2 tests passed against OpenSSL 3.5.6 on Windows.

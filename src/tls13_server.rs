@@ -119,6 +119,13 @@ pub trait Signer {
     /// `signature_algorithms` (otherwise the handshake fails with `handshake_failure`).
     fn scheme(&self) -> SignatureScheme;
 
+    /// The modulus length in bits of an RSA key, `None` (the default) for any other key. A server refuses a signer
+    /// below [`crate::signer::MIN_SERVER_RSA_BITS`] when it is built; a signer of an RSA key that keeps the default
+    /// is not checked (the crate parses no certificate), so implement it.
+    fn rsa_modulus_bits(&self) -> Option<usize> {
+        None
+    }
+
     /// Signs `content`, the octets of RFC 9846 section 4.5.2 (64 spaces, the context string, a zero octet and the
     /// transcript hash), and returns the `signature` field as it goes on the wire: a DER `ECDSA-Sig-Value` for the
     /// ECDSA schemes, the RSASSA-PSS signature (salt as long as the digest) for the PSS schemes.
@@ -2246,6 +2253,7 @@ impl<S: Signer> ServerHandshake<S> {
         if !valid_in_certificate_verify(c.signer.scheme().0) {
             return Err(Error::Unsupported("signature scheme in CertificateVerify"));
         }
+        crate::signer::check_server_rsa(c.signer.rsa_modulus_bits())?;
         if c.server_names.iter().any(String::is_empty) {
             return Err(Error::Invalid("empty server name"));
         }

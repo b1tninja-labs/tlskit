@@ -12,14 +12,15 @@ and `[dev-dependencies]` stay empty.
 
 ## Owner approval
 
-Installing a third-party tool in CI is a decision the owner takes per tool. Nothing here is approved yet.
+Installing a third-party tool in CI is a decision the owner takes per tool. Miri is approved (`ROADMAP.md` D40), as a report:
+its workflow is scheduled only and is never a required check, though a diagnostic still fails its own run. The others are open.
 
 | Tool | Where | Pinned version | Approved |
 |---|---|---|---|
 | `cargo-mutants` | `assurance-mutation.yml` | 27.1.0 (latest stable on crates.io on 2026-12-04) | open |
 | `cargo-llvm-cov` | `assurance-coverage.yml` | 0.9.3 (latest stable on crates.io on 2026-12-04, published the day before; the owner may prefer to wait for an older release) | open |
 | `llvm-tools-preview` | `assurance-coverage.yml` | rustup component of the stable toolchain | open |
-| Miri and the nightly toolchain | `assurance-miri.yml` | `nightly` channel, not pinned to a date | open |
+| Miri and the nightly toolchain | `assurance-miri.yml` | `nightly` channel, not pinned to a date | approved, report-only |
 
 The GitHub actions used (`actions/checkout@v4`, `dtolnay/rust-toolchain`) are the ones
 `ci.yml` already uses. Every scheduled workflow (these four and `wycheproof-drift.yml`) has `permissions: contents: read`, uses no
@@ -27,6 +28,9 @@ secret, uploads nothing (no `upload-artifact`) and sends nothing anywhere: resul
 summary. The drift job only reads the public Wycheproof repository with `git clone`. The workflows are pinned by tag as `ci.yml` is, not by commit SHA; pinning by SHA
 is a decision for `ci.yml` and these files together. The nightly channel moves, so a Miri failure after a nightly bump
 may be the toolchain, not the crate: rerun with an earlier nightly before concluding anything.
+
+`platforms.yml` (weekly, Saturday) runs `cargo test --workspace` on Windows and macOS with the same sibling checkouts
+as `ci.yml`, which runs on Linux only (`ROADMAP.md` D40). It needs no tool beyond the stable toolchain.
 
 `nightly.yml` is the one scheduled workflow that needs no tool beyond the stable toolchain: every night it runs the full key-usage-limit walks of `tests/audit_record.rs` (`TLSKIT_AUDIT_SLOW`) and the soak test of `tests/audit_tls13.rs` (`TLSKIT_SOAK`) from sequence number zero, in release mode. The default `cargo test` runs the same assertions from a sequence number a few records short of the limit, through the hidden `fast_forward_sequence` hooks of the record senders.
 

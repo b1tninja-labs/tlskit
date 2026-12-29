@@ -523,7 +523,7 @@ impl Session {
         (v8(&public), z)
     }
     fn rsa_cke(&self, pms: &[u8]) -> Vec<u8> {
-        let ps: Vec<u8> = (0..128 - pms.len() - 3)
+        let ps: Vec<u8> = (0..256 - pms.len() - 3)
             .map(|i| (i % 250 + 1) as u8)
             .collect();
         v16(&rsa_public().encrypt_pkcs1_v15(pms, &ps).unwrap())
@@ -1384,19 +1384,19 @@ fn rsa_key_transport_is_opt_in_and_never_alerts() {
         ),
         (
             "ciphertext all zero",
-            Box::new(move |s| (v16(&[0; 128]), good(s))),
+            Box::new(move |s| (v16(&[0; 256]), good(s))),
         ),
         (
             "ciphertext all ff",
-            Box::new(move |s| (v16(&[0xff; 128]), good(s))),
+            Box::new(move |s| (v16(&[0xff; 256]), good(s))),
         ),
         (
             "ciphertext too short",
-            Box::new(move |s| (v16(&[5; 127]), good(s))),
+            Box::new(move |s| (v16(&[5; 255]), good(s))),
         ),
         (
             "ciphertext too long",
-            Box::new(move |s| (v16(&[5; 129]), good(s))),
+            Box::new(move |s| (v16(&[5; 257]), good(s))),
         ),
         (
             "ciphertext 1 octet",

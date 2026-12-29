@@ -393,6 +393,7 @@ impl<S: Signer> Server<S> {
         {
             return Err(Error::Invalid("DTLS 1.3 server configuration"));
         }
+        crate::signer::check_server_rsa(signer.rsa_modulus_bits())?;
         srtp::check_policy(config.use_srtp.as_ref())?;
         let link = Link::new(LinkConfig {
             pmtu: config.pmtu,
