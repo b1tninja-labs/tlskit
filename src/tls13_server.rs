@@ -869,6 +869,7 @@ const fn alert(a: Alert) -> Error {
 fn alert_of(e: Error) -> Alert {
     match e {
         Error::Alert(a) => a,
+        crate::tls::RANDOM_FAILED => Alert::InternalError,
         Error::Truncated | Error::Invalid(_) | Error::TooLong(_) => Alert::DecodeError,
         Error::Unsupported(_) => Alert::HandshakeFailure,
     }

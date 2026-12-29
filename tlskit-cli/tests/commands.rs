@@ -521,7 +521,7 @@ mod capture {
             vec![vec![0x30, 0x03, 2, 1, 0]],
             Box::new(signer),
         )]);
-        let mut s = Server12::new(cfg, Box::new(random::fail_closed().0)).unwrap();
+        let mut s = Server12::new(cfg, random::boxed()).unwrap();
         s.handle_input(&hello).unwrap();
         s.take_output()
     }

@@ -161,11 +161,10 @@ engine is built and fed those octets; a client offering nothing the listener ser
 127.0.0.1 (`--bind ::1` works; the client target is then `[::1]:PORT`). `--alpn` holds for both TLS versions. Every flag the spec lists (`--alpn`, `--reply`, `--min-version`, `--max-version`, `--suites`, `--groups`, `--no-resume`, `--once`, `--bind`, `--timeout`) reaches the engines and has a test (`commands::listen_command`, `commands::listen_flags_limit_what_is_negotiated`); `--keylog` and `--session-file` are `connect` flags (a server-side key log would need the TLS 1.2 test peer to expose its main secret, which it does not). `dtls listen` serves one association (the sender of the
 first datagram), echoes or answers `--reply`, and exits.
 
-The TLS 1.2 and DTLS 1.2 engines and the ticket sealing take a random source that cannot report a failure: it hands out
-zeros and raises a flag. Both commands put each engine behind `secrets::Guarded`, so a connection during which the source
-failed sends nothing more and is dropped. This is a stopgap; a fallible source in the library is the full fix. The ticket
-key of a run is held once (`secrets::TicketSecret`, wiped); each connection makes its own `TicketKey` from it, because
-the engines take one by value.
+A random source that fails ends the connection inside the engine (`ROADMAP.md` D30): every draw is fallible, so the
+commands pass `tlskit_io::random::boxed()` and watch nothing. The ticket key of a run is held once
+(`secrets::TicketSecret`, wiped); each connection makes its own `TicketKey` from it, because the engines take one by
+value.
 
 `dtls connect` has no connection to try, so it tries a handshake with each resolved address in turn, each with an equal
 share of what is left of `--timeout`, and goes on only when an address gave no answer. `probe` and the TCP commands try

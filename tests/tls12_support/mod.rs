@@ -62,9 +62,10 @@ pub fn chain() -> Vec<Vec<u8>> {
 pub struct TestRandom(pub Rng);
 
 impl tlskit::tls12::Random for TestRandom {
-    fn fill(&mut self, out: &mut [u8]) {
+    fn fill(&mut self, out: &mut [u8]) -> core::result::Result<(), tlskit::tls::RandomError> {
         let b = self.0.bytes(out.len());
         out.copy_from_slice(&b);
+        Ok(())
     }
 }
 

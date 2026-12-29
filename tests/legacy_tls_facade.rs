@@ -379,11 +379,12 @@ fn the_floor_is_enforced_by_the_facade() {
 fn a_downgrade_sentinel_from_a_server_that_chose_tls11_is_refused_by_the_combined_client() {
     struct Tail(Rng);
     impl tlskit::tls12::Random for Tail {
-        fn fill(&mut self, out: &mut [u8]) {
+        fn fill(&mut self, out: &mut [u8]) -> core::result::Result<(), tlskit::tls::RandomError> {
             out.copy_from_slice(&self.0.bytes(out.len()));
             if out.len() == 32 {
                 out[24..].copy_from_slice(b"DOWNGRD\x00");
             }
+            Ok(())
         }
     }
     let b = builder(ProtocolVersion::Tls13).with_legacy_tls(ProtocolVersion::Tls10);

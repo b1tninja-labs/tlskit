@@ -1075,7 +1075,7 @@ impl ServerHandshake {
         self.secure_renegotiation =
             h.renegotiation_info || h.suites.contains(&SCSV_EMPTY_RENEGOTIATION_INFO);
         let mut random = [0u8; 32];
-        self.rng.fill(&mut random);
+        self.draw_into(&mut random)?;
         if self.policy.tls13 {
             random[24..].copy_from_slice(&DOWNGRADE_TLS12);
         }
@@ -1122,7 +1122,10 @@ impl ServerHandshake {
                 return fail(Alert::InternalError, "no resumption state");
             };
             // The same main secret, so the same creation time: the age limit bounds the session, not the ticket.
-            let body = dec(r.renew(&mut *self.rng, found))?;
+            let body = r.renew(&mut *self.rng, found).map_err(|error| Fail {
+                alert: Alert::InternalError,
+                error,
+            })?;
             out.push(self.record_msg(NEW_SESSION_TICKET, &body)?);
         }
         let prf = params.prf;
@@ -1644,10 +1647,18 @@ impl ServerHandshake {
         fail(Alert::HandshakeFailure, "no acceptable cipher suite")
     }
 
+    /// Fills `out` from the caller's source; a failure is `internal_error`, and `out` is left zero.
+    fn draw_into(&mut self, out: &mut [u8]) -> Step<()> {
+        crate::tls::fill(&mut *self.rng, out).map_err(|error| Fail {
+            alert: Alert::InternalError,
+            error,
+        })
+    }
+
     fn draw_p256(&mut self) -> Step<p256::SecretKey> {
         for _ in 0..8 {
             let mut buf = [0u8; p256::SCALAR_LEN];
-            self.rng.fill(&mut buf);
+            self.draw_into(&mut buf)?;
             let k = p256::SecretKey::from_random_octets(&buf);
             ct::zeroize(&mut buf);
             if let Ok(k) = k {
@@ -1663,7 +1674,7 @@ impl ServerHandshake {
     fn draw_p521(&mut self) -> Step<p521::SecretKey> {
         for _ in 0..8 {
             let mut buf = [0u8; p521::SCALAR_LEN];
-            self.rng.fill(&mut buf);
+            self.draw_into(&mut buf)?;
             let k = p521::SecretKey::from_random_octets(&buf);
             ct::zeroize(&mut buf);
             if let Ok(k) = k {
@@ -1679,7 +1690,7 @@ impl ServerHandshake {
     fn draw_p384(&mut self) -> Step<p384::SecretKey> {
         for _ in 0..8 {
             let mut buf = [0u8; p384::SCALAR_LEN];
-            self.rng.fill(&mut buf);
+            self.draw_into(&mut buf)?;
             let k = p384::SecretKey::from_random_octets(&buf);
             ct::zeroize(&mut buf);
             if let Ok(k) = k {
@@ -1778,7 +1789,7 @@ impl ServerHandshake {
         let mut session_id = Vec::new();
         if cached && !issue_ticket {
             session_id = vec![0u8; 32];
-            self.rng.fill(&mut session_id);
+            self.draw_into(&mut session_id)?;
         }
         self.issue_ticket = issue_ticket;
         self.new_session_id.clone_from(&session_id);
@@ -1812,7 +1823,7 @@ impl ServerHandshake {
         }
 
         let mut random = [0u8; 32];
-        self.rng.fill(&mut random);
+        self.draw_into(&mut random)?;
         if self.policy.tls13 {
             random[24..].copy_from_slice(&DOWNGRADE_TLS12);
         }
@@ -1983,7 +1994,7 @@ impl ServerHandshake {
         let (eph, public): (Ephemeral, Vec<u8>) = match group {
             NamedGroup::X25519 => {
                 let mut buf = [0u8; 32];
-                self.rng.fill(&mut buf);
+                self.draw_into(&mut buf)?;
                 let sk = x25519::SecretKey::from_random_octets(buf);
                 ct::zeroize(&mut buf);
                 let public = sk.public_key().to_vec();
@@ -1991,7 +2002,7 @@ impl ServerHandshake {
             }
             NamedGroup::X448 => {
                 let mut buf = [0u8; 56];
-                self.rng.fill(&mut buf);
+                self.draw_into(&mut buf)?;
                 let sk = x448::SecretKey::from_random_octets(buf);
                 ct::zeroize(&mut buf);
                 let public = sk.public_key().to_vec();
@@ -2053,7 +2064,7 @@ impl ServerHandshake {
             // makes the master secret differ. Nothing here depends on the decrypted octets.
             let mut fallback = Secret(vec![0u8; 48]);
             fallback.0[..2].copy_from_slice(&self.client_version.to_be_bytes());
-            self.rng.fill(&mut fallback.0[2..]);
+            self.draw_into(&mut fallback.0[2..])?;
             let Some(key) = self.credentials[choice.credential]
                 .rsa_decryption_key
                 .as_ref()
@@ -2475,6 +2486,7 @@ impl Server {
                 .unwrap_or(match e {
                     Error::Alert(a) => a,
                     Error::TooLong(_) => Alert::RecordOverflow,
+                    crate::tls::RANDOM_FAILED => Alert::InternalError,
                     _ => Alert::DecodeError,
                 });
             self.hs.fail_with(alert);

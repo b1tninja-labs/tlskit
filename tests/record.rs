@@ -66,7 +66,10 @@ impl Lcg {
 
 fn entropy(seed: u64) -> Box<dyn Entropy + Send> {
     let mut g = Lcg(seed);
-    Box::new(move |out: &mut [u8]| g.fill(out))
+    Box::new(move |out: &mut [u8]| {
+        g.fill(out);
+        Ok(())
+    })
 }
 
 fn cbc_prot(aes_key_len: usize, mac: MacAlg) -> Tls12Protection {

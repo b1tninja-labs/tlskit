@@ -214,7 +214,7 @@ There is no entropy source in the crate and no clock; the caller supplies both.
   |---|---|
   | `tls13::Client` | `ClientInputs::from_random(&mut rng, &groups, compatibility_mode)?` draws the client random, the 32-octet session id when `compatibility_mode` is set and one secret per key-share group (a scalar the curve refuses is drawn again); it returns the error. Never reuse a `ClientInputs`. |
   | `tls13_server::Server` | `ServerInputs::from_random(&mut rng, &config.groups)?`, the same for the server random and the group secrets. |
-  | `tls12::Client`, `tls12_server::Server`, `dtls::Client`, `dtls_server::Server` | These take a `Box<dyn tls12::Random>` whose `fill` cannot fail. Wrap yours with `tls::FailClosedRandom::new(Box::new(rng))`, which returns the adapter and a `RandomFailure` handle. After a failed draw the adapter hands out zeroes and never asks the source again. **Check `failure.has_failed()` after every call into the engine** (construction, each input, send or timer call) and, once true, drop the engine and everything it queued. `tls::Client` does this for you. |
+  | `tls12::Client`, `tls12_server::Server`, `dtls::Client`, `dtls_server::Server` | These take a `Box<dyn tls12::Random>`, the same trait as `tls::Random`, and draw as the handshake goes. A failed draw ends the connection: the call returns an error, a fatal `internal_error` is queued where it can be protected, and nothing made from the draw is sent. The TLS 1.0/1.1 and DTLS 1.3 engines and the ticket issuers do the same. |
 
   The signers of `tlskit::signer` take a `Box<dyn tls::Random>` too (the RSASSA-PSS salt); a failing source is an
   error and no signature.
@@ -334,17 +334,18 @@ it needs (the signature check belongs in that call). Not available for TLS 1.2 R
 use tlskit::auth::{Authenticator, ServerAuth, Verdict};
 use tlskit::signer::EcdsaSigner;
 use tlskit::sigverify::{self, ProtocolVersion, PublicKeyMaterial};
-use tlskit::tls12::{Client, Config, Event, Random};
+use tlskit::tls12::{Client, Config, Event, Random, RandomError};
 use tlskit::tls12_server::{Credential, Server, ServerConfig};
 use tlskit::{Alert, Error, p256};
 
 struct DemoRandom(u8);
 impl Random for DemoRandom {
-    fn fill(&mut self, out: &mut [u8]) {
+    fn fill(&mut self, out: &mut [u8]) -> Result<(), RandomError> {
         for b in out {
             self.0 = self.0.wrapping_mul(37).wrapping_add(11);
             *b = self.0;
         }
+        Ok(())
     }
 }
 
@@ -548,15 +549,16 @@ the crate: pass `now_ms`, a monotonic count of milliseconds, to `new` and to eve
 use tlskit::Alert;
 use tlskit::auth::{Authenticator, ServerAuth, Verdict};
 use tlskit::dtls::{Client, Config};
-use tlskit::tls12::Random;
+use tlskit::tls12::{Random, RandomError};
 
 struct DemoRandom(u8);
 impl Random for DemoRandom {
-    fn fill(&mut self, out: &mut [u8]) {
+    fn fill(&mut self, out: &mut [u8]) -> Result<(), RandomError> {
         for b in out {
             self.0 = self.0.wrapping_mul(37).wrapping_add(11);
             *b = self.0;
         }
+        Ok(())
     }
 }
 

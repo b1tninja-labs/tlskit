@@ -55,7 +55,7 @@ impl Signer for Sig {
 struct Counter(u64);
 
 impl tlskit::tls12::Random for Counter {
-    fn fill(&mut self, out: &mut [u8]) {
+    fn fill(&mut self, out: &mut [u8]) -> core::result::Result<(), tlskit::tls::RandomError> {
         for b in out {
             self.0 = self
                 .0
@@ -63,6 +63,7 @@ impl tlskit::tls12::Random for Counter {
                 .wrapping_add(1442695040888963407);
             *b = (self.0 >> 33) as u8;
         }
+        Ok(())
     }
 }
 

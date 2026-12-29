@@ -1151,6 +1151,7 @@ impl<A: Authenticator> Client<A> {
         let alert = self.engine.take_alert().unwrap_or(match e {
             Error::Alert(a) => a,
             Error::TooLong(_) => Alert::RecordOverflow,
+            crate::tls::RANDOM_FAILED => Alert::InternalError,
             Error::Unsupported(_) => Alert::HandshakeFailure,
             _ => Alert::DecodeError,
         });

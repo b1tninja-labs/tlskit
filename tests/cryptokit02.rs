@@ -177,8 +177,9 @@ impl tls::Random for Facade {
 struct Plain(Rng);
 
 impl tls12::Random for Plain {
-    fn fill(&mut self, out: &mut [u8]) {
+    fn fill(&mut self, out: &mut [u8]) -> core::result::Result<(), tlskit::tls::RandomError> {
         out.copy_from_slice(&self.0.bytes(out.len()));
+        Ok(())
     }
 }
 

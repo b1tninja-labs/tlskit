@@ -98,6 +98,11 @@ impl core::fmt::Debug for Credential {
     }
 }
 
+/// Fills `out` from the caller's source; a failure is `internal_error`, and `out` is left zero.
+fn draw_into(rng: &mut dyn Random, out: &mut [u8]) -> Step<()> {
+    crate::tls::fill(rng, out).map_err(|_| Fail(Alert::InternalError, "random source failed"))
+}
+
 /// What the server offers.
 pub struct ServerConfig {
     /// The credential.
@@ -564,7 +569,8 @@ impl Server {
         if data.is_empty() {
             return Ok(());
         }
-        self.write_record(ContentType::ApplicationData, data)
+        let r = self.write_record(ContentType::ApplicationData, data);
+        self.end_if_random_failed(r)
     }
 
     /// Queues a `close_notify` and forgets the keys.
@@ -578,7 +584,8 @@ impl Server {
         }
         self.state = State::Closed;
         self.master = Secret(Vec::new());
-        self.write_record(ContentType::Alert, &alert_body(false, Alert::CloseNotify))
+        let r = self.write_record(ContentType::Alert, &alert_body(false, Alert::CloseNotify));
+        self.end_if_random_failed(r)
     }
 
     fn write_record(&mut self, ct: ContentType, data: &[u8]) -> Result<()> {
@@ -590,11 +597,23 @@ impl Server {
         )
     }
 
+    /// A write the caller asked for found the random source failed (the CBC explicit IV): the connection is over.
+    fn end_if_random_failed(&mut self, r: Result<()>) -> Result<()> {
+        match r {
+            Err(e) if e == crate::tls::RANDOM_FAILED => Err({
+                self.pending_alert = Some(Alert::InternalError);
+                self.fail_connection(e)
+            }),
+            r => r,
+        }
+    }
+
     fn fail_connection(&mut self, e: Error) -> Error {
         if !self.dead {
             let alert = self.pending_alert.take().unwrap_or(match e {
                 Error::Alert(a) => a,
                 Error::TooLong(_) => Alert::RecordOverflow,
+                crate::tls::RANDOM_FAILED => Alert::InternalError,
                 _ => Alert::DecodeError,
             });
             self.state = State::Failed;
@@ -720,10 +739,10 @@ impl Server {
             // would be answered with an alert.
             (State::Established, handshake_type::CLIENT_HELLO) if !self.renegotiation_refused => {
                 self.renegotiation_refused = true;
-                let _ = self.write_record(
+                self.queue(
                     ContentType::Alert,
                     &alert_body(false, Alert::NoRenegotiation),
-                );
+                )?;
                 Ok(())
             }
             _ => fail(Alert::UnexpectedMessage, "handshake message out of order"),
@@ -785,7 +804,7 @@ impl Server {
         };
         self.client_version = h.version;
         self.client_random = h.random;
-        self.rng.fill(&mut self.server_random);
+        draw_into(&mut *self.rng, &mut self.server_random)?;
         self.version = Some(version);
         self.suite = Some((suite, kx, key_len));
         self.ems = resumed
@@ -797,7 +816,7 @@ impl Server {
             s.id.clone()
         } else {
             let mut sid = [0u8; 32];
-            self.rng.fill(&mut sid);
+            draw_into(&mut *self.rng, &mut sid)?;
             sid.to_vec()
         };
         self.tx
@@ -1014,8 +1033,14 @@ impl Server {
     }
 
     fn queue(&mut self, ct: ContentType, data: &[u8]) -> Step<()> {
-        self.write_record(ct, data)
-            .map_err(|_| Fail(Alert::InternalError, "record"))
+        self.write_record(ct, data).map_err(|e| {
+            let why = if e == crate::tls::RANDOM_FAILED {
+                "random source failed"
+            } else {
+                "record"
+            };
+            Fail(Alert::InternalError, why)
+        })
     }
 
     fn server_key_exchange(&mut self, h: &Hello) -> Step<Vec<u8>> {
@@ -1025,7 +1050,7 @@ impl Server {
                 let mut sk = None;
                 for _ in 0..8 {
                     let mut b = [0u8; p384::SCALAR_LEN];
-                    self.rng.fill(&mut b);
+                    draw_into(&mut *self.rng, &mut b)?;
                     if let Ok(k) = p384::SecretKey::from_random_octets(&b) {
                         sk = Some(k);
                         break;
@@ -1041,7 +1066,7 @@ impl Server {
                 let mut sk = None;
                 for _ in 0..8 {
                     let mut b = [0u8; p256::SCALAR_LEN];
-                    self.rng.fill(&mut b);
+                    draw_into(&mut *self.rng, &mut b)?;
                     if let Ok(k) = p256::SecretKey::from_random_octets(&b) {
                         sk = Some(k);
                         break;
@@ -1092,7 +1117,7 @@ impl Server {
                 let digest = Sha1::digest(content);
                 for _ in 0..8 {
                     let mut nonce = [0u8; p256::SCALAR_LEN];
-                    self.rng.fill(&mut nonce);
+                    draw_into(&mut *self.rng, &mut nonce)?;
                     if let Ok(raw) = ecdsa::p256::sign_with_nonce(k, digest.as_bytes(), &nonce) {
                         return ecdsa::p256::encode_der(&raw)
                             .map_err(|_| Fail(Alert::InternalError, "signing"));
@@ -1120,7 +1145,7 @@ impl Server {
             // differ. Nothing here depends on the decrypted octets.
             let mut fallback = Secret(vec![0u8; 48]);
             fallback.0[..2].copy_from_slice(&self.client_version.to_be_bytes());
-            self.rng.fill(&mut fallback.0[2..]);
+            draw_into(&mut *self.rng, &mut fallback.0[2..])?;
             let mut p = Secret(key.decrypt_pkcs1_v15_fixed(ct_bytes.peek_rest(), &fallback.0));
             p.0[..2].copy_from_slice(&self.client_version.to_be_bytes());
             p

@@ -414,11 +414,12 @@ fn stream(from: usize, n: usize) -> Vec<u8> {
 }
 struct Rng(usize);
 impl Random for Rng {
-    fn fill(&mut self, out: &mut [u8]) {
+    fn fill(&mut self, out: &mut [u8]) -> core::result::Result<(), tlskit::tls::RandomError> {
         for b in out.iter_mut() {
             *b = pat(self.0);
             self.0 += 1;
         }
+        Ok(())
     }
 }
 

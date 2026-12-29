@@ -78,8 +78,9 @@ const SUITE: u16 = 0xc02b;
 
 struct Draws(Rng);
 impl Random for Draws {
-    fn fill(&mut self, out: &mut [u8]) {
+    fn fill(&mut self, out: &mut [u8]) -> core::result::Result<(), tlskit::tls::RandomError> {
         out.copy_from_slice(&self.0.bytes(out.len()));
+        Ok(())
     }
 }
 
@@ -689,7 +690,10 @@ fn fragment_length_record_layer() {
     };
     for (len, fits) in [(512usize, true), (513, false)] {
         let mut tx = Tls12Sender::new();
-        tx.set_entropy(Box::new(|out: &mut [u8]| out.fill(3)));
+        tx.set_entropy(Box::new(|out: &mut [u8]| {
+            out.fill(3);
+            Ok(())
+        }));
         tx.install(&keys.client).unwrap();
         let mut wire = Vec::new();
         tx.write(ContentType::ApplicationData, &vec![1; len], &mut wire)
@@ -838,11 +842,12 @@ fn tls12_status_request_ocsp_stapling() {
     use tlskit::tls12::Event;
     struct Counter(u8);
     impl Random for Counter {
-        fn fill(&mut self, out: &mut [u8]) {
+        fn fill(&mut self, out: &mut [u8]) -> core::result::Result<(), tlskit::tls::RandomError> {
             for b in out {
                 self.0 = self.0.wrapping_add(13);
                 *b = self.0;
             }
+            Ok(())
         }
     }
     struct Judge {

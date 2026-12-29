@@ -29,7 +29,6 @@ use crate::json::Json;
 use crate::names;
 use crate::out::{Out, exit};
 use crate::reach::{Reach, address_json, reach_flags};
-use crate::secrets::Guarded;
 use crate::show::{self, Field, ShowOpts, Stdout};
 use crate::trust::{CliAuth, Signature, Trust};
 
@@ -225,18 +224,11 @@ fn payload(args: &Args) -> Result<Vec<u8>, Failure> {
 /// What both DTLS client engines say about the connection they made.
 trait Negotiated: DatagramEngine {
     fn suite(&self) -> Option<u16>;
-    /// The DTLS 1.2 engine draws from a source that cannot report an error (the DTLS 1.3 one takes it itself).
-    fn random_failed(&self) -> bool {
-        false
-    }
 }
 
-impl<A: Authenticator> Negotiated for Guarded<dtls::Client<A>> {
+impl<A: Authenticator> Negotiated for dtls::Client<A> {
     fn suite(&self) -> Option<u16> {
-        self.inner().cipher_suite().map(|s| s.0)
-    }
-    fn random_failed(&self) -> bool {
-        Guarded::random_failed(self)
+        self.cipher_suite().map(|s| s.0)
     }
 }
 
@@ -365,10 +357,7 @@ fn connect_inner(
                 pmtu,
                 ..DtlsConfig::default()
             };
-            let (rng, failure) = random::fail_closed();
-            let client = dtls::Client::new(cfg, Box::new(rng), auth, now)?;
-            // The source hands out zeros once it has failed: nothing computed after that may be sent.
-            Ok(Guarded::new(client, failure))
+            dtls::Client::new(cfg, random::boxed(), auth, now)
         })
     }
 }
@@ -468,9 +457,6 @@ fn session<E: Negotiated>(
     let Some((mut d, rec, elapsed)) = found else {
         return Err(unanswered);
     };
-    if d.engine().random_failed() {
-        return Err(Failure::io("the operating-system random source failed"));
-    }
     let hs_ms = elapsed.as_secs_f64() * 1000.0;
     let rec_b = rec.borrow().clone();
     let suite = d.engine().suite();
@@ -696,11 +682,8 @@ fn listen_inner(args: &Args, out: &Out) -> Result<(), (i32, String)> {
     let mut cfg = DtlsServerConfig::new(tls, peer.to_string().into_bytes(), secret);
     cfg.pmtu = pmtu;
     let clock = MonotonicClock::new();
-    // The engine's random source cannot fail: it is watched, and the association is dropped if it does.
-    let (rng, failure) = random::fail_closed();
-    let engine =
-        DtlsServer::new(cfg, Box::new(rng)).map_err(|e| (exit::FAILURE, format!("{e:?}")))?;
-    let mut engine = Guarded::new(engine, failure);
+    let mut engine =
+        DtlsServer::new(cfg, random::boxed()).map_err(|e| (exit::FAILURE, format!("{e:?}")))?;
     let first = DatagramEngine::handle_datagram(&mut engine, clock.now_ms(), &buf[..n]);
     let mut d = UdpDriver::new(engine, socket, clock).map_err(|e| (exit::IO, e.to_string()))?;
     if let Err(e) = first {

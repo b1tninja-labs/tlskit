@@ -142,8 +142,11 @@ A bullet that names 0.1.1 as well says so. MD5 and SHA-1 also leave the TLS 1.2 
   access for group or others is narrowed to 0600 before anything is appended.
 * `tlskit listen` and `tlskit dtls listen` ignored a failure of the operating-system random source, after which the
   engines work from zero octets (a ticket nonce, an ephemeral key, a CBC IV). A connection during which the source
-  failed now sends nothing more and is dropped. The library's `tls12::Random` trait is unchanged: a caller of the
-  engines must still watch `RandomFailure`.
+  failed is answered with `internal_error` at most and is dropped.
+* In the library a failed random source did not reach the TLS 1.2, TLS 1.0/1.1 and DTLS 1.2 engines or the ticket
+  issuers except as zero octets and a flag the caller had to watch (`tls::FailClosedRandom`), and a caller that did not
+  watch it sent a zero random, ephemeral key, CBC IV or ticket nonce. Every draw now returns its failure and the engine
+  ends (see Breaking changes).
 * The CLI wipes the secrets of a stored session when it drops them, and the listener holds its ticket key in one place
   that is wiped.
 
@@ -176,6 +179,21 @@ The DTLS 1.3 server engines and the association table (found by the audit of 202
   authenticated client after the association failed, and no longer does.
 
 ### Breaking changes
+
+Randomness is fallible everywhere (`ROADMAP.md` D30):
+
+| Was (0.2.0) | Is | What a caller does |
+|---|---|---|
+| `tls12::Random` (also `tls10::Random`), its own trait, `fn fill(&mut self, out)` | a re-export of `tls::Random`: `fn fill(&mut self, out) -> Result<(), RandomError>` | return the failure; a type that implemented both traits keeps one impl |
+| `record::Entropy::fill(&mut self, out)`, implemented for `FnMut(&mut [u8])` | returns `Result<(), RandomError>`; implemented for `FnMut(&mut [u8]) -> Result<(), RandomError>` | end a closure with `Ok(())` |
+| `tls::FailClosedRandom`, `tls::RandomFailure` | removed | pass the source to the engine; stop polling |
+| `tlskit_io::random::fail_closed()` | removed | `tlskit_io::random::boxed()` |
+| `tlskit_cli::secrets::Guarded` | removed | use the engine itself |
+
+A failed draw makes the call return `Error::Invalid("random source failed")` (`Error::Alert(InternalError)` from the
+TLS 1.3 record engines), queues a fatal `internal_error` where one can still be protected, and ends the connection;
+nothing computed from the draw is sent. A TLS 1.3 or DTLS 1.3 handshake that failed this way reported `decode_error`
+before. A CBC connection whose source fails cannot write even the alert.
 
 `tlskit`, DTLS-SRTP:
 

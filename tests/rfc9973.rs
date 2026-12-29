@@ -56,10 +56,7 @@ fn request() -> ClientAuthConfig {
 }
 
 fn tickets() -> Resumption13 {
-    let mut r = Resumption13::new(
-        TicketKey::new([3; 32]),
-        Box::new(tlskit::tls::FailClosedRandom::new(rng(77)).0),
-    );
+    let mut r = Resumption13::new(TicketKey::new([3; 32]), rng(77));
     r.now_ms = NOW;
     r
 }

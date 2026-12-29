@@ -54,14 +54,6 @@ impl tls::Random for Rng {
     }
 }
 
-impl tlskit::tls12::Random for Rng {
-    fn fill(&mut self, out: &mut [u8]) {
-        for b in out {
-            *b = self.next();
-        }
-    }
-}
-
 /// These tests are about what is reported, not about trust: every server and every client certificate is accepted.
 struct Any;
 

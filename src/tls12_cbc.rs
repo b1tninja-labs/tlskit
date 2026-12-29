@@ -112,7 +112,7 @@ impl Config {
 pub(crate) struct Lent<'a>(pub(crate) &'a mut (dyn Random + Send));
 
 impl Entropy for Lent<'_> {
-    fn fill(&mut self, out: &mut [u8]) {
-        self.0.fill(out);
+    fn fill(&mut self, out: &mut [u8]) -> core::result::Result<(), crate::tls::RandomError> {
+        self.0.fill(out)
     }
 }

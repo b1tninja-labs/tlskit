@@ -116,13 +116,8 @@ fn client_with<A: Authenticator>(
     to: SocketAddr,
     auth: A,
 ) -> UdpDriver<DtlsClient<A>> {
-    let engine = DtlsClient::new(
-        client_config(timer),
-        Box::new(random::fail_closed().0),
-        auth,
-        clock.now_ms(),
-    )
-    .unwrap();
+    let engine =
+        DtlsClient::new(client_config(timer), random::boxed(), auth, clock.now_ms()).unwrap();
     let s = UdpSocket::bind("127.0.0.1:0").unwrap();
     s.connect(to).unwrap();
     UdpDriver::new(engine, s, clock).unwrap()
@@ -239,7 +234,7 @@ fn an_unconnected_socket_is_refused() {
     let s = UdpSocket::bind("127.0.0.1:0").unwrap();
     let engine = DtlsClient::new(
         client_config(support::fast_timer()),
-        Box::new(random::fail_closed().0),
+        random::boxed(),
         AcceptAll,
         0,
     )

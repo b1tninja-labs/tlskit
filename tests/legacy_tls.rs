@@ -619,12 +619,16 @@ fn the_downgrade_sentinel_is_refused_when_a_newer_version_was_offered() {
         // The server's own random (its first 32-octet draw) ends in the sentinel.
         struct Tail(Rng, [u8; 8]);
         impl tlskit::tls12::Random for Tail {
-            fn fill(&mut self, out: &mut [u8]) {
+            fn fill(
+                &mut self,
+                out: &mut [u8],
+            ) -> core::result::Result<(), tlskit::tls::RandomError> {
                 let b = self.0.bytes(out.len());
                 out.copy_from_slice(&b);
                 if out.len() == 32 {
                     out[24..].copy_from_slice(&self.1);
                 }
+                Ok(())
             }
         }
         let tail: [u8; 8] = sentinel_tail.try_into().unwrap();
@@ -2223,8 +2227,9 @@ fn data_in_flight_when_the_legacy_client_closes_is_dropped_without_an_alert() {
 struct Dead;
 
 impl tlskit::tls12::Random for Dead {
-    fn fill(&mut self, out: &mut [u8]) {
+    fn fill(&mut self, out: &mut [u8]) -> core::result::Result<(), tlskit::tls::RandomError> {
         out.fill(0);
+        Ok(())
     }
 }
 
