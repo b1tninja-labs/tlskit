@@ -908,6 +908,35 @@ Keys, cryptography and engines:
   `tlskit-pki` turns the feature on and re-exports. It amends invariant 1 of `AGENTS.md` and D8.
 - **D28, a plaintext `ACK` of a DTLS 1.3 ClientHello is a hint (open).** RFC 9147 section 7.2 paragraph 1 says an implementation MUST cancel all retransmissions of a flight once all its messages are acknowledged and MUST treat a record as acknowledged if it appears in any ACK, with no exception for an unprotected one. Since the audit of 2026-12-25 a client does neither for an unprotected `ACK` of its ClientHello: the flight stays, the timer runs on, the next expiry sends the whole ClientHello again and counts against the budget (`docs/notes/dtls13-handshake.md`). Gain: a forged `ACK` (no key needed, record numbers of epoch 0 are guessable) with a lost ClientHello cannot leave the client without a timer. Cost: a conforming server that acknowledges the ClientHello in plaintext (section 7.1 paragraph 5) and answers later than the timer sees it again, and the client spends budget on it. The owner chooses: (a) keep it, and rows 7.2-1b and 7.2-1c of `docs/compliance/rfc9147.tsv` become `deviation` citing D28; (b) honour the `ACK` but keep one fallback timer with a longer grace interval that resends or fails, a narrower departure; (c) follow the text and leave the stall to the caller's own handshake deadline. Until then the rows are `partial` and the code is (a).
 
+**Decided (owner, 2026-12-29).** The owner took the recommendations put to them. Each names work still to be built;
+a decision here is not a claim that it is.
+
+- **D29, session tickets.** A ticket binds the client-authentication mode and a SHA-256 of the client leaf, not the chain,
+  in its authenticated data. Ticket keys are rotated by the caller (current and previous, with a key id). The nonce stays
+  random, with a documented seal budget.
+- **D30, TLS 1.2 randomness can fail.** `tls12::Random::fill` returns a `Result` (a breaking change, in 0.3.0).
+- **D31, chain validation.** An `Authenticator` that validates a path lives in `tlskit-pki` and uses the `certpath` core by
+  path, as a sibling checkout. `certpath` has to be published before a `tlskit-pki` that depends on it can be.
+- **D32, server roles are supported** (closes D3): `tls::Server`, `tls13_server` and `tls12_server`. `tls10_server` stays
+  a test peer.
+- **D33, config types.** Setter methods and `#[non_exhaustive]`; the break is taken once, last before the release.
+  `Verdict` is not marked.
+- **D34, accepting a certificate needs proof** (amends D8): `Accept` carries a token from `sigverify::verify*`, with a
+  loudly named way to opt out.
+- **D35, `record_size_limit`** is opt-in. DTLS drops an over-limit record.
+- **D36, DTLS handshake lifetime.** An absolute limit is an option, off by default.
+- **D37, platform code** (closes D25 and D26): new optional members for system trust anchors and for Schannel, which
+  widens invariant 6 to their foreign-call modules; path validation for system roots stays in `certpath`.
+- **D38, server RSA keys** have a 2048-bit floor (RFC 9325 section 4.5).
+- **D39, testing against another implementation** (amends invariant 10): an environment-gated test may run the system's
+  `openssl`. No third-party peer runs by default.
+- **D40, CI and tooling.** Windows and macOS tests on a schedule; `unwrap_used`, `expect_used` and `panic` warn; an
+  opt-in key log hook, off by default; the `tlskit-cli` library target is not a supported API; Miri is approved, report-only.
+- **D41, after 0.3.0:** ECH (HPKE in `cryptokit` first), then a QUIC mode.
+
+D14 stands: a `HelloRequest` during a TLS 1.2 handshake is still answered with `no_renegotiation`. D28 is decided as its
+option (a): the plaintext `ACK` stays a hint, recorded as a departure.
+
 ## Follow-ups
 
 - Read the text of each anchor section through `primarysource` when its row starts, and move it from outline-confirmed
