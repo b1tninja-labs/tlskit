@@ -18,8 +18,8 @@ is what has **not** been hardened, as the reviews below recorded it (not re-meas
   about 3,300 trial decryptions (`max_skipped_early_data` lowers it).
 * Output the caller does not take, and `send_application_data`, are bounded only by the caller.
 * The TLS 1.2 record adapter wipes its ciphers when dropped, not at the moment of failure: drop failed connections.
-* Side channels not assessed. RSA private operations have no blinding (prefer an ECDSA key), and no 2048-bit floor on
-  server RSA keys is enforced yet (D38, decided).
+* Side channels not assessed. RSA private operations have no blinding (prefer an ECDSA key). The 2048-bit floor on
+  server RSA keys (D38) does not reach a custom signer that does not report its modulus size.
 * Resumption was off in the 2026-12-12 review: its behaviour under attack (cache eviction, ticket replay) was not
   tested there.
 

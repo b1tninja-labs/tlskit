@@ -930,7 +930,7 @@ a decision here is not a claim that it is.
   random, with a documented seal budget.
 - **D30, TLS 1.2 randomness can fail.** `tls12::Random::fill` returns a `Result` (a breaking change, in 0.3.0).
 - **D31, chain validation.** An `Authenticator` that validates a path lives in `tlskit-pki` and uses the `certpath` core by
-  path, as a sibling checkout. `certpath` has to be published before a `tlskit-pki` that depends on it can be.
+  path, as a sibling checkout. `certpath` 0.1.0 is on crates.io; before a release, `tlskit-pki` must be shown to build against that copy (`docs/publishing.md`).
   Built 2026-12-29 (`tlskit_pki::chain`, `tlskit connect --ca-file`; M11). `certpath` 0.1.0 is listed on crates.io; whether
   `tlskit-pki` builds against that published source was not checked (`docs/publishing.md`).
 - **D32, server roles are supported** (closes D3): `tls::Server`, `tls13_server` and `tls12_server`. `tls10_server` stays
