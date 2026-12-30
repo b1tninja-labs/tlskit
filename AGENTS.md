@@ -2,7 +2,7 @@
 
 `tlskit` is a Cargo workspace (edition 2024, MSRV 1.85). Its core, the root package `tlskit`, is a native, sans-I/O TLS and
 DTLS library built from the published specifications; the first-party member crates around it (`tlskit-io`,
-`tlskit-pki`, `tlskit-trust`, `tlskit-cli`) carry the I/O, the adapter over `pemkit` and `x509kit`, the operating system's trust anchors (optional; D37) and the command line. **No crate in the workspace has a
+`tlskit-pki`, `tlskit-trust`, `tlskit-cli`) carry the I/O, the adapter over `pemkit` and `x509kit`, the operating system's trust anchors (optional; D37), a TLS client run by Windows Schannel (`tlskit-schannel`, optional; D37) and the command line. **No crate in the workspace has a
 third-party dependency of any kind, dev-dependencies included**; the core depends on one first-party crate, `cryptokit`
 (the cryptographic primitives, taken from crates.io; its `pki` feature, off by default, adds the first-party `x509kit`), and members depend on one another by `path` only, and the non-core member `tlskit-pki` also on the first-party sibling repositories `certpath` (path validation, `ROADMAP.md` D31), `pemkit` and `x509kit` by relative `path` (checked out beside this repository, together with `berkit`, which `pemkit` and `x509kit` need and `tlskit-pki` does not name; `docs/notes/workspace.md`, enforced by `tests/smoke.rs`). `PLAN.md` is the
 design and the ladder, `ROADMAP.md` the obligation matrix and the open owner decisions, `docs/sources.md` the
@@ -66,9 +66,10 @@ run `-p <member>` while working, but all of the above must pass before it is don
    feature, a default) may set it, and the sink is the only way out: no other log, `Debug` or error carries a secret
    (`tests/noleak.rs`). In the command line the sink is the file named by `--keylog`.
 6. **`unsafe` is forbidden** by the shared `[workspace.lints]` table in `tlskit` and in every member crate except
-   `tlskit-io` and `tlskit-trust`. Three modules of platform calls are the only places in the workspace that may
+   `tlskit-io`, `tlskit-trust` and `tlskit-schannel`. Four modules of platform calls are the only places in the workspace that may
    contain `unsafe`: `tlskit-io/src/os.rs` (the operating-system entropy source, owner decision 2026-12-04),
-   `tlskit-trust/src/windows.rs` and `tlskit-trust/src/macos.rs` (the system trust stores, read only; `ROADMAP.md`
+   `tlskit-trust/src/windows.rs` and `tlskit-trust/src/macos.rs` (the system trust stores, read only) and `tlskit-schannel/src/windows.rs` (Schannel calls, no store or key writes;
+   `ROADMAP.md`
    D37). Each block has a SAFETY argument and each module declares only the foreign functions `tests/smoke.rs` lists
    for it (which also greps for any other `unsafe`). The core `tlskit` is `no_std` with `alloc`: do not use `std` there; the
    members may.
