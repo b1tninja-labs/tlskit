@@ -35,20 +35,16 @@ fn signer() -> EcdsaSigner {
 }
 
 fn inputs() -> ServerInputs {
-    ServerInputs {
-        random: [0x5a; 32],
-        x25519_secret: Some([0x21; 32]),
-        p256_secret: Some([0x22; 32]),
-        p384_secret: Some([0x23; 48]),
-    }
+    ServerInputs::new([0x5a; 32])
+        .with_x25519_secret(Some([0x21; 32]))
+        .with_p256_secret(Some([0x22; 32]))
+        .with_p384_secret(Some([0x23; 48]))
 }
 
 fn server13(limit: Option<u16>) -> Server13<EcdsaSigner> {
-    let cfg = ServerConfig13 {
-        certificate_chain: vec![vec![0x30; 100]],
-        record_size_limit: limit,
-        ..ServerConfig13::default()
-    };
+    let cfg = ServerConfig13::default()
+        .with_certificate_chain(vec![vec![0x30; 100]])
+        .with_record_size_limit(limit);
     Server13::new(cfg, inputs(), signer()).unwrap()
 }
 
@@ -63,12 +59,10 @@ fn config12(limit: Option<u16>) -> ServerConfig12 {
 }
 
 fn builder(version: ProtocolVersion, limit: Option<u16>) -> ConfigBuilder {
-    let mut b = ConfigBuilder {
-        floor: version,
-        ceiling: version,
-        record_size_limit: limit,
-        ..named("example.test")
-    };
+    let mut b = named("example.test")
+        .with_floor(version)
+        .with_ceiling(version)
+        .with_record_size_limit(limit);
     let tls13 = version == ProtocolVersion::Tls13;
     b.cipher_suites
         .retain(|s| (0x1301..=0x1305).contains(s) == tls13);
@@ -198,36 +192,29 @@ fn tls13_a_server_ignores_max_fragment_length_beside_record_size_limit() {
     // would take an answer with both as fatal.
     let mut c = tlskit::tls13::Client::new(
         {
-            let mut cfg = tlskit::tls13::Config {
-                server_name: Some("example.test".into()),
-                record_size_limit: Some(100),
-                ..tlskit::tls13::Config::default()
-            };
+            let mut cfg = tlskit::tls13::Config::default()
+                .with_server_name(Some("example.test".into()))
+                .with_record_size_limit(Some(100));
             cfg.extensions.push(tlskit::tls13::ClientExtension::Raw {
                 typ: 1,
                 data: vec![1],
             });
             cfg
         },
-        tlskit::tls13::ClientInputs {
-            random: [0x31; 32],
-            legacy_session_id: Vec::new(),
-            x25519_secret: Some([0x32; 32]),
-            p256_secret: Some([0x33; 32]),
-            p384_secret: Some([0x34; 48]),
-        },
+        tlskit::tls13::ClientInputs::new([0x31; 32], Vec::new())
+            .with_x25519_secret(Some([0x32; 32]))
+            .with_p256_secret(Some([0x33; 32]))
+            .with_p384_secret(Some([0x34; 48])),
         AcceptAll,
     )
     .unwrap();
-    let cfg = ServerConfig13 {
-        certificate_chain: vec![vec![0x30; 100]],
-        record_size_limit: Some(200),
-        extensions: vec![ServerExtension::Raw {
+    let cfg = ServerConfig13::default()
+        .with_certificate_chain(vec![vec![0x30; 100]])
+        .with_record_size_limit(Some(200))
+        .with_extensions(vec![ServerExtension::Raw {
             typ: 1,
             data: vec![1],
-        }],
-        ..ServerConfig13::default()
-    };
+        }]);
     let mut s = Server13::new(cfg, inputs(), signer()).unwrap();
     pump!(c, s);
     assert!(s.is_connected());
@@ -290,14 +277,12 @@ fn a_client_limit_below_64_is_illegal_parameter_at_both_servers() {
 }
 
 fn script_config(limit: Option<u16>) -> tls12::Config {
-    tls12::Config {
-        cipher_suites: vec![CipherSuite(0xc02b)],
-        groups: vec![NamedGroup(X25519)],
-        server_name: Some("example.test".into()),
-        record_size_limit: limit,
-        max_fragment_length: Some(MaxFragmentLength::Octets512),
-        ..tls12::Config::default()
-    }
+    tls12::Config::default()
+        .with_cipher_suites(vec![CipherSuite(0xc02b)])
+        .with_groups(vec![NamedGroup(X25519)])
+        .with_server_name(Some("example.test".into()))
+        .with_record_size_limit(limit)
+        .with_max_fragment_length(Some(MaxFragmentLength::Octets512))
 }
 
 #[test]
@@ -448,11 +433,11 @@ fn tls12_resumption_negotiates_the_limit_again_and_drops_max_fragment_length() {
         .unwrap();
         let mut s = Server12::new(config12(Some(2000)), random(seed + 1))
             .unwrap()
-            .with_resumption(Resumption12 {
-                ticket_keys: Some(TicketKey::new([5; 32]).into()),
-                now_ms: 2_000,
-                ..Resumption12::default()
-            });
+            .with_resumption(
+                Resumption12::default()
+                    .with_ticket_keys(Some(TicketKey::new([5; 32]).into()))
+                    .with_now_ms(2_000),
+            );
         pump!(c, s);
         c.update_store(store, 2_000);
         received!(c);
@@ -492,11 +477,9 @@ fn the_facade_validates_the_limit_and_reports_it_on_the_server() {
     assert_eq!(legacy.build().err(), Some(ConfigError::RecordSizeLimit));
     let cfg = builder(ProtocolVersion::Tls13, Some(100)).build().unwrap();
     let mut c = facade_client(cfg, 15);
-    let server = ServerConfig13 {
-        certificate_chain: vec![vec![0x30; 100]],
-        record_size_limit: Some(200),
-        ..ServerConfig13::default()
-    };
+    let server = ServerConfig13::default()
+        .with_certificate_chain(vec![vec![0x30; 100]])
+        .with_record_size_limit(Some(200));
     let server = ServerTls13::new(server, signer());
     let mut s = tlskit::tls::Server::new(Some(server), None, random(16)).unwrap();
     pump!(c, s);
@@ -508,12 +491,10 @@ fn the_dual_dtls_client_offers_the_one_configured_limit() {
     let mut v12 = tlskit::dtls::Config::default();
     v12.tls.server_name = Some("example.test".to_owned());
     v12.tls.record_size_limit = Some(100);
-    let v13 = tlskit::dtls13_client::Config {
-        server_name: Some("example.test".to_owned()),
-        ..tlskit::dtls13_client::Config::default()
-    };
+    let v13 =
+        tlskit::dtls13_client::Config::default().with_server_name(Some("example.test".to_owned()));
     let mut c = tlskit::dtls_dual::Client::new(
-        tlskit::dtls_dual::Config { v13, v12 },
+        tlskit::dtls_dual::Config::new(v13, v12),
         rng(1),
         random(2),
         TestAuth::default(),

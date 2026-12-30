@@ -981,10 +981,7 @@ fn a_reset_is_a_truncation_not_a_clean_close() {
                 else {
                     panic!("a P-256 fixture")
                 };
-                let cfg = ServerConfig {
-                    certificate_chain: chain,
-                    ..ServerConfig::default()
-                };
+                let cfg = ServerConfig::default().with_certificate_chain(chain);
                 let inputs = tlskit_io::random::server_inputs(&cfg.groups).unwrap();
                 let mut srv = Server::new(cfg, inputs, EcdsaSigner::p256(k)).unwrap();
                 // One record at a time, so that nothing the client sends after its Finished is read.

@@ -168,6 +168,7 @@ fn early_secret<H: Hash>(psk: &[u8]) -> Digest {
 /// be substituted for the other" (RFC 9846 section 7.1: `res binder` for the resumption secret of a previous
 /// handshake, `ext binder` for a PSK provisioned outside TLS).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PskKind {
     /// A PSK derived from a `resumption_secret` (a ticket): the label `res binder`.
     Resumption,
@@ -230,6 +231,7 @@ pub fn external_binder_key<H: Hash>(psk: &[u8]) -> Result<Secret> {
 ///
 /// Redacted by `Debug` and overwritten on drop (the [`Secret`] type).
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct EarlyDataSecrets {
     /// `client_early_traffic_secret`: `Derive-Secret(Early Secret, "c e traffic", ClientHello)`; the 0-RTT application
     /// data and `EndOfEarlyData` are protected under keys derived from it (section 7.3).
@@ -394,6 +396,7 @@ pub const fn deobfuscate_age(obfuscated: u32, age_add: u32) -> u32 {
 /// A client engine records one for every ticket message it accepts, whether or not resumption is switched on (a
 /// ticket that is not kept for resumption is still counted here).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct TicketInfo {
     /// TLS 1.3 `ticket_lifetime` (RFC 9846 section 4.7.1) or TLS 1.2 `ticket_lifetime_hint` (RFC 5077 section 3.3), in
     /// seconds, as sent.
@@ -553,6 +556,7 @@ impl fmt::Debug for Ticket13 {
 /// What 0-RTT with one PSK may use: the parameters "associated with the PSK" (RFC 9846 section 4.3.10): for a ticket
 /// those negotiated in the connection that established it, for an external PSK those provisioned with the key.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct EarlyDataParams {
     /// `max_early_data_size`: the most 0-RTT application data (plaintext octets, no padding, no inner content
     /// type) a client may send with the PSK (sections 4.3.10 and 4.7.1). Zero means no early data.
@@ -562,6 +566,26 @@ pub struct EarlyDataParams {
     /// The ALPN protocol associated with the PSK, if any: a server accepts early data only when it selects the
     /// same protocol (section 4.3.10).
     pub alpn: Option<Vec<u8>>,
+}
+
+impl EarlyDataParams {
+    /// Early data with no ALPN protocol.
+    #[must_use]
+    pub fn new(max_early_data_size: u32, suite: u16) -> Self {
+        Self {
+            max_early_data_size,
+            suite,
+            alpn: None,
+        }
+    }
+}
+
+impl EarlyDataParams {
+    crate::setters! {
+        with_max_early_data_size => max_early_data_size: u32,
+        with_suite => suite: u16,
+        with_alpn => alpn: Option<Vec<u8>>,
+    }
 }
 
 impl Ticket13 {
@@ -1205,6 +1229,7 @@ pub fn check_selected_identity(
 
 /// What the abbreviated-handshake rules need of the caller's policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Policy12 {
     /// Offer and accept an abbreviated handshake for a session that did not use the extended main secret
     /// (legacy, insecure resumption, RFC 7627 section 5.3). The default is `false`.
@@ -1213,12 +1238,26 @@ pub struct Policy12 {
     pub max_age_secs: u32,
 }
 
-impl Default for Policy12 {
-    fn default() -> Self {
+impl Policy12 {
+    /// The default settings, usable in a constant.
+    #[must_use]
+    pub const fn new() -> Self {
         Self {
             allow_legacy_without_ems: false,
             max_age_secs: 86_400,
         }
+    }
+
+    crate::setters! {
+        const;
+        with_allow_legacy_without_ems => allow_legacy_without_ems: bool,
+        with_max_age_secs => max_age_secs: u32,
+    }
+}
+
+impl Default for Policy12 {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -1287,7 +1326,8 @@ impl Ticket12 {
 }
 
 /// What a `ClientHello` of a TLS 1.2 resumption attempt carries.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Offer12 {
     /// The `session_id` to send: the cached session's id (empty when resuming by ticket alone).
     pub session_id: Vec<u8>,
@@ -1313,6 +1353,7 @@ impl fmt::Debug for Offer12 {
 /// connection that used it (RFC 5246 section 7.2.2: such a session must not be resumed), for which the caller
 /// calls [`SessionStore::remove12`].
 #[derive(Clone)]
+#[non_exhaustive]
 pub struct Session12 {
     /// The `session_id` the server assigned (0 to 32 octets).
     pub session_id: Vec<u8>,

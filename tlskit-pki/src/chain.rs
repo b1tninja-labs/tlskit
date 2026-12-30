@@ -65,10 +65,7 @@
 //! let anchors = TrustAnchors::from_pem(roots_pem)?;
 //! let auth = ChainAuthenticator::new(anchors, now);
 //! let why = auth.rejections();
-//! let config = ConfigBuilder {
-//!     server_name: Some("example.test".to_owned()),
-//!     ..tlskit::tls::Config::builder()
-//! };
+//! let config = ConfigBuilder::default().with_server_name(Some("example.test".to_owned()));
 //! let client = Client::new(config.build().map_err(tlskit::Error::from)?, rng, auth)?;
 //! # let _ = client;
 //! // After a failed handshake, `why.last()` says what was wrong.
@@ -723,10 +720,7 @@ impl SignatureVerifier for Verifier {
         } else {
             ProtocolVersion::Tls12
         };
-        let policy = sigverify::Policy {
-            allow_legacy: true,
-            ..sigverify::Policy::default()
-        };
+        let policy = sigverify::Policy::default().with_allow_legacy(true);
         match sigverify::verify_with_policy(
             scheme,
             &public.material(),

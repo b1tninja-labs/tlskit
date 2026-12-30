@@ -143,6 +143,7 @@ pub fn pss_restriction(params: Option<&x509kit::PssParams<'_>>) -> Result<Option
 
 /// A public key in the shape the verification helper takes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PublicKey<'a> {
     /// RSA: big-endian modulus and exponent without leading zero octets.
     Rsa {

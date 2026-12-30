@@ -85,10 +85,7 @@ pub fn client(cfg: Config, seed: u64) -> Client<FAuth> {
 }
 
 pub fn named(name: &str) -> ConfigBuilder {
-    ConfigBuilder {
-        server_name: Some(name.to_owned()),
-        ..Config::builder()
-    }
+    Config::builder().with_server_name(Some(name.to_owned()))
 }
 
 // ---- records ---------------------------------------------------------------------------------------------------------

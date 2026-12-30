@@ -21,11 +21,9 @@ pub const SESSION_TICKET: u16 = 35;
 pub const NEW_SESSION_TICKET: u8 = 4;
 
 pub fn cfg(suite: u16) -> Config {
-    Config {
-        server_name: Some(NAME.into()),
-        cipher_suites: vec![CipherSuite(suite)],
-        ..Config::default()
-    }
+    Config::default()
+        .with_server_name(Some(NAME.into()))
+        .with_cipher_suites(vec![CipherSuite(suite)])
 }
 
 /// A configuration that tolerates a server without the extended main secret when `ems` is false.

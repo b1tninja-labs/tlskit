@@ -20,6 +20,11 @@ The server roles (`tls13_server::Server`, `tls12_server::Server`, `tls10_server:
 
 Each is **sans-I/O**: it owns no socket, no clock and no entropy source. Your code moves octets.
 
+Configuration types are `#[non_exhaustive]`: take the constructor or `Default` (`tls::Config::builder()`,
+`tls13::Config::default()`, `dtls_server::Config::new(..)`) and set what differs, with the `with_` setters or by
+assigning the public fields. A struct literal of one does not compile outside its crate, with or without `..`. Events
+and errors are `#[non_exhaustive]` too, so a `match` on one needs a `_` arm; `auth::Verdict` is not.
+
 ## 1. The call pattern
 
 ```text
@@ -86,17 +91,12 @@ fn main() -> tlskit::Result<()> {
     let config = Config::builder().build().expect("the default configuration is valid");
     let mut client = Client::new(config, Box::new(DemoRandom(1)), pinned)?;
 
-    let server_config = ServerConfig {
-        // A stand-in for a certificate: the engines parse none, but one must hold the key the signature verifies under.
-        certificate_chain: vec![public_key.to_vec()],
-        ..ServerConfig::default()
-    };
-    let inputs = ServerInputs {
-        random: [0x5a; 32],
-        x25519_secret: Some([0x21; 32]),
-        p256_secret: Some([0x22; 32]),
-        p384_secret: Some([0x23; 48]),
-    };
+    // A stand-in for a certificate: the engines parse none, but one must hold the key the signature verifies under.
+    let server_config = ServerConfig::default().with_certificate_chain(vec![public_key.to_vec()]);
+    let inputs = ServerInputs::new([0x5a; 32])
+        .with_x25519_secret(Some([0x21; 32]))
+        .with_p256_secret(Some([0x22; 32]))
+        .with_p384_secret(Some([0x23; 48]));
     // The test peer signs with the crate's `EcdsaSigner`, whose nonces are derived per message (RFC 6979). A signer
     // of your own implements the server's `Signer` trait; if it calls `ecdsa::p256::sign_with_nonce`, the nonce must
     // be fresh, secret and uniformly random for every signature: two signatures under one nonce reveal the key.
@@ -319,11 +319,9 @@ let pins: [SpkiPin; 2] = [
     "spki-sha256:90bf837817bf5765c2a3b0447e301c76be065e971234a6e6e8efd78807b60adc".parse()?,
     "Dl7ZzOPHfh91cFmFi6z7PstmrzwNTeofqy/YUm6spkM=".parse()?,
 ];
-let config = ConfigBuilder {
-    server_name: Some("dns.example".to_owned()),
-    alpn: vec![b"dot".to_vec()],
-    ..tlskit::tls::Config::builder()
-};
+let config = ConfigBuilder::default()
+    .with_server_name(Some("dns.example".to_owned()))
+    .with_alpn(vec![b"dot".to_vec()]);
 let client = Client::new(config.build().map_err(tlskit::Error::from)?, rng, SpkiPinAuthenticator::new(pins)?)?;
 // After the handshake, `client.alpn_protocol()` is what the server chose, if it chose.
 ```
@@ -386,7 +384,7 @@ fn main() -> tlskit::Result<()> {
     let key = p256::SecretKey::from_random_octets(&[0x42; 32])?;
     let public_key = key.public_key().to_sec1_uncompressed();
     let ask = Ask { key: public_key, chain_len: 0, proof: None };
-    let config = Config { server_name: Some("example.test".to_owned()), ..Config::default() };
+    let config = Config::default().with_server_name(Some("example.test".to_owned()));
     let mut client = Client::new(config, Box::new(DemoRandom(7)), ask)?;
 
     // The crate's own signer (RFC 6979 nonces, one per message). Never sign with a fixed or repeated ECDSA nonce.

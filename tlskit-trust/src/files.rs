@@ -27,6 +27,7 @@ pub const MAX_TOTAL: u64 = 1 << 26;
 
 /// Why a set of trust anchors could not be loaded. Each has one stable machine word.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Reason {
     /// The path does not exist.
     Missing,
@@ -62,6 +63,7 @@ impl Reason {
 
 /// A failure to load, ready to print. The message never carries the content of a file.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct RootsError {
     /// The reason.
     pub reason: Reason,
@@ -108,6 +110,7 @@ impl Kind {
 
 /// Who named a source.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Origin {
     /// The caller, on the command line.
     Argument,
@@ -145,6 +148,7 @@ impl Origin {
 
 /// One place certificates are read from.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Source {
     /// The path.
     pub path: PathBuf,
@@ -152,8 +156,17 @@ pub struct Source {
     pub origin: Origin,
 }
 
+impl Source {
+    /// A bundle or directory and who named it.
+    #[must_use]
+    pub fn new(path: PathBuf, origin: Origin) -> Self {
+        Self { path, origin }
+    }
+}
+
 /// One certificate that was loaded.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Anchor {
     /// The certificate, DER.
     pub der: Vec<u8>,
@@ -163,6 +176,7 @@ pub struct Anchor {
 
 /// What one source held, for the report.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Loaded {
     /// The source.
     pub source: Source,
@@ -176,6 +190,7 @@ pub struct Loaded {
 
 /// A set of trust anchors, every one a certificate that parses. Never empty.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Roots {
     /// The sources, in the order they were read.
     pub sources: Vec<Loaded>,
@@ -460,6 +475,7 @@ pub fn load(path: &str) -> Result<Roots, RootsError> {
 
 /// The operating systems `--system-roots` tells apart.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Os {
     /// Linux.
     Linux,
@@ -515,6 +531,7 @@ impl Os {
 
 /// A location an operating system documents.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Location {
     /// The absolute path.
     pub path: &'static str,

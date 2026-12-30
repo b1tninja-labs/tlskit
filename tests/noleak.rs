@@ -2055,11 +2055,7 @@ fn resumption(cov: &mut Coverage) {
         ];
         assert_debug_clean("ExternalPsk", &ext, &emarks);
         cov.hit("resume.rs", "ExternalPsk");
-        let params = EarlyDataParams {
-            max_early_data_size: 10,
-            suite: 0x1301,
-            alpn: None,
-        };
+        let params = EarlyDataParams::new(10, 0x1301);
         assert_debug_clean("EarlyDataParams", &params, &emarks);
         cov.hit("resume.rs", "EarlyDataParams");
         let mut ext_store = MemoryPskStore::new();
@@ -2077,37 +2073,28 @@ fn resumption(cov: &mut Coverage) {
         ];
         assert_debug_clean("EarlyDataSecrets", &es, &early_marks);
         cov.hit("resume.rs", "EarlyDataSecrets");
-        let pc = PskConfig {
-            external: vec![ext],
-            ..PskConfig::default()
-        };
+        let pc = PskConfig::default().with_external(vec![ext]);
         assert_debug_clean("PskConfig", &pc, &emarks);
         cov.hit("tls13_resume.rs", "PskConfig");
         // The DTLS 1.3 offer and the server's PSK settings (`dtls13_psk`).
-        let offer = tlskit::dtls13_psk::PskOffer {
-            external: vec![ExternalPsk::new(&ext_id, &ext_secret, KdfHash::Sha256).unwrap()],
-            ..tlskit::dtls13_psk::PskOffer::default()
-        };
+        let offer = tlskit::dtls13_psk::PskOffer::default().with_external(vec![
+            ExternalPsk::new(&ext_id, &ext_secret, KdfHash::Sha256).unwrap(),
+        ]);
         assert_debug_clean("PskOffer", &offer, &emarks);
         cov.hit("dtls13_psk.rs", "PskOffer");
         let mut store = MemoryPskStore::new();
         store.insert(ExternalPsk::new(&ext_id, &ext_secret, KdfHash::Sha256).unwrap());
-        let sp = tlskit::dtls13_psk::ServerPsk {
-            external: Some(tlskit::tls13_server_resume::ExternalPskConfig::new(
-                Box::new(store),
-            )),
-            ..tlskit::dtls13_psk::ServerPsk::default()
-        };
+        let sp = tlskit::dtls13_psk::ServerPsk::default().with_external(Some(
+            tlskit::tls13_server_resume::ExternalPskConfig::new(Box::new(store)),
+        ));
         assert_debug_clean("ServerPsk", &sp, &emarks);
         cov.hit("dtls13_psk.rs", "ServerPsk");
         // The facade's configurations with an external PSK beside certificates (RFC 9973).
         let with = || vec![ExternalPsk::new(&ext_id, &ext_secret, KdfHash::Sha384).unwrap()];
-        let facade = tlskit::tls::ConfigBuilder {
-            floor: tlskit::tls::ProtocolVersion::Tls13,
-            cipher_suites: vec![0x1302],
-            external_psks_with_certificate: with(),
-            ..tlskit::tls::ConfigBuilder::default()
-        };
+        let facade = tlskit::tls::ConfigBuilder::default()
+            .with_floor(tlskit::tls::ProtocolVersion::Tls13)
+            .with_cipher_suites(vec![0x1302])
+            .with_external_psks_with_certificate(with());
         assert_debug_clean("tls::ConfigBuilder with an external PSK", &facade, &emarks);
         assert_debug_clean(
             "tls::Config with an external PSK",
@@ -2158,12 +2145,10 @@ fn resumption(cov: &mut Coverage) {
     let handle = common::Locked::new(held).handle();
     assert_debug_clean("tls::SessionStoreHandle", &handle, &marks12);
     cov.hit("tls.rs", "SessionStoreHandle");
-    let builder = tlskit::tls::ConfigBuilder {
-        server_name: Some("example.test".into()),
-        resumption: true,
-        session_store: Some(handle),
-        ..tlskit::tls::ConfigBuilder::default()
-    };
+    let builder = tlskit::tls::ConfigBuilder::default()
+        .with_server_name(Some("example.test".into()))
+        .with_resumption(true)
+        .with_session_store(Some(handle));
     assert_debug_clean("tls::ConfigBuilder with a store", &builder, &marks12);
     assert_debug_clean(
         "tls::Config with a store",
@@ -2478,20 +2463,14 @@ fn t13_marks() -> T13Inputs {
 }
 
 fn t13_inputs(m: &T13Inputs) -> tlskit::tls13::ClientInputs {
-    tlskit::tls13::ClientInputs {
-        random: m.random,
-        legacy_session_id: Vec::new(),
-        x25519_secret: Some(m.x),
-        p256_secret: Some(m.p),
-        p384_secret: Some(m.q),
-    }
+    tlskit::tls13::ClientInputs::new(m.random, Vec::new())
+        .with_x25519_secret(Some(m.x))
+        .with_p256_secret(Some(m.p))
+        .with_p384_secret(Some(m.q))
 }
 
 fn t13_config() -> tlskit::tls13::Config {
-    tlskit::tls13::Config {
-        server_name: Some("example.test".into()),
-        ..tlskit::tls13::Config::default()
-    }
+    tlskit::tls13::Config::default().with_server_name(Some("example.test".into()))
 }
 
 /// Everything the scripted server derived, as marks.
@@ -2531,7 +2510,7 @@ fn engine_marks(h: &tlskit::tls13::Handshake<Accept>) -> Vec<(&'static str, Vec<
 }
 
 fn tls13_engines(cov: &mut Coverage) {
-    use tlskit::tls13::{Action, Client, Config, Event, Handshake, NamedGroup};
+    use tlskit::tls13::{Action, Client, Event, Handshake, NamedGroup};
     let m = t13_marks();
     let inputs_marks: Marks = vec![
         ("x25519 secret", &m.x),
@@ -2543,10 +2522,7 @@ fn tls13_engines(cov: &mut Coverage) {
     cov.hit("tls13.rs", "ClientInputs");
 
     // A configuration the engine refuses: the error does not mention the secrets it was given.
-    let bad = Config {
-        key_share_groups: vec![NamedGroup::SECP256R1],
-        ..t13_config()
-    };
+    let bad = t13_config().with_key_share_groups(vec![NamedGroup::SECP256R1]);
     let mut no_p256 = t13_inputs(&m);
     no_p256.p256_secret = None;
     let e = Handshake::new(bad, no_p256, Accept).unwrap_err();
@@ -2737,11 +2713,9 @@ fn tls13_engines(cov: &mut Coverage) {
 use tls12_support::{Server as Peer12, TestAuth};
 
 fn t12_config() -> tlskit::tls12::Config {
-    tlskit::tls12::Config {
-        server_name: Some("example.test".into()),
-        cipher_suites: vec![tlskit::tls12_msg::CipherSuite(0xc02b)],
-        ..tlskit::tls12::Config::default()
-    }
+    tlskit::tls12::Config::default()
+        .with_server_name(Some("example.test".into()))
+        .with_cipher_suites(vec![tlskit::tls12_msg::CipherSuite(0xc02b)])
 }
 
 fn t12_server_marks(s: &Peer12) -> Vec<(&'static str, Vec<u8>)> {
@@ -4318,11 +4292,11 @@ fn tls13_server_and_resumption(cov: &mut Coverage) {
     let sp: [u8; 32] = arr(61);
     let sq: [u8; 48] = arr(62);
     let srandom: [u8; 32] = arr(63);
-    let inputs = || ServerInputs {
-        random: srandom,
-        x25519_secret: Some(sx),
-        p256_secret: Some(sp),
-        p384_secret: Some(sq),
+    let inputs = || {
+        ServerInputs::new(srandom)
+            .with_x25519_secret(Some(sx))
+            .with_p256_secret(Some(sp))
+            .with_p384_secret(Some(sq))
     };
     let server_inputs_marks: Marks = vec![
         ("server x25519", &sx),
@@ -4331,10 +4305,7 @@ fn tls13_server_and_resumption(cov: &mut Coverage) {
     ];
     assert_debug_clean("ServerInputs", &inputs(), &server_inputs_marks);
     cov.hit("tls13_server.rs", "ServerInputs");
-    let cfg = || ServerConfig13 {
-        certificate_chain: fake_chain(),
-        ..ServerConfig13::default()
-    };
+    let cfg = || ServerConfig13::default().with_certificate_chain(fake_chain());
     let e = Server13::new(ServerConfig13::default(), inputs(), FakeSigner)
         .err()
         .unwrap();
@@ -4371,11 +4342,10 @@ fn tls13_server_and_resumption(cov: &mut Coverage) {
         ("ticket", &ticket_octets),
         ("psk", &psk),
     ];
-    let resume = ResumeConfig {
-        ticket: Some(ticket),
-        now_ms: 2000,
-        store_tickets: true,
-    };
+    let resume = ResumeConfig::off()
+        .with_ticket(Some(ticket))
+        .with_now_ms(2000)
+        .with_store_tickets(true);
     assert_debug_clean("ResumeConfig", &resume, &rmarks);
     cov.hit("tls13_resume.rs", "ResumeConfig");
 
@@ -4395,11 +4365,9 @@ fn tls13_server_and_resumption(cov: &mut Coverage) {
         t13_config(),
         t13_inputs(&m),
         Accept,
-        ResumeConfig {
-            ticket: Some(other),
-            now_ms: 2000,
-            store_tickets: false,
-        },
+        ResumeConfig::off()
+            .with_ticket(Some(other))
+            .with_now_ms(2000),
     )
     .err()
     .unwrap();
@@ -4647,16 +4615,11 @@ fn tls_facade(cov: &mut Coverage) {
         assert_debug_clean("tls::Client at start", &client, &[("plaintext", &plain)]);
         let mut s13 = tls13.then(|| {
             Server13::new(
-                ServerConfig13 {
-                    certificate_chain: fake_chain(),
-                    ..ServerConfig13::default()
-                },
-                ServerInputs {
-                    random: arr(70),
-                    x25519_secret: Some(arr(71)),
-                    p256_secret: Some(arr(72)),
-                    p384_secret: Some(arr(73)),
-                },
+                ServerConfig13::default().with_certificate_chain(fake_chain()),
+                ServerInputs::new(arr(70))
+                    .with_x25519_secret(Some(arr(71)))
+                    .with_p256_secret(Some(arr(72)))
+                    .with_p384_secret(Some(arr(73))),
                 FakeSigner,
             )
             .unwrap()
@@ -4691,10 +4654,7 @@ fn tls_facade(cov: &mut Coverage) {
         // The combined server, before and after it chose an engine: only its state is shown.
         let mut combined = tlskit::tls::Server::new(
             Some(tlskit::tls::ServerTls13::new(
-                ServerConfig13 {
-                    certificate_chain: vec![plain.clone()],
-                    ..ServerConfig13::default()
-                },
+                ServerConfig13::default().with_certificate_chain(vec![plain.clone()]),
                 FakeSigner,
             )),
             Some(server12_config()),
@@ -4893,17 +4853,19 @@ fn dtls13_peers(cov: &mut Coverage) {
         ("plaintext", &plain),
     ];
     let mut scfg = server_cfg(1200);
-    scfg.use_srtp = Some(tlskit::srtp::Policy {
-        profiles: vec![tlskit::srtp::ProtectionProfile::AeadAes128Gcm],
-        use_mki: false,
-    });
+    scfg.use_srtp = Some(
+        tlskit::srtp::Policy::default()
+            .with_profiles(vec![tlskit::srtp::ProtectionProfile::AeadAes128Gcm])
+            .with_use_mki(false),
+    );
     assert_debug_clean("dtls13_server::Config", &scfg, &marks);
     cov.hit("dtls13_server.rs", "Config");
     let mut ccfg = client_cfg(1200);
-    ccfg.use_srtp = Some(tlskit::srtp::Offer {
-        profiles: vec![tlskit::srtp::ProtectionProfile::AeadAes128Gcm],
-        mki: Vec::new(),
-    });
+    ccfg.use_srtp = Some(
+        tlskit::srtp::Offer::default()
+            .with_profiles(vec![tlskit::srtp::ProtectionProfile::AeadAes128Gcm])
+            .with_mki(Vec::new()),
+    );
     assert_debug_clean("dtls13_client::Config", &ccfg, &marks);
     cov.hit("dtls13_client.rs", "Config");
     let preset = tlskit::dtls13_server::Config::cnsa2(Vec::new(), Vec::new(), SECRET);
@@ -5184,11 +5146,9 @@ fn server_side_resumption(cov: &mut Coverage) {
     cov.hit("tls12_server_resume.rs", "SessionCache12");
     let state = tlskit::tls12_server_resume::CacheState12::new(4);
     assert_debug_clean("CacheState12", &state, &marks);
-    let r12 = Resumption12 {
-        cache: Some(cache.clone()),
-        ticket_keys: Some(TicketKey::new(key_bytes).into()),
-        ..Resumption12::default()
-    };
+    let r12 = Resumption12::default()
+        .with_cache(Some(cache.clone()))
+        .with_ticket_keys(Some(TicketKey::new(key_bytes).into()));
     assert_debug_clean("Resumption12", &r12, &marks);
     cov.hit("tls12_server_resume.rs", "Resumption12");
 
@@ -5200,32 +5160,22 @@ fn server_side_resumption(cov: &mut Coverage) {
     let mut bad = Resumption13::new(TicketKey::new(key_bytes), tls12_support::random(3));
     bad.lifetime_secs = 0;
     let s13 = Server13::new(
-        ServerConfig13 {
-            certificate_chain: vec![vec![1, 2, 3]],
-            ..ServerConfig13::default()
-        },
-        ServerInputs {
-            random: [9; 32],
-            x25519_secret: Some([1; 32]),
-            p256_secret: Some([2; 32]),
-            p384_secret: Some([3; 48]),
-        },
+        ServerConfig13::default().with_certificate_chain(vec![vec![1, 2, 3]]),
+        ServerInputs::new([9; 32])
+            .with_x25519_secret(Some([1; 32]))
+            .with_p256_secret(Some([2; 32]))
+            .with_p384_secret(Some([3; 48])),
         FakeSigner,
     )
     .unwrap();
     let e = s13.with_resumption(bad).unwrap_err();
     assert_error_clean("with_resumption refused", &e, &marks);
     let s13 = Server13::new(
-        ServerConfig13 {
-            certificate_chain: vec![vec![1, 2, 3]],
-            ..ServerConfig13::default()
-        },
-        ServerInputs {
-            random: [9; 32],
-            x25519_secret: Some([1; 32]),
-            p256_secret: Some([2; 32]),
-            p384_secret: Some([3; 48]),
-        },
+        ServerConfig13::default().with_certificate_chain(vec![vec![1, 2, 3]]),
+        ServerInputs::new([9; 32])
+            .with_x25519_secret(Some([1; 32]))
+            .with_p256_secret(Some([2; 32]))
+            .with_p384_secret(Some([3; 48])),
         FakeSigner,
     )
     .unwrap()
@@ -5281,10 +5231,7 @@ fn neither_the_key_log_handle_nor_what_holds_it_shows_a_secret() {
     let marks: &[(&str, &[u8])] = &[("logged secret", &secret)];
     // The sink's own Debug does show it: the handle must not call that.
     assert!(leak_of(&format!("{log:?}"), &secret).is_some());
-    let cfg = tlskit::tls13::Config {
-        key_log: Some(log.hook()),
-        ..Default::default()
-    };
+    let cfg = tlskit::tls13::Config::default().with_key_log(Some(log.hook()));
     assert_debug_clean("keylog::KeyLog", &log.hook(), marks);
     assert_debug_clean("tls13::Config with a key log", &cfg, marks);
     let mut b = tlskit::tls::Config::builder();

@@ -88,11 +88,9 @@ fn server_with(
 ) -> Server<EcdsaSigner> {
     let request = client_auth.then(ClientAuthConfig::required);
     let tls13 = versions.contains(&ProtocolVersion::Tls13).then(|| {
-        let config = Config13 {
-            certificate_chain: vec![cert()],
-            client_auth: request.clone(),
-            ..Config13::default()
-        };
+        let config = Config13::default()
+            .with_certificate_chain(vec![cert()])
+            .with_client_auth(request.clone());
         ServerTls13::new(config, signer_for())
     });
     let tls12 = versions.contains(&ProtocolVersion::Tls12).then(|| {
@@ -287,10 +285,7 @@ fn a_certificate_message_of_several_records_is_taken_in_pieces() {
         let chain = vec![cert(); 60];
         assert!(chain.iter().map(Vec::len).sum::<usize>() > 20_000);
         let mut s = if v == ProtocolVersion::Tls13 {
-            let config = Config13 {
-                certificate_chain: chain,
-                ..Config13::default()
-            };
+            let config = Config13::default().with_certificate_chain(chain);
             Server::new(Some(ServerTls13::new(config, signer())), None, rng(5)).unwrap()
         } else {
             let config = Config12::new(vec![Credential::ecdhe(chain, Box::new(signer()))]);
@@ -440,10 +435,7 @@ fn a_changed_record_ends_the_connection_and_gives_no_plaintext() {
 
 #[test]
 fn tickets_and_a_key_update_after_the_handshake_are_taken() {
-    let config = Config13 {
-        certificate_chain: vec![cert()],
-        ..Config13::default()
-    };
+    let config = Config13::default().with_certificate_chain(vec![cert()]);
     let inputs = ServerInputs::from_random(&mut *rng(3), &config.groups).unwrap();
     let mut resumption = Resumption13::new(TicketKey::new([7; 32]), rng(4));
     resumption.tickets = 2;

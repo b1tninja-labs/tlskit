@@ -434,6 +434,7 @@ pub fn san_text(e: &summary::SanEntry) -> String {
     match e {
         summary::SanEntry::Dns(d) => names::safe_text(d),
         summary::SanEntry::Ip(i) => i.to_string(),
+        _ => "(other name)".to_owned(),
     }
 }
 

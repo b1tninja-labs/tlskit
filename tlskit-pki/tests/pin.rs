@@ -15,7 +15,7 @@ use tlskit::auth::{
 };
 use tlskit::signer::{EcdsaSigner, RsaPkcs1Signer, RsaPssSigner};
 use tlskit::spki::Error;
-use tlskit::tls::{Client, Config, ConfigBuilder, Random, RandomError, Server, ServerTls13};
+use tlskit::tls::{Client, Config, Random, RandomError, Server, ServerTls13};
 use tlskit::tls12_server::{Credential, ServerConfig as Config12, Signer as Signer12};
 use tlskit::tls13_server::ServerConfig as Config13;
 use tlskit_pki::key::{self, PrivateKey};
@@ -85,14 +85,13 @@ fn judge(
 ) -> Verdict {
     SpkiPinAuthenticator::new([pin])
         .unwrap()
-        .authenticate_server(&ServerAuth {
+        .authenticate_server(&ServerAuth::new(
             version,
-            server_name: None,
-            certificates: chain.to_vec(),
+            chain.to_vec(),
             scheme,
-            signed_content: CONTENT,
+            CONTENT,
             signature,
-        })
+        ))
 }
 
 #[test]
@@ -131,14 +130,13 @@ fn a_raw_public_key_is_refused() {
     let spki = tlskit_pki::spki::spki_of_certificate(&cert).unwrap();
     let verdict = SpkiPinAuthenticator::new([pin_of(P256_CRT)])
         .unwrap()
-        .authenticate_server_raw_public_key(&RawPublicKeyAuth {
-            version: ProtocolVersion::Tls13,
-            server_name: None,
-            public_key: spki,
-            scheme: SignatureScheme::ECDSA_SECP256R1_SHA256,
-            signed_content: CONTENT,
-            signature: b"",
-        });
+        .authenticate_server_raw_public_key(&RawPublicKeyAuth::new(
+            ProtocolVersion::Tls13,
+            spki,
+            SignatureScheme::ECDSA_SECP256R1_SHA256,
+            CONTENT,
+            b"",
+        ));
     assert_eq!(verdict, Verdict::Reject(Alert::UnsupportedCertificate));
 }
 
@@ -228,11 +226,9 @@ fn server(
 ) -> Server<EcdsaSigner> {
     let request = client_auth.is_some().then(ClientAuthConfig::required);
     let (tls13, tls12) = if version == ProtocolVersion::Tls13 {
-        let config = Config13 {
-            certificate_chain: chain,
-            client_auth: request,
-            ..Config13::default()
-        };
+        let config = Config13::default()
+            .with_certificate_chain(chain)
+            .with_client_auth(request);
         (Some(ServerTls13::new(config, signer)), None)
     } else {
         let mut config = Config12::new(vec![Credential::ecdhe(chain, Box::new(signer))]);
@@ -247,10 +243,7 @@ fn server(
 }
 
 fn client(pins: &[SpkiPin]) -> Client<SpkiPinAuthenticator> {
-    let config = ConfigBuilder {
-        server_name: Some("dns.example".into()),
-        ..Config::builder()
-    };
+    let config = Config::builder().with_server_name(Some("dns.example".into()));
     let auth = SpkiPinAuthenticator::new(pins.iter().copied()).unwrap();
     Client::new(config.build().unwrap(), rng(2), auth).unwrap()
 }

@@ -187,29 +187,20 @@ impl tls12::Random for Plain {
 fn tls13_ccm_suites_x448_and_eddsa_through_the_facade() {
     for (suite, kat) in [(0x1304u16, &KATS[0]), (0x1305, &KATS[2])] {
         let (signer, auth) = pair(kat);
-        let cfg = tls::ConfigBuilder {
-            server_name: Some("example.test".into()),
-            floor: ProtocolVersion::Tls13,
-            cipher_suites: vec![suite],
-            groups: vec![0x001e],
-            signature_schemes: vec![kat.scheme],
-            ..tls::Config::builder()
-        }
-        .build()
-        .unwrap();
+        let cfg = tls::Config::builder()
+            .with_server_name(Some("example.test".into()))
+            .with_floor(ProtocolVersion::Tls13)
+            .with_cipher_suites(vec![suite])
+            .with_groups(vec![0x001e])
+            .with_signature_schemes(vec![kat.scheme])
+            .build()
+            .unwrap();
         let mut c = tls::Client::new(cfg, Box::new(Facade(Box::new(Rng(5)))), auth).unwrap();
-        let scfg = tls13::ServerConfig {
-            cipher_suites: vec![CipherSuite(suite)],
-            groups: vec![NamedGroup::X448],
-            certificate_chain: chain(),
-            ..tls13::ServerConfig::default()
-        };
-        let inputs = tls13::ServerInputs {
-            random: [9; 32],
-            x25519_secret: None,
-            p256_secret: None,
-            p384_secret: None,
-        };
+        let scfg = tls13::ServerConfig::default()
+            .with_cipher_suites(vec![CipherSuite(suite)])
+            .with_groups(vec![NamedGroup::X448])
+            .with_certificate_chain(chain());
+        let inputs = tls13::ServerInputs::new([9; 32]);
         let mut extra = ExtraSecrets::default();
         extra.x448_secret = Some([0x44; 56]);
         let mut s = tls13::Server::new_with_groups(scfg, inputs, extra, signer).unwrap();
@@ -241,18 +232,10 @@ fn the_x448_key_share_is_the_rfc_7748_public_key() {
                        d9c9baf574a9419744897391006382a6f127ab1d9ac2d8c0a598726b");
     let public = hex("9b08f7cc31b7e3e67d22d5aea121074a273bd2b83de09c63faa73d2c
                       22c5d9bbc836647241d953d40c5b12da88120d53177f80e532c41fa0");
-    let cfg = tls13::Config {
-        supported_groups: vec![0x001e],
-        key_share_groups: vec![NamedGroup::X448],
-        ..tls13::Config::default()
-    };
-    let inputs = tls13::ClientInputs {
-        random: [1; 32],
-        legacy_session_id: Vec::new(),
-        x25519_secret: None,
-        p256_secret: None,
-        p384_secret: None,
-    };
+    let cfg = tls13::Config::default()
+        .with_supported_groups(vec![0x001e])
+        .with_key_share_groups(vec![NamedGroup::X448]);
+    let inputs = tls13::ClientInputs::new([1; 32], Vec::new());
     let mut extra = ExtraSecrets::default();
     extra.x448_secret = Some(private.try_into().unwrap());
     let (_, auth) = pair(&KATS[0]);
@@ -262,13 +245,11 @@ fn the_x448_key_share_is_the_rfc_7748_public_key() {
 }
 
 fn cfg12(suite: Suite12, scheme: SignatureScheme) -> tls12::Config {
-    tls12::Config {
-        server_name: Some("example.test".into()),
-        cipher_suites: vec![suite],
-        groups: vec![Group12::X448],
-        signature_schemes: vec![scheme],
-        ..tls12::Config::default()
-    }
+    tls12::Config::default()
+        .with_server_name(Some("example.test".into()))
+        .with_cipher_suites(vec![suite])
+        .with_groups(vec![Group12::X448])
+        .with_signature_schemes(vec![scheme])
 }
 
 fn server12_cfg(suite: Suite12, signer: EdDsaSigner) -> tls12_server::ServerConfig {
@@ -310,10 +291,7 @@ fn tls12_and_dtls12_ccm_suites_x448_and_eddsa() {
 
         // DTLS 1.2.
         let (signer, auth) = pair(kat);
-        let cfg = tlskit::dtls::Config {
-            tls: cfg12(suite, kat.scheme),
-            ..tlskit::dtls::Config::default()
-        };
+        let cfg = tlskit::dtls::Config::default().with_tls(cfg12(suite, kat.scheme));
         let mut c = tlskit::dtls::Client::new(cfg, Box::new(Plain(Rng(3))), auth, 0).unwrap();
         let scfg =
             tlskit::dtls_server::Config::new(server12_cfg(suite, signer), ADDRESS.to_vec(), SECRET);
@@ -336,13 +314,11 @@ fn tls12_and_dtls12_ccm_suites_x448_and_eddsa() {
 #[test]
 fn dtls13_aes_128_ccm_x448_and_ccm_8_is_refused() {
     let kat = &KATS[0];
-    let mut ccfg = tlskit::dtls13_client::Config {
-        server_name: Some("example.test".into()),
-        cipher_suites: vec![CipherSuite::AES_128_CCM_SHA256],
-        groups: vec![NamedGroup::X448],
-        signature_algorithms: vec![0x0807],
-        ..tlskit::dtls13_client::Config::default()
-    };
+    let mut ccfg = tlskit::dtls13_client::Config::default()
+        .with_server_name(Some("example.test".into()))
+        .with_cipher_suites(vec![CipherSuite::AES_128_CCM_SHA256])
+        .with_groups(vec![NamedGroup::X448])
+        .with_signature_algorithms(vec![0x0807]);
     ccfg.pmtu = 1200;
     let mut scfg = tlskit::dtls13_server::Config::new(chain(), ADDRESS.to_vec(), SECRET);
     scfg.cipher_suites = vec![CipherSuite::AES_128_CCM_SHA256];

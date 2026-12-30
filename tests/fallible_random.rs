@@ -243,10 +243,7 @@ impl Authenticator for Accept {
 }
 
 fn config12() -> tls12::Config {
-    tls12::Config {
-        server_name: Some("example.test".into()),
-        ..tls12::Config::default()
-    }
+    tls12::Config::default().with_server_name(Some("example.test".into()))
 }
 
 fn server_config12(group: u16) -> tls12_server::ServerConfig {
@@ -331,13 +328,13 @@ fn tls12_resumption_fails_closed_at_every_draw() {
         let cache = SessionCache12::new(Locked(std::sync::Mutex::new(CacheState12::new(8))));
         let server = |sr: &Source| {
             let s = tls12_server::Server::new(server_config12(0x001d), sr.boxed()).unwrap();
-            s.with_resumption(Resumption12 {
-                cache: (!ticket).then(|| cache.clone()),
-                ticket_keys: ticket.then(|| TicketKey::new([7; 32]).into()),
-                renew_tickets: true,
-                now_ms: 1,
-                ..Resumption12::default()
-            })
+            s.with_resumption(
+                Resumption12::default()
+                    .with_cache((!ticket).then(|| cache.clone()))
+                    .with_ticket_keys(ticket.then(|| TicketKey::new([7; 32]).into()))
+                    .with_renew_tickets(true)
+                    .with_now_ms(1),
+            )
         };
         let build = |cr: &Source, sr: &Source| {
             Ok((
@@ -395,22 +392,18 @@ fn resume12(session: Option<tlskit::resume::Session12>) -> tls12::Resume12 {
 fn legacy_engines_fail_closed_at_every_draw() {
     use tlskit::tls10::LegacyVersion;
     let build = |cr: &Source, sr: &Source| {
-        let c = tls10::Config {
-            min_version: LegacyVersion::Tls11,
-            max_version: LegacyVersion::Tls11,
-            server_name: Some("example.test".into()),
-            ..tls10::Config::deprecated_opt_in()
-        };
-        let s = tls10_server::ServerConfig {
-            min_version: LegacyVersion::Tls11,
-            max_version: LegacyVersion::Tls11,
-            ..tls10_server::ServerConfig::new(tls10_server::Credential {
-                chain: chain(),
-                key: tls10_server::ServerKey::EcdsaP256(
-                    p256::SecretKey::from_random_octets(&[0x42; 32]).unwrap(),
-                ),
-            })
-        };
+        let c = tls10::Config::deprecated_opt_in()
+            .with_min_version(LegacyVersion::Tls11)
+            .with_max_version(LegacyVersion::Tls11)
+            .with_server_name(Some("example.test".into()));
+        let s = tls10_server::ServerConfig::new(tls10_server::Credential::new(
+            chain(),
+            tls10_server::ServerKey::EcdsaP256(
+                p256::SecretKey::from_random_octets(&[0x42; 32]).unwrap(),
+            ),
+        ))
+        .with_min_version(LegacyVersion::Tls11)
+        .with_max_version(LegacyVersion::Tls11);
         Ok((
             tls10::Client::new(c, cr.boxed(), Accept)?,
             tls10_server::Server::new(s, sr.boxed())?,
@@ -427,10 +420,7 @@ fn legacy_engines_fail_closed_at_every_draw() {
 #[test]
 fn dtls12_engines_fail_closed_at_every_draw() {
     let build = |cr: &Source, sr: &Source| {
-        let c = dtls::Config {
-            tls: config12(),
-            ..dtls::Config::default()
-        };
+        let c = dtls::Config::default().with_tls(config12());
         let s = dtls_server::Config::new(server_config12(0x001d), b"peer".to_vec(), [1; 32]);
         Ok((
             dtls::Client::new(c, cr.boxed(), Accept, 0)?,
@@ -447,19 +437,11 @@ fn dtls12_engines_fail_closed_at_every_draw() {
 #[test]
 fn dtls13_engines_fail_closed_at_every_draw() {
     let build = |cr: &Source, sr: &Source| {
-        let c = dtls13_client::Config {
-            server_name: Some("example.test".into()),
-            ..Default::default()
-        };
+        let c = dtls13_client::Config::default().with_server_name(Some("example.test".into()));
         let s = dtls13_server::Config::new(chain(), b"peer".to_vec(), [1; 32]);
-        let offer = dtls13_psk::PskOffer {
-            request_tickets: true,
-            ..dtls13_psk::PskOffer::default()
-        };
-        let psk = dtls13_psk::ServerPsk {
-            resumption: Some(Resumption13::new(TicketKey::new([9; 32]), sr.boxed())),
-            ..dtls13_psk::ServerPsk::default()
-        };
+        let offer = dtls13_psk::PskOffer::default().with_request_tickets(true);
+        let psk = dtls13_psk::ServerPsk::default()
+            .with_resumption(Some(Resumption13::new(TicketKey::new([9; 32]), sr.boxed())));
         Ok((
             dtls13_client::Client::new_with_psks(c, cr.boxed(), Accept, 0, offer)?,
             dtls13_server::Server::new(s, sr.boxed(), signer())?.with_psks(psk),
@@ -507,10 +489,7 @@ fn the_facade_fails_closed_at_every_draw() {
         let build = |cr: &Source, sr: &Source| {
             let server = tls::Server::new(
                 Some(tls::ServerTls13::new(
-                    tls13_server::ServerConfig {
-                        certificate_chain: chain(),
-                        ..tls13_server::ServerConfig::default()
-                    },
+                    tls13_server::ServerConfig::default().with_certificate_chain(chain()),
                     signer(),
                 )),
                 Some(server_config12(0x001d)),
@@ -526,10 +505,7 @@ fn the_facade_fails_closed_at_every_draw() {
 #[test]
 fn a_tls13_ticket_is_not_sealed_without_its_draws() {
     let build = |cr: &Source, sr: &Source| {
-        let config = tls13_server::ServerConfig {
-            certificate_chain: chain(),
-            ..tls13_server::ServerConfig::default()
-        };
+        let config = tls13_server::ServerConfig::default().with_certificate_chain(chain());
         let inputs =
             tls13_server::ServerInputs::from_random(&mut Source::healthy(), &config.groups)?;
         let server = tls13_server::Server::new(config, inputs, signer())?

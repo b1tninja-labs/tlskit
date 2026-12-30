@@ -65,14 +65,9 @@
 //! // A stand-in for a certificate: DER octets that hold the public key.
 //! let certificate = [&[1u8, 2, 3][..], &public_key].concat();
 //! let mut auth = PinLeaf { leaf: certificate.clone(), key: public_key };
-//! let mut server_auth = ServerAuth {
-//!     version: ProtocolVersion::Tls13,
-//!     server_name: Some("example.test"),
-//!     certificates: vec![&certificate[..], &[9, 9][..]],
-//!     scheme,
-//!     signed_content: content,
-//!     signature: &signature,
-//! };
+//! let chain = vec![&certificate[..], &[9, 9][..]];
+//! let mut server_auth = ServerAuth::new(ProtocolVersion::Tls13, chain, scheme, content, &signature);
+//! server_auth.server_name = Some("example.test");
 //! assert!(matches!(auth.authenticate_server(&server_auth), Verdict::Accept(_)));
 //!
 //! // An impostor replays the pinned certificate (it is public) and signs with a key of its own: refused.
@@ -164,6 +159,7 @@ pub enum ProtocolVersion {
 
 /// What the server presented, as opaque octets.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct ServerAuth<'a> {
     /// The protocol version the handshake negotiated: the rules [`crate::sigverify::verify`] applies to `scheme`
     /// and `signed_content` (TLS 1.3 `CertificateVerify` versus TLS 1.2 `ServerKeyExchange`, DTLS 1.2 counting as
@@ -182,6 +178,28 @@ pub struct ServerAuth<'a> {
     pub signed_content: &'a [u8],
     /// The signature as sent.
     pub signature: &'a [u8],
+}
+
+impl<'a> ServerAuth<'a> {
+    /// What the engine hands [`Authenticator::authenticate_server`], with no server name. For testing an
+    /// `Authenticator`.
+    #[must_use]
+    pub fn new(
+        version: ProtocolVersion,
+        certificates: Vec<&'a [u8]>,
+        scheme: SignatureScheme,
+        signed_content: &'a [u8],
+        signature: &'a [u8],
+    ) -> Self {
+        Self {
+            version,
+            server_name: None,
+            certificates,
+            scheme,
+            signed_content,
+            signature,
+        }
+    }
 }
 
 /// The caller's decision about a peer that signed the handshake.
@@ -223,6 +241,7 @@ impl CertificateType {
 /// (see [`crate::sigverify`]; the crate parses no ASN.1, so reading the key out of the `SubjectPublicKeyInfo` is the
 /// caller's, usually through `tlskit-pki`).
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct RawPublicKeyAuth<'a> {
     /// The protocol version of the handshake (raw public keys are negotiated in TLS 1.3 here).
     pub version: ProtocolVersion,
@@ -239,11 +258,33 @@ pub struct RawPublicKeyAuth<'a> {
     pub signature: &'a [u8],
 }
 
+impl<'a> RawPublicKeyAuth<'a> {
+    /// A raw public key to judge, with no server name. For testing an `Authenticator`.
+    #[must_use]
+    pub fn new(
+        version: ProtocolVersion,
+        public_key: &'a [u8],
+        scheme: SignatureScheme,
+        signed_content: &'a [u8],
+        signature: &'a [u8],
+    ) -> Self {
+        Self {
+            version,
+            server_name: None,
+            public_key,
+            scheme,
+            signed_content,
+            signature,
+        }
+    }
+}
+
 /// A certificate status the server stapled to its Certificate (RFC 9846 section 4.5.1.1, RFC 6066 section 8, read): an
 /// OCSP response for one certificate of the chain, as the opaque octets that came in the `status_request` extension of
 /// the `CertificateEntry`. The crate parses no OCSP response (the certificate path library does); the caller judges it
 /// against `certificates` and the time.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct CertificateStatus<'a> {
     /// The protocol version of the handshake (only TLS 1.3 staples through a `CertificateEntry`).
     pub version: ProtocolVersion,
@@ -259,6 +300,27 @@ pub struct CertificateStatus<'a> {
     pub response: &'a [u8],
 }
 
+impl<'a> CertificateStatus<'a> {
+    /// A status to judge, with no server name. For testing an `Authenticator`.
+    #[must_use]
+    pub fn new(
+        version: ProtocolVersion,
+        certificates: Vec<&'a [u8]>,
+        entry: usize,
+        status_type: u8,
+        response: &'a [u8],
+    ) -> Self {
+        Self {
+            version,
+            server_name: None,
+            certificates,
+            entry,
+            status_type,
+            response,
+        }
+    }
+}
+
 /// A server's request for a client certificate, as it was received in the handshake: what a caller shows to a person,
 /// or reads to decide which credential it should have configured. The engine has already answered the request from
 /// its own credentials by the time this can be read; nothing here changes that answer.
@@ -267,6 +329,7 @@ pub struct CertificateStatus<'a> {
 /// fields of its message (RFC 5246 section 7.4.4). The distinguished names are opaque DER octets (the engines parse no
 /// X.509).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct CertificateRequestInfo {
     /// The protocol version of the handshake that carried the request.
     pub version: ProtocolVersion,
@@ -281,6 +344,21 @@ pub struct CertificateRequestInfo {
     pub certificate_authorities: Vec<Vec<u8>>,
     /// TLS 1.3: every extension of the request as `(type, extension_data)`, in the order sent. Empty for TLS 1.2.
     pub extensions: Vec<(u16, Vec<u8>)>,
+}
+
+impl CertificateRequestInfo {
+    /// A request that holds nothing but the version.
+    #[must_use]
+    pub fn new(version: ProtocolVersion) -> Self {
+        Self {
+            version,
+            certificate_types: Vec::new(),
+            signature_algorithms: Vec::new(),
+            signature_algorithms_cert: None,
+            certificate_authorities: Vec::new(),
+            extensions: Vec::new(),
+        }
+    }
 }
 
 /// The extensions of each `CertificateEntry` of the peer's TLS 1.3 or DTLS 1.3 `Certificate`, as opaque octets
@@ -441,6 +519,7 @@ pub trait Authenticator {
 /// What a client presented to a server that asked for client authentication, as opaque octets (the mirror of
 /// [`ServerAuth`]).
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct ClientAuth<'a> {
     /// The protocol version the handshake negotiated; pass it on to [`crate::sigverify::verify`] unchanged.
     pub version: ProtocolVersion,
@@ -459,8 +538,31 @@ pub struct ClientAuth<'a> {
     pub signature: &'a [u8],
 }
 
+impl<'a> ClientAuth<'a> {
+    /// What the engine hands [`Authenticator::authenticate_client`], with no server name. For testing an
+    /// `Authenticator`.
+    #[must_use]
+    pub fn new(
+        version: ProtocolVersion,
+        certificates: Vec<&'a [u8]>,
+        scheme: SignatureScheme,
+        signed_content: &'a [u8],
+        signature: &'a [u8],
+    ) -> Self {
+        Self {
+            version,
+            server_name: None,
+            certificates,
+            scheme,
+            signed_content,
+            signature,
+        }
+    }
+}
+
 /// What a server does with a client that sends no certificate (RFC 9846 section 4.5.1.3, RFC 5246 section 7.4.6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ClientAuthMode {
     /// An empty Certificate ends the handshake: `certificate_required` in TLS 1.3, `handshake_failure` in TLS 1.2.
     Required,
@@ -470,6 +572,7 @@ pub enum ClientAuthMode {
 
 /// A server's request for client authentication.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ClientAuthConfig {
     /// What an empty client Certificate means.
     pub mode: ClientAuthMode,
@@ -486,19 +589,28 @@ pub struct ClientAuthConfig {
 }
 
 impl ClientAuthConfig {
+    crate::setters! {
+        with_mode => mode: ClientAuthMode,
+        with_signature_algorithms => signature_algorithms: Vec<SignatureScheme>,
+        with_certificate_authorities => certificate_authorities: Vec<Vec<u8>>,
+        with_post_handshake_only => post_handshake_only: bool,
+    }
+}
+
+impl ClientAuthConfig {
     /// A request the client must answer with a certificate, over the usual schemes.
     #[must_use]
     pub fn required() -> Self {
-        Self::with_mode(ClientAuthMode::Required)
+        Self::of_mode(ClientAuthMode::Required)
     }
 
     /// A request the client may decline with an empty Certificate, over the usual schemes.
     #[must_use]
     pub fn optional() -> Self {
-        Self::with_mode(ClientAuthMode::Optional)
+        Self::of_mode(ClientAuthMode::Optional)
     }
 
-    fn with_mode(mode: ClientAuthMode) -> Self {
+    fn of_mode(mode: ClientAuthMode) -> Self {
         Self {
             mode,
             signature_algorithms: alloc::vec![
@@ -519,6 +631,7 @@ impl ClientAuthConfig {
 /// What a client does when the server requests a certificate and the client has none that fits (RFC 9846 section
 /// 4.4.2, RFC 5246 section 7.4.6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CertificateRequestPolicy {
     /// Answer with a Certificate message with no certificates and go on (the default; RFC 9846 section 4.5.1: a
     /// Finished is sent whether or not the Certificate is empty).
@@ -553,6 +666,7 @@ pub trait ClientSigner {
 /// The chain is opaque: the engines parse no certificate (decision D8), so it cannot tell which CA issued a
 /// certificate or what a key is for. Choosing a credential that fits a request is therefore done on what the
 /// caller states here: the signer's schemes and, optionally, the distinguished names of the issuers.
+#[non_exhaustive]
 pub struct ClientCredential {
     /// The chain as sent, leaf first, one opaque DER string per entry. Never parsed here.
     pub chain: Vec<Vec<u8>>,
@@ -576,6 +690,14 @@ pub struct ClientCredential {
     /// selected the raw public key type for the client (RFC 7250: [`CertificateType::RAW_PUBLIC_KEY`]). A credential
     /// with one is used only for that type, and one without is never used for it.
     pub raw_public_key: Option<Vec<u8>>,
+}
+
+impl ClientCredential {
+    crate::setters! {
+        with_chain => chain: Vec<Vec<u8>>,
+        with_signer => signer: Box<dyn ClientSigner + Send>,
+        with_raw_public_key => raw_public_key: Option<Vec<u8>>,
+    }
 }
 
 impl ClientCredential {

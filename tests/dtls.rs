@@ -781,10 +781,7 @@ fn dtls13_is_a_later_decision() {
     assert!(ext.contains(&0x17), "extended_master_secret");
     // A TLS 1.3 capable configuration is refused outright: this is a DTLS 1.2 client.
     let mut cfg = dtls_config(0xc02b, P256, 1200);
-    cfg.tls = TlsConfig {
-        tls13_capable: true,
-        ..cfg.tls
-    };
+    cfg.tls = cfg.tls.with_tls13_capable(true);
     assert!(matches!(
         Client::new(cfg, tls12_support::random(1), TestAuth::default(), 0),
         Err(Error::Invalid(_))

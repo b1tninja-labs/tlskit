@@ -88,15 +88,14 @@ struct Opts {
 }
 
 fn server13_config(o: &Opts) -> ServerConfig13 {
-    ServerConfig13 {
-        certificate_chain: fake_chain(),
-        alpn: if o.alpn { vec![b"h2".to_vec()] } else { vec![] },
-        client_auth: (o.client_auth || o.post_handshake_only).then(|| ClientAuthConfig {
-            post_handshake_only: o.post_handshake_only,
-            ..ClientAuthConfig::required()
-        }),
-        ..ServerConfig13::default()
-    }
+    ServerConfig13::default()
+        .with_certificate_chain(fake_chain())
+        .with_alpn(if o.alpn { vec![b"h2".to_vec()] } else { vec![] })
+        .with_client_auth(
+            (o.client_auth || o.post_handshake_only).then(|| {
+                ClientAuthConfig::required().with_post_handshake_only(o.post_handshake_only)
+            }),
+        )
 }
 
 fn server_for(version: ProtocolVersion, o: &Opts) -> Server<EcdsaSigner> {
@@ -168,11 +167,9 @@ fn resumption(
         r.now_ms = now;
         (Some(r), None)
     } else {
-        let r = Resumption12 {
-            cache: Some(cache.clone()),
-            now_ms: now,
-            ..Resumption12::default()
-        };
+        let r = Resumption12::default()
+            .with_cache(Some(cache.clone()))
+            .with_now_ms(now);
         (None, Some(r))
     }
 }
@@ -498,11 +495,10 @@ fn early_server() -> Server13<EcdsaSigner> {
     r.now_ms = T0;
     r.ledger = Some(cache_support::ledger13(8));
     let mut s = engine13(Some(r))
-        .with_early_data(EarlyDataPolicy {
-            max_early_data_size: 1024,
-            freshness_window_ms: 10_000,
-            replay: ReplayDefence::SingleUseTickets,
-        })
+        .with_early_data(
+            EarlyDataPolicy::new(1024, ReplayDefence::SingleUseTickets)
+                .with_freshness_window_ms(10_000),
+        )
         .unwrap();
     s.set_time(T0);
     s

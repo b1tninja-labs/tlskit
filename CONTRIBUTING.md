@@ -15,6 +15,8 @@
   you did not read as unverified.
 - Every input length from a peer is checked (use `wire::Reader` and `wire::Writer`); no panic on peer-controlled
   input; no secret in an `Error` or a `Debug` output; compare secrets with `ct::eq`.
+- A new public struct or enum is `#[non_exhaustive]`, a configuration type with a constructor and a setter per field
+  (`setters!` in the core), or is listed in `tests/api_freeze.rs` with the reason it is closed (`ROADMAP.md` D33).
 - A test that cannot fail is not a test: break the code once, watch the test fail, revert. A `ROADMAP.md` row is
   `[ok]` only when its named test exists, passes and would fail on regression; otherwise it stays `[open]` with an
   `#[ignore = "not implemented: ..."]` stub that is the first test of the row.

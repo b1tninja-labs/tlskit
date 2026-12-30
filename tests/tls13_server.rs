@@ -177,19 +177,14 @@ impl Authenticator for VerifyAuth {
 // ------------------------------------------------------------------ server construction
 
 fn server_inputs() -> ServerInputs {
-    ServerInputs {
-        random: [0x5a; 32],
-        x25519_secret: Some([0x21; 32]),
-        p256_secret: Some([0x22; 32]),
-        p384_secret: Some([0x23; 48]),
-    }
+    ServerInputs::new([0x5a; 32])
+        .with_x25519_secret(Some([0x21; 32]))
+        .with_p256_secret(Some([0x22; 32]))
+        .with_p384_secret(Some([0x23; 48]))
 }
 
 fn server_config() -> ServerConfig {
-    ServerConfig {
-        certificate_chain: fake_chain(),
-        ..ServerConfig::default()
-    }
+    ServerConfig::default().with_certificate_chain(fake_chain())
 }
 
 fn mk_server(f: impl FnOnce(&mut ServerConfig)) -> ServerHandshake<AnySigner> {
@@ -511,11 +506,9 @@ fn message_level(suite: u16, group: u16, kind: Kind, session_id: Vec<u8>) {
     let mut ch = ch_for(suite, group);
     ch.session_id = session_id.clone();
     let mut s = ServerHandshake::new(
-        ServerConfig {
-            cipher_suites: vec![CipherSuite(suite)],
-            groups: vec![NamedGroup(group)],
-            ..server_config()
-        },
+        server_config()
+            .with_cipher_suites(vec![CipherSuite(suite)])
+            .with_groups(vec![NamedGroup(group)]),
         server_inputs(),
         signer(kind),
     )
@@ -648,22 +641,17 @@ fn server_handshake() {
 // ------------------------------------------------------------------ the client against the server
 
 fn client_cfg(suite: u16, shares: &[u16]) -> Config {
-    Config {
-        server_name: Some("example.test".into()),
-        cipher_suites: vec![CipherSuite(suite)],
-        key_share_groups: shares.iter().copied().map(NamedGroup).collect(),
-        ..Config::default()
-    }
+    Config::default()
+        .with_server_name(Some("example.test".into()))
+        .with_cipher_suites(vec![CipherSuite(suite)])
+        .with_key_share_groups(shares.iter().copied().map(NamedGroup).collect())
 }
 
 fn client_inputs(sid: &[u8]) -> ClientInputs {
-    ClientInputs {
-        random: [0x31; 32],
-        legacy_session_id: sid.to_vec(),
-        x25519_secret: Some([0x32; 32]),
-        p256_secret: Some([0x33; 32]),
-        p384_secret: Some([0x34; 48]),
-    }
+    ClientInputs::new([0x31; 32], sid.to_vec())
+        .with_x25519_secret(Some([0x32; 32]))
+        .with_p256_secret(Some([0x33; 32]))
+        .with_p384_secret(Some([0x34; 48]))
 }
 
 /// Moves the octets between the two until both are quiet, in pieces of `chunk` octets.
@@ -702,12 +690,10 @@ fn pair(
     let sid = if compat { vec![0x9c; 32] } else { Vec::new() };
     let c = Client::new(cfg, client_inputs(&sid), verifier(kind)).expect("client");
     let s = Server::new(
-        ServerConfig {
-            cipher_suites: vec![CipherSuite(suite)],
-            groups: server_groups.iter().copied().map(NamedGroup).collect(),
-            retry_cookie: cookie.map(<[u8]>::to_vec),
-            ..server_config()
-        },
+        server_config()
+            .with_cipher_suites(vec![CipherSuite(suite)])
+            .with_groups(server_groups.iter().copied().map(NamedGroup).collect())
+            .with_retry_cookie(cookie.map(<[u8]>::to_vec)),
         server_inputs(),
         signer(kind),
     )
@@ -826,14 +812,11 @@ fn the_server_prefers_a_share_it_can_use_over_a_retry() {
     let cfg = client_cfg(0x1301, &[0x001d, 0x0017]);
     let mut c = Client::new(cfg, client_inputs(&[]), verifier(Kind::P256)).unwrap();
     let mut s = Server::new(
-        ServerConfig {
-            groups: vec![
-                NamedGroup::SECP384R1,
-                NamedGroup::SECP256R1,
-                NamedGroup::X25519,
-            ],
-            ..server_config()
-        },
+        server_config().with_groups(vec![
+            NamedGroup::SECP384R1,
+            NamedGroup::SECP256R1,
+            NamedGroup::X25519,
+        ]),
         server_inputs(),
         signer(Kind::P256),
     )
@@ -1368,11 +1351,9 @@ fn messages_out_of_order_are_unexpected_message() {
 fn connected(suite: u16, group: u16) -> (ServerHandshake<AnySigner>, Sc) {
     let ch = ch_for(suite, group);
     let mut s = ServerHandshake::new(
-        ServerConfig {
-            cipher_suites: vec![CipherSuite(suite)],
-            groups: vec![NamedGroup(group)],
-            ..server_config()
-        },
+        server_config()
+            .with_cipher_suites(vec![CipherSuite(suite)])
+            .with_groups(vec![NamedGroup(group)]),
         server_inputs(),
         signer(Kind::P256),
     )
@@ -1398,10 +1379,7 @@ fn client_finished_checks() {
         let ch = ch_for(suite, 0x001d);
         let mk = || {
             let mut s = ServerHandshake::new(
-                ServerConfig {
-                    cipher_suites: vec![CipherSuite(suite)],
-                    ..server_config()
-                },
+                server_config().with_cipher_suites(vec![CipherSuite(suite)]),
                 server_inputs(),
                 signer(Kind::P256),
             )
@@ -1837,16 +1815,14 @@ fn early_data_records_are_skipped_by_trial_decryption() {
         ch.set(45, vec8(&[1]));
         ch.set(42, vec![]);
         let mut s = Server::new(
-            ServerConfig {
-                cipher_suites: vec![CipherSuite(suite)],
-                groups: vec![if retry {
+            server_config()
+                .with_cipher_suites(vec![CipherSuite(suite)])
+                .with_groups(vec![if retry {
                     NamedGroup::SECP256R1
                 } else {
                     NamedGroup::X25519
-                }],
-                max_skipped_early_data: 1000,
-                ..server_config()
-            },
+                }])
+                .with_max_skipped_early_data(1000),
             server_inputs(),
             signer(Kind::P256),
         )
@@ -1935,10 +1911,7 @@ fn early_data_beyond_the_budget_is_bad_record_mac() {
     ch.set(45, vec8(&[1]));
     ch.set(42, vec![]);
     let mut s = Server::new(
-        ServerConfig {
-            max_skipped_early_data: 100,
-            ..server_config()
-        },
+        server_config().with_max_skipped_early_data(100),
         server_inputs(),
         signer(Kind::P256),
     )
@@ -2050,10 +2023,7 @@ fn alpn_and_server_name() {
     });
     let mut c = Client::new(cfg, client_inputs(&[]), verifier(Kind::P256)).unwrap();
     let mut s = Server::new(
-        ServerConfig {
-            alpn: vec![b"http/1.1".to_vec()],
-            ..server_config()
-        },
+        server_config().with_alpn(vec![b"http/1.1".to_vec()]),
         server_inputs(),
         signer(Kind::P256),
     )
@@ -2615,12 +2585,7 @@ fn trace_server(t: &[Block], hrr: bool, compat: bool) {
     let sfin = val(t, "server", "construct a Finished", 0, "Finished");
     let cfin = val(t, "client", "construct a Finished", 0, "Finished");
     // The server's ephemeral key and random come from the trace.
-    let mut inputs = ServerInputs {
-        random: sh[6..38].try_into().unwrap(),
-        x25519_secret: None,
-        p256_secret: None,
-        p384_secret: None,
-    };
+    let mut inputs = ServerInputs::new(sh[6..38].try_into().unwrap());
     let group = if hrr {
         inputs.p256_secret = Some(
             val(t, "server", "create an ephemeral P-256", 0, "private key")
@@ -2636,13 +2601,11 @@ fn trace_server(t: &[Block], hrr: bool, compat: bool) {
         );
         NamedGroup::X25519
     };
-    let mut cfg = ServerConfig {
-        cipher_suites: vec![CipherSuite::AES_128_GCM_SHA256],
-        groups: vec![group],
-        certificate_chain: vec![],
-        extensions: trace_extensions(&ee),
-        ..ServerConfig::default()
-    };
+    let mut cfg = ServerConfig::default()
+        .with_cipher_suites(vec![CipherSuite::AES_128_GCM_SHA256])
+        .with_groups(vec![group])
+        .with_certificate_chain(vec![])
+        .with_extensions(trace_extensions(&ee));
     // The chain is the certificate of the trace, read back out of its Certificate message (opaque octets).
     let body = &cert[4..];
     assert_eq!(body[0], 0);
@@ -2832,23 +2795,16 @@ fn rfc8448_server_over_records_sends_the_trace_records() {
         );
         let body = &cert[4..];
         let cl = (usize::from(body[4]) << 16) | (usize::from(body[5]) << 8) | usize::from(body[6]);
-        let cfg = ServerConfig {
-            cipher_suites: vec![CipherSuite::AES_128_GCM_SHA256],
-            groups: vec![NamedGroup::X25519],
-            certificate_chain: vec![body[7..7 + cl].to_vec()],
-            extensions: trace_extensions(&ee),
-            ..ServerConfig::default()
-        };
-        let inputs = ServerInputs {
-            random: sh[6..38].try_into().unwrap(),
-            x25519_secret: Some(
-                val(t, "server", "create an ephemeral x25519", 0, "private key")
-                    .try_into()
-                    .unwrap(),
-            ),
-            p256_secret: None,
-            p384_secret: None,
-        };
+        let cfg = ServerConfig::default()
+            .with_cipher_suites(vec![CipherSuite::AES_128_GCM_SHA256])
+            .with_groups(vec![NamedGroup::X25519])
+            .with_certificate_chain(vec![body[7..7 + cl].to_vec()])
+            .with_extensions(trace_extensions(&ee));
+        let inputs = ServerInputs::new(sh[6..38].try_into().unwrap()).with_x25519_secret(Some(
+            val(t, "server", "create an ephemeral x25519", 0, "private key")
+                .try_into()
+                .unwrap(),
+        ));
         let mut s = Server::new(cfg, inputs, trace_signer(&cv)).unwrap();
         s.handle_input(&ch).unwrap();
         let out = s.take_output();
@@ -2939,12 +2895,10 @@ fn credential_server(
     creds: Vec<ServerCredential<AnySigner>>,
     policy: UnrecognizedNamePolicy,
 ) -> Server<AnySigner> {
-    let cfg = ServerConfig {
-        cipher_suites: vec![CipherSuite(0x1301)],
-        groups: vec![NamedGroup(0x001d)],
-        unrecognized_name: policy,
-        ..ServerConfig::default()
-    };
+    let cfg = ServerConfig::default()
+        .with_cipher_suites(vec![CipherSuite(0x1301)])
+        .with_groups(vec![NamedGroup(0x001d)])
+        .with_unrecognized_name(policy);
     Server::new_with_credentials(
         cfg,
         server_inputs(),
@@ -3154,10 +3108,7 @@ fn a_caller_hook_chooses_the_credential_and_its_failures_are_fatal() {
     // The hook ignores the name and takes credential 1.
     let mut c = named_client("a.test", &BOTH_EC, Kind::P384);
     let mut s = credential_server(three_credentials(), UnrecognizedNamePolicy::Abort)
-        .with_credential_selector(hook(Ok(CredentialChoice {
-            index: 1,
-            name_used: false,
-        })));
+        .with_credential_selector(hook(Ok(CredentialChoice::new(1, false))));
     run(&mut c, &mut s, usize::MAX);
     assert_eq!(c.handshake().authenticator().chain, chain_of(2));
     assert_eq!(
@@ -3183,13 +3134,7 @@ fn a_caller_hook_chooses_the_credential_and_its_failures_are_fatal() {
     // Its alert is the connection's alert; an index out of range is an internal error.
     for (answer, want) in [
         (Err(Alert::AccessDenied), Alert::AccessDenied),
-        (
-            Ok(CredentialChoice {
-                index: 3,
-                name_used: true,
-            }),
-            Alert::InternalError,
-        ),
+        (Ok(CredentialChoice::new(3, true)), Alert::InternalError),
     ] {
         let mut c = named_client("a.test", &BOTH_EC, Kind::P256);
         let mut s = credential_server(three_credentials(), UnrecognizedNamePolicy::Abort)
@@ -3201,11 +3146,9 @@ fn a_caller_hook_chooses_the_credential_and_its_failures_are_fatal() {
 /// A hello retry round trip asks the selector once: the second ClientHello repeats every extension that matters.
 #[test]
 fn the_selector_is_asked_once_across_a_hello_retry_request() {
-    let scfg = ServerConfig {
-        cipher_suites: vec![CipherSuite(0x1301)],
-        groups: vec![NamedGroup(0x001d)],
-        ..ServerConfig::default()
-    };
+    let scfg = ServerConfig::default()
+        .with_cipher_suites(vec![CipherSuite(0x1301)])
+        .with_groups(vec![NamedGroup(0x001d)]);
     let mut cfg2 = client_cfg(0x1301, &[0x0017]);
     cfg2.server_name = Some("a.test".into());
     cfg2.supported_groups = vec![0x0017, 0x001d];

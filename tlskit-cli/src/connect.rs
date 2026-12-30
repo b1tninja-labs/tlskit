@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use tlskit::auth::{Authenticator, ProtocolVersion};
 use tlskit::resume::{
-    KdfHash, MemorySessionStore, Policy12, Secret, Session12, SessionStore, Ticket12, Ticket13,
+    KdfHash, MemorySessionStore, Policy12, Session12, SessionStore, Ticket12, Ticket13,
 };
 use tlskit::rsa::RsaVerifyPolicy;
 use tlskit::tls;
@@ -992,20 +992,14 @@ fn load_store(
                 body.extend_from_slice(t);
                 Ticket12::decode(&body, created).ok().flatten()
             });
-            store.insert12(
-                Session12 {
-                    session_id: session_id.clone(),
-                    main_secret: Secret::new(main_secret.clone()),
-                    suite: *suite,
-                    extended_main_secret: *ems,
-                    created_at_ms: created,
-                    server_name: server.clone(),
-                    ticket,
-                    // The facade this command drives never asks for `max_fragment_length`.
-                    max_fragment_length: None,
-                },
-                cfg_now,
-            );
+            // The file's parser already refused a `session_id` or `main_secret` of another length.
+            if let Ok(mut session) =
+                Session12::new(session_id, main_secret, *suite, *ems, server, created)
+            {
+                // The facade this command drives never asks for `max_fragment_length`, which stays `None`.
+                session.ticket = ticket;
+                store.insert12(session, cfg_now);
+            }
         }
     }
     store

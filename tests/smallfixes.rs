@@ -94,12 +94,10 @@ fn hello_ext(ch: &[u8], typ: u16) -> Option<Vec<u8>> {
 }
 
 fn cfg() -> Config {
-    Config {
-        server_name: Some("example.test".into()),
-        cipher_suites: vec![CipherSuite(0xc02b)],
-        groups: vec![NamedGroup(X25519)],
-        ..Config::default()
-    }
+    Config::default()
+        .with_server_name(Some("example.test".into()))
+        .with_cipher_suites(vec![CipherSuite(0xc02b)])
+        .with_groups(vec![NamedGroup(X25519)])
 }
 
 /// The body of a `CertificateStatus`: `ocsp(1)` and an `OCSPResponse<1..2^24-1>`.
@@ -147,10 +145,7 @@ fn scripted(
 // ---------------------------------------------------------------------------------------------------- ALPN
 
 fn alpn_cfg() -> Config {
-    Config {
-        alpn: vec![b"http/1.1".to_vec(), b"h2".to_vec()],
-        ..cfg()
-    }
+    cfg().with_alpn(vec![b"http/1.1".to_vec(), b"h2".to_vec()])
 }
 
 #[test]
@@ -246,25 +241,24 @@ fn the_legacy_client_refuses_an_alpn_answer_it_did_not_offer() {
     use tlskit::tls12_msg::{ClientHelloParams, encode_client_hello};
     let run = |answer: &[u8]| {
         let random32 = [1u8; 32];
-        let hello = encode_client_hello(&ClientHelloParams {
-            random: &random32,
-            session_id: &[],
-            suites: &[CipherSuite::ECDHE_RSA_AES_128_CBC_SHA],
-            server_name: None,
-            groups: &[NamedGroup::SECP256R1],
-            signature_schemes: &[tlskit::auth::SignatureScheme::RSA_PKCS1_SHA256],
-            offer_tls13: false,
-            fallback_scsv: false,
-        })
+        let hello = encode_client_hello(&ClientHelloParams::new(
+            &random32,
+            &[],
+            &[CipherSuite::ECDHE_RSA_AES_128_CBC_SHA],
+            &[NamedGroup::SECP256R1],
+            &[tlskit::auth::SignatureScheme::RSA_PKCS1_SHA256],
+        ))
         .unwrap();
         let mut cfg = LegacyConfig::deprecated_opt_in();
         cfg.cipher_suites = vec![CipherSuite::ECDHE_RSA_AES_128_CBC_SHA];
         let mut c = Legacy::continue_after_client_hello(
             cfg,
-            Offered {
-                extended_master_secret: false,
-                extensions: vec![ALPN],
-                alpn: Some(alpn_data(&[b"http/1.1", b"h2"])),
+            {
+                let mut value = Offered::default();
+                value.extended_master_secret = false;
+                value.extensions = vec![ALPN];
+                value.alpn = Some(alpn_data(&[b"http/1.1", b"h2"]));
+                value
             },
             random_legacy(2),
             Wrap::default(),
@@ -319,10 +313,7 @@ fn random_legacy(seed: u64) -> Box<dyn tlskit::tls12::Random + Send> {
 // ---------------------------------------------------------------------------------------------------- CertificateStatus (client)
 
 fn status_cfg() -> Config {
-    Config {
-        request_certificate_status: true,
-        ..cfg()
-    }
+    cfg().with_request_certificate_status(true)
 }
 
 #[test]

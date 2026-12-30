@@ -512,10 +512,7 @@ fn a_legacy_session_without_the_extension_stays_out_of_a_combined_hello() {
         let mut b = legacy_builder(ceiling);
         b.resumption = true;
         b.session_store = Some(store.clone());
-        b.session_policy = Policy12 {
-            allow_legacy_without_ems: true,
-            ..Policy12::default()
-        };
+        b.session_policy = Policy12::default().with_allow_legacy_without_ems(true);
         b.build().unwrap()
     };
     let legacy_only = config(ProtocolVersion::Tls11);

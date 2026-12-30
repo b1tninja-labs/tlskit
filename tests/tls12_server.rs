@@ -145,12 +145,10 @@ fn engine(cfg: ServerConfig) -> ServerHandshake {
 // ---- the real client against the real server, over records ----------------------------------------------------------
 
 fn client_config(suite: u16, group: u16) -> Config {
-    Config {
-        server_name: Some("example.test".into()),
-        cipher_suites: vec![CipherSuite(suite)],
-        groups: vec![NamedGroup(group)],
-        ..Config::default()
-    }
+    Config::default()
+        .with_server_name(Some("example.test".into()))
+        .with_cipher_suites(vec![CipherSuite(suite)])
+        .with_groups(vec![NamedGroup(group)])
 }
 
 /// Moves octets between the two ends until both are silent, delivering `chunk` octets at a time. The first error
@@ -2293,11 +2291,9 @@ fn alpn_is_negotiated_again_on_resumption() {
         let resume = Resume12::from_store(store, "example.test", policy, 2_000);
         let mut client =
             Client::new_resuming(cfg, random(seed), TestAuth::default(), resume).unwrap();
-        let resumption = Resumption12 {
-            ticket_keys: Some(TicketKey::new([5; 32]).into()),
-            now_ms: 2_000,
-            ..Resumption12::default()
-        };
+        let resumption = Resumption12::default()
+            .with_ticket_keys(Some(TicketKey::new([5; 32]).into()))
+            .with_now_ms(2_000);
         let mut s = Server::new(alpn_cfg(&["h2", "http/1.1"]), random(seed + 1))
             .unwrap()
             .with_resumption(resumption);

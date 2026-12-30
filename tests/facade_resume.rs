@@ -116,19 +116,15 @@ fn ticket_key() -> TicketKey {
 }
 
 fn server13(group_list: &[u16], alpn: &[&str], resume: Option<Resumption13>, seed: u8) -> Srv {
-    let cfg = ServerConfig13 {
-        cipher_suites: vec![CipherSuite(0x1301)],
-        groups: group_list.iter().copied().map(NamedGroup).collect(),
-        certificate_chain: fake_chain(),
-        alpn: alpn.iter().map(|a| a.as_bytes().to_vec()).collect(),
-        ..ServerConfig13::default()
-    };
-    let inputs = ServerInputs {
-        random: [seed; 32],
-        x25519_secret: Some([0x21; 32]),
-        p256_secret: Some([0x22; 32]),
-        p384_secret: Some([0x23; 48]),
-    };
+    let cfg = ServerConfig13::default()
+        .with_cipher_suites(vec![CipherSuite(0x1301)])
+        .with_groups(group_list.iter().copied().map(NamedGroup).collect())
+        .with_certificate_chain(fake_chain())
+        .with_alpn(alpn.iter().map(|a| a.as_bytes().to_vec()).collect());
+    let inputs = ServerInputs::new([seed; 32])
+        .with_x25519_secret(Some([0x21; 32]))
+        .with_p256_secret(Some([0x22; 32]))
+        .with_p384_secret(Some([0x23; 48]));
     let mut s = Server13::new(cfg, inputs, Sig13).expect("server 1.3");
     if let Some(r) = resume {
         s = s.with_resumption(r).expect("resumption");
@@ -163,12 +159,10 @@ fn server12(suite: u16, resume: Option<Resumption12>) -> Srv {
 }
 
 fn res12(cache: Option<&SessionCache12>, tickets: bool, now: u64) -> Resumption12 {
-    Resumption12 {
-        cache: cache.cloned(),
-        ticket_keys: tickets.then(|| ticket_key().into()),
-        now_ms: now,
-        ..Resumption12::default()
-    }
+    Resumption12::default()
+        .with_cache(cache.cloned())
+        .with_ticket_keys(tickets.then(|| ticket_key().into()))
+        .with_now_ms(now)
 }
 
 // ---------------------------------------------------------------------------------------------------- clients
@@ -180,12 +174,10 @@ fn store() -> Store {
 }
 
 fn builder(store: Option<&Store>, resumption: bool) -> ConfigBuilder {
-    ConfigBuilder {
-        server_name: Some(NAME.into()),
-        resumption,
-        session_store: store.map(common::Locked::handle),
-        ..tlskit::tls::Config::builder()
-    }
+    tlskit::tls::Config::builder()
+        .with_server_name(Some(NAME.into()))
+        .with_resumption(resumption)
+        .with_session_store(store.map(common::Locked::handle))
 }
 
 fn client(b: ConfigBuilder, seed: u64, now: u64) -> Client<FAuth> {
@@ -660,10 +652,7 @@ fn tls12_a_session_without_the_extended_main_secret_is_never_resumed_when_it_is_
         b.ceiling = ProtocolVersion::Tls12;
         b.cipher_suites.retain(|c| !(0x1301..=0x1305).contains(c));
         b.extended_main_secret = ems;
-        b.session_policy = Policy12 {
-            allow_legacy_without_ems: true,
-            ..Policy12::default()
-        };
+        b.session_policy = Policy12::default().with_allow_legacy_without_ems(true);
         let mut c = client(b, seed, T0 + 1);
         let mut cfg = ServerConfig12::new(vec![Credential::ecdhe(
             chain(),
@@ -843,19 +832,11 @@ fn the_engine_clients_report_the_same() {
     // tls13::Client and tls12::Client carry the accessors too (the CLI drives them directly for nothing now, but
     // an application that picked an engine wants the group as well).
     use tlskit::tls13::{Client as C13, ClientInputs, Config as Cfg13};
-    let inputs = ClientInputs {
-        random: [1; 32],
-        legacy_session_id: Vec::new(),
-        x25519_secret: Some([2; 32]),
-        p256_secret: None,
-        p384_secret: None,
-    };
-    let cfg = Cfg13 {
-        server_name: Some(NAME.into()),
-        supported_groups: vec![X25519],
-        key_share_groups: vec![NamedGroup(X25519)],
-        ..Cfg13::default()
-    };
+    let inputs = ClientInputs::new([1; 32], Vec::new()).with_x25519_secret(Some([2; 32]));
+    let cfg = Cfg13::default()
+        .with_server_name(Some(NAME.into()))
+        .with_supported_groups(vec![X25519])
+        .with_key_share_groups(vec![NamedGroup(X25519)]);
     let mut c = C13::new(cfg, inputs, FAuth::default()).unwrap();
     assert_eq!(
         (
@@ -885,10 +866,7 @@ fn the_engine_clients_report_the_same() {
     assert_eq!(c.alpn_protocol(), None);
 
     use tlskit::tls12::{Client as C12, Config as Cfg12};
-    let cfg = Cfg12 {
-        server_name: Some(NAME.into()),
-        ..Cfg12::default()
-    };
+    let cfg = Cfg12::default().with_server_name(Some(NAME.into()));
     let mut c = C12::new(cfg, random(5), FAuth::default()).unwrap();
     let mut s = server12(0xc02b, None);
     for _ in 0..10 {
@@ -1217,19 +1195,11 @@ fn tls12_has_no_key_update() {
 #[test]
 fn tls13_engine_client_key_update() {
     use tlskit::tls13::{Client as C13, ClientInputs, Config as Cfg13};
-    let inputs = ClientInputs {
-        random: [1; 32],
-        legacy_session_id: Vec::new(),
-        x25519_secret: Some([2; 32]),
-        p256_secret: None,
-        p384_secret: None,
-    };
-    let cfg = Cfg13 {
-        server_name: Some(NAME.into()),
-        supported_groups: vec![X25519],
-        key_share_groups: vec![NamedGroup(X25519)],
-        ..Cfg13::default()
-    };
+    let inputs = ClientInputs::new([1; 32], Vec::new()).with_x25519_secret(Some([2; 32]));
+    let cfg = Cfg13::default()
+        .with_server_name(Some(NAME.into()))
+        .with_supported_groups(vec![X25519])
+        .with_key_share_groups(vec![NamedGroup(X25519)]);
     let mut c = C13::new(cfg, inputs, FAuth::default()).unwrap();
     assert!(c.key_update(false).is_err(), "before the handshake");
     let mut s = server13(&[X25519], &[], None, 1);

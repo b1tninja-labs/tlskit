@@ -117,6 +117,7 @@ impl MaxFragmentLength {
 
 /// The key exchange a cipher suite uses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum KeyExchange {
     /// ECDHE with an ECDSA-signed `ServerKeyExchange` (RFC 8422 section 2.1).
     EcdheEcdsa,
@@ -128,6 +129,7 @@ pub enum KeyExchange {
 
 /// The record protection a cipher suite uses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Bulk {
     /// `AEAD_AES_128_GCM` (RFC 5288 section 3).
     Aes128Gcm,
@@ -221,6 +223,7 @@ impl Bulk {
 
 /// The hash underlying the PRF and the Finished computation of a suite.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PrfHash {
     /// SHA-256.
     Sha256,
@@ -230,6 +233,7 @@ pub enum PrfHash {
 
 /// What a cipher suite is made of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SuiteParams {
     /// The key exchange.
     pub kx: KeyExchange,
@@ -348,6 +352,7 @@ pub fn split_handshake(msg: &[u8]) -> Result<(u8, &[u8])> {
 
 /// What the `ClientHello` offers.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct ClientHelloParams<'a> {
     /// `ClientHello.random`.
     pub random: &'a [u8; 32],
@@ -366,6 +371,42 @@ pub struct ClientHelloParams<'a> {
     /// Append `TLS_FALLBACK_SCSV` after every other suite (RFC 7507 section 4): this hello retries after a failed
     /// attempt at a higher version.
     pub fallback_scsv: bool,
+}
+
+impl<'a> ClientHelloParams<'a> {
+    /// An offer with no server name, no TLS 1.3 and no fallback value.
+    #[must_use]
+    pub fn new(
+        random: &'a [u8; 32],
+        session_id: &'a [u8],
+        suites: &'a [CipherSuite],
+        groups: &'a [NamedGroup],
+        signature_schemes: &'a [SignatureScheme],
+    ) -> Self {
+        Self {
+            random,
+            session_id,
+            suites,
+            server_name: None,
+            groups,
+            signature_schemes,
+            offer_tls13: false,
+            fallback_scsv: false,
+        }
+    }
+}
+
+impl<'a> ClientHelloParams<'a> {
+    crate::setters! {
+        with_random => random: &'a [u8; 32],
+        with_session_id => session_id: &'a [u8],
+        with_suites => suites: &'a [CipherSuite],
+        with_server_name => server_name: Option<&'a str>,
+        with_groups => groups: &'a [NamedGroup],
+        with_signature_schemes => signature_schemes: &'a [SignatureScheme],
+        with_offer_tls13 => offer_tls13: bool,
+        with_fallback_scsv => fallback_scsv: bool,
+    }
 }
 
 /// `TLS_FALLBACK_SCSV`, a signalling value and not a suite (RFC 7507 section 2).

@@ -55,12 +55,10 @@ fn keys(suite: u16, mac: &[u8], k: &(Vec<u8>, Vec<u8>)) -> Tls12WriteKeys {
 }
 
 fn config(suite: u16, ems: bool) -> Config {
-    Config {
-        server_name: Some("example.test".into()),
-        cipher_suites: vec![CipherSuite(suite)],
-        require_extended_master_secret: ems,
-        ..Config::default()
-    }
+    Config::default()
+        .with_server_name(Some("example.test".into()))
+        .with_cipher_suites(vec![CipherSuite(suite)])
+        .with_require_extended_master_secret(ems)
 }
 
 fn read_all(rx: &mut Tls12Receiver, bytes: &mut Vec<u8>) -> Vec<Received> {

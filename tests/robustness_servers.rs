@@ -680,10 +680,7 @@ impl SharedCache12 for ReadOnce {
 }
 
 fn resumption12(f: &Flavor12) -> Option<Resumption12> {
-    let mut r = Resumption12 {
-        now_ms: T1,
-        ..Resumption12::default()
-    };
+    let mut r = Resumption12::default().with_now_ms(T1);
     match f {
         Flavor12::Ticket => r.ticket_keys = Some(TicketKey::new([0x7e; 32]).into()),
         Flavor12::SessionId(state) => {
@@ -762,13 +759,11 @@ fn handshake12(
     tls12::Handshake,
     s12::ServerHandshake,
 ) {
-    let cfg = tls12::Config {
-        server_name: Some("example.test".into()),
-        cipher_suites: vec![Cs12(suite)],
-        groups: vec![Ng12(group)],
-        allow_rsa_key_transport: matches!(suite, 0x009c | 0x009d),
-        ..tls12::Config::default()
-    };
+    let cfg = tls12::Config::default()
+        .with_server_name(Some("example.test".into()))
+        .with_cipher_suites(vec![Cs12(suite)])
+        .with_groups(vec![Ng12(group)])
+        .with_allow_rsa_key_transport(matches!(suite, 0x009c | 0x009d));
     let rng = tls12_support::random(1);
     let (mut c, ch) = match resume {
         Some(r) => tls12::Handshake::new_resuming(cfg, rng, r).unwrap(),
@@ -1206,12 +1201,10 @@ impl Authenticator for AcceptAll13 {
 }
 
 fn server_inputs13() -> tls13::ServerInputs {
-    tls13::ServerInputs {
-        random: [0x5a; 32],
-        x25519_secret: Some([0x21; 32]),
-        p256_secret: Some([0x22; 32]),
-        p384_secret: Some([0x23; 48]),
-    }
+    tls13::ServerInputs::new([0x5a; 32])
+        .with_x25519_secret(Some([0x21; 32]))
+        .with_p256_secret(Some([0x22; 32]))
+        .with_p384_secret(Some([0x23; 48]))
 }
 
 const T0: u64 = 1_000_000;
@@ -1262,13 +1255,10 @@ impl Authenticator for AcceptClient {
 }
 
 fn client_inputs13(sid: &[u8]) -> tls13::ClientInputs {
-    tls13::ClientInputs {
-        random: [0x31; 32],
-        legacy_session_id: sid.to_vec(),
-        x25519_secret: Some([0x32; 32]),
-        p256_secret: Some([0x33; 32]),
-        p384_secret: Some([0x34; 48]),
-    }
+    tls13::ClientInputs::new([0x31; 32], sid.to_vec())
+        .with_x25519_secret(Some([0x32; 32]))
+        .with_p256_secret(Some([0x33; 32]))
+        .with_p384_secret(Some([0x34; 48]))
 }
 
 /// What the script adds to the certificate handshake.
@@ -1304,13 +1294,13 @@ struct Shape13 {
 }
 
 fn cfg13s(sh: &Shape13) -> tls13::ServerConfig {
-    tls13::ServerConfig {
-        cipher_suites: vec![tls13::CipherSuite(sh.suite)],
-        groups: vec![tls13::NamedGroup(sh.server_group)],
-        certificate_chain: common::tls13_peer::fake_chain(),
-        retry_cookie: sh.cookie.then(|| b"stateless-cookie".to_vec()),
-        max_skipped_early_data: 300,
-        client_auth: match sh.flavor {
+    tls13::ServerConfig::default()
+        .with_cipher_suites(vec![tls13::CipherSuite(sh.suite)])
+        .with_groups(vec![tls13::NamedGroup(sh.server_group)])
+        .with_certificate_chain(common::tls13_peer::fake_chain())
+        .with_retry_cookie(sh.cookie.then(|| b"stateless-cookie".to_vec()))
+        .with_max_skipped_early_data(300)
+        .with_client_auth(match sh.flavor {
             Flavor::ClientAuth => Some(ClientAuthConfig::required()),
             Flavor::ClientAuthDeclined => Some(ClientAuthConfig::optional()),
             Flavor::PostHandshakeAuth => {
@@ -1319,9 +1309,7 @@ fn cfg13s(sh: &Shape13) -> tls13::ServerConfig {
                 Some(c)
             }
             _ => None,
-        },
-        ..tls13::ServerConfig::default()
-    }
+        })
 }
 
 /// The octets of the server's ML-KEM key pair, or of the client's (`seed` tells them apart): the X25519 key and the
@@ -1418,18 +1406,12 @@ fn stream_server13(sh: &Shape13) -> tls13::Server<Cheap13> {
 
 /// A full handshake at `T0` that leaves a ticket, one that allows 0-RTT when `early`.
 fn ticket_store(sh: &Shape13, early: bool) -> MemorySessionStore {
-    let mut cfg = tls13::Config {
-        server_name: Some("example.test".into()),
-        cipher_suites: vec![tls13::CipherSuite(sh.suite)],
-        ..tls13::Config::default()
-    };
+    let mut cfg = tls13::Config::default()
+        .with_server_name(Some("example.test".into()))
+        .with_cipher_suites(vec![tls13::CipherSuite(sh.suite)]);
     cfg.extensions
         .push(ClientExtension::PskKeyExchangeModes(vec![1]));
-    let resume = ResumeConfig {
-        ticket: None,
-        now_ms: T0,
-        store_tickets: true,
-    };
+    let resume = ResumeConfig::off().with_now_ms(T0).with_store_tickets(true);
     let mut c =
         tls13::Client::new_with_resumption(cfg, client_inputs13(&[]), AcceptAll13, resume).unwrap();
     let plain = Shape13 {
@@ -1474,13 +1456,11 @@ struct Script13 {
 }
 
 fn script13(sh: Shape13) -> Script13 {
-    let mut cfg = tls13::Config {
-        server_name: Some("example.test".into()),
-        cipher_suites: vec![tls13::CipherSuite(sh.suite)],
-        key_share_groups: vec![tls13::NamedGroup(sh.client_group)],
-        compatibility_mode: sh.compat,
-        ..tls13::Config::default()
-    };
+    let mut cfg = tls13::Config::default()
+        .with_server_name(Some("example.test".into()))
+        .with_cipher_suites(vec![tls13::CipherSuite(sh.suite)])
+        .with_key_share_groups(vec![tls13::NamedGroup(sh.client_group)])
+        .with_compatibility_mode(sh.compat);
     if sh.client_group == X25519_MLKEM768 {
         cfg.supported_groups.insert(0, X25519_MLKEM768);
     }
@@ -1502,17 +1482,11 @@ fn script13(sh: Shape13) -> Script13 {
     let mut c = if ticketed {
         // The ticket of a full handshake against this shape's server (0-RTT allowed when the shape offers it).
         let mut store = ticket_store(&sh, early);
-        let psk = PskConfig {
-            early_data: early,
-            ..PskConfig::default()
-        };
+        let psk = PskConfig::default().with_early_data(early);
         let resume = ResumeConfig::from_store(&mut store, "example.test", T1);
         tls13::Handshake::new_with_psks(cfg, inputs, AcceptAll13, resume, psk).unwrap()
     } else if sh.flavor == Flavor::ExternalPsk {
-        let psk = PskConfig {
-            external: vec![external_psk()],
-            ..PskConfig::default()
-        };
+        let psk = PskConfig::default().with_external(vec![external_psk()]);
         tls13::Handshake::new_with_psks(cfg, inputs, AcceptAll13, ResumeConfig::off(), psk).unwrap()
     } else {
         let extra = kem_extra(sh.client_group, 0x20);
@@ -2600,23 +2574,24 @@ fn server_configurations_survive_hostile_values() {
             let l = rng.below(70_000);
             rng.bytes(l)
         });
-        let cfg = tls13::ServerConfig {
-            cipher_suites: suites,
-            groups,
-            certificate_chain: chain,
-            extensions: exts,
-            retry_cookie: cookie,
-            alpn: (0..rng.below(4))
+        let cfg = {
+            let mut value = tls13::ServerConfig::default();
+            value.cipher_suites = suites;
+            value.groups = groups;
+            value.certificate_chain = chain;
+            value.extensions = exts;
+            value.retry_cookie = cookie;
+            value.alpn = (0..rng.below(4))
                 .map(|_| {
                     let l = rng.below(300);
                     rng.bytes(l)
                 })
-                .collect(),
-            server_names: (0..rng.below(3))
+                .collect();
+            value.server_names = (0..rng.below(3))
                 .map(|_| "é".repeat(rng.below(40)))
-                .collect(),
-            max_skipped_early_data: [0usize, 1, usize::MAX][rng.below(3)],
-            ..tls13::ServerConfig::default()
+                .collect();
+            value.max_skipped_early_data = [0usize, 1, usize::MAX][rng.below(3)];
+            value
         };
         guard(
             "tls13_server::ServerConfig",

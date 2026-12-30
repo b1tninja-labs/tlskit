@@ -75,12 +75,10 @@ fn signer() -> EcdsaSigner {
 }
 
 fn builder(floor: ProtocolVersion, ceiling: ProtocolVersion) -> ConfigBuilder {
-    let mut b = ConfigBuilder {
-        server_name: Some(NAME.into()),
-        floor,
-        ceiling,
-        ..Config::builder()
-    };
+    let mut b = Config::builder()
+        .with_server_name(Some(NAME.into()))
+        .with_floor(floor)
+        .with_ceiling(ceiling);
     b.cipher_suites.retain(|s| {
         let is13 = (0x1301..=0x1305).contains(s);
         (!is13 || ceiling == ProtocolVersion::Tls13) && (is13 || floor <= ProtocolVersion::Tls12)
@@ -93,19 +91,14 @@ fn client(config: Config) -> tls::Client<Any> {
 }
 
 fn config13() -> ServerConfig13 {
-    ServerConfig13 {
-        certificate_chain: chain(),
-        ..ServerConfig13::default()
-    }
+    ServerConfig13::default().with_certificate_chain(chain())
 }
 
 fn inputs() -> ServerInputs {
-    ServerInputs {
-        random: [0x5a; 32],
-        x25519_secret: Some([0x21; 32]),
-        p256_secret: Some([0x22; 32]),
-        p384_secret: Some([0x23; 48]),
-    }
+    ServerInputs::new([0x5a; 32])
+        .with_x25519_secret(Some([0x21; 32]))
+        .with_p256_secret(Some([0x22; 32]))
+        .with_p384_secret(Some([0x23; 48]))
 }
 
 fn server13(cfg: ServerConfig13) -> Server13<EcdsaSigner> {
@@ -524,10 +517,10 @@ fn a_legacy_handshake_reports_its_server_hello_extensions() {
     use tlskit::tls10_server::{
         Credential as Credential10, Server as Server10, ServerConfig as ServerConfig10, ServerKey,
     };
-    let credential = Credential10 {
-        chain: chain(),
-        key: ServerKey::EcdsaP256(p256::SecretKey::from_bytes(&[0x42; 32]).unwrap()),
-    };
+    let credential = Credential10::new(
+        chain(),
+        ServerKey::EcdsaP256(p256::SecretKey::from_bytes(&[0x42; 32]).unwrap()),
+    );
     let mut c = client(
         Config::builder()
             .with_legacy_tls(ProtocolVersion::Tls10)

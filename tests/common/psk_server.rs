@@ -153,20 +153,14 @@ impl Authenticator for CountAuth {
 }
 
 pub fn inputs() -> ClientInputs {
-    ClientInputs {
-        random: [0x11; 32],
-        legacy_session_id: Vec::new(),
-        x25519_secret: Some([0x22; 32]),
-        p256_secret: Some([0x33; 32]),
-        p384_secret: Some([0x44; 48]),
-    }
+    ClientInputs::new([0x11; 32], Vec::new())
+        .with_x25519_secret(Some([0x22; 32]))
+        .with_p256_secret(Some([0x33; 32]))
+        .with_p384_secret(Some([0x44; 48]))
 }
 
 pub fn config() -> Config {
-    Config {
-        server_name: Some("example.test".into()),
-        ..Config::default()
-    }
+    Config::default().with_server_name(Some("example.test".into()))
 }
 
 pub fn drain<A: Authenticator>(h: &mut Handshake<A>) -> Vec<Action> {

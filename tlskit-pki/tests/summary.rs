@@ -53,11 +53,7 @@ fn the_rsa_certificate_summary_matches_openssl() {
     assert_eq!(s.san_other, 1); // the rfc822Name a@example.test
     assert_eq!(
         s.basic_constraints,
-        Some(BasicConstraints {
-            ca: true,
-            path_len: Some(2),
-            critical: true
-        })
+        Some(BasicConstraints::new(true, Some(2), true))
     );
     assert!(s.warnings.is_empty(), "{:?}", s.warnings);
 }
@@ -77,11 +73,7 @@ fn ec_certificates_summarise() {
     assert_eq!(s.subject, "OU=Unit+CN=p256.example.test");
     assert_eq!(
         s.basic_constraints,
-        Some(BasicConstraints {
-            ca: true,
-            path_len: None,
-            critical: true
-        })
+        Some(BasicConstraints::new(true, None, true))
     );
     let s = summary::summarize(&der_of(P384_CRT)).unwrap();
     assert_eq!(s.subject, "CN=p384.example.test,L=Mitte,ST=Berlin,C=DE");
@@ -112,11 +104,7 @@ fn the_rfc7468_figure_16_certificate() {
     assert_eq!(s.signature_algorithm, "1.2.840.10045.4.1"); // ecdsa-with-SHA1
     assert_eq!(
         s.basic_constraints,
-        Some(BasicConstraints {
-            ca: false,
-            path_len: None,
-            critical: true
-        })
+        Some(BasicConstraints::new(false, None, true))
     );
 }
 
@@ -228,11 +216,7 @@ fn a_leaf_has_its_own_subject_and_its_issuers_name() {
     assert_eq!(s.public_key, "EC P-256");
     assert_eq!(
         s.basic_constraints,
-        Some(BasicConstraints {
-            ca: false,
-            path_len: None,
-            critical: true
-        })
+        Some(BasicConstraints::new(false, None, true))
     );
     assert_eq!(s.san, vec![SanEntry::Dns("leaf.example.test".into())]);
 }

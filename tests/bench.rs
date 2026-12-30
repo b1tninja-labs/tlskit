@@ -294,12 +294,10 @@ fn connect_datagram(c: &mut impl Datagram, s: &mut impl Datagram) {
 // ---- construction -------------------------------------------------------------------------------------------------
 
 fn client13_config(suite: u16, group: u16, psk: bool) -> tls13::Config {
-    let mut cfg = tls13::Config {
-        server_name: Some(NAME.into()),
-        cipher_suites: vec![tls13::CipherSuite(suite)],
-        key_share_groups: vec![tls13::NamedGroup(group)],
-        ..tls13::Config::default()
-    };
+    let mut cfg = tls13::Config::default()
+        .with_server_name(Some(NAME.into()))
+        .with_cipher_suites(vec![tls13::CipherSuite(suite)])
+        .with_key_share_groups(vec![tls13::NamedGroup(group)]);
     if psk {
         cfg.extensions
             .push(tls13::ClientExtension::PskKeyExchangeModes(vec![1]));
@@ -308,30 +306,23 @@ fn client13_config(suite: u16, group: u16, psk: bool) -> tls13::Config {
 }
 
 fn client13(cfg: tls13::Config, auth: Auth, store: &mut MemorySessionStore) -> tls13::Client<Auth> {
-    let inputs = tls13::ClientInputs {
-        random: [0x31; 32],
-        legacy_session_id: Vec::new(),
-        x25519_secret: Some([0x32; 32]),
-        p256_secret: Some([0x33; 32]),
-        p384_secret: Some([0x34; 48]),
-    };
+    let inputs = tls13::ClientInputs::new([0x31; 32], Vec::new())
+        .with_x25519_secret(Some([0x32; 32]))
+        .with_p256_secret(Some([0x33; 32]))
+        .with_p384_secret(Some([0x34; 48]));
     let resume = tls13::ResumeConfig::from_store(store, NAME, T0);
     tls13::Client::new_with_resumption(cfg, inputs, auth, resume).unwrap()
 }
 
 fn server13<S: Signer13>(suite: u16, group: u16, signer: S) -> tls13::Server<S> {
-    let cfg = tls13::ServerConfig {
-        cipher_suites: vec![tls13::CipherSuite(suite)],
-        groups: vec![tls13::NamedGroup(group)],
-        certificate_chain: fake_chain(),
-        ..tls13::ServerConfig::default()
-    };
-    let inputs = tls13::ServerInputs {
-        random: [0x5a; 32],
-        x25519_secret: Some([0x21; 32]),
-        p256_secret: Some([0x22; 32]),
-        p384_secret: Some([0x23; 48]),
-    };
+    let cfg = tls13::ServerConfig::default()
+        .with_cipher_suites(vec![tls13::CipherSuite(suite)])
+        .with_groups(vec![tls13::NamedGroup(group)])
+        .with_certificate_chain(fake_chain());
+    let inputs = tls13::ServerInputs::new([0x5a; 32])
+        .with_x25519_secret(Some([0x21; 32]))
+        .with_p256_secret(Some([0x22; 32]))
+        .with_p384_secret(Some([0x23; 48]));
     tls13::Server::new(cfg, inputs, signer).unwrap()
 }
 
@@ -381,11 +372,9 @@ fn pair10(
 }
 
 fn pair_dtls12(suite: u16, group: u16) -> (dtls::Client<Auth>, dtls_server::Server) {
-    let cfg = dtls::Config {
-        tls: config12(suite, group),
-        pmtu: 1500,
-        ..dtls::Config::default()
-    };
+    let cfg = dtls::Config::default()
+        .with_tls(config12(suite, group))
+        .with_pmtu(1500);
     let c = dtls::Client::new(cfg, random12(1), Auth::default(), 0).unwrap();
     let mut server = server12_config();
     server.cipher_suites = vec![tls12_msg::CipherSuite(suite)];
@@ -424,26 +413,13 @@ fn hybrid13() -> Duration {
     let t = Instant::now();
     let mut cfg = client13_config(0x1301, MLKEM768X25519, false);
     cfg.supported_groups = vec![MLKEM768X25519];
-    let inputs = tls13::ClientInputs {
-        random: [0x31; 32],
-        legacy_session_id: Vec::new(),
-        x25519_secret: None,
-        p256_secret: None,
-        p384_secret: None,
-    };
+    let inputs = tls13::ClientInputs::new([0x31; 32], Vec::new());
     let mut c = tls13::Client::new_with_groups(cfg, inputs, extra(0x41), Auth::default()).unwrap();
-    let cfg = tls13::ServerConfig {
-        cipher_suites: vec![tls13::CipherSuite(0x1301)],
-        groups: vec![tls13::NamedGroup(MLKEM768X25519)],
-        certificate_chain: fake_chain(),
-        ..tls13::ServerConfig::default()
-    };
-    let inputs = tls13::ServerInputs {
-        random: [0x5a; 32],
-        x25519_secret: None,
-        p256_secret: None,
-        p384_secret: None,
-    };
+    let cfg = tls13::ServerConfig::default()
+        .with_cipher_suites(vec![tls13::CipherSuite(0x1301)])
+        .with_groups(vec![tls13::NamedGroup(MLKEM768X25519)])
+        .with_certificate_chain(fake_chain());
+    let inputs = tls13::ServerInputs::new([0x5a; 32]);
     let mut s = tls13::Server::new_with_groups(cfg, inputs, extra(0x51), ecdsa_signer()).unwrap();
     connect(&mut c, &mut s);
     t.elapsed()

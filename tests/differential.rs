@@ -69,10 +69,7 @@ impl tls13::Signer for Cheap {
 }
 
 fn config13() -> tls13::ServerConfig {
-    tls13::ServerConfig {
-        certificate_chain: common::tls13_peer::fake_chain(),
-        ..tls13::ServerConfig::default()
-    }
+    tls13::ServerConfig::default().with_certificate_chain(common::tls13_peer::fake_chain())
 }
 
 fn config12() -> s12::ServerConfig {
@@ -83,12 +80,10 @@ fn config12() -> s12::ServerConfig {
 }
 
 fn inputs() -> tls13::ServerInputs {
-    tls13::ServerInputs {
-        random: [0x5a; 32],
-        x25519_secret: Some([0x21; 32]),
-        p256_secret: Some([0x22; 32]),
-        p384_secret: Some([0x23; 48]),
-    }
+    tls13::ServerInputs::new([0x5a; 32])
+        .with_x25519_secret(Some([0x21; 32]))
+        .with_p256_secret(Some([0x22; 32]))
+        .with_p384_secret(Some([0x23; 48]))
 }
 
 fn engine12(body: &[u8]) -> Verdict {

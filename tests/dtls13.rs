@@ -247,11 +247,10 @@ fn receiver_for(o: &Oracle) -> Dtls13Receiver {
 fn seal_oracle(o: &Oracle) -> Vec<u8> {
     let mut s = sender_for(o);
     let mut d = Datagram::new();
-    let options = SealOptions {
-        sequence_16: o.seq16,
-        omit_length: !o.length,
-        padding: o.padding,
-    };
+    let options = SealOptions::default()
+        .with_sequence_16(o.seq16)
+        .with_omit_length(!o.length)
+        .with_padding(o.padding);
     s.write(o.epoch, content_type(o), &unhex(o.content), options, &mut d)
         .unwrap();
     d.into_vec()
@@ -400,11 +399,10 @@ fn unified_header_and_plaintext_record_codec() {
         s.install_epoch(epoch, Tls13Suite::Aes128GcmSha256, &[1; 32])
             .unwrap();
         let mut d = Datagram::new();
-        let opts = SealOptions {
-            sequence_16: seq16,
-            omit_length: !length,
-            padding: 0,
-        };
+        let opts = SealOptions::default()
+            .with_sequence_16(seq16)
+            .with_omit_length(!length)
+            .with_padding(0);
         s.write(epoch, ContentType13::Handshake, b"abc", opts, &mut d)
             .unwrap();
         let b = d.as_bytes();
@@ -442,10 +440,7 @@ fn unified_header_and_plaintext_record_codec() {
     let (mut s, mut r) = pair(3);
     let mut d = Datagram::new();
     for (i, seq16) in [true, false, false, true, false].into_iter().enumerate() {
-        let opts = SealOptions {
-            sequence_16: seq16,
-            ..SealOptions::default()
-        };
+        let opts = SealOptions::default().with_sequence_16(seq16);
         let data = [u8::try_from(i).unwrap()];
         s.write(3, ContentType13::ApplicationData, &data, opts, &mut d)
             .unwrap();
@@ -473,10 +468,7 @@ fn unified_header_and_plaintext_record_codec() {
         )
         .unwrap();
     }
-    let last = SealOptions {
-        omit_length: true,
-        ..SealOptions::default()
-    };
+    let last = SealOptions::default().with_omit_length(true);
     s.write(3, ContentType13::Handshake, b"three", last, &mut d)
         .unwrap();
     let n = d.len();
@@ -761,10 +753,7 @@ fn epoch_counter_and_record_number_reconstruction() {
     for (seq16, start, count) in [(false, 0u64, 700u64), (true, 65_000, 1_500)] {
         let (mut s, mut r) = pair(3);
         s.fast_forward_sequence(3, start).unwrap();
-        let opts = SealOptions {
-            sequence_16: seq16,
-            ..SealOptions::default()
-        };
+        let opts = SealOptions::default().with_sequence_16(seq16);
         let mut wire = Vec::new();
         for i in 0..count {
             let mut d = Datagram::new();
@@ -1102,11 +1091,10 @@ fn ciphertext_protection_with_the_header_as_additional_data() {
             ];
             for (i, (ct, data)) in items.into_iter().enumerate() {
                 let mut d = Datagram::new();
-                let opts = SealOptions {
-                    sequence_16: seq16,
-                    omit_length: omit,
-                    padding,
-                };
+                let opts = SealOptions::default()
+                    .with_sequence_16(seq16)
+                    .with_omit_length(omit)
+                    .with_padding(padding);
                 s.write(5, ct, data, opts, &mut d).unwrap();
                 let out = r.open_datagram(d.as_bytes());
                 assert_eq!(out.discarded, [], "{suite:?} {i}");
@@ -1192,15 +1180,12 @@ fn ciphertext_protection_with_the_header_as_additional_data() {
         s.write(3, ContentType13::ApplicationData, &over, opts, &mut d),
         Err(Error::TooLong(_))
     ));
-    let padded = SealOptions { padding: 1, ..opts };
+    let padded = opts.with_padding(1);
     assert!(matches!(
         s.write(3, ContentType13::ApplicationData, &max, padded, &mut d),
         Err(Error::TooLong(_))
     ));
-    let padded = SealOptions {
-        padding: (1 << 14) - 100,
-        ..opts
-    };
+    let padded = opts.with_padding((1 << 14) - 100);
     s.write(
         3,
         ContentType13::ApplicationData,
@@ -1570,11 +1555,10 @@ fn hostile_datagrams_never_panic_and_never_accept_a_modified_record() {
         &mut d,
     )
     .unwrap();
-    let last = SealOptions {
-        sequence_16: false,
-        omit_length: true,
-        padding: 2,
-    };
+    let last = SealOptions::default()
+        .with_sequence_16(false)
+        .with_omit_length(true)
+        .with_padding(2);
     s.write(3, ContentType13::ApplicationData, b"second", last, &mut d)
         .unwrap();
     let datagram = d.into_vec();

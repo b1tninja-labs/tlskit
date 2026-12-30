@@ -855,6 +855,13 @@ pub fn classify(e: &DriveError, rec: &AuthRecord, handshake: bool) -> Failure {
             message: "0-RTT data arrived, which this tool never asks for".to_owned(),
             alert: None,
         },
+        // A reason added later: the connection failed.
+        _ => Failure {
+            code: exit::FAILURE,
+            kind: "connection",
+            message: e.to_string(),
+            alert: None,
+        },
     }
 }
 
@@ -900,6 +907,7 @@ pub fn chain_json(chain: &[Vec<u8>]) -> Json {
                                         tlskit_pki::summary::SanEntry::Ip(i) => {
                                             Json::str(i.to_string())
                                         }
+                                        _ => Json::str("(other name)"),
                                     })
                                     .collect()
                             })

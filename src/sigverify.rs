@@ -82,7 +82,7 @@
 //! );
 //! // In TLS 1.2 it is refused too, unless the caller's policy allows legacy schemes (this signature is SHA-256, so it
 //! // then fails as a bad signature instead).
-//! let legacy = sigverify::Policy { allow_legacy: true, ..Default::default() };
+//! let legacy = sigverify::Policy::default().with_allow_legacy(true);
 //! assert_eq!(
 //!     sigverify::verify(sigverify::ECDSA_SHA1, &public, content, &der, ProtocolVersion::Tls12),
 //!     Err(Error::Alert(Alert::IllegalParameter))
@@ -275,6 +275,7 @@ fn key_octets(key: &PublicKeyMaterial<'_>) -> Vec<u8> {
 
 /// The signer's public key, extracted by the caller.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PublicKeyMaterial<'a> {
     /// RSA: big-endian modulus and public exponent octets (leading zeros allowed).
     Rsa {
@@ -295,7 +296,8 @@ pub enum PublicKeyMaterial<'a> {
 }
 
 /// What the helper tolerates beyond the defaults.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Policy {
     /// Accept SHA-1 schemes and ECDSA pairs whose hash is weaker than the curve, in TLS 1.2 only.
     pub allow_legacy: bool,
@@ -304,6 +306,29 @@ pub struct Policy {
     /// also accepts the block with absent hash parameters, as that section requires. No effect on TLS 1.3 (which
     /// refuses PKCS#1 v1.5 here) or on the legacy versions (no `DigestInfo`).
     pub rsa: RsaVerifyPolicy,
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Policy {
+    /// The default settings, usable in a constant.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            allow_legacy: false,
+            rsa: RsaVerifyPolicy::Strict,
+        }
+    }
+
+    crate::setters! {
+        const;
+        with_allow_legacy => allow_legacy: bool,
+        with_rsa => rsa: RsaVerifyPolicy,
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

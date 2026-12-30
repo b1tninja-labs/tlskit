@@ -201,10 +201,7 @@ fn extended_main_secret_rules_abort() {
     // did not offer: unsupported_extension.
     let mut lstore = MemorySessionStore::new(4, policy());
     let lsaved = first_by_id(suite, group, false, &mut lstore);
-    let lp = Policy12 {
-        allow_legacy_without_ems: true,
-        ..policy()
-    };
+    let lp = policy().with_allow_legacy_without_ems(true);
     let (mut hs, ch) = second(suite, false, &mut lstore, lp, T0 + 1);
     let mut o = ResumeOpts::new(&lsaved);
     o.ems = true;
@@ -223,10 +220,7 @@ fn legacy_session_resumption_needs_the_policy() {
     assert!(h.sid.is_empty());
     assert!(h.ext(0x0017).is_some());
     // With the policy it is offered, without the extension (see the module documentation), and resumes.
-    let lp = Policy12 {
-        allow_legacy_without_ems: true,
-        ..policy()
-    };
+    let lp = policy().with_allow_legacy_without_ems(true);
     let (mut hs, ch) = second(suite, false, &mut store, lp, T0 + 1);
     let h = parse_hello(&ch);
     assert_eq!(h.sid, saved.sid);
@@ -315,10 +309,7 @@ fn ticket_lifetime_expiry_with_the_caller_clock() {
     assert_eq!(h.ext(SESSION_TICKET), Some(&vec![]));
 
     // The policy bound applies whatever the hint says.
-    let p = Policy12 {
-        max_age_secs: 10,
-        ..policy()
-    };
+    let p = policy().with_max_age_secs(10);
     let mut c = full(
         suite,
         group,
@@ -920,10 +911,7 @@ fn a_client_that_requires_the_extended_main_secret_does_not_resume_a_session_wit
     // `Policy12::allow_legacy_without_ems` and a stored session that lacks the extension, the session is not offered
     // (its hello would omit the extension, so neither the resumption nor the fallback could satisfy the Config).
     let (suite, group) = (0xc02b, X25519);
-    let lp = Policy12 {
-        allow_legacy_without_ems: true,
-        ..policy()
-    };
+    let lp = policy().with_allow_legacy_without_ems(true);
     let mut store = MemorySessionStore::new(4, policy());
     let saved = first_by_id(suite, group, false, &mut store);
     let (hs, ch) = second(suite, true, &mut store, lp, T0 + 1);

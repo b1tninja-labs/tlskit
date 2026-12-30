@@ -297,6 +297,7 @@ pub enum LegacyTls {
 
 /// Why a [`ConfigBuilder`] was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ConfigError {
     /// The lowest acceptable version is above the highest.
     FloorAboveCeiling,
@@ -544,6 +545,7 @@ pub struct Config {
 /// change; [`ConfigBuilder::build`] checks the result.
 #[derive(Clone, Debug)]
 #[allow(clippy::struct_excessive_bools)] // independent switches, each read separately
+#[non_exhaustive]
 pub struct ConfigBuilder {
     /// The lowest version accepted.
     pub floor: ProtocolVersion,
@@ -658,6 +660,41 @@ pub struct ConfigBuilder {
     /// Ask a TLS 1.2 server to limit record fragments (`max_fragment_length`, RFC 6066 section 4). It needs the floor
     /// and the ceiling at TLS 1.2. `None` (the default) offers nothing.
     pub max_fragment_length: Option<MaxFragmentLength>,
+}
+
+impl ConfigBuilder {
+    crate::setters! {
+        with_floor => floor: ProtocolVersion,
+        with_ceiling => ceiling: ProtocolVersion,
+        with_cipher_suites => cipher_suites: Vec<u16>,
+        with_groups => groups: Vec<u16>,
+        with_signature_schemes => signature_schemes: Vec<SignatureScheme>,
+        with_certificate_signature_schemes => certificate_signature_schemes: Option<Vec<SignatureScheme>>,
+        with_certificate_authorities => certificate_authorities: Vec<Vec<u8>>,
+        with_server_name => server_name: Option<String>,
+        with_alpn => alpn: Vec<Vec<u8>>,
+        with_extended_main_secret => extended_main_secret: ExtendedMainSecret,
+        with_allow_rsa_key_transport => allow_rsa_key_transport: bool,
+        with_resumption => resumption: bool,
+        with_session_store => session_store: Option<SessionStoreHandle>,
+        with_session_policy => session_policy: Policy12,
+        with_middlebox_compatibility => middlebox_compatibility: bool,
+        with_record_version_policy => record_version_policy: RecordVersionPolicy,
+        with_legacy_tls_policy => legacy_tls: LegacyTls,
+        with_post_handshake_auth => post_handshake_auth: bool,
+        with_request_certificate_status => request_certificate_status: bool,
+        with_server_certificate_types => server_certificate_types: Vec<CertificateType>,
+        with_client_certificate_types => client_certificate_types: Vec<CertificateType>,
+        with_certificate_request => certificate_request: CertificateRequestPolicy,
+        with_fallback_scsv => fallback_scsv: bool,
+        with_legacy_extended_main_secret => legacy_extended_main_secret: ExtendedMainSecret,
+        with_external_psks_with_certificate => external_psks_with_certificate: Vec<ExternalPsk>,
+        with_key_log => key_log: Option<KeyLog>,
+        with_record_size_limit => record_size_limit: Option<u16>,
+        with_external_psks => external_psks: Vec<ExternalPsk>,
+        with_early_data => early_data: bool,
+        with_max_fragment_length => max_fragment_length: Option<MaxFragmentLength>,
+    }
 }
 
 impl Default for ConfigBuilder {
@@ -1021,6 +1058,20 @@ pub struct Cnsa2Builder {
 }
 
 impl Cnsa2Builder {
+    crate::setters! {
+        with_server_name => server_name: Option<String>,
+        with_alpn => alpn: Vec<Vec<u8>>,
+        with_session_store => session_store: Option<SessionStoreHandle>,
+        with_middlebox_compatibility => middlebox_compatibility: bool,
+        with_record_version_policy => record_version_policy: RecordVersionPolicy,
+        with_request_certificate_status => request_certificate_status: bool,
+        with_post_handshake_auth => post_handshake_auth: bool,
+        with_external_psks_with_certificate => external_psks_with_certificate: Vec<ExternalPsk>,
+        with_key_log => key_log: Option<KeyLog>,
+    }
+}
+
+impl Cnsa2Builder {
     /// Validates and freezes the settings.
     ///
     /// # Errors
@@ -1334,6 +1385,7 @@ impl Config {
 
 /// What a [`Client`] reports, whatever version was negotiated.
 #[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Event {
     /// The handshake is complete; application data may flow both ways.
     HandshakeComplete,

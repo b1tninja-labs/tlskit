@@ -63,6 +63,7 @@ pub enum Version {
 
 /// What a dual-stack engine reports.
 #[derive(PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Event {
     /// The handshake is complete, in this version.
     HandshakeComplete {
@@ -126,11 +127,27 @@ fn from12(e: dtls::Event) -> Event {
 /// empty and no CBC suite may be listed (the DTLS record layer is AEAD only).
 /// The one ClientHello carries one `use_srtp`: that of `v13`, else that of `v12`.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Config {
     /// The DTLS 1.3 client's configuration (its `v12` field is set by [`Client::new`]).
     pub v13: Config13,
     /// The DTLS 1.2 client's configuration (its `tls.tls13_capable` is set by [`Client::new`]).
     pub v12: dtls::Config,
+}
+
+impl Config {
+    /// The DTLS 1.3 and DTLS 1.2 settings of one dual-stack client.
+    #[must_use]
+    pub fn new(v13: Config13, v12: dtls::Config) -> Self {
+        Self { v13, v12 }
+    }
+}
+
+impl Config {
+    crate::setters! {
+        with_v13 => v13: Config13,
+        with_v12 => v12: dtls::Config,
+    }
 }
 
 enum Which<A: Authenticator> {

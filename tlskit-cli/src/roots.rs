@@ -35,6 +35,8 @@ pub const fn exit_code(reason: Reason) -> i32 {
         Reason::Missing | Reason::Unreadable | Reason::NoSystemSource => exit::IO,
         Reason::Empty | Reason::NotACertificate | Reason::TooLarge => exit::FAILURE,
         Reason::Unavailable => exit::USAGE,
+        // A reason added later: the command failed.
+        _ => exit::FAILURE,
     }
 }
 
@@ -250,10 +252,7 @@ fn named_sources(args: &Args) -> Result<Vec<Source>, Failure> {
     let mut sources: Vec<Source> = args
         .positionals
         .iter()
-        .map(|p| Source {
-            path: PathBuf::from(p),
-            origin: Origin::Argument,
-        })
+        .map(|p| Source::new(PathBuf::from(p), Origin::Argument))
         .collect();
     if args.flag("system-roots") {
         sources.extend(system_sources_here().map_err(|e| failure(&e))?);

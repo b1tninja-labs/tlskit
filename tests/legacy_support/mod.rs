@@ -60,14 +60,14 @@ pub fn chain() -> Vec<Vec<u8>> {
 }
 
 pub fn credential(rsa: bool) -> Credential {
-    Credential {
-        chain: chain(),
-        key: if rsa {
+    Credential::new(
+        chain(),
+        if rsa {
             ServerKey::Rsa(rsa_private())
         } else {
             ServerKey::EcdsaP256(p256::SecretKey::from_bytes(&EC_SECRET).unwrap())
         },
-    }
+    )
 }
 
 /// Verifies the `ServerKeyExchange` signature with the known keys through `sigverify`, the way a real Authenticator

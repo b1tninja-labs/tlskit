@@ -22,10 +22,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let port = listener.local_addr()?.port();
 
     let server = std::thread::spawn(move || -> Result<(), tlskit_io::DriveError> {
-        let config = ServerConfig {
-            certificate_chain: vec![certificate],
-            ..ServerConfig::default()
-        };
+        let config = ServerConfig::default().with_certificate_chain(vec![certificate]);
         let tls13 = tls::ServerTls13::new(config, signer);
         let engine = tls::Server::new(Some(tls13), None, random::boxed())?;
         let mut driver = TcpDriver::new(engine, listener.accept()?.0, MonotonicClock::new())?;

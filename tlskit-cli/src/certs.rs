@@ -75,6 +75,7 @@ impl CertDisplay {
                         .map(|e| match e {
                             summary::SanEntry::Dns(d) => d.clone(),
                             summary::SanEntry::Ip(i) => i.to_string(),
+                            _ => "(other name)".to_owned(),
                         })
                         .collect();
                     v.push(format!("names:    {}", names.join(", ")));
@@ -145,10 +146,11 @@ pub fn leaf_policy(
     version: ProtocolVersion,
     rsa: RsaVerifyPolicy,
 ) -> sigverify::Policy {
-    sigverify::Policy {
-        allow_legacy: version == ProtocolVersion::Tls12 && !matches!(scheme.0, 0x0201 | 0x0203),
-        rsa,
-    }
+    sigverify::Policy::default()
+        .with_allow_legacy(
+            version == ProtocolVersion::Tls12 && !matches!(scheme.0, 0x0201 | 0x0203),
+        )
+        .with_rsa(rsa)
 }
 
 /// As [`verify_leaf`], with the `DigestInfo` policy of a TLS 1.2 RSASSA-PKCS1-v1_5 signature
@@ -333,6 +335,7 @@ pub fn client_credential(
             *k,
             tlskit_io::random::boxed(),
         )),
+        _ => return Err("this kind of key cannot sign a CertificateVerify here".to_owned()),
     };
     Ok(tlskit::auth::ClientCredential::new(chain, signer))
 }

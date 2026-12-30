@@ -684,13 +684,16 @@ use tlskit_cli::trust::{AuthRecord, CliAuth, InsecureAcceptAny, Pin, Signature, 
 use tlskit_io::DriveError;
 
 fn server_auth<'a>(chain: &'a [Vec<u8>], scheme: u16, version: ProtocolVersion) -> ServerAuth<'a> {
-    ServerAuth {
-        version,
-        server_name: Some("example.test"),
-        certificates: chain.iter().map(Vec::as_slice).collect(),
-        scheme: SignatureScheme(scheme),
-        signed_content: b"content",
-        signature: b"not a signature",
+    {
+        let mut value = ServerAuth::new(
+            version,
+            chain.iter().map(Vec::as_slice).collect(),
+            SignatureScheme(scheme),
+            b"content",
+            b"not a signature",
+        );
+        value.server_name = Some("example.test");
+        value
     }
 }
 
@@ -846,10 +849,7 @@ fn the_leaf_signature_policy_admits_a_weak_pairing_but_never_sha_one() {
             b"c",
             b"s",
             v,
-            Policy {
-                allow_legacy: false,
-                ..Policy::default()
-            },
+            Policy::default().with_allow_legacy(false),
         )
     };
     let lenient = |der: &[u8], scheme: u16, v: ProtocolVersion| {
@@ -860,10 +860,7 @@ fn the_leaf_signature_policy_admits_a_weak_pairing_but_never_sha_one() {
             b"c",
             b"s",
             v,
-            Policy {
-                allow_legacy: true,
-                ..Policy::default()
-            },
+            Policy::default().with_allow_legacy(true),
         )
     };
     let got = |der: &[u8], scheme: u16, v: ProtocolVersion| match certs::verify_leaf(

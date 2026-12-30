@@ -162,11 +162,10 @@ fn mk_ticket(
 }
 
 fn rc(ticket: Ticket13, now_ms: u64) -> ResumeConfig {
-    ResumeConfig {
-        ticket: Some(ticket),
-        now_ms,
-        store_tickets: true,
-    }
+    ResumeConfig::off()
+        .with_ticket(Some(ticket))
+        .with_now_ms(now_ms)
+        .with_store_tickets(true)
 }
 
 /// A SHA-256 ticket received at 1 s, valid for an hour, and the PSK the server derives for it.
@@ -213,11 +212,9 @@ fn tls13_psk_resumption() {
     // ---- NewSessionTicket in, tickets out.
     let (mut h, mut s, cfin) = full_connection(
         0x1301,
-        ResumeConfig {
-            ticket: None,
-            now_ms: 1_000,
-            store_tickets: true,
-        },
+        ResumeConfig::off()
+            .with_now_ms(1_000)
+            .with_store_tickets(true),
     );
     let psk_a = ticket_psk(&mut s, &cfin, &[7, 7]);
     let psk_c = ticket_psk(&mut s, &cfin, &[]);
@@ -241,11 +238,9 @@ fn tls13_psk_resumption() {
     // At most eight tickets are kept per connection: the newest ones.
     let (mut hb, _, _) = full_connection(
         0x1301,
-        ResumeConfig {
-            ticket: None,
-            now_ms: 1_000,
-            store_tickets: true,
-        },
+        ResumeConfig::off()
+            .with_now_ms(1_000)
+            .with_store_tickets(true),
     );
     for i in 0..10u8 {
         hb.handle_message(&new_session_ticket(60, 1, &[i], &[0x40 + i; 16], None))
@@ -701,14 +696,7 @@ fn engines_use_resume_building_blocks() {
     );
 
     // ---- the Client over records stores the NewSessionTicket and offers it again from the store.
-    let mut rcn = record_full(
-        0x1301,
-        ResumeConfig {
-            ticket: None,
-            now_ms: 0,
-            store_tickets: true,
-        },
-    );
+    let mut rcn = record_full(0x1301, ResumeConfig::off().with_store_tickets(true));
     let psk = ticket_psk(&mut rcn.s, &rcn.cfin, &[4, 2]);
     let mut out = Vec::new();
     rcn.tx
@@ -1238,10 +1226,9 @@ fn tls12_new_session_ticket_decode() {
     assert!(t.is_expired(50 + 300_000, &p));
     assert!(t.is_expired(49, &p), "clock went backwards");
     // The policy bound wins over a long hint, and a hint of zero (unspecified) uses the policy bound.
-    let short = Policy12 {
-        allow_legacy_without_ems: false,
-        max_age_secs: 10,
-    };
+    let short = Policy12::default()
+        .with_allow_legacy_without_ems(false)
+        .with_max_age_secs(10);
     assert!(t.is_expired(50 + 10_000, &short));
     let unspecified = Ticket12::decode(&[0, 0, 0, 0, 0, 1, 9], 0)
         .unwrap()
@@ -1266,10 +1253,7 @@ fn tls12_resumed_session_checks() {
     let o = s.offer(2_000, &p).unwrap();
     assert_eq!(o.ticket.as_deref(), Some(&[7u8, 8][..]));
     // An expired ticket is not offered, but the id still is.
-    let long = Policy12 {
-        max_age_secs: 1_000_000,
-        ..p
-    };
+    let long = p.with_max_age_secs(1_000_000);
     let o = s.offer(1_000 + 301_000, &long).unwrap();
     assert!(o.ticket.is_none());
     // A session expired by policy (default 86 400 s) is not offered; nor with the clock behind creation.
@@ -1286,10 +1270,7 @@ fn tls12_resumed_session_checks() {
     let legacy = session(false);
     assert!(legacy.offer(2_000, &p).is_none());
     // ... unless legacy resumption is allowed, and then the `ClientHello` does not add the extension.
-    let allow = Policy12 {
-        allow_legacy_without_ems: true,
-        ..p
-    };
+    let allow = p.with_allow_legacy_without_ems(true);
     let o = legacy.offer(2_000, &allow).unwrap();
     assert!(!o.send_extended_main_secret);
 

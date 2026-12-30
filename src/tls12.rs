@@ -175,6 +175,7 @@ pub(crate) fn nonzero_padding(
 /// What a `ClientHello` built outside this engine offered beyond the suites, groups and schemes of its [`Config`]
 /// (the combined client of the `tls` module builds it): see [`Handshake::continue_after_client_hello`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Offered {
     /// Whether `extended_master_secret` was in the `ClientHello`; the server may answer it only then.
     pub extended_master_secret: bool,
@@ -195,6 +196,7 @@ pub struct Offered {
 /// What the client offers and requires.
 #[derive(Clone, Debug)]
 #[allow(clippy::struct_excessive_bools)] // independent switches of the caller, each read in one place
+#[non_exhaustive]
 pub struct Config {
     /// The host name for `server_name` and for [`ServerAuth::server_name`]; `None` sends no extension.
     pub server_name: Option<String>,
@@ -247,6 +249,26 @@ pub struct Config {
     /// ([`Handshake::peer_record_size_limit`]). It then replaces `max_fragment_length`, and a server answering both
     /// is `illegal_parameter`. `None` (the default) offers nothing.
     pub record_size_limit: Option<u16>,
+}
+
+impl Config {
+    crate::setters! {
+        with_server_name => server_name: Option<String>,
+        with_cipher_suites => cipher_suites: Vec<CipherSuite>,
+        with_groups => groups: Vec<NamedGroup>,
+        with_signature_schemes => signature_schemes: Vec<SignatureScheme>,
+        with_session_id => session_id: Vec<u8>,
+        with_allow_rsa_key_transport => allow_rsa_key_transport: bool,
+        with_require_extended_master_secret => require_extended_master_secret: bool,
+        with_tls13_capable => tls13_capable: bool,
+        with_fallback_scsv => fallback_scsv: bool,
+        with_certificate_request => certificate_request: CertificateRequestPolicy,
+        with_alpn => alpn: Vec<Vec<u8>>,
+        with_request_certificate_status => request_certificate_status: bool,
+        with_max_fragment_length => max_fragment_length: Option<MaxFragmentLength>,
+        with_key_log => key_log: Option<KeyLog>,
+        with_record_size_limit => record_size_limit: Option<u16>,
+    }
 }
 
 impl Default for Config {
@@ -2247,6 +2269,7 @@ impl Handshake {
 
 /// What a [`Client`] reports to the caller.
 #[derive(PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Event {
     /// The handshake is complete; application data may flow both ways.
     HandshakeComplete,

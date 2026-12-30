@@ -24,10 +24,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let address = listener.local_addr()?;
 
     let server = std::thread::spawn(move || -> Result<(), tlskit_io::DriveError> {
-        let config = ServerConfig {
-            certificate_chain: vec![certificate],
-            ..ServerConfig::default()
-        };
+        let config = ServerConfig::default().with_certificate_chain(vec![certificate]);
         let engine = tls::Server::new(
             Some(tls::ServerTls13::new(config, signer)),
             None,

@@ -35,21 +35,16 @@ impl Authenticator for Nobody {
 }
 
 fn inputs() -> ClientInputs {
-    ClientInputs {
-        random: [0x31; 32],
-        legacy_session_id: Vec::new(),
-        x25519_secret: Some([0x32; 32]),
-        p256_secret: Some([0x33; 32]),
-        p384_secret: Some([0x34; 48]),
-    }
+    ClientInputs::new([0x31; 32], Vec::new())
+        .with_x25519_secret(Some([0x32; 32]))
+        .with_p256_secret(Some([0x33; 32]))
+        .with_p384_secret(Some([0x34; 48]))
 }
 
 fn config() -> Config {
-    Config {
-        server_name: Some("example.test".into()),
-        cipher_suites: vec![CipherSuite::AES_128_GCM_SHA256],
-        ..Config::default()
-    }
+    Config::default()
+        .with_server_name(Some("example.test".into()))
+        .with_cipher_suites(vec![CipherSuite::AES_128_GCM_SHA256])
 }
 
 fn refused(cfg: Config) -> Option<&'static str> {
@@ -194,18 +189,14 @@ const T0: u64 = 1_000_000;
 
 fn resuming_server() -> Server<Stub> {
     let mut s = Server::new(
-        ServerConfig {
-            cipher_suites: vec![CipherSuite::AES_128_GCM_SHA256],
-            groups: vec![NamedGroup::X25519],
-            certificate_chain: vec![vec![1, 2, 3, 4]],
-            ..ServerConfig::default()
-        },
-        ServerInputs {
-            random: [0x5a; 32],
-            x25519_secret: Some([0x21; 32]),
-            p256_secret: Some([0x22; 32]),
-            p384_secret: Some([0x23; 48]),
-        },
+        ServerConfig::default()
+            .with_cipher_suites(vec![CipherSuite::AES_128_GCM_SHA256])
+            .with_groups(vec![NamedGroup::X25519])
+            .with_certificate_chain(vec![vec![1, 2, 3, 4]]),
+        ServerInputs::new([0x5a; 32])
+            .with_x25519_secret(Some([0x21; 32]))
+            .with_p256_secret(Some([0x22; 32]))
+            .with_p384_secret(Some([0x23; 48])),
         Stub,
     )
     .unwrap();
@@ -216,12 +207,10 @@ fn resuming_server() -> Server<Stub> {
 }
 
 fn ticket_client_config() -> Config {
-    let mut c = Config {
-        server_name: Some(NAME.into()),
-        cipher_suites: vec![CipherSuite::AES_128_GCM_SHA256],
-        key_share_groups: vec![NamedGroup::X25519],
-        ..Config::default()
-    };
+    let mut c = Config::default()
+        .with_server_name(Some(NAME.into()))
+        .with_cipher_suites(vec![CipherSuite::AES_128_GCM_SHA256])
+        .with_key_share_groups(vec![NamedGroup::X25519]);
     c.extensions
         .push(ClientExtension::PskKeyExchangeModes(vec![1]));
     c
@@ -234,11 +223,7 @@ fn store_with_one_ticket() -> MemorySessionStore {
         ticket_client_config(),
         inputs(),
         Anyone,
-        ResumeConfig {
-            ticket: None,
-            now_ms: T0,
-            store_tickets: true,
-        },
+        ResumeConfig::off().with_now_ms(T0).with_store_tickets(true),
     )
     .unwrap();
     let mut s = resuming_server();
@@ -262,11 +247,9 @@ fn psk_hello(store: &mut MemorySessionStore) -> Vec<u8> {
         ticket_client_config(),
         inputs(),
         Anyone,
-        ResumeConfig {
-            ticket: Some(ticket),
-            now_ms: T0 + 5_000,
-            store_tickets: false,
-        },
+        ResumeConfig::off()
+            .with_ticket(Some(ticket))
+            .with_now_ms(T0 + 5_000),
     )
     .unwrap();
     c.take_output()
@@ -381,11 +364,7 @@ fn what_the_engines_write_is_aligned_never_empty_and_one_alert_per_record() {
         ticket_client_config(),
         inputs(),
         Anyone,
-        ResumeConfig {
-            ticket: None,
-            now_ms: T0,
-            store_tickets: true,
-        },
+        ResumeConfig::off().with_now_ms(T0).with_store_tickets(true),
     )
     .unwrap();
     let mut s = resuming_server();
@@ -558,20 +537,16 @@ fn raw_public_key_not_implemented() {
     let make_server = |creds: Vec<ServerCredential<EcdsaSigner>>,
                        f: &dyn Fn(&mut ServerConfig),
                        auth: Option<Box<dyn Authenticator + Send>>| {
-        let mut cfg = ServerConfig {
-            cipher_suites: vec![CipherSuite::AES_128_GCM_SHA256],
-            groups: vec![NamedGroup::X25519],
-            ..ServerConfig::default()
-        };
+        let mut cfg = ServerConfig::default()
+            .with_cipher_suites(vec![CipherSuite::AES_128_GCM_SHA256])
+            .with_groups(vec![NamedGroup::X25519]);
         f(&mut cfg);
         let mut s = Server::new_with_credentials(
             cfg,
-            ServerInputs {
-                random: [0x5a; 32],
-                x25519_secret: Some([0x21; 32]),
-                p256_secret: Some([0x22; 32]),
-                p384_secret: Some([0x23; 48]),
-            },
+            ServerInputs::new([0x5a; 32])
+                .with_x25519_secret(Some([0x21; 32]))
+                .with_p256_secret(Some([0x22; 32]))
+                .with_p384_secret(Some([0x23; 48])),
             tlskit::tls13::ExtraSecrets::default(),
             creds,
         )
@@ -812,16 +787,14 @@ fn raw_public_key_not_implemented() {
     // The engine builds the two certificate type answers; a caller's raw entry for either is refused.
     for typ in [19u16, 20] {
         let r = Server::new_with_credentials(
-            ServerConfig {
-                extensions: vec![tlskit::tls13::ServerExtension::Raw { typ, data: vec![2] }],
-                ..ServerConfig::default()
-            },
-            ServerInputs {
-                random: [0x5a; 32],
-                x25519_secret: Some([0x21; 32]),
-                p256_secret: Some([0x22; 32]),
-                p384_secret: Some([0x23; 48]),
-            },
+            ServerConfig::default().with_extensions(vec![tlskit::tls13::ServerExtension::Raw {
+                typ,
+                data: vec![2],
+            }]),
+            ServerInputs::new([0x5a; 32])
+                .with_x25519_secret(Some([0x21; 32]))
+                .with_p256_secret(Some([0x22; 32]))
+                .with_p384_secret(Some([0x23; 48])),
             tlskit::tls13::ExtraSecrets::default(),
             vec![chain_cred()],
         );
@@ -835,12 +808,10 @@ fn raw_public_key_not_implemented() {
     ] {
         let r = Server::new_with_credentials(
             ServerConfig::default(),
-            ServerInputs {
-                random: [0x5a; 32],
-                x25519_secret: Some([0x21; 32]),
-                p256_secret: Some([0x22; 32]),
-                p384_secret: Some([0x23; 48]),
-            },
+            ServerInputs::new([0x5a; 32])
+                .with_x25519_secret(Some([0x21; 32]))
+                .with_p256_secret(Some([0x22; 32]))
+                .with_p384_secret(Some([0x23; 48])),
             tlskit::tls13::ExtraSecrets::default(),
             vec![bad],
         );
@@ -929,17 +900,13 @@ fn signature_algorithms_cert_is_not_interpreted() {
     };
     let serve = |creds: Vec<ServerCredential<Stub>>, cert_list: Option<Vec<u16>>| {
         let mut s = Server::new_with_credentials(
-            ServerConfig {
-                cipher_suites: vec![CipherSuite::AES_128_GCM_SHA256],
-                groups: vec![NamedGroup::X25519],
-                ..ServerConfig::default()
-            },
-            ServerInputs {
-                random: [0x5a; 32],
-                x25519_secret: Some([0x21; 32]),
-                p256_secret: Some([0x22; 32]),
-                p384_secret: Some([0x23; 48]),
-            },
+            ServerConfig::default()
+                .with_cipher_suites(vec![CipherSuite::AES_128_GCM_SHA256])
+                .with_groups(vec![NamedGroup::X25519]),
+            ServerInputs::new([0x5a; 32])
+                .with_x25519_secret(Some([0x21; 32]))
+                .with_p256_secret(Some([0x22; 32]))
+                .with_p384_secret(Some([0x23; 48])),
             tlskit::tls13::ExtraSecrets::default(),
             creds,
         )
@@ -1049,10 +1016,7 @@ fn tls12_certificate_status_message_not_implemented() {
         cfg12.cipher_suites = vec![tlskit::tls12_msg::CipherSuite(0xc02b)];
         let tls13 = with13.then(|| {
             tls::ServerTls13::new(
-                ServerConfig13 {
-                    certificate_chain: vec![vec![1u8, 2, 3, 4]],
-                    ..ServerConfig13::default()
-                },
+                ServerConfig13::default().with_certificate_chain(vec![vec![1u8, 2, 3, 4]]),
                 EcdsaSigner::p256(key()),
             )
         });
@@ -1115,18 +1079,14 @@ fn server_supported_groups_and_certificate_authorities_not_implemented() {
     use tlskit::tls13::{ExtraSecrets, ServerCredential, ServerExtension};
     let server_with = |creds: Vec<ServerCredential<Stub>>, extensions: Vec<ServerExtension>| {
         Server::new_with_credentials(
-            ServerConfig {
-                cipher_suites: vec![CipherSuite::AES_128_GCM_SHA256],
-                groups: vec![NamedGroup::X25519, NamedGroup::SECP256R1],
-                extensions,
-                ..ServerConfig::default()
-            },
-            ServerInputs {
-                random: [0x5a; 32],
-                x25519_secret: Some([0x21; 32]),
-                p256_secret: Some([0x22; 32]),
-                p384_secret: Some([0x23; 48]),
-            },
+            ServerConfig::default()
+                .with_cipher_suites(vec![CipherSuite::AES_128_GCM_SHA256])
+                .with_groups(vec![NamedGroup::X25519, NamedGroup::SECP256R1])
+                .with_extensions(extensions),
+            ServerInputs::new([0x5a; 32])
+                .with_x25519_secret(Some([0x21; 32]))
+                .with_p256_secret(Some([0x22; 32]))
+                .with_p384_secret(Some([0x23; 48])),
             ExtraSecrets::default(),
             creds,
         )
@@ -1412,10 +1372,7 @@ fn server_supported_groups_and_certificate_authorities_not_implemented() {
                 .lock()
                 .unwrap()
                 .push(r.certificate_authorities.clone());
-            Ok(tlskit::tls13::CredentialChoice {
-                index: 0,
-                name_used: false,
-            })
+            Ok(tlskit::tls13::CredentialChoice::new(0, false))
         }
     }
     let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -1500,17 +1457,13 @@ fn certificate_status_not_implemented() {
         let mut cred = ServerCredential::new(vec![vec![1, 2, 3, 4]], Stub);
         cred.ocsp_response = staple;
         Server::new_with_credentials(
-            ServerConfig {
-                cipher_suites: vec![CipherSuite::AES_128_GCM_SHA256],
-                groups: vec![NamedGroup::X25519],
-                ..ServerConfig::default()
-            },
-            ServerInputs {
-                random: [0x5a; 32],
-                x25519_secret: Some([0x21; 32]),
-                p256_secret: Some([0x22; 32]),
-                p384_secret: Some([0x23; 48]),
-            },
+            ServerConfig::default()
+                .with_cipher_suites(vec![CipherSuite::AES_128_GCM_SHA256])
+                .with_groups(vec![NamedGroup::X25519]),
+            ServerInputs::new([0x5a; 32])
+                .with_x25519_secret(Some([0x21; 32]))
+                .with_p256_secret(Some([0x22; 32]))
+                .with_p384_secret(Some([0x23; 48])),
             tlskit::tls13::ExtraSecrets::default(),
             vec![cred],
         )
@@ -1651,12 +1604,10 @@ fn certificate_status_not_implemented() {
     assert!(matches!(
         Server::new_with_credentials(
             ServerConfig::default(),
-            ServerInputs {
-                random: [0x5a; 32],
-                x25519_secret: Some([0x21; 32]),
-                p256_secret: Some([0x22; 32]),
-                p384_secret: Some([0x23; 48]),
-            },
+            ServerInputs::new([0x5a; 32])
+                .with_x25519_secret(Some([0x21; 32]))
+                .with_p256_secret(Some([0x22; 32]))
+                .with_p384_secret(Some([0x23; 48])),
             tlskit::tls13::ExtraSecrets::default(),
             vec![bad],
         ),
@@ -1674,31 +1625,25 @@ fn certificate_status_not_implemented() {
 fn server_cannot_require_server_name() {
     use tlskit::tls13::UnrecognizedNamePolicy;
     let server = |f: &dyn Fn(&mut ServerConfig)| {
-        let mut cfg = ServerConfig {
-            cipher_suites: vec![CipherSuite::AES_128_GCM_SHA256],
-            groups: vec![NamedGroup::X25519],
-            certificate_chain: vec![vec![1, 2, 3, 4]],
-            ..ServerConfig::default()
-        };
+        let mut cfg = ServerConfig::default()
+            .with_cipher_suites(vec![CipherSuite::AES_128_GCM_SHA256])
+            .with_groups(vec![NamedGroup::X25519])
+            .with_certificate_chain(vec![vec![1, 2, 3, 4]]);
         f(&mut cfg);
         Server::new(
             cfg,
-            ServerInputs {
-                random: [0x5a; 32],
-                x25519_secret: Some([0x21; 32]),
-                p256_secret: Some([0x22; 32]),
-                p384_secret: Some([0x23; 48]),
-            },
+            ServerInputs::new([0x5a; 32])
+                .with_x25519_secret(Some([0x21; 32]))
+                .with_p256_secret(Some([0x22; 32]))
+                .with_p384_secret(Some([0x23; 48])),
             Stub,
         )
         .unwrap()
     };
     let client = |name: Option<&str>| {
-        let cfg = Config {
-            server_name: name.map(str::to_owned),
-            cipher_suites: vec![CipherSuite::AES_128_GCM_SHA256],
-            ..Config::default()
-        };
+        let cfg = Config::default()
+            .with_server_name(name.map(str::to_owned))
+            .with_cipher_suites(vec![CipherSuite::AES_128_GCM_SHA256]);
         Client::new(cfg, inputs(), Anyone).unwrap()
     };
     let fatal = |a: Alert| [21, 3, 3, 0, 2, 2, a.to_u8()];
@@ -1770,11 +1715,9 @@ fn finite_field_groups_and_secp521r1_are_negotiated() {
     for g in Group::ALL {
         extra.ffdhe_secrets.push((g, vec![0x42; g.exponent_len()]));
     }
-    let cfg = Config {
-        supported_groups: groups.to_vec(),
-        key_share_groups: groups.iter().copied().map(NamedGroup).collect(),
-        ..config()
-    };
+    let cfg = config()
+        .with_supported_groups(groups.to_vec())
+        .with_key_share_groups(groups.iter().copied().map(NamedGroup).collect());
     Handshake::new_with_groups(cfg.clone(), inputs(), extra, Nobody)
         .expect("the message-level engine builds");
     // The hello through the record client, read back by a walker that shares no code with the engine.
@@ -1839,11 +1782,9 @@ fn finite_field_groups_and_secp521r1_are_negotiated() {
             .any(|g| (0x0100..=0x0104).contains(g))
     );
     // A share group without its secret is refused.
-    let cfg = Config {
-        supported_groups: vec![0x0100],
-        key_share_groups: vec![NamedGroup(0x0100)],
-        ..config()
-    };
+    let cfg = config()
+        .with_supported_groups(vec![0x0100])
+        .with_key_share_groups(vec![NamedGroup(0x0100)]);
     assert!(matches!(
         Handshake::new(cfg, inputs(), Nobody),
         Err(Error::Invalid("key share group without a secret"))
@@ -1882,10 +1823,10 @@ fn combined_server_negotiation_not_implemented() {
     use tlskit::tls13::ServerConfig as ServerConfig13;
     let key = || tlskit::p256::SecretKey::from_random_octets(&[0x61; 32]).unwrap();
     let chain = || vec![vec![1u8, 2, 3, 4]];
-    let cfg13 = |require: bool| ServerConfig13 {
-        certificate_chain: chain(),
-        require_server_name: require,
-        ..ServerConfig13::default()
+    let cfg13 = |require: bool| {
+        ServerConfig13::default()
+            .with_certificate_chain(chain())
+            .with_require_server_name(require)
     };
     let cfg12 = |require: bool| {
         let mut c = ServerConfig12::new(vec![Credential::ecdhe(
@@ -2197,9 +2138,10 @@ fn combined_server_negotiation_not_implemented() {
     // The single credential of `ServerTls13::new` serves the names of the configuration: another name is refused.
     let mut s = tls::Server::new(
         Some(tls::ServerTls13::new(
-            ServerConfig13 {
-                server_names: vec!["other.test".into()],
-                ..cfg13(false)
+            {
+                let mut value = cfg13(false);
+                value.server_names = vec!["other.test".into()];
+                value
             },
             EcdsaSigner::p256(key()),
         )),

@@ -25,16 +25,12 @@ impl tls13::Signer for Cheap {
 }
 
 fn server_accepts(body: &[u8]) -> bool {
-    let config = tls13::ServerConfig {
-        certificate_chain: vec![vec![0x30, 3, 2, 1, 1]],
-        ..tls13::ServerConfig::default()
-    };
-    let inputs = tls13::ServerInputs {
-        random: [0x5a; 32],
-        x25519_secret: Some([0x21; 32]),
-        p256_secret: Some([0x22; 32]),
-        p384_secret: Some([0x23; 48]),
-    };
+    let config =
+        tls13::ServerConfig::default().with_certificate_chain(vec![vec![0x30, 3, 2, 1, 1]]);
+    let inputs = tls13::ServerInputs::new([0x5a; 32])
+        .with_x25519_secret(Some([0x21; 32]))
+        .with_p256_secret(Some([0x22; 32]))
+        .with_p384_secret(Some([0x23; 48]));
     let mut s = tls13::ServerHandshake::new(config, inputs, Cheap).unwrap();
     s.handle_message(&message(body)).is_ok()
 }

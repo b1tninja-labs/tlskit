@@ -52,7 +52,7 @@ fn credential() -> Credential {
         tlskit_pki::key::PrivateKey::P256(k) => ServerKey::EcdsaP256(k),
         _ => panic!("the fixture is a P-256 key"),
     };
-    Credential { chain, key }
+    Credential::new(chain, key)
 }
 
 impl LegacyServer {

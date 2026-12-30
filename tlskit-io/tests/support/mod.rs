@@ -41,10 +41,7 @@ fn signer() -> EcdsaSigner {
 }
 
 pub fn server13() -> Server13<EcdsaSigner> {
-    let cfg = ServerConfig13 {
-        certificate_chain: chain(),
-        ..ServerConfig13::default()
-    };
+    let cfg = ServerConfig13::default().with_certificate_chain(chain());
     let inputs = random::server_inputs(&cfg.groups).unwrap();
     Server13::new(cfg, inputs, signer()).unwrap()
 }
@@ -69,12 +66,10 @@ pub fn server12() -> Server12 {
 
 /// Fast timers so a test that needs a retransmission takes a few hundred milliseconds.
 pub fn fast_timer() -> dtls_timer::Config {
-    dtls_timer::Config {
-        initial_ms: 100,
-        max_ms: 400,
-        max_retransmits: 12,
-        ..dtls_timer::Config::default()
-    }
+    dtls_timer::Config::default()
+        .with_initial_ms(100)
+        .with_max_ms(400)
+        .with_max_retransmits(12)
 }
 
 pub fn dtls_server() -> DtlsServer {

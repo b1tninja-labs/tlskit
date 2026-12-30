@@ -480,16 +480,10 @@ fn tls12_hello_encoder(rng: &mut Xs) {
         2 => "a".repeat(rng.below(400)),
         _ => "example.test".into(),
     };
-    let p = ClientHelloParams {
-        random: &random,
-        session_id: &sid,
-        suites: &suites,
-        server_name: if rng.below(3) == 0 { None } else { Some(&name) },
-        groups: &groups,
-        signature_schemes: &schemes,
-        offer_tls13: rng.below(2) == 0,
-        fallback_scsv: rng.below(2) == 0,
-    };
+    let p = ClientHelloParams::new(&random, &sid, &suites, &groups, &schemes)
+        .with_server_name(if rng.below(3) == 0 { None } else { Some(&name) })
+        .with_offer_tls13(rng.below(2) == 0)
+        .with_fallback_scsv(rng.below(2) == 0);
     if let Ok(m) = tls12_msg::encode_client_hello(&p) {
         assert!(m.len() >= 4 && m.len() < 1 << 20);
     }
@@ -588,16 +582,14 @@ fn frag_run(b: &[u8]) {
     // Feed whatever parsed into reassemblers with different limits; the documented bounds hold after every fragment.
     for lim in [
         Limits::default(),
-        Limits {
-            max_message_len: 64,
-            max_buffered_bytes: 128,
-            max_future_messages: 2,
-        },
-        Limits {
-            max_message_len: 1 << 20,
-            max_buffered_bytes: 1 << 20,
-            max_future_messages: 8,
-        },
+        Limits::default()
+            .with_max_message_len(64)
+            .with_max_buffered_bytes(128)
+            .with_max_future_messages(2),
+        Limits::default()
+            .with_max_message_len(1 << 20)
+            .with_max_buffered_bytes(1 << 20)
+            .with_max_future_messages(8),
     ] {
         let mut r = Reassembler::new(lim).unwrap();
         if let Ok(frags) = &all {
@@ -1632,21 +1624,16 @@ fn auth13(verify: bool) -> Auth13 {
 }
 
 fn inputs13() -> tls13::ClientInputs {
-    tls13::ClientInputs {
-        random: [0x11; 32],
-        legacy_session_id: Vec::new(),
-        x25519_secret: Some([0x22; 32]),
-        p256_secret: Some([0x33; 32]),
-        p384_secret: Some([0x44; 48]),
-    }
+    tls13::ClientInputs::new([0x11; 32], Vec::new())
+        .with_x25519_secret(Some([0x22; 32]))
+        .with_p256_secret(Some([0x33; 32]))
+        .with_p384_secret(Some([0x44; 48]))
 }
 
 fn cfg13(group: u16) -> tls13::Config {
-    tls13::Config {
-        server_name: Some("example.test".into()),
-        key_share_groups: vec![tls13::NamedGroup(group)],
-        ..tls13::Config::default()
-    }
+    tls13::Config::default()
+        .with_server_name(Some("example.test".into()))
+        .with_key_share_groups(vec![tls13::NamedGroup(group)])
 }
 
 struct Script13 {
@@ -2430,10 +2417,7 @@ fn public_key_code_survives_hostile_input() {
                     &content,
                     sig,
                     version,
-                    sigverify::Policy {
-                        allow_legacy: true,
-                        ..Default::default()
-                    },
+                    sigverify::Policy::default().with_allow_legacy(true),
                 );
             });
         }
@@ -2452,10 +2436,7 @@ fn public_key_code_survives_hostile_input() {
                             &content,
                             sig,
                             version,
-                            sigverify::Policy {
-                                allow_legacy: true,
-                                ..Default::default()
-                            },
+                            sigverify::Policy::default().with_allow_legacy(true),
                         )
                     });
                     assert!(
@@ -2796,11 +2777,10 @@ fn hostile_lengths_do_not_allocate() {
     // 0xffffff fragment length into the DTLS reassembler: declared lengths are charged, not allocated unbounded
     for lim in [
         Limits::default(),
-        Limits {
-            max_message_len: 1 << 20,
-            max_buffered_bytes: 1 << 20,
-            max_future_messages: 8,
-        },
+        Limits::default()
+            .with_max_message_len(1 << 20)
+            .with_max_buffered_bytes(1 << 20)
+            .with_max_future_messages(8),
     ] {
         let mut r = Reassembler::new(lim).unwrap();
         for seq in 0..20u16 {

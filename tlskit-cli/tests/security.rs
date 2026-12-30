@@ -92,10 +92,7 @@ fn a_tls13_ticket_is_never_sealed_after_the_random_source_failed() {
     let tlskit_pki::key::PrivateKey::P256(key) = key else {
         panic!("a P-256 fixture")
     };
-    let cfg = tls13_server::ServerConfig {
-        certificate_chain: chain,
-        ..tls13_server::ServerConfig::default()
-    };
+    let cfg = tls13_server::ServerConfig::default().with_certificate_chain(chain);
     let inputs = tlskit_io::random::server_inputs(&cfg.groups).unwrap();
     let mut server = tls13_server::Server::new(cfg, inputs, EcdsaSigner::p256(key))
         .unwrap()
@@ -115,13 +112,8 @@ fn a_dtls_server_whose_random_source_failed_sends_nothing() {
     let tls = tls12_server::ServerConfig::new(vec![tls12_server::Credential::ecdhe(chain, signer)]);
     let cfg = dtls_server::Config::new(tls, b"peer".to_vec(), [1; 32]);
     let mut server = dtls_server::Server::new(cfg, failing()).unwrap();
-    let client_cfg = dtls::Config {
-        tls: tls12::Config {
-            server_name: Some("lab".to_owned()),
-            ..tls12::Config::default()
-        },
-        ..dtls::Config::default()
-    };
+    let client_cfg = dtls::Config::default()
+        .with_tls(tls12::Config::default().with_server_name(Some("lab".to_owned())));
     let mut client = dtls::Client::new(
         client_cfg,
         tlskit_io::random::boxed(),

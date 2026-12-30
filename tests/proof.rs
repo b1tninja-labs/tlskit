@@ -190,11 +190,9 @@ fn the_facades_take_only_a_live_proof_on_tls13_and_tls12() {
                 let ((server_leaf, server_proof), (client_leaf, client_proof)) =
                     split(judged, &leaf, proven);
                 let (t13, t12) = if version == ProtocolVersion::Tls13 {
-                    let c = ServerConfig13 {
-                        certificate_chain: vec![server_leaf],
-                        client_auth: Some(ClientAuthConfig::required()),
-                        ..ServerConfig13::default()
-                    };
+                    let c = ServerConfig13::default()
+                        .with_certificate_chain(vec![server_leaf])
+                        .with_client_auth(Some(ClientAuthConfig::required()));
                     (Some(ServerTls13::new(c, signer())), None)
                 } else {
                     let mut c = ServerConfig12::new(vec![Credential::ecdhe(
@@ -239,16 +237,16 @@ fn the_legacy_engines_take_only_a_live_proof() {
             for (leaf, proven, taken) in cases() {
                 let ((server_leaf, server_proof), (client_leaf, client_proof)) =
                     split(judged, &leaf, proven);
-                let mut sc = ServerConfig::new(Credential {
-                    chain: vec![server_leaf],
-                    key: ServerKey::EcdsaP256(key()),
-                });
+                let mut sc = ServerConfig::new(Credential::new(
+                    vec![server_leaf],
+                    ServerKey::EcdsaP256(key()),
+                ));
                 sc.min_version = version;
                 sc.max_version = version;
-                sc.client_auth = Some(ClientAuthConfig {
-                    signature_algorithms: vec![sigverify::ECDSA_SHA1],
-                    ..ClientAuthConfig::required()
-                });
+                sc.client_auth = Some(
+                    ClientAuthConfig::required()
+                        .with_signature_algorithms(vec![sigverify::ECDSA_SHA1]),
+                );
                 let mut s = Server::new(sc, rng(9))
                     .unwrap()
                     .with_client_authenticator(Box::new(Judge::new(client_proof)));
@@ -370,34 +368,25 @@ fn raw_public_keys_take_only_a_live_proof() {
         for (spki, proven, taken) in cases() {
             let ((server_key, server_proof), (client_key, client_proof)) =
                 split(judged, &spki, proven);
-            let mut cfg = Config {
-                server_name: Some("example.test".into()),
-                server_certificate_types: vec![rpk],
-                client_certificate_types: vec![rpk],
-                ..Config::default()
-            };
+            let mut cfg = Config::default()
+                .with_server_name(Some("example.test".into()))
+                .with_server_certificate_types(vec![rpk])
+                .with_client_certificate_types(vec![rpk]);
             cfg.extensions.push(ClientExtension::ServerCertificateType);
             cfg.extensions.push(ClientExtension::ClientCertificateType);
-            let inputs = ClientInputs {
-                random: [0x31; 32],
-                legacy_session_id: Vec::new(),
-                x25519_secret: Some([0x32; 32]),
-                p256_secret: Some([0x33; 32]),
-                p384_secret: Some([0x34; 48]),
-            };
+            let inputs = ClientInputs::new([0x31; 32], Vec::new())
+                .with_x25519_secret(Some([0x32; 32]))
+                .with_p256_secret(Some([0x33; 32]))
+                .with_p384_secret(Some([0x34; 48]));
             let mut c = Client::new(cfg, inputs, Judge::new(server_proof)).unwrap();
             c.set_client_credentials(vec![ClientCredential::raw(client_key, Box::new(signer()))]);
-            let sc = ServerConfig {
-                client_auth: Some(ClientAuthConfig::required()),
-                client_certificate_types: vec![rpk],
-                ..ServerConfig::default()
-            };
-            let inputs = ServerInputs {
-                random: [0x5a; 32],
-                x25519_secret: Some([0x21; 32]),
-                p256_secret: Some([0x22; 32]),
-                p384_secret: Some([0x23; 48]),
-            };
+            let sc = ServerConfig::default()
+                .with_client_auth(Some(ClientAuthConfig::required()))
+                .with_client_certificate_types(vec![rpk]);
+            let inputs = ServerInputs::new([0x5a; 32])
+                .with_x25519_secret(Some([0x21; 32]))
+                .with_p256_secret(Some([0x22; 32]))
+                .with_p384_secret(Some([0x23; 48]));
             let credential =
                 ServerCredential::new(vec![], signer()).with_raw_public_key(server_key);
             let mut s =
@@ -424,10 +413,7 @@ fn a_deferred_accept_takes_only_a_live_proof() {
     for version in [ProtocolVersion::Tls13, ProtocolVersion::Tls12] {
         for (leaf, proven, taken) in cases() {
             let (t13, t12) = if version == ProtocolVersion::Tls13 {
-                let c = ServerConfig13 {
-                    certificate_chain: vec![leaf],
-                    ..ServerConfig13::default()
-                };
+                let c = ServerConfig13::default().with_certificate_chain(vec![leaf]);
                 (Some(ServerTls13::new(c, signer())), None)
             } else {
                 let c =
@@ -452,10 +438,10 @@ fn a_deferred_accept_takes_only_a_live_proof() {
         }
     }
     for (leaf, proven, taken) in cases() {
-        let sc = tls10_server::ServerConfig::new(tls10_server::Credential {
-            chain: vec![leaf],
-            key: tls10_server::ServerKey::EcdsaP256(key()),
-        });
+        let sc = tls10_server::ServerConfig::new(tls10_server::Credential::new(
+            vec![leaf],
+            tls10_server::ServerKey::EcdsaP256(key()),
+        ));
         let mut s = tls10_server::Server::new(sc, rng(9)).unwrap();
         let mut c = tls10::Client::new(
             tls10::Config::deprecated_opt_in(),

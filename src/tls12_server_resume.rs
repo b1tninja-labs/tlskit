@@ -327,6 +327,7 @@ impl Drop for Found {
 /// [`Server::with_resumption`](crate::tls12_server::Server::with_resumption). Without it the server assigns no
 /// session id, sends no ticket and refuses nothing: a client's offer is simply a full handshake.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct Resumption12 {
     /// The session id cache; `None` switches resumption by id off.
     pub cache: Option<SessionCache12>,
@@ -347,6 +348,18 @@ pub struct Resumption12 {
     pub allow_legacy_without_ems: bool,
     /// The caller's clock in milliseconds.
     pub now_ms: u64,
+}
+
+impl Resumption12 {
+    crate::setters! {
+        with_cache => cache: Option<SessionCache12>,
+        with_ticket_keys => ticket_keys: Option<TicketKeys>,
+        with_ticket_lifetime_hint_secs => ticket_lifetime_hint_secs: u32,
+        with_max_age_secs => max_age_secs: u32,
+        with_renew_tickets => renew_tickets: bool,
+        with_allow_legacy_without_ems => allow_legacy_without_ems: bool,
+        with_now_ms => now_ms: u64,
+    }
 }
 
 impl Default for Resumption12 {

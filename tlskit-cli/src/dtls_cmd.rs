@@ -327,12 +327,10 @@ fn connect_inner(
     let pmtu = run.pmtu;
     let hook = run.keylog.as_ref().map(KeyLogFile::hook);
     if dtls13 {
-        let mut cfg = Dtls13Config {
-            server_name: Some(server_name),
-            pmtu,
-            key_log: hook,
-            ..Dtls13Config::default()
-        };
+        let mut cfg = Dtls13Config::default()
+            .with_server_name(Some(server_name))
+            .with_pmtu(pmtu)
+            .with_key_log(hook);
         if let Some(s) = offered_suites {
             cfg.cipher_suites = s.into_iter().map(tlskit::tls13::CipherSuite).collect();
         }
@@ -346,13 +344,12 @@ fn connect_inner(
             dtls13_client::Client::new(cfg.clone(), random::boxed(), auth, now)
         })
     } else {
-        let mut tls = Config12 {
-            server_name: Some(server_name),
-            key_log: hook,
-            require_extended_master_secret: ems(args).map_err(Failure::usage)?
-                == tlskit::tls::ExtendedMainSecret::Required,
-            ..Config12::default()
-        };
+        let mut tls = Config12::default()
+            .with_server_name(Some(server_name))
+            .with_key_log(hook)
+            .with_require_extended_master_secret(
+                ems(args).map_err(Failure::usage)? == tlskit::tls::ExtendedMainSecret::Required,
+            );
         if let Some(s) = offered_suites {
             tls.cipher_suites = s.into_iter().map(Suite12).collect();
         }
@@ -363,11 +360,7 @@ fn connect_inner(
             tls.signature_schemes = s.into_iter().map(tlskit::auth::SignatureScheme).collect();
         }
         session(args, out, extra, &run, |auth, now| {
-            let cfg = DtlsConfig {
-                tls: tls.clone(),
-                pmtu,
-                ..DtlsConfig::default()
-            };
+            let cfg = DtlsConfig::default().with_tls(tls.clone()).with_pmtu(pmtu);
             dtls::Client::new(cfg, random::boxed(), auth, now)
         })
     }

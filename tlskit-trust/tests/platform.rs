@@ -24,11 +24,11 @@ fn der() -> Vec<u8> {
 }
 
 fn candidate() -> Candidate {
-    Candidate {
-        der: der(),
-        usage: Usage::All,
-        conditions: Vec::new(),
-        refused: false,
+    {
+        let mut value = Candidate::new(der(), Usage::All);
+        value.conditions = Vec::new();
+        value.refused = false;
+        value
     }
 }
 
@@ -41,10 +41,7 @@ const CODE_LIST: &[u8] = &[
 ];
 
 fn condition(property: u32, value: &[u8]) -> Condition {
-    Condition {
-        property,
-        value: value.to_vec(),
-    }
+    Condition::new(property, value.to_vec())
 }
 
 /// Whether the one certificate, so described, becomes an anchor for server authentication.
@@ -131,26 +128,30 @@ fn distrusted_certificates_are_never_anchors() {
         Usage::Unknown,
     ] {
         assert!(
-            !kept(Candidate {
-                usage: usage.clone(),
-                ..candidate()
+            !kept({
+                let mut value = candidate();
+                value.usage = usage.clone();
+                value
             }),
             "{usage:?}"
         );
     }
-    assert!(kept(Candidate {
-        usage: Usage::Only(vec![select::SERVER_AUTH.to_owned()]),
-        ..candidate()
+    assert!(kept({
+        let mut value = candidate();
+        value.usage = Usage::Only(vec![select::SERVER_AUTH.to_owned()]);
+        value
     }));
-    assert!(!kept(Candidate {
-        refused: true,
-        ..candidate()
+    assert!(!kept({
+        let mut value = candidate();
+        value.refused = true;
+        value
     }));
     // The root program's properties.
     let with = |conditions: Vec<Condition>| {
-        kept(Candidate {
-            conditions,
-            ..candidate()
+        kept({
+            let mut value = candidate();
+            value.conditions = conditions;
+            value
         })
     };
     for p in [

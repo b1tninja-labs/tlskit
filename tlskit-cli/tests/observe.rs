@@ -74,10 +74,7 @@ fn serve_once(
         use tlskit_io::clock::MonotonicClock;
         use tlskit_io::tcp::TcpDriver;
         let (s, _) = l.accept().unwrap();
-        let cfg = ServerConfig {
-            certificate_chain: chain,
-            ..ServerConfig::default()
-        };
+        let cfg = ServerConfig::default().with_certificate_chain(chain);
         let inputs = tlskit_io::random::server_inputs(&cfg.groups).unwrap();
         let mut d = TcpDriver::new(
             Server::new(cfg, inputs, signer).unwrap(),

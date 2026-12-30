@@ -227,12 +227,10 @@ fn request_with(cas: Vec<Vec<u8>>) -> ClientAuthConfig {
 /// A TLS 1.3 server that shows everything at once: a HelloRetryRequest with a cookie (it takes secp256r1 only), a
 /// staple, SCTs in the leaf's entry, a request for a client certificate naming two CAs, and two tickets.
 fn everything13(chain: Vec<Vec<u8>>, cas: Vec<Vec<u8>>, scts: Vec<u8>) -> Server13<EcdsaSigner> {
-    let cfg = ServerConfig13 {
-        groups: vec![NamedGroup::SECP256R1],
-        retry_cookie: Some(b"0123456789".to_vec()),
-        client_auth: Some(request_with(cas)),
-        ..ServerConfig13::default()
-    };
+    let cfg = ServerConfig13::default()
+        .with_groups(vec![NamedGroup::SECP256R1])
+        .with_retry_cookie(Some(b"0123456789".to_vec()))
+        .with_client_auth(Some(request_with(cas)));
     let inputs = tlskit_io::random::server_inputs(&cfg.groups).unwrap();
     let credential = ServerCredential::new(chain, signer())
         .with_ocsp_response(OCSP.to_vec())
@@ -777,11 +775,9 @@ fn a_server_that_prefers_another_group_and_sends_nothing_else_is_reported_as_suc
     // secp384r1 first, x25519 accepted: the handshake uses the client's x25519 share and EncryptedExtensions lists
     // the server's groups (RFC 9846 section 4.3.7).
     let make = || {
-        let mut cfg = ServerConfig13 {
-            groups: vec![NamedGroup::SECP384R1, NamedGroup::X25519],
-            certificate_chain: fixture_chain("p256.crt.pem"),
-            ..ServerConfig13::default()
-        };
+        let mut cfg = ServerConfig13::default()
+            .with_groups(vec![NamedGroup::SECP384R1, NamedGroup::X25519])
+            .with_certificate_chain(fixture_chain("p256.crt.pem"));
         cfg.extensions.push(ServerExtension::SupportedGroups);
         let inputs = tlskit_io::random::server_inputs(&cfg.groups).unwrap();
         Server13::new(cfg, inputs, signer()).unwrap()

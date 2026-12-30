@@ -103,8 +103,8 @@ pub trait DatagramEngine {
     fn is_closed(&self) -> bool;
 }
 
-fn from13(e: tls13::Event) -> Event {
-    match e {
+fn from13(e: tls13::Event) -> Option<Event> {
+    Some(match e {
         tls13::Event::HandshakeComplete => Event::HandshakeComplete,
         tls13::Event::ApplicationData(d) => Event::ApplicationData(d),
         tls13::Event::PeerClosed => Event::PeerClosed,
@@ -115,11 +115,13 @@ fn from13(e: tls13::Event) -> Event {
         tls13::Event::CertificateStatus { entry, response } => {
             Event::CertificateStatus { entry, response }
         }
-    }
+        // A variant this driver does not know carries nothing it can report; errors come from the calls.
+        _ => return None,
+    })
 }
 
-fn from12(e: tls12::Event) -> Event {
-    match e {
+fn from12(e: tls12::Event) -> Option<Event> {
+    Some(match e {
         tls12::Event::HandshakeComplete => Event::HandshakeComplete,
         tls12::Event::ApplicationData(d) => Event::ApplicationData(d),
         tls12::Event::Closed => Event::PeerClosed,
@@ -130,7 +132,9 @@ fn from12(e: tls12::Event) -> Event {
         tls12::Event::CertificateStatus { entry, response } => {
             Event::CertificateStatus { entry, response }
         }
-    }
+        // A variant this driver does not know carries nothing it can report; errors come from the calls.
+        _ => return None,
+    })
 }
 
 /// The DTLS 1.3 events a driver can report. The others (session tickets, key updates, connection IDs, path
@@ -156,17 +160,19 @@ fn from_dual(e: dtls_dual::Event) -> Option<DatagramEvent> {
         dtls_dual::Event::Alert(a) => Event::AlertReceived(a),
         dtls_dual::Event::Closed => Event::PeerClosed,
         dtls_dual::Event::Dtls13(e) => return from_dtls13(e),
+        _ => return None,
     };
     Some(DatagramEvent::Event(event))
 }
 
-fn from_dtls(e: dtls::Event) -> Event {
-    match e {
+fn from_dtls(e: dtls::Event) -> Option<Event> {
+    Some(match e {
         dtls::Event::HandshakeComplete => Event::HandshakeComplete,
         dtls::Event::ApplicationData(d) => Event::ApplicationData(d),
         dtls::Event::Alert(a) => Event::AlertReceived(a),
         dtls::Event::Closed => Event::PeerClosed,
-    }
+        _ => return None,
+    })
 }
 
 impl<A: Authenticator> StreamEngine for tls::Client<A> {
@@ -226,7 +232,7 @@ impl<A: Authenticator> StreamEngine for tls13::Client<A> {
         tls13::Client::take_output(self)
     }
     fn poll_event(&mut self) -> Option<Event> {
-        tls13::Client::poll_event(self).map(from13)
+        std::iter::from_fn(|| tls13::Client::poll_event(self)).find_map(from13)
     }
     fn send_application_data(&mut self, data: &[u8]) -> Result<()> {
         tls13::Client::send_application_data(self, data)
@@ -251,7 +257,7 @@ impl<A: Authenticator> StreamEngine for tls12::Client<A> {
         tls12::Client::take_output(self)
     }
     fn poll_event(&mut self) -> Option<Event> {
-        tls12::Client::poll_event(self).map(from12)
+        std::iter::from_fn(|| tls12::Client::poll_event(self)).find_map(from12)
     }
     fn send_application_data(&mut self, data: &[u8]) -> Result<()> {
         tls12::Client::send_application_data(self, data)
@@ -275,7 +281,7 @@ impl<S: Signer13> StreamEngine for tls13_server::Server<S> {
         tls13_server::Server::take_output(self)
     }
     fn poll_event(&mut self) -> Option<Event> {
-        tls13_server::Server::poll_event(self).map(from13)
+        std::iter::from_fn(|| tls13_server::Server::poll_event(self)).find_map(from13)
     }
     fn send_application_data(&mut self, data: &[u8]) -> Result<()> {
         tls13_server::Server::send_application_data(self, data)
@@ -297,7 +303,7 @@ impl StreamEngine for tls12_server::Server {
         tls12_server::Server::take_output(self)
     }
     fn poll_event(&mut self) -> Option<Event> {
-        tls12_server::Server::poll_event(self).map(from12)
+        std::iter::from_fn(|| tls12_server::Server::poll_event(self)).find_map(from12)
     }
     fn send_application_data(&mut self, data: &[u8]) -> Result<()> {
         tls12_server::Server::send_application_data(self, data)
@@ -324,8 +330,8 @@ impl<A: Authenticator> DatagramEngine for dtls::Client<A> {
         dtls::Client::poll_transmit(self)
     }
     fn poll_event(&mut self) -> Option<DatagramEvent> {
-        dtls::Client::poll_event(self)
-            .map(from_dtls)
+        std::iter::from_fn(|| dtls::Client::poll_event(self))
+            .find_map(from_dtls)
             .map(DatagramEvent::Event)
     }
     fn send_application_data(&mut self, _now_ms: u64, data: &[u8]) -> Result<()> {
@@ -356,8 +362,8 @@ impl DatagramEngine for dtls_server::Server {
         dtls_server::Server::poll_transmit(self)
     }
     fn poll_event(&mut self) -> Option<DatagramEvent> {
-        dtls_server::Server::poll_event(self)
-            .map(from_dtls)
+        std::iter::from_fn(|| dtls_server::Server::poll_event(self))
+            .find_map(from_dtls)
             .map(DatagramEvent::Event)
     }
     fn send_application_data(&mut self, _now_ms: u64, data: &[u8]) -> Result<()> {

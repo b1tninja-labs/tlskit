@@ -661,25 +661,24 @@ fn a_server_that_resumes_the_offered_session_id_is_refused() {
     use tlskit::tls12_msg::{ClientHelloParams, NamedGroup, encode_client_hello};
     let sid = [0x5au8; 32];
     let random32 = [1u8; 32];
-    let hello = encode_client_hello(&ClientHelloParams {
-        random: &random32,
-        session_id: &sid,
-        suites: &[CipherSuite::ECDHE_RSA_AES_128_CBC_SHA],
-        server_name: None,
-        groups: &[NamedGroup::SECP256R1],
-        signature_schemes: &[tlskit::auth::SignatureScheme::RSA_PKCS1_SHA256],
-        offer_tls13: false,
-        fallback_scsv: false,
-    })
+    let hello = encode_client_hello(&ClientHelloParams::new(
+        &random32,
+        &sid,
+        &[CipherSuite::ECDHE_RSA_AES_128_CBC_SHA],
+        &[NamedGroup::SECP256R1],
+        &[tlskit::auth::SignatureScheme::RSA_PKCS1_SHA256],
+    ))
     .unwrap();
     let mut cfg = Config::deprecated_opt_in();
     cfg.cipher_suites = vec![CipherSuite::ECDHE_RSA_AES_128_CBC_SHA];
     let mut c = Client::continue_after_client_hello(
         cfg,
-        tls10::Offered {
-            extended_master_secret: false,
-            extensions: Vec::new(),
-            alpn: None,
+        {
+            let mut value = tls10::Offered::default();
+            value.extended_master_secret = false;
+            value.extensions = Vec::new();
+            value.alpn = None;
+            value
         },
         random(2),
         Auth::default(),
@@ -1316,10 +1315,7 @@ fn establish(
     seed: u64,
     ems: bool,
 ) -> (ServerSession, Client<Auth>, Server) {
-    let policy = Policy12 {
-        allow_legacy_without_ems: true,
-        ..Policy12::default()
-    };
+    let policy = Policy12::default().with_allow_legacy_without_ems(true);
     let mut sc = server_config(true, version, version);
     sc.extended_master_secret = ems;
     let mut c = resuming_client(
@@ -1491,10 +1487,7 @@ fn the_legacy_resumption_offer_has_to_fit_the_connection() {
 
 #[test]
 fn a_session_without_the_extended_master_secret_resumes_only_by_policy() {
-    let allow = Policy12 {
-        allow_legacy_without_ems: true,
-        ..Policy12::default()
-    };
+    let allow = Policy12::default().with_allow_legacy_without_ems(true);
     let mut st = store();
     let (session, first, _) = establish(&mut st, LegacyVersion::Tls10, 130, false);
     assert!(!first.extended_master_secret());
@@ -1525,10 +1518,7 @@ fn a_session_without_the_extended_master_secret_resumes_only_by_policy() {
 #[test]
 fn the_legacy_server_follows_the_resumption_rules_of_rfc_7627() {
     let v = LegacyVersion::Tls11;
-    let allow = Policy12 {
-        allow_legacy_without_ems: true,
-        ..Policy12::default()
-    };
+    let allow = Policy12::default().with_allow_legacy_without_ems(true);
     // The session had the extension and the hello does not carry it: abort.
     let mut st = store();
     let (session, _, _) = establish(&mut st, v, 140, true);
@@ -1599,14 +1589,13 @@ fn server_hello_record(
 
 #[test]
 fn a_resumed_server_hello_must_repeat_the_session() {
-    let allow = Policy12 {
-        allow_legacy_without_ems: true,
-        ..Policy12::default()
-    };
+    let allow = Policy12::default().with_allow_legacy_without_ems(true);
     let id = [0x5au8; 32];
-    let session = |ems| tls10::Session {
-        version: LegacyVersion::Tls10,
-        state: Session12::new(&id, &[7u8; 48], SUITE.0, ems, NAME, 1_000).unwrap(),
+    let session = |ems| {
+        tls10::Session::new(
+            LegacyVersion::Tls10,
+            Session12::new(&id, &[7u8; 48], SUITE.0, ems, NAME, 1_000).unwrap(),
+        )
     };
     let other = CipherSuite::ECDHE_RSA_AES_256_CBC_SHA.0;
     // (session has EMS, ServerHello version, suite, compression, extension) -> alert
@@ -1729,9 +1718,11 @@ fn a_failed_legacy_connection_forgets_its_session() {
 
 #[test]
 fn the_memory_store_bounds_and_expires_legacy_sessions() {
-    let make = |id: u8, name: &str| tls10::Session {
-        version: LegacyVersion::Tls10,
-        state: Session12::new(&[id], &[id; 48], SUITE.0, true, name, 0).unwrap(),
+    let make = |id: u8, name: &str| {
+        tls10::Session::new(
+            LegacyVersion::Tls10,
+            Session12::new(&[id], &[id; 48], SUITE.0, true, name, 0).unwrap(),
+        )
     };
     let mut st = MemorySessionStore::new(2, Policy12::default());
     st.insert_legacy(make(1, "a"), 0);

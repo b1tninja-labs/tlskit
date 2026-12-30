@@ -157,10 +157,9 @@ fn pubkey(kind: K, which: usize) -> PublicKeyMaterial<'static> {
     }
 }
 
-const LEGACY: Policy = Policy {
-    allow_legacy: true,
-    rsa: tlskit::rsa::RsaVerifyPolicy::Strict,
-};
+const LEGACY: Policy = Policy::new()
+    .with_allow_legacy(true)
+    .with_rsa(tlskit::rsa::RsaVerifyPolicy::Strict);
 const CONTENT: &[u8] = b"signed content: randoms and parameters";
 
 #[test]
@@ -655,10 +654,7 @@ fn rsa_pkcs1_without_null_parameters_follows_the_policy() {
     use tlskit::rsa::RsaVerifyPolicy::AcceptMissingNullParameters as Accept;
     let k = keys();
     let key = pubkey(K::Pkcs1, 0);
-    let accepting = Policy {
-        rsa: Accept,
-        ..Policy::default()
-    };
+    let accepting = Policy::default().with_rsa(Accept);
     for (code, name, hash, kind) in SCHEMES {
         if kind != K::Pkcs1 || code == 0x0201 {
             continue;

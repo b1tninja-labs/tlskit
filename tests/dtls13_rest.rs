@@ -614,11 +614,7 @@ fn the_binder_and_the_early_traffic_keys_agree_with_an_independent_computation()
     let secret = [0x5C; 32];
     let psk = ExternalPsk::new(b"ident", &secret, KdfHash::Sha256)
         .unwrap()
-        .with_early_data(EarlyDataParams {
-            max_early_data_size: 100,
-            suite: 0x1301,
-            alpn: None,
-        })
+        .with_early_data(EarlyDataParams::new(100, 0x1301))
         .unwrap();
     let mut offer = PskOffer::default();
     offer.external = vec![psk];
@@ -1822,7 +1818,7 @@ pub fn dual_config(pmtu: usize) -> DualConfig {
     v12.tls.server_name = Some("example.test".to_owned());
     v12.tls.signature_schemes = vec![tlskit::auth::SignatureScheme::ECDSA_SECP256R1_SHA256];
     v12.pmtu = pmtu;
-    DualConfig { v13, v12 }
+    DualConfig::new(v13, v12)
 }
 
 fn server12(pmtu: usize, seed: u64) -> Server12 {
@@ -1934,6 +1930,7 @@ impl End for Plain12Server {
                 tlskit::dtls::Event::ApplicationData(d) => DualEvent::ApplicationData(d),
                 tlskit::dtls::Event::Alert(a) => DualEvent::Alert(a),
                 tlskit::dtls::Event::Closed => DualEvent::Closed,
+                _ => panic!("unknown event"),
             })
             .collect()
     }
@@ -2001,6 +1998,7 @@ impl End for Plain12Client {
                 tlskit::dtls::Event::ApplicationData(d) => DualEvent::ApplicationData(d),
                 tlskit::dtls::Event::Alert(a) => DualEvent::Alert(a),
                 tlskit::dtls::Event::Closed => DualEvent::Closed,
+                _ => panic!("unknown event"),
             })
             .collect()
     }

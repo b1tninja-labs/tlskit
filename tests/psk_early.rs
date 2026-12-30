@@ -84,21 +84,16 @@ impl tlskit::tls12::Random for Counter {
 }
 
 fn inputs(seed: u8) -> ClientInputs {
-    ClientInputs {
-        random: [seed; 32],
-        legacy_session_id: Vec::new(),
-        x25519_secret: Some([seed.wrapping_add(1); 32]),
-        p256_secret: Some([seed.wrapping_add(2); 32]),
-        p384_secret: Some([seed.wrapping_add(3); 48]),
-    }
+    ClientInputs::new([seed; 32], Vec::new())
+        .with_x25519_secret(Some([seed.wrapping_add(1); 32]))
+        .with_p256_secret(Some([seed.wrapping_add(2); 32]))
+        .with_p384_secret(Some([seed.wrapping_add(3); 48]))
 }
 
 fn client_cfg(modes: Option<Vec<u8>>, alpn: Option<&[u8]>) -> Config {
-    let mut c = Config {
-        server_name: Some(NAME.into()),
-        cipher_suites: vec![CipherSuite(SUITE)],
-        ..Config::default()
-    };
+    let mut c = Config::default()
+        .with_server_name(Some(NAME.into()))
+        .with_cipher_suites(vec![CipherSuite(SUITE)]);
     if let Some(m) = modes {
         c.extensions.push(ClientExtension::PskKeyExchangeModes(m));
     }
@@ -113,21 +108,17 @@ fn client_cfg(modes: Option<Vec<u8>>, alpn: Option<&[u8]>) -> Config {
 }
 
 fn server_cfg() -> ServerConfig {
-    ServerConfig {
-        cipher_suites: vec![CipherSuite(SUITE)],
-        groups: vec![NamedGroup::X25519, NamedGroup::SECP256R1],
-        certificate_chain: fake_chain(),
-        ..ServerConfig::default()
-    }
+    ServerConfig::default()
+        .with_cipher_suites(vec![CipherSuite(SUITE)])
+        .with_groups(vec![NamedGroup::X25519, NamedGroup::SECP256R1])
+        .with_certificate_chain(fake_chain())
 }
 
 fn server_inputs() -> ServerInputs {
-    ServerInputs {
-        random: [0x5a; 32],
-        x25519_secret: Some([0x21; 32]),
-        p256_secret: Some([0x22; 32]),
-        p384_secret: Some([0x23; 48]),
-    }
+    ServerInputs::new([0x5a; 32])
+        .with_x25519_secret(Some([0x21; 32]))
+        .with_p256_secret(Some([0x22; 32]))
+        .with_p384_secret(Some([0x23; 48]))
 }
 
 fn plain_server() -> Server<Sig> {
@@ -160,10 +151,7 @@ fn ext_client(modes: Option<Vec<u8>>, psk: PskConfig) -> Client<Auth> {
 }
 
 fn ext_only() -> PskConfig {
-    PskConfig {
-        external: vec![ext_psk()],
-        ..PskConfig::default()
-    }
+    PskConfig::default().with_external(vec![ext_psk()])
 }
 
 /// Moves octets both ways until both are quiet; the first error either end reported.
@@ -394,11 +382,9 @@ fn a_psk_only_client_leaves_out_groups_shares_and_signature_algorithms() {
         ClientExtension::SupportedVersions,
         ClientExtension::PskKeyExchangeModes(vec![0]),
     ];
-    let psk = PskConfig {
-        external: vec![ext_psk()],
-        psk_only: true,
-        ..PskConfig::default()
-    };
+    let psk = PskConfig::default()
+        .with_external(vec![ext_psk()])
+        .with_psk_only(true);
     let mut c = Client::new_with_psks(cfg, inputs(0x31), Auth::default(), ResumeConfig::off(), psk)
         .unwrap();
     let rec = c.take_flight().unwrap();
@@ -424,11 +410,9 @@ fn a_psk_only_client_leaves_out_groups_shares_and_signature_algorithms() {
         inputs(0x31),
         Auth::default(),
         ResumeConfig::off(),
-        PskConfig {
-            external: vec![ext_psk()],
-            psk_only: true,
-            ..PskConfig::default()
-        },
+        PskConfig::default()
+            .with_external(vec![ext_psk()])
+            .with_psk_only(true),
     )
     .unwrap();
     let rec = c.take_flight().unwrap();
@@ -443,10 +427,7 @@ fn a_psk_only_client_leaves_out_groups_shares_and_signature_algorithms() {
         inputs(0x31),
         Auth::default(),
         ResumeConfig::off(),
-        PskConfig {
-            psk_only: true,
-            ..PskConfig::default()
-        },
+        PskConfig::default().with_psk_only(true),
     );
     assert!(matches!(r, Err(Error::Invalid(_))));
 }
@@ -500,13 +481,7 @@ fn a_psk_only_server_refuses_a_hello_it_has_no_psk_for() {
     cfg.psk_only = true;
     // Unknown identity.
     let other = ExternalPsk::new(b"someone else", &SECRET, KdfHash::Sha256).unwrap();
-    let mut c = ext_client(
-        None,
-        PskConfig {
-            external: vec![other],
-            ..PskConfig::default()
-        },
-    );
+    let mut c = ext_client(None, PskConfig::default().with_external(vec![other]));
     let mut s = ext_server(cfg);
     let r = s.handle_input(&c.take_flight().unwrap());
     assert_eq!(r, Err(Error::Alert(Alert::UnknownPskIdentity)));
@@ -523,13 +498,7 @@ fn a_psk_only_server_refuses_a_hello_it_has_no_psk_for() {
 fn an_unknown_identity_is_ignored_and_a_wrong_secret_aborts_with_decrypt_error() {
     // Unknown identity: a full handshake with a certificate (4.3.11: unknown PSKs are ignored).
     let other = ExternalPsk::new(b"someone else", &SECRET, KdfHash::Sha256).unwrap();
-    let mut c = ext_client(
-        None,
-        PskConfig {
-            external: vec![other],
-            ..PskConfig::default()
-        },
-    );
+    let mut c = ext_client(None, PskConfig::default().with_external(vec![other]));
     let mut s = ext_server(ExternalPskConfig::new(ext_store(ext_psk())));
     pump(&mut c, &mut s, T0).unwrap();
     assert!(c.is_connected() && s.is_connected());
@@ -537,13 +506,7 @@ fn an_unknown_identity_is_ignored_and_a_wrong_secret_aborts_with_decrypt_error()
     assert_eq!(c.handshake().authenticator().calls, 1);
     // Right identity, wrong secret: the binder does not verify and the handshake is aborted (4.3.11).
     let wrong = ExternalPsk::new(ID, &[0x43; 32], KdfHash::Sha256).unwrap();
-    let mut c = ext_client(
-        None,
-        PskConfig {
-            external: vec![wrong],
-            ..PskConfig::default()
-        },
-    );
+    let mut c = ext_client(None, PskConfig::default().with_external(vec![wrong]));
     let mut s = ext_server(ExternalPskConfig::new(ext_store(ext_psk())));
     let r = s.handle_input(&c.take_flight().unwrap());
     assert_eq!(r, Err(Error::Alert(Alert::DecryptError)));
@@ -853,11 +816,9 @@ fn a_psk_only_client_aborts_when_the_server_selects_no_psk() {
         inputs(0x31),
         Auth::default(),
         ResumeConfig::off(),
-        PskConfig {
-            external: vec![other],
-            psk_only: true,
-            ..PskConfig::default()
-        },
+        PskConfig::default()
+            .with_external(vec![other])
+            .with_psk_only(true),
     )
     .unwrap();
     let mut s = ServerHandshake::new(server_cfg(), server_inputs(), Sig)
@@ -880,10 +841,7 @@ fn configurations_that_cannot_be_honoured_are_refused() {
     let sha384 = ExternalPsk::new(ID, &SECRET, KdfHash::Sha384).unwrap();
     let e = new(
         client_cfg(None, None),
-        PskConfig {
-            external: vec![sha384],
-            ..PskConfig::default()
-        },
+        PskConfig::default().with_external(vec![sha384]),
     );
     assert!(matches!(e, Some(Error::Invalid(_))));
     // psk_dhe_ke listed without a key_share entry.
@@ -896,11 +854,9 @@ fn configurations_that_cannot_be_honoured_are_refused() {
     });
     let e = new(
         cfg,
-        PskConfig {
-            external: vec![ext_psk()],
-            psk_only: true,
-            ..PskConfig::default()
-        },
+        PskConfig::default()
+            .with_external(vec![ext_psk()])
+            .with_psk_only(true),
     );
     assert!(e.is_some());
     // An unknown key exchange mode, an empty mode list.
@@ -923,11 +879,7 @@ fn configurations_that_cannot_be_honoured_are_refused() {
     assert!(ExternalPsk::new(&vec![1u8; 65536], &SECRET, KdfHash::Sha256).is_err());
     assert!(
         ext_psk()
-            .with_early_data(EarlyDataParams {
-                max_early_data_size: 0,
-                suite: SUITE,
-                alpn: None
-            })
+            .with_early_data(EarlyDataParams::new(0, SUITE))
             .is_err()
     );
 }
@@ -988,11 +940,7 @@ fn first_connection(
         client_cfg(Some(vec![0, 1]), alpn),
         inputs(0x41),
         Auth::default(),
-        ResumeConfig {
-            ticket: None,
-            now_ms: T0,
-            store_tickets: true,
-        },
+        ResumeConfig::off().with_now_ms(T0).with_store_tickets(true),
     )
     .unwrap();
     let mut r = resumption(T0, 1, ledger);
@@ -1083,10 +1031,7 @@ fn early_client(
         inputs(seed),
         Auth::default(),
         ResumeConfig::from_store(store, NAME, now),
-        PskConfig {
-            early_data: true,
-            ..PskConfig::default()
-        },
+        PskConfig::default().with_early_data(true),
     )
     .unwrap()
 }
@@ -1355,10 +1300,7 @@ fn a_different_alpn_protocol_rejects_early_data() {
         inputs(0x4c),
         Auth::default(),
         ResumeConfig::from_store(&mut store, NAME, t1),
-        PskConfig {
-            early_data: true,
-            ..PskConfig::default()
-        },
+        PskConfig::default().with_early_data(true),
     )
     .unwrap();
     c.send_early_data(b"hello").unwrap();
@@ -1431,38 +1373,26 @@ fn early_data_needs_the_first_psk_and_an_external_psk_may_carry_it() {
         client_cfg(Some(vec![1]), None),
         inputs(0x4e),
         Auth::default(),
-        ResumeConfig {
-            ticket: None,
-            now_ms: t1,
-            store_tickets: false,
-        },
-        PskConfig {
-            external: vec![ext_psk()],
-            early_data: true,
-            ..PskConfig::default()
-        },
+        ResumeConfig::off().with_now_ms(t1),
+        PskConfig::default()
+            .with_external(vec![ext_psk()])
+            .with_early_data(true),
     )
     .unwrap();
     assert_eq!(c.early_data_status(), EarlyDataStatus::NotOffered);
     let _ = c.take_flight();
 
     // (b) An external PSK provisioned with early data parameters, accepted under ClientHello recording (8.2).
-    let params = EarlyDataParams {
-        max_early_data_size: 512,
-        suite: SUITE,
-        alpn: None,
-    };
+    let params = EarlyDataParams::new(512, SUITE);
     let psk = ext_psk().with_early_data(params.clone()).unwrap();
     let mut c = Client::new_with_psks(
         client_cfg(Some(vec![0, 1]), None),
         inputs(0x4f),
         Auth::default(),
         ResumeConfig::off(),
-        PskConfig {
-            external: vec![psk.clone()],
-            early_data: true,
-            ..PskConfig::default()
-        },
+        PskConfig::default()
+            .with_external(vec![psk.clone()])
+            .with_early_data(true),
     )
     .unwrap();
     assert_eq!(c.early_data_status(), EarlyDataStatus::Offered);
@@ -1598,11 +1528,7 @@ fn a_new_session_ticket_early_data_extension_is_four_octets_and_not_repeated() {
         .with_early_data(4096, Some(b"h2".to_vec()));
     assert_eq!(
         t.early_data(),
-        Some(&EarlyDataParams {
-            max_early_data_size: 4096,
-            suite: SUITE,
-            alpn: Some(b"h2".to_vec())
-        })
+        Some(&EarlyDataParams::new(4096, SUITE).with_alpn(Some(b"h2".to_vec())))
     );
     assert!(t.with_early_data(0, None).early_data().is_none());
 }
@@ -1618,10 +1544,7 @@ fn end_of_early_data_is_the_clients_alone_and_only_after_acceptance() {
         inputs(0x50),
         Auth::default(),
         ResumeConfig::from_store(&mut store, NAME, t1),
-        PskConfig {
-            early_data: true,
-            ..PskConfig::default()
-        },
+        PskConfig::default().with_early_data(true),
     )
     .unwrap();
     let mut s = ServerHandshake::new(server_cfg(), server_inputs(), Sig)
@@ -1744,10 +1667,7 @@ fn a_server_that_rejected_early_data_refuses_end_of_early_data() {
         inputs(0x51),
         Auth::default(),
         ResumeConfig::from_store(&mut store, NAME, t1),
-        PskConfig {
-            early_data: true,
-            ..PskConfig::default()
-        },
+        PskConfig::default().with_early_data(true),
     )
     .unwrap();
     // No policy: early data is rejected.
@@ -1788,10 +1708,7 @@ fn the_client_checks_what_the_server_accepted_early_data_with() {
             inputs(0x52),
             Auth::default(),
             ResumeConfig::from_store(&mut store, NAME, t1),
-            PskConfig {
-                early_data: true,
-                ..PskConfig::default()
-            },
+            PskConfig::default().with_early_data(true),
         )
         .unwrap();
         let mut cfg = server_cfg();
@@ -1863,10 +1780,7 @@ fn compatibility_mode_puts_the_change_cipher_spec_right_after_the_first_client_h
         inp,
         Auth::default(),
         ResumeConfig::from_store(&mut store, NAME, t1),
-        PskConfig {
-            early_data: true,
-            ..PskConfig::default()
-        },
+        PskConfig::default().with_early_data(true),
     )
     .unwrap();
     c.send_early_data(b"x").unwrap();
@@ -1896,12 +1810,10 @@ fn compatibility_mode_puts_the_change_cipher_spec_right_after_the_first_client_h
 // ------------------------------------------------------------------------ the anti-replay store (8.2)
 
 fn query<'a>(binder: &'a [u8], now: u64, age: Option<u64>) -> ReplayQuery<'a> {
-    ReplayQuery {
-        binder,
-        identity: b"id",
-        now_ms: now,
-        ticket_age_ms: age,
-        freshness_window_ms: 1_000,
+    {
+        let mut value = ReplayQuery::new(binder, b"id", now, 1_000);
+        value.ticket_age_ms = age;
+        value
     }
 }
 
@@ -1938,27 +1850,31 @@ fn the_replay_store_follows_section_8_2() {
     );
     // The retention is at least twice the freshness window of the query.
     let mut r = ReplayState::new(1_000, 4, 0);
-    let wide = ReplayQuery {
-        freshness_window_ms: 5_000,
-        ..query(b"w", 20_000, Some(0))
+    let wide = {
+        let mut value = query(b"w", 20_000, Some(0));
+        value.freshness_window_ms = 5_000;
+        value
     };
     assert!(r.record(&wide));
-    let later = ReplayQuery {
-        now_ms: 29_000,
-        ..query(b"w", 29_000, Some(0))
+    let later = {
+        let mut value = query(b"w", 29_000, Some(0));
+        value.now_ms = 29_000;
+        value
     };
-    let later = ReplayQuery {
-        freshness_window_ms: 5_000,
-        ..later
+    let later = {
+        let mut value = later;
+        value.freshness_window_ms = 5_000;
+        value
     };
     assert!(
         !r.record(&later),
         "9 s later is inside twice the 5 s window"
     );
-    let much_later = ReplayQuery {
-        now_ms: 31_000,
-        freshness_window_ms: 5_000,
-        ..query(b"w", 31_000, Some(0))
+    let much_later = {
+        let mut value = query(b"w", 31_000, Some(0));
+        value.now_ms = 31_000;
+        value.freshness_window_ms = 5_000;
+        value
     };
     assert!(r.record(&much_later), "11 s later it has expired");
     assert!(format!("{r:?}").contains("ReplayState"));
@@ -1978,10 +1894,7 @@ fn an_external_psk_with_another_hash_than_the_suite_is_not_selected() {
         inputs(0x31),
         Auth::default(),
         ResumeConfig::off(),
-        PskConfig {
-            external: vec![sha384.clone()],
-            ..PskConfig::default()
-        },
+        PskConfig::default().with_external(vec![sha384.clone()]),
     )
     .unwrap();
     let mut s = ext_server(ExternalPskConfig::new(ext_store(sha384.clone())));
@@ -2002,10 +1915,7 @@ fn an_external_psk_with_another_hash_than_the_suite_is_not_selected() {
         inputs(0x31),
         Auth::default(),
         ResumeConfig::off(),
-        PskConfig {
-            external: vec![sha384],
-            ..PskConfig::default()
-        },
+        PskConfig::default().with_external(vec![sha384]),
     )
     .unwrap();
     pump(&mut c, &mut s, T0).unwrap();
@@ -2082,10 +1992,7 @@ fn a_client_that_sent_early_data_fails_on_a_tls12_server_hello() {
         inputs(0x57),
         Auth::default(),
         ResumeConfig::from_store(&mut store, NAME, t1),
-        PskConfig {
-            early_data: true,
-            ..PskConfig::default()
-        },
+        PskConfig::default().with_early_data(true),
     )
     .unwrap();
     assert_eq!(h.early_data_status(), EarlyDataStatus::Offered);
@@ -2109,10 +2016,9 @@ fn a_client_that_sent_early_data_fails_on_a_tls12_server_hello() {
         client_cfg(Some(vec![1]), None),
         inputs(0x58),
         Auth::default(),
-        tlskit::tls13::LegacyOffer {
-            cipher_suites: vec![0xc02f],
-            older_versions: vec![],
-        },
+        tlskit::tls13::LegacyOffer::default()
+            .with_cipher_suites(vec![0xc02f])
+            .with_older_versions(vec![]),
         ResumeConfig::from_store(&mut store, NAME, t1),
     );
     assert!(
@@ -2124,10 +2030,7 @@ fn a_client_that_sent_early_data_fails_on_a_tls12_server_hello() {
         inputs(0x59),
         Auth::default(),
         ResumeConfig::off(),
-        PskConfig {
-            early_data: true,
-            ..PskConfig::default()
-        },
+        PskConfig::default().with_early_data(true),
     );
     assert!(
         r.is_ok(),
@@ -2142,11 +2045,7 @@ fn the_client_requires_identity_zero_when_the_server_accepts_early_data() {
     // second (index 1) and rejects 0-RTT; the EncryptedExtensions is tampered to say it accepted.
     let other = ExternalPsk::new(b"first identity", &SECRET, KdfHash::Sha256)
         .unwrap()
-        .with_early_data(EarlyDataParams {
-            max_early_data_size: 100,
-            suite: SUITE,
-            alpn: None,
-        })
+        .with_early_data(EarlyDataParams::new(100, SUITE))
         .unwrap();
     let mk = || {
         let h = Handshake::new_with_psks(
@@ -2154,22 +2053,16 @@ fn the_client_requires_identity_zero_when_the_server_accepts_early_data() {
             inputs(0x5a),
             Auth::default(),
             ResumeConfig::off(),
-            PskConfig {
-                external: vec![other.clone(), ext_psk()],
-                early_data: true,
-                ..PskConfig::default()
-            },
+            PskConfig::default()
+                .with_external(vec![other.clone(), ext_psk()])
+                .with_early_data(true),
         )
         .unwrap();
         let mut s = ServerHandshake::new(server_cfg(), server_inputs(), Sig)
             .unwrap()
             .with_external_psks(ExternalPskConfig::new(ext_store(
                 ext_psk()
-                    .with_early_data(EarlyDataParams {
-                        max_early_data_size: 100,
-                        suite: SUITE,
-                        alpn: None,
-                    })
+                    .with_early_data(EarlyDataParams::new(100, SUITE))
                     .unwrap(),
             )))
             .with_early_data(policy_recording())
@@ -2219,10 +2112,7 @@ fn a_different_cipher_suite_rejects_early_data() {
         inputs(0x5b),
         Auth::default(),
         ResumeConfig::from_store(&mut store, NAME, t1),
-        PskConfig {
-            early_data: true,
-            ..PskConfig::default()
-        },
+        PskConfig::default().with_early_data(true),
     )
     .unwrap();
     c.send_early_data(b"under the old suite").unwrap();
@@ -2273,11 +2163,7 @@ fn no_ticket_is_sent_to_a_client_whose_modes_the_server_cannot_use() {
             client_cfg(Some(modes.clone()), None),
             inputs(0x5d),
             Auth::default(),
-            ResumeConfig {
-                ticket: None,
-                now_ms: T0,
-                store_tickets: true,
-            },
+            ResumeConfig::off().with_now_ms(T0).with_store_tickets(true),
         )
         .unwrap();
         let mut r = resumption(T0, 1, None);
@@ -2326,11 +2212,7 @@ fn the_recording_key_is_the_validated_binder_not_the_whole_hello() {
     // first identity it knows and validates only that binder; an attacker who changes the binder of an identity the server
     // does not check must not make a repeat look new.
     let known = ext_psk()
-        .with_early_data(EarlyDataParams {
-            max_early_data_size: 512,
-            suite: SUITE,
-            alpn: None,
-        })
+        .with_early_data(EarlyDataParams::new(512, SUITE))
         .unwrap();
     let other = ExternalPsk::new(b"a second identity", &[0x77; 32], KdfHash::Sha256).unwrap();
     let mut c = Client::new_with_psks(
@@ -2338,11 +2220,9 @@ fn the_recording_key_is_the_validated_binder_not_the_whole_hello() {
         inputs(0x5f),
         Auth::default(),
         ResumeConfig::off(),
-        PskConfig {
-            external: vec![known.clone(), other],
-            early_data: true,
-            ..PskConfig::default()
-        },
+        PskConfig::default()
+            .with_external(vec![known.clone(), other])
+            .with_early_data(true),
     )
     .unwrap();
     let hello = c.take_flight().unwrap();
@@ -2393,10 +2273,7 @@ fn the_key_log_hook_gets_the_early_secrets_of_accepted_0rtt() {
         inputs(0x44),
         Auth::default(),
         ResumeConfig::from_store(&mut store, NAME, t1),
-        PskConfig {
-            early_data: true,
-            ..PskConfig::default()
-        },
+        PskConfig::default().with_early_data(true),
     )
     .unwrap();
     let mut sc = server_cfg();

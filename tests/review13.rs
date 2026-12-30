@@ -390,24 +390,21 @@ impl Authenticator for Rec {
 // ------------------------------------------------------------------ a client under test with a reviewer's server
 
 fn base_config(suites: &[u16]) -> Config {
-    Config {
-        server_name: Some("example.test".into()),
-        cipher_suites: suites
-            .iter()
-            .map(|s| tlskit::tls13::CipherSuite(*s))
-            .collect(),
-        ..Config::default()
-    }
+    Config::default()
+        .with_server_name(Some("example.test".into()))
+        .with_cipher_suites(
+            suites
+                .iter()
+                .map(|s| tlskit::tls13::CipherSuite(*s))
+                .collect(),
+        )
 }
 
 fn client_inputs(compat: bool) -> ClientInputs {
-    ClientInputs {
-        random: [0x11; 32],
-        legacy_session_id: if compat { vec![0xab; 32] } else { Vec::new() },
-        x25519_secret: Some([0x22; 32]),
-        p256_secret: Some([0x33; 32]),
-        p384_secret: Some([0x44; 48]),
-    }
+    ClientInputs::new([0x11; 32], if compat { vec![0xab; 32] } else { Vec::new() })
+        .with_x25519_secret(Some([0x22; 32]))
+        .with_p256_secret(Some([0x33; 32]))
+        .with_p384_secret(Some([0x44; 48]))
 }
 
 fn drain(h: &mut Handshake<Rec>) -> Vec<Action> {
@@ -1642,10 +1639,10 @@ fn nst(
 
 #[test]
 fn client_new_session_ticket_rules() {
-    let resume = || ResumeConfig {
-        ticket: None,
-        now_ms: 1_000,
-        store_tickets: true,
+    let resume = || {
+        ResumeConfig::off()
+            .with_now_ms(1_000)
+            .with_store_tickets(true)
     };
     let connect = || {
         let mut r = Run::std();
@@ -2335,19 +2332,14 @@ impl ChB {
 }
 
 fn mk_server_with(cfg: impl FnOnce(&mut ServerConfig)) -> ServerHandshake<Sig> {
-    let mut c = ServerConfig {
-        certificate_chain: vec![vec![1, 2, 3, 4], vec![5, 6]],
-        ..ServerConfig::default()
-    };
+    let mut c = ServerConfig::default().with_certificate_chain(vec![vec![1, 2, 3, 4], vec![5, 6]]);
     cfg(&mut c);
     ServerHandshake::new(
         c,
-        ServerInputs {
-            random: [0x77; 32],
-            x25519_secret: Some(SERVER_X25519_SECRET),
-            p256_secret: Some(SERVER_P256_SECRET),
-            p384_secret: Some([0x88; 48]),
-        },
+        ServerInputs::new([0x77; 32])
+            .with_x25519_secret(Some(SERVER_X25519_SECRET))
+            .with_p256_secret(Some(SERVER_P256_SECRET))
+            .with_p384_secret(Some([0x88; 48])),
         Sig {
             content: Vec::new(),
         },
@@ -3203,12 +3195,10 @@ fn server_accepts_a_psk_hello_without_signature_algorithms() {
     const NAME: &str = "example.test";
     const T0: u64 = 1_000_000;
     let cfg = |with_sigalgs: bool| {
-        let mut c = Config {
-            server_name: Some(NAME.into()),
-            cipher_suites: vec![CipherSuite(0x1301)],
-            key_share_groups: vec![NamedGroup(0x001d)],
-            ..Config::default()
-        };
+        let mut c = Config::default()
+            .with_server_name(Some(NAME.into()))
+            .with_cipher_suites(vec![CipherSuite(0x1301)])
+            .with_key_share_groups(vec![NamedGroup(0x001d)]);
         c.extensions
             .push(ClientExtension::PskKeyExchangeModes(vec![1]));
         if !with_sigalgs {
@@ -3217,27 +3207,22 @@ fn server_accepts_a_psk_hello_without_signature_algorithms() {
         }
         c
     };
-    let inputs = || ClientInputs {
-        random: [0x31; 32],
-        legacy_session_id: Vec::new(),
-        x25519_secret: Some([0x32; 32]),
-        p256_secret: Some([0x33; 32]),
-        p384_secret: Some([0x34; 48]),
+    let inputs = || {
+        ClientInputs::new([0x31; 32], Vec::new())
+            .with_x25519_secret(Some([0x32; 32]))
+            .with_p256_secret(Some([0x33; 32]))
+            .with_p384_secret(Some([0x34; 48]))
     };
     let server = |key: u8, resume: bool| {
         let mut s = Server::new(
-            ServerConfig {
-                cipher_suites: vec![CipherSuite(0x1301)],
-                groups: vec![NamedGroup(0x001d)],
-                certificate_chain: vec![vec![1, 2, 3, 4]],
-                ..ServerConfig::default()
-            },
-            ServerInputs {
-                random: [0x5a; 32],
-                x25519_secret: Some([0x21; 32]),
-                p256_secret: Some([0x22; 32]),
-                p384_secret: Some([0x23; 48]),
-            },
+            ServerConfig::default()
+                .with_cipher_suites(vec![CipherSuite(0x1301)])
+                .with_groups(vec![NamedGroup(0x001d)])
+                .with_certificate_chain(vec![vec![1, 2, 3, 4]]),
+            ServerInputs::new([0x5a; 32])
+                .with_x25519_secret(Some([0x21; 32]))
+                .with_p256_secret(Some([0x22; 32]))
+                .with_p384_secret(Some([0x23; 48])),
             Sig {
                 content: Vec::new(),
             },
@@ -3257,11 +3242,7 @@ fn server_accepts_a_psk_hello_without_signature_algorithms() {
             cfg(true),
             inputs(),
             Rec::default(),
-            ResumeConfig {
-                ticket: None,
-                now_ms: T0,
-                store_tickets: true,
-            },
+            ResumeConfig::off().with_now_ms(T0).with_store_tickets(true),
         )
         .unwrap();
         let mut s = server(9, true);
@@ -3280,11 +3261,9 @@ fn server_accepts_a_psk_hello_without_signature_algorithms() {
             cfg(true),
             inputs(),
             Rec::default(),
-            ResumeConfig {
-                ticket: Some(ticket),
-                now_ms: T0 + 5_000,
-                store_tickets: false,
-            },
+            ResumeConfig::off()
+                .with_ticket(Some(ticket))
+                .with_now_ms(T0 + 5_000),
         )
         .unwrap();
         let rec = c.take_output();

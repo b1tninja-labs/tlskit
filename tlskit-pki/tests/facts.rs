@@ -99,10 +99,7 @@ fn names_are_the_octets_of_subject_and_issuer() {
 
 #[test]
 fn an_empty_subject_is_never_self_issued() {
-    let n = facts::Names {
-        subject: Vec::new(),
-        issuer: Vec::new(),
-    };
+    let n = facts::Names::new(Vec::new(), Vec::new());
     assert!(!n.self_issued());
 }
 

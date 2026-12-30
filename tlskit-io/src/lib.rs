@@ -36,6 +36,7 @@ use std::fmt;
 
 /// Why a driver call failed.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum DriveError {
     /// The socket failed.
     Io(std::io::Error),
@@ -106,6 +107,9 @@ fn handshake_step(e: &tlskit::tls::Event) -> Option<std::result::Result<(), Driv
         | Event::AlertSent(_)
         | Event::LegacyProtocol(_)
         | Event::CertificateStatus { .. } => None,
+        // A variant added later keeps the wait going; the deadline and the closed state still end it.
+        #[allow(clippy::match_same_arms)]
+        _ => None,
     }
 }
 
@@ -123,5 +127,8 @@ fn recv_step(e: tlskit::tls::Event) -> Option<std::result::Result<Option<Vec<u8>
         | Event::AlertSent(_)
         | Event::LegacyProtocol(_)
         | Event::CertificateStatus { .. } => None,
+        // A variant added later keeps the wait going; the deadline and the closed state still end it.
+        #[allow(clippy::match_same_arms)]
+        _ => None,
     }
 }

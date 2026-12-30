@@ -62,10 +62,7 @@ fn tickets() -> Resumption13 {
 }
 
 fn plain_server() -> Server<MlDsaSigner> {
-    let cfg = ServerConfig {
-        certificate_chain: chain(1),
-        ..ServerConfig::default()
-    };
+    let cfg = ServerConfig::default().with_certificate_chain(chain(1));
     ServerTls13::new(cfg, signer(SET, SERVER_SEED))
         .into_server(&mut *rng(2))
         .unwrap()
@@ -93,14 +90,12 @@ fn client() -> Client<Check> {
 
 /// A TLS 1.3 engine client that offers `psks` the ordinary way (RFC 9846: no certificate follows).
 fn engine_config() -> tls13::Config {
-    tls13::Config {
-        server_name: Some("example.test".to_owned()),
-        cipher_suites: vec![tls13::CipherSuite(0x1301)],
-        supported_groups: vec![0x001d, 0x0017],
-        key_share_groups: vec![tls13::NamedGroup(0x001d)],
-        signature_algorithms: vec![0x0906],
-        ..tls13::Config::default()
-    }
+    tls13::Config::default()
+        .with_server_name(Some("example.test".to_owned()))
+        .with_cipher_suites(vec![tls13::CipherSuite(0x1301)])
+        .with_supported_groups(vec![0x001d, 0x0017])
+        .with_key_share_groups(vec![tls13::NamedGroup(0x001d)])
+        .with_signature_algorithms(vec![0x0906])
 }
 
 fn engine_client(
@@ -114,11 +109,9 @@ fn engine_client(
 }
 
 fn psks(with_certificate: bool) -> tls13::PskConfig {
-    tls13::PskConfig {
-        external: vec![psk(ID, &KEY)],
-        with_certificate,
-        ..tls13::PskConfig::default()
-    }
+    tls13::PskConfig::default()
+        .with_external(vec![psk(ID, &KEY)])
+        .with_certificate(with_certificate)
 }
 
 // ---- hello rewrites -------------------------------------------------------------------------------------------------
@@ -206,11 +199,9 @@ fn a_certificate_and_an_external_psk_authenticate_together() {
         let (judge, seen) = Check::new(SET, CLIENT_SEED);
         let mut server = plain_server().with_external_psks(required());
         if mutual {
-            let cfg = ServerConfig {
-                certificate_chain: chain(1),
-                client_auth: Some(request()),
-                ..ServerConfig::default()
-            };
+            let cfg = ServerConfig::default()
+                .with_certificate_chain(chain(1))
+                .with_client_auth(Some(request()));
             server = ServerTls13::new(cfg, signer(SET, SERVER_SEED))
                 .into_server(&mut *rng(2))
                 .unwrap()
@@ -241,11 +232,9 @@ fn a_certificate_and_an_external_psk_authenticate_together() {
 /// After a HelloRetryRequest the second ClientHello carries the extension again and the handshake completes.
 #[test]
 fn the_extension_survives_a_hello_retry_request() {
-    let cfg = ServerConfig {
-        certificate_chain: chain(1),
-        groups: vec![tls13::NamedGroup(0x0017)],
-        ..ServerConfig::default()
-    };
+    let cfg = ServerConfig::default()
+        .with_certificate_chain(chain(1))
+        .with_groups(vec![tls13::NamedGroup(0x0017)]);
     let mut server = ServerTls13::new(cfg, signer(SET, SERVER_SEED))
         .into_server(&mut *rng(2))
         .unwrap()
@@ -274,12 +263,10 @@ fn a_retry_that_drops_every_psk_aborts() {
     b.server_name = Some("example.test".to_owned());
     b.external_psks_with_certificate = vec![psk(ID, &KEY)];
     let mut c = Client::new(b.build().unwrap(), rng(1), Accept).unwrap();
-    let cfg = ServerConfig {
-        certificate_chain: chain(1),
-        cipher_suites: vec![tls13::CipherSuite(0x1302)],
-        groups: vec![tls13::NamedGroup(0x0017)],
-        ..ServerConfig::default()
-    };
+    let cfg = ServerConfig::default()
+        .with_certificate_chain(chain(1))
+        .with_cipher_suites(vec![tls13::CipherSuite(0x1302)])
+        .with_groups(vec![tls13::NamedGroup(0x0017)]);
     let mut server = ServerTls13::new(cfg, signer(SET, SERVER_SEED))
         .into_server(&mut *rng(2))
         .unwrap();
@@ -531,11 +518,9 @@ fn no_ticket_of_such_a_connection_is_issued_or_kept() {
         server.set_time(NOW);
         let mut c = engine_client(
             engine_config(),
-            tls13::ResumeConfig {
-                ticket: None,
-                now_ms: NOW,
-                store_tickets: true,
-            },
+            tls13::ResumeConfig::off()
+                .with_now_ms(NOW)
+                .with_store_tickets(true),
             psks(true),
         )
         .unwrap();
@@ -565,14 +550,9 @@ fn post_handshake_authentication_is_allowed_beside_the_psk() {
     let mut c = Client::new(b.build().unwrap(), rng(1), Accept).unwrap();
     c.set_client_credentials(vec![credential(SET, CLIENT_SEED)]);
     let (judge, seen) = Check::new(SET, CLIENT_SEED);
-    let cfg = ServerConfig {
-        certificate_chain: chain(1),
-        client_auth: Some(ClientAuthConfig {
-            post_handshake_only: true,
-            ..request()
-        }),
-        ..ServerConfig::default()
-    };
+    let cfg = ServerConfig::default()
+        .with_certificate_chain(chain(1))
+        .with_client_auth(Some(request().with_post_handshake_only(true)));
     let mut server = ServerTls13::new(cfg, signer(SET, SERVER_SEED))
         .into_server(&mut *rng(2))
         .unwrap()
@@ -630,11 +610,9 @@ fn the_client_refuses_what_the_extension_excludes() {
     assert!(matches!(
         engine_client(
             engine_config(),
-            tls13::ResumeConfig {
-                ticket: Some(ticket),
-                now_ms: NOW,
-                store_tickets: false,
-            },
+            tls13::ResumeConfig::off()
+                .with_ticket(Some(ticket))
+                .with_now_ms(NOW),
             psks(true),
         ),
         Err(Error::Invalid(_))
@@ -671,20 +649,16 @@ fn the_client_refuses_what_the_extension_excludes() {
 // ---- DTLS 1.3 -------------------------------------------------------------------------------------------------------
 
 fn offer(secret: &[u8], with_certificate: bool) -> PskOffer {
-    PskOffer {
-        external: vec![psk(ID, secret)],
-        with_certificate,
-        ..PskOffer::default()
-    }
+    PskOffer::default()
+        .with_external(vec![psk(ID, secret)])
+        .with_certificate(with_certificate)
 }
 
 fn dtls_config() -> DtlsClientConfig {
-    DtlsClientConfig {
-        server_name: Some("example.test".to_owned()),
-        cipher_suites: vec![tls13::CipherSuite(0x1301)],
-        signature_algorithms: vec![0x0906],
-        ..DtlsClientConfig::default()
-    }
+    DtlsClientConfig::default()
+        .with_server_name(Some("example.test".to_owned()))
+        .with_cipher_suites(vec![tls13::CipherSuite(0x1301)])
+        .with_signature_algorithms(vec![0x0906])
 }
 
 fn dtls_client(offer: PskOffer) -> DtlsClient<Check> {
@@ -702,11 +676,11 @@ fn dtls_server(x: Option<ExternalPskConfig>, resume: bool) -> DtlsServer<MlDsaSi
     let cfg = DtlsServerConfig::new(chain(1), b"192.0.2.1:4433".to_vec(), [7; 32]);
     DtlsServer::new(cfg, rng(32), signer(SET, SERVER_SEED))
         .unwrap()
-        .with_psks(ServerPsk {
-            resumption: resume.then(tickets),
-            external: x,
-            ..ServerPsk::default()
-        })
+        .with_psks(
+            ServerPsk::default()
+                .with_resumption(resume.then(tickets))
+                .with_external(x),
+        )
 }
 
 fn dtls_run<A: tlskit::auth::Authenticator>(
@@ -781,10 +755,7 @@ fn dtls13_fails_closed_on_either_side() {
 
     // Not beside a DTLS 1.2 offer.
     let mut dual = dtls_config();
-    dual.v12 = Some(tlskit::dtls13_client::V12Offer {
-        cipher_suites: vec![0xc02b],
-        ..tlskit::dtls13_client::V12Offer::default()
-    });
+    dual.v12 = Some(tlskit::dtls13_client::V12Offer::default().with_cipher_suites(vec![0xc02b]));
     assert!(matches!(
         DtlsClient::new_with_psks(dual.clone(), rng(3), Accept, NOW, offer(&KEY, true)),
         Err(Error::Invalid(_))
@@ -862,10 +833,7 @@ fn dtls13_issues_no_ticket_where_it_requires_both() {
 /// Section 5.1 over DTLS: a DTLS ticket of the server's own beside the extension aborts.
 #[test]
 fn dtls13_aborts_a_resumption_psk_beside_the_extension() {
-    let mut first = dtls_client(PskOffer {
-        request_tickets: true,
-        ..PskOffer::default()
-    });
+    let mut first = dtls_client(PskOffer::default().with_request_tickets(true));
     let mut s = dtls_server(None, true);
     dtls_run(&mut first, &mut s);
     dtls_run(&mut first, &mut s);

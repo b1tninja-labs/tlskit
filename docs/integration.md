@@ -117,8 +117,8 @@ has the mutation table.
 - **The version is told, not guessed.** `ServerAuth::version` (`auth::ProtocolVersion`, one type shared with
   `sigverify::ProtocolVersion` and `tls::ProtocolVersion`) is `Tls13` for a `CertificateVerify` and `Tls12` for a
   `ServerKeyExchange` (DTLS 1.2 included). Pass it to `sigverify::verify`; the tool's workaround (a signed content
-  that starts with 64 spaces means TLS 1.3) can go. This is an additive field, but a struct literal of `ServerAuth`
-  (only an engine builds one outside tests) needs it.
+  that starts with 64 spaces means TLS 1.3) can go. Only an engine builds a `ServerAuth` outside tests,
+  which use `ServerAuth::new`.
 - **`tls::Client::peer_certificates()`** exists, with the engines' meaning: empty until the `Certificate` is accepted,
   available while a verdict is deferred. A failed TLS 1.3 handshake discards the chain, so an Authenticator that wants
   the chain of a handshake that failed records it itself.

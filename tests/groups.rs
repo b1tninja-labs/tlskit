@@ -85,43 +85,28 @@ fn extra(groups: &[u16], seed: u8) -> ExtraSecrets {
 }
 
 fn client_inputs(seed: u8) -> ClientInputs {
-    ClientInputs {
-        random: [seed; 32],
-        legacy_session_id: Vec::new(),
-        x25519_secret: Some([seed.wrapping_add(1); 32]),
-        p256_secret: None,
-        p384_secret: None,
-    }
+    ClientInputs::new([seed; 32], Vec::new()).with_x25519_secret(Some([seed.wrapping_add(1); 32]))
 }
 
 fn server_inputs(seed: u8) -> ServerInputs {
-    ServerInputs {
-        random: [seed; 32],
-        x25519_secret: None,
-        p256_secret: None,
-        p384_secret: None,
-    }
+    ServerInputs::new([seed; 32])
 }
 
 fn client13(groups: &[u16], shares: &[u16], seed: u8) -> Client13<P521Auth> {
-    let cfg = Config13 {
-        cipher_suites: vec![CipherSuite::AES_128_GCM_SHA256],
-        supported_groups: groups.to_vec(),
-        key_share_groups: shares.iter().copied().map(NamedGroup).collect(),
-        signature_algorithms: vec![0x0603],
-        ..Config13::default()
-    };
+    let cfg = Config13::default()
+        .with_cipher_suites(vec![CipherSuite::AES_128_GCM_SHA256])
+        .with_supported_groups(groups.to_vec())
+        .with_key_share_groups(shares.iter().copied().map(NamedGroup).collect())
+        .with_signature_algorithms(vec![0x0603]);
     Client13::new_with_groups(cfg, client_inputs(seed), extra(groups, seed), auth())
         .expect("client")
 }
 
 fn server13(groups: &[u16], seed: u8) -> Server13<EcdsaSigner> {
-    let cfg = ServerConfig13 {
-        cipher_suites: vec![CipherSuite::AES_128_GCM_SHA256],
-        groups: groups.iter().copied().map(NamedGroup).collect(),
-        certificate_chain: vec![vec![0x30, 0x03, 0x02, 0x01, 0x01]],
-        ..ServerConfig13::default()
-    };
+    let cfg = ServerConfig13::default()
+        .with_cipher_suites(vec![CipherSuite::AES_128_GCM_SHA256])
+        .with_groups(groups.iter().copied().map(NamedGroup).collect())
+        .with_certificate_chain(vec![vec![0x30, 0x03, 0x02, 0x01, 0x01]]);
     let mut inputs = server_inputs(seed);
     inputs.x25519_secret = Some([seed.wrapping_add(7); 32]);
     Server13::new_with_groups(
@@ -215,11 +200,11 @@ fn a_hello_retry_request_may_select_secp521r1_or_a_finite_field_group() {
 
 #[test]
 fn a_group_without_its_secret_is_refused_at_construction() {
-    let cfg = |g: u16| Config13 {
-        cipher_suites: vec![CipherSuite::AES_128_GCM_SHA256],
-        supported_groups: vec![g],
-        key_share_groups: vec![NamedGroup(g)],
-        ..Config13::default()
+    let cfg = |g: u16| {
+        Config13::default()
+            .with_cipher_suites(vec![CipherSuite::AES_128_GCM_SHA256])
+            .with_supported_groups(vec![g])
+            .with_key_share_groups(vec![NamedGroup(g)])
     };
     for g in [0x0019u16, 0x0100, 0x0104] {
         let r = Client13::new(cfg(g), client_inputs(1), auth());
@@ -236,11 +221,9 @@ fn a_group_without_its_secret_is_refused_at_construction() {
         );
     }
     let server = |g: u16| {
-        let cfg = ServerConfig13 {
-            groups: vec![NamedGroup(g)],
-            certificate_chain: vec![vec![1]],
-            ..ServerConfig13::default()
-        };
+        let cfg = ServerConfig13::default()
+            .with_groups(vec![NamedGroup(g)])
+            .with_certificate_chain(vec![vec![1]]);
         Server13::new(cfg, server_inputs(3), EcdsaSigner::p521(server_key()))
     };
     for g in [0x0019u16, 0x0101] {
@@ -365,18 +348,14 @@ fn tls12_ecdhe_uses_secp521r1_and_refuses_the_finite_field_groups() {
             Ok(())
         }
     }
-    let cfg = Config12 {
-        groups: vec![Group12::SECP521R1],
-        signature_schemes: vec![SignatureScheme::ECDSA_SECP521R1_SHA512],
-        ..Config12::default()
-    };
-    let scfg = ServerConfig12 {
-        groups: vec![Group12::SECP521R1],
-        ..ServerConfig12::new(vec![Credential::ecdhe(
-            vec![vec![0x30, 0x03, 0x02, 0x01, 0x01]],
-            Box::new(EcdsaSigner::p521(server_key())),
-        )])
-    };
+    let cfg = Config12::default()
+        .with_groups(vec![Group12::SECP521R1])
+        .with_signature_schemes(vec![SignatureScheme::ECDSA_SECP521R1_SHA512]);
+    let scfg = ServerConfig12::new(vec![Credential::ecdhe(
+        vec![vec![0x30, 0x03, 0x02, 0x01, 0x01]],
+        Box::new(EcdsaSigner::p521(server_key())),
+    )])
+    .with_groups(vec![Group12::SECP521R1]);
     let mut c = Client12::new(cfg, Box::new(Rng(0x1234_5678_9abc)), auth()).expect("client");
     let mut s = Server12::new(scfg, Box::new(Rng(0x0fed_cba9_8765))).expect("server");
     for _ in 0..16 {
@@ -405,21 +384,16 @@ fn tls12_ecdhe_uses_secp521r1_and_refuses_the_finite_field_groups() {
     assert!(got);
     // RFC 10015 / D9: an FFDHE group in a TLS 1.2 configuration is refused by both engines.
     for g in FFDHE {
-        let bad = Config12 {
-            groups: vec![Group12(g)],
-            ..Config12::default()
-        };
+        let bad = Config12::default().with_groups(vec![Group12(g)]);
         assert!(
             Client12::new(bad, Box::new(Rng(1)), auth()).is_err(),
             "client {g:#06x}"
         );
-        let sbad = ServerConfig12 {
-            groups: vec![Group12(g)],
-            ..ServerConfig12::new(vec![Credential::ecdhe(
-                vec![vec![1]],
-                Box::new(EcdsaSigner::p521(server_key())),
-            )])
-        };
+        let sbad = ServerConfig12::new(vec![Credential::ecdhe(
+            vec![vec![1]],
+            Box::new(EcdsaSigner::p521(server_key())),
+        )])
+        .with_groups(vec![Group12(g)]);
         assert!(
             Server12::new(sbad, Box::new(Rng(2))).is_err(),
             "server {g:#06x}"
@@ -459,46 +433,44 @@ fn finite_field_groups_are_never_a_default_and_never_reach_tls12() {
     // The facade accepts them when listed. A combined hello (TLS 1.3 with TLS 1.2 as the floor) carries the list, the
     // first group gets the key share.
     let listed = vec![0x001d, 0x0019, 0x0100];
-    let cfg = ConfigBuilder {
-        groups: listed.clone(),
-        ..named("example.test")
-    }
-    .build()
-    .unwrap();
+    let cfg = named("example.test")
+        .with_groups(listed.clone())
+        .build()
+        .unwrap();
     let c = facade_support::client(cfg, 5);
     let mut c = c;
     let hello = hello_of(&c.take_output());
     assert_eq!(hello.groups(), listed);
     // A TLS 1.2 ceiling sends the list without the finite-field group (RFC 10015).
-    let cfg = ConfigBuilder {
-        ceiling: ProtocolVersion::Tls12,
-        cipher_suites: tlskit::tls::Config::builder()
-            .cipher_suites
-            .iter()
-            .copied()
-            .filter(|s| ![0x1301, 0x1302, 0x1303].contains(s))
-            .collect(),
-        groups: listed,
-        ..named("example.test")
-    }
-    .build()
-    .unwrap();
+    let cfg = named("example.test")
+        .with_ceiling(ProtocolVersion::Tls12)
+        .with_cipher_suites(
+            tlskit::tls::Config::builder()
+                .cipher_suites
+                .iter()
+                .copied()
+                .filter(|s| ![0x1301, 0x1302, 0x1303].contains(s))
+                .collect(),
+        )
+        .with_groups(listed)
+        .build()
+        .unwrap();
     let mut c = facade_support::client(cfg, 6);
     let hello = hello_of(&c.take_output());
     assert_eq!(hello.groups(), vec![0x001d, 0x0019]);
     // ...and a TLS 1.2 ceiling with nothing but finite-field groups has no group at all.
-    let r = ConfigBuilder {
-        ceiling: ProtocolVersion::Tls12,
-        cipher_suites: tlskit::tls::Config::builder()
-            .cipher_suites
-            .iter()
-            .copied()
-            .filter(|s| ![0x1301, 0x1302, 0x1303].contains(s))
-            .collect(),
-        groups: vec![0x0100, 0x0101],
-        ..named("example.test")
-    }
-    .build();
+    let r = named("example.test")
+        .with_ceiling(ProtocolVersion::Tls12)
+        .with_cipher_suites(
+            tlskit::tls::Config::builder()
+                .cipher_suites
+                .iter()
+                .copied()
+                .filter(|s| ![0x1301, 0x1302, 0x1303].contains(s))
+                .collect(),
+        )
+        .with_groups(vec![0x0100, 0x0101])
+        .build();
     assert!(matches!(r, Err(ConfigError::NoGroup)));
 }
 
@@ -508,15 +480,13 @@ fn finite_field_groups_are_never_a_default_and_never_reach_tls12() {
 fn the_facade_completes_tls13_over_secp521r1_and_ffdhe2048() {
     use tlskit::tls::Client;
     for g in [0x0019u16, 0x0100] {
-        let cfg = ConfigBuilder {
-            groups: vec![g],
-            signature_schemes: vec![SignatureScheme::ECDSA_SECP521R1_SHA512],
-            floor: ProtocolVersion::Tls13,
-            cipher_suites: vec![0x1301],
-            ..named("example.test")
-        }
-        .build()
-        .unwrap();
+        let cfg = named("example.test")
+            .with_groups(vec![g])
+            .with_signature_schemes(vec![SignatureScheme::ECDSA_SECP521R1_SHA512])
+            .with_floor(ProtocolVersion::Tls13)
+            .with_cipher_suites(vec![0x1301])
+            .build()
+            .unwrap();
         let mut c = Client::new(cfg, facade_support::rng(77), auth()).unwrap();
         let mut s = server13(&[g], 0x52);
         for _ in 0..16 {

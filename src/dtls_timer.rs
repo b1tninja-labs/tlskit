@@ -41,6 +41,7 @@ pub enum State {
 
 /// Timer and policy parameters. Times are milliseconds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Config {
     /// Initial retransmit timer; RFC 6347 section 4.2.4.1 recommends 1 second.
     pub initial_ms: u64,
@@ -64,9 +65,11 @@ pub struct Config {
     pub handshake_lifetime_ms: Option<u64>,
 }
 
-impl Default for Config {
-    fn default() -> Self {
-        Config {
+impl Config {
+    /// The default settings, usable in a constant.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
             initial_ms: 1_000,
             max_ms: 60_000,
             max_retransmits: 10,
@@ -74,6 +77,22 @@ impl Default for Config {
             dup_min_interval_ms: 500,
             handshake_lifetime_ms: None,
         }
+    }
+
+    crate::setters! {
+        const;
+        with_initial_ms => initial_ms: u64,
+        with_max_ms => max_ms: u64,
+        with_max_retransmits => max_retransmits: u32,
+        with_hold_ms => hold_ms: u64,
+        with_dup_min_interval_ms => dup_min_interval_ms: u64,
+        with_handshake_lifetime_ms => handshake_lifetime_ms: Option<u64>,
+    }
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -121,6 +140,7 @@ pub(crate) const LIFETIME_EXPIRED: Error = Error::Invalid("handshake lifetime ex
 
 /// What the caller reports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Event {
     /// The buffered flight was transmitted. `last` is true for the final flight of the handshake (only read for the
     /// first transmission of a flight).

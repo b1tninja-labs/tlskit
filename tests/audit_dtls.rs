@@ -117,6 +117,7 @@ fn drive(sc: &Script, datagrams: &[Vec<u8>]) -> Outcome {
                     out.app.push(a);
                 }
                 Event::Alert(_) | Event::Closed => {}
+                _ => panic!("unknown event"),
             }
         }
         if was_closed {
@@ -960,11 +961,10 @@ fn fragment_codec_and_reassembler_boundaries() {
     };
     assert_eq!(r.accept(&near).unwrap(), Accepted::Dropped);
     // The byte cap: a future message that would bring the buffer over the cap is dropped, one that fits is kept.
-    let limits = Limits {
-        max_message_len: 100,
-        max_buffered_bytes: 100,
-        max_future_messages: 8,
-    };
+    let limits = Limits::default()
+        .with_max_message_len(100)
+        .with_max_buffered_bytes(100)
+        .with_max_future_messages(8);
     let mut r = Reassembler::new(limits).unwrap();
     let wait = Fragment {
         msg_type: 2,

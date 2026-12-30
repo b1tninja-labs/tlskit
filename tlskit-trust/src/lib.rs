@@ -73,6 +73,7 @@ pub enum Store {
 
 /// What the anchors are wanted for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Purpose {
     /// Authenticating a server.
     ServerAuth,
@@ -82,6 +83,7 @@ pub enum Purpose {
 
 /// The anchors and how they were arrived at.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct SystemAnchors {
     /// The anchors.
     pub anchors: TrustAnchors,

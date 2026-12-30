@@ -105,6 +105,7 @@ const COOKIE_VERSION: u8 = 1;
 
 /// What the server is and how it behaves.
 #[derive(Clone)]
+#[non_exhaustive]
 pub struct Config {
     /// The suites the server accepts, most preferred first (the server's preference decides).
     pub cipher_suites: Vec<CipherSuite>,
@@ -152,6 +153,29 @@ pub struct Config {
     /// protected record, 64 to 2^14 + 1, independent of the path MTU. Only a client that offers the extension gets an answer; its limit then bounds what is sent, and longer
     /// records from it are discarded. `None` (the default) ignores the extension.
     pub record_size_limit: Option<u16>,
+}
+
+impl Config {
+    crate::setters! {
+        with_cipher_suites => cipher_suites: Vec<CipherSuite>,
+        with_groups => groups: Vec<NamedGroup>,
+        with_certificate_chain => certificate_chain: Vec<Vec<u8>>,
+        with_alpn => alpn: Vec<Vec<u8>>,
+        with_connection_id => connection_id: Option<Vec<u8>>,
+        with_rrc => rrc: bool,
+        with_rrc_timer_ms => rrc_timer_ms: u64,
+        with_client_address => client_address: Vec<u8>,
+        with_cookie_secret => cookie_secret: [u8; 32],
+        with_require_cookie => require_cookie: bool,
+        with_cookie_period_ms => cookie_period_ms: u64,
+        with_pmtu => pmtu: usize,
+        with_min_pmtu => min_pmtu: usize,
+        with_timer => timer: dtls_timer::Config,
+        with_reassembly => reassembly: Limits,
+        with_use_srtp => use_srtp: Option<srtp::Policy>,
+        with_key_log => key_log: Option<KeyLog>,
+        with_record_size_limit => record_size_limit: Option<u16>,
+    }
 }
 
 impl core::fmt::Debug for Config {
@@ -269,6 +293,26 @@ pub struct Cnsa2Config {
     pub key_log: Option<KeyLog>,
     /// As [`Config::record_size_limit`].
     pub record_size_limit: Option<u16>,
+}
+
+impl Cnsa2Config {
+    crate::setters! {
+        with_certificate_chain => certificate_chain: Vec<Vec<u8>>,
+        with_client_address => client_address: Vec<u8>,
+        with_cookie_secret => cookie_secret: [u8; 32],
+        with_alpn => alpn: Vec<Vec<u8>>,
+        with_connection_id => connection_id: Option<Vec<u8>>,
+        with_rrc => rrc: bool,
+        with_rrc_timer_ms => rrc_timer_ms: u64,
+        with_require_cookie => require_cookie: bool,
+        with_cookie_period_ms => cookie_period_ms: u64,
+        with_pmtu => pmtu: usize,
+        with_min_pmtu => min_pmtu: usize,
+        with_timer => timer: dtls_timer::Config,
+        with_reassembly => reassembly: Limits,
+        with_key_log => key_log: Option<KeyLog>,
+        with_record_size_limit => record_size_limit: Option<u16>,
+    }
 }
 
 impl core::fmt::Debug for Cnsa2Config {

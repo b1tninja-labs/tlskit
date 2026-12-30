@@ -50,6 +50,55 @@
 //! # Ok::<(), tlskit::Error>(())
 //! ```
 //!
+//! # Configuration types
+//!
+//! Every public configuration type is `#[non_exhaustive]`, so that a new setting is not a breaking change. Take its
+//! constructor or `Default` and set what differs, with the `with_` setters or by assigning the public fields:
+//!
+//! ```
+//! use tlskit::tls::Config;
+//!
+//! let mut builder = Config::builder().with_server_name(Some("example.test".into()));
+//! builder.alpn = vec![b"h2".to_vec()];
+//! assert!(builder.build().is_ok());
+//! ```
+//!
+//! A struct literal does not compile outside the crate, with or without `..`:
+//!
+//! ```compile_fail,E0639
+//! let settings = tlskit::dtls_timer::Config {
+//!     initial_ms: 500,
+//!     ..tlskit::dtls_timer::Config::default()
+//! };
+//! ```
+//!
+//! ```compile_fail,E0639
+//! let builder = tlskit::tls::ConfigBuilder {
+//!     middlebox_compatibility: true,
+//!     ..tlskit::tls::Config::builder()
+//! };
+//! ```
+//!
+//! Events, errors and the other enums that may grow are `#[non_exhaustive]` too: a `match` on one needs a `_` arm.
+//! The enums that carry a security decision or an instruction, [`auth::Verdict`] first, are not, so that a new case
+//! cannot fall through unnoticed:
+//!
+//! ```compile_fail,E0004
+//! fn closed(event: tlskit::tls::Event) {
+//!     match event {
+//!         tlskit::tls::Event::HandshakeComplete
+//!         | tlskit::tls::Event::ApplicationData(_)
+//!         | tlskit::tls::Event::PeerClosed
+//!         | tlskit::tls::Event::AlertReceived(_)
+//!         | tlskit::tls::Event::AlertSent(_)
+//!         | tlskit::tls::Event::TruncatedClose
+//!         | tlskit::tls::Event::AuthenticationNeeded
+//!         | tlskit::tls::Event::LegacyProtocol(_)
+//!         | tlskit::tls::Event::CertificateStatus { .. } => {}
+//!     }
+//! }
+//! ```
+//!
 //! # What is built
 //!
 //! Clients for TLS 1.3 and TLS 1.2 (`tls` is the one front end for both, `tls13::Client` and `tls12::Client` are the
@@ -130,6 +179,28 @@ pub use cryptokit::{
     aead, aes, bignum, ccm, chacha, ct, ecdsa, ed448, ed25519, ffdhe, gcm, hash, hmac, lms, md5,
     mldsa, mlkem, p256, p384, p521, rsa, sha1, sha2, sha3, x448, x25519, xmss,
 };
+
+/// Builder setters for a public configuration type. Those types are `#[non_exhaustive]` (ROADMAP D33): a caller takes
+/// a constructor or `Default` and sets what differs, so a new field breaks nobody.
+macro_rules! setters {
+    (const; $($setter:ident => $field:ident: $t:ty,)+) => {$(
+        #[doc = concat!("Sets the field `", stringify!($field), "`.")]
+        #[must_use]
+        pub const fn $setter(mut self, value: $t) -> Self {
+            self.$field = value;
+            self
+        }
+    )+};
+    ($($setter:ident => $field:ident: $t:ty,)+) => {$(
+        #[doc = concat!("Sets the field `", stringify!($field), "`.")]
+        #[must_use]
+        pub fn $setter(mut self, value: $t) -> Self {
+            self.$field = value;
+            self
+        }
+    )+};
+}
+pub(crate) use setters;
 
 pub mod auth;
 #[cfg(feature = "pki")]

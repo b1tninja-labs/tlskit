@@ -18,7 +18,7 @@ use tlskit::record::{
     ContentType, Tls12Protection, Tls12Receiver, Tls12Sender, Tls12WriteKeys, Tls13Receiver,
     Tls13Sender, Tls13Suite,
 };
-use tlskit::tls::{Config, ConfigBuilder, Event, ExtendedMainSecret, ProtocolVersion};
+use tlskit::tls::{Config, Event, ExtendedMainSecret, ProtocolVersion};
 use tlskit::tls12::{self, HelloRequestPolicy};
 use tlskit::tls12_msg::CipherSuite;
 use tlskit::tls13;
@@ -89,11 +89,9 @@ fn keys12(k: &(Vec<u8>, Vec<u8>)) -> Tls12WriteKeys {
 }
 
 fn cfg12() -> tls12::Config {
-    tls12::Config {
-        server_name: Some("example.test".into()),
-        cipher_suites: vec![CipherSuite(SUITE12)],
-        ..tls12::Config::default()
-    }
+    tls12::Config::default()
+        .with_server_name(Some("example.test".into()))
+        .with_cipher_suites(vec![CipherSuite(SUITE12)])
 }
 
 /// A client, the scripted server and the server's whole first flight as records (not yet delivered).
@@ -194,21 +192,16 @@ fn read13(rx: &mut Tls13Receiver, mut input: &[u8]) -> Vec<(ContentType, Vec<u8>
 }
 
 fn cfg13() -> tls13::Config {
-    tls13::Config {
-        server_name: Some("example.test".into()),
-        key_share_groups: vec![tls13::NamedGroup(0x001d)],
-        ..tls13::Config::default()
-    }
+    tls13::Config::default()
+        .with_server_name(Some("example.test".into()))
+        .with_key_share_groups(vec![tls13::NamedGroup(0x001d)])
 }
 
 fn inputs13() -> tls13::ClientInputs {
-    tls13::ClientInputs {
-        random: [0x11; 32],
-        legacy_session_id: Vec::new(),
-        x25519_secret: Some([0x22; 32]),
-        p256_secret: Some([0x33; 32]),
-        p384_secret: Some([0x44; 48]),
-    }
+    tls13::ClientInputs::new([0x11; 32], Vec::new())
+        .with_x25519_secret(Some([0x22; 32]))
+        .with_p256_secret(Some([0x33; 32]))
+        .with_p384_secret(Some([0x44; 48]))
 }
 
 /// A client, the scripted server and the server's whole first flight as records (not yet delivered).
@@ -656,13 +649,11 @@ fn resumption_disabled_per_connection() {
 
     let store = common::Locked::new(MemorySessionStore::new(4, Policy12::default()));
     let config = |switch: bool| {
-        ConfigBuilder {
-            resumption: switch,
-            session_store: Some(store.handle()),
-            ..named("rdp.test")
-        }
-        .build()
-        .unwrap()
+        named("rdp.test")
+            .with_resumption(switch)
+            .with_session_store(Some(store.handle()))
+            .build()
+            .unwrap()
     };
     // A NewSessionTicket the server sends after the handshake (lifetime, age_add, nonce, ticket, no extensions).
     let nst = {
@@ -838,41 +829,27 @@ fn dtls_retransmit_timeouts_are_settings() {
     assert_eq!(tlskit::dtls::Config::default().timer, Timer::default());
     // Zero or inverted values are refused, with nothing queued.
     for bad in [
-        Timer {
-            initial_ms: 0,
-            ..Timer::default()
-        },
-        Timer {
-            initial_ms: 500,
-            max_ms: 499,
-            ..Timer::default()
-        },
-        Timer {
-            max_retransmits: 0,
-            ..Timer::default()
-        },
+        Timer::default().with_initial_ms(0),
+        Timer::default().with_initial_ms(500).with_max_ms(499),
+        Timer::default().with_max_retransmits(0),
     ] {
         assert!(matches!(make(bad, 0), Err(Error::Invalid(_))), "{bad:?}");
     }
     // The boundaries are accepted.
     make(
-        Timer {
-            initial_ms: 1,
-            max_ms: 1,
-            max_retransmits: 1,
-            ..Timer::default()
-        },
+        Timer::default()
+            .with_initial_ms(1)
+            .with_max_ms(1)
+            .with_max_retransmits(1),
         0,
     )
     .unwrap();
 
     // The exact schedule: 300 ms doubling to a ceiling of 1000 ms, four retransmissions, from a clock at 5000.
-    let t = Timer {
-        initial_ms: 300,
-        max_ms: 1000,
-        max_retransmits: 4,
-        ..Timer::default()
-    };
+    let t = Timer::default()
+        .with_initial_ms(300)
+        .with_max_ms(1000)
+        .with_max_retransmits(4);
     let mut c = make(t, 5_000).unwrap();
     let first = c.take_datagrams();
     assert_eq!(first.len(), 1);
@@ -902,12 +879,10 @@ fn dtls_retransmit_timeouts_are_settings() {
     assert!(c.take_datagrams().is_empty(), "a give-up sends no alert");
 
     // A constant schedule (ceiling equal to the initial value) and a count of one.
-    let t = Timer {
-        initial_ms: 250,
-        max_ms: 250,
-        max_retransmits: 1,
-        ..Timer::default()
-    };
+    let t = Timer::default()
+        .with_initial_ms(250)
+        .with_max_ms(250)
+        .with_max_retransmits(1);
     let mut c = make(t, 0).unwrap();
     assert_eq!(c.take_datagrams().len(), 1);
     assert_eq!(c.next_deadline(), Some(250));
@@ -921,12 +896,10 @@ fn dtls_retransmit_timeouts_are_settings() {
         drop: (0..1000).collect(),
         ..Default::default()
     };
-    let t = Timer {
-        initial_ms: 300,
-        max_ms: 1000,
-        max_retransmits: 4,
-        ..Timer::default()
-    };
+    let t = Timer::default()
+        .with_initial_ms(300)
+        .with_max_ms(1000)
+        .with_max_retransmits(4);
     let client = dtls_support::client_with(config(t), 5);
     let server = dtls_support::DtlsServer::new(0xc02b, P256);
     let mut s = dtls_support::Sim::new(client, server, net, 1);
@@ -1115,11 +1088,9 @@ mod t12 {
     }
 
     pub fn cfg(suite: u16) -> Config {
-        Config {
-            server_name: Some("example.test".into()),
-            cipher_suites: vec![CipherSuite(suite)],
-            ..Config::default()
-        }
+        Config::default()
+            .with_server_name(Some("example.test".into()))
+            .with_cipher_suites(vec![CipherSuite(suite)])
     }
 
     pub fn read_all(rx: &mut Tls12Receiver, mut b: &[u8]) -> Vec<Received> {
@@ -1267,22 +1238,14 @@ mod t13 {
     }
 
     pub fn inputs() -> ClientInputs {
-        ClientInputs {
-            random: [0x11; 32],
-            legacy_session_id: vec![0x55; 32],
-            x25519_secret: Some([0x22; 32]),
-            p256_secret: None,
-            p384_secret: None,
-        }
+        ClientInputs::new([0x11; 32], vec![0x55; 32]).with_x25519_secret(Some([0x22; 32]))
     }
 
     pub fn cfg() -> Config {
-        Config {
-            server_name: Some("example.test".into()),
-            key_share_groups: vec![NamedGroup(0x001d)],
-            compatibility_mode: true,
-            ..Config::default()
-        }
+        Config::default()
+            .with_server_name(Some("example.test".into()))
+            .with_key_share_groups(vec![NamedGroup(0x001d)])
+            .with_compatibility_mode(true)
     }
 
     pub fn read_all(rx: &mut Tls13Receiver, mut b: &[u8]) -> Vec<(ContentType, Vec<u8>)> {
@@ -1723,27 +1686,23 @@ fn offer_policy_is_caller_supplied() {
     assert!(default.suites.starts_with(&[0x1301]));
 
     // Widened for a legacy peer: RSA key transport, behind its explicit flag, and more schemes.
-    let wide = ConfigBuilder {
-        allow_rsa_key_transport: true,
-        cipher_suites: vec![0x1301, 0xc02b, 0xc02f, 0x009c],
-        signature_schemes: vec![
+    let wide = Config::builder()
+        .with_allow_rsa_key_transport(true)
+        .with_cipher_suites(vec![0x1301, 0xc02b, 0xc02f, 0x009c])
+        .with_signature_schemes(vec![
             tlskit::auth::SignatureScheme(0x0403),
             tlskit::auth::SignatureScheme(0x0201),
-        ],
-        ..Config::builder()
-    };
+        ]);
     let h = hello_of(&client(wide.build().unwrap(), 1).take_output());
     assert_eq!(h.suites, [0x1301, 0xc02b, 0xc02f, 0x009c]);
     assert_eq!(ext_of(&h, 13), Some(vec![0, 4, 0x04, 0x03, 0x02, 0x01]));
 
     // Narrowed: one group, one scheme, TLS 1.3 only.
-    let narrow = ConfigBuilder {
-        floor: ProtocolVersion::Tls13,
-        cipher_suites: vec![0x1303],
-        groups: vec![0x0017],
-        signature_schemes: vec![tlskit::auth::SignatureScheme(0x0804)],
-        ..Config::builder()
-    };
+    let narrow = Config::builder()
+        .with_floor(ProtocolVersion::Tls13)
+        .with_cipher_suites(vec![0x1303])
+        .with_groups(vec![0x0017])
+        .with_signature_schemes(vec![tlskit::auth::SignatureScheme(0x0804)]);
     let h = hello_of(&client(narrow.build().unwrap(), 1).take_output());
     assert_eq!(h.suites, [0x1303]);
     assert_eq!(h.groups(), [0x0017]);
@@ -1752,13 +1711,11 @@ fn offer_policy_is_caller_supplied() {
     assert_eq!(ext_of(&h, 43), Some(vec![2, 3, 4]));
 
     // A TLS 1.2 ceiling: the TLS 1.2 hello carries the caller's suites, groups and schemes and nothing of 1.3.
-    let tls12 = ConfigBuilder {
-        ceiling: ProtocolVersion::Tls12,
-        cipher_suites: vec![0xcca9, 0xc02b],
-        groups: vec![0x0018, 0x001d],
-        signature_schemes: vec![tlskit::auth::SignatureScheme(0x0503)],
-        ..Config::builder()
-    };
+    let tls12 = Config::builder()
+        .with_ceiling(ProtocolVersion::Tls12)
+        .with_cipher_suites(vec![0xcca9, 0xc02b])
+        .with_groups(vec![0x0018, 0x001d])
+        .with_signature_schemes(vec![tlskit::auth::SignatureScheme(0x0503)]);
     let h = hello_of(&client(tls12.build().unwrap(), 1).take_output());
     assert_eq!(h.suites, [0xcca9, 0xc02b]);
     assert_eq!(h.groups(), [0x0018, 0x001d]);
@@ -1766,13 +1723,11 @@ fn offer_policy_is_caller_supplied() {
     assert!(h.ext(43).is_none() && h.ext(51).is_none());
 
     // The offer is enforced as well as sent: a server that picks a suite or group outside it is refused.
-    let cfg = ConfigBuilder {
-        cipher_suites: vec![0x1301, 0xc02b],
-        groups: vec![0x001d],
-        ..Config::builder()
-    }
-    .build()
-    .unwrap();
+    let cfg = Config::builder()
+        .with_cipher_suites(vec![0x1301, 0xc02b])
+        .with_groups(vec![0x001d])
+        .build()
+        .unwrap();
     let mut c = client(cfg.clone(), 1);
     let mut s = server12();
     s.suite = 0xc02f;
@@ -1792,18 +1747,16 @@ fn offer_policy_is_caller_supplied() {
 fn extended_main_secret_policy_and_report() {
     use ExtendedMainSecret::{Off, OfferedAndTolerated, Required};
     let with = |ems, ceiling| {
-        ConfigBuilder {
-            extended_main_secret: ems,
-            ceiling,
-            cipher_suites: if ceiling == ProtocolVersion::Tls12 {
+        named("rdp.test")
+            .with_extended_main_secret(ems)
+            .with_ceiling(ceiling)
+            .with_cipher_suites(if ceiling == ProtocolVersion::Tls12 {
                 vec![0xc02b]
             } else {
                 Config::builder().cipher_suites
-            },
-            ..named("rdp.test")
-        }
-        .build()
-        .unwrap()
+            })
+            .build()
+            .unwrap()
     };
     for ceiling in [ProtocolVersion::Tls13, ProtocolVersion::Tls12] {
         for (policy, server_agrees, expect) in [
@@ -1880,19 +1833,17 @@ fn sni_absent_for_ip_literal_and_alpn_optional() {
     };
     for ceiling in [ProtocolVersion::Tls13, ProtocolVersion::Tls12] {
         let build = |name: Option<&str>, alpn: Vec<Vec<u8>>| {
-            ConfigBuilder {
-                ceiling,
-                cipher_suites: if ceiling == ProtocolVersion::Tls12 {
+            Config::builder()
+                .with_ceiling(ceiling)
+                .with_cipher_suites(if ceiling == ProtocolVersion::Tls12 {
                     vec![0xc02b]
                 } else {
                     Config::builder().cipher_suites
-                },
-                server_name: name.map(str::to_owned),
-                alpn,
-                ..Config::builder()
-            }
-            .build()
-            .unwrap()
+                })
+                .with_server_name(name.map(str::to_owned))
+                .with_alpn(alpn)
+                .build()
+                .unwrap()
         };
         // A DNS name is sent, a literal address or no name is not.
         let h = hello_of(&client(build(Some("rdp.example"), vec![]), 1).take_output());
@@ -1924,12 +1875,10 @@ fn sni_absent_for_ip_literal_and_alpn_optional() {
         assert_eq!(ext_of(&h, 16), Some(alpn_list(&[b"h2", b"http/1.1"])));
     }
     // The server's choice is reported, over either version.
-    let cfg = ConfigBuilder {
-        alpn: vec![b"h2".to_vec(), b"http/1.1".to_vec()],
-        ..named("rdp.test")
-    }
-    .build()
-    .unwrap();
+    let cfg = named("rdp.test")
+        .with_alpn(vec![b"h2".to_vec(), b"http/1.1".to_vec()])
+        .build()
+        .unwrap();
     let mut c = client(cfg.clone(), 2);
     let mut p = Peer13::new(&c.take_output(), 0x1301, 0x001d);
     let flight = p.flight(&[(16, alpn_list(&[b"h2"]))]);
@@ -1990,13 +1939,11 @@ fn random_source_failure_is_an_error() {
     let mut c = tlskit::tls::Client::new(cfg, rng_failing_at(5, 5), FAuth::default()).unwrap();
     complete12(&mut c, server12(), usize::MAX);
     // A TLS 1.2 client: the random, then the ECDH secret.
-    let cfg12 = ConfigBuilder {
-        ceiling: ProtocolVersion::Tls12,
-        cipher_suites: vec![0xc02b],
-        ..named("rdp.test")
-    }
-    .build()
-    .unwrap();
+    let cfg12 = named("rdp.test")
+        .with_ceiling(ProtocolVersion::Tls12)
+        .with_cipher_suites(vec![0xc02b])
+        .build()
+        .unwrap();
     assert!(matches!(
         tlskit::tls::Client::new(cfg12.clone(), rng_failing_at(5, 0), FAuth::default()),
         Err(ref e) if is_failure(e)

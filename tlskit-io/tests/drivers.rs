@@ -42,10 +42,7 @@ fn serve<R: Send + 'static>(
 fn facade_server() -> tls::Server<EcdsaSigner> {
     let signer = EcdsaSigner::p256(p256::SecretKey::from_random_octets(&[0x42; 32]).unwrap());
     let tls13 = tls::ServerTls13::new(
-        tlskit::tls13_server::ServerConfig {
-            certificate_chain: support::chain(),
-            ..Default::default()
-        },
+        tlskit::tls13_server::ServerConfig::default().with_certificate_chain(support::chain()),
         signer,
     );
     tls::Server::new(
@@ -328,23 +325,19 @@ fn pair() -> (UdpSocket, UdpSocket) {
 }
 
 fn client13_config() -> dtls13_client::Config {
-    dtls13_client::Config {
-        server_name: Some(NAME.into()),
-        timer: support::fast_timer(),
-        ..dtls13_client::Config::default()
-    }
+    dtls13_client::Config::default()
+        .with_server_name(Some(NAME.into()))
+        .with_timer(support::fast_timer())
 }
 
 fn client12_config() -> dtls::Config {
-    dtls::Config {
-        tls: tls12::Config {
-            server_name: Some(NAME.into()),
-            cipher_suites: vec![Suite12::ECDHE_ECDSA_AES_128_GCM_SHA256],
-            ..tls12::Config::default()
-        },
-        timer: support::fast_timer(),
-        ..dtls::Config::default()
-    }
+    dtls::Config::default()
+        .with_tls(
+            tls12::Config::default()
+                .with_server_name(Some(NAME.into()))
+                .with_cipher_suites(vec![Suite12::ECDHE_ECDSA_AES_128_GCM_SHA256]),
+        )
+        .with_timer(support::fast_timer())
 }
 
 fn server13(peer: SocketAddr) -> dtls13_server::Server<EcdsaSigner> {
@@ -356,10 +349,7 @@ fn server13(peer: SocketAddr) -> dtls13_server::Server<EcdsaSigner> {
 }
 
 fn dual_client<A: Authenticator>(now: u64, auth: A) -> dtls_dual::Client<A> {
-    let config = dtls_dual::Config {
-        v13: client13_config(),
-        v12: client12_config(),
-    };
+    let config = dtls_dual::Config::new(client13_config(), client12_config());
     dtls_dual::Client::new(config, random::boxed(), random::boxed(), auth, now).unwrap()
 }
 
@@ -496,10 +486,7 @@ fn a_datagram_longer_than_the_buffer_is_dropped_and_the_size_is_the_callers() {
 #[test]
 fn a_tls13_engine_client_reads_through_the_read_impl() {
     let (addr, h) = serve(echo);
-    let config = tls13::Config {
-        server_name: Some(NAME.into()),
-        ..tls13::Config::default()
-    };
+    let config = tls13::Config::default().with_server_name(Some(NAME.into()));
     let inputs = random::client_inputs(&config.key_share_groups, false).unwrap();
     let engine = tls13::Client::new(config, inputs, AcceptAll).unwrap();
     let stream = TcpStream::connect(addr).unwrap();
@@ -524,15 +511,15 @@ impl AntiReplay for NoDefence {
 
 fn server13_with_early_data(peer: SocketAddr) -> dtls13_server::Server<EcdsaSigner> {
     let resumption = Resumption13::new(TicketKey::new([0x5c; 32]), random::boxed());
-    server13(peer).with_psks(ServerPsk {
-        resumption: Some(resumption),
-        early_data: Some(EarlyDataPolicy::new(
-            1000,
-            ReplayDefence::ClientHelloRecording(Box::new(NoDefence)),
-        )),
-        skip_cookie_for_psk: true,
-        ..ServerPsk::default()
-    })
+    server13(peer).with_psks(
+        ServerPsk::default()
+            .with_resumption(Some(resumption))
+            .with_early_data(Some(EarlyDataPolicy::new(
+                1000,
+                ReplayDefence::ClientHelloRecording(Box::new(NoDefence)),
+            )))
+            .with_skip_cookie_for_psk(true),
+    )
 }
 
 fn psk_client(clock: MonotonicClock, offer: PskOffer) -> dtls13_client::Client<AcceptAll> {
@@ -560,10 +547,7 @@ fn early_data_reaches_the_caller<S: DatagramEngine + Send + 'static>(
         let data = d.recv(T)?.expect("data");
         d.send(&data)
     });
-    let offer = PskOffer {
-        request_tickets: true,
-        ..PskOffer::default()
-    };
+    let offer = PskOffer::default().with_request_tickets(true);
     let mut first = UdpDriver::new(psk_client(clock, offer), a, clock).unwrap();
     first.handshake(T).unwrap();
     first.send(b"first").unwrap();
@@ -587,11 +571,9 @@ fn early_data_reaches_the_caller<S: DatagramEngine + Send + 'static>(
         assert_eq!(d.take_early_data(), Vec::<Vec<u8>>::new());
         Ok::<_, DriveError>(data)
     });
-    let offer = PskOffer {
-        ticket: Some(ticket),
-        early_data: true,
-        ..PskOffer::default()
-    };
+    let offer = PskOffer::default()
+        .with_ticket(Some(ticket))
+        .with_early_data(true);
     let mut engine = psk_client(clock, offer);
     engine.send_early_data(b"zero rtt").unwrap();
     let mut c = UdpDriver::new(engine, a, clock).unwrap();

@@ -105,12 +105,10 @@ fn the_facade_sends_certificate_authorities_and_reports_the_servers_groups() {
     let at = order.iter().position(|t| *t == 13).unwrap();
     assert_eq!(order[at + 1], 47);
     // A server that prefers secp256r1 to the x25519 share of the facade client.
-    let cfg = ServerConfig {
-        cipher_suites: vec![tlskit::tls13::CipherSuite::AES_128_GCM_SHA256],
-        groups: vec![NamedGroup::SECP256R1, NamedGroup::X25519],
-        extensions: vec![ServerExtension::SupportedGroups],
-        ..ServerConfig::default()
-    };
+    let cfg = ServerConfig::default()
+        .with_cipher_suites(vec![tlskit::tls13::CipherSuite::AES_128_GCM_SHA256])
+        .with_groups(vec![NamedGroup::SECP256R1, NamedGroup::X25519])
+        .with_extensions(vec![ServerExtension::SupportedGroups]);
     let inputs = ServerInputs::from_random(&mut *rng(5), &cfg.groups).unwrap();
     let cred = ServerCredential::new(
         common::tls13_peer::fake_chain(),
@@ -150,10 +148,8 @@ fn the_facade_asks_for_certificate_status_and_reports_the_response() {
     assert_eq!(ext_of(&hello_of(&first), 5), Some(vec![1, 0, 0, 0, 0]));
     // Against the crate's TLS 1.3 server with a response to staple.
     let ocsp = vec![0x30, 0x03, 0x0a, 0x01, 0x00];
-    let cfg = ServerConfig {
-        cipher_suites: vec![tlskit::tls13::CipherSuite::AES_128_GCM_SHA256],
-        ..ServerConfig::default()
-    };
+    let cfg = ServerConfig::default()
+        .with_cipher_suites(vec![tlskit::tls13::CipherSuite::AES_128_GCM_SHA256]);
     let inputs = ServerInputs::from_random(&mut *rng(5), &cfg.groups).unwrap();
     let cred = ServerCredential::new(
         common::tls13_peer::fake_chain(),
@@ -306,13 +302,11 @@ fn downgrade_sentinel_is_accepted_by_a_tls12_only_client() {
     // A client that never offered TLS 1.3 cannot be downgraded: a 1.3-capable server sets the sentinel for it.
     let mut s = server12();
     s.random[24..].copy_from_slice(&tlskit::tls12::DOWNGRADE_TLS12);
-    let cfg = ConfigBuilder {
-        ceiling: ProtocolVersion::Tls12,
-        cipher_suites: vec![0xc02b],
-        ..named("example.test")
-    }
-    .build()
-    .unwrap();
+    let cfg = named("example.test")
+        .with_ceiling(ProtocolVersion::Tls12)
+        .with_cipher_suites(vec![0xc02b])
+        .build()
+        .unwrap();
     let mut c = client(cfg, 5);
     complete12(&mut c, s, usize::MAX);
     assert_eq!(c.version(), Some(ProtocolVersion::Tls12));
@@ -322,13 +316,11 @@ fn downgrade_sentinel_is_accepted_by_a_tls12_only_client() {
 
 #[test]
 fn floor_tls13_refuses_a_tls12_server() {
-    let cfg = ConfigBuilder {
-        floor: ProtocolVersion::Tls13,
-        cipher_suites: vec![0x1301, 0x1303],
-        ..named("example.test")
-    }
-    .build()
-    .unwrap();
+    let cfg = named("example.test")
+        .with_floor(ProtocolVersion::Tls13)
+        .with_cipher_suites(vec![0x1301, 0x1303])
+        .build()
+        .unwrap();
     let mut c = client(cfg, 6);
     let out = c.take_output();
     let h = hello_of(&out);
@@ -347,13 +339,11 @@ fn floor_tls13_refuses_a_tls12_server() {
 
 #[test]
 fn ceiling_tls12_sends_a_tls12_hello_and_refuses_tls13() {
-    let cfg = ConfigBuilder {
-        ceiling: ProtocolVersion::Tls12,
-        cipher_suites: vec![0xc02b, 0xc02f],
-        ..named("example.test")
-    }
-    .build()
-    .unwrap();
+    let cfg = named("example.test")
+        .with_ceiling(ProtocolVersion::Tls12)
+        .with_cipher_suites(vec![0xc02b, 0xc02f])
+        .build()
+        .unwrap();
     let mut c = client(cfg.clone(), 7);
     let out = c.take_output();
     let h = hello_of(&out);
@@ -392,151 +382,91 @@ fn config_refuses_invalid_combinations_precisely() {
     let d = Config::builder;
     assert!(d().build().is_ok());
     assert_eq!(
-        refused(ConfigBuilder {
-            floor: Tls13,
-            ceiling: Tls12,
-            ..d()
-        }),
+        refused(d().with_floor(Tls13).with_ceiling(Tls12)),
         ConfigError::FloorAboveCeiling
     );
     assert_eq!(
-        refused(ConfigBuilder {
-            cipher_suites: vec![],
-            ..d()
-        }),
+        refused(d().with_cipher_suites(vec![])),
         ConfigError::NoCipherSuite
     );
     assert_eq!(
-        refused(ConfigBuilder {
-            cipher_suites: vec![0x1301, 0x0035],
-            ..d()
-        }),
+        refused(d().with_cipher_suites(vec![0x1301, 0x0035])),
         ConfigError::UnknownCipherSuite(0x0035)
     );
     assert_eq!(
-        refused(ConfigBuilder {
-            cipher_suites: vec![0x1301, 0x1301, 0xc02b],
-            ..d()
-        }),
+        refused(d().with_cipher_suites(vec![0x1301, 0x1301, 0xc02b])),
         ConfigError::DuplicateCipherSuite(0x1301)
     );
     // TLS 1.3 only suites with floor 1.2: the range reaches TLS 1.2 and has nothing for it.
     assert_eq!(
-        refused(ConfigBuilder {
-            cipher_suites: vec![0x1301, 0x1302],
-            ..d()
-        }),
+        refused(d().with_cipher_suites(vec![0x1301, 0x1302])),
         ConfigError::NoSuiteForVersion(Tls12)
     );
     // TLS 1.2 only suites with ceiling 1.3.
     assert_eq!(
-        refused(ConfigBuilder {
-            cipher_suites: vec![0xc02b],
-            ..d()
-        }),
+        refused(d().with_cipher_suites(vec![0xc02b])),
         ConfigError::NoSuiteForVersion(Tls13)
     );
     // A suite the range cannot use.
     assert_eq!(
-        refused(ConfigBuilder {
-            ceiling: Tls12,
-            cipher_suites: vec![0xc02b, 0x1301],
-            ..d()
-        }),
+        refused(
+            d().with_ceiling(Tls12)
+                .with_cipher_suites(vec![0xc02b, 0x1301])
+        ),
         ConfigError::Tls13SuiteBelowCeiling(0x1301)
     );
     assert_eq!(
-        refused(ConfigBuilder {
-            floor: Tls13,
-            cipher_suites: vec![0x1301, 0xc02b],
-            ..d()
-        }),
+        refused(
+            d().with_floor(Tls13)
+                .with_cipher_suites(vec![0x1301, 0xc02b])
+        ),
         ConfigError::Tls12SuiteAboveFloor(0xc02b)
     );
     // RSA key transport needs the flag, and with it is accepted.
-    let rsa = ConfigBuilder {
-        cipher_suites: vec![0x1301, 0xc02b, 0x009c],
-        ..d()
-    };
+    let rsa = d().with_cipher_suites(vec![0x1301, 0xc02b, 0x009c]);
     assert_eq!(
         refused(rsa.clone()),
         ConfigError::RsaKeyTransportWithoutFlag(0x009c)
     );
-    assert!(
-        ConfigBuilder {
-            allow_rsa_key_transport: true,
-            ..rsa
-        }
-        .build()
-        .is_ok()
-    );
+    assert!(rsa.with_allow_rsa_key_transport(true).build().is_ok());
+    assert_eq!(refused(d().with_groups(vec![])), ConfigError::NoGroup);
     assert_eq!(
-        refused(ConfigBuilder {
-            groups: vec![],
-            ..d()
-        }),
-        ConfigError::NoGroup
-    );
-    assert_eq!(
-        refused(ConfigBuilder {
-            groups: vec![0x001d, 0x001f],
-            ..d()
-        }),
+        refused(d().with_groups(vec![0x001d, 0x001f])),
         ConfigError::UnsupportedGroup(0x001f)
     );
     assert_eq!(
-        refused(ConfigBuilder {
-            groups: vec![0x001d, 0x001d],
-            ..d()
-        }),
+        refused(d().with_groups(vec![0x001d, 0x001d])),
         ConfigError::DuplicateGroup(0x001d)
     );
     assert_eq!(
-        refused(ConfigBuilder {
-            signature_schemes: vec![],
-            ..d()
-        }),
+        refused(d().with_signature_schemes(vec![])),
         ConfigError::NoSignatureScheme
     );
     for bad in ["", "exa mple", "example.test.", "\u{e9}.test"] {
         assert_eq!(
-            refused(ConfigBuilder {
-                server_name: Some(bad.into()),
-                ..d()
-            }),
+            refused(d().with_server_name(Some(bad.into()))),
             ConfigError::InvalidServerName,
             "{bad:?}"
         );
     }
     assert_eq!(
-        refused(ConfigBuilder {
-            server_name: Some("a".repeat(256)),
-            ..d()
-        }),
+        refused(d().with_server_name(Some("a".repeat(256)))),
         ConfigError::InvalidServerName
     );
     assert_eq!(
-        refused(ConfigBuilder {
-            alpn: vec![vec![]],
-            ..d()
-        }),
+        refused(d().with_alpn(vec![vec![]])),
         ConfigError::InvalidAlpnProtocol
     );
     assert_eq!(
-        refused(ConfigBuilder {
-            alpn: vec![vec![b'a'; 256]],
-            ..d()
-        }),
+        refused(d().with_alpn(vec![vec![b'a'; 256]])),
         ConfigError::InvalidAlpnProtocol
     );
     // Valid narrowing works and the accessors report it.
-    let c = ConfigBuilder {
-        floor: Tls13,
-        cipher_suites: vec![0x1303],
-        ..d()
-    }
-    .build()
-    .unwrap();
+    let c = d()
+        .with_floor(Tls13)
+        .with_cipher_suites(vec![0x1303])
+        .build()
+        .unwrap();
     assert_eq!(
         (c.floor(), c.ceiling(), c.cipher_suites()),
         (Tls13, Tls13, &[0x1303][..])
@@ -579,27 +509,22 @@ fn resumption_is_off_by_default_and_a_store_alone_enables_nothing() {
         assert!(off.ext(t).is_none(), "extension {t}");
     }
     // The switch is refused without somewhere to keep sessions: no silent no-op.
-    let flagged = ConfigBuilder {
-        resumption: true,
-        ..named("rdp.test")
-    };
+    let flagged = named("rdp.test").with_resumption(true);
     assert_eq!(
         flagged.build().unwrap_err(),
         tlskit::tls::ConfigError::ResumptionWithoutStore
     );
     // A store with the switch off changes no octet (tests/facade_resume.rs has the resumption itself).
-    let with_store = ConfigBuilder {
-        session_store: Some(
+    let with_store = named("rdp.test")
+        .with_session_store(Some(
             common::Locked::new(tlskit::resume::MemorySessionStore::new(
                 4,
                 tlskit::resume::Policy12::default(),
             ))
             .handle(),
-        ),
-        ..named("rdp.test")
-    }
-    .build()
-    .unwrap();
+        ))
+        .build()
+        .unwrap();
     assert!(!with_store.resumption() && !with_store.resumption_active());
     let on_bytes = client(with_store, 9).take_output();
     let off_bytes = client(named("rdp.test").build().unwrap(), 9).take_output();
@@ -622,12 +547,11 @@ fn resumption_is_off_by_default_and_a_store_alone_enables_nothing() {
 
 #[test]
 fn middlebox_compatibility_sends_a_session_id_that_is_not_resumption() {
-    let cfg = ConfigBuilder {
-        middlebox_compatibility: true,
-        ..named("rdp.test").clone()
-    }
-    .build()
-    .unwrap();
+    let cfg = named("rdp.test")
+        .clone()
+        .with_middlebox_compatibility(true)
+        .build()
+        .unwrap();
     let mut c = client(cfg.clone(), 3);
     let out = c.take_output();
     let h = hello_of(&out);
@@ -854,14 +778,12 @@ fn undecided_configs() -> Vec<(&'static str, Config)> {
         ),
         (
             "1.2 down to 1.0",
-            ConfigBuilder {
-                ceiling: ProtocolVersion::Tls12,
-                cipher_suites: vec![0xc02b, 0xc02f],
-                ..named("rdp.test")
-            }
-            .with_legacy_tls(ProtocolVersion::Tls10)
-            .build()
-            .unwrap(),
+            named("rdp.test")
+                .with_ceiling(ProtocolVersion::Tls12)
+                .with_cipher_suites(vec![0xc02b, 0xc02f])
+                .with_legacy_tls(ProtocolVersion::Tls10)
+                .build()
+                .unwrap(),
         ),
     ]
 }
@@ -1026,11 +948,9 @@ fn the_front_end_server_answers_alpn_alike_in_both_versions() {
         let chain = vec![b"\x30\x05leaf!".to_vec()];
         let h2 = vec![b"h2".to_vec()];
         let signer = || EcdsaSigner::p256(common::tls13_peer::signing_key());
-        let t13 = tls13_server::ServerConfig {
-            certificate_chain: chain.clone(),
-            alpn: h2.clone(),
-            ..Default::default()
-        };
+        let t13 = tls13_server::ServerConfig::default()
+            .with_certificate_chain(chain.clone())
+            .with_alpn(h2.clone());
         let credential = tls12_server::Credential::ecdhe(chain, Box::new(signer()));
         let mut t12 = tls12_server::ServerConfig::new(vec![credential]);
         t12.alpn = h2;

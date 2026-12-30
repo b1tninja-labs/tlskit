@@ -65,7 +65,7 @@ src/wire.rs	apigaps,audit_dtls,audit_tls12,auth,client_auth,compliance_dtls12,co
 src/tls12_resume.rs	=tls12
 src/keylog.rs	cnsa2,dtls13_rest,keylog,noleak,psk_early
 src/lib.rs	-
-*	aead,aes_speed,audit_der,audit_ec,chacha,compliance_rfc5246,compliance_sync,ct,docs_sync,ec_ecdsa,ec_nist,ec_p521,ec_x25519,ffdhe,gcm,lms,path_map_sync,perf_diff,platform,roadmap_rows,sha3,smoke,timing,xmss,xmss_sign
+*	aead,aes_speed,api_freeze,audit_der,audit_ec,chacha,compliance_rfc5246,compliance_sync,ct,docs_sync,ec_ecdsa,ec_nist,ec_p521,ec_x25519,ffdhe,gcm,lms,path_map_sync,perf_diff,platform,roadmap_rows,sha3,smoke,timing,xmss,xmss_sign
 tlskit-cli/src/args.rs	tlskit-cli:audit,tlskit-cli:compose,tlskit-cli:diff,tlskit-cli:facts,tlskit-cli:formats,tlskit-cli:mvp,tlskit-cli:observe
 tlskit-cli/src/cert.rs	tlskit-cli:compose,tlskit-cli:facts,tlskit-cli:mvp,tlskit-cli:observe
 tlskit-cli/src/certs.rs	tlskit-cli:audit,tlskit-cli:commands,tlskit-cli:detail,tlskit-cli:diff,tlskit-cli:formats,tlskit-cli:legacy,tlskit-cli:observe,tlskit-cli:policy,tlskit-cli:security

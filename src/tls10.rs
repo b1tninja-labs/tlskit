@@ -193,6 +193,7 @@ pub(crate) fn suite_params(s: CipherSuite) -> Option<(LegacyKx, usize)> {
 /// What the legacy client offers and requires.
 #[derive(Clone, Debug)]
 #[allow(clippy::struct_excessive_bools)] // independent switches of the caller, each read in one place
+#[non_exhaustive]
 pub struct Config {
     /// The host name for `server_name` and for [`ServerAuth::server_name`]; `None` sends no extension.
     pub server_name: Option<String>,
@@ -221,6 +222,21 @@ pub struct Config {
     /// What to do with a `CertificateRequest` when no credential of [`Client::set_client_credentials`] fits it. Default:
     /// answer with an empty `Certificate`.
     pub certificate_request: CertificateRequestPolicy,
+}
+
+impl Config {
+    crate::setters! {
+        with_server_name => server_name: Option<String>,
+        with_min_version => min_version: LegacyVersion,
+        with_max_version => max_version: LegacyVersion,
+        with_cipher_suites => cipher_suites: Vec<CipherSuite>,
+        with_groups => groups: Vec<NamedGroup>,
+        with_allow_rsa_key_transport => allow_rsa_key_transport: bool,
+        with_require_extended_master_secret => require_extended_master_secret: bool,
+        with_offered_tls12_or_later => offered_tls12_or_later: bool,
+        with_fallback_scsv => fallback_scsv: bool,
+        with_certificate_request => certificate_request: CertificateRequestPolicy,
+    }
 }
 
 impl Config {
@@ -414,11 +430,20 @@ impl Drop for Secret {
 /// secret, the suite, whether the extended master secret was used, the server name and the creation time; no ticket).
 /// The secret is wiped on drop and `Debug` redacts it.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Session {
     /// The version of the original handshake; a resumption must be at the same one.
     pub version: LegacyVersion,
     /// The session state, in the shape of the TLS 1.2 record.
     pub state: Session12,
+}
+
+impl Session {
+    /// A session kept by the caller, to resume with [`Resume::with_session`].
+    #[must_use]
+    pub fn new(version: LegacyVersion, state: Session12) -> Self {
+        Self { version, state }
+    }
 }
 
 /// What the caller supplies to resume: the cached session, the policy and the clock. Without it
@@ -515,6 +540,7 @@ impl ResumeState {
 
 /// What a [`Client`] reports to the caller.
 #[derive(PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Event {
     /// **Warning.** The server accepted a deprecated protocol version (RFC 8996: MUST NOT be used); raised once, as
     /// soon as the `ServerHello` is accepted and before any application data.
@@ -600,6 +626,7 @@ enum ServerShare {
 /// What an externally built `ClientHello` offered beyond the suites and groups of the [`Config`] (the combined client
 /// builds it).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Offered {
     /// Whether `extended_master_secret` was in the `ClientHello`.
     pub extended_master_secret: bool,

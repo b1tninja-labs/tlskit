@@ -193,6 +193,7 @@ pub enum Level {
 /// RFC 9846, section 4.3 lets extensions come in any order (except `pre_shared_key`, which is last and not offered
 /// here), so the order is a policy of the caller; [`Config::default`] has a sensible one.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ClientExtension {
     /// `server_name` (RFC 6066, section 3) from [`Config::server_name`]; omitted when there is none.
     ServerName,
@@ -265,6 +266,7 @@ pub use crate::auth::CertificateRequestPolicy;
 
 /// What the caller chooses for a connection.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Config {
     /// The server name for `server_name` and for [`ServerAuth::server_name`].
     pub server_name: Option<String>,
@@ -310,6 +312,23 @@ pub struct Config {
     /// (`record_overflow`), and its own limit bounds what the client sends
     /// ([`Handshake::peer_record_size_limit`]). `None` (the default) offers nothing.
     pub record_size_limit: Option<u16>,
+}
+
+impl Config {
+    crate::setters! {
+        with_server_name => server_name: Option<String>,
+        with_cipher_suites => cipher_suites: Vec<CipherSuite>,
+        with_supported_groups => supported_groups: Vec<u16>,
+        with_key_share_groups => key_share_groups: Vec<NamedGroup>,
+        with_signature_algorithms => signature_algorithms: Vec<u16>,
+        with_server_certificate_types => server_certificate_types: Vec<CertificateType>,
+        with_client_certificate_types => client_certificate_types: Vec<CertificateType>,
+        with_extensions => extensions: Vec<ClientExtension>,
+        with_compatibility_mode => compatibility_mode: bool,
+        with_certificate_request => certificate_request: CertificateRequestPolicy,
+        with_key_log => key_log: Option<KeyLog>,
+        with_record_size_limit => record_size_limit: Option<u16>,
+    }
 }
 
 impl Default for Config {
@@ -424,6 +443,7 @@ fn parse_certificate_status(data: &[u8]) -> Result<&[u8]> {
 /// [`ClientExtension::Raw`] entries of [`Config::extensions`], so a HelloRetryRequest's second ClientHello repeats
 /// them. The default is empty: a TLS 1.3 only ClientHello.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct LegacyOffer {
     /// TLS 1.2 (or older) cipher suite code points, offered after the TLS 1.3 suites.
     pub cipher_suites: Vec<u16>,
@@ -433,10 +453,18 @@ pub struct LegacyOffer {
     pub older_versions: Vec<u16>,
 }
 
+impl LegacyOffer {
+    crate::setters! {
+        with_cipher_suites => cipher_suites: Vec<u16>,
+        with_older_versions => older_versions: Vec<u16>,
+    }
+}
+
 /// The random inputs of one connection: this crate has no randomness source.
 ///
 /// Every field must come from a cryptographically secure source and be used for one connection only (RFC 9846,
 /// section 4.3.8 forbids reusing a key share).
+#[non_exhaustive]
 pub struct ClientInputs {
     /// `ClientHello.random`.
     pub random: [u8; 32],
@@ -448,6 +476,30 @@ pub struct ClientInputs {
     pub p256_secret: Option<[u8; 32]>,
     /// The secp384r1 private scalar, when the group is offered.
     pub p384_secret: Option<[u8; 48]>,
+}
+
+impl ClientInputs {
+    /// `random` and `legacy_session_id` with no key share secrets. [`ClientInputs::from_random`] draws them all.
+    #[must_use]
+    pub fn new(random: [u8; 32], legacy_session_id: Vec<u8>) -> Self {
+        Self {
+            random,
+            legacy_session_id,
+            x25519_secret: None,
+            p256_secret: None,
+            p384_secret: None,
+        }
+    }
+}
+
+impl ClientInputs {
+    crate::setters! {
+        with_random => random: [u8; 32],
+        with_legacy_session_id => legacy_session_id: Vec<u8>,
+        with_x25519_secret => x25519_secret: Option<[u8; 32]>,
+        with_p256_secret => p256_secret: Option<[u8; 32]>,
+        with_p384_secret => p384_secret: Option<[u8; 48]>,
+    }
 }
 
 impl ClientInputs {
@@ -497,12 +549,13 @@ impl ClientInputs {
 
 /// Secrets for the groups beyond the three fields of [`ClientInputs`]: secp521r1, x448 and the RFC 7919
 /// finite-field groups. A separate type, handed to [`Handshake::new_with_groups`] (and the matching constructors of
-/// [`crate::tls13_client::Client`], the server types and the facade), so that the public structs [`ClientInputs`] and
-/// [`crate::tls13_server::ServerInputs`] keep their fields and every caller that builds them by name keeps compiling.
+/// [`crate::tls13_client::Client`], the server types and the facade), beside [`ClientInputs`] and
+/// [`crate::tls13_server::ServerInputs`].
 ///
 /// The octets must come from a cryptographically secure source and serve one connection only. Redacted by `Debug`,
 /// overwritten when dropped.
 #[derive(Default)]
+#[non_exhaustive]
 pub struct ExtraSecrets {
     /// The secp521r1 private scalar: [`p521::SCALAR_LEN`] octets (the seven high bits are discarded, see
     /// [`p521::SecretKey::from_random_octets`]).
@@ -517,6 +570,15 @@ pub struct ExtraSecrets {
     /// secret of the same plain group), then 64 octets of ML-KEM seed (`d` then `z`; a server uses the first 32 as the
     /// encapsulation message `m`). Drawn by [`ExtraSecrets::from_random`].
     pub kem_secrets: Vec<(u16, Vec<u8>)>,
+}
+
+impl ExtraSecrets {
+    crate::setters! {
+        with_p521_secret => p521_secret: Option<[u8; 66]>,
+        with_x448_secret => x448_secret: Option<[u8; 56]>,
+        with_ffdhe_secrets => ffdhe_secrets: Vec<(ffdhe::Group, Vec<u8>)>,
+        with_kem_secrets => kem_secrets: Vec<(u16, Vec<u8>)>,
+    }
 }
 
 impl ExtraSecrets {
@@ -648,6 +710,7 @@ impl Drop for ClientInputs {
 
 /// The traffic keys for one direction at one level (RFC 9846, section 7.3).
 #[derive(Clone)]
+#[non_exhaustive]
 pub struct TrafficKeys {
     /// The cipher suite the keys are for.
     pub suite: CipherSuite,
