@@ -123,3 +123,7 @@ tlskit-trust/src/macos.rs	tlskit-trust:platform
 tlskit-trust/src/select.rs	tlskit-trust:platform
 tlskit-trust/src/windows.rs	tlskit-trust:platform
 tlskit-trust/*	-
+tlskit-schannel/src/client.rs	tlskit-schannel:loopback
+tlskit-schannel/src/lib.rs	tlskit-schannel:loopback
+tlskit-schannel/src/windows.rs	tlskit-schannel:loopback
+tlskit-schannel/*	-

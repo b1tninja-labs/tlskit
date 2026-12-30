@@ -589,6 +589,33 @@ Read from the vendor pages on 2026-12-12, not through `primarysource` (no `cite:
 | Apple, `documentation/security/sectrustcopyanchorcertificates(_:)` | the macOS anchor certificates, macOS 10.3+ | read |
 | Unix trust store locations | the bundle paths | **unverified** here |
 
+## The Schannel client (`tlskit-schannel`, 2026-12-29)
+
+Through `primarysource` `msdocs` (retrieved 2026-12-13; the hash is the document's):
+
+| Ref | Used for | State |
+|---|---|---|
+| `msdocs:acquirecredentialshandle--schannel` (sha256:f46c01566039df25) | `UNISP_NAME`, outbound use, `SCH_CREDENTIALS` as the data | read |
+| `msdocs:ns-schannel-sch_credentials` (sha256:f4b4b083b3cfafb4) | the members and `dwFlags` | read |
+| `msdocs:ns-schannel-tls_parameters` (sha256:92315889b9f0af01) | `grbitDisabledProtocols`, zero ALPN fields for a client | read |
+| `msdocs:initializesecuritycontext--schannel` (sha256:5d00f4cba4638b43) | the call, its input and output buffers, `SEC_E_INCOMPLETE_MESSAGE`, `SEC_I_CONTINUE_NEEDED` | read |
+| `msdocs:decryptmessage--schannel` (sha256:7b03b34742a2a5c0) | decryption in place, `SEC_I_CONTEXT_EXPIRED`, `SEC_I_RENEGOTIATE`; one context used from two threads | read |
+| `msdocs:encryptmessage--schannel` (sha256:5d6f7351e49cd5a2) | the four buffers and the stream sizes | read |
+| `msdocs:querycontextattributes--schannel` (sha256:c7f850a7976813f7) | `CONNECTION_INFO`, `STREAM_SIZES`, `REMOTE_CERT_CONTEXT`, its store and its release | first table and remarks read |
+| `msdocs:shutting-down-an-schannel-connection` (sha256:7fd499d6505535ea) | `SCHANNEL_SHUTDOWN` | read |
+| `msdocs:nf-sspi-applycontroltoken` (sha256:1b44c05934a0a5fc) | control tokens, `SCHANNEL_ALERT_TOKEN` | read |
+| `msdocs:protocols-in-tls-ssl--schannel-ssp-` (sha256:f72873a4e22f1f4d) | TLS 1.3 from Windows 11 and Server 2022 | first page read |
+
+**Read only in the headers of the Windows SDK 10.0.26100.0 installed on the development machine** (`schannel.h`,
+`sspi.h`, `winerror.h`), not on Microsoft Learn: the numeric values of the flags, buffer types, attributes, protocol
+bits, status codes and tokens, and the layouts of `SecBuffer`, `SecBufferDesc`, `SecHandle`,
+`SecPkgContext_StreamSizes`, `SecPkgContext_ConnectionInfo` and `SCHANNEL_ALERT_TOKEN`. The `sdkheaders` collection of
+`primarysource` was not used: it asks for its publisher's terms to be accepted, which was not done.
+
+**Observed, not documented** (`docs/notes/platform.md`): which buffer goes back after `SEC_I_RENEGOTIATE`; that manual
+validation still checks the server's signature; how an alert behaves before the TLS 1.3 `Finished`. **Unverified:** what
+bounds Schannel puts on a handshake message (the crate holds at most 256 KiB of an unfinished one).
+
 ## SPKI pinning and the ALPN names of DNS clients (branch `spki-pin`, 2026-12-13)
 
 - `rfc_read`: RFC 7858 §4.2 (PROPOSED STANDARD, current, updated by RFC 8310): the pin is the SHA-256 of the DER SPKI,
