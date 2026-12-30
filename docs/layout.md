@@ -164,6 +164,7 @@ kept in step with the directory:
 - `rsa.md`: big integers and RSA (`bignum`, `rsa`).
 - `second-reader.md`: the second computation of every derived constant table (`tests/second_reader.rs`).
 - `server-hardening.md`: the hostile-input review of the TLS server engines for internet SMTP, what was fixed and what it does not cover (`tests/server_hardening12.rs`, `tests/server_hardening13.rs`; `tests/server_hardening10.rs` makes the same checks of the legacy test peer).
+- `server-role.md`: the gap list and proposed plan for calling the TLS server role supported on the internet (D3 after D32), for the owner to decide.
 - `secret-flow.md`: where a secret reaches a branch, an index or a variable-time operation (decision D6).
 - `constant-time.md`: the dudect-style timing harness (`tests/constant_time.rs`), its method, results, mutation checks and limits.
 - `sha3.md`: SHA-3 and SHAKE (FIPS 202, `sha3`): what was read, decisions, the oracle, constant-time statement.
