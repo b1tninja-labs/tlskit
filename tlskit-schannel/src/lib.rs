@@ -44,6 +44,12 @@
 //! # }
 //! ```
 
+// Library code returns an error where it could panic (ROADMAP.md D40). Unit tests, tests and examples may panic.
+#![cfg_attr(
+    not(test),
+    warn(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
+
 #[cfg(windows)]
 mod client;
 #[cfg(windows)]
@@ -65,6 +71,7 @@ pub trait Verifier: Send + Sync {
 
 /// Who decides whether the server is trusted. There is no default.
 #[derive(Clone)]
+#[non_exhaustive]
 pub enum Trust {
     /// Schannel validates the chain and the server name against the Windows trust stores.
     Platform,
@@ -83,6 +90,7 @@ impl fmt::Debug for Trust {
 
 /// The protocol versions offered. TLS 1.0 and 1.1 cannot be asked for.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Versions {
     /// TLS 1.2 and, where this Windows build has it, TLS 1.3.
     #[default]

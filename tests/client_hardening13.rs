@@ -46,11 +46,11 @@ struct AcceptAll;
 
 impl Authenticator for AcceptAll {
     fn authenticate_server(&mut self, _: &ServerAuth<'_>) -> Verdict {
-        Verdict::Accept
+        Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified())
     }
 
     fn authenticate_client(&mut self, _: &ClientAuth<'_>) -> Verdict {
-        Verdict::Accept
+        Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified())
     }
 }
 
@@ -69,37 +69,26 @@ impl ClientSigner for CountingSigner {
 }
 
 fn server_config() -> ServerConfig {
-    ServerConfig {
-        certificate_chain: vec![vec![0x30; 100]],
-        ..ServerConfig::default()
-    }
+    ServerConfig::default().with_certificate_chain(vec![vec![0x30; 100]])
 }
 
 fn server_with(cfg: ServerConfig) -> Server<DummySigner> {
-    let inputs = ServerInputs {
-        random: [0x5a; 32],
-        x25519_secret: Some([0x21; 32]),
-        p256_secret: Some([0x22; 32]),
-        p384_secret: Some([0x23; 48]),
-    };
+    let inputs = ServerInputs::new([0x5a; 32])
+        .with_x25519_secret(Some([0x21; 32]))
+        .with_p256_secret(Some([0x22; 32]))
+        .with_p384_secret(Some([0x23; 48]));
     Server::new(cfg, inputs, DummySigner).expect("server")
 }
 
 fn client_config() -> Config {
-    Config {
-        server_name: Some("example.test".into()),
-        ..Config::default()
-    }
+    Config::default().with_server_name(Some("example.test".into()))
 }
 
 fn client_inputs() -> ClientInputs {
-    ClientInputs {
-        random: [0x31; 32],
-        legacy_session_id: Vec::new(),
-        x25519_secret: Some([0x32; 32]),
-        p256_secret: Some([0x33; 32]),
-        p384_secret: Some([0x34; 48]),
-    }
+    ClientInputs::new([0x31; 32], Vec::new())
+        .with_x25519_secret(Some([0x32; 32]))
+        .with_p256_secret(Some([0x33; 32]))
+        .with_p384_secret(Some([0x34; 48]))
 }
 
 fn client_with(cfg: Config) -> Client<AcceptAll> {
@@ -449,12 +438,10 @@ fn the_engine_ends_the_handshake_at_its_close_notify() {
         vec![vec![0x30; 80]],
         Box::new(CountingSigner(signed.clone())),
     )]);
-    let inputs = ServerInputs {
-        random: [0x5a; 32],
-        x25519_secret: Some([0x21; 32]),
-        p256_secret: Some([0x22; 32]),
-        p384_secret: Some([0x23; 48]),
-    };
+    let inputs = ServerInputs::new([0x5a; 32])
+        .with_x25519_secret(Some([0x21; 32]))
+        .with_p256_secret(Some([0x22; 32]))
+        .with_p384_secret(Some([0x23; 48]));
     let mut server = server_config();
     server.client_auth = Some(ClientAuthConfig::required());
     let mut s = ServerHandshake::new(server, inputs, DummySigner)
@@ -501,12 +488,10 @@ fn the_engine_queues_no_key_update_after_its_close_notify() {
     // The same rule for a caller that drives `Handshake` with a record layer of its own (and answers each request at
     // once, as the engine does when it is not told otherwise): message level, no records.
     let mut c = Handshake::new(client_config(), client_inputs(), AcceptAll).expect("client");
-    let inputs = ServerInputs {
-        random: [0x5a; 32],
-        x25519_secret: Some([0x21; 32]),
-        p256_secret: Some([0x22; 32]),
-        p384_secret: Some([0x23; 48]),
-    };
+    let inputs = ServerInputs::new([0x5a; 32])
+        .with_x25519_secret(Some([0x21; 32]))
+        .with_p256_secret(Some([0x22; 32]))
+        .with_p384_secret(Some([0x23; 48]));
     let mut s = ServerHandshake::new(server_config(), inputs, DummySigner).expect("server");
     for m in sent(|| c.poll()) {
         s.handle_message(&m).unwrap();

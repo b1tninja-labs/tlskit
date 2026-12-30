@@ -34,24 +34,19 @@ struct AcceptAll;
 
 impl Authenticator for AcceptAll {
     fn authenticate_server(&mut self, _: &ServerAuth<'_>) -> Verdict {
-        Verdict::Accept
+        Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified())
     }
 }
 
 fn server_config() -> ServerConfig {
-    ServerConfig {
-        certificate_chain: vec![vec![0x30; 100]],
-        ..ServerConfig::default()
-    }
+    ServerConfig::default().with_certificate_chain(vec![vec![0x30; 100]])
 }
 
 fn server_inputs() -> ServerInputs {
-    ServerInputs {
-        random: [0x5a; 32],
-        x25519_secret: Some([0x21; 32]),
-        p256_secret: Some([0x22; 32]),
-        p384_secret: Some([0x23; 48]),
-    }
+    ServerInputs::new([0x5a; 32])
+        .with_x25519_secret(Some([0x21; 32]))
+        .with_p256_secret(Some([0x22; 32]))
+        .with_p384_secret(Some([0x23; 48]))
 }
 
 fn server() -> Server<DummySigner> {
@@ -59,17 +54,11 @@ fn server() -> Server<DummySigner> {
 }
 
 fn client() -> Client<AcceptAll> {
-    let cfg = Config {
-        server_name: Some("example.test".into()),
-        ..Config::default()
-    };
-    let inputs = ClientInputs {
-        random: [0x31; 32],
-        legacy_session_id: Vec::new(),
-        x25519_secret: Some([0x32; 32]),
-        p256_secret: Some([0x33; 32]),
-        p384_secret: Some([0x34; 48]),
-    };
+    let cfg = Config::default().with_server_name(Some("example.test".into()));
+    let inputs = ClientInputs::new([0x31; 32], Vec::new())
+        .with_x25519_secret(Some([0x32; 32]))
+        .with_p256_secret(Some([0x33; 32]))
+        .with_p384_secret(Some([0x34; 48]));
     Client::new(cfg, inputs, AcceptAll).expect("client")
 }
 

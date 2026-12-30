@@ -50,47 +50,38 @@ impl Authenticator for EcVerifier {
     fn authenticate_server(&mut self, a: &ServerAuth<'_>) -> Verdict {
         let pk: p256::PublicKey = common::tls13_peer::signing_key().public_key();
         match ecdsa::p256::verify_der(&pk, &sha256(a.signed_content), a.signature) {
-            Ok(()) => Verdict::Accept,
+            Ok(()) => Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified()),
             Err(_) => Verdict::Reject(Alert::DecryptError),
         }
     }
 }
 
 fn server_inputs() -> ServerInputs {
-    ServerInputs {
-        random: [0x5a; 32],
-        x25519_secret: Some([0x21; 32]),
-        p256_secret: Some([0x22; 32]),
-        p384_secret: Some([0x23; 48]),
-    }
+    ServerInputs::new([0x5a; 32])
+        .with_x25519_secret(Some([0x21; 32]))
+        .with_p256_secret(Some([0x22; 32]))
+        .with_p384_secret(Some([0x23; 48]))
 }
 
 fn client_inputs() -> ClientInputs {
-    ClientInputs {
-        random: [0x31; 32],
-        legacy_session_id: Vec::new(),
-        x25519_secret: Some([0x32; 32]),
-        p256_secret: Some([0x33; 32]),
-        p384_secret: Some([0x34; 48]),
-    }
+    ClientInputs::new([0x31; 32], Vec::new())
+        .with_x25519_secret(Some([0x32; 32]))
+        .with_p256_secret(Some([0x33; 32]))
+        .with_p384_secret(Some([0x34; 48]))
 }
 
 fn server_cfg() -> ServerConfig {
-    ServerConfig {
-        certificate_chain: fake_chain(),
-        cipher_suites: vec![CipherSuite(0x1301)],
-        groups: vec![NamedGroup(0x001d)],
-        ..ServerConfig::default()
-    }
+    ServerConfig::default()
+        .with_certificate_chain(fake_chain())
+        .with_cipher_suites(vec![CipherSuite(0x1301)])
+        .with_groups(vec![NamedGroup(0x001d)])
 }
 
 fn client_cfg() -> Config {
-    Config {
-        server_name: Some("example.test".into()),
-        cipher_suites: vec![CipherSuite(0x1301)],
-        key_share_groups: vec![NamedGroup(0x001d)],
-        ..Config::default()
-    }
+    Config::default()
+        .with_server_name(Some("example.test".into()))
+        .with_cipher_suites(vec![CipherSuite(0x1301)])
+        .with_key_share_groups(vec![NamedGroup(0x001d)])
 }
 
 /// The crate's client and server over records, handshake finished on both sides.
@@ -193,10 +184,7 @@ fn early_record(n: usize) -> Vec<u8> {
 
 fn skipping_server(budget: usize) -> Server<EcSigner> {
     Server::new(
-        ServerConfig {
-            max_skipped_early_data: budget,
-            ..server_cfg()
-        },
+        server_cfg().with_max_skipped_early_data(budget),
         server_inputs(),
         EcSigner,
     )

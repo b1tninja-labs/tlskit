@@ -53,6 +53,7 @@ const fn named(curve: Curve) -> NamedCurve {
 const ID_RSASSA_PSS: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0a];
 
 /// A loaded private key. `Debug` prints the kind only.
+#[non_exhaustive]
 pub enum PrivateKey {
     /// An RSA key (`n`, `e`, `d`).
     Rsa(RsaPrivateKey),

@@ -26,11 +26,20 @@ const OCTET_STRING: u8 = 0x04;
 
 /// The subject and the issuer of one certificate: the contents octets of each `Name`, as encoded.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Names {
     /// The contents of the subject `Name` (empty for an empty subject).
     pub subject: Vec<u8>,
     /// The contents of the issuer `Name`.
     pub issuer: Vec<u8>,
+}
+
+impl Names {
+    /// The two names, DER encoded.
+    #[must_use]
+    pub fn new(subject: Vec<u8>, issuer: Vec<u8>) -> Self {
+        Self { subject, issuer }
+    }
 }
 
 impl Names {

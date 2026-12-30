@@ -82,13 +82,13 @@ signed content and the signature; the engines parse no X.509 (D8). What RDP need
    A prompt cannot block a sans-I/O core, so the verdict can be deferred (`authentication_can_be_deferred`): the
    Authenticator returns `Verdict::Defer` (an additive variant; existing Authenticators are unchanged), the client
    stops, sends nothing and raises `Event::AuthenticationNeeded`, and the caller answers with
-   `Client::resolve_authentication(Verdict::Accept | Verdict::Reject(alert))` or abandons the connection with
+   `Client::resolve_authentication(Verdict::Accept(proof) | Verdict::Reject(alert))` or abandons the connection with
    `Client::abort_with_alert`. Octets that arrive meanwhile are held, not parsed. The Authenticator saw the whole
    `ServerAuth` in the call that deferred, so it keeps the copy it needs (and checks the signature at that point);
    the chain is also in `Client::peer_certificates()`. TLS 1.2 RSA key transport cannot be deferred (its method
    returns a key or an alert at once).
    `AcceptUnverified` still has to verify the CertificateVerify or ServerKeyExchange signature against the leaf's key,
-   which the `rsa` and `ecdsa` modules provide.
+   through `sigverify::verify`, whose `Proof` the verdict carries (D34).
 2. **The chain may be the leaf alone**: Windows omits the root ([MS-TLSP] 2.2.4 note 15) and sets no key-usage
    requirement (note 14).
 3. **The leaf's SubjectPublicKey for CredSSP.** v5 and v6 hash the ASN.1 `SubjectPublicKey` of the certificate that was
@@ -117,8 +117,8 @@ has the mutation table.
 - **The version is told, not guessed.** `ServerAuth::version` (`auth::ProtocolVersion`, one type shared with
   `sigverify::ProtocolVersion` and `tls::ProtocolVersion`) is `Tls13` for a `CertificateVerify` and `Tls12` for a
   `ServerKeyExchange` (DTLS 1.2 included). Pass it to `sigverify::verify`; the tool's workaround (a signed content
-  that starts with 64 spaces means TLS 1.3) can go. This is an additive field, but a struct literal of `ServerAuth`
-  (only an engine builds one outside tests) needs it.
+  that starts with 64 spaces means TLS 1.3) can go. Only an engine builds a `ServerAuth` outside tests,
+  which use `ServerAuth::new`.
 - **`tls::Client::peer_certificates()`** exists, with the engines' meaning: empty until the `Certificate` is accepted,
   available while a verdict is deferred. A failed TLS 1.3 handshake discards the chain, so an Authenticator that wants
   the chain of a handshake that failed records it itself.

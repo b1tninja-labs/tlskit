@@ -947,11 +947,10 @@ fn frag_run(b: &[u8]) {
     let all = Fragment::parse_all(b);
     for lim in [
         Limits::default(),
-        Limits {
-            max_message_len: 64,
-            max_buffered_bytes: 128,
-            max_future_messages: 2,
-        },
+        Limits::default()
+            .with_max_message_len(64)
+            .with_max_buffered_bytes(128)
+            .with_max_future_messages(2),
     ] {
         let mut r = Reassembler::new(lim).unwrap();
         if let Ok(frags) = &all {
@@ -1299,7 +1298,7 @@ struct AcceptAll13;
 impl Authenticator for AcceptAll13 {
     fn authenticate_server(&mut self, a: &ServerAuth<'_>) -> Verdict {
         if a.scheme.0 == 0x0403 {
-            Verdict::Accept
+            Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified())
         } else {
             Verdict::Reject(Alert::IllegalParameter)
         }
@@ -1314,10 +1313,7 @@ fn cfg12() -> s12::ServerConfig {
 }
 
 fn tls12_client_hello() -> Vec<u8> {
-    let cfg = tls12::Config {
-        server_name: Some("example.test".into()),
-        ..tls12::Config::default()
-    };
+    let cfg = tls12::Config::default().with_server_name(Some("example.test".into()));
     let (_hs, ch) = tls12_support::start(cfg, 1);
     ch
 }
@@ -1388,36 +1384,25 @@ fn fuzz_tls12_client_server_flight() {
 }
 
 fn client_inputs13() -> tls13::ClientInputs {
-    tls13::ClientInputs {
-        random: [0x31; 32],
-        legacy_session_id: Vec::new(),
-        x25519_secret: Some([0x32; 32]),
-        p256_secret: Some([0x33; 32]),
-        p384_secret: Some([0x34; 48]),
-    }
+    tls13::ClientInputs::new([0x31; 32], Vec::new())
+        .with_x25519_secret(Some([0x32; 32]))
+        .with_p256_secret(Some([0x33; 32]))
+        .with_p384_secret(Some([0x34; 48]))
 }
 
 fn server_inputs13() -> tls13::ServerInputs {
-    tls13::ServerInputs {
-        random: [0x5a; 32],
-        x25519_secret: Some([0x21; 32]),
-        p256_secret: Some([0x22; 32]),
-        p384_secret: Some([0x23; 48]),
-    }
+    tls13::ServerInputs::new([0x5a; 32])
+        .with_x25519_secret(Some([0x21; 32]))
+        .with_p256_secret(Some([0x22; 32]))
+        .with_p384_secret(Some([0x23; 48]))
 }
 
 fn cfg13_client() -> tls13::Config {
-    tls13::Config {
-        server_name: Some("example.test".into()),
-        ..tls13::Config::default()
-    }
+    tls13::Config::default().with_server_name(Some("example.test".into()))
 }
 
 fn cfg13_server() -> tls13::ServerConfig {
-    tls13::ServerConfig {
-        certificate_chain: common::tls13_peer::fake_chain(),
-        ..tls13::ServerConfig::default()
-    }
+    tls13::ServerConfig::default().with_certificate_chain(common::tls13_peer::fake_chain())
 }
 
 /// The client's first message and the server's flight messages, from a real exchange of the crate's two roles.
@@ -1739,7 +1724,7 @@ struct FacadeAuth;
 
 impl Authenticator for FacadeAuth {
     fn authenticate_server(&mut self, _: &ServerAuth<'_>) -> Verdict {
-        Verdict::Accept
+        Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified())
     }
 }
 

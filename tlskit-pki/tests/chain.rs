@@ -100,13 +100,11 @@ fn handshake(
     client_auth: ChainAuthenticator,
     setup: Setup,
 ) -> Outcome {
-    let mut b = ConfigBuilder {
-        server_name: setup.name.map(str::to_owned),
-        floor: version,
-        ceiling: version,
-        request_certificate_status: setup.staple.is_some(),
-        ..ConfigBuilder::default()
-    };
+    let mut b = ConfigBuilder::default()
+        .with_server_name(setup.name.map(str::to_owned))
+        .with_floor(version)
+        .with_ceiling(version)
+        .with_request_certificate_status(setup.staple.is_some());
     let tls13 = version == ProtocolVersion::Tls13;
     b.cipher_suites
         .retain(|s| (0x1301..=0x1303).contains(s) == tls13);
@@ -123,10 +121,7 @@ fn handshake(
         .client_judge
         .is_some()
         .then(ClientAuthConfig::required);
-    let config13 = tls13_server::ServerConfig {
-        client_auth: request.clone(),
-        ..tls13_server::ServerConfig::default()
-    };
+    let config13 = tls13_server::ServerConfig::default().with_client_auth(request.clone());
     let mut credential13 =
         tls13_server::ServerCredential::new(c.chain().to_vec(), c.signer(rng(2)).unwrap());
     credential13.ocsp_response = setup.staple.map(<[u8]>::to_vec);
@@ -391,7 +386,7 @@ fn certificates_signed_with_pss_with_a_weaker_hash_than_the_curve_and_with_ed255
 /// The chain is right and the signature is not: an impostor replays the certificates and holds another key.
 #[test]
 fn the_handshake_signature_is_checked_under_the_leaf_key() {
-    use tlskit::auth::{Authenticator, ProtocolVersion as V, ServerAuth, SignatureScheme, Verdict};
+    use tlskit::auth::{Authenticator, ProtocolVersion as V, ServerAuth, SignatureScheme};
     use tlskit::p256;
     use tlskit::signer::EcdsaSigner;
     let c = chain(&[GOOD, INT]);
@@ -404,19 +399,22 @@ fn the_handshake_signature_is_checked_under_the_leaf_key() {
     let wrong = EcdsaSigner::p256(p256::SecretKey::from_random_octets(&[0x43; 32]).unwrap());
     let mut a = auth();
     for (mut signer, want) in [
-        (right, Verdict::Accept),
-        (wrong, Verdict::Reject(Alert::DecryptError)),
+        (right, "Accept(Proof(verified))"),
+        (wrong, "Reject(DecryptError)"),
     ] {
         let signature = signer.sign_with(scheme, content).unwrap();
-        let got = a.authenticate_server(&ServerAuth {
-            version: V::Tls13,
-            server_name: NAME,
-            certificates: c.chain().iter().map(Vec::as_slice).collect(),
-            scheme,
-            signed_content: content,
-            signature: &signature,
+        let got = a.authenticate_server(&{
+            let mut value = ServerAuth::new(
+                V::Tls13,
+                c.chain().iter().map(Vec::as_slice).collect(),
+                scheme,
+                content,
+                &signature,
+            );
+            value.server_name = NAME;
+            value
         });
-        assert_eq!(got, want);
+        assert_eq!(format!("{got:?}"), want);
     }
 }
 

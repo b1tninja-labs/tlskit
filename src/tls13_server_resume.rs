@@ -450,6 +450,7 @@ impl fmt::Debug for TicketLedger {
 /// [`ServerHandshake::with_resumption`](crate::tls13_server::ServerHandshake::with_resumption) or
 /// [`Server::with_resumption`](crate::tls13_server::Server::with_resumption). Without it a `pre_shared_key` offer is
 /// ignored and no `NewSessionTicket` is sent.
+#[non_exhaustive]
 pub struct Resumption13 {
     /// The keys tickets are sealed and opened under.
     pub keys: TicketKeys,
@@ -472,6 +473,18 @@ pub struct Resumption13 {
     cnsa2: bool,
     /// What the server using this asks of clients; the engine sets it ([`Resumption13::bind_client_auth`]).
     client: ClientMode,
+}
+
+impl Resumption13 {
+    crate::setters! {
+        with_keys => keys: TicketKeys,
+        with_lifetime_secs => lifetime_secs: u32,
+        with_tickets => tickets: u8,
+        with_age_window_ms => age_window_ms: u64,
+        with_now_ms => now_ms: u64,
+        with_ledger => ledger: Option<TicketLedger>,
+        with_allow_psk_ke => allow_psk_ke: bool,
+    }
 }
 
 /// What a ticket that opened allows (its record, checked).
@@ -887,6 +900,7 @@ pub(crate) fn parse_modes(data: &[u8]) -> Result<(bool, bool)> {
 
 /// How a server uses its external PSKs with certificates (RFC 9973); see [`ExternalPskConfig::certificate`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CertificatePsk {
     /// Not at all: an external PSK replaces the certificate (RFC 9846).
     #[default]
@@ -906,6 +920,7 @@ pub enum CertificatePsk {
 /// `ext binder`, constant time) and ignores the `obfuscated_ticket_age`. An identity the store does not know is
 /// ignored like an unknown ticket. A connection with an external PSK has no certificate and no CertificateRequest
 /// (section 4.4.2 and appendix F.1), so a server that wants nothing else sets [`ExternalPskConfig::psk_only`].
+#[non_exhaustive]
 pub struct ExternalPskConfig {
     pub(crate) store: Box<dyn PskStore + Send>,
     /// Whether the PSKs are for use **beside certificates** (`tls_cert_with_extern_psk`, RFC 9973). Default
@@ -921,6 +936,15 @@ pub struct ExternalPskConfig {
     /// A ClientHello that offers no acceptable PSK is refused with `unknown_psk_identity` instead of answered with a
     /// certificate handshake. Default false.
     pub psk_only: bool,
+}
+
+impl ExternalPskConfig {
+    crate::setters! {
+        with_certificate_mode => certificate: CertificatePsk,
+        with_psk_ke => psk_ke: bool,
+        with_psk_dhe_ke => psk_dhe_ke: bool,
+        with_psk_only => psk_only: bool,
+    }
 }
 
 impl ExternalPskConfig {
@@ -965,6 +989,7 @@ impl fmt::Debug for ExternalPskConfig {
 
 /// What an anti-replay store is asked about a ClientHello that asks for 0-RTT (RFC 9846 section 8.2).
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct ReplayQuery<'a> {
     /// The binder of the selected PSK, already validated: "the server MUST derive the storage key only from validated
     /// sections of the ClientHello" (section 8.2). It is a MAC over the ClientHello up to the binders, so it commits to
@@ -981,6 +1006,25 @@ pub struct ReplayQuery<'a> {
     /// The freshness window of the policy ([`EarlyDataPolicy::freshness_window_ms`]): an entry must outlive twice
     /// this, the span in which a replayed ClientHello can still look fresh.
     pub freshness_window_ms: u64,
+}
+
+impl<'a> ReplayQuery<'a> {
+    /// A query with no ticket age. For testing a replay defence.
+    #[must_use]
+    pub fn new(
+        binder: &'a [u8],
+        identity: &'a [u8],
+        now_ms: u64,
+        freshness_window_ms: u64,
+    ) -> Self {
+        Self {
+            binder,
+            identity,
+            now_ms,
+            ticket_age_ms: None,
+            freshness_window_ms,
+        }
+    }
 }
 
 /// The ClientHello recording of RFC 9846 section 8.2: remember the validated binders of the 0-RTT ClientHellos and
@@ -1073,6 +1117,7 @@ impl AntiReplay for ReplayState {
 }
 
 /// How a server keeps 0-RTT from being accepted twice (RFC 9846 section 8).
+#[non_exhaustive]
 pub enum ReplayDefence {
     /// Single-use tickets (section 8.1): needs a ledger on the [`Resumption13`] ([`Resumption13::ledger`], which the
     /// engine spends from when it accepts the PSK) and covers tickets only. 0-RTT with an external PSK is refused
@@ -1095,6 +1140,7 @@ impl fmt::Debug for ReplayDefence {
 /// passes every check of RFC 9846 sections 4.3.10 and 8. Pass it to
 /// [`ServerHandshake::with_early_data`](crate::tls13_server::ServerHandshake::with_early_data).
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct EarlyDataPolicy {
     /// `max_early_data_size`: what the server announces in a ticket's `early_data` extension and enforces (a connection that
     /// sends more ends with `unexpected_message`, section 4.7.1). For an external PSK the smaller of this and the
@@ -1107,6 +1153,14 @@ pub struct EarlyDataPolicy {
     pub freshness_window_ms: u64,
     /// The defence against replay; without a working one no early data is accepted.
     pub replay: ReplayDefence,
+}
+
+impl EarlyDataPolicy {
+    crate::setters! {
+        with_max_early_data_size => max_early_data_size: u32,
+        with_freshness_window_ms => freshness_window_ms: u64,
+        with_replay => replay: ReplayDefence,
+    }
 }
 
 impl EarlyDataPolicy {

@@ -117,7 +117,7 @@ struct Judge {
 
 impl Authenticator for Judge {
     fn authenticate_server(&mut self, _: &ServerAuth<'_>) -> Verdict {
-        Verdict::Accept
+        Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified())
     }
     fn authenticate_client(&mut self, a: &ClientAuth<'_>) -> Verdict {
         self.shown.lock().unwrap().push((
@@ -136,7 +136,7 @@ impl Authenticator for Judge {
             a.signature,
             a.version,
         ) {
-            Ok(()) => Verdict::Accept,
+            Ok(_) => Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified()),
             Err(_) => Verdict::Reject(Alert::DecryptError),
         }
     }
@@ -179,10 +179,7 @@ fn answer(
 ) -> Result<Vec<Vec<u8>>, Alert> {
     let mut server = tls12_support::Server::new(SUITE, tls12_support::P256);
     server.request_cert = true;
-    let cfg = Config {
-        certificate_request: policy,
-        ..Config::default()
-    };
+    let cfg = Config::default().with_certificate_request(policy);
     let (mut client, hello) = Handshake::new(cfg, draws(1)).unwrap();
     client.set_client_credentials(credentials);
     server.read_client_hello(&hello);
@@ -508,12 +505,10 @@ fn big_server(seed: u64) -> Server {
 }
 
 fn asking(length: Option<MaxFragmentLength>) -> Config {
-    Config {
-        server_name: Some("mfl.test".into()),
-        cipher_suites: vec![CipherSuite(SUITE)],
-        max_fragment_length: length,
-        ..Config::default()
-    }
+    Config::default()
+        .with_server_name(Some("mfl.test".into()))
+        .with_cipher_suites(vec![CipherSuite(SUITE)])
+        .with_max_fragment_length(length)
 }
 
 /// The `max_fragment_length` extension data of a `ClientHello` or `ServerHello` message.
@@ -735,11 +730,11 @@ fn fragment_length_resumption() {
     for by_ticket in [false, true] {
         let cache = SessionCache12::new(Locked(std::sync::Mutex::new(CacheState12::new(4))));
         let mut store = MemorySessionStore::new(4, Policy12::default());
-        let resumption = || Resumption12 {
-            cache: Some(cache.clone()),
-            ticket_keys: by_ticket.then(|| TicketKey::new([9; 32]).into()),
-            now_ms: 1000,
-            ..Resumption12::default()
+        let resumption = || {
+            Resumption12::default()
+                .with_cache(Some(cache.clone()))
+                .with_ticket_keys(by_ticket.then(|| TicketKey::new([9; 32]).into()))
+                .with_now_ms(1000)
         };
         let offer = |store: &mut MemorySessionStore| {
             Resume12::from_store(store, "mfl.test", Policy12::default(), 1000)
@@ -856,13 +851,13 @@ fn tls12_status_request_ocsp_stapling() {
     }
     impl Authenticator for Judge {
         fn authenticate_server(&mut self, _: &ServerAuth<'_>) -> Verdict {
-            Verdict::Accept
+            Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified())
         }
-        fn on_certificate_status(&mut self, s: &CertificateStatus<'_>) -> Verdict {
+        fn on_certificate_status(&mut self, s: &CertificateStatus<'_>) -> Result<(), Alert> {
             self.seen.push(s.response.to_vec());
             match self.verdict {
-                Verdict::Reject(a) => Verdict::Reject(a),
-                _ => Verdict::Accept,
+                Verdict::Reject(a) => Err(a),
+                _ => Ok(()),
             }
         }
     }
@@ -875,11 +870,9 @@ fn tls12_status_request_ocsp_stapling() {
         let mut server_cfg = ServerConfig::new(vec![credential]);
         server_cfg.cipher_suites = vec![tlskit::tls12_msg::CipherSuite(0xc02b)];
         let mut server = Server::new(server_cfg, Box::new(Counter(1))).unwrap();
-        let cfg = Config {
-            cipher_suites: vec![tlskit::tls12_msg::CipherSuite(0xc02b)],
-            request_certificate_status: ask,
-            ..Config::default()
-        };
+        let cfg = Config::default()
+            .with_cipher_suites(vec![tlskit::tls12_msg::CipherSuite(0xc02b)])
+            .with_request_certificate_status(ask);
         let mut client = Client::new(
             cfg,
             Box::new(Counter(77)),
@@ -905,7 +898,10 @@ fn tls12_status_request_ocsp_stapling() {
         (failed, client.authenticator().seen.clone(), events)
     };
     // Asked and satisfactory: the Authenticator saw the response, the event precedes the end of the handshake.
-    let (failed, seen, events) = run(Verdict::Accept, true);
+    let (failed, seen, events) = run(
+        Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified()),
+        true,
+    );
     assert!(!failed);
     assert_eq!(seen, vec![response.clone()]);
     assert_eq!(
@@ -919,7 +915,10 @@ fn tls12_status_request_ocsp_stapling() {
         ]
     );
     // Not asked: nothing is stapled.
-    let (failed, seen, events) = run(Verdict::Accept, false);
+    let (failed, seen, events) = run(
+        Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified()),
+        false,
+    );
     assert!(!failed && seen.is_empty());
     assert_eq!(events, vec![Event::HandshakeComplete]);
     // Asked and unsatisfactory: the handshake is aborted with the alert RFC 6066 section 8 names.
@@ -1032,16 +1031,13 @@ fn digestinfo_without_null_parameters_is_an_owner_decision() {
     };
     let s = SignatureScheme::RSA_PKCS1_SHA256;
     let v12 = tlskit::auth::ProtocolVersion::Tls12;
-    let accepting = Policy {
-        rsa: accept,
-        ..Policy::default()
-    };
+    let accepting = Policy::default().with_rsa(accept);
     assert_eq!(
         sigverify::verify(s, &key, content, &absent, v12),
         Err(Error::Alert(Alert::DecryptError))
     );
     assert_eq!(
-        sigverify::verify_with_policy(s, &key, content, &absent, v12, accepting),
+        sigverify::verify_with_policy(s, &key, content, &absent, v12, accepting).map(drop),
         Ok(())
     );
 }

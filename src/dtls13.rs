@@ -58,6 +58,7 @@ const E_BITS: u8 = 0x03;
 /// The content types of DTLS 1.3 records, outer for a plaintext record and inner (`DTLSInnerPlaintext.type`) for a
 /// protected one (RFC 9147 section 4.1, Figure 5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ContentType13 {
     /// `alert` (21).
     Alert,
@@ -349,6 +350,7 @@ pub const fn required_padding(inner_len: usize, tag_len: usize) -> usize {
 
 /// Options for one protected record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SealOptions {
     /// Send a 16-bit sequence number (S bit set) instead of the low 8 bits. A receiver can rebuild the full number
     /// only while records arrive within half the window of the highest one, which the sender cannot know.
@@ -361,13 +363,28 @@ pub struct SealOptions {
     pub padding: usize,
 }
 
-impl Default for SealOptions {
-    fn default() -> Self {
+impl SealOptions {
+    /// The default settings, usable in a constant.
+    #[must_use]
+    pub const fn new() -> Self {
         Self {
             sequence_16: true,
             omit_length: false,
             padding: 0,
         }
+    }
+
+    crate::setters! {
+        const;
+        with_sequence_16 => sequence_16: bool,
+        with_omit_length => omit_length: bool,
+        with_padding => padding: usize,
+    }
+}
+
+impl Default for SealOptions {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -770,6 +787,7 @@ struct RxEpoch {
 
 /// A record accepted by [`Dtls13Receiver`].
 #[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Dtls13Received {
     /// The connection epoch it was protected in (0 for plaintext).
     pub epoch: u64,
@@ -834,6 +852,7 @@ pub enum Discard13 {
 
 /// The result of [`Dtls13Receiver::open_datagram`]. A datagram never fails as a whole.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Datagram13Output {
     /// The accepted records, in datagram order.
     pub records: Vec<Dtls13Received>,

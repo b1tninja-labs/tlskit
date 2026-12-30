@@ -174,7 +174,7 @@ impl Authenticator for ClientVerifier {
             auth.signature,
             auth.version,
         ) {
-            certs::LeafCheck::Verified => {
+            certs::LeafCheck::Verified(proof) => {
                 if let Ok(mut s) = self.seen.lock() {
                     *s = Some(format!(
                         "sha256:{} ({})",
@@ -182,7 +182,7 @@ impl Authenticator for ClientVerifier {
                         names::scheme(auth.scheme.0)
                     ));
                 }
-                Verdict::Accept
+                Verdict::Accept(proof)
             }
             certs::LeafCheck::KeyUnavailable(_) => Verdict::Reject(tlskit::Alert::BadCertificate),
             certs::LeafCheck::Failed(a) => Verdict::Reject(a),
@@ -310,12 +310,10 @@ fn build13(s: &Setup) -> Result<(Server13<AnySigner>, SeenClient), String> {
     if s.cnsa2 {
         return build_cnsa2(s);
     }
-    let mut cfg = Config13 {
-        certificate_chain: s.credential.chain().to_vec(),
-        alpn: s.alpn.clone(),
-        client_auth: s.client_auth.clone(),
-        ..Config13::default()
-    };
+    let mut cfg = Config13::default()
+        .with_certificate_chain(s.credential.chain().to_vec())
+        .with_alpn(s.alpn.clone())
+        .with_client_auth(s.client_auth.clone());
     let su: Vec<Suite13> = s
         .suites
         .iter()
@@ -411,12 +409,12 @@ fn build12(s: &Setup) -> Result<(Server12, SeenClient), String> {
         .with_client_authenticator(verifier);
     if s.resume {
         let now = crate::common::now_unix_ms();
-        server = server.with_resumption(Resumption12 {
-            cache: Some(s.cache.clone()),
-            ticket_keys: Some(s.ticket_key.key().into()),
-            now_ms: now,
-            ..Resumption12::default()
-        });
+        server = server.with_resumption(
+            Resumption12::default()
+                .with_cache(Some(s.cache.clone()))
+                .with_ticket_keys(Some(s.ticket_key.key().into()))
+                .with_now_ms(now),
+        );
         server.set_time(now);
     }
     Ok((server, seen))

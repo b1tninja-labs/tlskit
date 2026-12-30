@@ -48,17 +48,19 @@ fn random12(seed: u64) -> Box<dyn tlskit::tls12::Random + Send> {
 }
 
 fn offer(profiles: &[P], mki: &[u8]) -> Option<Offer> {
-    Some(Offer {
-        profiles: profiles.to_vec(),
-        mki: mki.to_vec(),
-    })
+    Some(
+        Offer::default()
+            .with_profiles(profiles.to_vec())
+            .with_mki(mki.to_vec()),
+    )
 }
 
 fn policy(profiles: &[P], use_mki: bool) -> Option<Policy> {
-    Some(Policy {
-        profiles: profiles.to_vec(),
-        use_mki,
-    })
+    Some(
+        Policy::default()
+            .with_profiles(profiles.to_vec())
+            .with_use_mki(use_mki),
+    )
 }
 
 fn config12(use_srtp: Option<Offer>) -> dtls::Config {
@@ -420,10 +422,7 @@ fn a_server_refuses_a_malformed_offer() {
 fn dual(v13: Option<Offer>, v12: Option<Offer>) -> dtls_dual::Client<Auth> {
     let mut a = client13(v13);
     a.server_name = Some("example.test".to_owned());
-    let config = dtls_dual::Config {
-        v13: a,
-        v12: config12(v12),
-    };
+    let config = dtls_dual::Config::new(a, config12(v12));
     dtls_dual::Client::new(config, random(1), random12(1), Auth::default(), 0).unwrap()
 }
 

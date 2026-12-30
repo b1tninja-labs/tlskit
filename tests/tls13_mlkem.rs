@@ -63,32 +63,19 @@ fn kem_secret_wanted(g: u16) -> bool {
 }
 
 fn client_inputs(seed: u8) -> ClientInputs {
-    ClientInputs {
-        random: [seed; 32],
-        legacy_session_id: Vec::new(),
-        x25519_secret: Some([seed.wrapping_add(1); 32]),
-        p256_secret: None,
-        p384_secret: None,
-    }
+    ClientInputs::new([seed; 32], Vec::new()).with_x25519_secret(Some([seed.wrapping_add(1); 32]))
 }
 
 fn server_inputs(seed: u8) -> ServerInputs {
-    ServerInputs {
-        random: [seed; 32],
-        x25519_secret: Some([seed.wrapping_add(7); 32]),
-        p256_secret: None,
-        p384_secret: None,
-    }
+    ServerInputs::new([seed; 32]).with_x25519_secret(Some([seed.wrapping_add(7); 32]))
 }
 
 fn client13(groups: &[u16], shares: &[u16], seed: u8) -> Client13<FAuth> {
-    let cfg = Config13 {
-        cipher_suites: vec![CipherSuite::AES_128_GCM_SHA256],
-        supported_groups: groups.to_vec(),
-        key_share_groups: shares.iter().copied().map(NamedGroup).collect(),
-        signature_algorithms: vec![0x0403],
-        ..Config13::default()
-    };
+    let cfg = Config13::default()
+        .with_cipher_suites(vec![CipherSuite::AES_128_GCM_SHA256])
+        .with_supported_groups(groups.to_vec())
+        .with_key_share_groups(shares.iter().copied().map(NamedGroup).collect())
+        .with_signature_algorithms(vec![0x0403]);
     Client13::new_with_groups(
         cfg,
         client_inputs(seed),
@@ -99,12 +86,10 @@ fn client13(groups: &[u16], shares: &[u16], seed: u8) -> Client13<FAuth> {
 }
 
 fn server13(groups: &[u16], seed: u8) -> Server13<EcdsaSigner> {
-    let cfg = ServerConfig13 {
-        cipher_suites: vec![CipherSuite::AES_128_GCM_SHA256],
-        groups: groups.iter().copied().map(NamedGroup).collect(),
-        certificate_chain: fake_chain(),
-        ..ServerConfig13::default()
-    };
+    let cfg = ServerConfig13::default()
+        .with_cipher_suites(vec![CipherSuite::AES_128_GCM_SHA256])
+        .with_groups(groups.iter().copied().map(NamedGroup).collect())
+        .with_certificate_chain(fake_chain());
     Server13::new_with_groups(
         cfg,
         server_inputs(seed),
@@ -272,14 +257,12 @@ fn the_handshake_secret_equals_the_one_computed_from_the_rfc_layout() {
 fn the_facade_client_completes_against_the_scripted_server_for_every_group() {
     for g in ALL {
         for chunk in [usize::MAX, 97] {
-            let cfg = ConfigBuilder {
-                groups: vec![g],
-                floor: ProtocolVersion::Tls13,
-                cipher_suites: vec![0x1301],
-                ..named("example.test")
-            }
-            .build()
-            .unwrap();
+            let cfg = named("example.test")
+                .with_groups(vec![g])
+                .with_floor(ProtocolVersion::Tls13)
+                .with_cipher_suites(vec![0x1301])
+                .build()
+                .unwrap();
             let mut c = facade_support::client(cfg, 31);
             let _p = facade_support::complete13(&mut c, 0x1301, g, chunk);
             assert_eq!(c.named_group(), Some(g));
@@ -588,11 +571,11 @@ fn hostile_key_shares_never_panic_and_are_never_accepted() {
 
 #[test]
 fn a_group_without_its_secret_is_refused_and_the_wrong_length_does_not_count() {
-    let cfg = |g: u16| Config13 {
-        cipher_suites: vec![CipherSuite::AES_128_GCM_SHA256],
-        supported_groups: vec![g],
-        key_share_groups: vec![NamedGroup(g)],
-        ..Config13::default()
+    let cfg = |g: u16| {
+        Config13::default()
+            .with_cipher_suites(vec![CipherSuite::AES_128_GCM_SHA256])
+            .with_supported_groups(vec![g])
+            .with_key_share_groups(vec![NamedGroup(g)])
     };
     for g in ALL {
         let r = Client13::new(cfg(g), client_inputs(1), FAuth::default());
@@ -624,11 +607,9 @@ fn a_group_without_its_secret_is_refused_and_the_wrong_length_does_not_count() {
             matches!(r, Err(Error::Invalid("key share group without a secret"))),
             "{g:#06x}"
         );
-        let scfg = ServerConfig13 {
-            groups: vec![NamedGroup(g)],
-            certificate_chain: vec![vec![1]],
-            ..ServerConfig13::default()
-        };
+        let scfg = ServerConfig13::default()
+            .with_groups(vec![NamedGroup(g)])
+            .with_certificate_chain(vec![vec![1]]);
         let r = Server13::new(scfg, server_inputs(3), EcdsaSigner::p256(signing_key()));
         assert!(
             matches!(r, Err(Error::Invalid("group without a secret"))),
@@ -704,12 +685,10 @@ fn ml_kem_groups_are_never_a_default_and_never_reach_tls12() {
     );
     // Listed explicitly they are accepted, in the order given, and the first gets the share.
     let listed = vec![0x0202, 0x11ED, 0x001d];
-    let cfg = ConfigBuilder {
-        groups: listed.clone(),
-        ..named("example.test")
-    }
-    .build()
-    .unwrap();
+    let cfg = named("example.test")
+        .with_groups(listed.clone())
+        .build()
+        .unwrap();
     let mut c = facade_support::client(cfg, 5);
     let hello = hello_of(&c.take_output());
     assert_eq!(hello.groups(), listed);
@@ -728,23 +707,19 @@ fn ml_kem_groups_are_never_a_default_and_never_reach_tls12() {
         .copied()
         .filter(|s| !no13.contains(s))
         .collect();
-    let cfg = ConfigBuilder {
-        ceiling: ProtocolVersion::Tls12,
-        cipher_suites: suites12.clone(),
-        groups: listed,
-        ..named("example.test")
-    }
-    .build()
-    .unwrap();
+    let cfg = named("example.test")
+        .with_ceiling(ProtocolVersion::Tls12)
+        .with_cipher_suites(suites12.clone())
+        .with_groups(listed)
+        .build()
+        .unwrap();
     let mut c = facade_support::client(cfg, 6);
     assert_eq!(hello_of(&c.take_output()).groups(), vec![0x001d]);
-    let r = ConfigBuilder {
-        ceiling: ProtocolVersion::Tls12,
-        cipher_suites: suites12,
-        groups: vec![0x0202, 0x11EC],
-        ..named("example.test")
-    }
-    .build();
+    let r = named("example.test")
+        .with_ceiling(ProtocolVersion::Tls12)
+        .with_cipher_suites(suites12)
+        .with_groups(vec![0x0202, 0x11EC])
+        .build();
     assert!(matches!(r, Err(ConfigError::NoGroup)));
 }
 
@@ -752,21 +727,17 @@ fn ml_kem_groups_are_never_a_default_and_never_reach_tls12() {
 fn the_facade_client_and_server_complete_over_every_ml_kem_group() {
     use tlskit::tls::{Client, Server, ServerTls13};
     for g in ALL {
-        let cfg = ConfigBuilder {
-            groups: vec![g],
-            floor: ProtocolVersion::Tls13,
-            cipher_suites: vec![0x1301],
-            ..named("example.test")
-        }
-        .build()
-        .unwrap();
+        let cfg = named("example.test")
+            .with_groups(vec![g])
+            .with_floor(ProtocolVersion::Tls13)
+            .with_cipher_suites(vec![0x1301])
+            .build()
+            .unwrap();
         let mut c = Client::new(cfg, facade_support::rng(77), FAuth::default()).unwrap();
-        let scfg = ServerConfig13 {
-            cipher_suites: vec![CipherSuite::AES_128_GCM_SHA256],
-            groups: vec![NamedGroup(g)],
-            certificate_chain: fake_chain(),
-            ..ServerConfig13::default()
-        };
+        let scfg = ServerConfig13::default()
+            .with_cipher_suites(vec![CipherSuite::AES_128_GCM_SHA256])
+            .with_groups(vec![NamedGroup(g)])
+            .with_certificate_chain(fake_chain());
         let mut s = Server::new(
             Some(ServerTls13::new(scfg, EcdsaSigner::p256(signing_key()))),
             None,

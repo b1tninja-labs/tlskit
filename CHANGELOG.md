@@ -186,6 +186,66 @@ The DTLS 1.3 server engines and the association table (found by the audit of 202
 
 ### Breaking changes
 
+**Public types are closed to struct literals and exhaustive matches (`ROADMAP.md` D33).** This is meant to be the last
+breaking change of this kind: from here a new setting, report field, event or error reason is an addition. Every public
+configuration type, every structure an engine hands to a caller and every enum that may grow is now
+`#[non_exhaustive]`. Where the entries below say that a struct literal must add a field, it can no longer be written
+at all.
+
+| Was | Is | What a caller does |
+|---|---|---|
+| `Config { a, ..Config::default() }` | does not compile | `Config::default().with_a(a)`, or assign the field of a `let mut` |
+| `Config { a, b, c }`, every field named | does not compile | the constructor (`new`, `default`, `off`, `required`, ...), then setters |
+| an exhaustive `match` on an event, error or other growing enum | does not compile | add a `_` arm |
+| `resume::Session12 { .. }` | `Session12::new(..)`, then assign `ticket` and `max_fragment_length` | `new` checks the two lengths |
+| `sigverify::Policy` in a `const` with `..` | `Policy::new()` and the `const` setters | also `resume::Policy12`, `dtls_frag::Limits`, `dtls_timer::Config`, `dtls13::SealOptions` |
+
+```rust
+// Before
+let builder = ConfigBuilder {
+    server_name: Some("example.test".to_owned()),
+    alpn: vec![b"h2".to_vec()],
+    ..tls::Config::builder()
+};
+// After
+let builder = tls::Config::builder()
+    .with_server_name(Some("example.test".to_owned()))
+    .with_alpn(vec![b"h2".to_vec()]);
+```
+
+A setter is `with_` and the field's name and takes the field's type. The exceptions: `with_legacy_tls_policy` for
+`tls::ConfigBuilder::legacy_tls` (`with_legacy_tls` opts in as before), `with_certificate_mode` for
+`ExternalPskConfig::certificate`, `with_certificate` for the field `with_certificate` of `PskConfig` and `PskOffer`,
+and the `with_` methods that existed already keep their signatures (a value where the field is an `Option`, a slice
+of names). The fields stay public.
+
+* Configuration, with setters: `auth::{ClientAuthConfig, ClientCredential}`, `tls::ConfigBuilder` (and
+  `Cnsa2Builder`, the `Cnsa2Config`s), `tls10::Config`, `tls10_server::{Credential, ServerConfig}`, `tls12::Config`,
+  `tls12_server::{Credential, ServerConfig}`, `tls13::{Config, LegacyOffer, ClientInputs, ExtraSecrets}`,
+  `tls13_server::{ServerConfig, ServerCredential, ServerInputs}`, `tls13_resume::{ResumeConfig, PskConfig}`,
+  `tls13_server_resume::{Resumption13, ExternalPskConfig, EarlyDataPolicy}`, `tls12_server_resume::Resumption12`,
+  `dtls::Config`, `dtls_server::Config`, `dtls13_client::{Config, V12Offer}`, `dtls13_server::Config`,
+  `dtls13_psk::{PskOffer, ServerPsk}`, `dtls_dual::Config`, `dtls_frag::Limits`, `dtls_timer::Config`,
+  `dtls13::SealOptions`, `resume::{Policy12, EarlyDataParams}`, `sigverify::Policy`, `srtp::{Offer, Policy}`,
+  `tls12_msg::ClientHelloParams`.
+* Structures an engine or a platform hands over: what an `Authenticator` and a `CredentialSelector` are given
+  (`ServerAuth`, `ClientAuth`, `RawPublicKeyAuth`, `CertificateStatus`, `CertificateRequestInfo`,
+  `CredentialRequest`, `CredentialInfo`, `ReplayQuery`), `CredentialChoice`, the received records, `TrafficKeys`,
+  `Offered`, `tls10::Session`, `Session12`, `Offer12`, `TicketInfo`, `EarlyDataSecrets`, `SuiteParams`,
+  `srtp::Negotiated`, `tlskit_pki`'s `Names`, `Summary` and `BasicConstraints`, and the result types of
+  `tlskit_trust`. The ones a test of a caller's own code needs to make have a `new`; the others are only read.
+* Enums: every `Event`, `tls::ConfigError`, `tls13::ClientExtension`, `tls13_server::{ServerExtension,
+  UnrecognizedNamePolicy}`, `auth::{ClientAuthMode, CertificateRequestPolicy}`, `tls12_events::HelloRequestPolicy`,
+  `tls13_server_resume::{CertificatePsk, ReplayDefence}`, `resume::PskKind`, `dtls13_handshake::PathOutcome`,
+  `dtls13::ContentType13`, `tls12_msg::{Bulk, KeyExchange, PrfHash}`, `sigverify::PublicKeyMaterial`,
+  `spki::PublicKey`, `tlskit_io::DriveError`, `tlskit_pki`'s `PrivateKey` and `SanEntry`, `tlskit_schannel::{Trust,
+  Versions}` and `tlskit_trust`'s `Reason`, `Origin`, `Os`, `Purpose` and `Usage`.
+* Left exhaustive on purpose: `auth::Verdict` and `dtls_cookie::Verdict` and the other enums that carry a security
+  decision or an instruction the caller must carry out (`tls13::Action`, `tls12::Output`, `dtls_timer::Action`,
+  `ReplayCheck`, `ForgeryStatus`, the `Delivery`s, the early data states, `DatagramEvent`); closed sets such as
+  `ProtocolVersion`; code points; and structures whose members are fixed by a wire format. `tests/api_freeze.rs` lists
+  each with its reason and fails when a public struct or enum is added with neither the attribute nor an entry.
+
 `tlskit`, the key log hook (D40):
 
 * The configurations of the engines (`tls13::Config`, `tls13_server::ServerConfig`, `tls12::Config`,
@@ -605,6 +665,11 @@ No API change and the same octets on the wire (`docs/notes/perf.md`, "The record
 * A TLS 1.2 client drops its copy of the handshake messages, certificates included, once established (the server
   already did; so for DTLS 1.2, which drives these engines).
 
+### Tooling
+
+* The library code of every crate, and the command line's binary, warns on Clippy's `unwrap_used`, `expect_used` and
+  `panic` (CI denies warnings). It held none of them, so no code changed. Tests and examples are not covered.
+
 ### Documentation
 
 * `tlskit::guide`, a public module that holds no item: the usage guide (`docs/usage.md`) as rendered documentation, so
@@ -642,6 +707,19 @@ These are defects of 0.1.0, fixed here.
   dropped once the peer's Finished has verified.
 
 ### Breaking changes
+
+`tlskit`, accepting a peer needs proof of its signature (D34):
+
+| Was (0.2.0) | Is | What a caller does |
+|---|---|---|
+| `Verdict::Accept` | `Verdict::Accept(Proof)` | keep what `sigverify::verify` returns and accept with it; code that verifies elsewhere says so with `Proof::dangerously_assume_signature_verified()` |
+| `sigverify::verify`, `verify_with_policy` return `Result<(), Error>` | return `Result<Proof, Error>` | `.map(drop)` where only success matters |
+| `Verdict: Copy` | `Verdict: Clone` only | clone it |
+| `Authenticator::on_certificate_status`, `on_server_certificate_extensions`, `on_client_certificate_extensions` return `Verdict` | return `Result<(), Alert>` | `Ok(())` for `Accept`, `Err(alert)` for `Reject(alert)`; `Defer` (which was `internal_error`) is gone |
+| `resolve_authentication(Verdict::Accept)` | takes `Accept(proof)` for the deferred signature | keep the proof of the call that deferred |
+| an `Accept` for any signature | the engine refuses (`internal_error`) a proof for other content, or for a key that is not in the leaf (or `SubjectPublicKeyInfo`) | take the key from the peer's certificate; a delegated credential's key is not in it and needs the opt-out |
+
+`tlskit-cli`: `certs::LeafCheck::Verified` is `Verified(Proof)`.
 
 **The primitives are now `cryptokit`'s**, the first-party crate `tlskit` depends on. Every module path of 0.1.0 still
 resolves (`tlskit::aes`, `tlskit::hkdf::expand`, `tlskit::tls::Random` and the rest), but the error type does not:

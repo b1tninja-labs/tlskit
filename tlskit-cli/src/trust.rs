@@ -12,7 +12,7 @@ use std::rc::Rc;
 
 use tlskit::Alert;
 use tlskit::auth::{
-    Authenticator, CertificateStatus, ProtocolVersion, ServerAuth, SignatureScheme, Verdict,
+    Authenticator, CertificateStatus, Proof, ProtocolVersion, ServerAuth, SignatureScheme, Verdict,
 };
 use tlskit::ct;
 use tlskit::rsa::RsaVerifyPolicy;
@@ -280,9 +280,9 @@ fn validate(
 }
 
 impl Authenticator for CliAuth {
-    fn on_certificate_status(&mut self, status: &CertificateStatus<'_>) -> Verdict {
+    fn on_certificate_status(&mut self, status: &CertificateStatus<'_>) -> Result<(), Alert> {
         self.record.borrow_mut().staple(status);
-        Verdict::Accept
+        Ok(())
     }
 
     fn authenticate_server(&mut self, auth: &ServerAuth<'_>) -> Verdict {
@@ -341,13 +341,14 @@ impl Authenticator for CliAuth {
             auth.version,
             self.rsa,
         ) {
-            LeafCheck::Verified => {
+            LeafCheck::Verified(proof) => {
                 rec.signature = Signature::Verified;
-                Verdict::Accept
+                Verdict::Accept(proof)
             }
+            // `--insecure`: nothing is checked, and the proof says so by name.
             LeafCheck::KeyUnavailable(why) if insecure => {
                 rec.signature = Signature::Unchecked(why);
-                Verdict::Accept
+                Verdict::Accept(Proof::dangerously_assume_signature_verified())
             }
             LeafCheck::KeyUnavailable(why) => {
                 rec.signature = Signature::Unchecked(why);
@@ -386,9 +387,9 @@ impl InsecureAcceptAny {
 }
 
 impl Authenticator for InsecureAcceptAny {
-    fn on_certificate_status(&mut self, status: &CertificateStatus<'_>) -> Verdict {
+    fn on_certificate_status(&mut self, status: &CertificateStatus<'_>) -> Result<(), Alert> {
         self.record.borrow_mut().staple(status);
-        Verdict::Accept
+        Ok(())
     }
 
     fn authenticate_server(&mut self, auth: &ServerAuth<'_>) -> Verdict {
@@ -396,7 +397,7 @@ impl Authenticator for InsecureAcceptAny {
         rec.version = Some(auth.version);
         rec.scheme = Some(auth.scheme.0);
         rec.chain = auth.certificates.iter().map(|c| c.to_vec()).collect();
-        Verdict::Accept
+        Verdict::Accept(Proof::dangerously_assume_signature_verified())
     }
 }
 
@@ -428,9 +429,9 @@ impl Observer {
 }
 
 impl Authenticator for Observer {
-    fn on_certificate_status(&mut self, status: &CertificateStatus<'_>) -> Verdict {
+    fn on_certificate_status(&mut self, status: &CertificateStatus<'_>) -> Result<(), Alert> {
         self.record.borrow_mut().staple(status);
-        Verdict::Accept
+        Ok(())
     }
 
     fn authenticate_server(&mut self, auth: &ServerAuth<'_>) -> Verdict {
@@ -449,13 +450,14 @@ impl Authenticator for Observer {
             auth.version,
             self.rsa,
         ) {
-            LeafCheck::Verified => {
+            LeafCheck::Verified(proof) => {
                 rec.signature = Signature::Verified;
-                Verdict::Accept
+                Verdict::Accept(proof)
             }
+            // A report about a key this tool cannot read: let through, and reported as unchecked.
             LeafCheck::KeyUnavailable(why) => {
                 rec.signature = Signature::Unchecked(why);
-                Verdict::Accept
+                Verdict::Accept(Proof::dangerously_assume_signature_verified())
             }
             LeafCheck::Failed(a) => {
                 rec.signature = Signature::Failed(a);

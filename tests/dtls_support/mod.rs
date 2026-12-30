@@ -787,12 +787,10 @@ impl Sim {
 
 pub fn dtls_config(suite: u16, group: u16, pmtu: usize) -> dtls::Config {
     let mut c = dtls::Config::default();
-    c.tls = TlsConfig {
-        cipher_suites: vec![CipherSuite(suite)],
-        groups: vec![NamedGroup(group)],
-        server_name: Some("example.test".into()),
-        ..TlsConfig::default()
-    };
+    c.tls = TlsConfig::default()
+        .with_cipher_suites(vec![CipherSuite(suite)])
+        .with_groups(vec![NamedGroup(group)])
+        .with_server_name(Some("example.test".into()));
     c.pmtu = pmtu;
     c
 }

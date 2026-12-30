@@ -134,10 +134,7 @@ fn the_presets_interoperate_with_mutual_authentication() {
 #[test]
 fn the_preset_client_fails_against_any_weaker_server() {
     let run = |edit: fn(&mut ServerConfig), mldsa: ParameterSet| {
-        let mut cfg = ServerConfig {
-            certificate_chain: chain(1),
-            ..ServerConfig::default()
-        };
+        let mut cfg = ServerConfig::default().with_certificate_chain(chain(1));
         cfg.groups = vec![tlskit::tls13::NamedGroup(0x0202)];
         edit(&mut cfg);
         let mut client = preset_client();
@@ -206,12 +203,10 @@ fn the_preset_client_answers_a_certificate_request_with_ml_dsa_87_or_not_at_all(
         client.set_client_credentials(credentials);
         let mut request = ClientAuthConfig::optional();
         request.signature_algorithms = schemes.to_vec();
-        let cfg = ServerConfig {
-            certificate_chain: chain(1),
-            groups: vec![tlskit::tls13::NamedGroup(0x0202)],
-            client_auth: Some(request),
-            ..ServerConfig::default()
-        };
+        let cfg = ServerConfig::default()
+            .with_certificate_chain(chain(1))
+            .with_groups(vec![tlskit::tls13::NamedGroup(0x0202)])
+            .with_client_auth(Some(request));
         let mut server = ServerTls13::new(cfg, signer(SET, SERVER_SEED))
             .into_server(&mut *rng(2))
             .unwrap()
@@ -292,21 +287,15 @@ fn the_preset_server_accepts_only_the_profile() {
 fn the_preset_server_aborts_a_client_hello_with_early_data() {
     let psk = ExternalPsk::new(b"id", &[9; 48], KdfHash::Sha384)
         .unwrap()
-        .with_early_data(EarlyDataParams {
-            max_early_data_size: 100,
-            suite: 0x1302,
-            alpn: None,
-        })
+        .with_early_data(EarlyDataParams::new(100, 0x1302))
         .unwrap();
     // `new_with_psks` takes classical secrets only, so the hello lists ML-KEM-1024 and shares x25519; the server
     // refuses the extension before it looks at the group.
-    let cfg = tlskit::tls13::Config {
-        cipher_suites: vec![tlskit::tls13::CipherSuite(0x1302)],
-        supported_groups: vec![0x001d, 0x0202],
-        key_share_groups: vec![tlskit::tls13::NamedGroup(0x001d)],
-        signature_algorithms: vec![0x0906],
-        ..tlskit::tls13::Config::default()
-    };
+    let cfg = tlskit::tls13::Config::default()
+        .with_cipher_suites(vec![tlskit::tls13::CipherSuite(0x1302)])
+        .with_supported_groups(vec![0x001d, 0x0202])
+        .with_key_share_groups(vec![tlskit::tls13::NamedGroup(0x001d)])
+        .with_signature_algorithms(vec![0x0906]);
     let mut inputs = tlskit::tls13::ClientInputs::from_random(&mut *rng(5), &[], false).unwrap();
     inputs.x25519_secret = Some([4; 32]);
     let mut client = tlskit::tls13::Client::new_with_psks(
@@ -314,11 +303,9 @@ fn the_preset_server_aborts_a_client_hello_with_early_data() {
         inputs,
         Accept,
         tlskit::tls13::ResumeConfig::off(),
-        tlskit::tls13::PskConfig {
-            external: vec![psk],
-            early_data: true,
-            ..tlskit::tls13::PskConfig::default()
-        },
+        tlskit::tls13::PskConfig::default()
+            .with_external(vec![psk])
+            .with_early_data(true),
     )
     .unwrap();
     let hello = client.take_output();
@@ -473,12 +460,10 @@ fn preset_engine(key: u8) -> tlskit::tls13_server::Server<MlDsaSigner> {
 }
 
 fn plain_engine(key: u8) -> tlskit::tls13_server::Server<MlDsaSigner> {
-    let cfg = ServerConfig {
-        certificate_chain: chain(1),
-        cipher_suites: vec![tlskit::tls13::CipherSuite(0x1302)],
-        groups: vec![tlskit::tls13::NamedGroup(0x0202)],
-        ..ServerConfig::default()
-    };
+    let cfg = ServerConfig::default()
+        .with_certificate_chain(chain(1))
+        .with_cipher_suites(vec![tlskit::tls13::CipherSuite(0x1302)])
+        .with_groups(vec![tlskit::tls13::NamedGroup(0x0202)]);
     ServerTls13::new(cfg, signer(SET, SERVER_SEED))
         .into_server(&mut *rng(2))
         .unwrap()
@@ -677,26 +662,23 @@ fn the_dtls13_presets_fail_closed() {
     let external = |edit: fn(&mut ExternalPskConfig)| {
         let mut x = ExternalPskConfig::new(Box::new(psk_store(&[9; 48])));
         edit(&mut x);
-        ServerPsk {
-            external: Some(x),
-            ..ServerPsk::default()
-        }
+        ServerPsk::default().with_external(Some(x))
     };
     refused(dtls_server().with_psks(external(|_| {})));
     refused(dtls_server().with_psks(external(|x| x.psk_only = true)));
     let mut ke = tickets(1);
     ke.allow_psk_ke = true;
-    refused(dtls_server().with_psks(ServerPsk {
-        resumption: Some(ke),
-        ..ServerPsk::default()
-    }));
-    refused(dtls_server().with_psks(ServerPsk {
-        early_data: Some(EarlyDataPolicy::new(
-            100,
-            ReplayDefence::ClientHelloRecording(Box::new(Replays(ReplayState::new(1000, 8, 0)))),
-        )),
-        ..ServerPsk::default()
-    }));
+    refused(dtls_server().with_psks(ServerPsk::default().with_resumption(Some(ke))));
+    refused(
+        dtls_server().with_psks(
+            ServerPsk::default().with_early_data(Some(EarlyDataPolicy::new(
+                100,
+                ReplayDefence::ClientHelloRecording(Box::new(Replays(ReplayState::new(
+                    1000, 8, 0,
+                )))),
+            ))),
+        ),
+    );
     let mut optional = tlskit::cnsa2::client_auth_request();
     optional.mode = ClientAuthMode::Optional;
     refused(dtls_server().with_client_auth(optional, Box::new(Accept)));
@@ -745,23 +727,15 @@ fn the_dtls13_preset_server_aborts_a_client_hello_with_early_data() {
     let client = || {
         let psk = ExternalPsk::new(b"id", &[9; 48], KdfHash::Sha384)
             .unwrap()
-            .with_early_data(EarlyDataParams {
-                max_early_data_size: 100,
-                suite: 0x1302,
-                alpn: None,
-            })
+            .with_early_data(EarlyDataParams::new(100, 0x1302))
             .unwrap();
-        let cc = DtlsClientConfig {
-            cipher_suites: vec![tlskit::tls13::CipherSuite(0x1302)],
-            groups: vec![tlskit::tls13::NamedGroup(0x0202)],
-            signature_algorithms: vec![0x0906],
-            ..DtlsClientConfig::default()
-        };
-        let offer = PskOffer {
-            external: vec![psk],
-            early_data: true,
-            ..PskOffer::default()
-        };
+        let cc = DtlsClientConfig::default()
+            .with_cipher_suites(vec![tlskit::tls13::CipherSuite(0x1302)])
+            .with_groups(vec![tlskit::tls13::NamedGroup(0x0202)])
+            .with_signature_algorithms(vec![0x0906]);
+        let offer = PskOffer::default()
+            .with_external(vec![psk])
+            .with_early_data(true);
         DtlsClient::new_with_psks(cc, rng(3), Accept, 0, offer).unwrap()
     };
     let mut early = client();
@@ -870,20 +844,20 @@ fn an_external_psk_beside_certificates_rfc_9973() {
     );
 
     // DTLS 1.3.
-    let offer = |secret: &[u8]| PskOffer {
-        external: vec![ExternalPsk::new(b"gateway-7", secret, KdfHash::Sha384).unwrap()],
-        with_certificate: true,
-        ..PskOffer::default()
+    let offer = |secret: &[u8]| {
+        PskOffer::default()
+            .with_external(vec![
+                ExternalPsk::new(b"gateway-7", secret, KdfHash::Sha384).unwrap(),
+            ])
+            .with_certificate(true)
     };
     let start = |offer| {
         let mut c = DtlsClientConfig::cnsa2();
         c.server_name = Some("example.test".to_owned());
         DtlsClient::new_cnsa2_with_psks(c, rng(31), Check::new(SET, SERVER_SEED).0, 0, offer)
     };
-    let server_psk = |secret: &[u8]| ServerPsk {
-        external: Some(beside_certificates(secret)),
-        ..ServerPsk::default()
-    };
+    let server_psk =
+        |secret: &[u8]| ServerPsk::default().with_external(Some(beside_certificates(secret)));
     let mut client = start(offer(&[9; 32])).unwrap();
     client.set_client_credentials(vec![credential(SET, CLIENT_SEED)]);
     let (judge, seen) = Check::new(SET, CLIENT_SEED);
@@ -915,12 +889,10 @@ fn an_external_psk_beside_certificates_rfc_9973() {
         Some(Error::Alert(Alert::HandshakeFailure))
     );
     // The preset server's own floor, against a client outside the preset.
-    let cc = DtlsClientConfig {
-        cipher_suites: vec![tlskit::tls13::CipherSuite(0x1302)],
-        groups: vec![tlskit::tls13::NamedGroup(0x0202)],
-        signature_algorithms: vec![0x0906],
-        ..DtlsClientConfig::default()
-    };
+    let cc = DtlsClientConfig::default()
+        .with_cipher_suites(vec![tlskit::tls13::CipherSuite(0x1302)])
+        .with_groups(vec![tlskit::tls13::NamedGroup(0x0202)])
+        .with_signature_algorithms(vec![0x0906]);
     let mut client = DtlsClient::new_with_psks(cc, rng(3), Accept, 0, offer(&[9; 31])).unwrap();
     let mut server = dtls_server().with_psks(server_psk(&[9; 31]));
     assert_eq!(
@@ -942,18 +914,13 @@ fn dtls_resuming(offer: PskOffer) -> DtlsClient<Check> {
 }
 
 fn offering(ticket: Option<tlskit::resume::Ticket13>) -> PskOffer {
-    PskOffer {
-        ticket,
-        request_tickets: true,
-        ..PskOffer::default()
-    }
+    PskOffer::default()
+        .with_ticket(ticket)
+        .with_request_tickets(true)
 }
 
 fn dtls_ticket_server(key: u8) -> DtlsServer<MlDsaSigner> {
-    dtls_server().with_psks(ServerPsk {
-        resumption: Some(tickets(key)),
-        ..ServerPsk::default()
-    })
+    dtls_server().with_psks(ServerPsk::default().with_resumption(Some(tickets(key))))
 }
 
 /// A server outside the preset with the profile's lists and tickets.
@@ -963,22 +930,17 @@ fn dtls_plain_ticket_server(key: u8) -> DtlsServer<MlDsaSigner> {
     sc.groups = vec![tlskit::tls13::NamedGroup(0x0202)];
     DtlsServer::new(sc, rng(32), signer(SET, SERVER_SEED))
         .unwrap()
-        .with_psks(ServerPsk {
-            resumption: Some(tickets(key)),
-            ..ServerPsk::default()
-        })
+        .with_psks(ServerPsk::default().with_resumption(Some(tickets(key))))
 }
 
 /// A client outside the preset with the profile's lists.
 fn dtls_lists_client(offer: PskOffer) -> DtlsClient<Accept> {
     let now = if offer.ticket.is_some() { LATER } else { NOW };
-    let cc = DtlsClientConfig {
-        cipher_suites: vec![tlskit::tls13::CipherSuite(0x1302)],
-        groups: vec![tlskit::tls13::NamedGroup(0x0202)],
-        signature_algorithms: vec![0x0906],
-        server_name: Some("example.test".to_owned()),
-        ..DtlsClientConfig::default()
-    };
+    let cc = DtlsClientConfig::default()
+        .with_cipher_suites(vec![tlskit::tls13::CipherSuite(0x1302)])
+        .with_groups(vec![tlskit::tls13::NamedGroup(0x0202)])
+        .with_signature_algorithms(vec![0x0906])
+        .with_server_name(Some("example.test".to_owned()));
     DtlsClient::new_with_psks(cc, rng(3), Accept, now, offer).unwrap()
 }
 
@@ -1129,14 +1091,8 @@ fn a_dtls13_preset_session_resumes() {
 
     // What the client refuses to offer.
     for offer in [
-        PskOffer {
-            early_data: true,
-            ..PskOffer::default()
-        },
-        PskOffer {
-            allow_psk_ke: true,
-            ..PskOffer::default()
-        },
+        PskOffer::default().with_early_data(true),
+        PskOffer::default().with_allow_psk_ke(true),
     ] {
         let mut c = DtlsClientConfig::cnsa2();
         c.server_name = Some("example.test".to_owned());
@@ -1177,12 +1133,10 @@ fn a_configuration_that_lists_the_profile_first_prefers_it_and_still_reaches_oth
 
     // With a peer that has none of it the connection still comes up, on what that peer can do.
     let mut client = Client::new(preferring(), rng(1), Accept).unwrap();
-    let classical = ServerConfig {
-        certificate_chain: chain(1),
-        cipher_suites: vec![tlskit::tls13::CipherSuite(0x1301)],
-        groups: vec![tlskit::tls13::NamedGroup(0x001d)],
-        ..ServerConfig::default()
-    };
+    let classical = ServerConfig::default()
+        .with_certificate_chain(chain(1))
+        .with_cipher_suites(vec![tlskit::tls13::CipherSuite(0x1301)])
+        .with_groups(vec![tlskit::tls13::NamedGroup(0x001d)]);
     let mut server = ServerTls13::new(classical, ecdsa())
         .into_server(&mut *rng(2))
         .unwrap();

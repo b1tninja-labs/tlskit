@@ -210,6 +210,7 @@ pub fn transcript_form(msg_type: u8, message_seq: u16, body: &[u8]) -> Result<Ve
 
 /// Memory bounds of a [`Reassembler`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Limits {
     /// Largest message length a fragment may declare.
     pub max_message_len: usize,
@@ -219,13 +220,28 @@ pub struct Limits {
     pub max_future_messages: usize,
 }
 
-impl Default for Limits {
-    fn default() -> Self {
+impl Limits {
+    /// The default settings, usable in a constant.
+    #[must_use]
+    pub const fn new() -> Self {
         Self {
             max_message_len: 1 << 17,
             max_buffered_bytes: 1 << 18,
             max_future_messages: 8,
         }
+    }
+
+    crate::setters! {
+        const;
+        with_max_message_len => max_message_len: usize,
+        with_max_buffered_bytes => max_buffered_bytes: usize,
+        with_max_future_messages => max_future_messages: usize,
+    }
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

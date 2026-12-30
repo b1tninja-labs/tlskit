@@ -19,15 +19,12 @@ use tlskit_io::tcp::TcpDriver;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let timeout = Duration::from_secs(10);
-    let (signer, trust) = common::server_key();
+    let (signer, certificate, trust) = common::server_key();
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let address = listener.local_addr()?;
 
     let server = std::thread::spawn(move || -> Result<(), tlskit_io::DriveError> {
-        let config = ServerConfig {
-            certificate_chain: vec![common::CERTIFICATE.to_vec()],
-            ..ServerConfig::default()
-        };
+        let config = ServerConfig::default().with_certificate_chain(vec![certificate]);
         let engine = tls::Server::new(
             Some(tls::ServerTls13::new(config, signer)),
             None,

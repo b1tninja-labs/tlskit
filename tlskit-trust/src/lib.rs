@@ -35,6 +35,12 @@
 //! # }
 //! ```
 
+// Library code returns an error where it could panic (ROADMAP.md D40). Unit tests, tests and examples may panic.
+#![cfg_attr(
+    not(test),
+    warn(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
+
 pub mod files;
 pub mod select;
 
@@ -67,6 +73,7 @@ pub enum Store {
 
 /// What the anchors are wanted for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Purpose {
     /// Authenticating a server.
     ServerAuth,
@@ -76,6 +83,7 @@ pub enum Purpose {
 
 /// The anchors and how they were arrived at.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct SystemAnchors {
     /// The anchors.
     pub anchors: TrustAnchors,

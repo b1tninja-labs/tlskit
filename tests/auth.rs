@@ -24,7 +24,7 @@ impl Authenticator for Recorder {
             a.signature.to_vec(),
             a.server_name.map(str::to_owned),
         ));
-        self.answer
+        self.answer.clone()
     }
 }
 
@@ -32,19 +32,25 @@ impl Authenticator for Recorder {
 fn authenticator_receives_chain_and_signed_data() {
     let mut rec = Recorder {
         seen: Vec::new(),
-        answer: Verdict::Accept,
+        answer: Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified()),
     };
     let (leaf, ca) = ([0x30u8, 0x01, 0xaa], [0x30u8, 0x01, 0xbb]);
-    let auth = ServerAuth {
-        version: ProtocolVersion::Tls13,
-        server_name: Some("example.test"),
-        certificates: vec![&leaf[..], &ca[..]],
-        scheme: SignatureScheme::ECDSA_SECP256R1_SHA256,
-        signed_content: b"content",
-        signature: b"sig",
+    let auth = {
+        let mut value = ServerAuth::new(
+            ProtocolVersion::Tls13,
+            vec![&leaf[..], &ca[..]],
+            SignatureScheme::ECDSA_SECP256R1_SHA256,
+            b"content",
+            b"sig",
+        );
+        value.server_name = Some("example.test");
+        value
     };
     let dynamic: &mut dyn Authenticator = &mut rec;
-    assert_eq!(dynamic.authenticate_server(&auth), Verdict::Accept);
+    assert_eq!(
+        dynamic.authenticate_server(&auth),
+        Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified())
+    );
     assert_eq!(rec.seen.len(), 1);
     let (chain, scheme, content, sig, name) = &rec.seen[0];
     assert_eq!(chain, &[leaf.to_vec(), ca.to_vec()]);
@@ -96,17 +102,11 @@ fn rejection_aborts_with_the_right_alert() {
         // ---- TLS 1.3: the rejection comes with the server's CertificateVerify; the alert is protected under the
         // handshake keys, so the server decrypting it and reporting the same alert shows it was on the wire.
         let mut c = Client13::new(
-            Config13 {
-                server_name: Some("example.test".into()),
-                ..Config13::default()
-            },
-            ClientInputs {
-                random: [0x31; 32],
-                legacy_session_id: Vec::new(),
-                x25519_secret: Some([0x32; 32]),
-                p256_secret: Some([0x33; 32]),
-                p384_secret: Some([0x34; 48]),
-            },
+            Config13::default().with_server_name(Some("example.test".into())),
+            ClientInputs::new([0x31; 32], Vec::new())
+                .with_x25519_secret(Some([0x32; 32]))
+                .with_p256_secret(Some([0x33; 32]))
+                .with_p384_secret(Some([0x34; 48])),
             TestAuth {
                 reject: Some(alert),
                 ..TestAuth::default()
@@ -114,16 +114,12 @@ fn rejection_aborts_with_the_right_alert() {
         )
         .unwrap();
         let mut s = Server13::new(
-            ServerConfig13 {
-                certificate_chain: vec![vec![0x30, 0x03, 0x02, 0x01, 0x05]],
-                ..ServerConfig13::default()
-            },
-            ServerInputs {
-                random: [0x5a; 32],
-                x25519_secret: Some([0x21; 32]),
-                p256_secret: Some([0x22; 32]),
-                p384_secret: Some([0x23; 48]),
-            },
+            ServerConfig13::default()
+                .with_certificate_chain(vec![vec![0x30, 0x03, 0x02, 0x01, 0x05]]),
+            ServerInputs::new([0x5a; 32])
+                .with_x25519_secret(Some([0x21; 32]))
+                .with_p256_secret(Some([0x22; 32]))
+                .with_p384_secret(Some([0x23; 48])),
             JunkSigner13,
         )
         .unwrap();
@@ -181,10 +177,7 @@ fn rejection_aborts_with_the_right_alert() {
 
         // ---- TLS 1.2: the rejection happens at the ServerKeyExchange; the alert is a plaintext record.
         let mut c = Client12::new(
-            Config12 {
-                server_name: Some("example.test".into()),
-                ..Config12::default()
-            },
+            Config12::default().with_server_name(Some("example.test".into())),
             random12(3),
             TestAuth {
                 reject: Some(alert),
@@ -270,10 +263,7 @@ fn tls12_rejection_aborts_with_the_right_alert() {
                 reject: Some(alert),
                 ..TestAuth::default()
             };
-            let cfg = Config {
-                server_name: Some("example.test".into()),
-                ..Config::default()
-            };
+            let cfg = Config::default().with_server_name(Some("example.test".into()));
             let (mut engine, ch) = Handshake::new(cfg, random(1)).unwrap();
             let flight = server.hello_flight(&ch);
             // The rejection happens when the ServerKeyExchange is judged: nothing of the client's flight exists.

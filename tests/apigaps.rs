@@ -28,7 +28,7 @@ use tlskit::dtls13_server::{Config as Dtls13Config, Server as Dtls13Server};
 use tlskit::rsa::RsaPrivateKey;
 use tlskit::signer::{EcdsaSigner, RsaPkcs1Signer, RsaPssSigner};
 use tlskit::sigverify::{self, PublicKeyMaterial};
-use tlskit::tls::{Client as Facade, ConfigBuilder, Event as FEvent, Random, RandomError};
+use tlskit::tls::{Client as Facade, Event as FEvent, Random, RandomError};
 use tlskit::tls12::{Client as Client12, Config as Config12, Event as Event12};
 use tlskit::tls12_msg::{CipherSuite as Suite12, NamedGroup as Group12};
 use tlskit::tls12_server::{Credential, Server as Server12, ServerConfig as ServerConfig12};
@@ -118,8 +118,8 @@ impl Authenticator for SigAuth {
         };
         let version = self.claim.unwrap_or(a.version);
         match sigverify::verify(a.scheme, &material, a.signed_content, a.signature, version) {
-            Ok(()) if self.defer => Verdict::Defer,
-            Ok(()) => Verdict::Accept,
+            Ok(_) if self.defer => Verdict::Defer,
+            Ok(_) => Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified()),
             Err(Error::Alert(alert)) => Verdict::Reject(alert),
             Err(_) => Verdict::Reject(Alert::InternalError),
         }
@@ -204,19 +204,13 @@ impl End for Facade<SigAuth> {
 // ------------------------------------------------------------------------------------------------ the peers
 
 fn client13(auth: SigAuth, seed: u64) -> Client13<SigAuth> {
-    let cfg = Config13 {
-        server_name: Some(NAME.into()),
-        ..Config13::default()
-    };
+    let cfg = Config13::default().with_server_name(Some(NAME.into()));
     let inputs = ClientInputs::from_random(&mut *rng(seed), &cfg.key_share_groups, false).unwrap();
     Client13::new(cfg, inputs, auth).unwrap()
 }
 
 fn server13<S: tlskit::tls13_server::Signer>(signer: S, seed: u64) -> Server13<S> {
-    let cfg = ServerConfig13 {
-        certificate_chain: fake_chain(),
-        ..ServerConfig13::default()
-    };
+    let cfg = ServerConfig13::default().with_certificate_chain(fake_chain());
     let inputs = ServerInputs::from_random(&mut *rng(seed), &cfg.groups).unwrap();
     Server13::new(cfg, inputs, signer).unwrap()
 }
@@ -229,13 +223,11 @@ const ECDHE_RSA_GCM128: u16 = 0xc02f;
 const ECDHE_ECDSA_GCM128: u16 = 0xc02b;
 
 fn client12_cfg(suite: u16, schemes: &[SignatureScheme]) -> Config12 {
-    Config12 {
-        server_name: Some(NAME.into()),
-        cipher_suites: vec![Suite12(suite)],
-        groups: vec![Group12(0x0017)],
-        signature_schemes: schemes.to_vec(),
-        ..Config12::default()
-    }
+    Config12::default()
+        .with_server_name(Some(NAME.into()))
+        .with_cipher_suites(vec![Suite12(suite)])
+        .with_groups(vec![Group12(0x0017)])
+        .with_signature_schemes(schemes.to_vec())
 }
 
 fn client12(
@@ -271,10 +263,7 @@ fn server12(
 }
 
 fn facade(auth: SigAuth, floor_12_only: bool, seed: u64) -> Facade<SigAuth> {
-    let mut b = ConfigBuilder {
-        server_name: Some(NAME.into()),
-        ..tlskit::tls::Config::builder()
-    };
+    let mut b = tlskit::tls::Config::builder().with_server_name(Some(NAME.into()));
     if floor_12_only {
         b.ceiling = ProtocolVersion::Tls12;
         b.cipher_suites.retain(|s| !(0x1301..=0x1305).contains(s));
@@ -409,7 +398,10 @@ fn facade_peer_certificates() {
     }
     assert!(needed && !c.is_established());
     assert_eq!(c.peer_certificates(), fake_chain().as_slice());
-    c.resolve_authentication(Verdict::Accept).unwrap();
+    c.resolve_authentication(Verdict::Accept(
+        tlskit::auth::Proof::dangerously_assume_signature_verified(),
+    ))
+    .unwrap();
     run(&mut c, &mut s).unwrap();
     assert!(c.is_established());
     assert_eq!(c.peer_certificates(), fake_chain().as_slice());
@@ -427,7 +419,10 @@ fn facade_peer_certificates() {
     run(&mut c, &mut s).unwrap();
     assert_eq!(c.version(), Some(ProtocolVersion::Tls12));
     assert_eq!(c.peer_certificates(), tls12_chain().as_slice());
-    c.resolve_authentication(Verdict::Accept).unwrap();
+    c.resolve_authentication(Verdict::Accept(
+        tlskit::auth::Proof::dangerously_assume_signature_verified(),
+    ))
+    .unwrap();
     run(&mut c, &mut s).unwrap();
     assert!(c.is_established());
     assert_eq!(c.peer_certificates(), tls12_chain().as_slice());
@@ -1525,14 +1520,12 @@ fn the_pss_pss_signer_signs_only_pss_pss_schemes_and_the_rsae_signer_only_rsae()
 
 #[test]
 fn a_tls13_handshake_with_a_pss_pss_signer_reports_the_pss_pss_scheme() {
-    let cfg = Config13 {
-        server_name: Some(NAME.into()),
-        signature_algorithms: vec![
+    let cfg = Config13::default()
+        .with_server_name(Some(NAME.into()))
+        .with_signature_algorithms(vec![
             sigverify::RSA_PSS_PSS_SHA256.0,
             SignatureScheme::ECDSA_SECP256R1_SHA256.0,
-        ],
-        ..Config13::default()
-    };
+        ]);
     let inputs = ClientInputs::from_random(&mut *rng(125), &cfg.key_share_groups, false).unwrap();
     let mut c = Client13::new(cfg, inputs, SigAuth::new(rsa_pk())).unwrap();
     let mut s = server13(RsaPssSigner::new_pss_pss(rsa_private(), rng(126)), 127);
@@ -1584,10 +1577,7 @@ fn a_server_refuses_an_rsa_key_below_2048_bits() {
     let pss = |key| RsaPssSigner::new(key, rng(5));
     let refused = Error::Invalid("server RSA key below 2048 bits");
     let build13 = |signer: RsaPssSigner| {
-        let cfg = ServerConfig13 {
-            certificate_chain: fake_chain(),
-            ..ServerConfig13::default()
-        };
+        let cfg = ServerConfig13::default().with_certificate_chain(fake_chain());
         let inputs = ServerInputs::from_random(&mut *rng(1), &cfg.groups).unwrap();
         Server13::new(cfg, inputs, signer).map(|_| ())
     };

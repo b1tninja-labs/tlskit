@@ -49,11 +49,9 @@ fn every_parameter_set_signs_both_certificate_verifies() {
         let (check, server_seen) = Check::new(set, SERVER_SEED);
         let mut client = Client::new(config(&[scheme]), rng(1), check).unwrap();
         client.set_client_credentials(vec![credential(set, CLIENT_SEED)]);
-        let cfg = ServerConfig {
-            certificate_chain: chain(1),
-            client_auth: Some(request(&[scheme])),
-            ..ServerConfig::default()
-        };
+        let cfg = ServerConfig::default()
+            .with_certificate_chain(chain(1))
+            .with_client_auth(Some(request(&[scheme])));
         let (judge, client_seen) = Check::new(set, CLIENT_SEED);
         let mut server = ServerTls13::new(cfg, signer(set, SERVER_SEED))
             .into_server(&mut *rng(2))
@@ -104,10 +102,7 @@ fn a_signature_under_another_key_is_refused() {
     let (set, scheme, _) = SETS[2];
     let (check, _) = Check::new(set, 99);
     let mut client = Client::new(config(&[scheme]), rng(1), check).unwrap();
-    let cfg = ServerConfig {
-        certificate_chain: chain(1),
-        ..ServerConfig::default()
-    };
+    let cfg = ServerConfig::default().with_certificate_chain(chain(1));
     let mut server = Server::new(
         Some(ServerTls13::new(cfg, signer(set, SERVER_SEED))),
         None,
@@ -125,10 +120,7 @@ fn a_signature_under_another_key_is_refused() {
 fn the_schemes_are_used_only_when_both_sides_list_them() {
     let serve = |schemes: &[u16]| {
         let mut client = Client::new(config(schemes), rng(1), Accept).unwrap();
-        let cfg = ServerConfig {
-            certificate_chain: chain(1),
-            ..ServerConfig::default()
-        };
+        let cfg = ServerConfig::default().with_certificate_chain(chain(1));
         let mut server = Server::new(
             Some(ServerTls13::new(
                 cfg,
@@ -152,11 +144,9 @@ fn the_schemes_are_used_only_when_both_sides_list_them() {
     // The request lists ECDSA only: the ML-DSA credential is not used and an empty Certificate is refused.
     let mut client = Client::new(config(&[0x0403]), rng(3), Accept).unwrap();
     client.set_client_credentials(vec![credential(ParameterSet::MlDsa87, CLIENT_SEED)]);
-    let cfg = ServerConfig {
-        certificate_chain: chain(1),
-        client_auth: Some(request(&[0x0403])),
-        ..ServerConfig::default()
-    };
+    let cfg = ServerConfig::default()
+        .with_certificate_chain(chain(1))
+        .with_client_auth(Some(request(&[0x0403])));
     let mut server = ServerTls13::new(cfg, ecdsa())
         .into_server(&mut *rng(4))
         .unwrap()
@@ -341,12 +331,10 @@ fn dtls_pair(
 ) -> (DtlsClient<Check>, DtlsServer<MlDsaSigner>, Log, Log) {
     let (set, scheme, _) = SETS[2];
     let (check, server_seen) = Check::new(set, SERVER_SEED);
-    let cc = DtlsClientConfig {
-        server_name: Some("example.test".to_owned()),
-        signature_algorithms: vec![scheme],
-        pmtu,
-        ..DtlsClientConfig::default()
-    };
+    let cc = DtlsClientConfig::default()
+        .with_server_name(Some("example.test".to_owned()))
+        .with_signature_algorithms(vec![scheme])
+        .with_pmtu(pmtu);
     let mut client = DtlsClient::new(cc, rng(31), check, 0).unwrap();
     client.set_client_credentials(vec![credential(set, CLIENT_SEED)]);
     let mut sc = DtlsServerConfig::new(chain(1), b"192.0.2.1:4433".to_vec(), [7; 32]);
@@ -449,10 +437,7 @@ impl Signer for Turncoat {
 /// 4.3.3), listed or not: here `rsa_pkcs1_sha256`.
 #[test]
 fn a_dtls13_client_refuses_a_certificate_only_scheme_in_certificate_verify() {
-    let cc = DtlsClientConfig {
-        signature_algorithms: vec![0x0403, 0x0401],
-        ..DtlsClientConfig::default()
-    };
+    let cc = DtlsClientConfig::default().with_signature_algorithms(vec![0x0403, 0x0401]);
     let mut client = DtlsClient::new(cc, rng(41), Accept, 0).unwrap();
     let sc = DtlsServerConfig::new(chain(1), b"192.0.2.1:4433".to_vec(), [7; 32]);
     let mut server = DtlsServer::new(sc, rng(42), Turncoat(ecdsa(), false)).unwrap();

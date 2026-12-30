@@ -64,7 +64,7 @@ use alloc::vec::Vec;
 
 use crate::auth::{
     Authenticator, ClientAuth, ClientAuthConfig, ClientAuthMode, ProtocolVersion, SignatureScheme,
-    Verdict, tls13_only_scheme,
+    Verdict, settle, tls13_only_scheme,
 };
 use crate::dtls_frag;
 use crate::error::{Alert, Error, Result};
@@ -165,6 +165,7 @@ impl<T: Signer + ?Sized> crate::auth::ClientSigner for T {
 }
 
 /// A certificate chain with the keys that go with it.
+#[non_exhaustive]
 pub struct Credential {
     /// The chain as sent, leaf first, one opaque DER string per entry. Never parsed here.
     pub chain: Vec<Vec<u8>>,
@@ -184,6 +185,29 @@ pub struct Credential {
     /// says (`*.` for one label). Empty: a catch-all credential. The client's `server_name` picks among the
     /// credentials before the suite and scheme do ([`crate::tls13_server::NameSelector`]).
     pub server_names: Vec<String>,
+}
+
+impl Credential {
+    /// A chain with no key yet: give it a `signer` (see [`Credential::ecdhe`]), an RSA decryption key, or both.
+    #[must_use]
+    pub fn new(chain: Vec<Vec<u8>>) -> Self {
+        Self {
+            chain,
+            signer: None,
+            rsa_decryption_key: None,
+            ocsp_response: None,
+            sct_list: None,
+            server_names: Vec::new(),
+        }
+    }
+}
+
+impl Credential {
+    crate::setters! {
+        with_chain => chain: Vec<Vec<u8>>,
+        with_signer => signer: Option<Box<dyn Signer + Send>>,
+        with_sct_list => sct_list: Option<Vec<u8>>,
+    }
 }
 
 impl Credential {
@@ -243,6 +267,7 @@ impl core::fmt::Debug for Credential {
 /// What the server offers and requires.
 #[derive(Debug)]
 #[allow(clippy::struct_excessive_bools)] // independent switches, each read separately
+#[non_exhaustive]
 pub struct ServerConfig {
     /// The credentials; the first one that fits the selected suite is used, among those the client's `server_name`
     /// leaves in play ([`Credential::server_names`]).
@@ -285,6 +310,23 @@ pub struct ServerConfig {
     /// answer; its own limit then bounds what this server sends, and its `max_fragment_length` is ignored. A longer
     /// record is `record_overflow` (a DTLS server discards it). `None` (the default): the extension is ignored.
     pub record_size_limit: Option<u16>,
+}
+
+impl ServerConfig {
+    crate::setters! {
+        with_credentials => credentials: Vec<Credential>,
+        with_cipher_suites => cipher_suites: Vec<CipherSuite>,
+        with_groups => groups: Vec<NamedGroup>,
+        with_allow_rsa_key_transport => allow_rsa_key_transport: bool,
+        with_require_extended_master_secret => require_extended_master_secret: bool,
+        with_tls13_capable => tls13_capable: bool,
+        with_require_server_name => require_server_name: bool,
+        with_alpn => alpn: Vec<Vec<u8>>,
+        with_unrecognized_name => unrecognized_name: UnrecognizedNamePolicy,
+        with_client_auth => client_auth: Option<ClientAuthConfig>,
+        with_key_log => key_log: Option<KeyLog>,
+        with_record_size_limit => record_size_limit: Option<u16>,
+    }
 }
 
 impl ServerConfig {
@@ -1020,8 +1062,18 @@ impl ServerHandshake {
             signed_content: content,
             signature,
         });
-        match verdict {
-            Verdict::Accept => {}
+        let digest = crate::sigverify::handshake_digest(
+            ProtocolVersion::Tls12,
+            SignatureScheme(scheme),
+            content,
+            signature,
+        );
+        match settle(
+            verdict,
+            &digest,
+            self.client_chain.first().map(Vec::as_slice),
+        ) {
+            Verdict::Accept(_) => {}
             Verdict::Reject(alert) => {
                 return fail(alert, "the Authenticator rejected the client");
             }

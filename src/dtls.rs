@@ -95,6 +95,7 @@ const HOLD_LIMIT: usize = 16;
 
 /// What the client offers and how it behaves on the datagram path.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Config {
     /// Suites, groups, signature schemes, server name and policy, as for TLS 1.2. `tls13_capable` must be false.
     pub tls: tls12::Config,
@@ -131,6 +132,19 @@ pub struct Config {
     /// keys. SRTP packets are the caller's and never enter this engine. Ignored by
     /// [`Client::continue_after_client_hello`], which reads what the hello carried.
     pub use_srtp: Option<srtp::Offer>,
+}
+
+impl Config {
+    crate::setters! {
+        with_tls => tls: tls12::Config,
+        with_pmtu => pmtu: usize,
+        with_min_pmtu => min_pmtu: usize,
+        with_timer => timer: dtls_timer::Config,
+        with_max_hello_verify_requests => max_hello_verify_requests: u8,
+        with_reassembly => reassembly: Limits,
+        with_connection_id => connection_id: Option<Vec<u8>>,
+        with_use_srtp => use_srtp: Option<srtp::Offer>,
+    }
 }
 
 impl Default for Config {
@@ -179,6 +193,7 @@ fn validate_timer(t: &dtls_timer::Config) -> Result<()> {
 
 /// What a [`Client`] reports to the caller.
 #[derive(PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Event {
     /// The handshake is complete; application data may flow both ways.
     HandshakeComplete,

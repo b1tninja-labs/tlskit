@@ -80,17 +80,11 @@ fn ext(h: &ParsedHello, t: u16) -> Option<&Vec<u8>> {
 }
 
 fn cfg_named() -> Config {
-    Config {
-        server_name: Some("example.test".into()),
-        ..Config::default()
-    }
+    Config::default().with_server_name(Some("example.test".into()))
 }
 
 fn cfg_suites(s: &[u16]) -> Config {
-    Config {
-        cipher_suites: s.iter().map(|x| CipherSuite(*x)).collect(),
-        ..Config::default()
-    }
+    Config::default().with_cipher_suites(s.iter().map(|x| CipherSuite(*x)).collect())
 }
 
 trait ConfigExt {
@@ -240,20 +234,14 @@ fn client_hello_and_extensions() {
     );
 
     // Without a name there is no server_name; the session id is carried when given.
-    let cfg = Config {
-        session_id: vec![9; 32],
-        ..Config::default()
-    };
+    let cfg = Config::default().with_session_id(vec![9; 32]);
     let (_, ch) = start(cfg, 1);
     let h = parse_client_hello(&ch);
     assert!(ext(&h, 0).is_none());
     assert_eq!(h.sid, vec![9; 32]);
 
     // A TLS 1.3 capable client adds supported_versions with 1.3 first, and still says 1.2 in the hello.
-    let cfg = Config {
-        tls13_capable: true,
-        ..Config::default()
-    };
+    let cfg = Config::default().with_tls13_capable(true);
     let (_, ch) = start(cfg, 1);
     let h = parse_client_hello(&ch);
     assert_eq!(h.version, 0x0303);
@@ -272,10 +260,7 @@ fn client_hello_and_extensions() {
 #[test]
 fn config_is_validated() {
     let bad = |c: Config| Handshake::new(c, random(1)).is_err();
-    assert!(bad(Config {
-        cipher_suites: vec![],
-        ..Config::default()
-    }));
+    assert!(bad(Config::default().with_cipher_suites(vec![])));
     assert!(bad(cfg_suites(&[0xc02b, 0x1234])), "an unknown suite");
     assert!(
         bad(cfg_suites(&[0x009e])),
@@ -291,51 +276,27 @@ fn config_is_validated() {
     );
     for g in [0x0100u16, 0x0101, 0x0104] {
         assert!(
-            bad(Config {
-                groups: vec![NamedGroup(g)],
-                ..Config::default()
-            }),
+            bad(Config::default().with_groups(vec![NamedGroup(g)])),
             "RFC 10015: no finite-field group for TLS 1.2"
         );
     }
     assert!(
-        !bad(Config {
-            groups: vec![NamedGroup::SECP521R1],
-            ..Config::default()
-        }),
+        !bad(Config::default().with_groups(vec![NamedGroup::SECP521R1])),
         "secp521r1 is implemented"
     );
     assert!(
-        bad(Config {
-            groups: vec![NamedGroup(0x001f)],
-            ..Config::default()
-        }),
+        bad(Config::default().with_groups(vec![NamedGroup(0x001f)])),
         "brainpoolP256r1tls13 is not implemented"
     );
     assert!(
-        bad(Config {
-            groups: vec![],
-            ..Config::default()
-        }),
+        bad(Config::default().with_groups(vec![])),
         "ECDHE needs a group"
     );
-    assert!(bad(Config {
-        signature_schemes: vec![],
-        ..Config::default()
-    }));
-    assert!(bad(Config {
-        session_id: vec![0; 33],
-        ..Config::default()
-    }));
-    assert!(bad(Config {
-        server_name: Some(String::new()),
-        ..Config::default()
-    }));
+    assert!(bad(Config::default().with_signature_schemes(vec![])));
+    assert!(bad(Config::default().with_session_id(vec![0; 33])));
+    assert!(bad(Config::default().with_server_name(Some(String::new()))));
     assert!(
-        bad(Config {
-            server_name: Some("bücher.test".into()),
-            ..Config::default()
-        }),
+        bad(Config::default().with_server_name(Some("bücher.test".into()))),
         "A-labels only"
     );
     assert!(!bad(Config::default()));
@@ -430,10 +391,7 @@ fn server_hello_extension_rules() {
         Alert::UnsupportedExtension,
     );
     // A session id that is ours echoed back means resumption, which this engine does not do.
-    let with_sid = Config {
-        session_id: vec![7; 16],
-        ..Config::default()
-    };
+    let with_sid = Config::default().with_session_id(vec![7; 16]);
     sh_case(
         with_sid.clone(),
         |sh| sh.sid = vec![7; 16],
@@ -535,10 +493,7 @@ fn server_key_exchange_refusals() {
         );
     }
     {
-        let cfg = Config {
-            groups: vec![NamedGroup::X25519],
-            ..cfg_named()
-        };
+        let cfg = cfg_named().with_groups(vec![NamedGroup::X25519]);
         let mut server = Server::new(0xc02b, P256);
         let mut auth = TestAuth::default();
         flight_fails(cfg, &mut server, |_| {}, &mut auth, Alert::IllegalParameter);
@@ -1162,10 +1117,7 @@ fn extended_main_secret_required() {
     for suite in [0xc02b, 0xc030, 0xcca8] {
         let mut server = Server::new(suite, X25519);
         server.ems = false;
-        let cfg = Config {
-            require_extended_master_secret: false,
-            ..cfg_named()
-        };
+        let cfg = cfg_named().with_require_extended_master_secret(false);
         let mut auth = TestAuth::default();
         let c = complete(cfg, &mut server, &mut auth, 11);
         assert!(!c.hs.extended_master_secret());
@@ -1204,10 +1156,7 @@ fn extended_main_secret_required() {
 
 #[test]
 fn downgrade_sentinel_and_version_checks() {
-    let capable = || Config {
-        tls13_capable: true,
-        ..cfg_named()
-    };
+    let capable = || cfg_named().with_tls13_capable(true);
     // A TLS 1.3 capable client refuses either sentinel in the last eight octets of ServerHello.random.
     for sentinel in [DOWNGRADE_TLS12, DOWNGRADE_TLS11] {
         let mut server = Server::new(0xc02b, X25519);
@@ -1739,19 +1688,15 @@ fn signature_scheme_must_have_been_offered() {
         |s| s.ske_for(&ecdh_params(3, X25519, &s.ecdh_public()), 0x0603),
         Alert::IllegalParameter,
     );
-    let cfg = Config {
-        signature_schemes: vec![tlskit::auth::SignatureScheme::ECDSA_SECP384R1_SHA384],
-        ..cfg_named()
-    };
+    let cfg = cfg_named()
+        .with_signature_schemes(vec![tlskit::auth::SignatureScheme::ECDSA_SECP384R1_SHA384]);
     let mut server = Server::new(0xc02b, X25519); // signs with ecdsa_secp256r1_sha256
     let mut auth = TestAuth::default();
     flight_fails(cfg, &mut server, |_| {}, &mut auth, Alert::IllegalParameter);
     assert!(auth.calls.is_empty());
     // The same scheme is accepted once it is on the list.
-    let cfg = Config {
-        signature_schemes: vec![tlskit::auth::SignatureScheme::ECDSA_SECP256R1_SHA256],
-        ..cfg_named()
-    };
+    let cfg = cfg_named()
+        .with_signature_schemes(vec![tlskit::auth::SignatureScheme::ECDSA_SECP256R1_SHA256]);
     let mut server = Server::new(0xc02b, X25519);
     complete(cfg, &mut server, &mut TestAuth::default(), 1);
 }

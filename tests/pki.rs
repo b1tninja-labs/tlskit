@@ -19,7 +19,7 @@ use tlskit::pin::{SpkiPin, SpkiPinAuthenticator};
 use tlskit::signer::EcdsaSigner;
 use tlskit::sigverify::PublicKeyMaterial;
 use tlskit::spki::{self, Curve, Error, PssHash, PublicKey};
-use tlskit::tls::{Client, Config, ConfigBuilder, Random, RandomError, Server, ServerTls13};
+use tlskit::tls::{Client, Config, Random, RandomError, Server, ServerTls13};
 use tlskit::tls12_server::{Credential, ServerConfig as Config12};
 use tlskit::tls13_server::ServerConfig as Config13;
 use x509kit::{HashAlgorithm, MaskGen, PssParams};
@@ -105,20 +105,14 @@ fn handshake(
     let chain = vec![CERT.to_vec()];
     let signer = EcdsaSigner::p256(signing);
     let (tls13, tls12) = if version == ProtocolVersion::Tls13 {
-        let config = Config13 {
-            certificate_chain: chain,
-            ..Config13::default()
-        };
+        let config = Config13::default().with_certificate_chain(chain);
         (Some(ServerTls13::new(config, signer)), None)
     } else {
         let config = Config12::new(vec![Credential::ecdhe(chain, Box::new(signer))]);
         (None, Some(config))
     };
     let mut server: Server<EcdsaSigner> = Server::new(tls13, tls12, rng(1)).unwrap();
-    let config = ConfigBuilder {
-        server_name: Some("dns.example".into()),
-        ..Config::builder()
-    };
+    let config = Config::builder().with_server_name(Some("dns.example".into()));
     let auth = SpkiPinAuthenticator::new([pin]).unwrap();
     let mut client = Client::new(config.build().unwrap(), rng(2), auth).unwrap();
     for _ in 0..20 {

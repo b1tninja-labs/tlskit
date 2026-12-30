@@ -35,7 +35,7 @@ struct Auth;
 
 impl Authenticator for Auth {
     fn authenticate_server(&mut self, _: &ServerAuth<'_>) -> Verdict {
-        Verdict::Accept
+        Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified())
     }
 }
 
@@ -68,21 +68,16 @@ impl tlskit::tls12::Random for Counter {
 }
 
 fn inputs(seed: u8) -> ClientInputs {
-    ClientInputs {
-        random: [seed; 32],
-        legacy_session_id: Vec::new(),
-        x25519_secret: Some([seed.wrapping_add(1); 32]),
-        p256_secret: Some([seed.wrapping_add(2); 32]),
-        p384_secret: Some([seed.wrapping_add(3); 48]),
-    }
+    ClientInputs::new([seed; 32], Vec::new())
+        .with_x25519_secret(Some([seed.wrapping_add(1); 32]))
+        .with_p256_secret(Some([seed.wrapping_add(2); 32]))
+        .with_p384_secret(Some([seed.wrapping_add(3); 48]))
 }
 
 fn client_cfg(alpn: Option<&[u8]>) -> Config {
-    let mut c = Config {
-        server_name: Some(NAME.into()),
-        cipher_suites: vec![CipherSuite(SUITE)],
-        ..Config::default()
-    };
+    let mut c = Config::default()
+        .with_server_name(Some(NAME.into()))
+        .with_cipher_suites(vec![CipherSuite(SUITE)]);
     c.extensions
         .push(ClientExtension::PskKeyExchangeModes(vec![1]));
     if let Some(a) = alpn {
@@ -96,21 +91,17 @@ fn client_cfg(alpn: Option<&[u8]>) -> Config {
 }
 
 fn server_cfg() -> ServerConfig {
-    ServerConfig {
-        cipher_suites: vec![CipherSuite(SUITE)],
-        groups: vec![NamedGroup::X25519, NamedGroup::SECP256R1],
-        certificate_chain: fake_chain(),
-        ..ServerConfig::default()
-    }
+    ServerConfig::default()
+        .with_cipher_suites(vec![CipherSuite(SUITE)])
+        .with_groups(vec![NamedGroup::X25519, NamedGroup::SECP256R1])
+        .with_certificate_chain(fake_chain())
 }
 
 fn server_inputs() -> ServerInputs {
-    ServerInputs {
-        random: [0x5a; 32],
-        x25519_secret: Some([0x21; 32]),
-        p256_secret: Some([0x22; 32]),
-        p384_secret: Some([0x23; 48]),
-    }
+    ServerInputs::new([0x5a; 32])
+        .with_x25519_secret(Some([0x21; 32]))
+        .with_p256_secret(Some([0x22; 32]))
+        .with_p384_secret(Some([0x23; 48]))
 }
 
 fn resumption(now: u64, ledger: Option<tlskit::tls13_server_resume::TicketLedger>) -> Resumption13 {
@@ -173,11 +164,7 @@ fn store_with_ticket(
         client_cfg(None),
         inputs(seed),
         Auth,
-        ResumeConfig {
-            ticket: None,
-            now_ms: T0,
-            store_tickets: true,
-        },
+        ResumeConfig::off().with_now_ms(T0).with_store_tickets(true),
     )
     .unwrap();
     let mut s = resuming_server(
@@ -197,10 +184,7 @@ fn early_client(store: &mut MemorySessionStore, now: u64, seed: u8) -> Client<Au
         inputs(seed),
         Auth,
         ResumeConfig::from_store(store, NAME, now),
-        PskConfig {
-            early_data: true,
-            ..PskConfig::default()
-        },
+        PskConfig::default().with_early_data(true),
     )
     .unwrap()
 }
@@ -262,12 +246,10 @@ fn rw3_1_flooding_the_ledger_cannot_evict_a_spent_ticket_to_replay_zero_rtt() {
 // ---------------------------------------------------------------------------------------------------- RW3-2
 
 fn query<'a>(binder: &'a [u8], now: u64) -> ReplayQuery<'a> {
-    ReplayQuery {
-        binder,
-        identity: b"id",
-        now_ms: now,
-        ticket_age_ms: Some(1_000),
-        freshness_window_ms: 5_000,
+    {
+        let mut value = ReplayQuery::new(binder, b"id", now, 5_000);
+        value.ticket_age_ms = Some(1_000);
+        value
     }
 }
 

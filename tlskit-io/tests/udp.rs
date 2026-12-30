@@ -90,16 +90,14 @@ impl Drop for Relay {
 }
 
 fn client_config(timer: tlskit::dtls_timer::Config) -> dtls::Config {
-    dtls::Config {
-        tls: Config12 {
-            server_name: Some(NAME.into()),
-            cipher_suites: vec![CipherSuite::ECDHE_ECDSA_AES_128_GCM_SHA256],
-            groups: vec![Group12::SECP256R1],
-            ..Config12::default()
-        },
-        timer,
-        ..dtls::Config::default()
-    }
+    dtls::Config::default()
+        .with_tls(
+            Config12::default()
+                .with_server_name(Some(NAME.into()))
+                .with_cipher_suites(vec![CipherSuite::ECDHE_ECDSA_AES_128_GCM_SHA256])
+                .with_groups(vec![Group12::SECP256R1]),
+        )
+        .with_timer(timer)
 }
 
 fn client(
@@ -214,12 +212,10 @@ fn an_unanswered_handshake_times_out_at_the_callers_deadline() {
 #[test]
 fn a_spent_retransmission_budget_is_an_engine_error() {
     let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
-    let timer = tlskit::dtls_timer::Config {
-        initial_ms: 20,
-        max_ms: 40,
-        max_retransmits: 2,
-        ..support::fast_timer()
-    };
+    let timer = support::fast_timer()
+        .with_initial_ms(20)
+        .with_max_ms(40)
+        .with_max_retransmits(2);
     let mut c = client(MonotonicClock::new(), timer, silent.local_addr().unwrap());
     let start = Instant::now();
     assert!(matches!(c.handshake(T), Err(DriveError::Tls(_))));

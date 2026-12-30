@@ -401,12 +401,12 @@ fn a_server_that_has_closed_is_not_established() {
         let _ = d.close();
         d.engine().is_established()
     });
-    let cfg = tlskit::tls12::Config {
-        server_name: Some(NAME.into()),
-        cipher_suites: vec![tlskit::tls12_msg::CipherSuite::ECDHE_ECDSA_AES_128_GCM_SHA256],
-        groups: vec![tlskit::tls12_msg::NamedGroup::SECP256R1],
-        ..tlskit::tls12::Config::default()
-    };
+    let cfg = tlskit::tls12::Config::default()
+        .with_server_name(Some(NAME.into()))
+        .with_cipher_suites(vec![
+            tlskit::tls12_msg::CipherSuite::ECDHE_ECDSA_AES_128_GCM_SHA256,
+        ])
+        .with_groups(vec![tlskit::tls12_msg::NamedGroup::SECP256R1]);
     let client = tlskit::tls12::Client::new(cfg, random::boxed(), AcceptAll).unwrap();
     let mut c = TcpDriver::new(
         client,
@@ -439,10 +439,7 @@ fn a_truncated_tls12_association_takes_no_more_data() {
         });
         let s = TcpStream::connect(addr).unwrap();
         if facade {
-            let mut b = tlskit::tls::ConfigBuilder {
-                server_name: Some(NAME.into()),
-                ..tlskit::tls::Config::builder()
-            };
+            let mut b = tlskit::tls::Config::builder().with_server_name(Some(NAME.into()));
             b.ceiling = tlskit::auth::ProtocolVersion::Tls12;
             b.cipher_suites.retain(|s| !(0x1301..=0x1305).contains(s));
             let c =
@@ -454,12 +451,12 @@ fn a_truncated_tls12_association_takes_no_more_data() {
             assert!(d.send(b"late").is_err(), "facade");
             assert!(!d.engine().is_established(), "facade");
         } else {
-            let cfg = tlskit::tls12::Config {
-                server_name: Some(NAME.into()),
-                cipher_suites: vec![tlskit::tls12_msg::CipherSuite::ECDHE_ECDSA_AES_128_GCM_SHA256],
-                groups: vec![tlskit::tls12_msg::NamedGroup::SECP256R1],
-                ..tlskit::tls12::Config::default()
-            };
+            let cfg = tlskit::tls12::Config::default()
+                .with_server_name(Some(NAME.into()))
+                .with_cipher_suites(vec![
+                    tlskit::tls12_msg::CipherSuite::ECDHE_ECDSA_AES_128_GCM_SHA256,
+                ])
+                .with_groups(vec![tlskit::tls12_msg::NamedGroup::SECP256R1]);
             let c = tlskit::tls12::Client::new(cfg, random::boxed(), AcceptAll).unwrap();
             let mut d = TcpDriver::new(c, s, MonotonicClock::new()).unwrap();
             d.handshake(T).unwrap();
@@ -488,18 +485,11 @@ fn a_tls13_client_is_told_the_drivers_clock_directly() {
         let _ = d.send(b"x");
         let _ = d.recv(Duration::from_millis(500));
     });
-    let mut cfg = Config13 {
-        server_name: Some(NAME.into()),
-        ..Config13::default()
-    };
+    let mut cfg = Config13::default().with_server_name(Some(NAME.into()));
     cfg.extensions
         .push(tls13::ClientExtension::PskKeyExchangeModes(vec![1]));
     let inputs = random::client_inputs(&cfg.key_share_groups, false).unwrap();
-    let resume = tls13::ResumeConfig {
-        ticket: None,
-        now_ms: 0,
-        store_tickets: true,
-    };
+    let resume = tls13::ResumeConfig::off().with_store_tickets(true);
     let client = tls13::Client::new_with_resumption(cfg, inputs, AcceptAll, resume).unwrap();
     let mut c = TcpDriver::new(
         client,
@@ -524,12 +514,12 @@ fn a_tls13_client_is_told_the_drivers_clock_directly() {
 #[test]
 fn a_tls12_client_reports_a_fatal_alert_as_the_event() {
     // The adapter maps the engine's alert event; a plaintext fatal alert from the server is the shortest way to one.
-    let cfg = tlskit::tls12::Config {
-        server_name: Some(NAME.into()),
-        cipher_suites: vec![tlskit::tls12_msg::CipherSuite::ECDHE_ECDSA_AES_128_GCM_SHA256],
-        groups: vec![tlskit::tls12_msg::NamedGroup::SECP256R1],
-        ..tlskit::tls12::Config::default()
-    };
+    let cfg = tlskit::tls12::Config::default()
+        .with_server_name(Some(NAME.into()))
+        .with_cipher_suites(vec![
+            tlskit::tls12_msg::CipherSuite::ECDHE_ECDSA_AES_128_GCM_SHA256,
+        ])
+        .with_groups(vec![tlskit::tls12_msg::NamedGroup::SECP256R1]);
     let mut c = tlskit::tls12::Client::new(cfg, random::boxed(), AcceptAll).unwrap();
     let _ = StreamEngine::take_output(&mut c);
     let _ = StreamEngine::handle_input(&mut c, &[21, 3, 3, 0, 2, 2, 40], 0);
@@ -763,16 +753,16 @@ fn pump<A: DatagramEngine, B: DatagramEngine>(
 }
 
 fn dtls_client(now: u64) -> tlskit::dtls::Client<AcceptAll> {
-    let cfg = tlskit::dtls::Config {
-        tls: tlskit::tls12::Config {
-            server_name: Some(NAME.into()),
-            cipher_suites: vec![tlskit::tls12_msg::CipherSuite::ECDHE_ECDSA_AES_128_GCM_SHA256],
-            groups: vec![tlskit::tls12_msg::NamedGroup::SECP256R1],
-            ..tlskit::tls12::Config::default()
-        },
-        timer: support::fast_timer(),
-        ..tlskit::dtls::Config::default()
-    };
+    let cfg = tlskit::dtls::Config::default()
+        .with_tls(
+            tlskit::tls12::Config::default()
+                .with_server_name(Some(NAME.into()))
+                .with_cipher_suites(vec![
+                    tlskit::tls12_msg::CipherSuite::ECDHE_ECDSA_AES_128_GCM_SHA256,
+                ])
+                .with_groups(vec![tlskit::tls12_msg::NamedGroup::SECP256R1]),
+        )
+        .with_timer(support::fast_timer());
     tlskit::dtls::Client::new(cfg, random::boxed(), AcceptAll, now).unwrap()
 }
 

@@ -71,14 +71,12 @@ fn handshake(c: &Credential, version: ProtocolVersion, schemes: Option<&[S]>) ->
         S::RSA_PSS_RSAE_SHA512,
         S::RSA_PKCS1_SHA256,
     ];
-    let mut b = ConfigBuilder {
-        server_name: Some("example.test".into()),
-        floor: version,
-        ceiling: version,
-        groups: vec![0x001d, 0x0017, 0x0018, 0x0019],
-        signature_schemes: schemes.map_or_else(|| all.to_vec(), <[S]>::to_vec),
-        ..ConfigBuilder::default()
-    };
+    let mut b = ConfigBuilder::default()
+        .with_server_name(Some("example.test".into()))
+        .with_floor(version)
+        .with_ceiling(version)
+        .with_groups(vec![0x001d, 0x0017, 0x0018, 0x0019])
+        .with_signature_schemes(schemes.map_or_else(|| all.to_vec(), <[S]>::to_vec));
     let tls13 = version == ProtocolVersion::Tls13;
     b.cipher_suites
         .retain(|s| (0x1301..=0x1303).contains(s) == tls13);

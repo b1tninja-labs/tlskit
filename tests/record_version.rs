@@ -631,12 +631,10 @@ fn policy_defaults_and_accessors() {
 // =============================================================================== (2) the engines: TLS 1.2
 
 fn t12_client(policy: RecordVersionPolicy) -> Client12<TestAuth> {
-    let cfg = Config12 {
-        server_name: Some("example.test".into()),
-        cipher_suites: vec![CipherSuite(0xc02b)],
-        groups: vec![NamedGroup(X25519)],
-        ..Config12::default()
-    };
+    let cfg = Config12::default()
+        .with_server_name(Some("example.test".into()))
+        .with_cipher_suites(vec![CipherSuite(0xc02b)])
+        .with_groups(vec![NamedGroup(X25519)]);
     let mut c = Client12::new(cfg, random(3), TestAuth::default()).unwrap();
     c.set_record_version_policy(policy);
     c
@@ -881,7 +879,7 @@ impl Authenticator for Verify13 {
             && ecdsa::p256::verify_der(&k.public_key(), &sha256(a.signed_content), a.signature)
                 .is_ok()
         {
-            Verdict::Accept
+            Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified())
         } else {
             Verdict::Reject(Alert::DecryptError)
         }
@@ -902,39 +900,30 @@ impl Signer13 for Sign13 {
 }
 
 fn t13_client(policy: RecordVersionPolicy, compat: bool, group: u16) -> Client13<Verify13> {
-    let cfg = Config13 {
-        server_name: Some("example.test".into()),
-        cipher_suites: vec![tlskit::tls13::CipherSuite(0x1301)],
-        key_share_groups: vec![tlskit::tls13::NamedGroup(group)],
-        compatibility_mode: compat,
-        ..Config13::default()
-    };
+    let cfg = Config13::default()
+        .with_server_name(Some("example.test".into()))
+        .with_cipher_suites(vec![tlskit::tls13::CipherSuite(0x1301)])
+        .with_key_share_groups(vec![tlskit::tls13::NamedGroup(group)])
+        .with_compatibility_mode(compat);
     let sid = if compat { vec![0x9c; 32] } else { Vec::new() };
-    let inputs = ClientInputs {
-        random: [0x31; 32],
-        legacy_session_id: sid,
-        x25519_secret: Some([0x32; 32]),
-        p256_secret: Some([0x33; 32]),
-        p384_secret: Some([0x34; 48]),
-    };
+    let inputs = ClientInputs::new([0x31; 32], sid)
+        .with_x25519_secret(Some([0x32; 32]))
+        .with_p256_secret(Some([0x33; 32]))
+        .with_p384_secret(Some([0x34; 48]));
     let mut c = Client13::new(cfg, inputs, Verify13).unwrap();
     c.set_record_version_policy(policy);
     c
 }
 
 fn t13_server(policy: RecordVersionPolicy, group: u16) -> Server13<Sign13> {
-    let cfg = ServerConfig13 {
-        cipher_suites: vec![tlskit::tls13::CipherSuite(0x1301)],
-        groups: vec![tlskit::tls13::NamedGroup(group)],
-        certificate_chain: common::tls13_peer::fake_chain(),
-        ..ServerConfig13::default()
-    };
-    let inputs = ServerInputs {
-        random: [0x5a; 32],
-        x25519_secret: Some([0x21; 32]),
-        p256_secret: Some([0x22; 32]),
-        p384_secret: Some([0x23; 48]),
-    };
+    let cfg = ServerConfig13::default()
+        .with_cipher_suites(vec![tlskit::tls13::CipherSuite(0x1301)])
+        .with_groups(vec![tlskit::tls13::NamedGroup(group)])
+        .with_certificate_chain(common::tls13_peer::fake_chain());
+    let inputs = ServerInputs::new([0x5a; 32])
+        .with_x25519_secret(Some([0x21; 32]))
+        .with_p256_secret(Some([0x22; 32]))
+        .with_p384_secret(Some([0x23; 48]));
     let mut s = Server13::new(cfg, inputs, Sign13).unwrap();
     s.set_record_version_policy(policy);
     s

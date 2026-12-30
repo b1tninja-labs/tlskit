@@ -69,10 +69,7 @@ fn the_facades_log_tls13_secrets_as_both_ends_derive_them() {
     b.server_name = Some(NAME.into());
     b.key_log = Some(c_log.hook());
     let mut c = Client::new(b.build().unwrap(), rng(1), FAuth::default()).unwrap();
-    let cfg = ServerConfig13 {
-        certificate_chain: fake_chain(),
-        ..ServerConfig13::default()
-    };
+    let cfg = ServerConfig13::default().with_certificate_chain(fake_chain());
     let t13 = ServerTls13::new(cfg, Sig13).with_key_log(s_log.hook());
     let mut s = Server::new(Some(t13), None, rng(2)).unwrap();
     run(&mut c, &mut s);
@@ -124,11 +121,11 @@ fn tls12(
     cfg.key_log = Some(s_log.hook());
     let mut t12 = tlskit::tls12_server::Server::new(cfg, random(seed + 1))
         .unwrap()
-        .with_resumption(Resumption12 {
-            cache: Some(cache.clone()),
-            now_ms: 1000,
-            ..Resumption12::default()
-        });
+        .with_resumption(
+            Resumption12::default()
+                .with_cache(Some(cache.clone()))
+                .with_now_ms(1000),
+        );
     for _ in 0..40 {
         let (oc, os) = (c.take_output(), t12.take_output());
         if oc.is_empty() && os.is_empty() {

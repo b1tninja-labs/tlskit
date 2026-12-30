@@ -30,7 +30,7 @@ use alloc::vec::Vec;
 
 use crate::auth::{
     Authenticator, CertificateEntryExtensions, CertificateRequestPolicy, ClientCredential,
-    ProtocolVersion, ServerAuth, SignatureScheme, Verdict,
+    ProtocolVersion, ServerAuth, SignatureScheme, Verdict, settle,
 };
 use crate::ct;
 use crate::dtls_frag::{Limits, Message};
@@ -58,6 +58,7 @@ use crate::wire::Writer;
 
 /// What the client offers and how it behaves on the datagram path.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Config {
     /// The name for `server_name` and for [`ServerAuth::server_name`].
     pub server_name: Option<String>,
@@ -116,6 +117,28 @@ pub struct Config {
     pub record_size_limit: Option<u16>,
 }
 
+impl Config {
+    crate::setters! {
+        with_server_name => server_name: Option<String>,
+        with_cipher_suites => cipher_suites: Vec<CipherSuite>,
+        with_groups => groups: Vec<NamedGroup>,
+        with_signature_algorithms => signature_algorithms: Vec<u16>,
+        with_alpn => alpn: Vec<Vec<u8>>,
+        with_pmtu => pmtu: usize,
+        with_min_pmtu => min_pmtu: usize,
+        with_timer => timer: dtls_timer::Config,
+        with_reassembly => reassembly: Limits,
+        with_connection_id => connection_id: Option<Vec<u8>>,
+        with_v12 => v12: Option<V12Offer>,
+        with_rrc => rrc: bool,
+        with_rrc_timer_ms => rrc_timer_ms: u64,
+        with_post_handshake_auth => post_handshake_auth: bool,
+        with_use_srtp => use_srtp: Option<srtp::Offer>,
+        with_key_log => key_log: Option<KeyLog>,
+        with_record_size_limit => record_size_limit: Option<u16>,
+    }
+}
+
 /// The settings of a CNSA 2.0 DTLS 1.3 client (see [`crate::cnsa2`]), made by [`Config::cnsa2`] and used with
 /// [`Client::new_cnsa2`]. It has the settings that cannot weaken the profile and no other: the version (DTLS 1.3), the
 /// cipher suite, the group, the signature scheme, the X.509 authentication and the absence of early data are fixed.
@@ -150,6 +173,23 @@ pub struct Cnsa2Config {
     pub record_size_limit: Option<u16>,
 }
 
+impl Cnsa2Config {
+    crate::setters! {
+        with_server_name => server_name: Option<String>,
+        with_alpn => alpn: Vec<Vec<u8>>,
+        with_pmtu => pmtu: usize,
+        with_min_pmtu => min_pmtu: usize,
+        with_timer => timer: dtls_timer::Config,
+        with_reassembly => reassembly: Limits,
+        with_connection_id => connection_id: Option<Vec<u8>>,
+        with_rrc => rrc: bool,
+        with_rrc_timer_ms => rrc_timer_ms: u64,
+        with_post_handshake_auth => post_handshake_auth: bool,
+        with_key_log => key_log: Option<KeyLog>,
+        with_record_size_limit => record_size_limit: Option<u16>,
+    }
+}
+
 impl Config {
     /// The CNSA 2.0 preset (`draft-becker-cnsa2-tls-profile-07` section 13, work in progress): see [`crate::cnsa2`] for
     /// what it enforces and what it leaves to the Authenticator.
@@ -175,6 +215,7 @@ impl Config {
 
 /// What a dual-stack ClientHello adds for DTLS 1.2 (see [`Config::v12`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct V12Offer {
     /// The DTLS 1.2 cipher suite code points, most preferred first.
     pub cipher_suites: Vec<u16>,
@@ -182,6 +223,14 @@ pub struct V12Offer {
     pub groups: Vec<u16>,
     /// The DTLS 1.2 `signature_algorithms` not already listed for DTLS 1.3.
     pub signature_schemes: Vec<u16>,
+}
+
+impl V12Offer {
+    crate::setters! {
+        with_cipher_suites => cipher_suites: Vec<u16>,
+        with_groups => groups: Vec<u16>,
+        with_signature_schemes => signature_schemes: Vec<u16>,
+    }
 }
 
 const EXTENDED_MASTER_SECRET: u16 = 23;
@@ -1390,19 +1439,14 @@ impl<A: Authenticator> Client<A> {
         tls13_msg::check_entry_extensions(&m.entries, &[])?;
         self.chain = m.entries.iter().map(|(c, _)| c.to_vec()).collect();
         let entries = tls13_msg::owned_entry_extensions(&m.entries);
-        let verdict = self
-            .auth
+        self.auth
             .on_server_certificate_extensions(&CertificateEntryExtensions {
                 version: ProtocolVersion::Tls13,
                 server_name: self.cfg.server_name.as_deref(),
                 certificates: self.chain.iter().map(Vec::as_slice).collect(),
                 entries: &entries,
-            });
-        match verdict {
-            Verdict::Accept => {}
-            Verdict::Reject(a) => return Err(Error::Alert(a)),
-            Verdict::Defer => return Err(Error::Alert(Alert::InternalError)),
-        }
+            })
+            .map_err(Error::Alert)?;
         self.transcript.push(whole_msg);
         self.cert_th = self.transcript.current()?;
         self.st = St::WaitCertificateVerify;
@@ -1426,8 +1470,14 @@ impl<A: Authenticator> Client<A> {
             signed_content: &content,
             signature: sig,
         });
-        match verdict {
-            Verdict::Accept => {}
+        let digest = crate::sigverify::handshake_digest(
+            ProtocolVersion::Tls13,
+            SignatureScheme(scheme),
+            &content,
+            sig,
+        );
+        match settle(verdict, &digest, self.chain.first().map(Vec::as_slice)) {
+            Verdict::Accept(_) => {}
             Verdict::Reject(a) => return Err(Error::Alert(a)),
             Verdict::Defer => return Err(Error::Alert(Alert::InternalError)),
         }
@@ -1790,7 +1840,7 @@ mod tests {
 
     impl Authenticator for Accept {
         fn authenticate_server(&mut self, _: &ServerAuth<'_>) -> Verdict {
-            Verdict::Accept
+            Verdict::Accept(crate::auth::Proof::dangerously_assume_signature_verified())
         }
     }
 
@@ -1863,15 +1913,15 @@ mod tests {
 
     impl Authenticator for RejectEntries {
         fn authenticate_server(&mut self, _: &ServerAuth<'_>) -> Verdict {
-            Verdict::Accept
+            Verdict::Accept(crate::auth::Proof::dangerously_assume_signature_verified())
         }
         fn on_server_certificate_extensions(
             &mut self,
             e: &CertificateEntryExtensions<'_>,
-        ) -> Verdict {
+        ) -> core::result::Result<(), Alert> {
             assert_eq!(e.entries, [Vec::new()]);
             self.0 += 1;
-            Verdict::Reject(Alert::AccessDenied)
+            Err(Alert::AccessDenied)
         }
     }
 

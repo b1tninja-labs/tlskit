@@ -26,6 +26,7 @@ pub const fn oid(purpose: Purpose) -> &'static str {
 
 /// The uses a platform allows a certificate.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Usage {
     /// Not restricted.
     All,
@@ -38,11 +39,20 @@ pub enum Usage {
 /// A property a platform keeps beside a trusted certificate to restrict it: the Windows property identifier and its
 /// value. Identifier 0 stands for a restriction of any other kind (macOS trust settings).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Condition {
     /// The property identifier.
     pub property: u32,
     /// The property's octets.
     pub value: Vec<u8>,
+}
+
+impl Condition {
+    /// One property of a certificate.
+    #[must_use]
+    pub fn new(property: u32, value: Vec<u8>) -> Self {
+        Self { property, value }
+    }
 }
 
 /// `CERT_ROOT_PROGRAM_NAME_CONSTRAINTS_PROP_ID`.
@@ -111,6 +121,7 @@ pub fn restricts(conditions: &[Condition], purpose: Purpose) -> bool {
 
 /// What a platform said about one certificate of its trusted store.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Candidate {
     /// The certificate, DER.
     pub der: Vec<u8>,
@@ -122,8 +133,22 @@ pub struct Candidate {
     pub refused: bool,
 }
 
+impl Candidate {
+    /// A certificate with no conditions and not refused.
+    #[must_use]
+    pub fn new(der: Vec<u8>, usage: Usage) -> Self {
+        Self {
+            der,
+            usage,
+            conditions: Vec::new(),
+            refused: false,
+        }
+    }
+}
+
 /// How many certificates of the trusted store were left out, each counted once, under the first rule that applies.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Excluded {
     /// Also in the platform's untrusted store.
     pub distrusted: usize,

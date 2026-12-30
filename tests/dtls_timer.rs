@@ -21,10 +21,7 @@ const NEXT_LAST: Event = Event::PeerFlightReceived {
 };
 
 fn big_budget() -> Config {
-    Config {
-        max_retransmits: 1000,
-        ..Config::default()
-    }
+    Config::default().with_max_retransmits(1000)
 }
 
 #[test]
@@ -71,10 +68,7 @@ fn timer_does_not_fire_early() {
 
 #[test]
 fn fails_after_the_maximum_count() {
-    let cfg = Config {
-        max_retransmits: 3,
-        ..Config::default()
-    };
+    let cfg = Config::default().with_max_retransmits(3);
     let mut m = Retransmitter::new(Role::Client, cfg);
     let mut now = 0;
     m.handle_event(now, SENT);
@@ -276,12 +270,10 @@ fn time_going_backwards_or_jumping_never_panics() {
     assert_eq!(m.handle_event(u64::MAX, SENT), Action::None);
     assert_eq!(m.next_deadline(), Some(u64::MAX));
     assert_eq!(m.interval_ms(), 2000);
-    let cfg = Config {
-        max_ms: u64::MAX,
-        initial_ms: u64::MAX,
-        max_retransmits: 5,
-        ..Config::default()
-    };
+    let cfg = Config::default()
+        .with_max_ms(u64::MAX)
+        .with_initial_ms(u64::MAX)
+        .with_max_retransmits(5);
     let mut m = Retransmitter::new(Role::Client, cfg);
     m.handle_event(u64::MAX, SENT);
     assert_eq!(m.handle_timeout(u64::MAX), Action::Retransmit);
@@ -302,10 +294,7 @@ enum S {
 }
 
 fn build(s: S) -> Retransmitter {
-    let cfg = Config {
-        max_retransmits: 0,
-        ..Config::default()
-    };
+    let cfg = Config::default().with_max_retransmits(0);
     let cfg = if s == S::Failed {
         cfg
     } else {
@@ -457,10 +446,7 @@ fn deterministic_for_the_same_inputs() {
 /// its deadline, so the budget ends an unanswered handshake when it would without the duplicates.
 #[test]
 fn duplicates_cannot_postpone_the_budget() {
-    let cfg = Config {
-        max_retransmits: 4,
-        ..Config::default()
-    };
+    let cfg = Config::default().with_max_retransmits(4);
     let run = |duplicates: bool| {
         let mut m = Retransmitter::new(Role::Client, cfg);
         m.handle_event(0, Event::FlightSent { last: false });

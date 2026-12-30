@@ -13,6 +13,7 @@
 /// of a handshake only the first one is answered and the rest are ignored, so that a peer that has not authenticated
 /// cannot make the client queue output without end.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum HelloRequestPolicy {
     /// Say nothing and carry on.
     Ignore,

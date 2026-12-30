@@ -96,7 +96,7 @@ struct AcceptServer;
 
 impl Authenticator for AcceptServer {
     fn authenticate_server(&mut self, _: &ServerAuth<'_>) -> Verdict {
-        Verdict::Accept
+        Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified())
     }
 }
 
@@ -139,23 +139,25 @@ fn trace_config() -> Config13 {
     for s in TRACE_SIGALGS {
         sigalgs.extend_from_slice(&s.to_be_bytes());
     }
-    Config13 {
-        server_name: Some("server".into()),
-        cipher_suites: vec![
+    Config13::default()
+        .with_server_name(Some("server".into()))
+        .with_cipher_suites(vec![
             CipherSuite::AES_128_GCM_SHA256,
             CipherSuite::CHACHA20_POLY1305_SHA256,
             CipherSuite::AES_256_GCM_SHA384,
-        ],
-        supported_groups: vec![
+        ])
+        .with_supported_groups(vec![
             0x001d, 0x0017, 0x0018, 0x0019, 0x0100, 0x0101, 0x0102, 0x0103, 0x0104,
-        ],
-        key_share_groups: vec![NamedGroup::X25519],
-        signature_algorithms: TRACE_SIGALGS
-            .iter()
-            .copied()
-            .filter(|s| ![0x0402, 0x0502, 0x0602, 0x0202, 0x0203].contains(s))
-            .collect(),
-        extensions: vec![
+        ])
+        .with_key_share_groups(vec![NamedGroup::X25519])
+        .with_signature_algorithms(
+            TRACE_SIGALGS
+                .iter()
+                .copied()
+                .filter(|s| ![0x0402, 0x0502, 0x0602, 0x0202, 0x0203].contains(s))
+                .collect(),
+        )
+        .with_extensions(vec![
             ClientExtension::ServerName,
             ClientExtension::Raw {
                 typ: 65281,
@@ -174,9 +176,7 @@ fn trace_config() -> Config13 {
                 typ: 28,
                 data: vec![0x40, 0x01],
             },
-        ],
-        ..Config13::default()
-    }
+        ])
 }
 
 /// RFC 8448 section 6, the client side byte for byte: the engine is given the server's flight of the trace, which
@@ -241,19 +241,9 @@ fn rfc8448_client_authentication_byte_for_byte() {
         asked: asked.clone(),
     };
 
-    let inputs = ClientInputs {
-        random: arr32(&ch[6..38]),
-        legacy_session_id: Vec::new(),
-        x25519_secret: Some(arr32(&val(
-            t,
-            "client",
-            "create an ephemeral x25519",
-            0,
-            "private key",
-        ))),
-        p256_secret: None,
-        p384_secret: None,
-    };
+    let inputs = ClientInputs::new(arr32(&ch[6..38]), Vec::new()).with_x25519_secret(Some(arr32(
+        &val(t, "client", "create an ephemeral x25519", 0, "private key"),
+    )));
     let mut h = Handshake::new(trace_config(), inputs, AcceptServer).expect("new");
     h.set_client_credentials(vec![ClientCredential::new(chain.clone(), Box::new(signer))]);
     let Some(Action::SendHandshake { level, message }) = h.poll() else {
@@ -548,7 +538,7 @@ impl Authenticator for Auth {
             a.signature,
             a.version,
         ) {
-            Ok(()) => Verdict::Accept,
+            Ok(_) => Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified()),
             Err(_) => Verdict::Reject(Alert::DecryptError),
         }
     }
@@ -560,11 +550,11 @@ impl Authenticator for Auth {
     fn on_client_certificate_extensions(
         &mut self,
         e: &tlskit::auth::CertificateEntryExtensions<'_>,
-    ) -> Verdict {
+    ) -> Result<(), Alert> {
         assert_eq!(e.certificates.len(), e.entries.len());
         assert_eq!(e.version, ProtocolVersion::Tls13);
         self.client_entries.lock().unwrap().push(e.entries.to_vec());
-        self.reject_entries.map_or(Verdict::Accept, Verdict::Reject)
+        self.reject_entries.map_or(Ok(()), Err)
     }
 
     fn authenticate_client(&mut self, a: &ClientAuth<'_>) -> Verdict {
@@ -591,7 +581,9 @@ impl Authenticator for Auth {
         });
         for key in &keys {
             if sigverify::verify(a.scheme, key, a.signed_content, a.signature, a.version).is_ok() {
-                return Verdict::Accept;
+                return Verdict::Accept(
+                    tlskit::auth::Proof::dangerously_assume_signature_verified(),
+                );
             }
         }
         Verdict::Reject(Alert::DecryptError)
@@ -684,12 +676,10 @@ fn client_cfg(
     floor: tlskit::tls::ProtocolVersion,
     ceiling: tlskit::tls::ProtocolVersion,
 ) -> tlskit::tls::ConfigBuilder {
-    tlskit::tls::ConfigBuilder {
-        floor,
-        ceiling,
-        server_name: Some("example.test".into()),
-        ..tlskit::tls::Config::builder()
-    }
+    tlskit::tls::Config::builder()
+        .with_floor(floor)
+        .with_ceiling(ceiling)
+        .with_server_name(Some("example.test".into()))
 }
 
 fn v13() -> tlskit::tls::ConfigBuilder {
@@ -717,11 +707,9 @@ fn facade(
 }
 
 fn server13(auth: &Auth, client_auth: Option<ClientAuthConfig>) -> Server13<EcdsaSigner> {
-    let cfg = ServerConfig13 {
-        certificate_chain: tls13_peer::fake_chain(),
-        client_auth,
-        ..ServerConfig13::default()
-    };
+    let cfg = ServerConfig13::default()
+        .with_certificate_chain(tls13_peer::fake_chain())
+        .with_client_auth(client_auth);
     let inputs = ServerInputs::from_random(&mut *rng(21), &cfg.groups).unwrap();
     Server13::new(cfg, inputs, EcdsaSigner::p256(server_key()))
         .unwrap()
@@ -749,12 +737,13 @@ fn optional() -> Option<ClientAuthConfig> {
 }
 
 fn only(schemes: &[SignatureScheme], mode: ClientAuthMode) -> Option<ClientAuthConfig> {
-    Some(ClientAuthConfig {
-        mode,
-        signature_algorithms: schemes.to_vec(),
-        certificate_authorities: Vec::new(),
-        post_handshake_only: false,
-    })
+    Some(
+        ClientAuthConfig::required()
+            .with_mode(mode)
+            .with_signature_algorithms(schemes.to_vec())
+            .with_certificate_authorities(Vec::new())
+            .with_post_handshake_only(false),
+    )
 }
 
 fn client_got_data(c: &mut tlskit::tls::Client<Auth>) -> Vec<u8> {
@@ -1096,17 +1085,16 @@ fn tls13_a_rejected_client_certificate_is_the_authenticators_alert() {
     struct ServerOnly;
     impl Authenticator for ServerOnly {
         fn authenticate_server(&mut self, _: &ServerAuth<'_>) -> Verdict {
-            Verdict::Accept
+            Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified())
         }
     }
-    let probe = ClientAuth {
-        version: ProtocolVersion::Tls13,
-        server_name: None,
-        certificates: vec![&[1u8][..]],
-        scheme: SignatureScheme(0x0403),
-        signed_content: b"x",
-        signature: b"y",
-    };
+    let probe = ClientAuth::new(
+        ProtocolVersion::Tls13,
+        vec![&[1u8][..]],
+        SignatureScheme(0x0403),
+        b"x",
+        b"y",
+    );
     assert_eq!(
         ServerOnly.authenticate_client(&probe),
         Verdict::Reject(Alert::BadCertificate)
@@ -1116,11 +1104,9 @@ fn tls13_a_rejected_client_certificate_is_the_authenticators_alert() {
 #[test]
 fn tls13_a_server_without_an_authenticator_fails_closed_when_it_would_request() {
     let auth = Auth::new();
-    let cfg = ServerConfig13 {
-        certificate_chain: tls13_peer::fake_chain(),
-        client_auth: required(),
-        ..ServerConfig13::default()
-    };
+    let cfg = ServerConfig13::default()
+        .with_certificate_chain(tls13_peer::fake_chain())
+        .with_client_auth(required());
     let inputs = ServerInputs::from_random(&mut *rng(21), &cfg.groups).unwrap();
     let mut server = Server13::new(cfg, inputs, EcdsaSigner::p256(server_key())).unwrap();
     let mut client = facade(v13(), &auth, vec![ec_credential()]);
@@ -1128,14 +1114,12 @@ fn tls13_a_server_without_an_authenticator_fails_closed_when_it_would_request() 
     assert_eq!(alert_of(&o.server), Some(Alert::InternalError), "{o:?}");
     assert!(!server.handshake().client_authenticated());
     // A request that no scheme could answer is refused at construction.
-    let cfg = ServerConfig13 {
-        certificate_chain: tls13_peer::fake_chain(),
-        client_auth: only(
+    let cfg = ServerConfig13::default()
+        .with_certificate_chain(tls13_peer::fake_chain())
+        .with_client_auth(only(
             &[SignatureScheme::RSA_PKCS1_SHA256],
             ClientAuthMode::Required,
-        ),
-        ..ServerConfig13::default()
-    };
+        ));
     let inputs = ServerInputs::from_random(&mut *rng(21), &cfg.groups).unwrap();
     assert!(Server13::new(cfg, inputs, EcdsaSigner::p256(server_key())).is_err());
 }
@@ -1211,11 +1195,9 @@ fn pair_seeded(
     let inputs = ClientInputs::from_random(&mut *rng(seed), &cfg.key_share_groups, false).unwrap();
     let mut c = Handshake::new(cfg, inputs, auth.clone()).unwrap();
     c.set_client_credentials(creds);
-    let scfg = ServerConfig13 {
-        certificate_chain: tls13_peer::fake_chain(),
-        client_auth,
-        ..ServerConfig13::default()
-    };
+    let scfg = ServerConfig13::default()
+        .with_certificate_chain(tls13_peer::fake_chain())
+        .with_client_auth(client_auth);
     let sinputs = ServerInputs::from_random(&mut *rng(42), &scfg.groups).unwrap();
     let mut s = tlskit::tls13::ServerHandshake::new(scfg, sinputs, EcdsaSigner::p256(server_key()))
         .unwrap()
@@ -2246,10 +2228,7 @@ fn tls13_a_server_never_hears_post_handshake_auth_with_a_body() {
         .unwrap();
     bad[at..at + 4].copy_from_slice(&[0x00, 0x31, 0x00, 0x00]);
     // (still zero length: that one is fine)
-    let scfg = ServerConfig13 {
-        certificate_chain: tls13_peer::fake_chain(),
-        ..ServerConfig13::default()
-    };
+    let scfg = ServerConfig13::default().with_certificate_chain(tls13_peer::fake_chain());
     let sinputs = ServerInputs::from_random(&mut *rng(42), &scfg.groups).unwrap();
     let mut s =
         tlskit::tls13::ServerHandshake::new(scfg.clone(), sinputs, EcdsaSigner::p256(server_key()))
@@ -3212,11 +3191,9 @@ fn tls13_a_resumed_handshake_has_no_certificate_request_even_when_one_is_configu
         let mut c = Handshake::new_with_resumption(cfg, inputs, auth.clone(), resume).unwrap();
         c.set_client_credentials(vec![ec_credential()]);
         c.set_time_ms(NOW);
-        let scfg = ServerConfig13 {
-            certificate_chain: tls13_peer::fake_chain(),
-            client_auth: required(),
-            ..ServerConfig13::default()
-        };
+        let scfg = ServerConfig13::default()
+            .with_certificate_chain(tls13_peer::fake_chain())
+            .with_client_auth(required());
         let sinputs = ServerInputs::from_random(&mut *rng(seed + 1), &scfg.groups).unwrap();
         let mut r = Resumption13::new(TicketKey::new([0x33; 32]), rng12(seed + 2));
         r.now_ms = NOW;
@@ -3325,16 +3302,14 @@ fn dtls_server_cfg(
 }
 
 fn dtls_client_cfg(pmtu: usize) -> tlskit::dtls::Config {
-    tlskit::dtls::Config {
-        tls: tlskit::tls12::Config {
-            cipher_suites: vec![tlskit::tls12_msg::CipherSuite(0xc02b)],
-            groups: vec![tlskit::tls12_msg::NamedGroup(0x0017)],
-            server_name: Some("example.test".into()),
-            ..tlskit::tls12::Config::default()
-        },
-        pmtu,
-        ..tlskit::dtls::Config::default()
-    }
+    tlskit::dtls::Config::default()
+        .with_tls(
+            tlskit::tls12::Config::default()
+                .with_cipher_suites(vec![tlskit::tls12_msg::CipherSuite(0xc02b)])
+                .with_groups(vec![tlskit::tls12_msg::NamedGroup(0x0017)])
+                .with_server_name(Some("example.test".into())),
+        )
+        .with_pmtu(pmtu)
 }
 
 impl DLink {
@@ -3849,11 +3824,9 @@ fn tls13_a_pkcs1_scheme_listed_in_the_request_is_still_not_used_in_a_certificate
 #[test]
 fn a_server_without_an_authenticator_refuses_at_the_client_hello_not_later() {
     let auth = Auth::new();
-    let scfg = ServerConfig13 {
-        certificate_chain: tls13_peer::fake_chain(),
-        client_auth: required(),
-        ..ServerConfig13::default()
-    };
+    let scfg = ServerConfig13::default()
+        .with_certificate_chain(tls13_peer::fake_chain())
+        .with_client_auth(required());
     let sinputs = ServerInputs::from_random(&mut *rng(42), &scfg.groups).unwrap();
     let mut s = tlskit::tls13::ServerHandshake::new(scfg, sinputs, EcdsaSigner::p256(server_key()))
         .unwrap();
@@ -4110,10 +4083,7 @@ mod ticket_auth {
                 }
             }
             _ => {
-                let mut r = Resumption12 {
-                    now_ms: NOW,
-                    ..Resumption12::default()
-                };
+                let mut r = Resumption12::default().with_now_ms(NOW);
                 match kind {
                     Kind::Id12(cache) => r.cache = Some(cache.clone()),
                     _ => r.ticket_keys = Some(keys.clone()),

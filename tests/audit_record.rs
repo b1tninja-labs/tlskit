@@ -795,19 +795,15 @@ fn rejected_early_data_is_skipped_under_the_receivers_version_policy() {
         (tlskit::record::RecordVersionPolicy::Strict, 0x0303, true),
         (tlskit::record::RecordVersionPolicy::Strict, 0x0301, false),
     ] {
-        let cfg = ServerConfig {
-            cipher_suites: vec![CipherSuite(0x1301)],
-            groups: vec![NamedGroup(0x001d)],
-            certificate_chain: fake_chain(),
-            max_skipped_early_data: usize::MAX,
-            ..ServerConfig::default()
-        };
-        let inputs = ServerInputs {
-            random: [0x5a; 32],
-            x25519_secret: Some([0x21; 32]),
-            p256_secret: Some([0x22; 32]),
-            p384_secret: Some([0x23; 48]),
-        };
+        let cfg = ServerConfig::default()
+            .with_cipher_suites(vec![CipherSuite(0x1301)])
+            .with_groups(vec![NamedGroup(0x001d)])
+            .with_certificate_chain(fake_chain())
+            .with_max_skipped_early_data(usize::MAX);
+        let inputs = ServerInputs::new([0x5a; 32])
+            .with_x25519_secret(Some([0x21; 32]))
+            .with_p256_secret(Some([0x22; 32]))
+            .with_p384_secret(Some([0x23; 48]));
         let mut server = Server::new(cfg, inputs, FakeSigner).unwrap();
         server.set_record_version_policy(policy);
         server.handle_input(&early_data_hello()).unwrap();

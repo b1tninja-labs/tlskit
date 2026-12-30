@@ -2,7 +2,7 @@
 //! fingerprints, the leaf key for the handshake-signature check, and PEM loading for `listen`. Nothing here decides
 //! whether a certificate is trustworthy.
 
-use tlskit::auth::{ProtocolVersion, SignatureScheme};
+use tlskit::auth::{Proof, ProtocolVersion, SignatureScheme};
 use tlskit::rsa::RsaVerifyPolicy;
 use tlskit::sigverify;
 use tlskit_pki::{key, pem, spki, summary};
@@ -75,6 +75,7 @@ impl CertDisplay {
                         .map(|e| match e {
                             summary::SanEntry::Dns(d) => d.clone(),
                             summary::SanEntry::Ip(i) => i.to_string(),
+                            _ => "(other name)".to_owned(),
                         })
                         .collect();
                     v.push(format!("names:    {}", names.join(", ")));
@@ -107,8 +108,8 @@ impl CertDisplay {
 /// The outcome of checking the handshake signature against the leaf certificate's key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LeafCheck {
-    /// The signature verifies under the leaf's key.
-    Verified,
+    /// The signature verifies under the leaf's key; the proof an Authenticator accepts with.
+    Verified(Proof),
     /// The leaf's key could not be read (an opaque or unsupported certificate): nothing was checked.
     KeyUnavailable(String),
     /// The key was read and the signature did not verify (or the scheme is not allowed): the alert to send.
@@ -145,10 +146,11 @@ pub fn leaf_policy(
     version: ProtocolVersion,
     rsa: RsaVerifyPolicy,
 ) -> sigverify::Policy {
-    sigverify::Policy {
-        allow_legacy: version == ProtocolVersion::Tls12 && !matches!(scheme.0, 0x0201 | 0x0203),
-        rsa,
-    }
+    sigverify::Policy::default()
+        .with_allow_legacy(
+            version == ProtocolVersion::Tls12 && !matches!(scheme.0, 0x0201 | 0x0203),
+        )
+        .with_rsa(rsa)
 }
 
 /// As [`verify_leaf`], with the `DigestInfo` policy of a TLS 1.2 RSASSA-PKCS1-v1_5 signature
@@ -182,7 +184,7 @@ pub fn verify_leaf_with(
         version,
         policy,
     ) {
-        Ok(()) => LeafCheck::Verified,
+        Ok(proof) => LeafCheck::Verified(proof),
         Err(tlskit::Error::Alert(a)) => LeafCheck::Failed(a),
         Err(_) => LeafCheck::Failed(tlskit::Alert::IllegalParameter),
     }
@@ -333,6 +335,7 @@ pub fn client_credential(
             *k,
             tlskit_io::random::boxed(),
         )),
+        _ => return Err("this kind of key cannot sign a CertificateVerify here".to_owned()),
     };
     Ok(tlskit::auth::ClientCredential::new(chain, signer))
 }

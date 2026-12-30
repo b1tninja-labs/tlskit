@@ -40,6 +40,7 @@ const MAX_KEPT_TICKETS: usize = 8;
 
 /// What the caller decides about resumption for one connection (off unless this is given).
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct ResumeConfig {
     /// The ticket to offer, moved out of a [`SessionStore`] (a TLS 1.3 ticket is single use). Its server name must
     /// equal [`Config::server_name`].
@@ -51,6 +52,14 @@ pub struct ResumeConfig {
     ///
     /// [`Handshake::take_tickets`]: crate::tls13::Handshake::take_tickets
     pub store_tickets: bool,
+}
+
+impl ResumeConfig {
+    crate::setters! {
+        with_ticket => ticket: Option<Ticket13>,
+        with_now_ms => now_ms: u64,
+        with_store_tickets => store_tickets: bool,
+    }
 }
 
 impl ResumeConfig {
@@ -79,6 +88,7 @@ impl ResumeConfig {
 /// neither. It goes to [`crate::tls13::Handshake::new_with_psks`] or [`crate::tls13::Client::new_with_psks`], next to a
 /// [`ResumeConfig`] (whose ticket, if any, is offered first).
 #[derive(Debug, Default)]
+#[non_exhaustive]
 pub struct PskConfig {
     /// Externally provisioned PSKs to offer, after the ticket of the [`ResumeConfig`] (if one is given), in this order.
     /// Their KDF hash must be the hash of one of the offered cipher suites. The caller's clock does not matter for
@@ -103,6 +113,15 @@ pub struct PskConfig {
     /// least 16 octets (section 7; entropy is the caller's). No ticket of such a connection is kept: a resumption
     /// PSK is never listed beside the extension (section 5.1) and every connection here uses the external PSK.
     pub with_certificate: bool,
+}
+
+impl PskConfig {
+    crate::setters! {
+        with_external => external: Vec<ExternalPsk>,
+        with_psk_only => psk_only: bool,
+        with_early_data => early_data: bool,
+        with_certificate => with_certificate: bool,
+    }
 }
 
 /// One PSK the client may offer.

@@ -156,10 +156,7 @@ fn wrong_key_peer(stream: TcpStream) {
             .into_signer(tlskit_io::random::boxed())
             .expect("signer")
     };
-    let t13 = tls13_server::ServerConfig {
-        certificate_chain: chain.clone(),
-        ..Default::default()
-    };
+    let t13 = tls13_server::ServerConfig::default().with_certificate_chain(chain.clone());
     let credential = tls12_server::Credential::ecdhe(chain, Box::new(signer()));
     let server = tls::Server::new(
         Some(tls::ServerTls13::new(t13, signer())),
@@ -356,10 +353,7 @@ fn exit_codes() {
         use tlskit_io::clock::MonotonicClock;
         use tlskit_io::tcp::TcpDriver;
         let (s, _) = rude.accept().unwrap();
-        let cfg = ServerConfig {
-            certificate_chain: vec![vec![0x30, 3, 2, 1, 0]],
-            ..ServerConfig::default()
-        };
+        let cfg = ServerConfig::default().with_certificate_chain(vec![vec![0x30, 3, 2, 1, 0]]);
         let inputs = tlskit_io::random::server_inputs(&cfg.groups).unwrap();
         let signer = EcdsaSigner::p256(p256::SecretKey::from_random_octets(&[0x42; 32]).unwrap());
         let mut d = TcpDriver::new(

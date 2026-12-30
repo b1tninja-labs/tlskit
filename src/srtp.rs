@@ -84,6 +84,7 @@ impl ProtectionProfile {
 
 /// What a client offers (RFC 5764 section 4.1.1).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Offer {
     /// The profiles, most preferred first. At least one.
     pub profiles: Vec<ProtectionProfile>,
@@ -92,8 +93,16 @@ pub struct Offer {
     pub mki: Vec<u8>,
 }
 
+impl Offer {
+    crate::setters! {
+        with_profiles => profiles: Vec<ProtectionProfile>,
+        with_mki => mki: Vec<u8>,
+    }
+}
+
 /// How a server answers an offer.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Policy {
     /// The profiles the server takes, most preferred first: the first one the client offered is chosen. With none in
     /// common the extension is not answered (RFC 5764 section 4.1.1), so a server that requires SRTP must look at the
@@ -104,8 +113,16 @@ pub struct Policy {
     pub use_mki: bool,
 }
 
+impl Policy {
+    crate::setters! {
+        with_profiles => profiles: Vec<ProtectionProfile>,
+        with_use_mki => use_mki: bool,
+    }
+}
+
 /// What was negotiated.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Negotiated {
     /// The profile the server chose.
     pub profile: ProtectionProfile,

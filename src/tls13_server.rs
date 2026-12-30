@@ -83,7 +83,7 @@ use core::fmt;
 use crate::auth::{
     Authenticator, CertificateEntryExtensions, CertificateType, ChainFit, ClientAuth,
     ClientAuthConfig, ClientAuthMode, ProtocolVersion, RawPublicKeyAuth, SignatureScheme, Verdict,
-    chain_fit,
+    chain_fit, settle,
 };
 use crate::ct;
 use crate::error::{Alert, Error, Result};
@@ -174,6 +174,7 @@ impl<S: Signer> crate::auth::ClientSigner for SingleSchemeSigner<S> {
 
 /// One entry of the EncryptedExtensions list, in the order the caller wants them on the wire.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ServerExtension {
     /// The empty `server_name` acknowledgement (RFC 6066, section 3); sent only when the client sent a name.
     ServerName,
@@ -206,6 +207,7 @@ pub enum ServerExtension {
 /// abort with a fatal `unrecognized_name(112)` or continue; a warning-level alert is NOT RECOMMENDED because the
 /// client's reaction to it is unpredictable, so this server never sends one).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum UnrecognizedNamePolicy {
     /// Abort the handshake with a fatal `unrecognized_name` alert (the default).
     #[default]
@@ -220,6 +222,7 @@ pub enum UnrecognizedNamePolicy {
 ///
 /// The chain is opaque (the engines parse no X.509, decision D8), so what a credential is *for* is stated by the caller
 /// in the fields below.
+#[non_exhaustive]
 pub struct ServerCredential<S> {
     /// The chain, leaf first, as opaque DER octets.
     pub chain: Vec<Vec<u8>>,
@@ -257,6 +260,14 @@ pub struct ServerCredential<S> {
     /// that offered that extension (RFC 6962 section 3.3.1: only to such a client). Never parsed here. `None`, or an
     /// empty list: nothing is sent.
     pub sct_list: Option<Vec<u8>>,
+}
+
+impl<S> ServerCredential<S> {
+    crate::setters! {
+        with_chain => chain: Vec<Vec<u8>>,
+        with_signer => signer: S,
+        with_sct_list => sct_list: Option<Vec<u8>>,
+    }
 }
 
 impl<S: Signer> ServerCredential<S> {
@@ -330,6 +341,7 @@ impl<S> fmt::Debug for ServerCredential<S> {
 
 /// What a [`CredentialSelector`] is told about a ClientHello.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct CredentialRequest {
     /// The `host_name` of the client's `server_name`, when it sent one.
     pub server_name: Option<String>,
@@ -352,6 +364,28 @@ pub struct CredentialRequest {
     pub unrecognized_name: UnrecognizedNamePolicy,
 }
 
+impl Default for CredentialRequest {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CredentialRequest {
+    /// A request that asks for nothing. For testing a `CredentialSelector`.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            server_name: None,
+            signature_algorithms: Vec::new(),
+            signature_algorithms_cert: None,
+            status_request: false,
+            server_certificate_types: None,
+            certificate_authorities: None,
+            unrecognized_name: UnrecognizedNamePolicy::default(),
+        }
+    }
+}
+
 impl CredentialRequest {
     /// The schemes the client accepts in the signatures of certificates: its `signature_algorithms_cert`, and when
     /// it sent none its `signature_algorithms` (RFC 9846 section 4.3.3: without the extension the handshake list
@@ -366,6 +400,7 @@ impl CredentialRequest {
 
 /// What a [`CredentialSelector`] is told about one candidate, in the order the caller gave the credentials.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct CredentialInfo<'a> {
     /// [`ServerCredential::server_names`].
     pub server_names: &'a [String],
@@ -383,14 +418,39 @@ pub struct CredentialInfo<'a> {
     pub has_raw_public_key: bool,
 }
 
+impl<'a> CredentialInfo<'a> {
+    /// A credential with nothing but its names and scheme. For testing a `CredentialSelector`.
+    #[must_use]
+    pub fn new(server_names: &'a [String], scheme: SignatureScheme) -> Self {
+        Self {
+            server_names,
+            scheme,
+            chain_signature_schemes: &[],
+            issuers: &[],
+            has_ocsp_response: false,
+            has_certificate_chain: false,
+            has_raw_public_key: false,
+        }
+    }
+}
+
 /// A selector's answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct CredentialChoice {
     /// The index of the chosen credential among the candidates.
     pub index: usize,
     /// The choice used the client's `server_name` (the engine then acknowledges it with an empty `server_name` in
     /// EncryptedExtensions, RFC 6066 section 3).
     pub name_used: bool,
+}
+
+impl CredentialChoice {
+    /// A selector's answer.
+    #[must_use]
+    pub fn new(index: usize, name_used: bool) -> Self {
+        Self { index, name_used }
+    }
 }
 
 /// The caller's hook that chooses the certificate chain by what the client said (RFC 9846 section 4.5.1.2: the
@@ -527,6 +587,7 @@ impl CredentialSelector for NameSelector {
 
 /// What the caller chooses for a server connection.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct ServerConfig {
     /// The cipher suites the server accepts, most preferred first (the server's preference decides).
     pub cipher_suites: Vec<CipherSuite>,
@@ -575,6 +636,25 @@ pub struct ServerConfig {
     pub record_size_limit: Option<u16>,
 }
 
+impl ServerConfig {
+    crate::setters! {
+        with_cipher_suites => cipher_suites: Vec<CipherSuite>,
+        with_groups => groups: Vec<NamedGroup>,
+        with_certificate_chain => certificate_chain: Vec<Vec<u8>>,
+        with_server_names => server_names: Vec<String>,
+        with_require_server_name => require_server_name: bool,
+        with_alpn => alpn: Vec<Vec<u8>>,
+        with_extensions => extensions: Vec<ServerExtension>,
+        with_unrecognized_name => unrecognized_name: UnrecognizedNamePolicy,
+        with_retry_cookie => retry_cookie: Option<Vec<u8>>,
+        with_max_skipped_early_data => max_skipped_early_data: usize,
+        with_key_log => key_log: Option<KeyLog>,
+        with_client_auth => client_auth: Option<ClientAuthConfig>,
+        with_client_certificate_types => client_certificate_types: Vec<CertificateType>,
+        with_record_size_limit => record_size_limit: Option<u16>,
+    }
+}
+
 impl Default for ServerConfig {
     /// The three TLS 1.3 suites, the groups X25519, secp256r1 and secp384r1, the `server_name` and ALPN answers, no
     /// cookie. The certificate chain is empty and must be filled in.
@@ -610,6 +690,7 @@ impl Default for ServerConfig {
 ///
 /// Every field must come from a cryptographically secure source and be used for one connection only (RFC 9846,
 /// 4.3.8 forbids reusing a key share).
+#[non_exhaustive]
 pub struct ServerInputs {
     /// `ServerHello.random`: independent of `ClientHello.random`, never a HelloRetryRequest value or a downgrade
     /// sentinel (which [`ServerHandshake::new`] refuses).
@@ -620,6 +701,28 @@ pub struct ServerInputs {
     pub p256_secret: Option<[u8; 32]>,
     /// The secp384r1 private scalar, needed when the group is in [`ServerConfig::groups`].
     pub p384_secret: Option<[u8; 48]>,
+}
+
+impl ServerInputs {
+    /// `random` with no key share secrets. [`ServerInputs::from_random`] draws them all.
+    #[must_use]
+    pub fn new(random: [u8; 32]) -> Self {
+        Self {
+            random,
+            x25519_secret: None,
+            p256_secret: None,
+            p384_secret: None,
+        }
+    }
+}
+
+impl ServerInputs {
+    crate::setters! {
+        with_random => random: [u8; 32],
+        with_x25519_secret => x25519_secret: Option<[u8; 32]>,
+        with_p256_secret => p256_secret: Option<[u8; 32]>,
+        with_p384_secret => p384_secret: Option<[u8; 48]>,
+    }
 }
 
 impl ServerInputs {
@@ -1703,17 +1806,13 @@ impl<S: Signer> ServerHandshake<S> {
         let chain: Vec<&[u8]> = c.entries.iter().map(|(d, _)| *d).collect();
         self.entries_pending = crate::tls13_msg::owned_entry_extensions(&c.entries);
         if let Some(auth) = self.authenticator.as_mut() {
-            let verdict = auth.on_client_certificate_extensions(&CertificateEntryExtensions {
+            auth.on_client_certificate_extensions(&CertificateEntryExtensions {
                 version: ProtocolVersion::Tls13,
                 server_name: self.server_name.as_deref(),
                 certificates: chain.clone(),
                 entries: &self.entries_pending,
-            });
-            match verdict {
-                Verdict::Accept => {}
-                Verdict::Reject(a) => return Err(alert(a)),
-                Verdict::Defer => return Err(alert(Alert::InternalError)),
-            }
+            })
+            .map_err(alert)?;
         }
         Ok(Some(chain))
     }
@@ -1735,6 +1834,12 @@ impl<S: Signer> ServerHandshake<S> {
             return Err(alert(Alert::InternalError));
         };
         let certificates: Vec<&[u8]> = chain.iter().map(Vec::as_slice).collect();
+        let digest = crate::sigverify::handshake_digest(
+            ProtocolVersion::Tls13,
+            SignatureScheme(scheme),
+            &content,
+            signature,
+        );
         let verdict = if self.client_cert_type == CertificateType::RAW_PUBLIC_KEY {
             auth.authenticate_client_raw_public_key(&RawPublicKeyAuth {
                 version: ProtocolVersion::Tls13,
@@ -1754,8 +1859,8 @@ impl<S: Signer> ServerHandshake<S> {
                 signature,
             })
         };
-        match verdict {
-            Verdict::Accept => {}
+        match settle(verdict, &digest, chain.first().map(Vec::as_slice)) {
+            Verdict::Accept(_) => {}
             Verdict::Reject(a) => return Err(alert(a)),
             Verdict::Defer => return Err(alert(Alert::InternalError)),
         }

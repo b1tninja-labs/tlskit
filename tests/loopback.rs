@@ -25,7 +25,7 @@ use tlskit::auth::SignatureScheme;
 use tlskit::resume::{
     MemorySessionStore, NewSessionTicket, Policy12, Session12, SessionStore, Ticket12, Ticket13,
 };
-use tlskit::tls::{ConfigBuilder, ExtendedMainSecret, ProtocolVersion};
+use tlskit::tls::{ExtendedMainSecret, ProtocolVersion};
 use tlskit::tls12::{Client as Client12, Config as Config12, Resume12};
 use tlskit::tls12_msg::CipherSuite as Suite12;
 use tlskit::tls12_server::{Credential, Server as Server12, ServerConfig as ServerConfig12};
@@ -317,12 +317,10 @@ fn cfg13(suite: u16, shares: &[u16]) -> Config13 {
 /// `modes`: the `psk_key_exchange_modes` the client lists (`None`: the extension is not sent, unless a ticket is
 /// offered, when the engine adds `psk_dhe_ke` itself).
 fn cfg13_with(suites: &[u16], shares: &[u16], modes: Option<Vec<u8>>) -> Config13 {
-    let mut cfg = Config13 {
-        server_name: Some(NAME.into()),
-        cipher_suites: suites.iter().copied().map(CipherSuite).collect(),
-        key_share_groups: shares.iter().copied().map(NamedGroup).collect(),
-        ..Config13::default()
-    };
+    let mut cfg = Config13::default()
+        .with_server_name(Some(NAME.into()))
+        .with_cipher_suites(suites.iter().copied().map(CipherSuite).collect())
+        .with_key_share_groups(shares.iter().copied().map(NamedGroup).collect());
     // A client that wants tickets says so (RFC 9846 4.3.9), also when it has no ticket to offer.
     if let Some(m) = modes {
         cfg.extensions.push(ClientExtension::PskKeyExchangeModes(m));
@@ -335,13 +333,10 @@ fn client13(suite: u16, shares: &[u16], resume: ResumeConfig) -> W<Client13<Test
 }
 
 fn client13_cfg(cfg: Config13, resume: ResumeConfig) -> W<Client13<TestAuth>> {
-    let inputs = ClientInputs {
-        random: [0x31; 32],
-        legacy_session_id: Vec::new(),
-        x25519_secret: Some([0x32; 32]),
-        p256_secret: Some([0x33; 32]),
-        p384_secret: Some([0x34; 48]),
-    };
+    let inputs = ClientInputs::new([0x31; 32], Vec::new())
+        .with_x25519_secret(Some([0x32; 32]))
+        .with_p256_secret(Some([0x33; 32]))
+        .with_p384_secret(Some([0x34; 48]));
     w(Client13::new_with_resumption(cfg, inputs, TestAuth::default(), resume).expect("client"))
 }
 
@@ -362,18 +357,14 @@ fn server13_with(
     groups: &[u16],
     resume: Option<Resumption13>,
 ) -> Result<Server13<Sig13>> {
-    let cfg = ServerConfig13 {
-        cipher_suites: vec![CipherSuite(suite)],
-        groups: groups.iter().copied().map(NamedGroup).collect(),
-        certificate_chain: fake_chain(),
-        ..ServerConfig13::default()
-    };
-    let inputs = ServerInputs {
-        random: [0x5a; 32],
-        x25519_secret: Some([0x21; 32]),
-        p256_secret: Some([0x22; 32]),
-        p384_secret: Some([0x23; 48]),
-    };
+    let cfg = ServerConfig13::default()
+        .with_cipher_suites(vec![CipherSuite(suite)])
+        .with_groups(groups.iter().copied().map(NamedGroup).collect())
+        .with_certificate_chain(fake_chain());
+    let inputs = ServerInputs::new([0x5a; 32])
+        .with_x25519_secret(Some([0x21; 32]))
+        .with_p256_secret(Some([0x22; 32]))
+        .with_p384_secret(Some([0x23; 48]));
     let mut s = Server13::new(cfg, inputs, Sig13)?;
     if let Some(r) = resume {
         s = s.with_resumption(r)?;
@@ -807,12 +798,10 @@ fn tls13_replayed_ticket_without_a_ledger_resumes_twice() {
 // ------------------------------------------------------------------------------------------------ TLS 1.2 peers
 
 fn cfg12(suite: u16, group: u16) -> Config12 {
-    Config12 {
-        server_name: Some(NAME.into()),
-        cipher_suites: vec![Suite12(suite)],
-        groups: vec![tlskit::tls12_msg::NamedGroup(group)],
-        ..Config12::default()
-    }
+    Config12::default()
+        .with_server_name(Some(NAME.into()))
+        .with_cipher_suites(vec![Suite12(suite)])
+        .with_groups(vec![tlskit::tls12_msg::NamedGroup(group)])
 }
 
 fn rsa_chain() -> Vec<Vec<u8>> {
@@ -857,13 +846,11 @@ fn facade(
     ems: ExtendedMainSecret,
     seed: u64,
 ) -> W<tlskit::tls::Client<FAuth>> {
-    let mut b = ConfigBuilder {
-        server_name: Some(NAME.into()),
-        floor,
-        ceiling,
-        extended_main_secret: ems,
-        ..tlskit::tls::Config::builder()
-    };
+    let mut b = tlskit::tls::Config::builder()
+        .with_server_name(Some(NAME.into()))
+        .with_floor(floor)
+        .with_ceiling(ceiling)
+        .with_extended_main_secret(ems);
     // The suites must fit the version range: TLS 1.3 suites need the ceiling, TLS 1.2 suites need a lower floor.
     b.cipher_suites.retain(|s| {
         let is13 = (0x1301..=0x1305).contains(s);
@@ -947,11 +934,9 @@ fn tls12_client_server_loopback() {
     .collect();
     let mut both = Config12::default().with_cbc_suites();
     both.server_name = Some(NAME.into());
-    let only = Config12 {
-        cipher_suites: cbc,
-        server_name: Some(NAME.into()),
-        ..Config12::default()
-    };
+    let only = Config12::default()
+        .with_cipher_suites(cbc)
+        .with_server_name(Some(NAME.into()));
     let mut c = client12(only, 5, None);
     let mut s = server12(creds12(), None);
     assert!(run(&mut c, &mut s, usize::MAX).is_err());
@@ -967,11 +952,9 @@ fn tls12_client_server_loopback() {
     exchange(&mut c, &mut s, 1000);
 
     // RSA key transport only behind both flags.
-    let mut cc = Config12 {
-        server_name: Some(NAME.into()),
-        cipher_suites: vec![Suite12::RSA_AES_128_GCM_SHA256],
-        ..Config12::default()
-    };
+    let mut cc = Config12::default()
+        .with_server_name(Some(NAME.into()))
+        .with_cipher_suites(vec![Suite12::RSA_AES_128_GCM_SHA256]);
     cc.allow_rsa_key_transport = true;
     let mut c = client12(cc.clone(), 6, None);
     let mut s = server12(creds12().with_rsa_key_transport(), None);
@@ -999,12 +982,10 @@ fn policy() -> Policy12 {
 }
 
 fn res12(cache: Option<&SessionCache12>, key: bool, now: u64) -> Resumption12 {
-    Resumption12 {
-        cache: cache.cloned(),
-        ticket_keys: key.then(|| ticket_key().into()),
-        now_ms: now,
-        ..Resumption12::default()
-    }
+    Resumption12::default()
+        .with_cache(cache.cloned())
+        .with_ticket_keys(key.then(|| ticket_key().into()))
+        .with_now_ms(now)
 }
 
 /// A first connection that leaves a session in `store`.
@@ -1369,10 +1350,7 @@ fn tls12_resumption_and_the_extended_main_secret() {
     let master: [u8; 48] = real.main_secret.as_bytes().try_into().unwrap();
     let id = real.session_id.clone();
     let claim = |ems: bool| Session12::new(&id, &master, suite, ems, NAME, T0).unwrap();
-    let lenient = Policy12 {
-        allow_legacy_without_ems: true,
-        ..policy()
-    };
+    let lenient = policy().with_allow_legacy_without_ems(true);
     let attempt = |client_ems: bool, server_ems: bool, allow: bool| {
         let cache = cache_support::cache12(4);
         cache.insert(&id, &master, suite, server_ems, T0, Some(NAME));

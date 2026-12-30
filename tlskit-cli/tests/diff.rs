@@ -14,7 +14,7 @@
 mod support;
 
 use std::io::Read;
-use std::net::{SocketAddr, TcpListener, ToSocketAddrs};
+use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1481,22 +1481,29 @@ fn concurrency_bounds_the_connections_in_flight() {
     // connections were open at once.
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let target = l.local_addr().unwrap().to_string();
-    let open = Arc::new(AtomicUsize::new(0));
     let most = Arc::new(AtomicUsize::new(0));
     let total = Arc::new(AtomicUsize::new(0));
-    let (o, m, t) = (open.clone(), most.clone(), total.clone());
+    let (m, t) = (most.clone(), total.clone());
     std::thread::spawn(move || {
+        let mut open: Vec<TcpStream> = Vec::new();
         for s in l.incoming() {
-            let Ok(mut s) = s else { break };
-            let (o, m, t) = (o.clone(), m.clone(), t.clone());
-            std::thread::spawn(move || {
-                t.fetch_add(1, Ordering::SeqCst);
-                let now = o.fetch_add(1, Ordering::SeqCst) + 1;
-                m.fetch_max(now, Ordering::SeqCst);
-                let mut sink = Vec::new();
-                let _ = s.read_to_end(&mut sink);
-                o.fetch_sub(1, Ordering::SeqCst);
+            let Ok(s) = s else { break };
+            s.set_nonblocking(true).unwrap();
+            // One thread counts, and looks for closed connections first: a close the tool made before this connect is
+            // already in the socket, whereas a thread per connection may not have been scheduled to see it yet.
+            open.retain_mut(|c| {
+                let mut sink = [0; 4096];
+                loop {
+                    match c.read(&mut sink) {
+                        Ok(0) => break false,
+                        Ok(_) => {}
+                        Err(e) => break e.kind() == std::io::ErrorKind::WouldBlock,
+                    }
+                }
             });
+            open.push(s);
+            t.fetch_add(1, Ordering::SeqCst);
+            m.fetch_max(open.len(), Ordering::SeqCst);
         }
     });
     let targets = vec![target.as_str(); 6];

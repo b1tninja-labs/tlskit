@@ -664,13 +664,7 @@ fn the_environment_names_the_sources_instead_of_the_system_location() {
 
     // SSL_CERT_FILE: that file and nothing of the system.
     let chosen = roots::system_sources(Os::Linux, Some(&s(&file)), None, &root).unwrap();
-    assert_eq!(
-        chosen,
-        [Source {
-            path: file.clone(),
-            origin: Origin::EnvFile
-        }]
-    );
+    assert_eq!(chosen, [Source::new(file.clone(), Origin::EnvFile)]);
     assert_eq!(
         roots::load_sources(&chosen).unwrap().anchors[0].der,
         der("p256.crt.pem")
@@ -682,10 +676,7 @@ fn the_environment_names_the_sources_instead_of_the_system_location() {
     let chosen =
         roots::system_sources(Os::Linux, Some("/x/mine.pem"), Some("/x/d1::/x/d2:"), &root)
             .unwrap();
-    let want = |path: &str, origin| Source {
-        path: PathBuf::from(path),
-        origin,
-    };
+    let want = |path: &str, origin| Source::new(PathBuf::from(path), origin);
     assert_eq!(
         chosen,
         [
@@ -696,18 +687,9 @@ fn the_environment_names_the_sources_instead_of_the_system_location() {
     );
     // Every one of them is read, in that order, as one set.
     let chosen = [
-        Source {
-            path: file.clone(),
-            origin: Origin::EnvFile,
-        },
-        Source {
-            path: d1,
-            origin: Origin::EnvDir,
-        },
-        Source {
-            path: d2,
-            origin: Origin::EnvDir,
-        },
+        Source::new(file.clone(), Origin::EnvFile),
+        Source::new(d1, Origin::EnvDir),
+        Source::new(d2, Origin::EnvDir),
     ];
     let loaded = roots::load_sources(&chosen).unwrap();
     let ders: Vec<&[u8]> = loaded.anchors.iter().map(|a| a.der.as_slice()).collect();

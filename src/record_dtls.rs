@@ -613,6 +613,7 @@ const EPOCH0_RECENT: usize = 64;
 
 /// A record accepted by [`DtlsReceiver`].
 #[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct DtlsReceived {
     /// The epoch it arrived in.
     pub epoch: u16,
@@ -678,6 +679,7 @@ pub enum DiscardReason {
 
 /// The result of [`DtlsReceiver::open_datagram`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct DatagramOutput {
     /// The accepted records, in datagram order.
     pub records: Vec<DtlsReceived>,

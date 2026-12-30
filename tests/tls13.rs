@@ -65,7 +65,7 @@ impl Authenticator for EcAuth {
         }
         let d = sha256(a.signed_content);
         match tlskit::ecdsa::p256::verify_der(&self.key, &d, a.signature) {
-            Ok(()) => Verdict::Accept,
+            Ok(()) => Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified()),
             Err(_) => Verdict::Reject(Alert::DecryptError),
         }
     }
@@ -74,27 +74,18 @@ impl Authenticator for EcAuth {
 // ------------------------------------------------------------------ harness
 
 fn inputs() -> ClientInputs {
-    ClientInputs {
-        random: [0x11; 32],
-        legacy_session_id: Vec::new(),
-        x25519_secret: Some([0x22; 32]),
-        p256_secret: Some([0x33; 32]),
-        p384_secret: Some([0x44; 48]),
-    }
+    ClientInputs::new([0x11; 32], Vec::new())
+        .with_x25519_secret(Some([0x22; 32]))
+        .with_p256_secret(Some([0x33; 32]))
+        .with_p384_secret(Some([0x44; 48]))
 }
 
 fn base_config() -> Config {
-    Config {
-        server_name: Some("example.test".into()),
-        ..Config::default()
-    }
+    Config::default().with_server_name(Some("example.test".into()))
 }
 
 fn config_for(group: u16) -> Config {
-    Config {
-        key_share_groups: vec![NamedGroup(group)],
-        ..base_config()
-    }
+    base_config().with_key_share_groups(vec![NamedGroup(group)])
 }
 
 struct Conn {
@@ -262,15 +253,13 @@ fn client_hello_encode() {
         assert_eq!(kx[0], 4);
     }
     // Several shares, in the order of the configuration; PSK key exchange modes only when listed.
-    let cfg = Config {
-        key_share_groups: vec![NamedGroup::X25519, NamedGroup::SECP384R1],
-        extensions: {
+    let cfg = base_config()
+        .with_key_share_groups(vec![NamedGroup::X25519, NamedGroup::SECP384R1])
+        .with_extensions({
             let mut e = Config::default().extensions;
             e.push(ClientExtension::PskKeyExchangeModes(vec![1]));
             e
-        },
-        ..base_config()
-    };
+        });
     let mut h = Handshake::new(cfg, inputs(), ec_auth(None)).unwrap();
     let ch = parse_client_hello(&take_hello(&mut h));
     let gs: Vec<u16> = ch.shares().iter().map(|(g, _)| *g).collect();
@@ -279,10 +268,7 @@ fn client_hello_encode() {
     // Compatibility mode needs a 32-octet legacy_session_id and echoes it.
     let mut inp = inputs();
     inp.legacy_session_id = vec![0xab; 32];
-    let cfg = Config {
-        compatibility_mode: true,
-        ..base_config()
-    };
+    let cfg = base_config().with_compatibility_mode(true);
     let mut h = Handshake::new(cfg, inp, ec_auth(None)).unwrap();
     assert_eq!(
         parse_client_hello(&take_hello(&mut h)).session_id,
@@ -298,26 +284,20 @@ fn client_hello_configuration_is_validated() {
     inp.p256_secret = None;
     assert!(bad(config_for(0x0017), inp).is_some());
     // A key share group the client does not list in supported_groups.
-    let cfg = Config {
-        supported_groups: vec![0x0017],
-        key_share_groups: vec![NamedGroup::X25519],
-        ..base_config()
-    };
+    let cfg = base_config()
+        .with_supported_groups(vec![0x0017])
+        .with_key_share_groups(vec![NamedGroup::X25519]);
     assert!(bad(cfg, inputs()).is_some());
     // A group this crate cannot make a share for.
-    let cfg = Config {
-        supported_groups: vec![0x001f],
-        key_share_groups: vec![NamedGroup(0x001f)],
-        ..base_config()
-    };
+    let cfg = base_config()
+        .with_supported_groups(vec![0x001f])
+        .with_key_share_groups(vec![NamedGroup(0x001f)]);
     assert!(matches!(bad(cfg, inputs()), Some(Error::Unsupported(_))));
     // secp521r1 and the finite-field groups are implemented, but the share needs its secret (`ExtraSecrets`).
     for g in [0x0019u16, 0x0100] {
-        let cfg = Config {
-            supported_groups: vec![g],
-            key_share_groups: vec![NamedGroup(g)],
-            ..base_config()
-        };
+        let cfg = base_config()
+            .with_supported_groups(vec![g])
+            .with_key_share_groups(vec![NamedGroup(g)]);
         assert!(
             matches!(bad(cfg, inputs()), Some(Error::Invalid(_))),
             "{g:#06x}"
@@ -327,59 +307,35 @@ fn client_hello_configuration_is_validated() {
     let mut inp = inputs();
     inp.legacy_session_id = vec![1; 32];
     assert!(bad(base_config(), inp).is_some());
-    let cfg = Config {
-        compatibility_mode: true,
-        ..base_config()
-    };
+    let cfg = base_config().with_compatibility_mode(true);
     assert!(bad(cfg, inputs()).is_some());
     // A cipher suite of TLS 1.2, none at all.
-    let cfg = Config {
-        cipher_suites: vec![CipherSuite(0xc02f)],
-        ..base_config()
-    };
+    let cfg = base_config().with_cipher_suites(vec![CipherSuite(0xc02f)]);
     assert!(matches!(bad(cfg, inputs()), Some(Error::Unsupported(_))));
-    let cfg = Config {
-        cipher_suites: vec![],
-        ..base_config()
-    };
+    let cfg = base_config().with_cipher_suites(vec![]);
     assert!(bad(cfg, inputs()).is_some());
     // Duplicate extension entries; padding that is not last; a mandatory extension missing; pre_shared_key and
     // early_data are never offered; an empty signature_algorithms.
     let mut e = Config::default().extensions;
     e.push(ClientExtension::ServerName);
-    let cfg = Config {
-        extensions: e,
-        ..base_config()
-    };
+    let cfg = base_config().with_extensions(e);
     assert!(bad(cfg, inputs()).is_some());
     let mut e = Config::default().extensions;
     e.insert(0, ClientExtension::PaddingAfterRetry(300));
-    let cfg = Config {
-        extensions: e,
-        ..base_config()
-    };
+    let cfg = base_config().with_extensions(e);
     assert!(bad(cfg, inputs()).is_some());
-    let cfg = Config {
-        extensions: vec![ClientExtension::ServerName],
-        ..base_config()
-    };
+    let cfg = base_config().with_extensions(vec![ClientExtension::ServerName]);
     assert!(bad(cfg, inputs()).is_some());
     for typ in [41u16, 42, 49] {
         let mut e = Config::default().extensions;
         e.push(ClientExtension::Raw { typ, data: vec![0] });
-        let cfg = Config {
-            extensions: e,
-            ..base_config()
-        };
+        let cfg = base_config().with_extensions(e);
         assert!(
             matches!(bad(cfg, inputs()), Some(Error::Unsupported(_))),
             "{typ}"
         );
     }
-    let cfg = Config {
-        signature_algorithms: vec![],
-        ..base_config()
-    };
+    let cfg = base_config().with_signature_algorithms(vec![]);
     assert!(bad(cfg, inputs()).is_some());
     // An out-of-range P-256 scalar is refused rather than reduced.
     let mut inp = inputs();
@@ -637,17 +593,14 @@ fn encrypted_extensions_and_certificate_flow() {
     assert_eq!(a.content.len(), 98 + 32);
     assert!(c.h.poll().is_none());
     // Extensions the caller offered are surfaced, in order.
-    let cfg = Config {
-        extensions: {
-            let mut e = Config::default().extensions;
-            e.push(ClientExtension::Raw {
-                typ: 16,
-                data: vec![0, 3, 2, b'h', b'2'],
-            });
-            e
-        },
-        ..config_for(0x001d)
-    };
+    let cfg = config_for(0x001d).with_extensions({
+        let mut e = Config::default().extensions;
+        e.push(ClientExtension::Raw {
+            typ: 16,
+            data: vec![0, 3, 2, b'h', b'2'],
+        });
+        e
+    });
     let mut c = conn_with(cfg, inputs(), 0x1301, 0x001d, ec_auth(None));
     after_server_hello(&mut c);
     let ee =
@@ -812,10 +765,7 @@ fn certificate_verify_checks() {
         0x0401u16, 0x0501, 0x0201, 0x0203, 0x0804, 0x0807, 0x0000, 0xffff,
     ] {
         let mut c = conn_with(
-            Config {
-                signature_algorithms: vec![0x0403, 0x0401, 0x0201, 0x0203],
-                ..config_for(0x001d)
-            },
+            config_for(0x001d).with_signature_algorithms(vec![0x0403, 0x0401, 0x0201, 0x0203]),
             inputs(),
             0x1301,
             0x001d,
@@ -1082,10 +1032,7 @@ fn suites_and_groups() {
     }
     // The server picks the second suite the client lists, the third, and each is accepted; one the client did not
     // list is refused (server_hello_checks). Restricting the client's list changes what is accepted.
-    let cfg = Config {
-        cipher_suites: vec![CipherSuite::CHACHA20_POLY1305_SHA256],
-        ..config_for(0x001d)
-    };
+    let cfg = config_for(0x001d).with_cipher_suites(vec![CipherSuite::CHACHA20_POLY1305_SHA256]);
     let mut c = conn_with(cfg, inputs(), 0x1301, 0x001d, ec_auth(None));
     let ch = parse_client_hello(&c.ch_bytes);
     assert_eq!(ch.suites, [0x1303]);
@@ -1209,10 +1156,7 @@ fn hello_retry_request_checks() {
     hrr_rejected(|p| set_ext(p, 41, vec![0, 0]), Alert::IllegalParameter);
     // Offered and listed but a group the crate has no key generator for (secp521r1 in the list, no secret).
     let mut c = conn_with(
-        Config {
-            supported_groups: vec![0x001d, 0x0019],
-            ..config_for(0x001d)
-        },
+        config_for(0x001d).with_supported_groups(vec![0x001d, 0x0019]),
         inputs(),
         0x1301,
         0x001d,
@@ -1335,10 +1279,8 @@ fn client_certificate_unsupported() {
         Alert::AccessDenied,
         Alert::CertificateRequired,
     ] {
-        let cfg = Config {
-            certificate_request: CertificateRequestPolicy::Abort(alert),
-            ..config_for(0x001d)
-        };
+        let cfg =
+            config_for(0x001d).with_certificate_request(CertificateRequestPolicy::Abort(alert));
         let mut c = conn_with(cfg, inputs(), 0x1301, 0x001d, ec_auth(None));
         server_to_certificate(&mut c);
         let cr = c.s.certificate_request(&[], true);
@@ -1383,14 +1325,11 @@ fn early_data_is_not_sent() {
     // among the actions of a full handshake (decision D5).
     for cfg in [
         base_config(),
-        Config {
-            extensions: {
-                let mut e = Config::default().extensions;
-                e.push(ClientExtension::PskKeyExchangeModes(vec![0, 1]));
-                e
-            },
-            ..base_config()
-        },
+        base_config().with_extensions({
+            let mut e = Config::default().extensions;
+            e.push(ClientExtension::PskKeyExchangeModes(vec![0, 1]));
+            e
+        }),
     ] {
         let mut c = conn_with(cfg, inputs(), 0x1301, 0x001d, ec_auth(None));
         assert!(c.ch.ext(42).is_none());

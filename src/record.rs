@@ -275,6 +275,7 @@ impl<F: FnMut(&mut [u8]) -> core::result::Result<(), RandomError>> Entropy for F
 /// A record handed up by a TLS receiving half: the real content type (for TLS 1.3 the inner one), the version
 /// field as received (TLS 1.3: `legacy_record_version`, to be ignored) and the plaintext fragment.
 #[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Received {
     /// The content type of the record.
     pub content_type: ContentType,

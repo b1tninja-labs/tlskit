@@ -18,6 +18,7 @@ use x509kit::{Decoded, Extension, GeneralName, Policy, oids};
 
 /// One name from `subjectAltName` that this crate shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SanEntry {
     /// A `dNSName` in RFC 4514 escaped form (x509kit `Escaped`): every control character, C1 included, is written
     /// as `\XX` per UTF-8 octet so it cannot move a terminal cursor.
@@ -28,6 +29,7 @@ pub enum SanEntry {
 
 /// The `basicConstraints` extension.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct BasicConstraints {
     /// `cA`.
     pub ca: bool,
@@ -37,8 +39,21 @@ pub struct BasicConstraints {
     pub critical: bool,
 }
 
+impl BasicConstraints {
+    /// The extension as given.
+    #[must_use]
+    pub fn new(ca: bool, path_len: Option<u64>, critical: bool) -> Self {
+        Self {
+            ca,
+            path_len,
+            critical,
+        }
+    }
+}
+
 /// The display summary of one certificate.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Summary {
     /// 1, 2 or 3; `None` for a version outside those (which the strict reader refuses, so never today).
     pub version: Option<u8>,

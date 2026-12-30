@@ -2305,19 +2305,15 @@ mod early13 {
         /// A server that skips at most `budget` octets, in `server_group`, and a client that sends its first share in
         /// `client_group` (a different group makes the server retry).
         pub fn new(budget: usize, server_group: u16, client_group: u16) -> Self {
-            let cfg = ServerConfig {
-                cipher_suites: vec![tlskit::tls13::CipherSuite(SUITE)],
-                groups: vec![NamedGroup(server_group)],
-                certificate_chain: fake_chain(),
-                max_skipped_early_data: budget,
-                ..ServerConfig::default()
-            };
-            let inputs = ServerInputs {
-                random: [0x5a; 32],
-                x25519_secret: Some([0x21; 32]),
-                p256_secret: Some([0x22; 32]),
-                p384_secret: Some([0x23; 48]),
-            };
+            let cfg = ServerConfig::default()
+                .with_cipher_suites(vec![tlskit::tls13::CipherSuite(SUITE)])
+                .with_groups(vec![NamedGroup(server_group)])
+                .with_certificate_chain(fake_chain())
+                .with_max_skipped_early_data(budget);
+            let inputs = ServerInputs::new([0x5a; 32])
+                .with_x25519_secret(Some([0x21; 32]))
+                .with_p256_secret(Some([0x22; 32]))
+                .with_p384_secret(Some([0x23; 48]));
             let mut early = Tls13Sender::new();
             early
                 .install(Tls13Suite::Aes128GcmSha256, &[0xee; 32])

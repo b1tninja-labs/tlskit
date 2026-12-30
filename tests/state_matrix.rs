@@ -200,11 +200,11 @@ impl Authenticator for Auth {
         if self.defer {
             Verdict::Defer
         } else {
-            Verdict::Accept
+            Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified())
         }
     }
     fn authenticate_client(&mut self, _: &ClientAuth<'_>) -> Verdict {
-        Verdict::Accept
+        Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified())
     }
     fn authenticate_rsa_key_transport(
         &mut self,
@@ -276,15 +276,15 @@ fn early_policy() -> EarlyDataPolicy {
 }
 
 fn server_cfg13(f: F13) -> tls13::ServerConfig {
-    tls13::ServerConfig {
-        cipher_suites: vec![tls13::CipherSuite(0x1301)],
-        groups: vec![if f == F13::Retry {
+    tls13::ServerConfig::default()
+        .with_cipher_suites(vec![tls13::CipherSuite(0x1301)])
+        .with_groups(vec![if f == F13::Retry {
             tls13::NamedGroup(0x0017)
         } else {
             tls13::NamedGroup(0x001d)
-        }],
-        certificate_chain: common::tls13_peer::fake_chain(),
-        client_auth: match f {
+        }])
+        .with_certificate_chain(common::tls13_peer::fake_chain())
+        .with_client_auth(match f {
             F13::ClientAuth => Some(ClientAuthConfig::required()),
             F13::Declined => Some(ClientAuthConfig::optional()),
             F13::PostAuth => {
@@ -293,18 +293,14 @@ fn server_cfg13(f: F13) -> tls13::ServerConfig {
                 Some(c)
             }
             _ => None,
-        },
-        ..tls13::ServerConfig::default()
-    }
+        })
 }
 
 fn server_inputs13() -> tls13::ServerInputs {
-    tls13::ServerInputs {
-        random: [0x5a; 32],
-        x25519_secret: Some([0x21; 32]),
-        p256_secret: Some([0x22; 32]),
-        p384_secret: Some([0x23; 48]),
-    }
+    tls13::ServerInputs::new([0x5a; 32])
+        .with_x25519_secret(Some([0x21; 32]))
+        .with_p256_secret(Some([0x22; 32]))
+        .with_p384_secret(Some([0x23; 48]))
 }
 
 fn server13(f: F13, now: u64) -> tls13::ServerHandshake<Cheap13> {
@@ -322,13 +318,11 @@ fn server13(f: F13, now: u64) -> tls13::ServerHandshake<Cheap13> {
 }
 
 fn config13(f: F13) -> tls13::Config {
-    let mut cfg = tls13::Config {
-        server_name: Some("example.test".into()),
-        cipher_suites: vec![tls13::CipherSuite(0x1301)],
-        key_share_groups: vec![tls13::NamedGroup(0x001d)],
-        compatibility_mode: false,
-        ..tls13::Config::default()
-    };
+    let mut cfg = tls13::Config::default()
+        .with_server_name(Some("example.test".into()))
+        .with_cipher_suites(vec![tls13::CipherSuite(0x1301)])
+        .with_key_share_groups(vec![tls13::NamedGroup(0x001d)])
+        .with_compatibility_mode(false);
     if matches!(f, F13::Resumed | F13::Early | F13::EarlyRejected) {
         cfg.extensions
             .push(ClientExtension::PskKeyExchangeModes(vec![1]));
@@ -340,13 +334,10 @@ fn config13(f: F13) -> tls13::Config {
 }
 
 fn client_inputs13() -> tls13::ClientInputs {
-    tls13::ClientInputs {
-        random: [0x31; 32],
-        legacy_session_id: Vec::new(),
-        x25519_secret: Some([0x32; 32]),
-        p256_secret: Some([0x33; 32]),
-        p384_secret: Some([0x34; 48]),
-    }
+    tls13::ClientInputs::new([0x31; 32], Vec::new())
+        .with_x25519_secret(Some([0x32; 32]))
+        .with_p256_secret(Some([0x33; 32]))
+        .with_p384_secret(Some([0x34; 48]))
 }
 
 fn client13(f: F13) -> tls13::Handshake<Auth> {
@@ -359,11 +350,7 @@ fn client13(f: F13) -> tls13::Handshake<Auth> {
             config13(f),
             client_inputs13(),
             Auth::default(),
-            ResumeConfig {
-                ticket: None,
-                now_ms: T0,
-                store_tickets: true,
-            },
+            ResumeConfig::off().with_now_ms(T0).with_store_tickets(true),
         )
         .unwrap();
         let issuer = if f == F13::Early {
@@ -373,15 +360,11 @@ fn client13(f: F13) -> tls13::Handshake<Auth> {
         };
         ferry13(&mut first, &mut server13(issuer, T0), false);
         let ticket = first.take_tickets().pop().expect("a ticket");
-        let psk = PskConfig {
-            early_data: f != F13::Resumed,
-            ..PskConfig::default()
-        };
-        let resume = ResumeConfig {
-            ticket: Some(ticket),
-            now_ms: T1,
-            store_tickets: true,
-        };
+        let psk = PskConfig::default().with_early_data(f != F13::Resumed);
+        let resume = ResumeConfig::off()
+            .with_ticket(Some(ticket))
+            .with_now_ms(T1)
+            .with_store_tickets(true);
         tls13::Handshake::new_with_psks(config13(f), client_inputs13(), auth, resume, psk).unwrap()
     } else {
         tls13::Handshake::new(config13(f), client_inputs13(), auth).unwrap()
@@ -415,7 +398,12 @@ fn ferry13(
                     let cv = message[0] == 15;
                     c.handle_message(&message).unwrap();
                     to_c.push(In::Hs(message));
-                    if cv && c.resolve_authentication(Verdict::Accept).is_ok() {
+                    if cv
+                        && c.resolve_authentication(Verdict::Accept(
+                            tlskit::auth::Proof::dangerously_assume_signature_verified(),
+                        ))
+                        .is_ok()
+                    {
                         to_c.push(In::Resolve);
                     }
                     moved = true;
@@ -468,7 +456,9 @@ impl Machine for C13 {
     fn input(&mut self, i: &In) -> Result<(), Error> {
         match i {
             In::Hs(m) => self.0.handle_message(m)?,
-            In::Resolve => self.0.resolve_authentication(Verdict::Accept)?,
+            In::Resolve => self.0.resolve_authentication(Verdict::Accept(
+                tlskit::auth::Proof::dangerously_assume_signature_verified(),
+            ))?,
             _ => unreachable!(),
         }
         while self.0.poll().is_some() {}
@@ -757,11 +747,11 @@ fn server12(f: F12, now: u64) -> s12::ServerHandshake {
         .unwrap()
         .with_client_authenticator(Box::new(Auth::default()));
     if matches!(f, F12::Issue | F12::Ticket) {
-        s = s.with_resumption(Resumption12 {
-            now_ms: now,
-            ticket_keys: Some(TicketKey::new([0x7e; 32]).into()),
-            ..Resumption12::default()
-        });
+        s = s.with_resumption(
+            Resumption12::default()
+                .with_now_ms(now)
+                .with_ticket_keys(Some(TicketKey::new([0x7e; 32]).into())),
+        );
     }
     s
 }
@@ -772,13 +762,11 @@ fn config12(f: F12) -> tls12::Config {
     } else {
         0xc02b
     };
-    tls12::Config {
-        server_name: Some("example.test".into()),
-        cipher_suites: vec![Cs12(suite)],
-        groups: vec![Ng12(0x001d)],
-        allow_rsa_key_transport: f == F12::RsaTransport,
-        ..tls12::Config::default()
-    }
+    tls12::Config::default()
+        .with_server_name(Some("example.test".into()))
+        .with_cipher_suites(vec![Cs12(suite)])
+        .with_groups(vec![Ng12(0x001d)])
+        .with_allow_rsa_key_transport(f == F12::RsaTransport)
 }
 
 /// The client engine and its ClientHello.
@@ -2347,21 +2335,15 @@ mod dtls13 {
         if !early {
             return psk;
         }
-        psk.with_early_data(EarlyDataParams {
-            max_early_data_size: 1000,
-            suite: 0x1301,
-            alpn: None,
-        })
-        .unwrap()
+        psk.with_early_data(EarlyDataParams::new(1000, 0x1301))
+            .unwrap()
     }
 
     /// As [`client_at`] for a handshake the server resumes from a PSK: ServerHello, EncryptedExtensions, Finished.
     fn psk_client_at(k: usize, early: bool) -> (Client<Auth>, ScriptedServer, Vec<Vec<u8>>) {
-        let offer = PskOffer {
-            external: vec![external(early)],
-            early_data: early,
-            ..PskOffer::default()
-        };
+        let offer = PskOffer::default()
+            .with_external(vec![external(early)])
+            .with_early_data(early);
         let mut c =
             Client::new_with_psks(client_cfg(1400), random(1), Auth::default(), 0, offer).unwrap();
         let mut s = ScriptedServer::new(ServerOpts {
@@ -2466,10 +2448,8 @@ mod dtls13 {
                 let early = shape == Shape::Early;
                 let mut store = MemoryPskStore::default();
                 store.insert(external(early));
-                let mut psk = ServerPsk {
-                    external: Some(ExternalPskConfig::new(Box::new(store))),
-                    ..ServerPsk::default()
-                };
+                let mut psk = ServerPsk::default()
+                    .with_external(Some(ExternalPskConfig::new(Box::new(store))));
                 if early {
                     psk.early_data = Some(EarlyDataPolicy::new(
                         1000,
@@ -2592,12 +2572,10 @@ mod dtls13 {
 // ====================================================================================== facades, record level
 
 fn facade_client() -> tlskit::tls::Client<Auth> {
-    let cfg = tlskit::tls::ConfigBuilder {
-        server_name: Some("example.test".into()),
-        ..tlskit::tls::ConfigBuilder::default()
-    }
-    .build()
-    .unwrap();
+    let cfg = tlskit::tls::ConfigBuilder::default()
+        .with_server_name(Some("example.test".into()))
+        .build()
+        .unwrap();
     tlskit::tls::Client::new(cfg, dtls13_support::random(1), Auth::default()).unwrap()
 }
 
@@ -3009,7 +2987,7 @@ mod dual {
         v12.tls.signature_schemes = vec![tlskit::auth::SignatureScheme::ECDSA_SECP256R1_SHA256];
         v12.pmtu = 1400;
         Client::new(
-            Config { v13, v12 },
+            Config::new(v13, v12),
             random(1),
             random12(2),
             Auth::default(),

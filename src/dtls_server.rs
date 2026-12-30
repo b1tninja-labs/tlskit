@@ -97,6 +97,7 @@ const MAX_SEQUENCE: u64 = (1 << 48) - 1;
 pub const MIN_PMTU: usize = DTLS_HEADER_LEN + dtls_frag::HEADER_LEN + 2 + 1 + 32;
 
 /// What the server is and how it behaves on the datagram path.
+#[non_exhaustive]
 pub struct Config {
     /// What the `tls12_server` engine offers: credentials, suites, groups, extended master secret policy. Every suite
     /// must be AEAD and `tls13_capable` must be false.
@@ -137,6 +138,22 @@ pub struct Config {
     /// Answer `use_srtp` (RFC 5764; opt-in, `None` ignores the extension). See [`Server::use_srtp`] and
     /// [`Server::srtp_keying_material`].
     pub use_srtp: Option<srtp::Policy>,
+}
+
+impl Config {
+    crate::setters! {
+        with_tls => tls: ServerConfig,
+        with_pmtu => pmtu: usize,
+        with_min_pmtu => min_pmtu: usize,
+        with_timer => timer: dtls_timer::Config,
+        with_reassembly => reassembly: Limits,
+        with_require_cookie => require_cookie: bool,
+        with_cookie_secret => cookie_secret: [u8; 32],
+        with_cookie_period_ms => cookie_period_ms: u64,
+        with_client_address => client_address: Vec<u8>,
+        with_connection_id => connection_id: Option<Vec<u8>>,
+        with_use_srtp => use_srtp: Option<srtp::Policy>,
+    }
 }
 
 impl Config {

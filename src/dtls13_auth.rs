@@ -25,7 +25,7 @@ use alloc::vec::Vec;
 use crate::auth::{
     Authenticator, CertificateEntryExtensions, CertificateRequestPolicy, ClientAuth,
     ClientAuthConfig, ClientAuthMode, ClientCredential, ProtocolVersion, SignatureScheme, Verdict,
-    select_credential,
+    select_credential, settle,
 };
 use crate::ct;
 use crate::dtls_frag::Message;
@@ -334,19 +334,14 @@ impl ServerAuthState {
 
     /// Hands the entry extensions of a client's chain to the Authenticator.
     pub(crate) fn judge_entries(&mut self, (chain, entries): &ClientChain) -> Result<()> {
-        let verdict = self
-            .auth
+        self.auth
             .on_client_certificate_extensions(&CertificateEntryExtensions {
                 version: ProtocolVersion::Tls13,
                 server_name: self.server_name.as_deref(),
                 certificates: chain.iter().map(Vec::as_slice).collect(),
                 entries,
-            });
-        match verdict {
-            Verdict::Accept => Ok(()),
-            Verdict::Reject(a) => Err(Error::Alert(a)),
-            Verdict::Defer => Err(Error::Alert(Alert::InternalError)),
-        }
+            })
+            .map_err(Error::Alert)
     }
 
     /// Hands a client CertificateVerify to the Authenticator (RFC 9846 section 4.5.2). `th` is the Handshake Context
@@ -371,8 +366,14 @@ impl ServerAuthState {
             signed_content: &content,
             signature,
         });
-        match verdict {
-            Verdict::Accept => Ok(scheme),
+        let digest = crate::sigverify::handshake_digest(
+            ProtocolVersion::Tls13,
+            SignatureScheme(scheme),
+            &content,
+            signature,
+        );
+        match settle(verdict, &digest, chain.first().map(Vec::as_slice)) {
+            Verdict::Accept(_) => Ok(scheme),
             Verdict::Reject(a) => Err(Error::Alert(a)),
             Verdict::Defer => Err(Error::Alert(Alert::InternalError)),
         }
@@ -588,7 +589,7 @@ mod tests {
         }
 
         fn authenticate_client(&mut self, _: &ClientAuth<'_>) -> Verdict {
-            Verdict::Accept
+            Verdict::Accept(crate::auth::Proof::dangerously_assume_signature_verified())
         }
     }
 

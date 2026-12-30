@@ -521,7 +521,7 @@ mod tests {
 
     impl Authenticator for AcceptAll {
         fn authenticate_server(&mut self, _: &ServerAuth<'_>) -> Verdict {
-            Verdict::Accept
+            Verdict::Accept(crate::auth::Proof::dangerously_assume_signature_verified())
         }
     }
 

@@ -319,11 +319,10 @@ fn length_type_and_range_changes_are_refused() {
 
 #[test]
 fn memory_caps() {
-    let limits = Limits {
-        max_message_len: 1000,
-        max_buffered_bytes: 2500,
-        max_future_messages: 3,
-    };
+    let limits = Limits::default()
+        .with_max_message_len(1000)
+        .with_max_buffered_bytes(2500)
+        .with_max_future_messages(3);
     // oversize declared length is an error, not an allocation
     let mut r = Reassembler::new(limits).unwrap();
     let big = Fragment {
@@ -369,11 +368,7 @@ fn memory_caps() {
     assert_eq!(r.accept(&far).unwrap(), Accepted::Dropped);
     assert_eq!(r.buffered_messages(), 3);
     // byte cap: a fourth future message does not fit in the bytes either
-    let mut r = Reassembler::new(Limits {
-        max_future_messages: 8,
-        ..limits
-    })
-    .unwrap();
+    let mut r = Reassembler::new(limits.with_max_future_messages(8)).unwrap();
     let mut kept = 0;
     for seq in 1..=8u16 {
         let f = Fragment {
@@ -408,19 +403,21 @@ fn memory_caps() {
     assert_eq!(r.accept(&stale).unwrap(), Accepted::Stale);
     // limits that cannot work are refused
     assert!(
-        Reassembler::new(Limits {
-            max_message_len: 10,
-            max_buffered_bytes: 5,
-            max_future_messages: 1
-        })
+        Reassembler::new(
+            Limits::default()
+                .with_max_message_len(10)
+                .with_max_buffered_bytes(5)
+                .with_max_future_messages(1)
+        )
         .is_err()
     );
     assert!(
-        Reassembler::new(Limits {
-            max_message_len: 10,
-            max_buffered_bytes: 50,
-            max_future_messages: 0
-        })
+        Reassembler::new(
+            Limits::default()
+                .with_max_message_len(10)
+                .with_max_buffered_bytes(50)
+                .with_max_future_messages(0)
+        )
         .is_err()
     );
 }

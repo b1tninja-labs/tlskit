@@ -56,11 +56,9 @@
 //!     "spki-sha256:90bf837817bf5765c2a3b0447e301c76be065e971234a6e6e8efd78807b60adc".parse()?,
 //!     "Dl7ZzOPHfh91cFmFi6z7PstmrzwNTeofqy/YUm6spkM=".parse()?,
 //! ];
-//! let config = ConfigBuilder {
-//!     server_name: Some("dns.example".to_owned()),
-//!     alpn: vec![b"dot".to_vec()],
-//!     ..tlskit::tls::Config::builder()
-//! };
+//! let config = ConfigBuilder::default()
+//!     .with_server_name(Some("dns.example".to_owned()))
+//!     .with_alpn(vec![b"dot".to_vec()]);
 //! let auth = SpkiPinAuthenticator::new(pins)?;
 //! let client = Client::new(config.build().map_err(tlskit::Error::from)?, rng, auth)?;
 //! # let _ = client;
@@ -222,7 +220,7 @@ impl SpkiPinAuthenticator {
             signature,
             version,
         ) {
-            Ok(()) => Verdict::Accept,
+            Ok(proof) => Verdict::Accept(proof),
             Err(crate::Error::Alert(alert)) => Verdict::Reject(alert),
             Err(_) => Verdict::Reject(Alert::IllegalParameter),
         }

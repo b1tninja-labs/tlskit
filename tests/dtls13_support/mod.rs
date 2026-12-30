@@ -53,9 +53,9 @@ impl Authenticator for Auth {
     fn on_server_certificate_extensions(
         &mut self,
         e: &tlskit::auth::CertificateEntryExtensions<'_>,
-    ) -> Verdict {
+    ) -> Result<(), Alert> {
         self.entries.push(e.entries.to_vec());
-        self.reject_entries.map_or(Verdict::Accept, Verdict::Reject)
+        self.reject_entries.map_or(Ok(()), Err)
     }
 
     fn authenticate_server(&mut self, a: &ServerAuth<'_>) -> Verdict {
@@ -76,7 +76,7 @@ impl Authenticator for Auth {
         if a.scheme.0 == 0x0403
             && ecdsa::p256::verify_der(&pk, digest.as_bytes(), a.signature).is_ok()
         {
-            Verdict::Accept
+            Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified())
         } else {
             Verdict::Reject(Alert::DecryptError)
         }

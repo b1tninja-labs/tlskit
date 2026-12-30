@@ -82,7 +82,7 @@
 //! );
 //! // In TLS 1.2 it is refused too, unless the caller's policy allows legacy schemes (this signature is SHA-256, so it
 //! // then fails as a bad signature instead).
-//! let legacy = sigverify::Policy { allow_legacy: true, ..Default::default() };
+//! let legacy = sigverify::Policy::default().with_allow_legacy(true);
 //! assert_eq!(
 //!     sigverify::verify(sigverify::ECDSA_SHA1, &public, content, &der, ProtocolVersion::Tls12),
 //!     Err(Error::Alert(Alert::IllegalParameter))
@@ -141,8 +141,141 @@ pub const LEGACY_RSA_MD5_SHA1: SignatureScheme = SignatureScheme(0xFE01);
 
 pub use crate::auth::ProtocolVersion;
 
+/// Proof that the handshake signature of a peer was verified: what [`Verdict::Accept`](crate::auth::Verdict::Accept)
+/// carries, so that an [`Authenticator`](crate::auth::Authenticator) cannot accept a peer whose signature it did not
+/// check (`ROADMAP.md` D34). Only [`verify`] and [`verify_with_policy`] make one (and, for a caller that verifies with
+/// other code, [`Proof::dangerously_assume_signature_verified`]).
+///
+/// A proof records what it proves: the SHA-256 of the protocol version, the scheme, the signed content and the
+/// signature that were verified, and the public key they verified under. The engine that receives the verdict compares
+/// the first with its own handshake and looks for the key in the peer's leaf certificate (or, for a raw public key, in
+/// its `SubjectPublicKeyInfo`). A proof from another handshake, or made with a key the peer did not present, ends the
+/// handshake with `internal_error`.
+///
+/// The key check is a search, not an X.509 parse (the engines parse no certificate): for RSA the DER of the two
+/// `INTEGER`s of an `RSAPublicKey`, for every other type the key's octets must appear in the leaf. It cannot tell the
+/// certificate's `subjectPublicKey` from the same octets elsewhere in it, so the caller still takes the key from the
+/// field its certificate code names. A signature made with a key that is not in the leaf (a delegated credential, RFC
+/// 9345) needs the explicit opt-out.
+///
+/// It cannot be made otherwise:
+///
+/// ```compile_fail
+/// let verdict = tlskit::auth::Verdict::Accept;
+/// let _: tlskit::auth::Verdict = verdict;
+/// ```
+///
+/// ```compile_fail
+/// let proof = tlskit::auth::Proof(None);
+/// ```
+///
+/// ```compile_fail
+/// let proof = tlskit::auth::Proof::default();
+/// ```
+#[derive(Clone, PartialEq, Eq)]
+pub struct Proof(Option<Verified>);
+
+#[derive(Clone, PartialEq, Eq)]
+struct Verified {
+    /// [`handshake_digest`] of what was verified.
+    handshake: [u8; 32],
+    /// The octets of the key as a certificate that carries it holds them.
+    key: Vec<u8>,
+}
+
+impl Proof {
+    /// The opt-out: asserts that the signature over `signed_content` was verified, under the key of the peer's leaf, by
+    /// code this crate cannot see (a platform library, a delegated credential's key, a test that trusts everyone).
+    ///
+    /// **Nothing is checked, now or by the engine.** An `Authenticator` that returns this without having verified the
+    /// signature accepts anyone who replays the peer's public certificate. Prefer [`verify`].
+    #[must_use]
+    pub const fn dangerously_assume_signature_verified() -> Self {
+        Self(None)
+    }
+
+    /// Whether the proof is for the handshake with this digest and a key that `leaf` holds.
+    pub(crate) fn covers(&self, handshake: &[u8; 32], leaf: &[u8]) -> bool {
+        match &self.0 {
+            None => true,
+            Some(v) => {
+                v.handshake == *handshake
+                    && !v.key.is_empty()
+                    && leaf.windows(v.key.len()).any(|w| w == v.key.as_slice())
+            }
+        }
+    }
+}
+
+impl core::fmt::Debug for Proof {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self.0 {
+            Some(_) => "Proof(verified)",
+            None => "Proof(assumed)",
+        })
+    }
+}
+
+/// What a [`Proof`] is bound to: the version, the scheme, the signed content and the signature, each length framed.
+/// All of it has crossed the network or is derived from what did, so it is compared as ordinary data.
+pub(crate) fn handshake_digest(
+    version: ProtocolVersion,
+    scheme: SignatureScheme,
+    content: &[u8],
+    sig: &[u8],
+) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(&[version as u8]);
+    h.update(&scheme.0.to_be_bytes());
+    for part in [content, sig] {
+        h.update(&(part.len() as u64).to_be_bytes());
+        h.update(part);
+    }
+    let mut out = [0; 32];
+    out.copy_from_slice(h.finalize().as_bytes());
+    out
+}
+
+/// The DER `INTEGER` of an unsigned big-endian number.
+fn der_integer(value: &[u8], out: &mut Vec<u8>) {
+    let start = value.iter().position(|&b| b != 0).unwrap_or(value.len());
+    let digits = &value[start..];
+    let pad = digits.first().is_none_or(|b| b & 0x80 != 0);
+    let len = digits.len() + usize::from(pad);
+    out.push(0x02);
+    if len < 0x80 {
+        out.push(len.to_le_bytes()[0]);
+    } else {
+        let octets = len.to_be_bytes();
+        let skip = octets.iter().take_while(|&&b| b == 0).count();
+        out.push(0x80 | (octets.len() - skip).to_le_bytes()[0]);
+        out.extend_from_slice(&octets[skip..]);
+    }
+    if pad {
+        out.push(0);
+    }
+    out.extend_from_slice(digits);
+}
+
+/// The octets of `key` that a certificate carrying it holds: see [`Proof`].
+fn key_octets(key: &PublicKeyMaterial<'_>) -> Vec<u8> {
+    match key {
+        PublicKeyMaterial::Rsa { modulus, exponent } => {
+            let mut out = Vec::new();
+            der_integer(modulus, &mut out);
+            der_integer(exponent, &mut out);
+            out
+        }
+        PublicKeyMaterial::Ec(k)
+        | PublicKeyMaterial::MlDsa(k)
+        | PublicKeyMaterial::Ed25519(k)
+        | PublicKeyMaterial::Ed448(k) => k.to_vec(),
+    }
+}
+
 /// The signer's public key, extracted by the caller.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PublicKeyMaterial<'a> {
     /// RSA: big-endian modulus and public exponent octets (leading zeros allowed).
     Rsa {
@@ -163,7 +296,8 @@ pub enum PublicKeyMaterial<'a> {
 }
 
 /// What the helper tolerates beyond the defaults.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Policy {
     /// Accept SHA-1 schemes and ECDSA pairs whose hash is weaker than the curve, in TLS 1.2 only.
     pub allow_legacy: bool,
@@ -172,6 +306,29 @@ pub struct Policy {
     /// also accepts the block with absent hash parameters, as that section requires. No effect on TLS 1.3 (which
     /// refuses PKCS#1 v1.5 here) or on the legacy versions (no `DigestInfo`).
     pub rsa: RsaVerifyPolicy,
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Policy {
+    /// The default settings, usable in a constant.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            allow_legacy: false,
+            rsa: RsaVerifyPolicy::Strict,
+        }
+    }
+
+    crate::setters! {
+        const;
+        with_allow_legacy => allow_legacy: bool,
+        with_rsa => rsa: RsaVerifyPolicy,
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -347,7 +504,8 @@ fn verify_eddsa(
     }
 }
 
-/// Verifies `sig` over `content` with the strict [`Policy`].
+/// Verifies `sig` over `content` with the strict [`Policy`]. The [`Proof`] it returns is what an `Authenticator`
+/// accepts a peer with.
 ///
 /// # Errors
 ///
@@ -358,7 +516,7 @@ pub fn verify(
     content: &[u8],
     sig: &[u8],
     version: ProtocolVersion,
-) -> Result<(), Error> {
+) -> Result<Proof, Error> {
     verify_with_policy(scheme, key, content, sig, version, Policy::default())
 }
 
@@ -368,6 +526,22 @@ pub fn verify(
 ///
 /// See the module documentation.
 pub fn verify_with_policy(
+    scheme: SignatureScheme,
+    key: &PublicKeyMaterial<'_>,
+    content: &[u8],
+    sig: &[u8],
+    version: ProtocolVersion,
+    policy: Policy,
+) -> Result<Proof, Error> {
+    check(scheme, key, content, sig, version, policy)?;
+    Ok(Proof(Some(Verified {
+        handshake: handshake_digest(version, scheme, content, sig),
+        key: key_octets(key),
+    })))
+}
+
+/// The verification itself.
+fn check(
     scheme: SignatureScheme,
     key: &PublicKeyMaterial<'_>,
     content: &[u8],
@@ -443,5 +617,54 @@ pub fn verify_with_policy(
             r.map_err(|_| DECRYPT)
         }
         _ => Err(ILLEGAL),
+    }
+}
+
+#[cfg(test)]
+mod proof_tests {
+    use super::*;
+
+    #[test]
+    fn a_proof_is_bound_to_every_part_of_what_was_verified() {
+        let base = handshake_digest(ProtocolVersion::Tls13, ED25519, b"content", b"sig");
+        for other in [
+            handshake_digest(ProtocolVersion::Tls12, ED25519, b"content", b"sig"),
+            handshake_digest(ProtocolVersion::Tls13, ED448, b"content", b"sig"),
+            handshake_digest(ProtocolVersion::Tls13, ED25519, b"contenu", b"sig"),
+            handshake_digest(ProtocolVersion::Tls13, ED25519, b"content", b"gis"),
+            handshake_digest(ProtocolVersion::Tls13, ED25519, b"contents", b"ig"),
+        ] {
+            assert_ne!(base, other);
+        }
+    }
+
+    #[test]
+    fn an_rsa_key_is_found_only_as_its_two_integers() {
+        let modulus = [0, 0xc1, 0x22, 0x33];
+        let exponent = [0x01, 0x00, 0x01];
+        let needle = key_octets(&PublicKeyMaterial::Rsa {
+            modulus: &modulus,
+            exponent: &exponent,
+        });
+        assert_eq!(
+            needle,
+            [
+                0x02, 0x04, 0x00, 0xc1, 0x22, 0x33, 0x02, 0x03, 0x01, 0x00, 0x01
+            ]
+        );
+        let proof = Proof(Some(Verified {
+            handshake: [7; 32],
+            key: needle.clone(),
+        }));
+        let leaf = [&[0x30, 0x0b][..], &needle].concat();
+        assert!(proof.covers(&[7; 32], &leaf));
+        assert!(!proof.covers(&[8; 32], &leaf));
+        // The modulus alone, with another exponent, is another key.
+        let other = [&needle[..6], &[0x02, 0x01, 0x03]].concat();
+        assert!(!proof.covers(&[7; 32], &other));
+        assert!(!proof.covers(&[7; 32], &[]));
+        let mut long = Vec::new();
+        der_integer(&[0x80; 256], &mut long);
+        assert_eq!(long[..5], [0x02, 0x82, 0x01, 0x01, 0x00]);
     }
 }

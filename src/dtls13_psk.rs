@@ -110,6 +110,7 @@ pub(crate) fn early_traffic_secret(
 // Each flag is one independent choice about the offer.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Default)]
+#[non_exhaustive]
 pub struct PskOffer {
     /// The ticket to offer, taken out of a [`crate::resume::SessionStore`] (one use, as in TLS 1.3). It must come from
     /// a DTLS 1.3 handshake: [`crate::dtls13_client::Client::take_tickets`] is where those come from, and a ticket
@@ -134,6 +135,17 @@ pub struct PskOffer {
     /// excludes a ticket, `request_tickets`, `early_data`, `allow_psk_ke` and the DTLS 1.2 offer of a dual-stack
     /// client, and each PSK is at least 16 octets (section 7; entropy is the caller's).
     pub with_certificate: bool,
+}
+
+impl PskOffer {
+    crate::setters! {
+        with_ticket => ticket: Option<Ticket13>,
+        with_external => external: Vec<ExternalPsk>,
+        with_early_data => early_data: bool,
+        with_allow_psk_ke => allow_psk_ke: bool,
+        with_request_tickets => request_tickets: bool,
+        with_certificate => with_certificate: bool,
+    }
 }
 
 enum Offer {
@@ -463,6 +475,7 @@ impl ClientPsk {
 /// always runs the cookie exchange never accepts it: [`ServerPsk::skip_cookie_for_psk`] is the choice RFC 9147
 /// section 5.1 paragraph 14 gives (with the three-times amplification limit still applied).
 #[derive(Default)]
+#[non_exhaustive]
 pub struct ServerPsk {
     /// Resumption: the ticket key, lifetime and the per-connection settings of [`Resumption13`].
     pub resumption: Option<Resumption13>,
@@ -474,6 +487,15 @@ pub struct ServerPsk {
     /// "the server MAY choose not to do a cookie exchange when a session is resumed"). The server then sends at most
     /// three times what the client sent until its Finished verifies. Default false.
     pub skip_cookie_for_psk: bool,
+}
+
+impl ServerPsk {
+    crate::setters! {
+        with_resumption => resumption: Option<Resumption13>,
+        with_external => external: Option<ExternalPskConfig>,
+        with_early_data => early_data: Option<EarlyDataPolicy>,
+        with_skip_cookie_for_psk => skip_cookie_for_psk: bool,
+    }
 }
 
 impl core::fmt::Debug for ServerPsk {

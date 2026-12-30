@@ -56,10 +56,7 @@ fn client_driver<E: StreamEngine>(engine: E, addr: SocketAddr) -> TcpDriver<E> {
 }
 
 fn facade(auth: impl Authenticator + 'static, tls12_only: bool) -> tls::Client<impl Authenticator> {
-    let mut b = tls::ConfigBuilder {
-        server_name: Some(NAME.into()),
-        ..tls::Config::builder()
-    };
+    let mut b = tls::Config::builder().with_server_name(Some(NAME.into()));
     if tls12_only {
         b.ceiling = ProtocolVersion::Tls12;
         b.cipher_suites.retain(|s| !(0x1301..=0x1305).contains(s));
@@ -68,21 +65,16 @@ fn facade(auth: impl Authenticator + 'static, tls12_only: bool) -> tls::Client<i
 }
 
 fn client13() -> tls13::Client<AcceptAll> {
-    let cfg = Config13 {
-        server_name: Some(NAME.into()),
-        ..Config13::default()
-    };
+    let cfg = Config13::default().with_server_name(Some(NAME.into()));
     let inputs = random::client_inputs(&cfg.key_share_groups, false).unwrap();
     tls13::Client::new(cfg, inputs, AcceptAll).unwrap()
 }
 
 fn client12() -> tls12::Client<AcceptAll> {
-    let cfg = Config12 {
-        server_name: Some(NAME.into()),
-        cipher_suites: vec![CipherSuite::ECDHE_ECDSA_AES_128_GCM_SHA256],
-        groups: vec![Group12::SECP256R1],
-        ..Config12::default()
-    };
+    let cfg = Config12::default()
+        .with_server_name(Some(NAME.into()))
+        .with_cipher_suites(vec![CipherSuite::ECDHE_ECDSA_AES_128_GCM_SHA256])
+        .with_groups(vec![Group12::SECP256R1]);
     tls12::Client::new(cfg, random::boxed(), AcceptAll).unwrap()
 }
 
@@ -125,14 +117,12 @@ fn the_facade_is_told_the_drivers_clock() {
 
     let (addr, h) = serve(|s| echo(support::server13_with_tickets(), s));
     let store = LockedStore::new(MemorySessionStore::new(4, Policy12::default()));
-    let config = tls::ConfigBuilder {
-        server_name: Some(NAME.into()),
-        resumption: true,
-        session_store: Some(store.handle()),
-        ..tls::Config::builder()
-    }
-    .build()
-    .unwrap();
+    let config = tls::Config::builder()
+        .with_server_name(Some(NAME.into()))
+        .with_resumption(true)
+        .with_session_store(Some(store.handle()))
+        .build()
+        .unwrap();
     let client = tls::Client::new_at(config, random::boxed(), AcceptAll, 0).unwrap();
     let mut c = client_driver(client, addr);
     c.handshake(T).unwrap();
@@ -268,10 +258,7 @@ fn a_rejected_server_gets_the_alert_before_the_error() {
     });
     let mut c = client_driver(
         {
-            let cfg = Config13 {
-                server_name: Some(NAME.into()),
-                ..Config13::default()
-            };
+            let cfg = Config13::default().with_server_name(Some(NAME.into()));
             let inputs = random::client_inputs(&cfg.key_share_groups, false).unwrap();
             tls13::Client::new(cfg, inputs, RejectAll(Alert::BadCertificate)).unwrap()
         },

@@ -24,17 +24,8 @@
 //!     }
 //! }
 //!
-//! let config = Config {
-//!     server_name: Some("example.test".to_owned()),
-//!     ..Config::default()
-//! };
-//! let inputs = ClientInputs {
-//!     random: [0x11; 32],
-//!     legacy_session_id: Vec::new(),
-//!     x25519_secret: Some([0x22; 32]),
-//!     p256_secret: None,
-//!     p384_secret: None,
-//! };
+//! let config = Config::default().with_server_name(Some("example.test".to_owned()));
+//! let inputs = ClientInputs::new([0x11; 32], Vec::new()).with_x25519_secret(Some([0x22; 32]));
 //! let mut client = Client::new(config, inputs, Refuse).unwrap();
 //!
 //! // The ClientHello record is queued by `new`, as one flight.
@@ -73,6 +64,7 @@ use crate::tls13::{
 
 /// What the caller learns from the connection.
 #[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Event {
     /// The handshake is complete; application data may be sent.
     HandshakeComplete,

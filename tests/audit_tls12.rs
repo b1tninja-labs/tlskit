@@ -60,10 +60,7 @@ fn hello_for(cfg: Config) -> Result<Vec<u8>, tlskit::Error> {
 }
 
 fn named(name: &str) -> Config {
-    Config {
-        server_name: Some(name.to_owned()),
-        ..Config::default()
-    }
+    Config::default().with_server_name(Some(name.to_owned()))
 }
 
 // ---- ClientHello encoder: the name rules ----------------------------------------------------------------------------
@@ -117,10 +114,7 @@ fn the_host_name_rules_of_the_client_hello() {
 fn every_scheme_the_engine_can_verify_may_be_offered() {
     use tlskit::auth::SignatureScheme;
     let one = |s: u16| {
-        let cfg = Config {
-            signature_schemes: vec![SignatureScheme(s)],
-            ..Config::default()
-        };
+        let cfg = Config::default().with_signature_schemes(vec![SignatureScheme(s)]);
         hello_for(cfg)
     };
     for s in [
@@ -161,10 +155,7 @@ fn server_config() -> ServerConfig {
 }
 
 fn client_config() -> Config {
-    Config {
-        server_name: Some("example.test".into()),
-        ..Config::default()
-    }
+    Config::default().with_server_name(Some("example.test".into()))
 }
 
 /// Moves octets until both ends are silent. Errors are collected, the first returned.
@@ -266,7 +257,9 @@ fn octets_wait_while_a_verdict_is_pending() {
     assert_eq!(c.poll_event(), None);
     assert!(c.take_output().is_empty());
     // The verdict releases them in order: the server's hello done, then the alert.
-    let r = c.resolve_authentication(Verdict::Accept);
+    let r = c.resolve_authentication(Verdict::Accept(
+        tlskit::auth::Proof::dangerously_assume_signature_verified(),
+    ));
     assert_eq!(r.unwrap_err(), Error::Alert(Alert::HandshakeFailure));
     assert_eq!(
         c.poll_event(),
@@ -281,20 +274,15 @@ fn octets_wait_while_a_verdict_is_pending() {
 /// extension.
 #[test]
 fn an_rsa_only_hello_needs_no_groups() {
-    let cfg = Config {
-        cipher_suites: vec![Suite::RSA_AES_128_GCM_SHA256],
-        groups: vec![],
-        ..Config::default()
-    }
-    .with_flag();
+    let cfg = Config::default()
+        .with_cipher_suites(vec![Suite::RSA_AES_128_GCM_SHA256])
+        .with_groups(vec![])
+        .with_flag();
     let ch = hello_for(cfg).unwrap();
     let types: Vec<u16> = hello_extensions(&ch).iter().map(|(t, _)| *t).collect();
     assert!(!types.contains(&10) && !types.contains(&11), "{types:?}");
     // With an ECDHE suite in the list the groups are required.
-    let cfg = Config {
-        groups: vec![],
-        ..Config::default()
-    };
+    let cfg = Config::default().with_groups(vec![]);
     assert!(hello_for(cfg).is_err());
 }
 
@@ -314,10 +302,7 @@ impl Flag for Config {
 #[test]
 fn a_continued_hello_must_carry_the_configured_session_id() {
     use tlskit::tls12::Offered;
-    let with_sid = |sid: &[u8]| Config {
-        session_id: sid.to_vec(),
-        ..Config::default()
-    };
+    let with_sid = |sid: &[u8]| Config::default().with_session_id(sid.to_vec());
     let (_, ch) = Handshake::new(with_sid(&[7; 32]), random(1)).unwrap();
     let go = |cfg: Config| {
         Handshake::continue_after_client_hello(cfg, Offered::default(), random(2), &ch).map(|_| ())
@@ -387,11 +372,9 @@ fn cached_server(tls13: bool, cache: &SessionCache12) -> ServerHandshake {
         Box::new(TestSigner::ecdsa_p256()),
     )]);
     cfg.tls13_capable = tls13;
-    let r = Resumption12 {
-        cache: Some(cache.clone()),
-        now_ms: NOW,
-        ..Resumption12::default()
-    };
+    let r = Resumption12::default()
+        .with_cache(Some(cache.clone()))
+        .with_now_ms(NOW);
     ServerHandshake::new(cfg, random(0x77))
         .unwrap()
         .with_resumption(r)
@@ -446,11 +429,9 @@ fn a_session_whose_suite_the_client_dropped_is_not_resumed() {
             false,
         ),
     ] {
-        let cfg = Config {
-            session_id: vec![1; 32],
-            cipher_suites: suites,
-            ..Config::default()
-        };
+        let cfg = Config::default()
+            .with_session_id(vec![1; 32])
+            .with_cipher_suites(suites);
         let (_, ch) = Handshake::new(cfg, random(2)).unwrap();
         let mut s = cached_server(false, &cache);
         let outs = s.handle_handshake(&ch).unwrap();
@@ -528,11 +509,9 @@ fn ticket_server() -> ServerHandshake {
         chain(),
         Box::new(TestSigner::ecdsa_p256()),
     )]);
-    let r = Resumption12 {
-        ticket_keys: Some(TicketKey::new(TICKET_KEY).into()),
-        now_ms: NOW,
-        ..Resumption12::default()
-    };
+    let r = Resumption12::default()
+        .with_ticket_keys(Some(TicketKey::new(TICKET_KEY).into()))
+        .with_now_ms(NOW);
     ServerHandshake::new(cfg, random(0x77))
         .unwrap()
         .with_resumption(r)
@@ -669,14 +648,12 @@ fn each_ticket_opens_only_under_the_key_derived_for_its_salt() {
 /// gets none even when the hello carried the extension.
 #[test]
 fn the_point_format_answer_is_only_for_ecc_suites() {
-    let cfg = Config {
-        cipher_suites: vec![
+    let cfg = Config::default()
+        .with_cipher_suites(vec![
             Suite::ECDHE_ECDSA_AES_128_GCM_SHA256,
             Suite::RSA_AES_128_GCM_SHA256,
-        ],
-        ..Config::default()
-    }
-    .with_flag();
+        ])
+        .with_flag();
     let (_, ch) = Handshake::new(cfg, random(2)).unwrap();
     assert!(hello_extensions(&ch).iter().any(|(t, _)| *t == 11));
     // An ECC-capable server answers the extension; an RSA-only one must not.
@@ -705,10 +682,7 @@ fn the_point_format_answer_is_only_for_ecc_suites() {
 #[test]
 fn a_legacy_offer_does_not_license_the_extension_in_the_fallback() {
     let suite = 0xc02b;
-    let pol = Policy12 {
-        allow_legacy_without_ems: true,
-        ..Policy12::default()
-    };
+    let pol = Policy12::default().with_allow_legacy_without_ems(true);
     let go = |server_ems: bool| {
         let r2 = Resume12::new(pol, NOW)
             .with_session(Session12::new(&[0x55; 32], &[7; 48], suite, false, NAME, NOW).unwrap())
@@ -777,7 +751,10 @@ fn a_verdict_releases_the_messages_buffered_behind_it() {
     c.handle_input(&one_record).unwrap();
     assert_eq!(c.poll_event(), Some(Event::AuthenticationNeeded));
     assert!(c.take_output().is_empty(), "nothing is sent while waiting");
-    c.resolve_authentication(Verdict::Accept).unwrap();
+    c.resolve_authentication(Verdict::Accept(
+        tlskit::auth::Proof::dangerously_assume_signature_verified(),
+    ))
+    .unwrap();
     let out = c.take_output();
     assert_eq!(
         out[0], 22,
@@ -853,10 +830,7 @@ fn the_negotiated_group_and_scheme_are_reported() {
     ] {
         let mut server = tls12_support::Server::new(suite, group);
         let mut auth = TestAuth::default();
-        let cfg = Config {
-            cipher_suites: vec![Suite(suite)],
-            ..Config::default()
-        };
+        let cfg = Config::default().with_cipher_suites(vec![Suite(suite)]);
         let (hs, _) = start(cfg.clone(), 1);
         assert_eq!(
             (hs.named_group(), hs.server_signature_scheme()),
@@ -918,7 +892,7 @@ struct Record {
 impl Authenticator for Record {
     fn authenticate_server(&mut self, a: &ServerAuth<'_>) -> Verdict {
         self.versions.push(a.version);
-        Verdict::Accept
+        Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified())
     }
 }
 
@@ -970,11 +944,9 @@ fn an_unusable_ephemeral_scalar_is_redrawn_eight_times() {
     for (suite, group) in [(0xc02b, P256), (0xc02c, P384)] {
         for zero_draws in [0, 1, 7, 8, 9] {
             let mut server = tls12_support::Server::new(suite, group);
-            let cfg = Config {
-                cipher_suites: vec![Suite(suite)],
-                groups: vec![NamedGroup(group)],
-                ..Config::default()
-            };
+            let cfg = Config::default()
+                .with_cipher_suites(vec![Suite(suite)])
+                .with_groups(vec![NamedGroup(group)]);
             let (mut hs, ch) = Handshake::new(
                 cfg,
                 Box::new(ZeroDraws {
@@ -1066,7 +1038,12 @@ fn the_engine_answers_a_deferred_verdict_exactly_once() {
     // No question pending.
     let mut server = tls12_support::Server::new(suite, X25519);
     let (mut hs, _) = up_to(Config::default(), &mut server, &mut TestAuth::default(), 2);
-    assert!(hs.resolve_authentication(Verdict::Accept).is_err());
+    assert!(
+        hs.resolve_authentication(Verdict::Accept(
+            tlskit::auth::Proof::dangerously_assume_signature_verified()
+        ))
+        .is_err()
+    );
     assert!(!hs.is_closed(), "a wrong call is not fatal");
     // Deferring again is refused and leaves the question open.
     let mut hs = pending();
@@ -1084,10 +1061,16 @@ fn the_engine_answers_a_deferred_verdict_exactly_once() {
     assert!(hs.main_secret().is_none());
     // An acceptance ends the question and lets the next message in.
     let mut hs = pending();
-    hs.resolve_authentication(Verdict::Accept).unwrap();
+    hs.resolve_authentication(Verdict::Accept(
+        tlskit::auth::Proof::dangerously_assume_signature_verified(),
+    ))
+    .unwrap();
     assert!(!hs.awaiting_authentication() && !hs.is_closed());
     assert!(
-        hs.resolve_authentication(Verdict::Accept).is_err(),
+        hs.resolve_authentication(Verdict::Accept(
+            tlskit::auth::Proof::dangerously_assume_signature_verified()
+        ))
+        .is_err(),
         "only once"
     );
     // Failing the engine from outside, or by a fatal alert, ends the question too (kills `t_abort_authpending`).

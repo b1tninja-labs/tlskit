@@ -80,7 +80,7 @@ impl Authenticator for TraceAuth {
         ) {
             Ok(()) => {
                 self.verified = true;
-                Verdict::Accept
+                Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified())
             }
             Err(_) => Verdict::Reject(tlskit::Alert::DecryptError),
         }
@@ -148,28 +148,28 @@ fn trace_config(session_ticket: bool, hrr: bool, compat: bool) -> Config {
     if hrr {
         ext.push(ClientExtension::PaddingAfterRetry(512));
     }
-    Config {
-        server_name: Some("server".into()),
-        cipher_suites: vec![
+    Config::default()
+        .with_server_name(Some("server".into()))
+        .with_cipher_suites(vec![
             CipherSuite::AES_128_GCM_SHA256,
             CipherSuite::CHACHA20_POLY1305_SHA256,
             CipherSuite::AES_256_GCM_SHA384,
-        ],
-        supported_groups: if hrr {
+        ])
+        .with_supported_groups(if hrr {
             GROUPS[..3].to_vec()
         } else {
             GROUPS.to_vec()
-        },
-        key_share_groups: vec![NamedGroup::X25519],
-        signature_algorithms: TRACE_SIGALGS
-            .iter()
-            .copied()
-            .filter(|s| ![0x0402, 0x0502, 0x0602, 0x0202, 0x0203].contains(s))
-            .collect(),
-        extensions: ext,
-        compatibility_mode: compat,
-        ..Config::default()
-    }
+        })
+        .with_key_share_groups(vec![NamedGroup::X25519])
+        .with_signature_algorithms(
+            TRACE_SIGALGS
+                .iter()
+                .copied()
+                .filter(|s| ![0x0402, 0x0502, 0x0602, 0x0202, 0x0203].contains(s))
+                .collect(),
+        )
+        .with_extensions(ext)
+        .with_compatibility_mode(compat)
 }
 
 fn arr32(v: &[u8]) -> [u8; 32] {
@@ -184,17 +184,15 @@ fn inputs(t: &[Block], ch: &[u8], compat: bool, p256: bool) -> ClientInputs {
     } else {
         Vec::new()
     };
-    ClientInputs {
-        random,
-        legacy_session_id: sid,
-        x25519_secret: Some(arr32(&val(
+    ClientInputs::new(random, sid)
+        .with_x25519_secret(Some(arr32(&val(
             t,
             "client",
             "create an ephemeral x25519",
             0,
             "private key",
-        ))),
-        p256_secret: p256.then(|| {
+        ))))
+        .with_p256_secret(p256.then(|| {
             arr32(&val(
                 t,
                 "client",
@@ -202,9 +200,7 @@ fn inputs(t: &[Block], ch: &[u8], compat: bool, p256: bool) -> ClientInputs {
                 0,
                 "private key",
             ))
-        }),
-        p384_secret: None,
-    }
+        }))
 }
 
 fn sent(h: &mut Handshake<TraceAuth>) -> (Level, Vec<u8>) {
@@ -744,27 +740,18 @@ fn rfc8448_resumption_byte_for_byte() {
         .position(|e| matches!(e, ClientExtension::KeyShare))
         .unwrap();
     cfg.extensions.insert(at + 1, ClientExtension::EarlyData);
-    let inp = ClientInputs {
-        random: arr32(&trace_ch[6..38]),
-        legacy_session_id: Vec::new(),
-        x25519_secret: Some(arr32(&unhex(r::CLIENT_X25519_PRIVATE))),
-        p256_secret: None,
-        p384_secret: None,
-    };
+    let inp = ClientInputs::new(arr32(&trace_ch[6..38]), Vec::new())
+        .with_x25519_secret(Some(arr32(&unhex(r::CLIENT_X25519_PRIVATE))));
     let now = 1_000_006;
     let mut c = Client::new_with_psks(
         cfg,
         inp,
         auth(),
-        ResumeConfig {
-            ticket: Some(ticket),
-            now_ms: now,
-            store_tickets: true,
-        },
-        PskConfig {
-            early_data: true,
-            ..PskConfig::default()
-        },
+        ResumeConfig::off()
+            .with_ticket(Some(ticket))
+            .with_now_ms(now)
+            .with_store_tickets(true),
+        PskConfig::default().with_early_data(true),
     )
     .expect("new");
     assert_eq!(c.early_data_status(), EarlyDataStatus::Offered);

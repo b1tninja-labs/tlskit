@@ -289,6 +289,7 @@ impl core::fmt::Debug for SessionTicket {
 
 /// How a return routability check this side started ended (RFC 9853 section 5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PathOutcome {
     /// A basic check (section 5.1): the `path_response` with our cookie arrived. The caller may bind the new address, if
     /// the answer came from it.
@@ -306,6 +307,7 @@ pub enum PathOutcome {
 
 /// What a DTLS 1.3 engine reports to the caller.
 #[derive(PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Event {
     /// The handshake is complete; application data may flow both ways.
     HandshakeComplete,

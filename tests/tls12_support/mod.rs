@@ -689,7 +689,7 @@ impl Authenticator for TestAuth {
             _ => false,
         };
         if ok {
-            Verdict::Accept
+            Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified())
         } else {
             Verdict::Reject(Alert::DecryptError)
         }

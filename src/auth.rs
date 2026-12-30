@@ -12,8 +12,10 @@
 //! An Authenticator that pins the leaf certificate by its octets, checks the name and **verifies the handshake
 //! signature** under the leaf's public key with [`crate::sigverify::verify`]. The signature is the step that cannot be
 //! left out: a certificate is public, so a pin of its octets alone is satisfied by anyone who replays it, and only the
-//! signature shows that the peer holds the private key. The engine does not make that check; an Authenticator that
-//! returns [`Verdict::Accept`] without it has authenticated nothing.
+//! signature shows that the peer holds the private key. So [`Verdict::Accept`] carries a [`Proof`], which `verify`
+//! returns: an Authenticator cannot accept without having verified, unless it says so by name
+//! ([`Proof::dangerously_assume_signature_verified`]). The engine checks that the proof is for its handshake and for a
+//! key in the leaf.
 //!
 //! Reading the public key out of the certificate is the caller's (the engines parse no X.509); here the caller stored
 //! it with the pin. The Authenticator is called by hand, with values built the way an engine builds them.
@@ -45,7 +47,7 @@
 //!         // negotiated version (pass `a.version` on unchanged).
 //!         let key = PublicKeyMaterial::Ec(&self.key);
 //!         match sigverify::verify(a.scheme, &key, a.signed_content, a.signature, a.version) {
-//!             Ok(()) => Verdict::Accept,
+//!             Ok(proof) => Verdict::Accept(proof),
 //!             Err(Error::Alert(alert)) => Verdict::Reject(alert),
 //!             Err(_) => Verdict::Reject(Alert::HandshakeFailure),
 //!         }
@@ -60,16 +62,13 @@
 //! let content = b"the content the signature covers";
 //! let signature = EcdsaSigner::p256(server_key).sign_with(scheme, content)?;
 //!
-//! let mut auth = PinLeaf { leaf: vec![1, 2, 3], key: public_key };
-//! let mut server_auth = ServerAuth {
-//!     version: ProtocolVersion::Tls13,
-//!     server_name: Some("example.test"),
-//!     certificates: vec![&[1u8, 2, 3][..], &[9, 9][..]],
-//!     scheme,
-//!     signed_content: content,
-//!     signature: &signature,
-//! };
-//! assert_eq!(auth.authenticate_server(&server_auth), Verdict::Accept);
+//! // A stand-in for a certificate: DER octets that hold the public key.
+//! let certificate = [&[1u8, 2, 3][..], &public_key].concat();
+//! let mut auth = PinLeaf { leaf: certificate.clone(), key: public_key };
+//! let chain = vec![&certificate[..], &[9, 9][..]];
+//! let mut server_auth = ServerAuth::new(ProtocolVersion::Tls13, chain, scheme, content, &signature);
+//! server_auth.server_name = Some("example.test");
+//! assert!(matches!(auth.authenticate_server(&server_auth), Verdict::Accept(_)));
 //!
 //! // An impostor replays the pinned certificate (it is public) and signs with a key of its own: refused.
 //! let impostor_key = p256::SecretKey::from_random_octets(&[0x43; 32])?;
@@ -99,6 +98,7 @@ use alloc::vec::Vec;
 
 use crate::error::{Alert, Error};
 use crate::rsa::RsaPublicKey;
+pub use crate::sigverify::Proof;
 
 /// A TLS `SignatureScheme` code point (RFC 9846 section 4.2.3), carried as the wire value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -159,6 +159,7 @@ pub enum ProtocolVersion {
 
 /// What the server presented, as opaque octets.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct ServerAuth<'a> {
     /// The protocol version the handshake negotiated: the rules [`crate::sigverify::verify`] applies to `scheme`
     /// and `signed_content` (TLS 1.3 `CertificateVerify` versus TLS 1.2 `ServerKeyExchange`, DTLS 1.2 counting as
@@ -179,17 +180,41 @@ pub struct ServerAuth<'a> {
     pub signature: &'a [u8],
 }
 
-/// The caller's decision.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+impl<'a> ServerAuth<'a> {
+    /// What the engine hands [`Authenticator::authenticate_server`], with no server name. For testing an
+    /// `Authenticator`.
+    #[must_use]
+    pub fn new(
+        version: ProtocolVersion,
+        certificates: Vec<&'a [u8]>,
+        scheme: SignatureScheme,
+        signed_content: &'a [u8],
+        signature: &'a [u8],
+    ) -> Self {
+        Self {
+            version,
+            server_name: None,
+            certificates,
+            scheme,
+            signed_content,
+            signature,
+        }
+    }
+}
+
+/// The caller's decision about a peer that signed the handshake.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Verdict {
-    /// The chain, the name and the signature are acceptable.
-    Accept,
+    /// The chain, the name and the signature are acceptable. The [`Proof`] is what [`crate::sigverify::verify`]
+    /// returned for this handshake's signature; the engine refuses (`internal_error`) one made for other content, or
+    /// with a key that is not in the peer's leaf.
+    Accept(Proof),
     /// Not acceptable; the engine sends this alert (`bad_certificate`, `unknown_ca`, `certificate_expired`,
     /// `decrypt_error` for a bad signature, and the rest) and ends the handshake.
     Reject(Alert),
     /// No decision yet (a prompt for a self-signed certificate cannot block a sans-I/O core). The engine stops at
     /// the certificate decision, sends no further handshake octets, raises its `AuthenticationNeeded` event and
-    /// resumes when the caller answers with `resolve_authentication`, passing [`Verdict::Accept`] or
+    /// resumes when the caller answers with `resolve_authentication`, passing [`Verdict::Accept`] (with the [`Proof`] of the signature it saw) or
     /// [`Verdict::Reject`]. The Authenticator saw the whole [`ServerAuth`] in this call, so it keeps whatever
     /// copy it needs (the signature check included); the chain is also available from the client's
     /// `peer_certificates`. Not available for TLS 1.2 RSA key transport, whose method returns a key or an alert
@@ -216,6 +241,7 @@ impl CertificateType {
 /// (see [`crate::sigverify`]; the crate parses no ASN.1, so reading the key out of the `SubjectPublicKeyInfo` is the
 /// caller's, usually through `tlskit-pki`).
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct RawPublicKeyAuth<'a> {
     /// The protocol version of the handshake (raw public keys are negotiated in TLS 1.3 here).
     pub version: ProtocolVersion,
@@ -232,11 +258,33 @@ pub struct RawPublicKeyAuth<'a> {
     pub signature: &'a [u8],
 }
 
+impl<'a> RawPublicKeyAuth<'a> {
+    /// A raw public key to judge, with no server name. For testing an `Authenticator`.
+    #[must_use]
+    pub fn new(
+        version: ProtocolVersion,
+        public_key: &'a [u8],
+        scheme: SignatureScheme,
+        signed_content: &'a [u8],
+        signature: &'a [u8],
+    ) -> Self {
+        Self {
+            version,
+            server_name: None,
+            public_key,
+            scheme,
+            signed_content,
+            signature,
+        }
+    }
+}
+
 /// A certificate status the server stapled to its Certificate (RFC 9846 section 4.5.1.1, RFC 6066 section 8, read): an
 /// OCSP response for one certificate of the chain, as the opaque octets that came in the `status_request` extension of
 /// the `CertificateEntry`. The crate parses no OCSP response (the certificate path library does); the caller judges it
 /// against `certificates` and the time.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct CertificateStatus<'a> {
     /// The protocol version of the handshake (only TLS 1.3 staples through a `CertificateEntry`).
     pub version: ProtocolVersion,
@@ -252,6 +300,27 @@ pub struct CertificateStatus<'a> {
     pub response: &'a [u8],
 }
 
+impl<'a> CertificateStatus<'a> {
+    /// A status to judge, with no server name. For testing an `Authenticator`.
+    #[must_use]
+    pub fn new(
+        version: ProtocolVersion,
+        certificates: Vec<&'a [u8]>,
+        entry: usize,
+        status_type: u8,
+        response: &'a [u8],
+    ) -> Self {
+        Self {
+            version,
+            server_name: None,
+            certificates,
+            entry,
+            status_type,
+            response,
+        }
+    }
+}
+
 /// A server's request for a client certificate, as it was received in the handshake: what a caller shows to a person,
 /// or reads to decide which credential it should have configured. The engine has already answered the request from
 /// its own credentials by the time this can be read; nothing here changes that answer.
@@ -260,6 +329,7 @@ pub struct CertificateStatus<'a> {
 /// fields of its message (RFC 5246 section 7.4.4). The distinguished names are opaque DER octets (the engines parse no
 /// X.509).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct CertificateRequestInfo {
     /// The protocol version of the handshake that carried the request.
     pub version: ProtocolVersion,
@@ -274,6 +344,21 @@ pub struct CertificateRequestInfo {
     pub certificate_authorities: Vec<Vec<u8>>,
     /// TLS 1.3: every extension of the request as `(type, extension_data)`, in the order sent. Empty for TLS 1.2.
     pub extensions: Vec<(u16, Vec<u8>)>,
+}
+
+impl CertificateRequestInfo {
+    /// A request that holds nothing but the version.
+    #[must_use]
+    pub fn new(version: ProtocolVersion) -> Self {
+        Self {
+            version,
+            certificate_types: Vec::new(),
+            signature_algorithms: Vec::new(),
+            signature_algorithms_cert: None,
+            certificate_authorities: Vec::new(),
+            extensions: Vec::new(),
+        }
+    }
 }
 
 /// The extensions of each `CertificateEntry` of the peer's TLS 1.3 or DTLS 1.3 `Certificate`, as opaque octets
@@ -292,6 +377,17 @@ pub struct CertificateEntryExtensions<'a> {
     pub entries: &'a [Vec<(u16, Vec<u8>)>],
 }
 
+/// The engines' check of a verdict: an `Accept` whose [`Proof`] is not for this handshake (`digest`, from
+/// [`crate::sigverify::handshake_digest`]) and a key of this `leaf` becomes a rejection with `internal_error`.
+pub(crate) fn settle(verdict: Verdict, digest: &[u8; 32], leaf: Option<&[u8]>) -> Verdict {
+    match verdict {
+        Verdict::Accept(p) if !p.covers(digest, leaf.unwrap_or(&[])) => {
+            Verdict::Reject(Alert::InternalError)
+        }
+        v => v,
+    }
+}
+
 /// The caller's trust decision for a server. Implemented by the caller; the crate never supplies a default.
 pub trait Authenticator {
     /// Judges the server's certificate chain and its signature. Called once per handshake, after the engine has
@@ -303,31 +399,39 @@ pub trait Authenticator {
     /// called once per stapled response, in the order of the chain, when the Certificate message has been decoded and
     /// before `CertificateVerify` and [`Authenticator::authenticate_server`]. RFC 6066 section 8 says a client that
     /// receives an OCSP response MUST check it and abort with `bad_certificate_status_response` when it is not
-    /// satisfactory: return `Verdict::Reject(Alert::BadCertificateStatusResponse)`. [`Verdict::Defer`] is not available
-    /// here (the engine treats it as `internal_error`). An accepted response is also reported as an event
+    /// satisfactory: return `Err(Alert::BadCertificateStatusResponse)`. No signature is judged here, so the answer is not
+    /// a [`Verdict`] and needs no [`Proof`], and it cannot be deferred. An accepted response is also reported as an event
     /// (`tls13::Event::CertificateStatus`).
     ///
     /// **The default accepts**, because the crate cannot judge an OCSP response itself and a default that rejected
     /// would make every client that asks for stapling unusable until it overrides the method; an Authenticator of a
     /// client that sends `status_request` therefore has to implement this method (or read the events) or the stapled
     /// response is never examined. A client that never asks is never called.
-    fn on_certificate_status(&mut self, status: &CertificateStatus<'_>) -> Verdict {
+    ///
+    /// # Errors
+    ///
+    /// The alert to end the handshake with.
+    fn on_certificate_status(&mut self, status: &CertificateStatus<'_>) -> Result<(), Alert> {
         let _ = status;
-        Verdict::Accept
+        Ok(())
     }
 
     /// Judges the entry extensions of the server's `Certificate` (Signed Certificate Timestamps, say): a TLS 1.3 or
     /// DTLS 1.3 client calls it once for each `Certificate` message, even when no entry has an extension, so that
     /// an Authenticator that requires one can refuse its absence. It comes after
     /// [`Authenticator::on_certificate_status`] and before [`Authenticator::authenticate_server`], so what it saw
-    /// counts only if that accepts too. [`Verdict::Defer`] is not available here (`internal_error`). The default
+    /// counts only if that accepts too. No signature is judged here, so no [`Proof`] is asked for. The default
     /// accepts.
+    ///
+    /// # Errors
+    ///
+    /// The alert to end the handshake with.
     fn on_server_certificate_extensions(
         &mut self,
         extensions: &CertificateEntryExtensions<'_>,
-    ) -> Verdict {
+    ) -> Result<(), Alert> {
         let _ = extensions;
-        Verdict::Accept
+        Ok(())
     }
 
     /// The extensions a TLS 1.3 or DTLS 1.3 server adds to its `CertificateRequest`, as `(type, extension_data)`:
@@ -343,13 +447,17 @@ pub trait Authenticator {
     /// Judges the entry extensions of a client's `Certificate`: a server calls it once for each `Certificate` that
     /// carries a chain, before its `CertificateVerify` is judged by [`Authenticator::authenticate_client`].
     /// Only types named by [`Authenticator::certificate_request_extensions`] can be present, and a client is free
-    /// to send none. [`Verdict::Defer`] is not available here (`internal_error`). The default accepts.
+    /// to send none. No signature is judged here, so no [`Proof`] is asked for. The default accepts.
+    ///
+    /// # Errors
+    ///
+    /// The alert to end the handshake with.
     fn on_client_certificate_extensions(
         &mut self,
         extensions: &CertificateEntryExtensions<'_>,
-    ) -> Verdict {
+    ) -> Result<(), Alert> {
         let _ = extensions;
-        Verdict::Accept
+        Ok(())
     }
 
     /// Judges a server that authenticated with a raw public key (RFC 7250), which the client offered with
@@ -377,7 +485,8 @@ pub trait Authenticator {
     /// request for client authentication (RFC 9846 sections 4.4.2 and 4.5.2, RFC 5246 sections 7.4.4 to 7.4.8). Only
     /// the server engines call it, and only for a non-empty client Certificate: an empty one is the server's own
     /// policy ([`ClientAuthMode`]). The caller verifies the signature over `signed_content` as for a server (see
-    /// [`crate::sigverify`]) and returns [`Verdict::Reject`] with `decrypt_error` when it does not verify.
+    /// [`crate::sigverify`]), returns [`Verdict::Accept`] with the [`Proof`] that gives, and [`Verdict::Reject`] with
+    /// `decrypt_error` when it does not verify.
     /// [`Verdict::Defer`] is not available here (a server engine treats it as a rejection with `internal_error`).
     ///
     /// The default rejects with `bad_certificate`, so an Authenticator written for clients only can never admit a
@@ -410,6 +519,7 @@ pub trait Authenticator {
 /// What a client presented to a server that asked for client authentication, as opaque octets (the mirror of
 /// [`ServerAuth`]).
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct ClientAuth<'a> {
     /// The protocol version the handshake negotiated; pass it on to [`crate::sigverify::verify`] unchanged.
     pub version: ProtocolVersion,
@@ -428,8 +538,31 @@ pub struct ClientAuth<'a> {
     pub signature: &'a [u8],
 }
 
+impl<'a> ClientAuth<'a> {
+    /// What the engine hands [`Authenticator::authenticate_client`], with no server name. For testing an
+    /// `Authenticator`.
+    #[must_use]
+    pub fn new(
+        version: ProtocolVersion,
+        certificates: Vec<&'a [u8]>,
+        scheme: SignatureScheme,
+        signed_content: &'a [u8],
+        signature: &'a [u8],
+    ) -> Self {
+        Self {
+            version,
+            server_name: None,
+            certificates,
+            scheme,
+            signed_content,
+            signature,
+        }
+    }
+}
+
 /// What a server does with a client that sends no certificate (RFC 9846 section 4.5.1.3, RFC 5246 section 7.4.6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ClientAuthMode {
     /// An empty Certificate ends the handshake: `certificate_required` in TLS 1.3, `handshake_failure` in TLS 1.2.
     Required,
@@ -439,6 +572,7 @@ pub enum ClientAuthMode {
 
 /// A server's request for client authentication.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ClientAuthConfig {
     /// What an empty client Certificate means.
     pub mode: ClientAuthMode,
@@ -455,19 +589,28 @@ pub struct ClientAuthConfig {
 }
 
 impl ClientAuthConfig {
+    crate::setters! {
+        with_mode => mode: ClientAuthMode,
+        with_signature_algorithms => signature_algorithms: Vec<SignatureScheme>,
+        with_certificate_authorities => certificate_authorities: Vec<Vec<u8>>,
+        with_post_handshake_only => post_handshake_only: bool,
+    }
+}
+
+impl ClientAuthConfig {
     /// A request the client must answer with a certificate, over the usual schemes.
     #[must_use]
     pub fn required() -> Self {
-        Self::with_mode(ClientAuthMode::Required)
+        Self::of_mode(ClientAuthMode::Required)
     }
 
     /// A request the client may decline with an empty Certificate, over the usual schemes.
     #[must_use]
     pub fn optional() -> Self {
-        Self::with_mode(ClientAuthMode::Optional)
+        Self::of_mode(ClientAuthMode::Optional)
     }
 
-    fn with_mode(mode: ClientAuthMode) -> Self {
+    fn of_mode(mode: ClientAuthMode) -> Self {
         Self {
             mode,
             signature_algorithms: alloc::vec![
@@ -488,6 +631,7 @@ impl ClientAuthConfig {
 /// What a client does when the server requests a certificate and the client has none that fits (RFC 9846 section
 /// 4.4.2, RFC 5246 section 7.4.6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CertificateRequestPolicy {
     /// Answer with a Certificate message with no certificates and go on (the default; RFC 9846 section 4.5.1: a
     /// Finished is sent whether or not the Certificate is empty).
@@ -522,6 +666,7 @@ pub trait ClientSigner {
 /// The chain is opaque: the engines parse no certificate (decision D8), so it cannot tell which CA issued a
 /// certificate or what a key is for. Choosing a credential that fits a request is therefore done on what the
 /// caller states here: the signer's schemes and, optionally, the distinguished names of the issuers.
+#[non_exhaustive]
 pub struct ClientCredential {
     /// The chain as sent, leaf first, one opaque DER string per entry. Never parsed here.
     pub chain: Vec<Vec<u8>>,
@@ -545,6 +690,14 @@ pub struct ClientCredential {
     /// selected the raw public key type for the client (RFC 7250: [`CertificateType::RAW_PUBLIC_KEY`]). A credential
     /// with one is used only for that type, and one without is never used for it.
     pub raw_public_key: Option<Vec<u8>>,
+}
+
+impl ClientCredential {
+    crate::setters! {
+        with_chain => chain: Vec<Vec<u8>>,
+        with_signer => signer: Box<dyn ClientSigner + Send>,
+        with_raw_public_key => raw_public_key: Option<Vec<u8>>,
+    }
 }
 
 impl ClientCredential {

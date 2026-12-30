@@ -444,7 +444,7 @@ impl Authenticator for Auth {
             content: a.signed_content.to_vec(),
             signature: a.signature.to_vec(),
         });
-        Verdict::Accept
+        Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified())
     }
 }
 
@@ -716,10 +716,7 @@ fn full_handshake(sc: &Script, mut cfg: Config) -> Flow {
 }
 
 fn default_cfg() -> Config {
-    Config {
-        server_name: Some("example.com".into()),
-        ..Config::default()
-    }
+    Config::default().with_server_name(Some("example.com".into()))
 }
 
 // =====================================================================================================================
@@ -795,13 +792,10 @@ fn client_hello_exact_layout() {
 #[test]
 fn client_hello_rfc8422_example_curve_list() {
     // RFC 8422 5.1.1 prints the extension for {secp256r1, secp384r1}: 00 0A 00 06 00 04 00 17 00 18.
-    let cfg = Config {
-        groups: vec![
-            tlskit::tls12_msg::NamedGroup::SECP256R1,
-            tlskit::tls12_msg::NamedGroup::SECP384R1,
-        ],
-        ..Config::default()
-    };
+    let cfg = Config::default().with_groups(vec![
+        tlskit::tls12_msg::NamedGroup::SECP256R1,
+        tlskit::tls12_msg::NamedGroup::SECP384R1,
+    ]);
     let (_c, out) = new_client(cfg, Auth(Default::default()));
     let all = out;
     let p = [0x00u8, 0x0a, 0x00, 0x06, 0x00, 0x04, 0x00, 0x17, 0x00, 0x18];
@@ -815,11 +809,9 @@ fn client_hello_without_server_name_and_ecdhe_only_rsa_kx() {
     let m = extract_client_hello(&out);
     assert!(!m.windows(4).any(|w| w == [0, 0, 0, 0x10]));
     // An RSA key transport client sends neither supported_groups nor ec_point_formats when no ECDHE suite is offered.
-    let cfg = Config {
-        cipher_suites: vec![tlskit::tls12_msg::CipherSuite::RSA_AES_128_GCM_SHA256],
-        allow_rsa_key_transport: true,
-        ..Config::default()
-    };
+    let cfg = Config::default()
+        .with_cipher_suites(vec![tlskit::tls12_msg::CipherSuite::RSA_AES_128_GCM_SHA256])
+        .with_allow_rsa_key_transport(true);
     let (_c, out) = new_client(cfg, Auth(Default::default()));
     let m = extract_client_hello(&out);
     // Walk the extension block.
@@ -842,10 +834,7 @@ fn client_hello_without_server_name_and_ecdhe_only_rsa_kx() {
 
 #[test]
 fn client_hello_tls13_capable_adds_supported_versions_only() {
-    let cfg = Config {
-        tls13_capable: true,
-        ..Config::default()
-    };
+    let cfg = Config::default().with_tls13_capable(true);
     let (_c, out) = new_client(cfg, Auth(Default::default()));
     // RFC 9846 4.2.1 layout: extension 43, opaque versions<2..254>: 0304 then 0303.
     let p = [0x00u8, 0x2b, 0x00, 0x05, 0x04, 0x03, 0x04, 0x03, 0x03];
@@ -920,10 +909,7 @@ fn hello_request_mid_handshake_is_not_hashed() {
 #[test]
 fn classic_master_secret_when_server_omits_ems() {
     // RFC 7627 5.2: without the extension in the ServerHello the standard derivation MUST be used.
-    let cfg = Config {
-        require_extended_master_secret: false,
-        ..default_cfg()
-    };
+    let cfg = default_cfg().with_require_extended_master_secret(false);
     for code in [0xc02b, 0xc030, 0xcca8] {
         let sc = Script {
             suite: code,
@@ -932,13 +918,7 @@ fn classic_master_secret_when_server_omits_ems() {
             ems: false,
             hello_request: false,
         };
-        let _ = full_handshake(
-            &sc,
-            Config {
-                require_extended_master_secret: false,
-                ..cfg.clone()
-            },
-        );
+        let _ = full_handshake(&sc, cfg.clone().with_require_extended_master_secret(false));
     }
 }
 
@@ -1328,10 +1308,7 @@ fn server_hello_without_ems_is_refused_by_default_and_accepted_when_allowed() {
     );
     let (failed, _, _) = drive(
         std::slice::from_ref(&bare),
-        Config {
-            require_extended_master_secret: false,
-            ..default_cfg()
-        },
+        default_cfg().with_require_extended_master_secret(false),
     );
     assert!(!failed, "a ServerHello with no extension block is legal");
     assert_refused(
@@ -1377,10 +1354,7 @@ fn ems_with_data_is_refused() {
 #[test]
 fn downgrade_sentinels_for_a_tls13_capable_client() {
     // RFC 9846 4.2.3: a client that offers 1.3 and is answered with 1.2 MUST check the last 8 octets of random.
-    let cfg = Config {
-        tls13_capable: true,
-        ..default_cfg()
-    };
+    let cfg = default_cfg().with_tls13_capable(true);
     for last in [
         [0x44u8, 0x4f, 0x57, 0x4e, 0x47, 0x52, 0x44, 0x01],
         [0x44u8, 0x4f, 0x57, 0x4e, 0x47, 0x52, 0x44, 0x00],
@@ -2904,10 +2878,7 @@ fn signature_algorithms_lists_only_pairs_the_client_accepts() {
         (0x0501, false),
     ] {
         let code = if ecdsa { 0xc02bu16 } else { 0xc02f };
-        let cfg = Config {
-            signature_schemes: vec![SignatureScheme(scheme)],
-            ..default_cfg()
-        };
+        let cfg = default_cfg().with_signature_schemes(vec![SignatureScheme(scheme)]);
         let (failed, alerts, _) = drive(
             &[
                 sh(code, &good_exts()),
@@ -2930,10 +2901,7 @@ fn signature_algorithms_lists_only_pairs_the_client_accepts() {
         0x0000,
         0x0808 + 0x100,
     ] {
-        let cfg = Config {
-            signature_schemes: vec![SignatureScheme(scheme)],
-            ..default_cfg()
-        };
+        let cfg = default_cfg().with_signature_schemes(vec![SignatureScheme(scheme)]);
         assert!(
             Client::new(cfg, Box::new(Rng(0)), Auth(Default::default())).is_err(),
             "{scheme:04x} would be offered and then refused"
@@ -2945,10 +2913,7 @@ fn signature_algorithms_lists_only_pairs_the_client_accepts() {
 fn sni_never_carries_an_ip_literal_or_a_trailing_dot() {
     // RFC 6066 3: HostName is ASCII "without a trailing dot"; "Literal IPv4 and IPv6 addresses are not permitted".
     let on_wire = |name: &str| {
-        let cfg = Config {
-            server_name: Some(name.into()),
-            ..Config::default()
-        };
+        let cfg = Config::default().with_server_name(Some(name.into()));
         let (_c, out) = new_client(cfg, Auth(Default::default()));
         out
     };
@@ -2996,10 +2961,7 @@ fn sni_never_carries_an_ip_literal_or_a_trailing_dot() {
     }
     // The Authenticator still sees the configured name (the identity check is the caller's).
     let seen = Rc::new(RefCell::new(None));
-    let cfg = Config {
-        server_name: Some("192.0.2.1".into()),
-        ..Config::default()
-    };
+    let cfg = Config::default().with_server_name(Some("192.0.2.1".into()));
     let (mut c, _) = new_client(cfg, Auth(seen.clone()));
     c.handle_input(&rec(22, 0x0303, &sh(0xc02b, &good_exts())))
         .unwrap();
@@ -3119,10 +3081,7 @@ fn sni_exts(name: &str) -> Vec<Vec<u8>> {
     e
 }
 fn cached(cache: &SessionCache12) -> Option<Resumption12> {
-    Some(Resumption12 {
-        cache: Some(cache.clone()),
-        ..Default::default()
-    })
+    Some(Resumption12::default().with_cache(Some(cache.clone())))
 }
 
 #[test]

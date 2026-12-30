@@ -35,7 +35,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::auth::{
-    Authenticator, ClientAuth, ClientAuthConfig, ClientAuthMode, SignatureScheme, Verdict,
+    Authenticator, ClientAuth, ClientAuthConfig, ClientAuthMode, SignatureScheme, Verdict, settle,
 };
 use crate::error::{Alert, Error, Result};
 use crate::hash::Hash;
@@ -79,11 +79,27 @@ impl core::fmt::Debug for ServerKey {
 }
 
 /// A certificate chain with its key.
+#[non_exhaustive]
 pub struct Credential {
     /// The chain as sent, leaf first, opaque DER. Never parsed here.
     pub chain: Vec<Vec<u8>>,
     /// The key that goes with the leaf.
     pub key: ServerKey,
+}
+
+impl Credential {
+    /// A chain and its key.
+    #[must_use]
+    pub fn new(chain: Vec<Vec<u8>>, key: ServerKey) -> Self {
+        Self { chain, key }
+    }
+}
+
+impl Credential {
+    crate::setters! {
+        with_chain => chain: Vec<Vec<u8>>,
+        with_key => key: ServerKey,
+    }
 }
 
 impl core::fmt::Debug for Credential {
@@ -104,6 +120,7 @@ fn draw_into(rng: &mut dyn Random, out: &mut [u8]) -> Step<()> {
 }
 
 /// What the server offers.
+#[non_exhaustive]
 pub struct ServerConfig {
     /// The credential.
     pub credential: Credential,
@@ -120,6 +137,18 @@ pub struct ServerConfig {
     /// Resume a session that had no extended master secret for a hello without the extension (legacy, insecure
     /// resumption, RFC 7627 section 5.3, which says a server SHOULD abort). Default `false`: abort.
     pub resume_without_extended_master_secret: bool,
+}
+
+impl ServerConfig {
+    crate::setters! {
+        with_credential => credential: Credential,
+        with_min_version => min_version: LegacyVersion,
+        with_max_version => max_version: LegacyVersion,
+        with_allow_rsa_key_transport => allow_rsa_key_transport: bool,
+        with_extended_master_secret => extended_master_secret: bool,
+        with_client_auth => client_auth: Option<ClientAuthConfig>,
+        with_resume_without_extended_master_secret => resume_without_extended_master_secret: bool,
+    }
 }
 
 impl core::fmt::Debug for ServerConfig {
@@ -1018,15 +1047,23 @@ impl Server {
         let Some(auth) = self.authenticator.as_mut() else {
             return fail(Alert::BadCertificate, "no client authenticator");
         };
-        match auth.authenticate_client(&ClientAuth {
+        let digest = crate::sigverify::handshake_digest(
+            version.protocol(),
+            scheme,
+            &self.transcript,
+            signature,
+        );
+        let verdict = auth.authenticate_client(&ClientAuth {
             version: version.protocol(),
             server_name: None,
             certificates: self.peer_certificates.iter().map(Vec::as_slice).collect(),
             scheme,
             signed_content: &self.transcript,
             signature,
-        }) {
-            Verdict::Accept => Ok(()),
+        });
+        let leaf = self.peer_certificates.first().map(Vec::as_slice);
+        match settle(verdict, &digest, leaf) {
+            Verdict::Accept(_) => Ok(()),
             Verdict::Reject(alert) => fail(alert, "client authentication rejected"),
             Verdict::Defer => fail(Alert::InternalError, "client verdict cannot be deferred"),
         }

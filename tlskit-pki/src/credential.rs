@@ -417,10 +417,8 @@ impl Credential {
         mut rng: impl FnMut() -> Box<dyn Random + Send>,
     ) -> Result<tls::Server<AnySigner>> {
         self.check_server_key()?;
-        let config = tls13_server::ServerConfig {
-            certificate_chain: self.chain.clone(),
-            ..tls13_server::ServerConfig::default()
-        };
+        let config =
+            tls13_server::ServerConfig::default().with_certificate_chain(self.chain.clone());
         let tls13 = tls::ServerTls13::new(config, self.signer(rng())?);
         let signer = self.signer(rng())?;
         let tls12 = signer.supports_tls12().then(|| {

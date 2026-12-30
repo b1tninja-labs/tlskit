@@ -101,7 +101,7 @@ use alloc::vec::Vec;
 use crate::auth::{
     Authenticator, CertificateRequestInfo, CertificateRequestPolicy, CertificateStatus, ChainFit,
     ClientCredential, ProtocolVersion, ServerAuth, SignatureScheme, Verdict, chain_fit,
-    select_credential,
+    select_credential, settle,
 };
 use crate::dtls_frag;
 use crate::error::{Alert, Error, Result};
@@ -175,6 +175,7 @@ pub(crate) fn nonzero_padding(
 /// What a `ClientHello` built outside this engine offered beyond the suites, groups and schemes of its [`Config`]
 /// (the combined client of the `tls` module builds it): see [`Handshake::continue_after_client_hello`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Offered {
     /// Whether `extended_master_secret` was in the `ClientHello`; the server may answer it only then.
     pub extended_master_secret: bool,
@@ -195,6 +196,7 @@ pub struct Offered {
 /// What the client offers and requires.
 #[derive(Clone, Debug)]
 #[allow(clippy::struct_excessive_bools)] // independent switches of the caller, each read in one place
+#[non_exhaustive]
 pub struct Config {
     /// The host name for `server_name` and for [`ServerAuth::server_name`]; `None` sends no extension.
     pub server_name: Option<String>,
@@ -247,6 +249,26 @@ pub struct Config {
     /// ([`Handshake::peer_record_size_limit`]). It then replaces `max_fragment_length`, and a server answering both
     /// is `illegal_parameter`. `None` (the default) offers nothing.
     pub record_size_limit: Option<u16>,
+}
+
+impl Config {
+    crate::setters! {
+        with_server_name => server_name: Option<String>,
+        with_cipher_suites => cipher_suites: Vec<CipherSuite>,
+        with_groups => groups: Vec<NamedGroup>,
+        with_signature_schemes => signature_schemes: Vec<SignatureScheme>,
+        with_session_id => session_id: Vec<u8>,
+        with_allow_rsa_key_transport => allow_rsa_key_transport: bool,
+        with_require_extended_master_secret => require_extended_master_secret: bool,
+        with_tls13_capable => tls13_capable: bool,
+        with_fallback_scsv => fallback_scsv: bool,
+        with_certificate_request => certificate_request: CertificateRequestPolicy,
+        with_alpn => alpn: Vec<Vec<u8>>,
+        with_request_certificate_status => request_certificate_status: bool,
+        with_max_fragment_length => max_fragment_length: Option<MaxFragmentLength>,
+        with_key_log => key_log: Option<KeyLog>,
+        with_record_size_limit => record_size_limit: Option<u16>,
+    }
 }
 
 impl Default for Config {
@@ -530,6 +552,8 @@ pub struct Handshake {
     /// A `HelloRequest` of the handshake under way has been refused; later ones of it are ignored.
     hello_refused: bool,
     auth_pending: bool,
+    /// What the Authenticator's proof for the server's signature must be bound to.
+    auth_digest: [u8; 32],
     /// Resumption state; `None` unless the caller asked for resumption (off by default).
     resume: Option<Box<resume12::ResumeState>>,
     dtls: Option<DtlsMode>,
@@ -914,6 +938,7 @@ impl Handshake {
             hello_request: HelloRequestPolicy::default(),
             hello_refused: false,
             auth_pending: false,
+            auth_digest: [0; 32],
             resume: None,
             dtls: None,
         }
@@ -1303,8 +1328,9 @@ impl Handshake {
         if !self.auth_pending {
             return Err(Error::Invalid("no authentication verdict is pending"));
         }
-        match verdict {
-            Verdict::Accept => {
+        let leaf = self.certificates.first().map(Vec::as_slice);
+        match settle(verdict, &self.auth_digest, leaf) {
+            Verdict::Accept(_) => {
                 self.auth_pending = false;
                 Ok(())
             }
@@ -1827,17 +1853,11 @@ impl Handshake {
             status_type: 1,
             response,
         });
-        match verdict {
-            Verdict::Accept => {}
-            Verdict::Reject(alert) => {
-                return Err(Fail {
-                    alert,
-                    error: Error::Alert(alert),
-                });
-            }
-            Verdict::Defer => {
-                return fail(Alert::InternalError, "certificate status verdict deferred");
-            }
+        if let Err(alert) = verdict {
+            return Err(Fail {
+                alert,
+                error: Error::Alert(alert),
+            });
         }
         self.certificate_status = Some(response.to_vec());
         Ok(())
@@ -1924,8 +1944,15 @@ impl Handshake {
             signed_content: &signed,
             signature: ske.signature,
         });
-        match verdict {
-            Verdict::Accept => {}
+        self.auth_digest = crate::sigverify::handshake_digest(
+            ProtocolVersion::Tls12,
+            ske.scheme,
+            &signed,
+            ske.signature,
+        );
+        let leaf = self.certificates.first().map(Vec::as_slice);
+        match settle(verdict, &self.auth_digest, leaf) {
+            Verdict::Accept(_) => {}
             Verdict::Reject(alert) => {
                 return Err(Fail {
                     alert,
@@ -2242,6 +2269,7 @@ impl Handshake {
 
 /// What a [`Client`] reports to the caller.
 #[derive(PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Event {
     /// The handshake is complete; application data may flow both ways.
     HandshakeComplete,
@@ -2911,7 +2939,7 @@ mod transcript_tests {
 
     impl Authenticator for Accept {
         fn authenticate_server(&mut self, _: &ServerAuth<'_>) -> Verdict {
-            Verdict::Accept
+            Verdict::Accept(crate::auth::Proof::dangerously_assume_signature_verified())
         }
     }
 
