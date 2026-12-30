@@ -342,7 +342,7 @@ fn every_crate_directory_is_a_member() {
 
 /// The only files of the workspace that may contain `unsafe`, each a module of platform calls (`AGENTS.md`,
 /// invariant 6; `ROADMAP.md` D37), with every foreign function it may declare. A new one is an edit here.
-const UNSAFE_MODULES: [(&str, &[&str]); 3] = [
+const UNSAFE_MODULES: [(&str, &[&str]); 4] = [
     (
         "tlskit-io/src/os.rs",
         &["BCryptGenRandom", "getrandom", "getentropy"],
@@ -373,10 +373,26 @@ const UNSAFE_MODULES: [(&str, &[&str]); 3] = [
             "CFRelease",
         ],
     ),
+    (
+        "tlskit-schannel/src/windows.rs",
+        &[
+            "AcquireCredentialsHandleW",
+            "FreeCredentialsHandle",
+            "InitializeSecurityContextW",
+            "DeleteSecurityContext",
+            "FreeContextBuffer",
+            "QueryContextAttributesW",
+            "EncryptMessage",
+            "DecryptMessage",
+            "ApplyControlToken",
+            "CertEnumCertificatesInStore",
+            "CertFreeCertificateContext",
+        ],
+    ),
 ];
 
 /// The members that list the lint tables themselves, with `unsafe_code = "deny"`, for the modules above.
-const DENY_MEMBERS: [&str; 2] = ["tlskit-io", "tlskit-trust"];
+const DENY_MEMBERS: [&str; 3] = ["tlskit-io", "tlskit-trust", "tlskit-schannel"];
 
 /// The 1-based lines of `text` that open an `unsafe` block without a `SAFETY:` comment of their own above the
 /// statement (at most three lines of the statement between, and no other `unsafe` block).

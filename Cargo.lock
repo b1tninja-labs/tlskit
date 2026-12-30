@@ -63,6 +63,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "tlskit-schannel"
+version = "0.3.0"
+dependencies = [
+ "tlskit",
+ "tlskit-pki",
+]
+
+[[package]]
 name = "tlskit-trust"
 version = "0.3.0"
 dependencies = [

@@ -71,12 +71,13 @@ RFC 8470. RFC 9846 F.6 and F.7 (PSK identity exposure, misbinding) were not read
   age check, and a full ledger turns the next ticket away (a full handshake) instead of forgetting one.
 * **Rejected early data is never resent** by the engine; the status is `EarlyDataStatus::Rejected` and the application decides.
 * **No new `Event` variant**: `tls::Client` and `tlskit-io` match `tls13::Event` exhaustively, so the early data of a server is
-  `Server::poll_early_data` and the client's outcome is `Client::early_data_status`. The facade and the CLI have no flags yet (not small).
+  `Server::poll_early_data` and the client's outcome is `Client::early_data_status`. `tls::Client` passes PSKs and early data through
+  (`ConfigBuilder::external_psks`, `ConfigBuilder::early_data`); the CLI has no flags (D23).
 
 ## What is not built
 
-* RFC 9258 importers; `psk_ke`/`psk_dhe_ke` for DTLS 1.3 (its own backlog row); the facade (`tls::Client`) and the CLI do not
-  expose PSKs or early data; `Ticket13`'s file form (`from_parts`) does not carry the early data parameters.
+* RFC 9258 importers; `psk_ke`/`psk_dhe_ke` for DTLS 1.3 (its own backlog row); the CLI does not expose PSKs or early data, and
+  `tls::Server` neither accepts external PSKs nor early data; `Ticket13`'s file form (`from_parts`) does not carry the early data parameters.
 * The server does not choose a cipher suite from the PSK's hash (see above).
 * No `AntiReplay` implementation for several server instances: `tlskit-io` could wrap `ReplayState` in a lock the way
   `LockedLedger` wraps the ledger.

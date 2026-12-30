@@ -1,6 +1,6 @@
 # Changelog
 
-The crates of this repository (`tlskit`, `tlskit-io`, `tlskit-pki`, `tlskit-cli` and, from 0.3.0, `tlskit-trust`) share one version number.
+The crates of this repository (`tlskit`, `tlskit-io`, `tlskit-pki`, `tlskit-cli` and, from 0.3.0, `tlskit-trust` and `tlskit-schannel`) share one version number.
 
 **0.1.1 was published on 2026-12-19** (tag `v0.1.1`, built from the branch `release-0.1`; its changelog is on that branch).
 It is 0.1.0 plus security fixes only, no API change, each a backport of a fix that 0.2.0 has. 0.1.1 already carries: the
@@ -382,6 +382,18 @@ Behaviour of the command line (`tlskit-cli`), for scripts that read its argument
 
 ### Added
 
+* `tls::Server` has `alpn_protocol`, `named_group`, `resumed`, `extended_main_secret`, the exporter and
+  `tls_exporter_channel_binding`, `key_update`, `peer_certificates`, `client_authenticated`, `client_signature_scheme`,
+  `resumed_client_certificate_sha256`, `request_client_authentication`, `post_handshake_auth_outcome`, and resumption
+  through `with_resumption` and `set_time`. `tls13_server::ServerHandshake::export_keying_material` is new.
+* `tls::Client` passes through external PSKs (`ConfigBuilder::external_psks`, `Client::accepted_psk`), 0-RTT
+  (`ConfigBuilder::early_data`, off by default, with `send_early_data` and `early_data_status`) and, on TLS 1.2 only
+  configurations, `max_fragment_length`. `ConfigBuilder` has three new fields and `ConfigError` two new variants
+  (`EarlyData`, `MaxFragmentLength`): a struct literal without `..` or an exhaustive match needs updating.
+
+* `tlskit-schannel`, a new crate (`ROADMAP.md` M15, D37): a TLS 1.2 and 1.3 client that Windows Schannel runs, sans-I/O,
+  with trust chosen by the caller (the platform's validation, or a verifier of its own). No server, DTLS, client
+  certificate or ALPN. No dependency; nothing uses it unless named.
 * `tlskit-trust`, a new crate (`ROADMAP.md` M15, D37): the operating system's trust anchors as
   `tlskit_pki::chain::TrustAnchors`, only when asked for: the Windows `Root` stores (read only; distrusted, restricted
   and other-purpose roots left out and counted), the macOS system anchors (never compiled or run on macOS), and the Linux

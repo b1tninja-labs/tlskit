@@ -2497,6 +2497,25 @@ impl<S: Signer> ServerHandshake<S> {
         &self.secrets
     }
 
+    /// Keying material from the exporter secret (RFC 9846 section 7.5). The secret exists from the server's
+    /// `Finished`, before the client is authenticated: [`ServerHandshake::is_connected`] says when the client's
+    /// arrived.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] before the server's `Finished`; the exporter's own checks.
+    pub fn export_keying_material(
+        &self,
+        label: &[u8],
+        context: &[u8],
+        length: usize,
+    ) -> Result<Vec<u8>> {
+        let alg = self
+            .alg
+            .ok_or(Error::Invalid("the handshake is not complete"))?;
+        crate::tls13_resume::export(alg, self.secrets.exporter_secret(), label, context, length)
+    }
+
     /// The host name the client sent in `server_name`, if any (ASCII, as sent).
     #[must_use]
     pub fn server_name(&self) -> Option<&str> {

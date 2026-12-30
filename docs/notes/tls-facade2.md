@@ -145,3 +145,17 @@ than Windows, the Unix file-mode code.
   unverified that every deployed server tolerates a non-empty `legacy_session_id` that is not its own compatibility id (RFC 9846 E.4 says
   the server has to echo it).
 * `tls-unique` has no facade entry (see above).
+
+## Parity with the engines (audit package W3-C, 0.3.0)
+
+`tls::Server` forwards what its engines report and drive: ALPN, group, exporter, client certificate (and, on resumption,
+the hash of its leaf), KeyUpdate, post-handshake authentication, and resumption with `set_time`. `tls::Client` passes
+external PSKs, 0-RTT and `max_fragment_length` through. Tests: `tests/facade_parity.rs`.
+
+* **The server's clock is the caller's.** `StreamEngine for tls::Server` does not forward the driver's clock: a driver
+  counts from its own connection, and tickets are aged across connections. Call `Server::set_time` with a clock of the
+  whole server.
+* **Not built on the facade server:** 0-RTT and external PSKs (use `tls13_server::Server`), and a server signature
+  scheme accessor (the TLS 1.3 engine has none).
+* `max_fragment_length` is limited to TLS 1.2 only configurations: the TLS 1.3 engine does not apply it to records, and
+  `record_size_limit` is the TLS 1.3 way.

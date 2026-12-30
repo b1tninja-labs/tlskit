@@ -151,11 +151,12 @@ fn the_layout_lists_no_notes_file_that_does_not_exist() {
 }
 
 /// The crates of the workspace: the directory of each manifest, relative to the root (`""` is the core).
-const CRATES: [&str; 5] = [
+const CRATES: [&str; 6] = [
     "",
     "tlskit-io/",
     "tlskit-pki/",
     "tlskit-trust/",
+    "tlskit-schannel/",
     "tlskit-cli/",
 ];
 

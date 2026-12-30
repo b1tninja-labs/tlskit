@@ -154,7 +154,7 @@ U6066-3-14a	MUST NOT	server	A server does not resume a session whose server_name
 U6066-3-14b	SHOULD	client	A client sends the same server_name when it resumes.	ok	tls12_resume::a_session_is_offered_only_where_it_fits	A session is offered only to the name it was made for.
 U6066-3-14c	MUST NOT	server	A resuming server's ServerHello carries no server_name.	ok	review12::server_resumes_by_id_and_the_abbreviated_flight_matches_the_rfc	
 U6066-3-15	SHOULD	client	A name negotiated by an application protocol is the one sent in server_name.	na	-	Application layer; the caller supplies the name.
-U6066-4-2	MAY	client	A client may ask for a smaller maximum fragment length.	ok	compliance_rfc5246::tls12_max_fragment_length_negotiation	`tls12::Config::max_fragment_length`, opt in; not over DTLS, not through the `tls` facade.
+U6066-4-2	MAY	client	A client may ask for a smaller maximum fragment length.	ok	compliance_rfc5246::tls12_max_fragment_length_negotiation	`tls12::Config::max_fragment_length`, opt in; not over DTLS; through the `tls` facade only with a TLS 1.2 floor and ceiling (`ConfigBuilder::max_fragment_length`).
 U6066-4-5	MAY	server	A server may accept a requested maximum fragment length by echoing it.	ok	compliance_rfc5246::tls12_max_fragment_length_negotiation	The test-peer server agrees to every legal value over TLS, never over DTLS.
 U6066-4-6	MUST	both	An illegal length request, or a response that differs from the request, aborts with illegal_parameter.	ok	compliance_rfc5246::tls12_max_fragment_length_negotiation	
 U6066-4-7	MUST	both	After agreeing a length both sides fragment to it, handshake messages included.	ok	compliance_rfc5246::tls12_max_fragment_length_negotiation	

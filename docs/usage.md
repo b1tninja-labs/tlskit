@@ -526,6 +526,19 @@ fn main() {
 }
 ```
 
+### The combined server
+
+`tls::Server` has the accessors of `tls::Client`: `alpn_protocol`, `named_group`, `export_keying_material`,
+`tls_exporter_channel_binding`, `key_update` (TLS 1.3), `resumed`, and for client authentication `peer_certificates`,
+`client_authenticated`, `client_signature_scheme`, `request_client_authentication` (TLS 1.3) and, on a resumed
+connection, `resumed_client_certificate_sha256`. Resumption is off until `Server::with_resumption(tls13, tls12)` is
+called before any input; share the ticket keys, ledger and session cache between connections and give each one the time
+from one clock with `Server::set_time`.
+
+On the client, `ConfigBuilder::external_psks` offers PSKs in place of certificates (`Client::accepted_psk` says whether
+one was taken), `ConfigBuilder::early_data` offers 0-RTT (`Client::send_early_data`, `Client::early_data_status`; off by
+default, the data can be replayed) and `ConfigBuilder::max_fragment_length` asks a TLS 1.2 server for short records.
+
 ## 8. DTLS 1.2: datagrams, time and deadlines
 
 `tlskit::dtls::Client` is sans-I/O in the same way but works on whole datagrams and needs the time. There is no clock in

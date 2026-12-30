@@ -130,15 +130,20 @@ use crate::exporter::{self, CertSignatureHash};
 use crate::hash::Digest;
 use crate::keylog::KeyLog;
 use crate::record::{MAX_PLAINTEXT_LEN, RecordVersionPolicy};
-use crate::resume::{ExternalPsk, Policy12, SessionStore};
+use crate::resume::{ExternalPsk, Policy12, PskKind, SessionStore};
 use crate::tls10;
 use crate::tls12::{self, Offered, Resume12, ResumePlan, resume_plan};
-use crate::tls12_msg::{self as msg, KeyExchange, extension_type, handshake_type};
-use crate::tls13::{self, ClientExtension, ClientInputs, LegacyOffer};
+use crate::tls12_msg::{
+    self as msg, KeyExchange, MaxFragmentLength, extension_type, handshake_type,
+};
+use crate::tls13::{self, ClientExtension, ClientInputs, EarlyDataStatus, LegacyOffer};
 use crate::tls13_kem::KemGroup;
 use crate::wire::{Reader, Writer};
 use crate::{ct, ffdhe, p256, p384, p521};
-use crate::{tls12_server, tls13_server};
+use crate::{
+    tls12_server, tls12_server_resume::Resumption12, tls13_server,
+    tls13_server_resume::Resumption13,
+};
 
 /// `application_layer_protocol_negotiation` (RFC 7301 section 3.1, read).
 const ALPN: u16 = 16;
@@ -335,6 +340,11 @@ pub enum ConfigError {
     /// External PSKs beside certificates ([`ConfigBuilder::external_psks_with_certificate`]) that cannot be offered;
     /// the reason says why.
     ExternalPsk(&'static str),
+    /// [`ConfigBuilder::early_data`] cannot be offered; the reason says why.
+    EarlyData(&'static str),
+    /// [`ConfigBuilder::max_fragment_length`] is set and the floor or the ceiling is not TLS 1.2: only the TLS 1.2
+    /// engine speaks it (TLS 1.3 has [`ConfigBuilder::record_size_limit`]).
+    MaxFragmentLength,
     /// [`ConfigBuilder::fallback_scsv`] is set with a TLS 1.3 ceiling: a hello that offers the client's highest
     /// version MUST NOT carry `TLS_FALLBACK_SCSV` (RFC 7507 section 4). A retry lowers the ceiling first.
     FallbackScsvAtHighestVersion,
@@ -379,7 +389,8 @@ impl ConfigError {
             Self::InvalidAlpnProtocol => "invalid ALPN protocol name",
             Self::ResumptionWithoutStore => "resumption is on but no session store was supplied",
             Self::ResumptionWithoutServerName => "resumption is on but no server name was set",
-            Self::ExternalPsk(why) => why,
+            Self::ExternalPsk(why) | Self::EarlyData(why) => why,
+            Self::MaxFragmentLength => "max_fragment_length needs a TLS 1.2 floor and ceiling",
             Self::FallbackScsvAtHighestVersion => {
                 "TLS_FALLBACK_SCSV with a TLS 1.3 ceiling (RFC 7507 section 4: not in a first attempt)"
             }
@@ -518,6 +529,9 @@ pub struct Config {
     /// Made by [`Cnsa2Builder::build`] (see [`crate::cnsa2`]); no setter exists.
     cnsa2: bool,
     external_psks_with_certificate: Vec<ExternalPsk>,
+    external_psks: Vec<ExternalPsk>,
+    early_data: bool,
+    max_fragment_length: Option<MaxFragmentLength>,
     /// Set by [`Config::with_signed_certificate_timestamps`].
     signed_certificate_timestamps: bool,
     key_log: Option<KeyLog>,
@@ -632,6 +646,18 @@ pub struct ConfigBuilder {
     /// Advertise `record_size_limit` (RFC 8449), 64 to 2^14 + 1: the longest plaintext taken in a protected record
     /// (TLS 1.2 caps it at 2^14). Needs a floor of TLS 1.2 or later. `None` (the default) offers nothing.
     pub record_size_limit: Option<u16>,
+    /// External PSKs offered **instead of** certificates (RFC 9846 section 4.3.11), TLS 1.3 only, with `psk_dhe_ke`;
+    /// empty, the default, is off. It needs the floor at TLS 1.3 and excludes
+    /// [`ConfigBuilder::external_psks_with_certificate`]. A server that takes none up runs a full handshake with a
+    /// certificate, which the [`Authenticator`] judges: [`Client::accepted_psk`] says what happened.
+    pub external_psks: Vec<ExternalPsk>,
+    /// Offer 0-RTT early data (decision D23: **off by default**; the data can be replayed, RFC 9846 appendix F.5),
+    /// sent with [`Client::send_early_data`] under the first PSK offered that allows it: the stored ticket, else the
+    /// first of [`ConfigBuilder::external_psks`]. It needs the floor at TLS 1.3 and one of the two.
+    pub early_data: bool,
+    /// Ask a TLS 1.2 server to limit record fragments (`max_fragment_length`, RFC 6066 section 4). It needs the floor
+    /// and the ceiling at TLS 1.2. `None` (the default) offers nothing.
+    pub max_fragment_length: Option<MaxFragmentLength>,
 }
 
 impl Default for ConfigBuilder {
@@ -671,6 +697,9 @@ impl Default for ConfigBuilder {
             external_psks_with_certificate: Vec::new(),
             key_log: None,
             record_size_limit: None,
+            external_psks: Vec::new(),
+            early_data: false,
+            max_fragment_length: None,
         }
     }
 }
@@ -778,6 +807,42 @@ impl ConfigBuilder {
         Err(ConfigError::ExternalPsk(why))
     }
 
+    /// What [`ConfigBuilder::external_psks`], [`ConfigBuilder::early_data`] and
+    /// [`ConfigBuilder::max_fragment_length`] need.
+    fn check_offers(&self) -> core::result::Result<(), ConfigError> {
+        if !self.external_psks.is_empty() {
+            if self.floor < ProtocolVersion::Tls13 {
+                return Err(ConfigError::ExternalPsk(
+                    "an external PSK needs the floor at TLS 1.3",
+                ));
+            }
+            if !self.external_psks_with_certificate.is_empty() {
+                return Err(ConfigError::ExternalPsk(
+                    "external PSKs are offered with certificates or without them, not both",
+                ));
+            }
+        }
+        if self.early_data {
+            if self.floor < ProtocolVersion::Tls13 {
+                // RFC 9846 appendix E.3: a client that sent 0-RTT cannot fall back to TLS 1.2.
+                return Err(ConfigError::EarlyData(
+                    "early data needs the floor at TLS 1.3",
+                ));
+            }
+            if !self.resumption && self.external_psks.is_empty() {
+                return Err(ConfigError::EarlyData(
+                    "early data needs resumption or an external PSK",
+                ));
+            }
+        }
+        if self.max_fragment_length.is_some()
+            && (self.floor != ProtocolVersion::Tls12 || self.ceiling != ProtocolVersion::Tls12)
+        {
+            return Err(ConfigError::MaxFragmentLength);
+        }
+        Ok(())
+    }
+
     /// Whether every listed group is one TLS 1.2 cannot use: an RFC 7919 finite-field group or an ML-KEM group.
     fn only_tls13_groups(&self) -> bool {
         self.groups.iter().all(|g| tls13_only_group(*g))
@@ -873,6 +938,7 @@ impl ConfigBuilder {
         }
         self.check_names_and_resumption()?;
         self.check_external_psks()?;
+        self.check_offers()?;
         Ok(Config {
             floor: self.floor,
             ceiling: self.ceiling,
@@ -905,6 +971,9 @@ impl ConfigBuilder {
             signed_certificate_timestamps: false,
             key_log: self.key_log,
             record_size_limit: self.record_size_limit,
+            external_psks: self.external_psks,
+            early_data: self.early_data,
+            max_fragment_length: self.max_fragment_length,
         })
     }
 }
@@ -1214,7 +1283,7 @@ impl Config {
             certificate_request: self.certificate_request,
             alpn: self.alpn.clone(),
             request_certificate_status: self.certificate_status,
-            max_fragment_length: None,
+            max_fragment_length: self.max_fragment_length,
             key_log: self.key_log.clone(),
             record_size_limit: self.record_size_limit,
         }
@@ -1538,6 +1607,7 @@ impl<A: Authenticator> Client<A> {
     /// # Errors
     ///
     /// As [`Client::new`], except that a clock is given; also when the session store is borrowed elsewhere.
+    #[allow(clippy::too_many_lines)] // one connection start, branch by branch
     pub fn new_at(
         config: Config,
         mut rng: Box<dyn Random + Send>,
@@ -1608,6 +1678,7 @@ impl<A: Authenticator> Client<A> {
             },
             _ => tls13::ResumeConfig::off(),
         };
+        let with_certificate = !config.external_psks_with_certificate.is_empty();
         let mut c13 = tls13::Client::new_facade(
             cfg13,
             inputs,
@@ -1616,8 +1687,13 @@ impl<A: Authenticator> Client<A> {
             legacy,
             resume,
             tls13::PskConfig {
-                external: config.external_psks_with_certificate.clone(),
-                with_certificate: !config.external_psks_with_certificate.is_empty(),
+                external: if with_certificate {
+                    config.external_psks_with_certificate.clone()
+                } else {
+                    config.external_psks.clone()
+                },
+                with_certificate,
+                early_data: config.early_data,
                 ..tls13::PskConfig::default()
             },
         )?;
@@ -2011,6 +2087,14 @@ impl<A: Authenticator> Client<A> {
                 w.u16(ALPN);
                 w.vec16(|w| {
                     w.bytes(&data);
+                    Ok(())
+                })?;
+            }
+            if let Some(length) = config.max_fragment_length {
+                // RFC 6066 section 4: one octet, the code of the length.
+                w.u16(extension_type::MAX_FRAGMENT_LENGTH);
+                w.vec16(|w| {
+                    w.u8(length.code());
                     Ok(())
                 })?;
             }
@@ -2515,6 +2599,51 @@ impl<A: Authenticator> Client<A> {
             Inner::Failed | Inner::Pending(_) => return None,
         };
         alpn_answer(list)
+    }
+
+    /// Sends 0-RTT early data ([`ConfigBuilder::early_data`]), after the constructor and before the handshake is
+    /// complete. The data can be replayed (RFC 9846 appendix F.5); see [`tls13::Client::send_early_data`].
+    ///
+    /// # Errors
+    ///
+    /// As [`tls13::Client::send_early_data`]: early data was not offered or was rejected, the limit of the PSK would be
+    /// passed, or the connection is over (nothing is sent then). [`Error::Invalid`] on a connection without TLS 1.3.
+    pub fn send_early_data(&mut self, data: &[u8]) -> Result<()> {
+        match &mut self.inner {
+            Inner::Tls13(c) if self.undecided.is_none() => c.send_early_data(data),
+            _ => Err(Error::Invalid("early data was not offered")),
+        }
+    }
+
+    /// Where the early data attempt stands (RFC 9846 section 4.3.10). Rejected data is never resent: the caller sends
+    /// it again with [`Client::send_application_data`] if it is still wanted.
+    #[must_use]
+    pub fn early_data_status(&self) -> EarlyDataStatus {
+        match &self.inner {
+            Inner::Tls13(c) if self.undecided.is_none() => c.early_data_status(),
+            _ => EarlyDataStatus::NotOffered,
+        }
+    }
+
+    /// The kind of PSK the server selected: [`PskKind::Resumption`] for a ticket, [`PskKind::External`] for one of
+    /// [`ConfigBuilder::external_psks`] or [`ConfigBuilder::external_psks_with_certificate`]. `None` when it selected
+    /// none, before its `ServerHello`, and below TLS 1.3.
+    #[must_use]
+    pub fn accepted_psk(&self) -> Option<PskKind> {
+        match &self.inner {
+            Inner::Tls13(c) if self.undecided.is_none() => c.handshake().accepted_psk(),
+            _ => None,
+        }
+    }
+
+    /// The `max_fragment_length` in effect on a TLS 1.2 connection ([`ConfigBuilder::max_fragment_length`], or the one
+    /// of the resumed session): `None` while the server has not agreed to one.
+    #[must_use]
+    pub fn max_fragment_length(&self) -> Option<MaxFragmentLength> {
+        match &self.inner {
+            Inner::Tls12(c) if self.undecided.is_none() => c.handshake().max_fragment_length(),
+            _ => None,
+        }
     }
 
     /// The server's `record_size_limit` (RFC 8449), once it answered [`ConfigBuilder::record_size_limit`]: no
@@ -3260,6 +3389,66 @@ impl<S: tls13_server::Signer> Server<S> {
         self
     }
 
+    /// Switches resumption on, per version, before any input (`None`: that version issues and takes no tickets or
+    /// sessions, the default). The keys, ledger and cache of the values are what connections share; see
+    /// [`tls13_server::Server::with_resumption`] and [`tls12_server::Server::with_resumption`]. Give each connection
+    /// the time with [`Server::set_time`] or the `now_ms` of the values, from one clock of the whole server.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] after input was consumed, for a version this server was not built with, or as the TLS 1.3
+    /// engine refuses the settings.
+    pub fn with_resumption(
+        mut self,
+        tls13: Option<Resumption13>,
+        tls12: Option<Resumption12>,
+    ) -> Result<Self> {
+        if !self.input.is_empty() {
+            return Err(Error::Invalid("resumption must be set before any input"));
+        }
+        let ServerState::Undecided {
+            tls13: engine13,
+            tls12: engine12,
+        } = &mut self.state
+        else {
+            return Err(Error::Invalid("resumption must be set before any input"));
+        };
+        if (tls13.is_some() && engine13.is_none()) || (tls12.is_some() && engine12.is_none()) {
+            return Err(Error::Invalid(
+                "resumption for a version that is not served",
+            ));
+        }
+        if let Some(r) = tls13 {
+            if let Some(s) = engine13.take() {
+                *engine13 = Some(Box::new((*s).with_resumption(r)?));
+            }
+        }
+        if let Some(r) = tls12 {
+            if let Some(s) = engine12.take() {
+                *engine12 = Some(Box::new((*s).with_resumption(r)));
+            }
+        }
+        Ok(self)
+    }
+
+    /// Tells the server the time (milliseconds, the clock of [`Resumption13::now_ms`] and [`Resumption12::now_ms`]): it
+    /// ages tickets and sessions. No effect without resumption. Values must not go backwards.
+    pub fn set_time(&mut self, now_ms: u64) {
+        match &mut self.state {
+            ServerState::Undecided { tls13, tls12 } => {
+                if let Some(s) = tls13 {
+                    s.set_time(now_ms);
+                }
+                if let Some(s) = tls12 {
+                    s.set_time(now_ms);
+                }
+            }
+            ServerState::Tls13(s) => s.set_time(now_ms),
+            ServerState::Tls12(s) => s.set_time(now_ms),
+            ServerState::Failed => {}
+        }
+    }
+
     /// The octets to send, emptied by the call.
     pub fn take_output(&mut self) -> Vec<u8> {
         let engine = match &mut self.state {
@@ -3394,6 +3583,211 @@ impl<S: tls13_server::Signer> Server<S> {
             ServerState::Tls13(_) => Some(ProtocolVersion::Tls13),
             ServerState::Tls12(_) => Some(ProtocolVersion::Tls12),
             ServerState::Undecided { .. } | ServerState::Failed => None,
+        }
+    }
+
+    /// The protocol selected by ALPN, once chosen; `None` without one.
+    #[must_use]
+    pub fn alpn_protocol(&self) -> Option<Vec<u8>> {
+        match &self.state {
+            ServerState::Tls13(s) => s.handshake().alpn().map(<[u8]>::to_vec),
+            ServerState::Tls12(s) => s.handshake().alpn_protocol().map(<[u8]>::to_vec),
+            ServerState::Undecided { .. } | ServerState::Failed => None,
+        }
+    }
+
+    /// The group of the key exchange, as a code point; `None` before it and for a resumed TLS 1.2 session.
+    #[must_use]
+    pub fn named_group(&self) -> Option<u16> {
+        match &self.state {
+            ServerState::Tls13(s) => s.handshake().named_group().map(|g| g.0),
+            ServerState::Tls12(s) => s.handshake().group().map(|g| g.0),
+            ServerState::Undecided { .. } | ServerState::Failed => None,
+        }
+    }
+
+    /// True when the handshake resumed a session or ticket: no certificate was sent or checked.
+    #[must_use]
+    pub fn resumed(&self) -> bool {
+        match &self.state {
+            ServerState::Tls13(s) => s.handshake().is_resumed(),
+            ServerState::Tls12(s) => s.handshake().resumed(),
+            ServerState::Undecided { .. } | ServerState::Failed => false,
+        }
+    }
+
+    /// As [`Client::extended_main_secret`].
+    #[must_use]
+    pub fn extended_main_secret(&self) -> Option<bool> {
+        if !self.is_established() {
+            return None;
+        }
+        match &self.state {
+            ServerState::Tls13(_) => Some(true),
+            ServerState::Tls12(s) => Some(s.handshake().extended_master_secret()),
+            ServerState::Undecided { .. } | ServerState::Failed => None,
+        }
+    }
+
+    /// The client's certificate chain exactly as the Authenticator saw it (opaque DER, leaf first), once
+    /// [`Server::client_authenticated`]; empty otherwise, and on a resumed connection (see
+    /// [`Server::resumed_client_certificate_sha256`]).
+    #[must_use]
+    pub fn peer_certificates(&self) -> &[Vec<u8>] {
+        match &self.state {
+            ServerState::Tls13(s) => s.handshake().client_certificates(),
+            ServerState::Tls12(s) => s.handshake().client_certificates(),
+            ServerState::Undecided { .. } | ServerState::Failed => &[],
+        }
+    }
+
+    /// True once the client proved a certificate in this connection and the Authenticator accepted it; see
+    /// [`tls13_server::ServerHandshake::client_authenticated`]. False on a resumed connection.
+    #[must_use]
+    pub fn client_authenticated(&self) -> bool {
+        match &self.state {
+            ServerState::Tls13(s) => s.handshake().client_authenticated(),
+            ServerState::Tls12(s) => s.handshake().client_authenticated(),
+            ServerState::Undecided { .. } | ServerState::Failed => false,
+        }
+    }
+
+    /// For a resumed connection, once the handshake is complete: the SHA-256 of the leaf certificate (or raw public
+    /// key) the client proved in the session's original handshake. `None` for a full handshake and for a session
+    /// without an authenticated client.
+    #[must_use]
+    pub fn resumed_client_certificate_sha256(&self) -> Option<[u8; 32]> {
+        match &self.state {
+            ServerState::Tls13(s) => s.handshake().resumed_client_certificate_sha256(),
+            ServerState::Tls12(s) => s.handshake().resumed_client_certificate_sha256(),
+            ServerState::Undecided { .. } | ServerState::Failed => None,
+        }
+    }
+
+    /// The scheme of the client's accepted `CertificateVerify`, `None` when it sent none.
+    #[must_use]
+    pub fn client_signature_scheme(&self) -> Option<SignatureScheme> {
+        match &self.state {
+            ServerState::Tls13(s) => s.handshake().client_signature_scheme(),
+            ServerState::Tls12(s) => s.handshake().client_signature_scheme(),
+            ServerState::Undecided { .. } | ServerState::Failed => None,
+        }
+    }
+
+    /// Asks the client for a certificate after the handshake (RFC 9846 section 4.7.2); see
+    /// [`tls13_server::ServerHandshake::request_client_authentication`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unsupported`] on TLS 1.2; [`Error::Invalid`] before the version is decided; the engine's refusals.
+    pub fn request_client_authentication(&mut self, context: &[u8]) -> Result<()> {
+        match &mut self.state {
+            ServerState::Tls13(s) => s.request_client_authentication(context),
+            ServerState::Tls12(_) => Err(Error::Unsupported(
+                "TLS 1.2 has no post-handshake authentication",
+            )),
+            ServerState::Undecided { .. } | ServerState::Failed => {
+                Err(Error::Invalid("the handshake is not complete"))
+            }
+        }
+    }
+
+    /// How the client answered the request with `context`; see
+    /// [`tls13_server::ServerHandshake::post_handshake_auth_outcome`].
+    #[must_use]
+    pub fn post_handshake_auth_outcome(
+        &self,
+        context: &[u8],
+    ) -> Option<tls13_server::PostHandshakeAuthOutcome> {
+        match &self.state {
+            ServerState::Tls13(s) => s.handshake().post_handshake_auth_outcome(context),
+            _ => None,
+        }
+    }
+
+    /// As [`Client::export_keying_material`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Client::export_keying_material`].
+    pub fn export_keying_material(
+        &self,
+        label: &[u8],
+        context: Option<&[u8]>,
+        length: usize,
+    ) -> Result<Vec<u8>> {
+        self.exporter(false, label, context, length)
+    }
+
+    /// As [`Client::export_keying_material_without_ems`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Client::export_keying_material_without_ems`].
+    pub fn export_keying_material_without_ems(
+        &self,
+        label: &[u8],
+        context: Option<&[u8]>,
+        length: usize,
+    ) -> Result<Vec<u8>> {
+        self.exporter(true, label, context, length)
+    }
+
+    fn exporter(
+        &self,
+        legacy: bool,
+        label: &[u8],
+        context: Option<&[u8]>,
+        length: usize,
+    ) -> Result<Vec<u8>> {
+        if !self.is_established() {
+            return Err(Error::Invalid("the handshake is not complete"));
+        }
+        match &self.state {
+            ServerState::Tls13(s) => {
+                s.handshake()
+                    .export_keying_material(label, context.unwrap_or(&[]), length)
+            }
+            ServerState::Tls12(s) if legacy => s
+                .handshake()
+                .export_keying_material_without_ems(label, context, length),
+            ServerState::Tls12(s) => s.handshake().export_keying_material(label, context, length),
+            ServerState::Undecided { .. } | ServerState::Failed => {
+                Err(Error::Invalid("connection is closed"))
+            }
+        }
+    }
+
+    /// As [`Client::tls_exporter_channel_binding`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Server::export_keying_material`].
+    pub fn tls_exporter_channel_binding(&self) -> Result<[u8; exporter::CHANNEL_BINDING_LEN]> {
+        let v = self.export_keying_material(
+            exporter::CHANNEL_BINDING_LABEL,
+            Some(&[]),
+            exporter::CHANNEL_BINDING_LEN,
+        )?;
+        <[u8; exporter::CHANNEL_BINDING_LEN]>::try_from(v.as_slice())
+            .map_err(|_| Error::Invalid("exporter length"))
+    }
+
+    /// Updates this side's sending keys and, when `request_peer` is true, asks the client to do the same. TLS 1.3 only.
+    ///
+    /// # Errors
+    ///
+    /// As [`Client::key_update`].
+    pub fn key_update(&mut self, request_peer: bool) -> Result<()> {
+        if !self.is_established() {
+            return Err(Error::Invalid("the handshake is not complete"));
+        }
+        match &mut self.state {
+            ServerState::Tls13(s) => s.key_update(request_peer),
+            ServerState::Tls12(_) => Err(Error::Unsupported("TLS 1.2 has no KeyUpdate")),
+            ServerState::Undecided { .. } | ServerState::Failed => {
+                Err(Error::Invalid("connection is closed"))
+            }
         }
     }
 
