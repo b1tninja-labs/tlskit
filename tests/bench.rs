@@ -749,22 +749,22 @@ fn engine_sizes_are_pinned() {
         };
     }
     let sizes = pins![
-        tlskit::tls::Client<NoAuth> => 104,
-        tlskit::tls::Server<NoSign> => 160,
-        tls13::Client<NoAuth> => 6816,
-        tls13::Server<NoSign> => 7264,
-        tls12::Client<NoAuth> => 5984,
-        tls12_server::Server => 5712,
-        tls10::Client<NoAuth> => 4952,
-        tls10_server::Server => 4752,
-        dtls::Client<NoAuth> => 1736,
-        dtls_server::Server => 1608,
-        dtls13_client::Client<NoAuth> => 3088,
-        dtls13_server::Server<NoSign> => 3152,
+        tlskit::tls::Client<NoAuth> => 96,
+        tlskit::tls::Server<NoSign> => 152,
+        tls13::Client<NoAuth> => 2432,
+        tls13::Server<NoSign> => 3008,
+        tls12::Client<NoAuth> => 1584,
+        tls12_server::Server => 1336,
+        tls10::Client<NoAuth> => 1128,
+        tls10_server::Server => 1048,
+        dtls::Client<NoAuth> => 1792,
+        dtls_server::Server => 1696,
+        dtls13_client::Client<NoAuth> => 3120,
+        dtls13_server::Server<NoSign> => 3248,
         tlskit::dtls_dual::Client<NoAuth> => 48,
         tlskit::dtls_dual::Server<NoSign> => 48,
-        record::Tls12Sender => 2336,
-        record::Tls12Receiver => 2368,
+        record::Tls12Sender => 120,
+        record::Tls12Receiver => 160,
     ];
     let mut over = Vec::new();
     for (name, size, max) in sizes {

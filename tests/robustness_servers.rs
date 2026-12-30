@@ -685,7 +685,7 @@ fn resumption12(f: &Flavor12) -> Option<Resumption12> {
         ..Resumption12::default()
     };
     match f {
-        Flavor12::Ticket => r.ticket_key = Some(TicketKey::new([0x7e; 32])),
+        Flavor12::Ticket => r.ticket_keys = Some(TicketKey::new([0x7e; 32]).into()),
         Flavor12::SessionId(state) => {
             r.cache = Some(SessionCache12::new(ReadOnce {
                 state: state.clone(),

@@ -340,29 +340,157 @@ fn every_crate_directory_is_a_member() {
     );
 }
 
-/// Members share the workspace lint table, except tlskit-io, which repeats it with `unsafe_code = "deny"`; and
-/// `unsafe` appears nowhere in the workspace except `tlskit-io/src/os.rs`.
+/// The only files of the workspace that may contain `unsafe`, each a module of platform calls (`AGENTS.md`,
+/// invariant 6; `ROADMAP.md` D37), with every foreign function it may declare. A new one is an edit here.
+const UNSAFE_MODULES: [(&str, &[&str]); 3] = [
+    (
+        "tlskit-io/src/os.rs",
+        &["BCryptGenRandom", "getrandom", "getentropy"],
+    ),
+    (
+        "tlskit-trust/src/windows.rs",
+        &[
+            "CertOpenStore",
+            "CertCloseStore",
+            "CertEnumCertificatesInStore",
+            "CertFreeCertificateContext",
+            "CertGetEnhancedKeyUsage",
+            "CertGetCertificateContextProperty",
+            "CertGetCertificateChain",
+            "CertFreeCertificateChain",
+        ],
+    ),
+    (
+        "tlskit-trust/src/macos.rs",
+        &[
+            "SecTrustCopyAnchorCertificates",
+            "SecCertificateCopyData",
+            "SecTrustSettingsCopyTrustSettings",
+            "CFArrayGetCount",
+            "CFArrayGetValueAtIndex",
+            "CFDataGetLength",
+            "CFDataGetBytePtr",
+            "CFRelease",
+        ],
+    ),
+];
+
+/// The members that list the lint tables themselves, with `unsafe_code = "deny"`, for the modules above.
+const DENY_MEMBERS: [&str; 2] = ["tlskit-io", "tlskit-trust"];
+
+/// The 1-based lines of `text` that open an `unsafe` block without a `SAFETY:` comment of their own above the
+/// statement (at most three lines of the statement between, and no other `unsafe` block).
+fn unargued_unsafe(text: &str) -> Vec<usize> {
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    let opens =
+        |l: &str| !l.starts_with("//") && (l.contains("unsafe {") || l.contains("unsafe extern"));
+    (0..lines.len())
+        .filter(|&i| opens(lines[i]))
+        .filter(|&i| {
+            let above = &lines[..i];
+            let code = above
+                .iter()
+                .rev()
+                .take_while(|l| !l.starts_with("//") && !opens(l))
+                .count();
+            !(code <= 3
+                && above[..above.len() - code]
+                    .iter()
+                    .rev()
+                    .take_while(|l| l.starts_with("//") || l.starts_with("#["))
+                    .any(|l| l.contains("SAFETY:")))
+        })
+        .map(|i| i + 1)
+        .collect()
+}
+
+/// The names of the functions declared inside the `unsafe extern` blocks of `text`.
+fn foreign_functions(text: &str) -> Vec<String> {
+    let mut inside = false;
+    let mut found = Vec::new();
+    for l in text.lines() {
+        if l.contains("unsafe extern") && !l.trim_start().starts_with("//") {
+            inside = true;
+        } else if inside && l.trim() == "}" {
+            inside = false;
+        } else if inside {
+            if let Some(rest) = l.trim_start().strip_prefix("fn ") {
+                found.push(rest.split('(').next().unwrap_or_default().to_owned());
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn the_unsafe_scans_see_what_they_are_for() {
+    assert_eq!(
+        unargued_unsafe("// SAFETY: a\nlet x =\n    unsafe { f() };\n"),
+        Vec::<usize>::new()
+    );
+    assert_eq!(unargued_unsafe("unsafe { f() };\n"), [1]);
+    assert_eq!(
+        unargued_unsafe("// SAFETY: a\nunsafe { f() };\nunsafe { g() };\n"),
+        [3]
+    );
+    assert_eq!(unargued_unsafe("// why\nunsafe extern \"C\" {\n}\n"), [2]);
+    assert_eq!(
+        foreign_functions(
+            "unsafe extern \"C\" {\n    // c\n    fn CertAddX(\n        a: u8,\n    );\n}\nfn g() {}\n"
+        ),
+        ["CertAddX"]
+    );
+}
+
+/// Each module allowed `unsafe` argues every block, declares no foreign function beyond its list (none of which
+/// changes a certificate store or a setting), and opens a Windows store read only.
+#[test]
+fn platform_modules_argue_every_block_and_only_read() {
+    for (file, allowed) in UNSAFE_MODULES {
+        let text = std::fs::read_to_string(root().join(file)).unwrap();
+        assert_eq!(
+            unargued_unsafe(&text),
+            Vec::<usize>::new(),
+            "{file}: no SAFETY argument"
+        );
+        let declared = foreign_functions(&text);
+        assert!(!declared.is_empty(), "{file}");
+        for f in declared {
+            assert!(allowed.contains(&f.as_str()), "{file} declares `{f}`");
+        }
+    }
+    let windows = std::fs::read_to_string(root().join("tlskit-trust/src/windows.rs")).unwrap();
+    assert!(windows.contains("location.flag() | STORE_READONLY | STORE_OPEN_EXISTING"));
+    assert_eq!(
+        windows.matches("CertOpenStore(\n").count() + windows.matches("CertOpenStore(\r\n").count(),
+        2,
+        "declared and called once"
+    );
+}
+
+/// Members share the workspace lint table, except those of `DENY_MEMBERS`, which repeat it with
+/// `unsafe_code = "deny"`; and `unsafe` appears nowhere in the workspace except `UNSAFE_MODULES`.
 #[test]
 fn lints_are_shared_and_unsafe_stays_in_one_file() {
     let root_manifest = std::fs::read_to_string(root().join("Cargo.toml")).unwrap();
     let flat = |t: &str| t.replace(|c: char| c == ' ' || c == char::from(13), "");
     for m in member_names(&root_manifest) {
         let text = std::fs::read_to_string(root().join(&m).join("Cargo.toml")).unwrap();
-        if m == "tlskit-io" {
+        if DENY_MEMBERS.contains(&m.as_str()) {
             assert!(text.contains("unsafe_code = \"deny\""));
             assert!(
                 !flat(&text).contains(
                     "[lints]
 workspace=true"
                 ),
-                "tlskit-io lists its own tables"
+                "{m} lists its own tables"
             );
             for line in [
                 "missing_docs=\"warn\"",
                 "pedantic={level=\"warn\",priority=-1}",
                 "all={level=\"warn\",priority=-1}",
             ] {
-                assert!(flat(&text).contains(line), "tlskit-io lints: {line}");
+                assert!(flat(&text).contains(line), "{m} lints: {line}");
             }
         } else {
             assert!(
@@ -388,7 +516,7 @@ workspace=true"
                     .to_string_lossy()
                     .replace('\\', "/");
                 // This file talks about the word; the one module that needs it is allowed.
-                if rel == "tlskit-io/src/os.rs" || rel == "tests/smoke.rs" {
+                if UNSAFE_MODULES.iter().any(|(f, _)| *f == rel) || rel == "tests/smoke.rs" {
                     continue;
                 }
                 let text = std::fs::read_to_string(&p).unwrap_or_default();
@@ -401,7 +529,10 @@ workspace=true"
                             || t.contains("unsafe extern")
                             || t.contains("allow(unsafe_code)"))
                 });
-                assert!(!uses, "{rel} uses unsafe; only tlskit-io/src/os.rs may");
+                assert!(
+                    !uses,
+                    "{rel} uses unsafe; only the modules of UNSAFE_MODULES may"
+                );
             }
         }
     }

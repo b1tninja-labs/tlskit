@@ -1,6 +1,6 @@
 # Changelog
 
-The four crates of this repository (`tlskit`, `tlskit-io`, `tlskit-pki`, `tlskit-cli`) share one version number.
+The crates of this repository (`tlskit`, `tlskit-io`, `tlskit-pki`, `tlskit-cli` and, from 0.3.0, `tlskit-trust`) share one version number.
 
 **0.1.1 was published on 2026-12-19** (tag `v0.1.1`, built from the branch `release-0.1`; its changelog is on that branch).
 It is 0.1.0 plus security fixes only, no API change, each a backport of a fix that 0.2.0 has. 0.1.1 already carries: the
@@ -20,6 +20,12 @@ specifications.
 These are defects of the published 0.2.0, fixed here: each is in the source 0.2.0 was published from.
 A bullet that names 0.1.1 as well says so. MD5 and SHA-1 also leave the TLS 1.2 server's handshake signatures (under Breaking changes).
 
+* A session made without client authentication resumed on a server that requires a client certificate. A ticket (TLS 1.3,
+  DTLS 1.3, TLS 1.2) or cached session id held nothing about it, so one issued by any server sharing the ticket key or
+  cache that asked for no certificate was accepted, and the connection completed with no client certificate ever checked.
+  A session now records the server's client-authentication mode and the SHA-256 of the client's leaf certificate; a
+  server takes it only under the same mode, and one that requires a certificate only with that hash. Anything else is a
+  full handshake (`ROADMAP.md` D29; see Breaking changes).
 * The drawn key-share secrets of the TLS 1.3 and DTLS 1.3 engines (ECDHE scalars, finite-field exponents, ML-KEM
   seeds) were not all overwritten: the value they are drawn into had no wipe, the constructors moved them out of
   `ClientInputs`, `ServerInputs` and `ExtraSecrets` in a way that left the octets behind, and an early return could
@@ -180,6 +186,30 @@ The DTLS 1.3 server engines and the association table (found by the audit of 202
 
 ### Breaking changes
 
+`tlskit`, the key log hook (D40):
+
+* The configurations of the engines (`tls13::Config`, `tls13_server::ServerConfig`, `tls12::Config`,
+  `tls12_server::ServerConfig`, `dtls13_client::Config`, `dtls13_server::Config`), the CNSA preset builders and
+  `tls::ConfigBuilder` have a new public field `key_log`. A full struct literal must add it.
+`tlskit`, server session tickets (D29):
+
+| Was (0.2.0) | Is | What a caller does |
+|---|---|---|
+| `tls13_server_resume::Resumption13::key: TicketKey` | `keys: TicketKeys` | keep a `TicketKeys`, `rotate` it, and clone it into each connection |
+| `Resumption13::new(key: TicketKey, rng)` | takes `impl Into<TicketKeys>` | nothing for a `TicketKey` |
+| `tls12_server_resume::Resumption12::ticket_key: Option<TicketKey>` | `ticket_keys: Option<TicketKeys>` | `ticket_keys: Some(key.into())` |
+| tickets sealed by 0.2.0 | do not open (new format: key id, salt, mode, client hash) | nothing: each client gets one full handshake |
+| a session resumed whatever the client-authentication setting | resumed only under the mode it was made under (required, optional, not asked); `SessionCache12::insert` adds an entry for a server that asks for no certificate | do not expect resumption across servers with different modes |
+
+New: `TicketKeys`, `TicketKey: Clone`, and `resumed_client_certificate_sha256()` on `tls13_server::ServerHandshake`,
+`tls12_server::ServerHandshake` and `dtls13_server::Server`. A resumed connection still reports
+`client_authenticated()` false and no chain.
+
+Each ticket (TLS 1.3, DTLS 1.3, TLS 1.2) is sealed with ChaCha20-Poly1305 under its own key, derived with HKDF-SHA-256
+from the ticket key, a 32-octet random salt carried in the ticket and the key id. A ticket is 20 octets longer than one
+with a 12-octet nonce, and a ticket key needs no seal count: a key and nonce repeat only if the random source repeats or
+two salts collide (about `n^2 / 2^257` for `n` tickets).
+
 `tlskit`, DTLS handshake lifetime (D36):
 
 * `dtls_timer::Config` has a new public field `handshake_lifetime_ms` (default `None`). Code that builds one with a full
@@ -293,23 +323,29 @@ Behaviour of the TLS 1.3 server engine (`tls13::ServerHandshake`, a test peer):
   chain from the Certificate message on), and `client_certificates()`, `client_authenticated()` and
   `client_signature_scheme()` are cleared when the connection fails, a fatal alert from the peer
   (`receive_alert`) included.
-* `tls13::ServerExtension::Raw` with type 28 (`record_size_limit`) is refused with `Error::Invalid` unless its body is
-  `0x4001`, and is then sent only to a client whose own limit is at least 2^14 + 1: RFC 8449 is not built, and an answer
-  would bind the server to a limit it does not apply.
-  With that entry configured a ClientHello whose `record_size_limit` is below 64 is now refused with
-  `illegal_parameter` and one whose body is not two octets with `decode_error` (RFC 8449 section 4). The limit `0x4001`
-  announces is not enforced on the records read: a padded record whose inner plaintext is longer is still accepted
-  (an open row of `ROADMAP.md`).
+* `record_size_limit` (RFC 8449) is built in every TLS 1.2, TLS 1.3 and DTLS engine, opt-in: nothing is advertised or
+  answered unless a limit is set (`ROADMAP.md` D35). The setting is `record_size_limit` of `tls::ConfigBuilder`,
+  `tls12::Config`, `tls13::Config`, `tls12_server::ServerConfig`, `tls13_server::ServerConfig`, the DTLS 1.3 `Config`s
+  and `Cnsa2Config`s (the DTLS 1.2 engines read it from the TLS 1.2 configurations). A new public field of each, and the
+  new variant `tls::ConfigError::RecordSizeLimit`. The peer's limit bounds what is sent and the own one is enforced on
+  what is received: TLS ends with `record_overflow`, DTLS discards the record. A received value below 64 is
+  `illegal_parameter`. With it negotiated `max_fragment_length` is ignored (RFC 8449 section 5). The TLS 1.0 and 1.1
+  engines do not speak it, so the facade refuses it with a floor below TLS 1.2.
+* The TLS 1.3 record layer refuses a protected record whose inner plaintext, padding included, is over 2^14 + 1 octets
+  (`record_overflow`); 0.2.0 accepted up to the ciphertext bound.
+* `tls13::ServerExtension::Raw` with type 28 (`record_size_limit`) must be a `uint16` from 64 to 2^14 + 1
+  (`Error::Invalid`); it is the same as `ServerConfig::record_size_limit`. With either set, a ClientHello whose
+  `record_size_limit` is below 64 is refused with `illegal_parameter` and one whose body is not two octets with
+  `decode_error` (RFC 8449 section 4).
 
 Behaviour of `tls13::Client` and `tls13::Handshake` (the hardening of the TLS 1.3 client, `tests/client_hardening13.rs`):
 
 * `supported_groups` in a server's EncryptedExtensions is now read: a list that does not parse ends the handshake with
   `decode_error` and one that names a group twice with `illegal_parameter`. 0.2.0 ignored the body.
 
-* `tls13::ClientExtension::Raw` with type 28 (`record_size_limit`) is `Error::Unsupported` unless its body is
-  `[0x40, 0x01]` (2^14 + 1). A server's answer below 64 or above 2^14 + 1 ends the handshake with `illegal_parameter`.
-  So does an answer that holds both `record_size_limit` and `max_fragment_length` (RFC 8449 section 5). Not yet done:
-  a received record is not held to 2^14 + 1 octets with its padding counted (`ROADMAP.md`, the open row).
+* `tls13::ClientExtension::Raw` with type 28 (`record_size_limit`) is `Error::Invalid` unless its body is a `uint16`
+  from 64 to 2^14 + 1. A server's answer below 64 or above 2^14 + 1 ends the handshake with `illegal_parameter`. So
+  does an answer that holds both `record_size_limit` and `max_fragment_length` (RFC 8449 section 5).
 * `tls13::Handshake::close` (and `tls13::Client::close`) before the handshake has completed ends it: every later
   `handle_message` is `unexpected_message` with nothing queued, and the secrets are dropped.
 * `tls13::Client` no longer queues the answer to a server's `KeyUpdate` request inside `handle_input`: it is written
@@ -346,6 +382,17 @@ Behaviour of the command line (`tlskit-cli`), for scripts that read its argument
 
 ### Added
 
+* `tlskit-trust`, a new crate (`ROADMAP.md` M15, D37): the operating system's trust anchors as
+  `tlskit_pki::chain::TrustAnchors`, only when asked for: the Windows `Root` stores (read only; distrusted, restricted
+  and other-purpose roots left out and counted), the macOS system anchors (never compiled or run on macOS), and the Linux
+  and BSD bundle files, moved there from `tlskit-cli`, which now depends on it. The command line behaves as before:
+  `--system-roots` is still refused by `connect` and unavailable on Windows and macOS.
+* An opt-in key log hook for decrypting captures of test traffic (`tlskit::keylog`, D40): a `KeyLogSink` set in a
+  configuration (`key_log`, `None` by default) gets the RFC 9850 secrets of the TLS 1.3, TLS 1.2, DTLS 1.3 and DTLS 1.2
+  connections made from it, client and server, including the early data secrets; `tls::ServerTls13::with_key_log`.
+  Whoever holds them can read the traffic: RFC 9850 says not to use it in production.
+* `tlskit dtls connect --keylog PATH`. `tlskit connect --keylog` now writes each secret as it is derived, so a
+  handshake that fails leaves what it had.
 * An absolute DTLS handshake lifetime, off by default (`dtls_timer::Config::handshake_lifetime_ms`, D36), for the DTLS
   1.2 and 1.3 clients and servers and the dual-stack ends, in the caller's `now_ms`. A client counts from its creation,
   a server from the first state it keeps. At the deadline the association ends with `Error::Invalid` and no alert.
@@ -519,7 +566,7 @@ Behaviour of the command line (`tlskit-cli`), for scripts that read its argument
   `ServerHandshake::post_handshake_auth_outcome(context)`: how one post-handshake CertificateRequest was answered.
   The enum is re-exported as `tls13::PostHandshakeAuthOutcome`, beside `tls13::ServerHandshake`.
 * `tls13::Handshake::peer_record_size_limit`: the `record_size_limit` (RFC 8449) the server answered, checked. `tls13::Client`
-  applies it to what it sends; a caller with its own record layer passes it, less one, to `Tls13Sender::set_max_fragment`.
+  applies it to what it sends; a caller with its own record layer passes it to `Tls13Sender::set_record_size_limit`.
 * A TLS 1.3 client generates an ML-KEM key pair when the group's share is first needed, not for every configured ML-KEM
   group at construction: a group whose share is not sent costs nothing unless a HelloRetryRequest selects it. The
   secrets the caller supplies and the octets on the wire are unchanged.

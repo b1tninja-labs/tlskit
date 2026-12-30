@@ -497,8 +497,8 @@ polynomials `y`, `e`, `e1`, `e2`, `r`, the decrypted message `m'`, `K'` and `K-b
 | `dtls_cookie::CookieGenerator` | the cookie secret | `Hmac::mac(secret, ..)` over a canonical encoding; `verify` computes up to four candidates (two buckets, current and previous secret) and ORs the `ct::eq` results with `\|=` (no short circuit) | `if let Ok(..)` on an address length (public) | all candidates are always computed; the secrets are wiped on drop and on `rotate` |
 | `dtls_server::Server` | the cookie secret (inside `CookieGenerator`), the master secret and keys (inside `ServerHandshake`) | no comparison of its own: the cookie goes through `CookieGenerator::verify` and the client Finished through the `tls12_server` `ct::eq`; every branch is on public header fields (record version, epoch, content type, message type, `message_seq`, phase), the client address and the clock; the epoch-0 sequence number is public | no | reviewed against the questions below with no finding; the cookie `respond` path is stateless and its answer (HelloVerifyRequest or proceed) is the verdict, as for `dtls_cookie` |
 | `tls12_server_resume::SessionCache12` lookups | the session id (a public identifier sent in the clear) and the cached main secret | `iter().find(\|e\| e.id == id)`, `any`, `retain` on the id | early exit on the id, which is public; the main secret is only copied out | not a finding: the id alone resumes nothing, since the abbreviated handshake needs the main secret for both Finished values (`tls12_server` `ct::eq`); the cached `master` is zeroised on drop |
-| `tls12_server_resume` ticket sealing and opening | the ticket key, the main secret in the ticket plaintext | `TicketKey::seal`/`open` (AEAD, `ct::zeroize` of the plaintext copies); `Found::decode` branches on the version and `ems` octets only after the AEAD authenticated them | `open` returns `Option`, a public verdict | reviewed, no finding |
-| `tls13_server_resume` ticket and binder | the ticket key, the resumption PSK | `open` (AEAD) then `decode`; the binder is checked by `resume::verify_psk_binder` (`ct::eq`) for the one chosen identity; the PSK and plaintext copies are zeroised | the binder verdict | reviewed, no finding; the identity index and the age window are public values |
+| `tls12_server_resume` ticket sealing and opening | the ticket key, the main secret in the ticket plaintext | `TicketKey::seal`/`open` (a per-ticket key by HKDF, wiped after the AEAD takes it; AEAD; `ct::zeroize` of the plaintext copies); `Found::decode` branches on the version and `ems` octets only after the AEAD authenticated them | `open` returns `Option`, a public verdict | reviewed, no finding |
+| `tls13_server_resume` ticket and binder | the ticket key, the resumption PSK | the per-ticket key of `TicketKey::sealing_aead` (HKDF; the PRK `Digest` wipes on drop, the key array is `ct::zeroize`d, the AEAD wipes its copy), `open` (AEAD) then `decode`; the binder is checked by `resume::verify_psk_binder` (`ct::eq`) for the one chosen identity; the PSK and plaintext copies are zeroised | the binder verdict | reviewed, no finding; the identity index and the age window are public values |
 | `sigverify` | none (public key, content, signature) | scheme classification, hashing, `rsa`/`ecdsa` verify | yes | public values only |
 | `signer` (`RsaPssSigner`, `RsaPkcs1Signer`, `EcdsaSigner`) | the RSA private key, the P-256 or P-384 secret scalar, the PSS salt | `RsaPrivateKey::sign_pss` and `sign_pkcs1_v15`, `ecdsa::{p256,p384}::sign_deterministic` (RFC 6979 through `hmac`); the salt is drawn from the caller's `Random` and zeroised after the call | branches only on the scheme code point (public) and on the random source's verdict | reviewed, no finding; the file adds no comparison of a secret and keeps no copy of the key beyond the one the caller handed over |
 | `tls12_server::premaster` (RSA key transport) | the decrypted premaster | `fallback = version \|\| random`, `decrypt_pkcs1_v15_fixed`, then the two version octets overwritten | no branch on the plaintext | the 1.2 construction of RFC 5246 section 7.4.7.1 (first form); RSA key exchange is itself off by default (decision D9) |
@@ -547,6 +547,11 @@ length (public) as its only new branch. The two branch sites `record_tls12.rs` g
 result, which fails only on a length. Eight more came with `max_fragment_length` (2026-12-13): the range check of
 `set_max_fragment`, the choices of `record_limit` (all on negotiated public values) and one check of the plaintext
 length against the negotiated maximum, made only after the record has authenticated; `open_cbc` is unchanged. Four more came with the Connection ID of RFC 9146 (2026-12-25): the `match` on the `Aad` variant in `Aad::header` and its size, and in `open_aad` and `seal_aad`, all on the record format (a negotiated, public choice); the CBC MAC still runs over the same bytes in the same loop and `open_cbc` differs only in taking the `Aad`.
+
+Nine more came with `record_size_limit` (RFC 8449, 2026-12-29): the range checks of the two setters, the sender's choice of
+fragment size by whether records are protected, and the receiver's length check after decryption, on the negotiated
+limit (public), whether a cipher is installed and the plaintext length. The check is made only after the record has
+authenticated; `open_cbc` is unchanged.
 
 `spki.rs`, `pin.rs` and `base64.rs` came from `tlskit-pki` behind the feature `pki` (2026-12-13, D27). They read
 certificates, public keys and pin texts and verify a signature: every value is public, a pin being the hash of a public key,
@@ -598,13 +603,14 @@ see a new `==` on a secret in an `engine` file.
 | `src/error.rs` | public | - | 0 |
 | `src/exporter.rs` | engine | - | 0 |
 | `src/hkdf.rs` | secret | 8 | 0 |
+| `src/keylog.rs` | engine | - | 0 |
 | `src/lib.rs` | plan | - | 0 |
 | `src/pin.rs` | public | - | 0 |
 | `src/prf.rs` | secret | 4 | 0 |
 | `src/record.rs` | engine | - | 0 |
 | `src/record_dtls.rs` | engine | - | 0 |
 | `src/record_tls10.rs` | secret | 58 | 0 |
-| `src/record_tls12.rs` | secret | 127 | 1 |
+| `src/record_tls12.rs` | secret | 136 | 1 |
 | `src/record_tls13.rs` | engine | - | 0 |
 | `src/resume.rs` | engine | - | 1 |
 | `src/sigverify.rs` | public | - | 0 |

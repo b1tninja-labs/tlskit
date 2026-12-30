@@ -487,20 +487,31 @@ fn with_extension(ch: &[u8], ty: u16, data: &[u8]) -> Vec<u8> {
 
 const TICKET_KEY: [u8; 32] = [0x5a; 32];
 
-/// A TLS 1.2 ticket as the server seals them (RFC 5077 leaves the format to the server): `nonce || AEAD`, with the
-/// additional data the server module documents. The record is written byte by byte by the caller.
+/// A TLS 1.2 ticket as the server seals them (RFC 5077 leaves the format to the server): `key id || salt || AEAD`
+/// under the key HKDF derives from the ticket key for that salt, with a zero nonce, and the additional data the server module documents (the context, the client-authentication mode, the key id). The
+/// record is written byte by byte by the caller.
 fn seal_ticket(plain: &[u8]) -> Vec<u8> {
-    let nonce = [3u8; 12];
-    let aead = ChaCha20Poly1305::new(&TICKET_KEY).unwrap();
-    let mut buf = plain.to_vec();
-    buf.extend_from_slice(&[0; 16]);
-    aead.seal(&nonce, b"tlskit tls12 ticket v1", &mut buf)
-        .unwrap();
-    [nonce.as_slice(), &buf].concat()
+    seal_ticket_with([3; 32], plain)
 }
 
-/// version 3, suite, ems flag, master secret, creation time, server name flag (0: none), `max_fragment_length` code
-/// (0: none).
+fn seal_ticket_with(salt: [u8; 32], plain: &[u8]) -> Vec<u8> {
+    let mut buf = plain.to_vec();
+    buf.extend_from_slice(&[0; 16]);
+    let id = tlskit::hmac::Hmac::<tlskit::sha2::Sha256>::mac(&TICKET_KEY, b"tlskit ticket key id");
+    let id = &id.as_bytes()[..16];
+    // Mode 0: no client certificate is asked for.
+    let aad = [b"tlskit tls12 ticket v2".as_slice(), &[0], id].concat();
+    let prk = tlskit::hkdf::extract::<tlskit::sha2::Sha256>(&salt, &TICKET_KEY);
+    let info = [b"tlskit ticket seal subkey".as_slice(), id].concat();
+    let mut key = [0; 32];
+    tlskit::hkdf::expand::<tlskit::sha2::Sha256>(prk.as_bytes(), &info, &mut key).unwrap();
+    let aead = ChaCha20Poly1305::new(&key).unwrap();
+    aead.seal(&[0; 12], &aad, &mut buf).unwrap();
+    [id, salt.as_slice(), &buf].concat()
+}
+
+/// version 4, suite, ems flag, master secret, creation time, server name flag (0: none), `max_fragment_length` code
+/// (0: none), client certificate hash flag (0: none).
 fn ticket_record(version: u8, suite: u16, ems: u8, time: u64, name: &[u8]) -> Vec<u8> {
     let mut r = vec![version];
     r.extend_from_slice(&suite.to_be_bytes());
@@ -508,7 +519,7 @@ fn ticket_record(version: u8, suite: u16, ems: u8, time: u64, name: &[u8]) -> Ve
     r.extend_from_slice(&[9; 48]);
     r.extend_from_slice(&time.to_be_bytes());
     r.extend_from_slice(name);
-    r.push(0);
+    r.extend_from_slice(&[0, 0]);
     r
 }
 
@@ -518,7 +529,7 @@ fn ticket_server() -> ServerHandshake {
         Box::new(TestSigner::ecdsa_p256()),
     )]);
     let r = Resumption12 {
-        ticket_key: Some(TicketKey::new(TICKET_KEY)),
+        ticket_keys: Some(TicketKey::new(TICKET_KEY).into()),
         now_ms: NOW,
         ..Resumption12::default()
     };
@@ -540,57 +551,66 @@ fn a_ticket_record_is_read_exactly_or_not_at_all() {
         (s.resumed(), server_hello_of(&outs))
     };
     // The control: a good record resumes, with the extension echoed and the session id (empty) echoed.
-    let good = ticket_record(3, 0xc02b, 1, NOW, &[0]);
+    let good = ticket_record(4, 0xc02b, 1, NOW, &[0]);
     let (resumed, sh) = run(&good);
     assert!(resumed);
     assert_eq!(sh.suite, 0xc02b);
     assert!(sh.exts.iter().any(|(t, _)| *t == 0x0017), "ems echoed");
     // The same with a server name (flag 1, vec16) does not resume a hello without one; with the name it would.
-    let named = ticket_record(3, 0xc02b, 1, NOW, &[1, 0, 3, b'a', b'.', b'b']);
+    let named = ticket_record(4, 0xc02b, 1, NOW, &[1, 0, 3, b'a', b'.', b'b']);
     assert!(!run(&named).0, "a different name is a full handshake");
     // Every defect of the record is a full handshake.
     let defects: Vec<(&str, Vec<u8>)> = vec![
-        ("version 1", ticket_record(1, 0xc02b, 1, NOW, &[0])),
         ("version 2", ticket_record(2, 0xc02b, 1, NOW, &[0])),
-        ("ems flag 2", ticket_record(3, 0xc02b, 2, NOW, &[0])),
-        ("name flag 2", ticket_record(3, 0xc02b, 1, NOW, &[2])),
-        ("trailing octet", ticket_record(3, 0xc02b, 1, NOW, &[0, 0])),
-        ("no name flag", ticket_record(3, 0xc02b, 1, NOW, &[])),
+        ("version 3", ticket_record(3, 0xc02b, 1, NOW, &[0])),
+        ("ems flag 2", ticket_record(4, 0xc02b, 2, NOW, &[0])),
+        ("name flag 2", ticket_record(4, 0xc02b, 1, NOW, &[2])),
+        ("trailing octet", ticket_record(4, 0xc02b, 1, NOW, &[0, 0])),
+        ("no name flag", ticket_record(4, 0xc02b, 1, NOW, &[])),
         (
             "short name",
-            ticket_record(3, 0xc02b, 1, NOW, &[1, 0, 3, b'a']),
+            ticket_record(4, 0xc02b, 1, NOW, &[1, 0, 3, b'a']),
         ),
         (
             "bad utf-8 name",
-            ticket_record(3, 0xc02b, 1, NOW, &[1, 0, 1, 0xff]),
+            ticket_record(4, 0xc02b, 1, NOW, &[1, 0, 1, 0xff]),
         ),
         (
             "created in the future by 2^32 ms",
-            ticket_record(3, 0xc02b, 1, NOW + (1 << 32), &[0]),
+            ticket_record(4, 0xc02b, 1, NOW + (1 << 32), &[0]),
         ),
         (
             "created in the future",
-            ticket_record(3, 0xc02b, 1, NOW + 1, &[0]),
+            ticket_record(4, 0xc02b, 1, NOW + 1, &[0]),
         ),
         (
             "expired",
-            ticket_record(3, 0xc02b, 1, NOW - 3_600_000, &[0]),
+            ticket_record(4, 0xc02b, 1, NOW - 3_600_000, &[0]),
         ),
         (
             "suite the server does not offer",
-            ticket_record(3, 0xc009, 1, NOW, &[0]),
+            ticket_record(4, 0xc009, 1, NOW, &[0]),
         ),
         (
             "no ems but the hello has it",
-            ticket_record(3, 0xc02b, 0, NOW, &[0]),
+            ticket_record(4, 0xc02b, 0, NOW, &[0]),
         ),
     ];
+    // The last two octets of the good record: the fragment length code and the client hash flag.
+    let n = good.len();
     let mut unknown_length = good.clone();
-    *unknown_length.last_mut().unwrap() = 5;
-    let without_length = good[..good.len() - 1].to_vec();
+    unknown_length[n - 2] = 5;
+    let mut flag = good.clone();
+    flag[n - 1] = 2;
+    let mut short_hash = good.clone();
+    short_hash[n - 1] = 1;
+    short_hash.extend_from_slice(&[6; 31]);
     let lengths = [
         ("unknown fragment length code", unknown_length),
-        ("no fragment length octet", without_length),
+        ("no fragment length octet", good[..n - 2].to_vec()),
+        ("no client hash flag", good[..n - 1].to_vec()),
+        ("client hash flag 2", flag),
+        ("short client hash", short_hash),
     ];
     for (what, rec) in defects.into_iter().chain(lengths) {
         let (resumed, sh) = run(&rec);
@@ -602,13 +622,47 @@ fn a_ticket_record_is_read_exactly_or_not_at_all() {
         );
     }
     // The age limit: the last millisecond that is still fresh.
-    assert!(run(&ticket_record(3, 0xc02b, 1, NOW - 3_599_999, &[0])).0);
+    assert!(run(&ticket_record(4, 0xc02b, 1, NOW - 3_599_999, &[0])).0);
     // A ticket sealed under another key or another context is not ours.
     let mut other = seal_ticket(&good);
     other[20] ^= 1;
     let mut s = ticket_server();
     s.handle_handshake(&hello(&other)).unwrap();
     assert!(!s.resumed());
+}
+
+/// The server opens a ticket only under the key HKDF derives from the ticket key for the ticket's own salt, with the key
+/// id in the derivation and the additional data (`ROADMAP.md` D29).
+#[test]
+fn each_ticket_opens_only_under_the_key_derived_for_its_salt() {
+    let (_, plain) = Handshake::new(Config::default(), random(2)).unwrap();
+    let resumes = |ticket: &[u8]| {
+        let mut s = ticket_server();
+        s.handle_handshake(&with_extension(&plain, 35, ticket))
+            .unwrap();
+        s.resumed()
+    };
+    let record = ticket_record(4, 0xc02b, 1, NOW, &[0]);
+    let first = seal_ticket_with([1; 32], &record);
+    let second = seal_ticket_with([2; 32], &record);
+    assert!(resumes(&first) && resumes(&second));
+    assert_ne!(first[48..], second[48..], "one record, two keys");
+    // Another ticket's salt, another key id, and the record of one ticket behind the salt of another.
+    let mut salt = first.clone();
+    salt[16..48].copy_from_slice(&second[16..48]);
+    assert!(!resumes(&salt), "changed salt");
+    let mut id = first.clone();
+    id[0] ^= 1;
+    assert!(!resumes(&id), "changed key id");
+    // The ticket key used directly, with the constant nonce, seals nothing the server takes.
+    let mut buf = record.clone();
+    buf.extend_from_slice(&[0; 16]);
+    let aad = [b"tlskit tls12 ticket v2".as_slice(), &[0], &first[..16]].concat();
+    ChaCha20Poly1305::new(&TICKET_KEY)
+        .unwrap()
+        .seal(&[0; 12], &aad, &mut buf)
+        .unwrap();
+    assert!(!resumes(&[&first[..48], &buf].concat()), "no derivation");
 }
 
 /// Kills `s_ch_sh_pointfmt2`: the `ec_point_formats` answer belongs to an ECC suite; an RSA key transport suite

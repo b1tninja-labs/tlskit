@@ -395,7 +395,7 @@ fn a_directory_entry_that_is_no_file_fails_the_source_without_being_opened() {
         std::os::unix::net::UnixListener::bind(&socket).expect("a socket in the directory");
     let e = roots::load(&s(&dir)).unwrap_err();
     assert_eq!(e.reason, Reason::Unreadable);
-    assert_eq!(e.reason.exit_code(), 4);
+    assert_eq!(roots::exit_code(e.reason), 4);
     assert!(
         e.to_string().contains("b.sock")
             && e.to_string().contains("is neither a file nor a directory"),
@@ -434,7 +434,7 @@ fn a_source_that_may_not_be_read_is_unreadable_and_a_dangling_link_is_missing() 
     if fs::File::open(&locked).is_err() {
         let e = roots::load(&s(&locked)).unwrap_err();
         assert_eq!(e.reason, Reason::Unreadable);
-        assert_eq!(e.reason.exit_code(), 4);
+        assert_eq!(roots::exit_code(e.reason), 4);
     }
     let links = dir.join("links");
     fs::create_dir(&links).unwrap();
@@ -494,7 +494,7 @@ fn the_bounds_on_a_source_are_errors_and_not_truncations() {
         let e = roots::load(&s(path)).unwrap_err();
         assert_eq!(e.reason, Reason::TooLarge, "{e}");
         assert_eq!(e.reason.code(), "roots_too_large");
-        assert_eq!(e.reason.exit_code(), 1);
+        assert_eq!(roots::exit_code(e.reason), 1);
     };
 
     // One octet past the bound on a file; exactly the bound is read (and is then judged by what it holds).
@@ -590,7 +590,7 @@ fn system_roots_reads_the_first_documented_location_that_exists_and_says_which()
         let e = roots::system_sources(os, None, None, &root).unwrap_err();
         assert_eq!(e.reason, Reason::NoSystemSource);
         assert_eq!(
-            (e.reason.code(), e.reason.exit_code()),
+            (e.reason.code(), roots::exit_code(e.reason)),
             ("roots_no_system_source", 4)
         );
         assert!(
@@ -748,7 +748,7 @@ fn system_roots_is_refused_where_the_anchors_are_behind_a_platform_interface() {
                 .unwrap_err();
             assert_eq!(e.reason, Reason::Unavailable, "{os:?}");
             assert_eq!(
-                (e.reason.code(), e.reason.exit_code()),
+                (e.reason.code(), roots::exit_code(e.reason)),
                 ("roots_unavailable", 2)
             );
             assert!(e.message.contains("--roots PATH"), "{e}");

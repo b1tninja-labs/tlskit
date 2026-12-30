@@ -490,27 +490,8 @@ pub fn scheme_name(s: u16) -> String {
     }
 }
 
-/// Text that came from a peer or a file, made safe for a terminal and for line-oriented output: every control
-/// character (C0, DEL, C1), the line and paragraph separators and the bidirectional formatting characters become
-/// `\u{XXXX}`. A certificate's subject or a name in it is such text: printed raw it could carry an escape sequence, or a
-/// line break that makes one value look like two.
-#[must_use]
-pub fn safe_text(text: &str) -> String {
-    let mut s = String::with_capacity(text.len());
-    for c in text.chars() {
-        let n = c as u32;
-        let hostile = c.is_control()
-            || matches!(n, 0x2028 | 0x2029 | 0x200e | 0x200f | 0x061c)
-            || (0x202a..=0x202e).contains(&n)
-            || (0x2066..=0x2069).contains(&n);
-        if hostile {
-            let _ = write!(s, "\\u{{{n:04x}}}");
-        } else {
-            s.push(c);
-        }
-    }
-    s
-}
+/// Text that came from a peer or a file, made safe for a terminal ([`tlskit_trust::files::safe_text`]).
+pub use tlskit_trust::files::safe_text;
 
 /// A protocol version as the reports name it.
 #[must_use]

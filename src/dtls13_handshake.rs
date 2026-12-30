@@ -416,6 +416,7 @@ pub(crate) fn put_ext(
 
 /// What a ClientHello offers, read by the server.
 pub(crate) struct ClientHelloView<'a> {
+    pub(crate) random: [u8; 32],
     pub(crate) cookie: &'a [u8],
     pub(crate) suites: Vec<u16>,
     pub(crate) compression: &'a [u8],
@@ -429,7 +430,8 @@ pub(crate) fn parse_client_hello(body: &[u8]) -> Result<ClientHelloView<'_>> {
     if version != LEGACY_VERSION {
         return Err(Error::Alert(Alert::DecodeError));
     }
-    r.take(32)?;
+    let mut random = [0; 32];
+    random.copy_from_slice(r.take(32)?);
     let session_id = r.vec8()?.rest();
     if session_id.len() > 32 {
         return Err(Error::Alert(Alert::DecodeError));
@@ -450,6 +452,7 @@ pub(crate) fn parse_client_hello(body: &[u8]) -> Result<ClientHelloView<'_>> {
     let extensions = tls13_msg::parse_extensions(&mut r)?;
     r.finish()?;
     Ok(ClientHelloView {
+        random,
         cookie,
         suites,
         compression,

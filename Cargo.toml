@@ -40,7 +40,7 @@ x509kit = { version = "0.1.1", path = "../x509kit", optional = true }
 # The first-party members. `tlskit` (this package) is the core: no_std + alloc, depending on cryptokit (and, with `pki`, x509kit). The others
 # may depend on each other and on the core by `path` only; tests/smoke.rs enforces that. See docs/notes/workspace.md.
 [workspace]
-members = ["tlskit-io", "tlskit-cli", "tlskit-pki"]
+members = ["tlskit-io", "tlskit-cli", "tlskit-pki", "tlskit-trust"]
 resolver = "2"
 
 [workspace.package]

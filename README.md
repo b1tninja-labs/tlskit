@@ -3,7 +3,7 @@
 A native, sans-I/O TLS and DTLS library in Rust: the caller moves octets, supplies the time and the randomness, and
 decides trust through an `Authenticator` it implements. The core crate is `no_std` with `alloc`, forbids `unsafe`, and has one
 dependency (two with the optional `pki` feature), the first-party `cryptokit`, which holds the cryptographic primitives (a test checks the manifest). It sits in a Cargo workspace with first-party member crates for the operating
-system entropy, a clock and blocking socket drivers (`tlskit-io`), the adapter over the first-party `pemkit`, `x509kit` and `certpath` (`tlskit-pki`: chain validation, private keys, certificate keys, pins, a display summary) and a command line (`tlskit-cli`); none has a third-party dependency. The core parses no X.509 unless the `pki` feature is on. `cryptokit` comes from crates.io; building the member crates needs sibling checkouts of `pemkit` and `x509kit` beside this repository, and `berkit` because their manifests name it (cargo loads them for the core too, since it shares their workspace) (`docs/notes/workspace.md`).
+system entropy, a clock and blocking socket drivers (`tlskit-io`), the adapter over the first-party `pemkit`, `x509kit` and `certpath` (`tlskit-pki`: chain validation, private keys, certificate keys, pins, a display summary) and the operating system's trust anchors, optional (`tlskit-trust`), and a command line (`tlskit-cli`); none has a third-party dependency. The core parses no X.509 unless the `pki` feature is on. `cryptokit` comes from crates.io; building the member crates needs sibling checkouts of `pemkit` and `x509kit` beside this repository, and `berkit` because their manifests name it (cargo loads them for the core too, since it shares their workspace) (`docs/notes/workspace.md`).
 
 ## Status
 
@@ -170,6 +170,7 @@ Exit codes: 0 ok, 1 handshake or peer failure, 2 usage, 3 trust failure, 4 I/O o
 | DTLS 1.2 | `dtls` (client), `dtls_server` (test peer), `dtls_assoc` (association table), `dtls_frag`, `dtls_cookie`, `dtls_timer` |
 | DTLS 1.3 | `dtls13` (record layer), `dtls13_client` and `dtls13_server` (handshake engines: cookie exchange, flights, ACK and retransmission, `KeyUpdate`), `dtls13_psk` (PSKs, resumption, 0-RTT), `dtls13_assoc` (association table, peer address update), `dtls_dual` (dual-stack client and server) |
 | DTLS-SRTP | `srtp` (`use_srtp` negotiation and SRTP keys, opt-in; no SRTP packet protection) |
+| Debugging | `keylog` (opt-in key log hook for captures of test traffic, RFC 9850; off by default) |
 | Policy and extras | `auth`, `resume`, `exporter`, `cnsa2` (CNSA 2.0 presets) |
 
 ## Develop

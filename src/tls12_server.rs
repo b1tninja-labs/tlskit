@@ -70,10 +70,12 @@ use crate::dtls_frag;
 use crate::error::{Alert, Error, Result};
 use crate::exporter::Tls12Exporter;
 use crate::hash::{Digest, Hash};
+use crate::keylog::{self, KeyLog};
 use crate::record::{
     ContentType, DTLS12_VERSION, Endpoint, HandshakeBuffer as RecordHandshakeBuffer, Received,
     RecordVersionPolicy, Tls12Protection, Tls12Receiver, Tls12Sender, Tls12WriteKeys,
 };
+use crate::record::{check_record_size_setting, parse_record_size_limit};
 use crate::rsa::RsaPrivateKey;
 use crate::sha2::{Sha256, Sha384};
 use crate::tls12::{
@@ -84,8 +86,9 @@ use crate::tls12_msg::{
     self as msg, Bulk, CipherSuite, KeyExchange, MaxFragmentLength, NamedGroup, PrfHash,
     SuiteParams, extension_type, handshake_type,
 };
-use crate::tls12_server_resume::{Found, Resumption12, server_names_match};
+use crate::tls12_server_resume::{ClientBinding, Found, Resumption12, server_names_match};
 use crate::tls13_server::{UnrecognizedNamePolicy, name_pool};
+use crate::tls13_server_resume::{ClientHash, ClientMode, client_hash};
 use crate::wire::{Reader, Writer};
 use crate::{ct, p256, p384, p521, x448, x25519};
 
@@ -274,6 +277,14 @@ pub struct ServerConfig {
     /// see [`ServerHandshake::with_client_authenticator`]; without one the handshake fails with `internal_error`
     /// when the request is due.
     pub client_auth: Option<ClientAuthConfig>,
+    /// The opt-in key log hook ([`crate::keylog`]): test traffic only. `None` (the default): no secret leaves the
+    /// engine this way.
+    pub key_log: Option<KeyLog>,
+    /// Answer `record_size_limit` (RFC 8449) with this limit, the longest plaintext this server takes in a protected
+    /// record, 64 to 2^14 (a larger value up to 2^14 + 1 is capped). Only a client that offers the extension gets an
+    /// answer; its own limit then bounds what this server sends, and its `max_fragment_length` is ignored. A longer
+    /// record is `record_overflow` (a DTLS server discards it). `None` (the default): the extension is ignored.
+    pub record_size_limit: Option<u16>,
 }
 
 impl ServerConfig {
@@ -302,6 +313,8 @@ impl ServerConfig {
             alpn: Vec::new(),
             unrecognized_name: UnrecognizedNamePolicy::default(),
             client_auth: None,
+            key_log: None,
+            record_size_limit: None,
         }
     }
 
@@ -394,6 +407,8 @@ struct Hello<'a> {
     status_ocsp: bool,
     /// `max_fragment_length` (RFC 6066 section 4).
     max_fragment: Option<MaxFragmentLength>,
+    /// The `extension_data` of `record_size_limit` (RFC 8449 section 4), read only by a server with a limit.
+    record_size_limit: Option<&'a [u8]>,
     /// `signed_certificate_timestamp` was offered (RFC 6962 section 3.3.1).
     sct: bool,
     /// The `extension_data` of `connection_id` (RFC 9146 section 3), checked only by a DTLS server that offers CIDs.
@@ -480,6 +495,7 @@ fn parse_client_hello(body: &[u8], dtls: bool) -> Step<Hello<'_>> {
         ticket: None,
         status_ocsp: false,
         max_fragment: None,
+        record_size_limit: None,
         sct: false,
         connection_id: None,
         use_srtp: None,
@@ -532,6 +548,7 @@ fn parse_extension<'a>(h: &mut Hello<'a>, t: u16, mut data: Reader<'a>) -> Step<
             };
             h.max_fragment = Some(length);
         }
+        extension_type::RECORD_SIZE_LIMIT => h.record_size_limit = Some(data.peek_rest()),
         extension_type::SERVER_NAME => {
             let mut list = dec(data.vec16())?;
             dec(data.finish())?;
@@ -672,6 +689,7 @@ pub struct ServerHandshake {
     /// A `ClientHello` after the handshake has been answered with `no_renegotiation`.
     renegotiation_refused: bool,
     master: Secret,
+    key_log: Option<KeyLog>,
     read_keys: Option<TrafficKeys>,
     write_keys: Option<TrafficKeys>,
     expected_client_finished: Vec<u8>,
@@ -687,8 +705,13 @@ pub struct ServerHandshake {
     client_chain: Vec<Vec<u8>>,
     client_scheme: Option<SignatureScheme>,
     client_authenticated: bool,
+    /// The client the resumed session recorded.
+    resumed_client: Option<ClientHash>,
     /// The `max_fragment_length` in effect: agreed to in this handshake, or the resumed session's.
     fragment: Option<MaxFragmentLength>,
+    /// [`ServerConfig::record_size_limit`], and once negotiated, this side's and the client's.
+    record_size_limit: Option<u16>,
+    record_limits: Option<(u16, u16)>,
 }
 
 /// What the engine needs to speak DTLS 1.2 instead of TLS 1.2 (see [`ServerHandshake::new_dtls`]).
@@ -735,6 +758,7 @@ impl ServerHandshake {
         if config.cipher_suites.is_empty() {
             return Err(Error::Invalid("no cipher suite"));
         }
+        check_record_size_setting(config.record_size_limit)?;
         if let Some(ca) = &config.client_auth {
             let total: usize = ca.certificate_authorities.iter().map(|n| n.len() + 2).sum();
             // A request must name a scheme TLS 1.2 may carry: the ML-DSA schemes are TLS 1.3 only, and the MD5 and
@@ -809,6 +833,7 @@ impl ServerHandshake {
             secure_renegotiation: false,
             renegotiation_refused: false,
             master: Secret(Vec::new()),
+            key_log: config.key_log,
             read_keys: None,
             write_keys: None,
             expected_client_finished: Vec::new(),
@@ -824,7 +849,10 @@ impl ServerHandshake {
             client_chain: Vec::new(),
             client_scheme: None,
             client_authenticated: false,
+            resumed_client: None,
             fragment: None,
+            record_size_limit: config.record_size_limit,
+            record_limits: None,
         })
     }
 
@@ -834,6 +862,50 @@ impl ServerHandshake {
     pub fn with_client_authenticator(mut self, auth: Box<dyn Authenticator + Send>) -> Self {
         self.authenticator = Some(auth);
         self
+    }
+
+    /// The client's `record_size_limit` (RFC 8449 section 4), once negotiated: the longest plaintext of a protected
+    /// record sent to it. [`Server`] applies it.
+    #[must_use]
+    pub fn peer_record_size_limit(&self) -> Option<u16> {
+        self.record_limits.map(|(_, peer)| peer)
+    }
+
+    /// This server's `record_size_limit`, once negotiated: what the client's protected records are held to.
+    #[must_use]
+    pub fn record_size_limit(&self) -> Option<u16> {
+        self.record_limits.map(|(own, _)| own)
+    }
+
+    /// Agrees to `record_size_limit` when both sides speak it (RFC 8449 section 4).
+    fn negotiate_record_size(&mut self, h: &Hello<'_>) -> Step<()> {
+        self.record_limits = match (self.record_size_limit, h.record_size_limit) {
+            (Some(own), Some(data)) => {
+                let peer = parse_record_size_limit(data).map_err(|error| Fail {
+                    alert: match error {
+                        Error::Alert(a) => a,
+                        _ => Alert::DecodeError,
+                    },
+                    error,
+                })?;
+                // A client's larger value is not refused (paragraph 6); TLS 1.2 has 2^14.
+                Some((own.min(1 << 14), peer.min(1 << 14)))
+            }
+            _ => None,
+        };
+        Ok(())
+    }
+
+    /// The `record_size_limit` of a `ServerHello`, when negotiated.
+    fn write_record_size_answer(&self, w: &mut Writer) -> Result<()> {
+        if let Some((own, _)) = self.record_limits {
+            w.u16(extension_type::RECORD_SIZE_LIMIT);
+            w.vec16(|w| {
+                w.u16(own);
+                Ok(())
+            })?;
+        }
+        Ok(())
     }
 
     /// The `max_fragment_length` in effect once the `ClientHello` is accepted: the server agrees to every legal
@@ -869,6 +941,16 @@ impl ServerHandshake {
     #[must_use]
     pub const fn client_authenticated(&self) -> bool {
         self.client_authenticated
+    }
+
+    /// For a resumed connection, once the handshake is complete: the SHA-256 of the leaf certificate the client proved
+    /// in the session's original handshake. No certificate is checked again on resumption, so
+    /// [`ServerHandshake::client_authenticated`] stays false and [`ServerHandshake::client_certificates`] empty. `None`
+    /// for a full handshake, for a session without an authenticated client and once the connection has failed.
+    #[must_use]
+    pub fn resumed_client_certificate_sha256(&self) -> Option<[u8; 32]> {
+        self.resumed_client
+            .filter(|_| self.state == State::Established)
     }
 
     /// The scheme of the client's accepted `CertificateVerify`, once [`ServerHandshake::client_authenticated`].
@@ -1047,7 +1129,8 @@ impl ServerHandshake {
         let Some(r) = self.resumption.as_deref() else {
             return Ok(None);
         };
-        let Some(found) = r.find(h.ticket, h.session_id) else {
+        let mode = ClientMode::of(self.client_auth.as_ref());
+        let Some(found) = r.find(h.ticket, h.session_id, mode) else {
             return Ok(None);
         };
         // RFC 6066 section 3: a different server_name is a full handshake, never an abort.
@@ -1095,13 +1178,15 @@ impl ServerHandshake {
             random[24..].copy_from_slice(&DOWNGRADE_TLS12);
         }
         self.server_random = random;
-        // RFC 6066 section 1.1: the hello's extension is ignored and not echoed; the session's length applies.
-        self.fragment = found.max_fragment;
+        // RFC 6066 section 1.1: the hello's extension is ignored and not echoed; the session's length applies, unless
+        // `record_size_limit` replaces it (RFC 8449 section 5).
+        self.negotiate_record_size(h)?;
+        self.fragment = found.max_fragment.filter(|_| self.record_limits.is_none());
         let renew = found.by_ticket
             && self
                 .resumption
                 .as_deref()
-                .is_some_and(|r| r.renew_tickets && r.ticket_key.is_some());
+                .is_some_and(|r| r.renew_tickets && r.ticket_keys.is_some());
         // The session id is echoed as sent: that is how the client tells resumption from a full handshake
         // (RFC 5246 section 7.3; with a ticket, RFC 5077 section 3.4).
         let mut w = Writer::new();
@@ -1125,6 +1210,7 @@ impl ServerHandshake {
             if let Some(protocol) = &self.selected_alpn {
                 write_alpn_answer(w, protocol)?;
             }
+            self.write_record_size_answer(w)?;
             if renew {
                 w.u16(SESSION_TICKET_EXT);
                 w.u16(0);
@@ -1153,6 +1239,7 @@ impl ServerHandshake {
             &self.server_random,
         );
         self.master = Secret(found.master.to_vec());
+        self.log_main_secret();
         let verify = finished_verify_data(prf, &found.master, false, &self.transcript);
         let finished = dec(self.frame_message(handshake_type::FINISHED, &verify))?;
         self.transcript.extend_from_slice(&finished);
@@ -1176,6 +1263,7 @@ impl ServerHandshake {
             ems,
         ));
         self.resumed = true;
+        self.resumed_client = found.client.leaf;
         self.state = State::WaitChangeCipherSpec;
         Ok(out)
     }
@@ -1392,6 +1480,7 @@ impl ServerHandshake {
             self.client_chain.clear();
             self.client_scheme = None;
             self.client_authenticated = false;
+            self.resumed_client = None;
         }
         self.master = Secret(Vec::new());
         self.read_keys = None;
@@ -1797,7 +1886,7 @@ impl ServerHandshake {
         // is configured (RFC 5077 section 3.4: with a ticket the server SHOULD send an empty id).
         let (issue_ticket, cached) = self.resumption.as_deref().map_or((false, false), |r| {
             (
-                r.ticket_key.is_some() && h.ticket.is_some(),
+                r.ticket_keys.is_some() && h.ticket.is_some(),
                 r.cache.is_some(),
             )
         });
@@ -1843,7 +1932,11 @@ impl ServerHandshake {
             random[24..].copy_from_slice(&DOWNGRADE_TLS12);
         }
         self.server_random = random;
-        self.fragment = h.max_fragment.filter(|_| self.dtls.is_none());
+        self.negotiate_record_size(&h)?;
+        // RFC 8449 section 5: with `record_size_limit` negotiated, `max_fragment_length` is ignored.
+        self.fragment = h
+            .max_fragment
+            .filter(|_| self.dtls.is_none() && self.record_limits.is_none());
 
         let ecc = choice.params.kx != KeyExchange::Rsa;
         // A stapled response, only for a client that asked (RFC 6066 section 8: a server MUST NOT send the message
@@ -1886,6 +1979,7 @@ impl ServerHandshake {
                     Ok(())
                 })?;
             }
+            self.write_record_size_answer(w)?;
             if let Some(length) = self.fragment {
                 w.u16(extension_type::MAX_FRAGMENT_LENGTH);
                 w.vec16(|w| {
@@ -2169,6 +2263,14 @@ impl ServerHandshake {
         result
     }
 
+    fn log_main_secret(&self) {
+        keylog::emit(
+            self.key_log.as_ref(),
+            &self.client_random,
+            &[(keylog::TLS12_MAIN, &self.master.0)],
+        );
+    }
+
     fn finish_key_exchange(&mut self, body: &[u8], choice: &Choice, ems: bool) -> Step<()> {
         let pms = self.premaster(body, choice)?;
         let prf = choice.params.prf;
@@ -2183,6 +2285,7 @@ impl ServerHandshake {
         );
         drop(pms);
         self.master = Secret(master.to_vec());
+        self.log_main_secret();
         let (client_keys, server_keys) = derive_key_block(
             choice.suite,
             choice.params.bulk,
@@ -2237,6 +2340,13 @@ impl ServerHandshake {
             return fail(Alert::InternalError, "no master secret");
         };
         let mut out = Vec::new();
+        // What a session made now records: only a client whose CertificateVerify and Finished verified.
+        let client = ClientBinding {
+            mode: ClientMode::of(self.client_auth.as_ref()),
+            leaf: self
+                .client_scheme
+                .and_then(|_| client_hash(&self.client_chain)),
+        };
         // The ticket follows the client's Finished and is part of the hash the server's Finished covers (RFC 5077
         // section 3.3); the session id is cached now that the client's Finished verified.
         if self.issue_ticket {
@@ -2248,6 +2358,7 @@ impl ServerHandshake {
                     ems,
                     self.client_server_name.as_deref(),
                     self.fragment,
+                    client,
                 );
                 match body {
                     Ok(body) => out.push(self.record_msg(NEW_SESSION_TICKET, &body)?),
@@ -2272,6 +2383,7 @@ impl ServerHandshake {
                         r.now_ms,
                         self.client_server_name.as_deref(),
                         self.fragment,
+                        client,
                     );
                 }
             }
@@ -2537,6 +2649,12 @@ impl Server {
                         if let Some(length) = self.hs.max_fragment_length() {
                             self.tx.set_max_fragment(length.octets())?;
                             self.rx.set_max_fragment(length.octets())?;
+                        }
+                        if let Some(limit) = self.hs.peer_record_size_limit() {
+                            self.tx.set_record_size_limit(limit)?;
+                        }
+                        if let Some(limit) = self.hs.record_size_limit() {
+                            self.rx.set_record_size_limit(limit)?;
                         }
                     }
                     self.apply(outs)?;

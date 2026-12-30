@@ -34,6 +34,13 @@ new version first and the requirement here has to name it. `release.yml`'s `veri
 checkout and only lists package files, so it cannot see the difference; `publish` uploads `tlskit` and `tlskit-io` before
 `tlskit-pki`, so a failure at `tlskit-pki` leaves a partial release that cannot be withdrawn, only yanked.
 
+## `tlskit-trust`, a new crate (D37)
+
+`tlskit-trust` has never been published. `release.yml` publishes it after `tlskit-pki` and before `tlskit-cli`, which
+depends on it. **Before the first tag that includes it**, the owner does for it what steps 4 and 5 below did for the
+others: one first publish with a token, then the Trusted Publishing entry. Without that the job stops at this crate and
+leaves a partial release.
+
 ## One-time setup, in order (the owner's steps)
 
 1. Decide the names (D1). A public lookup answers 404 for a free name (`https://crates.io/api/v1/crates/<name>`); this
@@ -59,16 +66,16 @@ is a separate `release.yml`.
 
 ## A release
 
-Bump `version` in the root `Cargo.toml` and in the three members (the verify job fails when they differ), commit, tag
+Bump `version` in the root `Cargo.toml` and in the four members (the verify job fails when they differ), commit, tag
 `v<version>` and push the tag. `.github/workflows/release.yml`:
 
-1. `verify`: checks the tag against the version of all four packages, runs `cargo fmt --all --check`, `clippy --workspace
+1. `verify`: checks the tag against the version of all five packages, runs `cargo fmt --all --check`, `clippy --workspace
    --all-targets -D warnings`, `cargo test --workspace`, `cargo doc --workspace --no-deps` with `-D warnings`, and
    `cargo package --list` for each package. Like every workflow it checks out `tlskit` and the siblings `berkit`,
    `certpath`, `pemkit`, `x509kit` beside each other (public repositories, no token; `tests/smoke.rs` reads the file).
 2. `publish` (`needs: verify`, `environment: release`, `permissions: id-token: write`): waits for the environment
    approval, takes a short-lived token from `rust-lang/crates-io-auth-action`, then runs `cargo publish -p tlskit`,
-   `-p tlskit-io`, `-p tlskit-pki`, `-p tlskit-cli`, in that order.
+   `-p tlskit-io`, `-p tlskit-pki`, `-p tlskit-trust`, `-p tlskit-cli`, in that order.
 
 A published version cannot be deleted from crates.io, only yanked, so the dry run and the approval are the safety.
 No manifest sets `publish = false` now, and every path dependency carries a version.

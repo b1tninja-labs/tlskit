@@ -28,7 +28,8 @@ use crate::dtls13_keys::{
 };
 use crate::error::{Error, Result};
 use crate::record::{
-    MAX_PLAINTEXT_LEN, ReplayCheck, ReplayWindow, TLS13_MAX_CIPHERTEXT_LEN, Tls13Suite,
+    MAX_PLAINTEXT_LEN, RECORD_SIZE_LIMIT_MIN, ReplayCheck, ReplayWindow, TLS13_MAX_CIPHERTEXT_LEN,
+    Tls13Suite,
 };
 
 /// The largest 48-bit sequence number of a `DTLSPlaintext` record (RFC 9147 section 4 paragraph 2, item 3).
@@ -440,6 +441,8 @@ struct TxEpoch {
 pub struct Dtls13Sender {
     epochs: Vec<TxEpoch>,
     cid: Vec<u8>,
+    /// The longest `DTLSInnerPlaintext` written (RFC 8449 section 4).
+    inner_limit: usize,
 }
 
 impl core::fmt::Debug for Dtls13Sender {
@@ -461,6 +464,7 @@ impl Dtls13Sender {
     #[must_use]
     pub fn new() -> Self {
         Self {
+            inner_limit: MAX_PLAINTEXT_LEN + 1,
             epochs: vec![TxEpoch {
                 epoch: 0,
                 keys: None,
@@ -468,6 +472,20 @@ impl Dtls13Sender {
             }],
             cid: Vec::new(),
         }
+    }
+
+    /// Holds every protected record to the peer's `record_size_limit` (RFC 8449 section 4), independently of the path
+    /// MTU (paragraph 13): no `DTLSInnerPlaintext` (content, type and padding) longer than `limit` octets.
+    ///
+    /// # Errors
+    ///
+    /// `Error::Invalid` for a limit below 64.
+    pub fn set_record_size_limit(&mut self, limit: u16) -> Result<()> {
+        if limit < RECORD_SIZE_LIMIT_MIN {
+            return Err(Error::Invalid("record size limit"));
+        }
+        self.inner_limit = usize::from(limit).min(MAX_PLAINTEXT_LEN + 1);
+        Ok(())
     }
 
     /// Sets the connection ID that goes in every unified header from now on (the CID the peer asked to receive;
@@ -579,6 +597,15 @@ impl Dtls13Sender {
             .is_some_and(|(seq, limit)| seq >= limit - KEY_UPDATE_MARGIN)
     }
 
+    /// The largest content one record of `epoch` may carry under the peer's `record_size_limit`.
+    pub(crate) const fn max_content(&self, epoch: u64) -> usize {
+        if epoch == 0 {
+            MAX_PLAINTEXT_LEN
+        } else {
+            self.inner_limit - 1
+        }
+    }
+
     /// Appends one `DTLSPlaintext` record (epoch 0) to `out`.
     ///
     /// `initial_client_hello` allows `legacy_record_version` {254, 255} (RFC 9147 section 4 paragraph 6); every other
@@ -666,6 +693,7 @@ impl Dtls13Sender {
             .filter(|&n| n <= MAX_PLAINTEXT_LEN + 1)
             .ok_or(Error::TooLong("inner plaintext exceeds 2^14 + 1"))?;
         let cid = self.cid.clone();
+        let inner_limit = self.inner_limit;
         let e = self.find(epoch)?;
         let keys = e
             .keys
@@ -678,6 +706,9 @@ impl Dtls13Sender {
         }
         let tag_len = keys.aead().tag_len();
         let padding = options.padding + required_padding(inner_len, tag_len);
+        if data.len() + 1 + padding > inner_limit {
+            return Err(Error::TooLong("record exceeds the record size limit"));
+        }
         let body_len = data.len() + 1 + padding + tag_len;
         let length = u16::try_from(body_len).map_err(|_| Error::TooLong("record"))?;
         let seq = e.seq;
@@ -780,7 +811,8 @@ pub enum Discard13 {
     ConnectionId,
     /// A `DTLSCiphertext` with fewer than 16 octets of `encrypted_record` (section 4.2.3 paragraph 10).
     TooShort,
-    /// An `encrypted_record` over 2^14 + 256.
+    /// An `encrypted_record` over 2^14 + 256, or a `DTLSInnerPlaintext` over 2^14 + 1 or the `record_size_limit`
+    /// advertised.
     Overflow,
     /// No cipher state for the epoch the record names (section 6.1 paragraph 4): not installed yet, already retired,
     /// or not one the header can name.
@@ -845,6 +877,8 @@ pub struct Dtls13Receiver {
     extra_cids: Vec<Vec<u8>>,
     forgery_limit: u64,
     closed: bool,
+    /// The longest `DTLSInnerPlaintext` taken (RFC 8449 section 4).
+    inner_limit: usize,
 }
 
 impl core::fmt::Debug for Dtls13Receiver {
@@ -866,6 +900,7 @@ impl Dtls13Receiver {
     #[must_use]
     pub const fn new() -> Self {
         Self {
+            inner_limit: MAX_PLAINTEXT_LEN + 1,
             epochs: Vec::new(),
             window_size: DEFAULT_WINDOW_SIZE,
             cid: Vec::new(),
@@ -873,6 +908,20 @@ impl Dtls13Receiver {
             forgery_limit: FORGERY_LIMIT,
             closed: false,
         }
+    }
+
+    /// Enforces the `record_size_limit` this endpoint advertised, once it is negotiated (RFC 8449 section 4
+    /// paragraph 8): a longer protected record is discarded ([`Discard13::Overflow`]).
+    ///
+    /// # Errors
+    ///
+    /// `Error::Invalid` for a limit below 64.
+    pub fn set_record_size_limit(&mut self, limit: u16) -> Result<()> {
+        if limit < RECORD_SIZE_LIMIT_MIN {
+            return Err(Error::Invalid("record size limit"));
+        }
+        self.inner_limit = usize::from(limit).min(MAX_PLAINTEXT_LEN + 1);
+        Ok(())
     }
 
     /// A receiver whose replay windows hold `size` records (RFC 9147 section 4.5.1: large enough for the plausible
@@ -1183,6 +1232,16 @@ impl Dtls13Receiver {
         }
         e.window.mark(sequence);
 
+        // RFC 8449 section 4 paragraph 8: a DTLS receiver may discard an over-limit record.
+        // Early data (epoch 1) leaves before the client can know the limit.
+        let limit = if epoch == 1 {
+            MAX_PLAINTEXT_LEN + 1
+        } else {
+            self.inner_limit
+        };
+        if data.len() > limit {
+            return Err(Discard13::Overflow);
+        }
         // RFC 9846 section 5.4: scan from the end for the first non-zero octet, which is the content type.
         let end = last_nonzero(&data).ok_or(Discard13::BadInnerPlaintext)?;
         let content_type = ContentType13::from_u8(data[end]).ok_or(Discard13::BadInnerPlaintext)?;

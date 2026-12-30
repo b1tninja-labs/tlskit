@@ -1,0 +1,30 @@
+[package]
+name = "tlskit-trust"
+version = "0.3.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "The operating system's trust anchors for tlskit: the Windows certificate stores, the macOS Security framework, and the certificate bundles of Linux and the BSDs."
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["tls", "x509", "certificate", "trust", "roots"]
+categories = ["cryptography", "os"]
+include = ["/src/**/*", "/README.md", "/LICENSE"]
+
+# First-party path dependencies only (tests/smoke.rs). The foreign functions are declared by hand.
+[dependencies]
+tlskit-pki = { version = "0.3.0", path = "../tlskit-pki" }
+
+# The tests hash certificates to compare them with what `certutil` lists.
+[dev-dependencies]
+tlskit = { path = ".." }
+
+# The same tables as `[workspace.lints]`, except `unsafe_code`: `deny` here so that the modules `windows` and `macos`
+# can carry `#![allow(unsafe_code)]`. tests/smoke.rs keeps the two in step and keeps `unsafe` inside those modules.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }

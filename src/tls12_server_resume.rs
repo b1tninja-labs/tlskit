@@ -14,10 +14,10 @@
 //!   fatal alert makes the server forget the id (RFC 5246 section 7.2.2 says the identifiers of failed connections are
 //!   forgotten; section not read in full, one search hit).
 //! * By ticket: when the client sent a `session_ticket` extension (empty, or holding a ticket the server could not or
-//!   would not use) and a [`TicketKey`] is configured, the full handshake's `ServerHello` carries an empty
+//!   would not use) and [`TicketKeys`] are configured, the full handshake's `ServerHello` carries an empty
 //!   `session_ticket` extension and an empty session id (RFC 5077 section 3.4, SHOULD), and a `NewSessionTicket` follows
 //!   the client's `Finished` (it is part of the hash of the server's `Finished`, RFC 5077 section 3.3). The ticket is the
-//!   [`TicketKey`] ChaCha20-Poly1305 seal of `(suite, extended main secret flag, main secret, creation time of the
+//!   [`TicketKeys`] ChaCha20-Poly1305 seal of `(suite, extended main secret flag, main secret, creation time of the
 //!   session)`; RFC 5077
 //!   section 4 allows other constructions ("the ticket is opaque to the client"), and this one uses the crate's AEAD
 //!   instead of its AES-CBC and HMAC-SHA-256 recommendation. A valid ticket resumes; the `ServerHello` echoes the
@@ -41,12 +41,26 @@ use crate::ct;
 use crate::error::{Error, Result};
 use crate::tls::{Random, fill};
 use crate::tls12_msg::MaxFragmentLength;
-use crate::tls13_server_resume::{NONCE_LEN, TicketKey};
+use crate::tls13_server_resume::{ClientHash, ClientMode, SALT_LEN, TicketKeys};
 use crate::wire::{Reader, Writer};
 
-/// The additional data bound into a TLS 1.2 ticket, distinct from the TLS 1.3 one.
-const CONTEXT12: &[u8] = b"tlskit tls12 ticket v1";
-const RECORD_VERSION: u8 = 3;
+/// The additional data bound into a TLS 1.2 ticket (with the server's client-authentication mode and the key id),
+/// distinct from the TLS 1.3 one.
+const CONTEXT12: &[u8] = b"tlskit tls12 ticket v2";
+const RECORD_VERSION: u8 = 4;
+
+/// What a session says about client authentication (decision D29).
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ClientBinding {
+    /// What the server that made the session asked of clients.
+    pub(crate) mode: ClientMode,
+    /// The client that authenticated.
+    pub(crate) leaf: Option<ClientHash>,
+}
+
+fn context_of(mode: ClientMode) -> Vec<u8> {
+    [CONTEXT12, &[mode.code()]].concat()
+}
 
 /// The sessions of a [`SessionCache12`]: a bounded queue the caller's lock protects. Build one with
 /// [`CacheState12::new`], put it behind a lock and implement [`SharedCache12`] over that lock (`tlskit-io` has
@@ -81,6 +95,7 @@ struct Entry {
     created_ms: u64,
     server_name: Option<String>,
     max_fragment: Option<MaxFragmentLength>,
+    client: ClientBinding,
 }
 
 impl Drop for Entry {
@@ -135,6 +150,7 @@ impl CacheState12 {
             by_ticket: false,
             server_name: e.server_name.clone(),
             max_fragment: e.max_fragment,
+            client: e.client,
         })
     }
 
@@ -195,6 +211,9 @@ impl SessionCache12 {
     /// NOT otherwise); see [`server_names_match`]. This parameter was added after the first release of the cache:
     /// a caller that restores sessions it persisted without a name passes `None`, and those sessions are then
     /// resumed only by hellos without a `server_name`.
+    ///
+    /// A session added here records no client authentication: only a server that asks for no client certificate
+    /// resumes it.
     pub fn insert(
         &self,
         id: &[u8],
@@ -204,7 +223,8 @@ impl SessionCache12 {
         now_ms: u64,
         server_name: Option<&str>,
     ) {
-        self.insert_limited(id, master, suite, ems, now_ms, server_name, None);
+        let client = ClientBinding::default();
+        self.insert_limited(id, master, suite, ems, now_ms, server_name, None, client);
     }
 
     /// As [`SessionCache12::insert`] for a session that negotiated `max_fragment_length`.
@@ -218,6 +238,7 @@ impl SessionCache12 {
         now_ms: u64,
         server_name: Option<&str>,
         max_fragment: Option<MaxFragmentLength>,
+        client: ClientBinding,
     ) {
         let entry = Entry {
             id: id.to_vec(),
@@ -227,6 +248,7 @@ impl SessionCache12 {
             created_ms: now_ms,
             server_name: server_name.map(String::from),
             max_fragment,
+            client,
         };
         self.run(|s| s.insert(entry));
     }
@@ -271,6 +293,8 @@ pub(crate) struct Found {
     pub(crate) server_name: Option<String>,
     /// The negotiated `max_fragment_length`, which the resumed connection keeps (RFC 6066 section 4).
     pub(crate) max_fragment: Option<MaxFragmentLength>,
+    /// The client authentication of the session.
+    pub(crate) client: ClientBinding,
 }
 
 /// Whether a session created for `stored` may be resumed by a hello carrying `offered` (RFC 6066 section 3: the
@@ -306,8 +330,9 @@ impl Drop for Found {
 pub struct Resumption12 {
     /// The session id cache; `None` switches resumption by id off.
     pub cache: Option<SessionCache12>,
-    /// The key tickets are sealed under; `None` switches resumption by ticket off.
-    pub ticket_key: Option<TicketKey>,
+    /// The keys tickets are sealed and opened under; `None` switches resumption by ticket off. See
+    /// [`crate::tls13_server_resume`] for sealing and rotation.
+    pub ticket_keys: Option<TicketKeys>,
     /// The `ticket_lifetime_hint` in seconds (0 means unspecified, RFC 5077 section 3.3).
     pub ticket_lifetime_hint_secs: u32,
     /// How long a session may be resumed, in seconds, counted from the full handshake that made it. A renewed
@@ -329,7 +354,7 @@ impl Default for Resumption12 {
     fn default() -> Self {
         Self {
             cache: None,
-            ticket_key: None,
+            ticket_keys: None,
             ticket_lifetime_hint_secs: 3600,
             max_age_secs: 3600,
             renew_tickets: false,
@@ -349,25 +374,36 @@ impl Resumption12 {
     /// The session the hello's ticket or session id refers to, if the server knows it and it is fresh.
     ///
     /// A non-empty ticket decides: the session id is then not used for stateful resumption (RFC 5077 section 3.4).
-    pub(crate) fn find(&self, ticket: Option<&[u8]>, session_id: &[u8]) -> Option<Found> {
+    /// A session made under another client-authentication mode, or without a client where `mode` requires one, is not
+    /// found: the handshake is a full one.
+    pub(crate) fn find(
+        &self,
+        ticket: Option<&[u8]>,
+        session_id: &[u8],
+        mode: ClientMode,
+    ) -> Option<Found> {
         let found = match ticket {
             Some(t) if !t.is_empty() => {
-                let mut plain = self.ticket_key.as_ref()?.open(CONTEXT12, t)?;
+                let mut plain = self.ticket_keys.as_ref()?.open(&context_of(mode), t)?;
                 let f = Found::decode(&plain);
                 // `plain` holds the main secret.
                 ct::zeroize(&mut plain);
                 let mut f = f?;
                 f.by_ticket = true;
+                // The additional data it opened under is the mode it was sealed under.
+                f.client.mode = mode;
                 f
             }
             _ if !session_id.is_empty() => self.cache.as_ref()?.get(session_id)?,
             _ => return None,
         };
-        self.fresh(found.created_ms).then_some(found)
+        let allowed = found.client.mode == mode && mode.admits(found.client.leaf.as_ref());
+        (allowed && self.fresh(found.created_ms)).then_some(found)
     }
 
     /// The `NewSessionTicket` body for the session a full handshake just made: `ticket_lifetime_hint` and the sealed
     /// ticket. The session is as old as the caller's clock says now.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn issue(
         &self,
         rng: &mut dyn Random,
@@ -376,6 +412,7 @@ impl Resumption12 {
         ems: bool,
         server_name: Option<&str>,
         max_fragment: Option<MaxFragmentLength>,
+        client: ClientBinding,
     ) -> Result<Vec<u8>> {
         self.seal_ticket(
             rng,
@@ -387,6 +424,7 @@ impl Resumption12 {
                 created_ms: self.now_ms,
                 server_name,
                 max_fragment,
+                client,
             },
         )
     }
@@ -411,6 +449,7 @@ impl Resumption12 {
                 created_ms: found.created_ms,
                 server_name: found.server_name.as_deref(),
                 max_fragment: found.max_fragment,
+                client: found.client,
             },
         )
     }
@@ -442,13 +481,14 @@ impl Resumption12 {
             created_ms,
             server_name,
             max_fragment,
+            client,
         } = *state;
-        let key = self
-            .ticket_key
+        let keys = self
+            .ticket_keys
             .as_ref()
             .ok_or(Error::Invalid("no ticket key"))?;
-        let mut nonce = [0u8; NONCE_LEN];
-        fill(rng, &mut nonce)?;
+        let mut salt = [0u8; SALT_LEN];
+        fill(rng, &mut salt)?;
         let mut w = Writer::new();
         w.u8(RECORD_VERSION);
         w.u16(suite);
@@ -466,7 +506,14 @@ impl Resumption12 {
             }
         }
         w.u8(max_fragment.map_or(0, MaxFragmentLength::code));
-        let ticket = key.seal(CONTEXT12, nonce, w.as_slice());
+        match client.leaf {
+            None => w.u8(0),
+            Some(leaf) => {
+                w.u8(1);
+                w.bytes(&leaf);
+            }
+        }
+        let ticket = keys.seal(&context_of(client.mode), salt, w.as_slice());
         let mut plain = w.into_vec();
         ct::zeroize(&mut plain);
         let ticket = ticket?;
@@ -490,6 +537,7 @@ struct TicketState<'a> {
     created_ms: u64,
     server_name: Option<&'a str>,
     max_fragment: Option<MaxFragmentLength>,
+    client: ClientBinding,
 }
 
 impl Found {
@@ -504,7 +552,8 @@ impl Found {
             1 => true,
             _ => return None,
         };
-        let master: [u8; 48] = r.take(48).ok()?.try_into().ok()?;
+        // Borrowed until nothing can fail any more, so that no early return leaves a copy behind.
+        let master = r.take(48).ok()?;
         let hi = r.u32().ok()?;
         let lo = r.u32().ok()?;
         let server_name = match r.u8().ok()? {
@@ -516,15 +565,24 @@ impl Found {
             0 => None,
             code => Some(MaxFragmentLength::from_code(code)?),
         };
+        let leaf = match r.u8().ok()? {
+            0 => None,
+            1 => Some(r.take(32).ok()?.try_into().ok()?),
+            _ => return None,
+        };
         r.finish().ok()?;
         Some(Self {
-            master,
+            master: master.try_into().ok()?,
             suite,
             ems,
             created_ms: (u64::from(hi) << 32) | u64::from(lo),
             by_ticket: false,
             server_name,
             max_fragment,
+            client: ClientBinding {
+                mode: ClientMode::NotAsked,
+                leaf,
+            },
         })
     }
 }
@@ -532,6 +590,7 @@ impl Found {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tls13_server_resume::{TicketKey, TicketKeys};
 
     extern crate std;
 
@@ -594,11 +653,26 @@ mod tests {
 
     fn settings(now_ms: u64) -> Resumption12 {
         Resumption12 {
-            ticket_key: Some(TicketKey::new([5; 32])),
+            ticket_keys: Some(TicketKey::new([5; 32]).into()),
             now_ms,
             max_age_secs: 100,
             ..Resumption12::default()
         }
+    }
+
+    /// Two tickets of one random source draw two salts, and so are sealed under two keys.
+    #[test]
+    fn each_ticket_draws_its_own_salt() {
+        let r = settings(1_000);
+        let mut rng = Counter(0);
+        let salts = [0, 1].map(|_| {
+            let binding = ClientBinding::default();
+            let body = r
+                .issue(&mut rng, &[7; 48], 0xcca9, true, None, None, binding)
+                .unwrap();
+            body[6 + crate::tls13_server_resume::KEY_ID_LEN..][..SALT_LEN].to_vec()
+        });
+        assert_ne!(salts[0], salts[1]);
     }
 
     #[test]
@@ -612,6 +686,7 @@ mod tests {
                 true,
                 Some("t.example"),
                 Some(MaxFragmentLength::Octets1024),
+                ClientBinding::default(),
             )
             .unwrap();
         // lifetime_hint, then the ticket as a vector.
@@ -621,7 +696,7 @@ mod tests {
             usize::from(u16::from_be_bytes([body[4], body[5]])),
             ticket.len()
         );
-        let f = r.find(Some(ticket), b"").unwrap();
+        let f = r.find(Some(ticket), b"", ClientMode::NotAsked).unwrap();
         assert_eq!(
             (f.master, f.suite, f.ems, f.created_ms, f.by_ticket),
             ([7; 48], 0xcca9, true, 1_000, true)
@@ -629,36 +704,65 @@ mod tests {
         assert_eq!(f.server_name.as_deref(), Some("t.example"));
         assert_eq!(f.max_fragment, Some(MaxFragmentLength::Octets1024));
         let none = r
-            .issue(&mut Counter(0), &[7; 48], 0xcca9, true, None, None)
+            .issue(
+                &mut Counter(0),
+                &[7; 48],
+                0xcca9,
+                true,
+                None,
+                None,
+                ClientBinding::default(),
+            )
             .unwrap();
-        let none = r.find(Some(&none[6..]), b"").unwrap();
+        let none = r.find(Some(&none[6..]), b"", ClientMode::NotAsked).unwrap();
         assert_eq!(
             (none.server_name.as_deref(), none.max_fragment),
             (None, None)
         );
         // Fresh strictly inside the age limit, in the caller's clock, and never from the future.
-        assert!(settings(1_000 + 99_999).find(Some(ticket), b"").is_some());
-        assert!(settings(1_000 + 100_000).find(Some(ticket), b"").is_none());
-        assert!(settings(999).find(Some(ticket), b"").is_none());
+        assert!(
+            settings(1_000 + 99_999)
+                .find(Some(ticket), b"", ClientMode::NotAsked)
+                .is_some()
+        );
+        assert!(
+            settings(1_000 + 100_000)
+                .find(Some(ticket), b"", ClientMode::NotAsked)
+                .is_none()
+        );
+        assert!(
+            settings(999)
+                .find(Some(ticket), b"", ClientMode::NotAsked)
+                .is_none()
+        );
         // Another key, a TLS 1.3 sealed record under the same key, a flipped bit and no ticket key at all.
         let other = Resumption12 {
-            ticket_key: Some(TicketKey::new([6; 32])),
+            ticket_keys: Some(TicketKey::new([6; 32]).into()),
             ..settings(1_000)
         };
-        assert!(other.find(Some(ticket), b"").is_none());
+        assert!(
+            other
+                .find(Some(ticket), b"", ClientMode::NotAsked)
+                .is_none()
+        );
         // A well-formed TLS 1.2 record, sealed with the TLS 1.3 context: only the context says it is not ours.
         let mut sealed_record = alloc::vec![RECORD_VERSION, 0xc0, 0x2b, 1];
         sealed_record.extend_from_slice(&[1; 48]);
         sealed_record.extend_from_slice(&1_000u64.to_be_bytes());
         sealed_record.extend_from_slice(&[0, 0]);
-        let sealed13 = TicketKey::new([5; 32])
-            .seal(b"tlskit tls13 ticket v1", [1; NONCE_LEN], &sealed_record)
+        let sealed13 = TicketKeys::new(TicketKey::new([5; 32]))
+            .seal(b"tlskit tls13 ticket v2\0", [1; SALT_LEN], &sealed_record)
             .unwrap();
-        assert!(r.find(Some(&sealed13), b"").is_none());
+        assert!(r.find(Some(&sealed13), b"", ClientMode::NotAsked).is_none());
         let mut bad = ticket.to_vec();
-        bad[NONCE_LEN + 3] ^= 1;
-        assert!(r.find(Some(&bad), b"").is_none());
-        assert!(Resumption12::default().find(Some(ticket), b"").is_none());
+        // In the salt, so the key id still names the key.
+        bad[crate::tls13_server_resume::KEY_ID_LEN + 3] ^= 1;
+        assert!(r.find(Some(&bad), b"", ClientMode::NotAsked).is_none());
+        assert!(
+            Resumption12::default()
+                .find(Some(ticket), b"", ClientMode::NotAsked)
+                .is_none()
+        );
         // A presented ticket decides: a valid id in the cache is not used behind a ticket that does not open.
         let cache = cache(2);
         cache.insert(b"id", &[9; 48], 0xc02b, true, 1_000, None);
@@ -666,13 +770,19 @@ mod tests {
             cache: Some(cache),
             ..settings(1_000)
         };
-        assert!(with_cache.find(Some(&bad), b"id").is_none());
         assert!(
-            with_cache.find(Some(&[]), b"id").is_some(),
+            with_cache
+                .find(Some(&bad), b"id", ClientMode::NotAsked)
+                .is_none()
+        );
+        assert!(
+            with_cache
+                .find(Some(&[]), b"id", ClientMode::NotAsked)
+                .is_some(),
             "an empty ticket asks for one and does not block the id"
         );
-        assert!(with_cache.find(None, b"id").is_some());
-        assert!(with_cache.find(None, b"").is_none());
+        assert!(with_cache.find(None, b"id", ClientMode::NotAsked).is_some());
+        assert!(with_cache.find(None, b"", ClientMode::NotAsked).is_none());
     }
 
     #[test]
@@ -687,10 +797,13 @@ mod tests {
                 true,
                 Some("t.example"),
                 Some(MaxFragmentLength::Octets1024),
+                ClientBinding::default(),
             )
             .unwrap();
         let at_renewal = settings(91_000);
-        let found = at_renewal.find(Some(&first[6..]), b"").unwrap();
+        let found = at_renewal
+            .find(Some(&first[6..]), b"", ClientMode::NotAsked)
+            .unwrap();
         let renewed = at_renewal.renew(&mut Counter(9), &found).unwrap();
         assert_ne!(first, renewed);
         // The hint of the renewed ticket is what is left of the limit, not the configured hour: 100 s - 90 s.
@@ -712,7 +825,9 @@ mod tests {
         assert_eq!(hint(1_000, 3600), 100);
         assert_eq!(hint(91_000, 5), 5);
         assert_eq!(hint(91_000, 0), 0);
-        let f = at_renewal.find(Some(&renewed[6..]), b"").unwrap();
+        let f = at_renewal
+            .find(Some(&renewed[6..]), b"", ClientMode::NotAsked)
+            .unwrap();
         assert_eq!(
             (f.master, f.suite, f.ems, f.created_ms, f.by_ticket),
             ([7; 48], 0xcca9, true, 1_000, true)
@@ -721,15 +836,31 @@ mod tests {
         assert_eq!(f.max_fragment, Some(MaxFragmentLength::Octets1024));
         // The limit counts from the first handshake: 10 s after the renewal the session is over.
         let ticket = &renewed[6..];
-        assert!(settings(1_000 + 99_999).find(Some(ticket), b"").is_some());
-        assert!(settings(1_000 + 100_000).find(Some(ticket), b"").is_none());
+        assert!(
+            settings(1_000 + 99_999)
+                .find(Some(ticket), b"", ClientMode::NotAsked)
+                .is_some()
+        );
+        assert!(
+            settings(1_000 + 100_000)
+                .find(Some(ticket), b"", ClientMode::NotAsked)
+                .is_none()
+        );
         // A ticket issued (not renewed) at the same moment starts a new session and its own age.
         let fresh = at_renewal
-            .issue(&mut Counter(0), &[7; 48], 0xcca9, true, None, None)
+            .issue(
+                &mut Counter(0),
+                &[7; 48],
+                0xcca9,
+                true,
+                None,
+                None,
+                ClientBinding::default(),
+            )
             .unwrap();
         assert!(
             settings(1_000 + 100_000)
-                .find(Some(&fresh[6..]), b"")
+                .find(Some(&fresh[6..]), b"", ClientMode::NotAsked)
                 .is_some()
         );
     }

@@ -153,6 +153,7 @@ struct Way<'a> {
 
 fn attempt(way: &Way<'_>, sni: &str, c: &Candidate, timeout: Duration) -> Outcome {
     let settings = ClientSettings {
+        key_log: None,
         server_name: sni.to_owned(),
         alpn: Vec::new(),
         floor: c.version,

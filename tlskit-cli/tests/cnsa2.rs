@@ -46,6 +46,16 @@ fn connect_and_listen_run_the_preset_with_and_without_a_client_certificate() {
     let pin = leaf_pin();
     let l = Listener::with("mldsa87", &["--cnsa2"]);
     assert_cnsa2_report(&connect(&l.target(), &["--cnsa2", "--pin", &pin]));
+    // The preset connection writes a key log like any other when one is named.
+    let keys = std::env::temp_dir().join(format!("tlskit-cli-cnsa2-keys-{}", std::process::id()));
+    let l = Listener::with("mldsa87", &["--cnsa2"]);
+    assert_cnsa2_report(&connect(
+        &l.target(),
+        &["--cnsa2", "--pin", &pin, "--keylog", keys.to_str().unwrap()],
+    ));
+    let text = std::fs::read_to_string(&keys).unwrap();
+    let _ = std::fs::remove_file(&keys);
+    assert_eq!(text.lines().count(), 5, "{text}");
 
     let l = Listener::with("mldsa87", &["--cnsa2", "--require-client-cert"]);
     let cert = data("mldsa87.crt.pem");

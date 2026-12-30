@@ -9,9 +9,32 @@
 //! # Design (RFC 9846 sections 4.3.11, 4.3.9, 4.7.1 and 7.1, read through `rfc_read`; `docs/notes/loopback.md`)
 //!
 //! * The ticket is self-encrypted and self-authenticated (4.7.1: "a self-encrypted and self-authenticated value"): a
-//!   12-octet random nonce, then ChaCha20-Poly1305 over a small record holding the PSK itself, the suite, the issue
-//!   time, the lifetime and the `ticket_age_add`, under a [`TicketKey`] the caller supplies. The nonce doubles as the
+//!   16-octet key id, a 32-octet random salt, then ChaCha20-Poly1305 over a small record holding the PSK itself, the
+//!   suite, the issue time, the lifetime, the `ticket_age_add` and the SHA-256 of the client's leaf certificate, under
+//!   a key derived for this ticket from one of the [`TicketKeys`] the caller supplies. The salt doubles as the
 //!   ticket's identity for the optional single-use [`TicketLedger`]. The server keeps no per-ticket state.
+//! * Client authentication (decision D29). The server's mode (not asked, [`ClientAuthMode::Optional`] or
+//!   [`ClientAuthMode::Required`]; a request made only after the handshake counts as not asked) is part of the
+//!   additional data, so a ticket sealed under another mode does not open, and a server that requires a certificate
+//!   takes only a ticket that records one. Either way the outcome is a full handshake. A resumed connection checks no
+//!   certificate again; it reports the recorded SHA-256, and tickets it issues carry it on. The mode is all that is
+//!   bound of the policy: servers that trust different issuers, or serve different names, must not share ticket keys.
+//!
+//! # Ticket keys: sealing and rotation (decision D29)
+//!
+//! * Each ticket is sealed under its own key: HKDF (RFC 5869, with SHA-256) over the ticket key, with the ticket's 32
+//!   random octets as the salt and an `info` of the fixed label `tlskit ticket seal subkey` followed by the key id. A
+//!   derived key seals one record only, so its nonce is a constant (all zero) and no key and nonce pair depends on a
+//!   random 96-bit value being unique (RFC 8439 section 4: the nonces of one key must not repeat).
+//! * The bound: a key and nonce pair repeats only if two tickets of one ticket key draw the same salt, or two salts
+//!   derive the same 256-bit key. With `n` tickets the chance of each is about `n^2 / 2^257`, below `2^-128` for
+//!   `n = 2^64`, so no count of tickets has to be kept, across any number of servers. This rests on the random source:
+//!   one that repeats its output repeats the key and nonce.
+//! * The caller rotates ([`TicketKeys::rotate`]): the current key seals, the current and the previous one open. RFC 9325
+//!   section 3.4 asks that ticket keys be changed regularly (it gives once a week as an example), old keys destroyed and
+//!   ticket validity limited. Rotate no more often than once per ticket lifetime, or outstanding tickets are lost early;
+//!   drop a previous key ([`TicketKeys::retire_previous`]) when its validity ends. For TLS 1.2 the same section says a
+//!   server SHOULD NOT resume sessions older than about two rotation periods (`Resumption12::max_age_secs`).
 //! * Only `psk_dhe_ke` is accepted (the client's `psk_key_exchange_modes` must list it, otherwise the offer is
 //!   ignored and a full handshake is done; a `pre_shared_key` without `psk_key_exchange_modes` aborts, 4.3.9). The
 //!   server selects the first identity that opens, belongs to the negotiated KDF hash, is within its lifetime and
@@ -41,9 +64,13 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use crate::aead::Aead;
+use crate::auth::{ClientAuthConfig, ClientAuthMode};
 use crate::chacha::ChaCha20Poly1305;
 use crate::ct;
 use crate::error::{Alert, Error, Result};
+use crate::hash::Hash;
+use crate::hkdf;
+use crate::hmac::Hmac;
 use crate::resume::{
     KdfHash, MAX_TICKET_LIFETIME_SECS, PskStore, Secret, deobfuscate_age, resumption_psk,
 };
@@ -54,28 +81,84 @@ use crate::tls13_keys::HashAlg;
 use crate::tls13_msg::{frame, ht};
 use crate::wire::Writer;
 
-/// The context string bound into every TLS 1.3 ticket (the AEAD's additional data), so that a TLS 1.2 ticket of
-/// [`crate::tls12_server_resume`] sealed under the same key is not a TLS 1.3 ticket.
-const CONTEXT13: &[u8] = b"tlskit tls13 ticket v1";
+/// The context string bound into every TLS 1.3 ticket (the AEAD's additional data, with the server's [`ClientMode`]
+/// and the key id), so that a TLS 1.2 ticket of [`crate::tls12_server_resume`] sealed under the same key is not a TLS
+/// 1.3 ticket.
+const CONTEXT13: &[u8] = b"tlskit tls13 ticket v2";
 /// The context of a DTLS 1.3 ticket: a ticket of [`crate::dtls13_server`] holds a PSK derived under the `dtls13` label
 /// prefix, so it must not open as a TLS 1.3 ticket under the same key, nor the other way round.
-const CONTEXT_DTLS13: &[u8] = b"tlskit dtls13 ticket v1";
-/// The contexts of the tickets of a CNSA 2.0 preset server (without and with a required client certificate): such a
-/// server opens no ticket any other server sealed, even under the same key.
-const CONTEXT_CNSA2: &[u8] = b"tlskit tls13 cnsa2 ticket v1";
-const CONTEXT_CNSA2_CLIENT_AUTH: &[u8] = b"tlskit tls13 cnsa2 client-auth ticket v1";
+const CONTEXT_DTLS13: &[u8] = b"tlskit dtls13 ticket v2";
+/// The context of the tickets of a CNSA 2.0 preset server: such a server opens no ticket any other server sealed, even
+/// under the same key.
+const CONTEXT_CNSA2: &[u8] = b"tlskit tls13 cnsa2 ticket v2";
 /// The same for a CNSA 2.0 preset DTLS 1.3 server.
-const CONTEXT_DTLS13_CNSA2: &[u8] = b"tlskit dtls13 cnsa2 ticket v1";
-const CONTEXT_DTLS13_CNSA2_CLIENT_AUTH: &[u8] = b"tlskit dtls13 cnsa2 client-auth ticket v1";
+const CONTEXT_DTLS13_CNSA2: &[u8] = b"tlskit dtls13 cnsa2 ticket v2";
 /// The version octet of the sealed record.
-const RECORD_VERSION: u8 = 2;
-/// Length of the AEAD nonce, which leads the ticket.
-pub(crate) const NONCE_LEN: usize = 12;
+const RECORD_VERSION: u8 = 3;
+/// Length of the key id that leads the ticket.
+pub(crate) const KEY_ID_LEN: usize = 16;
+/// Length of the salt that follows the key id: the output length of the HKDF hash (RFC 5869 section 3.1).
+pub(crate) const SALT_LEN: usize = 32;
+/// The nonce of every ticket seal. It may be constant because a derived key seals one record.
+const NONCE: [u8; crate::chacha::NONCE_LEN] = [0; crate::chacha::NONCE_LEN];
+/// Leads the `info` of the sealing key's derivation; the key id follows it.
+const SUBKEY_LABEL: &[u8] = b"tlskit ticket seal subkey";
 /// Length of the AEAD tag.
 const TAG_LEN: usize = 16;
 
-/// The key that seals tickets: 32 random octets from the caller, shared by the connections that should accept each
+/// The SHA-256 of a client's leaf certificate (of its raw public key, when that is what it presented).
+pub(crate) type ClientHash = [u8; 32];
+
+/// The hash a ticket records for the client that proved `chain` (leaf first); `None` for no chain.
+pub(crate) fn client_hash(chain: &[Vec<u8>]) -> Option<ClientHash> {
+    let mut out = [0; 32];
+    out.copy_from_slice(Sha256::digest(chain.first()?).as_ref());
+    Some(out)
+}
+
+/// What a server asks of a client in the handshake: part of every ticket's additional data.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ClientMode {
+    /// No certificate is requested in the handshake.
+    #[default]
+    NotAsked,
+    /// Requested; the client may decline.
+    Optional,
+    /// Requested and required.
+    Required,
+}
+
+impl ClientMode {
+    /// The mode of a server configured with `config`.
+    pub(crate) fn of(config: Option<&ClientAuthConfig>) -> Self {
+        match config {
+            Some(c) if !c.post_handshake_only => match c.mode {
+                ClientAuthMode::Optional => Self::Optional,
+                ClientAuthMode::Required => Self::Required,
+            },
+            _ => Self::NotAsked,
+        }
+    }
+
+    /// Whether a server in this mode may resume a session that records `client`.
+    pub(crate) const fn admits(self, client: Option<&ClientHash>) -> bool {
+        !matches!(self, Self::Required) || client.is_some()
+    }
+
+    /// The octet bound into the additional data.
+    pub(crate) const fn code(self) -> u8 {
+        match self {
+            Self::NotAsked => 0,
+            Self::Optional => 1,
+            Self::Required => 2,
+        }
+    }
+}
+
+/// A key that seals tickets: 32 random octets from the caller, shared by the connections that should accept each
 /// other's tickets. Its `Debug` is redacted and it is wiped on drop.
+///
+/// It seals nothing itself: each ticket is sealed under a key derived from it (see the module documentation).
 pub struct TicketKey([u8; 32]);
 
 impl TicketKey {
@@ -85,37 +168,49 @@ impl TicketKey {
         Self(key)
     }
 
-    /// `nonce || ChaCha20-Poly1305(plaintext)` with `context` as the additional data.
-    pub(crate) fn seal(
-        &self,
-        context: &[u8],
-        nonce: [u8; NONCE_LEN],
-        plaintext: &[u8],
-    ) -> Result<Vec<u8>> {
-        let aead = ChaCha20Poly1305::new(&self.0)?;
-        let mut buf = Vec::with_capacity(NONCE_LEN + plaintext.len() + TAG_LEN);
-        buf.extend_from_slice(&nonce);
-        buf.extend_from_slice(plaintext);
-        buf.extend_from_slice(&[0u8; TAG_LEN]);
-        aead.seal(&nonce, context, &mut buf[NONCE_LEN..])?;
-        Ok(buf)
+    /// The name a ticket of this key leads with: a MAC of a fixed label, which says nothing about the key.
+    fn id(&self) -> [u8; KEY_ID_LEN] {
+        let mac = Hmac::<Sha256>::mac(&self.0, b"tlskit ticket key id");
+        let mut id = [0; KEY_ID_LEN];
+        id.copy_from_slice(&mac.as_bytes()[..KEY_ID_LEN]);
+        id
     }
 
-    /// The plaintext of a ticket made by [`TicketKey::seal`] with the same `context`, or `None` for anything else
-    /// (wrong key, wrong context, altered or truncated: the causes are not told apart).
-    pub(crate) fn open(&self, context: &[u8], ticket: &[u8]) -> Option<Vec<u8>> {
-        if ticket.len() < NONCE_LEN + TAG_LEN {
-            return None;
-        }
-        let aead = ChaCha20Poly1305::new(&self.0).ok()?;
-        let mut buf = ticket[NONCE_LEN..].to_vec();
-        if let Ok(n) = aead.open(&ticket[..NONCE_LEN], context, &mut buf) {
-            buf.truncate(n);
-            Some(buf)
-        } else {
-            ct::zeroize(&mut buf);
-            None
-        }
+    /// The AEAD of the one ticket with this `salt`, under a key derived from this one (RFC 5869 sections 2.2 and 2.3).
+    /// The derived key is wiped here and the AEAD's copy when it is dropped.
+    fn sealing_aead(&self, id: &[u8], salt: &[u8]) -> Result<ChaCha20Poly1305> {
+        let prk = hkdf::extract::<Sha256>(salt, &self.0);
+        let mut key = [0u8; 32];
+        let expanded =
+            hkdf::expand::<Sha256>(prk.as_bytes(), &[SUBKEY_LABEL, id].concat(), &mut key);
+        let aead = ChaCha20Poly1305::new(&key);
+        ct::zeroize(&mut key);
+        expanded?;
+        Ok(aead?)
+    }
+
+    /// `key id || salt || ChaCha20-Poly1305(plaintext)` under the key derived for `salt`, which must be fresh and
+    /// random, with `context` and the key id as the additional data.
+    fn seal(&self, context: &[u8], salt: [u8; SALT_LEN], plaintext: &[u8]) -> Result<Vec<u8>> {
+        let id = self.id();
+        let aead = self.sealing_aead(&id, &salt)?;
+        let mut buf = Vec::with_capacity(KEY_ID_LEN + SALT_LEN + plaintext.len() + TAG_LEN);
+        buf.extend_from_slice(&id);
+        buf.extend_from_slice(&salt);
+        buf.extend_from_slice(plaintext);
+        buf.extend_from_slice(&[0u8; TAG_LEN]);
+        aead.seal(
+            &NONCE,
+            &[context, &id].concat(),
+            &mut buf[KEY_ID_LEN + SALT_LEN..],
+        )?;
+        Ok(buf)
+    }
+}
+
+impl Clone for TicketKey {
+    fn clone(&self) -> Self {
+        Self(self.0)
     }
 }
 
@@ -131,6 +226,86 @@ impl Drop for TicketKey {
     }
 }
 
+/// The ticket keys of a server, rotated by the caller: the current key seals, the current and the previous one open.
+///
+/// A connection's [`Resumption13`] or `Resumption12` holds its own copy: keep one here, [`TicketKeys::rotate`] it on a
+/// schedule and clone it into each new connection. Every copy is wiped on drop.
+#[derive(Clone, Debug)]
+pub struct TicketKeys {
+    current: TicketKey,
+    previous: Option<TicketKey>,
+}
+
+impl TicketKeys {
+    /// `current` alone.
+    #[must_use]
+    pub const fn new(current: TicketKey) -> Self {
+        Self {
+            current,
+            previous: None,
+        }
+    }
+
+    /// `current` to seal with, and `previous` still accepted (say after a restart).
+    #[must_use]
+    pub const fn with_previous(current: TicketKey, previous: TicketKey) -> Self {
+        Self {
+            current,
+            previous: Some(previous),
+        }
+    }
+
+    /// Makes `next` the current key and the current one the previous; the key before that is wiped, and tickets sealed
+    /// under it are a full handshake from now on.
+    pub fn rotate(&mut self, next: TicketKey) {
+        self.previous = Some(core::mem::replace(&mut self.current, next));
+    }
+
+    /// Drops (and wipes) the previous key, at the end of its validity.
+    pub fn retire_previous(&mut self) {
+        self.previous = None;
+    }
+
+    /// A ticket under the current key.
+    pub(crate) fn seal(
+        &self,
+        context: &[u8],
+        salt: [u8; SALT_LEN],
+        plaintext: &[u8],
+    ) -> Result<Vec<u8>> {
+        self.current.seal(context, salt, plaintext)
+    }
+
+    /// The plaintext of a ticket made by [`TicketKeys::seal`] with the same `context` under a key still held, or `None`
+    /// for anything else (unknown key, wrong context, altered or truncated: the causes are not told apart). The key id
+    /// picks the key; a ticket that names neither is not tried.
+    pub(crate) fn open(&self, context: &[u8], ticket: &[u8]) -> Option<Vec<u8>> {
+        if ticket.len() < KEY_ID_LEN + SALT_LEN + TAG_LEN {
+            return None;
+        }
+        let (id, rest) = ticket.split_at(KEY_ID_LEN);
+        let (salt, sealed) = rest.split_at(SALT_LEN);
+        let key = core::iter::once(&self.current)
+            .chain(&self.previous)
+            .find(|k| k.id()[..] == *id)?;
+        let aead = key.sealing_aead(id, salt).ok()?;
+        let mut buf = sealed.to_vec();
+        if let Ok(n) = aead.open(&NONCE, &[context, id].concat(), &mut buf) {
+            buf.truncate(n);
+            Some(buf)
+        } else {
+            ct::zeroize(&mut buf);
+            None
+        }
+    }
+}
+
+impl From<TicketKey> for TicketKeys {
+    fn from(current: TicketKey) -> Self {
+        Self::new(current)
+    }
+}
+
 /// The spent ticket identities of a [`TicketLedger`]: a bounded set the caller's lock protects. Build one with
 /// [`LedgerState::new`], put it behind a lock and implement [`SharedLedger`] over that lock (`tlskit-io` has
 /// `LockedLedger`).
@@ -142,7 +317,7 @@ impl Drop for TicketKey {
 /// victim's spent ticket out and replay the victim's 0-RTT ClientHello (RFC 9846 section 8.1).
 pub struct LedgerState {
     /// The identity and the first instant (the caller's clock, milliseconds) it may be forgotten.
-    spent: VecDeque<([u8; NONCE_LEN], u64)>,
+    spent: VecDeque<([u8; SALT_LEN], u64)>,
     capacity: usize,
 }
 
@@ -168,7 +343,7 @@ impl LedgerState {
         self.spent.is_empty()
     }
 
-    fn is_spent(&self, id: &[u8; NONCE_LEN]) -> bool {
+    fn is_spent(&self, id: &[u8; SALT_LEN]) -> bool {
         self.spent.iter().any(|(s, _)| s == id)
     }
 
@@ -176,7 +351,7 @@ impl LedgerState {
     /// Identities whose time has passed at `now_ms` are dropped first. False for a repeat and, failing closed, when the
     /// ledger is still full. One step under the lock, so of two connections presenting the same ticket at once exactly
     /// one gets `true`.
-    fn spend(&mut self, id: [u8; NONCE_LEN], now_ms: u64, forget_at_ms: u64) -> bool {
+    fn spend(&mut self, id: [u8; SALT_LEN], now_ms: u64, forget_at_ms: u64) -> bool {
         if self.is_spent(&id) {
             return false;
         }
@@ -248,12 +423,12 @@ impl TicketLedger {
     }
 
     /// True when the ticket was spent, or when the lock did not run (fail closed).
-    fn is_spent(&self, id: &[u8; NONCE_LEN]) -> bool {
+    fn is_spent(&self, id: &[u8; SALT_LEN]) -> bool {
         self.run(|s| s.is_spent(id)).unwrap_or(true)
     }
 
     /// Spends the ticket; false when it already was, when the ledger is full, or when the lock did not run (fail closed).
-    fn spend(&self, id: [u8; NONCE_LEN], now_ms: u64, forget_at_ms: u64) -> bool {
+    fn spend(&self, id: [u8; SALT_LEN], now_ms: u64, forget_at_ms: u64) -> bool {
         self.run(|s| s.spend(id, now_ms, forget_at_ms))
             .unwrap_or(false)
     }
@@ -276,8 +451,8 @@ impl fmt::Debug for TicketLedger {
 /// [`Server::with_resumption`](crate::tls13_server::Server::with_resumption). Without it a `pre_shared_key` offer is
 /// ignored and no `NewSessionTicket` is sent.
 pub struct Resumption13 {
-    /// The key tickets are sealed under.
-    pub key: TicketKey,
+    /// The keys tickets are sealed and opened under.
+    pub keys: TicketKeys,
     /// `ticket_lifetime` in seconds (1 to 604800; RFC 9846 section 4.7.1: servers MUST NOT send more than 7 days).
     pub lifetime_secs: u32,
     /// How many `NewSessionTicket` messages follow the client's Finished (0 issues none).
@@ -293,8 +468,10 @@ pub struct Resumption13 {
     /// ticket when the client lists it. Off by default: a ticket resumes with `psk_dhe_ke` only.
     pub allow_psk_ke: bool,
     rng: Box<dyn Random + Send>,
-    /// A CNSA 2.0 preset server, and whether it requires a client certificate: it has ticket contexts of its own.
-    cnsa2: Option<bool>,
+    /// A CNSA 2.0 preset server has ticket contexts of its own.
+    cnsa2: bool,
+    /// What the server using this asks of clients; the engine sets it ([`Resumption13::bind_client_auth`]).
+    client: ClientMode,
 }
 
 /// What a ticket that opened allows (its record, checked).
@@ -307,6 +484,8 @@ pub(crate) struct Opened {
     pub(crate) skew_ms: u64,
     /// 0-RTT parameters the ticket was issued with.
     pub(crate) early: Option<EarlyOffer>,
+    /// The client the session records.
+    pub(crate) client: Option<ClientHash>,
 }
 
 /// What a PSK allows for 0-RTT: the parameters "associated with the PSK" (RFC 9846 section 4.3.10).
@@ -318,11 +497,11 @@ pub(crate) struct EarlyOffer {
 
 impl Resumption13 {
     /// Resumption with one ticket per connection, a lifetime of one hour, an age window of ten seconds and no
-    /// ledger. `rng` supplies the nonces and `ticket_age_add` values.
+    /// ledger. `rng` supplies the ticket salts and `ticket_age_add` values.
     #[must_use]
-    pub fn new(key: TicketKey, rng: Box<dyn Random + Send>) -> Self {
+    pub fn new(keys: impl Into<TicketKeys>, rng: Box<dyn Random + Send>) -> Self {
         Self {
-            key,
+            keys: keys.into(),
             lifetime_secs: 3600,
             tickets: 1,
             age_window_ms: 10_000,
@@ -330,30 +509,35 @@ impl Resumption13 {
             ledger: None,
             allow_psk_ke: false,
             rng,
-            cnsa2: None,
+            cnsa2: false,
+            client: ClientMode::NotAsked,
         }
     }
 
     /// Seals and opens under the context of a CNSA 2.0 preset server.
-    pub(crate) fn bind_cnsa2(&mut self, client_certificate_required: bool) {
-        self.cnsa2 = Some(client_certificate_required);
+    pub(crate) fn bind_cnsa2(&mut self) {
+        self.cnsa2 = true;
     }
 
-    fn context_of(&self, dtls: bool) -> &'static [u8] {
-        match (self.cnsa2, dtls) {
-            (None, false) => CONTEXT13,
-            (None, true) => CONTEXT_DTLS13,
-            (Some(false), false) => CONTEXT_CNSA2,
-            (Some(true), false) => CONTEXT_CNSA2_CLIENT_AUTH,
-            (Some(false), true) => CONTEXT_DTLS13_CNSA2,
-            (Some(true), true) => CONTEXT_DTLS13_CNSA2_CLIENT_AUTH,
-        }
+    /// Seals and opens for a server that asks `client` of its clients.
+    pub(crate) fn bind_client_auth(&mut self, client: ClientMode) {
+        self.client = client;
+    }
+
+    fn context_of(&self, dtls: bool) -> Vec<u8> {
+        let protocol = match (self.cnsa2, dtls) {
+            (false, false) => CONTEXT13,
+            (false, true) => CONTEXT_DTLS13,
+            (true, false) => CONTEXT_CNSA2,
+            (true, true) => CONTEXT_DTLS13_CNSA2,
+        };
+        [protocol, &[self.client.code()]].concat()
     }
 
     /// Whether `identity` is a ticket this server sealed, whatever its age or hash: a resumption PSK, which is never
     /// listed beside `tls_cert_with_extern_psk` (RFC 9973 section 5.1).
     pub(crate) fn is_own_ticket(&self, dtls: bool, identity: &[u8]) -> bool {
-        match self.key.open(self.context_of(dtls), identity) {
+        match self.keys.open(&self.context_of(dtls), identity) {
             Some(mut plain) => {
                 ct::zeroize(&mut plain);
                 true
@@ -387,12 +571,16 @@ impl Resumption13 {
         hash: KdfHash,
     ) -> Option<Opened> {
         let context = self.context_of(dtls);
-        let mut plain = self.key.open(context, identity)?;
+        let mut plain = self.keys.open(&context, identity)?;
         let rec = Record::decode(&plain);
         ct::zeroize(&mut plain);
         let mut rec = rec?;
         // Any ticket resumes only with a suite of the same KDF hash (4.7.1).
         if CipherSuite(rec.suite).hash().map(kdf_of) != Some(hash) || rec.psk.len() != hash.len() {
+            return None;
+        }
+        // A server that requires a certificate takes only a session that records one.
+        if !self.client.admits(rec.client.as_ref()) {
             return None;
         }
         let age_ms = self.now_ms.checked_sub(rec.issued_ms)?;
@@ -418,6 +606,7 @@ impl Resumption13 {
             age_ms,
             skew_ms: reported.abs_diff(age_ms),
             early,
+            client: rec.client,
         })
     }
 
@@ -452,12 +641,22 @@ impl Resumption13 {
         suite: CipherSuite,
         alpn: Option<&[u8]>,
         early_max: Option<u32>,
+        client: Option<ClientHash>,
     ) -> Result<Vec<Vec<u8>>> {
-        self.issue_in(false, resumption_secret, alg, suite, alpn, early_max)
+        self.issue_in(
+            false,
+            resumption_secret,
+            alg,
+            suite,
+            alpn,
+            early_max,
+            client,
+        )
     }
 
     /// [`Resumption13::issue`] for TLS 1.3 (`dtls` false) or DTLS 1.3 (`dtls` true: the PSK is derived under the
     /// `dtls13` prefix, RFC 9147 section 5.9, and the ticket is sealed under its own context).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn issue_in(
         &mut self,
         dtls: bool,
@@ -466,6 +665,7 @@ impl Resumption13 {
         suite: CipherSuite,
         alpn: Option<&[u8]>,
         early_max: Option<u32>,
+        client: Option<ClientHash>,
     ) -> Result<Vec<Vec<u8>>> {
         let context = self.context_of(dtls);
         let mut out = Vec::new();
@@ -483,8 +683,8 @@ impl Resumption13 {
             let mut age_add = [0u8; 4];
             fill(&mut *self.rng, &mut age_add)?;
             let age_add = u32::from_be_bytes(age_add);
-            let mut seal_nonce = [0u8; NONCE_LEN];
-            fill(&mut *self.rng, &mut seal_nonce)?;
+            let mut salt = [0u8; SALT_LEN];
+            fill(&mut *self.rng, &mut salt)?;
             let rec = Record {
                 suite: suite.0,
                 issued_ms: self.now_ms,
@@ -493,9 +693,10 @@ impl Resumption13 {
                 psk: psk.as_bytes().to_vec(),
                 early_max: early_max.unwrap_or(0),
                 alpn: alpn.map(<[u8]>::to_vec),
+                client,
             };
             let mut plain = rec.encode()?;
-            let ticket = self.key.seal(context, seal_nonce, &plain);
+            let ticket = self.keys.seal(&context, salt, &plain);
             ct::zeroize(&mut plain);
             let ticket = ticket?;
             let mut w = Writer::new();
@@ -544,9 +745,12 @@ const fn kdf_of(alg: HashAlg) -> KdfHash {
     }
 }
 
-/// The identity a ledger remembers: the nonce that leads the ticket.
-fn ticket_id(identity: &[u8]) -> Option<[u8; NONCE_LEN]> {
-    identity.get(..NONCE_LEN)?.try_into().ok()
+/// The identity a ledger remembers: the ticket's salt.
+fn ticket_id(identity: &[u8]) -> Option<[u8; SALT_LEN]> {
+    identity
+        .get(KEY_ID_LEN..KEY_ID_LEN + SALT_LEN)?
+        .try_into()
+        .ok()
 }
 
 /// A PSK the server selected.
@@ -571,6 +775,8 @@ pub(crate) struct Accepted {
     /// A ticket's own age in milliseconds by the server's clock, and how far the client's reported age is from it
     /// (an external PSK has none).
     pub(crate) age: Option<(u64, u64)>,
+    /// The client a ticket records (an external PSK records none).
+    pub(crate) client: Option<ClientHash>,
 }
 
 /// What a ticket holds (the plaintext that is sealed).
@@ -584,6 +790,8 @@ struct Record {
     early_max: u32,
     /// The ALPN protocol of the connection that issued the ticket.
     alpn: Option<Vec<u8>>,
+    /// The client that authenticated in the session.
+    client: Option<ClientHash>,
 }
 
 impl Record {
@@ -606,6 +814,12 @@ impl Record {
             }
             Ok(())
         })?;
+        w.vec8(|w| {
+            if let Some(c) = &self.client {
+                w.bytes(c);
+            }
+            Ok(())
+        })?;
         Ok(w.into_vec())
     }
 
@@ -622,6 +836,10 @@ impl Record {
         let psk = r.vec8().ok()?.rest().to_vec();
         let early_max = r.u32().ok()?;
         let alpn = r.vec8().ok()?.rest().to_vec();
+        let client = match r.vec8().ok()?.rest() {
+            [] => None,
+            hash => Some(hash.try_into().ok()?),
+        };
         r.finish().ok()?;
         Some(Self {
             suite,
@@ -631,6 +849,7 @@ impl Record {
             psk,
             early_max,
             alpn: (!alpn.is_empty()).then_some(alpn),
+            client,
         })
     }
 }
@@ -923,54 +1142,181 @@ mod tests {
 
     #[test]
     fn a_ticket_opens_only_under_its_key_and_context() {
-        let key = TicketKey::new([7; 32]);
-        let nonce = [9u8; NONCE_LEN];
-        let ticket = key.seal(CONTEXT13, nonce, b"state").unwrap();
-        assert_eq!(&ticket[..NONCE_LEN], &nonce, "the nonce leads the ticket");
-        assert_eq!(ticket.len(), NONCE_LEN + 5 + TAG_LEN);
-        assert_eq!(key.open(CONTEXT13, &ticket).as_deref(), Some(&b"state"[..]));
+        let keys = TicketKeys::new(TicketKey::new([7; 32]));
+        let salt = [9u8; SALT_LEN];
+        let ticket = keys.seal(CONTEXT13, salt, b"state").unwrap();
+        let id = TicketKey::new([7; 32]).id();
+        assert_eq!(&ticket[..KEY_ID_LEN], &id, "the key id leads the ticket");
+        assert_eq!(&ticket[KEY_ID_LEN..KEY_ID_LEN + SALT_LEN], &salt);
+        assert_eq!(ticket.len(), KEY_ID_LEN + SALT_LEN + 5 + TAG_LEN);
+        assert_eq!(
+            keys.open(CONTEXT13, &ticket).as_deref(),
+            Some(&b"state"[..])
+        );
+        // The additional data is the context and the key id, under the derived key.
+        let cipher = derived(&[7; 32], &salt, &id);
+        let sealed = &ticket[KEY_ID_LEN + SALT_LEN..];
+        let open = |aad: &[u8]| cipher.open(&NONCE, aad, &mut sealed.to_vec()).is_ok();
+        assert!(!open(CONTEXT13), "no key id");
+        let aad = [CONTEXT13, &id].concat();
+        assert!(open(&aad));
+        let mut other_id = aad.clone();
+        *other_id.last_mut().unwrap() ^= 1;
+        assert!(!open(&other_id), "another key id");
         // Another key, another context, a flipped bit anywhere and every truncation are the same refusal.
-        assert!(TicketKey::new([8; 32]).open(CONTEXT13, &ticket).is_none());
-        assert!(key.open(b"tlskit tls12 ticket v1", &ticket).is_none());
-        assert!(key.open(b"", &ticket).is_none());
+        let other = TicketKeys::new(TicketKey::new([8; 32]));
+        assert!(other.open(CONTEXT13, &ticket).is_none());
+        assert!(keys.open(b"tlskit tls12 ticket v2", &ticket).is_none());
+        assert!(keys.open(b"", &ticket).is_none());
         for i in 0..ticket.len() {
             let mut t = ticket.clone();
             t[i] ^= 1;
-            assert!(key.open(CONTEXT13, &t).is_none(), "bit flip at {i}");
+            assert!(keys.open(CONTEXT13, &t).is_none(), "bit flip at {i}");
         }
         for n in 0..ticket.len() {
-            assert!(key.open(CONTEXT13, &ticket[..n]).is_none(), "cut at {n}");
+            assert!(keys.open(CONTEXT13, &ticket[..n]).is_none(), "cut at {n}");
         }
+    }
+
+    /// The sealing AEAD of RFC 5869's extract and expand, written out apart from the code under test.
+    fn derived(key: &[u8; 32], salt: &[u8], id: &[u8]) -> ChaCha20Poly1305 {
+        let prk = Hmac::<Sha256>::mac(salt, key);
+        let mut info = b"tlskit ticket seal subkey".to_vec();
+        info.extend_from_slice(id);
+        info.push(1);
+        ChaCha20Poly1305::new(Hmac::<Sha256>::mac(prk.as_bytes(), &info).as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn every_seal_has_its_own_key_derived_from_the_salt_and_key_id() {
+        let keys = TicketKeys::new(TicketKey::new([7; 32]));
+        let id = TicketKey::new([7; 32]).id();
+        let salts = [[1; SALT_LEN], [2; SALT_LEN]];
+        let tickets = salts.map(|salt| keys.seal(CONTEXT13, salt, b"state").unwrap());
+        let aad = [CONTEXT13, &id].concat();
+        let body = |n: usize| tickets[n][KEY_ID_LEN + SALT_LEN..].to_vec();
+        assert_ne!(body(0), body(1), "one plaintext, two keys");
+        for (k, salt) in salts.iter().enumerate() {
+            for n in 0..2 {
+                let opened = derived(&[7; 32], salt, &id)
+                    .open(&NONCE, &aad, &mut body(n))
+                    .is_ok();
+                assert_eq!(opened, k == n, "key of salt {k}, ticket {n}");
+            }
+        }
+        // The ticket key itself seals nothing, and another key id derives another key.
+        let direct = ChaCha20Poly1305::new(&[7; 32]).unwrap();
+        assert!(direct.open(&NONCE, &aad, &mut body(0)).is_err());
+        let mut other = id;
+        other[0] ^= 1;
+        let wrong = derived(&[7; 32], &salts[0], &other);
+        assert!(wrong.open(&NONCE, &aad, &mut body(0)).is_err());
+        // A changed salt does not open.
+        let mut changed = tickets[0].clone();
+        changed[KEY_ID_LEN..KEY_ID_LEN + SALT_LEN].copy_from_slice(&salts[1]);
+        assert!(keys.open(CONTEXT13, &changed).is_none());
+    }
+
+    /// The tickets a server issues, of one connection or of two, each draw their own salt.
+    #[test]
+    fn each_issued_ticket_draws_a_fresh_salt() {
+        let mut r = Resumption13::new(TicketKey::new([5; 32]), Box::new(Counter(0)));
+        let a = issued(&mut r, false, None).0;
+        let b = issued(&mut r, false, None).0;
+        assert_ne!(ticket_id(&a).unwrap(), ticket_id(&b).unwrap());
+    }
+
+    #[test]
+    fn rotation_keeps_one_previous_key() {
+        let mut keys = TicketKeys::new(TicketKey::new([1; 32]));
+        let first = keys.seal(CONTEXT13, [1; SALT_LEN], b"a").unwrap();
+        keys.rotate(TicketKey::new([2; 32]));
+        let second = keys.seal(CONTEXT13, [2; SALT_LEN], b"b").unwrap();
+        assert_eq!(&second[..KEY_ID_LEN], &TicketKey::new([2; 32]).id());
+        assert!(keys.open(CONTEXT13, &first).is_some(), "the previous key");
+        assert!(keys.open(CONTEXT13, &second).is_some());
+        keys.rotate(TicketKey::new([3; 32]));
+        assert!(keys.open(CONTEXT13, &first).is_none(), "two rotations back");
+        assert!(keys.open(CONTEXT13, &second).is_some());
+        keys.retire_previous();
+        assert!(keys.open(CONTEXT13, &second).is_none(), "retired");
+        let both = TicketKeys::with_previous(TicketKey::new([4; 32]), TicketKey::new([2; 32]));
+        assert!(both.open(CONTEXT13, &second).is_some());
+    }
+
+    /// The ticket `r` issues for a session with `client`, and its age add.
+    fn issued(r: &mut Resumption13, dtls: bool, client: Option<ClientHash>) -> (Vec<u8>, u32) {
+        let suite = CipherSuite::AES_128_GCM_SHA256;
+        let msg = r
+            .issue_in(dtls, &[3; 32], HashAlg::Sha256, suite, None, None, client)
+            .unwrap()
+            .remove(0);
+        // header(4) lifetime(4) age_add(4) nonce<1> ticket<2>
+        let age_add = u32::from_be_bytes([msg[8], msg[9], msg[10], msg[11]]);
+        let at = 13 + usize::from(msg[12]);
+        let n = usize::from(u16::from_be_bytes([msg[at], msg[at + 1]]));
+        (msg[at + 2..at + 2 + n].to_vec(), age_add)
+    }
+
+    #[test]
+    fn a_ticket_opens_only_for_the_mode_that_sealed_it_and_a_required_server_wants_a_client() {
+        use ClientMode::{NotAsked, Optional, Required};
+        let mut r = Resumption13::new(TicketKey::new([5; 32]), Box::new(Counter(0)));
+        for sealed in [NotAsked, Optional, Required] {
+            r.bind_client_auth(sealed);
+            let (ticket, age_add) = issued(&mut r, false, Some([6; 32]));
+            for opening in [NotAsked, Optional, Required] {
+                r.bind_client_auth(opening);
+                let got = r.open(&ticket, age_add, KdfHash::Sha256);
+                assert_eq!(got.is_some(), opening == sealed, "{sealed:?} {opening:?}");
+                assert_eq!(r.is_own_ticket(false, &ticket), opening == sealed);
+                if let Some(o) = got {
+                    assert_eq!(o.client, Some([6; 32]));
+                }
+            }
+        }
+        // The same mode, no client recorded (say an external PSK handshake issued it).
+        r.bind_client_auth(Required);
+        let (ticket, age_add) = issued(&mut r, false, None);
+        assert!(r.open(&ticket, age_add, KdfHash::Sha256).is_none());
+    }
+
+    #[test]
+    fn two_tickets_of_one_key_are_two_ledger_entries() {
+        let mut r = Resumption13::new(TicketKey::new([5; 32]), Box::new(Counter(0)));
+        r.ledger = Some(ledger(4));
+        let (first, _) = issued(&mut r, false, None);
+        let (second, _) = issued(&mut r, false, None);
+        assert!(r.spend(&first));
+        assert!(r.spend(&second), "another salt, another ticket");
+        assert!(!r.spend(&first));
     }
 
     #[test]
     fn the_ledger_remembers_until_its_time_and_refuses_when_full() {
         let l = ledger(2);
         assert!(l.is_empty());
-        assert!(l.spend([1; NONCE_LEN], 0, 100));
-        assert!(l.spend([2; NONCE_LEN], 0, 200));
-        assert!(
-            !l.spend([2; NONCE_LEN], 0, 200),
-            "a second spend is refused"
-        );
-        assert!(l.is_spent(&[1; NONCE_LEN]) && l.is_spent(&[2; NONCE_LEN]));
+        assert!(l.spend([1; SALT_LEN], 0, 100));
+        assert!(l.spend([2; SALT_LEN], 0, 200));
+        assert!(!l.spend([2; SALT_LEN], 0, 200), "a second spend is refused");
+        assert!(l.is_spent(&[1; SALT_LEN]) && l.is_spent(&[2; SALT_LEN]));
         // Full: nothing is forgotten before its time, the new ticket is refused.
-        assert!(!l.spend([3; NONCE_LEN], 99, 300));
+        assert!(!l.spend([3; SALT_LEN], 99, 300));
         assert_eq!(l.len(), 2);
-        assert!(l.is_spent(&[1; NONCE_LEN]));
+        assert!(l.is_spent(&[1; SALT_LEN]));
         // At the moment the oldest may be forgotten, it is, and only it.
-        assert!(l.spend([3; NONCE_LEN], 100, 300));
+        assert!(l.spend([3; SALT_LEN], 100, 300));
         assert_eq!(l.len(), 2);
         assert!(
-            !l.is_spent(&[1; NONCE_LEN]),
+            !l.is_spent(&[1; SALT_LEN]),
             "the oldest is forgotten at its time"
         );
-        assert!(l.is_spent(&[2; NONCE_LEN]) && l.is_spent(&[3; NONCE_LEN]));
+        assert!(l.is_spent(&[2; SALT_LEN]) && l.is_spent(&[3; SALT_LEN]));
         // A handle shares the state.
         let h = l.clone();
-        assert!(!h.spend([4; NONCE_LEN], 150, 400), "full again");
-        assert!(h.spend([4; NONCE_LEN], 200, 400));
-        assert!(l.is_spent(&[4; NONCE_LEN]));
+        assert!(!h.spend([4; SALT_LEN], 150, 400), "full again");
+        assert!(h.spend([4; SALT_LEN], 200, 400));
+        assert!(l.is_spent(&[4; SALT_LEN]));
     }
 
     struct Counter(u8);
@@ -994,7 +1340,7 @@ mod tests {
         for dtls in [false, true] {
             let mut r = Resumption13::new(TicketKey::new([5; 32]), Box::new(Counter(0)));
             let msg = r
-                .issue_in(dtls, &secret, HashAlg::Sha256, suite, None, None)
+                .issue_in(dtls, &secret, HashAlg::Sha256, suite, None, None, None)
                 .unwrap()
                 .remove(0);
             // header(4) lifetime(4) age_add(4) nonce<1> ticket<2>

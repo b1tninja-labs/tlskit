@@ -330,7 +330,7 @@ handshake detail (as received; nothing in this block is a trust decision)
 | `HelloRetryRequest` | TLS 1.3 only: whether the server answered the first ClientHello with one, the group it asked a key share for and the length of its cookie. |
 | `key share group` | the group of the key exchange, with its code point (after a retry, the group asked for). |
 | `server supported_groups` | the list a TLS 1.3 server may send in `EncryptedExtensions` when it prefers another group than the one used; `not sent` otherwise. |
-| `record size limit` | always `none negotiated`: the tool offers neither `record_size_limit` nor `max_fragment_length`, so no server can answer one (the library does not implement RFC 8449; `ROADMAP.md` has the open row). |
+| `record size limit` | always `none negotiated`: the tool offers neither `record_size_limit` nor `max_fragment_length`, so no server can answer one (the library has `record_size_limit`; the tool has no option for it). |
 | `OCSP staple` | the stapled response as octets: its length, its SHA-256 and its first 32 octets. **It is not decoded and not verified**: no first-party OCSP decoder exists yet, so there is no responder, no time and no certificate status to show, and the block says `NOT decoded`, `signature NOT verified` and `binding to the certificate NOT verified` in those words. `--show ocsp-staple` prints the whole response as hex for a tool that does decode it. `not asked for` and `asked for (status_request); none stapled` are the other two states. |
 | `SCTs (TLS extension)`, `SCTs (in certificate)` | signed certificate timestamps (RFC 6962) from the `signed_certificate_timestamp` extension (the `ServerHello` in TLS 1.2 and below, the leaf's `CertificateEntry` in TLS 1.3) and from the certificate extension 1.3.6.1.4.1.11129.2.4.2, kept apart. Each version 1 SCT is shown with its log id (the SHA-256 of the log's key), its timestamp and the hash and signature algorithm of its signature. **None is verified**: the tool has no list of logs and checks no SCT signature, and each line that counts them says `signatures NOT verified`. An SCT of another version is counted and not decoded; a list that does not decode is reported as octets that do not decode. At most 32 per list are shown. SCTs inside an OCSP response are not looked for (the response is not decoded). |
 | `client certificate request` | whether the server asked this client to authenticate, with the signature schemes (and, TLS 1.3, the schemes it accepts in certificates), the TLS 1.2 certificate types, the names of the acceptable CAs as RFC 4514 text (a name that does not parse is shown as hex) and the extensions of the TLS 1.3 request. A TLS 1.0 or 1.1 request is not reported. |
@@ -694,6 +694,7 @@ would be the way to add decryption; it is **not built**: the decryption extra `p
 without a crate cycle, but that is a new dependency edge awaiting the owner's decision (`docs/notes/packaging.md`).
 Decrypt a key first with a tool of your choice (for example `openssl pkcs8 -in enc.pem -out plain.pem`) and keep the result
 mode 0600. `--keylog PATH` and `--session-file PATH` write secrets to the file you name (0600 where the platform has modes).
+A key log lets whoever holds it read the connection: `--keylog` is for test traffic only (RFC 9850 section 1.1).
 
 ## CNSA 2.0 and ML-DSA
 
@@ -722,6 +723,9 @@ tlskit dtls connect lab:4444 --pin sha256:<hex> --send ping
 tlskit dtls connect lab:4444 --dtls-version 1.3 --pin sha256:<hex> --show version,suite,pin
 tlskit dtls connect lab:4444 --insecure --save-chain peer.pem
 ```
+
+`--keylog PATH` appends the secrets in the `SSLKEYLOGFILE` format (RFC 9850), for test traffic only: `CLIENT_RANDOM` in
+DTLS 1.2, the handshake, `_0` application and exporter labels in DTLS 1.3. The file is as for `connect --keylog`.
 
 `--dtls-version 1.2|1.3` offers that one version (default 1.2). It does not fall back: a server that speaks only the other
 version fails the handshake. `--suites`, `--groups` and `--sigalgs` are those of the version offered (`--groups` with
@@ -864,7 +868,7 @@ suites and groups. Externally provisioned PSKs are library-only.
   (RFC 7633). `tlskit roots --system-roots` does not exist for Windows and macOS (D25).
 * **A stapled OCSP response is not decoded in the report**: it is shown as octets and marked as such. Only chain
   validation (`--ca-file`, `--roots`) concludes anything from it. **Signed certificate timestamps are decoded and not verified** (no list of logs). **No record
-  size limit** is offered (`record_size_limit` is not implemented). The certificate request of a TLS 1.0 or 1.1 server is not
+  size limit** is offered (the tool has no option for the library's `record_size_limit`). The certificate request of a TLS 1.0 or 1.1 server is not
   reported. `ROADMAP.md` has an open row for each.
 * Encrypted private keys are refused (above); no password input path exists.
 * `listen` serves one connection at a time and is a test peer; `dtls listen` serves one association; `listen --groups` serves `secp521r1` (TLS 1.3 and 1.2) and the ffdhe groups (TLS 1.3 only, RFC 10015),

@@ -842,8 +842,8 @@ what was read and what was not; the facts the code rests on:
   length form), 10.1 (DER: the definite form in the fewest octets) and 10.2 (no constructed string encodings), and Rec. ITU-T
   X.680 (02/2021) clause 23.2 (OCTET STRING is universal 4): the one header `tlskit_pki::facts::octet_string_contents` reads.
 
-**Not read, and so not built:** RFC 6960 (an OCSP response is shown as octets and marked not decoded) and RFC 8449
-(`record_size_limit` is not offered). **Unverified:** no third-party peer was involved; the SCT lists and the stapled response
+**Not read, and so not built:** RFC 6960 (an OCSP response is shown as octets and marked not decoded).
+`record_size_limit` (RFC 8449) is built in the library since; the tool does not offer it. **Unverified:** no third-party peer was involved; the SCT lists and the stapled response
 of the tests are octets built in the tests from the structure definitions above.
 
 ## `tlskit diff` and the reader of a saved observation (branch `cli-diff`, 2026-12-25; `docs/notes/cli-diff.md`)
@@ -1198,6 +1198,12 @@ paragraph 6 (a client's entry extensions correspond to those of the `Certificate
 and section 4.5.1.1 paragraph 3 (an empty `status_request` in a `CertificateRequest`). RFC 6962, RFC 9162 and RFC 9345
 were not read for this change: no SCT or delegated credential is parsed.
 
+## Key log (`keylog`, D40, 2026-12-29)
+
+Read through `primarysource` `rfc_info` and `rfc_read`: RFC 9850 sections 1, 1.1, 2, 2.1 and 2.2 (the `SSLKEYLOGFILE`
+format and its labels; Informational, 2026-07). Sections 2.3, 3 and 4 were not read. It replaces the citation of
+`draft-ietf-tls-keylogfile-02` for the command line's file. Wireshark's documentation was not read.
+
 ## Chain validation (`tlskit_pki::chain`, branch `d31-chain-authenticator`, 2026-12-29)
 
 Read through `primarysource` `rfc_read` and `rfc_search`: RFC 9525 sections 6.1.1 (paragraphs 1, 5 and 8: reference
@@ -1210,3 +1216,65 @@ paragraphs 7 to 9, 13 and 14 (extended key usage; an application MAY require mor
 section 3.1 (the RSASSA-PSS parameters). Path validation, path building, anchor constraints and OCSP processing (RFC
 5280 section 6.1, RFC 4158, RFC 5937, RFC 6960) are `certpath`'s and are cited in its repository; they were not read
 again here. RFC 7633 was not read and nothing of it is implemented.
+
+## System trust anchors (`tlskit-trust`, `ROADMAP.md` D37, 2026-12-29)
+
+Microsoft pages through `primarysource` (`msdocs`; the hash is the document's):
+
+| Ref | Used for | State |
+|---|---|---|
+| `msdocs:nf-wincrypt-certopenstore` (sha256:676c7b10a78f5635) | the system store provider, read-only and open-existing flags, the location flags, `CERT_STORE_ENUM_ARCHIVED_FLAG` | parameters read |
+| `msdocs:nf-wincrypt-certenumcertificatesinstore` (sha256:bc2c9efa07456090) | enumeration, its end and its errors | read |
+| `msdocs:nf-wincrypt-certgetenhancedkeyusage` (sha256:e51784b6ee2296e4) | extension and property together; no uses against all uses | read |
+| `msdocs:nf-wincrypt-certgetcertificatecontextproperty` (sha256:b63264c80710848c) | the property call | parameters partly read; the properties 84, 104, 122, 126, 127, 128 are not described in what was read |
+| `msdocs:nf-wincrypt-certgetcertificatechain` (sha256:aede4288ea3e8549) | the engines, the flags against network retrieval and root auto update | read |
+| `msdocs:ns-wincrypt-cert_trust_status` (sha256:72639c1cbf5ac995) | the error bits | read |
+| `msdocs:ns-wincrypt-cert_chain_para` (sha256:57ed1f7c3ba20adc) | the structure | read |
+| `msdocs:certificate-trust` (sha256:6da2b5b1fe84dc69) | trusted and untrusted certificate trust lists | read |
+| `msdocs:trusted-root-release-2020-02` (sha256:24e9eb4acecb4997), `msdocs:trusted-root-release-2025-08` (sha256:a1e1a51ebe7eddd0) | "NotBefore" (certificates issued after a date) and "Disable", by use | first part read |
+
+Read in `wincrypt.h` of the installed Windows SDK 10.0.26100.0, not through `primarysource` (its `sdkheaders` collection
+was not available): the numeric constants, `CERT_CONTEXT`, `CTL_USAGE`, `CERT_USAGE_MATCH`, `CERT_CHAIN_PARA`, the head
+of `CERT_CHAIN_CONTEXT`, `HCCE_LOCAL_MACHINE`. **Unverified:** that the values of properties 122 and 127 are a DER
+`SEQUENCE OF OBJECT IDENTIFIER` (the decision fails closed when they do not read as one).
+
+Apple, through `truststore` (Security-61901.120.67, commit 97c3a4296c1e): `SecTrust§SecTrustCopyAnchorCertificates`,
+`SecTrustSettings§SecTrustSettingsDomain` and `§SecTrustSettingsCopyTrustSettings`, `SecCertificate§SecCertificateCopyData`.
+**Unverified:** the value of `errSecItemNotFound` (-25300), the Core Foundation functions and `CFIndex`, and the meaning
+of an empty trust settings array as trust for everything.
+
+## `record_size_limit` in all engines (branch `d35-record-size-limit`, 2026-12-29)
+
+Read through `primarysource` `rfc_read`: RFC 8449 (PROPOSED STANDARD, current, updates RFC 6066; errata none as of the
+tool's 2026-10-29 snapshot) section 4 (the `uint16`; 64 at least; the protocol maxima 2^14 and 2^14 + 1; TLS 1.3 counts
+the whole `TLSInnerPlaintext`; `record_overflow`, or for DTLS alert or discard; renegotiated on resumption; independent of
+the path MTU), section 4.1 (CBC padding) and section 5 (`max_fragment_length`). The matrix is
+`docs/compliance/rfc8449.tsv`. `record_size_limit` is extension type 28 (read earlier, IANA). **Unverified:** no
+third-party peer was involved.
+## Ticket protection (decision D29, 2026-12-29)
+
+Through `rfc_read` and `nist_read`:
+
+- RFC 9846 §4.7.1 (PROPOSED STANDARD, current): ¶2 (a ticket may encapsulate added client authentication state), ¶9 (the
+  ticket is opaque, a self-encrypted and self-authenticated value among the choices; lifetime at most seven days), ¶15
+  (RECOMMENDED: limit the total lifetime of the keying material; this crate leaves that to the caller, as before).
+- RFC 5077 §4 (OBSOLETE by status; a recommended construction only; one erratum reported on the section, not decided):
+  ¶4 and ¶5 (the ticket leads with a key name by which a server knows its own), ¶8 to ¶10 (the state holds the client's
+  authentication type and identity). This crate keeps a hash of the leaf, not the certificate list.
+- RFC 9325 §3.4 (BCP, current) ¶3 (tickets MUST be authenticated and encrypted) and ¶4 (keys MUST be changed regularly,
+  old keys destroyed, ticket validity limited; a TLS 1.2 server SHOULD NOT resume sessions older than about two rotation
+  periods). Rotation and its period are the caller's.
+- RFC 8439 §2.6 ¶6 (informational, current): the nonce MUST be unique per invocation with the same key, "so it MUST NOT
+  be randomly generated". §4 ¶4 and ¶5: the uniqueness of the nonce is what the security rests on, and what a repeat
+  loses. Met here without a counter: each ticket has its own key, so the one nonce under it (all zero) is unique.
+- RFC 5869 (HKDF, informational, current) §2.2 (extract, `PRK = HMAC-Hash(salt, IKM)`), §2.3 (expand), §3.1 (a salt
+  adds to the strength; ideally a random string of HashLen octets, which need not be secret), §3.2 (`info` binds the
+  derived key to application- and context-specific values and is independent of the input keying material). The sealing
+  key of a ticket is `HKDF-SHA-256(salt = the ticket's 32 random octets, IKM = the ticket key, info = "tlskit ticket
+  seal subkey" || key id, L = 32)`. The construction and the label are this crate's own.
+- The bound is arithmetic, not a specification's: a key and nonce pair repeats only if two salts under one ticket key
+  are equal, or derive equal 256-bit keys; for `n` tickets each is about `n^2 / 2^257` (below `2^-128` at `n = 2^64`).
+  It assumes the random source does not repeat.
+
+No specification read says what a server must do with a ticket made under another client-authentication setting. That
+such a ticket is a full handshake, and that the mode is compared for equality, are this crate's rules.

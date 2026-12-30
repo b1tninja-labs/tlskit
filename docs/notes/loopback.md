@@ -19,9 +19,10 @@ test peers (decision D3).
 
 ## Decisions
 
-- TLS 1.3 tickets are stateless: ChaCha20-Poly1305 under a caller `TicketKey`, record `(version, suite, issue time, lifetime,
-  ticket_age_add, PSK)`, 12-octet random nonce in front, AAD `tlskit tls13 ticket v1`. The PSK is inside, so no store is needed.
-  Single use is optional through a shared `TicketLedger` (nonce of the ticket), because a connection engine cannot own cross
+- TLS 1.3 tickets are stateless: ChaCha20-Poly1305 under the caller's `TicketKeys`, record `(version, suite, issue time,
+  lifetime, ticket_age_add, PSK, early data limit, ALPN, client leaf SHA-256)`, a 16-octet key id and a 32-octet random
+  salt in front, a key per ticket (HKDF of the ticket key, the salt and the key id) with a zero nonce, AAD `tlskit tls13 ticket v2` with the server's client-authentication mode and the key id (D29). The PSK
+  is inside, so no store is needed. Single use is optional through a shared `TicketLedger` (salt of the ticket), because a connection engine cannot own cross
   connection state.
 - Only `psk_dhe_ke`. Offer ignored when the modes lack it; `pre_shared_key` not last: `illegal_parameter`; without
   `psk_key_exchange_modes`: `missing_extension` (4.3.9 says "abort", no alert named: choice). First openable, hash-compatible,

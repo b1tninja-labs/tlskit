@@ -25,8 +25,8 @@ use crate::error::{Alert, Error, Result};
 use crate::gcm::{Aes128Gcm, Aes256Gcm};
 use crate::hkdf::expand_label;
 use crate::record::{
-    ContentType, Endpoint, MAX_PLAINTEXT_LEN, Received, RecordVersionPolicy, TLS_HEADER_LEN,
-    TLS12_VERSION, TLS13_MAX_CIPHERTEXT_LEN, parse_tls_header, put_tls_header,
+    ContentType, Endpoint, MAX_PLAINTEXT_LEN, RECORD_SIZE_LIMIT_MIN, Received, RecordVersionPolicy,
+    TLS_HEADER_LEN, TLS12_VERSION, TLS13_MAX_CIPHERTEXT_LEN, parse_tls_header, put_tls_header,
     tls13_version_accepted,
 };
 use crate::sha2::{Sha256, Sha384};
@@ -242,6 +242,8 @@ impl Keys {
 pub struct Tls13Sender {
     keys: Option<Keys>,
     max_fragment: usize,
+    /// The longest `TLSInnerPlaintext` of a protected record (RFC 8449 section 4).
+    inner_limit: usize,
     plaintext_version: u16,
 }
 
@@ -267,6 +269,7 @@ impl Tls13Sender {
         Self {
             keys: None,
             max_fragment: MAX_PLAINTEXT_LEN,
+            inner_limit: MAX_PLAINTEXT_LEN + 1,
             plaintext_version: TLS12_VERSION,
         }
     }
@@ -283,6 +286,28 @@ impl Tls13Sender {
         }
         self.max_fragment = n;
         Ok(())
+    }
+
+    /// Holds every protected record to the peer's `record_size_limit` (RFC 8449 section 4): no `TLSInnerPlaintext`
+    /// (content, content type and padding) longer than `limit` octets. Plaintext records are not subject to it.
+    ///
+    /// # Errors
+    ///
+    /// `Error::Invalid` for a limit below 64.
+    pub fn set_record_size_limit(&mut self, limit: u16) -> Result<()> {
+        if limit < RECORD_SIZE_LIMIT_MIN {
+            return Err(Error::Invalid("record size limit"));
+        }
+        self.inner_limit = usize::from(limit).min(MAX_PLAINTEXT_LEN + 1);
+        Ok(())
+    }
+
+    /// The largest content of one record written now.
+    fn fragment_len(&self) -> usize {
+        match self.keys {
+            Some(_) => self.max_fragment.min(self.inner_limit - 1),
+            None => self.max_fragment,
+        }
     }
 
     /// Sets the `legacy_record_version` of plaintext records: `0x0303`, or `0x0301` for an initial `ClientHello`
@@ -425,7 +450,7 @@ impl Tls13Sender {
         let r = if data.is_empty() {
             self.write_one(ct, &[], padding, out)
         } else {
-            data.chunks(self.max_fragment)
+            data.chunks(self.fragment_len())
                 .try_for_each(|chunk| self.write_one(ct, chunk, padding, out))
         };
         if r.is_err() {
@@ -441,10 +466,10 @@ impl Tls13Sender {
             Some(k) => (1usize.saturating_add(padding), k.aead.get().tag_len()),
             None => (0, 0),
         };
-        if len.min(self.max_fragment).saturating_add(inner) > MAX_PLAINTEXT_LEN + 1 {
+        if len.min(self.fragment_len()).saturating_add(inner) > self.inner_limit {
             return;
         }
-        let records = len.div_ceil(self.max_fragment).max(1);
+        let records = len.div_ceil(self.fragment_len()).max(1);
         out.reserve(len.saturating_add(records.saturating_mul(TLS_HEADER_LEN + inner + overhead)));
     }
 
@@ -467,8 +492,10 @@ impl Tls13Sender {
             ));
         }
         let inner_len = chunk.len() + 1 + padding;
-        if inner_len > MAX_PLAINTEXT_LEN + 1 {
-            return Err(Error::TooLong("inner plaintext exceeds 2^14 + 1"));
+        if inner_len > self.inner_limit {
+            return Err(Error::TooLong(
+                "inner plaintext exceeds 2^14 + 1 or the record size limit",
+            ));
         }
         let aead = k.aead.get();
         let total = inner_len + aead.tag_len();
@@ -504,6 +531,10 @@ pub struct Tls13Receiver {
     endpoint: Endpoint,
     first_flight: bool,
     legacy_peer: bool,
+    /// The longest `TLSInnerPlaintext` taken (RFC 9846 section 5.4; RFC 8449 section 4 when advertised).
+    inner_limit: usize,
+    /// The longest one taken so far, for a limit that takes effect after its first records.
+    largest_inner: usize,
 }
 
 impl core::fmt::Debug for Tls13Receiver {
@@ -526,6 +557,8 @@ impl Tls13Receiver {
     #[must_use]
     pub const fn new() -> Self {
         Self {
+            inner_limit: MAX_PLAINTEXT_LEN + 1,
+            largest_inner: 0,
             keys: None,
             failed: None,
             compat_ccs: false,
@@ -574,6 +607,7 @@ impl Tls13Receiver {
     ///
     /// `Error::Invalid` unless `traffic_secret` is `suite.hash_len()` octets.
     pub fn install(&mut self, suite: Tls13Suite, traffic_secret: &[u8]) -> Result<()> {
+        self.largest_inner = 0;
         self.keys = Some(Keys::new(suite, traffic_secret)?);
         Ok(())
     }
@@ -629,6 +663,24 @@ impl Tls13Receiver {
     #[must_use]
     pub fn next_sequence(&self) -> u64 {
         self.keys.as_ref().map_or(0, |k| k.seq)
+    }
+
+    /// Enforces the `record_size_limit` this endpoint advertised, once it is negotiated (RFC 8449 section 4): a
+    /// protected record whose `TLSInnerPlaintext` is longer is `record_overflow`.
+    ///
+    /// # Errors
+    ///
+    /// `Error::Invalid` for a limit below 64; `Alert(RecordOverflow)` when a record already read was longer than
+    /// `limit` (the records before the negotiation was known).
+    pub fn set_record_size_limit(&mut self, limit: u16) -> Result<()> {
+        if limit < RECORD_SIZE_LIMIT_MIN {
+            return Err(Error::Invalid("record size limit"));
+        }
+        self.inner_limit = usize::from(limit).min(MAX_PLAINTEXT_LEN + 1);
+        if self.largest_inner > self.inner_limit {
+            return Err(Error::Alert(Alert::RecordOverflow));
+        }
+        Ok(())
     }
 
     /// Reads one record from the start of `input`, returning `(Some(record), consumed)`, or `(None, consumed)` for
@@ -729,6 +781,11 @@ impl Tls13Receiver {
             .open(&k.nonce(), &input[..TLS_HEADER_LEN], &mut buf)
             .map_err(|_| Error::Alert(Alert::BadRecordMac))?;
         k.seq += 1;
+        // RFC 8449 section 4: the whole TLSInnerPlaintext counts, content type and padding included.
+        if n > self.inner_limit {
+            return Err(Error::Alert(Alert::RecordOverflow));
+        }
+        self.largest_inner = self.largest_inner.max(n);
         buf.truncate(n);
         // RFC 9846 section 5.4: the content type is the last non-zero octet of the AEAD output. The scan
         // visits every octet, so its time does not reveal the padding length (docs/notes/secret-flow.md R1).

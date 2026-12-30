@@ -759,7 +759,7 @@ fn server12(f: F12, now: u64) -> s12::ServerHandshake {
     if matches!(f, F12::Issue | F12::Ticket) {
         s = s.with_resumption(Resumption12 {
             now_ms: now,
-            ticket_key: Some(TicketKey::new([0x7e; 32])),
+            ticket_keys: Some(TicketKey::new([0x7e; 32]).into()),
             ..Resumption12::default()
         });
     }

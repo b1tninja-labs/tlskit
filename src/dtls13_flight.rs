@@ -229,6 +229,8 @@ pub(crate) struct Link {
     /// Whether a plaintext hello is a message this side waits for (a client before the ServerHello): any other is
     /// an unauthenticated forgery or a stale repeat and is dropped, never a reason to end the association.
     pub(crate) hellos_expected: bool,
+    /// `record_size_limit` (RFC 8449) once negotiated: this side's and the peer's.
+    pub(crate) record_limits: Option<(u16, u16)>,
 }
 
 fn overhead(epoch: u64) -> usize {
@@ -283,7 +285,16 @@ impl Link {
             dg_new_flight: false,
             dg_no_keys: 0,
             hellos_expected: false,
+            record_limits: None,
         })
+    }
+
+    /// Holds what is written to the peer's `record_size_limit` and what is read to this side's (RFC 8449).
+    pub(crate) fn set_record_limits(&mut self, own: u16, peer: u16) -> Result<()> {
+        self.tx.set_record_size_limit(peer)?;
+        self.rx.set_record_size_limit(own)?;
+        self.record_limits = Some((own, peer));
+        Ok(())
     }
 
     pub(crate) const fn pmtu(&self) -> usize {
@@ -530,6 +541,7 @@ impl Link {
     }
 
     /// `from_start`: begin at the first unacknowledged fragment instead of where the last transmission stopped.
+    #[allow(clippy::too_many_lines)] // one pass over the flight, record by record
     fn emit_from(&mut self, i: usize, now: u64, from_start: bool) -> Result<()> {
         let mut pending: Vec<(usize, usize, usize)> = Vec::new();
         for (mi, m) in self.flights[i].msgs.iter().enumerate() {
@@ -577,7 +589,9 @@ impl Link {
                         break 'outer;
                     }
                 }
-                let take = (e - at).min(room - overhead(epoch) - HEADER_LEN);
+                let take = (e - at)
+                    .min(room - overhead(epoch) - HEADER_LEN)
+                    .min(self.tx.max_content(epoch) - HEADER_LEN);
                 let len = u32::try_from(self.flights[i].msgs[mi].body.len())
                     .map_err(|_| Error::TooLong("handshake message"))?;
                 let frag = Fragment {
@@ -768,7 +782,7 @@ impl Link {
     fn send_ack(&mut self) -> Result<()> {
         let epoch = self.active_tx;
         let room = self.pmtu.saturating_sub(overhead(epoch) + 2);
-        let fit = (room / 16).min(ACK_CAP);
+        let fit = (room.min(self.tx.max_content(epoch) - 2) / 16).min(ACK_CAP);
         let take = self.ack_list.len().min(fit);
         let start = self.ack_list.len() - take;
         let mut w = Writer::new();

@@ -3,6 +3,7 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use tlskit::keylog::KeyLog;
 use tlskit::record::RecordVersionPolicy;
 use tlskit::resume::{ExternalPsk, KdfHash};
 use tlskit::tls::{Config, ConfigError, ExtendedMainSecret, ProtocolVersion, SessionStoreHandle};
@@ -385,7 +386,7 @@ pub fn trust_mode(args: &Args) -> Result<Trust, Failure> {
             "--ca-file names a file; name a directory with --roots",
         ));
     }
-    let loaded = crate::roots::load(path).map_err(|e| e.failure())?;
+    let loaded = crate::roots::load(path).map_err(|e| crate::roots::failure(&e))?;
     let anchors = TrustAnchors::from_der(loaded.anchors.into_iter().map(|a| a.der))
         .map_err(|e| Failure::of_code(crate::out::exit::FAILURE, format!("`{path}`: {e}")))?;
     Ok(Trust::Chain { anchors, pins })
@@ -527,6 +528,8 @@ pub struct ClientSettings {
     pub cnsa2: bool,
     /// `--external-psk-file`: used together with certificates (RFC 9973).
     pub external_psk: Option<ExternalPsk>,
+    /// `--keylog`: where the secrets go, for test traffic only ([`tlskit::keylog`]). `None` unless a command sets it.
+    pub key_log: Option<KeyLog>,
 }
 
 impl ClientSettings {
@@ -566,6 +569,7 @@ impl ClientSettings {
         }
         Ok(Self {
             external_psk,
+            key_log: None,
             server_name: args.value("sni").unwrap_or(host).to_owned(),
             alpn: args
                 .value("alpn")
@@ -636,6 +640,7 @@ impl ClientSettings {
         if self.cnsa2 {
             let mut p = Config::cnsa2();
             p.server_name = Some(self.server_name.clone());
+            p.key_log.clone_from(&self.key_log);
             p.alpn.clone_from(&self.alpn);
             p.session_store = store;
             p.record_version_policy = self.record_versions;
@@ -652,6 +657,7 @@ impl ClientSettings {
         if let Some(f) = self.legacy_floor {
             b = b.with_legacy_tls(f);
         }
+        b.key_log.clone_from(&self.key_log);
         b.resumption = store.is_some();
         b.session_store = store;
         b.floor = self.floor;

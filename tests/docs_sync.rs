@@ -151,7 +151,13 @@ fn the_layout_lists_no_notes_file_that_does_not_exist() {
 }
 
 /// The crates of the workspace: the directory of each manifest, relative to the root (`""` is the core).
-const CRATES: [&str; 4] = ["", "tlskit-io/", "tlskit-pki/", "tlskit-cli/"];
+const CRATES: [&str; 5] = [
+    "",
+    "tlskit-io/",
+    "tlskit-pki/",
+    "tlskit-trust/",
+    "tlskit-cli/",
+];
 
 /// Whether the manifest in `dir` keeps its crate off the registry.
 fn manifest_forbids_publishing(dir: &str) -> bool {

@@ -128,6 +128,7 @@ use crate::auth::{
 use crate::error::{Alert, Error, Result};
 use crate::exporter::{self, CertSignatureHash};
 use crate::hash::Digest;
+use crate::keylog::KeyLog;
 use crate::record::{MAX_PLAINTEXT_LEN, RecordVersionPolicy};
 use crate::resume::{ExternalPsk, Policy12, SessionStore};
 use crate::tls10;
@@ -321,6 +322,9 @@ pub enum ConfigError {
     NoSignatureScheme,
     /// A server name that is empty, longer than 255 octets, not ASCII, has a trailing dot or a control character.
     InvalidServerName,
+    /// [`ConfigBuilder::record_size_limit`] is outside 64 to 2^14 + 1, or set with a floor of TLS 1.0 or 1.1, whose
+    /// engine does not speak it.
+    RecordSizeLimit,
     /// An ALPN protocol name that is empty or longer than 255 octets, or a list too long for the extension.
     InvalidAlpnProtocol,
     /// [`ConfigBuilder::resumption`] is set but no [`ConfigBuilder::session_store`] was supplied: there is nowhere to
@@ -369,6 +373,9 @@ impl ConfigError {
             Self::DuplicateGroup(_) => "duplicate group",
             Self::NoSignatureScheme => "no signature scheme listed",
             Self::InvalidServerName => "invalid server name",
+            Self::RecordSizeLimit => {
+                "record_size_limit must be 64 to 2^14 + 1, with a floor of TLS 1.2 or later"
+            }
             Self::InvalidAlpnProtocol => "invalid ALPN protocol name",
             Self::ResumptionWithoutStore => "resumption is on but no session store was supplied",
             Self::ResumptionWithoutServerName => "resumption is on but no server name was set",
@@ -513,6 +520,8 @@ pub struct Config {
     external_psks_with_certificate: Vec<ExternalPsk>,
     /// Set by [`Config::with_signed_certificate_timestamps`].
     signed_certificate_timestamps: bool,
+    key_log: Option<KeyLog>,
+    record_size_limit: Option<u16>,
 }
 
 /// The settings of a [`Config`] before validation. [`ConfigBuilder::default`] is the safe default: TLS 1.2 to TLS 1.3,
@@ -616,6 +625,13 @@ pub struct ConfigBuilder {
     /// TLS 1.3, excludes [`ConfigBuilder::resumption`], and each PSK is at least 16 octets of a key with that much
     /// entropy (section 7). [`Client::external_psk_with_certificate`] says it took.
     pub external_psks_with_certificate: Vec<ExternalPsk>,
+    /// The opt-in key log hook ([`crate::keylog`]), for decrypting captures of test traffic: the TLS 1.3 and TLS 1.2
+    /// secrets of every connection made from this configuration go to this sink. A connection that negotiates TLS 1.0
+    /// or 1.1 logs nothing. `None` (the default): no secret leaves the engine this way.
+    pub key_log: Option<KeyLog>,
+    /// Advertise `record_size_limit` (RFC 8449), 64 to 2^14 + 1: the longest plaintext taken in a protected record
+    /// (TLS 1.2 caps it at 2^14). Needs a floor of TLS 1.2 or later. `None` (the default) offers nothing.
+    pub record_size_limit: Option<u16>,
 }
 
 impl Default for ConfigBuilder {
@@ -653,6 +669,8 @@ impl Default for ConfigBuilder {
             fallback_scsv: false,
             legacy_extended_main_secret: ExtendedMainSecret::Required,
             external_psks_with_certificate: Vec::new(),
+            key_log: None,
+            record_size_limit: None,
         }
     }
 }
@@ -721,6 +739,12 @@ impl ConfigBuilder {
         }
         if total > 0xffff {
             return Err(ConfigError::InvalidAlpnProtocol);
+        }
+        if self.record_size_limit.is_some()
+            && (crate::record::check_record_size_setting(self.record_size_limit).is_err()
+                || self.floor < ProtocolVersion::Tls12)
+        {
+            return Err(ConfigError::RecordSizeLimit);
         }
         if self.resumption {
             if self.session_store.is_none() {
@@ -879,6 +903,8 @@ impl ConfigBuilder {
             external_psks_with_certificate: self.external_psks_with_certificate,
             cnsa2: false,
             signed_certificate_timestamps: false,
+            key_log: self.key_log,
+            record_size_limit: self.record_size_limit,
         })
     }
 }
@@ -921,6 +947,8 @@ pub struct Cnsa2Builder {
     /// least [`crate::cnsa2::MIN_EXTERNAL_PSK_LEN`] octets and made with SHA-384, the key exchange stays
     /// ML-KEM-1024, and the certificates stay required. Excludes [`Cnsa2Builder::session_store`].
     pub external_psks_with_certificate: Vec<ExternalPsk>,
+    /// As [`ConfigBuilder::key_log`].
+    pub key_log: Option<KeyLog>,
 }
 
 impl Cnsa2Builder {
@@ -955,6 +983,7 @@ impl Cnsa2Builder {
             request_certificate_status: self.request_certificate_status,
             post_handshake_auth: self.post_handshake_auth,
             external_psks_with_certificate: self.external_psks_with_certificate,
+            key_log: self.key_log,
             ..ConfigBuilder::default()
         };
         let mut config = b.build()?;
@@ -983,6 +1012,7 @@ impl Config {
             request_certificate_status: false,
             post_handshake_auth: false,
             external_psks_with_certificate: Vec::new(),
+            key_log: None,
         }
     }
 
@@ -1185,6 +1215,8 @@ impl Config {
             alpn: self.alpn.clone(),
             request_certificate_status: self.certificate_status,
             max_fragment_length: None,
+            key_log: self.key_log.clone(),
+            record_size_limit: self.record_size_limit,
         }
     }
 
@@ -1562,6 +1594,8 @@ impl<A: Authenticator> Client<A> {
             // resumption, so the dummy `ChangeCipherSpec` goes with it (RFC 9846 Appendix E.4, read).
             compatibility_mode: config.middlebox_compatibility || !hello_id.is_empty(),
             certificate_request: config.certificate_request,
+            key_log: config.key_log.clone(),
+            record_size_limit: config.record_size_limit,
         };
         let resume = match (&store, config.server_name.as_deref()) {
             (Some(handle), Some(name)) => tls13::ResumeConfig {
@@ -1897,6 +1931,7 @@ impl<A: Authenticator> Client<A> {
 
     /// The ClientHello of a client whose ceiling is TLS 1.2 (RFC 5246 section 7.4.1.2 and the extensions of RFC 6066
     /// section 3, RFC 7301 section 3.1, RFC 7627 section 5.1, RFC 5746 section 3.2, RFC 8422 section 5.1).
+    #[allow(clippy::too_many_lines)] // one ClientHello, field by field
     fn encode_tls12_hello(
         config: &Config,
         random: &[u8; 32],
@@ -1976,6 +2011,14 @@ impl<A: Authenticator> Client<A> {
                 w.u16(ALPN);
                 w.vec16(|w| {
                     w.bytes(&data);
+                    Ok(())
+                })?;
+            }
+            if let Some(limit) = config.record_size_limit {
+                // RFC 8449 section 4 paragraph 6: 2^14 at most in a hello that offers no TLS 1.3.
+                w.u16(extension_type::RECORD_SIZE_LIMIT);
+                w.vec16(|w| {
+                    w.u16(limit.min(1 << 14));
                     Ok(())
                 })?;
             }
@@ -2474,6 +2517,17 @@ impl<A: Authenticator> Client<A> {
         alpn_answer(list)
     }
 
+    /// The server's `record_size_limit` (RFC 8449), once it answered [`ConfigBuilder::record_size_limit`]: no
+    /// protected record sent to it holds more. `None` while not negotiated.
+    #[must_use]
+    pub fn peer_record_size_limit(&self) -> Option<u16> {
+        match &self.inner {
+            Inner::Tls13(c) => c.handshake().peer_record_size_limit(),
+            Inner::Tls12(c) => c.handshake().peer_record_size_limit(),
+            Inner::Legacy(_) | Inner::Failed | Inner::Pending(_) => None,
+        }
+    }
+
     /// True when the server took up `tls_cert_with_extern_psk` (RFC 9973): see
     /// [`ConfigBuilder::external_psks_with_certificate`].
     #[must_use]
@@ -2928,6 +2982,14 @@ impl<S: tls13_server::Signer> ServerTls13<S> {
         self
     }
 
+    /// Gives the secrets of every connection to `log` ([`tls13_server::ServerConfig::key_log`], [`crate::keylog`]):
+    /// test traffic only.
+    #[must_use]
+    pub fn with_key_log(mut self, log: KeyLog) -> Self {
+        self.config.key_log = Some(log);
+        self
+    }
+
     /// Sets the ALPN protocols accepted ([`tls13_server::ServerConfig::alpn`]).
     #[must_use]
     pub fn with_alpn(mut self, protocols: Vec<Vec<u8>>) -> Self {
@@ -3331,6 +3393,17 @@ impl<S: tls13_server::Signer> Server<S> {
         match &self.state {
             ServerState::Tls13(_) => Some(ProtocolVersion::Tls13),
             ServerState::Tls12(_) => Some(ProtocolVersion::Tls12),
+            ServerState::Undecided { .. } | ServerState::Failed => None,
+        }
+    }
+
+    /// The client's `record_size_limit` (RFC 8449), once negotiated with a configured
+    /// `record_size_limit` of the engine that took the connection.
+    #[must_use]
+    pub fn peer_record_size_limit(&self) -> Option<u16> {
+        match &self.state {
+            ServerState::Tls13(s) => s.handshake().peer_record_size_limit(),
+            ServerState::Tls12(s) => s.handshake().peer_record_size_limit(),
             ServerState::Undecided { .. } | ServerState::Failed => None,
         }
     }

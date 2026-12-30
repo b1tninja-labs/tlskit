@@ -19,6 +19,7 @@ mod common;
 mod cryptokit_src;
 mod dtls13_support;
 mod dtls_support;
+mod keylog_support;
 mod legacy_support;
 mod tls12_resume_support;
 mod tls12_support;
@@ -384,7 +385,7 @@ fn rust_files(dir: &Path, under: &str, out: &mut Vec<String>) {
 }
 
 /// The member crates, whose types of any visibility are in [`HIDDEN`].
-const MEMBERS: [&str; 3] = ["tlskit-io", "tlskit-pki", "tlskit-cli"];
+const MEMBERS: [&str; 4] = ["tlskit-io", "tlskit-pki", "tlskit-trust", "tlskit-cli"];
 
 /// What [`scan_src`] does not look at: the core's types that are not plain `pub`, and every type of the members
 /// (named `<member>/src/<file>`).
@@ -448,6 +449,12 @@ enum Class {
 /// `the_inventory_covers_every_public_type_that_holds_octets` until it is added here with a class.
 const INVENTORY: &[(&str, &str, Class, &str)] = &[
     (
+        "keylog.rs",
+        "KeyLog",
+        Class::Secret,
+        "the caller's key log sink, which is given secrets; Debug names the type only",
+    ),
+    (
         "dtls13_assoc.rs",
         "PeerAddress",
         Class::Public,
@@ -509,6 +516,12 @@ const INVENTORY: &[(&str, &str, Class, &str)] = &[
         "TicketKey",
         Class::Secret,
         "the key tickets are sealed under",
+    ),
+    (
+        "tls13_server_resume.rs",
+        "TicketKeys",
+        Class::Secret,
+        "the current and previous ticket keys",
     ),
     (
         "tls13_server_resume.rs",
@@ -3043,6 +3056,7 @@ fn no_secret_in_debug_or_error() {
     dtls13_peers(&mut cov);
     signers(&mut cov);
     mldsa_keys(&mut cov);
+    key_log(&mut cov);
 
     // Every entry that holds a secret or plaintext was built and looked at.
     let mut unexercised = Vec::new();
@@ -3082,11 +3096,21 @@ use Wipe::{Drop as Own, No, Via, ViaGeneric};
 
 const WIPES: &[(&str, &str, Wipe)] = &[
     (
+        "keylog.rs",
+        "KeyLog",
+        No("shares the caller's sink; this crate stores no secret in it"),
+    ),
+    (
         "auth.rs",
         "ClientCredential",
         No("the key is the caller's signer, which wipes itself; the chain is public"),
     ),
     ("tls13_server_resume.rs", "TicketKey", Own),
+    (
+        "tls13_server_resume.rs",
+        "TicketKeys",
+        Via("tls13_server_resume.rs", "TicketKey"),
+    ),
     (
         "tls13_server_resume.rs",
         "Resumption13",
@@ -3824,6 +3848,14 @@ const HIDDEN: &[(&str, &str, Wipe)] = &[
         ViaGeneric("weier.rs", "SecretKey"),
     ),
     ("tlskit-pki/src/summary.rs", "Summary", No(PUBLIC)),
+    ("tlskit-trust/src/files.rs", "Loader", No(PUBLIC)),
+    ("tlskit-trust/src/files.rs", "Anchor", No(PUBLIC)),
+    ("tlskit-trust/src/files.rs", "Os", No(STATE)),
+    ("tlskit-trust/src/lib.rs", "Store", No(STATE)),
+    ("tlskit-trust/src/select.rs", "Condition", No(PUBLIC)),
+    ("tlskit-trust/src/select.rs", "Candidate", No(PUBLIC)),
+    ("tlskit-trust/src/windows.rs", "Store", No(STATE)),
+    ("tlskit-trust/src/windows.rs", "Location", No(STATE)),
     ("tlskit-cli/src/certs.rs", "CertDisplay", No(PUBLIC)),
     ("tlskit-cli/src/certs.rs", "LeafCheck", No(STATE)),
     (
@@ -3838,7 +3870,8 @@ const HIDDEN: &[(&str, &str, Wipe)] = &[
     ("tlskit-cli/src/detail.rs", "Fact", No(STATE)),
     ("tlskit-cli/src/hello.rs", "ClientHello", No(BORROWS)),
     ("tlskit-cli/src/hello.rs", "ServerHello", No(BORROWS)),
-    ("tlskit-cli/src/keylog.rs", "Tls13Secrets", No(BORROWS)),
+    ("tlskit-cli/src/dtls_cmd.rs", "Run", No(PUBLIC)),
+    ("tlskit-cli/src/keylog.rs", "KeyLogFile", No(PUBLIC)),
     (
         "tlskit-cli/src/listen.rs",
         "Setup",
@@ -3853,9 +3886,6 @@ const HIDDEN: &[(&str, &str, Wipe)] = &[
     ("tlskit-cli/src/observe.rs", "Observation", No(PUBLIC)),
     ("tlskit-cli/src/observe.rs", "ObserveError", No(PUBLIC)),
     ("tlskit-cli/src/reach.rs", "Reach", No(PUBLIC)),
-    ("tlskit-cli/src/roots.rs", "Loader", No(PUBLIC)),
-    ("tlskit-cli/src/roots.rs", "Anchor", No(PUBLIC)),
-    ("tlskit-cli/src/roots.rs", "Os", No(STATE)),
     ("tlskit-cli/src/sct.rs", "Sct", No(PUBLIC)),
     ("tlskit-cli/src/session.rs", "Stored", Own),
     ("tlskit-cli/src/show.rs", "Connection", No(PUBLIC)),
@@ -5074,7 +5104,7 @@ fn tls12_resumption(cov: &mut Coverage) {
 fn server_side_resumption(cov: &mut Coverage) {
     use tlskit::tls12_server::Server as Server12;
     use tlskit::tls12_server_resume::Resumption12;
-    use tlskit::tls13_server_resume::{Resumption13, TicketKey};
+    use tlskit::tls13_server_resume::{Resumption13, TicketKey, TicketKeys};
 
     // The ticket key, alone and inside the resumption settings of both servers.
     let key_bytes: [u8; 32] = arr(90);
@@ -5083,6 +5113,9 @@ fn server_side_resumption(cov: &mut Coverage) {
     let key = TicketKey::new(key_bytes);
     assert_debug_clean("TicketKey", &key, &marks);
     cov.hit("tls13_server_resume.rs", "TicketKey");
+    let keys = TicketKeys::with_previous(TicketKey::new(key_bytes), TicketKey::new(key_bytes));
+    assert_debug_clean("TicketKeys", &keys, &marks);
+    cov.hit("tls13_server_resume.rs", "TicketKeys");
     let r13 = Resumption13::new(TicketKey::new(key_bytes), tls12_support::random(1));
     assert_debug_clean("Resumption13", &r13, &marks);
     cov.hit("tls13_server_resume.rs", "Resumption13");
@@ -5124,7 +5157,7 @@ fn server_side_resumption(cov: &mut Coverage) {
     assert_debug_clean("CacheState12", &state, &marks);
     let r12 = Resumption12 {
         cache: Some(cache.clone()),
-        ticket_key: Some(TicketKey::new(key_bytes)),
+        ticket_keys: Some(TicketKey::new(key_bytes).into()),
         ..Resumption12::default()
     };
     assert_debug_clean("Resumption12", &r12, &marks);
@@ -5170,4 +5203,63 @@ fn server_side_resumption(cov: &mut Coverage) {
     .with_resumption(r13)
     .unwrap();
     assert_debug_clean("tls13_server::Server with resumption", &s13, &marks);
+}
+
+// ------------------------------------------------------------------ the opt-in key log (D40)
+
+fn key_log(cov: &mut Coverage) {
+    let log = keylog_support::Recorder::default();
+    let secret = marked(0x6b, 48);
+    tlskit::keylog::KeyLogSink::log(&log, "CLIENT_RANDOM", &[1; 32], &secret);
+    // The sink's own Debug does show it: the handle must not call that.
+    assert!(leak_of(&format!("{log:?}"), &secret).is_some());
+    assert_debug_clean("keylog::KeyLog", &log.hook(), &[("logged secret", &secret)]);
+    cov.hit("keylog.rs", "KeyLog");
+}
+
+#[test]
+fn nothing_is_logged_unless_the_caller_sets_a_sink() {
+    use tlskit::{
+        dtls, dtls13_client, dtls13_server, tls, tls12, tls12_server, tls13, tls13_server,
+    };
+    let server13 = || dtls13_server::Config::new(Vec::new(), Vec::new(), [0; 32]);
+    assert!(tls13::Config::default().key_log.is_none());
+    assert!(tls13_server::ServerConfig::default().key_log.is_none());
+    assert!(tls12::Config::default().key_log.is_none());
+    assert!(
+        tls12_server::ServerConfig::new(Vec::new())
+            .key_log
+            .is_none()
+    );
+    assert!(dtls::Config::default().tls.key_log.is_none());
+    assert!(dtls13_client::Config::default().key_log.is_none());
+    assert!(dtls13_client::Config::cnsa2().key_log.is_none());
+    assert!(server13().key_log.is_none());
+    assert!(
+        dtls13_server::Config::cnsa2(Vec::new(), Vec::new(), [0; 32])
+            .key_log
+            .is_none()
+    );
+    assert!(tls::Config::builder().key_log.is_none());
+    assert!(tls::Config::cnsa2().key_log.is_none());
+}
+
+#[test]
+fn neither_the_key_log_handle_nor_what_holds_it_shows_a_secret() {
+    let log = keylog_support::Recorder::default();
+    let secret = marked(0x6b, 48);
+    tlskit::keylog::KeyLogSink::log(&log, "CLIENT_RANDOM", &[1; 32], &secret);
+    let marks: &[(&str, &[u8])] = &[("logged secret", &secret)];
+    // The sink's own Debug does show it: the handle must not call that.
+    assert!(leak_of(&format!("{log:?}"), &secret).is_some());
+    let cfg = tlskit::tls13::Config {
+        key_log: Some(log.hook()),
+        ..Default::default()
+    };
+    assert_debug_clean("keylog::KeyLog", &log.hook(), marks);
+    assert_debug_clean("tls13::Config with a key log", &cfg, marks);
+    let mut b = tlskit::tls::Config::builder();
+    b.key_log = Some(log.hook());
+    assert_debug_clean("tls::ConfigBuilder with a key log", &b, marks);
+    assert_debug_clean("tls::Config with a key log", &b.build().unwrap(), marks);
 }

@@ -1270,7 +1270,12 @@ fn protection(suite: u16) -> Tls12Protection {
 
 impl Scripted {
     fn new(suite: u16, seed: u64) -> Self {
+        Self::with_record_size_limit(suite, seed, None)
+    }
+
+    fn with_record_size_limit(suite: u16, seed: u64, limit: Option<u16>) -> Self {
         let mut tls = TlsConfig::default();
+        tls.record_size_limit = limit;
         tls.cipher_suites = vec![CipherSuite(suite)];
         tls.groups = vec![NamedGroup(P256)];
         tls.server_name = Some("example.test".into());
@@ -1869,5 +1874,96 @@ fn alpn_and_the_exporter_over_dtls12() {
     assert_eq!(
         l.server_error,
         Some(Error::Invalid("no common application protocol"))
+    );
+}
+
+// ---- record_size_limit (RFC 8449) ------------------------------------------------------------------------------
+
+#[test]
+fn each_engine_keeps_within_the_others_record_size_limit() {
+    // Section 4 paragraphs 4 and 5: the plaintext of a protected DTLS 1.2 record, both directions.
+    let mut client = dtls_config(0xc02b, P256, 1200);
+    client.tls.record_size_limit = Some(100);
+    let mut tls = tls_cfg(0xc02b, P256);
+    tls.record_size_limit = Some(200);
+    let server = ServerCfg::new(tls, ADDRESS.to_vec(), SECRET);
+    let mut l = Link::new(
+        client_with(client, 31),
+        server_with(server, 32),
+        NetConfig::default(),
+        33,
+    );
+    l.handshake();
+    l.assert_established();
+    assert_eq!(l.client.peer_record_size_limit(), Some(200));
+    assert_eq!(l.server.peer_record_size_limit(), Some(100));
+    assert!(matches!(
+        l.client.send_application_data(&[1; 201]),
+        Err(Error::TooLong(_))
+    ));
+    assert!(matches!(
+        l.server.send_application_data(&[2; 101]),
+        Err(Error::TooLong(_))
+    ));
+    l.client.send_application_data(&[1; 200]).unwrap();
+    l.server.send_application_data(&[2; 100]).unwrap();
+    l.settle(2_000);
+    assert!(
+        l.server_events
+            .contains(&Event::ApplicationData(vec![1; 200]))
+    );
+    assert!(
+        l.client_events
+            .contains(&Event::ApplicationData(vec![2; 100]))
+    );
+}
+
+#[test]
+fn a_server_discards_a_record_over_its_record_size_limit() {
+    // Section 4 paragraph 8 lets DTLS discard. The scripted client's record layer applies no limit.
+    let mut tls = tls_cfg(0xc02b, P256);
+    tls.record_size_limit = Some(200);
+    let mut s = server_with(ServerCfg::new(tls, ADDRESS.to_vec(), SECRET), 0x5e57);
+    let mut c = Scripted::with_record_size_limit(0xc02b, 5, Some(0x4000));
+    let h1 = c.hello(&[], 0);
+    s.handle_datagram(0, &h1).unwrap();
+    let hvr = drain(&mut s).remove(0);
+    let h2 = c.hello(&cookie_of(&hvr), 1);
+    s.handle_datagram(1, &h2).unwrap();
+    let flight2 = drain(&mut s);
+    for (n, d) in c.answer(&flight2, false).iter().enumerate() {
+        s.handle_datagram(10 + n as u64, d).unwrap();
+    }
+    assert!(s.is_established());
+    while s.poll_event().is_some() {}
+    drain(&mut s);
+    let over = c.seal(1, ContentType::ApplicationData, &[7; 201]);
+    s.handle_datagram(20, &over).unwrap();
+    assert_eq!(s.poll_event(), None);
+    assert!(!s.is_closed() && s.poll_transmit().is_none());
+    let exact = c.seal(1, ContentType::ApplicationData, &[7; 200]);
+    s.handle_datagram(21, &exact).unwrap();
+    assert_eq!(s.poll_event(), Some(Event::ApplicationData(vec![7; 200])));
+}
+
+#[test]
+fn a_client_discards_a_record_over_its_record_size_limit() {
+    let mut cfg = dtls_config(0xc02b, P256, 1200);
+    cfg.tls.record_size_limit = Some(100);
+    let mut server = dtls_support::DtlsServer::new(0xc02b, P256);
+    server.extra_sh_exts = vec![(28, vec![0, 200])];
+    let mut s = dtls_support::Sim::new(client_with(cfg, 41), server, NetConfig::default(), 42);
+    s.run_handshake();
+    assert!(s.client.is_established());
+    assert_eq!(s.client.peer_record_size_limit(), Some(200));
+    while s.client.poll_event().is_some() {}
+    let over = s.server.app_datagram(&[7; 101]);
+    s.client.handle_datagram(s.now, &over).unwrap();
+    assert_eq!(s.client.poll_event(), None);
+    let exact = s.server.app_datagram(&[7; 100]);
+    s.client.handle_datagram(s.now, &exact).unwrap();
+    assert_eq!(
+        s.client.poll_event(),
+        Some(Event::ApplicationData(vec![7; 100]))
     );
 }

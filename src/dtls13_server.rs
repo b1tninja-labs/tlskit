@@ -80,7 +80,9 @@ pub use crate::dtls13_handshake::{Event, PathOutcome, SessionTicket};
 use crate::dtls13_psk::{self, AcceptInput, ServerPsk};
 use crate::error::{Alert, Error, Result};
 use crate::hmac::Hmac;
+use crate::keylog::{self, KeyLog};
 use crate::record::Tls13Suite;
+use crate::record::{check_record_size_setting, parse_record_size_limit};
 use crate::sha2::Sha256;
 use crate::srtp;
 use crate::tls::{GroupSecret, Random, draw, draw_group_secret};
@@ -89,6 +91,7 @@ use crate::tls13_keys::certificate_verify_content;
 use crate::tls13_msg::{HELLO_RETRY_REQUEST_RANDOM, client_cert_with_extern_psk, ext, find};
 pub use crate::tls13_server::Signer;
 use crate::tls13_server_resume::{Accepted, CertificatePsk, parse_modes};
+use crate::tls13_server_resume::{ClientHash, ClientMode, client_hash};
 use crate::wire::Writer;
 
 /// The smallest `pmtu` the engines accept.
@@ -142,6 +145,13 @@ pub struct Config {
     /// Answer `use_srtp` (RFC 5764; opt-in, `None` ignores the extension). See [`Server::use_srtp`] and
     /// [`Server::srtp_keying_material`]. Not in the CNSA 2.0 preset.
     pub use_srtp: Option<srtp::Policy>,
+    /// The opt-in key log hook ([`crate::keylog`]): test traffic only. `None` (the default): no secret leaves the
+    /// engine this way.
+    pub key_log: Option<KeyLog>,
+    /// Answer `record_size_limit` (RFC 8449): the longest `DTLSInnerPlaintext` (content, type and padding) taken in a
+    /// protected record, 64 to 2^14 + 1, independent of the path MTU. Only a client that offers the extension gets an answer; its limit then bounds what is sent, and longer
+    /// records from it are discarded. `None` (the default) ignores the extension.
+    pub record_size_limit: Option<u16>,
 }
 
 impl core::fmt::Debug for Config {
@@ -166,6 +176,7 @@ impl Config {
     ) -> Cnsa2Config {
         let d = Self::new(Vec::new(), Vec::new(), [0; 32]);
         Cnsa2Config {
+            record_size_limit: None,
             certificate_chain,
             client_address,
             cookie_secret,
@@ -179,6 +190,7 @@ impl Config {
             min_pmtu: d.min_pmtu,
             timer: d.timer,
             reassembly: d.reassembly,
+            key_log: None,
         }
     }
 
@@ -215,6 +227,8 @@ impl Config {
             timer: dtls_timer::Config::default(),
             reassembly: Limits::default(),
             use_srtp: None,
+            key_log: None,
+            record_size_limit: None,
         }
     }
 }
@@ -251,6 +265,10 @@ pub struct Cnsa2Config {
     pub timer: dtls_timer::Config,
     /// As [`Config::reassembly`].
     pub reassembly: Limits,
+    /// As [`Config::key_log`].
+    pub key_log: Option<KeyLog>,
+    /// As [`Config::record_size_limit`].
+    pub record_size_limit: Option<u16>,
 }
 
 impl core::fmt::Debug for Cnsa2Config {
@@ -301,6 +319,8 @@ struct Choice<'a> {
     alpn: Option<Vec<u8>>,
     /// What `use_srtp` gets, with the `extension_data` of the answer.
     srtp: Option<(srtp::Negotiated, Vec<u8>)>,
+    /// The client's `record_size_limit`, when this server answers it.
+    record_limit: Option<u16>,
 }
 
 /// The DTLS 1.3 test-peer server. See the module documentation.
@@ -333,6 +353,8 @@ pub struct Server<S: Signer> {
     client_auth: Option<ServerAuthState>,
     client_pha_offered: bool,
     client_chain: Vec<Vec<u8>>,
+    /// The client the resumed session recorded.
+    resumed_client: Option<ClientHash>,
     client_entries: Vec<Vec<(u16, Vec<u8>)>>,
     /// The entry extension types the handshake's CertificateRequest asked for.
     asked: Vec<u16>,
@@ -395,6 +417,7 @@ impl<S: Signer> Server<S> {
         }
         crate::signer::check_server_rsa(signer.rsa_modulus_bits())?;
         srtp::check_policy(config.use_srtp.as_ref())?;
+        check_record_size_setting(config.record_size_limit)?;
         let link = Link::new(LinkConfig {
             pmtu: config.pmtu,
             min_pmtu: config.min_pmtu.min(config.pmtu),
@@ -427,6 +450,7 @@ impl<S: Signer> Server<S> {
             client_auth: None,
             client_pha_offered: false,
             client_chain: Vec::new(),
+            resumed_client: None,
             client_entries: Vec::new(),
             asked: Vec::new(),
             client_scheme_pending: None,
@@ -471,6 +495,8 @@ impl<S: Signer> Server<S> {
         c.min_pmtu = config.min_pmtu;
         c.timer = config.timer;
         c.reassembly = config.reassembly;
+        c.key_log = config.key_log.take();
+        c.record_size_limit = config.record_size_limit;
         let mut s = Self::new(c, rng, signer)?;
         s.conn.cnsa2 = true;
         Ok(s)
@@ -495,6 +521,15 @@ impl<S: Signer> Server<S> {
             server_name: None,
         });
         self
+    }
+
+    /// For a resumed association, once established: the SHA-256 of the leaf certificate the client proved in the
+    /// session's original handshake. No certificate is checked again on resumption, so
+    /// [`Server::client_certificates`] is empty. `None` for a full handshake and for a session without an
+    /// authenticated client.
+    #[must_use]
+    pub fn resumed_client_certificate_sha256(&self) -> Option<[u8; 32]> {
+        self.resumed_client.filter(|_| self.is_established())
     }
 
     /// The certificate chain the client authenticated with (leaf first), when it did.
@@ -758,6 +793,18 @@ impl<S: Signer> Server<S> {
         self.alpn.as_deref()
     }
 
+    /// The client's `record_size_limit` (RFC 8449), once negotiated: no protected record sent to it is longer.
+    #[must_use]
+    pub fn peer_record_size_limit(&self) -> Option<u16> {
+        self.conn.link.record_limits.map(|(_, peer)| peer)
+    }
+
+    /// This server's `record_size_limit`, once negotiated.
+    #[must_use]
+    pub fn record_size_limit(&self) -> Option<u16> {
+        self.conn.link.record_limits.map(|(own, _)| own)
+    }
+
     /// The SRTP protection profile and MKI this server answered; `None` when the client did not offer `use_srtp`, no
     /// profile was in common or no policy was configured.
     #[must_use]
@@ -921,16 +968,14 @@ impl<S: Signer> Server<S> {
 
     /// The stateless phase: epoch-0 ClientHello fragments only.
     fn start(&mut self, now: u64, datagram: &[u8]) -> Result<()> {
-        // A preset server's tickets are its own, and those of a server that requires a client certificate apart. Bound
-        // here, when every builder call is made.
-        if self.conn.cnsa2 {
-            let required = self
-                .client_auth
-                .as_ref()
-                .is_some_and(|a| !a.config.post_handshake_only);
-            if let Some(r) = self.psk.as_mut().and_then(|p| p.resumption.as_mut()) {
-                r.bind_cnsa2(required);
+        // A preset server's tickets are its own. Bound here, when every builder call is made.
+        // Every server's tickets record what it asks of clients.
+        let mode = ClientMode::of(self.client_auth.as_ref().map(|a| &a.config));
+        if let Some(r) = self.psk.as_mut().and_then(|p| p.resumption.as_mut()) {
+            if self.conn.cnsa2 {
+                r.bind_cnsa2();
             }
+            r.bind_client_auth(mode);
         }
         self.start_bytes = self.start_bytes.saturating_add(datagram.len() as u64);
         for rec in split_datagram(datagram, 0) {
@@ -1104,12 +1149,21 @@ impl<S: Signer> Server<S> {
             (Some(d), Some(policy)) => srtp::select(policy, d).map_err(Error::Alert)?,
             _ => None,
         };
+        // RFC 8449 section 4: a larger value than this version has is not refused (paragraph 6).
+        let record_limit = match (
+            find(exts, ext::RECORD_SIZE_LIMIT),
+            self.cfg.record_size_limit,
+        ) {
+            (Some(d), Some(_)) => Some(parse_record_size_limit(d)?.min((1 << 14) + 1)),
+            _ => None,
+        };
         Ok(Choice {
             suite,
             group,
             share,
             alpn,
             srtp,
+            record_limit,
         })
     }
 
@@ -1478,9 +1532,22 @@ impl<S: Signer> Server<S> {
             shared.as_bytes(),
         )?;
         let (c_hs, s_hs) = sched.handshake_secrets(&self.transcript.current()?)?;
+        keylog::emit(
+            self.cfg.key_log.as_ref(),
+            &view.random,
+            &[
+                (keylog::CLIENT_HANDSHAKE, c_hs.as_bytes()),
+                (keylog::SERVER_HANDSHAKE, s_hs.as_bytes()),
+            ],
+        );
         if let (Some(limit), Some(a)) = (early_limit, accepted.as_ref()) {
             // Epoch 1 receive keys, installed before epochs 2 and 3 (they only increase).
             let secret = dtls13_psk::early_traffic_secret(alg, a.psk.as_bytes(), ch)?;
+            keylog::emit(
+                self.cfg.key_log.as_ref(),
+                &view.random,
+                &[(keylog::CLIENT_EARLY, secret.as_bytes())],
+            );
             self.conn.link.install_rx(1, suite, secret.as_bytes())?;
             self.conn.early_budget = Some((0, u64::from(limit)));
             self.early_accepted = true;
@@ -1500,6 +1567,12 @@ impl<S: Signer> Server<S> {
                             Ok(())
                         })
                     })
+                })?;
+            }
+            if let (Some(_), Some(own)) = (choice.record_limit, self.cfg.record_size_limit) {
+                put_ext(w, ext::RECORD_SIZE_LIMIT, |w| {
+                    w.u16(own);
+                    Ok(())
                 })?;
             }
             if let Some((_, answer)) = &choice.srtp {
@@ -1556,7 +1629,17 @@ impl<S: Signer> Server<S> {
         push(&mut self.transcript, HT_FINISHED, verify)?;
         let th = self.transcript.current()?;
         let (c_ap, s_ap) = sched.application_secrets(&th)?;
-        self.conn.exporter_secret = Some(sched.exporter_secret(&th)?);
+        let exporter = sched.exporter_secret(&th)?;
+        keylog::emit(
+            self.cfg.key_log.as_ref(),
+            &view.random,
+            &[
+                (keylog::CLIENT_APPLICATION, c_ap.as_bytes()),
+                (keylog::SERVER_APPLICATION, s_ap.as_bytes()),
+                (keylog::EXPORTER, exporter.as_bytes()),
+            ],
+        );
+        self.conn.exporter_secret = Some(exporter);
 
         self.conn.link.install_tx(2, suite, s_hs.as_bytes())?;
         self.conn.link.install_rx(2, suite, c_hs.as_bytes())?;
@@ -1570,12 +1653,17 @@ impl<S: Signer> Server<S> {
                 self.conn.enable_rrc(self.cfg.rrc_timer_ms);
             }
         }
+        // Before the flight is cut into records.
+        if let (Some(peer), Some(own)) = (choice.record_limit, self.cfg.record_size_limit) {
+            self.conn.link.set_record_limits(own, peer)?;
+        }
         self.conn.link.start_flight(Kind::Main, messages, now)?;
         self.group = key_share.is_some().then_some(NamedGroup(choice.group));
         self.alpn.clone_from(&choice.alpn);
         self.srtp = choice.srtp.as_ref().map(|(n, _)| n.clone());
         self.psk_used = accepted.is_some();
         self.cert_with_psk = cert_with_psk;
+        self.resumed_client = accepted.as_ref().and_then(|a| a.client);
         // An external PSK standing alone, which no certificate authentication may follow.
         self.psk_external = !cert_with_psk
             && accepted
@@ -1716,6 +1804,11 @@ impl<S: Signer> Server<S> {
         self.transcript.push(&whole(HT_FINISHED, &msg.body)?);
         self.conn.base_transcript = Some(self.transcript.snapshot()?);
         self.conn.pha_server = self.client_auth.take().map(PhaServer::new);
+        // The client that authenticated now, else the one the resumed session recorded.
+        let client = self
+            .client_scheme
+            .and_then(|_| client_hash(&self.client_chain))
+            .or(self.resumed_client);
         // Tickets (RFC 9846 section 4.7.1): the resumption secret covers `ClientHello..client Finished`.
         let mut tickets = Vec::new();
         if let (Some(mut sched), Some(p), Some(suite)) =
@@ -1728,6 +1821,7 @@ impl<S: Signer> Server<S> {
                 CipherSuite(suite.code()),
                 self.alpn.as_deref(),
                 self.psk_modes,
+                client,
             )?;
         }
         // The client's flight answers ours: the implicit acknowledgement (RFC 9147 section 7.2).
