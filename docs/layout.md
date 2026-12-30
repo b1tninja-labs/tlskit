@@ -14,6 +14,7 @@ below still lists every name a user of this crate sees.
 | `tlskit-io` | `tlskit-io/` | operating-system entropy (`os`), `clock`, blocking TCP and UDP drivers; depends on `tlskit` by path (`docs/notes/tlskit-io.md`) | yes | only in `src/os.rs` |
 | `tlskit-pki` | `tlskit-pki/` | the thin adapter over the first-party `pemkit` and `x509kit`: private keys into tlskit's key types, certificate keys and SHA-256 pins (the core's `spki` and `pin`, re-exported) and a display-only certificate summary; sibling path dependencies on `pemkit` and `x509kit` only (`berkit` is reached through them and is not named; `docs/notes/tlskit-pki.md`); not a validator | yes | forbidden |
 | `tlskit-trust` | `tlskit-trust/` | the operating system's trust anchors, loaded only when asked for: Windows stores, macOS Security framework, the Linux and BSD bundle files; depends on `tlskit-pki` by path (`docs/notes/platform.md`) | yes | only in `src/windows.rs` and `src/macos.rs` |
+| `tlskit-schannel` | `tlskit-schannel/` | a TLS client run by Windows Schannel, chosen explicitly, sans-I/O; no dependency (its tests use `tlskit` and `tlskit-pki`); types only on other systems (`docs/notes/platform.md`) | yes | only in `src/windows.rs` |
 | `tlskit-cli` | `tlskit-cli/` | the `tlskit` command line (`connect`, `listen`, `dtls`, `probe`, `inspect`, `cert`, `expiry`, `diff`, `suites`, `groups`, `sigalgs`, `versions`) as a library plus the binary; depends on `tlskit`, `tlskit-io`, `tlskit-pki` and `tlskit-trust` by path (`docs/notes/cli.md`) | yes | forbidden |
 
 Members keep their own `src/` and `tests/`; their tests are named in `ROADMAP.md` as `tlskit-io/tests/<module>::name`
@@ -24,7 +25,7 @@ Members keep their own `src/` and `tests/`; their tests are named in `ROADMAP.md
   examples of `README.md`.
 - Integration tests live in `tests/`, one file per module with the same name, and use only the public API. Unit tests
   sit beside the code in `#[cfg(test)]` modules.
-- Lints are configured in the manifest (`[workspace.lints]`, inherited by `[lints] workspace = true`; `tlskit-io` and `tlskit-trust` repeat
+- Lints are configured in the manifest (`[workspace.lints]`, inherited by `[lints] workspace = true`; `tlskit-io`, `tlskit-trust` and `tlskit-schannel` repeat
   the table with `unsafe_code = "deny"`), not with `#![...]` attributes scattered in files.
 - `ROADMAP.md` is the obligation matrix, `docs/sources.md` the specification spine, `docs/notes/<module>.md` the
   per-module reading record.

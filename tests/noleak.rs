@@ -385,7 +385,13 @@ fn rust_files(dir: &Path, under: &str, out: &mut Vec<String>) {
 }
 
 /// The member crates, whose types of any visibility are in [`HIDDEN`].
-const MEMBERS: [&str; 4] = ["tlskit-io", "tlskit-pki", "tlskit-trust", "tlskit-cli"];
+const MEMBERS: [&str; 5] = [
+    "tlskit-io",
+    "tlskit-pki",
+    "tlskit-trust",
+    "tlskit-schannel",
+    "tlskit-cli",
+];
 
 /// What [`scan_src`] does not look at: the core's types that are not plain `pub`, and every type of the members
 /// (named `<member>/src/<file>`).
@@ -3856,6 +3862,27 @@ const HIDDEN: &[(&str, &str, Wipe)] = &[
     ("tlskit-trust/src/select.rs", "Candidate", No(PUBLIC)),
     ("tlskit-trust/src/windows.rs", "Store", No(STATE)),
     ("tlskit-trust/src/windows.rs", "Location", No(STATE)),
+    ("tlskit-schannel/src/client.rs", "Client", Own),
+    (
+        "tlskit-schannel/src/windows.rs",
+        "SchCredentials",
+        No(PUBLIC),
+    ),
+    (
+        "tlskit-schannel/src/windows.rs",
+        "ConnectionInfo",
+        No(PUBLIC),
+    ),
+    (
+        "tlskit-schannel/src/windows.rs",
+        "Step",
+        No("handshake tokens, which go on the wire"),
+    ),
+    (
+        "tlskit-schannel/src/windows.rs",
+        "Record",
+        No("plaintext on its way into `client::Client`, which wipes it after copying"),
+    ),
     ("tlskit-cli/src/certs.rs", "CertDisplay", No(PUBLIC)),
     ("tlskit-cli/src/certs.rs", "LeafCheck", No(STATE)),
     (

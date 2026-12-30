@@ -1,0 +1,30 @@
+[package]
+name = "tlskit-schannel"
+version = "0.3.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "A TLS client run by Windows Schannel behind a sans-I/O API, for tlskit users who choose the platform's engine."
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["tls", "schannel", "windows", "sans-io"]
+categories = ["cryptography", "network-programming", "os::windows-apis"]
+include = ["/src/**/*", "/README.md", "/LICENSE"]
+
+# No dependency at all: the foreign functions are declared by hand.
+[dependencies]
+
+# The tests run the client against the crate's own server.
+[dev-dependencies]
+tlskit = { path = ".." }
+tlskit-pki = { path = "../tlskit-pki" }
+
+# The same tables as `[workspace.lints]`, except `unsafe_code`: `deny` here so that the module `windows` can carry
+# `#![allow(unsafe_code)]`. tests/smoke.rs keeps the two in step and keeps `unsafe` inside that module.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }

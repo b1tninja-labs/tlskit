@@ -1,7 +1,7 @@
 # Platform capabilities: a design sketch
 
 2026-12-12, at the owner's request: optional use of what the operating system offers, on the same principle as
-`cryptokit`'s backends (`cryptokit` `docs/backends.md`). Only the system trust anchors are built (below). The obligations are `ROADMAP.md`
+`cryptokit`'s backends (`cryptokit` `docs/backends.md`). The system trust anchors and a Schannel client are built (below). The obligations are `ROADMAP.md`
 M15; the open decisions are D24 to D26.
 
 ## System trust anchors, as built (2026-12-29, D37: `tlskit-trust`)
@@ -26,6 +26,32 @@ out (empty settings excepted), and an unexpected status fails the load. Administ
 loaded. Apple's own date-based distrust is not visible through these calls. **Never compiled for or run on macOS.**
 
 **Linux and the BSDs.** `tlskit_trust::files`, moved from `tlskit-cli` (`docs/notes/cli-trust-roots.md`).
+
+## The Schannel client, as built (2026-12-29, D37: `tlskit-schannel`)
+
+**Slice.** A client only, TLS 1.2 and 1.3, with `read_tls` and `take_output` in the shape of the native engines.
+`SCH_CREDENTIALS` with one `TLS_PARAMETERS` that disables every protocol not asked for; `SCH_USE_STRONG_CRYPTO`,
+`SCH_CRED_NO_DEFAULT_CREDS` and `ISC_REQ_USE_SUPPLIED_CREDS`, so that no client certificate is supplied unasked.
+
+**Trust.** `Trust::Platform` leaves validation to Schannel (`SCH_CRED_AUTO_CRED_VALIDATION`, the server name as target).
+`Trust::Caller` sets the two manual-validation flags and asks the caller's `Verifier` when the handshake function is
+satisfied, before the last token is released and before any application data. It is not `tlskit::auth::Authenticator`:
+that trait is given the handshake signature, which Schannel does not hand out. Observed against the crate's server: with
+validation off Schannel still refuses a server that does not hold the certificate's key; under TLS 1.2 the client's
+`Finished` has left before the verifier can run; under TLS 1.3 an alert made after a refusal is protected with keys the
+server does not yet read (`bad_record_mac` there), so none is sent.
+
+**After the handshake.** `DecryptMessage` gives `SEC_I_RENEGOTIATE` for a TLS 1.3 ticket or `KeyUpdate`; the buffer as
+it left it (not as it arrived, which fails with `SEC_E_DECRYPT_FAILURE`) goes back to `InitializeSecurityContext`. Under
+TLS 1.2 it is a renegotiation and is refused.
+
+**Client certificates.** A server that requires one gets none and refuses; `SEC_I_INCOMPLETE_CREDENTIALS` was not seen.
+
+**Left out.** A server (Schannel takes the server's key from a key store, and no test here may write one), DTLS, ALPN,
+client certificates, CNG keys, resumption control, key export, revocation flags, and a common front-end trait with the
+native engines. **Not tested:** that platform validation accepts a good chain, the TLS 1.2 renegotiation refusal, the
+refusals for missing context attributes or an unasked-for version (defensive), and any Windows other than the
+development machine's (Windows 11). The loopback tests run in `platforms.yml` (weekly), not in the required Linux CI.
 
 ## Principle
 
