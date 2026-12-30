@@ -1,10 +1,11 @@
-//! The TLS 1.3 server role (RFC 9846), a **test peer, not hardened for internet exposure**.
+//! The TLS 1.3 server role (RFC 9846).
 //!
-//! Decision D3 (`ROADMAP.md`): the server roles exist to give the loopback tests of the crate's own clients a real
-//! peer. The types are `pub` so that the tests (and the owner, who decides later whether this becomes supported API)
-//! can use them, but nothing here has been reviewed for hostile networks: there is no anti-replay state beyond the
-//! optional single-use ledger of the tickets and the stores the caller gives for 0-RTT, no rate limiting, and the
-//! caller supplies every random octet. Do not put it on the internet.
+//! A supported API (owner decision D32). **Not fully hardened**: there has been no external audit; the engine sets no
+//! timeout, rate limit or connection limit (the caller must); what a peer can make it spend is not capped in every
+//! case; there is no anti-replay state beyond the optional single-use ledger of the tickets and the stores the caller
+//! gives for 0-RTT; side channels are not assessed; and the caller supplies every random octet. Read the list in
+//! [`docs/notes/server-hardening.md`](https://github.com/b1tninja-labs/tlskit/blob/main/docs/notes/server-hardening.md)
+//! before serving an untrusted network.
 //!
 //! Two layers, as for the client:
 //!
@@ -117,6 +118,13 @@ pub trait Signer {
     /// PKCS#1 v1.5 and not SHA-1; [`ServerHandshake::new`] refuses those) and the client must have listed it in
     /// `signature_algorithms` (otherwise the handshake fails with `handshake_failure`).
     fn scheme(&self) -> SignatureScheme;
+
+    /// The modulus length in bits of an RSA key, `None` (the default) for any other key. A server refuses a signer
+    /// below [`crate::signer::MIN_SERVER_RSA_BITS`] when it is built; a signer of an RSA key that keeps the default
+    /// is not checked (the crate parses no certificate), so implement it.
+    fn rsa_modulus_bits(&self) -> Option<usize> {
+        None
+    }
 
     /// Signs `content`, the octets of RFC 9846 section 4.5.2 (64 spaces, the context string, a zero octet and the
     /// transcript hash), and returns the `signature` field as it goes on the wire: a DER `ECDSA-Sig-Value` for the
@@ -869,6 +877,7 @@ const fn alert(a: Alert) -> Error {
 fn alert_of(e: Error) -> Alert {
     match e {
         Error::Alert(a) => a,
+        crate::tls::RANDOM_FAILED => Alert::InternalError,
         Error::Truncated | Error::Invalid(_) | Error::TooLong(_) => Alert::DecodeError,
         Error::Unsupported(_) => Alert::HandshakeFailure,
     }
@@ -2245,6 +2254,7 @@ impl<S: Signer> ServerHandshake<S> {
         if !valid_in_certificate_verify(c.signer.scheme().0) {
             return Err(Error::Unsupported("signature scheme in CertificateVerify"));
         }
+        crate::signer::check_server_rsa(c.signer.rsa_modulus_bits())?;
         if c.server_names.iter().any(String::is_empty) {
             return Err(Error::Invalid("empty server name"));
         }
@@ -3742,8 +3752,8 @@ enum Skip {
     Proceed,
 }
 
-/// A TLS 1.3 server connection, sans-I/O: a [`ServerHandshake`] over the record layer. A test peer, see the module
-/// documentation.
+/// A TLS 1.3 server connection, sans-I/O: a [`ServerHandshake`] over the record layer. See the module documentation
+/// for what is not hardened.
 #[allow(clippy::struct_excessive_bools)] // independent facts, each read separately
 pub struct Server<S: Signer> {
     hs: ServerHandshake<S>,

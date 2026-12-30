@@ -360,14 +360,7 @@ fn dual_client<A: Authenticator>(now: u64, auth: A) -> dtls_dual::Client<A> {
         v13: client13_config(),
         v12: client12_config(),
     };
-    dtls_dual::Client::new(
-        config,
-        random::boxed(),
-        Box::new(random::fail_closed().0),
-        auth,
-        now,
-    )
-    .unwrap()
+    dtls_dual::Client::new(config, random::boxed(), random::boxed(), auth, now).unwrap()
 }
 
 /// Handshake, one echo, the server's `close_notify`, over `UdpDriver` at both ends.
@@ -530,10 +523,7 @@ impl AntiReplay for NoDefence {
 }
 
 fn server13_with_early_data(peer: SocketAddr) -> dtls13_server::Server<EcdsaSigner> {
-    let resumption = Resumption13::new(
-        TicketKey::new([0x5c; 32]),
-        Box::new(random::fail_closed().0),
-    );
+    let resumption = Resumption13::new(TicketKey::new([0x5c; 32]), random::boxed());
     server13(peer).with_psks(ServerPsk {
         resumption: Some(resumption),
         early_data: Some(EarlyDataPolicy::new(

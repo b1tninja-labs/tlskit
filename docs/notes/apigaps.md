@@ -35,8 +35,8 @@ against tlskit main 44a3490). Tests: `tests/apigaps.rs`; ROADMAP milestone M10.
    purpose. The salt is the digest length (what `sigverify` requires) and comes from a `tls::Random`; no RNG in the
    crate. `sigverify::Hasher` became `pub(crate)` and is reused. A 2048-bit key from `common::gen_key` is used (RFC 8448
    publishes no RSA private key).
-5. **Randomness** (gap 5). `tls::Random` stays the contract. New: `tls::FailClosedRandom` + `RandomFailure` for the four
-   engines with an infallible trait (caller must check the handle; the facade does), and
+5. **Randomness** (gap 5). `tls::Random` is the one contract (`tls12::Random` re-exports it since `ROADMAP.md` D30;
+   the zero-filling adapter for an infallible trait that this gap first added is gone). New:
    `ClientInputs::from_random`, `ServerInputs::from_random` for TLS 1.3. The facade's old private adapter and draw code
    were replaced by these, so the facade tests cover them too. No OS call anywhere; `docs/usage.md` section 2 says how a
    Windows caller supplies a source.
@@ -66,8 +66,6 @@ against tlskit main 44a3490). Tests: `tests/apigaps.rs`; ROADMAP milestone M10.
 | `ClientInputs::from_random` order swapped | `tls13_inputs_come_from_a_random_in_a_fixed_order` |
 | `ServerInputs::from_random` drops the P-384 secret | same |
 | curve scalar not checked | `a_scalar_the_curve_refuses_is_drawn_again` |
-| adapter not sticky (first run SURVIVED: the test source never recovered; test changed to a source that fails once) | `the_adapter_fails_closed_and_stays_failed` |
-| adapter does not zero | same |
 
 ## Unverified / open
 

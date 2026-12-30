@@ -34,7 +34,7 @@ use crate::auth::{
 };
 use crate::ct;
 use crate::dtls_frag::{Limits, Message};
-use crate::dtls_timer;
+use crate::dtls_timer::{self, LIFETIME_EXPIRED, Lifetime};
 use crate::dtls13_auth::{self, PhaClient, Request};
 use crate::dtls13_flight::{self, Kind, Link, LinkConfig};
 use crate::dtls13_handshake::{
@@ -234,6 +234,7 @@ enum St {
 #[allow(clippy::struct_excessive_bools)] // independent protocol flags
 pub struct Client<A: Authenticator> {
     conn: Conn,
+    lifetime: Lifetime,
     auth: A,
     cfg: Config,
     rng: Box<dyn Random + Send>,
@@ -459,8 +460,10 @@ impl<A: Authenticator> Client<A> {
             config.server_name.as_deref(),
             now_ms,
         )?;
+        let lifetime = Lifetime::new(&config.timer)?;
         let mut c = Self {
             conn,
+            lifetime,
             auth,
             cfg: config,
             rng,
@@ -496,6 +499,7 @@ impl<A: Authenticator> Client<A> {
             psk_first: false,
             first_hello: Vec::new(),
         };
+        c.lifetime.start(now_ms);
         let first = c.cfg.groups[0].0;
         c.add_share(first)?;
         c.send_client_hello(now_ms)?;
@@ -847,10 +851,14 @@ impl<A: Authenticator> Client<A> {
         if self.is_closed() {
             None
         } else {
-            [self.conn.link.next_deadline(), self.conn.rrc_deadline()]
-                .into_iter()
-                .flatten()
-                .min()
+            [
+                self.conn.link.next_deadline(),
+                self.conn.rrc_deadline(),
+                self.lifetime.deadline(self.st == St::Connected),
+            ]
+            .into_iter()
+            .flatten()
+            .min()
         }
     }
 
@@ -863,6 +871,9 @@ impl<A: Authenticator> Client<A> {
     pub fn handle_timeout(&mut self, now_ms: u64) -> Result<()> {
         if self.is_closed() {
             return Ok(());
+        }
+        if self.lifetime.expired(self.st == St::Connected, now_ms) {
+            return Err(self.expire());
         }
         self.conn.rrc_timeout(now_ms);
         match self.conn.link.handle_timeout(now_ms) {
@@ -888,6 +899,9 @@ impl<A: Authenticator> Client<A> {
             self.conn.repeat_alert();
             return Ok(());
         }
+        if self.lifetime.expired(self.st == St::Connected, now_ms) {
+            return Err(self.expire());
+        }
         if self.refused {
             return Err(self.conn.fail(Error::Alert(Alert::InternalError)));
         }
@@ -898,6 +912,19 @@ impl<A: Authenticator> Client<A> {
             },
             Err(e) => Err(self.conn.fail(e)),
         }
+    }
+
+    /// The handshake lifetime ran out: the association ends and nothing is sent, as when the budget is spent.
+    fn expire(&mut self) -> Error {
+        self.conn.phase = Phase::Dead;
+        self.conn.link.clear();
+        LIFETIME_EXPIRED
+    }
+
+    /// Whether the handshake lifetime has run out at `now_ms` (for the dual-stack client, which holds datagrams before
+    /// it hands them to an engine).
+    pub(crate) fn lifetime_expired(&self, now_ms: u64) -> bool {
+        self.lifetime.expired(self.st == St::Connected, now_ms)
     }
 
     fn process(&mut self, now: u64, datagram: &[u8]) -> Result<()> {

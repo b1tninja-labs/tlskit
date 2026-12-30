@@ -29,8 +29,7 @@ workspace (owner decision 2026-12-04; `docs/notes/workspace.md`).
   documentation; each `unsafe` block has a SAFETY comment. Failing calls cannot be provoked in a test, so the error paths
   are reviewed, not tested.
 - The glibc symbol `getrandom` needs glibc 2.25 or later (or musl); an older glibc fails at link time, not at run time.
-- `random`: `OsRandom` (`tls::Random`), `boxed()`, `fail_closed()` (the `FailClosedRandom` and `RandomFailure` pair for the
-  TLS 1.2 and DTLS engines), `client_inputs` and `server_inputs` (through `from_random`).
+- `random`: `OsRandom` (`tls::Random`), `boxed()`, `client_inputs` and `server_inputs` (through `from_random`).
 - `clock::MonotonicClock`: `Instant` based, `now_ms()` since creation, `Copy`. Create it before the engine and hand the same
   clock to the driver so both count from one origin (the DTLS client takes its start time).
 - `engine`: two small traits, `StreamEngine` (TLS over a stream) and `DatagramEngine` (DTLS), implemented directly for

@@ -45,9 +45,9 @@ Every `pub mod` of `src/lib.rs` is in the table (`tests/docs_sync.rs` fails when
 | Certificate keys and pins (feature `pki`) | `spki` (certificate to `sigverify` material, SHA-256 fingerprints and pins), `pin` (`SpkiPinAuthenticator`); with the private `base64` |
 | Support | `ct`, `error`, `wire` |
 | Record layer | `record` (TLS 1.2, TLS 1.3, DTLS 1.2) |
-| Client and server front ends | `tls` (one client and one test-peer server for TLS 1.3 and TLS 1.2) |
+| Client and server front ends | `tls` (one client and one server for TLS 1.3 and TLS 1.2) |
 | Handshake engines | `tls13` (client over messages and over records), `tls12` (client), `tls12_msg` (TLS 1.2 message codecs), `tls10` (deprecated TLS 1.0 and 1.1 client, opt-in only; with the private `tls10_msg` and `record_tls10`) |
-| Server test peers | `tls13_server`, `tls12_server`, `tls13_server_resume`, `tls12_server_resume`, `dtls_server` (not hardened for internet exposure, decision D3), `tls10_server` (the deprecated TLS 1.0 and 1.1 peer, same status), `signer` (ready-made RSA, ECDSA and ML-DSA signers for them) |
+| Servers | `tls13_server`, `tls12_server`, `tls13_server_resume`, `tls12_server_resume` (supported API, D32, not fully hardened); test peers: `dtls_server`, `tls10_server` (the deprecated TLS 1.0 and 1.1 peer), `signer` (ready-made RSA, ECDSA and ML-DSA signers for them) |
 | DTLS 1.2 | `dtls` (client engine over datagrams), `dtls_server` (server test peer), `dtls_assoc` (the caller-side association table of RFC 6347 section 4.2.8, with the lookup by Connection ID and the peer address rule of RFC 9146 section 6), `dtls_frag`, `dtls_cookie`, `dtls_timer` |
 | DTLS 1.3 | `dtls13` (the record layer: unified header, epochs and record numbers, record number encryption, AEAD protection, replay windows, usage limits), `dtls13_client` and `dtls13_server` (the handshake engines over datagrams: cookie exchange through a HelloRetryRequest, flights, ACK and retransmission, KeyUpdate, NewSessionTicket; the server is a test peer, decision D3), `dtls13_assoc` (the caller-side association table of RFC 9147 section 5.11), `dtls_dual` (the dual-stack DTLS 1.2 / 1.3 client and server), `dtls13_psk` (PSKs, resumption from tickets, 0-RTT early data and the server's ticket and replay policy, all opt-in; the private `dtls13_flight` is the flight layer and `dtls13_handshake` the shared hello codecs, key schedule and connection state) |
 | DTLS-SRTP | `srtp` (`use_srtp`, RFC 5764 and RFC 7714, and the split of the exported keys; no SRTP packet protection) |
@@ -171,7 +171,7 @@ kept in step with the directory:
 - `tls-facade.md`: the combined TLS 1.3 and TLS 1.2 client front end (`tls`) and its M9 rows.
 - `tls-facade2.md`: the second pass over the combined client: resumption through `tls::Client`, the exporter and channel bindings, the accessors, application KeyUpdate and the CLI over them.
 - `tls12.md`: the TLS 1.2 client engine and message codecs (`tls12`, `tls12_msg`).
-- `tls12-server.md`: the TLS 1.2 server as a test peer (`tls12_server`).
+- `tls12-server.md`: the TLS 1.2 server (`tls12_server`).
 - `tls12_resume.md`: TLS 1.2 resumption and the exporter in the client engine (`tls12`, a child module).
 - `review12.md`: independent review of the TLS 1.2 engines against the RFC text (`tests/review12.rs`).
 - `compliance-rfc5246.md`: the RFC 5246 conformance matrix (`docs/compliance/rfc5246.tsv`, `rfc5246-updates.tsv`), its sources, the tests it added and the mutation checks.
@@ -179,8 +179,8 @@ kept in step with the directory:
 - `mutations-tls13-ext.md`: the mutation record of `tls13-ext.md`, mutant to test (`tests/tls13_server.rs`, `tests/compliance_rfc9846.rs` and the files its rows name).
 - `tls13-optional-extensions.md`: the B6 leftovers, `supported_groups` in a server's EncryptedExtensions and `certificate_authorities` in a ClientHello and the server's chain choice: what was built, the triggers, the limits, the mutations tried, the owner decisions left.
 - `tls13.md`: the TLS 1.3 client engine (`tls13`): sources read, decisions, mutation checks.
-- `tls13-server.md`: the TLS 1.3 server role as a test peer (`tls13_server`): sources read, decisions, mutation checks.
-- `loopback.md`: server-side resumption of the test-peer servers and the loopback rows: sources read, decisions, mutation table.
+- `tls13-server.md`: the TLS 1.3 server role (`tls13_server`): sources read, decisions, mutation checks.
+- `loopback.md`: server-side resumption of the servers and the loopback rows: sources read, decisions, mutation table.
 - `tlskit-pki.md`: the member crate `tlskit-pki`, a thin adapter over `pemkit` and `x509kit`: key conversion, certificate keys and pins, the display-only summary; what moved out, decisions, requests for the pemkit and x509kit owners, mutation record.
 - `tlskit-io.md`: the member crate `tlskit-io`: operating-system entropy (`os`, the one `unsafe` module), the clock and the blocking TCP and UDP drivers; sources read, decisions, mutation checks.
 - `workspace.md`: the Cargo workspace: members, shared lints, the dependency and `unsafe` guards in `tests/smoke.rs`, CI, packaging.

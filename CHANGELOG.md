@@ -125,7 +125,7 @@ A bullet that names 0.1.1 as well says so. MD5 and SHA-1 also leave the TLS 1.2 
   moves the deadline: after it, `dtls_timer::Retransmitter::next_deadline` is the deadline that was running, not a
   later one. (The DTLS 1.3 engines had the same defect: they now follow the
   same rule for a repeated hello and for an `ACK` that names nothing new, take a plaintext `ACK` of a ClientHello as a hint
-  that does not stop its timer (a declared departure from RFC 9147 section 7.2 paragraph 1, open owner decision D28),
+  that does not stop its timer (a declared departure from RFC 9147 section 7.2 paragraph 1, owner decision D28),
   accept a `KeyUpdate`
   only under the newest receive keys, and count `RequestConnectionId` messages since their last answer instead of for
   the life of the association.)
@@ -142,8 +142,11 @@ A bullet that names 0.1.1 as well says so. MD5 and SHA-1 also leave the TLS 1.2 
   access for group or others is narrowed to 0600 before anything is appended.
 * `tlskit listen` and `tlskit dtls listen` ignored a failure of the operating-system random source, after which the
   engines work from zero octets (a ticket nonce, an ephemeral key, a CBC IV). A connection during which the source
-  failed now sends nothing more and is dropped. The library's `tls12::Random` trait is unchanged: a caller of the
-  engines must still watch `RandomFailure`.
+  failed is answered with `internal_error` at most and is dropped.
+* In the library a failed random source did not reach the TLS 1.2, TLS 1.0/1.1 and DTLS 1.2 engines or the ticket
+  issuers except as zero octets and a flag the caller had to watch (`tls::FailClosedRandom`), and a caller that did not
+  watch it sent a zero random, ephemeral key, CBC IV or ticket nonce. Every draw now returns its failure and the engine
+  ends (see Breaking changes).
 * The CLI wipes the secrets of a stored session when it drops them, and the listener holds its ticket key in one place
   that is wiped.
 
@@ -177,6 +180,25 @@ The DTLS 1.3 server engines and the association table (found by the audit of 202
 
 ### Breaking changes
 
+`tlskit`, DTLS handshake lifetime (D36):
+
+* `dtls_timer::Config` has a new public field `handshake_lifetime_ms` (default `None`). Code that builds one with a full
+  struct literal, without `..Default::default()`, must add it.
+Randomness is fallible everywhere (`ROADMAP.md` D30):
+
+| Was (0.2.0) | Is | What a caller does |
+|---|---|---|
+| `tls12::Random` (also `tls10::Random`), its own trait, `fn fill(&mut self, out)` | a re-export of `tls::Random`: `fn fill(&mut self, out) -> Result<(), RandomError>` | return the failure; a type that implemented both traits keeps one impl |
+| `record::Entropy::fill(&mut self, out)`, implemented for `FnMut(&mut [u8])` | returns `Result<(), RandomError>`; implemented for `FnMut(&mut [u8]) -> Result<(), RandomError>` | end a closure with `Ok(())` |
+| `tls::FailClosedRandom`, `tls::RandomFailure` | removed | pass the source to the engine; stop polling |
+| `tlskit_io::random::fail_closed()` | removed | `tlskit_io::random::boxed()` |
+| `tlskit_cli::secrets::Guarded` | removed | use the engine itself |
+
+A failed draw makes the call return `Error::Invalid("random source failed")` (`Error::Alert(InternalError)` from the
+TLS 1.3 record engines), queues a fatal `internal_error` where one can still be protected, and ends the connection;
+nothing computed from the draw is sent. A TLS 1.3 or DTLS 1.3 handshake that failed this way reported `decode_error`
+before. A CBC connection whose source fails cannot write even the alert.
+
 `tlskit`, DTLS-SRTP:
 
 * `dtls::Config`, `dtls_server::Config`, `dtls13_client::Config` and `dtls13_server::Config` have a new public field
@@ -205,7 +227,7 @@ The DTLS 1.3 server engines and the association table (found by the audit of 202
   authenticator judges such a leaf), and an RSA key whose `dp`, `dq` or `qinv` disagree with the rest is refused.
 * The re-exported primitives take more than they did. `rsa::RsaPublicKey` and `RsaPrivateKey` have no 1024-bit floor
   and no 256-bit exponent cap (the library's own limits still hold for a peer's key in `sigverify` and in RSA key
-  transport, and for a key `tlskit-pki` loads; a key you build yourself for a signer or a server is not checked). The
+  transport, and for a key `tlskit-pki` loads; a server's key has the 2048-bit floor below). The
   GCM types accept any non-empty nonce, and their `seal_detached` and `open_detached` accept tags of 4, 8 and 12 to 16
   octets: a caller of `open_detached` must fix the tag length itself. `hkdf::expand` accepts a PRK shorter than the hash.
 
@@ -221,8 +243,6 @@ New public fields on structs that are not `non_exhaustive` (a struct literal tha
 | `tlskit` | `tls13_server::CredentialInfo` | `issuers` |
 | `tlskit` | `tls13_server::CredentialRequest` | `certificate_authorities` |
 | `tlskit` | `tls13_server::ServerCredential` | `issuers`, `sct_list` |
-| `tlskit-cli` | `common::ClientSettings` | `sct` |
-| `tlskit-cli` | `trust::AuthRecord` | `staples` |
 
 New variants of enums that are not `non_exhaustive` (an exhaustive `match` needs new arms):
 
@@ -231,14 +251,18 @@ New variants of enums that are not `non_exhaustive` (an exhaustive `match` needs
 | `tlskit` | `dtls13_assoc::Delivery` | `Ignored`, `Stateless` |
 | `tlskit` | `tls13::ClientExtension` | `CertificateAuthorities` |
 | `tlskit` | `tls13_server::ServerExtension` | `SupportedGroups` |
-| `tlskit-cli` | `json::Json` | `Int` |
 
-Also: the trait `tlskit_cli::connect::View` has a new required method, `handshake_detail`; and `tlskit_cli::inspect::cert_spec`
-and `run_cert` moved to `tlskit_cli::cert::spec` and `run`.
+The library of `tlskit-cli` is not a supported API (it is hidden from the documentation), so its changes are not listed
+here.
 
-The library of `tlskit-cli` is declared to have no stable API (and is hidden from the documentation).
-`tlskit_cli::trust::AcceptAny` is now `InsecureAcceptAny`, and `tlskit_cli::session::Stored` implements `Drop` (its
-fields can no longer be moved out by a pattern).
+**A server's RSA key needs a 2048-bit modulus** (RFC 9325 section 4.5; 0.2.0 took 1024). `tls13_server`, `tls12_server`,
+the DTLS servers and the facade built on them answer a smaller one with `Error::Invalid` when the server is built, the RSA
+key transport key of a `tls12_server::Credential` included; `tlskit_pki::credential::Credential::server`, `tlskit listen`
+and `tlskit dtls listen` refuse it too. The signer traits `tls13_server::Signer` and `tls12_server::Signer` have a new
+method `rsa_modulus_bits` with a default of `None`: a signer of your own over an RSA key is checked only if it says the
+size. New: `signer::MIN_SERVER_RSA_BITS` and `Credential::check_server_key`. Unchanged: client keys, CA keys, what a
+client accepts from a server (1024 bits still; the RFC puts its requirement on the server) and the TLS 1.0/1.1 test
+peer `tls10_server`, which serves a protocol the RFC forbids altogether.
 
 **MD5 and SHA-1 are out of the TLS 1.2 server's handshake signatures** (RFC 9155; no signature of a public item changes,
 the behaviour does). A caller's `tls12_server::Signer` that lists `rsa_pkcs1_sha1` (0x0201), `ecdsa_sha1` (0x0203) or an MD5
@@ -321,6 +345,22 @@ Behaviour of the command line (`tlskit-cli`), for scripts that read its argument
   `--timeout`: an address that neither answers nor refuses still uses it up. `dtls connect` takes the first, as before.
 
 ### Added
+
+* An absolute DTLS handshake lifetime, off by default (`dtls_timer::Config::handshake_lifetime_ms`, D36), for the DTLS
+  1.2 and 1.3 clients and servers and the dual-stack ends, in the caller's `now_ms`. A client counts from its creation,
+  a server from the first state it keeps. At the deadline the association ends with `Error::Invalid` and no alert.
+  `dtls_timer::SUGGESTED_HANDSHAKE_LIFETIME_MS` (60 s) is a suggested value.
+* The server roles `tls::Server`, `tls13_server` and `tls12_server` are a supported API (D32); what is still not
+  hardened is listed in `docs/notes/server-hardening.md`. `tls10_server` and the DTLS servers remain test peers.
+* `tlskit_pki::chain`: `ChainAuthenticator`, an `Authenticator` that validates the peer's chain to the caller's
+  `TrustAnchors` with the first-party `certpath` (path building, validity at the caller's time, key usage and extended
+  key usage, name constraints), matches the server's name (refusing a connection without one unless told otherwise),
+  checks the handshake signature and judges a stapled OCSP response, with the alert for each refusal and the reason
+  through `Rejections`. It also judges a client's chain for a server.
+* `tlskit connect` and `dtls connect`: `--ca-file FILE`, and `--roots PATH`, which used to be refused, validate the chain
+  and the name to those certificates. `--pin` beside them means both. `--system-roots` stays refused (`ROADMAP.md` D37).
+* **`tlskit-pki` now depends on `certpath`** (a sibling checkout for a build from source). It cannot be published until
+  a `certpath` it builds against is confirmed to be on crates.io (`docs/publishing.md`).
 
 * `dtls13_assoc::AssociationTable::with_connection_id_len` (default off): the DTLS 1.3 table finds an association by the
   Connection ID of its records, including IDs issued later with `NewConnectionId`, so it survives an address change. Only
@@ -569,8 +609,6 @@ New public fields on structs that are not `non_exhaustive` (a struct literal tha
 | `tlskit` | `tls13::ExtraSecrets` | `kem_secrets` |
 | `tlskit` | `tls13_resume::PskConfig` | `with_certificate` |
 | `tlskit` | `tls13_server::ServerConfig` | `client_certificate_types`, `unrecognized_name` |
-| `tlskit-cli` | `common::ClientSettings` | `cnsa2`, `external_psk`, `ocsp` |
-| `tlskit-cli` | `trust::AuthRecord` | `ocsp` |
 
 New variants of enums that are not `non_exhaustive` (an exhaustive `match` needs new arms):
 
@@ -585,10 +623,11 @@ New variants of enums that are not `non_exhaustive` (an exhaustive `match` needs
 | `tlskit-pki` | `key::PrivateKey` | `MlDsa`, `P521`, `RsaPss` |
 | `tlskit-pki` | `spki::PublicKey` | `MlDsa`, `RsaPss` |
 
-Also: the trait `tlskit_cli::connect::View` has a new required method, `external_psk`.
-
 ### Added
 
+* An interoperability test with the system's `openssl` over loopback, both ways, TLS 1.2 and 1.3
+  (`tlskit-cli/tests/interop.rs`); it runs only when `TLSKIT_INTEROP` is set.
+* A weekly scheduled workflow (`platforms.yml`) runs `cargo test --workspace` on Windows and macOS.
 * `tlskit` has a feature `pki`, off by default: the modules `tlskit::spki` (a certificate's public key, SHA-256
   fingerprints and pins) and `tlskit::pin`, and the optional first-party dependency `x509kit`. `tlskit-pki` turns it on
   and re-exports both; its `spki` functions keep their signatures and error type. **Releasing it needs an `x509kit`

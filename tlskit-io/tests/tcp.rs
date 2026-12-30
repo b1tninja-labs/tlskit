@@ -83,7 +83,7 @@ fn client12() -> tls12::Client<AcceptAll> {
         groups: vec![Group12::SECP256R1],
         ..Config12::default()
     };
-    tls12::Client::new(cfg, Box::new(random::fail_closed().0), AcceptAll).unwrap()
+    tls12::Client::new(cfg, random::boxed(), AcceptAll).unwrap()
 }
 
 /// Hello, a large write that spans records and TCP segments, a close, and everything echoed back in order.

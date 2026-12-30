@@ -38,6 +38,15 @@ none of them read for this module). Nine errata are on file for RFC 6347 and non
 - The RFC's reset-after-idleness is not implemented; the timer resets on the next flight (a lossless exchange).
 - Time never panics: `saturating_*` everywhere, a backwards `now_ms` fires nothing, one call fires at most one expiry.
 
+## The handshake lifetime (D36)
+
+`Config::handshake_lifetime_ms` is read by the engines, not by `Retransmitter`: a retransmission budget counts timer
+expiries of one flight, so a peer that sends the next piece now and then can stretch a handshake far past it. The limit
+is off by default. `SUGGESTED_HANDSHAKE_LIFETIME_MS` (60 s) is this crate's choice: with the default timer one flight is
+retransmitted at 1, 3, 7, 15 and 31 seconds before it. A server's clock starts with its first state, so the stateless
+cookie exchange and a partial `ClientHello` are outside it (the association table bounds those). Tests:
+`tests/dtls13_rest.rs` (`*_lifetime*`).
+
 ## Mutation checks (each applied once, run, reverted)
 
 | Mutation | Failed tests |

@@ -1,9 +1,10 @@
 //! `tlskit roots`, and the sources `--roots PATH` and `--system-roots` name: what loads, every way a source fails with
-//! its reason code and exit code, the bounds, the choice of a system location, and the refusal of `--roots` on
-//! `connect` while no path validator is a dependency (`ROADMAP.md` D26).
+//! its reason code and exit code, the bounds, the choice of a system location, and the refusal of `--system-roots` on
+//! `connect`; and `connect --ca-file` and `--roots`, which validate the chain the server sends (`ROADMAP.md` D31,
+//! D37).
 //!
-//! The certificates are the fixtures of `tests/data`; the peer of the `connect` tests is `tlskit listen`. Nothing here
-//! validates a chain: the stubs at the end name what is not built. No third-party peer is involved.
+//! The certificates are the fixtures of `tests/data`, and for the chains those of `tlskit-pki`; the peer of the
+//! `connect` tests is `tlskit listen`. No third-party peer is involved.
 
 #![allow(
     clippy::many_single_char_names,
@@ -842,11 +843,12 @@ fn roots_is_a_command_with_help_and_strict_flags() {
 }
 
 #[test]
-fn connect_refuses_roots_before_any_connection_and_never_lets_a_pin_stand_in() {
+fn connect_refuses_system_roots_before_any_connection_and_never_lets_a_pin_stand_in() {
     let dir = temp_dir("connect");
     let bundle = dir.join("ca.pem");
     fs::write(&bundle, pem("p256.crt.pem")).unwrap();
     let bundle = s(&bundle);
+    let directory = s(&dir);
 
     // A socket that counts who connects: nobody may.
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -857,23 +859,32 @@ fn connect_refuses_roots_before_any_connection_and_never_lets_a_pin_stand_in() {
         || {
             let mut runs = Vec::new();
             for args in [
-                vec!["connect", target.as_str(), "--roots", bundle.as_str()],
                 vec!["connect", target.as_str(), "--system-roots"],
+                vec!["connect", target.as_str(), "--system-roots", "--insecure"],
                 vec![
                     "connect",
                     target.as_str(),
-                    "--roots",
+                    "--system-roots",
+                    "--ca-file",
+                    bundle.as_str(),
+                ],
+                vec!["dtls", "connect", target.as_str(), "--system-roots"],
+                vec![
+                    "connect",
+                    target.as_str(),
+                    "--ca-file",
                     bundle.as_str(),
                     "--insecure",
                 ],
                 vec![
-                    "dtls",
                     "connect",
                     target.as_str(),
+                    "--ca-file",
+                    bundle.as_str(),
                     "--roots",
                     bundle.as_str(),
                 ],
-                vec!["dtls", "connect", target.as_str(), "--system-roots"],
+                vec!["connect", target.as_str(), "--ca-file", directory.as_str()],
             ] {
                 let mut json = args.clone();
                 json.push("--json");
@@ -886,15 +897,16 @@ fn connect_refuses_roots_before_any_connection_and_never_lets_a_pin_stand_in() {
     for (args, text, json) in runs {
         assert_eq!(text.code, 2, "{args:?}");
         assert_eq!(text.stdout, "", "{args:?}");
-        assert!(
-            text.stderr.contains("ROADMAP.md D26"),
-            "{args:?}: {}",
-            text.stderr
-        );
-        assert!(
-            text.stderr
-                .contains("Nothing was connected and nothing was trusted")
-        );
+        if args.contains(&"--system-roots") {
+            assert!(
+                text.stderr.contains("ROADMAP.md D37")
+                    && text
+                        .stderr
+                        .contains("Nothing was connected and nothing was trusted"),
+                "{args:?}: {}",
+                text.stderr
+            );
+        }
         let result = json_lines(&json.stdout).pop().expect("a result line");
         assert_eq!(field(&result, "outcome"), Some("usage"), "{args:?}");
         assert_eq!(num(&result, "exit_code"), Some(2.0));
@@ -917,47 +929,269 @@ fn connect_refuses_roots_before_any_connection_and_never_lets_a_pin_stand_in() {
         None,
     );
     assert_eq!(pinned.code, 0, "the pin alone connects: {}", pinned.stderr);
-    for extra in [&["--roots", bundle.as_str()][..], &["--system-roots"]] {
-        let target = server.target();
-        let mut args = vec![
-            "connect",
-            target.as_str(),
-            "--pin",
-            pin.as_str(),
-            "--send",
-            "x",
-        ];
-        args.extend_from_slice(extra);
-        let r = run(&args, None);
-        assert_eq!(r.code, 2, "{extra:?}: {}", r.stderr);
-        assert_eq!(r.stdout, "");
-    }
+    let target = server.target();
+    let mut args = vec![
+        "connect",
+        target.as_str(),
+        "--pin",
+        pin.as_str(),
+        "--send",
+        "x",
+    ];
+    args.push("--system-roots");
+    let r = run(&args, None);
+    assert_eq!(r.code, 2, "{}", r.stderr);
+    assert_eq!(r.stdout, "");
 
     // The help says what the flags do today.
     let h = run(&["connect", "--help"], None).stdout;
     assert!(
-        h.contains("--roots PATH") && h.contains("NOT AVAILABLE YET"),
+        h.contains("--ca-file FILE") && h.contains("--roots PATH") && h.contains("NOT AVAILABLE"),
         "{h}"
     );
     let _ = fs::remove_dir_all(dir);
 }
 
-#[test]
-#[ignore = "not implemented: the first-party path validator certpath is not a dependency tlskit-cli may take (tests/smoke.rs SIBLINGS, ROADMAP.md D26, owner decision)"]
-fn connect_validates_the_chain_to_the_roots() {}
+/// A fixture of the chain tests of `tlskit-pki` (`data/chain/generate.sh` says how they were made). They are valid
+/// from 2020 to 2050, and the tool validates at this machine's clock.
+fn chain_data(name: &str) -> String {
+    s(&Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../tlskit-pki/tests/data/chain")
+        .join(name))
+}
+
+/// A `tlskit listen` (or `dtls listen`) that sends the certificates `names`, leaf first.
+fn serving(command: &[&str], dir: &Path, names: &[&str]) -> Listener {
+    let chain: String = names
+        .iter()
+        .map(|n| fs::read_to_string(chain_data(&format!("{n}.crt.pem"))).unwrap())
+        .collect();
+    let file = dir.join(format!("{}.chain.pem", names.join("-")));
+    fs::write(&file, chain).unwrap();
+    let file = s(&file);
+    let key = chain_data("leaf.pk8.pem");
+    let mut args = command.to_vec();
+    args.extend(["0", "--cert", &file, "--key", &key]);
+    Listener::start(&args)
+}
+
+/// One `connect --json`, with the name `good.example.test` unless `args` give another: the exit code, the last line
+/// (`result`) and the text of both streams.
+fn verified(command: &[&str], target: &str, args: &[&str]) -> (i32, J, String) {
+    let mut all = command.to_vec();
+    all.push(target);
+    all.extend_from_slice(args);
+    if !args.contains(&"--sni") {
+        all.extend(["--sni", "good.example.test"]);
+    }
+    all.extend(["--send", "x", "--json", "--timeout", support::HANG_SECS]);
+    let r = run(&all, None);
+    let result = json_lines(&r.stdout)
+        .pop()
+        .unwrap_or_else(|| panic!("no result: {} {}", r.stdout, r.stderr));
+    (r.code, result, format!("{}{}", r.stdout, r.stderr))
+}
+
+fn refused_as(got: &(i32, J, String), reason: &str) {
+    let (code, result, text) = got;
+    assert_eq!(*code, 3, "{reason}: {text}");
+    assert_eq!(field(result, "outcome"), Some("trust_failure"), "{text}");
+    assert_eq!(field(result, "reason"), Some(reason), "{text}");
+    assert!(!text.contains("--pin sha256:"), "no pin is offered: {text}");
+}
 
 #[test]
-#[ignore = "not implemented: needs chain validation (ROADMAP.md D26); the reason codes of a refused chain are designed in docs/notes/cli-trust-roots.md"]
-fn a_refused_chain_has_a_specific_reason_in_text_and_json() {}
+fn connect_validates_the_chain_to_the_roots() {
+    let dir = temp_dir("validate");
+    let roots = temp_dir("validate-roots");
+    fs::copy(chain_data("root.crt.pem"), roots.join("root.pem")).unwrap();
+    let (root, other, roots_dir) = (
+        chain_data("root.crt.pem"),
+        chain_data("other.crt.pem"),
+        s(&roots),
+    );
+    for version in ["1.3", "1.2"] {
+        let server = serving(&["listen"], &dir, &["good", "int"]);
+        let target = server.target();
+        for anchors in [["--ca-file", &root], ["--roots", &roots_dir]] {
+            let mut args = anchors.to_vec();
+            args.extend(["--min-version", version, "--max-version", version]);
+            let (code, result, text) = verified(&["connect"], &target, &args);
+            assert_eq!(code, 0, "{version} {anchors:?}: {text}");
+            assert_eq!(field(&result, "trust"), Some("validated"), "{text}");
+        }
+        refused_as(
+            &verified(
+                &["connect"],
+                &target,
+                &[
+                    "--ca-file",
+                    &other,
+                    "--min-version",
+                    version,
+                    "--max-version",
+                    version,
+                ],
+            ),
+            "unknown_issuer",
+        );
+    }
+    for (anchor, code) in [(&root, 0), (&other, 3)] {
+        let server = serving(&["dtls", "listen"], &dir, &["good", "int"]);
+        let got = verified(
+            &["dtls", "connect"],
+            &server.target(),
+            &["--ca-file", anchor],
+        );
+        assert_eq!(got.0, code, "{}", got.2);
+    }
+    let _ = fs::remove_dir_all(dir);
+    let _ = fs::remove_dir_all(roots);
+}
 
 #[test]
-#[ignore = "not implemented: needs chain validation (ROADMAP.md D26); RFC 9525 sections 6.3 and 6.4 are the rules"]
-fn the_name_or_address_is_matched_against_subject_alt_name() {}
+fn a_refused_chain_has_a_specific_reason_in_text_and_json() {
+    let dir = temp_dir("reasons");
+    let root = chain_data("root.crt.pem");
+    for (chain, reason, certificate) in [
+        (&["expired", "int"][..], "expired", Some(0.0)),
+        (&["future", "int"][..], "not_yet_valid", Some(0.0)),
+        (&["client-eku", "int"][..], "wrong_purpose", Some(0.0)),
+        (
+            &["constrained", "nc"][..],
+            "name_constraint_violation",
+            Some(0.0),
+        ),
+        (&["good"][..], "unknown_issuer", None),
+    ] {
+        let server = serving(&["listen"], &dir, chain);
+        let got = verified(&["connect"], &server.target(), &["--ca-file", &root]);
+        refused_as(&got, reason);
+        assert_eq!(num(&got.1, "certificate"), certificate, "{}", got.2);
+        // The text of a run without `--json` says why, too.
+        let r = run(
+            &[
+                "connect",
+                &server.target(),
+                "--ca-file",
+                &root,
+                "--sni",
+                "good.example.test",
+                "--send",
+                "x",
+            ],
+            None,
+        );
+        assert_eq!(r.code, 3, "{}", r.stderr);
+        assert!(r.stderr.contains("tlskit: "), "{}", r.stderr);
+    }
+    let _ = fs::remove_dir_all(dir);
+}
 
 #[test]
-#[ignore = "not implemented: needs chain validation (ROADMAP.md D26); today --roots is refused, with or without --pin"]
-fn a_pin_and_roots_together_must_both_hold() {}
+fn the_name_or_address_is_matched_against_subject_alt_name() {
+    let dir = temp_dir("names");
+    let root = chain_data("root.crt.pem");
+    let server = serving(&["listen"], &dir, &["good", "int"]);
+    let target = server.target();
+    for name in ["192.0.2.1", "good.example.test"] {
+        let got = verified(&["connect"], &target, &["--ca-file", &root, "--sni", name]);
+        assert_eq!(got.0, 0, "{name}: {}", got.2);
+    }
+    for name in ["bad.example.test", "192.0.2.2"] {
+        let got = verified(&["connect"], &target, &["--ca-file", &root, "--sni", name]);
+        refused_as(&got, "name_mismatch");
+    }
+    // Without `--sni` the name is the HOST typed, here an address the certificate does not have.
+    let r = run(
+        &["connect", &target, "--ca-file", &root, "--send", "x"],
+        None,
+    );
+    assert_eq!(r.code, 3, "{}", r.stderr);
+    assert!(r.stderr.contains("does not match"), "{}", r.stderr);
+    let _ = fs::remove_dir_all(dir);
+}
 
 #[test]
-#[ignore = "not implemented: needs chain validation (ROADMAP.md D26); a validated connection must say that revocation was not checked"]
-fn a_validated_connection_says_revocation_was_not_checked() {}
+fn a_pin_and_roots_together_must_both_hold() {
+    let dir = temp_dir("both");
+    let (root, other) = (chain_data("root.crt.pem"), chain_data("other.crt.pem"));
+    let server = serving(&["listen"], &dir, &["good", "int"]);
+    let target = server.target();
+    let right = run(&["cert", &chain_data("good.crt.pem")], None)
+        .stdout
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("pin:").map(|p| p.trim().to_owned()))
+        .expect("a pin line");
+    let wrong = format!("sha256:{}", "00".repeat(32));
+    let got = verified(
+        &["connect"],
+        &target,
+        &["--ca-file", &root, "--pin", &right],
+    );
+    assert_eq!(got.0, 0, "{}", got.2);
+    let got = verified(
+        &["connect"],
+        &target,
+        &["--ca-file", &root, "--pin", &wrong],
+    );
+    refused_as(&got, "pin_mismatch");
+    let got = verified(
+        &["connect"],
+        &target,
+        &["--ca-file", &other, "--pin", &right],
+    );
+    refused_as(&got, "unknown_issuer");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_validated_connection_says_revocation_was_not_checked() {
+    let dir = temp_dir("revocation");
+    let root = chain_data("root.crt.pem");
+    let server = serving(&["listen"], &dir, &["good", "int"]);
+    let got = verified(&["connect"], &server.target(), &["--ca-file", &root]);
+    assert_eq!(got.0, 0, "{}", got.2);
+    assert_eq!(
+        field(&got.1, "revocation"),
+        Some("not_checked"),
+        "{}",
+        got.2
+    );
+    let r = run(
+        &[
+            "connect",
+            &server.target(),
+            "--ca-file",
+            &root,
+            "--sni",
+            "good.example.test",
+            "--send",
+            "x",
+        ],
+        None,
+    );
+    assert!(r.stderr.contains("revocation NOT checked"), "{}", r.stderr);
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// A resumed handshake validates nothing, so a session is offered only under the anchors it was made under.
+#[test]
+fn a_session_made_under_other_anchors_is_not_resumed() {
+    let dir = temp_dir("resume");
+    let (root, other) = (chain_data("root.crt.pem"), chain_data("other.crt.pem"));
+    let session = s(&dir.join("session"));
+    let server = serving(&["listen"], &dir, &["good", "int"]);
+    let target = server.target();
+    let with = |anchor: &str| {
+        verified(
+            &["connect"],
+            &target,
+            &["--ca-file", anchor, "--session-file", &session],
+        )
+    };
+    let first = with(&root);
+    assert_eq!(first.0, 0, "{}", first.2);
+    refused_as(&with(&other), "unknown_issuer");
+    let _ = fs::remove_dir_all(dir);
+}

@@ -438,6 +438,7 @@ fn tls12_seed_records(s: Tls12Suite, protected: bool) -> Vec<Vec<u8>> {
         for (i, x) in b.iter_mut().enumerate() {
             *x = 0x5a ^ i as u8;
         }
+        Ok(())
     }));
     if protected {
         tx.install(&tls12_keys(s, 3)).unwrap();

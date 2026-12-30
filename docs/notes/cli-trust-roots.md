@@ -1,43 +1,21 @@
 # Trust anchors for the command line: `tlskit roots`, `--roots`, `--system-roots` (branch `cli-trust-roots`, 2026-12-25)
 
 The goal of the branch was a verified connection as the normal case of `tlskit connect`: a chain built and validated to
-trust anchors the caller names, the server's name matched, and a specific reason when it is refused. **Half of that is
-built. The half that decides trust is not, and the reason is a dependency rule, not missing code.**
+trust anchors the caller names, the server's name matched, and a specific reason when it is refused. The loading half was
+built on 2026-12-25; **the validating half on 2026-12-29** (`ROADMAP.md` D31: `tlskit_pki::chain` over `certpath`).
 
-## What stopped the validating half
+## The validating half
 
-Path validation exists first-party: `certpath` (`D:\code\certpath`, version 0.1.0, on crates.io: `cargo search certpath`
-on 2026-12-25 lists it). Read there, read-only: `certpath::validate` (RFC 5280 section 6.1 with validity, basic constraints,
-path length, key usage, name constraints, policies), `certpath::path_build::find` (building a path from the chain a server
-sent and a pool of anchors), `certpath::usage::check_purpose` (extended key usage of the target), `certpath::hostname::verify`
-(RFC 9525, wildcards as an option of the caller) and the trait `certpath::SignatureVerifier`, whose implementation over
-`tlskit::sigverify` is the unpublished extra `certpath-tlskit`.
-
-`tlskit-cli` may not name it. `tests/smoke.rs` allows a non-core member exactly two crates outside the workspace
-(`SIBLINGS`: `pemkit` and `x509kit`, by the paths `../../pemkit` and `../../x509kit`), CI checks out exactly `berkit`, `pemkit`
-and `x509kit` beside the repository (`CI_CHECKOUTS`), and `ROADMAP.md` D26 is the open owner decision about precisely this:
-whether a validating command line lives in `tlskit-cli` with `certpath` as a dependency, or in `certpath`. Its
-recommendation is the second. So this branch did not add the dependency and did not write a second validator inside the
-command line: a path validator that only the tool has, with a fraction of `certpath`'s tests, would be the thing that prints
-"trusted".
-
-What the owner has to decide for `connect --roots` to validate (any one of these):
-
-1. **`certpath` becomes an allowed sibling of `tlskit-cli`.** Then: `("certpath", "../../certpath")` in `SIBLINGS` and
-   `"certpath"` in `CI_CHECKOUTS` of `tests/smoke.rs`; a checkout step for `b1tninja-labs/certpath` in every workflow job
-   that runs cargo (the repository is private today, `docs/notes/workspace.md`, so either it is made public as `pemkit`
-   and `x509kit` were, or the jobs get a token); `certpath = { version = "0.1.0", path = "../../certpath" }` in
-   `tlskit-cli/Cargo.toml`; AGENTS.md invariant 1 and `docs/notes/workspace.md` reworded. Cargo then reads the manifests of
-   `certpath`'s own workspace members too (`extras/*`), which name `../../../tlskit`: the layout already satisfies that.
-   The signature adapter is about fifty lines over `tlskit::sigverify` and can live in `tlskit-cli` (the extra
-   `certpath-tlskit` is `publish = false` and would be a second new dependency).
-2. **The validating command lives in `certpath`** (`extras/certpath-cli` already exists), as D26 recommends, and
-   `tlskit connect` keeps pins only. Then the `[open]` rows below are closed as "not here" and the two refused flags are
-   removed from `connect`.
-3. **A new member** (`tlskit-trust` of D25) that owns anchors and validation, with the same sibling question.
-
-The five `#[ignore = "not implemented: ..."]` stubs in `tlskit-cli/tests/roots.rs` are the `[open]` rows of `ROADMAP.md` M11
-that wait for this.
+* `connect` and `dtls connect` take `--ca-file FILE` or `--roots PATH`. The anchors are read before any connection (the
+  `roots_*` reasons below). The chain is validated at this machine's clock for `--sni`, or else the HOST as typed.
+* `--pin` beside them means both. `--insecure` beside them is a usage error.
+* A refusal is exit 3, `outcome` `trust_failure`, with `reason` (`tlskit_pki::chain::Rejection::code`, or `pin_mismatch`)
+  and `certificate` (0 is the leaf, null when no one certificate is at fault). No `--pin` line is offered then.
+* A success reports `"trust":"validated"` and `"revocation"`: `not_checked`, or `stapled_good`.
+* A session is stored with the digest of the anchors and pins, and offered only under the same.
+* **`--system-roots` stays refused** (exit 2). D37 leaves path validation for the system's roots in `certpath`, so
+  `tlskit` validates only to anchors the caller names. `--roots PATH` is such a name, even when the path happens to be a
+  system bundle.
 
 ## What is built
 

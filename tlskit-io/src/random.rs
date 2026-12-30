@@ -1,7 +1,7 @@
 //! The operating-system source as a [`tlskit::tls::Random`], and the per-connection inputs of each engine built from it.
 
 use tlskit::Result;
-use tlskit::tls::{FailClosedRandom, Random, RandomError, RandomFailure};
+use tlskit::tls::{Random, RandomError};
 use tlskit::tls13::{ClientInputs, NamedGroup};
 use tlskit::tls13_server::ServerInputs;
 
@@ -21,14 +21,6 @@ impl Random for OsRandom {
 #[must_use]
 pub fn boxed() -> Box<dyn Random + Send> {
     Box::new(OsRandom)
-}
-
-/// The adapter the TLS 1.2 and DTLS engines take (their own trait cannot fail) over [`OsRandom`], and the handle
-/// that tells whether the system call ever failed. The caller must check [`RandomFailure::has_failed`] after each
-/// call into the engine, as `tlskit::tls::FailClosedRandom` documents.
-#[must_use]
-pub fn fail_closed() -> (FailClosedRandom, RandomFailure) {
-    FailClosedRandom::new(boxed())
 }
 
 /// The inputs of a TLS 1.3 client connection, one secret per group in `key_share_groups`.

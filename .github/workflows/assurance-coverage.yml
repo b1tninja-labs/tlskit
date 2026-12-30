@@ -11,10 +11,10 @@ permissions:
   contents: read
 env:
   CARGO_TERM_COLOR: always
-# Sibling layout (docs/notes/workspace.md, "CI"): `tlskit-pki` depends on the private first-party repositories berkit, pemkit and
+# Sibling layout (docs/notes/workspace.md, "CI"): `tlskit-pki` depends on the public first-party repositories berkit, certpath, pemkit and
 # x509kit by relative path, and cargo loads every member's path dependencies even for `-p tlskit`, so EVERY job that runs cargo
-# checks the four repositories out side by side (actions/checkout refuses a `path` outside $GITHUB_WORKSPACE): this repository into
-# $GITHUB_WORKSPACE/tlskit, the siblings into /berkit, /pemkit and /x509kit, and `defaults.run.working-directory` is tlskit. The
+# checks the five repositories out side by side (actions/checkout refuses a `path` outside $GITHUB_WORKSPACE): this repository into
+# $GITHUB_WORKSPACE/tlskit, the siblings into /berkit, /certpath, /pemkit and /x509kit, and `defaults.run.working-directory` is tlskit. The
 # siblings are public repositories, so checkout needs no token and no secret. tests/smoke.rs reads every workflow.
 defaults:
   run:
@@ -39,6 +39,10 @@ jobs:
         with:
           repository: b1tninja-labs/x509kit
           path: x509kit
+      - uses: actions/checkout@v4
+        with:
+          repository: b1tninja-labs/certpath
+          path: certpath
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: llvm-tools-preview

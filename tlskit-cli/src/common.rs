@@ -12,7 +12,8 @@ use crate::args::{Args, Flag};
 use crate::json::Json;
 use crate::names;
 use crate::out::exit;
-use crate::trust::{AuthRecord, Trust, parse_pin};
+use crate::trust::{AuthRecord, Pin, Trust, parse_pin};
+use tlskit_pki::chain::TrustAnchors;
 
 /// The flags every client command shares.
 #[must_use]
@@ -116,14 +117,19 @@ pub fn trust_flags() -> Vec<Flag> {
             help: "accept ANY chain (lab use only; warns loudly and shows the fingerprints)",
         },
         Flag {
+            name: "ca-file",
+            value: Some("FILE"),
+            help: "validate the server's chain and name to the certificates of FILE (a PEM bundle or one DER certificate) at this machine's clock; no CRL or OCSP fetch, only a stapled response is checked. With --pin both must hold",
+        },
+        Flag {
             name: "roots",
             value: Some("PATH"),
-            help: "NOT AVAILABLE YET, refused with exit 2 before any connection: chain validation to the certificates of PATH waits for the owner's decision D26 (ROADMAP.md). `tlskit roots PATH` reads and checks the same source today",
+            help: "as --ca-file, for a PEM bundle, a certificate or a directory of them (what `tlskit roots PATH` reads)",
         },
         Flag {
             name: "system-roots",
             value: None,
-            help: "NOT AVAILABLE YET, refused with exit 2 before any connection, as --roots; `tlskit roots --system-roots` shows what would be read",
+            help: "NOT AVAILABLE, refused with exit 2 before any connection: validating to the system's anchors belongs to `certpath` (ROADMAP.md D37); `tlskit roots --system-roots` shows what a system holds",
         },
     ]
 }
@@ -336,27 +342,53 @@ pub fn version_range(args: &Args) -> Result<(ProtocolVersion, ProtocolVersion), 
     Ok((f, c))
 }
 
-/// The trust mode of `--pin` and `--insecure`.
+/// The trust mode of `--ca-file`, `--roots`, `--pin` and `--insecure`. The anchors are read here, before any
+/// connection.
 ///
 /// # Errors
 ///
-/// Both flags given, or a bad pin.
-pub fn trust_mode(args: &Args) -> Result<Trust, String> {
+/// Flags that exclude each other or a bad pin (usage); anchors that do not load (the `roots_*` words).
+pub fn trust_mode(args: &Args) -> Result<Trust, Failure> {
     // A trust flag that cannot be honoured is never dropped: with a pin beside it the pin alone would otherwise decide.
-    if args.value("roots").is_some() || args.flag("system-roots") {
-        return Err(crate::roots::CONNECT_NOT_BUILT.to_owned());
+    if args.flag("system-roots") {
+        return Err(Failure::usage(crate::roots::SYSTEM_ROOTS_NOT_BUILT));
     }
-    match (args.value("pin"), args.flag("insecure")) {
-        (Some(_), true) => Err("--pin and --insecure exclude each other".to_owned()),
-        (None, true) => Ok(Trust::Insecure),
-        (Some(p), false) => Ok(Trust::Pins(
-            csv(p)?
-                .iter()
-                .map(|x| parse_pin(x))
-                .collect::<Result<_, _>>()?,
-        )),
-        (None, false) => Ok(Trust::Refuse),
+    let insecure = args.flag("insecure");
+    let pins: Vec<Pin> = match args.value("pin") {
+        Some(p) => csv(p)
+            .and_then(|v| v.iter().map(|x| parse_pin(x)).collect())
+            .map_err(Failure::usage)?,
+        None => Vec::new(),
+    };
+    let path = match (args.value("ca-file"), args.value("roots")) {
+        (Some(_), Some(_)) => {
+            return Err(Failure::usage("--ca-file and --roots exclude each other"));
+        }
+        (a, b) => a.or(b),
+    };
+    if insecure && (args.value("pin").is_some() || path.is_some()) {
+        return Err(Failure::usage(
+            "--insecure excludes --pin, --ca-file and --roots",
+        ));
     }
+    let Some(path) = path else {
+        return Ok(if insecure {
+            Trust::Insecure
+        } else if args.value("pin").is_some() {
+            Trust::Pins(pins)
+        } else {
+            Trust::Refuse
+        });
+    };
+    if args.value("ca-file").is_some() && std::path::Path::new(path).is_dir() {
+        return Err(Failure::usage(
+            "--ca-file names a file; name a directory with --roots",
+        ));
+    }
+    let loaded = crate::roots::load(path).map_err(|e| e.failure())?;
+    let anchors = TrustAnchors::from_der(loaded.anchors.into_iter().map(|a| a.der))
+        .map_err(|e| Failure::of_code(crate::out::exit::FAILURE, format!("`{path}`: {e}")))?;
+    Ok(Trust::Chain { anchors, pins })
 }
 
 /// The group list of `--groups`, or the default.
@@ -726,6 +758,21 @@ impl Failure {
             alert: None,
         }
     }
+}
+
+/// `reason` and `certificate` of a chain that failed validation (nothing otherwise).
+#[must_use]
+pub fn refusal_json(rec: &AuthRecord) -> Vec<(&'static str, Json)> {
+    let Some((reason, certificate)) = rec.refusal else {
+        return Vec::new();
+    };
+    vec![
+        ("reason", Json::str(reason)),
+        (
+            "certificate",
+            certificate.map_or(Json::Null, |c| Json::UInt(c as u64)),
+        ),
+    ]
 }
 
 /// Classifies a driver error. `handshake` is true while the handshake had not completed.

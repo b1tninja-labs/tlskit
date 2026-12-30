@@ -7,7 +7,7 @@
 //! | Role | Constructor | Where the connection starts |
 //! |---|---|---|
 //! | TLS client | [`crate::tls::Config::cnsa2`] | [`crate::tls::Client::new`] |
-//! | TLS server (test peer) | [`crate::tls::ServerTls13::cnsa2`] | [`crate::tls::Server::new`] or [`crate::tls::ServerTls13::into_server`] |
+//! | TLS server | [`crate::tls::ServerTls13::cnsa2`] | [`crate::tls::Server::new`] or [`crate::tls::ServerTls13::into_server`] |
 //! | DTLS 1.3 client | [`crate::dtls13_client::Config::cnsa2`] | [`crate::dtls13_client::Client::new_cnsa2`] |
 //! | DTLS 1.3 server (test peer) | [`crate::dtls13_server::Config::cnsa2`] | [`crate::dtls13_server::Server::new_cnsa2`] |
 //!

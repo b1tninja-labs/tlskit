@@ -24,6 +24,16 @@ repository owner, the repository name, the workflow file name and, optionally, a
 - You must be an owner of the crate on crates.io.
 - The repository must be on GitHub.
 
+## `tlskit-pki` and `certpath` (D31, 2026-12-29)
+
+`tlskit-pki` depends on `certpath` (`version = "0.1.0"`, `path = "../../certpath"`). **Do not tag a release until
+`tlskit-pki` is known to build against the `certpath` that crates.io serves.** `certpath` 0.1.0 is listed there
+(`cargo info certpath@0.1.0 --registry crates-io`, 2026-12-29); whether that published source is the one this crate is
+built and tested with (the sibling checkout at its `main`) was **not** verified. If it is not, `certpath` has to publish a
+new version first and the requirement here has to name it. `release.yml`'s `verify` job builds against the sibling
+checkout and only lists package files, so it cannot see the difference; `publish` uploads `tlskit` and `tlskit-io` before
+`tlskit-pki`, so a failure at `tlskit-pki` leaves a partial release that cannot be withdrawn, only yanked.
+
 ## One-time setup, in order (the owner's steps)
 
 1. Decide the names (D1). A public lookup answers 404 for a free name (`https://crates.io/api/v1/crates/<name>`); this
@@ -55,7 +65,7 @@ Bump `version` in the root `Cargo.toml` and in the three members (the verify job
 1. `verify`: checks the tag against the version of all four packages, runs `cargo fmt --all --check`, `clippy --workspace
    --all-targets -D warnings`, `cargo test --workspace`, `cargo doc --workspace --no-deps` with `-D warnings`, and
    `cargo package --list` for each package. Like every workflow it checks out `tlskit` and the siblings `berkit`,
-   `pemkit`, `x509kit` beside each other (public repositories, no token; `tests/smoke.rs` reads the file).
+   `certpath`, `pemkit`, `x509kit` beside each other (public repositories, no token; `tests/smoke.rs` reads the file).
 2. `publish` (`needs: verify`, `environment: release`, `permissions: id-token: write`): waits for the environment
    approval, takes a short-lived token from `rust-lang/crates-io-auth-action`, then runs `cargo publish -p tlskit`,
    `-p tlskit-io`, `-p tlskit-pki`, `-p tlskit-cli`, in that order.

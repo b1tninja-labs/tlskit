@@ -1,5 +1,6 @@
-//! `tlskit listen PORT --cert chain.pem --key key.pem`: the crate's TLS test-peer servers over `tlskit-io`, for lab use
-//! only. They are NOT hardened for exposure to an untrusted network (decision D3): they exist to test clients.
+//! `tlskit listen PORT --cert chain.pem --key key.pem`: the crate's TLS servers over `tlskit-io`, for lab use
+//! only. This command is NOT hardened for exposure to an untrusted network (one connection at a time, no limits): it
+//! exists to test clients.
 
 use std::io::Read;
 use std::net::{TcpListener, TcpStream};
@@ -9,7 +10,6 @@ use tlskit::auth::{
     Authenticator, ClientAuth, ClientAuthConfig, ServerAuth, SignatureScheme, Verdict,
 };
 use tlskit::resume::{ExternalPsk, KdfHash, MemoryPskStore};
-use tlskit::tls::FailClosedRandom;
 use tlskit::tls::ServerTls13;
 use tlskit::tls12_msg::{CipherSuite as Suite12, NamedGroup as Group12};
 use tlskit::tls12_server::{Credential, Server as Server12, ServerConfig as Config12};
@@ -30,7 +30,7 @@ use crate::common::{
     CNSA2_FLAG, EXTERNAL_PSK_FLAG, cnsa2_excludes, csv, groups, load_external_psk, suites,
     timeout_secs, version_range,
 };
-use crate::secrets::{Guarded, TicketSecret};
+use crate::secrets::TicketSecret;
 
 /// Groups TLS 1.2 cannot use: the RFC 7919 finite-field groups and the ML-KEM groups.
 fn is_tls13_only_group(g: u16) -> bool {
@@ -261,10 +261,7 @@ fn signer(s: &Setup) -> Result<AnySigner, String> {
 }
 
 /// The CNSA 2.0 preset server of the library: nothing of the profile is configured here.
-fn build_cnsa2(
-    s: &Setup,
-    rng: FailClosedRandom,
-) -> Result<(Server13<AnySigner>, SeenClient), String> {
+fn build_cnsa2(s: &Setup) -> Result<(Server13<AnySigner>, SeenClient), String> {
     let mut credential = ServerCredential::new(s.credential.chain().to_vec(), signer(s)?);
     if let Some(ocsp) = &s.ocsp {
         credential = credential.with_ocsp_response(ocsp.clone());
@@ -280,7 +277,7 @@ fn build_cnsa2(
         .into_server(&mut random::OsRandom)
         .map_err(|e| format!("CNSA 2.0 server: {e:?}"))?
         .with_client_authenticator(verifier);
-    Ok((external13(resumption13(server, s, rng)?, s), seen))
+    Ok((external13(resumption13(server, s)?, s), seen))
 }
 
 /// The external PSK of `--external-psk-file`, required beside the certificate.
@@ -295,13 +292,9 @@ fn external13(server: Server13<AnySigner>, s: &Setup) -> Server13<AnySigner> {
     }
 }
 
-fn resumption13(
-    mut server: Server13<AnySigner>,
-    s: &Setup,
-    rng: FailClosedRandom,
-) -> Result<Server13<AnySigner>, String> {
+fn resumption13(mut server: Server13<AnySigner>, s: &Setup) -> Result<Server13<AnySigner>, String> {
     if s.resume {
-        let mut r = Resumption13::new(s.ticket_key.key(), Box::new(rng));
+        let mut r = Resumption13::new(s.ticket_key.key(), random::boxed());
         r.ledger = Some(s.ledger.clone());
         let now = crate::common::now_unix_ms();
         r.now_ms = now;
@@ -313,9 +306,9 @@ fn resumption13(
     Ok(server)
 }
 
-fn build13(s: &Setup, rng: FailClosedRandom) -> Result<(Server13<AnySigner>, SeenClient), String> {
+fn build13(s: &Setup) -> Result<(Server13<AnySigner>, SeenClient), String> {
     if s.cnsa2 {
-        return build_cnsa2(s, rng);
+        return build_cnsa2(s);
     }
     let mut cfg = Config13 {
         certificate_chain: s.credential.chain().to_vec(),
@@ -376,10 +369,10 @@ fn build13(s: &Setup, rng: FailClosedRandom) -> Result<(Server13<AnySigner>, See
     let server = server
         .map_err(|e| format!("TLS 1.3 server: {e:?}"))?
         .with_client_authenticator(verifier);
-    Ok((external13(resumption13(server, s, rng)?, s), seen))
+    Ok((external13(resumption13(server, s)?, s), seen))
 }
 
-fn build12(s: &Setup, rng: FailClosedRandom) -> Result<(Server12, SeenClient), String> {
+fn build12(s: &Setup) -> Result<(Server12, SeenClient), String> {
     let mut credential = Credential::ecdhe(s.credential.chain().to_vec(), Box::new(signer(s)?));
     if let Some(ocsp) = &s.ocsp {
         credential = credential.with_ocsp_response(ocsp.clone());
@@ -413,7 +406,7 @@ fn build12(s: &Setup, rng: FailClosedRandom) -> Result<(Server12, SeenClient), S
     cfg.client_auth = s.client_auth.clone();
     cfg.alpn.clone_from(&s.alpn);
     let (verifier, seen) = client_verifier(s);
-    let mut server = Server12::new(cfg, Box::new(rng))
+    let mut server = Server12::new(cfg, random::boxed())
         .map_err(|e| format!("TLS 1.2 server: {e:?}"))?
         .with_client_authenticator(verifier);
     if s.resume {
@@ -473,6 +466,7 @@ fn run_inner(args: &Args, out: &Out) -> Result<i32, (i32, String)> {
         certs::load_private_key(&key_text).map_err(|e| usage(format!("--key {key_path}: {e}")))?;
     // Before any socket: a key that is not the leaf's would fail every handshake at the client.
     let credential = PemCredential::new(chain, key)
+        .and_then(|c| c.check_server_key().map(|()| c))
         .map_err(|e| usage(format!("--cert {cert_path}, --key {key_path}: {e}")))?;
     // An optional client certificate is outside the profile; the rest the preset fixes.
     cnsa2_excludes(
@@ -679,15 +673,11 @@ fn serve(
             );
         }
     };
-    // The engines' own random source cannot fail: it is watched, and a connection it failed on is dropped.
-    let (rng, failure) = random::fail_closed();
     if use13 {
-        let (engine, seen) = build13(setup, rng)?;
-        let engine = Guarded::new(engine, failure);
+        let (engine, seen) = build13(setup)?;
         talk(engine, &seen, stream, &buf, reply, timeout, out, peer)
     } else {
-        let (engine, seen) = build12(setup, rng)?;
-        let engine = Guarded::new(engine, failure);
+        let (engine, seen) = build12(setup)?;
         talk(engine, &seen, stream, &buf, reply, timeout, out, peer)
     }
 }

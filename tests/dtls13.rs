@@ -5265,7 +5265,7 @@ fn a_plaintext_ack_of_the_client_hello_is_a_hint_and_the_timer_runs_on() {
 
 /// The hint rule above does not follow RFC 9147 section 7.2 paragraph 1 (cancel all retransmissions of a fully
 /// acknowledged flight; a record in any ACK counts as acknowledged), and the documents have to say so: the two rows of
-/// the matrix are not an unqualified `ok`, they name the test that shows the behaviour and the open decision, and the
+/// the matrix are `deviation`, they name the test that shows the behaviour and the owner's decision D28, and the
 /// decision is in `ROADMAP.md`.
 #[test]
 fn the_client_hello_ack_hint_is_declared_as_a_departure_from_section_7_2() {
@@ -5280,10 +5280,9 @@ fn the_client_hello_ack_hint_is_declared_as_a_departure_from_section_7_2() {
             .split('\t')
             .collect();
         assert_eq!(row[1], "MUST", "{id}");
-        assert!(
-            matches!(row[4], "partial" | "deviation"),
-            "{id} is not followed for an unprotected ACK of a ClientHello: {}",
-            row[4]
+        assert_eq!(
+            row[4], "deviation",
+            "{id} is not followed for an unprotected ACK of a ClientHello"
         );
         assert!(
             row[5].split(';').any(|t| t

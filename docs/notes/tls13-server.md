@@ -5,8 +5,8 @@ messages, `Server` over records). Tests: `tests/tls13_server.rs`. No third-party
 
 ## Decisions
 
-* D3: `pub`, documented as a test peer, not hardened for internet exposure; the owner decides whether it becomes
-  supported API.
+* D3: `pub`, documented as a test peer. Closed by D32 (2026-12-29): supported API, not fully hardened
+  (`server-hardening.md`).
 * The crate parses no key file and no certificate: the caller supplies the chain octets and a `Signer`.
 * D5: a pre_shared_key offer is ignored (full handshake) and early_data is never accepted; early data records are
   discarded by trial decryption up to a caller-set budget, then bad_record_mac.

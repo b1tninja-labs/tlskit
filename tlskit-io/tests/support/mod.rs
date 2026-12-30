@@ -55,17 +55,16 @@ pub fn server12_config() -> ServerConfig12 {
 
 /// A TLS 1.3 test-peer server that issues one resumption ticket after the handshake.
 pub fn server13_with_tickets() -> Server13<EcdsaSigner> {
-    let (rng, _failure) = random::fail_closed();
     server13()
         .with_resumption(tlskit::tls13_server_resume::Resumption13::new(
             tlskit::tls13_server_resume::TicketKey::new([0x5c; 32]),
-            Box::new(rng),
+            random::boxed(),
         ))
         .unwrap()
 }
 
 pub fn server12() -> Server12 {
-    Server12::new(server12_config(), Box::new(random::fail_closed().0)).unwrap()
+    Server12::new(server12_config(), random::boxed()).unwrap()
 }
 
 /// Fast timers so a test that needs a retransmission takes a few hundred milliseconds.
@@ -81,5 +80,5 @@ pub fn fast_timer() -> dtls_timer::Config {
 pub fn dtls_server() -> DtlsServer {
     let mut cfg = DtlsServerConfig::new(server12_config(), b"test-client".to_vec(), [0x5a; 32]);
     cfg.timer = fast_timer();
-    DtlsServer::new(cfg, Box::new(random::fail_closed().0)).unwrap()
+    DtlsServer::new(cfg, random::boxed()).unwrap()
 }

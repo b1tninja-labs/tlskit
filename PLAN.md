@@ -99,8 +99,8 @@ The state below is as of this revision; the rows are the authority.
     placeholders with open rows. See `docs/notes/workspace.md`.
 
 What remains, in order: the DTLS 1.2 server, then the loopback rows, then the M8 and M9 leftovers that depend on them. The two decisions still
-owner-held are D6 (how much side-channel assurance beyond review) and D3 (whether the server roles become supported
-API or stay test peers).
+owner-held were D6 (how much side-channel assurance beyond review) and D3 (whether the server roles become supported
+API or stay test peers); D3 is closed: D32 (2026-12-29) makes the TLS servers a supported API.
 
 ## Test strategy
 

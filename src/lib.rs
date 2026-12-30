@@ -54,8 +54,10 @@
 //!
 //! Clients for TLS 1.3 and TLS 1.2 (`tls` is the one front end for both, `tls13::Client` and `tls12::Client` are the
 //! engines) over the record layer, with session resumption, the keying material exporter, and a signature helper for
-//! an `Authenticator`. The servers are **test peers**, not hardened for internet exposure: `tls13_server` and
-//! `tls12_server`, and `tls::Server`, which serves both versions.
+//! an `Authenticator`. The TLS servers, `tls13_server`,
+//! `tls12_server` and `tls::Server` (both versions), are a supported API, not fully hardened
+//! ([the list](https://github.com/b1tninja-labs/tlskit/blob/main/docs/notes/server-hardening.md)).
+//! The DTLS servers and `tls10_server` are **test peers**.
 //! DTLS 1.2: the client engine `dtls` (datagrams in and out, the caller's clock on every call, retransmission by
 //! deadline) over the DTLS record layer, handshake framing and reassembly, the cookie logic and the retransmission
 //! timer state machine; `dtls_server` is a test-peer server. DTLS 1.3: the record layer `dtls13`, the engines
@@ -75,7 +77,7 @@
 //! [conformance matrices](https://github.com/b1tninja-labs/tlskit/blob/main/docs/compliance/README.md) (RFC 9846, RFC 5246 and its updates, RFC 6347, RFC 9147), each row naming the test that would
 //! fail on a regression. There is **no third-party peer** in the test suite; one-off hand runs against OpenSSL,
 //! Python `ssl`, Schannel and curl are recorded in [docs/notes/interop.md](https://github.com/b1tninja-labs/tlskit/blob/main/docs/notes/interop.md) and show agreement, not conformance. The
-//! servers are test peers, not hardened for the internet; no third-party audit has been done.
+//! TLS servers are not fully hardened, the DTLS servers are test peers, and no third-party audit has been done.
 //!
 //! Also built, **off by default and never reached by accident**: a TLS 1.0 and TLS 1.1 client (`tls10`; RFC 8996 says
 //! both MUST NOT be used) for the one peer class that still speaks nothing newer, behind `tls::Config::legacy_tls`.
@@ -97,9 +99,9 @@
 //! | Certificate keys and pins (feature `pki`) | `spki` (a certificate's public key in the `sigverify` shape, SHA-256 fingerprints and pins), `pin` (`SpkiPinAuthenticator`) |
 //! | Support | `ct` (constant time, zeroise), `error`, `wire` (bounds-checked reader and writer) |
 //! | Record layer | `record` (TLS 1.2, TLS 1.3 and DTLS 1.2 records, replay window, handshake reassembly) |
-//! | Front end | `tls` (one client for TLS 1.3 and TLS 1.2, one validated `Config`, one fallible `Random`; the combined test-peer server) |
+//! | Front end | `tls` (one client for TLS 1.3 and TLS 1.2, one validated `Config`, one fallible `Random`; the combined server) |
 //! | Handshake engines | `tls13` (client, over handshake messages and over records), `tls12` (client), `tls12_msg` (TLS 1.2 message codecs), `tls10` (**deprecated** TLS 1.0 and 1.1 client, opt-in only, RFC 8996) |
-//! | Server test peers | `tls13_server`, `tls12_server`, `tls13_server_resume`, `tls12_server_resume`, `dtls_server` (the resume modules hold the resumption settings of the two TLS servers), `tls10_server` (the deprecated TLS 1.0 and 1.1 peer), `signer` (ready-made RSA, ECDSA, `EdDSA` and ML-DSA signers for them) |
+//! | Servers | `tls13_server`, `tls12_server`, `tls13_server_resume`, `tls12_server_resume` (supported, D32; the resume modules hold the resumption settings of the two TLS servers); test peers: `dtls_server`, `tls10_server` (the deprecated TLS 1.0 and 1.1 peer), `signer` (ready-made RSA, ECDSA, `EdDSA` and ML-DSA signers for them) |
 //! | DTLS 1.2 | `dtls` (client engine over datagrams), `dtls_server` (server test peer), `dtls_assoc` (the caller-side association table of RFC 6347 section 4.2.8), `dtls_frag`, `dtls_cookie`, `dtls_timer` |
 //! | DTLS 1.3 | `dtls13` (the record layer: unified header, epochs and record numbers, record number encryption, AEAD protection, replay windows, usage limits), `dtls13_client` and `dtls13_server` (handshake engines over datagrams: cookie exchange, flights, ACK and retransmission, `KeyUpdate`, `NewSessionTicket`), `dtls13_assoc` (the caller-side association table of RFC 9147 section 5.11), `dtls_dual` (the dual-stack DTLS 1.2 / 1.3 client and server), `dtls13_psk` (PSKs, resumption from tickets, 0-RTT early data and the server's ticket and replay policy over those engines, all opt-in; the private `dtls13_flight` and `dtls13_handshake` hold the flight layer and the shared state) |
 //! | Documentation | `guide` (the usage guide, with examples that are compiled and run as doctests) |

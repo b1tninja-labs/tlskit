@@ -25,6 +25,7 @@ use tlskit::record::{
 };
 use tlskit::sha1::Sha1;
 use tlskit::sha2::{Sha256, Sha384};
+use tlskit::tls::RandomError;
 
 struct Rng(u64);
 impl Rng {
@@ -360,10 +361,11 @@ fn chacha20_xor_matches_the_single_block_function() {
 // ------------------------------------------------------------------------------------------------ record writers
 
 /// Fixed, repeatable CBC IVs: both writers draw from their own copy.
-fn ivs(mut next: u8) -> impl FnMut(&mut [u8]) + Send {
+fn ivs(mut next: u8) -> impl FnMut(&mut [u8]) -> Result<(), RandomError> + Send {
     move |out: &mut [u8]| {
         next = next.wrapping_add(1);
         out.fill(next);
+        Ok(())
     }
 }
 
@@ -397,13 +399,13 @@ fn ref_fragment(
     seq: u64,
     aad_head: &[u8],
     plain: &[u8],
-    iv_source: &mut impl FnMut(&mut [u8]),
+    iv_source: &mut impl FnMut(&mut [u8]) -> Result<(), RandomError>,
 ) -> Vec<u8> {
     let mut aad = aad_head.to_vec();
     aad.extend_from_slice(&(plain.len() as u16).to_be_bytes());
     if let Tls12Protection::AesCbcHmac { mac, .. } = protection {
         let mut iv = [0u8; 16];
-        iv_source(&mut iv);
+        iv_source(&mut iv).unwrap();
         let mut body = plain.to_vec();
         body.extend(mac_of(mac, &k[0], &[&aad, plain]));
         let pad = 15 - body.len() % 16;

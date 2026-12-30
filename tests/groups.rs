@@ -355,13 +355,14 @@ fn the_server_refuses_invalid_key_shares_of_the_new_groups_with_illegal_paramete
 fn tls12_ecdhe_uses_secp521r1_and_refuses_the_finite_field_groups() {
     struct Rng(u64);
     impl tlskit::tls12::Random for Rng {
-        fn fill(&mut self, out: &mut [u8]) {
+        fn fill(&mut self, out: &mut [u8]) -> core::result::Result<(), tlskit::tls::RandomError> {
             for b in out {
                 self.0 ^= self.0 << 13;
                 self.0 ^= self.0 >> 7;
                 self.0 ^= self.0 << 17;
                 *b = (self.0 >> 24) as u8;
             }
+            Ok(())
         }
     }
     let cfg = Config12 {

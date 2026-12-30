@@ -1677,7 +1677,7 @@ fn certificate_message_rules() {
 struct ZeroHeavy;
 
 impl tlskit::tls12::Random for ZeroHeavy {
-    fn fill(&mut self, out: &mut [u8]) {
+    fn fill(&mut self, out: &mut [u8]) -> core::result::Result<(), tlskit::tls::RandomError> {
         if out.len() == 1 {
             out[0] = 0x5a;
         } else {
@@ -1685,6 +1685,7 @@ impl tlskit::tls12::Random for ZeroHeavy {
                 *b = if i % 2 == 0 { 0 } else { 0x77 };
             }
         }
+        Ok(())
     }
 }
 
@@ -1707,8 +1708,9 @@ fn rsa_padding_string_has_no_zero_octets() {
 struct Dead;
 
 impl tlskit::tls12::Random for Dead {
-    fn fill(&mut self, out: &mut [u8]) {
+    fn fill(&mut self, out: &mut [u8]) -> core::result::Result<(), tlskit::tls::RandomError> {
         out.fill(0);
+        Ok(())
     }
 }
 

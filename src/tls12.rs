@@ -60,15 +60,16 @@
 //! ```
 //! use tlskit::Alert;
 //! use tlskit::auth::{Authenticator, ServerAuth, Verdict};
-//! use tlskit::tls12::{Client, Config, Event, Random};
+//! use tlskit::tls12::{Client, Config, Event, Random, RandomError};
 //!
 //! struct Counter(u8);
 //! impl Random for Counter {
-//!     fn fill(&mut self, out: &mut [u8]) {
+//!     fn fill(&mut self, out: &mut [u8]) -> Result<(), RandomError> {
 //!         for b in out {
 //!             self.0 = self.0.wrapping_add(1);
 //!             *b = self.0;
 //!         }
+//!         Ok(())
 //!     }
 //! }
 //!
@@ -136,31 +137,37 @@ pub const DOWNGRADE_TLS11: [u8; 8] = [0x44, 0x4f, 0x57, 0x4e, 0x47, 0x52, 0x44, 
 /// `verify_data_length`: 12 for every suite this engine implements (RFC 5246 section 7.4.9).
 const VERIFY_DATA_LEN: usize = 12;
 
-/// A source of cryptographically secure random octets, supplied by the caller.
-pub trait Random {
-    /// Fills `out` with random octets.
-    fn fill(&mut self, out: &mut [u8]);
-}
+use crate::tls::fill;
+/// The one randomness trait of the crate, [`crate::tls::Random`], and its error. A failed draw ends the handshake
+/// with `internal_error`; nothing made from it is sent.
+pub use crate::tls::{Random, RandomError};
 
 /// The padding string of an RSAES-PKCS1-v1_5 encryption: `len` random octets, none of them zero. A zero octet is drawn
-/// again a bounded number of times, as in `draw_p256`, because a source that has failed yields zeros for ever (eight
-/// zeros running: 2^-64 for a sound one). `None` when the source gave no nonzero octet; nothing is left behind then.
-pub(crate) fn nonzero_padding(rng: &mut dyn Random, len: usize) -> Option<Vec<u8>> {
+/// again a bounded number of times, as in `draw_p256`, so that a source that yields zeros for ever cannot hang the
+/// engine (eight zeros running: 2^-64 for a sound one). The error is what to report when the source failed or gave no
+/// nonzero octet; nothing is left behind then.
+pub(crate) fn nonzero_padding(
+    rng: &mut dyn Random,
+    len: usize,
+) -> core::result::Result<Vec<u8>, &'static str> {
     let mut ps = vec![0u8; len];
-    rng.fill(&mut ps);
+    fill(rng, &mut ps).map_err(|_| "random source failed")?;
     for i in 0..ps.len() {
         for _ in 0..8 {
             if ps[i] != 0 {
                 break;
             }
-            rng.fill(&mut ps[i..=i]);
+            if fill(rng, &mut ps[i..=i]).is_err() {
+                ct::zeroize(&mut ps);
+                return Err("random source failed");
+            }
         }
         if ps[i] == 0 {
             ct::zeroize(&mut ps);
-            return None;
+            return Err("random source gave no nonzero padding octet");
         }
     }
-    Some(ps)
+    Ok(ps)
 }
 
 /// What a `ClientHello` built outside this engine offered beyond the suites, groups and schemes of its [`Config`]
@@ -654,7 +661,7 @@ impl Handshake {
             return Err(Error::Invalid("TLS_FALLBACK_SCSV with a resumption"));
         }
         let mut client_random = [0u8; 32];
-        rng.fill(&mut client_random);
+        fill(&mut *rng, &mut client_random)?;
         let hello = msg::encode_client_hello(&ClientHelloParams {
             random: &client_random,
             session_id: &config.session_id,
@@ -1841,10 +1848,18 @@ impl Handshake {
         Ok(())
     }
 
+    /// Fills `out` from the caller's source; a failure is `internal_error`, and `out` is left zero.
+    fn draw_into(&mut self, out: &mut [u8]) -> Step<()> {
+        crate::tls::fill(&mut *self.rng, out).map_err(|error| Fail {
+            alert: Alert::InternalError,
+            error,
+        })
+    }
+
     fn draw_p256(&mut self) -> Step<p256::SecretKey> {
         for _ in 0..8 {
             let mut buf = [0u8; p256::SCALAR_LEN];
-            self.rng.fill(&mut buf);
+            self.draw_into(&mut buf)?;
             let k = p256::SecretKey::from_random_octets(&buf);
             ct::zeroize(&mut buf);
             if let Ok(k) = k {
@@ -1860,7 +1875,7 @@ impl Handshake {
     fn draw_p384(&mut self) -> Step<p384::SecretKey> {
         for _ in 0..8 {
             let mut buf = [0u8; p384::SCALAR_LEN];
-            self.rng.fill(&mut buf);
+            self.draw_into(&mut buf)?;
             let k = p384::SecretKey::from_random_octets(&buf);
             ct::zeroize(&mut buf);
             if let Ok(k) = k {
@@ -1876,7 +1891,7 @@ impl Handshake {
     fn draw_p521(&mut self) -> Step<p521::SecretKey> {
         for _ in 0..8 {
             let mut buf = [0u8; p521::SCALAR_LEN];
-            self.rng.fill(&mut buf);
+            self.draw_into(&mut buf)?;
             let k = p521::SecretKey::from_random_octets(&buf);
             ct::zeroize(&mut buf);
             if let Ok(k) = k {
@@ -1892,7 +1907,7 @@ impl Handshake {
     /// The client's X448 share and the shared secret (RFC 8422 section 5.11: an all-zero result aborts).
     fn x448_exchange(&mut self, peer: &[u8; 56]) -> Step<(Vec<u8>, Secret)> {
         let mut buf = [0u8; 56];
-        self.rng.fill(&mut buf);
+        self.draw_into(&mut buf)?;
         let sk = x448::SecretKey::from_random_octets(buf);
         ct::zeroize(&mut buf);
         let Ok(shared) = x448::diffie_hellman(&sk, peer) else {
@@ -1911,16 +1926,14 @@ impl Handshake {
             // PreMasterSecret: the offered client_version then 46 random octets (RFC 5246 section 7.4.7.1).
             let mut pms = Secret(vec![0u8; 48]);
             pms.0[..2].copy_from_slice(&self.wire_version().to_be_bytes());
-            self.rng.fill(&mut pms.0[2..]);
+            self.draw_into(&mut pms.0[2..])?;
             let k = key.modulus_bits().div_ceil(8);
             let Some(ps_len) = k.checked_sub(48 + 3) else {
                 return fail(Alert::HandshakeFailure, "RSA modulus too short");
             };
-            let Some(mut ps) = nonzero_padding(&mut *self.rng, ps_len) else {
-                return fail(
-                    Alert::InternalError,
-                    "random source gave no nonzero padding octet",
-                );
+            let mut ps = match nonzero_padding(&mut *self.rng, ps_len) {
+                Ok(ps) => ps,
+                Err(why) => return fail(Alert::InternalError, why),
             };
             let Ok(ct_bytes) = key.encrypt_pkcs1_v15(&pms.0, &ps) else {
                 return fail(Alert::HandshakeFailure, "RSA encryption failed");
@@ -1943,7 +1956,7 @@ impl Handshake {
             let (public, z): (Vec<u8>, Secret) = match share {
                 ServerShare::X25519(peer) => {
                     let mut buf = [0u8; 32];
-                    self.rng.fill(&mut buf);
+                    self.draw_into(&mut buf)?;
                     let sk = x25519::SecretKey::from_random_octets(buf);
                     ct::zeroize(&mut buf);
                     let Ok(shared) = x25519::diffie_hellman(&sk, &peer) else {
@@ -2536,7 +2549,7 @@ impl<A: Authenticator> Client<A> {
         }
         let r = self.write_record(ContentType::ApplicationData, data);
         self.end_flight();
-        r
+        self.end_if_random_failed(r)
     }
 
     /// Closes: queues a `close_notify` and forgets the keys; the server's `close_notify` then yields
@@ -2557,7 +2570,7 @@ impl<A: Authenticator> Client<A> {
         self.closing_established = established;
         let r = self.apply(outs);
         self.end_flight();
-        r
+        self.end_if_random_failed(r)
     }
 
     /// The server's certificate chain exactly as the Authenticator saw it (opaque DER, leaf first), for the
@@ -2638,6 +2651,16 @@ impl<A: Authenticator> Client<A> {
         self.events.push_back(Event::TruncatedClose);
     }
 
+    /// A write the caller asked for found the random source failed (the CBC explicit IV): the connection is over.
+    fn end_if_random_failed(&mut self, r: Result<()>) -> Result<()> {
+        match r {
+            Err(e) if e == crate::tls::RANDOM_FAILED => {
+                Err(self.fail(e, Some(Alert::InternalError)))
+            }
+            r => r,
+        }
+    }
+
     fn fail(&mut self, e: Error, engine_alert: Option<Alert>) -> Error {
         if !self.dead {
             let alert = engine_alert
@@ -2645,6 +2668,7 @@ impl<A: Authenticator> Client<A> {
                 .unwrap_or(match e {
                     Error::Alert(a) => a,
                     Error::TooLong(_) => Alert::RecordOverflow,
+                    crate::tls::RANDOM_FAILED => Alert::InternalError,
                     _ => Alert::DecodeError,
                 });
             self.hs.fail_with(alert);
@@ -2793,11 +2817,15 @@ mod transcript_tests {
     fn random(mut next: u8) -> Box<dyn Random + Send> {
         struct Count(u8);
         impl Random for Count {
-            fn fill(&mut self, out: &mut [u8]) {
+            fn fill(
+                &mut self,
+                out: &mut [u8],
+            ) -> core::result::Result<(), crate::tls::RandomError> {
                 for b in out {
                     self.0 = self.0.wrapping_add(1);
                     *b = self.0;
                 }
+                Ok(())
             }
         }
         next = next.wrapping_add(1);

@@ -6,7 +6,7 @@ and the filled stub `tls12::server_handshake` in `tests/tls12.rs`. No third-part
 `derive_master_secret`, `derive_key_block`, `finished_verify_data`, `alert_body` and the downgrade sentinels, and writes its
 own ClientHello decoder and ServerHello/ServerKeyExchange encoders (about 80 lines) in the new file.
 
-**Status (decision D3):** public, documented in the module header as "a test peer, not hardened for internet exposure". It has no
+**Status (decision D32, 2026-12-29):** supported API, not fully hardened (`server-hardening.md`); before that it was documented as a test peer (D3). It has no
 session cache, no resumption, no renegotiation, no client authentication, no CBC suites, no OCSP, no ALPN, no SNI-based
 credential choice (the name is exposed through `client_server_name()` and is not echoed). That was the first version;
 resumption, client authentication, stapling, and (branch `w2d-tls12-alpn-exporter`) ALPN, the credential choice by

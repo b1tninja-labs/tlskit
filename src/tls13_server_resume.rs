@@ -1,11 +1,10 @@
-//! Server-side TLS 1.3 session resumption for the test-peer server of [`crate::tls13_server`]: stateless tickets
+//! Server-side TLS 1.3 session resumption for the server of [`crate::tls13_server`]: stateless tickets
 //! sealed under a caller-supplied key, PSK acceptance with `psk_dhe_ke` (and `psk_ke` when the caller allows it),
 //! `NewSessionTicket` issuing, externally provisioned PSKs ([`ExternalPskConfig`]) and the 0-RTT policy with its
 //! anti-replay defences ([`EarlyDataPolicy`], [`ReplayDefence`], [`AntiReplay`], [`ReplayState`]).
 //!
-//! Like the server it serves, this is a **test peer** (decision D3): it exists so the loopback tests can drive the
-//! crate's own resuming client against a real implementation of the other role. Nothing here is reviewed for hostile
-//! networks beyond what is stated below.
+//! Like the server it serves, this is a supported API (owner decision D32) and is not fully hardened: nothing here is
+//! reviewed for hostile networks beyond what is stated below.
 //!
 //! # Design (RFC 9846 sections 4.3.11, 4.3.9, 4.7.1 and 7.1, read through `rfc_read`; `docs/notes/loopback.md`)
 //!
@@ -49,7 +48,7 @@ use crate::resume::{
     KdfHash, MAX_TICKET_LIFETIME_SECS, PskStore, Secret, deobfuscate_age, resumption_psk,
 };
 use crate::sha2::{Sha256, Sha384};
-use crate::tls12::Random;
+use crate::tls::{Random, fill};
 use crate::tls13::CipherSuite;
 use crate::tls13_keys::HashAlg;
 use crate::tls13_msg::{frame, ht};
@@ -482,10 +481,10 @@ impl Resumption13 {
                 }
             };
             let mut age_add = [0u8; 4];
-            self.rng.fill(&mut age_add);
+            fill(&mut *self.rng, &mut age_add)?;
             let age_add = u32::from_be_bytes(age_add);
             let mut seal_nonce = [0u8; NONCE_LEN];
-            self.rng.fill(&mut seal_nonce);
+            fill(&mut *self.rng, &mut seal_nonce)?;
             let rec = Record {
                 suite: suite.0,
                 issued_ms: self.now_ms,
@@ -977,11 +976,12 @@ mod tests {
     struct Counter(u8);
 
     impl Random for Counter {
-        fn fill(&mut self, out: &mut [u8]) {
+        fn fill(&mut self, out: &mut [u8]) -> core::result::Result<(), crate::tls::RandomError> {
             for b in out {
                 self.0 = self.0.wrapping_add(1);
                 *b = self.0;
             }
+            Ok(())
         }
     }
 

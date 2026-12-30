@@ -439,8 +439,9 @@ fn rng(seed: u64) -> Box<dyn Random + Send> {
 struct Rng12(Rng);
 
 impl tlskit::tls12::Random for Rng12 {
-    fn fill(&mut self, out: &mut [u8]) {
+    fn fill(&mut self, out: &mut [u8]) -> core::result::Result<(), tlskit::tls::RandomError> {
         out.copy_from_slice(&self.0.bytes(out.len()));
+        Ok(())
     }
 }
 

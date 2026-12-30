@@ -24,12 +24,11 @@ use facade_support::rng;
 use tlskit::auth::{Authenticator, ProtocolVersion, ServerAuth, SignatureScheme, Verdict};
 use tlskit::dtls::{self, Client as DtlsClient, Event as DtlsEvent};
 use tlskit::dtls_server::{Config as DtlsServerConfig, Server as DtlsServer};
+use tlskit::dtls13_server::{Config as Dtls13Config, Server as Dtls13Server};
 use tlskit::rsa::RsaPrivateKey;
 use tlskit::signer::{EcdsaSigner, RsaPkcs1Signer, RsaPssSigner};
 use tlskit::sigverify::{self, PublicKeyMaterial};
-use tlskit::tls::{
-    Client as Facade, ConfigBuilder, Event as FEvent, FailClosedRandom, Random, RandomError,
-};
+use tlskit::tls::{Client as Facade, ConfigBuilder, Event as FEvent, Random, RandomError};
 use tlskit::tls12::{Client as Client12, Config as Config12, Event as Event12};
 use tlskit::tls12_msg::{CipherSuite as Suite12, NamedGroup as Group12};
 use tlskit::tls12_server::{Credential, Server as Server12, ServerConfig as ServerConfig12};
@@ -828,9 +827,8 @@ fn a_scalar_the_curve_refuses_is_drawn_again() {
 
 #[test]
 fn tls12_and_dtls_engines_run_on_the_fallible_random() {
-    // tls12 client and server, both driven by FailClosedRandom over a fallible source.
-    let (rc, fc) = FailClosedRandom::new(Box::new(script(80, None)));
-    let (rs, fs) = FailClosedRandom::new(Box::new(script(81, None)));
+    // tls12 client and server, both driven by a fallible source.
+    let (rc, rs) = (script(80, None), script(81, None));
     let mut c = Client12::new(
         client12_cfg(
             ECDHE_ECDSA_GCM128,
@@ -847,11 +845,9 @@ fn tls12_and_dtls_engines_run_on_the_fallible_random() {
     .unwrap();
     run(&mut c, &mut s).unwrap();
     assert!(c.is_established() && s.is_established());
-    assert!(!fc.has_failed() && !fs.has_failed());
 
     // dtls client and server too.
-    let (rc, fc) = FailClosedRandom::new(Box::new(script(82, None)));
-    let (rs, fs) = FailClosedRandom::new(Box::new(script(83, None)));
+    let (rc, rs) = (script(82, None), script(83, None));
     let mut c = DtlsClient::new(dtls_cfg(), Box::new(rc), SigAuth::new(p256_pk()), 0).unwrap();
     let mut s = DtlsServer::new(
         dtls_server_cfg(Box::new(EcdsaSigner::p256(p256_key()))),
@@ -860,50 +856,6 @@ fn tls12_and_dtls_engines_run_on_the_fallible_random() {
     .unwrap();
     dtls_run(&mut c, &mut s).unwrap();
     assert!(c.is_established() && s.is_established());
-    assert!(!fc.has_failed() && !fs.has_failed());
-}
-
-#[test]
-fn the_adapter_fails_closed_and_stays_failed() {
-    // A source that fails once, on its second request, and would work again afterwards.
-    struct FailsOnce(usize);
-    impl Random for FailsOnce {
-        fn fill(&mut self, out: &mut [u8]) -> core::result::Result<(), RandomError> {
-            self.0 += 1;
-            if self.0 == 2 {
-                return Err(RandomError);
-            }
-            out.fill(0x33);
-            Ok(())
-        }
-    }
-    let (adapter, failure) = FailClosedRandom::new(Box::new(FailsOnce(0)));
-    let mut r: Box<dyn tlskit::tls12::Random + Send> = Box::new(adapter);
-    let mut a = [0u8; 8];
-    r.fill(&mut a);
-    assert_eq!(a, [0x33; 8]);
-    assert!(!failure.has_failed());
-    // The second request fails: zeroes, and the verdict is shared with every clone of the handle.
-    let mut b = [0xffu8; 8];
-    r.fill(&mut b);
-    assert_eq!(b, [0; 8]);
-    let seen_by_clone = failure.clone();
-    assert!(failure.has_failed() && seen_by_clone.has_failed());
-    // Sticky: the source would give octets again, but it is not asked and its octets are not used.
-    let mut c = [0xffu8; 8];
-    r.fill(&mut c);
-    assert_eq!(c, [0; 8]);
-    // A failure while a client is built is visible straight after construction.
-    let (adapter, failure) = FailClosedRandom::new(Box::new(script(85, Some(0))));
-    let _ = Client12::new(
-        client12_cfg(
-            ECDHE_ECDSA_GCM128,
-            &[SignatureScheme::ECDSA_SECP256R1_SHA256],
-        ),
-        Box::new(adapter),
-        SigAuth::new(p256_pk()),
-    );
-    assert!(failure.has_failed());
 }
 
 // ================================================================ DTLS helpers
@@ -1618,4 +1570,62 @@ fn a_tls12_handshake_with_a_pss_pss_signer_completes_and_reports_the_pss_pss_sch
     let mut s = server12(ECDHE_RSA_GCM128, Box::new(signer), 133);
     assert!(run(&mut c, &mut s).is_err());
     assert!(!c.is_established());
+}
+
+// ------------------------------------------------------------------------------------------- the server RSA floor
+
+/// RFC 9325 section 4.5: a server's RSA key has at least 2048 bits. Every server engine asks when it is built, of its
+/// signer and of its key transport key; a client's signer over the same small key still signs.
+#[test]
+fn a_server_refuses_an_rsa_key_below_2048_bits() {
+    // 2040 bits is the next size `gen_key` makes below the floor.
+    let small = gen_key(0x5eed_2040, 2040, 65537);
+    let small_key = || RsaPrivateKey::from_be_bytes(&small.n, &small.e, &small.d).unwrap();
+    let pss = |key| RsaPssSigner::new(key, rng(5));
+    let refused = Error::Invalid("server RSA key below 2048 bits");
+    let build13 = |signer: RsaPssSigner| {
+        let cfg = ServerConfig13 {
+            certificate_chain: fake_chain(),
+            ..ServerConfig13::default()
+        };
+        let inputs = ServerInputs::from_random(&mut *rng(1), &cfg.groups).unwrap();
+        Server13::new(cfg, inputs, signer).map(|_| ())
+    };
+    assert_eq!(build13(pss(small_key())), Err(refused));
+    assert_eq!(build13(pss(rsa_private())), Ok(()));
+
+    let build12 = |credential| {
+        let config = ServerConfig12::new(vec![credential]);
+        Server12::new(config, tls12_support::random(2)).map(|_| ())
+    };
+    let signers: [Box<dyn tlskit::tls12_server::Signer + Send>; 2] = [
+        Box::new(pss(small_key())),
+        Box::new(RsaPkcs1Signer::new(small_key())),
+    ];
+    for signer in signers {
+        assert_eq!(
+            build12(Credential::ecdhe(tls12_chain(), signer)),
+            Err(refused)
+        );
+    }
+    let transport = |key| {
+        Credential::ecdhe(tls12_chain(), Box::new(pss(rsa_private()))).with_rsa_decryption_key(key)
+    };
+    assert_eq!(build12(transport(small_key())), Err(refused));
+    assert_eq!(build12(transport(rsa_private())), Ok(()));
+
+    // DTLS 1.3 has an engine of its own.
+    let dtls13 = |signer: RsaPssSigner| {
+        let cfg = Dtls13Config::new(fake_chain(), vec![1], [7; 32]);
+        Dtls13Server::new(cfg, rng(3), signer).map(|_| ())
+    };
+    assert_eq!(dtls13(pss(small_key())), Err(refused));
+    assert_eq!(dtls13(pss(rsa_private())), Ok(()));
+
+    // Not a client's key.
+    let mut client = pss(small_key());
+    assert!(
+        tlskit::auth::ClientSigner::sign(&mut client, SignatureScheme::RSA_PSS_RSAE_SHA256, b"x")
+            .is_ok()
+    );
 }

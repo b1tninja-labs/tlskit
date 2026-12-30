@@ -897,7 +897,7 @@ struct ZeroDraws {
 }
 
 impl tlskit::tls12::Random for ZeroDraws {
-    fn fill(&mut self, out: &mut [u8]) {
+    fn fill(&mut self, out: &mut [u8]) -> core::result::Result<(), tlskit::tls::RandomError> {
         let n = self.calls;
         self.calls += 1;
         if n >= 1 && n <= self.zero_draws {
@@ -905,6 +905,7 @@ impl tlskit::tls12::Random for ZeroDraws {
         } else {
             out.fill(0x42);
         }
+        Ok(())
     }
 }
 

@@ -1,5 +1,5 @@
 //! TLS over TCP in one process: a server thread echoes, the client connects with `TcpDriver::connect` and talks through
-//! `Read` and `Write`. The server roles are test peers, not for internet exposure.
+//! `Read` and `Write`. The server roles are not hardened; this example is not for internet exposure.
 //!
 //!     cargo run -p tlskit-io --example tcp_echo
 

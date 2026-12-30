@@ -211,7 +211,9 @@ impl LegacySender {
         let iv = match self.mode {
             IvMode::Explicit => {
                 let mut iv = [0u8; 16];
-                entropy.fill(&mut iv);
+                entropy
+                    .fill(&mut iv)
+                    .map_err(|_| crate::tls::RANDOM_FAILED)?;
                 out.extend_from_slice(&iv);
                 iv
             }
@@ -418,6 +420,7 @@ mod tests {
                     counter = counter.wrapping_add(1);
                     *b = counter;
                 }
+                Ok(())
             };
             let mut wire = Vec::new();
             for data in [&b"abc"[..], b"x", &[5u8; 100]] {
@@ -521,7 +524,10 @@ mod writer_tests {
             let mut old = LegacySender::new(mode, 0x0302);
             new.install(&keys).unwrap();
             old.install(&keys).unwrap();
-            let mut entropy = |b: &mut [u8]| b.fill(0x5c);
+            let mut entropy = |b: &mut [u8]| {
+                b.fill(0x5c);
+                Ok(())
+            };
             let mut got = alloc::vec![0xee; 3];
             let mut want = got.clone();
             for len in [0usize, 1, 2, 11, 12, 13, 64, 16384, 16385, 16386, 40000] {

@@ -7,6 +7,14 @@ name = "berkit"
 version = "0.1.0"
 
 [[package]]
+name = "certpath"
+version = "0.1.0"
+dependencies = [
+ "berkit",
+ "x509kit",
+]
+
+[[package]]
 name = "cryptokit"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -47,6 +55,7 @@ dependencies = [
 name = "tlskit-pki"
 version = "0.3.0"
 dependencies = [
+ "certpath",
  "pemkit",
  "tlskit",
  "x509kit",

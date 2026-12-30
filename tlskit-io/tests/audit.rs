@@ -407,8 +407,7 @@ fn a_server_that_has_closed_is_not_established() {
         groups: vec![tlskit::tls12_msg::NamedGroup::SECP256R1],
         ..tlskit::tls12::Config::default()
     };
-    let client =
-        tlskit::tls12::Client::new(cfg, Box::new(random::fail_closed().0), AcceptAll).unwrap();
+    let client = tlskit::tls12::Client::new(cfg, random::boxed(), AcceptAll).unwrap();
     let mut c = TcpDriver::new(
         client,
         TcpStream::connect(addr).unwrap(),
@@ -461,8 +460,7 @@ fn a_truncated_tls12_association_takes_no_more_data() {
                 groups: vec![tlskit::tls12_msg::NamedGroup::SECP256R1],
                 ..tlskit::tls12::Config::default()
             };
-            let c = tlskit::tls12::Client::new(cfg, Box::new(random::fail_closed().0), AcceptAll)
-                .unwrap();
+            let c = tlskit::tls12::Client::new(cfg, random::boxed(), AcceptAll).unwrap();
             let mut d = TcpDriver::new(c, s, MonotonicClock::new()).unwrap();
             d.handshake(T).unwrap();
             assert_eq!(d.recv(T).unwrap().as_deref(), Some(&b"partial"[..]));
@@ -532,8 +530,7 @@ fn a_tls12_client_reports_a_fatal_alert_as_the_event() {
         groups: vec![tlskit::tls12_msg::NamedGroup::SECP256R1],
         ..tlskit::tls12::Config::default()
     };
-    let mut c =
-        tlskit::tls12::Client::new(cfg, Box::new(random::fail_closed().0), AcceptAll).unwrap();
+    let mut c = tlskit::tls12::Client::new(cfg, random::boxed(), AcceptAll).unwrap();
     let _ = StreamEngine::take_output(&mut c);
     let _ = StreamEngine::handle_input(&mut c, &[21, 3, 3, 0, 2, 2, 40], 0);
     let mut events = Vec::new();
@@ -776,7 +773,7 @@ fn dtls_client(now: u64) -> tlskit::dtls::Client<AcceptAll> {
         timer: support::fast_timer(),
         ..tlskit::dtls::Config::default()
     };
-    tlskit::dtls::Client::new(cfg, Box::new(random::fail_closed().0), AcceptAll, now).unwrap()
+    tlskit::dtls::Client::new(cfg, random::boxed(), AcceptAll, now).unwrap()
 }
 
 #[test]

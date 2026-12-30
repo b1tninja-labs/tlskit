@@ -130,8 +130,9 @@ impl Counter {
 }
 
 impl tls12::Random for Counter {
-    fn fill(&mut self, out: &mut [u8]) {
+    fn fill(&mut self, out: &mut [u8]) -> core::result::Result<(), tlskit::tls::RandomError> {
         self.octets(out);
+        Ok(())
     }
 }
 
@@ -520,7 +521,10 @@ fn cbc_bulk(suite: record::Tls12Suite) {
     for size in STREAM_SIZES {
         let mut tx = record::Tls12Sender::new();
         let mut counter = Counter(3);
-        tx.set_entropy(Box::new(move |out: &mut [u8]| counter.octets(out)));
+        tx.set_entropy(Box::new(move |out: &mut [u8]| {
+            counter.octets(out);
+            Ok(())
+        }));
         tx.install(&keys).unwrap();
         let mut rx = record::Tls12Receiver::new();
         rx.install(&keys).unwrap();
@@ -753,10 +757,10 @@ fn engine_sizes_are_pinned() {
         tls12_server::Server => 5712,
         tls10::Client<NoAuth> => 4952,
         tls10_server::Server => 4752,
-        dtls::Client<NoAuth> => 1688,
-        dtls_server::Server => 1560,
-        dtls13_client::Client<NoAuth> => 3024,
-        dtls13_server::Server<NoSign> => 3088,
+        dtls::Client<NoAuth> => 1736,
+        dtls_server::Server => 1608,
+        dtls13_client::Client<NoAuth> => 3088,
+        dtls13_server::Server<NoSign> => 3152,
         tlskit::dtls_dual::Client<NoAuth> => 48,
         tlskit::dtls_dual::Server<NoSign> => 48,
         record::Tls12Sender => 2336,

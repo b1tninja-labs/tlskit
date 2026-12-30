@@ -1,0 +1,50 @@
+name: platforms
+# `cargo test --workspace` on Windows and macOS (ROADMAP D40). Scheduled and by hand, never on push or pull request:
+# ci.yml on Linux is the required check, and these runners are slower and dearer. A failure fails its job.
+on:
+  schedule:
+    # weekly, Saturdays 03:17 UTC
+    - cron: "17 3 * * 6"
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_TEST_DEBUG: "0"
+# Sibling layout (docs/notes/workspace.md, "CI"), as in ci.yml: the five public repositories side by side.
+defaults:
+  run:
+    working-directory: tlskit
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
+    steps:
+      # Test data and the files the meta tests read are compared octet for octet: no line-ending conversion.
+      - run: git config --global core.autocrlf false
+        working-directory: .
+      - uses: actions/checkout@v4
+        with:
+          path: tlskit
+      - uses: actions/checkout@v4
+        with:
+          repository: b1tninja-labs/berkit
+          path: berkit
+      - uses: actions/checkout@v4
+        with:
+          repository: b1tninja-labs/pemkit
+          path: pemkit
+      - uses: actions/checkout@v4
+        with:
+          repository: b1tninja-labs/x509kit
+          path: x509kit
+      - uses: actions/checkout@v4
+        with:
+          repository: b1tninja-labs/certpath
+          path: certpath
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --workspace

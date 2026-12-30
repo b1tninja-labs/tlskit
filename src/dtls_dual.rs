@@ -260,6 +260,16 @@ impl<A: Authenticator> Client<A> {
             groups: v12.tls.groups.iter().map(|g| g.0).collect(),
             signature_schemes: v12.tls.signature_schemes.iter().map(|s| s.0).collect(),
         });
+        // One association, so one lifetime: the shorter of the two that are set, whichever version answers.
+        let lifetime = [
+            v13.timer.handshake_lifetime_ms,
+            v12.timer.handshake_lifetime_ms,
+        ]
+        .into_iter()
+        .flatten()
+        .min();
+        v13.timer.handshake_lifetime_ms = lifetime;
+        v12.timer.handshake_lifetime_ms = lifetime;
         // The engine enforces the downgrade sentinel of a DTLS 1.3 capable client (RFC 9147 section 5.3, `random`).
         v12.tls.tls13_capable = true;
         let c13 = Client13::new(v13, rng13, auth, now_ms)?;
@@ -470,7 +480,7 @@ impl<A: Authenticator> Client<A> {
                 Which::Probe(_) | Which::Switching => Ok(()),
             };
         };
-        if p.c13.is_closed() {
+        if p.c13.is_closed() || p.c13.lifetime_expired(now_ms) {
             return p.c13.handle_datagram(now_ms, datagram);
         }
         let verdict = classify_server(datagram, &mut p.reassembly);

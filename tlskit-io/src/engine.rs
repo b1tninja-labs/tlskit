@@ -37,7 +37,7 @@ pub trait StreamEngine {
     ///
     /// When the connection is already over.
     fn close(&mut self) -> Result<()>;
-    /// The transport ended. Engines that cannot tell (the test-peer servers) do nothing: the driver reports the
+    /// The transport ended. Engines that cannot tell (the servers) do nothing: the driver reports the
     /// truncation itself.
     fn transport_closed(&mut self) {}
     /// True once the handshake is complete and the connection has not ended.
@@ -195,7 +195,7 @@ impl<A: Authenticator> StreamEngine for tls::Client<A> {
     }
 }
 
-/// The combined server of the front end, a test peer like its two engines. It cannot be told that the transport ended:
+/// The combined server of the front end. It cannot be told that the transport ended:
 /// the driver reports the truncation.
 impl<S: Signer13> StreamEngine for tls::Server<S> {
     fn handle_input(&mut self, data: &[u8], _now_ms: u64) -> Result<()> {

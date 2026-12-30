@@ -21,8 +21,10 @@ in a log, `Debug`, `Display` or error; a command-line option that takes a secret
 * **Side channels beyond D6.** Secret-dependent work is written constant-time at the level of the source and of the
   operation trace (`docs/notes/constant-time.md`, `docs/notes/secret-flow.md`); there is no promise about the compiler's
   output on every target, caches, hardware or fault attacks, and no third-party audit.
-* The test-peer servers (`tls13_server`, `tls12_server`, `dtls_server`, `tlskit listen`) used as an internet-facing service:
-  they are for tests and labs, not hardened.
+* The test peers (`dtls_server`, `dtls13_server`, `tls10_server`, `tlskit listen`) used as an internet-facing service:
+  they are for tests and labs, not hardened. The TLS servers (`tls::Server`, `tls13_server`, `tls12_server`) are in
+  scope; what they are already known not to do (limits, timeouts, side channels) is listed in
+  `docs/notes/server-hardening.md`.
 * Certificate path validation, revocation and name checking: the crates do none; the certificate summary of `tlskit-pki`
   is display-only and what trusts is public key pinning (`tlskit::pin`, feature `pki`, D27). A server that is trusted because the `Authenticator` you wrote said so is your decision.
 * The opt-in legacy and compatibility modes (TLS 1.0 and 1.1, 0-RTT early data, an RSA signature without the NULL

@@ -5,7 +5,7 @@
 use tlskit::tls::{Random, RandomError};
 use tlskit::tls13::NamedGroup;
 use tlskit_io::os::fill_random;
-use tlskit_io::random::{OsRandom, client_inputs, fail_closed, server_inputs};
+use tlskit_io::random::{OsRandom, client_inputs, server_inputs};
 
 fn all_zero(b: &[u8]) -> bool {
     b.iter().all(|&x| x == 0)
@@ -111,14 +111,4 @@ fn inputs_are_fresh_for_each_connection() {
     let t = server_inputs(&groups).unwrap();
     assert_ne!(s.random, t.random);
     assert_ne!(s.p384_secret, t.p384_secret);
-}
-
-#[test]
-fn the_fail_closed_adapter_over_the_os_source_reports_no_failure() {
-    let (adapter, failure) = fail_closed();
-    let mut engine_side: Box<dyn tlskit::tls12::Random + Send> = Box::new(adapter);
-    let mut buf = [0u8; 64];
-    engine_side.fill(&mut buf);
-    assert!(!failure.has_failed());
-    assert!(!all_zero(&buf));
 }

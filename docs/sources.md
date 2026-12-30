@@ -949,8 +949,8 @@ flight is retransmitted and the retransmit timer reset. Not a requirement of eit
 and declared as such:** a plaintext ACK does not complete a ClientHello flight and what it names is sent again at the next timer expiry, where section 7.2
 paragraph 1 (L2090-2108, read again 2026-12-25; one erratum reported on the section, not decided) says an implementation MUST cancel all retransmissions of a
 flight once all its messages are acknowledged and MUST treat a record as acknowledged if it appears in any ACK. The paragraph makes no exception for an
-unprotected ACK. The departure is limited to a client's flight of epoch 0 only and an ACK that is not protected; it waits for the owner as `ROADMAP.md` D28, and
-rows 7.2-1b and 7.2-1c of `docs/compliance/rfc9147.tsv` are `partial` until it is decided. Not read for this change: RFC 9146, RFC 9853.
+unprotected ACK. The departure is limited to a client's flight of epoch 0 only and an ACK that is not protected; the owner kept it (`ROADMAP.md` D28, 2026-12-29), and
+rows 7.2-1b and 7.2-1c of `docs/compliance/rfc9147.tsv` are `deviation`. Not read for this change: RFC 9146, RFC 9853.
 
 ## Audit package W1-C: TLS 1.3 server post-handshake authentication state and `record_size_limit` in `Raw` (branch `audit-w1-c`, 2026-12-25)
 
@@ -1172,9 +1172,11 @@ exchange: `probe` offers the values of the IANA reading above (0x1304, 0x1305, 0
 the command runs the engines of the DTLS 1.3 sections of this file. The test certificate `tlskit-cli/tests/data/ed25519.*`
 is a throwaway made with `openssl req -x509 -newkey ed25519`.
 
-- RFC 9325 §4.5 paragraph 6 (a server's RSA certificate has at least 2048 bits). Not applied: the floor held here for a
-  peer's RSA key is 1024 bits with an exponent of at most 256 bits, what 0.2.0 of this library had through `cryptokit`
-  0.1.0, because `cryptokit` 0.2.0 holds neither.
+- RFC 9325 §4.5 paragraph 6 (read; no errata; a server's RSA certificate has at least 2048 bits). Applied to the server's
+  own key since `ROADMAP.md` D38 (`signer::MIN_SERVER_RSA_BITS`). The sentence puts the requirement on servers and none on
+  what a client accepts, so the floor held here for a peer's RSA key stays 1024 bits with an exponent of at most 256
+  bits, what 0.2.0 of this library had through `cryptokit` 0.1.0, because `cryptokit` 0.2.0 holds neither. §3.1.1 of the
+  same document forbids TLS 1.0 and 1.1, so their test peer keeps the old floor.
 
 ## DTLS 1.3 association table and Connection IDs (audit package W3-G, 2026-12-27)
 
@@ -1195,3 +1197,16 @@ the server's requests), paragraph 9 (a response to nothing requested MUST abort 
 paragraph 6 (a client's entry extensions correspond to those of the `CertificateRequest`, a server's to the ClientHello)
 and section 4.5.1.1 paragraph 3 (an empty `status_request` in a `CertificateRequest`). RFC 6962, RFC 9162 and RFC 9345
 were not read for this change: no SCT or delegated credential is parsed.
+
+## Chain validation (`tlskit_pki::chain`, branch `d31-chain-authenticator`, 2026-12-29)
+
+Read through `primarysource` `rfc_read` and `rfc_search`: RFC 9525 sections 6.1.1 (paragraphs 1, 5 and 8: reference
+identifiers come from what the user asked for; an IP address is matched as an IP-ID), 6.2 paragraph 3 (an exact
+`iPAddress` match) and 6.3 paragraphs 2 to 6 (label comparison, the wildcard as the whole left-most label); RFC 9846
+section 6.2 (the alert descriptions of paragraph 4), section 4.5.1.1 (`status_request` per `CertificateEntry`) and
+section 4.5.1.2 paragraph 2 (`digitalSignature` when a key usage is present); RFC 6066 section 8 paragraph 17 (an
+unsatisfactory OCSP response ends the handshake with `bad_certificate_status_response`); RFC 5280 section 4.2.1.12
+paragraphs 7 to 9, 13 and 14 (extended key usage; an application MAY require more than `anyExtendedKeyUsage`); RFC 4055
+section 3.1 (the RSASSA-PSS parameters). Path validation, path building, anchor constraints and OCSP processing (RFC
+5280 section 6.1, RFC 4158, RFC 5937, RFC 6960) are `certpath`'s and are cited in its repository; they were not read
+again here. RFC 7633 was not read and nothing of it is implemented.

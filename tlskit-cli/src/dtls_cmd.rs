@@ -29,7 +29,6 @@ use crate::json::Json;
 use crate::names;
 use crate::out::{Out, exit};
 use crate::reach::{Reach, address_json, reach_flags};
-use crate::secrets::Guarded;
 use crate::show::{self, Field, ShowOpts, Stdout};
 use crate::trust::{CliAuth, Signature, Trust};
 
@@ -225,18 +224,11 @@ fn payload(args: &Args) -> Result<Vec<u8>, Failure> {
 /// What both DTLS client engines say about the connection they made.
 trait Negotiated: DatagramEngine {
     fn suite(&self) -> Option<u16>;
-    /// The DTLS 1.2 engine draws from a source that cannot report an error (the DTLS 1.3 one takes it itself).
-    fn random_failed(&self) -> bool {
-        false
-    }
 }
 
-impl<A: Authenticator> Negotiated for Guarded<dtls::Client<A>> {
+impl<A: Authenticator> Negotiated for dtls::Client<A> {
     fn suite(&self) -> Option<u16> {
-        self.inner().cipher_suite().map(|s| s.0)
-    }
-    fn random_failed(&self) -> bool {
-        Guarded::random_failed(self)
+        self.cipher_suite().map(|s| s.0)
     }
 }
 
@@ -308,7 +300,7 @@ fn connect_inner(
     let host = reach.target.host.clone();
     let server_name = args.value("sni").unwrap_or(&host).to_owned();
     let run = Run {
-        trust: trust_mode(args).map_err(Failure::usage)?,
+        trust: trust_mode(args)?,
         timeout: Duration::from_secs(timeout_secs(args).map_err(Failure::usage)?),
         idle: Duration::from_millis(
             args.number("idle")
@@ -365,10 +357,7 @@ fn connect_inner(
                 pmtu,
                 ..DtlsConfig::default()
             };
-            let (rng, failure) = random::fail_closed();
-            let client = dtls::Client::new(cfg, Box::new(rng), auth, now)?;
-            // The source hands out zeros once it has failed: nothing computed after that may be sent.
-            Ok(Guarded::new(client, failure))
+            dtls::Client::new(cfg, random::boxed(), auth, now)
         })
     }
 }
@@ -457,7 +446,7 @@ fn session<E: Negotiated>(
             }
             Err(e) => {
                 extra.extend(address_json(addr, source));
-                print_failed_chain(out, &rec.borrow());
+                extra.extend(print_failed_chain(out, &rec.borrow()));
                 return Err(classify(&e, &rec.borrow(), true));
             }
         }
@@ -468,9 +457,6 @@ fn session<E: Negotiated>(
     let Some((mut d, rec, elapsed)) = found else {
         return Err(unanswered);
     };
-    if d.engine().random_failed() {
-        return Err(Failure::io("the operating-system random source failed"));
-    }
     let hs_ms = elapsed.as_secs_f64() * 1000.0;
     let rec_b = rec.borrow().clone();
     let suite = d.engine().suite();
@@ -498,6 +484,10 @@ fn session<E: Negotiated>(
             Trust::Pins(_) => "pinned (the leaf matches a pin)",
             Trust::Insecure => "INSECURE: chain not validated",
             Trust::Refuse => "refused",
+            Trust::Chain { .. } if rec_b.status_stapled => {
+                "chain and name validated; stapled OCSP response says good"
+            }
+            Trust::Chain { .. } => "chain and name validated; revocation NOT checked",
         }
     ));
     out.info("  certificate chain (display only, never a trust decision):");
@@ -517,7 +507,16 @@ fn session<E: Negotiated>(
         Trust::Pins(_) => "pinned",
         Trust::Insecure => "insecure",
         Trust::Refuse => "refused",
+        Trust::Chain { .. } => "validated",
     };
+    if let Trust::Chain { .. } = trust {
+        let revocation = if rec_b.status_stapled {
+            "stapled_good"
+        } else {
+            "not_checked"
+        };
+        extra.push(("revocation", Json::str(revocation)));
+    }
     out.event(&Json::obj(vec![
         ("event", Json::str("handshake")),
         ("version", Json::str(*version)),
@@ -597,9 +596,9 @@ fn session<E: Negotiated>(
     })
 }
 
-fn print_failed_chain(out: &Out, rec: &crate::trust::AuthRecord) {
+fn print_failed_chain(out: &Out, rec: &crate::trust::AuthRecord) -> Vec<(&'static str, Json)> {
     if rec.chain.is_empty() {
-        return;
+        return Vec::new();
     }
     out.info("certificate chain the server sent (display only, not validated):");
     for (i, der) in rec.chain.iter().enumerate() {
@@ -608,15 +607,18 @@ fn print_failed_chain(out: &Out, rec: &crate::trust::AuthRecord) {
             out.info(&format!("      {l}"));
         }
     }
-    if rec.trust_failure.is_some() {
+    // A chain that failed validation is not answered with a pin to copy.
+    if rec.trust_failure.is_some() && rec.refusal.is_none() {
         let leaf = certs::describe(&rec.chain[0]);
         out.info("to trust this server, pin it:");
         out.info(&format!("  --pin {}", leaf.pin()));
     }
-    out.event(&Json::obj(vec![
-        ("event", Json::str("chain")),
-        ("chain", chain_json(&rec.chain)),
-    ]));
+    let refused = crate::common::refusal_json(rec);
+    let mut event = vec![("event", Json::str("chain"))];
+    event.extend(refused.clone());
+    event.push(("chain", chain_json(&rec.chain)));
+    out.event(&Json::obj(event));
+    refused
 }
 
 /// Runs `dtls listen`.
@@ -657,6 +659,7 @@ fn listen_inner(args: &Args, out: &Out) -> Result<(), (i32, String)> {
     .map_err(usage)?;
     // Before any socket: the key must be the leaf's.
     let credential = PemCredential::new(chain, key)
+        .and_then(|c| c.check_server_key().map(|()| c))
         .map_err(|e| usage(format!("--cert {cert_path}, --key {key_path}: {e}")))?;
     let chain = credential.chain().to_vec();
     let signer = credential
@@ -696,11 +699,8 @@ fn listen_inner(args: &Args, out: &Out) -> Result<(), (i32, String)> {
     let mut cfg = DtlsServerConfig::new(tls, peer.to_string().into_bytes(), secret);
     cfg.pmtu = pmtu;
     let clock = MonotonicClock::new();
-    // The engine's random source cannot fail: it is watched, and the association is dropped if it does.
-    let (rng, failure) = random::fail_closed();
-    let engine =
-        DtlsServer::new(cfg, Box::new(rng)).map_err(|e| (exit::FAILURE, format!("{e:?}")))?;
-    let mut engine = Guarded::new(engine, failure);
+    let mut engine =
+        DtlsServer::new(cfg, random::boxed()).map_err(|e| (exit::FAILURE, format!("{e:?}")))?;
     let first = DatagramEngine::handle_datagram(&mut engine, clock.now_ms(), &buf[..n]);
     let mut d = UdpDriver::new(engine, socket, clock).map_err(|e| (exit::IO, e.to_string()))?;
     if let Err(e) = first {

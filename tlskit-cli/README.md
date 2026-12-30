@@ -27,11 +27,12 @@ tlskit suites                                               # also groups, sigal
 tlskit help connect                                         # the help of one command
 ```
 
-**Trust.** There is no trust store yet: a server is refused unless it matches `--pin sha256:<hex>` or
-`--pin spki-sha256:<hex>`, or `--insecure` is given (always with a warning). The handshake signature is verified under the
-leaf key in every mode. Names, validity and revocation are never checked. `tlskit roots PATH...` and
-`tlskit roots --system-roots` list the trust anchors of a bundle, a directory or the system and check that every entry is a
-certificate; they validate nothing, and `connect --roots` is refused until chain validation is built (`docs/cli.md`).
+**Trust.** A server is refused unless you say what to trust: `--ca-file FILE` (or `--roots PATH`, which also takes a
+directory) validates its chain and name to those certificates, `--pin sha256:<hex>` or `--pin spki-sha256:<hex>` holds it
+to one leaf or key (beside anchors both must hold), and `--insecure` accepts anything, with a warning. The system's
+anchors are not used (`--system-roots` is refused), and no CRL or OCSP responder is consulted: only a stapled response is
+checked. `tlskit roots PATH...` and `tlskit roots --system-roots` list the anchors of a bundle, a directory or the system
+without validating anything.
 
 **Secrets.** No key or password is ever taken from the command line: `--key` names a PEM **file** (unencrypted), and there
 is no password flag; `--keylog` and `--session-file` write secrets to the file you name (mode 0600 where the platform has

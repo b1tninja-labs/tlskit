@@ -39,8 +39,8 @@ c.close()?;                                                // close_notify
 and send it before you wait for more input. A fatal error is returned from `handle_input` as an `Error`; if an alert
 is to be sent it is already in `take_output`, so send it and then drop the connection.
 
-The example below runs a whole TLS 1.3 handshake in memory against the crate's own test-peer server
-(`tls13::Server`, "not hardened for internet exposure"), moves application data both ways and closes. The
+The example below runs a whole TLS 1.3 handshake in memory against the crate's own server
+(`tls13::Server`, not fully hardened: `docs/notes/server-hardening.md`), moves application data both ways and closes. The
 `DemoRandom` is **not** a random source: it is a counter, there to keep the example short and deterministic. The
 `Pinned` authenticator is a real one (section 3): it verifies the server's signature against a key it already knows.
 
@@ -214,7 +214,7 @@ There is no entropy source in the crate and no clock; the caller supplies both.
   |---|---|
   | `tls13::Client` | `ClientInputs::from_random(&mut rng, &groups, compatibility_mode)?` draws the client random, the 32-octet session id when `compatibility_mode` is set and one secret per key-share group (a scalar the curve refuses is drawn again); it returns the error. Never reuse a `ClientInputs`. |
   | `tls13_server::Server` | `ServerInputs::from_random(&mut rng, &config.groups)?`, the same for the server random and the group secrets. |
-  | `tls12::Client`, `tls12_server::Server`, `dtls::Client`, `dtls_server::Server` | These take a `Box<dyn tls12::Random>` whose `fill` cannot fail. Wrap yours with `tls::FailClosedRandom::new(Box::new(rng))`, which returns the adapter and a `RandomFailure` handle. After a failed draw the adapter hands out zeroes and never asks the source again. **Check `failure.has_failed()` after every call into the engine** (construction, each input, send or timer call) and, once true, drop the engine and everything it queued. `tls::Client` does this for you. |
+  | `tls12::Client`, `tls12_server::Server`, `dtls::Client`, `dtls_server::Server` | These take a `Box<dyn tls12::Random>`, the same trait as `tls::Random`, and draw as the handshake goes. A failed draw ends the connection: the call returns an error, a fatal `internal_error` is queued where it can be protected, and nothing made from the draw is sent. The TLS 1.0/1.1 and DTLS 1.3 engines and the ticket issuers do the same. |
 
   The signers of `tlskit::signer` take a `Box<dyn tls::Random>` too (the RSASSA-PSS salt); a failing source is an
   error and no signature.
@@ -334,17 +334,18 @@ it needs (the signature check belongs in that call). Not available for TLS 1.2 R
 use tlskit::auth::{Authenticator, ServerAuth, Verdict};
 use tlskit::signer::EcdsaSigner;
 use tlskit::sigverify::{self, ProtocolVersion, PublicKeyMaterial};
-use tlskit::tls12::{Client, Config, Event, Random};
+use tlskit::tls12::{Client, Config, Event, Random, RandomError};
 use tlskit::tls12_server::{Credential, Server, ServerConfig};
 use tlskit::{Alert, Error, p256};
 
 struct DemoRandom(u8);
 impl Random for DemoRandom {
-    fn fill(&mut self, out: &mut [u8]) {
+    fn fill(&mut self, out: &mut [u8]) -> Result<(), RandomError> {
         for b in out {
             self.0 = self.0.wrapping_mul(37).wrapping_add(11);
             *b = self.0;
         }
+        Ok(())
     }
 }
 
@@ -541,6 +542,9 @@ the crate: pass `now_ms`, a monotonic count of milliseconds, to `new` and to eve
 * `next_deadline()` says when `handle_timeout(now_ms)` must be called. Calling it earlier does nothing; calling it at
   the deadline retransmits the last flight (sealed afresh) and backs off; when the retransmission budget is spent it
   returns an `Error` and the handshake has failed. The timer values are `Config::timer`.
+  The budget is not a time limit. For one, set `Config::timer.handshake_lifetime_ms` (off by default;
+  `dtls_timer::SUGGESTED_HANDSHAKE_LIFETIME_MS` is 60 s): the handshake then ends at that age by the caller's `now_ms`,
+  on the DTLS 1.2 and 1.3 engines and the dual-stack ones alike.
 * Events are `HandshakeComplete`, `ApplicationData` (one record per datagram), `Alert(Alert)` and `Closed`.
   `send_application_data` is one record in one datagram.
 
@@ -548,15 +552,16 @@ the crate: pass `now_ms`, a monotonic count of milliseconds, to `new` and to eve
 use tlskit::Alert;
 use tlskit::auth::{Authenticator, ServerAuth, Verdict};
 use tlskit::dtls::{Client, Config};
-use tlskit::tls12::Random;
+use tlskit::tls12::{Random, RandomError};
 
 struct DemoRandom(u8);
 impl Random for DemoRandom {
-    fn fill(&mut self, out: &mut [u8]) {
+    fn fill(&mut self, out: &mut [u8]) -> Result<(), RandomError> {
         for b in out {
             self.0 = self.0.wrapping_mul(37).wrapping_add(11);
             *b = self.0;
         }
+        Ok(())
     }
 }
 
@@ -609,11 +614,11 @@ fn main() -> tlskit::Result<()> {
 
 `tests/docs_sync.rs` keeps the list above honest: it fails when that list names a protocol version or a role whose module exists. What follows is built.
 
-* **0-RTT is off by default.** `early_data` is offered only through `tls13::Client::new_with_psks` with `PskConfig::early_data` (not through `tls::Client`), is accepted by the test-peer server only under an `EarlyDataPolicy`, and is replayable: send only what is safe to replay (RFC 9846 section 8, appendix F.5). External PSKs go through the same `PskConfig` (`docs/notes/psk-early.md`).
+* **0-RTT is off by default.** `early_data` is offered only through `tls13::Client::new_with_psks` with `PskConfig::early_data` (not through `tls::Client`), is accepted by the server only under an `EarlyDataPolicy`, and is replayable: send only what is safe to replay (RFC 9846 section 8, appendix F.5). External PSKs go through the same `PskConfig` (`docs/notes/psk-early.md`).
 * **Client certificates are the caller's.** Give the client `ClientCredential`s (`Client::set_client_credentials`: the chain as
   DER and a signer, no certificate is parsed) and it answers a `CertificateRequest` with a Certificate and a CertificateVerify in
   TLS 1.3 and TLS 1.2; with no credential that fits, it sends an empty `Certificate` (or aborts, by `ConfigBuilder::certificate_request`).
-  `ConfigBuilder::post_handshake_auth` offers TLS 1.3 post-handshake authentication. The test-peer servers request and judge
+  `ConfigBuilder::post_handshake_auth` offers TLS 1.3 post-handshake authentication. The servers request and judge
   client certificates through `Authenticator::authenticate_client` (`docs/notes/clientauth.md`).
 * **TLS 1.0 and TLS 1.1 are opt-in and deprecated.** RFC 8996 says both MUST NOT be used; the client for them
   (`tls10`) exists for the one peer class that speaks nothing newer and is reached only through
@@ -629,8 +634,8 @@ fn main() -> tlskit::Result<()> {
   offer no CBC suite and resume no session. DTLS 1.3 is its own pair of engines (`dtls13_client`, `dtls13_server`),
   with PSKs, resumption and 0-RTT each opt-in (`dtls13_psk`); `dtls_dual` holds the client and the server that speak
   both versions.
-* **The server roles are test peers**, not hardened for internet exposure (decision D3): every `Server` type of the
-  crate, the DTLS ones and the combined `tls::Server` included.
+* **The servers are not fully hardened.** `tls::Server`, `tls13_server` and `tls12_server` are a supported API (D32)
+  with the gaps listed in `docs/notes/server-hardening.md`; the DTLS servers and `tls10_server` are test peers.
 * **Interoperability is a one-off check, not a test.** The suite agrees with the specifications and with itself; no OpenSSL,
   rustls or Schannel runs in `cargo test`. A loopback run against OpenSSL, Python ssl, Schannel and curl is recorded in
   `docs/notes/interop.md`.
@@ -644,7 +649,8 @@ prompt. The report goes to stderr, data to stdout, `--json` makes stdout one JSO
 `close_notify`.
 
 ```text
-tlskit connect lab:4433                           # refused (exit 3): no trust store yet; the chain and the pins are shown
+tlskit connect lab:4433                           # refused (exit 3): no trust was asked for; the chain and the pins are shown
+tlskit connect lab:4433 --ca-file ca.pem          # chain and name validated to the certificates of ca.pem
 tlskit connect lab:4433 --pin spki-sha256:9f2c... # accepted only when the leaf's public key matches; signature verified
 tlskit connect lab:4433 --insecure --send hi      # any chain; warns loudly and prints the fingerprints
 tlskit connect lab:4433 --pin sha256:... --alpn h2 --keylog keys.log --session-file lab.session --json
@@ -656,9 +662,8 @@ tlskit inspect capture.hex                        # decode a TLS record stream (
 tlskit cert chain.pem                             # display-only summary, fingerprints and --pin texts
 ```
 
-Trust is a pin (`sha256:` of the leaf certificate, or `spki-sha256:` of its public key) or `--insecure`: the command
-line validates no certificate chain (the first-party path validator is the separate crate `certpath`, which the command
-line does not use). The handshake signature is always
+Trust is `--ca-file`/`--roots` (chain validation by `tlskit_pki::chain`, the system's anchors excluded), a pin
+(`sha256:` of the leaf certificate, or `spki-sha256:` of its public key), both together, or `--insecure`. The handshake signature is always
 verified under the leaf's key through `sigverify`. A key log (`--keylog`) is the only place a secret is written; a session
 file (`--session-file`) holds a secret too and is created with mode 0600 where the platform has modes.
 

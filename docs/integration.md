@@ -180,7 +180,8 @@ certificate parser, a trust store, channel-binding accessors beyond the leaf.
 - **O5, channel binding.** Whether Windows expects an NTLM channel binding over RDP, and of which kind; needs [MS-NLMP]
   read and a test against a server.
 - **O6, multitransport certificate policy.** Pin to the main connection's leaf, or apply the same trust decision again.
-- **O7, server role (D3).** Whether `rdpkit` ever hosts RDP; if so the server engines become supported API.
+- **O7, server role (D3, closed by D32).** The TLS server engines are a supported API. Whether `rdpkit` ever hosts RDP
+  is still open; `docs/notes/server-hardening.md` lists what it would have to bound itself.
 - **O8, SHA-1 signature schemes.** Whether to offer them for old servers (opt-in only). Whether any Windows server
   still needs them is not in the documents read.
 - **O9, preference.** Offer 1.3 first against Windows 11 and Server 2022 and later, or 1.2 only until 1.3 has run

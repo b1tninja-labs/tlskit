@@ -521,7 +521,7 @@ mod capture {
             vec![vec![0x30, 0x03, 2, 1, 0]],
             Box::new(signer),
         )]);
-        let mut s = Server12::new(cfg, Box::new(random::fail_closed().0)).unwrap();
+        let mut s = Server12::new(cfg, random::boxed()).unwrap();
         s.handle_input(&hello).unwrap();
         s.take_output()
     }
@@ -1929,4 +1929,17 @@ fn probe_json_has_the_address_members_and_counts_what_it_calls_accepted() {
         Some((of("accepted") + of("stapled")) as f64)
     );
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Both server commands refuse an RSA key below 2048 bits before they open a socket (RFC 9325 section 4.5).
+#[test]
+fn listen_refuses_a_1024_bit_rsa_key() {
+    let (cert, key) = (data("rsa1024.crt.pem"), data("rsa1024.pk8.pem"));
+    for command in [&["listen"][..], &["dtls", "listen"][..]] {
+        let mut args = command.to_vec();
+        args.extend(["0", "--cert", &cert, "--key", &key]);
+        let got = run(&args, None);
+        assert_eq!(got.code, 2, "{command:?}: {}", got.stderr);
+        assert!(got.stderr.contains("below 2048 bits"), "{}", got.stderr);
+    }
 }

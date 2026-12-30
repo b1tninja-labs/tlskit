@@ -3,7 +3,7 @@
 A native, sans-I/O TLS and DTLS library in Rust: the caller moves octets, supplies the time and the randomness, and
 decides trust through an `Authenticator` it implements. The core crate is `no_std` with `alloc`, forbids `unsafe`, and has one
 dependency (two with the optional `pki` feature), the first-party `cryptokit`, which holds the cryptographic primitives (a test checks the manifest). It sits in a Cargo workspace with first-party member crates for the operating
-system entropy, a clock and blocking socket drivers (`tlskit-io`), the adapter over the first-party `pemkit` and `x509kit` (`tlskit-pki`: private keys, certificate keys, pins, a display summary) and a command line (`tlskit-cli`); none has a third-party dependency. The core parses no X.509 unless the `pki` feature is on. `cryptokit` comes from crates.io; building the member crates needs sibling checkouts of `pemkit` and `x509kit` beside this repository, and `berkit` because their manifests name it (cargo loads them for the core too, since it shares their workspace) (`docs/notes/workspace.md`).
+system entropy, a clock and blocking socket drivers (`tlskit-io`), the adapter over the first-party `pemkit`, `x509kit` and `certpath` (`tlskit-pki`: chain validation, private keys, certificate keys, pins, a display summary) and a command line (`tlskit-cli`); none has a third-party dependency. The core parses no X.509 unless the `pki` feature is on. `cryptokit` comes from crates.io; building the member crates needs sibling checkouts of `pemkit` and `x509kit` beside this repository, and `berkit` because their manifests name it (cargo loads them for the core too, since it shares their workspace) (`docs/notes/workspace.md`).
 
 ## Status
 
@@ -25,7 +25,7 @@ summarises it; if they disagree, the matrix is right.
   `rsa` (verify; PKCS#1 v1.5 encryption and decryption only for the flagged RSA key exchange), `x25519`, `x448`, `ed25519`, `ed448`, `ffdhe`, `mlkem` (ML-KEM-512, ML-KEM-768, ML-KEM-1024, FIPS 203), `p256`, `p384`, `p521`,
   `ecdsa`, `mldsa` (ML-DSA-44, -65, -87, FIPS 204), and the stateful hash-based signatures `lms` (RFC 8554 LM-OTS, LMS, HSS with the RFC 9858 and SP 800-208 parameter sets) and `xmss` (RFC 8391 XMSS and XMSS^MT), for firmware-signature verification.
 - Modules of this crate over those primitives (the code is here, not in `cryptokit`): `hkdf` and `cbc` (each re-exports the `cryptokit` primitive and adds what is TLS's: the TLS 1.3 key-schedule helpers, the TLS 1.2 padding helpers), `prf` (the TLS 1.2 PRF) and `sigverify` (the signature check an `Authenticator` calls, with the scheme and version rules). Support: `wire`, `error`, `auth`.
-- Server roles, as **test peers** and not hardened for internet exposure: `tls13_server`, `tls12_server`, with resumption (`tls13_server_resume`, `tls12_server_resume`), one combined TLS 1.3 and TLS 1.2 server (`tls::Server`), and a server that requires `server_name` and chooses its certificate by it.
+- Server roles, a supported API for TLS (D32) and **not fully hardened** (no external audit, no timeouts or connection limits, side channels not assessed; the list is in `docs/notes/server-hardening.md`): `tls13_server`, `tls12_server`, with resumption (`tls13_server_resume`, `tls12_server_resume`), one combined TLS 1.3 and TLS 1.2 server (`tls::Server`), and a server that requires `server_name` and chooses its certificate by it.
 - **Deprecated, opt-in only:** a TLS 1.0 and TLS 1.1 client (`tls10`, with `md5`; RFC 8996 says MUST NOT be used, decision D12) that no default path reaches: `tls::Config::legacy_tls` is `Refused` unless the caller opts in, and a connection that does negotiate one reports `Event::LegacyProtocol` first. Its test-peer server is `tls10_server`.
 - DTLS 1.2 client (`dtls`): one datagram in, datagrams out, the caller's clock on every call, retransmission by
   deadline, over its parts `dtls_frag` (handshake framing and reassembly), `dtls_cookie` (the cookie exchange) and
@@ -131,16 +131,16 @@ the consumer patches `x509kit`: `docs/notes/packaging.md`, "The `pki` feature".
 
 `docs/compliance/README.md` and its tab-separated matrices (RFC 9846, RFC 5246 and the documents that update it, RFC 6347, RFC 9147) list every normative statement with its status and the test that would fail on a regression; `tests/compliance_sync.rs` keeps them honest. `ROADMAP.md` holds the obligations, each `[ok]` or `[open]` (no count is repeated here: it would be stale after the next row). The RFC 8448 example traces pass byte for byte and the published vectors of the primitives (NIST, RFC, Wycheproof) are tests.
 
-**Interoperability evidence, honestly:** there is no third-party peer in the test suite. The crate is tested against the specifications and against its own client and server roles. The one-off hand runs on loopback against OpenSSL 3.5, Python's `ssl`, Windows Schannel (.NET `SslStream`) and curl are recorded in `docs/notes/interop.md`; they show agreement with one other implementation each, are not repeatable from `cargo test`, and are not a conformance certificate. The servers (`tls13_server`, `tls12_server`, `dtls_server`, `tlskit listen`) are test peers, not hardened for the internet. No third-party audit has been done.
+**Interoperability evidence, honestly:** there is no third-party peer in the test suite. The crate is tested against the specifications and against its own client and server roles. The one-off hand runs on loopback against OpenSSL 3.5, Python's `ssl`, Windows Schannel (.NET `SslStream`) and curl are recorded in `docs/notes/interop.md`; they show agreement with one other implementation each, are not repeatable from `cargo test`, and are not a conformance certificate. The TLS servers (`tls13_server`, `tls12_server`, `tls::Server`) are a supported API and not fully hardened (`docs/notes/server-hardening.md`); the DTLS servers and `tls10_server` are test peers, and `tlskit listen` is a lab tool. No third-party audit has been done.
 
 ## Security
 
-Report a vulnerability privately to the maintainers through the repository's GitHub security advisories (`SECURITY.md`); do not open a public issue for it. In scope: a flaw in the record layer, the handshake engines, the primitives, the `Authenticator` contract, or a panic or unbounded allocation reachable from peer-controlled input. Out of scope: the test-peer servers used as an internet-facing service, certificate path validation (the crate does none: `tlskit-pki` is display-only and pins, D3), and side channels beyond what D6 promises (secret-dependent work is written constant-time at the level of the source and of the operation trace, with no hardware, compiler or microarchitectural guarantee and no third-party audit).
+Report a vulnerability privately to the maintainers through the repository's GitHub security advisories (`SECURITY.md`); do not open a public issue for it. In scope: a flaw in the record layer, the handshake engines, the primitives, the `Authenticator` contract, or a panic or unbounded allocation reachable from peer-controlled input. Out of scope: the test peers (`dtls_server`, `dtls13_server`, `tls10_server`, `tlskit listen`) used as an internet-facing service, certificate path validation (the crate does none: `tlskit-pki` is display-only and pins, D3), and side channels beyond what D6 promises (secret-dependent work is written constant-time at the level of the source and of the operation trace, with no hardware, compiler or microarchitectural guarantee and no third-party audit).
 
 ## Command line
 
 `cargo build --workspace` builds `tlskit` (workspace member `tlskit-cli`): `connect`, `listen` (alias `serve`), `dtls connect|listen`, `probe`,
-`inspect` and `cert`, with a readable report, `--json`, pinned or `--insecure` trust (no trust store yet), `--keylog`,
+`inspect` and `cert`, with a readable report, `--json`, chain validation to `--ca-file`/`--roots`, pinned or `--insecure` trust (the system's anchors are not used), `--keylog`,
 `--session-file`, and fixed exit codes. `tlskit help <command>` prints the help of one command.
 
 ```text
@@ -164,9 +164,9 @@ Exit codes: 0 ok, 1 handshake or peer failure, 2 usage, 3 trust failure, 4 I/O o
 | Certificate keys and pins (feature `pki`, off by default) | `spki` (a certificate's public key, SHA-256 pins), `pin` (`SpkiPinAuthenticator`) |
 | Support | `ct`, `error`, `wire` |
 | Record layer | `record` |
-| Front end | `tls` (the client for TLS 1.3 and TLS 1.2, and the combined test-peer server) |
+| Front end | `tls` (the client for TLS 1.3 and TLS 1.2, and the combined server) |
 | Handshake engines | `tls13`, `tls12`, `tls12_msg`, `tls10` (deprecated TLS 1.0 and 1.1 client, opt-in) |
-| Server test peers | `tls13_server`, `tls12_server`, `tls13_server_resume`, `tls12_server_resume`, `dtls_server`, `tls10_server`, `signer` |
+| Servers | `tls13_server`, `tls12_server`, `tls13_server_resume`, `tls12_server_resume`, `signer`; test peers: `dtls_server`, `tls10_server` |
 | DTLS 1.2 | `dtls` (client), `dtls_server` (test peer), `dtls_assoc` (association table), `dtls_frag`, `dtls_cookie`, `dtls_timer` |
 | DTLS 1.3 | `dtls13` (record layer), `dtls13_client` and `dtls13_server` (handshake engines: cookie exchange, flights, ACK and retransmission, `KeyUpdate`), `dtls13_psk` (PSKs, resumption, 0-RTT), `dtls13_assoc` (association table, peer address update), `dtls_dual` (dual-stack client and server) |
 | DTLS-SRTP | `srtp` (`use_srtp` negotiation and SRTP keys, opt-in; no SRTP packet protection) |

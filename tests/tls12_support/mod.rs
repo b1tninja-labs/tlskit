@@ -62,9 +62,10 @@ pub fn chain() -> Vec<Vec<u8>> {
 pub struct TestRandom(pub Rng);
 
 impl tlskit::tls12::Random for TestRandom {
-    fn fill(&mut self, out: &mut [u8]) {
+    fn fill(&mut self, out: &mut [u8]) -> core::result::Result<(), tlskit::tls::RandomError> {
         let b = self.0.bytes(out.len());
         out.copy_from_slice(&b);
+        Ok(())
     }
 }
 
@@ -123,7 +124,7 @@ pub const ECDSA384_SECRET: [u8; 48] = [0x37; 48];
 
 pub fn rsa_key() -> &'static TestKey {
     static KEY: OnceLock<TestKey> = OnceLock::new();
-    KEY.get_or_init(|| gen_key(0x7154_0001, 1024, 65537))
+    KEY.get_or_init(|| gen_key(0x7154_0001, 2048, 65537))
 }
 
 pub fn rsa_private() -> RsaPrivateKey {

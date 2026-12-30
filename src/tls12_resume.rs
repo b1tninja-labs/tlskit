@@ -202,7 +202,7 @@ pub(super) fn start(
         || {
             // RFC 5077 section 3.4: the client MAY generate an id; the echo tells resumption from fallback.
             let mut sid = vec![0u8; 32];
-            rng.fill(&mut sid);
+            crate::tls::fill(&mut *rng, &mut sid)?;
             Ok(sid)
         },
         config_session_id,

@@ -1,10 +1,9 @@
 //! Trust anchors from files: what `--roots PATH` and `--system-roots` name, read and checked, and the command
 //! `tlskit roots` that lists them. `docs/notes/cli-trust-roots.md` has the design and the reading record.
 //!
-//! **This module loads; it does not validate.** A chain is validated to these certificates by a path validator, and
-//! the first-party one (`certpath`) is not a dependency this crate may take yet (`ROADMAP.md` D26). Until the owner
-//! decides that, `connect --roots` and `connect --system-roots` are refused before any connection
-//! ([`CONNECT_NOT_BUILT`]) and nothing here makes a server trusted.
+//! **This module loads; it does not validate.** `connect --ca-file` and `--roots` give what is loaded to
+//! [`tlskit_pki::chain::ChainAuthenticator`] (`ROADMAP.md` D31). `connect --system-roots` is refused before any
+//! connection ([`SYSTEM_ROOTS_NOT_BUILT`]): path validation for the system's anchors stays in `certpath` (D37).
 //!
 //! Loading fails closed. A source that is missing, cannot be read, holds nothing, is too large, or holds one entry
 //! that is not a certificate is an error with a stable reason code ([`Reason::code`]); there is no partial result. A
@@ -39,8 +38,8 @@ pub const MAX_ANCHORS: usize = 8192;
 /// Most octets read in one run.
 pub const MAX_TOTAL: u64 = 1 << 26;
 
-/// What `connect` and `dtls connect` answer to `--roots` and `--system-roots` (exit 2, no connection).
-pub const CONNECT_NOT_BUILT: &str = "--roots and --system-roots are not available on this command yet: validating a chain to trust anchors needs the first-party path validator `certpath`, which this tool may not depend on until the owner decides ROADMAP.md D26. Nothing was connected and nothing was trusted. Pin the server with --pin; `tlskit roots` reads and checks the same sources today";
+/// What `connect` and `dtls connect` answer to `--system-roots` (exit 2, no connection).
+pub const SYSTEM_ROOTS_NOT_BUILT: &str = "--system-roots is not available on this command: validating to the system's trust anchors belongs to `certpath` (ROADMAP.md D37). Nothing was connected and nothing was trusted. Name the anchors with --ca-file or --roots, or pin the server with --pin; `tlskit roots --system-roots` shows what this system holds";
 
 /// Why a set of trust anchors could not be loaded. Each has one stable machine word.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
