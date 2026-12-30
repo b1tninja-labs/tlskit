@@ -30,7 +30,7 @@ use alloc::vec::Vec;
 
 use crate::auth::{
     Authenticator, CertificateEntryExtensions, CertificateRequestPolicy, ClientCredential,
-    ProtocolVersion, ServerAuth, SignatureScheme, Verdict,
+    ProtocolVersion, ServerAuth, SignatureScheme, Verdict, settle,
 };
 use crate::ct;
 use crate::dtls_frag::{Limits, Message};
@@ -1390,19 +1390,14 @@ impl<A: Authenticator> Client<A> {
         tls13_msg::check_entry_extensions(&m.entries, &[])?;
         self.chain = m.entries.iter().map(|(c, _)| c.to_vec()).collect();
         let entries = tls13_msg::owned_entry_extensions(&m.entries);
-        let verdict = self
-            .auth
+        self.auth
             .on_server_certificate_extensions(&CertificateEntryExtensions {
                 version: ProtocolVersion::Tls13,
                 server_name: self.cfg.server_name.as_deref(),
                 certificates: self.chain.iter().map(Vec::as_slice).collect(),
                 entries: &entries,
-            });
-        match verdict {
-            Verdict::Accept => {}
-            Verdict::Reject(a) => return Err(Error::Alert(a)),
-            Verdict::Defer => return Err(Error::Alert(Alert::InternalError)),
-        }
+            })
+            .map_err(Error::Alert)?;
         self.transcript.push(whole_msg);
         self.cert_th = self.transcript.current()?;
         self.st = St::WaitCertificateVerify;
@@ -1426,8 +1421,14 @@ impl<A: Authenticator> Client<A> {
             signed_content: &content,
             signature: sig,
         });
-        match verdict {
-            Verdict::Accept => {}
+        let digest = crate::sigverify::handshake_digest(
+            ProtocolVersion::Tls13,
+            SignatureScheme(scheme),
+            &content,
+            sig,
+        );
+        match settle(verdict, &digest, self.chain.first().map(Vec::as_slice)) {
+            Verdict::Accept(_) => {}
             Verdict::Reject(a) => return Err(Error::Alert(a)),
             Verdict::Defer => return Err(Error::Alert(Alert::InternalError)),
         }
@@ -1790,7 +1791,7 @@ mod tests {
 
     impl Authenticator for Accept {
         fn authenticate_server(&mut self, _: &ServerAuth<'_>) -> Verdict {
-            Verdict::Accept
+            Verdict::Accept(crate::auth::Proof::dangerously_assume_signature_verified())
         }
     }
 
@@ -1863,15 +1864,15 @@ mod tests {
 
     impl Authenticator for RejectEntries {
         fn authenticate_server(&mut self, _: &ServerAuth<'_>) -> Verdict {
-            Verdict::Accept
+            Verdict::Accept(crate::auth::Proof::dangerously_assume_signature_verified())
         }
         fn on_server_certificate_extensions(
             &mut self,
             e: &CertificateEntryExtensions<'_>,
-        ) -> Verdict {
+        ) -> core::result::Result<(), Alert> {
             assert_eq!(e.entries, [Vec::new()]);
             self.0 += 1;
-            Verdict::Reject(Alert::AccessDenied)
+            Err(Alert::AccessDenied)
         }
     }
 

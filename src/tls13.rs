@@ -60,7 +60,7 @@ use core::fmt;
 use crate::auth::{
     Authenticator, CertificateEntryExtensions, CertificateRequestInfo, CertificateStatus,
     CertificateType, ClientCredential, ProtocolVersion, RawPublicKeyAuth, ServerAuth,
-    SignatureScheme, Verdict, select_credential,
+    SignatureScheme, Verdict, select_credential, settle,
 };
 use crate::ct;
 use crate::error::{Alert, Error, Result};
@@ -995,6 +995,8 @@ pub struct Handshake<A: Authenticator> {
     closure: Closure,
     resume: ResumeState,
     pending_cv: Vec<u8>,
+    /// What the Authenticator's proof for the server's `CertificateVerify` must be bound to.
+    pending_digest: [u8; 32],
     early: Early,
     /// The client's handshake write keys, held back while early data may still be sent under the early keys.
     pending_write: Option<TrafficKeys>,
@@ -1413,6 +1415,7 @@ impl<A: Authenticator> Handshake<A> {
             closure: Closure::default(),
             resume,
             pending_cv: Vec::new(),
+            pending_digest: [0; 32],
             early: Early::none(),
             pending_write: None,
             early_in_this_hello: false,
@@ -3130,11 +3133,8 @@ impl<A: Authenticator> Handshake<A> {
                     response: &response,
                 })
             };
-            match verdict {
-                Verdict::Accept => self.status_events.push((entry, response)),
-                Verdict::Reject(a) => return Err(alert(a)),
-                Verdict::Defer => return Err(alert(Alert::InternalError)),
-            }
+            verdict.map_err(alert)?;
+            self.status_events.push((entry, response));
         }
         let verdict = self
             .auth
@@ -3144,11 +3144,7 @@ impl<A: Authenticator> Handshake<A> {
                 certificates: self.chain.iter().map(Vec::as_slice).collect(),
                 entries: &self.seen.entries,
             });
-        match verdict {
-            Verdict::Accept => {}
-            Verdict::Reject(a) => return Err(alert(a)),
-            Verdict::Defer => return Err(alert(Alert::InternalError)),
-        }
+        verdict.map_err(alert)?;
         self.transcript_mut()?.update(raw);
         self.state = State::WaitCertificateVerify;
         Ok(())
@@ -3190,6 +3186,12 @@ impl<A: Authenticator> Handshake<A> {
         self.server_scheme = Some(scheme);
         let hash = self.transcript_mut()?.current();
         let content = certificate_verify_content(true, &hash);
+        self.pending_digest = crate::sigverify::handshake_digest(
+            ProtocolVersion::Tls13,
+            SignatureScheme(scheme),
+            &content,
+            signature,
+        );
         let verdict = if self.server_cert_type == CertificateType::RAW_PUBLIC_KEY {
             self.auth
                 .authenticate_server_raw_public_key(&RawPublicKeyAuth {
@@ -3212,8 +3214,9 @@ impl<A: Authenticator> Handshake<A> {
             };
             self.auth.authenticate_server(&a)
         };
-        match verdict {
-            Verdict::Accept => {}
+        let leaf = self.chain.first().map(Vec::as_slice);
+        match settle(verdict, &self.pending_digest, leaf) {
+            Verdict::Accept(_) => {}
             Verdict::Reject(a) => return Err(alert(a)),
             Verdict::Defer => {
                 // Stop here: the message joins the transcript only when the verdict is Accept.
@@ -3250,8 +3253,9 @@ impl<A: Authenticator> Handshake<A> {
         if self.state != State::WaitAuthentication {
             return Err(Error::Invalid("no authentication verdict is pending"));
         }
-        match verdict {
-            Verdict::Accept => {
+        let leaf = self.chain.first().map(Vec::as_slice);
+        match settle(verdict, &self.pending_digest, leaf) {
+            Verdict::Accept(_) => {
                 let raw = core::mem::take(&mut self.pending_cv);
                 match self.transcript_mut() {
                     Ok(t) => t.update(&raw),

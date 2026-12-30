@@ -369,9 +369,12 @@ struct Rec {
 }
 
 impl Authenticator for Rec {
-    fn on_certificate_status(&mut self, s: &tlskit::auth::CertificateStatus<'_>) -> Verdict {
+    fn on_certificate_status(
+        &mut self,
+        s: &tlskit::auth::CertificateStatus<'_>,
+    ) -> Result<(), Alert> {
         self.statuses.push((s.entry, s.response.to_vec()));
-        self.reject_status.map_or(Verdict::Accept, Verdict::Reject)
+        self.reject_status.map_or(Ok(()), Err)
     }
 
     fn authenticate_server(&mut self, a: &ServerAuth<'_>) -> Verdict {
@@ -380,7 +383,7 @@ impl Authenticator for Rec {
         self.content = a.signed_content.to_vec();
         self.chain = a.certificates.iter().map(|c| c.to_vec()).collect();
         self.name = a.server_name.map(str::to_owned);
-        Verdict::Accept
+        Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified())
     }
 }
 

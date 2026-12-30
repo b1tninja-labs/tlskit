@@ -2456,7 +2456,7 @@ struct Accept;
 
 impl Authenticator for Accept {
     fn authenticate_server(&mut self, _: &ServerAuth<'_>) -> Verdict {
-        Verdict::Accept
+        Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified())
     }
 }
 
@@ -3665,6 +3665,8 @@ const HIDDEN: &[(&str, &str, Wipe)] = &[
         "RxEpoch",
         ViaGeneric("dtls13_keys.rs", "Protection"),
     ),
+    // A proof's digest and the public key it was verified under.
+    ("sigverify.rs", "Verified", No(PUBLIC)),
     ("dtls13_auth.rs", "Request", No(PUBLIC)),
     ("dtls13_auth.rs", "ServerAuthState", No(CALLERS)),
     ("dtls13_auth.rs", "Pending", No(PUBLIC)),

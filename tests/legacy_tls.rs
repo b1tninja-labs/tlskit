@@ -754,7 +754,7 @@ fn server_key_exchange_signatures_are_what_rfc_2246_and_4492_say() {
     };
     for v in [ProtocolVersion::Tls10, ProtocolVersion::Tls11] {
         assert_eq!(
-            sigverify::verify(sigverify::LEGACY_RSA_MD5_SHA1, &key, &content, &sig, v),
+            sigverify::verify(sigverify::LEGACY_RSA_MD5_SHA1, &key, &content, &sig, v).map(drop),
             Ok(())
         );
         let mut bad = sig.clone();
@@ -811,7 +811,8 @@ fn server_key_exchange_signatures_are_what_rfc_2246_and_4492_say() {
             &content,
             &der,
             ProtocolVersion::Tls10
-        ),
+        )
+        .map(drop),
         Ok(())
     );
     assert_eq!(

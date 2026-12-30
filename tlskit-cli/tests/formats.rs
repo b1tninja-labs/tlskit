@@ -325,7 +325,7 @@ fn real_hello() -> Vec<u8> {
     struct A;
     impl Authenticator for A {
         fn authenticate_server(&mut self, _: &ServerAuth<'_>) -> Verdict {
-            Verdict::Accept
+            Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified())
         }
     }
     let mut b = tlskit::tls::Config::builder();
@@ -413,10 +413,10 @@ fn leaf_signature_check_admits_sha256_on_a_p384_key_in_tls12_only() {
     let der = tlskit::ecdsa::p384::encode_der(&raw).unwrap();
     // OpenSSL servers sign a P-384 key's ServerKeyExchange with SHA-256 when the client lists it first.
     let s256 = SignatureScheme(0x0403);
-    assert_eq!(
+    assert!(matches!(
         verify_leaf(&cert, s256, content, &der, ProtocolVersion::Tls12),
-        LeafCheck::Verified
-    );
+        LeafCheck::Verified(_)
+    ));
     assert!(
         matches!(
             verify_leaf(&cert, s256, content, &der, ProtocolVersion::Tls13),
@@ -676,10 +676,10 @@ fn leaf_check_applies_the_key_type_rules_and_reads_p521_and_pss_keys() {
     let sig = ec.sign_with(s(0x0603), content).unwrap();
     let p521 = cert("p521");
     for v in [ProtocolVersion::Tls13, ProtocolVersion::Tls12] {
-        assert_eq!(
+        assert!(matches!(
             verify_leaf(&p521, s(0x0603), content, &sig, v),
-            LeafCheck::Verified
-        );
+            LeafCheck::Verified(_)
+        ));
         assert_eq!(verify_leaf(&p521, s(0x0603), b"other", &sig, v), bad_sig);
     }
     // TLS 1.3 binds the curve to the scheme; an RSA scheme cannot be checked under an EC key.
@@ -705,10 +705,10 @@ fn leaf_check_applies_the_key_type_rules_and_reads_p521_and_pss_keys() {
         (0x080b, ProtocolVersion::Tls12),
     ] {
         let sig = pss.sign_with(s(code), content).unwrap();
-        assert_eq!(
+        assert!(matches!(
             verify_leaf(&pss_cert, s(code), content, &sig, v),
-            LeafCheck::Verified
-        );
+            LeafCheck::Verified(_)
+        ));
         assert_eq!(verify_leaf(&pss_cert, s(code), b"other", &sig, v), bad_sig);
     }
     // The same RSASSA-PSS signature labelled rsae, and a PKCS#1 v1.5 one: the key may only sign PSS (RFC 4055 1.2).
@@ -732,7 +732,7 @@ fn leaf_check_applies_the_key_type_rules_and_reads_p521_and_pss_keys() {
     let mut p256 = RsaPssSigner::new_pss_pss(k256, tlskit_io::random::boxed());
     let pss256_cert = cert("pss256");
     let sig = p256.sign_with(s(0x0809), content).unwrap();
-    assert_eq!(
+    assert!(matches!(
         verify_leaf(
             &pss256_cert,
             s(0x0809),
@@ -740,8 +740,8 @@ fn leaf_check_applies_the_key_type_rules_and_reads_p521_and_pss_keys() {
             &sig,
             ProtocolVersion::Tls13
         ),
-        LeafCheck::Verified
-    );
+        LeafCheck::Verified(_)
+    ));
     let sig384 = p256.sign_with(s(0x080a), content).unwrap();
     assert_eq!(
         verify_leaf(
@@ -761,10 +761,10 @@ fn leaf_check_applies_the_key_type_rules_and_reads_p521_and_pss_keys() {
     let rsa_cert = cert("rsa");
     let mut rsae = RsaPssSigner::new(rk.clone(), tlskit_io::random::boxed());
     let sig = rsae.sign_with(s(0x0804), content).unwrap();
-    assert_eq!(
+    assert!(matches!(
         verify_leaf(&rsa_cert, s(0x0804), content, &sig, ProtocolVersion::Tls13),
-        LeafCheck::Verified
-    );
+        LeafCheck::Verified(_)
+    ));
     let mut as_pss_oid = RsaPssSigner::new_pss_pss(rk, tlskit_io::random::boxed());
     let sig = as_pss_oid.sign_with(s(0x0809), content).unwrap();
     assert_eq!(

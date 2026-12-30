@@ -42,14 +42,13 @@ struct Wrap {
     inner: TestAuth,
     seen: Vec<(ProtocolVersion, usize, u8, Vec<u8>, usize, Option<String>)>,
     reject: Option<Alert>,
-    defer: bool,
 }
 
 impl Authenticator for Wrap {
     fn authenticate_server(&mut self, a: &ServerAuth<'_>) -> Verdict {
         self.inner.authenticate_server(a)
     }
-    fn on_certificate_status(&mut self, s: &CertificateStatus<'_>) -> Verdict {
+    fn on_certificate_status(&mut self, s: &CertificateStatus<'_>) -> Result<(), Alert> {
         self.seen.push((
             s.version,
             s.entry,
@@ -58,10 +57,7 @@ impl Authenticator for Wrap {
             s.certificates.len(),
             s.server_name.map(str::to_owned),
         ));
-        if self.defer {
-            return Verdict::Defer;
-        }
-        self.reject.map_or(Verdict::Accept, Verdict::Reject)
+        self.reject.map_or(Ok(()), Err)
     }
 }
 
@@ -396,19 +392,6 @@ fn an_unsatisfactory_ocsp_response_aborts_with_bad_certificate_status_response()
     assert!(err.is_some());
     assert_eq!(h.take_alert(), Some(Alert::BadCertificateStatusResponse));
     assert_eq!(h.certificate_status(), None);
-    // A deferred verdict is not available here: internal_error.
-    let mut auth = Wrap {
-        defer: true,
-        ..Wrap::default()
-    };
-    let (mut h, _, err, _) = scripted(
-        status_cfg(),
-        vec![(STATUS_REQUEST, vec![])],
-        Some((2, status_body(OCSP))),
-        &mut auth,
-    );
-    assert!(err.is_some());
-    assert_eq!(h.take_alert(), Some(Alert::InternalError));
 }
 
 #[test]

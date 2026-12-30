@@ -64,7 +64,7 @@ use alloc::vec::Vec;
 
 use crate::auth::{
     Authenticator, ClientAuth, ClientAuthConfig, ClientAuthMode, ProtocolVersion, SignatureScheme,
-    Verdict, tls13_only_scheme,
+    Verdict, settle, tls13_only_scheme,
 };
 use crate::dtls_frag;
 use crate::error::{Alert, Error, Result};
@@ -1020,8 +1020,18 @@ impl ServerHandshake {
             signed_content: content,
             signature,
         });
-        match verdict {
-            Verdict::Accept => {}
+        let digest = crate::sigverify::handshake_digest(
+            ProtocolVersion::Tls12,
+            SignatureScheme(scheme),
+            content,
+            signature,
+        );
+        match settle(
+            verdict,
+            &digest,
+            self.client_chain.first().map(Vec::as_slice),
+        ) {
+            Verdict::Accept(_) => {}
             Verdict::Reject(alert) => {
                 return fail(alert, "the Authenticator rejected the client");
             }

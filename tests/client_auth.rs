@@ -96,7 +96,7 @@ struct AcceptServer;
 
 impl Authenticator for AcceptServer {
     fn authenticate_server(&mut self, _: &ServerAuth<'_>) -> Verdict {
-        Verdict::Accept
+        Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified())
     }
 }
 
@@ -548,7 +548,7 @@ impl Authenticator for Auth {
             a.signature,
             a.version,
         ) {
-            Ok(()) => Verdict::Accept,
+            Ok(_) => Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified()),
             Err(_) => Verdict::Reject(Alert::DecryptError),
         }
     }
@@ -560,11 +560,11 @@ impl Authenticator for Auth {
     fn on_client_certificate_extensions(
         &mut self,
         e: &tlskit::auth::CertificateEntryExtensions<'_>,
-    ) -> Verdict {
+    ) -> Result<(), Alert> {
         assert_eq!(e.certificates.len(), e.entries.len());
         assert_eq!(e.version, ProtocolVersion::Tls13);
         self.client_entries.lock().unwrap().push(e.entries.to_vec());
-        self.reject_entries.map_or(Verdict::Accept, Verdict::Reject)
+        self.reject_entries.map_or(Ok(()), Err)
     }
 
     fn authenticate_client(&mut self, a: &ClientAuth<'_>) -> Verdict {
@@ -591,7 +591,9 @@ impl Authenticator for Auth {
         });
         for key in &keys {
             if sigverify::verify(a.scheme, key, a.signed_content, a.signature, a.version).is_ok() {
-                return Verdict::Accept;
+                return Verdict::Accept(
+                    tlskit::auth::Proof::dangerously_assume_signature_verified(),
+                );
             }
         }
         Verdict::Reject(Alert::DecryptError)
@@ -1096,7 +1098,7 @@ fn tls13_a_rejected_client_certificate_is_the_authenticators_alert() {
     struct ServerOnly;
     impl Authenticator for ServerOnly {
         fn authenticate_server(&mut self, _: &ServerAuth<'_>) -> Verdict {
-            Verdict::Accept
+            Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified())
         }
     }
     let probe = ClientAuth {

@@ -96,7 +96,7 @@ impl Authenticator for Auth {
             PublicKeyMaterial::Ec(&pt)
         };
         match sigverify::verify(a.scheme, &key, a.signed_content, a.signature, a.version) {
-            Ok(()) => Verdict::Accept,
+            Ok(_) => Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified()),
             Err(Error::Alert(alert)) => Verdict::Reject(alert),
             Err(_) => Verdict::Reject(Alert::InternalError),
         }
@@ -235,7 +235,7 @@ impl Authenticator for Judge {
             PublicKeyMaterial::Ec(&point)
         };
         match sigverify::verify(a.scheme, &key, a.signed_content, a.signature, a.version) {
-            Ok(()) => Verdict::Accept,
+            Ok(_) => Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified()),
             Err(_) => Verdict::Reject(Alert::DecryptError),
         }
     }

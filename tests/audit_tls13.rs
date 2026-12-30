@@ -50,7 +50,7 @@ impl Authenticator for EcVerifier {
     fn authenticate_server(&mut self, a: &ServerAuth<'_>) -> Verdict {
         let pk: p256::PublicKey = common::tls13_peer::signing_key().public_key();
         match ecdsa::p256::verify_der(&pk, &sha256(a.signed_content), a.signature) {
-            Ok(()) => Verdict::Accept,
+            Ok(()) => Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified()),
             Err(_) => Verdict::Reject(Alert::DecryptError),
         }
     }

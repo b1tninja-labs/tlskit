@@ -101,7 +101,7 @@ use alloc::vec::Vec;
 use crate::auth::{
     Authenticator, CertificateRequestInfo, CertificateRequestPolicy, CertificateStatus, ChainFit,
     ClientCredential, ProtocolVersion, ServerAuth, SignatureScheme, Verdict, chain_fit,
-    select_credential,
+    select_credential, settle,
 };
 use crate::dtls_frag;
 use crate::error::{Alert, Error, Result};
@@ -530,6 +530,8 @@ pub struct Handshake {
     /// A `HelloRequest` of the handshake under way has been refused; later ones of it are ignored.
     hello_refused: bool,
     auth_pending: bool,
+    /// What the Authenticator's proof for the server's signature must be bound to.
+    auth_digest: [u8; 32],
     /// Resumption state; `None` unless the caller asked for resumption (off by default).
     resume: Option<Box<resume12::ResumeState>>,
     dtls: Option<DtlsMode>,
@@ -914,6 +916,7 @@ impl Handshake {
             hello_request: HelloRequestPolicy::default(),
             hello_refused: false,
             auth_pending: false,
+            auth_digest: [0; 32],
             resume: None,
             dtls: None,
         }
@@ -1303,8 +1306,9 @@ impl Handshake {
         if !self.auth_pending {
             return Err(Error::Invalid("no authentication verdict is pending"));
         }
-        match verdict {
-            Verdict::Accept => {
+        let leaf = self.certificates.first().map(Vec::as_slice);
+        match settle(verdict, &self.auth_digest, leaf) {
+            Verdict::Accept(_) => {
                 self.auth_pending = false;
                 Ok(())
             }
@@ -1827,17 +1831,11 @@ impl Handshake {
             status_type: 1,
             response,
         });
-        match verdict {
-            Verdict::Accept => {}
-            Verdict::Reject(alert) => {
-                return Err(Fail {
-                    alert,
-                    error: Error::Alert(alert),
-                });
-            }
-            Verdict::Defer => {
-                return fail(Alert::InternalError, "certificate status verdict deferred");
-            }
+        if let Err(alert) = verdict {
+            return Err(Fail {
+                alert,
+                error: Error::Alert(alert),
+            });
         }
         self.certificate_status = Some(response.to_vec());
         Ok(())
@@ -1924,8 +1922,15 @@ impl Handshake {
             signed_content: &signed,
             signature: ske.signature,
         });
-        match verdict {
-            Verdict::Accept => {}
+        self.auth_digest = crate::sigverify::handshake_digest(
+            ProtocolVersion::Tls12,
+            ske.scheme,
+            &signed,
+            ske.signature,
+        );
+        let leaf = self.certificates.first().map(Vec::as_slice);
+        match settle(verdict, &self.auth_digest, leaf) {
+            Verdict::Accept(_) => {}
             Verdict::Reject(alert) => {
                 return Err(Fail {
                     alert,
@@ -2911,7 +2916,7 @@ mod transcript_tests {
 
     impl Authenticator for Accept {
         fn authenticate_server(&mut self, _: &ServerAuth<'_>) -> Verdict {
-            Verdict::Accept
+            Verdict::Accept(crate::auth::Proof::dangerously_assume_signature_verified())
         }
     }
 

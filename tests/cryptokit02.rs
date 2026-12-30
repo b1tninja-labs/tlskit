@@ -143,7 +143,7 @@ impl Authenticator for EdAuth {
             && sigverify::verify(a.scheme, &key, a.signed_content, a.signature, a.version).is_ok()
         {
             self.verified += 1;
-            Verdict::Accept
+            Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified())
         } else {
             Verdict::Reject(Alert::DecryptError)
         }

@@ -107,7 +107,7 @@ impl Check {
         );
         self.seen.lock().unwrap().push(seen);
         match r {
-            Ok(()) => Verdict::Accept,
+            Ok(_) => Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified()),
             Err(Error::Alert(a)) => Verdict::Reject(a),
             Err(_) => Verdict::Reject(Alert::DecryptError),
         }
@@ -145,10 +145,10 @@ pub struct Accept;
 
 impl Authenticator for Accept {
     fn authenticate_server(&mut self, _: &ServerAuth<'_>) -> Verdict {
-        Verdict::Accept
+        Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified())
     }
     fn authenticate_client(&mut self, _: &ClientAuth<'_>) -> Verdict {
-        Verdict::Accept
+        Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified())
     }
 }
 

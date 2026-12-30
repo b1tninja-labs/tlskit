@@ -45,7 +45,7 @@ impl<A: Authenticator> Authenticator for Deferring<A> {
         self.calls += 1;
         self.chain = a.certificates.iter().map(|c| c.to_vec()).collect();
         match self.inner.authenticate_server(a) {
-            Verdict::Accept if self.defer => Verdict::Defer,
+            Verdict::Accept(_) if self.defer => Verdict::Defer,
             v => v,
         }
     }
@@ -68,7 +68,7 @@ impl Authenticator for Ec13 {
         let key = p13::signing_key().public_key();
         match tlskit::ecdsa::p256::verify_der(&key, &common::sha256(a.signed_content), a.signature)
         {
-            Ok(()) => Verdict::Accept,
+            Ok(()) => Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified()),
             Err(_) => Verdict::Reject(Alert::DecryptError),
         }
     }
@@ -302,10 +302,15 @@ fn authentication_can_be_deferred() {
         Err(Error::Invalid(_))
     ));
     assert!(c.handshake().awaiting_authentication());
-    c.resolve_authentication(Verdict::Accept).unwrap();
+    c.resolve_authentication(Verdict::Accept(
+        tlskit::auth::Proof::dangerously_assume_signature_verified(),
+    ))
+    .unwrap();
     assert!(!c.handshake().awaiting_authentication());
     assert!(matches!(
-        c.resolve_authentication(Verdict::Accept),
+        c.resolve_authentication(Verdict::Accept(
+            tlskit::auth::Proof::dangerously_assume_signature_verified()
+        )),
         Err(Error::Invalid(_))
     ));
     // The held ServerHelloDone is processed now: the client flight appears and the handshake completes.
@@ -350,7 +355,10 @@ fn authentication_can_be_deferred() {
         c.resolve_authentication(Verdict::Defer),
         Err(Error::Invalid(_))
     ));
-    c.resolve_authentication(Verdict::Accept).unwrap();
+    c.resolve_authentication(Verdict::Accept(
+        tlskit::auth::Proof::dangerously_assume_signature_verified(),
+    ))
+    .unwrap();
     assert_eq!(drain13(&mut c), [tls13::Event::HandshakeComplete]);
     let recs = read13(&mut w.rx, &c.take_output());
     assert_eq!(
@@ -359,7 +367,9 @@ fn authentication_can_be_deferred() {
     );
     assert!(c.is_connected());
     assert!(matches!(
-        c.resolve_authentication(Verdict::Accept),
+        c.resolve_authentication(Verdict::Accept(
+            tlskit::auth::Proof::dangerously_assume_signature_verified()
+        )),
         Err(Error::Invalid(_))
     ));
 
@@ -1244,7 +1254,9 @@ mod t13 {
         fn authenticate_server(&mut self, a: &ServerAuth<'_>) -> Verdict {
             let d = sha256(a.signed_content);
             match tlskit::ecdsa::p256::verify_der(&self.0, &d, a.signature) {
-                Ok(()) => Verdict::Accept,
+                Ok(()) => {
+                    Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified())
+                }
                 Err(_) => Verdict::Reject(Alert::DecryptError),
             }
         }

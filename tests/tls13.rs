@@ -65,7 +65,7 @@ impl Authenticator for EcAuth {
         }
         let d = sha256(a.signed_content);
         match tlskit::ecdsa::p256::verify_der(&self.key, &d, a.signature) {
-            Ok(()) => Verdict::Accept,
+            Ok(()) => Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified()),
             Err(_) => Verdict::Reject(Alert::DecryptError),
         }
     }

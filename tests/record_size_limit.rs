@@ -244,7 +244,7 @@ struct AcceptAll;
 
 impl tlskit::auth::Authenticator for AcceptAll {
     fn authenticate_server(&mut self, _: &tlskit::auth::ServerAuth<'_>) -> tlskit::auth::Verdict {
-        tlskit::auth::Verdict::Accept
+        tlskit::auth::Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified())
     }
 }
 

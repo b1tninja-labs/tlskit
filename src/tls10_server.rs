@@ -35,7 +35,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::auth::{
-    Authenticator, ClientAuth, ClientAuthConfig, ClientAuthMode, SignatureScheme, Verdict,
+    Authenticator, ClientAuth, ClientAuthConfig, ClientAuthMode, SignatureScheme, Verdict, settle,
 };
 use crate::error::{Alert, Error, Result};
 use crate::hash::Hash;
@@ -1018,15 +1018,23 @@ impl Server {
         let Some(auth) = self.authenticator.as_mut() else {
             return fail(Alert::BadCertificate, "no client authenticator");
         };
-        match auth.authenticate_client(&ClientAuth {
+        let digest = crate::sigverify::handshake_digest(
+            version.protocol(),
+            scheme,
+            &self.transcript,
+            signature,
+        );
+        let verdict = auth.authenticate_client(&ClientAuth {
             version: version.protocol(),
             server_name: None,
             certificates: self.peer_certificates.iter().map(Vec::as_slice).collect(),
             scheme,
             signed_content: &self.transcript,
             signature,
-        }) {
-            Verdict::Accept => Ok(()),
+        });
+        let leaf = self.peer_certificates.first().map(Vec::as_slice);
+        match settle(verdict, &digest, leaf) {
+            Verdict::Accept(_) => Ok(()),
             Verdict::Reject(alert) => fail(alert, "client authentication rejected"),
             Verdict::Defer => fail(Alert::InternalError, "client verdict cannot be deferred"),
         }

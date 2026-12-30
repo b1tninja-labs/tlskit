@@ -648,6 +648,19 @@ These are defects of 0.1.0, fixed here.
 
 ### Breaking changes
 
+`tlskit`, accepting a peer needs proof of its signature (D34):
+
+| Was (0.2.0) | Is | What a caller does |
+|---|---|---|
+| `Verdict::Accept` | `Verdict::Accept(Proof)` | keep what `sigverify::verify` returns and accept with it; code that verifies elsewhere says so with `Proof::dangerously_assume_signature_verified()` |
+| `sigverify::verify`, `verify_with_policy` return `Result<(), Error>` | return `Result<Proof, Error>` | `.map(drop)` where only success matters |
+| `Verdict: Copy` | `Verdict: Clone` only | clone it |
+| `Authenticator::on_certificate_status`, `on_server_certificate_extensions`, `on_client_certificate_extensions` return `Verdict` | return `Result<(), Alert>` | `Ok(())` for `Accept`, `Err(alert)` for `Reject(alert)`; `Defer` (which was `internal_error`) is gone |
+| `resolve_authentication(Verdict::Accept)` | takes `Accept(proof)` for the deferred signature | keep the proof of the call that deferred |
+| an `Accept` for any signature | the engine refuses (`internal_error`) a proof for other content, or for a key that is not in the leaf (or `SubjectPublicKeyInfo`) | take the key from the peer's certificate; a delegated credential's key is not in it and needs the opt-out |
+
+`tlskit-cli`: `certs::LeafCheck::Verified` is `Verified(Proof)`.
+
 **The primitives are now `cryptokit`'s**, the first-party crate `tlskit` depends on. Every module path of 0.1.0 still
 resolves (`tlskit::aes`, `tlskit::hkdf::expand`, `tlskit::tls::Random` and the rest), but the error type does not:
 

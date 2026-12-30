@@ -636,7 +636,7 @@ struct AcceptAll12;
 
 impl Authenticator for AcceptAll12 {
     fn authenticate_server(&mut self, _: &ServerAuth<'_>) -> Verdict {
-        Verdict::Accept
+        Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified())
     }
     fn authenticate_rsa_key_transport(
         &mut self,
@@ -1198,7 +1198,7 @@ struct AcceptAll13;
 impl Authenticator for AcceptAll13 {
     fn authenticate_server(&mut self, a: &ServerAuth<'_>) -> Verdict {
         if a.scheme.0 == 0x0403 {
-            Verdict::Accept
+            Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified())
         } else {
             Verdict::Reject(Alert::IllegalParameter)
         }
@@ -1254,7 +1254,7 @@ impl Authenticator for AcceptClient {
     }
     fn authenticate_client(&mut self, a: &ClientAuth<'_>) -> Verdict {
         if a.signature == CLIENT_SIGNATURE {
-            Verdict::Accept
+            Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified())
         } else {
             Verdict::Reject(Alert::DecryptError)
         }

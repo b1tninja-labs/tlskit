@@ -12,8 +12,10 @@
 //! An Authenticator that pins the leaf certificate by its octets, checks the name and **verifies the handshake
 //! signature** under the leaf's public key with [`crate::sigverify::verify`]. The signature is the step that cannot be
 //! left out: a certificate is public, so a pin of its octets alone is satisfied by anyone who replays it, and only the
-//! signature shows that the peer holds the private key. The engine does not make that check; an Authenticator that
-//! returns [`Verdict::Accept`] without it has authenticated nothing.
+//! signature shows that the peer holds the private key. So [`Verdict::Accept`] carries a [`Proof`], which `verify`
+//! returns: an Authenticator cannot accept without having verified, unless it says so by name
+//! ([`Proof::dangerously_assume_signature_verified`]). The engine checks that the proof is for its handshake and for a
+//! key in the leaf.
 //!
 //! Reading the public key out of the certificate is the caller's (the engines parse no X.509); here the caller stored
 //! it with the pin. The Authenticator is called by hand, with values built the way an engine builds them.
@@ -45,7 +47,7 @@
 //!         // negotiated version (pass `a.version` on unchanged).
 //!         let key = PublicKeyMaterial::Ec(&self.key);
 //!         match sigverify::verify(a.scheme, &key, a.signed_content, a.signature, a.version) {
-//!             Ok(()) => Verdict::Accept,
+//!             Ok(proof) => Verdict::Accept(proof),
 //!             Err(Error::Alert(alert)) => Verdict::Reject(alert),
 //!             Err(_) => Verdict::Reject(Alert::HandshakeFailure),
 //!         }
@@ -60,16 +62,18 @@
 //! let content = b"the content the signature covers";
 //! let signature = EcdsaSigner::p256(server_key).sign_with(scheme, content)?;
 //!
-//! let mut auth = PinLeaf { leaf: vec![1, 2, 3], key: public_key };
+//! // A stand-in for a certificate: DER octets that hold the public key.
+//! let certificate = [&[1u8, 2, 3][..], &public_key].concat();
+//! let mut auth = PinLeaf { leaf: certificate.clone(), key: public_key };
 //! let mut server_auth = ServerAuth {
 //!     version: ProtocolVersion::Tls13,
 //!     server_name: Some("example.test"),
-//!     certificates: vec![&[1u8, 2, 3][..], &[9, 9][..]],
+//!     certificates: vec![&certificate[..], &[9, 9][..]],
 //!     scheme,
 //!     signed_content: content,
 //!     signature: &signature,
 //! };
-//! assert_eq!(auth.authenticate_server(&server_auth), Verdict::Accept);
+//! assert!(matches!(auth.authenticate_server(&server_auth), Verdict::Accept(_)));
 //!
 //! // An impostor replays the pinned certificate (it is public) and signs with a key of its own: refused.
 //! let impostor_key = p256::SecretKey::from_random_octets(&[0x43; 32])?;
@@ -99,6 +103,7 @@ use alloc::vec::Vec;
 
 use crate::error::{Alert, Error};
 use crate::rsa::RsaPublicKey;
+pub use crate::sigverify::Proof;
 
 /// A TLS `SignatureScheme` code point (RFC 9846 section 4.2.3), carried as the wire value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -179,17 +184,19 @@ pub struct ServerAuth<'a> {
     pub signature: &'a [u8],
 }
 
-/// The caller's decision.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The caller's decision about a peer that signed the handshake.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Verdict {
-    /// The chain, the name and the signature are acceptable.
-    Accept,
+    /// The chain, the name and the signature are acceptable. The [`Proof`] is what [`crate::sigverify::verify`]
+    /// returned for this handshake's signature; the engine refuses (`internal_error`) one made for other content, or
+    /// with a key that is not in the peer's leaf.
+    Accept(Proof),
     /// Not acceptable; the engine sends this alert (`bad_certificate`, `unknown_ca`, `certificate_expired`,
     /// `decrypt_error` for a bad signature, and the rest) and ends the handshake.
     Reject(Alert),
     /// No decision yet (a prompt for a self-signed certificate cannot block a sans-I/O core). The engine stops at
     /// the certificate decision, sends no further handshake octets, raises its `AuthenticationNeeded` event and
-    /// resumes when the caller answers with `resolve_authentication`, passing [`Verdict::Accept`] or
+    /// resumes when the caller answers with `resolve_authentication`, passing [`Verdict::Accept`] (with the [`Proof`] of the signature it saw) or
     /// [`Verdict::Reject`]. The Authenticator saw the whole [`ServerAuth`] in this call, so it keeps whatever
     /// copy it needs (the signature check included); the chain is also available from the client's
     /// `peer_certificates`. Not available for TLS 1.2 RSA key transport, whose method returns a key or an alert
@@ -292,6 +299,17 @@ pub struct CertificateEntryExtensions<'a> {
     pub entries: &'a [Vec<(u16, Vec<u8>)>],
 }
 
+/// The engines' check of a verdict: an `Accept` whose [`Proof`] is not for this handshake (`digest`, from
+/// [`crate::sigverify::handshake_digest`]) and a key of this `leaf` becomes a rejection with `internal_error`.
+pub(crate) fn settle(verdict: Verdict, digest: &[u8; 32], leaf: Option<&[u8]>) -> Verdict {
+    match verdict {
+        Verdict::Accept(p) if !p.covers(digest, leaf.unwrap_or(&[])) => {
+            Verdict::Reject(Alert::InternalError)
+        }
+        v => v,
+    }
+}
+
 /// The caller's trust decision for a server. Implemented by the caller; the crate never supplies a default.
 pub trait Authenticator {
     /// Judges the server's certificate chain and its signature. Called once per handshake, after the engine has
@@ -303,31 +321,39 @@ pub trait Authenticator {
     /// called once per stapled response, in the order of the chain, when the Certificate message has been decoded and
     /// before `CertificateVerify` and [`Authenticator::authenticate_server`]. RFC 6066 section 8 says a client that
     /// receives an OCSP response MUST check it and abort with `bad_certificate_status_response` when it is not
-    /// satisfactory: return `Verdict::Reject(Alert::BadCertificateStatusResponse)`. [`Verdict::Defer`] is not available
-    /// here (the engine treats it as `internal_error`). An accepted response is also reported as an event
+    /// satisfactory: return `Err(Alert::BadCertificateStatusResponse)`. No signature is judged here, so the answer is not
+    /// a [`Verdict`] and needs no [`Proof`], and it cannot be deferred. An accepted response is also reported as an event
     /// (`tls13::Event::CertificateStatus`).
     ///
     /// **The default accepts**, because the crate cannot judge an OCSP response itself and a default that rejected
     /// would make every client that asks for stapling unusable until it overrides the method; an Authenticator of a
     /// client that sends `status_request` therefore has to implement this method (or read the events) or the stapled
     /// response is never examined. A client that never asks is never called.
-    fn on_certificate_status(&mut self, status: &CertificateStatus<'_>) -> Verdict {
+    ///
+    /// # Errors
+    ///
+    /// The alert to end the handshake with.
+    fn on_certificate_status(&mut self, status: &CertificateStatus<'_>) -> Result<(), Alert> {
         let _ = status;
-        Verdict::Accept
+        Ok(())
     }
 
     /// Judges the entry extensions of the server's `Certificate` (Signed Certificate Timestamps, say): a TLS 1.3 or
     /// DTLS 1.3 client calls it once for each `Certificate` message, even when no entry has an extension, so that
     /// an Authenticator that requires one can refuse its absence. It comes after
     /// [`Authenticator::on_certificate_status`] and before [`Authenticator::authenticate_server`], so what it saw
-    /// counts only if that accepts too. [`Verdict::Defer`] is not available here (`internal_error`). The default
+    /// counts only if that accepts too. No signature is judged here, so no [`Proof`] is asked for. The default
     /// accepts.
+    ///
+    /// # Errors
+    ///
+    /// The alert to end the handshake with.
     fn on_server_certificate_extensions(
         &mut self,
         extensions: &CertificateEntryExtensions<'_>,
-    ) -> Verdict {
+    ) -> Result<(), Alert> {
         let _ = extensions;
-        Verdict::Accept
+        Ok(())
     }
 
     /// The extensions a TLS 1.3 or DTLS 1.3 server adds to its `CertificateRequest`, as `(type, extension_data)`:
@@ -343,13 +369,17 @@ pub trait Authenticator {
     /// Judges the entry extensions of a client's `Certificate`: a server calls it once for each `Certificate` that
     /// carries a chain, before its `CertificateVerify` is judged by [`Authenticator::authenticate_client`].
     /// Only types named by [`Authenticator::certificate_request_extensions`] can be present, and a client is free
-    /// to send none. [`Verdict::Defer`] is not available here (`internal_error`). The default accepts.
+    /// to send none. No signature is judged here, so no [`Proof`] is asked for. The default accepts.
+    ///
+    /// # Errors
+    ///
+    /// The alert to end the handshake with.
     fn on_client_certificate_extensions(
         &mut self,
         extensions: &CertificateEntryExtensions<'_>,
-    ) -> Verdict {
+    ) -> Result<(), Alert> {
         let _ = extensions;
-        Verdict::Accept
+        Ok(())
     }
 
     /// Judges a server that authenticated with a raw public key (RFC 7250), which the client offered with
@@ -377,7 +407,8 @@ pub trait Authenticator {
     /// request for client authentication (RFC 9846 sections 4.4.2 and 4.5.2, RFC 5246 sections 7.4.4 to 7.4.8). Only
     /// the server engines call it, and only for a non-empty client Certificate: an empty one is the server's own
     /// policy ([`ClientAuthMode`]). The caller verifies the signature over `signed_content` as for a server (see
-    /// [`crate::sigverify`]) and returns [`Verdict::Reject`] with `decrypt_error` when it does not verify.
+    /// [`crate::sigverify`]), returns [`Verdict::Accept`] with the [`Proof`] that gives, and [`Verdict::Reject`] with
+    /// `decrypt_error` when it does not verify.
     /// [`Verdict::Defer`] is not available here (a server engine treats it as a rejection with `internal_error`).
     ///
     /// The default rejects with `bad_certificate`, so an Authenticator written for clients only can never admit a

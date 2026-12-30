@@ -18,7 +18,8 @@
 //!    unless [`ChainAuthenticator::accept_unnamed_server`] was called.
 //! 4. Every stapled OCSP response about a certificate of the path is checked (RFC 6960, `certpath::ocsp`) and must say
 //!    `good` (RFC 6066 section 8: otherwise `bad_certificate_status_response`).
-//! 5. The handshake signature verifies under the leaf's key ([`tlskit::sigverify`], strict form).
+//! 5. The handshake signature verifies under the leaf's key ([`tlskit::sigverify`], strict form); the
+//!    [`tlskit::auth::Proof`] it returns is what the `Accept` carries (`ROADMAP.md` D34).
 //!
 //! For a **client** (a server engine calls [`Authenticator::authenticate_client`]): steps 1, 2 (with
 //! `id-kp-clientAuth`) and 5. **No name is checked**: every client with a certificate that chains to an anchor is
@@ -89,8 +90,8 @@ use certpath::{
 };
 use tlskit::Alert;
 use tlskit::auth::{
-    Authenticator, CertificateStatus, ClientAuth, ProtocolVersion, ServerAuth, SignatureScheme,
-    Verdict,
+    Authenticator, CertificateStatus, ClientAuth, Proof, ProtocolVersion, ServerAuth,
+    SignatureScheme, Verdict,
 };
 use tlskit::sigverify;
 use tlskit::spki::{self, PublicKey};
@@ -548,10 +549,10 @@ impl ChainAuthenticator {
         .map_err(Rejection::Name)
     }
 
-    fn verdict(&mut self, result: Result<(), Rejection>) -> Verdict {
-        self.rejections.set(result.err());
+    fn verdict(&mut self, result: Result<Proof, Rejection>) -> Verdict {
+        self.rejections.set(result.as_ref().err().copied());
         match result {
-            Ok(()) => Verdict::Accept,
+            Ok(proof) => Verdict::Accept(proof),
             Err(r) => Verdict::Reject(r.alert()),
         }
     }
@@ -564,7 +565,7 @@ fn handshake_signature(
     signed_content: &[u8],
     signature: &[u8],
     version: ProtocolVersion,
-) -> Result<(), Rejection> {
+) -> Result<Proof, Rejection> {
     let refused = Rejection::HandshakeSignature;
     let leaf = chain.first().ok_or(Rejection::NoCertificate)?;
     let public = spki::public_key_of_certificate(leaf).map_err(|e| {
@@ -622,14 +623,14 @@ impl Authenticator for ChainAuthenticator {
 
     /// Keeps the response: it can be judged only once the path, and so the issuer, is known, which
     /// [`Authenticator::authenticate_server`] does.
-    fn on_certificate_status(&mut self, status: &CertificateStatus<'_>) -> Verdict {
+    fn on_certificate_status(&mut self, status: &CertificateStatus<'_>) -> Result<(), Alert> {
         match status.certificates.get(status.entry) {
             Some(c) if self.staples.len() < MAX_STAPLES => {
                 self.staples.push((c.to_vec(), status.response.to_vec()));
             }
             _ => self.too_many_staples = true,
         }
-        Verdict::Accept
+        Ok(())
     }
 
     fn authenticate_client(&mut self, a: &ClientAuth<'_>) -> Verdict {
@@ -734,7 +735,7 @@ impl SignatureVerifier for Verifier {
             version,
             policy,
         ) {
-            Ok(()) => V::Accepted,
+            Ok(_) => V::Accepted,
             Err(tlskit::Error::Alert(Alert::DecryptError | Alert::BadCertificate)) => V::Rejected,
             Err(_) => V::Unsupported,
         }

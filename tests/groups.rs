@@ -41,9 +41,9 @@ impl Authenticator for P521Auth {
     fn authenticate_server(&mut self, a: &ServerAuth<'_>) -> Verdict {
         let key = PublicKeyMaterial::Ec(&self.point);
         match sigverify::verify(a.scheme, &key, a.signed_content, a.signature, a.version) {
-            Ok(()) => {
+            Ok(_) => {
                 self.verified += 1;
-                Verdict::Accept
+                Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified())
             }
             Err(_) => Verdict::Reject(Alert::DecryptError),
         }

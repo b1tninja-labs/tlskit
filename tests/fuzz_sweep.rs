@@ -1299,7 +1299,7 @@ struct AcceptAll13;
 impl Authenticator for AcceptAll13 {
     fn authenticate_server(&mut self, a: &ServerAuth<'_>) -> Verdict {
         if a.scheme.0 == 0x0403 {
-            Verdict::Accept
+            Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified())
         } else {
             Verdict::Reject(Alert::IllegalParameter)
         }
@@ -1739,7 +1739,7 @@ struct FacadeAuth;
 
 impl Authenticator for FacadeAuth {
     fn authenticate_server(&mut self, _: &ServerAuth<'_>) -> Verdict {
-        Verdict::Accept
+        Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified())
     }
 }
 

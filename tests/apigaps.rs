@@ -118,8 +118,8 @@ impl Authenticator for SigAuth {
         };
         let version = self.claim.unwrap_or(a.version);
         match sigverify::verify(a.scheme, &material, a.signed_content, a.signature, version) {
-            Ok(()) if self.defer => Verdict::Defer,
-            Ok(()) => Verdict::Accept,
+            Ok(_) if self.defer => Verdict::Defer,
+            Ok(_) => Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified()),
             Err(Error::Alert(alert)) => Verdict::Reject(alert),
             Err(_) => Verdict::Reject(Alert::InternalError),
         }
@@ -409,7 +409,10 @@ fn facade_peer_certificates() {
     }
     assert!(needed && !c.is_established());
     assert_eq!(c.peer_certificates(), fake_chain().as_slice());
-    c.resolve_authentication(Verdict::Accept).unwrap();
+    c.resolve_authentication(Verdict::Accept(
+        tlskit::auth::Proof::dangerously_assume_signature_verified(),
+    ))
+    .unwrap();
     run(&mut c, &mut s).unwrap();
     assert!(c.is_established());
     assert_eq!(c.peer_certificates(), fake_chain().as_slice());
@@ -427,7 +430,10 @@ fn facade_peer_certificates() {
     run(&mut c, &mut s).unwrap();
     assert_eq!(c.version(), Some(ProtocolVersion::Tls12));
     assert_eq!(c.peer_certificates(), tls12_chain().as_slice());
-    c.resolve_authentication(Verdict::Accept).unwrap();
+    c.resolve_authentication(Verdict::Accept(
+        tlskit::auth::Proof::dangerously_assume_signature_verified(),
+    ))
+    .unwrap();
     run(&mut c, &mut s).unwrap();
     assert!(c.is_established());
     assert_eq!(c.peer_certificates(), tls12_chain().as_slice());

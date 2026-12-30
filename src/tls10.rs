@@ -76,7 +76,7 @@ use alloc::vec::Vec;
 
 use crate::auth::{
     Authenticator, CertificateRequestPolicy, ClientCredential, ProtocolVersion, ServerAuth,
-    SignatureScheme, Verdict, select_credential,
+    SignatureScheme, Verdict, select_credential, settle,
 };
 use crate::error::{Alert, Error, Result};
 use crate::exporter::Tls10Exporter;
@@ -665,6 +665,8 @@ pub struct Client<A: Authenticator> {
     /// so a server cannot make a caller that does not write hold one for each it sends.
     refusal_queued: bool,
     auth_pending: bool,
+    /// What the Authenticator's proof for the server's signature must be bound to.
+    auth_digest: [u8; 32],
     tx: LegacySender,
     rx: LegacyReceiver,
     reassembly: HandshakeBuffer,
@@ -870,6 +872,7 @@ impl<A: Authenticator> Client<A> {
             hello_refused: false,
             refusal_queued: false,
             auth_pending: false,
+            auth_digest: [0; 32],
             tx: LegacySender::new(top.iv_mode(), top.wire()),
             rx: LegacyReceiver::new(top.iv_mode()),
             reassembly: HandshakeBuffer::new(),
@@ -1213,8 +1216,9 @@ impl<A: Authenticator> Client<A> {
         if !self.auth_pending {
             return Err(Error::Invalid("no authentication verdict is pending"));
         }
-        match verdict {
-            Verdict::Accept => self.auth_pending = false,
+        let leaf = self.certificates.first().map(Vec::as_slice);
+        match settle(verdict, &self.auth_digest, leaf) {
+            Verdict::Accept(_) => self.auth_pending = false,
             Verdict::Reject(alert) => {
                 self.auth_pending = false;
                 return Err(self.fail_connection(Error::Alert(alert), Some(alert)));
@@ -1891,8 +1895,11 @@ impl<A: Authenticator> Client<A> {
             signed_content: &signed,
             signature: ske.signature,
         });
-        match verdict {
-            Verdict::Accept => {}
+        self.auth_digest =
+            crate::sigverify::handshake_digest(version.protocol(), scheme, &signed, ske.signature);
+        let leaf = self.certificates.first().map(Vec::as_slice);
+        match settle(verdict, &self.auth_digest, leaf) {
+            Verdict::Accept(_) => {}
             Verdict::Reject(alert) => {
                 return Err(Fail {
                     alert,

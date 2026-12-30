@@ -17,7 +17,7 @@ struct Auth;
 
 impl Authenticator for Auth {
     fn authenticate_server(&mut self, _auth: &ServerAuth<'_>) -> Verdict {
-        Verdict::Accept
+        Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified())
     }
 }
 

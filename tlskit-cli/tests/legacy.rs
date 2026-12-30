@@ -552,7 +552,7 @@ fn inspect_names_the_legacy_versions_and_the_new_groups() {
     impl Authenticator for Accept {
         fn authenticate_server(&mut self, _: &ServerAuth<'_>) -> Verdict {
             let _ = Alert::CloseNotify;
-            Verdict::Accept
+            Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified())
         }
     }
     let mut b = Config::builder().with_legacy_tls(ProtocolVersion::Tls10);
@@ -603,15 +603,15 @@ fn allow_missing_digest_null_is_the_rsa_verify_policy_of_the_leaf_check() {
         .unwrap();
     let scheme = SignatureScheme::RSA_PKCS1_SHA256;
     let v12 = ProtocolVersion::Tls12;
-    assert_eq!(
+    assert!(matches!(
         verify_leaf(&leaf, scheme, content, &with_null, v12),
-        LeafCheck::Verified
-    );
+        LeafCheck::Verified(_)
+    ));
     assert!(matches!(
         verify_leaf(&leaf, scheme, content, &absent, v12),
         LeafCheck::Failed(_)
     ));
-    assert_eq!(
+    assert!(matches!(
         verify_leaf_with(
             &leaf,
             scheme,
@@ -620,8 +620,8 @@ fn allow_missing_digest_null_is_the_rsa_verify_policy_of_the_leaf_check() {
             v12,
             RsaVerifyPolicy::AcceptMissingNullParameters
         ),
-        LeafCheck::Verified
-    );
+        LeafCheck::Verified(_)
+    ));
 }
 
 /// A TLS 1.2 server whose RSA signer writes the `DigestInfo` without NULL parameters (a peer RFC 5246 section 4.7 says

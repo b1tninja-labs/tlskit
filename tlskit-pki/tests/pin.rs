@@ -152,10 +152,9 @@ fn the_version_reaches_the_signature_check_unchanged() {
     let signature = Signer12::sign(&mut RsaPkcs1Signer::new(key), scheme, CONTENT).unwrap();
     let cert = der_of(RSA_CRT);
     let pin = pin_of(RSA_CRT);
-    assert_eq!(
-        judge(pin, &[&cert], scheme, &signature, ProtocolVersion::Tls12),
-        Verdict::Accept
-    );
+    // A verified proof, not the opt-out.
+    let verdict = judge(pin, &[&cert], scheme, &signature, ProtocolVersion::Tls12);
+    assert_eq!(format!("{verdict:?}"), "Accept(Proof(verified))");
     assert_eq!(
         judge(pin, &[&cert], scheme, &signature, ProtocolVersion::Tls13),
         Verdict::Reject(Alert::IllegalParameter)

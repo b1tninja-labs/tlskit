@@ -317,11 +317,19 @@ fn rfc6979_ecdsa_signatures_through_the_helper() {
         let tag = format!("P-{cbits} SHA-{hbits} {msg}");
         // TLS 1.3 names the curve: only the matching pair is a valid CertificateVerify
         let r13 = verify(scheme, &key, msg.as_bytes(), &der, V13);
-        assert_eq!(r13, if on_curve { Ok(()) } else { Err(ILLEGAL) }, "{tag}");
+        assert_eq!(
+            r13.map(drop),
+            if on_curve { Ok(()) } else { Err(ILLEGAL) },
+            "{tag}"
+        );
         // TLS 1.2 takes any curve; SHA-256 on a P-384 key is the weak pair that needs the flag
         let r12 = verify(scheme, &key, msg.as_bytes(), &der, V12);
         let weak = cbits == 384 && hbits == 256;
-        assert_eq!(r12, if weak { Err(ILLEGAL) } else { Ok(()) }, "{tag}");
+        assert_eq!(
+            r12.map(drop),
+            if weak { Err(ILLEGAL) } else { Ok(()) },
+            "{tag}"
+        );
         verify_with_policy(scheme, &key, msg.as_bytes(), &der, V12, LEGACY).unwrap();
         // wrong message
         let wrong = if msg == "test" { "sample" } else { "test" };
@@ -682,13 +690,13 @@ fn rsa_pkcs1_without_null_parameters_follows_the_policy() {
             "{name}: default policy"
         );
         assert_eq!(
-            verify_with_policy(s, &key, CONTENT, &absent, V12, accepting),
+            verify_with_policy(s, &key, CONTENT, &absent, V12, accepting).map(drop),
             Ok(()),
             "{name}: opt-in"
         );
         for policy in [Policy::default(), accepting] {
             assert_eq!(
-                verify_with_policy(s, &key, CONTENT, &with_null, V12, policy),
+                verify_with_policy(s, &key, CONTENT, &with_null, V12, policy).map(drop),
                 Ok(()),
                 "{name}: NULL form"
             );

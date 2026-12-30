@@ -97,7 +97,7 @@ impl Authenticator for Names {
             .lock()
             .unwrap()
             .push(a.server_name.map(str::to_owned));
-        Verdict::Accept
+        Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified())
     }
 }
 

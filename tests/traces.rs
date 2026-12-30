@@ -80,7 +80,7 @@ impl Authenticator for TraceAuth {
         ) {
             Ok(()) => {
                 self.verified = true;
-                Verdict::Accept
+                Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified())
             }
             Err(_) => Verdict::Reject(tlskit::Alert::DecryptError),
         }

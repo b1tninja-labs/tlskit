@@ -73,7 +73,7 @@ impl Authenticator for FAuth {
         if a.scheme.0 == 0x0403
             && tlskit::ecdsa::p256::verify_der(&key, &sha256(a.signed_content), a.signature).is_ok()
         {
-            Verdict::Accept
+            Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified())
         } else {
             Verdict::Reject(Alert::DecryptError)
         }

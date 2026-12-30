@@ -83,7 +83,7 @@ use core::fmt;
 use crate::auth::{
     Authenticator, CertificateEntryExtensions, CertificateType, ChainFit, ClientAuth,
     ClientAuthConfig, ClientAuthMode, ProtocolVersion, RawPublicKeyAuth, SignatureScheme, Verdict,
-    chain_fit,
+    chain_fit, settle,
 };
 use crate::ct;
 use crate::error::{Alert, Error, Result};
@@ -1703,17 +1703,13 @@ impl<S: Signer> ServerHandshake<S> {
         let chain: Vec<&[u8]> = c.entries.iter().map(|(d, _)| *d).collect();
         self.entries_pending = crate::tls13_msg::owned_entry_extensions(&c.entries);
         if let Some(auth) = self.authenticator.as_mut() {
-            let verdict = auth.on_client_certificate_extensions(&CertificateEntryExtensions {
+            auth.on_client_certificate_extensions(&CertificateEntryExtensions {
                 version: ProtocolVersion::Tls13,
                 server_name: self.server_name.as_deref(),
                 certificates: chain.clone(),
                 entries: &self.entries_pending,
-            });
-            match verdict {
-                Verdict::Accept => {}
-                Verdict::Reject(a) => return Err(alert(a)),
-                Verdict::Defer => return Err(alert(Alert::InternalError)),
-            }
+            })
+            .map_err(alert)?;
         }
         Ok(Some(chain))
     }
@@ -1735,6 +1731,12 @@ impl<S: Signer> ServerHandshake<S> {
             return Err(alert(Alert::InternalError));
         };
         let certificates: Vec<&[u8]> = chain.iter().map(Vec::as_slice).collect();
+        let digest = crate::sigverify::handshake_digest(
+            ProtocolVersion::Tls13,
+            SignatureScheme(scheme),
+            &content,
+            signature,
+        );
         let verdict = if self.client_cert_type == CertificateType::RAW_PUBLIC_KEY {
             auth.authenticate_client_raw_public_key(&RawPublicKeyAuth {
                 version: ProtocolVersion::Tls13,
@@ -1754,8 +1756,8 @@ impl<S: Signer> ServerHandshake<S> {
                 signature,
             })
         };
-        match verdict {
-            Verdict::Accept => {}
+        match settle(verdict, &digest, chain.first().map(Vec::as_slice)) {
+            Verdict::Accept(_) => {}
             Verdict::Reject(a) => return Err(alert(a)),
             Verdict::Defer => return Err(alert(Alert::InternalError)),
         }

@@ -2,7 +2,7 @@
 //! fingerprints, the leaf key for the handshake-signature check, and PEM loading for `listen`. Nothing here decides
 //! whether a certificate is trustworthy.
 
-use tlskit::auth::{ProtocolVersion, SignatureScheme};
+use tlskit::auth::{Proof, ProtocolVersion, SignatureScheme};
 use tlskit::rsa::RsaVerifyPolicy;
 use tlskit::sigverify;
 use tlskit_pki::{key, pem, spki, summary};
@@ -107,8 +107,8 @@ impl CertDisplay {
 /// The outcome of checking the handshake signature against the leaf certificate's key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LeafCheck {
-    /// The signature verifies under the leaf's key.
-    Verified,
+    /// The signature verifies under the leaf's key; the proof an Authenticator accepts with.
+    Verified(Proof),
     /// The leaf's key could not be read (an opaque or unsupported certificate): nothing was checked.
     KeyUnavailable(String),
     /// The key was read and the signature did not verify (or the scheme is not allowed): the alert to send.
@@ -182,7 +182,7 @@ pub fn verify_leaf_with(
         version,
         policy,
     ) {
-        Ok(()) => LeafCheck::Verified,
+        Ok(proof) => LeafCheck::Verified(proof),
         Err(tlskit::Error::Alert(a)) => LeafCheck::Failed(a),
         Err(_) => LeafCheck::Failed(tlskit::Alert::IllegalParameter),
     }

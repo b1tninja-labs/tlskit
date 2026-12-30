@@ -222,7 +222,7 @@ impl SpkiPinAuthenticator {
             signature,
             version,
         ) {
-            Ok(()) => Verdict::Accept,
+            Ok(proof) => Verdict::Accept(proof),
             Err(crate::Error::Alert(alert)) => Verdict::Reject(alert),
             Err(_) => Verdict::Reject(Alert::IllegalParameter),
         }

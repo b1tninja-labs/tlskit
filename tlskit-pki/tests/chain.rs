@@ -391,7 +391,7 @@ fn certificates_signed_with_pss_with_a_weaker_hash_than_the_curve_and_with_ed255
 /// The chain is right and the signature is not: an impostor replays the certificates and holds another key.
 #[test]
 fn the_handshake_signature_is_checked_under_the_leaf_key() {
-    use tlskit::auth::{Authenticator, ProtocolVersion as V, ServerAuth, SignatureScheme, Verdict};
+    use tlskit::auth::{Authenticator, ProtocolVersion as V, ServerAuth, SignatureScheme};
     use tlskit::p256;
     use tlskit::signer::EcdsaSigner;
     let c = chain(&[GOOD, INT]);
@@ -404,8 +404,8 @@ fn the_handshake_signature_is_checked_under_the_leaf_key() {
     let wrong = EcdsaSigner::p256(p256::SecretKey::from_random_octets(&[0x43; 32]).unwrap());
     let mut a = auth();
     for (mut signer, want) in [
-        (right, Verdict::Accept),
-        (wrong, Verdict::Reject(Alert::DecryptError)),
+        (right, "Accept(Proof(verified))"),
+        (wrong, "Reject(DecryptError)"),
     ] {
         let signature = signer.sign_with(scheme, content).unwrap();
         let got = a.authenticate_server(&ServerAuth {
@@ -416,7 +416,7 @@ fn the_handshake_signature_is_checked_under_the_leaf_key() {
             signed_content: content,
             signature: &signature,
         });
-        assert_eq!(got, want);
+        assert_eq!(format!("{got:?}"), want);
     }
 }
 

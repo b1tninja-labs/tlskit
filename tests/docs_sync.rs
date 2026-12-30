@@ -531,7 +531,7 @@ fn the_auth_example_verifies_the_handshake_signature() {
         accepts, 1,
         "the one `Accept` of the example is the arm of a verified signature"
     );
-    assert!(example.contains("Ok(()) => Verdict::Accept"));
+    assert!(example.contains("Ok(proof) => Verdict::Accept(proof)"));
 }
 
 #[test]

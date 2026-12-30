@@ -148,7 +148,7 @@ pub struct CountAuth {
 impl Authenticator for CountAuth {
     fn authenticate_server(&mut self, _a: &ServerAuth<'_>) -> Verdict {
         self.calls += 1;
-        Verdict::Accept
+        Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified())
     }
 }
 

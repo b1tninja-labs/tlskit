@@ -103,7 +103,7 @@ impl Authenticator for Auth {
             }
         };
         match sigverify::verify(a.scheme, &key, a.signed_content, a.signature, a.version) {
-            Ok(()) => Verdict::Accept,
+            Ok(_) => Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified()),
             Err(_) => Verdict::Reject(Alert::DecryptError),
         }
     }
@@ -751,13 +751,13 @@ fn engine_sizes_are_pinned() {
     let sizes = pins![
         tlskit::tls::Client<NoAuth> => 96,
         tlskit::tls::Server<NoSign> => 152,
-        tls13::Client<NoAuth> => 2432,
+        tls13::Client<NoAuth> => 2464,
         tls13::Server<NoSign> => 3008,
-        tls12::Client<NoAuth> => 1584,
+        tls12::Client<NoAuth> => 1616,
         tls12_server::Server => 1336,
-        tls10::Client<NoAuth> => 1128,
+        tls10::Client<NoAuth> => 1160,
         tls10_server::Server => 1048,
-        dtls::Client<NoAuth> => 1792,
+        dtls::Client<NoAuth> => 1824,
         dtls_server::Server => 1696,
         dtls13_client::Client<NoAuth> => 3120,
         dtls13_server::Server<NoSign> => 3248,

@@ -117,7 +117,7 @@ struct Judge {
 
 impl Authenticator for Judge {
     fn authenticate_server(&mut self, _: &ServerAuth<'_>) -> Verdict {
-        Verdict::Accept
+        Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified())
     }
     fn authenticate_client(&mut self, a: &ClientAuth<'_>) -> Verdict {
         self.shown.lock().unwrap().push((
@@ -136,7 +136,7 @@ impl Authenticator for Judge {
             a.signature,
             a.version,
         ) {
-            Ok(()) => Verdict::Accept,
+            Ok(_) => Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified()),
             Err(_) => Verdict::Reject(Alert::DecryptError),
         }
     }
@@ -856,13 +856,13 @@ fn tls12_status_request_ocsp_stapling() {
     }
     impl Authenticator for Judge {
         fn authenticate_server(&mut self, _: &ServerAuth<'_>) -> Verdict {
-            Verdict::Accept
+            Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified())
         }
-        fn on_certificate_status(&mut self, s: &CertificateStatus<'_>) -> Verdict {
+        fn on_certificate_status(&mut self, s: &CertificateStatus<'_>) -> Result<(), Alert> {
             self.seen.push(s.response.to_vec());
             match self.verdict {
-                Verdict::Reject(a) => Verdict::Reject(a),
-                _ => Verdict::Accept,
+                Verdict::Reject(a) => Err(a),
+                _ => Ok(()),
             }
         }
     }
@@ -905,7 +905,10 @@ fn tls12_status_request_ocsp_stapling() {
         (failed, client.authenticator().seen.clone(), events)
     };
     // Asked and satisfactory: the Authenticator saw the response, the event precedes the end of the handshake.
-    let (failed, seen, events) = run(Verdict::Accept, true);
+    let (failed, seen, events) = run(
+        Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified()),
+        true,
+    );
     assert!(!failed);
     assert_eq!(seen, vec![response.clone()]);
     assert_eq!(
@@ -919,7 +922,10 @@ fn tls12_status_request_ocsp_stapling() {
         ]
     );
     // Not asked: nothing is stapled.
-    let (failed, seen, events) = run(Verdict::Accept, false);
+    let (failed, seen, events) = run(
+        Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified()),
+        false,
+    );
     assert!(!failed && seen.is_empty());
     assert_eq!(events, vec![Event::HandshakeComplete]);
     // Asked and unsatisfactory: the handshake is aborted with the alert RFC 6066 section 8 names.
@@ -1041,7 +1047,7 @@ fn digestinfo_without_null_parameters_is_an_owner_decision() {
         Err(Error::Alert(Alert::DecryptError))
     );
     assert_eq!(
-        sigverify::verify_with_policy(s, &key, content, &absent, v12, accepting),
+        sigverify::verify_with_policy(s, &key, content, &absent, v12, accepting).map(drop),
         Ok(())
     );
 }

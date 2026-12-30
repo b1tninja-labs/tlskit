@@ -82,13 +82,13 @@ signed content and the signature; the engines parse no X.509 (D8). What RDP need
    A prompt cannot block a sans-I/O core, so the verdict can be deferred (`authentication_can_be_deferred`): the
    Authenticator returns `Verdict::Defer` (an additive variant; existing Authenticators are unchanged), the client
    stops, sends nothing and raises `Event::AuthenticationNeeded`, and the caller answers with
-   `Client::resolve_authentication(Verdict::Accept | Verdict::Reject(alert))` or abandons the connection with
+   `Client::resolve_authentication(Verdict::Accept(proof) | Verdict::Reject(alert))` or abandons the connection with
    `Client::abort_with_alert`. Octets that arrive meanwhile are held, not parsed. The Authenticator saw the whole
    `ServerAuth` in the call that deferred, so it keeps the copy it needs (and checks the signature at that point);
    the chain is also in `Client::peer_certificates()`. TLS 1.2 RSA key transport cannot be deferred (its method
    returns a key or an alert at once).
    `AcceptUnverified` still has to verify the CertificateVerify or ServerKeyExchange signature against the leaf's key,
-   which the `rsa` and `ecdsa` modules provide.
+   through `sigverify::verify`, whose `Proof` the verdict carries (D34).
 2. **The chain may be the leaf alone**: Windows omits the root ([MS-TLSP] 2.2.4 note 15) and sets no key-usage
    requirement (note 14).
 3. **The leaf's SubjectPublicKey for CredSSP.** v5 and v6 hash the ASN.1 `SubjectPublicKey` of the certificate that was

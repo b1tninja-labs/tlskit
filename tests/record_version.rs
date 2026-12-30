@@ -881,7 +881,7 @@ impl Authenticator for Verify13 {
             && ecdsa::p256::verify_der(&k.public_key(), &sha256(a.signed_content), a.signature)
                 .is_ok()
         {
-            Verdict::Accept
+            Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified())
         } else {
             Verdict::Reject(Alert::DecryptError)
         }

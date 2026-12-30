@@ -174,7 +174,7 @@ impl Authenticator for ClientVerifier {
             auth.signature,
             auth.version,
         ) {
-            certs::LeafCheck::Verified => {
+            certs::LeafCheck::Verified(proof) => {
                 if let Ok(mut s) = self.seen.lock() {
                     *s = Some(format!(
                         "sha256:{} ({})",
@@ -182,7 +182,7 @@ impl Authenticator for ClientVerifier {
                         names::scheme(auth.scheme.0)
                     ));
                 }
-                Verdict::Accept
+                Verdict::Accept(proof)
             }
             certs::LeafCheck::KeyUnavailable(_) => Verdict::Reject(tlskit::Alert::BadCertificate),
             certs::LeafCheck::Failed(a) => Verdict::Reject(a),

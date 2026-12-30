@@ -167,7 +167,7 @@ impl Authenticator for VerifyAuth {
             Kind::Rsa => SignatureScheme::RSA_PSS_RSAE_SHA256,
         };
         if a.scheme == want && verify_signature(self.kind, a.signed_content, a.signature) {
-            Verdict::Accept
+            Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified())
         } else {
             Verdict::Reject(Alert::DecryptError)
         }
@@ -3280,21 +3280,21 @@ fn a_client_certificate_with_two_entries_is_illegal_when_a_raw_key_was_negotiate
     struct Spy(std::sync::Arc<std::sync::Mutex<Vec<(&'static str, Vec<u8>)>>>);
     impl Authenticator for Spy {
         fn authenticate_server(&mut self, _: &ServerAuth<'_>) -> Verdict {
-            Verdict::Accept
+            Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified())
         }
         fn authenticate_client(&mut self, a: &tlskit::auth::ClientAuth<'_>) -> Verdict {
             self.0
                 .lock()
                 .unwrap()
                 .push(("x509", a.certificates[0].to_vec()));
-            Verdict::Accept
+            Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified())
         }
         fn authenticate_client_raw_public_key(
             &mut self,
             a: &tlskit::auth::RawPublicKeyAuth<'_>,
         ) -> Verdict {
             self.0.lock().unwrap().push(("raw", a.public_key.to_vec()));
-            Verdict::Accept
+            Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified())
         }
     }
     let run = |types: &[CertificateType], offered: Option<Vec<u8>>, entries: usize| {

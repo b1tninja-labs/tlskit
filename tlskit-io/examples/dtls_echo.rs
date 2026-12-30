@@ -15,7 +15,7 @@ use tlskit_io::udp::UdpDriver;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let timeout = Duration::from_secs(10);
-    let (signer, trust) = common::server_key();
+    let (signer, certificate, trust) = common::server_key();
     let client_socket = UdpSocket::bind("127.0.0.1:0")?;
     let server_socket = UdpSocket::bind("127.0.0.1:0")?;
     client_socket.connect(server_socket.local_addr()?)?;
@@ -25,7 +25,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut secret = [0; 32];
     tlskit_io::os::fill_random(&mut secret)?;
     let config = dtls13_server::Config::new(
-        vec![common::CERTIFICATE.to_vec()],
+        vec![certificate],
         client_socket.local_addr()?.to_string().into_bytes(),
         secret,
     );

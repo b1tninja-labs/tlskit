@@ -495,7 +495,7 @@ mod capture {
     struct Accept;
     impl Authenticator for Accept {
         fn authenticate_server(&mut self, _: &ServerAuth<'_>) -> Verdict {
-            Verdict::Accept
+            Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified())
         }
     }
     #[allow(dead_code)]

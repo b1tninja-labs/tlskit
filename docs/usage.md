@@ -70,7 +70,8 @@ impl Authenticator for Pinned {
     fn authenticate_server(&mut self, a: &ServerAuth<'_>) -> Verdict {
         let key = PublicKeyMaterial::Ec(&self.0);
         match sigverify::verify(a.scheme, &key, a.signed_content, a.signature, ProtocolVersion::Tls13) {
-            Ok(()) => Verdict::Accept,
+            // `Accept` carries the proof that the signature was verified.
+            Ok(proof) => Verdict::Accept(proof),
             Err(Error::Alert(alert)) => Verdict::Reject(alert),
             Err(_) => Verdict::Reject(Alert::HandshakeFailure),
         }
@@ -79,13 +80,15 @@ impl Authenticator for Pinned {
 
 fn main() -> tlskit::Result<()> {
     let key = p256::SecretKey::from_random_octets(&[0x42; 32])?;
-    let pinned = Pinned(key.public_key().to_sec1_uncompressed());
+    let public_key = key.public_key().to_sec1_uncompressed();
+    let pinned = Pinned(public_key);
 
     let config = Config::builder().build().expect("the default configuration is valid");
     let mut client = Client::new(config, Box::new(DemoRandom(1)), pinned)?;
 
     let server_config = ServerConfig {
-        certificate_chain: vec![vec![0x30, 0x03, 0x02, 0x01, 0x05]],
+        // A stand-in for a certificate: the engines parse none, but one must hold the key the signature verifies under.
+        certificate_chain: vec![public_key.to_vec()],
         ..ServerConfig::default()
     };
     let inputs = ServerInputs {
@@ -255,10 +258,17 @@ The engines parse no X.509 and never decide trust. When the server's authenticat
   `CertificateVerify` content (64 spaces, the context string, a zero octet, the transcript hash); for TLS 1.2 it is
   `client_random || server_random || ServerKeyExchange parameters`.
 * **You** must check the chain, the name, the validity period and **the signature**. The engine does not verify the
-  `CertificateVerify` or `ServerKeyExchange` signature itself; an Authenticator that returns `Accept` without checking
-  it has authenticated nothing.
-* The verdict is `Accept`, `Reject(Alert)` (the engine sends exactly that alert, once, and accepts no application
-  data) or `Defer`.
+  `CertificateVerify` or `ServerKeyExchange` signature itself, but it makes you show that you did.
+* The verdict is `Accept(Proof)`, `Reject(Alert)` (the engine sends exactly that alert, once, and accepts no
+  application data) or `Defer`.
+* The `Proof` is what `sigverify::verify` returns. The engine refuses (`internal_error`) a proof made for another
+  handshake's content or signature, or with a key that is not in the peer's leaf certificate (for a raw public key, in
+  its `SubjectPublicKeyInfo`). The key check is a search for the key's octets, not an X.509 parse, so you still take the
+  key from the certificate's `subjectPublicKeyInfo`.
+* If you verify the signature with other code (a platform library, or a delegated credential whose key is not in the
+  leaf), accept with `Proof::dangerously_assume_signature_verified()`. Nothing is then checked for you: an Authenticator
+  that returns it without having verified accepts anyone who replays the server's public certificate.
+* The certificate status and entry extension hooks judge no signature: they return `Result<(), Alert>`.
 * Pass `ServerAuth::version` to `sigverify::verify` unchanged: it decides which schemes are valid (an
   `rsa_pkcs1_*` signature is never valid in a TLS 1.3 `CertificateVerify`). Do not infer the version from the content.
 
@@ -326,12 +336,13 @@ never matches. A resumed handshake does not call the Authenticator again. The mo
 
 A prompt for a self-signed certificate cannot block a sans-I/O core. Return `Verdict::Defer`: the client stops, sends
 nothing further and raises `Event::AuthenticationNeeded`. Octets that arrive meanwhile are held, not parsed. Answer with
-`resolve_authentication(Verdict::Accept | Verdict::Reject(alert))`, or end the connection with
+`resolve_authentication(Verdict::Accept(proof) | Verdict::Reject(alert))`, or end the connection with
 `abort_with_alert(alert)`. Your Authenticator saw the whole `ServerAuth` in the call that deferred, so it must keep what
-it needs (the signature check belongs in that call). Not available for TLS 1.2 RSA key transport.
+it needs: the signature check belongs in that call, and its `Proof` is what the later `Accept` carries. Not available
+for TLS 1.2 RSA key transport.
 
 ```rust
-use tlskit::auth::{Authenticator, ServerAuth, Verdict};
+use tlskit::auth::{Authenticator, Proof, ServerAuth, Verdict};
 use tlskit::signer::EcdsaSigner;
 use tlskit::sigverify::{self, ProtocolVersion, PublicKeyMaterial};
 use tlskit::tls12::{Client, Config, Event, Random, RandomError};
@@ -353,13 +364,18 @@ impl Random for DemoRandom {
 struct Ask {
     key: [u8; 65],
     chain_len: usize,
+    proof: Option<Proof>,
 }
 impl Authenticator for Ask {
     fn authenticate_server(&mut self, a: &ServerAuth<'_>) -> Verdict {
         self.chain_len = a.certificates.len();
         let key = PublicKeyMaterial::Ec(&self.key);
         match sigverify::verify(a.scheme, &key, a.signed_content, a.signature, ProtocolVersion::Tls12) {
-            Ok(()) => Verdict::Defer,
+            Ok(proof) => {
+                // Kept for the `Accept` that comes later.
+                self.proof = Some(proof);
+                Verdict::Defer
+            }
             Err(Error::Alert(alert)) => Verdict::Reject(alert),
             Err(_) => Verdict::Reject(Alert::HandshakeFailure),
         }
@@ -368,13 +384,15 @@ impl Authenticator for Ask {
 
 fn main() -> tlskit::Result<()> {
     let key = p256::SecretKey::from_random_octets(&[0x42; 32])?;
-    let ask = Ask { key: key.public_key().to_sec1_uncompressed(), chain_len: 0 };
+    let public_key = key.public_key().to_sec1_uncompressed();
+    let ask = Ask { key: public_key, chain_len: 0, proof: None };
     let config = Config { server_name: Some("example.test".to_owned()), ..Config::default() };
     let mut client = Client::new(config, Box::new(DemoRandom(7)), ask)?;
 
     // The crate's own signer (RFC 6979 nonces, one per message). Never sign with a fixed or repeated ECDSA nonce.
     let signer = EcdsaSigner::p256(key);
-    let credential = Credential::ecdhe(vec![vec![0x30, 0x03, 0x02, 0x01, 0x05]], Box::new(signer));
+    // A stand-in for a certificate that holds the public key.
+    let credential = Credential::ecdhe(vec![public_key.to_vec()], Box::new(signer));
     let mut server = Server::new(ServerConfig::new(vec![credential]), Box::new(DemoRandom(99)))?;
 
     let pump = |c: &mut Client<Ask>, s: &mut Server| -> tlskit::Result<()> {
@@ -397,7 +415,8 @@ fn main() -> tlskit::Result<()> {
     assert_eq!(client.peer_certificates().len(), 1, "the chain is kept for the caller");
 
     // ... the application asks its user, then answers:
-    client.resolve_authentication(Verdict::Accept)?;
+    let proof = client.authenticator().proof.clone().expect("the signature was verified");
+    client.resolve_authentication(Verdict::Accept(proof))?;
     pump(&mut client, &mut server)?;
     assert_eq!(client.poll_event(), Some(Event::HandshakeComplete));
     assert!(client.is_established());

@@ -266,7 +266,9 @@ fn octets_wait_while_a_verdict_is_pending() {
     assert_eq!(c.poll_event(), None);
     assert!(c.take_output().is_empty());
     // The verdict releases them in order: the server's hello done, then the alert.
-    let r = c.resolve_authentication(Verdict::Accept);
+    let r = c.resolve_authentication(Verdict::Accept(
+        tlskit::auth::Proof::dangerously_assume_signature_verified(),
+    ));
     assert_eq!(r.unwrap_err(), Error::Alert(Alert::HandshakeFailure));
     assert_eq!(
         c.poll_event(),
@@ -777,7 +779,10 @@ fn a_verdict_releases_the_messages_buffered_behind_it() {
     c.handle_input(&one_record).unwrap();
     assert_eq!(c.poll_event(), Some(Event::AuthenticationNeeded));
     assert!(c.take_output().is_empty(), "nothing is sent while waiting");
-    c.resolve_authentication(Verdict::Accept).unwrap();
+    c.resolve_authentication(Verdict::Accept(
+        tlskit::auth::Proof::dangerously_assume_signature_verified(),
+    ))
+    .unwrap();
     let out = c.take_output();
     assert_eq!(
         out[0], 22,
@@ -918,7 +923,7 @@ struct Record {
 impl Authenticator for Record {
     fn authenticate_server(&mut self, a: &ServerAuth<'_>) -> Verdict {
         self.versions.push(a.version);
-        Verdict::Accept
+        Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified())
     }
 }
 
@@ -1066,7 +1071,12 @@ fn the_engine_answers_a_deferred_verdict_exactly_once() {
     // No question pending.
     let mut server = tls12_support::Server::new(suite, X25519);
     let (mut hs, _) = up_to(Config::default(), &mut server, &mut TestAuth::default(), 2);
-    assert!(hs.resolve_authentication(Verdict::Accept).is_err());
+    assert!(
+        hs.resolve_authentication(Verdict::Accept(
+            tlskit::auth::Proof::dangerously_assume_signature_verified()
+        ))
+        .is_err()
+    );
     assert!(!hs.is_closed(), "a wrong call is not fatal");
     // Deferring again is refused and leaves the question open.
     let mut hs = pending();
@@ -1084,10 +1094,16 @@ fn the_engine_answers_a_deferred_verdict_exactly_once() {
     assert!(hs.main_secret().is_none());
     // An acceptance ends the question and lets the next message in.
     let mut hs = pending();
-    hs.resolve_authentication(Verdict::Accept).unwrap();
+    hs.resolve_authentication(Verdict::Accept(
+        tlskit::auth::Proof::dangerously_assume_signature_verified(),
+    ))
+    .unwrap();
     assert!(!hs.awaiting_authentication() && !hs.is_closed());
     assert!(
-        hs.resolve_authentication(Verdict::Accept).is_err(),
+        hs.resolve_authentication(Verdict::Accept(
+            tlskit::auth::Proof::dangerously_assume_signature_verified()
+        ))
+        .is_err(),
         "only once"
     );
     // Failing the engine from outside, or by a fatal alert, ends the question too (kills `t_abort_authpending`).

@@ -161,7 +161,7 @@ struct Anyone;
 
 impl Authenticator for Anyone {
     fn authenticate_server(&mut self, _: &ServerAuth<'_>) -> Verdict {
-        Verdict::Accept
+        Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified())
     }
 }
 
@@ -465,7 +465,7 @@ impl Rpk {
     fn check(&self, a: &tlskit::auth::RawPublicKeyAuth<'_>) -> Verdict {
         let key = tlskit::sigverify::PublicKeyMaterial::Ec(&self.point);
         match tlskit::sigverify::verify(a.scheme, &key, a.signed_content, a.signature, a.version) {
-            Ok(()) => Verdict::Accept,
+            Ok(_) => Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified()),
             Err(_) => Verdict::Reject(Alert::DecryptError),
         }
     }
@@ -474,7 +474,7 @@ impl Rpk {
 impl Authenticator for Rpk {
     fn authenticate_server(&mut self, _: &ServerAuth<'_>) -> Verdict {
         self.x509_servers += 1;
-        Verdict::Accept
+        Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified())
     }
     fn authenticate_server_raw_public_key(
         &mut self,
@@ -737,10 +737,10 @@ fn raw_public_key_not_implemented() {
     struct OnlyX509;
     impl Authenticator for OnlyX509 {
         fn authenticate_server(&mut self, _: &ServerAuth<'_>) -> Verdict {
-            Verdict::Accept
+            Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified())
         }
         fn authenticate_client(&mut self, _: &tlskit::auth::ClientAuth<'_>) -> Verdict {
-            Verdict::Accept
+            Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified())
         }
     }
     let mut c = Client::new(client_cfg(&[], &[rpk]), inputs(), Rpk::default()).unwrap();
@@ -1468,9 +1468,12 @@ struct Stapled {
 
 impl Authenticator for Stapled {
     fn authenticate_server(&mut self, _: &ServerAuth<'_>) -> Verdict {
-        Verdict::Accept
+        Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified())
     }
-    fn on_certificate_status(&mut self, s: &tlskit::auth::CertificateStatus<'_>) -> Verdict {
+    fn on_certificate_status(
+        &mut self,
+        s: &tlskit::auth::CertificateStatus<'_>,
+    ) -> Result<(), Alert> {
         self.seen.push((
             s.version,
             s.server_name.map(str::to_owned),
@@ -1479,7 +1482,7 @@ impl Authenticator for Stapled {
             s.status_type,
             s.response.to_vec(),
         ));
-        self.reject.map_or(Verdict::Accept, Verdict::Reject)
+        self.reject.map_or(Ok(()), Err)
     }
 }
 

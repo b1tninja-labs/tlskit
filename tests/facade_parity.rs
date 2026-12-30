@@ -72,7 +72,7 @@ impl Authenticator for JudgeClient {
             a.signature,
             a.version,
         ) {
-            Ok(()) => Verdict::Accept,
+            Ok(_) => Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified()),
             Err(_) => Verdict::Reject(Alert::DecryptError),
         }
     }

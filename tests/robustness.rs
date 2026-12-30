@@ -1178,7 +1178,9 @@ impl tlskit::auth::Authenticator for Auth12 {
     fn authenticate_server(&mut self, a: &tlskit::auth::ServerAuth<'_>) -> tlskit::auth::Verdict {
         match &mut self.0 {
             Some(t) => t.authenticate_server(a),
-            None => tlskit::auth::Verdict::Accept,
+            None => tlskit::auth::Verdict::Accept(
+                tlskit::auth::Proof::dangerously_assume_signature_verified(),
+            ),
         }
     }
 }
@@ -1612,14 +1614,14 @@ impl tlskit::auth::Authenticator for Auth13 {
             return Verdict::Reject(Alert::IllegalParameter);
         }
         if !self.1 {
-            return Verdict::Accept;
+            return Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified());
         }
         match tlskit::ecdsa::p256::verify_der(
             &self.0,
             &common::sha256(a.signed_content),
             a.signature,
         ) {
-            Ok(()) => Verdict::Accept,
+            Ok(()) => Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified()),
             Err(_) => Verdict::Reject(Alert::DecryptError),
         }
     }

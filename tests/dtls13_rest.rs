@@ -1260,7 +1260,7 @@ impl tlskit::auth::Authenticator for ClientJudge {
         if a.scheme.0 == 0x0403
             && tlskit::ecdsa::p256::verify_der(&pk, digest.as_bytes(), a.signature).is_ok()
         {
-            Verdict::Accept
+            Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified())
         } else {
             Verdict::Reject(Alert::DecryptError)
         }
@@ -1802,7 +1802,7 @@ impl Authenticator for DualAuth {
         if a.scheme.0 == 0x0403
             && tlskit::ecdsa::p256::verify_der(&pk, digest.as_bytes(), a.signature).is_ok()
         {
-            Verdict::Accept
+            Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified())
         } else {
             Verdict::Reject(Alert::DecryptError)
         }
@@ -2625,10 +2625,9 @@ impl tlskit::auth::Authenticator for WantsStaple {
     fn on_client_certificate_extensions(
         &mut self,
         e: &tlskit::auth::CertificateEntryExtensions<'_>,
-    ) -> tlskit::auth::Verdict {
+    ) -> Result<(), Alert> {
         self.entries.lock().unwrap().push(e.entries.to_vec());
-        self.reject
-            .map_or(tlskit::auth::Verdict::Accept, tlskit::auth::Verdict::Reject)
+        self.reject.map_or(Ok(()), Err)
     }
 
     fn authenticate_client(&mut self, a: &tlskit::auth::ClientAuth<'_>) -> tlskit::auth::Verdict {

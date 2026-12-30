@@ -200,11 +200,11 @@ impl Authenticator for Auth {
         if self.defer {
             Verdict::Defer
         } else {
-            Verdict::Accept
+            Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified())
         }
     }
     fn authenticate_client(&mut self, _: &ClientAuth<'_>) -> Verdict {
-        Verdict::Accept
+        Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified())
     }
     fn authenticate_rsa_key_transport(
         &mut self,
@@ -415,7 +415,12 @@ fn ferry13(
                     let cv = message[0] == 15;
                     c.handle_message(&message).unwrap();
                     to_c.push(In::Hs(message));
-                    if cv && c.resolve_authentication(Verdict::Accept).is_ok() {
+                    if cv
+                        && c.resolve_authentication(Verdict::Accept(
+                            tlskit::auth::Proof::dangerously_assume_signature_verified(),
+                        ))
+                        .is_ok()
+                    {
                         to_c.push(In::Resolve);
                     }
                     moved = true;
@@ -468,7 +473,9 @@ impl Machine for C13 {
     fn input(&mut self, i: &In) -> Result<(), Error> {
         match i {
             In::Hs(m) => self.0.handle_message(m)?,
-            In::Resolve => self.0.resolve_authentication(Verdict::Accept)?,
+            In::Resolve => self.0.resolve_authentication(Verdict::Accept(
+                tlskit::auth::Proof::dangerously_assume_signature_verified(),
+            ))?,
             _ => unreachable!(),
         }
         while self.0.poll().is_some() {}

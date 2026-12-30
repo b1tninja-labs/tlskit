@@ -444,7 +444,7 @@ impl Authenticator for Auth {
             content: a.signed_content.to_vec(),
             signature: a.signature.to_vec(),
         });
-        Verdict::Accept
+        Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified())
     }
 }
 

@@ -59,10 +59,10 @@ struct Any;
 
 impl Authenticator for Any {
     fn authenticate_server(&mut self, _: &ServerAuth<'_>) -> Verdict {
-        Verdict::Accept
+        Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified())
     }
     fn authenticate_client(&mut self, _: &ClientAuth<'_>) -> Verdict {
-        Verdict::Accept
+        Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified())
     }
 }
 
@@ -607,16 +607,16 @@ struct Entries {
 
 impl Authenticator for Entries {
     fn authenticate_server(&mut self, _: &ServerAuth<'_>) -> Verdict {
-        Verdict::Accept
+        Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified())
     }
     fn on_server_certificate_extensions(
         &mut self,
         e: &tlskit::auth::CertificateEntryExtensions<'_>,
-    ) -> Verdict {
+    ) -> Result<(), Alert> {
         assert_eq!(e.certificates, chain());
         assert_eq!(e.server_name, Some(NAME));
         self.seen.push(e.entries.to_vec());
-        self.reject.map_or(Verdict::Accept, Verdict::Reject)
+        self.reject.map_or(Ok(()), Err)
     }
 }
 

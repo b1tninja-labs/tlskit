@@ -1305,3 +1305,10 @@ Through `rfc_read` and `nist_read`:
 
 No specification read says what a server must do with a ticket made under another client-authentication setting. That
 such a ticket is a full handshake, and that the mode is compared for equality, are this crate's rules.
+
+## Accept needs proof (decision D34, 2026-12-29)
+
+- RFC 9846 section 4.5.2 (Certificate Verify): the signature is the proof that the endpoint holds the private key of its
+  certificate. That a verdict must show it was checked, and the binding of the proof, are this crate's rules.
+- RFC 9345 section 4.1.3 paragraph 4 (read): with a delegated credential the CertificateVerify is verified with the key
+  in the credential, not the one in the end-entity certificate, so the key search in the leaf does not find it.

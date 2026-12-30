@@ -779,7 +779,10 @@ fn the_trust_decisions_and_what_they_record() {
     let junk = vec![vec![0x30, 0x00]];
     let (mut a, rec) = CliAuth::new(Trust::Insecure);
     let v = a.authenticate_server(&server_auth(&junk, 0x0403, ProtocolVersion::Tls13));
-    assert_eq!(v, Verdict::Accept);
+    assert_eq!(
+        v,
+        Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified())
+    );
     assert!(matches!(rec.borrow().signature, Signature::Unchecked(_)));
     let (mut a, rec) = CliAuth::new(Trust::Pins(vec![cert_pin(&junk[0])]));
     let v = a.authenticate_server(&server_auth(&junk, 0x0403, ProtocolVersion::Tls13));
@@ -790,7 +793,10 @@ fn the_trust_decisions_and_what_they_record() {
     // The lab acceptor records and accepts.
     let (mut a, rec) = InsecureAcceptAny::new();
     let v = a.authenticate_server(&server_auth(&chain, 0x0804, ProtocolVersion::Tls12));
-    assert_eq!(v, Verdict::Accept);
+    assert_eq!(
+        v,
+        Verdict::Accept(tlskit::auth::Proof::dangerously_assume_signature_verified())
+    );
     assert_eq!(rec.borrow().scheme, Some(0x0804));
     assert_eq!(rec.borrow().version, Some(ProtocolVersion::Tls12));
     assert_eq!(rec.borrow().chain, chain);
@@ -868,7 +874,7 @@ fn the_leaf_signature_policy_admits_a_weak_pairing_but_never_sha_one() {
         v,
     ) {
         LeafCheck::Failed(a) => Err(tlskit::Error::Alert(a)),
-        LeafCheck::Verified => Ok(()),
+        LeafCheck::Verified(_) => Ok(()),
         other => panic!("{other:?}"),
     };
     // SHA-1 under TLS 1.2: refused as strictly as ever (the pair differs from the lenient answer).
