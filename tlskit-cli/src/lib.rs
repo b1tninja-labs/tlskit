@@ -3,6 +3,11 @@
 //!
 //! **This library has no stable API.** It exists for the binary and its tests; any release may change it. It holds
 //! authenticators that check nothing ([`trust::InsecureAcceptAny`], [`trust::Observer`]).
+// Library code returns an error where it could panic (ROADMAP.md D40). Unit tests, tests and examples may panic.
+#![cfg_attr(
+    not(test),
+    warn(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
 #![doc(hidden)]
 // A command-line front end: long commands, small integers cast for display, and `Out` passed around by reference are
 // deliberate; the pedantic lints below are about library API style and add noise here.

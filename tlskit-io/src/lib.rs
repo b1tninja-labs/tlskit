@@ -12,6 +12,12 @@
 //!
 //! See `docs/notes/tlskit-io.md` for the decisions and the sources read.
 
+// Library code returns an error where it could panic (ROADMAP.md D40). Unit tests, tests and examples may panic.
+#![cfg_attr(
+    not(test),
+    warn(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
+
 pub mod clock;
 pub mod engine;
 pub mod os;

@@ -605,6 +605,11 @@ No API change and the same octets on the wire (`docs/notes/perf.md`, "The record
 * A TLS 1.2 client drops its copy of the handshake messages, certificates included, once established (the server
   already did; so for DTLS 1.2, which drives these engines).
 
+### Tooling
+
+* The library code of every crate, and the command line's binary, warns on Clippy's `unwrap_used`, `expect_used` and
+  `panic` (CI denies warnings). It held none of them, so no code changed. Tests and examples are not covered.
+
 ### Documentation
 
 * `tlskit::guide`, a public module that holds no item: the usage guide (`docs/usage.md`) as rendered documentation, so

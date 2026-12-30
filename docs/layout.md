@@ -26,7 +26,9 @@ Members keep their own `src/` and `tests/`; their tests are named in `ROADMAP.md
 - Integration tests live in `tests/`, one file per module with the same name, and use only the public API. Unit tests
   sit beside the code in `#[cfg(test)]` modules.
 - Lints are configured in the manifest (`[workspace.lints]`, inherited by `[lints] workspace = true`; `tlskit-io`, `tlskit-trust` and `tlskit-schannel` repeat
-  the table with `unsafe_code = "deny"`), not with `#![...]` attributes scattered in files.
+  the table with `unsafe_code = "deny"`), not with `#![...]` attributes scattered in files. The one exception: every
+  crate root (each `lib.rs`, and the command line's `main.rs`) warns on `unwrap_used`, `expect_used` and `panic` outside
+  `cfg(test)`, so that tests and examples stay free of them (`ROADMAP.md` D40; `tests/smoke.rs`).
 - `ROADMAP.md` is the obligation matrix, `docs/sources.md` the specification spine, `docs/notes/<module>.md` the
   per-module reading record.
 

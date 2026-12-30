@@ -112,6 +112,11 @@
 //! `Error`, `Alert` and `Result` are re-exported at the root. The primitives return `cryptokit::Error`, which `?`
 //! turns into [`Error`].
 
+// Library code returns an error where it could panic (ROADMAP.md D40). Unit tests, tests and examples may panic.
+#![cfg_attr(
+    not(test),
+    warn(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
 #![no_std]
 // docs.rs builds with `--cfg docsrs` (`[package.metadata.docs.rs]`) on a nightly toolchain, so that the items behind
 // the `pki` feature carry a note saying so.

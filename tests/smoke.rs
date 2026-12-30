@@ -321,6 +321,33 @@ fn workspace_members_depend_only_on_members_by_path() {
     }
 }
 
+/// Every crate root of the workspace, the core's and each member's library and the command line's binary, warns on a
+/// panicking call in library code (`ROADMAP.md` D40). The attribute is per root, not in `[workspace.lints]`, which
+/// would also cover every test and example target.
+#[test]
+fn every_crate_root_warns_on_panicking_calls() {
+    // The attribute without its white space, which `cargo fmt` chooses.
+    const ATTRIBUTE: &str =
+        "#![cfg_attr(not(test),warn(clippy::unwrap_used,clippy::expect_used,clippy::panic))]";
+    let members = member_names(&std::fs::read_to_string(root().join("Cargo.toml")).unwrap());
+    let mut roots = vec!["src/lib.rs".to_owned()];
+    for m in &members {
+        roots.push(format!("{m}/src/lib.rs"));
+        if root().join(m).join("src/main.rs").is_file() {
+            roots.push(format!("{m}/src/main.rs"));
+        }
+    }
+    for file in roots {
+        let text = std::fs::read_to_string(root().join(&file)).unwrap();
+        let code: String = text
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .flat_map(str::split_whitespace)
+            .collect();
+        assert!(code.contains(ATTRIBUTE), "{file} lacks {ATTRIBUTE}");
+    }
+}
+
 /// A crate directory next to the core is a member (or the workspace file is wrong), so no crate escapes the checks.
 #[test]
 fn every_crate_directory_is_a_member() {
