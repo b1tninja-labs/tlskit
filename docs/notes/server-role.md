@@ -4,6 +4,35 @@ Written 2026-12-30 against `main` at db15042 (0.3.0, unreleased, `cryptokit` 0.2
 First consumer: `stunrelay` (`stunkit`), TURN over TLS on port 5349, the sans-I/O engine driven by its own sockets and
 threads. `stunkit`'s `ROADMAP.md` records that it waits for this.
 
+## Status: phase 1 built (2027-01-01, branch `server-role`)
+
+Not merged, not released. The sections below are the proposal as written on 2026-12-30; this one says what has changed.
+
+| Gap | Now |
+|---|---|
+| G2 | Built: `max_handshake_size` on both server configurations, read by `tls::Server`; default and ceiling unchanged (decision 5: the defaults were kept). `tests/server_limits.rs`. |
+| G4 | Not part of this work: the CI job and the OpenSSL runs are done separately. |
+| G5, G6, G7 | Written: `docs/usage.md` section 11, with `tlskit-io/examples/tls_server.rs` run by `tlskit-io/tests/server_example.rs`. G6 is documented, not capped. |
+
+Heap held by one connection, measured 2027-01-01 with a ClientHello as long as the limit admits and each unfinished
+message one octet short of the limit, in one-octet records (method and peaks in `docs/usage.md` section 11):
+
+| | Default (unchanged) | 16 KiB | 4 KiB |
+|---|---|---|---|
+| Before the ClientHello is complete | 1.19 MB | 154 kB | 43 kB |
+| After the server's flight, waiting | 264 kB | 35 kB | 14 kB |
+| Then the next message unfinished | 527 kB | 51 kB | 15 kB |
+
+The 786,426 octets of G2 are what the client sends for a 128 KiB hello; the server holds more than it was sent because
+the buffers grow by doubling and the message is copied out of the records. Until this work the record-level servers
+also kept the capacity of their input buffer after reading it (362 kB for a 60,000-octet hello in one-octet records, in
+`tls::retained_capacity_tests`); they now give it back. The TLS 1.0, 1.1 and DTLS servers and the clients are unchanged.
+
+Found on the way: on TLS 1.2 `Server::close` after the peer's `close_notify` is an error, on TLS 1.3 it is not.
+
+Open: G1 and phase 0 (release), G3 (RSA blinding), G8 to G14, and decisions 1 to 4, 7 and 8. `SECURITY.md` is
+unchanged.
+
 ## Recommendation
 
 **Support `tls::Server` for internet use in a narrow, written form once phase 1 below is done; phase 2 (RSA blinding)

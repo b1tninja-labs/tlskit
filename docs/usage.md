@@ -16,7 +16,7 @@ There are seven client types (`tests/docs_sync.rs` fails when a module with a `C
 | `tlskit::dtls13_client::Client` | DTLS 1.3 over datagrams, the same call pattern as the DTLS 1.2 client (section 8), with ACKs and selective retransmission, `KeyUpdate`, and, each opt-in, PSKs, resumption and Connection IDs. |
 | `tlskit::dtls_dual::Client` | The DTLS front end: one `ClientHello` that a DTLS 1.3 and a DTLS 1.2 server can both answer, continuing as whichever answers. |
 
-The server roles (`tls13_server::Server`, `tls12_server::Server`, `tls10_server::Server`, the combined `tls::Server`, `dtls_server::Server`, `dtls13_server::Server` and `dtls_dual::Server`) are driven like the client of the same transport: the stream servers by the call pattern of section 1, the DTLS servers (`dtls_server::Server`, `dtls13_server::Server`, `dtls_dual::Server`) by the datagram pattern of section 8. They are **test peers**, not hardened for internet exposure (section 9).
+The server roles (`tls13_server::Server`, `tls12_server::Server`, `tls10_server::Server`, the combined `tls::Server`, `dtls_server::Server`, `dtls13_server::Server` and `dtls_dual::Server`) are driven like the client of the same transport: the stream servers by the call pattern of section 1, the DTLS servers (`dtls_server::Server`, `dtls13_server::Server`, `dtls_dual::Server`) by the datagram pattern of section 8. `tls::Server`, `tls13_server` and `tls12_server` are a supported API that is **not fully hardened**: section 11 is what a caller must do before exposing one to an untrusted network. The other server roles are **test peers**, not hardened for internet exposure.
 
 Each is **sans-I/O**: it owns no socket, no clock and no entropy source. Your code moves octets.
 
@@ -665,7 +665,7 @@ fn main() -> tlskit::Result<()> {
   with PSKs, resumption and 0-RTT each opt-in (`dtls13_psk`); `dtls_dual` holds the client and the server that speak
   both versions.
 * **The servers are not fully hardened.** `tls::Server`, `tls13_server` and `tls12_server` are a supported API (D32)
-  with the gaps listed in `docs/notes/server-hardening.md`; the DTLS servers and `tls10_server` are test peers.
+  with the gaps listed in `docs/notes/server-hardening.md` and what the caller must do in section 11; the DTLS servers and `tls10_server` are test peers.
 * **Interoperability is a one-off check, not a test.** The suite agrees with the specifications and with itself; no OpenSSL,
   rustls or Schannel runs in `cargo test`. A loopback run against OpenSSL, Python ssl, Schannel and curl is recorded in
   `docs/notes/interop.md`.
@@ -697,3 +697,85 @@ Trust is `--ca-file`/`--roots` (chain validation by `tlskit_pki::chain`, the sys
 verified under the leaf's key through `sigverify`. A key log (`--keylog`) is the only place a secret is written; a session
 file (`--session-file`) holds a secret too and is created with mode 0600 where the platform has modes.
 
+
+## 11. A server on an untrusted network
+
+This is the caller's half of `tls::Server` (and of `tls13_server::Server` and `tls12_server::Server`) when the clients
+are not trusted. The engines read no clock, open no socket and count no connection, so **a server that does none of
+this can be held open and filled up by anyone**. Doing it does not make the server hardened or audited: there has been
+no external audit, side channels are not assessed, and `docs/notes/server-hardening.md` lists what was reviewed and
+what was left.
+
+`tlskit-io/examples/tls_server.rs` is a blocking echo server over `std` sockets that does each item below, and
+`tlskit-io/tests/server_example.rs` runs it against clients that break them.
+
+**Key and features.** Use an ECDSA (or EdDSA) server key: RSA private operations here have no blinding. Leave
+resumption off (the default; its behaviour under attack has had no review) and ask for no client certificate unless you
+need one.
+
+| What | The rule |
+|---|---|
+| Handshake deadline | Give the time from accept to `HandshakeComplete` one absolute limit. A timeout on each read is not one: a client that sends an octet now and then never trips it. |
+| Idle deadline | Limit the time without application data. Only data that is not empty counts: a TLS 1.2 server reports an empty record as an `Event::ApplicationData` of no octets, and ignored alerts reach the engine without any event. |
+| Connection lifetime | Limit the whole connection too if the protocol allows it. A client can keep a connection busy within every other limit. |
+| Connection cap | Bound the open connections, handshakes included, and refuse the next one before you build its `Server`. A cap per source address keeps one host from taking every slot. |
+| Handshake size | Lower `max_handshake_size` for both versions (below). |
+| Draining | After **every** `handle_input`, call `poll_event` until it returns `None`, and send all of `take_output()`. Events and output that you leave are kept in memory. |
+| Unread output | The engine bounds neither what it has queued for you nor `send_application_data`. Do not queue more, or read more that would make you queue more, while the socket has not taken what is pending, and give that write a deadline. |
+| Failure | When `handle_input` returns an error, send `take_output()` (the alert) under a short deadline and **drop the connection**. The TLS 1.2 record layer wipes its keys when the `Server` is dropped, not when it fails. |
+| End of stream | `tls::Server` and the server engines have no `transport_closed()` and raise no `TruncatedClose`. A read of zero octets, or a reset, **without `Event::PeerClosed` before it is a truncation**: do not treat what you received as complete. |
+
+`tlskit_io::tcp::TcpDriver` drains the engine, sends its alerts and reports the truncation
+(`DriveError::Truncated`). Give `handshake` and `recv` the time that is left, and write with `std::io::Write`
+(`set_io_timeout`, then `write_all`), which has one deadline for each write; `TcpDriver::send` and `close` give each
+write of the socket 30 s, with no total. After the client's `close_notify`, call `close` and ignore its
+result: TLS 1.3 still has its own `close_notify` to send, while a TLS 1.2 connection has answered already and returns
+an error. The connection count, the lifetime and the rule for empty data stay yours.
+
+### Memory before authentication
+
+A client that has proved nothing makes the server keep what it has sent of an unfinished handshake message.
+`ServerConfig::max_handshake_size` of `tls13_server` and of `tls12_server` lowers the most it keeps;
+`ServerTls13::with_max_handshake_size` sets the TLS 1.3 one on a built preset. It covers the ClientHello (both of them
+after a HelloRetryRequest), what follows the server's first flight, and later handshake messages of the connection.
+
+* The default and the ceiling are 256 KiB (`record::DEFAULT_HANDSHAKE_LIMIT`); a larger value behaves as the default.
+  `tls::Server` also never reads more than 128 KiB of first ClientHello. A longer message ends the connection with
+  `illegal_parameter` (that first ClientHello), `decode_error` (TLS 1.3) or `record_overflow` (TLS 1.2).
+* Set **both** versions. Before the ClientHello has chosen one, the larger of the two limits holds.
+* A value below what your clients send fails every such handshake, and nothing rejects the value: 0 means no handshake
+  succeeds. A ClientHello with post-quantum key shares is a few KiB, and a client certificate chain can be more. The
+  record being read is buffered besides, up to about 16 KiB, whatever the limit: a low limit shrinks what small records
+  can make the server keep, not what one full record occupies while it is read.
+* Cutting the ClientHello into one-octet records multiplies it: `tls::Server` holds the records, six octets for each
+  octet of the message, until it has the whole of it.
+
+Heap held by one connection, the most over TLS 1.2, TLS 1.3 and a HelloRetryRequest. **Assumption:** the client's
+ClientHello is as long as the limit admits (128 KiB for the default), and each unfinished message is one octet short of
+the limit, sent in one-octet records (release build, 64-bit Windows, a counting allocator outside the repository,
+2027-01-01; peak allocation in parentheses):
+
+| `max_handshake_size` | Before the ClientHello is complete | After the server's flight, waiting | Then the next message unfinished |
+|---|---|---|---|
+| default | 1.19 MB (1.71 MB) | 264 kB | 527 kB (658 kB) |
+| 16 KiB | 154 kB (219 kB) | 35 kB | 51 kB (60 kB) |
+| 4 KiB | 43 kB (60 kB) | 14 kB | 15 kB (17 kB) |
+
+After its flight the server keeps the handshake itself, the ClientHello included, and no longer the buffers it read it
+into. Multiply by the connection cap. The figures do not count your own read buffer. One call that hands over many
+records is copied while it is read: when a whole one-octet ClientHello of 128 KiB came in one call the peak was 2.2 MB,
+so read from the socket in pieces of bounded size.
+
+### Work a client can ask for
+
+* **The handshake is the cheap way to spend your CPU.** A ClientHello costs its sender little and makes the server
+  sign. `docs/notes/perf.md` measured a whole handshake, client and server together, at about 0.9 ms of one core with an
+  ECDSA P-256 key and 4.9 ms with an RSA-2048 key (one machine, under load). There is no rate limit in the engines: count
+  handshakes per address and in total, and refuse before you build the `Server`.
+* **Records that buy nothing are not capped:** empty application data, ignored warning alerts, `user_canceled`,
+  `change_cipher_spec` during a TLS 1.3 handshake and `KeyUpdate`. Each costs in proportion to its size, and what they
+  make the server send does not grow with their number. The idle deadline, the lifetime and a limit on octets read are
+  what end them.
+* A TLS 1.3 client that offers `early_data`, which `tls::Server` never accepts, makes the server try to decrypt up to
+  `ServerConfig::max_skipped_early_data` octets of records (16 KiB by default) before it gives up; lower it if no client
+  of yours offers early data.

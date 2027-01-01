@@ -442,6 +442,14 @@ Behaviour of the command line (`tlskit-cli`), for scripts that read its argument
 
 ### Added
 
+* `max_handshake_size` on `tls13_server::ServerConfig` and `tls12_server::ServerConfig`, and
+  `ServerTls13::with_max_handshake_size`: lowers the handshake data a server buffers from a client that has proved
+  nothing, in `tls::Server` too. The default (256 KiB, 128 KiB for the first ClientHello of `tls::Server`) is unchanged
+  and is also the ceiling. Not a break: the types are `#[non_exhaustive]`.
+* `tls13_server::Server`, `tls12_server::Server` and `tls::Server` give back the capacity of their receive buffers
+  once read; before, one large flight stayed allocated for the life of the connection.
+* `docs/usage.md` section 11, what a caller must do to expose a TLS server to an untrusted network, and
+  `tlskit-io/examples/tls_server.rs`, a server that does it, run by `tlskit-io/tests/server_example.rs`.
 * `tls::Server` has `alpn_protocol`, `named_group`, `resumed`, `extended_main_secret`, the exporter and
   `tls_exporter_channel_binding`, `key_update`, `peer_certificates`, `client_authenticated`, `client_signature_scheme`,
   `resumed_client_certificate_sha256`, `request_client_authentication`, `post_handshake_auth_outcome`, and resumption

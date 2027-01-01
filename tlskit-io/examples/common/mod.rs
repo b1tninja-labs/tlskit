@@ -11,7 +11,20 @@ use tlskit::signer::EcdsaSigner;
 use tlskit::sigverify::{self, PublicKeyMaterial};
 
 /// A new P-256 key from the operating system: the signer and the certificate for the server, the pin for the client.
+// Each example uses one of the two.
+#[allow(dead_code)]
 pub fn server_key() -> (EcdsaSigner, Vec<u8>, Pinned) {
+    let (octets, certificate, pinned) = server_identity();
+    (signer(&octets), certificate, pinned)
+}
+
+/// The signer of a key made by [`server_identity`].
+pub fn signer(octets: &[u8; 32]) -> EcdsaSigner {
+    EcdsaSigner::p256(p256::SecretKey::from_random_octets(octets).expect("a scalar in range"))
+}
+
+/// As [`server_key`], with the key's octets, for a server that makes a signer per connection.
+pub fn server_identity() -> ([u8; 32], Vec<u8>, Pinned) {
     let mut octets = [0; 32];
     tlskit_io::os::fill_random(&mut octets).expect("the operating system's randomness");
     let key = p256::SecretKey::from_random_octets(&octets).expect("a scalar in range");
@@ -22,7 +35,7 @@ pub fn server_key() -> (EcdsaSigner, Vec<u8>, Pinned) {
         certificate: certificate.clone(),
         public_key,
     };
-    (EcdsaSigner::p256(key), certificate, pinned)
+    (octets, certificate, pinned)
 }
 
 /// Accepts the one server that holds the key.
