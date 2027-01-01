@@ -472,10 +472,15 @@ Behaviour of the command line (`tlskit-cli`), for scripts that read its argument
   `dtls_timer::SUGGESTED_HANDSHAKE_LIFETIME_MS` (60 s) is a suggested value.
 * The server roles `tls::Server`, `tls13_server` and `tls12_server` are a supported API (D32); what is still not
   hardened is listed in `docs/notes/server-hardening.md`. `tls10_server` and the DTLS servers remain test peers.
+* `tlskit_pki::verifier` (`ROADMAP.md` D43): `TlskitVerifier`, `certpath`'s signature verifier over tlskit's primitives
+  (RSA PKCS#1 v1.5 and PSS, ECDSA P-256, P-384 and P-521, Ed25519, Ed448, ML-DSA); `TlskitDigests` for OCSP; and
+  `scheme_of`. `ChainAuthenticator` uses it. SHA-1, and an ECDSA hash weaker than the signing key's curve, are refused
+  unless `with_allow_legacy(true)`. It was the extra `certpath-tlskit` of the `certpath` repository.
 * `tlskit_pki::chain`: `ChainAuthenticator`, an `Authenticator` that validates the peer's chain to the caller's
   `TrustAnchors` with the first-party `certpath` (path building, validity at the caller's time, key usage and extended
   key usage, name constraints), matches the server's name (refusing a connection without one unless told otherwise),
-  checks the handshake signature and judges a stapled OCSP response, with the alert for each refusal and the reason
+  checks the handshake signature and judges a stapled OCSP response (certificates signed with SHA-1, or with a hash
+  weaker than the signing key's curve, are refused), with the alert for each refusal and the reason
   through `Rejections`. It also judges a client's chain for a server.
 * `tlskit connect` and `dtls connect`: `--ca-file FILE`, and `--roots PATH`, which used to be refused, validate the chain
   and the name to those certificates. `--pin` beside them means both. `--system-roots` stays refused (`ROADMAP.md` D37).

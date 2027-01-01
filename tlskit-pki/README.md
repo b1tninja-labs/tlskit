@@ -6,7 +6,7 @@ the material `tlskit::sigverify` checks a handshake signature with, SHA-256 cert
 **display-only** certificate summary, and (`facts`) a few facts a report shows beside it: the subject and issuer names of a
 certificate as octets, a DER name as text, and the signed certificate timestamp list a certificate embeds, none of them verified.
 
-`chain::ChainAuthenticator` validates a chain to trust anchors (below). Everything else is not validation: `summary` is
+`chain::ChainAuthenticator` validates a chain to trust anchors (below), with `verifier::TlskitVerifier`. Everything else is not validation: `summary` is
 for showing a person what a server sent, never for deciding trust. Encrypted private keys are refused
 (`Error::EncryptedKey`): decrypt them first.
 
@@ -64,6 +64,20 @@ out unless it is allowed for the purpose with no such condition, so the set is s
 chain the platform accepts may be refused. It is a snapshot: later distrust, revocation and roots the platform fetches
 on demand are not in it. Linux means the Debian locations; where none exists, set `SSL_CERT_FILE` or read a bundle with
 `trust::files::load`.
+
+## Run certpath yourself
+
+`verifier::TlskitVerifier` is `certpath`'s signature verifier over tlskit's primitives, and `verifier::TlskitDigests`
+the digests it needs for OCSP. The default is strict: SHA-1, and an ECDSA hash weaker than the signing key's curve
+(SHA-256 under a P-384 certificate authority), are refused unless you ask with `with_allow_legacy(true)`.
+`ChainAuthenticator` uses the strict form and has no switch.
+
+```rust
+use tlskit_pki::verifier::TlskitVerifier;
+
+assert!(!TlskitVerifier::default().allow_legacy);
+let _legacy = TlskitVerifier::new().with_allow_legacy(true);
+```
 
 ## Pin a server
 

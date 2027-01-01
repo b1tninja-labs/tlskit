@@ -40,6 +40,12 @@ const P384_ROOT: &str = data!("p384-root.crt.pem");
 const P384_LEAF: &str = data!("p384-leaf.crt.pem");
 const ED_ROOT: &str = data!("ed-root.crt.pem");
 const ED_LEAF: &str = data!("ed-leaf.crt.pem");
+const SHA1_ROOT: &str = data!("sha1-root.crt.pem");
+const SHA1_LEAF: &str = data!("sha1-leaf.crt.pem");
+const SHA384_ROOT: &str = data!("sha384-root.crt.pem");
+const SHA384_LEAF: &str = data!("sha384-leaf.crt.pem");
+const P521_ROOT: &str = data!("p521-root.crt.pem");
+const P521_LEAF: &str = data!("p521-leaf.crt.pem");
 const LEAF_KEY: &str = data!("leaf.pk8.pem");
 
 const OCSP_GOOD: &[u8] = include_bytes!("data/chain/ocsp-good.der");
@@ -364,11 +370,12 @@ fn an_untrusted_or_incomplete_chain_is_refused() {
 }
 
 #[test]
-fn certificates_signed_with_pss_with_a_weaker_hash_than_the_curve_and_with_ed25519_validate() {
+fn certificates_signed_with_pss_with_ed25519_and_with_a_hash_as_strong_as_the_curve_validate() {
     for (leaf, root) in [
         (PSS_LEAF, PSS_ROOT),
-        (P384_LEAF, P384_ROOT),
         (ED_LEAF, ED_ROOT),
+        (SHA384_LEAF, SHA384_ROOT),
+        (P521_LEAF, P521_ROOT),
     ] {
         let c = chain(&[leaf]);
         accepted(&c, || ChainAuthenticator::new(anchors(root), NOW), NAME);
@@ -383,7 +390,21 @@ fn certificates_signed_with_pss_with_a_weaker_hash_than_the_curve_and_with_ed255
     }
 }
 
-/// The chain is right and the signature is not: an impostor replays the certificates and holds another key.
+/// `TlskitVerifier` is strict: a certificate signed with SHA-1, or with a hash weaker than the signing key's curve
+/// (ECDSA with SHA-256 under a P-384 key), does not validate (`ROADMAP.md` D43).
+#[test]
+fn certificates_signed_with_sha1_or_a_hash_weaker_than_the_curve_are_refused() {
+    for (leaf, root) in [(SHA1_LEAF, SHA1_ROOT), (P384_LEAF, P384_ROOT)] {
+        refused(
+            &chain(&[leaf]),
+            || ChainAuthenticator::new(anchors(root), NOW),
+            NAME,
+            Alert::UnsupportedCertificate,
+            path(Reason::SignatureUnsupported, 0),
+        );
+    }
+}
+
 #[test]
 fn the_handshake_signature_is_checked_under_the_leaf_key() {
     use tlskit::auth::{Authenticator, ProtocolVersion as V, ServerAuth, SignatureScheme};

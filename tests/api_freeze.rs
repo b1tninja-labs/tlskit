@@ -40,6 +40,7 @@ const CLOSED_STRUCTS: &[(&str, &str)] = &[
     ("tls13_server::NameSelector", "unit"),
     ("tlskit-io::engine::EarlyData", "newtype of the octets"),
     ("tlskit-io::random::OsRandom", "unit"),
+    ("tlskit-pki::verifier::TlskitDigests", "unit"),
 ];
 
 /// Public enums a caller may match without a wildcard, and why.

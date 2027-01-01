@@ -17,6 +17,7 @@
 //! | [`key`] | pemkit's neutral private keys into tlskit's key types, with the arithmetic checks pemkit leaves out; encrypted keys refused |
 //! | [`pin`] | [`tlskit::pin`]: an [`tlskit::auth::Authenticator`] that pins the leaf's public key and verifies the handshake signature under it |
 //! | [`spki`] | [`tlskit::spki`] with this crate's errors: an x509kit `SubjectPublicKeyInfo` into [`tlskit::sigverify::PublicKeyMaterial`], SHA-256 fingerprints and pins |
+//! | [`verifier`] | `certpath`'s signature verification and OCSP digests over tlskit's primitives, strict by default: what [`chain`] uses |
 //! | [`summary`] | a certificate summary for display from x509kit's typed accessors, **never a trust decision** |
 //! | [`facts`] | the subject and issuer names of a certificate as octets, a DER name as text, and the SCT list a certificate embeds (RFC 6962 section 3.3), for a report; **nothing verified** |
 //! | `trust` | feature `system-trust` (off by default): the operating system's trust anchors, loaded only when asked for |
@@ -51,6 +52,7 @@ pub mod summary;
 #[cfg(feature = "system-trust")]
 #[cfg_attr(docsrs, doc(cfg(feature = "system-trust")))]
 pub mod trust;
+pub mod verifier;
 
 pub use error::{Error, Result};
 
