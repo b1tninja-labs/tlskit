@@ -22,6 +22,10 @@ const HANG: Duration = Duration::from_secs(30);
 type Client = TcpDriver<tls::Client<Pinned>>;
 
 fn connect(deadlines: Deadlines) -> (Client, Duplex) {
+    connect_with(deadlines, tls::Config::builder())
+}
+
+fn connect_with(deadlines: Deadlines, config: tls::ConfigBuilder) -> (Client, Duplex) {
     let (key, certificate, trust) = common::server_identity();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -33,7 +37,7 @@ fn connect(deadlines: Deadlines) -> (Client, Duplex) {
     let client = TcpDriver::connect(
         "127.0.0.1",
         port,
-        tls::Config::builder(),
+        config,
         trust,
         MonotonicClock::new(),
         HANG,
@@ -87,7 +91,21 @@ fn fill(connection: &Duplex) {
 
 #[test]
 fn the_server_writes_while_its_reader_waits() {
-    let (mut client, connection) = connect(Deadlines::default());
+    writes_while_the_reader_waits(tls::Config::builder());
+}
+
+#[test]
+fn a_tls12_connection_is_written_while_its_reader_waits() {
+    writes_while_the_reader_waits(
+        tls::Config::builder()
+            .with_floor(tls::ProtocolVersion::Tls12)
+            .with_ceiling(tls::ProtocolVersion::Tls12)
+            .with_cipher_suites(vec![0xc02b]),
+    );
+}
+
+fn writes_while_the_reader_waits(config: tls::ConfigBuilder) {
+    let (mut client, connection) = connect_with(Deadlines::default(), config);
     // The client has sent nothing, so the reader is blocked on the socket.
     connection.outgoing.send(data(b"pushed")).unwrap();
     assert_eq!(client.recv(HANG).unwrap(), Some(b"pushed".to_vec()));

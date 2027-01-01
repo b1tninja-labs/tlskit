@@ -30,7 +30,8 @@ use std::time::{Duration, Instant};
 
 use tlskit::signer::EcdsaSigner;
 use tlskit::tls::{self, Event};
-use tlskit::tls13_server::ServerConfig;
+use tlskit::tls12_server::{Credential, ServerConfig as Config12};
+use tlskit::tls13_server::ServerConfig as Config13;
 use tlskit_io::DriveError;
 use tlskit_io::clock::MonotonicClock;
 use tlskit_io::random;
@@ -107,14 +108,18 @@ impl Shared {
     }
 }
 
-/// The engine of one connection.
+/// The engine of one connection, TLS 1.3 and 1.2, as in `tls_server.rs`.
 pub(crate) fn engine(key: &[u8; 32], certificate: Vec<u8>) -> tlskit::Result<Server> {
+    let chain = vec![certificate];
     let tls13 = tls::ServerTls13::new(
-        ServerConfig::default().with_certificate_chain(vec![certificate]),
+        Config13::default().with_certificate_chain(chain.clone()),
         common::signer(key),
     )
     .with_max_handshake_size(16 * 1024);
-    tls::Server::new(Some(tls13), None, random::boxed())
+    let signer = Box::new(common::signer(key));
+    let tls12 =
+        Config12::new(vec![Credential::ecdhe(chain, signer)]).with_max_handshake_size(16 * 1024);
+    tls::Server::new(Some(tls13), Some(tls12), random::boxed())
 }
 
 /// Runs the handshake on the calling thread, then starts the reader and the writer.
@@ -273,6 +278,18 @@ fn write_loop(
     }
 }
 
+/// A reader that panics leaves senders behind, so the writer would not notice by itself.
+struct OnPanic<'a>(&'a Shared, &'a SyncSender<Outgoing>);
+
+impl Drop for OnPanic<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let _ = self.0.stream.shutdown(Shutdown::Both);
+            let _ = self.1.try_send(Outgoing::Close);
+        }
+    }
+}
+
 /// The reader thread: how it ends decides how the writer ends.
 fn reader(
     shared: &Shared,
@@ -280,6 +297,7 @@ fn reader(
     idle: Duration,
     end: Instant,
 ) -> Result<(), DriveError> {
+    let _on_panic = OnPanic(shared, outgoing);
     let result = read_loop(shared, outgoing, idle, end);
     if result.is_ok() {
         // After what is queued already. The writer's deadline bounds each wait.
