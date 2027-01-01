@@ -669,6 +669,9 @@ No API change and the same octets on the wire (`docs/notes/perf.md`, "The record
 
 * The library code of every crate, and the command line's binary, warns on Clippy's `unwrap_used`, `expect_used` and
   `panic` (CI denies warnings). It held none of them, so no code changed. Tests and examples are not covered.
+* `ci.yml` has an `interop` job that runs `tlskit-cli/tests/interop.rs` against the runner's `openssl` over loopback
+  (`ROADMAP.md` D39). The library's `tls::Server` was also run once by hand against `openssl s_client`, TLS 1.3 and
+  1.2, with an ECDSA P-256 key and resumption off (`docs/notes/interop.md`).
 
 ### Documentation
 
