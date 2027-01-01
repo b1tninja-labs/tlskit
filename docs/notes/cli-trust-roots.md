@@ -19,7 +19,7 @@ built on 2026-12-25; **the validating half on 2026-12-29** (`ROADMAP.md` D31: `t
 
 ## What is built
 
-**Loading (`tlskit-trust/src/files.rs` since 2026-12-29; `tlskit-cli/src/roots.rs` re-exports it and words the refusals).** A source is a path. A file is a PEM text whose blocks are all `CERTIFICATE`
+**Loading (`tlskit-pki/src/trust/files.rs` since 2027-01-01, before that in `tlskit-trust`; `tlskit-cli/src/roots.rs` re-exports it and words the refusals).** A source is a path. A file is a PEM text whose blocks are all `CERTIFICATE`
 blocks (RFC 7468 section 5.1), or one DER certificate; a directory is a set of such files, the ones directly in it. Text
 outside the PEM blocks is the explanatory text of RFC 7468 section 5.2 and is ignored (`pemkit`'s `Mode::Lenient`: the
 bundle Mozilla's list is distributed as has a comment before each certificate). Every certificate must be read by

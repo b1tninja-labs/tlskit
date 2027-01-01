@@ -89,7 +89,7 @@ const CLOSED_ENUMS: &[(&str, &str)] = &[
     ("tls12_msg::MaxFragmentLength", "RFC 6066 values"),
     ("tls12_server::SignerKind", "keys of the TLS 1.2 suites"),
     ("tls13::Level", "key schedule levels"),
-    ("tlskit-trust::files::Kind", "file or directory"),
+    ("tlskit-pki::trust::files::Kind", "file or directory"),
 ];
 
 struct Decl {
@@ -117,13 +117,7 @@ fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
 fn declarations() -> Vec<Decl> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut found = Vec::new();
-    for member in [
-        "",
-        "tlskit-io",
-        "tlskit-pki",
-        "tlskit-schannel",
-        "tlskit-trust",
-    ] {
+    for member in ["", "tlskit-io", "tlskit-pki", "tlskit-schannel"] {
         let src = root.join(member).join("src");
         let mut files = Vec::new();
         sources(&src, &mut files);

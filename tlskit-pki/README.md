@@ -35,6 +35,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+## The operating system's trust anchors (feature `system-trust`)
+
+With the feature `system-trust`, off by default, `trust::load` reads the anchors of the system, only when you ask:
+
+* **Windows:** the `Root` store of the current user or the local machine, read only.
+* **macOS:** the system's anchor certificates through the Security framework. Never compiled or run on macOS by its
+  authors.
+* **Linux and the BSDs:** the documented certificate bundle or directory, or `SSL_CERT_FILE` and `SSL_CERT_DIR`.
+
+```rust,no_run
+use tlskit_pki::chain::ChainAuthenticator;
+use tlskit_pki::trust::{Purpose, Store, load};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let system = load(Store::Files, Purpose::ServerAuth)?;
+    println!("{} ({} left out)", system.source, system.excluded.total());
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs() as i64;
+    let _auth = ChainAuthenticator::new(system.anchors, now);
+    Ok(())
+}
+```
+
+It loads and validates nothing. A root the platform trusts only until a date, or only for some names or uses, is left
+out unless it is allowed for the purpose with no such condition, so the set is smaller than the platform's own, and a
+chain the platform accepts may be refused. It is a snapshot: later distrust, revocation and roots the platform fetches
+on demand are not in it. Linux means the Debian locations; where none exists, set `SSL_CERT_FILE` or read a bundle with
+`trust::files::load`.
+
 ## Pin a server
 
 `pin::SpkiPinAuthenticator` (the core's `tlskit::pin`, behind its `pki` feature, re-exported here) is an `Authenticator` that accepts only the server whose leaf public key matches one of the
@@ -70,7 +100,7 @@ a credential validates no chain.
 
 ## Status and limits
 
-* Rust 1.85 or newer (edition 2024); `unsafe` is forbidden in this crate; no third-party dependency of any kind.
+* Rust 1.85 or newer (edition 2024); `unsafe` is forbidden in this crate unless `system-trust` is on (then only in its two platform modules); no third-party dependency of any kind.
 * Published on crates.io as `tlskit-pki`, with the same version number as `tlskit` (`ROADMAP.md` D1 and `CHANGELOG.md` in the repository).
 * There is no third-party peer in the test suite. Interoperability was checked by hand, once, against OpenSSL, Python `ssl`, Schannel and curl (`docs/notes/interop.md` in the repository): agreement, not a conformance certificate. The conformance matrices are in `docs/compliance`. No third-party audit has been done.
 * Report a vulnerability privately, see `SECURITY.md` in the repository.

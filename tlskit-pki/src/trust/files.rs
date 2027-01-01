@@ -12,7 +12,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use tlskit_pki::{pem, summary};
+use crate::{pem, summary};
 
 /// Most octets read of one file (the bound `pemkit` puts on a PEM text).
 pub const MAX_FILE: u64 = 1 << 24;

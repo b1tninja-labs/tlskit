@@ -16,7 +16,7 @@ No protocol fact was needed; no `primarysource` document was read for this chang
 
 The root package `tlskit` stays where it is (`src/`, `tests/`, `docs/`, `ROADMAP.md` unchanged), so every path in the
 roadmap, the notes and the tests is still valid. The root `Cargo.toml` gains `[workspace]` with
-`members = ["tlskit-io", "tlskit-cli", "tlskit-pki", "tlskit-trust", "tlskit-schannel"]`, `resolver = "2"`, `[workspace.package]` (edition 2024,
+`members = ["tlskit-io", "tlskit-cli", "tlskit-pki", "tlskit-schannel"]`, `resolver = "2"`, `[workspace.package]` (edition 2024,
 rust-version 1.85, license, `publish = false`) and `[workspace.lints]` (the `unsafe_code = "forbid"`, `missing_docs` and
 clippy pedantic table). `tlskit-cli` and `tlskit-pki` began as placeholder crates (a `main.rs` that exits 2, a `lib.rs` with a
 doc line) so the agents that build them add code without touching the workspace file.
@@ -25,12 +25,11 @@ doc line) so the agents that build them add code without touching the workspace 
 |---|---|---|
 | `tlskit` (root) | the sans-I/O core | `[lints] workspace = true`, `unsafe` forbidden |
 | `tlskit-io` | entropy, clock, TCP and UDP drivers (`docs/notes/tlskit-io.md`) | its own copy of the table with `unsafe_code = "deny"`; `os.rs` carries `#![allow(unsafe_code)]` |
-| `tlskit-pki` | the adapter over pemkit and x509kit (`docs/notes/tlskit-pki.md`) | inherits |
-| `tlskit-trust` | the system's trust anchors (`docs/notes/platform.md`; D37) | its own copy of the table with `unsafe_code = "deny"`; `windows.rs` and `macos.rs` carry `#![allow(unsafe_code)]` |
+| `tlskit-pki` | the adapter over pemkit and x509kit (`docs/notes/tlskit-pki.md`); the system's trust anchors behind the feature `system-trust` (`docs/notes/platform.md`; D42) | its own copy of the table with `unsafe_code = "deny"`, `forbid` in `src/lib.rs` without the feature; `trust/windows.rs` and `trust/macos.rs` carry `#![allow(unsafe_code)]` |
 | `tlskit-schannel` | a TLS client run by Windows Schannel (`docs/notes/platform.md`; D37) | its own copy of the table with `unsafe_code = "deny"`; `windows.rs` carries `#![allow(unsafe_code)]` |
 | `tlskit-cli` | the `tlskit` binary (`docs/notes/cli.md`) | inherits |
 
-A package cannot both inherit the workspace lints and override one of them, so `tlskit-io`, `tlskit-trust` and `tlskit-schannel` list the
+A package cannot both inherit the workspace lints and override one of them, so `tlskit-io`, `tlskit-pki` and `tlskit-schannel` list the
 tables themselves; `tests/smoke.rs::lints_are_shared_and_unsafe_stays_in_one_file` keeps the copies in step with the
 shared table and fails if any `.rs` file outside `UNSAFE_MODULES` contains `unsafe {`, `unsafe fn`, `unsafe impl`,
 `unsafe extern` or `allow(unsafe_code)`. `platform_modules_argue_every_block_and_only_read` requires a `SAFETY:` comment

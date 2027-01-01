@@ -50,13 +50,17 @@ jobs:
           version="$(grep -m1 '^version *=' Cargo.toml | cut -d'"' -f2)"
           test -n "${version}"
           test "refs/tags/v${version}" = "${GITHUB_REF}"
-          for member in tlskit-io tlskit-pki tlskit-trust tlskit-schannel tlskit-cli; do
+          for member in tlskit-io tlskit-pki tlskit-schannel tlskit-cli; do
             test "$(grep -m1 '^version *=' "${member}/Cargo.toml" | cut -d'"' -f2)" = "${version}"
           done
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo clippy -p tlskit --all-targets -- -D warnings
       - run: cargo clippy -p tlskit --all-targets --features pki -- -D warnings
+      - run: cargo clippy -p tlskit-pki --all-targets -- -D warnings
+      - run: cargo clippy -p tlskit-pki --all-targets --features system-trust -- -D warnings
+      - run: cargo test -p tlskit-pki
+      - run: cargo test -p tlskit-pki --features system-trust
       - run: cargo test --workspace
       - run: cargo test -p tlskit
       - run: cargo test -p tlskit --features pki
@@ -66,7 +70,6 @@ jobs:
       - run: cargo package --list -p tlskit
       - run: cargo package --list -p tlskit-io
       - run: cargo package --list -p tlskit-pki
-      - run: cargo package --list -p tlskit-trust
       - run: cargo package --list -p tlskit-schannel
       - run: cargo package --list -p tlskit-cli
       # The default build of the packaged core never compiles the `pki` feature, so build the package with it: this
@@ -111,9 +114,6 @@ jobs:
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
       - run: cargo publish -p tlskit-pki
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
-      - run: cargo publish -p tlskit-trust
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
       - run: cargo publish -p tlskit-schannel

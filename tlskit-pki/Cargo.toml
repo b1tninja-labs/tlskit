@@ -3,13 +3,23 @@ name = "tlskit-pki"
 version = "0.3.0"
 edition.workspace = true
 rust-version.workspace = true
-description = "The tlskit adapter over pemkit and x509kit: private keys, certificate keys, SHA-256 pins and a display-only certificate summary, and a chain-validating Authenticator over certpath."
+description = "The tlskit adapter over pemkit and x509kit: private keys, certificate keys, SHA-256 pins and a display-only certificate summary, a chain-validating Authenticator over certpath, and (optionally) the operating system's trust anchors."
 license.workspace = true
 repository.workspace = true
 readme = "README.md"
 keywords = ["tls", "x509", "pem", "certificate", "pinning"]
 categories = ["cryptography", "parser-implementations"]
 include = ["/src/**/*", "/README.md", "/LICENSE"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+# Off by default. `system-trust` adds the module `trust`: the operating system's trust anchors (ROADMAP.md D42), with the
+# only `unsafe` of this crate, in `trust/windows.rs` and `trust/macos.rs`.
+[features]
+default = []
+system-trust = []
 
 # First-party sibling path dependencies only, no crates.io dependency of any kind: `tlskit` is the core of this
 # workspace; `pemkit` (PEM and private-key containers, and the DER error types it re-exports) and `x509kit` (X.509
@@ -22,5 +32,12 @@ pemkit = { version = "0.1.1", path = "../../pemkit" }
 x509kit = { version = "0.1.1", path = "../../x509kit" }
 certpath = { version = "0.1.0", path = "../../certpath" }
 
-[lints]
-workspace = true
+# The same tables as `[workspace.lints]`, except `unsafe_code`: `deny` here so that the platform modules of `trust` can
+# carry `#![allow(unsafe_code)]`. src/lib.rs forbids it when `system-trust` is off. tests/smoke.rs keeps both in step.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }

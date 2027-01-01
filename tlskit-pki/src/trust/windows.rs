@@ -11,8 +11,8 @@ use core::ffi::{CStr, c_char, c_void};
 use std::collections::BTreeSet;
 use std::ptr;
 
-use crate::select::{self, Candidate, Condition, Usage};
-use crate::{Error, Purpose, SystemAnchors};
+use crate::trust::select::{self, Candidate, Condition, Usage};
+use crate::trust::{Error, Purpose, SystemAnchors};
 
 /// `CERT_CONTEXT`.
 #[repr(C)]

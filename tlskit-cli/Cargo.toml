@@ -15,8 +15,7 @@ include = ["/src/**/*", "/README.md", "/LICENSE"]
 [dependencies]
 tlskit = { version = "0.3.0", path = ".." }
 tlskit-io = { version = "0.3.0", path = "../tlskit-io" }
-tlskit-pki = { version = "0.3.0", path = "../tlskit-pki" }
-tlskit-trust = { version = "0.3.0", path = "../tlskit-trust" }
+tlskit-pki = { version = "0.3.0", path = "../tlskit-pki", features = ["system-trust"] }
 
 [lints]
 workspace = true
