@@ -1,5 +1,5 @@
-//! A TLS echo server that does what `docs/usage.md` section 11 asks of a server on an untrusted network: a cap on open
-//! connections, a lowered handshake size limit, a deadline for the handshake, for silence, for the whole connection and
+//! A TLS echo server that does what `docs/usage.md` section 11 asks of a server on an untrusted network: caps on open
+//! connections, in total and per source address, limits on the rate of handshakes, a lowered handshake size limit, a deadline for the handshake, for silence, for the whole connection and
 //! for each write, output never queued behind a slow reader, and a connection dropped at its first failure.
 //!
 //!     cargo run -p tlskit-io --example tls_server
@@ -11,10 +11,10 @@
 // Visible to the test that includes this file.
 pub(crate) mod common;
 
+use std::collections::HashMap;
 use std::io::Write;
-use std::net::{TcpListener, TcpStream};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::net::{IpAddr, Ipv6Addr, TcpListener, TcpStream};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -32,6 +32,15 @@ use tlskit_io::tcp::TcpDriver;
 pub(crate) struct Limits {
     /// Open connections, established or not. One more is closed before anything is built for it.
     pub(crate) connections: usize,
+    /// Open connections from one source: an IPv4 address, or an IPv6 /64.
+    pub(crate) connections_per_source: usize,
+    /// Handshakes begun in one `rate_window`, from everyone together. One more is closed before anything is built for
+    /// it.
+    pub(crate) handshakes: usize,
+    /// Handshakes begun in one `rate_window` from one source.
+    pub(crate) handshakes_per_source: usize,
+    /// The window of the two handshake limits. It is fixed, not sliding: two windows' worth can arrive around its end.
+    pub(crate) rate_window: Duration,
     /// The handshake data buffered from a client, in both versions (`max_handshake_size`).
     pub(crate) handshake_size: usize,
     /// From accept to `HandshakeComplete`, however the client spaces its octets.
@@ -40,7 +49,8 @@ pub(crate) struct Limits {
     pub(crate) idle: Duration,
     /// The whole connection, so that a client cannot hold its slot, or keep the server working, for ever.
     pub(crate) lifetime: Duration,
-    /// To hand one reply to the socket. A client that does not read is dropped.
+    /// To hand 64 KiB to the socket, which is more than one reply here. A client that does not read is dropped. It is
+    /// not the only write deadline: see [`Echo::accept_one`] and `serve`.
     pub(crate) write: Duration,
 }
 
@@ -48,6 +58,10 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             connections: 256,
+            connections_per_source: 16,
+            handshakes: 100,
+            handshakes_per_source: 10,
+            rate_window: Duration::from_secs(1),
             handshake_size: 16 * 1024,
             handshake: Duration::from_secs(10),
             idle: Duration::from_secs(60),
@@ -57,20 +71,51 @@ impl Default for Limits {
     }
 }
 
-/// The server: its identity, its limits and the count of open connections.
+/// The server: its identity, its limits and who holds its connections.
 pub(crate) struct Echo {
     key: [u8; 32],
     certificate: Vec<u8>,
     limits: Limits,
-    open: Arc<AtomicUsize>,
+    admission: Arc<Mutex<Admission>>,
+}
+
+/// The count of open connections and of the handshakes of the current window, each by source. Neither map grows past
+/// its limit: only an admitted connection is entered.
+struct Admission {
+    open: HashMap<IpAddr, usize>,
+    window_began: Instant,
+    begun: HashMap<IpAddr, usize>,
+}
+
+/// What the per-source limits count. One host commonly has a whole IPv6 /64, so that is one source. An IPv4 client of
+/// a dual-stack listener arrives as `::ffff:a.b.c.d` and counts as its IPv4 address.
+fn source(peer: IpAddr) -> IpAddr {
+    match peer.to_canonical() {
+        IpAddr::V6(v6) => IpAddr::V6(Ipv6Addr::from(u128::from(v6) & (u128::MAX << 64))),
+        v4 @ IpAddr::V4(_) => v4,
+    }
+}
+
+fn lock(admission: &Mutex<Admission>) -> MutexGuard<'_, Admission> {
+    // Nothing that holds the lock can leave the counts half changed.
+    admission.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// One of the [`Limits::connections`], given back however the connection ends, a panic included.
-struct Slot(Arc<AtomicUsize>);
+pub(crate) struct Slot {
+    admission: Arc<Mutex<Admission>>,
+    source: IpAddr,
+}
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        let mut admission = lock(&self.admission);
+        if let Some(count) = admission.open.get_mut(&self.source) {
+            *count -= 1;
+            if *count == 0 {
+                admission.open.remove(&self.source);
+            }
+        }
     }
 }
 
@@ -81,28 +126,60 @@ impl Echo {
             key,
             certificate,
             limits,
-            open: Arc::default(),
+            admission: Arc::new(Mutex::new(Admission {
+                open: HashMap::new(),
+                window_began: Instant::now(),
+                begun: HashMap::new(),
+            })),
         }
     }
 
     /// Connections open now.
+    #[allow(dead_code)] // The test reads it.
     pub(crate) fn open(&self) -> usize {
-        self.open.load(Ordering::SeqCst)
+        lock(&self.admission).open.values().sum()
     }
 
-    /// Accepts one connection and serves it on a thread of its own. `None` when the server is full: the connection
-    /// was closed unserved. A server calls this in a loop; one thread does the accepting, so the count cannot be
-    /// passed.
+    /// A slot for a connection from `peer`, or `None` when a limit of the server or of its source is reached. A
+    /// refused connection counts against nothing, so one source cannot use up the total rate with refusals.
+    pub(crate) fn admit(&self, peer: IpAddr, now: Instant) -> Option<Slot> {
+        let source = source(peer);
+        let limits = &self.limits;
+        let mut admission = lock(&self.admission);
+        if now.saturating_duration_since(admission.window_began) >= limits.rate_window {
+            admission.window_began = now;
+            admission.begun.clear();
+        }
+        let of_source = |map: &HashMap<IpAddr, usize>| map.get(&source).copied().unwrap_or(0);
+        if admission.open.values().sum::<usize>() >= limits.connections
+            || of_source(&admission.open) >= limits.connections_per_source
+            || admission.begun.values().sum::<usize>() >= limits.handshakes
+            || of_source(&admission.begun) >= limits.handshakes_per_source
+        {
+            return None;
+        }
+        *admission.open.entry(source).or_default() += 1;
+        *admission.begun.entry(source).or_default() += 1;
+        Some(Slot {
+            admission: Arc::clone(&self.admission),
+            source,
+        })
+    }
+
+    /// Accepts one connection and serves it on a thread of its own. `None` when a limit is reached: the connection
+    /// was closed unserved.
+    ///
+    /// A server calls this in a loop and does not leave the loop on an error (no `?`): an accept can fail because one
+    /// client went away or because the process is out of descriptors, and a thread can fail to start. Log it, pause
+    /// for a moment so that a lasting failure does not spin, and go on.
     pub(crate) fn accept_one(
         self: &Arc<Self>,
         listener: &TcpListener,
     ) -> std::io::Result<Option<JoinHandle<Result<(), DriveError>>>> {
-        let (stream, _) = listener.accept()?;
-        if self.open() >= self.limits.connections {
+        let (stream, peer) = listener.accept()?;
+        let Some(slot) = self.admit(peer.ip(), Instant::now()) else {
             return Ok(None);
-        }
-        self.open.fetch_add(1, Ordering::SeqCst);
-        let slot = Slot(Arc::clone(&self.open));
+        };
         let echo = Arc::clone(self);
         std::thread::Builder::new()
             .spawn(move || {
@@ -142,17 +219,19 @@ impl Echo {
                 break;
             }
             // The driver takes every event of the engine after every input, and reports an end of the stream without
-            // `close_notify` as `DriveError::Truncated`.
+            // `close_notify` as `DriveError::Truncated`. What it writes inside this call (a `KeyUpdate`, an alert) has
+            // what is left of `left`, not `Limits::write`.
             match driver.recv(left) {
                 Ok(Some(data)) if data.is_empty() => {}
                 Ok(Some(data)) => {
-                    // One deadline for the whole reply, and nothing more is read until it has gone: a client that
-                    // does not read cannot make the server queue.
+                    // `write_all` has a new deadline for each 64 KiB; a reply here is one record, so it has one.
+                    // Nothing more is read until it has gone: a client that does not read cannot make the server queue.
                     driver.write_all(&data)?;
                     quiet_until = Instant::now() + self.limits.idle;
                 }
                 // The client's `close_notify`. A TLS 1.2 connection is then over and has answered it, and `close`
                 // says so with an error; a TLS 1.3 connection still has its own to send.
+                // `close` gives each write of the socket 30 s, even past the lifetime.
                 Ok(None) => {
                     let _ = driver.close();
                     return Ok(());
