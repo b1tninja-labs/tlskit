@@ -449,7 +449,9 @@ Behaviour of the command line (`tlskit-cli`), for scripts that read its argument
 * `tls13_server::Server`, `tls12_server::Server` and `tls::Server` give back the capacity of their receive buffers
   once read; before, one large flight stayed allocated for the life of the connection.
 * `docs/usage.md` section 11, what a caller must do to expose a TLS server to an untrusted network, and
-  `tlskit-io/examples/tls_server.rs`, a server that does it, run by `tlskit-io/tests/server_example.rs`.
+  `tlskit-io/examples/tls_server.rs`, a server that does it, run by `tlskit-io/tests/server_example.rs`, and
+  `tlskit-io/examples/tls_duplex.rs`, one connection read and written by two threads, run by
+  `tlskit-io/tests/duplex_example.rs`.
 * `tls::Server` has `alpn_protocol`, `named_group`, `resumed`, `extended_main_secret`, the exporter and
   `tls_exporter_channel_binding`, `key_update`, `peer_certificates`, `client_authenticated`, `client_signature_scheme`,
   `resumed_client_certificate_sha256`, `request_client_authentication`, `post_handshake_auth_outcome`, and resumption

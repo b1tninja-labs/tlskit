@@ -706,8 +706,9 @@ this can be held open and filled up by anyone**. Doing it does not make the serv
 no external audit, side channels are not assessed, and `docs/notes/server-hardening.md` lists what was reviewed and
 what was left.
 
-`tlskit-io/examples/tls_server.rs` is a blocking echo server over `std` sockets that does each item below, and
-`tlskit-io/tests/server_example.rs` runs it against clients that break them.
+`tlskit-io/examples/tls_server.rs` is a blocking echo server over `std` sockets that does what the table below asks,
+the handshake rate limits of "Work a client can ask for" included (it accepts one connection in `main`, so it has no
+accept loop of its own), and `tlskit-io/tests/server_example.rs` runs it against clients that break the limits.
 
 **Key and features.** Use an ECDSA (or EdDSA) server key: RSA private operations here have no blinding. Leave
 resumption off (the default; its behaviour under attack has had no review) and ask for no client certificate unless you
@@ -718,7 +719,8 @@ need one.
 | Handshake deadline | Give the time from accept to `HandshakeComplete` one absolute limit. A timeout on each read is not one: a client that sends an octet now and then never trips it. |
 | Idle deadline | Limit the time without application data. Only data that is not empty counts: a TLS 1.2 server reports an empty record as an `Event::ApplicationData` of no octets, and ignored alerts reach the engine without any event. |
 | Connection lifetime | Limit the whole connection too if the protocol allows it. A client can keep a connection busy within every other limit. |
-| Connection cap | Bound the open connections, handshakes included, and refuse the next one before you build its `Server`. A cap per source address keeps one host from taking every slot. |
+| Connection cap | Bound the open connections, handshakes included, and refuse the next one before you build its `Server`. Cap them per source address too, or one host takes every slot. Count an IPv6 /64 as one source, and an IPv4-mapped address as its IPv4 address. |
+| Accept loop | Do not leave the loop on an error (no `?`): an accept fails when one client goes away or the descriptors run out, and a thread can fail to start. Log it, pause, and go on. |
 | Handshake size | Lower `max_handshake_size` for both versions (below). |
 | Draining | After **every** `handle_input`, call `poll_event` until it returns `None`, and send all of `take_output()`. Events and output that you leave are kept in memory. |
 | Unread output | The engine bounds neither what it has queued for you nor `send_application_data`. Do not queue more, or read more that would make you queue more, while the socket has not taken what is pending, and give that write a deadline. |
@@ -726,11 +728,43 @@ need one.
 | End of stream | `tls::Server` and the server engines have no `transport_closed()` and raise no `TruncatedClose`. A read of zero octets, or a reset, **without `Event::PeerClosed` before it is a truncation**: do not treat what you received as complete. |
 
 `tlskit_io::tcp::TcpDriver` drains the engine, sends its alerts and reports the truncation
-(`DriveError::Truncated`). Give `handshake` and `recv` the time that is left, and write with `std::io::Write`
-(`set_io_timeout`, then `write_all`), which has one deadline for each write; `TcpDriver::send` and `close` give each
-write of the socket 30 s, with no total. After the client's `close_notify`, call `close` and ignore its
-result: TLS 1.3 still has its own `close_notify` to send, while a TLS 1.2 connection has answered already and returns
-an error. The connection count, the lifetime and the rule for empty data stay yours.
+(`DriveError::Truncated`). Give `handshake` and `recv` the time that is left. Its write deadlines are not all the same,
+and none of them is a total for the connection:
+
+* With `std::io::Write` (`set_io_timeout`, then `write_all`), `write` takes at most 64 KiB and every call of it has a
+  new deadline. Up to 64 KiB `write_all` therefore has one deadline; beyond that it has one for each 64 KiB.
+* What `handshake` and `recv` write on the way (a flight, a `KeyUpdate`, an alert) has what is left of that call's
+  time, not the io timeout.
+* `TcpDriver::send` and `close` give each write of the socket 30 s, with no total. A `close` at the end of the
+  connection's lifetime can outlast it.
+
+After the client's `close_notify`, call `close` and ignore its result: TLS 1.3 still has its own `close_notify` to
+send, while a TLS 1.2 connection has answered already and returns an error. The connection count, the lifetime and the
+rule for empty data stay yours.
+
+### One connection read and written by two threads
+
+A relay (TURN over TLS) sends when its other side has data, not only in answer. `TcpDriver::recv` takes `&mut self` and
+the driver cannot be split, so drive the engine yourself. `tlskit-io/examples/tls_duplex.rs` does, with a reader and a
+writer thread, and `tlskit-io/tests/duplex_example.rs` runs it:
+
+* Put the engine behind a mutex and **never hold it across a socket call**: a writer blocked on a slow client would
+  stop the reader too.
+* **Let one thread write** once the handshake is done (or hold a second, write lock across `take_output` and the
+  write). Two threads that each take output and then write can send records out of order, which ends the connection
+  at the client.
+* **Wake the writer after every input**, errors included: input can make the engine queue a `KeyUpdate` or an alert
+  while you have nothing of your own to send.
+* **Bound the queue** to the writer, and the size of what goes into it. A producer then waits, or drops with
+  `try_send`; the engine holds one message at most.
+* **A failure in either thread shuts the socket down.** On Windows the shutdown does not wake a read that is already
+  waiting, so the example's reader waits in short turns and looks for a writer that has stopped.
+* Run the handshake on the engine, not through `TcpDriver` and `into_engine`: application data that came with the
+  client's last flight may already be in the driver's queue, and would be lost.
+
+The admission limits are those above and are not repeated in that example. Its write deadline is per queued message, and
+what is queued when reading stops (the idle deadline, the lifetime) is still written, so a connection can outlast its
+lifetime by one write deadline for each message in the queue.
 
 ### Memory before authentication
 
@@ -771,11 +805,13 @@ so read from the socket in pieces of bounded size.
 * **The handshake is the cheap way to spend your CPU.** A ClientHello costs its sender little and makes the server
   sign. `docs/notes/perf.md` measured a whole handshake, client and server together, at about 0.9 ms of one core with an
   ECDSA P-256 key and 4.9 ms with an RSA-2048 key (one machine, under load). There is no rate limit in the engines: count
-  handshakes per address and in total, and refuse before you build the `Server`.
+  handshakes per source address and in total, and refuse before you build the `Server`. The example does, in fixed
+  windows of one second; its numbers are examples. A total limit can be used up by enough sources together.
 * **Records that buy nothing are not capped:** empty application data, ignored warning alerts, `user_canceled`,
-  `change_cipher_spec` during a TLS 1.3 handshake and `KeyUpdate`. Each costs in proportion to its size, and what they
-  make the server send does not grow with their number. The idle deadline, the lifetime and a limit on octets read are
-  what end them.
+  `change_cipher_spec` during a TLS 1.3 handshake and `KeyUpdate`. Each costs in proportion to its size. Of these only a
+  `KeyUpdate` that asks for one back makes the server send anything, and there is no amplification: at most one
+  `KeyUpdate` for each one received (one for several that arrive before the next `take_output`). The idle deadline, the
+  lifetime and a limit on octets read are what end them; the example has no limit on octets.
 * A TLS 1.3 client that offers `early_data`, which `tls::Server` never accepts, makes the server try to decrypt up to
   `ServerConfig::max_skipped_early_data` octets of records (16 KiB by default) before it gives up; lower it if no client
   of yours offers early data.

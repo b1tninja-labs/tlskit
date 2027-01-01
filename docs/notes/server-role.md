@@ -28,6 +28,12 @@ the buffers grow by doubling and the message is copied out of the records. Until
 also kept the capacity of their input buffer after reading it (362 kB for a 60,000-octet hello in one-octet records, in
 `tls::retained_capacity_tests`); they now give it back. The TLS 1.0, 1.1 and DTLS servers and the clients are unchanged.
 
+After review (2027-01-01): the example gained a cap per source address (IPv6 by /64) and handshake rate limits, and
+sharing one connection between a reader and a writer thread, which the proposal below listed as not reviewed, is
+documented in `usage.md` section 11 with a tested example (`tlskit-io/examples/tls_duplex.rs`). That is the pattern and
+this repository's example only: `stunkit`'s own threading has still not been reviewed against it. No public API was
+added.
+
 Found on the way: on TLS 1.2 `Server::close` after the peer's `close_notify` is an error, on TLS 1.3 it is not.
 
 Open: G1 and phase 0 (release), G3 (RSA blinding), G8 to G14, and decisions 1 to 4, 7 and 8. `SECURITY.md` is
@@ -155,5 +161,6 @@ restriction.
 ## Not verified
 
 The full test gates were not run. `tests/interop.rs` was not run. No timing was measured today and no load test was
-done. `stunkit`'s threading around one `Server` (a reader and a writer sharing it) was not reviewed. G6 and G10 are
+done. `stunkit`'s threading around one `Server` (a reader and a writer sharing it) was not reviewed (see the status
+section for what has been written since). G6 and G10 are
 taken from the earlier notes.
