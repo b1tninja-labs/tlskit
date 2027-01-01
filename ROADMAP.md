@@ -997,7 +997,8 @@ a decision here is not a claim that it is.
   widens invariant 6 to their foreign-call modules; path validation for system roots stays in `certpath`.
 - **D38, server RSA keys** have a 2048-bit floor (RFC 9325 section 4.5).
 - **D39, testing against another implementation** (amends invariant 10): an environment-gated test may run the system's
-  `openssl`. No third-party peer runs by default.
+  `openssl`. No third-party peer runs by default. CI's `interop` job runs that test against the runner's `openssl`
+  (`docs/notes/server-role.md` G4, phase 1 approved by the owner).
 - **D40, CI and tooling.** Windows and macOS tests on a schedule; `unwrap_used`, `expect_used` and `panic` warn; an
   opt-in key log hook, off by default; the `tlskit-cli` library target is not a supported API; Miri is approved, report-only.
 - **D41, after 0.3.0:** ECH (HPKE in `cryptokit` first), then a QUIC mode.

@@ -642,11 +642,43 @@ jobs:
             cargo test --workspace
             cargo test -p tlskit
           fi
+  # ROADMAP.md D39: the one test with another implementation (tlskit-cli/tests/interop.rs), against the runner's
+  # `openssl` over loopback, `tlskit connect` and `tlskit listen`, TLS 1.2 and 1.3. It returns at once without
+  # TLSKIT_INTEROP, so the variable is what makes this job check anything.
+  interop:
+    needs: changes
+    if: needs.changes.outputs.src == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: tlskit
+      - uses: actions/checkout@v4
+        with:
+          repository: b1tninja-labs/berkit
+          path: berkit
+      - uses: actions/checkout@v4
+        with:
+          repository: b1tninja-labs/pemkit
+          path: pemkit
+      - uses: actions/checkout@v4
+        with:
+          repository: b1tninja-labs/x509kit
+          path: x509kit
+      - uses: actions/checkout@v4
+        with:
+          repository: b1tninja-labs/certpath
+          path: certpath
+      - run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
+      - run: openssl version -a
+      - env:
+          TLSKIT_INTEROP: "1"
+        run: cargo test -p tlskit-cli --test interop -- --nocapture
   # The one required status check. A job skipped by the selection counts as passing here; a failed or cancelled
   # job, or a failed `changes` job (whose dependents are then skipped), does not.
   ci-ok:
     if: always()
-    needs: [changes, check, release_vectors, vectors, no_std, msrv]
+    needs: [changes, check, release_vectors, vectors, no_std, msrv, interop]
     runs-on: ubuntu-latest
     # No checkout here, so no tlskit directory: the repository-wide working-directory default does not apply.
     defaults:
@@ -659,10 +691,11 @@ jobs:
       VECTORS: ${{ needs.vectors.result }}
       NO_STD: ${{ needs.no_std.result }}
       MSRV: ${{ needs.msrv.result }}
+      INTEROP: ${{ needs.interop.result }}
     steps:
       - run: |
-          echo "changes=$CHANGES check=$CHECK release_vectors=$RELEASE_VECTORS no_std=$NO_STD msrv=$MSRV"
+          echo "changes=$CHANGES check=$CHECK release_vectors=$RELEASE_VECTORS no_std=$NO_STD msrv=$MSRV interop=$INTEROP"
           [ "$CHANGES" = success ] || { echo "the change detection did not succeed"; exit 1; }
-          for r in "$CHECK" "$RELEASE_VECTORS" "$VECTORS" "$NO_STD" "$MSRV"; do
+          for r in "$CHECK" "$RELEASE_VECTORS" "$VECTORS" "$NO_STD" "$MSRV" "$INTEROP"; do
             case "$r" in success | skipped) ;; *) echo "a needed job ended as '$r'"; exit 1 ;; esac
           done
