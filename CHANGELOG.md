@@ -475,15 +475,16 @@ Behaviour of the command line (`tlskit-cli`), for scripts that read its argument
 * `tlskit_pki::verifier` (`ROADMAP.md` D43): `TlskitVerifier`, `certpath`'s signature verifier over tlskit's primitives
   (RSA PKCS#1 v1.5 and PSS, ECDSA P-256, P-384 and P-521, Ed25519, Ed448, ML-DSA); `TlskitDigests` for OCSP; and
   `scheme_of`. `ChainAuthenticator` uses it. SHA-1, and an ECDSA hash weaker than the signing key's curve, are refused
-  unless `with_allow_legacy(true)`. It was the extra `certpath-tlskit` of the `certpath` repository.
+  unless the caller asks (`with_allow_legacy`, or `with_allow_weak_ecdsa_hash` for the weak hash alone). It was the extra `certpath-tlskit` of the `certpath` repository.
 * `tlskit_pki::chain`: `ChainAuthenticator`, an `Authenticator` that validates the peer's chain to the caller's
   `TrustAnchors` with the first-party `certpath` (path building, validity at the caller's time, key usage and extended
   key usage, name constraints), matches the server's name (refusing a connection without one unless told otherwise),
   checks the handshake signature and judges a stapled OCSP response (certificates signed with SHA-1, or with a hash
-  weaker than the signing key's curve, are refused), with the alert for each refusal and the reason
+  weaker than the signing key's curve, are refused unless `with_verifier` says otherwise), with the alert for each refusal and the reason
   through `Rejections`. It also judges a client's chain for a server.
 * `tlskit connect` and `dtls connect`: `--ca-file FILE`, and `--roots PATH`, which used to be refused, validate the chain
-  and the name to those certificates. `--pin` beside them means both. `--system-roots` stays refused (`ROADMAP.md` D37).
+  and the name to those certificates. `--pin` beside them means both. `--allow-weak-ecdsa-hash` admits a certificate
+  signed with SHA-256 under a P-384 or P-521 authority. `--system-roots` stays refused (`ROADMAP.md` D37).
 * **`tlskit-pki` now depends on `certpath`** (a sibling checkout for a build from source). It cannot be published until
   a `certpath` it builds against is confirmed to be on crates.io (`docs/publishing.md`).
 

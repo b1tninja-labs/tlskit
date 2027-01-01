@@ -9,8 +9,9 @@
 //!    validated as RFC 5280 section 6.1 says at **the time the caller gave**: signatures, validity periods, issuer
 //!    names, basic constraints and path length, key usage, name constraints, critical extensions. The constraints of an
 //!    anchor certificate (name constraints, path length) are enforced (RFC 5937). The signatures that count are those of
-//!    [`crate::verifier::TlskitVerifier`] in its strict form: **no SHA-1, and no ECDSA hash weaker than the signing
-//!    key's curve** (SHA-256 under a P-384 certificate authority is `unsupported_certificate`).
+//!    [`crate::verifier::TlskitVerifier`], in its strict form unless the caller gives another with
+//!    [`ChainAuthenticator::with_verifier`]: **by default no SHA-1, and no ECDSA hash weaker than the signing key's
+//!    curve** (SHA-256 under a P-384 certificate authority is `unsupported_certificate`).
 //! 2. The leaf is fit for server authentication: its `extKeyUsage`, when present, lists `id-kp-serverAuth`
 //!    (`anyExtendedKeyUsage` alone is not enough, RFC 5280 section 4.2.1.12), and its `keyUsage`, when present, has
 //!    `digitalSignature` (RFC 9846 section 4.5.1.2).
@@ -339,6 +340,7 @@ pub struct ChainAuthenticator {
     name: Option<String>,
     accept_unnamed: bool,
     wildcards: bool,
+    verifier: TlskitVerifier,
     /// The stapled responses of the handshake in progress, each with the certificate it came with.
     staples: Vec<(Vec<u8>, Vec<u8>)>,
     too_many_staples: bool,
@@ -355,6 +357,7 @@ impl ChainAuthenticator {
             name: None,
             accept_unnamed: false,
             wildcards: true,
+            verifier: TlskitVerifier::new(),
             staples: Vec::new(),
             too_many_staples: false,
             rejections: Rejections::default(),
@@ -380,6 +383,15 @@ impl ChainAuthenticator {
     #[must_use]
     pub const fn without_wildcards(mut self) -> Self {
         self.wildcards = false;
+        self
+    }
+
+    /// The policy for the signatures on certificates and on stapled OCSP responses, instead of the strict default: a
+    /// private authority that signs with SHA-256 under a P-384 key needs
+    /// [`TlskitVerifier::allow_weak_ecdsa_hash`]. The handshake signature is not governed by it.
+    #[must_use]
+    pub const fn with_verifier(mut self, verifier: TlskitVerifier) -> Self {
+        self.verifier = verifier;
         self
     }
 
@@ -457,7 +469,7 @@ impl ChainAuthenticator {
                 &c.path(),
                 &anchors[c.anchor],
                 &inputs,
-                &TlskitVerifier::new(),
+                &self.verifier,
                 &AssumeNotRevoked,
             );
             (result.map(|_| ()), ())
@@ -505,7 +517,7 @@ impl ChainAuthenticator {
             };
             let expected = Expected::new(certificate, issuer, self.time);
             let verified =
-                ocsp::check_response(response, &expected, &TlskitVerifier::new(), &TlskitDigests)
+                ocsp::check_response(response, &expected, &self.verifier, &TlskitDigests)
                     .map_err(|e| refused(Some(e), None))?;
             if verified.record.status != OcspStatus::Good {
                 return Err(refused(None, Some(verified.record.status)));

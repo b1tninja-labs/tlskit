@@ -1095,6 +1095,26 @@ fn the_name_or_address_is_matched_against_subject_alt_name() {
 }
 
 #[test]
+fn a_weak_ecdsa_hash_is_the_callers_choice() {
+    let dir = temp_dir("weak-hash");
+    let root = chain_data("p384-root.crt.pem");
+    let server = serving(&["listen"], &dir, &["p384-leaf"]);
+    let target = server.target();
+    let got = verified(&["connect"], &target, &["--ca-file", &root]);
+    refused_as(&got, "unsupported_algorithm");
+    let got = verified(
+        &["connect"],
+        &target,
+        &["--ca-file", &root, "--allow-weak-ecdsa-hash"],
+    );
+    assert_eq!(got.0, 0, "{}", got.2);
+    // Without anchors there is no chain for the rule to apply to, and a flag is never silently dropped.
+    let r = run(&["connect", &target, "--allow-weak-ecdsa-hash"], None);
+    assert_eq!(r.code, 2, "{}{}", r.stdout, r.stderr);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn a_pin_and_roots_together_must_both_hold() {
     let dir = temp_dir("both");
     let (root, other) = (chain_data("root.crt.pem"), chain_data("other.crt.pem"));

@@ -12,6 +12,7 @@ use tlskit::tls::{self, ConfigBuilder, ProtocolVersion, Random, RandomError};
 use tlskit::{Alert, Error, tls12_server, tls13_server};
 use tlskit_pki::chain::{ChainAuthenticator, Rejection, TrustAnchors};
 use tlskit_pki::credential::Credential;
+use tlskit_pki::verifier::TlskitVerifier;
 
 /// 2027-12-28: inside every certificate that is meant to be valid, and inside the OCSP responses.
 const NOW: i64 = 1_830_000_000;
@@ -403,6 +404,29 @@ fn certificates_signed_with_sha1_or_a_hash_weaker_than_the_curve_are_refused() {
             path(Reason::SignatureUnsupported, 0),
         );
     }
+}
+
+/// The weak-hash rule is the caller's policy: allowing it admits the P-384 chain signed with SHA-256, still verifies
+/// that signature, and admits no SHA-1.
+#[test]
+fn a_caller_may_admit_a_weak_ecdsa_hash_without_admitting_sha1() {
+    let relaxed = TlskitVerifier::new().with_allow_weak_ecdsa_hash(true);
+    let make = || ChainAuthenticator::new(anchors(P384_ROOT), NOW).with_verifier(relaxed);
+    let c = chain(&[P384_LEAF]);
+    accepted(&c, make, NAME);
+    let mut der = c.chain()[0].clone();
+    *der.last_mut().unwrap() ^= 1;
+    let r = make()
+        .check_server(&[&der], NAME, &[])
+        .expect_err("a forged signature");
+    assert_eq!(r.alert(), Alert::UnknownCa, "{r:?}");
+    refused(
+        &chain(&[SHA1_LEAF]),
+        || ChainAuthenticator::new(anchors(SHA1_ROOT), NOW).with_verifier(relaxed),
+        NAME,
+        Alert::UnsupportedCertificate,
+        path(Reason::SignatureUnsupported, 0),
+    );
 }
 
 #[test]

@@ -128,6 +128,11 @@ pub fn trust_flags() -> Vec<Flag> {
             help: "as --ca-file, for a PEM bundle, a certificate or a directory of them (what `tlskit roots PATH` reads)",
         },
         Flag {
+            name: "allow-weak-ecdsa-hash",
+            value: None,
+            help: "with --ca-file or --roots: accept a certificate signed with an ECDSA hash weaker than the signing key's curve (SHA-256 under a P-384 CA), which is refused by default",
+        },
+        Flag {
             name: "system-roots",
             value: None,
             help: "NOT AVAILABLE, refused with exit 2 before any connection: validating to the system's anchors belongs to `certpath` (ROADMAP.md D37); `tlskit roots --system-roots` shows what a system holds",
@@ -372,6 +377,12 @@ pub fn trust_mode(args: &Args) -> Result<Trust, Failure> {
             "--insecure excludes --pin, --ca-file and --roots",
         ));
     }
+    let weak_ecdsa_hash = args.flag("allow-weak-ecdsa-hash");
+    if weak_ecdsa_hash && path.is_none() {
+        return Err(Failure::usage(
+            "--allow-weak-ecdsa-hash is a rule for chain validation: give it with --ca-file or --roots",
+        ));
+    }
     let Some(path) = path else {
         return Ok(if insecure {
             Trust::Insecure
@@ -389,7 +400,11 @@ pub fn trust_mode(args: &Args) -> Result<Trust, Failure> {
     let loaded = crate::roots::load(path).map_err(|e| crate::roots::failure(&e))?;
     let anchors = TrustAnchors::from_der(loaded.anchors.into_iter().map(|a| a.der))
         .map_err(|e| Failure::of_code(crate::out::exit::FAILURE, format!("`{path}`: {e}")))?;
-    Ok(Trust::Chain { anchors, pins })
+    Ok(Trust::Chain {
+        anchors,
+        pins,
+        weak_ecdsa_hash,
+    })
 }
 
 /// The group list of `--groups`, or the default.

@@ -14,9 +14,9 @@
 //! | `id-ml-dsa-44/65/87` (RFC 9881: pure ML-DSA, empty context) | `mldsa44/65/87` | the same parameter set |
 //! | `sha1WithRSAEncryption`, **only with [`TlskitVerifier::allow_legacy`]** | `rsa_pkcs1_sha1` | `rsaEncryption` |
 //!
-//! `allow_legacy` is off by default. It also admits an ECDSA hash weaker than the key's curve (SHA-256 under a P-384
-//! or P-521 key), which is refused without it: [`tlskit::sigverify`] gates both with one switch, so asking for the one
-//! gets the other. Nothing admits MD2, MD5, SHA-224, ECDSA with SHA-1, DSA, HashML-DSA, SLH-DSA, HSS or XMSS.
+//! Both switches are off by default and are the caller's policy. An ECDSA hash weaker than the key's curve (SHA-256
+//! under a P-384 or P-521 key) is refused unless [`TlskitVerifier::allow_weak_ecdsa_hash`] or
+//! [`TlskitVerifier::allow_legacy`] is set; the first admits nothing else, SHA-1 included. Nothing admits MD2, MD5, SHA-224, ECDSA with SHA-1, DSA, HashML-DSA, SLH-DSA, HSS or XMSS.
 //!
 //! The parameters of the identifier and of the key are read strictly (x509kit, [`tlskit::spki`]). An algorithm, or a
 //! key, that cannot be used is [`Verdict::Unsupported`]; a signature that does not verify, or that a key of another
@@ -59,6 +59,9 @@ use x509kit::{
 pub struct TlskitVerifier {
     /// Accept `sha1WithRSAEncryption`, and an ECDSA hash weaker than the key's curve. Off by default.
     pub allow_legacy: bool,
+    /// Accept an ECDSA hash weaker than the key's curve (SHA-256 under a P-384 key), and nothing else that is refused
+    /// by default. Off by default.
+    pub allow_weak_ecdsa_hash: bool,
 }
 
 impl TlskitVerifier {
@@ -67,6 +70,7 @@ impl TlskitVerifier {
     pub const fn new() -> Self {
         Self {
             allow_legacy: false,
+            allow_weak_ecdsa_hash: false,
         }
     }
 
@@ -74,6 +78,13 @@ impl TlskitVerifier {
     #[must_use]
     pub const fn with_allow_legacy(mut self, allow_legacy: bool) -> Self {
         self.allow_legacy = allow_legacy;
+        self
+    }
+
+    /// Sets [`TlskitVerifier::allow_weak_ecdsa_hash`].
+    #[must_use]
+    pub const fn with_allow_weak_ecdsa_hash(mut self, allow: bool) -> Self {
+        self.allow_weak_ecdsa_hash = allow;
         self
     }
 }
@@ -159,14 +170,19 @@ impl SignatureVerifier for TlskitVerifier {
             return Verdict::Rejected;
         }
         // A certificate signature is not bound to a TLS version. The TLS 1.2 rules are the ones under which PKCS#1 v1.5
-        // is a signature and an ECDSA key may sign with another hash than its curve's (`allow_legacy` decides whether a
+        // is a signature and an ECDSA key may sign with another hash than its curve's (the two switches decide whether a
         // weaker one counts). ML-DSA exists only under the TLS 1.3 rules.
         let version = if matches!(algorithm.scheme, Algorithm::MlDsa(_)) {
             ProtocolVersion::Tls13
         } else {
             ProtocolVersion::Tls12
         };
-        let policy = sigverify::Policy::default().with_allow_legacy(self.allow_legacy);
+        // `sigverify` has one switch for SHA-1 and for a weak ECDSA hash. For an ECDSA scheme here it can only mean
+        // the latter, since no ECDSA with SHA-1 is mapped to a scheme.
+        let weak_ecdsa =
+            self.allow_weak_ecdsa_hash && matches!(algorithm.scheme, Algorithm::Ecdsa { .. });
+        let policy =
+            sigverify::Policy::default().with_allow_legacy(self.allow_legacy || weak_ecdsa);
         match sigverify::verify_with_policy(
             scheme,
             &public.material(),

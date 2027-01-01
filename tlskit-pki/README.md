@@ -69,7 +69,8 @@ on demand are not in it. Linux means the Debian locations; where none exists, se
 
 `verifier::TlskitVerifier` is `certpath`'s signature verifier over tlskit's primitives, and `verifier::TlskitDigests`
 the digests it needs for OCSP. The default is strict: SHA-1, and an ECDSA hash weaker than the signing key's curve
-(SHA-256 under a P-384 certificate authority), are refused unless you ask with `with_allow_legacy(true)`.
+(SHA-256 under a P-384 certificate authority), are refused unless you ask: `with_allow_weak_ecdsa_hash(true)` for the weak hash alone, `with_allow_legacy(true)` for
+both. Give the verifier to `ChainAuthenticator::with_verifier`.
 `ChainAuthenticator` uses the strict form and has no switch.
 
 ```rust
