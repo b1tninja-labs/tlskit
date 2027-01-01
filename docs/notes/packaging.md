@@ -100,7 +100,7 @@ Proposed (no change made; nothing here is verified against crates.io):
    `pemkit-crypt` (needs `pemkit`, `tlskit`, `berkit`), `certpath` (`berkit`, `x509kit`; a plain package of its repository),
    `certpath-tlskit` (needs `certpath`, `tlskit`, `x509kit`), `certpath-fetch` (optional `tlskit` and `tlskit-io`
    for its `https` feature, dev-dependency on `certpath-tlskit`). All four are `publish = false` today and name their
-   siblings by path.
+   siblings by path. (Since 2027-01-01 the verifier of `certpath-tlskit` is `tlskit_pki::verifier`, D43; the list is the record of before.)
 
 `.github/workflows/release.yml` publishes the four tlskit packages in the order 3, 4, 5, 6 and so assumes steps 1 and
 2 are already on crates.io.

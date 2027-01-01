@@ -1,5 +1,9 @@
 //! The operating system's trust anchors, loaded only when the caller asks ([`load`]), as
-//! [`tlskit_pki::chain::TrustAnchors`].
+//! [`TrustAnchors`].
+//!
+//! This module is behind the feature `system-trust` of `tlskit-pki`, off by default (`ROADMAP.md` D42; until 2026-12-31 it
+//! was the crate `tlskit-trust`). With the feature off, the crate forbids `unsafe`; with it on, `unsafe` is in the
+//! modules `windows` and `macos` only.
 //!
 //! | [`Store`] | Read through | [`Purpose`] |
 //! |---|---|---|
@@ -7,7 +11,7 @@
 //! | [`Store::MacOs`] | `SecTrustCopyAnchorCertificates`, without what user or administrator trust settings restrict | server authentication |
 //! | [`Store::Files`] | the documented bundle or directory of Linux and the BSDs ([`files`]) | server authentication |
 //!
-//! **This crate loads; it validates nothing.** The certificate stores are only read: no certificate or setting is added,
+//! **This module loads; it validates nothing.** The certificate stores are only read: no certificate or setting is added,
 //! removed or changed. Loading fails closed: a store that cannot be read, or in which nothing usable is left, is an
 //! [`Error`]. What was left out is counted ([`Excluded`]), so that a smaller set is never silent.
 //!
@@ -25,21 +29,15 @@
 //!
 //! ```no_run
 //! use tlskit_pki::chain::ChainAuthenticator;
-//! use tlskit_trust::{Purpose, Store, load};
+//! use tlskit_pki::trust::{Purpose, Store, load};
 //!
-//! # fn f(now: i64) -> Result<(), tlskit_trust::Error> {
+//! # fn f(now: i64) -> Result<(), tlskit_pki::trust::Error> {
 //! let system = load(Store::WindowsLocalMachine, Purpose::ServerAuth)?;
 //! let auth = ChainAuthenticator::new(system.anchors, now);
 //! # let _ = auth;
 //! # Ok(())
 //! # }
 //! ```
-
-// Library code returns an error where it could panic (ROADMAP.md D40). Unit tests, tests and examples may panic.
-#![cfg_attr(
-    not(test),
-    warn(clippy::unwrap_used, clippy::expect_used, clippy::panic)
-)]
 
 pub mod files;
 pub mod select;
@@ -52,7 +50,7 @@ mod windows;
 use std::fmt;
 use std::path::Path;
 
-use tlskit_pki::chain::TrustAnchors;
+use crate::chain::TrustAnchors;
 
 pub use select::Excluded;
 
@@ -111,7 +109,7 @@ pub enum Error {
     /// The files did not load.
     Files(files::RootsError),
     /// The certificates were not taken as anchors.
-    Pki(tlskit_pki::Error),
+    Pki(crate::Error),
 }
 
 impl fmt::Display for Error {
@@ -136,8 +134,8 @@ impl From<files::RootsError> for Error {
     }
 }
 
-impl From<tlskit_pki::Error> for Error {
-    fn from(e: tlskit_pki::Error) -> Self {
+impl From<crate::Error> for Error {
+    fn from(e: crate::Error) -> Self {
         Self::Pki(e)
     }
 }

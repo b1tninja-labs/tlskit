@@ -246,10 +246,21 @@ x509kit's manifests name `../berkit/crates/berkit`), so `ci.yml` keeps it; no me
 Path building and validation are `certpath`'s (`path_build::find`, `validate`, `hostname::verify`,
 `ocsp::check_response`); this module supplies the policy and the signature verifier. Decisions, each reversible:
 
-* **Own verifier, not `certpath-tlskit`.** The extra is `publish = false`, would be a second dependency, and refuses
-  RSASSA-PSS signed certificates (audit finding `certpath-adapter-rejects-pss-signed-certs`). The verifier here takes
-  PSS with MGF1 of the same hash and a salt of the digest's length, RSA PKCS#1 v1.5 with SHA-2, ECDSA with SHA-2 (a hash
-  weaker than the curve included), Ed25519, Ed448 and ML-DSA. No SHA-1 or MD5 signature is taken.
+* **One verifier, `verifier::TlskitVerifier` (2027-01-01, D43).** It is the former extra `certpath-tlskit`, public, and
+  replaces the private copy this module had. Where the two differed:
+
+  | Input | `certpath-tlskit` | former copy | now |
+  |---|---|---|---|
+  | RSASSA-PSS, Ed25519, Ed448 | not mapped | verified | verified |
+  | ECDSA with a hash weaker than the key's curve | only with `allow_legacy` | verified | only with `allow_legacy` |
+  | `sha1WithRSAEncryption` | only with `allow_legacy` | never | only with `allow_legacy` |
+  | parameters of the identifier and the key | object identifiers only | read strictly | read strictly |
+  | `id-RSASSA-PSS` key under PKCS#1 v1.5, or another hash than it names | not looked at | rejected | rejected |
+  | a key that cannot be read (verdict; refused either way) | `Rejected` | `Unsupported` | `Unsupported` |
+  | a key of another type or parameter set (refused either way) | `Unsupported` | `Rejected` | `Rejected` |
+
+  `ChainAuthenticator` uses the default and has no switch, so a certificate authority with a P-384 or P-521 key that
+  signs with SHA-256 is now `unsupported_certificate`. OpenSSL signs that way unless told otherwise.
 * **No name, no connection.** `server_name` of `None` is refused unless the caller opts out.
 * **Purpose.** The leaf needs `serverAuth` (or `clientAuth`) when it carries an extended key usage;
   `anyExtendedKeyUsage` alone is not enough; a key usage, when present, must have `digitalSignature`. An intermediate's

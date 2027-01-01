@@ -6,6 +6,9 @@ M15; the open decisions are D24 to D26.
 
 ## System trust anchors, as built (2026-12-29, D37: `tlskit-trust`)
 
+Since 2027-01-01 (D42) the loading is not a crate of its own: it is the module `tlskit_pki::trust`, behind the feature
+`system-trust` of `tlskit-pki`, off by default. The names and behaviour are unchanged.
+
 The rest of this file is the sketch it was built from. **Path validation:** D37 says it "stays in `certpath`" for system
 roots (D26). Read here as: the library hands the anchors to the caller as `tlskit_pki::chain::TrustAnchors`, which the
 caller may give to the `certpath`-based `ChainAuthenticator` it chooses; no command of `tlskit-cli` validates to the
@@ -25,7 +28,7 @@ them). Property 105 (`CERT_ROOT_PROGRAM_CHAIN_POLICIES_PROP_ID`) is not interpre
 out (empty settings excepted), and an unexpected status fails the load. Administrator- or user-added roots are not
 loaded. Apple's own date-based distrust is not visible through these calls. **Never compiled for or run on macOS.**
 
-**Linux and the BSDs.** `tlskit_trust::files`, moved from `tlskit-cli` (`docs/notes/cli-trust-roots.md`).
+**Linux and the BSDs.** `tlskit_pki::trust::files`, moved from `tlskit-cli` (`docs/notes/cli-trust-roots.md`).
 
 ## The Schannel client, as built (2026-12-29, D37: `tlskit-schannel`)
 
@@ -56,7 +59,8 @@ development machine's (Windows 11). The loopback tests run in `platforms.yml` (w
 ## Principle
 
 The native, first-party implementation is the default and needs no platform library. A platform capability is a
-separate crate that a consumer names, not a cargo feature: features unify across a build, so two dependents could
+separate crate that a consumer names, not a cargo feature (one exception, D42: the trust anchors are the feature
+`system-trust` of `tlskit-pki`, which only adds a module that is called explicitly and changes no behaviour): features unify across a build, so two dependents could
 otherwise change each other's engine. A backend asked for something it lacks returns an error. The core `tlskit`
 stays `no_std`, without `unsafe` and without platform code.
 

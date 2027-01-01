@@ -451,6 +451,16 @@ jobs:
         run: cargo clippy -p tlskit --all-targets -- -D warnings
       - if: needs.changes.outputs.rust == 'true'
         run: cargo clippy -p tlskit --all-targets --features pki -- -D warnings
+      # `tlskit-cli` turns `system-trust` on; `-p tlskit-pki` checks the adapter in both states (without it the crate
+      # forbids `unsafe`).
+      - if: needs.changes.outputs.rust == 'true'
+        run: cargo clippy -p tlskit-pki --all-targets -- -D warnings
+      - if: needs.changes.outputs.rust == 'true'
+        run: cargo clippy -p tlskit-pki --all-targets --features system-trust -- -D warnings
+      - if: needs.changes.outputs.test_run == 'true'
+        run: |
+          cargo test -p tlskit-pki
+          cargo test -p tlskit-pki --features system-trust
       - if: needs.changes.outputs.test_run == 'true'
         run: |
           # The selected test files belong to the core package; the members run when the diff reaches them.

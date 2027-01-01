@@ -11,8 +11,8 @@ use core::ffi::c_void;
 use std::collections::BTreeSet;
 use std::ptr;
 
-use crate::select::{self, Candidate, Condition, Usage};
-use crate::{Error, Purpose, SystemAnchors};
+use crate::trust::select::{self, Candidate, Condition, Usage};
+use crate::trust::{Error, Purpose, SystemAnchors};
 
 /// A `CFTypeRef`.
 type Ref = *const c_void;

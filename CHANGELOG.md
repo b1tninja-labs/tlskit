@@ -1,6 +1,6 @@
 # Changelog
 
-The crates of this repository (`tlskit`, `tlskit-io`, `tlskit-pki`, `tlskit-cli` and, from 0.3.0, `tlskit-trust` and `tlskit-schannel`) share one version number.
+The crates of this repository (`tlskit`, `tlskit-io`, `tlskit-pki`, `tlskit-cli` and, from 0.3.0, `tlskit-schannel`) share one version number.
 
 **0.1.1 was published on 2026-12-19** (tag `v0.1.1`, built from the branch `release-0.1`; its changelog is on that branch).
 It is 0.1.0 plus security fixes only, no API change, each a backport of a fix that 0.2.0 has. 0.1.1 already carries: the
@@ -233,13 +233,13 @@ of names). The fields stay public.
   `CredentialRequest`, `CredentialInfo`, `ReplayQuery`), `CredentialChoice`, the received records, `TrafficKeys`,
   `Offered`, `tls10::Session`, `Session12`, `Offer12`, `TicketInfo`, `EarlyDataSecrets`, `SuiteParams`,
   `srtp::Negotiated`, `tlskit_pki`'s `Names`, `Summary` and `BasicConstraints`, and the result types of
-  `tlskit_trust`. The ones a test of a caller's own code needs to make have a `new`; the others are only read.
+  `tlskit_pki::trust`. The ones a test of a caller's own code needs to make have a `new`; the others are only read.
 * Enums: every `Event`, `tls::ConfigError`, `tls13::ClientExtension`, `tls13_server::{ServerExtension,
   UnrecognizedNamePolicy}`, `auth::{ClientAuthMode, CertificateRequestPolicy}`, `tls12_events::HelloRequestPolicy`,
   `tls13_server_resume::{CertificatePsk, ReplayDefence}`, `resume::PskKind`, `dtls13_handshake::PathOutcome`,
   `dtls13::ContentType13`, `tls12_msg::{Bulk, KeyExchange, PrfHash}`, `sigverify::PublicKeyMaterial`,
   `spki::PublicKey`, `tlskit_io::DriveError`, `tlskit_pki`'s `PrivateKey` and `SanEntry`, `tlskit_schannel::{Trust,
-  Versions}` and `tlskit_trust`'s `Reason`, `Origin`, `Os`, `Purpose` and `Usage`.
+  Versions}` and `tlskit_pki::trust`'s `Reason`, `Origin`, `Os`, `Purpose` and `Usage`.
 * Left exhaustive on purpose: `auth::Verdict` and `dtls_cookie::Verdict` and the other enums that carry a security
   decision or an instruction the caller must carry out (`tls13::Action`, `tls12::Output`, `dtls_timer::Action`,
   `ReplayCheck`, `ForgeryStatus`, the `Delivery`s, the early data states, `DatagramEvent`); closed sets such as
@@ -454,10 +454,11 @@ Behaviour of the command line (`tlskit-cli`), for scripts that read its argument
 * `tlskit-schannel`, a new crate (`ROADMAP.md` M15, D37): a TLS 1.2 and 1.3 client that Windows Schannel runs, sans-I/O,
   with trust chosen by the caller (the platform's validation, or a verifier of its own). No server, DTLS, client
   certificate or ALPN. No dependency; nothing uses it unless named.
-* `tlskit-trust`, a new crate (`ROADMAP.md` M15, D37): the operating system's trust anchors as
-  `tlskit_pki::chain::TrustAnchors`, only when asked for: the Windows `Root` stores (read only; distrusted, restricted
-  and other-purpose roots left out and counted), the macOS system anchors (never compiled or run on macOS), and the Linux
-  and BSD bundle files, moved there from `tlskit-cli`, which now depends on it. The command line behaves as before:
+* `tlskit_pki::trust`, behind the new feature `system-trust` of `tlskit-pki`, off by default (`ROADMAP.md` M15, D37,
+  D42): the operating system's trust anchors as `tlskit_pki::chain::TrustAnchors`, only when asked for: the Windows
+  `Root` stores (read only; distrusted, restricted and other-purpose roots left out and counted), the macOS system
+  anchors (never compiled or run on macOS), and the Linux and BSD bundle files, moved there from `tlskit-cli`, which
+  enables the feature. With the feature off `tlskit-pki` forbids `unsafe`. The command line behaves as before:
   `--system-roots` is still refused by `connect` and unavailable on Windows and macOS.
 * An opt-in key log hook for decrypting captures of test traffic (`tlskit::keylog`, D40): a `KeyLogSink` set in a
   configuration (`key_log`, `None` by default) gets the RFC 9850 secrets of the TLS 1.3, TLS 1.2, DTLS 1.3 and DTLS 1.2
@@ -471,13 +472,19 @@ Behaviour of the command line (`tlskit-cli`), for scripts that read its argument
   `dtls_timer::SUGGESTED_HANDSHAKE_LIFETIME_MS` (60 s) is a suggested value.
 * The server roles `tls::Server`, `tls13_server` and `tls12_server` are a supported API (D32); what is still not
   hardened is listed in `docs/notes/server-hardening.md`. `tls10_server` and the DTLS servers remain test peers.
+* `tlskit_pki::verifier` (`ROADMAP.md` D43): `TlskitVerifier`, `certpath`'s signature verifier over tlskit's primitives
+  (RSA PKCS#1 v1.5 and PSS, ECDSA P-256, P-384 and P-521, Ed25519, Ed448, ML-DSA); `TlskitDigests` for OCSP; and
+  `scheme_of`. `ChainAuthenticator` uses it. SHA-1, and an ECDSA hash weaker than the signing key's curve, are refused
+  unless the caller asks (`with_allow_legacy`, or `with_allow_weak_ecdsa_hash` for the weak hash alone). It was the extra `certpath-tlskit` of the `certpath` repository.
 * `tlskit_pki::chain`: `ChainAuthenticator`, an `Authenticator` that validates the peer's chain to the caller's
   `TrustAnchors` with the first-party `certpath` (path building, validity at the caller's time, key usage and extended
   key usage, name constraints), matches the server's name (refusing a connection without one unless told otherwise),
-  checks the handshake signature and judges a stapled OCSP response, with the alert for each refusal and the reason
+  checks the handshake signature and judges a stapled OCSP response (certificates signed with SHA-1, or with a hash
+  weaker than the signing key's curve, are refused unless `with_verifier` says otherwise), with the alert for each refusal and the reason
   through `Rejections`. It also judges a client's chain for a server.
 * `tlskit connect` and `dtls connect`: `--ca-file FILE`, and `--roots PATH`, which used to be refused, validate the chain
-  and the name to those certificates. `--pin` beside them means both. `--system-roots` stays refused (`ROADMAP.md` D37).
+  and the name to those certificates. `--pin` beside them means both. `--allow-weak-ecdsa-hash` admits a certificate
+  signed with SHA-256 under a P-384 or P-521 authority. `--system-roots` stays refused (`ROADMAP.md` D37).
 * **`tlskit-pki` now depends on `certpath`** (a sibling checkout for a build from source). It cannot be published until
   a `certpath` it builds against is confirmed to be on crates.io (`docs/publishing.md`).
 

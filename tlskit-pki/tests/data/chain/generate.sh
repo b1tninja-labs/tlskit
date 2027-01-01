@@ -68,6 +68,20 @@ cert p384-leaf p384-leaf p384-root "$(leaf_ext serverAuth "$SAN")" "$FROM" "$TO"
 key ed-root ed25519; cert ed-root "ed25519 root" self "$CA"
 leaf ed-leaf ed-root serverAuth "$SAN"
 
+# SHA-1, and CAs whose hash is as strong as their curve (2027-01-01, ROADMAP.md D43): an RSA root signing with SHA-1, a
+# P-384 root signing with SHA-384 and a P-521 root signing with SHA-512.
+key sha1-root rsa; cert sha1-root "sha1 root" self "$CA"
+cp leaf.pk8.pem "$work/sha1-leaf.key"
+cert sha1-leaf sha1-leaf sha1-root "$(leaf_ext serverAuth "$SAN")" "$FROM" "$TO" -sha1
+openssl genpkey -quiet -algorithm EC -pkeyopt ec_paramgen_curve:P-384 -out "$work/sha384-root.key"
+cert sha384-root "sha384 root" self "$CA" "$FROM" "$TO" -sha384
+cp leaf.pk8.pem "$work/sha384-leaf.key"
+cert sha384-leaf sha384-leaf sha384-root "$(leaf_ext serverAuth "$SAN")" "$FROM" "$TO" -sha384
+openssl genpkey -quiet -algorithm EC -pkeyopt ec_paramgen_curve:P-521 -out "$work/p521-root.key"
+cert p521-root "p521 root" self "$CA" "$FROM" "$TO" -sha512
+cp leaf.pk8.pem "$work/p521-leaf.key"
+cert p521-leaf p521-leaf p521-root "$(leaf_ext serverAuth "$SAN")" "$FROM" "$TO" -sha512
+
 # Stapled OCSP responses about `good`, signed by its issuer, and one stale one.
 serial() { openssl x509 -in "$1" -noout -serial | sed 's/.*=//'; }
 s=$(serial good.crt.pem)

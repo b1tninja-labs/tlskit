@@ -1244,7 +1244,7 @@ section 3.1 (the RSASSA-PSS parameters). Path validation, path building, anchor 
 5280 section 6.1, RFC 4158, RFC 5937, RFC 6960) are `certpath`'s and are cited in its repository; they were not read
 again here. RFC 7633 was not read and nothing of it is implemented.
 
-## System trust anchors (`tlskit-trust`, `ROADMAP.md` D37, 2026-12-29)
+## System trust anchors (`tlskit_pki::trust`, `ROADMAP.md` D37 and D42, 2026-12-29)
 
 Microsoft pages through `primarysource` (`msdocs`; the hash is the document's):
 

@@ -99,7 +99,7 @@ tlskit-cli/src/show.rs	tlskit-cli:compose,tlskit-cli:facts,tlskit-cli:observe
 tlskit-cli/src/starttls.rs	tlskit-cli:pretls
 tlskit-cli/src/trust.rs	tlskit-cli:audit,tlskit-cli:facts,tlskit-cli:formats,tlskit-cli:security
 tlskit-cli/*	tlskit-cli:cnsa2,tlskit-cli:credential,tlskit-cli:diag,tlskit-cli:policy,tlskit-cli:session
-tlskit-pki/src/chain.rs	tlskit-pki:chain
+tlskit-pki/src/chain.rs	tlskit-pki:chain,tlskit-pki:platform
 tlskit-pki/src/credential.rs	tlskit-pki:chain,tlskit-pki:credential,tlskit-pki:eddsa
 tlskit-pki/src/error.rs	tlskit-pki:audit,tlskit-pki:credential,tlskit-pki:eddsa,tlskit-pki:facts,tlskit-pki:key,tlskit-pki:mldsa,tlskit-pki:spki,tlskit-pki:summary
 tlskit-pki/src/facts.rs	tlskit-pki:facts
@@ -107,6 +107,8 @@ tlskit-pki/src/key.rs	tlskit-pki:adapter,tlskit-pki:audit,tlskit-pki:chain,tlski
 tlskit-pki/src/lib.rs	tlskit-pki:pin
 tlskit-pki/src/spki.rs	tlskit-pki:adapter,tlskit-pki:audit,tlskit-pki:facts,tlskit-pki:hostile,tlskit-pki:mldsa,tlskit-pki:pin,tlskit-pki:spki,tlskit-pki:summary
 tlskit-pki/src/summary.rs	tlskit-pki:adapter,tlskit-pki:audit,tlskit-pki:hostile,tlskit-pki:spki,tlskit-pki:summary
+tlskit-pki/src/trust.rs	tlskit-pki:platform
+tlskit-pki/src/verifier.rs	tlskit-pki:chain,tlskit-pki:verifier
 tlskit-pki/*	-
 tlskit-io/src/clock.rs	tlskit-io:audit,tlskit-io:clock,tlskit-io:drivers,tlskit-io:tcp,tlskit-io:tcp_deadline,tlskit-io:udp
 tlskit-io/src/engine.rs	tlskit-io:audit,tlskit-io:drivers,tlskit-io:tcp,tlskit-io:tcp_deadline
@@ -117,12 +119,6 @@ tlskit-io/src/tcp.rs	tlskit-io:audit,tlskit-io:drivers,tlskit-io:tcp,tlskit-io:t
 tlskit-io/src/udp.rs	tlskit-io:audit,tlskit-io:drivers,tlskit-io:udp
 tlskit-io/src/store.rs	tlskit-io:store,tlskit-io:tcp
 tlskit-io/*	-
-tlskit-trust/src/files.rs	tlskit-trust:platform
-tlskit-trust/src/lib.rs	-
-tlskit-trust/src/macos.rs	tlskit-trust:platform
-tlskit-trust/src/select.rs	tlskit-trust:platform
-tlskit-trust/src/windows.rs	tlskit-trust:platform
-tlskit-trust/*	-
 tlskit-schannel/src/client.rs	tlskit-schannel:loopback
 tlskit-schannel/src/lib.rs	tlskit-schannel:loopback
 tlskit-schannel/src/windows.rs	tlskit-schannel:loopback
