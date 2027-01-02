@@ -43,6 +43,11 @@ A bullet that names 0.1.1 as well says so. MD5 and SHA-1 also leave the TLS 1.2 
   its first one; it now answers `no_renegotiation`.
 * The dual-stack DTLS client took an undecodable unprotected `HelloVerifyRequest`, which anyone can forge, as the
   answer of a DTLS 1.2 server, and a DTLS 1.3 handshake then failed. It is now discarded.
+* Other forged datagrams that arrived before the server's answer also ended the dual-stack DTLS client's handshake or
+  chose its version: a protected-looking record (taken as DTLS 1.3), a piece of a DTLS 1.2 flight, a fragment of a
+  message, a `ServerHello` that does not decode, or a plaintext alert or stray message held and replayed to the engine.
+  Only a `ServerHello` or `HelloVerifyRequest` at `message_seq` 0 that decodes chooses now; what no server sends first
+  is discarded (RFC 6347 section 4.1.2.7). A well-formed forged one still chooses.
 * The DTLS 1.3 server answered a post-handshake `Certificate` that no request asked for with `decode_error` when its
   body did not parse; it is now `unexpected_message` (RFC 9846 section 4).
 * An established DTLS 1.2 client ignored a handshake message under the server's keys that is not a `HelloRequest`.
