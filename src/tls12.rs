@@ -524,6 +524,9 @@ pub struct Handshake {
     offered_cid: Option<Vec<u8>>,
     /// DTLS: the server's answer to it, the CID this client sends with (empty: none).
     peer_cid: Option<Vec<u8>>,
+    /// DTLS: this client's hello carried `rrc` (RFC 9853 section 3), and the server answered it.
+    offered_rrc: bool,
+    rrc_agreed: bool,
     /// DTLS: the `extension_data` of the `use_srtp` this client's hello carried, and the server's answer.
     offered_srtp: Option<Vec<u8>>,
     srtp: Option<crate::srtp::Negotiated>,
@@ -913,6 +916,8 @@ impl Handshake {
             ticket_seen: None,
             offered_cid: None,
             peer_cid: None,
+            offered_rrc: false,
+            rrc_agreed: false,
             offered_srtp: None,
             srtp: None,
             rng,
@@ -985,6 +990,18 @@ impl Handshake {
         Some((self.offered_cid.as_deref()?, self.peer_cid.as_deref()?))
     }
 
+    /// DTLS 1.2: both sides exchanged `rrc`, and so `connection_id` (RFC 9853 section 3).
+    pub(crate) const fn rrc_negotiated(&self) -> bool {
+        self.rrc_agreed
+    }
+
+    /// The fresh random cookie of a `path_challenge` (RFC 9853 section 4 paragraph 3).
+    pub(crate) fn rrc_cookie(&mut self) -> Result<[u8; 8]> {
+        let mut cookie = [0u8; 8];
+        crate::tls::fill(&mut *self.rng, &mut cookie)?;
+        Ok(cookie)
+    }
+
     /// DTLS 1.2: what the `ServerHello` answered to `use_srtp` (RFC 5764 section 4.1.1).
     pub(crate) const fn use_srtp(&self) -> Option<&crate::srtp::Negotiated> {
         self.srtp.as_ref()
@@ -1034,7 +1051,7 @@ impl Handshake {
     /// As [`Handshake::new`], and [`Error::Invalid`] when [`Config::tls13_capable`] is set (DTLS 1.3 is a different
     /// protocol) or a CBC-HMAC suite is configured (the DTLS record layer is AEAD only).
     pub fn new_dtls(config: Config, rng: Box<dyn Random + Send>) -> Result<Self> {
-        Self::new_dtls_with_cid(config, rng, None, None)
+        Self::new_dtls_with_cid(config, rng, None, false, None)
     }
 
     /// [`Handshake::new_dtls`] that also offers the `connection_id` extension of RFC 9146 section 3 when `cid` is
@@ -1048,6 +1065,7 @@ impl Handshake {
         config: Config,
         rng: Box<dyn Random + Send>,
         cid: Option<&[u8]>,
+        rrc: bool,
         use_srtp: Option<&crate::srtp::Offer>,
     ) -> Result<Self> {
         if config.tls13_capable {
@@ -1073,6 +1091,19 @@ impl Handshake {
                 &[(extension_type::CONNECTION_ID, w.as_slice().to_vec())],
             )?;
             engine.offered_cid = Some(cid.to_vec());
+        }
+        // RFC 9853 section 3: `rrc` is offered only beside `connection_id`, with empty `extension_data`.
+        if rrc {
+            if cid.is_none() {
+                return Err(Error::Invalid(
+                    "rrc needs the connection_id extension (RFC 9853 section 3)",
+                ));
+            }
+            hello = msg::append_client_hello_extensions(
+                &hello,
+                &[(crate::dtls13_handshake::EXT_RRC, Vec::new())],
+            )?;
+            engine.offered_rrc = true;
         }
         if let Some(offer) = use_srtp {
             let data = crate::srtp::encode_offer(offer)?;
@@ -1129,6 +1160,10 @@ impl Handshake {
         }
         let mut engine = Self::start(config, offered, rng, random, Vec::new(), any_ecdhe);
         engine.offered_srtp = crate::srtp::offered_in_hello(hello_body)?;
+        // The same for `connection_id` and `rrc`: the answers are taken as that hello offered them.
+        let (cid, rrc) = cid_and_rrc_in_hello(hello_body)?;
+        engine.offered_cid = cid;
+        engine.offered_rrc = rrc;
         engine.dtls = Some(DtlsMode {
             hello_body: hello_body.to_vec(),
             send_seq: 0,
@@ -1711,6 +1746,12 @@ impl Handshake {
                     dec(r.finish())?;
                     self.peer_cid = Some(cid.peek_rest().to_vec());
                 }
+                crate::dtls13_handshake::EXT_RRC if self.offered_rrc => {
+                    if !data.is_empty() {
+                        return fail(Alert::DecodeError, "rrc data is not empty");
+                    }
+                    self.rrc_agreed = true;
+                }
                 crate::srtp::EXTENSION if self.offered_srtp.is_some() => {
                     self.on_use_srtp_answer(data)?;
                 }
@@ -1747,6 +1788,10 @@ impl Handshake {
                     );
                 }
             }
+        }
+        // RFC 9853 section 3: rrc is used only with connection_id, which the server must have answered too.
+        if self.rrc_agreed && self.peer_cid.is_none() {
+            return fail(Alert::IllegalParameter, "rrc without connection_id");
         }
         // RFC 8449 section 5: an answer with both is a fatal error.
         if self.record_limits.is_some()
@@ -2927,6 +2972,30 @@ impl<A: Authenticator> Client<A> {
         }
         Ok(())
     }
+}
+
+/// The connection ID of the `connection_id` extension of a `ClientHello` body in TLS form, and whether it carries `rrc`.
+fn cid_and_rrc_in_hello(body: &[u8]) -> Result<(Option<Vec<u8>>, bool)> {
+    let mut r = crate::wire::Reader::new(body);
+    r.u16()?;
+    r.take(32)?;
+    r.vec8()?;
+    r.vec16()?;
+    r.vec8()?;
+    let (mut cid, mut rrc) = (None, false);
+    if r.is_empty() {
+        return Ok((cid, rrc));
+    }
+    let mut extensions = r.vec16()?;
+    while !extensions.is_empty() {
+        let typ = extensions.u16()?;
+        let mut data = extensions.vec16()?;
+        if typ == extension_type::CONNECTION_ID {
+            cid = Some(data.vec8()?.peek_rest().to_vec());
+        }
+        rrc |= typ == crate::dtls13_handshake::EXT_RRC;
+    }
+    Ok((cid, rrc))
 }
 
 #[cfg(test)]

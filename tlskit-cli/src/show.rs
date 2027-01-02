@@ -160,7 +160,7 @@ pub const FIELDS: &[(&str, Field, bool, &str)] = &[
         "ocsp-staple",
         Field::Detail(Fact::OcspStaple),
         true,
-        "the stapled OCSP response for the leaf as hex (empty when none); NOT decoded or verified",
+        "the stapled OCSP response for the leaf as hex (empty when none), the octets only",
     ),
     (
         "scts",

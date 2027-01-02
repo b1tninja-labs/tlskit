@@ -45,7 +45,8 @@
 //! # Not built here
 //!
 //! Resumption, renegotiation (a `HelloRequest` is answered with the `no_renegotiation` warning), the CBC suites,
-//! and the server role. Connection IDs (RFC 9146) are opt-in through [`Config::connection_id`]. Client certificates are built: [`Client::set_client_credentials`] and
+//! and the server role. Connection IDs (RFC 9146) are opt-in through [`Config::connection_id`], and with them the return
+//! routability check (RFC 9853) through [`Config::rrc`]. Client certificates are built: [`Client::set_client_credentials`] and
 //! [`Config::tls`]'s `certificate_request` policy (`docs/notes/clientauth.md`).
 //!
 //! # Record size back-off
@@ -69,6 +70,8 @@ use crate::dtls_cookie::{
 };
 use crate::dtls_frag::{self, Accepted, Fragment, Limits, Reassembler};
 use crate::dtls_timer::{self, Action, LIFETIME_EXPIRED, Lifetime, Retransmitter, Role};
+pub use crate::dtls13_handshake::PathOutcome;
+use crate::dtls13_handshake::{RRC_DEFAULT_TIMER_MS, RrcState};
 use crate::error::{Alert, Error, Result};
 use crate::record::{
     ContentType, DTLS_HEADER_LEN, DiscardReason, DtlsReceived, DtlsReceiver, DtlsSender,
@@ -127,6 +130,13 @@ pub struct Config {
     /// it leaves the association an ordinary DTLS 1.2 one ([`Client::connection_ids`] says which). At most 255 octets.
     /// Not offered by the engine [`Client::continue_after_client_hello`] resumes (the dual-stack hello is built elsewhere).
     pub connection_id: Option<Vec<u8>>,
+    /// Offer the `rrc` extension (RFC 9853 section 3; opt-in): the return routability check, which proves a peer's new
+    /// address. It needs `connection_id` (a client MUST offer both), so [`Client::new`] refuses `rrc` without it. See
+    /// [`Client::begin_path_validation`]. Not offered by [`Client::continue_after_client_hello`].
+    pub rrc: bool,
+    /// How long a return routability check waits for its answer, in milliseconds (RFC 9853 section 5.5: 1 s, the
+    /// default, when nothing is known of the round-trip time, else three of them).
+    pub rrc_timer_ms: u64,
     /// Offer `use_srtp` (RFC 5764; opt-in, `None` changes nothing on the wire). A server answer that was not offered
     /// ends the handshake. [`Client::use_srtp`] says what was agreed and [`Client::srtp_keying_material`] gives the
     /// keys. SRTP packets are the caller's and never enter this engine. Ignored by
@@ -143,6 +153,8 @@ impl Config {
         with_max_hello_verify_requests => max_hello_verify_requests: u8,
         with_reassembly => reassembly: Limits,
         with_connection_id => connection_id: Option<Vec<u8>>,
+        with_rrc => rrc: bool,
+        with_rrc_timer_ms => rrc_timer_ms: u64,
         with_use_srtp => use_srtp: Option<srtp::Offer>,
     }
 }
@@ -157,6 +169,8 @@ impl Default for Config {
             max_hello_verify_requests: DEFAULT_MAX_HELLO_VERIFY_REQUESTS,
             reassembly: Limits::default(),
             connection_id: None,
+            rrc: false,
+            rrc_timer_ms: RRC_DEFAULT_TIMER_MS,
             use_srtp: None,
         }
     }
@@ -191,6 +205,114 @@ fn validate_timer(t: &dtls_timer::Config) -> Result<()> {
     Ok(())
 }
 
+/// The return routability check (RFC 9853) of the two DTLS 1.2 engines, which hold `rrc`, `path_result`, `events`, `out`,
+/// `tx` and the handshake engine whose random octets make the cookies.
+macro_rules! rrc_methods {
+    () => {
+        /// True when both sides exchanged `rrc`, and so `connection_id` (RFC 9853 section 3).
+        #[must_use]
+        pub const fn rrc_negotiated(&self) -> bool {
+            self.rrc.is_some()
+        }
+
+        /// Starts a return routability check at `now_ms` (RFC 9853 section 5). `enhanced` (section 5.2) sends the
+        /// `path_challenge` on the current path with everything else, otherwise (section 5.1) it is the datagram of
+        /// `poll_path_probe`, which the caller sends to the **new** address, within three times the octets received
+        /// from it. The answer arrives as `Event::PathValidation`; so does the timer's expiry. The caller binds the new
+        /// address on `Validated`; [`crate::dtls13_assoc::PeerAddress`] and [`crate::dtls_assoc::AssociationTable`] do
+        /// all of this.
+        ///
+        /// # Errors
+        ///
+        /// [`Error::Invalid`] when `rrc` was not negotiated, the handshake is not complete or a check is under way;
+        /// the error of the random source.
+        pub fn begin_path_validation(&mut self, now_ms: u64, enhanced: bool) -> Result<()> {
+            if !self.is_established() {
+                return Err(Error::Invalid("the handshake is not complete"));
+            }
+            let Some(r) = self.rrc.as_mut() else {
+                return Err(Error::Invalid("rrc was not negotiated"));
+            };
+            let cookie = self.engine.rrc_cookie()?;
+            let tx = &mut self.tx;
+            if let Some(d) = r.begin(now_ms, cookie, enhanced, |m| seal_rrc(tx, m))? {
+                self.out.push_back(d);
+            }
+            Ok(())
+        }
+
+        /// The next datagram to send to the **new** address (a basic check's `path_challenge`).
+        pub fn poll_path_probe(&mut self) -> Option<Vec<u8>> {
+            self.rrc.as_mut()?.probe_out.pop_front()
+        }
+
+        /// The next datagram answering a `path_challenge`: it goes to the **source address of the datagram that brought
+        /// the challenge** (RFC 9853 section 5.4).
+        pub fn poll_path_response(&mut self) -> Option<Vec<u8>> {
+            self.rrc.as_mut()?.reply_out.pop_front()
+        }
+
+        /// Whether the path a `path_challenge` arrives on is the preferred one (the default): `path_response`, otherwise
+        /// `path_drop` (RFC 9853 section 5.2).
+        pub fn set_current_path_preferred(&mut self, preferred: bool) {
+            if let Some(r) = self.rrc.as_mut() {
+                r.prefer_current = preferred;
+            }
+        }
+
+        pub(crate) fn take_path_outcome(&mut self) -> Option<PathOutcome> {
+            self.path_result.take()
+        }
+
+        fn rrc_deadline(&self) -> Option<u64> {
+            self.rrc.as_ref()?.deadline()
+        }
+
+        /// Both hellos carried `rrc`: the record layer learns the content type and the subprotocol starts.
+        fn enable_rrc(&mut self) {
+            if self.rrc.is_none() && self.engine.rrc_negotiated() {
+                self.rx.accept_return_routability();
+                self.rrc = Some(RrcState::new(self.rrc_timer_ms));
+            }
+        }
+
+        fn rrc_ended(&mut self, outcome: PathOutcome) {
+            self.path_result = Some(outcome);
+            self.events.push_back(Event::PathValidation(outcome));
+        }
+
+        fn rrc_timeout(&mut self, now_ms: u64) {
+            if let Some(outcome) = self.rrc.as_mut().and_then(|r| r.timeout(now_ms)) {
+                self.rrc_ended(outcome);
+            }
+        }
+
+        /// One authenticated `return_routability_check` message; ignored until the handshake is complete.
+        fn on_rrc(&mut self, message: &[u8]) -> Result<()> {
+            if !self.is_established() {
+                return Ok(());
+            }
+            let Some(r) = self.rrc.as_mut() else {
+                return Ok(());
+            };
+            let tx = &mut self.tx;
+            if let Some(outcome) = r.receive(message, |m| seal_rrc(tx, m))? {
+                self.rrc_ended(outcome);
+            }
+            Ok(())
+        }
+    };
+}
+pub(crate) use rrc_methods;
+
+/// One `return_routability_check` record in the current epoch, as a datagram of its own.
+pub(crate) fn seal_rrc(tx: &mut DtlsSender, message: &[u8]) -> Result<Vec<u8>> {
+    let mut datagram = Vec::new();
+    let epoch = tx.current_epoch();
+    tx.write_return_routability(epoch, message, &mut datagram)?;
+    Ok(datagram)
+}
+
 /// What a [`Client`] reports to the caller.
 #[derive(PartialEq, Eq)]
 #[non_exhaustive]
@@ -204,6 +326,8 @@ pub enum Event {
     Alert(Alert),
     /// The server's `close_notify` arrived (answered if we had not closed first): the association is over.
     Closed,
+    /// A return routability check ended (RFC 9853 section 5): see [`PathOutcome`].
+    PathValidation(PathOutcome),
 }
 
 impl core::fmt::Debug for Event {
@@ -214,6 +338,7 @@ impl core::fmt::Debug for Event {
             Self::ApplicationData(d) => write!(f, "ApplicationData({} octets)", d.len()),
             Self::Alert(a) => f.debug_tuple("Alert").field(a).finish(),
             Self::Closed => f.write_str("Closed"),
+            Self::PathValidation(o) => f.debug_tuple("PathValidation").field(o).finish(),
         }
     }
 }
@@ -286,6 +411,11 @@ pub struct Client<A: Authenticator> {
     epoch_advanced: bool,
     /// Set during a `handle_datagram`: a record that authenticated was newer than every one before it.
     newest_record: bool,
+    /// The return routability check (RFC 9853), when both sides exchanged `rrc`.
+    rrc: Option<RrcState>,
+    rrc_timer_ms: u64,
+    /// How the last check ended, for the caller-side address rule.
+    path_result: Option<PathOutcome>,
 }
 
 impl<A: Authenticator> core::fmt::Debug for Client<A> {
@@ -315,6 +445,7 @@ impl<A: Authenticator> Client<A> {
             config.tls,
             rng,
             config.connection_id.as_deref(),
+            config.rrc,
             config.use_srtp.as_ref(),
         )?;
         let mut tx = DtlsSender::new();
@@ -346,6 +477,9 @@ impl<A: Authenticator> Client<A> {
             peer_alert: None,
             epoch_advanced: false,
             newest_record: false,
+            rrc: None,
+            rrc_timer_ms: config.rrc_timer_ms,
+            path_result: None,
         };
         client.send_hello(now_ms)?;
         Ok(client)
@@ -406,9 +540,108 @@ impl<A: Authenticator> Client<A> {
             peer_alert: None,
             epoch_advanced: false,
             newest_record: false,
+            rrc: None,
+            rrc_timer_ms: config.rrc_timer_ms,
+            path_result: None,
         };
         client.send_hello(now_ms)?;
         Ok(client)
+    }
+
+    // The dual-stack client runs this engine through the cookie exchange before a ServerHello chooses it.
+
+    /// The same association, judged by `auth` from here on.
+    pub(crate) fn with_auth<B: Authenticator>(self, auth: B) -> Client<B> {
+        let Self {
+            auth: _,
+            engine,
+            lifetime,
+            tx,
+            rx,
+            reassembly,
+            timer,
+            cookie,
+            pmtu,
+            min_pmtu,
+            phase,
+            hello_seq,
+            server_replied,
+            finished,
+            flight,
+            out,
+            refusal_queued,
+            events,
+            future,
+            early,
+            peer_duplicate,
+            peer_alert,
+            epoch_advanced,
+            newest_record,
+            rrc,
+            rrc_timer_ms,
+            path_result,
+        } = self;
+        Client {
+            engine,
+            lifetime,
+            auth,
+            tx,
+            rx,
+            reassembly,
+            timer,
+            cookie,
+            pmtu,
+            min_pmtu,
+            phase,
+            hello_seq,
+            server_replied,
+            finished,
+            flight,
+            out,
+            refusal_queued,
+            events,
+            future,
+            early,
+            peer_duplicate,
+            peer_alert,
+            epoch_advanced,
+            newest_record,
+            rrc,
+            rrc_timer_ms,
+            path_result,
+        }
+    }
+
+    /// `message_seq` of the `ClientHello` last sent.
+    pub(crate) const fn hello_seq(&self) -> u16 {
+        self.hello_seq
+    }
+
+    /// The cookie of the `ClientHello` last sent.
+    pub(crate) fn cookie(&self) -> &[u8] {
+        self.cookie.cookie()
+    }
+
+    /// The server answered the `ClientHello` numbered `seq`, which carried `cookie`: the transcript is that one's, and
+    /// the server's message of the same number is next (RFC 6347 section 4.2.2).
+    pub(crate) fn answered_hello(&mut self, seq: u16, cookie: &[u8]) -> Result<()> {
+        let message = self.engine.dtls_client_hello(cookie, seq)?;
+        self.hello_seq = seq;
+        self.flight.clear();
+        Self::push_message(&mut self.flight, 0, &message)?;
+        self.reassembly.expect(seq);
+        Ok(())
+    }
+
+    /// The sequence number the next unprotected record gets.
+    pub(crate) fn epoch0_sequence(&self) -> u64 {
+        self.tx.next_sequence(0).unwrap_or(0)
+    }
+
+    /// Numbers the next unprotected record `sequence` when that is ahead.
+    pub(crate) fn skip_epoch0_sequence_to(&mut self, sequence: u64) -> Result<()> {
+        let next = self.epoch0_sequence().max(sequence);
+        self.tx.fast_forward_sequence(0, next)
     }
 
     /// The peer's `record_size_limit` (RFC 8449), once negotiated: no protected record sent to it holds more.
@@ -434,6 +667,8 @@ impl<A: Authenticator> Client<A> {
         self.newest_record
     }
 
+    rrc_methods!();
+
     /// Hands the negotiated CIDs to the record layers, before the first protected record is read or written.
     fn install_connection_ids(&mut self) -> Result<()> {
         // And `record_size_limit` (RFC 8449), negotiated by the same hello: both bind protected records only.
@@ -448,6 +683,7 @@ impl<A: Authenticator> Client<A> {
             self.rx.set_connection_id(&own)?;
             self.tx.set_connection_id(&peer)?;
         }
+        self.enable_rrc();
         Ok(())
     }
 
@@ -630,6 +866,7 @@ impl<A: Authenticator> Client<A> {
             [
                 self.timer.next_deadline(),
                 self.lifetime.deadline(self.finished),
+                self.rrc_deadline(),
             ]
             .into_iter()
             .flatten()
@@ -651,6 +888,7 @@ impl<A: Authenticator> Client<A> {
         if self.lifetime.expired(self.finished, now_ms) {
             return Err(self.expire());
         }
+        self.rrc_timeout(now_ms);
         let action = self.timer.handle_timeout(now_ms);
         if action == Action::Retransmit {
             self.back_off(self.timer.retransmits());
@@ -872,6 +1110,9 @@ impl<A: Authenticator> Client<A> {
             if self.is_closed() {
                 break;
             }
+        }
+        for message in opened.return_routability {
+            self.on_rrc(&message.0)?;
         }
         Ok(())
     }

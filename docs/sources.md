@@ -368,6 +368,11 @@ Added for resumption, client certificates and exporters (2026-12-13): RFC 2246 s
 5.5 and 5.8; RFC 5705 sections 1, 4 and 5; RFC 9266 section 2. Errata through `rfc_errata`: RFC 4492 (2389, 3652, 4783 verified, none touches
 the client signature), RFC 5705 (4395, notation), RFC 7627 (none).
 
+Added for the reported `CertificateRequest` (2027-01-01): RFC 2246 section 7.4.4 (`certificate_types<1..2^8-1>`, then
+`certificate_authorities<3..2^16-1>` of `DistinguishedName<1..2^16-1>`; no scheme list) and RFC 4346 section 7.4.4 (the same with
+`<0..2^16-1>`, an empty list meaning any certificate of the types), read with `rfc_read`. The decoder accepts the empty list in
+both versions.
+
 ## secp521r1 and the RFC 7919 groups (branch `groups`, 2026-12-05; reading record `docs/notes/groups.md`)
 
 - Read through `primarysource`: RFC 9846 §4.3.8.1, §4.3.8.2, §7.4.1 (`cite:` RFC 9846 §4.3.8.1 "Diffie-Hellman Parameters"; status
@@ -518,6 +523,8 @@ DTLS 1.3 Connection IDs (branch `dtls13rest`, 2026-12-06): RFC 9146 (PROPOSED ST
 sections 7 to 9. `docs/notes/dtls13-rest.md` section 5.
 
 DTLS 1.2 Connection IDs (branch `dtls12-cid`, 2026-12-19): RFC 9146 (PROPOSED STANDARD, 2022-03, current, updated by RFC 9853, no errata: `rfc_errata status=all`) read in full through `rfc_read` (RFC 9146 lines 102-610: sections 1 to 10, with section 3 paragraphs 4 to 12 for the extension and the receive rules, section 4 and Figures 1 to 3 for the record, section 5 to 5.3 for the three MAC and additional data forms, section 6 for the peer address update, section 7 Figure 4 for the example, section 10 for the code points: `connection_id` 54, `tls12_cid` 25, confirmed by `iana_search tls12_cid`: TLS ContentType 25, DTLS yes, RFC 9146). RFC 9853 outline only (`rfc_read RFC9853`: its DTLS 1.2 `rrc` subprotocol is not built, the open row says so). Not re-read for this work: RFC 6347 sections 4.1.2.1 and 4.1.2.6 beyond the notes of `docs/notes/dtls.md`. Nothing in this change is from memory; the one place the RFC leaves a choice (the strategy of section 6 condition three) is a decision in `docs/notes/dtls12-cid.md`. No third-party peer: the evidence is the crate's own roles and additional data and MAC input recomputed in the tests from the RFC's field list. `docs/notes/dtls12-cid.md`.
+
+DTLS 1.2 return routability check (branch `fan-rrc`, 2027-01-01): RFC 9853 (PROPOSED STANDARD, 2026-03, current, updates RFC 9146 and RFC 9147; `rfc_errata status=all`: none) through `rfc_read` (RFC 9853 lines 131-560: section 2 terms including the anti-amplification limit, section 3 the extension and 3.1, section 4 and Figure 1 the content type and messages, section 5 to 5.5 the procedure, section 6, section 7, section 8 up to 8.1). RFC 9146 `rfc_errata status=all`: none. Code points: `iana_lookup` TLS ExtensionType 61 `rrc` (CH, SH, DTLS only), TLS ContentType 27 `return_routability_check`. Not read for this change: sections 8.1 onward, 9, 10. Evidence: the crate's own roles and the record's additional data recomputed in a test; no third-party peer. `docs/notes/dtls12-cid.md`.
 
 DTLS dual-stack client and server (branch `dtls13rest`, 2026-12-06): RFC 9147 section 5.2 paragraphs 4 to 8 (RFC 9147 lines 1182-1237) and section 5.3 (1238-1312), read through
 `rfc_read`; DTLS 1.2 is RFC 6347 (obsolete by RFC 9147, which restates none of it: the DTLS 1.2 engines' own notes are relied on). `docs/notes/dtls13-rest.md` section 3.
@@ -845,8 +852,7 @@ what was read and what was not; the facts the code rests on:
   holds the list as an OCTET STRING) and section 3.3.1 (the ClientHello extension `signed_certificate_timestamp` has empty
   `extension_data`; a server sends SCTs only to a client that sent it). Its one verified erratum (eid 3686) is on section 4.2
   and does not touch these. RFC 6962 is used although obsolete because its extension and its certificate extension are the ones
-  deployed; RFC 9162 was **not read** beyond its status, and its `transparency_info` extension is not offered. SCT signature
-  verification (sections 3.1 and 3.4, not read) is not built.
+  deployed; RFC 9162 was **not read** beyond its status, and its `transparency_info` extension is not offered.
 * RFC 9846 section 4.5.1.1 (in TLS 1.3 the OCSP response and the SCTs travel in extensions of the CertificateEntry; in TLS 1.2
   and below an SCT list is a ServerHello extension), section 4.3 paragraphs 5 to 10 with table 1 (which lists only Recommended
   extensions, so `signed_certificate_timestamp` is not in it), section 4.5.1 paragraphs 7 and 8 (the order of the certificate
@@ -869,7 +875,7 @@ what was read and what was not; the facts the code rests on:
   length form), 10.1 (DER: the definite form in the fewest octets) and 10.2 (no constructed string encodings), and Rec. ITU-T
   X.680 (02/2021) clause 23.2 (OCTET STRING is universal 4): the one header `tlskit_pki::facts::octet_string_contents` reads.
 
-**Not read, and so not built:** RFC 6960 (an OCSP response is shown as octets and marked not decoded).
+RFC 6960 and SCT verification were not built here; they are cited under "SCT signatures and stapled OCSP responses".
 `record_size_limit` (RFC 8449) is built in the library since; the tool does not offer it. **Unverified:** no third-party peer was involved; the SCT lists and the stapled response
 of the tests are octets built in the tests from the structure definitions above.
 
@@ -1312,3 +1318,28 @@ such a ticket is a full handshake, and that the mode is compared for equality, a
   certificate. That a verdict must show it was checked, and the binding of the proof, are this crate's rules.
 - RFC 9345 section 4.1.3 paragraph 4 (read): with a delegated credential the CertificateVerify is verified with the key
   in the credential, not the one in the end-entity certificate, so the key search in the leaf does not find it.
+
+## SCT signatures and stapled OCSP responses (2027-01-01)
+
+Through `rfc_read` and `rfc_errata` (status all).
+
+* RFC 6962 (EXPERIMENTAL, obsoleted by RFC 9162): section 2.1.4 (a log signs with ECDSA P-256 or RSASSA-PKCS1-v1_5 with
+  SHA-256 and a key of at least 2048 bits), section 3.1 (`x509_entry(0)`, `precert_entry(1)`, the poison extension, the
+  precertificate signing certificate), section 3.2 (`signature_type` `certificate_timestamp(0)`, the `digitally-signed`
+  struct, `PreCert` of `issuer_key_hash` and `tbs_certificate`, `key_id` = SHA-256 of the DER `SubjectPublicKeyInfo`),
+  section 3.3 (the certificate and OCSP carriers), section 3.4 (`ASN.1Cert<1..2^24-1>` and the same `signed_entry` in the
+  Merkle leaf; the tree itself is not used), section 5.2 (clients MUST reject an SCT whose timestamp is in the future).
+  The `ASN.1Cert` length bound is section 3.1's. Errata: eid 3686 (verified, section 4.2), eid 4204 (reported, section
+  3.1: which certificate the precertificate chain's first one certifies) and eid 4286 (reported, section 3): none changes
+  what is verified here. Built in `tlskit_pki::ct`.
+* RFC 6960 (current; updated by RFC 8954 and RFC 9654, which concern the nonce, not sent here): section 3.2 (the six
+  acceptance requirements), section 4.2.2.1 (times), section 4.2.2.2 and 4.2.2.2.1 (authorised responders,
+  `id-pkix-ocsp-nocheck`), section 4.2.2.3 (the basic response), section 4.2.1 (`OCSPResponse`, `OCSPResponseStatus`,
+  `ResponseBytes`, `BasicOCSPResponse`, `ResponseData`, `ResponderID`, `SingleResponse`, `CertStatus`, `RevokedInfo`,
+  what `tlskit_pki::ocsp` walks for display; `CertID` is section 4.1.1's). Errata: 6 verified
+  (eid 6165, 6166, 6167: `KeyHash` is the SHA-1 of the key's `BIT STRING` value without the unused-bits octet, which
+  certpath and the tests follow; 5891, 7961, 7962 are ASN.1 module editorials), eid 5730 held (requests) and 5929
+  rejected.
+* **Unverified:** no third-party log, responder or tool was involved; every SCT and response of the tests is signed by the
+  tests with this workspace's signers. `x509_entry` and `precert_entry` have not been checked against an SCT of a real log.
+

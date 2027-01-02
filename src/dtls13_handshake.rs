@@ -739,6 +739,117 @@ struct Challenge {
     deadline: u64,
 }
 
+/// The subprotocol of RFC 9853, the same for DTLS 1.2 and 1.3: what differs is the record that carries a message, which
+/// the caller's `seal` writes.
+impl RrcState {
+    pub(crate) const fn new(timer_ms: u64) -> Self {
+        Self {
+            challenge: None,
+            probe_out: VecDeque::new(),
+            reply_out: VecDeque::new(),
+            prefer_current: true,
+            timer_ms,
+        }
+    }
+
+    /// Starts a return routability check with `cookie`, fresh random octets (RFC 9853 section 4 paragraph 3 and section 8
+    /// paragraph 2). A basic check's `path_challenge` waits in `probe_out` for the new address; an enhanced one's is
+    /// returned, for the current path.
+    ///
+    /// # Errors
+    ///
+    /// `Error::Invalid` when a check is already under way (the algorithms do not nest, section 5 paragraph 5); the
+    /// error of `seal`.
+    pub(crate) fn begin(
+        &mut self,
+        now: u64,
+        cookie: [u8; 8],
+        enhanced: bool,
+        seal: impl FnOnce(&[u8]) -> Result<Vec<u8>>,
+    ) -> Result<Option<Vec<u8>>> {
+        if self.challenge.is_some() {
+            return Err(Error::Invalid("a return routability check is under way"));
+        }
+        let mut m = alloc::vec![RRC_PATH_CHALLENGE];
+        m.extend_from_slice(&cookie);
+        let dg = seal(&m)?;
+        self.challenge = Some(Challenge {
+            cookie,
+            enhanced,
+            deadline: now.saturating_add(self.timer_ms),
+        });
+        if enhanced {
+            Ok(Some(dg))
+        } else {
+            self.probe_out.push_back(dg);
+            Ok(None)
+        }
+    }
+
+    pub(crate) fn deadline(&self) -> Option<u64> {
+        self.challenge.as_ref().map(|c| c.deadline)
+    }
+
+    /// `TimedOut`, once, when the check under way has run out of time.
+    pub(crate) fn timeout(&mut self, now: u64) -> Option<PathOutcome> {
+        self.challenge
+            .take_if(|c| now >= c.deadline)
+            .map(|_| PathOutcome::TimedOut)
+    }
+
+    /// One `return_routability_check` message (RFC 9853 section 4): the three types are understood, an unknown type is
+    /// ignored (paragraph 6), and a known one of the wrong length is `decode_error`. A challenge is answered into
+    /// `reply_out`; an answer to ours is the outcome.
+    ///
+    /// # Errors
+    ///
+    /// `Error::Alert(DecodeError)`; the error of `seal`.
+    pub(crate) fn receive(
+        &mut self,
+        data: &[u8],
+        seal: impl FnOnce(&[u8]) -> Result<Vec<u8>>,
+    ) -> Result<Option<PathOutcome>> {
+        let Some((&typ, rest)) = data.split_first() else {
+            return Err(Error::Alert(Alert::DecodeError));
+        };
+        if !matches!(typ, RRC_PATH_CHALLENGE | RRC_PATH_RESPONSE | RRC_PATH_DROP) {
+            return Ok(None);
+        }
+        let cookie: [u8; 8] = rest
+            .try_into()
+            .map_err(|_| Error::Alert(Alert::DecodeError))?;
+        if typ == RRC_PATH_CHALLENGE {
+            // Exactly one answer, at once, to the address the challenge came from (section 5.4).
+            let answer = if self.prefer_current {
+                RRC_PATH_RESPONSE
+            } else {
+                RRC_PATH_DROP
+            };
+            let mut m = alloc::vec![answer];
+            m.extend_from_slice(&cookie);
+            self.reply_out.push_back(seal(&m)?);
+            return Ok(None);
+        }
+        // An answer: valid only when it carries the cookie of the check under way (section 5.4).
+        let Some((expected, enhanced)) = self.challenge.as_ref().map(|c| (c.cookie, c.enhanced))
+        else {
+            return Ok(None);
+        };
+        if !ct::eq(&expected, &cookie) {
+            return Ok(None);
+        }
+        let outcome = match (typ, enhanced) {
+            (RRC_PATH_RESPONSE, false) => PathOutcome::Validated,
+            (RRC_PATH_RESPONSE, true) => PathOutcome::KeepOldPath,
+            (_, true) => PathOutcome::OldPathDropped,
+            // A path_drop answers an enhanced check only: to a basic one it is not valid and is discarded.
+            (_, false) => return Ok(None),
+        };
+        self.challenge = None;
+        Ok(Some(outcome))
+    }
+}
+
 /// What turns a received `NewSessionTicket` into a [`Ticket13`].
 pub(crate) struct TicketCtx {
     pub(crate) resumption_secret: Secret,
@@ -1024,23 +1135,15 @@ impl Conn {
 
     /// `rrc` was exchanged: the check is available (RFC 9853 section 3).
     pub(crate) fn enable_rrc(&mut self, timer_ms: u64) {
-        self.rrc = Some(RrcState {
-            challenge: None,
-            probe_out: VecDeque::new(),
-            reply_out: VecDeque::new(),
-            prefer_current: true,
-            timer_ms,
-        });
+        self.rrc = Some(RrcState::new(timer_ms));
     }
 
-    /// Starts a return routability check with `cookie`, fresh random octets (RFC 9853 section 4 paragraph 3 and section 8
-    /// paragraph 2). A basic check's `path_challenge` waits in `probe_out` for the new address, an enhanced one's goes out
-    /// on the current path with everything else.
+    /// Starts a return routability check; see [`RrcState::begin`]. An enhanced one goes out on the current path with
+    /// everything else.
     ///
     /// # Errors
     ///
-    /// `Error::Invalid` when `rrc` was not negotiated, the handshake is not complete or a check is already under way (the
-    /// algorithms do not nest, section 5 paragraph 5).
+    /// `Error::Invalid` when `rrc` was not negotiated, the handshake is not complete or a check is already under way.
     pub(crate) fn rrc_begin(&mut self, now: u64, cookie: [u8; 8], enhanced: bool) -> Result<()> {
         if self.phase != Phase::Established {
             return Err(Error::Invalid("the handshake is not complete"));
@@ -1048,99 +1151,37 @@ impl Conn {
         let Some(r) = self.rrc.as_mut() else {
             return Err(Error::Invalid("rrc was not negotiated"));
         };
-        if r.challenge.is_some() {
-            return Err(Error::Invalid("a return routability check is under way"));
-        }
-        let mut m = alloc::vec![RRC_PATH_CHALLENGE];
-        m.extend_from_slice(&cookie);
-        self.link.touch(now);
-        let dg = self.link.seal_rrc(&m)?;
-        let deadline = now.saturating_add(r.timer_ms);
-        r.challenge = Some(Challenge {
-            cookie,
-            enhanced,
-            deadline,
-        });
-        if enhanced {
-            self.link.push_out(dg);
-        } else {
-            r.probe_out.push_back(dg);
+        let link = &mut self.link;
+        link.touch(now);
+        if let Some(dg) = r.begin(now, cookie, enhanced, |m| link.seal_rrc(m))? {
+            link.push_out(dg);
         }
         Ok(())
     }
 
     /// The time the check in progress gives up, if one is.
     pub(crate) fn rrc_deadline(&self) -> Option<u64> {
-        self.rrc.as_ref()?.challenge.as_ref().map(|c| c.deadline)
+        self.rrc.as_ref()?.deadline()
     }
 
     /// Ends a check whose timer ran out (RFC 9853 section 5.1 step 5, 5.2 step 5).
     pub(crate) fn rrc_timeout(&mut self, now: u64) {
-        let Some(r) = self.rrc.as_mut() else {
-            return;
-        };
-        if r.challenge.as_ref().is_some_and(|c| now >= c.deadline) {
-            r.challenge = None;
-            self.path_result = Some(PathOutcome::TimedOut);
-            self.events
-                .push_back(Event::PathValidation(PathOutcome::TimedOut));
+        if let Some(outcome) = self.rrc.as_mut().and_then(|r| r.timeout(now)) {
+            self.path_result = Some(outcome);
+            self.events.push_back(Event::PathValidation(outcome));
         }
     }
 
-    /// One `return_routability_check` message (RFC 9853 section 4): the three types are understood, an unknown type is
-    /// ignored (paragraph 6), a known one of the wrong length is `decode_error`, and a record is ignored when `rrc` was not
-    /// negotiated ("MUST NOT use RRC unless both sides exchanged `rrc`", section 3).
+    /// One `return_routability_check` message; a record is ignored when `rrc` was not negotiated ("MUST NOT use RRC
+    /// unless both sides exchanged `rrc`", RFC 9853 section 3).
     fn on_rrc(&mut self, data: &[u8]) -> Result<()> {
         let Some(r) = self.rrc.as_mut() else {
             return Ok(());
         };
-        let Some((&typ, rest)) = data.split_first() else {
-            return Err(Error::Alert(Alert::DecodeError));
-        };
-        if !matches!(typ, RRC_PATH_CHALLENGE | RRC_PATH_RESPONSE | RRC_PATH_DROP) {
-            return Ok(());
-        }
-        let cookie: [u8; 8] = rest
-            .try_into()
-            .map_err(|_| Error::Alert(Alert::DecodeError))?;
-        #[allow(clippy::single_match_else)]
-        // the two arms are the two roles: responder and initiator
-        match typ {
-            RRC_PATH_CHALLENGE => {
-                // Exactly one answer, at once, to the address the challenge came from (section 5.4).
-                let answer = if r.prefer_current {
-                    RRC_PATH_RESPONSE
-                } else {
-                    RRC_PATH_DROP
-                };
-                let mut m = alloc::vec![answer];
-                m.extend_from_slice(&cookie);
-                let dg = self.link.seal_rrc(&m)?;
-                if let Some(r) = self.rrc.as_mut() {
-                    r.reply_out.push_back(dg);
-                }
-            }
-            _ => {
-                // An answer: valid only when it carries the cookie of the check under way (section 5.4).
-                let Some((expected, enhanced)) =
-                    r.challenge.as_ref().map(|c| (c.cookie, c.enhanced))
-                else {
-                    return Ok(());
-                };
-                if !ct::eq(&expected, &cookie) {
-                    return Ok(());
-                }
-                let outcome = match (typ, enhanced) {
-                    (RRC_PATH_RESPONSE, false) => PathOutcome::Validated,
-                    (RRC_PATH_RESPONSE, true) => PathOutcome::KeepOldPath,
-                    (_, true) => PathOutcome::OldPathDropped,
-                    // A path_drop answers an enhanced check only: to a basic one it is not valid and is discarded.
-                    (_, false) => return Ok(()),
-                };
-                r.challenge = None;
-                self.path_result = Some(outcome);
-                self.events.push_back(Event::PathValidation(outcome));
-            }
+        let link = &mut self.link;
+        if let Some(outcome) = r.receive(data, |m| link.seal_rrc(m))? {
+            self.path_result = Some(outcome);
+            self.events.push_back(Event::PathValidation(outcome));
         }
         Ok(())
     }

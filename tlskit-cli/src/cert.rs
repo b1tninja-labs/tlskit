@@ -37,6 +37,7 @@ pub fn spec() -> Spec {
     flags.extend(reach_flags());
     flags.extend(crate::pretls::flags());
     flags.extend(client_flags());
+    flags.extend(detail::check_flags());
     flags.extend(crate::observe::looking_flags());
     flags.push(Flag {
         name: "save",
@@ -50,7 +51,7 @@ pub fn spec() -> Spec {
     });
     Spec {
         name: "cert",
-        summary: "Show certificates: every certificate of a PEM or DER FILE (`-` is stdin), or the chain the server at HOST:PORT presents.\nSubject, issuer, validity, key, serial, names, SHA-256 fingerprints of the certificate and of its public key, and the --pin texts; for a server also the version, suite, group and signature scheme of the handshake.\nFor a server also the handshake detail: its extensions by name and code point, the stapled OCSP response (octets only: NOT decoded, NOT verified), signed certificate timestamps (decoded, NOT verified), a request for a client certificate, its supported_groups, a HelloRetryRequest, session ticket facts, and whether the chain is in issuing order by name. The server is asked for the staple and the timestamps unless --no-ocsp or --no-sct says otherwise.\nNOTHING IS TRUSTED OR VALIDATED: a server is only observed (one handshake, no application data, the handshake signature checked against the leaf key). `connect` is the command that decides trust.\nThe flags from --address on apply to HOST:PORT only.",
+        summary: "Show certificates: every certificate of a PEM or DER FILE (`-` is stdin), or the chain the server at HOST:PORT presents.\nSubject, issuer, validity, key, serial, names, SHA-256 fingerprints of the certificate and of its public key, and the --pin texts; for a server also the version, suite, group and signature scheme of the handshake.\nFor a server also the handshake detail: its extensions by name and code point, the stapled OCSP response (decoded; a status only when its signature and binding verify and it is current), signed certificate timestamps (verified only under the log keys of --sct-log-keys), a request for a client certificate, its supported_groups, a HelloRetryRequest, session ticket facts, and whether the chain is in issuing order by name. The server is asked for the staple and the timestamps unless --no-ocsp or --no-sct says otherwise.\nNOTHING IS TRUSTED OR VALIDATED: a server is only observed (one handshake, no application data, the handshake signature checked against the leaf key). `connect` is the command that decides trust.\nThe flags from --address on apply to HOST:PORT only.",
         positionals: &["FILE|HOST:PORT|-"],
         flags,
     }
@@ -158,6 +159,7 @@ fn file_inner(
         )));
     }
     let opts = ShowOpts::from_args(args, false, Stdout::Free).map_err(Failure::usage)?;
+    let checks = detail::Checks::from_args(args).map_err(Failure::usage)?;
     extra.push(("trust", Json::str("none")));
     let raw = read_input(path).map_err(|e| {
         let hint = if path != "-" && !path.contains(['/', '\\', ':']) && !args.flag("file") {
@@ -190,7 +192,7 @@ fn file_inner(
             ("event", Json::str("cert")),
             ("certificates", chain_json(&chain)),
         ];
-        members.extend(detail::chain_json_members(&chain));
+        members.extend(detail::chain_json_members(&chain, &checks));
         out.event(&Json::obj(members));
         return Ok(());
     }
@@ -205,7 +207,7 @@ fn file_inner(
         report.line(&l);
     }
     report.line("chain facts (by name only: nothing here is validated)");
-    for l in detail::chain_lines(&chain) {
+    for l in detail::chain_lines(&chain, &checks) {
         report.line(&l);
     }
     Ok(())
@@ -258,6 +260,7 @@ fn target_inner(
         )));
     }
     let opts = ShowOpts::from_args(args, true, Stdout::Free).map_err(Failure::usage)?;
+    let checks = detail::Checks::from_args(args).map_err(Failure::usage)?;
     let save = args.value("save");
     if save == Some("-") {
         return Err(Failure::usage(
@@ -277,7 +280,7 @@ fn target_inner(
         plain || out.json
     };
     crate::pretls::warn(out, &reach);
-    let seen = match observe_with(
+    let mut seen = match observe_with(
         &reach,
         &settings,
         timeout,
@@ -308,6 +311,7 @@ fn target_inner(
             return Err(e.failure);
         }
     };
+    seen.detail.checks = checks;
     extra.extend(address_json(seen.peer, seen.source));
     let mut connected = vec![("event", Json::str("connected"))];
     connected.extend(address_json(seen.peer, seen.source));
@@ -414,7 +418,7 @@ fn report_lines(target: &str, o: &Observation) -> Vec<String> {
     ));
     if !o.ocsp.is_empty() {
         v.push(format!(
-            "  ocsp         {} (NOT validated: the tool parses no OCSP response)",
+            "  ocsp         {} (NOT validated on this line: see OCSP staple)",
             o.ocsp
                 .iter()
                 .map(|(i, n)| format!("[{i}] {n} octets"))

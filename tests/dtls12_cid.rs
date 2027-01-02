@@ -17,6 +17,7 @@ use dtls_support::{client_with, dtls_config};
 use tls12_support::{P256, TestAuth, TestSigner, random};
 use tlskit::aead::Aead;
 use tlskit::aes::Aes;
+use tlskit::dtls::PathOutcome;
 use tlskit::dtls::{Client, Event};
 use tlskit::dtls_assoc::{AssociationTable, Delivery};
 use tlskit::dtls_server::{Config as ServerCfg, Server};
@@ -1193,10 +1194,382 @@ fn a_cid_nobody_issued_finds_no_association() {
 
 // ---- the matrix row ------------------------------------------------------------------------------------------------------
 
+// ---- RFC 9853: the return routability check ------------------------------------------------------------------------------
+
+const RRC: u8 = 27;
+
+fn rrc_client_cfg(cid: Option<&[u8]>) -> tlskit::dtls::Config {
+    let mut c = client_cfg(cid);
+    c.rrc = true;
+    c
+}
+
+fn rrc_server(address: &[u8], cid: Option<&[u8]>, seed: u64) -> Server {
+    let mut cfg = server_cfg(address, cid);
+    cfg.rrc = true;
+    Server::new(cfg, random(seed)).unwrap()
+}
+
+fn rrc_pair(client_cid: Option<&[u8]>, server_cid: Option<&[u8]>) -> (Client<TestAuth>, Server) {
+    let mut c = client_with(rrc_client_cfg(client_cid), 7);
+    let mut s = rrc_server(ADDRESS, server_cid, 0x5e57);
+    pump(&mut c, &mut s, &mut Wire::default());
+    while c.poll_event().is_some() {}
+    while s.poll_event().is_some() {}
+    (c, s)
+}
+
+fn give_rrc(t: &mut Table, key: &'static str, now: u64, d: &[u8]) -> Delivery {
+    t.handle_datagram(&key, now, d, || {
+        Ok(rrc_server(key.as_bytes(), Some(&SCID), 0x5e57 + now))
+    })
+    .unwrap()
+}
+
+/// A client at "A" connected to a table whose engines issue CIDs and answer `rrc`. The client wants no CID, or `CCID`.
+fn rrc_connected(client_cid: &[u8]) -> (Table, Client<TestAuth>) {
+    let mut t = Table::new(8).with_connection_id_len(SCID.len());
+    let mut c = client_with(rrc_client_cfg(Some(client_cid)), 7);
+    for _ in 0..64 {
+        let up = take_client(&mut c);
+        for d in &up {
+            give_rrc(&mut t, "A", 0, d);
+        }
+        let down = sent(&mut t);
+        for (_, d) in &down {
+            c.handle_datagram(0, d).unwrap();
+        }
+        if up.is_empty() && down.is_empty() {
+            break;
+        }
+    }
+    assert!(c.rrc_negotiated() && t.active(&"A").unwrap().rrc_negotiated());
+    events(&mut t);
+    while c.poll_event().is_some() {}
+    (t, c)
+}
+
+/// The client's answer to the one challenge in `out`, which must go to `to` and nowhere else.
+fn answer(c: &mut Client<TestAuth>, out: &[(&str, Vec<u8>)], to: &str) -> Vec<u8> {
+    assert_eq!(out.len(), 1, "one path_challenge");
+    assert_eq!(out[0].0, to);
+    c.handle_datagram(1, &out[0].1).unwrap();
+    assert_eq!(c.poll_event(), None, "a challenge is no event");
+    let reply = c.poll_path_response().expect("a path_response");
+    assert!(c.poll_path_response().is_none(), "exactly one");
+    assert!(c.poll_transmit().is_none(), "only on the challenge's path");
+    reply
+}
+
 #[test]
-#[ignore = "not implemented: the return routability check of RFC 9853 for DTLS 1.2 (the rrc extension and the rrc content type): the table here waits for the application's own proof (confirm_address)"]
-fn rrc_for_dtls12_proves_a_new_address_without_the_application() {}
+fn rrc_for_dtls12_proves_a_new_address_without_the_application() {
+    // The client wants a CID (the server's records are tls12_cid) and wants none (they keep the 13-octet header, and
+    // the content type return_routability_check is in the clear, RFC 9853 section 7.2).
+    for (client_cid, challenge_type) in [(&CCID[..], TLS12_CID), (&[][..], RRC)] {
+        let (mut t, mut c) = rrc_connected(client_cid);
+        let d = data(&mut c, b"one");
+        assert_eq!(give_rrc(&mut t, "B", 1, &d), Delivery::Existing);
+        assert_eq!(
+            events(&mut t),
+            [("A", Event::ApplicationData(b"one".to_vec()))]
+        );
+        assert_eq!(t.candidates().collect::<Vec<_>>(), [(&"A", &"B")]);
+        t.active_mut(&"A")
+            .unwrap()
+            .send_application_data(b"held back")
+            .unwrap();
+        let mut out = sent(&mut t);
+        // Application data stays on the old path; the challenge goes to the new one, within the limit.
+        assert_eq!(out.iter().map(|o| o.0).collect::<Vec<_>>(), ["B", "A"]);
+        assert!(out[0].1.len() <= 3 * d.len(), "anti-amplification");
+        assert_eq!(out[0].1[0], challenge_type);
+        assert_eq!(&out[0].1[3..5], &[0, 1], "protected: epoch 1");
+        out.truncate(1);
+        let reply = answer(&mut c, &out, "B");
+        assert_eq!(reply[0], TLS12_CID, "the server wants a CID");
+        assert_eq!(give_rrc(&mut t, "B", 2, &reply), Delivery::Existing);
+        assert!(t.active(&"A").is_none(), "proven: the association is B's");
+        assert!(t.active(&"B").unwrap().is_established());
+        assert_eq!(t.candidates().count(), 0);
+        assert_eq!(
+            events(&mut t),
+            [("B", Event::PathValidation(PathOutcome::Validated))]
+        );
+        t.active_mut(&"B")
+            .unwrap()
+            .send_application_data(b"to B")
+            .unwrap();
+        let out = sent(&mut t);
+        assert_eq!(out[0].0, "B");
+        c.handle_datagram(3, &out[0].1).unwrap();
+        assert_eq!(
+            c.poll_event(),
+            Some(Event::ApplicationData(b"to B".to_vec()))
+        );
+        // The CID still finds it.
+        let d = data(&mut c, b"two");
+        assert_eq!(give_rrc(&mut t, "B", 4, &d), Delivery::Existing);
+        assert_eq!(events(&mut t).len(), 1);
+    }
+}
+
+#[test]
+fn rrc_for_dtls12_does_not_move_for_an_answer_from_elsewhere_a_silent_address_or_an_occupied_one() {
+    // The answer arrives from another address than the one asked (RFC 9853 section 5 paragraph 5).
+    let (mut t, mut c) = rrc_connected(&CCID);
+    let d = data(&mut c, b"one");
+    give_rrc(&mut t, "B", 1, &d);
+    let reply = answer(&mut c, &sent(&mut t), "B");
+    give_rrc(&mut t, "C", 2, &reply);
+    assert!(t.active(&"A").is_some() && t.active(&"C").is_none());
+
+    // Nobody answers: after the timer the address is not bound, and a late answer is nothing.
+    let (mut t, mut c) = rrc_connected(&CCID);
+    let d = data(&mut c, b"one");
+    give_rrc(&mut t, "B", 1, &d);
+    let reply = answer(&mut c, &sent(&mut t), "B");
+    events(&mut t);
+    assert_eq!(t.next_deadline(), Some(1001), "RFC 9853 section 5.5: 1 s");
+    t.handle_timeout(1001);
+    assert_eq!(
+        events(&mut t),
+        [("A", Event::PathValidation(PathOutcome::TimedOut))]
+    );
+    assert_eq!(t.candidates().count(), 0);
+    give_rrc(&mut t, "B", 1002, &reply);
+    assert!(t.active(&"A").is_some() && t.active(&"B").is_none());
+    assert!(events(&mut t).is_empty());
+
+    // Another association is held at the proven address: it is not taken over.
+    let (mut t, mut c) = rrc_connected(&CCID);
+    let mut other = client_with(client_cfg(None), 99);
+    for _ in 0..64 {
+        for d in take_client(&mut other) {
+            give_rrc(&mut t, "B", 5, &d);
+        }
+        for (k, d) in sent(&mut t) {
+            assert_eq!(k, "B");
+            other.handle_datagram(5, &d).unwrap();
+        }
+    }
+    assert!(other.is_established());
+    events(&mut t);
+    let d = data(&mut c, b"one");
+    // A CID record is looked up by its CID wherever it comes from.
+    give_rrc(&mut t, "B", 6, &d);
+    let reply = answer(&mut c, &sent(&mut t), "B");
+    give_rrc(&mut t, "B", 7, &reply);
+    assert_eq!(t.len(), 2);
+    assert!(t.active(&"A").is_some());
+    t.active_mut(&"A")
+        .unwrap()
+        .send_application_data(b"still A")
+        .unwrap();
+    assert_eq!(sent(&mut t)[0].0, "A");
+}
+
+#[test]
+fn rrc_for_dtls12_checks_run_between_the_engines_in_every_cid_direction() {
+    let cid = [9u8, 8, 7];
+    // Without a CID in either direction rrc is still negotiated: both hellos carried `connection_id`.
+    for (cc, sc) in [(&cid[..], &cid[..]), (&[], &cid), (&cid, &[]), (&[], &[])] {
+        let (mut c, mut s) = rrc_pair(Some(cc), Some(sc));
+        assert!(c.rrc_negotiated() && s.rrc_negotiated());
+
+        // Basic, from each side: the challenge is for the new address.
+        c.begin_path_validation(10, false).unwrap();
+        assert!(c.begin_path_validation(10, false).is_err(), "no nesting");
+        assert!(c.poll_transmit().is_none());
+        let probe = c.poll_path_probe().unwrap();
+        assert_eq!(probe[0], if sc.is_empty() { RRC } else { TLS12_CID });
+        s.handle_datagram(11, &probe).unwrap();
+        let reply = s.poll_path_response().unwrap();
+        assert!(s.poll_transmit().is_none());
+        // A replayed challenge is not answered again.
+        s.handle_datagram(12, &probe).unwrap();
+        assert!(s.poll_path_response().is_none());
+        c.handle_datagram(13, &reply).unwrap();
+        assert_eq!(
+            c.poll_event(),
+            Some(Event::PathValidation(PathOutcome::Validated)),
+            "{cc:?} {sc:?}"
+        );
+
+        // Enhanced: on the current path; path_response when it is still preferred, else path_drop.
+        for (preferred, outcome) in [
+            (true, PathOutcome::KeepOldPath),
+            (false, PathOutcome::OldPathDropped),
+        ] {
+            c.set_current_path_preferred(preferred);
+            s.begin_path_validation(20, true).unwrap();
+            assert!(s.poll_path_probe().is_none());
+            c.handle_datagram(21, &take_server(&mut s)[0]).unwrap();
+            s.handle_datagram(22, &c.poll_path_response().unwrap())
+                .unwrap();
+            assert_eq!(s.poll_event(), Some(Event::PathValidation(outcome)));
+        }
+
+        // The timer.
+        s.begin_path_validation(1000, false).unwrap();
+        assert_eq!(s.next_deadline().map(|d| d <= 2000), Some(true));
+        s.handle_timeout(2000).unwrap();
+        assert_eq!(
+            s.poll_event(),
+            Some(Event::PathValidation(PathOutcome::TimedOut))
+        );
+    }
+}
+
+#[test]
+fn rrc_for_dtls12_is_negotiated_only_beside_connection_id_and_only_when_both_ask() {
+    let cid = [1u8, 2];
+    // A client MUST offer connection_id with rrc.
+    assert!(Client::new(rrc_client_cfg(None), random(1), TestAuth::default(), 0).is_err());
+    assert!(!tlskit::dtls::Config::default().rrc);
+    for (name, client_rrc, server_rrc, server_cid) in [
+        ("the server does not", true, false, Some(&cid[..])),
+        ("the client does not", false, true, Some(&cid[..])),
+        ("the server answers no connection_id", true, true, None),
+    ] {
+        let mut ccfg = client_cfg(Some(&cid));
+        ccfg.rrc = client_rrc;
+        let mut scfg = server_cfg(ADDRESS, server_cid);
+        scfg.rrc = server_rrc;
+        let mut c = client_with(ccfg, 7);
+        let mut s = Server::new(scfg, random(0x5e57)).unwrap();
+        pump(&mut c, &mut s, &mut Wire::default());
+        assert!(c.is_established() && s.is_established(), "{name}");
+        assert!(!c.rrc_negotiated() && !s.rrc_negotiated(), "{name}");
+        assert!(c.begin_path_validation(1, false).is_err(), "{name}");
+        assert!(s.begin_path_validation(1, false).is_err(), "{name}");
+    }
+
+    // An answer nobody asked for, and one with data.
+    for (offer, ext, alert) in [
+        (false, &[0x00, 61, 0x00, 0x00][..], &[2, 110]),
+        (true, &[0x00, 61, 0x00, 0x01, 0x00][..], &[2, 50]),
+    ] {
+        let mut cfg = client_cfg(Some(&cid));
+        cfg.rrc = offer;
+        let mut c = client_with(cfg, 7);
+        let mut s = server(Some(&cid));
+        for _ in 0..2 {
+            for d in take_client(&mut c) {
+                s.handle_datagram(0, &d).unwrap();
+            }
+            let flight = take_server(&mut s);
+            if flight[0][13] == 2 {
+                assert!(
+                    c.handle_datagram(1, &add_server_hello_extension(&flight[0], ext))
+                        .is_err()
+                );
+            } else {
+                for d in flight {
+                    c.handle_datagram(0, &d).unwrap();
+                }
+            }
+        }
+        assert!(c.is_closed());
+        assert_eq!(&take_client(&mut c).concat()[13..], alert);
+    }
+}
 
 #[test]
 #[ignore = "not implemented: RFC 9146 section 5.2, the CID MAC for block ciphers with encrypt-then-MAC (RFC 7366): the record layer has no encrypt-then-MAC at all"]
 fn the_cid_mac_of_section_5_2_for_encrypt_then_mac_cbc() {}
+
+#[test]
+fn rrc_for_dtls12_is_answered_by_the_dual_stack_server() {
+    use tlskit::dtls_dual::Server as Dual;
+    let mut cfg = server_cfg(ADDRESS, Some(&SCID));
+    cfg.rrc = true;
+    let s12 = Server::new(cfg, random(0x5e57)).unwrap();
+    let mut s = Dual::<NoDtls13>::new(None, Some(s12)).unwrap();
+    let mut c = client_with(rrc_client_cfg(Some(&CCID)), 7);
+    for _ in 0..64 {
+        for d in take_client(&mut c) {
+            s.handle_datagram(0, &d).unwrap();
+        }
+        while let Some(d) = s.poll_transmit() {
+            c.handle_datagram(0, &d).unwrap();
+        }
+    }
+    assert!(c.is_established() && c.connection_ids().is_some());
+    assert!(c.rrc_negotiated() && s.rrc_negotiated());
+    s.begin_path_validation(1, false).unwrap();
+    let probe = s.poll_path_probe().expect("a path_challenge");
+    c.handle_datagram(1, &probe).unwrap();
+    let answer = c.poll_path_response().expect("a path_response");
+    s.handle_datagram(2, &answer).unwrap();
+    assert!(std::iter::from_fn(|| s.poll_event()).any(|e| e
+        == tlskit::dtls_dual::Event::Dtls13(tlskit::dtls13_client::Event::PathValidation(
+            PathOutcome::Validated
+        ))));
+}
+
+/// The signer type of a dual-stack server without a DTLS 1.3 engine.
+struct NoDtls13;
+
+impl tlskit::dtls13_server::Signer for NoDtls13 {
+    fn scheme(&self) -> tlskit::auth::SignatureScheme {
+        unreachable!("no DTLS 1.3 engine")
+    }
+
+    fn sign(&mut self, _: &[u8]) -> tlskit::error::Result<Vec<u8>> {
+        unreachable!("no DTLS 1.3 engine")
+    }
+}
+
+/// A handshake beside an association belongs to the address it came from: it does not follow the association to the
+/// address that one proves (RFC 6347 section 4.2.8, RFC 9853 section 5).
+#[test]
+fn rrc_for_dtls12_a_move_leaves_a_newcomers_handshake_at_its_address() {
+    let (mut t, mut c) = rrc_connected(&CCID);
+    let other_cid = [0x77u8; SCID.len()];
+    let mut newcomer = client_with(client_cfg(None), 99);
+    let give_new = |t: &mut Table, d: &[u8]| {
+        t.handle_datagram(&"A", 5, d, || {
+            Ok(Server::new(server_cfg(b"A", Some(&other_cid)), random(0x77)).unwrap())
+        })
+        .unwrap()
+    };
+    // Up to the server's flight for the newcomer, which is held back.
+    let mut held = Vec::new();
+    while !t.has_pending(&"A") {
+        for d in take_client(&mut newcomer) {
+            give_new(&mut t, &d);
+        }
+        held = sent(&mut t);
+        if !t.has_pending(&"A") {
+            for (_, d) in &held {
+                newcomer.handle_datagram(5, d).unwrap();
+            }
+        }
+    }
+
+    // The association moves to "B".
+    let d = data(&mut c, b"one");
+    give_rrc(&mut t, "B", 6, &d);
+    let reply = answer(&mut c, &sent(&mut t), "B");
+    give_rrc(&mut t, "B", 7, &reply);
+    assert!(t.active(&"B").is_some());
+
+    // The newcomer completes where it is.
+    for _ in 0..64 {
+        for (k, d) in held.drain(..) {
+            assert_eq!(k, "A");
+            newcomer.handle_datagram(8, &d).unwrap();
+        }
+        for d in take_client(&mut newcomer) {
+            give_new(&mut t, &d);
+        }
+        held = sent(&mut t);
+        if held.is_empty() {
+            break;
+        }
+    }
+    assert!(newcomer.is_established());
+    assert_eq!(t.len(), 2);
+    assert!(t.active(&"A").is_some_and(Server::is_established));
+    assert!(t.active(&"B").is_some_and(Server::is_established));
+}

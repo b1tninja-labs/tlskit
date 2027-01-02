@@ -3115,9 +3115,8 @@ mod dual {
                     };
                     seq = next_seq.unwrap_or(seq + 1);
                     for t in some_types() {
-                        // The type on its way is permitted here, and so are a HelloRequest to a client and a ServerHello
-                        // before any answer (a server need not ask for a cookie).
-                        if next_type == Some(t) || (client && (t == 0 || (k == 0 && t == 2))) {
+                        // The type on its way is permitted here, and so is a HelloRequest to a client.
+                        if next_type == Some(t) || (client && t == 0) {
                             continue;
                         }
                         let mut l = Link::new(v);
@@ -3159,5 +3158,136 @@ mod dual {
             }
         }
         report(&failures);
+    }
+
+    /// One forged datagram reaches the client before anything the server says, and the handshake completes as if it had
+    /// not.
+    fn survives(v: Version, what: &str, forged: &[u8], failures: &mut Vec<String>) {
+        let mut l = Link::new(v);
+        l.collect();
+        let r = l.c.handle_datagram(0, forged);
+        if r.is_err() || !l.finish() || l.c.version() != Some(v) {
+            failures.push(format!("{v:?} {what}: {r:?}, version {:?}", l.c.version()));
+        }
+    }
+
+    #[test]
+    fn a_dual_stack_client_ignores_what_no_server_would_answer_with() {
+        // RFC 6347 section 4.1.2.7 and RFC 9147 section 4.5.2: an invalid record is discarded.
+        let hs = |t, len, seq, offset, body: &[u8]| {
+            plain_record(
+                22,
+                0xFEFD,
+                0x1000,
+                &dtls_fragment(t, len, seq, offset, body),
+            )
+        };
+        let whole = |t, seq, body: &[u8]| hs(t, body.len(), seq, 0, body);
+        // A HelloVerifyRequest and a ServerHello that are well formed, where only the header is wrong.
+        let hvr = [0xFE, 0xFF, 4, 1, 2, 3, 4];
+        let mut sh = vec![0xFE, 0xFD];
+        sh.extend_from_slice(&[7; 32]);
+        sh.extend_from_slice(&[0, 0xC0, 0x2B, 0]);
+        let mut late_epoch = whole(3, 0, &hvr);
+        late_epoch[4] = 1;
+        let mut trailing = sh.clone();
+        trailing.extend_from_slice(&[0, 0, 0]);
+        let mut protected = vec![0x2F, 0, 0, 0, 40];
+        protected.extend_from_slice(&[0x5A; 40]);
+        let mut cases: Vec<(String, Vec<u8>)> = vec![
+            ("empty ServerHello".into(), whole(2, 0, &[])),
+            ("cut ServerHello".into(), whole(2, 0, &sh[..20])),
+            (
+                "ServerHello with a trailing octet".into(),
+                whole(2, 0, &trailing),
+            ),
+            ("ServerHello at message_seq 3".into(), whole(2, 3, &sh)),
+            ("ServerHello at epoch 1".into(), {
+                let mut d = whole(2, 0, &sh);
+                d[4] = 1;
+                d
+            }),
+            (
+                "HelloVerifyRequest at message_seq 3".into(),
+                whole(3, 3, &hvr),
+            ),
+            ("HelloVerifyRequest at epoch 1".into(), late_epoch),
+            (
+                "part of a HelloVerifyRequest".into(),
+                hs(3, 40, 0, 0, &hvr[..3]),
+            ),
+            ("part of a ServerHello".into(), hs(2, 200, 0, 0, &sh[..10])),
+            ("a protected record".into(), protected),
+            (
+                "a fatal alert".into(),
+                plain_record(21, 0xFEFD, 0x1000, &[2, 40]),
+            ),
+            (
+                "a ChangeCipherSpec".into(),
+                plain_record(20, 0xFEFD, 0x1000, &[1]),
+            ),
+        ];
+        for t in [0, 1, 4, 8, 11, 12, 13, 14, 15, 16, 20, 22, 24] {
+            cases.push((format!("empty message of type {t}"), whole(t, 0, &[])));
+        }
+        let mut failures = Vec::new();
+        for v in [Version::Dtls12, Version::Dtls13] {
+            for (what, d) in &cases {
+                survives(v, what, d, &mut failures);
+            }
+        }
+        report(&failures);
+    }
+
+    #[test]
+    fn a_forged_piece_does_not_keep_a_fragmented_server_hello_out() {
+        let mut l = Link::new(Version::Dtls13);
+        l.collect();
+        let hello = l.to_s.pop_front().unwrap();
+        l.s.handle_datagram(0, &hello).unwrap();
+        l.collect();
+        // The server's first record, its ServerHello, cut in two.
+        let first = l.to_c.pop_front().unwrap();
+        let end = 13 + usize::from(u16::from_be_bytes([first[11], first[12]]));
+        let (message, body) = (&first[13..end], &first[25..end]);
+        assert_eq!(message[0], 2);
+        let half = body.len() / 2;
+        let piece = |record, len, offset, part: &[u8]| {
+            plain_record(22, 0xFEFD, record, &dtls_fragment(2, len, 0, offset, part))
+        };
+        let forged = piece(0x1000, body.len() + 1, 0, &[0; 8]);
+        l.c.handle_datagram(0, &forged).unwrap();
+        l.c.handle_datagram(0, &piece(0, body.len(), 0, &body[..half]))
+            .unwrap();
+        let mut second = piece(1, body.len(), half, &body[half..]);
+        second.extend_from_slice(&first[end..]);
+        l.c.handle_datagram(0, &second).unwrap();
+        assert_eq!(l.c.version(), Some(Version::Dtls13));
+        assert!(l.finish());
+    }
+
+    #[test]
+    fn a_dual_stack_client_takes_a_first_flight_in_any_order() {
+        // The ServerHello decides the version; what overtakes it is kept for the engine.
+        for v in [Version::Dtls12, Version::Dtls13] {
+            let mut l = Link::new(v);
+            for _ in 0..200 {
+                l.collect();
+                let flight: Vec<_> = l.to_c.drain(..).collect();
+                for d in flight.iter().rev() {
+                    l.c.handle_datagram(0, d).unwrap();
+                }
+                l.collect();
+                let back: Vec<_> = l.to_s.drain(..).collect();
+                if flight.is_empty() && back.is_empty() {
+                    break;
+                }
+                for d in &back {
+                    l.s.handle_datagram(0, d).unwrap();
+                }
+            }
+            assert!(l.c.is_established() && l.s.is_established(), "{v:?}");
+            assert_eq!(l.c.version(), Some(v));
+        }
     }
 }

@@ -339,6 +339,7 @@ pub fn observe_with(
             staples: rec.staples.clone(),
             chain: rec.chain.clone(),
             ticket_wait_ms: waited.map(|w| u64::try_from(w.as_millis()).unwrap_or(u64::MAX)),
+            checks: detail::Checks::now(),
         },
     })
 }

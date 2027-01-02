@@ -33,12 +33,12 @@ pub fn client_flags() -> Vec<Flag> {
         Flag {
             name: "ocsp",
             value: None,
-            help: "ask the server to staple an OCSP response (status_request, RFC 6066 section 8); its size is shown and it is NOT validated (the tool parses no OCSP response)",
+            help: "ask the server to staple an OCSP response (status_request, RFC 6066 section 8); `cert` and `connect` decode and judge it in the handshake detail; it does not change what is trusted",
         },
         Flag {
             name: "sct",
             value: None,
-            help: "ask the server for Signed Certificate Timestamps in the handshake (signed_certificate_timestamp, RFC 6962 section 3.3.1); they are decoded and shown and NOT verified (the tool knows no log)",
+            help: "ask the server for Signed Certificate Timestamps in the handshake (signed_certificate_timestamp, RFC 6962 section 3.3.1); they are decoded and shown, and verified only under the log keys of --sct-log-keys",
         },
         Flag {
             name: "min-version",

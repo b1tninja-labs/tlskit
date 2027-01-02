@@ -25,7 +25,9 @@ use crate::record::{
     ContentType, DTLS_HEADER_LEN, DTLS12_VERSION, Entropy, MAX_PLAINTEXT_LEN,
     RECORD_SIZE_LIMIT_MIN, RecordVersionPolicy, TLS12_MAX_CIPHERTEXT_LEN, dtls_version_accepted,
 };
-use crate::record_tls12::{Aad, TLS12_CID, Tls12Cipher, Tls12WriteKeys, entropy_ref};
+use crate::record_tls12::{
+    Aad, RETURN_ROUTABILITY_CHECK, TLS12_CID, Tls12Cipher, Tls12WriteKeys, entropy_ref,
+};
 
 /// The largest 48-bit sequence number.
 const MAX_SEQUENCE: u64 = (1 << 48) - 1;
@@ -502,7 +504,36 @@ impl DtlsSender {
         data: &[u8],
         out: &mut Vec<u8>,
     ) -> Result<()> {
-        if data.is_empty() && ct != ContentType::ApplicationData {
+        self.write_typed(epoch, Some(ct), data, out)
+    }
+
+    /// Appends one `return_routability_check` record (RFC 9853 section 4) in `epoch`, which must be a protected one.
+    ///
+    /// # Errors
+    ///
+    /// As [`DtlsSender::write`]; `Error::Invalid` for a plaintext epoch (the message MUST be encrypted).
+    pub(crate) fn write_return_routability(
+        &mut self,
+        epoch: u16,
+        data: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        if epoch == 0 {
+            return Err(Error::Invalid("a return routability check is protected"));
+        }
+        self.write_typed(epoch, None, data, out)
+    }
+
+    /// [`DtlsSender::write`], `None` being `return_routability_check`.
+    fn write_typed(
+        &mut self,
+        epoch: u16,
+        ct: Option<ContentType>,
+        data: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        let type_octet = ct.map_or(RETURN_ROUTABILITY_CHECK, ContentType::to_u8);
+        if data.is_empty() && ct != Some(ContentType::ApplicationData) {
             return Err(Error::Invalid("zero-length fragment"));
         }
         if data.len() > MAX_PLAINTEXT_LEN {
@@ -537,7 +568,7 @@ impl DtlsSender {
             return Err(Error::TooLong("sequence number would wrap"));
         }
         let protected_cid = cid.filter(|_| e.cipher.is_some());
-        let (outer, record_cid) = protected_cid.map_or((ct.to_u8(), &[][..]), |c| (TLS12_CID, c));
+        let (outer, record_cid) = protected_cid.map_or((type_octet, &[][..]), |c| (TLS12_CID, c));
         let version = if e.cipher.is_some() {
             DTLS12_VERSION
         } else {
@@ -560,7 +591,7 @@ impl DtlsSender {
                 // additional data (section 5), and the outer type is tls12_cid.
                 let mut inner = Vec::with_capacity(data.len() + 1 + padding);
                 inner.extend_from_slice(data);
-                inner.push(ct.to_u8());
+                inner.push(type_octet);
                 inner.resize(inner.len() + padding, 0);
                 c.seal_aad(
                     &Aad::Cid {
@@ -572,7 +603,7 @@ impl DtlsSender {
                     entropy_ref(&mut self.entropy),
                     out,
                 )
-            } else {
+            } else if let Some(ct) = ct {
                 c.seal(
                     seq64,
                     ct,
@@ -581,6 +612,12 @@ impl DtlsSender {
                     entropy_ref(&mut self.entropy),
                     out,
                 )
+            } else {
+                let aad = Aad::Rrc {
+                    seq: seq64,
+                    version: DTLS12_VERSION,
+                };
+                c.seal_aad(&aad, data, entropy_ref(&mut self.entropy), out)
             }
         } else {
             out.extend_from_slice(data);
@@ -685,6 +722,29 @@ pub struct DatagramOutput {
     pub records: Vec<DtlsReceived>,
     /// One entry per discarded record (a malformed tail counts once).
     pub discarded: Vec<DiscardReason>,
+    /// The `return_routability_check` messages (RFC 9853), accepted only by a receiver an engine told that `rrc` was
+    /// negotiated; they are not among `records`.
+    pub(crate) return_routability: Vec<RrcMessage>,
+}
+
+/// The plaintext of a `return_routability_check` record. Its `Debug` shows the length only.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct RrcMessage(pub(crate) Vec<u8>);
+
+impl core::fmt::Debug for RrcMessage {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "RrcMessage({} octets)", self.0.len())
+    }
+}
+
+impl DatagramOutput {
+    fn accept(&mut self, (record, rrc): (DtlsReceived, bool)) {
+        if rrc {
+            self.return_routability.push(RrcMessage(record.data));
+        } else {
+            self.records.push(record);
+        }
+    }
 }
 
 /// The receiving half of a DTLS 1.2 association: per-epoch keys and replay windows.
@@ -708,6 +768,8 @@ pub struct DtlsReceiver {
     newest_in_last: bool,
     /// `record_size_limit` (RFC 8449 section 4) for protected records, once negotiated: this endpoint's own.
     record_limit: Option<usize>,
+    /// `rrc` was negotiated: the content type `return_routability_check` is known in protected records.
+    rrc: bool,
 }
 
 impl core::fmt::Debug for DtlsReceiver {
@@ -742,6 +804,7 @@ impl DtlsReceiver {
             cid: None,
             newest: None,
             newest_in_last: false,
+            rrc: false,
         }
     }
 
@@ -835,7 +898,14 @@ impl DtlsReceiver {
             newest: None,
             newest_in_last: false,
             record_limit: None,
+            rrc: false,
         })
+    }
+
+    /// Accepts `return_routability_check` records from now on: both sides exchanged `rrc` (RFC 9853 section 3). Until
+    /// then their content type is as unknown as any other.
+    pub(crate) fn accept_return_routability(&mut self) {
+        self.rrc = true;
     }
 
     /// The newest epoch.
@@ -886,15 +956,16 @@ impl DtlsReceiver {
     pub fn open_datagram(&mut self, datagram: &[u8]) -> DatagramOutput {
         let mut out = DatagramOutput::default();
         self.newest_in_last = false;
-        if let Some(cid) = self.cid.clone() {
-            self.open_datagram_cid(datagram, &cid, &mut out);
+        if self.cid.is_some() || self.rrc {
+            let cid = self.cid.clone().unwrap_or_default();
+            self.open_datagram_framed(datagram, &cid, &mut out);
             return out;
         }
         for item in split_datagram(datagram) {
             match item {
                 Err(_) => out.discarded.push(DiscardReason::Malformed),
-                Ok((h, fragment)) => match self.open_record(&h, fragment) {
-                    Ok(r) => out.records.push(r),
+                Ok((h, fragment)) => match self.open_record(&h, fragment, false) {
+                    Ok(r) => out.accept(r),
                     Err(why) => out.discarded.push(why),
                 },
             }
@@ -902,12 +973,15 @@ impl DtlsReceiver {
         out
     }
 
-    /// [`DtlsReceiver::open_datagram`] when a CID is expected: the records are framed by their type, a `tls12_cid`
-    /// record having the CID between the sequence number and the length (RFC 9146 section 4, Figure 3).
-    fn open_datagram_cid(&mut self, datagram: &[u8], cid: &[u8], out: &mut DatagramOutput) {
+    /// [`DtlsReceiver::open_datagram`] when a CID is expected or `rrc` was negotiated: the records are framed by their
+    /// type. A `tls12_cid` record has the CID between the sequence number and the length (RFC 9146 section 4, Figure 3);
+    /// a `return_routability_check` record without a CID (the direction of an empty one) has the 13-octet header. An
+    /// empty `cid` means none is expected.
+    fn open_datagram_framed(&mut self, datagram: &[u8], cid: &[u8], out: &mut DatagramOutput) {
         let mut rest = datagram;
         while !rest.is_empty() {
-            let is_cid = rest[0] == TLS12_CID;
+            let is_cid = rest[0] == TLS12_CID && !cid.is_empty();
+            let is_rrc = self.rrc && rest[0] == RETURN_ROUTABILITY_CHECK;
             let head = DTLS_HEADER_LEN + if is_cid { cid.len() } else { 0 };
             let Some(h) = rest.get(..head) else {
                 out.discarded.push(DiscardReason::Malformed);
@@ -917,7 +991,7 @@ impl DtlsReceiver {
             let mut fixed = [0u8; DTLS_HEADER_LEN];
             fixed[..11].copy_from_slice(&h[..11]);
             fixed[11..].copy_from_slice(&h[head - 2..]);
-            if is_cid {
+            if is_cid || is_rrc {
                 fixed[0] = ContentType::ApplicationData.to_u8();
             }
             let Ok(header) = parse_dtls_header(&fixed) else {
@@ -937,7 +1011,8 @@ impl DtlsReceiver {
                     out.discarded.push(DiscardReason::WrongConnectionId);
                     return;
                 }
-            } else if header.epoch != 0
+            } else if !cid.is_empty()
+                && header.epoch != 0
                 && self
                     .epochs
                     .iter()
@@ -946,10 +1021,10 @@ impl DtlsReceiver {
                 // RFC 9146 section 3 paragraph 11: a protected record without the CID where one is expected.
                 Err(DiscardReason::ConnectionIdMismatch)
             } else {
-                self.open_record(&header, fragment)
+                self.open_record(&header, fragment, is_rrc)
             };
             match outcome {
-                Ok(r) => out.records.push(r),
+                Ok(r) => out.accept(r),
                 Err(why) => out.discarded.push(why),
             }
             rest = &rest[end..];
@@ -963,7 +1038,7 @@ impl DtlsReceiver {
         h: &DtlsHeader,
         cid: &[u8],
         fragment: &[u8],
-    ) -> core::result::Result<DtlsReceived, DiscardReason> {
+    ) -> core::result::Result<(DtlsReceived, bool), DiscardReason> {
         let newest_epoch = self.current_epoch();
         if !dtls_version_accepted(self.policy, h.epoch, self.negotiated, h.version) {
             return Err(DiscardReason::BadVersion);
@@ -1008,7 +1083,12 @@ impl DtlsReceiver {
         let Some(at) = inner.iter().rposition(|b| *b != 0) else {
             return Err(DiscardReason::Malformed);
         };
-        let content_type = ContentType::from_u8(inner[at]).ok_or(DiscardReason::Malformed)?;
+        let rrc = self.rrc && inner[at] == RETURN_ROUTABILITY_CHECK;
+        let content_type = if rrc {
+            ContentType::ApplicationData // not used: the message does not go out as a record
+        } else {
+            ContentType::from_u8(inner[at]).ok_or(DiscardReason::Malformed)?
+        };
         inner.truncate(at);
         if inner.is_empty() && content_type != ContentType::ApplicationData {
             return Err(DiscardReason::Malformed);
@@ -1019,21 +1099,25 @@ impl DtlsReceiver {
             self.newest = Some(key);
             self.newest_in_last = true;
         }
-        Ok(DtlsReceived {
-            repeat: false,
-            epoch: h.epoch,
-            sequence: h.sequence,
-            content_type,
-            version: h.version,
-            data: inner,
-        })
+        Ok((
+            DtlsReceived {
+                repeat: false,
+                epoch: h.epoch,
+                sequence: h.sequence,
+                content_type,
+                version: h.version,
+                data: inner,
+            },
+            rrc,
+        ))
     }
 
     fn open_record(
         &mut self,
         h: &DtlsHeader,
         fragment: &[u8],
-    ) -> core::result::Result<DtlsReceived, DiscardReason> {
+        rrc: bool,
+    ) -> core::result::Result<(DtlsReceived, bool), DiscardReason> {
         let newest = self.current_epoch();
         if !dtls_version_accepted(self.policy, h.epoch, self.negotiated, h.version) {
             return Err(DiscardReason::BadVersion);
@@ -1053,6 +1137,8 @@ impl DtlsReceiver {
         if fragment.len() > limit {
             return Err(DiscardReason::Overflow);
         }
+        // A `return_routability_check` message is protected (RFC 9853 section 4 paragraph 4): `h.content_type` is then
+        // `ApplicationData` as a stand-in, which epoch 0 refuses as well.
         if e.cipher.is_none() && h.content_type == ContentType::ApplicationData {
             return Err(DiscardReason::Malformed);
         }
@@ -1070,8 +1156,16 @@ impl DtlsReceiver {
             None => fragment.to_vec(),
             Some(c) => {
                 let seq64 = (u64::from(h.epoch) << 48) | h.sequence;
-                c.open(seq64, h.content_type, h.version, fragment)
-                    .map_err(|_| DiscardReason::AuthenticationFailed)?
+                if rrc {
+                    let aad = Aad::Rrc {
+                        seq: seq64,
+                        version: h.version,
+                    };
+                    c.open_aad(&aad, fragment)
+                } else {
+                    c.open(seq64, h.content_type, h.version, fragment)
+                }
+                .map_err(|_| DiscardReason::AuthenticationFailed)?
             }
         };
         if e.cipher.is_some() && self.record_limit.is_some_and(|n| data.len() > n) {
@@ -1097,20 +1191,85 @@ impl DtlsReceiver {
                 e.recent.push(h.sequence);
             }
         }
-        Ok(DtlsReceived {
-            repeat,
-            epoch: h.epoch,
-            sequence: h.sequence,
-            content_type: h.content_type,
-            version: h.version,
-            data,
-        })
+        Ok((
+            DtlsReceived {
+                repeat,
+                epoch: h.epoch,
+                sequence: h.sequence,
+                content_type: h.content_type,
+                version: h.version,
+                data,
+            },
+            rrc,
+        ))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::aead::Aead;
+    use crate::gcm::Aes128Gcm;
+    use crate::record_tls12::Tls12Protection;
+
+    #[test]
+    fn return_routability_is_type_27_in_the_header_the_inner_plaintext_and_the_additional_data() {
+        let (key, salt) = ([7u8; 16], [9u8; 4]);
+        let keys = Tls12WriteKeys::new(Tls12Protection::AesGcm128, &[], &key, &salt).unwrap();
+        let message = [0u8, 1, 2, 3, 4, 5, 6, 7, 8];
+        for cid in [&[][..], &[0x51, 0x52][..]] {
+            let mut tx = DtlsSender::new();
+            tx.set_connection_id(cid).unwrap();
+            tx.advance_epoch(&keys).unwrap();
+            let mut d = Vec::new();
+            assert!(tx.write_return_routability(0, &message, &mut d).is_err());
+            tx.write_return_routability(1, &message, &mut d).unwrap();
+            assert_eq!(d[0], if cid.is_empty() { 27 } else { 25 });
+
+            // The additional data of RFC 6347 section 4.1.2.1 or RFC 9146 section 5.3, written out here.
+            let mut plain = message.to_vec();
+            let seq = [0, 1, 0, 0, 0, 0, 0, 0];
+            let mut aad = Vec::new();
+            if cid.is_empty() {
+                aad.extend_from_slice(&seq);
+                aad.extend_from_slice(&[27, 254, 253]);
+            } else {
+                plain.push(27);
+                aad.extend_from_slice(&[0xff; 8]);
+                aad.extend_from_slice(&[25, 2, 25, 254, 253]);
+                aad.extend_from_slice(&seq);
+                aad.extend_from_slice(cid);
+            }
+            aad.extend_from_slice(&u16::try_from(plain.len()).unwrap().to_be_bytes());
+            let head = DTLS_HEADER_LEN + cid.len();
+            let mut nonce = salt.to_vec();
+            nonce.extend_from_slice(&d[head..head + 8]);
+            let mut body = d[head + 8..].to_vec();
+            let n = Aes128Gcm::new(&key)
+                .unwrap()
+                .open(&nonce, &aad, &mut body)
+                .expect("the additional data names type 27");
+            assert_eq!(&body[..n], plain);
+
+            // A receiver that was not told of `rrc` drops it; one that was keeps it apart from the records.
+            let mut rx = DtlsReceiver::new();
+            rx.set_connection_id(cid).unwrap();
+            rx.advance_epoch(&keys).unwrap();
+            let out = rx.open_datagram(&d);
+            assert!(out.records.is_empty() && out.return_routability.is_empty());
+            rx.accept_return_routability();
+            let out = rx.open_datagram(&d);
+            assert!(out.records.is_empty() && out.discarded.is_empty());
+            assert_eq!(out.return_routability, [RrcMessage(message.to_vec())]);
+            assert!(rx.received_newest_record());
+        }
+        // In plaintext it is not a record at all.
+        let mut rx = DtlsReceiver::new();
+        rx.accept_return_routability();
+        let plain = [27, 254, 253, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0];
+        let out = rx.open_datagram(&plain);
+        assert!(out.records.is_empty() && out.return_routability.is_empty());
+    }
 
     #[test]
     fn the_48_bit_sequence_number_is_used_up_and_not_wrapped() {

@@ -41,6 +41,7 @@ pub fn spec() -> Spec {
     flags.extend(reach_flags());
     flags.extend(crate::pretls::flags());
     flags.extend(show::show_flags());
+    flags.extend(detail::check_flags());
     flags.extend([
         Flag { name: "send", value: Some("TEXT"), help: "send TEXT after the handshake (default: pipe stdin when it is not a terminal)" },
         Flag { name: "send-file", value: Some("PATH"), help: "send the contents of a file after the handshake" },
@@ -56,7 +57,7 @@ pub fn spec() -> Spec {
     ]);
     Spec {
         name: "connect",
-        summary: "Open a TCP connection, run the TLS handshake (1.3 and 1.2), print a readable report on stderr and exchange data on stdin/stdout.\nThe report includes the handshake detail: the server's extensions by name and code point, a stapled OCSP response (octets only: NOT decoded, NOT verified; ask with --ocsp), signed certificate timestamps (decoded, NOT verified; ask for the TLS extension with --sct), a request for a client certificate, the server's supported_groups, a HelloRetryRequest, the chain order by name, and session ticket facts when the exchange is over.\nTrust: --pin sha256:<hex> | --pin spki-sha256:<hex> | --insecure (lab only). With none of them the server is refused: no trust store exists yet.\nExit codes: 0 ok, 1 handshake or peer failure, 2 usage, 3 trust failure, 4 I/O or timeout, 5 closed without close_notify.",
+        summary: "Open a TCP connection, run the TLS handshake (1.3 and 1.2), print a readable report on stderr and exchange data on stdin/stdout.\nThe report includes the handshake detail: the server's extensions by name and code point, a stapled OCSP response (decoded; a status only when its signature and binding verify and it is current; ask with --ocsp), signed certificate timestamps (verified only under the log keys of --sct-log-keys; ask for the TLS extension with --sct), a request for a client certificate, the server's supported_groups, a HelloRetryRequest, the chain order by name, and session ticket facts when the exchange is over.\nTrust: --pin sha256:<hex> | --pin spki-sha256:<hex> | --insecure (lab only). With none of them the server is refused: no trust store exists yet.\nExit codes: 0 ok, 1 handshake or peer failure, 2 usage, 3 trust failure, 4 I/O or timeout, 5 closed without close_notify.",
         positionals: &["HOST:PORT"],
         flags,
     }
@@ -142,6 +143,8 @@ struct Ctx<'a> {
     client_cert: Option<ClientCert>,
     /// `--show`, `--cert-index` and `--save-chain`.
     show: ShowOpts,
+    /// `--sct-log-keys` and `--leaf-issuer`.
+    checks: detail::Checks,
     /// The address the connection went to.
     peer: SocketAddr,
 }
@@ -264,6 +267,7 @@ fn run_inner(args: &Args, out: &Out, extra: &mut Vec<(&'static str, Json)>) -> R
         .unwrap_or(DEFAULT_MAX_RECEIVE);
     let client_cert = load_client_cert(args)?;
     let show = ShowOpts::from_args(args, true, Stdout::PeerData).map_err(Failure::usage)?;
+    let checks = detail::Checks::from_args(args).map_err(Failure::usage)?;
     // With --show stdout carries the values and nothing else: the run is a handshake, not an exchange.
     let show_only = show.fields.is_some();
     if show_only {
@@ -351,6 +355,7 @@ fn run_inner(args: &Args, out: &Out, extra: &mut Vec<(&'static str, Json)>) -> R
         max_receive,
         client_cert,
         show,
+        checks,
         peer: addr,
     };
     out.info(&format!(
@@ -471,6 +476,7 @@ fn session_phase<E: View>(d: &mut TcpDriver<E>, ctx: &mut Ctx<'_>) -> Result<(),
             staples: rec.staples.clone(),
             chain: rec.chain.clone(),
             ticket_wait_ms: ticket_wait.map(|w| u64::try_from(w.as_millis()).unwrap_or(u64::MAX)),
+            checks: ctx.checks.clone(),
         }
     };
     for l in seen.lines() {
@@ -633,7 +639,7 @@ fn report<E: View>(ctx: &mut Ctx<'_>, e: &E, hs_ms: f64) {
                 .map(|(i, n)| format!("[{i}] {n} octets"))
                 .collect::<Vec<_>>()
                 .join(", ")
-                + " (NOT validated: the tool parses no OCSP response)",
+                + " (NOT validated on this line: see OCSP staple)",
         )
     };
     if let Some(t) = &ocsp_text {

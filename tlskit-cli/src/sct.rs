@@ -3,9 +3,8 @@
 //! `signed_certificate_timestamp` extension and certificate extension are the ones in use).
 //!
 //! **Decoding only.** An SCT is a log's promise to include a certificate, and it means something only when its
-//! signature verifies under the key of a log the reader trusts. This tool has no list of logs and verifies no SCT
-//! signature, so every report built on this module says "NOT verified": what is shown is what the server sent and
-//! nothing about whether a log really issued it.
+//! signature verifies under the key of a log the reader trusts. This module verifies nothing: `crate::detail` does,
+//! with `tlskit_pki::ct`, under the log keys of `--sct-log-keys`. The tool has no list of logs of its own.
 //!
 //! Everything here is hostile-input parsing: the list is at most 65535 octets by its own length field, each entry is
 //! bounded by the list, at most [`MAX_ENTRIES`] entries are kept (all are counted), and nothing panics.
@@ -15,7 +14,7 @@ use tlskit::wire::Reader;
 /// How many entries of one list are kept for display; the rest are counted.
 pub const MAX_ENTRIES: usize = 32;
 
-/// A version 1 `SignedCertificateTimestamp` (RFC 6962 section 3.2), without the signature octets.
+/// A version 1 `SignedCertificateTimestamp` (RFC 6962 section 3.2), including its signature.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Sct {
     /// `LogID.key_id`: the SHA-256 of the log's public key.
@@ -31,6 +30,10 @@ pub struct Sct {
     pub signature: u8,
     /// The length of the signature.
     pub signature_len: usize,
+    /// The contents of `CtExtensions`.
+    pub extensions: Vec<u8>,
+    /// The signature.
+    pub signature_octets: Vec<u8>,
 }
 
 /// One `SerializedSCT` of a list.
@@ -124,20 +127,22 @@ fn parse_sct(data: &[u8]) -> Entry {
         log_id.copy_from_slice(truncated(r.take(32))?);
         let mut ts = [0u8; 8];
         ts.copy_from_slice(truncated(r.take(8))?);
-        let extensions_len = truncated(r.vec16())?.remaining();
+        let extensions = truncated(r.vec16())?.rest().to_vec();
         let hash = truncated(r.u8())?;
         let signature = truncated(r.u8())?;
-        let signature_len = truncated(r.vec16())?.remaining();
+        let signature_octets = truncated(r.vec16())?.rest().to_vec();
         if !r.is_empty() {
             return Err("octets after the signature");
         }
         Ok(Sct {
             log_id,
             timestamp_ms: u64::from_be_bytes(ts),
-            extensions_len,
+            extensions_len: extensions.len(),
             hash,
             signature,
-            signature_len,
+            signature_len: signature_octets.len(),
+            extensions,
+            signature_octets,
         })
     })();
     match parsed {

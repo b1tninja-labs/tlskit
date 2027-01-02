@@ -55,8 +55,25 @@ fn credential() -> Credential {
     Credential::new(chain, key)
 }
 
+/// For a server that asks for a client certificate and is sent none.
+struct NoClient;
+
+impl tlskit::auth::Authenticator for NoClient {
+    fn authenticate_server(&mut self, _: &tlskit::auth::ServerAuth<'_>) -> tlskit::auth::Verdict {
+        tlskit::auth::Verdict::Reject(tlskit::Alert::InternalError)
+    }
+}
+
 impl LegacyServer {
     fn start(max: tlskit::tls10::LegacyVersion) -> Self {
+        Self::start_asking(max, None)
+    }
+
+    /// With `ask`, the server sends a `CertificateRequest` so configured.
+    fn start_asking(
+        max: tlskit::tls10::LegacyVersion,
+        ask: Option<tlskit::auth::ClientAuthConfig>,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         std::thread::spawn(move || {
@@ -65,12 +82,15 @@ impl LegacyServer {
                 let Ok(stream) = stream else { return };
                 n += 1;
                 let seed = n;
+                let ask = ask.clone();
                 std::thread::spawn(move || {
                     let mut cfg = ServerConfig::new(credential());
                     cfg.max_version = max;
+                    cfg.client_auth = ask;
                     let Ok(mut s) = Server::new(cfg, Box::new(Rng(seed))) else {
                         return;
                     };
+                    s = s.with_client_authenticator(Box::new(NoClient));
                     serve(&mut s, stream);
                 });
             }
@@ -157,6 +177,26 @@ fn connect_legacy_tls_reaches_a_tls10_or_tls11_server_and_says_so() {
             .find(|j| j.get("event").and_then(|e| e.str()) == Some("result"))
             .unwrap();
         assert_eq!(last.get("version").and_then(|v| v.str()), Some(shown));
+    }
+}
+
+#[test]
+fn connect_shows_a_legacy_certificate_request() {
+    use tlskit::tls10::LegacyVersion::{Tls10, Tls11};
+    for max in [Tls11, Tls10] {
+        let mut ask = tlskit::auth::ClientAuthConfig::optional();
+        ask.signature_algorithms = vec![tlskit::sigverify::ECDSA_SHA1];
+        let s = LegacyServer::start_asking(max, Some(ask));
+        let r = connect(s.addr, &["--legacy-tls", "1.0"]);
+        assert_eq!(r.code, 0, "{}", r.stderr);
+        for expected in [
+            "client certificate request  yes",
+            "signature schemes       not sent (TLS 1.0 and 1.1 have no such list)",
+            "certificate types       ecdsa_sign(64)",
+            "acceptable CAs          none named",
+        ] {
+            assert!(r.stderr.contains(expected), "{expected}: {}", r.stderr);
+        }
     }
 }
 

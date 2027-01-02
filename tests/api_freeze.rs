@@ -40,6 +40,7 @@ const CLOSED_STRUCTS: &[(&str, &str)] = &[
     ("tls13_server::NameSelector", "unit"),
     ("tlskit-io::engine::EarlyData", "newtype of the octets"),
     ("tlskit-io::random::OsRandom", "unit"),
+    ("tlskit-pki::ct::Sct", "wire"),
     ("tlskit-pki::verifier::TlskitDigests", "unit"),
 ];
 
@@ -90,6 +91,10 @@ const CLOSED_ENUMS: &[(&str, &str)] = &[
     ("tls12_msg::MaxFragmentLength", "RFC 6066 values"),
     ("tls12_server::SignerKind", "keys of the TLS 1.2 suites"),
     ("tls13::Level", "key schedule levels"),
+    ("tlskit-pki::ct::Status", "decision"),
+    ("tlskit-pki::ct::Entry", "wire"),
+    ("tlskit-pki::ocsp::Responder", "wire"),
+    ("tlskit-pki::ocsp::Status", "wire"),
     ("tlskit-pki::trust::files::Kind", "file or directory"),
 ];
 

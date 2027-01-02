@@ -4,8 +4,8 @@
 //! ones, a supported API): it serves one association, exists so the
 //! crate's own [`crate::dtls::Client`] can be driven against a real implementation of the other role, and has no
 //! session cache, no resumption, no renegotiation (a protected `ClientHello` after the handshake is answered with the
-//! `no_renegotiation` warning), no client authentication, no connection ids and no CBC suites (the DTLS record layer
-//! here is AEAD only).
+//! `no_renegotiation` warning), no client authentication and no CBC suites (the DTLS record layer here is AEAD
+//! only). Connection IDs (RFC 9146) and with them the return routability check (RFC 9853) are opt-in.
 //!
 //! RFC 6347 is obsolete by status (RFC 9147 describes DTLS 1.3 only), and no current text restates DTLS 1.2, so this
 //! module follows RFC 6347 as read. See `docs/notes/dtls-server.md`.
@@ -63,10 +63,11 @@ use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
-use crate::dtls::{DEFAULT_MIN_PMTU, Event, backed_off};
+use crate::dtls::{DEFAULT_MIN_PMTU, Event, PathOutcome, backed_off, rrc_methods, seal_rrc};
 use crate::dtls_cookie::{CookieGenerator, Verdict};
 use crate::dtls_frag::{self, Accepted, Fragment, Limits, Reassembler};
 use crate::dtls_timer::{self, Action, LIFETIME_EXPIRED, Lifetime, Retransmitter, Role};
+use crate::dtls13_handshake::{RRC_DEFAULT_TIMER_MS, RrcState};
 use crate::error::{Alert, Error, Result};
 use crate::record::{
     ContentType, DTLS_HEADER_LEN, DTLS12_VERSION, DiscardReason, DtlsReceived, DtlsReceiver,
@@ -135,6 +136,12 @@ pub struct Config {
     /// a caller that serves many clients on one socket gives each a distinct value of one length and routes by it
     /// ([`crate::dtls_assoc::AssociationTable::with_connection_id_len`]).
     pub connection_id: Option<Vec<u8>>,
+    /// Answer the `rrc` extension (RFC 9853 section 3; opt-in) when the client offered it together with
+    /// `connection_id` and this server uses Connection IDs ([`Config::connection_id`]): the return routability check,
+    /// with which [`crate::dtls_assoc::AssociationTable`] proves a client's new address itself.
+    pub rrc: bool,
+    /// As [`crate::dtls::Config::rrc_timer_ms`].
+    pub rrc_timer_ms: u64,
     /// Answer `use_srtp` (RFC 5764; opt-in, `None` ignores the extension). See [`Server::use_srtp`] and
     /// [`Server::srtp_keying_material`].
     pub use_srtp: Option<srtp::Policy>,
@@ -152,6 +159,8 @@ impl Config {
         with_cookie_period_ms => cookie_period_ms: u64,
         with_client_address => client_address: Vec<u8>,
         with_connection_id => connection_id: Option<Vec<u8>>,
+        with_rrc => rrc: bool,
+        with_rrc_timer_ms => rrc_timer_ms: u64,
         with_use_srtp => use_srtp: Option<srtp::Policy>,
     }
 }
@@ -171,6 +180,8 @@ impl Config {
             cookie_period_ms: 60_000,
             client_address,
             connection_id: None,
+            rrc: false,
+            rrc_timer_ms: RRC_DEFAULT_TIMER_MS,
             use_srtp: None,
         }
     }
@@ -186,6 +197,7 @@ impl core::fmt::Debug for Config {
             .field("require_cookie", &self.require_cookie)
             .field("cookie_period_ms", &self.cookie_period_ms)
             .field("connection_id", &self.connection_id)
+            .field("rrc", &self.rrc)
             .finish_non_exhaustive()
     }
 }
@@ -268,6 +280,11 @@ pub struct Server {
     finished: bool,
     /// Set during a `handle_datagram`: a record that authenticated was newer than every one before it.
     newest_record: bool,
+    /// The return routability check (RFC 9853), when both sides exchanged `rrc`.
+    rrc: Option<RrcState>,
+    rrc_timer_ms: u64,
+    /// How the last check ended, for the caller-side address rule.
+    path_result: Option<PathOutcome>,
 }
 
 impl core::fmt::Debug for Server {
@@ -303,6 +320,9 @@ impl Server {
         if let Some(cid) = &config.connection_id {
             engine.offer_connection_id(cid)?;
         }
+        if config.rrc {
+            engine.offer_rrc();
+        }
         engine.set_use_srtp(config.use_srtp.take())?;
         let mut tx = DtlsSender::new();
         tx.set_pmtu(Some(config.pmtu));
@@ -334,6 +354,9 @@ impl Server {
             epoch_advanced: false,
             finished: false,
             newest_record: false,
+            rrc: None,
+            rrc_timer_ms: config.rrc_timer_ms,
+            path_result: None,
         })
     }
 
@@ -360,6 +383,8 @@ impl Server {
         self.newest_record
     }
 
+    rrc_methods!();
+
     /// Hands the negotiated CIDs to the record layers, before the first protected record is read or written.
     fn install_connection_ids(&mut self) -> Result<()> {
         // And `record_size_limit` (RFC 8449), negotiated by the same hello: both bind protected records only.
@@ -374,6 +399,7 @@ impl Server {
             self.rx.set_connection_id(&own)?;
             self.tx.set_connection_id(&peer)?;
         }
+        self.enable_rrc();
         Ok(())
     }
 
@@ -567,6 +593,7 @@ impl Server {
             [
                 self.timer.next_deadline(),
                 self.lifetime.deadline(self.finished),
+                self.rrc_deadline(),
             ]
             .into_iter()
             .flatten()
@@ -589,6 +616,7 @@ impl Server {
         if self.lifetime.expired(self.finished, now_ms) {
             return Err(self.expire());
         }
+        self.rrc_timeout(now_ms);
         let action = self.timer.handle_timeout(now_ms);
         if action == Action::Retransmit {
             self.pmtu = backed_off(self.pmtu, self.min_pmtu, self.timer.retransmits());
@@ -980,6 +1008,9 @@ impl Server {
             if self.is_closed() {
                 break;
             }
+        }
+        for message in opened.return_routability {
+            self.on_rrc(&message.0)?;
         }
         Ok(())
     }

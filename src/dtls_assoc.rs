@@ -42,10 +42,16 @@
 //!   authenticates it like any other and passes its data on (section 6 paragraph 4), but the table **keeps sending to
 //!   the old address**. The new address becomes a [`candidate`](AssociationTable::candidates) only when the record
 //!   authenticated and is newer, by epoch and sequence number, than every one before it (section 6, conditions one and
-//!   two: a replayed or reordered datagram changes nothing), and the association moves to it only after the caller
-//!   shows that it can receive there and calls [`AssociationTable::confirm_address`] (condition three, the return
-//!   routability check; section 6 paragraph 5 leaves the strategy to the application or to RFC 9853, which this crate
-//!   does not build for DTLS 1.2). Until then every datagram the engine sends still goes to the old address.
+//!   two: a replayed or reordered datagram changes nothing), and the association moves to it only after that address is
+//!   shown to receive (condition three). Until then every datagram the engine sends still goes to the old address;
+//! * with `rrc` negotiated ([`Config::rrc`](crate::dtls_server::Config::rrc)) the table proves the address itself with
+//!   the basic return routability check of RFC 9853 section 5.1: [`AssociationTable::poll_transmit`] yields a
+//!   `path_challenge` for the candidate, within three times the octets received from it, and the association moves when
+//!   the `path_response` with its cookie comes back from there. Without `rrc`, or beside it, the application may show
+//!   the same its own way and call [`AssociationTable::confirm_address`] (section 6 paragraph 5). An address that
+//!   another association is held at is not taken over. A `path_challenge` of the peer is answered to the address it
+//!   came from. The enhanced check (section 5.2) is not offered by the table. A newcomer's handshake beside a moved
+//!   association stays at the address it came from.
 //!
 //! CIDs must differ between the associations of one table: two live associations with the same CID would be
 //! indistinguishable, and the second is not reachable through its CID.
@@ -56,8 +62,10 @@ use alloc::vec::Vec;
 use crate::dtls::Event;
 use crate::dtls_frag::Fragment;
 use crate::dtls_server::Server;
+use crate::dtls13_assoc::PeerAddress;
 use crate::error::{Error, Result};
 use crate::record::{ContentType, DTLS_HEADER_LEN, split_datagram};
+use crate::record_tls12::RETURN_ROUTABILITY_CHECK;
 
 /// The content type of a record carrying a Connection ID, `tls12_cid` (RFC 9146 section 4).
 const TLS12_CID: u8 = 25;
@@ -85,14 +93,14 @@ pub enum Delivery {
     Ignored,
 }
 
-struct Slot<K> {
+struct Slot<K: Clone + PartialEq> {
     /// The association in service.
     active: Server,
     /// A newcomer that has not completed its handshake.
     pending: Option<Server>,
-    /// An address that sent the newest authentic record of the association with its CID and has not been shown to
-    /// receive (RFC 9146 section 6).
-    candidate: Option<K>,
+    /// The address of the association in service (the key of its slot) and the one that sent its newest authentic
+    /// record and has not been shown to receive (RFC 9146 section 6).
+    path: PeerAddress<K>,
 }
 
 /// A map from peer address to DTLS 1.2 server engine with the rules of RFC 6347 section 4.2.8. See the module
@@ -128,29 +136,17 @@ fn has_client_hello(datagram: &[u8]) -> bool {
         })
 }
 
-/// The records of `datagram` whose epoch is not 0, in order.
-fn protected_records(datagram: &[u8]) -> Vec<u8> {
-    let mut kept = Vec::new();
-    let mut at = 0;
-    for (header, payload) in split_datagram(datagram).map_while(core::result::Result::ok) {
-        let end = at + DTLS_HEADER_LEN + payload.len();
-        if header.epoch != 0 {
-            kept.extend_from_slice(datagram.get(at..end).unwrap_or_default());
-        }
-        at = end;
-    }
-    kept
-}
-
-/// The records of `datagram` whose epoch is not 0 when the engines issue CIDs of `cid_len` octets: a `tls12_cid` record
-/// (RFC 9146 section 4) has the CID between the sequence number and the length.
-fn protected_records_cid(datagram: &[u8], cid_len: usize) -> Vec<u8> {
+/// The records of `datagram` whose epoch is not 0, in order, when the engines issue CIDs of `cid_len` octets (0: none):
+/// a `tls12_cid` record (RFC 9146 section 4) has the CID between the sequence number and the length.
+fn protected_records(datagram: &[u8], cid_len: usize) -> Vec<u8> {
     let mut kept = Vec::new();
     let mut rest = datagram;
     while let Some(&first) = rest.first() {
-        let head = DTLS_HEADER_LEN + if first == TLS12_CID { cid_len } else { 0 };
+        let is_cid = cid_len != 0 && first == TLS12_CID;
+        let head = DTLS_HEADER_LEN + if is_cid { cid_len } else { 0 };
         let Some(h) = rest.get(..head) else { break };
-        if !(first == TLS12_CID || ContentType::from_u8(first).is_some()) || h[1] != 0xFE {
+        let known = first == RETURN_ROUTABILITY_CHECK || ContentType::from_u8(first).is_some();
+        if !(is_cid || known) || h[1] != 0xFE {
             break;
         }
         let end = head + usize::from(u16::from_be_bytes([h[head - 2], h[head - 1]]));
@@ -215,7 +211,7 @@ impl<K: Ord + Clone> AssociationTable<K> {
     pub fn candidates(&self) -> impl Iterator<Item = (&K, &K)> {
         self.slots
             .iter()
-            .filter_map(|(k, s)| s.candidate.as_ref().map(|c| (k, c)))
+            .filter_map(|(k, s)| s.path.candidate().map(|c| (k, c)))
     }
 
     /// The caller has shown that `candidate` can receive: the association whose candidate it is now sends there
@@ -229,20 +225,58 @@ impl<K: Ord + Clone> AssociationTable<K> {
         let Some(from) = self
             .slots
             .iter()
-            .find(|(_, s)| s.candidate.as_ref() == Some(candidate))
+            .find(|(_, s)| s.path.candidate() == Some(candidate))
             .map(|(k, _)| k.clone())
         else {
             return false;
         };
-        let Some(mut slot) = self.slots.remove(&from) else {
-            return false;
+        let moved = self
+            .slots
+            .get_mut(&from)
+            .is_some_and(|s| s.path.confirm(candidate));
+        self.rekey(&from);
+        moved
+    }
+
+    /// Moves the slot held at `home` to the address its path now sends to, if that changed. An address another
+    /// association is held at is not taken over: the path goes back to `home`. A newcomer's handshake does not move: it
+    /// belongs to the address its `ClientHello` came from, and is dropped when the table has no place for it there.
+    fn rekey(&mut self, home: &K) {
+        let Some(to) = self.slots.get(home).map(|s| s.path.current().clone()) else {
+            return;
         };
-        slot.candidate = None;
-        for k in self.cids.values_mut().filter(|k| **k == from) {
-            k.clone_from(candidate);
+        if to == *home {
+            return;
         }
-        self.slots.insert(candidate.clone(), slot);
-        true
+        if self.slots.contains_key(&to) {
+            if let Some(slot) = self.slots.get_mut(home) {
+                slot.path = PeerAddress::new(home.clone());
+            }
+            return;
+        }
+        let Some(mut slot) = self.slots.remove(home) else {
+            return;
+        };
+        let newcomer = slot.pending.take();
+        for k in self.cids.values_mut().filter(|k| *k == home) {
+            k.clone_from(&to);
+        }
+        self.slots.insert(to, slot);
+        if let Some(engine) = newcomer {
+            if self.slots.len() < self.max_addresses {
+                self.slots.insert(
+                    home.clone(),
+                    Slot {
+                        active: engine,
+                        pending: None,
+                        path: PeerAddress::new(home.clone()),
+                    },
+                );
+            }
+            // The newcomer's CID is found at `home` again, and a dropped one's is forgotten.
+            self.purge_cids();
+            self.reindex(home);
+        }
     }
 
     /// The address key the association (in service or a newcomer) with CID `cid` is held at.
@@ -278,7 +312,8 @@ impl<K: Ord + Clone> AssociationTable<K> {
 
     /// A record with CID `cid` from `from`, which is not the address the association is held at (`home`): RFC 9146
     /// section 6. The association in service reads it (its data is delivered whatever the address, paragraph 4); the
-    /// address it sends to stays `home` until [`AssociationTable::confirm_address`].
+    /// address it sends to stays `home` until `from` is proven, by the return routability check or
+    /// [`AssociationTable::confirm_address`].
     fn handle_moved(
         &mut self,
         home: &K,
@@ -293,10 +328,10 @@ impl<K: Ord + Clone> AssociationTable<K> {
         if !slot.active.finished_verified() {
             return Ok(Delivery::Ignored);
         }
-        let result = slot.active.handle_datagram(now_ms, datagram);
-        if slot.active.received_newest_record() && slot.active.is_established() {
-            slot.candidate = Some(from.clone());
-        }
+        let result = slot
+            .path
+            .handle_datagram(&mut slot.active, now_ms, from.clone(), datagram);
+        self.rekey(home);
         result.map(|()| Delivery::Existing)
     }
 
@@ -432,25 +467,24 @@ impl<K: Ord + Clone> AssociationTable<K> {
             if slot.pending.as_ref().is_some_and(Server::finished_verified) {
                 // The datagram was the newcomer's: the old association is abandoned below.
             } else if slot.active.finished_verified() {
-                let records = if cid_len == 0 {
-                    protected_records(datagram)
-                } else {
-                    protected_records_cid(datagram, cid_len)
-                };
+                let records = protected_records(datagram, cid_len);
                 if !records.is_empty() {
-                    result = result.and(slot.active.handle_datagram(now_ms, &records));
-                    if slot.active.received_newest_record() {
-                        // The peer is (still) at this address: an earlier claim of another one is older.
-                        slot.candidate = None;
-                    }
+                    result = result.and(slot.path.handle_datagram(
+                        &mut slot.active,
+                        now_ms,
+                        key.clone(),
+                        &records,
+                    ));
                 } else if slot.pending.is_none() {
                     delivery = Delivery::Ignored;
                 }
             } else {
-                result = result.and(slot.active.handle_datagram(now_ms, datagram));
-                if slot.active.received_newest_record() {
-                    slot.candidate = None;
-                }
+                result = result.and(slot.path.handle_datagram(
+                    &mut slot.active,
+                    now_ms,
+                    key.clone(),
+                    datagram,
+                ));
             }
         }
         if Self::settle(&mut self.unsent, key, slot) {
@@ -496,7 +530,7 @@ impl<K: Ord + Clone> AssociationTable<K> {
             Slot {
                 active: engine,
                 pending: None,
-                candidate: None,
+                path: PeerAddress::new(key.clone()),
             },
         );
         self.reindex(key);
@@ -529,7 +563,7 @@ impl<K: Ord + Clone> AssociationTable<K> {
         if p.finished_verified() {
             // The previous association is abandoned (section 4.2.8), with whatever it had still to send.
             slot.active = p;
-            slot.candidate = None;
+            slot.path = PeerAddress::new(key.clone());
             true
         } else {
             if holds_nothing(&p) {
@@ -547,8 +581,9 @@ impl<K: Ord + Clone> AssociationTable<K> {
             return Some(d);
         }
         for (k, s) in &mut self.slots {
-            if let Some(d) = s.active.poll_transmit() {
-                return Some((k.clone(), d));
+            // A challenge goes to the address under test and an answer to where its challenge came from.
+            if let Some(out) = s.path.poll_transmit(&mut s.active) {
+                return Some(out);
             }
             if let Some(d) = s.pending.as_mut().and_then(Server::poll_transmit) {
                 return Some((k.clone(), d));
@@ -585,7 +620,7 @@ impl<K: Ord + Clone> AssociationTable<K> {
     pub fn handle_timeout(&mut self, now_ms: u64) {
         for (k, s) in &mut self.slots {
             // The only error is the spent budget, which `is_closed` then shows.
-            let _ = s.active.handle_timeout(now_ms);
+            let _ = s.path.handle_timeout(&mut s.active, now_ms);
             if let Some(p) = s.pending.as_mut() {
                 let _ = p.handle_timeout(now_ms);
             }

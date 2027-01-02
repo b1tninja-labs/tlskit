@@ -37,12 +37,20 @@ A bullet that names 0.1.1 as well says so. MD5 and SHA-1 also leave the TLS 1.2 
   can forge. It is now discarded (RFC 6347 section 4.1.2.7).
 * The same for a well-formed one that arrives after the server has sent something else, or numbered ahead of the next
   message: forged, it ended the handshake with `unexpected_message` (RFC 6347 sections 4.1.2.7, 4.2.1 and 4.2.2).
+* A well-formed forged `HelloVerifyRequest` that arrived first committed the dual-stack DTLS client to DTLS 1.2, and a
+  DTLS 1.3 handshake then failed. It is now answered and decides nothing: only a ServerHello or HelloRetryRequest
+  chooses the version. A DTLS 1.3 server that aborts on the ClientHello with a cookie (RFC 9147 section 5.3) is the limit.
 * The DTLS 1.2 server ignored a handshake message under the client's keys that is out of order: a `ClientHello` before
   the `Finished`, and any other message at the next `message_seq` of an established connection. Both are now
   `unexpected_message` (RFC 5246 sections 7.4 and 7.4.9). It also ignored a renegotiation `ClientHello` numbered like
   its first one; it now answers `no_renegotiation`.
 * The dual-stack DTLS client took an undecodable unprotected `HelloVerifyRequest`, which anyone can forge, as the
   answer of a DTLS 1.2 server, and a DTLS 1.3 handshake then failed. It is now discarded.
+* Other forged datagrams that arrived before the server's answer also ended the dual-stack DTLS client's handshake or
+  chose its version: a protected-looking record (taken as DTLS 1.3), a piece of a DTLS 1.2 flight, a fragment of a
+  message, a `ServerHello` that does not decode, or a plaintext alert or stray message held and replayed to the engine.
+  Only a `ServerHello` or `HelloVerifyRequest` at `message_seq` 0 that decodes chooses now; what no server sends first
+  is discarded (RFC 6347 section 4.1.2.7). A well-formed forged one still chooses.
 * The DTLS 1.3 server answered a post-handshake `Certificate` that no request asked for with `decode_error` when its
   body did not parse; it is now `unexpected_message` (RFC 9846 section 4).
 * An established DTLS 1.2 client ignored a handshake message under the server's keys that is not a `HelloRequest`.
@@ -442,6 +450,15 @@ Behaviour of the command line (`tlskit-cli`), for scripts that read its argument
 
 ### Added
 
+* `dtls_dual::Client` and `Server` have the Connection ID and return routability calls of the single-version engines, in
+  both versions; `dtls13_assoc::PeerAddress` drives them and `AssociationTable` moves a dual server that chose DTLS 1.3.
+  The one ClientHello offers `connection_id` and `rrc` for both versions (the DTLS 1.2 `Config` fields count too).
+* `tlskit cert` and `tlskit connect` decode a stapled OCSP response (responder, times, certificate status) and say
+  whether its signature and its binding to the certificate verify; a status is given only when both do and it is
+  current. The issuer is not validated and nothing changes in what is trusted.
+* `--sct-log-keys FILE` (on `cert` and `connect`) verifies Signed Certificate Timestamps under log keys the caller names,
+  for `x509_entry` and `precert_entry`; `--leaf-issuer FILE` names the issuer of the leaf.
+* `tlskit_pki`: the modules `ct`, `ocsp` and `issuer`.
 * `max_handshake_size` on `tls13_server::ServerConfig` and `tls12_server::ServerConfig`, and
   `ServerTls13::with_max_handshake_size`: lowers the handshake data a server buffers from a client that has proved
   nothing, in `tls::Server` too. The default (256 KiB, 128 KiB for the first ClientHello of `tls::Server`) is unchanged
@@ -575,6 +592,8 @@ Behaviour of the command line (`tlskit-cli`), for scripts that read its argument
   `encrypted_extensions`, `hello_retry_request_extensions`, `certificate_entry_extensions`, `certificate_request_info`
   (`auth::CertificateRequestInfo`), `ticket_info` and `tickets_received` (`resume::TicketInfo`, which holds no ticket). The
   engines have the same accessors (`tls13::Handshake`, `tls12::Handshake`, `tls10::Client::server_hello_extensions`).
+* `certificate_request_info` reports a TLS 1.0 or 1.1 `CertificateRequest` too (certificate types and CA names; also
+  `tls10::Client::certificate_request_info`), and the command line shows it.
 * `tlskit::tls::Config::with_signed_certificate_timestamps` offers `signed_certificate_timestamp` (RFC 6962), off unless
   called; the crate hands the answer to the caller and parses none of it. The test-peer servers can send a list
   (`with_signed_certificate_timestamps` on `tls13_server::ServerCredential` and `tls12_server::Credential`).
@@ -629,6 +648,11 @@ Behaviour of the command line (`tlskit-cli`), for scripts that read its argument
   `library`), as a table or `--json`. The lists are asked of the library, and a test offers every 16-bit value to the engines.
   It found `TLS_RSA_WITH_AES_128_GCM_SHA256` and `TLS_RSA_WITH_AES_256_GCM_SHA384` named as "not implemented" in the tool's
   table; they are implemented behind the library's RSA key transport flag, and are now listed as such.
+* The return routability check of RFC 9853 for DTLS 1.2, opt-in: `rrc` and `rrc_timer_ms` on `dtls::Config` and
+  `dtls_server::Config`; `rrc_negotiated`, `begin_path_validation`, `poll_path_probe`, `poll_path_response` and
+  `set_current_path_preferred` on both DTLS 1.2 engines; `dtls::Event::PathValidation`; both engines implement
+  `dtls13_assoc::PathPeer`. With it `dtls_assoc::AssociationTable` proves a peer's new address without
+  `confirm_address`. `dtls_dual` does not answer it for DTLS 1.2.
 * DTLS 1.2 Connection IDs (RFC 9146), opt-in: `dtls::Config::connection_id` and `dtls_server::Config::connection_id` (`None`
   by default, which changes nothing on the wire) offer and answer the `connection_id` extension; from epoch 1 on, in a direction
   whose CID is not empty, records are `tls12_cid` records with the CID in the header and in the AEAD additional data (the CBC MAC
@@ -637,8 +661,8 @@ Behaviour of the command line (`tlskit-cli`), for scripts that read its argument
   `DtlsReceiver::set_connection_id` and `received_newest_record`, the new `DiscardReason::WrongConnectionId` and
   `ConnectionIdMismatch`, and in `dtls_assoc` `AssociationTable::with_connection_id_len`, `candidates` and `confirm_address`: a
   record with a CID is looked up by it, and the address an association sends to changes only for an authentic, newer record and after
-  the caller's proof. Not built: the return routability check of RFC 9853 for DTLS 1.2 and the encrypt-then-MAC form of the CID MAC
-  (open rows of `ROADMAP.md`). There is no third-party peer to test against (`docs/notes/dtls12-cid.md`).
+  the caller's proof. Not built: the encrypt-then-MAC form of the CID MAC
+  (an open row of `ROADMAP.md`). There is no third-party peer to test against (`docs/notes/dtls12-cid.md`).
 * `certificate_authorities` in the TLS 1.3 ClientHello (`ClientExtension::CertificateAuthorities`,
   `Config::with_certificate_authorities`, `ConfigBuilder::certificate_authorities`), read by the server and used by
   `NameSelector` through `ServerCredential::issuers`; and `supported_groups` in a TLS 1.3 server's EncryptedExtensions

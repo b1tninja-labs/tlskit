@@ -1206,7 +1206,7 @@ fn measure_tls13_record_padding_length() {
 }
 
 #[test]
-#[ignore = "not implemented: the release disassembly of the secret operations has not been read for conditional jumps on secret-derived flags (docs/notes/constant-time.md, \"What this cannot show\")"]
+#[ignore = "not implemented: the release assembly of the secret operations has been read only in part (docs/notes/codegen-secret-ops.md, \"What remains\"), and no test checks it"]
 fn generated_code_has_no_secret_dependent_branch() {}
 
 // ---------------------------------------------------------------------------------------- the real tests
