@@ -535,7 +535,7 @@ fn a_legacy_handshake_reports_its_server_hello_extensions() {
     // The server's answers as received, the ones the legacy engine interprets included (renegotiation_info).
     let sh = c.server_hello_extensions();
     assert!(data_of(sh, 0xff01).is_some(), "{sh:?}");
-    // What only later versions have is empty, and the legacy engine does not report a certificate request.
+    // What only later versions have is empty, and this server asked for no certificate.
     assert!(c.encrypted_extensions().is_empty());
     assert_eq!(c.hello_retry_request_extensions(), None);
     assert!(c.certificate_entry_extensions().is_empty());
@@ -585,8 +585,57 @@ fn a_record_size_limit_is_negotiated_applied_and_reported() {
 }
 
 #[test]
-#[ignore = "not implemented: the TLS 1.0 and 1.1 engine reports the CertificateRequest it received (certificate types and CA names) through tls::Client::certificate_request_info"]
-fn a_legacy_certificate_request_is_reported_as_received() {}
+fn a_legacy_certificate_request_is_reported_as_received() {
+    // RFC 2246 and RFC 4346 section 7.4.4: certificate types and CA names, no scheme list.
+    use tlskit::sigverify::ECDSA_SHA1;
+    use tlskit::tls10::LegacyVersion;
+    use tlskit::tls10_server::{
+        Credential as Credential10, Server as Server10, ServerConfig as ServerConfig10, ServerKey,
+    };
+    let names = vec![
+        b"\x30\x0b\x31\x09\x30\x07\x06\x03\x55\x04\x03\x0c\x00".to_vec(),
+        b"\x30\x00".to_vec(),
+    ];
+    for (version, reported) in [
+        (LegacyVersion::Tls10, ProtocolVersion::Tls10),
+        (LegacyVersion::Tls11, ProtocolVersion::Tls11),
+    ] {
+        for cas in [names.clone(), Vec::new()] {
+            let mut request = ClientAuthConfig::optional();
+            request.signature_algorithms = vec![ECDSA_SHA1];
+            request.certificate_authorities = cas.clone();
+            let mut cfg = ServerConfig10::new(Credential10::new(
+                chain(),
+                ServerKey::EcdsaP256(p256::SecretKey::from_bytes(&[0x42; 32]).unwrap()),
+            ));
+            cfg.max_version = version;
+            cfg.client_auth = Some(request);
+            let mut c = client(
+                Config::builder()
+                    .with_legacy_tls(ProtocolVersion::Tls10)
+                    .build()
+                    .unwrap(),
+            );
+            let mut s = Server10::new(cfg, Box::new(Rng(0x31)))
+                .unwrap()
+                .with_client_authenticator(Box::new(Any));
+            assert_eq!(c.certificate_request_info(), None);
+            pump!(c, s);
+            assert!(c.is_established(), "{version:?}");
+            assert_eq!(c.version(), Some(reported));
+            let r = c
+                .certificate_request_info()
+                .expect("a request was received");
+            assert_eq!(r.version, reported);
+            // ecdsa_sign.
+            assert_eq!(r.certificate_types, [64]);
+            assert_eq!(r.certificate_authorities, cas);
+            assert!(r.signature_algorithms.is_empty());
+            assert_eq!(r.signature_algorithms_cert, None);
+            assert!(r.extensions.is_empty());
+        }
+    }
+}
 
 /// One list of extensions per certificate of a chain.
 type PerEntry = Vec<Vec<(u16, Vec<u8>)>>;

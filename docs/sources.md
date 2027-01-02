@@ -368,6 +368,11 @@ Added for resumption, client certificates and exporters (2026-12-13): RFC 2246 s
 5.5 and 5.8; RFC 5705 sections 1, 4 and 5; RFC 9266 section 2. Errata through `rfc_errata`: RFC 4492 (2389, 3652, 4783 verified, none touches
 the client signature), RFC 5705 (4395, notation), RFC 7627 (none).
 
+Added for the reported `CertificateRequest` (2027-01-01): RFC 2246 section 7.4.4 (`certificate_types<1..2^8-1>`, then
+`certificate_authorities<3..2^16-1>` of `DistinguishedName<1..2^16-1>`; no scheme list) and RFC 4346 section 7.4.4 (the same with
+`<0..2^16-1>`, an empty list meaning any certificate of the types), read with `rfc_read`. The decoder accepts the empty list in
+both versions.
+
 ## secp521r1 and the RFC 7919 groups (branch `groups`, 2026-12-05; reading record `docs/notes/groups.md`)
 
 - Read through `primarysource`: RFC 9846 §4.3.8.1, §4.3.8.2, §7.4.1 (`cite:` RFC 9846 §4.3.8.1 "Diffie-Hellman Parameters"; status
