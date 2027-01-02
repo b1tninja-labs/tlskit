@@ -1,8 +1,8 @@
 # The TLS server role for internet-facing use: gaps and plan (D3, after D32)
 
 Written 2026-12-30 against `main` at db15042 (0.3.0, unreleased, `cryptokit` 0.2.0). A proposal: the owner decides.
-First consumer: `stunrelay` (`stunkit`), TURN over TLS on port 5349, the sans-I/O engine driven by its own sockets and
-threads. `stunkit`'s `ROADMAP.md` records that it waits for this.
+First consumer: a TURN relay (TURN over TLS on port 5349) that drives the sans-I/O engine with its own sockets and
+threads, and waits for this.
 
 ## Status: phase 1 built (2027-01-01, branch `server-role`)
 
@@ -31,7 +31,7 @@ also kept the capacity of their input buffer after reading it (362 kB for a 60,0
 After review (2027-01-01): the example gained a cap per source address (IPv6 by /64) and handshake rate limits, and
 sharing one connection between a reader and a writer thread, which the proposal below listed as not reviewed, is
 documented in `usage.md` section 11 with a tested example (`tlskit-io/examples/tls_duplex.rs`). That is the pattern and
-this repository's example only: `stunkit`'s own threading has still not been reviewed against it. No public API was
+this repository's example only: the first consumer's own threading has still not been reviewed against it. No public API was
 added.
 
 Found on the way: on TLS 1.2 `Server::close` after the peer's `close_notify` is an error, on TLS 1.3 it is not.
@@ -101,7 +101,7 @@ it), and any Internet-Draft revising RFC 8489.
 * SNI choice of certificate, `require_server_name`, ALPN, client authentication, stapled OCSP.
 * Certificate and key reload needs nothing: each connection's `Server` is built from values the caller holds, so
   swapping them affects new connections only. `tlskit_pki::Credential` loads PEM.
-* `stunrelay` already bounds TCP connections and addresses and times out idle ones (`relay.rs`, `Limits`).
+* The relay already bounds TCP connections and addresses and times out idle ones.
 * Public types are closed to literals and exhaustive matches (D33), so 0.3.x can add fields.
 
 ## Gaps
@@ -122,7 +122,7 @@ L several rounds, or something only the owner can arrange.
 | G9 | Fuzzing is deterministic mutation with a rotating nightly seed; no coverage-guided campaign. | Medium | `fuzz-sweep.md`, `nightly.yml` | L (a tool is a dependency and tooling decision) |
 | G10 | Resumption under attack (cache eviction, ticket replay, TLS 1.3 single use without a `TicketLedger`) has no review. | Medium if on; none if off | `server-hardening.md` | M |
 | G11 | The server front end has no `transport_closed`, so it reports no truncation; the caller must treat end of stream without `PeerClosed` as truncated. | Low for TURN (length-framed messages) | only the client engines define it | S |
-| G12 | `tlskit_pki::Credential::server` returns a built server with no way to set ALPN, SNI names or limits; `stunrelay` has to assemble from `signer()`. | Low | `tlskit-pki/src/credential.rs` | S |
+| G12 | `tlskit_pki::Credential::server` returns a built server with no way to set ALPN, SNI names or limits; a relay has to assemble from `signer()`. | Low | `tlskit-pki/src/credential.rs` | S |
 | G13 | Constant time is not established for compiled code (the `[open]` D6 row); the TLS 1.3 padding scan reveals padding length to a local timer. | Low for this use | `secret-flow.md` R1; `constant-time.md` | L |
 | G14 | Stale wording and results: the `README.md` row, the note titles, timing results of 2026-12-04 that predate the `cryptokit` move. | Low | above | S |
 
@@ -134,14 +134,14 @@ STUN), DTLS (`turns` over DTLS is a separate, later claim: the DTLS servers rema
 | Phase | Work | Claim possible afterwards |
 |---|---|---|
 | 0 | Publish 0.3.0 with today's wording (G1, G14). Say what 0.2.0 has. | "TLS servers are a supported API, not fully hardened" (as now, but installable). |
-| 1 | Caller contract in `docs/usage.md` with a tested server example, including limits and costs (G5, G6, G7). A lowerable handshake size limit on both server configs and the front end, defaulting to today's (G2). Interop job in CI for `tlskit listen` against `openssl s_client`, and one dated manual run of `tls::Server` itself (G4). | "`tls::Server` is supported for internet-facing use when the caller applies the documented limits and timeouts. Pre-authentication memory per connection is bounded and configurable. Tested against OpenSSL. Not independently audited. Use an ECDSA or EdDSA key: RSA signing is not blinded." `stunrelay` can ship `turns:` on this. |
+| 1 | Caller contract in `docs/usage.md` with a tested server example, including limits and costs (G5, G6, G7). A lowerable handshake size limit on both server configs and the front end, defaulting to today's (G2). Interop job in CI for `tlskit listen` against `openssl s_client`, and one dated manual run of `tls::Server` itself (G4). | "`tls::Server` is supported for internet-facing use when the caller applies the documented limits and timeouts. Pre-authentication memory per connection is bounded and configurable. Tested against OpenSSL. Not independently audited. Use an ECDSA or EdDSA key: RSA signing is not blinded." The relay can ship `turns:` on this. |
 | 2 | RSA blinding in `cryptokit`, its signers here, CRT timing run (G3, part of G13). | As phase 1 without the key restriction: "RSA signing is blinded; timing is checked at source level and measured on one machine, not proven." |
 | 3 | Resumption review with tests (G10); `transport_closed`; `Credential` options (G11, G12). | Resumption included in the claim. |
 | 4 | External review and a sustained coverage-guided campaign (G8, G9). | "Reviewed by NAME on DATE at COMMIT, findings fixed." Nothing before then says "audited". |
 
-`G2` adds setters and changes no behaviour by default, so it need not delay 0.3.0; `stunrelay` then takes 0.3.1.
+`G2` adds setters and changes no behaviour by default, so it need not delay 0.3.0; the relay then takes 0.3.1.
 
-Phase 1 is enough for the narrow claim, so `stunrelay` with an ECDSA key can start after it. Phase 2 removes the key
+Phase 1 is enough for the narrow claim, so the relay with an ECDSA key can start after it. Phase 2 removes the key
 restriction.
 
 ## Decisions for the owner
@@ -161,6 +161,6 @@ restriction.
 ## Not verified
 
 The full test gates were not run. `tests/interop.rs` was not run. No timing was measured today and no load test was
-done. `stunkit`'s threading around one `Server` (a reader and a writer sharing it) was not reviewed (see the status
+done. The relay's threading around one `Server` (a reader and a writer sharing it) was not reviewed (see the status
 section for what has been written since). G6 and G10 are
 taken from the earlier notes.
