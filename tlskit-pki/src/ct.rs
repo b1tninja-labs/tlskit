@@ -21,11 +21,18 @@ use crate::error::{Error, Result};
 /// The most log keys read from one file.
 pub const MAX_LOG_KEYS: usize = 1024;
 
-/// The smallest RSA modulus a log may use (RFC 6962 section 2.1.4), in octets.
-const MIN_RSA_OCTETS: usize = 256;
+/// The smallest RSA modulus a log may use (RFC 6962 section 2.1.4), in bits.
+const MIN_RSA_BITS: u32 = 2048;
 
 /// `1.3.6.1.4.1.11129.2.4.2`, the contents octets of the SCT list extension's identifier (RFC 6962 section 3.3).
 const SCT_LIST_OID: &[u8] = &[0x2b, 0x06, 0x01, 0x04, 0x01, 0xd6, 0x79, 0x02, 0x04, 0x02];
+
+/// The length in bits of an unsigned big-endian integer written without leading zero octets.
+fn bits(magnitude: &[u8]) -> usize {
+    magnitude
+        .first()
+        .map_or(0, |top| magnitude.len() * 8 - top.leading_zeros() as usize)
+}
 
 /// The public key of a log.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -46,7 +53,7 @@ impl LogKey {
             Ok(PublicKey::Ec {
                 curve: Curve::P256, ..
             }) => {}
-            Ok(PublicKey::Rsa { modulus, .. }) if modulus.len() >= MIN_RSA_OCTETS => {}
+            Ok(PublicKey::Rsa { modulus, .. }) if bits(modulus) >= MIN_RSA_BITS as usize => {}
             _ => {
                 return Err(Error::Invalid(
                     "a log key is an ECDSA P-256 key or an RSA key of at least 2048 bits",

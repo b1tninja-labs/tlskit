@@ -1530,6 +1530,11 @@ fn a_stapled_ocsp_response_is_decoded_and_its_signature_and_binding_are_checked(
     assert_eq!(text_of(&j, "reason"), Some("the signature does not verify"));
     assert!(text.contains("signature NOT verified"));
     assert!(line(&text, "certificate status").contains("NOT established"));
+    // The status such a response claims is marked as no more than what it says.
+    assert!(
+        line(&text, "entry for serial").ends_with("(as written)"),
+        "{text}"
+    );
 
     // Signed by a key that has nothing to do with the issuer.
     let stranger = Answer {
@@ -1928,6 +1933,23 @@ fn an_sct_signature_is_verified_under_the_key_of_a_log_the_caller_names() {
         let r = run(&["cert", "-", "--sct-log-keys", &file.0], Some(b""));
         assert_eq!(r.code, 2, "{i}: {}", r.stderr);
         assert!(r.stderr.contains("--sct-log-keys"), "{}", r.stderr);
+    }
+    // So does a file of --leaf-issuer that holds no certificate, in either form.
+    for (i, bad) in [
+        "not a certificate".to_owned(),
+        String::new(),
+        tlskit_pki::pem::encode("CERTIFICATE", b"junk").unwrap(),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let file = File::new(&format!("bad-issuer-{i}.pem"), bad);
+        let r = run(
+            &["cert", &data("p256.crt.pem"), "--leaf-issuer", &file.0],
+            None,
+        );
+        assert_eq!(r.code, 2, "{i}: {}", r.stderr);
+        assert!(r.stderr.contains("--leaf-issuer"), "{}", r.stderr);
     }
     let r = run(
         &["cert", "127.0.0.1:1", "--sct-log-keys", "no-such-file"],
