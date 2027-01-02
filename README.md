@@ -51,7 +51,7 @@ and DTLS 1.0 (decision D4).
 
 Built but **off unless the caller opts in**: TLS 1.0 and 1.1, 0-RTT early data and externally provisioned PSKs (`docs/notes/psk-early.md`), and the rest of the table under "Off by default" below.
 
-Interoperability was checked once, by hand, on loopback against OpenSSL 3.5, Python's ssl, Windows Schannel (.NET `SslStream`) and curl (`docs/notes/interop.md`); that harness is not part of the test suite, which still tests against the specifications and against itself.
+Interoperability was checked once, by hand, on loopback against OpenSSL 3.5, Python's ssl, Windows Schannel (.NET `SslStream`) and curl (`docs/notes/interop.md`); that harness is not part of the test suite. A default `cargo test` tests against the specifications and against itself; one gated test runs against `openssl`, as CI does.
 
 `docs/usage.md` shows how to drive a client, with examples that `cargo test` compiles and runs. `PLAN.md` holds the
 design and the ladder, `docs/layout.md` the module map and the notes list, `docs/integration.md` what `rdpkit` asks of

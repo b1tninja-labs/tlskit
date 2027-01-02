@@ -220,7 +220,9 @@ impl<S: Signer13> StreamEngine for tls::Server<S> {
         tls::Server::close(self)
     }
     fn is_established(&self) -> bool {
-        tls::Server::is_established(self) && !tls::Server::is_closed(self)
+        // Not `is_closed`, which in TLS 1.3 is true after the peer's `close_notify` alone: that closes the peer's side
+        // only, and this one may still write (RFC 9846, section 6.1).
+        tls::Server::is_established(self)
     }
 }
 

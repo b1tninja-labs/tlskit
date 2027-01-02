@@ -666,9 +666,10 @@ fn main() -> tlskit::Result<()> {
   both versions.
 * **The servers are not fully hardened.** `tls::Server`, `tls13_server` and `tls12_server` are a supported API (D32)
   with the gaps listed in `docs/notes/server-hardening.md` and what the caller must do in section 11; the DTLS servers and `tls10_server` are test peers.
-* **Interoperability is a one-off check, not a test.** The suite agrees with the specifications and with itself; no OpenSSL,
-  rustls or Schannel runs in `cargo test`. A loopback run against OpenSSL, Python ssl, Schannel and curl is recorded in
-  `docs/notes/interop.md`.
+* **Interoperability evidence is narrow.** By default no third-party peer runs in `cargo test`: the suite agrees with
+  the specifications and with itself. With `TLSKIT_INTEROP` set, `tlskit-cli/tests/interop.rs` runs the client and
+  `tlskit listen` against the system's `openssl`, TLS 1.2 and 1.3, as CI's `interop` job does. A wider one-off loopback
+  run against OpenSSL, Python ssl, Schannel and curl is recorded in `docs/notes/interop.md`.
 
 ## 10. The command line
 
@@ -738,9 +739,11 @@ and none of them is a total for the connection:
 * `TcpDriver::send` and `close` give each write of the socket 30 s, with no total. A `close` at the end of the
   connection's lifetime can outlast it.
 
-After the client's `close_notify`, call `close` and ignore its result: TLS 1.3 still has its own `close_notify` to
-send, while a TLS 1.2 connection has answered already and returns an error. The connection count, the lifetime and the
-rule for empty data stay yours.
+Data can be read together with the client's `close_notify`. TLS 1.3 closes only the client's side then, and you may
+still write the reply (`Server::is_established` stays true); a TLS 1.2 connection is over and takes no more data. After
+the client's `close_notify`, call `close` and ignore its result: TLS 1.3 still has its own `close_notify` to send,
+while a TLS 1.2 connection has answered already and returns an error. The connection count, the lifetime and the rule
+for empty data stay yours.
 
 ### One connection read and written by two threads
 

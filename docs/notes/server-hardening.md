@@ -8,7 +8,8 @@ The owner made `tls::Server`, `tls13_server` and `tls12_server` (with their resu
 is what has **not** been hardened, as the reviews below recorded it (not re-measured for this decision):
 
 * No external audit. One review by a model per engine, and no sustained fuzzing campaign.
-* No third-party peer in the test suite.
+* No third-party peer in a default `cargo test`. One gated test (`tlskit-cli/tests/interop.rs`, run by CI's `interop`
+  job) drives `tlskit listen` against the system's `openssl`.
 * No timeouts, rate limits or connection limits: the engines read no clock. The caller bounds handshake time, idle time
   and concurrent connections, or a client holds a connection for ever (`docs/usage.md` section 11).
 * Memory before authentication: about 128 kB of first `ClientHello` (about 770 kB of buffered records when cut into

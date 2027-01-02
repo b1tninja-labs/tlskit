@@ -89,15 +89,47 @@ fn a_client_that_behaves_is_echoed_and_its_slot_is_given_back() {
     assert_eq!(echo.open(), 0);
 }
 
+/// A client that sends data and `close_notify` in one write, so that the server reads both before it can answer.
+/// What the client gets back before the server's own `close_notify`.
+fn send_and_close_at_once(config: tls::ConfigBuilder) -> Vec<Vec<u8>> {
+    let (echo, listener, trust) = server(Limits::default());
+    let served = accept(&echo, &listener);
+    let mut client = connect_with(&listener, config, trust);
+    client.engine_mut().send_application_data(b"ping").unwrap();
+    client.close().unwrap();
+    let mut got = Vec::new();
+    while let Some(data) = client.recv(HANG).unwrap() {
+        got.push(data);
+    }
+    let end = served.join().unwrap().expect("served");
+    assert!(end.is_ok(), "{end:?}");
+    got
+}
+
+fn only_tls12() -> tls::ConfigBuilder {
+    tls::Config::builder()
+        .with_floor(tls::ProtocolVersion::Tls12)
+        .with_ceiling(tls::ProtocolVersion::Tls12)
+        .with_cipher_suites(vec![0xc02b])
+}
+
+#[test]
+fn data_sent_with_close_notify_is_echoed_over_tls13() {
+    let got = send_and_close_at_once(tls::Config::builder());
+    assert_eq!(got, [b"ping".to_vec()]);
+}
+
+#[test]
+fn data_sent_with_close_notify_ends_cleanly_over_tls12() {
+    // TLS 1.2 answers `close_notify` at once and nothing can follow that answer: there is no echo.
+    assert_eq!(send_and_close_at_once(only_tls12()), Vec::<Vec<u8>>::new());
+}
+
 #[test]
 fn a_tls12_client_that_closes_first_ends_cleanly() {
     let (echo, listener, trust) = server(Limits::default());
     let served = accept(&echo, &listener);
-    let tls12 = tls::Config::builder()
-        .with_floor(tls::ProtocolVersion::Tls12)
-        .with_ceiling(tls::ProtocolVersion::Tls12)
-        .with_cipher_suites(vec![0xc02b]);
-    let mut client = connect_with(&listener, tls12, trust);
+    let mut client = connect_with(&listener, only_tls12(), trust);
     client.send(b"ping").unwrap();
     assert_eq!(client.recv(HANG).unwrap(), Some(b"ping".to_vec()));
     client.close().unwrap();

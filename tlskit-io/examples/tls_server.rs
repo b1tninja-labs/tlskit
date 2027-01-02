@@ -222,7 +222,9 @@ impl Echo {
             // `close_notify` as `DriveError::Truncated`. What it writes inside this call (a `KeyUpdate`, an alert) has
             // what is left of `left`, not `Limits::write`.
             match driver.recv(left) {
-                Ok(Some(data)) if data.is_empty() => {}
+                // Nothing to echo, or nothing that can be: data read together with the client's `close_notify` is still
+                // answered in TLS 1.3, while TLS 1.2 is over by then.
+                Ok(Some(data)) if data.is_empty() || !driver.engine().is_established() => {}
                 Ok(Some(data)) => {
                     // `write_all` has a new deadline for each 64 KiB; a reply here is one record, so it has one.
                     // Nothing more is read until it has gone: a client that does not read cannot make the server queue.

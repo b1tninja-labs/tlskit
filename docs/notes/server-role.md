@@ -11,7 +11,7 @@ Not merged, not released. The sections below are the proposal as written on 2026
 | Gap | Now |
 |---|---|
 | G2 | Built: `max_handshake_size` on both server configurations, read by `tls::Server`; default and ceiling unchanged (decision 5: the defaults were kept). `tests/server_limits.rs`. |
-| G4 | Built: the `interop` job in `ci.yml`, and a manual `tls::Server` run in `interop.md`. The job has not yet run on GitHub, and the manual run predates the buffer-release change. |
+| G4 | Built: the `interop` job in `ci.yml`, and a manual `tls::Server` run in `interop.md`. The job has passed on GitHub (OpenSSL 3.5.5, 2 tests). The manual run predates the buffer-release change. |
 | G5, G6, G7 | Written: `docs/usage.md` section 11, with `tlskit-io/examples/tls_server.rs` run by `tlskit-io/tests/server_example.rs`. G6 is documented, not capped. |
 
 Heap held by one connection, measured 2027-01-01 with a ClientHello as long as the limit admits and each unfinished
