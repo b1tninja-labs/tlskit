@@ -619,6 +619,11 @@ Behaviour of the command line (`tlskit-cli`), for scripts that read its argument
   `library`), as a table or `--json`. The lists are asked of the library, and a test offers every 16-bit value to the engines.
   It found `TLS_RSA_WITH_AES_128_GCM_SHA256` and `TLS_RSA_WITH_AES_256_GCM_SHA384` named as "not implemented" in the tool's
   table; they are implemented behind the library's RSA key transport flag, and are now listed as such.
+* The return routability check of RFC 9853 for DTLS 1.2, opt-in: `rrc` and `rrc_timer_ms` on `dtls::Config` and
+  `dtls_server::Config`; `rrc_negotiated`, `begin_path_validation`, `poll_path_probe`, `poll_path_response` and
+  `set_current_path_preferred` on both DTLS 1.2 engines; `dtls::Event::PathValidation`; both engines implement
+  `dtls13_assoc::PathPeer`. With it `dtls_assoc::AssociationTable` proves a peer's new address without
+  `confirm_address`. `dtls_dual` does not answer it for DTLS 1.2.
 * DTLS 1.2 Connection IDs (RFC 9146), opt-in: `dtls::Config::connection_id` and `dtls_server::Config::connection_id` (`None`
   by default, which changes nothing on the wire) offer and answer the `connection_id` extension; from epoch 1 on, in a direction
   whose CID is not empty, records are `tls12_cid` records with the CID in the header and in the AEAD additional data (the CBC MAC
@@ -627,8 +632,8 @@ Behaviour of the command line (`tlskit-cli`), for scripts that read its argument
   `DtlsReceiver::set_connection_id` and `received_newest_record`, the new `DiscardReason::WrongConnectionId` and
   `ConnectionIdMismatch`, and in `dtls_assoc` `AssociationTable::with_connection_id_len`, `candidates` and `confirm_address`: a
   record with a CID is looked up by it, and the address an association sends to changes only for an authentic, newer record and after
-  the caller's proof. Not built: the return routability check of RFC 9853 for DTLS 1.2 and the encrypt-then-MAC form of the CID MAC
-  (open rows of `ROADMAP.md`). There is no third-party peer to test against (`docs/notes/dtls12-cid.md`).
+  the caller's proof. Not built: the encrypt-then-MAC form of the CID MAC
+  (an open row of `ROADMAP.md`). There is no third-party peer to test against (`docs/notes/dtls12-cid.md`).
 * `certificate_authorities` in the TLS 1.3 ClientHello (`ClientExtension::CertificateAuthorities`,
   `Config::with_certificate_authorities`, `ConfigBuilder::certificate_authorities`), read by the server and used by
   `NameSelector` through `ServerCredential::issuers`; and `supported_groups` in a TLS 1.3 server's EncryptedExtensions

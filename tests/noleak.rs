@@ -3691,6 +3691,7 @@ const HIDDEN: &[(&str, &str, Wipe)] = &[
     ("dtls_dual.rs", "Undecided", No(PUBLIC)),
     ("dtls_frag.rs", "Partial", No(BUFFER)),
     ("dtls_server.rs", "Item", No(BUFFER)),
+    ("record_dtls.rs", "RrcMessage", No(PUBLIC)),
     ("dtls_server.rs", "Phase", No(STATE)),
     (
         "record_dtls.rs",

@@ -12,7 +12,7 @@ format only.
 | Source | Status | What was read |
 |---|---|---|
 | RFC 9146 (PROPOSED STANDARD, 2022-03, current, updates RFC 6347, updated by RFC 9853; `rfc_errata`: none) | read in full through `rfc_read` (lines 102-610): sections 1 to 10 | section 3 (the extension, paragraphs 4 to 12), 4 (the record, Figures 1 to 3), 5 to 5.3 (the three MAC and additional data forms), 6 (peer address update), 7 (the example, Figure 4), 8, 9 and 10 (IANA: `connection_id` 54, `tls12_cid` 25; `iana_search tls12_cid`: TLS ContentType 25, dtls: Y, RFC 9146) |
-| RFC 9853 (return routability check for DTLS 1.2 and 1.3, PROPOSED STANDARD, 2026-03) | `rfc_read RFC9853` outline only for this work (the DTLS 1.3 reading is in `docs/notes/dtls13-rest.md` section 6) | that DTLS 1.2 has an `rrc` subprotocol of its own, which is not built (below) |
+| RFC 9853 (return routability check for DTLS 1.2 and 1.3, PROPOSED STANDARD, 2026-03, current; `rfc_errata status=all`: none) | `rfc_read`, lines 131-560: sections 2 to 6, 7, 8 (to the start of 8.1) | section 3 (the extension, 61), 4 (the content type 27, the messages), 5 (the procedure, the anti-amplification limit, the timer), 7.2 (type 27 in the clear without a CID); `iana_lookup`: extension type 61 `rrc`, content type 27 |
 | RFC 6347 sections 4.1.2.1, 4.1.2.6, 4.1.2.7 | read for the DTLS 1.3 work and the DTLS 1.2 notes (`docs/notes/dtls.md`) | the 13-octet header, the MAC and additional data this record replaces, the replay window, silent discard |
 
 ## What is built
@@ -59,18 +59,32 @@ format only.
   replayed or reordered record is delivered but never makes one. `confirm_address` is refused when another association is held
   at that address. Two live associations must not share a CID; the later one is not reachable by it.
 
+## The return routability check (RFC 9853)
+
+Opt-in: `rrc` and `rrc_timer_ms` of `dtls::Config` and `dtls_server::Config`; the client refuses `rrc` without
+`connection_id`, and the server answers only a client that offered both and whose `connection_id` it answers (section 3).
+The subprotocol (`RrcState` in `src/dtls13_handshake.rs`) is shared with DTLS 1.3; only the record differs. Type 27 is
+not a `record::ContentType`: TLS has no such record, so `DtlsReceiver` knows it only after negotiation, only in protected
+epochs, and hands the messages to the engine beside the records. In the direction of a non-empty CID it is the real type
+inside a `tls12_cid` record; in the direction of an empty one it is the type of the 13-octet header and of the additional
+data, visible to the path (section 7.2). A connection with both CIDs empty negotiates `rrc` all the same.
+
+The table keeps a `dtls13_assoc::PeerAddress` per association, so the rule is the DTLS 1.3 one: a newer authentic record
+from another address makes it a candidate and starts the basic check; the `path_challenge` goes there within three times
+the octets received from it; the association moves only for the `path_response` with the cookie, from that address, while
+it is still the candidate, and never to an address another association is held at. A challenge is answered to the address
+it came from. The timer is one second unless configured (section 5.5); the round-trip time is not measured.
+
 ## Decisions
 
 * **Opt-in per config field, no change in `tls12::Config`.** `tls12::Config` is shared with TLS, where the extension does not
   exist; the DTLS engines add the extension themselves (`tls12::Handshake::new_dtls_with_cid` is `pub(crate)`). The new public
   fields are `dtls::Config::connection_id` and `dtls_server::Config::connection_id`, both on structs that are not
   `non_exhaustive`, hence the CHANGELOG table.
-* **The table implements the third condition of section 6 as the application's proof**, not as a protocol of its own. RFC 9146
-  leaves the strategy open (paragraph 5 of section 6 names an application ping-pong or RFC 9853). Built in: nothing is sent to an
-  unproven address, and nothing the engine sends is redirected. Not built: RFC 9853's `rrc` for DTLS 1.2 (an extension and a
-  content type of its own; the open row and the ignored test `dtls12_cid::rrc_for_dtls12_proves_a_new_address_without_the_application`).
-  A caller that challenges the candidate itself should keep to the rule RFC 9853 section 5 gives for the DTLS 1.3 check, three
-  times the octets received from it (an anti-amplification measure, not an RFC 9146 rule).
+* **The third condition of section 6** is the return routability check when `rrc` was negotiated, else the
+  application's proof (`confirm_address`, which stays available beside `rrc`: RFC 9146 leaves the strategy open, and
+  RFC 9853 section 3.1 allows an application's own mechanism). Either way nothing but the challenge is sent to an
+  unproven address.
 * **The CID is not a secret.** It is on the wire, so `Debug` of the configs may show it; the keys behind the records stay redacted.
 * **No change to the dual-stack engines** (`dtls_dual`): the combined hello is built there; the DTLS 1.3 `connection_id` it may
   carry is not an offer for DTLS 1.2, and the DTLS 1.2 engine it hands the association to is started without one
@@ -85,7 +99,10 @@ format only.
   CBC MAC of section 5.1 is built in the record layer and tested there with keys built by hand
   (`dtls12_cid::the_cbc_mac_of_section_5_1_covers_the_cid_and_the_inner_plaintext`), and no engine reaches it.
 * **Resumption and renegotiation with a new CID** (paragraph 8 of section 3: negotiated afresh): the DTLS 1.2 engines have neither.
-* **RFC 9853 for DTLS 1.2** (above).
+* **RFC 9853 through the table**: the enhanced check (section 5.2), repeated challenges and padding probes (section 5.3,
+  both MAY). `PeerAddress` does the enhanced check for one engine.
+* **`rrc` for DTLS 1.2 in `dtls_dual`**: the dual-stack engines have no way to send a datagram to another address, so the
+  client continuation offers nothing and the server answers nothing, whatever its configuration says.
 
 ## Evidence
 

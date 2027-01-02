@@ -30,7 +30,7 @@ summarises it; if they disagree, the matrix is right.
 - DTLS 1.2 client (`dtls`): one datagram in, datagrams out, the caller's clock on every call, retransmission by
   deadline, over its parts `dtls_frag` (handshake framing and reassembly), `dtls_cookie` (the cookie exchange) and
   `dtls_timer` (the retransmission state machine, clock-free). AEAD ECDHE suites only; no resumption. Connection IDs (RFC 9146) are
-  opt-in through `Config::connection_id` on the client and the test-peer server. Its test-peer
+  opt-in through `Config::connection_id` on the client and the test-peer server, and with them the return routability check (RFC 9853, `Config::rrc`). Its test-peer
   server is `dtls_server` (a stateless cookie exchange, flights and retransmission), run against the client over a lossy
   in-memory network; `dtls_assoc` is the caller-side association table and looks an association up by CID.
 - DTLS 1.3 (RFC 9147): the record layer (`dtls13`) and the handshake engines `dtls13_client` (client) and `dtls13_server` (test peer): the 1-RTT handshake, the stateless cookie exchange through a HelloRetryRequest, flights with `ACK`s and
@@ -39,7 +39,7 @@ summarises it; if they disagree, the matrix is right.
 
 **Backlog** (the `[open]` rows of `ROADMAP.md`, which names each one; `tests/docs_sync.rs` fails when a name in backticks below is in no open row)
 
-- DTLS 1.2: the return routability check of RFC 9853 and the encrypt-then-MAC form of the CID MAC (RFC 9146 section 5.2).
+- DTLS 1.2: the encrypt-then-MAC form of the CID MAC (RFC 9146 section 5.2).
 - Legacy TLS 1.0 and 1.1: 3DES suites (`TLS_RSA_WITH_3DES_EDE_CBC_SHA` and the ECDHE ones).
 - The compiled-code check of the secret operations and the standing timing measurements (D6).
 - Hash-based signatures: XMSS vectors beyond the first leaf and the larger parameter sets, a file-backed `StateStore` for a signer, LMS signing at tree heights 20 and 25.

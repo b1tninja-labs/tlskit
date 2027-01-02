@@ -18,7 +18,7 @@ src/dtls13_client.rs	bench,cnsa2,cryptokit02,differential,dtls13,dtls13_rest,fal
 src/dtls13_flight.rs	=dtls13_client,dtls13_server
 src/dtls13_handshake.rs	=dtls13_client,dtls13_server
 src/dtls13_keys.rs	=dtls13
-src/dtls13_server.rs	apigaps,bench,cnsa2,cryptokit02,differential,dtls13,dtls13_rest,fallible_random,keylog,noleak,proof,rfc9973,srtp,state_matrix,tls13_mldsa
+src/dtls13_server.rs	apigaps,bench,cnsa2,cryptokit02,differential,dtls12_cid,dtls13,dtls13_rest,fallible_random,keylog,noleak,proof,rfc9973,srtp,state_matrix,tls13_mldsa
 src/dtls_assoc.rs	compliance_dtls12,dtls12_cid,noleak
 src/dtls_cookie.rs	apigaps,audit_dtls,compliance_dtls12,differential,dtls,dtls12_cid,dtls_cookie,dtls_server,fuzz_sweep,noleak,rdp_needs,review_dtls,robustness,send,smallfixes,srtp,state_matrix
 src/dtls_frag.rs	apigaps,audit_dtls,compliance_dtls12,compliance_rfc5246,dtls,dtls12_cid,dtls_frag,dtls_server,fuzz_sweep,noleak,rdp_needs,review_dtls,robustness,smallfixes,srtp,state_matrix
@@ -33,7 +33,7 @@ src/record.rs	apigaps,audit_dtls,audit_hash,audit_record,audit_rsa,audit_tls12,a
 src/dtls13_assoc.rs	dtls13,dtls13_rest,noleak
 src/dtls13_auth.rs	=dtls13_client,dtls13_server
 src/dtls13_psk.rs	cnsa2,dtls13_rest,fallible_random,noleak,rfc9973,state_matrix
-src/dtls_dual.rs	bench,compliance_dtls12,differential,dtls13_rest,noleak,record_size_limit,srtp,state_matrix
+src/dtls_dual.rs	bench,compliance_dtls12,differential,dtls12_cid,dtls13_rest,noleak,record_size_limit,srtp,state_matrix
 src/record_dtls.rs	=record
 src/record_tls10.rs	=tls10,tls10_server
 src/record_tls12.rs	=record
