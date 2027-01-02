@@ -1513,3 +1513,57 @@ impl tlskit::dtls13_server::Signer for NoDtls13 {
         unreachable!("no DTLS 1.3 engine")
     }
 }
+
+/// A handshake beside an association belongs to the address it came from: it does not follow the association to the
+/// address that one proves (RFC 6347 section 4.2.8, RFC 9853 section 5).
+#[test]
+fn rrc_for_dtls12_a_move_leaves_a_newcomers_handshake_at_its_address() {
+    let (mut t, mut c) = rrc_connected(&CCID);
+    let other_cid = [0x77u8; SCID.len()];
+    let mut newcomer = client_with(client_cfg(None), 99);
+    let give_new = |t: &mut Table, d: &[u8]| {
+        t.handle_datagram(&"A", 5, d, || {
+            Ok(Server::new(server_cfg(b"A", Some(&other_cid)), random(0x77)).unwrap())
+        })
+        .unwrap()
+    };
+    // Up to the server's flight for the newcomer, which is held back.
+    let mut held = Vec::new();
+    while !t.has_pending(&"A") {
+        for d in take_client(&mut newcomer) {
+            give_new(&mut t, &d);
+        }
+        held = sent(&mut t);
+        if !t.has_pending(&"A") {
+            for (_, d) in &held {
+                newcomer.handle_datagram(5, d).unwrap();
+            }
+        }
+    }
+
+    // The association moves to "B".
+    let d = data(&mut c, b"one");
+    give_rrc(&mut t, "B", 6, &d);
+    let reply = answer(&mut c, &sent(&mut t), "B");
+    give_rrc(&mut t, "B", 7, &reply);
+    assert!(t.active(&"B").is_some());
+
+    // The newcomer completes where it is.
+    for _ in 0..64 {
+        for (k, d) in held.drain(..) {
+            assert_eq!(k, "A");
+            newcomer.handle_datagram(8, &d).unwrap();
+        }
+        for d in take_client(&mut newcomer) {
+            give_new(&mut t, &d);
+        }
+        held = sent(&mut t);
+        if held.is_empty() {
+            break;
+        }
+    }
+    assert!(newcomer.is_established());
+    assert_eq!(t.len(), 2);
+    assert!(t.active(&"A").is_some_and(Server::is_established));
+    assert!(t.active(&"B").is_some_and(Server::is_established));
+}
