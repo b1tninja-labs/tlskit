@@ -8,16 +8,19 @@
 //! listing DTLS 1.3 (0xfefc) and DTLS 1.2 (0xfefd), the DTLS 1.3 suites and key share beside the DTLS 1.2 suites and
 //! extensions (RFC 9147 section 5.3). The first answer decides which engine takes over:
 //!
-//! * a DTLS 1.3 ServerHello or HelloRetryRequest (it names 0xfefc in `supported_versions`), or a protected record: the
-//!   DTLS 1.3 client carries on;
-//! * a `HelloVerifyRequest`, a ServerHello without that extension, or a plaintext Certificate, ServerKeyExchange or
-//!   ServerHelloDone: the server speaks DTLS 1.2, and the DTLS 1.2 client **adopts the ClientHello already sent** (its
+//! * a DTLS 1.3 ServerHello or HelloRetryRequest (it names 0xfefc in `supported_versions`): the DTLS 1.3 client
+//!   carries on;
+//! * a `HelloVerifyRequest` or a ServerHello without that extension: the server speaks DTLS 1.2, and the DTLS 1.2
+//!   client **adopts the ClientHello already sent** (its
 //!   transcript starts with exactly the octets the server saw), answers the `HelloVerifyRequest` with the cookie and
 //!   goes on. The downgrade sentinel in the server's random is enforced (RFC 9147 section 5.3, `random`): a DTLS 1.2
 //!   ServerHello that carries it ends the handshake.
 //!
-//! The datagrams that arrive before the decision are kept (at most sixteen) and given to the chosen engine. The
-//! Authenticator and the client credentials the caller gave go to whichever engine runs.
+//! Only a well-formed ServerHello or HelloVerifyRequest of epoch 0 at `message_seq` 0 decides: a protected record or a
+//! later piece of a DTLS 1.2 flight that overtakes it is kept (at most sixteen datagrams) and given to the chosen engine
+//! after it, and anything no server sends before its first answer is discarded, so a forged datagram of that kind neither
+//! ends nor commits the handshake. A forged answer that is well formed still does: the version is chosen on an
+//! unprotected message. The Authenticator and the client credentials the caller gave go to whichever engine runs.
 //!
 //! # The server
 //!
@@ -184,66 +187,131 @@ impl<A: Authenticator> core::fmt::Debug for Client<A> {
     }
 }
 
-/// What a server's first datagram says about its version.
+/// What a datagram that arrives before the version is known says.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Verdict {
+    /// A DTLS 1.3 ServerHello or HelloRetryRequest.
     V13,
+    /// A DTLS 1.2 ServerHello.
     V12,
+    /// A HelloVerifyRequest: DTLS 1.2, from a server that has sent nothing else.
+    HelloVerify,
+    /// Nothing yet, but a server can have sent it: hold it for the engine.
     Wait,
+    /// No server sends this before its first answer.
+    Discard,
 }
 
-fn classify_server(datagram: &[u8], reasm: &mut Reassembler) -> Verdict {
+/// Reassembles a fragmented ServerHello or HelloVerifyRequest at `message_seq` 0.
+fn probe_reassembler() -> Result<Reassembler> {
+    Reassembler::new(Limits {
+        max_message_len: HELLO_LIMIT,
+        max_buffered_bytes: HELLO_LIMIT,
+        max_future_messages: 1,
+    })
+}
+
+/// Whether a plaintext handshake record of `datagram` holds a fragment of message type `t`.
+fn has_fragment(datagram: &[u8], t: u8) -> bool {
+    split_datagram(datagram, 0).any(|rec| match rec {
+        Ok(Record13::Plaintext(p)) if p.content_type == ContentType13::Handshake => {
+            Fragment::parse_all(p.fragment).is_ok_and(|fs| fs.iter().any(|f| f.msg_type == t))
+        }
+        _ => false,
+    })
+}
+
+/// Starts the probe's reassembly again, and lets go of the held pieces of the ServerHello it had been given.
+fn start_again(reasm: &mut Reassembler, held: &mut Vec<Vec<u8>>) {
+    if let Ok(fresh) = probe_reassembler() {
+        *reasm = fresh;
+    }
+    held.retain(|d| !has_fragment(d, 2));
+}
+
+/// What one datagram says before the version is known. Nothing in it is authenticated, so it ends and decides nothing
+/// unless it is a well-formed first answer, and anything no server sends at that point is discarded (RFC 6347 section
+/// 4.1.2.7, RFC 9147 section 4.5.2): a record that is neither protected, an ACK nor a handshake record of epoch 0, and
+/// a message other than a ServerHello or HelloVerifyRequest at `message_seq` 0 or a later piece of a DTLS 1.2 flight.
+/// A protected record or a piece of a flight may overtake the ServerHello: it is held and decides nothing.
+fn classify_server(datagram: &[u8], reasm: &mut Reassembler, held: &mut Vec<Vec<u8>>) -> Verdict {
+    let mut junk = false;
     for rec in split_datagram(datagram, 0) {
-        match rec {
-            Ok(Record13::Ciphertext(_)) => return Verdict::V13,
-            Ok(Record13::Plaintext(p)) if p.content_type == ContentType13::Handshake => {
-                let Ok(frags) = Fragment::parse_all(p.fragment) else {
-                    return Verdict::Wait;
-                };
-                for f in frags {
-                    match f.msg_type {
-                        // A whole HelloVerifyRequest that does not decode is nobody's answer: both engines discard it
-                        // (RFC 6347 section 4.1.2.7).
-                        3 if f.body.len() == f.length as usize
-                            && HelloVerifyRequest::parse(f.body).is_err() => {}
-                        // HelloVerifyRequest, and the DTLS 1.2 server flight in plaintext: never DTLS 1.3.
-                        3 | 11..=14 => return Verdict::V12,
-                        2 => {
-                            let at0 = Fragment {
-                                message_seq: 0,
-                                ..f
-                            };
-                            if !matches!(reasm.accept(&at0), Ok(Accepted::Buffered)) {
-                                continue;
-                            }
-                            if let Some(m) = reasm.pop() {
-                                return version_of_server_hello(&m.body);
-                            }
+        // A record that cannot be framed here may be one protected under a Connection ID: the engines judge it.
+        let Ok(Record13::Plaintext(p)) = rec else {
+            continue;
+        };
+        if p.content_type == ContentType13::Ack {
+            continue;
+        }
+        let frags = match Fragment::parse_all(p.fragment) {
+            Ok(f) if p.content_type == ContentType13::Handshake && p.epoch == 0 => f,
+            _ => {
+                junk = true;
+                continue;
+            }
+        };
+        for f in frags {
+            match f.msg_type {
+                2 | 3 if f.message_seq == 0 => {
+                    // A whole message needs no buffer, so an earlier forged piece cannot stand in its way.
+                    let whole = f.body.len() == f.length as usize;
+                    let message = if whole {
+                        Some((f.msg_type, f.body.to_vec()))
+                    } else {
+                        let mut got = reasm.accept(&f);
+                        if got.is_err() {
+                            // It disagrees with what is buffered, and either may be the forged one.
+                            start_again(reasm, held);
+                            got = reasm.accept(&f);
                         }
-                        _ => {}
+                        junk |= !matches!(got, Ok(Accepted::Buffered));
+                        reasm.pop().map(|m| (m.msg_type, m.body))
+                    };
+                    let Some((msg_type, body)) = message else {
+                        continue;
+                    };
+                    match first_answer(msg_type, &body) {
+                        Some(v) => return v,
+                        None => junk = true,
+                    }
+                    if !whole {
+                        start_again(reasm, held);
                     }
                 }
+                // Certificate to ServerHelloDone and CertificateStatus follow the ServerHello, so never at 0.
+                11..=14 | 22 if f.message_seq > 0 => {}
+                _ => junk = true,
             }
-            _ => {}
         }
     }
-    Verdict::Wait
+    if junk {
+        Verdict::Discard
+    } else {
+        Verdict::Wait
+    }
 }
 
-/// DTLS 1.3 names 0xfefc in the `supported_versions` of its ServerHello and HelloRetryRequest; a DTLS 1.2 ServerHello
-/// has no such extension (and may have no extension block at all, which does not parse here).
-fn version_of_server_hello(body: &[u8]) -> Verdict {
-    match tls13_msg::parse_server_hello(body) {
-        Ok(sh)
-            if sh
-                .extensions
-                .iter()
-                .any(|e| e.typ == ext::SUPPORTED_VERSIONS && e.data == [0xFE, 0xFC]) =>
-        {
-            Verdict::V13
-        }
-        _ => Verdict::V12,
+/// The verdict of a whole first message, `None` when it does not decode. DTLS 1.3 names 0xfefc in the
+/// `supported_versions` of its ServerHello and HelloRetryRequest; a DTLS 1.2 ServerHello has no such extension (and may
+/// have no extension block at all).
+fn first_answer(msg_type: u8, body: &[u8]) -> Option<Verdict> {
+    if msg_type == 3 {
+        return HelloVerifyRequest::parse(body)
+            .ok()
+            .map(|_| Verdict::HelloVerify);
     }
+    let v13 = tls13_msg::parse_server_hello(body).is_ok_and(|sh| {
+        sh.extensions
+            .iter()
+            .any(|e| e.typ == ext::SUPPORTED_VERSIONS && e.data == [0xFE, 0xFC])
+    });
+    if v13 {
+        return Some(Verdict::V13);
+    }
+    crate::tls12_msg::decode_server_hello(body)
+        .ok()
+        .map(|_| Verdict::V12)
 }
 
 impl<A: Authenticator> Client<A> {
@@ -293,11 +361,7 @@ impl<A: Authenticator> Client<A> {
         // The engine enforces the downgrade sentinel of a DTLS 1.3 capable client (RFC 9147 section 5.3, `random`).
         v12.tls.tls13_capable = true;
         let c13 = Client13::new(v13, rng13, auth, now_ms)?;
-        let reassembly = Reassembler::new(Limits {
-            max_message_len: HELLO_LIMIT,
-            max_buffered_bytes: HELLO_LIMIT,
-            max_future_messages: 1,
-        })?;
+        let reassembly = probe_reassembler()?;
         Ok(Self {
             which: Which::Probe(Box::new(Probe {
                 c13,
@@ -487,7 +551,8 @@ impl<A: Authenticator> Client<A> {
         }
     }
 
-    /// Consumes one received datagram. Until the first answer says which version the server speaks, datagrams are held.
+    /// Consumes one received datagram. Until the first answer says which version the server speaks, a datagram is held
+    /// when a server can have sent it ahead of that answer, and discarded otherwise.
     ///
     /// # Errors
     ///
@@ -503,12 +568,19 @@ impl<A: Authenticator> Client<A> {
         if p.c13.is_closed() || p.c13.lifetime_expired(now_ms) {
             return p.c13.handle_datagram(now_ms, datagram);
         }
-        let verdict = classify_server(datagram, &mut p.reassembly);
-        if verdict == Verdict::Wait {
-            if p.held.len() < HOLD {
-                p.held.push(datagram.to_vec());
+        let verdict = classify_server(datagram, &mut p.reassembly, &mut p.held);
+        match verdict {
+            Verdict::Discard => return Ok(()),
+            Verdict::Wait => {
+                if p.held.len() < HOLD {
+                    p.held.push(datagram.to_vec());
+                }
+                return Ok(());
             }
-            return Ok(());
+            // A server asks for a cookie before it sends anything else (RFC 6347 section 4.2.1): of what is held, only
+            // the pieces of a fragmented HelloVerifyRequest can be its.
+            Verdict::HelloVerify => p.held.retain(|d| has_fragment(d, 3)),
+            Verdict::V13 | Verdict::V12 => {}
         }
         let Which::Probe(p) = core::mem::replace(&mut self.which, Which::Switching) else {
             return Ok(());
@@ -521,8 +593,9 @@ impl<A: Authenticator> Client<A> {
             started,
             ..
         } = *p;
-        let mut datagrams = held;
-        datagrams.push(datagram.to_vec());
+        // The answer first: what overtook it is read after it, as the engine would have read it in order.
+        let mut datagrams = Vec::from([datagram.to_vec()]);
+        datagrams.extend(held);
         if verdict == Verdict::V13 {
             let mut c = Box::new(c13);
             let r = Self::replay13(&mut c, now_ms, &datagrams);

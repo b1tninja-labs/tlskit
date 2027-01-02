@@ -219,9 +219,14 @@ DTLS 1.2 itself is RFC 6347 (obsoleted by RFC 9147, which restates no DTLS 1.2 t
 * **One ClientHello for both.** `dtls13_client::Config::v12` (set by `dtls_dual::Client::new`) appends the DTLS 1.2 suites, groups and signature schemes to the
   DTLS 1.3 lists, names 0xfefd beside 0xfefc in `supported_versions`, and adds `extended_master_secret`, `renegotiation_info` and `ec_point_formats`, the
   extensions a DTLS 1.2 server expects (the DTLS 1.3 server ignores them).
-* **The decision** is read from the first datagram(s): a protected record or a ServerHello/HelloRetryRequest whose `supported_versions` is 0xfefc is DTLS 1.3;
-  a `HelloVerifyRequest`, a plaintext Certificate, ServerKeyExchange, CertificateRequest or ServerHelloDone, or a ServerHello without that extension (it may not
-  parse as a DTLS 1.3 one at all) is DTLS 1.2. A fragmented ServerHello is reassembled (bounded) first.
+* **The decision** is read from an unprotected ServerHello or `HelloVerifyRequest` of epoch 0 at `message_seq` 0 that decodes: a ServerHello or
+  HelloRetryRequest whose `supported_versions` is 0xfefc is DTLS 1.3; a `HelloVerifyRequest` or a ServerHello without that extension is DTLS 1.2. A
+  fragmented one is reassembled (bounded) first; one that disagrees with what is buffered starts the buffer again, and a whole one needs no buffer.
+* **Before the decision** nothing is authenticated. A protected record, an ACK, part of a fragmented ServerHello and a later piece of a DTLS 1.2 flight
+  (Certificate to ServerHelloDone, CertificateStatus, at `message_seq` above 0) are held and given to the chosen engine after the deciding datagram; anything
+  else (an alert, a ChangeCipherSpec, another epoch, another message, a ServerHello that does not decode) is discarded (RFC 6347 section 4.1.2.7). A
+  server's plaintext alert that refuses the ClientHello is therefore not reported: the handshake runs out its retransmissions, as it did when the alert
+  was only held.
 * **The DTLS 1.2 engine adopts the ClientHello** already sent: `Handshake::continue_after_client_hello_dtls` takes the body in TLS form (the empty
   `legacy_cookie` taken out), so `dtls_client_hello(cookie, seq)` regenerates the same message and then the cookie one; the transcript of the DTLS 1.2 handshake is
   exactly what the server saw. `tls13_capable` is allowed there: it enables the downgrade sentinel check and builds nothing.
