@@ -37,6 +37,9 @@ A bullet that names 0.1.1 as well says so. MD5 and SHA-1 also leave the TLS 1.2 
   can forge. It is now discarded (RFC 6347 section 4.1.2.7).
 * The same for a well-formed one that arrives after the server has sent something else, or numbered ahead of the next
   message: forged, it ended the handshake with `unexpected_message` (RFC 6347 sections 4.1.2.7, 4.2.1 and 4.2.2).
+* A well-formed forged `HelloVerifyRequest` that arrived first committed the dual-stack DTLS client to DTLS 1.2, and a
+  DTLS 1.3 handshake then failed. It is now answered and decides nothing: only a ServerHello or HelloRetryRequest
+  chooses the version. A DTLS 1.3 server that aborts on the ClientHello with a cookie (RFC 9147 section 5.3) is the limit.
 * The DTLS 1.2 server ignored a handshake message under the client's keys that is out of order: a `ClientHello` before
   the `Finished`, and any other message at the next `message_seq` of an established connection. Both are now
   `unexpected_message` (RFC 5246 sections 7.4 and 7.4.9). It also ignored a renegotiation `ClientHello` numbered like

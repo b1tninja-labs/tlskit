@@ -548,6 +548,102 @@ impl<A: Authenticator> Client<A> {
         Ok(client)
     }
 
+    // The dual-stack client runs this engine through the cookie exchange before a ServerHello chooses it.
+
+    /// The same association, judged by `auth` from here on.
+    pub(crate) fn with_auth<B: Authenticator>(self, auth: B) -> Client<B> {
+        let Self {
+            auth: _,
+            engine,
+            lifetime,
+            tx,
+            rx,
+            reassembly,
+            timer,
+            cookie,
+            pmtu,
+            min_pmtu,
+            phase,
+            hello_seq,
+            server_replied,
+            finished,
+            flight,
+            out,
+            refusal_queued,
+            events,
+            future,
+            early,
+            peer_duplicate,
+            peer_alert,
+            epoch_advanced,
+            newest_record,
+            rrc,
+            rrc_timer_ms,
+            path_result,
+        } = self;
+        Client {
+            engine,
+            lifetime,
+            auth,
+            tx,
+            rx,
+            reassembly,
+            timer,
+            cookie,
+            pmtu,
+            min_pmtu,
+            phase,
+            hello_seq,
+            server_replied,
+            finished,
+            flight,
+            out,
+            refusal_queued,
+            events,
+            future,
+            early,
+            peer_duplicate,
+            peer_alert,
+            epoch_advanced,
+            newest_record,
+            rrc,
+            rrc_timer_ms,
+            path_result,
+        }
+    }
+
+    /// `message_seq` of the `ClientHello` last sent.
+    pub(crate) const fn hello_seq(&self) -> u16 {
+        self.hello_seq
+    }
+
+    /// The cookie of the `ClientHello` last sent.
+    pub(crate) fn cookie(&self) -> &[u8] {
+        self.cookie.cookie()
+    }
+
+    /// The server answered the `ClientHello` numbered `seq`, which carried `cookie`: the transcript is that one's, and
+    /// the server's message of the same number is next (RFC 6347 section 4.2.2).
+    pub(crate) fn answered_hello(&mut self, seq: u16, cookie: &[u8]) -> Result<()> {
+        let message = self.engine.dtls_client_hello(cookie, seq)?;
+        self.hello_seq = seq;
+        self.flight.clear();
+        Self::push_message(&mut self.flight, 0, &message)?;
+        self.reassembly.expect(seq);
+        Ok(())
+    }
+
+    /// The sequence number the next unprotected record gets.
+    pub(crate) fn epoch0_sequence(&self) -> u64 {
+        self.tx.next_sequence(0).unwrap_or(0)
+    }
+
+    /// Numbers the next unprotected record `sequence` when that is ahead.
+    pub(crate) fn skip_epoch0_sequence_to(&mut self, sequence: u64) -> Result<()> {
+        let next = self.epoch0_sequence().max(sequence);
+        self.tx.fast_forward_sequence(0, next)
+    }
+
     /// The peer's `record_size_limit` (RFC 8449), once negotiated: no protected record sent to it holds more.
     #[must_use]
     pub fn peer_record_size_limit(&self) -> Option<u16> {

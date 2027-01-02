@@ -996,6 +996,18 @@ impl<A: Authenticator> Client<A> {
         LIFETIME_EXPIRED
     }
 
+    /// The sequence number the next unprotected record gets.
+    pub(crate) fn epoch0_sequence(&self) -> u64 {
+        self.conn.link.tx.next_sequence(0).unwrap_or(0)
+    }
+
+    /// Numbers the next unprotected record `sequence` when that is ahead: the dual-stack client numbers the records
+    /// of its two engines with one counter.
+    pub(crate) fn skip_epoch0_sequence_to(&mut self, sequence: u64) -> Result<()> {
+        let next = self.epoch0_sequence().max(sequence);
+        self.conn.link.tx.fast_forward_sequence(0, next)
+    }
+
     /// Whether the handshake lifetime has run out at `now_ms` (for the dual-stack client, which holds datagrams before
     /// it hands them to an engine).
     pub(crate) fn lifetime_expired(&self, now_ms: u64) -> bool {

@@ -219,14 +219,32 @@ DTLS 1.2 itself is RFC 6347 (obsoleted by RFC 9147, which restates no DTLS 1.2 t
 * **One ClientHello for both.** `dtls13_client::Config::v12` (set by `dtls_dual::Client::new`) appends the DTLS 1.2 suites, groups and signature schemes to the
   DTLS 1.3 lists, names 0xfefd beside 0xfefc in `supported_versions`, and adds `extended_master_secret`, `renegotiation_info` and `ec_point_formats`, the
   extensions a DTLS 1.2 server expects (the DTLS 1.3 server ignores them).
-* **The decision** is read from an unprotected ServerHello or `HelloVerifyRequest` of epoch 0 at `message_seq` 0 that decodes: a ServerHello or
-  HelloRetryRequest whose `supported_versions` is 0xfefc is DTLS 1.3; a `HelloVerifyRequest` or a ServerHello without that extension is DTLS 1.2. A
-  fragmented one is reassembled (bounded) first; one that disagrees with what is buffered starts the buffer again, and a whole one needs no buffer.
-* **Before the decision** nothing is authenticated. A protected record, an ACK, part of a fragmented ServerHello and a later piece of a DTLS 1.2 flight
-  (Certificate to ServerHelloDone, CertificateStatus, at `message_seq` above 0) are held and given to the chosen engine after the deciding datagram; anything
-  else (an alert, a ChangeCipherSpec, another epoch, another message, a ServerHello that does not decode) is discarded (RFC 6347 section 4.1.2.7). A
-  server's plaintext alert that refuses the ClientHello is therefore not reported: the handshake runs out its retransmissions, as it did when the alert
-  was only held.
+* **The decision** is read from an unprotected ServerHello of epoch 0 that decodes: a ServerHello or HelloRetryRequest
+  whose `supported_versions` is 0xfefc (at `message_seq` 0) is DTLS 1.3; a ServerHello without that extension is DTLS 1.2.
+  A fragmented one is reassembled (bounded) first; one that disagrees with what is buffered starts the buffer again, and a
+  whole one needs no buffer.
+* **A `HelloVerifyRequest` decides nothing** (2027-01-01). RFC 9147 section 5.2 paragraph 8 forbids a DTLS 1.3 server to
+  use it, and anyone can send one. A DTLS 1.2 engine, built from the ClientHello on the wire and holding no
+  Authenticator, answers it with the cookie (RFC 6347 section 4.2.1); the DTLS 1.3 engine stays beside it. Both
+  retransmit (the DTLS 1.3 one so that a lost HelloRetryRequest or ServerHello is asked for again), their epoch 0 records
+  numbered by one counter. A DTLS 1.3 answer drops the DTLS 1.2 engine. A DTLS 1.2 ServerHello gives it the
+  Authenticator; its transcript is the ClientHello with the ServerHello's `message_seq` (section 4.2.2), so a forged
+  request before the server's own, after it, or before a server that asks for no cookie, does not break the handshake. A
+  stateless server numbers its ServerHello as the ClientHello it answers; one that numbered it otherwise after two
+  requests would fail the Finished.
+* **What a DTLS 1.3 server does with that cookie.** Section 5.3: a DTLS 1.3 ClientHello with a non-empty
+  `legacy_cookie` MUST be answered by aborting with `illegal_parameter`. Section 5.1 paragraph 4 says the field "is
+  ignored by a DTLS 1.3-compliant server implementation"; the two disagree and no erratum settles it (`rfc_errata`
+  RFC9147, all statuses, 2027-01-01). `dtls13_server` ignores it while it keeps no state and asks for cookies, and
+  ignores it as a stray plaintext once it has answered; with the cookie exchange off it aborts when that ClientHello is
+  the first to arrive. A third-party server that aborts on it ends the handshake after a forged request (as the request
+  alone did before).
+* **Before the decision** nothing is authenticated. A protected record, an ACK, part of a fragmented ServerHello and a
+  later piece of a DTLS 1.2 flight (Certificate to ServerHelloDone, CertificateStatus, at `message_seq` above 0) are
+  held (sixteen before and sixteen after a `HelloVerifyRequest`) and given to the chosen engine after the deciding
+  datagram; anything else (an alert, a ChangeCipherSpec, another epoch, another message, a ServerHello that does not
+  decode) is discarded (RFC 6347 section 4.1.2.7). A server's plaintext alert that refuses the ClientHello is therefore
+  not reported: the handshake runs out its retransmissions, as it did when the alert was only held.
 * **The DTLS 1.2 engine adopts the ClientHello** already sent: `Handshake::continue_after_client_hello_dtls` takes the body in TLS form (the empty
   `legacy_cookie` taken out), so `dtls_client_hello(cookie, seq)` regenerates the same message and then the cookie one; the transcript of the DTLS 1.2 handshake is
   exactly what the server saw. `tls13_capable` is allowed there: it enables the downgrade sentinel check and builds nothing.
@@ -235,7 +253,7 @@ DTLS 1.2 itself is RFC 6347 (obsoleted by RFC 9147, which restates no DTLS 1.2 t
 
 ### Decisions and limits
 
-* The DTLS 1.2 `Config` is validated when the fallback happens (the DTLS 1.2 engine is built then), not at `Client::new`; a DTLS 1.3 only configuration problem is still
+* The DTLS 1.2 `Config` is validated when the DTLS 1.2 engine is built (at a `HelloVerifyRequest` or a DTLS 1.2 ServerHello), not at `Client::new`; a DTLS 1.3 only configuration problem is still
   found at once.
 * The client's `Authenticator` and client credentials go to whichever engine runs.
 * A DTLS 1.3 HelloRetryRequest from a server that also speaks DTLS 1.2 is handled by the DTLS 1.3 client; the dual ClientHello is rebuilt with the cookie extension.
