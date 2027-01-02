@@ -771,8 +771,8 @@ writer thread, and `tlskit-io/tests/duplex_example.rs` runs it:
 * **A close is not the end of the input.** After your own `close_notify` a TLS 1.3 client may still send until it has
   seen it: drop that, and keep reading for its `close_notify`. A TLS 1.2 client's `close_notify` can be read before
   what it sent ahead of it has been answered: the answer is then refused, which is not a failure.
-* Run the handshake on the engine, not through `TcpDriver` and `into_engine`: application data that came with the
-  client's last flight may already be in the driver's queue, and would be lost.
+* Application data can arrive with the client's last flight. It stays in the engine, whether the handshake ran on the
+  engine or through `TcpDriver` and `into_engine`, so drain `poll_event` before waiting on the socket.
 
 The admission limits are those above and are not repeated in that example. Its write deadline is per queued message, and
 what is queued when reading stops (the idle deadline, the lifetime) is still written, so a connection can outlast its

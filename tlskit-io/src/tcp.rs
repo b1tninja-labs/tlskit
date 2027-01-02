@@ -23,6 +23,10 @@ use crate::{DriveError, handshake_step, random, recv_step};
 /// stream without `close_notify` the event [`Event::TruncatedClose`] is delivered (by the engine, or by the driver for
 /// engines that cannot tell), never a clean close.
 ///
+/// The driver takes an event from the engine only when it is about to hand it out, so events it has not delivered are
+/// still in the engine after [`TcpDriver::into_engine`]. (After a failed call, and once the stream has ended, the driver
+/// holds the rest itself.)
+///
 /// The driver is also [`Read`] and [`Write`] for application data, after the handshake, each call bounded by
 /// [`TcpDriver::set_io_timeout`]. `Ok(0)` from `read` means `close_notify` came; a stream cut without it is
 /// [`ErrorKind::UnexpectedEof`], on this call and every later one. The [`DriveError`] is the inner error of the
@@ -102,6 +106,11 @@ impl<E: StreamEngine> TcpDriver<E> {
     }
 
     /// Gives the engine back, dropping the stream.
+    ///
+    /// Events the driver has not delivered stay in the engine, in order: read them with its `poll_event`. That includes
+    /// application data that arrived with the peer's last handshake flight. What a [`Read::read`] call had no room for
+    /// has already left the engine and is dropped here; [`TcpDriver::recv`] returns it first, without reading the
+    /// socket. Octets still in the socket are lost with the stream.
     #[must_use]
     pub fn into_engine(self) -> E {
         self.engine
@@ -151,18 +160,33 @@ impl<E: StreamEngine> TcpDriver<E> {
         Ok(self.stream.flush()?)
     }
 
+    /// Takes the next event from the engine if the driver holds none. Taking no more than that leaves the rest for a
+    /// caller of [`TcpDriver::into_engine`].
+    fn pull(&mut self) {
+        let next = self.events.is_empty().then(|| self.engine.poll_event());
+        if let Some(e) = next.flatten() {
+            self.hold(e);
+        }
+    }
+
+    /// Takes every event, where the connection is over and they have to be looked through.
     fn drain(&mut self) {
         while let Some(e) = self.engine.poll_event() {
-            self.peer_closed |= e == Event::PeerClosed;
-            self.events.push_back(e);
+            self.hold(e);
         }
+    }
+
+    fn hold(&mut self, e: Event) {
+        self.peer_closed |= e == Event::PeerClosed;
+        self.events.push_back(e);
     }
 
     /// Runs until an event is queued, the stream ended, or `deadline` passed.
     fn fill(&mut self, deadline: Instant) -> Result<(), DriveError> {
         loop {
             self.flush_output(Some(deadline))?;
-            self.drain();
+            self.pull();
+            // So the socket is read only once the engine has no event left.
             if !self.events.is_empty() || self.eof {
                 return Ok(());
             }

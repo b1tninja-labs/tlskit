@@ -4,6 +4,7 @@
 
 mod support;
 
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -309,4 +310,84 @@ fn a_server_engine_sees_a_truncation_too() {
     c.handshake(T).unwrap();
     drop(c);
     assert!(matches!(h.join().unwrap(), Err(DriveError::Truncated)));
+}
+
+/// A peer driven by hand: it sends its last handshake flight and what `last` queues in one write, so both reach the
+/// driver in one read.
+fn finish_with<E: StreamEngine>(engine: &mut E, stream: &mut TcpStream, last: impl FnOnce(&mut E)) {
+    stream.set_read_timeout(Some(T)).unwrap();
+    let mut buf = [0; 16 * 1024];
+    loop {
+        let mut done = false;
+        while let Some(e) = engine.poll_event() {
+            done |= e == Event::HandshakeComplete;
+        }
+        if done {
+            last(engine);
+            stream.write_all(&engine.take_output()).unwrap();
+            return;
+        }
+        stream.write_all(&engine.take_output()).unwrap();
+        let n = stream.read(&mut buf).unwrap();
+        assert!(n > 0, "the driver's side closed during the handshake");
+        engine.handle_input(&buf[..n], 0).unwrap();
+    }
+}
+
+fn queued<E: StreamEngine>(mut engine: E) -> Vec<Event> {
+    std::iter::from_fn(|| engine.poll_event()).collect()
+}
+
+fn early() -> Event {
+    Event::ApplicationData(b"early".to_vec())
+}
+
+fn send_early<E: StreamEngine>(engine: &mut E) {
+    engine.send_application_data(b"early").unwrap();
+}
+
+#[test]
+fn into_engine_keeps_data_that_came_with_the_clients_finished() {
+    let (addr, h) = serve(|s| {
+        let mut d = TcpDriver::new(support::server13(), s, MonotonicClock::new()).unwrap();
+        d.handshake(T).unwrap();
+        queued(d.into_engine())
+    });
+    let mut stream = TcpStream::connect(addr).unwrap();
+    finish_with(&mut client13(), &mut stream, send_early);
+    assert_eq!(h.join().unwrap(), [early()]);
+}
+
+#[test]
+fn into_engine_keeps_data_that_came_with_the_servers_finished() {
+    let (addr, h) = serve(|mut s| {
+        finish_with(&mut support::server12(), &mut s, send_early);
+        s
+    });
+    let mut c = client_driver(client12(), addr);
+    c.handshake(T).unwrap();
+    assert_eq!(queued(c.into_engine()), [early()]);
+    drop(h.join().unwrap());
+}
+
+/// Data, `close_notify` and the end of the stream all right behind the handshake: the driver still reports them in order
+/// and does not call the stream cut.
+#[test]
+fn data_and_close_notify_behind_the_handshake_are_delivered_in_order() {
+    let (addr, h) = serve(|s| {
+        let mut d = TcpDriver::new(support::server13(), s, MonotonicClock::new()).unwrap();
+        d.handshake(T).unwrap();
+        let mut got = [0; 16];
+        let n = d.read(&mut got).unwrap();
+        assert_eq!(&got[..n], b"early");
+        assert_eq!(d.read(&mut got).unwrap(), 0);
+        assert!(matches!(d.recv(T), Err(DriveError::Closed)));
+    });
+    let mut stream = TcpStream::connect(addr).unwrap();
+    finish_with(&mut client13(), &mut stream, |c| {
+        send_early(c);
+        StreamEngine::close(c).unwrap();
+    });
+    stream.shutdown(std::net::Shutdown::Write).unwrap();
+    h.join().unwrap();
 }
