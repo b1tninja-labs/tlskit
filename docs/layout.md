@@ -164,6 +164,7 @@ kept in step with the directory:
 - `second-reader.md`: the second computation of every derived constant table (`tests/second_reader.rs`).
 - `server-hardening.md`: the hostile-input review of the TLS server engines for internet SMTP, what was fixed and what it does not cover (`tests/server_hardening12.rs`, `tests/server_hardening13.rs`; `tests/server_hardening10.rs` makes the same checks of the legacy test peer).
 - `secret-flow.md`: where a secret reaches a branch, an index or a variable-time operation (decision D6).
+- `codegen-secret-ops.md`: the release assembly of the secret operations read for secret-dependent jumps and loads: builds, how to repeat, findings, what remains.
 - `constant-time.md`: the dudect-style timing harness (`tests/constant_time.rs`), its method, results, mutation checks and limits.
 - `sha3.md`: SHA-3 and SHAKE (FIPS 202, `sha3`): what was read, decisions, the oracle, constant-time statement.
 - `mlkem.md`: ML-KEM (FIPS 203, `mlkem`): what was read, decisions, the API the TLS key schedule uses, constant-time and secrets evidence, vectors.
