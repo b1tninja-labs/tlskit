@@ -728,7 +728,7 @@ fn engine_sizes_are_pinned() {
         tlskit::tls::Client<NoAuth> => 96,
         tlskit::tls::Server<NoSign> => 152,
         tls13::Client<NoAuth> => 2464,
-        tls13::Server<NoSign> => 3008,
+        tls13::Server<NoSign> => 3024,
         tls12::Client<NoAuth> => 1616,
         tls12_server::Server => 1336,
         tls10::Client<NoAuth> => 1160,

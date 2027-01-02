@@ -8,11 +8,13 @@ The owner made `tls::Server`, `tls13_server` and `tls12_server` (with their resu
 is what has **not** been hardened, as the reviews below recorded it (not re-measured for this decision):
 
 * No external audit. One review by a model per engine, and no sustained fuzzing campaign.
-* No third-party peer in the test suite.
+* No third-party peer in a default `cargo test`. One gated test (`tlskit-cli/tests/interop.rs`, run by CI's `interop`
+  job) drives `tlskit listen` against the system's `openssl`.
 * No timeouts, rate limits or connection limits: the engines read no clock. The caller bounds handshake time, idle time
-  and concurrent connections, or a client holds a connection for ever.
+  and concurrent connections, or a client holds a connection for ever (`docs/usage.md` section 11).
 * Memory before authentication: about 128 kB of first `ClientHello` (about 770 kB of buffered records when cut into
-  one-octet records), then up to 256 kB per handshake message.
+  one-octet records), then up to 256 kB per handshake message. These are the defaults; since 2027-01-01
+  `max_handshake_size` of either server configuration lowers them (`tests/server_limits.rs`).
 * Cost grows with what the peer sends and is not capped: empty application data events, ignored warnings,
   `change_cipher_spec`, `user_canceled` and `KeyUpdate` records; a TLS 1.3 client that offers `early_data` costs up to
   about 3,300 trial decryptions (`max_skipped_early_data` lowers it).

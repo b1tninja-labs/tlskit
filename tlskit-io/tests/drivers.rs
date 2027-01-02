@@ -605,3 +605,76 @@ fn ci_builds_the_examples() {
         "ci.yml builds the examples"
     );
 }
+
+/// A datagram peer driven by hand: once its handshake is complete it sends what is left of it and one record of
+/// application data in a single datagram.
+fn finish_in_one_datagram(mut engine: impl DatagramEngine, socket: &UdpSocket) {
+    socket.set_read_timeout(Some(T)).unwrap();
+    let clock = MonotonicClock::new();
+    let mut buf = vec![0; 65_536];
+    loop {
+        let mut done = false;
+        while let Some(e) = engine.poll_event() {
+            done |= e == DatagramEvent::Event(Event::HandshakeComplete);
+        }
+        if done {
+            engine
+                .send_application_data(clock.now_ms(), b"early")
+                .unwrap();
+            let flight: Vec<u8> = std::iter::from_fn(|| engine.poll_transmit())
+                .flatten()
+                .collect();
+            socket.send(&flight).unwrap();
+            return;
+        }
+        while let Some(d) = engine.poll_transmit() {
+            socket.send(&d).unwrap();
+        }
+        let n = socket.recv(&mut buf).unwrap();
+        engine.handle_datagram(clock.now_ms(), &buf[..n]).unwrap();
+    }
+}
+
+fn datagrams_left(mut engine: impl DatagramEngine) -> Vec<DatagramEvent> {
+    std::iter::from_fn(|| engine.poll_event()).collect()
+}
+
+fn early_datagram() -> DatagramEvent {
+    DatagramEvent::Event(Event::ApplicationData(b"early".to_vec()))
+}
+
+#[test]
+fn into_engine_keeps_data_that_came_with_the_clients_dtls13_finished() {
+    let (a, b) = pair();
+    let engine = server13(a.local_addr().unwrap());
+    let h = std::thread::spawn(move || {
+        let mut d = UdpDriver::new(engine, b, MonotonicClock::new()).unwrap();
+        d.handshake(T).unwrap();
+        datagrams_left(d.into_engine())
+    });
+    let client =
+        dtls13_client::Client::new(client13_config(), random::boxed(), AcceptAll, 0).unwrap();
+    finish_in_one_datagram(client, &a);
+    assert_eq!(h.join().unwrap(), [early_datagram()]);
+}
+
+#[test]
+fn into_engine_keeps_data_that_came_with_the_servers_dtls12_finished() {
+    let (a, b) = pair();
+    let h = std::thread::spawn(move || {
+        finish_in_one_datagram(support::dtls_server(), &b);
+        b
+    });
+    let clock = MonotonicClock::new();
+    let engine = dtls::Client::new(
+        client12_config(),
+        random::boxed(),
+        AcceptAll,
+        clock.now_ms(),
+    )
+    .unwrap();
+    let mut c = UdpDriver::new(engine, a, clock).unwrap();
+    c.handshake(T).unwrap();
+    assert_eq!(datagrams_left(c.into_engine()), [early_datagram()]);
+    drop(h.join().unwrap());
+}

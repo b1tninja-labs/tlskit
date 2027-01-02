@@ -459,6 +459,16 @@ Behaviour of the command line (`tlskit-cli`), for scripts that read its argument
 * `--sct-log-keys FILE` (on `cert` and `connect`) verifies Signed Certificate Timestamps under log keys the caller names,
   for `x509_entry` and `precert_entry`; `--leaf-issuer FILE` names the issuer of the leaf.
 * `tlskit_pki`: the modules `ct`, `ocsp` and `issuer`.
+* `max_handshake_size` on `tls13_server::ServerConfig` and `tls12_server::ServerConfig`, and
+  `ServerTls13::with_max_handshake_size`: lowers the handshake data a server buffers from a client that has proved
+  nothing, in `tls::Server` too. The default (256 KiB, 128 KiB for the first ClientHello of `tls::Server`) is unchanged
+  and is also the ceiling. Not a break: the types are `#[non_exhaustive]`.
+* `tls13_server::Server`, `tls12_server::Server` and `tls::Server` give back the capacity of their receive buffers
+  once read; before, one large flight stayed allocated for the life of the connection.
+* `docs/usage.md` section 11, what a caller must do to expose a TLS server to an untrusted network, and
+  `tlskit-io/examples/tls_server.rs`, a server that does it, run by `tlskit-io/tests/server_example.rs`, and
+  `tlskit-io/examples/tls_duplex.rs`, one connection read and written by two threads, run by
+  `tlskit-io/tests/duplex_example.rs`.
 * `tls::Server` has `alpn_protocol`, `named_group`, `resumed`, `extended_main_secret`, the exporter and
   `tls_exporter_channel_binding`, `key_update`, `peer_certificates`, `client_authenticated`, `client_signature_scheme`,
   `resumed_client_certificate_sha256`, `request_client_authentication`, `post_handshake_auth_outcome`, and resumption
@@ -684,6 +694,13 @@ Behaviour of the command line (`tlskit-cli`), for scripts that read its argument
   1.3 client now answer a listed extension that does not belong in a Certificate entry (`key_share`, say) with
   `illegal_parameter` instead of `unsupported_extension` (RFC 9846 section 4.3).
 
+### Fixed
+
+* `TcpDriver::into_engine` and `UdpDriver::into_engine` lost application data that arrived with the peer's last
+  handshake flight: the driver had taken every event out of the engine and dropped those it had not delivered. A driver
+  now takes an event only when it is about to hand it out, so the rest is still in the engine's `poll_event`. No API
+  change. 0.1.1 and 0.2.0 have the defect.
+
 ### Performance
 
 No API change and the same octets on the wire (`docs/notes/perf.md`, "The record paths"; `tests/perf_diff.rs`).
@@ -700,6 +717,9 @@ No API change and the same octets on the wire (`docs/notes/perf.md`, "The record
 
 * The library code of every crate, and the command line's binary, warns on Clippy's `unwrap_used`, `expect_used` and
   `panic` (CI denies warnings). It held none of them, so no code changed. Tests and examples are not covered.
+* `ci.yml` has an `interop` job that runs `tlskit-cli/tests/interop.rs` against the runner's `openssl` over loopback
+  (`ROADMAP.md` D39). The library's `tls::Server` was also run once by hand against `openssl s_client`, TLS 1.3 and
+  1.2, with an ECDSA P-256 key and resumption off (`docs/notes/interop.md`).
 
 ### Documentation
 

@@ -468,3 +468,23 @@ Python) is not in the repository.
     TLSKIT_INTEROP=1 cargo test -p tlskit-cli --test interop -- --nocapture
 
 Recorded run: 2 tests passed against OpenSSL 3.5.6 on Windows.
+
+## The library `tls::Server` against `s_client` (2027-01-01)
+
+One manual run on loopback, Windows, code under test at d46673e. Peer: OpenSSL 3.5.6 (7 Apr 2026, Git for Windows,
+`mingw64/bin/openssl.exe`). `tlskit listen` chooses an engine itself and issues tickets by default, so the CI test of it is
+not a test of the library front end: a throwaway harness outside the repository built each connection's server with
+`tlskit_pki::Credential::server`, which is `tls::Server` with both versions in their default configurations and no
+`with_resumption`. The key was a fresh ECDSA P-256 key with a self-signed certificate for `localhost`, made for the run.
+
+`s_client -connect 127.0.0.1:PORT -servername localhost -verify_hostname localhost -CAfile cert.pem
+-verify_return_error -ign_eof`, each version twice (the first with `-sess_out`):
+
+| Version | Negotiated | Result |
+|---|---|---|
+| TLS 1.3 (`-tls1_3`), 2 connections | `TLS_AES_128_GCM_SHA256`, X25519, `ecdsa_secp256r1_sha256` | pass: verify return code 0, data both ways, `close_notify` both ways |
+| TLS 1.2 (`-tls1_2`), 2 connections | `ECDHE-ECDSA-AES128-GCM-SHA256`, X25519, `ecdsa_secp256r1_sha256`, extended master secret | pass: the same |
+
+The server reported SNI `localhost` and `resumed = false` on all four; `-sess_out` wrote no session, so there was nothing to
+offer the second time. Not covered by this run: RSA and EdDSA keys, other suites and groups, HelloRetryRequest, ALPN,
+client authentication, resumption, large transfers, and any peer but this one. The CI job added with it had not yet run.

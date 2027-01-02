@@ -23,6 +23,9 @@ use crate::{DriveError, handshake_step, recv_step};
 /// data. While any is waiting, [`UdpDriver::handshake`], [`UdpDriver::recv`] and [`UdpDriver::next_event`] fail with
 /// [`DriveError::EarlyData`]; read it with [`UdpDriver::take_early_data`] and call again.
 ///
+/// The driver takes an event from the engine only when it is about to hand it out, so events it has not delivered are
+/// still in the engine after [`UdpDriver::into_engine`]. (After a failed call the driver holds the rest itself.)
+///
 /// A datagram longer than the receive buffer ([`UdpDriver::set_max_datagram`]) is dropped whole, like a lost one.
 pub struct UdpDriver<E: DatagramEngine> {
     engine: E,
@@ -76,6 +79,10 @@ impl<E: DatagramEngine> UdpDriver<E> {
     }
 
     /// Gives the engine back, dropping the socket.
+    ///
+    /// Events the driver has not delivered stay in the engine, in order: read them with its `poll_event`. That includes
+    /// application data that arrived with the peer's last handshake flight. 0-RTT data the driver is holding is dropped
+    /// here: take it first with [`UdpDriver::take_early_data`]. Datagrams still in the socket are lost with it.
     #[must_use]
     pub fn into_engine(self) -> E {
         self.engine
@@ -99,12 +106,28 @@ impl<E: DatagramEngine> UdpDriver<E> {
         Ok(())
     }
 
+    /// Takes events from the engine until the driver holds one, and any early data ahead of it. Taking no more than
+    /// that leaves the rest for a caller of [`UdpDriver::into_engine`].
+    fn pull(&mut self) {
+        while self.events.is_empty() {
+            let Some(e) = self.engine.poll_event() else {
+                return;
+            };
+            self.hold(e);
+        }
+    }
+
+    /// Takes every event, where the association has failed and they have to be looked through.
     fn drain(&mut self) {
         while let Some(e) = self.engine.poll_event() {
-            match e {
-                DatagramEvent::Event(e) => self.events.push_back(e),
-                DatagramEvent::EarlyData(d) => self.early.push(d.0),
-            }
+            self.hold(e);
+        }
+    }
+
+    fn hold(&mut self, e: DatagramEvent) {
+        match e {
+            DatagramEvent::Event(e) => self.events.push_back(e),
+            DatagramEvent::EarlyData(d) => self.early.push(d.0),
         }
     }
 
@@ -122,7 +145,7 @@ impl<E: DatagramEngine> UdpDriver<E> {
     fn fill(&mut self, deadline: Instant) -> Result<(), DriveError> {
         loop {
             self.flush()?;
-            self.drain();
+            self.pull();
             // Before any event: the caller must not get past early data without having seen that there is some.
             if !self.early.is_empty() {
                 return Err(DriveError::EarlyData);

@@ -634,6 +634,18 @@ pub struct ServerConfig {
     /// bounds what this server sends, and its `max_fragment_length` is ignored. `None` (the default): the extension
     /// is ignored.
     pub record_size_limit: Option<u16>,
+    /// The most handshake data the record-level [`Server`] buffers from a client, in octets: one handshake message with
+    /// its 4-octet header, and whatever shares the record that completes it. It holds for the whole connection, so for
+    /// both `ClientHello`s, for the client's encrypted flight (an unauthenticated client can send one) and for
+    /// post-handshake authentication. A longer message is refused with `decode_error` when its length is read.
+    ///
+    /// Default and ceiling: [`crate::record::DEFAULT_HANDSHAKE_LIMIT`] (256 KiB). A larger value behaves as the
+    /// default, so this setting only lowers. A value too small for the clients' hellos (a few hundred octets to a few
+    /// KiB, more with post-quantum key shares) makes every handshake fail; nothing rejects the value itself. The
+    /// record being read is buffered besides, up to about 16 KiB, whatever the limit.
+    ///
+    /// Ignored by the message-level [`ServerHandshake`], whose caller does the buffering, and by the DTLS servers.
+    pub max_handshake_size: usize,
 }
 
 impl ServerConfig {
@@ -652,6 +664,7 @@ impl ServerConfig {
         with_client_auth => client_auth: Option<ClientAuthConfig>,
         with_client_certificate_types => client_certificate_types: Vec<CertificateType>,
         with_record_size_limit => record_size_limit: Option<u16>,
+        with_max_handshake_size => max_handshake_size: usize,
     }
 }
 
@@ -682,6 +695,7 @@ impl Default for ServerConfig {
             client_auth: None,
             client_certificate_types: alloc::vec![CertificateType::X509],
             record_size_limit: None,
+            max_handshake_size: crate::record::DEFAULT_HANDSHAKE_LIMIT,
         }
     }
 }
@@ -4033,11 +4047,12 @@ impl<S: Signer> Server<S> {
         hs.answer_update_later = true;
         let mut rx = Tls13Receiver::new();
         rx.set_endpoint(Endpoint::Server);
+        let hb = HandshakeBuffer::lowered(hs.cfg.max_handshake_size);
         Self {
             hs,
             tx: Tls13Sender::new(),
             rx,
-            hb: HandshakeBuffer::new(),
+            hb,
             input: Vec::new(),
             input_at: 0,
             output: Vec::new(),
@@ -4059,6 +4074,16 @@ impl<S: Signer> Server<S> {
     /// record, RFC 9846 sections 5.1 and 5.2; see `docs/notes/record-version.md`). Call it before feeding input.
     pub fn set_record_version_policy(&mut self, policy: RecordVersionPolicy) {
         self.rx.set_version_policy(policy);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn input_capacity(&self) -> usize {
+        self.input.capacity()
+    }
+
+    /// The handshake buffer limit in force.
+    pub(crate) fn handshake_limit(&self) -> usize {
+        self.hb.limit()
     }
 
     /// The engine, for its secrets, the negotiated parameters, the signer and what the client offered.
@@ -4199,6 +4224,7 @@ impl<S: Signer> Server<S> {
         let processed = self.process();
         self.input.drain(..self.input_at);
         self.input_at = 0;
+        crate::record::release_spare(&mut self.input);
         match processed {
             Ok(()) | Err(Error::Truncated) => Ok(()),
             Err(Error::Alert(a)) => {
