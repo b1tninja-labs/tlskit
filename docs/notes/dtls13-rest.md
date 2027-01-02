@@ -334,6 +334,7 @@ address when the basic check's answer comes from the address that was probed and
 record from the current address withdraws the claim, one from a third address replaces it. A probe that would exceed three times the authentic
 octets received from the new address is not sent (the check times out and newer data starts another). Data keeps going to the current address
 during a check. Not built: repeated probes and padding (RFC 9853 section 5.3, MAY), Connection ID rotation on a path change (the caller's
-`use_spare_connection_id`), `dtls_dual`, and DTLS 1.2.
+`use_spare_connection_id`). DTLS 1.2 is `docs/notes/dtls12-cid.md`; `PeerAddress` drives the `dtls_dual` types too, and the
+table moves a dual server that chose DTLS 1.3.
 
 Mutants of sections 7 and 8: `docs/notes/mutations-dtls13-rest.md` section 7.

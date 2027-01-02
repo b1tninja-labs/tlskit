@@ -450,6 +450,9 @@ Behaviour of the command line (`tlskit-cli`), for scripts that read its argument
 
 ### Added
 
+* `dtls_dual::Client` and `Server` have the Connection ID and return routability calls of the single-version engines, in
+  both versions; `dtls13_assoc::PeerAddress` drives them and `AssociationTable` moves a dual server that chose DTLS 1.3.
+  The one ClientHello offers `connection_id` and `rrc` for both versions (the DTLS 1.2 `Config` fields count too).
 * `tlskit cert` and `tlskit connect` decode a stapled OCSP response (responder, times, certificate status) and say
   whether its signature and its binding to the certificate verify; a status is given only when both do and it is
   current. The issuer is not validated and nothing changes in what is trusted.

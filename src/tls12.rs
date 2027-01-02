@@ -1160,6 +1160,10 @@ impl Handshake {
         }
         let mut engine = Self::start(config, offered, rng, random, Vec::new(), any_ecdhe);
         engine.offered_srtp = crate::srtp::offered_in_hello(hello_body)?;
+        // The same for `connection_id` and `rrc`: the answers are taken as that hello offered them.
+        let (cid, rrc) = cid_and_rrc_in_hello(hello_body)?;
+        engine.offered_cid = cid;
+        engine.offered_rrc = rrc;
         engine.dtls = Some(DtlsMode {
             hello_body: hello_body.to_vec(),
             send_seq: 0,
@@ -2968,6 +2972,30 @@ impl<A: Authenticator> Client<A> {
         }
         Ok(())
     }
+}
+
+/// The connection ID of the `connection_id` extension of a `ClientHello` body in TLS form, and whether it carries `rrc`.
+fn cid_and_rrc_in_hello(body: &[u8]) -> Result<(Option<Vec<u8>>, bool)> {
+    let mut r = crate::wire::Reader::new(body);
+    r.u16()?;
+    r.take(32)?;
+    r.vec8()?;
+    r.vec16()?;
+    r.vec8()?;
+    let (mut cid, mut rrc) = (None, false);
+    if r.is_empty() {
+        return Ok((cid, rrc));
+    }
+    let mut extensions = r.vec16()?;
+    while !extensions.is_empty() {
+        let typ = extensions.u16()?;
+        let mut data = extensions.vec16()?;
+        if typ == extension_type::CONNECTION_ID {
+            cid = Some(data.vec8()?.peek_rest().to_vec());
+        }
+        rrc |= typ == crate::dtls13_handshake::EXT_RRC;
+    }
+    Ok((cid, rrc))
 }
 
 #[cfg(test)]

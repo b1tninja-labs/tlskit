@@ -1479,7 +1479,7 @@ fn rrc_for_dtls12_is_negotiated_only_beside_connection_id_and_only_when_both_ask
 fn the_cid_mac_of_section_5_2_for_encrypt_then_mac_cbc() {}
 
 #[test]
-fn rrc_for_dtls12_is_not_answered_by_the_dual_stack_server() {
+fn rrc_for_dtls12_is_answered_by_the_dual_stack_server() {
     use tlskit::dtls_dual::Server as Dual;
     let mut cfg = server_cfg(ADDRESS, Some(&SCID));
     cfg.rrc = true;
@@ -1495,10 +1495,16 @@ fn rrc_for_dtls12_is_not_answered_by_the_dual_stack_server() {
         }
     }
     assert!(c.is_established() && c.connection_ids().is_some());
-    assert!(
-        !c.rrc_negotiated(),
-        "the dual server cannot send its datagrams"
-    );
+    assert!(c.rrc_negotiated() && s.rrc_negotiated());
+    s.begin_path_validation(1, false).unwrap();
+    let probe = s.poll_path_probe().expect("a path_challenge");
+    c.handle_datagram(1, &probe).unwrap();
+    let answer = c.poll_path_response().expect("a path_response");
+    s.handle_datagram(2, &answer).unwrap();
+    assert!(std::iter::from_fn(|| s.poll_event()).any(|e| e
+        == tlskit::dtls_dual::Event::Dtls13(tlskit::dtls13_client::Event::PathValidation(
+            PathOutcome::Validated
+        ))));
 }
 
 /// The signer type of a dual-stack server without a DTLS 1.3 engine.

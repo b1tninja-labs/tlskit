@@ -33,6 +33,12 @@
 //! does: the version is chosen on an unprotected message. The Authenticator and the client credentials the caller gave
 //! go to whichever engine runs.
 //!
+//! # Paths
+//!
+//! Both types have the Connection ID and return routability calls of the single-version engines (RFC 9146 section 6,
+//! RFC 9853), in whichever version was chosen; [`crate::dtls13_assoc::PeerAddress`] drives them, and an
+//! [`crate::dtls13_assoc::AssociationTable`] routes a server that chose DTLS 1.3 by its Connection ID.
+//!
 //! # The server
 //!
 //! [`Server`] holds a [`crate::dtls13_server::Server`] and a [`crate::dtls_server::Server`], either of which may be
@@ -54,6 +60,7 @@ use crate::dtls_frag::{Accepted, Fragment, Limits, Reassembler};
 use crate::dtls_server::Server as Server12;
 use crate::dtls13::{ContentType13, Record13, split_datagram};
 use crate::dtls13_client::{Client as Client13, Config as Config13, V12Offer};
+use crate::dtls13_handshake::PathOutcome;
 use crate::dtls13_server::{Server as Server13, Signer};
 use crate::error::{Alert, Error, Result};
 use crate::srtp;
@@ -90,7 +97,8 @@ pub enum Event {
     Alert(Alert),
     /// The peer's `close_notify` arrived.
     Closed,
-    /// Any other event of a DTLS 1.3 association (tickets, key updates, early data, authentication).
+    /// Any other event of a DTLS 1.3 association (tickets, key updates, early data, authentication), and the outcome of
+    /// a return routability check (`PathValidation`) in either version.
     Dtls13(crate::dtls13_handshake::Event),
 }
 
@@ -131,7 +139,7 @@ fn from12(e: dtls::Event) -> Event {
         dtls::Event::ApplicationData(d) => Event::ApplicationData(d),
         dtls::Event::Alert(a) => Event::Alert(a),
         dtls::Event::Closed => Event::Closed,
-        // The dual-stack engines neither offer nor answer `rrc` for DTLS 1.2.
+        // One event for the check in either version.
         dtls::Event::PathValidation(o) => {
             Event::Dtls13(crate::dtls13_handshake::Event::PathValidation(o))
         }
@@ -143,7 +151,8 @@ fn from12(e: dtls::Event) -> Event {
 
 /// What the dual-stack client offers: the DTLS 1.3 settings and the DTLS 1.2 ones. The DTLS 1.2 `session_id` must be
 /// empty and no CBC suite may be listed (the DTLS record layer is AEAD only).
-/// The one ClientHello carries one `use_srtp`: that of `v13`, else that of `v12`.
+/// The one ClientHello carries one `use_srtp`, one `record_size_limit` and one `connection_id`: that of `v13`, else that
+/// of `v12`. It carries `rrc` when either sets it.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct Config {
@@ -441,6 +450,12 @@ impl<A: Authenticator> Client<A> {
             groups: v12.tls.groups.iter().map(|g| g.0).collect(),
             signature_schemes: v12.tls.signature_schemes.iter().map(|s| s.0).collect(),
         });
+        // One `connection_id` and one `rrc` (RFC 9146 section 3, RFC 9853 section 3) in the one hello, so one setting of
+        // each for the two engines: the DTLS 1.3 connection ID, else the DTLS 1.2 one; `rrc` when either asks.
+        v13.connection_id = v13.connection_id.or_else(|| v12.connection_id.clone());
+        v12.connection_id.clone_from(&v13.connection_id);
+        v13.rrc |= v12.rrc;
+        v12.rrc = v13.rrc;
         // One association, so one lifetime: the shorter of the two that are set, whichever version answers.
         let lifetime = [
             v13.timer.handshake_lifetime_ms,
@@ -567,6 +582,93 @@ impl<A: Authenticator> Client<A> {
             Which::Switching => false,
             Which::V13(c) => c.is_closed(),
             Which::V12(c) => c.is_closed(),
+        }
+    }
+
+    /// True when both sides exchanged `rrc`, and so `connection_id` (RFC 9853 section 3), in either version.
+    #[must_use]
+    pub fn rrc_negotiated(&self) -> bool {
+        match &self.which {
+            Which::Probe(_) | Which::Switching => false,
+            Which::V13(c) => c.rrc_negotiated(),
+            Which::V12(c) => c.rrc_negotiated(),
+        }
+    }
+
+    /// Starts a return routability check at `now_ms` (RFC 9853 section 5), basic or `enhanced`, with the rules of
+    /// [`crate::dtls13_client::Client::begin_path_validation`] and [`crate::dtls::Client::begin_path_validation`]. The
+    /// outcome is `Event::Dtls13` with `PathValidation`, in either version.
+    /// [`crate::dtls13_assoc::PeerAddress`] drives this type and keeps the address rule.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] before the handshake is complete, when `rrc` was not negotiated or a check is under way; the
+    /// error of the random source.
+    pub fn begin_path_validation(&mut self, now_ms: u64, enhanced: bool) -> Result<()> {
+        match &mut self.which {
+            Which::Probe(_) | Which::Switching => {
+                Err(Error::Invalid("the handshake is not complete"))
+            }
+            Which::V13(c) => c.begin_path_validation(now_ms, enhanced),
+            Which::V12(c) => c.begin_path_validation(now_ms, enhanced),
+        }
+    }
+
+    /// The next datagram to send to the **new** address (a basic check's `path_challenge`).
+    pub fn poll_path_probe(&mut self) -> Option<Vec<u8>> {
+        match &mut self.which {
+            Which::Probe(_) | Which::Switching => None,
+            Which::V13(c) => c.poll_path_probe(),
+            Which::V12(c) => c.poll_path_probe(),
+        }
+    }
+
+    /// The next datagram answering a `path_challenge`: it goes to the source address of the datagram that brought the
+    /// challenge (RFC 9853 section 5.4).
+    pub fn poll_path_response(&mut self) -> Option<Vec<u8>> {
+        match &mut self.which {
+            Which::Probe(_) | Which::Switching => None,
+            Which::V13(c) => c.poll_path_response(),
+            Which::V12(c) => c.poll_path_response(),
+        }
+    }
+
+    /// Whether the path a `path_challenge` arrives on is the preferred one (the default): `path_response`, otherwise
+    /// `path_drop` (RFC 9853 section 5.2). Ignored until `rrc` is negotiated.
+    pub fn set_current_path_preferred(&mut self, preferred: bool) {
+        match &mut self.which {
+            Which::Probe(_) | Which::Switching => {}
+            Which::V13(c) => c.set_current_path_preferred(preferred),
+            Which::V12(c) => c.set_current_path_preferred(preferred),
+        }
+    }
+
+    /// The Connection IDs of the association, `(own, peer)`, once `connection_id` was negotiated (RFC 9146 section 3,
+    /// RFC 9147 section 9).
+    #[must_use]
+    pub fn connection_ids(&self) -> Option<(&[u8], &[u8])> {
+        match &self.which {
+            Which::Probe(_) | Which::Switching => None,
+            Which::V13(c) => c.connection_ids(),
+            Which::V12(c) => c.connection_ids(),
+        }
+    }
+
+    /// Whether the last datagram carried an authentic record newer than every one before it (RFC 9146 section 6).
+    #[must_use]
+    pub fn received_newest_record(&self) -> bool {
+        match &self.which {
+            Which::Probe(_) | Which::Switching => false,
+            Which::V13(c) => c.received_newest_record(),
+            Which::V12(c) => c.received_newest_record(),
+        }
+    }
+
+    pub(crate) fn take_path_outcome(&mut self) -> Option<PathOutcome> {
+        match &mut self.which {
+            Which::Probe(_) | Which::Switching => None,
+            Which::V13(c) => c.take_path_outcome(),
+            Which::V12(c) => c.take_path_outcome(),
         }
     }
 
@@ -894,8 +996,8 @@ fn offers_dtls13(body: &[u8]) -> Option<bool> {
 }
 
 impl<S: Signer> Server<S> {
-    /// A server that serves DTLS 1.3 with `s13`, DTLS 1.2 with `s12`, or both. The dual-stack engines offer no
-    /// return routability check for DTLS 1.2: [`crate::dtls_server::Config::rrc`] of `s12` is not answered.
+    /// A server that serves DTLS 1.3 with `s13`, DTLS 1.2 with `s12`, or both. Each engine keeps its own Connection ID
+    /// and `rrc` settings.
     ///
     /// # Errors
     ///
@@ -903,10 +1005,6 @@ impl<S: Signer> Server<S> {
     pub fn new(s13: Option<Server13<S>>, s12: Option<Server12>) -> Result<Self> {
         if s13.is_none() && s12.is_none() {
             return Err(Error::Invalid("a dual-stack server needs an engine"));
-        }
-        let mut s12 = s12;
-        if let Some(s) = s12.as_mut() {
-            s.forgo_rrc();
         }
         Ok(Self {
             which: SWhich::Undecided(Box::new(Undecided {
@@ -999,6 +1097,91 @@ impl<S: Signer> Server<S> {
             SWhich::Undecided(_) => false,
             SWhich::V13(s) => s.is_closed(),
             SWhich::V12(s) => s.is_closed(),
+        }
+    }
+
+    /// True when both sides exchanged `rrc`, and so `connection_id` (RFC 9853 section 3), in either version.
+    #[must_use]
+    pub fn rrc_negotiated(&self) -> bool {
+        match &self.which {
+            SWhich::Undecided(_) => false,
+            SWhich::V13(s) => s.rrc_negotiated(),
+            SWhich::V12(s) => s.rrc_negotiated(),
+        }
+    }
+
+    /// Starts a return routability check at `now_ms` (RFC 9853 section 5), basic or `enhanced`, with the rules of
+    /// [`crate::dtls13_client::Client::begin_path_validation`] and [`crate::dtls::Client::begin_path_validation`]. The
+    /// outcome is `Event::Dtls13` with `PathValidation`, in either version.
+    /// [`crate::dtls13_assoc::PeerAddress`] drives this type and keeps the address rule.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] before the handshake is complete, when `rrc` was not negotiated or a check is under way; the
+    /// error of the random source.
+    pub fn begin_path_validation(&mut self, now_ms: u64, enhanced: bool) -> Result<()> {
+        match &mut self.which {
+            SWhich::Undecided(_) => Err(Error::Invalid("the handshake is not complete")),
+            SWhich::V13(s) => s.begin_path_validation(now_ms, enhanced),
+            SWhich::V12(s) => s.begin_path_validation(now_ms, enhanced),
+        }
+    }
+
+    /// The next datagram to send to the **new** address (a basic check's `path_challenge`).
+    pub fn poll_path_probe(&mut self) -> Option<Vec<u8>> {
+        match &mut self.which {
+            SWhich::Undecided(_) => None,
+            SWhich::V13(s) => s.poll_path_probe(),
+            SWhich::V12(s) => s.poll_path_probe(),
+        }
+    }
+
+    /// The next datagram answering a `path_challenge`: it goes to the source address of the datagram that brought the
+    /// challenge (RFC 9853 section 5.4).
+    pub fn poll_path_response(&mut self) -> Option<Vec<u8>> {
+        match &mut self.which {
+            SWhich::Undecided(_) => None,
+            SWhich::V13(s) => s.poll_path_response(),
+            SWhich::V12(s) => s.poll_path_response(),
+        }
+    }
+
+    /// Whether the path a `path_challenge` arrives on is the preferred one (the default): `path_response`, otherwise
+    /// `path_drop` (RFC 9853 section 5.2). Ignored until `rrc` is negotiated.
+    pub fn set_current_path_preferred(&mut self, preferred: bool) {
+        match &mut self.which {
+            SWhich::Undecided(_) => {}
+            SWhich::V13(s) => s.set_current_path_preferred(preferred),
+            SWhich::V12(s) => s.set_current_path_preferred(preferred),
+        }
+    }
+
+    /// The Connection IDs of the association, `(own, peer)`, once `connection_id` was negotiated (RFC 9146 section 3,
+    /// RFC 9147 section 9).
+    #[must_use]
+    pub fn connection_ids(&self) -> Option<(&[u8], &[u8])> {
+        match &self.which {
+            SWhich::Undecided(_) => None,
+            SWhich::V13(s) => s.connection_ids(),
+            SWhich::V12(s) => s.connection_ids(),
+        }
+    }
+
+    /// Whether the last datagram carried an authentic record newer than every one before it (RFC 9146 section 6).
+    #[must_use]
+    pub fn received_newest_record(&self) -> bool {
+        match &self.which {
+            SWhich::Undecided(_) => false,
+            SWhich::V13(s) => s.received_newest_record(),
+            SWhich::V12(s) => s.received_newest_record(),
+        }
+    }
+
+    pub(crate) fn take_path_outcome(&mut self) -> Option<PathOutcome> {
+        match &mut self.which {
+            SWhich::Undecided(_) => None,
+            SWhich::V13(s) => s.take_path_outcome(),
+            SWhich::V12(s) => s.take_path_outcome(),
         }
     }
 
@@ -1238,5 +1421,17 @@ impl<S: Signer> crate::dtls13_assoc::Peer for Server<S> {
             SWhich::V13(s) => s.holds_partial_hello(),
             SWhich::V12(s) => s.holds_partial_hello(),
         }
+    }
+
+    /// DTLS 1.3 only: the table reads the Connection ID of the DTLS 1.3 record format.
+    fn receive_connection_ids(&self) -> Option<(&[u8], &[Vec<u8>])> {
+        match &self.which {
+            SWhich::V13(s) => crate::dtls13_assoc::Peer::receive_connection_ids(s.as_ref()),
+            SWhich::Undecided(_) | SWhich::V12(_) => None,
+        }
+    }
+
+    fn path(&mut self) -> Option<&mut dyn crate::dtls13_assoc::PathPeer> {
+        Some(self)
     }
 }

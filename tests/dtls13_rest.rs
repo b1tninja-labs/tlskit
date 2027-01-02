@@ -3165,3 +3165,168 @@ fn a_dtls13_server_without_the_cookie_exchange_and_a_forged_request() {
         assert_eq!(complete_version(&sev), want, "{cev:?} {sev:?}");
     }
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// The dual-stack types have the path calls of the single-version ones (RFC 9146 section 6, RFC 9853).
+
+/// A dual-stack client and server that negotiated `connection_id` and `rrc` in `version`. The client asks for them in the
+/// configuration of that version only.
+fn dual_path_pair(version: Version, seed: u64) -> (DualClient<DualAuth>, DualEcdsaServer) {
+    let mut cfg = dual_config(1200);
+    let (cid, s) = (Some(vec![0xC1]), Some(vec![0x51]));
+    let server = match version {
+        Version::Dtls13 => {
+            cfg.v13.connection_id = cid;
+            cfg.v13.rrc = true;
+            let mut c = server_cfg(1200);
+            c.connection_id = s;
+            c.rrc = true;
+            DualServer::new(
+                Some(new_server(c, seed + 1)),
+                Some(server12(1200, seed + 2)),
+            )
+        }
+        Version::Dtls12 => {
+            cfg.v12.connection_id = cid;
+            cfg.v12.rrc = true;
+            let mut tls =
+                ServerConfig::new(vec![Credential::ecdhe(big_chain(), Box::new(signer()))]);
+            tls.cipher_suites =
+                vec![tlskit::tls12_msg::CipherSuite::ECDHE_ECDSA_AES_128_GCM_SHA256];
+            let mut c = Server12Config::new(tls, ADDRESS.to_vec(), SECRET);
+            c.connection_id = s;
+            c.rrc = true;
+            DualServer::new(
+                None,
+                Some(Server12::new(c, tls12_random(seed + 2)).unwrap()),
+            )
+        }
+    };
+    let mut c = DualClient::new(
+        cfg,
+        random(seed),
+        tls12_random(seed),
+        DualAuth::default(),
+        0,
+    )
+    .unwrap();
+    let mut s = server.unwrap();
+    let (cev, _) = duel(&mut c, &mut s, &lossless(), seed, 60_000);
+    assert_eq!(complete_version(&cev), Some(version), "{cev:?}");
+    (c, s)
+}
+
+fn validated(e: &DualEvent) -> bool {
+    *e == DualEvent::Dtls13(Event::PathValidation(
+        tlskit::dtls13_client::PathOutcome::Validated,
+    ))
+}
+
+#[test]
+fn the_dual_stack_types_run_the_return_routability_check_in_both_versions() {
+    for version in [Version::Dtls13, Version::Dtls12] {
+        let (mut c, mut s) = dual_path_pair(version, 61);
+        assert!(c.rrc_negotiated() && s.rrc_negotiated(), "{version:?}");
+        assert_eq!(c.connection_ids(), Some((&[0xC1][..], &[0x51][..])));
+        assert_eq!(s.connection_ids(), Some((&[0x51][..], &[0xC1][..])));
+
+        // The server's basic check.
+        s.begin_path_validation(1000, false).unwrap();
+        assert!(s.poll_transmit().is_none(), "not on the current path");
+        let probe = s.poll_path_probe().unwrap();
+        c.handle_datagram(1000, &probe).unwrap();
+        assert!(c.received_newest_record());
+        let answer = c.poll_path_response().unwrap();
+        s.handle_datagram(1000, &answer).unwrap();
+        assert!(s.received_newest_record());
+        assert!(End::events(&mut s).iter().any(validated), "{version:?}");
+
+        // The client's enhanced check, answered by a server that does not prefer this path.
+        s.set_current_path_preferred(false);
+        c.begin_path_validation(1000, true).unwrap();
+        let challenge = c.poll_transmit().unwrap();
+        s.handle_datagram(1000, &challenge).unwrap();
+        let answer = s.poll_path_response().unwrap();
+        c.handle_datagram(1000, &answer).unwrap();
+        assert!(
+            End::events(&mut c).contains(&DualEvent::Dtls13(Event::PathValidation(
+                tlskit::dtls13_client::PathOutcome::OldPathDropped,
+            ))),
+            "{version:?}"
+        );
+
+        // Unanswered: the timer is in `next_deadline`.
+        c.begin_path_validation(2000, false).unwrap();
+        assert_eq!(c.next_deadline(), Some(3000), "{version:?}");
+    }
+}
+
+#[test]
+fn a_peer_address_drives_the_dual_stack_types_in_both_versions() {
+    use tlskit::dtls13_assoc::PeerAddress;
+    for version in [Version::Dtls13, Version::Dtls12] {
+        let (mut c, mut s) = dual_path_pair(version, 63);
+        // The client moves.
+        let mut path = PeerAddress::new("A");
+        c.send_application_data(1000, b"moved").unwrap();
+        let d = c.poll_transmit().unwrap();
+        path.handle_datagram(&mut s, 1000, "B", &d).unwrap();
+        assert_eq!((*path.current(), path.candidate()), ("A", Some(&"B")));
+        let (to, probe) = path.poll_transmit(&mut s).unwrap();
+        assert_eq!(to, "B");
+        c.handle_datagram(1000, &probe).unwrap();
+        let answer = c.poll_path_response().unwrap();
+        path.handle_datagram(&mut s, 1000, "B", &answer).unwrap();
+        assert_eq!(*path.current(), "B", "{version:?}");
+        // The server moves.
+        let mut path = PeerAddress::new("S");
+        s.send_application_data(1000, b"moved").unwrap();
+        let d = s.poll_transmit().unwrap();
+        path.handle_datagram(&mut c, 1000, "T", &d).unwrap();
+        let (to, probe) = path.poll_transmit(&mut c).unwrap();
+        assert_eq!(to, "T");
+        s.handle_datagram(1000, &probe).unwrap();
+        let answer = s.poll_path_response().unwrap();
+        path.handle_datagram(&mut c, 1000, "T", &answer).unwrap();
+        assert_eq!(*path.current(), "T", "{version:?}");
+    }
+}
+
+#[test]
+fn an_association_table_moves_a_dual_stack_dtls13_server_by_its_connection_id() {
+    use tlskit::dtls13_assoc::{AssociationTable, Delivery};
+    let mut table: AssociationTable<&str, DualEcdsaServer> =
+        AssociationTable::new(4).with_connection_id_len(1);
+    let mut cfg = dual_config(1200);
+    cfg.v13.connection_id = Some(vec![0xC1]);
+    cfg.v13.rrc = true;
+    let mut c = DualClient::new(cfg, random(65), tls12_random(65), DualAuth::default(), 0).unwrap();
+    let make = || {
+        let mut s = server_cfg(1200);
+        s.connection_id = Some(vec![0x51]);
+        s.rrc = true;
+        DualServer::new(Some(new_server(s, 66)), None)
+    };
+    for _ in 0..16 {
+        while let Some(d) = c.poll_transmit() {
+            table.handle_datagram(&"A", 0, &d, make).unwrap();
+        }
+        while let Some((_, d)) = table.poll_transmit() {
+            c.handle_datagram(0, &d).unwrap();
+        }
+    }
+    assert!(c.is_established() && table.active(&"A").unwrap().is_established());
+
+    c.send_application_data(1000, b"from B").unwrap();
+    let d = c.poll_transmit().unwrap();
+    assert_eq!(
+        table.handle_datagram(&"B", 1000, &d, make).unwrap(),
+        Delivery::Existing
+    );
+    let (to, probe) = table.poll_transmit().unwrap();
+    assert_eq!(to, "B");
+    c.handle_datagram(1000, &probe).unwrap();
+    let answer = c.poll_path_response().unwrap();
+    table.handle_datagram(&"B", 1000, &answer, make).unwrap();
+    assert!(table.active(&"B").is_some() && table.active(&"A").is_none());
+}

@@ -86,10 +86,15 @@ it came from. The timer is one second unless configured (section 5.5); the round
   RFC 9853 section 3.1 allows an application's own mechanism). Either way nothing but the challenge is sent to an
   unproven address.
 * **The CID is not a secret.** It is on the wire, so `Debug` of the configs may show it; the keys behind the records stay redacted.
-* **No change to the dual-stack engines** (`dtls_dual`): the combined hello is built there; the DTLS 1.3 `connection_id` it may
-  carry is not an offer for DTLS 1.2, and the DTLS 1.2 engine it hands the association to is started without one
-  (`dtls::Client::continue_after_client_hello` offers nothing; a `dtls_server::Server` inside `dtls_dual::Server` answers if
-  its own `Config::connection_id` says so).
+* **The dual-stack engines** (`dtls_dual`, 2027-01-01). The one hello carries one `connection_id` (the DTLS 1.3 setting,
+  else the DTLS 1.2 one) and `rrc` when either sets it, and they are offers for both versions: the DTLS 1.2 engine the
+  client hands the association to reads them off the hello (`tls12::Handshake::continue_after_client_hello_dtls`), so it
+  takes exactly the answers that hello allows. A `dtls_server::Server` inside `dtls_dual::Server` answers as its own
+  configuration says. Both dual types have the path calls of the single engines (`rrc_negotiated`,
+  `begin_path_validation`, `poll_path_probe`, `poll_path_response`, `set_current_path_preferred`, `connection_ids`,
+  `received_newest_record`), `PeerAddress` drives them, and `dtls13_assoc::AssociationTable` moves and routes a dual
+  server by Connection ID when it chose DTLS 1.3. For DTLS 1.2 the table that routes by Connection ID
+  (`dtls_assoc`) holds `dtls_server::Server` only.
 
 ## Not built
 
@@ -101,8 +106,7 @@ it came from. The timer is one second unless configured (section 5.5); the round
 * **Resumption and renegotiation with a new CID** (paragraph 8 of section 3: negotiated afresh): the DTLS 1.2 engines have neither.
 * **RFC 9853 through the table**: the enhanced check (section 5.2), repeated challenges and padding probes (section 5.3,
   both MAY). `PeerAddress` does the enhanced check for one engine.
-* **`rrc` for DTLS 1.2 in `dtls_dual`**: the dual-stack engines have no way to send a datagram to another address, so the
-  client continuation offers nothing and the server answers nothing, whatever its configuration says.
+* **A dual-stack server in `dtls_assoc::AssociationTable`**: that table holds the DTLS 1.2 engine alone.
 
 ## Evidence
 

@@ -61,7 +61,7 @@
 //! With a Connection ID a record can arrive from a new source address. The address the association sends to changes
 //! only when the datagram authenticated, is newer by epoch and sequence number than any before it, and the new address
 //! has been shown to receive. [`PeerAddress`] keeps the one address of one association and applies that rule to either
-//! DTLS 1.3 engine (or DTLS 1.2 one), so the caller never chooses a destination itself:
+//! DTLS 1.3 engine (or DTLS 1.2 or [`crate::dtls_dual`] one), so the caller never chooses a destination itself:
 //!
 //! * [`PeerAddress::handle_datagram`] takes each datagram with its source address;
 //! * [`PeerAddress::poll_transmit`] yields each datagram with its destination: the current address for everything the
@@ -765,8 +765,9 @@ impl<S: crate::dtls13_server::Signer> Peer for crate::dtls13_server::Server<S> {
     }
 }
 
-/// What [`PeerAddress`] needs of an engine: implemented by [`crate::dtls13_client::Client`] and
-/// [`crate::dtls13_server::Server`]. Each method is the engine's own of that name.
+/// What [`PeerAddress`] needs of an engine: implemented by the client and server of [`crate::dtls13_client`],
+/// [`crate::dtls13_server`], [`crate::dtls`], [`crate::dtls_server`] and [`crate::dtls_dual`]. Each method is the
+/// engine's own of that name.
 pub trait PathPeer {
     /// Consumes one received datagram.
     ///
@@ -850,6 +851,14 @@ impl<A: Authenticator> PathPeer for crate::dtls::Client<A> {
 }
 
 impl PathPeer for crate::dtls_server::Server {
+    path_peer!();
+}
+
+impl<A: Authenticator> PathPeer for crate::dtls_dual::Client<A> {
+    path_peer!();
+}
+
+impl<S: crate::dtls13_server::Signer> PathPeer for crate::dtls_dual::Server<S> {
     path_peer!();
 }
 
