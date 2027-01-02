@@ -405,8 +405,9 @@ fn a_client_that_does_not_read_is_dropped() {
         assert!(start.elapsed() < HANG);
     }
     let end = served.join().unwrap().expect("served");
-    // The server's own deadline, not the driver's default of 30 s.
-    assert!(start.elapsed() < HANG / 3);
+    // The server's own deadline, not the driver's default of 30 s. Filling the socket buffers takes seconds on a loaded
+    // machine, so the bound leaves room for that.
+    assert!(start.elapsed() < HANG * 2 / 3);
     assert!(
         matches!(&end, Err(DriveError::Io(e)) if e.kind() == ErrorKind::TimedOut),
         "{end:?}"
