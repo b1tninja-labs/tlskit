@@ -1504,11 +1504,6 @@ impl ServerHandshake {
         self.rrc_offer = true;
     }
 
-    /// DTLS 1.2: answers no `rrc`, for an engine whose caller cannot send the subprotocol's datagrams.
-    pub(crate) const fn forgo_rrc(&mut self) {
-        self.rrc_offer = false;
-    }
-
     /// DTLS 1.2: both sides exchanged `rrc`, and so `connection_id`.
     pub(crate) const fn rrc_negotiated(&self) -> bool {
         self.rrc_agreed

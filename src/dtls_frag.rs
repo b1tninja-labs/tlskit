@@ -317,6 +317,13 @@ impl Reassembler {
         })
     }
 
+    /// Forgets what is buffered and expects `message_seq` `seq` next.
+    pub(crate) fn expect(&mut self, seq: u16) {
+        self.next_receive_seq = seq;
+        self.partial.clear();
+        self.buffered = 0;
+    }
+
     /// The `message_seq` the next delivered message will carry.
     #[must_use]
     pub const fn next_receive_seq(&self) -> u16 {

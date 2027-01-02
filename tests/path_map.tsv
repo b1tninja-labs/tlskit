@@ -14,7 +14,7 @@ src/cbc.rs	aes,audit_aead,audit_record,constant_time,dtls12_cid,hash_speed,legac
 src/cnsa2.rs	cnsa2
 src/dtls.rs	apigaps,audit_dtls,bench,client_auth,compliance_dtls12,cryptokit02,dtls,dtls12_cid,dtls13_rest,dtls_server,fallible_random,keylog,noleak,proof,rdp_needs,record_size_limit,review_dtls,send,smallfixes,srtp,state_matrix
 src/dtls13.rs	cryptokit02,differential,dtls13,dtls13_rest,keylog,noleak,srtp,state_matrix
-src/dtls13_client.rs	bench,cnsa2,cryptokit02,differential,dtls13,dtls13_rest,fallible_random,keylog,noleak,proof,record_size_limit,rfc9973,srtp,state_matrix,tls13_mldsa
+src/dtls13_client.rs	bench,cnsa2,cryptokit02,differential,dtls12_cid,dtls13,dtls13_rest,fallible_random,keylog,noleak,proof,record_size_limit,rfc9973,srtp,state_matrix,tls13_mldsa
 src/dtls13_flight.rs	=dtls13_client,dtls13_server
 src/dtls13_handshake.rs	=dtls13_client,dtls13_server
 src/dtls13_keys.rs	=dtls13

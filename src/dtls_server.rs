@@ -385,12 +385,6 @@ impl Server {
 
     rrc_methods!();
 
-    /// Answers no `rrc`, whatever [`Config::rrc`] says: the dual-stack server has no way to send a
-    /// `path_challenge` or its answer to another address. Only before a `ClientHello` has arrived.
-    pub(crate) const fn forgo_rrc(&mut self) {
-        self.engine.forgo_rrc();
-    }
-
     /// Hands the negotiated CIDs to the record layers, before the first protected record is read or written.
     fn install_connection_ids(&mut self) -> Result<()> {
         // And `record_size_limit` (RFC 8449), negotiated by the same hello: both bind protected records only.
