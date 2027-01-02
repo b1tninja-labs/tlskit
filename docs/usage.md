@@ -761,7 +761,16 @@ writer thread, and `tlskit-io/tests/duplex_example.rs` runs it:
 * **Bound the queue** to the writer, and the size of what goes into it. A producer then waits, or drops with
   `try_send`; the engine holds one message at most.
 * **A failure in either thread shuts the socket down.** On Windows the shutdown does not wake a read that is already
-  waiting, so the example's reader waits in short turns and looks for a writer that has stopped.
+  waiting, so the example's reader does not wait in the read: it looks for a writer that has stopped.
+* **Do not read with a socket timeout and go on using the socket.** Microsoft documents that once a blocking receive or
+  send has timed out, the connection is in an indeterminate state and should be closed
+  ([SOL_SOCKET socket options](https://learn.microsoft.com/en-us/windows/win32/winsock/sol-socket-socket-options),
+  `SO_RCVTIMEO` and `SO_SNDTIMEO`). The example makes the socket non-blocking, sleeps between tries and keeps its
+  deadlines by the clock. The price is that an idle connection wakes its reader about a hundred times a second, and
+  input may wait 10 ms to be read.
+* **A close is not the end of the input.** After your own `close_notify` a TLS 1.3 client may still send until it has
+  seen it: drop that, and keep reading for its `close_notify`. A TLS 1.2 client's `close_notify` can be read before
+  what it sent ahead of it has been answered: the answer is then refused, which is not a failure.
 * Run the handshake on the engine, not through `TcpDriver` and `into_engine`: application data that came with the
   client's last flight may already be in the driver's queue, and would be lost.
 

@@ -10,9 +10,10 @@
 //! * **Only the writer thread writes**, once the handshake is done, so records leave in the order the engine made them.
 //! * The reader **wakes the writer after each input**, which may have queued a `KeyUpdate` or an alert.
 //! * What waits to be written is a **bounded queue**. A full one stops the echo, and with it the reading.
-//! * **A failure in either thread shuts the socket down and ends the other.** The shutdown alone is not enough: on
-//!   Windows it does not wake a read that is already waiting, so the reader waits in short turns and looks for a
-//!   writer that has stopped.
+//! * **A failure in either thread shuts the socket down and ends the other.**
+//! * **The socket is non-blocking** and both threads sleep between tries: Windows leaves a connection indeterminate once
+//!   a blocking call on it has timed out, and does not wake a waiting read when the socket is shut down. An idle
+//!   connection wakes its reader about a hundred times a second, and input may wait 10 ms to be read.
 //!
 //! Admission (connection caps and handshake rates) is that of `tls_server.rs` and is left out here.
 //! `tlskit-io/tests/duplex_example.rs` runs this file.
@@ -42,8 +43,11 @@ type Server = tls::Server<EcdsaSigner>;
 /// The messages that may wait for the writer. With a bound on each message this bounds what one connection queues.
 const QUEUE: usize = 32;
 
-/// The longest one read of the socket waits before the reader looks for a writer that has stopped.
+/// The longest the reader waits for input before it looks for a writer that has stopped.
 const TURN: Duration = Duration::from_millis(100);
+
+/// The longest sleep before a socket that had nothing to give, or no room, is tried again.
+const POLL: Duration = Duration::from_millis(10);
 
 /// The deadlines of one connection; see `tls_server.rs` for what each is for.
 #[derive(Clone, Copy)]
@@ -74,7 +78,8 @@ pub(crate) enum Outgoing {
     Data(Vec<u8>),
     /// Write what the engine queued by itself.
     Wake,
-    /// Send `close_notify` after what is queued before this, and stop.
+    /// Send `close_notify` after what is queued before this, and stop. What the client still sends is dropped, and
+    /// the reader waits for its `close_notify` until the idle or lifetime deadline.
     Close,
 }
 
@@ -98,6 +103,8 @@ struct Shared {
     stream: TcpStream,
     /// The writer failed or panicked.
     stopped: AtomicBool,
+    /// The writer sent `close_notify` and stopped: there is nothing left to echo with.
+    closed: AtomicBool,
 }
 
 impl Shared {
@@ -129,11 +136,14 @@ pub(crate) fn start(
     deadlines: Deadlines,
 ) -> Result<Duplex, DriveError> {
     let accepted = Instant::now();
+    // No call on the socket blocks, so none is given a timeout: `read_by` and `write_by` keep the deadlines.
+    stream.set_nonblocking(true)?;
     handshake(&mut tls, &stream, accepted + deadlines.handshake)?;
     let shared = Arc::new(Shared {
         engine: Mutex::new(Engine { tls, failed: false }),
         stream,
         stopped: AtomicBool::new(false),
+        closed: AtomicBool::new(false),
     });
     let (outgoing, queue) = sync_channel(QUEUE);
     let writer = {
@@ -179,7 +189,7 @@ fn handshake(tls: &mut Server, stream: &TcpStream, deadline: Instant) -> Result<
     }
 }
 
-/// The time to `deadline`, as a socket timeout.
+/// The time to `deadline`, or the error once it has passed.
 fn left(deadline: Instant) -> Result<Duration, DriveError> {
     let left = deadline.saturating_duration_since(Instant::now());
     if left.is_zero() {
@@ -188,17 +198,23 @@ fn left(deadline: Instant) -> Result<Duration, DriveError> {
     Ok(left)
 }
 
+/// Sleeps before the socket is tried again: `wait` doubles up to `POLL`, and the sleep ends by `deadline`.
+fn pause(wait: &mut Duration, deadline: Instant) -> Result<(), DriveError> {
+    std::thread::sleep((*wait).min(left(deadline)?));
+    *wait = (*wait * 2).min(POLL);
+    Ok(())
+}
+
 /// At least one octet by `deadline`.
 fn read_by(mut stream: &TcpStream, buf: &mut [u8], deadline: Instant) -> Result<usize, DriveError> {
+    let mut wait = Duration::from_millis(1);
     loop {
-        stream.set_read_timeout(Some(left(deadline)?))?;
+        left(deadline)?;
         match stream.read(buf) {
             Ok(0) => return Err(DriveError::Truncated),
             Ok(n) => return Ok(n),
             Err(e) if e.kind() == ErrorKind::Interrupted => {}
-            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                return Err(DriveError::Timeout);
-            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => pause(&mut wait, deadline)?,
             Err(e) => return Err(e.into()),
         }
     }
@@ -206,15 +222,17 @@ fn read_by(mut stream: &TcpStream, buf: &mut [u8], deadline: Instant) -> Result<
 
 /// All of `data` by one `deadline`, however many writes that takes.
 fn write_by(mut stream: &TcpStream, mut data: &[u8], deadline: Instant) -> Result<(), DriveError> {
+    let mut wait = Duration::from_millis(1);
     while !data.is_empty() {
-        stream.set_write_timeout(Some(left(deadline)?))?;
+        left(deadline)?;
         match stream.write(data) {
             Ok(0) => return Err(std::io::Error::from(ErrorKind::WriteZero).into()),
-            Ok(n) => data = &data[n..],
-            Err(e) if e.kind() == ErrorKind::Interrupted => {}
-            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                return Err(DriveError::Timeout);
+            Ok(n) => {
+                data = &data[n..];
+                wait = Duration::from_millis(1);
             }
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == ErrorKind::WouldBlock => pause(&mut wait, deadline)?,
             Err(e) => return Err(e.into()),
         }
     }
@@ -231,6 +249,8 @@ struct Stop<'a> {
 impl Drop for Stop<'_> {
     fn drop(&mut self) {
         let how = if self.clean {
+            // Before the queue goes, so that a reader whose send fails sees why.
+            self.shared.closed.store(true, Ordering::SeqCst);
             Shutdown::Write
         } else {
             self.shared.stopped.store(true, Ordering::SeqCst);
@@ -256,7 +276,14 @@ fn write_loop(
         let (output, failed, queued) = {
             let mut engine = shared.engine();
             let queued = match item {
-                Outgoing::Data(data) if !engine.failed => engine.tls.send_application_data(&data),
+                Outgoing::Data(data) if !engine.failed => {
+                    match engine.tls.send_application_data(&data) {
+                        // The client's `close_notify` can be read before what came ahead of it is echoed, and a
+                        // TLS 1.2 connection is then over.
+                        Err(_) if engine.tls.is_closed() => Ok(()),
+                        sent => sent,
+                    }
+                }
                 // A TLS 1.2 connection has answered the client's `close_notify` already and says so with an error.
                 Outgoing::Close if !engine.failed => {
                     let _ = engine.tls.close();
@@ -327,9 +354,12 @@ fn read_loop(
                 Some(Event::ApplicationData(data)) if data.is_empty() => {}
                 Some(Event::ApplicationData(data)) => {
                     // The echo. This waits while the queue is full, and nothing more is read meanwhile.
-                    outgoing
-                        .send(Outgoing::Data(data))
-                        .map_err(|_| DriveError::Closed)?;
+                    // After the server's own `close_notify` the data is dropped, and the client's is still to come.
+                    if outgoing.send(Outgoing::Data(data)).is_err()
+                        && !shared.closed.load(Ordering::SeqCst)
+                    {
+                        return Err(DriveError::Closed);
+                    }
                     quiet_until = Instant::now() + idle;
                 }
                 Some(Event::PeerClosed) => return Ok(()),
