@@ -26,6 +26,14 @@ fn an_error_status_and_junk_are_not_decoded_and_judge_nothing() {
     let j = ocsp::judge(&try_later, &leaf, &[], None, 0);
     assert!(!j.signature_verified && !j.binding_verified && j.status.is_none());
     assert_eq!(j.issuer, None);
+    // With an issuer at hand the response itself is read, and still gives nothing.
+    let next = Some(leaf.as_slice());
+    for bad in [&try_later[..], b"junk"] {
+        let j = ocsp::judge(bad, &leaf, &[], next, 0);
+        assert_eq!(j.issuer, Some(IssuerSource::Chain));
+        assert!(!j.signature_verified && !j.binding_verified, "{bad:?}");
+        assert!(j.status.is_none() && j.reason.is_some(), "{bad:?}");
+    }
 }
 
 #[test]
@@ -40,6 +48,14 @@ fn the_issuer_is_taken_by_name_and_signature() {
     // The caller's certificates replace the chain's, and one of another name is not taken.
     let other = [certificate("p384")];
     assert_eq!(issuer_of(&own, &other, next, false), None);
+    // Of the right name and not signed by that key: taken only when a signature is not asked for.
+    let mut unsigned = own.clone();
+    *unsigned.last_mut().unwrap() ^= 1;
+    assert_eq!(issuer_of(&unsigned, &[], next, true), None);
+    assert_eq!(
+        issuer_of(&unsigned, &[], next, false),
+        Some((IssuerSource::Chain, own.as_slice()))
+    );
     assert_eq!(serial_number(b"junk"), None);
     assert!(serial_number(&own).is_some());
 }

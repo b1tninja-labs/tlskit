@@ -144,6 +144,13 @@ impl Checks {
         if let Some(path) = args.value("leaf-issuer") {
             checks.leaf_issuer = crate::certs::certificates_from_bytes(&read("leaf-issuer", path)?)
                 .map_err(|e| format!("--leaf-issuer {path}: {e}"))?;
+            if checks
+                .leaf_issuer
+                .iter()
+                .any(|c| tlskit_pki::issuer::serial_number(c).is_none())
+            {
+                return Err(format!("--leaf-issuer {path}: not a certificate"));
+            }
         }
         Ok(checks)
     }
@@ -1078,7 +1085,7 @@ impl Detail {
         }
         for s in about {
             v.push(format!(
-                "      entry for serial {}: status {}{}, this update {}, next update {}",
+                "      entry for serial {}: status {}{}, this update {}, next update {} (as written)",
                 names::hex(&s.serial[..s.serial.len().min(32)]),
                 s.status.word(),
                 s.revoked_at
