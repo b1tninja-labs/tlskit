@@ -62,15 +62,18 @@ Decisions:
 
 ## Decisions in the command line
 
-1. **OCSP: octets, not a decoder.** No first-party OCSP decoder exists: x509kit reads certificates and CRLs, its DER
-   reader is private, and `tlskit-pki` may not name `berkit`. A decoder written here would be a second ASN.1 reader in
-   the wrong crate. The response is shown with its length, its SHA-256 and its first 32 octets, `--show ocsp-staple` and
-   the JSON carry all of it as hex, and the report says in three statements that nothing was decoded or verified. The
-   open row names what a decoder has to deliver.
-2. **SCTs: decoded, never verified.** The list is TLS presentation language, read from RFC 6962 with `tlskit::wire`.
-   Verification needs log keys and the precertificate reconstruction; neither exists, so each line says `signatures NOT
-   verified`. The algorithm is shown as the two octets RFC 5246 names (`ecdsa+sha256 (0x0403)`), not as a TLS 1.3
-   `SignatureScheme`, which would imply a curve the SCT does not state.
+1. **OCSP: decoded for display, judged by certpath** (replaces "octets, not a decoder", which held until the row was
+   built). `certpath::ocsp::check_response` does the verification and gives no fields of a refused response, and its
+   reader is private, so `tlskit_pki::ocsp::decode` walks the fields a report shows with the small DER reader of
+   `tlskit-pki` (`der.rs`), and `judge` takes signature, binding and status from certpath alone. Which of the first two
+   held on a refusal is read from the order of certpath's checks: the window comes after both, the `CertID` after the
+   signature. The issuer is chosen by name and must have signed the certificate (`tlskit_pki::issuer`), or a server
+   could send any key under the issuer's name.
+2. **SCTs: verified only under named keys.** The list is TLS presentation language, read from RFC 6962 with
+   `tlskit::wire`; `tlskit_pki::ct` rebuilds what was signed. A precert entry needs the issuer's key and the
+   `TBSCertificate` without the SCT list; the precertificate signing certificate of section 3.1 needs nothing extra,
+   since section 3.2 puts the final issuer into what is signed. The algorithm is shown as the two octets RFC 5246 names
+   (`ecdsa+sha256 (0x0403)`), not as a TLS 1.3 `SignatureScheme`, which would imply a curve the SCT does not state.
 3. **One DER header outside x509kit.** The certificate extension wraps the list in an OCTET STRING, and x509kit does
    not type this extension. `tlskit_pki::facts::octet_string_contents` reads exactly one primitive, definite, minimal
    header from X.690 and refuses everything else. It should become a typed extension of x509kit.

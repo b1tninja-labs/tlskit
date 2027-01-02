@@ -5,15 +5,19 @@
 //! [`tlskit::spki`] and [`tlskit::pin`]. They are re-exported here as [`spki`] and [`pin`].
 //!
 //! [`chain`] validates a chain to trust anchors, over the first-party path validator `certpath`; nothing else here
-//! takes a trust decision from a certificate. The crate holds no parser of its own: PEM text, base64 and the
-//! PKCS#8, PKCS#1 and SEC1 containers are read by `pemkit` into neutral structs; the certificate is read by
-//! `x509kit`; the primitives are tlskit's. What is built here is the join:
+//! takes a trust decision from a certificate. PEM text, base64 and the PKCS#8, PKCS#1 and SEC1 containers are read
+//! by `pemkit` into neutral structs; the certificate is read by `x509kit`; the primitives are tlskit's. The DER read
+//! here is what those do not type: the wrapper of an embedded SCT list, the `TBSCertificate` without it and the
+//! fields of an OCSP response a report shows. What is built here is the join:
 //!
 //! | Module | What |
 //! |---|---|
 //! | [`chain`] | [`chain::ChainAuthenticator`]: an [`tlskit::auth::Authenticator`] that builds and validates a path to the caller's anchors at the caller's time, matches the name, checks the handshake signature and any stapled OCSP response |
 //! | [`credential`] | a certificate chain with its key, checked to belong together, and one signer for both server engines |
 //! | [`pem`] | pemkit's RFC 7468 reader, re-exported so a tool needs no second dependency |
+//! | [`ct`] | Signed Certificate Timestamps verified under log keys the caller names (RFC 6962) |
+//! | [`issuer`] | which certificate is the issuer of another, for [`ct`] and [`ocsp`]; never trust |
+//! | [`ocsp`] | a stapled OCSP response decoded for a report, and judged for one certificate (RFC 6960) |
 //! | [`key`] | pemkit's neutral private keys into tlskit's key types, with the arithmetic checks pemkit leaves out; encrypted keys refused |
 //! | [`pin`] | [`tlskit::pin`]: an [`tlskit::auth::Authenticator`] that pins the leaf's public key and verifies the handshake signature under it |
 //! | [`spki`] | [`tlskit::spki`] with this crate's errors: an x509kit `SubjectPublicKeyInfo` into [`tlskit::sigverify::PublicKeyMaterial`], SHA-256 fingerprints and pins |
@@ -42,9 +46,13 @@
 
 pub mod chain;
 pub mod credential;
+pub mod ct;
+mod der;
 pub mod error;
 pub mod facts;
+pub mod issuer;
 pub mod key;
+pub mod ocsp;
 pub use pemkit::pem;
 pub use tlskit::pin;
 pub mod spki;

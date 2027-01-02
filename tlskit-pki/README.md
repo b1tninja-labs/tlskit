@@ -5,6 +5,8 @@ containers), `x509kit` (the X.509 reader) and `certpath` (path validation): a pr
 the material `tlskit::sigverify` checks a handshake signature with, SHA-256 certificate and public-key pins, a
 **display-only** certificate summary, and (`facts`) a few facts a report shows beside it: the subject and issuer names of a
 certificate as octets, a DER name as text, and the signed certificate timestamp list a certificate embeds, none of them verified.
+`ct` verifies Signed Certificate Timestamps under log keys the caller names, and `ocsp` decodes a stapled OCSP response
+and judges it for one certificate; neither validates the chain, and the issuer they use is not a trusted one.
 
 `chain::ChainAuthenticator` validates a chain to trust anchors (below), with `verifier::TlskitVerifier`. Everything else is not validation: `summary` is
 for showing a person what a server sent, never for deciding trust. Encrypted private keys are refused

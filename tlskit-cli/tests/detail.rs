@@ -2,7 +2,8 @@
 //! stapled OCSP response, signed certificate timestamps, the request for a client certificate, `supported_groups`, a
 //! HelloRetryRequest, session ticket facts, and the order of the chain. The peers are servers built in the test from
 //! this workspace's own engines and `tlskit listen`. No third-party peer is involved, and the SCTs and the OCSP
-//! response are test octets built from the structure definitions (RFC 6962 section 3.2), not real ones.
+//! response are test octets built from the structure definitions (RFC 6962 section 3.2, RFC 6960 section 4.2.1), not
+//! real ones: those that are verified are signed here (see "signed fixtures").
 
 #![allow(
     clippy::many_single_char_names,
@@ -449,7 +450,7 @@ fn cert_of_a_tls13_server_reports_everything_it_sent_and_claims_nothing() {
         )),
         "{staple}"
     );
-    assert!(out.contains("NOT decoded: no first-party OCSP decoder exists yet"));
+    assert!(out.contains("NOT decoded: not a well-formed OCSPResponse"));
     assert!(out.contains("signature NOT verified; binding to the certificate NOT verified"));
     assert!(OCSP.len() > 32);
     assert!(out.contains(&format!(
@@ -1199,12 +1200,738 @@ fn a_certificate_file_gets_the_order_of_its_chain_and_its_embedded_timestamps() 
     }
 }
 
-// ---- stubs of the rows that stay open (ROADMAP.md, M11) -----------------------------------------------------------
+// ---- signed fixtures -------------------------------------------------------------------------------------------
+//
+// Everything below is made here, from the DER and TLS structure definitions (RFC 5280 section 4.1, RFC 6960 sections
+// 4.1.1 and 4.2.1, RFC 6962 section 3.2), and signed with this workspace's own signers over keys made from fixed
+// octets (P-256) or the fixture `rsa.pk8.pem`. Nothing in it comes from the code under test or from another
+// implementation, and no real responder or log signed any of it.
+
+const OID_ECDSA_SHA256: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
+const OID_SHA1: &[u8] = &[0x2b, 0x0e, 0x03, 0x02, 0x1a];
+const OID_OCSP_BASIC: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x01, 0x01];
+const OID_OCSP_NOCHECK: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x01, 0x05];
+const OID_EKU: &[u8] = &[0x55, 0x1d, 0x25];
+const OID_OCSP_SIGNING: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x09];
+const OID_SCT_LIST: &[u8] = &[0x2b, 0x06, 0x01, 0x04, 0x01, 0xd6, 0x79, 0x02, 0x04, 0x02];
+const OID_KEY_USAGE: &[u8] = &[0x55, 0x1d, 0x0f];
+
+/// A P-256 key made from one repeated octet.
+#[derive(Clone, Copy)]
+struct Key(u8);
+
+impl Key {
+    fn secret(self) -> tlskit::p256::SecretKey {
+        tlskit::p256::SecretKey::from_random_octets(&[self.0; 32]).unwrap()
+    }
+
+    fn point(self) -> Vec<u8> {
+        self.secret().public_key().to_sec1_uncompressed().to_vec()
+    }
+
+    fn spki(self) -> Vec<u8> {
+        let algorithm = tlv(
+            0x30,
+            &cat(&[
+                &tlv(0x06, &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01]),
+                &tlv(0x06, &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07]),
+            ]),
+        );
+        tlv(
+            0x30,
+            &cat(&[&algorithm, &tlv(0x03, &cat(&[&[0], &self.point()]))]),
+        )
+    }
+
+    fn sign(self, content: &[u8]) -> Vec<u8> {
+        use tlskit::tls13_server::Signer as _;
+        EcdsaSigner::p256(self.secret()).sign(content).unwrap()
+    }
+}
+
+const CA: Key = Key(0x11);
+const LOG: Key = Key(0x22);
+const STRANGER: Key = Key(0x33);
+const RESPONDER: Key = Key(0x44);
+
+fn leaf_spki() -> Vec<u8> {
+    tlskit_pki::spki::spki_of_certificate(&fixture_chain("p256.crt.pem")[0])
+        .unwrap()
+        .to_vec()
+}
+
+fn extension(oid: &[u8], value: &[u8]) -> Vec<u8> {
+    tlv(0x30, &cat(&[&tlv(0x06, oid), &tlv(0x04, value)]))
+}
+
+fn tbs(serial: u8, subject: &str, issuer: &str, spki: &[u8], extensions: &[Vec<u8>]) -> Vec<u8> {
+    let sigalg = tlv(0x30, &tlv(0x06, OID_ECDSA_SHA256));
+    let validity = tlv(
+        0x30,
+        &cat(&[&tlv(0x17, b"250101000000Z"), &tlv(0x17, b"491231235959Z")]),
+    );
+    let mut body = cat(&[
+        &[0xa0, 0x03, 0x02, 0x01, 0x02],
+        &tlv(0x02, &[serial]),
+        &sigalg,
+        &name(issuer.as_bytes()),
+        &validity,
+        &name(subject.as_bytes()),
+        spki,
+    ]);
+    if !extensions.is_empty() {
+        body.extend(tlv(0xa3, &tlv(0x30, &extensions.concat())));
+    }
+    tlv(0x30, &body)
+}
+
+fn signed(tbs: &[u8], by: Key) -> Vec<u8> {
+    let sigalg = tlv(0x30, &tlv(0x06, OID_ECDSA_SHA256));
+    let signature = tlv(0x03, &cat(&[&[0], &by.sign(tbs)]));
+    tlv(0x30, &cat(&[tbs, &sigalg, &signature]))
+}
+
+const SERIAL: u8 = 0x07;
+
+fn leaf(extensions: &[Vec<u8>]) -> Vec<u8> {
+    signed(&tbs(SERIAL, "leaf", "ca", &leaf_spki(), extensions), CA)
+}
+
+fn ca() -> Vec<u8> {
+    signed(&tbs(1, "ca", "ca", &CA.spki(), &[]), CA)
+}
+
+/// A certificate with the CA's name and another key.
+fn impostor() -> Vec<u8> {
+    signed(&tbs(1, "ca", "ca", &STRANGER.spki(), &[]), STRANGER)
+}
+
+fn pem_of(certificates: &[&[u8]]) -> String {
+    certificates
+        .iter()
+        .map(|d| tlskit_pki::pem::encode("CERTIFICATE", d).unwrap())
+        .collect()
+}
+
+/// A file that is removed when the test is done with it.
+struct File(String);
+
+impl File {
+    fn new(name: &str, content: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("tlskit-{}-{name}", std::process::id()));
+        std::fs::write(&path, content).unwrap();
+        Self(path.to_string_lossy().into_owned())
+    }
+}
+
+impl Drop for File {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// A TLS 1.3 server that presents `chain`, whose leaf has the key of the P-256 fixture, with the staple and the SCT
+/// list given.
+fn plain13(
+    chain: Vec<Vec<u8>>,
+    ocsp: Option<Vec<u8>>,
+    scts: Option<Vec<u8>>,
+) -> Server13<EcdsaSigner> {
+    let cfg = ServerConfig13::default();
+    let inputs = tlskit_io::random::server_inputs(&cfg.groups).unwrap();
+    let mut credential = ServerCredential::new(chain, signer());
+    if let Some(r) = ocsp {
+        credential = credential.with_ocsp_response(r);
+    }
+    if let Some(l) = scts {
+        credential = credential.with_signed_certificate_timestamps(l);
+    }
+    Server13::new_with_credentials(cfg, inputs, ExtraSecrets::default(), vec![credential]).unwrap()
+}
+
+// ---- OCSP ------------------------------------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct Answer {
+    /// `certStatus`, encoded.
+    status: Vec<u8>,
+    serial: u8,
+    issuer_key: Vec<u8>,
+    next_update: &'static [u8],
+    by_name: Option<&'static str>,
+    signer: Key,
+    certs: Vec<Vec<u8>>,
+}
+
+fn answer() -> Answer {
+    Answer {
+        status: vec![0x80, 0x00],
+        serial: SERIAL,
+        issuer_key: CA.point(),
+        next_update: b"20490101000000Z",
+        by_name: None,
+        signer: CA,
+        certs: Vec::new(),
+    }
+}
+
+fn ocsp_response(a: &Answer) -> Vec<u8> {
+    let sha1 = |d: &[u8]| tlskit::sha1::sha1(d).to_vec();
+    let id = tlv(
+        0x30,
+        &cat(&[
+            &tlv(0x30, &cat(&[&tlv(0x06, OID_SHA1), &[0x05, 0x00]])),
+            &tlv(0x04, &sha1(&name(b"ca"))),
+            &tlv(0x04, &sha1(&a.issuer_key)),
+            &tlv(0x02, &[a.serial]),
+        ]),
+    );
+    let single = tlv(
+        0x30,
+        &cat(&[
+            &id,
+            &a.status,
+            &tlv(0x18, b"20250101000000Z"),
+            &tlv(0xa0, &tlv(0x18, a.next_update)),
+        ]),
+    );
+    let responder = match a.by_name {
+        Some(n) => tlv(0xa1, &name(n.as_bytes())),
+        None => tlv(0xa2, &tlv(0x04, &sha1(&a.signer.point()))),
+    };
+    let data = tlv(
+        0x30,
+        &cat(&[
+            &responder,
+            &tlv(0x18, b"20250101000000Z"),
+            &tlv(0x30, &single),
+        ]),
+    );
+    let mut basic = cat(&[
+        &data,
+        &tlv(0x30, &tlv(0x06, OID_ECDSA_SHA256)),
+        &tlv(0x03, &cat(&[&[0], &a.signer.sign(&data)])),
+    ]);
+    if !a.certs.is_empty() {
+        basic.extend(tlv(0xa0, &tlv(0x30, &a.certs.concat())));
+    }
+    let bytes = tlv(
+        0x30,
+        &cat(&[&tlv(0x06, OID_OCSP_BASIC), &tlv(0x04, &tlv(0x30, &basic))]),
+    );
+    tlv(0x30, &cat(&[&[0x0a, 0x01, 0x00], &tlv(0xa0, &bytes)]))
+}
+
+/// `cert --json` against a server that staples `response` with `chain`: the staple's object and the report text.
+fn stapled(chain: Vec<Vec<u8>>, response: Vec<u8>, more: &[&str]) -> (J, String) {
+    let (target, server) = serve(
+        2,
+        move || plain13(chain.clone(), Some(response.clone()), None),
+        look13,
+    );
+    let mut args = vec!["cert", target.as_str(), "--timeout", HANG_SECS];
+    args.extend_from_slice(more);
+    let text = run(&args, None);
+    assert_eq!(text.code, 0, "{}", text.stderr);
+    args.push("--json");
+    let r = run(&args, None);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    server.join().unwrap();
+    let lines = json_lines(&r.stdout);
+    let o = event(&lines, "observation");
+    (
+        arr(s(o, &["detail", "ocsp", "stapled"]))[0].clone(),
+        text.stdout,
+    )
+}
+
+fn text_of<'a>(j: &'a J, k: &str) -> Option<&'a str> {
+    j.get(k).unwrap_or_else(|| panic!("no member {k}")).str()
+}
+
+/// The four things a verdict is made of: decoded, signature, binding, status.
+fn verdict(j: &J) -> (bool, &str, &str, Option<&str>) {
+    (
+        j.get("decoded") == Some(&J::Bool(true)),
+        text_of(j, "signature").unwrap(),
+        text_of(j, "binding").unwrap(),
+        text_of(j, "status"),
+    )
+}
 
 #[test]
-#[ignore = "not implemented: a first-party OCSP response decoder (RFC 6960, not read yet; it belongs in x509kit): the report shows the responder, thisUpdate, nextUpdate and the certificate status, and says whether the response's signature and its binding to the leaf (issuer hashes and serial) were verified"]
-fn a_stapled_ocsp_response_is_decoded_and_its_signature_and_binding_are_checked() {}
+fn a_stapled_ocsp_response_is_decoded_and_its_signature_and_binding_are_checked() {
+    const YES: &str = "verified";
+    const NO: &str = "not_verified";
+    let chain = || vec![leaf(&[]), ca()];
+
+    // Signed by the issuer itself, named by its key hash.
+    let (j, text) = stapled(chain(), ocsp_response(&answer()), &[]);
+    assert_eq!(verdict(&j), (true, YES, YES, Some("good")), "{text}");
+    assert_eq!(text_of(&j, "issuer"), Some("chain"));
+    assert_eq!(
+        text_of(&j, "responder"),
+        Some(format!("key hash {}", hex(&tlskit::sha1::sha1(&CA.point()))).as_str())
+    );
+    assert_eq!(text_of(&j, "produced_at"), Some("2025-01-01T00:00:00Z"));
+    let entry = &arr(s(&j, &["entries"]))[0];
+    assert_eq!(text_of(entry, "this_update"), Some("2025-01-01T00:00:00Z"));
+    assert_eq!(text_of(entry, "next_update"), Some("2049-01-01T00:00:00Z"));
+    assert_eq!(text_of(entry, "status"), Some("good"));
+    assert!(line(&text, "responder:").contains("key hash "));
+    assert!(line(&text, "entry for serial 07:").contains(
+        "status good, this update 2025-01-01T00:00:00Z, next update 2049-01-01T00:00:00Z"
+    ));
+    assert!(line(&text, "signature verified").contains(
+        "by the issuer itself, against certificate [1] as the server sent it, which nothing here trusts"
+    ));
+    assert!(line(&text, "binding to the certificate").contains("certificate verified"));
+    assert!(line(&text, "certificate status").contains("good ("));
+
+    // Revoked, the responder named by its name.
+    let revoked = Answer {
+        status: tlv(0xa1, &tlv(0x18, b"20250101000000Z")),
+        by_name: Some("ca"),
+        ..answer()
+    };
+    let (j, text) = stapled(chain(), ocsp_response(&revoked), &[]);
+    assert_eq!(verdict(&j), (true, YES, YES, Some("revoked")), "{text}");
+    assert_eq!(text_of(&j, "responder"), Some("CN=ca"));
+    assert!(line(&text, "entry for serial").contains("revoked since 2025-01-01T00:00:00Z"));
+
+    // A responder the issuer delegated to.
+    let delegate = signed(
+        &tbs(
+            9,
+            "responder",
+            "ca",
+            &RESPONDER.spki(),
+            &[
+                extension(OID_EKU, &tlv(0x30, &tlv(0x06, OID_OCSP_SIGNING))),
+                extension(OID_OCSP_NOCHECK, &[0x05, 0x00]),
+            ],
+        ),
+        CA,
+    );
+    let delegated = Answer {
+        signer: RESPONDER,
+        certs: vec![delegate],
+        ..answer()
+    };
+    let (j, text) = stapled(chain(), ocsp_response(&delegated), &[]);
+    assert_eq!(verdict(&j), (true, YES, YES, Some("good")), "{text}");
+    assert!(text.contains("by a responder the issuer delegated to"));
+
+    // One octet of the signature changed.
+    let mut forged = ocsp_response(&answer());
+    *forged.last_mut().unwrap() ^= 1;
+    let (j, text) = stapled(chain(), forged, &[]);
+    assert_eq!(verdict(&j), (true, NO, NO, None), "{text}");
+    assert_eq!(text_of(&j, "reason"), Some("the signature does not verify"));
+    assert!(text.contains("signature NOT verified"));
+    assert!(line(&text, "certificate status").contains("NOT established"));
+
+    // Signed by a key that has nothing to do with the issuer.
+    let stranger = Answer {
+        signer: STRANGER,
+        ..answer()
+    };
+    let (j, _) = stapled(chain(), ocsp_response(&stranger), &[]);
+    assert_eq!(verdict(&j), (true, NO, NO, None));
+
+    // About another certificate: a real signature, no binding.
+    for other in [
+        Answer {
+            serial: SERIAL + 1,
+            ..answer()
+        },
+        Answer {
+            issuer_key: STRANGER.point(),
+            ..answer()
+        },
+    ] {
+        let (j, text) = stapled(chain(), ocsp_response(&other), &[]);
+        assert_eq!(verdict(&j), (true, YES, NO, None), "{text}");
+        assert_eq!(
+            text_of(&j, "reason"),
+            Some("no entry of the response is about this certificate")
+        );
+        assert!(text.contains("binding to the certificate NOT verified"));
+    }
+
+    // Out of its window: signature and binding hold, the status does not.
+    let stale = Answer {
+        next_update: b"20250102000000Z",
+        ..answer()
+    };
+    let (j, text) = stapled(chain(), ocsp_response(&stale), &[]);
+    assert_eq!(verdict(&j), (true, YES, YES, None), "{text}");
+    assert_eq!(text_of(&j, "reason"), Some("nextUpdate has passed"));
+
+    // The server sends no issuer: nothing to check against, until the caller names it.
+    let (j, text) = stapled(vec![leaf(&[])], ocsp_response(&answer()), &[]);
+    assert_eq!(verdict(&j), (true, NO, NO, None), "{text}");
+    assert_eq!(text_of(&j, "issuer"), None);
+    let issuer = File::new("ocsp-issuer.pem", &pem_of(&[&ca()]));
+    let (j, text) = stapled(
+        vec![leaf(&[])],
+        ocsp_response(&answer()),
+        &["--leaf-issuer", &issuer.0],
+    );
+    assert_eq!(verdict(&j), (true, YES, YES, Some("good")), "{text}");
+    assert_eq!(text_of(&j, "issuer"), Some("leaf_issuer_file"));
+    assert!(text.contains("against the issuer of --leaf-issuer"));
+
+    // A certificate with the issuer's name that did not sign the leaf is not its issuer, however well it signs the
+    // response.
+    let own = Answer {
+        signer: STRANGER,
+        issuer_key: STRANGER.point(),
+        ..answer()
+    };
+    let (j, _) = stapled(vec![leaf(&[]), impostor()], ocsp_response(&own), &[]);
+    assert_eq!(verdict(&j), (true, NO, NO, None));
+
+    // `connect` reports the same.
+    let response = ocsp_response(&answer());
+    let (target, server) = serve(
+        1,
+        move || plain13(chain(), Some(response.clone()), None),
+        look13,
+    );
+    let r = run(
+        &[
+            "connect",
+            &target,
+            "--insecure",
+            "--ocsp",
+            "--no-wait",
+            "--timeout",
+            HANG_SECS,
+        ],
+        Some(b""),
+    );
+    server.join().unwrap();
+    assert!(
+        r.stderr.contains("certificate status      good ("),
+        "{}",
+        r.stderr
+    );
+}
+
+// ---- SCT signatures --------------------------------------------------------------------------------------------
+
+/// Who signs an SCT: a P-256 log, or an RSA log.
+enum Log {
+    Ec(Key),
+    Rsa,
+}
+
+fn rsa_spki() -> Vec<u8> {
+    tlskit_pki::spki::spki_of_certificate(&fixture_chain("rsa.crt.pem")[0])
+        .unwrap()
+        .to_vec()
+}
+
+impl Log {
+    fn spki(&self) -> Vec<u8> {
+        match self {
+            Self::Ec(k) => k.spki(),
+            Self::Rsa => rsa_spki(),
+        }
+    }
+
+    fn sign(&self, content: &[u8]) -> (u8, Vec<u8>) {
+        match self {
+            Self::Ec(k) => (3, k.sign(content)),
+            Self::Rsa => {
+                use tlskit::tls12_server::Signer as _;
+                let text = std::fs::read_to_string(data("rsa.pk8.pem")).unwrap();
+                let tlskit_pki::key::PrivateKey::Rsa(k) = tlskit_pki::key::from_pem(&text).unwrap()
+                else {
+                    panic!("not an RSA key")
+                };
+                let mut signer = tlskit::signer::RsaPkcs1Signer::new(k);
+                (
+                    1,
+                    signer
+                        .sign(tlskit::auth::SignatureScheme::RSA_PKCS1_SHA256, content)
+                        .unwrap(),
+                )
+            }
+        }
+    }
+}
+
+fn u24(d: &[u8]) -> Vec<u8> {
+    cat(&[&(d.len() as u32).to_be_bytes()[1..], d])
+}
+
+/// What an SCT signs after the timestamp: the entry type and the signed entry.
+fn x509_entry(certificate: &[u8]) -> Vec<u8> {
+    cat(&[&[0, 0], &u24(certificate)])
+}
+
+fn precert_entry(issuer_spki: &[u8], tbs: &[u8]) -> Vec<u8> {
+    cat(&[&[0, 1], &tlskit::sha2::sha256(issuer_spki), &u24(tbs)])
+}
+
+/// A serialized SCT of `log` for `entry`, with a three octet extension so that the extensions are seen to be signed.
+fn real_sct(log: &Log, timestamp_ms: u64, entry: &[u8]) -> Vec<u8> {
+    let extensions = [0u8, 3, 1, 2, 3];
+    let signed = cat(&[&[0, 0], &timestamp_ms.to_be_bytes(), entry, &extensions]);
+    let (algorithm, signature) = log.sign(&signed);
+    cat(&[
+        &[0],
+        &tlskit::sha2::sha256(&log.spki()),
+        &timestamp_ms.to_be_bytes(),
+        &extensions,
+        &[4, algorithm],
+        &(signature.len() as u16).to_be_bytes(),
+        &signature,
+    ])
+}
+
+const PAST: u64 = 1_700_000_000_000;
+/// The year 2100.
+const FUTURE: u64 = 4_102_444_800_000;
+
+/// A leaf whose embedded list holds `scts(entry)`, where `entry` is the `precert_entry` of the certificate without
+/// the list; other extensions stand on both sides of it.
+fn leaf_with_embedded(scts: impl Fn(&[u8]) -> Vec<Vec<u8>>, alone: bool) -> Vec<u8> {
+    let (before, after) = if alone {
+        (Vec::new(), Vec::new())
+    } else {
+        (
+            vec![extension(OID_KEY_USAGE, &[0x03, 0x02, 0x07, 0x80])],
+            vec![extension(OID_EKU, &tlv(0x30, &tlv(0x06, OID_OCSP_SIGNING)))],
+        )
+    };
+    let bare = cat(&[&before.concat(), &after.concat()]);
+    let bare: Vec<Vec<u8>> = if bare.is_empty() {
+        Vec::new()
+    } else {
+        vec![bare]
+    };
+    let without = tbs(SERIAL, "leaf", "ca", &leaf_spki(), &bare);
+    let list = sct_list(&scts(&precert_entry(&CA.spki(), &without)));
+    let mut all = before;
+    all.push(extension(OID_SCT_LIST, &tlv(0x04, &list)));
+    all.extend(after);
+    leaf(&all)
+}
+
+/// `cert - --json` for a chain: the embedded SCTs' object and the text report.
+fn embedded(chain: &[&[u8]], keys: &File, more: &[&str]) -> (J, String) {
+    let pem = pem_of(chain);
+    let mut args = vec!["cert", "-", "--sct-log-keys", keys.0.as_str()];
+    args.extend_from_slice(more);
+    let text = run(&args, Some(pem.as_bytes()));
+    assert_eq!(text.code, 0, "{}", text.stderr);
+    args.push("--json");
+    let r = run(&args, Some(pem.as_bytes()));
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let j = json_lines(&r.stdout).remove(0);
+    (s(&j, &["embedded_scts"]).clone(), text.stdout)
+}
+
+fn statuses(j: &J) -> Vec<(&str, Option<&str>)> {
+    arr(j)
+        .iter()
+        .map(|e| (text_of(e, "status").unwrap(), text_of(e, "reason")))
+        .collect()
+}
 
 #[test]
-#[ignore = "not implemented: SCT signature verification (RFC 6962 section 3.2): a caller-supplied list of log keys, the signed structure rebuilt for an x509_entry and for a precert_entry, and a verified or failed status per SCT"]
-fn an_sct_signature_is_verified_under_the_key_of_a_log_the_caller_names() {}
+fn an_sct_signature_is_verified_under_the_key_of_a_log_the_caller_names() {
+    let pem = |spki: &[u8]| tlskit_pki::pem::encode("PUBLIC KEY", spki).unwrap();
+    let keys = File::new(
+        "logs.pem",
+        &format!(
+            "the P-256 log\n{}the RSA log\n{}",
+            pem(&LOG.spki()),
+            pem(&rsa_spki())
+        ),
+    );
+    let (ec, rsa) = (Log::Ec(LOG), Log::Rsa);
+
+    // precert_entry: both kinds of log key.
+    let good = leaf_with_embedded(
+        |e| vec![real_sct(&ec, PAST, e), real_sct(&rsa, PAST, e)],
+        false,
+    );
+    let (j, text) = embedded(&[&good, &ca()], &keys, &[]);
+    assert_eq!(
+        statuses(s(&j, &["list"])),
+        vec![("verified", None), ("verified", None)],
+        "{text}"
+    );
+    assert_eq!(s(&j, &["verified"]), &J::Bool(true));
+    assert_eq!(
+        text_of(&arr(s(&j, &["list"]))[0], "entry_type"),
+        Some("precert_entry")
+    );
+    assert!(
+        line(&text, "SCTs (in certificate)")
+            .contains("checked under the 2 log key(s) of --sct-log-keys")
+    );
+    assert_eq!(
+        text.matches("signature verified (precert_entry)").count(),
+        2,
+        "{text}"
+    );
+
+    // The list as the only extension: the whole extensions field goes with it.
+    let alone = leaf_with_embedded(|e| vec![real_sct(&ec, PAST, e)], true);
+    let (j, _) = embedded(&[&alone, &ca()], &keys, &[]);
+    assert_eq!(statuses(s(&j, &["list"])), vec![("verified", None)]);
+
+    // One of each way not to be verified.
+    let mixed = leaf_with_embedded(
+        |e| {
+            let mut changed = real_sct(&ec, PAST, e);
+            *changed.last_mut().unwrap() ^= 1;
+            let mut later = real_sct(&ec, PAST, e);
+            later[40] ^= 1; // the timestamp is signed
+            let mut wrong_algorithm = real_sct(&ec, PAST, e);
+            let at = 1 + 32 + 8 + 5 + 1;
+            wrong_algorithm[at] = 1;
+            vec![
+                changed,
+                later,
+                wrong_algorithm,
+                real_sct(&ec, FUTURE, e),
+                real_sct(&Log::Ec(STRANGER), PAST, e),
+                vec![9, 9],
+            ]
+        },
+        false,
+    );
+    let (j, text) = embedded(&[&mixed, &ca()], &keys, &[]);
+    assert_eq!(
+        statuses(s(&j, &["list"])),
+        vec![
+            ("failed", Some("the signature does not verify")),
+            ("failed", Some("the signature does not verify")),
+            (
+                "failed",
+                Some("the signature algorithm is not the one of the log's key")
+            ),
+            (
+                "failed",
+                Some("the signature verifies, but the timestamp is in the future")
+            ),
+            ("not_verified", Some("no key of this log was named")),
+            ("not_verified", Some("not a version 1 SCT")),
+        ],
+        "{text}"
+    );
+    assert_eq!(s(&j, &["verified"]), &J::Bool(false));
+    assert!(text.contains("FAILED (precert_entry): the signature does not verify"));
+    assert!(text.contains("NOT verified: no key of this log was named"));
+
+    // The issuer: absent, named by the caller, and the wrong one.
+    let (j, _) = embedded(&[&alone], &keys, &[]);
+    assert_eq!(
+        statuses(s(&j, &["list"])),
+        vec![(
+            "not_verified",
+            Some("no certificate of the issuer is at hand")
+        )]
+    );
+    let issuer = File::new("sct-issuer.pem", &pem_of(&[&ca()]));
+    let (j, _) = embedded(&[&alone], &keys, &["--leaf-issuer", &issuer.0]);
+    assert_eq!(statuses(s(&j, &["list"])), vec![("verified", None)]);
+    let wrong = File::new("sct-impostor.pem", &pem_of(&[&impostor()]));
+    let (j, _) = embedded(&[&alone, &ca()], &keys, &["--leaf-issuer", &wrong.0]);
+    assert_eq!(
+        statuses(s(&j, &["list"])),
+        vec![("failed", Some("the signature does not verify"))]
+    );
+
+    // x509_entry: SCTs in the TLS extension, and one signed as the other entry type.
+    let plain = leaf(&[]);
+    let list = sct_list(&[
+        real_sct(&ec, PAST, &x509_entry(&plain)),
+        real_sct(&rsa, PAST, &x509_entry(&plain)),
+        real_sct(
+            &ec,
+            PAST,
+            &precert_entry(&CA.spki(), &tbs(SERIAL, "leaf", "ca", &leaf_spki(), &[])),
+        ),
+    ]);
+    let chain = vec![plain, ca()];
+    let (target, server) = serve(
+        3,
+        move || plain13(chain.clone(), None, Some(list.clone())),
+        look13,
+    );
+    let flags = ["--sct-log-keys", keys.0.as_str(), "--timeout", HANG_SECS];
+    let r = run(&[&["cert", &target, "--json"], &flags[..]].concat(), None);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let lines = json_lines(&r.stdout);
+    let scts = s(event(&lines, "observation"), &["detail", "scts"]);
+    assert_eq!(
+        statuses(s(scts, &["from_extension"])),
+        vec![
+            ("verified", None),
+            ("verified", None),
+            ("failed", Some("the signature does not verify")),
+        ]
+    );
+    assert_eq!(
+        text_of(&arr(s(scts, &["from_extension"]))[0], "entry_type"),
+        Some("x509_entry")
+    );
+    assert_eq!(s(scts, &["verified"]), &J::Bool(false));
+    let r = run(&[&["cert", &target], &flags[..]].concat(), None);
+    assert_eq!(
+        r.stdout.matches("signature verified (x509_entry)").count(),
+        2,
+        "{}",
+        r.stdout
+    );
+    let r = run(
+        &[
+            &["connect", &target, "--insecure", "--sct", "--no-wait"],
+            &flags[..],
+        ]
+        .concat(),
+        Some(b""),
+    );
+    server.join().unwrap();
+    assert_eq!(
+        r.stderr.matches("signature verified (x509_entry)").count(),
+        2,
+        "{}",
+        r.stderr
+    );
+
+    // A file of keys that cannot be used ends the run before anything is looked at.
+    let p384 = tlskit_pki::spki::spki_of_certificate(&fixture_chain("p384.crt.pem")[0])
+        .unwrap()
+        .to_vec();
+    let short = tlskit_pki::spki::spki_of_certificate(&fixture_chain("rsa1024.crt.pem")[0])
+        .unwrap()
+        .to_vec();
+    for (i, bad) in [
+        String::new(),
+        pem(&p384),
+        pem(&short),
+        pem_of(&[&ca()]),
+        format!("{}{}", pem(&LOG.spki()), pem(b"junk")),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let file = File::new(&format!("bad-logs-{i}.pem"), bad);
+        let r = run(&["cert", "-", "--sct-log-keys", &file.0], Some(b""));
+        assert_eq!(r.code, 2, "{i}: {}", r.stderr);
+        assert!(r.stderr.contains("--sct-log-keys"), "{}", r.stderr);
+    }
+    let r = run(
+        &["cert", "127.0.0.1:1", "--sct-log-keys", "no-such-file"],
+        None,
+    );
+    assert_eq!(r.code, 2, "{}", r.stderr);
+}
