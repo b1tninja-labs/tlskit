@@ -157,7 +157,8 @@ read as "this harness could have seen a branch- or loop-shaped leak of the size 
 
 * **Anything about generated code in general.** One compiler, one optimisation level, one CPU (a Zen 5 core with a
   large cache and a good branch predictor); another target, a debug build, or a later compiler may differ. A masked
-  select the optimiser turned into a branch shows only if the branch is unpredictable on the classes chosen.
+  select the optimiser turned into a branch shows only if the branch is unpredictable on the classes chosen. A partial
+  reading of the assembly is `codegen-secret-ops.md`.
 * **Cache-line leaks of tables that fit in the cache** (the `select_entry` mutation above). The crate has no such table
   in its secret paths according to the review; the harness cannot confirm it.
 * **Classes not tried.** Each target was run with the classes in the table. For ECDH and X25519 these are scalar size,
