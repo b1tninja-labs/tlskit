@@ -326,17 +326,19 @@ impl<'a> CertificateStatus<'a> {
 /// its own credentials by the time this can be read; nothing here changes that answer.
 ///
 /// TLS 1.3 sends the lists as extensions of the `CertificateRequest` (RFC 9846 section 4.4.2); TLS 1.2 as the three
-/// fields of its message (RFC 5246 section 7.4.4). The distinguished names are opaque DER octets (the engines parse no
-/// X.509).
+/// fields of its message (RFC 5246 section 7.4.4); TLS 1.0 and 1.1 send only the types and the names (RFC 2246 and
+/// RFC 4346 section 7.4.4). The distinguished names are
+/// opaque DER octets (the engines parse no X.509).
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct CertificateRequestInfo {
     /// The protocol version of the handshake that carried the request.
     pub version: ProtocolVersion,
-    /// TLS 1.2: the `certificate_types` (`ClientCertificateType` values), as sent. Empty for TLS 1.3, which has none.
+    /// TLS 1.0 to 1.2: the `certificate_types` (`ClientCertificateType` values), as sent. Empty for TLS
+    /// 1.3, which has none.
     pub certificate_types: Vec<u8>,
     /// The `SignatureScheme` code points of `signature_algorithms` (TLS 1.2: `supported_signature_algorithms`), in the
-    /// server's order.
+    /// server's order. Empty for TLS 1.0 and 1.1, which have no such list.
     pub signature_algorithms: Vec<u16>,
     /// TLS 1.3: the code points of `signature_algorithms_cert`, when the server sent that extension.
     pub signature_algorithms_cert: Option<Vec<u16>>,

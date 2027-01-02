@@ -832,10 +832,13 @@ impl Detail {
         let mut v = vec![format!(
             "  {LABEL:<27} yes: the server asked this client to authenticate"
         )];
-        v.push(format!(
-            "      signature schemes       {}",
+        // TLS 1.0 and 1.1 have no scheme list; TLS 1.2 and 1.3 require a non-empty one.
+        let schemes = if r.signature_algorithms.is_empty() {
+            "not sent (TLS 1.0 and 1.1 have no such list)".to_owned()
+        } else {
             joined(&r.signature_algorithms, |s| scheme_text(*s))
-        ));
+        };
+        v.push(format!("      signature schemes       {schemes}"));
         if let Some(c) = &r.signature_algorithms_cert {
             v.push(format!(
                 "      schemes in certificates {}",

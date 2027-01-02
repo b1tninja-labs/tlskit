@@ -2937,8 +2937,8 @@ impl<A: Authenticator> Client<A> {
     }
 
     /// The server's request for a client certificate, as received: the signature schemes, the names of the acceptable
-    /// CAs and, for TLS 1.2, the certificate types. `None` when the server asked for none, and for TLS 1.0 and 1.1
-    /// (the legacy engine does not report its request). The engine has answered the request from
+    /// CAs and, for TLS 1.2 and below, the certificate types (TLS 1.0 and 1.1 send no scheme list, so theirs is
+    /// empty). `None` when the server asked for none. The engine has answered the request from
     /// [`Client::set_client_credentials`]; this is for showing it.
     #[must_use]
     pub fn certificate_request_info(&self) -> Option<&crate::auth::CertificateRequestInfo> {
@@ -2948,7 +2948,8 @@ impl<A: Authenticator> Client<A> {
         match &self.inner {
             Inner::Tls13(c) => c.handshake().certificate_request_info(),
             Inner::Tls12(c) => c.handshake().certificate_request_info(),
-            Inner::Legacy(_) | Inner::Failed | Inner::Pending(_) => None,
+            Inner::Legacy(c) => c.certificate_request_info(),
+            Inner::Failed | Inner::Pending(_) => None,
         }
     }
 

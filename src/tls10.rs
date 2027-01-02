@@ -75,8 +75,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::auth::{
-    Authenticator, CertificateRequestPolicy, ClientCredential, ProtocolVersion, ServerAuth,
-    SignatureScheme, Verdict, select_credential, settle,
+    Authenticator, CertificateRequestInfo, CertificateRequestPolicy, ClientCredential,
+    ProtocolVersion, ServerAuth, SignatureScheme, Verdict, select_credential, settle,
 };
 use crate::error::{Alert, Error, Result};
 use crate::exporter::Tls10Exporter;
@@ -674,7 +674,8 @@ pub struct Client<A: Authenticator> {
     share: Option<ServerShare>,
     kex_group: Option<NamedGroup>,
     server_scheme: Option<SignatureScheme>,
-    request: Option<m10::CertificateRequest>,
+    /// The `CertificateRequest` as received, kept after it was answered, for [`Client::certificate_request_info`].
+    request: Option<Box<CertificateRequestInfo>>,
     credentials: Vec<ClientCredential>,
     client_scheme: Option<SignatureScheme>,
     resume: Option<Box<ResumeState>>,
@@ -990,6 +991,13 @@ impl<A: Authenticator> Client<A> {
     /// before the server's `ServerHelloDone` arrives.
     pub fn set_client_credentials(&mut self, credentials: Vec<ClientCredential>) {
         self.credentials = credentials;
+    }
+
+    /// The server's `CertificateRequest` (RFC 2246 and RFC 4346 section 7.4.4) as it was received: the certificate
+    /// types and the names of the acceptable CAs (these versions send no scheme list); `None` when it sent none.
+    #[must_use]
+    pub fn certificate_request_info(&self) -> Option<&CertificateRequestInfo> {
+        self.request.as_deref()
     }
 
     /// The scheme of the client's `CertificateVerify`, `None` while it has sent none.
@@ -1513,7 +1521,13 @@ impl<A: Authenticator> Client<A> {
             }
             (State::WaitCertificateRequestOrDone, handshake_type::CERTIFICATE_REQUEST) => {
                 self.transcript.extend_from_slice(message);
-                self.request = Some(dec(m10::decode_certificate_request(body))?);
+                let request = dec(m10::decode_certificate_request(body))?;
+                self.request = self.version.map(|v| {
+                    let mut info = CertificateRequestInfo::new(v.protocol());
+                    info.certificate_types = request.certificate_types;
+                    info.certificate_authorities = request.certificate_authorities;
+                    Box::new(info)
+                });
                 self.state = State::WaitServerHelloDone;
                 Ok(())
             }
@@ -2126,7 +2140,7 @@ impl<A: Authenticator> Client<A> {
     /// Answers a `CertificateRequest` (RFC 2246 section 7.4.6): the chain of the first credential that fits it, else
     /// an empty list or the alert of [`Config::certificate_request`]. Returns the credential and scheme to sign with.
     fn send_client_certificate(&mut self) -> Step<Option<(usize, SignatureScheme)>> {
-        let Some(req) = self.request.take() else {
+        let Some(req) = self.request.clone() else {
             return Ok(None);
         };
         // These versions carry no scheme list: the certificate types name what the server can verify.

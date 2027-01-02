@@ -565,6 +565,8 @@ Behaviour of the command line (`tlskit-cli`), for scripts that read its argument
   `encrypted_extensions`, `hello_retry_request_extensions`, `certificate_entry_extensions`, `certificate_request_info`
   (`auth::CertificateRequestInfo`), `ticket_info` and `tickets_received` (`resume::TicketInfo`, which holds no ticket). The
   engines have the same accessors (`tls13::Handshake`, `tls12::Handshake`, `tls10::Client::server_hello_extensions`).
+* `certificate_request_info` reports a TLS 1.0 or 1.1 `CertificateRequest` too (certificate types and CA names; also
+  `tls10::Client::certificate_request_info`), and the command line shows it.
 * `tlskit::tls::Config::with_signed_certificate_timestamps` offers `signed_certificate_timestamp` (RFC 6962), off unless
   called; the crate hands the answer to the caller and parses none of it. The test-peer servers can send a list
   (`with_signed_certificate_timestamps` on `tls13_server::ServerCredential` and `tls12_server::Credential`).
