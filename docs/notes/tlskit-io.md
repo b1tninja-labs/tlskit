@@ -47,6 +47,10 @@ workspace (owner decision 2026-12-04; `docs/notes/workspace.md`).
   budget of the engine or the caller's timeout ends an unanswered handshake.
 - `DriveError`: `Io`, `Tls`, `Timeout`, `AlertReceived`, `Truncated`, `Closed`, `AuthenticationNeeded` (resolve the deferred
   verdict on `engine_mut()` and call again).
+- Events are taken from the engine one at a time, as they are handed out (2027-01-01). Taking all of them lost, in
+  `into_engine`, the application data that came with the peer's last handshake flight. One at a time needs no new API: the
+  engine is the queue. A driver still takes all of them where the connection is over (an engine error, an end of stream).
+  What a `read` call had no room for cannot go back into the engine; `recv` returns it before `into_engine`.
 - W2-G (audit, 2026-12-27): `DatagramEngine::send_application_data` takes `now_ms` (the DTLS 1.3 timers start from it).
   `key_update` stays off the trait: it is a call on `engine_mut()` with the driver's clock. DTLS 1.3 events with no
   `tls::Event` that carry no data are consumed by `poll_event`. 0-RTT data is `engine::DatagramEvent::EarlyData`; the

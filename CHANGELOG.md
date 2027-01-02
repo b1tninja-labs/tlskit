@@ -660,6 +660,13 @@ Behaviour of the command line (`tlskit-cli`), for scripts that read its argument
   1.3 client now answer a listed extension that does not belong in a Certificate entry (`key_share`, say) with
   `illegal_parameter` instead of `unsupported_extension` (RFC 9846 section 4.3).
 
+### Fixed
+
+* `TcpDriver::into_engine` and `UdpDriver::into_engine` lost application data that arrived with the peer's last
+  handshake flight: the driver had taken every event out of the engine and dropped those it had not delivered. A driver
+  now takes an event only when it is about to hand it out, so the rest is still in the engine's `poll_event`. No API
+  change. 0.1.1 and 0.2.0 have the defect.
+
 ### Performance
 
 No API change and the same octets on the wire (`docs/notes/perf.md`, "The record paths"; `tests/perf_diff.rs`).
