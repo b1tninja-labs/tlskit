@@ -64,7 +64,7 @@ engine. `ct` and `error` are used by everything. The front end `tls` sits over `
 
 `tests/<module>.rs` for each module (same name), with support code in `tests/common`, `tests/ec_support`,
 `tests/facade_support`, `tests/tls12_support`, `tests/tls12_resume_support` and `tests/cache_support` (the shared server caches behind a `Mutex`). Cross-cutting files:
-`tests/pki.rs` (the `pki` feature; the rest of its cases are `tlskit-pki`'s), `tests/traces.rs` (RFC 8448 byte for byte), `tests/apigaps.rs` (the consumer-gap rows), `tests/loopback.rs` (the crate's own client and server roles over
+`tests/pki.rs` (the `pki` feature; the rest of its cases are `tlskit-pki`'s), `tests/traces.rs` (RFC 8448 byte for byte), `tests/apigaps.rs` (the consumer-gap rows), `tests/server_limits.rs` (the handshake size limit a server's caller may lower), `tests/loopback.rs` (the crate's own client and server roles over
 in-memory queues; stubs until its rows land), `tests/robustness.rs` (mutation sweeps), `tests/fuzz_sweep.rs` (randomised fuzz-style sweeps), `tests/noleak.rs` (no secret in
 `Debug`, `Display` or an `Error`), `tests/rdp_needs.rs` (the M9 rows), `tests/roadmap_rows.rs`
 (`docs/notes/roadmap-rows.md`), `tests/docs_sync.rs` (this file's lists against the code), `tests/path_map_sync.rs`
@@ -163,6 +163,7 @@ kept in step with the directory:
 - `rsa.md`: big integers and RSA (`bignum`, `rsa`).
 - `second-reader.md`: the second computation of every derived constant table (`tests/second_reader.rs`).
 - `server-hardening.md`: the hostile-input review of the TLS server engines for internet SMTP, what was fixed and what it does not cover (`tests/server_hardening12.rs`, `tests/server_hardening13.rs`; `tests/server_hardening10.rs` makes the same checks of the legacy test peer).
+- `server-role.md`: the gap list and proposed plan for calling the TLS server role supported on the internet (D3 after D32), for the owner to decide, and what phase 1 of it built.
 - `secret-flow.md`: where a secret reaches a branch, an index or a variable-time operation (decision D6).
 - `constant-time.md`: the dudect-style timing harness (`tests/constant_time.rs`), its method, results, mutation checks and limits.
 - `sha3.md`: SHA-3 and SHAKE (FIPS 202, `sha3`): what was read, decisions, the oracle, constant-time statement.

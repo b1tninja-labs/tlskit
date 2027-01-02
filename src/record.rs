@@ -398,6 +398,24 @@ impl Default for HandshakeBuffer {
     }
 }
 
+/// What a server's receive buffer may keep allocated once the octets in it have been read.
+const RETAINED_INPUT: usize = 4096;
+
+/// Gives back the capacity a receive buffer no longer needs. Removing read octets keeps it, so one large flight would
+/// otherwise stay allocated for as long as the connection.
+pub(crate) fn release_spare(buf: &mut Vec<u8>) {
+    let keep = buf.len().max(RETAINED_INPUT);
+    if buf.capacity() / 2 >= keep {
+        if buf.is_empty() {
+            *buf = Vec::new();
+        } else {
+            buf.shrink_to(keep);
+        }
+    } else if buf.is_empty() && buf.capacity() > RETAINED_INPUT {
+        *buf = Vec::new();
+    }
+}
+
 impl HandshakeBuffer {
     /// An empty buffer with the [`DEFAULT_HANDSHAKE_LIMIT`].
     #[must_use]
@@ -419,6 +437,16 @@ impl HandshakeBuffer {
         }
     }
 
+    /// A buffer with a caller's lowered limit: never above [`DEFAULT_HANDSHAKE_LIMIT`].
+    pub(crate) fn lowered(limit: usize) -> Self {
+        Self::with_limit(limit.min(DEFAULT_HANDSHAKE_LIMIT))
+    }
+
+    /// The limit in force.
+    pub(crate) const fn limit(&self) -> usize {
+        self.limit
+    }
+
     /// Appends the fragment of a handshake record.
     ///
     /// # Errors
@@ -434,6 +462,7 @@ impl HandshakeBuffer {
         if self.at > 0 {
             self.buf.drain(..self.at);
             self.at = 0;
+            release_spare(&mut self.buf);
         }
         self.buf.extend_from_slice(fragment);
         match self.announced_len() {
