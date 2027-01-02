@@ -128,6 +128,13 @@ would otherwise look green). Mark only `ci-ok` as required in the branch protect
 
 A separate status for the Project Wycheproof suites in release mode (`wycheproof`, `wycheproof_extra`) and a check that every transcribed file names the same upstream commit. It runs whenever the selector runs any test, and is one of the jobs `ci-ok` waits on. The weekly `wycheproof-drift` workflow is separate and not part of selection.
 
+## The `interop` job
+
+Runs `tlskit-cli/tests/interop.rs` against the runner's `openssl` (`ROADMAP.md` D39), with `TLSKIT_INTEROP` set; the
+job prints `openssl version -a` first, so a run's log names the peer. It runs when the selector's `src` output is
+true (a source file of the core or of a member, or anything under a member directory, and every `mode=all` run),
+and `ci-ok` waits on it.
+
 ## The core's `pki` feature
 
 The `cargo test` step runs the core's selected tests twice, without and with `--features pki` (`tests/pki.rs` and the

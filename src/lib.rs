@@ -124,8 +124,8 @@
 //! *Evidence:* the RFC 8448 traces byte for byte, the published vectors of every primitive, tests against the
 //! specifications and against the crate's own client and server roles, and the
 //! [conformance matrices](https://github.com/b1tninja-labs/tlskit/blob/main/docs/compliance/README.md) (RFC 9846, RFC 5246 and its updates, RFC 6347, RFC 9147), each row naming the test that would
-//! fail on a regression. There is **no third-party peer** in the test suite; one-off hand runs against OpenSSL,
-//! Python `ssl`, Schannel and curl are recorded in [docs/notes/interop.md](https://github.com/b1tninja-labs/tlskit/blob/main/docs/notes/interop.md) and show agreement, not conformance. The
+//! fail on a regression. **No third-party peer** runs in a default `cargo test` (CI runs one gated test against
+//! `openssl`); one-off hand runs against OpenSSL, Python `ssl`, Schannel and curl are recorded in [docs/notes/interop.md](https://github.com/b1tninja-labs/tlskit/blob/main/docs/notes/interop.md) and show agreement, not conformance. The
 //! TLS servers are not fully hardened, the DTLS servers are test peers, and no third-party audit has been done.
 //!
 //! Also built, **off by default and never reached by accident**: a TLS 1.0 and TLS 1.1 client (`tls10`; RFC 8996 says

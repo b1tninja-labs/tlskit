@@ -3178,6 +3178,15 @@ impl<S: tls13_server::Signer> ServerTls13<S> {
         self
     }
 
+    /// Lowers the handshake data buffered from a client ([`tls13_server::ServerConfig::max_handshake_size`]). The
+    /// [`Server`] front end reads it for the first ClientHello as well. It changes none of the suites, groups or schemes
+    /// of the CNSA 2.0 preset; a value too small for its post-quantum messages fails every handshake.
+    #[must_use]
+    pub fn with_max_handshake_size(mut self, octets: usize) -> Self {
+        self.config.max_handshake_size = octets;
+        self
+    }
+
     /// The record-level engine for one connection, with its ephemeral secrets drawn from `rng`. On the CNSA 2.0 preset
     /// the engine stays a preset one: [`tls13_server::Server::with_resumption`] then seals tickets no other server
     /// opens (and refuses `psk_ke`), [`tls13_server::Server::with_early_data`] is an error and
@@ -3232,7 +3241,8 @@ enum HelloDecision {
     Refuse(Alert),
 }
 
-/// The largest handshake message the server buffers to read the first ClientHello.
+/// The largest handshake message the server buffers to read the first ClientHello, whatever the engines accept. A
+/// configuration with a lower `max_handshake_size` lowers it.
 const MAX_FIRST_HELLO: usize = 1 << 17;
 
 /// How far the records of the first ClientHello have been read, so that each octet is looked at once however the
@@ -3259,7 +3269,13 @@ struct FirstHello {
 /// A record of the hello that is empty or longer than 2^14 is refused here (RFC 9846 section 5.1; RFC 5246 section
 /// 6.2.1): empty records would otherwise be buffered for ever, adding nothing to the message whose size is limited.
 /// `buf` only grows from one call to the next, and `seen` says how much of it has been read.
-fn decide_engine(buf: &[u8], seen: &mut FirstHello, has13: bool, has12: bool) -> HelloDecision {
+fn decide_engine(
+    buf: &[u8],
+    seen: &mut FirstHello,
+    limit: usize,
+    has13: bool,
+    has12: bool,
+) -> HelloDecision {
     // The handshake message, across as many handshake records as it takes.
     let FirstHello { message, pos } = seen;
     loop {
@@ -3286,7 +3302,7 @@ fn decide_engine(buf: &[u8], seen: &mut FirstHello, has13: bool, has12: bool) ->
                 + (usize::from(message[1]) << 16
                     | usize::from(message[2]) << 8
                     | usize::from(message[3]));
-            if need > MAX_FIRST_HELLO {
+            if need > limit {
                 return HelloDecision::Refuse(Alert::IllegalParameter);
             }
             if message.len() >= need {
@@ -3388,6 +3404,12 @@ impl<S: tls13_server::Signer> Server<S> {
     /// source then ends the connection with `internal_error` ([`Server::handle_input`]).
     /// [`tls12_server::ServerConfig::tls13_capable`] is set when a TLS 1.3 configuration is present, which is what makes
     /// the TLS 1.2 side set the downgrade sentinel.
+    ///
+    /// A client that has proved nothing makes the server buffer what it sends of a handshake message. The limit is
+    /// [`tls13_server::ServerConfig::max_handshake_size`] ([`ServerTls13::with_max_handshake_size`]) and
+    /// [`tls12_server::ServerConfig::max_handshake_size`]; lower **both**. Until the version is decided the larger of
+    /// the two holds, and never more than 128 KiB; a longer first ClientHello is `illegal_parameter`. Cut into
+    /// one-octet records, the front end holds about six octets of records per octet of that message.
     ///
     /// For a server that requires the name set [`tls13_server::ServerConfig::require_server_name`] and
     /// [`tls12_server::ServerConfig::require_server_name`] (a TLS 1.3 ClientHello without it is `missing_extension`).
@@ -3540,11 +3562,20 @@ impl<S: tls13_server::Signer> Server<S> {
             return self.forward(data);
         }
         self.input.extend_from_slice(data);
-        let (has13, has12) = match &self.state {
-            ServerState::Undecided { tls13, tls12 } => (tls13.is_some(), tls12.is_some()),
-            _ => (false, false),
+        // Before the version is known the larger of the two limits holds; the chosen engine then applies its own.
+        let (has13, has12, limit) = match &self.state {
+            ServerState::Undecided { tls13, tls12 } => {
+                let limit13 = tls13.as_ref().map_or(0, |s| s.handshake_limit());
+                let limit12 = tls12.as_ref().map_or(0, |s| s.handshake_limit());
+                (
+                    tls13.is_some(),
+                    tls12.is_some(),
+                    limit13.max(limit12).min(MAX_FIRST_HELLO),
+                )
+            }
+            _ => (false, false, 0),
         };
-        match decide_engine(&self.input, &mut self.first_hello, has13, has12) {
+        match decide_engine(&self.input, &mut self.first_hello, limit, has13, has12) {
             HelloDecision::NeedMore => Ok(()),
             HelloDecision::Refuse(a) => Err(self.refuse(a)),
             decision @ (HelloDecision::Tls13 | HelloDecision::Tls12) => {
@@ -3933,5 +3964,102 @@ fn event_of_tls12(e: tls12::Event) -> Event {
         tls12::Event::CertificateStatus { entry, response } => {
             Event::CertificateStatus { entry, response }
         }
+    }
+}
+
+#[cfg(test)]
+mod retained_capacity_tests {
+    use alloc::boxed::Box;
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    use super::{Client, Config, ProtocolVersion, Server, ServerState, ServerTls13};
+    use super::{Random, RandomError};
+    use crate::auth::{Authenticator, ServerAuth, Verdict};
+    use crate::signer::EcdsaSigner;
+    use crate::{p256, tls12_server, tls13_server};
+
+    /// What a drained input buffer may keep.
+    const KEPT: usize = 4096;
+
+    struct Counter(u8);
+
+    impl Random for Counter {
+        fn fill(&mut self, out: &mut [u8]) -> Result<(), RandomError> {
+            for b in out {
+                self.0 = self.0.wrapping_add(1);
+                *b = self.0;
+            }
+            Ok(())
+        }
+    }
+
+    struct Refuse;
+
+    impl Authenticator for Refuse {
+        fn authenticate_server(&mut self, _: &ServerAuth<'_>) -> Verdict {
+            Verdict::Defer
+        }
+    }
+
+    fn key() -> EcdsaSigner {
+        EcdsaSigner::p256(p256::SecretKey::from_random_octets(&[0x42; 32]).unwrap())
+    }
+
+    /// A ClientHello of some 60,000 octets, in one-octet records, read in one call.
+    fn capacity_kept_after_a_large_hello(version: ProtocolVersion, suite: u16) {
+        let config = Config::builder()
+            .with_floor(version)
+            .with_ceiling(version)
+            .with_cipher_suites(vec![suite])
+            .with_alpn(vec![vec![b'a'; 250]; 240])
+            .build()
+            .unwrap();
+        let hello = Client::new(config, Box::new(Counter(9)), Refuse)
+            .unwrap()
+            .take_output();
+        let mut wire = Vec::new();
+        // The records of the hello, each cut to one octet of payload.
+        let mut rest = &hello[..];
+        while let [_, _, _, high, low, tail @ ..] = rest {
+            let (body, next) = tail.split_at(usize::from(*high) << 8 | usize::from(*low));
+            for &octet in body {
+                wire.extend_from_slice(&[22, 3, 3, 0, 1, octet]);
+            }
+            rest = next;
+        }
+        assert!(wire.len() > 300_000, "{}", wire.len());
+
+        let chain = vec![vec![0x30; 500]];
+        let tls13 = ServerTls13::new(
+            tls13_server::ServerConfig::default().with_certificate_chain(chain.clone()),
+            key(),
+        );
+        let tls12 = tls12_server::ServerConfig::new(vec![tls12_server::Credential::ecdhe(
+            chain,
+            Box::new(key()),
+        )]);
+        let mut server = Server::new(Some(tls13), Some(tls12), Box::new(Counter(1))).unwrap();
+        server.handle_input(&wire).unwrap();
+        assert!(!server.take_output().is_empty(), "the server answered");
+
+        assert_eq!(server.first_hello.message.capacity(), 0);
+        assert!(server.input.capacity() <= KEPT);
+        let engine = match &server.state {
+            ServerState::Tls13(s) => s.input_capacity(),
+            ServerState::Tls12(s) => s.input_capacity(),
+            ServerState::Undecided { .. } | ServerState::Failed => panic!("no engine"),
+        };
+        assert!(engine <= KEPT, "the engine keeps {engine}");
+    }
+
+    #[test]
+    fn a_tls13_server_gives_back_what_it_read_the_hello_into() {
+        capacity_kept_after_a_large_hello(ProtocolVersion::Tls13, 0x1301);
+    }
+
+    #[test]
+    fn a_tls12_server_gives_back_what_it_read_the_hello_into() {
+        capacity_kept_after_a_large_hello(ProtocolVersion::Tls12, 0xc02b);
     }
 }
