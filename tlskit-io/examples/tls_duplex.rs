@@ -165,8 +165,7 @@ pub(crate) fn start(
     })
 }
 
-/// Events that follow `HandshakeComplete` stay in the engine, for the reader. (`TcpDriver::into_engine` would lose
-/// those the driver had already taken.)
+/// Events that follow `HandshakeComplete` stay in the engine, for the reader.
 fn handshake(tls: &mut Server, stream: &TcpStream, deadline: Instant) -> Result<(), DriveError> {
     let mut buf = [0; 4096];
     loop {
