@@ -46,6 +46,13 @@ fn connect_with(deadlines: Deadlines, config: tls::ConfigBuilder) -> (Client, Du
     (client, server.join().unwrap())
 }
 
+fn tls12() -> tls::ConfigBuilder {
+    tls::Config::builder()
+        .with_floor(tls::ProtocolVersion::Tls12)
+        .with_ceiling(tls::ProtocolVersion::Tls12)
+        .with_cipher_suites(vec![0xc02b])
+}
+
 fn data(octets: &[u8]) -> Outgoing {
     Outgoing::Data(octets.to_vec())
 }
@@ -96,12 +103,7 @@ fn the_server_writes_while_its_reader_waits() {
 
 #[test]
 fn a_tls12_connection_is_written_while_its_reader_waits() {
-    writes_while_the_reader_waits(
-        tls::Config::builder()
-            .with_floor(tls::ProtocolVersion::Tls12)
-            .with_ceiling(tls::ProtocolVersion::Tls12)
-            .with_cipher_suites(vec![0xc02b]),
-    );
+    writes_while_the_reader_waits(tls12());
 }
 
 fn writes_while_the_reader_waits(config: tls::ConfigBuilder) {
@@ -216,4 +218,44 @@ fn a_blocked_write_does_not_hold_the_engine() {
     drop(client);
     let (reader, writer) = join(connection);
     assert!(reader.is_err() && writer.is_err(), "{reader:?} {writer:?}");
+}
+
+#[test]
+fn tls12_data_followed_by_close_notify_is_a_clean_end() {
+    let (mut client, connection) = connect_with(Deadlines::default(), tls12());
+    // Both records in one write, so that the server's engine is closed before the echo of the first is sent.
+    client.engine_mut().send_application_data(b"last").unwrap();
+    client.engine_mut().close().unwrap();
+    let records = client.engine_mut().take_output();
+    client.stream().write_all(&records).unwrap();
+    assert_eq!(client.recv(HANG).unwrap(), None);
+    let (reader, writer) = join(connection);
+    assert!(reader.is_ok() && writer.is_ok(), "{reader:?} {writer:?}");
+}
+
+#[test]
+fn data_sent_before_the_client_saw_the_servers_close_is_dropped_until_its_close_notify() {
+    let (mut client, connection) = connect(Deadlines::default());
+    connection.outgoing.send(Outgoing::Close).unwrap();
+    assert_eq!(client.recv(HANG).unwrap(), None);
+    assert!(finished(&connection.writer, HANG / 3), "the writer");
+    // TLS 1.3 closes one direction at a time: the client may still send.
+    client.send(b"still talking").unwrap();
+    assert!(
+        !finished(&connection.reader, Duration::from_millis(500)),
+        "the reader did not wait for the client's close_notify"
+    );
+    client.close().unwrap();
+    let (reader, writer) = join(connection);
+    assert!(reader.is_ok() && writer.is_ok(), "{reader:?} {writer:?}");
+}
+
+/// Windows leaves a connection indeterminate once a blocking call on it has timed out, and this reader goes on using
+/// its socket after a quiet turn. Read from the source: a second handle on the socket does not report the option.
+#[test]
+fn the_example_gives_its_socket_no_timeout() {
+    let source = include_str!("../examples/tls_duplex.rs");
+    assert!(!source.contains("set_read_timeout("));
+    assert!(!source.contains("set_write_timeout("));
+    assert!(source.contains("set_nonblocking(true)"));
 }
