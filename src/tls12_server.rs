@@ -455,6 +455,8 @@ struct Hello<'a> {
     sct: bool,
     /// The `extension_data` of `connection_id` (RFC 9146 section 3), checked only by a DTLS server that offers CIDs.
     connection_id: Option<&'a [u8]>,
+    /// The `extension_data` of `rrc` (RFC 9853 section 3), checked only by a DTLS server that offers it.
+    rrc: Option<&'a [u8]>,
     /// The `extension_data` of `use_srtp` (RFC 5764 section 4.1.1), read only by a DTLS server with a policy.
     use_srtp: Option<&'a [u8]>,
 }
@@ -540,6 +542,7 @@ fn parse_client_hello(body: &[u8], dtls: bool) -> Step<Hello<'_>> {
         record_size_limit: None,
         sct: false,
         connection_id: None,
+        rrc: None,
         use_srtp: None,
     };
     // Extensions are present exactly when octets follow the compression methods (RFC 5246 section 7.4.1.2).
@@ -681,6 +684,7 @@ fn parse_extension<'a>(h: &mut Hello<'a>, t: u16, mut data: Reader<'a>) -> Step<
         // `signed_certificate_timestamp` (IANA value 18, RFC 6962 section 3.3.1).
         18 => h.sct = true,
         extension_type::CONNECTION_ID => h.connection_id = Some(data.peek_rest()),
+        crate::dtls13_handshake::EXT_RRC => h.rrc = Some(data.peek_rest()),
         crate::srtp::EXTENSION => h.use_srtp = Some(data.peek_rest()),
         // Unknown extensions are ignored (RFC 5746 section 3.6).
         _ => {}
@@ -721,6 +725,9 @@ pub struct ServerHandshake {
     /// DTLS: `(own, peer)` once the client offered `connection_id` and the server answered it: the CID this server
     /// receives with and the CID it sends with (the client's).
     cids: Option<(Vec<u8>, Vec<u8>)>,
+    /// DTLS: willing to answer `rrc` (RFC 9853 section 3), and it was answered.
+    rrc_offer: bool,
+    rrc_agreed: bool,
     /// DTLS: the `use_srtp` policy, and what was answered.
     srtp_policy: Option<crate::srtp::Policy>,
     srtp: Option<crate::srtp::Negotiated>,
@@ -867,6 +874,8 @@ impl ServerHandshake {
             unrecognized_name: config.unrecognized_name,
             cid_offer: None,
             cids: None,
+            rrc_offer: false,
+            rrc_agreed: false,
             srtp_policy: None,
             srtp: None,
             transcript: Vec::new(),
@@ -1489,6 +1498,29 @@ impl ServerHandshake {
         Ok(())
     }
 
+    /// DTLS 1.2: answers `rrc` (RFC 9853 section 3) when the client offered it and `connection_id` is answered too.
+    /// Call before the `ClientHello` arrives.
+    pub(crate) const fn offer_rrc(&mut self) {
+        self.rrc_offer = true;
+    }
+
+    /// DTLS 1.2: answers no `rrc`, for an engine whose caller cannot send the subprotocol's datagrams.
+    pub(crate) const fn forgo_rrc(&mut self) {
+        self.rrc_offer = false;
+    }
+
+    /// DTLS 1.2: both sides exchanged `rrc`, and so `connection_id`.
+    pub(crate) const fn rrc_negotiated(&self) -> bool {
+        self.rrc_agreed
+    }
+
+    /// The fresh random cookie of a `path_challenge` (RFC 9853 section 4 paragraph 3).
+    pub(crate) fn rrc_cookie(&mut self) -> Result<[u8; 8]> {
+        let mut cookie = [0u8; 8];
+        crate::tls::fill(&mut *self.rng, &mut cookie)?;
+        Ok(cookie)
+    }
+
     /// DTLS 1.2: `(own, peer)` once `connection_id` was exchanged (RFC 9146 section 3): the CID this server receives
     /// with and the CID it sends with. Either may be empty (that direction keeps the RFC 6347 record). `None` when
     /// the client did not offer the extension or the server was not willing.
@@ -1965,6 +1997,13 @@ impl ServerHandshake {
             }
             _ => None,
         };
+        // RFC 9853 section 3: the server MUST NOT answer `rrc` to a client that omitted `connection_id`.
+        if let (true, true, Some(data)) = (self.rrc_offer, cid_answer.is_some(), h.rrc) {
+            if !data.is_empty() {
+                return fail(Alert::DecodeError, "rrc data is not empty");
+            }
+            self.rrc_agreed = true;
+        }
 
         let mut srtp_answer = None;
         if let (Some(policy), Some(data)) = (&self.srtp_policy, h.use_srtp) {
@@ -2067,6 +2106,10 @@ impl ServerHandshake {
                         Ok(())
                     })
                 })?;
+            }
+            if self.rrc_agreed {
+                w.u16(crate::dtls13_handshake::EXT_RRC);
+                w.u16(0);
             }
             if let Some(cid) = &cid_answer {
                 w.u16(extension_type::CONNECTION_ID);

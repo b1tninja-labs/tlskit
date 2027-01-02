@@ -120,6 +120,10 @@ fn from12(e: dtls::Event) -> Event {
         dtls::Event::ApplicationData(d) => Event::ApplicationData(d),
         dtls::Event::Alert(a) => Event::Alert(a),
         dtls::Event::Closed => Event::Closed,
+        // The dual-stack engines neither offer nor answer `rrc` for DTLS 1.2.
+        dtls::Event::PathValidation(o) => {
+            Event::Dtls13(crate::dtls13_handshake::Event::PathValidation(o))
+        }
     }
 }
 
@@ -715,7 +719,8 @@ fn offers_dtls13(body: &[u8]) -> Option<bool> {
 }
 
 impl<S: Signer> Server<S> {
-    /// A server that serves DTLS 1.3 with `s13`, DTLS 1.2 with `s12`, or both.
+    /// A server that serves DTLS 1.3 with `s13`, DTLS 1.2 with `s12`, or both. The dual-stack engines offer no
+    /// return routability check for DTLS 1.2: [`crate::dtls_server::Config::rrc`] of `s12` is not answered.
     ///
     /// # Errors
     ///
@@ -723,6 +728,10 @@ impl<S: Signer> Server<S> {
     pub fn new(s13: Option<Server13<S>>, s12: Option<Server12>) -> Result<Self> {
         if s13.is_none() && s12.is_none() {
             return Err(Error::Invalid("a dual-stack server needs an engine"));
+        }
+        let mut s12 = s12;
+        if let Some(s) = s12.as_mut() {
+            s.forgo_rrc();
         }
         Ok(Self {
             which: SWhich::Undecided(Box::new(Undecided {

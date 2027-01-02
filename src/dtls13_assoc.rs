@@ -61,7 +61,7 @@
 //! With a Connection ID a record can arrive from a new source address. The address the association sends to changes
 //! only when the datagram authenticated, is newer by epoch and sequence number than any before it, and the new address
 //! has been shown to receive. [`PeerAddress`] keeps the one address of one association and applies that rule to either
-//! DTLS 1.3 engine, so the caller never chooses a destination itself:
+//! DTLS 1.3 engine (or DTLS 1.2 one), so the caller never chooses a destination itself:
 //!
 //! * [`PeerAddress::handle_datagram`] takes each datagram with its source address;
 //! * [`PeerAddress::poll_transmit`] yields each datagram with its destination: the current address for everything the
@@ -842,6 +842,14 @@ impl<A: Authenticator> PathPeer for crate::dtls13_client::Client<A> {
 }
 
 impl<S: crate::dtls13_server::Signer> PathPeer for crate::dtls13_server::Server<S> {
+    path_peer!();
+}
+
+impl<A: Authenticator> PathPeer for crate::dtls::Client<A> {
+    path_peer!();
+}
+
+impl PathPeer for crate::dtls_server::Server {
     path_peer!();
 }
 

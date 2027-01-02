@@ -23,3 +23,20 @@ epoch 1 keys were installed, which is after the `ChangeCipherSpec` that shares a
 that `Finished` was framed as a record without a CID and dropped, and the handshake stalled. Both engines now hand the CIDs to the
 record layers as soon as the hello that negotiates them was processed. Every test of `tests/dtls12_cid.rs` that runs a handshake
 covers it.
+
+## The return routability check (2027-01-01)
+
+Each mutant applied, `cargo test -p tlskit --no-fail-fast --lib --test dtls12_cid --test dtls13` run, the source restored.
+
+| # | Mutant | Killed by |
+|---|---|---|
+| R1 | the address rule never starts a check | `dtls12_cid::rrc_for_dtls12_proves_a_new_address_without_the_application` and two more (with the DTLS 1.3 address tests) |
+| R2 | type 23 in the additional data of a type 27 record | `record_dtls::tests::return_routability_is_type_27_in_the_header_the_inner_plaintext_and_the_additional_data` (the engines share the layout, so no engine test sees it) |
+| R3 | the server answers `rrc` without `connection_id` | `dtls12_cid::rrc_for_dtls12_is_negotiated_only_beside_connection_id_and_only_when_both_ask` |
+| R4 | the cookie not compared | `dtls13::return_routability_check_of_rfc_9853` (the subprotocol is shared) |
+| R5 | a `path_response` from any address binds the one asked | `dtls12_cid::rrc_for_dtls12_does_not_move_for_an_answer_from_elsewhere_a_silent_address_or_an_occupied_one` |
+| R6 | the table takes over an occupied address | the same |
+| R7 | the framed receive loop takes a type 27 header without negotiation | survives, equivalent: such a record is still a protected record without the CID where one is expected, or plaintext |
+| R8 | the client accepts an unsolicited `rrc` | `dtls12_cid::rrc_for_dtls12_is_negotiated_only_beside_connection_id_and_only_when_both_ask` |
+| R9 | the client's check never times out | `dtls12_cid::rrc_for_dtls12_checks_run_between_the_engines_in_every_cid_direction` and the table's silent address |
+| R10 | the dual-stack server answers `rrc` | `dtls12_cid::rrc_for_dtls12_is_not_answered_by_the_dual_stack_server` |

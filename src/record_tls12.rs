@@ -358,6 +358,9 @@ pub(crate) fn header13(seq: u64, ct: ContentType, version: u16, len: u16) -> [u8
 /// The content type of a record that carries a Connection ID, `tls12_cid` (RFC 9146 section 4, IANA registry value 25).
 pub(crate) const TLS12_CID: u8 = 25;
 
+/// The content type of a return routability check message (RFC 9853 section 4).
+pub(crate) const RETURN_ROUTABILITY_CHECK: u8 = 27;
+
 /// The header part of the MAC input and of the AEAD additional data: the length field of it is the length of the
 /// plaintext the cipher is given.
 #[derive(Clone, Copy)]
@@ -368,6 +371,9 @@ pub(crate) enum Aad<'a> {
         ct: ContentType,
         version: u16,
     },
+    /// As [`Aad::Std`] for the content type `return_routability_check` (27, RFC 9853 section 4), which only a DTLS 1.2
+    /// record has and [`ContentType`] therefore does not name.
+    Rrc { seq: u64, version: u16 },
     /// RFC 9146 section 5: `seq_num_placeholder + tls12_cid + cid_length + tls12_cid + version + epoch +
     /// sequence_number + cid + length_of_DTLSInnerPlaintext`, where `epoch + sequence_number` is the 64-bit `seq`.
     Cid {
@@ -382,6 +388,11 @@ impl Aad<'_> {
     pub(crate) fn header(&self, len: u16) -> Vec<u8> {
         match *self {
             Self::Std { seq, ct, version } => header13(seq, ct, version, len).to_vec(),
+            Self::Rrc { seq, version } => {
+                let mut h = header13(seq, ContentType::ApplicationData, version, len).to_vec();
+                h[8] = RETURN_ROUTABILITY_CHECK;
+                h
+            }
             Self::Cid { seq, version, cid } => {
                 let mut h = Vec::with_capacity(8 + 1 + 1 + 1 + 2 + 8 + cid.len() + 2);
                 h.extend_from_slice(&[0xff; 8]);
@@ -522,7 +533,7 @@ impl Tls12Cipher {
         let len = u16::try_from(plaintext.len()).map_err(|_| Error::TooLong("record plaintext"))?;
         let header = aad.header(len);
         let seq = match *aad {
-            Aad::Std { seq, .. } | Aad::Cid { seq, .. } => seq,
+            Aad::Std { seq, .. } | Aad::Rrc { seq, .. } | Aad::Cid { seq, .. } => seq,
         };
         if let Some((aead, explicit_len)) = self.aead() {
             let explicit = &seq.to_be_bytes()[..explicit_len.min(8)];
@@ -572,7 +583,7 @@ impl Tls12Cipher {
     /// [`Tls12Cipher::open`] with the header part given as `aad` (see [`Tls12Cipher::seal_aad`]).
     pub(crate) fn open_aad(&self, aad: &Aad<'_>, fragment: &[u8]) -> Result<Vec<u8>> {
         let seq = match *aad {
-            Aad::Std { seq, .. } | Aad::Cid { seq, .. } => seq,
+            Aad::Std { seq, .. } | Aad::Rrc { seq, .. } | Aad::Cid { seq, .. } => seq,
         };
         let plain = if let Some((aead, explicit_len)) = self.aead() {
             let Some(body_len) = fragment.len().checked_sub(explicit_len + aead.tag_len()) else {

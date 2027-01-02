@@ -323,7 +323,7 @@ fn the_checker_reports_each_kind_of_fault() {
         "1-p1-s1\tMUST\tboth\tr\tok\tcompliance_sync::the_checker_reports_each_kind_of_fault\t\n";
     assert_eq!(probe(good), "");
     // An open row may name a stub, and only a stub.
-    let stub = "1-p1-s1\tMUST\tboth\tr\topen\tdtls12_cid::rrc_for_dtls12_proves_a_new_address_without_the_application\t\n";
+    let stub = "1-p1-s1\tMUST\tboth\tr\topen\tdtls12_cid::the_cid_mac_of_section_5_2_for_encrypt_then_mac_cbc\t\n";
     assert_eq!(probe(stub), "");
     assert_eq!(probe("1-p1-s1\tMUST\tboth\tr\topen\t-\t\n"), "");
     for (rows, what) in [
@@ -337,11 +337,11 @@ fn the_checker_reports_each_kind_of_fault() {
             "no test file",
         ),
         (
-            "1-p1-s1\tMUST\tboth\tr\tok\tdtls12_cid::rrc_for_dtls12_proves_a_new_address_without_the_application\t\n",
+            "1-p1-s1\tMUST\tboth\tr\tok\tdtls12_cid::the_cid_mac_of_section_5_2_for_encrypt_then_mac_cbc\t\n",
             "#[ignore]d",
         ),
         (
-            "1-p1-s1\tMUST\tboth\tr\tpartial\tdtls12_cid::rrc_for_dtls12_proves_a_new_address_without_the_application\t\n",
+            "1-p1-s1\tMUST\tboth\tr\tpartial\tdtls12_cid::the_cid_mac_of_section_5_2_for_encrypt_then_mac_cbc\t\n",
             "#[ignore]d",
         ),
         (
