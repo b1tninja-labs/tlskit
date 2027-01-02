@@ -490,8 +490,8 @@ pub fn scheme_name(s: u16) -> String {
     }
 }
 
-/// Text that came from a peer or a file, made safe for a terminal ([`tlskit_trust::files::safe_text`]).
-pub use tlskit_trust::files::safe_text;
+/// Text that came from a peer or a file, made safe for a terminal ([`tlskit_pki::trust::files::safe_text`]).
+pub use tlskit_pki::trust::files::safe_text;
 
 /// A protocol version as the reports name it.
 #[must_use]

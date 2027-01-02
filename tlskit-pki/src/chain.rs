@@ -8,7 +8,10 @@
 //! 1. A path is built from the first certificate sent, through any of the others, to an anchor (RFC 4158), and
 //!    validated as RFC 5280 section 6.1 says at **the time the caller gave**: signatures, validity periods, issuer
 //!    names, basic constraints and path length, key usage, name constraints, critical extensions. The constraints of an
-//!    anchor certificate (name constraints, path length) are enforced (RFC 5937).
+//!    anchor certificate (name constraints, path length) are enforced (RFC 5937). The signatures that count are those of
+//!    [`crate::verifier::TlskitVerifier`], in its strict form unless the caller gives another with
+//!    [`ChainAuthenticator::with_verifier`]: **by default no SHA-1, and no ECDSA hash weaker than the signing key's
+//!    curve** (SHA-256 under a P-384 certificate authority is `unsupported_certificate`).
 //! 2. The leaf is fit for server authentication: its `extKeyUsage`, when present, lists `id-kp-serverAuth`
 //!    (`anyExtendedKeyUsage` alone is not enough, RFC 5280 section 4.2.1.12), and its `keyUsage`, when present, has
 //!    `digitalSignature` (RFC 9846 section 4.5.1.2).
@@ -79,11 +82,10 @@ use std::net::IpAddr;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use certpath::hostname::{self, Reference};
-use certpath::ocsp::{self, DigestProvider, Expected, Issuer};
+use certpath::ocsp::{self, Expected, Issuer};
 use certpath::path_build::{self, Limits, NoPath};
 use certpath::{
-    AnchorConstraints, AssumeNotRevoked, CertView, Inputs, OcspStatus, Purpose, SignatureRequest,
-    SignatureVerifier, TrustAnchor,
+    AnchorConstraints, AssumeNotRevoked, CertView, Inputs, OcspStatus, Purpose, TrustAnchor,
 };
 use tlskit::Alert;
 use tlskit::auth::{
@@ -91,9 +93,11 @@ use tlskit::auth::{
     SignatureScheme, Verdict,
 };
 use tlskit::sigverify;
-use tlskit::spki::{self, PublicKey};
+use tlskit::spki;
 use x509kit::extvals::KeyUsageBit;
-use x509kit::{HashAlgorithm, MaskGen, MlDsaLevel, PssParams, SignatureScheme as Algorithm, oids};
+use x509kit::oids;
+
+use crate::verifier::{TlskitDigests, TlskitVerifier};
 
 /// The most certificates after the leaf that are offered to the path builder.
 const MAX_POOL: usize = 32;
@@ -336,6 +340,7 @@ pub struct ChainAuthenticator {
     name: Option<String>,
     accept_unnamed: bool,
     wildcards: bool,
+    verifier: TlskitVerifier,
     /// The stapled responses of the handshake in progress, each with the certificate it came with.
     staples: Vec<(Vec<u8>, Vec<u8>)>,
     too_many_staples: bool,
@@ -352,6 +357,7 @@ impl ChainAuthenticator {
             name: None,
             accept_unnamed: false,
             wildcards: true,
+            verifier: TlskitVerifier::new(),
             staples: Vec::new(),
             too_many_staples: false,
             rejections: Rejections::default(),
@@ -377,6 +383,15 @@ impl ChainAuthenticator {
     #[must_use]
     pub const fn without_wildcards(mut self) -> Self {
         self.wildcards = false;
+        self
+    }
+
+    /// The policy for the signatures on certificates and on stapled OCSP responses, instead of the strict default: a
+    /// private authority that signs with SHA-256 under a P-384 key needs
+    /// [`TlskitVerifier::allow_weak_ecdsa_hash`]. The handshake signature is not governed by it.
+    #[must_use]
+    pub const fn with_verifier(mut self, verifier: TlskitVerifier) -> Self {
+        self.verifier = verifier;
         self
     }
 
@@ -454,7 +469,7 @@ impl ChainAuthenticator {
                 &c.path(),
                 &anchors[c.anchor],
                 &inputs,
-                &Verifier,
+                &self.verifier,
                 &AssumeNotRevoked,
             );
             (result.map(|_| ()), ())
@@ -501,8 +516,9 @@ impl ChainAuthenticator {
                 status,
             };
             let expected = Expected::new(certificate, issuer, self.time);
-            let verified = ocsp::check_response(response, &expected, &Verifier, &Digests)
-                .map_err(|e| refused(Some(e), None))?;
+            let verified =
+                ocsp::check_response(response, &expected, &self.verifier, &TlskitDigests)
+                    .map_err(|e| refused(Some(e), None))?;
             if verified.record.status != OcspStatus::Good {
                 return Err(refused(None, Some(verified.record.status)));
             }
@@ -641,123 +657,5 @@ impl Authenticator for ChainAuthenticator {
             )
         });
         self.verdict(result)
-    }
-}
-
-/// `certpath`'s signature verification, over [`tlskit::sigverify`]: RSASSA-PKCS1-v1_5 and ECDSA with SHA-256, SHA-384
-/// and SHA-512, RSASSA-PSS (with MGF1 of the same hash and a salt of the digest length), Ed25519, Ed448 and ML-DSA.
-/// SHA-1 and MD5 are never accepted.
-struct Verifier;
-
-fn pss_scheme(p: &PssParams<'_>, key_is_pss: bool) -> Option<SignatureScheme> {
-    let (digest_len, rsae, pss) = match p.hash {
-        HashAlgorithm::Sha256 => (
-            32,
-            SignatureScheme::RSA_PSS_RSAE_SHA256,
-            sigverify::RSA_PSS_PSS_SHA256,
-        ),
-        HashAlgorithm::Sha384 => (
-            48,
-            SignatureScheme::RSA_PSS_RSAE_SHA384,
-            sigverify::RSA_PSS_PSS_SHA384,
-        ),
-        HashAlgorithm::Sha512 => (
-            64,
-            SignatureScheme::RSA_PSS_RSAE_SHA512,
-            sigverify::RSA_PSS_PSS_SHA512,
-        ),
-        _ => return None,
-    };
-    if p.check().is_err() || p.mask_gen != MaskGen::Mgf1(p.hash) || p.salt_length != digest_len {
-        return None;
-    }
-    Some(if key_is_pss { pss } else { rsae })
-}
-
-impl SignatureVerifier for Verifier {
-    fn verify(&self, request: &SignatureRequest<'_>) -> certpath::Verdict {
-        use certpath::Verdict as V;
-        let Ok(public) = spki::public_key(&request.key.spki) else {
-            return V::Unsupported;
-        };
-        let Ok(algorithm) = request.signature_algorithm.signature_algorithm() else {
-            return V::Unsupported;
-        };
-        let scheme = match algorithm.scheme {
-            Algorithm::RsaPkcs1 { hash } => match hash {
-                HashAlgorithm::Sha256 => Some(SignatureScheme::RSA_PKCS1_SHA256),
-                HashAlgorithm::Sha384 => Some(SignatureScheme::RSA_PKCS1_SHA384),
-                HashAlgorithm::Sha512 => Some(SignatureScheme::RSA_PKCS1_SHA512),
-                _ => None,
-            },
-            Algorithm::RsaPss(p) => pss_scheme(&p, matches!(public, PublicKey::RsaPss { .. })),
-            Algorithm::Ecdsa { hash } => match hash {
-                HashAlgorithm::Sha256 => Some(SignatureScheme::ECDSA_SECP256R1_SHA256),
-                HashAlgorithm::Sha384 => Some(SignatureScheme::ECDSA_SECP384R1_SHA384),
-                HashAlgorithm::Sha512 => Some(SignatureScheme::ECDSA_SECP521R1_SHA512),
-                _ => None,
-            },
-            Algorithm::Ed25519 => Some(sigverify::ED25519),
-            Algorithm::Ed448 => Some(sigverify::ED448),
-            Algorithm::MlDsa(level) => match level {
-                MlDsaLevel::L44 => Some(sigverify::MLDSA44),
-                MlDsaLevel::L65 => Some(sigverify::MLDSA65),
-                MlDsaLevel::L87 => Some(sigverify::MLDSA87),
-            },
-            _ => None,
-        };
-        let Some(scheme) = scheme else {
-            return V::Unsupported;
-        };
-        if !public.admits_scheme(scheme) {
-            return V::Rejected;
-        }
-        // A certificate signature is not bound to a TLS version. The TLS 1.2 rules let an ECDSA key sign with any of
-        // the hashes; `allow_legacy` is what permits a hash weaker than the curve there (SHA-256 under a P-384 CA). It
-        // also admits SHA-1, which no arm above produces. ML-DSA exists only under the TLS 1.3 rules.
-        let version = if matches!(algorithm.scheme, Algorithm::MlDsa(_)) {
-            ProtocolVersion::Tls13
-        } else {
-            ProtocolVersion::Tls12
-        };
-        let policy = sigverify::Policy::default().with_allow_legacy(true);
-        match sigverify::verify_with_policy(
-            scheme,
-            &public.material(),
-            request.signed,
-            request.signature,
-            version,
-            policy,
-        ) {
-            Ok(_) => V::Accepted,
-            Err(tlskit::Error::Alert(Alert::DecryptError | Alert::BadCertificate)) => V::Rejected,
-            Err(_) => V::Unsupported,
-        }
-    }
-}
-
-/// SHA-1 and SHA-2 for the `CertID` and `KeyHash` of an OCSP response (RFC 6960 section 4.1.1). SHA-1 here names a
-/// certificate and a key; it signs nothing.
-struct Digests;
-
-impl DigestProvider for Digests {
-    fn digest(
-        &self,
-        algorithm: &HashAlgorithm<'_>,
-        data: &[u8],
-        out: &mut [u8; 64],
-    ) -> Option<usize> {
-        let mut put = |d: &[u8]| {
-            out[..d.len()].copy_from_slice(d);
-            Some(d.len())
-        };
-        match algorithm {
-            HashAlgorithm::Sha1 => put(&tlskit::sha1::sha1(data)),
-            HashAlgorithm::Sha224 => put(&tlskit::sha2::sha224(data)),
-            HashAlgorithm::Sha256 => put(&tlskit::sha2::sha256(data)),
-            HashAlgorithm::Sha384 => put(&tlskit::sha2::sha384(data)),
-            HashAlgorithm::Sha512 => put(&tlskit::sha2::sha512(data)),
-            _ => None,
-        }
     }
 }

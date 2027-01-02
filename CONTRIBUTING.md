@@ -7,7 +7,7 @@
 - No third-party dependency in any workspace member: not a dependency, not a dev-dependency, not a build-dependency.
   The core `tlskit` takes no dependency at all; the other members take `path` dependencies on workspace members only.
   `tests/smoke.rs` fails otherwise. Tests use the workspace's own primitives.
-- No `unsafe`, except in `tlskit-io/src/os.rs`, `tlskit-trust/src/windows.rs`, `tlskit-trust/src/macos.rs` and
+- No `unsafe`, except in `tlskit-io/src/os.rs`, `tlskit-pki/src/trust/windows.rs`, `tlskit-pki/src/trust/macos.rs` and
   `tlskit-schannel/src/windows.rs`; no `std` in the core's `src` (it is `no_std` plus `alloc`; the other
   members use `std`). Do not relax the lint tables.
 - Protocol facts (RFC numbers, sections, code points, wire layouts, test vectors) come only from the `primarysource`

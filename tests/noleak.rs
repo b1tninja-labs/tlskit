@@ -385,13 +385,7 @@ fn rust_files(dir: &Path, under: &str, out: &mut Vec<String>) {
 }
 
 /// The member crates, whose types of any visibility are in [`HIDDEN`].
-const MEMBERS: [&str; 5] = [
-    "tlskit-io",
-    "tlskit-pki",
-    "tlskit-trust",
-    "tlskit-schannel",
-    "tlskit-cli",
-];
+const MEMBERS: [&str; 4] = ["tlskit-io", "tlskit-pki", "tlskit-schannel", "tlskit-cli"];
 
 /// What [`scan_src`] does not look at: the core's types that are not plain `pub`, and every type of the members
 /// (named `<member>/src/<file>`).
@@ -3830,14 +3824,14 @@ const HIDDEN: &[(&str, &str, Wipe)] = &[
         ViaGeneric("weier.rs", "SecretKey"),
     ),
     ("tlskit-pki/src/summary.rs", "Summary", No(PUBLIC)),
-    ("tlskit-trust/src/files.rs", "Loader", No(PUBLIC)),
-    ("tlskit-trust/src/files.rs", "Anchor", No(PUBLIC)),
-    ("tlskit-trust/src/files.rs", "Os", No(STATE)),
-    ("tlskit-trust/src/lib.rs", "Store", No(STATE)),
-    ("tlskit-trust/src/select.rs", "Condition", No(PUBLIC)),
-    ("tlskit-trust/src/select.rs", "Candidate", No(PUBLIC)),
-    ("tlskit-trust/src/windows.rs", "Store", No(STATE)),
-    ("tlskit-trust/src/windows.rs", "Location", No(STATE)),
+    ("tlskit-pki/src/trust/files.rs", "Loader", No(PUBLIC)),
+    ("tlskit-pki/src/trust/files.rs", "Anchor", No(PUBLIC)),
+    ("tlskit-pki/src/trust/files.rs", "Os", No(STATE)),
+    ("tlskit-pki/src/trust.rs", "Store", No(STATE)),
+    ("tlskit-pki/src/trust/select.rs", "Condition", No(PUBLIC)),
+    ("tlskit-pki/src/trust/select.rs", "Candidate", No(PUBLIC)),
+    ("tlskit-pki/src/trust/windows.rs", "Store", No(STATE)),
+    ("tlskit-pki/src/trust/windows.rs", "Location", No(STATE)),
     ("tlskit-schannel/src/client.rs", "Client", Own),
     (
         "tlskit-schannel/src/windows.rs",

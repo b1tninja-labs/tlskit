@@ -19,6 +19,7 @@ use tlskit::rsa::RsaVerifyPolicy;
 use tlskit_pki::chain::{ChainAuthenticator, Rejection, TrustAnchors};
 use tlskit_pki::pin::SpkiPin;
 use tlskit_pki::spki;
+use tlskit_pki::verifier::TlskitVerifier;
 
 use crate::certs::{LeafCheck, verify_leaf_with};
 use crate::common::now_unix_ms;
@@ -75,6 +76,8 @@ pub enum Trust {
         anchors: TrustAnchors,
         /// The pins of `--pin`; empty when it was not given.
         pins: Vec<Pin>,
+        /// `--allow-weak-ecdsa-hash`.
+        weak_ecdsa_hash: bool,
     },
 }
 
@@ -88,7 +91,11 @@ impl Trust {
             Self::Refuse => return None,
             Self::Insecure => "insecure".to_owned(),
             Self::Pins(pins) => format!("pinned {}", pin_set(pins)),
-            Self::Chain { anchors, pins } => {
+            Self::Chain {
+                anchors,
+                pins,
+                weak_ecdsa_hash,
+            } => {
                 let mut each: Vec<String> = anchors
                     .certificates()
                     .map(|c| hex(&spki::fingerprint_sha256(c)))
@@ -96,10 +103,16 @@ impl Trust {
                 each.sort_unstable();
                 each.dedup();
                 let digest = spki::fingerprint_sha256(each.join(",").as_bytes());
-                if pins.is_empty() {
-                    format!("chain {}", hex(&digest))
+                // A session accepted under the weaker rule is not resumed by a run without it.
+                let rule = if *weak_ecdsa_hash {
+                    " weak-ecdsa-hash"
                 } else {
-                    format!("chain {} pinned {}", hex(&digest), pin_set(pins))
+                    ""
+                };
+                if pins.is_empty() {
+                    format!("chain {}{rule}", hex(&digest))
+                } else {
+                    format!("chain {} pinned {}{rule}", hex(&digest), pin_set(pins))
                 }
             }
         };
@@ -247,6 +260,7 @@ fn validate(
     anchors: &TrustAnchors,
     record: &AuthRecord,
     name: Option<&str>,
+    weak_ecdsa_hash: bool,
 ) -> Result<bool, Refused> {
     // A response that was not kept cannot be judged, and an unjudged response is not satisfactory.
     if record.ocsp.len() > record.staples.len() {
@@ -265,6 +279,7 @@ fn validate(
         .collect();
     let now = i64::try_from(now_unix_ms() / 1000).unwrap_or(i64::MAX);
     ChainAuthenticator::new(anchors.clone(), now)
+        .with_verifier(TlskitVerifier::new().with_allow_weak_ecdsa_hash(weak_ecdsa_hash))
         .check_server(&chain, name, &stapled)
         .map(|v| v.leaf_status_stapled)
         .map_err(|r| Refused {
@@ -308,8 +323,12 @@ impl Authenticator for CliAuth {
                 }
             }
             Trust::Insecure => {}
-            Trust::Chain { anchors, pins } => {
-                let judged = validate(anchors, &rec, auth.server_name).and_then(|stapled| {
+            Trust::Chain {
+                anchors,
+                pins,
+                weak_ecdsa_hash,
+            } => {
+                let judged = validate(anchors, &rec, auth.server_name, *weak_ecdsa_hash).and_then(|stapled| {
                     if pins.is_empty() || Self::pinned(pins, leaf) {
                         Ok(stapled)
                     } else {

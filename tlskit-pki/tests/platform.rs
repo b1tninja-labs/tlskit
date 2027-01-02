@@ -2,14 +2,16 @@
 //! `select`; the Windows store itself only on Windows, read only, with `certutil` as the second reader. Nothing here
 //! adds, removes or changes a certificate or a setting.
 
+#![cfg(feature = "system-trust")]
+
 use std::collections::BTreeSet;
 #[cfg(windows)]
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use tlskit_trust::files::{Os, Reason};
-use tlskit_trust::select::{self, Candidate, Condition, Usage};
-use tlskit_trust::{Error, Purpose, Store, load, load_files};
+use tlskit_pki::trust::files::{Os, Reason};
+use tlskit_pki::trust::select::{self, Candidate, Condition, Usage};
+use tlskit_pki::trust::{Error, Purpose, Store, load, load_files};
 
 const PEM: &str = include_str!("data/p256.crt.pem");
 
@@ -55,17 +57,23 @@ fn kept(c: Candidate) -> bool {
 
 #[test]
 fn system_anchors_are_loaded_only_when_asked_for() {
-    // No crate that verifies or connects reaches this one on its own: the core, the drivers and the adapter do not
-    // depend on it, and the command line, which reads certificate files through it, never calls a store loader.
+    // The module is behind a feature that is off by default, which the core and the drivers never turn on, and the
+    // command line, which reads certificate files through it, never calls a store loader.
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-    for manifest in [
-        "Cargo.toml",
-        "tlskit-io/Cargo.toml",
-        "tlskit-pki/Cargo.toml",
-    ] {
-        let text = std::fs::read_to_string(root.join(manifest)).unwrap();
-        assert!(!text.contains("tlskit-trust = "), "{manifest}");
+    let read = |p: &str| {
+        std::fs::read_to_string(root.join(p))
+            .unwrap()
+            .replace('\r', "")
+    };
+    let pki = read("tlskit-pki/Cargo.toml");
+    assert!(
+        pki.contains("\n[features]\ndefault = []\nsystem-trust = []\n"),
+        "`system-trust` is off by default"
+    );
+    for manifest in ["Cargo.toml", "tlskit-io/Cargo.toml"] {
+        assert!(!read(manifest).contains("system-trust"), "{manifest}");
     }
+    assert!(read("tlskit-pki/src/lib.rs").contains("#[cfg(feature = \"system-trust\")]\n"));
     for e in std::fs::read_dir(root.join("tlskit-cli/src")).unwrap() {
         let path = e.unwrap().path();
         let text = std::fs::read_to_string(&path).unwrap();
@@ -73,7 +81,7 @@ fn system_anchors_are_loaded_only_when_asked_for() {
             .lines()
             .filter(|l| !l.trim_start().starts_with("//"))
             .collect();
-        for call in ["tlskit_trust::load", "tlskit_trust::Store"] {
+        for call in ["trust::load", "trust::Store"] {
             assert!(!code.contains(call), "{}: {call}", path.display());
         }
     }
@@ -188,7 +196,7 @@ fn distrusted_certificates_are_never_anchors() {
 }
 
 fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("tlskit-trust-{name}-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("tlskit-pki-trust-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir

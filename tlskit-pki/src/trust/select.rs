@@ -1,14 +1,14 @@
 //! Which of a platform's certificates become trust anchors. No I/O and no foreign call: the platform modules say what
 //! they read, and this module decides, so that every rule can be tested on any machine.
 //!
-//! Every doubt excludes. A [`tlskit_pki::chain::TrustAnchors`] cannot say "trusted only for certificates issued before
+//! Every doubt excludes. A [`TrustAnchors`] cannot say "trusted only for certificates issued before
 //! a date" or "only for these names", so a root the platform restricts in such a way is left out.
 
 use std::collections::BTreeSet;
 
-use tlskit_pki::chain::TrustAnchors;
+use crate::chain::TrustAnchors;
 
-use crate::{Error, Purpose};
+use crate::trust::{Error, Purpose};
 
 /// `id-kp-serverAuth` (RFC 5280 section 4.2.1.12).
 pub const SERVER_AUTH: &str = "1.3.6.1.5.5.7.3.1";

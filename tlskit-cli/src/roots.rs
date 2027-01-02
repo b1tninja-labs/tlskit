@@ -1,5 +1,5 @@
 //! The command line's side of the trust anchors: what `--roots PATH` and `--system-roots` name, and the command
-//! `tlskit roots` that lists them. The loading itself is [`tlskit_trust::files`], re-exported here.
+//! `tlskit roots` that lists them. The loading itself is [`tlskit_pki::trust::files`], re-exported here.
 //! `docs/notes/cli-trust-roots.md` has the design and the reading record.
 //!
 //! **This module loads; it does not validate.** `connect --ca-file` and `--roots` give what is loaded to
@@ -7,12 +7,12 @@
 //! connection ([`SYSTEM_ROOTS_NOT_BUILT`]): path validation for the system's anchors stays in `certpath` (D37).
 //!
 //! `tlskit roots` reads files only: on Windows and macOS `--system-roots` is a usage error. The platform stores are
-//! read by [`tlskit_trust::load`], which this command does not call.
+//! read by [`tlskit_pki::trust::load`], which this command does not call.
 
 use std::path::{Path, PathBuf};
 
 use tlskit_pki::summary;
-pub use tlskit_trust::files::{
+pub use tlskit_pki::trust::files::{
     Anchor, Kind, Loaded, Location, MAX_ANCHORS, MAX_BLOCKS, MAX_ENTRIES, MAX_FILE, MAX_TOTAL,
     Origin, Os, Reason, Roots, RootsError, Source, certificates_of, load, load_sources, locations,
 };
@@ -51,18 +51,19 @@ pub fn failure(error: &RootsError) -> Failure {
     }
 }
 
-/// [`tlskit_trust::files::system_sources`], with the refusals worded for `--system-roots`.
+/// [`tlskit_pki::trust::files::system_sources`], with the refusals worded for `--system-roots`.
 ///
 /// # Errors
 ///
-/// As [`tlskit_trust::files::system_sources`].
+/// As [`tlskit_pki::trust::files::system_sources`].
 pub fn system_sources(
     os: Os,
     env_file: Option<&str>,
     env_dir: Option<&str>,
     root: &Path,
 ) -> Result<Vec<Source>, RootsError> {
-    tlskit_trust::files::system_sources(os, env_file, env_dir, root).map_err(|e| flagged(os, e))
+    tlskit_pki::trust::files::system_sources(os, env_file, env_dir, root)
+        .map_err(|e| flagged(os, e))
 }
 
 fn flagged(os: Os, mut error: RootsError) -> RootsError {
@@ -96,7 +97,7 @@ fn flagged(os: Os, mut error: RootsError) -> RootsError {
 ///
 /// As [`system_sources`].
 pub fn system_sources_here() -> Result<Vec<Source>, RootsError> {
-    tlskit_trust::files::system_sources_here().map_err(|e| flagged(Os::current(), e))
+    tlskit_pki::trust::files::system_sources_here().map_err(|e| flagged(Os::current(), e))
 }
 
 /// A path as a report shows it.

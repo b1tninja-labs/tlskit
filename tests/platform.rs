@@ -1,6 +1,6 @@
 //! The platform capabilities of `ROADMAP.md` M15: ignored stubs, filled in as each row is built
 //! (`docs/notes/platform.md`).
-//! The rows about loading system trust anchors are built: their tests are in `tlskit-trust/tests/platform.rs`.
+//! The rows about loading system trust anchors are built: their tests are in `tlskit-pki/tests/platform.rs`.
 
 #[test]
 #[ignore = "not implemented: macos anchors apply the trust settings (ROADMAP.md, M15)"]

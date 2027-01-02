@@ -375,7 +375,7 @@ const UNSAFE_MODULES: [(&str, &[&str]); 4] = [
         &["BCryptGenRandom", "getrandom", "getentropy"],
     ),
     (
-        "tlskit-trust/src/windows.rs",
+        "tlskit-pki/src/trust/windows.rs",
         &[
             "CertOpenStore",
             "CertCloseStore",
@@ -388,7 +388,7 @@ const UNSAFE_MODULES: [(&str, &[&str]); 4] = [
         ],
     ),
     (
-        "tlskit-trust/src/macos.rs",
+        "tlskit-pki/src/trust/macos.rs",
         &[
             "SecTrustCopyAnchorCertificates",
             "SecCertificateCopyData",
@@ -419,7 +419,7 @@ const UNSAFE_MODULES: [(&str, &[&str]); 4] = [
 ];
 
 /// The members that list the lint tables themselves, with `unsafe_code = "deny"`, for the modules above.
-const DENY_MEMBERS: [&str; 3] = ["tlskit-io", "tlskit-trust", "tlskit-schannel"];
+const DENY_MEMBERS: [&str; 3] = ["tlskit-io", "tlskit-pki", "tlskit-schannel"];
 
 /// The 1-based lines of `text` that open an `unsafe` block without a `SAFETY:` comment of their own above the
 /// statement (at most three lines of the statement between, and no other `unsafe` block).
@@ -502,12 +502,34 @@ fn platform_modules_argue_every_block_and_only_read() {
             assert!(allowed.contains(&f.as_str()), "{file} declares `{f}`");
         }
     }
-    let windows = std::fs::read_to_string(root().join("tlskit-trust/src/windows.rs")).unwrap();
+    let windows = std::fs::read_to_string(root().join("tlskit-pki/src/trust/windows.rs")).unwrap();
     assert!(windows.contains("location.flag() | STORE_READONLY | STORE_OPEN_EXISTING"));
     assert_eq!(
         windows.matches("CertOpenStore(\n").count() + windows.matches("CertOpenStore(\r\n").count(),
         2,
         "declared and called once"
+    );
+}
+
+/// `tlskit-pki` only denies `unsafe` in its manifest, for the platform modules of `trust` (`ROADMAP.md` D42). Without the
+/// feature `system-trust`, which is off by default and gates that module, its crate root forbids it.
+#[test]
+fn tlskit_pki_forbids_unsafe_without_system_trust() {
+    let read = |p: &str| {
+        std::fs::read_to_string(root().join(p))
+            .unwrap()
+            .replace('\r', "")
+    };
+    let lib = read("tlskit-pki/src/lib.rs");
+    assert!(
+        lib.contains("\n#![cfg_attr(not(feature = \"system-trust\"), forbid(unsafe_code))]\n"),
+        "the crate root forbids `unsafe` when the feature is off"
+    );
+    assert!(lib.contains("\n#[cfg(feature = \"system-trust\")]\n"));
+    assert!(lib.contains("\npub mod trust;\n"));
+    assert_eq!(
+        table_lines(&read("tlskit-pki/Cargo.toml"), "[features]"),
+        ["default = []", "system-trust = []"]
     );
 }
 
