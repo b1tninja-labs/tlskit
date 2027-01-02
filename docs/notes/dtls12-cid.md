@@ -73,7 +73,9 @@ The table keeps a `dtls13_assoc::PeerAddress` per association, so the rule is th
 from another address makes it a candidate and starts the basic check; the `path_challenge` goes there within three times
 the octets received from it; the association moves only for the `path_response` with the cookie, from that address, while
 it is still the candidate, and never to an address another association is held at. A challenge is answered to the address
-it came from. The timer is one second unless configured (section 5.5); the round-trip time is not measured.
+it came from. The timer is one second unless configured (section 5.5); the round-trip time is not measured. A move takes
+the association in service only: a newcomer's unfinished handshake (RFC 6347 section 4.2.8) stays at the address its
+`ClientHello` came from, and is dropped when the table is full.
 
 ## Decisions
 

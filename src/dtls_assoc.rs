@@ -50,7 +50,8 @@
 //!   the `path_response` with its cookie comes back from there. Without `rrc`, or beside it, the application may show
 //!   the same its own way and call [`AssociationTable::confirm_address`] (section 6 paragraph 5). An address that
 //!   another association is held at is not taken over. A `path_challenge` of the peer is answered to the address it
-//!   came from. The enhanced check (section 5.2) is not offered by the table.
+//!   came from. The enhanced check (section 5.2) is not offered by the table. A newcomer's handshake beside a moved
+//!   association stays at the address it came from.
 //!
 //! CIDs must differ between the associations of one table: two live associations with the same CID would be
 //! indistinguishable, and the second is not reachable through its CID.
@@ -238,7 +239,8 @@ impl<K: Ord + Clone> AssociationTable<K> {
     }
 
     /// Moves the slot held at `home` to the address its path now sends to, if that changed. An address another
-    /// association is held at is not taken over: the path goes back to `home`.
+    /// association is held at is not taken over: the path goes back to `home`. A newcomer's handshake does not move: it
+    /// belongs to the address its `ClientHello` came from, and is dropped when the table has no place for it there.
     fn rekey(&mut self, home: &K) {
         let Some(to) = self.slots.get(home).map(|s| s.path.current().clone()) else {
             return;
@@ -252,13 +254,29 @@ impl<K: Ord + Clone> AssociationTable<K> {
             }
             return;
         }
-        let Some(slot) = self.slots.remove(home) else {
+        let Some(mut slot) = self.slots.remove(home) else {
             return;
         };
+        let newcomer = slot.pending.take();
         for k in self.cids.values_mut().filter(|k| *k == home) {
             k.clone_from(&to);
         }
         self.slots.insert(to, slot);
+        if let Some(engine) = newcomer {
+            if self.slots.len() < self.max_addresses {
+                self.slots.insert(
+                    home.clone(),
+                    Slot {
+                        active: engine,
+                        pending: None,
+                        path: PeerAddress::new(home.clone()),
+                    },
+                );
+            }
+            // The newcomer's CID is found at `home` again, and a dropped one's is forgotten.
+            self.purge_cids();
+            self.reindex(home);
+        }
     }
 
     /// The address key the association (in service or a newcomer) with CID `cid` is held at.
