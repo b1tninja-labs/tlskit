@@ -311,8 +311,12 @@ handshake detail (as received; nothing in this block is a trust decision)
   server supported_groups     not sent
   record size limit           none negotiated: this tool offers neither record_size_limit nor max_fragment_length, so the protocol maximum applies
   OCSP staple                 for certificate [0]: 1812 octets, sha256 3f0c...
-      NOT decoded: no first-party OCSP decoder exists yet, so the responder, the times and the certificate status are not shown
-      signature NOT verified; binding to the certificate NOT verified; this response says nothing this tool has checked
+      responder: key hash <40 hex digits>
+      produced at             2026-12-04T20:00:00Z
+      entry for serial 04d2: status good, this update 2026-12-04T20:00:00Z, next update 2026-12-11T20:00:00Z
+      signature verified, by the issuer itself, against certificate [1] as the server sent it, which nothing here trusts
+      binding to the certificate verified (issuer name hash, issuer key hash, serial number)
+      certificate status      good (signature and binding verified, current now; not a trust decision)
       der 3082070f0a0100a08207083082070406092b0601050507300101048206f5... (--show ocsp-staple prints all of it)
   SCTs (TLS extension)        asked for (signed_certificate_timestamp); none sent
   SCTs (in certificate)       2 for certificate [0], signatures NOT verified: this tool knows no log and checks no SCT signature
@@ -331,8 +335,8 @@ handshake detail (as received; nothing in this block is a trust decision)
 | `key share group` | the group of the key exchange, with its code point (after a retry, the group asked for). |
 | `server supported_groups` | the list a TLS 1.3 server may send in `EncryptedExtensions` when it prefers another group than the one used; `not sent` otherwise. |
 | `record size limit` | always `none negotiated`: the tool offers neither `record_size_limit` nor `max_fragment_length`, so no server can answer one (the library has `record_size_limit`; the tool has no option for it). |
-| `OCSP staple` | the stapled response as octets: its length, its SHA-256 and its first 32 octets. **It is not decoded and not verified**: no first-party OCSP decoder exists yet, so there is no responder, no time and no certificate status to show, and the block says `NOT decoded`, `signature NOT verified` and `binding to the certificate NOT verified` in those words. `--show ocsp-staple` prints the whole response as hex for a tool that does decode it. `not asked for` and `asked for (status_request); none stapled` are the other two states. |
-| `SCTs (TLS extension)`, `SCTs (in certificate)` | signed certificate timestamps (RFC 6962) from the `signed_certificate_timestamp` extension (the `ServerHello` in TLS 1.2 and below, the leaf's `CertificateEntry` in TLS 1.3) and from the certificate extension 1.3.6.1.4.1.11129.2.4.2, kept apart. Each version 1 SCT is shown with its log id (the SHA-256 of the log's key), its timestamp and the hash and signature algorithm of its signature. **None is verified**: the tool has no list of logs and checks no SCT signature, and each line that counts them says `signatures NOT verified`. An SCT of another version is counted and not decoded; a list that does not decode is reported as octets that do not decode. At most 32 per list are shown. SCTs inside an OCSP response are not looked for (the response is not decoded). |
+| `OCSP staple` | the stapled response (RFC 6960): its length, its SHA-256, what it says (responder, `producedAt`, and for the entries with the certificate's serial number the status, `thisUpdate`, `nextUpdate`) and what was verified of it: the signature (the issuer's, or a responder's the issuer delegated to), the binding to the certificate (issuer name hash, issuer key hash, serial number) and, only when both hold and the response is current, the certificate status. **The issuer is not validated**: it is the next certificate the server sent, or the one of `--leaf-issuer`, and it must have signed the certificate. Without it, or without a `nextUpdate`, no status is established. A response that does not decode is `NOT decoded`, `signature NOT verified`, `binding to the certificate NOT verified`. `--show ocsp-staple` prints the whole response as hex. `not asked for` and `asked for (status_request); none stapled` are the other two states. |
+| `SCTs (TLS extension)`, `SCTs (in certificate)` | signed certificate timestamps (RFC 6962) from the `signed_certificate_timestamp` extension (the `ServerHello` in TLS 1.2 and below, the leaf's `CertificateEntry` in TLS 1.3) and from the certificate extension 1.3.6.1.4.1.11129.2.4.2, kept apart. Each version 1 SCT is shown with its log id (the SHA-256 of the log's key), its timestamp and the hash and signature algorithm of its signature. Without `--sct-log-keys` **none is verified** and the line says `signatures NOT verified`; with it see below. An SCT of another version is counted and not decoded; a list that does not decode is reported as octets that do not decode. At most 32 per list are shown. SCTs inside an OCSP response are not looked for. |
 | `client certificate request` | whether the server asked this client to authenticate, with the signature schemes (and, TLS 1.3, the schemes it accepts in certificates), the TLS 1.2 certificate types, the names of the acceptable CAs as RFC 4514 text (a name that does not parse is shown as hex) and the extensions of the TLS 1.3 request. A TLS 1.0 or 1.1 request is not reported. |
 | `chain order` | `ok`, or `NOT in order` with the first certificate that is not issued by the one after it. **By name only**: the issuer of a certificate is compared, as octets, with the subject of the next; no certificate signature is checked, and the line says so. `out-of-order` means the same certificates in another order would chain by name; `unlinked` means some certificate is not on the issuer path from the leaf. |
 | `root certificate` | whether a self-issued certificate (subject equals issuer) was among those sent. Its signature is not checked, and a root a server sends is never a reason to trust it. |
@@ -341,6 +345,20 @@ handshake detail (as received; nothing in this block is a trust decision)
 `connect` asks for the staple with `--ocsp` and for the timestamps with `--sct`; `cert HOST:PORT` asks for both unless told not
 to. A `cert FILE` report ends with `chain facts (by name only: nothing here is validated)`: the `chain order`, `root
 certificate` and `SCTs (in certificate)` lines for the certificates of the file.
+
+**Checking SCTs and the staple.** `cert` (a file or a server) and `connect` take two files; nothing is fetched.
+
+* `--sct-log-keys FILE`: the public keys of the logs you rely on, PEM, one `PUBLIC KEY` block per log (ECDSA P-256 or RSA
+  of 2048 bits or more, the two RFC 6962 section 2.1.4 allows); text outside the blocks is ignored, so the names of the
+  logs can stand there. The tool has no list of its own. Each SCT then ends with `signature verified (x509_entry)` or
+  `(precert_entry)`, `FAILED (...)` with the reason (the signature, the algorithm, a timestamp in the future) or
+  `NOT verified` with the reason (a log not in the file, another version, no issuer certificate). An SCT of the TLS
+  extension is checked over the certificate; an embedded one over the certificate without the SCT list and the SHA-256 of
+  the issuer's key. A file that cannot be used is exit 2 before any connection. No inclusion proof is checked.
+* `--leaf-issuer FILE`: the certificate of the issuer of certificate `[0]` (PEM or DER), used instead of the next
+  certificate of the chain, for a server that sends the leaf alone or a file that holds it alone. It is not validated.
+
+Neither changes what `connect` trusts or any exit code: read the report, or the JSON members below.
 
 **JSON.** `cert HOST:PORT --json` carries the detail as the members `detail` and `tickets` of its `observation` event;
 `connect --json` writes a `detail` event after `handshake` and a `tickets` event before `result`, whose `tickets` member is
@@ -353,8 +371,8 @@ the count. `cert FILE --json` gains `chain_order` and `embedded_scts`. The membe
 | `key_share_group` | `{id, name}` or null |
 | `server_supported_groups` | null, or an array of `{id, name}` |
 | `record_size_limit` | `{offered: false, negotiated: null}` |
-| `ocsp` | `{asked, stapled: [{certificate, bytes, sha256, decoded: false, signature: "not_verified", binding: "not_verified", der, truncated}]}` |
-| `scts` | `{asked, verified: false, from_extension_count, from_extension, from_certificate_count, from_certificate, errors}`; an SCT is `{source, certificate, verified: false, version, log_id, timestamp_ms, timestamp, signature_algorithm, signature_algorithm_id, signature_bytes, extensions_bytes}` |
+| `ocsp` | `{asked, stapled: [{certificate, bytes, sha256, decoded, signature, binding, status, reason, issuer, responder, produced_at, entries_total, entries_match_serial, entries: [{serial, status, revoked_at, this_update, next_update}], der, truncated}]}`; `signature` and `binding` are `verified` or `not_verified`, `status` is `good`, `revoked`, `unknown` or null (not established, `reason` says why), `issuer` is `chain`, `leaf_issuer_file` or null; the members from `responder` to `entries` are absent when the response does not decode, and the `entries` are as written, not verified |
+| `scts` | `{asked, verified, from_extension_count, from_extension, from_certificate_count, from_certificate, errors}`; an SCT is `{source, certificate, verified, status, reason, entry_type, version, log_id, timestamp_ms, timestamp, signature_algorithm, signature_algorithm_id, signature_bytes, extensions_bytes}` |
 | `certificate_request` | null, or `{signature_schemes, signature_schemes_cert, certificate_types, certificate_authorities_count, certificate_authorities: [{name, der, truncated}], extensions}` |
 | `chain_order` | `{order, checked: "names_only", signatures_verified: false, first_break, off_path, root_sent, self_issued, reason}` |
 
@@ -386,7 +404,7 @@ or a server) and on `connect`.
 | `chain-length` | how many certificates were presented (or the file holds) |
 | `version`, `suite`, `group`, `sigalg`, `alpn`, `address` | of the connection: `TLS 1.3`, `TLS_AES_128_GCM_SHA256`, `x25519`, `ecdsa_secp256r1_sha256`, the protocol, `IP:PORT` |
 | `server-extensions` | the extensions the server sent (HelloRetryRequest, ServerHello, EncryptedExtensions), each once, as `name(code)`, comma separated |
-| `ocsp-staple` | the stapled OCSP response for the leaf as hex, empty when none (**not decoded, not verified**): `tlskit cert h:443 --show ocsp-staple \| xxd -r -p > staple.der` |
+| `ocsp-staple` | the stapled OCSP response for the leaf as hex, empty when none (the octets only, nothing about them): `tlskit cert h:443 --show ocsp-staple \| xxd -r -p > staple.der` |
 | `scts`, `sct-count` | the signed certificate timestamps of the handshake and of the chain (**not verified**), each `source:certificate:log-id:time:0xHHSS`, comma separated; and how many there are. For a file: the embedded ones |
 | `client-cert-requested`, `client-cert-sigalgs`, `client-cert-types` | `yes` or `no`; the signature schemes of the request; its TLS 1.2 certificate types |
 | `server-groups` | the server's `supported_groups`, comma separated, empty when it sent none |
@@ -631,11 +649,13 @@ range `--min-version`/`--max-version 1.2|1.3`, `--suites`, `--groups`, `--sigalg
 `--timeout SECONDS` (10), `--idle MS` (1000), `--no-wait`, `--quiet`. Run `tlskit help connect` for every flag.
 
 `--ocsp` sends `status_request` (RFC 6066 section 8, OCSP, no responder IDs, no extensions): a response the server staples (TLS 1.3
-in the certificate entry, TLS 1.2 in a `CertificateStatus` message) is counted and shown as `ocsp [entry] N octets (NOT validated:
-the tool parses no OCSP response)`, and is the `ocsp` array of the `handshake` event (`entry`, `bytes`). `none stapled` says the
-server sent none. Nothing is checked against it: this tool has no OCSP parser, so the line is information, not a trust decision.
+in the certificate entry, TLS 1.2 in a `CertificateStatus` message) is counted and shown as `ocsp [entry] N octets (NOT validated
+on this line: see OCSP staple)`, and is the `ocsp` array of the `handshake` event (`entry`, `bytes`). `none stapled` says the
+server sent none. The response is decoded and judged in the handshake detail (above); that changes neither what is trusted
+nor the exit code.
 `--sct` sends `signed_certificate_timestamp` (RFC 6962 section 3.3.1) so that a server may send timestamps in the handshake;
-they are decoded and shown in the handshake detail, never verified. A hello whose ceiling is TLS 1.1 or lower carries neither.
+they are decoded and shown in the handshake detail, and verified only under the log keys of
+`--sct-log-keys`. A hello whose ceiling is TLS 1.1 or lower carries neither.
 
 **Trust.** The default is to refuse (exit 3) and print the chain and the `--pin` lines that would admit it.
 `--ca-file FILE` or `--roots PATH` validates the chain and the name to those certificates

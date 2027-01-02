@@ -3816,6 +3816,10 @@ const HIDDEN: &[(&str, &str, Wipe)] = &[
     ),
     ("tlskit-pki/src/chain.rs", "ChainAuthenticator", No(PUBLIC)),
     ("tlskit-pki/src/chain.rs", "TrustAnchors", No(PUBLIC)),
+    ("tlskit-pki/src/ct.rs", "LogKey", No(PUBLIC)),
+    ("tlskit-pki/src/ct.rs", "Sct", No(PUBLIC)),
+    ("tlskit-pki/src/ocsp.rs", "Single", No(PUBLIC)),
+    ("tlskit-pki/src/ocsp.rs", "Responder", No(PUBLIC)),
     ("tlskit-pki/src/error.rs", "Error", No(STATE)),
     ("tlskit-pki/src/facts.rs", "Names", No(PUBLIC)),
     (
@@ -3865,6 +3869,7 @@ const HIDDEN: &[(&str, &str, Wipe)] = &[
     ("tlskit-cli/src/detail.rs", "Detail", No(PUBLIC)),
     ("tlskit-cli/src/detail.rs", "Retry", No(PUBLIC)),
     ("tlskit-cli/src/detail.rs", "Fact", No(STATE)),
+    ("tlskit-cli/src/detail.rs", "Checks", No(PUBLIC)),
     ("tlskit-cli/src/hello.rs", "ClientHello", No(BORROWS)),
     ("tlskit-cli/src/hello.rs", "ServerHello", No(BORROWS)),
     ("tlskit-cli/src/dtls_cmd.rs", "Run", No(PUBLIC)),

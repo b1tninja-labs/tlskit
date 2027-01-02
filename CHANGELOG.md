@@ -442,6 +442,12 @@ Behaviour of the command line (`tlskit-cli`), for scripts that read its argument
 
 ### Added
 
+* `tlskit cert` and `tlskit connect` decode a stapled OCSP response (responder, times, certificate status) and say
+  whether its signature and its binding to the certificate verify; a status is given only when both do and it is
+  current. The issuer is not validated and nothing changes in what is trusted.
+* `--sct-log-keys FILE` (on `cert` and `connect`) verifies Signed Certificate Timestamps under log keys the caller names,
+  for `x509_entry` and `precert_entry`; `--leaf-issuer FILE` names the issuer of the leaf.
+* `tlskit_pki`: the modules `ct`, `ocsp` and `issuer`.
 * `tls::Server` has `alpn_protocol`, `named_group`, `resumed`, `extended_main_secret`, the exporter and
   `tls_exporter_channel_binding`, `key_update`, `peer_certificates`, `client_authenticated`, `client_signature_scheme`,
   `resumed_client_certificate_sha256`, `request_client_authentication`, `post_handshake_auth_outcome`, and resumption

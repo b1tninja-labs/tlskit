@@ -5,10 +5,11 @@
 //!
 //! **Nothing here is a trust decision, and the report says so line by line.** In particular:
 //!
-//! * A stapled OCSP response is shown as octets. No first-party OCSP decoder exists yet (x509kit reads certificates
-//!   and CRLs), so the tool neither decodes the response nor verifies its signature or its binding to the leaf, and
-//!   says exactly that.
-//! * SCTs are decoded ([`crate::sct`]) and never verified: the tool has no list of logs.
+//! * A stapled OCSP response is decoded and judged ([`tlskit_pki::ocsp`]): a status is given only when its signature
+//!   and its binding to the certificate verify and it is current. The issuer it is checked against is the next
+//!   certificate the server sent, or the one of `--leaf-issuer`; neither is validated.
+//! * SCTs are decoded ([`crate::sct`]) and verified only under the log keys of `--sct-log-keys`
+//!   ([`tlskit_pki::ct`]): the tool has no list of logs.
 //! * The chain order is judged by name only: the issuer of one certificate equals, as octets, the subject of the
 //!   next. No certificate signature is checked.
 //!
@@ -22,8 +23,10 @@ use tlskit::resume::TicketInfo;
 use tlskit::tls::{self, ProtocolVersion};
 use tlskit_io::engine::StreamEngine;
 use tlskit_io::tcp::TcpDriver;
-use tlskit_pki::facts;
+use tlskit_pki::issuer::IssuerSource;
+use tlskit_pki::{ct, facts, ocsp};
 
+use crate::args::{Args, Flag};
 use crate::json::Json;
 use crate::names;
 use crate::sct::{self, Entry, SctList};
@@ -89,6 +92,157 @@ impl Engine {
     }
 }
 
+/// The flags of `cert` and `connect` that name what the SCTs and the stapled response are checked with.
+#[must_use]
+pub fn check_flags() -> Vec<Flag> {
+    vec![
+        Flag {
+            name: "sct-log-keys",
+            value: Some("FILE"),
+            help: "verify SCT signatures under the log public keys of FILE (PEM, one PUBLIC KEY block per log; ECDSA P-256 or RSA of 2048 bits or more); a log not in the file stays NOT verified",
+        },
+        Flag {
+            name: "leaf-issuer",
+            value: Some("FILE"),
+            help: "take the issuer of certificate [0] from FILE (PEM or DER) instead of from the next certificate of the chain, to check its embedded SCTs and its stapled OCSP response; the file is not validated",
+        },
+    ]
+}
+
+/// The most octets read from a file of [`check_flags`].
+const MAX_CHECK_FILE: u64 = 1 << 20;
+
+/// What the caller named to check SCTs and OCSP responses with, and the time they are judged at.
+#[derive(Clone, Debug, Default)]
+pub struct Checks {
+    /// The log keys of `--sct-log-keys`.
+    pub log_keys: Vec<ct::LogKey>,
+    /// The certificates of `--leaf-issuer`.
+    pub leaf_issuer: Vec<Vec<u8>>,
+    /// Now, in milliseconds since 1970.
+    pub now_ms: u64,
+}
+
+impl Checks {
+    /// Reads the files the two flags name.
+    ///
+    /// # Errors
+    ///
+    /// A file cannot be read, is too large, or does not hold what its flag says. Nothing is skipped.
+    pub fn from_args(args: &Args) -> Result<Self, String> {
+        let read = |flag: &str, path: &str| {
+            let file = std::fs::File::open(path).map_err(|e| format!("--{flag} {path}: {e}"))?;
+            crate::connect::read_capped(file, MAX_CHECK_FILE, &format!("--{flag} {path}"))
+        };
+        let mut checks = Self::now();
+        if let Some(path) = args.value("sct-log-keys") {
+            let text = String::from_utf8(read("sct-log-keys", path)?)
+                .map_err(|_| format!("--sct-log-keys {path}: not PEM text"))?;
+            checks.log_keys =
+                ct::log_keys_from_pem(&text).map_err(|e| format!("--sct-log-keys {path}: {e}"))?;
+        }
+        if let Some(path) = args.value("leaf-issuer") {
+            checks.leaf_issuer = crate::certs::certificates_from_bytes(&read("leaf-issuer", path)?)
+                .map_err(|e| format!("--leaf-issuer {path}: {e}"))?;
+        }
+        Ok(checks)
+    }
+
+    /// Nothing named, judged at this moment.
+    #[must_use]
+    pub fn now() -> Self {
+        Self {
+            now_ms: crate::common::now_unix_ms(),
+            ..Self::default()
+        }
+    }
+
+    fn named(&self, certificate: usize) -> &[Vec<u8>] {
+        if certificate == 0 {
+            &self.leaf_issuer
+        } else {
+            &[]
+        }
+    }
+
+    /// The result for one SCT of `list`, and the kind of log entry it was checked as.
+    fn sct(
+        &self,
+        chain: &[Vec<u8>],
+        list: &Scts,
+        x: &sct::Sct,
+    ) -> (ct::Status, Option<&'static str>) {
+        let Some(certificate) = chain.get(list.certificate) else {
+            return (
+                ct::Status::NotVerified("the certificate is not at hand"),
+                None,
+            );
+        };
+        let entry = match list.source {
+            SctSource::TlsExtension => ct::Entry::X509 { certificate },
+            SctSource::Certificate => ct::Entry::Precert {
+                certificate,
+                issuer: tlskit_pki::issuer::issuer_of(
+                    certificate,
+                    self.named(list.certificate),
+                    chain.get(list.certificate + 1).map(Vec::as_slice),
+                    false,
+                )
+                .map(|(_, der)| der),
+            },
+        };
+        let status = ct::check(
+            &self.log_keys,
+            &ct::Sct {
+                log_id: &x.log_id,
+                timestamp_ms: x.timestamp_ms,
+                extensions: &x.extensions,
+                hash: x.hash,
+                signature_algorithm: x.signature,
+                signature: &x.signature_octets,
+            },
+            entry,
+            self.now_ms,
+        );
+        (status, Some(entry.name()))
+    }
+
+    /// Whether there is at least one SCT and every one of `lists` is verified.
+    fn all_verified(&self, chain: &[Vec<u8>], lists: &[Scts]) -> bool {
+        let mut any = false;
+        for list in lists {
+            let Ok(l) = &list.list else { return false };
+            if l.total != l.entries.len() {
+                return false;
+            }
+            for e in &l.entries {
+                let Entry::V1(x) = e else { return false };
+                if self.sct(chain, list, x).0 != ct::Status::Verified {
+                    return false;
+                }
+                any = true;
+            }
+        }
+        any
+    }
+
+    fn judge(
+        &self,
+        chain: &[Vec<u8>],
+        certificate: usize,
+        response: &[u8],
+    ) -> Option<ocsp::Judgement> {
+        let der = chain.get(certificate)?;
+        Some(ocsp::judge(
+            response,
+            der,
+            self.named(certificate),
+            chain.get(certificate + 1).map(Vec::as_slice),
+            i64::try_from(self.now_ms / 1000).unwrap_or(i64::MAX),
+        ))
+    }
+}
+
 /// Everything the detail report is made from.
 #[derive(Clone, Debug, Default)]
 pub struct Detail {
@@ -108,6 +262,8 @@ pub struct Detail {
     pub chain: Vec<Vec<u8>>,
     /// How long tickets were waited for after the handshake, when the command waited (milliseconds).
     pub ticket_wait_ms: Option<u64>,
+    /// What the SCTs and the stapled responses are checked with.
+    pub checks: Checks,
 }
 
 // ---- small helpers ---------------------------------------------------------------------------------------------
@@ -227,6 +383,40 @@ pub fn authority_text(name_der: &[u8]) -> String {
             ""
         }
     )
+}
+
+// ---- the stapled response --------------------------------------------------------------------------------------
+
+/// How many entries of a stapled response are shown.
+const MAX_OCSP_ENTRIES: usize = 4;
+
+fn responder_text(r: &ocsp::Responder) -> String {
+    match r {
+        ocsp::Responder::Name(der) => authority_text(der),
+        ocsp::Responder::KeyHash(h) => format!("key hash {}", names::hex(&h[..h.len().min(32)])),
+    }
+}
+
+/// The entries to show for `certificate`: those with its serial number (`true`), else the first ones.
+fn entries_about<'a>(
+    response: &'a ocsp::Response,
+    certificate: Option<&Vec<u8>>,
+) -> (Vec<&'a ocsp::Single>, bool) {
+    let serial = certificate.and_then(|c| tlskit_pki::issuer::serial_number(c));
+    let ours: Vec<&ocsp::Single> = response
+        .entries
+        .iter()
+        .filter(|s| Some(&s.serial) == serial.as_ref())
+        .take(MAX_OCSP_ENTRIES)
+        .collect();
+    if ours.is_empty() {
+        (
+            response.entries.iter().take(MAX_OCSP_ENTRIES).collect(),
+            false,
+        )
+    } else {
+        (ours, true)
+    }
 }
 
 // ---- the HelloRetryRequest -------------------------------------------------------------------------------------
@@ -512,14 +702,26 @@ fn timestamp_text(ms: u64) -> String {
         .unwrap_or_else(|| format!("{ms} ms since 1970 (not a date this tool renders)"))
 }
 
-fn sct_entry_line(e: &Entry) -> String {
+fn sct_entry_line(chain: &[Vec<u8>], checks: &Checks, list: &Scts, e: &Entry) -> String {
     match e {
-        Entry::V1(s) => format!(
-            "      v1  log {}  {}  {}",
-            names::hex(&s.log_id),
-            timestamp_text(s.timestamp_ms),
-            s.algorithm_text()
-        ),
+        Entry::V1(s) => {
+            let mut line = format!(
+                "      v1  log {}  {}  {}",
+                names::hex(&s.log_id),
+                timestamp_text(s.timestamp_ms),
+                s.algorithm_text()
+            );
+            if !checks.log_keys.is_empty() {
+                let (status, entry) = checks.sct(chain, list, s);
+                let entry = entry.unwrap_or("no entry");
+                line.push_str(&match status {
+                    ct::Status::Verified => format!("  signature verified ({entry})"),
+                    ct::Status::Failed(why) => format!("  FAILED ({entry}): {why}"),
+                    ct::Status::NotVerified(why) => format!("  NOT verified: {why}"),
+                });
+            }
+            line
+        }
         Entry::UnknownVersion(v, n) => {
             format!("      version {v} (not known to this tool), {n} octets, not decoded")
         }
@@ -527,19 +729,37 @@ fn sct_entry_line(e: &Entry) -> String {
     }
 }
 
-fn scts_lines(label: &str, lists: &[Scts], none: &str) -> Vec<String> {
+fn scts_lines(
+    label: &str,
+    chain: &[Vec<u8>],
+    checks: &Checks,
+    lists: &[Scts],
+    none: &str,
+) -> Vec<String> {
     if lists.is_empty() {
         return vec![format!("  {label:<27} {none}")];
     }
+    let how = if checks.log_keys.is_empty() {
+        NOT_VERIFIED.to_owned()
+    } else {
+        format!(
+            "checked under the {} log key(s) of --sct-log-keys",
+            checks.log_keys.len()
+        )
+    };
     let mut v = Vec::new();
     for s in lists {
         match &s.list {
             Ok(l) => {
                 v.push(format!(
-                    "  {label:<27} {} for certificate [{}], {NOT_VERIFIED}",
+                    "  {label:<27} {} for certificate [{}], {how}",
                     l.total, s.certificate
                 ));
-                v.extend(l.entries.iter().map(sct_entry_line));
+                v.extend(
+                    l.entries
+                        .iter()
+                        .map(|e| sct_entry_line(chain, checks, s, e)),
+                );
                 if l.total > l.entries.len() {
                     v.push(format!(
                         "      and {} more, not shown",
@@ -556,11 +776,23 @@ fn scts_lines(label: &str, lists: &[Scts], none: &str) -> Vec<String> {
     v
 }
 
-fn sct_entry_json(source: SctSource, certificate: usize, e: &Entry) -> Json {
+fn sct_entry_json(chain: &[Vec<u8>], checks: &Checks, list: &Scts, e: &Entry) -> Json {
+    let (status, entry) = match e {
+        Entry::V1(s) => checks.sct(chain, list, s),
+        _ => (ct::Status::NotVerified("not a version 1 SCT"), None),
+    };
+    let (word, reason) = match status {
+        ct::Status::Verified => ("verified", None),
+        ct::Status::Failed(why) => ("failed", Some(why)),
+        ct::Status::NotVerified(why) => ("not_verified", Some(why)),
+    };
     let mut v = vec![
-        ("source", Json::str(source.word())),
-        ("certificate", Json::UInt(certificate as u64)),
-        ("verified", Json::Bool(false)),
+        ("source", Json::str(list.source.word())),
+        ("certificate", Json::UInt(list.certificate as u64)),
+        ("verified", Json::Bool(status == ct::Status::Verified)),
+        ("status", Json::str(word)),
+        ("reason", Json::opt_str(reason.map(str::to_owned))),
+        ("entry_type", Json::opt_str(entry.map(str::to_owned))),
     ];
     match e {
         Entry::V1(s) => v.extend([
@@ -592,7 +824,7 @@ fn sct_entry_json(source: SctSource, certificate: usize, e: &Entry) -> Json {
     Json::obj(v)
 }
 
-fn scts_json(lists: &[Scts]) -> (Json, u64, Json) {
+fn scts_json(chain: &[Vec<u8>], checks: &Checks, lists: &[Scts]) -> (Json, u64, Json) {
     let mut entries = Vec::new();
     let mut total = 0u64;
     let mut errors = Vec::new();
@@ -603,7 +835,7 @@ fn scts_json(lists: &[Scts]) -> (Json, u64, Json) {
                 entries.extend(
                     l.entries
                         .iter()
-                        .map(|e| sct_entry_json(s.source, s.certificate, e)),
+                        .map(|e| sct_entry_json(chain, checks, s, e)),
                 );
             }
             Err(why) => errors.push(Json::obj(vec![
@@ -649,10 +881,12 @@ fn sct_total(lists: &[Scts]) -> usize {
 
 /// The lines a certificate file gets under its certificates: the order by name and the embedded SCTs.
 #[must_use]
-pub fn chain_lines(chain: &[Vec<u8>]) -> Vec<String> {
+pub fn chain_lines(chain: &[Vec<u8>], checks: &Checks) -> Vec<String> {
     let mut v = chain_facts(chain).lines(chain.len());
     v.extend(scts_lines(
         "SCTs (in certificate)",
+        chain,
+        checks,
         &scts_of_chain(chain),
         "none embedded",
     ));
@@ -661,14 +895,15 @@ pub fn chain_lines(chain: &[Vec<u8>]) -> Vec<String> {
 
 /// The members a certificate file's JSON object gets: `chain_order` and `embedded_scts`.
 #[must_use]
-pub fn chain_json_members(chain: &[Vec<u8>]) -> Vec<(&'static str, Json)> {
-    let (list, total, errors) = scts_json(&scts_of_chain(chain));
+pub fn chain_json_members(chain: &[Vec<u8>], checks: &Checks) -> Vec<(&'static str, Json)> {
+    let lists = scts_of_chain(chain);
+    let (list, total, errors) = scts_json(chain, checks, &lists);
     vec![
         ("chain_order", chain_facts(chain).json()),
         (
             "embedded_scts",
             Json::obj(vec![
-                ("verified", Json::Bool(false)),
+                ("verified", Json::Bool(checks.all_verified(chain, &lists))),
                 ("count", Json::UInt(total)),
                 ("list", list),
                 ("errors", errors),
@@ -812,8 +1047,7 @@ impl Detail {
                 der.len(),
                 names::hex(&tlskit_pki::spki::fingerprint_sha256(der))
             ));
-            v.push("      NOT decoded: no first-party OCSP decoder exists yet, so the responder, the times and the certificate status are not shown".to_owned());
-            v.push("      signature NOT verified; binding to the certificate NOT verified; this response says nothing this tool has checked".to_owned());
+            v.extend(self.staple_lines(*entry, der));
             let shown = &der[..der.len().min(32)];
             v.push(format!(
                 "      der {}{} (--show ocsp-staple prints all of it)",
@@ -821,6 +1055,78 @@ impl Detail {
                 if shown.len() < der.len() { "..." } else { "" }
             ));
         }
+        v
+    }
+
+    /// What one stapled response says, and what of it was verified.
+    fn staple_lines(&self, entry: usize, der: &[u8]) -> Vec<String> {
+        const UNCHECKED: &str = "      signature NOT verified; binding to the certificate NOT verified; this response says nothing this tool has checked";
+        let response = match ocsp::decode(der) {
+            Ok(r) => r,
+            Err(why) => return vec![format!("      NOT decoded: {why}"), UNCHECKED.to_owned()],
+        };
+        let mut v = vec![
+            format!("      responder: {}", responder_text(&response.responder)),
+            format!("      produced at             {}", response.produced_at),
+        ];
+        let (about, ours) = entries_about(&response, self.chain.get(entry));
+        if !ours {
+            v.push(format!(
+                "      no entry has this certificate's serial number; the response holds {} entries",
+                response.total
+            ));
+        }
+        for s in about {
+            v.push(format!(
+                "      entry for serial {}: status {}{}, this update {}, next update {}",
+                names::hex(&s.serial[..s.serial.len().min(32)]),
+                s.status.word(),
+                s.revoked_at
+                    .as_ref()
+                    .map_or_else(String::new, |t| format!(" since {t}")),
+                s.this_update,
+                s.next_update.as_deref().unwrap_or("not given")
+            ));
+        }
+        let Some(j) = self.checks.judge(&self.chain, entry, der) else {
+            v.push(UNCHECKED.to_owned());
+            return v;
+        };
+        let issuer = match j.issuer {
+            Some(IssuerSource::Caller) => "the issuer of --leaf-issuer".to_owned(),
+            Some(_) => format!(
+                "certificate [{}] as the server sent it, which nothing here trusts",
+                entry + 1
+            ),
+            None => "no issuer".to_owned(),
+        };
+        v.push(if j.signature_verified {
+            format!(
+                "      signature verified, {}against {issuer}",
+                match j.delegated {
+                    Some(true) => "by a responder the issuer delegated to, ",
+                    Some(false) => "by the issuer itself, ",
+                    None => "",
+                }
+            )
+        } else {
+            format!("      signature NOT verified ({issuer})")
+        });
+        v.push(if j.binding_verified {
+            "      binding to the certificate verified (issuer name hash, issuer key hash, serial number)".to_owned()
+        } else {
+            "      binding to the certificate NOT verified".to_owned()
+        });
+        v.push(match j.status {
+            Some(s) => format!(
+                "      certificate status      {} (signature and binding verified, current now; not a trust decision)",
+                s.word()
+            ),
+            None => format!(
+                "      certificate status      NOT established: {}",
+                j.reason.unwrap_or("not checked")
+            ),
+        });
         v
     }
 
@@ -925,6 +1231,8 @@ impl Detail {
         v.extend(self.ocsp_lines());
         v.extend(scts_lines(
             "SCTs (TLS extension)",
+            &self.chain,
+            &self.checks,
             &self.extension_scts(),
             if self.asked_sct {
                 "asked for (signed_certificate_timestamp); none sent"
@@ -934,6 +1242,8 @@ impl Detail {
         ));
         v.extend(scts_lines(
             "SCTs (in certificate)",
+            &self.chain,
+            &self.checks,
             &scts_of_chain(&self.chain),
             "none embedded",
         ));
@@ -964,7 +1274,7 @@ impl Detail {
                         .take(MAX_LISTED)
                         .map(|(entry, der)| {
                             let (hex, cut) = hex_capped(der);
-                            Json::obj(vec![
+                            let mut v = vec![
                                 ("certificate", Json::UInt(*entry as u64)),
                                 ("bytes", Json::UInt(der.len() as u64)),
                                 (
@@ -973,17 +1283,86 @@ impl Detail {
                                         der,
                                     ))),
                                 ),
-                                ("decoded", Json::Bool(false)),
-                                ("signature", Json::str("not_verified")),
-                                ("binding", Json::str("not_verified")),
-                                ("der", Json::str(hex)),
-                                ("truncated", Json::Bool(cut)),
-                            ])
+                            ];
+                            v.extend(self.staple_members(*entry, der));
+                            v.push(("der", Json::str(hex)));
+                            v.push(("truncated", Json::Bool(cut)));
+                            Json::obj(v)
                         })
                         .collect(),
                 ),
             ),
         ])
+    }
+
+    fn staple_members(&self, entry: usize, der: &[u8]) -> Vec<(&'static str, Json)> {
+        let response = ocsp::decode(der);
+        let judged = response
+            .is_ok()
+            .then(|| self.checks.judge(&self.chain, entry, der))
+            .flatten();
+        let verified = |yes: bool| Json::str(if yes { "verified" } else { "not_verified" });
+        let mut v = vec![
+            ("decoded", Json::Bool(response.is_ok())),
+            (
+                "signature",
+                verified(judged.is_some_and(|j| j.signature_verified)),
+            ),
+            (
+                "binding",
+                verified(judged.is_some_and(|j| j.binding_verified)),
+            ),
+            (
+                "status",
+                Json::opt_str(judged.and_then(|j| j.status).map(|s| s.word().to_owned())),
+            ),
+            (
+                "reason",
+                Json::opt_str(match &response {
+                    Err(why) => Some((*why).to_owned()),
+                    Ok(_) => judged.and_then(|j| j.reason).map(str::to_owned),
+                }),
+            ),
+            (
+                "issuer",
+                Json::opt_str(judged.and_then(|j| j.issuer).map(|i| {
+                    if i == IssuerSource::Caller {
+                        "leaf_issuer_file".to_owned()
+                    } else {
+                        "chain".to_owned()
+                    }
+                })),
+            ),
+        ];
+        let Ok(response) = response else { return v };
+        let (about, ours) = entries_about(&response, self.chain.get(entry));
+        v.extend([
+            ("responder", Json::str(responder_text(&response.responder))),
+            ("produced_at", Json::str(response.produced_at.clone())),
+            ("entries_total", Json::UInt(response.total as u64)),
+            ("entries_match_serial", Json::Bool(ours)),
+            (
+                "entries",
+                Json::Arr(
+                    about
+                        .iter()
+                        .map(|s| {
+                            Json::obj(vec![
+                                (
+                                    "serial",
+                                    Json::str(names::hex(&s.serial[..s.serial.len().min(32)])),
+                                ),
+                                ("status", Json::str(s.status.word())),
+                                ("revoked_at", Json::opt_str(s.revoked_at.clone())),
+                                ("this_update", Json::str(s.this_update.clone())),
+                                ("next_update", Json::opt_str(s.next_update.clone())),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+        ]);
+        v
     }
 
     fn request_json(&self) -> Json {
@@ -1063,8 +1442,14 @@ impl Detail {
                 ("name", Json::str(names::group_name(g))),
             ])
         };
-        let (ext_list, ext_total, ext_errors) = scts_json(&self.extension_scts());
-        let (cert_list, cert_total, cert_errors) = scts_json(&scts_of_chain(&self.chain));
+        let in_extension = self.extension_scts();
+        let in_certificate = scts_of_chain(&self.chain);
+        let (ext_list, ext_total, ext_errors) = scts_json(&self.chain, &self.checks, &in_extension);
+        let (cert_list, cert_total, cert_errors) =
+            scts_json(&self.chain, &self.checks, &in_certificate);
+        let mut both = in_extension;
+        both.extend(in_certificate);
+        let all_verified = self.checks.all_verified(&self.chain, &both);
         vec![
             (
                 "server_hello_extensions",
@@ -1113,7 +1498,7 @@ impl Detail {
                 "scts",
                 Json::obj(vec![
                     ("asked", Json::Bool(self.asked_sct)),
-                    ("verified", Json::Bool(false)),
+                    ("verified", Json::Bool(all_verified)),
                     ("from_extension_count", Json::UInt(ext_total)),
                     ("from_extension", ext_list),
                     ("from_certificate_count", Json::UInt(cert_total)),
